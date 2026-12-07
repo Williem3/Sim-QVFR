@@ -8,7 +8,6 @@
 #include <string>
 #include <vector>
 
-#include "cheeky/cheeky_host.h"
 #include "games/adapter.h"
 #include "games/game.h"
 #include "games/qvfr_off.h"
@@ -18,10 +17,6 @@
 #include "probe/dred.h"
 #include "probe/cpp_exceptions.h"
 #include "probe/pix_capture.h"
-#include "games/ace/replay_probe.h"
-#include "games/ace/fingerprint_gate.h"
-#include "games/ace/stereo_flag.h"
-#include "probe/focus_ngx.h"
 #include "xr.h"
 #include "layer/xr_clock.h"
 #include "layer/layer.h"
@@ -323,32 +318,17 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
             osd.colorScaleBias = true;
     game = &games::adapter_for(thisGame);
     load_experiment();
-    // ACE's fingerprints (games/ace/fingerprint_gate.h): one failed at the start (load_experiment reported it: the game
-    // as without Sim-QVFR and the notice); otherwise ACE's root signatures read as it makes them, from before it makes
-    // its device.
-    if (std::strcmp(thisGame->id, "ace") == 0 && experiment.replayProbe) {
-        if (!experiment.apiPath)  // (the replay probes run on their own, a research mode: their fingerprints too)
-            ace_fingerprints_start(live.ini.c_str());
-        ace_fingerprints_early_hooks();
-    }
-    // ACE's API path draws its focus views from ACE's single-pass stereo lists: on before ACE makes its renderer.
-    if (experiment.replayCompose && std::strcmp(thisGame->id, "ace") == 0 && !ace_fingerprints_closed())
-        ace_single_pass_stereo_on();
+    // (A game's QVFR its own start refused, ACE's fingerprints: load_experiment reported it, games/qvfr_off.h.)
     if (experiment.logCppExceptions)
         cpp_exceptions_log_start();
-    if (experiment.replayProbe == 3 && std::strcmp(thisGame->id, "ace") == 0)
-        replay_probe_early_swap_chain();  // before the game makes its window swap chain
-    if (experiment.replayProbe == 3 && ((experiment.replaySky && experiment.replayTiles) || experiment.replayTyres))
-        replay_probe_early_sky();  // before the game makes its device and loads its pipelines
-    if (experiment.replayProbe == 3 && experiment.replayDlss)
-        focus_ngx::set_presets(experiment.replayDlssEyePreset, experiment.replayDlssFocusPreset);
-    if (experiment.replayProbe == 3 && experiment.replayDlss)
-        focus_ngx::set_options(static_cast<float>(experiment.replayDlssJitterX), experiment.replayDlssPeripheryDlaa,
-                               experiment.replayDlssEyeRemake);
-    if (experiment.replayProbe == 3 && experiment.replayDlss)
-        focus_ngx::set_right_own_inputs(experiment.replayDlssRightOwnInputs);
-    if (experiment.replayProbe == 3 && experiment.replayDlss)
-        focus_ngx::preload();  // NGX's exports detoured before the game makes its DLSS features
+    // A game whose adapter draws the focus views at the D3D12 level (ACE's API path): its early steps, before the game
+    // makes its renderer, swap chain or device (single-pass stereo, the sky's pipelines).
+    if (experiment.replayProbe)
+        if (FocusImages* images = focus_images()) {
+            if (experiment.replayProbe == 3 && experiment.replayDlss)
+                images->set_dlss_presets(experiment.replayDlssEyePreset, experiment.replayDlssFocusPreset);
+            images->early(focus_images_start(nullptr, nullptr));
+        }
     // Where the launcher writes live settings while this ACE runs (live_reload).
     runtime_info(L"live_ini", live.ini);
     runtime_info(L"live_pid", std::to_wstring(GetCurrentProcessId()));
@@ -394,23 +374,6 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     }
     if (XR_FAILED(r))
         return r;
-    // Seconds before ACE initialises NGX, so Cheeky's hooks see its DLSS features created. Only in a game
-    // it's made for, and never in one its anti-cheat protects (running, or [launcher] anticheat=1 chosen).
-    std::wstring antiCheat;
-    const bool protectedGame = thisGame && ((thisGame->antiCheatStart && games::anticheat_chosen(live.ini.c_str())) ||
-                                            games::anticheat_running(*thisGame, antiCheat));
-    if (protectedGame && game->loads_cheeky())
-        log_line("cheeky: off, the game's anti-cheat protects this launch");
-    if (game->loads_cheeky() && !protectedGame) {
-        cheeky_start(cheeky_config(live.ini.c_str(), layer_directory()));
-        {  // for the launcher's Foveated DLSS pane
-            static const wchar_t* const kStatus[] = {L"off", L"missing", L"refused", L"running"};
-            runtime_info(L"cheeky_status", kStatus[static_cast<int>(cheeky_status())]);
-            if (cheeky_running())
-                runtime_info(L"cheeky_version", cheeky_version());
-        }
-        cheeky_apply_ini();
-    }
     // Before ACE creates its D3D12 device and renderer, so renderer init sees the patched mode.
     if (experiment.dred)
         dred_enable();

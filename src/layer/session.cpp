@@ -10,7 +10,6 @@
 
 #include <dxgi1_4.h>
 
-#include "cheeky/cheeky_host.h"
 #include "log.h"
 #include "probe/cpu_load.h"
 #include "probe/cpu_placement.h"
@@ -23,7 +22,6 @@
 #include "probe/gpu_load.h"
 #include "probe/hang_watch.h"
 #include "probe/pass_census.h"
-#include "games/ace/replay_probe.h"
 #include "probe/vram_census.h"
 #include "quad/session_graphics.h"
 #include "xr.h"
@@ -33,6 +31,42 @@
 #include "layer/turbo.h"
 
 namespace simqvfr::layer {
+
+FocusImagesStart focus_images_start(ID3D12Device* device, ID3D12CommandQueue* queue) {
+    FocusImagesStart s;
+    s.device = device;
+    s.queue = queue;
+    s.ini = live.ini.c_str();
+    s.mode = experiment.replayProbe;
+    s.compose = experiment.replayCompose;
+    s.apiPath = experiment.apiPath;
+    s.post = experiment.replayPost;
+    s.dlss = experiment.replayDlss;
+    s.dlssScale = experiment.replayDlssFocusScale / 100.0;
+    s.boxFraction = experiment.replayFocusPercent / 100.0;
+    s.pixelScale = experiment.replayFocusScalePercent / 100.0;
+    if (experiment.replayCompose) {
+        // The API path takes [quad]'s sizes: the box a share of the (cropped) view the game renders, the focus views
+        // focus_percent x focus_density of the native eye wide, against the game's eye at periphery_scale.
+        const double box = std::clamp(experiment.box_x(), 0.05, 0.6);
+        const double eye = experiment.eyeScale * experiment.crop().kept_width();
+        const double k = eye > 0 ? experiment.views4Layout.focus / eye : box * 2;
+        s.boxFraction = box;
+        s.pixelScale = std::clamp(k / box, 0.5, 12.0);
+        // The same vertically: a crop keeps different shares of the eye's width and height, and the focus height may be
+        // set on its own.
+        const double boxY = std::clamp(experiment.box_y(), 0.05, 0.6);
+        const double eyeY = experiment.eyeScale * experiment.crop().kept_height();
+        const double kY = eyeY > 0 ? experiment.views4Layout.focusHeight / eyeY : boxY * 2;
+        s.boxFractionY = boxY;
+        s.pixelScaleY = std::clamp(kY / boxY, 0.5, 12.0);
+        if (device) {  // the session's start: for the live sizes (live_ini)
+            experiment.replayEyeShareX = eye;
+            experiment.replayEyeShareY = eyeY;
+        }
+    }
+    return s;
+}
 
 namespace {
 
@@ -141,6 +175,20 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
             logf("xrEnumerateViewConfigurationViews type=%d view=%u recommended=%ux%u max=%ux%u samples=%u", type, i,
                  views[i].recommendedImageRectWidth, views[i].recommendedImageRectHeight, views[i].maxImageRectWidth,
                  views[i].maxImageRectHeight, views[i].recommendedSwapchainSampleCount);
+    // A baseline run sized to match a QVFR run's periphery eyes in pixels ([experiment] baseline_match=WxH, written by
+    // the ACC test files from the QVFR run's log): the eye size it got next to the one it is meant to match.
+    if (XR_SUCCEEDED(r) && views && stereo) {
+        const std::wstring ini = experiment_ini();
+        wchar_t match[32] = {};
+        GetPrivateProfileStringW(L"experiment", L"baseline_match", L"", match, 32, ini.c_str());
+        unsigned mw = 0, mh = 0;
+        if (GetPrivateProfileIntW(L"experiment", L"baseline", 0, ini.c_str()) != 0 && swscanf_s(match, L"%ux%u", &mw, &mh) == 2) {
+            const uint32_t w = views[0].recommendedImageRectWidth, h = views[0].recommendedImageRectHeight;
+            const bool same = w == mw && h == mh;
+            logf("experiment: baseline eyes %ux%u, the QVFR run's periphery eyes %ux%u: %s", w, h, mw, mh,
+                 same ? "MATCH" : "DIFFER (the baseline isn't drawing the same pixels: set baseline_eye_scale to match)");
+        }
+    }
     return r;
 }
 
@@ -160,15 +208,21 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
         }
         hang_watch_arm(experiment.hangWatchSeconds);
         log_async(true);  // while the session runs, the game's threads don't wait on the log's disk writes
+        games::anticheat_session_check();  // a mod's game judged offline: its anti-cheat may be up by now
         game->session_created(experiment.probes);
         if (!experiment.probes)
             log_line("log-only probes and D3D12 trace off (probes=0)");
         if (binding && binding->type == XR_TYPE_GRAPHICS_BINDING_D3D11_KHR) {
             ID3D11Device* device = reinterpret_cast<const XrGraphicsBindingD3D11KHR*>(binding)->device;
             d3d11_capture_start(device, experiment.d3d11CaptureFrame);
+            // The focus-image path (a mod's focus_images table) composes on D3D12 only: a D3D11 game that took it gets
+            // no focus views (its eyes go out as drawn), and the log says why.
+            if (experiment.apiPath)
+                logf("session: %ls's mod offers focus images, a D3D12 path, but the game is D3D11: no QVFR this session "
+                     "(a D3D11 mod returns no focus_images table)",
+                     game->info()->name);
             if (experiment.views4ComposeD3D11 || game->observes_d3d11() || game->adapter_qvfr())
                 game->d3d11_session(device);
-            cheeky_session_d3d11(device);  // when Cheeky runs in this game (loads_cheeky)
             if (experiment.views4 || experiment.measure) {  // as D3D12 below: the overlay's GPU split and busiest thread
                 const SessionGraphics graphics{nullptr, nullptr, device};
                 if (LUID adapter{}; graphics.adapter_luid(adapter))
@@ -196,55 +250,10 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
                     pass_census_arm(experiment.passCensusFrame, 10);
                 }
             }
-            if (experiment.replayProbe) {  // API-level QVFR probes: G5 re-emission cost (1/2), R1 focus depth replay (3)
-                ReplayFocusSettings focusSettings;
-                focusSettings.boxFraction = experiment.replayFocusPercent / 100.0;
-                focusSettings.pixelScale = experiment.replayFocusScalePercent / 100.0;
-                if (experiment.replayCompose) {
-                    // The API path takes [quad]'s sizes: the box a share of the (cropped) view ACE renders, the focus
-                    // views focus_percent x focus_density of the native eye wide, against ACE's eye at periphery_scale.
-                    const double box = std::clamp(experiment.box_x(), 0.05, 0.6);
-                    const double eye = experiment.eyeScale * experiment.crop().kept_width();
-                    const double k = eye > 0 ? experiment.views4Layout.focus / eye : box * 2;
-                    focusSettings.boxFraction = box;
-                    focusSettings.pixelScale = std::clamp(k / box, 0.5, 12.0);
-                    // The same vertically: a crop keeps different shares of the eye's width and height, and the focus
-                    // height may be set on its own.
-                    const double boxY = std::clamp(experiment.box_y(), 0.05, 0.6);
-                    const double eyeY = experiment.eyeScale * experiment.crop().kept_height();
-                    const double kY = eyeY > 0 ? experiment.views4Layout.focusHeight / eyeY : boxY * 2;
-                    focusSettings.boxFractionY = boxY;
-                    focusSettings.pixelScaleY = std::clamp(kY / boxY, 0.5, 12.0);
-                    experiment.replayEyeShareX = eye;  // for the live sizes (live_ini)
-                    experiment.replayEyeShareY = eyeY;
-                }
-                focusSettings.saveFirst = experiment.replaySaveFirst;
-                focusSettings.saveEvery = experiment.replaySaveEvery;
-                focusSettings.saveCount = experiment.replaySaveCount;
-                focusSettings.allTargets = experiment.replayAllTargets;
-                focusSettings.tiles = experiment.replayTiles;
-                focusSettings.fog = experiment.replayFog;
-                focusSettings.shadows = experiment.replayShadows;
-                focusSettings.transparents = experiment.replayTransparents;
-                focusSettings.atmosphere = experiment.replayAtmosphere;
-                focusSettings.costAb = experiment.replayCostAb;
-                focusSettings.sky = experiment.replaySky;
-                focusSettings.tyres = experiment.replayTyres;
-                focusSettings.depthFade = experiment.replayDepthFade;
-                focusSettings.flagsWidth = experiment.replayFlagsWidth;
-                focusSettings.fixation = experiment.replayFixation;
-                focusSettings.gpuSteps = experiment.replayGpuSteps;
-                focusSettings.maskAb = experiment.replayMaskAb && experiment.replayGpuSteps;
-                focusSettings.recordTiming = experiment.replayRecordTiming;
-                focusSettings.cullProbe = experiment.replayCullProbe;
-                focusSettings.cull = experiment.replayCull;
-                focusSettings.diag = experiment.replayDiag;
-                focusSettings.diagMode = experiment.replayDiagMode;
-                focusSettings.post = experiment.replayPost;
-                focusSettings.dlss = experiment.replayDlss;
-                focusSettings.dlssScale = experiment.replayDlssFocusScale / 100.0;
-                replay_probe_start(d3d12->device, experiment.replayProbe, d3d12->queue, focusSettings);
-            }
+            // The focus views drawn by the game's adapter at the D3D12 level (quad/focus_images.h; ACE's API path):
+            // cost probes (1/2) or the focus views (3).
+            if (FocusImages* images = experiment.replayProbe ? focus_images() : nullptr)
+                images->start(focus_images_start(d3d12->device, d3d12->queue));
             if (experiment.d3d12Debug)
                 d3d12_debug_attach(d3d12->device);
             std::lock_guard guard(quad.mutex);
@@ -260,7 +269,6 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
                 cpu_load_start();
                 cpu_placement_start();
             }
-            cheeky_session(d3d12->device, d3d12->queue);
         }
     }
     return r;
@@ -361,6 +369,8 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         quad.appChain = quad.outChain = XR_NULL_HANDLE;
         quad.appImages.clear();
         quad.outImages.clear();
+        quad.fgEyes.clear();
+        quad.fgLast = quad.fgSubmitted = UINT32_MAX;
         quad.outPending = {};
         quad.outDensity = {};
         quad.device = nullptr;
@@ -392,7 +402,6 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         gaze.attached = false;
         gaze.appSyncs = 0;
     }
-    cheeky_session(nullptr, nullptr);
     log_line("xrDestroySession");
     return next.DestroySession(session);
 }
@@ -409,8 +418,7 @@ bool turbo_armed(const XrFrameWaitInfo* info, const XrFrameState* state) {
     const bool vectorXr = experiment.vectorXrLoaded ||
                           turbo_frames_generated(gameBegins.load(std::memory_order_relaxed),
                                                  gameEnds.load(std::memory_order_relaxed));
-    const TurboBlock b = turbo_block(wanted, experiment.cpuSettings, wanted && frame_generation_set(), vectorXr,
-                                     (info && info->next) || state->next);
+    const TurboBlock b = turbo_block(wanted, experiment.cpuSettings, vectorXr, (info && info->next) || state->next);
     if (b != turboShown) {
         // Off from the start is the default: said once at load (config.cpp), not here.
         log_line(turbo_log_line(b));
@@ -750,6 +758,8 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
             quad.appChain = quad.outChain = XR_NULL_HANDLE;
             quad.appImages.clear();
             quad.outImages.clear();
+            quad.fgEyes.clear();
+            quad.fgLast = quad.fgSubmitted = UINT32_MAX;
             quad.outPending = {};
             quad.outDensity = {};
             quad.appAcquired = 0;

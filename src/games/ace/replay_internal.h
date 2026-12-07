@@ -13,6 +13,7 @@
 //   replay_cull.cpp         focus culling's record: ACE's instance visibility pass again for the focus views
 //   replay_samples.cpp      samples: twins and their eye references read back, saved as pictures, compared
 //   replay_shaders.h        the HLSL sources of our compute passes and our slot / descriptor layout constants
+//   replay_mirror.cpp       the mirror of ACE's shader-visible heap our lists run on (hooks from instance creation)
 #pragma once
 
 #include "replay_probe.h"
@@ -24,6 +25,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -157,9 +159,12 @@ struct Stream {
     uint64_t eyeState = 0;                     // the live size this list records with (0: off), taken at its Reset
     uint64_t eyeOut = 0;                       // and the region after the game's DLSS upscale (eye_out), taken with it
     float eyeBias = 0;                         // the periphery texture bias this list records with (0: off), taken with it
+    bool eyeFix = false;                       // the right eye's previous projection corrected (fixNow), taken with it
+    bool eyeOwn = false;                       // the right eye's own haze (ownNow), taken with it
+    bool eyeSky = false;                       // and its own sky (skyNow), taken with it
     struct EyePatch {
         D3D12_GPU_VIRTUAL_ADDRESS from, to;
-        int mode;    // 0 pass constants, 1 tile culling, 2 normal reconstruction, 3 deferred shadows, 4 velocity packing
+        int mode;    // 0 pass constants (8: the sky's, without the own haze; 9: the sky's right half, voxelGrid1 as its fog), 1 tile culling, 2 normal reconstruction, 3 deferred shadows, 4 velocity packing
         float w, h;  // mode 0: the list's live view size
     };
     std::vector<EyePatch> eyePatches;
@@ -223,6 +228,9 @@ struct Stream {
         cbv1Root = cbv5Root = sceneRoot = nullptr;
         eyeState = eyeOut = 0;
         eyeBias = 0;
+        eyeFix = false;
+        eyeOwn = false;
+        eyeSky = false;
         eyePatches.clear();
     }
     template <class T> void put(const T& v) {
@@ -337,6 +345,12 @@ struct Focus {
     // before retired on a change
     ComPtr<ID3D12DescriptorHeap> gameHeap;
     UINT heapSize = 0, increment = 0;
+    // The mirror of gameHeap (replay_mirror.h), null without one: our lists and passes run on it, our slots reserved in
+    // it. Read by emit without the lock: the heaps (raw, held by gameHeap / mirror) and ACE's GPU range with the
+    // mirror's offset from it.
+    ComPtr<ID3D12DescriptorHeap> mirror;
+    std::atomic<ID3D12DescriptorHeap*> mirrorAce{nullptr}, mirrorHeap{nullptr};
+    std::atomic<UINT64> aceGpuLo{0}, aceGpuHi{0}, mirrorOffset{0};
     // gameHeap's CPU range, for the descriptor hooks' check without the lock (0, 0: none yet)
     std::atomic<SIZE_T> heapCpuLo{0}, heapCpuHi{0};
     D3D12_GPU_DESCRIPTOR_HANDLE bindlessBase{};  // root table 18 as ACE's stereo scene lists set it
@@ -361,6 +375,11 @@ struct Focus {
     SIZE_T maxWritten = 0;                          // the highest index the game wrote in the bindless range
     SIZE_T maxUavWritten = 0;                       // the highest it wrote below the bindless range (the UAV table)
     bool collision = false;
+    // The game's writes into its bindless range, for the window's "replay heap" line (absolute indices; lo > hi: none)
+    UINT winLo = 0xFFFFFFFFu, winHi = 0;
+    uint64_t winWrites = 0;
+    uint64_t clashWrites = 0;  // the game's writes into our slots since the first one (focus tiles stay off)
+    UINT clashHi = 0;          // the highest of our slots it wrote
     std::unordered_map<ID3D12PipelineState*, int> psoKinds;  // 0 none, 1 tileFrustums, 2 tiledCulling, 3/4 fog
     // psoKinds is keyed by address and read from the pipeline's name once. The game makes its pipelines again on a
     // DLSS mode change, and a new pipeline at a freed one's address took the old answer (05:26 run: tiledCulling no
@@ -397,7 +416,25 @@ struct Focus {
     bool shadowBroken = false, shadowReady = false;
     std::atomic<uint64_t> shadowReplays{0};
     // R2c: SRVs the game made of its render targets (CPU handle -> resource, view), for the OIT composite's tables
+    // A record goes when the game writes anything else at its handle (forget_view_records): records of the game's
+    // ring copies of old views used to pile up to the cap (8192) and the views of targets made again after a live
+    // settings change (ACE's LOD / mirror options, 2026-12-05 22:57 run) were never recorded: post, atmosphere, fog
+    // and OIT stayed off until a restart.
     std::unordered_map<SIZE_T, std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>> srvInfo;
+    SIZE_T srvIncrement = 0;  // the CBV/SRV/UAV handle step (set by the first descriptor hook)
+    // per window (the "view records" line): made by the game, copied, forgotten (overwritten), refused at the cap
+    std::atomic<uint64_t> srvMade{0}, srvCopied{0}, srvForgotten{0}, srvRefused{0};
+    std::atomic<size_t> srvRecords{0};  // srvInfo.size(), read without the lock (hooks skip work when none)
+    // Records outside the game's shader-visible heap (its CPU-only heaps: copy sources, found by name) are kept
+    // oldest-first and the oldest go past kSrvOffHeapCap, except the newest record of each resource (by-name lookups
+    // find every live resource). ACE makes ~4800 views a window at handles it never writes again (bright7 run
+    // 2026-12-06 00:48: table full after ~3 min with overwrite tracking alone).
+    std::deque<std::pair<SIZE_T, uint64_t>> srvOffOrder;  // (handle, its record's number), oldest first
+    std::unordered_map<SIZE_T, uint64_t> srvOffNumber;      // the handle's current record number
+    std::unordered_map<ID3D12Resource*, SIZE_T> srvNewest;  // a resource's newest off-heap record
+    uint64_t srvNextNumber = 1;
+    std::atomic<uint64_t> srvMadeInHeap{0}, srvEvicted{0};
+    std::atomic<uint64_t> views3dEvicted{0};  // per window: 3D textures let go of to make room (views3d full)
     std::atomic<uint64_t> monoReplays{0}, oitReplays{0};
     // per frame (logged at sample frames): per-eye lists taken by eye, replayed by eye, unfit, broken (draws < 0)
     std::atomic<uint32_t> monoTaken[2]{}, monoDone[2]{}, monoUnfit{0}, monoBroken{0}, monoOit{0}, monoMixed{0}, monoInStereo[2]{},
@@ -408,6 +445,7 @@ struct Focus {
     ComPtr<ID3D12PipelineState> atmoPso[2];  // 2D, 3D
     ComPtr<ID3D12Resource> atmo[8];
     ID3D12Resource* atmoGame[8] = {};
+    D3D12_SHADER_RESOURCE_VIEW_DESC atmoGameView[8] = {};  // ACE's own views of them
     float eyeCentre[2][2] = {};
     // The focus box's centre off each eye's forward axis, in the eye's NDC (the gaze): asked for by the layer
     // (replay_probe_set_gaze), taken at the frame's end for the next frame's lists (every pass of a frame uses one
@@ -430,6 +468,35 @@ struct Focus {
     // our low-res sky maps and the upscaling intermediates, per eye [in low, out low, in intermediate, out
     // intermediate] (SRV at slot 112 + 8 e + 2 k, UAV + 1); our grid constants.
     ComPtr<ID3D12Resource> atmoSkyWork[2][4];
+    // The right-eye match (replay_right_atmo, focus_right_atmo_on). ACE's single-pass stereo scene draws name ONE set of
+    // atmosphere maps, eye 0's, for both eyes: its sky shader reads the sky maps at each eye's own screen place, its
+    // scene shaders the 3D maps (and the fog grid) at (SV_Position - row 84.xy) / row 84.zw, clamped, so its right eye
+    // gets eye 0's last column. Our right focus view read our LEFT box's maps instead: 30% brighter (45% on the sky),
+    // 2026-12-06 bright1 run. atmoRight: set 2, eye 0's camera through the right box (maps 0-3 like atmo[0-3], its sky
+    // work textures); the right half of the focus sky draws names its sky maps (Substitution::skyRight). atmoWide: our
+    // eye-0 3D maps widened, the last column ACE's eye-0 edge (kEdgeColumnShader). Frames: when last made.
+    ComPtr<ID3D12Resource> atmoRight[4], atmoRightWork[4], atmoWide[2];
+    ComPtr<ID3D12PipelineState> edgePso;
+    bool atmoRightMade = false, atmoWideMade = false, atmoRightBroken = false;
+    std::atomic<uint64_t> atmoRightFrame{UINT64_MAX}, atmoWideFrame{UINT64_MAX};
+    // The right eye's own haze (fix B, replay_right_eye_own, focus_right_own_on): ACE's right eye given its own data
+    // instead of eye 0's clamped edge (it came out ~10% darker than the left, every bright1/bright2 picture). Side-by-side
+    // [eye 0 | eye 1] copies, each frame: own[0] / own[1] ACE's 3D in / out-scatter (_0 | _1), own[2] / own[3] ours
+    // (left box | right box), own[4] ACE's fog (voxelGrid0 | 1), own[5] ours (our grids 0 | 1). ACE's stereo scene draws
+    // read own[0], own[1], own[4] through their constants copy (eye_record, 84.z doubled), from descriptors in ACE's
+    // own heap (kOwnAceSrv..+2: our reserved block, watched: replay_mirror_watch); the focus stereo draws own[2, 3, 5].
+    ComPtr<ID3D12Resource> own[6];
+    ComPtr<ID3D12PipelineState> sbsPso;
+    bool ownMade = false, ownBroken = false;
+    // Fix D's own mode: ACE's voxelGrid1 at kOwnAceFogSrv in ACE's own heap (our reserved block, watched); ACE's stereo
+    // sky draw drawn per half, the right half's constants naming it (76.w).
+    bool ownSkyMade = false;
+    // Fix D's match: eye 0's grid (voxelGrid0) resampled through the right box (SRV kRightFogSrv, UAV kRightFogUav of
+    // the fog UAV block), made each frame by the fog resample when asked.
+    ComPtr<ID3D12Resource> fogRight;
+    bool fogRightBroken = false;
+    std::atomic<uint64_t> fogRightFrame{UINT64_MAX};
+    std::atomic<uint64_t> ownAtmoFrame{UINT64_MAX}, ownFogFrame{UINT64_MAX};
     ComPtr<ID3D12PipelineState> atmoGridPso;
     ComPtr<ID3D12Resource> atmoGridConstants;
     UINT atmoGridSlot = 0;
@@ -593,6 +660,11 @@ struct RecordTiming {
 
 // What a replay changes: its viewports and scissors (all of them), root-1 addresses (by the stream's order) and the
 // targets it binds (the game's CPU handles -> ours).
+// A focus sky draw drawn per half (Substitution::skyRight): for pass constants `mine`, the left half's (0: `mine`) and
+// the right half's.
+struct SkySplit {
+    D3D12_GPU_VIRTUAL_ADDRESS mine = 0, left = 0, right = 0;
+};
 struct Substitution {
     const D3D12_VIEWPORT* viewports = nullptr;
     const D3D12_RECT* scissors = nullptr;
@@ -602,6 +674,9 @@ struct Substitution {
     const std::vector<std::pair<SIZE_T, SIZE_T>>* targets = nullptr;
     const std::vector<std::pair<UINT64, UINT64>>* tables = nullptr;  // descriptor tables (GPU handles) -> ours
     const std::vector<std::pair<UINT64, UINT64>>* skyTables = nullptr;  // root 4 -> ours, only around sky draws
+    // The right-eye match: a sky draw drawn per half (SkySplit), the right half naming eye 0's sky maps made for the
+    // right box; with the own haze, both halves without it.
+    const std::vector<SkySplit>* skyRight = nullptr;
     int skip = 0;  // replay_cull_probe (diagnostic): 1 the indirect draws left out, 2 the direct draws
     // Focus culling: the game's indirect command buffer -> ours, and vertex buffer views inside its visible-instances
     // buffer -> the same place in ours.
@@ -628,6 +703,22 @@ struct EyeLive {
     // surfaces (fences, lattices) average to a light solid shade at the periphery's low resolution and are see-through
     // in the sharper focus views; a sharper periphery makes the two agree. `biasNow`: taken at a frame's end.
     std::atomic<float> match{0}, mipBias{0}, biasNow{0};
+    // The right eye's vertical jitter given the left's sign (kPatchShader's flipRightY): asked
+    // (replay_dlss_right_jitter_y_flip), and as a frame's end took it (with DLSS on and the copies ready). With it ACE's
+    // stereo scene draws read our copy.
+    std::atomic<bool> rightFlipY{false}, fixNow{false};
+    std::atomic<bool> ownNow{false};  // the right eye's own haze in effect (focus_right_own_on, taken at a frame's end)
+    std::atomic<bool> skyNow{false};  // and its own sky fog (fix D own: ACE's stereo sky draw per half)
+    std::atomic<uint64_t> skySplits{0};  // ACE's sky draws drawn per half
+    std::atomic<uint64_t> stereoOther{0};  // stereo draws with root 1 bound outside ACE's scene root (not ours)
+    std::atomic<uint64_t> fixDraws{0};  // stereo scene draws that read our copy for it alone (eye_apply)
+    // Detailed logs: ACE's pass constants as given and as our copy has them, for one list a frame over kDumps frames
+    // (eye_record copies them to dumpRead; a frame's end logs each once its frame is kDumpAge old).
+    static constexpr int kDumps = 8, kDumpAge = 8;
+    ComPtr<ID3D12Resource> dumpRaw, dumpRead;  // kDumps x 2 KB (UAV), kDumps x 4 KB (readback, mapped)
+    const uint8_t* dumpMapped = nullptr;
+    std::atomic<int> dumpLeft{0}, dumpBursts{0};
+    std::atomic<uint64_t> dumpFrame{UINT64_MAX}, dumpAt[kDumps] = {};
     ComPtr<ID3D12Resource> constants;  // our copies: kEyeSlots x kSlotBytes
     ComPtr<ID3D12PipelineState> pso;   // kEyeShader
     std::atomic<uint32_t> nextSlot{0};
@@ -658,6 +749,10 @@ struct EyeOut {
 // ---- Defined in replay_probe.cpp
 extern ComPtr<ID3D12Device> device;
 extern thread_local bool inReplay;  // our own calls into a list: the hooks pass them through
+// Which of our recordings this thread is in (set by gpu_stamp and the few lists that take no stamp): named in the
+// "Close ... failed" line, so a list of ours the runtime refuses says which step recorded it.
+extern thread_local const char* replayStep;
+const char* step_name(uint8_t kind);
 extern ExecuteFn executeOriginal;
 extern UavFn uavViewOriginal;  // our own UAVs go straight to it (the hook takes focus.lock)
 extern Focus focus;
@@ -672,10 +767,31 @@ extern std::atomic<uint64_t> listsReplayed, callsReplayed, drawsReplayed, replay
 // 1 the depth-fade remap off, 2 the OIT composite not replayed, 4 per-eye lists not replayed, 8 per-eye lists of at
 // most 4 draws (the particles' OIT lists) not replayed, 16 the flags pass's viewports not widened.
 extern std::atomic<unsigned> liveDiag;
+// The right-eye brightness diagnostic ([experiment] ace_brightness_steps=1, Ctrl+Alt+B steps; replay_probe.cpp
+// bright_step). Bits: 1 eye 0's focus fog grid resampled through the RIGHT eye's box, 2 eye 0's focus scattering and
+// sky maps made for the RIGHT eye's box (ACE's stereo lists read eye 0's for both eyes), 4 our fog grid not used
+// (ACE's own index), 8 our scattering and sky maps not used (ACE's own).
+extern std::atomic<unsigned> brightTest;
+// The right-eye match ([experiment] replay_right_atmo, default 1; ace_brightness_steps=2: Ctrl+Alt+B turns it off/on).
+extern std::atomic<bool> rightAtmo;
+inline bool focus_right_atmo_on() { return rightAtmo.load(std::memory_order_relaxed); }
+// The right eye's own haze (fix B, [experiment] replay_right_eye_own, default 0; ace_brightness_steps=3: Ctrl+Alt+B
+// turns it off/on). Asked: rightOwn; in effect this frame (asked, made, ACE's slots still ours): eyeLive.ownNow.
+extern std::atomic<bool> rightOwn;
+inline bool focus_right_own_on() { return rightOwn.load(std::memory_order_relaxed); }
+// Fix D, the fog over the right eye's sky ([experiment] replay_right_sky_fog, default 1). ACE's sky shader reads the
+// fog grid (76.w) at each eye's own screen uv; its stereo draw names eye 0's grid for both eyes, and so did our focus
+// sky for both boxes: the right focus box got the LEFT box's resample of it (bright5: right focus sky 1.09 / 1.33 of
+// ACE's). 0 off (as bright4); 1 match: the right half of the focus sky reads eye 0's grid resampled through the RIGHT
+// box (where ACE's right eye reads it); 2 own: ACE's right sky half and the right focus box read voxelGrid1 (ACE's
+// right eye's own grid). The bright6 sweep (ace_brightness_steps=4) steps through them.
+extern std::atomic<int> rightSkyFog;
 extern RecordTiming recordTiming;
 extern thread_local uint64_t skyCheckTicks, emitOps;
 extern std::atomic<int> cullProbePhase;
 extern EyeLive eyeLive;
+// kPatchShader's flipRightY.
+inline uint32_t right_eye_fix_flags() { return eyeLive.rightFlipY.load(std::memory_order_relaxed) ? 1u : 0u; }
 
 std::string debug_name(ID3D12Resource* r);  // here: called per draw (eye_apply) and per SRV write (tile_view_kind)
 void gpu_stamp(List* l, uint8_t kind);
@@ -704,6 +820,20 @@ bool miss_allowed(int& epoch, int& count, int limit);  // the rate-limited "why 
 size_t sweep_released(bool* used);
 bool slots_writable();
 void focus_rebuild(const char* why);
+// Under focus.lock: our records of the game's shader views at dest .. dest + count - 1 go (the game wrote there).
+void forget_view_records(SIZE_T dest, UINT count);
+// Under focus.lock: a record of the game's shader view at `handle` (cap, the oldest off-heap ones evicted). False when
+// refused (full).
+bool put_view_record(SIZE_T handle, const std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>& info);
+size_t view_records_off_heap();
+// Under focus.lock: the OIT composite's input without a twin: its target views watched ("OIT target list").
+void watch_oit_target(ID3D12Resource* r);
+// Under focus.lock: twins of a game target the OIT composite reads, from a target view of it seen (false: none / failed).
+bool focus_oit_twins(ID3D12Resource* game);
+// Under focus.lock: off-heap record numbers of records erased elsewhere (the release sweeps) go too.
+void prune_view_numbers();
+constexpr size_t kSrvOffHeapCap = 6144;
+constexpr size_t kSrvRecordCap = 16384;  // our records of the game's shader views (live ones only: far below)
 bool focus_prepare(const Stream& s);
 Replay* acquire_replay();                         // under focus.lock
 void add_pending(List* gameList, Replay* r);      // under focus.lock
@@ -713,8 +843,17 @@ void focus_centres(float (&centre)[2][2]);        // under focus.lock
 void focus_record(List* gameList, const Stream& s, bool mono = false);
 
 // ---- replay_lighting.cpp
+// Index `index` of the heap our lists run on: the mirror when there is one, else ACE's heap (our own descriptors are
+// written and our tables set here).
 D3D12_CPU_DESCRIPTOR_HANDLE game_cpu(UINT index);
 D3D12_GPU_DESCRIPTOR_HANDLE game_gpu(UINT index);
+// Index `index` of ACE's own heap (what ACE wrote: the descriptor hooks' maps are keyed by its handles).
+D3D12_CPU_DESCRIPTOR_HANDLE ace_cpu(UINT index);
+D3D12_GPU_DESCRIPTOR_HANDLE ace_gpu(UINT index);
+// The heap our lists set (the mirror, else ACE's); a table ACE set, as our lists set it (moved into the mirror when it
+// is in ACE's heap). Lock-free: emit calls them.
+ID3D12DescriptorHeap* list_heap();
+D3D12_GPU_DESCRIPTOR_HANDLE listed(D3D12_GPU_DESCRIPTOR_HANDLE aceTable);
 void structured_views(ID3D12Resource* r, UINT elements, UINT stride, UINT uavSlot, UINT srvSlot);
 const Twin* scene_depth_twin();
 D3D12_RESOURCE_STATES rest_of(ID3D12Resource* r, D3D12_RESOURCE_STATES otherwise);
@@ -737,6 +876,8 @@ void focus_post_record(List* gameList, const Stream& s);
 
 // ---- replay_eye_live.cpp
 bool eye_ready();
+// A frame's end: one dump of ACE's pass constants (EyeLive::dumpRead slot k, from frame `at`) logged.
+void eye_dump_log(int k, uint64_t at);
 Replay* eye_acquire();
 void eye_record(List* gameList, const Stream& s);
 // The region of a borrowed eye image in use (the live periphery); `output`: an image after the game's DLSS (its output size).

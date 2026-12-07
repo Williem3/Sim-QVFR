@@ -7,7 +7,6 @@
 #include <utility>
 #include <vector>
 
-#include "games/ace/replay_probe.h"
 #include "input/hotkeys.h"
 #include "lang.h"
 #include "log.h"
@@ -104,8 +103,8 @@ void optimize_start(int64_t now) {
          limits.floor.density, limits.floor.width, limits.ceiling.periphery, limits.ceiling.density);
 }
 
-// The budget is the period xrWaitFrame gives ACE: with Cheeky's frame generation already the multiplied
-// one, so `in` leaves frame generation off. The GPU time is the whole GPU's per ACE frame (frame
+// The budget is the period xrWaitFrame gives ACE.
+// The GPU time is the whole GPU's per ACE frame (frame
 // generation, the composition and the runtime's compositor too) when the load sampler has it, else ACE's
 // own queue (90th percentile).
 QvfrWindow optimize_window() {
@@ -216,12 +215,27 @@ void frame_capture_poll() {
     if (!experiment.d3d11CaptureHotkey && !experiment.pixCaptureHotkey && !experiment.replayCensusHotkey &&
         !experiment.framegen)
         return;
-    const bool held = hotkey_held(HotkeyAction::FrameCapture);
+    framegen_sweep_poll();  // framegen_sweep=1: its step and capture when due
+    // Frame generation's glitch capture (framegen_capture=1) takes the key whether or not the game's window is in front:
+    // the ace-framegen3 run's press saved nothing and left no line (ACE's window not the foreground one, the likely
+    // reason); each press logged with that.
+    bool focused = true;
+    const bool held = experiment.framegen && framegen_capture_on() ? hotkey_held_anywhere(HotkeyAction::FrameCapture, focused)
+                                                                   : hotkey_held(HotkeyAction::FrameCapture);
     const bool pressed = held && !frameCaptureHotkeyHeld;
     frameCaptureHotkeyHeld = held;
+    if (pressed && experiment.framegen)
+        logf("framegen: the frame capture hotkey pressed (the game's window %s)",
+             focused ? "in front" : "not in front: taken for frame generation's capture all the same");
+    if (!focused) {  // the rest only with the game's window in front, as before
+        if (pressed)
+            framegen_dump();
+        return;
+    }
     // replay_census_hotkey (ACE's API path, development builds): the next two frames' draws by pipeline into the log,
     // and ACE's eye image with the composed output into the logs folder's captures.
-    if (pressed && experiment.replayCensusHotkey && replay_probe_census(2)) {
+    FocusImages* images = pressed && experiment.replayCensusHotkey ? focus_images() : nullptr;
+    if (images && images->census(2)) {
         frameCensusCapture = frameCensusBurst;
         profile_notice(L"Draw census: written to the log, eye images to captures", 2500);
     }

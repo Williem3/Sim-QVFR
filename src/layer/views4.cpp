@@ -14,7 +14,6 @@
 #include "probe/d3d11_compose_timer.h"
 #include "probe/d3d11_capture.h"
 #include "probe/gpu_frame_timer.h"
-#include "games/ace/replay_probe.h"
 #include "quad/compositor.h"
 #include "quad/focus_shape.h"
 #include "quad/focus_quad.h"
@@ -152,6 +151,23 @@ void views4_compose() {
              eyes[0].focusTan[2], quad.v4Extent[0].width, quad.v4Extent[0].height);
 }
 
+// Frame generation (layer/framegen_d3d12.cpp): output image `index`'s eyes as composed, and that it is the last.
+void framegen_record(uint32_t index, const EyeComposition (&eyes)[2]) {
+    if (quad.fgEyes.size() < quad.outImages.size())
+        quad.fgEyes.resize(quad.outImages.size());
+    if (index >= quad.fgEyes.size())
+        return;
+    Quad::FgEyes& r = quad.fgEyes[index];
+    for (int e = 0; e < 2; ++e) {
+        std::memcpy(r.outerTan[e], eyes[e].outerTan, sizeof(r.outerTan[e]));
+        std::memcpy(r.focusTan[e], eyes[e].focusTan, sizeof(r.focusTan[e]));
+        std::memcpy(r.rotation[e], eyes[e].rotation, sizeof(r.rotation[e]));
+    }
+    r.feather = eyes[0].feather;
+    r.focus = eyes[0].focusTan[1] > eyes[0].focusTan[0];
+    quad.fgLast = index;
+}
+
 // P3, the API-level path (replay_compose): ACE renders only its two eyes (single-pass stereo); the replay probe has
 // drawn both focus views into its own image. Each eye: the outer view is ACE's eye (its half of the image, over the
 // FOV it was located with), the focus view the probe's image (its half), over the box centred on the eye's forward
@@ -160,17 +176,20 @@ void replay_compose() {
     quad.v4Composed = false;
     if (!quad.outChain || quad.appAcquired >= quad.appImages.size() || !quad.v4FovValid)
         return;
-    ID3D12Resource* focusImage = nullptr;
-    D3D12_RESOURCE_STATES focusState{};
-    double box = 0;
-    float gazeNdc[2][2] = {};  // each eye's box centre off its forward axis, as this frame's focus image was drawn
-    double boxY = 0;
-    replay_probe_eye_allow(false);  // until this frame is composed: the uncomposed fallback shows ACE's whole image
-    if (!replay_probe_focus_image(focusImage, focusState, box, gazeNdc, &boxY))
+    FocusImages* images = focus_images();
+    if (!images)
+        return;
+    images->eye_allow(false);  // until this frame is composed: the uncomposed fallback shows ACE's whole image
+    FocusImage focus;
+    if (!images->focus_image(focus))
         return;  // no focus image yet: ACE's eyes go to the headset as they are
+    ID3D12Resource* focusImage = focus.image;
+    const D3D12_RESOURCE_STATES focusState = static_cast<D3D12_RESOURCE_STATES>(focus.state);
+    const double box = focus.box, boxY = focus.boxY;
+    const float (&gazeNdc)[2][2] = focus.offset;  // each eye's box centre off its forward axis, as this frame was drawn
     // The live periphery: the share of ACE's eye image this frame was drawn into (its top left).
     float eyeX = 1, eyeY = 1;
-    replay_probe_eye_region(eyeX, eyeY);
+    images->eye_region(eyeX, eyeY);
     ID3D12Resource* app = quad.appImages[quad.appAcquired];
     EyeComposition eyes[2] = {};
     const HelmetSettings& helmet = helmetSettings;
@@ -222,9 +241,9 @@ void replay_compose() {
         return;
     }
     ID3D12Resource* out = quad.outImages[outIndex];
-    replay_probe_gpu_scope(true);
+    images->gpu_scope(true);
     const bool ok = quad.compositor.capture_outer(app) && quad.compositor.compose(focusImage, out, eyes, focusState);
-    replay_probe_gpu_scope(false);
+    images->gpu_scope(false);
     int burstIndex = 0;
     if (frame_census_take_capture(burstIndex) && ok)  // the draw census hotkey: ACE's eyes, the focus views, the output
         views4_census_capture(app, focusImage, focusState, out, burstIndex);
@@ -248,7 +267,8 @@ void replay_compose() {
         return;
     }
     quad.v4Composed = true;
-    replay_probe_eye_allow(true);
+    framegen_record(outIndex, eyes);
+    images->eye_allow(true);
     views4_helmet_layer(helmet, helmetFrame, eyes, nullptr);
     if (quad.composed++ == 0)
         logf("replay compose: first composed frame: eye 0 outer tangents %.3f/%.3f/%.3f/%.3f, focus +-%.3f x +-%.3f "
@@ -343,6 +363,8 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             if (quad.v4Composed && proj->views[0].subImage.swapchain == quad.appChain) {
                 // The composed output (at its density's size), with ACE's own pose and FOV for each eye.
                 quad.v4Composed = false;
+                quad.fgSubmitted = quad.fgLast;  // frame generation: this frame's image (framegen_d3d12.cpp)
+                quad.fgSubmittedFrame = endFrames;
                 for (uint32_t v = 0; v < 2; ++v) {
                     log_submitted_fov(v, copy[v].fov, quad.v4SubmitFov[v]);
                     // The FOV the output was composed over (ACE's rendered projection), which is what

@@ -17,6 +17,32 @@ namespace simqvfr::replay_detail {
 
 // At the game's Close of the list with oitComposite (one full-target draw): again on our twins, with its three tables
 // (accumulation, reveal, flags: fixed descriptors, not bindless) pointing at our views of our twins (slots 29-31).
+// Under focus.lock: why the OIT composite's input has no twin, for its "not replayed" line: the game's resource (size,
+// format, samples), whether a render-target view of ours names it (a list drawing into it was seen), and the twins of
+// the same name (another resource: the game made it again). settings2 run 2026-12-06 10:12: after the first live
+// settings change, "no twin of oitAccumulation" at every OIT composite until the end.
+static std::string oit_missing_twin(ID3D12Resource* r) {
+    watch_oit_target(r);
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    const std::string name = debug_name(r);
+    size_t rtvs = 0;
+    for (const auto& [h, v] : focus.views)
+        rtvs += v.resource.Get() == r;
+    std::string text = name + " (" + std::to_string(d.Width) + "x" + std::to_string(d.Height) + ", format " +
+                       std::to_string(static_cast<int>(d.Format)) + ", " + std::to_string(d.SampleDesc.Count) +
+                       " sample(s); " + std::to_string(rtvs) + " target view(s) of it seen; twins named so:";
+    size_t same = 0;
+    for (const auto& [game, t] : focus.twins)
+        if (t.name == name) {
+            ++same;
+            text += " " + std::to_string(t.gameDesc.Width) + "x" + std::to_string(t.gameDesc.Height) + " s" +
+                    std::to_string(t.gameDesc.SampleDesc.Count);
+        }
+    text += same ? "" : " none";
+    text += "; " + std::to_string(focus.twins.size()) + " twins in all)";
+    return text;
+}
+
 void focus_oit_record(List* gameList, const Stream& s) {
     Replay* r = nullptr;
     std::vector<std::pair<SIZE_T, SIZE_T>> focusTargets;
@@ -37,15 +63,18 @@ void focus_oit_record(List* gameList, const Stream& s) {
         std::string why;
         for (UINT k = 1; k <= 3 && ok; ++k) {
             const UINT64 g = s.oitTables[k].ptr;
-            const auto info = g >= heapGpu ? focus.srvInfo.find(game_cpu(static_cast<UINT>((g - heapGpu) / focus.increment)).ptr)
+            const auto info = g >= heapGpu ? focus.srvInfo.find(ace_cpu(static_cast<UINT>((g - heapGpu) / focus.increment)).ptr)
                                            : focus.srvInfo.end();
-            const auto twin = info == focus.srvInfo.end() ? focus.twins.end() : focus.twins.find(info->second.first.Get());
+            auto twin = info == focus.srvInfo.end() ? focus.twins.end() : focus.twins.find(info->second.first.Get());
+            if (twin == focus.twins.end() && info != focus.srvInfo.end() && focus.settings.oitOwnTwins &&
+                focus_oit_twins(info->second.first.Get()))
+                twin = focus.twins.find(info->second.first.Get());
             if (twin == focus.twins.end()) {
                 why = info == focus.srvInfo.end()
                           ? "table " + std::to_string(k) + "'s view (heap index " +
                                 std::to_string((g - heapGpu) / focus.increment) + ") wasn't seen; " +
                                 std::to_string(focus.srvInfo.size()) + " render-target views known"
-                          : "no twin of " + debug_name(info->second.first.Get());
+                          : "no twin of " + oit_missing_twin(info->second.first.Get());
                 ok = false;
                 break;
             }
@@ -130,6 +159,21 @@ void focus_blur_record(List* gameList) {
         focus.centresKnown && twin) {
         colour = twin->focus.Get();
         focus_centres(centre);
+        // (the game's looked for again now and then: frame generation's glass mask reads it, which may change alone)
+        static uint32_t blurLooks = 0;
+        if (!focus.blur || focus.blurColour != colour || ++blurLooks % 450 == 0) {
+            ID3D12Resource* game = nullptr;
+            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+            for (const auto& [ptr, info] : focus.srvInfo)
+                if (!game && info.second.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+                    debug_name(info.first.Get()) == "opaqueSceneBlur") {
+                    game = info.first.Get();
+                    view = info.second;
+                }
+            // Frame generation's glass mask: the eyes' opaque scene (before ACE's translucent layers) is its mip 0.
+            if (game)
+                focus_ngx::set_framegen_opaque(game);
+        }
         if (!focus.blur || focus.blurColour != colour) {
             ID3D12Resource* game = nullptr;
             D3D12_SHADER_RESOURCE_VIEW_DESC view{};
@@ -233,7 +277,7 @@ void focus_blur_record(List* gameList) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepBlur);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     if (colour == focus.resolvedColour.Get())
         resolve_focus_colour(l);
@@ -334,6 +378,7 @@ void focus_prev_copy(ID3D12CommandQueue* queue) {
         v.Texture2D.MipLevels = 1;
         srvViewOriginal(device.Get(), focus.prevColour.Get(), &v, game_cpu(focus.slotFirst + 13));
         inReplay = true;
+        replayStep = "previous-frame colour copy";
         List* l = focus.prevList.Get();
         barrier(l, colour->focus.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         barrier(l, focus.prevColour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);

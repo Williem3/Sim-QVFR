@@ -253,8 +253,20 @@ void focus_fixation_frame_end(uint64_t ended) {
 
 double focus_fixation_m() { return fx.metres.load(std::memory_order_relaxed); }
 
+// The depth's terms the focus views were last drawn with (from their inverse projection, read for the fixation).
+bool focus_depth_terms(double& a, double& b) {
+    AcquireSRWLockShared(&fx.lock);
+    const bool have = fx.lastB != 0;
+    a = fx.lastA;
+    b = fx.lastB;
+    ReleaseSRWLockShared(&fx.lock);
+    return have;
+}
+
 }  // namespace replay_detail
 
 double replay_probe_fixation_m() { return replay_detail::focus_fixation_m(); }
+
+bool replay_probe_depth_terms(double& a, double& b) { return replay_detail::focus_depth_terms(a, b); }
 
 }  // namespace simqvfr

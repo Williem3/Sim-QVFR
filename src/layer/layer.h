@@ -6,7 +6,6 @@
 #include <string>
 #include <vector>
 
-#include "cheeky/cheeky_settings.h"
 #include "input/hotkeys.h"
 #include "quad/compositor.h"
 #include "quad/eye_off.h"
@@ -131,6 +130,9 @@ void turbo_frame_ended();  // the game's xrEndFrame (layerEndFrame): turbo's fra
 // every 900 frames with the views4 lines (reports.cpp, "gpu watch:").
 void gpu_watch_frame();
 void gpu_watch_stop();  // xrDestroySession: the clocks' thread ended
+// The GPU watch's latest video memory sample (every 30th frame): this process's use and budget, what it has in system
+// memory (MB), and how long ago it was taken (ms). False: none yet.
+bool gpu_watch_vram_latest(double& usedMb, double& budgetMb, double& systemMb, double& msAgo);
 // Frame generation 2x (layer/framegen.h, framegen.cpp; [experiment] framegen=1).
 // framegen_keep: the frame views4_submit is about to submit kept, to be shown again (true: kept);
 // framegen_real_ended: the runtime's xrEndFrame for it returned `result`.
@@ -233,7 +235,8 @@ ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain);
 void v4d3d11_framegen_release(XrSwapchain chain);
 // The composed output chain's index of `image` (-1: not one of its images).
 int v4d3d11_out_index(ID3D11Texture2D* image);
-// [experiment] framegen_mode, framegen_motion_limit, framegen_suppression, framegen_debug (layer/framegen_warp.h), read
+// [experiment] framegen_mode, framegen_motion_limit, framegen_suppression, framegen_debug, framegen_reactive_threshold
+// (layer/framegen_warp.h; the threshold also live: framegen_live_reactive), read
 // at launch (config.cpp).
 void framegen_configure(const wchar_t* ini);
 // The performance overlay's frame generation figures since its last call (layer/overlay.cpp): the real frames and the
@@ -244,12 +247,45 @@ void framegen_configure(const wchar_t* ini);
 bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& refreshMs);
 // The frame capture hotkey with frame generation on: the last ~2 s of slots between (times, fraction, head, what each
 // eye had) into the log. False: frame generation off.
-bool framegen_dump();
+// sweepCapture: framegen_sweep's own capture (the files tagged sweepK; a press with the sweep on: sweepK-key).
+bool framegen_dump(bool sweepCapture = false);
+// [experiment] framegen_sweep=1 (a test): each frame, the sweep's step and its capture when due (the frame thread).
+void framegen_sweep_poll();
+// framegen_sweep's headset label: its sequence (0 none yet; bumped each step), title and line.
+unsigned framegen_sweep_label(std::wstring& title, std::wstring& line);
+// [experiment] framegen_capture=1 (the glitch capture's images kept for framegen_dump).
+bool framegen_capture_on();
 // The game's xrWaitFrame returned to it (any path; frame generation's Automatic 2x measures its work from here).
 void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs);
 // The headset menu's frame generation settings, live: Automatic (else Fixed 2x), 2x below this share of the refresh, the
 // headroom before the full rate again (percent).
 void framegen_live_automatic(bool automatic, int belowPercent, int headroomPercent);
+// [experiment] framegen re-read, live: 0 disarms frame generation (FramegenBlock::MenuOff; the headset menu's Mode Off),
+// 1 arms it again. Nothing in a session launched with it off.
+void framegen_live_on(bool on);
+// [experiment] framegen_reactive_threshold (0-1, default 0.1; framegen_warp.h warp_reactive_weight) as the ini has it, and
+// applied live (its own line when it changes).
+float framegen_reactive_threshold_ini(const wchar_t* ini);
+// [experiment] framegen_reactive_bits (warp_reactive_bits_of: -1 the threshold, 0 off, 1-255 the flags held) and
+// framegen_debug_reactive (the flags tinted in the generated frames) as the ini has them; all three applied live.
+int framegen_reactive_bits_ini(const wchar_t* ini);
+bool framegen_debug_reactive_ini(const wchar_t* ini);
+void framegen_live_reactive(float threshold, int bits, bool debugReactive);
+// [experiment] framegen_glass_mode (0 warp, 1 hold, 2 two layers: run as 1; framegen_warp.h warp_glass_mode_of) and
+// framegen_glass_threshold (warp_glass_threshold_of) as the ini has them; both applied live.
+int framegen_glass_mode_ini(const wchar_t* ini);
+float framegen_glass_threshold_ini(const wchar_t* ini);
+void framegen_live_glass(int mode, float threshold);
+// [experiment] framegen_head_removal (framegen_warp.h warp_head_removal_of: 0 off, 1 as made, 2-6 the check's other
+// conventions) as the ini has it; applied live.
+int framegen_head_removal_ini(const wchar_t* ini);
+void framegen_live_head_removal(int mode);
+// [experiment] framegen_warp_soft_blend (1 frame N's pixel blended in where the gather is unsettled / disoccluded, 0 not)
+// as the ini has it; applied live.
+bool framegen_soft_blend_ini(const wchar_t* ini);
+void framegen_live_soft_blend(bool on);
+// The ini worker applied a re-read now (the framegen stall lines name it).
+void framegen_note_ini_applied();
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).
 double framegen_refresh_hz();
 int framegen_auto_below_percent();
@@ -265,7 +301,6 @@ XrResult XRAPI_CALL layerLocateViews(XrSession session, const XrViewLocateInfo* 
                                      uint32_t capacity, uint32_t* countOutput, XrView* views);
 
 // live_ini.cpp
-void cheeky_apply_ini();
 uint64_t ini_write_later(std::function<void()> write, IniWrite kind = IniWrite::Once);
 void ini_worker_sync();
 void live_reload();
@@ -286,6 +321,9 @@ void hotkeys_changed(const Hotkeys& h);
 bool key_held(const KeyCombo& key);
 bool pad_held(HotkeyAction action);
 bool hotkey_held(HotkeyAction action);
+// `action`'s key held whether or not the game's window is in front (frame generation's capture: the headset on, the
+// game's window not always the foreground one); the second: whether the game's window is.
+bool hotkey_held_anywhere(HotkeyAction action, bool& gameFocused);
 std::wstring menu_hint();
 std::wstring hotkey_footer(bool helmetOn);
 
@@ -316,16 +354,16 @@ bool notice_pending();
 void notice_qvfr_off_poll();
 // The glow study's step label (engine/dlss_views.h dlss_glow_study_label), when it changed.
 void notice_glow_study_poll();
+// framegen_sweep's step label (framegen_sweep_label), for a few seconds when it changed.
+void notice_framegen_sweep_poll();
 // A game's own short notice (games/game_notice.h: ACC's settings trace), the latest, when no notice of the layer's own holds.
 void notice_game_poll();
+// A game's test label (games/qvfr_off.h test_label_set: ACC's acc_rt_ab), from the frame thread.
+void notice_game_test_poll();
 // Game Lighting Enhancement on as saved but off for this run (the optical flow takes the cars' motion: engine/
 // flow_cars.h): its notice once, at the first frame no other notice holds.
 void notice_car_light_flow_poll();
 void osd_waited(XrDuration period);
-bool frame_generation_on();
-bool frame_generation_set();  // turbo's guard: Cheeky's frame generation on, or set to run
-// [cheeky] asks for frame generation in a game with it (enabled, processing and fg): turbo's guard (Experiment::fgSet).
-bool cheeky_fg_set(const CheekySettings& c);
 bool osd_shown(OsdSummary& out);
 void osd_wait_returned(double waitMs);
 // Turbo (layer/turbo.h): the runtime's wait held the game in xrBeginFrame for `heldMs` (`heldTicks` QPC ticks) after
@@ -333,7 +371,7 @@ void osd_wait_returned(double waitMs);
 void osd_wait_held(double heldMs, int64_t heldTicks);
 void osd_measure(XrTime displayTime);  // xrEndFrame's: the frame's display time
 void osd_placement_changed();
-void osd_placement_changed(const OsdPlacement& placement, const CheekySettings& cheeky);
+void osd_placement_changed(const OsdPlacement& placement);
 const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now);
 void osd_shutdown();
 void clock_placement_changed(const ClockPlacement& placement);

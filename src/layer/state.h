@@ -20,7 +20,6 @@
 
 #include <dxgi1_4.h>
 
-#include "cheeky/cheeky_settings.h"
 #include "games/adapter.h"
 #include "input/hotkeys.h"
 #include "probe/cpu_load.h"
@@ -99,8 +98,6 @@ struct Experiment {
     std::atomic<bool> turbo{false};  // [cpu] turbo asked for (layer/turbo.h; armed per frame by turbo_block), live
     // [experiment] framegen=1: 2x frame generation, phase 1 (layer/framegen.h; armed per frame by framegen_block).
     bool framegen = false;
-    // Cheeky's frame generation set to run ([cheeky] enabled, processing and fg, a game with it), live: turbo's guard.
-    std::atomic<bool> fgSet{false};
     // VectorXR's layer is loaded (below this one, or above it): its frame generation, turbo's guard (xr_layer.cpp).
     bool vectorXrLoaded = false;
     bool views4ShowCopies = false;         // views4 debug: submit quarters 2-3 (the copies) instead of 0-1
@@ -127,37 +124,13 @@ struct Experiment {
     int replayProbe = 0;                  // replay_probe=1/2: re-emission cost; 3: focus depth replay (games/ace/replay_probe.h)
     UINT replayFocusPercent = 20;          // replay_focus_percent: the focus box, % of each eye's extent (half extent in NDC)
     UINT replayFocusScalePercent = 200;    // replay_focus_scale_percent: focus pixels per eye pixel, in %
-    UINT replaySaveFirst = 1800, replaySaveEvery = 900, replaySaveCount = 0;  // replay_save_first/_every/_count
-    bool replayAllTargets = false;         // replay_targets=all: every stereo scene list (R2), else depth only (R1)
-    bool replayTiles = false;              // replay_tiles=1: the focus views' own light tiles (R2b)
-    int replayFog = 0;                     // replay_fog=1: focus fog replayed; 2: ACE's grids resampled (R2c, with tiles)
-    int replayShadows = 0;                 // replay_shadows=1: the focus views' own deferred shadow (R2c, with tiles); 2 A/B
-    int replayTransparents = 0;            // replay_transparents=1: per-eye lists + OIT composite (R2c); 2 A/B
-    int replayCull = 0;                    // replay_cull=1|2|3: focus culling (computed only, used, used in alternate windows)
-    bool replayCullProbe = false;          // replay_cull_probe=1 (diagnostic): focus replays without one kind of draw by window
-    bool replayRecordTiming = false;       // replay_record_timing=1 (diagnostic): the focus replays' recording by phase
-    bool replayMaskAb = false;             // replay_mask_ab=1 (diagnostic, with replay_gpu_steps): the focus mask by window
-    bool replayGpuSteps = false;           // replay_gpu_steps=1 (diagnostic): GPU time by step ("replay gpu:" lines)
     bool replayEyeCapture = false;         // replay_eye_capture=1 (diagnostic): PNGs after each live periphery change
     int replayDlssEyePreset = 0;           // replay_dlss_eye_preset=F|K|M..: the eyes' (periphery's) NGX preset (empty: ACE's)
     int replayDlssFocusPreset = 0;         // replay_dlss_focus_preset: our focus features' (empty: ACE's)
-    double replayDlssJitterX = 0.5;        // replay_dlss_jitter_x_percent=50: the share of ACE's x jitter NGX is told
-    bool replayDlssPeripheryDlaa = true;   // replay_dlss_periphery_dlaa=1: the eyes at DLAA in every in-game DLSS mode
-    bool replayDlssRightOwnInputs = true;  // replay_dlss_right_own_inputs=1: the right eye's DLSS from copies at x 0
-    bool replayDlssEyeRemake = false;      // replay_dlss_eye_remake=1: a live eye preset remakes ACE's feature
     int replayDlssFocusScale = 100;        // [dlss] focus_scale: the focus views' DLSS mode on the API path (launch)
     double replayEyeShareX = 0, replayEyeShareY = 0;  // the API path: ACE's eye size as a share of the native eye (launch)
     int replayDlss = 0;                    // replay_dlss=1: our DLSS per focus view (P2a)
     bool replayPost = false;               // replay_post=1: the focus views' tonemap + fxaa + bloom (P1)
-    bool replayFlagsWidth = true;          // replay_flags_width=0: ACE's half-width flags viewports left as they are
-    bool replayDepthFade = true;          // replay_depth_fade=0: the focus views' particles fade against ACE's eye depth
-    bool replayTyres = true;              // replay_tyres=0: ACE's left-eye-only tyres left as they are (single-pass stereo)
-    bool replaySky = false;                // replay_sky=1: the sky draw's clouds through the focus box
-    bool replayFixation = true;            // replay_fixation=0: no focus-depth read for the boxes' convergence
-    bool replayCostAb = false;
-    int replayDiagMode = 0;                // replay_diag=2: MSAA refraction-source A/B by sample
-    bool replayDiag = false;               // replay_diag=1: per-sample fog / atmosphere schedule (the haze band)             // replay_cost_ab=1: all focus replays on / off every 1800 frames
-    int replayAtmosphere = 0;              // replay_atmosphere=1: focus copies of the atmosphere maps (R2c); 2 A/B
     UINT d3d11CaptureFrame = 0;           // D3D11 games: save each swapchain's image from this frame (probe/d3d11_capture.h)
     bool d3d11CaptureHotkey = false;      // D3D11 games: the frame capture hotkey saves the next frame's images
     bool views4FocusCull = false;          // views4: focus views skip draws outside their frustum (views4.h)
@@ -291,8 +264,16 @@ struct Experiment {
 // size changes their density.
 struct LiveSettings {
     // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h): on, 2x below, headroom (percent; live).
+    bool fgOn = true;  // [experiment] framegen re-read: 0 turns a session launched with it on off live (framegen_live_on)
     bool fgAutomatic = false;
     int fgAutoBelow = 95, fgAutoHeadroom = 25;
+    float fgReactiveThreshold = 0.1f;  // [experiment] framegen_reactive_threshold (live)
+    int fgReactiveBits = 0;            // [experiment] framegen_reactive_bits (live; framegen_warp.h warp_reactive_bits_of)
+    bool fgDebugReactive = false;      // [experiment] framegen_debug_reactive (live)
+    int fgGlassMode = 1;               // [experiment] framegen_glass_mode (live; framegen_warp.h warp_glass_mode_of)
+    float fgGlassThreshold = 0.15f;    // [experiment] framegen_glass_threshold (live)
+    bool fgSoftBlend = true;           // [experiment] framegen_warp_soft_blend (live)
+    int fgHeadRemoval = 1;             // [experiment] framegen_head_removal (live; framegen_warp.h warp_head_removal_of)
     double focusFraction = 0.35, focusFractionY = 0, feather = 0.10, cornerRadius = 0;
     FocusShape shape;  // focus_shape.h; with corners the box's corner radius is not used
     bool border = false, gaze = true;
@@ -304,7 +285,6 @@ struct LiveSettings {
     int objectDetail = 100;  // [experiment] object_detail, percent (a game with GameFeatures::objectDetail)
     int sharpen = 0;         // [quad] sharpen_percent, percent (a game with GameFeatures::sharpening); 0 off
     int textureMatch = 0;    // [quad] periphery_texture_match, percent (GameFeatures::peripheryTextureMatch); 0 off
-    int leafTrees = 0, leafFences = 0;  // [quad] leaf_edges_trees / _fences, percent (GameFeatures::leafEdges); 0 off
     ColorGrade color;        // [quad] color_correction and its values (a game with GameFeatures::sharpening)
     CarLighting carLight;    // [quad] car_light and its values (a game with GameFeatures::carLighting)
     int outputDensityMax = 400;  // [quad] output_density_max, percent of the native eye (100: composed at native size)
@@ -564,6 +544,19 @@ struct Quad {
     int captures = 0;
     ULONGLONG lastCapture = 0;
     bool failureLogged = false;
+    // Frame generation on this D3D12 composition (layer/framegen_d3d12.cpp): each output image's eyes as replay_compose
+    // composed them (by its index), the image it last composed, and the one this frame submitted with its frame
+    // (endFrames).
+    struct FgEyes {
+        float outerTan[2][4] = {};
+        float focusTan[2][4] = {};
+        float rotation[2][9] = {};
+        float feather = 0;
+        bool focus = false;
+    };
+    std::vector<FgEyes> fgEyes;
+    uint32_t fgLast = UINT32_MAX, fgSubmitted = UINT32_MAX;
+    uint64_t fgSubmittedFrame = 0;
 };
 
 // views4 composition for a D3D11 game (experiment.views4ComposeD3D11; ACC): its eye swapchains each hold its whole
@@ -699,10 +692,9 @@ struct Pacing {
     int64_t lastEnd = 0;
     double periodMs = 0;
     // pacing_waited's state: the shortest period over this run of waits and the one before (a refresh rate change
-    // is taken within two runs), whether frame generation was on (its layer gives ACE a multiplied period).
+    // is taken within two runs).
     XrDuration shortestNs = 0, previousShortestNs = 0;
     uint64_t waits = 0;
-    bool frameGeneration = false;
     // Frames the runtime gave a period half again or more beyond the steady one, and the longest: this report
     // window's, and the whole session's (with all its frames).
     uint64_t slowFrames = 0, sessionSlowFrames = 0, sessionFrames = 0;
@@ -737,14 +729,20 @@ struct V4Helmet {
 // Everything the live reload takes from the ini, read in one go (on the ini worker).
 struct IniSnapshot {
     LiveSettings live;
-    CheekySettings cheeky;
     MenuValues menu;
     MenuPlacement menuPlacement;
     OsdPlacement osd;
     ClockPlacement clock;
     Hotkeys hotkeys;
     std::wstring restartKeys;
+    // The loaded mods' own settings (mod_api/mod_loader.h loaded_mod_settings), by mod id: the headset menu's mod pages.
+    std::vector<std::pair<std::wstring, mod_api::ModValues>> mods;
     uint64_t writesBefore = 0;  // ini_write_later's writes done before it was read (menu_values_changed)
+    // The worker's key-by-key comparison with its last read (layer/ini_diff.h): no key outside frame generation's changed
+    // (live_reload then re-applies frame generation alone), and the keys that did (its log line). False with nothing to
+    // compare (the first read, a new ini) and when a read not yet applied had other keys changed.
+    bool framegenOnly = false;
+    std::string changedKeys;
 };
 
 // The ini worker: every read and write of the ini while the game runs, off the render thread (each
@@ -756,6 +754,7 @@ struct QueuedIniWrite {
     uint64_t number;  // ini_write_later's
     IniWrite kind;
     std::function<void()> write;
+    uint64_t queuedMs = 0;  // GetTickCount64 when queued (a menu step's write waits kMenuWriteDebounceMs after the last)
 };
 
 struct IniWorker {
@@ -768,6 +767,7 @@ struct IniWorker {
     uint64_t requested = 0, done = 0;  // passes asked for (ini_worker_sync) and finished
     uint64_t writesQueued = 0, writesDone = 0;  // ini_write_later's writes, numbered from 1
     bool poke = false, started = false;
+    bool flush = false;  // ini_worker_sync: the queued writes now, a menu step's debounce not waited out
 };
 
 // The settings menu's QVFR optimizer (quad/qvfr_optimizer.h; run below, after the overlay): the frames
@@ -883,9 +883,6 @@ struct Osd {
     uint64_t runtimeGazeMoves = 0;  // nativeQuad.gazeMoves at the last draw
     int64_t runtimeGazeMoved = 0;   // QPC of the last draw that saw the runtime move its focus views
     std::future<std::vector<uint32_t>> drawing;  // the card being drawn
-    CheekySettings cheeky;                         // [cheeky] when last read
-    std::string cheekySnapshot;
-    int64_t nextCheeky = 0;
     IDXGIAdapter3* adapter = nullptr;
     // xrWaitFrame's last return (the render thread's work for the frame runs from it to xrEndFrame).
     int64_t waitReturnQpc = 0;
@@ -999,6 +996,10 @@ extern std::mutex chainMutex;
 extern std::map<XrSwapchain, std::pair<uint32_t, uint32_t>> chainSizes;
 extern Experiment experiment;
 extern games::GameAdapter* game;
+// The game's focus views drawn by its adapter at the D3D12 level (quad/focus_images.h; ACE's replay), or null.
+inline FocusImages* focus_images() { return game ? game->focus_images() : nullptr; }
+// Its start from the launch's settings (session.cpp); the early steps take it without the device and queue.
+FocusImagesStart focus_images_start(ID3D12Device* device, ID3D12CommandQueue* queue);
 extern bool focusLogged;
 extern HelmetSettings helmetSettings;
 extern Live live;

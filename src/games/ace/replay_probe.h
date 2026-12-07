@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 #include <d3d12.h>
 
@@ -60,6 +61,7 @@ struct ReplayFocusSettings {
     uint32_t saveCount = 3;
     bool allTargets = false;      // R2: replay every stereo scene list (depth, velocity, colour), not only depth-only ones
     bool tiles = false;           // R2b: the focus views' own light tiles (ACE's tileFrustums + tiledCulling replayed)
+    bool oitOwnTwins = true;      // the OIT composite makes its inputs' twins itself (replay_oit_own_twins)
     int fog = 0;                  // R2c: the focus views' own volumetric fog grids (needs `tiles`: its descriptors):
                                   // 1 ACE's fog passes replayed with focus constants; 2 ACE's grids resampled through
                                   // each focus box (its values, far scatter included, at the focus positions)
@@ -83,6 +85,16 @@ struct ReplayFocusSettings {
     bool tyres = false;           // ACE's tyre pipeline has no single-pass-stereo variant (one instance, viewport 0: the left
                                   // eye only): each tyre draw in a stereo list drawn again for the right eye, in ACE's own
                                   // lists and in the focus replays
+    int brightSteps = 0;          // [experiment] ace_brightness_steps=1: the right-eye brightness steps (Ctrl+Alt+B);
+                                  // 2: Ctrl+Alt+B turns the right-eye match (rightAtmo) off and on
+    bool rightOwn = false;        // replay_right_eye_own (default off: no measurable gain, bright7): ACE's right eye gets its own haze and fog (fix B; when off or
+                                  // unavailable, rightAtmo's match of ACE's eye-0 edge takes over); 3 in
+                                  // ace_brightness_steps: Ctrl+Alt+B turns it off and on
+    int rightSkyFog = 1;          // replay_right_sky_fog: the fog over the right focus box's sky (fix D): 0 off, 1 match
+                                  // (eye 0's grid through the right box, as ACE's right eye reads it), 2 own (voxelGrid1
+                                  // for ACE's right sky half and the right box)
+    bool rightAtmo = true;        // replay_right_atmo: the focus views' sky and haze match ACE's right eye, which reads
+                                  // eye 0's maps (the sky at its own place, the haze at their right edge)
     bool fixation = true;         // replay_fixation: the left focus view's depth at its centre read (replay_fixation.cpp),
                                   // the layer converging both eyes' boxes at that distance (qvfr_fixation_m)
     int cull = 0;                 // replay_cull: ACE's instance visibility pass replayed with the focus frustums, the focus
@@ -120,6 +132,14 @@ bool replay_focus_inverse_projection(const float (&eye)[16], double box, float (
 bool replay_fixation_terms(const float (&inverse)[16], double& a, double& b, double& tx, double& ty);
 // How far the eyes look (the left focus view's depth at its centre, smoothed), metres; 0 before the first read or off.
 double replay_probe_fixation_m();
+// The depth's terms the focus views were last drawn with, depth = a + b / distance (their projection's near and far
+// planes, the eyes' own: ACE draws both with the same), as the fixation read them from the focus passes' inverse
+// projection. False: none yet (replay_fixation=0, or before the first focus pass with it).
+bool replay_probe_depth_terms(double& a, double& b);
+
+// Frame generation's breadcrumb: the sample counts (and formats) of ACE's depth and velocity targets as the replay knows
+// them (its twins: every target the stereo scene lists bind), e.g. "msaaDepth 4 samples (format 39)". Empty: none seen.
+std::string replay_probe_msaa_note();
 
 // mode 1/2: re-emission cost (never executed); mode 3: focus depth replay (executed on `queue`).
 bool replay_probe_start(ID3D12Device* device, int mode, ID3D12CommandQueue* queue = nullptr,
@@ -165,6 +185,9 @@ void replay_probe_set_eye_scale(double scale);
 // The showcase's Stock (quad/showcase.h): no focus replays from the next frame's end, ACE's eyes at their launch size and
 // uncomposed. The layer asks only when that size is the native eye (periphery 100%, no crop at launch).
 void replay_probe_set_stock(bool on);
+// ACE's stereo lists: the right eye's previous projection corrected for DLSS's motion vectors (on by default).
+// ACE's stereo lists: the right eye drawn with the left eye's vertical jitter sign (as its packing and NGX assume).
+void replay_probe_set_right_jitter_flip(bool on);
 void replay_probe_eye_allow(bool composed);
 // Periphery texture match ([quad] periphery_texture_match), live: ACE's own eye passes sample their material textures
 // sharper by `share` (0..1; 0 off) of the mip levels the focus views are sharper by, so see-through surfaces (fences,

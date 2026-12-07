@@ -11,7 +11,7 @@
 #include "../../log.h"
 #include "../../quad/regulator_settings.h"
 #include "../identity_adapter.h"
-#include "../lmu/mvr_probe.h"
+#include "../../engine/multi_view_shaders.h"
 #include "../qvfr_off.h"
 #include "game.h"
 #include "renderer.h"
@@ -89,6 +89,12 @@ public:
         if (analysis())
             renderer.set_sharpness(sharpness);
     }
+    // The ini's colour correction (live_ini.cpp: at the start and live): only the grade is RF2's to use (its sizes come
+    // through qvfr_set_live). A mod gets it through the mod ABI's live_view (SqvfrLiveView.grade, 2.0.1).
+    void live_view(const LiveView& view) override {
+        if (analysis())
+            renderer.set_color_grade(view.grade);
+    }
     // The overlay badge: how the focus views are drawn. NVIDIA's multi-view is MVR; instancing is the software one (as in LMU).
     simqvfr::games::QvfrMultiView qvfr_multi_view() const override {
         using simqvfr::games::QvfrMultiView;
@@ -112,7 +118,7 @@ public:
             simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
             return;
         }
-        shaderProbe_ = lmu::mvr_probe_install(ini, true);  // the game shaders' NVAPI and instanced twins
+        shaderProbe_ = simqvfr::mvs::mvr_probe_install(ini, true);  // the game shaders' NVAPI and instanced twins
         simqvfr::logf("rf2: shader twins %s", shaderProbe_ ? "on" : "unavailable: QVFR off");
         if (!shaderProbe_)
             simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering, "rf2: the shader twins couldn't be installed");
@@ -122,15 +128,16 @@ public:
     void d3d11_session(ID3D11Device* device) override {
         if (!analysis() || !device || !shaderProbe_)
             return;
-        lmu::mvr_probe_device(device);
+        renderer.reset_session();
+        simqvfr::mvs::mvr_probe_device(device);
         // NVIDIA's multi-view rendering where the device has it (and multi_view_software=1 isn't set), else instancing
         // where a vertex shader may pick the viewport; neither: the game draws as without Sim-QVFR.
         const simqvfr::nvapi::Support support = simqvfr::nvapi::query(device);
         D3D11_FEATURE_DATA_D3D11_OPTIONS3 o3{};
-        const bool instancing = lmu::mvr_probe_instanced() &&
+        const bool instancing = simqvfr::mvs::mvr_probe_instanced() &&
                                 SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS3, &o3, sizeof(o3))) &&
                                 o3.VPAndRTArrayIndexFromAnyShaderFeedingRasterizer;
-        const bool nvidia = support.xyzw && lmu::mvr_probe_backend() == lmu::MvrBackend::nvapi;
+        const bool nvidia = support.xyzw && simqvfr::mvs::mvr_probe_backend() == simqvfr::mvs::MvrBackend::nvapi;
         renderer.set_backend(nvidia ? MultiView::nvidia : instancing ? MultiView::instancing : MultiView::none, instancing);
         if (!nvidia && !instancing) {
             simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering,
@@ -161,7 +168,7 @@ public:
     }
     void frame_end() override {
         if (shaderProbe_)
-            lmu::mvr_probe_frame_end();
+            simqvfr::mvs::mvr_probe_frame_end();
         if (!hooked_)
             return;
         renderer.end_frame();

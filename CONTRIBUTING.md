@@ -4,6 +4,9 @@ This is the technical guide for developers working on Sim-QVFR. Players should s
 [README](README.md): everything a player sets is in the launcher, so the ini keys below are for
 development and diagnosis only.
 
+Maintainers: how to build, package, sign and publish the stable releases, the nightly and Sim-QVFR's own game mods
+is in [docs/RELEASING.md](docs/RELEASING.md).
+
 Sim-QVFR is an `lmu_quadview`-style OpenXR layer for **Assetto Corsa EVO** that makes the game
 render a wide low-resolution outer view and a sharp focus view per eye, to cut GPU and VRAM use. In any
 other OpenXR app the DLL does nothing.
@@ -37,15 +40,8 @@ addresses, and its QVFR engine code behind `GameAdapter`. The layer and the laun
 
 ### Features
 
-**Cheeky Foveated DLSS (`[cheeky]`, off by default).** The layer loads Cheeky's runtime
-(`CheekyFoveatedDLSSRuntime.dll`) through its runtime interface instead of Cheeky's `dxgi.dll` loader.
-Each frame it hands the runtime ACE's D3D12 device, and it sets Cheeky's quad view roles and the pane's
-settings live (`src/cheeky/`). Integrated with ClarkCheekyKent's permission; the credit he asked for
-("CheekyFoveatedDLSS - v0.6.3") shows wherever the UI controls Cheeky (`src/cheeky/cheeky_settings.h`).
-**Release ACE** (`fg_release`) sets when Cheeky lets ACE start its next frame with frame generation:
-Never (5) lets ACE's CPU and the GPU overlap for the most frames, Capture (8, the default) waits for the
-GPU to finish the previous frame, and Generated (3, Cheeky's own default) waits for the generated frame.
-When Cheeky runs, the layer also writes `logs\cheeky-snapshot.json`.
+**Cheeky Foveated DLSS** was removed in 2.0.1 (Sim-QVFR's own DLSS replaces it). What remains: the launch check for
+Cheeky's `dxgi.dll`/`version.dll` loader left in a game folder, and Cheeky's OpenXR layer handled as a foreign layer.
 
 **Performance overlay (`[osd]`, off by default).** A card in the headset view (`src/quad/osd.h`) shows
 ACE's frame rate and pacing, its CPU and GPU time with their headroom and which one limits the frame,
@@ -63,7 +59,7 @@ outer views' pixels follow at the next launch.
 eye (`src/quad/helmet.h`), lit by the frame along each side. The package ships `assets/helmet/`
 (installed to `layer\helmet`): `top.png`, `bottom.png` and `visor.png` with alpha. They're drawn into a
 head-locked layer of their own that the headset composites after any frame generation, so the scene keeps
-the FOV ACE rendered and Cheeky's frame generation stays aligned. Only the bands the pieces draw on are
+the FOV ACE rendered and any frame generation stays aligned. Only the bands the pieces draw on are
 rendered and composited, at 2048 or, with `detail`, 4096 pixels a side. The log suggests the crop that
 matches the images' opening.
 
@@ -174,6 +170,8 @@ after running every test. It needs the same Visual Studio setup and loads its en
 `packaging/README.txt` is the user guide that ships in the zip. Without
 `-Version` it packages the release planned in `CMakeLists.txt` (`SIM_QVFR_RELEASE`), the one the
 launcher's About pane names in a development build. Update that line when the next release is planned.
+The whole release process, step by step (stable, nightly, mods, signing, the mods index), is
+[docs/RELEASING.md](docs/RELEASING.md).
 
 Every package says whether it has DLSS: `-NgxSdk <folder>` (the SDK folder above) builds with it and ships
 `nvngx_dlss.dll` beside the layer, with NVIDIA's licence in `licenses\`; `-NoDlss` builds without it. The package
@@ -202,9 +200,8 @@ folder under `logs/` with the layer's manifest, a snapshot of the ini and `launc
 layer's log for that launch is `logs/session-<time>.log`.
 
 **Launch checks** (`src/launcher/preflight.h`): the exe build (SHA-256, hashed in the background), Steam
-running and ACE closed, Cheeky's `dxgi.dll` or `version.dll` loader in the game folder, and with Cheeky on
-its runtime, its OpenXR layer, OpenXR Toolkit's place above Cheeky's layer and Toolkit's Turbo mode with
-frame generation. After a game update the layer refuses to patch, ACE runs unchanged, and the headset
+running and ACE closed, Cheeky's `dxgi.dll` or `version.dll` loader left in the game folder, and OpenXR
+Toolkit's Turbo mode with Sim-QVFR's. After a game update the layer refuses to patch, ACE runs unchanged, and the headset
 shows a notice for the first 30 seconds.
 
 **Profiles (`profiles\`, `[profiles]`).** Presets (Performance, Balanced, Quality) set only the
@@ -228,7 +225,7 @@ including D-pad hats. A wheel's menu directions act only while the menu shows. `
 **OpenXR layer order.** The layer is loaded nearest the game. Every enabled implicit layer that can be
 switched off per launch (OpenXR Toolkit, VectorXR, ...) is loaded below it instead, in registry order,
 so nothing can change what ACE renders behind the layer's back. VectorXR frame generation stays on below
-the layer for QVFR (Cheeky's frame generation turns it off). Layers that cannot be moved are listed as
+the layer for QVFR. Layers that cannot be moved are listed as
 staying above.
 
 ```ini
@@ -297,5 +294,4 @@ header and icon.
 Contributions are under the project's [PolyForm Noncommercial License 1.0.0](LICENSE.md). MinHook and
 the OpenXR headers keep their own licences ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). NVIDIA's DLSS SDK
 parts in releases are under NVIDIA's terms (the same file), and its licence forbids reverse engineering them: debug
-DLSS through its API and NGX's log, never by disassembling `nvngx_dlss.dll` or the NGX library. Cheeky
-Foveated DLSS is GPL v3 and is never bundled: the layer loads it at runtime from the user's own download.
+DLSS through its API and NGX's log, never by disassembling `nvngx_dlss.dll` or the NGX library.

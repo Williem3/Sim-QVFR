@@ -1,0 +1,88 @@
+{
+  "settings": [
+    {
+      "type": "section",
+      "id": "look",
+      "label": "Demo: debug drawing",
+      "help": "An example of a mod's own settings: what the demo mod draws in the demo game. Sim-QVFR's own Foveation and Preview are their cards, beside it."
+    },
+    {
+      "key": "qvfr",
+      "type": "toggle",
+      "label": "Quad views",
+      "help": "Off: the demo game renders as it would without Sim-QVFR.",
+      "tooltip": "The mod's has_qvfr: on, the game draws four views instead of two.",
+      "default": true
+    },
+    {
+      "key": "look",
+      "type": "preset",
+      "label": "Look",
+      "help": "Sets Focus views and Frame width at once; Custom when you change either.",
+      "enable_if": { "key": "qvfr", "equals": true },
+      "options": [
+        { "value": "see", "label": "See them", "set": { "focus_views": "marked", "frame_width": 12 } },
+        { "value": "subtle", "label": "Subtle", "set": { "focus_views": "marked", "frame_width": 2 } },
+        { "value": "clean", "label": "Clean", "set": { "focus_views": "drawn" } }
+      ]
+    },
+    {
+      "key": "focus_views",
+      "type": "choice",
+      "label": "Focus views",
+      "help": "Marked draws a magenta frame round each focus view, to see it in the headset; Empty leaves them blank.",
+      "default": "marked",
+      "enable_if": { "key": "qvfr", "equals": true },
+      "options": [
+        { "value": "marked", "label": "Marked" },
+        { "value": "drawn", "label": "Drawn" },
+        { "value": "empty", "label": "Empty" }
+      ]
+    },
+    {
+      "key": "frame_width",
+      "type": "number",
+      "label": "Frame width",
+      "help": "The magenta frame's width, in pixels of the focus view.",
+      "min": 1,
+      "max": 32,
+      "integer": true,
+      "default": 6,
+      "unit": " px",
+      "show_if": { "key": "focus_views", "equals": "marked" }
+    },
+    {
+      "type": "image",
+      "file": "views.png",
+      "caption": "Example diagram (a PNG of the mod's folder): the demo's eye image in eye columns, the two outer views along its top, the two focus views (framed when Marked) under them."
+    },
+    {
+      "type": "section",
+      "id": "diagnostics",
+      "label": "Diagnostics",
+      "help": "What the mod reports."
+    },
+    {
+      "key": "counts",
+      "type": "text",
+      "label": "Right now",
+      "status": true,
+      "text": "The mod's own line, written once a second while the game runs (mod_status.hpp)."
+    },
+    {
+      "key": "log_every",
+      "type": "slider",
+      "label": "Log the counts every",
+      "help": "How often the mod writes its frame and draw counts to the game's log (0: never).",
+      "min": 0,
+      "max": 60,
+      "step": 5,
+      "default": 10,
+      "unit": " s"
+    },
+    {
+      "type": "text",
+      "text": "The counts go to the game's session log, in the launcher's logs folder."
+    }
+  ]
+}

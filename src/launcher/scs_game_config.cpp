@@ -46,6 +46,8 @@ bool read_all(const std::wstring& path, std::string& out) {
 
 }  // namespace
 
+const char* scs_aa_name(const std::string& value) { return aa_name(value); }
+
 bool set_scs_taa_text(std::string& text, std::string& before) {
     size_t at = 0;
     while (at < text.size()) {

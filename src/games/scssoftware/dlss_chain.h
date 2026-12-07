@@ -18,7 +18,7 @@ namespace scs::dlss_chain {
 
 enum class Role { none, copyIn, smaaEdges, smaaWeights, smaaBlend, taa, copyBack, closestDepth };
 const char* role_name(Role r);
-// A pixel shader's role by its id (the shader probe's lmu::kPixelIdGuid). ATS 1.62 and ETS2 1.62 (one engine).
+// A pixel shader's role by its id (the shader probe's simqvfr::mvs::kPixelIdGuid). ATS 1.62 and ETS2 1.62 (one engine).
 Role role_of(uint64_t pixelShaderId);
 
 // The game's jitter, per eye: what each frame's scene camera was moved by (NDC, x right, y up), measured a few frames

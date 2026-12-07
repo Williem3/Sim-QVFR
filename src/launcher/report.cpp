@@ -416,6 +416,7 @@ std::vector<ReportFile> report_files(const ReportSources& sources, uint64_t now)
     // In order of use, so the size cap leaves out what matters least.
     add_file(sources.settingsIni, L"sim-qvfr.ini");
     add_file(sources.runtimeIni, L"runtime.ini");
+    add_file((fs::path(sources.logs) / kLaunchFailedName).wstring(), kLaunchFailedName);  // a failed launch's reason
     // The newest launch: its plan, and what the OpenXR loader said (a game it failed starts flat, no layer log).
     fs::path newestRun;
     {
@@ -516,15 +517,53 @@ std::vector<ReportFile> report_files(const ReportSources& sources, uint64_t now)
     for (size_t i = 0; i < profiles.size() && i < kReportCpuProfiles; ++i)
         if (profiles[i].time >= since)
             add(profiles[i].path, profiles[i].path.filename().wstring(), profiles[i].size);
-    for (const Found& f : find(sources.logs, L"cheeky-snapshot", L".json"))
-        if (f.path.filename() == L"cheeky-snapshot.json")
-            add(f.path, L"cheeky-snapshot.json", f.size);
     int dumps = 0;
     for (const Found& f : find(sources.logs, L"hang-", L".dmp"))
         if (dumps < kReportDumps && f.time >= since && f.size <= kReportMaxDumpBytes) {
             add(f.path, f.path.filename().wstring(), f.size);
             ++dumps;
         }
+    // The pictures and notes the zipped sessions captured (logs\captures\ and below), newest first.
+    const auto during_session = [&](uint64_t t) {
+        return std::any_of(sessions.begin(), sessions.end(), [&](const auto& s) {
+            return t >= s.first && t <= s.second + kReportCrashSlackSeconds * kTicksPerSecond;
+        });
+    };
+    std::vector<Found> captures;
+    {
+        const fs::path root = fs::path(sources.logs) / L"captures";
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            std::error_code e;
+            if (!it->is_regular_file(e))
+                continue;
+            const std::wstring ext = it->path().extension().wstring();
+            if (_wcsicmp(ext.c_str(), L".png") != 0 && _wcsicmp(ext.c_str(), L".txt") != 0 &&
+                _wcsicmp(ext.c_str(), L".csv") != 0 && _wcsicmp(ext.c_str(), L".json") != 0)
+                continue;
+            const uint64_t time = static_cast<uint64_t>(it->last_write_time(e).time_since_epoch().count());
+            const uint64_t size = e ? 0 : it->file_size(e);
+            if (!e && during_session(time))
+                captures.push_back({it->path(), time, size});
+        }
+        std::sort(captures.begin(), captures.end(), [](const Found& a, const Found& b) { return a.time > b.time; });
+        int taken = 0;
+        uint64_t captureBytes = 0;
+        for (const Found& c : captures) {
+            if (taken >= kReportCaptures)
+                break;
+            if (captureBytes + c.size > kReportCaptureBytes)
+                continue;
+            std::wstring name = L"captures/" + c.path.lexically_relative(root).generic_wstring();
+            const size_t before = out.size();
+            add(c.path, name, c.size);
+            if (out.size() > before) {
+                captureBytes += c.size;
+                ++taken;
+            }
+        }
+    }
     return out;
 }
 
@@ -847,11 +886,6 @@ std::vector<Cause> likely_causes(const Settings& s, const RuntimeInfo& rt) {
         add(I18N(L"Eye tracking is on, but the tracker sent nothing last session"), {},
             I18N(L"The focus area stayed in the centre. Start the headset's eye tracking (and calibrate it) "
                  L"before the game, or choose Fixed in Foveation."));
-    if (s.cheeky.load && (rt.cheekyStatus == L"missing" || rt.cheekyStatus == L"refused"))
-        add(I18N(L"Foveated DLSS did not start at the last launch (Cheeky {status})"), {{L"status", rt.cheekyStatus}},
-            rt.cheekyStatus == L"missing"
-                ? I18N(L"Choose Cheeky's runtime (CheekyFoveatedDLSSRuntime.dll) in Foveated DLSS.")
-                : I18N(L"Cheeky's runtime refused to load: use the build the README lists, and check the session log."));
     if (rt.known() && readouts(s, rt).overRuntimeLimit)
         add(I18N(L"The view is larger than the headset runtime allows"), {},
             I18N(L"Lower the outer resolution or the focus density in Resolution."));
@@ -957,12 +991,6 @@ std::wstring issue_details(const IssueReport& r) {
          formatted(L", gaze dead-zone %.1f°", s.gazeDeadzone / 10.0) + L", offset " +
          number(s.offset.for_mode(s.eyeTracking)) + L"° up, " + number(s.offset.for_mode_x(s.eyeTracking)) + L"° right\n";
     b += L"- **FOV crop:** " + (s.crop ? crop_key(s) + L" % (top, bottom, outer, inner)" : std::wstring(L"off")) + L"\n";
-    std::wstring dlss = s.cheeky.load ? L"on" : L"off";
-    if (!rt.cheekyStatus.empty())
-        dlss += L" (last launch: " + rt.cheekyStatus + (rt.cheekyVersion.empty() ? L"" : L" " + rt.cheekyVersion) + L")";
-    if (s.cheeky.load)
-        dlss += s.cheeky.fg ? L", frame generation " + number(s.cheeky.fgMultiplier) + L"x" : L", frame generation off";
-    b += L"- **Foveated DLSS:** " + dlss + L"\n";
     if (!rt.quadViews.empty())  // the runtime composing the views (Pimax, Varjo): what the last launch did
         b += L"- **Runtime composition:** " + std::wstring(s.nativeQuad ? L"auto" : L"off") + L" (last launch: " +
              (rt.quadViewsUsed               ? L"the runtime composed the views"
@@ -972,8 +1000,45 @@ std::wstring issue_details(const IssueReport& r) {
              L")\n";
     if (!r.gameSettings.empty())  // as the newest launch read them; game-settings-<time>.txt in the zip has each run's
         b += L"- **Game graphics (last launch):** " + r.gameSettings + L"\n";
+    if (!r.lastCrash.empty())  // whose it was (crash_blame.h): a community mod's goes to its author
+        b += L"- **Last crash:** " + r.lastCrash + L"\n";
+    if (!r.launchError.empty())  // the game never started: no session to summarise (launch-failed.txt in the zip)
+        b += L"- **Last launch failed:** " + r.launchError + L"\n";
+    for (const std::wstring& note : r.gameNotes)  // the game's own lines for reports (ACC: method, DLAA self-check)
+        b += L"- **Game (last session):** " + note + L"\n";
     b += L"\n**Last session**\n```text\n" + without_folders(session_summary_text(rt)) + L"```\n";
     return b;
+}
+
+std::wstring last_launch_error(const std::wstring& logs, const Identity& who) {
+    std::ifstream in(fs::path(logs) / kLaunchFailedName, std::ios::binary);
+    if (!in)
+        return L"";
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const size_t at = text.rfind("ERROR: ");
+    if (at == std::string::npos)
+        return L"";
+    const size_t end = text.find_first_of("\r\n", at);
+    return widen(redact_identity(text.substr(at + 7, end == std::string::npos ? std::string::npos : end - at - 7), who, false));
+}
+
+std::vector<std::wstring> session_report_notes(const std::wstring& logPath) {
+    std::vector<std::wstring> notes;
+    std::string text;
+    if (logPath.empty() || !read_file(logPath, text))
+        return notes;
+    static const char kMark[] = "] report: ";
+    for (size_t at = text.find(kMark); at != std::string::npos && notes.size() < 12; at = text.find(kMark, at + 1)) {
+        const size_t from = at + sizeof(kMark) - 1, end = text.find_first_of("\r\n", from);
+        const std::string line = text.substr(from, (end == std::string::npos ? text.size() : end) - from);
+        const int n = MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
+        std::wstring w(static_cast<size_t>(n > 0 ? n : 0), L'\0');
+        if (n > 0)
+            MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), w.data(), n);
+        if (!w.empty() && std::find(notes.begin(), notes.end(), w) == notes.end())
+            notes.push_back(w);
+    }
+    return notes;
 }
 
 std::wstring newest_game_settings(const std::wstring& logs) {
@@ -1047,8 +1112,9 @@ std::string url_encode(const std::wstring& text) {
 
 std::string issue_url(const std::wstring& repo, const char* form, const std::wstring& title,
                       const std::vector<IssueField>& fields, size_t max) {
-    const std::string head =
-        "https://github.com/" + utf8(repo) + "/issues/new?template=" + form + "&title=" + url_encode(title);
+    const std::string head = "https://github.com/" + utf8(repo) + "/issues/new?" +
+                             (form && *form ? "template=" + std::string(form) + "&" : std::string()) +
+                             "title=" + url_encode(title);
     const auto build = [&](const std::vector<IssueField>& f) {
         std::string url = head;
         for (const IssueField& field : f)
@@ -1078,6 +1144,96 @@ std::string issue_url(const std::wstring& repo, const char* form, const std::wst
         }
     }
     return url.size() <= max ? url : head.substr(0, std::min(head.size(), max));
+}
+
+IssueRoute issue_route(bool communityGame, bool modderRepo, bool coreFault) {
+    if (!communityGame)
+        return IssueRoute::Ours;
+    if (coreFault)
+        return IssueRoute::OursCoreFault;
+    return modderRepo ? IssueRoute::Modder : IssueRoute::ModderNoRepo;
+}
+
+std::wstring core_fault_note(const std::wstring& modName) {
+    return L"_Reported to Sim-QVFR, not to the author of " + modName +
+           L": the last crash was in Sim-QVFR's own core (sim-qvfr.dll)._\n\n";
+}
+
+namespace {
+
+// The value after "- **<label>:** " in issue_details' text, or "not known".
+std::wstring detail_line(const std::wstring& details, const std::wstring& label) {
+    const std::wstring key = L"- **" + label + L":** ";
+    const size_t at = details.find(key);
+    if (at == std::wstring::npos)
+        return L"not known";
+    const size_t from = at + key.size(), end = details.find(L'\n', from);
+    return details.substr(from, end == std::wstring::npos ? std::wstring::npos : end - from);
+}
+
+}  // namespace
+
+std::vector<IssueField> mod_issue_fields(const IssueReport& r, const ModIssueTarget& t) {
+    const std::wstring details = issue_details(r);
+    const auto value = [&](const std::string& key) -> std::wstring {
+        if (key == "what")
+            return r.description;
+        if (key == "files")
+            return r.zipName.empty() ? L"" : L"Drag in `" + r.zipName + L"` (Sim-QVFR's launcher saved it and showed it in Explorer) and any screenshots.\n";
+        if (key == "version")
+            return L"Sim-QVFR " + (r.version.empty() ? std::wstring(L"not known") : r.version);
+        if (key == "mod")
+            return t.modName + L" (" + t.modId + L")" + (t.modVersion.empty() ? L"" : L" v" + t.modVersion);
+        if (key == "game")
+            return t.game.empty() ? L"not known" : t.game;
+        if (key == "headset")
+            return detail_line(details, L"Headset");
+        if (key == "runtime")
+            return detail_line(details, L"OpenXR runtime");
+        if (key == "gpu")
+            return detail_line(details, L"GPU");
+        if (key == "settings")
+            return detail_line(details, L"Method") + L"; " + detail_line(details, L"Resolution") +
+                   (r.gameSettings.empty() ? L"" : L"; game: " + r.gameSettings);
+        if (key == "crash")
+            return r.lastCrash.empty() ? L"none" : r.lastCrash;
+        return {};
+    };
+    std::vector<IssueField> out;
+    for (const char* key : kModIssueKeys) {
+        const auto mapped = t.fields.find(key);
+        out.push_back({mapped != t.fields.end() ? mapped->second : std::string(key), value(key)});
+    }
+    return out;
+}
+
+std::wstring issue_form_api_path(const std::wstring& repo, const std::string& form) {
+    const std::string path = "/repos/" + utf8(repo) + "/contents/.github/ISSUE_TEMPLATE/" + url_encode(std::wstring(form.begin(), form.end()));
+    return std::wstring(path.begin(), path.end());
+}
+
+bool issue_form_found(bool fetched, const std::string& body) {
+    if (!fetched)
+        return false;
+    json::Value root;
+    return json::parse(body, root) && root.type == json::Value::Type::Object && root.string_at("type") == "file";
+}
+
+std::string usable_issue_form(const std::string& form, bool found) { return found ? form : std::string(); }
+
+std::string mod_issue_url(const IssueReport& r, const ModIssueTarget& t, size_t max) {
+    const std::wstring title = issue_title(r);
+    std::vector<IssueField> fields = mod_issue_fields(r, t);
+    if (!t.form.empty())
+        return issue_url(t.repo, t.form.c_str(), title, fields, max);
+    // No form of theirs: one body, "### <key>" sections, the long ones last (the trim takes from the end).
+    static const wchar_t* const kHeads[] = {L"What happened", L"Logs", L"Sim-QVFR", L"Mod", L"Game", L"Headset",
+                                            L"OpenXR runtime", L"GPU", L"Settings", L"Last crash"};
+    std::wstring body;
+    for (size_t i = 0; i < fields.size(); ++i)
+        if (!fields[i].value.empty())
+            body += L"### " + std::wstring(kHeads[i]) + L"\n\n" + fields[i].value + L"\n\n";
+    return issue_url(t.repo, "", title, {{"body", body}}, max);
 }
 
 }  // namespace simqvfr::launcher

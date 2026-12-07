@@ -34,10 +34,35 @@ bool installed(const games::GameInfo& game) {
     return it == app.installed.end() || it->second;
 }
 
-// A game has a tab when it is installed and not hidden, or when the user gave it one (one Steam doesn't find, installed
-// elsewhere: its folder is chosen in Launch checks).
+// A tab by default: installed, or added by a mod the core takes (Sim-QVFR's own, an approved community mod, or one of
+// developer mode's): a game a mod brings may be one Steam doesn't list. An unapproved community mod's game: no tab.
+bool shown_by_default(const games::GameInfo& game) { return installed(game) || mod_game_approved(game); }
+
+// Sim-QVFR's own games come as mods (game_picker.h): one of them is there only while its mod is installed
+// (mods\<id>, SCS's for ATS and ETS2), whatever Steam has. A community mod's game: as before.
+bool game_available(const games::GameInfo& game) {
+    if (games::mod_game(&game))
+        return true;
+    return game_has_installed_mod(games::wide_id(game), installed_own_mods());
+}
+
+// A game has a tab when it is available and shown by default and not hidden, or when the user gave it one (one Steam
+// doesn't find, installed elsewhere: its folder is chosen in Launch checks).
 bool game_shown(const games::GameInfo& game) {
-    return installed(game) ? !game_hidden(app.s.hiddenGames, games::wide_id(game)) : game_hidden(app.s.shownGames, games::wide_id(game));
+    return game_available(game) &&
+           rail_shows(shown_by_default(game), app.s.hiddenGames, app.s.shownGames, games::wide_id(game));
+}
+
+void keep_selected_game_shown() {
+    if (game_shown(games::launcher_game()))
+        return;
+    std::size_t count = 0;
+    const games::GameInfo* const* all = games::all_games(count);
+    for (std::size_t i = 0; i < count; ++i)
+        if (game_shown(*all[i])) {
+            select_game(static_cast<int>(i));
+            return;
+        }
 }
 
 int shown_game_count() {
@@ -296,8 +321,10 @@ Card games_card() {
         std::size_t count = 0;
         games::all_games(count);
         load_color_edit();
+        const games::GameInfo* const* all = games::all_games(count);
         for (size_t i = 0; i < count; ++i)
-            b.custom(game_row_height(i, b.width()), [i](const Rect& r) { game_row(r, i); });
+            if (game_available(*all[i]))  // a nightly: only the games whose mod is installed
+                b.custom(game_row_height(i, b.width()), [i](const Rect& r) { game_row(r, i); });
         b.note(tr(L"A game’s colour marks it on the rail. Installed games are in the rail unless you hide them."));
     };
     return c;
@@ -340,6 +367,9 @@ Card online_card() {
         if (on)  // the risk, only while it's on (accepted when it was turned on)
             b.note(tr(L"Sim-QVFR runs inside the game, and the anti-cheat may kick you or ban your account for it. You "
                       L"accepted that risk: Sim-QVFR and its developer aren’t responsible for kicks or bans."));
+        if (on && games::mod_game(&g))  // a game a community mod adds: its mod's own online rule (mod_trust.h)
+            b.note(tr(L"Its mod runs with the anti-cheat only when its author signed it, it doesn’t patch the game’s "
+                      L"code, and you turned on Allow online for it in Settings > Mods. Otherwise Sim-QVFR only logs."));
     };
     if (games::launcher_game().antiCheatStart)
         c.reset = [](Settings& s) { s.antiCheat = Settings{}.antiCheat; };
@@ -390,11 +420,8 @@ Card cpu_card() {
                           L"CPU limits them.")
                      : tr(L"Off (the default): the game waits for the headset at the start of each frame, as it "
                           L"normally does."));
-        if (app.s.turbo && game_has(&games::GameFeatures::frameGeneration) && app.s.cheeky.load && app.s.cheeky.fg)
-            b.note(tr(L"Turbo mode stays off while Cheeky’s frame generation is on: the game can crash with both."));
-        else
-            b.note(tr(L"Don’t turn on OpenXR Toolkit’s Turbo mode as well: one is enough. It may add a little "
-                      L"latency; try it on and watch your frames. The headset menu’s Perf. Enhancers page changes it too."));
+        b.note(tr(L"Don’t turn on OpenXR Toolkit’s Turbo mode as well: one is enough. It may add a little "
+                  L"latency; try it on and watch your frames. The headset menu’s Perf. Enhancers page changes it too."));
     };
     c.reset = [](Settings& s) {
         s.cpuIsolateMain = Settings{}.cpuIsolateMain;
@@ -403,7 +430,7 @@ Card cpu_card() {
     return c;
 }
 
-// Sim-QVFR's frame generation (LMU only, layer/framegen.h), on the Picture tab (picture.cpp, after the upscaler's
+// Sim-QVFR's frame generation (LMU and ACE, layer/framegen.h), on the Picture tab (picture.cpp, after the upscaler's
 // cards): on (the next launch), Automatic or Fixed 2x and Automatic's two settings (live; the headset menu's Game page
 // has them too). The things that keep it off said, as the layer's FramegenBlock has them.
 Card own_fg_card() {
@@ -434,15 +461,19 @@ Card own_fg_card() {
             b.slider({.id = kOwnFgHeadroom,
                       .label = tr(L"Headroom before full rate"),
                       .value = kFramegenAutoHeadroom.clamp(app.s.ownFgHeadroom),
-                      .desc = tr(L"How much of a refresh the game must leave free before every frame is its own again. "
-                                 L"Less returns sooner but may fall back; more waits for a clearly lighter scene.")});
+                      .desc = tr(L"The margin before every frame is the game’s own again: its expected rate must clear "
+                                 L"Use 2x below by this much (55% with 10%: back at 61% of the refresh; 92% with 25%: "
+                                 L"back once it needs under 87% of a refresh). Less returns sooner but may fall back; "
+                                 L"more waits for a clearly lighter scene.")});
         }
         if (app.s.turbo)
             b.note(tr(L"Frame generation stays off while Turbo mode is on (the CPU card): one of them paces the game."));
-        else if (app.s.cheeky.load && app.s.cheeky.fg)
-            b.note(tr(L"Frame generation stays off while Cheeky’s frame generation is on: one is enough."));
-        else
+        else if (lmu_game_shown())
             b.note(tr(L"Le Mans Ultimate on Sim-QVFR’s own composition (not native quad views). Don’t use another frame "
+                      L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
+        else  // ACE: its D3D12 replay composition
+            b.note(tr(L"Assetto Corsa EVO on Sim-QVFR’s replay composition, with DLSS on in the game (its motion vectors "
+                      L"make the frames between). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
     };
     c.reset = [](Settings& s) {
@@ -454,13 +485,27 @@ Card own_fg_card() {
     return c;
 }
 
-// The Game tab's cards, in order: what everyone needs first (the checks, racing online, getting help), the game's CPU,
-// then the last sessions and the games, the OpenXR layers (for troubleshooting) last.
-float game_page(float x, float y, float w, bool draw) {
-    std::vector<Card> cards = {checks_card(), online_card(), help_card(), cpu_card()};
-    for (Card c : {diagnostics_card(), games_card(), layers_card()})
-        cards.push_back(c);
-    return card_grid(cards, x, y, w, draw);
+// The Game tab's cards by their ids (core_cards.h): what everyone needs first (the checks, racing online, getting help),
+// the game's CPU, then the last sessions, the OpenXR layers (for troubleshooting) last. The tab is Sim-QVFR's own on
+// every game (tab_cards); the games' list is in Settings.
+bool game_core_card(const std::string& id, Card& out) {
+    if (id == "launch_checks")
+        out = checks_card();
+    else if (id == "online")
+        out = online_card();
+    else if (id == "get_help")
+        out = help_card();
+    else if (id == "cpu")
+        out = cpu_card();
+    else if (id == "diagnostics")
+        out = diagnostics_card();
+    else if (id == "openxr_layers")
+        out = layers_card();
+    else
+        return false;
+    return true;
 }
+
+float game_page(float x, float y, float w, bool draw) { return card_grid(tab_cards(Tab::Game), x, y, w, draw); }
 
 }  // namespace simqvfr::launcher::ui::win

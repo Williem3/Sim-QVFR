@@ -32,4 +32,4 @@ make it larger in **Picture › Foveation** if you notice its edge when you look
   and Sim-QVFR saves graphics-card work, so check the overlay (Ctrl+Alt+P) to see which one holds you back.
 
 What works: the sharp area (following your eyes on a headset with eye tracking), the headset menu, the performance
-overlay and sharpening. Not yet: the view crop and the helmet overlay.
+overlay, sharpening and color correction. Not yet: the view crop and the helmet overlay.

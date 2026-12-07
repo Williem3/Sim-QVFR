@@ -13,13 +13,12 @@ inline constexpr const char* kBuilds[] = {"ab11fc2a35ef9c2c61c6e0bcbdeb755b0d778
 inline constexpr simqvfr::games::GameInfo kGame = {
     "ace", L"Assetto Corsa EVO", L"ACE", L"AssettoCorsaEVO.exe", L"Assetto Corsa EVO", L"", L"3058630", L"-vr",
     nullptr,                   // OpenXR of its own
-    L"nvngx_dlss.dll",         // its DLSS (310.9.1 in this build)
-    // Everything but object detail (X-Plane's) and the LMU-only multi-view rendering and runtime composition; no Cheeky
-    // Foveated DLSS or its frame generation since QVFR is the API path (2026-11-14: its own focus DLSS; Cheeky untried
-    // there). The focus mask on the API path's focus views (replay_focus.cpp: drawn after their clear; 2026-11-16 A/B
+    // Everything but object detail (X-Plane's) and the LMU-only multi-view rendering and runtime composition (its own
+    // focus DLSS on the API path since 2026-11-14). The focus mask on the API path's focus views (replay_focus.cpp:
+    // drawn after their clear; 2026-11-16 A/B
     // about -0.2 to -0.3 ms GPU for a 30% trapezoid).
     // Periphery texture match (replay_eye_live.cpp: the eyes' pass constants with a mip bias).
-    {false, true, true, true, false, false, false, false, true, false, false, false, true, false, false, true, true},  // ..., the showcase
+    {true, true, true, false, false, false, true, false, false, false, true, false, false, true, true},  // ..., the showcase
     kBuilds, std::size(kBuilds),
     false,    // earlyLoad
     nullptr,  // crashReports

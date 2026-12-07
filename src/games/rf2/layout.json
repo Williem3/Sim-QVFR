@@ -1,0 +1,38 @@
+{
+  "pages": [
+    {
+      "id": "picture",
+      "label": "Picture",
+      "icon": "square",
+      "cards": [
+        { "core": "resolution" },
+        { "core": "foveation" },
+        { "core": "preview" },
+        { "core": "gpu_regulator" },
+        { "core": "color" },
+        { "core": "game_lighting" },
+        { "core": "view_helmet" },
+        { "core": "rendering" },
+        { "core": "fsr" },
+        { "core": "dlss" },
+        { "core": "dlss_nr" },
+        { "core": "sim_qvfr_frame_generation" },
+        { "core": "foveated_dlss" },
+        { "core": "frame_generation" }
+      ]
+    },
+    {
+      "id": "headset",
+      "label": "Headset",
+      "icon": "circle",
+      "cards": [
+        { "core": "headset_menu" },
+        { "core": "overlay" },
+        { "core": "clock" },
+        { "core": "vision" },
+        { "core": "placement" },
+        { "core": "hotkeys" }
+      ]
+    }
+  ]
+}

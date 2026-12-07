@@ -26,6 +26,10 @@ void activate(Ctl id, int option) {
     }
     if (developer_press(id))  // the Developer tab's switches (developer.cpp)
         return;
+    if (game_picker_press(id, option))  // the game picker and More games (game_picker_ui.cpp)
+        return;
+    if (mods_press(id, option))  // the Mods card (pane_mods.cpp)
+        return;
     switch (id) {
     case kPage:
         app.pane = static_cast<Pane>(option);
@@ -49,6 +53,7 @@ void activate(Ctl id, int option) {
     case kSearch: open_search(); return;
     case kProfileMenu: open_profile_menu(); return;
     case kVersion: open_panel(PanelKind::About); return;
+    case kSettings: open_panel(PanelKind::Settings); return;
     case kSearchResult:
         if (option >= 0 && option < static_cast<int>(app.searchResults.size()))
             jump_to(app.searchIndex[static_cast<size_t>(app.searchResults[static_cast<size_t>(option)])]);
@@ -60,15 +65,19 @@ void activate(Ctl id, int option) {
     case kUndoChange: undo_change(); return;
     case kLaunchBadge: {
         const LaunchOutcome o = app.watch.outcome();
-        if (o.link == LaunchLink::Diagnostics) {
+        if (o.link == LaunchLink::Mod) {
+            open_mod_crash_sheet();
+        } else if (o.link == LaunchLink::Diagnostics) {
             jump_to({tr(L"Diagnostics"), tr(L"Diagnostics"), Pane::Game});
         } else if (o.link == LaunchLink::Report) {
             if (o.state == LaunchState::Crashed)
                 app.reportKind = 1;  // kIssueKinds: Crash or freeze
             show_page(Pane::Game);
             open_panel(PanelKind::Report);
-            if (o.finished())
+            if (o.finished()) {
+                record_launch(true);
                 app.watch.stop();  // seen: Report an issue has its logs
+            }
         }
         return;
     }
@@ -137,7 +146,6 @@ void activate(Ctl id, int option) {
         if (option >= 0 && option < static_cast<int>(app.checks.size()))
             turn_off_for(app.checks[option]);
         return;
-    case kCheckGuide: ShellExecuteW(app.hwnd, L"open", kCheekyGuideUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
     case kDiagCapture: app.s.cpuProfile = !app.s.cpuProfile; changed(); return;
     case kDiagFrameCapture: app.s.frameCapture = !app.s.frameCapture; changed(); return;
     case kDiagBaseline: app.s.baselineNext = !app.s.baselineNext; changed(); return;
@@ -170,6 +178,7 @@ void activate(Ctl id, int option) {
     }
     case kDiagKind:
     case kLanguage: open_popup(id); return;
+    case kTabMenu: open_tab_menu(); return;
     case kDiagDescription:
         if (app.panel != PanelKind::Report)
             return;
@@ -184,8 +193,13 @@ void activate(Ctl id, int option) {
         return;
     case kReportOpen: open_panel(PanelKind::Report); return;
     case kOverviewCard:
-        if (option >= 0 && option < static_cast<int>(app.overviewTargets.size()))
-            jump_to(app.overviewTargets[static_cast<size_t>(option)]);
+        if (option >= 0 && option < static_cast<int>(app.overviewTargets.size())) {
+            // Games in the rail: in Settings (the rail's Settings button), not on the Game tab.
+            if (app.overviewTargets[static_cast<size_t>(option)].label == tr(L"Games in the rail"))
+                open_panel(PanelKind::Settings);
+            else
+                jump_to(app.overviewTargets[static_cast<size_t>(option)]);
+        }
         return;
     case kKofiTile: ShellExecuteW(app.hwnd, L"open", kSupportUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
     case kPanelClose: close_panel(); return;
@@ -223,10 +237,8 @@ void activate(Ctl id, int option) {
     case kDlssEyePreset:
     case kDlssCarMotion:
     case kDlssUpscaler:
+    case kDlssFsrVersion:
     case kNrOrder:
-    case kFgMultiplier:
-    case kFgScale:
-    case kFgPeriphery:
     case kLayerProfile:
     case kOverviewProfile:
     case kPreviewEye: {  // segmented: the segment clicked, or (the keyboard's Space) the next one
@@ -251,11 +263,6 @@ void activate(Ctl id, int option) {
         ShellExecuteW(app.hwnd, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
-    case kCheekyOuterPreset:
-    case kCheekyFocusPreset:
-    case kCheekyNrPreset:
-    case kCheekyNrPasses:
-    case kFgRelease:
     case kDlssFocusMode:
     case kDlssSharpening:
     case kDlssGlow:
@@ -302,12 +309,6 @@ void activate(Ctl id, int option) {
         return;
     case kDlssFolder: choose_dlss_dll(); return;
     case kDlssIncluded: use_included_dlss(); return;
-    case kFgOn:
-        if (game_has(&games::GameFeatures::frameGeneration)) {  // greyed out for a game without it
-            app.s.cheeky.fg = !app.s.cheeky.fg;
-            changed();
-        }
-        return;
     case kOsdOn: app.s.osd.enabled = !app.s.osd.enabled; changed(); return;
     case kOsdCompact: app.s.osd.compact = !app.s.osd.compact; changed(); return;
     case kLookToShow: app.s.osd.lookToShow = !app.s.osd.lookToShow; changed(); return;
@@ -327,6 +328,8 @@ void activate(Ctl id, int option) {
             start_update_check();
         return;
     case kUpdateNow: start_update_check(); InvalidateRect(app.hwnd, nullptr, FALSE); return;
+    case kCloseToTray: app.s.closeToTray = !app.s.closeToTray; changed(); return;
+    case kTrayOnGameStart: app.s.trayOnGameStart = !app.s.trayOnGameStart; changed(); return;
     case kUpdateDownload:
         // The page GitHub's API named: opened only if it is one of this repository's release pages.
         if (trusted_release_page(app.release.url))
@@ -345,8 +348,9 @@ void activate(Ctl id, int option) {
         const bool hide = game_shown(*all[option]);
         if (hide && shown_game_count() <= 1)
             return;  // the last tab stays
-        // An installed game is hidden by its listing in hidden_games; one Steam doesn't find is shown by shown_games.
-        if (installed(*all[option]))
+        // A game shown by default (installed, or an approved mod's) is hidden by its listing in hidden_games; any
+        // other is shown by shown_games.
+        if (shown_by_default(*all[option]))
             app.s.hiddenGames = with_game_hidden(app.s.hiddenGames, games::wide_id(*all[option]), hide);
         else
             app.s.shownGames = with_game_hidden(app.s.shownGames, games::wide_id(*all[option]), !hide);
@@ -379,9 +383,6 @@ void activate(Ctl id, int option) {
             changed();
         }
         return;
-    case kFgBorder: app.s.cheeky.fgBorder = !app.s.cheeky.fgBorder; changed(); return;
-    case kCheekyMotionFix: app.s.cheeky.motionFix = !app.s.cheeky.motionFix; changed(); return;
-    case kCheekyNr: app.s.cheeky.nr = !app.s.cheeky.nr; changed(); return;
     case kOutline: app.s.outline = !app.s.outline; changed(); return;
     case kCorridorShow:
         if (game_has(&games::GameFeatures::focusCorridor)) {
@@ -424,10 +425,6 @@ void activate(Ctl id, int option) {
     case kNightHeadlights: app.s.carLight.headlights = !app.s.carLight.headlights; changed(); return;
     case kNightGround: app.s.carLight.ground = !app.s.carLight.ground; changed(); return;
     case kNightVision: app.s.carLight.nightVision = !app.s.carLight.nightVision; changed(); return;
-    case kCheekyUse: app.s.cheeky.load = !app.s.cheeky.load; changed(); return;
-    case kCheekyOn: app.s.cheeky.processing = !app.s.cheeky.processing; changed(); return;
-    case kCheekyOuter: app.s.cheeky.outerDlaa = !app.s.cheeky.outerDlaa; changed(); return;
-    case kCheekyRuntime: choose_cheeky_runtime(); return;
     case kColor: app.s.color = static_cast<OutlineColor>(option); changed(); return;
     case kRestore: {
         const Settings before = app.s;
@@ -472,7 +469,6 @@ bool push_button(Ctl id) {
     switch (id) {
     case kShapeRemove:
     case kShapeReset:
-    case kCheekyRuntime:
     case kDlssFolder:
     case kDlssIncluded:
     case kNrFolder:
@@ -489,6 +485,7 @@ bool push_button(Ctl id) {
     case kLayerUp:
     case kLayerDown:
     case kSupport:
+    case kSettings:
     case kDiscord:
     case kRestore:
     case kCardMenu:
@@ -512,7 +509,6 @@ bool push_button(Ctl id) {
     case kProfilePaste:
     case kCheckFix:
     case kCheckOff:
-    case kCheckGuide:
     case kChecksBadge:
     case kUndoBadge:
     case kUndoChange:
@@ -536,10 +532,12 @@ bool push_button(Ctl id) {
 
 // A switch or a pop-up button: Space toggles or opens it; Return, as on Windows, presses Launch.
 bool space_control(Ctl id) {
-    if (lmu_game_ctl(id))  // LMU's switches and pop-ups
+    if (lmu_game_ctl(id) || id == kTabMenu)  // LMU's switches and pop-ups; the tabs' select
         return true;
     if (id == kDevStock || id == kDevAbTable || (id >= kDevSwitch0 && id <= kDevSwitchLast))
         return true;  // the Developer tab's switches
+    if ((id >= kModOnline0 && id <= kModOnlineLast) || (id >= kModSetting0 && id <= kModSettingLast))
+        return true;  // the Mods card's switches
     switch (id) {
     case kMode:
     case kOutline:
@@ -558,25 +556,11 @@ bool space_control(Ctl id) {
     case kNightHeadlights:
     case kNightGround:
     case kNightVision:
-    case kCheekyUse:
-    case kCheekyOn:
-    case kCheekyOuter:
-    case kCheekyOuterPreset:
-    case kCheekyFocusPreset:
-    case kCheekyMotionFix:
-    case kCheekyNr:
-    case kCheekyNrPreset:
-    case kCheekyNrPasses:
-    case kFgOn:
-    case kFgBorder:
-    case kFgMultiplier:
-    case kFgScale:
-    case kFgPeriphery:
-    case kFgRelease:
     case kDlssOn:
     case kDlssCarVectors:
     case kDlssCarMotion:
     case kDlssUpscaler:
+    case kDlssFsrVersion:
     case kNrOn:
     case kNrAutoMask:
     case kNrPeriphery:
@@ -600,6 +584,8 @@ bool space_control(Ctl id) {
     case kOwnFg:
     case kOwnFgAuto:
     case kUpdateCheck:
+    case kCloseToTray:
+    case kTrayOnGameStart:
     case kCropOn:
     case kHelmetOn:
     case kVisor:
@@ -655,8 +641,14 @@ void on_key(WPARAM key) {
         open_search();
         return;
     }
+    if (key == VK_ESCAPE && app.pickerOpen)  // the game picker asks for an answer: Esc does nothing, as a click outside
+        return;
     if (key == VK_ESCAPE && app.searchOpen) {
         close_search();
+        return;
+    }
+    if (key == VK_ESCAPE && app.panel != PanelKind::None && app.modDetail >= 0) {  // a mod's Details first
+        close_mod_details();
         return;
     }
     if (key == VK_ESCAPE && app.panel != PanelKind::None) {
@@ -784,9 +776,13 @@ void on_key(WPARAM key) {
     }
     case kTopTab: {  // the tabs: Left and Right, Home and End
         const int i = static_cast<int>(tab_of(app.pane));
-        if (key == VK_LEFT || key == VK_RIGHT)
-            show_tab(static_cast<Tab>((i + (key == VK_RIGHT ? 1 : tab_count() - 1)) % tab_count()));
-        else if (key == VK_HOME || key == VK_END)
+        if (key == VK_LEFT || key == VK_RIGHT) {
+            int next = i;
+            do  // the next tab shown (a mod's layout may have fewer)
+                next = (next + (key == VK_RIGHT ? 1 : tab_count() - 1)) % tab_count();
+            while (!tab_shown(static_cast<Tab>(next)) && next != i);
+            show_tab(static_cast<Tab>(next));
+        } else if (key == VK_HOME || key == VK_END)
             show_tab(key == VK_HOME ? Tab::Overview : static_cast<Tab>(tab_count() - 1));
         break;
     }

@@ -1,9 +1,9 @@
-# Cheeky Foveated DLSS and its frame generation.
+# Sim-QVFR's own DLSS or FSR, and its frame generation.
 # The launcher's Report an issue (Diagnostics pane) opens this form for "Foveated DLSS or frame generation" and fills the fields
 # what, files, checks and details by id (src/launcher/report.cpp's issue_fields; kIssueTemplates maps the
 # kinds to these files): every template keeps those ids.
 name: Foveated DLSS or frame generation
-description: Cheeky Foveated DLSS doesn't start, looks wrong, or frame generation misbehaves.
+description: DLSS or FSR doesn't start or looks wrong, or frame generation misbehaves.
 title: "[Foveated DLSS or frame generation] "
 labels: ["dlss"]
 body:
@@ -32,12 +32,13 @@ body:
     attributes:
       label: When does it happen?
       description: Every launch, after some minutes, on one track or car, since an update...
-  - type: input
-    id: cheeky
+  - type: dropdown
+    id: upscaler
     attributes:
-      label: Cheeky Foveated DLSS version
-      description: The Cheeky build you use.
-      placeholder: e.g. 0.6.3-ace.2 Standalone
+      label: Upscaler
+      options:
+        - "DLSS"
+        - "FSR"
   - type: dropdown
     id: fg
     attributes:

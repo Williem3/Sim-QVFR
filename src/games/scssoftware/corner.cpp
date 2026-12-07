@@ -11,7 +11,7 @@
 
 #include "../../dev_build.h"
 #include "../../engine/nvapi_stereo.h"
-#include "../lmu/mvr_probe.h"
+#include "../../engine/multi_view_shaders.h"
 #include "../qvfr_off.h"
 #include "../../log.h"
 #include "../../probe/aftermath.h"
@@ -435,6 +435,23 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) 
             shoot(tex.Get(), 0, 0, false, false, tag);
         }
     }
+    // A full-screen pass onto the headset's image (the final blit, the tiredness dim over it): at full size, the game's
+    // own constants, as without the corner. Its corner then holds the eye 1:1 for the scale-back (upscale_now). Its
+    // constants rewritten into the corner (rule V3) left ETS2's corner untouched on a Pimax Crystal Super (5288x5360,
+    // taller than wide; 2026-12-01 pass trace: the pre-blit pass had the picture, the headset image's corner 0,0,0 a0):
+    // the black periphery. The focus replay rewrites its own copy (replay), so it stays as it was.
+    if (g.boundSwapchain && g.active && g.cut && count == 3 && entry == ch::kDraw) {
+        g.blitFull = true;
+        if (g.viewportCount)
+            g.context->RSSetViewports(g.viewportCount, g.viewports);
+        if (g.scissorCount)
+            g.context->RSSetScissorRects(g.scissorCount, g.scissors);
+        ++g.stats.notRewritten;
+        if (g.blitFullLogged < 2)
+            simqvfr::logf("scs corner: a full-screen pass onto the headset's image (%ux%u): at full size, the game's own "
+                          "constants (%s)", g.boundW, g.boundH, g.blitFullLogged++ == 0 ? "the final blit" : "and further ones");
+        return;
+    }
     if (!g.cut && !g.smallTarget) {
         ++g.stats.skipped;
         return;
@@ -448,7 +465,7 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) 
         bool haveRows = false;
         if (ID3D11VertexShader* s = nullptr; (g.context->VSGetShader(&s, nullptr, nullptr), s)) {
             UINT size = sizeof(rows);
-            haveRows = SUCCEEDED(s->GetPrivateData(lmu::kFocusPositionRowsGuid, &size, rows)) && size == sizeof(rows);
+            haveRows = SUCCEEDED(s->GetPrivateData(simqvfr::mvs::kFocusPositionRowsGuid, &size, rows)) && size == sizeof(rows);
             s->Release();
         }
         vs = rewrite(g.vs, false, false, haveRows ? rows : nullptr);
@@ -481,6 +498,8 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) 
 
 void on_draw_after(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT, UINT start) {
     const bool skipped = std::exchange(g.dlssSkip, false);  // DLSS took the game's draw: no replay of it
+    if (std::exchange(g.blitFull, false))  // the corner's viewports and scissors again, for the replay and what follows
+        apply_views();
     if (g.gamePs) {  // the game's pixel shader again (its own-pixel-loads twin drew)
         g.context->PSSetShader(g.gamePs, nullptr, 0);
         g.gamePs->Release();
@@ -518,13 +537,13 @@ void on_draw_after(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT, UINT
         (g.ownOcclusion ? g.boundW * 2 + 2 >= g.eyeW : g.boundW == g.eyeW) && GetCurrentThreadId() == g.thread) {
         const unsigned n = ++g.frameReplay;
         const bool large = psCount > kLargeRange;
-        uint64_t psId = 0;  // the pass's pixel shader (lmu::kPixelIdGuid: the shader dump's file name)
+        uint64_t psId = 0;  // the pass's pixel shader (simqvfr::mvs::kPixelIdGuid: the shader dump's file name)
         {
             ID3D11PixelShader* ps = nullptr;
             g.context->PSGetShader(&ps, nullptr, nullptr);
             if (ps) {
                 UINT size = sizeof(psId);
-                if (FAILED(ps->GetPrivateData(lmu::kPixelIdGuid, &size, &psId)))
+                if (FAILED(ps->GetPrivateData(simqvfr::mvs::kPixelIdGuid, &size, &psId)))
                     psId = 0;
                 ps->Release();
             }
@@ -718,6 +737,8 @@ void release_all() {
     g.mvr = g.instanced = false;
     g.focusPercent = 0;
     g.boundSwapchain = g.boundMarked = false;
+    g.blitFull = false;
+    g.blitFullLogged = 0;
     g.boundChainEye = -1;
     std::fill(std::begin(g.boundRt), std::end(g.boundRt), nullptr);
     g.gbufferTex.Reset();
@@ -766,7 +787,7 @@ void release_all() {
     g.focusScratch.Reset(), g.focusScratchView.Reset();
     g.focusScratchDesc = {};
     g.blitVs.Reset();
-    g.blitPs.Reset(), g.featherPs.Reset(), g.squashPs.Reset();
+    g.blitPs.Reset(), g.featherPs.Reset(), g.squashPs.Reset(), g.gradePs.Reset();
     g.featherBlend.Reset();
     g.linear.Reset();
     g.raster.Reset();
@@ -876,17 +897,18 @@ bool install_now(ID3D11Device* device, int percent, int focusPercent) {
         g.focusPercent = focusPercent;  // the full-screen passes' replays need neither way
         g.focusPercentY = focusPercent;
         g.density = 1;
-        const D3D11_BUFFER_DESC ld = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-        // The composed box's edge (the feather shader's b1): without it the shader would read whatever the game bound.
+        const D3D11_BUFFER_DESC ld = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        // The composed box's edge, its sharpening and the colour correction (the present shaders' b1): without it the
+        // shaders would read whatever the game bound.
         const bool lookCb = SUCCEEDED(device->CreateBuffer(&ld, nullptr, &g.lookCb));
         const bool remapCb = lookCb && SUCCEEDED(device->CreateBuffer(&rd, &ri, &g.remapCb));
         // The two ways to the scene draws' second view: NVIDIA's (the probe attached its twins unless
         // multi_view_software=1), and instancing where a vertex shader may pick the viewport.
-        const lmu::MvrBackend probed = lmu::mvr_probe_backend();
+        const simqvfr::mvs::MvrBackend probed = simqvfr::mvs::mvr_probe_backend();
         D3D11_FEATURE_DATA_D3D11_OPTIONS3 o3{};
         g.instanced = remapCb && SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS3, &o3, sizeof(o3))) &&
                       o3.VPAndRTArrayIndexFromAnyShaderFeedingRasterizer;
-        g.mvr = remapCb && support.xyzw && probed != lmu::MvrBackend::instanced;
+        g.mvr = remapCb && support.xyzw && probed != simqvfr::mvs::MvrBackend::instanced;
         g.preferInstanced = g.instanced && !g.mvr;
         if (g.mvr || g.instanced) {
             wanted |= (1u << ch::kDrawIndexed) | (1u << ch::kDrawIndexedInstanced);
@@ -1013,6 +1035,12 @@ void corner_set_look(float feather, float cornerRadius, bool border, const float
     g.lookBorder.store(border, std::memory_order_relaxed);
     for (int i = 0; i < 3; ++i)
         g.lookColor[i].store(color[i], std::memory_order_relaxed);
+}
+
+void corner_set_finish(float sharpness, const float (&grade)[3]) {
+    g.sharpness.store(sharpness, std::memory_order_relaxed);
+    for (int i = 0; i < 3; ++i)
+        g.grade[i].store(grade[i], std::memory_order_relaxed);
 }
 
 int corner_way() { return g.context ? g.way.load(std::memory_order_relaxed) : 0; }

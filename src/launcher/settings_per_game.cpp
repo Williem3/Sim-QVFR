@@ -127,7 +127,7 @@ bool apply_game_keys(const std::wstring& into, const std::vector<ProfileKey>& ke
 
 bool restore_game_settings(const std::wstring& ini, const std::wstring& gameId) {
     Profile stored;
-    if (gameId.empty() || is_preset_name(gameId) || !load_profile(game_settings_folder(ini), gameId, stored, true))
+    if (gameId.empty() || is_preset_name(gameId) || !load_profile_file(game_settings_file(ini, gameId), gameId, stored))
         return false;
     return apply_game_keys(ini, stored.keys);
 }
@@ -140,7 +140,7 @@ bool launch_game_settings(const std::wstring& ini, const std::wstring& gameId, c
     // Its copy, or (none yet) the settings in use with the sizes it starts with, as switch_game_settings would make it;
     // nothing is written beside the ini.
     Profile stored;
-    const std::vector<ProfileKey> keys = load_profile(game_settings_folder(ini), gameId, stored, true)
+    const std::vector<ProfileKey> keys = load_profile_file(game_settings_file(ini, gameId), gameId, stored)
                                              ? stored.keys
                                              : first_game_copy(game_copy_keys(ini), gameId);
     bool ok = apply_game_keys(into, keys);
@@ -151,6 +151,8 @@ bool launch_game_settings(const std::wstring& ini, const std::wstring& gameId, c
 int seed_game_settings(const std::wstring& ini) {
     if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES)
         return 0;
+    // An older launcher's copies (games\<id>.ini) first, so a game that had one keeps its own settings.
+    migrate_game_settings(ini);
     std::size_t count = 0;
     const games::GameInfo* const* all = games::all_games(count);
     int made = 0;
@@ -164,6 +166,30 @@ int seed_game_settings(const std::wstring& ini) {
         made += write_game_copy(file, first_game_copy(keys, games::wide_id(*all[i]))) ? 1 : 0;
     }
     return made;
+}
+
+int carry_game_settings_to_legacy(const std::wstring& ini, const std::wstring& backupFolder) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path games = game_settings_folder(ini);
+    int carried = 0;
+    for (fs::directory_iterator it(games, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e;
+        if (!it->is_directory(e) || it->is_symlink(e))
+            continue;
+        const std::wstring id = it->path().filename().wstring();
+        const std::wstring copy = game_settings_file(ini, id), legacy = legacy_game_settings_file(ini, id);
+        if (!fs::is_regular_file(copy, e))
+            continue;
+        if (fs::exists(legacy, e) && !backupFolder.empty()) {
+            const fs::path kept = fs::path(backupFolder) / L"games" / fs::path(legacy).filename();
+            fs::create_directories(kept.parent_path(), e);
+            MoveFileExW(legacy.c_str(), kept.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        if (CopyFileW(copy.c_str(), legacy.c_str(), FALSE))
+            ++carried;
+    }
+    return carried;
 }
 
 bool switch_game_settings(const std::wstring& ini, const std::wstring& fromId, const std::wstring& toId) {

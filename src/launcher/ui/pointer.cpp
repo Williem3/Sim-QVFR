@@ -26,6 +26,20 @@ namespace simqvfr::launcher::ui::win {
 
 // ---- Input -------------------------------------------------------------------------------------
 
+void clip_hits_since(size_t from, const Rect& clip) {
+    std::vector<Hit> kept(app.hits.begin(), app.hits.begin() + static_cast<std::ptrdiff_t>(std::min(from, app.hits.size())));
+    for (size_t i = from; i < app.hits.size(); ++i) {
+        Hit h = app.hits[i];
+        const float x0 = std::max(h.r.x, clip.x), y0 = std::max(h.r.y, clip.y);
+        const float x1 = std::min(h.r.right(), clip.right()), y1 = std::min(h.r.bottom(), clip.bottom());
+        if (x1 <= x0 || y1 <= y0)
+            continue;  // wholly outside what shows
+        h.r = {x0, y0, x1 - x0, y1 - y0};
+        kept.push_back(std::move(h));
+    }
+    app.hits = std::move(kept);
+}
+
 const Hit* hit_at(float x, float y) {
     for (auto it = app.hits.rbegin(); it != app.hits.rend(); ++it)
         if (it->id != kText && it->r.contains(x, y))
@@ -161,6 +175,8 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
     items.clear();
     if (lmu_game_ctl(owner))  // one of LMU's own settings
         return lmu_game_items(owner, items);
+    if (const int chosen = mod_choice_items(owner, items); chosen >= 0)  // a mod's choice of 5 to 8 options
+        return chosen;
     const auto add_all = [&items](const auto& names) {  // a table's names, each in the player's language
         for (const auto& name : names)
             items.push_back(tr(name));
@@ -171,20 +187,9 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
         items = {tr(L"Left"), tr(L"Both"), tr(L"Right")};
         return std::clamp(app.previewEye, 0, 2);
     }
-    if (owner == kCheekyOuterPreset || owner == kCheekyFocusPreset) {  // Cheeky's presets (the outer views have no game default)
-        const bool focus = owner == kCheekyFocusPreset;
-        const int value = focus ? app.s.cheeky.focusPreset : app.s.cheeky.outerPreset;
-        items.clear();
-        selected = 0;
-        for (const CheekyPreset& p : kCheekyPresets)
-            if (focus || p.value != 0) {
-                if (p.value == value)
-                    selected = static_cast<int>(items.size());
-                items.push_back(tr(p.name));
-            }
-    } else if (owner == kDlssFocusMode || owner == kDlssFocusPreset || owner == kDlssEyePreset ||
+    if (owner == kDlssFocusMode || owner == kDlssFocusPreset || owner == kDlssEyePreset ||
                owner == kDlssSharpening || owner == kDlssGlow || owner == kDlssCarMotion ||
-               owner == kDlssUpscaler) {  // DLSS in LMU, DLSS or FSR in ATS and ETS2
+               owner == kDlssUpscaler || owner == kDlssFsrVersion) {  // DLSS in LMU, DLSS or FSR in ATS and ETS2
         const auto fill = [&items, &selected](const auto& list, int value) {
             items.clear();
             for (const DlssChoice& c : list)
@@ -193,6 +198,8 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
         };
         if (owner == kDlssUpscaler)
             fill(kUpscalers, app.s.dlss.upscaler);
+        else if (owner == kDlssFsrVersion)
+            fill(kFsrVersions, app.s.dlss.fsrVersion);
         else if (owner == kDlssFocusMode && fsr_chosen())  // AMD FSR's names: native AA for DLAA
             fill(kFsrFocusModes, app.s.dlss.focusScale);
         else if (owner == kDlssFocusMode)
@@ -222,18 +229,6 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
     } else if (owner == kNrOrder) {
         items = {tr(L"After DLSS"), tr(L"Before DLSS")};
         selected = app.s.nr.beforeDlss ? 1 : 0;
-    } else if (owner == kCheekyNrPreset) {
-        add_all(kCheekyNrPresets);
-        selected = app.s.cheeky.nrPreset;
-    } else if (owner == kFgMultiplier) {
-        items.assign(std::begin(kFgMultipliers), std::end(kFgMultipliers));
-        selected = std::clamp(app.s.cheeky.fgMultiplier - 2, 0, 2);
-    } else if (owner == kFgRelease) {
-        add_all(kCheekyFgReleaseNames);
-        selected = cheeky_fg_release_index(app.s.cheeky.fgRelease);
-    } else if (owner == kFgScale || owner == kFgPeriphery) {
-        items.assign(std::begin(kFgQuarters), std::end(kFgQuarters));
-        selected = std::clamp((owner == kFgScale ? app.s.cheeky.fgScale : app.s.cheeky.fgPeriphery) / 25 - 1, 0, 3);
     } else if (owner == kVisor) {
         add_all(kVisorPositionNames);
         selected = static_cast<int>(app.s.helmet.visor);
@@ -265,9 +260,6 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
     } else if (owner == kLayerProfile) {
         add_all(kLayerProfileNames);
         selected = app.layerProfile;
-    } else if (owner == kCheekyNrPasses) {
-        items = {tr(L"1 pass"), tr(L"2 passes"), tr(L"3 passes")};
-        selected = app.s.cheeky.nrPasses - 1;
     } else {
         add_all(kModeNames);
         selected = app.s.eyeTracking ? 0 : 1;
@@ -289,10 +281,8 @@ bool segmented_ctl(Ctl id) {
     case kDlssEyePreset:
     case kDlssCarMotion:
     case kDlssUpscaler:
+    case kDlssFsrVersion:
     case kNrOrder:
-    case kFgMultiplier:
-    case kFgScale:
-    case kFgPeriphery:
     case kLayerProfile:
     case kOverviewProfile:
     case kPreviewEye: return true;
@@ -438,6 +428,10 @@ void choose(Ctl owner, int option) {
         lmu_game_choose(owner, option);
         return;
     }
+    if (owner >= kModSetting0 && owner <= kModSettingLast) {  // a mod's choice (its pop-up): as its segment would
+        mods_press(owner, option);
+        return;
+    }
     if (owner == kProfileMenu) {  // actions, not settings: each saves as it would from its own button
         profile_menu_action(option);
         return;
@@ -445,6 +439,11 @@ void choose(Ctl owner, int option) {
     if (owner == kCardMenu) {
         if (option >= 0 && option < static_cast<int>(app.popup.actions.size()))
             reset_card(app.popup.actions[static_cast<size_t>(option)]);
+        return;
+    }
+    if (owner == kTabMenu) {  // the tabs' select: a tab
+        if (option >= 0 && option < static_cast<int>(app.popup.actions.size()))
+            show_tab(static_cast<Tab>(app.popup.actions[static_cast<size_t>(option)]));
         return;
     }
     if (owner == kColorGame) {  // a game's colour, as its swatches and Custom… did
@@ -475,10 +474,6 @@ void choose(Ctl owner, int option) {
     }
     if (owner == kMode)
         app.s.eyeTracking = option == 0;
-    else if (owner == kCheekyFocusPreset)
-        app.s.cheeky.focusPreset = kCheekyPresets[option].value;
-    else if (owner == kCheekyOuterPreset)
-        app.s.cheeky.outerPreset = kCheekyPresets[option + 1].value;  // the list without the game default
     else if (owner == kDlssFocusMode)
         app.s.dlss.focusScale = kDlssFocusModes[std::clamp(option, 0, static_cast<int>(std::size(kDlssFocusModes)) - 1)].value;
     else if (owner == kDlssFocusPreset)
@@ -492,6 +487,8 @@ void choose(Ctl owner, int option) {
         app.s.dlss.lightGlow = kFsrLightGlow[std::clamp(option, 0, static_cast<int>(std::size(kFsrLightGlow)) - 1)].value;
     else if (owner == kDlssUpscaler)
         app.s.dlss.upscaler = kUpscalers[std::clamp(option, 0, static_cast<int>(std::size(kUpscalers)) - 1)].value;
+    else if (owner == kDlssFsrVersion)
+        app.s.dlss.fsrVersion = kFsrVersions[std::clamp(option, 0, static_cast<int>(std::size(kFsrVersions)) - 1)].value;
     else if (owner == kDlssGlow)
         app.s.dlss.lightGlow = kDlssLightGlow[std::clamp(option, 0, static_cast<int>(std::size(kDlssLightGlow)) - 1)].value;
     else if (owner == kDlssSharpening)
@@ -503,18 +500,6 @@ void choose(Ctl owner, int option) {
         app.s.nr.preset = kNrPresets[std::clamp(option, 0, static_cast<int>(std::size(kNrPresets)) - 1)].value;
     else if (owner == kNrOrder)
         app.s.nr.beforeDlss = option == 1;
-    else if (owner == kCheekyNrPreset)
-        app.s.cheeky.nrPreset = option;
-    else if (owner == kCheekyNrPasses)
-        app.s.cheeky.nrPasses = option + 1;
-    else if (owner == kFgMultiplier)
-        app.s.cheeky.fgMultiplier = option + 2;
-    else if (owner == kFgScale)
-        app.s.cheeky.fgScale = (option + 1) * 25;
-    else if (owner == kFgPeriphery)
-        app.s.cheeky.fgPeriphery = (option + 1) * 25;
-    else if (owner == kFgRelease)
-        app.s.cheeky.fgRelease = kCheekyFgReleasePoints[std::clamp(option, 0, 2)];
     else if (owner == kVisor)
         app.s.helmet.visor = static_cast<VisorPosition>(std::clamp(option, 0, 2));
     else if (owner == kHelmetDetail)
@@ -603,28 +588,6 @@ int popup_item_at(float x, float y) {
         top += h;
     }
     return -1;
-}
-
-// Picks Cheeky's runtime DLL (from Cheeky's Standalone ZIP) and saves its path to [cheeky] runtime.
-void choose_cheeky_runtime() {
-    wchar_t path[MAX_PATH] = {};
-    const std::wstring current = cheeky_runtime_path(app.ini, layer_folder());
-    wcsncpy_s(path, current.c_str(), _TRUNCATE);
-    OPENFILENAMEW ofn{sizeof(ofn)};
-    ofn.hwndOwner = app.hwnd;
-    // name\0pattern\0 pairs: the names in the player's language, the patterns as they are.
-    std::wstring filter = trf(L"Cheeky runtime ({file})", {{L"file", L"CheekyFoveatedDLSSRuntime.dll"}});
-    filter += std::wstring(L"\0CheekyFoveatedDLSSRuntime.dll\0", 31) + tr(L"DLL files") + std::wstring(L"\0*.dll\0", 7);
-    ofn.lpstrFilter = filter.c_str();
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrTitle = tr(L"Choose Cheeky Foveated DLSS's runtime");
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameW(&ofn) && app.iniFound) {
-        save_cheeky_runtime(app.ini, path);
-        app.iniText = ini_text();
-    }
-    InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
 // Sim-QVFR's own DLSS: another nvngx_dlss.dll than the one Sim-QVFR includes (a newer one from a game); its folder is

@@ -58,6 +58,13 @@ bool qvfr_off_test_start();
 // the game's per-frame gate then passes through and reports. Cheap after it fired (one atomic load).
 bool qvfr_off_test_due();
 
+// A test build's headset label from a game (an A/B's state: ACC's [experiment] acc_rt_ab): `title` and `line` (UTF-8;
+// `line` may be null) shown for a few seconds at once, over the notice showing. Any thread. In a mod's DLL it goes as
+// the game's notice (games/game_notice.h, the ABI's own), shown when the notice showing is over.
+void test_label_set(const char* title, const char* line);
+// The layer, from its frame thread: the latest label and its number (0: none yet); a new number for each label set.
+unsigned test_label_take(std::wstring& title, std::wstring& line);
+
 // Offline tests: nothing reported, no test switch.
 void qvfr_off_reset_for_tests();
 // Offline tests: the test switch as if read from an ini, its clock started `elapsedMs` ago (when N >= 2).

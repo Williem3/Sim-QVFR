@@ -13,8 +13,11 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include <windows.h>
+
+#include "crash_blame.h"
 
 namespace simqvfr::games {
 struct GameInfo;
@@ -38,23 +41,39 @@ struct LaunchSeen {
     bool crashReport = false;   // the game wrote a crash report since the launch
     bool hang = false;          // the layer's hang watch dumped it (logs\hang-*.dmp) since the launch
     double fps = -1;            // this launch's measured frame rate, -1: not measured
+    // Whose a crash was (crash_blame.h), and what the launch's log says of its mod: which loaded, and a fault the
+    // core's guard stopped (the game ran on).
+    LayerModLog modLog;
+    BlameMod loadedMod;        // the mod that loaded, when the launcher knows it (its id empty: none)
+    CrashBlame blame;          // a crash's, from a dump or Windows' record; else the guard's
+    int crashStreak = 0;       // crashes in a row with this community mod loaded, this launch's counted (safe_mode.h)
+    bool thirdPartyLoaded() const { return !loadedMod.id.empty() && loadedMod.thirdParty; }
     bool operator==(const LaunchSeen&) const = default;
 };
 
 enum class LaunchState { Starting, Running, NotLoaded, NoLayer, Closed, ClosedNoLayer, Crashed };
 // Where the status leads when clicked.
-enum class LaunchLink { None, Diagnostics, Report };
+// Mod: the crash or fault was a community mod's, or safe mode is offered: a sheet says whose it was, where to report
+// it, and offers one launch without the mod.
+enum class LaunchLink { None, Diagnostics, Report, Mod };
 
 struct LaunchOutcome {
     LaunchState state = LaunchState::Starting;
     int tone = 3;  // the badge's: 0 good, 1 warning, 2 problem, 3 in progress
     std::wstring text;
     LaunchLink link = LaunchLink::None;
+    // The badge's word when it isn't the state's own ("Mod problem", "Crashed"); empty: the state's.
+    std::wstring word;
+    // Something broke and the badge leads to what and whose: a warning sign and "Details ›" on it.
+    bool details = false;
     bool finished() const { return state == LaunchState::Closed || state == LaunchState::ClosedNoLayer || state == LaunchState::Crashed; }
 };
 
 // The status for what was seen of `gameName` ("Assetto Corsa EVO").
 LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& gameName);
+// Whether the launch crashed (a crash exit code, a crash report or a hang) / closed clean after Sim-QVFR loaded.
+bool launch_crashed(const LaunchSeen& seen);
+bool launch_clean(const LaunchSeen& seen);
 
 // The OpenXR loader's first error in `output` (the game's stdout and stderr): its message, from a line like
 // "Error [GENERAL | xrCreateInstance | OpenXR-Loader] : <message>"; empty if none. The game's own lines, mixed in
@@ -84,9 +103,10 @@ public:
     ~LaunchWatch() { stop(); }
 
     // Follows `launched` (taking its handle) of `game`; runtime.ini is `runtimeIni`, the game's crash reports
-    // are in `crashFolder` (empty: none).
+    // are in `crashFolder` (empty: none). `mods`: the installed mods, for whose a crash was; `streak`: the game's
+    // crashes in a row with a community mod before this launch (safe_mode.h).
     void start(const LaunchedGame& launched, const games::GameInfo& game, const std::wstring& runtimeIni,
-               const std::wstring& crashFolder);
+               const std::wstring& crashFolder, std::vector<BlameMod> mods = {}, int streak = 0);
     // Looks again; true if what it saw changed.
     bool poll();
     // Stops following (the status goes).
@@ -95,6 +115,9 @@ public:
     bool active() const { return game_ != nullptr; }
     const games::GameInfo* game() const { return game_; }
     LaunchOutcome outcome() const;
+    const LaunchSeen& seen() const { return seen_; }
+    // Settled: the game exited and its crash reporter's time is up (nothing more to learn about this launch).
+    bool settled() const;
 
 private:
     const games::GameInfo* game_ = nullptr;
@@ -105,6 +128,10 @@ private:
     uint64_t loaderRead_ = 0;              // openxr-loader.log's bytes read so far
     std::string loaderTail_;               // its last line, until it ends
     LaunchSeen seen_;
+    std::vector<BlameMod> mods_;
+    int priorStreak_ = 0;
+    std::wstring exe_;    // the game's exe file name (Windows' LocalDumps: <exe>.<pid>.dmp)
+    bool logRead_ = false;
 };
 
 }  // namespace simqvfr::launcher

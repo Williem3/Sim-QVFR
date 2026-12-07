@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -147,8 +148,11 @@ void open() {
         old.replace_extension(L".old" + path.extension().wstring());
         MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
-    logFile = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Detailed logs are written through to the disk: a system crash (a driver bugcheck) loses what sits in the file
+    // cache, which was the last ~18 s before one in AC Evo (settings7 run 2026-12-06 11:14: the log ended 18 s before
+    // the crash, the moment that mattered missing).
+    logFile = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL | (debugLevel() ? FILE_FLAG_WRITE_THROUGH : 0), nullptr);
 }
 
 void line(const char* message) {
@@ -161,8 +165,10 @@ void line(const char* message) {
     if (m < 0)
         return;
     n += m;
-    if (n >= static_cast<int>(sizeof(text)))
+    if (n >= static_cast<int>(sizeof(text))) {  // cut: the line still ends (a long one glued the next onto it, acccpu3)
         n = static_cast<int>(sizeof(text)) - 1;
+        std::memcpy(text + n - 8, " [cut]\r\n", 8);
+    }
     std::lock_guard lock(logMutex);
     if (!logOpened) {
         open();
@@ -222,6 +228,20 @@ std::wstring captures_directory() {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     return dir.wstring();
+}
+
+std::wstring core_directory() {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&core_directory), &self))
+        return {};
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
+    if (n == 0 || n == MAX_PATH)
+        return {};
+    const std::wstring full(path, n);
+    const size_t slash = full.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring() : full.substr(0, slash);
 }
 
 std::wstring log_file() { return logPath().wstring(); }

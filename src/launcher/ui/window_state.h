@@ -16,8 +16,12 @@
 #include "../launch_plan.h"
 #include "../launch_watch.h"
 #include "../lmu_game_settings.h"
+#include "../mod_catalog.h"
+#include "../game_picker.h"
+#include "../mod_update.h"
 #include "../layer_order.h"
 #include "../preflight.h"
+#include "../report.h"
 #include "../session_history.h"
 #include "../settings.h"
 #include "../update_check.h"
@@ -42,16 +46,18 @@ using lang::trn;
 // headset.cpp, pane_games.cpp game_page). Manage profiles and About are panels (panels.cpp).
 // LmuGame: Le Mans Ultimate's own graphics settings (pane_lmu_game.cpp), a second page of the Game tab, LMU only.
 // Developer: the Developer tab's ([launcher] developer=1; developer.cpp).
-enum class Pane { Overview, Picture, Headset, Game, LmuGame, Developer };
+// ModTab3..5: a mod's own game's third to fifth tabs (its layout.json; its first two take Picture's and Headset's places).
+enum class Pane { Overview, Picture, Headset, Game, LmuGame, Developer, ModTab3, ModTab4, ModTab5 };
 
-inline constexpr int kPanes = 6;
+inline constexpr int kPanes = 9;
 
 // The top bar's tabs (docs/ui/OVERHAUL_PLAN.md). Until each tab has its cards, the old panes are its pages, picked in a
 // strip under the top bar (shell.cpp kTabPages).
 // The Developer tab, last, shows only with [launcher] developer=1 (tab_count).
-enum class Tab { Overview, Picture, Headset, Game, Developer };
+// A mod's own game shows its layout's tabs in Picture's, Headset's and ModTab3..5's places (only those it has).
+enum class Tab { Overview, Picture, Headset, ModTab3, ModTab4, ModTab5, Game, Developer };
 
-inline constexpr int kTabs = 5;
+inline constexpr int kTabs = 8;
 
 enum Ctl {
     // kPage: a page (option: its Pane) in the strip under the top bar; kGameTab: a game on the rail (option: its index in
@@ -64,10 +70,6 @@ enum Ctl {
     // itself: a click there adds a point). kFocusOffsetX: the focus's horizontal place ([quad] fixed_offset_x,
     // gaze_offset_x), as kFocusOffset its vertical.
     kShape, kShapePointPick, kShapePointY, kShapePointX, kShapeReset, kShapeRemove, kShapeCanvas, kFocusOffsetX,
-    // Foveated DLSS (Cheeky Foveated DLSS, [cheeky]).
-    kCheekyUse, kCheekyRuntime, kCheekyOn, kCheekyOuter, kCheekyScale, kCheekyOuterPreset, kCheekyFocusPreset,
-    kCheekySupersampling, kCheekyMotionFix, kCheekyNr, kCheekyNrPreset, kCheekyNrPasses,
-    kFgOn, kFgMultiplier, kFgSize, kFgScale, kFgPeriphery, kFgRelease, kFgBorder,
     // Sim-QVFR's own DLSS ([dlss], DLSS pane; a game with GameFeatures::sideLoadedDlss): on, another nvngx_dlss.dll's
     // folder (Choose…, Use included), the focus views' mode and preset, the eyes' preset, texture sharpening, the other
     // cars' motion, the lights' glow.
@@ -75,6 +77,8 @@ enum Ctl {
     kDlssCarVectors, kDlssCarMotion, kDlssGlow,
     // The upscaler, DLSS or AMD FSR ([dlss] upscaler): a game that offers both on an RTX PC (ATS, ETS2).
     kDlssUpscaler,
+    // AMD FSR's version, FSR 4 or FSR 3.1 ([dlss] fsr_version, live): the FSR rows (LMU's FSR card, ATS and ETS2).
+    kDlssFsrVersion,
     // DLSS-NR on those views ([dlss_nr], DLSS pane): on, the player's nvngx_dlssnr.dll (Choose…), the model's settings,
     // where it runs relative to DLSS, the working sizes, the edge blend, the periphery and how much of it.
     kNrOn, kNrFolder, kNrIntensity, kNrStyle, kNrPreset, kNrLocalTone, kNrLocalStructure, kNrAutoMask, kNrOrder,
@@ -92,8 +96,6 @@ enum Ctl {
     // The GPU regulator ([regulator], Foveation card; a game with GameFeatures::gpuRegulator): the two switches (Focus
     // density, Periphery), the GPU time over which it lowers them and under which it raises them, the frames before a 1% step down and before a 1% step up.
     kRegFocus, kRegPeriphery, kRegRequireGpuBusy, kRegDecrease, kRegIncrease, kRegLowerFrames, kRegRaiseFrames,
-    // Leaf edges ([quad] leaf_edges_trees, leaf_edges_fences, Resolution pane; ACC).
-    kLeafTrees, kLeafFences,
     // Colour correction ([quad] color_correction and its values, the Picture tab's Color card).
     kGradeOn, kGradeExposure, kGradeBrightness, kGradeContrast, kGradeSaturation,
     // Night car lighting ([quad] car_light and its values, the Picture tab's Night cars card; LMU).
@@ -152,7 +154,7 @@ enum Ctl {
     // The theme button: following Windows, light or dark ([launcher] ui_theme).
     kThemeToggle,
     // The top bar: a tab (option: its Tab), Find a setting, the profile menu; the rail's version (it opens About).
-    kTopTab, kSearch, kProfileMenu, kVersion,
+    kTopTab, kTabMenu, kSearch, kProfileMenu, kVersion,
     // Find a setting's results (option: the result's index) and its field.
     kSearchResult, kSearchField,
     // A card's ⋯ menu (option: the card's index this frame), a card's More (option: its index in app.moreKeys), and the
@@ -166,9 +168,8 @@ enum Ctl {
     kOverviewProfile, kOverviewCard, kKofiTile,
     // The Preview card's eye: left, both, right (option: its index; app.previewEye).
     kPreviewEye,
-    // A launch check's way out (option: its index in app.checks): turn off the feature it is about, or open the guide to
-    // installing it.
-    kCheckOff, kCheckGuide,
+    // A launch check's way out (option: its index in app.checks): turn off the feature it is about.
+    kCheckOff,
     // Text a screen reader reads (reader_text): never a click target or a Tab stop.
     kText,
     // The undo bar's Undo (the last change).
@@ -180,11 +181,35 @@ enum Ctl {
     kLmuSetting, kLmuSettingEnd = kLmuSetting + 64,
     // The Developer tab (developer.cpp): the showcase's Stock/QVFR in the running game and its A/B table, then one
     // switch per dev_switches.h entry (kDevSwitch0 + its index).
-    kDevStock, kDevAbTable, kDevSwitch0, kDevSwitchLast = kDevSwitch0 + 31
+    kDevStock, kDevAbTable, kDevSwitch0, kDevSwitchLast = kDevSwitch0 + 31,
+    // The Mods card (pane_mods.cpp): a mod's Approve / Take back approval and its Allow online (kModApprove0 /
+    // kModOnline0 + the mod's index in app.mods), and a mod's setting (kModSetting0 + the mod's index * kModSettingsMax + the
+    // setting's; option: a choice's item), then the list read again.
+    kModApprove0, kModApproveLast = kModApprove0 + 7, kModOnline0, kModOnlineLast = kModOnline0 + 7,
+    kModSetting0, kModSettingLast = kModSetting0 + kModsMax * kModSettingsMax - 1, kModsReload,
+    // The Settings panel (the rail's Settings button, kSettings): the mods folder opened, a mod's Remove
+    // (kModRemove0 + its index).
+    kSettings, kModsOpenFolder, kModRemove0, kModRemoveLast = kModRemove0 + 7,
+    // The Settings panel's System tray switches ([launcher] close_to_tray, tray_on_game_start; tray.cpp).
+    kCloseToTray, kTrayOnGameStart,
+    // Sim-QVFR's own mods' updates (mod_update.h): check them all, a mod's Install and Go back (+ its index).
+    kModsCheck, kModsAdd, kGoStable, kImportSettings, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
+    // A mod's Details… (its window over the Settings panel: pane_mods.cpp show_details).
+    kModDetails0, kModDetailsLast = kModDetails0 + 7,
+    // The Details window's own: close (and Done), Technical details, Copy the hash, Show in Explorer, View Source,
+    // Remove Mod…, Approve…, Open on the Game tab.
+    kModDetailClose, kModDetailTech, kModDetailCopy, kModDetailFolder, kModDetailSource, kModDetailRemove, kModDetailApprove,
+    kModDetailSettings,
+    // The game picker (game_picker_ui.cpp, a nightly's first start): a mod's tick and its Retry (+ its row), Select found
+    // games, Skip for now, Install, Retry reading the index. Settings > Mods' More games from Sim-QVFR: a mod's Install
+    // and Go back (+ its row).
+    kPickerTick0, kPickerTickLast = kPickerTick0 + 15, kPickerRetry0, kPickerRetryLast = kPickerRetry0 + 15,
+    kPickerSelectFound, kPickerSkip, kPickerInstall, kPickerRetryIndex,
+    kMoreInstall0, kMoreInstallLast = kMoreInstall0 + 15, kMoreRestore0, kMoreRestoreLast = kMoreRestore0 + 15
 };
 
 // A panel (panels.cpp): a modal card over the dimmed window for what doesn't fit a card.
-enum class PanelKind { None, Report, Color, Profiles, About };
+enum class PanelKind { None, Report, Color, Profiles, About, Settings };
 
 // A stop in the keyboard's Tab order: a control, and which one of several (a card's menu), or -1.
 struct FocusStop {
@@ -198,19 +223,12 @@ enum class ThemeChoice { System, Light, Dark };
 
 inline constexpr wchar_t kLayerProfileNames[2][40] = {I18N(L"Launches from here"), I18N(L"Every app")};
 
-inline constexpr wchar_t kFgMultipliers[3][4] = {L"2x", L"3x", L"4x"};
-
-inline constexpr wchar_t kFgQuarters[4][8] = {L"25%", L"50%", L"75%", L"100%"};
-
 inline constexpr wchar_t kSupportUrl[] = L"https://ko-fi.com/williem3";
 // The community's Discord server (the rail's Discord button, above Ko-fi).
 inline constexpr wchar_t kDiscordUrl[] = L"https://discord.gg/FXsXbJvskk";
 
 // The OpenXR layers card's More (its list, for troubleshooting): Launch checks' Open OpenXR layers opens it.
 inline constexpr wchar_t kLayersMore[] = I18N(L"the add-ons and their order");
-
-// The README's guide to installing Cheeky Foveated DLSS (a launch check's How to install).
-inline constexpr wchar_t kCheekyGuideUrl[] = L"https://github.com/Williem3/Sim-QVFR#foveated-dlss-optional-nvidia-rtx-only";
 
 // The exe's hash, done on a worker: its message carries a new std::string (the hex digest).
 inline constexpr UINT kHashedMessage = WM_APP + 1;
@@ -245,6 +263,46 @@ inline constexpr UINT kInstallProgressMessage = WM_APP + 3, kInstallDoneMessage 
 // Going back to the version an install replaced (install.h's restore_backup), done on a worker: its progress as
 // kInstallProgressMessage, its outcome a new InstallResult.
 inline constexpr UINT kRestoreDoneMessage = WM_APP + 9;
+
+// The mods' update check and a mod's install or Go back (mod_update.h), done on a worker: each message a new
+// ModWork (pane_mods.cpp mods_work_done).
+inline constexpr UINT kModWorkMessage = WM_APP + 10;
+
+// Going back to stable (a nightly's Settings panel): the newest stable release looked up on a worker, its message a new
+// UpdateResult.
+inline constexpr UINT kStableFoundMessage = WM_APP + 11;
+
+// The mods index read, and the game picker's or More games' installs (game_picker_ui.cpp), done on a worker: each
+// message a new GamesWork.
+inline constexpr UINT kGamesWorkMessage = WM_APP + 12;
+
+// The system tray (tray.cpp): the launcher's icon there while it runs; a click on it, its menu, its notice.
+inline constexpr UINT kTrayMessage = WM_APP + 13;
+// The icon added (WM_CREATE, and again when Explorer restarts: its "TaskbarCreated" message) and taken out (WM_DESTROY).
+void tray_add();
+void tray_remove();
+// The tray icon's own messages (kTrayMessage, TaskbarCreated, a second launch's restore): true when it was one.
+bool tray_message(UINT message, WPARAM wParam, LPARAM lParam);
+// The window hidden to the tray ([launcher] close_to_tray, tray_on_game_start), the first time with a notice that the
+// launcher still runs there ([launcher] tray_hint_shown). False, nothing done, while the tray has no icon of ours
+// (Explorer not running): the window stays.
+bool hide_to_tray();
+// The window back from the tray; `activate`: brought to the front (a click), else shown behind (the game crashed).
+void restore_from_tray(bool activate = true);
+// A launch of `game` got going (start_launch): counted in [launcher] launch_counts, the tray menu's Run order.
+void count_launch(const games::GameInfo& game);
+// The launcher closed for good (the tray menu's Quit): the same WM_CLOSE path as before, past close_to_tray.
+void quit_launcher();
+// Before the window is made (run_window): a launcher already running hidden in the tray is shown instead; true then,
+// and this one exits. A visible one is left as it is (an update's restart starts the new launcher before the old closes).
+bool show_hidden_launcher();
+struct GamesWork;
+void games_work_done(GamesWork* work);
+struct ModWork;
+void mods_work_done(ModWork* work);
+// A mod's zip to add (Settings > Mods: Add a mod…, or dropped on the window): unpacked and checked on a worker, then
+// the user asked.
+void start_mod_add(const std::wstring& zip);
 
 // The Hotkeys pane catching a wheel or controller button: polled this often.
 inline constexpr UINT_PTR kCaptureTimer = 2;
@@ -321,6 +379,8 @@ struct Sheet {
     int focus = -1;   // the button with the focus when it opens; -1: the main one (the name field, with one)
     int cancel = 0;   // the button Escape presses
     bool danger = false;
+    float width = 460;   // a longer read (a mod's Details) is wider
+    float scroll = 0, scrollMax = 0;  // its text scrolls (the wheel) when the sheet would be taller than the window
     bool field = false;  // a name field above the buttons (Return in it presses the main button)
     std::wstring fieldLabel, fieldText;
     std::function<void(int button, const std::wstring& text)> done;  // the button pressed, and the field's text
@@ -371,6 +431,9 @@ inline constexpr uint32_t kOsdCard = 0x1c1c1e, kOsdTrack = 0x2c2c2e, kOsdGreen =
 
 struct App {
     HWND hwnd = nullptr;
+    // The system tray (tray.cpp): our icon is there; the window is closing for good (Quit, not to the tray); it was hidden
+    // because Launch started the game (shown again if the game crashes).
+    bool trayIcon = false, quitting = false, hiddenForGame = false;
     Canvas canvas;
     bool dark = false;
     ThemeChoice themeChoice = ThemeChoice::System;  // [launcher] ui_theme (read_theme_choice)
@@ -386,7 +449,8 @@ struct App {
     bool iniFound = false;
     std::string iniText;  // the ini's bytes when last read or saved here (follow_ini)
     Pane pane = Pane::Overview;
-    Pane tabPage[kTabs] = {Pane::Overview, Pane::Picture, Pane::Headset, Pane::Game, Pane::Developer};  // each tab's page
+    Pane tabPage[kTabs] = {Pane::Overview, Pane::Picture, Pane::Headset, Pane::ModTab3,  // each tab's page
+                           Pane::ModTab4,  Pane::ModTab5, Pane::Game,    Pane::Developer};
     // The Developer tab's Stock/QVFR: the running game's [quad] stock as last read (devStockAt, GetTickCount64) or set.
     bool devStock = false;
     uint64_t devStockAt = 0;
@@ -486,6 +550,7 @@ struct App {
     int colorValue = 100;
     // The game launched from here, followed until the next launch (launch_watch.h): the action bar's status.
     LaunchWatch watch;
+    bool watchRecorded = false;  // the watched launch's streak and attribution kept (record_launch)
     // Restore Defaults: the settings before it, for Undo (the action bar, Ctrl+Z) until the next change.
     std::optional<Settings> undoRestore;
     // The last few sessions (session_history.h), newest first, each with the settings it ran with: Diagnostics compares
@@ -500,6 +565,9 @@ struct App {
     Rect sheetEditRect;
     bool sheetFocusField = false;
     bool drawingSheet = false;  // paint is drawing the sheet: its controls show hover
+    // The Settings panel and a mod's Details are being drawn: their buttons and links show a clear hover (controls.h
+    // StrongHover), not the launcher's usual slight one.
+    bool strongHover = false;
     // The labels drawn this frame (Find a setting), and the section being drawn (form.cpp).
     std::vector<DrawnLabel> drawnLabels;
     std::wstring drawingSection;
@@ -548,6 +616,48 @@ struct App {
     // The In-game settings page: LMU's files as last read (lmu_game_refresh), and what the last change said (an error:
     // tone 2).
     lmu_settings::Snapshot lmuGame;
+    // The Mods card: the installed mods (mod_catalog.h) and what the core will decide for each, as last read
+    // (mods_refresh); whether the layer DLL is officially signed.
+    std::vector<ModEntry> mods;
+    std::vector<ModStatus> modStatus;
+    // A mod slider's position (steps from its min), by kModSetting0's offset (mod * kModSettingsMax + setting), as the
+    // Mods card last drew it; -1: not a slider shown. slider_value points here; changed() writes a moved one (mods_sliders_flush).
+    std::vector<int> modSliders = std::vector<int>(kModsMax * kModSettingsMax, -1);
+    std::vector<int> modSlidersWritten = std::vector<int>(kModsMax * kModSettingsMax, -1);
+    bool modsRead = false;
+    std::wstring modsDeveloperFolder;  // developer mode's folder as last read (mod_trust.h developer_folder); empty: off
+    bool coreOfficial = false;
+    // Their updates: the newest release of each of Sim-QVFR's own mods, and of each community mod that names its own
+    // releases (by id), as last checked; a check or an
+    // install running; what the last one said (tone 2: an error).
+    std::map<std::wstring, ModRelease> modReleases;
+    std::map<std::wstring, std::wstring> modUpdateErrors;  // a community mod's releases that couldn't be read, and why
+    // Sim-QVFR's own mods with a newer release (the mods index) this Sim-QVFR is too old for: what to say, by id.
+    std::map<std::wstring, std::wstring> modNeedsNewerCore;
+    // Sim-QVFR's own mods not installed, from the mods index (game_picker_ui.cpp): the first start's picker (open over
+    // everything while `pickerOpen`) and Settings > Mods' More games. Each row's install state: 0 none, 1 waiting,
+    // 2 installing, 3 done, 4 failed (its error).
+    struct GameRow {
+        PickerEntry entry;
+        int state = 0;
+        std::wstring error;
+    };
+    std::vector<GameRow> gameRows;
+    int gamesIndex = 0;          // 0 not read, 1 reading, 2 read, 3 couldn't be read (gamesIndexError)
+    std::wstring gamesIndexError;
+    bool gamesNotPublished = false;  // the index read failed with GitHub's 404: nothing published yet
+    ModsIndex gamesIndexData;  // as last read
+    bool pickerOpen = false, gamesInstalling = false;
+    InstallProgress gamesProgress;
+    float pickerScroll = 0, pickerScrollMax = 0;
+    // Where the Settings-type panel and a mod's Details were last drawn: a click outside one closes it.
+    Rect panelCard, modDetailCard;
+    bool modsChecked = false, modsBusy = false;
+    int modDetail = -1;           // the mod whose Details are open over the Settings panel (pane_mods.cpp); -1 none
+    bool modDetailTech = false;   // its Technical details shown
+    float modDetailScroll = 0, modDetailScrollMax = 0;
+    std::wstring modsMessage;
+    int modsTone = 3;
     bool lmuGameRead = false;
     std::wstring lmuGameMessage;
     int lmuGameTone = 3;
@@ -634,12 +744,29 @@ void install_done(InstallResult* r);
 void refresh_backup();
 void skip_release(bool skip);
 void start_restore();
+// A nightly's Go back to stable: the newest stable release looked up, asked first, then installed over the nightly
+// (install.h dropOld: the nightly's own mods into the backup; each game's settings carried, settings_per_game).
+void start_go_previous();
+void go_previous_found(UpdateResult* r);
+// Settings from an older Sim-QVFR (settings_upgrade_ui.cpp): the notice of what came along, once, or on a first start
+// with fresh settings the offer to import them; false when neither shows (`then` once the notice is closed).
+bool show_settings_upgrade_note(std::function<void()> then);
+// Settings > Import from Sim-QVFR 1.2: a folder chosen, asked first, its settings imported, what moved shown.
+void start_import_settings();
 void restore_done(InstallResult* r);
 
 // help.cpp
 extern const Help kHelp[];
 // kHelp by a label as drawn (current language or English): its index (-1 none) and its text in the current language.
 int help_index(const std::wstring& label);
+// While one is alive, no label finds Sim-QVFR's own help (a mod's settings: a label such as "Focus views" is theirs, and
+// they bring their own tooltip).
+struct OwnHelpOnly {
+    OwnHelpOnly();
+    ~OwnHelpOnly();
+    OwnHelpOnly(const OwnHelpOnly&) = delete;
+    OwnHelpOnly& operator=(const OwnHelpOnly&) = delete;
+};
 const wchar_t* help_for(const std::wstring& label);
 // shell.cpp: `text` cut to `w` in `style` with an ellipsis when it doesn't fit.
 std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w);
@@ -705,6 +832,12 @@ void turn_off_for(const Check& c);
 void refresh_installed();
 bool installed(const games::GameInfo& game);
 bool game_shown(const games::GameInfo& game);
+// Whether `game` can have a tab at all: a nightly's own game only while its mod is installed (pane_games.cpp).
+bool game_available(const games::GameInfo& game);
+// The selected game moved to the first one shown, when it isn't (its mod removed); after the mods list is read again.
+void keep_selected_game_shown();
+// Sim-QVFR's own mods installed, by id (pane_mods.cpp, from the mods list).
+std::set<std::wstring> installed_own_mods();
 int shown_game_count();
 const games::GameInfo& color_game();
 void load_color_edit();
@@ -721,11 +854,46 @@ void choose_color_menu(int option);
 float color_panel(float x, float y, float w, bool draw);
 float game_page(float x, float y, float w, bool draw);
 
+// pane_mods.cpp: the Mods card on the Game tab; the mods read again; a control of its own used (true: handled).
+void mods_refresh();
+// The mods' status.json read again where it changed (the window's 500 ms timer): repaints when a line did.
+void mods_status_poll();
+// The Game tab's card of a game a mod adds: its icon, "Mod by <author>, v<version>", its source link (pane_mods.cpp).
+// False (no card) for one of Sim-QVFR's own games.
+struct Card;
+bool mod_game_card(Card& card);
+// The shown game's mod as Report an issue sees it (pane_mods.cpp): whose it is (`community`: not Sim-QVFR's), where its
+// reports go (mod.json "issues"). False when it isn't a game a mod adds, or the mod names no repository.
+bool shown_game_issue_target(ModIssueTarget& target, bool& community);
+// A game a mod adds whose mod the core takes (its offline verdict isn't refused): it gets a tab by default.
+bool mod_game_approved(const games::GameInfo& game);
+// A game with a tab unless hidden: installed, or mod_game_approved (pane_games.cpp).
+bool shown_by_default(const games::GameInfo& game);
+// The installed mods as the crash attribution knows them (crash_blame.h): read first if they weren't.
+std::vector<BlameMod> blame_mods();
+// app_actions.cpp: a finished launch's crash streak and attribution kept, once it settled (safe_mode.h, crash_blame.h);
+// the sheet for a crash or fault in a mod (the launch badge's LaunchLink::Mod): whose it was, where to report it, and
+// one launch without it once safe mode is offered.
+void record_launch(bool exited = false);  // exited: the game exited, even before it settled
+void open_mod_crash_sheet();
+bool mods_press(Ctl id, int option);
+// A mod's slider (kModSetting0..kModSettingLast): its position and range, or null when that setting isn't a slider.
+int* mod_slider_value(Ctl id);
+Range mod_slider_range(Ctl id);
+// A mod's choice of more than four options (a pop-up button): its labels and the one chosen now; -1 when `id` isn't
+// one (pointer.cpp's choice_items asks it first; choose() then hands the pick to mods_press).
+int mod_choice_items(Ctl id, std::vector<std::wstring>& items);
+// The mod sliders moved since they were last written, into [mod_<id>] (changed() calls it).
+void mods_sliders_flush();
+float settings_pane(float x, float y, float w, bool draw);  // the Settings panel: the Mods section
+
 // pane_lmu_game.cpp: Le Mans Ultimate's own graphics settings (lmu_game_settings.h). The page; its files read again (the
 // page opened, the window back in front); whether a control is one of its own, a choice's items and the one chosen, a
 // choice made, a control used.
 float lmu_game_page(float x, float y, float w, bool draw);
 bool lmu_game_shown();
+// A game with Sim-QVFR's own frame generation shown (LMU, ACE: the Picture tab's card, pane_games.cpp own_fg_card).
+bool own_fg_game_shown();
 void lmu_game_refresh();
 bool lmu_game_ctl(Ctl id);
 bool lmu_game_choice(Ctl id);
@@ -740,6 +908,28 @@ float panel_content(PanelKind kind, float x, float y, float w, bool draw);
 void open_panel(PanelKind kind);
 void close_panel();
 void panel_overlay();
+void mod_details_overlay();
+// The hits pushed since `from` cut to `clip` (a scrolled list's visible part), those wholly outside it dropped, so a
+// row scrolled under a header or footer never takes a click meant for what is drawn there (pointer.cpp).
+void clip_hits_since(size_t from, const Rect& clip);
+// The nightly's first-start game picker (game_picker_ui.cpp): shown when [mods] picked isn't set and no first-party mod
+// is installed; over everything, only it answers while open.
+void start_game_picker_if_needed();
+void game_picker_overlay();
+bool game_picker_press(Ctl id, int option);
+void close_game_picker(bool skipped);
+// The picker opened again on request (Launch with no game yet): the same window, picked already set.
+void open_game_picker();
+// Settings > Mods' "More games from Sim-QVFR": the mods index read once a session (or again on Check for Updates), the
+// group drawn into the Settings panel.
+void read_games_index();
+// The rows again from the index last read (a mod installed, removed or gone back), without reading it again.
+void refresh_game_rows();
+class Body;
+void more_games_group(Body& b);
+// The package's mods folder (pane_mods.cpp).
+std::wstring launcher_mods_folder();  // a mod's Details over the Settings panel (pane_mods.cpp)
+void close_mod_details();
 
 // accessibility.cpp: UI Automation (screen readers): the window's provider (WM_GETOBJECT), the focus and state events
 // after each paint, and letting go of it when the window closes.
@@ -793,6 +983,12 @@ void paint();
 // shell.cpp: the tabs and their pages, the rail, the top bar and the page strip.
 // The tabs shown: the Developer tab only with [launcher] developer=1 (the last of kTabs).
 int tab_count();
+// The shown game's layout from its mod (layout.json, pane_mods.cpp), if it has one: `custom`; then the page in tab
+// `tab`'s place (Picture: its first, Headset: its second, ModTab3..5: the rest), or null when that tab isn't shown.
+// Not custom: null.
+const ModPage* layout_page(Tab tab, bool& custom);
+// Whether tab `tab` shows for the shown game (a mod's layout may have fewer tabs than Picture and Headset).
+bool tab_shown(Tab tab);
 Tab tab_of(Pane pane);
 const wchar_t* tab_label(Tab tab);
 uint32_t section_color(Tab tab);
@@ -831,6 +1027,8 @@ void shape_remove(int option);
 // A slider of the whole shape (kShapePointY, kShapePointX with Whole shape picked) was set: its points follow.
 void shape_slider_set(Ctl id);
 void open_popup(Ctl owner);
+// The top bar's tabs as one select (kTabMenu: they don't fit at their full names): its list of every tab shown.
+void open_tab_menu();
 // The profile menu, under `from`: the top bar's button, or the Overview's Custom segment (kOverviewProfile).
 void open_profile_menu(Ctl from = kProfileMenu);
 void open_card_menu(int card);
@@ -843,7 +1041,6 @@ void select_game(int option);
 int game_index();
 void close_popup(bool accept);
 int popup_item_at(float x, float y);
-void choose_cheeky_runtime();
 void choose_dlss_dll();
 void use_included_dlss();
 void choose_nr_dll();

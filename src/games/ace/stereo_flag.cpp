@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -157,6 +158,15 @@ const Found& found() {
 
 }  // namespace
 
+// ACE's exe by name and its builds by hash, from ACE's own GameInfo (the same in the core and in ACE's mod, which has
+// no game registry of the core's).
+bool ace_process_is_ace() {
+    wchar_t exe[MAX_PATH] = {};
+    const DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const wchar_t* slash = len && len < MAX_PATH ? wcsrchr(exe, L'\\') : nullptr;
+    return slash && _wcsicmp(slash + 1, ace::kGame.exeName) == 0;
+}
+
 void ace_verified_build_for_tests(bool verified) { verifiedForTests.store(verified ? 1 : 0); }
 
 bool ace_verified_build(std::string* sha256) {
@@ -167,13 +177,15 @@ bool ace_verified_build(std::string* sha256) {
     }
     static std::string sha;
     static const bool verified = [] {
-        if (games::current_game() != &ace::kGame)
+        if (!ace_process_is_ace())
             return false;
         const ULONGLONG t0 = GetTickCount64();
         std::vector<wchar_t> path(32768);
         const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
         sha = n && n < path.size() ? sha256_file(path.data()) : std::string();
-        const bool v = games::supported_build(ace::kGame, sha);
+        bool v = false;
+        for (std::size_t i = 0; i < ace::kGame.buildCount; ++i)
+            v |= sha == ace::kGame.builds[i];
         logf("ace build: AssettoCorsaEVO.exe sha256=%s: %s (%llu ms)", sha.empty() ? "(unreadable)" : sha.c_str(),
              v ? "verified build (one Sim-QVFR was tested on)"
                : "unverified build (not one Sim-QVFR was tested on): the API path runs on its fingerprints",

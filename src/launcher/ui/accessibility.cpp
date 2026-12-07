@@ -120,11 +120,7 @@ bool popup_ctl(Ctl id) {
     if (lmu_game_choice(id))
         return true;
     switch (id) {
-    case kCheekyOuterPreset:
-    case kCheekyFocusPreset:
-    case kCheekyNrPreset:
-    case kCheekyNrPasses:
-    case kFgRelease:
+    case kTabMenu:
     case kDlssFocusMode:
     case kDlssSharpening:
     case kDlssGlow:
@@ -151,6 +147,7 @@ std::wstring own_name(const Hit& h) {
     case kLanguage: return tr(L"Language");
     case kLaunch: return trf(L"Launch {game}", {{L"game", game_name()}});
     case kVersion: return tr(L"About Sim-QVFR");
+    case kSettings: return tr(L"Settings");
     case kSupport: return tr(L"Support Sim-QVFR on Ko-fi");
     case kDiscord: return tr(L"Sim-QVFR’s Discord server");
     case kPanelClose: return tr(L"Close");
@@ -239,7 +236,7 @@ bool info_of(const Key& k, Info& out) {
                                       ? L" "
                                       : L". ") +
                app.sheet.text;
-    else if (more.empty() && !counted(h->id))
+    else if (more.empty() && !counted(h->id) && !(h->id >= kModSetting0 && h->id <= kModSettingLast))  // a mod's: its own
         if (const wchar_t* text = help_for(row_label(*h)))
             more = text;
     if (!more.empty() && more != out.name)

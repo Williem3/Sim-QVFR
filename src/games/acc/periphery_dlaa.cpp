@@ -7,17 +7,21 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <string_view>
+#include <unordered_map>
 #include <winternl.h>
 
+#include "../../engine/code_patch.h"
 #include "../../engine/context_hooks.h"
 #include "../../engine/ngx_common.h"
 #include "../../log.h"
+#include "notices.h"
+#include "views.h"
 
 #if defined(SIM_QVFR_NGX)
-#include <MinHook.h>
 #include <nvsdk_ngx_params.h>
 #endif
 
@@ -95,6 +99,37 @@ PeripheryDlaaEval periphery_dlaa_last_eval() {
 
 std::atomic<int> answerMode{1};
 void periphery_dlaa_mode(int mode) { answerMode = mode; }
+// Four views (periphery_dlaa_four_views)
+std::atomic<bool> fourViews{false};
+std::atomic<int> fourEyePreset{0}, fourFocusPreset{0};
+std::atomic<unsigned> fourLogged{0};
+// periphery_dlaa_dll_folder (set before the watch, read at NGX's init)
+std::wstring dllFolder;
+void periphery_dlaa_dll_folder(const wchar_t* folder) { dllFolder = folder ? folder : L""; }
+// A piece four views' DLSS needs didn't come up (a hook refused, the query never answered): logged and the headset
+// told once, and Sim-QVFR's part off for the launch (the features as ACC makes them, the focus views at UE's size): never
+// something else run quietly in its place.
+std::atomic<bool> fourFailed{false};
+void four_views_failed(const char* what, const char* why) {
+    if (!fourViews.load() || fourFailed.exchange(true))
+        return;
+    fourViews = false;
+    views_set_focus_render(0);
+    simqvfr::logf("acc four views dlss: NOT STARTED: %s (%s): ACC's own DLSS runs every view as its menu sets it; Sim-QVFR's "
+                  "DLAA and focus DLSS are off this launch", what, why);
+    notice(kNoticeDlssNotStarted, kNoticeDlssNotStartedLine, 10000);
+    simqvfr::logf("report: ACC: Sim-QVFR's DLSS did NOT start (%s): ACC's own DLSS ran", what);
+}
+bool periphery_dlaa_four_views_failed() { return fourFailed.load(); }
+
+void periphery_dlaa_four_views(bool on, int eyePreset, int focusPreset) {
+    fourEyePreset = eyePreset;
+    fourFocusPreset = focusPreset;
+    if (fourViews.exchange(on) != on || on)
+        simqvfr::logf("acc four views dlss: %s (eye preset %d, focus preset %d; the next features ACC makes)",
+                      on ? "Sim-QVFR's DLAA on the eyes and DLSS on the focus views" : "off: ACC's features as it makes them",
+                      eyePreset, focusPreset);
+}
 // R2's room (option B, 2026-11-26): ACC's render size answered this many percent of its output (0 or 100: the
 // output), so UE makes its targets before its DLSS that much larger on both axes (probe 2026-11-26 02:47: at 170%
 // eyes 2205x1772 in 4416x1772 targets for a 1297x1042 output, the output and the post chain unchanged). The cut
@@ -166,6 +201,81 @@ int get_i(const Bag* b, const char* k) {
     return ok(b->Get(k, &v)) ? v : 0;
 }
 
+// ACC's NGX init (its UE plugin's NGX library, rel_1_6, AC2 0x32840d0 / 0x3284204): it copies its
+// NVSDK_NGX_FeatureCommonInfo (0x28 bytes: the DLL path list, internal data, logging) to its stack and passes that
+// copy last: Init_Ext(app id, data path, device, SDK version, info), Init_ProjectID(project id, engine type, engine
+// version, data path, device, SDK version, info). The copy handed on here: our folder first, ACC's paths after it.
+using InitExtFn = NVSDK_NGX_Result(NVSDK_CONV*)(unsigned long long, const wchar_t*, ID3D11Device*, int,
+                                                const NVSDK_NGX_FeatureCommonInfo*);
+using InitProjectFn = NVSDK_NGX_Result(NVSDK_CONV*)(const char*, int, const char*, const wchar_t*, ID3D11Device*, int,
+                                                    const NVSDK_NGX_FeatureCommonInfo*);
+InitExtFn initExtOriginal = nullptr;
+InitProjectFn initProjectOriginal = nullptr;
+bool readable(const void* p, size_t n) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!p || !VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                                                        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)))
+        return false;
+    return static_cast<const char*>(p) + n <= static_cast<const char*>(mbi.BaseAddress) + mbi.RegionSize;
+}
+// `in` with dllFolder first in its path list (`out`, `paths` kept alive through the call); `in` itself when off or when
+// `in` doesn't look like ACC's (unreadable, a path list past 16): logged once either way, with what was passed
+const NVSDK_NGX_FeatureCommonInfo* with_our_folder(const char* call, int version, const NVSDK_NGX_FeatureCommonInfo* in,
+                                                   NVSDK_NGX_FeatureCommonInfo& out, std::vector<const wchar_t*>& paths) {
+    static std::atomic<bool> initLogged{false};
+    if (dllFolder.empty() || ownDepth)
+        return in;
+    if (in && (!readable(in, sizeof(*in)) || in->PathListInfo.Length > 16 ||
+               (in->PathListInfo.Length && !readable(in->PathListInfo.Path, in->PathListInfo.Length * sizeof(void*))))) {
+        if (!initLogged.exchange(true))
+            simqvfr::logf("acc four views dlss: NGX init (%s, SDK version 0x%x): ACC's feature info isn't readable as "
+                          "expected: passed as it is (ACC's own DLSS DLL)", call, version);
+        return in;
+    }
+    out = in ? *in : NVSDK_NGX_FeatureCommonInfo{};
+    paths.clear();
+    paths.push_back(dllFolder.c_str());
+    std::wstring theirs;
+    for (unsigned i = 0; in && i < in->PathListInfo.Length; ++i) {
+        const wchar_t* p = in->PathListInfo.Path[i];
+        if (!p)
+            continue;
+        paths.push_back(p);
+        theirs += (theirs.empty() ? L"" : L"; ") + std::wstring(p);
+    }
+    out.PathListInfo.Path = paths.data();
+    out.PathListInfo.Length = static_cast<unsigned>(paths.size());
+    if (!initLogged.exchange(true))
+        simqvfr::logf("acc four views dlss: NGX init (%s, SDK version 0x%x): the DLSS DLL looked for in %ls first, then "
+                      "ACC's own path%s: %ls", call, version, dllFolder.c_str(), paths.size() > 2 ? "s" : "",
+                      theirs.empty() ? L"(none given)" : theirs.c_str());
+    return &out;
+}
+void log_init(const char* call, NVSDK_NGX_Result r) {
+    static std::atomic<unsigned> n{0};
+    if (n.fetch_add(1) < 4)
+        simqvfr::logf("acc four views dlss: NGX init (%s) answered 0x%08x%s", call, static_cast<unsigned>(r),
+                      ok(r) ? "" : " -- FAILED (ACC's DLSS then off: every view at its size with TAA)");
+}
+NVSDK_NGX_Result NVSDK_CONV initExtHook(unsigned long long app, const wchar_t* data, ID3D11Device* device, int version,
+                                        const NVSDK_NGX_FeatureCommonInfo* info) {
+    NVSDK_NGX_FeatureCommonInfo copy{};
+    std::vector<const wchar_t*> paths;
+    const NVSDK_NGX_Result r = initExtOriginal(app, data, device, version, with_our_folder("Init_Ext", version, info, copy, paths));
+    log_init("Init_Ext", r);
+    return r;
+}
+NVSDK_NGX_Result NVSDK_CONV initProjectHook(const char* project, int engine, const char* engineVersion, const wchar_t* data,
+                                            ID3D11Device* device, int version, const NVSDK_NGX_FeatureCommonInfo* info) {
+    NVSDK_NGX_FeatureCommonInfo copy{};
+    std::vector<const wchar_t*> paths;
+    const NVSDK_NGX_Result r = initProjectOriginal(project, engine, engineVersion, data, device, version,
+                                                   with_our_folder("Init_ProjectID", version, info, copy, paths));
+    log_init("Init_ProjectID", r);
+    return r;
+}
+
 // The query: ACC's render size for its mode. Answered render = output (every dynamic bound too) while on.
 NVSDK_NGX_Result NVSDK_CONV optimalHook(Bag* p) {
     const NVSDK_NGX_Result r = optimalOriginal(p);
@@ -201,20 +311,55 @@ NVSDK_NGX_Result NVSDK_CONV optimalHook(Bag* p) {
 }
 
 // A bag NGX hands out: the query's callback it carries, detoured once (one nvngx_dlss.dll in the process).
+// The query's callback, answered by ours: swapped in each parameter bag NGX hands out (capability, allocate, get
+// parameters), the bag's own pointer, no code patched. Run 2b's step A (2026-12-05) lost the inline detour of it to
+// MH_ERROR_MEMORY_ALLOC (no free page within 2 GB of nvngx_dlss.dll, where it loaded that launch) and ran at ACC's own
+// Quality without a word; a pointer swap can't fail that way.
+std::atomic<unsigned> swaps{0};
+std::atomic<bool> otherCallbackLogged{false};
 void hook_callback(Bag* bag) {
-    if (!bag || callbackHooked.load())
+    if (!bag)
         return;
     void* callback = nullptr;
-    if (!ok(bag->Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &callback)) || !callback)
+    if (!ok(bag->Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &callback)) || !callback ||
+        callback == reinterpret_cast<void*>(&optimalHook))
         return;
-    if (callbackHooked.exchange(true))
+    if (!optimalOriginal) {
+        optimalOriginal = reinterpret_cast<OptimalFn>(callback);
+    } else if (reinterpret_cast<void*>(optimalOriginal) != callback) {
+        if (!otherCallbackLogged.exchange(true))
+            simqvfr::logf("acc periphery dlaa: a parameter bag with another optimal-settings callback %p (ours answers for "
+                          "%p): that bag left as it is", callback, reinterpret_cast<void*>(optimalOriginal));
         return;
-    MH_STATUS s = MH_CreateHook(callback, reinterpret_cast<void*>(&optimalHook), reinterpret_cast<void**>(&optimalOriginal));
-    if (s == MH_OK)
-        s = MH_EnableHook(callback);
-    if (s != MH_OK)
-        callbackHooked = false;
-    simqvfr::logf("acc periphery dlaa: NGX's DLSS optimal-settings query %s", s == MH_OK ? "detoured" : MH_StatusToString(s));
+    }
+    bag->Set(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, reinterpret_cast<void*>(&optimalHook));
+    void* now = nullptr;
+    bag->Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &now);
+    if (now != reinterpret_cast<void*>(&optimalHook)) {
+        simqvfr::logf("acc periphery dlaa: NGX's parameter bag %p kept its optimal-settings callback (the swap didn't take)",
+                      static_cast<void*>(bag));
+        return;
+    }
+    callbackHooked = true;
+    if (swaps.fetch_add(1) < 4)
+        simqvfr::logf("acc periphery dlaa: NGX's DLSS optimal-settings query answered by ours: its callback %p swapped in "
+                      "the parameter bag %p (no code patched)", callback, static_cast<void*>(bag));
+}
+// ACC got its bags before the hooks (a late install): its bags can't be reached, so the callback itself is detoured
+// (MinHook), loudly refused when it can't be.
+void hook_callback_inline(Bag* bag) {
+    void* callback = nullptr;
+    if (!bag || callbackHooked.load() || !ok(bag->Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &callback)) ||
+        !callback || callback == reinterpret_cast<void*>(&optimalHook))
+        return;
+    int s = simqvfr::hook_create(callback, reinterpret_cast<void*>(&optimalHook), reinterpret_cast<void**>(&optimalOriginal));
+    if (s == simqvfr::kHookOk)
+        s = simqvfr::hook_enable(callback);
+    callbackHooked = s == simqvfr::kHookOk;
+    simqvfr::logf("acc periphery dlaa: NGX's DLSS optimal-settings query %s (late: ACC had its bags before the hooks)",
+                  s == simqvfr::kHookOk ? "detoured" : simqvfr::hook_status_name(s));
+    if (s != simqvfr::kHookOk)
+        four_views_failed("the optimal-settings query couldn't be answered", simqvfr::hook_status_name(s));
 }
 
 NVSDK_NGX_Result capabilityHook(Bag** out) {
@@ -230,9 +375,212 @@ NVSDK_NGX_Result allocateHook(Bag** out) {
         hook_callback(*out);
     return r;
 }
+BagFn getParametersOriginal = nullptr;  // (the older NVSDK_NGX_D3D11_GetParameters: its bag swapped as well)
+NVSDK_NGX_Result getParametersHook(Bag** out) {
+    const NVSDK_NGX_Result r = getParametersOriginal(out);
+    if (ok(r) && out)
+        hook_callback(*out);
+    return r;
+}
+
+// ---- Four views' features, remade by us for a live preset (periphery_dlaa_four_views) ----
+// Each feature ACC makes: its role, the preset it was made with, the creation parameters, and our replacement handle once
+// a new preset remade it (ACC keeps calling with its own handle: evaluate goes to ours, release frees ours). Render
+// thread only (ACC creates, evaluates and releases there); a lock anyway.
+using ReleaseFn = NVSDK_NGX_Result (*)(NVSDK_NGX_Handle*);
+ReleaseFn releaseOriginal = nullptr;
+struct FourFeature {
+    DlssFeatureRole role = DlssFeatureRole::Unknown;
+    unsigned preset = 0;  // the preset hint it was made with (0: NGX's default)
+    unsigned w = 0, h = 0, ow = 0, oh = 0, nodeCreate = 1, nodeVisible = 1;
+    int quality = 2, flags = 0, subrects = 0;
+    NVSDK_NGX_Handle* ours = nullptr;  // our replacement (ACC's own released then)
+};
+SRWLOCK featureLock = SRWLOCK_INIT;
+std::unordered_map<const NVSDK_NGX_Handle*, FourFeature> fourFeatures;
+std::atomic<uint64_t> remade{0}, remadeFailed{0};
+unsigned wanted_preset(DlssFeatureRole role) {
+    const int p = role == DlssFeatureRole::Eye ? fourEyePreset.load() : fourFocusPreset.load();
+    return p > 0 ? static_cast<unsigned>(p) : 0;
+}
+// Before evaluate: the handle to evaluate (ours if remade). A feature whose preset isn't the one asked now is remade with
+// it from the parameters ACC made it with (set on the bag ACC evaluates with, then put back), its history reset once.
+const NVSDK_NGX_Handle* four_views_handle(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h, Bag* bag) {
+    AcquireSRWLockExclusive(&featureLock);
+    const auto it = fourFeatures.find(h);
+    if (it == fourFeatures.end() || !fourViews.load() || !releaseOriginal) {
+        const NVSDK_NGX_Handle* use = it != fourFeatures.end() && it->second.ours ? it->second.ours : h;
+        ReleaseSRWLockExclusive(&featureLock);
+        return use;
+    }
+    FourFeature& f = it->second;
+    const unsigned want = wanted_preset(f.role);
+    if (want == f.preset || f.role == DlssFeatureRole::Unknown) {
+        const NVSDK_NGX_Handle* use = f.ours ? f.ours : h;
+        ReleaseSRWLockExclusive(&featureLock);
+        return use;
+    }
+    // The creation parameters on the bag, the evaluation's kept to put back
+    const unsigned keepW = get_ui(bag, NVSDK_NGX_Parameter_Width), keepH = get_ui(bag, NVSDK_NGX_Parameter_Height);
+    const unsigned keepOW = get_ui(bag, NVSDK_NGX_Parameter_OutWidth), keepOH = get_ui(bag, NVSDK_NGX_Parameter_OutHeight);
+    bag->Set(NVSDK_NGX_Parameter_Width, f.w);
+    bag->Set(NVSDK_NGX_Parameter_Height, f.h);
+    bag->Set(NVSDK_NGX_Parameter_OutWidth, f.ow);
+    bag->Set(NVSDK_NGX_Parameter_OutHeight, f.oh);
+    bag->Set(NVSDK_NGX_Parameter_PerfQualityValue, f.quality);
+    bag->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, f.flags);
+    bag->Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, f.subrects);
+    bag->Set(NVSDK_NGX_Parameter_CreationNodeMask, f.nodeCreate);
+    bag->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, f.nodeVisible);
+    bag->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, want);
+    bag->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, want);
+    NVSDK_NGX_Handle* fresh = nullptr;
+    const NVSDK_NGX_Result r = createOriginal(c, NVSDK_NGX_Feature_SuperSampling, bag, &fresh);
+    bag->Set(NVSDK_NGX_Parameter_Width, keepW);
+    bag->Set(NVSDK_NGX_Parameter_Height, keepH);
+    bag->Set(NVSDK_NGX_Parameter_OutWidth, keepOW);
+    bag->Set(NVSDK_NGX_Parameter_OutHeight, keepOH);
+    const char* roleName = f.role == DlssFeatureRole::Eye ? "an eye" : "a focus view";
+    if (!ok(r) || !fresh) {
+        remadeFailed.fetch_add(1);
+        simqvfr::logf("acc four views dlss: remaking the feature for %s with preset %u: NGX 0x%08x -- REFUSED: it keeps preset "
+                      "%u", roleName, want, static_cast<unsigned>(r), f.preset);
+        f.preset = want;  // (not tried again every frame)
+        const NVSDK_NGX_Handle* use = f.ours ? f.ours : h;
+        ReleaseSRWLockExclusive(&featureLock);
+        return use;
+    }
+    // The old one goes: ours if already remade, else ACC's own (ACC's handle stays only as the key)
+    releaseOriginal(f.ours ? f.ours : const_cast<NVSDK_NGX_Handle*>(h));
+    simqvfr::logf("acc four views dlss: the feature for %s remade with preset %u (was %u), render %ux%u -> output %ux%u; its "
+                  "history starts again", roleName, want, f.preset, f.w, f.h, f.ow, f.oh);
+    f.ours = fresh;
+    f.preset = want;
+    remade.fetch_add(1);
+    bag->Set(NVSDK_NGX_Parameter_Reset, 1);
+    ReleaseSRWLockExclusive(&featureLock);
+    return fresh;
+}
+NVSDK_NGX_Result releaseHook(NVSDK_NGX_Handle* h) {
+    AcquireSRWLockExclusive(&featureLock);
+    const auto it = fourFeatures.find(h);
+    if (it != fourFeatures.end()) {
+        NVSDK_NGX_Handle* ours = it->second.ours;
+        fourFeatures.erase(it);
+        ReleaseSRWLockExclusive(&featureLock);
+        if (ours)
+            return releaseOriginal(ours);  // (ACC's own went when ours replaced it)
+        return releaseOriginal(h);
+    }
+    ReleaseSRWLockExclusive(&featureLock);
+    return releaseOriginal(h);
+}
 
 // ACC's features: one rendered at its output size is made with DLAA's quality value (its preset then DLAA's).
+// The nvngx_dlss.dll loaded in ACC's process (the one its DLSS runs): its path and file version from its own version
+// resource (no version.dll needed), logged once at the first feature. NGX's render presets (the hints) came with DLSS
+// 3.1: an older DLL (ACC ships 2.2.15) runs its own model whatever preset is hinted.
+std::atomic<bool> dllLogged{false};
+void log_dlss_dll() {
+    if (dllLogged.exchange(true))
+        return;
+    const HMODULE dll = GetModuleHandleW(L"nvngx_dlss.dll");
+    wchar_t path[MAX_PATH] = {};
+    if (!dll || !GetModuleFileNameW(dll, path, MAX_PATH)) {
+        simqvfr::log_line("acc four views dlss: no nvngx_dlss.dll loaded in ACC's process at its first feature");
+        return;
+    }
+    unsigned v[4] = {};
+    bool have = false;
+    if (HRSRC res = FindResourceW(dll, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16)))  // VS_VERSION_INFO, RT_VERSION
+        if (HGLOBAL h = LoadResource(dll, res)) {
+            const auto* p = static_cast<const unsigned char*>(LockResource(h));
+            const DWORD n = SizeofResource(dll, res);
+            for (DWORD i = 0; p && i + 52 <= n && !have; i += 4) {
+                DWORD sig = 0;
+                std::memcpy(&sig, p + i, 4);
+                if (sig != 0xFEEF04BD)
+                    continue;
+                DWORD ms = 0, ls = 0;  // VS_FIXEDFILEINFO dwFileVersionMS / LS
+                std::memcpy(&ms, p + i + 8, 4);
+                std::memcpy(&ls, p + i + 12, 4);
+                v[0] = ms >> 16, v[1] = ms & 0xffff, v[2] = ls >> 16, v[3] = ls & 0xffff;
+                have = true;
+            }
+        }
+    const bool presets = have && (v[0] > 3 || (v[0] == 3 && v[1] >= 1));
+    simqvfr::logf("acc four views dlss: ACC's DLSS runs %ls, version %s%u.%u.%u.%u: %s", path, have ? "" : "unknown ",
+                  v[0], v[1], v[2], v[3],
+                  presets ? "NGX's presets apply (3.1 or newer)"
+                          : "this DLL has no render presets (they came with 3.1): the eye and focus preset hints do nothing, "
+                            "its own model runs every view");
+}
+
+// Four views: each feature by its role (periphery_dlaa_four_views); NGX's answer logged, a refused focus feature's views
+// back to UE's size.
+NVSDK_NGX_Result create_four_views(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, Bag* bag, NVSDK_NGX_Handle** out) {
+    const unsigned ow = get_ui(bag, NVSDK_NGX_Parameter_OutWidth), oh = get_ui(bag, NVSDK_NGX_Parameter_OutHeight);
+    const unsigned w = get_ui(bag, NVSDK_NGX_Parameter_Width), h = get_ui(bag, NVSDK_NGX_Parameter_Height);
+    const int quality = get_i(bag, NVSDK_NGX_Parameter_PerfQualityValue);
+    int eyeRect[4] = {}, focusRect[4] = {};
+    views_output_rect(0, eyeRect);
+    views_output_rect(2, focusRect);
+    const int eyeOut[2] = {eyeRect[2], eyeRect[3]}, focusOut[2] = {focusRect[2], focusRect[3]};
+    const DlssFeatureRole role = dlss_feature_role(w, h, ow, oh, eyeOut, focusOut);
+    const DlssFeatureMake m = dlss_feature_make(role, w, h, ow, oh, fourEyePreset.load(), fourFocusPreset.load());
+    if (m.change) {
+        bag->Set(NVSDK_NGX_Parameter_PerfQualityValue, m.quality);
+        if (m.preset) {
+            bag->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, m.preset);
+            bag->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, m.preset);
+        }
+    }
+    featuresMade.fetch_add(1);
+    featuresDlaa.fetch_add(m.dlaa ? 1 : 0);
+    if (!callbackHooked.load())  // (the query never reached ours: the family isn't at 1.0, the eyes aren't DLAA)
+        four_views_failed("ACC's DLSS asked its render size before Sim-QVFR could answer it", "no parameter bag swapped");
+    const NVSDK_NGX_Result r = createOriginal(c, feature, bag, out);
+    log_dlss_dll();  // (loaded by now: the feature's creation loads it)
+    if (ok(r) && out && *out) {
+        FourFeature f;
+        f.role = role;
+        f.preset = m.change ? m.preset : 0;
+        f.w = w;
+        f.h = h;
+        f.ow = ow;
+        f.oh = oh;
+        f.quality = m.change ? m.quality : quality;
+        f.flags = get_i(bag, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags);
+        f.subrects = get_i(bag, NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects);
+        f.nodeCreate = get_ui(bag, NVSDK_NGX_Parameter_CreationNodeMask);
+        f.nodeVisible = get_ui(bag, NVSDK_NGX_Parameter_VisibilityNodeMask);
+        if (!f.nodeCreate)
+            f.nodeCreate = 1;
+        if (!f.nodeVisible)
+            f.nodeVisible = 1;
+        AcquireSRWLockExclusive(&featureLock);
+        fourFeatures[*out] = f;
+        ReleaseSRWLockExclusive(&featureLock);
+    }
+    const char* roleName = role == DlssFeatureRole::Eye ? "an eye" : role == DlssFeatureRole::Focus ? "a focus view" : "an unknown view";
+    if (fourLogged.fetch_add(1) < 64 || !ok(r))
+        simqvfr::logf("acc four views dlss: feature for %s: render %ux%u -> output %ux%u, %s, quality %d -> %d, preset %u%s; "
+                      "NGX 0x%08x%s",
+                      roleName, w, h, ow, oh,
+                      !m.change ? "left as ACC made it" : m.dlaa ? "DLAA" : "super resolution",
+                      quality, m.change ? m.quality : quality, m.preset, m.preset ? "" : " (NGX's default)",
+                      static_cast<unsigned>(r), ok(r) ? "" : " -- REFUSED");
+    if (!ok(r) && role == DlssFeatureRole::Focus && !m.dlaa) {
+        views_set_focus_render(0);
+        simqvfr::logf("acc four views dlss: NGX refused the focus views' feature at %ux%u -> %ux%u: the focus views back to "
+                      "their full size (DLAA) for this launch", w, h, ow, oh);
+    }
+    return r;
+}
+
 NVSDK_NGX_Result createHook(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, Bag* bag, NVSDK_NGX_Handle** out) {
+    if (feature == NVSDK_NGX_Feature_SuperSampling && bag && !ownDepth && fourViews.load())
+        return create_four_views(c, feature, bag, out);
     if (feature == NVSDK_NGX_Feature_SuperSampling && bag && !ownDepth) {
         const unsigned ow = get_ui(bag, NVSDK_NGX_Parameter_OutWidth), oh = get_ui(bag, NVSDK_NGX_Parameter_OutHeight);
         const int quality = get_i(bag, NVSDK_NGX_Parameter_PerfQualityValue);
@@ -531,8 +879,10 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
         wright = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) > 0;
         watch(false, wright, wc, wd, wm, we, wo, pre, scale, reset);
     }
+    // Four views: ours if remade for a live preset (four_views_handle)
+    const NVSDK_NGX_Handle* use = !ownDepth && bag ? four_views_handle(c, h, const_cast<Bag*>(bag)) : h;
     ++evalDepth;  // NGX's own Direct3D calls while it runs (api_focus.cpp leaves them alone)
-    const NVSDK_NGX_Result r = evaluateOriginal(c, h, bag, progress);
+    const NVSDK_NGX_Result r = evaluateOriginal(c, use, bag, progress);
     --evalDepth;
     if (watch)
         watch(true, wright, wc, wd, wm, we, wo, pre, scale, reset);
@@ -617,30 +967,67 @@ bool hook_exports(HMODULE ngx, bool atLoad) {
                           "DLSS keeps its own render size");
         return false;
     }
-    if (const MH_STATUS init = MH_Initialize(); init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) {
-        simqvfr::logf("acc periphery dlaa: MinHook: %s", MH_StatusToString(init));
+    using simqvfr::kHookOk;  // the process's one MinHook (engine/code_patch.h)
+    void* const getParameters = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_GetParameters"));
+    void* const release = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_ReleaseFeature"));
+    // Each detour's status logged by name; those four views' DLSS needs (capability parameters, create, evaluate) refused:
+    // four_views_failed (logged and the headset told), never quietly something else
+    std::string report;
+    std::vector<void*> made;
+    const auto detour = [&](void* target, void* hook, void** original, const char* name) {
+        if (!target) {
+            report += std::string(report.empty() ? "" : ", ") + name + " absent";
+            return false;
+        }
+        int st = simqvfr::hook_create(target, hook, original);
+        if (st == kHookOk)
+            st = simqvfr::hook_queue_enable(target);
+        report += std::string(report.empty() ? "" : ", ") + name + " " + (st == kHookOk ? "ok" : simqvfr::hook_status_name(st));
+        if (st == kHookOk)
+            made.push_back(target);
+        else
+            *original = nullptr;
+        return st == kHookOk;
+    };
+    bool good = detour(capability, reinterpret_cast<void*>(&capabilityHook), reinterpret_cast<void**>(&capabilityOriginal),
+                       "capability parameters");
+    detour(allocate, reinterpret_cast<void*>(&allocateHook), reinterpret_cast<void**>(&allocateOriginal), "allocate parameters");
+    detour(getParameters, reinterpret_cast<void*>(&getParametersHook), reinterpret_cast<void**>(&getParametersOriginal),
+           "get parameters");
+    const bool evaluated = detour(evaluate, reinterpret_cast<void*>(&evaluateHook), reinterpret_cast<void**>(&evaluateOriginal),
+                                  "evaluate");
+    const bool released = detour(release, reinterpret_cast<void*>(&releaseHook), reinterpret_cast<void**>(&releaseOriginal),
+                                 "release");
+    good = detour(create, reinterpret_cast<void*>(&createHook), reinterpret_cast<void**>(&createOriginal), "create") && good;
+    // ACC's NGX init: its DLSS DLL's path list (periphery_dlaa_dll_folder); only with a folder to put first
+    if (!dllFolder.empty()) {
+        const bool a = detour(reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_Init_Ext")),
+                              reinterpret_cast<void*>(&initExtHook), reinterpret_cast<void**>(&initExtOriginal), "init (ext)");
+        const bool b = detour(reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_Init_ProjectID")),
+                              reinterpret_cast<void*>(&initProjectHook), reinterpret_cast<void**>(&initProjectOriginal),
+                              "init (project id)");
+        simqvfr::logf("acc four views dlss: NGX's D3D11 init exports %s (%d of 2)%s", a || b ? "detoured" : "NOT detoured",
+                      (a ? 1 : 0) + (b ? 1 : 0),
+                      !atLoad ? ": too late for this launch (ACC's NGX started before the layer saw it): ACC's own DLSS DLL"
+                      : !(a || b) ? ": ACC's own DLSS DLL (its presets only if it is 3.1 or newer)" : "");
+    }
+    if (good && simqvfr::hook_apply_queued() != kHookOk) {
+        report += ", applying them FAILED";
+        good = false;
+    }
+    simqvfr::logf("acc periphery dlaa: NGX's D3D11 exports: %s", report.c_str());
+    if (!good) {
+        for (void* t : made)
+            simqvfr::hook_remove(t);
+        releaseOriginal = nullptr;
+        simqvfr::log_line("acc periphery dlaa: could not detour NGX's D3D11 exports; ACC's DLSS keeps its own render size");
+        four_views_failed("NGX's D3D11 exports couldn't be detoured", report.c_str());
         return false;
     }
-    bool good = MH_CreateHook(capability, reinterpret_cast<void*>(&capabilityHook),
-                              reinterpret_cast<void**>(&capabilityOriginal)) == MH_OK &&
-                MH_QueueEnableHook(capability) == MH_OK;
-    if (good && allocate &&
-        MH_CreateHook(allocate, reinterpret_cast<void*>(&allocateHook), reinterpret_cast<void**>(&allocateOriginal)) == MH_OK)
-        MH_QueueEnableHook(allocate);
-    if (good && evaluate &&
-        MH_CreateHook(evaluate, reinterpret_cast<void*>(&evaluateHook), reinterpret_cast<void**>(&evaluateOriginal)) == MH_OK)
-        MH_QueueEnableHook(evaluate);
-    good = good && MH_CreateHook(create, reinterpret_cast<void*>(&createHook), reinterpret_cast<void**>(&createOriginal)) == MH_OK &&
-           MH_QueueEnableHook(create) == MH_OK && MH_ApplyQueued() == MH_OK;
-    if (!good) {
-        MH_RemoveHook(capability);
-        MH_RemoveHook(create);
-        if (allocate)
-            MH_RemoveHook(allocate);
-        if (evaluate)
-            MH_RemoveHook(evaluate);
-        simqvfr::log_line("acc periphery dlaa: could not detour NGX's D3D11 exports; ACC's DLSS keeps its own render size");
-        return false;
+    if (!evaluated || !released) {
+        releaseOriginal = nullptr;  // (no live preset: features keep the preset they were made with)
+        simqvfr::log_line("acc four views dlss: NGX's release couldn't be detoured: presets apply at the next ACC start, "
+                          "not live");
     }
     installed = true;
     simqvfr::log_line("acc periphery dlaa: NGX's D3D11 parameter and create exports detoured (_nvngx.dll)");
@@ -649,7 +1036,7 @@ bool hook_exports(HMODULE ngx, bool atLoad) {
     // ACC has its bags already (it started NGX before the layer loaded): one of our own, for the callback it carries.
     Bag* bag = nullptr;
     if (ok(capabilityOriginal(&bag)) && bag) {
-        hook_callback(bag);
+        hook_callback_inline(bag);
         if (destroyFn)
             destroyFn(bag);
     }

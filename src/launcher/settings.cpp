@@ -12,8 +12,8 @@
 #include "game_tabs.h"
 #include "settings_ini.h"
 
-// Load, save and defaults, and profiles of the settings. Per-game copies: settings_per_game.cpp; Cheeky, launch
-// sizes and runtime info: settings_runtime.cpp; readouts and slider maths: settings_readouts.cpp.
+// Load, save and defaults, and profiles of the settings. Per-game copies: settings_per_game.cpp; launch sizes and
+// runtime info: settings_runtime.cpp; readouts and slider maths: settings_readouts.cpp.
 namespace simqvfr::launcher {
 
 using settings_ini::clamp_to;
@@ -45,8 +45,6 @@ Settings load_settings(const std::wstring& ini) {
     s.objectDetail = ini_int(f, kObjectDetail);
     s.sharpen = ini_int(f, kSharpenPercent);
     s.textureMatch = ini_int(f, kPeripheryTextureMatch);
-    s.leafTrees = ini_int(f, kLeafEdgesTrees);
-    s.leafFences = ini_int(f, kLeafEdgesFences);
     s.grade = read_color_grade(f);
     s.carLight = read_car_lighting(f);
     s.developer = GetPrivateProfileIntW(L"launcher", L"developer", 0, f) != 0;
@@ -78,10 +76,13 @@ Settings load_settings(const std::wstring& ini) {
     s.frameCapture = read_int(ini, L"experiment", L"d3d11_capture_hotkey", 0) != 0;
     s.baselineNext = read_int(ini, L"launcher", L"baseline_next", 0) != 0;
     s.debugLogs = std::clamp(read_int(ini, L"launcher", L"debug_logs", 0), 0, kDebugLogLaunches);
-    s.antiCheat = read_int(ini, L"launcher", L"anticheat", 0) != 0;
+    s.antiCheat = games::anticheat_chosen(ini.c_str(), games::launcher_game());  // per game (game.h)
     s.updateCheck = read_int(ini, L"launcher", L"update_check", 0) != 0;
     s.updateAsked = read_int(ini, L"launcher", L"update_asked", 0) != 0;
     s.updateSkip = read_string(ini, L"launcher", L"update_skip");
+    s.closeToTray = read_int(ini, L"launcher", L"close_to_tray", 1) != 0;
+    s.trayOnGameStart = read_int(ini, L"launcher", L"tray_on_game_start", 1) != 0;
+    s.trayHintShown = read_int(ini, L"launcher", L"tray_hint_shown", 0) != 0;
     s.hiddenGames = read_string(ini, L"launcher", L"hidden_games");
     s.shownGames = read_string(ini, L"launcher", L"shown_games");
     {
@@ -106,7 +107,6 @@ Settings load_settings(const std::wstring& ini) {
     s.ownFgAuto = ini_flag(f, kFramegenAutomatic);
     s.ownFgBelow = ini_int(f, kFramegenAutoBelow);
     s.ownFgHeadroom = ini_int(f, kFramegenAutoHeadroom);
-    s.cheeky = read_cheeky_settings(ini.c_str());
     s.dlss = read_dlss_settings(ini.c_str());
     s.nr = read_nr_settings(ini.c_str());
     s.osd = read_osd_placement(ini.c_str());
@@ -142,6 +142,9 @@ Settings restored_defaults(const Settings& current) {
     s.updateCheck = current.updateCheck;
     s.updateAsked = current.updateAsked;
     s.updateSkip = current.updateSkip;
+    s.closeToTray = current.closeToTray;  // the launcher's own window, not the picture
+    s.trayOnGameStart = current.trayOnGameStart;
+    s.trayHintShown = current.trayHintShown;
     s.hiddenGames = current.hiddenGames;
     s.shownGames = current.shownGames;
     s.gameColors = current.gameColors;
@@ -172,10 +175,15 @@ bool save_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, L"experiment", L"d3d11_capture_hotkey", s.frameCapture ? L"1" : L"0");
     ok &= write(ini, L"launcher", L"baseline_next", s.baselineNext ? L"1" : L"0");
     ok &= write(ini, L"launcher", L"debug_logs", std::to_wstring(s.debugLogs));
-    ok &= write(ini, L"launcher", L"anticheat", s.antiCheat ? L"1" : L"0");  // at the next launch
+    // Run with anti-cheat, the game's own ([launcher] anticheat_<id>; the old shared key is left as it is, read only as
+    // the fallback for Sim-QVFR's own games), at the next launch.
+    ok &= write(ini, L"launcher", games::anticheat_key(games::launcher_game()).c_str(), s.antiCheat ? L"1" : L"0");
     ok &= write(ini, L"launcher", L"update_check", s.updateCheck ? L"1" : L"0");
     ok &= write(ini, L"launcher", L"update_asked", s.updateAsked ? L"1" : L"0");
     ok &= write(ini, L"launcher", L"update_skip", s.updateSkip);
+    ok &= write(ini, L"launcher", L"close_to_tray", s.closeToTray ? L"1" : L"0");
+    ok &= write(ini, L"launcher", L"tray_on_game_start", s.trayOnGameStart ? L"1" : L"0");
+    ok &= write(ini, L"launcher", L"tray_hint_shown", s.trayHintShown ? L"1" : L"0");
     ok &= write(ini, L"launcher", L"hidden_games", s.hiddenGames);
     ok &= write(ini, L"launcher", L"shown_games", s.shownGames);
     {
@@ -190,7 +198,6 @@ bool save_settings(const std::wstring& ini, const Settings& in) {
     }
     for (int i = 0; i < kDevSwitchCount; ++i)  // the Developer tab's (at the next launch; [launcher] developer is the user's)
         ok &= write(ini, kDevSwitches[i].section, kDevSwitches[i].key, n(s.dev[i]));
-    ok &= write_cheeky_settings(ini.c_str(), s.cheeky, true);
     return save_live_settings(ini, s) && ok;
 }
 
@@ -213,8 +220,6 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, kObjectDetail, n(clamp_to(s.objectDetail, kObjectDetailRange)));  // X-Plane's
     ok &= write(ini, kSharpenPercent, n(clamp_to(s.sharpen, kSharpenRange)));
     ok &= write(ini, kPeripheryTextureMatch, n(clamp_to(s.textureMatch, kTextureMatchRange)));
-    ok &= write(ini, kLeafEdgesTrees, n(clamp_to(s.leafTrees, kLeafEdgesRange)));
-    ok &= write(ini, kLeafEdgesFences, n(clamp_to(s.leafFences, kLeafEdgesRange)));
     ok &= write_color_grade(ini.c_str(), s.grade);
     ok &= write_car_lighting(ini.c_str(), s.carLight);
     ok &= write(ini, kFocusCorridor, s.corridor ? L"1" : L"0");  // road focus (a game without it ignores them)
@@ -247,7 +252,6 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, kFramegenAutomatic, s.ownFgAuto ? L"1" : L"0");
     ok &= write(ini, kFramegenAutoBelow, n(kFramegenAutoBelow.clamp(s.ownFgBelow)));
     ok &= write(ini, kFramegenAutoHeadroom, n(kFramegenAutoHeadroom.clamp(s.ownFgHeadroom)));
-    ok &= write_cheeky_settings(ini.c_str(), s.cheeky, false);  // the layer applies them to Cheeky live
     ok &= write_dlss_settings(ini.c_str(), s.dlss);  // and Sim-QVFR's own DLSS to the game (but the folder: next launch)
     ok &= write_nr_settings(ini.c_str(), s.nr);      // and DLSS-NR on its views (the folder likewise)
     ok &= write_osd_placement(ini.c_str(), s.osd);
@@ -280,9 +284,10 @@ bool per_game_key(const std::wstring& section, const std::wstring& key) {
     for (const DevSwitch& d : kDevSwitches)  // the Developer tab's: every game's, in no profile
         if (section == d.section && key == d.key)
             return false;
+    if (section == L"mods" || section.rfind(L"mod_", 0) == 0)  // mod approvals and mods' own settings: shared
+        return false;
     return !(section == L"menu" || section == L"osd" || section == L"clock" || section == L"hotkeys" || section == L"launcher" ||
              section == L"profiles" || (section == L"experiment" && (key == L"cpu_profile" || key == L"d3d11_capture_hotkey")) ||
-             (section == L"cheeky" && (key == L"runtime" || key == L"config_dir")) ||
              (section == L"dlss" && key == L"folder") || (section == L"dlss_nr" && key == L"folder"));
 }
 

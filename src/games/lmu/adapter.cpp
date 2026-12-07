@@ -23,7 +23,8 @@
 #include "qvfr_frame.h"
 #include "game.h"
 #include "mvr_pass.h"
-#include "mvr_probe.h"
+#include "../../engine/multi_view_shaders.h"
+namespace lmu { using namespace simqvfr::mvs; }
 
 namespace lmu {
 namespace {
@@ -274,7 +275,9 @@ public:
             fsrAllowed_ = key(L"lmu_fsr", 0) != 0;
             dlss.upscaler = fsrAllowed_ ? player.upscaler : 0;
             dlss.fsrWhereNoDlss = true;  // a PC without an NVIDIA RTX card: AMD FSR, the launcher's FSR card
-            dlss.fsrProvider = key(L"lmu_fsr_provider", 0) == 3 ? 3 : 0;
+            // The player's [dlss] fsr_version (live), or the older test key lmu_fsr_provider=3.
+            fsrForced3_ = key(L"lmu_fsr_provider", 0) == 3;
+            dlss.fsrProvider = fsrForced3_ || player.fsrVersion == 3 ? 3 : 0;
             wchar_t fsrFolder[MAX_PATH] = {};
             GetPrivateProfileStringW(L"experiment", L"lmu_fsr_folder", L"", fsrFolder, MAX_PATH, s.ini);
             dlss.fsrFolder = fsrFolder;
@@ -424,6 +427,7 @@ public:
         live.textureSharpening = settings.textureSharpening;
         live.lightGlow = settings.lightGlow;
         live.upscaler = fsrAllowed_ ? settings.upscaler : 0;
+        live.fsrProvider = fsrForced3_ || settings.fsrVersion == 3 ? 3 : 0;
         simqvfr::dlss_live(live);
         // The cars' tracking only for an upscaler using it (not with the optical flow in its place).
         // (Frame generation's vectors take them with DLSS off too.)
@@ -445,6 +449,11 @@ public:
             qvfr_frame_mask_taken(viewIndex);
     }
     bool qvfr_take_frame(simqvfr::Views4Frame& frame) override { return qvfr_ && qvfr_frame_record(frame); }
+    bool qvfr_upscaler(const wchar_t*& badge, unsigned long long& evaluations) const override {
+        badge = simqvfr::dlss_upscaler_badge();
+        evaluations = simqvfr::dlss_evaluations_total();
+        return true;
+    }
     bool qvfr_car_light_costs(double& gpuMs, double& cpuMs) const override {
         return mvr_car_light_costs(gpuMs, cpuMs);
     }
@@ -482,7 +491,10 @@ public:
         out.depthTerms[0] = fv.depthTerms[0];
         out.depthTerms[1] = fv.depthTerms[1];
         out.fresh = fv.fresh;
-        out.headRemoved = fv.headRemoved;
+        // Always true for LMU: its own vectors shader handles the head's motion (dlss_views' car test), and the core's
+        // frame generation always treated LMU's vectors so. The core's head-only reprojection (headRemoved false) is
+        // for mods that report their vectors still carry it (ACE); fv.headRemoved (the car test's state) stays LMU's.
+        out.headRemoved = true;
         out.jitter[0] = fv.jitter[0];
         out.jitter[1] = fv.jitter[1];
         return true;
@@ -565,6 +577,7 @@ private:
     // The player's DLSS settings as last applied, and whether this run can run DLSS at all (the multi-view path).
     simqvfr::DlssSettings dlssSettings_;
     bool fsrAllowed_ = false;  // [experiment] lmu_fsr: AMD FSR may run the views
+    bool fsrForced3_ = false;  // [experiment] lmu_fsr_provider=3 (a test): FSR 3.1 whatever [dlss] fsr_version says
     bool framegenVectors_ = false;  // frame generation's extrapolation wants the eyes' vectors (the cars' motion in them)
     bool flowReplacesCars_ = false;  // [experiment] lmu_dlss_flow: the optical flow takes the cars' motion (dlss_flow_key.h)
     simqvfr::NrSettings nrSettings_;

@@ -13,12 +13,15 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 
 #include "../launcher.h"
 #include "../settings.h"
+#include "../settings_upgrade.h"
 #include "../session_history.h"
 #include "../install.h"
 #include "../../games/game.h"
+#include "launcher_version.h"
 #include "window_state.h"
 #include "card.h"
 
@@ -68,17 +71,21 @@ void refresh_cursor(HWND hwnd) {
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (app.hwnd == hwnd && tray_message(message, wParam, lParam))  // the tray icon's (tray.cpp), and Explorer's restart
+        return 0;
     switch (message) {
     case WM_CREATE:
         app.hwnd = hwnd;
         apply_theme();
         if (!app.canvas.initialize(hwnd))
             return -1;
+        tray_add();  // the icon in the system tray while the launcher runs (tray.cpp)
         app.iniText = ini_text();
         SetTimer(hwnd, kFollowTimer, 500, nullptr);
         create_report_edit();
         create_sheet_edit();
         create_search_edit();
+        DragAcceptFiles(hwnd, TRUE);  // a mod's zip dropped on the window adds it (Settings > Mods)
         refresh_installed();
         if (!game_shown(games::launcher_game())) {  // e.g. ACE, the first default, where only another game is installed
             std::size_t count = 0;
@@ -97,10 +104,18 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         show_tab(Tab::Overview);
         if (fsr_pc())  // which AMD FSR this PC gets, for the FSR card
             start_fsr_probe();
+        start_game_picker_if_needed();  // a nightly's first start: which games (game_picker_ui.cpp)
         if (app.s.updateCheck)
             start_update_check();
-        else if (app.iniFound && !app.s.updateAsked)
-            ask_update_check();  // the first start, once
+        // What came along from an older Sim-QVFR, once (over the game picker), or on an installed copy's first start the
+        // way to bring it (Import from Sim-QVFR 1.2); then the first start's update question.
+        if (!show_settings_upgrade_note([] {
+                if (app.iniFound && !app.s.updateCheck && !app.s.updateAsked && !app.pickerOpen)
+                    ask_update_check();
+            })) {
+            if (app.iniFound && !app.s.updateCheck && !app.s.updateAsked && !app.pickerOpen)
+                ask_update_check();  // the first start, once (after the game picker, when it shows: close_game_picker)
+        }
         return 0;
     case kUpdateMessage:
         update_done(reinterpret_cast<UpdateResult*>(lParam));
@@ -114,6 +129,26 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
     }
     case kInstallDoneMessage:
         install_done(reinterpret_cast<InstallResult*>(lParam));
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_DROPFILES: {
+        const HDROP drop = reinterpret_cast<HDROP>(wParam);
+        wchar_t path[MAX_PATH] = {};
+        const bool one = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0) >= 1 && DragQueryFileW(drop, 0, path, MAX_PATH) > 0;
+        DragFinish(drop);
+        if (one)
+            start_mod_add(path);
+        return 0;
+    }
+    case kModWorkMessage:
+        mods_work_done(reinterpret_cast<ModWork*>(lParam));
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case kGamesWorkMessage:
+        games_work_done(reinterpret_cast<GamesWork*>(lParam));
+        return 0;
+    case kStableFoundMessage:
+        go_previous_found(reinterpret_cast<UpdateResult*>(lParam));
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case kRestoreDoneMessage:
@@ -176,10 +211,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         if (wParam == kFollowTimer) {
             follow_ini();
+            mods_status_poll();  // the Mod settings card's live status lines
             if (app.watch.poll()) {  // the launched game's status changed: the checks follow it (running, starting)
                 refresh_checks();
+                // Hidden to the tray when it started (tray_on_game_start): a crash shows the window again, behind,
+                // with what happened; a clean exit leaves it in the tray.
+                if (app.hiddenForGame && app.watch.outcome().state == LaunchState::Crashed)
+                    restore_from_tray(false);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            record_launch();  // once it settled: the safe-mode streak and whose a crash was
             // Launch checks: Steam, ACE, the layers and the game folder change outside the launcher.
             static int ticks = 0;
             if (++ticks % 4 == 0) {
@@ -219,6 +260,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
     case WM_ERASEBKGND:
         return 1;
     case WM_SIZE:
+        // Minimized with Close to tray on ([launcher] close_to_tray): to the tray instead (the taskbar button goes).
+        if (wParam == SIZE_MINIMIZED && app.s.closeToTray && hide_to_tray())
+            return 0;
         app.canvas.resize();
         app.scroll = std::min(app.scroll, app.scrollMax);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -289,6 +333,20 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
                 SetFocus(app.sheetEdit);
             }
             return 0;
+        }
+        // A click outside a mod's Details closes it (the panel stays); outside a panel closes the panel. Never the game
+        // picker (an answer is asked for), nor while an install runs.
+        if (!app.pickerOpen && !app.installing && !app.gamesInstalling) {
+            if (app.panel != PanelKind::None && app.modDetail >= 0 && !app.modDetailCard.contains(x, y)) {
+                close_mod_details();
+                return 0;
+            }
+            // (not Report an issue: what's typed there would go)
+            if (app.panel != PanelKind::None && app.panel != PanelKind::Report && app.modDetail < 0 &&
+                !app.panelCard.contains(x, y)) {
+                close_panel();
+                return 0;
+            }
         }
         if (!h || h->id == kNone)  // nothing there, or something with a tip only
             return 0;
@@ -406,9 +464,31 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         return 0;
     }
     case WM_MOUSEWHEEL:
-        if (app.sheet.open)
+        if (app.sheet.open) {
+            if (app.sheet.scrollMax > 0) {
+                app.sheet.scroll = std::clamp(app.sheet.scroll - GET_WHEEL_DELTA_WPARAM(wParam) / 120.0f * 40, 0.0f,
+                                              app.sheet.scrollMax);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
+        }
         app.tip = -1;  // its ⓘ moves away
+        if (app.pickerOpen) {  // the game picker over everything scrolls its list
+            if (app.pickerScrollMax > 0) {
+                app.pickerScroll = std::clamp(app.pickerScroll - GET_WHEEL_DELTA_WPARAM(wParam) / 120.0f * 40, 0.0f,
+                                              app.pickerScrollMax);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        if (app.panel != PanelKind::None && app.modDetail >= 0) {  // a mod's Details over the panel scrolls
+            if (app.modDetailScrollMax > 0) {
+                app.modDetailScroll = std::clamp(app.modDetailScroll - GET_WHEEL_DELTA_WPARAM(wParam) / 120.0f * 40, 0.0f,
+                                                 app.modDetailScrollMax);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         if (app.panel != PanelKind::None) {  // an open panel's content scrolls, not the page under it
             if (app.panelScrollMax > 0) {
                 app.panelScroll = std::clamp(app.panelScroll - GET_WHEEL_DELTA_WPARAM(wParam) / 120.0f * 40, 0.0f,
@@ -457,7 +537,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_CLOSE:  // the X, Alt+F4, the title bar's menu: to the tray with Close to tray on; Quit (tray.cpp) closes
+        if (app.s.closeToTray && !app.quitting && hide_to_tray())
+            return 0;
+        break;  // DefWindowProc: DestroyWindow, as before
+    case WM_ENDSESSION:  // Windows signing out or shutting down: no icon left behind
+        if (wParam)
+            tray_remove();
+        return 0;
     case WM_DESTROY:
+        tray_remove();  // no ghost icon in the tray
         accessibility_close();
         PostQuitMessage(0);
         return 0;
@@ -474,6 +563,8 @@ namespace simqvfr::launcher {
 int run_window(HINSTANCE instance, int show) {
     using namespace ui::win;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (show_hidden_launcher())  // one already running hidden in the tray (tray.cpp) shows instead; nothing else here
+        return 0;
     OleInitialize(nullptr);  // dragging the report's zip out (SHDoDragDrop)
     app.ini = settings_path();
     app.iniFound = GetFileAttributesW(app.ini.c_str()) != INVALID_FILE_ATTRIBUTES;
@@ -481,7 +572,16 @@ int run_window(HINSTANCE instance, int show) {
     read_language();  // before anything is drawn or measured
     clean_update_folder(std::filesystem::path(app.ini).parent_path().wstring());  // what an install left but its backup
     refresh_backup();                                                               // About's Go back
+    {  // updated or gone back in an installed copy: Settings > Apps shows the version now in place
+        const std::string built = SIM_QVFR_VERSION;
+        const std::wstring folder = std::filesystem::path(app.ini).parent_path().wstring();
+        if (packaged_install(folder))
+            sync_apps_version(folder, std::wstring(built.begin(), built.end()));
+    }
     if (app.iniFound) {
+        // Settings from an older Sim-QVFR (settings_upgrade.h): backed up, each game's moved, Sim-QVFR's own changed
+        // tuning brought up where never changed; what moved is shown once the window is up (show_settings_upgrade_note).
+        upgrade_settings(app.ini);
         // Per-game settings: a game without its own copy yet (the first start after the update, or a new game)
         // starts from the settings in use, so updating changes nothing until a game's settings are changed.
         seed_game_settings(app.ini);

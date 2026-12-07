@@ -143,6 +143,17 @@ bool pad_held(HotkeyAction action) {
 
 bool hotkey_held(HotkeyAction action) { return key_held(hotkeys[static_cast<int>(action)].key) || pad_held(action); }
 
+bool hotkey_held_anywhere(HotkeyAction action, bool& gameFocused) {
+    gameFocused = game_focused();
+    const KeyCombo& key = hotkeys[static_cast<int>(action)].key;
+    if (pad_held(action))
+        return true;
+    if (!key.set())
+        return false;
+    const auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+    return down(key.vk) && down(VK_CONTROL) == key.ctrl && down(VK_MENU) == key.alt && down(VK_SHIFT) == key.shift;
+}
+
 // The settings menu's hint: how to select and change, and how to close.
 std::wstring menu_hint() {
     const Hotkeys defaults = default_hotkeys();

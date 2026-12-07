@@ -11,7 +11,6 @@
 #include <string>
 
 #include "dev_switches.h"
-#include "../cheeky/cheeky_settings.h"
 #include "../engine/dlss_settings.h"
 #include "../engine/nr_settings.h"
 #include "../games/game.h"
@@ -43,9 +42,6 @@ struct Settings {
     // [quad] periphery_texture_match (QVFR, a game with GameFeatures::peripheryTextureMatch: ACE): the periphery's
     // textures as sharp as the focus views', percent of the way; 0 off (live).
     int textureMatch = kPeripheryTextureMatch.def;
-    // [quad] leaf_edges_trees / leaf_edges_fences (QVFR, a game with GameFeatures::leafEdges: ACC): the focus views'
-    // alpha-tested edges, percent of the way to the periphery's coarser cut; 0 off (live).
-    int leafTrees = kLeafEdgesTrees.def, leafFences = kLeafEdgesFences.def;
     // [quad] color_correction and its values (QVFR, a game with GameFeatures::sharpening; quad/color_grade.h): the
     // headset image's exposure, brightness, contrast and saturation, off (the default) or on (live).
     ColorGrade grade;
@@ -112,8 +108,6 @@ struct Settings {
     // The outer views' kept share of the eye's width and height (1 without a crop).
     double crop_width() const;
     double crop_height() const;
-    // Cheeky Foveated DLSS ([cheeky], cheeky_settings.h); its keys but `load` apply live.
-    CheekySettings cheeky;
     // Sim-QVFR's own DLSS ([dlss], engine/dlss_settings.h; a game with GameFeatures::sideLoadedDlss: LMU); its keys but
     // the DLL's folder apply live. The folder is every game's (not in a game's copy or a profile).
     DlssSettings dlss;
@@ -140,6 +134,13 @@ struct Settings {
     // [launcher] update_skip: a release the user chose to skip (About's Skip this version, or going back from it): the
     // update check doesn't offer it (no badge); a newer one is offered again. Empty: none skipped.
     std::wstring updateSkip;
+    // The system tray (ui/tray.cpp; Settings panel, System tray): [launcher] close_to_tray, closing or minimizing the
+    // window hides it to the tray (the tray icon's Quit closes the launcher); [launcher] tray_on_game_start, the window
+    // hides to the tray once Launch started the game; [launcher] tray_hint_shown, the one-time notice that the launcher
+    // still runs there was shown.
+    bool closeToTray = true;
+    bool trayOnGameStart = true;
+    bool trayHintShown = false;
     // The game tabs (Games pane; game_tabs.h), every game's, not per-game settings. An installed game has a tab unless
     // [launcher] hidden_games lists it; one that isn't installed has none unless [launcher] shown_games lists it (the
     // user gave it one). [launcher] color_<id>: a game's own colour (RRGGBB) in place of its built-in accent.
@@ -159,7 +160,7 @@ constexpr Range range_of(const IniInt& k) { return {k.min, k.max}; }
 inline constexpr Range kOuterRange = range_of(kPeripheryScale), kInnerRange = range_of(kFocusDensity),
     kSizeRange = range_of(kFocusPercent), kFeatherRange = range_of(kFeatherPercent), kCornerRange = range_of(kCornerRadiusPercent),
     kCropRange = range_of(kCropTop), kObjectDetailRange = range_of(kObjectDetail), kSharpenRange = range_of(kSharpenPercent),
-    kTextureMatchRange = range_of(kPeripheryTextureMatch), kLeafEdgesRange = range_of(kLeafEdgesTrees),
+    kTextureMatchRange = range_of(kPeripheryTextureMatch),
     kColorExposureRange = range_of(kColorExposure), kColorBrightnessRange = range_of(kColorBrightness),
     kColorContrastRange = range_of(kColorContrast), kColorSaturationRange = range_of(kColorSaturation),
     kCarFillRange = range_of(kCarLightFill), kCarOcclusionRange = range_of(kCarLightOcclusion),
@@ -201,11 +202,11 @@ bool save_live_settings(const std::wstring& ini, const Settings& settings);
 // panels' places ([menu], [osd]), the hotkeys, the launcher's own keys and the CPU capture switch.
 Profile settings_profile(const Settings& settings, const std::wstring& name);
 // Whether an ini key is one a profile (and a game's own settings) holds: not [menu], [osd], [hotkeys], [launcher],
-// [profiles], the CPU and frame capture switches or Cheeky's install keys.
+// [profiles] or the CPU and frame capture switches.
 bool per_game_key(const std::wstring& section, const std::wstring& key);
 
 // Per-game settings (profile/profiles.h game_settings_file): each game remembers its own resolution, focus area,
-// object detail, crop, helmet, Cheeky settings and profile in use, so a value set for one never changes another.
+// object detail, crop, helmet and profile in use, so a value set for one never changes another.
 // The ini's per-game keys and its [profiles] current, as `gameId`'s copy (written afresh).
 bool store_game_settings(const std::wstring& ini, const std::wstring& gameId);
 // `gameId`'s copy into the ini: its per-game keys and [profiles] current only. False, the ini unchanged, without one.
@@ -220,6 +221,10 @@ bool switch_game_settings(const std::wstring& ini, const std::wstring& fromId, c
 // `gameId`'s per-game settings (its copy, or the first one switch_game_settings would make) and [launcher] game=<gameId>.
 // Nothing else is written. False if a step failed.
 bool launch_game_settings(const std::wstring& ini, const std::wstring& gameId, const std::wstring& into);
+// Going back to stable (a stable release reads each game's copy from games\<id>.ini, the nightly from
+// games\<id>\sim-qvfr-<id>.ini): every game's nightly copy written over its older one, each older one moved into
+// `backupFolder`\games\ first. Returns how many were carried.
+int carry_game_settings_to_legacy(const std::wstring& ini, const std::wstring& backupFolder);
 // A profile as text to share: only its keys that differ from the defaults' profile.
 std::string share_profile(const Profile& profile);
 // A shared profile back: the defaults' profile with the text's keys over it, only keys a profile has (and the
@@ -259,7 +264,6 @@ struct SessionInfo {
     double fps = -1, frameP50 = -1, frameP90 = -1, latePercent = -1, refreshHz = -1;
     double halfRatePercent = -1;  // the session's frames the runtime ran the game at half rate (or slower)
     double cpuMs = -1, gpuMs = -1, gpuBusy = -1, cores = -1, gazeMs = -1, layerMs = -1;
-    bool frameGeneration = false;
     std::vector<std::pair<std::wstring, double>> threads;  // name, share of one core (percent), busiest first
     bool known() const { return fps > 0; }
 };
@@ -274,8 +278,6 @@ struct RuntimeInfo {
     // Whether the last launch's session got input focus from the runtime (FOCUSED): 1 yes, 0 VISIBLE only, -1 not known.
     // OpenXR actions, the eye gaze among them, are inactive without it (SteamVR with the Steam Frame, issue 37).
     int sessionFocus = -1;
-    // Cheeky at the last launch: off, missing, refused or running (empty: no launch yet), and its version.
-    std::wstring cheekyStatus, cheekyVersion;
     // Quad views at the last launch: the runtime offered them ("offered", "none", "unknown": a layer between; empty: no
     // launch yet), and whether the session ran as a quad view one (the runtime composing).
     std::wstring quadViews;
@@ -291,14 +293,6 @@ struct RuntimeInfo {
     bool known() const { return width > 0 && height > 0; }
 };
 
-// Cheeky's runtime as the layer will look for it: [cheeky] runtime, or CheekyFoveatedDLSSRuntime.dll in
-// [cheeky] config_dir (default CheekyFoveatedDLSS), relative paths against the layer's folder.
-std::wstring cheeky_runtime_path(const std::wstring& ini, const std::wstring& layerFolder);
-// Sets [cheeky] runtime (an absolute path). False if the file cannot be written.
-bool save_cheeky_runtime(const std::wstring& ini, const std::wstring& runtime);
-// Cheeky's OpenXR layer (CheekyOpenXRSetup.exe): registered as an implicit layer, and enabled.
-enum class CheekyLayer { Missing, Disabled, Enabled };
-CheekyLayer cheeky_layer_state();
 // Sim-QVFR's own DLSS: the nvngx_dlss.dll the layer gives NGX first: [dlss] folder's (the player's choice), or without
 // one the DLL Sim-QVFR includes beside its layer (in `layerFolder`). NGX takes the included one when the chosen one isn't
 // there (ngx_dlss.h). Empty if neither folder is known; whether the file is there is the caller's to check.

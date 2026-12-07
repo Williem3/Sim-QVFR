@@ -8,6 +8,12 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# A CPU profiler's test build (accprof1, never a release): full debug information (/Zi, the same optimised code) and
+# a PDB beside every DLL, so a sampling capture (WPR/xperf) names our functions, the anonymous-namespace ones too.
+option(SIM_QVFR_PROFILE_SYMBOLS "Full debug information and a PDB for every DLL (a profiler's test build)" OFF)
+if(SIM_QVFR_PROFILE_SYMBOLS)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Zi>)
+endif()
 # The build uses Ninja (build.ps1, CONTRIBUTING.md), which runs about one job per logical processor across the
 # whole build. A Visual Studio generator still works, and gets the same cap here (MSBuild's multi-tool task, enforced
 # across projects); /MP per project, which this replaced, started up to one compiler per file per project at once and
@@ -19,8 +25,31 @@ set(SIM_QVFR_PCH <algorithm> <atomic> <cmath> <cstdint> <cstdio> <cstring> <file
   <windows.h>)
 
 # The release this code is headed for: the About pane names it, and package.ps1 uses it when -Version is left out.
-set(SIM_QVFR_RELEASE "1.2.4-beta")
+set(SIM_QVFR_RELEASE "2.0.1")
 set(SIM_QVFR_VERSION "dev" CACHE STRING "Version shown by the launcher (package.ps1 sets it)")
+# The release channel: stable, or nightly (package.ps1 -Nightly). Since 2.0.0 it names the package only: a stable
+# launcher's update check looks only at sim-qvfr-*.zip packages, a nightly one only at sqvfr-nightly-*.zip. Every build
+# has the same features (the games as mods, the game picker and More games, going back to the previous release,
+# developer mode): the mod line became the release with 2.0.0, and the nightly is no longer kept up beside it.
+set(SIM_QVFR_CHANNEL "stable" CACHE STRING "Release channel: stable or nightly (package.ps1 -Nightly sets nightly)")
+set_property(CACHE SIM_QVFR_CHANNEL PROPERTY STRINGS stable nightly)
+if(NOT SIM_QVFR_CHANNEL MATCHES "^(stable|nightly)$")
+  message(FATAL_ERROR "SIM_QVFR_CHANNEL must be stable or nightly, not '${SIM_QVFR_CHANNEL}'")
+endif()
+# The games (docs/architecture/mod-manager-plan.md): each is only its own mod DLL, mods/<id>/, never in the core, in
+# every build since 2.0.0 (Sim-QVFR's own games too). SIM_QVFR_<GAME>_AS_MOD below follow this one switch (a -D of one
+# of them is ignored, so no build mixes the two).
+set(SIM_QVFR_GAMES_AS_MODS ON)
+foreach(_game SCS XPLANE ACE LMU RF2 ACC)
+  unset(SIM_QVFR_${_game}_AS_MOD CACHE)
+  set(SIM_QVFR_${_game}_AS_MOD ${SIM_QVFR_GAMES_AS_MODS})
+endforeach()
+# A test package (package.ps1 -TestBuild, never published): the launcher may take the game picker's mods from a local
+# stand-in ([mods] test_releases, mod_update.h) and says TEST BUILD.
+option(SIM_QVFR_TEST_BUILD "A test package: the mods index and mod releases from a local stand-in" OFF)
+if(SIM_QVFR_TEST_BUILD)
+  add_compile_definitions(SIM_QVFR_TEST_BUILD=1)
+endif()
 # A development build (version "dev") or a release: diagnostic hotkeys and switches exist in development builds only
 # (src/dev_build.h).
 if(SIM_QVFR_VERSION STREQUAL "dev")
@@ -45,7 +74,7 @@ while(_count LESS 4)
 endwhile()
 list(SUBLIST _numbers 0 4 _numbers)
 list(JOIN _numbers "," SIM_QVFR_VERSION_COMMAS)
-if(SIM_QVFR_VERSION_TEXT MATCHES "alpha|beta|rc|dev")
+if(SIM_QVFR_VERSION_TEXT MATCHES "alpha|beta|rc|dev|nightly")
   set(SIM_QVFR_VERSION_FLAGS "VS_FF_PRERELEASE")
 else()
   set(SIM_QVFR_VERSION_FLAGS "0")
@@ -58,6 +87,17 @@ function(sim_qvfr_version_info target file_name file_type description)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/version_info.rc.in ${rc} @ONLY)
   target_sources(${target} PRIVATE ${rc})
   set_property(TARGET ${target} PROPERTY SIM_QVFR_VERSION_INFO TRUE)
+endfunction()
+
+# A shipped binary's debug symbols: the full PDB beside it for us (sim-qvfr.pdb), and a stripped one for others
+# (sim-qvfr.public.pdb: public symbols and frame data only, no object files, command lines or folders of the build
+# machine) that a nightly's SDK zip carries as sdk\symbols\...\sim-qvfr.pdb (package.ps1). The binary names its PDB by
+# file name alone, and keeps the linker's Release optimisations as without /DEBUG. An author's debugger or crash dump
+# then names Sim-QVFR's own frames.
+function(sim_qvfr_public_pdb target)
+  target_link_options(${target} PRIVATE /DEBUG /PDBALTPATH:%_PDB%
+    "/PDBSTRIPPED:$<TARGET_FILE_DIR:${target}>/$<TARGET_FILE_BASE_NAME:${target}>.public.pdb"
+    $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 endfunction()
 
 # A test or hardware check (tests/<name>.cpp): compiled as objects of the one test program, sim_qvfr_tests.exe (below),
@@ -149,22 +189,116 @@ if(AFTERMATH_SDK_DIR AND SIM_QVFR_VERSION STREQUAL "dev" AND EXISTS "${AFTERMATH
    AND EXISTS "${AFTERMATH_SDK_DIR}/lib/x64/GFSDK_Aftermath_Lib.x64.dll")
   set(SIM_QVFR_AFTERMATH ON)
 endif()
+# SCS Software's games (ATS, ETS2): built into the core (stable), or as their own game mod (nightly), the DLL
+# mods/scs/sim-qvfr-scs.dll the core loads (src/mod_api, docs/architecture/mod-manager-plan.md; the nightly line).
+set(SIM_QVFR_SCS_SOURCES
+  src/games/scssoftware/adapter.cpp src/games/scssoftware/mod_entry.cpp src/games/scssoftware/pass_probe.cpp
+  src/games/scssoftware/corner.cpp src/games/scssoftware/corner_math.cpp src/games/scssoftware/corner_mirrors.cpp
+  src/games/scssoftware/corner_eye_order.cpp src/games/scssoftware/corner_focus.cpp
+  src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp
+  src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp
+  src/games/scssoftware/fixation.cpp src/games/scssoftware/dlss_probe.cpp src/games/scssoftware/dlss_probe_math.cpp
+  src/games/scssoftware/corner_dlss.cpp src/games/scssoftware/dlss_chain.cpp)
+
+# X-Plane 12: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_XPLANE_AS_MOD), mods/xplane/sim-qvfr-xplane.dll.
+# Its early start then runs from the Vulkan layer's vkCreateInstance (vk_early_layer.cpp), outside the loader lock.
+set(SIM_QVFR_XPLANE_SOURCES
+  src/games/xplane/adapter.cpp src/games/xplane/mod_entry.cpp src/games/xplane/four_views.cpp
+  src/games/xplane/four_views_shaders.cpp src/games/xplane/four_views_frame.cpp src/games/xplane/focus_projection.cpp
+  src/games/xplane/spirv_patch.cpp src/games/xplane/spirv_module.cpp src/games/xplane/spirv_patch_eyes.cpp
+  src/games/xplane/spirv_patch_focus.cpp src/games/xplane/spirv_patch_rays.cpp src/games/xplane/spirv_patch_view_rects.cpp
+  src/games/xplane/spirv_patch_diag.cpp)
+
+# Assetto Corsa EVO: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_ACE_AS_MOD), mods/ace/sim-qvfr-ace.dll.
+# Its focus views reach the core through the mod ABI's focus images (quad/focus_images.h, mod_api.h SqvfrFocusImages).
+set(SIM_QVFR_ACE_SOURCES
+  src/games/ace/replay_probe.cpp
+  src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp
+  src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp
+  src/games/ace/replay_mirror.cpp
+  src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp
+  src/games/ace/focus_images.cpp
+  src/games/ace/mod_entry.cpp src/probe/focus_ngx.cpp)
+
+# Le Mans Ultimate: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_LMU_AS_MOD), mods/lmu/sim-qvfr-lmu.dll.
+# The multi-view shader service (engine/multi_view_shaders.h) stays the core's; NVIDIA's and AMD's DLLs stay in layer\ (core_dir).
+set(SIM_QVFR_LMU_SOURCES
+  src/games/lmu/adapter.cpp src/games/lmu/mod_entry.cpp src/games/lmu/qvfr_frame.cpp src/games/lmu/pass_costs.cpp
+  src/games/lmu/native_menus.cpp src/games/lmu/mvr_pass.cpp src/games/lmu/mvr_pass_trace.cpp src/games/lmu/mvr_pass_census.cpp
+  src/games/lmu/mvr_pass_samples.cpp src/games/lmu/focus_post.cpp src/games/lmu/dlss_inputs.cpp src/games/lmu/fixation.cpp
+  src/games/lmu/car_motion.cpp src/games/lmu/car_light.cpp)
+
+# rFactor 2 (experimental): built into the core (stable), or as its own game mod (nightly, SIM_QVFR_RF2_AS_MOD), mods/rf2/sim-qvfr-rf2.dll.
+# Its renderer is header-only (games/rf2/*.h); the context hooks, shader twins, NVIDIA's multi-view and the GPU load it
+# uses stay the core's (through the host table in the mod).
+set(SIM_QVFR_RF2_SOURCES src/games/rf2/adapter.cpp src/games/rf2/mod_entry.cpp)
+
+# Assetto Corsa Competizione: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_ACC_AS_MOD),
+# mods/acc/sim-qvfr-acc.dll. Its focus views at the D3D11 and OpenXR level (acc/api_focus.h), with its DLSS views; the
+# context hooks and NVIDIA's multi-view shaders stay the core's (through the host table in the mod).
+set(SIM_QVFR_ACC_SOURCES
+  src/games/acc/adapter.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp
+  src/games/acc/mod_entry.cpp src/games/acc/settings_trace.cpp
+  src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/fixation.cpp
+  src/games/acc/mesh_passes.cpp src/games/acc/gates.cpp)  # (the four views: the player's choice)
+
 # Every source the layer shares with its tests except the layer itself (sim_qvfr_layer below), compiled once.
 # A test links this and takes only the objects it references.
 add_library(sim_qvfr_core STATIC
   src/games/games.cpp src/games/multi_view.cpp src/games/qvfr_off.cpp src/games/game_notice.cpp src/log.cpp src/layer_chain.cpp
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
-  src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/focus_ngx.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
+  src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/games/ace/replay_probe.cpp src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp src/games/acc/adapter.cpp src/games/xplane/adapter.cpp src/games/xplane/four_views.cpp src/games/xplane/four_views_shaders.cpp src/games/xplane/four_views_frame.cpp src/games/xplane/focus_projection.cpp src/games/xplane/spirv_patch.cpp src/games/xplane/spirv_module.cpp src/games/xplane/spirv_patch_eyes.cpp src/games/xplane/spirv_patch_focus.cpp src/games/xplane/spirv_patch_rays.cpp src/games/xplane/spirv_patch_view_rects.cpp src/games/xplane/spirv_patch_diag.cpp src/games/lmu/adapter.cpp src/games/rf2/adapter.cpp src/games/lmu/qvfr_frame.cpp src/games/lmu/pass_costs.cpp src/games/lmu/native_menus.cpp src/games/lmu/mvr_probe.cpp src/games/lmu/mvr_pass.cpp src/games/lmu/mvr_pass_trace.cpp src/games/lmu/mvr_pass_census.cpp src/games/lmu/mvr_pass_samples.cpp src/games/lmu/focus_post.cpp src/games/lmu/dlss_inputs.cpp src/games/lmu/fixation.cpp src/games/lmu/car_motion.cpp src/games/lmu/car_light.cpp src/games/scssoftware/adapter.cpp src/games/scssoftware/pass_probe.cpp src/games/scssoftware/corner.cpp src/games/scssoftware/corner_math.cpp src/games/scssoftware/corner_mirrors.cpp src/games/scssoftware/corner_eye_order.cpp src/games/scssoftware/corner_focus.cpp src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp src/games/scssoftware/fixation.cpp src/games/scssoftware/dlss_probe.cpp src/games/scssoftware/dlss_probe_math.cpp src/games/scssoftware/corner_dlss.cpp src/games/scssoftware/dlss_chain.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/engine/code_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/games/acc/api_focus.cpp src/games/acc/settings_trace.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp src/engine/d3d11_section_timer.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
-  src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
-  src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
-target_include_directories(sim_qvfr_core PRIVATE src ${THIRD_PARTY}/openxr/include)
+  src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
+  src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
+target_include_directories(sim_qvfr_core PRIVATE src ${THIRD_PARTY}/openxr/include ${CMAKE_CURRENT_BINARY_DIR}/generated)  # launcher_version.h: the core's version (mod_api/mod_loader.cpp)
 target_compile_definitions(sim_qvfr_core PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_core PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_core PUBLIC minhook bcrypt d3d12 dxgi d3dcompiler windowscodecs ole32 shell32 pdh dinput8 dxguid)
+target_link_libraries(sim_qvfr_core PUBLIC minhook bcrypt wintrust crypt32 d3d12 dxgi d3dcompiler windowscodecs ole32 shell32 pdh dinput8 dxguid)
 target_precompile_headers(sim_qvfr_core PRIVATE ${SIM_QVFR_PCH})
+# ini_known_keys.cpp: the words a key can be (every lower-case string literal in src), for the layer's
+# "experiment: unknown key X ignored" line: a launch file that writes a key no code reads (acccpu3's gate_first) shows.
+file(GLOB_RECURSE SIM_QVFR_ALL_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/*.inl ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ini_known_words.cmake
+  DEPENDS ${SIM_QVFR_ALL_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ini_known_words.cmake
+  COMMENT "Collecting the ini key words (ini_known_words.inc)")
+set_source_files_properties(src/ini_known_keys.cpp PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc)
+target_sources(sim_qvfr_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc)
+if(SIM_QVFR_SCS_AS_MOD)
+  target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_SCS_AS_MOD)
+else()
+  target_sources(sim_qvfr_core PRIVATE ${SIM_QVFR_SCS_SOURCES})
+endif()
+if(SIM_QVFR_XPLANE_AS_MOD)
+  target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_XPLANE_AS_MOD)
+else()
+  target_sources(sim_qvfr_core PRIVATE ${SIM_QVFR_XPLANE_SOURCES})
+endif()
+if(SIM_QVFR_ACE_AS_MOD)
+  target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_ACE_AS_MOD)
+else()
+  target_sources(sim_qvfr_core PRIVATE ${SIM_QVFR_ACE_SOURCES})
+endif()
+if(SIM_QVFR_LMU_AS_MOD)
+  target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_LMU_AS_MOD)
+else()
+  target_sources(sim_qvfr_core PRIVATE ${SIM_QVFR_LMU_SOURCES})
+endif()
+if(SIM_QVFR_RF2_AS_MOD)
+  target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_RF2_AS_MOD)
+else()
+  target_sources(sim_qvfr_core PRIVATE ${SIM_QVFR_RF2_SOURCES})
+endif()
+if(SIM_QVFR_ACC_AS_MOD)
+  target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_ACC_AS_MOD)
+else()
+  target_sources(sim_qvfr_core PRIVATE ${SIM_QVFR_ACC_SOURCES})
+endif()
 if(SIM_QVFR_AFTERMATH)
   set_property(SOURCE src/probe/aftermath.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${AFTERMATH_SDK_DIR}/include")
   set_property(SOURCE src/probe/aftermath.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_AFTERMATH
@@ -199,7 +333,7 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/captures.cpp src/layer/visibility_mask.cpp
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp
-  src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp
+  src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -214,6 +348,7 @@ target_compile_options(sim_qvfr PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(sim_qvfr PRIVATE sim_qvfr_layer)
 set_target_properties(sim_qvfr PROPERTIES OUTPUT_NAME sim-qvfr)
 sim_qvfr_version_info(sim_qvfr sim-qvfr.dll VFT_DLL "Sim-QVFR OpenXR layer")
+sim_qvfr_public_pdb(sim_qvfr)
 # A linker map next to the DLL, to name the layer's frames in a game's crash call stack (no effect on the code).
 target_link_options(sim_qvfr PRIVATE /MAP)
 if(SIM_QVFR_NGX_DLL)
@@ -228,6 +363,204 @@ add_custom_command(TARGET sim_qvfr POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
           ${CMAKE_CURRENT_SOURCE_DIR}/manifest/VkLayer_SIM_qvfr_early.json
           $<TARGET_FILE_DIR:sim_qvfr>/vulkan/VkLayer_SIM_qvfr_early.json)
+
+if(SIM_QVFR_SCS_AS_MOD)
+  # The SCS games as a game mod: their sources, the core's services through the host table (mod_api/core_shim.cpp)
+  # and the stateless helpers they draw with. No core library: everything with process-wide state stays the core's.
+  # With their own DLSS in the game's anti-aliasing chain (corner_dlss.cpp): the engine's DLSS / FSR views, the D3D12
+  # bridge FSR runs on, as LMU's mod has them; NVIDIA's and AMD's DLLs stay beside the layer (found from the core's folder).
+  add_library(sim_qvfr_scs SHARED ${SIM_QVFR_SCS_SOURCES} src/games/scssoftware/mod_export.cpp
+    src/mod_api/core_shim.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/probe/d3d11_capture.cpp
+    src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
+    src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/engine/nvapi_gpus.cpp src/engine/code_shapes.cpp)
+  target_include_directories(sim_qvfr_scs PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
+  target_compile_definitions(sim_qvfr_scs PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
+  target_compile_options(sim_qvfr_scs PRIVATE /W4 /permissive- /utf-8)
+  if(SIM_QVFR_NGX)
+    target_include_directories(sim_qvfr_scs PRIVATE "${NGX_SDK_DIR}/include")
+    target_compile_definitions(sim_qvfr_scs PRIVATE SIM_QVFR_NGX)
+    target_link_libraries(sim_qvfr_scs PRIVATE debug "${NGX_SDK_DIR}/nvsdk_ngx_s_dbg.lib" optimized "${NGX_SDK_DIR}/nvsdk_ngx_s.lib")
+  endif()
+  target_link_libraries(sim_qvfr_scs PRIVATE d3d12 d3d11 dxgi d3dcompiler windowscodecs ole32 dxguid bcrypt)
+  set_target_properties(sim_qvfr_scs PROPERTIES OUTPUT_NAME sim-qvfr-scs
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/scs)
+  sim_qvfr_version_info(sim_qvfr_scs sim-qvfr-scs.dll VFT_DLL "Sim-QVFR game mod: ATS and ETS2")
+  sim_qvfr_public_pdb(sim_qvfr_scs)
+  add_custom_command(TARGET sim_qvfr_scs POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/scssoftware/mod.json
+            $<TARGET_FILE_DIR:sim_qvfr_scs>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/scssoftware/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_scs>/layout.json)
+  add_dependencies(sim_qvfr sim_qvfr_scs)
+  # The same sources linked straight into the test program, for the tests of the SCS code itself.
+  add_library(sim_qvfr_scs_inproc STATIC ${SIM_QVFR_SCS_SOURCES})
+  target_include_directories(sim_qvfr_scs_inproc PRIVATE src ${THIRD_PARTY}/openxr/include)
+  target_compile_definitions(sim_qvfr_scs_inproc PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(sim_qvfr_scs_inproc PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(sim_qvfr_scs_inproc PUBLIC sim_qvfr_core d3d11)
+endif()
+
+if(SIM_QVFR_XPLANE_AS_MOD)
+  # X-Plane as a game mod: its sources, the core's services through the host table (mod_api/core_shim.cpp: logs, code
+  # patches, the one MinHook).
+  add_library(sim_qvfr_xplane SHARED ${SIM_QVFR_XPLANE_SOURCES} src/games/xplane/mod_export.cpp src/mod_api/core_shim.cpp)
+  target_include_directories(sim_qvfr_xplane PRIVATE src ${THIRD_PARTY}/openxr/include)
+  target_compile_definitions(sim_qvfr_xplane PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
+  target_compile_options(sim_qvfr_xplane PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(sim_qvfr_xplane PRIVATE d3d11 dxgi ole32 dxguid bcrypt)
+  set_target_properties(sim_qvfr_xplane PROPERTIES OUTPUT_NAME sim-qvfr-xplane
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/xplane)
+  sim_qvfr_version_info(sim_qvfr_xplane sim-qvfr-xplane.dll VFT_DLL "Sim-QVFR game mod: X-Plane 12")
+  sim_qvfr_public_pdb(sim_qvfr_xplane)
+  add_custom_command(TARGET sim_qvfr_xplane POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/xplane/mod.json
+            $<TARGET_FILE_DIR:sim_qvfr_xplane>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/xplane/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_xplane>/layout.json)
+  add_dependencies(sim_qvfr sim_qvfr_xplane)
+endif()
+
+if(SIM_QVFR_ACE_AS_MOD)
+  # ACE as a game mod: its sources, the core's services through the host table (mod_api/core_shim.cpp: logs, code
+  # patches, the one MinHook, the pass census) and the stateless helpers it patches and captures with.
+  add_library(sim_qvfr_ace SHARED ${SIM_QVFR_ACE_SOURCES} src/games/ace/mod_export.cpp src/mod_api/core_shim.cpp
+    src/engine/code_shapes.cpp src/probe/d3d11_capture.cpp src/probe/d3d12_vtable_index.c)
+  target_include_directories(sim_qvfr_ace PRIVATE src ${THIRD_PARTY}/openxr/include)
+  target_compile_definitions(sim_qvfr_ace PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
+  target_compile_options(sim_qvfr_ace PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8>)
+  if(SIM_QVFR_NGX)
+    target_include_directories(sim_qvfr_ace PRIVATE "${NGX_SDK_DIR}/include")
+    target_compile_definitions(sim_qvfr_ace PRIVATE SIM_QVFR_NGX)
+  endif()
+  target_link_libraries(sim_qvfr_ace PRIVATE d3d12 d3d11 dxgi d3dcompiler windowscodecs ole32 dxguid bcrypt)
+  set_target_properties(sim_qvfr_ace PROPERTIES OUTPUT_NAME sim-qvfr-ace
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/ace)
+  sim_qvfr_version_info(sim_qvfr_ace sim-qvfr-ace.dll VFT_DLL "Sim-QVFR game mod: Assetto Corsa EVO")
+  sim_qvfr_public_pdb(sim_qvfr_ace)
+  add_custom_command(TARGET sim_qvfr_ace POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ace/mod.json
+            $<TARGET_FILE_DIR:sim_qvfr_ace>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ace/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_ace>/layout.json)
+  add_dependencies(sim_qvfr sim_qvfr_ace)
+  # The same sources linked straight into the test program, for the tests of ACE's code itself.
+  add_library(sim_qvfr_ace_inproc STATIC ${SIM_QVFR_ACE_SOURCES})
+  target_include_directories(sim_qvfr_ace_inproc PRIVATE src ${THIRD_PARTY}/openxr/include)
+  target_compile_definitions(sim_qvfr_ace_inproc PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(sim_qvfr_ace_inproc PRIVATE /W4 /permissive- /utf-8)
+  if(SIM_QVFR_NGX)
+    target_include_directories(sim_qvfr_ace_inproc PRIVATE "${NGX_SDK_DIR}/include")
+    target_compile_definitions(sim_qvfr_ace_inproc PRIVATE SIM_QVFR_NGX)
+  endif()
+  target_link_libraries(sim_qvfr_ace_inproc PUBLIC sim_qvfr_core d3d12)
+endif()
+
+if(SIM_QVFR_LMU_AS_MOD)
+  # LMU as a game mod: its sources and the engine pieces only it uses (its DLSS / DLSS-NR / FSR views, the D3D12 bridge
+  # FSR runs on, the DXBC twins it makes), the core's services through the host table (mod_api/core_shim.cpp: logs, code
+  # patches, the one MinHook, the D3D11 context hooks, the multi-view shader service, frame parts, the capture hotkey).
+  add_library(sim_qvfr_lmu SHARED ${SIM_QVFR_LMU_SOURCES} src/games/lmu/mod_export.cpp src/mod_api/core_shim.cpp
+    src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
+    src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/engine/dxbc_patch.cpp src/engine/object_vtable.cpp
+    src/engine/d3d11_vtables.cpp src/engine/nvapi_gpus.cpp src/engine/code_shapes.cpp src/probe/d3d11_capture.cpp
+    src/quad/d3d11_view_resample.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/games/multi_view.cpp
+    src/engine/d3d11_copy_guard.cpp)
+  target_include_directories(sim_qvfr_lmu PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
+  target_compile_definitions(sim_qvfr_lmu PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
+  target_compile_options(sim_qvfr_lmu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8>)
+  if(SIM_QVFR_NGX)
+    target_include_directories(sim_qvfr_lmu PRIVATE "${NGX_SDK_DIR}/include")
+    target_compile_definitions(sim_qvfr_lmu PRIVATE SIM_QVFR_NGX)
+    target_link_libraries(sim_qvfr_lmu PRIVATE debug "${NGX_SDK_DIR}/nvsdk_ngx_s_dbg.lib" optimized "${NGX_SDK_DIR}/nvsdk_ngx_s.lib")
+  endif()
+  target_link_libraries(sim_qvfr_lmu PRIVATE d3d12 d3d11 dxgi d3dcompiler windowscodecs ole32 dxguid bcrypt)
+  set_target_properties(sim_qvfr_lmu PROPERTIES OUTPUT_NAME sim-qvfr-lmu
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/lmu)
+  sim_qvfr_version_info(sim_qvfr_lmu sim-qvfr-lmu.dll VFT_DLL "Sim-QVFR game mod: Le Mans Ultimate")
+  sim_qvfr_public_pdb(sim_qvfr_lmu)
+  add_custom_command(TARGET sim_qvfr_lmu POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/lmu/mod.json
+            $<TARGET_FILE_DIR:sim_qvfr_lmu>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/lmu/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_lmu>/layout.json)
+  add_dependencies(sim_qvfr sim_qvfr_lmu)
+  # The same sources linked straight into the test program, for the tests of LMU's code itself.
+  add_library(sim_qvfr_lmu_inproc STATIC ${SIM_QVFR_LMU_SOURCES})
+  target_include_directories(sim_qvfr_lmu_inproc PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
+  target_compile_definitions(sim_qvfr_lmu_inproc PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(sim_qvfr_lmu_inproc PRIVATE /W4 /permissive- /utf-8)
+  if(SIM_QVFR_NGX)
+    target_include_directories(sim_qvfr_lmu_inproc PRIVATE "${NGX_SDK_DIR}/include")
+    target_compile_definitions(sim_qvfr_lmu_inproc PRIVATE SIM_QVFR_NGX)
+  endif()
+  target_link_libraries(sim_qvfr_lmu_inproc PUBLIC sim_qvfr_core d3d11)
+endif()
+
+if(SIM_QVFR_ACC_AS_MOD)
+  # ACC as a game mod: its sources and the engine pieces it uses (its DLSS views, the DXBC twins it makes, the view
+  # resamples), the core's services through the host table (mod_api/core_shim.cpp: logs, the D3D11 context hooks with
+  # their appended observers, NVIDIA's multi-view and its shaders, the capture hotkey).
+  add_library(sim_qvfr_acc SHARED ${SIM_QVFR_ACC_SOURCES} src/games/acc/mod_export.cpp src/mod_api/core_shim.cpp
+    src/engine/ngx_dlss.cpp src/engine/dxbc_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp
+    src/engine/d3d11_section_timer.cpp src/engine/nvapi_gpus.cpp src/probe/d3d11_capture.cpp
+    src/quad/d3d11_view_resample.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/games/multi_view.cpp
+    src/engine/gpu_marks.cpp src/engine/d3d11_copy_guard.cpp)
+  target_include_directories(sim_qvfr_acc PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
+  target_compile_definitions(sim_qvfr_acc PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
+  target_compile_options(sim_qvfr_acc PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8>)
+  if(SIM_QVFR_PROFILE_SYMBOLS)
+    sim_qvfr_public_pdb(sim_qvfr_acc)
+  endif()
+  if(SIM_QVFR_NGX)
+    target_include_directories(sim_qvfr_acc PRIVATE "${NGX_SDK_DIR}/include")
+    target_compile_definitions(sim_qvfr_acc PRIVATE SIM_QVFR_NGX)
+    target_link_libraries(sim_qvfr_acc PRIVATE debug "${NGX_SDK_DIR}/nvsdk_ngx_s_dbg.lib" optimized "${NGX_SDK_DIR}/nvsdk_ngx_s.lib")
+  endif()
+  target_link_libraries(sim_qvfr_acc PRIVATE d3d12 d3d11 dxgi d3dcompiler windowscodecs ole32 dxguid bcrypt)
+  set_target_properties(sim_qvfr_acc PROPERTIES OUTPUT_NAME sim-qvfr-acc
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/acc)
+  sim_qvfr_version_info(sim_qvfr_acc sim-qvfr-acc.dll VFT_DLL "Sim-QVFR game mod: Assetto Corsa Competizione")
+  sim_qvfr_public_pdb(sim_qvfr_acc)
+  add_custom_command(TARGET sim_qvfr_acc POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/acc/mod.json
+            $<TARGET_FILE_DIR:sim_qvfr_acc>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/acc/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_acc>/layout.json)
+  add_custom_command(TARGET sim_qvfr_acc POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/acc/settings.json
+            $<TARGET_FILE_DIR:sim_qvfr_acc>/settings.json)
+  add_dependencies(sim_qvfr sim_qvfr_acc)
+  # The same sources linked straight into the test program, for the tests of ACC's code itself.
+  add_library(sim_qvfr_acc_inproc STATIC ${SIM_QVFR_ACC_SOURCES})
+  target_include_directories(sim_qvfr_acc_inproc PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
+  target_compile_definitions(sim_qvfr_acc_inproc PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(sim_qvfr_acc_inproc PRIVATE /W4 /permissive- /utf-8)
+  if(SIM_QVFR_NGX)
+    target_include_directories(sim_qvfr_acc_inproc PRIVATE "${NGX_SDK_DIR}/include")
+    target_compile_definitions(sim_qvfr_acc_inproc PRIVATE SIM_QVFR_NGX)
+  endif()
+  target_link_libraries(sim_qvfr_acc_inproc PUBLIC sim_qvfr_core d3d11)
+endif()
+
+if(SIM_QVFR_RF2_AS_MOD)
+  # rFactor 2 as a game mod: its sources, the core's services through the host table (mod_api/core_shim.cpp: logs, the
+  # D3D11 context hooks with their later observers, the multi-view shader service, NVIDIA's multi-view, the GPU load).
+  add_library(sim_qvfr_rf2 SHARED ${SIM_QVFR_RF2_SOURCES} src/games/rf2/mod_export.cpp src/mod_api/core_shim.cpp)
+  target_include_directories(sim_qvfr_rf2 PRIVATE src ${THIRD_PARTY}/openxr/include)
+  target_compile_definitions(sim_qvfr_rf2 PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
+  target_compile_options(sim_qvfr_rf2 PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(sim_qvfr_rf2 PRIVATE d3d11 dxgi d3dcompiler ole32 dxguid bcrypt)
+  set_target_properties(sim_qvfr_rf2 PROPERTIES OUTPUT_NAME sim-qvfr-rf2
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/rf2)
+  sim_qvfr_version_info(sim_qvfr_rf2 sim-qvfr-rf2.dll VFT_DLL "Sim-QVFR game mod: rFactor 2 (experimental)")
+  sim_qvfr_public_pdb(sim_qvfr_rf2)
+  add_custom_command(TARGET sim_qvfr_rf2 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/rf2/mod.json
+            $<TARGET_FILE_DIR:sim_qvfr_rf2>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/rf2/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_rf2>/layout.json)
+  add_dependencies(sim_qvfr sim_qvfr_rf2)
+endif()
 
 # Offline check of the layer chain (tests/layer_chain_test.cpp): it negotiates the built sim-qvfr.dll.
 sim_qvfr_test(layer_chain_test tests/layer_chain_test.cpp)
@@ -423,12 +756,22 @@ target_compile_definitions(scs_dlss_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND
 target_compile_options(scs_dlss_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(scs_dlss_test PRIVATE sim_qvfr_core)
 
+# Offline check of the mirror heap's bookkeeping: our reserved blocks and CopyDescriptors' runs (tests/ace_mirror_test.cpp).
+sim_qvfr_test(ace_mirror_test tests/ace_mirror_test.cpp)
+target_include_directories(ace_mirror_test PRIVATE src)
+target_compile_options(ace_mirror_test PRIVATE /W4 /permissive- /utf-8)
 # Offline check of the API path's depth terms from a focus view's inverse projection (tests/ace_fixation_test.cpp).
 sim_qvfr_test(ace_fixation_test tests/ace_fixation_test.cpp)
 target_include_directories(ace_fixation_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(ace_fixation_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ace_fixation_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ace_fixation_test PRIVATE sim_qvfr_core)
+
+# Offline check of frame generation's copy rules for ACE: formats, staged depth, the jitter (tests/ace_framegen_copy_test.cpp).
+sim_qvfr_test(ace_framegen_copy_test tests/ace_framegen_copy_test.cpp)
+target_include_directories(ace_framegen_copy_test PRIVATE src)
+target_compile_definitions(ace_framegen_copy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_framegen_copy_test PRIVATE /W4 /permissive- /utf-8)
 
 # Offline check of LMU's multi-view rendering in the eye passes on a WARP device (tests/lmu_mvr_pass_test.cpp).
 sim_qvfr_test(lmu_mvr_pass_test tests/lmu_mvr_pass_test.cpp)
@@ -500,6 +843,25 @@ target_include_directories(panel_upload_test PRIVATE src ${THIRD_PARTY}/openxr/i
 target_compile_definitions(panel_upload_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(panel_upload_test PRIVATE sim_qvfr_core d3d11)
 
+# Offline check of the game-mod ABI (src/mod_api): a fake mod driven through its C table by PluginAdapter.
+# The SDK's example mod (sdk/examples/hello), built with the SDK's own CMake helper against this repository's headers,
+# so the SDK stays buildable; mod_api_test loads it. Its output is beside the build, never in the package.
+set(SQVFR_SDK_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/src/mod_api)
+include(${CMAKE_CURRENT_SOURCE_DIR}/sdk/cmake/SqvfrMod.cmake)
+sqvfr_add_mod(hello ID hello VERSION 0.1.0 SOURCES sdk/examples/hello/hello.cpp
+  MANIFEST ${CMAKE_CURRENT_SOURCE_DIR}/sdk/examples/hello/mod.json
+  SETTINGS ${CMAKE_CURRENT_SOURCE_DIR}/sdk/examples/hello/settings.json)
+sim_qvfr_test(mod_api_test tests/mod_api_test.cpp)
+target_compile_definitions(mod_api_test PRIVATE "SQVFR_HELLO_DLL=L\"$<TARGET_FILE:sqvfr_mod_hello>\"")
+add_dependencies(mod_api_test sqvfr_mod_hello)
+target_include_directories(mod_api_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(mod_api_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(mod_api_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(mod_api_test PRIVATE sim_qvfr_core d3d11)
+if(SIM_QVFR_SCS_AS_MOD)
+  target_compile_definitions(mod_api_test PRIVATE SIM_QVFR_SCS_AS_MOD)
+endif()
+
 # Offline check of the frame records carried to the composition (tests/frame_records_test.cpp).
 sim_qvfr_test(frame_records_test tests/frame_records_test.cpp)
 target_include_directories(frame_records_test PRIVATE src)
@@ -536,6 +898,9 @@ sim_qvfr_test(quad_flow_test tests/quad_flow_test.cpp)
 target_include_directories(quad_flow_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(quad_flow_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(quad_flow_test PRIVATE sim_qvfr_layer)
+if(SIM_QVFR_ACE_AS_MOD)
+  target_link_libraries(quad_flow_test PRIVATE sim_qvfr_ace_inproc)
+endif()
 
 # The output density (quad/output_density.h): the composed output at the focus views' density (tests/output_density_test.cpp).
 sim_qvfr_test(output_density_test tests/output_density_test.cpp)
@@ -701,6 +1066,14 @@ target_include_directories(settings_menu_test PRIVATE src ${THIRD_PARTY}/openxr/
 target_compile_definitions(settings_menu_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 # The documented ini, for timing a menu step on a file of its size (each ini write rewrites it).
 target_compile_definitions(settings_menu_test PRIVATE SIM_QVFR_DOCUMENTED_INI="${CMAKE_CURRENT_SOURCE_DIR}/manifest/sim-qvfr.ini")
+
+# Offline check of a mod's own settings in the headset menu: settings.json read by the core, its page, its ini round
+# trip with the launcher's card (tests/mod_settings_menu_test.cpp).
+sim_qvfr_test(mod_settings_menu_test tests/mod_settings_menu_test.cpp)
+target_include_directories(mod_settings_menu_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(mod_settings_menu_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+  SIM_QVFR_ACC_SETTINGS="${CMAKE_CURRENT_SOURCE_DIR}/src/games/acc/settings.json")
+target_compile_options(mod_settings_menu_test PRIVATE /utf-8)
 target_compile_options(settings_menu_test PRIVATE /utf-8)
 target_link_libraries(settings_menu_test PRIVATE sim_qvfr_core)
 
@@ -749,16 +1122,6 @@ target_include_directories(gpu_frame_timer_test PRIVATE src ${THIRD_PARTY}/openx
 target_compile_definitions(gpu_frame_timer_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(gpu_frame_timer_test PRIVATE sim_qvfr_core)
 
-# Offline check of the Cheeky runtime host against a fake runtime DLL (tests/cheeky_host_test.cpp); with
-# SIM_QVFR_CHEEKY_RUNTIME set to a real CheekyFoveatedDLSSRuntime.dll it also starts that one.
-add_library(cheeky_fake_runtime SHARED tests/cheeky_fake_runtime.cpp)
-sim_qvfr_test(cheeky_host_test tests/cheeky_host_test.cpp)
-target_include_directories(cheeky_host_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(cheeky_host_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(cheeky_host_test PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(cheeky_host_test PRIVATE sim_qvfr_core)
-add_dependencies(cheeky_host_test cheeky_fake_runtime)
-
 # Offline check of the layer's log levels, size limit and rotation (tests/log_level_test.cpp).
 sim_qvfr_test(log_level_test tests/log_level_test.cpp)
 target_include_directories(log_level_test PRIVATE src)
@@ -780,16 +1143,16 @@ configure_file(src/launcher/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/l
 # The launcher's code that launcher_test checks, compiled once for both. An OBJECT library, so the launcher links every
 # object as it did when they were its own sources (none has a static initializer, so their order doesn't matter).
 add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/settings.cpp
-  src/launcher/settings_per_game.cpp src/launcher/settings_runtime.cpp src/launcher/settings_readouts.cpp src/launcher/launch_watch.cpp
+  src/launcher/settings_per_game.cpp src/launcher/settings_upgrade.cpp src/launcher/settings_runtime.cpp src/launcher/settings_readouts.cpp src/launcher/launch_watch.cpp
   src/launcher/game_tabs.cpp src/launcher/lmu_game_settings.cpp src/launcher/game_settings_snapshot.cpp src/launcher/scs_game_config.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
-  src/launcher/explicit_layers.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/input/hotkeys.cpp
+  src/launcher/explicit_layers.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/launcher/openvr_dll.cpp src/input/hotkeys.cpp
   src/launcher/leftovers.cpp
-  src/launcher/log_retention.cpp src/launcher/signature_check.cpp
+  src/launcher/log_retention.cpp src/launcher/signature_check.cpp src/launcher/mod_catalog.cpp src/launcher/mod_update.cpp src/launcher/game_picker.cpp src/launcher/crash_blame.cpp src/launcher/safe_mode.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp
   src/profile/profiles.cpp src/launcher/update_check.cpp src/launcher/install.cpp src/quad/osd.cpp)
 target_include_directories(sim_qvfr_launcher_shared PRIVATE src)
 target_compile_definitions(sim_qvfr_launcher_shared PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_launcher_shared PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_launcher_shared PUBLIC bcrypt winhttp version wintrust crypt32 shell32 ole32)
+target_link_libraries(sim_qvfr_launcher_shared PUBLIC bcrypt winhttp version wintrust crypt32 wevtapi shell32 ole32)
 target_precompile_headers(sim_qvfr_launcher_shared PRIVATE ${SIM_QVFR_PCH})
 
 # Local analysis tools (src/probe/local_analysis.h): the developer's own, in a folder outside the repository, never
@@ -818,14 +1181,14 @@ endif()
 
 add_executable(sim_qvfr_launcher WIN32 src/launcher/main.cpp src/input/pad_input.cpp src/engine/nvapi_gpus.cpp src/engine/fsr_probe.cpp
   src/launcher/ui/launcher_window.cpp src/launcher/ui/canvas.cpp src/probe/hang_dump.cpp src/launcher/launcher.rc
-  src/launcher/ui/window_state.cpp src/launcher/ui/app_actions.cpp src/launcher/ui/update_install.cpp
+  src/launcher/ui/window_state.cpp src/launcher/ui/app_actions.cpp src/launcher/ui/update_install.cpp src/launcher/ui/settings_upgrade_ui.cpp
   src/launcher/ui/controls.cpp src/launcher/ui/help.cpp src/launcher/ui/sheet.cpp src/launcher/ui/form.cpp
   src/launcher/ui/pane_checks.cpp src/launcher/ui/pane_profiles.cpp src/launcher/ui/picture.cpp src/launcher/ui/headset.cpp src/launcher/ui/developer.cpp src/launcher/ui/card.cpp
   src/launcher/ui/pane_foveation.cpp src/launcher/ui/pane_menu.cpp
-  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
+  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_mods.cpp src/launcher/ui/game_picker_ui.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
   src/launcher/ui/pane_diagnostics.cpp src/launcher/ui/pane_report.cpp src/launcher/ui/pane_about.cpp
   src/launcher/ui/panels.cpp src/launcher/ui/overview.cpp src/launcher/ui/accessibility.cpp src/launcher/ui/chrome.cpp src/launcher/ui/shell.cpp src/launcher/ui/search.cpp src/launcher/ui/pointer.cpp
-  src/launcher/ui/input.cpp)
+  src/launcher/ui/input.cpp src/launcher/ui/tray.cpp)
 target_include_directories(sim_qvfr_launcher PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_definitions(sim_qvfr_launcher PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(SIM_QVFR_NGX)  # the layer has NGX in it: the About pane credits NVIDIA DLSS (the RTX SDKs licence's attribution)
@@ -837,11 +1200,12 @@ if(SIM_QVFR_FFX)  # the layer has AMD FSR in it: the FSR card asks AMD's runtime
     "${FFX_SDK_DIR}/Kits/FidelityFX/api/include" "${FFX_SDK_DIR}/Kits/FidelityFX/upscalers/include")
 endif()
 target_compile_options(sim_qvfr_launcher PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_launcher PRIVATE sim_qvfr_launcher_shared shell32 d2d1 dwrite dwmapi comdlg32 bcrypt dinput8 dxguid winhttp version ole32 d3d12 dxgi
+target_link_libraries(sim_qvfr_launcher PRIVATE sim_qvfr_launcher_shared shell32 d2d1 dwrite dwmapi comdlg32 bcrypt dinput8 dxguid winhttp version ole32 d3d12 dxgi windowscodecs
                       oleaut32 uiautomationcore)
 target_precompile_headers(sim_qvfr_launcher PRIVATE ${SIM_QVFR_PCH})
 set_target_properties(sim_qvfr_launcher PROPERTIES OUTPUT_NAME sim-qvfr-launcher)
 sim_qvfr_version_info(sim_qvfr_launcher sim-qvfr-launcher.exe VFT_APP "Sim-QVFR launcher")
+sim_qvfr_public_pdb(sim_qvfr_launcher)
 # A development build gets the default settings next to the launcher, once: an edited copy is kept.
 add_custom_command(TARGET sim_qvfr_launcher POST_BUILD
   COMMAND ${CMAKE_COMMAND} -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/manifest/sim-qvfr.ini
@@ -958,12 +1322,94 @@ target_include_directories(xplane_spirv_test PRIVATE src)
 target_compile_definitions(xplane_spirv_test PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(xplane_spirv_test PRIVATE /W4 /permissive- /utf-8)
 
+# Offline check of ACC's four-view mapping onto UE 4.26's stereo passes (tests/acc_views_test.cpp): the four views
+# method, the player's choice in ACC's tab.
+sim_qvfr_test(acc_views_test tests/acc_views_test.cpp)
+target_include_directories(acc_views_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_views_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_views_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of Sim-QVFR's DLSS on ACC's focus views in four views (tests/acc_focus_render_test.cpp,
+# games/acc/views_map.h focus_render_rects): every periphery x box x density up to 400% x focus mode gives valid rects.
+sim_qvfr_test(acc_focus_render_test tests/acc_focus_render_test.cpp)
+target_include_directories(acc_focus_render_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_focus_render_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_focus_render_test PRIVATE /W4 /permissive- /utf-8)
+
 # Offline check of ACC's focus View synthesis (tests/acc_focus_view_test.cpp); with a folder, the API probe's saved View
 # buffers through the identity remap (the game's data: local).
 # Offline check of ACC's room over the settings a player can pick (tests/acc_room_plan_test.cpp).
 sim_qvfr_test(acc_room_plan_test tests/acc_room_plan_test.cpp)
 target_include_directories(acc_room_plan_test PRIVATE src)
 target_compile_options(acc_room_plan_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of ACC's render-thread CPU pieces (tests/acc_rt_cpu_test.cpp): the A/B's phases, the counted skip,
+# the caches' age bound.
+sim_qvfr_test(acc_rt_cpu_test tests/acc_rt_cpu_test.cpp)
+target_include_directories(acc_rt_cpu_test PRIVATE src)
+target_compile_options(acc_rt_cpu_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of round 4's pure parts (tests/acc_rt_round4_test.cpp): the A/B's three phases, the two-eye slot's
+# "nothing to do", the MVR plan cache's invalidation, the pool's reuse rule, the flat set; and the upload timing
+# (CreateBuffer against UpdateSubresource, printed) on a D3D11 device.
+sim_qvfr_test(acc_rt_round4_test tests/acc_rt_round4_test.cpp)
+target_include_directories(acc_rt_round4_test PRIVATE src)
+target_compile_options(acc_rt_round4_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_rt_round4_test PRIVATE d3d11)
+# Offline check of round 5's pure parts (tests/acc_rt_round5_test.cpp): the A/B's three phases, the held cache, the
+# four-words compare against the word-by-word loop (timed), the load buckets and the round 5 self-check.
+sim_qvfr_test(acc_rt_round5_test tests/acc_rt_round5_test.cpp)
+target_include_directories(acc_rt_round5_test PRIVATE src)
+target_compile_options(acc_rt_round5_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of acccpu3's diagnostics' pure parts (tests/acc_rt_diag_test.cpp): the draw classes, the depth bands,
+# the light gate's band sums and verdict, the band tally, the bound-state repeats and the changed floats.
+sim_qvfr_test(acc_rt_diag_test tests/acc_rt_diag_test.cpp)
+target_include_directories(acc_rt_diag_test PRIVATE src)
+target_compile_options(acc_rt_diag_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of acccpu3 change A's pure part (tests/acc_rt_state_once_test.cpp, [experiment] acc_rt_state_once): the
+# cut's state left in a model context through rt::StateMirror, against the old way's bindings after every draw.
+sim_qvfr_test(acc_rt_state_once_test tests/acc_rt_state_once_test.cpp)
+target_include_directories(acc_rt_state_once_test PRIVATE src)
+target_compile_options(acc_rt_state_once_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of acccpu3's own room measurements (tests/acc_room_census_test.cpp, games/acc/room_census.h): the
+# census of "acc rt own room census:" and the native room probe of "acc native room probe:".
+sim_qvfr_test(acc_room_census_test tests/acc_room_census_test.cpp)
+target_include_directories(acc_room_census_test PRIVATE src)
+target_compile_options(acc_room_census_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of accprof2's acc_rt_room_inputs_once (tests/acc_edge_rect_test.cpp, games/acc/edge_rect.h): the
+# quick refusal before cut_edge_rect's eight tries never changes an answer.
+sim_qvfr_test(acc_edge_rect_test tests/acc_edge_rect_test.cpp)
+target_include_directories(acc_edge_rect_test PRIVATE src)
+target_compile_options(acc_edge_rect_test PRIVATE /W4 /permissive- /utf-8)
+# The unknown-key check (src/ini_known_keys.cpp): the words the sources hold are known, misspelt keys not.
+sim_qvfr_test(ini_known_keys_test tests/ini_known_keys_test.cpp)
+target_include_directories(ini_known_keys_test PRIVATE src)
+target_compile_options(ini_known_keys_test PRIVATE /W4 /permissive- /utf-8)
+# Offline dry run of round 4's logging (tests/acc_rt_round4_log_test.cpp): the A/B's three phases, every 900-frame
+# line, "acc mvr no twin:" and the self-check "acc rt test:", read back from the log.
+sim_qvfr_test(acc_rt_round4_log_test tests/acc_rt_round4_log_test.cpp)
+target_include_directories(acc_rt_round4_log_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_rt_round4_log_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_rt_round4_log_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_rt_round4_log_test PRIVATE sim_qvfr_core)
+# Offline dry run of round 5's logging (tests/acc_rt_round5_log_test.cpp): acc_rt_ab=3's three phases, every round 5
+# line (dispatch cut, per-eye redraw, load buckets, per 1000 draws, light gates, exact) and the self-check.
+sim_qvfr_test(acc_rt_round5_log_test tests/acc_rt_round5_log_test.cpp)
+target_include_directories(acc_rt_round5_log_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_rt_round5_log_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_rt_round5_log_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_rt_round5_log_test PRIVATE sim_qvfr_core)
+# Offline check of ACC's prefiltered full scan (tests/acc_scan_prefilter_test.cpp): the scan with and without
+# [experiment] acc_rt_scan_prefilter on random buffers from real value maps, bit for bit.
+sim_qvfr_test(acc_scan_prefilter_test tests/acc_scan_prefilter_test.cpp)
+target_include_directories(acc_scan_prefilter_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_scan_prefilter_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_scan_prefilter_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_scan_prefilter_test PRIVATE sim_qvfr_core)
+# Offline check of ACC's layout-keyed scan (tests/acc_layout_ops_test.cpp): a buffer scanned again from its last scan,
+# only near the floats that changed ([experiment] acc_rt_layout_ops), bit for bit the full scan's
+sim_qvfr_test(acc_layout_ops_test tests/acc_layout_ops_test.cpp)
+target_include_directories(acc_layout_ops_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_layout_ops_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_layout_ops_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_layout_ops_test PRIVATE sim_qvfr_core)
 sim_qvfr_test(acc_focus_view_test tests/acc_focus_view_test.cpp)
 target_include_directories(acc_focus_view_test PRIVATE src)
 target_compile_definitions(acc_focus_view_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -1050,8 +1496,20 @@ add_executable(sim_qvfr_tests ${CMAKE_CURRENT_BINARY_DIR}/generated/tests_main.c
 target_compile_options(sim_qvfr_tests PRIVATE /W4 /permissive- /utf-8)
 # The layer and launcher objects by name: an object library reaches only the target that links it directly.
 target_link_libraries(sim_qvfr_tests PRIVATE ${_tests} sim_qvfr_layer sim_qvfr_launcher_shared shell32)
-# What the tests load or start from beside the program: the layer, the launcher (the dump helper), the fake runtime.
-add_dependencies(sim_qvfr_tests sim_qvfr sim_qvfr_launcher cheeky_fake_runtime)
+if(SIM_QVFR_SCS_AS_MOD)
+  target_link_libraries(sim_qvfr_tests PRIVATE sim_qvfr_scs_inproc)
+endif()
+if(SIM_QVFR_ACE_AS_MOD)
+  target_link_libraries(sim_qvfr_tests PRIVATE sim_qvfr_ace_inproc)
+endif()
+if(SIM_QVFR_LMU_AS_MOD)
+  target_link_libraries(sim_qvfr_tests PRIVATE sim_qvfr_lmu_inproc)
+endif()
+if(SIM_QVFR_ACC_AS_MOD)
+  target_link_libraries(sim_qvfr_tests PRIVATE sim_qvfr_acc_inproc)
+endif()
+# What the tests load or start from beside the program: the layer, the launcher (the dump helper).
+add_dependencies(sim_qvfr_tests sim_qvfr sim_qvfr_launcher)
 # A deterministic link (no time stamp in the exe): a build that changed nothing the tests use relinks to the same
 # bytes, which Windows Defender has already checked.
 target_link_options(sim_qvfr_tests PRIVATE /Brepro)
@@ -1102,6 +1560,22 @@ endforeach()
 #   slot; the call takes only a mutex, but a descheduled game thread misses that budget.
 # Both passed every time alone. Run serially, they keep their tolerances and still prove the same things.
 set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
+# The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
+# lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
+# net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
+set(SIM_QVFR_GPU_TESTS
+  acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
+  color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
+  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test focus_outline_test framegen_interp_test framegen_test
+  framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
+  lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
+  object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
+  scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test)
+foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
+  if(TEST ${_test})
+    set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)
+  endif()
+endforeach()
 # ACC's settings variants run ten WARP frames' worth of processes one after another (about a minute alone).
 set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})

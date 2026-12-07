@@ -4,8 +4,12 @@
 // frame (framegen_wait, layerWaitFrame): each projection view's image into a swapchain of the layer's own, the
 // composed eyes extrapolated half a game frame on along the game's vectors (layer/framegen_warp.h, kWarpShader), the
 // other views copied, the other layers (helmet, overlay, menu quads) submitted again as they were.
+// Split threads (ACE's D3D12 composition, a game that waits on one thread and ends on another): the slot between is
+// made in framegen_real_ended on the ending thread instead, the game's next xrWaitFrame held in framegen_wait until it
+// went out (fg.splitCv). The same design as the plain-eyes split threads (feature/framegen-plain-eyes, 6ae77eed).
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -30,6 +34,7 @@
 #include "log.h"
 #include "xr.h"
 #include "layer/framegen.h"
+#include "layer/framegen_d3d12.h"
 #include "probe/gpu_load.h"
 #include "quad/qvfr_settings.h"
 #include "layer/framegen_warp.h"
@@ -81,10 +86,22 @@ struct KeptFrame {
         float orientation[4] = {0, 0, 0, 1};  // the eye's (its projection view's pose), for the colour check
         float position[3] = {};               // and its position (the head's move to the slot)
         bool headed = false;  // warped to the slot's predicted pose (FramegenWarpSettings::head): submitted with it
+        // The game's vectors with the head's own motion in them (FramegenView::headRemoved false): its part taken out
+        // before the push (framegen_warp.h WarpHead), the outer view's and the focus view's; the focus view's render size.
+        WarpHead head, focusHead;
+        // The same with the two frames' poses swapped (framegen_head_removal 6, and the head removal check's variant).
+        WarpHead headSwapped, focusHeadSwapped;
+        float focusVecW = 0, focusVecH = 0;
         // The game's UI mask (ComposedEyes::uiMask: 1 - coverage, laid out as the views' atlas) and this eye's outer and
         // focus view in it; null: none (the UI warped as the world behind it).
         Microsoft::WRL::ComPtr<ID3D11Texture2D> uiMask;
         float uiOuter[4] = {}, uiFocus[4] = {};
+        // The reactive masks (FramegenView::reactive: particles kept where frame N drew them), the outer view's and the
+        // focus view's (null: none; the focus box then reads the outer view's).
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> reactive, focusReactive;
+        // The glass inputs (FramegenView::glassOpaque / glassComposed: the scene before and after its translucent layers),
+        // the outer view's and the focus view's (null: none; the focus box then reads the outer view's).
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> glassOpaque, glassComposed, focusGlassOpaque, focusGlassComposed;
         bool inPlace = false;  // warped into the output chain's next image (no copy of the layer's own)
     };
     std::vector<Source> sources;
@@ -196,11 +213,162 @@ struct GpuTiming {
 
 FramegenWarpSettings warpSettings;  // framegen_configure (launch)
 
+// framegen_sweep=1's step with every trim off (FramegenWarpSettings::trimCounts and the rest; the sweep's A/B).
+std::atomic<bool> sweepTrimsOff{false};
+// Turned off live: [experiment] framegen=0 re-read while a session launched with it on runs (the headset menu's Mode
+// Off, the launcher's switch): FramegenBlock::MenuOff at the game's next xrWaitFrame, the same live disarm as the
+// sweep's off step; on again live when it reads 1.
+std::atomic<bool> menuOff{false};
+// A trim in effect now: the D3D12 backend's (ACE's), its ini switch on, not the sweep's untrimmed step.
+bool trim_on(bool iniSwitch) {
+    return iniSwitch && framegen_d3d12_active() && !sweepTrimsOff.load(std::memory_order_relaxed);
+}
+
+// The slot's GPU cost by part (framegen: cost lines): D3D11 timestamps between its parts, read back a few slots later
+// without waiting. A slot's marks each close the part before them (cost_mark).
+enum CostPart { kCostSetup, kCostPush, kCostWarp, kCostLuma, kCostCapture, kCostCounts, kCostRelease, kCostParts };
+constexpr const char* kCostPartNames[kCostParts] = {
+    "setup (the inputs' and the output's D3D11On12 acquire, state, counters zeroed)",
+    "push maps (outer and focus, per eye)",
+    "warp (the main pass over each eye's output)",
+    "luma (the colour check's half-size luma, once per real frame)",
+    "capture (framegen_capture's images)",
+    "counters' copy",
+    "release (D3D11On12's release before the flush; with framegen_trim_flush on, outside the timed span)"};
+struct CostTimer {
+    static constexpr int kRing = 4, kMarks = 32;
+    struct Set {
+        Microsoft::WRL::ComPtr<ID3D11Query> disjoint, stamp[kMarks];
+        int part[kMarks] = {};  // the part each mark closes (its first: the start)
+        int marks = 0;
+        bool issued = false;
+    } sets[kRing];
+    int next = 0, open = -1;
+    bool failed = false;
+    double sumMs[kCostParts] = {};
+    double totalMs = 0;
+    uint64_t slots = 0;
+    ID3D11DeviceContext* context = nullptr;  // the open set's
+    ID3D11Device* device = nullptr;
+} cost;
+
+void cost_read(ID3D11DeviceContext* context) {
+    for (CostTimer::Set& s : cost.sets) {
+        if (!s.issued)
+            continue;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};
+        if (context->GetData(s.disjoint.Get(), &d, sizeof(d), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+            continue;
+        UINT64 t[CostTimer::kMarks] = {};
+        bool all = true;
+        for (int i = 0; i < s.marks && all; ++i)
+            all = context->GetData(s.stamp[i].Get(), &t[i], sizeof(t[i]), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        if (!all)
+            continue;
+        s.issued = false;
+        if (d.Disjoint || !d.Frequency || s.marks < 2)
+            continue;
+        const double toMs = 1000.0 / static_cast<double>(d.Frequency);
+        for (int i = 1; i < s.marks; ++i)
+            if (t[i] >= t[i - 1])
+                cost.sumMs[s.part[i]] += static_cast<double>(t[i] - t[i - 1]) * toMs;
+        if (t[s.marks - 1] >= t[0])
+            cost.totalMs += static_cast<double>(t[s.marks - 1] - t[0]) * toMs;
+        ++cost.slots;
+    }
+}
+
+// The slot's first mark (its start), on `context`. Nothing timed when the ring's next set is still in flight.
+void cost_begin(ID3D11Device* device, ID3D11DeviceContext* context) {
+    cost.open = -1;
+    if (cost.failed)
+        return;
+    cost_read(context);
+    CostTimer::Set& s = cost.sets[cost.next];
+    if (s.issued)
+        return;
+    if (!s.disjoint) {
+        D3D11_QUERY_DESC q{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, t{D3D11_QUERY_TIMESTAMP, 0};
+        bool ok = SUCCEEDED(device->CreateQuery(&q, &s.disjoint));
+        for (int i = 0; i < CostTimer::kMarks && ok; ++i)
+            ok = SUCCEEDED(device->CreateQuery(&t, &s.stamp[i]));
+        if (!ok) {
+            cost.failed = true;
+            log_line("framegen: cost: the timestamp queries couldn't be made: no cost lines");
+            return;
+        }
+    }
+    cost.open = cost.next;
+    cost.next = (cost.next + 1) % CostTimer::kRing;
+    cost.context = context;
+    cost.device = device;
+    context->Begin(s.disjoint.Get());
+    s.marks = 0;
+    context->End(s.stamp[s.marks].Get());
+    s.part[s.marks++] = kCostSetup;
+}
+
+// The GPU work since the mark before counted as `part`.
+void cost_mark(CostPart part) {
+    if (cost.open < 0)
+        return;
+    CostTimer::Set& s = cost.sets[cost.open];
+    if (s.marks >= CostTimer::kMarks)
+        return;
+    cost.context->End(s.stamp[s.marks].Get());
+    s.part[s.marks++] = part;
+}
+
+void cost_end() {
+    if (cost.open < 0)
+        return;
+    CostTimer::Set& s = cost.sets[cost.open];
+    cost.context->End(s.disjoint.Get());
+    s.issued = true;
+    cost.open = -1;
+}
+
+// How the reactive mask holds frame N's pixel (FramegenWarpSettings::reactiveBits), for the log.
+std::string reactive_mode_text(int bits, float threshold) {
+    char t[160];
+    if (bits == kWarpReactiveThresholdMode)
+        std::snprintf(t, sizeof(t), "by the game's mask's value over %.2f (framegen_reactive_bits=threshold: "
+                      "framegen_reactive_threshold)", threshold);
+    else if (bits == 0)
+        std::snprintf(t, sizeof(t), "never (framegen_reactive_bits 0: the mask off, nothing held)");
+    else
+        std::snprintf(t, sizeof(t), "held fully where the mask's byte has one of the bits 0x%02x (framegen_reactive_bits; "
+                      "the threshold not used)", bits);
+    return t;
+}
+// The game's mod's default reactive bits (FramegenView::reactiveBits, 0 none said), as its last view handed over had it.
+std::atomic<int> modReactiveBits{0};
+// The reactive bits the warp runs (framegen_warp.h warp_reactive_bits_effective): the ini's, else the mod's, else off.
+int reactive_bits() {
+    return warp_reactive_bits_effective(warpSettings.reactiveBits, modReactiveBits.load(std::memory_order_relaxed));
+}
+const char* reactive_bits_source() {
+    return warpSettings.reactiveBits != kWarpReactiveBitsUnset ? "the ini's framegen_reactive_bits"
+           : modReactiveBits.load(std::memory_order_relaxed) ? "the game's mod's default (framegen_reactive_bits not set)"
+                                                              : "the core's default, off (framegen_reactive_bits not set, "
+                                                                "the game's mod says none)";
+}
+std::string reactive_mode_text() {
+    return reactive_mode_text(reactive_bits(), warpSettings.reactiveThreshold) + "; from " + reactive_bits_source();
+}
+
+// framegen_glass_mode, for the log.
+const char* glass_mode_text(int mode) {
+    return mode == 0   ? "warped as everything else (the mask counted, nothing held)"
+           : mode == 1 ? "held at frame N where over the threshold"
+                       : "two layers asked for: NOT made yet, run as 1 (held at frame N where over the threshold)";
+}
+
 
 struct WarpPass {
     bool tried = false, ready = false;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs, copyPs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs, copyPs, diagPs;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants, counts;
     // The push maps (push_ps), at their vectors' size: 0-1 the eyes' outer views, 2-3 their focus views.
     Microsoft::WRL::ComPtr<ID3D11Texture2D> push[4];
@@ -220,24 +388,74 @@ struct WarpPass {
     unsigned snapW = 0, snapH = 0;  // one eye's part
     DXGI_FORMAT snapFormat = DXGI_FORMAT_UNKNOWN;
     bool snapFailed = false;
-    // The full-size capture (framegen_capture=1, armed by the frame capture hotkey): the next kFullSlots slots'
-    // generated eyes and frame N's, the middle half of each eye each way at full size, both eyes side by side; drawn
-    // into fullRt, copied to staging, read back a slot after the last and written as PNGs off the render thread.
-    static constexpr int kFullSlots = 4;
-    bool fullArmed = false;
-    uint64_t fullFrom = 0;  // the first slot (Framegen::ringCount when it is drawn)
-    wchar_t fullStamp[16] = {};
-    unsigned fullW = 0, fullH = 0;  // one eye's crop
-    DXGI_FORMAT fullFormat = DXGI_FORMAT_UNKNOWN;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> fullRt;
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> fullRtv;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> fullStaging[kFullSlots][2];  // [slot][0 generated, 1 frame N]
+    std::vector<uint64_t> snapSeq;  // the ring's slot each snap slot holds (UINT64_MAX: none yet)
+    // Its full-resolution crops (kWarpCrop*): kWarpCropSlots x 2 slices (generated, frame N), both eyes side by side, the
+    // ring's slot each holds, and where in the eye (uv) each eye's crop was taken.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> crops;
+    std::vector<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>> cropRtvs;
+    DXGI_FORMAT cropFormat = DXGI_FORMAT_UNKNOWN;
+    bool cropFailed = false;
+    uint64_t cropSeq[kWarpCropSlots] = {};
+    float cropPart[kWarpCropSlots][2][4] = {};
+    // The crops' diagnostic images (framegen_capture): per crop slot kWarpDiagImages slices (the game's vectors,
+    // head_vector, the push, the path map), at half the crop's size each way, both eyes side by side, RGBA8; the ring's
+    // slot each holds.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> diags;
+    std::vector<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>> diagRtvs;
+    bool diagFailed = false, diagLegendLogged = false;
+    uint64_t diagSeq[kWarpCropSlots] = {};
+    // The head removal check (framegen: head removal check): per view (0-1 the eyes' outer views, 2-3 their focus views)
+    // one frame a stats window, its vectors and depth copied whole into staging textures in the slot, read back a few
+    // slots on without waiting, with what its head_vector was made from.
+    struct HeadProbe {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> vec, depth;
+        DXGI_FORMAT vecFormat = DXGI_FORMAT_UNKNOWN, depthFormat = DXGI_FORMAT_UNKNOWN;
+        unsigned w = 0, h = 0;
+        WarpHead head, swapped;
+        float tan[4] = {};
+        float vecW = 0, vecH = 0, jx = 0, jy = 0, t0 = 0, t1 = 0;
+        bool reversed = true;
+        float turnDeg = 0, moveMm = 0;
+        int mode = 1;  // framegen_head_removal when it was taken
+        bool pending = false, done = false;
+        int tries = 0;
+        uint64_t still = 0;  // frames this window passed over: the head (nearly) still between the two real frames
+    };
+    HeadProbe headProbe[4];
+    // The hotkey's last press: the ring's count then and the slot it showed (the next press looks only at slots after
+    // it: the dump itself stalls the game's thread, and that long frame was every later press's "worst" in framegen4).
+    uint64_t dumpRingCount = 0, dumpWorst = UINT64_MAX;
+    int64_t dumpAtNs = 0;
     int next = 0;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
     // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
     uint64_t warped = 0, unwarped = 0, sampled = 0, suppressed = 0, moved = 0, edges = 0, held = 0;
+    uint64_t focusEdges = 0, focusSampled = 0;  // of the counted pixels and their edges, those in the focus box
     uint64_t checked = 0;  // of the warped, with the real frame before's luma (the colour check on)
     uint64_t uiMasked = 0, uiHeld = 0;  // of the warped, with the game's UI mask; counted pixels kept for the UI
+    // Of the warped, with a reactive mask (and with the focus view's own); counted pixels held as reactive, in the box.
+    uint64_t reactiveEyes = 0, focusReactiveEyes = 0, reactiveHeld = 0, focusReactiveHeld = 0;
+    bool reactiveSeen = false;  // a mask came this session: its line every window from then on
+    // The mask's bytes over the counted pixels with a mask (the warp's counts 14-15 and its histogram): [0] outside the
+    // focus box, [1] in it; the counted pixels, and each nonzero byte's.
+    uint64_t maskCounted[2] = {};
+    // The glass mask over the counted pixels (the warp's kWarpGlass* counters, [outside the focus box, in it] pairs), and
+    // the eyes warped with its inputs (with the focus view's own).
+    uint64_t glass[8] = {};
+    uint64_t glassEyes = 0, focusGlassEyes = 0;
+    bool glassSeen = false;  // inputs came this session: its line every window from then on
+    uint64_t maskHist[2][256] = {};
+    // The reactive mask's read-back (its nonzero share and its bytes, per eye): the first, then one each stats window
+    // (done cleared at the window's end); a staging copy, read without waiting.
+    struct ReactiveProbe {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        unsigned w = 0, h = 0;
+        bool pending = false, done = false;
+        int tries = 0;
+        int reads = 0;  // read back so far this session
+    };
+    ReactiveProbe reactiveProbe[2];
     // The colour check's memory: per eye, two real frames' composed eye's luma at half size (frame N's, kept by
     // luma_ps after its first warp, and the one before it), each with its display time and the eye's orientation.
     struct Luma {
@@ -250,6 +468,10 @@ struct WarpPass {
     };
     Luma luma[2][2];
     uint64_t inPlace = 0;  // of the warped, drawn into the output chain itself
+    unsigned countEvery = 16;  // the counted pixels: one in this many (the last slot's: framegen_trim_counts 256)
+    // Of the views pushed, with the head's own motion taken out of their vectors; and those whose vectors carry it but
+    // the frame before's pose wasn't kept (pushed with it in).
+    uint64_t headTakenOut = 0, headLeftIn = 0;
     uint64_t focusWarped = 0;  // of the warped, with the focus view's own vectors in its box
     double fractionSum = 0, fractionMin = 1, fractionMax = 0;  // the push's fraction of the vectors (warp_fraction)
     uint64_t fractions = 0;
@@ -275,6 +497,13 @@ struct WarpConstants {
     float ui[4], uiOuter[4], uiFocus[4];
     float hrel0[4], hrel1[4], hrel2[4], head[4];
     float snap[4];
+    float hm0[4], hm1[4], hm2[4], hmTan[4], hmPrev[4], hmSize[4], hmMisc[4];  // push_ps: WarpHead (head_vector)
+    float react[4];  // the reactive mask: the outer view's on, the focus view's on, the threshold, its bits
+    float react2[4];  // framegen_debug_reactive on
+    float glass[4];   // the glass mask: the outer view's inputs on, the focus view's on, the threshold, the mode run
+    float hmVar[4];   // push_ps: head_vector's factor x, y (framegen_head_removal), z 1 subtracted
+    float diag[4];    // diag_ps: the image (0 the game's vectors, 1 head_vector, 2 the push), the view (0 outer, 1 focus)
+    float cnt[4];     // ps: the counted pixels' mask (0 the shader's default 3; trimCounts kWarpCountMaskTrimmed)
 };
 
 struct Framegen {
@@ -300,8 +529,16 @@ struct Framegen {
     // Automatic 2x: its decision, and what it's fed: when the game's xrWaitFrame last returned to it, its last xrEndFrame,
     // the runtime's refresh period.
     FramegenAutomatic automatic;
-    int64_t gameWaitReturnNs = 0, lastRealEndNs = 0, runtimePeriodNs = 0, autoLogNs = 0;
-    int64_t gameWaitHoldNs = 0;  // how long the game's last xrWaitFrame held it (its CPU need: the interval less this)
+    int64_t lastRealEndNs = 0, runtimePeriodNs = 0, autoLogNs = 0;
+    int64_t dumpPressNs = 0;     // the frame capture hotkey's last dump (fg_qpc_ns), for the stall lines
+    // Set on the game's waiting thread (framegen_game_waited), read on its ending thread (split threads: another one):
+    // how long its last xrWaitFrame held it (one thread's CPU need: the interval less this); when that wait returned;
+    // the waiting thread's own work before it (from the wait before's return to its call; framegen_cpu_need).
+    std::atomic<int64_t> gameWaitHoldNs{0}, gameWaitReturnNs{0}, waitWorkNs{0};
+    // Automatic 2x's lines: the GPU's busy share last read (%, -1 none), the last frame's CPU parts (ms; split threads:
+    // the waiting thread's and the ending thread's work), the CPU need it was fed.
+    double autoGpuBusy = -1, autoWaitWorkMs = 0, autoRenderWorkMs = 0, autoCpuMs = 0;
+    bool autoSplitLogged = false;
     double realAfterWakeMs = 0;  // frame N's xrEndFrame back after its slot's wake-up (SlotRecord::realAfterWakeMs)
     // Late-frame covers since the stats line: how many, their fractions, and whether the next real frame then came in
     // the slot right after (on time again) or later.
@@ -319,7 +556,7 @@ struct Framegen {
         int64_t gameIntervalNs = 0;  // the game's frame start N-1 -> N
         float fraction = 0, displayFraction = 0;  // used, and the display times' (for comparison)
         float turnDeg = 0, moveMm = 0;            // the head's motion to the slot (the larger eye's)
-        int eyes = 0, focusOwn = 0, uiMask = 0, colourCheck = 0, headed = 0;  // eyes warped and with each
+        int eyes = 0, focusOwn = 0, uiMask = 0, colourCheck = 0, headed = 0, reactive = 0;  // eyes warped and with each
         double slotGpuMs = 0;       // the last slot's copy and warp GPU (as read back)
         // How much it changed frame N's image (counted pixels, every 16th: both eyes), read back a few slots on; -1 not
         // read (the readback ring was full).
@@ -359,7 +596,90 @@ struct Framegen {
     int64_t copyNs = 0;                      // the CPU's part of the copies (acquire, copy, release)
     uint64_t copySlots = 0;
     bool loggedFirst = false;
+    bool threadsLogged = false;  // which threads wait and end the game's frames, said once
+    // Each eye's view as the last real frame submitted it (its display time, pose, outer view's tangents, focus view's
+    // tangents and turn): the frame before's, for taking the head's own motion out of the next frame's vectors (WarpHead).
+    struct EyeRecord {
+        XrTime time = 0;
+        float orientation[4] = {0, 0, 0, 1}, position[3] = {};
+        float outerTan[4] = {};
+        bool focus = false;
+        float focusTan[4] = {}, focusRotation[9] = {};
+    };
+    EyeRecord eyeRecord[2];
+    bool headLogged = false;
+    // Split threads (framegen.h FramegenThreads::Split): the game's xrWaitFrame held on splitCv (with fg.mutex) until
+    // the ending thread made the slot owed; whether framegen_wait last chose that path; the game's threads (waiting,
+    // beginning; endThread above); the session (the ending thread's runtime calls); the first slots and let-gos logged
+    // in detail; the last generated slot's display time (the ring's nextPeriods from the game's own wait after it).
+    std::condition_variable_any splitCv;
+    bool split = false;
+    std::atomic<DWORD> waitThread{0}, beginThread{0};
+    XrSession session = XR_NULL_HANDLE;
+    bool splitLogged = false, splitCoverLogged = false, splitBeginLogged = false;
+    int splitSlotsLogged = 0, splitLetGoLogged = 0;
+    XrTime splitGeneratedTime = 0;
+    // Stalled real frames (the game's xrEndFrame to xrEndFrame over kStallPeriods refreshes): the first kStallsLogged a
+    // stats window in detail (a window: log_stats, or kStallWindowNs when it doesn't run), then counted (the stats line).
+    // The last slot between made on the ending thread, for them.
+    int stallsLogged = 0, stallsWindowLogged = 0;
+    int64_t stallWindowNs = 0;
+    uint64_t stalls = 0, stallsSession = 0;
+    double stallMaxMs = 0;
+    struct LastSlot {
+        bool known = false;
+        FramegenPacer::Kind kind = FramegenPacer::Kind::Real;
+        int64_t lateNs = 0, beginNs = 0, endNs = 0;
+        double periodsAhead = 0;
+    } lastSlot;
+    // framegen_sweep=1 (a test): frame generation off and on and the glass hold stepped through warp_sweep_step's
+    // settings, from the first stats window with eyes warped (framegen_sweep_poll on the frame thread; under the mutex
+    // but the atomics).
+    struct Sweep {
+        bool on = false;
+        int kind = 0;                       // framegen_sweep's (kWarpSweepTrims, kWarpSweepGlass, kWarpSweepAutomatic)
+        int64_t stepNs = 60'000'000'000;   // framegen_sweep_seconds
+        std::atomic<bool> armed = false;    // a stats window with eyes warped (log_stats)
+        std::atomic<bool> off = false;      // this step's frame generation off (framegen_wait: FramegenBlock::SweepOff)
+        int64_t startNs = 0, stepStartNs = 0;
+        int steps = kWarpSweepSteps;        // its kind's (warp_sweep_steps)
+        int step = 0;                       // 0 not started; 1-steps; steps + 1 done
+        bool captured = false;              // this step's automatic capture taken
+        int iniHeadRemoval = 1;             // the ini's three keys as last read (an edit while sweeping: logged once)
+        bool iniSoftBlend = true, iniLogged = false;
+        int iniGlassMode = 1;
+        bool iniAutomatic = false;          // Automatic 2x's three keys as last read (kWarpSweepAutomatic holds them)
+        int iniAutoBelow = 95, iniAutoHeadroom = 25;
+        unsigned labelSeq = 0;              // the headset notice's label (framegen_sweep_label), bumped each step
+        std::wstring labelTitle, labelLine;
+    } sweep;
 } fg;
+
+// A real frame more than this many refreshes after the one before (the game's xrEndFrames): a stall, its own line.
+constexpr int64_t kStallPeriods = 4;
+// Per stats window (trim2: 20 a session were all used in loading, so the hitches on track went unnamed).
+constexpr int kStallsLogged = 5;
+constexpr int64_t kStallWindowNs = 15'000'000'000;
+// The ini worker's last re-read applied (fg_qpc_ns; framegen_note_ini_applied), for the stall lines.
+std::atomic<int64_t> iniAppliedNs{0};
+struct StallSample {
+    bool on = false;
+    double intervalMs = 0, periods = 0;  // the game's xrEndFrame N-1 -> N
+    double byStartsMs = -1, byDisplayMs = -1;  // its xrBeginFrames N-1 -> N; the display times (-1 not known)
+    double waitMs = 0, cpuMs = 0;  // the game's last xrWaitFrame's hold, and the interval less it (its CPU outside it)
+    double frameGpuMs = 0, slotGpuMs = 0;  // the last real frame's GPU and the last slot's copy and warp, as read back
+    Framegen::LastSlot before;  // the slot between before it (made on the ending thread)
+    bool vram = false;
+    double vramUsed = 0, vramBudget = 0, vramSystem = 0, vramAgoMs = 0;
+    // Our own work in that interval: the frame capture hotkey's dump (its ring and images, on the game's thread), the
+    // ini worker's re-read applied (its live settings, some under fg.mutex).
+    bool dump = false, ini = false;
+};
+
+// The game's xrWaitFrame held at most this long for its slot between (split threads): past it the game's xrEndFrame
+// isn't coming in step (a load, a stall, or an engine that ends after its next wait), so the game waits on its own.
+constexpr int64_t kSplitHoldLimitMs = 150;
+constexpr int kSplitSlotsLogged = 5, kSplitLetGoLogged = 10;
 
 
 size_t layer_size(XrStructureType type) {
@@ -405,15 +725,59 @@ bool framegen_automatic_idle() {
     return warpSettings.automatic && fg.automatic.mode() == FramegenAutomatic::Mode::Full;
 }
 
+// The head's own motion between the real frame before and this one for eye `v` (its view `view`, composed as `eyes`):
+// from the frame before's record (kept when it was submitted, `displayTime` then), which this frame's replaces. False:
+// no record of the frame before (the first frame, or one that failed between).
+bool head_motion(const XrCompositionLayerProjectionView& view, uint32_t v, const ComposedEyes& eyes, XrTime displayTime,
+                 Framegen::EyeRecord& before) {
+    Framegen::EyeRecord& r = fg.eyeRecord[v];
+    const bool known = r.time > 0 && r.time == fg.realTime;  // the vectors' span: the last real frame the runtime took
+    before = r;
+    r = Framegen::EyeRecord{};
+    r.time = displayTime;
+    r.orientation[0] = view.pose.orientation.x, r.orientation[1] = view.pose.orientation.y;
+    r.orientation[2] = view.pose.orientation.z, r.orientation[3] = view.pose.orientation.w;
+    r.position[0] = view.pose.position.x, r.position[1] = view.pose.position.y, r.position[2] = view.pose.position.z;
+    std::memcpy(r.outerTan, eyes.outerTan[v], sizeof(r.outerTan));
+    r.focus = eyes.focus;
+    std::memcpy(r.focusTan, eyes.focusTan[v], sizeof(r.focusTan));
+    std::memcpy(r.focusRotation, eyes.rotation[v], sizeof(r.focusRotation));
+    return known;
+}
+
+// The head's motion for one view of eye record `now` against `before` (the focus view's: `focus`).
+WarpHead head_of(const Framegen::EyeRecord& now, const Framegen::EyeRecord& before, bool focus) {
+    float mc[9], mp[9];
+    warp_view_frame(now.orientation, focus ? now.focusRotation : nullptr, mc);
+    warp_view_frame(before.orientation, focus ? before.focusRotation : nullptr, mp);
+    return warp_head(mc, now.position, mp, before.position, focus ? before.focusTan : before.outerTan);
+}
+
 // A composed eye of this frame with this frame's vectors: its extrapolation's inputs (Source::warp). Else copied.
-void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptFrame::Source& s) {
+void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptFrame::Source& s, XrTime displayTime) {
     if (warpSettings.mode != FramegenMode::Extrapolate || v > 1)
         return;
     ComposedEyes eyes;
     games::FramegenView fv;  // the game's mod's (adapter.h framegen_view)
-    if (!game || !v4d3d11_composed_eyes(view.subImage.swapchain, eyes) || !game->framegen_view(static_cast<int>(v), fv) ||
-        !fv.fresh || !fv.width || !fv.height)
+    // A D3D12 game's, wrapped (framegen_d3d12.h): its vectors, depth and reactive mask.
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion12, depth12, reactive12, glassOpaque12, glassComposed12;
+    if (!game ||
+        !(v4d3d11_composed_eyes(view.subImage.swapchain, eyes) || framegen_d3d12_composed_eyes(view.subImage.swapchain, eyes)) ||
+        !game->framegen_view(static_cast<int>(v), fv) || !fv.fresh || !fv.width || !fv.height ||
+        (fv.motion12 &&
+         !framegen_d3d12_inputs(static_cast<int>(v), fv, motion12, depth12, &reactive12, &glassOpaque12, &glassComposed12))) {
+        if (game && v < 2) {  // the eye's pose kept whatever the vectors (the next frame's frame before)
+            ComposedEyes composed;
+            Framegen::EyeRecord unused;
+            if (v4d3d11_composed_eyes(view.subImage.swapchain, composed) ||
+                framegen_d3d12_composed_eyes(view.subImage.swapchain, composed))
+                head_motion(view, v, composed, displayTime, unused);
+        }
         return;
+    }
+    Framegen::EyeRecord before;
+    const bool beforeKnown = head_motion(view, v, eyes, displayTime, before);
+    const Framegen::EyeRecord& now = fg.eyeRecord[v];
     const auto& outer = eyes.outerTan;
     WarpGeometry& g = s.geometry;
     fov_tangents_of(view.fov, g.outTan);
@@ -440,9 +804,33 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
         return;
     s.motion = fv.motion;
     s.depth = fv.depth;
+    s.reactive = fv.reactive;
+    if (fv.reactive) {  // the mod's default bits with its mask (said once it changes)
+        if (const int was = modReactiveBits.exchange(fv.reactiveBits, std::memory_order_relaxed); was != fv.reactiveBits)
+            logf("framegen: the game's mod's reactive mask default: %d (0x%02x; 0 none said, -1 the threshold); frame N's "
+                 "own pixel %s",
+                 fv.reactiveBits, fv.reactiveBits > 0 ? fv.reactiveBits : 0, reactive_mode_text().c_str());
+    }
+    if (fv.glassOpaque && fv.glassComposed) {
+        s.glassOpaque = fv.glassOpaque;
+        s.glassComposed = fv.glassComposed;
+    }
     s.depthTerms[0] = static_cast<float>(fv.depthTerms[0]);
     s.depthTerms[1] = static_cast<float>(fv.depthTerms[1]);
     s.depthReversed = fv.depthTerms[1] > 0;  // depth = t0 + t1 / distance: falls with distance (1 near) where t1 > 0
+    if (!fv.headRemoved) {  // the game's vectors carry the head's own motion: taken out before the push
+        if (beforeKnown) {
+            s.head = head_of(now, before, false);
+            s.headSwapped = head_of(before, now, false);
+        }
+        ++(beforeKnown ? fg.warp.headTakenOut : fg.warp.headLeftIn);
+        if (!fg.headLogged) {
+            fg.headLogged = true;
+            log_line("framegen: the game's vectors carry the head's own motion (its mod says so): the warp takes a "
+                     "head-only reprojection out of them (the turn everywhere, the move by each texel's depth), from the "
+                     "two real frames' eye poses and tangents");
+        }
+    }
     s.jitter[0] = fv.jitter[0];
     s.jitter[1] = fv.jitter[1];
     s.orientation[0] = view.pose.orientation.x, s.orientation[1] = view.pose.orientation.y;
@@ -457,8 +845,12 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     // The focus view's own vectors (DLSS's focus slot, or vectors only's), this frame's, with its box in the output.
     games::FramegenView ff;
     const float(&ft)[4] = eyes.focusTan[v];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> focusMotion12, focusDepth12, focusReactive12, focusGlassOpaque12,
+        focusGlassComposed12;
     if (eyes.focus && game->framegen_view(2 + static_cast<int>(v), ff) && ff.fresh && ff.width && ff.height &&
-        ft[1] > ft[0] && ft[2] > ft[3]) {
+        ft[1] > ft[0] && ft[2] > ft[3] &&
+        (!ff.motion12 || framegen_d3d12_inputs(2 + static_cast<int>(v), ff, focusMotion12, focusDepth12, &focusReactive12,
+                                               &focusGlassOpaque12, &focusGlassComposed12))) {
         const float fw = static_cast<float>(ff.viewWidth ? ff.viewWidth : ff.width);
         const float fh = static_cast<float>(ff.viewHeight ? ff.viewHeight : ff.height);
         // Its pixels' tangents (in its own frame; its turn against the eye is small) over the output's pixels'.
@@ -469,8 +861,19 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
         s.focusFeather = eyes.feather;
         s.focusMotion = ff.motion;
         s.focusDepth = ff.depth;
+        s.focusReactive = ff.reactive;  // (none: the outer view's mask read in the box)
+        if (ff.glassOpaque && ff.glassComposed) {  // (none: the outer view's glass inputs read in the box)
+            s.focusGlassOpaque = ff.glassOpaque;
+            s.focusGlassComposed = ff.glassComposed;
+        }
         s.focusTexW = ff.width;
         s.focusTexH = ff.height;
+        s.focusVecW = fw;
+        s.focusVecH = fh;
+        if (!ff.headRemoved && beforeKnown && before.focus) {
+            s.focusHead = head_of(now, before, true);
+            s.focusHeadSwapped = head_of(before, now, true);
+        }
         s.jitter[2] = ff.jitter[0];
         s.jitter[3] = ff.jitter[1];
     }
@@ -502,9 +905,11 @@ bool deep_copy(const XrFrameEndInfo* info, KeptFrame& k) {
                 s.view = v;
                 s.original = views[v].subImage;
                 ID3D11Texture2D* image = nullptr;
-                if (v4d3d11_submitted_image(views[v].subImage.swapchain, &image, &s.format) && image) {
+                if ((v4d3d11_submitted_image(views[v].subImage.swapchain, &image, &s.format) ||
+                     framegen_d3d12_submitted_image(views[v].subImage.swapchain, &image, &s.format)) &&
+                    image) {
                     s.image = image;
-                    warp_source(views[v], v, s);
+                    warp_source(views[v], v, s, info->displayTime);
                     k.sources.push_back(std::move(s));
                 }
             }
@@ -522,7 +927,11 @@ bool deep_copy(const XrFrameEndInfo* info, KeptFrame& k) {
     return true;
 }
 
+// The device the warp draws on: the session's D3D11 device, or on a D3D12 session the D3D11On12 one
+// (framegen_d3d12.h; sessionGraphics.d3d11 stays null there).
 ID3D11Device* session_device() {
+    if (ID3D11Device* on12 = framegen_d3d12_device())
+        return on12;
     std::lock_guard guard(quad.mutex);
     return sessionGraphics.d3d11;
 }
@@ -645,7 +1054,7 @@ bool warp_ready(ID3D11Device* device) {
     if (w.tried)
         return w.ready;
     w.tried = true;
-    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs, copyPs, errors;
+    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs, copyPs, diagPs, errors;
     const auto compile = [&](const char* entry, const char* profile, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
         errors.Reset();
         if (SUCCEEDED(D3DCompile(kWarpShader, sizeof(kWarpShader) - 1, "framegen-warp", nullptr, nullptr, entry, profile, 0,
@@ -656,24 +1065,25 @@ bool warp_ready(ID3D11Device* device) {
         return false;
     };
     if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("push_ps", "ps_5_0", pushPs) ||
-        !compile("luma_ps", "ps_5_0", lumaPs) || !compile("copy_ps", "ps_5_0", copyPs))
+        !compile("luma_ps", "ps_5_0", lumaPs) || !compile("copy_ps", "ps_5_0", copyPs) ||
+        !compile("diag_ps", "ps_5_0", diagPs))
         return false;
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = sizeof(WarpConstants);
     cb.Usage = D3D11_USAGE_DEFAULT;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     D3D11_BUFFER_DESC counts{};
-    counts.ByteWidth = 48;
+    counts.ByteWidth = kWarpCountsTotal * 4;  // 16 counters (the shader's byte offsets 0-60), the mask's histogram
     counts.Usage = D3D11_USAGE_DEFAULT;
     counts.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
     counts.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     D3D11_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.Format = DXGI_FORMAT_R32_TYPELESS;
     uav.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    uav.Buffer.NumElements = 12;
+    uav.Buffer.NumElements = kWarpCountsTotal;
     uav.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
     D3D11_BUFFER_DESC staging{};
-    staging.ByteWidth = 48;
+    staging.ByteWidth = kWarpCountsTotal * 4;
     staging.Usage = D3D11_USAGE_STAGING;
     staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     D3D11_SAMPLER_DESC sd{};
@@ -685,6 +1095,7 @@ bool warp_ready(ID3D11Device* device) {
               SUCCEEDED(device->CreatePixelShader(pushPs->GetBufferPointer(), pushPs->GetBufferSize(), nullptr, &w.pushPs)) &&
               SUCCEEDED(device->CreatePixelShader(lumaPs->GetBufferPointer(), lumaPs->GetBufferSize(), nullptr, &w.lumaPs)) &&
               SUCCEEDED(device->CreatePixelShader(copyPs->GetBufferPointer(), copyPs->GetBufferSize(), nullptr, &w.copyPs)) &&
+              SUCCEEDED(device->CreatePixelShader(diagPs->GetBufferPointer(), diagPs->GetBufferSize(), nullptr, &w.diagPs)) &&
               SUCCEEDED(device->CreateBuffer(&cb, nullptr, &w.constants)) &&
               SUCCEEDED(device->CreateBuffer(&counts, nullptr, &w.counts)) &&
               SUCCEEDED(device->CreateUnorderedAccessView(w.counts.Get(), &uav, &w.countsUav)) &&
@@ -700,11 +1111,19 @@ bool warp_ready(ID3D11Device* device) {
     logf("framegen: extrapolation ready (half a game frame on along the game's vectors, a push map at the vectors' size, "
          "%d fixed-point steps, still under %.2f px; push at most %d%% of the view's width; suppression %d: unsettled over "
          "%.2f px, or %.1f px apart and %.2fx farther; the colour check from a luma mismatch of %.2f, against the real frame "
-         "before at half size; debug %d)",
+         "before at half size; a reactive mask (the game's, e.g. its DLSS bias mask: particles, smoke, spray) keeps frame "
+         "N's own pixel %s; debug %d%s)",
          kWarpIterations, kWarpStill, warpSettings.motionLimitPercent, warpSettings.suppression, t.residualPx, t.motionPx, t.depthRatio,
-         kWarpColourMismatch, warpSettings.debug);
+         kWarpColourMismatch, reactive_mode_text().c_str(), warpSettings.debug,
+         warpSettings.debug == 1 ? ": tints: green moved, red suppressed, cyan held by the colour check, magenta an edge, "
+                                   "yellow held as reactive (and the game's UI mask)"
+         : warpSettings.debug == 2 ? ": the push as colour; yellow held as reactive (and the game's UI mask)"
+                                   : "");
     return true;
 }
+
+void reactive_probe_read(ID3D11DeviceContext* context);
+void head_probe_read(ID3D11DeviceContext* context);
 
 // The counts of earlier slots read back without waiting.
 void warp_counts_read(ID3D11DeviceContext* context) {
@@ -720,8 +1139,20 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         w.suppressed += u[1];
         w.moved += u[2];
         w.edges += u[3];
+        w.focusEdges += u[10];
+        w.focusSampled += u[11];
         w.held += u[4];
         w.uiHeld += u[5];
+        w.reactiveHeld += u[12];
+        w.focusReactiveHeld += u[13];
+        w.maskCounted[0] += u[14];
+        w.maskCounted[1] += u[15];
+        for (unsigned g = 0; g < 8; ++g)
+            w.glass[g] += u[kWarpGlassOffset + g];
+        if (u[14] || u[15])
+            for (int b = 0; b < 2; ++b)
+                for (int v = 1; v < 256; ++v)
+                    w.maskHist[b][v] += u[kWarpHistogramOffset + b * 256 + v];
         if (fg.ringCount - w.readSeq[i] < static_cast<uint64_t>(Framegen::kRing)) {  // still in the ring: its numbers
             Framegen::SlotRecord& r = fg.ring[w.readSeq[i] % Framegen::kRing];
             r.sampled = u[0];
@@ -733,6 +1164,8 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         context->Unmap(w.read[i].Get(), 0);
         w.pending[i] = false;
     }
+    reactive_probe_read(context);
+    head_probe_read(context);
 }
 
 // A kept view of `texture` (a shader resource or a render target, in `format`), made at its first use.
@@ -850,35 +1283,14 @@ bool snap_ready(ID3D11Device* device, unsigned outW, unsigned outH, DXGI_FORMAT 
     }
     w.snapRtvs.resize(d.ArraySize);
     w.snapW = sw, w.snapH = sh, w.snapFormat = format, w.snapSlots = slots;
+    w.snapSeq.assign(slots, UINT64_MAX);
     logf("framegen: the glitch capture: %u slots' generated eyes and frame N's at %ux%u each (a sixteenth of %ux%u), "
          "%.0f MB", slots, sw, sh, outW, outH, static_cast<double>(d.Width) * d.Height * d.ArraySize * 4 / (1024.0 * 1024.0));
     return true;
 }
 
-// copy_ps of `part` (u0, v0, du, dv) of an eye (w x h at (x, y) in `texture`) into `rtv` at (dstX, 0), dstW x dstH.
-void part_draw(ID3D11DeviceContext* context, WarpConstants c, ID3D11ShaderResourceView* srv, unsigned textureW,
-               unsigned textureH, float x, float y, float w, float h, const float (&part)[4], ID3D11RenderTargetView* rtv,
-               unsigned dstX, unsigned dstW, unsigned dstH) {
-    WarpPass& p = fg.warp;
-    c.src[0] = x, c.src[1] = y, c.src[2] = static_cast<float>(textureW), c.src[3] = static_cast<float>(textureH);
-    c.size[0] = w, c.size[1] = h;
-    c.dst[0] = static_cast<float>(dstX), c.dst[1] = 0;
-    c.dsz[0] = static_cast<float>(dstW), c.dsz[1] = static_cast<float>(dstH);
-    std::memcpy(c.snap, part, sizeof(c.snap));
-    context->UpdateSubresource(p.constants.Get(), 0, nullptr, &c, 0, 0);
-    const D3D11_VIEWPORT vp{c.dst[0], 0, c.dsz[0], c.dsz[1], 0, 1};
-    context->RSSetViewports(1, &vp);
-    context->OMSetRenderTargets(1, &rtv, nullptr);
-    context->PSSetShaderResources(0, 1, &srv);
-    context->PSSetShader(p.copyPs.Get(), nullptr, 0);
-    context->Draw(3, 0);
-    ID3D11ShaderResourceView* none = nullptr;
-    context->PSSetShaderResources(0, 1, &none);
-    context->OMSetRenderTargets(0, nullptr, nullptr);
-}
-
-// part_draw into slice `slice`'s eye `e` of the glitch capture's array.
-void snap_draw(ID3D11Device* device, ID3D11DeviceContext* context, const WarpConstants& c, ID3D11ShaderResourceView* srv,
+// copy_ps of `part` (u0, v0, du, dv) of an eye (w x h at (x, y) in `texture`) into slice `slice`'s eye `e`.
+void snap_draw(ID3D11Device* device, ID3D11DeviceContext* context, WarpConstants c, ID3D11ShaderResourceView* srv,
                unsigned textureW, unsigned textureH, float x, float y, float w, float h, const float (&part)[4],
                unsigned slice, int e) {
     WarpPass& p = fg.warp;
@@ -891,140 +1303,207 @@ void snap_draw(ID3D11Device* device, ID3D11DeviceContext* context, const WarpCon
         if (FAILED(device->CreateRenderTargetView(p.snaps.Get(), &rv, &p.snapRtvs[slice])))
             return;
     }
-    part_draw(context, c, srv, textureW, textureH, x, y, w, h, part, p.snapRtvs[slice].Get(),
-              static_cast<unsigned>(e) * p.snapW, p.snapW, p.snapH);
+    c.src[0] = x, c.src[1] = y, c.src[2] = static_cast<float>(textureW), c.src[3] = static_cast<float>(textureH);
+    c.size[0] = w, c.size[1] = h;
+    c.dst[0] = static_cast<float>(e * static_cast<int>(p.snapW)), c.dst[1] = 0;
+    c.dsz[0] = static_cast<float>(p.snapW), c.dsz[1] = static_cast<float>(p.snapH);
+    std::memcpy(c.snap, part, sizeof(c.snap));
+    context->UpdateSubresource(p.constants.Get(), 0, nullptr, &c, 0, 0);
+    const D3D11_VIEWPORT vp{c.dst[0], 0, c.dsz[0], c.dsz[1], 0, 1};
+    context->RSSetViewports(1, &vp);
+    context->OMSetRenderTargets(1, p.snapRtvs[slice].GetAddressOf(), nullptr);
+    context->PSSetShaderResources(0, 1, &srv);
+    context->PSSetShader(p.copyPs.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    context->PSSetShaderResources(0, 1, &none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
 }
 
-bool full_format_ok(DXGI_FORMAT f) {
-    return (f >= DXGI_FORMAT_R8G8B8A8_TYPELESS && f <= DXGI_FORMAT_R8G8B8A8_SINT) ||
-           (f >= DXGI_FORMAT_B8G8R8A8_UNORM && f <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
-}
-bool full_is_bgra(DXGI_FORMAT f) { return f >= DXGI_FORMAT_B8G8R8A8_UNORM && f <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB; }
-
-// The full-size capture's staging copies read back (on the render thread: they were copied a slot or more ago) and
-// written as PNGs on a thread of their own; the capture disarmed.
-void full_flush(ID3D11DeviceContext* context) {
+// The glitch capture's full-resolution crops (kWarpCrop*), in `format`: made once (or again for a new format).
+bool crop_ready(ID3D11Device* device, DXGI_FORMAT format) {
     WarpPass& w = fg.warp;
-    struct Job {
-        std::wstring name;
-        std::vector<uint8_t> pixels;
-        unsigned width = 0, height = 0;
-    };
-    std::vector<Job> jobs;
-    const bool bgra = full_is_bgra(w.fullFormat);
-    for (int n = 0; n < WarpPass::kFullSlots; ++n) {
-        for (int k = 0; k < 2; ++k) {
-            Microsoft::WRL::ComPtr<ID3D11Texture2D>& st = w.fullStaging[n][k];
-            if (!st)
-                continue;
-            D3D11_TEXTURE2D_DESC d;
-            st->GetDesc(&d);
-            D3D11_MAPPED_SUBRESOURCE m{};
-            if (SUCCEEDED(context->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) {
-                Job j;
-                wchar_t name[96];
-                std::swprintf(name, 96, L"framegen-%ls-full-%d-%ls.png", w.fullStamp, n + 1, k == 0 ? L"generated" : L"frameN");
-                j.name = name;
-                j.width = d.Width, j.height = d.Height;
-                const size_t row = static_cast<size_t>(d.Width) * 4;
-                j.pixels.resize(row * d.Height);
-                for (UINT y = 0; y < d.Height; ++y)
-                    std::memcpy(j.pixels.data() + y * row, static_cast<const uint8_t*>(m.pData) + y * m.RowPitch, row);
-                context->Unmap(st.Get(), 0);
-                jobs.push_back(std::move(j));
-            }
-            st.Reset();
-        }
+    if (w.crops && w.cropFormat == format)
+        return true;
+    if (w.cropFailed)
+        return false;
+    w.crops.Reset();
+    w.cropRtvs.clear();
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 2 * kWarpCropW, d.Height = kWarpCropH, d.MipLevels = 1, d.ArraySize = kWarpCropSlots * 2;
+    d.Format = format;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &w.crops))) {
+        w.cropFailed = true;
+        logf("framegen: the glitch capture's full-resolution crops (%ux%u x %u) couldn't be made: the small images only",
+             d.Width, d.Height, d.ArraySize);
+        return false;
     }
-    w.fullArmed = false;
-    w.fullRt.Reset();
-    w.fullRtv.Reset();
-    if (jobs.empty()) {
-        log_line("framegen: the full-size capture: nothing captured (no generated eyes in the slots after the hotkey)");
-        return;
-    }
-    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"captures";
-    std::thread([jobs = std::move(jobs), dir, bgra]() mutable {
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        for (Job& j : jobs) {
-            for (size_t i = 0; i < j.pixels.size(); i += 4) {
-                if (!bgra)
-                    std::swap(j.pixels[i], j.pixels[i + 2]);
-                j.pixels[i + 3] = 255;
-            }
-            const bool ok = simqvfr::write_png_bgra((dir / j.name).wstring(), j.pixels, j.width, j.height);
-            logf("framegen: the full-size capture: %ls %ls (%ux%u)", ok ? L"wrote" : L"couldn't write", j.name.c_str(),
-                 j.width, j.height);
-        }
-    }).detach();
+    w.cropRtvs.resize(d.ArraySize);
+    w.cropFormat = format;
+    for (uint64_t& q : w.cropSeq)
+        q = UINT64_MAX;
+    logf("framegen: the glitch capture's full-resolution crops: %ux%u of each eye around the focus box's centre, generated "
+         "and frame N, the last %u slots, %.0f MB",
+         kWarpCropW, kWarpCropH, kWarpCropSlots,
+         static_cast<double>(d.Width) * d.Height * d.ArraySize * 4 / (1024.0 * 1024.0));
+    return true;
 }
 
-// The full-size capture for eye `s` of this slot (when armed and the slot is one of the kFullSlots after the hotkey):
-// the middle half each way of its generated eye and of frame N's, at full size, into this slot's staging copies.
-void full_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, const WarpConstants& c,
-               ID3D11ShaderResourceView* frameN, ID3D11Texture2D* target, int64_t format, int32_t x, int32_t y) {
+// copy_ps of `part` of an eye (w x h at (x, y) in `texture`) at 1:1 into crop slice `slice`'s eye `e`.
+void crop_draw(ID3D11Device* device, ID3D11DeviceContext* context, WarpConstants c, ID3D11ShaderResourceView* srv,
+               unsigned textureW, unsigned textureH, float x, float y, float w, float h, const float (&part)[4],
+               unsigned slice, int e) {
+    WarpPass& p = fg.warp;
+    if (!p.cropRtvs[slice]) {
+        D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = p.cropFormat;
+        rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+        rv.Texture2DArray.FirstArraySlice = slice;
+        rv.Texture2DArray.ArraySize = 1;
+        if (FAILED(device->CreateRenderTargetView(p.crops.Get(), &rv, &p.cropRtvs[slice])))
+            return;
+    }
+    c.src[0] = x, c.src[1] = y, c.src[2] = static_cast<float>(textureW), c.src[3] = static_cast<float>(textureH);
+    c.size[0] = w, c.size[1] = h;
+    // 1:1 with the eye's pixels (a smaller eye's crop fills its own part of the slice)
+    const float cw = std::min(static_cast<float>(kWarpCropW), part[2] * w), ch = std::min(static_cast<float>(kWarpCropH), part[3] * h);
+    c.dst[0] = static_cast<float>(e * static_cast<int>(kWarpCropW)), c.dst[1] = 0;
+    c.dsz[0] = cw, c.dsz[1] = ch;
+    std::memcpy(c.snap, part, sizeof(c.snap));
+    context->UpdateSubresource(p.constants.Get(), 0, nullptr, &c, 0, 0);
+    const D3D11_VIEWPORT vp{c.dst[0], 0, cw, ch, 0, 1};
+    context->RSSetViewports(1, &vp);
+    context->OMSetRenderTargets(1, p.cropRtvs[slice].GetAddressOf(), nullptr);
+    context->PSSetShaderResources(0, 1, &srv);
+    context->PSSetShader(p.copyPs.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    context->PSSetShaderResources(0, 1, &none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+// The full-resolution crops' centre in eye `s` (uv): the focus box's centre (its tangents in the eye: its turn against the
+// eye is small), else the eye's centre.
+void crop_centre(const KeptFrame::Source& s, float& cx, float& cy) {
+    const WarpGeometry& g = s.geometry;
+    cx = 0.5f, cy = 0.5f;
+    if (s.focusMotion && s.focusTan[1] > s.focusTan[0] && g.outTan[1] > g.outTan[0] && g.outTan[2] > g.outTan[3]) {
+        cx = (0.5f * (s.focusTan[0] + s.focusTan[1]) - g.outTan[0]) / (g.outTan[1] - g.outTan[0]);
+        cy = (g.outTan[2] - 0.5f * (s.focusTan[2] + s.focusTan[3])) / (g.outTan[2] - g.outTan[3]);
+    }
+}
+
+// The crops' diagnostic images (kWarpDiagImages per crop slot, RGBA8, half the crop each way): made once.
+bool diag_ready(ID3D11Device* device) {
     WarpPass& w = fg.warp;
-    if (!w.fullArmed || fg.ringCount < w.fullFrom)
-        return;
-    const uint64_t n = fg.ringCount - w.fullFrom;
-    if (n >= static_cast<uint64_t>(WarpPass::kFullSlots))
+    if (w.diags)
+        return true;
+    if (w.diagFailed)
+        return false;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = kWarpCropW, d.Height = kWarpCropH / 2, d.MipLevels = 1, d.ArraySize = kWarpCropSlots * kWarpDiagImages;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &w.diags))) {
+        w.diagFailed = true;
+        logf("framegen: the glitch capture's diagnostic images (%ux%u x %u) couldn't be made: the crops without them",
+             d.Width, d.Height, d.ArraySize);
+        return false;
+    }
+    w.diagRtvs.resize(d.ArraySize);
+    for (uint64_t& q : w.diagSeq)
+        q = UINT64_MAX;
+    logf("framegen: the glitch capture's diagnostic images: per crop the game's vectors, head_vector, the push and the path "
+         "map, %ux%u per eye (half the crop each way, the same part of the eye), both eyes side by side, %.0f MB",
+         kWarpCropW / 2, kWarpCropH / 2, static_cast<double>(d.Width) * d.Height * d.ArraySize * 4 / (1024.0 * 1024.0));
+    return true;
+}
+
+// The crops' diagnostic images for eye `s` of this slot, over the same part of the eye as its frame N crop: `c` the
+// warp's constants (the outer view's head), `focusC` the focus view's (null: no focus view), `in` the warp's inputs.
+void diag_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, const WarpConstants& c,
+               const WarpConstants* focusC, ID3D11ShaderResourceView* const (&in)[13]) {
+    WarpPass& w = fg.warp;
+    if (!diag_ready(device))
         return;
     const WarpGeometry& g = s.geometry;
-    const DXGI_FORMAT f = static_cast<DXGI_FORMAT>(format);
-    if (!w.fullRt) {
-        if (!full_format_ok(f)) {
-            logf("framegen: the full-size capture: format %d not saved (8-bit RGBA or BGRA only)", static_cast<int>(f));
-            w.fullArmed = false;
-            return;
-        }
-        w.fullW = std::max(1u, static_cast<unsigned>(g.outW) / 2), w.fullH = std::max(1u, static_cast<unsigned>(g.outH) / 2);
-        w.fullFormat = f;
-        D3D11_TEXTURE2D_DESC d{};
-        d.Width = w.fullW, d.Height = w.fullH, d.MipLevels = d.ArraySize = 1;
-        d.Format = f;
-        d.SampleDesc.Count = 1;
-        d.Usage = D3D11_USAGE_DEFAULT;
-        d.BindFlags = D3D11_BIND_RENDER_TARGET;
-        if (FAILED(device->CreateTexture2D(&d, nullptr, &w.fullRt)) ||
-            FAILED(device->CreateRenderTargetView(w.fullRt.Get(), nullptr, &w.fullRtv))) {
-            log_line("framegen: the full-size capture: its render target couldn't be made");
-            w.fullRt.Reset();
-            w.fullArmed = false;
-            return;
-        }
-    }
-    if (f != w.fullFormat)
-        return;
-    const Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> generated = cached_srv(device, target, format);
-    if (!generated)
-        return;
-    D3D11_TEXTURE2D_DESC td, nd;
-    target->GetDesc(&td);
-    s.image->GetDesc(&nd);
-    const float middle[4] = {0.25f, 0.25f, 0.5f, 0.5f};
+    float cx, cy, part[4];
+    crop_centre(s, cx, cy);
+    warp_crop_part(cx, cy, g.outW, g.outH, part);
+    const unsigned cs = static_cast<unsigned>(fg.ringCount % kWarpCropSlots);
     const int e = static_cast<int>(s.view & 1);
-    for (int k = 0; k < 2; ++k) {
-        Microsoft::WRL::ComPtr<ID3D11Texture2D>& st = w.fullStaging[n][k];
-        if (!st) {
-            D3D11_TEXTURE2D_DESC d{};
-            d.Width = 2 * w.fullW, d.Height = w.fullH, d.MipLevels = d.ArraySize = 1;
-            d.Format = w.fullFormat;
-            d.SampleDesc.Count = 1;
-            d.Usage = D3D11_USAGE_STAGING;
-            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            if (FAILED(device->CreateTexture2D(&d, nullptr, &st)))
+    const float vx = static_cast<float>(e * static_cast<int>(kWarpCropW / 2));
+    const float vw = std::min(static_cast<float>(kWarpCropW), part[2] * g.outW) / 2;
+    const float vh = std::min(static_cast<float>(kWarpCropH), part[3] * g.outH) / 2;
+    ID3D11ShaderResourceView* srvs[15] = {};
+    for (int i = 0; i < 13; ++i)
+        srvs[i] = in[i];
+    srvs[13] = s.motion.Get();
+    srvs[14] = focusC ? s.focusMotion.Get() : nullptr;
+    context->PSSetShaderResources(0, 15, srvs);
+    const D3D11_VIEWPORT vp{vx, 0, vw, vh, 0, 1};
+    context->RSSetViewports(1, &vp);
+    const auto pass = [&](WarpConstants k, unsigned image, float view) {
+        // the viewport's pixels onto the crop's output pixels, two each way: q = (pos - dst) * size / dsz
+        k.dst[0] = vx - part[0] * g.outW / 2;
+        k.dst[1] = -part[1] * g.outH / 2;
+        k.dsz[0] = g.outW / 2, k.dsz[1] = g.outH / 2;
+        k.react2[0] = 0;  // no tint
+        k.misc[2] = image == 3 ? 3.0f : 0.0f;  // the path map: warp_ps's debug 3
+        k.diag[0] = static_cast<float>(image), k.diag[1] = view;
+        if (k.hmVar[2] <= 0)  // framegen_head_removal 0: head_vector shown as made (nothing subtracted)
+            k.hmVar[0] = k.hmVar[1] = 1;
+        context->UpdateSubresource(w.constants.Get(), 0, nullptr, &k, 0, 0);
+        context->PSSetShader(image == 3 ? w.ps.Get() : w.diagPs.Get(), nullptr, 0);
+        context->Draw(3, 0);
+    };
+    for (unsigned image = 0; image < kWarpDiagImages; ++image) {
+        const unsigned slice = cs * kWarpDiagImages + image;
+        if (!w.diagRtvs[slice]) {
+            D3D11_RENDER_TARGET_VIEW_DESC rv{};
+            rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+            rv.Texture2DArray.FirstArraySlice = slice;
+            rv.Texture2DArray.ArraySize = 1;
+            if (FAILED(device->CreateRenderTargetView(w.diags.Get(), &rv, &w.diagRtvs[slice])))
                 continue;
         }
-        if (k == 0)
-            part_draw(context, c, generated.Get(), td.Width, td.Height, static_cast<float>(x), static_cast<float>(y),
-                      static_cast<float>(s.dstW), static_cast<float>(s.dstH), middle, w.fullRtv.Get(), 0, w.fullW, w.fullH);
-        else
-            part_draw(context, c, frameN, nd.Width, nd.Height, static_cast<float>(s.original.imageRect.offset.x),
-                      static_cast<float>(s.original.imageRect.offset.y), g.outW, g.outH, middle, w.fullRtv.Get(), 0,
-                      w.fullW, w.fullH);
-        context->CopySubresourceRegion(st.Get(), 0, static_cast<UINT>(e) * w.fullW, 0, 0, w.fullRt.Get(), 0, nullptr);
+        context->OMSetRenderTargets(1, w.diagRtvs[slice].GetAddressOf(), nullptr);  // (no UAV: the path map counts nothing)
+        pass(c, image, 0);
+        if (focusC && image < 2)  // the focus view's own vectors and head_vector over its box
+            pass(*focusC, image, 1);
     }
+    ID3D11ShaderResourceView* none[15] = {};
+    context->PSSetShaderResources(0, 15, none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    w.diagSeq[cs] = fg.ringCount;
+}
+
+// A diagnostic image slice as a PNG in the logs folder's captures.
+bool diag_write(ID3D11Device* device, ID3D11DeviceContext* context, unsigned slice, const std::wstring& name) {
+    WarpPass& w = fg.warp;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = kWarpCropW, d.Height = kWarpCropH / 2, d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> one;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &one)))
+        return false;
+    context->CopySubresourceRegion(one.Get(), 0, 0, 0, 0, w.diags.Get(), slice, nullptr);
+    std::vector<uint8_t> bgra;
+    unsigned width = 0, height = 0;
+    if (!simqvfr::d3d11_read_bgra8(one.Get(), bgra, width, height))
+        return false;
+    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return simqvfr::write_png_bgra((dir / name).wstring(), bgra, width, height);
 }
 
 // The glitch capture for eye `s` of this slot: its generated eye (in `target` at (x, y)) and frame N's, into this slot's
@@ -1047,6 +1526,21 @@ void snap_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
               static_cast<float>(s.dstW), static_cast<float>(s.dstH), whole, base + 0, e);
     snap_draw(device, context, c, frameN, nd.Width, nd.Height, static_cast<float>(s.original.imageRect.offset.x),
               static_cast<float>(s.original.imageRect.offset.y), g.outW, g.outH, whole, base + 1, e);
+    fg.warp.snapSeq[base / 2] = fg.ringCount;
+    if (!crop_ready(device, static_cast<DXGI_FORMAT>(format)))
+        return;
+    float cx, cy;
+    crop_centre(s, cx, cy);
+    const unsigned cs = static_cast<unsigned>(fg.ringCount % kWarpCropSlots);
+    float part[4];
+    warp_crop_part(cx, cy, static_cast<float>(s.dstW), static_cast<float>(s.dstH), part);
+    crop_draw(device, context, c, generated.Get(), td.Width, td.Height, static_cast<float>(x), static_cast<float>(y),
+              static_cast<float>(s.dstW), static_cast<float>(s.dstH), part, cs * 2 + 0, e);
+    warp_crop_part(cx, cy, g.outW, g.outH, part);
+    crop_draw(device, context, c, frameN, nd.Width, nd.Height, static_cast<float>(s.original.imageRect.offset.x),
+              static_cast<float>(s.original.imageRect.offset.y), g.outW, g.outH, part, cs * 2 + 1, e);
+    fg.warp.cropSeq[cs] = fg.ringCount;
+    std::memcpy(fg.warp.cropPart[cs][e], part, sizeof(part));
 }
 
 // The glitch capture's slice as a PNG in the logs folder's captures.
@@ -1061,6 +1555,28 @@ bool snap_write(ID3D11Device* device, ID3D11DeviceContext* context, unsigned sli
     if (FAILED(device->CreateTexture2D(&d, nullptr, &one)))
         return false;
     context->CopySubresourceRegion(one.Get(), 0, 0, 0, 0, w.snaps.Get(), slice, nullptr);
+    std::vector<uint8_t> bgra;
+    unsigned width = 0, height = 0;
+    if (!simqvfr::d3d11_read_bgra8(one.Get(), bgra, width, height))
+        return false;
+    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return simqvfr::write_png_bgra((dir / name).wstring(), bgra, width, height);
+}
+
+// A full-resolution crop slice as a PNG in the logs folder's captures.
+bool crop_write(ID3D11Device* device, ID3D11DeviceContext* context, unsigned slice, const std::wstring& name) {
+    WarpPass& w = fg.warp;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 2 * kWarpCropW, d.Height = kWarpCropH, d.MipLevels = d.ArraySize = 1;
+    d.Format = w.cropFormat;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> one;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &one)))
+        return false;
+    context->CopySubresourceRegion(one.Get(), 0, 0, 0, 0, w.crops.Get(), slice, nullptr);
     std::vector<uint8_t> bgra;
     unsigned width = 0, height = 0;
     if (!simqvfr::d3d11_read_bgra8(one.Get(), bgra, width, height))
@@ -1090,6 +1606,286 @@ bool luma_texture(ID3D11Device* device, WarpPass::Luma& l, unsigned w, unsigned 
     }
     l.w = w, l.h = h;
     return true;
+}
+
+// The reactive mask's breadcrumb: eye `e`'s first mask copied whole into a staging texture in this slot (its texture
+// acquired for the slot), read back a few slots on without waiting (reactive_probe_read); once per eye a session.
+void reactive_probe(ID3D11Device* device, ID3D11DeviceContext* context, int e, ID3D11ShaderResourceView* srv) {
+    WarpPass::ReactiveProbe& p = fg.warp.reactiveProbe[e];
+    if (!warpSettings.diag || p.done || p.pending)  // framegen_diag
+        return;
+    p.done = true;  // (made again only by a new session)
+    Microsoft::WRL::ComPtr<ID3D11Resource> r;
+    srv->GetResource(&r);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> t;
+    D3D11_TEXTURE2D_DESC d{};
+    if (r && SUCCEEDED(r.As(&t)))
+        t->GetDesc(&d);
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+    srv->GetDesc(&sv);
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = d.Width, sd.Height = d.Height, sd.MipLevels = sd.ArraySize = 1;
+    sd.Format = d.Format;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (!t || d.SampleDesc.Count != 1 || FAILED(device->CreateTexture2D(&sd, nullptr, &p.staging))) {
+        logf("framegen: reactive mask, eye %d: not read back (%s): its nonzero share unknown", e,
+             !t ? "not a 2D texture" : d.SampleDesc.Count != 1 ? "multisampled" : "no staging texture");
+        return;
+    }
+    context->CopySubresourceRegion(p.staging.Get(), 0, 0, 0, 0, t.Get(), 0, nullptr);
+    p.format = sv.Format;
+    p.w = d.Width, p.h = d.Height;
+    p.pending = true;
+}
+
+// The probes' read-backs (DO_NOT_WAIT: tried each slot, given up after 300): the mask's share of nonzero texels, over
+// the threshold, its largest value and mean, logged once per eye.
+void reactive_probe_read(ID3D11DeviceContext* context) {
+    for (int e = 0; e < 2; ++e) {
+        WarpPass::ReactiveProbe& p = fg.warp.reactiveProbe[e];
+        if (!p.pending)
+            continue;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (context->Map(p.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) {
+            if (++p.tries > 300) {
+                p.pending = false;
+                p.staging.Reset();
+                logf("framegen: reactive mask, eye %d: its read-back never came (300 slots): its nonzero share unknown", e);
+            }
+            continue;
+        }
+        uint64_t nonzero = 0, over = 0, decoded = 0;
+        uint64_t byteCount[256] = {};  // its texels' bytes (an 8-bit unorm mask's value x 255: its flags)
+        double sum = 0;
+        float largest = 0;
+        unsigned bytes = 0;
+        float v = 0;
+        bool known = true;
+        const int bits = reactive_bits();
+        for (unsigned y = 0; y < p.h && known; ++y) {
+            const auto* row = static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch;
+            for (unsigned x = 0; x < p.w; ++x) {
+                if (!warp_mask_texel(p.format, row + static_cast<size_t>(x) * (bytes ? bytes : 1), v, bytes)) {
+                    known = false;
+                    break;
+                }
+                ++decoded;
+                nonzero += v != 0 ? 1 : 0;
+                const unsigned b = static_cast<unsigned>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+                ++byteCount[b];
+                over += bits == kWarpReactiveThresholdMode ? (warp_reactive_weight(v, warpSettings.reactiveThreshold) > 0 ? 1 : 0)
+                                                           : static_cast<uint64_t>(warp_reactive_bit_hold(b, bits));
+                sum += v;
+                largest = std::max(largest, v);
+            }
+        }
+        context->Unmap(p.staging.Get(), 0);
+        p.pending = false;
+        p.staging.Reset();
+        const double n = decoded ? static_cast<double>(decoded) : 1.0;
+        const char* which = p.reads++ ? "read back" : "first read back";
+        if (!known) {
+            logf("framegen: reactive mask, eye %d, %s: %ux%u, format %d not decoded here: its share unknown", e, which, p.w,
+                 p.h, static_cast<int>(p.format));
+            continue;
+        }
+        char held[96];
+        if (bits == kWarpReactiveThresholdMode)
+            std::snprintf(held, sizeof(held), "over the threshold %.2f", warpSettings.reactiveThreshold);
+        else if (bits == 0)
+            std::snprintf(held, sizeof(held), "held (framegen_reactive_bits 0: nothing held)");
+        else
+            std::snprintf(held, sizeof(held), "with one of the bits 0x%02x (held)", bits);
+        logf("framegen: reactive mask, eye %d, %s (%d slots on): %ux%u format %d: %.2f%% of its texels nonzero, %.2f%% %s; "
+             "its largest %.3f, mean %.4f; its bytes: %s%s",
+             e, which, p.tries, p.w, p.h, static_cast<int>(p.format), 100.0 * static_cast<double>(nonzero) / n,
+             100.0 * static_cast<double>(over) / n, held, largest, sum / n,
+             warp_mask_top_bytes(byteCount, decoded, 8).c_str(),
+             nonzero ? "" : " (all zero in this frame: nothing held until the game marks particles)");
+        p.tries = 0;
+    }
+}
+
+// The head's turn (deg) and move (mm) between the two real frames of a WarpHead.
+void head_amount(const WarpHead& h, float& turnDeg, float& moveMm) {
+    const float trace = h.turn[0] + h.turn[4] + h.turn[8];
+    turnDeg = static_cast<float>(std::acos(std::clamp((trace - 1.0) / 2.0, -1.0, 1.0)) * 57.29577951308232);
+    moveMm = 1000.0f * std::sqrt(h.move[0] * h.move[0] + h.move[1] * h.move[1] + h.move[2] * h.move[2]);
+}
+
+// The head removal check's frame for view `view` (0-1 an eye's outer view, 2-3 its focus view): when due (once a stats
+// window, a frame whose head moved over 0.2 deg or 2 mm between its two real frames, so head_vector has something to
+// show), its vectors and depth copied whole into staging textures (acquired for the slot), with what head_vector is made
+// from; read back a few slots on (head_probe_read).
+void head_probe(ID3D11Device* device, ID3D11DeviceContext* context, int view, ID3D11ShaderResourceView* vectors,
+                ID3D11ShaderResourceView* depth, const WarpHead& head, const WarpHead& swapped, const float (&tan)[4],
+                float vecW, float vecH, float jx, float jy, const KeptFrame::Source& s) {
+    WarpPass::HeadProbe& p = fg.warp.headProbe[view];
+    if (!warpSettings.diag || p.done || p.pending || !head.on || !vectors || !depth)  // framegen_diag
+        return;
+    float turn, move;
+    head_amount(head, turn, move);
+    if (turn < 0.2f && move < 2.0f) {
+        ++p.still;
+        return;
+    }
+    p.done = true;  // (again next window)
+    const auto texture = [](ID3D11ShaderResourceView* v, D3D11_TEXTURE2D_DESC& d, DXGI_FORMAT& viewFormat) {
+        Microsoft::WRL::ComPtr<ID3D11Resource> r;
+        v->GetResource(&r);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> t;
+        if (r && SUCCEEDED(r.As(&t)))
+            t->GetDesc(&d);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        v->GetDesc(&sv);
+        viewFormat = sv.Format;
+        return t;
+    };
+    D3D11_TEXTURE2D_DESC vd{}, dd{};
+    DXGI_FORMAT vf = DXGI_FORMAT_UNKNOWN, df = DXGI_FORMAT_UNKNOWN;
+    const Microsoft::WRL::ComPtr<ID3D11Texture2D> vt = texture(vectors, vd, vf), dt = texture(depth, dd, df);
+    const auto staging = [&](Microsoft::WRL::ComPtr<ID3D11Texture2D>& out, const D3D11_TEXTURE2D_DESC& d) {
+        if (out) {
+            D3D11_TEXTURE2D_DESC have{};
+            out->GetDesc(&have);
+            if (have.Width == d.Width && have.Height == d.Height && have.Format == d.Format)
+                return true;
+            out.Reset();
+        }
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = d.Width, sd.Height = d.Height, sd.MipLevels = sd.ArraySize = 1;
+        sd.Format = d.Format;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        return SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &out));
+    };
+    if (!vt || !dt || vd.SampleDesc.Count != 1 || dd.SampleDesc.Count != 1 || vd.Width != dd.Width ||
+        vd.Height != dd.Height || !staging(p.vec, vd) || !staging(p.depth, dd)) {
+        logf("framegen: head removal check: view %d not read back (%s)", view,
+             !vt || !dt                                                   ? "not 2D textures"
+             : vd.SampleDesc.Count != 1 || dd.SampleDesc.Count != 1       ? "multisampled"
+             : vd.Width != dd.Width || vd.Height != dd.Height             ? "the vectors and depth of different sizes"
+                                                                          : "no staging textures");
+        return;
+    }
+    context->CopySubresourceRegion(p.vec.Get(), 0, 0, 0, 0, vt.Get(), 0, nullptr);
+    context->CopySubresourceRegion(p.depth.Get(), 0, 0, 0, 0, dt.Get(), 0, nullptr);
+    p.vecFormat = vf != DXGI_FORMAT_UNKNOWN ? vf : vd.Format;
+    p.depthFormat = df != DXGI_FORMAT_UNKNOWN ? df : dd.Format;
+    p.w = vd.Width, p.h = vd.Height;
+    p.head = head, p.swapped = swapped;
+    std::memcpy(p.tan, tan, sizeof(p.tan));
+    p.vecW = vecW, p.vecH = vecH, p.jx = jx, p.jy = jy;
+    p.t0 = s.depthTerms[0], p.t1 = s.depthTerms[1], p.reversed = s.depthReversed;
+    p.turnDeg = turn, p.moveMm = move;
+    p.mode = warpSettings.headRemoval;
+    p.pending = true;
+    p.tries = 0;
+}
+
+// The head removal check's read-backs (DO_NOT_WAIT, tried each slot, given up after 300): per view, over a grid of its
+// texels, car-attached (nearer than 1.5 m) and the world (past 20 m): the game's vector, head_vector, and the residual
+// under each convention (kWarpHeadRemovalNames), medians and 90th percentiles; three lines per view.
+void head_probe_read(ID3D11DeviceContext* context) {
+    static const char* const shortName[kWarpHeadRemovalModes] = {"off", "as made", "y flipped", "x flipped",
+                                                                 "halved", "doubled", "poses swapped"};
+    for (int view = 0; view < 4; ++view) {
+        WarpPass::HeadProbe& p = fg.warp.headProbe[view];
+        if (!p.pending)
+            continue;
+        D3D11_MAPPED_SUBRESOURCE mv{}, md{};
+        if (context->Map(p.vec.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mv) != S_OK) {
+            if (++p.tries > 300) {
+                p.pending = false;
+                logf("framegen: head removal check: view %d's read-back never came (300 slots)", view);
+            }
+            continue;
+        }
+        if (context->Map(p.depth.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &md) != S_OK) {
+            context->Unmap(p.vec.Get(), 0);
+            if (++p.tries > 300) {
+                p.pending = false;
+                logf("framegen: head removal check: view %d's depth read-back never came (300 slots)", view);
+            }
+            continue;
+        }
+        p.pending = false;
+        const unsigned vb = warp_vector_texel_bytes(p.vecFormat);
+        float probe = 0;
+        unsigned db = 0;
+        const bool depthKnown =
+            p.w && p.h && warp_depth_texel(p.depthFormat, static_cast<const uint8_t*>(md.pData), probe, db);
+        if (!vb || !depthKnown) {
+            context->Unmap(p.vec.Get(), 0);
+            context->Unmap(p.depth.Get(), 0);
+            logf("framegen: head removal check: view %d: vectors format %d or depth format %d not read here", view,
+                 static_cast<int>(p.vecFormat), static_cast<int>(p.depthFormat));
+            continue;
+        }
+        // about 40000 texels of the view, evenly
+        const unsigned step =
+            std::max(1u, static_cast<unsigned>(std::sqrt(static_cast<double>(p.w) * p.h / 40000.0)));
+        std::vector<WarpHeadSample> nearS, farS;
+        size_t sampled = 0;
+        const float sx = p.vecW / static_cast<float>(p.w), sy = p.vecH / static_cast<float>(p.h);
+        for (unsigned ty = step / 2; ty < p.h; ty += step) {
+            const auto* vrow = static_cast<const uint8_t*>(mv.pData) + static_cast<size_t>(ty) * mv.RowPitch;
+            const auto* drow = static_cast<const uint8_t*>(md.pData) + static_cast<size_t>(ty) * md.RowPitch;
+            for (unsigned tx = step / 2; tx < p.w; tx += step) {
+                float d = 0, gx = 0, gy = 0;
+                unsigned bytes = 0;
+                warp_depth_texel(p.depthFormat, drow + static_cast<size_t>(tx) * db, d, bytes);
+                warp_vector_texel(p.vecFormat, vrow + static_cast<size_t>(tx) * vb, gx, gy);
+                if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(d))
+                    continue;
+                ++sampled;
+                const float z = warp_distance_of(d, p.t0, p.t1, p.reversed);
+                const bool isNear = z < kWarpHeadCheckNearM, isFar = z > kWarpHeadCheckFarM;
+                if (!isNear && !isFar)
+                    continue;
+                // the shader's head_vector at this texel's centre (push_ps: pos.xy), the jitter taken off
+                const float x = (static_cast<float>(tx) + 0.5f - p.jx) * sx;
+                const float y = (static_cast<float>(ty) + 0.5f - p.jy) * sy;
+                const Vec2 h = warp_head_vector(p.head, p.tan, p.vecW, p.vecH, x, y, z);
+                const Vec2 hs = warp_head_vector(p.swapped, p.tan, p.vecW, p.vecH, x, y, z);
+                (isNear ? nearS : farS).push_back({gx, gy, h.x, h.y, hs.x, hs.y});
+            }
+        }
+        context->Unmap(p.vec.Get(), 0);
+        context->Unmap(p.depth.Get(), 0);
+        static const char* const viewName[4] = {"eye 0, outer", "eye 1, outer", "eye 0, focus", "eye 1, focus"};
+        logf("framegen: head removal check: view %d (%s, %ux%u, render %.0fx%.0f px): the head turned %.2f deg and moved "
+             "%.1f mm between real frames N-1 and N; %zu texels sampled (every %u each way), %zu car-attached (< %.1f m), "
+             "%zu world (> %.0f m); framegen_head_removal %d then (%s); vectors in the view's render px, x right, y down, "
+             "towards N-1 (%u frames this window passed over with the head still)",
+             view, viewName[view], p.w, p.h, p.vecW, p.vecH, p.turnDeg, p.moveMm, sampled, step, nearS.size(),
+             kWarpHeadCheckNearM, farS.size(), kWarpHeadCheckFarM, p.mode, kWarpHeadRemovalNames[p.mode],
+             static_cast<unsigned>(p.still));
+        p.still = 0;
+        for (int k = 0; k < 2; ++k) {
+            const WarpHeadClass c = warp_head_class(k == 0 ? nearS : farS);
+            const char* what = k == 0 ? "car-attached" : "world";
+            if (!c.n) {
+                logf("framegen: head removal check: view %d %s: no texels", view, what);
+                continue;
+            }
+            std::string variants;
+            for (int m = 0; m < kWarpHeadRemovalModes; ++m) {
+                char one[64];
+                std::snprintf(one, sizeof(one), "%s%s %.2f/%.2f", m ? ", " : "", shortName[m], c.med[m], c.p90[m]);
+                variants += one;
+            }
+            logf("framegen: head removal check: view %d %s (%zu): game x %.2f y %.2f (|g| p90 %.2f); head_vector x %.2f y "
+                 "%.2f (|h| p90 %.2f); residual g - h x %.2f y %.2f; |residual| median/p90: %s; smallest: %s (%.2f px, as "
+                 "made %.2f)%s",
+                 view, what, c.n, c.gx, c.gy, c.gP90, c.hx, c.hy, c.hP90, c.rx, c.ry, variants.c_str(), shortName[c.best],
+                 c.med[c.best], c.med[1],
+                 k == 0 ? " (car-attached: the right convention leaves ~0)" : " (the world: the car's own motion remains)");
+        }
+    }
 }
 
 // Frame N's composed eye `s` extrapolated into `target` at (x, y). On the game's immediate context, its state
@@ -1124,25 +1920,58 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     c.dsz[1] = static_cast<float>(s.dstH);
     c.dst[2] = g.outW * static_cast<float>(std::clamp(warpSettings.motionLimitPercent, 1, 50)) / 100.0f;
     c.dst[3] = fg.fraction;  // this slot's share of the vectors' span (warp_fraction)
-    c.thr[0] = t.residualPx, c.thr[1] = t.motionPx, c.thr[2] = t.depthRatio, c.thr[3] = t.on ? 1.0f : 0.0f;
+    c.thr[0] = t.residualPx, c.thr[1] = t.motionPx, c.thr[2] = t.depthRatio;
+    c.thr[3] = t.on && warpSettings.softBlend ? 1.0f : 0.0f;  // framegen_warp_soft_blend 0: no blend with frame N's pixel
     c.misc[0] = scale.x, c.misc[1] = scale.y, c.misc[2] = static_cast<float>(warpSettings.debug), c.misc[3] = s.depthTerms[0];
     c.misc2[0] = s.depthTerms[1];
     c.misc2[1] = kWarpStill;
     c.misc2[2] = s.depthReversed ? 1.0f : 0.0f;
     c.jit[0] = s.jitter[0], c.jit[1] = s.jitter[1];  // read where the jittered depth and vectors hold the point
+    // The head's own motion out of the vectors (push_ps head_vector), each view with its own.
+    const auto headConstants = [](WarpConstants& k, const WarpHead& h, const float (&tan)[4], float vecW, float vecH,
+                                  unsigned texW, unsigned texH, float jx, float jy) {
+        k.hmMisc[0] = h.on && texW && texH && vecW > 0 && vecH > 0 ? 1.0f : 0.0f;
+        if (k.hmMisc[0] <= 0)
+            return;
+        for (int r = 0; r < 3; ++r) {
+            float* row = r == 0 ? k.hm0 : r == 1 ? k.hm1 : k.hm2;
+            row[0] = h.turn[r * 3], row[1] = h.turn[r * 3 + 1], row[2] = h.turn[r * 3 + 2], row[3] = h.move[r];
+        }
+        std::memcpy(k.hmTan, tan, sizeof(k.hmTan));
+        std::memcpy(k.hmPrev, h.prevTan, sizeof(k.hmPrev));
+        k.hmSize[0] = vecW / static_cast<float>(texW), k.hmSize[1] = vecH / static_cast<float>(texH);
+        k.hmSize[2] = vecW, k.hmSize[3] = vecH;
+        k.hmMisc[1] = jx, k.hmMisc[2] = jy;
+    };
+    // framegen_head_removal: which convention is subtracted (0 none; 6 the poses swapped: their own head_vector).
+    const int headMode = warpSettings.headRemoval;
+    const WarpHead& outerHead = headMode == 6 ? s.headSwapped : s.head;
+    const WarpHead& focusHead = headMode == 6 ? s.focusHeadSwapped : s.focusHead;
+    headConstants(c, outerHead, g.outerTan, g.vecW, g.vecH, s.texW, s.texH, s.jitter[0], s.jitter[1]);
+    warp_head_removal_scale(headMode, c.hmVar[0], c.hmVar[1]);
+    c.hmVar[2] = headMode != 0 ? 1.0f : 0.0f;
+    if (headMode == 6)
+        c.hmVar[0] = c.hmVar[1] = 1;
     context->PSSetSamplers(0, 1, w.sampler.GetAddressOf());
     context->PSSetConstantBuffers(0, 1, w.constants.GetAddressOf());
     context->VSSetShader(w.vs.Get(), nullptr, 0);
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     draw_push(context, e, c, s.motion.Get(), s.depth.Get());  // the outer view's push map, at its vectors' size
+    // The head removal check (once a stats window per view, a frame with the head moving): the vectors as made.
+    head_probe(device, context, e, s.motion.Get(), s.depth.Get(), s.head, s.headSwapped, g.outerTan, g.vecW, g.vecH,
+               s.jitter[0], s.jitter[1], s);
     if (focus) {  // the focus view's own, at its vectors' size: its vectors scaled from its pixels to the output's
         WarpConstants fc = c;
         fc.size[2] = static_cast<float>(s.focusTexW);
         fc.size[3] = static_cast<float>(s.focusTexH);
         fc.misc[0] = s.focusScale[0];
         fc.misc[1] = s.focusScale[1];
+        headConstants(fc, focusHead, s.focusTan, s.focusVecW, s.focusVecH, s.focusTexW, s.focusTexH, s.jitter[2],
+                      s.jitter[3]);
         draw_push(context, 2 + e, fc, s.focusMotion.Get(), s.focusDepth.Get());
+        head_probe(device, context, 2 + e, s.focusMotion.Get(), s.focusDepth.Get(), s.focusHead, s.focusHeadSwapped,
+                   s.focusTan, s.focusVecW, s.focusVecH, s.jitter[2], s.jitter[3], s);
         std::memcpy(c.focusTan, s.focusTan, sizeof(c.focusTan));
         for (int r = 0; r < 3; ++r) {
             float* row = r == 0 ? c.rot0 : r == 1 ? c.rot1 : c.rot2;
@@ -1155,6 +1984,10 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         c.jit[2] = s.jitter[2], c.jit[3] = s.jitter[3];
         ++w.focusWarped;
     }
+    cost_mark(kCostPush);
+    // The warp's counted pixels (its statistics): every 16th each way with framegen_trim_counts on the D3D12 backend.
+    c.cnt[0] = trim_on(warpSettings.trimCounts) ? static_cast<float>(kWarpCountMaskTrimmed) : 0.0f;
+    w.countEvery = warp_count_every(c.cnt[0] > 0 ? kWarpCountMaskTrimmed : kWarpCountMaskDefault);
     // The colour check: the real frame before N's luma, kept at its first warp, with the head's turn since.
     const unsigned lumaW = (static_cast<unsigned>(g.outW) + 1) / 2, lumaH = (static_cast<unsigned>(g.outH) + 1) / 2;
     int before = -1;
@@ -1216,28 +2049,70 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         ++w.uiMasked;
     }
     c.ui[1] = fg.cover ? 1.0f : 0.0f;
+    // The reactive mask (particles kept where frame N drew them): the outer view's, and the focus view's in its box.
+    const bool focusReactive = focus && s.focusReactive;
+    if (s.reactive || focusReactive) {
+        c.react[0] = s.reactive ? 1.0f : 0.0f;
+        c.react[1] = focusReactive ? 1.0f : 0.0f;
+        c.react[2] = warpSettings.reactiveThreshold;
+        c.react[3] = static_cast<float>(reactive_bits());  // -1 the threshold, 0 off, 1-255 its flags (ini, mod, core)
+        c.react2[0] = warpSettings.debugReactive ? 1.0f : 0.0f;
+        ++w.reactiveEyes;
+        w.focusReactiveEyes += focusReactive ? 1 : 0;
+        if (s.reactive)
+            reactive_probe(device, context, e, s.reactive.Get());
+    }
+    // The glass mask (the scene before and after its translucent layers): the outer view's, and the focus view's in its box.
+    const bool outerGlass = s.glassOpaque && s.glassComposed, focusGlass = focus && s.focusGlassOpaque && s.focusGlassComposed;
+    if (outerGlass || focusGlass) {
+        c.glass[0] = outerGlass ? 1.0f : 0.0f;
+        c.glass[1] = focusGlass ? 1.0f : 0.0f;
+        c.glass[2] = warpSettings.glassThreshold;
+        c.glass[3] = static_cast<float>(warp_glass_mode_run(warpSettings.glassMode));
+        c.react2[0] = warpSettings.debugReactive ? 1.0f : 0.0f;
+        ++w.glassEyes;
+        w.focusGlassEyes += focusGlass ? 1 : 0;
+    }
     context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
     const D3D11_VIEWPORT vp{static_cast<float>(x), static_cast<float>(y), static_cast<float>(s.dstW),
                             static_cast<float>(s.dstH), 0, 1};
     context->RSSetViewports(1, &vp);
     ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
     context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
-    ID3D11ShaderResourceView* in[7] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
-                                       focus ? w.pushSrv[2 + e].Get() : nullptr, focus ? s.focusDepth.Get() : nullptr,
-                                       histSrv, uiSrv.Get()};
-    context->PSSetShaderResources(0, 7, in);
+    ID3D11ShaderResourceView* in[13] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
+                                        focus ? w.pushSrv[2 + e].Get() : nullptr, focus ? s.focusDepth.Get() : nullptr,
+                                        histSrv, uiSrv.Get(), s.reactive.Get(), focusReactive ? s.focusReactive.Get() : nullptr,
+                                        outerGlass ? s.glassOpaque.Get() : nullptr, outerGlass ? s.glassComposed.Get() : nullptr,
+                                        focusGlass ? s.focusGlassOpaque.Get() : nullptr,
+                                        focusGlass ? s.focusGlassComposed.Get() : nullptr};
+    context->PSSetShaderResources(0, 13, in);
     context->PSSetShader(w.ps.Get(), nullptr, 0);
     context->Draw(3, 0);
-    ID3D11ShaderResourceView* none[7] = {};
-    context->PSSetShaderResources(0, 7, none);
+    ID3D11ShaderResourceView* none[13] = {};
+    context->PSSetShaderResources(0, 13, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
+    cost_mark(kCostWarp);
+    // The glitch capture's diagnostic images over its crop (the game's vectors, head_vector, the push, the path map):
+    // the focus view's pass with its own head and scale (the warp's constants with the focus view's head_vector terms).
+    if (warpSettings.capture) {
+        WarpConstants dc = c;
+        if (focus) {
+            headConstants(dc, focusHead, s.focusTan, s.focusVecW, s.focusVecH, s.focusTexW, s.focusTexH, s.jitter[2],
+                          s.jitter[3]);
+            dc.misc[0] = s.focusScale[0];
+            dc.misc[1] = s.focusScale[1];
+        }
+        diag_slot(device, context, s, c, focus ? &dc : nullptr, in);
+        cost_mark(kCostCapture);
+    }
     ++w.warped;
     const_cast<KeptFrame::Source&>(s).headed = c.head[3] > 0;
     ++fg.current.eyes;
-    fg.current.genIndex = v4d3d11_out_index(target);
-    fg.current.frameIndex = v4d3d11_out_index(s.image.Get());
+    fg.current.genIndex = std::max(v4d3d11_out_index(target), framegen_d3d12_out_index(target));
+    fg.current.frameIndex = std::max(v4d3d11_out_index(s.image.Get()), framegen_d3d12_out_index(s.image.Get()));
     fg.current.focusOwn += focus ? 1 : 0;
     fg.current.uiMask += uiSrv ? 1 : 0;
+    fg.current.reactive += c.react[0] > 0 || c.react[1] > 0 || c.glass[0] > 0 || c.glass[1] > 0 ? 1 : 0;
     fg.current.colourCheck += histSrv ? 1 : 0;
     fg.current.headed += c.head[3] > 0 ? 1 : 0;
     // Frame N's luma kept for the next real frame's check, once (its first warp), in the slot the check didn't read.
@@ -1260,13 +2135,12 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
             l.time = fg.realTime;
             std::memcpy(l.orientation, s.orientation, sizeof(l.orientation));
         }
+        cost_mark(kCostLuma);
     }
-    if (warpSettings.capture)
+    if (warpSettings.capture) {
         snap_slot(device, context, s, c, colour.Get(), target, format, x, y);
-    if (w.fullArmed && fg.ringCount >= w.fullFrom + WarpPass::kFullSlots + 1)
-        full_flush(context);  // a slot after the last: its copies done
-    if (w.fullArmed)
-        full_slot(device, context, s, c, colour.Get(), target, format, x, y);
+        cost_mark(kCostCapture);
+    }
     return true;
 }
 
@@ -1284,6 +2158,27 @@ void copy_kept(XrSession session) {
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     device->GetImmediateContext(&context);
     const context_hooks::Bypass ours;  // the game adapter's context hooks don't take the layer's copies for the game's
+    const bool on12 = framegen_d3d12_active();
+    // The slot's parts timed (the D3D12 backend: its own context; framegen: cost), from before the inputs' acquire.
+    if (on12)
+        cost_begin(device, context.Get());
+    const bool trimFlush = on12 && trim_on(warpSettings.trimFlush);
+    const bool trimGuard = on12 && trim_on(warpSettings.trimGuard);
+    if (on12) {  // D3D12: what the slot reads, acquired for the D3D11 work (framegen_d3d12.h)
+        std::vector<ID3D11Resource*> used;
+        for (const KeptFrame::Source& s : k.sources) {
+            used.push_back(s.image.Get());
+            for (ID3D11ShaderResourceView* v : {s.motion.Get(), s.depth.Get(), s.focusMotion.Get(), s.focusDepth.Get(),
+                                                s.reactive.Get(), s.focusReactive.Get(), s.glassOpaque.Get(),
+                                                s.glassComposed.Get(), s.focusGlassOpaque.Get(), s.focusGlassComposed.Get()})
+                if (v) {
+                    Microsoft::WRL::ComPtr<ID3D11Resource> r;
+                    v->GetResource(&r);
+                    used.push_back(r.Get());  // (held by the view)
+                }
+        }
+        framegen_d3d12_slot_begin(used);
+    }
     const int64_t t0 = fg_qpc_ns();
     const int timing = gpu_timing_start(fg.gpu, device, context.Get());
     // The extrapolation: under a guard of the game's state (its draws on the game's context), its counts zeroed.
@@ -1292,7 +2187,14 @@ void copy_kept(XrSession session) {
         anyWarp |= s.warp;
     anyWarp = anyWarp && warp_ready(device);
     std::optional<D3D11StateGuard> guard;
-    if (anyWarp) {
+    if (anyWarp && trimGuard) {
+        // framegen_trim_guard: the D3D11On12 context is the layer's own (nothing of the game's on it): cleared, not
+        // saved and restored.
+        context->ClearState();
+        warp_counts_read(context.Get());
+        static const uint32_t zero[kWarpCountsTotal] = {};
+        context->UpdateSubresource(fg.warp.counts.Get(), 0, nullptr, zero, 0, 0);
+    } else if (anyWarp) {
         d3d11_state::Spec spec;
         spec.parts = d3d11_state::kAll;
         spec.vsCb = spec.psCb = spec.csCb = {0, D3D11StateGuard::kCbs};
@@ -1310,7 +2212,7 @@ void copy_kept(XrSession session) {
         context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
         context->OMSetDepthStencilState(nullptr, 0);
         warp_counts_read(context.Get());
-        const uint32_t zero[12] = {};  // the whole counts buffer (48 bytes)
+        static const uint32_t zero[kWarpCountsTotal] = {};  // the whole counts buffer (counters and histogram)
         context->UpdateSubresource(fg.warp.counts.Get(), 0, nullptr, zero, 0, 0);
     }
     // The composed eyes warped in place: into the output chain's next image, each at its place there, from the image
@@ -1321,13 +2223,34 @@ void copy_kept(XrSession session) {
         for (KeptFrame::Source& s : k.sources)
             if (s.warp && s.original.imageArrayIndex == 0)
                 inPlace.push_back(&s);
+    // The slot's last GPU commands: this slot's counts copied for their read-back, the timers ended. Once; with
+    // framegen_trim_flush before the output's release (its flush then the slot's only one), else at the slot's end.
+    bool finished = false;
+    const auto finish = [&] {
+        if (finished)
+            return;
+        finished = true;
+        if (anyWarp) {  // this slot's counts, read back a few slots on
+            WarpPass& w = fg.warp;
+            if (!w.pending[w.next]) {
+                context->CopyResource(w.read[w.next].Get(), w.counts.Get());
+                w.readSeq[w.next] = fg.ringCount;  // this slot's ring entry (ring_add after the runtime's xrEndFrame)
+                w.pending[w.next] = true;
+                w.next = (w.next + 1) % WarpPass::kReads;
+            }
+        }
+        cost_mark(kCostCounts);
+        gpu_timing_end(fg.gpu, context.Get(), timing);
+        cost_end();
+    };
     if (!inPlace.empty()) {
         const XrSwapchain out = inPlace[0]->original.swapchain;
         ID3D11Texture2D* target = nullptr;
         bool sameChain = true;
         for (const KeptFrame::Source* s : inPlace)
             sameChain &= s->original.swapchain == out;
-        if (sameChain && (target = v4d3d11_framegen_acquire(out)) != nullptr) {
+        if (sameChain && (target = on12 ? framegen_d3d12_acquire(out) : v4d3d11_framegen_acquire(out)) != nullptr) {
+            cost_mark(kCostSetup);
             for (KeptFrame::Source* s : inPlace) {
                 const XrRect2Di& r = s->original.imageRect;
                 if (!warp_draw(device, context.Get(), *s, target, s->format, r.offset.x, r.offset.y)) {
@@ -1339,6 +2262,8 @@ void copy_kept(XrSession session) {
                                                    static_cast<UINT>(r.offset.y), 0, s->image.Get(), 0, &box);
                     ++fg.warp.unwarped;
                     s->inPlace = true;  // its view keeps its rect, in the same chain
+                    if (on12)
+                        framegen_d3d12_in_place(false);
                     continue;
                 }
                 auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(const_cast<XrCompositionLayerBaseHeader*>(k.layers[s->layer]));
@@ -1346,16 +2271,33 @@ void copy_kept(XrSession session) {
                 sub.imageRect = {r.offset, {s->dstW, s->dstH}};  // the same chain, its next image
                 s->inPlace = true;
                 ++fg.warp.inPlace;
+                if (on12)
+                    framegen_d3d12_in_place(true);
             }
-            v4d3d11_framegen_release(out);
+            if (on12 && trimFlush)
+                finish();  // the slot's last commands go with the release's flush (framegen_trim_flush)
+            if (on12)
+                framegen_d3d12_release(out);  // the slot's work flushed to the game's queue first
+            else
+                v4d3d11_framegen_release(out);
+        } else if (on12) {
+            framegen_d3d12_skipped(sameChain ? nullptr : "the eyes in more than one chain", inPlace.size());
+            for (KeptFrame::Source* s : inPlace)
+                s->inPlace = true;  // counted here, not again below
         }
     }
+    // D3D12: no swapchain of the layer's own (it would be a D3D11 one): a view not drawn in place is frame N's again.
+    if (on12)
+        for (const KeptFrame::Source& s : k.sources)
+            if (!s.inPlace)
+                framegen_d3d12_skipped(s.warp ? "the warp not ready (its shaders or resources)"
+                                              : "no vectors of its frame (none from the game's mod, or not fresh)");
     // Per format: the views side by side.
     std::vector<int64_t> formats;
     for (const KeptFrame::Source& s : k.sources)
         if (!s.inPlace && std::find(formats.begin(), formats.end(), s.format) == formats.end())
             formats.push_back(s.format);
-    for (const int64_t format : formats) {
+    for (const int64_t format : on12 ? std::vector<int64_t>{} : formats) {
         uint32_t w = 0, h = 0;
         std::vector<KeptFrame::Source*> group;
         for (KeptFrame::Source& s : k.sources) {
@@ -1419,16 +2361,12 @@ void copy_kept(XrSession session) {
         }
         next.ReleaseSwapchainImage(c->chain, &release);
     }
-    if (anyWarp) {  // this slot's counts, read back a few slots on
-        WarpPass& w = fg.warp;
-        if (!w.pending[w.next]) {
-            context->CopyResource(w.read[w.next].Get(), w.counts.Get());
-            w.readSeq[w.next] = fg.ringCount;  // this slot's ring entry (ring_add after the runtime's xrEndFrame)
-            w.pending[w.next] = true;
-            w.next = (w.next + 1) % WarpPass::kReads;
-        }
-    }
-    gpu_timing_end(fg.gpu, context.Get(), timing);
+    if (!finished)
+        cost_mark(kCostRelease);  // (the release before the flush, when the slot's commands come after it)
+    finish();
+    // D3D12: anything still acquired released, the rest of the slot flushed (framegen_trim_flush: no flush when nothing
+    // came after the release's own)
+    framegen_d3d12_slot_end(trimFlush);
     fg.copyNs += fg_qpc_ns() - t0;
     ++fg.copySlots;
 }
@@ -1456,11 +2394,11 @@ void log_slot(const char* why, const Framegen::SlotRecord& r) {
     }
     logf("framegen %s%s: t %lld ms: slot %.2f ms past frame N (N-1 -> N %.2f ms by display, %.2f ms by the game's frame "
          "starts); fraction %.3f (by display %.3f); head %.2f deg, %.1f mm; eyes %d (focus's own vectors %d, UI mask %d, "
-         "colour check %d, head drawn %d); slot GPU %.2f ms; changed %s; submitted %.2f ms after its wake-up (frame N "
-         "%.2f), the runtime's next slot %.2f periods on; images: into %d from frame N's %d, sums %llu / %llu",
+         "colour check %d, head drawn %d, reactive mask %d); slot GPU %.2f ms; changed %s; submitted %.2f ms after its "
+         "wake-up (frame N %.2f), the runtime's next slot %.2f periods on; images: into %d from frame N's %d, sums %llu / %llu",
          why, r.cover ? " (a late-frame cover)" : "", static_cast<long long>(r.atMs), ms(r.slot - r.real),
          ms(r.real - r.previousReal), ms(r.gameIntervalNs),
-         r.fraction, r.displayFraction, r.turnDeg, r.moveMm, r.eyes, r.focusOwn, r.uiMask, r.colourCheck, r.headed,
+         r.fraction, r.displayFraction, r.turnDeg, r.moveMm, r.eyes, r.focusOwn, r.uiMask, r.colourCheck, r.headed, r.reactive,
          r.slotGpuMs, changed_text(r).c_str(), r.afterWakeMs, r.realAfterWakeMs, r.nextPeriods, r.genIndex, r.frameIndex,
          static_cast<unsigned long long>(r.genSum), static_cast<unsigned long long>(r.frameSum));
 }
@@ -1631,19 +2569,137 @@ void log_stats() {
          fg.frameGpu.count ? fg.frameGpu.sumMs / static_cast<double>(fg.frameGpu.count) : 0.0);
     fg.frameGpu.sumMs = 0;
     fg.frameGpu.count = 0;
+    // The slot's GPU cost by part (the D3D12 backend: ACE), averaged over the slots read back this window; at 2x one slot
+    // per real frame, so also the frame generation's own GPU per real frame (ACE's input copies on the game's own list:
+    // the mod's 'ace framegen cost' line).
+    if (cost.slots) {
+        const double n = static_cast<double>(cost.slots);
+        std::string parts;
+        double sum = 0;
+        for (int p = 0; p < kCostParts; ++p) {
+            sum += cost.sumMs[p];
+            char one[200];
+            std::snprintf(one, sizeof(one), "%s%s %.3f ms", p ? "; " : "", kCostPartNames[p], cost.sumMs[p] / n);
+            parts += one;
+            cost.sumMs[p] = 0;
+        }
+        logf("framegen cost: GPU per slot (%llu slots read): %s; the parts' sum %.3f ms, first mark to last %.3f ms (the "
+             "slot timer above: %.3f); trims %s: counters every %uth pixel (framegen_trim_counts %d), one flush a slot "
+             "(framegen_trim_flush %d), the context cleared not guarded (framegen_trim_guard %d)%s",
+             static_cast<unsigned long long>(cost.slots), parts.c_str(), sum / n, cost.totalMs / n, gpuMs,
+             sweepTrimsOff.load() ? "OFF for the sweep's step" : "as the ini has them", fg.warp.countEvery,
+             warpSettings.trimCounts ? 1 : 0, warpSettings.trimFlush ? 1 : 0, warpSettings.trimGuard ? 1 : 0,
+             fg.copySlots ? (", CPU in the slot's copy and warp " + std::to_string(ms(fg.copyNs, fg.copySlots)) + " ms").c_str()
+                          : "");
+        cost.totalMs = 0;
+        cost.slots = 0;
+    }
+    if (fg.stalls)  // stalled real frames (over kStallPeriods refreshes), their own lines the first kStallsLogged a window
+        logf("framegen: stalls: %llu real frames over %lld refreshes in this window (longest %.1f ms), %d of them in "
+             "detail (the 'framegen: stall' lines, up to %d a window); %llu this session, %d in detail",
+             static_cast<unsigned long long>(fg.stalls), static_cast<long long>(kStallPeriods), fg.stallMaxMs,
+             fg.stallsWindowLogged, kStallsLogged, static_cast<unsigned long long>(fg.stallsSession), fg.stallsLogged);
+    fg.stalls = 0;
+    fg.stallsWindowLogged = 0;
+    fg.stallWindowNs = fg_qpc_ns();
+    fg.stallMaxMs = 0;
     WarpPass& w = fg.warp;
+    if (fg.sweep.on && w.warped && !fg.sweep.armed.exchange(true))
+        logf("framegen sweep: frame generation running (%llu eyes warped this window): the sweep starts at the next frame",
+             static_cast<unsigned long long>(w.warped));
     if (w.warped || w.unwarped) {
         const double sampled = static_cast<double>(w.sampled ? w.sampled : 1);
         logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself, %llu with the focus view's own "
-             "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel), %.1f%% at an edge "
-             "(two surfaces, each moved with its own push), %.1f%% held by the colour check (%llu eyes checked against the "
+             "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every %uth) %.1f%% moved, %.1f%% suppressed (the unwarped pixel), %.1f%% at an edge "
+             "(two surfaces, each moved with its own push; in the focus box %.1f%% of its %llu counted pixels, outside it %.1f%%), %.1f%% held by the colour check (%llu eyes checked against the "
              "real frame before), %.1f%% the game's UI kept (%llu eyes with its mask); copy and warp GPU %.3f ms a slot",
              static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.inPlace),
-             static_cast<unsigned long long>(w.focusWarped), static_cast<unsigned long long>(w.unwarped),
+             static_cast<unsigned long long>(w.focusWarped), static_cast<unsigned long long>(w.unwarped), w.countEvery,
              100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled,
-             100.0 * static_cast<double>(w.edges) / sampled, 100.0 * static_cast<double>(w.held) / sampled,
+             100.0 * static_cast<double>(w.edges) / sampled,
+             w.focusSampled ? 100.0 * static_cast<double>(w.focusEdges) / static_cast<double>(w.focusSampled) : 0.0,
+             static_cast<unsigned long long>(w.focusSampled),
+             w.sampled > w.focusSampled ? 100.0 * static_cast<double>(w.edges - std::min(w.edges, w.focusEdges)) /
+                                              static_cast<double>(w.sampled - w.focusSampled)
+                                        : 0.0,
+             100.0 * static_cast<double>(w.held) / sampled,
              static_cast<unsigned long long>(w.checked), 100.0 * static_cast<double>(w.uiHeld) / sampled,
              static_cast<unsigned long long>(w.uiMasked), gpuMs);
+        // The reactive mask's hold (a game that gives one: ACE's DLSS bias mask), its own line; once seen, every window.
+        if (w.reactiveEyes || w.reactiveSeen) {
+            w.reactiveSeen = true;
+            const uint64_t outside = w.sampled > w.focusSampled ? w.sampled - w.focusSampled : 0;
+            logf("framegen: reactive: %.2f%% of the counted pixels held as reactive (particles, smoke, spray: frame N's own "
+                 "pixel %s; in the focus box %.2f%% of its counted pixels, outside it %.2f%%); %llu "
+                 "of %llu eyes warped with a mask (%llu with the focus view's own, else the eye's read in the box)%s",
+                 100.0 * static_cast<double>(w.reactiveHeld) / sampled, reactive_mode_text().c_str(),
+                 w.focusSampled ? 100.0 * static_cast<double>(w.focusReactiveHeld) / static_cast<double>(w.focusSampled) : 0.0,
+                 outside ? 100.0 * static_cast<double>(w.reactiveHeld - std::min(w.reactiveHeld, w.focusReactiveHeld)) /
+                               static_cast<double>(outside)
+                         : 0.0,
+                 static_cast<unsigned long long>(w.reactiveEyes), static_cast<unsigned long long>(w.warped),
+                 static_cast<unsigned long long>(w.focusReactiveEyes),
+                 warpSettings.debug ? "; debug: yellow = held as reactive" : "");
+            // The mask's bytes over the counted pixels with a mask, outside the focus box and in it (the commonest 8):
+            // which flags the game sets where (framegen_debug_reactive shows them in colour). framegen_diag only.
+            for (int b = 0; b < 2 && warpSettings.diag; ++b) {
+                uint64_t nonzero = 0;
+                for (int v = 1; v < 256; ++v)
+                    nonzero += w.maskHist[b][v];
+                w.maskHist[b][0] = w.maskCounted[b] > nonzero ? w.maskCounted[b] - nonzero : 0;
+            }
+            if (warpSettings.diag)
+                logf("framegen: reactive mask bytes over the counted pixels: outside the focus box (%llu): %s; in the focus box "
+                 "(%llu): %s",
+                 static_cast<unsigned long long>(w.maskCounted[0]), warp_mask_top_bytes(w.maskHist[0], w.maskCounted[0], 8).c_str(),
+                 static_cast<unsigned long long>(w.maskCounted[1]), warp_mask_top_bytes(w.maskHist[1], w.maskCounted[1], 8).c_str());
+        }
+        // The glass mask (the scene before and after its translucent layers), its own line; once seen, every window
+        // (framegen_diag only).
+        if (warpSettings.diag && (w.glassEyes || w.glassSeen)) {
+            w.glassSeen = true;
+            const auto share = [](uint64_t part, uint64_t whole) {
+                return whole ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0;
+            };
+            const uint64_t* g = w.glass;
+            logf("framegen: glass mask: held %.2f%% of the counted pixels with it in the focus box (%llu), %.2f%% outside "
+                 "it (%llu); any glass (value over 0.02) %.2f%% in the box, %.2f%% outside; its mean value %.3f in the box, "
+                 "%.3f outside (threshold %.2f); framegen_glass_mode %d (%s); %llu of %llu eyes warped with its inputs "
+                 "(%llu with the focus view's own, else the eye's read in the box)%s",
+                 share(g[kWarpGlassHeld + 1], g[kWarpGlassCounted + 1]), static_cast<unsigned long long>(g[kWarpGlassCounted + 1]),
+                 share(g[kWarpGlassHeld], g[kWarpGlassCounted]), static_cast<unsigned long long>(g[kWarpGlassCounted]),
+                 share(g[kWarpGlassAny + 1], g[kWarpGlassCounted + 1]), share(g[kWarpGlassAny], g[kWarpGlassCounted]),
+                 g[kWarpGlassCounted + 1] ? static_cast<double>(g[kWarpGlassValueSum + 1]) / 255.0 /
+                                                static_cast<double>(g[kWarpGlassCounted + 1])
+                                          : 0.0,
+                 g[kWarpGlassCounted] ? static_cast<double>(g[kWarpGlassValueSum]) / 255.0 / static_cast<double>(g[kWarpGlassCounted])
+                                      : 0.0,
+                 warpSettings.glassThreshold, warpSettings.glassMode, glass_mode_text(warpSettings.glassMode),
+                 static_cast<unsigned long long>(w.glassEyes), static_cast<unsigned long long>(w.warped),
+                 static_cast<unsigned long long>(w.focusGlassEyes),
+                 warpSettings.debugReactive ? "; framegen_debug_reactive: cyan = glass (strong where held)" : "");
+        }
+        // The masks' read-back again in the next window (its line each window).
+        for (WarpPass::ReactiveProbe& p : w.reactiveProbe)
+            if (!p.pending)
+                p.done = false;
+        // The head removal check again in the next window; a view with the head still all window said so.
+        {
+            std::string still;
+            for (int v = 0; v < 4; ++v) {
+                WarpPass::HeadProbe& p = w.headProbe[v];
+                if (!p.done && !p.pending && p.still) {
+                    still += (still.empty() ? "" : ", ") + std::to_string(v);
+                    p.still = 0;
+                }
+                if (!p.pending)
+                    p.done = false;
+            }
+            if (!still.empty() && warpSettings.diag)
+                logf("framegen: head removal check: views %s not checked this window (the head under 0.2 deg and 2 mm "
+                     "between every two real frames)",
+                     still.c_str());
+        }
         if (fg.coverSlots || fg.coverThenOnTime || fg.coverThenLate)
             logf("framegen: late-frame covers: %llu (a real frame a refresh late, its next slot generated from it too), "
                  "pushed %.2f of a game frame on average; the real frame after them in its slot %llu, later %llu",
@@ -1652,6 +2708,10 @@ void log_stats() {
                  static_cast<unsigned long long>(fg.coverThenOnTime), static_cast<unsigned long long>(fg.coverThenLate));
         fg.coverSlots = fg.coverThenOnTime = fg.coverThenLate = 0;
         fg.coverFractionSum = 0;
+        if (w.headTakenOut || w.headLeftIn)
+            logf("framegen: the head's own motion taken out of the game's vectors in %llu views (%llu more carried it, "
+                 "the frame before's pose not kept: pushed with it in)",
+                 static_cast<unsigned long long>(w.headTakenOut), static_cast<unsigned long long>(w.headLeftIn));
         if (fg.headSlots)
             logf("framegen: the head's motion to the slot drawn by the warp: %.2f deg of turn on average (%.2f at most), "
                  "%.1f mm of move, %llu eyes; the slot's predicted pose submitted",
@@ -1670,6 +2730,13 @@ void log_stats() {
                      "vectors aren't made: 'lmu dlss: vectors only' lines say how many slots were made)");
     }
     w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.edges = w.held = w.checked = w.uiMasked = w.uiHeld = w.inPlace = w.focusWarped = 0;
+    w.focusEdges = w.focusSampled = 0;
+    w.reactiveEyes = w.focusReactiveEyes = w.reactiveHeld = w.focusReactiveHeld = 0;
+    w.maskCounted[0] = w.maskCounted[1] = 0;
+    std::memset(w.maskHist, 0, sizeof(w.maskHist));
+    std::memset(w.glass, 0, sizeof(w.glass));
+    w.glassEyes = w.focusGlassEyes = 0;
+    w.headTakenOut = w.headLeftIn = 0;
     w.fractionSum = 0, w.fractionMin = 1, w.fractionMax = 0;
     w.fractions = 0;
     fg.copyNs = 0;
@@ -1677,6 +2744,24 @@ void log_stats() {
     fg.copied = fg.copyFallbacks = 0;
     fg.gpu.sumMs = 0;
     fg.gpu.count = 0;
+    framegen_d3d12_log_stats();
+    if (s.splitSlots || s.splitHeld || s.splitNoSlot || s.splitUnowed)
+        logf("framegen: split threads (the game waits on thread %lu, ends on %lu): %llu slots between made on the ending "
+             "thread (%llu generated, %llu refused by the runtime, %llu whose state went to the game's next wait: missed or "
+             "pass-through); the ending thread's time in a slot %.2f ms (longest %.2f): the runtime's wait %.2f ms "
+             "(longest %.2f), begun %.2f ms after it returned (longest %.2f), xrBeginFrame %.2f ms (longest %.2f), warp and "
+             "xrEndFrame %.2f ms (longest %.2f); the game's xrWaitFrame held for its slot %llu times, %.2f ms on average "
+             "(longest %.2f), let go after %lld ms with no xrEndFrame %llu; frames ended with a slot owed but none made "
+             "(not kept, disarmed) %llu; kept frames ended with no slot owed (out of order) %llu",
+             static_cast<unsigned long>(fg.waitThread.load()), static_cast<unsigned long>(fg.endThread.load()),
+             static_cast<unsigned long long>(s.splitSlots), static_cast<unsigned long long>(s.generated),
+             static_cast<unsigned long long>(s.failed), static_cast<unsigned long long>(s.splitHandoffs),
+             ms(s.splitSlotNs, s.splitSlots), msMax(s.splitSlotMaxNs), ms(s.firstWaitNs, slots), msMax(s.firstWaitMaxNs),
+             ms(s.lateNs, slots), msMax(s.lateMaxNs), ms(s.beginNs, slots), msMax(s.beginMaxNs), ms(s.endNs, slots),
+             msMax(s.endMaxNs), static_cast<unsigned long long>(s.splitHeld), ms(s.splitHeldNs, s.splitHeld),
+             msMax(s.splitHeldMaxNs), static_cast<long long>(kSplitHoldLimitMs),
+             static_cast<unsigned long long>(s.splitLetGo), static_cast<unsigned long long>(s.splitNoSlot),
+             static_cast<unsigned long long>(s.splitUnowed));
 }
 
 // Holds the calling thread until fg_qpc_ns() reads `untilNs`: a high-resolution timer for all but the last
@@ -1730,6 +2815,7 @@ void frame_gpu_mark(bool begin) {
         gpu_timing_end(g, context.Get(), g.open);
         g.open = -1;
     }
+    framegen_d3d12_flush();  // D3D12: the timestamp onto the game's queue now, where it marks the frame
 }
 
 constexpr int kMissesLogged = 20;
@@ -1755,6 +2841,15 @@ void log_miss(const FramegenPacer::Waited& w) {
          ms(w.startAfterGameNs), ms(w.blockedNs), wake, ms(w.throttledNs), fg.frameGpu.lastMs);
 }
 
+// Which threads the game waits and ends its frames on, once both are known (frame generation needs them the same).
+void log_threads_once(DWORD endThread, bool other) {
+    if (fg.threadsLogged || !endThread)
+        return;
+    fg.threadsLogged = true;
+    logf("framegen: the game's xrWaitFrame on thread %lu, its xrEndFrame on thread %lu (%s)", GetCurrentThreadId(), endThread,
+         other ? "another thread: frame generation stays off" : "the same thread");
+}
+
 // Every kept frame forgotten. Under fg.mutex.
 void forget_kept() {
     fg.pacer.drop();
@@ -1773,6 +2868,104 @@ bool framegen_keep(const XrFrameEndInfo* submitted) {
     return fg.candidateReady;
 }
 
+namespace {
+
+// A slot between as a stall's line tells it: what it was and what its parts took on the ending thread.
+std::string stall_slot_text(FramegenPacer::Kind kind, int64_t lateNs, int64_t beginNs, int64_t endNs, double periodsAhead) {
+    const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
+    char t[240];
+    const double period = fg.runtimePeriodNs > 0 ? static_cast<double>(fg.runtimePeriodNs) / 1e6 : 0.0;
+    switch (kind) {
+    case FramegenPacer::Kind::Generated:
+        std::snprintf(t, sizeof(t),
+                      "generated, begun %.2f ms after its wait returned (%s), xrBeginFrame %.2f ms, our warp and xrEndFrame "
+                      "%.2f ms (the D3D11On12 flush in it)",
+                      ms(lateNs), period > 0 && ms(lateNs) > period ? "LATE: over a refresh" : "in time", ms(beginNs),
+                      ms(endNs));
+        break;
+    case FramegenPacer::Kind::Missed:
+        std::snprintf(t, sizeof(t), "missed (its state %.2f periods past frame N's: the frame came too late for it)",
+                      periodsAhead);
+        break;
+    case FramegenPacer::Kind::Joined: std::snprintf(t, sizeof(t), "none to make (not kept or disarmed)"); break;
+    default: std::snprintf(t, sizeof(t), "passed through (shouldRender false, or a runtime call failed)"); break;
+    }
+    return t;
+}
+
+// Automatic 2x's two thresholds as its lines give them: the kick-in (2x below N% of the refresh, in fps) and the return
+// (the full rate's predicted share over belowShare x (1 + headroom), put as the need p90 it takes: a refresh / that).
+std::string auto_thresholds_text(double periodMs) {
+    const FramegenAutomatic& a = fg.automatic;
+    char fps[32] = "", need[48] = "";  // with the refresh known
+    if (periodMs > 0) {
+        std::snprintf(fps, sizeof(fps), " (%.0f fps)", warpSettings.autoBelowPercent * 10.0 / periodMs);
+        std::snprintf(need, sizeof(need), ": the need p90 under %.2f ms", periodMs / a.return_share());
+    }
+    char text[256];
+    std::snprintf(text, sizeof(text), "2x below %d%%%s; the full rate again at a predicted %.0f%% (%d%% x %.2f%s)",
+                  warpSettings.autoBelowPercent, fps, 100.0 * a.return_share(), warpSettings.autoBelowPercent,
+                  1.0 + a.headroomShare, need);
+    return text;
+}
+
+// Automatic 2x's settings in effect (the ini's, the menu's or the sweep's), under fg.mutex: a change starts the backoff
+// over (FramegenAutomatic::settings_changed), so the new setting is tried after the hold.
+void set_automatic(bool automatic, int belowPercent, int headroomPercent) {
+    warpSettings.automatic = automatic;
+    warpSettings.autoBelowPercent = belowPercent;
+    warpSettings.autoHeadroomPercent = headroomPercent;
+    fg.automatic.belowShare = belowPercent / 100.0;
+    fg.automatic.headroomShare = headroomPercent / 100.0;
+    fg.automatic.settings_changed();
+}
+
+// One stalled real frame's line (kStallsLogged a window; then counted for the stats line): where its time went, ours
+// against the game's, and the slot between made for it.
+void log_stall(const StallSample& s, bool slotTried, bool slotRan, const FramegenPacer::Waited& w) {
+    ++fg.stalls;
+    ++fg.stallsSession;
+    fg.stallMaxMs = std::max(fg.stallMaxMs, s.intervalMs);
+    // A window by time too: the stats line runs only while frame generation is armed (Automatic at the full rate isn't).
+    if (const int64_t now = fg_qpc_ns(); now - fg.stallWindowNs >= kStallWindowNs) {
+        fg.stallWindowNs = now;
+        fg.stallsWindowLogged = 0;
+    }
+    if (fg.stallsWindowLogged >= kStallsLogged)
+        return;
+    ++fg.stallsWindowLogged;
+    ++fg.stallsLogged;
+    const std::string before =
+        s.before.known ? stall_slot_text(s.before.kind, s.before.lateNs, s.before.beginNs, s.before.endNs, s.before.periodsAhead)
+                       : std::string("none made on the ending thread yet");
+    const std::string after = slotRan ? stall_slot_text(w.kind, w.lateNs, w.beginNs, w.endNs, w.periodsAhead)
+                              : slotTried ? std::string("not made (the runtime's state handed on)")
+                              : fg.split  ? std::string("none owed")
+                                          : std::string("made at the game's next xrWaitFrame (one thread: not timed here)");
+    char vram[160] = "VRAM not sampled yet";
+    if (s.vram)
+        std::snprintf(vram, sizeof(vram), "VRAM %.0f MB used of a %.0f MB budget (%.0f%%), %.0f MB in system memory (the "
+                                          "watch's sample %.0f ms before)",
+                      s.vramUsed, s.vramBudget, s.vramBudget > 0 ? 100.0 * s.vramUsed / s.vramBudget : 0.0, s.vramSystem,
+                      s.vramAgoMs);
+    logf("framegen: stall %d of %d in this window logged (%d this session): the game's frame N-1 -> N %.1f ms (%.1f refreshes) by its xrEndFrames, %.1f "
+         "by its frame starts, %.1f by display; its CPU outside xrWaitFrame %.1f ms (held in xrWaitFrame %.2f ms); the "
+         "last real frame's GPU %.2f ms, our last slot's copies and warp %.2f ms GPU (both as last read back: a few "
+         "frames old; ACE's vector copies run on its own list, inside its GPU time); %s; the slot between before it: %s; "
+         "the slot between for it: %s; ours in it: %s",
+         fg.stallsWindowLogged, kStallsLogged, fg.stallsLogged, s.intervalMs, s.periods, s.byStartsMs, s.byDisplayMs, s.cpuMs, s.waitMs,
+         s.frameGpuMs, s.slotGpuMs, vram, before.c_str(), after.c_str(),
+         s.dump && s.ini ? "a capture dump (Ctrl+Alt+F) AND an ini re-read applied"
+         : s.dump        ? "a capture dump (Ctrl+Alt+F: our own stall)"
+         : s.ini         ? "an ini re-read applied (live settings)"
+                         : "no capture dump, no ini re-read");
+    if (fg.stallsWindowLogged == kStallsLogged)
+        logf("framegen: stalls: %d logged in detail in this window; the rest of it only counted (the stats line)",
+             kStallsLogged);
+}
+
+}  // namespace
+
 void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
     if (!experiment.framegen)
         return;
@@ -1787,37 +2980,117 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
     frame_gpu_mark(false);
     if (XR_SUCCEEDED(result))
         fg.osdReal.fetch_add(1, std::memory_order_relaxed);
+    StallSample stall;
     {  // Automatic 2x: this real frame's interval, work and GPU time
         const int64_t now = fg_qpc_ns();
         if (warpSettings.automatic && XR_SUCCEEDED(result) && fg.lastRealEndNs > 0) {
-            // The game's needs: CPU, its interval less the time it was held in xrWaitFrame (at 2x the pacing's holds);
-            // GPU, the GPU's busy share of the interval (every process: a full GPU is full whoever fills it) less frame
-            // generation's own slot (it goes away at the full rate). framegen18 took the GPU from the real frame's
-            // xrBeginFrame to its xrEndFrame and the CPU from the wait's return: 2-3 ms, far under the game's 11-22 ms.
+            // The game's needs: CPU by its threads (framegen.h framegen_cpu_need: one thread, its interval less the time
+            // it was held in xrWaitFrame, at 2x the pacing's holds; split threads, the larger of the waiting thread's work
+            // outside xrWaitFrame and the ending thread's xrBeginFrame to xrEndFrame); GPU, the GPU's busy share of the
+            // interval (every process: a full GPU is full whoever fills it) less frame generation's own slot (it goes
+            // away at the full rate). framegen18 took the GPU from the real frame's xrBeginFrame to its xrEndFrame and
+            // the CPU from the wait's return: 2-3 ms, far under the game's 11-22 ms.
             const int64_t interval = now - fg.lastRealEndNs;
-            const int64_t cpuNeed = std::max<int64_t>(0, interval - fg.gameWaitHoldNs);
+            const DWORD self = GetCurrentThreadId();
+            const DWORD waiter = fg.waitThread.load();
+            const bool split = waiter && waiter != self;  // the game waits on another thread than this ending one
+            // The ending thread's own frame: from its xrBeginFrame (on this thread, after the last real frame ended).
+            const int64_t renderWork = fg.beginThread.load() == self && fg.beginNs > fg.lastRealEndNs ? now - fg.beginNs : 0;
+            const int64_t waitWork = fg.waitWorkNs.load(std::memory_order_relaxed);
+            const int64_t cpuNeed = framegen_cpu_need(split, interval, fg.gameWaitHoldNs.load(std::memory_order_relaxed),
+                                                      waitWork, renderWork);
+            fg.autoWaitWorkMs = static_cast<double>(waitWork) / 1e6;
+            fg.autoRenderWorkMs = static_cast<double>(renderWork) / 1e6;
+            fg.autoCpuMs = static_cast<double>(cpuNeed) / 1e6;
+            if (split && !fg.autoSplitLogged) {
+                fg.autoSplitLogged = true;
+                logf("framegen automatic: split threads (waits on %lu, begins %s, ends on %lu): the game's CPU need the "
+                     "larger of the waiting thread's work outside xrWaitFrame (%.2f ms now) and the ending thread's "
+                     "xrBeginFrame to xrEndFrame (%.2f ms now%s); the frame interval from the ending thread's xrEndFrames; "
+                     "late-frame cover stays off on split threads; the game's wait held for its slot at most %lld ms",
+                     static_cast<unsigned long>(waiter),
+                     fg.beginThread.load() == self ? "there too" : "on another thread", static_cast<unsigned long>(self),
+                     fg.autoWaitWorkMs, fg.autoRenderWorkMs,
+                     renderWork ? "" : ": not known, the frame begun on another thread or before the last end",
+                     static_cast<long long>(kSplitHoldLimitMs));
+            }
             int64_t gpu = 0;
+            fg.autoGpuBusy = -1;
             if (const GpuLoad load = gpu_load_latest(); load.valid) {
                 const double slotMs = fg.armed && fg.gpu.lastMs > 0 ? fg.gpu.lastMs : 0.0;
                 gpu = std::max<int64_t>(0, static_cast<int64_t>(load.busy / 100.0 * static_cast<double>(interval) - slotMs * 1e6));
+                fg.autoGpuBusy = load.busy;
             }
             const FramegenAutomatic::Switch s = fg.automatic.frame(now, fg.runtimePeriodNs, interval, cpuNeed, gpu);
-            if (s.happened)
-                logf("framegen: Automatic: %s (%s; the game's need at the 90th percentile %.2f ms: CPU %.2f, GPU %.2f; the "
-                     "delivered rate %.0f%% of the refresh; a refresh %.2f ms; 2x below %d%% (%.0f fps), headroom %d%%)",
-                     s.to == FramegenAutomatic::Mode::Full ? "the full rate, nothing generated" : "2x", s.why, s.needP90Ms,
-                     s.cpuP90Ms, s.gpuP90Ms, 100.0 * s.deliveredShare, s.periodMs, warpSettings.autoBelowPercent,
-                     s.periodMs > 0 ? warpSettings.autoBelowPercent * 10.0 / s.periodMs : 0.0,
-                     warpSettings.autoHeadroomPercent);
+            if (s.happened) {
+                const bool toFull = s.to == FramegenAutomatic::Mode::Full;
+                char busy[32] = "not read";
+                if (fg.autoGpuBusy >= 0)
+                    std::snprintf(busy, sizeof(busy), "%.0f%%", fg.autoGpuBusy);
+                char delivered[64] = "";
+                if (!toFull)
+                    std::snprintf(delivered, sizeof(delivered), "; the delivered rate %.0f%% of the refresh",
+                                  100.0 * s.deliveredShare);
+                char parts[128] = " (one thread)";
+                if (split)
+                    std::snprintf(parts, sizeof(parts), " (split threads: waiting thread %.2f, ending thread %.2f%s)",
+                                  fg.autoWaitWorkMs, fg.autoRenderWorkMs, renderWork ? "" : " not known");
+                char predicted[48] = "not read yet";
+                if (s.predictedShare >= 0)
+                    std::snprintf(predicted, sizeof(predicted), "%.0f%%", 100.0 * s.predictedShare);
+                logf("framegen automatic: %s (why: %s; interval p50 %.2f ms, a refresh %.2f ms; need p90 %.2f ms: CPU %.2f, "
+                     "GPU %.2f; GPU busy %s%s; the full rate's predicted share %s; the last frame's CPU %.2f ms%s; %s)",
+                     toFull ? "2x -> full rate" : "full rate -> 2x", s.why, s.intervalP50Ms, s.periodMs, s.needP90Ms,
+                     s.cpuP90Ms, s.gpuP90Ms, busy, delivered, predicted, fg.autoCpuMs, parts,
+                     auto_thresholds_text(s.periodMs).c_str());
+            }
+        }
+        // A stalled real frame: what each part took, read now (its line below, with the slot between made for it).
+        if (XR_SUCCEEDED(result) && fg.lastRealEndNs > 0 && fg.runtimePeriodNs > 0 &&
+            now - fg.lastRealEndNs > kStallPeriods * fg.runtimePeriodNs) {
+            const int64_t interval = now - fg.lastRealEndNs;
+            stall.on = true;
+            stall.intervalMs = static_cast<double>(interval) / 1e6;
+            stall.periods = static_cast<double>(interval) / static_cast<double>(fg.runtimePeriodNs);
+            stall.byStartsMs = fg.beginNs > fg.previousBeginNs && fg.previousBeginNs > 0
+                                   ? static_cast<double>(fg.beginNs - fg.previousBeginNs) / 1e6
+                                   : -1;
+            stall.byDisplayMs = displayTime > fg.realTime && fg.realTime > 0 ? static_cast<double>(displayTime - fg.realTime) / 1e6 : -1;
+            const int64_t hold = fg.gameWaitHoldNs.load(std::memory_order_relaxed);
+            stall.waitMs = static_cast<double>(hold) / 1e6;
+            stall.cpuMs = static_cast<double>(std::max<int64_t>(0, interval - hold)) / 1e6;
+            stall.frameGpuMs = fg.frameGpu.lastMs;
+            stall.slotGpuMs = fg.gpu.lastMs;
+            stall.before = fg.lastSlot;
+            stall.dump = fg.dumpPressNs > fg.lastRealEndNs;
+            stall.ini = iniAppliedNs.load(std::memory_order_relaxed) > fg.lastRealEndNs;
+            stall.vram = gpu_watch_vram_latest(stall.vramUsed, stall.vramBudget, stall.vramSystem, stall.vramAgoMs);
         }
         if (XR_SUCCEEDED(result))
             fg.lastRealEndNs = now;
-        if (warpSettings.automatic && now - fg.autoLogNs >= 15'000'000'000) {  // its line every 15 s, in either state
+        // Its stats window, every 15 s in either state (the pacer's stats line runs only while armed): the time share in
+        // each mode, the switches, and what it reads now.
+        if (warpSettings.automatic && now - fg.autoLogNs >= 15'000'000'000) {
             if (fg.autoLogNs > 0) {
                 const FramegenAutomatic::Time at = fg.automatic.take_time();
-                logf("framegen: Automatic: %.1f s at 2x, %.1f s at the full rate, %d switches over the last %.0f s; now %s",
-                     at.twoXSeconds, at.fullSeconds, at.switches, static_cast<double>(now - fg.autoLogNs) / 1e9,
-                     fg.automatic.mode() == FramegenAutomatic::Mode::Full ? "the full rate" : "2x");
+                const double total = at.twoXSeconds + at.fullSeconds;
+                char busy[32] = "not read";
+                if (fg.autoGpuBusy >= 0)
+                    std::snprintf(busy, sizeof(busy), "%.0f%%", fg.autoGpuBusy);
+                const double predictedNow = fg.automatic.last_predicted_share();
+                char predicted[96] = "not read (at the full rate, or the 2x window not full yet)";
+                if (predictedNow >= 0)  // at 2x: the need p90 it went on, against the return's need in the line's end
+                    std::snprintf(predicted, sizeof(predicted), "%.0f%% (need p90 %.2f ms)", 100.0 * predictedNow,
+                                  fg.automatic.last_need_p90_ms());
+                logf("framegen automatic: window %.0f s: %.0f%% at 2x (%.1f s), %.0f%% at the full rate (%.1f s), %d "
+                     "switches; now %s; interval p50 %.2f ms (a refresh %.2f ms), the last frame's CPU %.2f ms (waiting "
+                     "thread %.2f, ending thread %.2f), GPU busy %s; the full rate's predicted share %s; %s",
+                     static_cast<double>(now - fg.autoLogNs) / 1e9, total > 0 ? 100.0 * at.twoXSeconds / total : 0.0,
+                     at.twoXSeconds, total > 0 ? 100.0 * at.fullSeconds / total : 0.0, at.fullSeconds, at.switches,
+                     fg.automatic.mode() == FramegenAutomatic::Mode::Full ? "the full rate" : "2x",
+                     fg.automatic.interval_p50_ms(), static_cast<double>(fg.runtimePeriodNs) / 1e6, fg.autoCpuMs,
+                     fg.autoWaitWorkMs, fg.autoRenderWorkMs, busy, predicted,
+                     auto_thresholds_text(static_cast<double>(fg.runtimePeriodNs) / 1e6).c_str());
             }
             fg.autoLogNs = now;
         }
@@ -1837,31 +3110,382 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
         fg.realTime = displayTime;
     }
     fg.pacer.real_ended(result, displayTime, kept);
+    // Split threads (framegen.h): the slot between owed for this frame made here, on the ending thread, then the game's
+    // xrWaitFrame held for it let go.
+    bool slotRan = false, slotTried = false;
+    FramegenPacer::Waited slotWaited;
+    if (fg.pacer.owed() || (fg.split && (fg.pacer.kept() || fg.pacer.pending()))) {
+        FramegenPacer::Waited w;
+        const XrTime realTime = displayTime;
+        const bool ran = fg.pacer.split_slot(fg.armed && fg.split, runtime_for(fg.session), w);
+        fg.kept = KeptFrame{};  // shown, skipped or not owed: the textures it holds let go
+        slotTried = true;
+        slotRan = ran;
+        slotWaited = w;
+        if (ran) {  // kept for a stall's line (the slot before the next real frame)
+            fg.lastSlot.known = true;
+            fg.lastSlot.kind = w.kind;
+            fg.lastSlot.lateNs = w.lateNs;
+            fg.lastSlot.beginNs = w.beginNs;
+            fg.lastSlot.endNs = w.endNs;
+            fg.lastSlot.periodsAhead = w.periodsAhead;
+        }
+        if (ran && w.kind == FramegenPacer::Kind::Generated)
+            fg.splitGeneratedTime = w.generatedTime;
+        if (ran && fg.splitSlotsLogged < kSplitSlotsLogged) {
+            ++fg.splitSlotsLogged;
+            const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
+            char what[200];
+            if (w.kind == FramegenPacer::Kind::Generated)
+                std::snprintf(what, sizeof(what),
+                              "generated at display time %lld (%.2f periods past frame N's): xrBeginFrame %.2f ms, warp "
+                              "and xrEndFrame %.2f ms (result %d)",
+                              static_cast<long long>(w.generatedTime),
+                              fg.runtimePeriodNs > 0 ? static_cast<double>(w.generatedTime - realTime) /
+                                                           static_cast<double>(fg.runtimePeriodNs)
+                                                     : 0.0,
+                              ms(w.beginNs), ms(w.endNs), w.generatedResult);
+            else if (w.kind == FramegenPacer::Kind::Missed)
+                std::snprintf(what, sizeof(what),
+                              "missed (its state %.2f periods past frame N's: the frame came too late for the slot "
+                              "after it): that state handed to the game's next xrWaitFrame",
+                              w.periodsAhead);
+            else if (w.kind == FramegenPacer::Kind::Joined)
+                std::snprintf(what, sizeof(what),
+                              "no slot to make (the frame not kept, or disarmed): the early wait's state handed to the "
+                              "game's next xrWaitFrame");
+            else
+                std::snprintf(what, sizeof(what),
+                              "pass-through (shouldRender false, xrBeginFrame failed, or the wait failed: %d): the "
+                              "game's next xrWaitFrame gets the state or waits on its own",
+                              w.generatedResult);
+            logf("framegen: split slot %d of %d logged (made on thread %lu, the ending thread): frame N (display time "
+                 "%lld) ended; the runtime's wait for the slot between held %.2f ms (%s); %s",
+                 fg.splitSlotsLogged, kSplitSlotsLogged, static_cast<unsigned long>(GetCurrentThreadId()),
+                 static_cast<long long>(realTime), ms(w.firstWaitNs), w.early ? "the early one, joined" : "inline", what);
+        }
+        fg.splitCv.notify_all();
+    }
+    if (stall.on)
+        log_stall(stall, slotTried, slotRan, slotWaited);
 }
 
 void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs) {
     if (!experiment.framegen)
         return;
-    fg.gameWaitReturnNs = fg_qpc_ns();
-    fg.gameWaitHoldNs = static_cast<int64_t>(waitMs * 1e6);
+    const int64_t now = fg_qpc_ns();
+    const int64_t hold = static_cast<int64_t>(waitMs * 1e6);
+    // The waiting thread's own work since its wait before returned (Automatic on split threads: framegen_cpu_need).
+    const int64_t before = fg.gameWaitReturnNs.exchange(now, std::memory_order_relaxed);
+    if (before > 0 && now - hold > before)
+        fg.waitWorkNs.store(now - hold - before, std::memory_order_relaxed);
+    fg.gameWaitHoldNs.store(hold, std::memory_order_relaxed);
     if (predictedDisplayPeriod > 0)
         fg.runtimePeriodNs = predictedDisplayPeriod;
 }
 
+void framegen_live_on(bool on) {
+    if (!experiment.framegen)
+        return;  // off at launch: nothing to turn on live (the next launch)
+    if (menuOff.exchange(!on) != !on)
+        logf("live: frame generation %s ([experiment] framegen=%d re-read)%s", on ? "on again" : "off", on ? 1 : 0,
+             on ? ": armed at the game's next xrWaitFrame" : ": disarmed at the game's next xrWaitFrame, nothing generated "
+                                                             "(FramegenBlock::MenuOff); the next launch starts with it off");
+}
+
 void framegen_live_automatic(bool automatic, int belowPercent, int headroomPercent) {
     std::lock_guard guard(fg.mutex);
+    Framegen::Sweep& sw = fg.sweep;
+    const bool edited = sw.iniAutomatic != automatic || sw.iniAutoBelow != belowPercent || sw.iniAutoHeadroom != headroomPercent;
+    sw.iniAutomatic = automatic, sw.iniAutoBelow = belowPercent, sw.iniAutoHeadroom = headroomPercent;
+    if (sw.on && sw.kind == kWarpSweepAutomatic && sw.step >= 1 && sw.step <= sw.steps) {  // the sweep sets them itself
+        if (edited && !sw.iniLogged) {
+            sw.iniLogged = true;
+            logf("framegen sweep: the ini's framegen_automatic %d / framegen_auto_below_percent %d / "
+                 "framegen_auto_headroom_percent %d left while the sweep runs (it sets them itself; they apply when it's "
+                 "done; logged once)",
+                 automatic ? 1 : 0, belowPercent, headroomPercent);
+        }
+        return;
+    }
     if (warpSettings.automatic == automatic && warpSettings.autoBelowPercent == belowPercent &&
         warpSettings.autoHeadroomPercent == headroomPercent)
         return;
-    warpSettings.automatic = automatic;
-    warpSettings.autoBelowPercent = belowPercent;
-    warpSettings.autoHeadroomPercent = headroomPercent;
-    fg.automatic.belowShare = belowPercent / 100.0;
-    fg.automatic.headroomShare = headroomPercent / 100.0;
+    set_automatic(automatic, belowPercent, headroomPercent);
     logf("live: frame generation %s%s", automatic ? "Automatic" : "Fixed 2x",
-         automatic ? (", 2x below " + std::to_string(belowPercent) + "% of the refresh, the full rate again with " +
-                      std::to_string(headroomPercent) + "% headroom").c_str()
+         automatic ? (", " + auto_thresholds_text(static_cast<double>(fg.runtimePeriodNs) / 1e6) +
+                      " (the backoff starts over)").c_str()
                    : "");
+}
+
+float framegen_reactive_threshold_ini(const wchar_t* ini) {
+    wchar_t text[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_reactive_threshold", L"", text, 32, ini);
+    return warp_reactive_threshold_of(text);
+}
+
+int framegen_reactive_bits_ini(const wchar_t* ini) {
+    wchar_t text[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_reactive_bits", L"", text, 32, ini);
+    return warp_reactive_bits_of(text);
+}
+
+bool framegen_debug_reactive_ini(const wchar_t* ini) {
+    return GetPrivateProfileIntW(L"experiment", L"framegen_debug_reactive", 0, ini) != 0;
+}
+
+// framegen_debug_reactive's legend, once a session when it's first on.
+void reactive_legend_log() {
+    static bool logged = false;
+    if (logged || !warpSettings.debugReactive)
+        return;
+    logged = true;
+    std::string legend;
+    for (int b = 0; b < 8; ++b)
+        legend += (b ? ", bit " : "bit ") + std::to_string(b) + " (0x" + "0123456789abcdef"[(1 << b) >> 4] +
+                  "0123456789abcdef"[(1 << b) & 15] + ") " + kWarpReactiveBitNames[b];
+    logf("framegen: debug reactive: the generated frames tinted by the reactive mask's flags at each pixel, half over the "
+         "image, whatever framegen_reactive_bits holds: %s; several bits: their colours' mean", legend.c_str());
+}
+
+const char* soft_blend_text(bool on) {
+    return on ? "frame N's own pixel blended in where the gather is unsettled or surfaces come apart"
+              : "no blend there: the warped pixel alone (the colour check, UI, reactive flags and glass still hold)";
+}
+
+bool framegen_soft_blend_ini(const wchar_t* ini) {
+    return GetPrivateProfileIntW(L"experiment", L"framegen_warp_soft_blend", 1, ini) != 0;
+}
+
+// framegen_sweep holds three keys while it runs (head removal, the soft blend, the glass mode): an ini edit to any is left
+// (logged once); false otherwise.
+bool sweep_holds_ini(int headRemoval, bool softBlend, int glassMode) {
+    Framegen::Sweep& s = fg.sweep;
+    const bool edited = headRemoval != s.iniHeadRemoval || softBlend != s.iniSoftBlend || glassMode != s.iniGlassMode;
+    s.iniHeadRemoval = headRemoval, s.iniSoftBlend = softBlend, s.iniGlassMode = glassMode;
+    if (!s.on || s.kind != kWarpSweepGlass || s.step < 1 || s.step > s.steps)
+        return false;  // (the trims' A/B leaves these keys to the ini)
+    if (edited && !s.iniLogged) {
+        s.iniLogged = true;
+        logf("framegen sweep: the ini's framegen_head_removal %d / framegen_warp_soft_blend %d / framegen_glass_mode %d "
+             "left while the sweep runs (it sets them itself; logged once)",
+             headRemoval, softBlend ? 1 : 0, glassMode);
+    }
+    return true;
+}
+
+void framegen_live_soft_blend(bool on) {
+    std::lock_guard guard(fg.mutex);
+    if (sweep_holds_ini(fg.sweep.iniHeadRemoval, on, fg.sweep.iniGlassMode))
+        return;
+    if (warpSettings.softBlend != on) {
+        logf("live: framegen_warp_soft_blend %d (was %d): %s", on ? 1 : 0, warpSettings.softBlend ? 1 : 0,
+             soft_blend_text(on));
+        warpSettings.softBlend = on;
+    }
+}
+
+// framegen_sweep's step k's settings applied (no ini write), its line, its headset label. Frame generation off: the
+// guards' SweepOff block at the game's next xrWaitFrame (framegen_wait), the same live disarm as Automatic's full rate
+// (a slot owed or an early wait pending finishes the split way first); on again: armed at the next xrWaitFrame.
+void sweep_apply(int k) {
+    Framegen::Sweep& s = fg.sweep;
+    wchar_t title[64], line[96];
+    if (s.kind == kWarpSweepAutomatic) {  // Automatic 2x's kick-in and headroom stepped, Automatic on throughout
+        const double periodMs = static_cast<double>(fg.runtimePeriodNs) / 1e6;
+        if (k > s.steps) {
+            set_automatic(s.iniAutomatic, s.iniAutoBelow, s.iniAutoHeadroom);
+            logf("framegen sweep: sweep done: the ini's Automatic settings again (framegen_automatic %d; %s)",
+                 s.iniAutomatic ? 1 : 0, auto_thresholds_text(periodMs).c_str());
+            std::swprintf(title, 64, L"Frame gen test done");
+            std::swprintf(line, 96, L"Use 2x below %d%%, headroom %d%% (as set)", s.iniAutoBelow, s.iniAutoHeadroom);
+        } else {
+            const WarpSweepAuto st = warp_sweep_auto_step(k);
+            set_automatic(true, st.belowPercent, st.headroomPercent);
+            logf("framegen sweep: step %d of %d: Automatic, %s; now %s; the 'framegen automatic' window and switch "
+                 "lines of this step are its numbers",
+                 k, s.steps, auto_thresholds_text(periodMs).c_str(),
+                 fg.automatic.mode() == FramegenAutomatic::Mode::Full ? "at the full rate" : "at 2x");
+            std::swprintf(title, 64, L"Frame gen test step %d of %d", k, s.steps);
+            std::swprintf(line, 96, L"Use 2x below %d%%, headroom %d%%", st.belowPercent, st.headroomPercent);
+        }
+        s.labelTitle = title;
+        s.labelLine = line;
+        ++s.labelSeq;
+        return;
+    }
+    if (s.kind == kWarpSweepTrims) {  // the trims' A/B: frame generation and the trims alone stepped
+        if (k > kWarpSweepSteps) {
+            sweepTrimsOff.store(false);
+            s.off.store(false);
+            log_line("framegen sweep: sweep done: frame generation on, the trims as the ini has them");
+            std::swprintf(title, 64, L"Frame gen test done");
+            std::swprintf(line, 96, L"Frame gen on, trims as set");
+        } else {
+            const WarpSweepStep st = warp_sweep_step(k, kWarpSweepTrims);
+            if (st.trims >= 0)
+                sweepTrimsOff.store(st.trims == 0);
+            const bool wasOff = s.off.exchange(!st.frameGen);
+            logf("framegen sweep: step %d of %d: %s; trims %s (framegen_trim_counts %d, framegen_trim_flush %d, "
+                 "framegen_trim_guard %d in the ini); the 'framegen cost' and 'framegen: real' lines of this step's "
+                 "windows are its numbers%s",
+                 k, kWarpSweepSteps, st.why, !st.frameGen ? "-" : st.trims == 0 ? "OFF" : "ON",
+                 warpSettings.trimCounts ? 1 : 0, warpSettings.trimFlush ? 1 : 0, warpSettings.trimGuard ? 1 : 0,
+                 st.frameGen == wasOff ? (st.frameGen ? " (frame generation armed again at the game's next xrWaitFrame)"
+                                                      : " (frame generation disarmed at the game's next xrWaitFrame: "
+                                                        "FramegenBlock::SweepOff)")
+                                       : "");
+            std::swprintf(title, 64, L"Frame gen test step %d of %d", k, kWarpSweepSteps);
+            if (!st.frameGen)
+                std::swprintf(line, 96, L"Frame gen OFF (real frames only)");
+            else
+                std::swprintf(line, 96, L"Frame gen on, trims %ls", st.trims == 0 ? L"OFF" : L"ON");
+        }
+        s.labelTitle = title;
+        s.labelLine = line;
+        ++s.labelSeq;
+        return;
+    }
+    warpSettings.headRemoval = kWarpSweepHeadRemoval;
+    warpSettings.softBlend = kWarpSweepSoftBlend;
+    if (k > kWarpSweepSteps) {
+        const WarpSweepStep two = warp_sweep_step(2);
+        warpSettings.glassMode = two.glassMode;
+        s.off.store(false);
+        logf("framegen sweep: sweep done: step 2's settings again (frame generation on, framegen_glass_mode %d, "
+             "head_removal %d, soft_blend %d); the ini's keys apply again from its next edit",
+             two.glassMode, kWarpSweepHeadRemoval, kWarpSweepSoftBlend ? 1 : 0);
+        std::swprintf(title, 64, L"Frame gen test done");
+        std::swprintf(line, 96, L"Back on step 2: frame gen on, glass not held");
+    } else {
+        const WarpSweepStep st = warp_sweep_step(k);
+        if (st.frameGen)
+            warpSettings.glassMode = st.glassMode;
+        const bool wasOff = s.off.exchange(!st.frameGen);
+        char glass[48] = "";
+        if (st.frameGen)
+            std::snprintf(glass, sizeof(glass), ", framegen_glass_mode %d", st.glassMode);
+        logf("framegen sweep: step %d of %d: %s; head_removal %d, soft_blend %d%s; the capture %.0f s in%s", k,
+             kWarpSweepSteps, st.why, kWarpSweepHeadRemoval, kWarpSweepSoftBlend ? 1 : 0, glass,
+             static_cast<double>(warp_sweep_capture_ns(s.stepNs)) / 1e9,
+             st.frameGen == wasOff ? (st.frameGen ? " (frame generation armed again at the game's next xrWaitFrame)"
+                                                  : " (frame generation disarmed at the game's next xrWaitFrame: "
+                                                    "FramegenBlock::SweepOff)")
+                                   : "");
+        std::swprintf(title, 64, L"Frame gen test step %d of %d", k, kWarpSweepSteps);
+        if (!st.frameGen)
+            std::swprintf(line, 96, L"Frame gen OFF (real frames only)");
+        else
+            std::swprintf(line, 96, L"Frame gen on, glass %ls", st.glassMode ? L"held" : L"not held");
+    }
+    s.labelTitle = title;
+    s.labelLine = line;
+    ++s.labelSeq;
+}
+
+void framegen_sweep_poll() {
+    if (!experiment.framegen)
+        return;
+    bool capture = false;
+    {
+        std::lock_guard guard(fg.mutex);
+        Framegen::Sweep& s = fg.sweep;
+        if (!s.on || !s.armed.load() || s.step > s.steps)
+            return;
+        const int64_t now = fg_qpc_ns();
+        if (!s.startNs)
+            s.startNs = now;
+        const int k = warp_sweep_index(now - s.startNs, s.stepNs, s.steps);
+        if (k != s.step) {
+            s.step = k;
+            s.stepStartNs = s.startNs + static_cast<int64_t>(k - 1) * s.stepNs;
+            s.captured = false;
+            sweep_apply(k);
+        }
+        if (s.kind == kWarpSweepTrims || s.kind == kWarpSweepAutomatic)
+            s.captured = true;  // no capture (its dump stalls the game's thread inside a measured step)
+        if (s.step <= s.steps && !s.captured && now - s.stepStartNs >= warp_sweep_capture_ns(s.stepNs)) {
+            s.captured = true;
+            capture = !s.off.load();
+            if (!capture)  // nothing generated this step: the ring and its images would be the step before's
+                logf("framegen sweep: step %d's capture not taken: frame generation is off this step (no slot between "
+                     "made; the ring and its images would be the step before's)",
+                     s.step);
+        }
+    }
+    if (capture)
+        framegen_dump(true);  // (takes the mutex itself)
+}
+
+unsigned framegen_sweep_label(std::wstring& title, std::wstring& line) {
+    std::lock_guard guard(fg.mutex);
+    title = fg.sweep.labelTitle;
+    line = fg.sweep.labelLine;
+    return fg.sweep.labelSeq;
+}
+
+void framegen_note_ini_applied() { iniAppliedNs.store(fg_qpc_ns(), std::memory_order_relaxed); }
+
+int framegen_head_removal_ini(const wchar_t* ini) {
+    wchar_t text[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_head_removal", L"", text, 32, ini);
+    return warp_head_removal_of(text);
+}
+
+void framegen_live_head_removal(int mode) {
+    std::lock_guard guard(fg.mutex);
+    if (sweep_holds_ini(mode, fg.sweep.iniSoftBlend, fg.sweep.iniGlassMode))
+        return;
+    if (warpSettings.headRemoval != mode) {
+        logf("live: frame generation's head removal: framegen_head_removal %d (was %d): %s", mode,
+             warpSettings.headRemoval, kWarpHeadRemovalNames[mode]);
+        warpSettings.headRemoval = mode;
+    }
+}
+
+int framegen_glass_mode_ini(const wchar_t* ini) {
+    wchar_t text[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_glass_mode", L"", text, 32, ini);
+    return warp_glass_mode_of(text);
+}
+
+float framegen_glass_threshold_ini(const wchar_t* ini) {
+    wchar_t text[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_glass_threshold", L"", text, 32, ini);
+    return warp_glass_threshold_of(text);
+}
+
+void framegen_live_glass(int mode, float threshold) {
+    std::lock_guard guard(fg.mutex);
+    if (!sweep_holds_ini(fg.sweep.iniHeadRemoval, fg.sweep.iniSoftBlend, mode) && warpSettings.glassMode != mode) {
+        logf("live: frame generation's glass mask: framegen_glass_mode %d (was %d): %s", mode, warpSettings.glassMode,
+             glass_mode_text(mode));
+        warpSettings.glassMode = mode;
+    }
+    if (warpSettings.glassThreshold != threshold) {
+        logf("live: frame generation's glass threshold %.2f (was %.2f)", threshold, warpSettings.glassThreshold);
+        warpSettings.glassThreshold = threshold;
+    }
+}
+
+void framegen_live_reactive(float threshold, int bits, bool debugReactive) {
+    std::lock_guard guard(fg.mutex);
+    if (warpSettings.reactiveThreshold != threshold) {
+        logf("live: frame generation's reactive threshold %.2f (was %.2f)%s", threshold, warpSettings.reactiveThreshold,
+             reactive_bits() == kWarpReactiveThresholdMode ? ": frame N's own pixel kept where the game's reactive "
+                                                             "mask is over it"
+                                                           : " (not used: framegen_reactive_bits isn't threshold)");
+        warpSettings.reactiveThreshold = threshold;
+    }
+    if (warpSettings.reactiveBits != bits) {
+        warpSettings.reactiveBits = bits;
+        logf("live: frame generation's reactive mask: frame N's own pixel %s", reactive_mode_text().c_str());
+    }
+    if (warpSettings.debugReactive != debugReactive) {
+        warpSettings.debugReactive = debugReactive;
+        logf("live: frame generation's debug reactive tint %s", debugReactive ? "on" : "off");
+        reactive_legend_log();
+    }
 }
 
 int framegen_auto_below_percent() { return warpSettings.autoBelowPercent; }
@@ -1877,13 +3501,26 @@ int framegen_osd_mode() {
     return fg.automatic.mode() == FramegenAutomatic::Mode::Full ? 2 : 1;
 }
 
-bool framegen_dump() {
+bool framegen_capture_on() { return warpSettings.capture; }
+
+bool framegen_dump(bool sweepCapture) {
     if (!experiment.framegen)
         return false;
     std::lock_guard guard(fg.mutex);
+    fg.dumpPressNs = fg_qpc_ns();  // (the stall line names a dump in its interval)
+    // framegen_sweep: the files tagged with the step (sweepK; a press's sweepK-key; sweepdone once it's over)
+    wchar_t sweepTag[24] = {};
+    if (fg.sweep.on && fg.sweep.step >= 1) {
+        if (fg.sweep.step > fg.sweep.steps)
+            std::swprintf(sweepTag, 24, L"-sweepdone%s", sweepCapture ? L"" : L"-key");
+        else
+            std::swprintf(sweepTag, 24, L"-sweep%d%s", fg.sweep.step, sweepCapture ? L"" : L"-key");
+    }
     const int n = static_cast<int>(std::min<uint64_t>(fg.ringCount, Framegen::kRing));
-    logf("framegen: the frame capture hotkey: the last %d slots between, oldest first (fraction from %s)", n,
-         warpSettings.gameFraction ? "the game's frame starts" : "the display times");
+    logf("framegen: %s: the last %d slots between, oldest first (fraction from %s)%s%ls",
+         sweepCapture ? "the sweep's automatic capture" : "the frame capture hotkey", n,
+         warpSettings.gameFraction ? "the game's frame starts" : "the display times", sweepTag[0] ? "; files tagged " : "",
+         sweepTag[0] ? sweepTag + 1 : L"");
     const uint64_t first = fg.ringCount - static_cast<uint64_t>(n);
     for (uint64_t q = first; q < fg.ringCount; ++q)
         log_slot("ring", fg.ring[q % Framegen::kRing]);
@@ -1897,23 +3534,28 @@ bool framegen_dump() {
         logf("framegen: the ring's end (the hotkey pressed): %d slots with a refresh skipped right after them, %d "
              "submitted over 10 ms after their wake-up", skippedAfter, late);
     }
-    WarpPass& w = fg.warp;
-    if (warpSettings.capture && !w.fullArmed) {  // the full-size capture of the next slots
-        SYSTEMTIME ft;
-        GetLocalTime(&ft);
-        std::swprintf(w.fullStamp, 16, L"%02u%02u%02u", ft.wHour, ft.wMinute, ft.wSecond);
-        w.fullArmed = true;
-        w.fullFrom = fg.ringCount;
-        logf("framegen: the full-size capture: the next %d slots' generated eyes and frame N, the middle half of each eye "
-             "each way, as framegen-%ls-full-<n>-generated.png / -frameN.png", WarpPass::kFullSlots, w.fullStamp);
-    }
     // The slot that changed frame N's image most (of those read, within the images' window), and its neighbours' images.
-    if (!warpSettings.capture || !w.snaps || !w.snapSlots)
+    WarpPass& w = fg.warp;
+    if (!warpSettings.capture || !w.snaps || !w.snapSlots) {
+        logf("framegen: the glitch capture: no images (%s)", !warpSettings.capture ? "framegen_capture=0: the numbers only"
+                                                           : "its images never made: no slot generated yet, or no memory");
         return true;
+    }
+    const int64_t dumpStart = fg_qpc_ns();
     const uint64_t imagesFrom = fg.ringCount > w.snapSlots ? fg.ringCount - w.snapSlots : 0;
+    // Only the slots since the last press (its own stall on the game's thread made a long frame that was every later
+    // press's worst: framegen4's presses 21:31:24-28 wrote the same slot's images). The ring stopped if none came since.
+    // (the two slots after it: the long frame the stall made and the one after it)
+    const uint64_t since = w.dumpAtNs ? w.dumpRingCount + 2 : 0;
+    if (w.dumpAtNs)
+        logf("framegen: the glitch capture: %llu slots generated since the last press %.1f s ago (the ring %s); the "
+             "images from the slots after it only (that press's own stall on the game's thread left out)",
+             static_cast<unsigned long long>(fg.ringCount - std::min(fg.ringCount, w.dumpRingCount)),
+             static_cast<double>(dumpStart - w.dumpAtNs) / 1e9,
+             fg.ringCount > w.dumpRingCount ? "moving" : "STOPPED: no slot generated since (the game paused, or no fresh vectors)");
     uint64_t worst = UINT64_MAX;
     double worstShare = -1;
-    for (uint64_t q = std::max(first, imagesFrom); q < fg.ringCount; ++q) {
+    for (uint64_t q = std::max({first, imagesFrom, since}); q < fg.ringCount; ++q) {
         const Framegen::SlotRecord& r = fg.ring[q % Framegen::kRing];
         if (r.missed || r.sampled <= 0)
             continue;
@@ -1924,17 +3566,22 @@ bool framegen_dump() {
         }
     }
     ID3D11Device* device = session_device();
+    w.dumpRingCount = fg.ringCount;
+    w.dumpAtNs = dumpStart;
     if (worst == UINT64_MAX || !device) {
-        log_line("framegen: the glitch capture: no slot with its numbers read in the images' window");
+        log_line("framegen: the glitch capture: no slot with its numbers read in the images' window (since the last press)");
         return true;
     }
+    if (worst == w.dumpWorst)
+        log_line("framegen: the glitch capture: the same slot as the last press (its images again)");
+    w.dumpWorst = worst;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     device->GetImmediateContext(&context);
     const context_hooks::Bypass ours;
     SYSTEMTIME t;
     GetLocalTime(&t);
     wchar_t stamp[32];
-    std::swprintf(stamp, 32, L"%02u%02u%02u", t.wHour, t.wMinute, t.wSecond);
+    std::swprintf(stamp, 32, L"%02u%02u%02u%s", t.wHour, t.wMinute, t.wSecond, sweepTag);
     int written = 0;
     // The worst slot's generated eyes and frame N, the slots either side's generated, the next slot's frame N (N+1).
     for (int k = -2; k <= 2; ++k) {
@@ -1947,14 +3594,85 @@ bool framegen_dump() {
             std::swprintf(n, 96, L"framegen-%s-slot%+d-%s.png", stamp, k, what);
             return std::wstring(n);
         };
+        if (w.snapSeq.size() > base / 2 && w.snapSeq[base / 2] != static_cast<uint64_t>(q)) {
+            logf("framegen: the glitch capture: slot%+d's images hold slot %llu, not %lld (not drawn for it): not written",
+                 k, static_cast<unsigned long long>(w.snapSeq[base / 2]), static_cast<long long>(q));
+            continue;
+        }
         written += snap_write(device, context.Get(), base + 0, file(L"generated")) ? 1 : 0;
         written += snap_write(device, context.Get(), base + 1, file(L"frameN")) ? 1 : 0;
     }
+    // The full-resolution crops: the slot that changed frame N most of those the crops still hold, and the newest.
+    int cropsWritten = 0, diagsWritten = 0;
+    std::string cropNote;
+    if (w.crops) {
+        uint64_t cropWorst = UINT64_MAX, newest = UINT64_MAX;
+        double cropShare = -1;
+        for (unsigned i = 0; i < kWarpCropSlots; ++i) {
+            const uint64_t q = w.cropSeq[i];
+            if (q == UINT64_MAX || q >= fg.ringCount || fg.ringCount - q > Framegen::kRing || q < since)
+                continue;
+            if (newest == UINT64_MAX || q > newest)
+                newest = q;
+            const Framegen::SlotRecord& r = fg.ring[q % Framegen::kRing];
+            const double share = r.sampled > 0 ? static_cast<double>(r.changedOuter + r.changedFocus) / static_cast<double>(r.sampled) : 0;
+            if (share > cropShare) {
+                cropShare = share;
+                cropWorst = q;
+            }
+        }
+        for (const uint64_t q : {cropWorst, newest}) {
+            if (q == UINT64_MAX || (q == newest && newest == cropWorst && cropsWritten))
+                continue;
+            const unsigned i = static_cast<unsigned>(q % kWarpCropSlots);
+            const wchar_t* label = q == cropWorst ? L"crop-worst" : L"crop-newest";
+            wchar_t names[2][96];
+            std::swprintf(names[0], 96, L"framegen-%s-%s-generated.png", stamp, label);
+            std::swprintf(names[1], 96, L"framegen-%s-%s-frameN.png", stamp, label);
+            cropsWritten += crop_write(device, context.Get(), i * 2 + 0, names[0]) ? 1 : 0;
+            cropsWritten += crop_write(device, context.Get(), i * 2 + 1, names[1]) ? 1 : 0;
+            // Its diagnostic images (the same part of each eye, half the size each way), when drawn for that slot.
+            if (w.diags && w.diagSeq[i] == q) {
+                for (unsigned image = 0; image < kWarpDiagImages; ++image) {
+                    wchar_t name[112];
+                    std::swprintf(name, 112, L"framegen-%s-%s-%s.png", stamp, label, kWarpDiagNames[image]);
+                    diagsWritten += diag_write(device, context.Get(), i * kWarpDiagImages + image, name) ? 1 : 0;
+                }
+            }
+            char line[256];
+            std::snprintf(line, sizeof(line), "%s%ls: %llu slots before the press, changed %.2f%%, left eye's crop at uv %.3f,%.3f, "
+                          "right eye's %.3f,%.3f",
+                          cropNote.empty() ? "" : "; ", label, static_cast<unsigned long long>(fg.ringCount - q),
+                          100.0 * std::max(0.0, q == cropWorst ? cropShare : 0.0), w.cropPart[i][0][0], w.cropPart[i][0][1],
+                          w.cropPart[i][1][0], w.cropPart[i][1][1]);
+            cropNote += line;
+        }
+    }
     log_slot("worst", fg.ring[worst % Framegen::kRing]);
+    if (w.diags)
+        logf("framegen: the glitch capture's diagnostic images: %d, framegen-%ls-crop-*-{vectors,head,push,path}.png, the "
+             "same part of each eye as its crop at half the size each way, both eyes side by side. vectors (the game's, "
+             "as made) and head (head_vector as subtracted, framegen_head_removal %d: %s; 0 shows it as made): red 0.5 + "
+             "x/32, green 0.5 + y/32 in output px (x right, y down, towards N-1; +-16 px at the ends; grey-yellow 0.5,0.5 "
+             "is still), blue the texel's distance (1 under 1.5 m: car-attached, 0.5 between, 0 past 20 m or the sky); "
+             "the focus view's own inside its box. push (what the warp moved, the slot's fraction, head taken out): red "
+             "0.5 + x/16, green 0.5 + y/16, blue its length/16. path: grey still (frame N's pixel), green gathered "
+             "along its push (dark green under 0.1 px), magenta a depth edge's two layers, red the gather unsettled or "
+             "surfaces apart (blended with frame N's), cyan the colour check (frame N's held), blue the glass mask held, "
+             "yellow the reactive flags held, white the game's UI; mixed by their weights",
+             diagsWritten, stamp, warpSettings.headRemoval, kWarpHeadRemovalNames[warpSettings.headRemoval]);
+    const std::wstring dir = (std::filesystem::path(log_directory()) / L"captures").wstring();
+    logf("framegen: the glitch capture's full-resolution crops (%ux%u of each eye around the focus box's centre, both eyes "
+         "side by side): %d images, framegen-%ls-crop-*.png%s%s",
+         kWarpCropW, kWarpCropH, cropsWritten, stamp, cropNote.empty() ? " (none: no slot in the crops since the last press)" : ": ",
+         cropNote.c_str());
     logf("framegen: the glitch capture: %d images around the slot that changed frame N most (%.2f%% of counted pixels; "
-         "slot+0), in the logs folder's captures as framegen-%ls-slot*.png (-2..+2: the generated eyes and that slot's frame "
-         "N, both eyes side by side, a sixteenth of their size)",
-         written, 100.0 * worstShare, stamp);
+         "slot+0), saved to %ls as framegen-%ls-slot*.png (-2..+2: the generated eyes and that slot's frame N, both eyes "
+         "side by side, a sixteenth of their size)%s",
+         written, 100.0 * worstShare, dir.c_str(), stamp, written ? "" : " (none written: see the lines above)");
+    logf("framegen: the glitch capture took %.0f ms on the game's thread (a stall of its own: the next press leaves the "
+         "slots before it out)",
+         static_cast<double>(fg_qpc_ns() - dumpStart) / 1e6);
     return true;
 }
 
@@ -1987,29 +3705,109 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     g.cpuSettings = experiment.cpuSettings;
     g.vectors = game && game->framegen_caps().vectors;
     g.composited = experiment.views4 && experiment.views4ComposeD3D11 && game->qvfr_separate_views();
+    g.composedD3D12 = !g.composited && framegen_d3d12_composited();
     g.nativeQuad = nativeQuad.active;
     g.turbo = experiment.turbo.load(std::memory_order_relaxed);
-    g.frameGeneration = frame_generation_set();
     g.vectorXr = vectorXr;
     g.chained = (info && info->next) || state->next;
-    const DWORD endThread = fg.endThread.load();
-    g.otherThread = endThread && endThread != GetCurrentThreadId();
+    g.waitThread = GetCurrentThreadId();
+    g.endThread = fg.endThread.load();
+    fg.waitThread = g.waitThread;
+    g.automatic = warpSettings.automatic;
+    g.sweepOff = fg.sweep.off.load();
+    g.menuOff = menuOff.load(std::memory_order_relaxed);
+    const int64_t entryNs = fg_qpc_ns();  // (split threads: the game's hold for its slot counts from here)
+    std::unique_lock guard(fg.mutex);
+    fg.session = session;
+    // Automatic's decision under the mutex: on split threads the ending thread makes it (framegen_real_ended) while this
+    // thread waits.
     g.automaticIdle = framegen_automatic_idle();
-    std::lock_guard guard(fg.mutex);
     g.failed = fg.pacer.gave_up();
     const FramegenBlock b = framegen_block(g);
+    const FramegenThreadChoice threads = framegen_threads(g.waitThread, g.endThread, g.composedD3D12);
+    log_threads_once(g.endThread, g.endThread && g.endThread != g.waitThread);
+    if (b != fg.shown && b == FramegenBlock::None && g.composedD3D12)
+        log_line(framegen_d3d12_log_line());
     if (b != fg.shown) {
         log_line(framegen_log_line(b));
         fg.shown = b;
     }
     fg.armed = b == FramegenBlock::None;
+    fg.split = fg.armed && threads.threads == FramegenThreads::Split;
+    if (fg.split && !fg.splitLogged) {
+        fg.splitLogged = true;
+        logf("framegen: split threads: the game waits for frames on thread %lu and ends them on thread %lu: the slot "
+             "between is made on the ending thread right after the game's xrEndFrame (the runtime's xrWaitFrame, "
+             "xrBeginFrame, the warp, xrEndFrame), the game's next xrWaitFrame held until it is submitted (at most %lld "
+             "ms; the slot's wait started early on the layer's worker at the game's xrBeginFrame); %s",
+             static_cast<unsigned long>(g.waitThread), static_cast<unsigned long>(g.endThread),
+             static_cast<long long>(kSplitHoldLimitMs),
+             g.automatic ? "Automatic 2x (its need per thread: the waiting thread's work outside xrWaitFrame, the ending "
+                           "thread's xrBeginFrame to xrEndFrame; the full rate disarms live, as the sweep's off step)"
+                         : "Fixed 2x");
+        if (fg.pacer.cover && !fg.splitCoverLogged) {
+            fg.splitCoverLogged = true;
+            log_line("framegen: split threads: late-frame cover (framegen_cover=1) isn't on split threads yet: a "
+                     "refresh-late frame's next slot is the game's (counted as a missed slot)");
+        }
+    }
+    // Split threads: a slot between owed (the frame handed out last, armed), or its state handed over: the game's
+    // wait goes the split way whatever the decision now (the ending thread finds the slot owed, or the runtime has a
+    // wait the game's frame must begin).
+    const bool splitPath = fg.split || fg.pacer.owed() || fg.pacer.handoff();
     // Disarmed with an early wait pending: its state is the game's (the runtime has a wait not yet begun).
-    if (!fg.armed && !fg.pacer.pending()) {
+    if (!fg.armed && !fg.pacer.pending() && !splitPath) {
         if (fg.pacer.kept())
             forget_kept();
         return false;
     }
     const FramegenPacer::Runtime rt = runtime_for(session);
+    if (splitPath) {
+        // Held until the ending thread made the slot owed for the game's last frame (or let go at the limit: its
+        // xrEndFrame isn't coming in step).
+        bool letGo = false;
+        if (fg.pacer.owed() &&
+            !fg.splitCv.wait_for(guard, std::chrono::milliseconds(kSplitHoldLimitMs), [] { return !fg.pacer.owed(); }))
+            letGo = true;
+        const int64_t heldNs = fg_qpc_ns() - entryNs;
+        if (letGo || heldNs > FramegenPacer::kThrottleMinNs)
+            fg.pacer.split_held(heldNs, letGo);
+        if (letGo && fg.splitLetGoLogged < kSplitLetGoLogged) {
+            ++fg.splitLetGoLogged;
+            logf("framegen: split threads: the game's xrWaitFrame held %.1f ms for its slot between and the game's "
+                 "xrEndFrame for its last frame hadn't come (let go %d of %d logged): the game waits on its own; that "
+                 "frame's end makes no slot",
+                 static_cast<double>(heldNs) / 1e6, fg.splitLetGoLogged, kSplitLetGoLogged);
+        }
+        const int64_t t0 = qpc_now();
+        FramegenPacer::Waited w;
+        result = fg.pacer.split_wait(fg.armed, rt, *state, w);
+        waitMs = (qpc_now() - t0) * cpu.msPerTick + static_cast<double>(heldNs) / 1e6;
+        if (XR_SUCCEEDED(result) && state->shouldRender && w.kind != FramegenPacer::Kind::PassThrough)
+            frame_latency_waited(state->predictedDisplayTime, fg.armed);
+        if (fg.splitGeneratedTime > 0 && w.kind == FramegenPacer::Kind::Real && XR_SUCCEEDED(result) &&
+            fg.ringCount > 0 && state->predictedDisplayPeriod > 0) {
+            // The runtime's next slot after the generated one (the game's): one period on, or a refresh skipped after it.
+            Framegen::SlotRecord& r = fg.ring[(fg.ringCount - 1) % Framegen::kRing];
+            if (r.slot == fg.splitGeneratedTime)
+                r.nextPeriods = static_cast<double>(state->predictedDisplayTime - fg.splitGeneratedTime) /
+                                static_cast<double>(state->predictedDisplayPeriod);
+        }
+        fg.splitGeneratedTime = 0;
+        if (w.kind == FramegenPacer::Kind::Missed) {
+            log_miss(w);
+            Framegen::SlotRecord m;
+            m.missed = true;
+            m.atMs = static_cast<int64_t>(static_cast<double>(qpc_now()) * cpu.msPerTick);
+            m.real = fg.realTime;
+            m.previousReal = fg.previousRealTime;
+            ring_add(m);
+        }
+        const FramegenPacer::Stats& s = fg.pacer.stats();
+        if (s.real + s.generated + s.missed + s.passThrough >= 900)
+            log_stats();
+        return true;
+    }
     const int64_t t0 = qpc_now();
     FramegenPacer::Waited w;
     result = fg.pacer.wait(fg.armed, rt, *state, w);
@@ -2046,19 +3844,37 @@ void framegen_began(XrSession session) {
     if (!experiment.framegen)
         return;
     std::lock_guard guard(fg.mutex);
-    if (fg.armed || framegen_automatic_idle())  // (Automatic at the full rate: the real frame's GPU time, its need)
+    const DWORD self = GetCurrentThreadId();
+    fg.beginThread = self;
+    // Split threads: the real frame's GPU time only where the frame also ends (as on plain eyes; the D3D11On12 context
+    // is the layer's own, but the timestamps mark the ending thread's frame); the early wait for the slot between starts
+    // here too, joined on the ending thread (split_began).
+    const bool contextHere = !fg.split || self == fg.endThread.load();
+    if (fg.split && !fg.splitBeginLogged) {
+        fg.splitBeginLogged = true;
+        logf("framegen: split threads: the game begins its frames on thread %lu (%s)", static_cast<unsigned long>(self),
+             contextHere ? "the ending thread: the real frame's GPU time measured there"
+                         : "not the ending thread: the real frame's GPU time not measured");
+    }
+    if (contextHere && (fg.armed || framegen_automatic_idle()))  // (Automatic at the full rate: the real frame's GPU time)
         frame_gpu_mark(true);
     fg.previousBeginNs = fg.beginNs;  // the game's frame starts: its simulation's step (gameFraction)
     fg.beginNs = fg_qpc_ns();
-    fg.pacer.began(fg.armed, runtime_for(session));
+    if (fg.split)
+        fg.pacer.split_began(runtime_for(session));
+    else
+        fg.pacer.began(fg.armed, runtime_for(session));
 }
 
 void framegen_session_ended(XrSession session) {
     frame_latency_end();
     std::lock_guard guard(fg.mutex);
-    if (fg.pacer.drain(runtime_for(session)))
+    if (fg.pacer.owed() || fg.pacer.handoff())
+        log_line("framegen: split threads: a slot between owed or a state handed over dropped at xrEndSession");
+    if (fg.pacer.drain(runtime_for(session)))  // (clears the split threads' owed slot and handover too)
         log_line("framegen: an early wait joined at xrEndSession");
     forget_kept();
+    fg.splitCv.notify_all();  // a wait held for its slot goes on its own
 }
 
 void framegen_session_destroyed() {
@@ -2081,11 +3897,27 @@ void framegen_session_destroyed() {
     fg.gpu = GpuTiming{};
     fg.frameGpu = GpuTiming{};
     fg.warp = WarpPass{};
+    framegen_d3d12_session_destroyed();  // its wrappers and device (fg.warp's views of them gone above)
     fg.missesLogged = 0;
     fg.endThread = 0;
     fg.realTime = fg.previousRealTime = 0;
     fg.armed = false;
     fg.loggedFirst = false;
+    fg.threadsLogged = false;
+    fg.eyeRecord[0] = fg.eyeRecord[1] = Framegen::EyeRecord{};
+    fg.headLogged = false;
+    fg.split = fg.splitLogged = fg.splitCoverLogged = fg.splitBeginLogged = false;
+    fg.splitSlotsLogged = fg.splitLetGoLogged = 0;
+    fg.splitGeneratedTime = 0;
+    fg.stallsLogged = fg.stallsWindowLogged = 0;
+    fg.stallWindowNs = 0;
+    fg.stalls = fg.stallsSession = 0;
+    fg.stallMaxMs = 0;
+    fg.lastSlot = Framegen::LastSlot{};
+    fg.lastRealEndNs = 0;
+    fg.waitThread = fg.beginThread = 0;
+    fg.session = XR_NULL_HANDLE;
+    fg.splitCv.notify_all();
 }
 
 namespace {
@@ -2107,7 +3939,14 @@ void drop_matching(Match match) {
 }  // namespace
 
 void framegen_swapchain_destroyed(XrSwapchain chain) {
-    drop_matching([chain](const KeptFrame& k) { return std::find(k.chains.begin(), k.chains.end(), chain) != k.chains.end(); });
+    // ACE's eye chain takes the layer's D3D12 output chain with it (session.cpp): a kept frame showing that goes too.
+    const XrSwapchain output = framegen_d3d12_output_of(chain);
+    drop_matching([chain, output](const KeptFrame& k) {
+        return std::find(k.chains.begin(), k.chains.end(), chain) != k.chains.end() ||
+               (output && std::find(k.chains.begin(), k.chains.end(), output) != k.chains.end());
+    });
+    std::lock_guard guard(fg.mutex);
+    framegen_d3d12_chain_destroyed(output ? output : chain);
 }
 
 void framegen_space_destroyed(XrSpace space) {
@@ -2138,27 +3977,104 @@ void framegen_configure(const wchar_t* ini) {
     w.autoHeadroomPercent = ini_int(ini, kFramegenAutoHeadroom);
     w.autoCycleSeconds =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_auto_cycle_s", 0, ini)), 0, 600);
+    w.reactiveThreshold = framegen_reactive_threshold_ini(ini);
+    w.reactiveBits = framegen_reactive_bits_ini(ini);
+    w.debugReactive = framegen_debug_reactive_ini(ini);
+    w.glassMode = framegen_glass_mode_ini(ini);
+    w.glassThreshold = framegen_glass_threshold_ini(ini);
+    w.headRemoval = framegen_head_removal_ini(ini);
+    w.softBlend = framegen_soft_blend_ini(ini);
+    // framegen_diag=1 (or framegen_debug over 0): the diagnostic lines and their read-backs (FramegenWarpSettings::diag).
+    w.diag = w.debug > 0 || GetPrivateProfileIntW(L"experiment", L"framegen_diag", 0, ini) != 0;
+    // The D3D12 backend's trims (FramegenWarpSettings::trimCounts and the rest), each on unless its key says 0.
+    w.trimCounts = GetPrivateProfileIntW(L"experiment", L"framegen_trim_counts", 1, ini) != 0;
+    w.trimFlush = GetPrivateProfileIntW(L"experiment", L"framegen_trim_flush", 1, ini) != 0;
+    w.trimGuard = GetPrivateProfileIntW(L"experiment", L"framegen_trim_guard", 1, ini) != 0;
+    // framegen_sweep (a test, framegen_sweep_poll): 1 the trims' A/B, 2 the glass hold's (warp_sweep_step), 3 Automatic's
+    // settings (warp_sweep_auto_step).
+    const int sweepKind =
+        warp_sweep_kind_of(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_sweep", 0, ini)));
+    const bool sweepOn = sweepKind != 0;
+    const int sweepSeconds =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_sweep_seconds", 60, ini)), 10, 600);
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
+    fg.sweep.on = sweepOn;
+    fg.sweep.kind = sweepKind;
+    fg.sweep.steps = warp_sweep_steps(sweepKind);
+    fg.sweep.iniAutomatic = w.automatic;
+    fg.sweep.iniAutoBelow = w.autoBelowPercent;
+    fg.sweep.iniAutoHeadroom = w.autoHeadroomPercent;
+    sweepTrimsOff.store(false);
+    fg.sweep.stepNs = static_cast<int64_t>(sweepSeconds) * 1'000'000'000;
+    fg.sweep.iniHeadRemoval = w.headRemoval;
+    fg.sweep.iniSoftBlend = w.softBlend;
+    fg.sweep.iniGlassMode = w.glassMode;
     fg.automatic.belowShare = w.autoBelowPercent / 100.0;
     fg.automatic.headroomShare = w.autoHeadroomPercent / 100.0;
     fg.automatic.cycleNs = static_cast<int64_t>(w.autoCycleSeconds) * 1'000'000'000;
     fg.pacer.cover = w.cover && w.mode == FramegenMode::Extrapolate;
-    logf("experiment: framegen %s 2x, %s (motion limit %d%% of the view's width, suppression %d, debug %d, the head's "
-         "motion to the slot %s, the push's fraction %s, late-frame cover %s)%s",
+    logf("experiment: framegen %s 2x, %s (motion limit %d%% of the view's width, suppression %d, reactive threshold %.2f "
+         "(live), debug %d, the head's motion to the slot %s, the push's fraction %s, late-frame cover %s)%s",
          w.automatic ? "Automatic" : "Fixed",
          w.mode == FramegenMode::Copy ? "the slot between a copy of the last frame"
                                       : "the slot between extrapolated half a game frame on",
-         w.motionLimitPercent, w.suppression, w.debug,
+         w.motionLimitPercent, w.suppression, w.reactiveThreshold, w.debug,
          w.head ? "drawn by the warp, the slot's predicted pose submitted" : "left to the runtime (frame N's pose)",
          w.gameFraction ? "from the game's frame starts (0.35-0.65)" : "from the display times (0.2-1)",
          w.cover ? "on" : "off",
          w.automatic ? (w.autoCycleSeconds ? " (Automatic: a test cycle, the two states in turn)"
                                            : " (Automatic: the full rate while the game holds it)")
                      : "");
+    logf("experiment: framegen's reactive mask: frame N's own pixel %s; debug tint (framegen_debug_reactive) %s",
+         reactive_mode_text().c_str(), w.debugReactive ? "on" : "off");
+    reactive_legend_log();
+    logf("experiment: framegen's glass mask (a game that gives the scene before and after its translucent layers: ACE): "
+         "framegen_glass_mode %d, %s; threshold %.2f (framegen_glass_threshold; both live); framegen_debug_reactive "
+         "shows it cyan",
+         w.glassMode, glass_mode_text(w.glassMode), w.glassThreshold);
+    logf("experiment: framegen's head removal (a game whose vectors carry the head's own motion: ACE): "
+         "framegen_head_removal %d, %s (live: 0 off, 1 as made, 2 y flipped, 3 x flipped, 4 halved, 5 doubled, 6 the "
+         "poses swapped); the head removal check's lines weigh them all once a stats window%s",
+         w.headRemoval, kWarpHeadRemovalNames[w.headRemoval],
+         w.diag ? "" : " (with framegen_diag=1 or framegen_debug over 0: off now)");
+    logf("experiment: framegen_diag %d: the head removal check, the reactive mask's read-back and bytes, the glass line %s",
+         w.diag ? 1 : 0, w.diag ? "each stats window" : "off (framegen_diag=1 or framegen_debug over 0 for them)");
+    logf("experiment: framegen_warp_soft_blend %d (live): %s", w.softBlend ? 1 : 0, soft_blend_text(w.softBlend));
+    logf("experiment: frame generation's trims on the D3D12 backend (ACE; LMU's D3D11 path never): framegen_trim_counts "
+         "%d (the warp's counters from every %uth pixel, not every %uth), framegen_trim_flush %d (one D3D11On12 flush a "
+         "slot), framegen_trim_guard %d (the context cleared, not saved and restored); the 'framegen cost' line each stats "
+         "window",
+         w.trimCounts ? 1 : 0, warp_count_every(kWarpCountMaskTrimmed), warp_count_every(kWarpCountMaskDefault),
+         w.trimFlush ? 1 : 0, w.trimGuard ? 1 : 0);
+    if (sweepKind == kWarpSweepTrims)
+        logf("experiment: framegen_sweep 1 (the trims' A/B): %d steps of %d s (framegen_sweep_seconds) from the first stats "
+             "window with eyes warped: 1 and 4 frame generation on, every trim on; 2 and 5 on, every trim off (as "
+             "ace-framegen-final2); 3 and 6 frame generation off (the baseline); then on with the ini's trims; a headset "
+             "notice each step; no capture",
+             kWarpSweepSteps, sweepSeconds);
+    if (sweepKind == kWarpSweepGlass)
+        logf("experiment: framegen_sweep 2: %d steps of %d s (framegen_sweep_seconds) from the first stats window with "
+             "eyes warped: 1 frame generation off (real frames only); 2 on, framegen_glass_mode 0 (nothing held); 3 on, "
+             "framegen_glass_mode 1 (the glass held); 4 off; 5 as 2; 6 as 3; then step 2 again; head_removal 1 and "
+             "soft_blend 1 throughout; a capture %.0f s into each step with frame generation on (files tagged sweepK); "
+             "the ini's head removal, soft blend and glass mode left meanwhile",
+             kWarpSweepSteps, sweepSeconds, static_cast<double>(warp_sweep_capture_ns(fg.sweep.stepNs)) / 1e9);
+    if (sweepKind == kWarpSweepAutomatic) {
+        std::string steps;
+        for (int k = 1; k <= fg.sweep.steps; ++k) {
+            const WarpSweepAuto st = warp_sweep_auto_step(k);
+            steps += (k > 1 ? "; " : "") + std::to_string(k) + " below " + std::to_string(st.belowPercent) +
+                     "% headroom " + std::to_string(st.headroomPercent) + "%";
+        }
+        logf("experiment: framegen_sweep 3 (Automatic's settings): %d steps of %d s (framegen_sweep_seconds) from the "
+             "first stats window with eyes warped, Automatic on throughout: %s; then the ini's settings again; a headset "
+             "notice each step; no capture; the ini's Automatic keys left meanwhile",
+             fg.sweep.steps, sweepSeconds, steps.c_str());
+    }
     if (w.automatic)
-        logf("framegen: Automatic: 2x below %d%% of the refresh, the full rate again with %d%% headroom", w.autoBelowPercent,
-             w.autoHeadroomPercent);
+        logf("framegen: Automatic: %s (the return rule: framegen.h FramegenAutomatic)",
+             auto_thresholds_text(0).c_str());
 }
 
 }  // namespace simqvfr::layer

@@ -28,7 +28,7 @@
 #include "../../engine/fsr_upscale.h"
 #include "../../i18n.h"
 #include "../../log.h"
-#include "../lmu/mvr_probe.h"
+#include "../../engine/multi_view_shaders_abi.h"
 #include "dlss_chain.h"
 #include "dlss_probe_math.h"
 #include "pass_probe.h"
@@ -296,7 +296,7 @@ struct Render {
 uint64_t pixel_id(ID3D11PixelShader* ps) {
     uint64_t id = 0;
     UINT size = sizeof(id);
-    if (!ps || FAILED(ps->GetPrivateData(lmu::kPixelIdGuid, &size, &id)) || size != sizeof(id))
+    if (!ps || FAILED(ps->GetPrivateData(simqvfr::mvs::kPixelIdGuid, &size, &id)) || size != sizeof(id))
         return 0;
     return id;
 }
@@ -1859,7 +1859,7 @@ void corner_dlss_configure(const CornerDlss& c) {
                                      "mask, P the located views, Z a capture" : "");
 }
 
-void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale) {
+void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale, int fsrProvider) {
     if (!configured.load(std::memory_order_acquire))
         return;
     std::lock_guard lock(xs.mutex);
@@ -1870,6 +1870,7 @@ void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int
     l.eyePreset = eyePreset;
     l.textureSharpening = 0;
     l.upscaler = upscaler;
+    l.fsrProvider = fsrProvider;
     l.lightGlow = 0;  // (the image DLSS takes is in 0..1: no exposure scale)
     xs.live = l;
     xs.livePending = true;

@@ -46,13 +46,6 @@ constexpr Help kHelp[] = {
      L"At the periphery’s lower resolution the game blends them into a light solid shade, so the focus area looked "
      L"darker behind them. At 100% the periphery reads its textures at the same detail level as the focus area; lower "
      L"it if distant textures shimmer in your side vision. 0% is off (the game’s own); it changes while you drive.")},
-    {I18N(L"Leaf edges: trees"),
-     I18N(L"Fuller tree canopies in the focus area. The focus area’s sharper textures cut leaf edges thinner than your "
-     L"side vision does, so trees looked see-through there. 100% cuts them at the periphery’s level, 0% is off (the "
-     L"sharpest, the game’s own); colour and lighting stay sharp either way. It changes while you drive.")},
-    {I18N(L"Leaf edges: fences"),
-     I18N(L"The same for fences, grilles and other cut-out surfaces that aren’t trees: higher fills their wires in, "
-     L"lower keeps them thin and crisp. 100% matches the periphery, 0% is off. It changes while you drive.")},
     {I18N(L"Game Lighting Enhancement"),
      I18N(L"Adds highlights and shading to the cars at night. "
      L"Sim-QVFR relights each car after the game draws it, before the game's own post-processing: highlights where the "
@@ -214,19 +207,9 @@ constexpr Help kHelp[] = {
      L"less. 3.5 m suits most circuits. Changes while you drive.")},
     {I18N(L"Show focus outline"), I18N(L"Draws the focus area’s edge, to see where it is and how it follows your eyes. For setting up; "
                             L"turn it off to drive.")},
-    {I18N(L"Use Cheeky Foveated DLSS"),
-     I18N(L"Runs Cheeky Foveated DLSS inside the game, for the DLSS options below. Needs an NVIDIA RTX GPU, DLSS on in the game, and Cheeky’s "
-     L"download. Applies at the next launch.")},
-    {I18N(L"Cheaper outer views"),
-     I18N(L"The outer views get Cheeky’s DLAA at a lower resolution instead of the game’s DLSS: GPU time saved on the views you see "
-     L"least.")},
-    {I18N(L"Outer DLAA scale"), I18N(L"The resolution of that cheaper pass. Lower saves more GPU time and softens the side view.")},
-    {I18N(L"Focus supersampling"), I18N(L"Renders the focus views above their size before DLSS: a sharper centre, for more GPU time.")},
     {I18N(L"Frame generation"),
-     I18N(L"Cheeky’s DLSS frame generation adds frames between the game’s: smoother motion when the game can’t hold the refresh rate, for some "
-     L"GPU time and latency. Turn OpenXR Toolkit’s Turbo mode off with it, and run no other frame generator.")},
-    {I18N(L"Center region"), I18N(L"The part of the view frame generation makes at full quality (it follows your eyes when eye tracked). "
-                       L"Larger looks better and costs more GPU time.")},
+     I18N(L"Sim-QVFR’s own frame generation: the game runs at half the headset’s refresh and Sim-QVFR makes "
+     L"the frame between from its motion. Run no other frame generator with it.")},
     // Sections' reference text, by their titles (their footers keep a line).
     {I18N(L"Load order"),
      I18N(L"Nearest the game first. Each launch loads these below the Sim-QVFR layer in this order; a layer off in Windows can "
@@ -308,11 +291,6 @@ constexpr Help kHelp[] = {
      I18N(L"Each corner moves toward the middle of the focus region, percent of its width (in) or height (down, up). Pull the top "
      L"corners in for a trapezoid: more of the dash sharp, less of the far field. The focus view still renders the whole "
      L"box, so the cost stays the same.")},
-    {I18N(L"Cheeky Foveated DLSS"),
-     I18N(L"No Cheeky loader goes in the game folder: Sim-QVFR loads Cheeky’s runtime into the game itself.")},
-    {I18N(L"Frame generation (experimental)"),
-     I18N(L"Outside the center region frames are warped with the game’s motion. Lower scales use less GPU time and memory. With "
-     L"an eye-tracked focus (the Foveation card) the region follows your eyes too, through Cheeky’s OpenXR layer.")},
     {I18N(L"Placement"), I18N(L"The settings menu stays 0.8 m in front of your head, wherever you look.")},
     {I18N(L"Use DLSS"),
      I18N(L"Sim-QVFR evaluates NVIDIA’s DLSS on each view, with depth and motion it works out from the game’s own frames, "
@@ -324,6 +302,10 @@ constexpr Help kHelp[] = {
      L"with the same depth and motion: FSR 4 where AMD’s software offers it for your card (Radeon RX 9000, and newer "
      L"drivers on RX 7000 and 6000), FSR 3.1 elsewhere. Sim-QVFR includes AMD’s FSR files. Tested only as FSR 3.1 on an "
      L"NVIDIA card so far: tell us how it runs on yours.")},
+    {I18N(L"FSR version"),
+     I18N(L"FSR 4 runs where AMD’s software offers it for your card (Radeon RX 9000); elsewhere FSR 4 falls back to FSR 3.1. "
+     L"FSR 3.1 keeps the older version even where FSR 4 is offered, for a comparison or a lighter GPU load. Changes "
+     L"while the game runs, with a short stutter.")},
     {I18N(L"Periphery preset"),
      I18N(L"Steadier or cheaper DLSS outside the focus area. K: a steadier picture, at a higher cost. F: about half the cost, a "
      L"little more flicker on edges. With eye tracking you rarely look there, so F is usually fine; with a fixed focus, K.")},
@@ -373,7 +355,7 @@ constexpr Help kHelp[] = {
      L"quality one.")},
     {I18N(L"Focus preset"),
      I18N(L"The DLSS preset for the sharp focus views. With Sim-QVFR’s DLSS, Default is NVIDIA’s choice for the mode: K, and M at "
-     L"Performance, which costs more. With Cheeky, Game default keeps the game’s.")},
+     L"Performance, which costs more.")},
     {I18N(L"Other cars’ motion"),
      I18N(L"Gives DLSS each other car’s own motion, so cars passing, alongside or ahead stay clean instead of smearing. Turn it off "
      L"for more headroom: in a field of cars it costs about 0.5 ms of CPU and 0.2 to 0.5 ms of GPU a frame. Applies at the "
@@ -407,18 +389,7 @@ constexpr Help kHelp[] = {
      L"It adds about 2 ms of GPU time per eye at least, however small you make it.")},
     {I18N(L"Periphery working size"), I18N(L"As the focus working size, for the periphery.")},
     {I18N(L"Periphery covered"), I18N(L"How much of each eye’s view the model covers, around the focus area.")},
-    {I18N(L"Foveated DLSS"), I18N(L"Off leaves the game’s own DLSS on every view.")},
-    {I18N(L"Outer preset"), I18N(L"The DLSS preset of the outer views’ own pass (Cheaper outer views).")},
-    {I18N(L"Fix motion-vector blur"), I18N(L"Cheeky’s workaround for smearing with some presets. Adds GPU work.")},
     {I18N(L"DLSS-NR"), I18N(L"NVIDIA’s DLSS-NR (DLSS 5) on the focus views. Needs nvngx_dlssnr.dll next to the game.")},
-    {I18N(L"DLSS-NR passes"), I18N(L"Each extra DLSS-NR pass costs about one more NR evaluation.")},
-    {I18N(L"Multiplier"), I18N(L"Frames shown per frame the game renders: 2x adds one generated frame between each two of the game’s.")},
-    {I18N(L"Center FG scale"), I18N(L"Frame generation’s resolution in the center region. Lower uses less GPU time and memory.")},
-    {I18N(L"Periphery FG scale"), I18N(L"Frame generation’s resolution around the center region. Lower uses less GPU time and memory.")},
-    {I18N(L"Release game"),
-     I18N(L"When the game starts its next frame. Never: CPU and GPU overlap (most frames). Capture: after the GPU finishes. "
-     L"Generated: after the generated frame.")},
-    {I18N(L"Show the center region"), I18N(L"Outlines the region in the headset, to check that it follows your eyes.")},
     {I18N(L"Rim"), I18N(L"How far the helmet’s padding reaches into the view.")},
     {I18N(L"Corners"), I18N(L"Rounds the helmet’s visor opening.")},
     {I18N(L"Lighting"), I18N(L"How much the scene lights the helmet.")},
@@ -444,10 +415,27 @@ constexpr Help kHelp[] = {
     {I18N(L"Helmet images"),
      I18N(L"Your own helmet: top.png, bottom.png and visor.png in the helmet folder next to the layer. Size and Height place them "
      L"(degrees of view, and above straight ahead).")},
+    {I18N(L"Close to tray"),
+     I18N(L"On, the window’s close button, Alt+F4 and minimizing hide the launcher in the system tray, by the clock, "
+     L"instead of closing it. Click its icon there to bring the window back; right-click it and choose Quit to close "
+     L"the launcher. Off, closing the window closes the launcher, and minimizing keeps it on the taskbar.")},
+    {I18N(L"Hide to tray when a game starts"),
+     I18N(L"On, the launcher’s window goes to the system tray once Launch has started the game, out of the way while you "
+     L"drive. It comes back by itself only if the game crashes, to show what happened; otherwise click its tray icon. "
+     L"Works with Close to tray on or off.")},
 };
+
+namespace {
+int ownHelpOnly = 0;  // OwnHelpOnly's alive
+}  // namespace
+
+OwnHelpOnly::OwnHelpOnly() { ++ownHelpOnly; }
+OwnHelpOnly::~OwnHelpOnly() { --ownHelpOnly; }
 
 // kHelp's index for a label as drawn (in the current language, or English), -1 without help.
 int help_index(const std::wstring& label) {
+    if (ownHelpOnly > 0)  // a mod's settings: their labels are their own
+        return -1;
     for (int i = 0; i < static_cast<int>(std::size(kHelp)); ++i)
         if (label == kHelp[i].label || label == tr(kHelp[i].label))
             return i;

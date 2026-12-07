@@ -14,8 +14,9 @@
 #include "../../engine/dlss_settings.h"
 #include "../../log.h"
 #include "../../probe/aftermath.h"
+#include "../../quad/color_grade.h"
 #include "../identity_adapter.h"
-#include "../lmu/mvr_probe.h"
+#include "../../engine/multi_view_shaders.h"
 #include "corner.h"
 #include "dlss_probe.h"
 #include "fixation.h"
@@ -72,7 +73,7 @@ public:
         // a pair: the violet flash): their draws rewritten per draw with that row left alone. [experiment] scs_tint_rows=0:
         // as before (an A/B).
         if (GetPrivateProfileIntW(L"experiment", L"scs_tint_rows", 1, ini) != 0) {
-            lmu::mvr_probe_tint_rows(true);
+            simqvfr::mvs::mvr_probe_tint_rows(true);
             corner_tint_rows(true);
             simqvfr::log_line("scs corner: shaders that read a constant row as a colour keep it out of the pair rule");
         }
@@ -83,12 +84,12 @@ public:
         // signs' forward pass): their focus view reads its own region, not the eye's corner. [experiment]
         // scs_own_pixel_loads=0: as before (an A/B).
         if (focusPercent_ > 0 && GetPrivateProfileIntW(L"experiment", L"scs_own_pixel_loads", 1, ini) != 0) {
-            lmu::mvr_probe_own_pixel_loads(true);
+            simqvfr::mvs::mvr_probe_own_pixel_loads(true);
             corner_own_pixel_loads(true);
             simqvfr::log_line("scs focus: scene pixel shaders that load at a projected screen position read their own pixel");
         }
         if (focusPercent_ > 0 && GetPrivateProfileIntW(L"experiment", L"scs_focus_position", 1, ini) != 0) {
-            lmu::mvr_probe_position_twins(true);
+            simqvfr::mvs::mvr_probe_position_twins(true);
             simqvfr::log_line("scs focus: full-screen passes that use screen pixels are replayed at the box's place on the eye's screen");
         }
         // The DLSS probe (dlss_probe.h; dev builds, log only): the shaders' reflection through the shader probe, the
@@ -98,12 +99,12 @@ public:
         dlss_probe_wanted(dlssProbe, dlssProbe && GetPrivateProfileIntW(L"experiment", L"scs_dlss_probe_nudge", 0, ini) != 0);
         if (dlssProbe) {
             shaderProbe_ = true;
-            lmu::mvr_probe_shader_observer(&dlss_probe_shader);
+            simqvfr::mvs::mvr_probe_shader_observer(&dlss_probe_shader);
             if (!cornerPercent_)
                 passProbe_ = true;
         }
         if (shaderProbe_)  // with the focus view on, each shader keeps its twin (the scene draws bind it)
-            shaderProbe_ = lmu::mvr_probe_install(ini, focusPercent_ > 0);
+            shaderProbe_ = simqvfr::mvs::mvr_probe_install(ini, focusPercent_ > 0);
         if (cornerPercent_)
             passProbe_ = false;
         if (focusPercent_ > 0)
@@ -112,6 +113,13 @@ public:
         // the boxes left parallel.
         fixation_wanted(focusPercent_ > 0 && GetPrivateProfileIntW(L"experiment", L"scs_fixation", 1, ini) != 0,
                         GetPrivateProfileIntW(L"experiment", L"scs_fixation_converge", 1, ini) != 0);
+        // Sharpening (CAS on the focus view as it is composed over its box) and colour correction (the whole headset
+        // image), from the ini at launch; the headset menu's changes come through live_view.
+        if (cornerPercent_ && ini) {
+            float grade[3];
+            simqvfr::color_grade_constants(simqvfr::read_color_grade(ini), grade);
+            finish(simqvfr::ini_int(ini, simqvfr::kSharpenPercent) / 100.0, grade, "at launch");
+        }
         // Sim-QVFR's own DLSS (corner.h CornerDlss): with the corner, [dlss] (live), unless [experiment] scs_dlss=0.
         if (cornerPercent_ && shaderProbe_ && GetPrivateProfileIntW(L"experiment", L"scs_dlss", 1, ini) != 0)
             configure_dlss(ini);
@@ -157,6 +165,7 @@ public:
             corner_set_live(corner, fx, fy, density);
         }
         corner_set_look(static_cast<float>(v.feather), static_cast<float>(v.cornerRadius), v.border, v.borderColor);
+        finish(v.sharpness, v.grade, "live");
         liveSeen_ = true;
         liveCorner_ = corner;
         liveFocus_ = fx;
@@ -192,7 +201,7 @@ public:
     }
     void d3d11_session(ID3D11Device* device) override {
         if (shaderProbe_)
-            lmu::mvr_probe_device(device);
+            simqvfr::mvs::mvr_probe_device(device);
         if (cornerPercent_)
             corner_install(device, cornerPercent_, shaderProbe_ ? focusPercent_ : 0);
         if (passProbe_)
@@ -222,7 +231,8 @@ public:
         if (!dlssConfigured_ || s == dlssSettings_)
             return;
         dlssSettings_ = s;
-        corner_dlss_live(s.on, s.eyePreset, s.focusPreset, s.upscaler, s.focusScale);
+        corner_dlss_live(s.on, s.eyePreset, s.focusPreset, s.upscaler, s.focusScale,
+                         fsrForced3_ || s.fsrVersion == 3 ? 3 : 0);
         if (s.upscaler == 1)  // AMD FSR: no presets; its native AA for DLAA
             simqvfr::logf("scs dlss: the player's settings: %s, AMD FSR, focus view %s (%d%%)%s", s.on ? "ON" : "off",
                           s.focusScale >= 100 ? "native AA" : simqvfr::dlss::focus_mode_name(s.focusScale), s.focusScale,
@@ -246,7 +256,7 @@ public:
         if (passProbe_)
             pass_probe_frame_end();
         if (shaderProbe_)
-            lmu::mvr_probe_frame_end();
+            simqvfr::mvs::mvr_probe_frame_end();
     }
 
 private:
@@ -352,7 +362,8 @@ private:
         // NVIDIA RTX card FSR runs whatever it says (corner_dlss_configure: fsrWhereNoDlss). scs_fsr_provider=3: the
         // newest FSR 3.x even where FSR 4 is offered; scs_fsr_folder: AMD's two DLLs' folder (else beside the layer).
         c.run.upscaler = s.upscaler;
-        c.run.fsrProvider = key(L"scs_fsr_provider", 0) == 3 ? 3 : 0;
+        fsrForced3_ = key(L"scs_fsr_provider", 0) == 3;  // the older test key; else the player's [dlss] fsr_version (live)
+        c.run.fsrProvider = fsrForced3_ || s.fsrVersion == 3 ? 3 : 0;
         wchar_t fsrFolder[MAX_PATH] = {};
         GetPrivateProfileStringW(L"experiment", L"scs_fsr_folder", L"", fsrFolder, MAX_PATH, ini);
         c.run.fsrFolder = fsrFolder;
@@ -377,7 +388,33 @@ private:
         dlssConfigured_ = true;
     }
 
+    // The focus view's sharpening and the image's colour correction into the corner (corner_set_finish), logged when
+    // they change: "scs: sharpening 40%, colour correction on (exposure x1.41, brightness ^0.84, contrast/saturation
+    // 1100/1000) live".
+    void finish(double sharpness, const float (&grade)[3], const char* when) {
+        const double s = std::clamp(sharpness, 0.0, 1.0);
+        if (finishSeen_ && s == sharpness_ && std::equal(grade, grade + 3, grade_))
+            return;
+        finishSeen_ = true;
+        sharpness_ = s;
+        std::copy(grade, grade + 3, grade_);
+        corner_set_finish(static_cast<float>(s), grade);
+        const int packed = static_cast<int>(grade[2]);
+        if (grade[0] > 0)
+            simqvfr::logf("scs: sharpening %.0f%%, colour correction on (exposure x%.2f, brightness ^%.2f, "
+                          "contrast/saturation %d/%d) %s",
+                          s * 100, grade[0], grade[1], packed % simqvfr::kColorPackShift,
+                          packed / simqvfr::kColorPackShift, when);
+        else
+            simqvfr::logf("scs: sharpening %.0f%%%s, colour correction off %s", s * 100, s > 0 ? " (CAS)" : " (off)",
+                          when);
+    }
+
+    bool finishSeen_ = false;
+    double sharpness_ = 0;
+    float grade_[3] = {};
     bool dlssConfigured_ = false;
+    bool fsrForced3_ = false;  // [experiment] scs_fsr_provider=3 (a test): FSR 3.1 whatever [dlss] fsr_version says
     simqvfr::DlssSettings dlssSettings_;
     bool passProbe_ = false, shaderProbe_ = false;
     int cornerPercent_ = 0, focusPercent_ = 0;

@@ -1,6 +1,7 @@
 // Report an issue (its panel), the report's zip (and dragging it into the issue), exporting the logs, the Get help card,
 // and the description box (a native edit over the canvas).
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -11,7 +12,9 @@
 
 #include "../launcher.h"
 #include "../launch_plan.h"
+#include "../crash_blame.h"
 #include "../report.h"
+#include "../update_check.h"
 #include "../../games/game.h"
 #include "../../log_prefix.h"
 #include "launcher_version.h"
@@ -23,6 +26,12 @@
 namespace simqvfr::launcher::ui::win {
 
 namespace {
+
+// What the report's zip holds, said where it is made and where it is attached: the issue is public.
+constexpr const wchar_t* kReportZipPublic =
+    I18N(L"The zip holds your logs, game settings and recent captures (screenshots of the game). Anyone can see it once "
+         L"it is in the issue.");
+
 
 // "<prefix>-<local time>.zip".
 std::wstring zip_name(const wchar_t* prefix) {
@@ -59,6 +68,9 @@ void export_logs() {
     IssueReport report{widen(SIM_QVFR_VERSION), app.s, app.runtime, system_info(), name};
     report.causes = likely_causes(app.s, app.runtime);
     report.gameSettings = newest_game_settings(logs);
+    report.lastCrash = last_crash_text(runtime_info_path());
+    report.launchError = last_launch_error(logs);
+    report.gameNotes = session_report_notes(report.runtime.session.log);
     std::vector<ReportFile> files = logs_to_zip();
     files.push_back({L"details.md", L"", utf8(issue_details(report))});
     const std::wstring zip = logs + L"\\" + name;
@@ -89,6 +101,9 @@ void report_issue() {
         report.description.erase(at, 1);
     report.causes = likely_causes(app.s, app.runtime);
     report.gameSettings = newest_game_settings(logs);
+    report.lastCrash = last_crash_text(runtime_info_path());
+    report.launchError = last_launch_error(logs);
+    report.gameNotes = session_report_notes(report.runtime.session.log);
     std::vector<ReportFile> files = logs_to_zip();
     files.push_back({L"issue.md", L"", utf8(issue_body(report))});
     const std::wstring zip = logs + L"\\" + name;
@@ -104,11 +119,43 @@ void report_issue() {
         app.reportZip.clear();
         InvalidateRect(app.hwnd, nullptr, FALSE);
     }
+    // A game a community mod adds: its author's repository, unless the last crash was in Sim-QVFR's own core.
+    ModIssueTarget target;
+    bool community = false;
+    const bool modderRepo = shown_game_issue_target(target, community);
+    const IssueRoute route = issue_route(community, modderRepo, last_crash_in_core(runtime_info_path(), games::launcher_game().name));
+    if (route == IssueRoute::Modder) {
+        // Their form only when GitHub shows it's on their default branch (asked once a session, briefly); else, or
+        // when GitHub can't be asked, a plain issue with every field in its body.
+        if (!target.form.empty()) {
+            static std::map<std::wstring, bool> checked;
+            const std::wstring key = target.repo + L"/" + std::wstring(target.form.begin(), target.form.end());
+            auto it = checked.find(key);
+            if (it == checked.end()) {
+                std::string body;
+                std::wstring why;
+                const bool fetched = fetch_releases(body, why, issue_form_api_path(target.repo, target.form).c_str(), 2500);
+                it = checked.emplace(key, issue_form_found(fetched, body)).first;
+            }
+            target.form = usable_issue_form(target.form, it->second);
+        }
+        const std::string url = mod_issue_url(report, target);
+        ShellExecuteA(app.hwnd, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (route == IssueRoute::ModderNoRepo) {  // no place for reports named: the logs are saved, its page opens
+        if (!target.source.empty())
+            ShellExecuteW(app.hwnd, L"open", target.source.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
     // [launcher] issue_repo: another repository with the forms, to try them before they reach this one's.
     wchar_t repo[128] = {};
     GetPrivateProfileStringW(L"launcher", L"issue_repo", kIssueRepo, repo, static_cast<DWORD>(std::size(repo)), app.ini.c_str());
-    const std::string url = issue_url(repo, kIssueTemplates[std::clamp(report.kind, 0, kIssueKindCount - 1)],
-                                      issue_title(report), issue_fields(report));
+    std::vector<IssueField> fields = issue_fields(report);
+    if (route == IssueRoute::OursCoreFault && !fields.empty())  // "what": says why it came here, not to the mod's author
+        fields.front().value = core_fault_note(target.modName) + fields.front().value;
+    const std::string url =
+        issue_url(repo, kIssueTemplates[std::clamp(report.kind, 0, kIssueKindCount - 1)], issue_title(report), fields);
     ShellExecuteA(app.hwnd, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
@@ -245,8 +292,33 @@ Card help_card() {
             });
         }
         b.actions({{kReportOpen, tr(L"Report an issue…"), Btn::Primary}});
-        b.note(tr(L"Needs a free GitHub account: it opens a bug report on the developer’s GitHub page with the details "
-                  L"filled in, and zips the logs for you to drag into it."));
+        // Where it goes: a community mod's game, to its author (unless the last crash was Sim-QVFR's own).
+        ModIssueTarget target;
+        bool community = false;
+        const bool modderRepo = shown_game_issue_target(target, community);
+        switch (issue_route(community, modderRepo, last_crash_in_core(runtime_info_path(), games::launcher_game().name))) {
+        case IssueRoute::Modder:
+            b.note(trf(L"{game} comes from {mod}, so reports go to its author on GitHub ({repo}). Needs a free GitHub "
+                       L"account: it opens an issue there with the details filled in, and zips the logs for you to drag "
+                       L"into it.",
+                       {{L"game", target.game}, {L"mod", target.modName}, {L"repo", target.repo}}));
+            break;
+        case IssueRoute::ModderNoRepo:
+            b.note(trf(L"{game} comes from {mod}, whose author names no GitHub repository for reports: this zips the "
+                       L"logs and opens the mod’s page, to contact its author there.",
+                       {{L"game", target.game}, {L"mod", target.modName}}));
+            break;
+        case IssueRoute::OursCoreFault:
+            b.note(trf(L"The last crash was in Sim-QVFR itself, not in {mod}, so this report goes to Sim-QVFR’s GitHub "
+                       L"page. Needs a free GitHub account; the logs are zipped for you to drag in.",
+                       {{L"mod", target.modName}}));
+            break;
+        case IssueRoute::Ours:
+            b.note(tr(L"Needs a free GitHub account: it opens a bug report on the developer’s GitHub page with the details "
+                      L"filled in, and zips the logs for you to drag into it."));
+            break;
+        }
+        b.note(tr(kReportZipPublic));
         // No GitHub account, or asked for the logs alone: other ways, behind a More.
         b.more(tr(L"other ways to share"), {tr(L"Export logs"), tr(L"Copy summary"), tr(L"Open logs folder")},
                [](Body& m) {
@@ -295,7 +367,9 @@ float report_zip_section(float x, float y, float w, bool draw) {
         app.hits.push_back({kDiagZip, tile});
     };
     return section(x, y, w, tr(L"Attach the logs"), {zip},
-                   tr(L"GitHub can’t attach it for you: drop it into the issue’s “Screenshots and logs” box."), draw);
+                   tr(L"GitHub can’t attach it for you: drop it into the issue’s “Screenshots and logs” box.") +
+                       std::wstring(L" ") + tr(kReportZipPublic),
+                   draw);
 }
 
 }  // namespace

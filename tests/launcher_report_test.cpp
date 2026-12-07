@@ -44,9 +44,9 @@ int SIM_QVFR_TEST_MAIN() {
                                                 L"session-20261103-130000.log",  L"session-20261103-120000.log",
                                                 L"session-20261103-110000.log",  L"cpu-profile-20261103.txt",
                                                 L"cpu-profile-20261102.txt", L"cpu-profile-20261101.txt",
-                                                L"cheeky-snapshot.json",     L"hang-101010.dmp"};
-        check(zipped == want, "report: the inis, the newest three session logs and CPU captures, Cheeky's snapshot, "
-                              "a recent dump under the cap; no old, oversized or other files");
+                                                L"hang-101010.dmp"};
+        check(zipped == want, "report: the inis, the newest three session logs and CPU captures, "
+                              "a recent dump under the cap; no old, oversized or other files (a Cheeky snapshot left)");
         for (const wchar_t* name : {L"session-20261103-100000.log", L"session-20261103-110000.log", L"session-20261103-120000.log",
                                     L"session-20261103-130000.log"})
             fs::remove(logs / name);
@@ -182,6 +182,32 @@ int SIM_QVFR_TEST_MAIN() {
                   "report: the game's log without the computer, user, account and Steam names or SteamID64s, "
                   "wherever they appear; longer numbers and a short user name outside paths kept");
             check(redact_game_log("no names here\r\n") == "no names here\r\n", "report: a log with no names is unchanged");
+
+            // The captures the zipped sessions saved (logs\captures\ and below): pictures and notes written during a
+            // session, newest first, as captures/<path>; not those between sessions, nor other kinds of file.
+            const fs::path shots = crashLogs / L"captures";
+            fs::create_directories(shots / L"framegen-232354");
+            const auto shot = [&](const fs::path& p, fs::file_time_type::duration age, size_t size = 10) {
+                write_file(p.wstring(), std::string(size, 'p'));
+                fs::last_write_time(p, now - age);
+            };
+            shot(shots / L"burst-1.png", minutes(45));                         // during session 3
+            shot(shots / L"framegen-232354" / L"panel.png", hours(2) + minutes(30));  // during session 2
+            shot(shots / L"framegen-232354" / L"notes.txt", hours(2) + minutes(31));  // during session 2
+            shot(shots / L"between.png", hours(3) + minutes(30));              // between sessions 1 and 2
+            shot(shots / L"burst-1.raw", minutes(45));                         // not a picture or a note
+            shot(shots / L"huge.png", minutes(44), static_cast<size_t>(kReportCaptureBytes) + 1);  // over the cap
+            const std::vector<ReportFile> withShots =
+                report_files({crashLogs.wstring(), reportRuntime, settingsIni, crashes.wstring()}, nowTicks);
+            std::vector<std::wstring> shotNames;
+            for (const ReportFile& f : withShots)
+                if (f.name.starts_with(L"captures/"))
+                    shotNames.push_back(f.name);
+            const std::vector<std::wstring> wantShots = {L"captures/burst-1.png", L"captures/framegen-232354/panel.png",
+                                                         L"captures/framegen-232354/notes.txt"};
+            check(shotNames == wantShots && withShots.back().name.starts_with(L"captures/"),
+                  "report: the zipped sessions' captures, newest first, last in the zip; none between sessions, "
+                  "over the cap or of other kinds");
         }
 
         check(crc32("123456789", 9) == 0xcbf43926u, "report: CRC-32 check value");
@@ -255,6 +281,32 @@ int SIM_QVFR_TEST_MAIN() {
                   "report: the zip's files and dumps go in without the names");
         }
 
+        // A failed launch (main.cpp run_and_record): its launch-failed.txt zipped, its ERROR line for the issue without
+        // the user's name; none when the file isn't there.
+        {
+            const fs::path failedLogs = folder / L"report" / L"failed-logs";
+            fs::create_directories(failedLogs);
+            const Identity who{L"C:\\Users\\al", L"al", L"GAMING-PC"};
+            check(last_launch_error(failedLogs.wstring(), who).empty(), "launch failed: no file, no error");
+            write_file((failedLogs / kLaunchFailedName).wstring(),
+                       "Sim-QVFR launcher 2.0.1\r\n  game:      C:\\Users\\al\\LMU\\Le Mans Ultimate.exe\r\n"
+                       "ERROR: Windows says Le Mans Ultimate must run as administrator (error 740), and the launcher can't "
+                       "start it that way. See C:\\Users\\al\\x\r\n");
+            const std::wstring error = last_launch_error(failedLogs.wstring(), who);
+            check(error.starts_with(L"Windows says Le Mans Ultimate must run as administrator (error 740)") &&
+                      error.ends_with(L"See C:\\Users\\<user>\\x") && error.find(L'\r') == std::wstring::npos,
+                  "launch failed: the ERROR line, without ERROR:, the line end or the user's name");
+            const std::vector<ReportFile> failedZip = report_files({failedLogs.wstring(), L"", L"", L""}, 0);
+            check(std::any_of(failedZip.begin(), failedZip.end(),
+                              [](const ReportFile& f) { return f.name == kLaunchFailedName && !f.path.empty(); }),
+                  "launch failed: the zip takes launch-failed.txt");
+            IssueReport failedReport;
+            failedReport.launchError = error;
+            check(issue_details(failedReport).find(L"- **Last launch failed:** Windows says") != std::wstring::npos &&
+                      issue_details(IssueReport{}).find(L"Last launch failed") == std::wstring::npos,
+                  "launch failed: the issue's details say why, and only then");
+        }
+
         // The launcher's text reads are capped (a registration can name any file); its DLL checks are not.
         {
             const std::wstring big = (folder / L"report" / L"big.json").wstring();
@@ -323,22 +375,18 @@ int SIM_QVFR_TEST_MAIN() {
         troubled.eyeTracker = EyeTracker::Missing;
         troubled.vramUsedMb = 11000;
         troubled.vramBudgetMb = 11600;
-        troubled.cheekyStatus = L"missing";
         troubled.session.layersBelow = L"XR_APILAYER_MBUCCHIA_toolkit";
         troubled.session.limited = L"Pacing (frames late, neither saturated)";
         troubled.session.latePercent = 25;
-        Settings dlss;
-        dlss.cheeky.load = true;
-        const std::wstring found = titles(likely_causes(dlss, troubled));
-        check(found.find(L"tracker sent nothing") != std::wstring::npos && found.find(L"Cheeky missing") != std::wstring::npos &&
+        const std::wstring found = titles(likely_causes(healthy, troubled));
+        check(found.find(L"tracker sent nothing") != std::wstring::npos &&
                   found.find(L"VRAM was nearly full (95%") != std::wstring::npos &&
                   found.find(L"OpenXR Toolkit") != std::wstring::npos && found.find(L"25% of frames were late") != std::wstring::npos,
-              "causes: no eye tracker samples, Cheeky missing, VRAM near full, OpenXR Toolkit, late frames");
+              "causes: no eye tracker samples, VRAM near full, OpenXR Toolkit, late frames");
         Settings fixed;
         fixed.eyeTracking = false;
-        check(titles(likely_causes(fixed, troubled)).find(L"tracker") == std::wstring::npos &&
-                  titles(likely_causes(healthy, troubled)).find(L"Cheeky") == std::wstring::npos,
-              "causes: no tracker warning in Fixed, no Cheeky one with Foveated DLSS off");
+        check(titles(likely_causes(fixed, troubled)).find(L"tracker") == std::wstring::npos,
+              "causes: no tracker warning in Fixed");
         RuntimeInfo unfocused = fine;
         unfocused.eyeTracker = EyeTracker::Missing;
         unfocused.sessionFocus = 0;
@@ -395,7 +443,7 @@ int SIM_QVFR_TEST_MAIN() {
         check(issue_title(report) == L"[Problem] Sim-QVFR 1.2.3: ", "title: Not sure and no description: Problem, the version");
 
         report.description = L"The focus area jumps & flickers.";
-        report.causes = likely_causes(dlss, troubled);
+        report.causes = likely_causes(healthy, troubled);
         const std::wstring body = issue_body(report);
         const auto at = [&](const wchar_t* text) { return body.find(text); };
         check(body.starts_with(L"### What happened?\n\nThe focus area jumps & flickers.") &&
@@ -464,6 +512,21 @@ int SIM_QVFR_TEST_MAIN() {
         const std::string tiny = issue_url(kIssueRepo, "bug.yml", L"t", longFields, 1500);
         check(tiny.size() <= 1500 && tiny.find("&what=The%20focus") != std::string::npos && tiny.find("&details=") == std::string::npos,
               "report: with less room the details go, then the checks, the description last");
+    }
+
+    // A game's lines for reports (session_report_notes): "report: " after the time and thread, each once, in order
+    {
+        const std::wstring log = (folder / L"notes.log").wstring();
+        write_file(log, "08:30:24.647 [2392] acc four views dlss: on\n"
+                        "08:30:24.700 [2392] report: ACC rendering method: four views (ACC 1.10.4)\r\n"
+                        "08:30:28.910 [2392] report: ACC rendering method: four views (ACC 1.10.4)\n"
+                        "08:31:02.784 [50016] report: ACC: DLAA self-check passed: the eyes at their output size 1037x833; focus DLSS at 67%\n");
+        const std::vector<std::wstring> notes = session_report_notes(log);
+        check(notes.size() == 2 && notes[0] == L"ACC rendering method: four views (ACC 1.10.4)" &&
+                  notes[1].starts_with(L"ACC: DLAA self-check passed"),
+              "report: a game's report lines from its session log, each once, in order");
+        check(session_report_notes((folder / L"none.log").wstring()).empty() && session_report_notes(L"").empty(),
+              "report: no log, no notes");
     }
 
     fs::remove_all(folder, ec);

@@ -1,13 +1,15 @@
-// Assetto Corsa Competizione's adapter (../adapter.h): four views from UE 4.26's stereo device, the focus views a second
-// instanced pair (views.h), their screen-space effects shared from their eyes (view_share.h), composed by the D3D11
-// compositor from ACC's own image (eye columns), Cheeky's Foveated DLSS on ACC's DLSS; the copies and focus gates
-// (gates.h). ACC runs D3D11 through OpenComposite.
+// Assetto Corsa Competizione's adapter (../adapter.h): QVFR at the D3D11 and OpenXR level (api_focus.h), the focus
+// views drawn by ACC's own passes into textures of ours, with NVIDIA's multi-view rendering or instancing beside the
+// cut eyes, composed by the D3D11 compositor. ACC runs D3D11 through OpenComposite.
 #pragma once
 
+#include "../../mod_api/mod_api.h"
 #include "../adapter.h"
 
 namespace acc {
 
 simqvfr::games::GameAdapter& adapter();
+// Its game-mod table (mod_entry.cpp): the core calls it built in, or the mod DLL exports it (SIM_QVFR_ACC_AS_MOD).
+const SqvfrMod* mod_entry(const SqvfrHost* host);
 
 }  // namespace acc

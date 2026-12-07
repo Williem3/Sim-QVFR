@@ -1,7 +1,7 @@
 #pragma once
 
 // RF2's per-draw pieces for an eye pass's draws: the two views' viewports and scissors in the scene target, and the
-// focus view's clip remap in VS b13 (the twin's constant buffer: lmu/mvr_probe.h).
+// focus view's clip remap in VS b13 (the twin's constant buffer: engine/multi_view_shaders.h).
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -61,7 +61,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> buffer_;
 };
 
-// The game shader's twin stored on it as private data (lmu/mvr_probe.h: kMvrTwinGuid, kMvrInstancedTwinGuid).
+// The game shader's twin stored on it as private data (engine/multi_view_shaders.h: kMvrTwinGuid, kMvrInstancedTwinGuid).
 inline Microsoft::WRL::ComPtr<ID3D11VertexShader> twin_of(ID3D11VertexShader* original, const GUID& guid) {
     Microsoft::WRL::ComPtr<ID3D11VertexShader> result;
     if (!original)

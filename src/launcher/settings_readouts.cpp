@@ -28,7 +28,7 @@ std::wstring session_summary_text(const RuntimeInfo& r) {
     std::wstring t = L"Sim-QVFR session " + s.time + L" · " + s.mode;
     if (s.refreshHz > 0)
         t += f(L" · %.0f Hz", s.refreshHz);
-    t += s.frameGeneration ? L" · frame generation on\n" : L" · frame generation off\n";
+    t += L"\n";
     t += f(L"Frame rate: %.1f fps", s.fps);
     if (s.frameP50 > 0)
         t += f(L"; frame time %.2f ms median", s.frameP50) + f(L", %.2f ms 90th percentile", s.frameP90);

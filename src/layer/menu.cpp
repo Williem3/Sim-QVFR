@@ -10,8 +10,6 @@
 #include <dxgi1_4.h>
 
 #include "probe/frame_parts.h"
-#include "cheeky/cheeky_host.h"
-#include "cheeky/cheeky_settings.h"
 #include "engine/dlss_settings.h"
 #include "engine/ngx_dlss.h"
 #include "engine/nvapi_gpus.h"
@@ -22,6 +20,7 @@
 #include "input/hotkeys.h"
 #include "lang.h"
 #include "log.h"
+#include "mod_api/mod_loader.h"
 #include "profile/profiles.h"
 #include "quad/focus_turn.h"
 #include "quad/menu_panel.h"
@@ -31,7 +30,6 @@
 #include "quad/settings_menu.h"
 #include "xr.h"
 #include "layer/layer.h"
-#include "probe/focus_ngx.h"
 #include "probe/hang_watch.h"
 
 namespace simqvfr::layer {
@@ -77,11 +75,9 @@ MenuLaunch menu_launch_sizes() {
     const games::GameFeatures features = game_features();  // what the game has: the rest is left out
     m.cropPage = features.fovCrop;
     m.helmetPage = features.helmet;
-    m.fgPage = features.frameGeneration;
     m.objectDetail = features.objectDetail;  // X-Plane only
     m.sharpening = features.sharpening;
     m.textureMatch = features.peripheryTextureMatch && experiment.replayCompose;  // ACE's API path
-    m.leafEdges = features.leafEdges && experiment.views4;  // ACC's focus views
     m.eyeOff = features.eyeOff;
     m.showcase = features.showcase;
     if (const char* why = m.showcase ? stock_refusal() : nullptr)
@@ -146,7 +142,10 @@ void menu_values_changed(const IniSnapshot& s) {
     if (!menu.visible || s.writesBefore < menu.lastWrite)
         return;
     menu.model.values = s.menu;
-    menu.model.cheeky.values = s.cheeky;
+    for (MenuMod& m : menu.model.mods)  // the launcher's Mod settings card changed one
+        for (const auto& [id, values] : s.mods)
+            if (id == m.id)
+                m.values = values;
     menu.dirty = true;
 }
 
@@ -273,8 +272,15 @@ void menu_open(int64_t now) {
         }
         if (!stepPending)
             menu.model.values = read_menu_values(live.ini.c_str());
-        menu.model.cheeky = {cheeky_running(), cheeky_version(),
-                             stepPending ? menu.model.cheeky.values : read_cheeky_settings(live.ini.c_str())};
+        // The mods the game runs with that have settings of their own (settings.json, read when each loaded): a page
+        // each, their values as [mod_<id>] of the ini holds them.
+        if (menu.model.mods.empty())
+            for (const mod_api::LoadedModSettings& m : mod_api::loaded_mod_settings())
+                if (!m.settings.empty())
+                    menu.model.mods.push_back({m.id, m.name, m.settings, {}});
+        if (!stepPending)
+            for (MenuMod& m : menu.model.mods)
+                m.values = mod_api::mod_values(live.ini, m.id, m.settings);
         menu.model.launch = menu_launch_sizes();
         menu.model.launch.apiPath = experiment.replayCompose;
         menu.model.launch.apiDlss = experiment.replayCompose && experiment.replayDlss != 0;
@@ -286,7 +292,9 @@ void menu_open(int64_t now) {
         menu.model.dlssState.clear();
         menu.model.colorState = v4d3d11.gradeState.load(std::memory_order_relaxed);  // the Color page's note
         if (experiment.replayCompose) {  // what DLSS runs, read each time the menu is drawn
-            const focus_ngx::State d = focus_ngx::state();
+            FocusDlssState d;
+            if (FocusImages* images = focus_images())
+                images->dlss_state(d);
             // The panel's note (settings_menu.cpp menu_notes), in the player's language; never logged.
             const auto letter = [](int preset) {
                 return preset > 0 && preset <= 26 ? std::wstring(1, static_cast<wchar_t>(L'A' + preset - 1))
@@ -324,8 +332,10 @@ void menu_open(int64_t now) {
                                      features.layerMultiView) &&
                                     ngx::built_in();
         menu.model.launch.dlssInGameChain = menu.model.launch.ownDlss && games::dlss_in_game_chain(features);
-        // Sim-QVFR's own frame generation (layer/framegen.h, LMU): its section, and the refresh to show the kick-in as fps.
-        menu.model.launch.ownFg = experiment.framegen && game && game->info() && std::strcmp(game->info()->id, "lmu") == 0;
+        // Sim-QVFR's own frame generation (layer/framegen.h: LMU, ACE): its section on the Perf. Enhancers page while a
+        // launch with it on runs, and the refresh to show the kick-in as fps.
+        menu.model.launch.ownFg = experiment.framegen && game && game->info() &&
+                                  (std::strcmp(game->info()->id, "lmu") == 0 || std::strcmp(game->info()->id, "ace") == 0);
         menu.model.launch.refreshHz = framegen_refresh_hz();
         {  // why it waits (the SCS games: the game's TAA missing), in the player's language
             const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;
@@ -343,9 +353,10 @@ void menu_open(int64_t now) {
         // DLSS-NR on those views: with the player's nvngx_dlssnr.dll where [dlss_nr] folder says (Sim-QVFR has none).
         {
             const std::wstring folder = read_nr_settings(live.ini.c_str()).folder;
-            menu.model.launch.ownNr =
-                menu.model.launch.ownDlss && !menu.model.launch.dlssInGameChain && !menu.model.launch.fsrPc && !folder.empty() &&
-                GetFileAttributesW((folder + L"\\nvngx_dlssnr.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+            menu.model.launch.nrPage =  // the DLSS-NR page: its settings where the DLL is there, else what it needs
+                menu.model.launch.ownDlss && !menu.model.launch.dlssInGameChain && !menu.model.launch.fsrPc;
+            menu.model.launch.ownNr = menu.model.launch.nrPage && !folder.empty() &&
+                                      GetFileAttributesW((folder + L"\\nvngx_dlssnr.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
         }
         if (!optimize.optimizer.running()) {  // a finished run's detail is not kept over a reopen
             optimize.shown = false;
@@ -370,12 +381,15 @@ void menu_press(MenuKey key, int64_t now) {
         menu_profile_use();
         return;
     }
-    menu.model.profileChanged = menu.model.profile >= 0;
-    if (optimize.optimizer.running()) {  // a value changed by hand: the optimizer's measurements no longer hold
-        optimize.optimizer.cancel();
-        log_line("optimize: stopped (a setting was changed)");
+    const int mod = std::exchange(menu.model.modChanged, -1);
+    if (mod < 0) {
+        menu.model.profileChanged = menu.model.profile >= 0;
+        if (optimize.optimizer.running()) {  // a value changed by hand: the optimizer's measurements no longer hold
+            optimize.optimizer.cancel();
+            log_line("optimize: stopped (a setting was changed)");
+        }
     }
-    {  // what was set, to check against what applies ("live:", "cheeky: settings applied"); English in any language
+    {  // what was set, to check against what applies ("live:"); English in any language
         const std::vector<MenuLine> lines = menu_lines(menu.model, false);
         const int i = menu.model.selected;
         if (i >= 0 && i < static_cast<int>(lines.size())) {
@@ -388,29 +402,38 @@ void menu_press(MenuKey key, int64_t now) {
                  lines[i].label.c_str(), lines[i].value.c_str());
         }
     }
+    if (mod >= 0 && mod < static_cast<int>(menu.model.mods.size())) {
+        // A mod's own setting: [mod_<id>] of the ini the mod reads (this launch's copy, mod_api mods_ini) and of the
+        // launcher's (SIM_QVFR_SETTINGS: every game's, as its Mod settings card writes it, never a game's own copy),
+        // in the card's format, only the values that differ. The mod takes it when it next reads its settings.
+        const MenuMod& m = menu.model.mods[static_cast<size_t>(mod)];
+        menu.lastWrite = ini_write_later([ini = live.ini, settings = menu.settingsIni, id = m.id, entries = m.settings,
+                                          values = m.values] {
+            if (!ini.empty())
+                mod_api::write_mod_values(ini, id, entries, values);
+            if (!settings.empty() && settings != ini)
+                mod_api::write_mod_values(settings, id, entries, values);
+        });
+        return;
+    }
     // Written on the ini worker (off the render thread), to the ini the layer reloads and the launcher's
     // (the next launch starts from them); the live reload follows within a frame or two. Steps quicker than the
     // worker are written as one (IniWrite::MenuStep).
     menu.lastWrite = ini_write_later([ini = live.ini, settings = menu.settingsIni, values = menu.model.values,
-                     cheeky = menu.model.cheeky, detail = menu.model.launch.objectDetail,
+                     detail = menu.model.launch.objectDetail,
                      quads = menu.model.launch.focusQuads, sharpening = menu.model.launch.sharpening,
                      eyeOff = menu.model.launch.eyeOff, carLighting = menu.model.launch.carLighting,
                      corridor = menu.model.launch.focusCorridor, match = menu.model.launch.textureMatch,
-                     showcase = menu.model.launch.showcase, leaf = menu.model.launch.leafEdges,
+                     showcase = menu.model.launch.showcase,
                      ownDlss = menu.model.launch.ownDlss || menu.model.launch.apiDlss, ownNr = menu.model.launch.ownNr] {
-        write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase, leaf);
-        if (cheeky.available)
-            write_cheeky_settings(ini.c_str(), cheeky.values, false);
+        write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase);
         if (ownDlss)
             write_dlss_settings(ini.c_str(), values.dlss);
         if (ownNr)
             write_nr_settings(ini.c_str(), values.nr);
         if (!settings.empty()) {
             const std::wstring target = game_settings_ini(settings);
-            write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false,
-                              leaf);
-            if (cheeky.available)
-                write_cheeky_settings(target.c_str(), cheeky.values, false);
+            write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false);
             if (ownDlss)
                 write_dlss_settings(target.c_str(), values.dlss);
             if (ownNr)
@@ -660,7 +683,9 @@ const XrFrameEndInfo* menu_frame(XrSession session, const XrFrameEndInfo* info, 
     const bool method = experiment.views4 || experiment.replayCompose || game->shows_overlay();
     notice_qvfr_off_poll();  // a game's "Sim-QVFR is off" (games/qvfr_off.h), from whichever thread reported it
     notice_glow_study_poll();  // the glow study's step (a test build's [experiment] lmu_glow_trail_cycle)
+    notice_framegen_sweep_poll();  // frame generation's sweep step (a test build's [experiment] framegen_sweep)
     notice_game_poll();  // a game's own short notice (games/game_notice.h)
+    notice_game_test_poll();  // a game's test label (ACC's render-thread A/B, [experiment] acc_rt_ab)
     notice_car_light_flow_poll();  // Game Lighting Enhancement off for the optical flow, once at launch
     if (live.ini.empty() || (!method && !experiment.measure && !notice_pending()))
         return info;

@@ -24,8 +24,10 @@ void start_update_check() {
     std::thread([hwnd = app.hwnd] {
         auto* result = new UpdateResult;
         std::string body;
-        if (fetch_releases(body, result->error)) {
-            result->ok = newest_release(body, result->release);
+        // The longer list (100, not 10): each mod's release is one of the repository's releases, so ten newer mod
+        // releases would hide the newest Sim-QVFR release from the short one.
+        if (fetch_releases(body, result->error, kModReleasesApiPath)) {
+            result->ok = newest_release(body, result->release, channel_named(SIM_QVFR_CHANNEL));
             if (!result->ok)
                 result->error = tr(L"GitHub lists no release");  // About shows it
         }
@@ -98,12 +100,15 @@ bool game_running() {
 
 namespace {
 
-// The install itself, on a worker (install.h): its progress and outcome come back as messages.
-void run_install() {
+// The install itself, on a worker (install.h): its progress and outcome come back as messages. `toStable`: going back
+// to a release from before the games became mods (this release's own files and Sim-QVFR's own mods into the backup too,
+// each game's settings carried to that release's place). Only a release Sim-QVFR signed is installed.
+void run_install(bool toStable = false) {
     app.installing = true;
     app.installError.clear();
     app.installProgress = {tr(L"Starting"), 0};  // About shows its step
-    std::thread([hwnd = app.hwnd, folder = launcher_folder(), release = app.release, version = widen(SIM_QVFR_VERSION)] {
+    std::thread([hwnd = app.hwnd, folder = launcher_folder(), release = app.release, version = widen(SIM_QVFR_VERSION),
+                 ini = app.ini, toStable] {
         // Progress as messages, at most one per percent or step.
         std::wstring lastStep;
         int lastPercent = -1;
@@ -118,7 +123,10 @@ void run_install() {
                                                              if (!PostMessageW(hwnd, kInstallProgressMessage, 0,
                                                                                reinterpret_cast<LPARAM>(copy)))
                                                                  delete copy;
-                                                         }));
+                                                         },
+                                                         toStable, true));
+        if (toStable && result->ok)
+            carry_game_settings_to_legacy(ini, result->backup);
         if (!PostMessageW(hwnd, kInstallDoneMessage, 0, reinterpret_cast<LPARAM>(result)))
             delete result;
     }).detach();
@@ -147,6 +155,80 @@ void start_install() {
     s.done = [](int button, const std::wstring&) {
         if (button == 1)
             run_install();
+    };
+    open_sheet(std::move(s));
+}
+
+// Go back to the previous release (Settings > Mods): the release before this one looked up on a worker. More of the
+// releases list is read than the update check reads: Sim-QVFR's own mods' releases are among them.
+void start_go_previous() {
+    if (app.installing)
+        return;
+    if (!packaged_install(launcher_folder())) {
+        notify(tr(L"Not an installed package"), tr(L"Going back to the previous release works from an installed Sim-QVFR package."));
+        return;
+    }
+    app.installProgress = {tr(L"Looking for the previous release"), 0};
+    std::thread([hwnd = app.hwnd, mine = widen(SIM_QVFR_VERSION)] {
+        auto* result = new UpdateResult;
+        std::string body;
+        if (fetch_releases(body, result->error, kModReleasesApiPath)) {
+            result->ok = previous_release(body, result->release, mine);
+            if (!result->ok)
+                result->error = tr(L"GitHub lists no release before this one");
+        }
+        if (!PostMessageW(hwnd, kStableFoundMessage, 0, reinterpret_cast<LPARAM>(result)))
+            delete result;
+    }).detach();
+}
+
+void go_previous_found(UpdateResult* r) {
+    const std::unique_ptr<UpdateResult> result(r);
+    app.installProgress = {};
+    if (!result->ok) {
+        notify(tr(L"Couldn’t find the previous release"), result->error);
+        return;
+    }
+    const Release previous = result->release;
+    if (previous.zipSha256.empty() || !trusted_download(previous.zipUrl)) {
+        notify(tr(L"Couldn’t find the previous release"),
+               trf(L"{version} has no package with a checksum to install from here. Download it from GitHub instead.",
+                   {{L"version", previous.tag}}));
+        return;
+    }
+    refresh_checks();
+    if (game_running()) {
+        notify(trf(L"Close {game} first", {{L"game", game_name()}}),
+               tr(L"Sim-QVFR’s layer is in use while the game runs, so it can’t be replaced yet."));
+        return;
+    }
+    // A release from before the games became mods (1.2.x): its games are built in, so Sim-QVFR's own mods are set
+    // aside with this release and each game's settings carried to where it reads them. A later one: an install like
+    // any other, the mods left as they are.
+    const bool builtIn = before_mods(previous.tag);
+    const std::wstring mb = std::to_wstring((previous.zipSize + (1 << 19)) >> 20);
+    Sheet s;
+    s.width = 520;
+    s.title = trf(L"Go back to Sim-QVFR {version}?", {{L"version", previous.tag}});
+    s.text = builtIn
+                 ? trf(L"The launcher downloads that release from GitHub ({size} MB), checks it, installs it over this "
+                       L"one and restarts.\n\nSim-QVFR’s own game mods go into the update folder with this release: "
+                       L"{version} has its games built in. Mods you added from others stay in the mods folder, and "
+                       L"{version} doesn’t load them.\n\nYour settings, each game’s settings, profiles and logs stay. "
+                       L"About’s Go back returns to this release, its game mods as they were.",
+                       {{L"size", mb}, {L"version", previous.tag}})
+                 : trf(L"The launcher downloads that release from GitHub ({size} MB), checks it, installs it over this "
+                       L"one and restarts.\n\nYour game mods stay as they are; one that needs a newer Sim-QVFR says so "
+                       L"in Settings > Mods. Your settings, each game’s settings, profiles and logs stay. About’s Go "
+                       L"back returns to this release.",
+                       {{L"size", mb}});
+    s.buttons = {tr(L"Cancel"), tr(L"Go Back")};
+    s.focus = 0;
+    s.done = [previous, builtIn](int button, const std::wstring&) {
+        if (button != 1)
+            return;
+        app.release = previous;  // the install's sheet names it
+        run_install(builtIn);
     };
     open_sheet(std::move(s));
 }

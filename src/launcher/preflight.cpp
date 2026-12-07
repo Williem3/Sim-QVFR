@@ -95,6 +95,9 @@ std::wstring parent_process_name() {
 BuildState build_state(const std::string& sha, bool hashing) {
     if (sha.empty())
         return hashing ? BuildState::Hashing : BuildState::Unknown;
+    // A game a mod adds: the mod knows its builds, Sim-QVFR doesn't.
+    if (games::mod_game(&games::launcher_game()))
+        return BuildState::Supported;
     return games::supported_build(games::launcher_game(), sha) ? BuildState::Supported : BuildState::Unsupported;
 }
 
@@ -195,6 +198,16 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         }
     }
 
+    // The program that starts the game (GameInfo::launchExe), beside the exe the layer recognises: both are needed.
+    if (!in.gameExe.empty() && game.launchExe && !in.launchExeFound) {
+        Check& c = add("launch_exe", CheckTone::Bad, trf(L"{file} isn’t in the game’s folder", {{L"file", game.launchExe}}),
+                       trf(L"{game} starts through {file}, which starts {exe}. Verify the game’s files in Steam, or "
+                           L"choose the folder that holds both.",
+                           {{L"game", shortName}, {L"file", game.launchExe}, {L"exe", exe}}));
+        c.fix = CheckFix::ChooseGameFolder;
+        c.fixLabel = tr(L"Choose folder…");
+    }
+
     // Steam and the game: the launch refuses without the one or with the other.
     if (in.steamRunning) {
         add("steam", CheckTone::Ok, tr(L"Steam is running"), trf(L"{game} needs it to start.", {{L"game", shortName}}));
@@ -258,8 +271,68 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         add("game_running", CheckTone::Bad, trf(L"{game} is already running", {{L"game", name}}),
             tr(L"It runs without Sim-QVFR. Close it first: the launch starts a new copy of the game with Sim-QVFR."));
 
-    // OpenComposite, for a game that reaches OpenXR through it.
-    if (game.openComposite && in.openComposite != OpenComposite::Unknown) {
+    // A game a mod adds through OpenVR: OpenComposite (the player puts it there: the guide), or the mod's own
+    // openvr_api.dll (put in place by the Fix); a file that is someone else's is named and left alone.
+    if (in.openvr.on) {
+        const OpenVrDll f = in.openvr.found;
+        const std::wstring file = fs::path(in.openvr.path).filename().wstring();
+        const std::wstring what = in.openvr.modProvides ? std::wstring(tr(L"the mod’s own openvr_api.dll")) : L"OpenComposite";
+        if (openvr_dll_ready(f, in.openvr.modProvides)) {
+            add("openvr", CheckTone::Ok,
+                in.openvr.modProvides ? tr(L"The mod’s openvr_api.dll is in place") : tr(L"OpenComposite installed"),
+                trf(L"{game} reaches your headset’s OpenXR runtime through it.", {{L"game", shortName}}));
+        } else if (f == OpenVrDll::Other) {
+            Check& c = add("openvr", CheckTone::Bad, trf(L"{file} isn’t SteamVR’s or OpenComposite’s", {{L"file", file}}),
+                           in.openvr.modProvides
+                               ? trf(L"Another program or mod put its own {file} in {game}’s folder ({path}). Sim-QVFR "
+                                     L"leaves it alone: move it out, or verify the game’s files in Steam to get SteamVR’s "
+                                     L"back, then install {what} from here.",
+                                     {{L"file", file}, {L"game", shortName}, {L"path", in.openvr.path}, {L"what", what}})
+                               : trf(L"Another program or mod put its own {file} in {game}’s folder ({path}). Sim-QVFR "
+                                     L"leaves it alone: put OpenComposite’s {file} in its place yourself (the guide shows "
+                                     L"which to download).",
+                                     {{L"file", file}, {L"game", shortName}, {L"path", in.openvr.path}}));
+            c.fix = CheckFix::ShowFile;
+            c.fixLabel = tr(L"Show file");
+            c.fixTarget = in.openvr.path;
+            c.confirm = method;
+        } else if (!in.openvr.modProvides) {
+            // SteamVR's or none, OpenComposite wanted: Sim-QVFR ships none and copies none; the player downloads it and
+            // puts it in place (the guide says which), as for ACC.
+            Check& c = add("openvr", CheckTone::Bad, tr(L"OpenComposite isn’t installed"),
+                           trf(L"{game} uses SteamVR’s OpenVR; Sim-QVFR needs it on OpenXR, through OpenComposite. "
+                               L"Without it the game starts without foveated rendering. Download OpenComposite (the guide "
+                               L"shows which) and put its {file} in place of {path}.",
+                               {{L"game", shortName}, {L"file", file}, {L"path", in.openvr.path}}));
+            c.fix = CheckFix::OpenGuide;
+            c.fixLabel = tr(L"Open the guide");
+            c.fixTarget = kOpenCompositeGuideUrl;
+            c.confirm = method;
+        } else {
+            // The mod ships its own: SteamVR's or none (or another OpenComposite build) there, the Fix copies `source` in.
+            const bool other = f == OpenVrDll::OpenComposite;
+            Check& c = add("openvr", other ? CheckTone::Warn : CheckTone::Bad,
+                           other ? tr(L"OpenComposite isn’t the mod’s own build")
+                                 : trf(L"{what} isn’t installed", {{L"what", what}}),
+                           other ? trf(L"{game}’s {file} is OpenComposite, but not the one the mod brings. Use the mod’s "
+                                       L"own for the setup it was tested with.",
+                                       {{L"game", shortName}, {L"file", file}})
+                                 : trf(L"{game} uses SteamVR’s OpenVR; Sim-QVFR needs it on OpenXR, through {what}. "
+                                       L"Without it the game starts without foveated rendering. Installing keeps "
+                                       L"SteamVR’s {file} beside it ({file}.sim-qvfr-backup), and removing the mod puts "
+                                       L"it back.",
+                                       {{L"game", shortName}, {L"file", file}, {L"what", what}}));
+            if (!in.openvr.source.empty()) {
+                c.fix = CheckFix::InstallOpenVr;
+                c.fixLabel = tr(L"Use the mod’s file");
+                c.fixTarget = in.openvr.path;
+            } else {  // the mod's folder lacks the file its mod.json names: reinstalling the mod brings it
+                c.detail += L" " + std::wstring(tr(L"The mod’s folder doesn’t have it: add the mod again."));
+            }
+            c.confirm = method && !other;
+        }
+    } else if (game.openComposite && in.openComposite != OpenComposite::Unknown) {
+        // OpenComposite, for a game that reaches OpenXR through it (ACC: checked; the guide shows the file to copy).
         if (in.openComposite == OpenComposite::Installed) {
             add("opencomposite", CheckTone::Ok, tr(L"OpenComposite installed"),
                 trf(L"{game} reaches your headset’s OpenXR runtime through it.", {{L"game", shortName}}));
@@ -282,8 +355,8 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
             Check& c = add("cheeky_loader", CheckTone::Bad,
                            trf(L"Cheeky’s {file} is in the game folder",
                                {{L"file", fs::path(loader).filename().wstring()}}),
-                           tr(L"It’s Cheeky Foveated DLSS’s own loader. The game can fail to start with it there, and "
-                              L"Sim-QVFR loads Cheeky itself. Move it out of the game folder."));
+                           tr(L"It’s Cheeky Foveated DLSS’s own loader, which Sim-QVFR doesn’t use. The game can fail "
+                              L"to start with it there. Move it out of the game folder."));
             c.fix = CheckFix::ShowFile;
             c.fixLabel = tr(L"Show file");
             c.fixTarget = loader;
@@ -312,7 +385,7 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
                                {{L"path", where}}));
             c.fix = CheckFix::OpenDlss;
             c.fixLabel = tr(L"Open DLSS");
-        } else if (!in.ownDlssVersion.empty() && version_major(in.ownDlssVersion) < kCheekyDlssMajor) {
+        } else if (!in.ownDlssVersion.empty() && version_major(in.ownDlssVersion) < kDlssMinMajor) {
             Check& c = add("own_dlss", CheckTone::Warn,
                            trf(L"DLSS {version} is older than 310", {{L"version", in.ownDlssVersion}}),
                            tr(L"Sim-QVFR is made for DLSS 310 or newer (DLSS 4): with an older nvngx_dlss.dll the "
@@ -329,78 +402,9 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         }
     }
 
-    // Cheeky Foveated DLSS, when it is on.
-    if (in.cheekyLoad) {
-        if (!in.cheekyRuntimeFound) {
-            Check& c = add("cheeky_runtime", CheckTone::Bad, tr(L"Foveated DLSS is on, but Cheeky isn’t installed"),
-                           tr(L"Cheeky Foveated DLSS is a separate download, and its files aren’t in Sim-QVFR’s "
-                              L"folder, so the game would run without it. Turn it off, or install it."));
-            c.fix = CheckFix::OpenDlss;
-            c.fixLabel = tr(L"Open Foveated DLSS");
-        }
-        if (in.cheekyLayer != CheekyLayer::Enabled) {
-            Check& c = add("cheeky_layer", CheckTone::Bad,
-                           in.cheekyLayer == CheekyLayer::Disabled
-                               ? tr(L"Foveated DLSS is on, but Cheeky’s VR add-on is turned off")
-                               : tr(L"Foveated DLSS is on, but Cheeky’s VR add-on isn’t installed"),
-                           tr(L"Cheeky needs its own small VR add-on, which its installer (CheekyOpenXRSetup.exe, in "
-                              L"Cheeky’s official download) sets up. Turn Foveated DLSS off, or install it."));
-            c.fix = CheckFix::OpenDlss;
-            c.fixLabel = tr(L"Open Foveated DLSS");
-        }
-        if (in.cheekyRuntimeFound && in.cheekyLayer == CheekyLayer::Enabled)
-            add("cheeky", CheckTone::Ok, tr(L"Cheeky Foveated DLSS ready"),
-                tr(L"Its runtime and its OpenXR layer were found."));
-
-        // The game's DLSS: Cheeky's own passes (its periphery pass, its presets) need the 310 series.
-        if (!in.dlssVersion.empty()) {
-            if (version_major(in.dlssVersion) >= kCheekyDlssMajor) {
-                add("dlss_version", CheckTone::Ok,
-                    trf(L"{game}’s DLSS is {version}", {{L"game", shortName}, {L"version", in.dlssVersion}}),
-                    tr(L"New enough for Foveated DLSS."));
-            } else {
-                Check& c = add("dlss_version", CheckTone::Warn,
-                               trf(L"{game}’s DLSS is too old for Foveated DLSS", {{L"game", shortName}}),
-                               trf(L"{game} has DLSS {version}. Foveated DLSS needs DLSS 310 or newer "
-                                   L"(DLSS 4): with an older one Cheeky can’t make its own periphery pass, and the "
-                                   L"game’s DLSS runs as it is. Replace nvngx_dlss.dll with a newer one (a tool such "
-                                   L"as DLSS Swapper does it, or the NVIDIA app’s DLSS override); Steam’s file check "
-                                   L"puts the original back.",
-                                   {{L"game", shortName}, {L"version", in.dlssVersion}}));
-                c.fix = CheckFix::ShowFile;
-                c.fixLabel = tr(L"Show the file");
-                c.fixTarget = in.dlssPath;
-            }
-        }
-
-        const int toolkit = rank(in.layers, kToolkitLayer), cheeky = rank(in.layers, kCheekyLayer);
-        if (toolkit >= 0 && cheeky >= 0 && toolkit > cheeky) {
-            Check& c = add("toolkit_order", CheckTone::Bad, tr(L"OpenXR Toolkit is below Cheeky’s layer"),
-                           tr(L"The game can crash at start in this order. Move OpenXR Toolkit above Cheeky’s layer."));
-            c.fix = CheckFix::OpenLayers;
-            c.fixLabel = tr(L"Open OpenXR layers");
-            c.confirm = true;
-        }
-        if (in.cheekyFg && toolkit >= 0 && in.toolkitTurbo == 1) {
-            Check& c = add("toolkit_turbo", CheckTone::Bad, tr(L"OpenXR Toolkit’s Turbo mode is on"),
-                           trf(L"{game} crashes with Turbo mode and Cheeky’s frame generation together. Turning it off "
-                               L"changes Toolkit’s setting for {game} only.",
-                               {{L"game", shortName}}));
-            c.fix = CheckFix::TurboOff;
-            c.fixLabel = tr(L"Turn off");
-            c.confirm = true;
-        }
-    }
-
     // Turbo mode: Sim-QVFR's and OpenXR Toolkit's would stack (each takes the game's xrWaitFrame off the runtime's
-    // throttle); with Cheeky's frame generation the layer keeps Sim-QVFR's off (the game crashed with Toolkit's).
+    // throttle).
     if (in.turbo) {
-        if (in.cheekyFg && in.cheekyLoad) {
-            add("turbo_fg", CheckTone::Warn, tr(L"Turbo mode stays off with frame generation"),
-                trf(L"{game} can crash with a Turbo mode and Cheeky’s frame generation together, so Sim-QVFR keeps "
-                    L"its Turbo mode off while frame generation is on.",
-                    {{L"game", shortName}}));
-        }
         if (rank(in.layers, kFrameGenerationLayer) >= 0) {
             add("turbo_vectorxr", CheckTone::Warn, tr(L"Turbo mode stays off with VectorXR"),
                 tr(L"VectorXR’s frame generation is loaded for this launch, so Sim-QVFR keeps its Turbo mode off. Turn "

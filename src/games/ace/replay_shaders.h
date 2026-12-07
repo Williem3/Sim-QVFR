@@ -17,11 +17,24 @@ namespace simqvfr::replay_detail {
 // (the eye's NDC jitter x eye size / focus size), not the box's magnification of it: DLSS takes sub-pixel jitter.
 constexpr char kPatchShader[] = R"(
 cbuffer Source : register(b0) { float4 src[128]; };
-cbuffer Params : register(b1) { float2 halfExtent; float2 focusSize; uint4 from0; uint4 from1; uint4 to0; uint4 to1; uint fogSrv; uint shadowSrv; uint4 atmo0; uint4 atmo1; uint blurSrv; uint fogSrv1; uint eyeMode; float mipBias; float4 gaze; float4 gazePrev; };
+cbuffer Params : register(b1) { float2 halfExtent; float2 focusSize; uint4 from0; uint4 from1; uint4 to0; uint4 to1; uint fogSrv; uint shadowSrv; uint flipRightY; uint rawCopy; uint4 atmo0; uint4 atmo1; uint blurSrv; uint fogSrv1; uint eyeMode; float mipBias; float4 gaze; float4 gazePrev; uint4 sbs; };
 RWByteAddressBuffer dst : register(u0);
 bool is_in(uint r, uint a, uint b, uint c, uint d) { return r == a || r == b || r == c || r == d; }
+// flipRightY: ACE's single-pass stereo lists (eyeHalfWidthPixels, 112.z, set) draw the right eye with its vertical
+// jitter the other way round from the left eye's (96/104/108 .z = centre + jy where the left's 14/18/26 .z = -jy;
+// 2026-11-24 dumps), while its velocity packing and NGX take one jitter for both: the right eye's rows are given the
+// left's sign. Per-eye lists are left as they are.
+float4 row(uint r) {
+    float4 v = src[r];
+    if (flipRightY != 0 && src[112].z != 0 && (r == 96 || r == 104 || r == 108)) v.z -= 2 * src[85].y;
+    return v;
+}
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
     if (i >= 132) return;
+    if (rawCopy != 0) {  // (Detailed logs: the constants as ACE gave them)
+        if (i < 128) dst.Store4(i * 16, asuint(src[i]));
+        return;
+    }
     if (i >= 128) {
         const uint from[4] = {17, 18, 103, 104};
         float4 kept = src[from[i - 128]];
@@ -29,7 +42,7 @@ bool is_in(uint r, uint a, uint b, uint c, uint d) { return r == a || r == b || 
         dst.Store4(i * 16, asuint(kept));
         return;
     }
-    float4 v = src[i];
+    float4 v = row(i);
     const bool left = i < 64;
     // The box's centre off the eye's forward axis (the gaze; NDC, per eye: gaze.xy left, .zw right; a right-eye list
     // holds its eye in the left rows). The previous frame's projections take the previous frame's centre, so velocities
@@ -39,7 +52,7 @@ bool is_in(uint r, uint a, uint b, uint c, uint d) { return r == a || r == b || 
     const float2 g = prevRow ? (rightEye ? gazePrev.zw : gazePrev.xy) : (rightEye ? gaze.zw : gaze.xy);
     const float2 jitter = src[85].xy;
     const float ux = (left ? src[17].z : src[103].z) + jitter.x;  // each eye's own centre, without the jitter
-    const float uy = (left ? src[18].z : src[104].z) + jitter.y;
+    const float uy = (left ? src[18].z : row(104).z) + jitter.y;
     // eyeMode (the live periphery): the eye's own projection, drawn smaller: no remap, the jitter kept in pixels
     const float ox = eyeMode ? 0 : ux - g.x, oy = eyeMode ? 0 : uy - g.y;
     const bool remap = eyeMode == 0;
@@ -48,10 +61,10 @@ bool is_in(uint r, uint a, uint b, uint c, uint d) { return r == a || r == b || 
     const float sx = src[84].z > 0 ? src[84].z / focusSize.x : ax, sy = src[84].w > 0 ? src[84].w / focusSize.y : ay;
     if (is_in(i, 1, 13, 17, 21) || is_in(i, 25, 95, 103, 107)) {  // viewProjection and the projections
         const float own = i == 21 ? 0 : jitter.x;                 // this row's own jitter: all but prevProjection carry it
-        v = ax * v + (ax * ox - own * (ax - sx)) * src[i + 3];    // x' = a x + b w, b = -a * centre = a * ox
+        v = ax * v + (ax * ox - own * (ax - sx)) * row(i + 3);    // x' = a x + b w, b = -a * centre = a * ox
     } else if (is_in(i, 2, 14, 18, 22) || is_in(i, 26, 96, 104, 108)) {
         const float own = i == 22 ? 0 : jitter.y;
-        v = ay * v + (ay * oy - own * (ay - sy)) * src[i + 2];    // y' = c y + d w
+        v = ay * v + (ay * oy - own * (ay - sy)) * row(i + 2);    // y' = c y + d w
     }
     if (i == 85) v.xy = jitter * float2(sx, sy);
     if (i == 90) v.x += mipBias;  // globalMaterialMipBias (the periphery texture bias: ACE's own eyes; 0 otherwise)
@@ -87,14 +100,27 @@ bool is_in(uint r, uint a, uint b, uint c, uint d) { return r == a || r == b || 
         if (i == 73) { v.y = asfloat(a.x); v.z = asfloat(a.y); }
         else if (a.z != 0) { v.x = asfloat(a.z); v.y = asfloat(a.w); }  // sky maps: 0 = keep ACE's
     }
+    // sbs (the right eye's own haze, replay_right_eye_own): a single-pass-stereo list (112.z set) reads side-by-side
+    // [eye 0 | eye 1] copies of the 3D in-scatter (73.y), out-scatter (73.z) and fog grid (76.w), at the whole width
+    // (84.z doubled): ACE's own shaders read them at (pos - 84.xy) / 84.zw, so each eye's half reads its own eye's
+    // data instead of eye 0's clamped last column. (The sky's copies leave sbs 0: its screen clouds read the screen uv
+    // when 84.z equals the target's width, 38.x.)
+    if (sbs.w == 1 && src[112].z != 0) {
+        if (i == 84) v.z = 2 * v.z;
+        if (i == 73) { v.y = asfloat(sbs.x); v.z = asfloat(sbs.y); }
+        if (i == 76) v.w = asfloat(sbs.z);
+    }
+    // sbs.w 2 (fix D own): the right half of a stereo sky draw drawn again with these constants: the fog grid (76.w)
+    // voxelGrid1, which the sky shader reads at its eye's own uv.
+    if (sbs.w == 2 && i == 76) v.w = asfloat(sbs.z);
     dst.Store4(i * 16, asuint(v));
 }
 )";
 
 // kPatchShader's Params as 32-bit values, at HLSL's packing (a vector never straddles a 16-byte register): 0-3 the
-// floats, 4-11 from, 12-19 to, 20 fogSrv, 21 shadowSrv, (22-23 padding), 24-27 atmo0, 28-31 atmo1, 32 blurSrv, 33
-// fogSrv1, 34 eyeMode, 35 mipBias, 36-39 gaze, 40-43 gazePrev.
-constexpr UINT kPatchParams = 44;
+// floats, 4-11 from, 12-19 to, 20 fogSrv, 21 shadowSrv, 22 flipRightY, 23 rawCopy, 24-27 atmo0, 28-31 atmo1, 32 blurSrv, 33
+// fogSrv1, 34 eyeMode, 35 mipBias, 36-39 gaze, 40-43 gazePrev, 44-47 sbs (in, out, fog, 1 on; or -, -, sky fog, 2).
+constexpr UINT kPatchParams = 48;
 // ACE's tyre shaders have no single-pass-stereo variant (the vertex shader takes no instance id and writes no viewport
 // index; 16:43 capture): the pass constants copied with the right eye's matrices in the left eye's rows, for a second
 // draw into the right eye's viewport. The tyre VS reads view (5-8), prevView (9-12), projection (13-16) and
@@ -149,7 +175,31 @@ constexpr UINT kFadeDepthSlot = 79;  // the depth fade's copy of our focus depth
 constexpr UINT kTileSlots = 160, kBindlessRange = 131072, kTileStride = 64;  // 16 uints a tile
 // the sky: 80.. our CBV table sets (kSkyRing x kSkyTable), 110/111 our clouds' SRV / UAV
 constexpr UINT kSkyTable = 10, kSkyRing = 3, kSkySlotsFirst = 80, kSkyCloudSrv = 110, kSkySlots = 16, kSkyCloudSize = 512;
-constexpr UINT kFogFirst = 16, kFogUavSlots = 40;  // 0-11 fog, 24-27 packing, 28 CAS, 29-31 resolves, 32 MSAA AA
+// The right-eye match (replay_right_atmo): 136.. set 2's maps (eye 0's camera through the right box) SRV, 140.. UAV,
+// 144..151 its sky work textures (SRV 2k, UAV 2k + 1), 152/153 the wide 3D maps' SRVs, 154/155 their UAVs.
+constexpr UINT kRightMapSrv = 136, kRightMapUav = 140, kRightWorkSlots = 144, kWideSrv = 152, kWideUav = 154;
+constexpr UINT kWideFactor = 4;  // the wide 3D maps: this many columns per column of ours, plus ACE's edge column
+// The right eye's own haze (fix B, replay_right_eye_own): side-by-side [eye 0 | eye 1] copies. SRVs: ACE's (in, out, fog)
+// at kOwnAceSrv.. (also written into ACE's own heap: its own stereo lists read them), the focus views' at kOwnFocusSrv,
+// kOwnFocusSrv + 1 (in, out) and kOwnFocusFogSrv. UAVs in the fog UAV block (focus.fogUavFirst + kOwnUav + k, k 0-5:
+// ACE's in, out, our in, out, ACE's fog, our fog).
+constexpr UINT kOwnAceSrv = 156, kOwnFocusSrv = 128, kOwnFocusFogSrv = 159, kOwnUav = 12;
+// Fix D: ACE's voxelGrid1 SRV in ACE's own heap only (own mode; in our mirror slot 150 is the right box's sky work
+// texture 3, kRightWorkSlots + 6). Eye 0's grid through the right box (match mode) at kRightFogSrv in our mirror (a slot
+// nothing else writes: bright6's 150 was overwritten by that work texture, a 2D view read as 3D -> black sky), UAV
+// kRightFogUav of the fog UAV block. The watch covers kOwnWatch..kOwnAceSrv + 2: bit 0 kOwnAceFogSrv, bits 6-8
+// kOwnAceSrv's.
+constexpr UINT kOwnAceFogSrv = 150, kRightFogSrv = 135, kRightFogUav = 18, kOwnWatch = 150, kOwnWatchCount = 9;
+// One eye's 3D map into its half of a side-by-side one (u0 at x = off).
+constexpr char kSideBySideShader[] = R"(
+cbuffer P : register(b0) { uint off; uint sx; uint sy; uint sz; };
+Texture3D<float4> src : register(t0);
+RWTexture3D<float4> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= sx || id.y >= sy || id.z >= sz) return;
+    dst[uint3(id.x + off, id.y, id.z)] = src.Load(int4(id, 0));
+}
+)";constexpr UINT kFogFirst = 16, kFogUavSlots = 40;  // 0-11 fog, 24-27 packing, 28 CAS, 29-31 resolves, 32 MSAA AA
 constexpr UINT kShadowSlots = 48, kShadowSlotBytes = 1024;
 constexpr UINT kPostSlots = 16;  // 256 B each
 constexpr UINT kFogSlots = 32, kFogSlotBytes = 16384;  // the injection constants are 15,840 B
@@ -279,6 +329,25 @@ RWTexture2D<float4> dst : register(u0);
 #else
     dst[id.xy] = src.SampleLevel(lin, ue, mipLevel);
 #endif
+}
+)";
+
+// The right-eye match: one column `col` of a 3D map of ours written from ACE's eye-0 map (or fog grid) at its right
+// edge (u = 1), at the right focus box's heights. ACE's stereo scene shaders read the 3D in-scatter / out-scatter and
+// the fog grid at (SV_Position - row 84.xy) / row 84.zw with a clamp sampler: in the right half u runs 1..2, so ACE's
+// right eye gets eye 0's last column, and so does our right focus view (our row 84 is the focus view's size): the
+// column it clamps to is made ACE's.
+constexpr char kEdgeColumnShader[] = R"(
+cbuffer P : register(b0) { uint col; uint sy; uint sz; float cy; float boxY; float ux; float uy; };
+SamplerState lin : register(s0);
+Texture3D<float4> src : register(t0);
+RWTexture3D<float4> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= sy || id.y >= sz) return;
+    const float vf = (id.x + 0.5) / sy;
+    float2 ue = float2(1.0, 0.5 - (cy + boxY * (1 - vf * 2)) * 0.5);
+    if (ux > 0) ue *= float2(ux, uy);  // the source's region in use (the live periphery)
+    dst[uint3(col, id.x, id.y)] = src.SampleLevel(lin, float3(ue, (id.y + 0.5) / sz), 0);
 }
 )";
 

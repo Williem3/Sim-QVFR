@@ -42,14 +42,11 @@ Card checks_card() {
             const Check& k = app.checks[i];
             const std::wstring feature = check_feature(k);
             const bool attention = k.tone == CheckTone::Bad || k.tone == CheckTone::Warn;
-            if (attention && !feature.empty()) {  // a way out first: turn it off; then install it (Cheeky) or its own fix
+            if (attention && !feature.empty()) {  // a way out first: turn it off; then its own fix
                 r.row(k.title, k.detail, L"");  // the card's chip says it's a problem: its title gets the width
                 std::vector<Body::ButtonSpec> ways = {{kCheckOff, trf(L"Turn {feature} off", {{L"feature", feature}}),
                                                        Btn::Primary, nullptr, static_cast<int>(i)}};
-                if (k.id == "cheeky_runtime" || k.id == "cheeky_layer")
-                    ways.push_back(
-                        {kCheckGuide, tr(L"How to install it"), Btn::Secondary, nullptr, static_cast<int>(i)});
-                else if (!k.fixLabel.empty())
+                if (!k.fixLabel.empty())
                     ways.push_back({kCheckFix, k.fixLabel, Btn::Secondary, nullptr, static_cast<int>(i)});
                 r.actions(ways);
             } else if (!k.fixLabel.empty()) {
@@ -78,11 +75,8 @@ Card checks_card() {
     return c;
 }
 
-// The feature a check is about, when turning it off clears the check: Cheeky Foveated DLSS's files and versions, Sim-QVFR's
-// own DLSS file.
+// The feature a check is about, when turning it off clears the check: Sim-QVFR's own DLSS file.
 std::wstring check_feature(const Check& c) {
-    if (c.id == "cheeky_runtime" || c.id == "cheeky_layer" || c.id == "dlss_version")
-        return L"Foveated DLSS";
     if (c.id == "own_dlss")
         return L"DLSS";
     return L"";
@@ -91,9 +85,7 @@ std::wstring check_feature(const Check& c) {
 // Turn it off ("Turn Foveated DLSS off"), as its switch would.
 void turn_off_for(const Check& c) {
     const std::wstring feature = check_feature(c);
-    if (feature == L"Foveated DLSS")
-        app.s.cheeky.load = false;
-    else if (feature == L"DLSS")
+    if (feature == L"DLSS")
         app.s.dlss.on = false;
     else
         return;
@@ -119,9 +111,8 @@ void fix_check(const Check& c) {
                  std::wstring(tr(L"OpenXR layers")) + L"/" + tr(kLayersMore)});
         return;
     case CheckFix::OpenDlss: {  // the card with DLSS's switch, highlighted
-        const bool own = game_has(&games::GameFeatures::sideLoadedDlss);
-        jump_to({own ? (fsr_chosen() ? tr(L"Use FSR") : tr(L"Use DLSS")) : tr(L"Use Cheeky Foveated DLSS"),
-                 own ? (fsr_pc() ? tr(L"FSR (experimental)") : L"DLSS") : tr(L"Foveated DLSS"), Pane::Picture});
+        jump_to({fsr_chosen() ? tr(L"Use FSR") : tr(L"Use DLSS"), fsr_pc() ? tr(L"FSR (experimental)") : L"DLSS",
+                 Pane::Picture});
         return;
     }
     case CheckFix::OpenFoveation: jump_to({tr(L"Foveation"), tr(L"Foveation"), Pane::Picture}); return;
@@ -133,6 +124,10 @@ void fix_check(const Check& c) {
                        {{L"game", short_name()}}));
         break;
     case CheckFix::ChooseGameFolder: choose_game_folder(); break;
+    case CheckFix::InstallOpenVr:
+        if (const std::wstring why = fix_openvr_dll(); !why.empty())
+            notify(tr(L"openvr_api.dll wasn’t changed"), why);
+        break;
     case CheckFix::None: return;
     }
     refresh_checks();

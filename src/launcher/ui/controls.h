@@ -50,6 +50,20 @@ void focus_ring(const Rect& r, float radius);
 void reader_text(const Rect& r, const std::wstring& text, int heading = -1);
 bool focused(Ctl id);
 bool pointer_in(const Rect& r);
+
+// While one lives, buttons and links drawn show a clear hover: an accent border, an accent-tinted fill and brighter
+// text (a primary button a clearly lighter accent, a danger button a red tint and border; a link brighter, underlined).
+// The Settings panel and a mod's Details use it (Willie, 2026-11-26: the usual hover barely shows there).
+struct StrongHover {
+    bool was;
+    StrongHover();
+    ~StrongHover();
+};
+// The clear hover's colours for a hovered control (StrongHover): `bg` and `fg` replaced, and its border drawn on `r`.
+// False (nothing done) outside a StrongHover.
+bool strong_hover(const Rect& r, float radius, bool danger, Color& bg, Color& fg);
+// A link's colour: the accent, brighter when hovered in a StrongHover.
+Color link_colour(bool over);
 float badge_width(const std::wstring& text);
 float button_width(const std::wstring& label, const t::TypeStyle& style = kButtonLabel);
 // `option`: which of several buttons with one id this is (a hotkey's); its hit carries it, and its focus ring shows

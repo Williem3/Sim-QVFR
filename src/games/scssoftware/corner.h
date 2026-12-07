@@ -65,9 +65,9 @@ void corner_mirror_diag(bool on);
 // Dev builds' violet-flash anomaly log ([experiment] scs_violet_log=1, corner_anomaly.cpp): before the install.
 void corner_violet_log(bool on);
 // Scene draws whose shader reads a constant row as a colour: rewritten per draw without that row (the violet flash).
-// Before the install, with lmu::mvr_probe_tint_rows.
+// Before the install, with simqvfr::mvs::mvr_probe_tint_rows.
 void corner_tint_rows(bool on);
-// The scene draws' own-pixel-loads twins (lmu::mvr_probe_own_pixel_loads): bound for their focus draws. Before the install.
+// The scene draws' own-pixel-loads twins (simqvfr::mvs::mvr_probe_own_pixel_loads): bound for their focus draws. Before the install.
 void corner_own_pixel_loads(bool on);
 bool corner_on();
 // Every xrEndFrame (any thread): `info` with each projection view's image rectangle cut to the corner when the frame
@@ -93,6 +93,10 @@ void corner_set_live(int percent, int focusPercent, int focusPercentY, int densi
 // How the box sits on the eye (any thread): its blended edge and rounded corners as shares of half its shorter side,
 // the outline and its colour (linear RGB).
 void corner_set_look(float feather, float cornerRadius, bool border, const float (&color)[4]);
+// The headset image's finish, live: CAS's sharpness 0..1 on the focus view as it is composed over its box (0 off), and
+// the colour correction's shader constants (quad/color_grade.h color_grade_constants; [0] 0: off) on the eye and the
+// focus view alike, so the box never stands out.
+void corner_set_finish(float sharpness, const float (&grade)[3]);
 // How the focus view's scene draws go out this frame (any thread; the overlay's badge): 0 no focus view, 1 NVIDIA's
 // multi-view rendering, 2 Sim-QVFR's own (instancing), 3 the focus view switched off (dev builds' Ctrl+Alt+G).
 int corner_way();
@@ -122,7 +126,7 @@ struct CornerDlss {
 void corner_dlss_configure(const CornerDlss& config);
 // The player's [dlss] settings, live (any thread; taken between frames): on, presets, upscaler, the focus view's mode
 // (percent of its size each way: 100 DLAA, less super resolution; its features made again, a short hitch).
-void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale);
+void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale, int fsrProvider);
 // Why DLSS doesn't run now, for the headset menu (an English sentence, I18N-marked; any thread): null while it runs or
 // is off by the player's choice.
 const wchar_t* corner_dlss_waiting();

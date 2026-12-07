@@ -1,0 +1,34 @@
+{
+  "settings": [
+    {
+      "key": "greet",
+      "type": "toggle",
+      "label": "Say hello in the log",
+      "help": "Writes one line to the game's Sim-QVFR log when the game starts.",
+      "default": true
+    },
+    {
+      "key": "mood",
+      "type": "choice",
+      "label": "Mood",
+      "options": [
+        { "value": "calm", "label": "Calm" },
+        { "value": "cheerful", "label": "Cheerful" }
+      ],
+      "default": "calm"
+    },
+    {
+      "type": "section",
+      "id": "picture",
+      "label": "Hello's look",
+      "help": "A section with \"tab\": \"picture\": on a game the mod doesn't add, a card of its own on the Picture tab.",
+      "tab": "picture"
+    },
+    {
+      "key": "wave",
+      "type": "toggle",
+      "label": "Wave in the log too",
+      "default": false
+    }
+  ]
+}

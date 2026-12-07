@@ -108,7 +108,7 @@ int SIM_QVFR_TEST_MAIN() {
         regs.push_back({layer("cheeky", kCheekyLayer, "CHEEKY_OPENXR_LAYER_DISABLE"), false});  // off in Windows
         check(plan.above == std::vector<std::string>{"XR_APILAYER_NO_SWITCH"}, "profile: a layer that cannot be silenced stays above");
         LauncherLayers profile;
-        Options o = launch_options(profile, false, false);
+        Options o = launch_options(profile);
         LayerPlan p = plan_layers(regs, o);
         check(p.layers.size() == 4 && p.layers[0].name == "XR_APILAYER_MBUCCHIA_toolkit" && p.layers[0].on &&
                   p.layers[1].name == "XR_APILAYER_MBUCCHIA_quadviews" && !p.layers[1].on && !p.layers[1].systemOn &&
@@ -117,16 +117,16 @@ int SIM_QVFR_TEST_MAIN() {
         check(move_launcher_layer(profile, p, kFrameGenerationLayer, -1) && profile.order.size() == 4 &&
                   profile.order[1] == kFrameGenerationLayer,
               "profile: a layer moves up; the whole order is the profile's from then on");
-        p = plan_layers(regs, launch_options(profile, false, false));
+        p = plan_layers(regs, launch_options(profile));
         check(p.layers[1].name == kFrameGenerationLayer && !move_launcher_layer(profile, p, "XR_APILAYER_MBUCCHIA_toolkit", -1) &&
                   move_launcher_layer(profile, p, "XR_APILAYER_MBUCCHIA_toolkit", 1),
               "profile: the top layer cannot move further up, and moves down");
-        p = plan_layers(regs, launch_options(profile, false, false));
+        p = plan_layers(regs, launch_options(profile));
         check(names(p) == std::vector<std::string>{kFrameGenerationLayer, "XR_APILAYER_MBUCCHIA_toolkit"},
               "profile: the launch loads the profile's order below the Sim-QVFR layer");
         set_launcher_layer(profile, "XR_APILAYER_MBUCCHIA_quadviews", true, false);
         set_launcher_layer(profile, "XR_APILAYER_MBUCCHIA_toolkit", false, true);
-        p = plan_layers(regs, launch_options(profile, false, false));
+        p = plan_layers(regs, launch_options(profile));
         const auto pv = launch_variables(p, L"C:\\run", L"i", L"l", L"r");
         check(names(p) == std::vector<std::string>{kFrameGenerationLayer, "XR_APILAYER_MBUCCHIA_quadviews"} &&
                   value_of(pv, L"DISABLE_QUADVIEWS") == L"<unset>" &&
@@ -134,28 +134,20 @@ int SIM_QVFR_TEST_MAIN() {
               "profile: a layer off in Windows loads for ACE alone (nothing to silence); one on in Windows is silenced");
         set_launcher_layer(profile, "XR_APILAYER_MBUCCHIA_toolkit", true, true);
         check(profile.off.empty(), "profile: back to its Windows state, the layer is no longer listed");
-        // Locks: Cheeky loaded keeps its layer on; its frame generation keeps VectorXR off.
-        LauncherLayers against = profile;
-        set_launcher_layer(against, kCheekyLayer, false, false);
-        p = plan_layers(regs, launch_options(against, true, true));
         const auto locked = [&](const char* n) {
             return *std::find_if(p.layers.begin(), p.layers.end(), [&](const PlannedLayer& l) { return l.name == n; });
         };
-        check(locked(kCheekyLayer).on && !locked(kCheekyLayer).lock.empty() && !locked(kFrameGenerationLayer).on &&
-                  !locked(kFrameGenerationLayer).lock.empty() &&
-                  std::find(names(p).begin(), names(p).end(), std::string(kCheekyLayer)) != names(p).end(),
-              "locks: Cheeky on keeps its layer on, its frame generation keeps VectorXR off");
-        // Run with anti-cheat: Cheeky's layer off, over [cheeky] load and on_layers alike.
+        // Run with anti-cheat: Cheeky's layer (a foreign layer now) off, over on_layers.
         LauncherLayers wantsCheeky;
         set_launcher_layer(wantsCheeky, kCheekyLayer, true, false);
-        p = plan_layers(regs, launch_options(wantsCheeky, true, true, {}, true));
+        p = plan_layers(regs, launch_options(wantsCheeky, {}, true));
         const std::vector<std::string> loaded = names(p);
         check(!locked(kCheekyLayer).on && locked(kCheekyLayer).lock.find("anti-cheat") != std::string::npos &&
                   std::find(loaded.begin(), loaded.end(), std::string(kCheekyLayer)) == loaded.end(),
-              "locks: Run with anti-cheat keeps Cheeky's layer off, whatever [cheeky] and the profile say");
+              "locks: Run with anti-cheat keeps Cheeky's layer off, whatever the profile says");
         std::vector<Registration> cheekyOn = registrations;
         cheekyOn.push_back({layer("cheeky-on", kCheekyLayer, "CHEEKY_OPENXR_LAYER_DISABLE"), true});  // on in Windows
-        p = plan_layers(cheekyOn, launch_options(LauncherLayers{}, false, false, {}, true));
+        p = plan_layers(cheekyOn, launch_options(LauncherLayers{}, {}, true));
         const auto pc = launch_variables(p, L"C:\run", L"i", L"l", L"r");
         check(!locked(kCheekyLayer).on && value_of(pc, L"CHEEKY_OPENXR_LAYER_DISABLE") == L"1",
               "locks: Run with anti-cheat silences Cheeky's layer switched on in Windows");

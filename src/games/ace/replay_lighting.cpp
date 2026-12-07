@@ -9,6 +9,7 @@
 
 #include "../../log.h"
 #include "fingerprint.h"
+#include "replay_mirror.h"
 #include "replay_shaders.h"
 
 namespace simqvfr::replay_detail {
@@ -19,14 +20,34 @@ static_assert(kBindlessRange == ace_fp::kBindlessDescriptors, "fingerprint.h's b
 // ---- R2b: the focus views' light tiles ------------------------------------------------------------------------------
 
 D3D12_CPU_DESCRIPTOR_HANDLE game_cpu(UINT index) {
-    D3D12_CPU_DESCRIPTOR_HANDLE h = focus.gameHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE h = (focus.mirror ? focus.mirror : focus.gameHeap)->GetCPUDescriptorHandleForHeapStart();
     h.ptr += static_cast<SIZE_T>(index) * focus.increment;
     return h;
 }
 D3D12_GPU_DESCRIPTOR_HANDLE game_gpu(UINT index) {
+    D3D12_GPU_DESCRIPTOR_HANDLE h = (focus.mirror ? focus.mirror : focus.gameHeap)->GetGPUDescriptorHandleForHeapStart();
+    h.ptr += UINT64{index} * focus.increment;
+    return h;
+}
+D3D12_CPU_DESCRIPTOR_HANDLE ace_cpu(UINT index) {
+    D3D12_CPU_DESCRIPTOR_HANDLE h = focus.gameHeap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += static_cast<SIZE_T>(index) * focus.increment;
+    return h;
+}
+D3D12_GPU_DESCRIPTOR_HANDLE ace_gpu(UINT index) {
     D3D12_GPU_DESCRIPTOR_HANDLE h = focus.gameHeap->GetGPUDescriptorHandleForHeapStart();
     h.ptr += UINT64{index} * focus.increment;
     return h;
+}
+ID3D12DescriptorHeap* list_heap() {
+    ID3D12DescriptorHeap* const mirror = focus.mirrorHeap.load(std::memory_order_acquire);
+    return mirror ? mirror : focus.gameHeap.Get();
+}
+D3D12_GPU_DESCRIPTOR_HANDLE listed(D3D12_GPU_DESCRIPTOR_HANDLE aceTable) {
+    if (focus.mirrorHeap.load(std::memory_order_acquire) && aceTable.ptr >= focus.aceGpuLo.load(std::memory_order_relaxed) &&
+        aceTable.ptr < focus.aceGpuHi.load(std::memory_order_relaxed))
+        aceTable.ptr += focus.mirrorOffset.load(std::memory_order_relaxed);  // (unsigned: wraps to a lower mirror too)
+    return aceTable;
 }
 
 namespace {
@@ -90,9 +111,20 @@ const Twin* focus_tiles_prepare(const Stream::TileDispatch& frustums) {
         if (d.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !(d.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
             return nullptr;
         retire(focus.gameHeap.Get());  // our lists recorded with it may still be ahead on the GPU
+        retire(focus.mirror.Get());
+        focus.mirrorHeap.store(nullptr, std::memory_order_release);  // emit: ACE's heap until the new mirror is set up
         focus.gameHeap = frustums.heap;
+        focus.mirror = replay_mirror_of(frustums.heap);
         focus.heapSize = d.NumDescriptors;
         focus.increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (focus.mirror) {
+            const UINT64 aceGpu = focus.gameHeap->GetGPUDescriptorHandleForHeapStart().ptr;
+            focus.aceGpuLo.store(aceGpu, std::memory_order_relaxed);
+            focus.aceGpuHi.store(aceGpu + UINT64{focus.heapSize} * focus.increment, std::memory_order_relaxed);
+            focus.mirrorOffset.store(focus.mirror->GetGPUDescriptorHandleForHeapStart().ptr - aceGpu, std::memory_order_relaxed);
+            focus.mirrorAce.store(focus.gameHeap.Get(), std::memory_order_relaxed);
+            focus.mirrorHeap.store(focus.mirror.Get(), std::memory_order_release);
+        }
         const SIZE_T cpu = focus.gameHeap->GetCPUDescriptorHandleForHeapStart().ptr;
         focus.heapCpuLo.store(0, std::memory_order_relaxed);
         focus.heapCpuHi.store(cpu + SIZE_T{focus.heapSize} * focus.increment, std::memory_order_relaxed);
@@ -106,8 +138,20 @@ const Twin* focus_tiles_prepare(const Stream::TileDispatch& frustums) {
             focus.tilesBroken = true;
             return nullptr;
         }
-        logd("replay focus: tiles: the game's heap %u descriptors, bindless range from %u, ours %u..%u (the range's top)",
-             focus.heapSize, focus.baseIndex, focus.slotFirst, focus.slotFirst + kTileSlots - 1);
+        logf("replay focus: tiles: the game's heap %u descriptors, bindless range from %u, ours %u..%u (the range's top%s)",
+             focus.heapSize, focus.baseIndex, focus.slotFirst, focus.slotFirst + kTileSlots - 1,
+             focus.mirror ? ", in our mirror of the heap only" : "");
+        if (focus.mirror) {  // reserved before our descriptors go in: from here ACE's writes there stay out of the mirror
+            replay_mirror_reserve(focus.gameHeap.Get(), 0, focus.slotFirst, kTileSlots);
+            // The right eye's own haze writes three of ours into ACE's own heap too: watched from here, so that an ACE
+            // write there (its range full after several loads) turns it off.
+            replay_mirror_watch(focus.slotFirst + kOwnWatch, kOwnWatchCount);
+            logf("replay mirror: our focus lists run on the mirror of ACE's heap (%u descriptors); our slots %u..%u reserved "
+                 "in it, ACE's writes there kept in its own heap",
+                 focus.heapSize, focus.slotFirst, focus.slotFirst + kTileSlots - 1);
+        } else {
+            log_line("replay mirror: none for ACE's heap: our slots in ACE's own heap (a clash turns focus tiles off)");
+        }
         focus.tilesReady = false;
         focus.frustums[0].Reset();  // views written again below
     }
@@ -242,7 +286,7 @@ void focus_tiles_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepTiles);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     barrier(l, depth, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (fromShaderResource)
@@ -312,8 +356,8 @@ void focus_tiles_record(List* gameList, const Stream& s) {
         l->SetComputeRootConstantBufferView(0, mine);
         l->SetComputeRootDescriptorTable(1, game_gpu(at + 1));
         l->SetComputeRootDescriptorTable(2, game_gpu(focus.slotFirst + 12));
-        l->SetComputeRootDescriptorTable(3, c.tables[3]);
-        l->SetComputeRootDescriptorTable(4, c.tables[4]);
+        l->SetComputeRootDescriptorTable(3, listed(c.tables[3]));
+        l->SetComputeRootDescriptorTable(4, listed(c.tables[4]));
         l->SetComputeRootDescriptorTable(5, game_gpu(at + 2));
         l->SetComputeRootDescriptorTable(6, game_gpu(at + 4));
         l->Dispatch(ftx, fty, 1);
@@ -412,7 +456,7 @@ std::vector<SkyPatch> focus_sky_prepare(const Stream& s) {
 void focus_sky_record(List* l, const std::vector<SkyPatch>& patches, const float (&centre)[2]) {
     if (patches.empty())
         return;
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     const float box = static_cast<float>(focus.settings.boxFraction), boxY = focus_box_y();
     const uint32_t boxYBits = float_bits(boxY);
@@ -476,7 +520,9 @@ bool focus_fog_prepare(D3D12_GPU_DESCRIPTOR_HANDLE uavTable) {
     }
     focus.uavBaseIndex = uavBase;
     focus.fogUavFirst = uavBase + kBindlessRange - kFogUavSlots;
-    if (focus.maxUavWritten >= focus.fogUavFirst) {
+    if (focus.mirror) {  // ours in the mirror only: what ACE wrote there before stays in its own heap
+        replay_mirror_reserve(focus.gameHeap.Get(), 1, focus.fogUavFirst, kFogUavSlots);
+    } else if (focus.maxUavWritten >= focus.fogUavFirst) {
         logf("replay focus: fog: the game already wrote descriptor %llu in our UAV slots (%u..%u); no focus fog",
              static_cast<unsigned long long>(focus.maxUavWritten), focus.fogUavFirst, focus.fogUavFirst + kFogUavSlots - 1);
         focus.fogBroken = true;
@@ -546,6 +592,46 @@ bool focus_fog_prepare(D3D12_GPU_DESCRIPTOR_HANDLE uavTable) {
          focus.slotFirst + kFogFirst + 11 - focus.baseIndex, focus.fogUavFirst - focus.uavBaseIndex, focus.uavBaseIndex);
     return true;
 }
+void uav_wait(List* l, ID3D12Resource* r) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    b.UAV.pResource = r;
+    l->ResourceBarrier(1, &b);
+}
+
+// One column of a 3D map of ours (UAV `dstUav`) written from a 3D map of ACE's (SRV `srcSrv`) at its right edge, at
+// the right focus box's heights (kEdgeColumnShader). `l` has atmoRoot / our heap set; `dst` in UNORDERED_ACCESS.
+void edge_column(List* l, ID3D12Resource* dst, UINT dstUav, UINT srcSrv, float rightCy) {
+    const D3D12_RESOURCE_DESC d = dst->GetDesc();
+    const float boxY = focus_box_y();
+    uint32_t p[7] = {static_cast<uint32_t>(d.Width) - 1, d.Height, d.DepthOrArraySize};
+    const float f[4] = {rightCy, boxY, 0, 0};
+    std::memcpy(p + 3, f, sizeof(f));
+    l->SetPipelineState(focus.edgePso.Get());
+    l->SetComputeRoot32BitConstants(0, 7, p, 0);
+    l->SetComputeRootDescriptorTable(1, game_gpu(srcSrv));
+    l->SetComputeRootDescriptorTable(2, game_gpu(dstUav));
+    l->Dispatch((d.Height + 7) / 8, (d.DepthOrArraySize + 7) / 8, 1);
+}
+
+// The right eye's own haze: a side-by-side 3D map of ours (focus.own[k], UAV at fogUavFirst + kOwnUav + k) made from two
+// eyes' maps (SRVs `left`, `right`, each half its width). `l` has atmoRoot and our heap set.
+void side_by_side(List* l, int k, UINT left, UINT right) {
+    ID3D12Resource* dst = focus.own[k].Get();
+    const D3D12_RESOURCE_DESC d = dst->GetDesc();
+    const UINT w = static_cast<UINT>(d.Width / 2);
+    barrier(l, dst, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    l->SetPipelineState(focus.sbsPso.Get());
+    l->SetComputeRootDescriptorTable(2, game_gpu(focus.fogUavFirst + kOwnUav + static_cast<UINT>(k)));
+    for (int half = 0; half < 2; ++half) {
+        const uint32_t p[4] = {half ? w : 0u, w, d.Height, d.DepthOrArraySize};
+        l->SetComputeRoot32BitConstants(0, 4, p, 0);
+        l->SetComputeRootDescriptorTable(1, game_gpu(half ? right : left));
+        l->Dispatch((w + 7) / 8, (d.Height + 7) / 8, d.DepthOrArraySize);
+    }
+    barrier(l, dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+}
+
 }  // namespace
 
 // At the game's Close of a list with its fog passes (per eye: light injection, then scatter): per eye both again with
@@ -563,10 +649,35 @@ void focus_fog_record(List* gameList, const Stream& s) {
         return;
     if (focus.settings.fog == 2) {  // ACE's grids resampled through each box: no ACE fog pass replayed
         Replay* rr = nullptr;
+        bool ownFog = false;
         float centre[2][2] = {};
         AcquireSRWLockExclusive(&focus.lock);
-        if (inj[0]->tables[5].ptr == sc[0]->tables[2].ptr && focus_fog_prepare(inj[0]->tables[5]) && focus.atmoPso[1] &&
-            focus.centresKnown && focus.gameGrid[0] && focus.gameGrid[1]) {
+        const bool sameTable = inj[0]->tables[5].ptr == sc[0]->tables[2].ptr;
+        const bool prepared = sameTable && focus_fog_prepare(inj[0]->tables[5]);
+        // Our grids made but ACE's current voxelGrid0 / 1 not known (ACE made them again after our rebuild): looked
+        // for again among its 3D views, every 30 frames.
+        static uint64_t gridLookFrame = 0;
+        if (prepared && (!focus.gameGrid[0] || !focus.gameGrid[1]) && focus.frame.load() - gridLookFrame >= 30) {
+            gridLookFrame = focus.frame.load();
+            for (const ComPtr<ID3D12Resource>& v : focus.views3d) {
+                const std::string n = debug_name(v.Get());
+                if ((n == "voxelGrid0" || n == "voxelGrid1") && !focus.gameGrid[n.back() - '0']) {
+                    focus.gameGrid[n.back() - '0'] = v;
+                    focus.fogResampleViews = false;  // the resampling's views of them written again
+                    logf("replay focus: fog: ACE's %s found again among its %zu 3D views", n.c_str(), focus.views3d.size());
+                }
+            }
+        }
+        if (!(prepared && focus.atmoPso[1] && focus.centresKnown && focus.gameGrid[0] && focus.gameGrid[1])) {
+            static int epoch = 0, count = 0;
+            if (miss_allowed(epoch, count, 2))
+                logf("replay focus: fog: not resampled (ACE's injection/scatter tables %s, our grids %s, atmosphere "
+                     "pipeline %s, centres %s, ACE's voxelGrid0 %s, voxelGrid1 %s; %zu 3D views known)",
+                     sameTable ? "match" : "differ", prepared ? "ready" : "not ready", focus.atmoPso[1] ? "yes" : "no",
+                     focus.centresKnown ? "known" : "not yet", focus.gameGrid[0] ? "known" : "missing",
+                     focus.gameGrid[1] ? "known" : "missing", focus.views3d.size());
+        }
+        if (prepared && focus.atmoPso[1] && focus.centresKnown && focus.gameGrid[0] && focus.gameGrid[1]) {
             if (!focus.fogResampleViews) {
                 inReplay = true;
                 for (int e = 0; e < 2; ++e) {
@@ -581,8 +692,36 @@ void focus_fog_record(List* gameList, const Stream& s) {
                 focus.fogResampleViews = true;
                 log_line("replay focus: fog: resampling ACE's voxelGrid0 / 1 through each focus box (replay_fog=2)");
             }
+            if (!focus.fogRight && !focus.fogRightBroken && focus.fogGrid[0]) {  // fix D match: its grid, once
+                D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+                D3D12_RESOURCE_DESC d = focus.fogGrid[0]->GetDesc();
+                if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                                           nullptr, IID_PPV_ARGS(&focus.fogRight)))) {
+                    focus.fogRightBroken = true;
+                    log_line("replay focus: right-eye sky fog: could not make eye 0's grid for the right box (match off)");
+                } else {
+                    inReplay = true;
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+                    u.Format = d.Format;
+                    u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                    u.Texture3D.WSize = d.DepthOrArraySize;
+                    uavViewOriginal(device.Get(), focus.fogRight.Get(), nullptr, &u, game_cpu(focus.fogUavFirst + kRightFogUav));
+                    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                    v.Format = d.Format;
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    v.Texture3D.MipLevels = 1;
+                    srvViewOriginal(device.Get(), focus.fogRight.Get(), &v, game_cpu(focus.slotFirst + kRightFogSrv));
+                    inReplay = false;
+                    logf("replay focus: right-eye sky fog: eye 0's grid through the right box %llux%ux%u at bindless %u (match "
+                         "mode: the right half of the focus sky reads it, as ACE's right eye reads voxelGrid0 there)",
+                         static_cast<unsigned long long>(d.Width), d.Height, static_cast<unsigned>(d.DepthOrArraySize),
+                         focus.slotFirst + kRightFogSrv - focus.baseIndex);
+                }
+            }
             rr = acquire_replay();
             focus_centres(centre);
+            ownFog = rr && focus.ownMade && !focus.ownBroken && focus.sbsPso && focus_right_own_on();
         }
         ReleaseSRWLockExclusive(&focus.lock);
         if (!rr)
@@ -591,18 +730,22 @@ void focus_fog_record(List* gameList, const Stream& s) {
         rr->allocator->Reset();
         List* l = rr->list.Get();
         l->Reset(rr->allocator.Get(), nullptr);
-        ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+        ID3D12DescriptorHeap* heaps[] = {list_heap()};
         l->SetDescriptorHeaps(1, heaps);
         l->SetComputeRootSignature(focus.atmoRoot.Get());
         l->SetPipelineState(focus.atmoPso[1].Get());
         const float box = static_cast<float>(focus.settings.boxFraction), boxY = focus_box_y();
     const uint32_t boxYBits = float_bits(boxY);
     (void)boxYBits;
+        // Brightness step (brightTest bit 1): eye 0's grid, which ACE's stereo lists read for both focus eyes, through
+        // the RIGHT eye's box: the right focus eye then reads it where ACE's right eye does (its own screen position).
+        const bool fogRightBox = (brightTest.load(std::memory_order_relaxed) & 1) != 0;
         for (int e = 0; e < 2; ++e) {
             ID3D12Resource* grid = focus.fogGrid[e].Get();
             const D3D12_RESOURCE_DESC d = grid->GetDesc();
             uint32_t p[10] = {};
-            const float f0[3] = {box, centre[e][0], centre[e][1]};
+            const int c = e == 0 && fogRightBox ? 1 : e;
+            const float f0[3] = {box, centre[c][0], centre[c][1]};
             std::memcpy(p, f0, sizeof(f0));
             p[3] = static_cast<uint32_t>(d.Width);
             p[4] = d.Height;
@@ -614,7 +757,40 @@ void focus_fog_record(List* gameList, const Stream& s) {
             l->SetComputeRootDescriptorTable(1, game_gpu(focus.slotFirst + 67 + e));
             l->SetComputeRootDescriptorTable(2, game_gpu(focus.fogUavFirst + 6 * e));
             l->Dispatch((p[3] + 7) / 8, (p[4] + 7) / 8, p[5]);
+            // The right-eye match: eye 0's grid (both focus eyes' in the stereo draws) gets ACE's voxelGrid0 edge column
+            // last, at the right box's heights: the right half clamps to it there, as ACE's right eye does.
+            if (e == 0 && focus_right_atmo_on() && focus.edgePso && !eyeLive.ownNow.load(std::memory_order_relaxed)) {
+                uav_wait(l, grid);
+                edge_column(l, grid, focus.fogUavFirst, focus.slotFirst + 67, centre[1][1]);
+                l->SetPipelineState(focus.atmoPso[1].Get());
+            }
             barrier(l, grid, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        }
+        // Fix D match: eye 0's grid through the right box, for the right half of the focus sky.
+        if (focus.fogRight && rightSkyFog.load(std::memory_order_relaxed) == 1) {
+            ID3D12Resource* grid = focus.fogRight.Get();
+            const D3D12_RESOURCE_DESC d = grid->GetDesc();
+            uint32_t p[10] = {};
+            const float f0[3] = {box, centre[1][0], centre[1][1]};
+            std::memcpy(p, f0, sizeof(f0));
+            p[3] = static_cast<uint32_t>(d.Width);
+            p[4] = d.Height;
+            p[5] = d.DepthOrArraySize;
+            barrier(l, grid, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            l->SetComputeRoot32BitConstants(0, 10, p, 0);
+            l->SetComputeRoot32BitConstants(0, 1, &boxYBits, 10);
+            atmo_source_region(l, false);
+            l->SetComputeRootDescriptorTable(1, game_gpu(focus.slotFirst + 67));
+            l->SetComputeRootDescriptorTable(2, game_gpu(focus.fogUavFirst + kRightFogUav));
+            l->Dispatch((p[3] + 7) / 8, (p[4] + 7) / 8, p[5]);
+            barrier(l, grid, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            focus.fogRightFrame.store(focus.frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
+        // The right eye's own haze: the fog grids side by side, ACE's (voxelGrid0 | 1) and ours (box 0 | box 1).
+        if (ownFog) {
+            side_by_side(l, 4, focus.slotFirst + 67, focus.slotFirst + 68);
+            side_by_side(l, 5, focus.slotFirst + kFogFirst + 1, focus.slotFirst + kFogFirst + 6 + 1);
+            focus.ownFogFrame.store(focus.frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         l->Close();
         inReplay = false;
@@ -648,7 +824,7 @@ void focus_fog_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepFog);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     for (size_t e = 0; e < eyes; ++e) {
         const Stream::TileDispatch& in = *inj[e];
@@ -694,7 +870,7 @@ void focus_fog_record(List* gameList, const Stream& s) {
         l->SetComputeRootConstantBufferView(0, mineA);
         for (UINT t = 1; t < 6; ++t)  // ACE's injection root signature: CBV + 5 tables
             if (in.tables[t].ptr)
-                l->SetComputeRootDescriptorTable(t, in.tables[t]);
+                l->SetComputeRootDescriptorTable(t, listed(in.tables[t]));
         l->Dispatch(in.dims[0], in.dims[1], in.dims[2]);
         barrier(l, history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
         // 3. ACE's scatter into our grid.
@@ -704,7 +880,7 @@ void focus_fog_record(List* gameList, const Stream& s) {
         l->SetComputeRootConstantBufferView(0, mineB);
         for (UINT t = 1; t < 3; ++t)  // ACE's scatter root signature: CBV + 2 tables
             if (out.tables[t].ptr)
-                l->SetComputeRootDescriptorTable(t, out.tables[t]);
+                l->SetComputeRootDescriptorTable(t, listed(out.tables[t]));
         l->Dispatch(out.dims[0], out.dims[1], out.dims[2]);
         barrier(l, grid, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
         barrier(l, focus.fogConstants.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
@@ -806,7 +982,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepShadow);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     // 1. The constants: normals', then each eye's shadow.
     const D3D12_GPU_VIRTUAL_ADDRESS base = focus.shadowConstants->GetGPUVirtualAddress();
@@ -860,11 +1036,11 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         l->RSSetScissorRects(1, &rc);
         l->SetGraphicsRootSignature(d.root);
         l->SetPipelineState(d.pso);
-        l->SetGraphicsRootDescriptorTable(0, d.tables[0]);
+        l->SetGraphicsRootDescriptorTable(0, listed(d.tables[0]));
         l->SetGraphicsRootDescriptorTable(1, game_gpu(focus.slotFirst + 12));
         l->SetGraphicsRootDescriptorTable(2, game_gpu(focus.slotFirst + 14));
-        l->SetGraphicsRootDescriptorTable(3, d.tables[3]);
-        l->SetGraphicsRootDescriptorTable(4, d.tables[4]);
+        l->SetGraphicsRootDescriptorTable(3, listed(d.tables[3]));
+        l->SetGraphicsRootDescriptorTable(4, listed(d.tables[4]));
         l->SetGraphicsRootConstantBufferView(5, mine[1 + e]);
         l->DrawInstanced(3, 1, 0, 0);
     }
@@ -905,6 +1081,7 @@ bool focus_atmo_prepare() {
             if (!game[m] && n == std::string(kAtmoNames[m % 4]) + std::to_string(m / 4)) {
                 game[m] = info.first.Get();
                 views[m] = info.second;
+                focus.atmoGameView[m] = info.second;
             }
     }
     for (int m = 0; m < 8; ++m)
@@ -1018,10 +1195,205 @@ bool focus_atmo_work_prepare() {
     return true;
 }
 
+// Under focus.lock, the right-eye match's set 2 (replay_atmosphere=4): eye 0's camera through the right box, like the
+// maps (slots kRightMapSrv / kRightMapUav + map) and eye 0's sky work textures (kRightWorkSlots + 2 k, + 1).
+bool focus_right_atmo_prepare() {
+    if (focus.atmoRightMade)
+        return true;
+    if (focus.atmoRightBroken || !focus.atmoMade || !focus.atmoWorkMade)
+        return false;
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    inReplay = true;
+    bool ok = true;
+    for (int m = 0; m < 4 && ok; ++m) {
+        D3D12_RESOURCE_DESC d = focus.atmo[m]->GetDesc();
+        ok = SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                                       nullptr, IID_PPV_ARGS(&focus.atmoRight[m])));
+        if (!ok)
+            break;
+        const bool is3d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = d.Format;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.ViewDimension = is3d ? D3D12_SRV_DIMENSION_TEXTURE3D : D3D12_SRV_DIMENSION_TEXTURE2D;
+        if (is3d)
+            v.Texture3D.MipLevels = 1;
+        else
+            v.Texture2D.MipLevels = 1;
+        srvViewOriginal(device.Get(), focus.atmoRight[m].Get(), &v, game_cpu(focus.slotFirst + kRightMapSrv + m));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.Format = d.Format;
+        if (is3d) {
+            u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            u.Texture3D.WSize = d.DepthOrArraySize;
+        } else {
+            u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        }
+        uavViewOriginal(device.Get(), focus.atmoRight[m].Get(), nullptr, &u, game_cpu(focus.slotFirst + kRightMapUav + m));
+    }
+    for (int k = 0; k < 4 && ok; ++k) {
+        D3D12_RESOURCE_DESC d = focus.atmoSkyWork[0][k]->GetDesc();
+        ok = SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                                       nullptr, IID_PPV_ARGS(&focus.atmoRightWork[k])));
+        if (!ok)
+            break;
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = d.Format;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Texture2D.MipLevels = 1;
+        srvViewOriginal(device.Get(), focus.atmoRightWork[k].Get(), &v, game_cpu(focus.slotFirst + kRightWorkSlots + 2 * k));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.Format = d.Format;
+        u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        uavViewOriginal(device.Get(), focus.atmoRightWork[k].Get(), nullptr, &u,
+                        game_cpu(focus.slotFirst + kRightWorkSlots + 2 * k + 1));
+    }
+    inReplay = false;
+    if (!ok) {
+        log_line("replay focus: right-eye match: could not make the right box's sky maps; the right focus sky reads the "
+                 "left box's as before");
+        focus.atmoRightBroken = true;
+        return false;
+    }
+    focus.atmoRightMade = true;
+    return true;
+}
+
+// Under focus.lock, the right-eye match's wide 3D maps: our eye-0 in-scatter / out-scatter (the left box) at
+// kWideFactor columns each, plus one last column of ACE's eye-0 maps at their right edge (kEdgeColumnShader), which
+// the right half of the stereo scene draws clamps to (as in ACE's own right eye).
+bool focus_wide_prepare() {
+    if (focus.atmoWideMade)
+        return true;
+    if (focus.atmoRightBroken || !focus.atmoMade || !focus.edgePso)
+        return false;
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    inReplay = true;
+    bool ok = true;
+    for (int m = 0; m < 2 && ok; ++m) {
+        D3D12_RESOURCE_DESC d = focus.atmo[m]->GetDesc();
+        d.Width = d.Width * kWideFactor + 1;
+        d.Alignment = 0;
+        ok = SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                                       nullptr, IID_PPV_ARGS(&focus.atmoWide[m])));
+        if (!ok)
+            break;
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = d.Format;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        v.Texture3D.MipLevels = 1;
+        srvViewOriginal(device.Get(), focus.atmoWide[m].Get(), &v, game_cpu(focus.slotFirst + kWideSrv + m));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.Format = d.Format;
+        u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        u.Texture3D.WSize = d.DepthOrArraySize;
+        uavViewOriginal(device.Get(), focus.atmoWide[m].Get(), nullptr, &u, game_cpu(focus.slotFirst + kWideUav + m));
+    }
+    inReplay = false;
+    if (!ok) {
+        log_line("replay focus: right-eye match: could not make the wide 3D maps; the right focus haze as before");
+        focus.atmoRightBroken = true;
+        return false;
+    }
+    const D3D12_RESOURCE_DESC w = focus.atmoWide[0]->GetDesc();
+    logf("replay focus: right-eye match: wide 3D maps %llux%ux%u (ours x%u + ACE's eye-0 edge column) at bindless %u..%u",
+         static_cast<unsigned long long>(w.Width), w.Height, static_cast<unsigned>(w.DepthOrArraySize), kWideFactor,
+         focus.slotFirst + kWideSrv - focus.baseIndex, focus.slotFirst + kWideSrv + 1 - focus.baseIndex);
+    focus.atmoWideMade = true;
+    return true;
+}
+
+// Under focus.lock, the right eye's own haze (fix B): the six side-by-side maps (focus.own) and their views; ACE's three
+// SRVs also into ACE's own heap (its own stereo lists read them), unless ACE has written there already.
+bool focus_own_prepare() {
+    if (focus.ownMade)
+        return true;
+    if (focus.ownBroken || !focus.atmoMade || !focus.fogMade || !focus.sbsPso || !focus.mirror || !focus.gameGrid[0] ||
+        !focus.atmoGame[0] || !focus.atmoGame[1] || !focus.fogGrid[0] || !focus.fogUavFirst)
+        return false;
+    if ((replay_mirror_watch_hits() >> (kOwnAceSrv - kOwnWatch)) & 7) {
+        logf("replay focus: right eye's own haze: ACE already uses our slots %u..%u in its own heap: not made (fix A's "
+             "match stays)",
+             focus.slotFirst + kOwnAceSrv, focus.slotFirst + kOwnAceSrv + 2);
+        focus.ownBroken = true;
+        return false;
+    }
+    const D3D12_RESOURCE_DESC from[6] = {focus.atmoGame[0]->GetDesc(), focus.atmoGame[1]->GetDesc(), focus.atmo[0]->GetDesc(),
+                                         focus.atmo[1]->GetDesc(),     focus.gameGridDesc,            focus.fogGrid[0]->GetDesc()};
+    const UINT srv[6] = {kOwnAceSrv, kOwnAceSrv + 1, kOwnFocusSrv, kOwnFocusSrv + 1, kOwnAceSrv + 2, kOwnFocusFogSrv};
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    inReplay = true;
+    bool ok = true;
+    for (int k = 0; k < 6 && ok; ++k) {
+        D3D12_RESOURCE_DESC d = from[k];
+        ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        if (!ok)
+            break;
+        d.Width *= 2;
+        d.Alignment = 0;
+        d.MipLevels = 1;
+        d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        d.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+        ok = SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                                       nullptr, IID_PPV_ARGS(&focus.own[k])));
+        if (!ok)
+            break;
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = d.Format;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        v.Texture3D.MipLevels = 1;
+        srvViewOriginal(device.Get(), focus.own[k].Get(), &v, game_cpu(focus.slotFirst + srv[k]));
+        if (srv[k] >= kOwnAceSrv && srv[k] <= kOwnAceSrv + 2) {  // ACE's: into its own heap too
+            replay_mirror_our_write(true);
+            srvViewOriginal(device.Get(), focus.own[k].Get(), &v, ace_cpu(focus.slotFirst + srv[k]));
+            replay_mirror_our_write(false);
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.Format = d.Format;
+        u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        u.Texture3D.WSize = d.DepthOrArraySize;
+        uavViewOriginal(device.Get(), focus.own[k].Get(), nullptr, &u, game_cpu(focus.fogUavFirst + kOwnUav + k));
+    }
+    inReplay = false;
+    if (!ok) {
+        log_line("replay focus: right eye's own haze: the side-by-side maps could not be made; fix A's match stays");
+        focus.ownBroken = true;
+        return false;
+    }
+    // Fix D own: ACE's voxelGrid1 into ACE's heap (unless ACE has written there already).
+    if (!(replay_mirror_watch_hits() & 1) && focus.gameGrid[1]) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = focus.gameGrid[1]->GetDesc().Format;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture3D.MipLevels = 1;
+        replay_mirror_our_write(true);
+        srvViewOriginal(device.Get(), focus.gameGrid[1].Get(), &v, ace_cpu(focus.slotFirst + kOwnAceFogSrv));
+        replay_mirror_our_write(false);
+        focus.ownSkyMade = true;
+        logf("replay focus: right-eye sky fog: ACE's voxelGrid1 at bindless %u in its own heap (own mode: its stereo sky "
+             "draw's right half reads it)",
+             focus.slotFirst + kOwnAceFogSrv - focus.baseIndex);
+    }
+    const D3D12_RESOURCE_DESC a = focus.own[0]->GetDesc(), f = focus.own[4]->GetDesc();
+    logf("replay focus: right eye's own haze: side-by-side maps made: haze %llux%ux%u, fog %llux%ux%u; ACE's at bindless "
+         "%u..%u (in ACE's own heap too), ours %u, %u, %u",
+         static_cast<unsigned long long>(a.Width), a.Height, static_cast<unsigned>(a.DepthOrArraySize),
+         static_cast<unsigned long long>(f.Width), f.Height, static_cast<unsigned>(f.DepthOrArraySize),
+         focus.slotFirst + kOwnAceSrv - focus.baseIndex, focus.slotFirst + kOwnAceSrv + 2 - focus.baseIndex,
+         focus.slotFirst + kOwnFocusSrv - focus.baseIndex, focus.slotFirst + kOwnFocusSrv + 1 - focus.baseIndex,
+         focus.slotFirst + kOwnFocusFogSrv - focus.baseIndex);
+    focus.ownMade = true;
+    return true;
+}
+
 // replay_atmosphere=4, into our open list `l` (our heap set): per focus eye, ACE's atmosphericScattering with the ray
 // grid narrowed to the box into our 3D maps and low-res sky maps, then ACE's four upscaling dispatches (in, out
 // horizontal into the intermediates, then vertical into our upscaled sky maps). True when both eyes were replayed.
-bool focus_atmo_replay(List* l, const Stream& s, const float (&centre)[2][2]) {
+bool focus_atmo_replay(List* l, const Stream& s, const float (&centre)[2][2], bool rightSet) {
     std::vector<const Stream::TileDispatch*> scatter, up;
     const D3D12_RESOURCE_DESC grid = focus.atmo[0]->GetDesc();  // the 3D in-scatter: the ray grid's W x H
     const UINT gx = (static_cast<UINT>(grid.Width) + 7) / 8, gy = (grid.Height + 7) / 8;
@@ -1045,11 +1417,30 @@ bool focus_atmo_replay(List* l, const Stream& s, const float (&centre)[2][2]) {
     (void)boxYBits;
     const float W = static_cast<float>(grid.Width), H = static_cast<float>(grid.Height);
     const D3D12_RESOURCE_STATES srv = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    for (int e = 0; e < 2; ++e) {
+    // Sets 0 and 1: each focus eye's camera through its own box. Set 2 (the right-eye match, rightAtmo): eye 0's
+    // camera through the RIGHT box. ACE's stereo lists read eye 0's maps for both eyes; its sky shader reads the sky
+    // maps at each eye's own screen position (the stereo sky VS: its eye's projection), so ACE's right eye shows eye 0's
+    // sky at the right eye's place: set 2's sky maps are what our right focus view must read to match it.
+    const bool set2 = rightSet;
+    for (int set = 0; set < (set2 ? 3 : 2); ++set) {
+        const int e = set == 2 ? 0 : set;  // the camera (ACE's dispatches of that eye)
+        const float* const c = centre[set == 2 ? 1 : set];
+        ID3D12Resource* const map[4] = {
+            set < 2 ? focus.atmo[set * 4 + 0].Get() : focus.atmoRight[0].Get(),
+            set < 2 ? focus.atmo[set * 4 + 1].Get() : focus.atmoRight[1].Get(),
+            set < 2 ? focus.atmo[set * 4 + 2].Get() : focus.atmoRight[2].Get(),
+            set < 2 ? focus.atmo[set * 4 + 3].Get() : focus.atmoRight[3].Get()};
+        ID3D12Resource* const work[4] = {
+            set < 2 ? focus.atmoSkyWork[set][0].Get() : focus.atmoRightWork[0].Get(),
+            set < 2 ? focus.atmoSkyWork[set][1].Get() : focus.atmoRightWork[1].Get(),
+            set < 2 ? focus.atmoSkyWork[set][2].Get() : focus.atmoRightWork[2].Get(),
+            set < 2 ? focus.atmoSkyWork[set][3].Get() : focus.atmoRightWork[3].Get()};
+        const UINT mapUav = set < 2 ? 48u + set * 4 : kRightMapUav;            // + map
+        const UINT workSlot = set < 2 ? 112u + 8u * set : kRightWorkSlots;     // + 2 k (SRV), + 2 k + 1 (UAV)
         // 1. Our scatteringSettings: the grid narrowed (half-cell centres: eye cell = W (1 + c - b) / 2 - 1/2 + b/2 + b x).
         const D3D12_GPU_VIRTUAL_ADDRESS cb = focus.atmoGridConstants->GetGPUVirtualAddress() + UINT64{focus.atmoGridSlot++ % 16} * 256;
-        const float ox = W * (1 + centre[e][0] - box) / 2 - 0.5f + 0.5f * box;
-        const float oy = H * (1 - centre[e][1] - boxY) / 2 - 0.5f + 0.5f * boxY;
+        const float ox = W * (1 + c[0] - box) / 2 - 0.5f + 0.5f * box;
+        const float oy = H * (1 - c[1] - boxY) / 2 - 0.5f + 0.5f * boxY;
         const float pr[6] = {box, ox, oy, boxY, 0, 0};
         l->SetComputeRootSignature(focus.aaPatchRoot.Get());
         l->SetPipelineState(focus.atmoGridPso.Get());
@@ -1059,8 +1450,7 @@ bool focus_atmo_replay(List* l, const Stream& s, const float (&centre)[2][2]) {
         l->Dispatch(1, 1, 1);
         barrier(l, focus.atmoGridConstants.Get(), uav, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
         // 2. ACE's scattering into ours: u0 in 3D, u1 in sky (low), u2 out 3D, u3 out sky (low).
-        ID3D12Resource* outs[4] = {focus.atmo[e * 4 + 0].Get(), focus.atmoSkyWork[e][0].Get(), focus.atmo[e * 4 + 1].Get(),
-                                   focus.atmoSkyWork[e][1].Get()};
+        ID3D12Resource* outs[4] = {map[0], work[0], map[1], work[1]};
         for (ID3D12Resource* r : outs)
             barrier(l, r, srv, uav);
         const Stream::TileDispatch& d = *scatter[e];
@@ -1068,22 +1458,21 @@ bool focus_atmo_replay(List* l, const Stream& s, const float (&centre)[2][2]) {
         l->SetPipelineState(d.pso);
         l->SetComputeRootConstantBufferView(0, d.cbv);
         l->SetComputeRootConstantBufferView(1, cb);
-        l->SetComputeRootDescriptorTable(2, game_gpu(focus.slotFirst + 48 + e * 4 + 0));
-        l->SetComputeRootDescriptorTable(3, game_gpu(focus.slotFirst + 112 + 8 * e + 1));
-        l->SetComputeRootDescriptorTable(4, game_gpu(focus.slotFirst + 48 + e * 4 + 1));
-        l->SetComputeRootDescriptorTable(5, game_gpu(focus.slotFirst + 112 + 8 * e + 3));
+        l->SetComputeRootDescriptorTable(2, game_gpu(focus.slotFirst + mapUav + 0));
+        l->SetComputeRootDescriptorTable(3, game_gpu(focus.slotFirst + workSlot + 1));
+        l->SetComputeRootDescriptorTable(4, game_gpu(focus.slotFirst + mapUav + 1));
+        l->SetComputeRootDescriptorTable(5, game_gpu(focus.slotFirst + workSlot + 3));
         for (int t = 6; t <= 8; ++t)
-            l->SetComputeRootDescriptorTable(t, d.tables[t]);
+            l->SetComputeRootDescriptorTable(t, listed(d.tables[t]));
         l->Dispatch(d.dims[0], d.dims[1], d.dims[2]);
         for (ID3D12Resource* r : outs)
             barrier(l, r, uav, srv);
         barrier(l, focus.atmoGridConstants.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, uav);
         // 3. ACE's upscaling, its order per eye: in -> in intermediate, out -> out intermediate, in intermediate -> in
         // upscaled, out intermediate -> out upscaled.
-        const UINT inSrv[4] = {112 + 8u * e + 0, 112 + 8u * e + 2, 112 + 8u * e + 4, 112 + 8u * e + 6};
-        const UINT outUav[4] = {112 + 8u * e + 5, 112 + 8u * e + 7, 48u + e * 4 + 2, 48u + e * 4 + 3};
-        ID3D12Resource* target[4] = {focus.atmoSkyWork[e][2].Get(), focus.atmoSkyWork[e][3].Get(),
-                                     focus.atmo[e * 4 + 2].Get(), focus.atmo[e * 4 + 3].Get()};
+        const UINT inSrv[4] = {workSlot + 0, workSlot + 2, workSlot + 4, workSlot + 6};
+        const UINT outUav[4] = {workSlot + 5, workSlot + 7, mapUav + 2, mapUav + 3};
+        ID3D12Resource* target[4] = {work[2], work[3], map[2], map[3]};
         for (int k = 0; k < 4; ++k) {
             const Stream::TileDispatch& u = *up[e * 4 + k];
             barrier(l, target[k], srv, uav);
@@ -1096,6 +1485,12 @@ bool focus_atmo_replay(List* l, const Stream& s, const float (&centre)[2][2]) {
             barrier(l, target[k], uav, srv);
         }
     }
+    if (set2)
+        focus.atmoRightFrame.store(focus.frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    static std::atomic<bool> set2Logged{false};
+    if (set2 && !set2Logged.exchange(true))
+        logf("replay focus: right-eye match: eye 0's sky maps made for the right focus box (ACE's right eye reads eye "
+             "0's sky at its own screen place); the right half of the focus sky draws reads them");
     return true;
 }
 }  // namespace
@@ -1111,18 +1506,28 @@ void focus_atmo_record(List* gameList, const Stream& s) {
         r = acquire_replay();
     if (r && focus.settings.atmosphere == 4 && focus.atmoGridPso)
         replayMaps = focus_atmo_work_prepare();
+    // The right-eye match: set 2's sky maps (replayed only) and the wide 3D maps.
+    const bool rightSet = r && replayMaps && focus_right_atmo_on() && focus_right_atmo_prepare();
+    const bool wide = r && focus_right_atmo_on() && focus_wide_prepare();
+    const bool own = r && focus_right_own_on() && focus_own_prepare();
     focus_centres(centre);
     ReleaseSRWLockExclusive(&focus.lock);
     if (!r)
         return;
+    // Brightness step (brightTest bit 2): eye 0's maps, which ACE's stereo lists read for both focus eyes, made for
+    // the RIGHT eye's box (eye 0's camera, the right eye's screen position: as ACE's right eye reads ACE's eye 0 maps).
+    if (brightTest.load(std::memory_order_relaxed) & 2) {
+        centre[0][0] = centre[1][0];
+        centre[0][1] = centre[1][1];
+    }
     inReplay = true;
     r->allocator->Reset();
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepAtmo);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
-    const bool replayed = replayMaps && focus_atmo_replay(l, s, centre);
+    const bool replayed = replayMaps && focus_atmo_replay(l, s, centre, rightSet);
     l->SetComputeRootSignature(focus.atmoRoot.Get());
     const float box = static_cast<float>(focus.settings.boxFraction), boxY = focus_box_y();
     const uint32_t boxYBits = float_bits(boxY);
@@ -1146,6 +1551,41 @@ void focus_atmo_record(List* gameList, const Stream& s) {
         l->SetComputeRootDescriptorTable(2, game_gpu(focus.slotFirst + 48 + m));
         l->Dispatch((p[3] + 7) / 8, (p[4] + 7) / 8, sz);
         barrier(l, focus.atmo[m].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    }
+    // The right-eye match: our left-box 3D maps widened (kAtmoShader with box 1 at the centre: each texel where the
+    // focus views' u puts it), then the last column ACE's eye-0 edge column at the right box's heights.
+    if (wide) {
+        l->SetComputeRootSignature(focus.atmoRoot.Get());
+        for (int m = 0; m < 2; ++m) {
+            ID3D12Resource* w = focus.atmoWide[m].Get();
+            const D3D12_RESOURCE_DESC d = w->GetDesc();
+            barrier(l, w, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            uint32_t p[13] = {};
+            const float one = 1.0f;
+            std::memcpy(&p[0], &one, 4);  // box 1, centre 0: ue = the texel's own u, v
+            p[3] = static_cast<uint32_t>(d.Width);  // every column (u = (x + 0.5) / width); the last then the edge's
+            p[4] = d.Height;
+            p[5] = d.DepthOrArraySize;
+            std::memcpy(&p[10], &one, 4);  // boxY 1
+            l->SetPipelineState(focus.atmoPso[1].Get());
+            l->SetComputeRoot32BitConstants(0, 13, p, 0);
+            l->SetComputeRootDescriptorTable(1, game_gpu(focus.slotFirst + 40 + m));
+            l->SetComputeRootDescriptorTable(2, game_gpu(focus.slotFirst + kWideUav + m));
+            l->Dispatch((p[3] + 7) / 8, (p[4] + 7) / 8, p[5]);
+            uav_wait(l, w);
+            edge_column(l, w, focus.slotFirst + kWideUav + m, focus.slotFirst + 32 + m, centre[1][1]);
+            barrier(l, w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        }
+        focus.atmoWideFrame.store(focus.frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+    // The right eye's own haze: the 3D in / out-scatter side by side, ACE's (_0 | _1) and ours (left box | right box).
+    if (own) {
+        l->SetComputeRootSignature(focus.atmoRoot.Get());
+        for (int k = 0; k < 2; ++k) {
+            side_by_side(l, k, focus.slotFirst + 32 + k, focus.slotFirst + 36 + k);
+            side_by_side(l, 2 + k, focus.slotFirst + 40 + k, focus.slotFirst + 44 + k);
+        }
+        focus.ownAtmoFrame.store(focus.frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
     }
     l->Close();
     inReplay = false;

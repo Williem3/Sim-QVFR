@@ -187,7 +187,7 @@ bool ace_fingerprints_start(const wchar_t* ini, std::string* why) {
              failAfterMs / 1000);
     ReleaseSRWLockExclusive(&lock);
     std::string sha;
-    const bool isAce = games::current_game() == &ace::kGame;
+    const bool isAce = ace_process_is_ace();
     bool v = isAce && ace_verified_build(&sha);
     if (v && asUnverified) {
         log_line("ace fingerprint: ace_fingerprint_unverified=1 (a test): this verified build is run as an unverified one "

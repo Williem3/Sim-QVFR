@@ -1,6 +1,7 @@
 // What the layer measures and logs: CPU times, pacing (the timed hooks below), load, VRAM, and the session
 // summary.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -65,14 +66,10 @@ XrResult XRAPI_CALL timedLocateViewsBelow(XrSession session, const XrViewLocateI
 // last one or two runs of kCpuReportFrames waits. Varjo's runtime gives ACE a doubled period (22.2 ms at 90 Hz)
 // for a few seconds when frames run late, and back; taking that as the budget hid those frames from the late
 // count and gave the overlay and the optimizer twice the budget (2026-11-09 report: 81 fps, "2.8% late",
-// "Neither"). Frame generation switching on or off starts afresh: its layer gives ACE the multiplied period.
+// "Neither").
 XrDuration pacing_waited(XrDuration predicted) {
     if (predicted <= 0)
         return predicted;
-    if (const bool fg = frame_generation_on(); fg != pacing.frameGeneration) {
-        pacing.frameGeneration = fg;
-        pacing.shortestNs = pacing.previousShortestNs = 0;
-    }
     if (pacing.waits++ % kCpuReportFrames == 0 && pacing.waits > 1) {
         pacing.previousShortestNs = pacing.shortestNs;
         pacing.shortestNs = 0;
@@ -114,10 +111,10 @@ double report_pacing() {
         outside.push_back(std::max(0.0f, pacing.interval[i] - pacing.wait[i]));
     logf("views4 pacing: display period %.2f ms; ACE frame interval p50 %.2f ms, p90 %.2f, max %.2f (%.1f fps over %zu "
          "frames); in xrWaitFrame p50 %.2f ms, p90 %.2f; outside it p50 %.2f ms, p90 %.2f; frames of 1/2/3/4+ display "
-         "periods %zu/%zu/%zu/%zu",
+         "periods %zu/%zu/%zu/%zu; frame time mean %.2f ms, p95 %.2f",
          pacing.periodMs, at(pacing.interval, 0.5), at(pacing.interval, 0.9), longest, mean > 0 ? 1000 / mean : 0,
          pacing.interval.size(), at(pacing.wait, 0.5), at(pacing.wait, 0.9), at(outside, 0.5), at(outside, 0.9),
-         periods[0], periods[1], periods[2], periods[3]);
+         periods[0], periods[1], periods[2], periods[3], mean, at(pacing.interval, 0.95));
     if (pacing.slowFrames)
         logf("views4 pacing: the runtime gave %llu of these frames a display period of up to %.2f ms (%.0f fps: half "
              "rate or less, its motion smoothing or reprojection), %.1f%% of the session's",
@@ -242,6 +239,12 @@ struct GpuWatch {
     double sampleMs = 0;  // the longest video memory sample (on the game's thread)
 } gpuWatch;
 
+// The watch's latest video memory sample (MB) and when it was taken (gpu_watch_vram_latest: any thread).
+struct VramLatest {
+    std::atomic<double> used{0}, budget{0}, system{0};
+    std::atomic<int64_t> tick{0};  // qpc_now() when taken (0: none yet)
+} vramLatest;
+
 // The driver's clocks read on a thread of the watch's own, once a second: an NVAPI read took up to 10 ms on the game's
 // thread (framegen7's log; a hitch every 300th frame, every 30th in framegen5-6). Its sums under `mutex`, taken by
 // report_gpu_watch; started at the first frame, stopped with the session (gpu_watch_stop).
@@ -288,6 +291,17 @@ void clock_watch_run() {
 
 }  // namespace
 
+bool gpu_watch_vram_latest(double& usedMb, double& budgetMb, double& systemMb, double& msAgo) {
+    const int64_t at = vramLatest.tick.load(std::memory_order_relaxed);
+    if (!at)
+        return false;
+    usedMb = vramLatest.used.load(std::memory_order_relaxed);
+    budgetMb = vramLatest.budget.load(std::memory_order_relaxed);
+    systemMb = vramLatest.system.load(std::memory_order_relaxed);
+    msAgo = static_cast<double>(qpc_now() - at) * cpu.msPerTick;
+    return true;
+}
+
 void gpu_watch_stop() {
     {
         std::lock_guard guard(clockWatch.mutex);
@@ -323,6 +337,10 @@ void gpu_watch_frame() {
             w.systemMin = w.samples ? std::min(w.systemMin, sys) : sys;
             w.overBudget += used > budget ? 1 : 0;
             ++w.samples;
+            vramLatest.used.store(used, std::memory_order_relaxed);
+            vramLatest.budget.store(budget, std::memory_order_relaxed);
+            vramLatest.system.store(sys, std::memory_order_relaxed);
+            vramLatest.tick.store(qpc_now(), std::memory_order_relaxed);
         }
     }
     w.sampleMs = std::max(w.sampleMs, (qpc_now() - s0) * cpu.msPerTick);
@@ -434,7 +452,6 @@ void write_session_summary(double layerMs) {
     wchar_t time[32];
     swprintf_s(time, L"%04u-%02u-%02u %02u:%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
     const std::wstring mode = experiment.views4 || experiment.ownQvfr ? L"QVFR" : L"Off (the game's own two views)";
-    const bool fg = frame_generation_on();
     double gazeMs = -1;
     {
         std::lock_guard guard(gazeThread.mutex);
@@ -445,7 +462,7 @@ void write_session_summary(double layerMs) {
     GetEnvironmentVariableW(L"SIM_QVFR_LOG", log, MAX_PATH);
     const std::wstring profile = cpu_profile_last_report();
     const std::wstring layers(layersBelow.begin(), layersBelow.end());
-    ini_write_later([s, st, limited = std::wstring(limited), threads, time = std::wstring(time), mode, fg, gazeMs, layerMs,
+    ini_write_later([s, st, limited = std::wstring(limited), threads, time = std::wstring(time), mode, gazeMs, layerMs,
                      log = std::wstring(log), profile, layers] {
         const auto number = [](double v, int digits) {
             if (v < 0)
@@ -470,7 +487,6 @@ void write_session_summary(double layerMs) {
         runtime_info(L"session_cpu_cores", number(s.cores, 1));
         runtime_info(L"session_limited", limited);
         runtime_info(L"session_threads", threads);
-        runtime_info(L"session_frame_generation", fg ? L"1" : L"0");
         runtime_info(L"session_gaze_ms", number(gazeMs, 3));
         runtime_info(L"session_layer_ms", number(layerMs, 2));
         runtime_info(L"session_layers_below", layers);

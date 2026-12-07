@@ -13,8 +13,6 @@
 #include <dxgi1_4.h>
 #include <intrin.h>
 
-#include "cheeky/cheeky_host.h"
-#include "cheeky/cheeky_settings.h"
 #include "engine/dlss_views.h"
 #include "games/game_notice.h"
 #include "games/qvfr_off.h"
@@ -42,7 +40,7 @@ namespace simqvfr::layer {
 
 namespace {
 
-constexpr int64_t kOsdDrawMs = 500, kOsdCheekyMs = 1000;
+constexpr int64_t kOsdDrawMs = 500;
 // The runtime's focus views held still this long: the card says so (a steady gaze still jitters them a little; on
 // Pimax's runtime they moved on ~60% of frames while menus were looked at, 2026-11-11).
 constexpr int64_t kOsdRuntimeGazeStillMs = 3000;
@@ -127,6 +125,22 @@ void notice_car_light_flow_poll() {
 // so the tester knows which one the headset shows (not over Sim-QVFR's own notice).
 constexpr int64_t kGlowStudyLabelMs = 4000;
 
+// A game's test label (games/qvfr_off.h test_label_set: ACC's render-thread A/B, acc_rt_ab): a new one each switch,
+// over whatever notice shows (its seconds are the test's own).
+void notice_game_test_poll() {
+    static unsigned seen = 0;
+    std::wstring title, line;
+    const unsigned seq = games::test_label_take(title, line);
+    if (!seq || seq == seen)
+        return;
+    seen = seq;
+    notice = {};
+    osd.uploaded = false;
+    notice.durationMs = kGlowStudyLabelMs;
+    notice_set(title, {line});
+    logf("notice: %ls: %ls", title.c_str(), line.c_str());
+}
+
 void notice_glow_study_poll() {
     static unsigned seen = 0;
     static bool ours = false;  // the notice shown is the study's label
@@ -141,6 +155,24 @@ void notice_glow_study_poll() {
     notice_set(title, {line});
     ours = true;
     logf("notice: glow study step %ls", title.c_str());
+}
+
+// framegen_sweep's step (a test build's [experiment] framegen_sweep=1): 'Frame gen test step k of 6' for ~4 s, so the
+// tester knows which step the headset shows.
+void notice_framegen_sweep_poll() {
+    static unsigned seen = 0;
+    static bool ours = false;  // the notice shown is the sweep's label
+    std::wstring title, line;
+    const unsigned seq = framegen_sweep_label(title, line);
+    if (!seq || seq == seen || (notice_pending() && !ours))
+        return;
+    seen = seq;
+    notice = {};
+    osd.uploaded = false;
+    notice.durationMs = kGlowStudyLabelMs;
+    notice_set(title, {line});
+    ours = true;
+    logf("notice: %ls (%ls)", title.c_str(), line.c_str());
 }
 
 // A game's own short notice (games/game_notice.h; ACC's settings trace: the fixes' A/B, a setting change recorded): the
@@ -163,7 +195,11 @@ void notice_game_poll() {
     notice = {};
     osd.uploaded = false;
     notice.durationMs = waiting.ms;
-    notice_set(waiting.title, waiting.lines);
+    // (in the player's language where the text is one of lang\*.ini's: a game's English is the key, as ours is)
+    std::vector<std::wstring> lines;
+    for (const std::wstring& l : waiting.lines)
+        lines.push_back(lang::tr(l));
+    notice_set(lang::tr(waiting.title), lines);
     ours = true;
     logf("notice: a game's: %ls", waiting.title.c_str());
 }
@@ -175,14 +211,6 @@ constexpr size_t kOsdHistory = 150;
 }  // namespace
 
 void osd_waited(XrDuration period) { osd.periodNs.store(period, std::memory_order_relaxed); }
-
-bool frame_generation_on() { return cheeky_running() && osd.cheeky.processing && osd.cheeky.fg; }
-
-// Turbo's guard (layer/turbo.h): Cheeky's frame generation set to run (the ini's, kept by config.cpp and live_ini.cpp),
-// or running.
-bool cheeky_fg_set(const CheekySettings& c) { return game_features().frameGeneration && c.load && c.processing && c.fg; }
-
-bool frame_generation_set() { return experiment.fgSet.load(std::memory_order_relaxed) || frame_generation_on(); }
 
 int64_t menu_hide_ms() { return osd.placement.enabled ? kMenuHideOverlayMs : kMenuHideMs; }
 
@@ -399,11 +427,10 @@ void card_look_reset(CardLook& look) {
 }  // namespace
 
 void osd_placement_changed() {
-    osd_placement_changed(read_osd_placement(live.ini.c_str()), read_cheeky_settings(live.ini.c_str()));
+    osd_placement_changed(read_osd_placement(live.ini.c_str()));
 }
 
-void osd_placement_changed(const OsdPlacement& placement, const CheekySettings& cheeky) {
-    osd.cheeky = cheeky;  // frame generation on or off, its multiplier
+void osd_placement_changed(const OsdPlacement& placement) {
     if (osd.read && placement == osd.placement)
         return;
     if (osd.read || placement.enabled)
@@ -486,7 +513,7 @@ void osd_hotkey() {
             if (!settings.empty())
                 write_osd_placement(settings.c_str(), placement);
         });
-        osd_placement_changed(placement, osd.cheeky);  // at once; the ini on the worker
+        osd_placement_changed(placement);  // at once; the ini on the worker
     }
     osd.hotkeyHeld = held;
 }
@@ -636,23 +663,7 @@ OsdInput osd_input(int64_t now) {
             in.gaze = tracked * 10 >= queries * 9 ? OsdGaze::Tracking : tracked * 2 >= queries ? OsdGaze::Partial : OsdGaze::Lost;
         }
     }
-    // Frame generation: Cheeky's, when the layer runs it with [cheeky] fg on.
-    const CheekySettings& cheeky = osd.cheeky;
-    if (cheeky_running() && cheeky.processing && cheeky.fg) {
-        if (now >= osd.nextCheeky) {
-            osd.cheekySnapshot = cheeky_snapshot();
-            osd.nextCheeky = now + qpc_ms(kOsdCheekyMs);
-        }
-        const OsdCheeky c = osd_cheeky(osd.cheekySnapshot);
-        in.fg = c.active ? OsdFg::On : OsdFg::Starting;
-        in.fgMultiplier = cheeky.fgMultiplier;
-        in.fgOutputFps = c.outputFps;
-        in.fgMs = c.fgMs;
-        in.fgState = c.state;
-        in.gpuBusyPercent = c.gpuBusyPercent;
-        if (c.refreshHz > 0)
-            in.refreshMs = 1000.0 / c.refreshHz;  // the headset's own refresh (ACE's period may be multiplied)
-    } else {
+    {
         // Sim-QVFR's own frame generation (layer/framegen.h): the game at half the refresh on purpose, every slot between
         // filled. Judged against two refreshes, the frame rate as the real frames and all the frames shown (measured).
         double realFps = 0, totalFps = 0, slotGpuMs = -1, refreshMs = 0;
@@ -672,7 +683,7 @@ OsdInput osd_input(int64_t now) {
                 in.refreshMs = refreshMs;
         }
     }
-    // The whole GPU and ACE's threads, from the layer's own samplers (Cheeky's GPU share only without them),
+    // The whole GPU and ACE's threads, from the layer's own samplers,
     // averaged over the card's window (since its last draw).
     int samples = 0;
     if (const GpuLoad gpu = gpu_load_window(samples, 0); gpu.valid) {
@@ -721,12 +732,16 @@ OsdInput osd_input(int64_t now) {
         in.regulatorCutPeriphery = r.cutPeriphery;
         in.regulatorCutDensity = r.cutDensity;
     }
-    {  // DLSS: views evaluated since the card's last drawing
+    {  // DLSS: views evaluated since the card's last drawing (the game's upscaler: its adapter, or its mod)
         static unsigned long long seen = 0;
-        const unsigned long long total = dlss_evaluations_total();
+        const wchar_t* badge = nullptr;
+        unsigned long long total = 0;
+        if (!game->qvfr_upscaler(badge, total))
+            badge = nullptr, total = 0;
         in.dlss = total != seen;
         seen = total;
-        in.upscaler = dlss_upscaler_badge();  // DLSS, or AMD FSR's version where it runs instead
+        if (badge)
+            in.upscaler = badge;  // DLSS, or AMD FSR's version where it runs instead
     }
     return in;
 }

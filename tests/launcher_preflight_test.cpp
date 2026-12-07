@@ -1,4 +1,4 @@
-// Offline check of the launcher's launch checks (preflight.h): the game build, Steam and the game, Cheeky's loader,
+// Offline check of the launcher's launch checks (preflight.h): the game build, Steam and the game, Cheeky's loader left behind,
 // runtime and layer, OpenXR Toolkit's place and Turbo mode, eye tracking, and the files' hashes.
 #include "launcher_test_kit.h"
 
@@ -8,8 +8,8 @@ int SIM_QVFR_TEST_MAIN() {
     fs::remove_all(folder, ec);
     fs::create_directories(folder);
 
-    // Launch checks (preflight.h): the game build, Steam and ACE, Cheeky's loader, Cheeky's runtime and layer,
-    // OpenXR Toolkit's place and Turbo mode, eye tracking.
+    // Launch checks (preflight.h): the game build, Steam and ACE, Cheeky's loader left behind, Turbo modes,
+    // eye tracking.
     {
         const auto find = [](const std::vector<Check>& checks, const char* id) -> const Check* {
             for (const Check& c : checks)
@@ -22,8 +22,8 @@ int SIM_QVFR_TEST_MAIN() {
         in.build = BuildState::Supported;
         std::vector<Check> checks = preflight_checks(in);
         check(worst_tone(checks) == CheckTone::Ok && find(checks, "build") && find(checks, "steam") &&
-                  find(checks, "cheeky_loader") && !find(checks, "game_running") && !find(checks, "cheeky"),
-              "preflight: all clear: build, Steam and the game folder pass; nothing about Cheeky while it is off");
+                  find(checks, "cheeky_loader") && !find(checks, "game_running"),
+              "preflight: all clear: build, Steam and the game folder pass");
 
         // Administrator rights: the game would inherit them and its OpenXR loader ignore the layer folder.
         check(find(checks, "elevated") && find(checks, "elevated")->tone == CheckTone::Ok,
@@ -128,7 +128,7 @@ int SIM_QVFR_TEST_MAIN() {
                 !simqvfr::games::anticheat_running(ace::kGame, found) && found.empty();
             check(std::wstring(lmu::kGame.exeName) == L"Le Mans Ultimate.exe" && std::wstring(lmu::kGame.launchArgs) == L"+XR" &&
                       lmu::kGame.openComposite == nullptr && lmu::kGame.features.fovCrop && lmu::kGame.features.helmet &&
-                      lmu::kGame.features.liveResolution && !lmu::kGame.features.foveatedDlss &&
+                      lmu::kGame.features.liveResolution &&
                       simqvfr::games::game_for_exe(L"le mans ultimate.exe") == &lmu::kGame &&
                       simqvfr::games::supported_build(lmu::kGame, lmu::kBuilds[0]) && lmuAntiCheatListed,
                   "games: Le Mans Ultimate's identity (own OpenXR, +XR, FOV crop, helmet and live resolution, "
@@ -136,11 +136,10 @@ int SIM_QVFR_TEST_MAIN() {
         }
         check(acc::kGame.openComposite && !ace::kGame.openComposite && std::wstring(acc::kGame.exeFolder) ==
                   L"AC2\\Binaries\\Win64" && std::wstring(ace::kGame.exeFolder).empty() &&
-                  acc::kGame.features.foveatedDlss && acc::kGame.features.helmet &&
-                  acc::kGame.features.liveResolution && acc::kGame.features.fovCrop && !ace::kGame.features.foveatedDlss &&
+                  acc::kGame.features.helmet &&
+                  acc::kGame.features.liveResolution && acc::kGame.features.fovCrop &&
                   ace::kGame.features.helmet && ace::kGame.features.liveResolution && ace::kGame.features.fovCrop,
-              "games: ACC through OpenComposite, its exe in a subfolder, with every feature ACE has and Foveated DLSS "
-              "(not ACE's any more)");
+              "games: ACC through OpenComposite, its exe in a subfolder, with the helmet, live resolution and FOV crop as ACE");
         check(ats::kGame.features.layerMultiView && ets2::kGame.features.layerMultiView && !ats::kGame.features.multiView &&
                   !ets2::kGame.features.multiView && !lmu::kGame.features.layerMultiView &&
                   !acc::kGame.features.layerMultiView && !ace::kGame.features.layerMultiView,
@@ -159,8 +158,117 @@ int SIM_QVFR_TEST_MAIN() {
         check(find(checks, "opencomposite") && find(checks, "opencomposite")->tone == CheckTone::Ok &&
                   worst_tone(checks) == CheckTone::Ok,
               "preflight: ACC with OpenComposite: all clear");
-        simqvfr::games::set_launcher_game(ace::kGame);
         in.openComposite = OpenComposite::Unknown;
+        // A game a mod adds through OpenVR (mod.json "openvr"): OpenComposite the player puts in place (the guide:
+        // Sim-QVFR ships and copies none), or the mod's own file, which the Fix puts in place; someone else's file named,
+        // never replaced.
+        {
+            in.openvr.on = true;
+            in.openvr.path = L"K:\\Games\\AMS2\\x64\\openvr_api.dll";
+            in.openvr.found = OpenVrDll::Valve;
+            checks = preflight_checks(in);
+            const Check* vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Bad && vr->confirm && vr->fix == CheckFix::OpenGuide &&
+                      vr->fixTarget == kOpenCompositeGuideUrl && !find(checks, "opencomposite") &&
+                      vr->detail.find(in.openvr.path) != std::wstring::npos,
+                  "preflight: OpenComposite wanted, SteamVR's there: the guide (the player replaces it), the path named");
+            in.openvr.found = OpenVrDll::Other;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Bad && vr->fix == CheckFix::ShowFile && vr->fixTarget == in.openvr.path &&
+                      vr->detail.find(in.openvr.path) != std::wstring::npos,
+                  "preflight: someone else's openvr_api.dll is named and shown, never installed over");
+            in.openvr.found = OpenVrDll::OpenComposite;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Ok, "preflight: OpenComposite in place: all clear");
+            in.openvr.modProvides = true;
+            in.openvr.found = OpenVrDll::Valve;
+            in.openvr.source = L"K:\\Sim-QVFR\\mods\\ams2\\openvr_api.dll";
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Bad && vr->confirm && vr->fix == CheckFix::InstallOpenVr &&
+                      vr->fixTarget == in.openvr.path && vr->detail.find(L"openvr_api.dll.sim-qvfr-backup") != std::wstring::npos,
+                  "preflight: the mod ships its own, SteamVR's there: Use the mod's file, the backup named");
+            in.openvr.found = OpenVrDll::OpenComposite;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Warn && vr->fix == CheckFix::InstallOpenVr && !vr->confirm,
+                  "preflight: another OpenComposite build than the mod's own: a note, and Use the mod's file");
+            in.openvr.source.clear();
+            in.openvr.found = OpenVrDll::Valve;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Bad && vr->fix == CheckFix::None,
+                  "preflight: the mod's file missing from its folder: no Fix to offer");
+            in.openvr.found = OpenVrDll::Expected;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Ok, "preflight: the mod's own file in place: all clear");
+            in.openvr = {};
+        }
+        // openvr_dll.h on files: what is there, the Fix, and the mod's removal.
+        {
+            const fs::path vr = folder / "openvr-game";
+            fs::create_directories(vr / "x64");
+            const std::wstring dll = (vr / "x64" / "openvr_api.dll").wstring(), backup = dll + L".sim-qvfr-backup";
+            const std::string valve = "MZ...OpenVR loader...Valve";
+            std::string valveWide = "MZ...C\0o\0m\0p\0a\0n\0y\0N\0a\0m\0e\0...";
+            valveWide += std::string("V\0a\0l\0v\0e\0 \0C\0o\0r\0p\0", 20);
+            write_file((vr / "oc.dll").wstring(), std::string("MZ...OpenComposite...runtime"));
+            write_file((vr / "mods.dll").wstring(), std::string("MZ...OpenComposite...the mod's own build"));
+            write_file((vr / "proxy.dll").wstring(), std::string("MZ...someone else's proxy"));
+            write_file((vr / "wide.dll").wstring(), valveWide);
+            const std::wstring ocDll = (vr / "oc.dll").wstring(), mods = (vr / "mods.dll").wstring();
+            check(classify_openvr_dll(dll) == OpenVrDll::Missing && classify_openvr_dll(ocDll) == OpenVrDll::OpenComposite &&
+                      classify_openvr_dll((vr / "proxy.dll").wstring()) == OpenVrDll::Other &&
+                      classify_openvr_dll((vr / "wide.dll").wstring()) == OpenVrDll::Valve &&
+                      classify_openvr_dll(mods, mods) == OpenVrDll::Expected && classify_openvr_dll(ocDll, mods) == OpenVrDll::OpenComposite,
+                  "openvr_dll: missing, OpenComposite's, someone else's, SteamVR's (its version resource), the mod's own");
+            write_file(dll, valve);
+            check(!install_openvr_dll(dll, ocDll, {}).empty() && !install_openvr_dll(dll, ocDll, mods).empty() &&
+                      read_text(dll) == valve && !fs::exists(backup),
+                  "openvr_dll: nothing but the mod's own file is ever copied in (no OpenComposite of Sim-QVFR's)");
+            check(install_openvr_dll(dll, mods, mods).empty() && classify_openvr_dll(dll, mods) == OpenVrDll::Expected &&
+                      read_text(backup) == valve,
+                  "openvr_dll: the mod's own file in, SteamVR's kept beside it");
+            write_file(mods, "MZ...OpenComposite...the mod's next build");
+            check(install_openvr_dll(dll, mods, mods).empty() && classify_openvr_dll(dll, mods) == OpenVrDll::Expected &&
+                      read_text(backup) == valve,
+                  "openvr_dll: the mod's updated file over its older one, the original backup kept");
+            bool restored = false;
+            check(restore_openvr_dll(dll, mods, restored).empty() && restored && read_text(dll) == valve &&
+                      !fs::exists(backup),
+                  "openvr_dll: the mod removed: SteamVR's back");
+            check(restore_openvr_dll(dll, mods, restored).empty() && !restored, "openvr_dll: no backup, nothing to do");
+            write_file(dll, "MZ...someone else's proxy");
+            check(!install_openvr_dll(dll, mods, mods).empty() && read_text(dll) == "MZ...someone else's proxy" && !fs::exists(backup),
+                  "openvr_dll: someone else's file is never installed over");
+            write_file(backup, valve);
+            check(!restore_openvr_dll(dll, {}, restored).empty() && !restored && read_text(dll) == "MZ...someone else's proxy" &&
+                      fs::exists(backup),
+                  "openvr_dll: removal leaves someone else's file, and SteamVR's beside it");
+            std::error_code e;
+            fs::remove_all(vr, e);
+        }
+        // A game started through another program beside its exe (a mod's launchExe: AMS2.exe starts AMS2AVX.exe).
+        {
+            simqvfr::games::GameInfo stub = ace::kGame;
+            stub.launchExe = L"Starter.exe";
+            simqvfr::games::set_launcher_game(stub);
+            check(!find(preflight_checks(in), "launch_exe"), "preflight: the starting program beside the exe says nothing");
+            in.launchExeFound = false;
+            checks = preflight_checks(in);
+            const Check* le = find(checks, "launch_exe");
+            check(le && le->tone == CheckTone::Bad && le->fix == CheckFix::ChooseGameFolder &&
+                      le->title.find(L"Starter.exe") != std::wstring::npos &&
+                      le->detail.find(L"AssettoCorsaEVO.exe") != std::wstring::npos,
+                  "preflight: the starting program missing: both files named, Choose folder");
+            simqvfr::games::set_launcher_game(ace::kGame);
+            check(!find(preflight_checks(in), "launch_exe"), "preflight: a game with no launchExe never checks one");
+            in.launchExeFound = true;
+        }
+        simqvfr::games::set_launcher_game(ace::kGame);
         write_file((folder / "valve_openvr.dll").wstring(), std::string("MZ...OpenVR Loader DLL...Valve"));
         write_file((folder / "oc_openvr.dll").wstring(), std::string("MZ...OpenComposite...runtime"));
         check(open_composite((folder / "valve_openvr.dll").wstring()) == OpenComposite::Valve &&
@@ -168,30 +276,7 @@ int SIM_QVFR_TEST_MAIN() {
                   open_composite((folder / "missing_openvr.dll").wstring()) == OpenComposite::Missing,
               "open_composite: OpenComposite's names itself, Valve's doesn't, a missing one is missing");
 
-        // The game's DLSS with Foveated DLSS on: the 310 series or a warning that shows the file (ACC ships 2.2.15).
         {
-            PreflightInput d = in;
-            simqvfr::games::set_launcher_game(acc::kGame);
-            d.openComposite = OpenComposite::Installed;
-            d.cheekyLoad = d.cheekyRuntimeFound = true;
-            d.cheekyLayer = CheekyLayer::Enabled;
-            d.dlssPath = L"K:\\ACC\\nvngx_dlss.dll";
-            d.dlssVersion = L"2.2.15.0";
-            std::vector<Check> dc = preflight_checks(d);
-            const Check* old = find(dc, "dlss_version");
-            check(old && old->tone == CheckTone::Warn && !old->confirm && old->fix == CheckFix::ShowFile &&
-                      old->fixTarget == d.dlssPath && old->detail.find(L"2.2.15.0") != std::wstring::npos,
-                  "preflight: Foveated DLSS with ACC's own DLSS 2.2.15 warns, names it and shows the file");
-            d.dlssVersion = L"310.9.1.0";
-            dc = preflight_checks(d);
-            check(find(dc, "dlss_version") && find(dc, "dlss_version")->tone == CheckTone::Ok,
-                  "preflight: DLSS 310 is new enough");
-            d.dlssVersion.clear();
-            check(!find(preflight_checks(d), "dlss_version"), "preflight: an unknown DLSS version says nothing");
-            d.dlssVersion = L"2.2.15.0";
-            d.cheekyLoad = false;
-            check(!find(preflight_checks(d), "dlss_version"), "preflight: without Foveated DLSS the DLSS version doesn't matter");
-
             // Sim-QVFR's own DLSS (LMU): multi-view rendering, then its nvngx_dlss.dll (the included one or the player's)
             // and its version.
             simqvfr::games::set_launcher_game(lmu::kGame);
@@ -249,9 +334,6 @@ int SIM_QVFR_TEST_MAIN() {
             check(!file_version(L"C:\\Windows\\System32\\kernel32.dll").empty() &&
                       file_version((folder / "missing.dll").wstring()).empty(),
                   "file_version: a system DLL has one, a missing file none");
-            check(std::wstring(acc::kGame.dlssDll).find(L"nvngx_dlss.dll") != std::wstring::npos &&
-                      std::wstring(ace::kGame.dlssDll) == L"nvngx_dlss.dll",
-                  "games: each names its DLSS");
         }
 
         in.steamRunning = false;
@@ -297,37 +379,13 @@ int SIM_QVFR_TEST_MAIN() {
         check(cheeky_loaders((folder / "nowhere").wstring()).empty(), "preflight: no game folder files, no loaders");
         in.cheekyLoaders.clear();
 
-        // Cheeky on: its runtime and layer, then Toolkit's place against its layer and Turbo mode.
-        in.cheekyLoad = true;
-        checks = preflight_checks(in);
-        check(find(checks, "cheeky_runtime") && find(checks, "cheeky_layer") && !find(checks, "cheeky"),
-              "preflight: Cheeky on without its runtime or layer");
-        in.cheekyRuntimeFound = true;
-        in.cheekyLayer = CheekyLayer::Enabled;
         const auto moved = [](const char* name) {
             MovedLayer m;
             m.name = name;
             return m;
         };
-        in.layers.below = {moved(kCheekyLayer), moved(kToolkitLayer)};
-        checks = preflight_checks(in);
-        check(find(checks, "cheeky") && find(checks, "toolkit_order") && find(checks, "toolkit_order")->fix == CheckFix::OpenLayers,
-              "preflight: Toolkit below Cheeky's layer");
-        in.layers.below = {moved(kToolkitLayer), moved(kCheekyLayer)};
-        check(!find(preflight_checks(in), "toolkit_order"), "preflight: Toolkit above Cheeky's layer");
-        in.layers.below = {moved(kCheekyLayer)};
-        in.layers.above = {kToolkitLayer};
-        check(!find(preflight_checks(in), "toolkit_order"), "preflight: Toolkit above the Sim-QVFR layer is above Cheeky's");
-        in.layers.above.clear();
         in.toolkitTurbo = 1;
-        in.cheekyFg = true;
-        check(!find(preflight_checks(in), "toolkit_turbo"), "preflight: Turbo mode does not matter while Toolkit is not loaded");
         in.layers.below = {moved(kToolkitLayer), moved(kCheekyLayer)};
-        checks = preflight_checks(in);
-        const Check* turbo = find(checks, "toolkit_turbo");
-        check(turbo && turbo->tone == CheckTone::Bad && turbo->fix == CheckFix::TurboOff, "preflight: Turbo mode with Cheeky's frame generation");
-        in.cheekyFg = false;
-        check(!find(preflight_checks(in), "toolkit_turbo"), "preflight: Turbo mode without frame generation");
         // Sim-QVFR's own Turbo mode ([cpu] turbo): Toolkit's as well is two turbos stacked.
         check(!find(preflight_checks(in), "turbo_twice"), "preflight: Toolkit's Turbo alone is no stack");
         in.turbo = true;
@@ -340,17 +398,12 @@ int SIM_QVFR_TEST_MAIN() {
         in.toolkitTurbo = 1;
         in.layers.below = {moved(kCheekyLayer)};
         check(!find(preflight_checks(in), "turbo_twice"), "preflight: Toolkit not loaded: one turbo");
-        in.cheekyFg = true;
-        const Check* withFg = find(preflight_checks(in), "turbo_fg");
-        check(withFg && withFg->tone == CheckTone::Warn, "preflight: Sim-QVFR's Turbo with frame generation: it stays off");
-        in.cheekyFg = false;
         in.layers.below = {moved(kCheekyLayer), moved(kFrameGenerationLayer)};
         const Check* vxr = find(preflight_checks(in), "turbo_vectorxr");
         check(vxr && vxr->tone == CheckTone::Warn, "preflight: Sim-QVFR's Turbo with VectorXR: it stays off");
         in.turbo = false;
         check(!find(preflight_checks(in), "turbo_vectorxr"), "preflight: VectorXR without Turbo: no note");
         in.layers.below = {moved(kCheekyLayer)};
-        in.cheekyLoad = false;
 
         in.eyeTracker = EyeTracker::Missing;
         checks = preflight_checks(in);

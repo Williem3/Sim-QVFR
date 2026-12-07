@@ -54,4 +54,21 @@ std::string module_offset(const void* address);
 // failure it logs "<tag>: MH_Initialize failed<outcome>" (nothing when `tag` is null) and returns false.
 bool minhook_ready(const char* tag, const char* outcome = "");
 
+// A function hook, through the process's one MinHook (in a game mod's DLL: the core's, through its host table): `detour`
+// replaces `target`, `*original` gets the trampoline. Made and enabled in one step (also true when this target was
+// already hooked so). unhook_function turns it off again (the detour stays allocated: a thread may still be inside it).
+bool hook_function(void* target, void* detour, void** original);
+bool unhook_function(void* target);
+
+// The same MinHook in its own steps, for hooks made first and turned on together (hook_queue_enable, then
+// hook_apply_queued). Each answers MinHook's status (kHookOk when done); hook_status_name names one for the log.
+constexpr int kHookOk = 0;
+int hook_create(void* target, void* detour, void** original);
+int hook_enable(void* target);
+int hook_disable(void* target);
+int hook_remove(void* target);
+int hook_queue_enable(void* target);
+int hook_apply_queued();
+const char* hook_status_name(int status);
+
 }  // namespace simqvfr

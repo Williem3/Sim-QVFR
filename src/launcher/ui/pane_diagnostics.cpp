@@ -10,6 +10,7 @@
 #include "../settings.h"
 #include "../session_history.h"
 #include "../../games/game.h"
+#include "../../profile/profiles.h"
 #include "window_state.h"
 #include "card.h"
 #include "controls.h"
@@ -30,8 +31,6 @@ std::wstring thread_note(const std::wstring& name) {
     if (name.find(L"virtualdesktop-openxr") != std::wstring::npos)
         return tr(L"Virtual Desktop's frame pacing: it waits for each frame by spinning on the clock, so it always "
                   L"looks busy.");
-    if (name.find(L"Cheeky") != std::wstring::npos)
-        return tr(L"Cheeky Foveated DLSS's frame generation.");
     return L"";
 }
 
@@ -70,7 +69,11 @@ const LogsUse& logs_use_now() {
 
 }  // namespace
 
+// The shown game's logs, games\<id>\logs (profile/profiles.h game_logs_folder): its launches' session logs, run
+// folders, captures and dumps. Without an ini, the launcher's own logs folder.
 std::wstring logs_folder() {
+    if (!app.ini.empty())
+        return game_logs_folder(app.ini, games::wide_id(games::launcher_game()));
     const std::wstring runtime = runtime_info_path();  // the launcher's folder\runtime.ini
     const size_t slash = runtime.find_last_of(L"\\/");
     return (slash == std::wstring::npos ? std::wstring(L".") : runtime.substr(0, slash)) + L"\\logs";
@@ -184,8 +187,6 @@ Card diagnostics_card() {
             std::wstring head = s.time + L"  ·  " + s.mode;
             if (s.refreshHz > 0)
                 head += formatted(L"  ·  %.0f Hz", s.refreshHz);
-            head += L"  ·  ";
-            head += s.frameGeneration ? tr(L"frame generation on") : tr(L"frame generation off");
             b.note(head);
             const double budget = s.refreshHz > 0 ? 1000 / s.refreshHz : 0;
             b.row(tr(L"Frame rate"),

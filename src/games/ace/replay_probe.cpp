@@ -5,6 +5,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -28,9 +29,11 @@
 #include "../../probe/d3d11_capture.h"  // write_png_bgra
 #include "../../probe/focus_ngx.h"
 #include "../../quad/showcase.h"
+#include "../game_notice.h"
 #include "replay_internal.h"
 #include "replay_shaders.h"
 #include "fingerprint_gate.h"
+#include "replay_mirror.h"
 
 extern "C" size_t simqvfr_slot_SetPipelineState(void);
 extern "C" size_t simqvfr_slot_CreateConstantBufferView(void);
@@ -200,6 +203,7 @@ thread_local Current current;
 }  // namespace
 namespace replay_detail {  // declared in replay_internal.h
 thread_local bool inReplay = false;
+thread_local const char* replayStep = nullptr;
 }  // namespace replay_detail
 namespace {
 thread_local ComPtr<ID3D12CommandAllocator> replayAllocator;
@@ -214,9 +218,138 @@ thread_local uint64_t skyCheckTicks = 0;  // emit's sky checks on this thread (r
 thread_local uint64_t emitOps = 0;
 std::atomic<uint64_t> twinsMade{0}, twinsRemade{0};
 std::atomic<unsigned> liveDiag{0};
+std::atomic<unsigned> brightTest{0};
+std::atomic<bool> rightAtmo{true};
+std::atomic<bool> rightOwn{false};
+std::atomic<int> rightSkyFog{1};
 }  // namespace replay_detail
 namespace {
 uint64_t windowFrames = 0, window = 0;
+
+// The right-eye brightness diagnostic ([experiment] ace_brightness_steps=1): Ctrl+Alt+B goes to the next step, each
+// shown in the headset, logged, and measured by a sample 180 frames later ("brightness <target> (ours / the eye's)":
+// per eye, our focus image's luminance over ACE's at the same places). The first press is step 1 (as shipped).
+struct BrightStep {
+    unsigned bits;    // replay_detail::brightTest
+    bool ownInputs;   // focus_ngx right_own_inputs (replay_dlss_right_own_inputs)
+    bool flipY;       // the right eye's vertical jitter drawn with the left's sign (replay_dlss_right_jitter_y_flip)
+    const char* name;
+};
+constexpr BrightStep kBrightSteps[] = {
+    {0, true, true, "as shipped"},
+    {1, true, true, "fog: eye 0's grid through the right box"},
+    {2, true, true, "sky + haze: eye 0's maps for the right box"},
+    {3, true, true, "fog + sky + haze for the right box"},
+    {4, true, true, "our fog grid off (ACE's own)"},
+    {8, true, true, "our sky + haze maps off (ACE's own)"},
+    {0, false, true, "right DLSS from ACE's wide inputs"},
+    {0, true, false, "right jitter as ACE draws it"},
+};
+constexpr int kBrightStepCount = static_cast<int>(sizeof(kBrightSteps) / sizeof(kBrightSteps[0]));
+int brightStep = -1;
+bool brightKeyDown = false;
+
+// The bright6 sweep (ace_brightness_steps=4): Ctrl+Alt+B runs these one after another, kSweepFrames each, with a
+// sample (ACE's eyes left / right, ours / the eye's per eye, the sky map pictures) kSweepSample frames into each. Fix
+// A's match (replay_right_atmo) stays on throughout.
+struct SweepStep {
+    bool own;    // fix B (rightOwn)
+    int skyFog;  // fix D (rightSkyFog)
+    const char* name;
+};
+constexpr SweepStep kSweep[] = {
+    {true, 0, "fix B; sky fog off: the right focus sky reads the left box's fog grid (as bright4/5)"},
+    {true, 1, "fix B; sky fog MATCH: the right focus sky reads eye 0's grid through the right box (ACE's right eye as it is)"},
+    {true, 2, "fix B; sky fog OWN: ACE's right sky half and the right focus sky read voxelGrid1"},
+    {false, 1, "fix A only; sky fog MATCH"},
+};
+constexpr int kSweepCount = static_cast<int>(sizeof(kSweep) / sizeof(kSweep[0]));
+constexpr uint64_t kSweepFrames = 360, kSweepSample = 240;
+int sweepStep = -1;
+uint64_t sweepStart = 0;
+
+void sweep_apply(int k, uint64_t ended) {
+    using namespace replay_detail;
+    const SweepStep& st = kSweep[k];
+    rightOwn.store(st.own, std::memory_order_relaxed);
+    rightSkyFog.store(st.skyFog, std::memory_order_relaxed);
+    sweepStart = ended;
+    focus.sampleFrame = ended + kSweepSample;
+    logf("brightness sweep step %d/%d from frame %llu: %s; sample at frame %llu", k + 1, kSweepCount,
+         static_cast<unsigned long long>(ended), st.name, static_cast<unsigned long long>(ended + kSweepSample));
+    char title[64];
+    std::snprintf(title, sizeof(title), "Brightness sweep %d of %d", k + 1, kSweepCount);
+    simqvfr::games::game_notice(title, "Hold still, look at the sky", 3000);
+}
+
+void bright_step(uint64_t ended) {
+    using namespace replay_detail;
+    const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                      (GetAsyncKeyState('B') & 0x8000);
+    const bool pressed = down && !brightKeyDown;
+    brightKeyDown = down;
+    if (focus.settings.brightSteps == 4) {  // the bright6 sweep
+        if (sweepStep >= 0 && ended >= sweepStart + kSweepFrames) {
+            if (++sweepStep < kSweepCount) {
+                sweep_apply(sweepStep, ended);
+            } else {
+                sweepStep = -1;
+                rightOwn.store(focus.settings.rightOwn, std::memory_order_relaxed);
+                rightSkyFog.store(focus.settings.rightSkyFog, std::memory_order_relaxed);
+                logf("brightness sweep done at frame %llu: back to the settings (fix B %s, sky fog %d)",
+                     static_cast<unsigned long long>(ended), focus.settings.rightOwn ? "on" : "off",
+                     focus.settings.rightSkyFog);
+                simqvfr::games::game_notice("Brightness sweep done", "You can move again", 4000);
+            }
+        }
+        if (pressed && sweepStep < 0) {
+            sweepStep = 0;
+            sweep_apply(0, ended);
+        }
+        return;
+    }
+    if (!pressed)
+        return;
+    if (focus.settings.brightSteps == 3) {  // fix B's A/B: the right eye's own haze off (fix A's match), then on again
+        const bool on = !rightOwn.load(std::memory_order_relaxed);
+        rightOwn.store(on, std::memory_order_relaxed);
+        focus.sampleFrame = ended + 180;
+        logf("brightness A/B: the right eye's own haze %s from frame %llu (%s); sample at frame %llu", on ? "ON" : "OFF",
+             static_cast<unsigned long long>(ended), on ? "fix B" : "fix A: both eyes read eye 0's, as ACE draws it",
+             static_cast<unsigned long long>(ended + 180));
+        simqvfr::games::game_notice(on ? "Right eye's own haze ON" : "Right eye's own haze OFF",
+                                    "Close each eye: are both eyes equally bright?", 6000);
+        return;
+    }
+    if (focus.settings.brightSteps == 2) {  // the fix's A/B: the right-eye match off, then on again
+        const bool on = !rightAtmo.load(std::memory_order_relaxed);
+        rightAtmo.store(on, std::memory_order_relaxed);
+        focus.sampleFrame = ended + 180;
+        logf("brightness A/B: right-eye match %s from frame %llu; sample at frame %llu", on ? "ON" : "OFF",
+             static_cast<unsigned long long>(ended), static_cast<unsigned long long>(ended + 180));
+        simqvfr::games::game_notice(on ? "Right-eye match ON" : "Right-eye match OFF",
+                                    "Close each eye: does the focus box edge show on the sky?", 6000);
+        return;
+    }
+    brightStep = (brightStep + 1) % kBrightStepCount;
+    const BrightStep& st = kBrightSteps[brightStep];
+    brightTest.store(st.bits, std::memory_order_relaxed);
+    focus_ngx::set_right_own_inputs(st.ownInputs);
+    eyeLive.rightFlipY.store(st.flipY, std::memory_order_relaxed);
+    float centre[2][2] = {};
+    AcquireSRWLockExclusive(&focus.lock);
+    focus_centres(centre);
+    ReleaseSRWLockExclusive(&focus.lock);
+    focus.sampleFrame = ended + 180;  // the fog, sky and DLSS histories settled first
+    logf("brightness step %d/%d: %s (bits %u, right DLSS own inputs %d, right jitter flip %d); box centres (NDC) left "
+         "%.4f,%.4f right %.4f,%.4f; sample at frame %llu",
+         brightStep + 1, kBrightStepCount, st.name, st.bits, st.ownInputs ? 1 : 0, st.flipY ? 1 : 0, centre[0][0],
+         centre[0][1], centre[1][0], centre[1][1], static_cast<unsigned long long>(ended + 180));
+    char title[64];
+    std::snprintf(title, sizeof(title), "Brightness step %d of %d", brightStep + 1, kBrightStepCount);
+    simqvfr::games::game_notice(title, (std::string(st.name) + "\nClose each eye: which eye shows the edge?").c_str(),
+                                6000);
+}
 }  // namespace
 namespace replay_detail {  // declared in replay_internal.h
 int64_t now_ticks() {
@@ -274,6 +407,7 @@ void tyre_right_draw(List* l, std::vector<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, D
                      D3D12_GPU_VIRTUAL_ADDRESS constants, ID3D12PipelineState* pso, const D3D12_VIEWPORT* vp, UINT vpCount,
                      const D3D12_RECT* sc, UINT scCount, UINT indices, UINT start, INT base, UINT firstInstance);
 std::atomic<uint64_t> skyPatchCount{0};    // focus sky draws given our cbSky
+std::atomic<uint64_t> skyRightDraws{0};    // focus sky draws split per half (the right-eye match)
 }  // namespace
 namespace replay_detail {  // declared in replay_internal.h
 // Re-emits a stream into `l` (open). Returns the draws emitted, or -1 on a broken stream or a target without a twin.
@@ -286,7 +420,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
     };
     int64_t draws = 0;
     ID3D12PipelineState* curPso = nullptr;
-    UINT64 curTable4 = 0;
+    UINT64 curTable4 = 0, curTable4Set = 0;  // root 4 as ACE set it, and as our list set it
     // ACE's tyres (one instance, the left eye only): drawn again for the right focus view
     bool curTyre = false;
     D3D12_GPU_VIRTUAL_ADDRESS curCbv1 = 0;
@@ -300,9 +434,35 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
                 return to;
         return 0;
     };
+    // The right-eye match: the pass constants of the right half for a sky draw, or 0 (drawn once, as recorded).
+    const auto skyRightCbv = [&]() -> const SkySplit* {
+        if (!sub || !sub->skyRight || sub->count != 2 || !sub->scissors || !curCbv1)
+            return nullptr;
+        for (const SkySplit& k : *sub->skyRight)
+            if (k.mine == curCbv1)
+                return &k;
+        return nullptr;
+    };
+    // A sky draw per half: the left half with its constants (those bound, or `split->left`), the right half with
+    // `split->right`, then both back.
+    const auto skySplit = [&](const SkySplit* split, const auto& draw) {
+        const D3D12_RECT none{0, 0, 0, 0};
+        const D3D12_RECT left[2] = {sub->scissors[0], none}, rightOnly[2] = {none, sub->scissors[1]};
+        l->RSSetScissorRects(2, left);
+        if (split->left)
+            l->SetGraphicsRootConstantBufferView(kPassConstantsRoot, split->left);
+        draw();
+        l->SetGraphicsRootConstantBufferView(kPassConstantsRoot, split->right);
+        l->RSSetScissorRects(2, rightOnly);
+        draw();
+        l->SetGraphicsRootConstantBufferView(kPassConstantsRoot, curCbv1);
+        l->RSSetScissorRects(sub->count, sub->scissors);
+        skyRightDraws.fetch_add(1, std::memory_order_relaxed);
+    };
     while (p < end) {
         const Op op = static_cast<Op>(*p++);
         UINT64 skyMine = 0;
+        const SkySplit* skyRight = nullptr;
         if (op == kDraw || op == kDrawIndexed || op == kIndirect) {
             if (recordTiming.on) {
                 const int64_t t = now_ticks();
@@ -316,6 +476,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
         if (skyMine) {
             l->SetGraphicsRootDescriptorTable(4, D3D12_GPU_DESCRIPTOR_HANDLE{skyMine});
             skyPatchCount.fetch_add(1, std::memory_order_relaxed);
+            skyRight = skyRightCbv();
         }
         switch (op) {
         case kRootSig: { ID3D12RootSignature* r; get(r); l->SetGraphicsRootSignature(r); break; }
@@ -331,20 +492,32 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             UINT n; get(n);
             ID3D12DescriptorHeap* heaps[2] = {};
             for (UINT i = 0; i < n; ++i) get(heaps[i]);
+            // Our focus replays run on the mirror of ACE's heap (replay_mirror.h), when there is one.
+            ID3D12DescriptorHeap* const mirror = sub ? focus.mirrorHeap.load(std::memory_order_acquire) : nullptr;
+            for (UINT i = 0; i < n && i < 2; ++i)
+                if (mirror && heaps[i] == focus.mirrorAce.load(std::memory_order_relaxed))
+                    heaps[i] = mirror;
             l->SetDescriptorHeaps(n, heaps);
             break;
         }
         case kTable: {
             UINT i; D3D12_GPU_DESCRIPTOR_HANDLE h; get(i); get(h);
+            const UINT64 game = h.ptr;  // (the sky's table is known by ACE's)
+            bool ours = false;
             if (sub && sub->tables)
                 for (const auto& [from, to] : *sub->tables)
                     if (from == h.ptr) {
                         h.ptr = to;
+                        ours = true;
                         break;
                     }
+            if (sub && !ours)
+                h = listed(h);
             l->SetGraphicsRootDescriptorTable(i, h);
-            if (i == 4)
-                curTable4 = h.ptr;
+            if (i == 4) {
+                curTable4 = game;
+                curTable4Set = h.ptr;
+            }
             break;
         }
         case kConst1: { UINT i, v, o; get(i); get(v); get(o); l->SetGraphicsRoot32BitConstant(i, v, o); break; }
@@ -435,7 +608,10 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             UINT a, b, c, d; get(a); get(b); get(c); get(d);
             if (sub && sub->skip == 2)
                 break;
-            l->DrawInstanced(a, b, c, d);
+            if (skyRight)
+                skySplit(skyRight, [&] { l->DrawInstanced(a, b, c, d); });
+            else
+                l->DrawInstanced(a, b, c, d);
             ++draws;
             break;
         }
@@ -445,7 +621,10 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
                 break;
             if (sub && sub->targets)
                 probeDirect.fetch_add(1, std::memory_order_relaxed);
-            l->DrawIndexedInstanced(a, b, c, d, e);
+            if (skyRight)
+                skySplit(skyRight, [&] { l->DrawIndexedInstanced(a, b, c, d, e); });
+            else
+                l->DrawIndexedInstanced(a, b, c, d, e);
             ++draws;
             if (curTyre && b == 1 && curCbv1)
                 tyre_right_draw(l, tyreConstants, curCbv1, curPso, sub->viewports, 2, sub->scissors, 2, a, c, d, e);
@@ -461,7 +640,10 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
                 probeIndirect.fetch_add(1, std::memory_order_relaxed);
             if (sub && sub->argsFrom && args == sub->argsFrom)
                 args = sub->argsTo;  // focus culling: our draw arguments
-            l->ExecuteIndirect(sig, max, args, argsOffset, count, countOffset);
+            if (skyRight)
+                skySplit(skyRight, [&] { l->ExecuteIndirect(sig, max, args, argsOffset, count, countOffset); });
+            else
+                l->ExecuteIndirect(sig, max, args, argsOffset, count, countOffset);
             ++draws;
             break;
         }
@@ -469,7 +651,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             return -1;
         }
         if (skyMine)  // the game's table back for the draws after
-            l->SetGraphicsRootDescriptorTable(4, D3D12_GPU_DESCRIPTOR_HANDLE{curTable4});
+            l->SetGraphicsRootDescriptorTable(4, D3D12_GPU_DESCRIPTOR_HANDLE{curTable4Set});
     }
     return draws;
 }
@@ -670,7 +852,16 @@ thread_local uint8_t gpuBatchKind = kStepGame;  // what the batches this thread 
 }  // namespace
 namespace replay_detail {  // declared in replay_internal.h
 // In a list of ours being recorded: a timestamp where `kind` starts.
+const char* step_name(uint8_t kind) {
+    static const char* const names[kStepKinds] = {
+        "scene replay", "one-eye replay", "tiles", "fog", "shadow", "OIT composite", "atmosphere", "refraction (blur)",
+        "MSAA depth/velocity resolve", "post: bloom", "post: DLSS", "post: tonemap", "live periphery copies",
+        "focus culling", "game", "compositor", "gap"};
+    return kind < kStepKinds ? names[kind] : "?";
+}
+
 void gpu_stamp(List* l, uint8_t kind) {
+    replayStep = step_name(kind);
     if (gpuSteps.frame.load(std::memory_order_relaxed) != focus.frame.load(std::memory_order_relaxed))
         return;
     const uint32_t i = gpuSteps.next.fetch_add(1);
@@ -926,9 +1117,10 @@ void eye_apply(List* l, Stream* s) {
             scissorsOriginal(l, s->scN, s->scAll);
         s->eyeScaled = false;
     }
-    // The periphery texture bias without the live periphery: an eye scene draw at its own size reads our copy too.
+    // The periphery texture bias without the live periphery: an eye scene draw at its own size reads our copy too. So
+    // does a stereo one for the right eye's previous projection (eyeFix: DLSS on).
     bool biased = false;
-    if (!now.on && s->eyeBias != 0 && scene && s->vpN >= 1 && s->vpN <= 2) {
+    if (!now.on && (s->eyeBias != 0 || ((s->eyeFix || s->eyeOwn) && s->vpN == 2)) && scene && s->vpN >= 1 && s->vpN <= 2) {
         const float ew = focus.sceneEyeW.load(std::memory_order_relaxed), eh = focus.sceneEyeH.load(std::memory_order_relaxed);
         biased = ew >= 64;
         for (UINT i = 0; biased && i < s->vpN; ++i) {
@@ -937,10 +1129,16 @@ void eye_apply(List* l, Stream* s) {
                      (v.TopLeftX == 0 || std::fabs(v.TopLeftX - v.Width) <= 1);
         }
     }
+    if (biased && s->eyeBias == 0)
+        eyeLive.fixDraws.fetch_add(1, std::memory_order_relaxed);
+    if (s->eyeFix && !scene && !shadows && s->vpN == 2 && s->gfxCbvs[kPassConstantsRoot])
+        eyeLive.stereoOther.fetch_add(1, std::memory_order_relaxed);
     if ((want && scene) || biased) {
         const float fx = want ? now.fx : 1.0f, fy = want ? now.fy : 1.0f;
+        // (the sky's own copy without the own haze: its screen clouds take the screen uv when 84.z is the target's width)
         cbvOriginal(l, kPassConstantsRoot,
-                    eye_slot(s, s->gfxCbvs[kPassConstantsRoot], 0, s->vpAll[0].Width * fx, s->vpAll[0].Height * fy));
+                    eye_slot(s, s->gfxCbvs[kPassConstantsRoot], s->eyeOwn && s->skyBound ? 8 : 0, s->vpAll[0].Width * fx,
+                             s->vpAll[0].Height * fy));
         s->eyeCbv1 = true;
     } else if (s->eyeCbv1) {
         if (s->gfxRoot == s->cbv1Root)
@@ -1156,9 +1354,46 @@ bool is_back_buffer(ID3D12Resource* resource) {
     return resource && SUCCEEDED(resource->GetPrivateData(kBackBufferTag, &size, &tag));
 }
 
+// The game's target views of its OIT targets (oitAccumulation / oitReveal), for the "OIT target list" line: which of
+// its lists draw into them and which path each takes. settings4 run 2026-12-06 10:26: their twins were made once at
+// the start and never again after a live settings change (the msaa / velocity / flags twins were), so the OIT
+// composite stayed off. Lock-free: compared at every list's Close.
+std::array<std::atomic<SIZE_T>, 8> oitRtvs{};
+std::atomic<unsigned> oitRtvNext{0};
+bool binds_oit_target(const Stream& s) {
+    for (const SIZE_T h : s.targets)
+        for (const auto& o : oitRtvs)
+            if (h && o.load(std::memory_order_relaxed) == h)
+                return true;
+    return false;
+}
+
+// Under focus.lock: the target views of a resource the OIT composite reads but has no twin of are watched (its name
+// was not set yet when the game made them, so note_view can miss them).
+}  // namespace
+namespace replay_detail {  // declared in replay_internal.h
+void watch_oit_target(ID3D12Resource* r) {
+    for (const auto& [h, v] : focus.views) {
+        if (v.resource.Get() != r)
+            continue;
+        bool known = false;
+        for (const auto& o : oitRtvs)
+            known = known || o.load(std::memory_order_relaxed) == h;
+        if (!known)
+            oitRtvs[oitRtvNext.fetch_add(1) % oitRtvs.size()].store(h, std::memory_order_relaxed);
+    }
+}
+}  // namespace replay_detail
+namespace {
+
 void note_view(ID3D12Resource* resource, DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE handle, bool depth) {
     if (!resource || inReplay || is_back_buffer(resource))
         return;
+    if (!depth && debug_name(resource).rfind("oit", 0) == 0) {
+        oitRtvs[oitRtvNext.fetch_add(1) % oitRtvs.size()].store(handle.ptr, std::memory_order_relaxed);
+        logd("replay focus: the game made a target view of its %s (%llux%u)", debug_name(resource).c_str(),
+             static_cast<unsigned long long>(resource->GetDesc().Width), resource->GetDesc().Height);
+    }
     AcquireSRWLockExclusive(&focus.lock);
     ViewInfo& v = focus.views[handle.ptr];
     if (v.resource && v.resource.Get() != resource && focus.twins.count(v.resource.Get()))
@@ -1256,6 +1491,9 @@ HRESULT STDMETHODCALLTYPE resetHook(List* list, ID3D12CommandAllocator* allocato
         s->eyeState = eyeLive.state.load(std::memory_order_relaxed);
         s->eyeOut = eyeLive.out.load(std::memory_order_relaxed);
         s->eyeBias = eyeLive.biasNow.load(std::memory_order_relaxed);
+        s->eyeFix = eyeLive.fixNow.load(std::memory_order_relaxed);
+        s->eyeOwn = eyeLive.ownNow.load(std::memory_order_relaxed);
+        s->eyeSky = eyeLive.skyNow.load(std::memory_order_relaxed);
     }
     if (probeMode == 3 && !focusActive.load(std::memory_order_relaxed)) {
         s->active = false;  // cost A/B off: the hooks pass straight through (no recording)
@@ -1568,8 +1806,9 @@ void census_log(List* list, const Stream& s) {
 void note_failed_call(const char* call, List* list, HRESULT hr) {
     static std::atomic<int> said{0};
     if (said.fetch_add(1) < 12)
-        logf("replay probe: the game's %s on list %p failed: hr=0x%08lx (our own recording %d, renderdoc.dll %s)", call,
-             static_cast<void*>(list), static_cast<unsigned long>(hr), inReplay ? 1 : 0,
+        logf("replay probe: the game's %s on list %p failed: hr=0x%08lx (our own recording %d%s%s, renderdoc.dll %s)",
+             call, static_cast<void*>(list), static_cast<unsigned long>(hr), inReplay ? 1 : 0,
+             inReplay ? ": our step " : "", inReplay ? (replayStep ? replayStep : "unnamed") : "",
              GetModuleHandleW(L"renderdoc.dll") ? "loaded" : "not loaded");
 }
 
@@ -1627,6 +1866,21 @@ HRESULT STDMETHODCALLTYPE closeHook(List* list) {
             std::any_of(s->tileDispatches.begin(), s->tileDispatches.end(),
                         [](const Stream::TileDispatch& d) { return d.kind == 8; }))
             focus_atmo_record(list, *s);
+        if (SUCCEEDED(hr) && binds_oit_target(*s)) {  // a list drawing into the OIT targets: its path (6 a rebuild)
+            static int oitEpoch = 0, oitCount = 0;
+            AcquireSRWLockExclusive(&focus.lock);
+            const bool say = miss_allowed(oitEpoch, oitCount, 6);
+            ReleaseSRWLockExclusive(&focus.lock);
+            if (say)
+                logf("replay focus: OIT target list: stereo %d, draws %u, pass constants %zu, targets %zu, rtv %d dsv %d, "
+                     "oit composite %d, per-eye %d (viewport x %.0f %.0fx%.0f, scene eye %.0fx%.0f), mixed %d: %s",
+                     s->stereo ? 1 : 0, s->draws, s->passConstants.size(), s->targets.size(), s->sawRtv ? 1 : 0,
+                     s->sawDsv ? 1 : 0, s->oitDraw ? 1 : 0, s->monoSeen ? 1 : 0, s->monoX, s->monoW, s->monoH,
+                     focus.sceneEyeW.load(), focus.sceneEyeH.load(), s->monoMixed ? 1 : 0,
+                     s->replayable(focus.settings.allTargets) ? "replayed as a stereo list"
+                     : s->oitDraw                              ? "the composite path"
+                                                               : "not a stereo replay (per-eye path or skipped)");
+        }
         static std::atomic<int> monoLogged{0};
         static std::atomic<int> monoEpoch{0};
         if (const int e = remakeEpoch.load(); monoEpoch.exchange(e) != e)
@@ -2135,38 +2389,86 @@ int tile_view_kind(ID3D12Resource* r) {
     return -1;
 }
 void check_reserved(SIZE_T dest, UINT count) {  // under focus.lock
-    if (!focus.gameHeap || focus.collision)
+    if (!focus.gameHeap)  // (kept watching after a clash: the log shows how far the game goes into our slots)
         return;
     const SIZE_T start = focus.gameHeap->GetCPUDescriptorHandleForHeapStart().ptr;
     if (dest < start || dest >= start + SIZE_T{focus.heapSize} * focus.increment)
         return;
     const UINT first = static_cast<UINT>((dest - start) / focus.increment), last = first + count - 1;
+    if (last >= focus.baseIndex && first < focus.baseIndex + kBindlessRange) {
+        focus.winLo = std::min(focus.winLo, std::max(first, focus.baseIndex));
+        focus.winHi = std::max(focus.winHi, std::min(last, focus.baseIndex + kBindlessRange - 1));
+        ++focus.winWrites;
+    }
     if (last < focus.baseIndex + kBindlessRange)
         focus.maxWritten = std::max<SIZE_T>(focus.maxWritten, last);
     if (first < focus.baseIndex)
         focus.maxUavWritten = std::max<SIZE_T>(focus.maxUavWritten, std::min<UINT>(last, focus.baseIndex - 1));
+    // With the mirror (replay_mirror.h) ACE's writes into our blocks stay in its own heap: counted there, nothing off.
+    if (focus.mirror)
+        return;
     if (focus.fogUavFirst && !focus.fogBroken && first < focus.fogUavFirst + kFogUavSlots && last >= focus.fogUavFirst) {
         focus.fogBroken = true;
         logf("replay focus: fog: the game wrote descriptors %u..%u, inside our UAVs (%u..%u): focus fog off", first, last,
              focus.fogUavFirst, focus.fogUavFirst + kFogUavSlots - 1);
     }
-    if (first < focus.slotFirst + kTileSlots && last >= focus.slotFirst) {
-        focus.collision = true;
-        focus.tilesBroken = true;
-        logf("replay focus: tiles: the game wrote descriptors %u..%u, inside ours (%u..%u): focus tiles off", first, last,
-             focus.slotFirst, focus.slotFirst + kTileSlots - 1);
+    if (focus.slotFirst && first < focus.slotFirst + kTileSlots && last >= focus.slotFirst) {
+        ++focus.clashWrites;
+        focus.clashHi = std::max(focus.clashHi, std::min(last, focus.slotFirst + kTileSlots - 1));
+        if (!focus.collision) {
+            focus.collision = true;
+            focus.tilesBroken = true;
+            logf("replay focus: tiles: the game wrote descriptors %u..%u, inside ours (%u..%u): focus tiles off (bindless "
+                 "%u..%u; the game's highest write before it %u)",
+                 first, last, focus.slotFirst, focus.slotFirst + kTileSlots - 1, first - focus.baseIndex,
+                 last - focus.baseIndex, static_cast<UINT>(focus.maxWritten > focus.baseIndex ? focus.maxWritten - focus.baseIndex : 0));
+        }
     }
 }
 // The other ways the game writes descriptors (CBVs, UAVs, multi-range copies), against our slots: a range compare,
 // the lock only for a write into the game's shader-visible heap.
+// Under focus.lock: a refused record (our records full): counted, logged once a rebuild.
+void note_srv_refused() {
+    focus.srvRefused.fetch_add(1, std::memory_order_relaxed);
+    static int epoch = 0, count = 0;
+    if (miss_allowed(epoch, count, 1))
+        logf("replay focus: our records of the game's shader views are full (%zu): a view the game made is not recorded "
+             "(post, atmosphere, fog or OIT may not find theirs)",
+             focus.srvInfo.size());
+}
+// Under focus.lock: the game copied n descriptors from src to dest: our records follow (a source we have no record of
+// overwrote whatever record the destination had).
+void copy_view_records(SIZE_T dest, SIZE_T src, UINT n) {
+    const SIZE_T step = focus.srvIncrement;
+    if (!step)
+        return;
+    for (UINT i = 0; i < n; ++i) {
+        const SIZE_T to = dest + SIZE_T{i} * step;
+        const auto it = focus.srvInfo.find(src + SIZE_T{i} * step);
+        if (it == focus.srvInfo.end()) {
+            forget_view_records(to, 1);
+            continue;
+        }
+        const auto info = it->second;  // (a copy: put_view_record may evict the source)
+        if (put_view_record(to, info))
+            focus.srvCopied.fetch_add(1, std::memory_order_relaxed);
+        else
+            note_srv_refused();
+    }
+}
+// Our records of the game's shader views at those handles go too (the game wrote something else there).
 void note_game_write(SIZE_T dest, UINT count) {
     if (inReplay || !count)
         return;
     const SIZE_T lo = focus.heapCpuLo.load(std::memory_order_relaxed), hi = focus.heapCpuHi.load(std::memory_order_relaxed);
-    if (dest < lo || dest >= hi)
+    const bool inHeap = dest >= lo && dest < hi;
+    if (!inHeap && !focus.srvRecords.load(std::memory_order_relaxed))
         return;
     AcquireSRWLockExclusive(&focus.lock);
-    check_reserved(dest, count);
+    forget_view_records(dest, count);
+    if (inHeap)
+        check_reserved(dest, count);
+    focus.srvRecords.store(focus.srvInfo.size(), std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&focus.lock);
 }
 void STDMETHODCALLTYPE uavViewHook(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* counter,
@@ -2182,6 +2484,32 @@ void STDMETHODCALLTYPE copyRangesHook(ID3D12Device* d, UINT destRanges, const D3
         return;
     for (UINT i = 0; i < destRanges; ++i)  // (no sizes: one descriptor a range)
         note_game_write(dest[i].ptr, destSizes ? destSizes[i] : 1);
+    // Our records follow the copies (as with the simple copy): the views the game places in its shader-visible heap
+    // this way are the ones its tables name. Source and destination ranges walked side by side.
+    if (inReplay || !src || !focus.srvRecords.load(std::memory_order_relaxed) ||
+        !(focus.settings.transparents || focus.settings.atmosphere || focus.settings.post))
+        return;
+    const SIZE_T step = d->GetDescriptorHandleIncrementSize(type);
+    AcquireSRWLockExclusive(&focus.lock);
+    UINT di = 0, si = 0, dOff = 0, sOff = 0;
+    while (di < destRanges && si < srcRanges) {
+        const UINT dLeft = (destSizes ? destSizes[di] : 1) - dOff, sLeft = (srcSizes ? srcSizes[si] : 1) - sOff;
+        const UINT k = std::min(dLeft, sLeft);
+        if (k)
+            copy_view_records(dest[di].ptr + SIZE_T{dOff} * step, src[si].ptr + SIZE_T{sOff} * step, k);
+        dOff += k;
+        sOff += k;
+        if (dOff >= (destSizes ? destSizes[di] : 1)) {
+            ++di;
+            dOff = 0;
+        }
+        if (sOff >= (srcSizes ? srcSizes[si] : 1)) {
+            ++si;
+            sOff = 0;
+        }
+    }
+    focus.srvRecords.store(focus.srvInfo.size(), std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&focus.lock);
 }
 void STDMETHODCALLTYPE srvViewHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                    D3D12_CPU_DESCRIPTOR_HANDLE dest) {
@@ -2197,16 +2525,57 @@ void STDMETHODCALLTYPE srvViewHook(ID3D12Device* d, ID3D12Resource* r, const D3D
                       ? tile_view_kind(r)
                       : -1;
     AcquireSRWLockExclusive(&focus.lock);
+    if (!focus.srvIncrement)
+        focus.srvIncrement = d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     if (r && desc && (focus.settings.transparents || focus.settings.atmosphere || focus.settings.post) &&
         (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D || desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
          desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D) &&
-        (r->GetDesc().Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
-        focus.srvInfo.size() < 4096)
-        focus.srvInfo[dest.ptr] = {r, *desc};
+        (r->GetDesc().Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
+        if (put_view_record(dest.ptr, {r, *desc})) {
+            focus.srvMade.fetch_add(1, std::memory_order_relaxed);
+            const SIZE_T lo = focus.heapCpuLo.load(std::memory_order_relaxed);
+            if (lo && dest.ptr >= lo && dest.ptr < focus.heapCpuHi.load(std::memory_order_relaxed))
+                focus.srvMadeInHeap.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            note_srv_refused();
+        }
+    } else {
+        forget_view_records(dest.ptr, 1);  // another kind of view now: the record of the old one goes
+    }
+    focus.srvRecords.store(focus.srvInfo.size(), std::memory_order_relaxed);
     if (r && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D && focus.settings.fog &&
-        focus.views3d.size() < 256 &&
-        std::none_of(focus.views3d.begin(), focus.views3d.end(), [&](const ComPtr<ID3D12Resource>& v) { return v.Get() == r; }))
-        focus.views3d.emplace_back(r);
+        std::none_of(focus.views3d.begin(), focus.views3d.end(), [&](const ComPtr<ID3D12Resource>& v) { return v.Get() == r; })) {
+        if (focus.views3d.size() >= 256)  // full: 3D textures only we still hold go first (they wait, as in the sweep)
+            std::erase_if(focus.views3d, [](const ComPtr<ID3D12Resource>& v) {
+                v->AddRef();
+                if (v->Release() > 1)  // (the count before our AddRef: more than ours)
+                    return false;
+                retire(v.Get());
+                return true;
+            });
+        // Full: the oldest 3D texture that isn't one of ACE's fog grids makes room, so the newest are always recorded.
+        // Names are read here, not of the new one: ACE names a texture after making its views (settings5 run
+        // 2026-12-06 10:40: the grids ACE made again at every second live settings change were refused, the track's
+        // ~240 irradiance volumes filling the list; a check of the new texture's name never matched).
+        if (focus.views3d.size() >= 256) {
+            const auto other = std::find_if(focus.views3d.begin(), focus.views3d.end(), [](const ComPtr<ID3D12Resource>& v) {
+                return debug_name(v.Get()).rfind("voxelGrid", 0) != 0;
+            });
+            if (other != focus.views3d.end()) {
+                retire(other->Get());
+                focus.views3d.erase(other);
+                focus.views3dEvicted.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (focus.views3d.size() < 256) {
+            focus.views3d.emplace_back(r);
+        } else {
+            static int epoch = 0, count = 0;
+            if (miss_allowed(epoch, count, 1))
+                logf("replay focus: fog: our records of ACE's 3D textures are full (%zu): a new one is not recorded",
+                     focus.views3d.size());
+        }
+    }
     if (k >= 0 && k < 5)
         focus.tileViews.emplace_back(dest.ptr, k);
     check_reserved(dest.ptr, 1);
@@ -2215,6 +2584,29 @@ void STDMETHODCALLTYPE srvViewHook(ID3D12Device* d, ID3D12Resource* r, const D3D
 void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE src,
                                       D3D12_DESCRIPTOR_HEAP_TYPE type) {
     copySimpleOriginal(d, n, dest, src, type);
+    if (!inReplay && n && n <= 64 && (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)) {
+        // Target views copied (not made at the handle a list binds): our record follows, and the copy is counted, so a
+        // list binding it is not refused for want of a record. Only logged (the OIT targets' twins came back late or
+        // never after a live settings change; whether ACE binds copied target views is what this tells).
+        const SIZE_T step = d->GetDescriptorHandleIncrementSize(type);
+        AcquireSRWLockExclusive(&focus.lock);
+        for (UINT i = 0; i < n; ++i) {
+            const auto it = focus.views.find(src.ptr + SIZE_T{i} * step);
+            if (it == focus.views.end())
+                continue;
+            const ViewInfo v = it->second;
+            ViewInfo& to = focus.views[dest.ptr + SIZE_T{i} * step];
+            if (to.resource && to.resource.Get() != v.resource.Get() && focus.twins.count(to.resource.Get()))
+                focus.viewsMoved = true;
+            to = v;
+            static int epoch = 0, count = 0;
+            if (miss_allowed(epoch, count, 8))
+                logf("replay focus: the game copied a target view of its %s (%s)", debug_name(v.resource.Get()).c_str(),
+                     type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV ? "RTV" : "DSV");
+        }
+        ReleaseSRWLockExclusive(&focus.lock);
+        return;
+    }
     if (inReplay || type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !n)
         return;
     const SIZE_T step = d->GetDescriptorHandleIncrementSize(type);
@@ -2236,15 +2628,11 @@ void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIP
         }
         ReleaseSRWLockExclusive(&focus.cbvLock);
     }
-    if ((focus.settings.transparents || focus.settings.atmosphere || focus.settings.post) && !focus.srvInfo.empty() &&
-        n <= 4096)
-        for (UINT i = 0; i < n; ++i) {
-            const auto it = focus.srvInfo.find(src.ptr + SIZE_T{i} * step);
-            if (it != focus.srvInfo.end() && focus.srvInfo.size() < 8192) {
-                const auto info = it->second;
-                focus.srvInfo[dest.ptr + SIZE_T{i} * step] = info;
-            }
-        }
+    if (!focus.srvIncrement)
+        focus.srvIncrement = step;
+    if ((focus.settings.transparents || focus.settings.atmosphere || focus.settings.post) && !focus.srvInfo.empty())
+        copy_view_records(dest.ptr, src.ptr, n);
+    focus.srvRecords.store(focus.srvInfo.size(), std::memory_order_relaxed);
     check_reserved(dest.ptr, n);
     ReleaseSRWLockExclusive(&focus.lock);
 }
@@ -2255,6 +2643,64 @@ void note_sky_draw(Stream* s) {
         std::find(s->skyTables.begin(), s->skyTables.end(), s->gfxTables[4].ptr) == s->skyTables.end())
         s->skyTables.push_back(s->gfxTables[4].ptr);
 }
+// Fix D own: ACE's stereo sky draw (reading our constants copy, mode 8) drawn per half in its own list: the left eye's
+// half as it is, the right eye's half again with the copy naming voxelGrid1 as its fog grid (mode 9). ACE's sky shader
+// reads the fog grid (76.w) at each eye's own screen uv, and its stereo draw names eye 0's grid for both eyes. (Its
+// eye-1 sky maps are a copy of eye 0's, bright5 run: those stay.) True when it drew.
+template <class Draw> bool ace_sky_split(List* l, Stream* s, Draw draw) {
+    if (!s->eyeSky || !s->skyBound || !s->eyeCbv1 || s->vpN != 2 || !s->gfxCbvs[kPassConstantsRoot] ||
+        s->gfxRoot != s->cbv1Root)
+        return false;
+    const EyeNow now = eye_now(s->eyeState);
+    const float fx = s->eyeScaled ? now.fx : 1.0f, fy = s->eyeScaled ? now.fy : 1.0f;
+    D3D12_RECT half[2];
+    for (int k = 0; k < 2; ++k) {
+        const D3D12_VIEWPORT& v = s->vpAll[k];
+        half[k] = {static_cast<LONG>(std::floor(v.TopLeftX * fx)), static_cast<LONG>(std::floor(v.TopLeftY * fy)),
+                   static_cast<LONG>(std::ceil((v.TopLeftX + v.Width) * fx)),
+                   static_cast<LONG>(std::ceil((v.TopLeftY + v.Height) * fy))};
+        if (k < static_cast<int>(s->scN)) {  // within ACE's own (scaled as eye_apply scales it)
+            const D3D12_RECT& g = s->scAll[k];
+            half[k].left = std::max(half[k].left, static_cast<LONG>(std::floor(g.left * fx)));
+            half[k].top = std::max(half[k].top, static_cast<LONG>(std::floor(g.top * fy)));
+            half[k].right = std::min(half[k].right, static_cast<LONG>(std::ceil(g.right * fx)));
+            half[k].bottom = std::min(half[k].bottom, static_cast<LONG>(std::ceil(g.bottom * fy)));
+        }
+    }
+    const D3D12_RECT none{0, 0, 0, 0};
+    const D3D12_RECT left[2] = {half[0], none}, right[2] = {none, half[1]};
+    const float w = s->vpAll[0].Width * fx, h = s->vpAll[0].Height * fy;
+    const bool was = inReplay;
+    inReplay = true;
+    scissorsOriginal(l, 2, left);
+    draw();
+    cbvOriginal(l, kPassConstantsRoot, eye_slot(s, s->gfxCbvs[kPassConstantsRoot], 9, w, h));
+    scissorsOriginal(l, 2, right);
+    draw();
+    cbvOriginal(l, kPassConstantsRoot, eye_slot(s, s->gfxCbvs[kPassConstantsRoot], 8, w, h));
+    // the scissors back: ACE's, or ours as eye_apply scaled them
+    if (s->eyeScaled && s->scN) {
+        D3D12_RECT sc[4];
+        for (UINT i = 0; i < s->scN; ++i)
+            sc[i] = {static_cast<LONG>(std::floor(s->scAll[i].left * now.fx)), static_cast<LONG>(std::floor(s->scAll[i].top * now.fy)),
+                     static_cast<LONG>(std::ceil(s->scAll[i].right * now.fx)),
+                     static_cast<LONG>(std::ceil(s->scAll[i].bottom * now.fy))};
+        scissorsOriginal(l, s->scN, sc);
+    } else if (s->scN) {
+        scissorsOriginal(l, s->scN, s->scAll);
+    } else {
+        s->eyeDirty = true;
+    }
+    inReplay = was;
+    eyeLive.skySplits.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        logf("replay eye: right-eye sky fog own: ACE's stereo sky draw drawn per half (left %ld..%ld, right %ld..%ld), the "
+             "right half's fog voxelGrid1",
+             half[0].left, half[0].right, half[1].left, half[1].right);
+    return true;
+}
+
 void STDMETHODCALLTYPE drawHook(List* l, UINT a, UINT b, UINT c, UINT d) {
     if (Stream* s = stream_of(l)) {
         HookTimer t(s);
@@ -2281,6 +2727,8 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT a, UINT b, UINT c, UINT d) {
             s->shadowDraws.push_back(sd);
         }
         eye_apply(l, s);
+        if (ace_sky_split(l, s, [&] { drawOriginal(l, a, b, c, d); }))
+            return;
     }
     drawOriginal(l, a, b, c, d);
 }
@@ -2294,6 +2742,8 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT a, UINT b, UINT c, INT d, U
                         focus.tyrePso && !s->computeRoot);
         note_sky_draw(s);
         eye_apply(l, s);
+        if (ace_sky_split(l, s, [&] { drawIndexedOriginal(l, a, b, c, d, e); }))
+            return;
         // ACE's tyres in a stereo list (one instance: the left eye only): again for the right eye, in ACE's own list.
         if (b == 1 && s->vpCount == 2 && focus.settings.tyres) {  // diagnostics: what a one-instance stereo-list draw met
             static std::atomic<int> logged{0};
@@ -2364,6 +2814,8 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
         census_draw(s, 2, max, 0, false);
         note_sky_draw(s);
         eye_apply(l, s);
+        if (ace_sky_split(l, s, [&] { indirectOriginal(l, sig, max, args, argsOffset, count, countOffset); }))
+            return;
     }
     indirectOriginal(l, sig, max, args, argsOffset, count, countOffset);
 }
@@ -2558,6 +3010,9 @@ bool replay_probe_start(ID3D12Device* d, int mode, ID3D12CommandQueue* queue, co
     calibrate();
     if (mode == 3)
         focus.settings = settings;  // before any hook reads it
+        replay_detail::rightAtmo.store(settings.rightAtmo, std::memory_order_relaxed);
+        replay_detail::rightOwn.store(settings.rightOwn, std::memory_order_relaxed);
+        replay_detail::rightSkyFog.store(settings.rightSkyFog, std::memory_order_relaxed);
     focus.renderScale = settings.dlss ? std::clamp(settings.dlssScale, 0.4, 1.0) : 1.0;
     focus.outK = settings.boxFraction * settings.pixelScale;
     focus.outKy = (settings.boxFractionY > 0 ? settings.boxFractionY : settings.boxFraction) *
@@ -2716,6 +3171,7 @@ void replay_probe_set_size(double k, double kY, double renderScale) {
 }
 
 void replay_probe_set_stock(bool on) { stockWanted.store(on, std::memory_order_relaxed); }
+void replay_probe_set_right_jitter_flip(bool on) { eyeLive.rightFlipY.store(on, std::memory_order_relaxed); }
 
 void replay_probe_set_eye_scale(double scale) {
     eyeLive.wanted.store(static_cast<float>(std::clamp(scale, 0.25, 1.0)), std::memory_order_relaxed);
@@ -2829,6 +3285,12 @@ void replay_probe_frame_end() {
             simqvfr::note_scene_frame();
         const uint64_t ended = focus.frame.fetch_add(1);  // the frame that just ended
         focus_fixation_frame_end(ended);
+        if (focus.settings.brightSteps)
+            bright_step(ended);
+        if (focus.settings.brightSteps && ended % 900 == 0)  // the right-eye match at work (0: the sky not split)
+            logf("replay focus: right-eye match: %.2f sky draws a frame split per half (the right half with eye 0's sky "
+                 "maps for the right box), match %s",
+                 skyRightDraws.exchange(0) / 900.0, replay_detail::focus_right_atmo_on() ? "on" : "off");
         if (focus.settings.cullProbe && ended % 900 == 0) {  // the window that just ended, then the next one's phase
             static const char* const kPhase[] = {"everything drawn", "the indirect draws left out", "the direct draws left out"};
             const int was = cullProbePhase.load();
@@ -2993,6 +3455,78 @@ void replay_probe_frame_end() {
                 logf("replay eye: periphery texture match: %.2f mip levels on ACE's own eye passes (%.0f%% of the %.2f "
                      "levels the focus views are sharper by%s)",
                      biasNext, share * 100, gap, fixed != 0 ? "; replay_periphery_mip_bias set" : "");
+            const bool fixNext = eyeLive.rightFlipY.load(std::memory_order_relaxed) &&
+                                 focus.settings.dlss && ew >= 256 && eh >= 256 && eye_ready();
+            if (!next && (fixNext || biasNext != 0) && ended % 900 == 0)
+                logd("replay eye: over 900 frames (launch size): %.2f of ACE's lists a frame read our constants (%.2f copies "
+                     "a frame), %.2f copy lists run a frame; stereo scene draws read our copy for the right eye's vertical "
+                     "jitter alone %.2f a frame; stereo draws with root 1 bound under another root "
+                     "signature (left as ACE's) %.2f a frame",
+                     eyeLive.lists.exchange(0) / 900.0, eyeLive.patches.exchange(0) / 900.0,
+                     eyeLive.executed.exchange(0) / 900.0, eyeLive.fixDraws.exchange(0) / 900.0,
+                     eyeLive.stereoOther.exchange(0) / 900.0);
+            if ((fixNext || biasNext != 0) && log_debug() && eyeLive.dumpRead && ended % 1800 == 600 &&
+                eyeLive.dumpBursts.fetch_add(1) < 3) {
+                eyeLive.dumpFrame.store(UINT64_MAX);
+                eyeLive.dumpLeft.store(EyeLive::kDumps);
+            }
+            for (int k = 0; k < EyeLive::kDumps && eyeLive.dumpMapped; ++k)
+                if (const uint64_t at = eyeLive.dumpAt[k].load(); at && ended >= at + EyeLive::kDumpAge) {
+                    eyeLive.dumpAt[k].store(0);
+                    eye_dump_log(k, at - 1);
+                }
+            if (fixNext != eyeLive.fixNow.exchange(fixNext, std::memory_order_relaxed))
+                logf("replay eye: ACE's stereo draws read our pass constants for the right eye's vertical jitter: %s",
+                     fixNext ? "on" : "off");
+            {  // The right eye's own haze (fix B): asked, its copies made last frame or this one, ACE's slots still ours.
+                const auto recent = [ended](uint64_t f) { return f != UINT64_MAX && f + 2 >= ended; };
+                const uint64_t watched = replay_mirror_watch_hits();
+                const uint64_t hits = (watched >> (kOwnAceSrv - kOwnWatch)) & 7;
+                static bool hitSaid = false;
+                if (hits && focus.ownMade && !hitSaid) {
+                    hitSaid = true;
+                    logf("replay eye: right eye's own haze: ACE wrote its own descriptors over ours in its heap (bits %llu of "
+                         "slots %u..%u, its bindless range full after several loads): off for the rest of the session, the "
+                         "focus views match ACE's eye-0 edge again (fix A)",
+                         static_cast<unsigned long long>(hits), focus.slotFirst + kOwnAceSrv, focus.slotFirst + kOwnAceSrv + 2);
+                }
+                int whyOwn = 0;
+                if (!focus_right_own_on())
+                    whyOwn = 1;
+                else if (!focus.mirror || !eye_ready() || !focus.settings.sky || stockOn.load(std::memory_order_relaxed) ||
+                         !ace_fingerprints_open())
+                    whyOwn = 2;
+                else if (hits || focus.ownBroken)
+                    whyOwn = 3;
+                else if (!focus.ownMade || !recent(focus.ownAtmoFrame.load()) || !recent(focus.ownFogFrame.load()))
+                    whyOwn = 4;
+                const bool ownNext = whyOwn == 0;
+                static int whyOwnSaid = -1;
+                eyeLive.ownNow.store(ownNext, std::memory_order_relaxed);
+                // Fix D own: with the own haze, ACE's voxelGrid1 view in its heap still ours.
+                const bool skyNext = ownNext && focus.ownSkyMade && !(watched & 1) &&
+                                     rightSkyFog.load(std::memory_order_relaxed) == 2;
+                if (skyNext != eyeLive.skyNow.exchange(skyNext, std::memory_order_relaxed))
+                    logf("replay eye: right-eye sky fog own %s (frame %llu)",
+                         skyNext ? "ON: ACE's stereo sky draw drawn per half, the right half's fog voxelGrid1"
+                         : (watched & 1) ? "off: ACE wrote its own descriptor over our voxelGrid1 view"
+                                         : "off",
+                         static_cast<unsigned long long>(ended));
+                if (ended % 900 == 0 && skyNext)
+                    logd("replay eye: right-eye sky fog own: %.2f of ACE's sky draws a frame drawn per half",
+                         eyeLive.skySplits.exchange(0) / 900.0);
+                if (whyOwn != whyOwnSaid) {
+                    whyOwnSaid = whyOwn;
+                    static const char* const kWhyOwn[] = {
+                        "ON: ACE's stereo draws and the focus views read side-by-side [eye 0 | eye 1] haze and fog",
+                        "off (replay_right_eye_own 0, or the A/B's OFF)",
+                        "off (no mirror heap, no constants pipeline, replay_sky 0, Stock, or a fingerprint gate shut)",
+                        "off (ACE's descriptors took our slots in its heap)",
+                        "waiting for its side-by-side copies (made with the atmosphere and fog passes)"};
+                    logf("replay eye: right eye's own haze %s (frame %llu)", kWhyOwn[whyOwn],
+                         static_cast<unsigned long long>(ended));
+                }
+            }
             if (next != reported || why != eyeLive.whyNot) {
                 reported = next;
                 eyeLive.whyNot = why;
@@ -3152,6 +3686,23 @@ void replay_probe_frame_end() {
              s.atmoReplays / n, s.postReplays / n, s.blurReplays / n, s.skyPatches / n, s.dlssEvaluations / n,
              gameDlss / n, static_cast<double>(focus.aaReplays.exchange(0)) / n, s.replayMs / n,
              s.hookMs / n, s.gameMs / n);
+        {  // our records of the game's shader views (post, atmosphere, fog and OIT find the game's by them)
+            AcquireSRWLockShared(&focus.lock);
+            const size_t known = focus.srvInfo.size(), offHeap = view_records_off_heap(), known3d = focus.views3d.size();
+            ReleaseSRWLockShared(&focus.lock);
+            logf("replay focus: view records: %zu of the game's shader views known (cap %zu; %zu in its shader-visible "
+                 "heap, %zu outside, cap %zu); this window made %llu (%llu in the heap), copied %llu, forgotten "
+                 "(overwritten) %llu, evicted (oldest outside) %llu, refused (full) %llu; ACE's 3D textures %zu of 256 "
+                 "(%llu let go of for room this window)",
+                 known, kSrvRecordCap, known >= offHeap ? known - offHeap : 0, offHeap, kSrvOffHeapCap,
+                 static_cast<unsigned long long>(focus.srvMade.exchange(0)),
+                 static_cast<unsigned long long>(focus.srvMadeInHeap.exchange(0)),
+                 static_cast<unsigned long long>(focus.srvCopied.exchange(0)),
+                 static_cast<unsigned long long>(focus.srvForgotten.exchange(0)),
+                 static_cast<unsigned long long>(focus.srvEvicted.exchange(0)),
+                 static_cast<unsigned long long>(focus.srvRefused.exchange(0)), known3d,
+                 static_cast<unsigned long long>(focus.views3dEvicted.exchange(0)));
+        }
         if (recordTiming.on) {
             RecordTiming& t = recordTiming;
             const double lists = static_cast<double>(std::max<uint64_t>(1, t.lists.load()));
@@ -3165,6 +3716,34 @@ void replay_probe_frame_end() {
                  "lock again after %.3f; per replay %.0f ops, %.0f draws; the slowest replay %.3f ms",
                  listsN, lockWait, underLock, setup, emit, sky, close, after, ops, draws,
                  static_cast<double>(t.maxList.exchange(0)) * msPerTick);
+        }
+        {  // How the game fills its bindless range: its writes this window, its highest ever, and any into our slots
+            AcquireSRWLockExclusive(&focus.lock);
+            const UINT base = focus.baseIndex, lo = focus.winLo, hi = focus.winHi, ours = focus.slotFirst;
+            const uint64_t writes = focus.winWrites, clash = focus.clashWrites;
+            const SIZE_T top = focus.maxWritten;
+            const UINT clashHi = focus.clashHi;
+            focus.winLo = 0xFFFFFFFFu;
+            focus.winHi = 0;
+            focus.winWrites = 0;
+            ReleaseSRWLockExclusive(&focus.lock);
+            if (ours && (writes || clash))
+                logf("replay heap: the game's writes into its bindless range over the last 900 frames: %llu (bindless "
+                     "%u..%u); its highest ever %u of %u (ours from %u); its writes into ours %llu (up to %u)",
+                     static_cast<unsigned long long>(writes), writes ? lo - base : 0, writes ? hi - base : 0,
+                     static_cast<UINT>(top > base ? top - base : 0), kBindlessRange, ours - base,
+                     static_cast<unsigned long long>(clash), clash ? clashHi - base : 0);
+            // The mirror (replay_mirror.h): what it took over the window. ACE's writes into our reserved blocks stayed
+            // in its own heap: a descriptor of ACE's at one of those indices reads ours in the focus views only.
+            const MirrorWindow mw = replay_mirror_window();
+            AcquireSRWLockShared(&focus.lock);
+            const bool mirrored = focus.mirror != nullptr;
+            ReleaseSRWLockShared(&focus.lock);
+            if (mirrored)
+                logf("replay mirror: ACE wrote %llu descriptors (mirrored) over the last 900 frames, %llu of its descriptors "
+                     "into our reserved block (focus views only); mirroring cost %.4f ms a frame",
+                     static_cast<unsigned long long>(mw.mirrored), static_cast<unsigned long long>(mw.reservedHits),
+                     mw.ms / 900.0);
         }
         ++window;
         if (focus.settings.costAb) {  // 2 windows on, 2 off: the first window after each switch settles

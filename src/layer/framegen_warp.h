@@ -19,8 +19,16 @@
 //   the unwarped pixel (frame N at q) instead. Stronger suppression, tighter thresholds.
 #pragma once
 
+#include <dxgiformat.h>
+
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <cwchar>
+#include <string>
+#include <vector>
 
 #include "xr.h"
 
@@ -64,7 +72,524 @@ struct FramegenWarpSettings {
     int autoBelowPercent = 95;    // 2x below this share of the refresh (framegen_auto_below_percent)
     int autoHeadroomPercent = 25; // the full rate again with this headroom (framegen_auto_headroom_percent)
     int autoCycleSeconds = 0;
+    // The reactive mask's threshold (framegen_reactive_threshold, live): over it, frame N's own pixel kept by the mask's
+    // value (warp_reactive_weight).
+    float reactiveThreshold = 0.1f;
+    // The reactive mask read as the game's bit flags (framegen_reactive_bits, live; warp_reactive_bits_of): 0 off
+    // (nothing held), 1-255 a texel held fully where its byte has one of these bits (a one-texel bilinear feather, no
+    // partial values blended in), kWarpReactiveThresholdMode the old threshold on its value (reactiveThreshold). ACE's
+    // DLSS bias mask post_process_flags is a flags texture: read as a value, a flag like 0x20 gave a hold of 0.125,
+    // frame N's pixel blended with the warped one (the ace-framegen3 run's double image on a rain-covered windshield).
+    // kWarpReactiveBitsUnset (the key not in the ini): the game's mod's default (FramegenView::reactiveBits: ACE's 0xff,
+    // any flag held: its dash screens, side cameras and mirror), else the core's, off (warp_reactive_bits_effective).
+    int reactiveBits = -2;  // kWarpReactiveBitsUnset
+    // framegen_debug_reactive=1 (live): the generated frames tinted by the mask's flags, a colour per bit
+    // (kWarpReactiveBitColours), half over the image, whatever reactiveBits holds; and the glass mask cyan.
+    bool debugReactive = false;
+    // The glass mask (games/adapter.h FramegenView::glassOpaque / glassComposed: the scene before and after its
+    // translucent layers; warp_glass_value): framegen_glass_mode (live; warp_glass_mode_of) 0 warped as everything else,
+    // 1 held at frame N where its value is over glassThreshold (binary, a one-texel bilinear edge), 2 two layers (the
+    // scene behind warped, frame N's glass over it unwarped: not made yet, run as 1, said in the log). 0 the default.
+    int glassMode = 0;
+    float glassThreshold = 0.15f;  // framegen_glass_threshold (live; warp_glass_threshold_of)
+    // framegen_head_removal (live; warp_head_removal_of): how the head's own motion is taken out of a game's vectors that
+    // carry it (FramegenView::headRemoved false: ACE). 1 as made (head_vector subtracted), 0 off (the game's vectors
+    // pushed as they are), 2-6 the conventions the head removal check weighs (y flipped, x flipped, halved, doubled, the
+    // two frames' poses swapped), for an A/B in one run. The ace-framegen5 run's doubled dash display (car-attached
+    // pixels pushed) is why.
+    int headRemoval = 1;
+    // framegen_warp_soft_blend (live): 1 (the default) frame N's own pixel blended in where the gather is unsettled or two
+    // surfaces come apart (disoccluded: the suppression's blend); 0 not: the warped pixel alone there (the colour check,
+    // the UI, the reactive flags and the glass still hold). Isolates that blend as the ghost's maker in one run.
+    bool softBlend = true;
+    // The diagnostic lines and their read-backs (framegen_diag=1, or framegen_debug over 0): the head removal check, the
+    // reactive mask's read-back and its bytes over the counted pixels, the glass mask's line, each stats window. Off by
+    // default so a normal log stays short; the stats, reactive and stall lines stay.
+    bool diag = false;
+    // The D3D12 backend's (ACE's) trims of work that changes nothing the player sees (ace-framegen-trim1), each its own
+    // [experiment] switch, on by default; framegen_sweep=1 turns all of them off and on in turn (warp_sweep_step) to
+    // measure them. LMU's D3D11 path never takes them.
+    // - trimCounts (framegen_trim_counts): the warp's statistics (its counters' atomics: moved, suppressed, the sums, the
+    //   mask's histogram) from every 16th pixel each way instead of every 4th: 16x fewer atomics on a handful of
+    //   addresses, the shares in the stats lines the same within a fraction of a percent. The image is untouched.
+    // - trimFlush (framegen_trim_flush): one D3D11On12 flush a slot (the slot's last commands before the output's
+    //   release, no second, empty flush after it).
+    // - trimGuard (framegen_trim_guard): the D3D11On12 context is the layer's own: its state cleared (ClearState) instead
+    //   of saved and restored around the warp (CPU only).
+    bool trimCounts = true, trimFlush = true, trimGuard = true;
 };
+
+// The warp's counted pixels (its statistics), as the shader's mask on the pixel's x | y: every 4th each way (LMU, the
+// D3D11 path, as always: 0 = the shader's default 3), or every 16th (trimCounts: 15).
+inline constexpr unsigned kWarpCountMaskDefault = 3, kWarpCountMaskTrimmed = 15;
+inline constexpr unsigned warp_count_every(unsigned mask) { return (mask + 1) * (mask + 1); }
+
+// framegen_head_removal's modes (warp_head_removal_of), the head removal check's variants in the same order after "off"
+// and "as made": what is subtracted from the game's vector, as a factor on head_vector's x and y, or the poses swapped.
+inline constexpr int kWarpHeadRemovalModes = 7;
+inline constexpr const char* kWarpHeadRemovalNames[kWarpHeadRemovalModes] = {
+    "off (the game's vectors as they are)", "as made (head_vector subtracted)", "head_vector's y flipped",
+    "head_vector's x flipped", "head_vector halved", "head_vector doubled", "the poses swapped (N-1 as now, N as before)"};
+// framegen_head_removal's text: 0-6 (held to them); "off" 0, "on" 1; missing or not a number: 1.
+inline int warp_head_removal_of(const wchar_t* text) {
+    if (!text)
+        return 1;
+    while (*text == L' ' || *text == L'\t')
+        ++text;
+    if (!*text)
+        return 1;
+    if (_wcsnicmp(text, L"off", 3) == 0)
+        return 0;
+    if (_wcsnicmp(text, L"on", 2) == 0)
+        return 1;
+    wchar_t* end = nullptr;
+    const long v = std::wcstol(text, &end, 10);
+    if (end == text)
+        return 1;
+    return static_cast<int>(std::clamp(v, 0L, static_cast<long>(kWarpHeadRemovalModes - 1)));
+}
+// The factor on head_vector's x and y a mode subtracts (0 for off); the swapped poses (6) subtract their own head_vector
+// at 1.
+inline void warp_head_removal_scale(int mode, float& sx, float& sy) {
+    sx = sy = 1;
+    switch (mode) {
+    case 0: sx = sy = 0; break;
+    case 2: sy = -1; break;
+    case 3: sx = -1; break;
+    case 4: sx = sy = 0.5f; break;
+    case 5: sx = sy = 2; break;
+    default: break;
+    }
+}
+
+// framegen_sweep=1 (a test, ace-framegen6c): frame generation off and on, the glass hold off and on, kWarpSweepSteps
+// steps of framegen_sweep_seconds each from the first stats window with eyes warped; then step 2's settings again
+// ("sweep done"). Head removal as made and the soft blend on in every step. Step k (1-based): 1 and 4 frame generation
+// off (real frames only, the game at its own rate: FramegenBlock::SweepOff); 2 and 5 on, framegen_glass_mode 0 (the
+// glass warped as everything else, nothing held); 3 and 6 on, framegen_glass_mode 1 (the glass held at frame N, the
+// ace-framegen5/6 default). The ace-framegen6b run's windshield double image in all five of its steps: whether it is
+// there with frame generation off at all, and whether the glass hold's patchwork makes it. `why` says what step k is.
+// framegen_sweep's kinds: 1 (ace-framegen-trim1) the trims' A/B (FramegenWarpSettings::trimCounts and the rest): step 1
+// and 4 every trim on, 2 and 5 every trim off (the work as ace-framegen-final2 did it), 3 and 6 frame generation off (the
+// game's own GPU time, the baseline the slot's cost is read against); no automatic capture (its dump would stall a step);
+// done: the ini's trims again. 2 the glass sweep above (ace-framegen6c).
+// 3 (ace-framegen-trim2) Automatic 2x's settings (warp_sweep_auto_step), kWarpSweepAutoSteps steps, Automatic on
+// throughout; no capture; done: the ini's settings again.
+inline constexpr int kWarpSweepTrims = 1, kWarpSweepGlass = 2, kWarpSweepAutomatic = 3;
+inline constexpr int kWarpSweepSteps = 6, kWarpSweepAutoSteps = 4;
+// framegen_sweep=3's step k (1-based): its kick-in ("use 2x below N%") and headroom. 1 and 3 the defaults (90 / 25: back
+// under 89% of a refresh), 2 and 4 below 55 headroom 10 (the full rate while it delivers 61% or more).
+struct WarpSweepAuto {
+    int belowPercent = 90, headroomPercent = 25;
+};
+inline WarpSweepAuto warp_sweep_auto_step(int k) { return k % 2 == 0 ? WarpSweepAuto{55, 10} : WarpSweepAuto{90, 25}; }
+// Each kind's step count.
+inline int warp_sweep_steps(int kind) { return kind == kWarpSweepAutomatic ? kWarpSweepAutoSteps : kWarpSweepSteps; }
+struct WarpSweepStep {
+    bool frameGen = true;  // false: nothing generated (the step's frame generation off)
+    int glassMode = 0;     // framegen_glass_mode while on (-1: left as it is)
+    const char* why = "";
+    int trims = -1;        // the trims: 1 all on (as the ini has them), 0 all off, -1 left as they are
+};
+inline constexpr int kWarpSweepHeadRemoval = 1;     // as made, every step
+inline constexpr bool kWarpSweepSoftBlend = true;   // on, every step
+inline WarpSweepStep warp_sweep_step(int k, int kind = kWarpSweepGlass) {
+    if (kind == kWarpSweepTrims) {
+        switch (k) {
+        case 3:
+        case 6: return {false, -1, "frame generation off: real frames only, the game at its own rate (the baseline)", -1};
+        case 2:
+        case 5: return {true, -1, "frame generation on, every trim off (the work as ace-framegen-final2 did it)", 0};
+        default: return {true, -1, "frame generation on, every trim on (as the ini has them)", 1};
+        }
+    }
+    switch (k) {
+    case 1:
+    case 4: return {false, 0, "frame generation off: real frames only, the game at its own rate"};
+    case 3:
+    case 6: return {true, 1, "frame generation on, the glass held at frame N (framegen_glass_mode 1)"};
+    default: return {true, 0, "frame generation on, nothing held for the glass (framegen_glass_mode 0)"};
+    }
+}
+// framegen_sweep's value: 0 off, 1 the trims (kWarpSweepTrims), 2 the glass (kWarpSweepGlass), 3 Automatic's settings
+// (kWarpSweepAutomatic); others off.
+inline int warp_sweep_kind_of(int value) {
+    return value == kWarpSweepTrims || value == kWarpSweepGlass || value == kWarpSweepAutomatic ? value : 0;
+}
+// The step (1-steps; steps + 1 once done) `elapsedNs` after the sweep started, steps `stepNs` long.
+inline int warp_sweep_index(int64_t elapsedNs, int64_t stepNs, int steps = kWarpSweepSteps) {
+    if (stepNs <= 0 || elapsedNs < 0)
+        return 1;
+    return static_cast<int>(std::min<int64_t>(elapsedNs / stepNs, steps)) + 1;
+}
+// The automatic capture's time into each step: 30 s, or half the step when that's shorter.
+inline int64_t warp_sweep_capture_ns(int64_t stepNs) { return std::min<int64_t>(30'000'000'000, stepNs / 2); }
+
+// The head removal check (framegen: head removal check): per texel the game's vector g, head_vector h and the swapped
+// poses' hs (render pixels of the view); the residual's length under each convention, in kWarpHeadRemovalNames' order
+// (0: |g|, the vectors pushed as they are; 1: |g - h|; ...; 6: |g - hs|). On car-attached pixels (still against the head
+// in the playspace) the right convention leaves ~0.
+struct WarpHeadSample {
+    float gx = 0, gy = 0, hx = 0, hy = 0, sx = 0, sy = 0;
+};
+inline void warp_head_residuals(const WarpHeadSample& s, float (&r)[kWarpHeadRemovalModes]) {
+    for (int m = 0; m < kWarpHeadRemovalModes; ++m) {
+        float fx, fy;
+        warp_head_removal_scale(m, fx, fy);
+        const float hx = m == 6 ? s.sx : s.hx * fx, hy = m == 6 ? s.sy : s.hy * fy;
+        r[m] = std::sqrt((s.gx - hx) * (s.gx - hx) + (s.gy - hy) * (s.gy - hy));
+    }
+}
+// The p-quantile (0-1) of `v` (reordered); 0 when empty.
+inline float warp_quantile(std::vector<float>& v, double p) {
+    if (v.empty())
+        return 0;
+    const size_t k = std::min(v.size() - 1, static_cast<size_t>(std::clamp(p, 0.0, 1.0) * static_cast<double>(v.size() - 1) + 0.5));
+    std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(k), v.end());
+    return v[k];
+}
+// One class of texels (car-attached, or the world far off): its samples' medians and 90th percentiles.
+struct WarpHeadClass {
+    size_t n = 0;
+    float gx = 0, gy = 0, gP90 = 0;       // the game's vector: median x, y; its length's p90
+    float hx = 0, hy = 0, hP90 = 0;       // head_vector
+    float rx = 0, ry = 0;                 // the residual g - h (as made): median x, y
+    float med[kWarpHeadRemovalModes] = {}, p90[kWarpHeadRemovalModes] = {};  // each convention's residual length
+    int best = -1;                        // the convention with the smallest median residual (-1: no samples)
+};
+inline WarpHeadClass warp_head_class(const std::vector<WarpHeadSample>& samples) {
+    WarpHeadClass c;
+    c.n = samples.size();
+    if (samples.empty())
+        return c;
+    std::vector<float> a, b, len;
+    a.reserve(c.n), b.reserve(c.n), len.reserve(c.n);
+    const auto stat = [&](auto x, auto y, float& mx, float& my, float* p90) {
+        a.clear(), b.clear(), len.clear();
+        for (const WarpHeadSample& s : samples) {
+            const float vx = x(s), vy = y(s);
+            a.push_back(vx), b.push_back(vy), len.push_back(std::sqrt(vx * vx + vy * vy));
+        }
+        mx = warp_quantile(a, 0.5), my = warp_quantile(b, 0.5);
+        if (p90)
+            *p90 = warp_quantile(len, 0.9);
+    };
+    stat([](const WarpHeadSample& s) { return s.gx; }, [](const WarpHeadSample& s) { return s.gy; }, c.gx, c.gy, &c.gP90);
+    stat([](const WarpHeadSample& s) { return s.hx; }, [](const WarpHeadSample& s) { return s.hy; }, c.hx, c.hy, &c.hP90);
+    stat([](const WarpHeadSample& s) { return s.gx - s.hx; }, [](const WarpHeadSample& s) { return s.gy - s.hy; }, c.rx, c.ry,
+         nullptr);
+    std::vector<float> r[kWarpHeadRemovalModes];
+    for (auto& v : r)
+        v.reserve(c.n);
+    for (const WarpHeadSample& s : samples) {
+        float one[kWarpHeadRemovalModes];
+        warp_head_residuals(s, one);
+        for (int m = 0; m < kWarpHeadRemovalModes; ++m)
+            r[m].push_back(one[m]);
+    }
+    for (int m = 0; m < kWarpHeadRemovalModes; ++m) {
+        c.med[m] = warp_quantile(r[m], 0.5);
+        c.p90[m] = warp_quantile(r[m], 0.9);
+        if (c.best < 0 || c.med[m] < c.med[c.best])
+            c.best = m;
+    }
+    return c;
+}
+// A texel of a vectors texture as (x, y): R16G16_FLOAT, R32G32_FLOAT, R16G16B16A16_FLOAT (its first two). False: a
+// format not read here.
+inline float warp_half(uint16_t h) {
+    const uint32_t sign = (h & 0x8000u) << 16, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {  // subnormal
+            int e = -1;
+            uint32_t m = man;
+            do {
+                ++e;
+                m <<= 1;
+            } while ((m & 0x400) == 0);
+            bits = sign | static_cast<uint32_t>(127 - 15 - e) << 23 | (m & 0x3ff) << 13;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | man << 13;
+    } else {
+        bits = sign | (exp + 112) << 23 | man << 13;
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+inline bool warp_vector_texel(DXGI_FORMAT format, const uint8_t* p, float& x, float& y) {
+    switch (format) {
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: {
+        uint16_t h[2];
+        std::memcpy(h, p, 4);
+        x = warp_half(h[0]), y = warp_half(h[1]);
+        return true;
+    }
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        std::memcpy(&x, p, 4);
+        std::memcpy(&y, p + 4, 4);
+        return true;
+    default: return false;
+    }
+}
+inline unsigned warp_vector_texel_bytes(DXGI_FORMAT format) {
+    switch (format) {
+    case DXGI_FORMAT_R16G16_FLOAT: return 4;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R32G32_FLOAT: return 8;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+    default: return 0;
+    }
+}
+// A depth texel as the shader reads it (R32 float, R16 unorm or float). False: a format not read here.
+inline bool warp_depth_texel(DXGI_FORMAT format, const uint8_t* p, float& d, unsigned& bytes) {
+    switch (format) {
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+        std::memcpy(&d, p, 4);
+        bytes = 4;
+        return true;
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_D16_UNORM: {
+        uint16_t v;
+        std::memcpy(&v, p, 2);
+        d = static_cast<float>(v) / 65535.0f;
+        bytes = 2;
+        return true;
+    }
+    case DXGI_FORMAT_R16_FLOAT: {
+        uint16_t v;
+        std::memcpy(&v, p, 2);
+        d = warp_half(v);
+        bytes = 2;
+        return true;
+    }
+    default: return false;
+    }
+}
+// The shader's distance_of: a depth value's distance along the view's forward axis from depth = t0 + t1 / distance
+// (`reversed`: 1 near); 1e30: none (the sky).
+inline float warp_distance_of(float d, float t0, float t1, bool reversed) {
+    const float den = reversed ? d - t0 : t0 - d;
+    return std::fabs(den) > 1e-12f ? std::fabs(t1 / den) : 1e30f;
+}
+// The head removal check's classes: car-attached nearer than this, the world farther than kWarpHeadCheckFarM.
+inline constexpr float kWarpHeadCheckNearM = 1.5f, kWarpHeadCheckFarM = 20.0f;
+
+// The glass mask (FramegenWarpSettings::glassMode): how much a pixel's colour after the scene's translucent layers
+// (`composed`: the windshield, rain on it, reflections in it, smoke) differs from the opaque scene behind them
+// (`opaque`), 0-1: the largest channel's change over the brighter of the two (scale-free: the same in a dark tunnel and
+// in the sun; a constant exposure between them would show everywhere as the same value: the log's mean says so). Those
+// pixels don't move with the vectors (the opaque scene's): warped, the drops and the reflection are dragged with the
+// track behind the glass, a second shifted copy in blocks of the vectors' texels (ace-framegen4).
+inline float warp_glass_value(const float (&composed)[3], const float (&opaque)[3]) {
+    float d = 0, c = 0, o = 0;
+    for (int i = 0; i < 3; ++i) {
+        d = std::max(d, std::fabs(composed[i] - opaque[i]));
+        c = std::max(c, composed[i]);
+        o = std::max(o, opaque[i]);
+    }
+    return std::clamp(d / (std::max(c, o) + 1e-3f), 0.0f, 1.0f);
+}
+inline constexpr float kWarpGlassThreshold = 0.15f;
+// framegen_glass_mode's text: 0, 1 or 2 (held to them); "warp" 0, "hold" 1, "layers" 2; missing or not a number: 0
+// (nothing held: the ace-framegen6c sweep showed no gain from the hold, and the windshield's double image is there with
+// frame generation off too).
+inline int warp_glass_mode_of(const wchar_t* text) {
+    if (!text)
+        return 0;
+    while (*text == L' ' || *text == L'\t')
+        ++text;
+    if (!*text)
+        return 0;
+    if (_wcsnicmp(text, L"warp", 4) == 0)
+        return 0;
+    if (_wcsnicmp(text, L"hold", 4) == 0)
+        return 1;
+    if (_wcsnicmp(text, L"layer", 5) == 0)
+        return 2;
+    wchar_t* end = nullptr;
+    const long v = std::wcstol(text, &end, 10);
+    if (end == text)
+        return 0;
+    return static_cast<int>(std::clamp(v, 0L, 2L));
+}
+// The mode the warp runs (2, two layers, isn't made: run as 1).
+inline int warp_glass_mode_run(int mode) { return mode >= 1 ? 1 : 0; }
+// framegen_glass_threshold's text: 0.01-1 (held to it); missing or not a number: 0.15.
+inline float warp_glass_threshold_of(const wchar_t* text) {
+    if (!text || !*text)
+        return kWarpGlassThreshold;
+    wchar_t* end = nullptr;
+    const double v = std::wcstod(text, &end);
+    if (end == text || !std::isfinite(v))
+        return kWarpGlassThreshold;
+    return static_cast<float>(std::clamp(v, 0.01, 1.0));
+}
+// The glass mask's hold between four texels (each held fully where its value is over the threshold), as
+// warp_reactive_bits_hold: a one-texel ramp at its edge, never a partial value inside it.
+inline float warp_glass_hold(float v00, float v10, float v01, float v11, float fx, float fy, float threshold) {
+    const auto h = [threshold](float v) { return v > threshold ? 1.0f : 0.0f; };
+    const float top = h(v00) + (h(v10) - h(v00)) * fx, bottom = h(v01) + (h(v11) - h(v01)) * fx;
+    return top + (bottom - top) * fy;
+}
+
+// The reactive mask (games/adapter.h FramegenView::reactive: a DLSS bias mask, ACE's): particles, smoke, spray and
+// water drawn transparent, with no depth or vectors of their own, so the warp would drag them with the surface behind
+// (and in the periphery in blocks of its vectors' texels). Where the mask's value r is over the threshold, the generated
+// pixel is frame N's own pixel by r (as the game's UI mask keeps the real frame's pixels): the particle stays where frame
+// N drew it. Neither here nor where the gather came from: nothing changes.
+inline constexpr float kWarpReactiveThreshold = 0.1f;
+inline float warp_reactive_weight(float r, float threshold) {
+    return r > threshold ? std::clamp(r, 0.0f, 1.0f) : 0.0f;
+}
+// At an output pixel q whose gather came from p: the mask's hold at either (a particle at q kept; one at p not pulled
+// over q).
+inline float warp_reactive_hold(float atQ, float atP, float threshold) {
+    return std::max(warp_reactive_weight(atQ, threshold), warp_reactive_weight(atP, threshold));
+}
+// A reactive mask's texel's first channel as 0-1 (its read-back breadcrumb), from its bytes in `format`; false: a format
+// not decoded here.
+inline float warp_half_to_float(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
+    float v;
+    if (exp == 0)
+        v = std::ldexp(static_cast<float>(man), -24);
+    else if (exp == 31)
+        v = man ? std::nanf("") : INFINITY;
+    else
+        v = std::ldexp(static_cast<float>(man | 0x400), static_cast<int>(exp) - 25);
+    return sign ? -v : v;
+}
+inline bool warp_mask_texel(DXGI_FORMAT format, const uint8_t* texel, float& out, unsigned& bytes) {
+    switch (format) {
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_TYPELESS:
+        bytes = 1, out = texel[0] / 255.0f;
+        return true;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        bytes = 4, out = texel[0] / 255.0f;
+        return true;
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_TYPELESS: {
+        uint16_t v;
+        std::memcpy(&v, texel, 2);
+        bytes = 2, out = v / 65535.0f;
+        return true;
+    }
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: {
+        uint16_t v;
+        std::memcpy(&v, texel, 2);
+        bytes = format == DXGI_FORMAT_R16_FLOAT ? 2 : format == DXGI_FORMAT_R16G16_FLOAT ? 4 : 8;
+        out = warp_half_to_float(v);
+        return true;
+    }
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_TYPELESS:
+        bytes = 4;
+        std::memcpy(&out, texel, 4);
+        return true;
+    default:
+        return false;
+    }
+}
+// framegen_reactive_threshold's text as a threshold: a number 0-1 (held to it); missing or not a number: 0.1.
+inline float warp_reactive_threshold_of(const wchar_t* text) {
+    if (!text || !*text)
+        return kWarpReactiveThreshold;
+    wchar_t* end = nullptr;
+    const double v = std::wcstod(text, &end);
+    if (end == text || !std::isfinite(v))
+        return kWarpReactiveThreshold;
+    return static_cast<float>(std::clamp(v, 0.0, 1.0));
+}
+
+// framegen_reactive_bits's text as reactiveBits: a byte, decimal or 0x hex (held to 0-255); "threshold" or a negative
+// number: kWarpReactiveThresholdMode; missing or not a number: kWarpReactiveBitsUnset (the mod's default, else the
+// core's: warp_reactive_bits_effective). "0" turns it off.
+inline constexpr int kWarpReactiveThresholdMode = -1;
+inline constexpr int kWarpReactiveBitsUnset = -2;
+inline constexpr int kWarpReactiveBitsDefault = 0;  // the core's, for a mod that says nothing: the mask off
+inline int warp_reactive_bits_of(const wchar_t* text) {
+    if (!text)
+        return kWarpReactiveBitsUnset;
+    while (*text == L' ' || *text == L'\t')
+        ++text;
+    if (!*text)
+        return kWarpReactiveBitsUnset;
+    if (_wcsnicmp(text, L"threshold", 9) == 0)
+        return kWarpReactiveThresholdMode;
+    wchar_t* end = nullptr;
+    const long v = std::wcstol(text, &end, 0);
+    if (end == text)
+        return kWarpReactiveBitsUnset;
+    return v < 0 ? kWarpReactiveThresholdMode : static_cast<int>(std::min(v, 255L));
+}
+// The reactive bits the warp runs: the ini's (`iniBits`, unless kWarpReactiveBitsUnset), else the game's mod's default
+// (`modBits`, games/adapter.h FramegenView::reactiveBits: 1-255 its flags, -1 the threshold, 0 none said), else the
+// core's (kWarpReactiveBitsDefault: off).
+inline int warp_reactive_bits_effective(int iniBits, int modBits) {
+    if (iniBits != kWarpReactiveBitsUnset)
+        return iniBits;
+    if (modBits == kWarpReactiveThresholdMode || (modBits > 0 && modBits <= 255))
+        return modBits;
+    return kWarpReactiveBitsDefault;
+}
+// A texel's byte as the bit-flag hold reads it: held (1) where it has one of `bits`.
+inline float warp_reactive_bit_hold(unsigned byte, int bits) {
+    return bits > 0 && (byte & static_cast<unsigned>(bits)) ? 1.0f : 0.0f;
+}
+// The bit-flag hold at a point between four texels (h00 its top-left's hold, fx, fy its place between them): bilinear,
+// so a held region's edge is a one-texel ramp, never a partial value inside it.
+inline float warp_reactive_bits_hold(float h00, float h10, float h01, float h11, float fx, float fy) {
+    const float top = h00 + (h10 - h00) * fx, bottom = h01 + (h11 - h01) * fx;
+    return top + (bottom - top) * fy;
+}
+// A mask's bytes (count[v]: texels or counted pixels of byte v, of `total`) as the log has them: the `top` commonest,
+// most first, each "v (0xvv) share%" with its bits; "none" without any.
+inline std::string warp_mask_top_bytes(const uint64_t (&count)[256], uint64_t total, int top) {
+    if (!total)
+        return "none";
+    int order[256];
+    for (int v = 0; v < 256; ++v)
+        order[v] = v;
+    std::stable_sort(order, order + 256, [&](int a, int b) { return count[a] > count[b]; });
+    std::string out;
+    for (int k = 0; k < top && count[order[k]]; ++k) {
+        const int v = order[k];
+        char part[96];
+        int n = std::snprintf(part, sizeof(part), "%s%d (0x%02x", k ? ", " : "", v, v);
+        if (v) {
+            n += std::snprintf(part + n, sizeof(part) - n, ": bit");
+            for (int b = 0; b < 8; ++b)
+                if ((v >> b) & 1)
+                    n += std::snprintf(part + n, sizeof(part) - n, " %d", b);
+        }
+        std::snprintf(part + n, sizeof(part) - n, ") %.2f%%", 100.0 * static_cast<double>(count[v]) / static_cast<double>(total));
+        out += part;
+    }
+    return out.empty() ? "none" : out;
+}
+// framegen_debug_reactive's colours, bit 0 to 7 (several bits: their mean), half over the generated image.
+inline constexpr const char* kWarpReactiveBitNames[8] = {"red", "green", "blue", "yellow", "cyan", "magenta", "white", "orange"};
+// The warp's counts buffer: 16 counters, then the mask's byte histogram of the counted pixels (outside the focus box,
+// then in it: 256 each), then the glass mask's 8 (kWarpGlass*: outside the focus box, in it).
+inline constexpr unsigned kWarpCounters = 16, kWarpHistogramOffset = kWarpCounters, kWarpGlassOffset = kWarpCounters + 512,
+                          kWarpCountsTotal = kWarpGlassOffset + 8;
+// The glass counters, each a pair (outside the focus box, in it), from kWarpGlassOffset: the counted pixels with glass
+// inputs, of those held (the hold at least 0.5), the sum of the glass value there (x 255), with any glass (over 0.02).
+inline constexpr unsigned kWarpGlassCounted = 0, kWarpGlassHeld = 2, kWarpGlassValueSum = 4, kWarpGlassAny = 6;
+static_assert(kWarpGlassOffset * 4 == 2112, "the warp shader's glass counters start at byte 2112");
 
 inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1
 
@@ -79,6 +604,24 @@ inline unsigned warp_snap_slots(unsigned outW, unsigned outH) {
     const uint64_t sw = std::max(1u, (outW + 15) / 16), sh = std::max(1u, (outH + 15) / 16);
     const uint64_t perSlot = 2 * (2 * sw * sh * 4);
     return static_cast<unsigned>(std::clamp<uint64_t>(kWarpSnapBudgetBytes / perSlot, 8, kWarpSnapSlotsMax));
+}
+// The glitch capture's full-resolution crops: kWarpCropW x kWarpCropH of each eye around the focus box's centre (the
+// image's centre without a focus view), generated and frame N, both eyes side by side, for the last kWarpCropSlots slots
+// (12 x 2 x 2048 x 640 x 4 bytes: 126 MB).
+inline constexpr unsigned kWarpCropW = 1024, kWarpCropH = 640, kWarpCropSlots = 12;
+// Its diagnostic images per crop (framegen_capture): the game's vectors, head_vector, the push, the path map (warp_ps
+// debug 3), at half the crop's size each way (12 x 4 x 1024 x 320 x 4 bytes: 63 MB).
+inline constexpr unsigned kWarpDiagImages = 4;
+inline constexpr const wchar_t* kWarpDiagNames[kWarpDiagImages] = {L"vectors", L"head", L"push", L"path"};
+// A crop's part of an eye (u0, v0, du, dv of its uv) around the point at uv (cx, cy), kept inside the eye; the whole eye
+// along an axis it is smaller than the crop on.
+inline void warp_crop_part(float cx, float cy, float eyeW, float eyeH, float (&part)[4]) {
+    const float du = eyeW > kWarpCropW ? static_cast<float>(kWarpCropW) / eyeW : 1.0f;
+    const float dv = eyeH > kWarpCropH ? static_cast<float>(kWarpCropH) / eyeH : 1.0f;
+    part[0] = std::clamp(cx - du / 2, 0.0f, 1.0f - du);
+    part[1] = std::clamp(cy - dv / 2, 0.0f, 1.0f - dv);
+    part[2] = du;
+    part[3] = dv;
 }
 inline constexpr float kWarpCoverFractionMin = 0.5f, kWarpCoverFractionMax = 1.0f;
 
@@ -286,6 +829,72 @@ inline void warp_turn(const float before[4], const float now[4], float m[9]) {
             m[r * 3 + c] = b[0 * 3 + r] * n[0 * 3 + c] + b[1 * 3 + r] * n[1 * 3 + c] + b[2 * 3 + r] * n[2 * 3 + c];
 }
 
+// Head-only reprojection (a game whose vectors carry the head's own motion: FramegenView::headRemoved false, ACE's DLSS
+// vectors). The warp extrapolates the world's motion only (the runtime reprojects the head), so before the push each
+// texel's vector has the head's part taken out: where a still world point drawn there stood in the frame before's view,
+// from the two real frames' view poses (and the frame before's tangents), as a vector in the view's render pixels
+// towards it, the same convention as the game's. The turn needs no depth; the move takes the texel's distance (its depth
+// through the depth terms; none, at the sky: the turn alone). A pure head motion leaves no residual: the world stands
+// still in the generated frame, as it should. A game that takes the head out itself (LMU) never runs this.
+struct WarpHead {
+    bool on = false;
+    float turn[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // this view's frame -> the frame before's view frame (rows)
+    float move[3] = {};                          // this view's position in the frame before's view frame (m)
+    float prevTan[4] = {};                       // the frame before's view tangents: left, right, up, down
+};
+
+// A view's frame -> the space its pose is in (rows), from its orientation (x, y, z, w); for a focus view whose frame is
+// turned against its eye by `rotation` (EyeComposition::rotation: the eye's frame -> the focus view's), that turn too.
+inline void warp_view_frame(const float q[4], const float* rotation, float m[9]) {
+    float e[9];
+    warp_quat_matrix(q, e);
+    if (!rotation) {
+        for (int i = 0; i < 9; ++i)
+            m[i] = e[i];
+        return;
+    }
+    for (int r = 0; r < 3; ++r)  // E R^T: the focus frame -> the eye's -> the space
+        for (int c = 0; c < 3; ++c)
+            m[r * 3 + c] = e[r * 3 + 0] * rotation[c * 3 + 0] + e[r * 3 + 1] * rotation[c * 3 + 1] + e[r * 3 + 2] * rotation[c * 3 + 2];
+}
+
+// The head's motion between two real frames for one view: its frame now (`mc`, position `pc`) and the frame before's
+// (`mp`, `pp`), both in the same space, and the frame before's tangents.
+inline WarpHead warp_head(const float mc[9], const float pc[3], const float mp[9], const float pp[3], const float (&prevTan)[4]) {
+    WarpHead h;
+    h.on = true;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            h.turn[r * 3 + c] = mp[0 * 3 + r] * mc[0 * 3 + c] + mp[1 * 3 + r] * mc[1 * 3 + c] + mp[2 * 3 + r] * mc[2 * 3 + c];
+    const float d[3] = {pc[0] - pp[0], pc[1] - pp[1], pc[2] - pp[2]};
+    for (int r = 0; r < 3; ++r)
+        h.move[r] = mp[0 * 3 + r] * d[0] + mp[1 * 3 + r] * d[1] + mp[2 * 3 + r] * d[2];
+    for (int i = 0; i < 4; ++i)
+        h.prevTan[i] = prevTan[i];
+    return h;
+}
+
+// The head's own motion at render pixel (x, y) of a view (its tangents `tan`, `w` x `h` render pixels; the pixel's
+// distance along the view's forward axis, 1e30 or more: none), as the game's vector for a still world point there would
+// be: towards the frame before, in render pixels, x right and y down. The shader's head_vector.
+inline Vec2 warp_head_vector(const WarpHead& hm, const float (&tan)[4], float w, float h, float x, float y, float distance) {
+    if (!hm.on)
+        return {};
+    const float d[3] = {tan[0] + x / w * (tan[1] - tan[0]), tan[2] - y / h * (tan[2] - tan[3]), -1};
+    float r[3];
+    for (int i = 0; i < 3; ++i) {
+        r[i] = hm.turn[i * 3] * d[0] + hm.turn[i * 3 + 1] * d[1] + hm.turn[i * 3 + 2] * d[2];
+        if (distance < 1e29f)
+            r[i] += hm.move[i] / distance;
+    }
+    if (r[2] > -1e-6f)
+        return {};  // behind the frame before's view: nothing to take out
+    const float tx = r[0] / -r[2], ty = r[1] / -r[2];
+    const float px = (tx - hm.prevTan[0]) / (hm.prevTan[1] - hm.prevTan[0]) * w;
+    const float py = (hm.prevTan[2] - ty) / (hm.prevTan[2] - hm.prevTan[3]) * h;
+    return {px - x, py - y};
+}
+
 // The warp's passes, per eye into the layer's chain:
 // - push_ps, at the vectors' own size (one per view: the outer view's, and the focus view's): each texel's push in the
 //   output's pixels (the vectors scaled, against them, by this slot's fraction, clamped to the limit). No dilation: a
@@ -327,6 +936,20 @@ cbuffer W : register(b0) {
     float4 hrel0, hrel1, hrel2;  // the generated slot's eye -> frame N's (rows): the head's turn to the slot
     float4 head;        // xyz: the slot's eye position in frame N's eye frame (m); w: on
     float4 snap;        // copy_ps: the part of the eye copied (u0, v0, du, dv of its uv)
+    // push_ps, a game whose vectors carry the head's own motion (WarpHead, warp_head_vector): the view's frame -> the
+    // frame before's (rows xyz; w: its position in the frame before's frame), the view's tangents and the frame before's,
+    // render pixels per vector texel (xy) and the render's size (zw), x: on, yz: the view's jitter (texels).
+    float4 hm0, hm1, hm2;
+    float4 hmTan, hmPrev, hmSize, hmMisc;
+    float4 react;       // the reactive mask (warp_reactive_weight): x the outer view's on, y the focus view's, z threshold,
+                        // w its bits (reactiveBits: -1 the threshold, 0 off, 1-255 flags held fully)
+    float4 react2;      // x: framegen_debug_reactive (the flags tinted; the glass mask cyan)
+    float4 glass;       // the glass mask (warp_glass_value): x the outer view's inputs, y the focus view's, z the threshold,
+                        // w the mode run (warp_glass_mode_run: 0 warped, 1 held)
+    float4 hmVar;       // push_ps: head_vector's factor on x, y (framegen_head_removal); z: 1 subtracted, 0 not (off)
+    float4 diag;        // diag_ps: x the image (0 the game's vectors, 1 head_vector, 2 the push), y the view (0 outer,
+                        // 1 focus: only where its share is over a half)
+    float4 cnt;         // x: the counted pixels' mask on x | y (0: 3, every 4th each way; trimCounts 15: every 16th)
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
@@ -335,6 +958,14 @@ Texture2D<float2> focusPushIn : register(t3);
 Texture2D<float> focusDepthIn : register(t4);
 Texture2D<float> histIn : register(t5);     // the real frame before N: its composed eye's luma at half size
 Texture2D<float> uiIn : register(t6);       // the game's UI mask: 1 - its coverage, laid out as the views' atlas
+Texture2D<float> reactiveIn : register(t7);       // the outer view's reactive mask, over its vectors' texels
+Texture2D<float> focusReactiveIn : register(t8);  // the focus view's (none: the outer view's in the box too)
+Texture2D<float4> glassOpaqueIn : register(t9);      // the outer view's scene before its translucent layers
+Texture2D<float4> glassComposedIn : register(t10);   // and after them (over its vectors' texels)
+Texture2D<float4> focusGlassOpaqueIn : register(t11);  // the focus view's (none: the outer view's in the box)
+Texture2D<float4> focusGlassComposedIn : register(t12);
+Texture2D<float2> vecOuterIn : register(t13);  // diag_ps: the outer view's vectors as the game made them
+Texture2D<float2> vecFocusIn : register(t14);  // and the focus view's
 SamplerState linearClamp : register(s0);
 RWByteAddressBuffer counts : register(u1);
 float4 vs(uint id : SV_VertexID) : SV_Position {
@@ -345,8 +976,26 @@ float distance_of(float d) {
     float den = misc2.z > 0 ? d - misc.w : misc.w - d;
     return abs(den) > 1e-12 ? abs(misc2.x / den) : 1e30;
 }
+// The head's own motion at vector texel `texel` (its centre), in render pixels towards the frame before: where a still
+// world point drawn there stood in the frame before's view (warp_head_vector).
+float2 head_vector_in(Texture2D<float> dm, float2 texel) {
+    float2 x = (texel - hmMisc.yz) * hmSize.xy;
+    float3 d = float3(hmTan.x + x.x / hmSize.z * (hmTan.y - hmTan.x), hmTan.z - x.y / hmSize.w * (hmTan.z - hmTan.w), -1);
+    float3 r = float3(dot(hm0.xyz, d), dot(hm1.xyz, d), dot(hm2.xyz, d));
+    float z = distance_of(dm.Load(int3(int2(texel), 0)));
+    if (z < 1e29)
+        r += float3(hm0.w, hm1.w, hm2.w) / z;
+    if (r.z > -1e-6)
+        return float2(0, 0);
+    float2 t = r.xy / -r.z;
+    float2 p = float2((t.x - hmPrev.x) / (hmPrev.y - hmPrev.x) * hmSize.z, (hmPrev.z - t.y) / (hmPrev.z - hmPrev.w) * hmSize.w);
+    return p - x;
+}
+float2 head_vector(float2 texel) { return head_vector_in(depthIn, texel); }
 float2 push_ps(float4 pos : SV_Position) : SV_Target0 {
     float2 v = pushIn.Load(int3(int2(pos.xy), 0));
+    if (hmMisc.x > 0 && hmVar.z > 0)  // the head's own motion taken out: the world's alone pushed (its convention: hmVar)
+        v -= head_vector(pos.xy) * hmVar.xy;
     float2 f = -dst.w * v * misc.xy;
     float len = length(f);
     return dst.z > 0 && len > dst.z ? f * (dst.z / len) : f;
@@ -403,9 +1052,14 @@ float distance_at(float2 q) {
     int2 texel = clamp(int2(uv * size.zw + jit.xy), int2(0, 0), int2(size.zw) - 1);
     return distance_of(depthIn.Load(int3(texel, 0)));
 }
-void count(float2 qd, bool suppressed, bool moved, bool edge) {
+// A counted pixel (the statistics' sample): x | y under the mask (cnt.x; 0 the default 3).
+bool counted(float2 qd) {
     int2 iq = int2(qd);
-    if (((iq.x | iq.y) & 3) == 0) {
+    int m = cnt.x > 0 ? int(cnt.x) : 3;
+    return ((iq.x | iq.y) & m) == 0;
+}
+void count(float2 qd, bool suppressed, bool moved, bool edge) {
+    if (counted(qd)) {
         counts.InterlockedAdd(0, 1);
         if (suppressed)
             counts.InterlockedAdd(4, 1);
@@ -620,42 +1274,199 @@ float4 ui_shown(float4 c, float u) {
         c.rgb = lerp(c.rgb, float3(1, 1, 0), 0.8 * u);
     return c;
 }
+// A reactive mask's byte at texel t (its unorm value as the game wrote it: ACE's post_process_flags are bit flags).
+uint mask_byte(Texture2D<float> m, int2 t, float2 tsize) {
+    t = clamp(t, int2(0, 0), int2(tsize) - 1);
+    return uint(round(saturate(m.Load(int3(t, 0))) * 255));
+}
+float bit_hold(uint v, uint bits) { return (v & bits) != 0 ? 1.0 : 0.0; }
+// The flags' hold at texel position tp (texel units, its jitter added; warp_reactive_bits_hold): each of the four
+// nearest texels held fully where its byte has one of the bits, weighted bilinearly: a one-texel feather at a held
+// region's edge (in the focus box the eye's mask, ~7.5 focus pixels a texel, ramps smoothly instead of in squares).
+float bits_hold(Texture2D<float> m, float2 tp, float2 tsize, uint bits) {
+    float2 b = tp - 0.5;
+    float2 f = b - floor(b);
+    int2 i = int2(floor(b));
+    float h00 = bit_hold(mask_byte(m, i, tsize), bits), h10 = bit_hold(mask_byte(m, i + int2(1, 0), tsize), bits);
+    float h01 = bit_hold(mask_byte(m, i + int2(0, 1), tsize), bits), h11 = bit_hold(mask_byte(m, i + int2(1, 1), tsize), bits);
+    return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+}
+// The reactive mask's hold at output point x: off (react.w 0); its flags (react.w 1-255: bits_hold); or its value over
+// the threshold (react.w -1: warp_reactive_weight). The outer view's mask where its vectors are read (the jitter added),
+// the focus view's in its box when it has one (else the outer view's there too, through the same geometry).
+float flags_at(float2 x) {
+    if (react.x <= 0 || react.w == 0)
+        return 0;
+    float2 t = tangents(x);
+    float2 uv = outer_uv(t);
+    if (react.w > 0) {
+        uint bits = uint(react.w);
+        float h = inside(uv) ? bits_hold(reactiveIn, uv * size.zw + jit.xy, size.zw, bits) : 0;
+        if (react.y > 0) {
+            float2 fuv;
+            float fw = focus_weight(t, fuv);
+            if (fw > 0)
+                h = lerp(h, bits_hold(focusReactiveIn, fuv * focus.zw + jit.zw, focus.zw, bits), fw);
+        }
+        return h;
+    }
+    float r = inside(uv) ? reactiveIn.SampleLevel(linearClamp, (uv * size.zw + jit.xy) / size.zw, 0) : 0;
+    if (react.y > 0) {
+        float2 fuv;
+        float fw = focus_weight(t, fuv);
+        if (fw > 0)
+            r = lerp(r, focusReactiveIn.SampleLevel(linearClamp, (fuv * focus.zw + jit.zw) / focus.zw, 0), fw);
+    }
+    return r > react.z ? saturate(r) : 0;
+}
+// The glass mask's value at texel t of a view's pair (warp_glass_value).
+float glass_texel(Texture2D<float4> o, Texture2D<float4> c, int2 t, float2 tsize) {
+    t = clamp(t, int2(0, 0), int2(tsize) - 1);
+    float3 a = max(o.Load(int3(t, 0)).rgb, 0), b = max(c.Load(int3(t, 0)).rgb, 0);
+    float3 d = abs(b - a);
+    return saturate(max(d.r, max(d.g, d.b)) / (max(max(a.r, max(a.g, a.b)), max(b.r, max(b.g, b.b))) + 1e-3));
+}
+// Its hold (warp_glass_hold: the four nearest texels over the threshold, bilinearly) at texel position tp, or its value
+// (bilinear) with `value`.
+float glass_sample(Texture2D<float4> o, Texture2D<float4> c, float2 tp, float2 tsize, bool value) {
+    float2 b = tp - 0.5;
+    float2 f = b - floor(b);
+    int2 i = int2(floor(b));
+    float v00 = glass_texel(o, c, i, tsize), v10 = glass_texel(o, c, i + int2(1, 0), tsize);
+    float v01 = glass_texel(o, c, i + int2(0, 1), tsize), v11 = glass_texel(o, c, i + int2(1, 1), tsize);
+    if (!value) {
+        v00 = v00 > glass.z ? 1 : 0;
+        v10 = v10 > glass.z ? 1 : 0;
+        v01 = v01 > glass.z ? 1 : 0;
+        v11 = v11 > glass.z ? 1 : 0;
+    }
+    return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+}
+// The glass mask at output point x: its hold (value false) or its value; the outer view's inputs where its vectors are
+// read (the jitter added), the focus view's in its box when it has them (else the outer view's there too).
+float glass_mask(float2 x, bool value) {
+    if (glass.x <= 0 && glass.y <= 0)
+        return 0;
+    float2 t = tangents(x);
+    float2 uv = outer_uv(t);
+    float g = glass.x > 0 && inside(uv) ? glass_sample(glassOpaqueIn, glassComposedIn, uv * size.zw + jit.xy, size.zw, value) : 0;
+    if (glass.y > 0) {
+        float2 fuv;
+        float fw = focus_weight(t, fuv);
+        if (fw > 0)
+            g = lerp(g, glass_sample(focusGlassOpaqueIn, focusGlassComposedIn, fuv * focus.zw + jit.zw, focus.zw, value), fw);
+    }
+    return g;
+}
+// The glass hold (framegen_glass_mode 1; 0: never held, warped as the rest).
+float glass_at(float2 x) { return glass.w > 0 ? glass_mask(x, false) : 0; }
+// What the warp holds at frame N's own pixel: the game's reactive flags and the glass, whichever holds more.
+float reactive_at(float2 x) { return max(flags_at(x), glass_at(x)); }
+// The mask's byte at output point x, its nearest texel (the focus view's own in its box when it has one): the
+// histogram's and the debug tint's.
+uint mask_byte_at(float2 x) {
+    if (react.x <= 0)
+        return 0;
+    float2 t = tangents(x);
+    if (react.y > 0) {
+        float2 fuv;
+        if (focus_weight(t, fuv) >= 0.5)
+            return mask_byte(focusReactiveIn, int2(floor(fuv * focus.zw + jit.zw)), focus.zw);
+    }
+    float2 uv = outer_uv(t);
+    return inside(uv) ? mask_byte(reactiveIn, int2(floor(uv * size.zw + jit.xy)), size.zw) : 0;
+}
+// framegen_debug_reactive: a colour per flag (kWarpReactiveBitNames; several: their mean), half over the image.
+float4 reactive_tint(float4 c, uint v) {
+    if (v == 0)
+        return c;
+    const float3 bitColour[8] = {float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1), float3(1, 1, 0),
+                                 float3(0, 1, 1), float3(1, 0, 1), float3(1, 1, 1), float3(1, 0.5, 0)};
+    float3 sum = 0;
+    float n = 0;
+    [unroll] for (uint b = 0; b < 8; ++b) {
+        if ((v >> b) & 1) {
+            sum += bitColour[b];
+            n += 1;
+        }
+    }
+    c.rgb = lerp(c.rgb, sum / n, 0.5);
+    return c;
+}
+// A counted pixel held as reactive (48), and of those in the focus box (52); debug 1 and 2 tint it yellow.
+float4 reactive_shown(float4 c, float2 qd, float2 q, float r) {
+    if (r <= 0)
+        return c;
+    if (counted(qd)) {
+        counts.InterlockedAdd(48, 1);
+        float2 fuv;
+        if (focus_weight(tangents(q), fuv) >= 0.5)
+            counts.InterlockedAdd(52, 1);
+    }
+    if (misc.z == 1)
+        c.rgb = lerp(c.rgb, float3(1, 0.9, 0), 0.5 * r);
+    else if (misc.z == 2)
+        c.rgb = lerp(c.rgb, float3(1, 0.9, 0), 0.8 * r);
+    return c;
+}
 )"
-R"(float4 shade(float4 pos) {
+R"(// The path map (debug 3, the glitch capture's path image): which way each pixel was made. Grey: still (frame N's own
+// pixel); green: gathered along its push (dark: pushed under 0.1 px); magenta: a depth edge's two layers; red: the gather
+// unsettled or two surfaces apart (blended with frame N's pixel); cyan: the colour check (frame N's pixel held); blue: the
+// glass mask held; yellow: the reactive flags held; white: the game's UI. Mixed by their weights.
+float4 path_holds(float3 c, float2 a, float2 b) {
+    c = lerp(c, float3(0.15, 0.3, 1), max(glass_at(a), glass_at(b)));
+    c = lerp(c, float3(1, 0.9, 0), max(flags_at(a), flags_at(b)));
+    return float4(c, 1);
+}
+float4 shade(float4 pos) {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
     float2 q = headed(qd * size.xy / dsz.xy);  // the same place in the output's pixels, in frame N's eye
     // The game's UI (its own mask): the real frame's pixel, never moved with the world behind it.
     float uq = ui_at(q);
-    if (uq > 0 && (((int(qd.x) | int(qd.y)) & 3) == 0) && uq >= 0.5)
+    if (uq > 0 && (counted(qd)) && uq >= 0.5)
         counts.InterlockedAdd(20, 1);
     if (uq >= 0.999) {
         count(qd, false, false, false);
+        if (misc.z == 3)
+            return float4(1, 1, 1, 1);
         return ui_shown(read(q), uq);
     }
+    // The reactive mask here (particles, smoke, spray drawn here in frame N: kept here, not dragged with the surface).
+    float rq = reactive_at(q);
     {
         float2 fuv;
         int view = focus_weight(tangents(q), fuv) >= 0.5 ? 1 : 0;
         float4 lc;
         float2 fn, ff;
         if (layered(view, q, lc, fn, ff)) {
+            if (misc.z == 3)
+                return float4(lerp(path_holds(float3(1, 0, 1), q, q).rgb, float3(1, 1, 1), uq), 1);
             if (misc.z == 1)
                 lc.rgb = lerp(lc.rgb, float3(1, 0, 1), 0.3);
             else if (misc.z == 2)  // an edge: magenta, brighter where the two surfaces move apart more
                 lc.rgb = float3(0.6 + 0.4 * saturate(length(fn - ff) / 8), 0.1, 0.6 + 0.4 * saturate(length(fn - ff) / 8));
             count(qd, false, length(fn) > 0.1 || length(ff) > 0.1, true);
+            if (view == 1 && counted(qd))  // of the edges, in the focus box (its own vectors)
+                counts.InterlockedAdd(40, 1);
             if (uq > 0)
                 lc = ui_shown(lerp(lc, read(q), uq), uq);
+            if (rq > 0)
+                lc = reactive_shown(lerp(lc, read(q), rq), qd, q, rq);
             return lc;
         }
     }
     float2 fq = push(q);
     if (length(fq) < misc2.y) {  // still: the gather from q stays at q
+        if (misc.z == 3)
+            return float4(lerp(path_holds(float3(0.3, 0.3, 0.3), q, q).rgb, float3(1, 1, 1), uq), 1);
         float4 still = read(q);
         if (misc.z == 2) {
             float2 fuv;
             still.rgb = float3(0.5, 0.5, 0.3 * focus_weight(tangents(q), fuv));
         }
         count(qd, false, false, false);
+        still = reactive_shown(still, qd, q, rq);
         return uq > 0 ? ui_shown(still, uq) : still;
     }
     float2 p = q - fq;
@@ -679,13 +1490,33 @@ R"(float4 shade(float4 pos) {
     // The game's UI here, or where the gather came from (its pixels not pulled over the world): the real pixel.
     float uiHere = max(uq, ui_at(p));
     blend = max(blend, max(held, uiHere));
-    float4 c = blend < 1 ? read(p) : read(q);
-    if (blend > 0 && blend < 1)
-        c = lerp(c, read(q), blend);
+    // The reactive mask here or where the gather came from (warp_reactive_hold): frame N's own pixel by its value, so a
+    // particle stays where frame N drew it and none is pulled over its neighbours. Counted on its own, not as suppressed.
+    float reactiveHere = max(rq, reactive_at(p));
+    float hold = max(blend, reactiveHere);
+    if (misc.z == 3) {
+        float motion = 0;  // the unsettled / apart part of the blend alone
+        if (thr.w > 0) {
+            float apart = smoothstep(thr.y * 0.5, thr.y * 1.5, length(fp - fq));
+            float farther = apart > 0 ? smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5,
+                                                   distance_at(p) / max(distance_at(q), 1e-6)) : 0;
+            motion = max(smoothstep(thr.x * 0.5, thr.x * 1.5, residual), apart * farther);
+        }
+        float3 pc = moved ? float3(0, 0.8, 0) : float3(0, 0.35, 0);
+        pc = lerp(pc, float3(1, 0, 0), motion);
+        pc = lerp(pc, float3(0, 1, 1), held);
+        pc = path_holds(pc, q, p).rgb;
+        return float4(lerp(pc, float3(1, 1, 1), uiHere), 1);
+    }
+    float4 c = hold < 1 ? read(p) : read(q);
+    if (hold > 0 && hold < 1)
+        c = lerp(c, read(q), hold);
     bool suppressed = blend >= 0.5;
-    if (held >= 0.5)
-        counts.InterlockedAdd(16, ((int(qd.x) | int(qd.y)) & 3) == 0 ? 1 : 0);
-    if (misc.z == 1) {
+    if (held >= 0.5 && counted(qd))  // (a pixel not counted adds nothing: no atomic for it)
+        counts.InterlockedAdd(16, 1);
+    if (misc.z == 1 && reactiveHere >= 0.5) {
+        // (yellow below: reactive_shown)
+    } else if (misc.z == 1) {
         if (held >= 0.5)
             c.rgb = lerp(c.rgb, float3(0, 1, 1), 0.4);
         else if (suppressed)
@@ -700,6 +1531,7 @@ R"(float4 shade(float4 pos) {
             c.rgb = lerp(c.rgb, float3(0, 1, 1), held);
     }
     count(qd, suppressed, moved, false);
+    c = reactive_shown(c, qd, q, reactiveHere);
     return uiHere > 0 ? ui_shown(c, uiHere) : c;
 }
 // A late-frame cover (ui.y): violet over everything in debug 2.
@@ -708,16 +1540,49 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
     // How much the slot changed frame N's image: counted pixels whose luma moved more than 0.2 from frame N's at the
     // same place, in the periphery (24) and in the focus box (28).
     float2 qd = pos.xy - dst.xy;
-    if (((int(qd.x) | int(qd.y)) & 3) == 0) {
+    if (counted(qd)) {
         float2 q0 = qd * size.xy / dsz.xy;
         // The image's sums (a checksum of the counted pixels): what went out (32) and frame N where it stood (36).
         float n = luma(read(q0));
         counts.InterlockedAdd(32, uint(saturate(luma(c)) * 255));
         counts.InterlockedAdd(36, uint(saturate(n) * 255));
-        if (abs(luma(c) - n) > 0.2) {
-            float2 fuv;
-            counts.InterlockedAdd(focus_weight(tangents(q0), fuv) >= 0.5 ? 28 : 24, 1);
+        float2 fuv;
+        bool inBox = focus_weight(tangents(q0), fuv) >= 0.5;
+        if (inBox)  // the counted pixels in the focus box (44): the share of its pixels at an edge (40)
+            counts.InterlockedAdd(44, 1);
+        if (abs(luma(c) - n) > 0.2)
+            counts.InterlockedAdd(inBox ? 28 : 24, 1);
+        // The mask's bytes over the counted pixels with a mask (56 outside the focus box, 60 in it): its nonzero values'
+        // histogram from byte 64 (256 counters outside the box, then 256 in it).
+        if (react.x > 0) {
+            uint v = mask_byte_at(q0);
+            counts.InterlockedAdd(inBox ? 60 : 56, 1);
+            if (v != 0)
+                counts.InterlockedAdd(64 + (inBox ? 1024 : 0) + v * 4, 1);
         }
+    }
+    // The glass mask over the counted pixels (kWarpGlass*: outside the focus box, in it): with its inputs, held, its value's
+    // sum, with any glass.
+    if ((glass.x > 0 || glass.y > 0) && counted(qd)) {
+        float2 q0 = qd * size.xy / dsz.xy;
+        float2 fuv;
+        uint box = focus_weight(tangents(q0), fuv) >= 0.5 ? 4 : 0;
+        float gv = glass_mask(q0, true);
+        counts.InterlockedAdd(2112 + 0 + box, 1);
+        if (glass_mask(q0, false) >= 0.5)
+            counts.InterlockedAdd(2112 + 8 + box, 1);
+        counts.InterlockedAdd(2112 + 16 + box, uint(saturate(gv) * 255));
+        if (gv > 0.02)
+            counts.InterlockedAdd(2112 + 24 + box, 1);
+    }
+    if (react2.x > 0)
+        c = reactive_tint(c, mask_byte_at(qd * size.xy / dsz.xy));
+    // framegen_debug_reactive: the glass mask cyan, strong where held, faint where it's under the threshold.
+    if (react2.x > 0 && (glass.x > 0 || glass.y > 0)) {
+        float2 q0 = qd * size.xy / dsz.xy;
+        float gh = glass_mask(q0, false), gv = glass_mask(q0, true);
+        float a = gh > 0 ? 0.55 * gh : 0.3 * saturate(gv / max(glass.z, 1e-3));
+        c.rgb = lerp(c.rgb, float3(0, 1, 1), a);
     }
     if (misc.z == 2 && ui.y > 0)
         c.rgb = lerp(c.rgb, float3(0.6, 0.2, 1.0), 0.35);
@@ -727,6 +1592,45 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
 float4 copy_ps(float4 pos : SV_Position) : SV_Target0 {
     float2 t = (pos.xy - dst.xy) / dsz.xy;
     return float4(read((snap.xy + t * snap.zw) * size.xy).rgb, 1);
+}
+// The glitch capture's vector images (diag.x: 0 the game's vectors, 1 head_vector as subtracted, 2 the push), over the
+// crop's output pixels (dst, dsz map the viewport onto them): in output pixels, red 0.5 + x / 32 and green 0.5 + y / 32
+// (x right, y down; +-16 px at the ends); for 0 and 1 blue the texel's distance: 1 car-attached (under 1.5 m), 0.5 between,
+// 0 the world past 20 m (and the sky). The push (2): its own scale, red 0.5 + x / 16, green 0.5 + y / 16, blue its length
+// / 16. diag.y 1: the focus view's own (its share over a half; elsewhere left as the outer view's pass drew it).
+float4 diag_ps(float4 pos : SV_Position) : SV_Target0 {
+    float2 q = (pos.xy - dst.xy) * size.xy / dsz.xy;
+    float2 t = tangents(q);
+    if (diag.x == 2) {
+        float2 f = push(q);
+        return float4(saturate(0.5 + f.x / 16), saturate(0.5 + f.y / 16), saturate(length(f) / 16), 1);
+    }
+    float2 tp;
+    float2 tsize;
+    if (diag.y > 0) {
+        float2 fuv;
+        if (focus_weight(t, fuv) < 0.5)
+            discard;
+        tp = fuv * focus.zw + jit.zw;
+        tsize = focus.zw;
+    } else {
+        float2 uv = outer_uv(t);
+        if (!inside(uv))
+            return float4(0, 0, 0, 1);
+        tp = uv * size.zw + jit.xy;
+        tsize = size.zw;
+    }
+    int2 texel = clamp(int2(floor(tp)), int2(0, 0), int2(tsize) - 1);
+    float z = distance_of(diag.y > 0 ? focusDepthIn.Load(int3(texel, 0)) : depthIn.Load(int3(texel, 0)));
+    float2 v = float2(0, 0);
+    if (diag.x == 0)
+        v = diag.y > 0 ? vecFocusIn.Load(int3(texel, 0)) : vecOuterIn.Load(int3(texel, 0));
+    else if (hmMisc.x > 0)
+        v = (diag.y > 0 ? head_vector_in(focusDepthIn, float2(texel) + 0.5) : head_vector_in(depthIn, float2(texel) + 0.5)) *
+            hmVar.xy;
+    v *= misc.xy;  // the view's pixels -> the output's
+    float near = z < 1.5 ? 1 : z > 20 ? 0 : 0.5;
+    return float4(saturate(0.5 + v.x / 32), saturate(0.5 + v.y / 32), near, 1);
 }
 )";
 

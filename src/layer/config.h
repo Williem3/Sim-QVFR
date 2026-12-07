@@ -17,8 +17,8 @@ void runtime_info(const wchar_t* key, const std::wstring& value);
 std::wstring layer_directory();
 // The ini this launch reads: SIM_QVFR_INI from a launcher, else the one next to the DLL.
 std::wstring experiment_ini();
-// [experiment] native_quad_views (1, auto, the default; 0 off) in it, and nothing that rules it out (Cheeky's frame
-// generation): read before the instance exists, to ask for XR_VARJO_quad_views. `why`: the reason, for the log.
+// [experiment] native_quad_views (1, auto, the default; 0 off) in it: read before the instance exists, to ask for
+// XR_VARJO_quad_views. `why`: the reason, for the log.
 bool native_quad_wanted(std::string* why);
 void load_experiment();
 // Why the showcase's Stock can't run now (quad/showcase.h), null when it can: it is the whole native eye, so not with the

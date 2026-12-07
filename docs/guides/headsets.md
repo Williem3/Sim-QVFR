@@ -55,7 +55,7 @@ together itself, which saves the memory and GPU time of that step.
   them, turn Quad-Views Foveated Rendering off in Pimax Play or Varjo Base:** Sim-QVFR then puts the picture together
   itself. The headset menu leaves these sliders out while the headset's software composes; the launcher leaves them
   out after a session in which it did. The custom shape and Feather apply either way.
-- With frame generation (VectorXR, Cheeky's) or another OpenXR tool in between, Sim-QVFR puts the picture together
+- With frame generation (VectorXR) or another OpenXR tool in between, Sim-QVFR puts the picture together
   itself as usual. A report from **Game › Diagnostics** says what the last launch did.
 
 ## SteamVR headsets

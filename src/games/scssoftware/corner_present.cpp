@@ -8,11 +8,13 @@
 #include <cmath>
 
 #include "../../log.h"
+#include "../../quad/cas_hlsl.h"
+#include "../../quad/color_grade_hlsl.h"
 
 namespace scs {
 namespace detail {
 
-constexpr char kBlit[] = R"(
+constexpr char kBlitHead[] = R"(
 Texture2D src : register(t0);
 SamplerState s : register(s0);
 struct O { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -28,22 +30,74 @@ float4 squash(O i) : SV_Target {
     float3 c = max(src.SampleLevel(s, i.uv, 0).rgb, 0);
     return float4(c / (1 + c), 1);
 }
-// The focus view over the box: a rounded box, its edge blended into the eye's picture, an outline if asked for.
-// `look`: the blend's width and the corner radius in units of half the box's shorter side, outline on, the box's
-// width over its height in pixels.
-cbuffer Look : register(b1) { float4 look; float4 lookColor; };
+// b1 (lookCb): `look` the blend's width and the corner radius in units of half the box's shorter side, outline on, the
+// box's width over its height in pixels; `lookColor` the outline's; `finish.x` CAS's sharpness on the focus view (0
+// off); `grade` the colour correction's constants (quad/color_grade.h color_grade_constants; x 0: off).
+cbuffer Look : register(b1) { float4 look; float4 lookColor; float4 finish; float4 grade; };
+)";
+// color_grade comes from the core's own source (quad/color_grade_hlsl.h kColorGradeHlsl), joined in between.
+constexpr char kBlitGraded[] = R"(
+// The eye's corner scaled back over the image, colour corrected (used only with the correction on).
+float4 graded(O i) : SV_Target {
+    const float4 c = src.SampleLevel(s, i.uv, 0);
+    return float4(color_grade(c.rgb), c.a);
+}
+)";
+constexpr char kBlitFocus[] = R"(
+// A supersampled focus view (several texels per display pixel) averaged over one display pixel's footprint at `uv`,
+// its axes `dx`, `dy` (texture coordinates), as the core's compositor (compose_shader.h footprint).
+float3 footprint(float2 uv, float2 dx, float2 dy) {
+    return 0.25 * (src.SampleLevel(s, uv + 0.25 * (dx + dy), 0).rgb + src.SampleLevel(s, uv + 0.25 * (dx - dy), 0).rgb +
+                   src.SampleLevel(s, uv - 0.25 * (dx - dy), 0).rgb + src.SampleLevel(s, uv - 0.25 * (dx + dy), 0).rgb);
+}
+// CAS's plain filter on a centre `e` and its cross (compose_shader.h cas_cross), linear 0..1, its lobe `peak`.
+float3 cas_cross(float3 e, float3 b, float3 d, float3 f, float3 h, float peak) {
+    e = saturate(e);
+    b = saturate(b);
+    d = saturate(d);
+    f = saturate(f);
+    h = saturate(h);
+    const float3 mn = min(min(min(b, d), min(e, f)), h), mx = max(max(max(b, d), max(e, f)), h);
+    const float3 w = peak * sqrt(saturate(min(mn, 1 - mx) / max(mx, 1e-5)));
+    return saturate((e + w * (b + d + f + h)) / (1 + 4 * w));
+}
+// The focus view's colour at `uv`: with sharpening on (finish.x) and `fade` (the feather's weight) above 0, CAS as the
+// resampling filter where the view is stretched or near one to one, and at the display's pixel scale where it is
+// supersampled (over 1.25 texels per display pixel: CAS on the view's own texels would act on detail the averaging takes
+// out again); one bilinear tap otherwise, as before.
+float3 focus_color(float2 uv, float fade) {
+    float2 size;
+    src.GetDimensions(size.x, size.y);
+    const float2 dx = ddx(uv), dy = ddy(uv);
+    const float texels = max(length(dx * size), length(dy * size));
+    if (finish.x <= 0 || fade <= 0)
+        return src.SampleLevel(s, uv, 0).rgb;
+    const float peak = cas_peak(finish.x, fade);
+    if (texels > 1.25) {
+        const float3 e = footprint(uv, dx, dy);
+        return cas_cross(e, footprint(uv - dy, dx, dy), footprint(uv - dx, dx, dy), footprint(uv + dx, dx, dy),
+                         footprint(uv + dy, dx, dy), peak);
+    }
+    return cas_sample(src, uv, float4(0, 0, 1, 1), size, peak).rgb;
+}
+// The focus view over the box: a rounded box, its edge blended into the eye's picture, an outline if asked for;
+// sharpened (fading out across the feather, so its edge blends in sharpness as in colour) and colour corrected as the eye.
 float4 feather(O i) : SV_Target {
     float2 half = look.w >= 1 ? float2(look.w, 1) : float2(1, 1 / look.w);
     float2 q = abs(i.uv * 2 - 1) * half;
     float r = saturate(look.y);
     float2 dd = q - (half - r);
     float inside = r - (length(max(dd, 0)) + min(max(dd.x, dd.y), 0));  // from the edge inwards
-    float3 c = src.SampleLevel(s, i.uv, 0).rgb;
+    const float weight = saturate(inside / max(look.x, 0.002));
+    float3 c = color_grade(focus_color(i.uv, weight));
     if (look.z > 0.5 && inside < 0.012)
         return float4(lookColor.rgb, inside >= 0 ? 1 : 0);
-    return float4(c, saturate(inside / max(look.x, 0.002)));
+    return float4(c, weight);
 }
 )";
+// One source: the shaders above with CAS (quad/cas_hlsl.h) between them, joined at compile time.
+constexpr auto kBlit = simqvfr::hlsl_join(kBlitHead, simqvfr::kColorGradeHlsl, kBlitGraded, simqvfr::kCasHlsl, kBlitFocus);
+constexpr std::size_t kBlitLength = sizeof(kBlit.text) - 1;
 
 DXGI_FORMAT srgb_view(DXGI_FORMAT f) {
     switch (f) {
@@ -61,8 +115,8 @@ bool blit_resources() {
     if (g.blitPs)
         return true;
     ComPtr<ID3DBlob> vs, ps, errors;
-    if (FAILED(D3DCompile(kBlit, sizeof(kBlit) - 1, "scs-corner-blit", nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, &errors)) ||
-        FAILED(D3DCompile(kBlit, sizeof(kBlit) - 1, "scs-corner-blit", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, &errors)))
+    if (FAILED(D3DCompile(kBlit.text, kBlitLength, "scs-corner-blit", nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, &errors)) ||
+        FAILED(D3DCompile(kBlit.text, kBlitLength, "scs-corner-blit", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, &errors)))
         return false;
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -73,10 +127,20 @@ bool blit_resources() {
     rd.CullMode = D3D11_CULL_NONE;
     rd.DepthClipEnable = TRUE;
     ComPtr<ID3DBlob> fps, sps;
-    if (SUCCEEDED(D3DCompile(kBlit, sizeof(kBlit) - 1, "scs-corner-blit", nullptr, nullptr, "squash", "ps_5_0", 0, 0, &sps, &errors)))
+    if (SUCCEEDED(D3DCompile(kBlit.text, kBlitLength, "scs-corner-blit", nullptr, nullptr, "squash", "ps_5_0", 0, 0, &sps, &errors)))
         g.device->CreatePixelShader(sps->GetBufferPointer(), sps->GetBufferSize(), nullptr, &g.squashPs);
-    if (FAILED(D3DCompile(kBlit, sizeof(kBlit) - 1, "scs-corner-blit", nullptr, nullptr, "feather", "ps_5_0", 0, 0, &fps, &errors)))
+    if (FAILED(D3DCompile(kBlit.text, kBlitLength, "scs-corner-blit", nullptr, nullptr, "feather", "ps_5_0", 0, 0, &fps, &errors))) {
+        if (errors)
+            simqvfr::logf("scs corner: the focus compose shader didn't compile: %.*s",
+                          static_cast<int>(errors->GetBufferSize()), static_cast<const char*>(errors->GetBufferPointer()));
         return false;
+    }
+    // The eye scaled back with the colour correction: without it (a compile failure, logged once) the eye goes uncorrected.
+    ComPtr<ID3DBlob> gps;
+    if (SUCCEEDED(D3DCompile(kBlit.text, kBlitLength, "scs-corner-blit", nullptr, nullptr, "graded", "ps_5_0", 0, 0, &gps, &errors)))
+        g.device->CreatePixelShader(gps->GetBufferPointer(), gps->GetBufferSize(), nullptr, &g.gradePs);
+    else
+        simqvfr::log_line("scs corner: the colour correction's shader didn't compile: the eye is scaled back uncorrected");
     D3D11_BLEND_DESC bd{};
     bd.RenderTarget[0] = {TRUE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE,
                           D3D11_BLEND_ONE, D3D11_BLEND_OP_MAX, D3D11_COLOR_WRITE_ENABLE_ALL};
@@ -188,34 +252,42 @@ bool upscale_now(ID3D11Texture2D* image, UINT cw, UINT ch, int eye) {
     c->GSSetShader(nullptr, nullptr, 0);
     c->HSSetShader(nullptr, nullptr, 0);
     c->DSSetShader(nullptr, nullptr, 0);
+    // b1 for both draws (the colour correction for the eye, the look and sharpening for the box): the game's own buffer
+    // in pixel slot 1 kept and put back after them, its range with it.
+    d3s::Spec cbSpec;
+    cbSpec.psCb = {1, 1};
+    const simqvfr::D3D11StateGuard keepCb(c, cbSpec);
+    const float* b = g.box[std::min(std::max(eye, 0), 1)];
+    const D3D11_VIEWPORT bv = {b[0] * d.Width, b[1] * d.Height, beta_x() * d.Width, beta_y() * d.Height, 0, 1};
+    const float gradeScale = g.grade[0].load(std::memory_order_relaxed);
+    const bool graded = gradeScale > 0 && g.gradePs && g.lookCb;
+    if (g.lookCb) {
+        const float look[16] = {std::max(0.0f, g.lookFeather.load(std::memory_order_relaxed)),
+                                g.lookRadius.load(std::memory_order_relaxed),
+                                g.lookBorder.load(std::memory_order_relaxed) ? 1.0f : 0.0f,
+                                bv.Height > 0 ? bv.Width / bv.Height : 1.0f,
+                                g.lookColor[0].load(std::memory_order_relaxed), g.lookColor[1].load(std::memory_order_relaxed),
+                                g.lookColor[2].load(std::memory_order_relaxed), 1,
+                                g.sharpness.load(std::memory_order_relaxed), 0, 0, 0,
+                                graded ? gradeScale : 0.0f, g.grade[1].load(std::memory_order_relaxed),
+                                g.grade[2].load(std::memory_order_relaxed), 0};
+        c->UpdateSubresource(g.lookCb.Get(), 0, nullptr, look, 0, 0);
+        ID3D11Buffer* const cb[] = {g.lookCb.Get()};
+        c->PSSetConstantBuffers(1, 1, cb);
+    }
+    if (graded)
+        c->PSSetShader(g.gradePs.Get(), nullptr, 0);
     ID3D11ShaderResourceView* src[] = {g.scratchView.Get()};
     ID3D11SamplerState* s[] = {g.linear.Get()};
     c->PSSetShaderResources(0, 1, src);
     c->PSSetSamplers(0, 1, s);
     c->Draw(3, 0);
     if (focus) {  // over the box: the focus region stretched (or shrunk) to its share of the image
-        const float* b = g.box[std::min(std::max(eye, 0), 1)];
-        const D3D11_VIEWPORT bv = {b[0] * d.Width, b[1] * d.Height, beta_x() * d.Width, beta_y() * d.Height, 0, 1};
         c->RSSetViewports(1, &bv);
         ID3D11ShaderResourceView* fsrc[] = {g.focusScratchView.Get()};
         c->PSSetShaderResources(0, 1, fsrc);
         c->PSSetShader(g.featherPs.Get(), nullptr, 0);
         c->OMSetBlendState(g.featherBlend.Get(), nullptr, 0xffffffff);
-        // The edge: the game's own buffer in pixel slot 1 kept and put back after the draw, its range with it.
-        d3s::Spec cbSpec;
-        cbSpec.psCb = {1, 1};
-        const simqvfr::D3D11StateGuard keepCb(c, cbSpec);
-        if (g.lookCb) {
-            const float look[8] = {std::max(0.0f, g.lookFeather.load(std::memory_order_relaxed)),
-                                   g.lookRadius.load(std::memory_order_relaxed),
-                                   g.lookBorder.load(std::memory_order_relaxed) ? 1.0f : 0.0f,
-                                   bv.Height > 0 ? bv.Width / bv.Height : 1.0f,
-                                   g.lookColor[0].load(std::memory_order_relaxed), g.lookColor[1].load(std::memory_order_relaxed),
-                                   g.lookColor[2].load(std::memory_order_relaxed), 1};
-            c->UpdateSubresource(g.lookCb.Get(), 0, nullptr, look, 0, 0);
-            ID3D11Buffer* const cb[] = {g.lookCb.Get()};
-            c->PSSetConstantBuffers(1, 1, cb);
-        }
         c->Draw(3, 0);
         ++g.composed;
     }

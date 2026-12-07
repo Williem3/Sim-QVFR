@@ -68,11 +68,6 @@ inline constexpr IniInt kSharpenPercent{L"quad", L"sharpen_percent", 0, 0, 100, 
 // lattices) look the same in both: at the periphery's resolution they otherwise blend into a light solid shade the
 // focus views don't show. 100 the same level as the focus views (the default), 0 off (the game's own). Live.
 inline constexpr IniInt kPeripheryTextureMatch{L"quad", L"periphery_texture_match", 100, 0, 100, 10};
-// Leaf edges (a game with GameFeatures::leafEdges, ACC): the focus views' alpha-tested edges cut at a coarser texture
-// level, as the periphery cuts them, so thin leaves and wires don't thin out in the focus area. Percent of the way to
-// the periphery's level: trees (instanced foliage) and fences (the rest) apart. 0 off (the game's own, sharp). Live.
-inline constexpr IniInt kLeafEdgesTrees{L"quad", L"leaf_edges_trees", 110, 0, 200, 10};
-inline constexpr IniInt kLeafEdgesFences{L"quad", L"leaf_edges_fences", 0, 0, 200, 10};
 // Colour correction (quad/color_grade.h; a game whose compositor runs, GameFeatures::sharpening): the switch, then the
 // exposure in tenths of a stop and brightness, contrast and saturation in percent, each 0 unchanged. Live.
 inline constexpr IniInt kColorCorrection{L"quad", L"color_correction", 0, 0, 1, 1};
@@ -122,7 +117,7 @@ inline constexpr IniInt kHotkeyFooter{L"menu", L"hotkey_footer", 1, 0, 1, 1};
 // they share every core (the default). Live; not in a baseline or a log-only run. [experiment] cpu_isolate > 0 overrides it.
 inline constexpr IniInt kCpuIsolateMain{L"cpu", L"isolate_main_thread", 0, 0, 1, 1};
 // [cpu] turbo (layer/turbo.h): 1 the game's xrWaitFrame returns at once and the runtime's wait runs beside the game's
-// CPU work, joined in its xrBeginFrame; 0 off (the default). Live; off with Cheeky's frame generation and in a baseline
+// CPU work, joined in its xrBeginFrame; 0 off (the default). Live; off with VectorXR's frame generation and in a baseline
 // or a log-only run.
 inline constexpr IniInt kTurbo{L"cpu", L"turbo", 0, 0, 1, 1};
 // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h FramegenAutomatic), live: on (else Fixed 2x); 2x below this

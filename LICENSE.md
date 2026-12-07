@@ -1,3 +1,5 @@
+> **Exception:** the files under `sdk/` and the SDK headers `src/mod_api/mod_api.h`, `mod.hpp` and `mod_status.hpp` are licensed under the MIT License; see [sdk/LICENSE](sdk/LICENSE). Everything else is licensed under the PolyForm Noncommercial License 1.0.0 below.
+
 # PolyForm Noncommercial License 1.0.0
 
 <https://polyformproject.org/licenses/noncommercial/1.0.0>

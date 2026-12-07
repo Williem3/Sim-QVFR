@@ -44,8 +44,6 @@ constexpr Spec kSpecs[] = {
     spec_of(MenuItem::ObjectDetail, I18N(L"Object detail"), kObjectDetail),
     spec_of(MenuItem::Sharpening, I18N(L"Sharpening"), kSharpenPercent),
     spec_of(MenuItem::TextureMatch, I18N(L"Periphery texture match"), kPeripheryTextureMatch),
-    spec_of(MenuItem::LeafEdgesTrees, I18N(L"Leaf edges: trees"), kLeafEdgesTrees),
-    spec_of(MenuItem::LeafEdgesFences, I18N(L"Leaf edges: fences"), kLeafEdgesFences),
     // The Colour page (color_grade.h): the switch, exposure in tenths of a stop, the rest in percent.
     spec_of(MenuItem::ColorOn, I18N(L"Color correction"), kColorCorrection),
     spec_of(MenuItem::ColorExposure, I18N(L"Exposure"), kColorExposure),
@@ -113,26 +111,8 @@ constexpr Spec kSpecs[] = {
     {MenuItem::MenuYaw, I18N(L"Horizontal"), -kMenuYawMax, kMenuYawMax, 1},
     {MenuItem::MenuPitch, I18N(L"Vertical"), -kMenuPitchMax, kMenuPitchMax, 1},
     {MenuItem::MenuWidth, I18N(L"Size"), kMenuWidthMin, kMenuWidthMax, 1},
-    // The page switch and the Foveated DLSS page (cheeky_settings.h's ranges; presets step through its list).
+    // The page switch.
     {MenuItem::Page, I18N(L"Page"), 0, 1, 1},
-    {MenuItem::CheekyProcessing, I18N(L"Foveated DLSS"), 0, 1, 1},
-    {MenuItem::CheekyOuterDlaa, I18N(L"Cheaper outer views"), 0, 1, 1},
-    {MenuItem::CheekyOuterScale, I18N(L"Outer DLAA scale"), kCheekyScaleMin, kCheekyScaleMax, kCheekyScaleStep},
-    {MenuItem::CheekyOuterPreset, I18N(L"Outer preset"), 0, 0, 1},
-    {MenuItem::CheekyFocusPreset, I18N(L"Focus preset"), 0, 0, 1},
-    {MenuItem::CheekySupersampling, I18N(L"Focus supersampling"), kCheekySupersamplingMin, kCheekySupersamplingMax,
-     kCheekySupersamplingStep},
-    {MenuItem::CheekyMotionFix, I18N(L"Fix motion-vector blur"), 0, 1, 1},
-    {MenuItem::CheekyNr, L"DLSS-NR", 0, 1, 1},
-    {MenuItem::CheekyNrPreset, I18N(L"DLSS-NR preset"), 0, kCheekyNrPresetMax, 1},
-    {MenuItem::CheekyNrPasses, I18N(L"DLSS-NR passes"), 1, kCheekyNrPassesMax, 1},
-    {MenuItem::FgOn, I18N(L"Frame generation"), 0, 1, 1},
-    {MenuItem::FgMultiplier, I18N(L"Multiplier"), 2, kCheekyFgMultiplierMax, 1},
-    {MenuItem::FgSize, I18N(L"Center region"), kCheekyFgSizeMin, kCheekyFgSizeMax, kCheekyFgSizeStep},
-    {MenuItem::FgScale, I18N(L"Center FG scale"), 25, 100, 25},
-    {MenuItem::FgPeriphery, I18N(L"Periphery FG scale"), 25, 100, 25},
-    {MenuItem::FgRelease, I18N(L"Release game"), 0, 2, 1},
-    {MenuItem::FgBorder, I18N(L"Show the center region"), 0, 1, 1},
     {MenuItem::OwnFgAutomatic, I18N(L"Mode"), 0, 1, 1},
     {MenuItem::OwnFgBelow, I18N(L"Use 2x below"), kFramegenAutoBelow.min, kFramegenAutoBelow.max, kFramegenAutoBelow.step},
     {MenuItem::OwnFgHeadroom, I18N(L"Headroom before full rate"), kFramegenAutoHeadroom.min, kFramegenAutoHeadroom.max,
@@ -161,6 +141,7 @@ constexpr Spec kSpecs[] = {
     // The DLSS page (Sim-QVFR's own; engine/dlss_settings.h's choices).
     {MenuItem::DlssOn, I18N(L"Use DLSS"), 0, 1, 1},
     {MenuItem::DlssUpscaler, I18N(L"Upscaler"), 0, 1, 1},
+    {MenuItem::DlssFsrVersion, I18N(L"FSR version"), 0, 1, 1},
     {MenuItem::DlssFocusMode, I18N(L"Focus views"), 0, 0, 1},
     {MenuItem::DlssFocusPreset, I18N(L"Focus preset"), 0, 0, 1},
     {MenuItem::DlssEyePreset, I18N(L"Periphery preset"), 0, 0, 1},
@@ -187,8 +168,6 @@ constexpr Spec kSpecs[] = {
     {MenuItem::HeadView, I18N(L"View & helmet"), 0, 0, 0},
     {MenuItem::HeadDlss, L"DLSS", 0, 0, 0},
     {MenuItem::HeadNr, L"DLSS-NR", 0, 0, 0},
-    {MenuItem::HeadCheeky, I18N(L"Foveated DLSS"), 0, 0, 0},
-    {MenuItem::HeadFg, I18N(L"Frame generation"), 0, 0, 0},
     {MenuItem::HeadOwnFg, I18N(L"Frame generation"), 0, 0, 0},
     {MenuItem::HeadMenu, I18N(L"Headset menu"), 0, 0, 0},
     {MenuItem::HeadOverlay, I18N(L"Performance overlay"), 0, 0, 0},
@@ -245,8 +224,6 @@ int* value_of(MenuValues& v, MenuItem item) {
     case MenuItem::ObjectDetail: return &v.objectDetail;
     case MenuItem::Sharpening: return &v.sharpen;
     case MenuItem::TextureMatch: return &v.textureMatch;
-    case MenuItem::LeafEdgesTrees: return &v.leafTrees;
-    case MenuItem::LeafEdgesFences: return &v.leafFences;
     case MenuItem::ColorExposure: return &v.color.exposure;
     case MenuItem::ColorBrightness: return &v.color.brightness;
     case MenuItem::ColorContrast: return &v.color.contrast;
@@ -322,13 +299,19 @@ bool color_section(const SettingsMenu& menu) { return menu.launch.sharpening; }
 }  // namespace
 
 std::vector<MenuPage> menu_pages(const SettingsMenu& menu) {
-    std::vector<MenuPage> pages = {MenuPage::Picture, MenuPage::Foveation};
+    std::vector<MenuPage> pages = {MenuPage::Picture};
+    if (menu.launch.nrPage || menu.launch.ownNr)  // DLSS-NR's own page, after the Picture page's DLSS
+        pages.push_back(MenuPage::Nr);
+    pages.push_back(MenuPage::Foveation);
     if (color_section(menu))  // after Foveation, at the user's ask (2026-11-18)
         pages.push_back(MenuPage::Color);
     if (view_section(menu))
         pages.push_back(MenuPage::View);
     pages.push_back(MenuPage::Headset);
     pages.push_back(MenuPage::Game);  // every game and method: the CPU card
+    for (const MenuMod& m : menu.mods)  // the mods' own settings, a page each, after Sim-QVFR's
+        if (menu_mod_has_page(m))
+            pages.push_back(MenuPage::Mod);
     return pages;
 }
 
@@ -337,13 +320,115 @@ MenuPage menu_page(const SettingsMenu& menu) {
     return pages[std::clamp(menu.page, 0, static_cast<int>(pages.size()) - 1)];
 }
 
+namespace {
+
+// A mod's entry the menu shows: a value of its own, or a preset (texts and images are the launcher's card's only).
+bool mod_line_kind(const mod_api::ModSetting& s) { return s.has_value() || s.kind == mod_api::ModSetting::Kind::Preset; }
+
+}  // namespace
+
+bool menu_mod_has_page(const MenuMod& mod) {
+    return std::any_of(mod.settings.begin(), mod.settings.end(), mod_line_kind);
+}
+
+namespace {
+
+// The mod of page `index` (menu_pages' order: the mods' pages last, in menu.mods' order), or -1.
+int mod_of_page(const SettingsMenu& menu, int index) {
+    const std::vector<MenuPage> pages = menu_pages(menu);
+    if (index < 0 || index >= static_cast<int>(pages.size()) || pages[index] != MenuPage::Mod)
+        return -1;
+    int nth = 0;  // which of the mods' pages
+    for (int i = 0; i < index; ++i)
+        nth += pages[i] == MenuPage::Mod;
+    for (size_t m = 0; m < menu.mods.size(); ++m)
+        if (menu_mod_has_page(menu.mods[m]) && nth-- == 0)
+            return static_cast<int>(m);
+    return -1;
+}
+
+// The mod's page: its entries in settings.json's order, each section's heading over its own (a section with nothing
+// shown left out), what its show_if hides left out.
+void mod_page_items(const MenuMod& m, std::vector<MenuItem>& items) {
+    const size_t n = std::min(m.settings.size(), static_cast<size_t>(mod_api::kModSettingsMax));
+    int heading = -2;  // the section whose heading is in: -1 the mod's own (entries before any section)
+    for (size_t k = 0; k < n; ++k) {
+        const mod_api::ModSetting& s = m.settings[k];
+        if (!mod_line_kind(s) || !mod_api::mod_setting_shown(m.settings, k, m.values))
+            continue;
+        if (s.section != heading) {
+            heading = s.section;
+            items.push_back(menu_mod_head(heading < 0 ? mod_api::kModSettingsMax : heading));
+        }
+        items.push_back(menu_mod_item(static_cast<int>(k)));
+    }
+}
+
+// One key on mod entry `k`: a toggle flips; a choice and a preset step through their options (the ends hold; a preset
+// from Custom to its first or last, setting what it sets); a slider and a number step by their step, a number with
+// more than kModNumberKeySteps steps by a whole multiple of its step, so its range takes at most that many presses.
+constexpr long long kModNumberKeySteps = 200;
+bool mod_key(MenuMod& m, size_t k, int step) {
+    using Kind = mod_api::ModSetting::Kind;
+    const mod_api::ModSetting& s = m.settings[k];
+    if (!mod_api::mod_setting_enabled(m.settings, k, m.values))
+        return false;
+    if (s.kind == Kind::Preset) {
+        const int count = static_cast<int>(s.options.size());
+        const int at = mod_api::mod_preset_selected(s, m.values);
+        const int next = at < 0 ? (step > 0 ? 0 : count - 1) : std::clamp(at + step, 0, count - 1);
+        if (next == at || count == 0)
+            return false;
+        for (const auto& [key, value] : s.options[static_cast<size_t>(next)].set)
+            m.values[key] = value;
+        return true;
+    }
+    if (!s.has_value())
+        return false;
+    std::string& value = m.values[s.key];
+    if (value.empty())
+        value = s.def;
+    const std::string before = value;
+    if (s.kind == Kind::Toggle) {
+        value = value == "1" ? "0" : "1";
+    } else if (s.kind == Kind::Choice) {
+        int at = 0;
+        for (size_t o = 0; o < s.options.size(); ++o)
+            if (s.options[o].value == value)
+                at = static_cast<int>(o);
+        value = s.options[static_cast<size_t>(std::clamp(at + step, 0, static_cast<int>(s.options.size()) - 1))].value;
+    } else {
+        double v = 0;
+        if (!mod_api::mod_slider_value(value, s, v))
+            mod_api::mod_slider_value(s.def, s, v);
+        const long long count = s.step_count();
+        const long long per = s.kind == Kind::Number && count > kModNumberKeySteps
+                                  ? (count + kModNumberKeySteps - 1) / kModNumberKeySteps
+                                  : 1;
+        v = std::clamp(v + static_cast<double>(step * per) * s.step, s.min, s.max);
+        value = mod_api::mod_number_text(v, s);
+    }
+    return value != before;
+}
+
+}  // namespace
+
+int menu_page_mod(const SettingsMenu& menu) {
+    const int pages = static_cast<int>(menu_pages(menu).size());
+    return mod_of_page(menu, std::clamp(menu.page, 0, pages - 1));
+}
+
 std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
     std::vector<MenuItem> items = {MenuItem::Page};
     const auto add = [&items](std::initializer_list<MenuItem> more) { items.insert(items.end(), more); };
     const MenuLaunch& l = menu.launch;
     const MenuValues& v = menu.values;
     const MenuPage page = menu_page(menu);
-    if (page == MenuPage::Headset) {  // the launcher's Headset tab: its cards in its order
+    if (page == MenuPage::Mod) {  // a mod's own settings, as its settings.json lists them
+        const int mod = menu_page_mod(menu);
+        if (mod >= 0)
+            mod_page_items(menu.mods[static_cast<size_t>(mod)], items);
+    } else if (page == MenuPage::Headset) {  // the launcher's Headset tab: its cards in its order
         add({MenuItem::HeadMenu, MenuItem::MenuYaw, MenuItem::MenuPitch, MenuItem::MenuWidth, MenuItem::HotkeyFooter,
              MenuItem::HeadOverlay, MenuItem::Overlay});
         if (v.overlay.enabled) {  // its style, place and look to show while it shows, as the launcher reveals them
@@ -361,11 +446,23 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
         add({MenuItem::Clock24});  // with the clock off too: the overlay's card shows the time
         if (l.showcase)  // a game with it: Stock or QVFR, and the overlay's A/B table
             add({MenuItem::HeadShowcase, MenuItem::ShowcaseStock, MenuItem::AbTable});
+    } else if (page == MenuPage::Nr) {  // DLSS-NR: its switch where the player's DLL is there, its settings while on
+        items.push_back(MenuItem::HeadNr);
+        if (l.ownNr) {
+            items.push_back(MenuItem::NrOn);
+            if (v.nr.on) {
+                add({MenuItem::NrIntensity, MenuItem::NrStyle, MenuItem::NrPreset, MenuItem::NrLocalTone,
+                     MenuItem::NrLocalStructure, MenuItem::NrAutoMask, MenuItem::NrOrder, MenuItem::NrFocusScale,
+                     MenuItem::NrLimit, MenuItem::NrEdgeBlend, MenuItem::NrPeriphery});
+                if (v.nr.periphery)
+                    add({MenuItem::NrPeripheryScale, MenuItem::NrPeripheryCoverage});
+            }
+        }
     } else if (page == MenuPage::Game) {
         add({MenuItem::HeadCpu, MenuItem::CpuIsolateMain, MenuItem::Turbo});
         if (l.ownFg) {  // Sim-QVFR's frame generation: Automatic's two settings while it's Automatic
             add({MenuItem::HeadOwnFg, MenuItem::OwnFgAutomatic});
-            if (v.fgAutomatic)
+            if (v.fgOn && v.fgAutomatic)
                 add({MenuItem::OwnFgBelow, MenuItem::OwnFgHeadroom});
         }
     } else if (page == MenuPage::Color) {  // the launcher's Colour card: the switch, its values while it is on
@@ -434,12 +531,10 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             items.push_back(MenuItem::Sharpening);
         if (l.textureMatch)
             items.push_back(MenuItem::TextureMatch);
-        if (l.leafEdges)
-            add({MenuItem::LeafEdgesTrees, MenuItem::LeafEdgesFences});
         if (l.optimize)
             items.push_back(MenuItem::Optimize);
-        if (l.apiDlss)  // the API path's DLSS: the focus views' mode and preset, live (the periphery: F, fixed)
-            add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset});
+        if (l.apiDlss)  // ACC's DLSS (four views; its API route): the focus views' mode and the two presets, live
+            add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset});
         if (l.ownDlss) {
             add({MenuItem::HeadDlss, MenuItem::DlssOn});
             // AMD FSR has no NGX presets: their rows go while it runs the views. The Upscaler row: an RTX PC where the
@@ -447,6 +542,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             const bool fsr = fsr_runs(menu);
             if (v.dlss.on && l.fsr && !l.fsrPc)
                 items.push_back(MenuItem::DlssUpscaler);
+            if (v.dlss.on && fsr)  // FSR 4 or FSR 3.1, live
+                items.push_back(MenuItem::DlssFsrVersion);
             if (v.dlss.on && l.dlssInGameChain && fsr)  // the SCS games: no texture sharpening or light glow
                 items.push_back(MenuItem::DlssFocusMode);
             else if (v.dlss.on && l.dlssInGameChain)
@@ -456,24 +553,6 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             else if (v.dlss.on)
                 add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset, MenuItem::DlssSharpening,
                      MenuItem::DlssLightGlow});
-            if (l.ownNr) {
-                add({MenuItem::HeadNr, MenuItem::NrOn});
-                if (v.nr.on) {
-                    add({MenuItem::NrIntensity, MenuItem::NrStyle, MenuItem::NrPreset, MenuItem::NrLocalTone,
-                         MenuItem::NrLocalStructure, MenuItem::NrAutoMask, MenuItem::NrOrder, MenuItem::NrFocusScale,
-                         MenuItem::NrLimit, MenuItem::NrEdgeBlend, MenuItem::NrPeriphery});
-                    if (v.nr.periphery)
-                        add({MenuItem::NrPeripheryScale, MenuItem::NrPeripheryCoverage});
-                }
-            }
-        }
-        if (menu.cheeky.available) {
-            add({MenuItem::HeadCheeky, MenuItem::CheekyProcessing, MenuItem::CheekyOuterDlaa, MenuItem::CheekyOuterScale,
-                 MenuItem::CheekyOuterPreset, MenuItem::CheekyFocusPreset, MenuItem::CheekySupersampling,
-                 MenuItem::CheekyMotionFix, MenuItem::CheekyNr, MenuItem::CheekyNrPreset, MenuItem::CheekyNrPasses});
-            if (l.fgPage)
-                add({MenuItem::HeadFg, MenuItem::FgOn, MenuItem::FgMultiplier, MenuItem::FgSize, MenuItem::FgScale,
-                     MenuItem::FgPeriphery, MenuItem::FgRelease, MenuItem::FgBorder});
         }
         if (l.eyeOff)  // a game with it (LMU): the Vision card
             add({MenuItem::HeadVision, MenuItem::EyeOff});
@@ -495,13 +574,18 @@ MenuItem menu_section(const SettingsMenu& menu) {
 
 namespace {
 
-std::wstring page_name(const SettingsMenu&, MenuPage page, const Words& w) {
+std::wstring page_name(const SettingsMenu& menu, MenuPage page, const Words& w, int index) {
+    if (page == MenuPage::Mod) {  // the mod's own name, as its mod.json gives it (not translated: the mod's words)
+        const int mod = mod_of_page(menu, index);
+        return mod >= 0 ? menu.mods[static_cast<size_t>(mod)].name : std::wstring(L"Mod");
+    }
     switch (page) {
     case MenuPage::Foveation: return w.t(I18N(L"Foveation"));
     case MenuPage::Color: return w.t(I18N(L"Color"));
     case MenuPage::View: return w.t(I18N(L"View"));
     case MenuPage::Headset: return w.t(I18N(L"Headset"));
     case MenuPage::Game: return w.t(I18N(L"Perf. Enhancers"));  // (Willie's name for it; the launcher's tab stays Game)
+    case MenuPage::Nr: return L"DLSS-NR";  // (NVIDIA's name: not translated)
     default: return w.t(I18N(L"Picture"));
     }
 }
@@ -510,8 +594,9 @@ std::wstring page_name(const SettingsMenu&, MenuPage page, const Words& w) {
 
 std::vector<std::wstring> menu_tabs(const SettingsMenu& menu) {
     std::vector<std::wstring> tabs;
-    for (const MenuPage p : menu_pages(menu))
-        tabs.push_back(page_name(menu, p, Words{}));
+    const std::vector<MenuPage> pages = menu_pages(menu);
+    for (size_t i = 0; i < pages.size(); ++i)
+        tabs.push_back(page_name(menu, pages[i], Words{}, static_cast<int>(i)));
     return tabs;
 }
 
@@ -521,13 +606,31 @@ std::wstring menu_title(const SettingsMenu& menu) {
 }
 
 std::wstring menu_page_name(const SettingsMenu& menu, bool shown) {
-    return page_name(menu, menu_page(menu), Words{shown});
+    const int pages = static_cast<int>(menu_pages(menu).size());
+    return page_name(menu, menu_page(menu), Words{shown}, std::clamp(menu.page, 0, pages - 1));
 }
 
 std::wstring menu_subtitle(const SettingsMenu& menu) {
     if (!menu.notice.empty())
         return menu.notice;
     const MenuPage page = menu_page(menu);
+    if (page == MenuPage::Mod) {  // the selected entry's help (its section's, for the page switch), as the mod words it
+        const int mod = menu_page_mod(menu);
+        if (mod < 0)
+            return L"";
+        const MenuMod& m = menu.mods[static_cast<size_t>(mod)];
+        const std::vector<MenuItem> items = menu_page_items(menu);
+        const int at = std::clamp(menu.selected, 0, static_cast<int>(items.size()) - 1);
+        const int k = menu_mod_entry(items[at]);
+        if (k >= 0 && k < static_cast<int>(m.settings.size())) {
+            const mod_api::ModSetting& s = m.settings[static_cast<size_t>(k)];
+            if (!s.help.empty())
+                return s.help;
+            if (s.section >= 0)
+                return m.settings[static_cast<size_t>(s.section)].help;
+        }
+        return lang::trf(L"{mod}'s own settings: they change as the mod reads them", {{L"mod", m.name}});
+    }
     const MenuItem section = menu_section(menu);
     // The optimizer's detail on the Resolution card (it sets the focus size too, but it is started there).
     if (section == MenuItem::HeadResolution && !menu.optimizeDetail.empty())
@@ -543,7 +646,7 @@ std::wstring menu_subtitle(const SettingsMenu& menu) {
         return lang::tr(L"NVIDIA DLSS, run by Sim-QVFR through NVIDIA's NGX: changes apply at once");
     if (section == MenuItem::HeadNr)
         return lang::tr(L"NVIDIA DLSS neural rendering, your own nvngx_dlssnr.dll (experimental)");
-    return section == MenuItem::HeadCheeky || section == MenuItem::HeadFg ? cheeky_version_label(menu.cheeky.version) : L"";
+    return L"";
 }
 
 bool menu_key(SettingsMenu& menu, MenuKey key) {
@@ -581,7 +684,15 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
     }
     if (menu_item_is_header(item))  // never selected by the keys; a stale index lands here at most
         return false;
-    CheekySettings& c = menu.cheeky.values;
+    if (const int k = menu_mod_entry(item); k >= 0) {  // a mod's own setting: its values, written by the layer
+        const int mod = menu_page_mod(menu);
+        if (mod < 0 || k >= static_cast<int>(menu.mods[static_cast<size_t>(mod)].settings.size()))
+            return false;
+        if (!mod_key(menu.mods[static_cast<size_t>(mod)], static_cast<size_t>(k), key == MenuKey::Right ? 1 : -1))
+            return false;
+        menu.modChanged = mod;
+        return true;
+    }
     const int step = key == MenuKey::Right ? 1 : -1;
     DlssSettings& dl = menu.values.dlss;
     if (bool* flag = nr_flag(menu.values.nr, item)) {
@@ -614,6 +725,7 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
     }
     case MenuItem::DlssOn: dl.on = !dl.on; return true;
     case MenuItem::DlssUpscaler: dl.upscaler = dl.upscaler == 1 ? 0 : 1; return true;
+    case MenuItem::DlssFsrVersion: dl.fsrVersion = dl.fsrVersion == 3 ? 0 : 3; return true;
     case MenuItem::DlssFocusMode: {  // DLAA, then each smaller render (no wrap)
         const int before = dl.focusScale;
         dl.focusScale = dlss_choice_step(kDlssFocusModes, dl.focusScale, step);
@@ -640,31 +752,6 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
                                       : dlss_choice_step(kDlssLightGlow, dl.lightGlow, step);
         return dl.lightGlow != before;
     }
-    case MenuItem::CheekyProcessing: c.processing = !c.processing; return true;
-    case MenuItem::CheekyOuterDlaa: c.outerDlaa = !c.outerDlaa; return true;
-    case MenuItem::CheekyOuterScale: {
-        const int before = c.outerScale;
-        c.outerScale = std::clamp(c.outerScale + step * kCheekyScaleStep, kCheekyScaleMin, kCheekyScaleMax);
-        return c.outerScale != before;
-    }
-    case MenuItem::CheekyOuterPreset: c.outerPreset = cheeky_preset_step(c.outerPreset, step, false); return true;
-    case MenuItem::CheekyFocusPreset: c.focusPreset = cheeky_preset_step(c.focusPreset, step, true); return true;
-    case MenuItem::CheekySupersampling: {
-        const int before = c.supersampling;
-        c.supersampling = std::clamp(c.supersampling + step * kCheekySupersamplingStep, kCheekySupersamplingMin,
-                                     kCheekySupersamplingMax);
-        return c.supersampling != before;
-    }
-    case MenuItem::CheekyMotionFix: c.motionFix = !c.motionFix; return true;
-    case MenuItem::CheekyNr: c.nr = !c.nr; return true;
-    case MenuItem::CheekyNrPreset: c.nrPreset = ((c.nrPreset + step) % (kCheekyNrPresetMax + 1) + kCheekyNrPresetMax + 1) %
-                                                (kCheekyNrPresetMax + 1);
-        return true;
-    case MenuItem::CheekyNrPasses: {
-        const int before = c.nrPasses;
-        c.nrPasses = std::clamp(c.nrPasses + step, 1, kCheekyNrPassesMax);
-        return c.nrPasses != before;
-    }
     case MenuItem::HelmetDepth: {  // far (0), then 3 cm on: 1 cm a step up close, 5 cm from 20 cm
         int& d = menu.values.helmet.depth;
         const int before = d;
@@ -687,26 +774,6 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         menu.values.helmet.visor = static_cast<VisorPosition>(std::clamp(before + step, 0, 2));
         return static_cast<int>(menu.values.helmet.visor) != before;
     }
-    case MenuItem::FgRelease: {  // never, capture, generated (no wrap)
-        const int before = cheeky_fg_release_index(c.fgRelease);
-        c.fgRelease = kCheekyFgReleasePoints[std::clamp(before + step, 0, 2)];
-        return cheeky_fg_release_index(c.fgRelease) != before;
-    }
-    case MenuItem::FgOn: c.fg = !c.fg; return true;
-    case MenuItem::FgBorder: c.fgBorder = !c.fgBorder; return true;
-    case MenuItem::FgMultiplier:
-    case MenuItem::FgSize:
-    case MenuItem::FgScale:
-    case MenuItem::FgPeriphery: {
-        const Spec& sp = spec(item);
-        int& v = item == MenuItem::FgMultiplier ? c.fgMultiplier
-                 : item == MenuItem::FgSize     ? c.fgSize
-                 : item == MenuItem::FgScale    ? c.fgScale
-                                                : c.fgPeriphery;
-        const int before = v;
-        v = std::clamp(v + step * sp.step, sp.min, sp.max);
-        return v != before;
-    }
     default: break;
     }
     if (item == MenuItem::FocusCorridor) {  // on: the preset's shape, size and place (the player's kept); off: theirs back
@@ -727,13 +794,24 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
                              menu.launch.runtimeFocusHeight);
         return true;
     }
+    if (item == MenuItem::OwnFgAutomatic) {  // frame generation's mode: Off, Fixed 2x, Automatic (the ends hold)
+        MenuValues& mv = menu.values;
+        const int was = !mv.fgOn ? 0 : mv.fgAutomatic ? 2 : 1;
+        const int now = std::clamp(was + (key == MenuKey::Right ? 1 : -1), 0, 2);
+        if (now == was)
+            return false;
+        mv.fgOn = now > 0;
+        if (now > 0)
+            mv.fgAutomatic = now == 2;
+        return true;
+    }
     if (item == MenuItem::CarLightOn && menu.launch.carLightFlowOff)  // greyed: off while the optical flow runs
         return false;
     if (item == MenuItem::Outline || item == MenuItem::EyeTracking || item == MenuItem::Overlay || item == MenuItem::Clock ||
         item == MenuItem::Clock24 || item == MenuItem::Crop ||
         item == MenuItem::Helmet || item == MenuItem::HelmetDebug || item == MenuItem::HelmetDetail ||
         item == MenuItem::Shape || item == MenuItem::HotkeyFooter || item == MenuItem::CpuIsolateMain ||
-        item == MenuItem::Turbo || item == MenuItem::OwnFgAutomatic ||
+        item == MenuItem::Turbo ||
         item == MenuItem::ColorOn || item == MenuItem::CarLightOn || item == MenuItem::CarLightShadows ||
         item == MenuItem::CarLightDetail || item == MenuItem::CarLightReflections ||
         item == MenuItem::CarLightHeadlights || item == MenuItem::CarLightGround || item == MenuItem::CarLightNightVision ||
@@ -757,7 +835,6 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
                      : item == MenuItem::HotkeyFooter ? menu.values.hotkeyFooter
                      : item == MenuItem::CpuIsolateMain ? menu.values.cpuIsolateMain
                      : item == MenuItem::Turbo       ? menu.values.turbo
-                     : item == MenuItem::OwnFgAutomatic ? menu.values.fgAutomatic
                      : item == MenuItem::Shape       ? menu.values.shape.custom
                      : item == MenuItem::EyeTracking ? menu.values.eyeTracking
                      : item == MenuItem::Crop        ? menu.values.crop
@@ -811,6 +888,7 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.hotkeyFooter = ini_flag(ini, kHotkeyFooter);
     v.cpuIsolateMain = ini_flag(ini, kCpuIsolateMain);
     v.turbo = ini_flag(ini, kTurbo);
+    v.fgOn = ini_flag(ini, kFramegenOn);
     v.fgAutomatic = ini_flag(ini, kFramegenAutomatic);
     v.fgAutoBelow = ini_int(ini, kFramegenAutoBelow);
     v.fgAutoHeadroom = ini_int(ini, kFramegenAutoHeadroom);
@@ -823,8 +901,6 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.objectDetail = ini_int(ini, kObjectDetail);
     v.sharpen = ini_int(ini, kSharpenPercent);
     v.textureMatch = ini_int(ini, kPeripheryTextureMatch);
-    v.leafTrees = ini_int(ini, kLeafEdgesTrees);
-    v.leafFences = ini_int(ini, kLeafEdgesFences);
     v.color = read_color_grade(ini);
     v.carLight = read_car_lighting(ini);
     v.eyeOff = ini_int(ini, kEyeOff);
@@ -836,15 +912,10 @@ MenuValues read_menu_values(const wchar_t* ini) {
 }
 
 bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetail, bool focusQuads,
-                       bool sharpening, bool eyeOff, bool carLighting, bool focusCorridor, bool textureMatch, bool showcase,
-                       bool leafEdges) {
+                       bool sharpening, bool eyeOff, bool carLighting, bool focusCorridor, bool textureMatch, bool showcase) {
     bool ok = true;
     if (showcase)
         ok &= write(ini, kStock, v.stock ? 1 : 0);
-    if (leafEdges) {
-        ok &= write(ini, kLeafEdgesTrees, kLeafEdgesTrees.clamp(v.leafTrees));
-        ok &= write(ini, kLeafEdgesFences, kLeafEdgesFences.clamp(v.leafFences));
-    }
     if (textureMatch)
         ok &= write(ini, kPeripheryTextureMatch, kPeripheryTextureMatch.clamp(v.textureMatch));
     if (focusCorridor) {
@@ -894,6 +965,7 @@ bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetai
     ok &= write(ini, kHotkeyFooter, v.hotkeyFooter ? 1 : 0);
     ok &= write(ini, kCpuIsolateMain, v.cpuIsolateMain ? 1 : 0);
     ok &= write(ini, kTurbo, v.turbo ? 1 : 0);
+    ok &= write(ini, kFramegenOn, v.fgOn ? 1 : 0);  // (live: framegen_live_on; a launch with it off has no section)
     ok &= write(ini, kFramegenAutomatic, v.fgAutomatic ? 1 : 0);
     ok &= write(ini, kFramegenAutoBelow, v.fgAutoBelow);
     ok &= write(ini, kFramegenAutoHeadroom, v.fgAutoHeadroom);
@@ -1059,6 +1131,24 @@ MenuStats menu_stats(const SettingsMenu& menu) {
 std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     std::vector<std::wstring> notes;
     const MenuPage page = menu_page(menu);
+    if (page == MenuPage::Mod) {  // what turns the selected entry back on, as the launcher's card says it
+        const int mod = menu_page_mod(menu);
+        if (mod < 0)
+            return notes;
+        const MenuMod& m = menu.mods[static_cast<size_t>(mod)];
+        const std::vector<MenuItem> items = menu_page_items(menu);
+        const int k = menu_mod_entry(items[std::clamp(menu.selected, 0, static_cast<int>(items.size()) - 1)]);
+        if (k < 0 || k >= static_cast<int>(m.settings.size()) ||
+            mod_api::mod_setting_enabled(m.settings, static_cast<size_t>(k), m.values))
+            return notes;
+        const mod_api::ModSetting& s = m.settings[static_cast<size_t>(k)];
+        std::wstring why = mod_api::mod_condition_text(s.enableIf, m.settings);
+        if (why.empty() && s.section >= 0)
+            why = mod_api::mod_condition_text(m.settings[static_cast<size_t>(s.section)].enableIf, m.settings);
+        if (!why.empty())
+            notes.push_back(lang::trf(L"Available when {condition}.", {{L"condition", why}}));
+        return notes;
+    }
     const MenuItem section = menu_section(menu);
     if (section == MenuItem::HeadShowcase) {
         if (menu.values.stock && !menu.launch.stockBlocked.empty())
@@ -1068,11 +1158,8 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
             notes.push_back(L"The table counts each side from its first 1.5 s on: turn it off and on to start again");
         return notes;
     }
-    if (section == MenuItem::HeadCpu) {
-        if (menu.values.turbo && menu.cheeky.available && menu.cheeky.values.fg)
-            notes.push_back(lang::tr(L"Turbo mode stays off while frame generation is on"));
+    if (section == MenuItem::HeadCpu)
         return notes;
-    }
     if (page == MenuPage::Headset || page == MenuPage::Game)
         return notes;
     if (page == MenuPage::Color && section == MenuItem::HeadCarLight) {
@@ -1094,11 +1181,6 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
             notes.push_back(lang::tr(L"Not applied with focus_layer: the runtime shows the game's own periphery"));
         if (menu.values.color.on)
             notes.push_back(lang::tr(L"The whole view, periphery and focus alike; menus show as the game draws them"));
-        return notes;
-    }
-    if (section == MenuItem::HeadFg) {
-        if (menu.cheeky.values.fg)
-            notes.push_back(lang::tr(L"Needs OpenXR Toolkit's Turbo mode and other frame generation off"));
         return notes;
     }
     if (section == MenuItem::HeadDlss && menu.launch.ownDlss && menu.launch.dlssInGameChain) {
@@ -1132,15 +1214,24 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     }
     if (section == MenuItem::HeadNr) {
         const NrSettings& n = menu.values.nr;
+        if (!menu.launch.ownNr) {  // the page without its DLL: what it needs (the DLL's folder applies at the next launch)
+            notes.push_back(lang::tr(L"Needs your own nvngx_dlssnr.dll: choose it in the launcher's DLSS-NR card"));
+            notes.push_back(lang::tr(L"Then restart the game: its settings show here"));
+            return notes;
+        }
         if (n.on && !menu.values.dlss.on)
-            notes.push_back(lang::tr(L"Runs with DLSS on (Use DLSS, above): it takes DLSS's depth and motion"));
+            notes.push_back(lang::tr(L"Runs with DLSS on (Use DLSS, on the Picture page): it takes DLSS's depth and motion"));
         if (n.on)
             notes.push_back(lang::tr(L"Each view: 2 ms of GPU at least, about 2 ms and 130 MB a megapixel worked on"));
         if (n.on)
             notes.push_back(lang::tr(L"Preset, working sizes, coverage and order rebuild it: a short stutter"));
         return notes;
     }
-    if (section == MenuItem::HeadCheeky || section == MenuItem::HeadVision ||
+    if (section == MenuItem::HeadDlss && menu.launch.apiDlss && !menu.launch.ownDlss) {  // ACC's DLSS (four views)
+        notes.push_back(lang::tr(L"A preset change restarts DLSS for a moment (a short stutter)"));
+        return notes;
+    }
+    if (section == MenuItem::HeadVision ||
         (section == MenuItem::HeadDlss && !menu.launch.ownDlss))
         return notes;
     if (section == MenuItem::HeadFoveation) {
@@ -1224,12 +1315,44 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
     std::vector<MenuLine> lines;
     const std::vector<MenuItem> items = menu_page_items(menu);
     MenuValues v = menu.values;
-    const CheekySettings& c = menu.cheeky.values;
     const MenuFit fit = menu_fit(menu);
     const Words w{shown};  // the panel's language, or English for the log (layer/menu.cpp)
     const auto on_off = [&w](bool on) { return std::wstring(w.t(on ? I18N(L"On") : I18N(L"Off"))); };
+    const int mod = menu_page_mod(menu);
     for (size_t i = 0; i < items.size(); ++i) {
         MenuLine line;
+        if (mod >= 0 && (menu_mod_heading(items[i]) || menu_mod_entry(items[i]) >= 0)) {
+            // A mod's line: its label and value as the launcher's card shows them (the mod's own words).
+            const MenuMod& m = menu.mods[static_cast<size_t>(mod)];
+            line.selected = static_cast<int>(i) == menu.selected;
+            if (menu_mod_heading(items[i])) {
+                const int k = static_cast<int>(items[i]) - kMenuModHead0;
+                line.header = true;
+                line.selected = false;
+                line.label = k < static_cast<int>(m.settings.size()) ? m.settings[static_cast<size_t>(k)].label : m.name;
+                lines.push_back(line);
+                continue;
+            }
+            const size_t k = static_cast<size_t>(menu_mod_entry(items[i]));
+            if (k >= m.settings.size()) {
+                lines.push_back(line);
+                continue;
+            }
+            const mod_api::ModSetting& s = m.settings[k];
+            line.label = s.label;
+            if (s.kind == mod_api::ModSetting::Kind::Preset) {
+                const int at = mod_api::mod_preset_selected(s, m.values);
+                line.value = at >= 0 ? s.options[static_cast<size_t>(at)].label : std::wstring(w.t(I18N(L"Custom")));
+            } else {
+                const auto it = m.values.find(s.key);
+                const std::string value = it != m.values.end() && !it->second.empty() ? it->second : s.def;
+                line.value = s.kind == mod_api::ModSetting::Kind::Toggle ? on_off(value == "1")
+                                                                         : mod_api::mod_value_text(s, value);
+            }
+            line.disabled = !mod_api::mod_setting_enabled(m.settings, k, m.values);
+            lines.push_back(line);
+            continue;
+        }
         line.label = items[i] == MenuItem::DlssOn && fsr_runs(menu)        ? w.t(I18N(L"Use FSR"))
                      : items[i] == MenuItem::HeadDlss && fsr_runs(menu)    ? L"FSR"
                      : items[i] == MenuItem::FocusOffset && !v.eyeTracking ? w.t(I18N(L"Vertical position"))
@@ -1245,7 +1368,7 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         if (items[i] == MenuItem::Page) {
             const int pages = static_cast<int>(menu_pages(menu).size());
             line.value = w.f(I18N(L"{page}  {number} of {count}"),
-                             {{L"page", page_name(menu, menu_page(menu), w)},
+                             {{L"page", page_name(menu, menu_page(menu), w, std::clamp(menu.page, 0, pages - 1))},
                               {L"number", std::to_wstring(std::clamp(menu.page, 0, pages - 1) + 1)},
                               {L"count", std::to_wstring(pages)}});
         } else if (items[i] == MenuItem::Optimize)
@@ -1277,6 +1400,8 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = on_off(v.dlss.on);
         else if (items[i] == MenuItem::DlssUpscaler)
             line.value = v.dlss.upscaler == 1 ? L"AMD FSR" : L"NVIDIA DLSS";
+        else if (items[i] == MenuItem::DlssFsrVersion)
+            line.value = dlss_choice_name(kFsrVersions, v.dlss.fsrVersion);
         else if (items[i] == MenuItem::DlssFocusMode && fsr_runs(menu) && v.dlss.focusScale >= 100)
             line.value = w.t(I18N(L"Native AA"));
         else if (items[i] == MenuItem::DlssFocusMode)
@@ -1294,40 +1419,6 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         else if (items[i] == MenuItem::DlssLightGlow)  // under AMD FSR Low and High read as Off (they don't run there)
             line.value = w.t(fsr_runs(menu) ? dlss_choice_name(kFsrLightGlow, v.dlss.lightGlow)
                                             : dlss_choice_name(kDlssLightGlow, v.dlss.lightGlow));
-        else if (items[i] == MenuItem::FgOn)
-            line.value = on_off(c.fg);
-        else if (items[i] == MenuItem::FgMultiplier)
-            line.value = std::to_wstring(c.fgMultiplier) + L"x";
-        else if (items[i] == MenuItem::FgSize)
-            line.value = std::to_wstring(c.fgSize) + L"%";
-        else if (items[i] == MenuItem::FgScale)
-            line.value = std::to_wstring(c.fgScale) + L"%";
-        else if (items[i] == MenuItem::FgPeriphery)
-            line.value = std::to_wstring(c.fgPeriphery) + L"%";
-        else if (items[i] == MenuItem::FgBorder)
-            line.value = on_off(c.fgBorder);
-        else if (items[i] == MenuItem::FgRelease)
-            line.value = w.t(kCheekyFgReleaseNames[cheeky_fg_release_index(c.fgRelease)]);
-        else if (items[i] == MenuItem::CheekyProcessing)
-            line.value = on_off(c.processing);
-        else if (items[i] == MenuItem::CheekyOuterDlaa)
-            line.value = on_off(c.outerDlaa);
-        else if (items[i] == MenuItem::CheekyOuterScale)
-            line.value = std::to_wstring(c.outerScale) + L"%";
-        else if (items[i] == MenuItem::CheekyOuterPreset)
-            line.value = w.t(cheeky_preset_name(c.outerPreset));
-        else if (items[i] == MenuItem::CheekyFocusPreset)
-            line.value = w.t(cheeky_preset_name(c.focusPreset));
-        else if (items[i] == MenuItem::CheekySupersampling)
-            line.value = std::to_wstring(c.supersampling) + L"%";
-        else if (items[i] == MenuItem::CheekyMotionFix)
-            line.value = on_off(c.motionFix);
-        else if (items[i] == MenuItem::CheekyNr)
-            line.value = on_off(c.nr);
-        else if (items[i] == MenuItem::CheekyNrPreset)
-            line.value = w.t(kCheekyNrPresets[std::clamp(c.nrPreset, 0, kCheekyNrPresetMax)]);
-        else if (items[i] == MenuItem::CheekyNrPasses)
-            line.value = std::to_wstring(c.nrPasses);
         else if (items[i] == MenuItem::Outline)
             line.value = on_off(v.outline);
         else if (items[i] == MenuItem::FocusCorridor)
@@ -1394,7 +1485,7 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         else if (items[i] == MenuItem::Turbo)
             line.value = on_off(v.turbo);
         else if (items[i] == MenuItem::OwnFgAutomatic)
-            line.value = w.t(v.fgAutomatic ? I18N(L"Automatic") : I18N(L"Fixed 2x"));
+            line.value = w.t(!v.fgOn ? I18N(L"Off") : v.fgAutomatic ? I18N(L"Automatic") : I18N(L"Fixed 2x"));
         else if (items[i] == MenuItem::OwnFgBelow)  // fps at the headset's refresh, the share beside it
             line.value = menu.launch.refreshHz > 0
                              ? w.f(I18N(L"{fps} fps ({percent}%)"),
@@ -1457,9 +1548,7 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         else if (items[i] == MenuItem::FocusQuadDistance)
             line.value = std::to_wstring(focus_quad_metres(v.focusQuadStep)) + L" m";
         else if ((items[i] == MenuItem::Sharpening && v.sharpen == 0) ||
-                 (items[i] == MenuItem::TextureMatch && v.textureMatch == 0) ||
-                 (items[i] == MenuItem::LeafEdgesTrees && v.leafTrees == 0) ||
-                 (items[i] == MenuItem::LeafEdgesFences && v.leafFences == 0))
+                 (items[i] == MenuItem::TextureMatch && v.textureMatch == 0))
             line.value = w.t(I18N(L"Off"));
         else if (items[i] == MenuItem::EyeOff)
             line.value = w.t(v.eyeOff == 1   ? I18N(L"Left (right eye only)")

@@ -106,17 +106,11 @@ DXGI_FORMAT typed(DXGI_FORMAT f) {
     }
 }
 
-// The folder this module (the layer, or a test program) was loaded from.
+// The layer's folder (a check's or test's exe folder).
 std::wstring own_folder() {
-    HMODULE self = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&own_folder), &self))
-        return {};
-    wchar_t path[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
-    if (n == 0 || n == MAX_PATH)
-        return {};
-    return std::filesystem::path(std::wstring(path, n)).parent_path().wstring();
+    // The core's folder (log.h core_directory): the layer's, also from a game mod's DLL, where AMD's FSR DLLs
+    // ships beside it.
+    return simqvfr::core_directory();
 }
 
 std::wstring exe_folder() {
@@ -330,6 +324,13 @@ bool start(ID3D11Device* device, const wchar_t* dllFolder, Provider provider, st
 
 std::string providers() { return s.providers; }
 std::string provider_in_use() { return s.inUse; }
+void set_provider(Provider provider) {
+    s.provider = provider;
+    s.overrideId = 0;
+    s.inUse.clear();
+    if (bridge.started)
+        choose_provider();  // the override for the new choice from the runtime's list
+}
 std::wstring loaded_folder() { return rt.upscaler ? rt.folder : std::wstring(); }
 
 View* create(unsigned renderWidth, unsigned renderHeight, unsigned outputWidth, unsigned outputHeight, DXGI_FORMAT format,
@@ -479,6 +480,7 @@ bool start(ID3D11Device*, const wchar_t*, Provider, std::string& why) {
 }
 std::string providers() { return {}; }
 std::string provider_in_use() { return {}; }
+void set_provider(Provider) {}
 std::wstring loaded_folder() { return {}; }
 View* create(unsigned, unsigned, unsigned, unsigned, DXGI_FORMAT, bool, bool, unsigned& result, bool, bool) {
     result = 0;

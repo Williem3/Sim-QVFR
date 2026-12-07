@@ -1,8 +1,9 @@
 // xrEndFrame: the hook and end_frame, which hands each frame to the pipeline in use.
+#include <cstring>
 #include <mutex>
 #include <vector>
 
-#include "cheeky/cheeky_host.h"
+#include "games/qvfr_off.h"
 #include "log.h"
 #include "probe/cpu_load.h"
 #include "probe/cpu_placement.h"
@@ -12,9 +13,6 @@
 #include "probe/d3d12_trace.h"
 #include "probe/hang_watch.h"
 #include "probe/pass_census.h"
-#include "games/ace/fingerprint_gate.h"
-#include "games/ace/replay_probe.h"
-#include "games/qvfr_off.h"
 #include "probe/pix_capture.h"
 #include "probe/probe.h"
 #include "xr.h"
@@ -42,7 +40,6 @@ XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info)
         pacing.lastEnd = now;
     }
     osd_measure(info ? info->displayTime : 0);  // before the layer's own work in the frame
-    cheeky_frame();  // Cheeky's frame callback, after ACE's frame is recorded
     XrResult r;
     if (!cpu.realEndFrame) {
         r = end_frame(session, info);
@@ -58,6 +55,13 @@ XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info)
 }
 
 XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
+    // The session check dropped the game's mod mid-session (an anti-cheat came up): QVFR off from this frame, as a
+    // refused start leaves it, so the game's own frames go to the headset as it submits them.
+    if (games::qvfr_dropped() && (experiment.views4 || experiment.replayCompose)) {
+        experiment.views4 = experiment.views4Compose = experiment.views4ComposeD3D11 = experiment.replayCompose = false;
+        log_line("frame: QVFR off for the rest of the session (the game's mod was dropped): the game's frames go to the "
+                 "headset as it submits them");
+    }
     XrFrameEndInfo withMenu{};
     std::vector<const XrCompositionLayerBaseHeader*> menuLayers;
     hang_watch_stage("overlay and menu: before");
@@ -101,12 +105,15 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
     }
     if (experiment.passCensus)
         pass_census_frame_end();
-    if (experiment.replayProbe) {
-        replay_probe_frame_end();
-        if (experiment.apiPath && ace_fingerprints_take_notice())  // an ACE fingerprint failed while running
-            games::qvfr_off(games::QvfrOffReason::GameBuild,
-                            "an ACE fingerprint failed while running (the log's 'ace fingerprint:' line names it)");
-    }
+    if (experiment.replayProbe)
+        if (FocusImages* images = focus_images()) {
+            images->frame_end();
+            if (experiment.apiPath && images->take_off_notice())  // the game's QVFR turned itself off (ACE's fingerprints)
+                games::qvfr_off(games::QvfrOffReason::GameBuild,
+                                std::strcmp(game->info()->id, "ace") == 0
+                                    ? "an ACE fingerprint failed while running (the log's 'ace fingerprint:' line names it)"
+                                    : "the mod's focus images turned themselves off while running (its log lines say why)");
+        }
     {
         FramePartTimer part(FramePart::gameEnd);
         game->frame_end();

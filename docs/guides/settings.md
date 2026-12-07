@@ -107,12 +107,13 @@ These are off until you turn them on.
 - **Turbo mode** (all games; **Game › CPU** or the headset menu's Game page): the game stops waiting for the headset
   at the start of each frame and starts its next frame's work while the headset waits for its display slot. It can
   give more frames when the CPU limits them, perhaps with a little more latency. Don't turn on OpenXR Toolkit's
-  Turbo mode as well (the Launch checks tell you); it stays off while Cheeky's or VectorXR's frame generation is on.
+  Turbo mode as well (the Launch checks tell you); it stays off while VectorXR's frame generation is on.
 - **Eye off** (Le Mans Ultimate; **Headset**): for a player who sees with one eye. The chosen eye shows black and the
   game draws much less for it. With both eyes seeing, leave it at None.
 - **DLSS** (Le Mans Ultimate, Assetto Corsa EVO; NVIDIA RTX) **or FSR** (Le Mans Ultimate, other cards): see the
   [LMU guide](le-mans-ultimate.md#dlss-and-fsr) and the [ACE guide](assetto-corsa-evo.md#good-to-know).
-- **Foveated DLSS** (Assetto Corsa Competizione, NVIDIA RTX): see [ACC Foveated DLSS](acc-foveated-dlss.md).
+- **DLSS** (Assetto Corsa Competizione, NVIDIA RTX): DLAA on your side vision and DLSS on the sharp area, through ACC's
+  own DLSS; see the [ACC guide](assetto-corsa-competizione.md#dlss).
 
 ## Profiles
 

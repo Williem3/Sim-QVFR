@@ -1,3 +1,4 @@
+#include "../mod_api/mod_trust.h"
 #include "install.h"
 
 #include <algorithm>
@@ -40,8 +41,16 @@ std::wstring version_folder(const std::wstring& version) {
     return out.empty() ? L"previous" : out;
 }
 
-bool download(const std::string& url, const fs::path& file, unsigned long long size,
-              const std::function<void(const InstallProgress&)>& progress, std::wstring& error) {
+std::map<std::wstring, std::string> read_hash_list(const fs::path& file) {
+    std::string text;
+    return read_file(file.wstring(), text) ? parse_sha256_list(text) : std::map<std::wstring, std::string>{};
+}
+
+}  // namespace
+
+bool download_asset(const std::string& url, const std::wstring& fileText, unsigned long long size,
+                    const std::function<void(const InstallProgress&)>& progress, std::wstring& error) {
+    const fs::path file = fileText;
     const std::wstring wide = widen(url);
     URL_COMPONENTS parts{sizeof(parts)};
     wchar_t host[256] = {}, path[2048] = {};
@@ -109,11 +118,14 @@ bool download(const std::string& url, const fs::path& file, unsigned long long s
 }
 
 // Windows' own tar.exe (System32) unpacks the zip; nothing is run from the download.
-bool unpack(const fs::path& zip, const fs::path& into, std::wstring& error) {
+bool unpack_zip(const std::wstring& zipText, const std::wstring& intoText, std::wstring& error) {
+    const fs::path zip = zipText, into = intoText;
     wchar_t system[MAX_PATH] = {};
     GetSystemDirectoryW(system, MAX_PATH);
     const fs::path tar = fs::path(system) / L"tar.exe";
-    std::wstring command = L"\"" + tar.wstring() + L"\" -xf \"" + zip.wstring() + L"\" -C \"" + into.wstring() + L"\"";
+    // -m: the files' times aren't restored. On an exFAT or FAT32 drive tar can't set them, and exits 1 although every
+    // file was written.
+    std::wstring command = L"\"" + tar.wstring() + L"\" -m -xf \"" + zip.wstring() + L"\" -C \"" + into.wstring() + L"\"";
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(tar.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, into.c_str(), &si, &pi)) {
@@ -134,12 +146,6 @@ bool unpack(const fs::path& zip, const fs::path& into, std::wstring& error) {
     return true;
 }
 
-std::map<std::wstring, std::string> read_hash_list(const fs::path& file) {
-    std::string text;
-    return read_file(file.wstring(), text) ? parse_sha256_list(text) : std::map<std::wstring, std::string>{};
-}
-
-}  // namespace
 
 std::map<std::wstring, std::string> parse_sha256_list(const std::string& text) {
     std::map<std::wstring, std::string> out;
@@ -166,11 +172,68 @@ std::map<std::wstring, std::string> parse_sha256_list(const std::string& text) {
     return out;
 }
 
+bool mod_path(const std::wstring& path) { return _wcsnicmp(path.c_str(), L"mods\\", 5) == 0; }
+
+std::vector<std::wstring> first_party_mod_files(const std::wstring& folderText) {
+    std::vector<std::wstring> out;
+    const fs::path mods = fs::path(folderText) / L"mods";
+    std::error_code ec;
+    for (fs::directory_iterator it(mods, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e;
+        const std::wstring id = it->path().filename().wstring();
+        if (!it->is_directory(e) || it->is_symlink(e) || !mod_api::first_party_mod(id))
+            continue;
+        for (fs::recursive_directory_iterator f(it->path(), e), fend; !e && f != fend; f.increment(e)) {
+            std::error_code fe;
+            if (f->is_regular_file(fe) && !f->is_symlink(fe)) {
+                // Plain ASCII names only (Sim-QVFR's own files): a SHA256.txt line holds the path as bytes.
+                const std::wstring name = f->path().lexically_relative(mods).wstring();
+                if (!name.empty() && std::all_of(name.begin(), name.end(), [](wchar_t c) { return c >= 0x20 && c < 0x7f; }))
+                    out.push_back(L"mods\\" + name);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool lists_mods(const std::map<std::wstring, std::string>& release) {
+    for (const auto& [path, hash] : release)
+        if (mod_path(path))
+            return true;
+    return false;
+}
+
+std::string merge_hash_lists(const std::string& release, const std::string& keptMods) {
+    // Each line as written, kept or not by its path (the same reading as parse_sha256_list).
+    const auto lines = [](const std::string& text, bool mods) {
+        std::string out;
+        size_t at = 0;
+        while (at < text.size()) {
+            const size_t end = std::min(text.find('\n', at), text.size());
+            std::string line = text.substr(at, end - at);
+            at = end + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+                line.pop_back();
+            if (line.size() <= 66 || line.compare(64, 2, "  ") != 0)
+                continue;
+            std::wstring path = widen(line.substr(66));
+            std::replace(path.begin(), path.end(), L'/', L'\\');
+            if (mod_path(path) == mods)
+                out += line + "\r\n";
+        }
+        return out;
+    };
+    return lines(release, false) + lines(keptMods, true);
+}
+
 std::vector<InstallStep> plan_install(const std::map<std::wstring, std::string>& release,
                                       const std::map<std::wstring, std::string>& oldRelease,
-                                      const std::function<std::string(const std::wstring&)>& current) {
+                                      const std::function<std::string(const std::wstring&)>& current, bool keepMods) {
     std::vector<InstallStep> out;
     for (const auto& [path, hash] : release) {
+        if (keepMods && mod_path(path))
+            continue;  // each mod is installed and updated on its own (mod_update.h)
         InstallStep step{path, InstallAction::Add};
         const std::string now = lower(current(path));
         if (_wcsicmp(path.c_str(), kSettingsFile) == 0) {
@@ -202,9 +265,43 @@ bool packaged_install(const std::wstring& folder) {
     return fs::exists(fs::path(folder) / L"VERSION.txt", ec) && fs::exists(fs::path(folder) / kHashList, ec);
 }
 
+bool sync_apps_version(const std::wstring& folder, const std::wstring& version, const wchar_t* key) {
+    const std::wstring shown = version.substr(0, version.find(L" ("));  // "2.0.0-nightly (abc1234)" -> "2.0.0-nightly"
+    if (shown.empty() || shown == L"dev" || folder.empty())
+        return false;
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &k) != ERROR_SUCCESS)
+        return false;  // not installed (a portable copy)
+    const auto read = [k](const wchar_t* name) {
+        wchar_t buffer[1024] = {};
+        DWORD size = sizeof(buffer) - sizeof(wchar_t), type = 0;
+        if (RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<BYTE*>(buffer), &size) != ERROR_SUCCESS ||
+            (type != REG_SZ && type != REG_EXPAND_SZ))
+            return std::wstring();
+        return std::wstring(buffer);
+    };
+    const auto bare = [](std::wstring path) {  // "C:\...\Sim-QVFR\" and "c:/.../sim-qvfr" name the same folder
+        std::replace(path.begin(), path.end(), L'/', L'\\');
+        while (path.size() > 3 && path.back() == L'\\')
+            path.pop_back();
+        return path;
+    };
+    const std::wstring location = bare(read(L"InstallLocation")), mine = bare(folder);
+    bool wrote = false;
+    if (!location.empty() &&
+        CompareStringOrdinal(location.c_str(), -1, mine.c_str(), -1, TRUE) == CSTR_EQUAL &&  // this install's entry
+        read(L"DisplayVersion") != shown) {
+        wrote = RegSetValueExW(k, L"DisplayVersion", 0, REG_SZ, reinterpret_cast<const BYTE*>(shown.c_str()),
+                               static_cast<DWORD>((shown.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    }
+    RegCloseKey(k);
+    return wrote;
+}
+
 InstallResult install_release(const std::wstring& folderText, const std::string& url, const std::string& sha256,
                               unsigned long long size, const std::wstring& oldVersion,
-                              const std::function<void(const InstallProgress&)>& progress) {
+                              const std::function<void(const InstallProgress&)>& progress, bool dropOld,
+                              bool requireSigned) {
     InstallResult r;
     const fs::path folder = folderText, update = folder / L"update", staged = update / L"staged";
     std::error_code ec;
@@ -218,7 +315,7 @@ InstallResult install_release(const std::wstring& folderText, const std::string&
 
     // 1. Download, and the zip as GitHub has it.
     progress({tr(L"Downloading"), 0});
-    if (!download(url, zip, size, progress, r.error))
+    if (!download_asset(url, zip.wstring(), size, progress, r.error))
         return r;
     progress({tr(L"Checking the download"), 1});
     if (lower(sha256_file(zip.c_str())) != lower(sha256)) {
@@ -227,13 +324,37 @@ InstallResult install_release(const std::wstring& folderText, const std::string&
     }
     // 2. Unpacked, each file as its SHA256.txt says.
     progress({tr(L"Unpacking"), 0});
-    if (!unpack(zip, staged, r.error))
+    if (!unpack_zip(zip.wstring(), staged.wstring(), r.error))
         return r;
-    return install_staged(folder.wstring(), staged.wstring(), oldVersion, progress);
+    return install_staged(folder.wstring(), staged.wstring(), oldVersion, progress, dropOld, requireSigned);
+}
+
+std::wstring unofficial_binary(const std::wstring& staged, const std::vector<std::wstring>& relative) {
+    for (const std::wstring& path : relative) {
+        const mod_api::ModFacts facts = mod_api::read_mod_facts((fs::path(staged) / path).wstring());
+        if (!facts.signatureTrusted || !mod_api::official_thumbprint(facts.thumbprint))
+            return path;
+    }
+    return {};
+}
+
+std::vector<std::wstring> plan_drop(const std::map<std::wstring, std::string>& release,
+                                    const std::map<std::wstring, std::string>& oldRelease,
+                                    const std::function<std::string(const std::wstring&)>& current) {
+    std::vector<std::wstring> out;
+    for (const auto& [path, hash] : oldRelease) {
+        if (release.count(path) || _wcsicmp(path.c_str(), L"sim-qvfr.ini") == 0)
+            continue;
+        const std::string now = current(path);
+        if (!now.empty() && now == hash)  // still the old release's: not the user's
+            out.push_back(path);
+    }
+    return out;
 }
 
 InstallResult install_staged(const std::wstring& folderText, const std::wstring& stagedText, const std::wstring& oldVersion,
-                             const std::function<void(const InstallProgress&)>& progress) {
+                             const std::function<void(const InstallProgress&)>& progress, bool dropOld,
+                             bool requireSigned) {
     InstallResult r;
     const fs::path folder = folderText, staged = stagedText;
     const fs::path backup = folder / L"update" / (L"backup-" + version_folder(oldVersion));
@@ -252,12 +373,59 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
             return r;
         }
     }
-    // 3. What to replace, add and keep.
+    // A nightly launcher's: only a package Sim-QVFR signed (the launcher, the layer, every mod DLL it lists).
+    if (requireSigned) {
+        std::vector<std::wstring> binaries;
+        for (const auto& [path, hash] : release) {
+            (void)hash;
+            if (_wcsicmp(path.c_str(), L"sim-qvfr-launcher.exe") == 0 || _wcsicmp(path.c_str(), L"layer\\sim-qvfr.dll") == 0 ||
+                (path.rfind(L"mods\\", 0) == 0 && _wcsicmp(fs::path(path).extension().c_str(), L".dll") == 0))
+                binaries.push_back(path);
+        }
+        const std::wstring bad = unofficial_binary(staged.wstring(), binaries);
+        if (!bad.empty()) {
+            r.error = trf(L"{file} in the release isn’t signed by Sim-QVFR: this launcher installs only signed releases",
+                          {{L"file", bad}});
+            return r;
+        }
+    }
+    // 3. What to replace, add and keep. Over an install with its own mods, mods\ stays exactly as it is (each mod is
+    // installed and updated on its own) and the new list keeps the old one's mods\ lines. Going back to stable
+    // (dropOld) moves the nightly's mods into the backup as before.
     const std::map<std::wstring, std::string> oldRelease = read_hash_list(folder / kHashList);
-    std::vector<InstallStep> plan = plan_install(release, oldRelease, [&](const std::wstring& path) {
-        return fs::exists(folder / path, ec) ? sha256_file((folder / path).c_str()) : std::string();
-    });
+    const bool keepMods = !dropOld && lists_mods(oldRelease);
+    std::vector<InstallStep> plan = plan_install(
+        release, oldRelease,
+        [&](const std::wstring& path) { return fs::exists(folder / path, ec) ? sha256_file((folder / path).c_str()) : std::string(); },
+        keepMods);
     plan.push_back({kHashList, fs::exists(folder / kHashList, ec) ? InstallAction::Replace : InstallAction::Add});  // last: the new list
+    fs::path listSource = staged / kHashList;
+    if (keepMods) {
+        std::string newText, oldText;
+        listSource = folder / L"update" / L"SHA256.next.txt";
+        fs::create_directories(listSource.parent_path(), ec);
+        if (!read_file((staged / kHashList).wstring(), newText) || !read_file((folder / kHashList).wstring(), oldText) ||
+            !write_file(listSource.wstring(), merge_hash_lists(newText, oldText))) {
+            r.error = tr(L"couldn't write the new SHA256.txt");
+            return r;
+        }
+    }
+    std::vector<std::wstring> drop =
+        dropOld ? plan_drop(release, oldRelease,
+                            [&](const std::wstring& path) {
+                                return fs::exists(folder / path, ec) ? lower(sha256_file((folder / path).c_str())) : std::string();
+                            })
+                : std::vector<std::wstring>{};
+    // Going back to stable: Sim-QVFR's own mods as installed (a core-only nightly's list names none: each came from its
+    // own release) go into the backup too, every file of mods\<id>, and the backup's list gets their lines, so About's
+    // Go back (restore_backup) brings them back as they were. Community mods stay where they are.
+    std::vector<std::wstring> ownMods;
+    if (dropOld)
+        for (const std::wstring& path : first_party_mod_files(folder.wstring()))
+            if (std::find(drop.begin(), drop.end(), path) == drop.end()) {
+                drop.push_back(path);
+                ownMods.push_back(path);
+            }
 
     // 4. Old files into the backup, new ones in place; on a failure, everything back as it was.
     progress({tr(L"Installing"), 0});
@@ -273,7 +441,7 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
         }
         if (s.action == InstallAction::Same)
             continue;
-        const fs::path target = folder / s.path, source = staged / s.path;
+        const fs::path target = folder / s.path, source = s.path == kHashList ? listSource : staged / s.path;
         fs::create_directories(target.parent_path(), ec);
         if (s.action == InstallAction::Replace) {
             fs::create_directories((backup / s.path).parent_path(), ec);
@@ -296,6 +464,17 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
         if (s.action == InstallAction::Add)
             added.push_back(s.path);
     }
+    // Another channel's: the old release's own files it lacks, into the backup too (plan_drop).
+    for (size_t i = 0; i < drop.size() && ok; ++i) {
+        fs::create_directories((backup / drop[i]).parent_path(), ec);
+        if (!MoveFileExW((folder / drop[i]).c_str(), (backup / drop[i]).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            r.error = trf(L"couldn't move {file} aside (error {code}): is it in use?",
+                          {{L"file", drop[i]}, {L"code", std::to_wstring(GetLastError())}});
+            ok = false;
+            break;
+        }
+        moved.push_back(drop[i]);
+    }
     if (!ok) {
         for (const std::wstring& path : added)
             DeleteFileW((folder / path).c_str());
@@ -304,7 +483,32 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
             MoveFileExW((backup / path).c_str(), (folder / path).c_str(), MOVEFILE_REPLACE_EXISTING);
         }
         r.replaced = r.added = r.kept = 0;
+        if (keepMods)
+            fs::remove(listSource, ec);
         return r;
+    }
+    if (keepMods)
+        fs::remove(listSource, ec);
+    if (!ownMods.empty()) {  // the mods moved into the backup on its list, as package.ps1 writes one
+        std::string lines;
+        for (const std::wstring& path : ownMods) {
+            std::string slashed;  // ASCII (first_party_mod_files), forward slashes
+            for (const wchar_t c : path)
+                slashed += c == L'\\' ? '/' : static_cast<char>(c);
+            lines += lower(sha256_file((backup / path).c_str())) + "  " + slashed + "\r\n";
+        }
+        std::string text;
+        read_file((backup / kHashList).wstring(), text);
+        if (!text.empty() && text.back() != '\n')
+            text += "\r\n";
+        write_file((backup / kHashList).wstring(), text + lines);
+        // Their folders, now empty, go too (stable starts with no trace of them; Go back makes them again).
+        for (const std::wstring& path : ownMods) {
+            const fs::path id = folder / fs::path(path).parent_path();
+            for (fs::path dir = id; dir != folder / L"mods" && dir.has_parent_path(); dir = dir.parent_path())
+                if (!fs::remove(dir, ec))  // only an empty folder is removed
+                    break;
+        }
     }
     r.ok = true;
     return r;
@@ -364,12 +568,14 @@ bool find_backup(const std::wstring& folderText, Backup& backup) {
 std::vector<RestoreStep> plan_restore(const std::map<std::wstring, std::string>& backupRelease,
                                       const std::map<std::wstring, std::string>& release,
                                       const std::function<bool(const std::wstring&)>& inBackup,
-                                      const std::function<std::string(const std::wstring&)>& current) {
-    std::map<std::wstring, bool> paths;  // both lists' files, once
+                                      const std::function<std::string(const std::wstring&)>& current, bool keepMods) {
+    std::map<std::wstring, bool> paths;  // both lists' files, once (mods\ left alone with keepMods)
     for (const auto& [path, hash] : backupRelease)
-        paths[path] = true;
+        if (!keepMods || !mod_path(path))
+            paths[path] = true;
     for (const auto& [path, hash] : release)
-        paths[path] = true;
+        if (!keepMods || !mod_path(path))
+            paths[path] = true;
     std::vector<RestoreStep> out;
     for (const auto& [path, unused] : paths) {
         if (_wcsicmp(path.c_str(), kSettingsFile) == 0 || _wcsicmp(path.c_str(), kHashList) == 0)
@@ -424,13 +630,26 @@ InstallResult restore_backup(const std::wstring& folderText, const Backup& backu
             return r;
         }
     }
+    // A release in place with its own mods: mods\ stays as it is (each mod is updated and gone back on its own), and the
+    // list put back keeps the release in place's mods\ lines.
     const std::map<std::wstring, std::string> release = read_hash_list(folder / kHashList);
+    const bool keepMods = lists_mods(release);
     std::vector<RestoreStep> plan = plan_restore(
         backupRelease, release, [&](const std::wstring& path) { return fs::is_regular_file(from / path, ec); },
         [&](const std::wstring& path) {
             return fs::exists(folder / path, ec) ? sha256_file((folder / path).c_str()) : std::string();
-        });
+        },
+        keepMods);
     plan.push_back({kHashList, RestoreAction::Restore});  // last: the backup's list
+    const fs::path mergedList = folder / L"update" / L"SHA256.next.txt";
+    if (keepMods) {
+        std::string backupText, releaseText;
+        if (!read_file((from / kHashList).wstring(), backupText) || !read_file((folder / kHashList).wstring(), releaseText) ||
+            !write_file(mergedList.wstring(), merge_hash_lists(backupText, releaseText))) {
+            r.error = tr(L"couldn't write the new SHA256.txt");
+            return r;
+        }
+    }
 
     // The release in place into its own backup, the old files back; on a failure, everything back as it was.
     progress({tr(L"Going back"), 0});
@@ -457,6 +676,16 @@ InstallResult restore_backup(const std::wstring& folderText, const Backup& backu
                 break;
             movedOut.push_back(s.path);
         }
+        if (keepMods && s.path == kHashList) {
+            // The merged list (the backup's keeps its own, removed with the backup below).
+            if (!(ok = MoveFileExW(mergedList.c_str(), (folder / s.path).c_str(), MOVEFILE_REPLACE_EXISTING) != 0)) {
+                r.error = trf(L"couldn't move {file} (error {code}): is it in use?",
+                              {{L"file", s.path}, {L"code", std::to_wstring(GetLastError())}});
+                break;
+            }
+            ++r.replaced;
+            continue;
+        }
         if (s.action == RestoreAction::Restore) {
             if (!(ok = move(from / s.path, folder / s.path, s.path)))
                 break;
@@ -464,6 +693,8 @@ InstallResult restore_backup(const std::wstring& folderText, const Backup& backu
             ++r.replaced;
         }
     }
+    if (keepMods)
+        fs::remove(mergedList, ec);
     if (!ok) {
         for (auto it = movedIn.rbegin(); it != movedIn.rend(); ++it)
             MoveFileExW((folder / *it).c_str(), (from / *it).c_str(), MOVEFILE_REPLACE_EXISTING);

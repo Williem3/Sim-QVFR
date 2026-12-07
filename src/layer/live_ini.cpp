@@ -12,12 +12,11 @@
 #include <utility>
 
 #include "probe/cpu_isolation.h"
-#include "cheeky/cheeky_host.h"
-#include "cheeky/cheeky_settings.h"
 #include "input/hotkeys.h"
 #include "ini.h"
 #include "lang.h"
 #include "log.h"
+#include "mod_api/mod_loader.h"
 #include "quad/focus_shape.h"
 #include "quad/fov_crop.h"
 #include "quad/helmet.h"
@@ -27,10 +26,9 @@
 #include "quad/showcase.h"
 #include "xr.h"
 #include "dev_build.h"
+#include "layer/ini_diff.h"
 #include "layer/layer.h"
 #include "layer/config.h"
-#include "probe/focus_ngx.h"
-#include "games/ace/replay_probe.h"
 
 namespace simqvfr::layer {
 
@@ -68,8 +66,44 @@ void live_resolution(const LiveSettings& l) {
                          : "");
 }
 
+// Frame generation's live keys (framegen_live_*: each logs its own change). Alone when nothing else changed
+// (IniSnapshot::framegenOnly).
+void live_apply_framegen(const LiveSettings& l) {
+    framegen_note_ini_applied();
+    if (experiment.framegen) {  // Automatic 2x's settings and the reactive threshold (their own lines when they change)
+        framegen_live_on(l.fgOn);
+        framegen_live_automatic(l.fgAutomatic, l.fgAutoBelow, l.fgAutoHeadroom);
+        framegen_live_reactive(l.fgReactiveThreshold, l.fgReactiveBits, l.fgDebugReactive);
+        framegen_live_glass(l.fgGlassMode, l.fgGlassThreshold);
+        framegen_live_head_removal(l.fgHeadRemoval);
+        framegen_live_soft_blend(l.fgSoftBlend);
+    }
+}
+
+// The headset menu's view as a game composing its own box takes it (GameAdapter::live_view; a mod: SqvfrLiveView):
+// the sizes, the look and, for a game with GameFeatures::sharpening, its sharpening and colour correction.
+games::GameAdapter::LiveView live_view_of(const LiveSettings& l, const wchar_t* ini) {
+    const Views4Sizes wanted = views4_sizes(ini, l.focusFraction, l.focusFractionY);
+    games::GameAdapter::LiveView v;
+    v.periphery = wanted.outer;
+    v.focusX = l.focusFraction;
+    v.focusY = l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction;
+    v.density = wanted.density;
+    v.feather = l.feather;
+    v.cornerRadius = l.cornerRadius;
+    v.border = l.border;
+    std::memcpy(v.borderColor, l.borderColor, sizeof(v.borderColor));
+    v.gaze = l.gaze;
+    if (game_features().sharpening) {  // a game composing its own box sharpens and grades it itself (SCS, RF2)
+        v.sharpness = l.sharpen / 100.0;
+        color_grade_constants(l.color, v.grade);
+    }
+    return v;
+}
+
 // Live settings: applies the ini's live keys (LiveSettings). Called between display frames.
 void live_apply(const LiveSettings& l) {
+    live_apply_framegen(l);
     if (experiment.composing()) {  // the helmet: either compositor
         std::lock_guard guard(quad.mutex);
         if (!(helmetSettings == l.helmet))
@@ -119,8 +153,6 @@ void live_apply(const LiveSettings& l) {
     }
     if (experiment.turbo.exchange(l.turbo) != l.turbo)  // armed or disarmed at the game's next xrWaitFrame
         logf("live: turbo %s", l.turbo ? "asked for" : "off");
-    if (experiment.framegen)  // Automatic 2x's settings (its own line when they change)
-        framegen_live_automatic(l.fgAutomatic, l.fgAutoBelow, l.fgAutoHeadroom);
     if (car_lighting() != l.carLight) {
         set_car_lighting(l.carLight);
         logf("live: game lighting enhancement %s", car_lighting_log(l.carLight).c_str());
@@ -141,7 +173,8 @@ void live_apply(const LiveSettings& l) {
             logf("live: showcase: %s", stock ? "Stock (the eyes at the native size, no focus views)" : "QVFR");
         }
         if (experiment.replayCompose)
-            replay_probe_set_stock(stock);
+            if (FocusImages* images = focus_images())
+                images->set_stock(stock);
     }
     if (experiment.focusLayer == 2 && experiment.focusQuadDistance.exchange(l.focusQuadDistance) != l.focusQuadDistance)
         logf("live: focus_layer=2: the focus quads %d m out", l.focusQuadDistance);
@@ -152,8 +185,6 @@ void live_apply(const LiveSettings& l) {
     }
     if (experiment.views4 && game_features().objectDetail)
         game->qvfr_set_object_detail(l.objectDetail);  // the adapter logs a change
-    if (experiment.views4 && game_features().leafEdges)
-        game->qvfr_set_leaf_edges(l.leafTrees, l.leafFences);  // the game logs a change
     if (experiment.views4 && !experiment.views4EyeCamera)
         game->qvfr_set_live(experiment.box_x(l.focusFraction),
                         experiment.box_y(l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction),
@@ -168,6 +199,10 @@ void live_apply(const LiveSettings& l) {
         // The look, and the offset of the mode the menu edits (focus_offset.h: eye tracked or fixed).
         game->qvfr_set_focus_look(l.feather, l.cornerRadius, l.border, l.borderColor, l.offset.for_mode(l.gaze));
         game->qvfr_set_sharpness(l.sharpen / 100.0);  // [quad] sharpen_percent: CAS in the game's own composition
+        // Colour correction in the game's own composition, as a mod takes it: live_view's grade (mod ABI 1 since 2.0.1;
+        // RF2 reads only that). The whole view as an overlay game gets it, so a mod reading its sizes reads true ones.
+        if (!game->shows_overlay())
+            game->live_view(live_view_of(l, live.ini.c_str()));
     }
     if (experiment.views4 && game_features().gpuRegulator) { const Views4Sizes sizes = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY); game->qvfr_set_regulator(read_regulator(live.ini.c_str()), sizes.density); }
     if (experiment.views4 && !experiment.views4EyeCamera) {  // the focus mask: the shape as the compositor has it
@@ -179,25 +214,14 @@ void live_apply(const LiveSettings& l) {
                                       l.focusCorridorBlend, l.focusCorridorShow);
     }
     if (game->shows_overlay()) {
-        const Views4Sizes wanted = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY);
-        games::GameAdapter::LiveView v;
-        v.periphery = wanted.outer;
-        v.focusX = l.focusFraction;
-        v.focusY = l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction;
-        v.density = wanted.density;
-        v.feather = l.feather;
-        v.cornerRadius = l.cornerRadius;
-        v.border = l.border;
-        std::memcpy(v.borderColor, l.borderColor, sizeof(v.borderColor));
-        v.gaze = l.gaze;
-        game->live_view(v);
+        game->live_view(live_view_of(l, live.ini.c_str()));
     }
     logf("live: focus box %.0f%% x %.0f%%, feather %.0f%%, corners %.0f%%, outline %d, gaze %d, offset fixed %d deg, "
          "gaze %d deg, across fixed %d deg, gaze %d deg, gaze dead-zone %.1f deg",
          l.focusFraction * 100, experiment.focus_y() * 100, l.feather * 100, l.cornerRadius * 100, l.border ? 1 : 0,
          l.gaze ? 1 : 0, l.offset.fixed, l.offset.gaze, l.offset.fixedX, l.offset.gazeX, l.gazeDeadzone);
     logf("live: focus shape %ls", focus_shape_text(l.shape).c_str());
-    if (experiment.replayCompose) {
+    if (FocusImages* images = experiment.replayCompose ? focus_images() : nullptr) {
         // The API path: the focus views' pixels (focus density x box) and the box's size are live; ACE's eye size (the
         // periphery) is live from its launch size down to a quarter of it, above that at the next launch.
         const double boxX = experiment.box_x(l.focusFraction),
@@ -205,17 +229,17 @@ void live_apply(const LiveSettings& l) {
         const Views4Sizes wanted = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY);
         if (experiment.replayEyeShareX > 0 && experiment.replayEyeShareY > 0) {
             const double bx = std::clamp(boxX, 0.05, 0.6), by = std::clamp(boxY, 0.05, 0.6);
-            replay_probe_set_size(std::clamp(wanted.focus / experiment.replayEyeShareX / bx, 0.5, 12.0) * bx,
-                                  std::clamp(wanted.focusHeight / experiment.replayEyeShareY / by, 0.5, 12.0) * by, 0);
+            images->set_size(std::clamp(wanted.focus / experiment.replayEyeShareX / bx, 0.5, 12.0) * bx,
+                             std::clamp(wanted.focusHeight / experiment.replayEyeShareY / by, 0.5, 12.0) * by, 0);
         }
-        replay_probe_set_box(boxX, boxY);
+        images->set_box(boxX, boxY);
         // Periphery texture match; [experiment] replay_periphery_mip_bias (development builds) sets the mip levels
         // itself, in hundredths (-130: 1.3 levels sharper).
-        replay_probe_set_eye_texture_match(
+        images->set_eye_texture_match(
             l.textureMatch / 100.0,
             simqvfr::kDevBuild ? ini_signed(live.ini.c_str(), L"experiment", L"replay_periphery_mip_bias", 0) / 100.0 : 0.0);
         if (simqvfr::kDevBuild)  // diagnostic switches: development builds only (dev_build.h)
-            replay_probe_set_live_diag(GetPrivateProfileIntW(L"experiment", L"replay_live_diag", 0, live.ini.c_str()));
+            images->set_live_diag(GetPrivateProfileIntW(L"experiment", L"replay_live_diag", 0, live.ini.c_str()));
         if (simqvfr::kDevBuild) {  // the self-test's fixed head pose and capture burst (development builds)
             const wchar_t* ini = live.ini.c_str();
             dev_pose_set(GetPrivateProfileIntW(L"experiment", L"dev_pose", 0, ini) != 0,
@@ -226,7 +250,7 @@ void live_apply(const LiveSettings& l) {
         // The periphery: live below its launch size (ACE's eyes drawn into a smaller region of its launch-size targets).
         const double launchOuter = experiment.eyeScale > 0 ? experiment.eyeScale : 1.0;
         const double share = std::clamp(wanted.outer / launchOuter, 0.25, 1.0);
-        replay_probe_set_eye_scale(share);
+        images->set_eye_scale(share);
         logf("live: API path: the focus box and focus density apply now; the periphery at %.0f%% of its launch size (%.0f%% of "
              "the native eye, launched at %.0f%%)%s",
              share * 100, wanted.outer * 100, launchOuter * 100,
@@ -242,25 +266,59 @@ void live_apply(const LiveSettings& l) {
         log_line("live: debug_border without views4_compose starts at the next launch");
 }
 
-// Cheeky's runtime gets [cheeky]'s live settings and, in QVFR, the quad view roles (cheeky_settings.h).
-void cheeky_apply_settings(const CheekySettings& settings, bool gazeOn) {
-    if (!cheeky_running())
-        return;
-    CheekySettings c = settings;
-    c.fg = c.fg && game_features().frameGeneration;  // a game without it: off, whatever the ini says
-    cheeky_apply(cheeky_set_lines(c, experiment.views4, gazeOn, experiment.views4ComposeD3D11));
-}
-
-}  // namespace
-
-void cheeky_apply_ini() {
-    if (!live.ini.empty())
-        cheeky_apply_settings(read_cheeky_settings(live.ini.c_str()), read_live(live.ini.c_str()).gaze);
-}
-
-namespace {
-
 constexpr int64_t kLiveCheckMs = 250;
+// A headset menu step's write waits this long after the last step (a slider held or clicked through: one write, one
+// re-read, not one per step).
+constexpr uint64_t kMenuWriteDebounceMs = 500;
+
+// The ini's keys as the worker last read them (ini_diff.h), for the next read's comparison; on the worker only.
+struct KeysSeen {
+    std::wstring ini;
+    IniKeys keys;
+    bool known = false;
+} keysSeen;
+
+IniKeys read_ini_keys(const wchar_t* ini) {
+    HANDLE file = CreateFileW(ini, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return {};
+    std::string bytes;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < (64ll << 20)) {
+        bytes.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        if (!ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr))
+            read = 0;
+        bytes.resize(read);
+    }
+    CloseHandle(file);
+    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xFE) {
+        // UTF-16 LE (WritePrivateProfileString keeps a file's encoding): to UTF-8 for the comparison
+        const std::wstring_view wide(reinterpret_cast<const wchar_t*>(bytes.data() + 2), (bytes.size() - 2) / 2);
+        std::string utf8(static_cast<size_t>(WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                                                 nullptr, 0, nullptr, nullptr)),
+                         '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(),
+                            static_cast<int>(utf8.size()), nullptr, nullptr);
+        return ini_keys_of(utf8);
+    }
+    return ini_keys_of(bytes);
+}
+
+// This read's keys against the last read's: IniSnapshot::framegenOnly and changedKeys.
+void compare_keys(const std::wstring& ini, IniSnapshot& s) {
+    IniKeys now = read_ini_keys(ini.c_str());
+    if (keysSeen.known && keysSeen.ini == ini) {
+        const std::vector<std::string> changed = ini_changed_keys(keysSeen.keys, now);
+        s.framegenOnly = ini_framegen_only(changed);  // (nothing changed: only the write time; nothing to re-apply)
+        for (const std::string& k : changed)
+            s.changedKeys += (s.changedKeys.empty() ? "" : ", ") + k;
+        if (s.changedKeys.empty())
+            s.changedKeys = "none";
+    }
+    keysSeen = {ini, std::move(now), true};
+}
 
 // The headset menu's and overlay's language ([launcher] language, lang.h): from the launcher's own ini (SIM_QVFR_SETTINGS,
 // where its Language card writes, so a change reaches the running game), else the game's copy. Loaded here, on the ini
@@ -287,13 +345,15 @@ namespace {
 IniSnapshot read_snapshot(const wchar_t* ini) {
     IniSnapshot s;
     s.live = read_live(ini);
-    s.cheeky = read_cheeky_settings(ini);
     s.menu = read_menu_values(ini);
     s.menuPlacement = read_menu_placement(ini);
     s.osd = read_osd_placement(ini);
     s.clock = read_clock_placement(ini);
     s.hotkeys = read_hotkeys(ini);
     s.restartKeys = restart_keys(ini, experiment.views4);
+    for (const mod_api::LoadedModSettings& m : mod_api::loaded_mod_settings())
+        if (!m.settings.empty())
+            s.mods.emplace_back(m.id, mod_api::mod_values(ini, m.id, m.settings));
     return s;
 }
 
@@ -302,6 +362,15 @@ void ini_worker_loop() {
     for (;;) {
         iniWorker.wake.wait_for(lock, std::chrono::milliseconds(kLiveCheckMs),
                                 [] { return iniWorker.poke || !iniWorker.writes.empty(); });
+        // A menu step last in the queue waits out kMenuWriteDebounceMs from when it was queued (a newer step standing
+        // in for it restarts the wait); ini_worker_sync doesn't wait.
+        while (!iniWorker.flush && !iniWorker.writes.empty() && iniWorker.writes.back().kind == IniWrite::MenuStep) {
+            const uint64_t age = GetTickCount64() - iniWorker.writes.back().queuedMs;
+            if (age >= kMenuWriteDebounceMs)
+                break;
+            iniWorker.wake.wait_for(lock, std::chrono::milliseconds(kMenuWriteDebounceMs - age));
+        }
+        iniWorker.flush = false;
         iniWorker.poke = false;
         std::deque<QueuedIniWrite> writes;
         writes.swap(iniWorker.writes);
@@ -320,13 +389,22 @@ void ini_worker_loop() {
         WIN32_FILE_ATTRIBUTE_DATA attributes{};
         const bool stamped = !ini.empty() && GetFileAttributesExW(ini.c_str(), GetFileExInfoStandard, &attributes);
         const bool changed = stamped && (!writes.empty() || CompareFileTime(&attributes.ftLastWriteTime, &seen) != 0);
+        // The comparison's first keys: the ini as it stands while unchanged since its last read (the launch's), so the
+        // first menu step compares too; changed already, the first read applies everything.
+        if (stamped && !changed && (!keysSeen.known || keysSeen.ini != ini))
+            keysSeen = {ini, read_ini_keys(ini.c_str()), true};
         if (changed) {
             snapshot = read_snapshot(ini.c_str());
             snapshot->writesBefore = through;
+            compare_keys(ini, *snapshot);
         }
         lock.lock();
         iniWorker.writesDone = through;
         if (snapshot && ini == iniWorker.ini) {
+            if (iniWorker.ready && !iniWorker.ready->framegenOnly) {  // a read not applied yet had other keys changed
+                snapshot->framegenOnly = false;
+                snapshot->changedKeys = iniWorker.ready->changedKeys + "; then " + snapshot->changedKeys;
+            }
             iniWorker.ready = std::move(snapshot);
             iniWorker.written = attributes.ftLastWriteTime;
         }
@@ -340,31 +418,30 @@ void ini_worker_loop() {
 // launch is compared with the ini as the launch read it (read once, here).
 struct StintKey {
     MenuValues menu;
-    CheekySettings cheeky;
     bool operator==(const StintKey&) const = default;
 };
 std::optional<StintKey> stintKey;
 
-StintKey stint_key(MenuValues values, const CheekySettings& cheeky) {
+StintKey stint_key(MenuValues values) {
     values.overlay = {};
     values.clock = {};
     values.placement = {};
     values.hotkeyFooter = true;
     values.outline = false;
-    return {values, cheeky};
+    return {values};
 }
 
 }  // namespace
 
 void stint_key_init() {
     if (!stintKey && !live.ini.empty())
-        stintKey = stint_key(read_menu_values(live.ini.c_str()), read_cheeky_settings(live.ini.c_str()));
+        stintKey = stint_key(read_menu_values(live.ini.c_str()));
 }
 
 namespace {
 
 void stint_check(const IniSnapshot& s) {
-    const StintKey key = stint_key(s.menu, s.cheeky);
+    const StintKey key = stint_key(s.menu);
     if (stintKey && *stintKey == key)
         return;
     stintKey = key;  // without a key from the launch (a change before the first report): a new stint all the same
@@ -395,10 +472,11 @@ uint64_t ini_write_later(std::function<void()> write, IniWrite kind) {
     std::lock_guard guard(iniWorker.mutex);
     ini_worker_watch(live.ini, live.written);
     const uint64_t number = ++iniWorker.writesQueued;
+    const uint64_t queuedMs = GetTickCount64();
     if (kind != IniWrite::Once && !iniWorker.writes.empty() && iniWorker.writes.back().kind == kind)
-        iniWorker.writes.back() = {number, kind, std::move(write)};
+        iniWorker.writes.back() = {number, kind, std::move(write), queuedMs};
     else
-        iniWorker.writes.push_back({number, kind, std::move(write)});
+        iniWorker.writes.push_back({number, kind, std::move(write), queuedMs});
     iniWorker.wake.notify_one();
     return number;
 }
@@ -413,6 +491,7 @@ void ini_worker_sync() {
         return;
     const uint64_t want = ++iniWorker.requested;
     iniWorker.poke = true;
+    iniWorker.flush = true;
     iniWorker.wake.notify_one();
     if (!iniWorker.settled.wait_for(lock, kSyncLimit, [want] { return iniWorker.done >= want; }))
         log_line("live: the ini worker hadn't finished its writes after 2 s: going on (they finish later)");
@@ -434,10 +513,18 @@ void live_reload() {
     if (!s)
         return;
     stint_check(*s);
-    live_apply(s->live);
-    cheeky_apply_settings(s->cheeky, s->live.gaze);
-    if (const bool fg = cheeky_fg_set(s->cheeky); experiment.fgSet.exchange(fg) != fg)
-        logf("live: Cheeky's frame generation %s", fg ? "set to run (turbo stays off)" : "off");
+    if (s->framegenOnly) {  // frame generation's keys alone changed (a headset menu step on its sliders): it alone
+        live_apply_framegen(s->live);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            logf("live: frame generation's keys only (%s): frame generation re-applied (unchanged: focus not "
+                 "re-applied; logged once, the same each time after)",
+                 s->changedKeys.c_str());
+        }
+    } else {
+        live_apply(s->live);
+    }
     // (The SCS games run their QVFR in the D3D11 layer, views4 off: their own DLSS takes the settings too.)
     if ((experiment.views4 || game_features().layerMultiView) &&
         (game_features().sideLoadedDlss || game->qvfr_focus_dlss())) {
@@ -446,18 +533,21 @@ void live_reload() {
     }
     if (experiment.replayCompose && experiment.replayDlss)  // the API path: the two presets, live
     {
-        focus_ngx::set_presets(s->menu.dlss.eyePreset, s->menu.dlss.focusPreset);
+        // The eyes' preset applies when ACE next makes its DLSS (focus_ngx.h set_presets), not mid-session.
+        if (FocusImages* images = focus_images())
+            images->set_dlss_presets(s->menu.dlss.eyePreset, s->menu.dlss.focusPreset);
         static int scaleSent = 0;  // the Focus views mode, live
         if (scaleSent != s->menu.dlss.focusScale) {
             scaleSent = s->menu.dlss.focusScale;
             experiment.replayDlssFocusScale = scaleSent;
-            replay_probe_set_size(0, 0, scaleSent / 100.0);
+            if (FocusImages* images = focus_images())
+                images->set_size(0, 0, scaleSent / 100.0);
         }
     }
     menu_values_changed(*s);
     ab_values_changed(s->menu);
     menu_placement_changed(s->menuPlacement);
-    osd_placement_changed(s->osd, s->cheeky);
+    osd_placement_changed(s->osd);
     clock_placement_changed(s->clock);
     hotkeys_changed(s->hotkeys);
     if (s->restartKeys != live.restartKeys) {

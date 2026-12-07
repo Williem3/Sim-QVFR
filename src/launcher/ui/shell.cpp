@@ -28,16 +28,41 @@ const std::vector<Pane> kTabPages[kTabs] = {
     {Pane::Overview},
     {Pane::Picture},
     {Pane::Headset},
+    {Pane::ModTab3},  // a mod's own game's third to fifth tabs only (pane_shown)
+    {Pane::ModTab4},
+    {Pane::ModTab5},
     {Pane::Game, Pane::LmuGame},  // the second only for LMU (pane_shown)
     {Pane::Developer},
 };
 
 // English, as identities; tab_label() and the top bar show them through tr().
-constexpr const wchar_t* kTabLabels[kTabs] = {I18N(L"Overview"), I18N(L"Picture"), I18N(L"Headset"), I18N(L"Game"),
-                                                   I18N(L"Developer")};
+constexpr const wchar_t* kTabLabels[kTabs] = {I18N(L"Overview"), I18N(L"Picture"), I18N(L"Headset"), L"3", L"4", L"5",
+                                              I18N(L"Game"), I18N(L"Developer")};  // 3-5: a mod's tabs, by their names
 
-// A tab's colour (its shape, its underline): ink for Overview, then blue, red and yellow.
+// A mod's tab: its layout's page (null: not a mod's own tab).
+const ModPage* mod_tab(Tab tab) {
+    bool custom = false;
+    const ModPage* page = layout_page(tab, custom);
+    return custom ? page : nullptr;
+}
+
+// A mod's tab's colour (layout.json "color"): blue, red, green, orange, yellow.
+uint32_t mod_tab_color(int color) {
+    switch (color) {
+    case 1: return app.c->red;
+    case 2: return app.c->success;
+    case 3: return app.c->warning;
+    case 4: return app.c->yellow;
+    default: return app.c->blue;
+    }
+}
+
+}  // namespace
+
+// A tab's colour (its shape, its underline): ink for Overview, then blue, red and yellow; a mod's tab its own.
 uint32_t tab_color(Tab tab) {
+    if (const ModPage* page = mod_tab(tab))
+        return mod_tab_color(page->color);
     switch (tab) {
     case Tab::Picture: return app.c->blue;
     case Tab::Headset: return app.c->red;
@@ -47,17 +72,30 @@ uint32_t tab_color(Tab tab) {
     }
 }
 
-// A tab's shape, `s` across, centred at (cx, cy): an outlined square, a square, a circle, a triangle.
+// A tab's shape, `s` across, centred at (cx, cy): an outlined square, a square, a circle, a triangle; a mod's tab its own
+// (layout.json "icon": a square, a circle, a diamond or a ring).
 void tab_shape(Tab tab, float cx, float cy, float s) {
     const Color c = col(tab_color(tab));
+    if (const ModPage* page = mod_tab(tab)) {
+        switch (page->icon) {
+        case 1: app.canvas.circle(cx, cy, s / 2, c, true); break;
+        case 2: app.canvas.path("M5 0L10 5L5 10L0 5Z", {cx - s / 2, cy - s / 2, s, s}, 10, c, 0, true); break;
+        case 3: app.canvas.circle(cx, cy, s / 2 - 0.8f, c, false, 1.8f); break;
+        default: app.canvas.fill({cx - s / 2, cy - s / 2, s, s}, c); break;
+        }
+        return;
+    }
     switch (tab) {
     case Tab::Overview: app.canvas.stroke({cx - s / 2, cy - s / 2, s, s}, c, 1.6f); break;
     case Tab::Picture: app.canvas.fill({cx - s / 2, cy - s / 2, s, s}, c); break;
     case Tab::Headset: app.canvas.circle(cx, cy, s / 2, c, true); break;
     case Tab::Game: app.canvas.path("M0 10L5 0.5L10 10Z", {cx - s / 2, cy - s / 2, s, s}, 10, c, 0, true); break;
     case Tab::Developer: app.canvas.circle(cx, cy, s / 2, c, false, 1.6f); break;  // an outlined circle: not a player's
+    default: break;
     }
 }
+
+namespace {
 
 // The logo (brand_logo.h): with `compact`, the app icon's tile, `w` x `w`, centred on (x, y); otherwise the SQVFR
 // wordmark, its letters starting at x (in line with the games' abbreviations under it) and `w` wide, its baseline on y;
@@ -133,7 +171,11 @@ struct StatusNow {
     int tone = 0;  // badge's: 0 success, 1 warning, 2 danger, 3 neutral
     std::wstring word, text;
     Ctl link = kNone;
+    bool details = false;  // something broke: a warning sign for the dot, and "Details ›" after the word
 };
+
+// A warning sign (a triangle with "!"), in a 16-unit box.
+constexpr const char* kIconWarning = "M8 2.25L14.25 13.25H1.75Z M8 6.25V9.5 M8 11.25V11.5";
 
 std::wstring launch_word(LaunchState state) {
     switch (state) {
@@ -153,8 +195,9 @@ StatusNow status_now() {
     const LaunchOutcome launchNow = watching ? app.watch.outcome() : LaunchOutcome{};
     const bool launchFirst = watching && (launchNow.state == LaunchState::Starting || launchNow.tone == 1 || launchNow.tone == 2);
     const auto launch_status = [&] {
-        return StatusNow{launchNow.tone, launch_word(launchNow.state), launchNow.text,
-                         launchNow.link != LaunchLink::None ? kLaunchBadge : kNone};
+        return StatusNow{launchNow.tone, launchNow.word.empty() ? launch_word(launchNow.state) : launchNow.word,
+                         launchNow.text, launchNow.link != LaunchLink::None ? kLaunchBadge : kNone,
+                         launchNow.details && launchNow.link != LaunchLink::None};
     };
     size_t bad = 0, warn = 0;
     for (const Check& c : app.checks) {
@@ -242,7 +285,14 @@ Tab tab_of(Pane pane) {
 }
 
 // A tab's name as shown (the current language).
-const wchar_t* tab_label(Tab tab) { return tr(kTabLabels[static_cast<int>(tab)]); }
+const wchar_t* tab_label(Tab tab) {
+    bool custom = false;
+    if (const ModPage* page = layout_page(tab, custom))  // a mod's tab: its own name
+        return page->label.c_str();
+    return tr(kTabLabels[static_cast<int>(tab)]);
+}
+
+bool tab_shown(Tab tab) { return !tab_pages(tab).empty(); }
 
 // The tab's pages this game has (the DLSS page only where the game has DLSS).
 std::vector<Pane> tab_pages(Tab tab) {
@@ -259,7 +309,11 @@ void show_page(Pane pane) { activate(kPage, static_cast<int>(pane)); }
 void show_tab(Tab tab) {
     Pane p = app.tabPage[static_cast<int>(tab)];
     const std::vector<Pane> pages = tab_pages(tab);
-    if (std::find(pages.begin(), pages.end(), p) == pages.end() && !pages.empty())
+    if (pages.empty()) {  // a tab this game hasn't (a mod's layout with one tab): Overview
+        show_page(Pane::Overview);
+        return;
+    }
+    if (std::find(pages.begin(), pages.end(), p) == pages.end())
         p = pages.front();
     show_page(p);
 }
@@ -291,12 +345,13 @@ void rail(float H) {
     // The About button: the kit's small control height; compact, two lines (the icon over the version number).
     const float aboutH = compact ? 4 + 12 + 2 + t::kRailName.lineHeight + 4 : 26, heartR = compact ? 14.0f : 16.0f;
     const float roundH = 2 * heartR + (compact ? 0 : t::kSpace2 + t::kRailName.lineHeight);  // Discord's and Ko-fi's
-    const float bottomH = t::kSpace4 + 2 * (roundH + t::kSpace3) + aboutH + t::kSpace4;
+    const float bottomH = t::kSpace4 + 2 * (roundH + t::kSpace3) + aboutH + t::kSpace2 + aboutH +
+                          t::kSpace4;  // Discord, Ko-fi, Settings, then About
     std::size_t count = 0;
     const games::GameInfo* const* all = games::all_games(count);
     std::vector<int> shown;
     for (std::size_t i = 0; i < count; ++i)
-        if (game_shown(*all[i]) || all[i] == &games::launcher_game())
+        if (game_shown(*all[i]) || (all[i] == &games::launcher_game() && game_available(*all[i])))  // a nightly: only installed
             shown.push_back(static_cast<int>(i));
     const float room = H - top - bottomH;
     const bool names = !compact && !shown.empty() && room / shown.size() >= 64;
@@ -360,6 +415,34 @@ void rail(float H) {
                  "M8 13.5C8 13.5 2 9.9 2 5.9 2 4 3.4 2.75 5 2.75 6.3 2.75 7.4 3.5 8 4.6 8.6 3.5 9.7 2.75 11 2.75 12.6 2.75 14 4 "
                  "14 5.9 14 9.9 8 13.5 8 13.5Z",
                  tr(L"Support on Ko-fi"), tr(L"Support Sim-QVFR on Ko-fi"));
+    // The Settings button (the app's own settings, not a game's: the installed mods), as About's: a gear and its name.
+    {
+        const Rect sr{6, by, W - 12, aboutH};
+        const Rect hit{0, by, W, aboutH};
+        const bool hover = pointer_in(hit);
+        cv.fill(sr, col(0xffffff, hover ? 0.12f : 0.05f), t::kRadiusControl);
+        cv.stroke(sr.inset(0.5f, 0.5f), col(0xffffff, hover ? 0.36f : 0.18f), 1, t::kRadiusControl);
+        if (app.pressed == kSettings && hit.contains(app.mouseX, app.mouseY))
+            cv.fill(sr, col(0, 0.16f), t::kRadiusControl);
+        const float iconS = compact ? 12.0f : 14.0f, gap = 4.0f;
+        const std::wstring name = tr(L"Settings");
+        const bool showName = !compact && cv.measure(name, t::kRailName) <= sr.w - 14 - iconS - gap;
+        const float nameW = showName ? cv.measure(name, t::kRailName) : 0.0f;
+        const float gx = sr.x + (sr.w - iconS - (showName ? gap + nameW : 0.0f)) / 2;
+        const float my = sr.y + sr.h / 2;
+        const Color ink = col(app.c->rail_text);
+        // A gear: a ring and eight teeth.
+        cv.circle(gx + iconS / 2, my, iconS * 0.22f, ink, false, 1.4f);
+        cv.path("M8 1.5V4M8 12V14.5M1.5 8H4M12 8H14.5M3.4 3.4L5.2 5.2M10.8 10.8L12.6 12.6M3.4 12.6L5.2 10.8M10.8 5.2L12.6 3.4",
+                {gx, my - iconS / 2, iconS, iconS}, 16, ink, 1.6f);
+        if (showName)
+            cv.text(name, t::kRailName, {gx + iconS + gap, my - t::kRailName.lineHeight / 2, nameW + 2, t::kRailName.lineHeight},
+                    ink, Align::Leading);
+        if (focused(kSettings))
+            cv.stroke(sr.inset(-3, -3), col(app.c->rail_text), 2, t::kRadiusControl + 2);
+        app.hits.push_back({kSettings, hit, -1, tr(L"Settings: installed mods")});
+        by += aboutH + t::kSpace2;
+    }
     // The About button: an info icon and the version ("About · v1.2.3-beta" where it fits), a dot when an update is
     // available. A release's version without its commit ("1.0.5-beta (a78fc1f)"); a development build the release it is
     // headed for.
@@ -421,7 +504,8 @@ void rail(float H) {
 
 // The top bar: the tabs at the left; the theme button, Find a setting, the profile menu, the status and Launch at the
 // right. Narrow windows (or a language with longer words) drop the profile button's "Profile:", then tighten the tabs,
-// then drop the game's name from Launch, then shorten the status, and last shorten the tabs' names (never a tab).
+// then drop the game's name from Launch, then shorten the status; still too narrow for every tab at its full name, the
+// tabs become one select (the current tab, its mark and name, and a chevron; open, every tab): names are never cut.
 void topbar(float W) {
     Canvas& cv = app.canvas;
     const float x0 = rail_width(), H = t::kTopbarHeight, pad = t::kSpace4;
@@ -429,8 +513,11 @@ void topbar(float W) {
     cv.line(x0, H - 0.5f, W, H - 0.5f, col(app.c->line), 1);
     // The right side's parts, from the right.
     const bool running = game_running();
-    const std::wstring launchFull = running ? trf(L"{game} is running", {{L"game", short_name()}})
-                                             : trf(L"Launch {game}", {{L"game", short_name()}});
+    // A nightly with no game mod installed yet: the button chooses games (the picker) instead of launching one.
+    const bool noGames = !running && !game_available(games::launcher_game());
+    const std::wstring launchFull = running   ? trf(L"{game} is running", {{L"game", short_name()}})
+                                    : noGames ? tr(L"Choose Games")
+                                              : trf(L"Launch {game}", {{L"game", short_name()}});
     std::wstring launchLabel = launchFull;  // without the game's name when there's no room (its tip keeps it)
     float launchPad = 20;  // Launch's side padding
     const auto launch_width = [&] {
@@ -444,12 +531,16 @@ void topbar(float W) {
     const float chevronW = 8 + 12;
     const float prefixW = std::ceil(cv.measure(tr(L"Profile: "), t::kBody));
     const float nameW = std::ceil(cv.measure(profile, t::kBodyStrong));
-    const float statusTextW = std::ceil(cv.measure(status.word, t::kBodyMedium));
+    const std::wstring detailsLabel = tr(L"Details");
+    const float detailsW = status.details ? 10 + std::ceil(cv.measure(detailsLabel, t::kBodyMedium)) + 4 + 8 : 0;
+    const float markW = status.details ? 14.0f : 8.0f;  // the warning sign, else the dot
+    const float statusTextW = std::ceil(cv.measure(status.word, t::kBodyMedium)) + detailsW + (markW - 8);
     // Tabs' widths at full spacing.
     const auto tabs_width = [&](float tabPad) {
         float w = 0;
         for (int i = 0; i < tab_count(); ++i)
-            w += tabPad + 10 + 8 + std::ceil(cv.measure(tab_label(static_cast<Tab>(i)), t::kTabLabel)) + tabPad;
+            if (tab_shown(static_cast<Tab>(i)))
+                w += tabPad + 10 + 8 + std::ceil(cv.measure(tab_label(static_cast<Tab>(i)), t::kTabLabel)) + tabPad;
         return w;
     };
     bool withPrefix = true;
@@ -464,7 +555,7 @@ void topbar(float W) {
     if (tabs_width(tabPad) + right_width() > room)
         tabPad = 10;
     if (tabs_width(tabPad) + right_width() > room)
-        launchLabel = running ? tr(L"Game running") : tr(L"Launch");
+        launchLabel = running ? tr(L"Game running") : noGames ? tr(L"Games") : tr(L"Launch");
     if (tabs_width(tabPad) + right_width() > room)  // then the status's words (its tip keeps the sentence)
         statusW = std::max(8.0f, room - tabs_width(tabPad) - (right_width() - statusW));
     if (tabs_width(tabPad) + right_width() > room) {  // the narrowest windows (880): all four tabs still fit
@@ -477,7 +568,7 @@ void topbar(float W) {
     if (running)
         button(kLaunch, launchR, launchLabel, Btn::Secondary);
     else
-        button(kLaunch, launchR, launchLabel, Btn::Launch, kIconPlay);
+        button(kLaunch, launchR, launchLabel, Btn::Launch, noGames ? kIconPlus : kIconPlay);
     if (launchLabel != launchFull && !app.hits.empty() && app.hits.back().id == kLaunch)
         app.hits.back().tip = launchFull;
     // The status: a dot and its words in its tone's colour; its sentence as the tip; clicked, what it links to.
@@ -487,10 +578,22 @@ void topbar(float W) {
         if (status.link != kNone && pointer_in(sr))
             cv.fill(sr, col(app.c->control_hover), t::kRadiusControl);
         const Color c = col(tone_color(status.tone));
-        cv.circle(x + 4, H / 2, 4, c, true);
-        const std::wstring word = fit(status.word, t::kBodyMedium, statusW - 14);
+        if (status.details)
+            cv.path(kIconWarning, {x - 1, H / 2 - 7, 14, 14}, 16, c, 1.5f);
+        else
+            cv.circle(x + 4, H / 2, 4, c, true);
+        const float wordX = x + markW + 6;
+        const float wordRoom = std::max(0.0f, statusW - (markW + 6) - detailsW);
+        const std::wstring word = fit(status.word, t::kBodyMedium, wordRoom);
         if (!word.empty())
-            cv.text(word, t::kBodyMedium, {x + 14, sr.y, statusW - 14 + 2, sr.h}, c);
+            cv.text(word, t::kBodyMedium, {wordX, sr.y, wordRoom + 2, sr.h}, c);
+        if (status.details) {  // "Details ›": the badge leads to what broke and whose it was
+            const float dx = wordX + std::min(wordRoom, std::ceil(cv.measure(word, t::kBodyMedium))) + 10;
+            const float dw = std::ceil(cv.measure(detailsLabel, t::kBodyMedium));
+            const Color link = col(pointer_in(sr) ? app.c->text : app.c->label);
+            cv.text(detailsLabel, t::kBodyMedium, {dx, sr.y, dw + 2, sr.h}, link);
+            cv.path("M4 1.5L7.5 5L4 8.5", {dx + dw + 4, H / 2 - 5, 8, 10}, 10, link, 1.5f);
+        }
         app.hits.push_back({status.link, sr, -1, status.text != status.word ? status.text : std::wstring(), status.text});
     }
     // The profile menu: the profile in use (Custom when the settings differ from every profile), a chevron.
@@ -528,15 +631,33 @@ void topbar(float W) {
         theme_glyph({r.x + 8, r.y + 8, 16, 16}, col(app.c->label));
     }
     // The tabs: a shape and the name; the selected one in full colour with a rule under it in the tab's colour. Still
-    // too wide, each name is cut to an equal share of the room ("…"; the full name as its tip and accessible name).
+    // too wide: one select, the current tab's mark and name and a chevron, its menu every tab.
     const Tab current = tab_of(app.pane);
     const float tabsRoom = x - 16 - (x0 + pad);
-    const float labelMax = tabs_width(tabPad) > tabsRoom ? std::max(24.0f, tabsRoom / tab_count() - (2 * tabPad + 18)) : 1e9f;
     float tx = x0 + pad;
+    if (tabs_width(tabPad) > tabsRoom) {
+        const std::wstring name = tab_label(current);
+        const float lw = std::ceil(cv.measure(name, t::kTabLabel));
+        const Rect r{tx, (H - 40) / 2, std::min(tabsRoom, 14 + 10 + 8 + lw + 12 + 8 + 12), 40};
+        const bool open = app.popup.open && app.popup.owner == kTabMenu;
+        if (open || pointer_in(r))
+            cv.fill(r, col(app.c->control_hover), t::kRadiusControl);
+        cv.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
+        tab_shape(current, r.x + 14 + 5, H / 2, 10);
+        cv.text(name, t::kTabLabel, {r.x + 14 + 18, 0, lw + 4, H}, col(app.c->text));
+        cv.path("M1.5 4.25L4 1.75l2.5 2.5M1.5 7.75L4 10.25l2.5-2.5", {r.right() - 20, (H - 12) / 2, 8, 12}, 8,
+                col(app.c->label_secondary), 1.5f);
+        cv.fill({r.x + 10, H - 3, r.w - 20, 3}, col(tab_color(current)));  // as a selected tab's rule
+        if (focused(kTabMenu))
+            focus_ring(r, t::kRadiusControl);
+        app.hits.push_back({kTabMenu, r, -1, tr(L"Tabs"), name, 1});
+        return;
+    }
     for (int i = 0; i < tab_count(); ++i) {
         const Tab tab = static_cast<Tab>(i);
-        const std::wstring full = tab_label(tab);
-        const std::wstring label = std::ceil(cv.measure(full, t::kTabLabel)) > labelMax ? fit(full, t::kTabLabel, labelMax) : full;
+        if (!tab_shown(tab))
+            continue;
+        const std::wstring full = tab_label(tab), label = full;
         const float lw = std::ceil(cv.measure(label, t::kTabLabel));
         const Rect r{tx, 0, tabPad + 10 + 8 + lw + tabPad, H};
         const bool selected = tab == current, over = pointer_in(r);
@@ -550,6 +671,27 @@ void topbar(float W) {
         app.hits.push_back({kTopTab, r, i, label != full ? full : std::wstring(), full, selected ? 1 : 0});
         tx = r.right();
     }
+}
+
+void open_tab_menu() {
+    Popup& p = app.popup;
+    p = {};
+    p.owner = kTabMenu;
+    for (const Hit& h : app.hits)
+        if (h.id == kTabMenu)
+            p.anchor = h.r;
+    const Tab current = tab_of(app.pane);
+    for (int i = 0; i < tab_count(); ++i)
+        if (tab_shown(static_cast<Tab>(i))) {
+            if (static_cast<Tab>(i) == current)
+                p.selected = static_cast<int>(p.items.size());
+            p.items.push_back(tab_label(static_cast<Tab>(i)));
+            p.actions.push_back(i);
+            p.swatches.push_back(tab_color(static_cast<Tab>(i)));
+        }
+    p.hover = p.selected;
+    p.open = true;
+    InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
 // ---- Page strip --------------------------------------------------------------------------------

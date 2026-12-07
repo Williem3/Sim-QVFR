@@ -8,6 +8,8 @@
 
 #include <windows.h>
 
+#include <optional>
+
 #include "../../games/game.h"
 #include "controls.h"
 #include "window_state.h"
@@ -20,6 +22,7 @@ std::wstring panel_title(PanelKind kind) {
     case PanelKind::Color: return trf(L"Colour for {game}", {{L"game", color_game().name}});
     case PanelKind::Profiles: return tr(L"Manage profiles");
     case PanelKind::About: return tr(L"About");
+    case PanelKind::Settings: return tr(L"Settings");
     default: return L"";
     }
 }
@@ -30,17 +33,19 @@ float panel_content(PanelKind kind, float x, float y, float w, bool draw) {
     case PanelKind::Color: return color_panel(x, y, w, draw);
     case PanelKind::Profiles: return profiles_pane(x, y, w, draw);
     case PanelKind::About: return about_pane(x, y, w, draw);
+    case PanelKind::Settings: return settings_pane(x, y, w, draw);
     default: return 0;
     }
 }
 
 namespace {
 
-// A panel's width: the forms' (Report, Manage profiles), About's text, the colour wheel's.
+// A panel's width: the forms' (Report, Manage profiles), About's text, the colour wheel's, Settings' list.
 float panel_width(PanelKind kind) {
     switch (kind) {
     case PanelKind::Color: return 440;
     case PanelKind::About: return 560;
+    case PanelKind::Settings: return 720;  // the mods list (Willie's mockup)
     default: return 620;
     }
 }
@@ -56,6 +61,8 @@ void open_panel(PanelKind kind) {
         reload_runtime();  // the causes and the report from the latest session
     if (kind == PanelKind::Color)
         load_color_edit();
+    if (kind == PanelKind::Settings)
+        mods_refresh();  // a mod may have been added, removed or updated
     if (kind == PanelKind::Profiles) {
         app.profileMessage.clear();
         refresh_profiles();
@@ -69,6 +76,7 @@ void close_panel() {
     if (app.panel == PanelKind::None)
         return;
     app.panel = PanelKind::None;
+    app.modDetail = -1;
     app.panelBody = {};
     if (app.reportEdit && GetFocus() == app.reportEdit)
         SetFocus(app.hwnd);
@@ -82,6 +90,10 @@ void close_panel() {
 void panel_overlay() {
     if (app.panel == PanelKind::None)
         return;
+    // The Settings panel (Settings, its Mods): buttons and links with a clear hover (controls.h StrongHover).
+    std::optional<StrongHover> clearHover;
+    if (app.panel == PanelKind::Settings)
+        clearHover.emplace();
     Canvas& cv = app.canvas;
     const float W = cv.width(), H = cv.height();
     cv.fill({0, 0, W, H}, {0, app.dark ? 0.55f : 0.32f});
@@ -110,9 +122,13 @@ void panel_overlay() {
     app.panelBody = body;
     app.panelScrollMax = std::max(0.0f, contentH - body.h);
     app.panelScroll = std::clamp(app.panelScroll, 0.0f, app.panelScrollMax);
+    app.panelCard = card;
     cv.push_clip(body);
+    const size_t firstHit = app.hits.size();
     panel_content(app.panel, body.x, body.y - app.panelScroll, body.w, true);
+    clip_hits_since(firstHit, body);  // a row scrolled under the header never takes the close button's click
     cv.pop_clip();
+    mod_details_overlay();  // over the Settings panel; only it answers while open
 }
 
 }  // namespace simqvfr::launcher::ui::win

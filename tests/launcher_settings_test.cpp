@@ -72,7 +72,6 @@ void settings_round_trip_checks() {
     s.helmet.depth = 20;
     s.helmet.visor = VisorPosition::Half;
     s.helmet.detail = true;
-    s.cheeky = {true, false, false, 60, 12, 11, 130, true, true, 2, 2, true, 3, 40, 75, 25, true, 3};
     s.dlss.on = true;
     s.dlss.folder = L"C:\\Games\\dlss";
     s.dlss.focusScale = 67;
@@ -108,6 +107,9 @@ void settings_round_trip_checks() {
     s.updateCheck = true;
     s.updateAsked = true;
     s.updateSkip = L"v1.2.0-beta";
+    s.closeToTray = false;  // the system tray's switches, both on by default
+    s.trayOnGameStart = false;
+    s.trayHintShown = true;
     s.hiddenGames = L"xplane";
     s.shownGames = L"lmu";
     s.gameColors[L"ace"] = 0x123456;
@@ -122,10 +124,20 @@ void settings_round_trip_checks() {
     save_settings(a, load_settings(a));
     check(read_text(a) == before, "round trip: saving what was loaded leaves the file byte for byte as it was");
     bool spotted = keysA.at(L"quad/gaze") == L"0" && keysA.at(L"experiment/focus_density") == L"155" &&
-                   keysA.at(L"helmet/visor") == L"half" && keysA.at(L"cheeky/fg_release") == L"3" &&
+                   keysA.at(L"helmet/visor") == L"half" &&
                    keysA.at(L"dlss_nr/max_gain") == L"200" && keysA.at(L"launcher/color_ace") == L"123456" &&
                    keysA.at(L"experiment/lmu_car_vectors_ab") == L"300" && keysA.at(L"experiment/views4_menu_scale") == L"100";
     check(spotted, "round trip: the values are the ones set (not defaults)");
+    check(keysA.at(L"launcher/close_to_tray") == L"0" && keysA.at(L"launcher/tray_on_game_start") == L"0" &&
+              keysA.at(L"launcher/tray_hint_shown") == L"1",
+          "round trip: the system tray's switches and its one-time notice save");
+    {
+        const std::wstring none = (dir / L"tray-defaults.ini").wstring();
+        WritePrivateProfileStringW(L"launcher", L"game_dir", L"", none.c_str());
+        const Settings fresh = load_settings(none);
+        check(fresh.closeToTray && fresh.trayOnGameStart && !fresh.trayHintShown,
+              "an ini without the system tray's keys: Close to tray and Hide to tray when a game starts on, notice not shown");
+    }
 
     // A profile of them: saved, read back and applied to another ini, it holds the same keys.
     const Profile p = settings_profile(load_settings(a), L"Mine");
@@ -322,26 +334,7 @@ int SIM_QVFR_TEST_MAIN() {
         check(outside.menuYaw == kMenuYawRange.max && outside.menuWidth == kMenuWidthRange.min,
               "settings: the headset menu's place is clamped to its ranges");
 
-        // Cheeky Foveated DLSS: [cheeky] round-trips; the live save leaves `enabled` (next launch) alone.
-        Settings dlss = placed;
-        dlss.cheeky = {true, false, true, 60, 12, 10};
-        dlss.cheeky.supersampling = 150;
-        dlss.cheeky.motionFix = dlss.cheeky.nr = true;
-        dlss.cheeky.nrPreset = 1;
-        dlss.cheeky.nrPasses = 2;
-        dlss.cheeky.fg = true;
-        dlss.cheeky.fgMultiplier = 3;
-        dlss.cheeky.fgSize = 40;
-        dlss.cheeky.fgScale = 75;
-        dlss.cheeky.fgPeriphery = 25;
-        save_settings(ini, dlss);
-        check(load_settings(ini).cheeky == dlss.cheeky, "settings: [cheeky] round-trips (load, processing, outer, presets, supersampling, motion fix, DLSS-NR, frame generation)");
-        Settings dlssLive = dlss;
-        dlssLive.cheeky.load = false;
-        dlssLive.cheeky.outerScale = 40;
-        save_live_settings(ini, dlssLive);
-        const simqvfr::CheekySettings afterLive = load_settings(ini).cheeky;
-        check(afterLive.load && afterLive.outerScale == 40, "settings: the live save changes Cheeky's settings, not enabled");
+        Settings dlssLive = placed;
         dlssLive.osd = {true, -15, 22, 30};
         save_live_settings(ini, dlssLive);
         check(load_settings(ini).osd == dlssLive.osd, "settings: [osd] (the performance overlay) round-trips, live");
@@ -438,12 +431,6 @@ int SIM_QVFR_TEST_MAIN() {
         check(load_settings(ini).helmet == helmetSave.helmet, "settings: [helmet] round-trips");
         check(sameCrop && moreCrop && !fits_launch(lessCrop, launched),
               "live: a crop applies live, up to the launch's outer views (less crop than at launch: next launch)");
-        check(cheeky_runtime_path(ini, L"C:\\layer") == L"C:\\layer\\CheekyFoveatedDLSS\\CheekyFoveatedDLSSRuntime.dll",
-              "Cheeky runtime: by default in CheekyFoveatedDLSS next to the layer");
-        save_cheeky_runtime(ini, L"D:\\cheeky\\CheekyFoveatedDLSSRuntime.dll");
-        check(cheeky_runtime_path(ini, L"C:\\layer") == L"D:\\cheeky\\CheekyFoveatedDLSSRuntime.dll",
-              "Cheeky runtime: a chosen path is used as it is");
-
         // The runtime report, and the kit's example: recommended 2584 x 2160, defaults (outer 50,
         // inner 100, 35% x 35%) give 1292 x 1080 and 904 x 756, a 4392 x 1080 target, 4.16 M pixels.
         const std::wstring runtimeIni = (folder / L"runtime.ini").wstring();
@@ -500,12 +487,12 @@ int SIM_QVFR_TEST_MAIN() {
                                "session_gpu_ms=8.60\r\nsession_gpu_busy=78\r\nsession_cpu_cores=4.8\r\n"
                                "session_limited=Neither (headroom)\r\n"
                                "session_threads=(aSeeVRClient.dll)=96|Physics=95|GameThread=69|Render Worker 0=26\r\n"
-                               "session_frame_generation=0\r\nsession_gaze_ms=0.020\r\nsession_layer_ms=0.03\r\n"
+                               "session_gaze_ms=0.020\r\nsession_layer_ms=0.03\r\n"
                                "session_layers_below=XR_APILAYER_MBUCCHIA_toolkit\r\nsession_cpu_profile=\r\n");
         const RuntimeInfo withSession = load_runtime_info(runtimeIni);
         const SessionInfo& si = withSession.session;
         check(si.known() && std::abs(si.fps - 90) < 1e-9 && std::abs(si.cpuMs - 7.7) < 1e-9 && std::abs(si.gpuMs - 8.6) < 1e-9 &&
-                  si.limited == L"Neither (headroom)" && !si.frameGeneration && si.cpuProfile.empty(),
+                  si.limited == L"Neither (headroom)" && si.cpuProfile.empty(),
               "session: frame rate, CPU and GPU frame time, what limits it read back");
         check(si.threads.size() == 4 && si.threads[0].first == L"(aSeeVRClient.dll)" && std::abs(si.threads[0].second - 96) < 1e-9 &&
                   si.threads[3].first == L"Render Worker 0",
@@ -515,9 +502,8 @@ int SIM_QVFR_TEST_MAIN() {
         check(summaryText.find(L"CPU frame time (render thread): 7.70 ms") != std::wstring::npos &&
                   summaryText.find(L"GPU frame time (whole GPU): 8.60 ms, 78% busy") != std::wstring::npos &&
                   summaryText.find(L"GameThread 69%") != std::wstring::npos &&
-                  summaryText.find(L"VRAM: 12.2 GB of 12.7 GB") != std::wstring::npos &&
-                  summaryText.find(L"frame generation off") != std::wstring::npos,
-              "session: the summary has the frame times, threads, VRAM and frame generation");
+                  summaryText.find(L"VRAM: 12.2 GB of 12.7 GB") != std::wstring::npos,
+              "session: the summary has the frame times, threads and VRAM");
         Settings wide;
         wide.outer = 100;
         wide.inner = 200;

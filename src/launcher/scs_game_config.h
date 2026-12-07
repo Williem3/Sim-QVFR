@@ -36,6 +36,9 @@ struct ScsAaChange {
 // config.cfg in `folder` set to TAA (above). `write` false: read only, what a launch would do (a dry run).
 ScsAaChange scs_set_taa(const std::wstring& folder, bool write);
 
+// r_aa's value by name ("TAA", "SMAA high"; "unknown" for another value).
+const char* scs_aa_name(const std::string& value);
+
 // One line for the launch log: what was found and done.
 std::wstring scs_taa_line(const ScsAaChange& c);
 

@@ -79,7 +79,9 @@ void watch(ComPtr<ID3D11Fence> watched, ComPtr<ID3D11Device> watchedDevice, unsi
             if (waitCv.wait_for(lock, std::chrono::milliseconds(200), [mine] { return generation != mine; }))
                 return;
         }
-        d3d11_debug::drain();  // (the debug layer's messages, when it's on)
+#ifndef SIM_QVFR_MOD_BUILD
+        d3d11_debug::drain();  // (the debug layer's messages, when it's on; not in a mod's DLL)
+#endif
         const uint64_t top = issued.load(std::memory_order_acquire);
         const HRESULT removed = watchedDevice ? watchedDevice->GetDeviceRemovedReason() : S_OK;
         if (!top) {

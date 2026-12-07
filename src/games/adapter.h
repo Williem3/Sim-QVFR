@@ -9,6 +9,7 @@
 #include "../engine/dlss_settings.h"
 #include "../engine/nr_settings.h"
 #include "../quad/focus_mask.h"
+#include "../quad/focus_images.h"
 #include "../quad/views4_layout.h"
 #include "../xr.h"
 #include "game.h"
@@ -16,8 +17,13 @@
 struct ID3D11Device;
 struct ID3D11ShaderResourceView;
 struct ID3D11Texture2D;
+struct ID3D12Resource;
 
 namespace simqvfr {
+
+namespace mod_api {
+class PluginAdapter;  // mod_api/plugin_adapter.h
+}
 
 struct GpuRegulatorSettings;  // quad/regulator_settings.h
 // What one game frame's views were rendered with, recorded when the game fills the focus cameras: per
@@ -82,6 +88,10 @@ struct FramegenCaps {
 // `viewHeight` render. `fresh`: made for the frame being submitted. `headRemoved`: the head's own motion taken out.
 // `jitter`: the jitter the view was drawn at, in the textures' texels (0 without). The views are the mod's, valid until
 // that view's next pass.
+// A D3D12 game (ACE) hands its textures instead of D3D11 views: `motion12` / `depth12` (motion and depth null), each
+// resting in its state (D3D12_RESOURCE_STATES, as an int) on the game's queue whenever the core reads them; the core
+// wraps them for its D3D11 warp (D3D11On12, layer/framegen_d3d12.h). Valid until the mod's same texture is drawn again
+// (it keeps a few in turn).
 struct FramegenView {
     ID3D11ShaderResourceView* motion = nullptr;
     ID3D11ShaderResourceView* depth = nullptr;
@@ -91,6 +101,28 @@ struct FramegenView {
     bool fresh = false;
     bool headRemoved = false;
     float jitter[2] = {};
+    ID3D12Resource* motion12 = nullptr;
+    ID3D12Resource* depth12 = nullptr;
+    int motionState = 0, depthState = 0;
+    // The view's reactive mask (null: none, nothing changes): one channel 0-1 over the same texels as the vectors, where
+    // the frame's pixels don't move with the vectors (particles, smoke, spray: transparent, no depth or vectors of their
+    // own; a DLSS "bias current colour" mask). The warp keeps frame N's own pixel there by the mask's value (over
+    // [experiment] framegen_reactive_threshold). A D3D12 game hands `reactive12` resting in `reactiveState` instead.
+    ID3D11ShaderResourceView* reactive = nullptr;
+    ID3D12Resource* reactive12 = nullptr;
+    int reactiveState = 0;
+    // The glass inputs (null: none): the view's scene colour before its translucent layers (the windshield, rain on it,
+    // reflections in it, smoke) and after them (as the frame's colour before its post), over the same texels as the
+    // vectors, in the same (linear) space. The warp takes where they differ as the glass mask: pixels that don't move with
+    // the vectors of the surface behind them (framegen_glass_mode: held at frame N, or warped). A D3D12 game hands
+    // `glassOpaque12` / `glassComposed12` resting in `glassState` instead.
+    ID3D11ShaderResourceView *glassOpaque = nullptr, *glassComposed = nullptr;
+    ID3D12Resource *glassOpaque12 = nullptr, *glassComposed12 = nullptr;
+    int glassState = 0;
+    // The mod's default for reading `reactive` as bit flags where the ini doesn't set framegen_reactive_bits: 1-255 its
+    // flags held fully (ACE: 0xff, any flag), -1 by its value over framegen_reactive_threshold, 0 none said (the core's
+    // default: the mask off).
+    int reactiveBits = 0;
 };
 
 class GameAdapter {
@@ -156,8 +188,6 @@ public:
     // The layer composes this game's views with its D3D11 compositor instead (d3d11_compositor.h): one image
     // holds all four views in eye columns (qvfr_eye_columns), each focus view placed by its record (turned or off-centre).
     virtual bool qvfr_compose_d3d11() const { return false; }
-    // Cheeky Foveated DLSS runs in this game (GameInfo::features.foveatedDlss).
-    virtual bool loads_cheeky() const { return has_qvfr() && info() && info()->features.foveatedDlss; }
     // The game lays its views out in eye columns (views4_rect_eye_columns: outer views over focus views, each pair
     // side by side from x = 0) and submits each eye as its half of the target: the layer offers that layout's eye
     // size, and keeps each eye's offset, moved and cut to its outer view.
@@ -266,12 +296,6 @@ public:
     // QVFR: object and tree detail, percent (GameFeatures::objectDetail; [experiment] object_detail), at launch and
     // live. 100: the LOD the focus views' pixel density needs, 0: the game's own for its render size.
     virtual void qvfr_set_object_detail(int percent) { (void)percent; }
-    // QVFR: leaf edges, percent of the way to the periphery's coarser cut (GameFeatures::leafEdges; [quad]
-    // leaf_edges_trees, leaf_edges_fences), at launch and live.
-    virtual void qvfr_set_leaf_edges(int trees, int fences) {
-        (void)trees;
-        (void)fences;
-    }
     // QVFR: Sim-QVFR's own DLSS ([dlss], GameFeatures::sideLoadedDlss; engine/dlss_settings.h), live: called with the
     // ini's at every reload; the adapter applies what changed (the DLL's folder at the next launch).
     virtual void qvfr_set_dlss(const DlssSettings& settings) { (void)settings; }
@@ -351,6 +375,14 @@ public:
         (void)cpuMs;
         return false;
     }
+    // The game's own upscaler as the overlay shows it (engine/dlss_views.h: "DLSS", or AMD FSR's version), and how many
+    // views it has evaluated this session (the card's DLSS mark when it changed). False: the game has none of ours.
+    // `badge` lives for the process. Any thread.
+    virtual bool qvfr_upscaler(const wchar_t*& badge, unsigned long long& evaluations) const {
+        (void)badge;
+        (void)evaluations;
+        return false;
+    }
 
     // The GPU regulator's present state (the overlay's row). Any thread.
     virtual QvfrRegulatorStatus qvfr_regulator_status() const { return {}; }
@@ -386,6 +418,12 @@ public:
         bool border = false;            // the outline
         float borderColor[4] = {0, 1, 0, 1};
         bool gaze = true;               // eye tracking
+        // A game composing its own box with GameFeatures::sharpening (the SCS corner; RF2's compositor, which takes only
+        // the grade from it, live_ini.cpp): [quad] sharpen_percent / 100 (CAS's
+        // sharpness 0..1 on the focus view as it is composed; 0 off) and the colour correction as
+        // quad/color_grade.h color_grade_constants gives it (all 0: off). 0 for a game without sharpening.
+        double sharpness = 0;
+        float grade[3] = {0, 0, 0};
     };
     virtual void live_view(const LiveView& view) { (void)view; }
     // The focus box's look at launch (the ini's feather, corner radius, outline and its colour), before any live_view: a
@@ -425,10 +463,26 @@ public:
         (void)enumerate;
         return info;
     }
+    // The focus views drawn by the adapter at the D3D12 level (quad/focus_images.h: ACE's replay); null: not this way.
+    virtual FocusImages* focus_images() { return nullptr; }
 };
 
 // The adapter for `game` (null: the one that does nothing). Lives for the process.
 GameAdapter& adapter_for(const GameInfo* game);
+
+// xrCreateSession, once: a mod's game judged offline when its mod loaded is checked again. If an anti-cheat runs by
+// then (its own, or a known one), the mod is checked against the online trust rules again; one that fails them is
+// turned off (its entries and callbacks no longer called), the core's QVFR is dropped, the headset shows "Sim-QVFR is
+// off", and the log says why and that hooks the mod set itself stay until the game restarts.
+void anticheat_session_check();
+// One such look (the check's step, for the tests): true when an anti-cheat runs and it's settled: `mod` (its DLL at
+// `path`, mod id `id`) passes the online trust check again and stays, or it was turned off. Empty `path`: no trust
+// check, turned off.
+bool anticheat_drop_if_running(const GameInfo& game, mod_api::PluginAdapter& mod, const std::wstring& path = {},
+                               const std::wstring& id = {}, bool firstParty = false);
+// The core's own QVFR was dropped by the session check: the layer stops composing and submits the game's frames as
+// they are (the plain game), from its next frame.
+bool qvfr_dropped();
 
 // The layer DLL was loaded early (SIM_QVFR_EARLY=1): the current game's adapter's early_start. From DllMain.
 void early_load();

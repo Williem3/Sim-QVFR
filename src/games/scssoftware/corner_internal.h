@@ -185,7 +185,7 @@ struct State {
     bool composeFocus = true, composeKeyDown = false;
     uint64_t composed = 0;
     ComPtr<ID3D11VertexShader> blitVs;
-    ComPtr<ID3D11PixelShader> blitPs, featherPs, squashPs;
+    ComPtr<ID3D11PixelShader> blitPs, featherPs, squashPs, gradePs;  // gradePs: the eye scaled back with the colour correction
     bool shootSquash = false;  // the next shot through squashPs
     ComPtr<ID3D11BlendState> featherBlend;
     struct Stretch {  // a scratch per size and format (stretch_into_twin)
@@ -227,6 +227,8 @@ struct State {
     std::unordered_map<ID3D11ShaderResourceView*, TwinView> twinViews;
     ID3D11Texture2D* boundRt[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};  // raw, compared only
     bool boundMarked = false, boundSwapchain = false;
+    bool blitFull = false;      // this draw: a full-screen pass onto the headset's image, at full size (on_draw)
+    unsigned blitFullLogged = 0;
     bool mvr = false;  // NVIDIA's two views there: the scene draws fill the focus region
     Range vsFocus, psFocus;
     uint64_t replays = 0, twinCopies = 0, twinBytes = 0, finalShots = 0;
@@ -248,6 +250,8 @@ struct State {
     // corner_set_look's: the composed box's edge.
     std::atomic<float> lookFeather{0.12f}, lookRadius{0}, lookColor[3] = {0, 1, 0};
     std::atomic<bool> lookBorder{false};
+    // corner_set_finish's: CAS's sharpness on the composed focus view (0 off), the colour correction's constants ([0] 0 off).
+    std::atomic<float> sharpness{0}, grade[3] = {0, 0, 0};
     ComPtr<ID3D11Buffer> lookCb;
     std::atomic<int> way{0};  // corner_way's, set at each frame's start
     float box[2][2] = {{0.35f, 0.35f}, {0.35f, 0.35f}}, prevBox[2][2] = {{0.35f, 0.35f}, {0.35f, 0.35f}};

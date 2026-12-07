@@ -12,11 +12,9 @@ namespace simqvfr::games {
 // headset menu and overlay). The launcher greys the rest out, the headset menu leaves it out, and the layer keeps it
 // off whatever the ini says.
 struct GameFeatures {
-    bool foveatedDlss;    // Cheeky Foveated DLSS ([cheeky]) and its frame generation
     bool helmet;          // the helmet overlay ([helmet])
     bool liveResolution;  // resolution changes while the game runs (otherwise: at the next launch)
     bool fovCrop;         // the field of view crop ([crop])
-    bool frameGeneration; // Cheeky's frame generation ([cheeky] fg), within Foveated DLSS
     bool objectDetail;    // the object and tree detail slider ([experiment] object_detail), live
     // NVIDIA multi-view rendering ([experiment] multi_view, multi_view.h): each eye's pass draws its focus view too.
     bool multiView = false;
@@ -58,9 +56,6 @@ struct GameFeatures {
     // The GPU regulator ([regulator], quad/regulator_settings.h, live): the adapter makes QVFR (adapter_qvfr) and times its eye
     // passes, so it can take Periphery and Focus density down while frames run over a GPU time limit (rFactor 2).
     bool gpuRegulator = false;
-    // Leaf edges ([quad] leaf_edges_trees, leaf_edges_fences, live; GameAdapter::qvfr_set_leaf_edges): the focus views'
-    // alpha-tested edges (leaves, wires) cut at the periphery's coarser texture level, trees and fences apart (ACC).
-    bool leafEdges = false;
     // Multi-view rendering in the game's own passes, always on (no player switch, the user's call 2026-11-26: MVR on an
     // RTX 20 series or newer, SMVR elsewhere): the launcher's Rendering card says how, the overlay's badge shows what each
     // frame drew (ACC's API path). Not multiView (the layer's layout: LMU).
@@ -95,9 +90,6 @@ struct GameInfo {
     // A game that reaches OpenXR through OpenComposite: its openvr_api.dll under steamFolder, which the launcher checks
     // is OpenComposite's (docs/acc-opencomposite.md); null for a game with OpenXR of its own.
     const wchar_t* openComposite;
-    // The game's DLSS (nvngx_dlss.dll) under steamFolder, whose version the launcher checks with Foveated DLSS on:
-    // Cheeky's own DLSS passes need the 310 series (DLSS 4: its presets E, K, L and M). Null: not checked.
-    const wchar_t* dlssDll;
     GameFeatures features;
     const char* const* builds;   // the exe SHA-256s (lowercase hex) the game's addresses were taken from
     std::size_t buildCount;
@@ -132,6 +124,10 @@ struct GameInfo {
     // With anyBuild: whether QVFR runs on another build is decided at its start by the game's fingerprints (ACE:
     // games/ace/fingerprint.h), not known before the launch: the launcher's note says so.
     bool fingerprinted = false;
+    // The file the launcher starts, in exeFolder, when it isn't exeName (null: exeName itself): a game whose Steam entry
+    // starts a small program that then starts the process the layer recognises (a mod's mod.json "launchExe": AMS2.exe
+    // starting AMS2AVX.exe). The launcher then follows exeName's process, as through an anti-cheat's bootstrapper.
+    const wchar_t* launchExe = nullptr;
 };
 
 // The game's id as the ini and the launcher's maps hold it (ids are ASCII: widened char by char).
@@ -139,11 +135,93 @@ inline std::wstring wide_id(const GameInfo& game) {
     return std::wstring(game.id, game.id + std::char_traits<char>::length(game.id));
 }
 
-// [launcher] anticheat=1 in the ini (the launcher's Games pane): the user runs Sim-QVFR with the game's anti-cheat.
-bool anticheat_chosen(const wchar_t* ini);
+// Run with anti-cheat for `game` (the launcher's Online racing card), per game: [launcher] anticheat_<id>. Without that
+// key, one of Sim-QVFR's own games takes the old shared [launcher] anticheat (so a choice made before it was per game
+// carries over); a game a community mod adds never does: it needs its own anticheat_<id>=1.
+bool anticheat_chosen(const wchar_t* ini, const GameInfo& game);
+// The key anticheat_chosen reads for `game`: "anticheat_<id>".
+std::wstring anticheat_key(const GameInfo& game);
 
-// The games Sim-QVFR supports, in the launcher's order.
+// The environment variable the launcher sets for the game's process: SIM_QVFR_LAUNCH "direct:<the launcher's process
+// id>" when it started the game's exe itself (no anti-cheat), "anticheat" when it started it through the anti-cheat's
+// bootstrapper. The core takes "direct" only from the process that started it (its parent), so a process the game
+// starts in turn (through its bootstrapper, say) doesn't inherit the mark.
+inline constexpr wchar_t kLaunchVariable[] = L"SIM_QVFR_LAUNCH";
+inline std::wstring launch_mark_value(bool viaAntiCheat, unsigned long launcherPid) {
+    return viaAntiCheat ? std::wstring(L"anticheat") : L"direct:" + std::to_wstring(launcherPid);
+}
+// Whether `mark` (kLaunchVariable's value) says the launcher started this process directly: "direct:<pid>" with
+// <pid> one of this process's nearest ancestors (`ancestors`, nearest first, 0: unknown; a game exe that starts its
+// real process through a small stub of its own has the launcher as grandparent). A protected restart through the
+// anti-cheat's bootstrapper isn't taken for direct: its parent is the bootstrapper, which anticheat_scan sees.
+inline bool direct_launch_mark(const std::wstring& mark, const unsigned long (&ancestors)[3]) {
+    const std::wstring prefix = L"direct:";
+    if (mark.size() <= prefix.size() || mark.compare(0, prefix.size(), prefix) != 0)
+        return false;
+    const std::wstring digits = mark.substr(prefix.size());
+    if (digits.size() > 10 || digits.find_first_not_of(L"0123456789") != std::wstring::npos)
+        return false;
+    const unsigned long long pid = std::stoull(digits);
+    for (unsigned long a : ancestors)
+        if (a != 0 && a == pid)
+            return true;
+    return false;
+}
+
+// What a launch's anti-cheat decides (adapters.cpp adapter_for). `running`: one of the game's own anti-cheat processes
+// runs (its GameInfo::antiCheat, or a well-known anti-cheat that started this process: anticheat_scan); `chosen`: Run
+// with anti-cheat (anticheat_chosen); `start`: the game has an anti-cheat bootstrapper (GameInfo::antiCheatStart);
+// `modGame`: a game a community mod adds; `directLaunch`: the launcher started this process itself
+// (direct_launch_mark); `elsewhere`: a well-known anti-cheat runs on the PC, not this game's, or the process list
+// couldn't be read. `guarded`: Sim-QVFR only logs (nothing of ours in the game): only the game's own anti-cheat does
+// that. `online`: the game's mod is judged as in an anti-cheat-protected launch (mod_trust.h: only a signed mod the
+// player allowed online, that patches no game code). For a mod's game it fails closed: online unless the launcher
+// started it directly and no anti-cheat is seen at all. Sim-QVFR's own games: as before (online exactly when their
+// anti-cheat runs; `directLaunch` and `elsewhere` aren't theirs).
+struct AntiCheatGate {
+    bool guarded = false;
+    bool online = false;
+};
+inline AntiCheatGate anticheat_gate(bool running, bool chosen, bool start, bool modGame, bool directLaunch = false,
+                                    bool elsewhere = false) {
+    AntiCheatGate g;
+    g.guarded = running && !(chosen && start);
+    g.online = running || (modGame && (elsewhere || (chosen && start) || !directLaunch));
+    return g;
+}
+
+// A process name of a well-known anti-cheat (EasyAntiCheat, BattlEye, ...), checked for every game a mod adds besides
+// its mod.json's own list, so a mod that leaves its game's anti-cheat out is still judged online.
+bool known_anticheat(const wchar_t* processName);
+
+// The games Sim-QVFR supports, in the launcher's order: its own, then the games community mods add (below).
 const GameInfo* const* all_games(std::size_t& count);
+
+// A game a mod adds (a "games" entry of its mod.json with an "exe": docs/architecture/mod-manager-plan.md "New games
+// from mods"): found in the mods folder beside this module (mods\<id>\mod.json; the module's folder's parent when it is
+// "layer") the first time the games are listed, and again by rescan_mod_games. A mod can't take a game Sim-QVFR has
+// (its id or its exe), nor another mod's. Its GameInfo lives for the process: a removed mod's game stays listed until
+// the launcher restarts. The core loads that mod's DLL for it (games/adapters.cpp), through the trust check.
+struct ModGame {
+    std::wstring modId, dll;  // its mods\<modId>\<dll>
+    std::wstring folder;      // that mod's folder, in full (the package's mods\, or developer mode's developer folder)
+    const GameInfo* game = nullptr;
+    // Its look in the launcher (mod.json's game entry): "accent" "#rrggbb" (its tab's colour until the player picks
+    // one), "icon" a PNG in the mod's folder (its Game tab's card; full path, empty: none).
+    bool hasAccent = false;
+    uint32_t accent = 0;  // 0xRRGGBB
+    std::wstring icon;
+    // A game that reaches OpenXR through OpenVR (mod.json's "openvr": { "dll", "provide" }; launcher/openvr_dll.h): its
+    // openvr_api.dll under the game's folder (also GameInfo::openComposite, so the launch treats it as ACC's), and what
+    // goes there: OpenComposite (`openvrProvide` empty) or the mod's own file (its full path). Empty dll: none.
+    std::wstring openvrDll, openvrProvide;
+};
+// The mod that adds `game`; null for one of Sim-QVFR's own.
+const ModGame* mod_game(const GameInfo* game);
+// Looks in the mods folder again (the launcher, once a mod is added); how many games were added.
+int rescan_mod_games();
+// Reads one mod.json's new games (for tests: `modsFolder` instead of the one beside the module); how many were added.
+int add_mod_games_from(const std::wstring& modsFolder);
 // The game with this id ("ace", "acc"; any case); null for none.
 const GameInfo* game_by_id(const char* id);
 // The game the launcher starts: the one chosen (set_launcher_game, from [launcher] game), ACE until then.
@@ -156,6 +234,21 @@ const GameInfo* current_game();
 // `sha256` (lowercase hex) is one of the game's builds.
 bool supported_build(const GameInfo& game, const std::string& sha256);
 // One of the game's anti-cheat processes (GameInfo::antiCheat) is running or started this process; its name in `found`.
+// Sim-QVFR's own games (unchanged). For a game a mod adds, use anticheat_scan.
 bool anticheat_running(const GameInfo& game, std::wstring& found);
+
+// The processes on the PC, for a game a mod adds: `own`, one of its mod.json's anti-cheat names runs, or a well-known
+// anti-cheat (known_anticheat) started this process; `elsewhere`, a well-known anti-cheat runs but not as this game's
+// (another game's, an always-on service); `unreadable`, the process list couldn't be read; `parent`, this process's
+// parent (0: unknown); `found`, what matched, for the log.
+struct AntiCheatScan {
+    bool own = false;
+    bool elsewhere = false;
+    bool unreadable = false;
+    unsigned long parent = 0;
+    unsigned long ancestors[3] = {};  // parent, grandparent, great-grandparent (0: unknown)
+    std::wstring found;
+};
+AntiCheatScan anticheat_scan(const GameInfo& game);
 
 }  // namespace simqvfr::games

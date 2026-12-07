@@ -17,6 +17,8 @@ bool ace_single_pass_stereo_on();
 // the log ("verified build" or "unverified build"), and the fingerprints' trust in their own expectations
 // (fingerprint.cpp). Hashed once, at the first call (logged). `sha256`: the exe's hash ("" if unreadable).
 bool ace_verified_build(std::string* sha256 = nullptr);
+// Whether this process is AssettoCorsaEVO.exe (by its file name: the mod build has no game registry).
+bool ace_process_is_ace();
 // Offline tests (a WARP device, not ACE): the answer ace_verified_build gives, in place of the exe's hash.
 void ace_verified_build_for_tests(bool verified);
 

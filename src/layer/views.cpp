@@ -15,7 +15,6 @@
 #include "quad/fov_crop.h"
 #include "xr.h"
 #include "layer/layer.h"
-#include "games/ace/replay_probe.h"
 
 namespace simqvfr::layer {
 
@@ -460,7 +459,8 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
             }
             if (tracing)
                 trace_end(trace, tan, valid, distance, fromGame);
-            replay_probe_set_gaze(ndc);
+            if (FocusImages* images = focus_images())
+                images->set_gaze(ndc);
         }
     }
     if (experiment.focusOnly && capacity > 0 && XR_SUCCEEDED(r)) {  // each eye's view narrowed straight ahead

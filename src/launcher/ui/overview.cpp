@@ -200,6 +200,25 @@ float game_panel(float x, float y, float w, bool draw) {
     }
     const games::GameInfo& game = games::launcher_game();
     const float inner = w - 2 * kPad;
+    if (!game_available(game)) {  // a nightly with no game mod installed: no game to show, only the way to choose them
+        const std::wstring title = tr(L"No game yet");
+        const std::wstring text = tr(L"Sim-QVFR adds each game as a mod of its own. Choose the games you play: they come "
+                                     L"into the rail, ready to launch.");
+        const std::wstring choose = tr(L"Choose Games");
+        const float titleH = cv.measure_height(title, kGameTitle, inner);
+        const float textH = cv.measure_height(text, t::kCallout, inner);
+        const float h = kPad + titleH + 10 + textH + 16 + t::kControlHeight + kPad;
+        if (draw) {
+            cv.text(title, kGameTitle, {x + kPad, y + kPad, inner, titleH + 2}, col(app.c->label), Align::Leading, false, true);
+            reader_text({x + kPad, y + kPad, inner, titleH}, title, 1);
+            const float ty = y + kPad + titleH + 10;
+            cv.text(text, t::kCallout, {x + kPad, ty, inner, textH + 2}, col(app.c->label_secondary), Align::Leading, false, true);
+            reader_text({x + kPad, ty, inner, textH}, text);
+            button(kLaunch, {x + kPad, ty + textH + 16, button_width(choose) + 24, t::kControlHeight}, choose, Btn::Primary,
+                   kIconPlus);
+        }
+        return h;
+    }
     // The header.
     const std::wstring name = game.name;
     const float nameH = cv.measure_height(name, kGameTitle, inner);
@@ -417,9 +436,8 @@ std::vector<Tile> picture_tiles() {
         out.push_back({tr(L"View & helmet"), line, crop && app.s.crop ? tr(L"Edges cropped") : tr(L"Whole view rendered"),
                        L"", 3, I18N(L"View & helmet")});
     }
-    const bool ownDlss = game_has(&games::GameFeatures::sideLoadedDlss), cheeky = game_has(&games::GameFeatures::foveatedDlss),
-               multiView = multi_view_game();
-    if (ownDlss || cheeky || multiView) {
+    const bool ownDlss = game_has(&games::GameFeatures::sideLoadedDlss), multiView = multi_view_game();
+    if (ownDlss || multiView) {
         std::wstring line;
         const auto add = [&line](const std::wstring& part) { line += (line.empty() ? L"" : L" · ") + part; };
         if (multiView)
@@ -427,15 +445,11 @@ std::vector<Tile> picture_tiles() {
         if (ownDlss)
             add(own_upscaler_available() && app.s.dlss.on ? trf(L"{upscaler} on", {{L"upscaler", upscaler_name()}})
                                                           : trf(L"{upscaler} off", {{L"upscaler", upscaler_name()}}));
-        if (cheeky)
-            add(app.s.cheeky.load ? tr(L"Foveated DLSS on") : tr(L"Foveated DLSS off"));
         if (line.empty())
             line = tr(L"Sim-QVFR draws the views");
         // It opens the DLSS card where the game has one (its switch is there), else Rendering.
         out.push_back({tr(L"Rendering"), line, L"", L"", 3,
-                       ownDlss  ? (fsr_pc() ? I18N(L"FSR (experimental)") : I18N(L"DLSS"))
-                       : cheeky ? I18N(L"Foveated DLSS")
-                                : I18N(L"Rendering")});
+                       ownDlss ? (fsr_pc() ? I18N(L"FSR (experimental)") : I18N(L"DLSS")) : I18N(L"Rendering")});
     }
     for (Tile& tile : out)
         tile.pane = Pane::Picture;
@@ -520,8 +534,10 @@ std::vector<Tile> game_tiles() {
     if (const double target = target_hz(); !sessions.empty() && target > 0 && sessions.front()->fps < target * 0.97)
         diag.chip = trf(L"Below {fps} fps", {{L"fps", fixed(L"%.0f", target)}});
     out.push_back(diag);
-    std::size_t count = 0;
-    games::all_games(count);
+    std::size_t all = 0, count = 0;
+    const games::GameInfo* const* list = games::all_games(all);
+    for (std::size_t i = 0; i < all; ++i)
+        count += game_available(*list[i]) ? 1 : 0;  // a nightly: the games whose mod is installed
     const games::GameInfo& game = games::launcher_game();
     out.push_back({tr(L"Games"),
                    trn(static_cast<long long>(count), L"{shown} of {count} game shown",
@@ -701,7 +717,9 @@ float overview_page(float x, float y, float w, bool draw) {
     float ry = side ? y : y + ph + 24;
     if (app.sessions.empty()) {  // no race yet with Sim-QVFR: what to do, in one line
         const std::wstring hello =
-            tr(L"You’re set. Pick your game on the left, then press Launch. Changes here save as you make them.");
+            game_available(games::launcher_game())
+                ? tr(L"You’re set. Pick your game on the left, then press Launch. Changes here save as you make them.")
+                : tr(L"No games yet: press Choose Games to pick the games you play, or add them in Settings > Mods.");
         const float th = app.canvas.measure_height(hello, t::kBody, rw - 2 * kTilePad - 8);
         const Rect r{rx, ry, rw, th + 2 * 12};
         if (draw) {
@@ -718,7 +736,11 @@ float overview_page(float x, float y, float w, bool draw) {
         std::vector<Tile> tiles;
         bool kofi;
     } groups[] = {{Tab::Picture, picture_tiles(), false}, {Tab::Headset, headset_tiles(), false}, {Tab::Game, game_tiles(), true}};
+    bool custom = false;
+    layout_page(Tab::Picture, custom);
     for (const auto& g : groups) {
+        if (custom && g.tab != Tab::Game)  // a mod's own tabs: their cards aren't Sim-QVFR's tiles
+            continue;
         ry += group_header(g.tab, rx, ry, rw, draw) + 12;
         ry += tile_grid(g.tiles, g.kofi, rx, ry, rw, draw) + 24;
     }

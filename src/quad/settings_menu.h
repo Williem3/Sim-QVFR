@@ -6,9 +6,9 @@
 #include <string>
 #include <vector>
 
-#include "../cheeky/cheeky_settings.h"
 #include "../engine/dlss_settings.h"
 #include "../engine/nr_settings.h"
+#include "../mod_api/mod_settings.h"
 #include "car_lighting.h"
 #include "road_focus_shape.h"
 #include "color_grade.h"
@@ -34,11 +34,8 @@ enum class MenuItem {
     // The Headset page: the performance overlay ([osd], osd.h), the clock ([clock]; ClockWidth its size) and the
     // panels' places.
     Overlay, OverlayYaw, OverlayPitch, OverlayWidth, Clock, ClockYaw, ClockPitch, MenuYaw, MenuPitch, MenuWidth,
-    // The page switch, and with Cheeky running the Foveated DLSS page ([cheeky], cheeky_settings.h).
-    Page, CheekyProcessing, CheekyOuterDlaa, CheekyOuterScale, CheekyOuterPreset, CheekyFocusPreset,
-    CheekySupersampling, CheekyMotionFix, CheekyNr, CheekyNrPreset, CheekyNrPasses,
-    // The Frame generation page (Cheeky's DLSS-G).
-    FgOn, FgMultiplier, FgSize, FgScale, FgPeriphery, FgRelease, FgBorder,
+    // The page switch.
+    Page,
     // Sim-QVFR's own frame generation (layer/framegen.h): Automatic or Fixed 2x, its kick-in and its headroom.
     OwnFgAutomatic, OwnFgBelow, OwnFgHeadroom,
     // The View crop page (QVFR, [crop], fov_crop.h), and the Helmet page ([helmet], helmet.h).
@@ -58,12 +55,10 @@ enum class MenuItem {
     Sharpening,
     // The settings page, after Sharpening, for a game with it (MenuLaunch::textureMatch: ACE).
     TextureMatch,
-    // The settings page, after Texture match, for a game with it (MenuLaunch::leafEdges: ACC): trees, then fences.
-    LeafEdgesTrees, LeafEdgesFences,
     // The DLSS page, Sim-QVFR's own ([dlss], engine/dlss_settings.h), for a game with it (MenuLaunch::ownDlss: LMU): on,
     // the focus views' mode and preset, the eyes' preset, texture sharpening, the lights' glow; with MenuLaunch::fsr the
-    // upscaler (DLSS or AMD FSR, an experiment).
-    DlssOn, DlssUpscaler, DlssFocusMode, DlssFocusPreset, DlssEyePreset, DlssSharpening, DlssLightGlow,
+    // upscaler (DLSS or AMD FSR, an experiment); while FSR runs, its version (FSR 4 or FSR 3.1).
+    DlssOn, DlssUpscaler, DlssFsrVersion, DlssFocusMode, DlssFocusPreset, DlssEyePreset, DlssSharpening, DlssLightGlow,
     // The DLSS-NR page ([dlss_nr], engine/nr_settings.h), for a launch that can run it (MenuLaunch::ownNr): on, the
     // model's settings, where it runs relative to DLSS, the focus views' working size, the edge blend, the periphery
     // and how much of it at what working size.
@@ -96,13 +91,31 @@ enum class MenuItem {
     OverlayStyle, LookToShow, LookToShowDim, ClockLookToShow, ClockLookDim,
     // The pages' section headers: the launcher's card names, drawn as small headings, never selected (menu_key skips
     // them). Each page is a launcher tab, its sections that tab's cards.
-    HeadResolution, HeadFoveation, HeadView, HeadDlss, HeadNr, HeadCheeky, HeadFg, HeadOwnFg, HeadMenu, HeadOverlay, HeadClock,
+    HeadResolution, HeadFoveation, HeadView, HeadDlss, HeadNr, HeadOwnFg, HeadMenu, HeadOverlay, HeadClock,
     HeadVision, HeadShowcase, HeadCpu, HeadColor, HeadCarLight
 };
-// A section header (HeadResolution .. HeadCarLight): drawn as a heading, skipped by Up and Down.
+// A loaded mod's own settings (its settings.json, mod_api/mod_settings.h) on a page of its own: entry k of the page's
+// mod is the line kMenuModItem0 + k (a toggle, choice, slider, number or preset), section k's heading kMenuModHead0 + k,
+// and kMenuModHead0 + kModSettingsMax the mod's own heading over the entries before its first section. Data-driven:
+// no mod's code in the menu.
+inline constexpr int kMenuModItem0 = 0x1000, kMenuModHead0 = 0x2000;
+inline MenuItem menu_mod_item(int k) { return static_cast<MenuItem>(kMenuModItem0 + k); }
+inline MenuItem menu_mod_head(int k) { return static_cast<MenuItem>(kMenuModHead0 + k); }
+// The mod entry a line is (its index in settings.json), or -1: not a mod's line (its headings included).
+inline int menu_mod_entry(MenuItem item) {
+    const int i = static_cast<int>(item) - kMenuModItem0;
+    return i >= 0 && i < mod_api::kModSettingsMax ? i : -1;
+}
+inline bool menu_mod_heading(MenuItem item) {
+    const int i = static_cast<int>(item) - kMenuModHead0;
+    return i >= 0 && i <= mod_api::kModSettingsMax;
+}
+
+// A section header (HeadResolution .. HeadCarLight, or a mod's): drawn as a heading, skipped by Up and Down.
 inline bool menu_item_is_header(MenuItem item) {
-    return static_cast<int>(item) >= static_cast<int>(MenuItem::HeadResolution) &&
-           static_cast<int>(item) <= static_cast<int>(MenuItem::HeadCarLight);
+    return (static_cast<int>(item) >= static_cast<int>(MenuItem::HeadResolution) &&
+            static_cast<int>(item) <= static_cast<int>(MenuItem::HeadCarLight)) ||
+           menu_mod_heading(item);
 }
 
 // Where the panel floats ([menu], set in the launcher's Headset menu pane or from the menu itself,
@@ -147,6 +160,7 @@ struct MenuValues {
     bool cpuIsolateMain = kCpuIsolateMain.def != 0;  // [cpu] isolate_main_thread: the main thread's core to itself
     bool turbo = kTurbo.def != 0;  // [cpu] turbo: the game's xrWaitFrame returns at once (layer/turbo.h)
     // [experiment] framegen_automatic, framegen_auto_below_percent, framegen_auto_headroom_percent (live)
+    bool fgOn = kFramegenOn.def != 0;  // [experiment] framegen (the Mode's Off; live while a launch with it on runs)
     bool fgAutomatic = kFramegenAutomatic.def != 0;
     int fgAutoBelow = kFramegenAutoBelow.def, fgAutoHeadroom = kFramegenAutoHeadroom.def;
     bool crop = false;        // [crop] enabled (QVFR)
@@ -155,8 +169,6 @@ struct MenuValues {
     int objectDetail = kObjectDetail.def;  // [experiment] object_detail (QVFR, a game with it: X-Plane), percent
     int sharpen = 0;          // [quad] sharpen_percent (QVFR, a game with it), percent; 0 off
     int textureMatch = kPeripheryTextureMatch.def;  // [quad] periphery_texture_match (a game with it), percent; 0 off
-    int leafTrees = kLeafEdgesTrees.def;    // [quad] leaf_edges_trees (a game with it), percent; 0 off
-    int leafFences = kLeafEdgesFences.def;  // [quad] leaf_edges_fences (a game with it), percent; 0 off
     ColorGrade color;         // [quad] color_correction and its values (QVFR, a game with sharpening; the Colour page)
     CarLighting carLight;     // [quad] car_light and its values (QVFR, a game with it; the Colour page's Night cars)
     int eyeOff = 0;           // [quad] eye_off (a game with it): 0 both eyes on, 1 the left off, 2 the right (eye_off.h)
@@ -182,7 +194,6 @@ struct MenuLaunch {
     // What the game has (games/game.h GameFeatures): the View crop and Helmet pages, and resolution changes applied
     // while it runs (otherwise at the next launch).
     bool cropPage = true, helmetPage = true, liveResolution = true;
-    bool fgPage = true;  // Cheeky's frame generation page (GameFeatures::frameGeneration)
     // The Focus shape page and the optimizer: off for a game whose path has neither (ATS).
     bool shapePage = true, optimize = true;
     // The sizes follow the corner path's rule (quad/corner_fit.h: the SCS games), not the four views' fit.
@@ -195,8 +206,6 @@ struct MenuLaunch {
     bool sharpening = false;
     // Periphery texture match on the settings page (GameFeatures::peripheryTextureMatch), as objectDetail.
     bool textureMatch = false;
-    // Leaf edges on the settings page (GameFeatures::leafEdges), as objectDetail.
-    bool leafEdges = false;
     // One eye off on the Picture page (GameFeatures::eyeOff), as objectDetail.
     bool eyeOff = false;
     // Night car lighting on the Colour page (GameFeatures::carLighting, QVFR), and whether it was on at launch (its
@@ -234,6 +243,9 @@ struct MenuLaunch {
     bool fsrPc = false;
     // DLSS-NR can run in this launch: ownDlss and the player's nvngx_dlssnr.dll in [dlss_nr] folder. Its page, live.
     bool ownNr = false;
+    // The game's own DLSS can take DLSS-NR (LMU: ownDlss outside a game's TAA chain, an RTX card): the DLSS-NR page
+    // shows, with its settings where ownNr, else what it needs.
+    bool nrPage = false;
     // Texture sharpening was on at launch, so its hook and shader twins were made: its settings are live. Off at launch,
     // turning it on applies at the next launch (the page says so).
     bool sharpeningReady = false;
@@ -251,17 +263,22 @@ struct MenuLaunch {
     bool adapterQvfr = false;
 };
 
-// Cheeky Foveated DLSS, when the layer runs it: its version (for the credit line) and [cheeky]'s live keys.
-struct MenuCheeky {
-    bool available = false;
-    std::wstring version;
-    CheekySettings values;
+// A mod the game runs with that has settings of its own (the core read its settings.json beside its DLL at load): a
+// page named after it, its entries as the launcher's Mod settings card has them, its values as [mod_<id>] holds them.
+struct MenuMod {
+    std::wstring id, name;
+    std::vector<mod_api::ModSetting> settings;
+    mod_api::ModValues values;  // by key (mod_api::mod_values)
 };
+// Whether a mod gets a page: it has a toggle, choice, slider, number or preset.
+bool menu_mod_has_page(const MenuMod& mod);
 
 struct SettingsMenu {
     MenuLaunch launch;
     MenuValues values;
-    MenuCheeky cheeky;
+    std::vector<MenuMod> mods;
+    // Set by menu_key when it changed a mod's values (its index in `mods`): the layer writes that mod's [mod_<id>].
+    int modChanged = -1;
     int page = 0;  // index into menu_pages
     int selected = 0;
     // What Adjust point picks (ShapePoint): kFocusWholeShape (its points moved together), or a point; its place:
@@ -294,9 +311,13 @@ struct SettingsMenu {
 // game with it: colour correction), View (View & helmet; a game without either, no page), Headset (Headset menu,
 // Performance overlay, Clock) and Game (CPU). The user's layout (2026-11-16); before it ten pages of their own names,
 // some of one line, the page shown only by its title. Colour: its own page after Foveation at the user's ask (2026-11-18).
-enum class MenuPage { Picture, Foveation, Color, View, Headset, Game };
+// Then a page per mod with settings of its own (MenuMod), last, named after the mod. DLSS-NR: its own page after Picture
+// for a game that can run it (MenuLaunch::nrPage; a player's ask, 2026-12-03).
+enum class MenuPage { Picture, Foveation, Color, View, Headset, Game, Nr, Mod };
 std::vector<MenuPage> menu_pages(const SettingsMenu& menu);
 MenuPage menu_page(const SettingsMenu& menu);
+// The mod whose page is shown (its index in menu.mods), or -1: not a mod's page.
+int menu_page_mod(const SettingsMenu& menu);
 // The pages' names for the tab strip under the title, in order (menu_pages'); the current one is menu.page.
 std::vector<std::wstring> menu_tabs(const SettingsMenu& menu);
 // The section the selected line is in: its header (MenuItem::Head*), or the page's first one for the page switch and
@@ -310,8 +331,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu);
 // The current page's name, as its tab shows it ("Picture", "View & DLSS", "Headset", "Game"): in the player's language
 // (lang.h), or with `shown` false in English (the log's "settings menu: ..." lines).
 std::wstring menu_page_name(const SettingsMenu& menu, bool shown = true);
-// The panel's title ("Headset menu", the method added for the API path), and its line under it: Cheeky's pages their credit ("CheekyFoveatedDLSS - v0.6.3"),
-// the settings page the optimizer's detail while it has one; else empty.
+// The panel's title ("Headset menu", the method added for the API path), and its line under it: the settings page the
+// optimizer's detail while it has one; else empty.
 std::wstring menu_title(const SettingsMenu& menu);
 std::wstring menu_subtitle(const SettingsMenu& menu);
 // One key: Up/Down select (wrapping), Left/Right step the value. True when a value changed.
@@ -320,12 +341,11 @@ bool menu_key(SettingsMenu& menu, MenuKey key);
 // The values in an ini, read as the launcher reads them (unset periphery and density follow eye_scale).
 MenuValues read_menu_values(const wchar_t* ini);
 // Writes the menu's keys (resolution, the crop and the helmet; object detail only with `objectDetail`,
-// sharpening and colour correction only with `sharpening`, periphery texture match only with `textureMatch`, leaf
-// edges only with `leafEdges`, a game that has it). False if the file cannot be written.
+// sharpening and colour correction only with `sharpening`, periphery texture match only with `textureMatch`, a game
+// that has it). False if the file cannot be written.
 bool write_menu_values(const wchar_t* ini, const MenuValues& values, bool objectDetail = false,
                        bool focusQuads = false, bool sharpening = false, bool eyeOff = false, bool carLighting = false,
-                       bool focusCorridor = false, bool textureMatch = false, bool showcase = false,
-                       bool leafEdges = false);
+                       bool focusCorridor = false, bool textureMatch = false, bool showcase = false);
 
 // What the values ask for against the launch (QVFR), by the layer's rule (views4_layout.h's
 // views4_fit): the views share ACE's launch target, so periphery and focus trade width; the focus
@@ -348,6 +368,7 @@ struct MenuLine {
     bool selected = false;
     bool capped = false;  // asked above the launch size: `value` also says what is in effect
     bool header = false;  // a section's heading (the launcher's card name): no value, never selected
+    bool disabled = false;  // a mod's entry its enable_if turns off: drawn dim, its value unchanged by the keys
 };
 // The page's lines, labels and values in the player's language (lang.h); `shown` false: in English, for the log
 // (layer/menu.cpp's "settings menu: <page> / <section>: <label> -> <value>" stays English).
