@@ -178,7 +178,12 @@ void live_apply(const LiveSettings& l) {
         // The look, and the offset of the mode the menu edits (focus_offset.h: eye tracked or fixed).
         game->qvfr_set_focus_look(l.feather, l.cornerRadius, l.border, l.borderColor, l.offset.for_mode(l.gaze));
         game->qvfr_set_sharpness(l.sharpen / 100.0);  // [quad] sharpen_percent: CAS in the game's own composition
- game->qvfr_set_color_grade(l.color); // [quad] colour correction in the game's own composition
+        if (!game->shows_overlay()) {  // colour correction in the game's own composition, as a mod takes it: live_view's
+            games::GameAdapter::LiveView v;  // grade (mod ABI 1 since 2.0.1; RF2 reads only that from it)
+            v.sharpness = l.sharpen / 100.0;
+            color_grade_constants(l.color, v.grade);
+            game->live_view(v);
+        }
     }
     if (experiment.views4 && game_features().gpuRegulator) { const Views4Sizes sizes = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY); game->qvfr_set_regulator(read_regulator(live.ini.c_str()), sizes.density); }
     if (experiment.views4 && !experiment.views4EyeCamera) {  // the focus mask: the shape as the compositor has it

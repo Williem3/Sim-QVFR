@@ -89,11 +89,13 @@ public:
         if (analysis())
             renderer.set_sharpness(sharpness);
     }
-    void qvfr_set_color_grade(const simqvfr::ColorGrade& color) override {
- if (analysis())
-  renderer.set_color_grade(color);
- }
- // The overlay badge: how the focus views are drawn. NVIDIA's multi-view is MVR; instancing is the software one (as in LMU).
+    // The ini's colour correction (live_ini.cpp: at the start and live): only the grade is RF2's to use (its sizes come
+    // through qvfr_set_live). A mod gets it through the mod ABI's live_view (SqvfrLiveView.grade, 2.0.1).
+    void live_view(const LiveView& view) override {
+        if (analysis())
+            renderer.set_color_grade(view.grade);
+    }
+    // The overlay badge: how the focus views are drawn. NVIDIA's multi-view is MVR; instancing is the software one (as in LMU).
     simqvfr::games::QvfrMultiView qvfr_multi_view() const override {
         using simqvfr::games::QvfrMultiView;
         if (!analysis() || !hooked_)
