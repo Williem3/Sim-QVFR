@@ -433,7 +433,9 @@ Card cpu_card() {
 // cards): on (the next launch), Automatic or Fixed 2x and Automatic's two settings (live; the headset menu's Game page
 // has them too). The things that keep it off said, as the layer's FramegenBlock has them.
 Card own_fg_card() {
-    Card c{Tab::Picture, tr(L"Frame generation"), Applies::Live};
+    // No card tag: its switch applies at the next game start, Automatic and its sliders at once; each row says its own,
+    // so the card never says "Changes now" over a row that says "Next game start".
+    Card c{Tab::Picture, tr(L"Frame generation"), Applies::None};
     c.body = [](Body& b) {
         b.toggle(kOwnFg, tr(L"Frame generation"), app.s.ownFg,
                  app.s.ownFg ? tr(L"On: the game runs at half the headset’s refresh and Sim-QVFR makes the frame between "
