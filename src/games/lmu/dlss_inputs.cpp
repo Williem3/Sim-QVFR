@@ -26,11 +26,13 @@ bool drawnLogged = false;
 int drawnMisses = 0;
 int choiceSaid = 0;  // passes with more than one pair of the eye's FOV said (the first few)
 
-// The camera watch (the race-start glitch lines, 2026-12-08): what DLSS's camera choice did, a line per second while
-// anything is off and one per 15 s otherwise, and the pass's pairs in full for the first of each kind. What it counts:
+// The camera watch (the race-start tears, 2026-12-08): what DLSS's camera choice did, a line per second while anything
+// is off (the first 20, then one per 30 s) and one per 5 minutes otherwise, and the pass's pairs in full for the first
+// of each kind (12 a session). What it counts:
 //   the ring: pairs a full pass replaced with later ones (mvr_view_pair_watch: it keeps 16);
 //   blind picks: several pairs with the eye's FOV and none with static-world draws (the first of them taken);
-//   jumps: the eye's camera over 2 m and over 150 m/s from its last pass's (no car does 540 km/h);
+//   jumps: the eye's camera over 2 m and over 150 m/s from its last pass's (no car does 540 km/h): counted, not a
+//     finding by themselves (the game's own camera cuts: the garage, a session's start; both eyes jump alike);
 //   the eyes apart: the two eyes' cameras of one frame not 4-9 cm from each other (one of them isn't this frame's);
 //   held and missed passes (the camera of a frame before, none).
 struct Pick {
@@ -52,13 +54,14 @@ struct Watch {
     double position[2][3] = {};
     LARGE_INTEGER positionAt[2] = {};
     bool havePosition[2] = {}, leftFresh = false;
-    int said = 0, saidInWindow = 0;
+    int said = 0, saidInWindow = 0, offLines = 0;
     int marked = 0;  // passes left to say in full after Ctrl+Alt+Q (lmu_camera_watch_mark)
 } watch;
 
-// The pass's pairs in full, for the first few of the watch's findings (at most two a window, 40 a session).
+// The pass's pairs in full, for the first few of the watch's findings (at most two a window, 12 a session).
+constexpr int kWatchSaid = 12;
 void watch_say(int eye, const char* what) {
-    if (watch.said >= 40 || watch.saidInWindow >= 2)
+    if (watch.said >= kWatchSaid || watch.saidInWindow >= 2)
         return;
     ++watch.said;
     ++watch.saidInWindow;
@@ -105,7 +108,7 @@ void watch_pass(int eye, bool found, bool held, const float (&view)[16]) {
         watch_say(eye, held ? "none of its own, the camera of a frame before taken" : "no camera");
     if (w.marked > 0) {  // the mark's: said whatever the session's count
         --w.marked;
-        w.said = (std::min)(w.said, 39);
+        w.said = (std::min)(w.said, kWatchSaid - 1);
         w.saidInWindow = (std::min)(w.saidInWindow, 1);
         watch_say(eye, "at the glitch mark (Ctrl+Alt+Q)");
     }
@@ -137,13 +140,6 @@ void watch_pass(int eye, bool found, bool held, const float (&view)[16]) {
                 ++w.jumps;
                 if (moved > w.jumpMost)
                     w.jumpMost = moved;
-                if (!said) {
-                    char what[160];
-                    std::snprintf(what, sizeof(what), "the camera jumped %.1f m in %.1f ms (from %.1f %.1f %.1f)", moved,
-                                  dt * 1e3, w.position[e][0], w.position[e][1], w.position[e][2]);
-                    watch_say(eye, what);
-                    said = true;
-                }
             }
         }
         std::memcpy(w.position[e], at, sizeof(at));
@@ -175,9 +171,11 @@ void watch_pass(int eye, bool found, bool held, const float (&view)[16]) {
     unsigned replacedWorldMost = 0, addedMost = 0;
     mvr_view_pair_watch(replaced, replacedWorld, replacedWorldMost, addedMost);
     // (Pairs replaced are the ring's ordinary work in a race: not a finding by themselves.)
-    const bool off = w.blind || w.nearest || w.jumps || w.apartOdd || w.held || w.missed;
-    if (off || seconds(w.lastLine, now) >= 15.0) {
+    const bool off = w.blind || w.nearest || w.apartOdd || w.held || w.missed;
+    if (off ? w.offLines < 20 || seconds(w.lastLine, now) >= 30.0 : seconds(w.lastLine, now) >= 300.0) {
         w.lastLine = now;
+        if (off)
+            ++w.offLines;
         simqvfr::logf("lmu dlss: camera watch: %s: %.1f s, %u passes; most pairs a pass kept %u of 16 (%llu replaced, %llu "
                       "of them with static-world draws, the most %u); %u passes with several of the eye's FOV (the most "
                       "%d), %u with a full ring, %u blind picks, %u taken by their place; %u jumps (the largest %.1f m); the eyes %.1f-%.1f cm "
