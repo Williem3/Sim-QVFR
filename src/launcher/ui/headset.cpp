@@ -259,17 +259,20 @@ void hotkey_rows(Body& b, const std::vector<HotkeyAction>& actions) {
 Card hotkeys_card() {
     Card c{Tab::Headset, tr(L"Hotkeys"), Applies::Live};
     c.body = [](Body& b) {
-        // The columns' names over the buttons.
+        b.note(tr(L"To open the headset menu from your wheel, click No button beside Open or close, then press the "
+                  L"button on your wheel."));
+        // The first group's name in the actions' column, and on its line the columns' names, right over the buttons.
         b.custom(t::kFootnote.lineHeight, [](const Rect& r) {
             const Columns c = columns(r.w);
+            const std::wstring group = tr(L"Headset menu");
+            reader_text({r.x, r.y, c.labelW, r.h}, group, 3);
+            app.canvas.text(fit(group, t::kFootnote, c.labelW - 8), t::kFootnote, {r.x, r.y, c.labelW - 8, r.h},
+                            col(app.c->label_muted));
             app.canvas.text(tr(L"Keyboard"), t::kFootnote, {r.x + c.labelW, r.y, c.buttonW, r.h},
                             col(app.c->label_muted), Align::Center);  // centred over its buttons, as their labels are
             app.canvas.text(tr(L"Wheel"), t::kFootnote, {r.x + c.labelW + c.buttonW + kHotkeyGap, r.y, c.buttonW, r.h},
                             col(app.c->label_muted), Align::Center);
         });
-        b.note(tr(L"To open the headset menu from your wheel, click No button beside Open or close, then press the "
-                  L"button on your wheel."));
-        b.group(tr(L"Headset menu"));
         hotkey_rows(b, {HotkeyAction::MenuToggle, HotkeyAction::MenuUp, HotkeyAction::MenuDown, HotkeyAction::MenuLeft,
                         HotkeyAction::MenuRight});
         b.group(tr(L"In the game"));
