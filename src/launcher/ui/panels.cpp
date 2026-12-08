@@ -123,11 +123,17 @@ void panel_overlay() {
     app.panelScrollMax = std::max(0.0f, contentH - body.h);
     app.panelScroll = std::clamp(app.panelScroll, 0.0f, app.panelScrollMax);
     app.panelCard = card;
-    cv.push_clip(body);
+    // Drawn clipped to the body widened by a focus ring's reach at the sides and the bottom (into the card's padding), so a
+    // focused control at an edge keeps its whole ring; the hits stay the body's.
+    constexpr float kRingReach = 6;
+    cv.push_clip({body.x - kRingReach, body.y, body.w + 2 * kRingReach, body.h + kRingReach});
     const size_t firstHit = app.hits.size();
     panel_content(app.panel, body.x, body.y - app.panelScroll, body.w, true);
     clip_hits_since(firstHit, body);  // a row scrolled under the header never takes the close button's click
     cv.pop_clip();
+    // Where the content is, when it scrolls: a thumb in the card's right padding, a fade at a cut edge.
+    scroll_marks(body, app.panelScroll, app.panelScrollMax, app.panel == PanelKind::Color ? app.c->surface : app.c->bg,
+                 card.right() - pad / 2 - 1.5f);
     mod_details_overlay();  // over the Settings panel; only it answers while open
 }
 

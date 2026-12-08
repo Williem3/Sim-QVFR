@@ -57,9 +57,10 @@ float about_pane(float x, float y, float w, bool draw) {
         language.label = tr(L"Launcher language");
         language.desc = tr(L"The launcher’s and the headset menu’s text; it changes in a running game too. "
                            L"Translations are files in the lang folder; a line not translated yet shows in English.");
-        language.controlW = popup_width(names.data(), static_cast<int>(names.size()), 160);
-        language.controlH = t::kControlHeight;
         const std::wstring value = names[static_cast<size_t>(selected)];
+        // As wide as the language shown (at least 160): its description gets the rest (its menu shows every name whole).
+        language.controlW = popup_width(&value, 1, 160);
+        language.controlH = t::kControlHeight;
         language.control = [value](const Rect& r) { popup_button(kLanguage, r, value, false); };
         h += section(x, y + h, w, tr(L"Language"), {language}, L"", draw) + t::kSpace6;
     }

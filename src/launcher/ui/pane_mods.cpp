@@ -418,10 +418,8 @@ float pill(float x, float y, int tone, const std::wstring& text, const char* ico
     if (draw) {
         const uint32_t bg[] = {app.c->success_bg, app.c->warning_bg, app.c->danger_bg, app.c->segment_track};
         const uint32_t fg[] = {app.c->success, app.c->warning, app.c->danger, app.c->label_secondary};
-        if (!bare) {
-            app.canvas.fill({x, y, w, 22}, col(bg[tone]), 6);
-            app.canvas.stroke(Rect{x, y, w, 22}.inset(0.5f, 0.5f), col(fg[tone], 0.25f), 1, 6);
-        }
+        if (!bare)  // as every chip: its tint, the control radius, no edge
+            app.canvas.fill({x, y, w, 22}, col(bg[tone]), t::kRadiusControl);
         if (icon)
             app.canvas.path(icon, {x + padX, y + 5, 12, 12}, 16, col(fg[tone]), 1.6f);
         app.canvas.text(text, t::kBadge, {x + padX + iconW, y, w - 2 * padX - iconW, 22}, col(fg[tone]), Align::Center);
@@ -430,8 +428,8 @@ float pill(float x, float y, int tone, const std::wstring& text, const char* ico
 }
 
 void icon_tile(const Rect& r) {
-    app.canvas.fill(r, col(app.c->control_bg), 6);
-    app.canvas.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, 6);
+    app.canvas.fill(r, col(app.c->control_bg), t::kRadiusControl);
+    app.canvas.stroke(r, col(app.c->control_border), 1, t::kRadiusControl);
     const float s = std::round(r.w * 0.5f);
     app.canvas.path(kIconCube, {r.x + (r.w - s) / 2, r.y + (r.h - s) / 2, s, s}, 16, col(app.c->accent), 1.4f);
 }
@@ -536,21 +534,21 @@ constexpr float kModRowH = 56;
 void mod_group(Body& b, const std::wstring& title, const std::wstring& caption, const std::vector<size_t>& rows) {
     if (rows.empty())
         return;
-    b.custom(t::kBodyStrong.lineHeight, [&](const Rect& r) {
-        app.canvas.text(title, t::kBodyStrong, {r.x, r.y, r.w, r.h}, col(app.c->label));
-        const float tw = std::ceil(app.canvas.measure(title, t::kBodyStrong));
+    b.custom(t::kHeadline.lineHeight, [&](const Rect& r) {  // a section's heading, as every panel's (headline)
+        app.canvas.text(title, t::kHeadline, {r.x, r.y, r.w, r.h}, col(app.c->label));
+        const float tw = std::ceil(app.canvas.measure(title, t::kHeadline));
         app.canvas.text(caption, t::kSubheadline, {r.x + tw + 10, r.y, r.w - tw - 10, r.h}, col(app.c->label_muted));
         reader_text(r, title + L". " + caption, 3);
     });
     b.custom(kModRowH * static_cast<float>(rows.size()), [&](const Rect& box) {
-        app.canvas.fill(box, col(app.c->group_bg), 8);
-        app.canvas.stroke(box.inset(0.5f, 0.5f), col(app.c->card_border), 1, 8);
+        app.canvas.fill(box, col(app.c->group_bg), t::kRadiusGroup);
+        app.canvas.stroke(box, col(app.c->card_border), 1, t::kRadiusGroup);
         for (size_t k = 0; k < rows.size(); ++k) {
             const size_t i = rows[k];
             const ModEntry& m = app.mods[i];
             const Rect row{box.x, box.y + kModRowH * static_cast<float>(k), box.w, kModRowH};
             if (pointer_in(row))
-                app.canvas.fill(row.inset(1, 1), col(app.c->control_hover, 0.6f), 7);
+                app.canvas.fill(row.inset(1, 1), col(app.c->control_hover, 0.6f), t::kRadiusGroup - 1);
             if (k > 0)
                 app.canvas.line(row.x + 12, row.y + 0.5f, row.right() - 12, row.y + 0.5f, col(app.c->separator), 1);
             icon_tile({row.x + 12, row.y + 12, 32, 32});
@@ -577,7 +575,7 @@ void mod_group(Body& b, const std::wstring& title, const std::wstring& caption, 
             reader_text(row, name + L". " + sub + L". " + spoken);
             app.hits.push_back({static_cast<Ctl>(kModDetails0 + static_cast<int>(i)), row, -1, {}, name});
             if (focused(static_cast<Ctl>(kModDetails0 + static_cast<int>(i))))
-                focus_ring(row.inset(1, 1), 7);
+                focus_ring(row.inset(1, 1), t::kRadiusGroup - 1);
         }
     });
 }
@@ -644,16 +642,18 @@ float detail_row(float x, float y, float w, bool draw, bool first, const std::ws
     return h;
 }
 
-// A small button inside a value (Copy, Show in Explorer): trailing at `right`.
+// A small button inside a value (Copy, Show in Explorer): trailing at `right`, the kit's one small size (28 high).
+constexpr float kSmallControlH = 28;
+
 float small_button(Ctl id, float right, float y, const std::wstring& label, bool draw) {
-    const float w = std::ceil(app.canvas.measure(label, t::kSubheadline)) + 16;
+    const float w = std::ceil(app.canvas.measure(label, t::kSubheadline)) + 20;
     if (draw) {
-        const Rect r{right - w, y - 2, w, 24};
+        const Rect r{right - w, y - 4, w, kSmallControlH};
         const bool over = pointer_in(r);
         Color bg = col(over ? app.c->control_hover : app.c->control_bg), fg = col(app.c->label);
         if (!(over && strong_hover(r, t::kRadiusControl, false, bg, fg))) {
             app.canvas.fill(r, bg, t::kRadiusControl);
-            app.canvas.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
+            app.canvas.stroke(r, col(app.c->control_border), 1, t::kRadiusControl);
         }
         app.canvas.text(label, t::kSubheadline, r, fg, Align::Center);
         app.hits.push_back({id, r, -1, {}, label});
@@ -697,8 +697,8 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
         const float bh = 12 + 20 + (th > 0 ? 2 + th : 0) + 12;
         if (draw) {
             const Rect r{x, y + h, w, bh};
-            cv.fill(r, col(bg[bn.tone]), 8);
-            cv.stroke(r.inset(0.5f, 0.5f), col(fg[bn.tone], 0.35f), 1, 8);
+            cv.fill(r, col(bg[bn.tone]), t::kRadiusGroup);
+            cv.stroke(r, col(fg[bn.tone], 0.35f), 1, t::kRadiusGroup);
             const char* icon = bn.tone == 0 ? kIconCheck : bn.tone == 2 ? nullptr : bn.tone == 1 ? kIconWarn : nullptr;
             const Rect ir{r.x + 12, r.y + 14, 16, 16};
             if (icon)
@@ -731,8 +731,7 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                                     }
                                     if (d) {
                                         const Rect r{vx + cx, vy + cy - 1, pw, 22};
-                                        app.canvas.fill(r, col(app.c->control_bg), 6);
-                                        app.canvas.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, 6);
+                                        app.canvas.fill(r, col(app.c->control_bg), t::kRadiusControl);  // a chip: no edge
                                         app.canvas.text(name, t::kBadge, r, col(app.c->label), Align::Center);
                                     }
                                     cx += pw + 6;
@@ -851,8 +850,8 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                 ch += detail_row(x, 0, w, false, k == 0, rows[k].first, rows[k].second);
             if (draw) {
                 const Rect r{x, y + h, w, ch};
-                cv.fill(r, col(app.c->group_bg), 8);
-                cv.stroke(r.inset(0.5f, 0.5f), col(app.c->card_border), 1, 8);
+                cv.fill(r, col(app.c->group_bg), t::kRadiusGroup);
+                cv.stroke(r, col(app.c->card_border), 1, t::kRadiusGroup);
                 float ry = y + h;
                 for (size_t k = 0; k < rows.size(); ++k)
                     ry += detail_row(x, ry, w, true, k == 0, rows[k].first, rows[k].second);
@@ -953,8 +952,8 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
             ch += detail_row(x, 0, w, false, k == 0, rows[k].first, rows[k].second);
         if (draw) {
             const Rect r{x, y + h, w, ch};
-            cv.fill(r, col(app.c->group_bg), 8);
-            cv.stroke(r.inset(0.5f, 0.5f), col(app.c->card_border), 1, 8);
+            cv.fill(r, col(app.c->group_bg), t::kRadiusGroup);
+            cv.stroke(r, col(app.c->card_border), 1, t::kRadiusGroup);
             float ry = y + h;
             for (size_t k = 0; k < rows.size(); ++k)
                 ry += detail_row(x, ry, w, true, k == 0, rows[k].first, rows[k].second);
@@ -983,13 +982,14 @@ void mod_details_overlay() {
     const float W = cv.width(), H = cv.height();
     cv.fill({0, 0, W, H}, {0, app.dark ? 0.45f : 0.25f});
     app.hits.clear();
+    app.drawnLabels.clear();  // modal, as a panel: the Settings rows under it name none of its controls
     const float w = std::min(520.0f, W - 32), pad = 20, inner = w - 2 * pad;
     const float headerH = 72, footerH = 64;
     const float contentH = details_content(i, 0, 0, inner, false);
     const float h = std::min(headerH + contentH + 16 + footerH, H - 32);
     const Rect card{std::round((W - w) / 2), std::round(std::max(16.0f, (H - h) / 2)), w, h};
-    cv.fill(card, col(app.c->bg), 10);
-    cv.stroke(card.inset(0.5f, 0.5f), col(app.c->field_border), 1, 10);
+    cv.fill(card, col(app.c->bg), t::kRadiusGroup);  // a sheet: the group radius, as the panel under it
+    cv.stroke(card, col(app.c->field_border), 1, t::kRadiusGroup);
     // Header: the tile, the name, who made it; the close button.
     icon_tile({card.x + pad, card.y + 18, 36, 36});
     const std::wstring name = m.name.empty() ? m.id : m.name;
@@ -1017,6 +1017,7 @@ void mod_details_overlay() {
     details_content(i, body.x, body.y - app.modDetailScroll, body.w, true);
     clip_hits_since(firstHit, body);
     cv.pop_clip();
+    scroll_marks(body, app.modDetailScroll, app.modDetailScrollMax, app.c->bg, card.right() - pad / 2 - 1.5f);
     // Footer: Remove Mod… leading; View Source and the main button trailing.
     const float fy = card.bottom() - footerH;
     cv.line(card.x, fy + 0.5f, card.right(), fy + 0.5f, col(app.c->separator), 1);
@@ -1034,9 +1035,7 @@ void mod_details_overlay() {
         const float bw = button_width(label);
         bx -= bw + 8;
         const Rect r{bx, by, bw, t::kControlHeight};
-        button(kModDetailSource, r, label, Btn::Secondary);
-        if (!pointer_in(r))  // the clear hover draws its own edge
-            cv.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
+        button(kModDetailSource, r, label, Btn::Secondary);  // edged (controls.cpp)
     }
 }
 
@@ -1759,9 +1758,7 @@ float settings_pane(float x, float y, float w, bool draw) {
         for (const Body::ButtonSpec& s : tools) {
             const float bw = button_width(s.label) + (s.icon ? 24.0f : 0.0f);
             const Rect br{bx, by, bw, t::kControlHeight};
-            button(s.id, br, s.label, s.style, s.icon);
-            if (s.style == Btn::Secondary && !pointer_in(br))  // the clear hover draws its own edge
-                app.canvas.stroke(br.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
+            button(s.id, br, s.label, s.style, s.icon);  // a secondary one edged (controls.cpp)
             bx += bw + 6;
         }
         const float iy = by + t::kControlHeight + 2;
@@ -1810,44 +1807,39 @@ float settings_pane(float x, float y, float w, bool draw) {
         });
         mod_group(b, tr(L"Developer folder"), tr(L"Your own builds"), developer);
     }
-    // The games in the rail and their colours (Games in the rail, once on the Game tab).
-    b.divider();
-    b.group(tr(L"Games in the rail"));
-    games_card().body(b);
+    // The games in the rail and their colours (Games in the rail, once on the Game tab). Each section as the mods' are:
+    // its heading, its rows in a card.
+    b.boxed(tr(L"Games in the rail"), [](Body& in) { games_card().body(in); });
     // The launcher's window and the system tray (tray.cpp).
-    b.group(tr(L"System tray"));
-    b.toggle(kCloseToTray, tr(L"Close to tray"), app.s.closeToTray,
-             tr(L"Closing or minimizing the window keeps the launcher running in the tray."));
-    b.toggle(kTrayOnGameStart, tr(L"Hide to tray when a game starts"), app.s.trayOnGameStart,
-             tr(L"The window goes to the tray once Launch has started the game."));
+    b.boxed(tr(L"System tray"), [](Body& in) {
+        in.toggle(kCloseToTray, tr(L"Close to tray"), app.s.closeToTray,
+                  tr(L"Closing or minimizing the window keeps the launcher running in the tray."));
+        in.toggle(kTrayOnGameStart, tr(L"Hide to tray when a game starts"), app.s.trayOnGameStart,
+                  tr(L"The window goes to the tray once Launch has started the game."));
+    });
     // Settings from an older Sim-QVFR in another folder (an install beside a portable 1.2; settings_upgrade_ui.cpp).
-    b.group(tr(L"Earlier settings"));
-    b.action(tr(L"Import from Sim-QVFR 1.2"),
-             tr(L"Brings the settings, saved profiles and each game’s own settings over from an earlier Sim-QVFR’s folder. "
-                L"What is here now is backed up first."),
-             kImportSettings, tr(L"Import…"));
+    b.boxed(tr(L"Earlier settings"), [](Body& in) {
+        in.action(tr(L"Import from Sim-QVFR 1.2"),
+                  tr(L"Brings the settings, saved profiles and each game’s own settings over from an earlier Sim-QVFR’s "
+                     L"folder. What is here now is backed up first."),
+                  kImportSettings, tr(L"Import…"));
+    });
     // The way back to the release before this one (update_install.cpp start_go_previous).
-    b.group(tr(L"Previous release"));
-    b.action(tr(L"Go back to the previous release"),
-             app.installing ? app.installProgress.step
-                            : tr(L"Installs the Sim-QVFR release before this one over it, from GitHub. About’s Go back "
-                                 L"undoes it."),
-             kGoStable, tr(L"Go Back…"));
-    // The drop zone: a zip dropped anywhere on the window adds it; a click chooses one.
-    b.custom(56, [](const Rect& r) {
+    b.boxed(tr(L"Previous release"), [](Body& in) {
+        in.action(tr(L"Go back to the previous release"),
+                  app.installing ? app.installProgress.step
+                                 : tr(L"Installs the Sim-QVFR release before this one over it, from GitHub. About’s Go "
+                                      L"back undoes it."),
+                  kGoStable, tr(L"Go Back…"));
+    });
+    // The drop zone: a zip dropped anywhere on the window adds it; a click chooses one. Room under it to the end.
+    b.custom(56 + t::kSpace4, [](const Rect& whole) {
+        const Rect r{whole.x, whole.y, whole.w, 56};
         const bool over = pointer_in(r);
         if (over)
-            app.canvas.fill(r, col(app.c->control_hover, 0.5f), 8);
-        // A dashed edge: short strokes along each side.
-        const Color edge = col(over ? app.c->accent : app.c->control_border);
-        for (float px = r.x + 8; px < r.right() - 8; px += 10) {
-            app.canvas.line(px, r.y + 0.5f, std::min(px + 5, r.right() - 8), r.y + 0.5f, edge, 1);
-            app.canvas.line(px, r.bottom() - 0.5f, std::min(px + 5, r.right() - 8), r.bottom() - 0.5f, edge, 1);
-        }
-        for (float py = r.y + 8; py < r.bottom() - 8; py += 10) {
-            app.canvas.line(r.x + 0.5f, py, r.x + 0.5f, std::min(py + 5, r.bottom() - 8), edge, 1);
-            app.canvas.line(r.right() - 0.5f, py, r.right() - 0.5f, std::min(py + 5, r.bottom() - 8), edge, 1);
-        }
+            app.canvas.fill(r, col(app.c->control_hover, 0.5f), t::kRadiusControl);
+        // One dashed rounded outline, closed at its corners.
+        app.canvas.stroke_dashed(r, col(over ? app.c->accent : app.c->control_border), 1, t::kRadiusControl, 4, 4);
         const std::wstring text = tr(L"Drop a mod’s .zip anywhere in this window to add it");
         const float tw = std::ceil(app.canvas.measure(text, t::kCallout));
         const float x0 = r.x + (r.w - tw - 22) / 2;
