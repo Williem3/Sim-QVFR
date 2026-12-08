@@ -509,7 +509,9 @@ void road_focus_figure(const Rect& r) {
     app.canvas.text(tr(L"From the periphery"), t::kCallout, {r.x + 18, ly, r.w - 18, 18}, col(app.c->label_muted));
 }
 
-// The help under the pointer: a card under its ⓘ, kept inside the window, over everything but a pop-up menu.
+// The help under the pointer: a card under its ⓘ, kept inside the window, over everything but a pop-up menu. A control's
+// own tip (a hotkey's button) goes outside the control, 8 above it with their left edges aligned (below it where there is
+// no room above), so the control pointed at, and the rows under it while it catches a key, stay in sight.
 void help_tip() {
     const bool own = app.tip == kTipText;  // a hit's own tip (Hit::tip): the top bar's, the rail's
     if ((!own && (app.tip < 0 || app.tip >= static_cast<int>(std::size(kHelp)))) || app.tipAnchor.w <= 0)
@@ -520,9 +522,11 @@ void help_tip() {
     const float th = app.canvas.measure_height(text, t::kCallout, w - 2 * pad);
     const bool figure = !own && road_focus_tip(app.tip);  // a picture above the text
     const float fh = figure ? kRoadFigureH : 0;
-    Rect card{app.tipAnchor.x - 12, app.tipAnchor.bottom() + 8, w, th + 2 * pad + fh};
+    Rect card{own ? app.tipAnchor.x : app.tipAnchor.x - 12, app.tipAnchor.bottom() + 8, w, th + 2 * pad + fh};
     card.x = std::clamp(card.x, 8.0f, app.canvas.width() - w - 8);
-    if (card.bottom() > app.canvas.height() - 8)  // no room under it: above
+    if (own && app.tipAnchor.y - 8 - card.h >= 8)  // a control's own tip: above it
+        card.y = app.tipAnchor.y - 8 - card.h;
+    else if (card.bottom() > app.canvas.height() - 8)  // no room under it: above
         card.y = std::max(8.0f, app.tipAnchor.y - 8 - card.h);  // nor above the window's top
     app.canvas.fill(card, col(app.dark ? app.c->control_bg : app.c->group_bg), t::kRadiusGroup);
     app.canvas.stroke(card, col(app.dark ? app.c->control_hover : app.c->card_border), 1, t::kRadiusGroup);
