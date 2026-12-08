@@ -159,7 +159,7 @@ std::wstring own_name(const Hit& h) {
     case kSettings: return tr(L"Settings");
     case kSupport: return tr(L"Support Sim-QVFR on Ko-fi");
     case kDiscord: return tr(L"Sim-QVFR’s Discord server");
-    case kPanelClose: return tr(L"Close");
+    case kPanelClose: return h.option == 1 && !h.name.empty() ? h.name : std::wstring(tr(L"Close"));  // option 1: its Done
     case kCardMenu:
         return h.option >= 0 && h.option < static_cast<int>(app.cardTitles.size())
                    ? trf(L"{card} card menu", {{L"card", app.cardTitles[static_cast<size_t>(h.option)]}})
