@@ -1,0 +1,297 @@
+# UI parity kit: proves a change to the launcher's look kept every function (docs in tools/ui_parity/README.md).
+#
+# Capture a build (its folder holds sim-qvfr-launcher.exe):
+#   powershell -ExecutionPolicy Bypass -File tools\ui_parity\ui_parity.ps1 -Capture -Build build\Release -Name baseline-a
+# Compare two captures (functional differences fail; screenshots side by side):
+#   powershell -ExecutionPolicy Bypass -File tools\ui_parity\ui_parity.ps1 -Compare -Before <run folder> -After <run folder>
+#
+# A capture stages the build's launcher with the installed Sim-QVFR's mods, sim-qvfr.ini, games\*.ini, runtime.ini and
+# sessions\ (copied, never changed there) and a test mod with five tabs of its own (fixture\parity-mod) into
+# <Root>\stage, always the same folder, so the paths the launcher shows are the same in every run. It starts that
+# launcher (never the installed one), drives it through UI Automation off screen, and kills only the process it started.
+param(
+    [switch]$Capture,
+    [switch]$Compare,
+    [string]$Build = '',
+    [string]$Name = '',
+    [string]$Before = '',
+    [string]$After = '',
+    [string]$Out = '',
+    [string]$Root = 'E:\Development\ReverseEngineer\sim-qvfr-local\launcher-ui',
+    [string]$Seed = "$env:LOCALAPPDATA\Programs\Sim-QVFR",
+    # Passes to run (all by default): dumps (English dark and light: tree dumps and screenshots), tab (the keyboard's
+    # Tab order, English dark: the window comes to the front), languages (the 10 other languages, dark), replay.
+    [string[]]$Passes = @('dumps', 'tab', 'languages', 'replay'),
+    [string[]]$Games = @(),  # only these rail indices, "3,7" (a quick trial); empty: every game
+    [switch]$NoShots
+)
+$ErrorActionPreference = 'Stop'
+# powershell -File passes "a,b" as one string: split lists here
+$Passes = @($Passes | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$kit = $PSScriptRoot
+$repo = (Resolve-Path (Join-Path $kit '..\..')).Path
+
+# Pressed or chosen never, whatever page they are on: anything that leaves the launcher (a browser, Explorer, a file
+# picker), sends or exports something, installs, removes or restores, changes Windows (OpenXR layers, OpenXR Toolkit),
+# writes the game's own files (LMU's In-game settings), asks to accept the anti-cheat risk, or launches a game.
+$Denylist = @(
+    'kLaunch', 'kSupport', 'kDiscord', 'kKofiTile',                       # Launch; Ko-fi and Discord links
+    'kUpdateCheck', 'kUpdateNow', 'kUpdateDownload', 'kUpdateInstall',    # the update check (network), download, install
+    'kUpdateRollback', 'kUpdateSkip', 'kUpdateUnskip', 'kUpdateBadge', 'kGoStable', 'kImportSettings',
+    'kDiagReport', 'kDiagExport', 'kDiagZip', 'kDiagLogs', 'kDiagCopy', 'kDiagClearCaptures', 'kDiagDescription',  # Report, logs
+    'kReportOpen',
+    'kModsOpenFolder', 'kModsAdd', 'kModsCheck', 'kModsReload', 'kModRemove0', 'kModInstall0', 'kModRestore0', 'kModSource0',
+    'kModApprove0', 'kModOnline0', 'kModDetails0', 'kModDetailClose', 'kModDetailTech', 'kModDetailCopy',
+    'kModDetailFolder', 'kModDetailSource', 'kModDetailRemove', 'kModDetailApprove', 'kModDetailSettings',
+    'kMoreInstall0', 'kMoreRestore0', 'kPickerTick0', 'kPickerRetry0', 'kPickerSelectFound', 'kPickerSkip',
+    'kPickerInstall', 'kPickerRetryIndex',
+    'kProfileDelete', 'kProfileShare', 'kProfilePaste', 'kProfileSave', 'kProfileUpdate', 'kProfileUse', 'kProfileRevert',
+    'kLayerApply', 'kLayerRevert', 'kLayerReset', 'kLayerOn', 'kLayerUp', 'kLayerDown', 'kLayerList',  # Windows' OpenXR layers (admin)
+    'kDlssFolder', 'kNrFolder', 'kDlssIncluded', 'kHelmetFolder',          # Choose… file pickers, Explorer
+    'kAntiCheat',                                                          # Run with anti-cheat: accept the risk
+    'kCheckFix', 'kChecksBadge', 'kLaunchBadge',                           # a launch check's fix can change OpenXR Toolkit
+    'kLmuSetting', 'kLmuReload', 'kLmuOpenFolder', 'kLmuRestore', 'kLmuFovReset',  # LMU's own files
+    'kHotkeyKey', 'kHotkeyPad',                                            # catching a key from the real keyboard
+    'kDevStock', 'kDevAbTable', 'kDevSwitch0',
+    'kSearch', 'kSearchField', 'kSearchResult', 'kSheetField', 'kThemeToggle',
+    'kUndoChange', 'kUndoBadge',  # the undo bar's Undo shows for 8 s after a change: pressing it would depend on timing
+    'kVersion', 'kSettings', 'kPanelClose', 'kTopTab', 'kPage', 'kGameTab', 'kTabMenu', 'kMore', 'kOverviewCard'  # navigation
+)
+# Pop-up items never chosen (English names, as regular expressions).
+$DenyItems = @('^Paste a shared profile', '^Manage profiles', '^Custom')  # Custom…: the colour panel over Settings
+# Buttons the replay presses (setting buttons; every other button is left alone).
+$ReplayButtons = @('kRestore', 'kShapeReset', 'kShapeRemove', 'kHotkeysReset', 'kColorReset', 'kColorPreset', 'kCheckOff',
+                   'kCardMenu', 'kColorGame', 'kModSetting0')
+$Languages = @('cs', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN')
+$ShotLanguages = @('zh-CN', 'de', 'ru')
+$Sizes = @(@(1024, 768), @(1440, 900), @(1920, 1080))
+
+function Import-Kit {
+    if (-not ('UiParity.Session' -as [type])) {
+        Add-Type -Path (Join-Path $kit 'UiParity.cs') -ReferencedAssemblies @(
+            'UIAutomationClient', 'UIAutomationTypes', 'WindowsBase', 'System.Drawing', 'System.Core')
+    }
+    $h = Get-Content -Raw (Join-Path $repo 'src\launcher\mod_catalog.h')
+    $m = Get-Content -Raw (Join-Path $repo 'src\mod_api\mod_settings.h')
+    $consts = New-Object 'System.Collections.Generic.Dictionary[string,int]'
+    $consts['kModsMax'] = [int]([regex]::Match($h, 'kModsMax\s*=\s*(\d+)').Groups[1].Value)
+    $consts['kModSettingsMax'] = [int]([regex]::Match($m, 'kModSettingsMax\s*=\s*(\d+)').Groups[1].Value)
+    [UiParity.Names]::Load((Join-Path $repo 'src\launcher\ui\window_state.h'), $consts)
+    [UiParity.Session]::InitIds()
+}
+
+# A key in an ini's section set (added when missing), its line endings and encoding (UTF-8, no BOM) kept.
+function Set-IniKey([string]$Path, [string]$Section, [string]$Key, [string]$Value) {
+    $text = [IO.File]::ReadAllText($Path)
+    $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = [Collections.Generic.List[string]]($text -split "`r?`n")
+    $in = $false; $sectionAt = -1; $done = $false
+    for ($i = 0; $i -lt $lines.Count; ++$i) {
+        $l = $lines[$i]
+        if ($l -match '^\s*\[(.+)\]\s*$') {
+            if ($in -and -not $done) { $lines.Insert($i, "$Key=$Value"); $done = $true; break }
+            $in = $Matches[1] -eq $Section
+            if ($in) { $sectionAt = $i }
+            continue
+        }
+        if ($in -and $l -match "^\s*$([regex]::Escape($Key))\s*=") { $lines[$i] = "$Key=$Value"; $done = $true; break }
+    }
+    if (-not $done) {
+        if ($sectionAt -ge 0) { $lines.Add("$Key=$Value") }
+        else { $lines.Add("[$Section]"); $lines.Add("$Key=$Value") }
+    }
+    [IO.File]::WriteAllText($Path, ($lines -join $nl), (New-Object Text.UTF8Encoding $false))
+}
+
+function Copy-Tree([string]$From, [string]$To, [string[]]$Skip = @()) {
+    New-Item -ItemType Directory -Force $To | Out-Null
+    Get-ChildItem -LiteralPath $From -Force | Where-Object { $Skip -notcontains $_.Name } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $To -Recurse -Force
+    }
+}
+
+function New-Stage([string]$BuildFolder, [string]$RunFolder) {
+    $stage = Join-Path $Root 'stage'
+    if (Test-Path $stage) {
+        if (-not (Test-Path (Join-Path $stage '.ui-parity-stage'))) { throw "$stage exists and is not a parity stage: not touched" }
+        Get-Process -Name 'sim-qvfr-launcher' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($stage, [StringComparison]::OrdinalIgnoreCase) } |
+            ForEach-Object { Stop-Process -Id $_.Id -Force }
+        Remove-Item -LiteralPath $stage -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force $stage | Out-Null
+    Set-Content -LiteralPath (Join-Path $stage '.ui-parity-stage') 'a UI parity kit stage: rebuilt by every capture'
+    # the build: the launcher, the layer beside it (a development build's layout), lang\, helmet\, vulkan\
+    $skipExt = @('.lib', '.exp', '.pdb', '.map', '.ilk', '.log')
+    Get-ChildItem -LiteralPath $BuildFolder -File | Where-Object {
+        $skipExt -notcontains $_.Extension.ToLowerInvariant() -and $_.Name -notmatch '^(sim_qvfr_tests|hang_watch_test)' -and
+        @('sim-qvfr.ini', 'runtime.ini') -notcontains $_.Name
+    } | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $stage }
+    foreach ($d in 'lang', 'helmet', 'vulkan') {
+        if (Test-Path (Join-Path $BuildFolder $d)) { Copy-Tree (Join-Path $BuildFolder $d) (Join-Path $stage $d) }
+    }
+    # the installed mods (their updates' and backups' folders left), and the parity test mod with a stand-in DLL (the
+    # launcher never loads a mod's DLL: it hashes it)
+    Copy-Tree (Join-Path $Seed 'mods') (Join-Path $stage 'mods') @('.backup', '.update')
+    $mod = Join-Path $stage 'mods\parity-mod'
+    Copy-Tree (Join-Path $kit 'fixture\parity-mod') $mod
+    Copy-Item (Join-Path $repo 'sdk\examples\demo-mod\icon.png'), (Join-Path $repo 'sdk\examples\demo-mod\views.png') $mod
+    [IO.File]::WriteAllBytes((Join-Path $mod 'sim-qvfr-parity-mod.dll'), [Text.Encoding]::ASCII.GetBytes("UI parity kit stand-in DLL`n"))
+    $dllSha = (Get-FileHash -Algorithm SHA256 (Join-Path $mod 'sim-qvfr-parity-mod.dll')).Hash.ToLowerInvariant()
+    # the seed: the installed settings, copied; the stage's own are put back from it before each launcher start
+    $seedOut = Join-Path $RunFolder 'seed'
+    New-Item -ItemType Directory -Force (Join-Path $seedOut 'games') | Out-Null
+    Copy-Item -LiteralPath (Join-Path $Seed 'sim-qvfr.ini') $seedOut
+    Get-ChildItem -LiteralPath (Join-Path $Seed 'games') -Filter *.ini | Copy-Item -Destination (Join-Path $seedOut 'games')
+    if (Test-Path (Join-Path $Seed 'runtime.ini')) { Copy-Item -LiteralPath (Join-Path $Seed 'runtime.ini') $seedOut }
+    if (Test-Path (Join-Path $Seed 'sessions')) { Copy-Tree (Join-Path $Seed 'sessions') (Join-Path $seedOut 'sessions') }
+    $ini = Join-Path $seedOut 'sim-qvfr.ini'
+    Set-IniKey $ini 'launcher' 'update_check' '0'       # no network
+    Set-IniKey $ini 'launcher' 'update_asked' '1'       # no first-start question
+    Set-IniKey $ini 'mods' 'parity-mod_sha256' $dllSha  # the test mod approved, so its game has a tab
+    return $stage
+}
+
+# The stage's settings from the seed, before a launcher starts: each pass starts the same.
+function Reset-Stage([string]$Stage, [string]$RunFolder, [string]$Language) {
+    $seedOut = Join-Path $RunFolder 'seed'
+    foreach ($d in 'games', 'sessions', 'profiles', 'logs') {
+        $p = Join-Path $Stage $d
+        if (Test-Path $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+    }
+    Copy-Item -LiteralPath (Join-Path $seedOut 'sim-qvfr.ini') $Stage -Force
+    Copy-Tree (Join-Path $seedOut 'games') (Join-Path $Stage 'games')
+    if (Test-Path (Join-Path $seedOut 'sessions')) { Copy-Tree (Join-Path $seedOut 'sessions') (Join-Path $Stage 'sessions') }
+    if (Test-Path (Join-Path $seedOut 'runtime.ini')) { Copy-Item -LiteralPath (Join-Path $seedOut 'runtime.ini') $Stage -Force }
+    else { Remove-Item -LiteralPath (Join-Path $Stage 'runtime.ini') -ErrorAction SilentlyContinue }
+    Set-IniKey (Join-Path $Stage 'sim-qvfr.ini') 'launcher' 'language' $Language
+}
+
+function Write-Log([string]$RunFolder, [string]$Text) {
+    $line = '{0:HH:mm:ss} {1}' -f (Get-Date), $Text
+    Write-Host $line
+    Add-Content -LiteralPath (Join-Path $RunFolder 'capture.log') $line -Encoding UTF8
+}
+
+function Invoke-Pass([string]$Stage, [string]$RunFolder, [string]$Language, [string]$Theme, [scriptblock]$Body) {
+    Reset-Stage $Stage $RunFolder $Language
+    $s = [UiParity.Session]::Start((Join-Path $Stage 'sim-qvfr-launcher.exe'), $Theme)
+    try {
+        $s.SetSize(1440, 900)
+        [void]$s.Settle()
+        & $Body $s
+    } finally {
+        $s.Kill()  # this process only (Close would hide it to the tray)
+        if ($s.Log) { Write-Log $RunFolder ("  session notes: " + $s.Log.Trim()) }
+    }
+}
+
+if ($Capture) {
+    if (-not $Build -or -not $Name) { throw '-Capture needs -Build <folder with sim-qvfr-launcher.exe> and -Name <run name>' }
+    $buildFolder = (Resolve-Path $Build).Path
+    if (-not (Test-Path (Join-Path $buildFolder 'sim-qvfr-launcher.exe'))) { throw "no sim-qvfr-launcher.exe in $buildFolder" }
+    $run = Join-Path $Root "run-$Name"
+    if (Test-Path $run) { throw "$run exists: pick another -Name" }
+    New-Item -ItemType Directory -Force $run | Out-Null
+    Import-Kit
+    [IO.File]::WriteAllText((Join-Path $run 'ctl-names.json'), [UiParity.Names]::Map())
+    $stage = New-Stage $buildFolder $run
+    $exeSha = (Get-FileHash -Algorithm SHA256 (Join-Path $stage 'sim-qvfr-launcher.exe')).Hash
+    $commit = ''
+    try { $commit = (& git -C $repo -c safe.directory=* rev-parse HEAD 2>$null) } catch {}
+    Write-Log $run "capture $Name of $buildFolder (launcher sha256 $exeSha; kit at $commit); stage $stage"
+    $gameList = New-Object 'System.Collections.Generic.List[int]'
+    foreach ($g in ($Games | ForEach-Object { $_ -split ',' } | Where-Object { $_ })) { $gameList.Add([int]$g) }
+    $stats = [ordered]@{}
+    $unreached = New-Object 'System.Collections.Generic.List[string]'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+
+    if ($Passes -contains 'dumps') {
+        foreach ($theme in 'dark', 'light') {
+            Invoke-Pass $stage $run 'en' $theme {
+                param($s)
+                $cap = New-Object UiParity.Capture
+                $cap.Out = $run; $cap.Tag = "en-$theme"
+                if (-not $NoShots) { $cap.Sizes = [int[][]]$Sizes }
+                $ex = New-Object UiParity.Explorer($s, $cap)
+                $ex.Run($gameList)
+                $stats["en-$theme"] = "$($cap.States) states, $($cap.Elements) elements, $($cap.Shots) screenshots"
+                $ex.Unreached | ForEach-Object { $unreached.Add("en-$($theme): $_") }
+                $cap.Notes | ForEach-Object { $unreached.Add("en-$($theme): $_") }
+                Write-Log $run "pass en-$theme`: $($stats["en-$theme"]) ($([int]$sw.Elapsed.TotalMinutes) min)"
+            }
+        }
+    }
+    if ($Passes -contains 'tab') {
+        Invoke-Pass $stage $run 'en' 'dark' {
+            param($s)
+            $cap = New-Object UiParity.Capture
+            $cap.Out = $run; $cap.Tag = 'en-dark'; $cap.Dumps = $false; $cap.TabWalk = $true
+            $ex = New-Object UiParity.Explorer($s, $cap)
+            $ex.Mores = $false; $ex.CardMenus = $false
+            $ex.Run($gameList)
+            $stats['tab'] = "$($cap.States) states walked"
+            $cap.Notes | ForEach-Object { $unreached.Add("tab: $_") }
+            Write-Log $run "pass tab order: $($stats['tab']) ($([int]$sw.Elapsed.TotalMinutes) min)"
+        }
+    }
+    if ($Passes -contains 'languages') {
+        foreach ($lang in $Languages) {
+            Invoke-Pass $stage $run $lang 'dark' {
+                param($s)
+                $cap = New-Object UiParity.Capture
+                $cap.Out = $run; $cap.Tag = "$lang-dark"
+                if (-not $NoShots -and $ShotLanguages -contains $lang) { $cap.Sizes = [int[][]]@(, @(1440, 900)); $cap.ShotMores = $false }
+                $ex = New-Object UiParity.Explorer($s, $cap)
+                $ex.CardMenus = $false  # each card's menu is the same one item: read in English
+                $ex.Run($gameList)
+                $stats["$lang-dark"] = "$($cap.States) states, $($cap.Elements) elements, $($cap.Shots) screenshots"
+                $ex.Unreached | ForEach-Object { $unreached.Add("$lang`: $_") }
+                Write-Log $run "pass $lang-dark: $($stats["$lang-dark"]) ($([int]$sw.Elapsed.TotalMinutes) min)"
+            }
+        }
+    }
+    if ($Passes -contains 'replay') {
+        Invoke-Pass $stage $run 'en' 'dark' {
+            param($s)
+            $r = New-Object UiParity.Replay
+            $r.S = $s; $r.IniFolder = $stage
+            foreach ($d in $Denylist) { [void]$r.Deny.Add($d) }
+            foreach ($d in $DenyItems) { $r.DenyItems.Add($d) }
+            foreach ($b in $ReplayButtons) { [void]$r.Buttons.Add($b) }
+            $r.Open((Join-Path $run 'replay\replay.jsonl'))
+            try {
+                $ex = New-Object UiParity.Explorer($s, $null)
+                $r.RunAll($ex, $gameList)
+            } finally { $r.Close() }
+            [IO.File]::WriteAllLines((Join-Path $run 'replay-skipped.txt'), $r.Skipped)
+            $stats['replay'] = "$($r.Actions) recorded actions ($($r.Menus) pop-ups opened, $($r.Sheets) sheets cancelled), $($r.Skipped.Count) controls skipped"
+            $ex.Unreached | ForEach-Object { $unreached.Add("replay: $_") }
+            Write-Log $run "pass replay: $($stats['replay']) ($([int]$sw.Elapsed.TotalMinutes) min)"
+        }
+    }
+    # what was normalised, and what could not be reached
+    $norm = [UiParity.Norm]::Used
+    $md = @("# Capture $Name", '', "Build: $buildFolder", "Launcher SHA-256: $exeSha", "Kit commit: $commit",
+            "Took $([int]$sw.Elapsed.TotalMinutes) min", '', '## Passes', '')
+    foreach ($k in $stats.Keys) { $md += "- $k`: $($stats[$k])" }
+    $md += @('', '## Normalised in names, help and values', '')
+    if ($norm.Count) { foreach ($n in $norm) { $md += "- $n" } } else { $md += '- nothing matched' }
+    $md += '- left out of the replay''s tree changes: the undo bar (its text and Undo: kUndoChange, kUndoBadge), shown for 8 s after a change'
+    $md += '- geometry (each element''s rectangle, IsOffscreen) kept apart in geometry\: never a failure'
+    $md += @('', '## Not reached', '')
+    if ($unreached.Count) { foreach ($u in $unreached) { $md += "- $u" } } else { $md += '- nothing' }
+    [IO.File]::WriteAllLines((Join-Path $run 'capture.md'), [string[]]$md)
+    Write-Log $run "done: $run"
+}
+
+if ($Compare) {
+    if (-not $Before -or -not $After) { throw '-Compare needs -Before and -After run folders' }
+    Import-Kit
+    $b = (Resolve-Path $Before).Path; $a = (Resolve-Path $After).Path
+    if (-not $Out) { $Out = Join-Path $Root ('compare-{0}-vs-{1}' -f (Split-Path $b -Leaf), (Split-Path $a -Leaf)) }
+    $fails = [UiParity.Compare]::Run($b, $a, $Out, '')
+    Write-Host "compare: $Out\summary.md ($fails functional differences)"
+    Get-Content (Join-Path $Out 'summary.md')
+    exit ([int]($fails -gt 0))
+}

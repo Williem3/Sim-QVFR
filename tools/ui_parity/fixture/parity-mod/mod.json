@@ -1,0 +1,19 @@
+{
+  "id": "parity-mod",
+  "name": "UI parity test mod",
+  "author": "Sim-QVFR UI parity kit",
+  "version": "0.0.1",
+  "source": "https://github.com/Williem3/Sim-QVFR/tree/development/tools/ui_parity/fixture/parity-mod",
+  "license": "MIT",
+  "dll": "sim-qvfr-parity-mod.dll",
+  "games": [{
+    "id": "parity-game",
+    "name": "Parity test game",
+    "short": "PRTY",
+    "exe": "ParityTestGame.exe",
+    "image": "eyeColumns",
+    "accent": "#2a9d8f",
+    "icon": "icon.png",
+    "features": {}
+  }]
+}

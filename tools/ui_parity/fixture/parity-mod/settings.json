@@ -1,0 +1,31 @@
+{
+  "settings": [
+    { "type": "section", "id": "look", "label": "Parity: look", "help": "A mod's own section on its first tab." },
+    { "key": "qvfr", "type": "toggle", "label": "Quad views", "help": "A toggle.", "tooltip": "A tooltip.", "default": true },
+    { "key": "look", "type": "preset", "label": "Look", "help": "A preset over two entries.",
+      "enable_if": { "key": "qvfr", "equals": true },
+      "options": [
+        { "value": "see", "label": "See them", "set": { "focus_views": "marked", "frame_width": 12 } },
+        { "value": "subtle", "label": "Subtle", "set": { "focus_views": "marked", "frame_width": 2 } },
+        { "value": "clean", "label": "Clean", "set": { "focus_views": "drawn" } } ] },
+    { "key": "focus_views", "type": "choice", "label": "Focus views", "help": "A choice of three.", "default": "marked",
+      "enable_if": { "key": "qvfr", "equals": true },
+      "options": [ { "value": "marked", "label": "Marked" }, { "value": "drawn", "label": "Drawn" }, { "value": "empty", "label": "Empty" } ] },
+    { "key": "frame_width", "type": "number", "label": "Frame width", "help": "A number.", "min": 1, "max": 32,
+      "integer": true, "default": 6, "unit": " px", "show_if": { "key": "focus_views", "equals": "marked" } },
+    { "type": "image", "file": "views.png", "caption": "An image of the mod's folder." },
+    { "type": "section", "id": "diagnostics", "label": "Diagnostics", "help": "What the mod reports." },
+    { "key": "counts", "type": "text", "label": "Right now", "status": true, "text": "A status line." },
+    { "key": "log_every", "type": "slider", "label": "Log the counts every", "help": "A slider.", "min": 0, "max": 60,
+      "step": 5, "default": 10, "unit": " s" },
+    { "type": "section", "id": "tuning", "label": "Tuning", "help": "The fourth tab's own section.", "collapsed": true },
+    { "key": "mode", "type": "choice", "label": "Mode", "help": "A choice of five: a pop-up.", "default": "b",
+      "options": [ { "value": "a", "label": "Alpha" }, { "value": "b", "label": "Bravo" }, { "value": "c", "label": "Charlie" },
+                   { "value": "d", "label": "Delta" }, { "value": "e", "label": "Echo" } ] },
+    { "key": "strength", "type": "slider", "label": "Strength", "help": "A fractional slider.", "min": 0, "max": 1,
+      "step": 0.05, "default": 0.5 },
+    { "type": "section", "id": "extras", "label": "Extras", "help": "The fifth tab's own section." },
+    { "key": "glare", "type": "toggle", "label": "Glare", "help": "Another toggle.", "default": false },
+    { "type": "text", "label": "About", "text": "Static words." }
+  ]
+}
