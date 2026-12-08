@@ -159,7 +159,10 @@ constexpr Help kHelp[] = {
      I18N(L"How far your eyes move before the focus area follows. A little keeps it still against eye-tracker noise; too much "
      L"makes it lag when you look around. No GPU cost.")},
     {I18N(L"Gaze offset"), I18N(L"Moves the eye-tracked focus area up or down, in degrees, for a tracker that sits a little off. No cost.")},
+    {I18N(L"Horizontal gaze offset"),
+     I18N(L"Moves the eye-tracked focus area left or right, in degrees, for a tracker that sits a little off. No cost.")},
     {I18N(L"Vertical position"), I18N(L"Moves the fixed focus area up or down, in degrees: towards the dash and mirrors, or the road. No cost.")},
+    {I18N(L"Horizontal position"), I18N(L"Moves the fixed focus area left or right, in degrees. No cost.")},
     {I18N(L"Crop the view"),
      I18N(L"Cuts the edges a helmet or the lens hides before the game renders them. It saves GPU time and VRAM with the pixels cut; the "
      L"headset shows black there.")},
