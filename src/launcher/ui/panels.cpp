@@ -106,10 +106,11 @@ void panel_overlay() {
     const Rect card{std::round((W - w) / 2), std::round(std::max(24.0f, (H - h) / 2)), w, h};
     cv.fill(card, col(app.panel == PanelKind::Color ? app.c->surface : app.c->bg), t::kRadiusGroup);  // forms: their sections on it
     cv.stroke(card, col(app.c->field_border), 1, t::kRadiusGroup);
-    // Its title a step over its sections' headings (headline): the cards' title2.
-    reader_text({card.x + pad, card.y + 19, inner - 40, t::kTitle2.lineHeight}, panel_title(app.panel), 1);
-    cv.text(fit(panel_title(app.panel), t::kTitle2, inner - 40), t::kTitle2,
-            {card.x + pad, card.y + 19, inner - 40, t::kTitle2.lineHeight}, col(app.c->label));
+    // Its title clearly over its sections' headings (headline, 15): 20, centred on the close button (y 30).
+    constexpr t::TypeStyle kPanelTitle = {20.0f, 26.0f, 700, false, t::Family::Jost, false, 0.0f};
+    reader_text({card.x + pad, card.y + 17, inner - 40, kPanelTitle.lineHeight}, panel_title(app.panel), 1);
+    cv.text(fit(panel_title(app.panel), kPanelTitle, inner - 40), kPanelTitle,
+            {card.x + pad, card.y + 17, inner - 40, kPanelTitle.lineHeight}, col(app.c->label));
     // Its close button: an ✕.
     const Rect close{card.right() - pad - 28, card.y + 16, 28, 28};
     if (pointer_in(close))
