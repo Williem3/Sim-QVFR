@@ -2069,14 +2069,20 @@ std::vector<Card> tab_cards(Tab tab) {
     }
     if (!page)
         return cards;
-    // A mod's own tab: a community mod's card first on its first, then its layout's cards in order.
+    // A mod's own tab: a community mod's card first on its first, then its layout's cards in order. Every card on it
+    // carries this tab's mark (its shape and colour), whichever tab a core card comes from, so the mark keeps meaning
+    // the tab it is on.
     if (tab == Tab::Picture && owner < app.mods.size() && !mod_api::first_party_mod(app.mods[owner].id))
-        if (Card own; mod_game_card(own))
+        if (Card own; mod_game_card(own)) {
+            own.section = tab;
             cards.push_back(std::move(own));
+        }
     for (const ModCardRef& ref : page->cards) {
         if (ref.core) {
-            if (Card card; core(ref.id, card))
+            if (Card card; core(ref.id, card)) {
+                card.section = tab;
                 cards.push_back(std::move(card));
+            }
             continue;
         }
         const ModEntry& m = app.mods[owner];

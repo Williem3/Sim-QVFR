@@ -57,12 +57,55 @@ uint32_t mod_tab_color(int color) {
     }
 }
 
+// Whether a mod's shape and colour (layout.json "icon", "color") are a core tab's mark: Picture's blue square, Headset's
+// red circle. (Game's triangle, Overview's outlined square and Developer's grey ring aren't a mod's to pick.)
+bool core_mark(int icon, int color) { return (icon == 0 && color == 0) || (icon == 1 && color == 1); }
+
+// A mod's tab's colour as shown: its own, unless that with its shape is a core tab's mark (a "Look" tab as a blue
+// square would read as Picture); then, in the tabs' order, the first colour that isn't and that no other of its tabs
+// shows (else the first that isn't the same mark as another's).
+int mod_tab_color_index(Tab tab, const ModPage& page) {
+    constexpr Tab kSlots[] = {Tab::Picture, Tab::Headset, Tab::ModTab3, Tab::ModTab4, Tab::ModTab5};
+    int shown[5] = {-1, -1, -1, -1, -1};
+    const ModPage* pages[5] = {};
+    for (int i = 0; i < 5; ++i)
+        if ((pages[i] = mod_tab(kSlots[i])) && !core_mark(pages[i]->icon, pages[i]->color))
+            shown[i] = pages[i]->color;  // an author's own pick stands
+    for (int i = 0; i < 5; ++i) {
+        if (!pages[i] || shown[i] >= 0)
+            continue;
+        const auto pick = [&](bool anyShape) {
+            for (const int c : {2, 3, 4, 1, 0}) {
+                if (core_mark(pages[i]->icon, c))
+                    continue;
+                bool taken = false;
+                for (int j = 0; j < 5; ++j)
+                    if (j != i && shown[j] == c && (anyShape || pages[j]->icon == pages[i]->icon))
+                        taken = true;
+                if (!taken)
+                    return c;
+            }
+            return -1;
+        };
+        shown[i] = pick(true);
+        if (shown[i] < 0)
+            shown[i] = pick(false);
+        if (shown[i] < 0)
+            shown[i] = pages[i]->color;
+    }
+    for (int i = 0; i < 5; ++i)
+        if (kSlots[i] == tab && shown[i] >= 0)
+            return shown[i];
+    return page.color;
+}
+
 }  // namespace
 
-// A tab's colour (its shape, its underline): ink for Overview, then blue, red and yellow; a mod's tab its own.
+// A tab's colour (its shape, its underline): ink for Overview, then blue, red and yellow; a mod's tab its own, never a
+// core tab's mark (mod_tab_color_index).
 uint32_t tab_color(Tab tab) {
     if (const ModPage* page = mod_tab(tab))
-        return mod_tab_color(page->color);
+        return mod_tab_color(mod_tab_color_index(tab, *page));
     switch (tab) {
     case Tab::Picture: return app.c->blue;
     case Tab::Headset: return app.c->red;
