@@ -20,6 +20,7 @@ struct Colors {
     uint32_t rail;
     uint32_t rail_text;
     uint32_t rail_text_muted;
+    uint32_t rail_edge;
     uint32_t blue;
     uint32_t blue_text;
     uint32_t on_blue;
@@ -87,6 +88,7 @@ inline constexpr Colors kLight = {
     0x16181d,  // rail
     0xf2f1ee,  // rail-text
     0xa3a6ae,  // rail-text-muted
+    0x6b6e76,  // rail-edge
     0x1f4fd1,  // blue
     0x1f4fd1,  // blue-text
     0xffffff,  // on-blue
@@ -101,7 +103,7 @@ inline constexpr Colors kLight = {
     0xb3261e,  // danger-text
     0xfde7e4,  // danger-bg
     0x8a8d94,  // switch-off
-    0x8a8d94,  // field-border
+    0x85888f,  // field-border
     0xffffff,  // knob
     0x1f4fd1,  // focus
     0x16181d,  // segment-on
@@ -129,7 +131,7 @@ inline constexpr Colors kLight = {
     0x5b5f68,  // label-muted
     0x9a9da4,  // label-tertiary
     0xe2dfd8,  // separator
-    0x8a8d94,  // control-border
+    0x85888f,  // control-border
     0x1f4fd1,  // accent
     0x1f4fd1,  // accent-fill
     0xffffff,  // on-accent
@@ -154,6 +156,7 @@ inline constexpr Colors kDark = {
     0x0a0b0d,  // rail
     0xf2f1ee,  // rail-text
     0xa3a6ae,  // rail-text-muted
+    0x6b6e76,  // rail-edge
     0x3a64e8,  // blue
     0x8faaff,  // blue-text
     0xffffff,  // on-blue
@@ -236,7 +239,7 @@ struct FamilyInfo {
 inline constexpr FamilyInfo kFamilies[] = {
     {L"Inter", L"Segoe UI Variable Text, Segoe UI"},  // Inter
     {L"Jost*", L"Segoe UI Variable Display, Segoe UI"},  // Jost
-    {L"Cascadia Mono", L"Cascadia Mono, Consolas"},       // Mono: hashes and paths (not bundled: Windows' own)
+    {L"Cascadia Mono", L"Cascadia Mono, Consolas"},  // Mono
 };
 // Size and line height in DIPs; weight; tabular figures; family; uppercase; letter spacing in em.
 struct TypeStyle {
@@ -265,8 +268,8 @@ inline constexpr TypeStyle kSubheadline = {12.0f, 16.0f, 400, false, Family::Int
 inline constexpr TypeStyle kValue = {13.0f, 18.0f, 600, true, Family::Inter, false, 0.0f};
 inline constexpr TypeStyle kBadge = {12.0f, 16.0f, 600, false, Family::Inter, false, 0.0f};
 inline constexpr TypeStyle kButton = {14.0f, 20.0f, 500, false, Family::Inter, false, 0.0f};
-inline constexpr TypeStyle kMono = {12.5f, 18.0f, 400, false, Family::Mono, false, 0.0f};
 inline constexpr TypeStyle kRailName = {11.0f, 13.0f, 500, false, Family::Inter, false, 0.0f};
+inline constexpr TypeStyle kMono = {12.5f, 18.0f, 400, false, Family::Mono, false, 0.0f};
 
 // Spacing (DIPs).
 inline constexpr float kSpace1 = 4.0f;

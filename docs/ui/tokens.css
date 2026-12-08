@@ -11,6 +11,7 @@
   --rail: #16181D;
   --rail-text: #F2F1EE;
   --rail-text-muted: #A3A6AE;
+  --rail-edge: #6B6E76;
   --blue: #1F4FD1;
   --blue-text: #1F4FD1;
   --on-blue: #FFFFFF;
@@ -25,7 +26,7 @@
   --danger-text: #B3261E;
   --danger-bg: #FDE7E4;
   --switch-off: #8A8D94;
-  --field-border: #8A8D94;
+  --field-border: #85888F;
   --knob: #FFFFFF;
   --focus: #1F4FD1;
   --segment-on: #16181D;
@@ -79,6 +80,7 @@
   --rail: #0A0B0D;
   --rail-text: #F2F1EE;
   --rail-text-muted: #A3A6AE;
+  --rail-edge: #6B6E76;
   --blue: #3A64E8;
   --blue-text: #8FAAFF;
   --on-blue: #FFFFFF;
@@ -147,6 +149,7 @@
   --rail: #0A0B0D;
   --rail-text: #F2F1EE;
   --rail-text-muted: #A3A6AE;
+  --rail-edge: #6B6E76;
   --blue: #3A64E8;
   --blue-text: #8FAAFF;
   --on-blue: #FFFFFF;
@@ -239,6 +242,7 @@
   --sidebar-row-height: 30px;
   --font-inter: "Inter", Segoe UI Variable Text, Segoe UI, sans-serif;
   --font-jost: "Jost*", Segoe UI Variable Display, Segoe UI, sans-serif;
+  --font-mono: "Cascadia Mono", Cascadia Mono, Consolas, sans-serif;
 }
 .type-large-title { font-family: var(--font-jost); font-size: 28px; line-height: 34px; font-weight: 800; }
 .type-title1 { font-family: var(--font-jost); font-size: 22px; line-height: 28px; font-weight: 800; }
@@ -259,3 +263,4 @@
 .type-badge { font-family: var(--font-inter); font-size: 12px; line-height: 16px; font-weight: 600; }
 .type-button { font-family: var(--font-inter); font-size: 14px; line-height: 20px; font-weight: 500; }
 .type-rail-name { font-family: var(--font-inter); font-size: 11px; line-height: 13px; font-weight: 500; }
+.type-mono { font-family: var(--font-mono); font-size: 12.5px; line-height: 18px; font-weight: 400; }
