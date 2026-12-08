@@ -290,6 +290,19 @@ std::vector<std::wstring> break_lines(const std::wstring& text, const t::TypeSty
         size_t cut = n;
         for (size_t i = std::min(n, rest.size() - 1); i > 0; --i) {
             if (rest[i] == L' ') {
+                // never a line ending in a separator ("8 min ·"): the break goes before it, the dot starts the next line
+                size_t end = i;
+                while (end > 0 && rest[end - 1] == L' ')
+                    --end;
+                if (end > 0 && rest[end - 1] == L'·') {
+                    size_t before = end - 1;
+                    while (before > 0 && rest[before - 1] == L' ')
+                        --before;
+                    if (before > 0) {
+                        cut = before;
+                        break;
+                    }
+                }
                 cut = i;
                 break;
             }
@@ -408,8 +421,25 @@ void rail(float H) {
     };
     const std::wstring kofiLabel = tr(L"Support on Ko-fi");
     const auto round_height = [&](float lines) { return 2 * heartR + (lines > 0 ? t::kSpace2 + lines * roundLabel.lineHeight : 0); };
+    // About's label: "About · v1.2.3" where it fits beside the icon; else its name over the version, on two lines (a
+    // longer language: the name is never dropped for the version alone).
+    const std::wstring built = widen(SIM_QVFR_VERSION);
+    const std::wstring version =
+        known_version(built) ? L"v" + built.substr(0, built.find(L' ')) : L"v" + widen(SIM_QVFR_RELEASE) + L" dev";
+    const std::wstring number = version.substr(0, std::min(version.find(L'-'), version.find(L' ')));  // "v1.0.5"
+    const std::wstring about = tr(L"About"), dot = L" · ";
+    const float aboutTextW = W - 12 - 2 * 7.0f - 14 - 4;  // the button less its padding, the icon and its gap
+    std::wstring aboutLabel;
+    if (!compact)
+        for (const std::wstring& l : {about + dot + version, about + dot + number})
+            if (cv.measure(l, t::kRailName) <= aboutTextW) {
+                aboutLabel = l;
+                break;
+            }
+    const bool aboutTwo = !compact && aboutLabel.empty() && cv.measure(about, t::kRailName) <= aboutTextW;
+    const float aboutBtnH = aboutTwo ? 2 * t::kRailName.lineHeight + 10 : aboutH;
     const float bottomH = t::kSpace4 + round_height(label_lines(L"Discord")) + t::kSpace3 + round_height(label_lines(kofiLabel)) +
-                          t::kSpace3 + aboutH + t::kSpace2 + aboutH + t::kSpace4;  // Discord, Ko-fi, Settings, then About
+                          t::kSpace3 + aboutH + t::kSpace2 + aboutBtnH + t::kSpace4;  // Discord, Ko-fi, Settings, then About
     std::size_t count = 0;
     const games::GameInfo* const* all = games::all_games(count);
     std::vector<int> shown;
@@ -508,12 +538,8 @@ void rail(float H) {
     // The About button: an info icon and the version ("About · v1.2.3-beta" where it fits), a dot when an update is
     // available. A release's version without its commit ("1.0.5-beta (a78fc1f)"); a development build the release it is
     // headed for.
-    const std::wstring built = widen(SIM_QVFR_VERSION);
-    const std::wstring version =
-        known_version(built) ? L"v" + built.substr(0, built.find(L' ')) : L"v" + widen(SIM_QVFR_RELEASE) + L" dev";
-    const std::wstring number = version.substr(0, std::min(version.find(L'-'), version.find(L' ')));  // "v1.0.5"
-    const Rect br{6, by, W - 12, aboutH};
-    const Rect aboutHit{0, by, W, aboutH};  // the rail's width, 26 (compact 35) high: no smaller than the version's was
+    const Rect br{6, by, W - 12, aboutBtnH};
+    const Rect aboutHit{0, by, W, aboutBtnH};  // the rail's width, 26 (compact 35) high: no smaller than the version's was
     const bool aboutHover = pointer_in(aboutHit);
     cv.fill(br, col(0xffffff, aboutHover ? 0.12f : 0.05f), t::kRadiusControl);
     cv.stroke(br, col(aboutHover ? app.c->rail_text_muted : app.c->rail_edge), 1, t::kRadiusControl);
@@ -522,13 +548,14 @@ void rail(float H) {
     // The longest label that fits beside the icon; compact: the icon over the number (cut to the button).
     const float iconS = compact ? 12.0f : 14.0f, gap = 4.0f, pad = compact ? 4.0f : 7.0f;
     const float textW = compact ? br.w - 2 * pad : br.w - 2 * pad - iconS - gap;
-    const std::wstring dot = L" · ";
-    const std::wstring about = tr(L"About");
-    std::wstring label;
+    std::wstring label = aboutLabel, second;
     if (compact) {
         label = fit(number, t::kRailName, textW);
-    } else {
-        for (const std::wstring& l : {about + dot + version, about + dot + number, version, number})
+    } else if (aboutTwo) {
+        label = about;
+        second = fit(cv.measure(version, t::kRailName) <= textW ? version : number, t::kRailName, textW);
+    } else if (label.empty()) {
+        for (const std::wstring& l : {version, number})
             if (cv.measure(l, t::kRailName) <= textW) {
                 label = l;
                 break;
@@ -536,7 +563,7 @@ void rail(float H) {
         if (label.empty())
             label = fit(number, t::kRailName, textW);
     }
-    const float labelW = label.empty() ? 0.0f : cv.measure(label, t::kRailName);
+    const float labelW = label.empty() ? 0.0f : std::max(cv.measure(label, t::kRailName), cv.measure(second, t::kRailName));
     const float lh = t::kRailName.lineHeight;
     // The icon's top-left: compact, centred over the number (4 from the top, 2 above it); else before the label.
     const float gx = compact ? br.x + (br.w - iconS) / 2 : br.x + (br.w - iconS - (label.empty() ? 0.0f : gap + labelW)) / 2;
@@ -547,7 +574,10 @@ void rail(float H) {
     cv.circle(gx + iconS / 2, my - iconS * 0.19f, iconS * 0.07f + 0.3f, ink, true);
     if (compact && !label.empty())
         cv.text(label, t::kRailName, {br.x, my + iconS / 2 + 2, br.w, lh}, ink, Align::Center);
-    else if (!label.empty())
+    else if (!second.empty()) {  // the name over the version
+        cv.text(label, t::kRailName, {gx + iconS + gap, my - lh, labelW + 2, lh}, ink, Align::Leading);
+        cv.text(second, t::kRailName, {gx + iconS + gap, my, labelW + 2, lh}, ink, Align::Leading);
+    } else if (!label.empty())
         cv.text(label, t::kRailName, {gx + iconS + gap, my - lh / 2, labelW + 2, lh}, ink, Align::Leading);
     if (app.update == Update::Available) {  // on the button's corner, ringed in the rail's colour
         cv.circle(br.right() - 2, br.y + 2, 5, col(app.c->rail), true);
