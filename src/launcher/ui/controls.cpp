@@ -40,7 +40,8 @@ void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, 
     const float track = view.h - 8, total = view.h + scrollMax;
     const float thumb = std::max(28.0f, track * view.h / total);
     const float y = view.y + 4 + (track - thumb) * std::clamp(scroll / scrollMax, 0.0f, 1.0f);
-    app.canvas.fill({trackX, y, 3, thumb}, col(app.c->text_disabled), 1.5f);
+    // In light, field-border (3:1 on the page); text-disabled is enough on dark.
+    app.canvas.fill({trackX, y, 3, thumb}, col(app.dark ? app.c->text_disabled : app.c->field_border), 1.5f);
 }
 
 bool focused(Ctl id) { return app.keyboard && app.focus == id && !app.popup.open; }
