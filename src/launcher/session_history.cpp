@@ -45,7 +45,20 @@ std::vector<fs::path> record_files(const std::wstring& folder) {
         if (it->is_regular_file(ec) && name.rfind(L"session-", 0) == 0 && it->path().extension() == L".ini")
             files.push_back(it->path());
     }
-    std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) { return a.filename() > b.filename(); });
+    // By the session's start, then its stint ("-s02" after the run's first stint, whose name has none): a plain name
+    // order put a run's first stint before its second ("…213558.ini" > "…213558-s02.ini"), so the list read 22:01, 21:38,
+    // 21:40.
+    const auto key = [](const fs::path& p) {
+        std::wstring stem = p.stem().wstring();
+        int stint = 1;
+        if (const size_t s = stem.rfind(L"-s"); s != std::wstring::npos && s + 2 < stem.size() &&
+                                                  stem.find_first_not_of(L"0123456789", s + 2) == std::wstring::npos) {
+            stint = std::stoi(stem.substr(s + 2));
+            stem.erase(s);
+        }
+        return std::make_pair(stem, stint);
+    };
+    std::sort(files.begin(), files.end(), [&key](const fs::path& a, const fs::path& b) { return key(a) > key(b); });
     return files;
 }
 
