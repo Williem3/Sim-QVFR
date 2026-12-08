@@ -27,8 +27,9 @@ constexpr Option kPost[] = {{"0", I18N(L"Low")}, {"1", I18N(L"Medium")}, {"2", I
 constexpr Option kMsaa[] = {{"0", I18N(L"None")}, {"2", L"2x"}, {"4", L"4x"}, {"8", L"8x"}};
 // The four detail settings and both reflections. The reflections have no Off: 0 is Low (a file holding 1 is Medium).
 constexpr Option kLowToUltra[] = {{"0", I18N(L"Low")}, {"1", I18N(L"Medium")}, {"2", I18N(L"High")}, {"3", I18N(L"Ultra")}};
-constexpr Option kFilter[] = {{"0", I18N(L"Bilinear")}, {"1", I18N(L"Trilinear")}, {"2", L"X2 Anisotropic"},
-                              {"3", L"X4 Anisotropic"}, {"4", L"X8 Anisotropic"},  {"5", L"X16 Anisotropic"}};
+constexpr Option kFilter[] = {{"0", I18N(L"Bilinear")},       {"1", I18N(L"Trilinear")},
+                              {"2", I18N(L"X2 Anisotropic")}, {"3", I18N(L"X4 Anisotropic")},
+                              {"4", I18N(L"X8 Anisotropic")}, {"5", I18N(L"X16 Anisotropic")}};
 constexpr Option kOffToUltra[] = {{"0", I18N(L"Off")},  {"1", I18N(L"Low")},  {"2", I18N(L"Medium")},
                                   {"3", I18N(L"High")}, {"4", I18N(L"Ultra")}};
 constexpr Option kShadowBlur[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Fast")}, {"2", I18N(L"Optimal")}, {"3", I18N(L"Quality")}};

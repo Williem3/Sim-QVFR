@@ -362,9 +362,9 @@ float game_panel(float x, float y, float w, bool draw) {
         cv.text(tr(L"Last session"), t::kFootnote, {x + kPad, by + 2, inner, 14}, col(app.c->label_muted));  // as Profile
         // When, and how long it covers: the stint since the last settings change, the headset menu's moments left out.
         const std::wstring when = sessions.empty() ? L""
-                                  : stint_text(*sessions.front()).empty()
+                                  : stint_text(*sessions.front(), true).empty()
                                       ? short_time(sessions.front()->time)
-                                      : stint_text(*sessions.front()) + L" · " + short_time(sessions.front()->time);
+                                      : stint_text(*sessions.front(), true) + L" · " + short_time(sessions.front()->time);
         reader_text({x + kPad, by, inner, 18},
                     sessions.empty() ? std::wstring(tr(L"Last session"))
                                      : trf(L"Last session, {when}", {{L"when", when}}),

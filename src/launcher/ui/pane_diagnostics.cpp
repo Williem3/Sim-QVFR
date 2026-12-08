@@ -225,18 +225,18 @@ Card diagnostics_card() {
                     const SessionRecord& p = app.sessions[before];
                     std::wstring desc = short_time(p.time);
                     if (!r.baseline) {
-                        const std::vector<std::wstring> changes = setting_changes(p.settings, r.settings);
+                        const std::vector<std::wstring> changes = setting_changes(p.settings, r.settings, true);
                         desc += L"  ·  ";
                         desc += changes.empty() ? std::wstring(tr(L"same settings"))
-                                                : trf(L"after {changes}", {{L"changes", changes_text(changes)}});
+                                                : trf(L"after {changes}", {{L"changes", changes_text(changes, 3, true)}});
                     }
-                    b.row(tr(L"Previous session"), desc, difference_text(r, p));
+                    b.row(tr(L"Previous session"), desc, difference_text(r, p, true));
                 }
                 if (const int other = other_kind_session(app.sessions, now); other >= 0) {
                     const SessionRecord& o = app.sessions[other];
                     b.row(r.baseline ? tr(L"With QVFR") : tr(L"Without QVFR"),
                           r.baseline ? short_time(o.time) : short_time(o.time) + L"  ·  " + tr(L"the game’s own two views"),
-                          difference_text(r, o));
+                          difference_text(r, o, true));
                 }
             }
             b.more(tr(L"details"),
@@ -305,15 +305,15 @@ Card diagnostics_card() {
                         desc = tr(L"Without QVFR: the game’s own two views.");
                     else if (before < 0)
                         desc = tr(L"The oldest kept.");
-                    else if (const std::vector<std::wstring> changes = setting_changes(app.sessions[before].settings, r.settings);
+                    else if (const std::vector<std::wstring> changes = setting_changes(app.sessions[before].settings, r.settings, true);
                              changes.empty())
                         desc = tr(L"Same settings as the one before.");
                     else
-                        desc = changes_text(changes, 4) + L".";
+                        desc = changes_text(changes, 4, true) + L".";
                     std::wstring value = formatted(L"%.1f fps", r.fps);
                     if (r.frameP90 > 0)
                         value += formatted(L"  ·  %.2f ms", r.frameP90);
-                    const std::wstring stint = stint_text(r);
+                    const std::wstring stint = stint_text(r, true);
                     std::wstring when = short_time(r.time);
                     if (!stint.empty())
                         when += L"  ·  " + stint;

@@ -218,13 +218,13 @@ void changed(bool save) {
         refresh_profiles();  // whether the settings still match the profile in use
     }
     if (save) {  // what this change changed, for Undo (the settings session history compares; others aren't offered)
-        const std::vector<std::wstring> diff = setting_changes(app.lastSaved, app.s);
+        const std::vector<std::wstring> diff = setting_changes(app.lastSaved, app.s, true);
         if (app.undoing) {
             app.undoChange.reset();
-            app.undoText = diff.empty() ? L"" : trf(L"Undone: {changes}", {{L"changes", changes_text(diff, 2)}});
+            app.undoText = diff.empty() ? L"" : trf(L"Undone: {changes}", {{L"changes", changes_text(diff, 2, true)}});
         } else if (!diff.empty()) {
             app.undoChange = app.lastSaved;
-            app.undoText = changes_text(diff, 2);
+            app.undoText = changes_text(diff, 2, true);
         }
         if (!diff.empty()) {
             app.undoUntil = GetTickCount64() + kUndoMs;
