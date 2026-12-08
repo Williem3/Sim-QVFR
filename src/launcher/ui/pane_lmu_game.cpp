@@ -180,8 +180,9 @@ Card group_card(int group) {
         const auto in_card = [group](std::size_t i) {
             return ls::defs()[i].group == group && ls::shown(ls::defs()[i]) && file_ok(ls::defs()[i].file);
         };
-        // One width for the card's pop-ups (its widest item's, at least 160, at most 40% of the card), so their edges
-        // line up down the card.
+        // One width for the card's pop-ups, so their edges line up down the card: its widest item's (at least 160), so
+        // no chosen value is cut ("Анизотропна…"). That was capped at 40% of the card, for the helps' column; a help that
+        // gets too narrow beside it goes under the row instead (popup_help).
         float popupW = 160;
         for (std::size_t i = 0; i < ls::defs().size(); ++i)
             if (in_card(i) && ls::defs()[i].kind != ls::Kind::Toggle && ls::defs()[i].kind != ls::Kind::Stepper) {
@@ -189,7 +190,7 @@ Card group_card(int group) {
                 lmu_game_items(setting_ctl(i), items);
                 popupW = std::max(popupW, popup_width(items.data(), static_cast<int>(items.size()), 160));
             }
-        popupW = std::min(popupW, std::floor(b.width() * 0.40f));
+        popupW = std::min(popupW, std::floor(b.width() - 120));  // a label's room left beside it
         bool any = false;
         for (std::size_t i = 0; i < ls::defs().size(); ++i)
             if (in_card(i)) {
