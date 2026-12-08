@@ -158,8 +158,8 @@ float about_pane(float x, float y, float w, bool draw) {
     const std::wstring warning = tr(L"Experimental and unofficial. Use at your own risk.");
     const float nh = app.canvas.measure_height(notice, t::kCallout, w);
     if (draw) {
-        app.canvas.text(warning, t::kHeadline,
-                        {x, y + h + t::kSpace6, w, 16}, col(app.c->label));
+        // Each heading in its whole line box (20), centred where its 16 was, so the tails of "p" and "y" aren't clipped.
+        app.canvas.text(warning, t::kHeadline, {x, y + h + t::kSpace6 - 2, w, t::kHeadline.lineHeight}, col(app.c->label));
         reader_text({x, y + h + t::kSpace6, w, 16 + t::kSpace2 + nh}, warning + L" " + notice);
         app.canvas.text(notice, t::kCallout, {x, y + h + t::kSpace6 + 16 + t::kSpace2, w, nh + 2},
                         col(app.c->label_secondary), Align::Leading, false, true);
@@ -176,7 +176,7 @@ float about_pane(float x, float y, float w, bool draw) {
         L"NVIDIA Corporation in the U.S. and other countries. Sim-QVFR is not sponsored or endorsed by NVIDIA.";
     const float vh = app.canvas.measure_height(nvidia, t::kCallout, w);
     if (draw) {
-        app.canvas.text(L"NVIDIA DLSS", t::kHeadline, {x, y + h + t::kSpace6, w, 16}, col(app.c->label));
+        app.canvas.text(L"NVIDIA DLSS", t::kHeadline, {x, y + h + t::kSpace6 - 2, w, t::kHeadline.lineHeight}, col(app.c->label));
         reader_text({x, y + h + t::kSpace6, w, 16 + t::kSpace2 + vh}, L"NVIDIA DLSS. " + nvidia);
         app.canvas.text(nvidia, t::kCallout, {x, y + h + t::kSpace6 + 16 + t::kSpace2, w, vh + 2},
                         col(app.c->label_secondary), Align::Leading, false, true);
@@ -193,7 +193,7 @@ float about_pane(float x, float y, float w, bool draw) {
         L"Devices, Inc. Sim-QVFR is not sponsored or endorsed by AMD.";
     const float ah = app.canvas.measure_height(amd, t::kCallout, w);
     if (draw) {
-        app.canvas.text(L"AMD FSR", t::kHeadline, {x, y + h + t::kSpace6, w, 16}, col(app.c->label));
+        app.canvas.text(L"AMD FSR", t::kHeadline, {x, y + h + t::kSpace6 - 2, w, t::kHeadline.lineHeight}, col(app.c->label));
         reader_text({x, y + h + t::kSpace6, w, 16 + t::kSpace2 + ah}, L"AMD FSR. " + amd);
         app.canvas.text(amd, t::kCallout, {x, y + h + t::kSpace6 + 16 + t::kSpace2, w, ah + 2},
                         col(app.c->label_secondary), Align::Leading, false, true);
