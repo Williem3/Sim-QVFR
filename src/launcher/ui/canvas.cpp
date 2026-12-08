@@ -487,11 +487,15 @@ ComPtr<IDWriteTextLayout> Canvas::layout(const std::wstring& s, const tokens::Ty
     // same face named (else each character falls back on its own, some to a face with only a regular, some to one
     // with a bold, and a word mixes thin and bold characters), at a weight it has: regular under 600, bold from 600;
     // in the small Inter styles (help lines, footers) a size up, where its strokes need it.
+    // The small capitals' labels (footnote, 11: section and column labels) at 12.5 in CJK, where dense characters such as
+    // 键盘 close up at 11.
     if (style.family == tokens::Family::Jost) {
         runs(cjk, [&](DWRITE_TEXT_RANGE r) {
             out->SetFontCollection(nullptr, r);
             out->SetFontFamilyName(L"Microsoft YaHei UI", r);
             out->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, r);
+            if (style.upper && style.size <= 11)
+                out->SetFontSize(12.5f, r);
         });
     } else {
         runs(cjk, [&](DWRITE_TEXT_RANGE r) {
