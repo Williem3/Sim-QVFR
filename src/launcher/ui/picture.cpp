@@ -414,8 +414,14 @@ Card regulator_card() {
                  r.requireGpuBusy ? tr(L"Lower only while GPU load is at least 90%.") : tr(L"Use GPU frame time alone."));
         b.sliders({kRegDecrease, tr(L"Lower above"), r.decreaseAbove, L" ms", L"", true},
                   {kRegIncrease, tr(L"Raise below"), r.increaseBelow, L" ms", L"", true});
-        b.sliders({kRegLowerFrames, tr(L"Frames before lowering"), r.lowerFrames, L" frames"},
-                  {kRegRaiseFrames, tr(L"Frames before raising"), r.raiseFrames, L" frames"});
+        // A count of frames, in the language's own word and form ("1 frame", "50 frames").
+        const auto frames = [](int n) {
+            return trn(n, L"{count} frame", L"{count} frames", {{L"count", std::to_wstring(n)}});
+        };
+        b.sliders({.id = kRegLowerFrames, .label = tr(L"Frames before lowering"), .value = r.lowerFrames, .unit = L"",
+                   .text = frames(r.lowerFrames)},
+                  {.id = kRegRaiseFrames, .label = tr(L"Frames before raising"), .value = r.raiseFrames, .unit = L"",
+                   .text = frames(r.raiseFrames)});
         b.note(r.increaseBelow > r.decreaseAbove
                    ? tr(L"Raise below is held at Lower above: nothing is raised while the frames are over the limit.")
                    : r.on() ? tr(L"GPU time of the eye passes per frame, as the log’s scene span. Between the two limits nothing changes.")
