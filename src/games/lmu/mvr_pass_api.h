@@ -193,6 +193,8 @@ void mvr_pass_begin(int pass, const MvrPassView* view, bool sample, bool replace
         gl.copies = 0;
         gl.copied = false;
         gl.opaqueSince = true;
+        gl.lightStale = true;
+        gl.lightTaken = false;
         gl.opaqueAfterCopy = 0;
         gl.sceneBound = gl.mode && depthTarget;
         gl.dsv = gl.sceneBound ? dsv.Get() : nullptr;  // raw: bound now

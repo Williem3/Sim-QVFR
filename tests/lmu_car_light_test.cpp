@@ -419,6 +419,32 @@ void pass_checks(bool hardware) {
                 restKept = restKept && v == half_to_float(float_to_half(0.2f));
         }
     check(carHalved, "pass: fill 50%: the car's pixels at half");
+    {
+        // LMU's own camera as a race logged it (2026-12-07, session-20261207-222637: "the drawn view matrix is rigid
+        // (rows 0.1009 0.1069 -0.9891 0 | 0.0572 0.9919 0.1130 0 | 0.9933 -0.0680 0.0939 0 | 24.693 12.041 -29.855 1);
+        // projection m0 0.81590 m5 1.01596 m8 0.16857 m10 1.000008 m14 -0.075001", ordinary depth) and a surface ~17 m
+        // out (the probe's depth 0.0043): the relight there must scale the car (fill 50%), as with the test's camera.
+        const float realView[16] = {0.1009f, 0.1069f, -0.9891f, 0, 0.0572f, 0.9919f, 0.1130f, 0,
+                                    0.9933f, -0.0680f, 0.0939f, 0, 24.693f, 12.041f, -29.855f, 1};
+        const float ordinary[16] = {0.81590f, 0, 0, 0, 0, 1.01596f, 0, 0, 0.16857f, 0, 1.000008f, 1, 0, 0, -0.075001f, 0};
+        lmu::CarLightView real = view;
+        std::memcpy(real.view, realView, sizeof(realView));
+        lmu::view_proj_of_pair(realView, ordinary, real.viewProj);  // as lmu_pass_camera hands it over
+        std::vector<float> realDepth(size_t{kW} * kH, 0.0043f);
+        context->UpdateSubresource(depth.Get(), 0, nullptr, realDepth.data(), kW * 4, 0);
+        reset();
+        pass.run(context.Get(), scene.Get(), depth.Get(), slotView.Get(), false, table, real, s, 0);
+        std::vector<float> rp = read();
+        float carAt = -1;
+        if (!rp.empty())
+            carAt = rp[size_t{kH / 2} * kW + kW / 4];
+        char text[200];
+        std::snprintf(text, sizeof(text), "pass: LMU's own camera at ~17 m: fill 50%% scales the car (%.4f, from 0.2)",
+                      carAt);
+        check(std::fabs(carAt - 0.1f) < 2e-3f, text);
+        context->UpdateSubresource(depth.Get(), 0, nullptr, depthPx.data(), kW * 4, 0);
+        reset();
+    }
     check(restKept, "pass: every pixel off the car exactly as it was");
 
     // Highlights on: the lacquer mirrors the light (at x = -2.5 m) to the camera halfway, x = -1.25 m on the wall 5 m out

@@ -1026,10 +1026,23 @@ Out ps_main(float4 pos : SV_Position) {
         refl *= rpeak > kHighlightMost ? kHighlightMost / rpeak : 1;  // a reflected lamp: bright, not a blowout
     }
 
+)" R"(
     float fade = saturate((lp - extra.y) / max(extra.z - extra.y, 1e-3));  // the player's own cockpit left alone
     float3 added = (spec * shade.z + refl) * fade;
     float scaled = lerp(1, shade.x * lerp(1, ao, shade.y) * shadow, fade);
     Out o;
+    if (mode.w > 1.5) {  // dev builds' second debug view: the relight's own terms, as tints of the scene's brightness
+        // (the night's exposure can't blow them out): magenta the near fade under half (the pixel read as within 1.5 m: the
+        // cockpit, or a camera that puts every surface at the near plane), yellow faded in but no floodlight in reach,
+        // green faded in and lit; brighter where the relight adds a highlight. A car part's distance and fade tell
+        // whether the depth and camera agree; the colours say which of the relight's inputs leaves it unchanged.
+        float base = dot(sceneTex.Load(int3(p, 0)).rgb, float3(0.2126, 0.7152, 0.0722)) * 3 + 1e-4;
+        float3 tint = fade < 0.5 ? float3(1, 0, 1) : (lit > 1e-4 ? float3(0, 1, 0) : float3(1, 1, 0));
+        float boost = 1 + 8 * saturate(max(added.r, max(added.g, added.b)) / base);
+        o.add = float4(tint * base * boost, 0);
+        o.mul = float4(0, 0, 0, 1);
+        return o;
+    }
     if (mode.w > 0) {  // dev builds' debug view: what the relight sees per car part, its highlights on top
         uint lights = 0;
         [unroll] for (int li = 0; li < 8; ++li)
@@ -1056,7 +1069,7 @@ float ps_depth(float4 pos : SV_Position) : SV_Target { return load_depth(int2(po
 )";
 
 constexpr unsigned kSlotsMax = 4096;
-std::atomic<bool> debugView{false};
+std::atomic<int> debugView{0};
 std::atomic<bool> bothEyes{true};
 std::atomic<bool> bothEyesAbOff{false};
 constexpr unsigned kTimerSlots = 8;
@@ -1572,7 +1585,9 @@ bool CarLightPass::run(ID3D11DeviceContext* context, ID3D11Resource* scene, ID3D
         rest[16] = s.shadows ? 1.0f : 0.0f;
         rest[17] = s.detail ? 1.0f : 0.0f;
         rest[18] = s.reflections && copied ? 1.0f : 0.0f;
-        rest[19] = car_light_debug_view() ? 1.0f : 0.0f;
+        // The debug view (dev builds): 0 off, 1 the car parts' inputs, 2 the relight's terms (sceneTex: copied only
+        // with the reflections or night vision on, so 2 falls back to 1 without it).
+        rest[19] = static_cast<float>(car_light_debug_view() == 2 && copied ? 2 : car_light_debug_view() ? 1 : 0);
         // The headlights: the frame's spotlights the car parts were handed, from the spotlights' buffer as written.
         unsigned spots = 0;
         if (s.headlights && spotBuffer) {
@@ -1717,11 +1732,11 @@ bool CarLightPass::run(ID3D11DeviceContext* context, ID3D11Resource* scene, ID3D
     return true;
 }
 
-void car_light_set_debug_view(bool on) { debugView.store(on, std::memory_order_relaxed); }
+void car_light_set_debug_view(int view) { debugView.store(view, std::memory_order_relaxed); }
 void car_light_set_both_eyes(bool on) { bothEyes.store(on, std::memory_order_relaxed); }
 void car_light_ab_both_eyes_off(bool off) { bothEyesAbOff.store(off, std::memory_order_relaxed); }
 bool car_light_both_eyes() { return bothEyes.load(std::memory_order_relaxed); }
-bool car_light_debug_view() { return debugView.load(std::memory_order_relaxed); }
+int car_light_debug_view() { return debugView.load(std::memory_order_relaxed); }
 
 CarLightPass::Reasons CarLightPass::take_reasons() {
     Reasons r = impl_->why;
