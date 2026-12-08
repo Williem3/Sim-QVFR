@@ -42,6 +42,25 @@ public static class Native {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr rgn, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+    // Starting the launcher without the keyboard focus (CreateProcess with SW_SHOWNOACTIVATE), and its children (Toolhelp).
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO {
+        public int cb; public string reserved, desktop, title; public int x, y, w, h, xChars, yChars, fill, flags;
+        public short show, reserved2; public IntPtr reserved3, stdIn, stdOut, stdErr;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct PROCESS_INFORMATION { public IntPtr process, thread; public int pid, tid; }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, string env,
+                                             string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct PROCESSENTRY32 {
+        public int size, usage, pid; public IntPtr heap; public int module, threads, parent, priority, flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string exe;
+    }
+    [DllImport("kernel32.dll")] public static extern IntPtr CreateToolhelp32Snapshot(uint flags, int pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool Process32FirstW(IntPtr s, ref PROCESSENTRY32 e);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool Process32NextW(IntPtr s, ref PROCESSENTRY32 e);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr VirtualAllocEx(IntPtr proc, IntPtr at, UIntPtr size, uint type, uint protect);
     [DllImport("kernel32.dll")] public static extern bool VirtualFreeEx(IntPtr proc, IntPtr at, UIntPtr size, uint type);
     [DllImport("kernel32.dll")] public static extern bool WriteProcessMemory(IntPtr proc, IntPtr at, byte[] data, UIntPtr size, out UIntPtr written);
@@ -269,7 +288,25 @@ public class Session : IDisposable {
         foreach (string k in drop) psi.EnvironmentVariables.Remove(k);
         psi.EnvironmentVariables["SIM_QVFR_LAUNCHER_THEME"] = theme;
         var s = new Session();
-        s.Proc = Process.Start(psi);
+        // Shown without the keyboard focus (SW_SHOWNOACTIVATE for its first ShowWindow): a key the user presses elsewhere
+        // never reaches this hidden window (Return is its Launch), whatever was in front keeps the focus.
+        var env = new StringBuilder();
+        foreach (System.Collections.DictionaryEntry e in psi.EnvironmentVariables.Cast<System.Collections.DictionaryEntry>()
+                     .OrderBy(e => (string)e.Key, StringComparer.OrdinalIgnoreCase))
+            env.Append((string)e.Key).Append('=').Append((string)e.Value).Append('\0');
+        env.Append('\0');
+        var si = new Native.STARTUPINFO();
+        si.cb = Marshal.SizeOf(typeof(Native.STARTUPINFO));
+        si.flags = 0x1;  // STARTF_USESHOWWINDOW
+        si.show = 4;     // SW_SHOWNOACTIVATE
+        Native.PROCESS_INFORMATION pi;
+        if (!Native.CreateProcessW(exe, new StringBuilder("\"" + exe + "\""), IntPtr.Zero, IntPtr.Zero, false, 0x400 /* UNICODE_ENVIRONMENT */,
+                                   env.ToString(), psi.WorkingDirectory, ref si, out pi))
+            throw new Exception("the launcher didn't start (error " + Marshal.GetLastWin32Error() + ")");
+        Native.CloseHandle(pi.thread);
+        Native.CloseHandle(pi.process);
+        s.Proc = Process.GetProcessById(pi.pid);
+        s.StartWatchdog();
         var sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < 30000 && s.Hwnd == IntPtr.Zero) {
             Thread.Sleep(100);
@@ -620,7 +657,39 @@ public class Session : IDisposable {
     }
 
     public void Kill() {
+        watching = false;
         try { if (Proc != null && !Proc.HasExited) { Proc.Kill(); Proc.WaitForExit(10000); } } catch (Exception) { }
+    }
+
+    // Never a game from the kit: any process this launcher starts (a game its Launch would start, Explorer for a folder)
+    // is stopped at once and said in the log. The kit's launchers are only ever read and clicked through, never launched
+    // from.
+    volatile bool watching;
+    public static string WatchdogLog = "";
+    void StartWatchdog() {
+        watching = true;
+        int pid = Proc.Id;
+        var t = new Thread(() => {
+            while (watching) {
+                IntPtr snap = Native.CreateToolhelp32Snapshot(0x2 /* TH32CS_SNAPPROCESS */, 0);
+                if (snap != IntPtr.Zero && snap != new IntPtr(-1)) {
+                    var e = new Native.PROCESSENTRY32();
+                    e.size = Marshal.SizeOf(typeof(Native.PROCESSENTRY32));
+                    for (bool ok = Native.Process32FirstW(snap, ref e); ok; ok = Native.Process32NextW(snap, ref e)) {
+                        if (e.parent != pid || e.pid == pid) continue;
+                        try {
+                            Process.GetProcessById(e.pid).Kill();
+                            lock (typeof(Session)) WatchdogLog += DateTime.Now.ToString("HH:mm:ss") + " stopped " + e.exe + " (" + e.pid +
+                                                                 "), started by the kit's launcher " + pid + "\n";
+                        } catch (Exception) { }
+                    }
+                    Native.CloseHandle(snap);
+                }
+                Thread.Sleep(200);
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
     }
 
     public void Dispose() { Kill(); }

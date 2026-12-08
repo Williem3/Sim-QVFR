@@ -20,6 +20,10 @@ process its DPI changed (WM_DPICHANGED, as a move to another monitor does), so a
 (1440 x 900 at 150%: 2160 x 1350) and captures made on different displays pair up. Windows' scale settings are never
 touched; `-Scale 0` keeps the display's.
 
+Never a game: each launcher the kit starts is shown without the keyboard focus (a key typed for another window never
+reaches it: its Return is Launch), a watchdog stops at once any process it starts and `capture.md` lists it, Launch is
+never pressed, and the Tab walk (the one pass that brings its window to the front) waits while a game runs.
+
 ## What a capture does
 
 1. **Stage** (`<root>\stage`, the same folder every run, so the paths the launcher draws match): the build's launcher,

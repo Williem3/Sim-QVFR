@@ -66,6 +66,9 @@ $DenyItems = @('^Paste a shared profile', '^Manage profiles', '^Custom')  # Cust
 $ReplayButtons = @('kRestore', 'kShapeReset', 'kShapeRemove', 'kHotkeysReset', 'kColorReset', 'kColorPreset', 'kCheckOff',
                    'kCardMenu', 'kColorGame', 'kModSetting0')
 $Languages = @('cs', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN')
+# The games' processes (the Tab walk waits while one runs).
+$GameProcesses = @('Le Mans Ultimate', 'acs', 'AssettoCorsa', 'AC2-Win64-Shipping', 'acc', 'amerikatruck', 'eurotrucks2', 'rFactor2',
+                   'X-Plane')
 $ShotLanguages = @('zh-CN', 'de', 'ru')
 $Sizes = @(@(1024, 768), @(1440, 900), @(1920, 1080))
 
@@ -226,7 +229,16 @@ if ($Capture) {
             }
         }
     }
-    if ($Passes -contains 'tab') {
+    # The Tab walk brings its window to the front (keys are posted, but the focus has to be its): never while a game
+    # runs, so nothing typed for the game lands in it. Up to an hour's wait, else the pass is left out (said below).
+    $gamesRunning = {
+        @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $GameProcesses -contains $_.ProcessName -or $_.ProcessName -like 'AC2*' })
+    }
+    $tabWait = [Diagnostics.Stopwatch]::StartNew()
+    while ($Passes -contains 'tab' -and (& $gamesRunning).Count -gt 0 -and $tabWait.Elapsed.TotalMinutes -lt 60) { Start-Sleep -Seconds 15 }
+    if ($Passes -contains 'tab' -and (& $gamesRunning).Count -gt 0) {
+        $unreached.Add('tab: left out, a game ran for the whole hour the pass waited')
+    } elseif ($Passes -contains 'tab') {
         Invoke-Pass $stage $run 'en' 'dark' {
             param($s)
             $cap = New-Object UiParity.Capture
@@ -284,6 +296,8 @@ if ($Capture) {
     if ($norm.Count) { foreach ($n in $norm) { $md += "- $n" } } else { $md += '- nothing matched' }
     $md += '- left out of the replay''s tree changes: the undo bar (its text and Undo: kUndoChange, kUndoBadge), shown for 8 s after a change'
     $md += '- geometry (each element''s rectangle, IsOffscreen) kept apart in geometry\: never a failure'
+    $md += @('', '## Stopped by the kit', '')
+    $md += if ([UiParity.Session]::WatchdogLog) { [UiParity.Session]::WatchdogLog.Trim() -split "`n" | ForEach-Object { "- $_" } } else { '- nothing: no launcher started a process' }
     $md += @('', '## Not reached', '')
     if ($unreached.Count) { foreach ($u in $unreached) { $md += "- $u" } } else { $md += '- nothing' }
     [IO.File]::WriteAllLines((Join-Path $run 'capture.md'), [string[]]$md)
