@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "../../engine/d3d11_state.h"
+#include "view_pair.h"
 #include "../../quad/focus_mask.h"
 #include "car_light.h"
 #include "car_motion.h"

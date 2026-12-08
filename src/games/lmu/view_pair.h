@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdint>
 
 #include "../../engine/dlss_math.h"
 
@@ -59,6 +60,27 @@ inline bool same_eye(const float (&projection)[16], const float (&eye)[16]) {
     const auto rel = [](double a, double b) { return std::fabs(a - b) <= 1e-3 * std::fabs(b); };
     return rel(projection[0], eye[0]) && rel(projection[5], eye[5]) && std::fabs(projection[8] - eye[8]) <= 0.01 &&
            std::fabs(projection[9] - eye[9]) <= 0.01;
+}
+
+// The pair a full pass gives up for a new one (mvr_pass_cars.h keep_view_pair: it keeps `count`): the one with the
+// fewest static-world draws, among equals the first from `next` on. The world's camera has the most, so it stays
+// whatever is drawn after it: a grid of cars draws hundreds of pairs with the eye's FOV in their own spaces, and
+// replacing the oldest lost the world's camera to them for the first seconds of a race (2026-12-08: DLSS took one of
+// theirs, another each pass, and the picture tore).
+inline int pair_to_replace(const std::uint32_t* worldDraws, int count, int next) {
+    int at = next % count;
+    for (int k = 1; k < count; ++k) {
+        const int i = (next + k) % count;
+        if (worldDraws[i] < worldDraws[at])
+            at = i;
+    }
+    return at;
+}
+
+// The camera's place in the world from a view matrix (world -> view, row vectors: its translation in the last row).
+inline void camera_position(const float (&v)[16], double (&at)[3]) {
+    for (int j = 0; j < 3; ++j)
+        at[j] = -(double{v[12]} * v[j * 4] + double{v[13]} * v[j * 4 + 1] + double{v[14]} * v[j * 4 + 2]);
 }
 
 }  // namespace lmu

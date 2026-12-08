@@ -607,8 +607,9 @@ void keep_view_pair(int& identity) {
             p.worldDraws[i] += world;
             return;
         }
+    // Full: the one with the fewest static-world draws goes (view_pair.h pair_to_replace), never the world's camera.
     const bool full = p.count >= State::kViewPairs;
-    const int at = full ? p.next : p.count++;
+    const int at = full ? pair_to_replace(p.worldDraws, State::kViewPairs, p.next) : p.count++;
     p.next = (at + 1) % State::kViewPairs;
     if (full) {  // the camera watch's: a pair lost to a later one, and whether it was a camera of the static world
         ++g.pairReplaced;

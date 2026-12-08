@@ -36,10 +36,17 @@ int choiceSaid = 0;  // passes with more than one pair of the eye's FOV said (th
 struct Pick {
     int n = 0, matching = 0, best = -1;
     unsigned bestWorld = 0;
+    bool nearest = false;  // a blind pass's pair taken by its place (the nearest to the eye's last sure camera)
 } pick;  // drawn_matrices's last choice that wasn't strict (DLSS's)
+// DLSS's last sure camera per eye (a pick with static-world draws): where it was, and the pass (drawnPasses) it was
+// found in. A blind pass takes the pair nearest to it (drawn_matrices).
+double sureAt[2][3] = {};
+unsigned long long surePass[2] = {}, passCount = 0;
+bool haveSure[2] = {};
 struct Watch {
     LARGE_INTEGER frequency{}, windowStart{}, lastLine{};
     unsigned passes = 0, blind = 0, fullRing = 0, jumps = 0, held = 0, missed = 0, apartOdd = 0, several = 0;
+    unsigned nearest = 0;
     int matchingMost = 0;
     double jumpMost = 0, apartLeast = 1e9, apartMost = 0;
     double position[2][3] = {};
@@ -48,12 +55,6 @@ struct Watch {
     int said = 0, saidInWindow = 0;
     int marked = 0;  // passes left to say in full after Ctrl+Alt+Q (lmu_camera_watch_mark)
 } watch;
-
-// The camera's place in the world from a view matrix (world -> view, row vectors: its translation in the last row).
-void camera_position(const float (&v)[16], double (&at)[3]) {
-    for (int j = 0; j < 3; ++j)
-        at[j] = -(double{v[12]} * v[j * 4] + double{v[13]} * v[j * 4 + 1] + double{v[14]} * v[j * 4 + 2]);
-}
 
 // The pass's pairs in full, for the first few of the watch's findings (at most two a window, 40 a session).
 void watch_say(int eye, const char* what) {
@@ -116,7 +117,11 @@ void watch_pass(int eye, bool found, bool held, const float (&view)[16]) {
         if (pick.n >= 16)
             ++w.fullRing;
         bool said = false;
-        if (pick.matching > 1 && pick.bestWorld == 0) {
+        if (pick.nearest) {
+            ++w.nearest;
+            watch_say(eye, "none with static-world draws: the one nearest to the eye's last sure camera taken");
+            said = true;
+        } else if (pick.matching > 1 && pick.bestWorld == 0) {
             ++w.blind;
             watch_say(eye, "a blind pick (several with the eye's FOV, none with static-world draws)");
             said = true;
@@ -169,19 +174,20 @@ void watch_pass(int eye, bool found, bool held, const float (&view)[16]) {
     unsigned long long replaced = 0, replacedWorld = 0;
     unsigned replacedWorldMost = 0, addedMost = 0;
     mvr_view_pair_watch(replaced, replacedWorld, replacedWorldMost, addedMost);
-    const bool off = replaced || w.blind || w.jumps || w.apartOdd || w.held || w.missed;
+    // (Pairs replaced are the ring's ordinary work in a race: not a finding by themselves.)
+    const bool off = w.blind || w.nearest || w.jumps || w.apartOdd || w.held || w.missed;
     if (off || seconds(w.lastLine, now) >= 15.0) {
         w.lastLine = now;
         simqvfr::logf("lmu dlss: camera watch: %s: %.1f s, %u passes; most pairs a pass kept %u of 16 (%llu replaced, %llu "
                       "of them with static-world draws, the most %u); %u passes with several of the eye's FOV (the most "
-                      "%d), %u with a full ring, %u blind picks; %u jumps (the largest %.1f m); the eyes %.1f-%.1f cm "
+                      "%d), %u with a full ring, %u blind picks, %u taken by their place; %u jumps (the largest %.1f m); the eyes %.1f-%.1f cm "
                       "apart (%u odd); %u with the camera of a frame before, %u without one",
                       off ? "OFF" : "clean", seconds(w.windowStart, now), w.passes, addedMost, replaced, replacedWorld,
-                      replacedWorldMost, w.several, w.matchingMost, w.fullRing, w.blind, w.jumps, w.jumpMost,
+                      replacedWorldMost, w.several, w.matchingMost, w.fullRing, w.blind, w.nearest, w.jumps, w.jumpMost,
                       w.apartMost > 0 ? w.apartLeast * 100 : 0.0, w.apartMost * 100, w.apartOdd, w.held, w.missed);
     }
     w.windowStart = now;
-    w.passes = w.blind = w.fullRing = w.jumps = w.held = w.missed = w.apartOdd = w.several = 0;
+    w.passes = w.blind = w.fullRing = w.jumps = w.held = w.missed = w.apartOdd = w.several = w.nearest = 0;
     w.matchingMost = 0;
     w.jumpMost = w.apartMost = 0;
     w.apartLeast = 1e9;
@@ -206,6 +212,15 @@ bool drawn_matrices(int eye, float (&view)[16], float (&projection)[16], const c
     }
     int best = -1, matching = 0;
     float bestP[16];
+    // A blind pass (several with the eye's FOV, none with static-world draws: the cars' and the cockpit's own spaces)
+    // of DLSS's: the pair nearest to the eye's last sure camera, when that was within 16 passes and one lies within
+    // 5 m of it (a car covers under 1.5 m a frame). Else none is taken (the caller holds the camera of a frame
+    // before), and past those 16 passes the first as before, rather than DLSS left without one for good.
+    const int e = eye & 1;
+    const bool recent = !strict && haveSure[e] && passCount - surePass[e] <= 16;
+    int nearby = -1;
+    double nearSquared = 25.0;
+    float nearP[16];
     for (int i = 0; i < n; ++i) {
         float v[16], vp[16], p[16];
         std::memcpy(v, pairs[i], sizeof(v));
@@ -217,9 +232,39 @@ bool drawn_matrices(int eye, float (&view)[16], float (&projection)[16], const c
             best = i;
             std::memcpy(bestP, p, sizeof(bestP));
         }
+        if (recent) {
+            double at[3];
+            camera_position(v, at);
+            const double d[3] = {at[0] - sureAt[e][0], at[1] - sureAt[e][1], at[2] - sureAt[e][2]};
+            const double squared = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if (squared < nearSquared) {
+                nearby = i;
+                nearSquared = squared;
+                std::memcpy(nearP, p, sizeof(nearP));
+            }
+        }
     }
-    if (!strict)
-        pick = {n, matching, best, best >= 0 ? world[best] : 0u};
+    const bool blind = best >= 0 && matching > 1 && world[best] == 0;
+    if (!strict) {
+        pick = {n, matching, best, best >= 0 ? world[best] : 0u, false};
+        if (blind && recent) {
+            if (nearby < 0) {
+                if (why)
+                    *why = "several pairs with the eye's FOV, none with static-world draws or near the last sure camera";
+                return false;
+            }
+            best = nearby;
+            std::memcpy(bestP, nearP, sizeof(bestP));
+            pick.best = nearby;
+            pick.nearest = true;
+        } else if (best >= 0 && !blind) {  // a sure camera: the world's (or the only one with the eye's FOV)
+            float sure[16];
+            std::memcpy(sure, pairs[best], sizeof(sure));
+            camera_position(sure, sureAt[e]);
+            surePass[e] = passCount;
+            haveSure[e] = true;
+        }
+    }
     if (best < 0) {
         if (why)
             *why = "none of the pass's pairs is the eye's";
@@ -295,6 +340,8 @@ bool pass_matrices_of(int eye, float (&view)[16], float (&projection)[16], bool 
     const int e = eye & 1;
     const char* why = "";
     ++drawnPasses;
+    if (watched)
+        ++passCount;  // DLSS's own passes (the last sure camera's age)
     if (drawn_matrices(eye, view, projection, &why)) {
         if (watched)
             watch_pass(eye, true, false, view);
@@ -375,6 +422,7 @@ void dlss_use_lmu_inputs() {
     logged = drawnLogged = false;
     drawnMisses = 0;
     haveLast[0] = haveLast[1] = false;
+    haveSure[0] = haveSure[1] = false;
     simqvfr::dlss_set_matrices(&pass_matrices);
 }
 
