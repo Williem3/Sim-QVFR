@@ -40,34 +40,10 @@ constexpr float kChevronW = 14;  // a chevron and its gap
 
 std::wstring percent_of(int v) { return std::to_wstring(v) + L"%"; }
 
-// A summary line drawn so it breaks between its parts (at " · ", the dot starting the next line) rather than inside one:
-// the spaces of a part that fits on a line by itself are glued ("Focus density 129%" stays whole); a part longer than
-// the line keeps its spaces, so it wraps between its words and never inside one. Drawn only: what is read keeps the
-// line as it is.
+// A summary line drawn so it breaks between its parts, never inside one that fits a line, and with no "·" left at the
+// start of a line (part_lines, shell.cpp). Drawn only: what is read keeps the line as it is.
 std::wstring whole_parts(const std::wstring& line, const t::TypeStyle& style, float width) {
-    std::wstring s = line;
-    size_t start = 0;
-    while (start <= s.size()) {
-        size_t dot = s.find(L'·', start);
-        const size_t end = dot == std::wstring::npos ? s.size() : dot;
-        // the part between the dots, without the spaces round them
-        size_t a = start, b = end;
-        while (a < b && (s[a] == L' ' || s[a] == L' '))
-            ++a;
-        while (b > a && (s[b - 1] == L' ' || s[b - 1] == L' '))
-            --b;
-        if (b > a && app.canvas.measure(line.substr(a, b - a), style) <= width)
-            for (size_t i = a; i < b; ++i)
-                if (s[i] == L' ')
-                    s[i] = L' ';
-        if (dot == std::wstring::npos)
-            break;
-        // the dot stays with the part after it: the line breaks before " · ", never after it
-        for (size_t i = dot + 1; i < s.size() && s[i] == L' '; ++i)
-            s[i] = L' ';
-        start = dot + 1;
-    }
-    return s;
+    return part_lines(line, style, width);
 }
 
 std::wstring fixed(const wchar_t* format, double v) {
@@ -303,7 +279,8 @@ float game_panel(float x, float y, float w, bool draw) {
         profile_segments({x + kPad, by, inner, profileH});
     by += profileH + 4;
     // The presets' trade-off, in words (on two lines where a language needs them).
-    const std::wstring tradeOff = tr(L"Performance: more frames  ·  Quality: sharper");
+    // (Its parts whole and one separator spacing, " · ", as every summary line’s.)
+    const std::wstring tradeOff = part_lines(tr(L"Performance: more frames  ·  Quality: sharper"), t::kSubheadline, inner);
     const float th = std::max(16.0f, cv.measure_height(tradeOff, t::kSubheadline, inner));
     if (draw)
         cv.text(tradeOff, t::kSubheadline, {x + kPad, by, inner, th + 2}, col(app.c->label_muted), Align::Leading, false, true);

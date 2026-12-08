@@ -793,7 +793,13 @@ const wchar_t* help_for(const std::wstring& label);
 std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w);
 // `text` in lines of at most `w` in `style`: broken at spaces or after a hyphen, or inside a word longer than a line (and
 // in CJK, which has none). One line when it fits.
+// A line broken at a separator (" · ") doesn't show it: the next line never starts with a lone "·".
 std::vector<std::wstring> break_lines(const std::wstring& text, const t::TypeStyle& style, float w);
+// A summary of parts joined by " · " ("Eye tracked · Periphery 40% · Focus 129%") in lines of at most `w` (joined by
+// "\n"), broken between its parts rather than inside one: a part that fits on a line by itself stays whole, a longer one
+// breaks between its words; where a line breaks, its separator isn't drawn; the parts joined with one spacing (" · ").
+// Without a separator, `text` as it is. Drawn only: what is read keeps the line as it is.
+std::wstring part_lines(const std::wstring& text, const t::TypeStyle& style, float w);
 // `style`, or a size smaller when one of `text`'s words (a long German compound) is wider than `w` in it: a label shrinks
 // a step before a word of it is split.
 t::TypeStyle fit_words(const std::wstring& text, const t::TypeStyle& style, float w);

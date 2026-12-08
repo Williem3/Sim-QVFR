@@ -249,7 +249,7 @@ StatusNow status_now() {
     }
     const auto checks_text = [&](const Check& first) {
         return first.title +
-               (bad + warn > 1 ? L"  ·  " + trn(static_cast<long long>(bad + warn - 1), L"{count} more",
+               (bad + warn > 1 ? L" · " + trn(static_cast<long long>(bad + warn - 1), L"{count} more",
                                                   L"{count} more", {{L"count", std::to_wstring(bad + warn - 1)}})
                                : L"");
     };
@@ -357,10 +357,60 @@ std::vector<std::wstring> break_lines(const std::wstring& text, const t::TypeSty
         lines.push_back(rest.substr(0, cut));
         rest.erase(0, cut);
         rest.erase(0, std::min(rest.size(), rest.find_first_not_of(L' ')));
+        // broken at a separator: it isn't drawn at all, so the next line doesn't start with a lone "·"
+        if (rest.size() > 1 && rest[0] == L'·' && rest[1] == L' ')
+            rest.erase(0, std::min(rest.size(), rest.find_first_not_of(L' ', 1)));
     }
     if (lines.empty())
         lines.push_back(L"");
     return lines;
+}
+
+std::wstring part_lines(const std::wstring& text, const t::TypeStyle& style, float w) {
+    std::vector<std::wstring> parts;  // between the dots, without the spaces round them
+    for (size_t start = 0; start <= text.size();) {
+        const size_t dot = text.find(L'·', start);
+        const size_t end = dot == std::wstring::npos ? text.size() : dot;
+        size_t a = start, b = end;
+        while (a < b && (text[a] == L' ' || text[a] == L' '))
+            ++a;
+        while (b > a && (text[b - 1] == L' ' || text[b - 1] == L' '))
+            --b;
+        if (b > a)
+            parts.push_back(text.substr(a, b - a));
+        if (dot == std::wstring::npos)
+            break;
+        start = dot + 1;
+    }
+    if (parts.size() < 2)
+        return text;
+    std::vector<std::wstring> lines;
+    std::wstring line;
+    const auto place = [&](const std::wstring& part) {  // on a line of its own: whole where it fits, else between words
+        if (app.canvas.measure(part, style) <= w) {
+            line = part;
+            return;
+        }
+        std::vector<std::wstring> words = break_lines(part, style, w);
+        line = words.back();
+        words.pop_back();
+        lines.insert(lines.end(), words.begin(), words.end());
+    };
+    for (const std::wstring& part : parts) {
+        if (line.empty()) {
+            place(part);
+        } else if (const std::wstring joined = line + L" · " + part; app.canvas.measure(joined, style) <= w) {
+            line = joined;
+        } else {
+            lines.push_back(line);
+            place(part);
+        }
+    }
+    lines.push_back(line);
+    std::wstring out;
+    for (size_t i = 0; i < lines.size(); ++i)
+        out += (i ? L"\n" : L"") + lines[i];
+    return out;
 }
 
 t::TypeStyle fit_words(const std::wstring& text, const t::TypeStyle& style, float w) {

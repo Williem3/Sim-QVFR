@@ -597,6 +597,8 @@ Header card_header(const Card& card, float w) {
     if (h.lines.size() > 1) {  // the first line beside the tag and menu, the rest across the card
         std::wstring rest = card.title.substr(std::min(card.title.size(), h.lines.front().size()));
         rest.erase(0, std::min(rest.size(), rest.find_first_not_of(L' ')));
+        if (rest.size() > 1 && rest[0] == L'·' && rest[1] == L' ')  // broken at a separator: not drawn (break_lines)
+            rest.erase(0, std::min(rest.size(), rest.find_first_not_of(L' ', 1)));
         h.lines.resize(1);
         for (const std::wstring& line : break_lines(rest, t::kTitle2, fullRoom))
             h.lines.push_back(line);

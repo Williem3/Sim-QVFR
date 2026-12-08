@@ -366,7 +366,7 @@ float report_zip_section(float x, float y, float w, bool draw) {
         // Cut with an ellipsis in a narrow window (a long zip name).
         app.canvas.text(fit(tr(L"Drag this onto the GitHub issue"), t::kHeadline, tw), t::kHeadline,
                         {tx, tile.y + 9, tw, t::kHeadline.lineHeight}, col(app.c->label));
-        app.canvas.text(fit(name + L"  ·  " + tr(L"click to show it in Explorer"), t::kCallout, tw), t::kCallout,
+        app.canvas.text(fit(name + L" · " + tr(L"click to show it in Explorer"), t::kCallout, tw), t::kCallout,
                         {tx, tile.y + 9 + t::kHeadline.lineHeight + 2, tw, t::kCallout.lineHeight}, col(app.c->label_secondary));
         app.hits.push_back({kDiagZip, tile});
     };
