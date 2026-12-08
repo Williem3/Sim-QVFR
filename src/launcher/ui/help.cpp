@@ -231,6 +231,12 @@ constexpr Help kHelp[] = {
     {I18N(L"Limited by"),
      I18N(L"What held the frame back most of the time: the game’s render thread on the CPU, the GPU, or nothing (the headset’s "
      L"refresh). Lowering resolution helps only when the GPU limits it.")},
+    {I18N(L"VR settings file"),
+     I18N(L"Config_DX11_VR.ini, in LMU’s UserData folder: its VR settings. Before Sim-QVFR first changes it, a copy is kept "
+     L"beside it (Config_DX11_VR.ini.sim-qvfr-backup); Put back the originals… restores it.")},
+    {I18N(L"Graphics settings file"),
+     I18N(L"player\\Settings.JSON, in LMU’s UserData folder: its graphics settings. Before Sim-QVFR first changes it, a "
+     L"copy is kept beside it (Settings.JSON.sim-qvfr-backup); Put back the originals… restores it.")},
     {I18N(L"Previous session"),
      I18N(L"The session before the last one for this game, and the settings changed in between, so you can see what a change "
      L"did. A change while you drive (here or in the headset menu) starts a new stint, kept as its own entry; each covers "

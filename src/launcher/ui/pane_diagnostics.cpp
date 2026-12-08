@@ -34,6 +34,23 @@ std::wstring thread_note(const std::wstring& name) {
     return L"";
 }
 
+}  // namespace
+
+// What limited the frame, in plain words: the layer's reason (reports.cpp) as the launcher shows it; another as it is.
+std::wstring limited_text(const std::wstring& reason) {
+    if (reason == L"CPU (render thread)")
+        return tr(L"CPU (render thread)");
+    if (reason == L"Pacing (frames late, neither saturated)")
+        return tr(L"Frame pacing (frames late, neither the CPU nor the GPU full)");
+    if (reason == L"Pacing (the runtime ran the game at half rate)")
+        return tr(L"Frame pacing (the runtime ran the game at half rate)");
+    if (reason == L"Neither (headroom)")
+        return tr(L"Nothing (headroom left)");
+    return reason;
+}
+
+namespace {
+
 // The layers below Sim-QVFR as people know them: "XR_APILAYER_MBUCCHIA_toolkit, ..." -> "OpenXR Toolkit, ...".
 std::wstring friendly_layers(const std::wstring& names) {
     std::wstring out;
@@ -199,7 +216,7 @@ Card diagnostics_card() {
                       ? trf(L"90th percentile; the frame’s budget is {ms} ms.", {{L"ms", formatted(L"%.1f", budget)}})
                       : std::wstring(tr(L"90th percentile.")),
                   s.frameP90 > 0 ? formatted(L"%.2f ms", s.frameP90) : dash);
-            b.row(tr(L"Limited by"), L"", s.limited.empty() ? dash : s.limited);
+            b.row(tr(L"Limited by"), L"", s.limited.empty() ? dash : limited_text(s.limited));
             // Against the session before it (what changed in between) and a run of the other kind (with or without QVFR).
             const int now = last_session_index();
             if (now >= 0) {

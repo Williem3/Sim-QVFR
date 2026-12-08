@@ -793,6 +793,8 @@ void create_sheet_edit();
 void refresh_layers(bool keepDraft = true);
 int layer_rows();
 std::wstring friendly_layer(const std::string& name, const std::wstring& manifest = {});
+// pane_diagnostics.cpp: what limited a session's frame (SessionInfo::limited, the layer's words) in plain words.
+std::wstring limited_text(const std::wstring& reason);
 void edit_launcher_layers(const std::function<void(LauncherLayers&)>& change);
 void toggle_layer(int i);
 void move_layer(int i, int step);

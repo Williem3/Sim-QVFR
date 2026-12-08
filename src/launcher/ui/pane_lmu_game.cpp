@@ -157,12 +157,13 @@ Card files_card() {
             b.chip(1, tr(L"A file is missing: start LMU once to make it"));
         else
             b.chip(0, tr(L"Changes save at once, for LMU’s next start"));
-        b.row(L"Config_DX11_VR.ini", app.lmuGame.configOk ? (app.lmuGame.configReadOnly ? tr(L"Read-only") : tr(L"Found")) : tr(L"Not found"), L"");
-        b.row(L"player\\Settings.JSON", app.lmuGame.playerOk ? (app.lmuGame.playerReadOnly ? tr(L"Read-only") : tr(L"Found")) : tr(L"Not found"), L"");
+        // Each file by what it holds; its name and place behind the row's ⓘ (help.cpp).
+        b.row(tr(L"VR settings file"), app.lmuGame.configOk ? (app.lmuGame.configReadOnly ? tr(L"Read-only") : tr(L"Found")) : tr(L"Not found"), L"");
+        b.row(tr(L"Graphics settings file"), app.lmuGame.playerOk ? (app.lmuGame.playerReadOnly ? tr(L"Read-only") : tr(L"Found")) : tr(L"Not found"), L"");
         b.note(locked() ? tr(L"LMU keeps its settings while it runs and writes them back when it closes, so they can’t be "
                              L"changed here now. Change them in LMU’s menus, or here once LMU is closed.")
                         : tr(L"Only the settings you change are rewritten; the rest of each file stays as it is. Before "
-                             L"the first change, a copy of each file is kept next to it (.sim-qvfr-backup)."));
+                             L"the first change, a copy of each file is kept next to it."));
         if (!app.lmuGameMessage.empty())
             b.chip(app.lmuGameTone, app.lmuGameMessage);
         std::vector<Body::ButtonSpec> buttons = {{kLmuReload, tr(L"Read again")}, {kLmuOpenFolder, tr(L"Open the folder")}};
@@ -208,8 +209,8 @@ Card group_card(int group) {
 void restore_originals() {
     Sheet s;
     s.title = tr(L"Put LMU’s files back?");
-    s.text = tr(L"Config_DX11_VR.ini and Settings.JSON go back to the copies kept before Sim-QVFR first changed them. "
-                L"Anything changed since, here or in LMU’s own menus, is lost.");
+    s.text = tr(L"LMU’s two settings files go back to the copies kept before Sim-QVFR first changed them. Anything changed "
+                L"since, here or in LMU’s own menus, is lost.");
     s.buttons = {tr(L"Cancel"), tr(L"Put back")};
     s.focus = 0;
     s.danger = true;

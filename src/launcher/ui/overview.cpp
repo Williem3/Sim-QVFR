@@ -576,7 +576,7 @@ std::vector<Tile> game_tiles() {
                                             L"{count} sessions recorded",
                                             {{L"count", std::to_wstring(sessions.size())}}),
               !sessions.empty() && !sessions.front()->limited.empty()
-                  ? trf(L"Limited by {what}", {{L"what", sessions.front()->limited}})
+                  ? trf(L"Limited by: {what}", {{L"what", limited_text(sessions.front()->limited)}})
                   : L"",
               L"", 1, I18N(L"Diagnostics"), Pane::Game};
     if (const double target = target_hz(); !sessions.empty() && target > 0 && sessions.front()->fps < target * 0.97)
