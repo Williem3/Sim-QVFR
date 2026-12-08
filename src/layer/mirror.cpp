@@ -1038,8 +1038,10 @@ bool mirror_make_window(Mirror& m) {
     d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     d.SampleDesc.Count = 1;
     d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    d.BufferCount = 2;
-    d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    // The blt model, not flip: OBS's Window Capture on "Automatic" uses BitBlt, which sees only a window's
+    // redirection surface; a flip-model window gave it one stale frame (2026-12-08). The cost is one desktop copy.
+    d.BufferCount = 1;
+    d.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
     HRESULT hr = m.factory->CreateSwapChainForHwnd(m.device.Get(), m.window, &d, nullptr, nullptr, &m.swapchain);
     if (SUCCEEDED(hr))
         m.factory->MakeWindowAssociation(m.window, DXGI_MWA_NO_ALT_ENTER);
