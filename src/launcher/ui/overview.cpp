@@ -40,20 +40,32 @@ constexpr float kChevronW = 14;  // a chevron and its gap
 
 std::wstring percent_of(int v) { return std::to_wstring(v) + L"%"; }
 
-// A summary line drawn so it breaks only between its parts (at " · "): the spaces inside a part don't break
-// ("Focus density 129%" stays whole). Drawn only: what is read keeps the line as it is.
-std::wstring whole_parts(std::wstring s) {
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] != L' ')
-            continue;
-        size_t a = i, b = i;
-        while (a > 0 && s[a - 1] == L' ')
-            --a;
-        while (b + 1 < s.size() && (s[b + 1] == L' ' || s[b + 1] == L'\u00A0'))
-            ++b;
-        const bool beside_dot = (a > 0 && s[a - 1] == L'\u00B7') || (b + 1 < s.size() && s[b + 1] == L'\u00B7');
-        if (!beside_dot)
-            s[i] = L'\u00A0';
+// A summary line drawn so it breaks between its parts (at " · ", the dot starting the next line) rather than inside one:
+// the spaces of a part that fits on a line by itself are glued ("Focus density 129%" stays whole); a part longer than
+// the line keeps its spaces, so it wraps between its words and never inside one. Drawn only: what is read keeps the
+// line as it is.
+std::wstring whole_parts(const std::wstring& line, const t::TypeStyle& style, float width) {
+    std::wstring s = line;
+    size_t start = 0;
+    while (start <= s.size()) {
+        size_t dot = s.find(L'·', start);
+        const size_t end = dot == std::wstring::npos ? s.size() : dot;
+        // the part between the dots, without the spaces round them
+        size_t a = start, b = end;
+        while (a < b && (s[a] == L' ' || s[a] == L' '))
+            ++a;
+        while (b > a && (s[b - 1] == L' ' || s[b - 1] == L' '))
+            --b;
+        if (b > a && app.canvas.measure(line.substr(a, b - a), style) <= width)
+            for (size_t i = a; i < b; ++i)
+                if (s[i] == L' ')
+                    s[i] = L' ';
+        if (dot == std::wstring::npos)
+            break;
+        // the dot stays with the part after it: the line breaks before " · ", never after it
+        for (size_t i = dot + 1; i < s.size() && s[i] == L' '; ++i)
+            s[i] = L' ';
+        start = dot + 1;
     }
     return s;
 }
@@ -270,10 +282,11 @@ float game_panel(float x, float y, float w, bool draw) {
         cv.text(tradeOff, t::kSubheadline, {x + kPad, by, inner, th + 2}, col(app.c->label_muted), Align::Leading, false, true);
     by += th + 10;
     const std::wstring summary = picture_summary(), saved = saved_profile_line();
-    const float sh = cv.measure_height(whole_parts(summary), t::kCallout, inner);
+    const std::wstring summaryShown = whole_parts(summary, t::kCallout, inner);
+    const float sh = cv.measure_height(summaryShown, t::kCallout, inner);
     if (draw) {
         reader_text({x + kPad, by, inner, sh}, summary);
-        cv.text(whole_parts(summary), t::kCallout, {x + kPad, by, inner, sh + 2}, col(app.c->label_secondary), Align::Leading,
+        cv.text(summaryShown, t::kCallout, {x + kPad, by, inner, sh + 2}, col(app.c->label_secondary), Align::Leading,
                 false, true);
     }
     by += sh;
@@ -598,9 +611,9 @@ float tile_height(const Tile& tile, float w) {
     const float inner = w - 2 * kTilePad;
     float h = kTilePad + t::kTitle2.lineHeight + 4;
     if (!tile.line1.empty())
-        h += cv.measure_height(whole_parts(tile.line1), t::kCallout, inner);
+        h += cv.measure_height(whole_parts(tile.line1, t::kCallout, inner), t::kCallout, inner);
     if (!tile.line2.empty())
-        h += 2 + cv.measure_height(whole_parts(tile.line2), t::kSubheadline, inner);
+        h += 2 + cv.measure_height(whole_parts(tile.line2, t::kSubheadline, inner), t::kSubheadline, inner);
     if (!tile.chip.empty())
         h += 8 + 22;
     return std::max(96.0f, h + kTilePad);
@@ -625,13 +638,13 @@ void draw_tile(const Tile& tile, const Rect& r) {
             col(over ? app.c->label : app.c->label_secondary), 1.5f);
     y += t::kTitle2.lineHeight + 4;
     if (!tile.line1.empty()) {
-        const std::wstring line = whole_parts(tile.line1);
+        const std::wstring line = whole_parts(tile.line1, t::kCallout, inner);
         const float lh = cv.measure_height(line, t::kCallout, inner);
         cv.text(line, t::kCallout, {r.x + kTilePad, y, inner, lh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
         y += lh;
     }
     if (!tile.line2.empty()) {
-        const std::wstring line = whole_parts(tile.line2);
+        const std::wstring line = whole_parts(tile.line2, t::kSubheadline, inner);
         const float lh = cv.measure_height(line, t::kSubheadline, inner);
         cv.text(line, t::kSubheadline, {r.x + kTilePad, y + 2, inner, lh + 2}, col(app.c->label_secondary), Align::Leading,
                 false, true);
