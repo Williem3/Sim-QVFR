@@ -115,7 +115,7 @@ void panel_overlay() {
     if (pointer_in(close))
         cv.fill(close, col(app.c->control_hover), t::kRadiusControl);
     cv.path("M4 4L12 12M12 4L4 12", {close.x + 6, close.y + 6, 16, 16}, 16, col(app.c->label), 1.6f);
-    if (focused(kPanelClose))
+    if (focused(kPanelClose) && app.focusOption != 1)  // option 1: the panel's Done (the colour panel), a stop of its own
         focus_ring(close, t::kRadiusControl);
     app.hits.push_back({kPanelClose, close, -1, tr(L"Close (Esc)")});
     // The content, scrolled.

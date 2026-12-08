@@ -506,7 +506,9 @@ std::vector<FocusStop> drawn_order(bool panel = false, const std::vector<Hit>& h
             continue;
         if (!panel && (h.r.bottom() < app.scrollArea.y - 2000 || h.r.y > app.scrollArea.bottom() + 2000))
             continue;  // not this page's (an index pass draws far away)
+        // (a panel's ✕ and its Done: one control, two stops, Done its option 1)
         const bool several = h.id == kCardMenu || h.id == kMore || h.id == kHotkeyKey || h.id == kHotkeyPad ||
+                             h.id == kPanelClose || h.id == kModDetailClose ||
                              h.id == kCheckFix || h.id == kCheckOff || h.id == kGameShown ||
                              h.id == kColorGame || h.id == kColorPreset ||
                              h.id == kOverviewCard || (h.id >= kProfileUse && h.id <= kProfileRevert);

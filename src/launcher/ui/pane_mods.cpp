@@ -1005,7 +1005,7 @@ void mod_details_overlay() {
         cv.fill(close, col(app.c->control_hover), t::kRadiusControl);
     cv.path(kIconClose, {close.x + 5, close.y + 5, 14, 14}, 16, col(app.c->label_secondary), 1.6f);
     app.hits.push_back({kModDetailClose, close, -1, tr(L"Close (Esc)"), tr(L"Close")});
-    if (focused(kModDetailClose))
+    if (focused(kModDetailClose) && app.focusOption != 1)  // option 1: its Done, a stop of its own
         focus_ring(close, t::kRadiusControl);
     // The content, scrolled.
     const Rect body{card.x + pad, card.y + headerH, inner, h - headerH - footerH - 8};
@@ -1032,7 +1032,8 @@ void mod_details_overlay() {
     const bool approveFirst = m.error.empty() && st.approvable && st.offline.trust != ModTrust::Community;
     const std::wstring main = approveFirst ? (st.approval.sha256.empty() ? tr(L"Approve…") : tr(L"Approve again…")) : tr(L"Done");
     float bx = card.right() - pad - button_width(main);
-    button(approveFirst ? kModDetailApprove : kModDetailClose, {bx, by, button_width(main), t::kControlHeight}, main, Btn::Primary);
+    button(approveFirst ? kModDetailApprove : kModDetailClose, {bx, by, button_width(main), t::kControlHeight}, main, Btn::Primary,
+           nullptr, approveFirst ? -1 : 1);  // Done: the close's option 1, a Tab stop of its own after the ✕
     if (!m.source.empty()) {
         const std::wstring label = tr(L"View source");
         const float bw = button_width(label);

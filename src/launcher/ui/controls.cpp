@@ -21,8 +21,8 @@ void focus_ring(const Rect& r, float radius) {
 
 namespace {
 
-// Whether a control with this id and option was drawn already this frame (a panel's ✕ and its Done share one id): the
-// focus ring goes on the first only, so one control at a time shows the keyboard's place.
+// Whether a control with this id and option was drawn already this frame: the focus ring goes on the first only, so one
+// control at a time shows the keyboard's place. (A panel's ✕ and its Done share one id, Done as its option 1.)
 bool drawn_before(Ctl id, int option) {
     return std::any_of(app.hits.begin(), app.hits.end(), [&](const Hit& h) { return h.id == id && h.option == option; });
 }

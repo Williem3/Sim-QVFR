@@ -394,7 +394,8 @@ float color_panel(float x, float y, float w, bool draw) {
                         col(app.c->rail_text_muted));
     });
     b.slider({kColorValue, tr(L"Accent brightness"), app.colorValue});
-    b.actions({{kColorReset, tr(L"Use its own colour")}, {kPanelClose, tr(L"Done"), Btn::Primary}});
+    // Done: the panel's close (kPanelClose) as a stop of its own (option 1), after the ✕'s (option -1).
+    b.actions({{kColorReset, tr(L"Use its own colour")}, {kPanelClose, tr(L"Done"), Btn::Primary, nullptr, 1}});
     return b.height();
 }
 

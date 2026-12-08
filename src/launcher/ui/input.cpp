@@ -710,9 +710,13 @@ void on_key(WPARAM key) {
     }
     if (key == VK_TAB) {
         const auto order = focus_order();
-        const auto it = std::find_if(order.begin(), order.end(), [](const FocusStop& s) {
-            return s.id == app.focus && (s.option < 0 || s.option == app.focusOption);
-        });
+        // The stop the focus is on: its own (a panel's Done, option 1, beside its ✕), else its control's.
+        auto it = std::find_if(order.begin(), order.end(),
+                               [](const FocusStop& s) { return s.id == app.focus && s.option == app.focusOption; });
+        if (it == order.end())
+            it = std::find_if(order.begin(), order.end(), [](const FocusStop& s) {
+                return s.id == app.focus && (s.option < 0 || s.option == app.focusOption);
+            });
         int i = it == order.end() ? (shift ? 0 : -1) : static_cast<int>(it - order.begin());
         i = (i + (shift ? static_cast<int>(order.size()) - 1 : 1)) % static_cast<int>(order.size());
         app.focus = order[static_cast<size_t>(i)].id;
