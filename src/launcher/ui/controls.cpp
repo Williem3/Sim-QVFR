@@ -144,10 +144,25 @@ void button(Ctl id, const Rect& r, const std::wstring& label, Btn style, const c
     // panel's background (a clear hover draws its own).
     if ((style == Btn::Secondary || style == Btn::Support) && !drawn)
         app.canvas.stroke(r, col(app.c->control_border), 1, radius);
-    const t::TypeStyle textStyle = style == Btn::Launch ? kPrimaryLabel : kButtonLabel;
-    // A label wider than the button (a longer language in a fixed-width button) is cut; the hit keeps it whole.
-    const std::wstring shown = fit(label, textStyle, r.w - (icon ? 16 + 8 : 0) - 16);
-    if (icon) {
+    t::TypeStyle textStyle = style == Btn::Launch ? kPrimaryLabel : kButtonLabel;
+    // A label wider than the button (a longer language in a fixed-width button) is a size smaller, then a half more;
+    // still too wide, on two lines where the button is tall enough for them; only then cut. The hit keeps it whole.
+    const float room = r.w - (icon ? 16 + 8 : 0) - 16;
+    for (int step = 0; step < 2 && style != Btn::Launch && app.canvas.measure(label, textStyle) > room; ++step)
+        textStyle.size -= step == 0 ? 1.0f : 0.5f;
+    std::vector<std::wstring> lines;
+    if (!icon && style != Btn::Launch && app.canvas.measure(label, textStyle) > room && label.find(L' ') != std::wstring::npos &&
+        r.h >= 34) {
+        textStyle.lineHeight = 15;
+        lines = break_lines(label, textStyle, room);
+        if (lines.size() != 2)
+            lines.clear();
+    }
+    const std::wstring shown = lines.empty() ? fit(label, textStyle, room) : label;
+    if (!lines.empty()) {
+        for (size_t i = 0; i < 2; ++i)
+            app.canvas.text(lines[i], textStyle, {r.x + 8, r.y + (r.h - 30) / 2 + 15 * i, r.w - 16, 15}, fg, Align::Center);
+    } else if (icon) {
         const float tw = std::ceil(app.canvas.measure(shown, textStyle)), iw = 16, gap = 8;
         const float x0 = r.x + (r.w - tw - iw - gap) / 2;
         app.canvas.path(icon, {x0, r.y + (r.h - iw) / 2, iw, iw}, 16, style == Btn::Support ? col(app.c->red) : fg, 1.6f,

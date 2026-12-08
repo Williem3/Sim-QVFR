@@ -269,6 +269,12 @@ std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w) {
     return s.empty() ? std::wstring() : s + L"…";
 }
 
+namespace {
+
+bool hyphen(wchar_t c) { return c == L'-' || c == L'‐'; }
+
+}  // namespace
+
 std::vector<std::wstring> break_lines(const std::wstring& text, const t::TypeStyle& style, float w) {
     std::vector<std::wstring> lines;
     std::wstring rest = text;
@@ -280,8 +286,18 @@ std::vector<std::wstring> break_lines(const std::wstring& text, const t::TypeSty
         size_t n = 1;  // the longest start that fits (at least one character)
         while (n < rest.size() && app.canvas.measure(rest.substr(0, n + 1), style) <= w)
             ++n;
-        const size_t space = rest.rfind(L' ', n);
-        const size_t cut = space != std::wstring::npos && space > 0 ? space : n;
+        // The last break that fits: at a space (dropped), or after a hyphen ("CPU-" / "Aufzeichnung"); else inside the word.
+        size_t cut = n;
+        for (size_t i = std::min(n, rest.size() - 1); i > 0; --i) {
+            if (rest[i] == L' ') {
+                cut = i;
+                break;
+            }
+            if (i > 1 && hyphen(rest[i - 1]) && rest[i - 2] != L' ') {  // a hyphen inside a word, kept on this line
+                cut = i;
+                break;
+            }
+        }
         lines.push_back(rest.substr(0, cut));
         rest.erase(0, cut);
         rest.erase(0, std::min(rest.size(), rest.find_first_not_of(L' ')));
@@ -289,6 +305,22 @@ std::vector<std::wstring> break_lines(const std::wstring& text, const t::TypeSty
     if (lines.empty())
         lines.push_back(L"");
     return lines;
+}
+
+t::TypeStyle fit_words(const std::wstring& text, const t::TypeStyle& style, float w) {
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = start;
+        while (end < text.size() && text[end] != L' ' && !(end > start && hyphen(text[end - 1])))
+            ++end;
+        if (end > start && app.canvas.measure(text.substr(start, end - start), style) > w) {
+            t::TypeStyle smaller = style;
+            smaller.size -= 1;
+            return smaller;
+        }
+        start = end < text.size() && text[end] == L' ' ? end + 1 : end;
+    }
+    return style;
 }
 
 uint32_t section_color(Tab tab) { return tab_color(tab); }

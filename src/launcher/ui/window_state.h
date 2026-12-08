@@ -773,9 +773,12 @@ struct OwnHelpOnly {
 const wchar_t* help_for(const std::wstring& label);
 // shell.cpp: `text` cut to `w` in `style` with an ellipsis when it doesn't fit.
 std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w);
-// `text` in lines of at most `w` in `style`: broken at spaces, or inside a word longer than a line (and in CJK, which has
-// none). One line when it fits.
+// `text` in lines of at most `w` in `style`: broken at spaces or after a hyphen, or inside a word longer than a line (and
+// in CJK, which has none). One line when it fits.
 std::vector<std::wstring> break_lines(const std::wstring& text, const t::TypeStyle& style, float w);
+// `style`, or a size smaller when one of `text`'s words (a long German compound) is wider than `w` in it: a label shrinks
+// a step before a word of it is split.
+t::TypeStyle fit_words(const std::wstring& text, const t::TypeStyle& style, float w);
 void help_icon(const std::wstring& label, float x, float y);
 void help_tip();
 

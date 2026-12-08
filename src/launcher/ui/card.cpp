@@ -35,10 +35,18 @@ float desc_height(const SliderSpec& s, float w) {
     return s.desc.empty() ? 0 : 2 + app.canvas.measure_height(s.desc, t::kCallout, w);
 }
 
-// A label's lines in `w` (its ⓘ's room kept on the last), never cut: a longer label wraps.
-std::vector<std::wstring> label_lines(const std::wstring& label, float w) {
-    return break_lines(label, t::kBody, help_for(label) ? std::max(20.0f, w - 20) : w);
+// A label's lines in `w` (its ⓘ's room kept on the last), never cut: a longer label wraps, and one with a word wider than
+// `w` (a German compound) is a size smaller first, so the word stays whole where it can.
+struct LabelBlock {
+    std::vector<std::wstring> lines;
+    t::TypeStyle style;
+};
+LabelBlock label_block(const std::wstring& label, float w) {
+    const float room = help_for(label) ? std::max(20.0f, w - 20) : w;
+    const t::TypeStyle style = fit_words(label, t::kBody, room);
+    return {break_lines(label, style, room), style};
 }
+std::vector<std::wstring> label_lines(const std::wstring& label, float w) { return label_block(label, w).lines; }
 
 // Where a slider's label may go: the line's width less its value and detail.
 float slider_label_room(const SliderSpec& s, float w) {
@@ -67,12 +75,13 @@ void draw_slider(const SliderSpec& s, float x, float y, float w, float labelH = 
     const float vw = std::ceil(cv.measure(value, t::kValue)) + 2;
     const float dw = s.detail.empty() ? 0 : std::ceil(cv.measure(s.detail, t::kCallout)) + 8;
     const float lw = slider_label_room(s, w);
-    const std::vector<std::wstring> lines = label_lines(s.label, lw);
+    const LabelBlock block = label_block(s.label, lw);
+    const std::vector<std::wstring>& lines = block.lines;
     if (labelH < 0)
         labelH = kLineH * static_cast<float>(lines.size());
     for (size_t i = 0; i < lines.size(); ++i)
-        cv.text(lines[i], t::kBody, {x, y + kLineH * i, lw, kLineH}, col(app.c->label));
-    help_icon(s.label, x + std::min(lw - 14, std::ceil(cv.measure(lines.back(), t::kBody)) + 6),
+        cv.text(lines[i], block.style, {x, y + kLineH * i, lw, kLineH}, col(app.c->label));
+    help_icon(s.label, x + std::min(lw - 14, std::ceil(cv.measure(lines.back(), block.style)) + 6),
               y + kLineH * (lines.size() - 1));
     if (dw > 0)
         cv.text(s.detail, t::kCallout, {x + w - vw - dw, y, dw - 6, kLineH}, col(app.c->label_muted), Align::Trailing);
@@ -224,7 +233,8 @@ void Body::popup_help(Ctl id, const std::wstring& label, const std::wstring& val
     gap();
     const float cw = controlW > 0 ? controlW : popup_width(items.data(), static_cast<int>(items.size()), 120);
     const float textW = std::max(80.0f, w_ - cw - 12);
-    const std::vector<std::wstring> lines = label_lines(label, textW);
+    const LabelBlock block = label_block(label, textW);
+    const std::vector<std::wstring>& lines = block.lines;
     const float lh = kLineH * static_cast<float>(lines.size());
     const float ly = (kChoiceH - kLineH) / 2;  // the label's first line level with the pop-up's text
     // The help under the label, in its column; where that column would make it a strip of more than three lines (a
@@ -237,8 +247,9 @@ void Body::popup_help(Ctl id, const std::wstring& label, const std::wstring& val
     const float y = y_ + h_, h = std::max(kChoiceH, dh > 0 ? hy + dh : ly + lh);
     if (draw_) {
         for (size_t i = 0; i < lines.size(); ++i)
-            app.canvas.text(lines[i], t::kBody, {x_, y + ly + kLineH * i, textW, kLineH}, col(app.c->label));
-        help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(lines.back(), t::kBody)) + 6), y + ly + lh - kLineH);
+            app.canvas.text(lines[i], block.style, {x_, y + ly + kLineH * i, textW, kLineH}, col(app.c->label));
+        help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(lines.back(), block.style)) + 6),
+                  y + ly + lh - kLineH);
         popup_button(id, {x_ + w_ - cw, y, cw, kChoiceH}, value, false);
         if (dh > 0) {  // read after the pop-up, as a note under it was
             reader_text({x_, y + hy, hw, dh}, help);
@@ -299,7 +310,8 @@ void Body::trailing(const std::wstring& label, const std::wstring& desc, float t
     const float textW = std::max(60.0f, w_ - tw - 12);
     const float dh = desc.empty() ? 0 : app.canvas.measure_height(desc, t::kCallout, textW);
     // The label on as many lines as it needs (a long cause's headline wraps rather than being cut).
-    const std::vector<std::wstring> lines = label_lines(label, textW);
+    const LabelBlock block = label_block(label, textW);
+    const std::vector<std::wstring>& lines = block.lines;
     const float lh = kLineH * static_cast<float>(lines.size());
     // Beside a control taller than a line (a button, a stepper: top-aligned), the label's first line level with its text.
     const float ly = th > kLineH ? (std::min(th, t::kControlHeight) - kLineH) / 2 : 0;
@@ -308,8 +320,8 @@ void Body::trailing(const std::wstring& label, const std::wstring& desc, float t
         // Read before its control: what the row says (its value), or its line under the label.
         reader_text({x_, y, w_, h}, !spoken.empty() ? spoken : desc.empty() ? L"" : label + L". " + desc);
         for (size_t i = 0; i < lines.size(); ++i)
-            app.canvas.text(lines[i], t::kBody, {x_, y + ly + kLineH * i, textW, kLineH}, col(app.c->label));
-        help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(lines.back(), t::kBody)) + 6),
+            app.canvas.text(lines[i], block.style, {x_, y + ly + kLineH * i, textW, kLineH}, col(app.c->label));
+        help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(lines.back(), block.style)) + 6),
                   y + ly + lh - kLineH);
         if (dh > 0)
             app.canvas.text(desc, t::kCallout, {x_, y + ly + lh + 2, textW, dh + 2}, col(app.c->label_secondary), Align::Leading,

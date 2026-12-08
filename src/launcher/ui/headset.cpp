@@ -137,23 +137,51 @@ struct Columns {
     float labelW, buttonW;
 };
 
-// The binding columns keep at least kKeyMinW (a binding is what the table is for: "Ctrl+Alt+Right" whole); the action's
-// column takes what is left, its label wrapping there when a language's is longer.
-constexpr float kKeyMinW = 122;
+// What an action's two buttons say: its key (or "Press keys…" while one is caught), its wheel button.
+std::wstring key_label(int a) {
+    const Hotkey& k = app.s.hotkeys[a];
+    // Open or close without a key of its own: any of the menu's arrow keys opens it.
+    return app.captureAction == a && !app.capturePad      ? std::wstring(tr(L"Press keys…"))
+           : k.key.set()                                  ? key_text(k.key)
+           : a == static_cast<int>(HotkeyAction::MenuToggle) ? std::wstring(tr(L"Any arrow key"))
+                                                          : std::wstring(tr(L"No key"));
+}
+std::wstring pad_label(int a) {
+    const Hotkey& k = app.s.hotkeys[a];
+    return app.captureAction == a && app.capturePad ? std::wstring(tr(L"Press a button…"))
+           : k.pad.set()                           ? control_text(k.pad.control)
+                                                   : std::wstring(tr(L"No button"));
+}
+
+// The binding columns are as wide as the widest binding shown, and at least kKeyMinW (a binding is what the table is
+// for: "Ctrl+Alt+Right" or "Любая стрелка" whole); the action's column takes what is left, its label wrapping there
+// (a size smaller first when one word of it is wider than the column) when a language's is longer, but keeps
+// kActionMinW: below that the bindings give way, their text a size smaller or on two lines (controls.cpp button).
+constexpr float kKeyMinW = 122, kActionMinW = 128;
 
 Columns columns(float w) {
-    float labelW = 0;
-    for (const wchar_t* label : kHotkeyLabels)
-        labelW = std::max(labelW, std::ceil(app.canvas.measure(tr(label), t::kBody)));
+    float labelW = 0, keyW = kKeyMinW;
+    for (int a = 0; a < kHotkeyActions; ++a) {
+        labelW = std::max(labelW, std::ceil(app.canvas.measure(tr(kHotkeyLabels[a]), t::kBody)));
+        keyW = std::max({keyW, button_width(key_label(a)), button_width(pad_label(a))});
+    }
     labelW += 30;  // its ⓘ, or the clash mark
-    labelW = std::min(labelW, std::max(60.0f, w - 2 * kKeyMinW - kHotkeyGap));
+    labelW = std::max(std::min(labelW, kActionMinW), std::min(labelW, w - 2 * keyW - kHotkeyGap));
     return {labelW, std::max(80.0f, (w - labelW - kHotkeyGap) / 2)};
 }
 
 // An action's label in its column: on two lines (or more) where it is longer, its ⓘ or clash mark after the last.
-std::vector<std::wstring> hotkey_label_lines(HotkeyAction action, float w) {
-    return break_lines(tr(kHotkeyLabels[static_cast<int>(action)]), t::kBody, columns(w).labelW - 30);
+struct HotkeyLabel {
+    std::vector<std::wstring> lines;
+    t::TypeStyle style;
+};
+HotkeyLabel hotkey_label(HotkeyAction action, float w) {
+    const std::wstring label = tr(kHotkeyLabels[static_cast<int>(action)]);
+    const float room = columns(w).labelW - 30;
+    const t::TypeStyle style = fit_words(label, t::kBody, room);
+    return {break_lines(label, style, room), style};
 }
+std::vector<std::wstring> hotkey_label_lines(HotkeyAction action, float w) { return hotkey_label(action, w).lines; }
 
 float hotkey_row_height(HotkeyAction action, float w) {
     return std::max(kHotkeyRowH, t::kBody.lineHeight * hotkey_label_lines(action, w).size() + 8);
@@ -178,11 +206,12 @@ void hotkey_row(const Rect& r, HotkeyAction action) {
     const Columns c = columns(r.w);
     Canvas& cv = app.canvas;
     const std::wstring label = tr(kHotkeyLabels[a]);
-    const std::vector<std::wstring> lines = hotkey_label_lines(action, r.w);
+    const HotkeyLabel block = hotkey_label(action, r.w);
+    const std::vector<std::wstring>& lines = block.lines;
     const float lh = t::kBody.lineHeight, ly = r.y + (r.h - lh * lines.size()) / 2;
     for (size_t i = 0; i < lines.size(); ++i)
-        cv.text(lines[i], t::kBody, {r.x, ly + lh * i, c.labelW, lh}, col(app.c->label));
-    const float lw = std::ceil(cv.measure(lines.back(), t::kBody)), lastY = ly + lh * (lines.size() - 1);
+        cv.text(lines[i], block.style, {r.x, ly + lh * i, c.labelW, lh}, col(app.c->label));
+    const float lw = std::ceil(cv.measure(lines.back(), block.style)), lastY = ly + lh * (lines.size() - 1);
     const std::wstring clash = clash_text(action);
     if (!clash.empty()) {  // a warning triangle with a word for it in the tip
         const Rect m{r.x + lw + 6, lastY + (lh - 14) / 2, 14, 14};
@@ -193,14 +222,7 @@ void hotkey_row(const Rect& r, HotkeyAction action) {
         help_icon(label, r.x + lw + 6, lastY);
     }
     const bool keyCapture = app.captureAction == a && !app.capturePad, padCapture = app.captureAction == a && app.capturePad;
-    // Open or close without a key of its own: any of the menu's arrow keys opens it.
-    const std::wstring keyLabel = keyCapture   ? std::wstring(tr(L"Press keys…"))
-                                  : k.key.set() ? key_text(k.key)
-                                  : a == static_cast<int>(HotkeyAction::MenuToggle) ? std::wstring(tr(L"Any arrow key"))
-                                                                                     : std::wstring(tr(L"No key"));
-    const std::wstring padLabel = padCapture    ? std::wstring(tr(L"Press a button…"))
-                                  : k.pad.set() ? control_text(k.pad.control)
-                                                : std::wstring(tr(L"No button"));
+    const std::wstring keyLabel = key_label(a), padLabel = pad_label(a);
     const float x = r.x + c.labelW;
     // Waiting for a press: the primary's fill; else a secondary button (edged, controls.cpp). Each the control's
     // height, centred on a row that grows for a wrapped label.
