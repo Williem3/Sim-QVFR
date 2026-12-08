@@ -328,7 +328,8 @@ void Body::trailing(const std::wstring& label, const std::wstring& desc, float t
         // Read before its control: what the row says (its value), or its line under the label.
         reader_text({x_, y, w_, h}, !spoken.empty() ? spoken : desc.empty() ? L"" : label + L". " + desc);
         for (size_t i = 0; i < lines.size(); ++i)
-            app.canvas.text(lines[i], block.style, {x_, y + ly + kLineH * i, textW, kLineH}, col(app.c->label));
+            app.canvas.text(lines[i], block.style, {x_, y + ly + kLineH * i, textW, kLineH},
+                            col(mutedLabel_ ? app.c->label_secondary : app.c->label));
         help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(lines.back(), block.style)) + 6),
                   y + ly + lh - kLineH);
         if (dh > 0)
@@ -368,6 +369,16 @@ void Body::row(const std::wstring& label, const std::wstring& desc, const std::w
                 app.canvas.text(value, t::kValue, r, col(app.c->label), Align::Trailing);
         },
         label + (value.empty() ? L"" : L": " + value) + (desc.empty() ? L"" : L". " + desc));
+}
+
+void Body::readout(const std::wstring& label, const std::wstring& desc, const std::wstring& value) {
+    const float vw = std::ceil(app.canvas.measure(value, t::kBody)) + 2;
+    mutedLabel_ = true;
+    trailing(
+        label, desc, vw, kLineH,
+        [value](const Rect& r) { app.canvas.text(value, t::kBody, r, col(app.c->label), Align::Trailing); },
+        label + L": " + value + (desc.empty() ? L"" : L". " + desc));
+    mutedLabel_ = false;
 }
 
 void Body::status(const std::wstring& label, const std::wstring& desc, int tone, const std::wstring& text) {

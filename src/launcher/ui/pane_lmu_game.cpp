@@ -132,7 +132,8 @@ void fov_rows(Body& b) {
     wchar_t text[64];
     std::swprintf(text, 64, L"%.0f%% × %.0f%%", x * 100, y * 100);
     if (std::fabs(x - 1) < 0.005 && std::fabs(y - 1) < 0.005) {
-        b.row(tr(L"VR FOV scale"), tr(L"LMU’s own field of view scale: keep it at 100% with Sim-QVFR."), text);
+        // Read-only here (only a value off 100% gets a button): a readout, not a slider's header without its track.
+        b.readout(tr(L"VR FOV scale"), tr(L"LMU’s own field of view scale: keep it at 100% with Sim-QVFR."), text);
         return;
     }
     b.status(tr(L"VR FOV scale"),

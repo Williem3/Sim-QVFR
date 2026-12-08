@@ -59,6 +59,8 @@ public:
     void info(const std::wstring& label, const std::wstring& value);
     // A label, a line under it (wrapped) and, trailing, a value (tabular), a status badge or a button.
     void row(const std::wstring& label, const std::wstring& desc, const std::wstring& value);
+    // A read-only figure, as the Preview card's readouts: the label muted, the value in regular weight (no control).
+    void readout(const std::wstring& label, const std::wstring& desc, const std::wstring& value);
     void status(const std::wstring& label, const std::wstring& desc, int tone, const std::wstring& text);
     // `descUnder`: the line under the label at the card's full width, under the label and the button (a long one).
     void action(const std::wstring& label, const std::wstring& desc, Ctl id, const std::wstring& button, int option = -1,
@@ -111,6 +113,7 @@ private:
     float h_ = 0;
     bool first_ = true;
     bool rules_ = false;  // a line in each gap between rows (boxed())
+    bool mutedLabel_ = false;  // trailing()'s label in the secondary ink (readout())
 };
 
 // Whether a pop-up row's help would take more than three lines beside a `controlW` pop-up in a `w` wide body (it then
