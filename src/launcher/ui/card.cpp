@@ -305,17 +305,21 @@ void Body::info(const std::wstring& label, const std::wstring& value) {
 
 // A row with its label and a line under it leading, and something `tw` x `th` trailing (painted at its rect).
 void Body::trailing(const std::wstring& label, const std::wstring& desc, float tw, float th,
-                    const std::function<void(const Rect&)>& paint, const std::wstring& spoken) {
+                    const std::function<void(const Rect&)>& paint, const std::wstring& spoken, bool descUnder) {
     gap();
     const float textW = std::max(60.0f, w_ - tw - 12);
-    const float dh = desc.empty() ? 0 : app.canvas.measure_height(desc, t::kCallout, textW);
+    // `descUnder`: the line under the label goes under the whole row (the label and its control) at the full width.
+    const float dw = descUnder ? w_ : textW;
+    const float dh = desc.empty() ? 0 : app.canvas.measure_height(desc, t::kCallout, dw);
     // The label on as many lines as it needs (a long cause's headline wraps rather than being cut).
     const LabelBlock block = label_block(label, textW);
     const std::vector<std::wstring>& lines = block.lines;
     const float lh = kLineH * static_cast<float>(lines.size());
     // Beside a control taller than a line (a button, a stepper: top-aligned), the label's first line level with its text.
     const float ly = th > kLineH ? (std::min(th, t::kControlHeight) - kLineH) / 2 : 0;
-    const float h = std::max(ly + lh + (dh > 0 ? 2 + dh : 0), th), y = y_ + h_;
+    const float top = descUnder ? std::max(ly + lh, th) + 4 : ly + lh + 2;  // where the line under it starts
+    const float h = descUnder ? (dh > 0 ? top + dh : std::max(ly + lh, th)) : std::max(ly + lh + (dh > 0 ? 2 + dh : 0), th),
+                y = y_ + h_;
     if (draw_) {
         // Read before its control: what the row says (its value), or its line under the label.
         reader_text({x_, y, w_, h}, !spoken.empty() ? spoken : desc.empty() ? L"" : label + L". " + desc);
@@ -324,8 +328,8 @@ void Body::trailing(const std::wstring& label, const std::wstring& desc, float t
         help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(lines.back(), block.style)) + 6),
                   y + ly + lh - kLineH);
         if (dh > 0)
-            app.canvas.text(desc, t::kCallout, {x_, y + ly + lh + 2, textW, dh + 2}, col(app.c->label_secondary), Align::Leading,
-                            false, true);
+            app.canvas.text(desc, t::kCallout, {x_, y + top, dw, dh + 2}, col(app.c->label_secondary), Align::Leading, false,
+                            true);
         paint({x_ + w_ - tw, y + (std::min(h, std::max(th, kLineH)) - th) / 2, tw, th});
         record(label, {x_, y, w_, h});
     }
@@ -369,10 +373,10 @@ void Body::status(const std::wstring& label, const std::wstring& desc, int tone,
 }
 
 void Body::action(const std::wstring& label, const std::wstring& desc, Ctl id, const std::wstring& button, int option,
-                  Btn style) {
-    trailing(label, desc, button_width(button), t::kControlHeight, [=](const Rect& r) {
-        ::simqvfr::launcher::ui::win::button(id, r, button, style, nullptr, option);
-    });
+                  Btn style, bool descUnder) {
+    trailing(
+        label, desc, button_width(button), t::kControlHeight,
+        [=](const Rect& r) { ::simqvfr::launcher::ui::win::button(id, r, button, style, nullptr, option); }, {}, descUnder);
 }
 
 void Body::actions(const std::vector<ButtonSpec>& list) {

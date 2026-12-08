@@ -59,8 +59,9 @@ public:
     // A label, a line under it (wrapped) and, trailing, a value (tabular), a status badge or a button.
     void row(const std::wstring& label, const std::wstring& desc, const std::wstring& value);
     void status(const std::wstring& label, const std::wstring& desc, int tone, const std::wstring& text);
+    // `descUnder`: the line under the label at the card's full width, under the label and the button (a long one).
     void action(const std::wstring& label, const std::wstring& desc, Ctl id, const std::wstring& button, int option = -1,
-                Btn style = Btn::Secondary);
+                Btn style = Btn::Secondary, bool descUnder = false);
     // Buttons in a row, wrapping onto the next line when they don't fit.
     struct ButtonSpec {
         Ctl id;
@@ -97,8 +98,9 @@ public:
     // A label and a line under it leading, and anything `tw` x `th` trailing, painted at its rect (a layer's switch and
     // moves).
     // `spoken`: what a screen reader reads for the row (empty: the label and its line, when it has one).
+    // `descUnder`: the line under the label at the full width, under the label and the trailing control.
     void trailing(const std::wstring& label, const std::wstring& desc, float tw, float th,
-                  const std::function<void(const Rect&)>& paint, const std::wstring& spoken = {});
+                  const std::function<void(const Rect&)>& paint, const std::wstring& spoken = {}, bool descUnder = false);
 
 private:
     void gap();
