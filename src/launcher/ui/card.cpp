@@ -518,7 +518,8 @@ void Body::more(const std::wstring& label, const std::vector<std::wstring>& hidd
     const std::wstring key = app.drawingSection + L"/" + label;
     const bool open = app.moreOpen.count(key) > 0;
     // A quiet text button (no fill or edge until the pointer is over it, so it doesn't read as a pop-up button), its
-    // label in line with the rows' labels and the chevron after it (down: shows more, up: hides them).
+    // label in line with the rows' labels and the chevron after it (down: shows more, up: hides them), both in the link
+    // blue, so it reads as something that opens rather than as a row's label.
     const float y = y_ + h_, h = t::kControlHeight;
     if (draw_) {
         const std::wstring text =
@@ -535,11 +536,11 @@ void Body::more(const std::wstring& label, const std::vector<std::wstring>& hidd
             app.canvas.fill(r, col(app.c->control_hover), t::kRadiusControl);
         if (down)  // a shade under the hover, as Btn::Secondary's
             app.canvas.fill(r, col(0x000000, 0.08f), t::kRadiusControl);
-        app.canvas.text(shown, kButtonLabel, {x_, y, tw + 2, h}, col(app.c->label));
+        app.canvas.text(shown, kButtonLabel, {x_, y, tw + 2, h}, col(app.c->blue_text));
         app.canvas.path(open ? "M1.5 7.5L5 4l3.5 3.5" : "M1.5 4.5L5 8l3.5-3.5",
-                        {x_ + tw + kChevronGap, y + (h - 12) / 2, kChevronW, 12}, 10, col(app.c->label), 1.5f);
-        if (focused(kMore) && app.focusOption == index)
-            focus_ring(r, t::kRadiusControl);
+                        {x_ + tw + kChevronGap, y + (h - 12) / 2, kChevronW, 12}, 10, col(app.c->blue_text), 1.5f);
+        if (focused(kMore) && app.focusOption == index)  // round the label and chevron: inside the card's padding, as others
+            focus_ring({x_, y, tw + kChevronGap + kChevronW, h}, t::kRadiusControl);
         app.hits.push_back({kMore, r, index, shown != text ? text : std::wstring(), text, open ? 1 : 0});
         if (!open)
             for (const std::wstring& l : hiddenLabels)
