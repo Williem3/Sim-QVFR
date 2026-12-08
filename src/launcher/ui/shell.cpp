@@ -522,13 +522,13 @@ void rail(float H) {
     const std::wstring number = version.substr(0, std::min(version.find(L'-'), version.find(L' ')));  // "v1.0.5"
     const std::wstring about = tr(L"About"), dot = L" · ";
     const float aboutTextW = W - 12 - 2 * 7.0f - 14 - 4;  // the button less its padding, the icon and its gap
+    // The version text the same in every language: the whole version where English's "About · v…" fits it, else the
+    // number (Russian, on two lines, showed "v2.0.1 dev" where English showed "v2.0.1").
+    const std::wstring shownVersion = cv.measure(L"About" + dot + version, t::kRailName) <= aboutTextW ? version : number;
     std::wstring aboutLabel;
     if (!compact)
-        for (const std::wstring& l : {about + dot + version, about + dot + number})
-            if (cv.measure(l, t::kRailName) <= aboutTextW) {
-                aboutLabel = l;
-                break;
-            }
+        if (const std::wstring l = about + dot + shownVersion; cv.measure(l, t::kRailName) <= aboutTextW)
+            aboutLabel = l;
     const bool aboutTwo = !compact && aboutLabel.empty() && cv.measure(about, t::kRailName) <= aboutTextW;
     const float aboutBtnH = aboutTwo ? 2 * t::kRailName.lineHeight + 10 : aboutH;
     const float bottomH = t::kSpace4 + round_height(label_lines(L"Discord")) + t::kSpace3 + round_height(label_lines(kofiLabel)) +
@@ -646,15 +646,9 @@ void rail(float H) {
         label = fit(number, t::kRailName, textW);
     } else if (aboutTwo) {
         label = about;
-        second = fit(cv.measure(version, t::kRailName) <= textW ? version : number, t::kRailName, textW);
+        second = fit(shownVersion, t::kRailName, textW);
     } else if (label.empty()) {
-        for (const std::wstring& l : {version, number})
-            if (cv.measure(l, t::kRailName) <= textW) {
-                label = l;
-                break;
-            }
-        if (label.empty())
-            label = fit(number, t::kRailName, textW);
+        label = fit(shownVersion, t::kRailName, textW);
     }
     const float labelW = label.empty() ? 0.0f : std::max(cv.measure(label, t::kRailName), cv.measure(second, t::kRailName));
     const float lh = t::kRailName.lineHeight;
