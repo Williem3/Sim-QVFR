@@ -795,6 +795,8 @@ int layer_rows();
 std::wstring friendly_layer(const std::string& name, const std::wstring& manifest = {});
 // pane_diagnostics.cpp: what limited a session's frame (SessionInfo::limited, the layer's words) in plain words.
 std::wstring limited_text(const std::wstring& reason);
+// overview.cpp: a session's time ("2026-11-12 14:35") as the launcher shows it ("12 Nov, 14:35").
+std::wstring short_time(const std::wstring& time);
 void edit_launcher_layers(const std::function<void(LauncherLayers&)>& change);
 void toggle_layer(int i);
 void move_layer(int i, int step);

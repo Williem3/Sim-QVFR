@@ -76,20 +76,6 @@ std::wstring fixed(const wchar_t* format, double v) {
     return buf;
 }
 
-// "2026-11-12 14:35" as "12 Nov, 14:35" (anything else as it is).
-std::wstring short_time(const std::wstring& time) {
-    static const wchar_t* const kMonths[] = {I18N(L"Jan"), I18N(L"Feb"), I18N(L"Mar"), I18N(L"Apr"),
-                                             I18N(L"May"), I18N(L"Jun"), I18N(L"Jul"), I18N(L"Aug"),
-                                             I18N(L"Sep"), I18N(L"Oct"), I18N(L"Nov"), I18N(L"Dec")};
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0;
-    if (swscanf_s(time.c_str(), L"%d-%d-%d %d:%d", &y, &mo, &d, &h, &mi) != 5 || mo < 1 || mo > 12)
-        return time;
-    wchar_t clock[16];
-    std::swprintf(clock, std::size(clock), L"%02d:%02d", h, mi);
-    return trf(L"{day} {month}, {time}",
-               {{L"day", std::to_wstring(d)}, {L"month", tr(kMonths[mo - 1])}, {L"time", clock}});
-}
-
 // "22° left" (positive: `plus`; both English with {degrees}, marked I18N where they are written).
 std::wstring degrees_to(int v, const wchar_t* plus, const wchar_t* minus) {
     if (v == 0)
@@ -743,6 +729,22 @@ float tile_grid(const std::vector<Tile>& tiles, bool kofi, float x, float y, flo
 }
 
 }  // namespace
+
+// "2026-11-12 14:35" as "12 Nov, 14:35" (anything else as it is): the one way a session's time shows.
+std::wstring short_time(const std::wstring& time) {
+    static const wchar_t* const kMonths[] = {I18N(L"Jan"), I18N(L"Feb"), I18N(L"Mar"), I18N(L"Apr"),
+                                             I18N(L"May"), I18N(L"Jun"), I18N(L"Jul"), I18N(L"Aug"),
+                                             I18N(L"Sep"), I18N(L"Oct"), I18N(L"Nov"), I18N(L"Dec")};
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0;
+    if (swscanf_s(time.c_str(), L"%d-%d-%d %d:%d", &y, &mo, &d, &h, &mi) != 5 || mo < 1 || mo > 12)
+        return time;
+    wchar_t clock[16];
+    std::swprintf(clock, std::size(clock), L"%02d:%02d", h, mi);
+    return trf(L"{day} {month}, {time}",
+               {{L"day", std::to_wstring(d)}, {L"month", tr(kMonths[mo - 1])}, {L"time", clock}});
+}
+
+
 
 // The profile segments' items (the presets of this foveated mode, then Custom) and the one chosen: a preset in use and
 // still matching, else Custom.

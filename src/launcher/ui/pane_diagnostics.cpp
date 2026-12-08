@@ -201,7 +201,7 @@ Card diagnostics_card() {
             b.note(tr(L"No session measured yet. Launch the game from here: this fills in while it runs, and keeps the "
                       L"last session’s numbers after it closes."));
         } else {
-            std::wstring head = s.time + L"  ·  " + s.mode;
+            std::wstring head = short_time(s.time) + L"  ·  " + s.mode;
             if (s.refreshHz > 0)
                 head += formatted(L"  ·  %.0f Hz", s.refreshHz);
             b.note(head);
@@ -223,7 +223,7 @@ Card diagnostics_card() {
                 const SessionRecord& r = app.sessions[now];
                 if (const int before = previous_session(app.sessions, now); before >= 0) {
                     const SessionRecord& p = app.sessions[before];
-                    std::wstring desc = p.time;
+                    std::wstring desc = short_time(p.time);
                     if (!r.baseline) {
                         const std::vector<std::wstring> changes = setting_changes(p.settings, r.settings);
                         desc += L"  ·  ";
@@ -235,7 +235,7 @@ Card diagnostics_card() {
                 if (const int other = other_kind_session(app.sessions, now); other >= 0) {
                     const SessionRecord& o = app.sessions[other];
                     b.row(r.baseline ? tr(L"With QVFR") : tr(L"Without QVFR"),
-                          r.baseline ? o.time : o.time + L"  ·  " + tr(L"the game’s own two views"),
+                          r.baseline ? short_time(o.time) : short_time(o.time) + L"  ·  " + tr(L"the game’s own two views"),
                           difference_text(r, o));
                 }
             }
@@ -314,7 +314,7 @@ Card diagnostics_card() {
                     if (r.frameP90 > 0)
                         value += formatted(L"  ·  %.2f ms", r.frameP90);
                     const std::wstring stint = stint_text(r);
-                    std::wstring when = r.time;
+                    std::wstring when = short_time(r.time);
                     if (!stint.empty())
                         when += L"  ·  " + stint;
                     if (static_cast<int>(i) == now)
