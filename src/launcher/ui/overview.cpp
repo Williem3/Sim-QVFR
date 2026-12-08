@@ -30,7 +30,7 @@ constexpr t::TypeStyle kSegment = {12.0f, 16.0f, 600, false, t::Family::Inter, f
 // The segments' names a size down, for a language whose names don't fit at kSegment (before any is cut).
 constexpr t::TypeStyle kSegmentSmall = {10.5f, 14.0f, 600, false, t::Family::Inter, false, 0.0f};
 
-constexpr float kPanelW = 320, kPad = 20, kGap = 16, kTileMinW = 200, kTilePad = 16, kChartH = 96;
+constexpr float kPanelW = 340, kPad = 20, kGap = 16, kTileMinW = 200, kTilePad = 16, kChartH = 96;
 constexpr int kChartBars = 5;
 
 // Chevrons (10 x 12): right on what opens a card, down on what opens a menu.
@@ -39,6 +39,24 @@ constexpr const char* kChevronDown = "M1.5 4.5L5 8l3.5-3.5";
 constexpr float kChevronW = 14;  // a chevron and its gap
 
 std::wstring percent_of(int v) { return std::to_wstring(v) + L"%"; }
+
+// A summary line drawn so it breaks only between its parts (at " · "): the spaces inside a part don't break
+// ("Focus density 129%" stays whole). Drawn only: what is read keeps the line as it is.
+std::wstring whole_parts(std::wstring s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != L' ')
+            continue;
+        size_t a = i, b = i;
+        while (a > 0 && s[a - 1] == L' ')
+            --a;
+        while (b + 1 < s.size() && (s[b + 1] == L' ' || s[b + 1] == L'\u00A0'))
+            ++b;
+        const bool beside_dot = (a > 0 && s[a - 1] == L'\u00B7') || (b + 1 < s.size() && s[b + 1] == L'\u00B7');
+        if (!beside_dot)
+            s[i] = L'\u00A0';
+    }
+    return s;
+}
 
 std::wstring fixed(const wchar_t* format, double v) {
     wchar_t buf[48];
@@ -197,6 +215,8 @@ float game_panel(float x, float y, float w, bool draw) {
     if (draw) {  // its card first, as high as its content
         const float h = game_panel(x, y, w, false);
         cv.fill({x, y, w, h}, col(app.c->surface), t::kRadiusGroup);
+        if (app.dark)
+            cv.stroke({x, y, w, h}, col(app.c->line), 1, t::kRadiusGroup);
     }
     const games::GameInfo& game = games::launcher_game();
     const float inner = w - 2 * kPad;
@@ -250,10 +270,11 @@ float game_panel(float x, float y, float w, bool draw) {
         cv.text(tradeOff, t::kSubheadline, {x + kPad, by, inner, th + 2}, col(app.c->label_muted), Align::Leading, false, true);
     by += th + 10;
     const std::wstring summary = picture_summary(), saved = saved_profile_line();
-    const float sh = cv.measure_height(summary, t::kCallout, inner);
+    const float sh = cv.measure_height(whole_parts(summary), t::kCallout, inner);
     if (draw) {
         reader_text({x + kPad, by, inner, sh}, summary);
-        cv.text(summary, t::kCallout, {x + kPad, by, inner, sh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
+        cv.text(whole_parts(summary), t::kCallout, {x + kPad, by, inner, sh + 2}, col(app.c->label_secondary), Align::Leading,
+                false, true);
     }
     by += sh;
     if (!saved.empty()) {
@@ -296,7 +317,7 @@ float game_panel(float x, float y, float w, bool draw) {
     // The last session.
     const std::vector<const SessionRecord*> sessions = game_sessions();
     if (draw) {
-        cv.text(tr(L"Last session"), t::kFootnote, {x + kPad, by + 2, inner, 14}, col(app.c->label));
+        cv.text(tr(L"Last session"), t::kFootnote, {x + kPad, by + 2, inner, 14}, col(app.c->label_muted));  // as Profile
         // When, and how long it covers: the stint since the last settings change, the headset menu's moments left out.
         const std::wstring when = sessions.empty() ? L""
                                   : stint_text(*sessions.front()).empty()
@@ -335,10 +356,22 @@ float game_panel(float x, float y, float w, bool draw) {
             {saving ? percent_of(static_cast<int>(std::lround(ro.saved * 100))) : L"—",
              last.baseline ? tr(L"pixels saved (QVFR was off)") : tr(L"pixels saved"), app.c->blue_text},
         };
-        const float colW = inner / 3;
+        // Each column as wide as its number or its words on one line, the room left shared out as equal gaps; where
+        // they don't fit so (a longer language), thirds, the words wrapping.
+        float colX[3], colW[3], natural = 0;
+        for (int i = 0; i < 3; ++i) {
+            colW[i] = std::ceil(std::max(cv.measure(figures[i].value, t::kBigNumber), cv.measure(figures[i].label, t::kCallout))) + 2;
+            natural += colW[i];
+        }
+        const float gap = (inner - natural) / 2;
+        for (int i = 0; i < 3; ++i) {
+            if (gap < 8)
+                colW[i] = inner / 3 - 6;
+            colX[i] = i == 0 ? 0 : colX[i - 1] + colW[i - 1] + (gap < 8 ? 6 : gap);
+        }
         float labelH = 0;
-        for (const Figure& f : figures)
-            labelH = std::max(labelH, cv.measure_height(f.label, t::kCallout, colW - 6));
+        for (int i = 0; i < 3; ++i)
+            labelH = std::max(labelH, cv.measure_height(figures[i].label, t::kCallout, colW[i]));
         if (draw) {
             reader_text({x + kPad, by, inner, t::kBigNumber.lineHeight + 2 + labelH},
                         figures[0].value + L" " + figures[0].label + L"; " + figures[1].value + L" " + figures[1].label + L"; " +
@@ -346,9 +379,9 @@ float game_panel(float x, float y, float w, bool draw) {
         }
         if (draw)
             for (int i = 0; i < 3; ++i) {
-                const float fx = x + kPad + i * colW;
-                cv.text(figures[i].value, t::kBigNumber, {fx, by, colW - 4, t::kBigNumber.lineHeight}, col(figures[i].color));
-                cv.text(figures[i].label, t::kCallout, {fx, by + t::kBigNumber.lineHeight + 2, colW - 6, labelH + 2},
+                const float fx = x + kPad + colX[i];
+                cv.text(figures[i].value, t::kBigNumber, {fx, by, colW[i] + 2, t::kBigNumber.lineHeight}, col(figures[i].color));
+                cv.text(figures[i].label, t::kCallout, {fx, by + t::kBigNumber.lineHeight + 2, colW[i] + 2, labelH + 2},
                         col(app.c->label_secondary), Align::Leading, false, true);
             }
         by += t::kBigNumber.lineHeight + 2 + labelH + 16;
@@ -565,9 +598,9 @@ float tile_height(const Tile& tile, float w) {
     const float inner = w - 2 * kTilePad;
     float h = kTilePad + t::kTitle2.lineHeight + 4;
     if (!tile.line1.empty())
-        h += cv.measure_height(tile.line1, t::kCallout, inner);
+        h += cv.measure_height(whole_parts(tile.line1), t::kCallout, inner);
     if (!tile.line2.empty())
-        h += 2 + cv.measure_height(tile.line2, t::kSubheadline, inner);
+        h += 2 + cv.measure_height(whole_parts(tile.line2), t::kSubheadline, inner);
     if (!tile.chip.empty())
         h += 8 + 22;
     return std::max(96.0f, h + kTilePad);
@@ -580,8 +613,8 @@ void draw_tile(const Tile& tile, const Rect& r) {
     app.overviewTargets.push_back({opens, opens, tile.pane});
     cv.fill(r, col(app.c->surface), t::kRadiusGroup);
     const bool over = pointer_in(r);
-    if (over)
-        cv.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusGroup);
+    if (over || app.dark)  // under the pointer its edge; in dark, a quiet one at rest (the card and the page are close)
+        cv.stroke(r, col(over ? app.c->control_border : app.c->line), 1, t::kRadiusGroup);
     const float inner = r.w - 2 * kTilePad;
     float y = r.y + kTilePad;
     // The title, then a chevron at the end of its line: the tile opens its card.
@@ -592,13 +625,15 @@ void draw_tile(const Tile& tile, const Rect& r) {
             col(over ? app.c->label : app.c->label_secondary), 1.5f);
     y += t::kTitle2.lineHeight + 4;
     if (!tile.line1.empty()) {
-        const float lh = cv.measure_height(tile.line1, t::kCallout, inner);
-        cv.text(tile.line1, t::kCallout, {r.x + kTilePad, y, inner, lh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
+        const std::wstring line = whole_parts(tile.line1);
+        const float lh = cv.measure_height(line, t::kCallout, inner);
+        cv.text(line, t::kCallout, {r.x + kTilePad, y, inner, lh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
         y += lh;
     }
     if (!tile.line2.empty()) {
-        const float lh = cv.measure_height(tile.line2, t::kSubheadline, inner);
-        cv.text(tile.line2, t::kSubheadline, {r.x + kTilePad, y + 2, inner, lh + 2}, col(app.c->label_secondary), Align::Leading,
+        const std::wstring line = whole_parts(tile.line2);
+        const float lh = cv.measure_height(line, t::kSubheadline, inner);
+        cv.text(line, t::kSubheadline, {r.x + kTilePad, y + 2, inner, lh + 2}, col(app.c->label_secondary), Align::Leading,
                 false, true);
         y += 2 + lh;
     }
@@ -614,25 +649,38 @@ void draw_tile(const Tile& tile, const Rect& r) {
     app.hits.push_back({kOverviewCard, r, index, L"", spoken});
 }
 
+// The Ko-fi tile's call to action: across the tile's width after the heart, on two lines where a language needs them.
+std::vector<std::wstring> kofi_label_lines(float w) {
+    return break_lines(tr(L"Support on Ko-fi"), t::kTabLabel, std::max(40.0f, w - 2 * kTilePad - 22));
+}
+
+float kofi_height(float w) {
+    const float inner = w - 2 * kTilePad;
+    const float lh = app.canvas.measure_height(tr(L"Made by one sim racer, in spare time."), t::kCallout, inner - 20);
+    return std::max(96.0f, kTilePad + lh + 14 + 18 * kofi_label_lines(w).size() + kTilePad);
+}
+
 // The Ko-fi tile: dark and quiet, among the Game cards.
 void kofi_tile(const Rect& r) {
     Canvas& cv = app.canvas;
     cv.fill(r, col(app.dark ? app.c->surface : app.c->ink), t::kRadiusGroup);
-    cv.push_clip(r);
-    cv.circle(r.right() - 22, r.bottom() - 6, 46, col(app.c->red), true);
-    cv.pop_clip();
-    if (pointer_in(r))
-        cv.stroke(r.inset(0.5f, 0.5f), col(app.c->rail_text_muted), 1, t::kRadiusGroup);
+    // The red circle low in the corner, under the call to action's line (never behind it), clipped to the tile's corners.
+    cv.push_rounded_clip(r, t::kRadiusGroup);
+    cv.circle(r.right() - 14, r.bottom() + 22, 38, col(app.c->red), true);
+    cv.pop_layer();
+    if (pointer_in(r) || app.dark)
+        cv.stroke(r, col(pointer_in(r) ? app.c->rail_text_muted : app.c->line), 1, t::kRadiusGroup);
     const float inner = r.w - 2 * kTilePad;
     const std::wstring line = tr(L"Made by one sim racer, in spare time.");  // its hit's name says what it does
     const float lh = cv.measure_height(line, t::kCallout, inner - 20);
     cv.text(line, t::kCallout, {r.x + kTilePad, r.y + kTilePad, inner - 20, lh + 2}, col(app.c->rail_text), Align::Leading, false,
             true);
-    const float by = r.bottom() - kTilePad - 18;
+    const std::vector<std::wstring> lines = kofi_label_lines(r.w);
+    const float by = r.bottom() - kTilePad - 18 * lines.size();
     cv.path(kIconHeart, {r.x + kTilePad, by + 2, 14, 14}, 16, col(app.c->yellow), 0, true);
-    // Clear of the red circle in the corner (46 round, its centre 22 in from the right): a longer language is cut.
-    const float labelX = r.x + kTilePad + 22, labelW = std::max(0.0f, r.right() - 22 - 46 - 8 - labelX);
-    cv.text(fit(tr(L"Support on Ko-fi"), t::kTabLabel, labelW), t::kTabLabel, {labelX, by, labelW, 18}, col(app.c->rail_text));
+    const float labelX = r.x + kTilePad + 22, labelW = std::max(0.0f, r.right() - kTilePad - labelX);
+    for (size_t i = 0; i < lines.size(); ++i)
+        cv.text(lines[i], t::kTabLabel, {labelX, by + 18 * i, labelW + 4, 18}, col(app.c->rail_text));
     if (focused(kKofiTile))
         focus_ring(r, t::kRadiusGroup);
     app.hits.push_back(
@@ -663,7 +711,7 @@ float tile_grid(const std::vector<Tile>& tiles, bool kofi, float x, float y, flo
         float rh = 0;
         for (size_t c = 0; c < static_cast<size_t>(cols) && row * cols + c < n; ++c) {
             const size_t i = row * cols + c;
-            rh = std::max(rh, i < tiles.size() ? tile_height(tiles[i], tw) : 96.0f);
+            rh = std::max(rh, i < tiles.size() ? tile_height(tiles[i], tw) : kofi_height(tw));
         }
         if (draw)
             for (size_t c = 0; c < static_cast<size_t>(cols) && row * cols + c < n; ++c) {

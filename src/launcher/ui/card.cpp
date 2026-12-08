@@ -18,10 +18,11 @@ namespace {
 constexpr float kRowGap = 14;      // between rows
 constexpr float kLineH = 20;       // a label's line
 constexpr float kTrackGap = 6;     // label line to slider track
-constexpr float kChoiceH = 32;     // a segmented control or pop-up button
+constexpr float kChoiceH = t::kControlHeight;  // a segmented control or pop-up button (34)
 constexpr float kHalfGap = 20;     // between two sliders side by side
 constexpr float kHeaderH = 50;     // a card's header, to its rule
 constexpr float kPad = 16;         // a card's padding
+constexpr float kAfterHelp = 6 + 14 + 8;  // from a label's end past its ⓘ (6 before, 14 wide) to a tag, 8 after it
 
 std::wstring value_text(const SliderSpec& s) {
     if (!s.text.empty())
@@ -34,27 +35,52 @@ float desc_height(const SliderSpec& s, float w) {
     return s.desc.empty() ? 0 : 2 + app.canvas.measure_height(s.desc, t::kCallout, w);
 }
 
-// A slider's height in `w`: its label line, its description, its track.
-float slider_height(const SliderSpec& s, float w) { return kLineH + desc_height(s, w) + kTrackGap + 20; }
+// A label's lines in `w` (its ⓘ's room kept on the last), never cut: a longer label wraps.
+std::vector<std::wstring> label_lines(const std::wstring& label, float w) {
+    return break_lines(label, t::kBody, help_for(label) ? std::max(20.0f, w - 20) : w);
+}
 
-// A slider's label line, description (wrapped under the label, as a switch's) and track in `w`, at y.
-void draw_slider(const SliderSpec& s, float x, float y, float w) {
+// Where a slider's label may go: the line's width less its value and detail.
+float slider_label_room(const SliderSpec& s, float w) {
+    const float vw = std::ceil(app.canvas.measure(value_text(s), t::kValue)) + 2;
+    const float dw = s.detail.empty() ? 0 : std::ceil(app.canvas.measure(s.detail, t::kCallout)) + 8;
+    return std::max(0.0f, w - vw - dw - 8);
+}
+
+// A slider's label block: a line, or more where a longer label wraps beside its value.
+float slider_label_height(const SliderSpec& s, float w) {
+    return kLineH * static_cast<float>(label_lines(s.label, slider_label_room(s, w)).size());
+}
+
+// A slider's height in `w`: its label (`labelH`: its block, or a taller one shared with the slider beside it), its
+// description, its track.
+float slider_height(const SliderSpec& s, float w, float labelH = -1) {
+    return (labelH < 0 ? slider_label_height(s, w) : labelH) + desc_height(s, w) + kTrackGap + 20;
+}
+
+// A slider's label (wrapped where it is longer than its room, its ⓘ after its last line), its value at the top right,
+// its description (wrapped under the label, as a switch's) and its track, in `w` at y. `labelH`: the label block's
+// height (the taller of two side by side, so their tracks line up).
+void draw_slider(const SliderSpec& s, float x, float y, float w, float labelH = -1) {
     Canvas& cv = app.canvas;
     const std::wstring value = value_text(s);
     const float vw = std::ceil(cv.measure(value, t::kValue)) + 2;
     const float dw = s.detail.empty() ? 0 : std::ceil(cv.measure(s.detail, t::kCallout)) + 8;
-    const float lw = std::max(0.0f, w - vw - dw - 8);
-    // A label longer than its room (a longer language beside the value) is cut, its ⓘ kept after it.
-    const std::wstring shown = fit(s.label, t::kBody, help_for(s.label) ? std::max(0.0f, lw - 20) : lw);
-    cv.text(shown, t::kBody, {x, y, lw, kLineH}, col(app.c->label));
-    help_icon(s.label, x + std::min(lw - 14, std::ceil(cv.measure(shown, t::kBody)) + 6), y);
+    const float lw = slider_label_room(s, w);
+    const std::vector<std::wstring> lines = label_lines(s.label, lw);
+    if (labelH < 0)
+        labelH = kLineH * static_cast<float>(lines.size());
+    for (size_t i = 0; i < lines.size(); ++i)
+        cv.text(lines[i], t::kBody, {x, y + kLineH * i, lw, kLineH}, col(app.c->label));
+    help_icon(s.label, x + std::min(lw - 14, std::ceil(cv.measure(lines.back(), t::kBody)) + 6),
+              y + kLineH * (lines.size() - 1));
     if (dw > 0)
         cv.text(s.detail, t::kCallout, {x + w - vw - dw, y, dw - 6, kLineH}, col(app.c->label_muted), Align::Trailing);
     cv.text(value, t::kValue, {x + w - vw, y, vw, kLineH}, col(app.c->label), Align::Trailing);
     const float dh = desc_height(s, w);
     if (dh > 0)
-        cv.text(s.desc, t::kCallout, {x, y + kLineH + 2, w, dh}, col(app.c->label_secondary), Align::Leading, false, true);
-    slider_track(s.id, {x, y + kLineH + dh + kTrackGap, w, 20}, s.value, slider_range(s.id), false);
+        cv.text(s.desc, t::kCallout, {x, y + labelH + 2, w, dh}, col(app.c->label_secondary), Align::Leading, false, true);
+    slider_track(s.id, {x, y + labelH + dh + kTrackGap, w, 20}, s.value, slider_range(s.id), false);
 }
 
 // The ease of a reveal at `t` (0..1): fast at first, settling.
@@ -97,8 +123,11 @@ bool revealing() {
 // ---- Body --------------------------------------------------------------------------------------
 
 void Body::gap() {
-    if (!first_)
+    if (!first_) {
+        if (rules_ && draw_)
+            app.canvas.fill({x_, std::round(y_ + h_ + kRowGap / 2), w_, 1}, col(app.c->line));
         h_ += kRowGap;
+    }
     first_ = false;
 }
 
@@ -118,11 +147,22 @@ void Body::slider(const SliderSpec& s) {
 }
 
 void Body::sliders(const SliderSpec& a, const SliderSpec& b) {
+    {  // a label that needs more than two lines beside its value at half the width: the two full width, one under the other
+        const float half = (w_ - kHalfGap) / 2;
+        if (slider_label_height(a, half) > 2 * kLineH || slider_label_height(b, half) > 2 * kLineH) {
+            slider(a);
+            slider(b);
+            return;
+        }
+    }
     gap();
-    const float y = y_ + h_, cw = (w_ - kHalfGap) / 2, h = std::max(slider_height(a, cw), slider_height(b, cw));
+    const float y = y_ + h_, cw = (w_ - kHalfGap) / 2;
+    // Both labels' blocks as high as the taller (a label that wraps), so the two tracks stay level.
+    const float labelH = std::max(slider_label_height(a, cw), slider_label_height(b, cw));
+    const float h = std::max(slider_height(a, cw, labelH), slider_height(b, cw, labelH));
     if (draw_) {
-        draw_slider(a, x_, y, cw);
-        draw_slider(b, x_ + cw + kHalfGap, y, cw);
+        draw_slider(a, x_, y, cw, labelH);
+        draw_slider(b, x_ + cw + kHalfGap, y, cw, labelH);
         record(a.label, {x_, y, cw, h});
         record(b.label, {x_ + cw + kHalfGap, y, cw, h});
     }
@@ -135,7 +175,7 @@ void Body::toggle(Ctl id, const std::wstring& label, bool on, const std::wstring
     if (draw_) {
         checkbox(id, {x_, y, w_, rh}, on, label, help, disabled);
         if (applies != Applies::None) {  // its tag after the label (and its ⓘ)
-            const float lw = std::ceil(app.canvas.measure(label, t::kBody)) + (help_for(label) ? 22.0f : 8.0f);
+            const float lw = std::ceil(app.canvas.measure(label, t::kBody)) + (help_for(label) ? kAfterHelp : 8.0f);
             applies_tag(x_ + lw, y + (kLineH - 18) / 2, applies);
         }
     }
@@ -171,9 +211,34 @@ void Body::popup(Ctl id, const std::wstring& label, const std::wstring& value, c
         const float tw = std::ceil(app.canvas.measure(label, t::kBody));
         help_icon(label, x_ + tw + 6, ly);
         if (applies != Applies::None)
-            applies_tag(x_ + tw + (help_for(label) ? 22.0f : 8.0f), ly + (kLineH - 18) / 2, applies);
+            applies_tag(x_ + tw + (help_for(label) ? kAfterHelp : 8.0f), ly + (kLineH - 18) / 2, applies);
         const Rect r = oneLine ? Rect{x_ + w_ - cw, y, cw, kChoiceH} : Rect{x_, y + kLineH + 6, cw, kChoiceH};
         popup_button(id, r, value, false);
+        record(label, {x_, y, w_, h});
+    }
+    h_ += h;
+}
+
+void Body::popup_help(Ctl id, const std::wstring& label, const std::wstring& value, const std::vector<std::wstring>& items,
+                      const std::wstring& help, float controlW) {
+    gap();
+    const float cw = controlW > 0 ? controlW : popup_width(items.data(), static_cast<int>(items.size()), 120);
+    const float textW = std::max(80.0f, w_ - cw - 12);
+    const std::vector<std::wstring> lines = label_lines(label, textW);
+    const float lh = kLineH * static_cast<float>(lines.size());
+    const float dh = help.empty() ? 0 : app.canvas.measure_height(help, t::kCallout, textW);
+    const float ly = (kChoiceH - kLineH) / 2;  // the label's first line level with the pop-up's text
+    const float y = y_ + h_, h = std::max(kChoiceH, ly + lh + (dh > 0 ? 2 + dh : 0));
+    if (draw_) {
+        for (size_t i = 0; i < lines.size(); ++i)
+            app.canvas.text(lines[i], t::kBody, {x_, y + ly + kLineH * i, textW, kLineH}, col(app.c->label));
+        help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(lines.back(), t::kBody)) + 6), y + ly + lh - kLineH);
+        popup_button(id, {x_ + w_ - cw, y, cw, kChoiceH}, value, false);
+        if (dh > 0) {  // read after the pop-up, as a note under it was
+            reader_text({x_, y + ly + lh + 2, textW, dh}, help);
+            app.canvas.text(help, t::kCallout, {x_, y + ly + lh + 2, textW, dh + 2}, col(app.c->label_secondary), Align::Leading,
+                            false, true);
+        }
         record(label, {x_, y, w_, h});
     }
     h_ += h;
@@ -193,7 +258,7 @@ void Body::buttons(const std::wstring& label, const std::wstring& text, const st
         const float lw = std::ceil(app.canvas.measure(label, t::kBody));
         help_icon(label, x_ + lw + 6, y);
         if (applies != Applies::None)
-            applies_tag(x_ + lw + (help_for(label) ? 22.0f : 8.0f), y + (kLineH - 18) / 2, applies);
+            applies_tag(x_ + lw + (help_for(label) ? kAfterHelp : 8.0f), y + (kLineH - 18) / 2, applies);
         if (th > 0)
             app.canvas.text(text, t::kCallout, {x_, y + kLineH + 2, tw, th + 2}, col(app.c->label_secondary), Align::Leading,
                             false, true);
@@ -228,15 +293,21 @@ void Body::trailing(const std::wstring& label, const std::wstring& desc, float t
     gap();
     const float textW = std::max(60.0f, w_ - tw - 12);
     const float dh = desc.empty() ? 0 : app.canvas.measure_height(desc, t::kCallout, textW);
-    const float h = std::max(kLineH + (dh > 0 ? 2 + dh : 0), th), y = y_ + h_;
+    // The label on as many lines as it needs (a long cause's headline wraps rather than being cut).
+    const std::vector<std::wstring> lines = label_lines(label, textW);
+    const float lh = kLineH * static_cast<float>(lines.size());
+    // Beside a control taller than a line (a button, a stepper: top-aligned), the label's first line level with its text.
+    const float ly = th > kLineH ? (std::min(th, t::kControlHeight) - kLineH) / 2 : 0;
+    const float h = std::max(ly + lh + (dh > 0 ? 2 + dh : 0), th), y = y_ + h_;
     if (draw_) {
         // Read before its control: what the row says (its value), or its line under the label.
         reader_text({x_, y, w_, h}, !spoken.empty() ? spoken : desc.empty() ? L"" : label + L". " + desc);
-        const std::wstring shown = fit(label, t::kBody, help_for(label) ? std::max(0.0f, textW - 20) : textW);
-        app.canvas.text(shown, t::kBody, {x_, y, textW, kLineH}, col(app.c->label));
-        help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(shown, t::kBody)) + 6), y);
+        for (size_t i = 0; i < lines.size(); ++i)
+            app.canvas.text(lines[i], t::kBody, {x_, y + ly + kLineH * i, textW, kLineH}, col(app.c->label));
+        help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(lines.back(), t::kBody)) + 6),
+                  y + ly + lh - kLineH);
         if (dh > 0)
-            app.canvas.text(desc, t::kCallout, {x_, y + kLineH + 2, textW, dh + 2}, col(app.c->label_secondary), Align::Leading,
+            app.canvas.text(desc, t::kCallout, {x_, y + ly + lh + 2, textW, dh + 2}, col(app.c->label_secondary), Align::Leading,
                             false, true);
         paint({x_ + w_ - tw, y + (std::min(h, std::max(th, kLineH)) - th) / 2, tw, th});
         record(label, {x_, y, w_, h});
@@ -302,10 +373,7 @@ void Body::actions(const std::vector<ButtonSpec>& list) {
     }
     if (draw_)
         for (size_t i = 0; i < list.size(); ++i) {
-            button(list[i].id, rects[i], list[i].label, list[i].style, list[i].icon, list[i].option);
-            // its edge as popup_button's: the fill alone is too close to the card (a clear hover draws its own)
-            if (list[i].style == Btn::Secondary && !(app.strongHover && pointer_in(rects[i])))
-                app.canvas.stroke(rects[i].inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
+            button(list[i].id, rects[i], list[i].label, list[i].style, list[i].icon, list[i].option);  // edged (controls.cpp)
             record(list[i].label, rects[i]);  // Find a setting finds a button (Report an issue…)
         }
     h_ += y + t::kControlHeight;
@@ -344,6 +412,30 @@ void Body::divider() {
     if (draw_)
         app.canvas.line(x_, y_ + h_ - 0.5f, x_ + w_, y_ + h_ - 0.5f, col(app.c->line), 1);
     first_ = false;
+}
+
+void Body::boxed(const std::wstring& title, const std::function<void(Body&)>& rows) {
+    gap();
+    const float hh = t::kHeadline.lineHeight;
+    if (draw_) {
+        reader_text({x_, y_ + h_, w_, hh}, title, 3);
+        app.canvas.text(title, t::kHeadline, {x_, y_ + h_, w_, hh}, col(app.c->label));
+    }
+    h_ += hh + t::kSpace2;
+    Body measure(x_ + kPad, 0, w_ - 2 * kPad, false);
+    measure.rules_ = true;
+    rows(measure);
+    const float ch = measure.height() + 2 * kPad;
+    if (draw_) {
+        const Rect card{x_, y_ + h_, w_, ch};
+        app.canvas.fill(card, col(app.c->surface), t::kRadiusGroup);
+        if (app.dark)
+            app.canvas.stroke(card, col(app.c->line), 1, t::kRadiusGroup);
+        Body in(x_ + kPad, card.y + kPad, w_ - 2 * kPad, true);
+        in.rules_ = true;
+        rows(in);
+    }
+    h_ += ch;
 }
 
 void Body::custom(float h, const std::function<void(const Rect&)>& paint) {
@@ -408,28 +500,27 @@ void Body::more(const std::wstring& label, const std::vector<std::wstring>& hidd
     gap();
     const std::wstring key = app.drawingSection + L"/" + label;
     const bool open = app.moreOpen.count(key) > 0;
-    // A Secondary button (controls.cpp's), edged like a pop-up button so it reads as a control on the card: the label, the
-    // chevron after it (down: shows more, up: hides them).
+    // A quiet text button (no fill or edge until the pointer is over it, so it doesn't read as a pop-up button), its
+    // label in line with the rows' labels and the chevron after it (down: shows more, up: hides them).
     const float y = y_ + h_, h = t::kControlHeight;
     if (draw_) {
         const std::wstring text =
             open ? trf(L"Hide {name}", {{L"name", label}}) : trf(L"Show {name}", {{L"name", label}});
-        constexpr float kChevronW = 10, kChevronGap = 8;
-        const float room = std::max(0.0f, w_ - t::kSpace4 - kChevronGap - kChevronW - t::kSpace3);
+        constexpr float kChevronW = 10, kChevronGap = 6, kInset = 8;
+        const float room = std::max(0.0f, w_ - kChevronGap - kChevronW - kInset);
         const std::wstring shown = fit(text, kButtonLabel, room);
         const float tw = std::min(room, std::ceil(app.canvas.measure(shown, kButtonLabel)));
-        const Rect r{x_, y, t::kSpace4 + tw + kChevronGap + kChevronW + t::kSpace3, h};
+        const Rect r{x_ - kInset, y, kInset + tw + kChevronGap + kChevronW + kInset, h};
         const int index = static_cast<int>(app.moreKeys.size());
         app.moreKeys.push_back(key);
         const bool down = app.pressed == kMore && r.contains(app.mouseX, app.mouseY);
-        app.canvas.fill(r, col(down || pointer_in(r) ? app.c->control_hover : app.c->control_bg), t::kRadiusControl);
+        if (down || pointer_in(r))
+            app.canvas.fill(r, col(app.c->control_hover), t::kRadiusControl);
         if (down)  // a shade under the hover, as Btn::Secondary's
             app.canvas.fill(r, col(0x000000, 0.08f), t::kRadiusControl);
-        app.canvas.stroke(r, col(app.c->control_border), 1, t::kRadiusControl);
-        app.canvas.text(shown, kButtonLabel, {r.x + t::kSpace4, y, tw + 2, h}, col(app.c->label));
+        app.canvas.text(shown, kButtonLabel, {x_, y, tw + 2, h}, col(app.c->label));
         app.canvas.path(open ? "M1.5 7.5L5 4l3.5 3.5" : "M1.5 4.5L5 8l3.5-3.5",
-                        {r.x + t::kSpace4 + tw + kChevronGap, y + (h - 12) / 2, kChevronW, 12}, 10,
-                        col(app.c->label_secondary), 1.5f);
+                        {x_ + tw + kChevronGap, y + (h - 12) / 2, kChevronW, 12}, 10, col(app.c->label), 1.5f);
         if (focused(kMore) && app.focusOption == index)
             focus_ring(r, t::kRadiusControl);
         app.hits.push_back({kMore, r, index, shown != text ? text : std::wstring(), text, open ? 1 : 0});
@@ -449,6 +540,35 @@ void Body::more(const std::wstring& label, const std::vector<std::wstring>& hidd
 
 namespace {
 
+// A card's header in `w`: its title's lines (a title longer than the room its tag and ⋯ menu leave wraps, never cut),
+// whether its chip goes under the title (no room beside it), and the header's height to its rule.
+struct Header {
+    std::vector<std::wstring> lines;
+    bool chipBelow = false;
+    float h = kHeaderH;
+};
+
+std::wstring applies_text(Applies a) {
+    return a == Applies::Live          ? tr(L"Changes now")
+           : a == Applies::LiveLowered ? tr(L"Now when lowered")
+                                       : tr(L"Next game start");
+}
+
+Header card_header(const Card& card, float w) {
+    float right = w - kPad;
+    if (card.reset)
+        right -= 28 + 8;
+    if (card.applies != Applies::None)
+        right -= std::ceil(app.canvas.measure(applies_text(card.applies), kBadgeStyle)) + 16 + 8;
+    const float room = std::max(40.0f, right - (kPad + 18));
+    Header h;
+    h.lines = break_lines(card.title, t::kTitle2, room);
+    const float lastW = std::ceil(app.canvas.measure(h.lines.back(), t::kTitle2));
+    h.chipBelow = !card.chip.empty() && (h.lines.size() > 1 || lastW + 12 + badge_width(card.chip) > room);
+    h.h = kHeaderH + 22 * static_cast<float>(h.lines.size() - 1) + (h.chipBelow ? 26.0f : 0.0f);
+    return h;
+}
+
 // Measured as drawn: under its title, so its Mores (remembered by "title/label") are open or closed as they will draw.
 float card_height(const Card& card, float w) {
     const std::wstring section = app.drawingSection;
@@ -456,13 +576,16 @@ float card_height(const Card& card, float w) {
     Body body(0, 0, w - 2 * kPad, false);
     card.body(body);
     app.drawingSection = section;
-    return kHeaderH + 2 + kPad + body.height() + kPad;
+    return card_header(card, w).h + 2 + kPad + body.height() + kPad;
 }
 
 // A card at r: its header (shape, title, chip; when it applies and its ⋯ menu at the end), its rule, its body.
 void draw_card(const Card& card, const Rect& r, int index) {
     Canvas& cv = app.canvas;
     cv.fill(r, col(app.c->surface), t::kRadiusGroup);
+    if (app.dark)  // the card and the page are close in dark: a 1px edge
+        cv.stroke(r, col(app.c->line), 1, t::kRadiusGroup);
+    const Header header = card_header(card, r.w);
     const float hy = r.y + 14;
     {  // read as a heading: its title, its chip, when it applies
         std::wstring spoken = card.title;
@@ -472,7 +595,7 @@ void draw_card(const Card& card, const Rect& r, int index) {
             spoken += L", " + std::wstring(card.applies == Applies::Live          ? tr(L"changes now")
                                            : card.applies == Applies::LiveLowered ? tr(L"changes now when lowered")
                                                                                   : tr(L"at the next game start"));
-        reader_text({r.x, r.y, r.w, kHeaderH}, spoken, 2);
+        reader_text({r.x, r.y, r.w, header.h}, spoken, 2);
     }
     section_shape(card.section, r.x + kPad + 5, hy + 11, 10);
     float right = r.right() - kPad;
@@ -490,24 +613,25 @@ void draw_card(const Card& card, const Rect& r, int index) {
         right = m.x - 8;
     }
     if (card.applies != Applies::None) {
-        const std::wstring text = card.applies == Applies::Live          ? tr(L"Changes now")
-                                  : card.applies == Applies::LiveLowered ? tr(L"Now when lowered")
-                                                                         : tr(L"Next game start");
-        const float tw = std::ceil(cv.measure(text, kBadgeStyle)) + 16;
+        const float tw = std::ceil(cv.measure(applies_text(card.applies), kBadgeStyle)) + 16;
         applies_tag(right - tw, hy + 2, card.applies);
         right -= tw + 8;
     }
     const float tx = r.x + kPad + 18;
-    const float titleW = std::ceil(cv.measure(card.title, t::kTitle2));
-    // Cut before its tag and ⋯ menu in a narrow card (the heading read above keeps it whole).
-    cv.text(fit(card.title, t::kTitle2, std::max(0.0f, right - tx)), t::kTitle2, {tx, hy, std::max(0.0f, right - tx), 22},
-            col(app.c->label));
-    app.drawnLabels.push_back({card.title, card.title, {r.x, r.y, r.w, kHeaderH}});
-    if (!card.chip.empty() && tx + titleW + 12 < right)
-        badge(tx + titleW + 12, hy + 1, card.chipTone, card.chip, right - (tx + titleW + 12));
-    cv.fill({r.x, r.y + kHeaderH, r.w, 2}, col(section_color(card.section)));  // the rule in the section's colour
+    // Its title on as many lines as it needs before its tag and ⋯ menu (a narrow card, a longer language).
+    for (size_t i = 0; i < header.lines.size(); ++i)
+        cv.text(header.lines[i], t::kTitle2, {tx, hy + 22 * i, std::max(0.0f, right - tx), 22}, col(app.c->label));
+    app.drawnLabels.push_back({card.title, card.title, {r.x, r.y, r.w, header.h}});
+    if (!card.chip.empty()) {
+        const float lastW = std::ceil(cv.measure(header.lines.back(), t::kTitle2));
+        if (header.chipBelow)  // under the title, where beside it there is no room
+            badge(tx, hy + 22 * header.lines.size() + 5, card.chipTone, card.chip, r.right() - kPad - tx);
+        else
+            badge(tx + lastW + 12, hy + 1, card.chipTone, card.chip, right - (tx + lastW + 12));
+    }
+    cv.fill({r.x, r.y + header.h, r.w, 2}, col(section_color(card.section)));  // the rule in the section's colour
     app.drawingSection = card.title;
-    Body body(r.x + kPad, r.y + kHeaderH + 2 + kPad, r.w - 2 * kPad, true);
+    Body body(r.x + kPad, r.y + header.h + 2 + kPad, r.w - 2 * kPad, true);
     card.body(body);
     app.drawingSection.clear();
 }

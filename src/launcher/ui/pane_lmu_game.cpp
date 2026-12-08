@@ -87,8 +87,9 @@ void stepper_row(Body& b, std::size_t i, const std::wstring& label, const std::w
         label + L": " + shown + L". " + help);
 }
 
-// A setting's row: a switch, a stepper or a pop-up; read only (its value) while LMU runs; a note when LMU's file lacks it.
-void setting_row(Body& b, std::size_t i) {
+// A setting's row: a switch, a stepper or a pop-up (`popupW` wide: the card's one width); read only (its value) while LMU
+// runs; a note when LMU's file lacks it.
+void setting_row(Body& b, std::size_t i, float popupW) {
     const ls::Def& d = ls::defs()[i];
     const std::wstring label = tr(d.label), help = tr(d.help);
     if (!app.lmuGame.present[i]) {
@@ -114,8 +115,7 @@ void setting_row(Body& b, std::size_t i) {
     }
     std::vector<std::wstring> items;
     lmu_game_items(setting_ctl(i), items);
-    b.popup(setting_ctl(i), label, value_name(d, value), items);
-    b.note(help);
+    b.popup_help(setting_ctl(i), label, value_name(d, value), items, help, popupW);
 }
 
 // The VR FOV scale (Config_DX11_VR.ini VRFOVScaling): anything but 100% x 100% and Sim-QVFR can't compose LMU's views.
@@ -176,10 +176,22 @@ Card files_card() {
 Card group_card(int group) {
     Card c{Tab::Game, tr(ls::kGroups[group]), Applies::NextLaunch};
     c.body = [group](Body& b) {
+        const auto in_card = [group](std::size_t i) {
+            return ls::defs()[i].group == group && ls::shown(ls::defs()[i]) && file_ok(ls::defs()[i].file);
+        };
+        // One width for the card's pop-ups (its widest item's, at least 160), so their edges line up down the card.
+        float popupW = 160;
+        for (std::size_t i = 0; i < ls::defs().size(); ++i)
+            if (in_card(i) && ls::defs()[i].kind != ls::Kind::Toggle && ls::defs()[i].kind != ls::Kind::Stepper) {
+                std::vector<std::wstring> items;
+                lmu_game_items(setting_ctl(i), items);
+                popupW = std::max(popupW, popup_width(items.data(), static_cast<int>(items.size()), 160));
+            }
+        popupW = std::min(popupW, std::floor(b.width() * 0.55f));
         bool any = false;
         for (std::size_t i = 0; i < ls::defs().size(); ++i)
-            if (ls::defs()[i].group == group && ls::shown(ls::defs()[i]) && file_ok(ls::defs()[i].file)) {
-                setting_row(b, i);
+            if (in_card(i)) {
+                setting_row(b, i, popupW);
                 any = true;
             }
         if (group == ls::kVrGroup && app.lmuGame.configOk) {

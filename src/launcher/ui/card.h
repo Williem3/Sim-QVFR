@@ -46,6 +46,10 @@ public:
     // A choice from a list: the label and a pop-up button.
     void popup(Ctl id, const std::wstring& label, const std::wstring& value, const std::vector<std::wstring>& items,
                Applies applies = Applies::None);
+    // A pop-up with its help: the help wrapped right under the label (as a switch's), the pop-up beside them, top-aligned
+    // and `controlW` wide (one width for every pop-up of a card, so their edges line up).
+    void popup_help(Ctl id, const std::wstring& label, const std::wstring& value, const std::vector<std::wstring>& items,
+                    const std::wstring& help, float controlW);
     // A label with one line of text under it and buttons trailing (a DLL: Choose…).
     void buttons(const std::wstring& label, const std::wstring& text, const std::vector<std::pair<Ctl, std::wstring>>& list,
                  Applies applies = Applies::None);
@@ -73,6 +77,9 @@ public:
     void group(const std::wstring& text);
     // Space and a thin line between groups of rows.
     void divider();
+    // A panel's section: its heading (headline), then its rows in a card of their own (surface, the group radius), a
+    // thin line between each two (inset by the card's padding).
+    void boxed(const std::wstring& title, const std::function<void(Body&)>& rows);
     // Anything else, `h` high, drawn by `paint` at its rect.
     void custom(float h, const std::function<void(const Rect&)>& paint);
     // `parent`'s dependent rows: on, they show (sliding open for a moment after it turned on); off, nothing, and their
@@ -99,6 +106,7 @@ private:
     bool draw_;
     float h_ = 0;
     bool first_ = true;
+    bool rules_ = false;  // a line in each gap between rows (boxed())
 };
 
 // A card: its section, title, when its settings apply (None: per row), its body, and what Reset this card does
