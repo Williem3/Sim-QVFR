@@ -824,7 +824,7 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                                     !m.updatesProblem.empty()             ? trf(L"None offered: {why}.", {{L"why", m.updatesProblem}})
                                     : newer                               ? trf(L"Version {version} is available.", {{L"version", it->second.version}}) + from
                                     : tooOld != app.modNeedsNewerCore.end() ? tooOld->second
-                                    : !app.modsChecked                    ? tr(L"Not checked yet: Check for updates.")
+                                    : !app.modsChecked                    ? tr(L"Not checked yet.")  // nothing here to click
                                     : failed != app.modUpdateErrors.end() ? trf(L"Couldn’t check: {why}.", {{L"why", failed->second}})
                                     : it != app.modReleases.end()         ? tr(L"Up to date.") + from
                                                                           : tr(L"None released yet.") + from;
