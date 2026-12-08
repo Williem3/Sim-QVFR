@@ -23,6 +23,7 @@ param(
     # Tab order, English dark: the window comes to the front), languages (the 10 other languages, dark), replay.
     [string[]]$Passes = @('dumps', 'tab', 'languages', 'replay'),
     [string[]]$Games = @(),  # only these rail indices, "3,7" (a quick trial); empty: every game
+    [string[]]$Only = @(),   # the languages pass for only these ("ru,tr"): captures with their own -Root run side by side
     # The scale the launcher draws at, in percent, whatever the display's (0: the display's): screenshots of one client
     # size are then always the same pixels, so captures from different displays pair up. 150: 1440 x 900 is 2160 x 1350.
     [int]$Scale = 150,
@@ -31,6 +32,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # powershell -File passes "a,b" as one string: split lists here
 $Passes = @($Passes | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $kit = $PSScriptRoot
 $repo = (Resolve-Path (Join-Path $kit '..\..')).Path
 
@@ -252,7 +254,7 @@ if ($Capture) {
         }
     }
     if ($Passes -contains 'languages') {
-        foreach ($lang in $Languages) {
+        foreach ($lang in ($Languages | Where-Object { $Only.Count -eq 0 -or $Only -contains $_ })) {
             Invoke-Pass $stage $run $lang 'dark' {
                 param($s)
                 $cap = New-Object UiParity.Capture
