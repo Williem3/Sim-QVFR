@@ -31,7 +31,9 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr uint32_t kSlots = 3;           // shared texture slots: the game writes one while the mirror reads another
+// Shared texture slots: copies waiting for their frame's xrEndFrame (frame generation: two threads' at once), the one
+// the mirror is reading, and one to write.
+constexpr uint32_t kSlots = 4;
 constexpr int64_t kStatsMs = 30000;      // the periodic "kept up" lines
 constexpr int64_t kSettingsMs = 500;     // [mirror] re-read
 constexpr wchar_t kWindowClass[] = L"SimQvfrMirror";
@@ -73,17 +75,19 @@ struct ChainInfo {
     uint32_t width = 0, height = 0, samples = 1, arraySize = 1, mips = 1;
     uint64_t usage = 0;
     uint32_t acquired = UINT32_MAX;            // the image index last acquired
+    uint32_t released = UINT32_MAX;            // the image index last released (what an xrEndFrame shows)
     std::vector<void*> images;                 // ID3D11Texture2D* or ID3D12Resource*, the runtime's
     bool enumerated = false;
 };
 
-struct Source {  // the first projection layer of the last xrEndFrame the runtime got
-    bool valid = false;
-    XrSwapchain chain[2]{};
-    XrRect2Di rect[2]{};
-    uint32_t arrayIndex[2]{};
-    XrFovf fov[2]{};
-    XrQuaternionf orientation[2]{};
+// Where an eye's final image sat the last time a chain was submitted with it (the first projection layer the runtime
+// got). With frame generation the eye alternates between chains (the layer's output for real frames, frame gen's own
+// chain for the generated ones), each with its own rectangle, so each chain keeps its own.
+struct EyeSub {
+    XrRect2Di rect{};
+    uint32_t arrayIndex = 0;
+    XrFovf fov{};
+    XrQuaternionf orientation[2]{};  // both eyes' (the crop's centre: the head's forward)
 };
 
 struct Real {  // the runtime's functions the wrappers call
@@ -95,11 +99,9 @@ struct Real {  // the runtime's functions the wrappers call
     PFN_xrEndFrame EndFrame = nullptr;
 } real;
 
-std::mutex chainsMutex;  // chains, source
+std::mutex chainsMutex;  // chains, eyeSubs
 std::map<XrSwapchain, ChainInfo> chains;
-Source source;
-XrSwapchain sourceLogged[2]{};
-XrRect2Di rectLogged[2]{};
+std::map<XrSwapchain, EyeSub> eyeSubs[2];
 
 // Read by the game's threads on every release: whether a copy is wanted at all (the mirror is on and has an output).
 std::atomic<bool> wanted{false};
@@ -113,7 +115,7 @@ struct Published {  // under pubMutex
     uint32_t width = 0, height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN, viewFormat = DXGI_FORMAT_UNKNOWN;
     HANDLE slots[kSlots]{};
-    HANDLE written = nullptr;            // the game's fence: value n = slot (n - 1) % kSlots holds frame n
+    HANDLE written = nullptr;            // the game's fence: value n = frame n submitted (its slot: `latest`)
     HANDLE readFence = nullptr;          // the mirror's fence (it makes it): value n = done reading frame n
     uint32_t readGeneration = 0;
     LUID adapter{};
@@ -122,8 +124,9 @@ struct Published {  // under pubMutex
 };
 std::mutex pubMutex;
 Published pub;
-std::atomic<uint64_t> latest{0};  // the newest frame written (fence value)
-HANDLE frameEvent = nullptr;      // set after each copy
+// The newest frame submitted: its fence value << 8 | its slot.
+std::atomic<uint64_t> latest{0};
+HANDLE frameEvent = nullptr;  // set after each frame published
 
 // ---- the game's side ----
 
@@ -137,6 +140,8 @@ struct GameSide {  // under gameMutex (the game's release calls; session create 
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocators[kSlots];
     ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> copyFence;  // the layer's own: when a slot's allocator is free again
+    uint64_t copyValue = 0, slotCopyValue[kSlots]{};
     // the slots
     uint32_t width = 0, height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN, viewFormat = DXGI_FORMAT_UNKNOWN;
@@ -146,7 +151,14 @@ struct GameSide {  // under gameMutex (the game's release calls; session create 
     ComPtr<ID3D11Fence> f11;
     ComPtr<ID3D12Fence> f12;
     HANDLE fenceHandle = nullptr;
-    uint64_t value = 0;  // the last value signalled
+    uint64_t value = 0;            // the last value signalled (frames published)
+    uint64_t slotValue[kSlots]{};  // the frame each slot holds (0: none, or a copy not submitted)
+    uint32_t nextSlot = 0;
+    struct Pending {  // a copy made at a release, published at the xrEndFrame that submits that image
+        uint32_t slot = 0, index = 0, arrayIndex = 0;
+        XrRect2Di rect{};
+    };
+    std::map<XrSwapchain, Pending> pending;
     // the mirror's read fence, opened here
     uint32_t readGeneration = 0;
     ComPtr<ID3D11Fence> read11;
@@ -154,7 +166,7 @@ struct GameSide {  // under gameMutex (the game's release calls; session create 
     bool broken = false;  // a creation failed: no more copies this session (logged once)
     bool msaaLogged = false, cropLogged = false;
     // stats since the last line
-    uint64_t copies = 0, behind = 0, busy = 0;
+    uint64_t copies = 0, published = 0, dropped = 0, noSlot = 0;
     int64_t cpuTicks = 0, cpuMaxTicks = 0, statsAt = 0;
 };
 std::mutex gameMutex;
@@ -189,10 +201,10 @@ void close_handle(HANDLE& h) {
 
 // Everything the slots hold (the caller holds gameMutex). The mirror thread reopens from the next generation.
 void game_release_slots() {
-    if (game.api == Api::D3D12 && game.f12 && game.value) {  // the GPU done with the last copy first
-        if (game.f12->GetCompletedValue() < game.value) {
+    if (game.api == Api::D3D12 && game.copyFence && game.copyValue) {  // the GPU done with the last copy first
+        if (game.copyFence->GetCompletedValue() < game.copyValue) {
             HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (done && SUCCEEDED(game.f12->SetEventOnCompletion(game.value, done)))
+            if (done && SUCCEEDED(game.copyFence->SetEventOnCompletion(game.copyValue, done)))
                 WaitForSingleObject(done, 1000);
             if (done)
                 CloseHandle(done);
@@ -202,7 +214,9 @@ void game_release_slots() {
         game.t11[i].Reset();
         game.t12[i].Reset();
         close_handle(game.handles[i]);
+        game.slotValue[i] = 0;
     }
+    game.pending.clear();
     game.width = game.height = 0;
 }
 
@@ -331,6 +345,8 @@ bool game_start(const XrBaseInStructure* binding) {
         if (SUCCEEDED(hr))
             hr = game.list->Close();
         if (SUCCEEDED(hr))
+            hr = game.d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&game.copyFence));
+        if (SUCCEEDED(hr))
             hr = game.d12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&game.f12));
         if (SUCCEEDED(hr))
             hr = game.d12->CreateSharedHandle(game.f12.Get(), nullptr, GENERIC_ALL, nullptr, &game.fenceHandle);
@@ -393,32 +409,55 @@ void game_stats(int64_t now) {
     }
     if (now - game.statsAt < qpc_ms(kStatsMs))
         return;
-    logf("mirror: game side, last %.0f s: %llu frames copied, %llu skipped (the mirror still reading that slot), %llu "
-         "skipped (the GPU still on that slot's last copy); copy CPU avg %.3f ms, max %.3f ms",
+    logf("mirror: game side, last %.0f s: %llu copies at release, %llu published (submitted as the eye's final image), "
+         "%llu dropped (released but not what the frame submitted), %llu skipped (no free slot: the mirror behind); "
+         "copy CPU avg %.3f ms, max %.3f ms",
          ms_of(now - game.statsAt) / 1000.0, static_cast<unsigned long long>(game.copies),
-         static_cast<unsigned long long>(game.behind), static_cast<unsigned long long>(game.busy),
+         static_cast<unsigned long long>(game.published), static_cast<unsigned long long>(game.dropped),
+         static_cast<unsigned long long>(game.noSlot),
          game.copies ? ms_of(game.cpuTicks) / static_cast<double>(game.copies) : 0.0, ms_of(game.cpuMaxTicks));
-    game.copies = game.behind = game.busy = 0;
+    game.copies = game.published = game.dropped = game.noSlot = 0;
     game.cpuTicks = game.cpuMaxTicks = 0;
     game.statsAt = now;
 }
 
-// Called by the release wrapper, before the runtime gets the image back: copy the crop if `chain` holds the wanted
-// eye's final image.
-void game_copy(XrSwapchain chain) {
+// A slot to copy into for `chain` (the caller holds gameMutex), or kSlots if none is free. Free: no other chain's copy
+// waiting in it, the mirror done reading the frame it held (or that frame long superseded: the mirror reads only the
+// newest), and on D3D12 its command allocator back from the GPU. The game never waits for one.
+uint32_t game_free_slot(XrSwapchain chain) {
+    const uint64_t readDone = game_read_done();
+    for (uint32_t tries = 0; tries < kSlots; ++tries) {
+        const uint32_t slot = (game.nextSlot + tries) % kSlots;
+        bool held = false;
+        for (const auto& [c, p] : game.pending)
+            held |= c != chain && p.slot == slot;
+        if (held)
+            continue;
+        const uint64_t v = game.slotValue[slot];
+        if (v && readDone < v && v + kSlots - 1 > game.value)
+            continue;
+        if (game.api == Api::D3D12 && game.copyFence->GetCompletedValue() < game.slotCopyValue[slot])
+            continue;
+        game.nextSlot = (slot + 1) % kSlots;
+        return slot;
+    }
+    return kSlots;
+}
+
+// The release wrapper, before the runtime gets the image back: if `chain` has held the wanted eye's final image,
+// copy that crop of image `index` (the one being released) into a free slot. It's published only if the xrEndFrame that
+// follows submits this very image at this place (game_publish); a release that isn't submitted (frame gen letting an
+// image go unused) is dropped. D3D11 also copies at xrEndFrame when the place changed (mirror_end_frame).
+void game_copy(XrSwapchain chain, uint32_t index) {
     const int eye = eyeWanted.load(std::memory_order_relaxed);
-    XrRect2Di rect;
-    uint32_t arrayIndex;
-    XrFovf fov;
-    XrQuaternionf orientation[2];
+    EyeSub sub;
     ChainInfo info;
     void* image = nullptr;
     {
         std::lock_guard guard(chainsMutex);
-        if (!source.valid || source.chain[eye] != chain)
-            return;
+        auto where = eyeSubs[eye].find(chain);
         auto it = chains.find(chain);
-        if (it == chains.end() || it->second.acquired == UINT32_MAX)
+        if (where == eyeSubs[eye].end() || it == chains.end() || index == UINT32_MAX)
             return;
         ChainInfo& c = it->second;
         if (!c.enumerated) {
@@ -443,15 +482,14 @@ void game_copy(XrSwapchain chain) {
                  static_cast<void*>(chain), c.width, c.height, static_cast<unsigned>(c.images.size()),
                  static_cast<int>(c.format), c.samples, c.arraySize, static_cast<unsigned long long>(c.usage));
         }
-        if (c.acquired >= c.images.size())
+        if (index >= c.images.size())
             return;
-        image = c.images[c.acquired];
-        info = c;
-        rect = source.rect[eye];
-        arrayIndex = source.arrayIndex[eye];
-        fov = source.fov[eye];
-        orientation[0] = source.orientation[0];
-        orientation[1] = source.orientation[1];
+        image = c.images[index];
+        info.format = c.format;
+        info.samples = c.samples;
+        info.mips = c.mips;
+        info.acquired = index;
+        sub = where->second;
     }
     std::lock_guard guard(gameMutex);
     if (game.broken || game.api == Api::None || !image)
@@ -463,9 +501,11 @@ void game_copy(XrSwapchain chain) {
         return;
     }
     const int64_t start = qpc_now();
+    const XrRect2Di& rect = sub.rect;
+    const XrFovf& fov = sub.fov;
     float tx = 0, ty = 0;
     auto q = [](const XrQuaternionf& o) { return MirrorQuat{o.x, o.y, o.z, o.w}; };
-    if (!mirror_forward_in_eye(q(orientation[eye]), q(orientation[0]), q(orientation[1]), tx, ty))
+    if (!mirror_forward_in_eye(q(sub.orientation[eye]), q(sub.orientation[0]), q(sub.orientation[1]), tx, ty))
         tx = ty = 0;
     const MirrorFov f{fov.angleLeft, fov.angleRight, fov.angleUp, fov.angleDown};
     const MirrorBox box = mirror_crop(f, static_cast<uint32_t>(rect.extent.width),
@@ -480,52 +520,42 @@ void game_copy(XrSwapchain chain) {
         return;
     }
     DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
-    uint32_t mips = info.mips, arraySize = info.arraySize;
+    uint32_t mips = info.mips;
     if (game.api == Api::D3D11) {
         D3D11_TEXTURE2D_DESC d{};
         static_cast<ID3D11Texture2D*>(image)->GetDesc(&d);
         resourceFormat = d.Format;
         mips = d.MipLevels;
-        arraySize = d.ArraySize;
     } else {
         const D3D12_RESOURCE_DESC d = static_cast<ID3D12Resource*>(image)->GetDesc();
         resourceFormat = d.Format;
         mips = d.MipLevels;
-        arraySize = d.DepthOrArraySize;
     }
-    if (relogCrop.exchange(false)) {
+    if (relogCrop.exchange(false))
         logf("mirror: eye %s from chain %p: rect %d,%d %dx%d array %u, image format %d (view %d), FOV L%.1f R%.1f U%.1f "
              "D%.1f deg, head forward at %.3f,%.3f in the eye: crop %ux%u at %d,%d (%d deg, 16:9)",
              eye ? "right" : "left", static_cast<void*>(chain), rect.offset.x, rect.offset.y, rect.extent.width,
-             rect.extent.height, arrayIndex, static_cast<int>(resourceFormat), static_cast<int>(info.format),
+             rect.extent.height, sub.arrayIndex, static_cast<int>(resourceFormat), static_cast<int>(info.format),
              fov.angleLeft * 57.2958f, fov.angleRight * 57.2958f, fov.angleUp * 57.2958f, fov.angleDown * 57.2958f, tx,
              ty, box.width, box.height, box.x, box.y, fovWanted.load());
-    }
     if (!game_make_slots(box.width, box.height, resourceFormat, info.format))
         return;
     game_open_read_fence();
-    const uint64_t n = game.value + 1;
-    const uint32_t slot = static_cast<uint32_t>((n - 1) % kSlots);
-    // The slot's last frame (n - kSlots) must be read by now, or this frame isn't copied: the game never waits.
-    if (n > kSlots && game_read_done() < n - kSlots) {
-        ++game.behind;
+    const uint32_t slot = game_free_slot(chain);
+    if (slot >= kSlots) {
+        game.pending.erase(chain);
+        ++game.noSlot;
         game_stats(qpc_now());
         return;
     }
-    const UINT srcSub = arrayIndex * mips;  // mip 0 of that array slice
+    const UINT srcSub = sub.arrayIndex * mips;  // mip 0 of that array slice
     const int32_t left = rect.offset.x + box.x, top = rect.offset.y + box.y;
     if (game.api == Api::D3D11) {
         const D3D11_BOX b{static_cast<UINT>(left), static_cast<UINT>(top), 0, static_cast<UINT>(left) + box.width,
                           static_cast<UINT>(top) + box.height, 1};
         game.ctx->CopySubresourceRegion(game.t11[slot].Get(), 0, 0, 0, 0, static_cast<ID3D11Texture2D*>(image),
                                         srcSub, &b);
-        game.ctx->Signal(game.f11.Get(), n);
     } else {
-        if (n > kSlots && game.f12->GetCompletedValue() < n - kSlots) {  // that slot's allocator still in flight
-            ++game.busy;
-            game_stats(qpc_now());
-            return;
-        }
         auto* src = static_cast<ID3D12Resource*>(image);
         ID3D12CommandAllocator* allocator = game.allocators[slot].Get();
         allocator->Reset();
@@ -549,17 +579,54 @@ void game_copy(XrSwapchain chain) {
         game.list->Close();
         ID3D12CommandList* lists[] = {game.list.Get()};
         game.queue->ExecuteCommandLists(1, lists);
-        game.queue->Signal(game.f12.Get(), n);
+        game.queue->Signal(game.copyFence.Get(), ++game.copyValue);
+        game.slotCopyValue[slot] = game.copyValue;
     }
-    (void)arraySize;
-    game.value = n;
-    latest.store(n, std::memory_order_release);
-    SetEvent(frameEvent);
+    game.slotValue[slot] = 0;  // holds a copy not yet submitted
+    game.pending[chain] = {slot, info.acquired, sub.arrayIndex, rect};
     const int64_t end = qpc_now();
     ++game.copies;
     game.cpuTicks += end - start;
     game.cpuMaxTicks = std::max(game.cpuMaxTicks, end - start);
     game_stats(end);
+}
+
+// At xrEndFrame, before the runtime gets it: the wanted eye's image is in `chain`, image `released`, at `rect`. If the
+// copy made at its release is of that image and place, the frame is published: the shared fence signalled on the
+// game's queue (after the copy) and the mirror woken. Every real and every generated frame that reaches the headset is
+// published this way, in order; none is shown twice or skipped by the tap itself.
+enum class Publish { Done, NoCopy, Mismatch, Off };
+Publish game_publish(XrSwapchain chain, uint32_t released, const XrRect2Di& rect, uint32_t arrayIndex, bool last) {
+    std::lock_guard guard(gameMutex);
+    if (game.broken || game.api == Api::None)
+        return Publish::Off;
+    auto it = game.pending.find(chain);
+    if (it == game.pending.end())
+        return Publish::NoCopy;
+    const GameSide::Pending p = it->second;
+    if (p.index != released || p.arrayIndex != arrayIndex || std::memcmp(&p.rect, &rect, sizeof(rect))) {
+        game.pending.erase(it);
+        // D3D11 copies again now (the image stays readable on the game's context); D3D12 drops the frame.
+        if (last || game.api != Api::D3D11)
+            ++game.dropped;
+        return Publish::Mismatch;
+    }
+    game.pending.erase(it);
+    const uint64_t n = ++game.value;
+    if (game.api == Api::D3D11)
+        game.ctx->Signal(game.f11.Get(), n);
+    else
+        game.queue->Signal(game.f12.Get(), n);
+    game.slotValue[p.slot] = n;
+    ++game.published;
+    latest.store(n << 8 | p.slot, std::memory_order_release);
+    SetEvent(frameEvent);
+    return Publish::Done;
+}
+
+bool game_is_d3d11() {
+    std::lock_guard guard(gameMutex);
+    return game.api == Api::D3D11 && !game.broken;
 }
 
 // ---- the wrappers ----
@@ -585,8 +652,12 @@ XrResult XRAPI_CALL mirror_destroy_swapchain(XrSwapchain chain) {
     {
         std::lock_guard guard(chainsMutex);
         chains.erase(chain);
-        if (source.chain[0] == chain || source.chain[1] == chain)
-            source.valid = false;
+        eyeSubs[0].erase(chain);
+        eyeSubs[1].erase(chain);
+    }
+    {
+        std::lock_guard guard(gameMutex);
+        game.pending.erase(chain);
     }
     return real.DestroySwapchain(chain);
 }
@@ -602,8 +673,14 @@ XrResult XRAPI_CALL mirror_acquire(XrSwapchain chain, const XrSwapchainImageAcqu
 }
 
 XrResult XRAPI_CALL mirror_release(XrSwapchain chain, const XrSwapchainImageReleaseInfo* info) {
+    uint32_t released = UINT32_MAX;
+    {
+        std::lock_guard guard(chainsMutex);
+        if (auto it = chains.find(chain); it != chains.end())
+            released = it->second.released = it->second.acquired;
+    }
     if (wanted.load(std::memory_order_relaxed))
-        game_copy(chain);
+        game_copy(chain, released);
     return real.ReleaseSwapchainImage(chain, info);
 }
 
@@ -613,32 +690,49 @@ XrResult XRAPI_CALL mirror_end_frame(XrSession session, const XrFrameEndInfo* in
         for (uint32_t i = 0; i < info->layerCount && !proj; ++i)
             if (info->layers[i] && info->layers[i]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION)
                 proj = reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[i]);
-        std::lock_guard guard(chainsMutex);
         if (proj && proj->viewCount >= 2) {
-            source.valid = true;
-            for (int e = 0; e < 2; ++e) {
-                const XrCompositionLayerProjectionView& v = proj->views[e];
-                source.chain[e] = v.subImage.swapchain;
-                source.rect[e] = v.subImage.imageRect;
-                source.arrayIndex[e] = v.subImage.imageArrayIndex;
-                source.fov[e] = v.fov;
-                source.orientation[e] = v.pose.orientation;
+            const int eye = eyeWanted.load(std::memory_order_relaxed);
+            const XrCompositionLayerProjectionView& v = proj->views[eye];
+            uint32_t released = UINT32_MAX;
+            bool newChain = false;
+            size_t chainsSeen = 0;
+            {
+                std::lock_guard guard(chainsMutex);
+                for (int e = 0; e < 2; ++e) {
+                    const XrCompositionLayerProjectionView& view = proj->views[e];
+                    auto [where, added] = eyeSubs[e].try_emplace(view.subImage.swapchain);
+                    EyeSub& sub = where->second;
+                    if (e == eye)
+                        newChain = added || std::memcmp(&sub.rect, &view.subImage.imageRect, sizeof(XrRect2Di)) != 0;
+                    sub.rect = view.subImage.imageRect;
+                    sub.arrayIndex = view.subImage.imageArrayIndex;
+                    sub.fov = view.fov;
+                    sub.orientation[0] = proj->views[0].pose.orientation;
+                    sub.orientation[1] = proj->views[1].pose.orientation;
+                }
+                chainsSeen = eyeSubs[eye].size();
+                if (auto it = chains.find(v.subImage.swapchain); it != chains.end())
+                    released = it->second.released;
+            }
+            if (newChain && wanted.load(std::memory_order_relaxed)) {
+                // Frame generation shows as a second chain here (its generated frames' own), each logged once.
+                logf("mirror: the %s eye's final image is in chain %p rect %d,%d %dx%d array %u (%zu chains seen for "
+                     "it: 2 with frame generation, real and generated frames)",
+                     eye ? "right" : "left", static_cast<void*>(v.subImage.swapchain), v.subImage.imageRect.offset.x,
+                     v.subImage.imageRect.offset.y, v.subImage.imageRect.extent.width,
+                     v.subImage.imageRect.extent.height, v.subImage.imageArrayIndex, chainsSeen);
+                relogCrop.store(true);
             }
             if (wanted.load(std::memory_order_relaxed)) {
-                const int e = eyeWanted.load(std::memory_order_relaxed);
-                if (source.chain[e] != sourceLogged[e] || std::memcmp(&source.rect[e], &rectLogged[e], sizeof(XrRect2Di))) {
-                    sourceLogged[e] = source.chain[e];
-                    rectLogged[e] = source.rect[e];
-                    logf("mirror: the runtime's projection layer: %s eye in chain %p rect %d,%d %dx%d array %u (%u "
-                         "layers in the frame)",
-                         e ? "right" : "left", static_cast<void*>(source.chain[e]), source.rect[e].offset.x,
-                         source.rect[e].offset.y, source.rect[e].extent.width, source.rect[e].extent.height,
-                         source.arrayIndex[e], info->layerCount);
-                    relogCrop.store(true);  // the next copy logs its crop again
+                const XrSwapchainSubImage& si = v.subImage;
+                const Publish p = game_publish(si.swapchain, released, si.imageRect, si.imageArrayIndex, false);
+                // D3D11: a frame whose place differs from the chain's last (frame gen warping to another size in the
+                // same chain), or a chain's first frame, is copied here instead, so none is lost.
+                if ((p == Publish::Mismatch || p == Publish::NoCopy) && game_is_d3d11()) {
+                    game_copy(si.swapchain, released);
+                    game_publish(si.swapchain, released, si.imageRect, si.imageArrayIndex, true);
                 }
             }
-        } else {
-            source.valid = false;
         }
     }
     return real.EndFrame(session, info);
@@ -701,7 +795,7 @@ struct Mirror {  // the mirror thread's own
     SpoutSender spout;
     bool spoutFailed = false;
     // stats
-    uint64_t drawn = 0, presents = 0, spoutFrames = 0;
+    uint64_t drawn = 0, skipped = 0, presents = 0, spoutFrames = 0;
     int64_t presentTicks = 0, presentMaxTicks = 0, statsAt = 0;
     bool deviceFailed = false;
 };
@@ -1047,12 +1141,13 @@ void mirror_stats(Mirror& m, int64_t now) {
     }
     if (now - m.statsAt < qpc_ms(kStatsMs))
         return;
-    logf("mirror: mirror side, last %.0f s: %llu frames drawn, %llu window presents (avg %.2f ms, max %.2f ms "
-         "blocked in Present), %llu Spout frames",
-         ms_of(now - m.statsAt) / 1000.0, static_cast<unsigned long long>(m.drawn),
+    logf("mirror: mirror side, last %.0f s: %llu frames drawn, %llu newer than the last drawn but passed over (the "
+         "window's monitor slower than the headset), %llu window presents (avg %.2f ms, max %.2f ms blocked in Present), "
+         "%llu Spout frames",
+         ms_of(now - m.statsAt) / 1000.0, static_cast<unsigned long long>(m.drawn), static_cast<unsigned long long>(m.skipped),
          static_cast<unsigned long long>(m.presents), m.presents ? ms_of(m.presentTicks) / m.presents : 0.0,
          ms_of(m.presentMaxTicks), static_cast<unsigned long long>(m.spoutFrames));
-    m.drawn = m.presents = m.spoutFrames = 0;
+    m.drawn = m.skipped = m.presents = m.spoutFrames = 0;
     m.presentTicks = m.presentMaxTicks = 0;
     m.statsAt = now;
 }
@@ -1110,10 +1205,13 @@ void mirror_thread_main() {
         wanted.store(outputs, std::memory_order_relaxed);
         if (!outputs || !mirror_open_slots(m))
             continue;
-        const uint64_t v = latest.load(std::memory_order_acquire);
-        if (v <= m.shown)
+        const uint64_t packed = latest.load(std::memory_order_acquire);
+        const uint64_t v = packed >> 8;
+        const uint32_t slot = static_cast<uint32_t>(packed & 0xff);
+        if (v <= m.shown || slot >= kSlots)
             continue;
-        const uint32_t slot = static_cast<uint32_t>((v - 1) % kSlots);
+        if (m.shown)
+            m.skipped += v - m.shown - 1;  // frames published while the mirror was busy (it shows only the newest)
         m.ctx->Wait(m.written.Get(), v);  // on the GPU: the game's copy of frame v done
         const bool encode = is_srgb(m.viewFormat) || is_float(m.viewFormat) || !s.unormSrgb;
         ID3D11ShaderResourceView* nullSrv = nullptr;
@@ -1204,7 +1302,8 @@ void mirror_session_destroyed() {
         game_side() = GameSide{};
     }
     std::lock_guard c(chainsMutex);
-    source = Source{};
+    eyeSubs[0].clear();
+    eyeSubs[1].clear();
     relogCrop.store(true);
 }
 

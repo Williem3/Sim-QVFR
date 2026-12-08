@@ -4,11 +4,13 @@
 // core, so it works with anti-cheat on and for every game, whatever its mod does.
 //
 // How: the layer's calls below it (xrCreateSwapchain, xrAcquire/ReleaseSwapchainImage, xrEndFrame) are wrapped, so
-// the game's own swapchains and the layer's output chains are seen alike. xrEndFrame says which swapchain and
-// rectangle each eye's final image is in; when that swapchain is next released, one GPU copy of the crop goes into a
-// shared texture (3 slots, a shared fence) on the game's queue. A thread of the mirror's own, with its own D3D11
-// device on the same GPU, draws the newest slot into the window and the Spout texture. The game never waits on it: a
-// slot the mirror is still reading is skipped.
+// the game's own swapchains and the layer's output chains are seen alike. Each xrEndFrame says which swapchain and
+// rectangle each eye's final image is in, remembered per swapchain (frame generation submits real and generated frames
+// from different chains, or different images of one). When such a swapchain's image is released, one GPU copy of the
+// crop goes into a free shared slot on the game's queue; the xrEndFrame that submits that very image publishes it (a
+// shared fence signalled, the mirror woken), so every frame the headset gets, real or generated, reaches the mirror in
+// order, and an image released but never submitted never does. A thread of the mirror's own, with its own D3D11 device
+// on the same GPU, draws the newest published slot into the window and the Spout texture. The game never waits on it.
 #pragma once
 
 #include "xr.h"
