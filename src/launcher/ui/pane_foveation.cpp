@@ -277,7 +277,7 @@ float readouts_card(float x, float y, float w, bool draw) {
     h += readout(x, y + h, w, tr(L"Headset"), known ? dims(ro.runtime) : dash, draw) + 6;
     h += readout(x, y + h, w, tr(L"Periphery view"), known ? dims(ro.outer) : dash, draw) + 6;
     h += readout(x, y + h, w, tr(L"Focus view"), known ? dims(ro.focus) : dash, draw) + 6;
-    h += readout(x, y + h, w, tr(L"Center sharpness"),
+    h += readout(x, y + h, w, tr(L"Centre sharpness"),
                  ro.centerPpd > 0 ? std::to_wstring(std::lround(ro.centerPpd)) + L" PPD" : dash, draw);
     h += t::kSpace3;
     if (draw)

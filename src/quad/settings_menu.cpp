@@ -45,7 +45,7 @@ constexpr Spec kSpecs[] = {
     spec_of(MenuItem::Sharpening, I18N(L"Sharpening"), kSharpenPercent),
     spec_of(MenuItem::TextureMatch, I18N(L"Periphery texture match"), kPeripheryTextureMatch),
     // The Colour page (color_grade.h): the switch, exposure in tenths of a stop, the rest in percent.
-    spec_of(MenuItem::ColorOn, I18N(L"Color correction"), kColorCorrection),
+    spec_of(MenuItem::ColorOn, I18N(L"Colour correction"), kColorCorrection),
     spec_of(MenuItem::ColorExposure, I18N(L"Exposure"), kColorExposure),
     spec_of(MenuItem::ColorBrightness, I18N(L"Brightness"), kColorBrightness),
     spec_of(MenuItem::ColorContrast, I18N(L"Contrast"), kColorContrast),
@@ -63,7 +63,7 @@ constexpr Spec kSpecs[] = {
     spec_of(MenuItem::CarLightReflections, I18N(L"Lacquer reflections"), kCarLightReflections),
     spec_of(MenuItem::CarLightHeadlights, I18N(L"Headlight highlights"), kCarLightHeadlights),
     spec_of(MenuItem::CarLightGround, I18N(L"Shadows on the ground"), kCarLightGround),
-    spec_of(MenuItem::CarLightNightVision, I18N(L"Night vision color"), kCarLightNightVision),
+    spec_of(MenuItem::CarLightNightVision, I18N(L"Night vision colour"), kCarLightNightVision),
     spec_of(MenuItem::EyeOff, I18N(L"Eye off"), kEyeOff),  // [quad] eye_off: none, left, right
     // Steps of kFocusQuadDistances.
     {MenuItem::FocusQuadDistance, I18N(L"Focus quad distance"), 0, kFocusQuadSteps - 1, 1},
@@ -175,7 +175,7 @@ constexpr Spec kSpecs[] = {
     {MenuItem::HeadVision, I18N(L"Vision"), 0, 0, 0},
     {MenuItem::HeadShowcase, I18N(L"Showcase"), 0, 0, 0},
     {MenuItem::HeadCpu, L"CPU", 0, 0, 0},
-    {MenuItem::HeadColor, I18N(L"Color"), 0, 0, 0},
+    {MenuItem::HeadColor, I18N(L"Colour"), 0, 0, 0},
     {MenuItem::HeadCarLight, I18N(L"Game Lighting Enhancement"), 0, 0, 0},
 };
 
@@ -581,7 +581,7 @@ std::wstring page_name(const SettingsMenu& menu, MenuPage page, const Words& w, 
     }
     switch (page) {
     case MenuPage::Foveation: return w.t(I18N(L"Foveation"));
-    case MenuPage::Color: return w.t(I18N(L"Color"));
+    case MenuPage::Color: return w.t(I18N(L"Colour"));
     case MenuPage::View: return w.t(I18N(L"View"));
     case MenuPage::Headset: return w.t(I18N(L"Headset"));
     case MenuPage::Game: return w.t(I18N(L"Perf. Enhancers"));  // (Willie's name for it; the launcher's tab stays Game)

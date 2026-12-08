@@ -95,10 +95,10 @@ constexpr Help kHelp[] = {
     {I18N(L"Shadows on the ground"),
      I18N(L"Darkens the track and walls under and beside the cars, and casts soft floodlight shadows, so the cars sit on "
      L"the ground. Measured at High on an RTX 5070 Ti: about 0.2 ms of GPU time in a quiet scene, 0.55 ms in race traffic.")},
-    {I18N(L"Night vision color"),
+    {I18N(L"Night vision colour"),
      I18N(L"As eyes do at night, dark areas lose their colour and turn slightly blue while lit areas keep theirs. A "
      L"matter of taste, off by default. Measured on an RTX 5070 Ti: about 0.03 ms of GPU time.")},
-    {I18N(L"Color correction"),
+    {I18N(L"Colour correction"),
      I18N(L"Adjusts the picture in the headset: exposure, brightness, contrast and saturation, for a game that looks too "
      L"dark, washed out or dull in your headset. Sim-QVFR applies it as it composes the views, the periphery and the "
      L"focus area alike, so the focus area never stands out; it costs almost no GPU time and changes while you drive. "
@@ -362,7 +362,7 @@ constexpr Help kHelp[] = {
      L"you draw on the preview (click the area to add a point, drag one to move it, right-click one to remove it); trace "
      L"your windscreen, say, then place it with Vertical and Horizontal position. To hide the area’s edge, raise "
      L"Feather.")},
-    {I18N(L"Outline color"), I18N(L"The outline’s colour in the headset. It shows while Show focus outline is on.")},
+    {I18N(L"Outline colour"), I18N(L"The outline’s colour in the headset. It shows while Show focus outline is on.")},
     {I18N(L"nvngx_dlss.dll"),
      I18N(L"The DLSS Sim-QVFR uses: the one it includes (NVIDIA’s), or another you choose, a newer one from a game, say (DLSS 310 "
      L"or newer). Use included goes back. Applies at the next launch.")},

@@ -324,11 +324,11 @@ Card help_card() {
             m.note(tr(kReportZipPublic));
         });
         // No GitHub account, or asked for the logs alone: other ways, behind a More.
-        b.more(tr(L"other ways to share"), {tr(L"Export logs"), tr(L"Copy summary"), tr(L"Open logs folder")},
+        b.more(tr(L"other ways to share"), {tr(L"Export logs"), tr(L"Copy summary"), tr(L"Open the logs folder")},
                [](Body& m) {
             m.actions({{kDiagExport, tr(L"Save the logs as a zip")},
                        {kDiagCopy, tr(L"Copy summary")},
-                       {kDiagLogs, tr(L"Open logs folder")}});
+                       {kDiagLogs, tr(L"Open the logs folder")}});
             m.note(tr(L"No GitHub account? Save the logs as a zip and send it where you ask for help, with a few words "
                       L"on what happened."));
         });

@@ -200,12 +200,12 @@ Card resolution_card() {
 // Colour correction (quad/color_grade.h): the headset image's exposure, brightness, contrast and saturation, the
 // periphery and the focus views alike; the headset menu's Color page holds the same.
 Card color_card() {
-    Card c{Tab::Picture, tr(L"Color"), Applies::Live};
+    Card c{Tab::Picture, tr(L"Colour"), Applies::Live};
     c.body = [](Body& b) {
         const ColorGrade& g = app.s.grade;
-        b.toggle(kGradeOn, tr(L"Color correction"), g.on,
+        b.toggle(kGradeOn, tr(L"Colour correction"), g.on,
                  g.on ? tr(L"The headset image’s exposure, brightness, contrast and saturation.") : tr(L"Off"));
-        b.reveal(kGradeOn, g.on, tr(L"Color correction"),
+        b.reveal(kGradeOn, g.on, tr(L"Colour correction"),
                  {tr(L"Exposure"), tr(L"Brightness"), tr(L"Contrast"), tr(L"Saturation")}, [](Body& r) {
             const ColorGrade& cg = app.s.grade;
             r.slider({kGradeExposure, tr(L"Exposure"), cg.exposure, L" EV", L"", true});
@@ -243,7 +243,7 @@ Card night_cars_card() {
         b.reveal(kNightOn, l.on && !flowOff, tr(L"Game Lighting Enhancement"),
                  {tr(L"Quality"), tr(L"Fill light"), tr(L"Ambient occlusion"), tr(L"Highlights"), tr(L"Paint gloss"),
                   tr(L"Smoothing"), tr(L"Floodlight shadows"), tr(L"Paint detail"), tr(L"Lacquer reflections"),
-                  tr(L"Headlight highlights"), tr(L"Shadows on the ground"), tr(L"Night vision color")},
+                  tr(L"Headlight highlights"), tr(L"Shadows on the ground"), tr(L"Night vision colour")},
                  [](Body& r) {
             const CarLighting& cl = app.s.carLight;
             std::vector<std::wstring> items;
@@ -262,7 +262,7 @@ Card night_cars_card() {
                      tr(L"Other cars’ headlights shine on the paint as the floodlights do."));
             r.toggle(kNightGround, tr(L"Shadows on the ground"), cl.ground,
                      tr(L"The cars’ shadows on the track and walls around them."));
-            r.toggle(kNightVision, tr(L"Night vision color"), cl.nightVision,
+            r.toggle(kNightVision, tr(L"Night vision colour"), cl.nightVision,
                      tr(L"The dark loses its colour and turns a little blue, as eyes see at night."));
             r.note(tr(L"Quality sets how finely each effect is worked out, not which are on: Low takes a quarter to a "
                       L"third less GPU time than High. Game Lighting Enhancement itself starts at the next launch; "
@@ -277,7 +277,7 @@ Card night_cars_card() {
 
 void outline_color_row(Body& b) {
     b.custom(32, [](const Rect& r) {
-        const std::wstring label = tr(L"Outline color");
+        const std::wstring label = tr(L"Outline colour");
         const float sw = segmented_width();
         // Cut with an ellipsis before the help icon and the segments (help, hits and labels keep the full text).
         const float labelW = std::max(0.0f, std::min(r.w / 2, r.w - sw - 30));
@@ -378,7 +378,7 @@ Card foveation_card() {
         b.divider();
         b.toggle(kOutline, tr(L"Show focus outline"), s.outline,
                  s.outline ? tr(L"Its edge in the headset, to see where it is.") : tr(L"Off"));
-        b.reveal(kOutline, s.outline, tr(L"Show focus outline"), {tr(L"Outline color")}, outline_color_row);
+        b.reveal(kOutline, s.outline, tr(L"Show focus outline"), {tr(L"Outline colour")}, outline_color_row);
     };
     c.reset = [](Settings& s) {
         const Settings d;

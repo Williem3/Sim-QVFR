@@ -231,7 +231,7 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b, 
             return color_exposure_text(g.exposure) + L", " + color_percent_text(g.brightness) + L" / " +
                    color_percent_text(g.contrast) + L" / " + color_percent_text(g.saturation);
         };
-        values(I18N(L"Color correction"), grade(a.grade), grade(b.grade));
+        values(I18N(L"Colour correction"), grade(a.grade), grade(b.grade));
     }
     {
         const auto eye = [](int v) {
