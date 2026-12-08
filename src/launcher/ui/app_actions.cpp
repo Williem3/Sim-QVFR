@@ -554,7 +554,7 @@ void start_launch();
 }  // namespace
 
 void launch() {
-    if (!game_available(games::launcher_game())) {  // a nightly with no game mod installed yet: Choose Games
+    if (!game_available(games::launcher_game())) {  // a nightly with no game mod installed yet: Choose games
         open_game_picker();
         return;
     }
@@ -597,7 +597,7 @@ void launch() {
     Sheet s;
     s.title = trf(L"Launch {game} anyway?", {{L"game", game_name()}});
     s.text = trf(L"The launch checks found:\n{problems}", {{L"problems", problems}});
-    s.buttons = {tr(L"Show Checks"), tr(L"Launch Anyway")};
+    s.buttons = {tr(L"Show checks"), tr(L"Launch anyway")};
     s.focus = 0;
     s.danger = true;
     s.done = [](int button, const std::wstring&) {

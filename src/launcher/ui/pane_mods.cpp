@@ -315,7 +315,7 @@ void approve(size_t i) {
                      L"plays. It never runs while a game’s anti-cheat is active, and can’t be allowed online.",
                      {{L"mod", m.name}}) +
                  L"\n\n" + s.text;
-        s.buttons = {tr(L"Cancel"), tr(L"I Understand, Approve")};
+        s.buttons = {tr(L"Cancel"), tr(L"I understand, approve")};
     }
     s.focus = 0;
     s.danger = true;
@@ -824,7 +824,7 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                                     !m.updatesProblem.empty()             ? trf(L"None offered: {why}.", {{L"why", m.updatesProblem}})
                                     : newer                               ? trf(L"Version {version} is available.", {{L"version", it->second.version}}) + from
                                     : tooOld != app.modNeedsNewerCore.end() ? tooOld->second
-                                    : !app.modsChecked                    ? tr(L"Not checked yet: Check for Updates.")
+                                    : !app.modsChecked                    ? tr(L"Not checked yet: Check for updates.")
                                     : failed != app.modUpdateErrors.end() ? trf(L"Couldn’t check: {why}.", {{L"why", failed->second}})
                                     : it != app.modReleases.end()         ? tr(L"Up to date.") + from
                                                                           : tr(L"None released yet.") + from;
@@ -1018,20 +1018,20 @@ void mod_details_overlay() {
     clip_hits_since(firstHit, body);
     cv.pop_clip();
     scroll_marks(body, app.modDetailScroll, app.modDetailScrollMax, app.c->bg, card.right() - pad / 2 - 1.5f);
-    // Footer: Remove Mod… leading; View Source and the main button trailing.
+    // Footer: Remove mod… leading; View source and the main button trailing.
     const float fy = card.bottom() - footerH;
     cv.line(card.x, fy + 0.5f, card.right(), fy + 0.5f, col(app.c->separator), 1);
     const float by = fy + (footerH - t::kControlHeight) / 2;
     {  // Sim-QVFR's own too: into mods\.backup (remove_mod)
-        const std::wstring label = tr(L"Remove Mod…");
+        const std::wstring label = tr(L"Remove mod…");
         button(kModDetailRemove, {card.x + pad - 8, by, button_width(label), t::kControlHeight}, label, Btn::Danger);
     }
     const bool approveFirst = m.error.empty() && st.approvable && st.offline.trust != ModTrust::Community;
-    const std::wstring main = approveFirst ? (st.approval.sha256.empty() ? tr(L"Approve…") : tr(L"Approve Again…")) : tr(L"Done");
+    const std::wstring main = approveFirst ? (st.approval.sha256.empty() ? tr(L"Approve…") : tr(L"Approve again…")) : tr(L"Done");
     float bx = card.right() - pad - button_width(main);
     button(approveFirst ? kModDetailApprove : kModDetailClose, {bx, by, button_width(main), t::kControlHeight}, main, Btn::Primary);
     if (!m.source.empty()) {
-        const std::wstring label = tr(L"View Source");
+        const std::wstring label = tr(L"View source");
         const float bw = button_width(label);
         bx -= bw + 8;
         const Rect r{bx, by, bw, t::kControlHeight};
@@ -1735,13 +1735,13 @@ bool mods_press(Ctl id, int option) {
 float settings_pane(float x, float y, float w, bool draw) {
     ensure_read();
     Body b(x, y, w, draw);
-    // Header: "Mods" and what approval means; Rescan, Open Folder, Check for Updates, Add Mod… trailing.
+    // Header: "Mods" and what approval means; Rescan, Open the folder, Check for updates, Add mod… trailing.
     const std::wstring title = tr(L"Mods");
     const std::wstring intro = tr(L"Mods from anyone other than Sim-QVFR stay off until you approve them.");
     const std::vector<Body::ButtonSpec> tools = {{kModsReload, tr(L"Rescan"), Btn::Secondary, kIconReset},
-                                                 {kModsOpenFolder, tr(L"Open Folder"), Btn::Secondary, kIconFolder},
-                                                 {kModsCheck, tr(L"Check for Updates"), Btn::Secondary},
-                                                 {kModsAdd, tr(L"Add Mod…"), Btn::Primary, kIconPlus}};
+                                                 {kModsOpenFolder, tr(L"Open the folder"), Btn::Secondary, kIconFolder},
+                                                 {kModsCheck, tr(L"Check for updates"), Btn::Secondary},
+                                                 {kModsAdd, tr(L"Add mod…"), Btn::Primary, kIconPlus}};
     float toolsW = 0;
     for (const Body::ButtonSpec& s : tools)
         toolsW += button_width(s.label) + (s.icon ? 24.0f : 0.0f) + (toolsW > 0 ? 6.0f : 0.0f);
@@ -1854,7 +1854,7 @@ float settings_pane(float x, float y, float w, bool draw) {
                   app.installing ? app.installProgress.step
                                  : tr(L"Installs the Sim-QVFR release before this one over it, from GitHub. About’s Go "
                                       L"back undoes it."),
-                  kGoStable, tr(L"Go Back…"));
+                  kGoStable, tr(L"Go back…"));
     });
     // The drop zone: a zip dropped anywhere on the window adds it; a click chooses one. Room under it to the end.
     b.custom(56 + t::kSpace4, [](const Rect& whole) {
@@ -1932,7 +1932,7 @@ bool mod_game_card(Card& card) {
             b.chip(1, tr(L"Patches game code: offline only, never while an anti-cheat runs"));
         if (!m.source.empty())
             b.action(tr(L"Source code"), m.source + (m.license.empty() ? L"" : L" (" + m.license + L")"),
-                     static_cast<Ctl>(kModSource0 + static_cast<int>(index)), tr(L"View Source"));
+                     static_cast<Ctl>(kModSource0 + static_cast<int>(index)), tr(L"View source"));
     };
     return true;
 }

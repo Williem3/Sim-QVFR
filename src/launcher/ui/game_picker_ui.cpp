@@ -448,7 +448,7 @@ void game_picker_overlay() {
     reader_text({card.x + pad, fy + 10, inner, 20}, later);
     const float by = fy + 40;
     if (app.gamesIndex == 2 && !app.gamesInstalling) {
-        const std::wstring found = tr(L"Select Found Games");
+        const std::wstring found = tr(L"Select found games");
         button(kPickerSelectFound, {card.x + pad, by, button_width(found), t::kControlHeight}, found, Btn::Secondary);
     }
     const int n = ticked_count();
@@ -469,7 +469,7 @@ void game_picker_overlay() {
         reader_text(r, main);
     }
     if (!app.gamesInstalling) {
-        const std::wstring skip = anyFailed ? tr(L"Close") : tr(L"Skip for Now");
+        const std::wstring skip = anyFailed ? tr(L"Close") : tr(L"Skip for now");
         const float sw = button_width(skip);
         bx -= sw + 8;
         button(kPickerSkip, {bx, by, sw, t::kControlHeight}, skip, Btn::Ghost);

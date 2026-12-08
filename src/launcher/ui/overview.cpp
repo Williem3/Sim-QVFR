@@ -236,7 +236,7 @@ float game_panel(float x, float y, float w, bool draw) {
         const std::wstring title = tr(L"No game yet");
         const std::wstring text = tr(L"Sim-QVFR adds each game as a mod of its own. Choose the games you play: they come "
                                      L"into the rail, ready to launch.");
-        const std::wstring choose = tr(L"Choose Games");
+        const std::wstring choose = tr(L"Choose games");
         const float titleH = cv.measure_height(title, kGameTitle, inner);
         const float textH = cv.measure_height(text, t::kCallout, inner);
         const float h = kPad + titleH + 10 + textH + 16 + t::kControlHeight + kPad;
@@ -782,7 +782,7 @@ float overview_page(float x, float y, float w, bool draw) {
         const std::wstring hello =
             game_available(games::launcher_game())
                 ? tr(L"You’re set. Pick your game on the left, then press Launch. Changes here save as you make them.")
-                : tr(L"No games yet: press Choose Games to pick the games you play, or add them in Settings > Mods.");
+                : tr(L"No games yet: press Choose games to pick the games you play, or add them in Settings > Mods.");
         const float th = app.canvas.measure_height(hello, t::kBody, rw - 2 * kTilePad - 8);
         const Rect r{rx, ry, rw, th + 2 * 12};
         if (draw) {

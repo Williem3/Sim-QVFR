@@ -608,7 +608,7 @@ void topbar(float W) {
     // A nightly with no game mod installed yet: the button chooses games (the picker) instead of launching one.
     const bool noGames = !running && !game_available(games::launcher_game());
     const std::wstring launchFull = running   ? trf(L"{game} is running", {{L"game", short_name()}})
-                                    : noGames ? tr(L"Choose Games")
+                                    : noGames ? tr(L"Choose games")
                                               : trf(L"Launch {game}", {{L"game", short_name()}});
     std::wstring launchLabel = launchFull;  // without the game's name when there's no room (its tip keeps it)
     float launchPad = 20;  // Launch's side padding

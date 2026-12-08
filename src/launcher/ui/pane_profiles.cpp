@@ -210,7 +210,7 @@ void paste_profile() {
         Sheet s;
         s.title = trf(L"Use {name} now?", {{L"name", name}});
         s.text = tr(L"It’s in Your profiles. Using it sets the picture to what it holds.");
-        s.buttons = {tr(L"Not Now"), tr(L"Use It")};
+        s.buttons = {tr(L"Not now"), tr(L"Use it")};
         s.done = [name](int button, const std::wstring&) {
             if (button == 1)
                 use_profile(name);

@@ -76,7 +76,7 @@ Refreshed every 2 s and on every launch (`preflight.cpp`). Each check shows a ti
 | Launch checks | Included nvngx_dlss.dll missing / chosen one isn't there / DLSS older than 310 / ready · Open DLSS | info + button | `[dlss] folder` | — | LMU, DLSS on | — | Game › Launch checks; the fix opens Picture › DLSS |
 | Launch checks | No eye tracking at the last launch · Open Foveation | info + button | runtime.ini `eye_tracking` | — | Eye tracked on | — | Game › Launch checks; the fix opens Picture › Foveation |
 | Launch checks | Badge in the action bar: first problem "· N more" | info | — | — | Warn/Bad | — | Top bar status (click → Game › Launch checks) |
-| Launch | "Launch <game> anyway?" sheet: Show Checks / Launch Anyway | button | — | — | A check with `confirm` | — | Kept (sheet) |
+| Launch | "Launch <game> anyway?" sheet: Show checks / Launch anyway | button | — | — | A check with `confirm` | — | Kept (sheet) |
 
 ## 3. Profiles
 
@@ -319,7 +319,7 @@ All stay, restyled with the new tokens.
 
 | Where from | Title | Buttons |
 |---|---|---|
-| Launch | Launch <game> anyway? (lists the checks) | Show Checks / Launch Anyway |
+| Launch | Launch <game> anyway? (lists the checks) | Show checks / Launch anyway |
 | Profiles | Save current settings (Name field) | Cancel / Save |
 | Profiles | Choose another name | OK |
 | Profiles | Replace <name>? | Cancel / Replace |

@@ -196,8 +196,8 @@ enum Ctl {
     kModsCheck, kModsAdd, kGoStable, kImportSettings, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
     // A mod's Details… (its window over the Settings panel: pane_mods.cpp show_details).
     kModDetails0, kModDetailsLast = kModDetails0 + 7,
-    // The Details window's own: close (and Done), Technical details, Copy the hash, Show in Explorer, View Source,
-    // Remove Mod…, Approve…, Open on the Game tab.
+    // The Details window's own: close (and Done), Technical details, Copy the hash, Show in Explorer, View source,
+    // Remove mod…, Approve…, Open on the Game tab.
     kModDetailClose, kModDetailTech, kModDetailCopy, kModDetailFolder, kModDetailSource, kModDetailRemove, kModDetailApprove,
     kModDetailSettings,
     // The game picker (game_picker_ui.cpp, a nightly's first start): a mod's tick and its Retry (+ its row), Select found
@@ -929,7 +929,7 @@ bool game_picker_press(Ctl id, int option);
 void close_game_picker(bool skipped);
 // The picker opened again on request (Launch with no game yet): the same window, picked already set.
 void open_game_picker();
-// Settings > Mods' "More games from Sim-QVFR": the mods index read once a session (or again on Check for Updates), the
+// Settings > Mods' "More games from Sim-QVFR": the mods index read once a session (or again on Check for updates), the
 // group drawn into the Settings panel.
 void read_games_index();
 // The rows again from the index last read (a mod installed, removed or gone back), without reading it again.
