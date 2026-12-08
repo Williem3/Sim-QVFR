@@ -145,6 +145,9 @@ void button(Ctl id, const Rect& r, const std::wstring& label, Btn style, const c
     // panel's background (a clear hover draws its own).
     if ((style == Btn::Secondary || style == Btn::Support) && !drawn)
         app.canvas.stroke(r, col(app.c->control_border), 1, radius);
+    // A tinted button's pale fill is close to a card too: a 1px edge in its blue.
+    if (style == Btn::Tint && !drawn)
+        app.canvas.stroke(r, col(app.c->accent_fill), 1, radius);
     t::TypeStyle textStyle = style == Btn::Launch ? kPrimaryLabel : kButtonLabel;
     // A label wider than the button (a longer language in a fixed-width button) is a size smaller, then a half more;
     // still too wide, on two lines where the button is tall enough for them; only then cut. The hit keeps it whole.

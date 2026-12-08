@@ -1738,8 +1738,8 @@ float settings_pane(float x, float y, float w, bool draw) {
     // Header: "Mods" and what approval means; Rescan, Open Folder, Check for Updates, Add Mod… trailing.
     const std::wstring title = tr(L"Mods");
     const std::wstring intro = tr(L"Mods from anyone other than Sim-QVFR stay off until you approve them.");
-    const std::vector<Body::ButtonSpec> tools = {{kModsReload, tr(L"Rescan"), Btn::Ghost, kIconReset},
-                                                 {kModsOpenFolder, tr(L"Open Folder"), Btn::Ghost, kIconFolder},
+    const std::vector<Body::ButtonSpec> tools = {{kModsReload, tr(L"Rescan"), Btn::Secondary, kIconReset},
+                                                 {kModsOpenFolder, tr(L"Open Folder"), Btn::Secondary, kIconFolder},
                                                  {kModsCheck, tr(L"Check for Updates"), Btn::Secondary},
                                                  {kModsAdd, tr(L"Add Mod…"), Btn::Primary, kIconPlus}};
     float toolsW = 0;
