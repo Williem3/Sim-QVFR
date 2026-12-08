@@ -20,8 +20,20 @@ param(
     [string]$Root = 'E:\Development\ReverseEngineer\sim-qvfr-local\launcher-ui',
     [string]$Seed = "$env:LOCALAPPDATA\Programs\Sim-QVFR",
     # Passes to run (all by default): dumps (English dark and light: tree dumps and screenshots), tab (the keyboard's
-    # Tab order, English dark: the window comes to the front), languages (the 10 other languages, dark), replay.
+    # Tab order, English dark: the window comes to the front, so only with -Interactive), languages (the 10 other
+    # languages, dark), replay.
     [string[]]$Passes = @('dumps', 'tab', 'languages', 'replay'),
+    # The Tab walk takes the foreground and the keyboard for a few minutes: only when the PC is left alone for it.
+    [switch]$Interactive,
+    # Up to this many captures side by side (each in its own stage under <Root>\par\, its own launcher, never the
+    # focus), merged into the run: English dark, English light, the replay and the languages in pairs. 0: one after
+    # the other.
+    [int]$Parallel = 0,
+    # In-between rounds: English at 1440 x 900 only, the replay, the Tab walk (with -Interactive) and only the languages
+    # whose lang\<code>.ini changed since -Since (a git ref; none: all). The final proof stays the full capture.
+    [switch]$Quick,
+    [string]$Since = '',
+    [string[]]$Themes = @('dark', 'light'),  # the dumps pass's themes (a parallel capture's part)
     [string[]]$Games = @(),  # only these rail indices, "3,7" (a quick trial); empty: every game
     [string[]]$Only = @(),   # the languages pass for only these ("ru,tr"): captures with their own -Root run side by side
     # The scale the launcher draws at, in percent, whatever the display's (0: the display's): screenshots of one client
@@ -33,6 +45,8 @@ $ErrorActionPreference = 'Stop'
 # powershell -File passes "a,b" as one string: split lists here
 $Passes = @($Passes | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$Themes = @($Themes | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+if (-not $Interactive) { $Passes = @($Passes | Where-Object { $_ -ne 'tab' }) }
 $kit = $PSScriptRoot
 $repo = (Resolve-Path (Join-Path $kit '..\..')).Path
 
@@ -73,6 +87,7 @@ $GameProcesses = @('Le Mans Ultimate', 'acs', 'AssettoCorsa', 'AC2-Win64-Shippin
                    'X-Plane')
 $ShotLanguages = @('zh-CN', 'de', 'ru')
 $Sizes = @(@(1024, 768), @(1440, 900), @(1920, 1080))
+if ($Quick) { $Sizes = @(, @(1440, 900)) }
 
 function Import-Kit {
     if (-not ('UiParity.Session' -as [type])) {
@@ -214,9 +229,73 @@ if ($Capture) {
     $stats = [ordered]@{}
     $unreached = New-Object 'System.Collections.Generic.List[string]'
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    if ($Quick -and $Passes -contains 'languages' -and $Only.Count -eq 0 -and $Since) {
+        $changed = @(& git -C $repo -c safe.directory=* diff --name-only $Since HEAD -- lang 2>$null |
+                     ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) } | Where-Object { $Languages -contains $_ })
+        $Only = if ($changed.Count) { $changed } else { @('none') }
+        Write-Log $run "quick: languages whose strings changed since $Since`: $($changed -join ', ')"
+    }
+    if ($Parallel -gt 0) {
+        # The parts, each a capture of its own (this script again) under <Root>\par\<part>, then merged into $run.
+        $langs = @($Languages | Where-Object { $Only.Count -eq 0 -or $Only -contains $_ })
+        $parts = New-Object 'System.Collections.Generic.List[object]'
+        if ($Passes -contains 'dumps') { foreach ($t in $Themes) { $parts.Add(@("en-$t", @('-Passes', 'dumps', '-Themes', $t))) } }
+        if ($Passes -contains 'replay') { $parts.Add(@('replay', @('-Passes', 'replay'))) }
+        if ($Passes -contains 'languages') {
+            for ($i = 0; $i -lt $langs.Count; $i += 2) {
+                $pair = @($langs[$i..([Math]::Min($i + 1, $langs.Count - 1))])
+                $parts.Add(@(($pair -join '+'), @('-Passes', 'languages', '-Only', ($pair -join ','))))
+            }
+        }
+        $running = New-Object 'System.Collections.Generic.List[object]'
+        $queue = New-Object 'System.Collections.Generic.Queue[object]'
+        foreach ($p in $parts) { $queue.Enqueue($p) }
+        $parRoot = Join-Path $Root 'par'
+        while ($queue.Count -gt 0 -or $running.Count -gt 0) {
+            while ($queue.Count -gt 0 -and $running.Count -lt $Parallel) {
+                $p = $queue.Dequeue()
+                $proot = Join-Path $parRoot $p[0]
+                if (Test-Path $proot) { Remove-Item -LiteralPath $proot -Recurse -Force }
+                New-Item -ItemType Directory -Force $proot | Out-Null
+                $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Capture', '-Build', $buildFolder,
+                       '-Name', 'part', '-Root', $proot, '-Seed', $Seed, '-Scale', $Scale) + $p[1]
+                if ($Games.Count) { $a += @('-Games', ($Games -join ',')) }
+                if ($NoShots) { $a += '-NoShots' }
+                if ($Quick) { $a += '-Quick' }
+                $proc = Start-Process powershell -ArgumentList $a -WindowStyle Hidden -PassThru `
+                    -RedirectStandardOutput (Join-Path $proot 'out.log') -RedirectStandardError (Join-Path $proot 'err.log')
+                $running.Add([object[]]@($p[0], $proc, $proot))
+                Write-Log $run "part $($p[0]) started"
+            }
+            Start-Sleep -Seconds 5
+            for ($k = $running.Count - 1; $k -ge 0; --$k) {
+                $r = $running[$k]
+                if (-not $r[1].HasExited) { continue }
+                $running.RemoveAt($k)
+                $part = Join-Path $r[2] 'run-part'
+                foreach ($d in 'dumps', 'geometry', 'shots', 'replay') {
+                    if (Test-Path (Join-Path $part $d)) { Copy-Tree (Join-Path $part $d) (Join-Path $run $d) }
+                }
+                if (Test-Path (Join-Path $part 'replay-skipped.txt')) { Copy-Item (Join-Path $part 'replay-skipped.txt') $run }
+                $md = if (Test-Path (Join-Path $part 'capture.md')) { Get-Content (Join-Path $part 'capture.md') } else { @() }
+                foreach ($l in $md) {
+                    if ($l -match '^- (\S+): (\d+ (states|recorded).*)$') { $stats[$Matches[1]] = $Matches[2] }
+                }
+                $notes = $false
+                foreach ($l in $md) {
+                    if ($l -match '^## (Not reached|Stopped by the kit)') { $notes = $true; continue }
+                    if ($l -match '^## ') { $notes = $false }
+                    if ($notes -and $l -match '^- ' -and $l -notmatch '^- nothing') { $unreached.Add("$($r[0]): " + $l.Substring(2)) }
+                }
+                if (-not (Test-Path (Join-Path $part 'capture.md'))) { $unreached.Add("$($r[0]): the part stopped (see $($r[2])\err.log)") }
+                Write-Log $run "part $($r[0]) done (exit $($r[1].ExitCode); $([int]$sw.Elapsed.TotalMinutes) min)"
+            }
+        }
+        $Passes = @($Passes | Where-Object { $_ -eq 'tab' })  # the parts did the rest; the Tab walk, if asked, here
+    }
 
     if ($Passes -contains 'dumps') {
-        foreach ($theme in 'dark', 'light') {
+        foreach ($theme in $Themes) {
             Invoke-Pass $stage $run 'en' $theme {
                 param($s)
                 $cap = New-Object UiParity.Capture

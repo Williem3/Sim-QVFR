@@ -20,6 +20,12 @@ process its DPI changed (WM_DPICHANGED, as a move to another monitor does), so a
 (1440 x 900 at 150%: 2160 x 1350) and captures made on different displays pair up. Windows' scale settings are never
 touched; `-Scale 0` keeps the display's.
 
+Faster: `-Parallel 6` runs the capture's parts side by side, each in its own stage under `<Root>\par\` with its own
+launcher (English dark, English light, the replay, the languages in pairs), and merges them into the run: about 25 min
+instead of 90. `-Quick -Since <git ref>` is for rounds in between: English at 1440 x 900 only, the replay, and only the
+languages whose `lang\<code>.ini` changed since that ref; the final proof stays the full capture. The Tab walk takes the
+foreground and the keyboard for a few minutes, so it runs only with `-Interactive` (with the PC left alone for it).
+
 Never a game: each launcher the kit starts is shown without the keyboard focus (a key typed for another window never
 reaches it: its Return is Launch), a watchdog stops at once any process it starts and `capture.md` lists it, Launch is
 never pressed, and the Tab walk (the one pass that brings its window to the front) waits while a game runs.
