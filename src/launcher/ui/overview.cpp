@@ -98,46 +98,47 @@ double target_hz() { return app.runtime.session.refreshHz > 0 ? app.runtime.sess
 
 // ---- The game's panel ----------------------------------------------------------------------------
 
-// The profile: the three presets of this foveated mode as segments, then Custom as a button of its own that opens the
-// profile menu (saved profiles and more), so the three that apply at once read apart from the one that opens a list:
-// beside them where their names fit at the segments' size, else under them (profile_height). Custom in use: its button
-// in the chosen segment's ink. Too narrow for the names even alone (a longer language), the presets are a size down, then
-// each gets its share by its name's width and the name is cut ("…"). Still one control for the keyboard and a screen
-// reader (kOverviewProfile, Custom its option 3).
+// The profile: the three presets of this foveated mode as segments across the whole row, and Custom as a button of its
+// own that opens the profile menu (saved profiles and more), at the right end of the "Profile" label's row above them, so
+// the three that apply at once read apart from the one that opens a list, and the presets keep one row in every language
+// (Custom beside them left too little room for their names in English, German and Russian, and fell onto a row of its
+// own). Custom in use: its button in the chosen segment's ink. Too narrow for the names (a longer language), the presets
+// are a size down, then each gets its share by its name's width and the name is cut ("…"). Still one control for the
+// keyboard and a screen reader (kOverviewProfile, Custom its option 3).
+constexpr float kProfileLabelH = 28;  // the label's row: Custom's button (28 high) at its right end
 struct ProfileLayout {
-    Rect track, custom;
+    Rect label, track, custom;
     float h = 0;
 };
 ProfileLayout profile_layout(float x, float y, float w, const std::vector<std::wstring>& items) {
-    Canvas& cv = app.canvas;
-    const size_t presets = items.size() - 1;
-    // Custom's button: its name and chevron, as wide as they need (and no more than a third of the control).
-    const float customW = std::min(std::floor(w / 3), std::ceil(cv.measure(items.back(), kSegment)) + 24 + kChevronW);
-    float natural = 0;  // the presets' names at the segments' size (12), never a size down to sit beside Custom
-    for (size_t i = 0; i < presets; ++i)
-        natural += std::ceil(cv.measure(items[i], kSegment)) + 12;
-    const bool stacked = natural > w - customW - 8 - 4 - 2 * (presets - 1);
-    if (stacked)
-        return {{x, y, w, 34}, {x, y + 34 + 6, customW, 34}, 34 + 6 + 34};
-    return {{x, y, w - customW - 8, 34}, {x + w - customW, y, customW, 34}, 34};
+    // Custom's button: its name and chevron, as wide as they need (and no more than half the row, the label's room).
+    const float customW = std::min(std::floor(w / 2), std::ceil(app.canvas.measure(items.back(), kSegment)) + 24 + kChevronW);
+    const float trackY = y + kProfileLabelH + 6;
+    return {{x, y, w - customW - 8, kProfileLabelH}, {x, trackY, w, 34}, {x + w - customW, y, customW, kProfileLabelH},
+            kProfileLabelH + 6 + 34};
 }
 
+// The label's row and the presets' under it.
 float profile_height(float w) {
     std::vector<std::wstring> items;
     choice_items(kOverviewProfile, items);
-    return items.empty() ? 34 : profile_layout(0, 0, w, items).h;
+    return items.empty() ? 14 + 8 + 34 : profile_layout(0, 0, w, items).h;
 }
 
+// The "Profile" label, Custom at the end of its row, the presets under them, in r (profile_height high).
 void profile_segments(const Rect& r) {
     Canvas& cv = app.canvas;
     std::vector<std::wstring> items;
     const int selected = choice_items(kOverviewProfile, items);
-    if (items.empty())
+    if (items.empty()) {
+        cv.text(tr(L"Profile"), t::kFootnote, {r.x, r.y, r.w, 14}, col(app.c->label_muted));
         return;
+    }
     const size_t presets = items.size() - 1;
     const std::wstring& customName = items.back();
     const ProfileLayout layout = profile_layout(r.x, r.y, r.w, items);
     const Rect track = layout.track, custom = layout.custom;
+    cv.text(fit(tr(L"Profile"), t::kFootnote, layout.label.w), t::kFootnote, layout.label, col(app.c->label_muted));
     cv.fill(track, col(app.c->segment_track), t::kRadiusControl);
     const float room = track.w - 4 - 2 * (presets - 1);
     const auto measure_all = [&](const t::TypeStyle& style, std::vector<float>& widths) {
@@ -296,10 +297,7 @@ float game_panel(float x, float y, float w, bool draw) {
         reader_text(head, trf(L"Selected game: {game}", {{L"game", name}}), 1);
     }
     float by = y + headH + kPad;
-    // The profile and what the picture is.
-    if (draw)
-        cv.text(tr(L"Profile"), t::kFootnote, {x + kPad, by, inner, 14}, col(app.c->label_muted));
-    by += 14 + 8;
+    // The profile (its label and Custom on a row, the presets under them) and what the picture is.
     const float profileH = profile_height(inner);
     if (draw)
         profile_segments({x + kPad, by, inner, profileH});
