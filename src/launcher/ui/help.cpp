@@ -426,6 +426,9 @@ constexpr Help kHelp[] = {
     {I18N(L"Right"), I18N(L"Raises the selected value in the headset menu.")},
     {I18N(L"Overlay"), I18N(L"Turns the performance overlay on or off.")},
     {I18N(L"Clock"), I18N(L"Shows or hides the clock.")},
+    {I18N(L"QVFR on / off, to compare"),
+     I18N(L"Switches the game, live, between Sim-QVFR’s picture and the game’s own rendering at full size, so you can compare "
+     L"the same corner both ways.")},
     {I18N(L"24-hour clock"),
      I18N(L"Shows the time as 21:47 instead of 9:47 PM, on the clock’s card and the performance overlay’s. Changes live.")},
     {I18N(L"Helmet visor"), I18N(L"Steps the helmet’s visor: closed, half, open.")},
