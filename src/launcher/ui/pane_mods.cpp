@@ -1747,21 +1747,45 @@ float settings_pane(float x, float y, float w, bool draw) {
         toolsW += button_width(s.label) + (s.icon ? 24.0f : 0.0f) + (toolsW > 0 ? 6.0f : 0.0f);
     const float titleW = std::ceil(app.canvas.measure(title, t::kHeadline));
     const bool oneLine = w - toolsW >= titleW + 16;  // the buttons on the title's line, else on their own under it
+    // Under the title, the buttons in rows that stop at the panel's edge (a longer language): a button that doesn't fit
+    // starts the next row, each row after the first aligned right.
+    std::vector<Rect> places;
+    {
+        float bx = oneLine ? w - toolsW : 0, by = oneLine ? 0 : t::kControlHeight + 8;
+        size_t rowStart = 0;
+        const auto align_right = [&](size_t from) {
+            if (from == 0 || from >= places.size())
+                return;
+            const float shift = w - places.back().right();
+            for (size_t k = from; k < places.size(); ++k)
+                places[k].x += shift;
+        };
+        for (const Body::ButtonSpec& s : tools) {
+            const float bw = button_width(s.label) + (s.icon ? 24.0f : 0.0f);
+            if (!oneLine && bx > 0 && bx + bw > w) {
+                align_right(rowStart);
+                rowStart = places.size();
+                bx = 0;
+                by += t::kControlHeight + 6;
+            }
+            places.push_back({bx, by, bw, t::kControlHeight});
+            bx += bw + 6;
+        }
+        align_right(rowStart);
+    }
     const float introH = app.canvas.measure_height(intro, t::kCallout, w);
     const float lineH = t::kControlHeight;
-    const float headH = lineH + (oneLine ? 0 : 8 + t::kControlHeight) + 2 + introH;
+    const float buttonsB = places.empty() ? lineH : places.back().bottom();
+    const float headH = std::max(lineH, buttonsB) + 2 + introH;
     b.custom(headH, [&](const Rect& r) {
         app.canvas.text(title, t::kHeadline, {r.x, r.y, w, lineH}, col(app.c->label));
         reader_text({r.x, r.y, titleW, lineH}, title, 2);
-        float bx = oneLine ? r.right() - toolsW : r.x;
-        const float by = oneLine ? r.y : r.y + lineH + 8;
-        for (const Body::ButtonSpec& s : tools) {
-            const float bw = button_width(s.label) + (s.icon ? 24.0f : 0.0f);
-            const Rect br{bx, by, bw, t::kControlHeight};
+        for (size_t k = 0; k < tools.size(); ++k) {
+            const Body::ButtonSpec& s = tools[k];
+            const Rect br{r.x + places[k].x, r.y + places[k].y, places[k].w, places[k].h};
             button(s.id, br, s.label, s.style, s.icon);  // a secondary one edged (controls.cpp)
-            bx += bw + 6;
         }
-        const float iy = by + t::kControlHeight + 2;
+        const float iy = r.y + std::max(lineH, buttonsB) + 2;
         app.canvas.text(intro, t::kCallout, {r.x, iy, w, introH + 2}, col(app.c->label_secondary), Align::Leading, false, true);
         reader_text({r.x, iy, w, introH}, intro);
     });
