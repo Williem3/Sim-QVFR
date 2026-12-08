@@ -483,16 +483,24 @@ ComPtr<IDWriteTextLayout> Canvas::layout(const std::wstring& s, const tokens::Ty
             runs(cjk, [&](DWRITE_TEXT_RANGE r) { spaced->SetCharacterSpacing(0, 0, 0, r); });  // no Latin tracking in CJK
         }
     }
-    // Chinese (and any CJK) in Jost's styles: the system's CJK face in bold, as heavy as Jost beside it; in the small
-    // Inter styles (help lines, footers) a size up, where its strokes need it.
+    // Chinese (and any CJK) in Jost's styles: the system's CJK face in bold, as heavy as Jost beside it. In Inter's: the
+    // same face named (else each character falls back on its own, some to a face with only a regular, some to one
+    // with a bold, and a word mixes thin and bold characters), at a weight it has: regular under 600, bold from 600;
+    // in the small Inter styles (help lines, footers) a size up, where its strokes need it.
     if (style.family == tokens::Family::Jost) {
         runs(cjk, [&](DWRITE_TEXT_RANGE r) {
             out->SetFontCollection(nullptr, r);
             out->SetFontFamilyName(L"Microsoft YaHei UI", r);
             out->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, r);
         });
-    } else if (style.size <= 12.5f) {
-        runs(cjk, [&](DWRITE_TEXT_RANGE r) { out->SetFontSize(style.size + 1, r); });
+    } else {
+        runs(cjk, [&](DWRITE_TEXT_RANGE r) {
+            out->SetFontCollection(nullptr, r);
+            out->SetFontFamilyName(L"Microsoft YaHei UI", r);
+            out->SetFontWeight(style.weight >= 600 ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL, r);
+            if (style.size <= 12.5f)
+                out->SetFontSize(style.size + 1, r);
+        });
     }
     return out;
 }
