@@ -228,8 +228,13 @@ void Body::popup(Ctl id, const std::wstring& label, const std::wstring& value, c
     h_ += h;
 }
 
+bool popup_help_long(const std::wstring& help, float w, float controlW) {
+    return !help.empty() &&
+           app.canvas.measure_height(help, t::kCallout, std::max(80.0f, w - controlW - 12)) > 3 * t::kCallout.lineHeight + 1;
+}
+
 void Body::popup_help(Ctl id, const std::wstring& label, const std::wstring& value, const std::vector<std::wstring>& items,
-                      const std::wstring& help, float controlW) {
+                      const std::wstring& help, float controlW, int helpUnder) {
     gap();
     const float cw = controlW > 0 ? controlW : popup_width(items.data(), static_cast<int>(items.size()), 120);
     const float textW = std::max(80.0f, w_ - cw - 12);
@@ -238,11 +243,10 @@ void Body::popup_help(Ctl id, const std::wstring& label, const std::wstring& val
     const float lh = kLineH * static_cast<float>(lines.size());
     const float ly = (kChoiceH - kLineH) / 2;  // the label's first line level with the pop-up's text
     // The help under the label, in its column; where that column would make it a strip of more than three lines (a
-    // longer language), under the row at the card's full width instead, as a switch's help is.
-    float dh = help.empty() ? 0 : app.canvas.measure_height(help, t::kCallout, textW);
-    const bool under = dh > 3 * t::kCallout.lineHeight + 1;
-    if (under)
-        dh = app.canvas.measure_height(help, t::kCallout, w_);
+    // longer language), under the row at the card's full width instead, as a switch's help is. `helpUnder` (0 or 1): the
+    // card's choice for all its pop-up rows, so neighbouring rows share one layout.
+    const bool under = helpUnder >= 0 ? helpUnder == 1 : popup_help_long(help, w_, cw);
+    const float dh = help.empty() ? 0 : app.canvas.measure_height(help, t::kCallout, under ? w_ : textW);
     const float hy = under ? std::max(kChoiceH, ly + lh) + 4 : ly + lh + 2, hw = under ? w_ : textW;
     const float y = y_ + h_, h = std::max(kChoiceH, dh > 0 ? hy + dh : ly + lh);
     if (draw_) {

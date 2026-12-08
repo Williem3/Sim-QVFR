@@ -49,8 +49,9 @@ public:
     // A pop-up with its help: the help wrapped right under the label (as a switch's), the pop-up beside them, top-aligned
     // and `controlW` wide (one width for every pop-up of a card, so their edges line up); a help that would take more
     // than three lines there goes under the row at the card's full width.
+    // `helpUnder`: -1 each row decides; 0 or 1, the card's choice for all its rows (one layout per card).
     void popup_help(Ctl id, const std::wstring& label, const std::wstring& value, const std::vector<std::wstring>& items,
-                    const std::wstring& help, float controlW);
+                    const std::wstring& help, float controlW, int helpUnder = -1);
     // A label with one line of text under it and buttons trailing (a DLL: Choose…).
     void buttons(const std::wstring& label, const std::wstring& text, const std::vector<std::pair<Ctl, std::wstring>>& list,
                  Applies applies = Applies::None);
@@ -111,6 +112,10 @@ private:
     bool first_ = true;
     bool rules_ = false;  // a line in each gap between rows (boxed())
 };
+
+// Whether a pop-up row's help would take more than three lines beside a `controlW` pop-up in a `w` wide body (it then
+// goes under the row at the full width).
+bool popup_help_long(const std::wstring& help, float w, float controlW);
 
 // A card: its section, title, when its settings apply (None: per row), its body, and what Reset this card does
 // (nullptr: no reset).
