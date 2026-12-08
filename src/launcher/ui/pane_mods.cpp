@@ -1842,6 +1842,18 @@ float settings_pane(float x, float y, float w, bool draw) {
     // The games in the rail and their colours (Games in the rail, once on the Game tab). Each section as the mods' are:
     // its heading, its rows in a card.
     b.boxed(tr(L"Games in the rail"), [](Body& in) { games_card().body(in); });
+    // The launcher's language (lang.h; [launcher] language): Windows' language, English, or a lang\ file; it applies at
+    // once. Here with the app's other settings (it was in About).
+    b.boxed(tr(L"Language"), [](Body& in) {
+        std::vector<std::wstring> names;
+        const int selected = language_items(names);
+        const std::wstring value = names[static_cast<size_t>(std::clamp(selected, 0, static_cast<int>(names.size()) - 1))];
+        // As wide as the language shown (at least 160): its description gets the rest (its menu shows every name whole).
+        in.popup_help(kLanguage, tr(L"Launcher language"), value, names,
+                      tr(L"The launcher’s and the headset menu’s text; it changes in a running game too. Translations are "
+                         L"files in the lang folder; a line not translated yet shows in English."),
+                      popup_width(&value, 1, 160));
+    });
     // The launcher's window and the system tray (tray.cpp).
     b.boxed(tr(L"System tray"), [](Body& in) {
         in.toggle(kCloseToTray, tr(L"Close to tray"), app.s.closeToTray,

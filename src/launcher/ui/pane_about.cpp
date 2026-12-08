@@ -49,21 +49,7 @@ float about_pane(float x, float y, float w, bool draw) {
     if (draw)
         button(kSupport, {x, y + h, bw, t::kControlHeight}, supportLabel, Btn::Support, kIconHeart);
     h += t::kControlHeight + t::kSpace6;
-    // Language (lang.h): Windows' language, English, or a lang\ file; it applies at once.
-    {
-        std::vector<std::wstring> names;
-        const int selected = language_items(names);
-        Row language;
-        language.label = tr(L"Launcher language");
-        language.desc = tr(L"The launcher’s and the headset menu’s text; it changes in a running game too. "
-                           L"Translations are files in the lang folder; a line not translated yet shows in English.");
-        const std::wstring value = names[static_cast<size_t>(selected)];
-        // As wide as the language shown (at least 160): its description gets the rest (its menu shows every name whole).
-        language.controlW = popup_width(&value, 1, 160);
-        language.controlH = t::kControlHeight;
-        language.control = [value](const Rect& r) { popup_button(kLanguage, r, value, false); };
-        h += section(x, y + h, w, tr(L"Language"), {language}, L"", draw) + t::kSpace6;
-    }
+    // (The launcher's language is in Settings, with the app's other settings: pane_mods.cpp settings_pane.)
     // Updates (update_check.h): the start-up switch, then where the last check stands with Check now and Download.
     Row autoCheck;
     const std::wstring autoDesc = tr(L"Asks GitHub for the newest Sim-QVFR release when the launcher starts. Nothing else "
