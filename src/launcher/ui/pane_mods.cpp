@@ -862,13 +862,16 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
     // Technical details: open or closed.
     {
         const std::wstring head = tr(L"Technical details");
-        if (draw) {
-            const Rect r{x, y + h, w, 24};
-            cv.path(app.modDetailTech ? kIconChevronDown : kIconChevronRight, {r.x + 2, r.y + 6, 12, 12}, 16,
-                    col(app.c->label_secondary), 1.6f);
-            cv.text(head, t::kBodyStrong, {r.x + 20, r.y, r.w - 20, 24}, col(app.c->label));
-            const float hw = 20 + std::ceil(cv.measure(head, t::kBodyStrong));
-            const Rect hit{r.x, r.y, hw, 24};
+        if (draw) {  // the shared expander's look (Body::more): its label and the chevron after it in the link blue
+            constexpr float kChevronW = 10, kChevronGap = 6, kInset = 8;
+            const float tw = std::ceil(cv.measure(head, kButtonLabel));
+            const Rect hit{x, y + h, tw + kChevronGap + kChevronW, 24};
+            const Rect fill{hit.x - kInset, hit.y, hit.w + 2 * kInset, hit.h};
+            if (pointer_in(hit))
+                cv.fill(fill, col(app.c->control_hover), t::kRadiusControl);
+            cv.text(head, kButtonLabel, {hit.x, hit.y, tw + 2, hit.h}, col(app.c->blue_text));
+            cv.path(app.modDetailTech ? "M1.5 7.5L5 4l3.5 3.5" : "M1.5 4.5L5 8l3.5-3.5",
+                    {hit.x + tw + kChevronGap, hit.y + (hit.h - 12) / 2, kChevronW, 12}, 10, col(app.c->blue_text), 1.5f);
             app.hits.push_back({kModDetailTech, hit, -1, {}, head, app.modDetailTech ? 1 : 0});
             if (focused(kModDetailTech))
                 focus_ring(hit.inset(-2, 0), t::kRadiusControl);
