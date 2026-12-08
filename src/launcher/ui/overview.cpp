@@ -98,23 +98,55 @@ double target_hz() { return app.runtime.session.refreshHz > 0 ? app.runtime.sess
 
 // ---- The game's panel ----------------------------------------------------------------------------
 
-// The profile as four segments: the three presets of this foveated mode, then Custom (the profile menu). Too narrow
-// for the names (a longer language), each segment gets its share by its name's width and the name is cut ("…").
+// The profile: the three presets of this foveated mode as segments, then Custom as a button of its own that opens the
+// profile menu (saved profiles and more), so the three that apply at once read apart from the one that opens a list:
+// beside them where their names fit at the segments' size, else under them (profile_height). Custom in use: its button
+// in the chosen segment's ink. Too narrow for the names even alone (a longer language), the presets are a size down, then
+// each gets its share by its name's width and the name is cut ("…"). Still one control for the keyboard and a screen
+// reader (kOverviewProfile, Custom its option 3).
+struct ProfileLayout {
+    Rect track, custom;
+    float h = 0;
+};
+ProfileLayout profile_layout(float x, float y, float w, const std::vector<std::wstring>& items) {
+    Canvas& cv = app.canvas;
+    const size_t presets = items.size() - 1;
+    // Custom's button: its name and chevron, as wide as they need (and no more than a third of the control).
+    const float customW = std::min(std::floor(w / 3), std::ceil(cv.measure(items.back(), kSegment)) + 24 + kChevronW);
+    float natural = 0;  // the presets' names at the segments' size (12), never a size down to sit beside Custom
+    for (size_t i = 0; i < presets; ++i)
+        natural += std::ceil(cv.measure(items[i], kSegment)) + 12;
+    const bool stacked = natural > w - customW - 8 - 4 - 2 * (presets - 1);
+    if (stacked)
+        return {{x, y, w, 34}, {x, y + 34 + 6, customW, 34}, 34 + 6 + 34};
+    return {{x, y, w - customW - 8, 34}, {x + w - customW, y, customW, 34}, 34};
+}
+
+float profile_height(float w) {
+    std::vector<std::wstring> items;
+    choice_items(kOverviewProfile, items);
+    return items.empty() ? 34 : profile_layout(0, 0, w, items).h;
+}
+
 void profile_segments(const Rect& r) {
     Canvas& cv = app.canvas;
     std::vector<std::wstring> items;
     const int selected = choice_items(kOverviewProfile, items);
-    cv.fill(r, col(app.c->segment_track), t::kRadiusControl);
-    const float room = r.w - 4 - 2 * (items.size() - 1);
+    if (items.empty())
+        return;
+    const size_t presets = items.size() - 1;
+    const std::wstring& customName = items.back();
+    const ProfileLayout layout = profile_layout(r.x, r.y, r.w, items);
+    const Rect track = layout.track, custom = layout.custom;
+    cv.fill(track, col(app.c->segment_track), t::kRadiusControl);
+    const float room = track.w - 4 - 2 * (presets - 1);
     const auto measure_all = [&](const t::TypeStyle& style, std::vector<float>& widths) {
         float total = 0;
         widths.clear();
-        for (const std::wstring& item : items) {
-            widths.push_back(std::ceil(cv.measure(item, style)) + 12);  // 6 each side
+        for (size_t i = 0; i < presets; ++i) {
+            widths.push_back(std::ceil(cv.measure(items[i], style)) + 12);  // 6 each side
             total += widths.back();
         }
-        widths.back() += kChevronW;  // Custom opens the profile menu: its chevron says so
-        total += kChevronW;
         return total;
     };
     std::vector<float> widths;
@@ -124,36 +156,46 @@ void profile_segments(const Rect& r) {
         style = kSegmentSmall;
         natural = measure_all(style, widths);
     }
-    const float extra = std::max(0.0f, (room - natural) / items.size());
-    float x = r.x + 2;
-    for (size_t i = 0; i < items.size(); ++i) {
-        const float iw = natural > room ? room * widths[i] / natural : widths[i] + extra;
-        const Rect item{x, r.y + 2, iw, r.h - 4};
-        const bool on = static_cast<int>(i) == selected;
-        const bool menu = i + 1 == items.size();
-        // Custom with the profile menu open under it: drawn as hovered while the menu shows.
-        const bool open = menu && app.popup.open && app.popup.owner == kProfileMenu && app.popup.opener == kOverviewProfile;
-        if (on)
-            cv.fill(item, col(app.c->segment_selected), t::kRadiusControl - 2);
-        else if (open || pointer_in(item))
-            cv.fill(item, col(app.c->control_hover), t::kRadiusControl - 2);
-        const std::wstring shown = fit(items[i], style, item.w - 8 - (menu ? kChevronW : 0));
-        const Color fg = col(on ? app.c->on_segment : app.c->label);
-        if (menu) {  // the name and its chevron centred together
-            const float tw = std::ceil(cv.measure(shown, style)), tx = item.x + (item.w - tw - kChevronW) / 2;
-            cv.text(shown, style, {tx, item.y, tw + 2, item.h}, fg);
-            cv.path(kChevronDown, {tx + tw + 4, item.y + (item.h - 12) / 2, 10, 12}, 10, fg, 1.5f);
-        } else {
-            cv.text(shown, style, item, fg, Align::Center);
-        }
-        if (on && focused(kOverviewProfile))
-            focus_ring(item, t::kRadiusControl - 2);
-        app.hits.push_back({kOverviewProfile, item, static_cast<int>(i),
-                            i + 1 == items.size() ? std::wstring(tr(L"Saved profiles and more: the profile menu"))
+    const auto hit = [&](const Rect& rect, size_t i, const std::wstring& shown) {
+        app.hits.push_back({kOverviewProfile, rect, static_cast<int>(i),
+                            i == presets          ? std::wstring(tr(L"Saved profiles and more: the profile menu"))
                             : shown != items[i]   ? items[i]
                                                   : std::wstring(),
-                            trf(L"Profile: {name}", {{L"name", items[i]}}), on ? 1 : 0});
+                            trf(L"Profile: {name}", {{L"name", items[i]}}), static_cast<int>(i) == selected ? 1 : 0});
+    };
+    const float extra = std::max(0.0f, (room - natural) / presets);
+    float x = track.x + 2;
+    for (size_t i = 0; i < presets; ++i) {
+        const float iw = natural > room ? room * widths[i] / natural : widths[i] + extra;
+        const Rect item{x, track.y + 2, iw, track.h - 4};
+        const bool on = static_cast<int>(i) == selected;
+        if (on)
+            cv.fill(item, col(app.c->segment_selected), t::kRadiusControl - 2);
+        else if (pointer_in(item))
+            cv.fill(item, col(app.c->control_hover), t::kRadiusControl - 2);
+        const std::wstring shown = fit(items[i], style, item.w - 8);
+        cv.text(shown, style, item, col(on ? app.c->on_segment : app.c->label), Align::Center);
+        if (on && focused(kOverviewProfile))
+            focus_ring(item, t::kRadiusControl - 2);
+        hit(item, i, shown);
         x = item.right() + 2;
+    }
+    {  // Custom: a button with the menu's chevron; hovered while the profile menu shows under it
+        const bool on = static_cast<int>(presets) == selected;
+        const bool open = app.popup.open && app.popup.owner == kProfileMenu && app.popup.opener == kOverviewProfile;
+        cv.fill(custom, col(on ? app.c->segment_selected : open || pointer_in(custom) ? app.c->control_hover : app.c->control_bg),
+                t::kRadiusControl);
+        if (!on)
+            cv.stroke(custom, col(app.c->control_border), 1, t::kRadiusControl);
+        const t::TypeStyle cs = cv.measure(customName, kSegment) <= custom.w - 20 - kChevronW ? kSegment : kSegmentSmall;
+        const std::wstring shown = fit(customName, cs, custom.w - 20 - kChevronW);
+        const Color fg = col(on ? app.c->on_segment : app.c->label);
+        const float tw = std::ceil(cv.measure(shown, cs)), tx = custom.x + (custom.w - tw - kChevronW) / 2;
+        cv.text(shown, cs, {tx, custom.y, tw + 2, custom.h}, fg);
+        cv.path(kChevronDown, {tx + tw + 4, custom.y + (custom.h - 12) / 2, 10, 12}, 10, fg, 1.5f);
+        if (on && focused(kOverviewProfile))
+            focus_ring(custom, t::kRadiusControl);
+        hit(custom, presets, shown);
     }
 }
 
@@ -258,9 +300,10 @@ float game_panel(float x, float y, float w, bool draw) {
     if (draw)
         cv.text(tr(L"Profile"), t::kFootnote, {x + kPad, by, inner, 14}, col(app.c->label_muted));
     by += 14 + 8;
+    const float profileH = profile_height(inner);
     if (draw)
-        profile_segments({x + kPad, by, inner, 34});
-    by += 34 + 4;
+        profile_segments({x + kPad, by, inner, profileH});
+    by += profileH + 4;
     // The presets' trade-off, in words (on two lines where a language needs them).
     const std::wstring tradeOff = tr(L"Performance: more frames  ·  Quality: sharper");
     const float th = std::max(16.0f, cv.measure_height(tradeOff, t::kSubheadline, inner));
