@@ -635,10 +635,25 @@ std::vector<Tile> game_tiles() {
     return out;
 }
 
+// A tile's title in its room before the chevron: on two lines where a longer language needs them (as a card's title
+// wraps), cut ("…") only after the second; its hit reads it whole.
+std::vector<std::wstring> tile_title_lines(const std::wstring& title, float w) {
+    const float room = std::max(0.0f, w - 2 * kTilePad - kChevronW);
+    std::vector<std::wstring> lines = break_lines(title, t::kTitle2, room);
+    if (lines.size() > 2) {
+        std::wstring rest = lines[1];
+        for (size_t i = 2; i < lines.size(); ++i)
+            rest += L" " + lines[i];
+        lines.resize(2);
+        lines[1] = fit(rest, t::kTitle2, room);
+    }
+    return lines;
+}
+
 float tile_height(const Tile& tile, float w) {
     Canvas& cv = app.canvas;
     const float inner = w - 2 * kTilePad;
-    float h = kTilePad + t::kTitle2.lineHeight + 4;
+    float h = kTilePad + t::kTitle2.lineHeight * tile_title_lines(tile.title, w).size() + 4;
     if (!tile.line1.empty())
         h += cv.measure_height(whole_parts(tile.line1, t::kCallout, inner), t::kCallout, inner);
     if (!tile.line2.empty())
@@ -659,13 +674,16 @@ void draw_tile(const Tile& tile, const Rect& r) {
         cv.stroke(r, col(over ? app.c->control_border : app.c->line), 1, t::kRadiusGroup);
     const float inner = r.w - 2 * kTilePad;
     float y = r.y + kTilePad;
-    // The title, then a chevron at the end of its line: the tile opens its card.
+    // The title (two lines where it needs them), then a chevron at the end of its first line: the tile opens its card.
     const float titleW = std::max(0.0f, inner - kChevronW);
-    cv.text(fit(tile.title, t::kTitle2, titleW), t::kTitle2, {r.x + kTilePad, y, titleW, t::kTitle2.lineHeight},
-            col(app.c->label));  // a longer language's title cut ("…"); its hit reads it whole
-    cv.path(kChevronRight, {r.right() - kTilePad - 10, y + (t::kTitle2.lineHeight - 12) / 2, 10, 12}, 10,
+    const std::vector<std::wstring> titleLines = tile_title_lines(tile.title, r.w);
+    for (const std::wstring& line : titleLines) {
+        cv.text(line, t::kTitle2, {r.x + kTilePad, y, titleW, t::kTitle2.lineHeight}, col(app.c->label));
+        y += t::kTitle2.lineHeight;
+    }
+    cv.path(kChevronRight, {r.right() - kTilePad - 10, r.y + kTilePad + (t::kTitle2.lineHeight - 12) / 2, 10, 12}, 10,
             col(over ? app.c->label : app.c->label_secondary), 1.5f);
-    y += t::kTitle2.lineHeight + 4;
+    y += 4;
     if (!tile.line1.empty()) {
         const std::wstring line = whole_parts(tile.line1, t::kCallout, inner);
         const float lh = cv.measure_height(line, t::kCallout, inner);
