@@ -42,7 +42,7 @@ public static class Native {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr rgn, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
-    [DllImport("kernel32.dll")] public static extern IntPtr VirtualAllocEx(IntPtr proc, IntPtr at, UIntPtr size, uint type, uint protect);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr VirtualAllocEx(IntPtr proc, IntPtr at, UIntPtr size, uint type, uint protect);
     [DllImport("kernel32.dll")] public static extern bool VirtualFreeEx(IntPtr proc, IntPtr at, UIntPtr size, uint type);
     [DllImport("kernel32.dll")] public static extern bool WriteProcessMemory(IntPtr proc, IntPtr at, byte[] data, UIntPtr size, out UIntPtr written);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
@@ -311,8 +311,14 @@ public class Session : IDisposable {
         Dpi = Native.GetDpiForWindow(Hwnd);
         if (Dpi == 0) Dpi = 96;
         if (PinDpi != 0 && PinDpi != Dpi) {
-            if (!pinned) Pin(PinDpi);
-            Dpi = PinDpi;
+            if (!pinned) {
+                try {
+                    Pin(PinDpi);
+                } catch (Exception x) {  // the window's own DPI then: its screenshots another size, said in the log
+                    Log += x.Message + "\n";
+                }
+            }
+            if (pinned) Dpi = PinDpi;
         }
         int cw = (int)Math.Round(w * Dpi / 96.0), ch = (int)Math.Round(h * Dpi / 96.0);
         var r = new Native.RECT { Left = 0, Top = 0, Right = cw, Bottom = ch };
@@ -355,7 +361,9 @@ public class Session : IDisposable {
         BitConverter.GetBytes(wr.Right).CopyTo(data, 8);
         BitConverter.GetBytes(wr.Bottom).CopyTo(data, 12);
         IntPtr mem = Native.VirtualAllocEx(Proc.Handle, IntPtr.Zero, (UIntPtr)16, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
-        if (mem == IntPtr.Zero) throw new Exception("could not pin the scale: no memory in the launcher");
+        if (mem == IntPtr.Zero)
+            throw new Exception("could not pin the scale at " + dpi + " DPI (the window's: " + Native.GetDpiForWindow(Hwnd) +
+                                ", launcher exited: " + Proc.HasExited + ", error " + Marshal.GetLastWin32Error() + ")");
         try {
             UIntPtr written;
             if (!Native.WriteProcessMemory(Proc.Handle, mem, data, (UIntPtr)16, out written))
