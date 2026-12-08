@@ -213,14 +213,45 @@ void Canvas::fill(const Rect& r, Color c, float radius) {
         target_->FillRectangle(r.d2d(), brush(c));
 }
 
+Rect Canvas::snap(const Rect& r) const {
+    const float s = dpi_scale();
+    const float x0 = std::round(r.x * s) / s, y0 = std::round(r.y * s) / s;
+    const float x1 = std::round(r.right() * s) / s, y1 = std::round(r.bottom() * s) / s;
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
 void Canvas::stroke(const Rect& r, Color c, float width, float radius) {
-    // Strokes centre on the edge: inset by half the width so the line sits inside `r`, as CSS borders do.
-    const Rect in = r.inset(width / 2, width / 2);
+    // Strokes centre on the edge: inset by half the width so the line sits inside `r`, as CSS borders do. The edges
+    // first on whole pixels, so a 1 or 2 px line covers whole pixels (crisp) wherever the layout put the rect.
+    const Rect in = snap(r).inset(width / 2, width / 2);
     const float rr = radius > 0 ? std::max(0.0f, radius - width / 2) : 0;
     if (rr > 0)
         target_->DrawRoundedRectangle(D2D1::RoundedRect(in.d2d(), rr, rr), brush(c), width);
     else
         target_->DrawRectangle(in.d2d(), brush(c), width);
+}
+
+void Canvas::gradient(const Rect& r, Color top, Color bottom) {
+    const D2D1_GRADIENT_STOP stops[] = {{0.0f, d2d(top)}, {1.0f, d2d(bottom)}};
+    ComPtr<ID2D1GradientStopCollection> collection;
+    ComPtr<ID2D1LinearGradientBrush> b;
+    if (FAILED(target_->CreateGradientStopCollection(stops, 2, collection.GetAddressOf())) ||
+        FAILED(target_->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.x, r.y), D2D1::Point2F(r.x, r.bottom())), collection.Get(),
+            b.GetAddressOf())))
+        return;
+    target_->FillRectangle(r.d2d(), b.Get());
+}
+
+void Canvas::stroke_dashed(const Rect& r, Color c, float width, float radius, float dash, float gap) {
+    const float dashes[] = {dash / width, gap / width};  // in stroke widths
+    ComPtr<ID2D1StrokeStyle> style;
+    factory_->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                                                            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f),
+                                dashes, 2, style.GetAddressOf());
+    const Rect in = snap(r).inset(width / 2, width / 2);
+    const float rr = std::max(0.0f, radius - width / 2);
+    target_->DrawRoundedRectangle(D2D1::RoundedRect(in.d2d(), rr, rr), brush(c), width, style.Get());
 }
 
 void Canvas::fill(ID2D1Geometry* g, Color c) { target_->FillGeometry(g, brush(c)); }
@@ -348,6 +379,14 @@ void Canvas::path(const char* d, const Rect& r, float box, Color c, float stroke
 void Canvas::push_clip(const Rect& r) { target_->PushAxisAlignedClip(r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED); }
 void Canvas::pop_clip() { target_->PopAxisAlignedClip(); }
 
+void Canvas::push_rounded_clip(const Rect& r, float radius) {
+    ComPtr<ID2D1RoundedRectangleGeometry> shape;
+    factory_->CreateRoundedRectangleGeometry(D2D1::RoundedRect(r.d2d(), radius, radius), shape.GetAddressOf());
+    target_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), shape.Get()), nullptr);
+}
+
+void Canvas::pop_layer() { target_->PopLayer(); }
+
 void Canvas::image(const Rect& r, const std::vector<uint32_t>& pixels, int w, int h, uint64_t key) {
     if (!target_ || w <= 0 || h <= 0 || pixels.size() < static_cast<size_t>(w) * static_cast<size_t>(h))
         return;
@@ -389,6 +428,16 @@ IDWriteTextFormat* Canvas::format(const tokens::TypeStyle& style, Align align, b
     return f.Get();
 }
 
+namespace {
+
+// A CJK character (ideographs, kana, hangul, their punctuation and full-width forms).
+bool cjk(wchar_t ch) {
+    return (ch >= 0x2E80 && ch <= 0x9FFF) || (ch >= 0xAC00 && ch <= 0xD7AF) || (ch >= 0xF900 && ch <= 0xFAFF) ||
+           (ch >= 0xFE30 && ch <= 0xFE4F) || (ch >= 0xFF00 && ch <= 0xFFEF);
+}
+
+}  // namespace
+
 // `s` laid out in `style`: upper-cased, letter-spaced and with tabular figures as the style asks.
 ComPtr<IDWriteTextLayout> Canvas::layout(const std::wstring& s, const tokens::TypeStyle& style, Align align, bool wrap,
                                          float w, float h) {
@@ -404,18 +453,46 @@ ComPtr<IDWriteTextLayout> Canvas::layout(const std::wstring& s, const tokens::Ty
     if (FAILED(dwrite_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), f, w, h, &out)))
         return nullptr;
     const DWRITE_TEXT_RANGE all{0, static_cast<UINT32>(text.size())};
-    if (style.tabular) {
+    // Runs of `text` where `pick` holds, each given to `apply`.
+    const auto runs = [&text](auto pick, auto apply) {
+        for (size_t i = 0; i < text.size();) {
+            if (!pick(text[i])) {
+                ++i;
+                continue;
+            }
+            size_t j = i;
+            while (j < text.size() && pick(text[j]))
+                ++j;
+            apply(DWRITE_TEXT_RANGE{static_cast<UINT32>(i), static_cast<UINT32>(j - i)});
+            i = j;
+        }
+    };
+    if (style.tabular) {  // the digits only: a tabular sign or point is as wide as a digit ("- 14°")
         ComPtr<IDWriteTypography> typography;
         if (SUCCEEDED(dwrite_->CreateTypography(&typography))) {
             typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1});
-            out->SetTypography(typography.Get(), all);
+            runs([](wchar_t ch) { return ch >= L'0' && ch <= L'9'; },
+                 [&](DWRITE_TEXT_RANGE r) { out->SetTypography(typography.Get(), r); });
         }
     }
     if (style.tracking != 0) {  // half before and half after each letter, so centred text stays centred
         ComPtr<IDWriteTextLayout1> spaced;
         const float half = style.tracking * style.size / 2;
-        if (SUCCEEDED(out.As(&spaced)))
+        if (SUCCEEDED(out.As(&spaced))) {
             spaced->SetCharacterSpacing(half, half, 0, all);
+            runs(cjk, [&](DWRITE_TEXT_RANGE r) { spaced->SetCharacterSpacing(0, 0, 0, r); });  // no Latin tracking in CJK
+        }
+    }
+    // Chinese (and any CJK) in Jost's styles: the system's CJK face in bold, as heavy as Jost beside it; in the small
+    // Inter styles (help lines, footers) a size up, where its strokes need it.
+    if (style.family == tokens::Family::Jost) {
+        runs(cjk, [&](DWRITE_TEXT_RANGE r) {
+            out->SetFontCollection(nullptr, r);
+            out->SetFontFamilyName(L"Microsoft YaHei UI", r);
+            out->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, r);
+        });
+    } else if (style.size <= 12.5f) {
+        runs(cjk, [&](DWRITE_TEXT_RANGE r) { out->SetFontSize(style.size + 1, r); });
     }
     return out;
 }

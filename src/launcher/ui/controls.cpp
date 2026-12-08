@@ -19,6 +19,30 @@ void focus_ring(const Rect& r, float radius) {
     app.canvas.stroke({r.x - 5, r.y - 5, r.w + 10, r.h + 10}, col(app.c->focus_ring), 2, radius + 5);
 }
 
+namespace {
+
+// Whether a control with this id and option was drawn already this frame (a panel's ✕ and its Done share one id): the
+// focus ring goes on the first only, so one control at a time shows the keyboard's place.
+bool drawn_before(Ctl id, int option) {
+    return std::any_of(app.hits.begin(), app.hits.end(), [&](const Hit& h) { return h.id == id && h.option == option; });
+}
+
+}  // namespace
+
+void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, float trackX) {
+    if (scrollMax <= 0.5f || view.h <= 40)
+        return;
+    constexpr float kFade = 14;
+    if (scroll > 0.5f)
+        app.canvas.gradient({view.x, view.y, view.w, kFade}, col(bg), col(bg, 0));
+    if (scroll < scrollMax - 0.5f)
+        app.canvas.gradient({view.x, view.bottom() - kFade, view.w, kFade}, col(bg, 0), col(bg));
+    const float track = view.h - 8, total = view.h + scrollMax;
+    const float thumb = std::max(28.0f, track * view.h / total);
+    const float y = view.y + 4 + (track - thumb) * std::clamp(scroll / scrollMax, 0.0f, 1.0f);
+    app.canvas.fill({trackX, y, 3, thumb}, col(app.c->text_disabled), 1.5f);
+}
+
 bool focused(Ctl id) { return app.keyboard && app.focus == id && !app.popup.open; }
 
 // The pointer is over `r` (hover states), with no menu open and nothing dragged.
@@ -116,6 +140,10 @@ void button(Ctl id, const Rect& r, const std::wstring& label, Btn style, const c
     }
     if (bg.alpha > 0 && !drawn)
         app.canvas.fill(r, bg, radius);
+    // A secondary button's edge at 3:1 (field-border), as a pop-up button's: its fill alone is too close to a card or the
+    // panel's background (a clear hover draws its own).
+    if ((style == Btn::Secondary || style == Btn::Support) && !drawn)
+        app.canvas.stroke(r, col(app.c->control_border), 1, radius);
     const t::TypeStyle textStyle = style == Btn::Launch ? kPrimaryLabel : kButtonLabel;
     // A label wider than the button (a longer language in a fixed-width button) is cut; the hit keeps it whole.
     const std::wstring shown = fit(label, textStyle, r.w - (icon ? 16 + 8 : 0) - 16);
@@ -128,7 +156,7 @@ void button(Ctl id, const Rect& r, const std::wstring& label, Btn style, const c
     } else {
         app.canvas.text(shown, textStyle, r, fg, Align::Center);
     }
-    if (focused(id) && (option < 0 || app.focusOption == option))
+    if (focused(id) && (option < 0 || app.focusOption == option) && !drawn_before(id, option))
         focus_ring(r, radius);
     app.hits.push_back({id, r, option, shown != label ? label : std::wstring(), label});
 }
@@ -156,9 +184,9 @@ void popup_button(Ctl id, const Rect& r, const std::wstring& value, bool disable
     app.canvas.stroke(r, col(app.c->control_border, disabled ? 0.4f : 1), 1, t::kRadiusControl);
     app.canvas.text(fit(value, t::kBody, r.w - t::kSpace3 - 30), t::kBody, {r.x + t::kSpace3, r.y, r.w - t::kSpace3 - 30, r.h},
                     col(disabled ? app.c->label_tertiary : app.c->label));
-    // Chevron 8 x 12, 12px from the trailing edge.
-    app.canvas.path("M1.5 4.25L4 1.75l2.5 2.5M1.5 7.75L4 10.25l2.5-2.5", {r.right() - 20, r.y + (r.h - 12) / 2, 8, 12},
-                    8, col(disabled ? app.c->label_tertiary : app.c->label_secondary), 1.5f);
+    // A down chevron 10 x 12 (Windows' pop-up), 12px from the trailing edge.
+    app.canvas.path(kIconChevronDown, {r.right() - 22, r.y + (r.h - 12) / 2, 10, 12}, 10,
+                    col(disabled ? app.c->label_tertiary : app.c->label_secondary), 1.5f);
     if (focused(id))
         focus_ring(r, t::kRadiusControl);
     app.hits.push_back({id, r});
@@ -186,7 +214,8 @@ void slider_track(Ctl id, const Rect& track, int value, Range range, bool disabl
     const Color thumb = dragged ? col(mix(app.c->accent_fill, 0, 0.12f))
                         : over  ? col(mix(app.c->accent_fill, 0xffffff, 0.1f))
                                 : fill;
-    app.canvas.fill({track.x, cy - 2, track.w, 4}, col(app.c->segment_track));
+    // The unfilled track: a 2px line in field-border (3:1), so its whole travel shows at any value.
+    app.canvas.fill({track.x, cy - 1, track.w, 2}, col(app.c->control_border, disabled ? 0.5f : 1));
     // Filled from the range's start, or from 0 when it spans both signs (degrees left and right).
     const float zx = range.min < 0 && range.max > 0 ? track.x + travel * (0.0f - range.min) / (range.max - range.min) : track.x;
     const float kc = kx + knob / 2;
@@ -263,7 +292,7 @@ void checkbox(Ctl id, const Rect& r, bool checked, const std::wstring& label, co
     if (!desc.empty())
         app.canvas.text(desc, t::kCallout, {r.x, ty + t::kBody.lineHeight + 2, tw, descH + 2},
                         col(disabled ? app.c->label_tertiary : app.c->label_secondary), Align::Leading, false, true);
-    const Rect s{r.right() - kSwitchW, r.y + (r.h - kSwitchH) / 2, kSwitchW, kSwitchH};
+    const Rect s = app.canvas.snap({r.right() - kSwitchW, r.y + (r.h - kSwitchH) / 2, kSwitchW, kSwitchH});
     // The whole row is its hit, so the switch answers the pointer anywhere in it.
     const int state = disabled                                                   ? 0
                       : app.pressed == id && r.contains(app.mouseX, app.mouseY) ? 2

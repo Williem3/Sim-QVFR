@@ -44,8 +44,14 @@ float applies_tag(float x, float y, Applies applies) {
                               : applies == Applies::LiveLowered ? tr(L"Now when lowered")
                                                                 : tr(L"Next game start");
     const Rect r{x, y, std::ceil(app.canvas.measure(text, kBadgeStyle)) + 16, 18};
-    app.canvas.fill(r, col(live ? app.c->success_bg : app.c->segment_track), t::kRadiusControl);
-    app.canvas.text(text, kBadgeStyle, r, col(live ? app.c->success : app.c->label_secondary), Align::Center);
+    if (live) {  // the usual case, quiet: a green dot and the words, no fill (the card's title stays what the eye finds)
+        constexpr t::TypeStyle kQuiet{12.0f, 16.0f, 500, false, t::Family::Inter};
+        app.canvas.circle(r.x + 7, r.y + r.h / 2, 3, col(app.c->success), true);
+        app.canvas.text(text, kQuiet, {r.x + 14, r.y, r.w - 14, r.h}, col(app.c->success));
+    } else {  // Next game start: the exception worth noticing, filled
+        app.canvas.fill(r, col(app.c->segment_track), t::kRadiusControl);
+        app.canvas.text(text, kBadgeStyle, r, col(app.c->label_secondary), Align::Center);
+    }
     const int index = help_index(text);
     app.hits.push_back({kHelpIcon, r, index});
     if (app.tip == index)
@@ -67,10 +73,10 @@ float section(float x, float y, float w, const std::wstring& title, const std::v
             float tx = x + 2 + std::ceil(app.canvas.measure(title, t::kHeadline)) + 6;
             if (help_for(title)) {
                 help_icon(title, tx, y + (t::kHeadline.lineHeight - t::kBody.lineHeight) / 2);
-                tx += 14 + 4;
+                tx += 14 + t::kSpace2;  // the ⓘ, then 8 before a tag
             }
             if (applies != Applies::None)
-                applies_tag(tx + 2, y + (t::kHeadline.lineHeight - 18) / 2, applies);
+                applies_tag(tx, y + (t::kHeadline.lineHeight - 18) / 2, applies);
         }
         h += t::kHeadline.lineHeight + t::kSpace2;
     }
@@ -89,8 +95,8 @@ float section(float x, float y, float w, const std::wstring& title, const std::v
                 app.drawnLabels.push_back({row.label, title, {box.x, ry, w, rh}});
             if (!row.full && (!row.desc.empty() || !row.control))  // its text (a control is named by the label)
                 reader_text({box.x, ry, w, rh}, row.label + (row.desc.empty() ? L"" : (row.label.empty() ? L"" : L". ") + row.desc));
-            if (i > 0)
-                app.canvas.line(box.x + kRowPadX, ry, box.right() - 1, ry, col(app.c->separator), 1);
+            if (i > 0)  // inset by the rows' padding at both ends
+                app.canvas.fill({box.x + kRowPadX, std::round(ry), w - 2 * kRowPadX, 1}, col(app.c->separator));
             const Rect inner{box.x + kRowPadX, ry + kRowPadY, w - 2 * kRowPadX, rh - 2 * kRowPadY};
             if (row.full) {
                 const float fh = row.fullHeight(inner.w);

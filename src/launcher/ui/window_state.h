@@ -477,6 +477,9 @@ struct App {
     std::wstring error;
     float scroll = 0, scrollMax = 0;
     Rect scrollArea;
+    // The hits the page's content pushed this frame ([begin, end) in hits): a screen reader reads them as the page's,
+    // wherever the scroll put them (under the top bar too), and only they take a row's label from the page's labels.
+    size_t pageHitsBegin = 0, pageHitsEnd = 0;
     // Report an issue: the kind (kIssueKinds) and the description, a native multi-line edit over the canvas
     // at reportEditRect (empty when this frame drew none), with its font and background brush.
     int reportKind = 0;
@@ -770,6 +773,9 @@ struct OwnHelpOnly {
 const wchar_t* help_for(const std::wstring& label);
 // shell.cpp: `text` cut to `w` in `style` with an ellipsis when it doesn't fit.
 std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w);
+// `text` in lines of at most `w` in `style`: broken at spaces, or inside a word longer than a line (and in CJK, which has
+// none). One line when it fits.
+std::vector<std::wstring> break_lines(const std::wstring& text, const t::TypeStyle& style, float w);
 void help_icon(const std::wstring& label, float x, float y);
 void help_tip();
 

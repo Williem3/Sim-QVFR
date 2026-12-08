@@ -102,6 +102,10 @@ float popup_swatch_w(size_t i) {
     return i < p.swatches.size() && p.swatches[i] != kNoSwatch ? 22.0f : 0.0f;
 }
 
+// Where an item's text starts in its row: after the check mark's column, or (a menu where nothing is checked: a card's
+// ⋯ menu) as far in as it ends, 12.
+float popup_text_x() { return app.popup.selected >= 0 ? 28.0f : 12.0f; }
+
 }  // namespace
 
 // The open pop-up menu: under its button, as wide as the button or its longest row (check mark column included),
@@ -110,10 +114,12 @@ Rect popup_menu_rect() {
     const Popup& p = app.popup;
     float w = p.anchor.w, h = 12;
     for (size_t i = 0; i < p.items.size(); ++i) {
-        w = std::max(w, std::ceil(app.canvas.measure(p.items[i], t::kBody)) + 28 + 6 + 12 + 8 + popup_swatch_w(i));
+        w = std::max(w, std::ceil(app.canvas.measure(p.items[i], t::kBody)) + popup_text_x() + 6 + 12 + 8 + popup_swatch_w(i));
         h += popup_row_height(i);
     }
     Rect menu{p.anchor.x, p.anchor.y + p.anchor.h + 4, w, h};
+    if (p.owner == kCardMenu)  // a card's ⋯ menu: under its button's trailing edge, inside its card
+        menu.x = p.anchor.right() - w;
     if (menu.right() > app.canvas.width() - 8)
         menu.x = std::max(8.0f, p.anchor.right() - w);
     if (menu.bottom() > app.canvas.height())
@@ -158,19 +164,21 @@ void popup_menu() {
         } else if (kind == PopupRow::Note) {
             cv.text(p.items[i], t::kCallout, {item.x + 12, item.y, item.w - 18, h}, col(app.c->label_secondary));
         } else {
+            // The one under the pointer or the arrows: a quiet fill and a blue mark at its leading edge (a solid blue row
+            // read as a primary button).
             const bool hot = static_cast<int>(i) == p.hover;
-            if (hot)
-                cv.fill(item, col(app.c->accent_fill), t::kRadiusControl);
-            if (static_cast<int>(i) == p.selected)
-                cv.path("M3.5 8.2l2.6 2.6L12.5 4.5", {item.x + 8, item.y + (h - 14) / 2, 14, 14}, 16,
-                        col(hot ? app.c->on_accent : app.c->accent), 1.8f);
-            const float sw = popup_swatch_w(i);
-            if (sw > 0) {  // its colour, ringed so a dark or light one reads on the accent and the surface
-                cv.circle(item.x + 28 + 7, item.y + h / 2, 7, col(p.swatches[i]), true);
-                cv.circle(item.x + 28 + 7, item.y + h / 2, 7.5f, col(hot ? app.c->on_accent : app.c->control_border), false, 1);
+            if (hot) {
+                cv.fill(item, col(app.c->control_hover), t::kRadiusControl);
+                cv.fill({item.x, item.y + 6, 3, h - 12}, col(app.c->accent_fill), 1.5f);
             }
-            cv.text(p.items[i], t::kBody, {item.x + 28 + sw, item.y, item.w - 34 - sw, h},
-                    col(hot ? app.c->on_accent : app.c->label));
+            if (static_cast<int>(i) == p.selected)
+                cv.path("M3.5 8.2l2.6 2.6L12.5 4.5", {item.x + 8, item.y + (h - 14) / 2, 14, 14}, 16, col(app.c->accent), 1.8f);
+            const float sw = popup_swatch_w(i), tx = popup_text_x();
+            if (sw > 0) {  // its colour, ringed so a dark or light one reads on the surface
+                cv.circle(item.x + tx + 7, item.y + h / 2, 7, col(p.swatches[i]), true);
+                cv.circle(item.x + tx + 7, item.y + h / 2, 7.5f, col(app.c->control_border), false, 1);
+            }
+            cv.text(p.items[i], t::kBody, {item.x + tx + sw, item.y, item.w - tx - 12 - sw, h}, col(app.c->label));
         }
         y += h;
     }
@@ -213,7 +221,9 @@ void paint() {
     app.scrollArea = {mainX, bodyTop, W - mainX, bodyH};
     cv.push_clip(app.scrollArea);
     const float y0 = bodyTop + pad - app.scroll;
+    app.pageHitsBegin = app.hits.size();
     const float contentH = pane_content(contentX, y0, contentW, true);
+    app.pageHitsEnd = app.hits.size();
     const float total = contentH + pad;
     app.scrollMax = std::max(0.0f, total - bodyH);
     if (app.scroll > app.scrollMax) {  // the page got shorter (a larger window, a card closed): back in range, drawn again
@@ -222,6 +232,8 @@ void paint() {
     }
     draw_highlight();  // the row Find a setting jumped to
     cv.pop_clip();
+    // Where the page is, when it is taller than the window: a thumb at the window's right edge, a fade at a cut edge.
+    scroll_marks(app.scrollArea, app.scroll, app.scrollMax, app.c->bg, W - 6);
 
     page_strip(mainX + pad - 12, W);
     topbar(W);
