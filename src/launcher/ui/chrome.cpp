@@ -49,7 +49,9 @@ Tab pane_slot(int pane) {
     }
 }
 
-constexpr const wchar_t* kPaneLabels[] = {I18N(L"Overview"), I18N(L"Picture"), I18N(L"Headset"), I18N(L"Game"),
+// The Game tab's first page is named for what it holds (launch checks, online racing, the CPU, diagnostics, help), not
+// "Game" again under the GAME tab.
+constexpr const wchar_t* kPaneLabels[] = {I18N(L"Overview"), I18N(L"Picture"), I18N(L"Headset"), I18N(L"Launch and help"),
                                           I18N(L"In-game settings"),
                                           I18N(L"Developer"), L"3", L"4", L"5"};  // 3-5: a mod's tabs, by their names
 
