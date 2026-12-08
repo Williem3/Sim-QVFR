@@ -408,11 +408,13 @@ void Body::note(const std::wstring& text) {
 
 void Body::chip(int tone, const std::wstring& text) {
     gap();
+    // A status sentence wider than the card wraps inside its chip (German and Russian "Changes save at once…"), never cut.
+    const float h = badge_height(text, w_);
     if (draw_) {
-        reader_text({x_, y_ + h_, w_, 22}, text);
-        badge(x_, y_ + h_ + 1, tone, text, w_);
+        reader_text({x_, y_ + h_, w_, h}, text);
+        badge_wrapped(x_, y_ + h_ + 1, tone, text, w_);
     }
-    h_ += 22;
+    h_ += h;
 }
 
 void Body::group(const std::wstring& text) {

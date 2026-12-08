@@ -95,5 +95,9 @@ float segmented_width();
 uint32_t overlay(int i);
 void segmented(Ctl id, const Rect& r, int selected, bool disabled);
 float badge(float x, float y, int tone, const std::wstring& text, float maxWidth = 10000);
+// A chip for a status sentence: as badge() where it fits `maxWidth`, else its words on more lines (the glyph level with the
+// first), never cut. Returns its height; badge_height() measures it.
+float badge_wrapped(float x, float y, int tone, const std::wstring& text, float maxWidth);
+float badge_height(const std::wstring& text, float maxWidth);
 
 }  // namespace simqvfr::launcher::ui::win

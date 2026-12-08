@@ -461,4 +461,38 @@ float badge(float x, float y, int tone, const std::wstring& text, float maxWidth
     return w;
 }
 
+namespace {
+
+// A status sentence's lines in a chip at most `maxWidth` wide: one when it fits, else broken between words.
+std::vector<std::wstring> badge_lines(const std::wstring& text, float maxWidth) {
+    if (badge_width(text) <= maxWidth)
+        return {text};
+    return break_lines(text, kBadgeStyle, std::max(20.0f, maxWidth - 25 - 9));
+}
+
+}  // namespace
+
+float badge_height(const std::wstring& text, float maxWidth) {
+    return 22 + kBadgeStyle.lineHeight * static_cast<float>(badge_lines(text, maxWidth).size() - 1);
+}
+
+float badge_wrapped(float x, float y, int tone, const std::wstring& text, float maxWidth) {
+    const std::vector<std::wstring> lines = badge_lines(text, maxWidth);
+    if (lines.size() == 1) {
+        badge(x, y, tone, text, maxWidth);
+        return 22;
+    }
+    const uint32_t bg[] = {app.c->success_bg, app.c->warning_bg, app.c->danger_bg, app.c->segment_track};
+    const uint32_t fg[] = {app.c->success, app.c->warning, app.c->danger, app.c->label};
+    float textW = 0;
+    for (const std::wstring& l : lines)
+        textW = std::max(textW, std::ceil(app.canvas.measure(l, kBadgeStyle)));
+    const float w = std::min(maxWidth, 25 + textW + 10), h = badge_height(text, maxWidth);
+    app.canvas.fill({x, y - 1, w, h}, col(bg[tone]), t::kRadiusControl);
+    glyph(tone, x + 8, y + 4, col(fg[tone]));  // level with the first line
+    for (size_t i = 0; i < lines.size(); ++i)
+        app.canvas.text(lines[i], kBadgeStyle, {x + 25, y - 1 + kBadgeStyle.lineHeight * i, w - 25 - 9, 22}, col(fg[tone]));
+    return h;
+}
+
 }  // namespace simqvfr::launcher::ui::win
