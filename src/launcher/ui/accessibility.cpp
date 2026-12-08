@@ -85,7 +85,10 @@ std::vector<Key> element_keys() {
     std::vector<Key> region[3];
     const bool modal = app.sheet.open || app.panel != PanelKind::None;
     each_hit([&region, modal](const Hit& h, const Key& k) {
-        const int r = modal ? 2 : h.r.x < rail_width() ? 0 : h.r.bottom() <= t::kTopbarHeight + 1 ? 1 : 2;
+        // The page's own controls are the page's wherever the scroll put them (one scrolled under the top bar too).
+        const size_t index = static_cast<size_t>(&h - app.hits.data());
+        const bool page = index >= app.pageHitsBegin && index < app.pageHitsEnd;
+        const int r = modal || page ? 2 : h.r.x < rail_width() ? 0 : h.r.bottom() <= t::kTopbarHeight + 1 ? 1 : 2;
         if (std::find(region[r].begin(), region[r].end(), k) == region[r].end())
             region[r].push_back(k);
         return true;
@@ -107,6 +110,12 @@ const Hit* find_hit(const Key& k) {
 
 // The label of the row the hit sits in: the smallest drawn label's rect holding its centre (shown rows only).
 std::wstring row_label(const Hit& h) {
+    // Outside a panel or sheet, a control of the window's own (the top bar, the page strip, the rail) has no row: the
+    // page's rows scrolled under it don't name it.
+    const bool modal = app.sheet.open || app.panel != PanelKind::None;
+    const size_t index = static_cast<size_t>(&h - app.hits.data());
+    if (!modal && index < app.hits.size() && (index < app.pageHitsBegin || index >= app.pageHitsEnd))
+        return L"";
     const float cx = h.r.x + h.r.w / 2, cy = h.r.y + h.r.h / 2;
     const DrawnLabel* best = nullptr;
     for (const DrawnLabel& d : app.drawnLabels)
