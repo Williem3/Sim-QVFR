@@ -370,17 +370,19 @@ float game_panel(float x, float y, float w, bool draw) {
              last.baseline ? tr(L"pixels saved (QVFR was off)") : tr(L"pixels saved"), app.c->blue_text},
         };
         // Each column as wide as its number or its words on one line, the room left shared out as equal gaps; where
-        // they don't fit so (a longer language), thirds, the words wrapping.
+        // that leaves less than kStatGap between them (a longer language: captions running into each other), thirds
+        // kStatGap apart, the words wrapping.
         float colX[3], colW[3], natural = 0;
         for (int i = 0; i < 3; ++i) {
             colW[i] = std::ceil(std::max(cv.measure(figures[i].value, t::kBigNumber), cv.measure(figures[i].label, t::kCallout))) + 2;
             natural += colW[i];
         }
+        constexpr float kStatGap = 20;
         const float gap = (inner - natural) / 2;
         for (int i = 0; i < 3; ++i) {
-            if (gap < 8)
-                colW[i] = inner / 3 - 6;
-            colX[i] = i == 0 ? 0 : colX[i - 1] + colW[i - 1] + (gap < 8 ? 6 : gap);
+            if (gap < kStatGap)
+                colW[i] = (inner - 2 * kStatGap) / 3;
+            colX[i] = i == 0 ? 0 : colX[i - 1] + colW[i - 1] + (gap < kStatGap ? kStatGap : gap);
         }
         float labelH = 0;
         for (int i = 0; i < 3; ++i)
