@@ -557,7 +557,8 @@ void Body::more(const std::wstring& label, const std::vector<std::wstring>& hidd
 
 namespace {
 
-// A card's header in `w`: its title's lines (a title longer than the room its tag and ⋯ menu leave wraps, never cut),
+// A card's header in `w`: its title's lines (a title longer than the room its tag and ⋯ menu leave wraps, never cut: its
+// first line beside them, the lines after it the card's full width, since the tag and menu sit on the first only),
 // whether its chip goes under the title (no room beside it), and the header's height to its rule.
 struct Header {
     std::vector<std::wstring> lines;
@@ -577,9 +578,16 @@ Header card_header(const Card& card, float w) {
         right -= 28 + 8;
     if (card.applies != Applies::None)
         right -= std::ceil(app.canvas.measure(applies_text(card.applies), kBadgeStyle)) + 16 + 8;
-    const float room = std::max(40.0f, right - (kPad + 18));
+    const float room = std::max(40.0f, right - (kPad + 18)), fullRoom = std::max(40.0f, w - kPad - (kPad + 18));
     Header h;
     h.lines = break_lines(card.title, t::kTitle2, room);
+    if (h.lines.size() > 1) {  // the first line beside the tag and menu, the rest across the card
+        std::wstring rest = card.title.substr(std::min(card.title.size(), h.lines.front().size()));
+        rest.erase(0, std::min(rest.size(), rest.find_first_not_of(L' ')));
+        h.lines.resize(1);
+        for (const std::wstring& line : break_lines(rest, t::kTitle2, fullRoom))
+            h.lines.push_back(line);
+    }
     const float lastW = std::ceil(app.canvas.measure(h.lines.back(), t::kTitle2));
     h.chipBelow = !card.chip.empty() && (h.lines.size() > 1 || lastW + 12 + badge_width(card.chip) > room);
     h.h = kHeaderH + 22 * static_cast<float>(h.lines.size() - 1) + (h.chipBelow ? 26.0f : 0.0f);
@@ -637,7 +645,8 @@ void draw_card(const Card& card, const Rect& r, int index) {
     const float tx = r.x + kPad + 18;
     // Its title on as many lines as it needs before its tag and ⋯ menu (a narrow card, a longer language).
     for (size_t i = 0; i < header.lines.size(); ++i)
-        cv.text(header.lines[i], t::kTitle2, {tx, hy + 22 * i, std::max(0.0f, right - tx), 22}, col(app.c->label));
+        cv.text(header.lines[i], t::kTitle2, {tx, hy + 22 * i, std::max(0.0f, (i == 0 ? right : r.right() - kPad) - tx), 22},
+                col(app.c->label));
     app.drawnLabels.push_back({card.title, card.title, {r.x, r.y, r.w, header.h}});
     if (!card.chip.empty()) {
         const float lastW = std::ceil(cv.measure(header.lines.back(), t::kTitle2));
