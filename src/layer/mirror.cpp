@@ -126,6 +126,7 @@ std::mutex pubMutex;
 Published pub;
 // The newest frame submitted: its fence value << 8 | its slot.
 std::atomic<uint64_t> latest{0};
+std::atomic<uint32_t> slotSize[kSlots]{};  // the crop each slot holds: width << 16 | height (the slots may be larger)
 HANDLE frameEvent = nullptr;  // set after each frame published
 
 // ---- the game's side ----
@@ -164,6 +165,7 @@ struct GameSide {  // under gameMutex (the game's release calls; session create 
     ComPtr<ID3D11Fence> read11;
     ComPtr<ID3D12Fence> read12;
     bool broken = false;  // a creation failed: no more copies this session (logged once)
+    uint32_t remakes = 0;  // slot creations this session (game_make_slots' guard)
     bool msaaLogged = false, cropLogged = false;
     // stats since the last line
     uint64_t copies = 0, published = 0, dropped = 0, noSlot = 0;
@@ -222,9 +224,26 @@ void game_release_slots() {
 
 // The slots for a crop of `w` x `h` from an image of resource format `resource` (typed view `view`), made on the
 // game's device and shared. Logged once made, and once if it fails (then the mirror stays off this session).
+//
+// The slots only grow: a crop that fits goes in their top left, its size published with the frame (slotSize). Two
+// sources of different sizes in turn (LMU's menu: its own 1820x1461 eye chain and the layer's 5190-wide output, every
+// frame) once made the slots again twice a frame, ~160 MB each time, until the game crashed (sqvfr-mirror2, 2026-12-08).
 bool game_make_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FORMAT view) {
-    if (game.width == w && game.height == h && game.viewFormat == view)
+    if (w <= game.width && h <= game.height && game.viewFormat == view)
         return true;
+    if (game.viewFormat == view) {  // grow to hold both
+        w = std::max(w, game.width);
+        h = std::max(h, game.height);
+    }
+    // A guard: slots made again and again (a format flipping between sources) would cost the game memory and time;
+    // the mirror steps aside for the session instead.
+    if (++game.remakes > 16) {
+        logf("mirror: the shared slots were made %u times this session (the sources keep changing: last %ux%u format "
+             "%d): the mirror is off for the rest of this session, the game untouched",
+             game.remakes - 1, w, h, static_cast<int>(view));
+        game.broken = true;
+        return false;
+    }
     game_release_slots();
     const DXGI_FORMAT family = typeless_of(resource != DXGI_FORMAT_UNKNOWN ? resource : view);
     DXGI_FORMAT made = family;
@@ -583,6 +602,7 @@ void game_copy(XrSwapchain chain, uint32_t index) {
         game.slotCopyValue[slot] = game.copyValue;
     }
     game.slotValue[slot] = 0;  // holds a copy not yet submitted
+    slotSize[slot].store(box.width << 16 | box.height, std::memory_order_relaxed);
     game.pending[chain] = {slot, info.acquired, sub.arrayIndex, rect};
     const int64_t end = qpc_now();
     ++game.copies;
@@ -1107,7 +1127,8 @@ bool mirror_make_feed(Mirror& m, uint32_t width) {
     return true;
 }
 
-void mirror_draw(Mirror& m, ID3D11RenderTargetView* target, uint32_t tw, uint32_t th, bool letterbox, bool encode) {
+void mirror_draw(Mirror& m, ID3D11RenderTargetView* target, uint32_t tw, uint32_t th, bool letterbox, bool encode,
+                 float u, float v) {
     D3D11_VIEWPORT vp{0, 0, static_cast<float>(tw), static_cast<float>(th), 0, 1};
     if (letterbox) {
         const float src = 16.0f / 9.0f, dst = static_cast<float>(tw) / th;  // the view is 16:9 in angle
@@ -1121,7 +1142,7 @@ void mirror_draw(Mirror& m, ID3D11RenderTargetView* target, uint32_t tw, uint32_
         const float black[4] = {0, 0, 0, 1};
         m.ctx->ClearRenderTargetView(target, black);
     }
-    const float constants[8] = {0, 0, 1, 1, encode ? 1.0f : 0.0f, 0, 0, 0};
+    const float constants[8] = {0, 0, u, v, encode ? 1.0f : 0.0f, 0, 0, 0};  // the crop: the slot's top left u x v
     m.ctx->UpdateSubresource(m.constants.Get(), 0, nullptr, constants, 0, 0);
     m.ctx->OMSetRenderTargets(1, &target, nullptr);
     m.ctx->RSSetViewports(1, &vp);
@@ -1214,16 +1235,19 @@ void mirror_thread_main() {
             m.skipped += v - m.shown - 1;  // frames published while the mirror was busy (it shows only the newest)
         m.ctx->Wait(m.written.Get(), v);  // on the GPU: the game's copy of frame v done
         const bool encode = is_srgb(m.viewFormat) || is_float(m.viewFormat) || !s.unormSrgb;
+        const uint32_t size = slotSize[slot].load(std::memory_order_relaxed);
+        const float u = m.width ? std::min(1.0f, static_cast<float>(size >> 16) / m.width) : 1.0f;
+        const float uv = m.height ? std::min(1.0f, static_cast<float>(size & 0xffff) / m.height) : 1.0f;
         ID3D11ShaderResourceView* nullSrv = nullptr;
         if (s.spout && mirror_make_feed(m, static_cast<uint32_t>(s.feedWidth))) {
             m.ctx->PSSetShaderResources(0, 1, m.srvs[slot].GetAddressOf());
-            mirror_draw(m, m.feedRtv.Get(), m.feedW, m.feedH, false, encode);
+            mirror_draw(m, m.feedRtv.Get(), m.feedW, m.feedH, false, encode, u, uv);
             ++m.spoutFrames;
         }
         const bool toWindow = m.window && mirror_window_targets(m);
         if (toWindow) {
             m.ctx->PSSetShaderResources(0, 1, m.srvs[slot].GetAddressOf());
-            mirror_draw(m, m.backbuffer.Get(), m.windowW, m.windowH, true, encode);
+            mirror_draw(m, m.backbuffer.Get(), m.windowW, m.windowH, true, encode, u, uv);
         }
         m.ctx->PSSetShaderResources(0, 1, &nullSrv);
         m.ctx->OMSetRenderTargets(0, nullptr, nullptr);
