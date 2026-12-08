@@ -374,8 +374,9 @@ float game_panel(float x, float y, float w, bool draw) {
              last.baseline ? tr(L"pixels saved (QVFR was off)") : tr(L"pixels saved"), app.c->blue_text},
         };
         // Each column as wide as its number or its words on one line, the room left shared out as equal gaps; where
-        // that leaves less than kStatGap between them (a longer language: captions running into each other), thirds
-        // kStatGap apart, the words wrapping.
+        // that leaves less than kStatGap between them (a longer language: captions running into each other), kStatGap
+        // apart, each column sized to its caption: the fewest lines for the longest caption (then for the others), the
+        // room left shared out, so a short caption doesn't keep a third that a long one needs.
         float colX[3], colW[3], natural = 0;
         for (int i = 0; i < 3; ++i) {
             colW[i] = std::ceil(std::max(cv.measure(figures[i].value, t::kBigNumber), cv.measure(figures[i].label, t::kCallout))) + 2;
@@ -383,11 +384,39 @@ float game_panel(float x, float y, float w, bool draw) {
         }
         constexpr float kStatGap = 20;
         const float gap = (inner - natural) / 2;
-        for (int i = 0; i < 3; ++i) {
-            if (gap < kStatGap)
-                colW[i] = (inner - 2 * kStatGap) / 3;
-            colX[i] = i == 0 ? 0 : colX[i - 1] + colW[i - 1] + (gap < kStatGap ? kStatGap : gap);
+        if (gap < kStatGap) {
+            const float room = inner - 2 * kStatGap;
+            // The narrowest width that shows column i's caption on `lines` lines (at least its number's width).
+            const auto width_for = [&](int i, int lines) {
+                const float least = std::ceil(cv.measure(figures[i].value, t::kBigNumber)) + 2;
+                float lo = least, hi = std::max(least, colW[i]);
+                if (cv.measure_height(figures[i].label, t::kCallout, lo) <= lines * t::kCallout.lineHeight + 0.5f)
+                    return lo;
+                for (int k = 0; k < 12; ++k) {
+                    const float mid = (lo + hi) / 2;
+                    (cv.measure_height(figures[i].label, t::kCallout, mid) <= lines * t::kCallout.lineHeight + 0.5f ? hi : lo) = mid;
+                }
+                return std::ceil(hi);
+            };
+            bool placed = false;
+            for (int most = 1; most <= 4 && !placed; ++most) {  // the fewest lines the tallest caption can take
+                float need[3], used = 0;
+                for (int i = 0; i < 3; ++i) {  // each caption at most `most` lines; the room left then shared out
+                    need[i] = width_for(i, most);
+                    used += need[i];
+                }
+                if (used <= room) {
+                    for (int i = 0; i < 3; ++i)
+                        colW[i] = need[i] + (room - used) / 3;
+                    placed = true;
+                }
+            }
+            if (!placed)
+                for (float& c : colW)
+                    c = room / 3;
         }
+        for (int i = 0; i < 3; ++i)
+            colX[i] = i == 0 ? 0 : colX[i - 1] + colW[i - 1] + (gap < kStatGap ? kStatGap : gap);
         float labelH = 0;
         for (int i = 0; i < 3; ++i)
             labelH = std::max(labelH, cv.measure_height(figures[i].label, t::kCallout, colW[i]));
