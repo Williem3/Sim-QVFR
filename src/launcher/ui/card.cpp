@@ -522,8 +522,10 @@ void Body::more(const std::wstring& label, const std::vector<std::wstring>& hidd
     // blue, so it reads as something that opens rather than as a row's label.
     const float y = y_ + h_, h = t::kControlHeight;
     if (draw_) {
-        const std::wstring text =
-            open ? trf(L"Hide {name}", {{L"name", label}}) : trf(L"Show {name}", {{L"name", label}});
+        // A sentence's start in capitals in every language: German's "{name} einblenden" would start "alle 4 Prüfungen".
+        std::wstring text = open ? trf(L"Hide {name}", {{L"name", label}}) : trf(L"Show {name}", {{L"name", label}});
+        if (!text.empty())
+            text.replace(0, 1, lang::upper(text.substr(0, 1)));
         constexpr float kChevronW = 10, kChevronGap = 6, kInset = 8;
         const float room = std::max(0.0f, w_ - kChevronGap - kChevronW - kInset);
         const std::wstring shown = fit(text, kButtonLabel, room);
