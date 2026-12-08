@@ -159,6 +159,8 @@ struct GameSide {  // under gameMutex (the game's release calls; session create 
 };
 std::mutex gameMutex;
 GameSide game;
+// Outside this namespace `game` also names layer::game (state.h, the game adapter): code there uses this instead.
+GameSide& game_side() { return game; }
 
 // ---- the mirror thread ----
 
@@ -1165,9 +1167,9 @@ void mirror_wrap_dispatch(Dispatch& d) {
 void mirror_session_created(const XrBaseInStructure* binding) {
     {
         std::lock_guard guard(gameMutex);
-        game = GameSide{};
+        game_side() = GameSide{};
         if (!game_start(binding)) {
-            game.api = Api::None;
+            game_side().api = Api::None;
             return;
         }
     }
@@ -1194,12 +1196,12 @@ void mirror_session_destroyed() {
     {
         std::lock_guard guard(gameMutex);
         game_release_slots();
-        close_handle(game.fenceHandle);
+        close_handle(game_side().fenceHandle);
         {
             std::lock_guard g(pubMutex);
             pub = Published{};
         }
-        game = GameSide{};
+        game_side() = GameSide{};
     }
     std::lock_guard c(chainsMutex);
     source = Source{};
