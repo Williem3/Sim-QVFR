@@ -47,7 +47,8 @@ public:
     void popup(Ctl id, const std::wstring& label, const std::wstring& value, const std::vector<std::wstring>& items,
                Applies applies = Applies::None);
     // A pop-up with its help: the help wrapped right under the label (as a switch's), the pop-up beside them, top-aligned
-    // and `controlW` wide (one width for every pop-up of a card, so their edges line up).
+    // and `controlW` wide (one width for every pop-up of a card, so their edges line up); a help that would take more
+    // than three lines there goes under the row at the card's full width.
     void popup_help(Ctl id, const std::wstring& label, const std::wstring& value, const std::vector<std::wstring>& items,
                     const std::wstring& help, float controlW);
     // A label with one line of text under it and buttons trailing (a DLL: Choose…).

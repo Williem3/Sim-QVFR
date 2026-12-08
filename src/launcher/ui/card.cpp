@@ -226,18 +226,23 @@ void Body::popup_help(Ctl id, const std::wstring& label, const std::wstring& val
     const float textW = std::max(80.0f, w_ - cw - 12);
     const std::vector<std::wstring> lines = label_lines(label, textW);
     const float lh = kLineH * static_cast<float>(lines.size());
-    const float dh = help.empty() ? 0 : app.canvas.measure_height(help, t::kCallout, textW);
     const float ly = (kChoiceH - kLineH) / 2;  // the label's first line level with the pop-up's text
-    const float y = y_ + h_, h = std::max(kChoiceH, ly + lh + (dh > 0 ? 2 + dh : 0));
+    // The help under the label, in its column; where that column would make it a strip of more than three lines (a
+    // longer language), under the row at the card's full width instead, as a switch's help is.
+    float dh = help.empty() ? 0 : app.canvas.measure_height(help, t::kCallout, textW);
+    const bool under = dh > 3 * t::kCallout.lineHeight + 1;
+    if (under)
+        dh = app.canvas.measure_height(help, t::kCallout, w_);
+    const float hy = under ? std::max(kChoiceH, ly + lh) + 4 : ly + lh + 2, hw = under ? w_ : textW;
+    const float y = y_ + h_, h = std::max(kChoiceH, dh > 0 ? hy + dh : ly + lh);
     if (draw_) {
         for (size_t i = 0; i < lines.size(); ++i)
             app.canvas.text(lines[i], t::kBody, {x_, y + ly + kLineH * i, textW, kLineH}, col(app.c->label));
         help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(lines.back(), t::kBody)) + 6), y + ly + lh - kLineH);
         popup_button(id, {x_ + w_ - cw, y, cw, kChoiceH}, value, false);
         if (dh > 0) {  // read after the pop-up, as a note under it was
-            reader_text({x_, y + ly + lh + 2, textW, dh}, help);
-            app.canvas.text(help, t::kCallout, {x_, y + ly + lh + 2, textW, dh + 2}, col(app.c->label_secondary), Align::Leading,
-                            false, true);
+            reader_text({x_, y + hy, hw, dh}, help);
+            app.canvas.text(help, t::kCallout, {x_, y + hy, hw, dh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
         }
         record(label, {x_, y, w_, h});
     }
