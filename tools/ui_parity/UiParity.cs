@@ -42,11 +42,14 @@ public static class Native {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr rgn, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+    [DllImport("kernel32.dll")] public static extern IntPtr VirtualAllocEx(IntPtr proc, IntPtr at, UIntPtr size, uint type, uint protect);
+    [DllImport("kernel32.dll")] public static extern bool VirtualFreeEx(IntPtr proc, IntPtr at, UIntPtr size, uint type);
+    [DllImport("kernel32.dll")] public static extern bool WriteProcessMemory(IntPtr proc, IntPtr at, byte[] data, UIntPtr size, out UIntPtr written);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
-    public const uint SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10;
+    public const uint SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_NOSENDCHANGING = 0x400;
     public const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
-    public const uint WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_MOUSEWHEEL = 0x20A, WM_MOUSELEAVE = 0x2A3;
+    public const uint WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_MOUSEWHEEL = 0x20A, WM_MOUSELEAVE = 0x2A3, WM_DPICHANGED = 0x2E0;
     public static readonly IntPtr PerMonitorV2 = new IntPtr(-4);
     public static void Dpi() { SetThreadDpiAwarenessContext(PerMonitorV2); }
 }
@@ -99,6 +102,28 @@ public static class Json {
             }
         }
         return b.Append("\"").ToString();
+    }
+
+    // The strings of a JSON array of strings, as Str writes them (the replay's tree changes).
+    public static List<string> Strings(string array) {
+        var o = new List<string>();
+        int i = 0;
+        while (i < array.Length) {
+            if (array[i] != '"') { ++i; continue; }
+            var b = new StringBuilder();
+            for (++i; i < array.Length && array[i] != '"'; ++i) {
+                if (array[i] != '\\' || i + 1 >= array.Length) { b.Append(array[i]); continue; }
+                char c = array[++i];
+                if (c == 'n') b.Append('\n');
+                else if (c == 'r') b.Append('\r');
+                else if (c == 't') b.Append('\t');
+                else if (c == 'u' && i + 4 < array.Length) { b.Append((char)Convert.ToInt32(array.Substring(i + 1, 4), 16)); i += 4; }
+                else b.Append(c);
+            }
+            ++i;
+            o.Add(b.ToString());
+        }
+        return o;
     }
 }
 
@@ -210,6 +235,9 @@ public class Session : IDisposable {
     public IntPtr Hwnd;
     public AutomationElement Root;
     public uint Dpi = 96;
+    // The DPI the launcher draws at, whatever the monitor's scale (0: the monitor's). Pinned, a screenshot of a client
+    // size is always the same pixels (1440 x 900 at 144: 2160 x 1350), so captures made on different displays pair up.
+    public static uint PinDpi = 144;
     public int W, H;  // the client size asked for, DIPs
     public string Log = "";
     CacheRequest cache;
@@ -282,21 +310,63 @@ public class Session : IDisposable {
         W = w; H = h;
         Dpi = Native.GetDpiForWindow(Hwnd);
         if (Dpi == 0) Dpi = 96;
+        if (PinDpi != 0 && PinDpi != Dpi) {
+            if (!pinned) Pin(PinDpi);
+            Dpi = PinDpi;
+        }
         int cw = (int)Math.Round(w * Dpi / 96.0), ch = (int)Math.Round(h * Dpi / 96.0);
         var r = new Native.RECT { Left = 0, Top = 0, Right = cw, Bottom = ch };
         Native.AdjustWindowRectExForDpi(ref r, Native.WS_OVERLAPPEDWINDOW, false, 0, Dpi);
         int ww = r.Right - r.Left, wh = r.Bottom - r.Top;
         for (int attempt = 0; attempt < 3; ++attempt) {
-            Native.SetWindowPos(Hwnd, IntPtr.Zero, -ww - 400, 0, ww, wh, Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+            // SWP_NOSENDCHANGING: the launcher's minimum size (WM_GETMINMAXINFO) is in the monitor's DPI, so with the
+            // scale pinned under the monitor's it would refuse 1024 x 768
+            uint flags = Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | (pinned ? Native.SWP_NOSENDCHANGING : 0);
+            Native.SetWindowPos(Hwnd, IntPtr.Zero, -ww - 400, 0, ww, wh, flags);
             Native.RECT c;
             Native.GetClientRect(Hwnd, out c);
             if (c.Right == cw && c.Bottom == ch) break;
             ww += cw - c.Right;  // the frame differs from AdjustWindowRect's: grow or shrink by the gap
             wh += ch - c.Bottom;
         }
+        {
+            Native.RECT c;
+            Native.GetClientRect(Hwnd, out c);
+            if (c.Right != cw || c.Bottom != ch)
+                Log += "client " + c.Right + " x " + c.Bottom + " px, not " + cw + " x " + ch + " (" + w + " x " + h + " DIPs at " + Dpi + " DPI)\n";
+        }
         Native.PostMessageW(Hwnd, Native.WM_MOUSELEAVE, IntPtr.Zero, IntPtr.Zero);
         Native.RedrawWindow(Hwnd, IntPtr.Zero, IntPtr.Zero, 0x1 | 0x100);  // RDW_INVALIDATE | RDW_UPDATENOW: drawn at the new size
         Thread.Sleep(100);
+    }
+
+    // The launcher told its DPI changed to `dpi` (WM_DPICHANGED, as Windows does when a window moves to another
+    // monitor: launcher_window.cpp sets the canvas to HIWORD(wParam) and takes the suggested rect). Its lParam points to
+    // that rect, so the rect is written into the launcher's own memory first (a message's pointer isn't carried across
+    // processes). Only this kit's own launcher process; Windows' scale settings are never touched. A real DPI change
+    // (the window dragged to another monitor) would undo it: the window stays off screen, where none comes.
+    bool pinned;
+    void Pin(uint dpi) {
+        Native.RECT wr;
+        Native.GetWindowRect(Hwnd, out wr);
+        var data = new byte[16];
+        BitConverter.GetBytes(wr.Left).CopyTo(data, 0);
+        BitConverter.GetBytes(wr.Top).CopyTo(data, 4);
+        BitConverter.GetBytes(wr.Right).CopyTo(data, 8);
+        BitConverter.GetBytes(wr.Bottom).CopyTo(data, 12);
+        IntPtr mem = Native.VirtualAllocEx(Proc.Handle, IntPtr.Zero, (UIntPtr)16, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
+        if (mem == IntPtr.Zero) throw new Exception("could not pin the scale: no memory in the launcher");
+        try {
+            UIntPtr written;
+            if (!Native.WriteProcessMemory(Proc.Handle, mem, data, (UIntPtr)16, out written))
+                throw new Exception("could not pin the scale: the rect was not written");
+            IntPtr result;
+            Native.SendMessageTimeoutW(Hwnd, Native.WM_DPICHANGED, new IntPtr((int)(dpi << 16 | dpi)), mem, 0x2 /* SMTO_ABORTIFHUNG */, 5000, out result);
+        } finally {
+            Native.VirtualFreeEx(Proc.Handle, mem, UIntPtr.Zero, 0x8000 /* MEM_RELEASE */);
+        }
+        Dpi = dpi;
+        pinned = true;
     }
 
     public List<El> Read() {
@@ -1214,6 +1284,8 @@ public static class Compare {
         md.Append("# UI parity: ").Append(Path.GetFileName(a.TrimEnd('\\'))).Append(" vs ").Append(Path.GetFileName(b.TrimEnd('\\'))).Append("\n\n");
         int fails = 0;
         var report = new StringBuilder();
+        var tree = new StringBuilder();
+        treeDiffer = 0;
 
         // dumps (and Tab orders) and replay: text, any difference fails
         foreach (string part in new[] { "dumps", "replay" }) {
@@ -1226,8 +1298,9 @@ public static class Compare {
                     report.Append("FAIL ").Append(part).Append('/').Append(f).Append(": only in ").Append(File.Exists(fa) ? "before" : "after").Append('\n');
                     continue;
                 }
-                var la = File.ReadAllLines(fa);
-                var lb = File.ReadAllLines(fb);
+                var la = Functional(part, f, File.ReadAllLines(fa)).ToArray();
+                var lb = Functional(part, f, File.ReadAllLines(fb)).ToArray();
+                if (part == "replay") TreeChanges(File.ReadAllLines(fa), File.ReadAllLines(fb), tree);
                 if (la.SequenceEqual(lb)) { ++same; continue; }
                 ++diff;
                 report.Append("FAIL ").Append(part).Append('/').Append(f).Append('\n');
@@ -1255,6 +1328,8 @@ public static class Compare {
             md.Append("- ").Append(part).Append(": ").Append(files.Count).Append(" files, ").Append(same).Append(" the same, **")
               .Append(diff).Append(" different**\n");
         }
+        md.Append("- replay's tree changes (information only: what else shows after an action depends on the screenful): ")
+          .Append(treeDiffer).Append(" actions differ, listed in replay-tree.txt\n");
         // geometry: reported, never a failure
         {
             var files = Rel(Path.Combine(a, "geometry")).Intersect(Rel(Path.Combine(b, "geometry"))).ToList();
@@ -1289,7 +1364,48 @@ public static class Compare {
         if (!string.IsNullOrEmpty(kitNote)) md.Append(kitNote).Append('\n');
         Util.Write(Path.Combine(outDir, "summary.md"), md.ToString());
         Util.Write(Path.Combine(outDir, "report.txt"), report.Length == 0 ? "no differences\n" : report.ToString());
+        Util.Write(Path.Combine(outDir, "replay-tree.txt"), tree.Length == 0 ? "no differences\n" : tree.ToString());
         return fails;
+    }
+
+    // kText_N and kNone_N number the texts showing in a screenful (accessibility.cpp): positional, so left out.
+    static readonly Regex TextKey = new Regex("\"key\":\"(kText|kNone)_\\d+\"");
+    static readonly Regex TreeField = new Regex(",\"tree\":(\\[.*\\])\\}$");
+    static string Unnumbered(string l) { return TextKey.Replace(l, "\"key\":\"$1_#\""); }
+
+    // What a file says about function, apart from where it showed. A dump is read a screenful at a time
+    // ({"scrolled":N} between): a layout change moves where each screenful starts, so the same controls fall into other
+    // screenfuls, repeat across two, and the texts renumber. Its screenfuls are merged: every line once, in the order
+    // first seen, the markers dropped and the text keys unnumbered. Tab orders (dumps\<tag>-tab\*.txt) are compared as
+    // they are. A replay step is compared without its tree changes (TreeChanges): page, action, control, argument and
+    // the ini files' hashes after it.
+    static int treeDiffer;
+    static List<string> Functional(string part, string file, string[] lines) {
+        if (part == "replay") return lines.Select(l => TreeField.Replace(l, "}")).ToList();
+        if (!file.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)) return lines.ToList();
+        var seen = new HashSet<string>();
+        var o = new List<string>();
+        foreach (string raw in lines) {
+            if (raw.StartsWith("{\"scrolled\":")) continue;
+            string l = Unnumbered(raw);
+            if (seen.Add(l)) o.Add(l);
+        }
+        return o;
+    }
+
+    // The replay's tree changes step by step (as sets, text keys unnumbered): information only. An action's effect on
+    // the settings is the ini hashes, which must match; what else showed after it depends on the screenful.
+    static void TreeChanges(string[] a, string[] b, StringBuilder o) {
+        for (int i = 0; i < Math.Min(a.Length, b.Length); ++i) {
+            Match ma = TreeField.Match(a[i]), mb = TreeField.Match(b[i]);
+            var ta = new HashSet<string>(Json.Strings(ma.Success ? ma.Groups[1].Value : "[]").Select(Unnumbered));
+            var tb = new HashSet<string>(Json.Strings(mb.Success ? mb.Groups[1].Value : "[]").Select(Unnumbered));
+            if (ta.SetEquals(tb)) continue;
+            ++treeDiffer;
+            o.Append("step ").Append(i).Append(": ").Append(Trim(TreeField.Replace(b[i], "}"))).Append('\n');
+            foreach (string l in ta.Except(tb).Take(6)) o.Append("    before ").Append(Trim(l)).Append('\n');
+            foreach (string l in tb.Except(ta).Take(6)) o.Append("    after  ").Append(Trim(l)).Append('\n');
+        }
     }
 
     static string Trim(string l) { return l.Length > 300 ? l.Substring(0, 300) + "\u2026" : l; }

@@ -15,6 +15,10 @@ powershell -ExecutionPolicy Bypass -File tools\ui_parity\ui_parity.ps1 -Compare 
 `-Root` (default `E:\Development\ReverseEngineer\sim-qvfr-local\launcher-ui`) holds the runs, the stage and the
 comparisons. `-Passes dumps,tab,languages,replay` picks passes; `-Games 3,7` limits a trial to those rail indices;
 `-NoShots` skips screenshots; `-Seed` is the installed Sim-QVFR the settings and mods are copied from (only read).
+`-Scale` (percent, default 150) is the scale the launcher draws at, whatever the display's: the kit tells its own launcher
+process its DPI changed (WM_DPICHANGED, as a move to another monitor does), so a client size is always the same pixels
+(1440 x 900 at 150%: 2160 x 1350) and captures made on different displays pair up. Windows' scale settings are never
+touched; `-Scale 0` keeps the display's.
 
 ## What a capture does
 
@@ -59,6 +63,14 @@ launcher started is killed by its process id (Close would hide it to the tray).
 `compare-<before>-vs-<after>\summary.md`: dumps (with Tab orders) and replay file by file, any difference a FAIL
 listed in `report.txt`; geometry counted only; screenshots pixel by pixel, a changed pair written to `shots\` as
 before | after | changed pixels in red (identical pairs are counted, not written).
+
+What is compared is function, not where it showed. A dump is read a screenful at a time, so a change to heights (a
+label that wraps, a taller control) moves where each screenful starts: the same controls fall into other screenfuls,
+repeat across two, and the texts (`kText_N`, `kNone_N`, numbered by what shows) renumber. So each state's screenfuls
+are merged before comparing: every line once, in the order first seen, the `{"scrolled":N}` markers dropped and the
+text keys unnumbered. Tab orders are compared as they are. The replay is compared step by step on its page, action,
+control, argument and the ini files' hashes after it; its tree changes (what else showed after the action, which also
+depends on the screenful) go to `replay-tree.txt` as information, compared as sets with the text keys unnumbered.
 
 ## Normalised
 

@@ -23,6 +23,9 @@ param(
     # Tab order, English dark: the window comes to the front), languages (the 10 other languages, dark), replay.
     [string[]]$Passes = @('dumps', 'tab', 'languages', 'replay'),
     [string[]]$Games = @(),  # only these rail indices, "3,7" (a quick trial); empty: every game
+    # The scale the launcher draws at, in percent, whatever the display's (0: the display's): screenshots of one client
+    # size are then always the same pixels, so captures from different displays pair up. 150: 1440 x 900 is 2160 x 1350.
+    [int]$Scale = 150,
     [switch]$NoShots
 )
 $ErrorActionPreference = 'Stop'
@@ -78,6 +81,7 @@ function Import-Kit {
     $consts['kModSettingsMax'] = [int]([regex]::Match($m, 'kModSettingsMax\s*=\s*(\d+)').Groups[1].Value)
     [UiParity.Names]::Load((Join-Path $repo 'src\launcher\ui\window_state.h'), $consts)
     [UiParity.Session]::InitIds()
+    [UiParity.Session]::PinDpi = [uint32]([Math]::Round($Scale * 96 / 100.0))
 }
 
 # A key in an ini's section set (added when missing), its line endings and encoding (UTF-8, no BOM) kept.
@@ -199,7 +203,7 @@ if ($Capture) {
     $exeSha = (Get-FileHash -Algorithm SHA256 (Join-Path $stage 'sim-qvfr-launcher.exe')).Hash
     $commit = ''
     try { $commit = (& git -C $repo -c safe.directory=* rev-parse HEAD 2>$null) } catch {}
-    Write-Log $run "capture $Name of $buildFolder (launcher sha256 $exeSha; kit at $commit); stage $stage"
+    Write-Log $run "capture $Name of $buildFolder (launcher sha256 $exeSha; kit at $commit; scale $Scale%); stage $stage"
     $gameList = New-Object 'System.Collections.Generic.List[int]'
     foreach ($g in ($Games | ForEach-Object { $_ -split ',' } | Where-Object { $_ })) { $gameList.Add([int]$g) }
     $stats = [ordered]@{}
@@ -273,6 +277,7 @@ if ($Capture) {
     # what was normalised, and what could not be reached
     $norm = [UiParity.Norm]::Used
     $md = @("# Capture $Name", '', "Build: $buildFolder", "Launcher SHA-256: $exeSha", "Kit commit: $commit",
+            "Scale: $Scale% ($([UiParity.Session]::PinDpi) DPI; 0: the display's)",
             "Took $([int]$sw.Elapsed.TotalMinutes) min", '', '## Passes', '')
     foreach ($k in $stats.Keys) { $md += "- $k`: $($stats[$k])" }
     $md += @('', '## Normalised in names, help and values', '')
