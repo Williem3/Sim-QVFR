@@ -37,7 +37,9 @@ void car_light_frame_end() {
     carLightCpu.store(static_cast<float>(g.carLightPass.cpu_ms()), std::memory_order_relaxed);
     if (windows % 10 == 1) {  // the first average, then every 900 frames (debug logs: why the runs went as they did)
         const CarLightPass::Reasons r = g.carLightPass.take_reasons();
-        simqvfr::logd("lmu car light: runs: %llu relit, %llu night vision's colour alone (no car part %llu, no camera "
+        // At info level: "passes relit" below counts night vision's colour-only runs too, so a player's log needs this
+        // split to tell a relight that ran from one that didn't (2026-12-07: the reason for a flat-looking run).
+        simqvfr::logf("lmu car light: runs: %llu relit, %llu night vision's colour alone (no car part %llu, no camera "
                       "%llu, no depth view %llu, depth and slots' samples differ %llu, camera singular %llu); the last "
                       "upload: %u slots drawn, %u with floodlights, %u paint, %u the game's normal, %u spotlights",
                       r.relit, r.alone, r.noCar, r.noCamera, r.noDepth, r.samples, r.singular, r.slots, r.lit, r.paint,
@@ -51,6 +53,12 @@ void car_light_frame_end() {
                       sw.seen, sw.notBound, sw.otherLayout, sw.notValid, sw.notRead, sw.given, sw.listed, kept, outOfReach);
         g.spotWhy = {};
     }
+    if (windows % 10 == 1)  // the depth it reads: before the transparents (the glass) or as the pass ends it
+        simqvfr::logf("lmu car light: the depth before the glass: %llu copies, %llu refused; %llu relit passes read one "
+                      "(so far; the rest read the depth as the pass ends it, the windscreen in it)",
+                      static_cast<unsigned long long>(g.stats.lightDepthCopies),
+                      static_cast<unsigned long long>(g.stats.lightDepthRefused),
+                      static_cast<unsigned long long>(g.stats.lightDepthRead));
     if (windows % 10 == 1)  // the first average, then every 900 frames
         simqvfr::logf("lmu car light: %s; %.3f ms GPU and %.3f ms CPU per frame (the last 90 frames); %llu passes relit, "
                       "%zu floodlights this frame, %llu car part draws given lights, %llu without (no light buffer read "

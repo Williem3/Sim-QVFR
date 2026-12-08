@@ -244,8 +244,10 @@ private:
 
 // Dev builds' debug view (qvfr_frame.cpp, Ctrl+Alt+K): each car part painted by what the relight sees (red: lacquer,
 // green: its floodlights, blue: the game's normal, white: headlights) with its highlights on top, the rest dimmed.
-void car_light_set_debug_view(bool on);
-bool car_light_debug_view();
+// 2: the relight's own terms instead (magenta: the near fade under half, within 1.5 m; yellow: faded in, no floodlight in reach; green: lit;
+// brighter with a highlight added). 0: off.
+void car_light_set_debug_view(int view);
+int car_light_debug_view();
 // The lacquer reflections kept only where the other eye sees the reflected point too (on unless set off: dev builds'
 // Ctrl+Alt+J, qvfr_frame.cpp). Off: each eye's own, as found in its own image.
 void car_light_set_both_eyes(bool on);

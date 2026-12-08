@@ -11,15 +11,61 @@ constexpr int kGlassCopies = 4;
 // draw notes that the depth moved on; the first transparent (blended) one after opaque depth, the depth copied as it
 // stands for DLSS (dlss_depth_copy_list), so its vectors see what lies behind the glass. A pass may copy a few times
 // (transparents, then opaque depth again, then transparents); each copy holds all the opaque depth before it.
+// Night car lighting's copy of the depth before the transparents (Glass::lightDepth): the whole depth target into a
+// texture of ours of its desc (shader-readable only). False: none (no target, or it couldn't be made).
+bool light_depth_copy(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv) {
+    auto& gl = g.glass;
+    ComPtr<ID3D11Resource> resource;
+    dsv->GetResource(&resource);
+    ComPtr<ID3D11Texture2D> depth;
+    if (!resource || FAILED(resource.As(&depth)))
+        return false;
+    D3D11_TEXTURE2D_DESC d{};
+    depth->GetDesc(&d);
+    if (!(d.BindFlags & D3D11_BIND_SHADER_RESOURCE))
+        return false;  // (car_light's depth view needs one too)
+    D3D11_TEXTURE2D_DESC have{};
+    if (gl.lightDepth)
+        gl.lightDepth->GetDesc(&have);
+    if (!gl.lightDepth || have.Width != d.Width || have.Height != d.Height || have.Format != d.Format ||
+        have.SampleDesc.Count != d.SampleDesc.Count || have.MipLevels != d.MipLevels || have.ArraySize != d.ArraySize) {
+        gl.lightDepth.Reset();
+        D3D11_TEXTURE2D_DESC c = d;
+        c.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        c.CPUAccessFlags = 0;
+        c.MiscFlags = 0;
+        c.Usage = D3D11_USAGE_DEFAULT;
+        ComPtr<ID3D11Device> device;
+        context->GetDevice(&device);
+        if (!device || FAILED(device->CreateTexture2D(&c, nullptr, &gl.lightDepth))) {
+            gl.lightDepth.Reset();
+            return false;
+        }
+    }
+    context->CopyResource(gl.lightDepth.Get(), depth.Get());
+    return true;
+}
+
 void glass_before_draw(ID3D11DeviceContext* context) {
     auto& gl = g.glass;
     if (!gl.blends) {
         gl.opaqueSince = true;
+        gl.lightStale = true;
         if (gl.copies)
             ++gl.opaqueAfterCopy;
         return;
     }
     ++g.stats.glassBlendedWriters;
+    // Night car lighting: its own copy before these transparents (DLSS on or off), the car slots' view of the scene.
+    if (g.carLightOn && gl.lightStale && gl.dsv && gl.read) {
+        gl.lightStale = false;
+        if (light_depth_copy(context, gl.dsv)) {
+            gl.lightTaken = true;
+            ++g.stats.lightDepthCopies;
+        } else {
+            ++g.stats.lightDepthRefused;
+        }
+    }
     // The focus corridor's copy of the eye's opaque depth and its road (once a pass); none on the A/B's side without the
     // corridor (its whole cost left out), but for show mode, which never masks.
     if (g.corridor.on && (!g.corridor.abOff || g.corridor.show) && gl.opaqueSince && gl.dsv)

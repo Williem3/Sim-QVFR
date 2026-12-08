@@ -500,6 +500,13 @@ struct State {
         int copies = 0;          // this pass's
         uint64_t opaqueAfterCopy = 0;  // unblended depth-writing draws since its last copy
         bool copied = false;     // this pass has a copy for DLSS
+        // Night car lighting's own copy (car_light_run): the scene's depth before the transparents, as the car slots
+        // see it (slot_writes: the glass writes no slot). The relight read the depth as the pass ends it, the player's
+        // windscreen in it at ~0.75 m, so every car seen through the glass came out nearer than its 1 m cockpit fade
+        // and was left as drawn (2026-12-07). Whole (a depth target can't be copied in part); made on its first use.
+        ComPtr<ID3D11Texture2D> lightDepth;
+        bool lightStale = true;  // an unblended draw wrote the depth since the pass began or this copy was taken
+        bool lightTaken = false; // this pass has one (car_light_run reads it in place of the depth target)
     } glass;
     // The game's latest CopySubresourceRegions (mvr_copy_source): dst raw, compared only; src held (hold: the caller
     // queries it after the game may have released it; given back two frame ends later); the frame count when seen.

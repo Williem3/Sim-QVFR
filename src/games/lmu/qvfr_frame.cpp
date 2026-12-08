@@ -1168,10 +1168,15 @@ void ab_frame_begin(simqvfr::CarLighting& light) {
         const bool debugDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
                                (GetAsyncKeyState('K') & 0x8000);
         if (debugDown && !debugKeyHeld) {
-            car_light_set_debug_view(!car_light_debug_view());
-            simqvfr::logf("lmu car light: Ctrl+Alt+K: the debug view %s (red: lacquer, green: floodlights, blue: the "
-                          "game's normal, white: headlights; the rest dimmed)",
-                          car_light_debug_view() ? "on" : "off");
+            // Off -> the car parts' inputs -> the relight's terms -> off.
+            car_light_set_debug_view((car_light_debug_view() + 1) % 3);
+            static const char* const kViews[] = {
+                "off",
+                "1, the car parts' inputs (red: lacquer, green: floodlights, blue: the game's normal, white: headlights; "
+                "the rest dimmed)",
+                "2, the relight's terms (magenta: near fade under half, read as within 1.5 m; yellow: no floodlight in reach; green: "
+                "lit; brighter: a highlight added)"};
+            simqvfr::logf("lmu car light: Ctrl+Alt+K: the debug view %s", kViews[car_light_debug_view()]);
         }
         debugKeyHeld = debugDown;
         // Ctrl+Alt+J: the reflections' check against the other eye (car_light.h car_light_set_both_eyes).

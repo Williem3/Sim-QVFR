@@ -403,6 +403,9 @@ struct MvrPassStats {
     // (summed), unblended depth-writing draws after a pass's last copy (their depth isn't in what DLSS reads), and the
     // passes' draws (summed).
     uint64_t glassPasses = 0, glassCopies = 0, glassBlendedWriters = 0, glassRefused = 0, glassCapped = 0;
+    // Night car lighting's own depth before the transparents (mvr_pass_glass.h light_depth_copy): copies taken, refused
+    // (no texture), and relit passes that read one (the rest the depth as the pass ends it).
+    uint64_t lightDepthCopies = 0, lightDepthRefused = 0, lightDepthRead = 0;
     uint64_t glassFirstAt = 0, glassOpaqueAfter = 0, glassPassDraws = 0;
     // The game's command lists executed on the immediate context (LMU's sun shadows: worker-recorded, replayed in pass
     // 0's Pre Render): inside a pass, with the two views on as they began, outside the passes; the hooked calls d3d11

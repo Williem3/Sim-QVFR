@@ -490,8 +490,14 @@ void car_light_run(ID3D11DeviceContext* context, ID3D11Resource* scene, ID3D11Re
         ++g.carLightMisses;
     ID3D11DepthStencilView* dsv = scene_depth(drawn);
     ComPtr<ID3D11Resource> depthTexture;
-    if (dsv)
+    if (g.glass.lightTaken && g.glass.lightDepth) {
+        // The depth before the transparents (mvr_pass_glass.h light_depth_copy): what the car slots hold. The depth as
+        // the pass ends it has the player's windscreen in it, every car behind it read as ~0.75 m away (2026-12-07).
+        depthTexture = g.glass.lightDepth;
+        ++g.stats.lightDepthRead;
+    } else if (dsv) {
         dsv->GetResource(&depthTexture);
+    }
     if ((!v.camera || !depthTexture) && !g.carLightSettings.nightVision)
         return;
     v.eyeW = g.view.eyeW;
