@@ -147,9 +147,22 @@ UINT role_of_ps(ID3D11PixelShader* ps) {
             return set.entry[k].role;
         }
     ++g.stats.roleLookupMisses;
-    UINT role = 0, size = sizeof(role);
-    if (FAILED(ps->GetPrivateData(kYebisRoleGuid, &size, &role)) || size != sizeof(role))
+    // The mod's own list (yebis_shaders.h) by the checksum the core's shader service names each shader with; a core
+    // that names none: the role it marked itself (cores up to 2.0.1 still do). lmu_mvr_no_checksums=1: none.
+    UINT role = 0;
+    uint32_t c[4] = {};
+    UINT size = sizeof(c);
+    if (g.noChecksums) {
         role = 0;
+    } else if (SUCCEEDED(ps->GetPrivateData(kShaderChecksumGuid, &size, c)) && size == sizeof(c)) {
+        role = static_cast<UINT>(yebis_role_of_checksum(c));
+    } else {
+        size = sizeof(role);
+        if (FAILED(ps->GetPrivateData(kYebisRoleGuid, &size, &role)) || size != sizeof(role))
+            role = 0;
+    }
+    g.copySeen = g.copySeen || role == static_cast<UINT>(YebisRole::copy);
+    g.blitSeen = g.blitSeen || role == static_cast<UINT>(YebisRole::blit);
     const uint8_t k = set.entry[0].epoch != g.roleEpoch ? 0 : set.entry[1].epoch != g.roleEpoch ? 1 : set.next;
     set.next = static_cast<uint8_t>(1 - k);
     set.entry[k] = {ps, g.roleEpoch, role};

@@ -32,9 +32,17 @@ const TwinEntry& shader_entry(ID3D11VertexShader* vs) {
         unknown->Release();
         return t.Get();  // raw: the game's shader holds it
     };
-    UINT role = 0, size = sizeof(role);
-    if (FAILED(vs->GetPrivateData(kVsRoleGuid, &size, &role)) || size != sizeof(role))
-        role = 0;
+    // The mod's own list (yebis_shaders.h) by the checksum the core names each shader with; else the core's mark.
+    UINT role = 0;
+    uint32_t checksum[4] = {};
+    UINT size = sizeof(checksum);
+    if (SUCCEEDED(vs->GetPrivateData(kShaderChecksumGuid, &size, checksum)) && size == sizeof(checksum)) {
+        role = static_cast<UINT>(vs_role_of_checksum(checksum));
+    } else {
+        size = sizeof(role);
+        if (FAILED(vs->GetPrivateData(kVsRoleGuid, &size, &role)) || size != sizeof(role))
+            role = 0;
+    }
     e = {vs, twin_under(kMvrTwinGuid), twin_under(kMvrInstancedTwinGuid), g.twinEpoch, static_cast<VsRole>(role)};
     if (cb_track()) {  // where it reads its worldMatrix (the probe's reflection), and its view matrices beside it
         UINT world[2] = {};
