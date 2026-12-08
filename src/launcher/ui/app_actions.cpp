@@ -495,15 +495,16 @@ namespace {
 // The controls of a page of cards in the order they were drawn (card by card, top to bottom), from the last frame's
 // hits: each once, a card's menu once per card. What a disclosure hides was not drawn, so it isn't in the order.
 // In a panel only its own hits were drawn, and its Ko-fi button (About) is one of them.
-std::vector<FocusStop> drawn_order(bool panel = false) {
+std::vector<FocusStop> drawn_order(bool panel = false, const std::vector<Hit>& hits = app.hits) {
     static const Ctl kNotStops[] = {kNone, kPage, kGameTab, kTopTab, kTabMenu, kSearch, kProfileMenu, kVersion, kSettings, kThemeToggle,
                                     kLaunch, kSupport, kDiscord, kHelpIcon, kSearchResult, kSearchField, kSheetButton, kSheetField,
-                                    kChecksBadge, kLaunchBadge, kUndoBadge, kUpdateBadge, kColorWheel, kDiagZip, kText};
+                                    kChecksBadge, kLaunchBadge, kUndoBadge, kUpdateBadge, kColorWheel, kDiagZip, kText,
+                                    kScrollbar};
     std::vector<FocusStop> out;
-    for (const Hit& h : app.hits) {
+    for (const Hit& h : hits) {
         if (std::find(std::begin(kNotStops), std::end(kNotStops), h.id) != std::end(kNotStops) && !(panel && h.id == kSupport))
             continue;
-        if (h.r.bottom() < app.scrollArea.y - 2000 || h.r.y > app.scrollArea.bottom() + 2000)
+        if (!panel && (h.r.bottom() < app.scrollArea.y - 2000 || h.r.y > app.scrollArea.bottom() + 2000))
             continue;  // not this page's (an index pass draws far away)
         const bool several = h.id == kCardMenu || h.id == kMore || h.id == kHotkeyKey || h.id == kHotkeyPad ||
                              h.id == kCheckFix || h.id == kCheckOff || h.id == kGameShown ||
@@ -521,8 +522,9 @@ std::vector<FocusStop> drawn_order(bool panel = false) {
 }  // namespace
 
 std::vector<FocusStop> focus_order() {
-    if (app.panel != PanelKind::None) {  // a panel: only its own controls (its ✕ first, as drawn)
-        std::vector<FocusStop> order = drawn_order(true);
+    if (app.panel != PanelKind::None) {  // a panel: only its own controls (its ✕ first, as drawn), all of them, those
+                                         // scrolled out of sight too (Tab brings each into view)
+        std::vector<FocusStop> order = drawn_order(true, app.panelStops.empty() ? app.hits : app.panelStops);
         if (app.panel == PanelKind::Report && !app.reportZip.empty())
             order.push_back({kDiagZip});  // Return shows it in Explorer
         return order;

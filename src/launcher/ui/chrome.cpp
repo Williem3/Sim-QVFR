@@ -235,7 +235,7 @@ void paint() {
     draw_highlight();  // the row Find a setting jumped to
     cv.pop_clip();
     // Where the page is, when it is taller than the window: a thumb at the window's right edge, a fade at a cut edge.
-    scroll_marks(app.scrollArea, app.scroll, app.scrollMax, app.c->bg, W - 6);
+    scroll_marks(app.scrollArea, app.scroll, app.scrollMax, app.c->bg, W - 6, kScrollPage);
 
     page_strip(mainX + pad - 12, W);
     topbar(W);

@@ -130,6 +130,10 @@ void panel_overlay() {
     cv.push_clip({body.x - kRingReach, body.y, body.w + 2 * kRingReach, body.h + kRingReach});
     const size_t firstHit = app.hits.size();
     panel_content(app.panel, body.x, body.y - app.panelScroll, body.w, true);
+    // Its Tab order: every control of it, the ones scrolled out of sight too (Tab brings each into view, input.cpp).
+    app.panelStops.assign(app.hits.begin(), app.hits.end());
+    app.panelStopsBegin = firstHit;
+    app.panelStopsEnd = app.panelStops.size();
     clip_hits_since(firstHit, body);  // a row scrolled under the header never takes the close button's click
     cv.pop_clip();
     // Where the content is, when it scrolls: a thumb in the card's right padding, a fade at a cut edge, as wide as what
@@ -137,7 +141,7 @@ void panel_overlay() {
     // content shows again there at full strength).
     const uint32_t panelBg = app.panel == PanelKind::Color ? app.c->surface : app.c->bg;
     scroll_marks({body.x - kRingReach, body.y, body.w + 2 * kRingReach, body.h}, app.panelScroll, app.panelScrollMax, panelBg,
-                 card.right() - pad / 2 - 1.5f);
+                 card.right() - pad / 2 - 1.5f, kScrollPanel);
     if (app.panelScroll < app.panelScrollMax - 0.5f)
         cv.fill({body.x - kRingReach, body.bottom(), body.w + 2 * kRingReach, kRingReach}, col(panelBg));
     mod_details_overlay();  // over the Settings panel; only it answers while open

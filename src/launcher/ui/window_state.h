@@ -205,8 +205,14 @@ enum Ctl {
     // and Go back (+ its row).
     kPickerTick0, kPickerTickLast = kPickerTick0 + 15, kPickerRetry0, kPickerRetryLast = kPickerRetry0 + 15,
     kPickerSelectFound, kPickerSkip, kPickerInstall, kPickerRetryIndex,
-    kMoreInstall0, kMoreInstallLast = kMoreInstall0 + 15, kMoreRestore0, kMoreRestoreLast = kMoreRestore0 + 15
+    kMoreInstall0, kMoreInstallLast = kMoreInstall0 + 15, kMoreRestore0, kMoreRestoreLast = kMoreRestore0 + 15,
+    // A scrollbar (controls.cpp scroll_marks; option: its ScrollTarget): its thumb dragged, its track clicked a page on.
+    // The pointer's only: the wheel and the keyboard scroll as ever, and a screen reader isn't shown it.
+    kScrollbar
 };
+
+// What a scrollbar scrolls: the page, the open panel, a mod's Details over the Settings panel.
+enum ScrollTarget { kScrollPage, kScrollPanel, kScrollDetails, kScrollTargets };
 
 // A panel (panels.cpp): a modal card over the dimmed window for what doesn't fit a card.
 enum class PanelKind { None, Report, Color, Profiles, About, Settings };
@@ -659,6 +665,18 @@ struct App {
     int modDetail = -1;           // the mod whose Details are open over the Settings panel (pane_mods.cpp); -1 none
     bool modDetailTech = false;   // its Technical details shown
     float modDetailScroll = 0, modDetailScrollMax = 0;
+    // The scrollbars as last drawn (scroll_marks), by ScrollTarget: the view, the thumb's top and height, the length it
+    // travels; and the one being dragged (-1 none), where the pointer holds its thumb.
+    struct ScrollBar {
+        Rect view;
+        float thumbY = 0, thumbH = 0, top = 0, travel = 0;
+    } scrollBars[kScrollTargets];
+    int scrollDrag = -1;
+    float scrollGrab = 0;
+    // An open panel's (or a mod's Details') controls as drawn, before its clip dropped those scrolled out of sight: its
+    // Tab order reaches them all (focus_order), scrolling the one it reaches into view.
+    std::vector<Hit> panelStops;
+    size_t panelStopsBegin = 0, panelStopsEnd = 0;  // its scrolled content's in it (the rest: its header and footer)
     std::wstring modsMessage;
     int modsTone = 3;
     bool lmuGameRead = false;

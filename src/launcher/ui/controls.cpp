@@ -29,7 +29,16 @@ bool drawn_before(Ctl id, int option) {
 
 }  // namespace
 
-void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, float trackX) {
+float* scroll_of(ScrollTarget target, float& max) {
+    switch (target) {
+    case kScrollPanel: max = app.panelScrollMax; return &app.panelScroll;
+    case kScrollDetails: max = app.modDetailScrollMax; return &app.modDetailScroll;
+    default: max = app.scrollMax; return &app.scroll;
+    }
+}
+
+void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, float trackX, ScrollTarget target) {
+    app.scrollBars[target] = {};
     if (scrollMax <= 0.5f || view.h <= 40)
         return;
     constexpr float kFade = 14;
@@ -40,8 +49,19 @@ void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, 
     const float track = view.h - 8, total = view.h + scrollMax;
     const float thumb = std::max(28.0f, track * view.h / total);
     const float y = view.y + 4 + (track - thumb) * std::clamp(scroll / scrollMax, 0.0f, 1.0f);
-    // In light, field-border (3:1 on the page); text-disabled is enough on dark.
-    app.canvas.fill({trackX, y, 3, thumb}, col(app.dark ? app.c->text_disabled : app.c->field_border), 1.5f);
+    app.scrollBars[target] = {view, y, thumb, view.y + 4, track - thumb};
+    // A scrollbar: at rest a thin thumb (field-border in light, 3:1 on the page; text-disabled is enough on dark); under
+    // the pointer or dragged, its track shows and the thumb widens to be easy to hold. Its hit is wider than it looks.
+    const Rect hit{trackX - 5.5f, view.y, 14, view.h};
+    const bool active = app.scrollDrag == target || (app.hover == kScrollbar && app.hoverOption == target && pointer_in(hit));
+    const uint32_t ink = app.dark ? app.c->text_disabled : app.c->field_border;
+    if (active) {
+        app.canvas.fill({trackX - 2.5f, view.y + 4, 8, track}, col(ink, 0.25f), 4);
+        app.canvas.fill({trackX - 2.5f, y, 8, thumb}, col(app.scrollDrag == target ? app.c->label_secondary : ink), 4);
+    } else {
+        app.canvas.fill({trackX, y, 3, thumb}, col(ink), 1.5f);
+    }
+    app.hits.push_back({kScrollbar, hit, target});
 }
 
 bool focused(Ctl id) { return app.keyboard && app.focus == id && !app.popup.open; }

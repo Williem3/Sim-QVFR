@@ -52,7 +52,9 @@ inline constexpr float kSwitchW = t::kSwitchWidth, kSwitchH = t::kSwitchHeight;
 void focus_ring(const Rect& r, float radius);
 // Where a scrolled view is (passive, not a control): a 3px thumb at `track`'s right edge while its content overflows,
 // and a fade to `bg` at a clipped top or bottom edge of `view`.
-void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, float trackX);
+void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, float trackX, ScrollTarget target);
+// The scroll of `target` (where it is and how far it goes), for the scrollbar and for Tab bringing a control into view.
+float* scroll_of(ScrollTarget target, float& max);
 // Text a screen reader reads where it is drawn (accessibility.cpp), in drawn order; `heading` 1-3 for a title.
 void reader_text(const Rect& r, const std::wstring& text, int heading = -1);
 bool focused(Ctl id);

@@ -1015,9 +1015,12 @@ void mod_details_overlay() {
     cv.push_clip(body);
     const size_t firstHit = app.hits.size();
     details_content(i, body.x, body.y - app.modDetailScroll, body.w, true);
+    std::vector<Hit> stops(app.hits.begin(), app.hits.end());  // its Tab order: all of it (input.cpp), the footer's below
+    app.panelStopsBegin = firstHit;
+    app.panelStopsEnd = stops.size();
     clip_hits_since(firstHit, body);
     cv.pop_clip();
-    scroll_marks(body, app.modDetailScroll, app.modDetailScrollMax, app.c->bg, card.right() - pad / 2 - 1.5f);
+    scroll_marks(body, app.modDetailScroll, app.modDetailScrollMax, app.c->bg, card.right() - pad / 2 - 1.5f, kScrollDetails);
     // Footer: Remove mod… leading; View source and the main button trailing.
     const float fy = card.bottom() - footerH;
     cv.line(card.x, fy + 0.5f, card.right(), fy + 0.5f, col(app.c->separator), 1);
@@ -1037,6 +1040,11 @@ void mod_details_overlay() {
         const Rect r{bx, by, bw, t::kControlHeight};
         button(kModDetailSource, r, label, Btn::Secondary);  // edged (controls.cpp)
     }
+    for (size_t k = 0; k < app.hits.size(); ++k)  // the footer's buttons, drawn after the content's clip
+        if (app.hits[k].id == kModDetailRemove || app.hits[k].id == kModDetailApprove || app.hits[k].id == kModDetailSource ||
+            (app.hits[k].id == kModDetailClose && app.hits[k].r.y >= fy))
+            stops.push_back(app.hits[k]);
+    app.panelStops = std::move(stops);
 }
 
 void open_mod_details(size_t i) {

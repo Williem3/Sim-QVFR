@@ -46,7 +46,7 @@ struct Key {
 bool counted(Ctl id) { return id == kNone || id == kText; }
 
 bool listed(const Hit& h) {
-    if (h.r.w <= 0 || h.r.h <= 0 || h.id == kHelpIcon)
+    if (h.r.w <= 0 || h.r.h <= 0 || h.id == kHelpIcon || h.id == kScrollbar)  // a scrollbar: the pointer's only
         return false;
     if (h.id == kNone)
         return !h.tip.empty();
