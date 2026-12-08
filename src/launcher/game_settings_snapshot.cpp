@@ -90,7 +90,7 @@ std::string section(const char* title, bool ok, lmu::File file, const std::strin
     return out;
 }
 
-// A summary setting's short text: "Post Effects High", "Render scale 1.000".
+// A summary setting's short text: "Post effects High", "Render scale 1.000".
 std::string summary_item(const Line& l) {
     if (const lmu::Def* d = lmu_def(l.key)) {
         const std::wstring name = value_name(*d, l.value);

@@ -72,7 +72,7 @@ std::wstring value_name(const ls::Def& d, const std::string& value) {
     return i >= 0 ? std::wstring(tr(d.options[i].name)) : trf(L"Other ({value})", {{L"value", widen_ascii(value)}});
 }
 
-// A stepper's row (Visible Vehicles, Headlights): the number between − and +, as LMU's own arrows; option 0 is −, 1 is +.
+// A stepper's row (Visible vehicles, Headlights): the number between − and +, as LMU's own arrows; option 0 is −, 1 is +.
 void stepper_row(Body& b, std::size_t i, const std::wstring& label, const std::wstring& help, const std::string& value) {
     const Ctl id = setting_ctl(i);
     const std::wstring minus = L"\u2212", plus = L"+", shown = widen_ascii(value);
