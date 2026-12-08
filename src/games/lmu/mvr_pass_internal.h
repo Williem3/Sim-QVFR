@@ -380,8 +380,13 @@ struct State {
         // when the world's camera isn't found (mvr_pass_binds.h car_light_camera).
         uint32_t carDraws[kViewPairs] = {};
         int count = 0, next = 0, last = -1;  // pairs held, the one to replace when full, the one kept last
+        int added = 0;                       // pairs kept this frame, those that replaced another among them
         uint64_t frame = 0;                  // carFrame they were drawn in
     } passPairs[2];
+    // The camera watch's (mvr_view_pair_watch): pairs replaced since it was last read, those of them that held
+    // static-world draws, the most such draws one held, and the most pairs a pass kept in a frame.
+    uint64_t pairReplaced = 0, pairReplacedWorld = 0;
+    uint32_t pairReplacedWorldMost = 0, pairAddedMost = 0;
     CarMotion cars;
     uint64_t carFrame = 0;
     CarMotionStats carLogged;     // the counts at the last log line

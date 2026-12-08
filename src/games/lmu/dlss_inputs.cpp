@@ -26,6 +26,168 @@ bool drawnLogged = false;
 int drawnMisses = 0;
 int choiceSaid = 0;  // passes with more than one pair of the eye's FOV said (the first few)
 
+// The camera watch (the race-start glitch lines, 2026-12-08): what DLSS's camera choice did, a line per second while
+// anything is off and one per 15 s otherwise, and the pass's pairs in full for the first of each kind. What it counts:
+//   the ring: pairs a full pass replaced with later ones (mvr_view_pair_watch: it keeps 16);
+//   blind picks: several pairs with the eye's FOV and none with static-world draws (the first of them taken);
+//   jumps: the eye's camera over 2 m and over 150 m/s from its last pass's (no car does 540 km/h);
+//   the eyes apart: the two eyes' cameras of one frame not 4-9 cm from each other (one of them isn't this frame's);
+//   held and missed passes (the camera of a frame before, none).
+struct Pick {
+    int n = 0, matching = 0, best = -1;
+    unsigned bestWorld = 0;
+} pick;  // drawn_matrices's last choice that wasn't strict (DLSS's)
+struct Watch {
+    LARGE_INTEGER frequency{}, windowStart{}, lastLine{};
+    unsigned passes = 0, blind = 0, fullRing = 0, jumps = 0, held = 0, missed = 0, apartOdd = 0, several = 0;
+    int matchingMost = 0;
+    double jumpMost = 0, apartLeast = 1e9, apartMost = 0;
+    double position[2][3] = {};
+    LARGE_INTEGER positionAt[2] = {};
+    bool havePosition[2] = {}, leftFresh = false;
+    int said = 0, saidInWindow = 0;
+    int marked = 0;  // passes left to say in full after Ctrl+Alt+Q (lmu_camera_watch_mark)
+} watch;
+
+// The camera's place in the world from a view matrix (world -> view, row vectors: its translation in the last row).
+void camera_position(const float (&v)[16], double (&at)[3]) {
+    for (int j = 0; j < 3; ++j)
+        at[j] = -(double{v[12]} * v[j * 4] + double{v[13]} * v[j * 4 + 1] + double{v[14]} * v[j * 4 + 2]);
+}
+
+// The pass's pairs in full, for the first few of the watch's findings (at most two a window, 40 a session).
+void watch_say(int eye, const char* what) {
+    if (watch.said >= 40 || watch.saidInWindow >= 2)
+        return;
+    ++watch.said;
+    ++watch.saidInWindow;
+    float pairs[16][32], expected[16] = {};
+    unsigned world[16] = {};
+    const int n = mvr_view_pairs(eye, pairs, world, 16);
+    const bool haveEye = qvfr_frame_eye_projection(eye, expected);
+    char text[2048];
+    int len = std::snprintf(text, sizeof(text), "lmu dlss: camera watch: pass %d: %s; taken #%d of %d pairs (%d with the "
+                            "eye's FOV):", eye, what, pick.best, n, pick.matching);
+    for (int i = 0; i < n && len > 0 && len < static_cast<int>(sizeof(text)) - 110; ++i) {
+        float v[16], vp[16], p[16];
+        std::memcpy(v, pairs[i], sizeof(v));
+        std::memcpy(vp, pairs[i] + 16, sizeof(vp));
+        const bool shaped = projection_of_pair(v, vp, p);
+        double at[3] = {};
+        if (shaped)
+            camera_position(v, at);
+        len += std::snprintf(text + len, sizeof(text) - len, " [#%d %s, %u world draws, at %.1f %.1f %.1f]", i,
+                             !shaped ? "no projection" : (haveEye && same_eye(p, expected) ? "the eye's FOV" : "another FOV"),
+                             world[i], at[0], at[1], at[2]);
+    }
+    simqvfr::log_line(text);
+}
+
+// One DLSS pass's camera: `found` this pass's own (in `view`), `held` a frame before's, else none.
+void watch_pass(int eye, bool found, bool held, const float (&view)[16]) {
+    Watch& w = watch;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (!w.frequency.QuadPart) {
+        QueryPerformanceFrequency(&w.frequency);
+        w.windowStart = w.lastLine = now;
+    }
+    const auto seconds = [&w](LARGE_INTEGER from, LARGE_INTEGER to) {
+        return static_cast<double>(to.QuadPart - from.QuadPart) / static_cast<double>(w.frequency.QuadPart);
+    };
+    ++w.passes;
+    if (held)
+        ++w.held;
+    else if (!found)
+        ++w.missed;
+    if (!found && (held || w.missed <= 2))
+        watch_say(eye, held ? "none of its own, the camera of a frame before taken" : "no camera");
+    if (w.marked > 0) {  // the mark's: said whatever the session's count
+        --w.marked;
+        w.said = (std::min)(w.said, 39);
+        w.saidInWindow = (std::min)(w.saidInWindow, 1);
+        watch_say(eye, "at the glitch mark (Ctrl+Alt+Q)");
+    }
+    if (found) {
+        if (pick.matching > w.matchingMost)
+            w.matchingMost = pick.matching;
+        if (pick.matching > 1)
+            ++w.several;
+        if (pick.n >= 16)
+            ++w.fullRing;
+        bool said = false;
+        if (pick.matching > 1 && pick.bestWorld == 0) {
+            ++w.blind;
+            watch_say(eye, "a blind pick (several with the eye's FOV, none with static-world draws)");
+            said = true;
+        }
+        double at[3];
+        camera_position(view, at);
+        const int e = eye & 1;
+        if (w.havePosition[e]) {
+            const double dt = seconds(w.positionAt[e], now);
+            const double d[3] = {at[0] - w.position[e][0], at[1] - w.position[e][1], at[2] - w.position[e][2]};
+            const double moved = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (dt < 0.25 && moved > 2.0 && moved > 150.0 * dt) {
+                ++w.jumps;
+                if (moved > w.jumpMost)
+                    w.jumpMost = moved;
+                if (!said) {
+                    char what[160];
+                    std::snprintf(what, sizeof(what), "the camera jumped %.1f m in %.1f ms (from %.1f %.1f %.1f)", moved,
+                                  dt * 1e3, w.position[e][0], w.position[e][1], w.position[e][2]);
+                    watch_say(eye, what);
+                    said = true;
+                }
+            }
+        }
+        std::memcpy(w.position[e], at, sizeof(at));
+        w.positionAt[e] = now;
+        w.havePosition[e] = true;
+        if (e == 0) {
+            w.leftFresh = true;
+        } else if (w.leftFresh) {  // the left eye's of this frame: the two a few centimetres apart
+            w.leftFresh = false;
+            const double d[3] = {at[0] - w.position[0][0], at[1] - w.position[0][1], at[2] - w.position[0][2]};
+            const double apart = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            w.apartLeast = (std::min)(w.apartLeast, apart);
+            w.apartMost = (std::max)(w.apartMost, apart);
+            if (apart < 0.04 || apart > 0.09) {
+                ++w.apartOdd;
+                if (!said) {
+                    char what[96];
+                    std::snprintf(what, sizeof(what), "the eyes' cameras %.1f cm apart", apart * 100);
+                    watch_say(eye, what);
+                }
+            }
+        }
+    } else if ((eye & 1) == 0) {
+        w.leftFresh = false;
+    }
+    if (seconds(w.windowStart, now) < 1.0)
+        return;
+    unsigned long long replaced = 0, replacedWorld = 0;
+    unsigned replacedWorldMost = 0, addedMost = 0;
+    mvr_view_pair_watch(replaced, replacedWorld, replacedWorldMost, addedMost);
+    const bool off = replaced || w.blind || w.jumps || w.apartOdd || w.held || w.missed;
+    if (off || seconds(w.lastLine, now) >= 15.0) {
+        w.lastLine = now;
+        simqvfr::logf("lmu dlss: camera watch: %s: %.1f s, %u passes; most pairs a pass kept %u of 16 (%llu replaced, %llu "
+                      "of them with static-world draws, the most %u); %u passes with several of the eye's FOV (the most "
+                      "%d), %u with a full ring, %u blind picks; %u jumps (the largest %.1f m); the eyes %.1f-%.1f cm "
+                      "apart (%u odd); %u with the camera of a frame before, %u without one",
+                      off ? "OFF" : "clean", seconds(w.windowStart, now), w.passes, addedMost, replaced, replacedWorld,
+                      replacedWorldMost, w.several, w.matchingMost, w.fullRing, w.blind, w.jumps, w.jumpMost,
+                      w.apartMost > 0 ? w.apartLeast * 100 : 0.0, w.apartMost * 100, w.apartOdd, w.held, w.missed);
+    }
+    w.windowStart = now;
+    w.passes = w.blind = w.fullRing = w.jumps = w.held = w.missed = w.apartOdd = w.several = 0;
+    w.matchingMost = 0;
+    w.jumpMost = w.apartMost = 0;
+    w.apartLeast = 1e9;
+    w.saidInWindow = 0;
+}
+
 // The pass's view and projection from what its draws uploaded (view_pair.h): of this frame's pairs in the pass with the
 // eye's FOV, the one most of the static world's draws (identity worldMatrix) used: the world's camera, not another
 // space's drawn with the same FOV (the cockpit, the sky). Any build. `why` (when false): none drawn yet, or none of
@@ -36,6 +198,8 @@ bool drawn_matrices(int eye, float (&view)[16], float (&projection)[16], const c
     const int n = mvr_view_pairs(eye, pairs, world, 16);
     float expected[16];
     if (!n || !qvfr_frame_eye_projection(eye, expected)) {
+        if (!strict)
+            pick = {n, 0, -1, 0u};
         if (why)
             *why = n ? "no FOV located yet" : "no pair drawn in the pass yet";
         return false;
@@ -54,6 +218,8 @@ bool drawn_matrices(int eye, float (&view)[16], float (&projection)[16], const c
             std::memcpy(bestP, p, sizeof(bestP));
         }
     }
+    if (!strict)
+        pick = {n, matching, best, best >= 0 ? world[best] : 0u};
     if (best < 0) {
         if (why)
             *why = "none of the pass's pairs is the eye's";
@@ -123,12 +289,15 @@ void log_once(const float (&view)[16], const float (&projection)[16], bool rigid
                   projection[5], projection[8], projection[9], projection[10], projection[14]);
 }
 
-bool pass_matrices(int eye, float (&view)[16], float (&projection)[16]) {
+// `watched`: DLSS's own call (the camera watch counts it), not the fixation's.
+bool pass_matrices_of(int eye, float (&view)[16], float (&projection)[16], bool watched) {
     // What the pass's draws uploaded, on every build.
     const int e = eye & 1;
     const char* why = "";
     ++drawnPasses;
     if (drawn_matrices(eye, view, projection, &why)) {
+        if (watched)
+            watch_pass(eye, true, false, view);
         std::memcpy(lastView[e], view, sizeof(view));
         std::memcpy(lastProjection[e], projection, sizeof(projection));
         lastFound[e] = drawnPasses;
@@ -142,8 +311,12 @@ bool pass_matrices(int eye, float (&view)[16], float (&projection)[16]) {
             std::memcpy(view, lastView[e], sizeof(view));
             std::memcpy(projection, lastProjection[e], sizeof(projection));
             ++heldPasses;
+            if (watched)
+                watch_pass(eye, false, true, view);
         } else {
             ++missedPasses;
+            if (watched)
+                watch_pass(eye, false, false, view);
             if (!drawnLogged && ++drawnMisses == 90) {
                 drawnLogged = true;
                 simqvfr::log_line("lmu dlss: build-free camera: no pass camera found in the draws' constant buffers "
@@ -159,6 +332,10 @@ bool pass_matrices(int eye, float (&view)[16], float (&projection)[16]) {
     const bool rigid = dlss::rigid(dlss::from_floats(view)), shaped = dlss::projection(dlss::from_floats(projection));
     log_once(view, projection, rigid, shaped, "drawn (the per-draw buffer's)");
     return rigid && shaped;
+}
+
+bool pass_matrices(int eye, float (&view)[16], float (&projection)[16]) {
+    return pass_matrices_of(eye, view, projection, true);
 }
 
 }  // namespace
@@ -192,6 +369,8 @@ bool lmu_pass_camera(int eye, float (&view)[16], float (&viewProj)[16]) {
     return false;
 }
 
+void lmu_camera_watch_mark() { watch.marked = 2; }
+
 void dlss_use_lmu_inputs() {
     logged = drawnLogged = false;
     drawnMisses = 0;
@@ -201,7 +380,7 @@ void dlss_use_lmu_inputs() {
 
 bool lmu_pass_projection(int eye, float (&projection)[16]) {
     float view[16];
-    return pass_matrices(eye, view, projection);
+    return pass_matrices_of(eye, view, projection, false);
 }
 
 }  // namespace lmu

@@ -242,6 +242,11 @@ void mvr_viewport_reads(int mode);
 // viewProj), up to `max`, and per pair its draws with an identity worldMatrix (the static world's; may be null); how
 // many.
 int mvr_view_pairs(int pass, float (*pairs)[32], unsigned* worldDraws, int max);
+// The camera watch (dlss_inputs.cpp): since the last call, the pairs a full pass replaced with a later one (it keeps
+// 16), those of them that held static-world draws and the most such draws one held, and the most pairs one pass kept
+// in a frame (over 16: some were replaced). Reading clears them.
+void mvr_view_pair_watch(unsigned long long& replaced, unsigned long long& replacedWorld, unsigned& replacedWorldMost,
+                         unsigned& addedMost);
 // Night car lighting's fallback camera: the pair this frame's pass drew the most recorded car parts with (used when the
 // world's camera isn't found: mvr_pass_binds.h car_light_camera). False: none recorded with a pair yet.
 bool mvr_car_view_pair(int pass, float (&view)[16], float (&viewProj)[16]);

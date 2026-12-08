@@ -506,6 +506,16 @@ int mvr_view_pairs(int pass, float (*pairs)[32], unsigned* worldDraws, int max) 
     return n;
 }
 
+void mvr_view_pair_watch(unsigned long long& replaced, unsigned long long& replacedWorld, unsigned& replacedWorldMost,
+                         unsigned& addedMost) {
+    replaced = g.pairReplaced;
+    replacedWorld = g.pairReplacedWorld;
+    replacedWorldMost = g.pairReplacedWorldMost;
+    addedMost = g.pairAddedMost;
+    g.pairReplaced = g.pairReplacedWorld = 0;
+    g.pairReplacedWorldMost = g.pairAddedMost = 0;
+}
+
 bool mvr_scene_size(unsigned& width, unsigned& height) {
     width = tr.sceneSizeW;
     height = tr.sceneSizeH;

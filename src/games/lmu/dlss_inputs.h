@@ -18,4 +18,7 @@ bool lmu_pass_projection(int eye, float (&projection)[16]);
 // the eye's last within 50 ms. False: none at all.
 bool lmu_pass_camera(int eye, float (&view)[16], float (&viewProj)[16]);
 
+// The camera watch (dlss_inputs.cpp): the next two DLSS passes' cameras said in full (Ctrl+Alt+Q's glitch mark).
+void lmu_camera_watch_mark();
+
 }  // namespace lmu
