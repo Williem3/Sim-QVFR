@@ -25,9 +25,12 @@ Card menu_card() {
         b.slider({kMenuWidth, tr(L"Size"), app.s.menuWidth, L"°"});
         b.toggle(kHotkeyFooter, tr(L"Show the hotkeys under the menu"), app.s.hotkeyFooter,
                  tr(L"The in-game hotkeys and their wheel buttons, on a line under it."));
-        b.note(tr(L"Ctrl+Alt+arrows (or your keys and wheel buttons below) open it while the game has focus, or a "
-                  L"click of the left stick; the right stick selects and changes. It hides 6 s after your last press, "
-                  L"15 s with the performance overlay on, which also puts the frame times beside its title."));
+        // How to open and drive it: behind Show details, so the card shows its place and size first.
+        b.more(tr(L"details"), {}, [](Body& m) {
+            m.note(tr(L"Ctrl+Alt+arrows (or your keys and wheel buttons below) open it while the game has focus, or a "
+                      L"click of the left stick; the right stick selects and changes. It hides 6 s after your last press, "
+                      L"15 s with the performance overlay on, which also puts the frame times beside its title."));
+        });
     };
     c.reset = [](Settings& s) {
         const Settings d;

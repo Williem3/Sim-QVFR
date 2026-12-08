@@ -292,33 +292,37 @@ Card help_card() {
             });
         }
         b.actions({{kReportOpen, tr(L"Report an issue…"), Btn::Primary}});
-        // Where it goes: a community mod's game, to its author (unless the last crash was Sim-QVFR's own).
-        ModIssueTarget target;
-        bool community = false;
-        const bool modderRepo = shown_game_issue_target(target, community);
-        switch (issue_route(community, modderRepo, last_crash_in_core(runtime_info_path(), games::launcher_game().name))) {
-        case IssueRoute::Modder:
-            b.note(trf(L"{game} comes from {mod}, so reports go to its author on GitHub ({repo}). Needs a free GitHub "
-                       L"account: it opens an issue there with the details filled in, and zips the logs for you to drag "
-                       L"into it.",
-                       {{L"game", target.game}, {L"mod", target.modName}, {L"repo", target.repo}}));
-            break;
-        case IssueRoute::ModderNoRepo:
-            b.note(trf(L"{game} comes from {mod}, whose author names no GitHub repository for reports: this zips the "
-                       L"logs and opens the mod’s page, to contact its author there.",
-                       {{L"game", target.game}, {L"mod", target.modName}}));
-            break;
-        case IssueRoute::OursCoreFault:
-            b.note(trf(L"The last crash was in Sim-QVFR itself, not in {mod}, so this report goes to Sim-QVFR’s GitHub "
-                       L"page. Needs a free GitHub account; the logs are zipped for you to drag in.",
-                       {{L"mod", target.modName}}));
-            break;
-        case IssueRoute::Ours:
-            b.note(tr(L"Needs a free GitHub account: it opens a bug report on the developer’s GitHub page with the details "
-                      L"filled in, and zips the logs for you to drag into it."));
-            break;
-        }
-        b.note(tr(kReportZipPublic));
+        // Where a report goes and that its zip is public: behind Show details (the Report an issue panel says both again
+        // before anything is sent), so the card leads with the causes and the button.
+        b.more(tr(L"details"), {}, [](Body& m) {
+            // Where it goes: a community mod's game, to its author (unless the last crash was Sim-QVFR's own).
+            ModIssueTarget target;
+            bool community = false;
+            const bool modderRepo = shown_game_issue_target(target, community);
+            switch (issue_route(community, modderRepo, last_crash_in_core(runtime_info_path(), games::launcher_game().name))) {
+            case IssueRoute::Modder:
+                m.note(trf(L"{game} comes from {mod}, so reports go to its author on GitHub ({repo}). Needs a free GitHub "
+                           L"account: it opens an issue there with the details filled in, and zips the logs for you to drag "
+                           L"into it.",
+                           {{L"game", target.game}, {L"mod", target.modName}, {L"repo", target.repo}}));
+                break;
+            case IssueRoute::ModderNoRepo:
+                m.note(trf(L"{game} comes from {mod}, whose author names no GitHub repository for reports: this zips the "
+                           L"logs and opens the mod’s page, to contact its author there.",
+                           {{L"game", target.game}, {L"mod", target.modName}}));
+                break;
+            case IssueRoute::OursCoreFault:
+                m.note(trf(L"The last crash was in Sim-QVFR itself, not in {mod}, so this report goes to Sim-QVFR’s GitHub "
+                           L"page. Needs a free GitHub account; the logs are zipped for you to drag in.",
+                           {{L"mod", target.modName}}));
+                break;
+            case IssueRoute::Ours:
+                m.note(tr(L"Needs a free GitHub account: it opens a bug report on the developer’s GitHub page with the details "
+                          L"filled in, and zips the logs for you to drag into it."));
+                break;
+            }
+            m.note(tr(kReportZipPublic));
+        });
         // No GitHub account, or asked for the logs alone: other ways, behind a More.
         b.more(tr(L"other ways to share"), {tr(L"Export logs"), tr(L"Copy summary"), tr(L"Open logs folder")},
                [](Body& m) {

@@ -408,10 +408,7 @@ Card cpu_card() {
                      ? tr(L"On: the game thread that finishes each frame runs alone on one core, and the game’s other "
                           L"threads (its physics among them) use the rest, so none slows it down by sharing that core.")
                      : tr(L"Off (the default): the game’s threads share every core, as Windows places them."));
-        b.note(tr(L"Only the game’s own threads move: no Windows setting or other program changes. It applies on CPUs "
-                  L"with 6 or more cores and two threads per core, and stays off if another tool (such as Process "
-                  L"Lasso) already set the game’s CPU sets or affinity. Try it on and watch your frames; the headset "
-                  L"menu’s Perf. Enhancers page changes it too."));
+        // Where it applies and what to watch: behind its ⓘ (help.cpp), so the card shows the two switches.
         b.toggle(kTurbo, tr(L"Turbo mode"), app.s.turbo,
                  app.s.turbo
                      ? tr(L"On: the game doesn’t wait for the headset at the start of each frame. It starts its next "
@@ -419,8 +416,6 @@ Card cpu_card() {
                           L"CPU limits them.")
                      : tr(L"Off (the default): the game waits for the headset at the start of each frame, as it "
                           L"normally does."));
-        b.note(tr(L"Don’t turn on OpenXR Toolkit’s Turbo mode as well: one is enough. It may add a little "
-                  L"latency; try it on and watch your frames. The headset menu’s Perf. Enhancers page changes it too."));
     };
     c.reset = [](Settings& s) {
         s.cpuIsolateMain = Settings{}.cpuIsolateMain;

@@ -231,6 +231,14 @@ constexpr Help kHelp[] = {
     {I18N(L"Limited by"),
      I18N(L"What held the frame back most of the time: the game’s render thread on the CPU, the GPU, or nothing (the headset’s "
      L"refresh). Lowering resolution helps only when the GPU limits it.")},
+    {I18N(L"Give the main thread a core of its own"),
+     I18N(L"Only the game’s own threads move: no Windows setting or other program changes. It applies on CPUs "
+          L"with 6 or more cores and two threads per core, and stays off if another tool (such as Process "
+          L"Lasso) already set the game’s CPU sets or affinity. Try it on and watch your frames; the headset "
+          L"menu’s Perf. Enhancers page changes it too.")},
+    {I18N(L"Turbo mode"),
+     I18N(L"Don’t turn on OpenXR Toolkit’s Turbo mode as well: one is enough. It may add a little "
+          L"latency; try it on and watch your frames. The headset menu’s Perf. Enhancers page changes it too.")},
     {I18N(L"VR settings file"),
      I18N(L"Config_DX11_VR.ini, in LMU’s UserData folder: its VR settings. Before Sim-QVFR first changes it, a copy is kept "
      L"beside it (Config_DX11_VR.ini.sim-qvfr-backup); Put back the originals… restores it.")},

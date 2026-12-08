@@ -170,9 +170,15 @@ Card resolution_card() {
                        L"focus size. Higher applies at the next launch.",
                        {{L"periphery", std::to_wstring(launch.outer) + L"%"},
                         {L"density", std::to_wstring(density) + L"%"}}));
-        } else {
-            b.note(tr(L"Live changes go down from what you launch with, and back up to it: launch with your highest "
-                      L"settings, then lower them in the headset."));
+        } else {  // how live changes work, and Auto-fit: behind Show details, so the sliders lead the card
+            b.more(tr(L"details"), {}, [](Body& m) {
+                m.note(tr(L"Live changes go down from what you launch with, and back up to it: launch with your highest "
+                          L"settings, then lower them in the headset."));
+                if (auto_fit_game())
+                    m.note(tr(L"In the headset, Auto-fit to headset rate sets these and the focus size to fill your GPU’s "
+                              L"frame budget while you drive (Right starts it, Left undoes it)."));
+            });
+            return;
         }
         if (auto_fit_game())
             b.note(tr(L"In the headset, Auto-fit to headset rate sets these and the focus size to fill your GPU’s "
