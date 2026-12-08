@@ -631,7 +631,7 @@ void bring_focus_into_view() {
     });
     if (stop == hits.end() || !(stop->r.bottom() > view.y - 4000 && stop->r.y < view.bottom() + 4000))
         return;
-    constexpr float kRoom = 12;  // the ring's reach and a little air
+    constexpr float kRoom = 24;  // clear of the cut edge's fade, with the ring's reach
     float by = 0;
     if (stop->r.y < view.y + kRoom)
         by = stop->r.y - (view.y + kRoom);
