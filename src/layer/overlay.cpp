@@ -83,6 +83,12 @@ void notice_qvfr_off_poll() {
     games::QvfrOffNotice off;
     if (!games::qvfr_off_take_notice(&off))
         return;
+    // The game's build refused the old route (ACE 0.10's fingerprints), but its own quad view session runs through this
+    // layer (offered_quad.cpp): foveated rendering is on, so the notice would be wrong. Logged instead.
+    if (off.reason == games::QvfrOffReason::GameBuild && offeredQuad.session) {
+        log_line("notice: \"Sim-QVFR is off\" not shown: the game's own quad views run through this layer instead");
+        return;
+    }
     const games::GameInfo* g = game ? game->info() : nullptr;
     const std::wstring name = g && g->name ? g->name : L"";
     if (off.reason == games::QvfrOffReason::Rendering)
