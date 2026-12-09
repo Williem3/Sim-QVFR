@@ -1016,7 +1016,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         l->SetComputeRootConstantBufferView(1, k == 0 ? normalsPass->cbv2 : s.shadowDraws[k - 1].cbv);
         l->SetComputeRoot32BitConstants(2, 12, p, 0);
         l->SetComputeRootUnorderedAccessView(3, mine[k]);
-        l->Dispatch(1, 1, 1);
+        l->Dispatch(4, 1, 1);  // 256 rows (kShadowShader)
     }
     barrier(l, focus.shadowConstants.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
     l->SetComputeRootSignature(focus.patchRoot.Get());  // (replay_const_dump: ours, as the shadow draws read them)

@@ -154,8 +154,8 @@ const PassRows& pass_rows() {
 
 const D3D_SHADER_MACRO* pass_rows_macros() {
     struct Macros {
-        std::string text[14];
-        D3D_SHADER_MACRO list[15] = {};
+        std::string text[16];
+        D3D_SHADER_MACRO list[17] = {};
     };
     static const Macros* macros = [] {
         auto* m = new Macros;
@@ -170,6 +170,9 @@ const D3D_SHADER_MACRO* pass_rows_macros() {
             m->list[n] = {name, m->text[n].c_str()};
             ++n;
         }
+        m->text[n] = r.mipBias == kNoRow ? "1" : "0";  // ACE 0.10 (the other passes' layouts: ACE_010)
+        m->list[n] = {"ACE_010", m->text[n].c_str()};
+        ++n;
         m->list[n] = {nullptr, nullptr};
         logf("replay rows: ACE %s layout of its pass constants: viewport %u, jitter %u, half width %u, atmosphere %u, sky "
              "%u, map indices %u-%u, right eye view %u / previous %u, projection %u / unjittered %u / previous %u, mip "

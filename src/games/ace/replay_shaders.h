@@ -206,7 +206,7 @@ RWTexture3D<float4> dst : register(u0);
     dst[uint3(id.x + off, id.y, id.z)] = src.Load(int4(id, 0));
 }
 )";constexpr UINT kFogFirst = 16, kFogUavSlots = 40;  // 0-11 fog, 24-27 packing, 28 CAS, 29-31 resolves, 32 MSAA AA
-constexpr UINT kShadowSlots = 48, kShadowSlotBytes = 1024;
+constexpr UINT kShadowSlots = 48, kShadowSlotBytes = 4096;  // (ACE 0.10's shadow constants run past 1 KB)
 constexpr UINT kPostSlots = 16;  // 256 B each
 constexpr UINT kFogSlots = 32, kFogSlotBytes = 16384;  // the injection constants are 15,840 B
 
@@ -270,35 +270,65 @@ RWByteAddressBuffer dst : register(u0);
 // rcpEyeWidth the focus width. Mode 1: deferredShadows' (560 B) for eye `eye`: inverseViewProjection (0-3) the same
 // way, with that eye's centre from the normals constants (b0).
 constexpr char kShadowShader[] = R"(
-cbuffer Normals : register(b0) { float4 nrm[64]; };
-cbuffer Shadow : register(b1) { float4 shd[64]; };
+// ACE_010 (pass_rows_macros): ACE 0.10's layouts. normalReconstructionViewSpace (root 2): four inverse projections in
+// column registers, left 16-19, right 20-23, and (the previous frame's) 24-27 / 28-31; bufferSize 32; 33 (0, eyeSplitX,
+// width, width); 34 (rcpEyeWidth, rcpEyeWidth, 1, 1). 0.9's: inverse projections 4-7 / 12-15, bufferSize 16, eyeSplitX
+// and rcpEyeWidth 17.z/w. deferredShadows (root 5): inverseViewProjection 0-3 in both; 0.10's target size at 101.xy
+// (2026-12-09 fix4 run R dumps).
+cbuffer Normals : register(b0) { float4 nrm[256]; };
+cbuffer Shadow : register(b1) { float4 shd[256]; };
 cbuffer Params : register(b2) { float box; uint mode; uint eye; float fw; float fh; float boxY; float4 gaze; };  // gaze: value 8
 RWByteAddressBuffer dst : register(u0);
+#if ACE_010
+static const uint kLeftInv = 16, kRightInv = 20;
+#else
+static const uint kLeftInv = 4, kRightInv = 12;
+#endif
+// The inverse projection block (4 registers) holding register i, its eye: 0 none.
+uint inv_block(uint i, out bool right) {
+    right = false;
+#if ACE_010
+    if (i >= 16 && i <= 31) { right = ((i - 16) / 4) % 2 == 1; return 16 + ((i - 16) / 4) * 4; }
+#else
+    if (i >= 4 && i <= 7) return 4;
+    if (i >= 12 && i <= 15) { right = true; return 12; }
+#endif
+    return 0;
+}
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+    if (i >= 256) return;  // (the slot's 4096 B: 0.9's 288 / 560 B, 0.10's larger buffers)
     if (mode == 0) {
-        if (i >= 64) return;  // (the slot's 1024 B: all of 0.9's 288 B and whatever 0.10 added)
         float4 v = nrm[i];
-        if ((i >= 4 && i <= 7) || (i >= 12 && i <= 15)) {
-            const uint b = i < 8 ? 4 : 12;
-            const float2 g = i < 8 ? gaze.xy : gaze.zw;
+        bool right;
+        const uint b = inv_block(i, right);
+        if (b != 0) {
+            const float2 g = right ? gaze.zw : gaze.xy;
             const float ox = nrm[b + 3].x / nrm[b].x - g.x, oy = nrm[b + 3].y / nrm[b + 1].y - g.y;
             if (i == b) v *= box;
             if (i == b + 1) v *= boxY;
             if (i == b + 3) v = v - ox * nrm[b] - oy * nrm[b + 1];
         }
+#if ACE_010
+        if (i == 32) v = float4(2 * fw, fh, 1.0 / (2 * fw), 1.0 / fh);
+        if (i == 33) { v.y = fw; v.z = 2 * fw; v.w = 2 * fw; }
+        if (i == 34) { v.x = 1.0 / fw; v.y = 1.0 / fw; }
+#else
         if (i == 16) v = float4(2 * fw, fh, 1.0 / (2 * fw), 1.0 / fh);
         if (i == 17) { v.z = fw; v.w = 1.0 / fw; }
+#endif
         dst.Store4(i * 16, asuint(v));
         return;
     }
-    if (i >= 64) return;  // (the slot's 1024 B: all of 0.9's 560 B and whatever 0.10 added)
     float4 v = shd[i];
-    const uint b = eye == 0 ? 4 : 12;
+    const uint b = eye == 0 ? kLeftInv : kRightInv;
     const float2 g = eye == 0 ? gaze.xy : gaze.zw;
     const float ox = nrm[b + 3].x / nrm[b].x - g.x, oy = nrm[b + 3].y / nrm[b + 1].y - g.y;
     if (i == 0) v *= box;
     if (i == 1) v *= boxY;
     if (i == 3) v = v - ox * shd[0] - oy * shd[1];
+#if ACE_010
+    if (i == 101) v.xy = float2(2 * fw, fh);  // the deferred shadow target's size (ours: both focus views, full size)
+#endif
     dst.Store4(i * 16, asuint(v));
 }
 )";
