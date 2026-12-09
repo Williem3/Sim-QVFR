@@ -1206,8 +1206,9 @@ void mods_work_done(ModWork* raw) {
             }
     // Update all (start_mods_update_all): the next mod, or what comes after the last. A failure stops it there, its
     // error left showing, and what comes after (Sim-QVFR's own update) doesn't run.
-    if (w->kind == ModWork::Kind::Install && (!app.modsQueue.empty() || app.modsQueueDone)) {
+    if (w->kind == ModWork::Kind::Install && app.modsQueueRunning) {
         if (!w->result.ok) {
+            app.modsQueueRunning = false;
             app.modsQueue.clear();
             app.modsQueueDone = nullptr;
             return;
@@ -1223,6 +1224,7 @@ void mods_work_done(ModWork* raw) {
                                     L"{count} mods updated. They’re used from the next launch.",
                                     {{L"count", std::to_wstring(app.modsQueueCount)}});
         app.modsTone = app.modsQueueNote.empty() ? 0 : 1;
+        app.modsQueueRunning = false;
         const std::function<void()> then = std::move(app.modsQueueDone);
         app.modsQueueDone = nullptr;
         if (then)
@@ -1259,7 +1261,9 @@ void start_mods_update_all(std::function<void()> then) {
         if (update_available(i))
             app.modsQueue.push_back(app.mods[i].id);
     app.modsQueueDone = std::move(then);
+    app.modsQueueRunning = true;
     if (!mods_queue_next()) {  // no mod to update: straight on
+        app.modsQueueRunning = false;
         const std::function<void()> next = std::move(app.modsQueueDone);
         app.modsQueueDone = nullptr;
         if (next)

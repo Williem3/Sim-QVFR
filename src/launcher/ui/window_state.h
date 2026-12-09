@@ -675,6 +675,7 @@ struct App {
     // Update all (start_mods_update_all): the mods still to install (by id), how many were, a community mod's "approve it
     // again" to say at the end, and what runs after the last.
     std::vector<std::wstring> modsQueue;
+    bool modsQueueRunning = false;
     int modsQueueCount = 0;
     std::wstring modsQueueNote;
     std::function<void()> modsQueueDone;
