@@ -920,11 +920,15 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         logd("replay focus: shadow: not replayed (broken %d, tiles broken %d, depth twin %s %ux%u, the tiles' depth %s)",
              focus.shadowBroken ? 1 : 0, focus.tilesBroken ? 1 : 0, twin ? twin->name.c_str() : "none", twin ? twin->eyeW : 0,
              twin ? twin->eyeH : 0, twin && focus.depthForTiles == twin->focus.Get() ? "the same" : "another");
+    // ACE 0.9 draws its deferred shadow at half the eye's size, 0.10 at the eye's (its draws' viewports): ours alike, or
+    // the shadow draws' constants (made for ACE's size) read our focus normals and depth at the wrong places and the focus
+    // views came out with no shadow at all (2026-12-09 fix3 run P; the census: deferredShadow 2076x833).
+    const bool full = ok && twin->eyeW > 0 && s.shadowDraws[0].viewport.Width >= 0.75f * static_cast<float>(twin->eyeW);
     if (ok) {
         fw = twin->focusW;
         fh = twin->focusH;
         depth = twin->focus.Get();
-        if (!focus.normals || fw != focus.shadowFw || fh != focus.shadowFh) {
+        if (!focus.normals || fw != focus.shadowFw || fh != focus.shadowFh || full != focus.shadowFull) {
             retire(focus.normals.Get());
             retire(focus.shadow.Get());
             focus.normals.Reset();
@@ -935,7 +939,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
             const D3D12_RESOURCE_DESC nd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, UINT64{2} * fw, fh, 1, 1,
                                          DXGI_FORMAT_R8G8B8A8_SNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-            const D3D12_RESOURCE_DESC sd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, fw, (fh + 1) / 2, 1, 1,
+            const D3D12_RESOURCE_DESC sd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, full ? UINT64{2} * fw : UINT64{fw}, full ? fh : (fh + 1) / 2, 1, 1,
                                          DXGI_FORMAT_R16G16_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                          D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
             D3D12_CLEAR_VALUE clear{DXGI_FORMAT_R16G16_UNORM, {0, 0, 0, 0}};
@@ -967,8 +971,11 @@ void focus_shadow_record(List* gameList, const Stream& s) {
                 inReplay = false;
                 focus.shadowFw = fw;
                 focus.shadowFh = fh;
-                logd("replay focus: shadow: our normals %ux%u, deferred shadow %ux%u at bindless %u", 2 * fw, fh, fw,
-                     (fh + 1) / 2, focus.slotFirst + 15 - focus.baseIndex);
+                focus.shadowFull = full;
+                logd("replay focus: shadow: our normals %ux%u, deferred shadow %ux%u at bindless %u (%s, as ACE's: its draw's viewport %.0fx%.0f of the eye's %ux%u)",
+                     2 * fw, fh, full ? 2 * fw : fw, full ? fh : (fh + 1) / 2, focus.slotFirst + 15 - focus.baseIndex,
+                     full ? "the focus views' full size" : "half size", s.shadowDraws[0].viewport.Width,
+                     s.shadowDraws[0].viewport.Height, twin->eyeW, twin->eyeH);
             }
         }
         if (!focus.shadowBroken)
@@ -991,6 +998,9 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         m = base + UINT64{focus.shadowSlot++ % kShadowSlots} * kShadowSlotBytes;
     const float box = static_cast<float>(focus.settings.boxFraction), ffw = static_cast<float>(fw), ffh = static_cast<float>(fh);
     const uint32_t boxYBits = float_bits(focus_box_y());
+    l->SetComputeRootSignature(focus.patchRoot.Get());  // (replay_const_dump: ACE's shadow and normals constants)
+    const_dump_record_kind(l, s.shadowDraws[0].cbv, true, 4);
+    const_dump_record_kind(l, normalsPass->cbv2, true, 5);
     l->SetComputeRootSignature(focus.shadowPatchRoot.Get());
     l->SetPipelineState(focus.shadowPatchPso.Get());
     l->SetComputeRootConstantBufferView(0, normalsPass->cbv2);
@@ -1009,6 +1019,9 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         l->Dispatch(1, 1, 1);
     }
     barrier(l, focus.shadowConstants.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    l->SetComputeRootSignature(focus.patchRoot.Get());  // (replay_const_dump: ours, as the shadow draws read them)
+    const_dump_record_kind(l, mine[1], true, 6);
+    const_dump_record_kind(l, mine[0], true, 7);
     // 2. ACE's normal reconstruction from our focus depth into our normals.
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     barrier(l, depth, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE), read);
@@ -1026,12 +1039,13 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     l->ClearRenderTargetView(focus.shadowRtv, zero, 0, nullptr);
     l->OMSetRenderTargets(1, &focus.shadowRtv, FALSE, nullptr);
     l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    const UINT hw = fw / 2, hh = (fh + 1) / 2;
+    const UINT hw = full ? fw : fw / 2, hh = full ? fh : (fh + 1) / 2;
     for (int e = 0; e < 2; ++e) {
         const Stream::ShadowDraw& d = s.shadowDraws[e];
-        const D3D12_VIEWPORT vp{static_cast<float>(e * hw), 0, static_cast<float>(e == 0 ? hw : fw - hw),
+        const UINT tw = full ? 2 * fw : fw;  // our shadow's width, both eyes
+        const D3D12_VIEWPORT vp{static_cast<float>(e * hw), 0, static_cast<float>(e == 0 ? hw : tw - hw),
                                 static_cast<float>(hh), 0, 1};
-        const D3D12_RECT rc{static_cast<LONG>(e * hw), 0, static_cast<LONG>(e == 0 ? hw : fw), static_cast<LONG>(hh)};
+        const D3D12_RECT rc{static_cast<LONG>(e * hw), 0, static_cast<LONG>(e == 0 ? hw : tw), static_cast<LONG>(hh)};
         l->RSSetViewports(1, &vp);
         l->RSSetScissorRects(1, &rc);
         l->SetGraphicsRootSignature(d.root);

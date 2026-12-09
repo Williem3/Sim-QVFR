@@ -66,7 +66,7 @@ struct ConstDump {
     // per slot: the frame recorded at + 1 (0 free), what it was
     std::atomic<uint64_t> at[kSlots] = {};
     bool stereo[kSlots] = {};
-    int kind[kSlots] = {};  // 0 ACE's root 1, 1 ACE's root 0 (frameData), 2 our root-1 copy, 3 our root-0 copy
+    int kind[kSlots] = {};  // kKinds below
     UINT64 va[kSlots] = {};
     std::atomic<int> next{0};
     // pass_constants: sampled from the replays' frame kCheckFirst on, again kCheckEvery frames later while a sample
@@ -76,7 +76,7 @@ struct ConstDump {
     std::atomic<uint64_t> checkNext{0};
     int checkMisses = 0;
     // per dump frame, kind and stereo / per-eye: taken yet
-    std::atomic<uint64_t> takenFrame[4][2] = {};
+    std::atomic<uint64_t> takenFrame[8][2] = {};
     std::atomic<int> vsSaved{0};
 } dump;
 
@@ -237,7 +237,7 @@ void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo) {
 // On a dump frame, the first list's (stereo, per-eye) constants of `kind` copied raw: 1 ACE's root 0 (frameData), 2 / 3
 // our copies of root 1 / root 0 (after they are made: the constants buffer in its constant-buffer state).
 void const_dump_record_kind(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo, int kind) {
-    if (!dump.pso || !dump.mapped || kind < 0 || kind > 3)
+    if (!dump.pso || !dump.mapped || kind < 0 || kind > 7)
         return;
     const uint64_t frame = focus.frame.load(std::memory_order_relaxed);
     if (!dump_frame(frame))
@@ -288,9 +288,12 @@ void const_dump_poll() {
             if (v[0] == 0 && v[1] == 0 && std::fabs(v[2]) == 1 && v[3] == 0)
                 flagged += " " + std::to_string(r) + (v[2] < 0 ? "(-1)" : "(+1)");
         }
-        static const char* const kKinds[4] = {"ACE's root 1 (renderPassData)", "ACE's root 0 (frameData)",
-                                              "OUR copy of root 1", "OUR copy of root 0"};
-        static const char* const kTags[4] = {"", "frameData ", "ours ", "ours frameData "};
+        static const char* const kKinds[8] = {"ACE's root 1 (renderPassData)", "ACE's root 0 (frameData)",
+                                              "OUR copy of root 1", "OUR copy of root 0",
+                                              "ACE's deferredShadows root 5 (eye 0)", "ACE's normalReconstruction root 2",
+                                              "OUR deferredShadows root 5 (eye 0)", "OUR normalReconstruction root 2"};
+        static const char* const kTags[8] = {"", "frameData ", "ours ", "ours frameData ", "shadow ", "normals ",
+                                             "ours shadow ", "ours normals "};
         const int kind = dump.kind[k];
         logf("replay const dump: frame %llu, %s list, %s at 0x%llx: projection-like w rows (0,0,+-1,0):%s",
              static_cast<unsigned long long>(at - 1), dump.stereo[k] ? "a stereo scene" : "a per-eye", kKinds[kind],

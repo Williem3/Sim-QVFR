@@ -83,6 +83,7 @@ struct Stream {
         ID3D12RootSignature* root;
         D3D12_GPU_DESCRIPTOR_HANDLE tables[8];
         D3D12_GPU_VIRTUAL_ADDRESS cbv;  // root 5: the eye's 560-B constants
+        D3D12_VIEWPORT viewport;        // as ACE drew it: half the eye's size in 0.9, the whole eye in 0.10
     };
     std::vector<ShadowDraw> shadowDraws;
     // R2c: a list with one eye-size viewport (ACE's per-eye transparents), and the OIT composite's tables
@@ -411,6 +412,7 @@ struct Focus {
     uint32_t shadowSlot = 0;
     ComPtr<ID3D12Resource> normals, shadow;
     UINT shadowFw = 0, shadowFh = 0;
+    bool shadowFull = false;  // our deferred shadow at the focus views' full size (ACE 0.10 draws its at the eye's), else half
     int shadowRtvSlot = -1;
     D3D12_CPU_DESCRIPTOR_HANDLE shadowRtv{};
     bool shadowBroken = false, shadowReady = false;

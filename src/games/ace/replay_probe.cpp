@@ -2724,7 +2724,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT a, UINT b, UINT c, UINT d) {
             std::memcpy(s->oitTables, s->gfxTables, sizeof(s->oitTables));
         }
         if (fits && s->psoKind == 6) {
-            Stream::ShadowDraw sd{s->pso, s->gfxRoot, {}, s->gfxCbvs[5]};
+            Stream::ShadowDraw sd{s->pso, s->gfxRoot, {}, s->gfxCbvs[5], s->vpAll[0]};
             std::memcpy(sd.tables, s->gfxTables, sizeof(sd.tables));
             s->shadowDraws.push_back(sd);
         }

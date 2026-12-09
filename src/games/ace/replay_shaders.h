@@ -270,13 +270,13 @@ RWByteAddressBuffer dst : register(u0);
 // rcpEyeWidth the focus width. Mode 1: deferredShadows' (560 B) for eye `eye`: inverseViewProjection (0-3) the same
 // way, with that eye's centre from the normals constants (b0).
 constexpr char kShadowShader[] = R"(
-cbuffer Normals : register(b0) { float4 nrm[18]; };
-cbuffer Shadow : register(b1) { float4 shd[35]; };
+cbuffer Normals : register(b0) { float4 nrm[64]; };
+cbuffer Shadow : register(b1) { float4 shd[64]; };
 cbuffer Params : register(b2) { float box; uint mode; uint eye; float fw; float fh; float boxY; float4 gaze; };  // gaze: value 8
 RWByteAddressBuffer dst : register(u0);
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
     if (mode == 0) {
-        if (i >= 18) return;
+        if (i >= 64) return;  // (the slot's 1024 B: all of 0.9's 288 B and whatever 0.10 added)
         float4 v = nrm[i];
         if ((i >= 4 && i <= 7) || (i >= 12 && i <= 15)) {
             const uint b = i < 8 ? 4 : 12;
@@ -291,7 +291,7 @@ RWByteAddressBuffer dst : register(u0);
         dst.Store4(i * 16, asuint(v));
         return;
     }
-    if (i >= 35) return;
+    if (i >= 64) return;  // (the slot's 1024 B: all of 0.9's 560 B and whatever 0.10 added)
     float4 v = shd[i];
     const uint b = eye == 0 ? 4 : 12;
     const float2 g = eye == 0 ? gaze.xy : gaze.zw;
