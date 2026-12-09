@@ -804,8 +804,19 @@ struct Mirror {  // the mirror thread's own
     // the window
     HWND window = nullptr;
     bool userClosed = false, resize = false;
-    ComPtr<IDXGISwapChain1> swapchain;
+    // The window is painted by GDI from a DIB, not by a DXGI swapchain: OBS's Window Capture on "Automatic" uses
+    // BitBlt, which reads only a window's GDI redirection surface. A DXGI window (flip or blt model) has none
+    // that BitBlt sees, so OBS showed a stale frame (flip) or the screen behind the window (blt, 2026-12-08).
+    // Each frame is drawn into windowTex, copied to a staging texture and read back one frame later (no stall).
+    ComPtr<ID3D11Texture2D> windowTex;
     ComPtr<ID3D11RenderTargetView> backbuffer;
+    ComPtr<ID3D11Texture2D> staging[2];
+    bool stagingFull[2] = {};
+    uint32_t stagingNext = 0;
+    HDC memDc = nullptr;
+    HBITMAP dib = nullptr;
+    HGDIOBJ oldBitmap = nullptr;
+    void* dibBits = nullptr;
     uint32_t windowW = 0, windowH = 0;
     // the Spout feed
     ComPtr<ID3D11Texture2D> feed;
@@ -828,6 +839,25 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (mirrorForWindow)
             mirrorForWindow->resize = true;
         return 0;
+    case WM_ERASEBKGND:
+        return 1;  // the DIB covers the client area
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (mirrorForWindow && mirrorForWindow->memDc && mirrorForWindow->window == hwnd) {
+            RECT c{};
+            GetClientRect(hwnd, &c);
+            const Mirror& m = *mirrorForWindow;
+            if (static_cast<uint32_t>(c.right) == m.windowW && static_cast<uint32_t>(c.bottom) == m.windowH)
+                BitBlt(dc, 0, 0, c.right, c.bottom, m.memDc, 0, 0, SRCCOPY);
+            else if (SetStretchBltMode(dc, COLORONCOLOR))
+                StretchBlt(dc, 0, 0, c.right, c.bottom, m.memDc, 0, 0, m.windowW, m.windowH, SRCCOPY);
+        } else {
+            FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
     case WM_CLOSE:
         if (mirrorForWindow) {
             mirrorForWindow->userClosed = true;
@@ -857,9 +887,28 @@ void mirror_close_slots(Mirror& m) {
     m.width = m.height = 0;
 }
 
-void mirror_close_window(Mirror& m) {
+void mirror_free_window_targets(Mirror& m) {
     m.backbuffer.Reset();
-    m.swapchain.Reset();
+    m.windowTex.Reset();
+    for (uint32_t i = 0; i < 2; ++i) {
+        m.staging[i].Reset();
+        m.stagingFull[i] = false;
+    }
+    if (m.memDc) {
+        SelectObject(m.memDc, m.oldBitmap);
+        DeleteDC(m.memDc);
+    }
+    if (m.dib)
+        DeleteObject(m.dib);
+    m.memDc = nullptr;
+    m.dib = nullptr;
+    m.oldBitmap = nullptr;
+    m.dibBits = nullptr;
+    m.windowW = m.windowH = 0;
+}
+
+void mirror_close_window(Mirror& m) {
+    mirror_free_window_targets(m);
     if (m.window)
         DestroyWindow(m.window);
     m.window = nullptr;
@@ -1033,49 +1082,105 @@ bool mirror_make_window(Mirror& m) {
         return false;
     }
     mirrorForWindow = &m;
-    DXGI_SWAP_CHAIN_DESC1 d{};
-    d.Width = d.Height = 0;  // the client area
-    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    d.SampleDesc.Count = 1;
-    d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    // The blt model, not flip: OBS's Window Capture on "Automatic" uses BitBlt, which sees only a window's
-    // redirection surface; a flip-model window gave it one stale frame (2026-12-08). The cost is one desktop copy.
-    d.BufferCount = 1;
-    d.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-    HRESULT hr = m.factory->CreateSwapChainForHwnd(m.device.Get(), m.window, &d, nullptr, nullptr, &m.swapchain);
-    if (SUCCEEDED(hr))
-        m.factory->MakeWindowAssociation(m.window, DXGI_MWA_NO_ALT_ENTER);
-    if (FAILED(hr)) {
-        logf("mirror: the window's swapchain couldn't be made (0x%08lx)", static_cast<unsigned long>(hr));
-        mirror_close_window(m);
-        return false;
-    }
     ShowWindow(m.window, SW_SHOWNOACTIVATE);
     m.resize = true;
     log_line("mirror: window \"Sim-QVFR Mirror\" open (1280x720; it never takes focus from the game)");
     return true;
 }
 
+// The window's own pixels are capped at 1920x1080 (a bigger window is stretched by GDI), so the readback stays
+// at most ~8 MB a frame whatever the window's size.
+constexpr uint32_t kWindowMaxW = 1920, kWindowMaxH = 1080;
+
 bool mirror_window_targets(Mirror& m) {
-    if (!m.swapchain)
+    if (!m.window)
         return false;
-    if (m.resize || !m.backbuffer) {
-        m.resize = false;
-        m.backbuffer.Reset();
-        m.ctx->OMSetRenderTargets(0, nullptr, nullptr);
-        m.ctx->Flush();
-        RECT c{};
-        GetClientRect(m.window, &c);
-        const UINT w = std::max<LONG>(c.right - c.left, 8), h = std::max<LONG>(c.bottom - c.top, 8);
-        if (FAILED(m.swapchain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)))
-            return false;
-        ComPtr<ID3D11Texture2D> buffer;
-        if (FAILED(m.swapchain->GetBuffer(0, IID_PPV_ARGS(&buffer))) ||
-            FAILED(m.device->CreateRenderTargetView(buffer.Get(), nullptr, &m.backbuffer)))
-            return false;
-        m.windowW = w;
-        m.windowH = h;
+    if (!m.resize && m.backbuffer)
+        return true;
+    m.resize = false;
+    m.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    mirror_free_window_targets(m);
+    RECT c{};
+    GetClientRect(m.window, &c);
+    uint32_t w = static_cast<uint32_t>(std::max<LONG>(c.right - c.left, 8));
+    uint32_t h = static_cast<uint32_t>(std::max<LONG>(c.bottom - c.top, 8));
+    if (w > kWindowMaxW || h > kWindowMaxH) {
+        const double scale = std::min(static_cast<double>(kWindowMaxW) / w, static_cast<double>(kWindowMaxH) / h);
+        w = std::max<uint32_t>(8, static_cast<uint32_t>(w * scale));
+        h = std::max<uint32_t>(8, static_cast<uint32_t>(h * scale));
     }
+    D3D11_TEXTURE2D_DESC t{};
+    t.Width = w;
+    t.Height = h;
+    t.MipLevels = t.ArraySize = 1;
+    t.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    t.SampleDesc.Count = 1;
+    t.Usage = D3D11_USAGE_DEFAULT;
+    t.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(m.device->CreateTexture2D(&t, nullptr, &m.windowTex)) ||
+        FAILED(m.device->CreateRenderTargetView(m.windowTex.Get(), nullptr, &m.backbuffer))) {
+        mirror_free_window_targets(m);
+        return false;
+    }
+    t.Usage = D3D11_USAGE_STAGING;
+    t.BindFlags = 0;
+    t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    for (uint32_t i = 0; i < 2; ++i)
+        if (FAILED(m.device->CreateTexture2D(&t, nullptr, &m.staging[i]))) {
+            mirror_free_window_targets(m);
+            return false;
+        }
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = static_cast<LONG>(w);
+    bi.bmiHeader.biHeight = -static_cast<LONG>(h);  // top-down, as the texture
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    m.memDc = CreateCompatibleDC(nullptr);
+    m.dib = m.memDc ? CreateDIBSection(m.memDc, &bi, DIB_RGB_COLORS, &m.dibBits, nullptr, 0) : nullptr;
+    if (!m.dib || !m.dibBits) {
+        logf("mirror: the window's GDI bitmap %ux%u couldn't be made (error %lu)", w, h, GetLastError());
+        mirror_free_window_targets(m);
+        return false;
+    }
+    m.oldBitmap = SelectObject(m.memDc, m.dib);
+    std::memset(m.dibBits, 0, static_cast<size_t>(w) * h * 4);
+    m.stagingNext = 0;
+    m.windowW = w;
+    m.windowH = h;
+    logf("mirror: window pixels %ux%u (painted by GDI, so OBS Window Capture works on any capture method)", w, h);
+    return true;
+}
+
+// Queues this frame's copy for readback and paints the previous one, if the GPU is done with it (never waits).
+bool mirror_window_paint(Mirror& m) {
+    const uint32_t now = m.stagingNext, previous = now ^ 1u;
+    m.ctx->CopyResource(m.staging[now].Get(), m.windowTex.Get());
+    m.ctx->Flush();  // on its way now, so it's done by the next frame's read
+    m.stagingFull[now] = true;
+    m.stagingNext = previous;
+    if (!m.stagingFull[previous])
+        return false;
+    D3D11_MAPPED_SUBRESOURCE map{};
+    const HRESULT hr = m.ctx->Map(m.staging[previous].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+        // Still on the GPU: the next frame overwrites this slot, so drop it rather than stall the mirror.
+        m.stagingFull[previous] = false;
+        return false;
+    }
+    if (FAILED(hr))
+        return false;
+    const size_t row = static_cast<size_t>(m.windowW) * 4;
+    auto* dst = static_cast<uint8_t*>(m.dibBits);
+    const auto* src = static_cast<const uint8_t*>(map.pData);
+    for (uint32_t y = 0; y < m.windowH; ++y)
+        std::memcpy(dst + y * row, src + static_cast<size_t>(y) * map.RowPitch, row);
+    m.ctx->Unmap(m.staging[previous].Get(), 0);
+    m.stagingFull[previous] = false;
+    GdiFlush();
+    InvalidateRect(m.window, nullptr, FALSE);
+    UpdateWindow(m.window);  // WM_PAINT now, on this thread
     return true;
 }
 
@@ -1165,7 +1270,7 @@ void mirror_stats(Mirror& m, int64_t now) {
     if (now - m.statsAt < qpc_ms(kStatsMs))
         return;
     logf("mirror: mirror side, last %.0f s: %llu frames drawn, %llu newer than the last drawn but passed over (the "
-         "window's monitor slower than the headset), %llu window presents (avg %.2f ms, max %.2f ms blocked in Present), "
+         "window's monitor slower than the headset), %llu window paints (avg %.2f ms, max %.2f ms on the mirror thread: readback + GDI), "
          "%llu Spout frames",
          ms_of(now - m.statsAt) / 1000.0, static_cast<unsigned long long>(m.drawn), static_cast<unsigned long long>(m.skipped),
          static_cast<unsigned long long>(m.presents), m.presents ? ms_of(m.presentTicks) / m.presents : 0.0,
@@ -1259,11 +1364,13 @@ void mirror_thread_main() {
         ++m.drawn;
         if (toWindow) {
             const int64_t before = qpc_now();
-            m.swapchain->Present(1, 0);
+            const bool painted = mirror_window_paint(m);
             const int64_t took = qpc_now() - before;
-            ++m.presents;
-            m.presentTicks += took;
-            m.presentMaxTicks = std::max(m.presentMaxTicks, took);
+            if (painted) {
+                ++m.presents;
+                m.presentTicks += took;
+                m.presentMaxTicks = std::max(m.presentMaxTicks, took);
+            }
         }
         mirror_stats(m, qpc_now());
     }
