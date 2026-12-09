@@ -35,20 +35,20 @@ PFN_xrEnumerateViewConfigurations nextEnumerateConfigurations = nullptr;
 PFN_xrGetViewConfigurationProperties nextConfigurationProperties = nullptr;
 PFN_xrEnumerateEnvironmentBlendModes nextBlendModes = nullptr;
 
-std::atomic<uint64_t> locates{0}, frames{0}, fourViewFrames{0}, foveatedLocates{0};
+std::atomic<uint64_t> offeredLocates{0}, offeredFrames{0}, fourViewFrames{0}, foveatedLocates{0};
 std::atomic<bool> loggedLocate{false}, loggedFoveatedSize{false}, loggedMask{false};
 
 // The chained structures' types, for the log ("1000121001, ...": the game's own additions to a call).
-std::string chain_types(const void* next) {
+std::string chain_types(const void* chain) {
     std::string out;
-    for (auto* s = static_cast<const XrBaseInStructure*>(next); s; s = s->next)
+    for (auto* s = static_cast<const XrBaseInStructure*>(chain); s; s = s->next)
         out += (out.empty() ? "" : ", ") + std::to_string(static_cast<long long>(s->type));
     return out.empty() ? "none" : out;
 }
 
 // Whether `next` carries a structure of `type`, and its address.
-const XrBaseInStructure* find_in_chain(const void* next, XrStructureType type) {
-    for (auto* s = static_cast<const XrBaseInStructure*>(next); s; s = s->next)
+const XrBaseInStructure* find_in_chain(const void* chain, XrStructureType type) {
+    for (auto* s = static_cast<const XrBaseInStructure*>(chain); s; s = s->next)
         if (s->type == type)
             return s;
     return nullptr;
@@ -234,7 +234,7 @@ XrResult XRAPI_CALL quadLocateViews(XrSession session, const XrViewLocateInfo* i
         if (i >= 2)
             views[i].fov = focus_fov(eyes[i - 2].fov);
     }
-    const uint64_t c = ++locates;
+    const uint64_t c = ++offeredLocates;
     if (gazeAsked)
         ++foveatedLocates;
     if (!loggedLocate.exchange(true) || c % 5400 == 0)
@@ -265,7 +265,7 @@ XrResult XRAPI_CALL quadGetVisibilityMaskKHR(XrSession session, XrViewConfigurat
 XrResult XRAPI_CALL quadEndFrame(XrSession session, const XrFrameEndInfo* info) {
     if (!info || !offeredQuad.session)
         return layerEndFrame(session, info);
-    const uint64_t f = ++frames;
+    const uint64_t f = ++offeredFrames;
     std::vector<XrCompositionLayerProjection> projections;
     projections.reserve(info->layerCount);
     std::vector<const XrCompositionLayerBaseHeader*> layers(info->layers, info->layers + info->layerCount);
@@ -371,10 +371,10 @@ void offered_quad_session_ended() {
     if (!offeredQuad.active)
         return;
     logf("quad offer: session ended: %llu locates (%llu asked eye-tracked foveation), %llu frames, %llu with four views",
-         static_cast<unsigned long long>(locates.load()), static_cast<unsigned long long>(foveatedLocates.load()),
-         static_cast<unsigned long long>(frames.load()), static_cast<unsigned long long>(fourViewFrames.load()));
+         static_cast<unsigned long long>(offeredLocates.load()), static_cast<unsigned long long>(foveatedLocates.load()),
+         static_cast<unsigned long long>(offeredFrames.load()), static_cast<unsigned long long>(fourViewFrames.load()));
     offeredQuad.session = false;
-    locates = frames = fourViewFrames = foveatedLocates = 0;
+    offeredLocates = offeredFrames = fourViewFrames = foveatedLocates = 0;
     loggedLocate = loggedFoveatedSize = loggedMask = false;
 }
 
