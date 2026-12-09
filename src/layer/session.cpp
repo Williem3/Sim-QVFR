@@ -193,6 +193,25 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
     return r;
 }
 
+// focus_layer with focus_layer_alpha unset: how the runtime blends the focus layer's feather. Pimax's runtime blends
+// sRGB-encoded values and ignores XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT (mode 7, run 2026-12-09); SteamVR,
+// and any other runtime, as OpenXR says: in linear light (mode 8).
+static void focus_layer_alpha_for_runtime(XrInstance instance) {
+    XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
+    PFN_xrVoidFunction function = nullptr;
+    const bool known = next.GetInstanceProcAddr &&
+                       XR_SUCCEEDED(next.GetInstanceProcAddr(instance, "xrGetInstanceProperties", &function)) && function &&
+                       XR_SUCCEEDED(reinterpret_cast<PFN_xrGetInstanceProperties>(function)(instance, &properties));
+    std::string name = known ? properties.runtimeName : "";
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool encoded = lower.find("pimax") != std::string::npos;
+    experiment.focusLayerAlpha = encoded ? 7 : 8;
+    logf("focus_layer: blend for the runtime %s: mode %d, the focus alone with its feather in alpha, premultiplied %s",
+         known ? name.c_str() : "(unknown)", encoded ? 7 : 8,
+         encoded ? "in sRGB-encoded values (Pimax blends those)" : "in linear light (as OpenXR says)");
+}
+
 // copy_at_release unset in the ini: on for Varjo's runtime only. Varjo shares a released swapchain image with its
 // compositor, so the D3D11 compositor's reads at xrEndFrame came back black or stale (issue 61); other runtimes give
 // the image as released and skip the copy's GPU time and memory.
@@ -222,6 +241,8 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
         gaze_session_created(instance, info->systemId);
     if (XR_SUCCEEDED(r))
         native_quad_plan(instance, info->systemId);  // begun as a quad view session if the runtime composes them
+    if (XR_SUCCEEDED(r) && experiment.focusLayer && experiment.focusLayerAlphaAuto)
+        focus_layer_alpha_for_runtime(instance);
     if (XR_SUCCEEDED(r) && experiment.copyAtReleaseAuto)
         copy_at_release_for_runtime(instance);
     if (XR_SUCCEEDED(r)) {

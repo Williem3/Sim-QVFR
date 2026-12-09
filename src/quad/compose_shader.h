@@ -405,7 +405,10 @@ float4 FocusLayerPS(V v) : SV_Target {
         a = rot0.xyz * b.x + rot1.xyz * b.y + rot2.xyz * b.z;
     }
     const float e = inside_box(f);
-    float w = saturate(e / max(params.x, 1e-4));
+    // focus_layer's faded edge (viewTan.w, the box's share): the feather starts inside it.
+    const float mode = viewTan.x > 0.5 ? floor(viewTan.w / 10 + 0.01) : 0;  // focus_layer_alpha
+    const float m = viewTan.x > 0.5 ? viewTan.w - 10 * mode : 0;
+    float w = saturate((e - m) / max(params.x, 1e-4));
     w = w * w * (3 - 2 * w);
     const float2 uv = focusSrc.xy + f * focusSrc.zw;
     float4 color;
@@ -419,6 +422,24 @@ float4 FocusLayerPS(V v) : SV_Target {
         color = focus_sample(focusTex, uv, focusSrc, size, w);
     }
     color.rgb = color_grade(color.rgb);  // only with the periphery graded too (the layer zeroes it otherwise)
+    // focus_layer_alpha 7: no copy of the periphery at all. The focus picture alone, the feather purely in alpha,
+    // premultiplied in sRGB-encoded values (the runtime's blend, run 7): the runtime cross-fades it over its own
+    // periphery, so no filter or lens-fringe difference between two copies of the periphery can show, and the edge
+    // reaches alpha 0.
+    // 8: the same premultiplied in linear light (a runtime that blends as OpenXR says: SteamVR).
+    if (mode > 6.5) {
+        float aw = saturate(e / max(params.x, 1e-4));
+        aw = aw * aw * (3 - 2 * aw);
+        float3 c = saturate(color.rgb);
+        if (e >= 0 && e < params.y) {
+            c = saturate(border_color().rgb);
+            aw = 1;
+        }
+        if (mode > 7.5)
+            return float4(c * aw, aw);
+        const float3 p = aw * (c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055);
+        return float4(p <= 0.04045 ? p / 12.92 : pow((p + 0.055) / 1.055, 2.4), aw);
+    }
     if (viewTan.x > 0.5) {
         // Where this texel lies in the outer view.
         const float2 t = a.xy / max(-a.z, 1e-6);
@@ -430,12 +451,36 @@ float4 FocusLayerPS(V v) : SV_Target {
             outer = float4(0, 0, 0, 1);  // black past what the eye rendered, as the pad's clear: never graded
         else
             outer.rgb = color_grade(outer.rgb);  // as GradePS grades the periphery's copy
+        // focus_layer_alpha diagnostics: 3 the whole box our copy of the periphery, opaque (brighter than around it:
+        // our copy is off); 4 nothing (alpha 0: the box should vanish, the periphery layer alone).
+        // 5/6: the whole box our periphery copy at a constant alpha 0.5, premultiplied in linear light (5) or in
+        // sRGB-encoded values (6): the one where the box vanishes is the runtime's blend space.
+        if (mode > 5.5) {
+            const float3 c = saturate(outer.rgb);
+            const float3 p = 0.5 * (c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055);
+            return float4(p <= 0.04045 ? p / 12.92 : pow((p + 0.055) / 1.055, 2.4), 0.5);
+        }
+        if (mode > 4.5)
+            return float4(outer.rgb * 0.5, 0.5);
+        if (mode > 3.5)
+            return float4(0, 0, 0, 0);
+        if (mode > 2.5)
+            return float4(outer.rgb, 1);
         color = lerp(outer, color, w);
         if (e >= viewTan.y && e < viewTan.y + params.y)
             color = border_color();
-        return float4(color.rgb, 1);
+        // The faded edge: alpha 0 at the box's edge to 1 at m in (unpremultiplied: the colour stays the periphery's).
+        const float alpha = m > 0 ? saturate(e / m) : 1;
+        if (mode > 1.5) {
+            // Premultiplied in sRGB-encoded values: the target (sRGB) stores encode(c) * alpha.
+            const float3 c = saturate(color.rgb);
+            const float3 enc = c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055;
+            const float3 p = enc * alpha;
+            return float4(p <= 0.04045 ? p / 12.92 : pow((p + 0.055) / 1.055, 2.4), alpha);
+        }
+        return float4(mode > 0.5 ? color.rgb * alpha : color.rgb, alpha);
     }
-    if (e < params.y) {
+    if (e >= 0 && e < params.y) {  // outside the box (a rounded corner's, e < 0) stays clear, as in PS
         color = border_color();
         w = 1;
     }

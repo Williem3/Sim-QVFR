@@ -103,11 +103,25 @@ struct Experiment {
     bool views4ShowCopies = false;         // views4 debug: submit quarters 2-3 (the copies) instead of 0-1
     bool views4Compose = false;            // views4: blend the focus views into the outer views (native-size output)
     bool views4ComposeD3D11 = false;       // views4_compose for a D3D11 game (qvfr_compose_d3d11; V4D3D11 below)
-    // [experiment] focus_layer=1 (a D3D11 game with separate views: LMU): nothing composed at native size. The periphery
+    // [experiment] focus_layer=1 (a D3D11 game the layer composes: LMU's separate views, ACC's eye columns): nothing
+    // composed at the output's size. The periphery
     // goes to the runtime as the game rendered it, the focus views as a second projection layer over it (their
     // feather in alpha), so the runtime samples the focus views at their own density (V4D3D11::focusChain).
     // 2: the focus views as two quad layers instead, one per eye (SteamVR misplaced and warped the projection layer).
     int focusLayer = 0;
+    // focus_layer (not native quad views): the focus layer's outer edge, as a share of the box (the feather's units),
+    // that fades out to nothing over the periphery's own colour ([experiment] focus_layer_edge, percent, default 3;
+    // 0: a hard opaque edge, round 2's). Hides a hard line and the runtime's colour fringe at the layer's edge.
+    float focusLayerEdge = 0.03f;
+    // How the faded edge's alpha goes to the runtime ([experiment] focus_layer_alpha): 0 unpremultiplied (the layer's
+    // UNPREMULTIPLIED flag; a runtime ignoring it shows a bright, hazy ring), 1 premultiplied in linear light (a runtime
+    // blending sRGB-encoded values shows a pale ring), 2 premultiplied in sRGB-encoded values (exact for a runtime that
+    // blends encoded values and ignores the flag). Live: Ctrl+Alt+A cycles it (views4_submit), a log line each time.
+    // 7: clean on Pimax (blends sRGB-encoded values, ignores the unpremultiplied flag; run 8), 8: its linear twin, clean
+    // on SteamVR (blends in linear light as OpenXR says; 2026-12-09). Unset in the ini: chosen by the runtime at
+    // xrCreateSession (focusLayerAlphaAuto; focus_layer_alpha_for_runtime).
+    std::atomic<int> focusLayerAlpha = 8;
+    bool focusLayerAlphaAuto = true;
     // [experiment] copy_at_release (D3D11 compositor with the game's whole target in its chain: ACC, X-Plane): the
     // game's image copied at its release, read from that copy at xrEndFrame (V4D3D11::Chain::held). Unset
     // (copyAtReleaseAuto): on for Varjo's runtime only (it shares a released image with its compositor; issue 61),
@@ -634,6 +648,7 @@ struct V4D3D11 {
     bool padGradeFailed = false;
     int padGradeRetry = 0;          // frames left before a failed graded copy is tried again (the focus views ungraded)
     bool padGradeLogged = false;    // that failure, logged once a session
+    bool ownPeripheryFailLogged = false;  // focus_layer on eye columns: the periphery's own chain missing, once
     bool gradeLayerLogged = false;  // focus_layer without native quad views: "colour correction isn't applied", once
     // How the last race frame's colour correction went (the headset menu's Color page): 0 applied or off, 1 paused
     // (the periphery couldn't be graded this frame), 2 not available in this mode.

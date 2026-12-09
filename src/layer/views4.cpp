@@ -22,6 +22,7 @@
 #include "quad/native_quad.h"
 #include "quad/output_density.h"
 #include "xr.h"
+#include "dev_build.h"
 #include "layer/layer.h"
 #include "layer/views4_internal.h"
 
@@ -345,6 +346,27 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     XrCompositionLayerProjectionView focusViews[2] = {};
     XrCompositionLayerQuad focusQuads[2] = {};  // focus_layer=2: the same images as a quad per eye
     int focusAfter = -1;
+    // focus_layer's alpha mode, cycled live by Ctrl+Alt+A (on the press): which blend the runtime really does. A
+    // diagnostic hotkey: development builds only (dev_build.h).
+    if (simqvfr::kDevBuild && experiment.focusLayer) {
+        static bool held = false;
+        const bool down = key_held(KeyCombo{'A', true, true, false});
+        if (down && !held) {
+            const int nextMode = (experiment.focusLayerAlpha.load() + 1) % 9;
+            experiment.focusLayerAlpha = nextMode;
+            static const char* const kModes[9] = {"unpremultiplied (the layer's flag set)", "premultiplied in linear light",
+                                                  "premultiplied in sRGB-encoded values",
+                                                  "DIAGNOSTIC: the box our copy of the periphery, opaque",
+                                                  "DIAGNOSTIC: the focus layer invisible (alpha 0)",
+                                                  "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied linear",
+                                                  "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded",
+                                                  "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)",
+                                                  "the focus alone, feather in alpha, premultiplied in linear light (no periphery copy)"};
+            logf("live: focus_layer_alpha=%d: alpha %s (Ctrl+Alt+A)", nextMode, kModes[nextMode]);
+        }
+        held = down;
+    }
+    const int alphaMode = experiment.focusLayerAlpha.load(std::memory_order_relaxed);
     std::vector<XrCompositionLayerProjection> projections;
     std::vector<std::vector<XrCompositionLayerProjectionView>> views;
     projections.reserve(info->layerCount);
@@ -411,9 +433,12 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 projections.back().viewCount = static_cast<uint32_t>(copy.size());
                 layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
                 if (layered && !quadViews) {
-                    // The same space and flags as the game's layer, blended over it by its premultiplied alpha.
+                    // The same space and flags as the game's layer, blended over it by its (unpremultiplied) alpha.
                     focusLayer.layerFlags = proj->layerFlags | XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-                    focusLayer.layerFlags &= ~static_cast<XrCompositionLayerFlags>(XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
+                    if (alphaMode == 0)  // FocusLayerPS's faded edge, unpremultiplied
+                        focusLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+                    else
+                        focusLayer.layerFlags &= ~static_cast<XrCompositionLayerFlags>(XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
                     focusLayer.space = proj->space;
                     focusLayer.viewCount = 2;
                     focusLayer.views = focusViews;
@@ -473,16 +498,32 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             continue;
         if (proj->viewCount == 2 && game->qvfr_eye_columns() && game->qvfr_wants_game_image())
             v4d3d11_game_image(proj, layout);
-        bool composedColumns = false;
+        bool composedColumns = false, layeredColumns = false;
         if (experiment.views4ComposeD3D11 && proj->viewCount == 2 && game->qvfr_eye_columns()) {
             d3d11_compose_timer_begin();
-            composedColumns = v4d3d11_compose(session, proj, copy);
+            // focus_layer: the periphery as the game's eye views (their regions of its image), the focus views a layer
+            // of their own over them; nothing composed at the output's size (v4d3d11_compose, v4d3d11_layered).
+            composedColumns = v4d3d11_compose(session, proj, copy, focusAfter < 0 ? &focusViews : nullptr,
+                                              &layeredColumns, info->displayTime);
             d3d11_compose_timer_end();
         }
         if (composedColumns) {
             projections.push_back(*proj);
             projections.back().views = copy.data();
             layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
+            if (layeredColumns) {  // as for separate views above: the game's space and flags, alpha per alphaMode
+                focusLayer.layerFlags = proj->layerFlags | XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                if (alphaMode == 0)  // FocusLayerPS's faded edge, unpremultiplied
+                    focusLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+                else
+                    focusLayer.layerFlags &= ~static_cast<XrCompositionLayerFlags>(XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
+                focusLayer.space = proj->space;
+                focusLayer.viewCount = 2;
+                focusLayer.views = focusViews;
+                focusAfter = static_cast<int>(i);
+                if (experiment.focusLayer == 2)
+                    views4_focus_quads(focusViews, focusLayer.layerFlags, proj->space, focusQuads);
+            }
             std::lock_guard guard(quad.mutex);
             views4_helmet_submit(session, static_cast<int>(i), helmetLayers, helmetCount, helmetAfter);
             continue;

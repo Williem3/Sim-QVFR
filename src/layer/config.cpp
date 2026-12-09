@@ -318,17 +318,43 @@ void load_experiment() {
                                           : "the game's image read at xrEndFrame, after its release (black on Varjo)");
     }
     // focus_layer=1: the focus views as a layer of their own over the periphery, nothing composed at native size
-    // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game with separate views only (LMU) for now.
+    // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game composed by the layer: separate views
+    // (LMU) or eye columns (ACC: the periphery is its eye view's region of the game's whole image).
     experiment.focusLayer =
         static_cast<int>(std::min(2u, GetPrivateProfileIntW(L"experiment", L"focus_layer", 0, ini.c_str())));
-    if (experiment.focusLayer && !(experiment.views4ComposeD3D11 && game->qvfr_separate_views())) {
-        logf("experiment: focus_layer ignored: %ls is not a D3D11 game with separate views (LMU)", game->info()->name);
+    if (experiment.focusLayer &&
+        !(experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()))) {
+        logf("experiment: focus_layer ignored: %ls is not a D3D11 game the layer composes (separate views or eye columns)",
+             game->info()->name);
         experiment.focusLayer = 0;
     } else if (experiment.focusLayer) {
         logf("experiment: focus_layer=%d: the periphery submitted as the game rendered it, the focus views over it as %s "
              "(feather in alpha); composed as before with the helmet on",
              experiment.focusLayer,
              experiment.focusLayer == 2 ? "a quad layer per eye, 100 m out" : "a second projection layer");
+        experiment.focusLayerEdge =
+            static_cast<float>(std::min(20u, GetPrivateProfileIntW(L"experiment", L"focus_layer_edge", 3, ini.c_str()))) /
+            100.0f;
+        const UINT alphaIni = GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 99, ini.c_str());
+        experiment.focusLayerAlphaAuto = alphaIni == 99;  // unset: by the runtime at xrCreateSession
+        experiment.focusLayerAlpha = static_cast<int>(experiment.focusLayerAlphaAuto ? 8u : std::min(8u, alphaIni));
+        const int alphaMode = experiment.focusLayerAlpha.load();
+        static const char* const kAlphaModes[9] = {"unpremultiplied (the layer's flag set)",
+                                                   "premultiplied in linear light",
+                                                   "premultiplied in sRGB-encoded values",
+                                                  "DIAGNOSTIC: the box our copy of the periphery, opaque",
+                                                  "DIAGNOSTIC: the focus layer invisible (alpha 0)",
+                                                  "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied linear",
+                                                  "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded",
+                                                  "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)",
+                                                  "the focus alone, feather in alpha, premultiplied in linear light (no periphery copy)"};
+        logf("experiment: focus_layer_edge=%.0f%%: the focus layer's outer edge fades out over the periphery's colour; "
+             "focus_layer_alpha=%d%s: alpha %s %s%s",
+             experiment.focusLayerEdge * 100, alphaMode,
+             experiment.focusLayerAlphaAuto ? " (unset: chosen by the runtime once the session starts)" : "",
+             kAlphaModes[alphaMode],
+             simqvfr::kDevBuild ? "(Ctrl+Alt+A cycles it)" : "",
+             experiment.focusLayerEdge > 0 ? "" : "; edge 0: a hard opaque edge");
     }
     // native_quad_views (auto by default): the runtime composes the four views if it offers quad views
     // (layer/native_quad.cpp). The instance already asked for the extension (native_quad_wanted); here only whether this

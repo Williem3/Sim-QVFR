@@ -262,10 +262,11 @@ bool v4d3d11_focus_resources(XrSession session, uint32_t w, uint32_t h) {
     v4d3d11.focusImages.clear();
     for (const auto& image : images)
         v4d3d11.focusImages.push_back(image.texture);
+    d3d11_capture_images(chain, images.data(), count);  // the capture hotkey saves the focus layer's image too
     v4d3d11.focusW = w;
     v4d3d11.focusH = h;
     v4d3d11.focusFailed = false;
-    logf("views4 d3d11: focus_layer: focus views' swapchain %p %ux%u (%u images, RGBA8 sRGB, premultiplied alpha); "
+    logf("views4 d3d11: focus_layer: focus views' swapchain %p %ux%u (%u images, RGBA8 sRGB, alpha per focus_layer_alpha); "
          "no %ux%u output chain",
          static_cast<void*>(chain), info.width, info.height, count, 2 * quad.nativeW, quad.nativeH);
     return true;
@@ -443,8 +444,12 @@ void v4d3d11_region_note() {
 // `grade` (colour correction, color_grade_constants'; a race frame's): the periphery drawn graded into the pad chain
 // instead of copied (compose_shader.h GradePS), padded or not (without the runtime's eyes too: each eye as rendered), so
 // it matches the graded focus views; `*graded` says whether it was, the focus views graded only then.
+// `own` (focus_layer on eye columns, ACC): the periphery always copied into the chain, padded or not, so the runtime
+// never reads the game's image around it (the focus views sit right below the outer views there: a reprojected frame
+// showed them creeping up from the bottom, 2026-12-09).
 bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<XrCompositionLayerProjectionView>& copy,
-                           ID3D11Device* device, const float (*grade)[3] = nullptr, bool* graded = nullptr) {
+                           ID3D11Device* device, const float (*grade)[3] = nullptr, bool* graded = nullptr,
+                           bool own = false) {
     if (graded)
         *graded = false;
     if (v4d3d11.padRetired && --v4d3d11.padRetiredFrames <= 0) {
@@ -459,7 +464,7 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         grade = nullptr;
     float runtimeEyes[2][4];
     const bool eyesKnown = runtime_eye_tangents(displayTime, runtimeEyes);
-    if (!device || v4d3d11.padFailed || copy.size() < 2 || (!eyesKnown && !grade))
+    if (!device || v4d3d11.padFailed || copy.size() < 2 || (!eyesKnown && !grade && !own))
         return false;
     RegionImage pad[2];
     bool any = false;
@@ -477,7 +482,7 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         pad[e].height = ext.height;
         pad[e].boxX = pad[e].boxY = 0;
     }
-    if (!any && !grade)
+    if (!any && !grade && !own)
         return false;
     // Off for the session: the padding when the crop needed it (with colour correction, both), only colour correction
     // when the copy was for it alone, so a crop turned on later is still padded (issue 29).
@@ -549,13 +554,15 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         v4d3d11.padImages.clear();
         for (const auto& image : images)
             v4d3d11.padImages.push_back(image.texture);
+        d3d11_capture_images(chain, images.data(), count);  // and the periphery's own chain
         v4d3d11.padFormat = format;
         v4d3d11.padW = eyeW;
         v4d3d11.padH = eyeH;
         v4d3d11.padPending = {};
-        logf("native quad views: the periphery padded out to the runtime's eyes in a chain of its own %ux%u (%u images, "
+        logf("%s: the periphery %s in a chain of its own %ux%u (%u images, "
              "format %lld; eye 0: its %dx%d texels at %d,%d of %dx%d over tangents %.3f %.3f %.3f %.3f, black around)",
-             info.width, info.height, count, static_cast<long long>(format), copy[0].subImage.imageRect.extent.width,
+             nativeQuad.active ? "native quad views" : "focus_layer",
+             any ? "padded out to the runtime's eyes" : "copied out of the game's image", info.width, info.height, count, static_cast<long long>(format), copy[0].subImage.imageRect.extent.width,
              copy[0].subImage.imageRect.extent.height, pad[0].boxX, pad[0].boxY, pad[0].width, pad[0].height,
              pad[0].tan[0], pad[0].tan[1], pad[0].tan[2], pad[0].tan[3]);
     }
@@ -629,6 +636,10 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
                                        D3D11CalcSubresource(0, copy[e].subImage.imageArrayIndex, d.MipLevels), &box, "views4_d3d11.cpp:511");
     }
     context->Release();
+    if (experiment.d3d11CaptureFrame) {  // the periphery as the runtime gets it (d3d11_capture_hotkey)
+        d3d11_capture_acquired(v4d3d11.padChain, index);
+        d3d11_capture_release(v4d3d11.padChain, endFrames);
+    }
     next.ReleaseSwapchainImage(v4d3d11.padChain, &release);
     for (int e = 0; e < 2; ++e) {
         copy[e].fov = tangents_fov(pad[e].tan);
@@ -655,6 +666,14 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
                      bool* focusTimedOut) {
     int render[2] = {}, output[2] = {};
     game->qvfr_target_sizes(render, output);  // the game's view images (LMU: one size for all four)
+    // Eye columns (ACC): no image per view; any focus view (live sizes included) fits in one eye's column of the game's
+    // image (views4_rect_eye_columns: at most half its width, its whole height), the game's eye rect's size.
+    const bool separate = game->qvfr_separate_views();
+    if (!separate) {
+        const XrExtent2Di column = proj->views[0].subImage.imageRect.extent;
+        render[0] = column.width;
+        render[1] = column.height;
+    }
     // Each view's size as rendered (live resolution), from its region of the views' image.
     const auto pixels = [](float share, float size, uint32_t most) {
         return static_cast<int32_t>(std::clamp<long>(std::lround(share * size), 1, static_cast<long>(most)));
@@ -715,16 +734,25 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     // A quad view session: opaque focus views (the runtime blends them into the eyes itself, and takes no alpha from
     // a projection layer's views 2-3), the periphery blended into their edge by the feather and the outline drawn
     // kNativeOutlineInset in from it (FocusLayerPS); otherwise the feather in alpha.
+    // focus_layer: opaque too, the feather blended here in linear light as the composed picture does (FocusLayerPS's
+    // viewTan.x 1), so the runtime's alpha blend (sRGB-encoded on some: a pale ring around the focus, Pimax 2026-12-09)
+    // never touches it; the layer's edge is the periphery's own texels, under which the periphery layer shows the same.
     EyeComposition drawn[2] = {eyes[0], eyes[1]};
-    if (nativeQuad.active)
-        for (int e = 0; e < 2; ++e) {
-            EyeComposition& d = drawn[e];
-            d.viewTan[0] = 1;
-            d.viewTan[1] = kNativeOutlineInset;
-            d.viewTan[2] = d.viewTan[3] = 0;
-            if (overRegion)
-                std::memcpy(d.regionTan, regionImage[e].tan, sizeof(d.regionTan));
-        }
+    const int alphaMode = experiment.focusLayerAlpha.load(std::memory_order_relaxed);
+    for (int e = 0; e < 2; ++e) {
+        EyeComposition& d = drawn[e];
+        d.viewTan[0] = 1;
+        // focus_layer: the outermost focusLayerEdge of the box is the periphery's own colour, its alpha fading 1 -> 0
+        // outward (viewTan.w; unpremultiplied, so where the two layers match the runtime's blend changes nothing in any
+        // colour space), the feather and the outline moved in by it.
+        const float edge = nativeQuad.active ? 0.0f : experiment.focusLayerEdge;
+        d.viewTan[1] = nativeQuad.active ? kNativeOutlineInset : edge;
+        d.viewTan[2] = 0;
+        // The alpha mode in its tens (FocusLayerPS: edge = w mod 10, mode = w / 10), the edge at most 0.2.
+        d.viewTan[3] = edge + (nativeQuad.active ? 0.0f : 10.0f * static_cast<float>(alphaMode));
+        if (overRegion)
+            std::memcpy(d.regionTan, regionImage[e].tan, sizeof(d.regionTan));
+    }
     // Sharpening: the focus views' texels per display pixel (FocusLayerPS sharpens at the display's scale above 1.25).
     for (int e = 0; e < 2; ++e)
         drawn[e].viewTan[2] = texelsPerPixel[e];
@@ -736,24 +764,42 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
         periphery[v].fov = tangents_fov(eyes[v].outerTan);
         periphery[v].next = nullptr;
         periphery[v].subImage.imageRect.extent = outer[v];
+        // Eye columns (ACC): each eye's image is the game's whole image (OpenComposite copies all of it into each eye's
+        // swapchain), so its outer view sits where the layout put it, not at the eye rect's corner.
+        if (!separate)
+            periphery[v].subImage.imageRect.offset = {
+                static_cast<int32_t>(std::lround(eyes[v].outerSource[0] * texW)),
+                static_cast<int32_t>(std::lround(eyes[v].outerSource[1] * texH))};
     }
     // Native quad views: the periphery padded out to the runtime's eyes with the FOV crop (issue 29), and drawn graded
     // with colour correction. First, so the focus views are graded only when the periphery was: the two always match.
     // With focus_layer alone the runtime shows the game's own periphery, so neither is graded.
     // Under quad.mutex (v4d3d11_compose): the device read here, not inside (a second lock of it threw: issue 29).
-    const bool wantGrade = nativeQuad.active && drawn[0].color[0] > 0;
+    // Eye columns (ACC): the periphery copied into a chain of its own (graded there with colour correction), never
+    // submitted out of the game's image with the focus views right below it.
+    const bool ownPeriphery = nativeQuad.active || !separate;
+    const bool wantGrade = ownPeriphery && drawn[0].color[0] > 0;
     bool graded = false;
-    const bool padded = nativeQuad.active && v4d3d11_pad_periphery(session, displayTime, periphery, sessionGraphics.d3d11,
-                                                                   wantGrade ? &drawn[0].color : nullptr, &graded);
+    const bool padded = ownPeriphery && v4d3d11_pad_periphery(session, displayTime, periphery, sessionGraphics.d3d11,
+                                                              wantGrade ? &drawn[0].color : nullptr, &graded, !separate);
+    if (!separate && !padded && !v4d3d11.ownPeripheryFailLogged) {
+        v4d3d11.ownPeripheryFailLogged = true;
+        log_line("views4 d3d11: focus_layer: the periphery's own chain isn't there: submitted out of the game's image "
+                 "(a reprojected frame may show the focus views below it)");
+    }
     if (!graded)
         for (EyeComposition& d : drawn)
             std::memset(d.color, 0, sizeof(d.color));
-    v4d3d11.gradeState = wantGrade ? (graded ? 0 : 1) : eyes[0].color[0] > 0 && !nativeQuad.active ? 2 : 0;
-    if (eyes[0].color[0] > 0 && !nativeQuad.active && !v4d3d11.gradeLayerLogged) {
+    v4d3d11.gradeState = wantGrade ? (graded ? 0 : 1) : eyes[0].color[0] > 0 && !ownPeriphery ? 2 : 0;
+    if (eyes[0].color[0] > 0 && !ownPeriphery && !v4d3d11.gradeLayerLogged) {
         v4d3d11.gradeLayerLogged = true;
         log_line("views4 d3d11: focus_layer: colour correction isn't applied (the runtime shows the game's own periphery)");
     }
     const bool ok = v4d3d11.compositor.draw_focus_layer(views, v4d3d11.focusImages[index], drawn, rects);
+    if (ok && experiment.d3d11CaptureFrame) {  // the focus layer as the runtime gets it (alpha not kept in the PNG)
+        d3d11_capture_acquired(v4d3d11.focusChain, index);
+        d3d11_capture_release(v4d3d11.focusChain, endFrames);
+    }
     next.ReleaseSwapchainImage(v4d3d11.focusChain, &release);
     v4d3d11.focusLast = index;
     if (!ok)
@@ -799,13 +845,17 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     }
     if (v4d3d11.layered++ == 0 || v4d3d11.lastFallback) {
         logf("views4 d3d11: %s (eye 0: periphery %dx%d of the game's image at %d,%d, FOV tangents %.3f %.3f %.3f %.3f; "
-             "focus %dx%d over tangents %.3f %.3f %.3f %.3f, feather %.0f%%)%s",
+             "focus %dx%d over tangents %.3f %.3f %.3f %.3f, feather %.0f%%, edge fade %.0f%%, alpha mode %d)%s",
              nativeQuad.active ? "native quad views: the eyes and the focus views as one four-view layer"
-                               : "focus_layer: two layers",
+             : padded          ? "focus_layer: two layers, the periphery from a chain of its own, the focus opaque with "
+                                 "its feather blended in"
+                               : "focus_layer: two layers, the focus opaque with its feather blended in",
              outer[0].width, outer[0].height, copy[0].subImage.imageRect.offset.x, copy[0].subImage.imageRect.offset.y,
              eyes[0].outerTan[0], eyes[0].outerTan[1], eyes[0].outerTan[2], eyes[0].outerTan[3], rects[0][2],
              rects[0][3], eyes[0].focusTan[0], eyes[0].focusTan[1], eyes[0].focusTan[2], eyes[0].focusTan[3],
-             experiment.feather * 100, padded ? "; the periphery padded out to the runtime's eyes" : "");
+             experiment.feather * 100, nativeQuad.active ? 0.0f : experiment.focusLayerEdge * 100,
+             nativeQuad.active ? 0 : alphaMode,
+             padded && nativeQuad.active ? "; the periphery padded out to the runtime's eyes" : "");
         v4d3d11.lastFallback = nullptr;
     }
     return true;
@@ -902,9 +952,12 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
             std::lock_guard helmetGuard(quad.mutex);
             helmetOn = helmetSettings.on;
         }
-        const bool sceneAtlas = separate && render[0] > 0 && render[1] > 0 &&
-                                desc.Width == 2u * static_cast<UINT>(render[0]) &&
-                                desc.Height == 2u * static_cast<UINT>(render[1]);
+        // Eye columns (ACC): a frame the game recorded with its four views (its record places them in its image), not
+        // one with its eyes only.
+        const bool sceneAtlas = separate ? render[0] > 0 && render[1] > 0 &&
+                                               desc.Width == 2u * static_cast<UINT>(render[0]) &&
+                                               desc.Height == 2u * static_cast<UINT>(render[1])
+                                         : recorded && !frame.eyesOnly;
         useLayered = sceneAtlas && !helmetOn;
         if (sceneAtlas && helmetOn && !v4d3d11.helmetComposedLogged) {
             log_line("views4 d3d11: focus_layer: the helmet is on: composed as without focus_layer while it is");
