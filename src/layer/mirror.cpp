@@ -88,7 +88,15 @@ struct EyeSub {
     uint32_t arrayIndex = 0;
     XrFovf fov{};
     XrQuaternionf orientation[2]{};  // both eyes' (the crop's centre: the head's forward)
+    uint64_t lastFrame = 0;          // the xrEndFrame (endFrames) that last submitted this chain for the eye
 };
+
+// A chain submitted as the eye's final image within this many xrEndFrames is copied at its releases; one that hasn't
+// been (a menu chain the game stopped submitting, but still renders into) isn't: its copies were never shown and cost
+// a full-size GPU copy each (2026-12-09: 4106 copies for 2053 published). Frame generation alternates two chains, and
+// a late real frame lets the generated chain show twice in a row, so 4 keeps both live; a chain that comes back after
+// longer is copied at its xrEndFrame instead (D3D11), as a chain's first frame is.
+constexpr uint64_t kCopyWindowFrames = 4;
 
 struct Real {  // the runtime's functions the wrappers call
     PFN_xrCreateSwapchain CreateSwapchain = nullptr;
@@ -102,6 +110,8 @@ struct Real {  // the runtime's functions the wrappers call
 std::mutex chainsMutex;  // chains, eyeSubs
 std::map<XrSwapchain, ChainInfo> chains;
 std::map<XrSwapchain, EyeSub> eyeSubs[2];
+uint64_t endFrames = 0;  // xrEndFrame calls with a projection layer (under chainsMutex)
+std::atomic<uint64_t> staleReleases{0};  // releases of an eye chain not submitted lately: not copied
 
 // Read by the game's threads on every release: whether a copy is wanted at all (the mirror is on and has an output).
 std::atomic<bool> wanted{false};
@@ -429,11 +439,13 @@ void game_stats(int64_t now) {
     if (now - game.statsAt < qpc_ms(kStatsMs))
         return;
     logf("mirror: game side, last %.0f s: %llu copies at release, %llu published (submitted as the eye's final image), "
-         "%llu dropped (released but not what the frame submitted), %llu skipped (no free slot: the mirror behind); "
-         "copy CPU avg %.3f ms, max %.3f ms",
+         "%llu dropped (released but not what the frame submitted), %llu skipped (no free slot: the mirror behind), "
+         "%llu not copied (a chain not submitted in the last %llu frames); copy CPU avg %.3f ms, max %.3f ms",
          ms_of(now - game.statsAt) / 1000.0, static_cast<unsigned long long>(game.copies),
          static_cast<unsigned long long>(game.published), static_cast<unsigned long long>(game.dropped),
          static_cast<unsigned long long>(game.noSlot),
+         static_cast<unsigned long long>(staleReleases.exchange(0, std::memory_order_relaxed)),
+         static_cast<unsigned long long>(kCopyWindowFrames),
          game.copies ? ms_of(game.cpuTicks) / static_cast<double>(game.copies) : 0.0, ms_of(game.cpuMaxTicks));
     game.copies = game.published = game.dropped = game.noSlot = 0;
     game.cpuTicks = game.cpuMaxTicks = 0;
@@ -478,6 +490,10 @@ void game_copy(XrSwapchain chain, uint32_t index) {
         auto it = chains.find(chain);
         if (where == eyeSubs[eye].end() || it == chains.end() || index == UINT32_MAX)
             return;
+        if (where->second.lastFrame + kCopyWindowFrames < endFrames) {
+            staleReleases.fetch_add(1, std::memory_order_relaxed);
+            return;  // not submitted lately: this image wouldn't be shown
+        }
         ChainInfo& c = it->second;
         if (!c.enumerated) {
             c.enumerated = true;
@@ -718,6 +734,7 @@ XrResult XRAPI_CALL mirror_end_frame(XrSession session, const XrFrameEndInfo* in
             size_t chainsSeen = 0;
             {
                 std::lock_guard guard(chainsMutex);
+                ++endFrames;
                 for (int e = 0; e < 2; ++e) {
                     const XrCompositionLayerProjectionView& view = proj->views[e];
                     auto [where, added] = eyeSubs[e].try_emplace(view.subImage.swapchain);
@@ -729,6 +746,7 @@ XrResult XRAPI_CALL mirror_end_frame(XrSession session, const XrFrameEndInfo* in
                     sub.fov = view.fov;
                     sub.orientation[0] = proj->views[0].pose.orientation;
                     sub.orientation[1] = proj->views[1].pose.orientation;
+                    sub.lastFrame = endFrames;
                 }
                 chainsSeen = eyeSubs[eye].size();
                 if (auto it = chains.find(v.subImage.swapchain); it != chains.end())
@@ -1437,6 +1455,7 @@ void mirror_session_destroyed() {
     std::lock_guard c(chainsMutex);
     eyeSubs[0].clear();
     eyeSubs[1].clear();
+    endFrames = 0;
     relogCrop.store(true);
 }
 
