@@ -1048,6 +1048,24 @@ void eye_apply(List* l, Stream* s) {
         want = v.TopLeftY == 0 && std::fabs(v.Height - now.eh) <= 1 && width &&
                (v.TopLeftX == 0 || std::fabs(v.TopLeftX - v.Width) <= 1);
     }
+    // A diagnostic (ACE 0.10's live periphery): a whole-target draw (twice the eye's width) left at ACE's size, each
+    // pipeline once (up to 32): its pointer (replay_shader_capture names its shaders), name and viewport.
+    if (now.on && other && !want && s->vpN >= 1 && s->pso && std::fabs(s->vpAll[0].Width - 2 * now.ew) <= 1) {
+        static SRWLOCK seenLock = SRWLOCK_INIT;
+        static std::unordered_set<ID3D12PipelineState*> seen;
+        AcquireSRWLockExclusive(&seenLock);
+        const bool fresh = seen.size() < 32 && seen.insert(s->pso).second;
+        ReleaseSRWLockExclusive(&seenLock);
+        if (fresh) {
+            wchar_t name[64] = {};
+            UINT size = sizeof(name) - sizeof(wchar_t);
+            if (FAILED(s->pso->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name)))
+                name[0] = 0;
+            logd("replay eye: a whole-target draw left at ACE's size while the periphery is live: pso %p '%ls', %u viewport(s), the first %.0f,%.0f %.0fx%.0f",
+                 static_cast<void*>(s->pso), name, s->vpN, s->vpAll[0].TopLeftX, s->vpAll[0].TopLeftY, s->vpAll[0].Width,
+                 s->vpAll[0].Height);
+        }
+    }
     if (want && other) {
         static std::atomic<int> said{0};
         if (said.fetch_add(1) < 12) {
@@ -1076,8 +1094,8 @@ void eye_apply(List* l, Stream* s) {
                 target = debug_name(t->second.resource.Get());
             ReleaseSRWLockShared(&focus.lock);
             logd("replay eye: a scene-root draw left at its own size: %u viewport(s), the first %.1f,%.1f %.1fx%.1f (the eye "
-                 "%.0fx%.0f); pipeline '%ls', render target '%s'",
-                 s->vpN, v.TopLeftX, v.TopLeftY, v.Width, v.Height, now.ew, now.eh, name, target.c_str());
+                 "%.0fx%.0f); pipeline '%ls' %p, render target '%s'",
+                 s->vpN, v.TopLeftX, v.TopLeftY, v.Width, v.Height, now.ew, now.eh, name, static_cast<void*>(s->pso), target.c_str());
         }
     }
     if (want) {
@@ -2287,6 +2305,16 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         d.dims[1] = y;
         d.dims[2] = z;
         s->visDispatches.push_back(d);
+    }
+    // A diagnostic (ACE 0.10's live periphery): a dispatch of a pipeline the replays don't know while the periphery is    // live, each pipeline once (up to 48): its pointer (replay_shader_capture names its shader) and group counts.
+    if (Stream* s = stream_of(l); s && s->eyeState && !s->psoKind && s->pso && eye_now(s->eyeState).on) {
+        static SRWLOCK seenLock = SRWLOCK_INIT;
+        static std::unordered_set<ID3D12PipelineState*> seen;
+        AcquireSRWLockExclusive(&seenLock);
+        const bool fresh = seen.size() < 48 && seen.insert(s->pso).second;
+        ReleaseSRWLockExclusive(&seenLock);
+        if (fresh)
+            logd("replay eye: an unknown dispatch while the periphery is live: pso %p, groups %ux%ux%u", static_cast<void*>(s->pso), x, y, z);
     }
     // The live periphery: ACE's by-pixel post passes over the region's share of their groups, plus one (the next
     // pass's taps just past the region read something made this frame).
