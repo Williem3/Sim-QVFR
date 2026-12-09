@@ -4,10 +4,14 @@
 // it off the instance before the runtime sees it, and translates at its top edge: the game runs a PRIMARY_QUAD_VARJO
 // session of four views (0-1 the eyes, 2-3 the focus views), the rest of this layer and the runtime a stereo one.
 //
-// Step 1 (a diagnostic build): the game's focus views are located (fixed, the focus box straight ahead) and sized, and
-// everything the game does with them is logged ("quad offer:" lines); its frames go to the headset as its two eyes
-// (views 0-1) alone, the focus views dropped. Composing them in comes once the log shows how the game renders them.
+// The focus views (2-3) are placed by this layer: the focus box ([experiment] focus_percent, focus_height_percent) on the
+// gaze ([quad] gaze, its offsets, the dead-zone), else straight ahead, whatever the game's own eye-tracking setting. At
+// xrEndFrame the game's four views (ACE: one image, the four side by side) are composed into this layer's own stereo
+// swapchain by the quad compositor (feather, corners, shape, outline, sharpening, colour: the live settings) and that
+// goes to the runtime as the eyes. Anything missing (no D3D12 image, the compositor or the output chain failing): the
+// game's eyes (views 0-1) go out alone, as the 2026-12-09 diagnostic build did.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -17,10 +21,19 @@
 #include <string>
 #include <vector>
 
+#include <map>
+
+#include <d3d12.h>
+
 #include "games/game.h"
+#include "quad/compositor.h"
+#include "quad/focus_converge.h"
+#include "quad/focus_offset.h"
+#include "quad/focus_turn.h"
 #include "log.h"
 #include "xr.h"
 #include "layer/layer.h"
+#include "layer/views4_internal.h"
 
 namespace simqvfr::layer {
 
@@ -35,7 +48,7 @@ PFN_xrEnumerateViewConfigurations nextEnumerateConfigurations = nullptr;
 PFN_xrGetViewConfigurationProperties nextConfigurationProperties = nullptr;
 PFN_xrEnumerateEnvironmentBlendModes nextBlendModes = nullptr;
 
-std::atomic<uint64_t> offeredLocates{0}, offeredFrames{0}, fourViewFrames{0}, foveatedLocates{0};
+std::atomic<uint64_t> offeredLocates{0}, offeredFrames{0}, fourViewFrames{0}, foveatedLocates{0}, gazeLocates{0};
 std::atomic<bool> loggedLocate{false}, loggedFoveatedSize{false}, loggedMask{false};
 
 // The chained structures' types, for the log ("1000121001, ...": the game's own additions to a call).
@@ -69,20 +82,190 @@ uint32_t scaled(uint32_t native, double scale, uint32_t max) {
     return std::clamp(v, 64u, max ? std::max(64u, max) : UINT32_MAX);
 }
 
-// The focus box straight ahead in eye `e`'s view: focus_percent of its tangent extent each way, kept inside the eye
-// (as views.cpp narrow does). Step 1 has no gaze: fixed foveation.
-XrFovf focus_fov(const XrFovf& eye) {
-    const auto narrow = [](float lo, float hi, double fraction, float& outLo, float& outHi) {
-        const double tlo = std::tan(lo), thi = std::tan(hi);
-        const double half = (thi - tlo) * fraction / 2;
-        const double centre = std::clamp(0.0, tlo + half, thi - half);
-        outLo = static_cast<float>(std::atan(centre - half));
-        outHi = static_cast<float>(std::atan(centre + half));
+// The focus box in an eye's view (tangents left, right, up, down): focus_percent x focus_height_percent of the eye's
+// tangent extent, centred on (tx, ty) and kept inside the eye.
+void focus_box(const XrFovf& eye, double tx, double ty, float (&box)[4]) {
+    float tan[4];
+    fov_tangents(eye, tan);
+    double hw, hh;
+    focus_extents(tan, experiment.focusFraction.load(), experiment.focus_y(), hw, hh);
+    const double cx = std::clamp(tx, tan[0] + hw, std::max(tan[0] + hw, tan[1] - hw));
+    const double cy = std::clamp(ty, tan[3] + hh, std::max(tan[3] + hh, tan[2] - hh));
+    box[0] = static_cast<float>(cx - hw);
+    box[1] = static_cast<float>(cx + hw);
+    box[2] = static_cast<float>(cy + hh);
+    box[3] = static_cast<float>(cy - hh);
+}
+
+// ---- The game's swapchains (the four-view image the compositor reads) ----------------------------------------------
+
+struct Chain {
+    int64_t format = 0;
+    uint32_t width = 0, height = 0, arraySize = 1, samples = 1;
+    std::vector<ID3D12Resource*> images;
+    uint32_t acquired = UINT32_MAX;  // the last image the game acquired
+};
+std::mutex chainsMutex;
+std::map<XrSwapchain, Chain> chains;
+
+// ---- The composition --------------------------------------------------------------------------------------------
+
+struct Composer {
+    std::mutex mutex;
+    bool failed = false;     // gave up for the session: the game's eyes go out alone
+    bool ready = false;
+    QuadCompositor compositor;
+    int64_t format = 0;
+    XrSwapchain out = XR_NULL_HANDLE;
+    uint32_t eyeW = 0, eyeH = 0;
+    std::vector<ID3D12Resource*> outImages;
+    PendingImage pending;
+    uint64_t composed = 0, skipped = 0;
+} composer;
+
+void composer_fail(const char* why) {
+    composer.failed = true;
+    logf("quad offer: composition OFF for this session (%s): the game's eyes go out alone, the focus views dropped", why);
+}
+
+// The output chain and the compositor, at the first frame (under composer.mutex).
+bool composer_start(XrSession session, const Chain& source) {
+    if (composer.ready || composer.failed)
+        return composer.ready;
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    {
+        std::lock_guard guard(quad.mutex);
+        device = quad.device;
+        queue = quad.queue;
+        composer.eyeW = quad.nativeW;
+        composer.eyeH = quad.nativeH;
+        if (quad.maxW)
+            composer.eyeW = std::min(composer.eyeW, quad.maxW / 2);
+        if (quad.maxH)
+            composer.eyeH = std::min(composer.eyeH, quad.maxH);
+    }
+    if (!device || !queue) {
+        composer_fail("not a D3D12 session");
+        return false;
+    }
+    if (!composer.eyeW || !composer.eyeH) {
+        composer_fail("the runtime's eye size unknown");
+        return false;
+    }
+    if (source.arraySize != 1 || source.samples != 1) {
+        composer_fail("the game's image is an array or multisampled");
+        return false;
+    }
+    if (!composer.compositor.initialize(device, queue, static_cast<DXGI_FORMAT>(source.format))) {
+        composer_fail("the compositor didn't start");
+        return false;
+    }
+    XrSwapchainCreateInfo out{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    out.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    out.format = source.format;
+    out.sampleCount = 1;
+    out.width = 2 * composer.eyeW;
+    out.height = composer.eyeH;
+    out.faceCount = 1;
+    out.arraySize = 1;
+    out.mipCount = 1;
+    XrResult r = next.CreateSwapchain(session, &out, &composer.out);
+    uint32_t count = 0;
+    if (XR_SUCCEEDED(r))
+        r = next.EnumerateSwapchainImages(composer.out, 0, &count, nullptr);
+    std::vector<XrSwapchainImageD3D12KHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+    if (XR_SUCCEEDED(r) && count)
+        r = next.EnumerateSwapchainImages(composer.out, count, &count,
+                                          reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
+    if (XR_FAILED(r) || !count) {
+        logf("quad offer: the output swapchain %ux%u failed (%d)", out.width, out.height, r);
+        composer_fail("no output swapchain");
+        return false;
+    }
+    composer.format = source.format;
+    for (const auto& image : images)
+        composer.outImages.push_back(image.texture);
+    composer.ready = true;
+    logf("quad offer: composing: the game's %ux%u image (format %lld) -> output %ux%u (%u images, the runtime's eye "
+         "%ux%u each), feather %.0f%%, sharpening %d%%",
+         source.width, source.height, static_cast<long long>(source.format), out.width, out.height, count, composer.eyeW,
+         composer.eyeH, experiment.feather * 100, experiment.sharpen.load());
+    return true;
+}
+
+// The four views composed into the output's next image; `two` gets the eyes as the runtime takes them (the output,
+// each eye's half, the game's pose and FOV for views 0-1). False: nothing composed (the caller sends the game's eyes).
+bool compose(XrSession session, const XrCompositionLayerProjection& proj, XrCompositionLayerProjectionView (&two)[2]) {
+    const XrSwapchain chain = proj.views[0].subImage.swapchain;
+    for (uint32_t v = 1; v < 4; ++v)
+        if (proj.views[v].subImage.swapchain != chain || proj.views[v].subImage.imageArrayIndex != 0)
+            return false;  // (logged once by the caller's first-frame line: each view's swapchain and array index)
+    Chain source;
+    {
+        std::lock_guard guard(chainsMutex);
+        const auto it = chains.find(chain);
+        if (it == chains.end() || it->second.acquired >= it->second.images.size())
+            return false;
+        source = it->second;
+    }
+    std::lock_guard guard(composer.mutex);
+    if (!composer_start(session, source))
+        return false;
+    ID3D12Resource* image = source.images[source.acquired];
+    if (!image || !source.width || !source.height)
+        return false;
+    Views4Frame frame{};
+    for (int e = 0; e < 2; ++e) {
+        fov_tangents(proj.views[e].fov, frame.outerTan[e]);
+        fov_tangents(proj.views[e + 2].fov, frame.focusTan[e]);
+        // The focus view's camera against its eye's (the same pose as located: none).
+        frame.turn[e] = qmul(qconj(proj.views[e].pose.orientation), proj.views[e + 2].pose.orientation);
+    }
+    const auto sourceRect = [&](int view, float (&uv)[4]) {
+        const XrRect2Di& r = proj.views[view].subImage.imageRect;
+        uv[0] = static_cast<float>(r.offset.x) / static_cast<float>(source.width);
+        uv[1] = static_cast<float>(r.offset.y) / static_cast<float>(source.height);
+        uv[2] = static_cast<float>(r.extent.width) / static_cast<float>(source.width);
+        uv[3] = static_cast<float>(r.extent.height) / static_cast<float>(source.height);
     };
-    XrFovf f = eye;
-    narrow(eye.angleLeft, eye.angleRight, experiment.focusFraction.load(), f.angleLeft, f.angleRight);
-    narrow(eye.angleDown, eye.angleUp, experiment.focus_y(), f.angleDown, f.angleUp);
-    return f;
+    EyeComposition eyes[2] = {};
+    for (int e = 0; e < 2; ++e)
+        views4_eye(frame, e, sourceRect, eyes[e]);
+    uint32_t index = 0;
+    const XrResult waited = acquire_wait(composer.out, composer.pending, kImageWaitNs, kImageWaitTries, index,
+                                         "quad offer: output image wait");
+    if (waited != XR_SUCCESS) {
+        ++composer.skipped;
+        if (waited != XR_TIMEOUT_EXPIRED)
+            composer_fail("the output image's acquire failed");
+        return false;
+    }
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    const bool ok = index < composer.outImages.size() && composer.compositor.capture_outer(image) &&
+                    composer.compositor.compose(image, composer.outImages[index], eyes);
+    next.ReleaseSwapchainImage(composer.out, &release);
+    if (!ok) {
+        composer_fail("the compositor's draw failed");
+        return false;
+    }
+    for (int e = 0; e < 2; ++e) {
+        two[e] = proj.views[e];
+        two[e].next = nullptr;  // (the game's depth, for its own image's rects: not this one's)
+        two[e].subImage.swapchain = composer.out;
+        two[e].subImage.imageRect = {{static_cast<int32_t>(e * composer.eyeW), 0},
+                                     {static_cast<int32_t>(composer.eyeW), static_cast<int32_t>(composer.eyeH)}};
+        two[e].subImage.imageArrayIndex = 0;
+    }
+    const uint64_t n = ++composer.composed;
+    if (n == 1 || n % 5400 == 0)
+        logf("quad offer: composed %llu frames (%llu skipped on a busy output image); left eye's focus box %.3f/%.3f/%.3f/"
+             "%.3f of its %.3f/%.3f/%.3f/%.3f (tangents left/right/up/down), source rects x %d / %d",
+             static_cast<unsigned long long>(n), static_cast<unsigned long long>(composer.skipped), eyes[0].focusTan[0],
+             eyes[0].focusTan[1], eyes[0].focusTan[2], eyes[0].focusTan[3], eyes[0].outerTan[0], eyes[0].outerTan[1],
+             eyes[0].outerTan[2], eyes[0].outerTan[3], proj.views[0].subImage.imageRect.offset.x,
+             proj.views[2].subImage.imageRect.offset.x);
+    return true;
 }
 
 XrResult XRAPI_CALL quadEnumerateViewConfigurations(XrInstance instance, XrSystemId system, uint32_t capacity,
@@ -227,23 +410,47 @@ XrResult XRAPI_CALL quadLocateViews(XrSession session, const XrViewLocateInfo* i
     const XrResult r = layerLocateViews(session, &stereo, state, 2, &n, eyes);
     if (XR_FAILED(r))
         return r;
+    // The gaze (the eye gaze extension, held by the dead-zone), else straight ahead; the offsets on top.
+    XrVector3f direction{0, 0, -1};
+    bool gazing = false;
+    if (experiment.gaze) {
+        gazing = gaze_now(session, info->space, info->displayTime, direction);
+        const XrQuaternionf ori[2] = {eyes[0].pose.orientation, eyes[1].pose.orientation};
+        steady_gaze(gazing, direction, eyes_middle(ori));
+    }
     for (uint32_t i = 0; i < 4; ++i) {
         void* chain = views[i].next;
         views[i] = eyes[i % 2];
         views[i].next = chain;
-        if (i >= 2)
-            views[i].fov = focus_fov(eyes[i - 2].fov);
+        if (i < 2)
+            continue;
+        float t[2] = {0, 0};
+        const XrVector3f d = rotate(qconj(eyes[i - 2].pose.orientation), direction);
+        if (gazing && d.z < -0.1f) {
+            t[0] = d.x / -d.z;
+            t[1] = d.y / -d.z;
+        }
+        offset_tan(t, gazing ? experiment.gazeOffsetX.load() : experiment.fixedOffsetX.load(),
+                   gazing ? experiment.gazeOffsetY.load() : experiment.fixedOffsetY.load());
+        float box[4];
+        focus_box(eyes[i - 2].fov, t[0], t[1], box);
+        views[i].fov = tangents_fov(box);
     }
+    if (gazing)
+        ++gazeLocates;
     const uint64_t c = ++offeredLocates;
     if (gazeAsked)
         ++foveatedLocates;
     if (!loggedLocate.exchange(true) || c % 5400 == 0)
-        logf("quad offer: locate %llu: eyes %.4f/%.4f/%.4f/%.4f, focus views (fixed, straight ahead) %.4f/%.4f/%.4f/%.4f "
-             "(angles left/right/up/down, left eye); the game asks eye-tracked foveation on %llu of %llu locates%s",
+        logf("quad offer: locate %llu: eyes %.4f/%.4f/%.4f/%.4f, focus views %.4f/%.4f/%.4f/%.4f "
+             "(angles left/right/up/down, left eye); on the gaze on %llu of %llu locates ([quad] gaze=%d); the game asks "
+             "eye-tracked foveation on %llu of them%s",
              static_cast<unsigned long long>(c), eyes[0].fov.angleLeft, eyes[0].fov.angleRight, eyes[0].fov.angleUp,
              eyes[0].fov.angleDown, views[2].fov.angleLeft, views[2].fov.angleRight, views[2].fov.angleUp,
-             views[2].fov.angleDown, static_cast<unsigned long long>(foveatedLocates.load()),
-             static_cast<unsigned long long>(c), c == 1 ? (" (chained: " + chain_types(info->next) + ")").c_str() : "");
+             views[2].fov.angleDown, static_cast<unsigned long long>(gazeLocates.load()),
+             static_cast<unsigned long long>(c), experiment.gaze ? 1 : 0,
+             static_cast<unsigned long long>(foveatedLocates.load()),
+             c == 1 ? (" (chained: " + chain_types(info->next) + ")").c_str() : "");
     return XR_SUCCESS;
 }
 
@@ -267,38 +474,97 @@ XrResult XRAPI_CALL quadEndFrame(XrSession session, const XrFrameEndInfo* info) 
         return layerEndFrame(session, info);
     const uint64_t f = ++offeredFrames;
     std::vector<XrCompositionLayerProjection> projections;
+    std::vector<std::array<XrCompositionLayerProjectionView, 2>> eyeViews;
     projections.reserve(info->layerCount);
+    eyeViews.reserve(info->layerCount);
     std::vector<const XrCompositionLayerBaseHeader*> layers(info->layers, info->layers + info->layerCount);
     for (uint32_t i = 0; i < info->layerCount; ++i) {
         if (!layers[i] || layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION)
             continue;
         const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(layers[i]);
-        if (proj->viewCount != 4)
+        if (proj->viewCount != 4 || !proj->views)
             continue;
         const uint64_t four = ++fourViewFrames;
+        XrCompositionLayerProjectionView two[2];
+        const bool composed = compose(session, *proj, two);
         if (four == 1 || four % 5400 == 0) {
             std::string text;
             for (uint32_t v = 0; v < 4; ++v) {
-                const XrSwapchainSubImage& s = proj->views[v].subImage;
+                const XrSwapchainSubImage& sub = proj->views[v].subImage;
                 char one[200];
                 std::snprintf(one, sizeof(one), "%sview %u: swapchain %p rect %d,%d %dx%d array %u, chained %s",
-                              v ? "; " : "", v, static_cast<void*>(s.swapchain), s.imageRect.offset.x,
-                              s.imageRect.offset.y, s.imageRect.extent.width, s.imageRect.extent.height,
-                              s.imageArrayIndex, chain_types(proj->views[v].next).c_str());
+                              v ? "; " : "", v, static_cast<void*>(sub.swapchain), sub.imageRect.offset.x,
+                              sub.imageRect.offset.y, sub.imageRect.extent.width, sub.imageRect.extent.height,
+                              sub.imageArrayIndex, chain_types(proj->views[v].next).c_str());
                 text += one;
             }
-            logf("quad offer: frame %llu, the game's four views (%llu frames with four so far): %s; the focus views "
-                 "dropped (step 1: the eyes alone go to the headset)",
-                 static_cast<unsigned long long>(f), static_cast<unsigned long long>(four), text.c_str());
+            logf("quad offer: frame %llu, the game's four views (%llu frames with four so far): %s; %s",
+                 static_cast<unsigned long long>(f), static_cast<unsigned long long>(four), text.c_str(),
+                 composed ? "composed into the eyes" : "NOT composed this frame: the game's eyes alone go to the headset");
         }
-        XrCompositionLayerProjection two = *proj;
-        two.viewCount = 2;  // views 0-1, the eyes, as they are
-        projections.push_back(two);
+        XrCompositionLayerProjection out = *proj;
+        out.viewCount = 2;  // composed: this layer's eyes; else views 0-1, the game's eyes, as they are
+        if (composed) {
+            eyeViews.push_back({two[0], two[1]});
+            out.views = eyeViews.back().data();
+        }
+        projections.push_back(out);
         layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
     }
     XrFrameEndInfo copy = *info;
     copy.layers = layers.data();
     return layerEndFrame(session, &copy);
+}
+
+XrResult XRAPI_CALL quadCreateSwapchain(XrSession session, const XrSwapchainCreateInfo* info, XrSwapchain* swapchain) {
+    const XrResult r = layerCreateSwapchain(session, info, swapchain);
+    if (XR_SUCCEEDED(r) && info && swapchain) {
+        std::lock_guard guard(chainsMutex);
+        Chain& c = chains[*swapchain];
+        c.format = info->format;
+        c.width = info->width;
+        c.height = info->height;
+        c.arraySize = info->arraySize;
+        c.samples = info->sampleCount;
+    }
+    return r;
+}
+
+XrResult XRAPI_CALL quadEnumerateSwapchainImages(XrSwapchain swapchain, uint32_t capacity, uint32_t* countOutput,
+                                                 XrSwapchainImageBaseHeader* images) {
+    const XrResult r = layerEnumerateSwapchainImages(swapchain, capacity, countOutput, images);
+    if (XR_SUCCEEDED(r) && images && capacity && countOutput && images->type == XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR) {
+        std::lock_guard guard(chainsMutex);
+        const auto it = chains.find(swapchain);
+        if (it != chains.end()) {
+            const auto* d3d12 = reinterpret_cast<const XrSwapchainImageD3D12KHR*>(images);
+            it->second.images.assign(capacity, nullptr);
+            for (uint32_t i = 0; i < std::min(capacity, *countOutput); ++i)
+                it->second.images[i] = d3d12[i].texture;
+            it->second.images.resize(std::min(capacity, *countOutput));
+        }
+    }
+    return r;
+}
+
+XrResult XRAPI_CALL quadAcquireSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageAcquireInfo* info,
+                                              uint32_t* index) {
+    const XrResult r = layerAcquireSwapchainImage(swapchain, info, index);
+    if (XR_SUCCEEDED(r) && index) {
+        std::lock_guard guard(chainsMutex);
+        const auto it = chains.find(swapchain);
+        if (it != chains.end())
+            it->second.acquired = *index;
+    }
+    return r;
+}
+
+XrResult XRAPI_CALL quadDestroySwapchain(XrSwapchain swapchain) {
+    {
+        std::lock_guard guard(chainsMutex);
+        chains.erase(swapchain);
+    }
+    return layerDestroySwapchain(swapchain);
 }
 
 }  // namespace
@@ -347,6 +613,10 @@ bool offered_quad_intercept(const char* name, PFN_xrVoidFunction* function) {
         SIMQVFR_QUAD(BeginSession)
         SIMQVFR_QUAD(LocateViews)
         SIMQVFR_QUAD(EndFrame)
+        SIMQVFR_QUAD(CreateSwapchain)
+        SIMQVFR_QUAD(EnumerateSwapchainImages)
+        SIMQVFR_QUAD(AcquireSwapchainImage)
+        SIMQVFR_QUAD(DestroySwapchain)
         if (next.GetVisibilityMaskKHR)
             SIMQVFR_QUAD(GetVisibilityMaskKHR)
     }
@@ -373,8 +643,22 @@ void offered_quad_session_ended() {
     logf("quad offer: session ended: %llu locates (%llu asked eye-tracked foveation), %llu frames, %llu with four views",
          static_cast<unsigned long long>(offeredLocates.load()), static_cast<unsigned long long>(foveatedLocates.load()),
          static_cast<unsigned long long>(offeredFrames.load()), static_cast<unsigned long long>(fourViewFrames.load()));
+    {
+        std::lock_guard guard(composer.mutex);
+        logf("quad offer: composed %llu frames, %llu skipped on a busy output image%s",
+             static_cast<unsigned long long>(composer.composed), static_cast<unsigned long long>(composer.skipped),
+             composer.failed ? " (composition was turned off: see its line above)" : "");
+        if (composer.out && next.DestroySwapchain)
+            next.DestroySwapchain(composer.out);
+        composer.compositor.shutdown();
+        composer.out = XR_NULL_HANDLE;
+        composer.outImages.clear();
+        composer.pending = {};
+        composer.ready = composer.failed = false;
+        composer.composed = composer.skipped = 0;
+    }
     offeredQuad.session = false;
-    offeredLocates = offeredFrames = fourViewFrames = foveatedLocates = 0;
+    offeredLocates = offeredFrames = fourViewFrames = foveatedLocates = gazeLocates = 0;
     loggedLocate = loggedFoveatedSize = loggedMask = false;
 }
 
