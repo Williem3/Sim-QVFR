@@ -277,6 +277,88 @@ bool v4d3d11_tracks_chains() {
     return experiment.views4ComposeD3D11 || (experiment.views4 && game->qvfr_wants_game_image());
 }
 
+namespace {
+constexpr uint64_t kHeldNoteFrames = 5400;  // reads between copy_at_release notes (~1 min at 90 Hz)
+
+// copy_at_release applies: a chain holding the game's whole target (not separate views: those are read from the
+// game's own eye images, LMU's qvfr_views_atlas_rects).
+bool copy_at_release_on() {
+    return experiment.copyAtRelease && experiment.views4ComposeD3D11 && !game->qvfr_separate_views();
+}
+}  // namespace
+
+ID3D11Texture2D* v4d3d11_image(V4D3D11::Chain& chain) {
+    if (chain.acquired >= chain.images.size())
+        return nullptr;
+    if (!copy_at_release_on())
+        return chain.images[chain.acquired];
+    chain.read = true;  // copied from its next release on
+    const uint64_t reads = v4d3d11.heldCopies + v4d3d11.heldMisses;
+    static uint64_t notedAt = 0;  // the count last noted: one note however many reads a frame makes
+    if (reads >= notedAt + kHeldNoteFrames && (notedAt = reads, true))
+        logf("views4 d3d11: copy_at_release: %llu copies, %llu reads without one (read after release), %llu failed",
+             static_cast<unsigned long long>(v4d3d11.heldCopies), static_cast<unsigned long long>(v4d3d11.heldMisses),
+             static_cast<unsigned long long>(v4d3d11.heldFailed));
+    if (chain.held)
+        return chain.held.Get();  // the copy of the image as the game released it
+    ++v4d3d11.heldMisses;  // the first frame, or a copy that failed: the released image itself
+    return chain.images[chain.acquired];
+}
+
+void v4d3d11_hold_released(XrSwapchain swapchain) {
+    if (!copy_at_release_on())
+        return;
+    std::lock_guard guard(v4d3d11.mutex);
+    const auto it = v4d3d11.chains.find(swapchain);
+    if (it == v4d3d11.chains.end())
+        return;
+    V4D3D11::Chain& chain = it->second;
+    if (!chain.read || chain.acquired >= chain.images.size())
+        return;  // a chain the layer doesn't read (a menu, the game's spare): nothing copied
+    ID3D11Texture2D* const image = chain.images[chain.acquired];
+    D3D11_TEXTURE2D_DESC desc;
+    image->GetDesc(&desc);
+    const auto fail = [&](const char* why, HRESULT hr) {
+        if (v4d3d11.heldFailed++ == 0)
+            logf("views4 d3d11: copy_at_release: the game's %ux%u image (format %u) can't be copied (%s, 0x%08lX): read "
+                 "after its release, as before",
+                 desc.Width, desc.Height, static_cast<unsigned>(desc.Format), why, static_cast<unsigned long>(hr));
+        chain.held.Reset();
+    };
+    if (chain.held) {
+        D3D11_TEXTURE2D_DESC have;
+        chain.held->GetDesc(&have);
+        if (have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format ||
+            have.ArraySize != desc.ArraySize || have.MipLevels != desc.MipLevels ||
+            have.SampleDesc.Count != desc.SampleDesc.Count)
+            chain.held.Reset();  // the game made its chain again at another size
+    }
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    image->GetDevice(&device);
+    if (!chain.held) {
+        D3D11_TEXTURE2D_DESC own = desc;
+        own.Usage = D3D11_USAGE_DEFAULT;
+        own.CPUAccessFlags = 0;
+        own.MiscFlags = 0;  // not shared: the runtime's flags stay on its own image
+        own.BindFlags = desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+        if (!own.BindFlags)
+            own.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const HRESULT hr = device->CreateTexture2D(&own, nullptr, &chain.held);
+        if (FAILED(hr))
+            return fail("CreateTexture2D", hr);
+    }
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    context->CopyResource(chain.held.Get(), image);
+    ++v4d3d11.heldCopies;
+    if (!v4d3d11.heldLogged) {
+        v4d3d11.heldLogged = true;
+        logf("views4 d3d11: copy_at_release: the game's %ux%u image (format %u, chain %p) copied as it releases it; "
+             "composed from the copy, not the runtime's image",
+             desc.Width, desc.Height, static_cast<unsigned>(desc.Format), static_cast<void*>(swapchain));
+    }
+}
+
 // The game's image (eye columns: the whole target in the first eye's swapchain) to the game's adapter, with each
 // view's rect in it as views4_source places it (GameAdapter::qvfr_game_image), before anything composes it.
 void v4d3d11_game_image(const XrCompositionLayerProjection* proj, const Views4Layout& layout) {
@@ -284,9 +366,8 @@ void v4d3d11_game_image(const XrCompositionLayerProjection* proj, const Views4La
     {
         std::lock_guard guard(v4d3d11.mutex);
         const auto it = v4d3d11.chains.find(proj->views[0].subImage.swapchain);
-        if (it == v4d3d11.chains.end() || it->second.acquired >= it->second.images.size())
+        if (it == v4d3d11.chains.end() || !(image = v4d3d11_image(it->second)))
             return;
-        image = it->second.images[it->second.acquired];
     }
     D3D11_TEXTURE2D_DESC desc;
     image->GetDesc(&desc);
@@ -416,9 +497,8 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
     int64_t format = 0;
     for (int e = 0; e < 2; ++e) {
         const auto it = v4d3d11.chains.find(copy[e].subImage.swapchain);
-        if (it == v4d3d11.chains.end() || it->second.acquired >= it->second.images.size())
+        if (it == v4d3d11.chains.end() || !(source[e] = v4d3d11_image(it->second)))
             return false;  // not this frame
-        source[e] = it->second.images[it->second.acquired];
         if (e == 1 && it->second.format != format)
             return fail("the eyes' images in different formats");
         format = it->second.format;
@@ -784,7 +864,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         *layered = false;
     if (!v4d3d11_compositor_ready(it->second.format))
         return false;
-    ID3D11Texture2D* views = it->second.images[it->second.acquired];
+    ID3D11Texture2D* views = v4d3d11_image(it->second);
     // Separate views (qvfr_separate_views, LMU): each eye's image holds only its outer view; the adapter's atlas holds all
     // four, the submitted eyes copied in, with each view's region.
     const bool separate = game->qvfr_separate_views();
@@ -794,7 +874,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         const auto right = v4d3d11.chains.find(proj->views[1].subImage.swapchain);
         if (right == v4d3d11.chains.end() || right->second.acquired >= right->second.images.size())
             return fallback("the game's right eye image is unknown");
-        ID3D11Texture2D* const eyeImages[2] = {views, right->second.images[right->second.acquired]};
+        ID3D11Texture2D* const eyeImages[2] = {views, v4d3d11_image(right->second)};
         {
             FramePartTimer part(FramePart::atlas);
             const XrRect2Di rects[2] = {proj->views[0].subImage.imageRect, proj->views[1].subImage.imageRect};
@@ -1050,9 +1130,9 @@ bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t
     const auto it = v4d3d11.chains.find(chain);
     if (it == v4d3d11.chains.end() || it->second.acquired >= it->second.images.size())
         return false;
-    *image = it->second.images[it->second.acquired];
+    *image = v4d3d11_image(it->second);
     *format = it->second.format;
-    return true;
+    return *image != nullptr;
 }
 
 }  // namespace simqvfr::layer

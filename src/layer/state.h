@@ -108,6 +108,10 @@ struct Experiment {
     // feather in alpha), so the runtime samples the focus views at their own density (V4D3D11::focusChain).
     // 2: the focus views as two quad layers instead, one per eye (SteamVR misplaced and warped the projection layer).
     int focusLayer = 0;
+    // [experiment] copy_at_release=1 (default; D3D11 compositor with the game's whole target in its chain: ACC): the
+    // game's image copied at its release, read from that copy at xrEndFrame (V4D3D11::Chain::held). 0: read the
+    // released image itself, as before (black or stale on Varjo).
+    bool copyAtRelease = true;
     // [experiment] native_quad_views=1: the runtime composes quad views if it can (NativeQuad below); a D3D11 game with
     // separate views (LMU) only for now. Read before the instance exists (native_quad_wanted).
     bool nativeQuadViews = false;
@@ -562,8 +566,10 @@ struct Quad {
 // views4 composition for a D3D11 game (experiment.views4ComposeD3D11; ACC): its eye swapchains each hold its whole
 // target, all four views in eye columns, so at xrEndFrame the layer composes both eyes from the image the
 // projection layer's first view shows into a double-wide output of its own, at the runtime's native eye size,
-// and submits that in its place. The game's image was released before xrEndFrame; the runtime reads it only
-// after, as the layer does.
+// and submits that in its place. The game's image was released before xrEndFrame. Some runtimes (Varjo's) share a
+// released image with their compositor, so reading it at xrEndFrame gives black or stale texels (issue 61; LMU's
+// fix was its own eye images): with copy_at_release (on by default) each chain the layer reads is copied at its
+// release into a texture of the layer's own (Chain::held), and every read takes that copy (v4d3d11_image).
 struct V4D3D11 {
     std::mutex mutex;
     D3D11Compositor compositor;  // on the session's device (sessionGraphics)
@@ -571,6 +577,10 @@ struct V4D3D11 {
         int64_t format = 0;
         std::vector<ID3D11Texture2D*> images;
         uint32_t acquired = 0;  // the image last acquired (released by the time of xrEndFrame)
+        // copy_at_release: the image as the game last released it. `read`: the layer has read this chain, so its
+        // releases are copied (chains the layer never reads cost nothing).
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> held;
+        bool read = false;
     };
     std::map<XrSwapchain, Chain> chains;  // the game's
     XrSwapchain outChain = XR_NULL_HANDLE;
@@ -638,10 +648,20 @@ struct V4D3D11 {
     bool helmetComposedLogged = false;
     uint64_t composed = 0, fallbacks = 0;
     const char* lastFallback = nullptr;
+    // copy_at_release: copies taken, reads that had no fresh copy (the image read after its release, as before),
+    // copies that failed; logged with the first copy and every kHeldNoteFrames reads.
+    uint64_t heldCopies = 0, heldMisses = 0, heldFailed = 0;
+    bool heldLogged = false;
 };
 // The game's swapchain images are tracked (V4D3D11::chains): to compose them, or to hand the game its own image
 // (GameAdapter::qvfr_wants_game_image).
 bool v4d3d11_tracks_chains();
+// The game's image of `chain` to read at xrEndFrame (under v4d3d11.mutex): its copy taken at release
+// (copy_at_release), else the image last acquired; null if unknown. Marks the chain read.
+ID3D11Texture2D* v4d3d11_image(V4D3D11::Chain& chain);
+// xrReleaseSwapchainImage of a game's chain (copy_at_release): copies the image released into the chain's own
+// texture before the runtime gets it back, for a chain the layer read last frame.
+void v4d3d11_hold_released(XrSwapchain swapchain);
 
 // views4 debug: the focus region's outline drawn into each outer view (debug_border), on ACE's eye
 // image just before ACE releases it. The chain is the one ACE's projection layer submits.

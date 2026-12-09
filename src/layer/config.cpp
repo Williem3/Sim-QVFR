@@ -302,6 +302,13 @@ void load_experiment() {
             logf("experiment: %ls can't be composed yet: views4_compose=0, the headset shows views 0-1", game->info()->name);
         experiment.views4Compose = false;
     }
+    // copy_at_release (on by default): the game's released image copied before the runtime gets it back (V4D3D11).
+    experiment.copyAtRelease =
+        GetPrivateProfileIntW(L"experiment", L"copy_at_release", 1, ini.c_str()) != 0;
+    if (experiment.views4ComposeD3D11 && !game->qvfr_separate_views())
+        logf("experiment: copy_at_release=%d: %s", experiment.copyAtRelease ? 1 : 0,
+             experiment.copyAtRelease ? "the game's image copied as it releases it, composed from the copy"
+                                      : "the game's image read at xrEndFrame, after its release (black on Varjo)");
     // focus_layer=1: the focus views as a layer of their own over the periphery, nothing composed at native size
     // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game with separate views only (LMU) for now.
     experiment.focusLayer =
