@@ -10,6 +10,7 @@
 #include <dxgi1_4.h>
 
 #include "probe/frame_parts.h"
+#include "dev_build.h"
 #include "engine/dlss_settings.h"
 #include "engine/ngx_dlss.h"
 #include "engine/nvapi_gpus.h"
@@ -88,7 +89,8 @@ MenuLaunch menu_launch_sizes() {
     m.focusMask = features.focusMask;  // the pixels saved leave out what it skips (LMU)
     m.focusCorridor = features.focusCorridor && experiment.views4;  // road focus: QVFR's (LMU)
     m.focusQuads = experiment.focusLayer == 2 && !nativeQuad.active;  // its test: the quads' distance
-    m.focusLayer = experiment.focusLayer != 0 && !nativeQuad.active;  // Focus layer edge
+    // Focus layer edge: a development build's test row (dev_build.h), as the Ctrl+Alt+A hotkey
+    m.focusLayer = simqvfr::kDevBuild && experiment.focusLayer != 0 && !nativeQuad.active;
     m.runtimeComposes = nativeQuad.active;  // Pimax / Varjo: the box inside their focus region
     m.runtimeFocusWidth = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareX * 100) : 0;
     m.runtimeFocusHeight = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareY * 100) : 0;
