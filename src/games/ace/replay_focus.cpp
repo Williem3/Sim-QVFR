@@ -70,7 +70,7 @@ bool focus_compile() {
         ComPtr<ID3DBlob> frameCode, frameErrors;
         D3D12_COMPUTE_PIPELINE_STATE_DESC framePso{};
         framePso.pRootSignature = focus.patchRoot.Get();
-        if (SUCCEEDED(D3DCompile(kFrameShader, sizeof(kFrameShader) - 1, "focus-frame-data", nullptr, nullptr, "main", "cs_5_0",
+        if (SUCCEEDED(D3DCompile(kFrameShader, sizeof(kFrameShader) - 1, "focus-frame-data", pass_rows_macros(), nullptr, "main", "cs_5_0",
                                  0, 0, &frameCode, &frameErrors))) {
             framePso.CS = {frameCode->GetBufferPointer(), frameCode->GetBufferSize()};
             if (FAILED(device->CreateComputePipelineState(&framePso, IID_PPV_ARGS(&focus.framePso))))
@@ -309,7 +309,7 @@ bool focus_compile() {
         const D3D12_RESOURCE_DESC buf6{D3D12_RESOURCE_DIMENSION_BUFFER, 0, UINT64{kPostSlots} * 512, 1, 1, 1,
                                        DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        bool ok6 = SUCCEEDED(D3DCompile(kPackShader, sizeof(kPackShader) - 1, "focus-pack", nullptr, nullptr, "main",
+        bool ok6 = SUCCEEDED(D3DCompile(kPackShader, sizeof(kPackShader) - 1, "focus-pack", pass_rows_macros(), nullptr, "main",
                                         "cs_5_0", 0, 0, &code6, &errors6)) &&
                    SUCCEEDED(D3D12SerializeRootSignature(&d6, D3D_ROOT_SIGNATURE_VERSION_1, &blob6, &errors6)) &&
                    SUCCEEDED(device->CreateRootSignature(0, blob6->GetBufferPointer(), blob6->GetBufferSize(),

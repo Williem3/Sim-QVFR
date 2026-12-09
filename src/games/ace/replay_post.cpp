@@ -673,8 +673,16 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
     // 3. ACE's CAS (FidelityFX contrast-adaptive sharpening, its only constant the sharpness: size-independent) over our
     // DLSS image into casOut, as ACE sharpens its eyes' DLSS output.
     focus.casDone = false;
+    // ACE 0.10: its CAS replayed this way wrote nothing (2026-12-09 P1/P2: frame-*-dlss-cas.png black, our DLSS image
+    // fine, the focus black): our DLSS image read as it is until 0.10's CAS bindings are known.
+    const bool casKnown = std::strcmp(pass_rows().name, "0.10") != 0;
+    static bool casSkipLogged = false;
+    if (!casKnown && !casSkipLogged) {
+        casSkipLogged = true;
+        log_line("replay focus: dlss: ACE 0.10's CAS not replayed on our DLSS image (its bindings not confirmed): the tonemap reads our DLSS image");
+    }
     for (const auto& d : s.tileDispatches) {
-        if (d.kind != 13)
+        if (d.kind != 13 || !casKnown)
             continue;
         barrier(l, focus.casOut.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         l->SetComputeRootSignature(d.root);

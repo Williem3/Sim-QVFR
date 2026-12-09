@@ -153,7 +153,8 @@ constexpr UINT kTyreSlots = 64, kTyreSlotBytes = 2048;
 // dark, 2026-12-09 fix2 dumps) for the focus replays: tileCount (uint2 at 0, the lighting's tile-list stride) is the
 // focus views' own grid. The game's grid is its eye's; a focus view with more pixels than the eye has more tiles, and
 // with the game's stride its lists wrapped and ran out (18:39 capture: a dark band and blocks in the focus image).
-// depthBindlessIndex (int at 1024, row 64.x): the scene depth ACE's particles sample at their own screen position for
+// depthBindlessIndex (int at 1024, row 64.x in 0.9; 1440, row 90.x in 0.10 by its shaders' reflection, 2026-12-09: row
+// 64 there is shadow data, and the spray kept reading ACE's eye depth, cut by our cockpit's shape): the scene depth ACE's particles sample at their own screen position for
 // their depth fade (water spray, smoke: Material DepthFade_Enable). The game's names its eye's depth; read at a focus
 // view's coordinates the spray compared against another part of the scene and faded out or flickered (2026-11-20, a
 // wet race). Ours is the focus views' resolved scene depth (0: left as the game's).
@@ -165,7 +166,11 @@ RWByteAddressBuffer dst : register(u0);
     if (i >= 256) return;
     uint4 v = asuint(src[i]);
     if (i == 0) { v.x = tx; v.y = ty; }
+#if ACE_010
+    if (i == 90 && depthSrv != 0) v.x = depthSrv;
+#else
     if (i == 64 && depthSrv != 0) v.x = depthSrv;
+#endif
     dst.Store4(i * 16, v);
 }
 )";
@@ -414,7 +419,11 @@ cbuffer P : register(b1) { float box; float ox; float oy; float k; float fw; flo
                            uint depthSrv; uint flagsSrv; uint mbUav; uint velOnlyUav; uint flagsUav; uint aaUav; float pox; float poy; float boxY; float ky; };
 RWByteAddressBuffer dst : register(u0);
 [numthreads(32, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+#if ACE_010
+    if (i >= 20) return;  // 0.10's packing constants: 320 B (flagsTextureOutputIndex 19.x; no AA output)
+#else
     if (i >= 22) return;
+#endif
     float4 v = src[i];
     const float a = 1.0 / box, ay = 1.0 / boxY;
     if (i == 0) v *= box;
@@ -427,8 +436,12 @@ RWByteAddressBuffer dst : register(u0);
     if (i == 15) { v.x = asfloat(mbUav); v.y = asfloat(uint(fw)); v.z = asfloat(uint(fh)); }
     if (i == 16) { v.y = asfloat(velOnlyUav); v.w = asfloat(flagsSrv); }
     if (i == 17) v.x = offX;
+#if ACE_010
+    if (i == 19) v.x = asfloat(flagsUav);  // flagsTextureOutputIndex: ACE's own flags texture left alone
+#else
     if (i == 20) v.w = asfloat(flagsUav);
     if (i == 21) v.w = asfloat(aaUav);
+#endif
     dst.Store4(i * 16, asuint(v));
 }
 )";
