@@ -286,6 +286,7 @@ XrResult XRAPI_CALL layerReleaseSwapchainImage(XrSwapchain swapchain, const XrSw
         d3d11_capture_release(swapchain, endFrames);
     if (views4_outline_on())
         views4_outline_draw(swapchain);  // on ACE's queue, after its frame, before the runtime reads it
+    v4d3d11_hold_released(swapchain);  // copy_at_release: the game's image copied before the runtime gets it back
     if (!experiment.views4 && swapchain == measuredEyeChain.load(std::memory_order_relaxed))
         gpu_frame_timer_mark(GpuMark::kRendered);  // baseline with gpu_frame_timing: the game's own frame
     if (experiment.replayCompose) {
