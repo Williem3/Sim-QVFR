@@ -130,6 +130,75 @@ int SIM_QVFR_TEST_MAIN() {
         lmu::mvr_track_passes(false);
     }
 
+    {  // Issue 66: the mod's own YEBIS list by the core's checksum stamp, the composite found by its bindings when it
+       // reads a stage's image drawn after the copy (and not a look-alike), and lmu_mvr_no_checksums.
+        lmu::MvrPassView view1 = view;
+        view1.eye = 1;
+        driveViews[0] = &view;
+        driveViews[1] = &view1;
+        lmu::mvr_track_passes(true);
+        lmu::mvr_track_drive(&drive_begin, &drive_end);
+        lmu::mvr_frame_end(100080);
+        const auto two_passes = [&](const Kit& k, uint64_t frame) {
+            driveLog.clear();
+            driveFinals = false;
+            eye_pass(0, nullptr, false, k, false, true);
+            eye_pass(1, nullptr, false, k, false, true);
+            lmu::mvr_frame_end(frame);
+        };
+        // (a) The on-track composite known by its checksum alone (no role marked by the core): not by its bindings.
+        ComPtr<ID3D11PixelShader> altComposite = ps(device.Get(), kCompositePs);
+        altComposite->SetPrivateData(lmu::kShaderChecksumGuid, sizeof(lmu::kYebisCompositeAltPs), lmu::kYebisCompositeAltPs);
+        lmu::mvr_no_checksums(false);  // the role cache emptied (a freed shader's address may come back as this one)
+        Kit alt = standIn;
+        alt.composite = altComposite.Get();
+        lmu::MvrPassStats before = lmu::mvr_pass_stats();
+        two_passes(alt, 100081);
+        lmu::MvrPassStats after = lmu::mvr_pass_stats();
+        const bool byChecksum = after.focusComposites == before.focusComposites + 2 &&
+                                after.focusCompositesByBindings == before.focusCompositesByBindings &&
+                                after.focusFailures == before.focusFailures && driveFinals;
+        // (b) A composite unknown by checksum reading the image a stage drew after the copy: taken by its bindings.
+        ComPtr<ID3D11PixelShader> newComposite = ps(device.Get(), kCompositePs);
+        Kit mid = standIn;
+        mid.composite = newComposite.Get();
+        mid.midStage = 1;
+        before = lmu::mvr_pass_stats();
+        two_passes(mid, 100082);
+        after = lmu::mvr_pass_stats();
+        const bool midTaken = after.focusComposites == before.focusComposites + 2 &&
+                              after.focusCompositesByBindings == before.focusCompositesByBindings + 2 &&
+                              after.focusFailures == before.focusFailures && driveFinals;
+        // (c) The same composite reading a same-sized image no draw of the pass wrote: not taken.
+        Kit stale = mid;
+        stale.midStage = 2;
+        before = lmu::mvr_pass_stats();
+        two_passes(stale, 100083);
+        after = lmu::mvr_pass_stats();
+        const bool staleRefused = after.focusComposites == before.focusComposites &&
+                                  after.focusCompositesByBindings == before.focusCompositesByBindings &&
+                                  after.focusUnknownComposites >= before.focusUnknownComposites + 2;
+        // (d) lmu_mvr_no_checksums=1: the marked copy and composite ignored by the mod, found by their bindings.
+        lmu::mvr_frame_end(100084);
+        lmu::mvr_no_checksums(true);
+        lmu::mvr_roles_known_for_tests(0, 0);
+        before = lmu::mvr_pass_stats();
+        two_passes(standIn, 100085);
+        after = lmu::mvr_pass_stats();
+        const bool noChecksums = after.focusCopiesByBindings == before.focusCopiesByBindings + 2 &&
+                                 after.focusCompositesByBindings == before.focusCompositesByBindings + 2 &&
+                                 after.focusFailures == before.focusFailures && driveFinals;
+        lmu::mvr_no_checksums(false);
+        lmu::mvr_roles_known_for_tests(1, 1);
+        std::snprintf(what, sizeof(what),
+                      "issue 66: the on-track composite by its checksum alone (%d), a stage's image after the copy taken "
+                      "by bindings (%d), a look-alike refused (%d), lmu_mvr_no_checksums by bindings (%d)",
+                      byChecksum, midTaken, staleRefused, noChecksums);
+        check(byChecksum && midTaken && staleRefused && noChecksums, what);
+        lmu::mvr_track_drive(nullptr, nullptr);
+        lmu::mvr_track_passes(false);
+    }
+
     const auto marked = [&](lmu::VsRole role) {  // a vertex shader with a role, as the probe marks the game's
         ComPtr<ID3D11VertexShader> s = vs(device.Get(), kPlainVs);
         const UINT r = static_cast<UINT>(role);

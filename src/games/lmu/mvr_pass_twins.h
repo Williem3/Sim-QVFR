@@ -32,13 +32,14 @@ const TwinEntry& shader_entry(ID3D11VertexShader* vs) {
         unknown->Release();
         return t.Get();  // raw: the game's shader holds it
     };
-    // The mod's own list (yebis_shaders.h) by the checksum the core names each shader with; else the core's mark.
+    // The mod's own list (yebis_shaders.h) by the checksum the core names each shader with; a checksum the list
+    // doesn't know, or none: the core's mark.
     UINT role = 0;
     uint32_t checksum[4] = {};
     UINT size = sizeof(checksum);
-    if (SUCCEEDED(vs->GetPrivateData(kShaderChecksumGuid, &size, checksum)) && size == sizeof(checksum)) {
+    if (SUCCEEDED(vs->GetPrivateData(kShaderChecksumGuid, &size, checksum)) && size == sizeof(checksum))
         role = static_cast<UINT>(vs_role_of_checksum(checksum));
-    } else {
+    if (!role) {
         size = sizeof(role);
         if (FAILED(vs->GetPrivateData(kVsRoleGuid, &size, &role)) || size != sizeof(role))
             role = 0;
