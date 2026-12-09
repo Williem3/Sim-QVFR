@@ -107,8 +107,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         if (fsr_pc())  // which AMD FSR this PC gets, for the FSR card
             start_fsr_probe();
         start_game_picker_if_needed();  // a nightly's first start: which games (game_picker_ui.cpp)
-        if (app.s.updateCheck)
-            start_update_check();
+        start_startup_update_checks();  // always, silently; [launcher] update_check only adds the window
         // What came along from an older Sim-QVFR, once (over the game picker), or on an installed copy's first start the
         // way to bring it (Import from Sim-QVFR 1.2); then the first start's update question.
         if (!show_settings_upgrade_note([] {
@@ -213,6 +212,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         if (wParam == kFollowTimer) {
             follow_ini();
+            startup_updates_poll();  // the start-up checks' window, once they're done (update_install.cpp)
             mods_status_poll();  // the Mod settings card's live status lines
             if (app.watch.poll()) {  // the launched game's status changed: the checks follow it (running, starting)
                 refresh_checks();

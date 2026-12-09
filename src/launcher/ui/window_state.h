@@ -309,6 +309,9 @@ void mods_work_done(ModWork* work);
 // A mod's zip to add (Settings > Mods: Add a mod…, or dropped on the window): unpacked and checked on a worker, then
 // the user asked.
 void start_mod_add(const std::wstring& zip);
+// Settings > Mods' update check for every mod (Sim-QVFR's own and community mods that name their releases), on a
+// worker: Check for updates, and the launcher's own at start-up (start_startup_update_checks).
+void start_mods_check();
 
 // The Hotkeys pane catching a wheel or controller button: polled this often.
 inline constexpr UINT_PTR kCaptureTimer = 2;
@@ -538,6 +541,9 @@ struct App {
     Update update = Update::Off;
     Release release;
     std::wstring updateError;
+    // The start-up checks (start_startup_update_checks): still to tell about what they find (when [launcher] update_check
+    // asks for it), once both are done.
+    bool startupUpdatesPending = false;
     // An install of `release`: running (its step and share), or how the last one failed.
     bool installing = false;
     InstallProgress installProgress;
@@ -758,6 +764,11 @@ void launch();
 void start_update_check();
 void update_done(UpdateResult* r);
 void ask_update_check();
+// The launcher's start-up: Sim-QVFR's and every mod's update check, always and silently (nothing installs by itself), so
+// About and Settings show Install right away. [launcher] update_check only decides whether a window also tells about
+// what was found (startup_updates_poll, from the 500 ms timer, once both checks are done and nothing else is open).
+void start_startup_update_checks();
+void startup_updates_poll();
 bool installable();
 bool game_running();
 void start_install();

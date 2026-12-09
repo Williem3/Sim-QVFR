@@ -57,7 +57,7 @@ Phase 1 of the UI overhaul (`OVERHAUL_PLAN.md`). This file lists every control, 
 | Everywhere | ⓘ help tooltip beside a label (`help.cpp kHelp`, 50+ entries) | info | — | — | — | — | Kept on the same labels |
 | Everywhere | Popup menus (select controls) | select | — | — | — | — | Segmented controls where there are 2–4 choices, else popups |
 | Window | Window size (1160 × 740 default, 880 × 600 minimum), DPI changes, dark caption | — | — | — | — | — | Kept; see the layout breakpoints in the plan |
-| Window | First start: "Check for updates?" sheet | button | `[launcher] update_check`, `update_asked` | Launcher | Only once | No | Kept (sheet) |
+| Window | First start: "Tell you about updates?" sheet | button | `[launcher] update_check`, `update_asked` | Launcher | Only once | No | Kept (sheet) |
 
 ## 2. Launch checks (the landing pane today)
 
@@ -304,7 +304,7 @@ The overlay's content has no options in the launcher (the brief mentions "conten
 |---|---|---|---|---|---|---|---|
 | About | Sim-QVFR Launcher, "Starts <game> with foveated rendering enabled.", Version (or "· development build") | info | — | — | — | — | Rail bottom (version) and About sheet |
 | About | Ko-fi line and "Support on Ko-fi" button | button | — (opens ko-fi.com/williem3) | — | — | — | Rail bottom (red heart), Overview › Ko-fi tile, About sheet |
-| About | Check for updates when the launcher starts | toggle | `[launcher] update_check` (+ `update_asked`) | Launcher | — | No | About sheet |
+| About | Tell me about updates when the launcher starts (the check itself always runs) | toggle | `[launcher] update_check` (+ `update_asked`) | Launcher | — | No | About sheet |
 | Settings | Close to tray (closing or minimizing hides the window in the system tray; the tray icon's Quit closes) | toggle | `[launcher] close_to_tray` (+ `tray_hint_shown`) | Launcher | — | No | Settings panel, System tray |
 | Settings | Hide to tray when a game starts | toggle | `[launcher] tray_on_game_start` | Launcher | — | No | Settings panel, System tray |
 | About | Skip this version / Don't skip (also set by Go back) | button | `[launcher] update_skip` | Launcher | — | No | Kept |

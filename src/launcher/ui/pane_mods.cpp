@@ -93,9 +93,13 @@ void write_mod_approval_now(const std::wstring& id, const mod_api::ModApproval& 
     mods_refresh();
 }
 
+}  // namespace
+
 void start_mods_check() {
     if (app.modsBusy)
         return;
+    if (!app.modsRead)
+        mods_refresh();  // the start-up check runs before Settings has read them
     app.modsBusy = true;
     app.modsMessage.clear();
     // The community mods that name their own releases (mod.json "updates"): their repositories, read on the worker too.
@@ -124,6 +128,8 @@ void start_mods_check() {
             delete w;
     }).detach();
 }
+
+namespace {
 
 // Installs the newest release of mod `i` (as last checked), or (`back`) goes back to the version it replaced.
 void start_mod_install(size_t i, bool back) {
@@ -1205,6 +1211,8 @@ void start_mod_add(const std::wstring& zip) {
         open_panel(PanelKind::Settings);
     if (app.modsBusy)
         return;
+    if (!app.modsRead)
+        mods_refresh();  // the start-up check runs before Settings has read them
     app.modsBusy = true;
     app.modsMessage.clear();
     std::thread([hwnd = app.hwnd, folder = mods_folder_path(), zip] {

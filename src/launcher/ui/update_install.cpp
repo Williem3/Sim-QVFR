@@ -60,21 +60,67 @@ void skip_release(bool skip) {
     changed();
 }
 
-// The first start: whether to check for updates when the launcher starts, asked once ([launcher] update_asked keeps the
-// answer; About's switch changes it).
+// The first start: whether a window tells about updates when the launcher starts, asked once ([launcher] update_asked
+// keeps the answer; About's switch changes it). The check itself runs either way (start_startup_update_checks).
 void ask_update_check() {
     Sheet s;
-    s.title = tr(L"Check for updates automatically?");
-    s.text = tr(L"When it starts, the launcher can ask GitHub for the newest Sim-QVFR release and tell you when there "
-                L"is one. Nothing else is sent, and nothing downloads by itself. You can change this in About.");
-    s.buttons = {tr(L"Don’t check"), tr(L"Check automatically")};
+    s.title = tr(L"Tell you about updates?");
+    s.text = tr(L"Each time it starts, the launcher asks GitHub for the newest Sim-QVFR and mod releases, and shows "
+                L"what it finds in About and Settings. Nothing else is sent, and nothing downloads by itself.\n\n"
+                L"It can also tell you in a window when an update is found. You can change this in About.");
+    s.buttons = {tr(L"Don’t tell me"), tr(L"Tell me")};
     s.cancel = 0;
     s.done = [](int button, const std::wstring&) {
         app.s.updateAsked = true;
         app.s.updateCheck = button == 1;
         changed();
-        if (app.s.updateCheck)
-            start_update_check();
+    };
+    open_sheet(std::move(s));
+}
+
+void start_startup_update_checks() {
+    start_update_check();
+    start_mods_check();
+    app.startupUpdatesPending = true;
+}
+
+void startup_updates_poll() {
+    if (!app.startupUpdatesPending)
+        return;
+    // Both checks still running, or something else in front (the first start's questions, the game picker, a sheet, the
+    // window in the tray): ask again on the next tick.
+    if (app.update == Update::Checking || app.modsBusy || app.sheet.open || app.pickerOpen || app.installing ||
+        !IsWindowVisible(app.hwnd) || IsIconic(app.hwnd))
+        return;
+    app.startupUpdatesPending = false;
+    if (!app.s.updateCheck)  // [launcher] update_check off: About and Settings show what was found, no window
+        return;
+    // What was found: Sim-QVFR itself (not a skipped version), then each mod with a newer release.
+    std::wstring lines;
+    const bool core = app.update == Update::Available;
+    if (core)
+        lines += trf(L"Sim-QVFR {version}", {{L"version", app.release.tag}}) + L"\n";
+    int mods = 0;
+    for (const ModEntry& m : app.mods) {
+        const auto it = app.modReleases.find(m.id);
+        if (it == app.modReleases.end() || compare_mod_versions(m.version, it->second.version) >= 0)
+            continue;
+        lines += (m.name.empty() ? m.id : m.name) + L" " + it->second.version + L"\n";
+        ++mods;
+    }
+    if (!core && mods == 0)
+        return;
+    Sheet s;
+    s.title = tr(L"Updates are available");
+    const wchar_t* where = core && mods ? tr(L"Install Sim-QVFR in About, and the mods in Settings. Nothing downloads until you do.")
+                           : core       ? tr(L"Install it in About. Nothing downloads until you do.")
+                                        : tr(L"Install them in Settings. Nothing downloads until you do.");
+    s.text = lines + L"\n" + where + L" " + tr(L"You can turn this window off in About.");
+    s.buttons = {tr(L"Not now"), tr(L"Show me")};
+    s.cancel = 0;
+    s.done = [core](int button, const std::wstring&) {
+        if (button == 1)
+            open_panel(core ? PanelKind::About : PanelKind::Settings);
     };
     open_sheet(std::move(s));
 }

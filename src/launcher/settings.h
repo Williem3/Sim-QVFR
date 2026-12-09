@@ -127,8 +127,10 @@ struct Settings {
     // [launcher] anticheat (Games pane, a game with GameInfo::antiCheatStart: LMU): start the game through its
     // anti-cheat's bootstrapper and run Sim-QVFR there too, at the user's risk. Next launch.
     bool antiCheat = false;
-    // [launcher] update_check: ask GitHub for the newest release when the launcher starts (About pane). Off until the
-    // user says otherwise: the first start asks once, and [launcher] update_asked keeps the answer from being asked again.
+    // [launcher] update_check: a window tells about updates found when the launcher starts (About pane). The check itself
+    // runs at every start either way (start_startup_update_checks), and About and Settings show what it found. Off until
+    // the user says otherwise: the first start asks once, and [launcher] update_asked keeps the answer from being asked
+    // again.
     bool updateCheck = false;
     bool updateAsked = false;
     // [launcher] update_skip: a release the user chose to skip (About's Skip this version, or going back from it): the
