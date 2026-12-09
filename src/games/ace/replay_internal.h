@@ -905,6 +905,8 @@ const D3D_SHADER_MACRO* pass_rows_macros();
 // Made at the focus setup whatever `count` (the pass_constants check reads back through it too).
 void const_dump_setup(uint32_t count, uint64_t first);
 void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo);
+// kind 1 ACE's root 0 (frameData), 2 / 3 our copies of root 1 / root 0 (recorded after the copies, in CBV state)
+void const_dump_record_kind(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo, int kind);
 void const_dump_poll();
 void const_dump_note_vs(const D3D12_SHADER_BYTECODE& vs);
 

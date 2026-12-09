@@ -1657,6 +1657,9 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     }
     // frameData with the focus tile grid (tileCount: the stride of our tile lists), one copy per root-0 address.
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> constantsFrom = s.passConstants;
+    for (const D3D12_GPU_VIRTUAL_ADDRESS va : s.frameConstants)  // (replay_const_dump: ACE's frameData)
+        const_dump_record_kind(l, va, !mono, 1);
+    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> frameMine;
     if (focusTilesX) {
         l->SetPipelineState(focus.framePso.Get());
         const uint32_t grid[3] = {focusTilesX, focusTilesY, sceneDepthSrv};
@@ -1669,9 +1672,14 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
             l->Dispatch(2, 1, 1);
             constantsFrom.push_back(va);
             slots.push_back(mine);
+            frameMine.push_back(mine);
         }
     }
     barrier(l, focus.constants.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    if (!passMine.empty())  // (replay_const_dump: our copies, as the focus draws read them)
+        const_dump_record_kind(l, passMine[0], !mono, 2);
+    if (!frameMine.empty())
+        const_dump_record_kind(l, frameMine[0], !mono, 3);
     // 2. Both focus views into the focus twins.
     const float fw = static_cast<float>(fwi), fh = static_cast<float>(fhi);
     const D3D12_VIEWPORT focusViews[2] = {{0, 0, fw, fh, 0, 1}, {fw, 0, fw, fh, 0, 1}};

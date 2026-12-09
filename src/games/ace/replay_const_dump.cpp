@@ -43,7 +43,7 @@ constexpr PassRows kRows010{"0.10", 98, 99, kNoRow, 127, 87, 89, 90, 106, 114, 1
 
 constexpr UINT kRows = 256;
 constexpr UINT kBytes = kRows * 16;
-constexpr int kDumpSlots = 8;            // up to 4 dump frames x (stereo, per-eye)
+constexpr int kDumpSlots = 32;           // dump frames x (stereo, per-eye) x the four kinds below
 constexpr int kCheckSlot = kDumpSlots;   // pass_constants: the first stereo scene list's
 constexpr int kSlots = kDumpSlots + 1;
 constexpr uint64_t kCheckFirst = 300, kCheckEvery = 300;
@@ -66,6 +66,7 @@ struct ConstDump {
     // per slot: the frame recorded at + 1 (0 free), what it was
     std::atomic<uint64_t> at[kSlots] = {};
     bool stereo[kSlots] = {};
+    int kind[kSlots] = {};  // 0 ACE's root 1, 1 ACE's root 0 (frameData), 2 our root-1 copy, 3 our root-0 copy
     UINT64 va[kSlots] = {};
     std::atomic<int> next{0};
     // pass_constants: sampled from the replays' frame kCheckFirst on, again kCheckEvery frames later while a sample
@@ -74,8 +75,8 @@ struct ConstDump {
     std::atomic<bool> checkPending{false}, checkDone{false};
     std::atomic<uint64_t> checkNext{0};
     int checkMisses = 0;
-    // per dump frame: a stereo and a per-eye list taken yet
-    std::atomic<uint64_t> stereoFrame{0}, monoFrame{0};
+    // per dump frame, kind and stereo / per-eye: taken yet
+    std::atomic<uint64_t> takenFrame[4][2] = {};
     std::atomic<int> vsSaved{0};
 } dump;
 
@@ -96,7 +97,7 @@ bool dump_frame(uint64_t frame) {
 }
 
 // The raw copy of `va` into `slot`, then to readback (the patch root signature set; patchPso set again after).
-void record_slot(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, int slot, bool stereo, uint64_t frame) {
+void record_slot(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, int slot, bool stereo, uint64_t frame, int kind = 0) {
     l->SetPipelineState(dump.pso.Get());
     l->SetComputeRootConstantBufferView(0, va);
     l->SetComputeRootUnorderedAccessView(2, dump.raw->GetGPUVirtualAddress() + UINT64(slot) * kBytes);
@@ -106,6 +107,7 @@ void record_slot(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, int slot, bool stereo, u
     barrier(l, dump.raw.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     l->SetPipelineState(focus.patchPso.Get());
     dump.stereo[slot] = stereo;
+    dump.kind[slot] = kind;
     dump.va[slot] = va;
     dump.at[slot].store(frame + 1);
 }
@@ -229,16 +231,25 @@ void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo) {
     if (stereo && !dump.checkDone.load(std::memory_order_relaxed) && frame >= std::max(kCheckFirst, dump.checkNext.load()) &&
         dump.checkPending.compare_exchange_strong(expected, true))
         record_slot(l, va, kCheckSlot, true, frame);
+    const_dump_record_kind(l, va, stereo, 0);
+}
+
+// On a dump frame, the first list's (stereo, per-eye) constants of `kind` copied raw: 1 ACE's root 0 (frameData), 2 / 3
+// our copies of root 1 / root 0 (after they are made: the constants buffer in its constant-buffer state).
+void const_dump_record_kind(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo, int kind) {
+    if (!dump.pso || !dump.mapped || kind < 0 || kind > 3)
+        return;
+    const uint64_t frame = focus.frame.load(std::memory_order_relaxed);
     if (!dump_frame(frame))
         return;
-    std::atomic<uint64_t>& taken = stereo ? dump.stereoFrame : dump.monoFrame;
+    std::atomic<uint64_t>& taken = dump.takenFrame[kind][stereo ? 0 : 1];
     uint64_t was = taken.load();
-    if (was == frame || !taken.compare_exchange_strong(was, frame))
+    if (was == frame + 1 || !taken.compare_exchange_strong(was, frame + 1))
         return;
     const int slot = dump.next.fetch_add(1);
     if (slot >= kDumpSlots)
         return;
-    record_slot(l, va, slot, stereo, frame);
+    record_slot(l, va, slot, stereo, frame, kind);
 }
 
 // Each frame (the focus constants step): the check, and dumps recorded at least 8 frames ago logged.
@@ -277,8 +288,12 @@ void const_dump_poll() {
             if (v[0] == 0 && v[1] == 0 && std::fabs(v[2]) == 1 && v[3] == 0)
                 flagged += " " + std::to_string(r) + (v[2] < 0 ? "(-1)" : "(+1)");
         }
-        logf("replay const dump: frame %llu, %s list, root 1 at 0x%llx: projection-like w rows (0,0,+-1,0):%s",
-             static_cast<unsigned long long>(at - 1), dump.stereo[k] ? "a stereo scene" : "a per-eye",
+        static const char* const kKinds[4] = {"ACE's root 1 (renderPassData)", "ACE's root 0 (frameData)",
+                                              "OUR copy of root 1", "OUR copy of root 0"};
+        static const char* const kTags[4] = {"", "frameData ", "ours ", "ours frameData "};
+        const int kind = dump.kind[k];
+        logf("replay const dump: frame %llu, %s list, %s at 0x%llx: projection-like w rows (0,0,+-1,0):%s",
+             static_cast<unsigned long long>(at - 1), dump.stereo[k] ? "a stereo scene" : "a per-eye", kKinds[kind],
              static_cast<unsigned long long>(dump.va[k]), flagged.empty() ? " none" : flagged.c_str());
         for (UINT r0 = 0; r0 < kRows; r0 += 8) {
             std::string line;
@@ -300,7 +315,7 @@ void const_dump_poll() {
                               one(3).c_str());
                 line += cell;
             }
-            logf("replay const dump:   %s rows%s", dump.stereo[k] ? "stereo" : "per-eye", line.c_str());
+            logf("replay const dump:   %s%s rows%s", kTags[kind], dump.stereo[k] ? "stereo" : "per-eye", line.c_str());
         }
     }
 }
