@@ -70,6 +70,7 @@ extern "C" size_t simqvfr_slot_SetComputeRootConstantBufferView(void);
 extern "C" size_t simqvfr_slot_SetComputeRootDescriptorTable(void);
 extern "C" size_t simqvfr_slot_Dispatch(void);
 extern "C" size_t simqvfr_slot_CopyBufferRegion(void);
+extern "C" size_t simqvfr_slot_CopyTextureRegion(void);
 extern "C" size_t simqvfr_slot_ResourceBarrier(void);
 extern "C" size_t simqvfr_slot_CreateShaderResourceView(void);
 extern "C" size_t simqvfr_slot_CopyDescriptorsSimple(void);
@@ -138,6 +139,9 @@ TableFn computeTableOriginal;
 DispatchFn dispatchOriginal;
 using CopyRegionFn = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
 CopyRegionFn copyRegionOriginal;
+using CopyTextureFn = void(STDMETHODCALLTYPE*)(List*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                                              const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*);
+CopyTextureFn copyTextureOriginal;
 using BarrierFn = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
 BarrierFn barrierOriginal;
 }  // namespace
@@ -2249,6 +2253,42 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
                 focus_ngx::note_transition(b[i].Transition.pResource, b[i].Transition.StateAfter);
     barrierOriginal(l, n, b);
 }
+// The live periphery (ACE 0.10): ACE copies each eye between its double-wide scene target and its per-view DLSS
+// textures (dlss_color_view1 ..., then the output back), the right eye at x = the launch eye's width. With the eyes
+// drawn smaller at the top left, eye 1 sits at x = the live width: those copies are moved there, or the right eye's
+// DLSS read (and showed back) a stale part of the target, zoomed (2026-12-09 resize run R2: "zoomed in and frozen").
+void STDMETHODCALLTYPE copyTextureHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT dx, UINT dy, UINT dz,
+                                       const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
+    Stream* s = inReplay ? nullptr : stream_of(l);
+    if (s && s->eyeState && dst && src && dst->pResource && src->pResource) {
+        const EyeNow now = eye_now(s->eyeState);
+        const UINT ew = static_cast<UINT>(now.ew + 0.5f), lw = static_cast<UINT>(now.lw + 0.5f);
+        if (now.on && ew && lw && lw < ew) {
+            const UINT64 srcW = src->pResource->GetDesc().Width, dstW = dst->pResource->GetDesc().Width;
+            D3D12_BOX moved{};
+            const D3D12_BOX* useBox = box;
+            UINT useDx = dx;
+            if (box && box->left + 1 >= ew && box->left <= ew + 1 && srcW + 1 >= 2ull * ew) {
+                moved = *box;
+                moved.left = lw;
+                moved.right = lw + (box->right - box->left);
+                useBox = &moved;
+            }
+            if (dx + 1 >= ew && dx <= ew + 1 && dstW + 1 >= 2ull * ew)
+                useDx = lw;
+            if (useBox != box || useDx != dx) {
+                static std::atomic<int> said{0};
+                if (said.fetch_add(1) < 16)
+                    logd("replay eye: a right-eye copy moved to the live region: %s -> %s, source x %u -> %u, destination x %u -> %u",
+                         debug_name(src->pResource).c_str(), debug_name(dst->pResource).c_str(), box ? box->left : 0,
+                         useBox ? useBox->left : 0, dx, useDx);
+                copyTextureOriginal(l, dst, useDx, dy, dz, src, useBox);
+                return;
+            }
+        }
+    }
+    copyTextureOriginal(l, dst, dx, dy, dz, src, box);
+}
 void STDMETHODCALLTYPE copyRegionHook(List* l, ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* src, UINT64 srcOffset,
                                       UINT64 bytes) {
     if (Stream* s = stream_of(l); s && s->bufferCopies.size() < 64)
@@ -3094,6 +3134,7 @@ bool replay_probe_start(ID3D12Device* d, int mode, ID3D12CommandQueue* queue, co
              vtable_hook(*reinterpret_cast<void***>(queue), simqvfr_slot_ExecuteCommandLists(), &executeHook,
                          &executeOriginal) &&
              (!settings.dlss || vtable_hook(vtable, simqvfr_slot_ResourceBarrier(), &barrierHook, &barrierOriginal)) &&
+             vtable_hook(vtable, simqvfr_slot_CopyTextureRegion(), &copyTextureHook, &copyTextureOriginal) &&
              focus_compile();
         if (ok && settings.cull) {  // focus culling: the buffer copies of ACE's visibility list
             cull.mode = settings.cull;
