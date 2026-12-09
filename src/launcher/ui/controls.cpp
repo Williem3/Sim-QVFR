@@ -19,6 +19,51 @@ void focus_ring(const Rect& r, float radius) {
     app.canvas.stroke({r.x - 5, r.y - 5, r.w + 10, r.h + 10}, col(app.c->focus_ring), 2, radius + 5);
 }
 
+namespace {
+
+// Whether a control with this id and option was drawn already this frame: the focus ring goes on the first only, so one
+// control at a time shows the keyboard's place. (A panel's ✕ and its Done share one id, Done as its option 1.)
+bool drawn_before(Ctl id, int option) {
+    return std::any_of(app.hits.begin(), app.hits.end(), [&](const Hit& h) { return h.id == id && h.option == option; });
+}
+
+}  // namespace
+
+float* scroll_of(ScrollTarget target, float& max) {
+    switch (target) {
+    case kScrollPanel: max = app.panelScrollMax; return &app.panelScroll;
+    case kScrollDetails: max = app.modDetailScrollMax; return &app.modDetailScroll;
+    default: max = app.scrollMax; return &app.scroll;
+    }
+}
+
+void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, float trackX, ScrollTarget target) {
+    app.scrollBars[target] = {};
+    if (scrollMax <= 0.5f || view.h <= 40)
+        return;
+    constexpr float kFade = 14;
+    if (scroll > 0.5f)
+        app.canvas.gradient({view.x, view.y, view.w, kFade}, col(bg), col(bg, 0));
+    if (scroll < scrollMax - 0.5f)
+        app.canvas.gradient({view.x, view.bottom() - kFade, view.w, kFade}, col(bg, 0), col(bg));
+    const float track = view.h - 8, total = view.h + scrollMax;
+    const float thumb = std::max(28.0f, track * view.h / total);
+    const float y = view.y + 4 + (track - thumb) * std::clamp(scroll / scrollMax, 0.0f, 1.0f);
+    app.scrollBars[target] = {view, y, thumb, view.y + 4, track - thumb};
+    // A scrollbar: at rest a thin thumb (field-border in light, 3:1 on the page; text-disabled is enough on dark); under
+    // the pointer or dragged, its track shows and the thumb widens to be easy to hold. Its hit is wider than it looks.
+    const Rect hit{trackX - 5.5f, view.y, 14, view.h};
+    const bool active = app.scrollDrag == target || (app.hover == kScrollbar && app.hoverOption == target && pointer_in(hit));
+    const uint32_t ink = app.dark ? app.c->text_disabled : app.c->field_border;
+    if (active) {
+        app.canvas.fill({trackX - 2.5f, view.y + 4, 8, track}, col(ink, 0.25f), 4);
+        app.canvas.fill({trackX - 2.5f, y, 8, thumb}, col(app.scrollDrag == target ? app.c->label_secondary : ink), 4);
+    } else {
+        app.canvas.fill({trackX, y, 3, thumb}, col(ink), 1.5f);
+    }
+    app.hits.push_back({kScrollbar, hit, target});
+}
+
 bool focused(Ctl id) { return app.keyboard && app.focus == id && !app.popup.open; }
 
 // The pointer is over `r` (hover states), with no menu open and nothing dragged.
@@ -116,10 +161,32 @@ void button(Ctl id, const Rect& r, const std::wstring& label, Btn style, const c
     }
     if (bg.alpha > 0 && !drawn)
         app.canvas.fill(r, bg, radius);
-    const t::TypeStyle textStyle = style == Btn::Launch ? kPrimaryLabel : kButtonLabel;
-    // A label wider than the button (a longer language in a fixed-width button) is cut; the hit keeps it whole.
-    const std::wstring shown = fit(label, textStyle, r.w - (icon ? 16 + 8 : 0) - 16);
-    if (icon) {
+    // A secondary button's edge at 3:1 (field-border), as a pop-up button's: its fill alone is too close to a card or the
+    // panel's background (a clear hover draws its own).
+    if ((style == Btn::Secondary || style == Btn::Support) && !drawn)
+        app.canvas.stroke(r, col(app.c->control_border), 1, radius);
+    // A tinted button's pale fill is close to a card too: a 1px edge in its blue.
+    if (style == Btn::Tint && !drawn)
+        app.canvas.stroke(r, col(app.c->accent_fill), 1, radius);
+    t::TypeStyle textStyle = style == Btn::Launch ? kPrimaryLabel : kButtonLabel;
+    // A label wider than the button (a longer language in a fixed-width button) is a size smaller, then a half more;
+    // still too wide, on two lines where the button is tall enough for them; only then cut. The hit keeps it whole.
+    const float room = r.w - (icon ? 16 + 8 : 0) - 16;
+    for (int step = 0; step < 2 && style != Btn::Launch && app.canvas.measure(label, textStyle) > room; ++step)
+        textStyle.size -= step == 0 ? 1.0f : 0.5f;
+    std::vector<std::wstring> lines;
+    if (!icon && style != Btn::Launch && app.canvas.measure(label, textStyle) > room && label.find(L' ') != std::wstring::npos &&
+        r.h >= 34) {
+        textStyle.lineHeight = 15;
+        lines = break_lines(label, textStyle, room);
+        if (lines.size() != 2)
+            lines.clear();
+    }
+    const std::wstring shown = lines.empty() ? fit(label, textStyle, room) : label;
+    if (!lines.empty()) {
+        for (size_t i = 0; i < 2; ++i)
+            app.canvas.text(lines[i], textStyle, {r.x + 8, r.y + (r.h - 30) / 2 + 15 * i, r.w - 16, 15}, fg, Align::Center);
+    } else if (icon) {
         const float tw = std::ceil(app.canvas.measure(shown, textStyle)), iw = 16, gap = 8;
         const float x0 = r.x + (r.w - tw - iw - gap) / 2;
         app.canvas.path(icon, {x0, r.y + (r.h - iw) / 2, iw, iw}, 16, style == Btn::Support ? col(app.c->red) : fg, 1.6f,
@@ -128,7 +195,7 @@ void button(Ctl id, const Rect& r, const std::wstring& label, Btn style, const c
     } else {
         app.canvas.text(shown, textStyle, r, fg, Align::Center);
     }
-    if (focused(id) && (option < 0 || app.focusOption == option))
+    if (focused(id) && (option < 0 || app.focusOption == option) && !drawn_before(id, option))
         focus_ring(r, radius);
     app.hits.push_back({id, r, option, shown != label ? label : std::wstring(), label});
 }
@@ -156,9 +223,9 @@ void popup_button(Ctl id, const Rect& r, const std::wstring& value, bool disable
     app.canvas.stroke(r, col(app.c->control_border, disabled ? 0.4f : 1), 1, t::kRadiusControl);
     app.canvas.text(fit(value, t::kBody, r.w - t::kSpace3 - 30), t::kBody, {r.x + t::kSpace3, r.y, r.w - t::kSpace3 - 30, r.h},
                     col(disabled ? app.c->label_tertiary : app.c->label));
-    // Chevron 8 x 12, 12px from the trailing edge.
-    app.canvas.path("M1.5 4.25L4 1.75l2.5 2.5M1.5 7.75L4 10.25l2.5-2.5", {r.right() - 20, r.y + (r.h - 12) / 2, 8, 12},
-                    8, col(disabled ? app.c->label_tertiary : app.c->label_secondary), 1.5f);
+    // A down chevron 10 x 12 (Windows' pop-up), 12px from the trailing edge.
+    app.canvas.path(kIconChevronDown, {r.right() - 22, r.y + (r.h - 12) / 2, 10, 12}, 10,
+                    col(disabled ? app.c->label_tertiary : app.c->label_secondary), 1.5f);
     if (focused(id))
         focus_ring(r, t::kRadiusControl);
     app.hits.push_back({id, r});
@@ -186,7 +253,8 @@ void slider_track(Ctl id, const Rect& track, int value, Range range, bool disabl
     const Color thumb = dragged ? col(mix(app.c->accent_fill, 0, 0.12f))
                         : over  ? col(mix(app.c->accent_fill, 0xffffff, 0.1f))
                                 : fill;
-    app.canvas.fill({track.x, cy - 2, track.w, 4}, col(app.c->segment_track));
+    // The unfilled track: a 2px line in field-border (3:1), so its whole travel shows at any value.
+    app.canvas.fill({track.x, cy - 1, track.w, 2}, col(app.c->control_border, disabled ? 0.5f : 1));
     // Filled from the range's start, or from 0 when it spans both signs (degrees left and right).
     const float zx = range.min < 0 && range.max > 0 ? track.x + travel * (0.0f - range.min) / (range.max - range.min) : track.x;
     const float kc = kx + knob / 2;
@@ -263,7 +331,7 @@ void checkbox(Ctl id, const Rect& r, bool checked, const std::wstring& label, co
     if (!desc.empty())
         app.canvas.text(desc, t::kCallout, {r.x, ty + t::kBody.lineHeight + 2, tw, descH + 2},
                         col(disabled ? app.c->label_tertiary : app.c->label_secondary), Align::Leading, false, true);
-    const Rect s{r.right() - kSwitchW, r.y + (r.h - kSwitchH) / 2, kSwitchW, kSwitchH};
+    const Rect s = app.canvas.snap({r.right() - kSwitchW, r.y + (r.h - kSwitchH) / 2, kSwitchW, kSwitchH});
     // The whole row is its hit, so the switch answers the pointer anywhere in it.
     const int state = disabled                                                   ? 0
                       : app.pressed == id && r.contains(app.mouseX, app.mouseY) ? 2
@@ -391,6 +459,40 @@ float badge(float x, float y, int tone, const std::wstring& text, float maxWidth
     const float textW = w - 25 - 9;
     app.canvas.text(fit(text, kBadgeStyle, textW), kBadgeStyle, {x + 25, y - 1, textW, 22}, col(fg[tone]));
     return w;
+}
+
+namespace {
+
+// A status sentence's lines in a chip at most `maxWidth` wide: one when it fits, else broken between words.
+std::vector<std::wstring> badge_lines(const std::wstring& text, float maxWidth) {
+    if (badge_width(text) <= maxWidth)
+        return {text};
+    return break_lines(text, kBadgeStyle, std::max(20.0f, maxWidth - 25 - 9));
+}
+
+}  // namespace
+
+float badge_height(const std::wstring& text, float maxWidth) {
+    return 22 + kBadgeStyle.lineHeight * static_cast<float>(badge_lines(text, maxWidth).size() - 1);
+}
+
+float badge_wrapped(float x, float y, int tone, const std::wstring& text, float maxWidth) {
+    const std::vector<std::wstring> lines = badge_lines(text, maxWidth);
+    if (lines.size() == 1) {
+        badge(x, y, tone, text, maxWidth);
+        return 22;
+    }
+    const uint32_t bg[] = {app.c->success_bg, app.c->warning_bg, app.c->danger_bg, app.c->segment_track};
+    const uint32_t fg[] = {app.c->success, app.c->warning, app.c->danger, app.c->label};
+    float textW = 0;
+    for (const std::wstring& l : lines)
+        textW = std::max(textW, std::ceil(app.canvas.measure(l, kBadgeStyle)));
+    const float w = std::min(maxWidth, 25 + textW + 10), h = badge_height(text, maxWidth);
+    app.canvas.fill({x, y - 1, w, h}, col(bg[tone]), t::kRadiusControl);
+    glyph(tone, x + 8, y + 4, col(fg[tone]));  // level with the first line
+    for (size_t i = 0; i < lines.size(); ++i)
+        app.canvas.text(lines[i], kBadgeStyle, {x + 25, y - 1 + kBadgeStyle.lineHeight * i, w - 25 - 9, 22}, col(fg[tone]));
+    return h;
 }
 
 }  // namespace simqvfr::launcher::ui::win

@@ -36,6 +36,10 @@ inline constexpr const char* kIconPaste = "M6 2.5h4v2H6zM4.75 3.5H3.5v10h9v-10h-
 
 inline constexpr const char* kIconReset = "M2.75 8C2.75 10.9 5.1 13.25 8 13.25S13.25 10.9 13.25 8 10.9 2.75 8 2.75C6.3 2.75 4.8 3.55 3.85 4.8M3.5 2.25V5.25H6.5";
 
+// A down chevron, 10 x 12 (a pop-up button, a menu); right: what opens or shows more.
+inline constexpr const char* kIconChevronDown = "M1.5 4.5L5 8l3.5-3.5";
+inline constexpr const char* kIconChevronRight = "M4 2.5L7.5 6L4 9.5";
+
 inline constexpr const char* kIconPlay = "M5 3.25v9.5L12.5 8z";
 
 inline constexpr const char* kIconHeart =
@@ -46,6 +50,11 @@ inline constexpr float kSwitchW = t::kSwitchWidth, kSwitchH = t::kSwitchHeight;
 
 // controls.cpp
 void focus_ring(const Rect& r, float radius);
+// Where a scrolled view is (passive, not a control): a 3px thumb at `track`'s right edge while its content overflows,
+// and a fade to `bg` at a clipped top or bottom edge of `view`.
+void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, float trackX, ScrollTarget target);
+// The scroll of `target` (where it is and how far it goes), for the scrollbar and for Tab bringing a control into view.
+float* scroll_of(ScrollTarget target, float& max);
 // Text a screen reader reads where it is drawn (accessibility.cpp), in drawn order; `heading` 1-3 for a title.
 void reader_text(const Rect& r, const std::wstring& text, int heading = -1);
 bool focused(Ctl id);
@@ -86,5 +95,9 @@ float segmented_width();
 uint32_t overlay(int i);
 void segmented(Ctl id, const Rect& r, int selected, bool disabled);
 float badge(float x, float y, int tone, const std::wstring& text, float maxWidth = 10000);
+// A chip for a status sentence: as badge() where it fits `maxWidth`, else its words on more lines (the glyph level with the
+// first), never cut. Returns its height; badge_height() measures it.
+float badge_wrapped(float x, float y, int tone, const std::wstring& text, float maxWidth);
+float badge_height(const std::wstring& text, float maxWidth);
 
 }  // namespace simqvfr::launcher::ui::win

@@ -159,12 +159,13 @@ float placement_preview(float x, float y, float w, bool draw) {
         }
         rt->PopLayer();
         app.canvas.stroke(frame, col(app.c->separator), 0.5f, t::kRadiusGroup);
-        app.hits.push_back({kMenuPanel, frame, 0});  // empty space: the panel's centre jumps there
-        app.hits.push_back({kMenuPanel, panel, 1});  // the panel: dragged from where it is held
+        // Each named for a screen reader: what dragging it places.
+        app.hits.push_back({kMenuPanel, frame, 0, L"", tr(L"Placement area: the headset menu moves where you click")});  // empty space: the panel's centre jumps there
+        app.hits.push_back({kMenuPanel, panel, 1, L"", tr(L"Headset menu position")});  // the panel: dragged from where it is held
         if (app.s.osd.enabled)
-            app.hits.push_back({kOsdPanel, card, 1});  // the overlay, over the menu
+            app.hits.push_back({kOsdPanel, card, 1, L"", tr(L"Overlay position")});  // the overlay, over the menu
         if (app.s.clock.enabled)
-            app.hits.push_back({kClockPanel, clock, 1});  // the clock, over both
+            app.hits.push_back({kClockPanel, clock, 1, L"", tr(L"Clock position")});  // the clock, over both
     }
     return frameH;
 }

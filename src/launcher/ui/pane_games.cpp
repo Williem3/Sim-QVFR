@@ -193,7 +193,7 @@ std::wstring game_note(const games::GameInfo& game) {
 }
 
 // A game's colour button (game_row), and where its name starts after it.
-constexpr float kSwatchW = 40, kSwatchH = 28;
+constexpr float kSwatchW = 44, kSwatchH = t::kControlHeight;
 constexpr float kGameTextX = kSwatchW + t::kSpace3;
 
 // A game's row's height in a card `w` wide: its name, and its note under it.
@@ -217,10 +217,9 @@ void game_row(const Rect& r, size_t i) {
     const Rect swatch{r.x, r.y + (r.h - kSwatchH) / 2, kSwatchW, kSwatchH};
     const bool open = app.popup.open && app.popup.owner == kColorGame && static_cast<int>(i) == color_game_index();
     cv.fill(swatch, col(open || pointer_in(swatch) ? app.c->control_hover : app.c->control_bg), t::kRadiusControl);
-    cv.stroke(swatch.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
-    cv.circle(swatch.x + 13, swatch.y + kSwatchH / 2, 7, col(a.accent_fill), true);
-    cv.path("M1.5 4.5L5 8l3.5-3.5", {swatch.x + 25, swatch.y + (kSwatchH - 12) / 2, 10, 12}, 10, col(app.c->label_secondary),
-            1.5f);
+    cv.stroke(swatch, col(app.c->control_border), 1, t::kRadiusControl);
+    cv.circle(swatch.x + 14, swatch.y + kSwatchH / 2, 7, col(a.accent_fill), true);
+    cv.path(kIconChevronDown, {swatch.x + 27, swatch.y + (kSwatchH - 12) / 2, 10, 12}, 10, col(app.c->label_secondary), 1.5f);
     if (focused(kColorGame) && app.focusOption == static_cast<int>(i))
         focus_ring(swatch, t::kRadiusControl);
     app.hits.push_back({kColorGame, swatch, static_cast<int>(i),
@@ -395,7 +394,8 @@ float color_panel(float x, float y, float w, bool draw) {
                         col(app.c->rail_text_muted));
     });
     b.slider({kColorValue, tr(L"Accent brightness"), app.colorValue});
-    b.actions({{kColorReset, tr(L"Use its own colour")}, {kPanelClose, tr(L"Done"), Btn::Primary}});
+    // Done: the panel's close (kPanelClose) as a stop of its own (option 1), after the ✕'s (option -1).
+    b.actions({{kColorReset, tr(L"Use its own colour")}, {kPanelClose, tr(L"Done"), Btn::Primary, nullptr, 1}});
     return b.height();
 }
 
@@ -409,10 +409,7 @@ Card cpu_card() {
                      ? tr(L"On: the game thread that finishes each frame runs alone on one core, and the game’s other "
                           L"threads (its physics among them) use the rest, so none slows it down by sharing that core.")
                      : tr(L"Off (the default): the game’s threads share every core, as Windows places them."));
-        b.note(tr(L"Only the game’s own threads move: no Windows setting or other program changes. It applies on CPUs "
-                  L"with 6 or more cores and two threads per core, and stays off if another tool (such as Process "
-                  L"Lasso) already set the game’s CPU sets or affinity. Try it on and watch your frames; the headset "
-                  L"menu’s Perf. Enhancers page changes it too."));
+        // Where it applies and what to watch: behind its ⓘ (help.cpp), so the card shows the two switches.
         b.toggle(kTurbo, tr(L"Turbo mode"), app.s.turbo,
                  app.s.turbo
                      ? tr(L"On: the game doesn’t wait for the headset at the start of each frame. It starts its next "
@@ -420,8 +417,6 @@ Card cpu_card() {
                           L"CPU limits them.")
                      : tr(L"Off (the default): the game waits for the headset at the start of each frame, as it "
                           L"normally does."));
-        b.note(tr(L"Don’t turn on OpenXR Toolkit’s Turbo mode as well: one is enough. It may add a little "
-                  L"latency; try it on and watch your frames. The headset menu’s Perf. Enhancers page changes it too."));
     };
     c.reset = [](Settings& s) {
         s.cpuIsolateMain = Settings{}.cpuIsolateMain;
@@ -434,7 +429,9 @@ Card cpu_card() {
 // cards): on (the next launch), Automatic or Fixed 2x and Automatic's two settings (live; the headset menu's Game page
 // has them too). The things that keep it off said, as the layer's FramegenBlock has them.
 Card own_fg_card() {
-    Card c{Tab::Picture, tr(L"Frame generation"), Applies::Live};
+    // No card tag: its switch applies at the next game start, Automatic and its sliders at once; each row says its own,
+    // so the card never says "Changes now" over a row that says "Next game start".
+    Card c{Tab::Picture, tr(L"Frame generation"), Applies::None};
     c.body = [](Body& b) {
         b.toggle(kOwnFg, tr(L"Frame generation"), app.s.ownFg,
                  app.s.ownFg ? tr(L"On: the game runs at half the headset’s refresh and Sim-QVFR makes the frame between "

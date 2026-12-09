@@ -72,7 +72,7 @@ std::wstring value_name(const ls::Def& d, const std::string& value) {
     return i >= 0 ? std::wstring(tr(d.options[i].name)) : trf(L"Other ({value})", {{L"value", widen_ascii(value)}});
 }
 
-// A stepper's row (Visible Vehicles, Headlights): the number between − and +, as LMU's own arrows; option 0 is −, 1 is +.
+// A stepper's row (Visible vehicles, Headlights): the number between − and +, as LMU's own arrows; option 0 is −, 1 is +.
 void stepper_row(Body& b, std::size_t i, const std::wstring& label, const std::wstring& help, const std::string& value) {
     const Ctl id = setting_ctl(i);
     const std::wstring minus = L"\u2212", plus = L"+", shown = widen_ascii(value);
@@ -87,8 +87,15 @@ void stepper_row(Body& b, std::size_t i, const std::wstring& label, const std::w
         label + L": " + shown + L". " + help);
 }
 
-// A setting's row: a switch, a stepper or a pop-up; read only (its value) while LMU runs; a note when LMU's file lacks it.
-void setting_row(Body& b, std::size_t i) {
+// Whether setting `i` draws as a pop-up with its help (not a switch, a stepper, a read-only value or a missing one).
+bool popup_row(std::size_t i) {
+    const ls::Def& d = ls::defs()[i];
+    return app.lmuGame.present[i] && d.kind == ls::Kind::Choice && !locked() && !file_read_only(d.file);
+}
+
+// A setting's row: a switch, a stepper or a pop-up (`popupW` wide: the card's one width; `helpUnder`: the card's one layout
+// for the pop-ups' helps); read only (its value) while LMU runs; a note when LMU's file lacks it.
+void setting_row(Body& b, std::size_t i, float popupW, int helpUnder) {
     const ls::Def& d = ls::defs()[i];
     const std::wstring label = tr(d.label), help = tr(d.help);
     if (!app.lmuGame.present[i]) {
@@ -114,8 +121,7 @@ void setting_row(Body& b, std::size_t i) {
     }
     std::vector<std::wstring> items;
     lmu_game_items(setting_ctl(i), items);
-    b.popup(setting_ctl(i), label, value_name(d, value), items);
-    b.note(help);
+    b.popup_help(setting_ctl(i), label, value_name(d, value), items, help, popupW, helpUnder);
 }
 
 // The VR FOV scale (Config_DX11_VR.ini VRFOVScaling): anything but 100% x 100% and Sim-QVFR can't compose LMU's views.
@@ -126,7 +132,8 @@ void fov_rows(Body& b) {
     wchar_t text[64];
     std::swprintf(text, 64, L"%.0f%% × %.0f%%", x * 100, y * 100);
     if (std::fabs(x - 1) < 0.005 && std::fabs(y - 1) < 0.005) {
-        b.row(tr(L"VR FOV scale"), tr(L"LMU’s own field of view scale: keep it at 100% with Sim-QVFR."), text);
+        // Read-only here (only a value off 100% gets a button): a readout, not a slider's header without its track.
+        b.readout(tr(L"VR FOV scale"), tr(L"LMU’s own field of view scale: keep it at 100% with Sim-QVFR."), text);
         return;
     }
     b.status(tr(L"VR FOV scale"),
@@ -157,12 +164,13 @@ Card files_card() {
             b.chip(1, tr(L"A file is missing: start LMU once to make it"));
         else
             b.chip(0, tr(L"Changes save at once, for LMU’s next start"));
-        b.row(L"Config_DX11_VR.ini", app.lmuGame.configOk ? (app.lmuGame.configReadOnly ? tr(L"Read-only") : tr(L"Found")) : tr(L"Not found"), L"");
-        b.row(L"player\\Settings.JSON", app.lmuGame.playerOk ? (app.lmuGame.playerReadOnly ? tr(L"Read-only") : tr(L"Found")) : tr(L"Not found"), L"");
+        // Each file by what it holds; its name and place behind the row's ⓘ (help.cpp).
+        b.row(tr(L"VR settings file"), app.lmuGame.configOk ? (app.lmuGame.configReadOnly ? tr(L"Read-only") : tr(L"Found")) : tr(L"Not found"), L"");
+        b.row(tr(L"Graphics settings file"), app.lmuGame.playerOk ? (app.lmuGame.playerReadOnly ? tr(L"Read-only") : tr(L"Found")) : tr(L"Not found"), L"");
         b.note(locked() ? tr(L"LMU keeps its settings while it runs and writes them back when it closes, so they can’t be "
                              L"changed here now. Change them in LMU’s menus, or here once LMU is closed.")
                         : tr(L"Only the settings you change are rewritten; the rest of each file stays as it is. Before "
-                             L"the first change, a copy of each file is kept next to it (.sim-qvfr-backup)."));
+                             L"the first change, a copy of each file is kept next to it."));
         if (!app.lmuGameMessage.empty())
             b.chip(app.lmuGameTone, app.lmuGameMessage);
         std::vector<Body::ButtonSpec> buttons = {{kLmuReload, tr(L"Read again")}, {kLmuOpenFolder, tr(L"Open the folder")}};
@@ -176,10 +184,30 @@ Card files_card() {
 Card group_card(int group) {
     Card c{Tab::Game, tr(ls::kGroups[group]), Applies::NextLaunch};
     c.body = [group](Body& b) {
+        const auto in_card = [group](std::size_t i) {
+            return ls::defs()[i].group == group && ls::shown(ls::defs()[i]) && file_ok(ls::defs()[i].file);
+        };
+        // One width for the card's pop-ups, so their edges line up down the card: its widest item's (at least 160), so
+        // no chosen value is cut ("Анизотропна…"). That was capped at 40% of the card, for the helps' column; a help that
+        // gets too narrow beside it goes under the row instead (popup_help).
+        float popupW = 160;
+        for (std::size_t i = 0; i < ls::defs().size(); ++i)
+            if (in_card(i) && ls::defs()[i].kind != ls::Kind::Toggle && ls::defs()[i].kind != ls::Kind::Stepper) {
+                std::vector<std::wstring> items;
+                lmu_game_items(setting_ctl(i), items);
+                popupW = std::max(popupW, popup_width(items.data(), static_cast<int>(items.size()), 160));
+            }
+        popupW = std::min(popupW, std::floor(b.width() - 120));  // a label's room left beside it
+        // One layout for the card's pop-up rows: where any one's help goes under its row at the full width, all do, so
+        // the grey text's right edge doesn't jump from row to row.
+        int helpUnder = 0;
+        for (std::size_t i = 0; i < ls::defs().size(); ++i)
+            if (in_card(i) && popup_row(i) && popup_help_long(tr(ls::defs()[i].help), b.width(), popupW))
+                helpUnder = 1;
         bool any = false;
         for (std::size_t i = 0; i < ls::defs().size(); ++i)
-            if (ls::defs()[i].group == group && ls::shown(ls::defs()[i]) && file_ok(ls::defs()[i].file)) {
-                setting_row(b, i);
+            if (in_card(i)) {
+                setting_row(b, i, popupW, helpUnder);
                 any = true;
             }
         if (group == ls::kVrGroup && app.lmuGame.configOk) {
@@ -195,8 +223,8 @@ Card group_card(int group) {
 void restore_originals() {
     Sheet s;
     s.title = tr(L"Put LMU’s files back?");
-    s.text = tr(L"Config_DX11_VR.ini and Settings.JSON go back to the copies kept before Sim-QVFR first changed them. "
-                L"Anything changed since, here or in LMU’s own menus, is lost.");
+    s.text = tr(L"LMU’s two settings files go back to the copies kept before Sim-QVFR first changed them. Anything changed "
+                L"since, here or in LMU’s own menus, is lost.");
     s.buttons = {tr(L"Cancel"), tr(L"Put back")};
     s.focus = 0;
     s.danger = true;

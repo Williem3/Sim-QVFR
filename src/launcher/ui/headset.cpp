@@ -25,9 +25,12 @@ Card menu_card() {
         b.slider({kMenuWidth, tr(L"Size"), app.s.menuWidth, L"°"});
         b.toggle(kHotkeyFooter, tr(L"Show the hotkeys under the menu"), app.s.hotkeyFooter,
                  tr(L"The in-game hotkeys and their wheel buttons, on a line under it."));
-        b.note(tr(L"Ctrl+Alt+arrows (or your keys and wheel buttons below) open it while the game has focus, or a "
-                  L"click of the left stick; the right stick selects and changes. It hides 6 s after your last press, "
-                  L"15 s with the performance overlay on, which also puts the frame times beside its title."));
+        // How to open and drive it: behind Show details, so the card shows its place and size first.
+        b.more(tr(L"details"), {}, [](Body& m) {
+            m.note(tr(L"Ctrl+Alt+arrows (or your keys and wheel buttons below) open it while the game has focus, or a "
+                      L"click of the left stick; the right stick selects and changes. It hides 6 s after your last press, "
+                      L"15 s with the performance overlay on, which also puts the frame times beside its title."));
+        });
     };
     c.reset = [](Settings& s) {
         const Settings d;
@@ -137,12 +140,54 @@ struct Columns {
     float labelW, buttonW;
 };
 
+// What an action's two buttons say: its key (or "Press keys…" while one is caught), its wheel button.
+std::wstring key_label(int a) {
+    const Hotkey& k = app.s.hotkeys[a];
+    // Open or close without a key of its own: any of the menu's arrow keys opens it.
+    return app.captureAction == a && !app.capturePad      ? std::wstring(tr(L"Press keys…"))
+           : k.key.set()                                  ? key_text(k.key)
+           : a == static_cast<int>(HotkeyAction::MenuToggle) ? std::wstring(tr(L"Any arrow key"))
+                                                          : std::wstring(tr(L"No key"));
+}
+std::wstring pad_label(int a) {
+    const Hotkey& k = app.s.hotkeys[a];
+    return app.captureAction == a && app.capturePad ? std::wstring(tr(L"Press a button…"))
+           : k.pad.set()                           ? control_text(k.pad.control)
+                                                   : std::wstring(tr(L"No button"));
+}
+
+// The binding columns are as wide as the widest binding shown, and at least kKeyMinW (a binding is what the table is
+// for: "Ctrl+Alt+Right" or "Любая стрелка" whole); the action's column takes what is left, its label wrapping there
+// (a size smaller first when one word of it is wider than the column) when a language's is longer, but keeps
+// kActionMinW: below that the bindings give way, their text a size smaller or on two lines (controls.cpp button).
+constexpr float kKeyMinW = 122, kActionMinW = 128;
+
 Columns columns(float w) {
-    float labelW = 0;
-    for (const wchar_t* label : kHotkeyLabels)
-        labelW = std::max(labelW, std::ceil(app.canvas.measure(tr(label), t::kBody)));
+    float labelW = 0, keyW = kKeyMinW;
+    for (int a = 0; a < kHotkeyActions; ++a) {
+        labelW = std::max(labelW, std::ceil(app.canvas.measure(tr(kHotkeyLabels[a]), t::kBody)));
+        keyW = std::max({keyW, button_width(key_label(a)), button_width(pad_label(a))});
+    }
     labelW += 30;  // its ⓘ, or the clash mark
+    labelW = std::max(std::min(labelW, kActionMinW), std::min(labelW, w - 2 * keyW - kHotkeyGap));
     return {labelW, std::max(80.0f, (w - labelW - kHotkeyGap) / 2)};
+}
+
+// An action's label in its column: on two lines (or more) where it is longer, its ⓘ or clash mark after the last.
+struct HotkeyLabel {
+    std::vector<std::wstring> lines;
+    t::TypeStyle style;
+};
+HotkeyLabel hotkey_label(HotkeyAction action, float w) {
+    const std::wstring label = tr(kHotkeyLabels[static_cast<int>(action)]);
+    const float room = columns(w).labelW - 30;
+    const t::TypeStyle style = fit_words(label, t::kBody, room);
+    return {break_lines(label, style, room), style};
+}
+std::vector<std::wstring> hotkey_label_lines(HotkeyAction action, float w) { return hotkey_label(action, w).lines; }
+
+float hotkey_row_height(HotkeyAction action, float w) {
+    return std::max(kHotkeyRowH, t::kBody.lineHeight * hotkey_label_lines(action, w).size() + 8);
 }
 
 // What clashes for an action (its key or its wheel button is also another action's), for its tip; empty for none.
@@ -164,38 +209,31 @@ void hotkey_row(const Rect& r, HotkeyAction action) {
     const Columns c = columns(r.w);
     Canvas& cv = app.canvas;
     const std::wstring label = tr(kHotkeyLabels[a]);
-    const float lw = std::ceil(cv.measure(label, t::kBody));
-    cv.text(label, t::kBody, {r.x, r.y, c.labelW, r.h}, col(app.c->label));
+    const HotkeyLabel block = hotkey_label(action, r.w);
+    const std::vector<std::wstring>& lines = block.lines;
+    const float lh = t::kBody.lineHeight, ly = r.y + (r.h - lh * lines.size()) / 2;
+    for (size_t i = 0; i < lines.size(); ++i)
+        cv.text(lines[i], block.style, {r.x, ly + lh * i, c.labelW, lh}, col(app.c->label));
+    const float lw = std::ceil(cv.measure(lines.back(), block.style)), lastY = ly + lh * (lines.size() - 1);
     const std::wstring clash = clash_text(action);
     if (!clash.empty()) {  // a warning triangle with a word for it in the tip
-        const Rect m{r.x + lw + 6, r.y + (r.h - 14) / 2, 14, 14};
+        const Rect m{r.x + lw + 6, lastY + (lh - 14) / 2, 14, 14};
         cv.path("M7 1.5l6 11H1zM7 5.5v3.2", m, 14, col(app.c->warning), 1.4f);
         cv.circle(m.x + 7, m.y + 10.6f, 0.7f, col(app.c->warning), true);
         app.hits.push_back({kNone, {r.x, r.y, c.labelW, r.h}, -1, trf(L"Clash: {clash}", {{L"clash", clash}})});
     } else {
-        help_icon(label, r.x + lw + 6, r.y + (r.h - t::kBody.lineHeight) / 2);
+        help_icon(label, r.x + lw + 6, lastY);
     }
     const bool keyCapture = app.captureAction == a && !app.capturePad, padCapture = app.captureAction == a && app.capturePad;
-    // Open or close without a key of its own: any of the menu's arrow keys opens it.
-    const std::wstring keyLabel = keyCapture   ? std::wstring(tr(L"Press keys…"))
-                                  : k.key.set() ? key_text(k.key)
-                                  : a == static_cast<int>(HotkeyAction::MenuToggle) ? std::wstring(tr(L"Any arrow key"))
-                                                                                     : std::wstring(tr(L"No key"));
-    const std::wstring padLabel = padCapture    ? std::wstring(tr(L"Press a button…"))
-                                  : k.pad.set() ? control_text(k.pad.control)
-                                                : std::wstring(tr(L"No button"));
+    const std::wstring keyLabel = key_label(a), padLabel = pad_label(a);
     const float x = r.x + c.labelW;
-    // Waiting for a press: the primary's fill; else edged as popup_button's (the fill alone is too close to the card).
-    const auto edge = [&cv](const Rect& b, bool capturing) {
-        if (!capturing)
-            cv.stroke(b.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
-    };
-    const Rect keyR{x, r.y, c.buttonW, r.h}, padR{x + c.buttonW + kHotkeyGap, r.y, c.buttonW, r.h};
+    // Waiting for a press: the primary's fill; else a secondary button (edged, controls.cpp). Each the control's
+    // height, centred on a row that grows for a wrapped label.
+    const float by = r.y + (r.h - kHotkeyRowH) / 2;
+    const Rect keyR{x, by, c.buttonW, kHotkeyRowH}, padR{x + c.buttonW + kHotkeyGap, by, c.buttonW, kHotkeyRowH};
     button(kHotkeyKey, keyR, keyLabel, keyCapture ? Btn::Primary : Btn::Secondary, nullptr, a);
-    edge(keyR, keyCapture);
     app.hits.back().tip = tr(L"Click, then press the keys: Esc cancels, Delete clears it.");
     button(kHotkeyPad, padR, padLabel, padCapture ? Btn::Primary : Btn::Secondary, nullptr, a);
-    edge(padR, padCapture);
     app.hits.back().tip = k.pad.set() ? trf(L"On {device}. Click, then press another.",
                                             {{L"device", k.pad.name.empty() ? k.pad.device : k.pad.name}})
                                       : std::wstring(tr(L"Click, then press a wheel or controller button."));
@@ -204,27 +242,37 @@ void hotkey_row(const Rect& r, HotkeyAction action) {
 
 // The actions' rows as one block, closer together than a card's rows (a table).
 void hotkey_rows(Body& b, const std::vector<HotkeyAction>& actions) {
-    const float h = actions.size() * kHotkeyRowH + (actions.size() - 1) * kHotkeyRowGap;
+    const float w = b.width();
+    float h = (actions.size() - 1) * kHotkeyRowGap;
+    for (const HotkeyAction a : actions)
+        h += hotkey_row_height(a, w);
     b.custom(h, [actions](const Rect& r) {
-        for (size_t i = 0; i < actions.size(); ++i)
-            hotkey_row({r.x, r.y + i * (kHotkeyRowH + kHotkeyRowGap), r.w, kHotkeyRowH}, actions[i]);
+        float y = r.y;
+        for (const HotkeyAction a : actions) {
+            const float rh = hotkey_row_height(a, r.w);
+            hotkey_row({r.x, y, r.w, rh}, a);
+            y += rh + kHotkeyRowGap;
+        }
     });
 }
 
 Card hotkeys_card() {
     Card c{Tab::Headset, tr(L"Hotkeys"), Applies::Live};
     c.body = [](Body& b) {
-        // The columns' names over the buttons.
-        b.custom(t::kFootnote.lineHeight, [](const Rect& r) {
-            const Columns c = columns(r.w);
-            app.canvas.text(tr(L"Keyboard"), t::kFootnote, {r.x + c.labelW, r.y, c.buttonW, r.h},
-                            col(app.c->label_muted));
-            app.canvas.text(tr(L"Wheel"), t::kFootnote, {r.x + c.labelW + c.buttonW + kHotkeyGap, r.y, c.buttonW, r.h},
-                            col(app.c->label_muted));
-        });
         b.note(tr(L"To open the headset menu from your wheel, click No button beside Open or close, then press the "
                   L"button on your wheel."));
-        b.group(tr(L"Headset menu"));
+        // The first group's name in the actions' column, and on its line the columns' names, right over the buttons.
+        b.custom(t::kFootnote.lineHeight, [](const Rect& r) {
+            const Columns c = columns(r.w);
+            const std::wstring group = tr(L"Headset menu");
+            reader_text({r.x, r.y, c.labelW, r.h}, group, 3);
+            app.canvas.text(fit(group, t::kFootnote, c.labelW - 8), t::kFootnote, {r.x, r.y, c.labelW - 8, r.h},
+                            col(app.c->label_muted));
+            app.canvas.text(tr(L"Keyboard"), t::kFootnote, {r.x + c.labelW, r.y, c.buttonW, r.h},
+                            col(app.c->label_muted), Align::Center);  // centred over its buttons, as their labels are
+            app.canvas.text(tr(L"Wheel"), t::kFootnote, {r.x + c.labelW + c.buttonW + kHotkeyGap, r.y, c.buttonW, r.h},
+                            col(app.c->label_muted), Align::Center);
+        });
         hotkey_rows(b, {HotkeyAction::MenuToggle, HotkeyAction::MenuUp, HotkeyAction::MenuDown, HotkeyAction::MenuLeft,
                         HotkeyAction::MenuRight});
         b.group(tr(L"In the game"));

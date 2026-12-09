@@ -30,7 +30,7 @@ constexpr t::TypeStyle kSegment = {12.0f, 16.0f, 600, false, t::Family::Inter, f
 // The segments' names a size down, for a language whose names don't fit at kSegment (before any is cut).
 constexpr t::TypeStyle kSegmentSmall = {10.5f, 14.0f, 600, false, t::Family::Inter, false, 0.0f};
 
-constexpr float kPanelW = 320, kPad = 20, kGap = 16, kTileMinW = 200, kTilePad = 16, kChartH = 96;
+constexpr float kPanelW = 340, kPad = 20, kGap = 16, kTileMinW = 200, kTilePad = 16, kChartH = 96;
 constexpr int kChartBars = 5;
 
 // Chevrons (10 x 12): right on what opens a card, down on what opens a menu.
@@ -40,24 +40,16 @@ constexpr float kChevronW = 14;  // a chevron and its gap
 
 std::wstring percent_of(int v) { return std::to_wstring(v) + L"%"; }
 
+// A summary line drawn so it breaks between its parts, never inside one that fits a line, and with no "·" left at the
+// start of a line (part_lines, shell.cpp). Drawn only: what is read keeps the line as it is.
+std::wstring whole_parts(const std::wstring& line, const t::TypeStyle& style, float width) {
+    return part_lines(line, style, width);
+}
+
 std::wstring fixed(const wchar_t* format, double v) {
     wchar_t buf[48];
     std::swprintf(buf, std::size(buf), format, v);
     return buf;
-}
-
-// "2026-11-12 14:35" as "12 Nov, 14:35" (anything else as it is).
-std::wstring short_time(const std::wstring& time) {
-    static const wchar_t* const kMonths[] = {I18N(L"Jan"), I18N(L"Feb"), I18N(L"Mar"), I18N(L"Apr"),
-                                             I18N(L"May"), I18N(L"Jun"), I18N(L"Jul"), I18N(L"Aug"),
-                                             I18N(L"Sep"), I18N(L"Oct"), I18N(L"Nov"), I18N(L"Dec")};
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0;
-    if (swscanf_s(time.c_str(), L"%d-%d-%d %d:%d", &y, &mo, &d, &h, &mi) != 5 || mo < 1 || mo > 12)
-        return time;
-    wchar_t clock[16];
-    std::swprintf(clock, std::size(clock), L"%02d:%02d", h, mi);
-    return trf(L"{day} {month}, {time}",
-               {{L"day", std::to_wstring(d)}, {L"month", tr(kMonths[mo - 1])}, {L"time", clock}});
 }
 
 // "22° left" (positive: `plus`; both English with {degrees}, marked I18N where they are written).
@@ -82,23 +74,56 @@ double target_hz() { return app.runtime.session.refreshHz > 0 ? app.runtime.sess
 
 // ---- The game's panel ----------------------------------------------------------------------------
 
-// The profile as four segments: the three presets of this foveated mode, then Custom (the profile menu). Too narrow
-// for the names (a longer language), each segment gets its share by its name's width and the name is cut ("…").
+// The profile: the three presets of this foveated mode as segments across the whole row, and Custom as a button of its
+// own that opens the profile menu (saved profiles and more), at the right end of the "Profile" label's row above them, so
+// the three that apply at once read apart from the one that opens a list, and the presets keep one row in every language
+// (Custom beside them left too little room for their names in English, German and Russian, and fell onto a row of its
+// own). Custom in use: its button in the chosen segment's ink. Too narrow for the names (a longer language), the presets
+// are a size down, then each gets its share by its name's width and the name is cut ("…"). Still one control for the
+// keyboard and a screen reader (kOverviewProfile, Custom its option 3).
+constexpr float kProfileLabelH = 28;  // the label's row: Custom's button (28 high) at its right end
+struct ProfileLayout {
+    Rect label, track, custom;
+    float h = 0;
+};
+ProfileLayout profile_layout(float x, float y, float w, const std::vector<std::wstring>& items) {
+    // Custom's button: its name and chevron, as wide as they need (and no more than half the row, the label's room).
+    const float customW = std::min(std::floor(w / 2), std::ceil(app.canvas.measure(items.back(), kSegment)) + 24 + kChevronW);
+    const float trackY = y + kProfileLabelH + 6;
+    return {{x, y, w - customW - 8, kProfileLabelH}, {x, trackY, w, 34}, {x + w - customW, y, customW, kProfileLabelH},
+            kProfileLabelH + 6 + 34};
+}
+
+// The label's row and the presets' under it.
+float profile_height(float w) {
+    std::vector<std::wstring> items;
+    choice_items(kOverviewProfile, items);
+    return items.empty() ? 14 + 8 + 34 : profile_layout(0, 0, w, items).h;
+}
+
+// The "Profile" label, Custom at the end of its row, the presets under them, in r (profile_height high).
 void profile_segments(const Rect& r) {
     Canvas& cv = app.canvas;
     std::vector<std::wstring> items;
     const int selected = choice_items(kOverviewProfile, items);
-    cv.fill(r, col(app.c->segment_track), t::kRadiusControl);
-    const float room = r.w - 4 - 2 * (items.size() - 1);
+    if (items.empty()) {
+        cv.text(tr(L"Profile"), t::kFootnote, {r.x, r.y, r.w, 14}, col(app.c->label_muted));
+        return;
+    }
+    const size_t presets = items.size() - 1;
+    const std::wstring& customName = items.back();
+    const ProfileLayout layout = profile_layout(r.x, r.y, r.w, items);
+    const Rect track = layout.track, custom = layout.custom;
+    cv.text(fit(tr(L"Profile"), t::kFootnote, layout.label.w), t::kFootnote, layout.label, col(app.c->label_muted));
+    cv.fill(track, col(app.c->segment_track), t::kRadiusControl);
+    const float room = track.w - 4 - 2 * (presets - 1);
     const auto measure_all = [&](const t::TypeStyle& style, std::vector<float>& widths) {
         float total = 0;
         widths.clear();
-        for (const std::wstring& item : items) {
-            widths.push_back(std::ceil(cv.measure(item, style)) + 12);  // 6 each side
+        for (size_t i = 0; i < presets; ++i) {
+            widths.push_back(std::ceil(cv.measure(items[i], style)) + 12);  // 6 each side
             total += widths.back();
         }
-        widths.back() += kChevronW;  // Custom opens the profile menu: its chevron says so
-        total += kChevronW;
         return total;
     };
     std::vector<float> widths;
@@ -108,36 +133,46 @@ void profile_segments(const Rect& r) {
         style = kSegmentSmall;
         natural = measure_all(style, widths);
     }
-    const float extra = std::max(0.0f, (room - natural) / items.size());
-    float x = r.x + 2;
-    for (size_t i = 0; i < items.size(); ++i) {
-        const float iw = natural > room ? room * widths[i] / natural : widths[i] + extra;
-        const Rect item{x, r.y + 2, iw, r.h - 4};
-        const bool on = static_cast<int>(i) == selected;
-        const bool menu = i + 1 == items.size();
-        // Custom with the profile menu open under it: drawn as hovered while the menu shows.
-        const bool open = menu && app.popup.open && app.popup.owner == kProfileMenu && app.popup.opener == kOverviewProfile;
-        if (on)
-            cv.fill(item, col(app.c->segment_selected), t::kRadiusControl - 2);
-        else if (open || pointer_in(item))
-            cv.fill(item, col(app.c->control_hover), t::kRadiusControl - 2);
-        const std::wstring shown = fit(items[i], style, item.w - 8 - (menu ? kChevronW : 0));
-        const Color fg = col(on ? app.c->on_segment : app.c->label);
-        if (menu) {  // the name and its chevron centred together
-            const float tw = std::ceil(cv.measure(shown, style)), tx = item.x + (item.w - tw - kChevronW) / 2;
-            cv.text(shown, style, {tx, item.y, tw + 2, item.h}, fg);
-            cv.path(kChevronDown, {tx + tw + 4, item.y + (item.h - 12) / 2, 10, 12}, 10, fg, 1.5f);
-        } else {
-            cv.text(shown, style, item, fg, Align::Center);
-        }
-        if (on && focused(kOverviewProfile))
-            focus_ring(item, t::kRadiusControl - 2);
-        app.hits.push_back({kOverviewProfile, item, static_cast<int>(i),
-                            i + 1 == items.size() ? std::wstring(tr(L"Saved profiles and more: the profile menu"))
+    const auto hit = [&](const Rect& rect, size_t i, const std::wstring& shown) {
+        app.hits.push_back({kOverviewProfile, rect, static_cast<int>(i),
+                            i == presets          ? std::wstring(tr(L"Saved profiles and more: the profile menu"))
                             : shown != items[i]   ? items[i]
                                                   : std::wstring(),
-                            trf(L"Profile: {name}", {{L"name", items[i]}}), on ? 1 : 0});
+                            trf(L"Profile: {name}", {{L"name", items[i]}}), static_cast<int>(i) == selected ? 1 : 0});
+    };
+    const float extra = std::max(0.0f, (room - natural) / presets);
+    float x = track.x + 2;
+    for (size_t i = 0; i < presets; ++i) {
+        const float iw = natural > room ? room * widths[i] / natural : widths[i] + extra;
+        const Rect item{x, track.y + 2, iw, track.h - 4};
+        const bool on = static_cast<int>(i) == selected;
+        if (on)
+            cv.fill(item, col(app.c->segment_selected), t::kRadiusControl - 2);
+        else if (pointer_in(item))
+            cv.fill(item, col(app.c->control_hover), t::kRadiusControl - 2);
+        const std::wstring shown = fit(items[i], style, item.w - 8);
+        cv.text(shown, style, item, col(on ? app.c->on_segment : app.c->label), Align::Center);
+        if (on && focused(kOverviewProfile))
+            focus_ring(item, t::kRadiusControl - 2);
+        hit(item, i, shown);
         x = item.right() + 2;
+    }
+    {  // Custom: a button with the menu's chevron; hovered while the profile menu shows under it
+        const bool on = static_cast<int>(presets) == selected;
+        const bool open = app.popup.open && app.popup.owner == kProfileMenu && app.popup.opener == kOverviewProfile;
+        cv.fill(custom, col(on ? app.c->segment_selected : open || pointer_in(custom) ? app.c->control_hover : app.c->control_bg),
+                t::kRadiusControl);
+        if (!on)
+            cv.stroke(custom, col(app.c->control_border), 1, t::kRadiusControl);
+        const t::TypeStyle cs = cv.measure(customName, kSegment) <= custom.w - 20 - kChevronW ? kSegment : kSegmentSmall;
+        const std::wstring shown = fit(customName, cs, custom.w - 20 - kChevronW);
+        const Color fg = col(on ? app.c->on_segment : app.c->label);
+        const float tw = std::ceil(cv.measure(shown, cs)), tx = custom.x + (custom.w - tw - kChevronW) / 2;
+        cv.text(shown, cs, {tx, custom.y, tw + 2, custom.h}, fg);
+        cv.path(kChevronDown, {tx + tw + 4, custom.y + (custom.h - 12) / 2, 10, 12}, 10, fg, 1.5f);
+        if (on && focused(kOverviewProfile))
+            focus_ring(custom, t::kRadiusControl);
+        hit(custom, presets, shown);
     }
 }
 
@@ -197,6 +232,8 @@ float game_panel(float x, float y, float w, bool draw) {
     if (draw) {  // its card first, as high as its content
         const float h = game_panel(x, y, w, false);
         cv.fill({x, y, w, h}, col(app.c->surface), t::kRadiusGroup);
+        if (app.dark)
+            cv.stroke({x, y, w, h}, col(app.c->line), 1, t::kRadiusGroup);
     }
     const games::GameInfo& game = games::launcher_game();
     const float inner = w - 2 * kPad;
@@ -204,7 +241,7 @@ float game_panel(float x, float y, float w, bool draw) {
         const std::wstring title = tr(L"No game yet");
         const std::wstring text = tr(L"Sim-QVFR adds each game as a mod of its own. Choose the games you play: they come "
                                      L"into the rail, ready to launch.");
-        const std::wstring choose = tr(L"Choose Games");
+        const std::wstring choose = tr(L"Choose games");
         const float titleH = cv.measure_height(title, kGameTitle, inner);
         const float textH = cv.measure_height(text, t::kCallout, inner);
         const float h = kPad + titleH + 10 + textH + 16 + t::kControlHeight + kPad;
@@ -236,24 +273,25 @@ float game_panel(float x, float y, float w, bool draw) {
         reader_text(head, trf(L"Selected game: {game}", {{L"game", name}}), 1);
     }
     float by = y + headH + kPad;
-    // The profile and what the picture is.
+    // The profile (its label and Custom on a row, the presets under them) and what the picture is.
+    const float profileH = profile_height(inner);
     if (draw)
-        cv.text(tr(L"Profile"), t::kFootnote, {x + kPad, by, inner, 14}, col(app.c->label_muted));
-    by += 14 + 8;
-    if (draw)
-        profile_segments({x + kPad, by, inner, 34});
-    by += 34 + 4;
+        profile_segments({x + kPad, by, inner, profileH});
+    by += profileH + 4;
     // The presets' trade-off, in words (on two lines where a language needs them).
-    const std::wstring tradeOff = tr(L"Performance: more frames  ·  Quality: sharper");
+    // (Its parts whole and one separator spacing, " · ", as every summary line’s.)
+    const std::wstring tradeOff = part_lines(tr(L"Performance: more frames  ·  Quality: sharper"), t::kSubheadline, inner);
     const float th = std::max(16.0f, cv.measure_height(tradeOff, t::kSubheadline, inner));
     if (draw)
         cv.text(tradeOff, t::kSubheadline, {x + kPad, by, inner, th + 2}, col(app.c->label_muted), Align::Leading, false, true);
     by += th + 10;
     const std::wstring summary = picture_summary(), saved = saved_profile_line();
-    const float sh = cv.measure_height(summary, t::kCallout, inner);
+    const std::wstring summaryShown = whole_parts(summary, t::kCallout, inner);
+    const float sh = cv.measure_height(summaryShown, t::kCallout, inner);
     if (draw) {
         reader_text({x + kPad, by, inner, sh}, summary);
-        cv.text(summary, t::kCallout, {x + kPad, by, inner, sh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
+        cv.text(summaryShown, t::kCallout, {x + kPad, by, inner, sh + 2}, col(app.c->label_secondary), Align::Leading,
+                false, true);
     }
     by += sh;
     if (!saved.empty()) {
@@ -296,12 +334,12 @@ float game_panel(float x, float y, float w, bool draw) {
     // The last session.
     const std::vector<const SessionRecord*> sessions = game_sessions();
     if (draw) {
-        cv.text(tr(L"Last session"), t::kFootnote, {x + kPad, by + 2, inner, 14}, col(app.c->label));
+        cv.text(tr(L"Last session"), t::kFootnote, {x + kPad, by + 2, inner, 14}, col(app.c->label_muted));  // as Profile
         // When, and how long it covers: the stint since the last settings change, the headset menu's moments left out.
         const std::wstring when = sessions.empty() ? L""
-                                  : stint_text(*sessions.front()).empty()
+                                  : stint_text(*sessions.front(), true).empty()
                                       ? short_time(sessions.front()->time)
-                                      : stint_text(*sessions.front()) + L" · " + short_time(sessions.front()->time);
+                                      : stint_text(*sessions.front(), true) + L" · " + short_time(sessions.front()->time);
         reader_text({x + kPad, by, inner, 18},
                     sessions.empty() ? std::wstring(tr(L"Last session"))
                                      : trf(L"Last session, {when}", {{L"when", when}}),
@@ -335,10 +373,53 @@ float game_panel(float x, float y, float w, bool draw) {
             {saving ? percent_of(static_cast<int>(std::lround(ro.saved * 100))) : L"—",
              last.baseline ? tr(L"pixels saved (QVFR was off)") : tr(L"pixels saved"), app.c->blue_text},
         };
-        const float colW = inner / 3;
+        // Each column as wide as its number or its words on one line, the room left shared out as equal gaps; where
+        // that leaves less than kStatGap between them (a longer language: captions running into each other), kStatGap
+        // apart, each column sized to its caption: the fewest lines for the longest caption (then for the others), the
+        // room left shared out, so a short caption doesn't keep a third that a long one needs.
+        float colX[3], colW[3], natural = 0;
+        for (int i = 0; i < 3; ++i) {
+            colW[i] = std::ceil(std::max(cv.measure(figures[i].value, t::kBigNumber), cv.measure(figures[i].label, t::kCallout))) + 2;
+            natural += colW[i];
+        }
+        constexpr float kStatGap = 20;
+        const float gap = (inner - natural) / 2;
+        if (gap < kStatGap) {
+            const float room = inner - 2 * kStatGap;
+            // The narrowest width that shows column i's caption on `lines` lines (at least its number's width).
+            const auto width_for = [&](int i, int lines) {
+                const float least = std::ceil(cv.measure(figures[i].value, t::kBigNumber)) + 2;
+                float lo = least, hi = std::max(least, colW[i]);
+                if (cv.measure_height(figures[i].label, t::kCallout, lo) <= lines * t::kCallout.lineHeight + 0.5f)
+                    return lo;
+                for (int k = 0; k < 12; ++k) {
+                    const float mid = (lo + hi) / 2;
+                    (cv.measure_height(figures[i].label, t::kCallout, mid) <= lines * t::kCallout.lineHeight + 0.5f ? hi : lo) = mid;
+                }
+                return std::ceil(hi);
+            };
+            bool placed = false;
+            for (int most = 1; most <= 4 && !placed; ++most) {  // the fewest lines the tallest caption can take
+                float need[3], used = 0;
+                for (int i = 0; i < 3; ++i) {  // each caption at most `most` lines; the room left then shared out
+                    need[i] = width_for(i, most);
+                    used += need[i];
+                }
+                if (used <= room) {
+                    for (int i = 0; i < 3; ++i)
+                        colW[i] = need[i] + (room - used) / 3;
+                    placed = true;
+                }
+            }
+            if (!placed)
+                for (float& c : colW)
+                    c = room / 3;
+        }
+        for (int i = 0; i < 3; ++i)
+            colX[i] = i == 0 ? 0 : colX[i - 1] + colW[i - 1] + (gap < kStatGap ? kStatGap : gap);
         float labelH = 0;
-        for (const Figure& f : figures)
-            labelH = std::max(labelH, cv.measure_height(f.label, t::kCallout, colW - 6));
+        for (int i = 0; i < 3; ++i)
+            labelH = std::max(labelH, cv.measure_height(figures[i].label, t::kCallout, colW[i]));
         if (draw) {
             reader_text({x + kPad, by, inner, t::kBigNumber.lineHeight + 2 + labelH},
                         figures[0].value + L" " + figures[0].label + L"; " + figures[1].value + L" " + figures[1].label + L"; " +
@@ -346,9 +427,9 @@ float game_panel(float x, float y, float w, bool draw) {
         }
         if (draw)
             for (int i = 0; i < 3; ++i) {
-                const float fx = x + kPad + i * colW;
-                cv.text(figures[i].value, t::kBigNumber, {fx, by, colW - 4, t::kBigNumber.lineHeight}, col(figures[i].color));
-                cv.text(figures[i].label, t::kCallout, {fx, by + t::kBigNumber.lineHeight + 2, colW - 6, labelH + 2},
+                const float fx = x + kPad + colX[i];
+                cv.text(figures[i].value, t::kBigNumber, {fx, by, colW[i] + 2, t::kBigNumber.lineHeight}, col(figures[i].color));
+                cv.text(figures[i].label, t::kCallout, {fx, by + t::kBigNumber.lineHeight + 2, colW[i] + 2, labelH + 2},
                         col(app.c->label_secondary), Align::Leading, false, true);
             }
         by += t::kBigNumber.lineHeight + 2 + labelH + 16;
@@ -528,7 +609,7 @@ std::vector<Tile> game_tiles() {
                                             L"{count} sessions recorded",
                                             {{L"count", std::to_wstring(sessions.size())}}),
               !sessions.empty() && !sessions.front()->limited.empty()
-                  ? trf(L"Limited by {what}", {{L"what", sessions.front()->limited}})
+                  ? trf(L"Limited by: {what}", {{L"what", limited_text(sessions.front()->limited)}})
                   : L"",
               L"", 1, I18N(L"Diagnostics"), Pane::Game};
     if (const double target = target_hz(); !sessions.empty() && target > 0 && sessions.front()->fps < target * 0.97)
@@ -560,14 +641,29 @@ std::vector<Tile> game_tiles() {
     return out;
 }
 
+// A tile's title in its room before the chevron: on two lines where a longer language needs them (as a card's title
+// wraps), cut ("…") only after the second; its hit reads it whole.
+std::vector<std::wstring> tile_title_lines(const std::wstring& title, float w) {
+    const float room = std::max(0.0f, w - 2 * kTilePad - kChevronW);
+    std::vector<std::wstring> lines = break_lines(title, t::kTitle2, room);
+    if (lines.size() > 2) {
+        std::wstring rest = lines[1];
+        for (size_t i = 2; i < lines.size(); ++i)
+            rest += L" " + lines[i];
+        lines.resize(2);
+        lines[1] = fit(rest, t::kTitle2, room);
+    }
+    return lines;
+}
+
 float tile_height(const Tile& tile, float w) {
     Canvas& cv = app.canvas;
     const float inner = w - 2 * kTilePad;
-    float h = kTilePad + t::kTitle2.lineHeight + 4;
+    float h = kTilePad + t::kTitle2.lineHeight * tile_title_lines(tile.title, w).size() + 4;
     if (!tile.line1.empty())
-        h += cv.measure_height(tile.line1, t::kCallout, inner);
+        h += cv.measure_height(whole_parts(tile.line1, t::kCallout, inner), t::kCallout, inner);
     if (!tile.line2.empty())
-        h += 2 + cv.measure_height(tile.line2, t::kSubheadline, inner);
+        h += 2 + cv.measure_height(whole_parts(tile.line2, t::kSubheadline, inner), t::kSubheadline, inner);
     if (!tile.chip.empty())
         h += 8 + 22;
     return std::max(96.0f, h + kTilePad);
@@ -580,25 +676,30 @@ void draw_tile(const Tile& tile, const Rect& r) {
     app.overviewTargets.push_back({opens, opens, tile.pane});
     cv.fill(r, col(app.c->surface), t::kRadiusGroup);
     const bool over = pointer_in(r);
-    if (over)
-        cv.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusGroup);
+    if (over || app.dark)  // under the pointer its edge; in dark, a quiet one at rest (the card and the page are close)
+        cv.stroke(r, col(over ? app.c->control_border : app.c->line), 1, t::kRadiusGroup);
     const float inner = r.w - 2 * kTilePad;
     float y = r.y + kTilePad;
-    // The title, then a chevron at the end of its line: the tile opens its card.
+    // The title (two lines where it needs them), then a chevron at the end of its first line: the tile opens its card.
     const float titleW = std::max(0.0f, inner - kChevronW);
-    cv.text(fit(tile.title, t::kTitle2, titleW), t::kTitle2, {r.x + kTilePad, y, titleW, t::kTitle2.lineHeight},
-            col(app.c->label));  // a longer language's title cut ("…"); its hit reads it whole
-    cv.path(kChevronRight, {r.right() - kTilePad - 10, y + (t::kTitle2.lineHeight - 12) / 2, 10, 12}, 10,
+    const std::vector<std::wstring> titleLines = tile_title_lines(tile.title, r.w);
+    for (const std::wstring& line : titleLines) {
+        cv.text(line, t::kTitle2, {r.x + kTilePad, y, titleW, t::kTitle2.lineHeight}, col(app.c->label));
+        y += t::kTitle2.lineHeight;
+    }
+    cv.path(kChevronRight, {r.right() - kTilePad - 10, r.y + kTilePad + (t::kTitle2.lineHeight - 12) / 2, 10, 12}, 10,
             col(over ? app.c->label : app.c->label_secondary), 1.5f);
-    y += t::kTitle2.lineHeight + 4;
+    y += 4;
     if (!tile.line1.empty()) {
-        const float lh = cv.measure_height(tile.line1, t::kCallout, inner);
-        cv.text(tile.line1, t::kCallout, {r.x + kTilePad, y, inner, lh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
+        const std::wstring line = whole_parts(tile.line1, t::kCallout, inner);
+        const float lh = cv.measure_height(line, t::kCallout, inner);
+        cv.text(line, t::kCallout, {r.x + kTilePad, y, inner, lh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
         y += lh;
     }
     if (!tile.line2.empty()) {
-        const float lh = cv.measure_height(tile.line2, t::kSubheadline, inner);
-        cv.text(tile.line2, t::kSubheadline, {r.x + kTilePad, y + 2, inner, lh + 2}, col(app.c->label_secondary), Align::Leading,
+        const std::wstring line = whole_parts(tile.line2, t::kSubheadline, inner);
+        const float lh = cv.measure_height(line, t::kSubheadline, inner);
+        cv.text(line, t::kSubheadline, {r.x + kTilePad, y + 2, inner, lh + 2}, col(app.c->label_secondary), Align::Leading,
                 false, true);
         y += 2 + lh;
     }
@@ -614,25 +715,38 @@ void draw_tile(const Tile& tile, const Rect& r) {
     app.hits.push_back({kOverviewCard, r, index, L"", spoken});
 }
 
+// The Ko-fi tile's call to action: across the tile's width after the heart, on two lines where a language needs them.
+std::vector<std::wstring> kofi_label_lines(float w) {
+    return break_lines(tr(L"Support on Ko-fi"), t::kTabLabel, std::max(40.0f, w - 2 * kTilePad - 22));
+}
+
+float kofi_height(float w) {
+    const float inner = w - 2 * kTilePad;
+    const float lh = app.canvas.measure_height(tr(L"Made by one sim racer, in spare time."), t::kCallout, inner - 20);
+    return std::max(96.0f, kTilePad + lh + 14 + 18 * kofi_label_lines(w).size() + kTilePad);
+}
+
 // The Ko-fi tile: dark and quiet, among the Game cards.
 void kofi_tile(const Rect& r) {
     Canvas& cv = app.canvas;
     cv.fill(r, col(app.dark ? app.c->surface : app.c->ink), t::kRadiusGroup);
-    cv.push_clip(r);
-    cv.circle(r.right() - 22, r.bottom() - 6, 46, col(app.c->red), true);
-    cv.pop_clip();
-    if (pointer_in(r))
-        cv.stroke(r.inset(0.5f, 0.5f), col(app.c->rail_text_muted), 1, t::kRadiusGroup);
+    // The red circle low in the corner, under the call to action's line (never behind it), clipped to the tile's corners.
+    cv.push_rounded_clip(r, t::kRadiusGroup);
+    cv.circle(r.right() - 14, r.bottom() + 22, 38, col(app.c->red), true);
+    cv.pop_layer();
+    if (pointer_in(r) || app.dark)
+        cv.stroke(r, col(pointer_in(r) ? app.c->rail_text_muted : app.c->line), 1, t::kRadiusGroup);
     const float inner = r.w - 2 * kTilePad;
     const std::wstring line = tr(L"Made by one sim racer, in spare time.");  // its hit's name says what it does
     const float lh = cv.measure_height(line, t::kCallout, inner - 20);
     cv.text(line, t::kCallout, {r.x + kTilePad, r.y + kTilePad, inner - 20, lh + 2}, col(app.c->rail_text), Align::Leading, false,
             true);
-    const float by = r.bottom() - kTilePad - 18;
+    const std::vector<std::wstring> lines = kofi_label_lines(r.w);
+    const float by = r.bottom() - kTilePad - 18 * lines.size();
     cv.path(kIconHeart, {r.x + kTilePad, by + 2, 14, 14}, 16, col(app.c->yellow), 0, true);
-    // Clear of the red circle in the corner (46 round, its centre 22 in from the right): a longer language is cut.
-    const float labelX = r.x + kTilePad + 22, labelW = std::max(0.0f, r.right() - 22 - 46 - 8 - labelX);
-    cv.text(fit(tr(L"Support on Ko-fi"), t::kTabLabel, labelW), t::kTabLabel, {labelX, by, labelW, 18}, col(app.c->rail_text));
+    const float labelX = r.x + kTilePad + 22, labelW = std::max(0.0f, r.right() - kTilePad - labelX);
+    for (size_t i = 0; i < lines.size(); ++i)
+        cv.text(lines[i], t::kTabLabel, {labelX, by + 18 * i, labelW + 4, 18}, col(app.c->rail_text));
     if (focused(kKofiTile))
         focus_ring(r, t::kRadiusGroup);
     app.hits.push_back(
@@ -663,7 +777,7 @@ float tile_grid(const std::vector<Tile>& tiles, bool kofi, float x, float y, flo
         float rh = 0;
         for (size_t c = 0; c < static_cast<size_t>(cols) && row * cols + c < n; ++c) {
             const size_t i = row * cols + c;
-            rh = std::max(rh, i < tiles.size() ? tile_height(tiles[i], tw) : 96.0f);
+            rh = std::max(rh, i < tiles.size() ? tile_height(tiles[i], tw) : kofi_height(tw));
         }
         if (draw)
             for (size_t c = 0; c < static_cast<size_t>(cols) && row * cols + c < n; ++c) {
@@ -680,6 +794,22 @@ float tile_grid(const std::vector<Tile>& tiles, bool kofi, float x, float y, flo
 }
 
 }  // namespace
+
+// "2026-11-12 14:35" as "12 Nov, 14:35" (anything else as it is): the one way a session's time shows.
+std::wstring short_time(const std::wstring& time) {
+    static const wchar_t* const kMonths[] = {I18N(L"Jan"), I18N(L"Feb"), I18N(L"Mar"), I18N(L"Apr"),
+                                             I18N(L"May"), I18N(L"Jun"), I18N(L"Jul"), I18N(L"Aug"),
+                                             I18N(L"Sep"), I18N(L"Oct"), I18N(L"Nov"), I18N(L"Dec")};
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0;
+    if (swscanf_s(time.c_str(), L"%d-%d-%d %d:%d", &y, &mo, &d, &h, &mi) != 5 || mo < 1 || mo > 12)
+        return time;
+    wchar_t clock[16];
+    std::swprintf(clock, std::size(clock), L"%02d:%02d", h, mi);
+    return trf(L"{day} {month}, {time}",
+               {{L"day", std::to_wstring(d)}, {L"month", tr(kMonths[mo - 1])}, {L"time", clock}});
+}
+
+
 
 // The profile segments' items (the presets of this foveated mode, then Custom) and the one chosen: a preset in use and
 // still matching, else Custom.
@@ -719,7 +849,7 @@ float overview_page(float x, float y, float w, bool draw) {
         const std::wstring hello =
             game_available(games::launcher_game())
                 ? tr(L"You’re set. Pick your game on the left, then press Launch. Changes here save as you make them.")
-                : tr(L"No games yet: press Choose Games to pick the games you play, or add them in Settings > Mods.");
+                : tr(L"No games yet: press Choose games to pick the games you play, or add them in Settings > Mods.");
         const float th = app.canvas.measure_height(hello, t::kBody, rw - 2 * kTilePad - 8);
         const Rect r{rx, ry, rw, th + 2 * 12};
         if (draw) {

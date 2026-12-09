@@ -51,6 +51,12 @@ public:
 
     void fill(const Rect& r, Color c, float radius = 0);
     void stroke(const Rect& r, Color c, float width, float radius = 0);
+    // As stroke, dashed: `dash` on, `gap` off (in DIPs), round the whole outline.
+    void stroke_dashed(const Rect& r, Color c, float width, float radius, float dash, float gap);
+    // `r` with its edges on whole device pixels.
+    Rect snap(const Rect& r) const;
+    // `r` filled with `top` fading to `bottom` downwards (a scrolled edge's fade).
+    void gradient(const Rect& r, Color top, Color bottom);
     void line(float x0, float y0, float x1, float y1, Color c, float width);
     void circle(float cx, float cy, float radius, Color c, bool filled, float width = 1);
     // Any Direct2D geometry (from factory()), filled, or stroked centred on its edge.
@@ -61,6 +67,9 @@ public:
     void path(const char* d, const Rect& r, float box, Color c, float strokeWidth, bool filled = false);
     void push_clip(const Rect& r);
     void pop_clip();
+    // A clip to a rounded rectangle (a layer): pop it with pop_layer.
+    void push_rounded_clip(const Rect& r, float radius);
+    void pop_layer();
     // A `w` x `h` image of premultiplied BGRA pixels (0xAARRGGBB), scaled into `r`. Kept as a bitmap while `key` stays
     // the same (and the target lives): pass a new key when the pixels change.
     void image(const Rect& r, const std::vector<uint32_t>& pixels, int w, int h, uint64_t key);

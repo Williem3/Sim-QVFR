@@ -246,10 +246,12 @@ float readout(float x, float y, float w, const std::wstring& name, const std::ws
 
 namespace {
 
-// A share as a bar under a readout. Returns its height.
-float meter(float x, float y, float w, double share, uint32_t color, bool draw) {
-    if (draw) {
-        app.canvas.fill({x, y, w, 6}, col(app.c->segment_track));
+// A share as a bar under a readout: its whole length a 2px line in field-border (3:1, as a slider's track), the share
+// filled over it; `known` false (no value yet): nothing, as an empty bar reads as something that failed. Returns its
+// height.
+float meter(float x, float y, float w, double share, uint32_t color, bool draw, bool known = true) {
+    if (draw && known) {
+        app.canvas.fill({x, y + 2, w, 2}, col(app.c->control_border));
         const float f = static_cast<float>(std::clamp(share, 0.0, 1.0));
         if (f > 0)
             app.canvas.fill({x, y, std::max(6.0f, w * f), 6}, col(color));
@@ -275,7 +277,7 @@ float readouts_card(float x, float y, float w, bool draw) {
     h += readout(x, y + h, w, tr(L"Headset"), known ? dims(ro.runtime) : dash, draw) + 6;
     h += readout(x, y + h, w, tr(L"Periphery view"), known ? dims(ro.outer) : dash, draw) + 6;
     h += readout(x, y + h, w, tr(L"Focus view"), known ? dims(ro.focus) : dash, draw) + 6;
-    h += readout(x, y + h, w, tr(L"Center sharpness"),
+    h += readout(x, y + h, w, tr(L"Centre sharpness"),
                  ro.centerPpd > 0 ? std::to_wstring(std::lround(ro.centerPpd)) + L" PPD" : dash, draw);
     h += t::kSpace3;
     if (draw)
@@ -311,7 +313,7 @@ float readouts_card(float x, float y, float w, bool draw) {
     h += readout(x, y + h, w, tr(L"VRAM, estimated"), vramKnown ? widen(gb) : dash, draw, ofBudget) + 6;
     const double share = vram.budgetMb > 0 ? vram.mb / vram.budgetMb : 0;
     h += meter(x, y + h, w, vramKnown ? share : 0,
-               share > 0.9 ? app.c->danger : share > 0.75 ? app.c->warning : app.c->accent_fill, draw);
+               share > 0.9 ? app.c->danger : share > 0.75 ? app.c->warning : app.c->accent_fill, draw, vramKnown);
     return h;
 }
 

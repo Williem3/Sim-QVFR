@@ -106,15 +106,17 @@ void panel_overlay() {
     const Rect card{std::round((W - w) / 2), std::round(std::max(24.0f, (H - h) / 2)), w, h};
     cv.fill(card, col(app.panel == PanelKind::Color ? app.c->surface : app.c->bg), t::kRadiusGroup);  // forms: their sections on it
     cv.stroke(card, col(app.c->field_border), 1, t::kRadiusGroup);
-    reader_text({card.x + pad, card.y + 20, inner - 40, t::kTitle3.lineHeight}, panel_title(app.panel), 1);
-    cv.text(fit(panel_title(app.panel), t::kTitle3, inner - 40), t::kTitle3,
-            {card.x + pad, card.y + 20, inner - 40, t::kTitle3.lineHeight}, col(app.c->label));
+    // Its title clearly over its sections' headings (headline, 15): 20, centred on the close button (y 30).
+    constexpr t::TypeStyle kPanelTitle = {20.0f, 26.0f, 700, false, t::Family::Jost, false, 0.0f};
+    reader_text({card.x + pad, card.y + 17, inner - 40, kPanelTitle.lineHeight}, panel_title(app.panel), 1);
+    cv.text(fit(panel_title(app.panel), kPanelTitle, inner - 40), kPanelTitle,
+            {card.x + pad, card.y + 17, inner - 40, kPanelTitle.lineHeight}, col(app.c->label));
     // Its close button: an ✕.
     const Rect close{card.right() - pad - 28, card.y + 16, 28, 28};
     if (pointer_in(close))
         cv.fill(close, col(app.c->control_hover), t::kRadiusControl);
     cv.path("M4 4L12 12M12 4L4 12", {close.x + 6, close.y + 6, 16, 16}, 16, col(app.c->label), 1.6f);
-    if (focused(kPanelClose))
+    if (focused(kPanelClose) && app.focusOption != 1)  // option 1: the panel's Done (the colour panel), a stop of its own
         focus_ring(close, t::kRadiusControl);
     app.hits.push_back({kPanelClose, close, -1, tr(L"Close (Esc)")});
     // The content, scrolled.
@@ -123,11 +125,26 @@ void panel_overlay() {
     app.panelScrollMax = std::max(0.0f, contentH - body.h);
     app.panelScroll = std::clamp(app.panelScroll, 0.0f, app.panelScrollMax);
     app.panelCard = card;
-    cv.push_clip(body);
+    // Drawn clipped to the body widened by a focus ring's reach at the sides and the bottom (into the card's padding), so a
+    // focused control at an edge keeps its whole ring; the hits stay the body's.
+    constexpr float kRingReach = 6;
+    cv.push_clip({body.x - kRingReach, body.y, body.w + 2 * kRingReach, body.h + kRingReach});
     const size_t firstHit = app.hits.size();
     panel_content(app.panel, body.x, body.y - app.panelScroll, body.w, true);
+    // Its Tab order: every control of it, the ones scrolled out of sight too (Tab brings each into view, input.cpp).
+    app.panelStops.assign(app.hits.begin(), app.hits.end());
+    app.panelStopsBegin = firstHit;
+    app.panelStopsEnd = app.panelStops.size();
     clip_hits_since(firstHit, body);  // a row scrolled under the header never takes the close button's click
     cv.pop_clip();
+    // Where the content is, when it scrolls: a thumb in the card's right padding, a fade at a cut edge, as wide as what
+    // was drawn; under the bottom fade, the clip's extra reach for a ring covered in the panel's colour (else the
+    // content shows again there at full strength).
+    const uint32_t panelBg = app.panel == PanelKind::Color ? app.c->surface : app.c->bg;
+    scroll_marks({body.x - kRingReach, body.y, body.w + 2 * kRingReach, body.h}, app.panelScroll, app.panelScrollMax, panelBg,
+                 card.right() - pad / 2 - 1.5f, kScrollPanel);
+    if (app.panelScroll < app.panelScrollMax - 0.5f)
+        cv.fill({body.x - kRingReach, body.bottom(), body.w + 2 * kRingReach, kRingReach}, col(panelBg));
     mod_details_overlay();  // over the Settings panel; only it answers while open
 }
 

@@ -448,7 +448,7 @@ void game_picker_overlay() {
     reader_text({card.x + pad, fy + 10, inner, 20}, later);
     const float by = fy + 40;
     if (app.gamesIndex == 2 && !app.gamesInstalling) {
-        const std::wstring found = tr(L"Select Found Games");
+        const std::wstring found = tr(L"Select found games");
         button(kPickerSelectFound, {card.x + pad, by, button_width(found), t::kControlHeight}, found, Btn::Secondary);
     }
     const int n = ticked_count();
@@ -469,7 +469,7 @@ void game_picker_overlay() {
         reader_text(r, main);
     }
     if (!app.gamesInstalling) {
-        const std::wstring skip = anyFailed ? tr(L"Close") : tr(L"Skip for Now");
+        const std::wstring skip = anyFailed ? tr(L"Close") : tr(L"Skip for now");
         const float sw = button_width(skip);
         bx -= sw + 8;
         button(kPickerSkip, {bx, by, sw, t::kControlHeight}, skip, Btn::Ghost);
@@ -529,53 +529,54 @@ bool game_picker_press(Ctl id, int) {
 void more_games_group(Body& b) {
     if (app.gamesIndex == 0 && b.drawing())
         read_games_index();
-    b.group(tr(L"More games from Sim-QVFR"));
-    if (test_releases_on())
-        b.note(tr(L"TEST BUILD: games come from a local test folder, not GitHub, and aren’t signed."));
-    if (app.gamesIndex == 0 || app.gamesIndex == 1) {
-        b.note(tr(L"Reading the list of Sim-QVFR’s games…"));
-        return;
-    }
-    if (app.gamesIndex == 3) {
-        b.action(app.gamesNotPublished ? tr(L"No games are published yet") : tr(L"The list couldn’t be read"),
-                 app.gamesNotPublished ? trf(L"Try again later, or add a mod’s zip with Add Mod…. ({why})", {{L"why", app.gamesIndexError}})
-                                       : app.gamesIndexError,
-                 kPickerRetryIndex, tr(L"Retry"));
-        return;
-    }
-    if (app.gameRows.empty()) {
-        b.note(tr(L"Every game Sim-QVFR offers is installed."));
-        return;
-    }
-    for (size_t i = 0; i < app.gameRows.size() && i <= kMoreInstallLast - kMoreInstall0; ++i) {
-        const App::GameRow& row = app.gameRows[i];
-        const PickerEntry& e = row.entry;
-        std::wstring desc = e.description;
-        if (row.state == 1 || row.state == 2)
-            desc = row.state == 1 ? std::wstring(tr(L"Waiting")) : app.gamesProgress.step;
-        else if (row.state == 4)
-            desc = row.error;
-        else if (!e.needsNewer.empty())
-            desc = e.needsNewer;
-        else
-            desc += L" · " + download_size(e.size);
-        std::wstring backupFolder, backupVersion;
-        const bool backup = find_mod_backup(launcher_mods_folder(), e.id, backupFolder, backupVersion);
-        const std::wstring install = row.state == 4 ? tr(L"Retry") : tr(L"Install");
-        const std::wstring back = trf(L"Go back to {version}", {{L"version", backupVersion}});
-        const bool canInstall = !e.release.tag.empty() && row.state != 1 && row.state != 2 && !app.gamesInstalling;
-        const float iw = canInstall ? button_width(install) : 0, gw = backup && !app.gamesInstalling ? button_width(back) : 0;
-        const float tw = iw + gw + (iw > 0 && gw > 0 ? 8 : 0);
-        b.trailing(e.title, desc, tw, t::kControlHeight, [=](const Rect& r) {
-            float x = r.x;
-            if (gw > 0) {
-                button(static_cast<Ctl>(kMoreRestore0 + i), {x, r.y, gw, t::kControlHeight}, back, Btn::Secondary);
-                x += gw + 8;
-            }
-            if (iw > 0)
-                button(static_cast<Ctl>(kMoreInstall0 + i), {x, r.y, iw, t::kControlHeight}, install, Btn::Secondary);
-        });
-    }
+    b.boxed(tr(L"More games from Sim-QVFR"), [](Body& in) {  // a panel section: its rows in a card
+        if (test_releases_on())
+            in.note(tr(L"TEST BUILD: games come from a local test folder, not GitHub, and aren’t signed."));
+        if (app.gamesIndex == 0 || app.gamesIndex == 1) {
+            in.note(tr(L"Reading the list of Sim-QVFR’s games…"));
+            return;
+        }
+        if (app.gamesIndex == 3) {
+            in.action(app.gamesNotPublished ? tr(L"No games are published yet") : tr(L"The list couldn’t be read"),
+                      app.gamesNotPublished ? trf(L"Try again later, or add a mod’s zip with Add Mod…. ({why})", {{L"why", app.gamesIndexError}})
+                                            : app.gamesIndexError,
+                      kPickerRetryIndex, tr(L"Retry"));
+            return;
+        }
+        if (app.gameRows.empty()) {
+            in.note(tr(L"Every game Sim-QVFR offers is installed."));
+            return;
+        }
+        for (size_t i = 0; i < app.gameRows.size() && i <= kMoreInstallLast - kMoreInstall0; ++i) {
+            const App::GameRow& row = app.gameRows[i];
+            const PickerEntry& e = row.entry;
+            std::wstring desc = e.description;
+            if (row.state == 1 || row.state == 2)
+                desc = row.state == 1 ? std::wstring(tr(L"Waiting")) : app.gamesProgress.step;
+            else if (row.state == 4)
+                desc = row.error;
+            else if (!e.needsNewer.empty())
+                desc = e.needsNewer;
+            else
+                desc += L" · " + download_size(e.size);
+            std::wstring backupFolder, backupVersion;
+            const bool backup = find_mod_backup(launcher_mods_folder(), e.id, backupFolder, backupVersion);
+            const std::wstring install = row.state == 4 ? tr(L"Retry") : tr(L"Install");
+            const std::wstring back = trf(L"Go back to {version}", {{L"version", backupVersion}});
+            const bool canInstall = !e.release.tag.empty() && row.state != 1 && row.state != 2 && !app.gamesInstalling;
+            const float iw = canInstall ? button_width(install) : 0, gw = backup && !app.gamesInstalling ? button_width(back) : 0;
+            const float tw = iw + gw + (iw > 0 && gw > 0 ? 8 : 0);
+            in.trailing(e.title, desc, tw, t::kControlHeight, [=](const Rect& r) {
+                float x = r.x;
+                if (gw > 0) {
+                    button(static_cast<Ctl>(kMoreRestore0 + i), {x, r.y, gw, t::kControlHeight}, back, Btn::Secondary);
+                    x += gw + 8;
+                }
+                if (iw > 0)
+                    button(static_cast<Ctl>(kMoreInstall0 + i), {x, r.y, iw, t::kControlHeight}, install, Btn::Secondary);
+            });
+        }
+    });
 }
 
 }  // namespace simqvfr::launcher::ui::win

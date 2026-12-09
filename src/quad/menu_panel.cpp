@@ -202,7 +202,7 @@ std::vector<uint32_t> draw_menu_panel(const std::wstring& title, const MenuResol
             stats.savedPercent >= 0
                 ? std::to_wstring(stats.savedPercent) + L"%"
                 : lang::trf(L"None ({percent}% more)", {{L"percent", std::to_wstring(-stats.savedPercent)}});
-        text(dc, smallFont, label_value(dc, smallFont, lang::tr(L"Center PPD"), ppd, half), kMargin, y, kPanelWidth / 2,
+        text(dc, smallFont, label_value(dc, smallFont, lang::tr(L"Centre PPD"), ppd, half), kMargin, y, kPanelWidth / 2,
              y + 36, kLabel, DT_LEFT);
         text(dc, smallFont, label_value(dc, smallFont, lang::tr(L"Pixels saved"), saved, half), kPanelWidth / 2, y,
              kPanelWidth - kMargin, y + 36, kLabel, DT_RIGHT);

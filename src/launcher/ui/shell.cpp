@@ -57,12 +57,55 @@ uint32_t mod_tab_color(int color) {
     }
 }
 
+// Whether a mod's shape and colour (layout.json "icon", "color") are a core tab's mark: Picture's blue square, Headset's
+// red circle. (Game's triangle, Overview's outlined square and Developer's grey ring aren't a mod's to pick.)
+bool core_mark(int icon, int color) { return (icon == 0 && color == 0) || (icon == 1 && color == 1); }
+
+// A mod's tab's colour as shown: its own, unless that with its shape is a core tab's mark (a "Look" tab as a blue
+// square would read as Picture); then, in the tabs' order, the first colour that isn't and that no other of its tabs
+// shows (else the first that isn't the same mark as another's).
+int mod_tab_color_index(Tab tab, const ModPage& page) {
+    constexpr Tab kSlots[] = {Tab::Picture, Tab::Headset, Tab::ModTab3, Tab::ModTab4, Tab::ModTab5};
+    int shown[5] = {-1, -1, -1, -1, -1};
+    const ModPage* pages[5] = {};
+    for (int i = 0; i < 5; ++i)
+        if ((pages[i] = mod_tab(kSlots[i])) && !core_mark(pages[i]->icon, pages[i]->color))
+            shown[i] = pages[i]->color;  // an author's own pick stands
+    for (int i = 0; i < 5; ++i) {
+        if (!pages[i] || shown[i] >= 0)
+            continue;
+        const auto pick = [&](bool anyShape) {
+            for (const int c : {2, 3, 4, 1, 0}) {
+                if (core_mark(pages[i]->icon, c))
+                    continue;
+                bool taken = false;
+                for (int j = 0; j < 5; ++j)
+                    if (j != i && shown[j] == c && (anyShape || pages[j]->icon == pages[i]->icon))
+                        taken = true;
+                if (!taken)
+                    return c;
+            }
+            return -1;
+        };
+        shown[i] = pick(true);
+        if (shown[i] < 0)
+            shown[i] = pick(false);
+        if (shown[i] < 0)
+            shown[i] = pages[i]->color;
+    }
+    for (int i = 0; i < 5; ++i)
+        if (kSlots[i] == tab && shown[i] >= 0)
+            return shown[i];
+    return page.color;
+}
+
 }  // namespace
 
-// A tab's colour (its shape, its underline): ink for Overview, then blue, red and yellow; a mod's tab its own.
+// A tab's colour (its shape, its underline): ink for Overview, then blue, red and yellow; a mod's tab its own, never a
+// core tab's mark (mod_tab_color_index).
 uint32_t tab_color(Tab tab) {
     if (const ModPage* page = mod_tab(tab))
-        return mod_tab_color(page->color);
+        return mod_tab_color(mod_tab_color_index(tab, *page));
     switch (tab) {
     case Tab::Picture: return app.c->blue;
     case Tab::Headset: return app.c->red;
@@ -206,7 +249,7 @@ StatusNow status_now() {
     }
     const auto checks_text = [&](const Check& first) {
         return first.title +
-               (bad + warn > 1 ? L"  ·  " + trn(static_cast<long long>(bad + warn - 1), L"{count} more",
+               (bad + warn > 1 ? L" · " + trn(static_cast<long long>(bad + warn - 1), L"{count} more",
                                                   L"{count} more", {{L"count", std::to_wstring(bad + warn - 1)}})
                                : L"");
     };
@@ -267,6 +310,123 @@ std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w) {
     while (!s.empty() && app.canvas.measure(s + L"…", style) > w)
         s.pop_back();
     return s.empty() ? std::wstring() : s + L"…";
+}
+
+namespace {
+
+bool hyphen(wchar_t c) { return c == L'-' || c == L'‐'; }
+
+}  // namespace
+
+std::vector<std::wstring> break_lines(const std::wstring& text, const t::TypeStyle& style, float w) {
+    std::vector<std::wstring> lines;
+    std::wstring rest = text;
+    while (!rest.empty()) {
+        if (w <= 0 || app.canvas.measure(rest, style) <= w) {
+            lines.push_back(rest);
+            break;
+        }
+        size_t n = 1;  // the longest start that fits (at least one character)
+        while (n < rest.size() && app.canvas.measure(rest.substr(0, n + 1), style) <= w)
+            ++n;
+        // The last break that fits: at a space (dropped), or after a hyphen ("CPU-" / "Aufzeichnung"); else inside the word.
+        size_t cut = n;
+        for (size_t i = std::min(n, rest.size() - 1); i > 0; --i) {
+            if (rest[i] == L' ') {
+                // never a line ending in a separator ("8 min ·"): the break goes before it, the dot starts the next line
+                size_t end = i;
+                while (end > 0 && rest[end - 1] == L' ')
+                    --end;
+                if (end > 0 && rest[end - 1] == L'·') {
+                    size_t before = end - 1;
+                    while (before > 0 && rest[before - 1] == L' ')
+                        --before;
+                    if (before > 0) {
+                        cut = before;
+                        break;
+                    }
+                }
+                cut = i;
+                break;
+            }
+            if (i > 1 && hyphen(rest[i - 1]) && rest[i - 2] != L' ') {  // a hyphen inside a word, kept on this line
+                cut = i;
+                break;
+            }
+        }
+        lines.push_back(rest.substr(0, cut));
+        rest.erase(0, cut);
+        rest.erase(0, std::min(rest.size(), rest.find_first_not_of(L' ')));
+        // broken at a separator: it isn't drawn at all, so the next line doesn't start with a lone "·"
+        if (rest.size() > 1 && rest[0] == L'·' && rest[1] == L' ')
+            rest.erase(0, std::min(rest.size(), rest.find_first_not_of(L' ', 1)));
+    }
+    if (lines.empty())
+        lines.push_back(L"");
+    return lines;
+}
+
+std::wstring part_lines(const std::wstring& text, const t::TypeStyle& style, float w) {
+    std::vector<std::wstring> parts;  // between the dots, without the spaces round them
+    for (size_t start = 0; start <= text.size();) {
+        const size_t dot = text.find(L'·', start);
+        const size_t end = dot == std::wstring::npos ? text.size() : dot;
+        size_t a = start, b = end;
+        while (a < b && (text[a] == L' ' || text[a] == L' '))
+            ++a;
+        while (b > a && (text[b - 1] == L' ' || text[b - 1] == L' '))
+            --b;
+        if (b > a)
+            parts.push_back(text.substr(a, b - a));
+        if (dot == std::wstring::npos)
+            break;
+        start = dot + 1;
+    }
+    if (parts.size() < 2)
+        return text;
+    std::vector<std::wstring> lines;
+    std::wstring line;
+    const auto place = [&](const std::wstring& part) {  // on a line of its own: whole where it fits, else between words
+        if (app.canvas.measure(part, style) <= w) {
+            line = part;
+            return;
+        }
+        std::vector<std::wstring> words = break_lines(part, style, w);
+        line = words.back();
+        words.pop_back();
+        lines.insert(lines.end(), words.begin(), words.end());
+    };
+    for (const std::wstring& part : parts) {
+        if (line.empty()) {
+            place(part);
+        } else if (const std::wstring joined = line + L" · " + part; app.canvas.measure(joined, style) <= w) {
+            line = joined;
+        } else {
+            lines.push_back(line);
+            place(part);
+        }
+    }
+    lines.push_back(line);
+    std::wstring out;
+    for (size_t i = 0; i < lines.size(); ++i)
+        out += (i ? L"\n" : L"") + lines[i];
+    return out;
+}
+
+t::TypeStyle fit_words(const std::wstring& text, const t::TypeStyle& style, float w) {
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = start;
+        while (end < text.size() && text[end] != L' ' && !(end > start && hyphen(text[end - 1])))
+            ++end;
+        if (end > start && app.canvas.measure(text.substr(start, end - start), style) > w) {
+            t::TypeStyle smaller = style;
+            smaller.size -= 1;
+            return smaller;
+        }
+        start = end < text.size() && text[end] == L' ' ? end + 1 : end;
+    }
+    return style;
 }
 
 uint32_t section_color(Tab tab) { return tab_color(tab); }
@@ -336,17 +496,43 @@ void rail(float H) {
     const float W = rail_width(), top = t::kTopbarHeight;
     const bool compact = W < t::kRailWidth;
     cv.fill({0, 0, W, H}, col(app.c->rail));
+    if (app.dark)  // the rail and the page are close in dark: a line between them (the selected game's notch covers it)
+        cv.fill({W - 1, 0, 1, H}, col(app.c->line));
     if (compact)
         brand_mark(W / 2, top / 2, 40, true);
-    else  // the abbreviations' left edge and width below; its baseline level with the top bar's tab labels (topbar()
-          // centres them in the same height)
-        brand_mark(16, (top - t::kTabLabel.lineHeight) / 2 + cv.baseline(t::kTabLabel), W - 16 - 8, false);
+    else  // the abbreviations' left edge and width below; its letters (54 of the wordmark's units high, its baseline at
+          // their foot) centred in the top bar's height, as the tabs beside it are
+        brand_mark(16, top / 2 + 27 * (W - 16 - 8) / 234, W - 16 - 8, false);
     // The bottom first: the blocks take what is left above it.
     // The About button: the kit's small control height; compact, two lines (the icon over the version number).
     const float aboutH = compact ? 4 + 12 + 2 + t::kRailName.lineHeight + 4 : 26, heartR = compact ? 14.0f : 16.0f;
-    const float roundH = 2 * heartR + (compact ? 0 : t::kSpace2 + t::kRailName.lineHeight);  // Discord's and Ko-fi's
-    const float bottomH = t::kSpace4 + 2 * (roundH + t::kSpace3) + aboutH + t::kSpace2 + aboutH +
-                          t::kSpace4;  // Discord, Ko-fi, Settings, then About
+    // Discord's and Ko-fi's labels, centred under their circles on one line, or two where a language's is longer.
+    const t::TypeStyle roundLabel{11, 13, 700, false};
+    const float roundLabelW = W - 2 * t::kSpace2;
+    const auto label_lines = [&](const std::wstring& label) {
+        return compact ? 0.0f : cv.measure(label, roundLabel) <= roundLabelW ? 1.0f : 2.0f;
+    };
+    const std::wstring kofiLabel = tr(L"Support on Ko-fi");
+    const auto round_height = [&](float lines) { return 2 * heartR + (lines > 0 ? t::kSpace2 + lines * roundLabel.lineHeight : 0); };
+    // About's label: "About · v1.2.3" where it fits beside the icon; else its name over the version, on two lines (a
+    // longer language: the name is never dropped for the version alone).
+    const std::wstring built = widen(SIM_QVFR_VERSION);
+    const std::wstring version =
+        known_version(built) ? L"v" + built.substr(0, built.find(L' ')) : L"v" + widen(SIM_QVFR_RELEASE) + L" dev";
+    const std::wstring number = version.substr(0, std::min(version.find(L'-'), version.find(L' ')));  // "v1.0.5"
+    const std::wstring about = tr(L"About"), dot = L" · ";
+    const float aboutTextW = W - 12 - 2 * 7.0f - 14 - 4;  // the button less its padding, the icon and its gap
+    // The version text the same in every language: the whole version where English's "About · v…" fits it, else the
+    // number (Russian, on two lines, showed "v2.0.1 dev" where English showed "v2.0.1").
+    const std::wstring shownVersion = cv.measure(L"About" + dot + version, t::kRailName) <= aboutTextW ? version : number;
+    std::wstring aboutLabel;
+    if (!compact)
+        if (const std::wstring l = about + dot + shownVersion; cv.measure(l, t::kRailName) <= aboutTextW)
+            aboutLabel = l;
+    const bool aboutTwo = !compact && aboutLabel.empty() && cv.measure(about, t::kRailName) <= aboutTextW;
+    const float aboutBtnH = aboutTwo ? 2 * t::kRailName.lineHeight + 10 : aboutH;
+    const float bottomH = t::kSpace4 + round_height(label_lines(L"Discord")) + t::kSpace3 + round_height(label_lines(kofiLabel)) +
+                          t::kSpace3 + aboutH + t::kSpace2 + aboutBtnH + t::kSpace4;  // Discord, Ko-fi, Settings, then About
     std::size_t count = 0;
     const games::GameInfo* const* all = games::all_games(count);
     std::vector<int> shown;
@@ -390,17 +576,16 @@ void rail(float H) {
     const float cx = W / 2;
     const auto round_button = [&](Ctl id, Color fill, Color ink, const char* icon, const std::wstring& label,
                                   const std::wstring& tip) {
-        const Rect r{0, by, W, roundH};
+        const float lines = label_lines(label);
+        const Rect r{0, by, W, round_height(lines)};
         cv.circle(cx, by + heartR, heartR, fill, true);
         if (app.pressed == id && r.contains(app.mouseX, app.mouseY))  // held: a shade darker, as a button's
             cv.circle(cx, by + heartR, heartR, col(0, 0.12f), true);
         const float hs = heartR;
         cv.path(icon, {cx - hs / 2, by + heartR - hs / 2 + 1, hs, hs}, 16, ink, 0, true);
-        if (!compact) {
-            const t::TypeStyle style{11, 13, 700, false};
-            cv.text(fit(label, style, W - 2 * t::kSpace2), style, {0, by + 2 * heartR + t::kSpace2, W, t::kRailName.lineHeight},
-                    col(app.c->rail_text), Align::Center);
-        }
+        if (!compact)  // wrapped onto its second line when it needs it, never cut
+            cv.text(label, roundLabel, {t::kSpace2, by + 2 * heartR + t::kSpace2, roundLabelW, lines * roundLabel.lineHeight + 1},
+                    col(app.c->rail_text), Align::Center, false, lines > 1);
         if (pointer_in(r))
             cv.circle(cx, by + heartR, heartR + 3, col(0xffffff, 0.5f), false, 1.5f);
         if (focused(id))
@@ -414,14 +599,14 @@ void rail(float H) {
     round_button(kSupport, col(app.c->red), col(app.c->on_red),
                  "M8 13.5C8 13.5 2 9.9 2 5.9 2 4 3.4 2.75 5 2.75 6.3 2.75 7.4 3.5 8 4.6 8.6 3.5 9.7 2.75 11 2.75 12.6 2.75 14 4 "
                  "14 5.9 14 9.9 8 13.5 8 13.5Z",
-                 tr(L"Support on Ko-fi"), tr(L"Support Sim-QVFR on Ko-fi"));
+                 kofiLabel, tr(L"Support Sim-QVFR on Ko-fi"));
     // The Settings button (the app's own settings, not a game's: the installed mods), as About's: a gear and its name.
     {
         const Rect sr{6, by, W - 12, aboutH};
         const Rect hit{0, by, W, aboutH};
         const bool hover = pointer_in(hit);
         cv.fill(sr, col(0xffffff, hover ? 0.12f : 0.05f), t::kRadiusControl);
-        cv.stroke(sr.inset(0.5f, 0.5f), col(0xffffff, hover ? 0.36f : 0.18f), 1, t::kRadiusControl);
+        cv.stroke(sr, col(hover ? app.c->rail_text_muted : app.c->rail_edge), 1, t::kRadiusControl);  // 3:1 on the rail
         if (app.pressed == kSettings && hit.contains(app.mouseX, app.mouseY))
             cv.fill(sr, col(0, 0.16f), t::kRadiusControl);
         const float iconS = compact ? 12.0f : 14.0f, gap = 4.0f;
@@ -446,35 +631,26 @@ void rail(float H) {
     // The About button: an info icon and the version ("About · v1.2.3-beta" where it fits), a dot when an update is
     // available. A release's version without its commit ("1.0.5-beta (a78fc1f)"); a development build the release it is
     // headed for.
-    const std::wstring built = widen(SIM_QVFR_VERSION);
-    const std::wstring version =
-        known_version(built) ? L"v" + built.substr(0, built.find(L' ')) : L"v" + widen(SIM_QVFR_RELEASE) + L" dev";
-    const std::wstring number = version.substr(0, std::min(version.find(L'-'), version.find(L' ')));  // "v1.0.5"
-    const Rect br{6, by, W - 12, aboutH};
-    const Rect aboutHit{0, by, W, aboutH};  // the rail's width, 26 (compact 35) high: no smaller than the version's was
+    const Rect br{6, by, W - 12, aboutBtnH};
+    const Rect aboutHit{0, by, W, aboutBtnH};  // the rail's width, 26 (compact 35) high: no smaller than the version's was
     const bool aboutHover = pointer_in(aboutHit);
     cv.fill(br, col(0xffffff, aboutHover ? 0.12f : 0.05f), t::kRadiusControl);
-    cv.stroke(br.inset(0.5f, 0.5f), col(0xffffff, aboutHover ? 0.36f : 0.18f), 1, t::kRadiusControl);
+    cv.stroke(br, col(aboutHover ? app.c->rail_text_muted : app.c->rail_edge), 1, t::kRadiusControl);
     if (app.pressed == kVersion && aboutHit.contains(app.mouseX, app.mouseY))  // held: a shade darker, as a button's
         cv.fill(br, col(0, 0.16f), t::kRadiusControl);
     // The longest label that fits beside the icon; compact: the icon over the number (cut to the button).
     const float iconS = compact ? 12.0f : 14.0f, gap = 4.0f, pad = compact ? 4.0f : 7.0f;
     const float textW = compact ? br.w - 2 * pad : br.w - 2 * pad - iconS - gap;
-    const std::wstring dot = L" · ";
-    const std::wstring about = tr(L"About");
-    std::wstring label;
+    std::wstring label = aboutLabel, second;
     if (compact) {
         label = fit(number, t::kRailName, textW);
-    } else {
-        for (const std::wstring& l : {about + dot + version, about + dot + number, version, number})
-            if (cv.measure(l, t::kRailName) <= textW) {
-                label = l;
-                break;
-            }
-        if (label.empty())
-            label = fit(number, t::kRailName, textW);
+    } else if (aboutTwo) {
+        label = about;
+        second = fit(shownVersion, t::kRailName, textW);
+    } else if (label.empty()) {
+        label = fit(shownVersion, t::kRailName, textW);
     }
-    const float labelW = label.empty() ? 0.0f : cv.measure(label, t::kRailName);
+    const float labelW = label.empty() ? 0.0f : std::max(cv.measure(label, t::kRailName), cv.measure(second, t::kRailName));
     const float lh = t::kRailName.lineHeight;
     // The icon's top-left: compact, centred over the number (4 from the top, 2 above it); else before the label.
     const float gx = compact ? br.x + (br.w - iconS) / 2 : br.x + (br.w - iconS - (label.empty() ? 0.0f : gap + labelW)) / 2;
@@ -485,7 +661,10 @@ void rail(float H) {
     cv.circle(gx + iconS / 2, my - iconS * 0.19f, iconS * 0.07f + 0.3f, ink, true);
     if (compact && !label.empty())
         cv.text(label, t::kRailName, {br.x, my + iconS / 2 + 2, br.w, lh}, ink, Align::Center);
-    else if (!label.empty())
+    else if (!second.empty()) {  // the name over the version
+        cv.text(label, t::kRailName, {gx + iconS + gap, my - lh, labelW + 2, lh}, ink, Align::Leading);
+        cv.text(second, t::kRailName, {gx + iconS + gap, my, labelW + 2, lh}, ink, Align::Leading);
+    } else if (!label.empty())
         cv.text(label, t::kRailName, {gx + iconS + gap, my - lh / 2, labelW + 2, lh}, ink, Align::Leading);
     if (app.update == Update::Available) {  // on the button's corner, ringed in the rail's colour
         cv.circle(br.right() - 2, br.y + 2, 5, col(app.c->rail), true);
@@ -516,7 +695,7 @@ void topbar(float W) {
     // A nightly with no game mod installed yet: the button chooses games (the picker) instead of launching one.
     const bool noGames = !running && !game_available(games::launcher_game());
     const std::wstring launchFull = running   ? trf(L"{game} is running", {{L"game", short_name()}})
-                                    : noGames ? tr(L"Choose Games")
+                                    : noGames ? tr(L"Choose games")
                                               : trf(L"Launch {game}", {{L"game", short_name()}});
     std::wstring launchLabel = launchFull;  // without the game's name when there's no room (its tip keeps it)
     float launchPad = 20;  // Launch's side padding
@@ -645,8 +824,7 @@ void topbar(float W) {
         cv.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
         tab_shape(current, r.x + 14 + 5, H / 2, 10);
         cv.text(name, t::kTabLabel, {r.x + 14 + 18, 0, lw + 4, H}, col(app.c->text));
-        cv.path("M1.5 4.25L4 1.75l2.5 2.5M1.5 7.75L4 10.25l2.5-2.5", {r.right() - 20, (H - 12) / 2, 8, 12}, 8,
-                col(app.c->label_secondary), 1.5f);
+        cv.path(kIconChevronDown, {r.right() - 22, (H - 12) / 2, 10, 12}, 10, col(app.c->label_secondary), 1.5f);
         cv.fill({r.x + 10, H - 3, r.w - 20, 3}, col(tab_color(current)));  // as a selected tab's rule
         if (focused(kTabMenu))
             focus_ring(r, t::kRadiusControl);
@@ -666,8 +844,8 @@ void topbar(float W) {
                 col(selected || over ? app.c->text : app.c->text_muted));
         if (selected || over)  // under the pointer, a faint rule: the selected one's in full
             cv.fill({r.x + tabPad - 4, H - 3, r.w - 2 * tabPad + 8, 3}, col(tab_color(tab), selected ? 1.0f : 0.3f));
-        if (selected && focused(kTopTab))
-            focus_ring(r.inset(4, 12), t::kRadiusControl);
+        if (selected && focused(kTopTab))  // round its mark and name, 34 high as other controls' (clear of its rule)
+            focus_ring({r.x + tabPad - 6 + 5, (H - 34) / 2 + 5, 6 + 18 + lw + 6 - 10, 34 - 10}, t::kRadiusControl);
         app.hits.push_back({kTopTab, r, i, label != full ? full : std::wstring(), full, selected ? 1 : 0});
         tx = r.right();
     }
@@ -717,8 +895,8 @@ float page_strip(float x, float W) {
         cv.text(label, style, {r.x + 12, y, lw + 4, H}, col(selected || over ? app.c->text : app.c->text_muted));
         if (selected || over)  // as the top bar's tabs: a faint rule under the pointer
             cv.fill({r.x + 12, y + H - 3, lw, 3}, col(tab_color(tab), selected ? 1.0f : 0.3f));
-        if (selected && focused(kPage))
-            focus_ring(r.inset(2, 8), t::kRadiusControl);
+        if (selected && focused(kPage))  // round its name, 34 high, 4 above its rule
+            focus_ring({r.x + 12 - 6 + 5, y + 3 + 5, lw + 12 - 10, 34 - 10}, t::kRadiusControl);
         app.hits.push_back({kPage, r, static_cast<int>(p)});
         px = r.right();
     }

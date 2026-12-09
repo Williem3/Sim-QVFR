@@ -642,6 +642,14 @@ void session_history_checks() {
     check(store_session(history, session_record(session(L"20261107-104000", 90, 12), L"ace", Settings{}), source) &&
               load_sessions(history)[0].settings.inner == 150,
           "sessions: a record's settings copied from the game's file");
+    {  // a run's second stint (its record "…-s02") lists before its first: newest first by start, then by stint
+        SessionInfo second = session(L"20261107-104000", 91, 12);
+        second.stint = 2;
+        check(store_session(history, session_record(second, L"ace", a), L""), "sessions: a second stint written");
+        records = load_sessions(history);
+        check(records.size() >= 2 && records[0].id == L"session-20261107-104000-s02" && records[1].id == L"session-20261107-104000",
+              "sessions: a run's later stint before its first");
+    }
     for (int i = 0; i < kSessionHistory + 3; ++i)
         store_session(history, session_record(session((L"20261108-1" + std::to_wstring(10000 + i)).c_str(), 90, 12), L"ace", a), L"");
     records = load_sessions(history);

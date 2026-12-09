@@ -34,6 +34,23 @@ std::wstring thread_note(const std::wstring& name) {
     return L"";
 }
 
+}  // namespace
+
+// What limited the frame, in plain words: the layer's reason (reports.cpp) as the launcher shows it; another as it is.
+std::wstring limited_text(const std::wstring& reason) {
+    if (reason == L"CPU (render thread)")
+        return tr(L"CPU (render thread)");
+    if (reason == L"Pacing (frames late, neither saturated)")
+        return tr(L"Frame pacing (frames late, neither the CPU nor the GPU full)");
+    if (reason == L"Pacing (the runtime ran the game at half rate)")
+        return tr(L"Frame pacing (the runtime ran the game at half rate)");
+    if (reason == L"Neither (headroom)")
+        return tr(L"Nothing (headroom left)");
+    return reason;
+}
+
+namespace {
+
 // The layers below Sim-QVFR as people know them: "XR_APILAYER_MBUCCHIA_toolkit, ..." -> "OpenXR Toolkit, ...".
 std::wstring friendly_layers(const std::wstring& names) {
     std::wstring out;
@@ -184,9 +201,9 @@ Card diagnostics_card() {
             b.note(tr(L"No session measured yet. Launch the game from here: this fills in while it runs, and keeps the "
                       L"last session’s numbers after it closes."));
         } else {
-            std::wstring head = s.time + L"  ·  " + s.mode;
+            std::wstring head = short_time(s.time) + L" · " + s.mode;
             if (s.refreshHz > 0)
-                head += formatted(L"  ·  %.0f Hz", s.refreshHz);
+                head += formatted(L" · %.0f Hz", s.refreshHz);
             b.note(head);
             const double budget = s.refreshHz > 0 ? 1000 / s.refreshHz : 0;
             b.row(tr(L"Frame rate"),
@@ -199,27 +216,27 @@ Card diagnostics_card() {
                       ? trf(L"90th percentile; the frame’s budget is {ms} ms.", {{L"ms", formatted(L"%.1f", budget)}})
                       : std::wstring(tr(L"90th percentile.")),
                   s.frameP90 > 0 ? formatted(L"%.2f ms", s.frameP90) : dash);
-            b.row(tr(L"Limited by"), L"", s.limited.empty() ? dash : s.limited);
+            b.row(tr(L"Limited by"), L"", s.limited.empty() ? dash : limited_text(s.limited));
             // Against the session before it (what changed in between) and a run of the other kind (with or without QVFR).
             const int now = last_session_index();
             if (now >= 0) {
                 const SessionRecord& r = app.sessions[now];
                 if (const int before = previous_session(app.sessions, now); before >= 0) {
                     const SessionRecord& p = app.sessions[before];
-                    std::wstring desc = p.time;
+                    std::wstring desc = short_time(p.time);
                     if (!r.baseline) {
-                        const std::vector<std::wstring> changes = setting_changes(p.settings, r.settings);
-                        desc += L"  ·  ";
+                        const std::vector<std::wstring> changes = setting_changes(p.settings, r.settings, true);
+                        desc += L" · ";
                         desc += changes.empty() ? std::wstring(tr(L"same settings"))
-                                                : trf(L"after {changes}", {{L"changes", changes_text(changes)}});
+                                                : trf(L"after {changes}", {{L"changes", changes_text(changes, 3, true)}});
                     }
-                    b.row(tr(L"Previous session"), desc, difference_text(r, p));
+                    b.row(tr(L"Previous session"), desc, difference_text(r, p, true));
                 }
                 if (const int other = other_kind_session(app.sessions, now); other >= 0) {
                     const SessionRecord& o = app.sessions[other];
                     b.row(r.baseline ? tr(L"With QVFR") : tr(L"Without QVFR"),
-                          r.baseline ? o.time : o.time + L"  ·  " + tr(L"the game’s own two views"),
-                          difference_text(r, o));
+                          r.baseline ? short_time(o.time) : short_time(o.time) + L" · " + tr(L"the game’s own two views"),
+                          difference_text(r, o, true));
                 }
             }
             b.more(tr(L"details"),
@@ -231,7 +248,7 @@ Card diagnostics_card() {
                        const std::wstring none = L"—";
                        const double ms = si.refreshHz > 0 ? 1000 / si.refreshHz : 0;
                        m.row(tr(L"Frame time"), tr(L"Median and 90th percentile."),
-                             si.frameP50 > 0 ? formatted(L"%.2f ms", si.frameP50) + formatted(L"  ·  %.2f ms", si.frameP90) : none);
+                             si.frameP50 > 0 ? formatted(L"%.2f ms", si.frameP50) + formatted(L" · %.2f ms", si.frameP90) : none);
                        m.row(tr(L"Late frames"), tr(L"Frames that missed the headset’s refresh."),
                              si.latePercent >= 0 ? formatted(L"%.1f%%", si.latePercent) : none);
                        m.row(tr(L"CPU frame time"),
@@ -240,7 +257,7 @@ Card diagnostics_card() {
                                     : L"",
                              si.cpuMs >= 0 ? formatted(L"%.2f ms", si.cpuMs) : none);
                        m.row(tr(L"GPU frame time"), tr(L"The whole GPU per game frame."),
-                             si.gpuMs >= 0 ? formatted(L"%.2f ms", si.gpuMs) + L"  ·  " +
+                             si.gpuMs >= 0 ? formatted(L"%.2f ms", si.gpuMs) + L" · " +
                                                  trf(L"{percent}% busy", {{L"percent", formatted(L"%.0f", si.gpuBusy)}})
                                            : none);
                        m.row(tr(L"CPU in use"), tr(L"All of the game’s threads together."),
@@ -288,20 +305,20 @@ Card diagnostics_card() {
                         desc = tr(L"Without QVFR: the game’s own two views.");
                     else if (before < 0)
                         desc = tr(L"The oldest kept.");
-                    else if (const std::vector<std::wstring> changes = setting_changes(app.sessions[before].settings, r.settings);
+                    else if (const std::vector<std::wstring> changes = setting_changes(app.sessions[before].settings, r.settings, true);
                              changes.empty())
                         desc = tr(L"Same settings as the one before.");
                     else
-                        desc = changes_text(changes, 4) + L".";
+                        desc = changes_text(changes, 4, true) + L".";
                     std::wstring value = formatted(L"%.1f fps", r.fps);
                     if (r.frameP90 > 0)
-                        value += formatted(L"  ·  %.2f ms", r.frameP90);
-                    const std::wstring stint = stint_text(r);
-                    std::wstring when = r.time;
+                        value += formatted(L" · %.2f ms", r.frameP90);
+                    const std::wstring stint = stint_text(r, true);
+                    std::wstring when = short_time(r.time);
                     if (!stint.empty())
-                        when += L"  ·  " + stint;
+                        when += L" · " + stint;
                     if (static_cast<int>(i) == now)
-                        when += L"  ·  " + std::wstring(tr(L"last"));
+                        when += L" · " + std::wstring(tr(L"last"));
                     b.row(when, desc, value);
                 }
             }

@@ -36,12 +36,14 @@ HCURSOR pointer_cursor(float x, float y) {
                          sizeWe = LoadCursorW(nullptr, IDC_SIZEWE), ibeam = LoadCursorW(nullptr, IDC_IBEAM);
     if (app.dragging != kNone)
         return slider_value(app.dragging) ? sizeWe : hand;
+    if (app.scrollDrag >= 0)
+        return arrow;
     if (app.pressed != kNone)
         return hand;
     if (app.popup.open)
         return popup_item_at(x, y) >= 0 ? hand : arrow;
     const Hit* h = hit_at(x, y);
-    if (!h || h->id == kNone || h->id == kHelpIcon)
+    if (!h || h->id == kNone || h->id == kHelpIcon || h->id == kScrollbar)
         return arrow;
     if (app.sheet.open)  // only its buttons and its field take the pointer
         return h->id == kSheetButton ? hand : h->id == kSheetField ? ibeam : arrow;
@@ -350,6 +352,21 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         if (!h || h->id == kNone)  // nothing there, or something with a tip only
             return 0;
+        if (h->id == kScrollbar) {  // its thumb held (dragged until let go), or its track: a page toward the pointer
+            const ScrollTarget target = static_cast<ScrollTarget>(std::clamp(h->option, 0, kScrollTargets - 1));
+            const auto& bar = app.scrollBars[target];
+            float max = 0;
+            float* scroll = scroll_of(target, max);
+            if (y >= bar.thumbY && y <= bar.thumbY + bar.thumbH) {
+                app.scrollDrag = target;
+                app.scrollGrab = y - bar.thumbY;
+                SetCapture(hwnd);
+            } else {
+                *scroll = std::clamp(*scroll + (y < bar.thumbY ? -1.0f : 1.0f) * bar.view.h * 0.9f, 0.0f, max);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         app.focus = h->id;  // as Windows does: Return now presses it, if it's a button
         app.focusOption = h->option;
         if (slider_value(h->id)) {
@@ -395,7 +412,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         app.mouseY = y;
         if (GetCapture() == hwnd)  // captured (a drag, a held button): no WM_SETCURSOR comes, so the shape is set here
             SetCursor(pointer_cursor(x, y));
-        if (app.dragging == kMenuPanel || app.dragging == kOsdPanel || app.dragging == kClockPanel)
+        if (app.scrollDrag >= 0) {  // a scrollbar's thumb: where the pointer holds it, the content follows
+            const auto& bar = app.scrollBars[app.scrollDrag];
+            float max = 0;
+            float* scroll = scroll_of(static_cast<ScrollTarget>(app.scrollDrag), max);
+            if (bar.travel > 0)
+                *scroll = std::clamp((y - app.scrollGrab - bar.top) / bar.travel, 0.0f, 1.0f) * max;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (app.dragging == kMenuPanel || app.dragging == kOsdPanel || app.dragging == kClockPanel)
             set_panel_from(x, y);
         else if (app.dragging == kColorWheel)
             set_color_from(x, y);
@@ -442,12 +466,20 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         return 0;
     case WM_CAPTURECHANGED:  // a drag that lost the mouse (no button-up): end it, or follow_ini stays off
+        if (app.scrollDrag >= 0) {
+            app.scrollDrag = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         if (app.dragging != kNone) {
             app.dragging = kNone;
             changed();
         }
         return 0;
     case WM_LBUTTONUP: {
+        if (app.scrollDrag >= 0) {  // a scrollbar let go: nothing to save
+            app.scrollDrag = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         ReleaseCapture();
         if (app.dragging != kNone) {
             app.dragging = kNone;

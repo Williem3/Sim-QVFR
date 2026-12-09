@@ -67,7 +67,7 @@ void ask_update_check() {
     s.title = tr(L"Check for updates automatically?");
     s.text = tr(L"When it starts, the launcher can ask GitHub for the newest Sim-QVFR release and tell you when there "
                 L"is one. Nothing else is sent, and nothing downloads by itself. You can change this in About.");
-    s.buttons = {tr(L"Don’t Check"), tr(L"Check Automatically")};
+    s.buttons = {tr(L"Don’t check"), tr(L"Check automatically")};
     s.cancel = 0;
     s.done = [](int button, const std::wstring&) {
         app.s.updateAsked = true;
@@ -222,7 +222,7 @@ void go_previous_found(UpdateResult* r) {
                        L"in Settings > Mods. Your settings, each game’s settings, profiles and logs stay. About’s Go "
                        L"back returns to this release.",
                        {{L"size", mb}});
-    s.buttons = {tr(L"Cancel"), tr(L"Go Back")};
+    s.buttons = {tr(L"Cancel"), tr(L"Go back")};
     s.focus = 0;
     s.done = [previous, builtIn](int button, const std::wstring&) {
         if (button != 1)
@@ -255,7 +255,7 @@ void install_done(InstallResult* r) {
                  {{L"installed", std::to_wstring(result->replaced + result->added)},
                   {L"kept", std::to_wstring(result->kept)},
                   {L"folder", result->backup}});
-    s.buttons = {tr(L"Restart Now")};
+    s.buttons = {tr(L"Restart now")};
     s.done = [exe = path](int, const std::wstring&) { restart_launcher(exe); };
     open_sheet(std::move(s));
 }
@@ -319,7 +319,7 @@ void start_restore() {
                          L"the update folder, so you can switch back the same way. The update check won’t offer it "
                          L"again, only a newer release.",
                          {{L"version", mine}});
-    s.buttons = {tr(L"Cancel"), newer ? tr(L"Return") : tr(L"Go Back")};
+    s.buttons = {tr(L"Cancel"), newer ? tr(L"Return") : tr(L"Go back")};
     s.done = [](int button, const std::wstring&) {
         if (button != 1 || !app.backup)
             return;
@@ -371,7 +371,7 @@ void restore_done(InstallResult* r) {
                  {{L"restored", std::to_wstring(result->replaced)},
                   {L"kept", std::to_wstring(result->kept)},
                   {L"folder", result->backup}});
-    s.buttons = {tr(L"Restart Now")};
+    s.buttons = {tr(L"Restart now")};
     s.done = [exe = path](int, const std::wstring&) { restart_launcher(exe); };
     open_sheet(std::move(s));
 }

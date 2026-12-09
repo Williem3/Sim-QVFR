@@ -366,8 +366,8 @@ void open_profile_menu(Ctl from) {
     };
     const Readouts ro = readouts(app.s, app.runtime);
     add(PopupRow::Note,
-        std::wstring(tr(app.s.eyeTracking ? kModeNames[0] : kModeNames[1])) + L"  ·  " +
-            trf(L"Periphery {percent}", {{L"percent", std::to_wstring(app.s.outer) + L"%"}}) + L"  ·  " +
+        std::wstring(tr(app.s.eyeTracking ? kModeNames[0] : kModeNames[1])) + L" · " +
+            trf(L"Periphery {percent}", {{L"percent", std::to_wstring(app.s.outer) + L"%"}}) + L" · " +
             trf(L"Focus density {percent}",
                 {{L"percent", std::to_wstring(static_cast<int>(std::lround(ro.focusDensity * 100))) + L"%"}}),
         0);
@@ -382,7 +382,7 @@ void open_profile_menu(Ctl from) {
         if (inUse)
             p.selected = static_cast<int>(p.items.size());
         const std::wstring changedSince =
-            inUse && !app.profileMatches ? L"  ·  " + std::wstring(tr(L"changed since")) : std::wstring();
+            inUse && !app.profileMatches ? L" · " + std::wstring(tr(L"changed since")) : std::wstring();
         add(PopupRow::Item, (i < presets ? std::wstring(tr(app.profileNames[i])) : app.profileNames[i]) + changedSince,
             static_cast<int>(i));
     }

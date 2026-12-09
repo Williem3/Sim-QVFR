@@ -188,10 +188,10 @@ $modsChanged = foreach ($id in $modSources.Keys | Sort-Object) {
 }
 $intro = if ($Stable) {
     "Sim-QVFR $version (commit $short), signed. Every game is a mod now: pick yours at the first start, or later in " +
-    'Settings > Mods. Launchers offer it in Check for Updates; Settings > Mods goes back to the previous release.'
+    'Settings > Mods. Launchers offer it in Check for updates; Settings > Mods goes back to the previous release.'
 } else {
     "Signed nightly $version (commit $short) of the nightly line: mods, the SDK and the newest work, tested less " +
-    'than a stable release. Nightly launchers offer it in Check for Updates; Settings > Mods goes back to the previous release.'
+    'than a stable release. Nightly launchers offer it in Check for updates; Settings > Mods goes back to the previous release.'
 }
 $heading = if ($lastTag) { "Changes since $($lastTag):" } elseif ($base) { $(if ($Stable) { 'Changes since the 1.2.x line (the mod line''s own commits):' } else { 'Changes on the nightly line (not in development):' }) } else { 'Changes (the last 40 commits):' }
 $notes = @($intro, '', $heading) + $log

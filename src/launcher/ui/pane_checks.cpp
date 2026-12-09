@@ -50,7 +50,9 @@ Card checks_card() {
                     ways.push_back({kCheckFix, k.fixLabel, Btn::Secondary, nullptr, static_cast<int>(i)});
                 r.actions(ways);
             } else if (!k.fixLabel.empty()) {
-                r.action(k.title, k.detail, kCheckFix, k.fixLabel, static_cast<int>(i));
+                // One that needs attention: its title and its fix on the first line, its explanation under them at the
+                // card's full width (beside the button it was a narrow strip of six lines).
+                r.action(k.title, k.detail, kCheckFix, k.fixLabel, static_cast<int>(i), Btn::Secondary, attention);
             } else {
                 r.status(k.title, k.detail, static_cast<int>(k.tone), tr(kToneText[static_cast<int>(k.tone)]));
             }

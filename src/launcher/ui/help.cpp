@@ -95,10 +95,10 @@ constexpr Help kHelp[] = {
     {I18N(L"Shadows on the ground"),
      I18N(L"Darkens the track and walls under and beside the cars, and casts soft floodlight shadows, so the cars sit on "
      L"the ground. Measured at High on an RTX 5070 Ti: about 0.2 ms of GPU time in a quiet scene, 0.55 ms in race traffic.")},
-    {I18N(L"Night vision color"),
+    {I18N(L"Night vision colour"),
      I18N(L"As eyes do at night, dark areas lose their colour and turn slightly blue while lit areas keep theirs. A "
      L"matter of taste, off by default. Measured on an RTX 5070 Ti: about 0.03 ms of GPU time.")},
-    {I18N(L"Color correction"),
+    {I18N(L"Colour correction"),
      I18N(L"Adjusts the picture in the headset: exposure, brightness, contrast and saturation, for a game that looks too "
      L"dark, washed out or dull in your headset. Sim-QVFR applies it as it composes the views, the periphery and the "
      L"focus area alike, so the focus area never stands out; it costs almost no GPU time and changes while you drive. "
@@ -159,7 +159,10 @@ constexpr Help kHelp[] = {
      I18N(L"How far your eyes move before the focus area follows. A little keeps it still against eye-tracker noise; too much "
      L"makes it lag when you look around. No GPU cost.")},
     {I18N(L"Gaze offset"), I18N(L"Moves the eye-tracked focus area up or down, in degrees, for a tracker that sits a little off. No cost.")},
+    {I18N(L"Horizontal gaze offset"),
+     I18N(L"Moves the eye-tracked focus area left or right, in degrees, for a tracker that sits a little off. No cost.")},
     {I18N(L"Vertical position"), I18N(L"Moves the fixed focus area up or down, in degrees: towards the dash and mirrors, or the road. No cost.")},
+    {I18N(L"Horizontal position"), I18N(L"Moves the fixed focus area left or right, in degrees. No cost.")},
     {I18N(L"Crop the view"),
      I18N(L"Cuts the edges a helmet or the lens hides before the game renders them. It saves GPU time and VRAM with the pixels cut; the "
      L"headset shows black there.")},
@@ -231,6 +234,20 @@ constexpr Help kHelp[] = {
     {I18N(L"Limited by"),
      I18N(L"What held the frame back most of the time: the game’s render thread on the CPU, the GPU, or nothing (the headset’s "
      L"refresh). Lowering resolution helps only when the GPU limits it.")},
+    {I18N(L"Give the main thread a core of its own"),
+     I18N(L"Only the game’s own threads move: no Windows setting or other program changes. It applies on CPUs "
+          L"with 6 or more cores and two threads per core, and stays off if another tool (such as Process "
+          L"Lasso) already set the game’s CPU sets or affinity. Try it on and watch your frames; the headset "
+          L"menu’s Perf. Enhancers page changes it too.")},
+    {I18N(L"Turbo mode"),
+     I18N(L"Don’t turn on OpenXR Toolkit’s Turbo mode as well: one is enough. It may add a little "
+          L"latency; try it on and watch your frames. The headset menu’s Perf. Enhancers page changes it too.")},
+    {I18N(L"VR settings file"),
+     I18N(L"Config_DX11_VR.ini, in LMU’s UserData folder: its VR settings. Before Sim-QVFR first changes it, a copy is kept "
+     L"beside it (Config_DX11_VR.ini.sim-qvfr-backup); Put back the originals… restores it.")},
+    {I18N(L"Graphics settings file"),
+     I18N(L"player\\Settings.JSON, in LMU’s UserData folder: its graphics settings. Before Sim-QVFR first changes it, a "
+     L"copy is kept beside it (Settings.JSON.sim-qvfr-backup); Put back the originals… restores it.")},
     {I18N(L"Previous session"),
      I18N(L"The session before the last one for this game, and the settings changed in between, so you can see what a change "
      L"did. A change while you drive (here or in the headset menu) starts a new stint, kept as its own entry; each covers "
@@ -345,7 +362,7 @@ constexpr Help kHelp[] = {
      L"you draw on the preview (click the area to add a point, drag one to move it, right-click one to remove it); trace "
      L"your windscreen, say, then place it with Vertical and Horizontal position. To hide the area’s edge, raise "
      L"Feather.")},
-    {I18N(L"Outline color"), I18N(L"The outline’s colour in the headset. It shows while Show focus outline is on.")},
+    {I18N(L"Outline colour"), I18N(L"The outline’s colour in the headset. It shows while Show focus outline is on.")},
     {I18N(L"nvngx_dlss.dll"),
      I18N(L"The DLSS Sim-QVFR uses: the one it includes (NVIDIA’s), or another you choose, a newer one from a game, say (DLSS 310 "
      L"or newer). Use included goes back. Applies at the next launch.")},
@@ -409,6 +426,9 @@ constexpr Help kHelp[] = {
     {I18N(L"Right"), I18N(L"Raises the selected value in the headset menu.")},
     {I18N(L"Overlay"), I18N(L"Turns the performance overlay on or off.")},
     {I18N(L"Clock"), I18N(L"Shows or hides the clock.")},
+    {I18N(L"QVFR on / off, to compare"),
+     I18N(L"Switches the game, live, between Sim-QVFR’s picture and the game’s own rendering at full size, so you can compare "
+     L"the same corner both ways.")},
     {I18N(L"24-hour clock"),
      I18N(L"Shows the time as 21:47 instead of 9:47 PM, on the clock’s card and the performance overlay’s. Changes live.")},
     {I18N(L"Helmet visor"), I18N(L"Steps the helmet’s visor: closed, half, open.")},
@@ -492,7 +512,9 @@ void road_focus_figure(const Rect& r) {
     app.canvas.text(tr(L"From the periphery"), t::kCallout, {r.x + 18, ly, r.w - 18, 18}, col(app.c->label_muted));
 }
 
-// The help under the pointer: a card under its ⓘ, kept inside the window, over everything but a pop-up menu.
+// The help under the pointer: a card under its ⓘ, kept inside the window, over everything but a pop-up menu. A control's
+// own tip (a hotkey's button) goes outside the control, 8 above it with their left edges aligned (below it where there is
+// no room above), so the control pointed at, and the rows under it while it catches a key, stay in sight.
 void help_tip() {
     const bool own = app.tip == kTipText;  // a hit's own tip (Hit::tip): the top bar's, the rail's
     if ((!own && (app.tip < 0 || app.tip >= static_cast<int>(std::size(kHelp)))) || app.tipAnchor.w <= 0)
@@ -503,9 +525,11 @@ void help_tip() {
     const float th = app.canvas.measure_height(text, t::kCallout, w - 2 * pad);
     const bool figure = !own && road_focus_tip(app.tip);  // a picture above the text
     const float fh = figure ? kRoadFigureH : 0;
-    Rect card{app.tipAnchor.x - 12, app.tipAnchor.bottom() + 8, w, th + 2 * pad + fh};
+    Rect card{own ? app.tipAnchor.x : app.tipAnchor.x - 12, app.tipAnchor.bottom() + 8, w, th + 2 * pad + fh};
     card.x = std::clamp(card.x, 8.0f, app.canvas.width() - w - 8);
-    if (card.bottom() > app.canvas.height() - 8)  // no room under it: above
+    if (own && app.tipAnchor.y - 8 - card.h >= 8)  // a control's own tip: above it
+        card.y = app.tipAnchor.y - 8 - card.h;
+    else if (card.bottom() > app.canvas.height() - 8)  // no room under it: above
         card.y = std::max(8.0f, app.tipAnchor.y - 8 - card.h);  // nor above the window's top
     app.canvas.fill(card, col(app.dark ? app.c->control_bg : app.c->group_bg), t::kRadiusGroup);
     app.canvas.stroke(card, col(app.dark ? app.c->control_hover : app.c->card_border), 1, t::kRadiusGroup);

@@ -608,6 +608,39 @@ bool space_control(Ctl id) {
     }
 }
 
+// The control Tab just reached, scrolled into view where it is out of sight (in a panel, a mod's Details or the page),
+// with room for its focus ring.
+void bring_focus_into_view() {
+    const bool panel = app.panel != PanelKind::None;
+    const ScrollTarget target = !panel ? kScrollPage : app.modDetail >= 0 ? kScrollDetails : kScrollPanel;
+    // Only the scrolled content's controls (the top bar's, a panel's header and footer never move).
+    const bool stops = panel && !app.panelStops.empty();
+    const std::vector<Hit>& all = stops ? app.panelStops : app.hits;
+    const size_t from = stops ? app.panelStopsBegin : panel ? all.size() : app.pageHitsBegin;
+    const size_t to = std::min(all.size(), stops ? app.panelStopsEnd : panel ? all.size() : app.pageHitsEnd);
+    const std::vector<Hit> hits(all.begin() + static_cast<std::ptrdiff_t>(std::min(from, to)),
+                                all.begin() + static_cast<std::ptrdiff_t>(to));
+    const Rect view = target == kScrollPage ? app.scrollArea : app.scrollBars[target].view;
+    float max = 0;
+    float* scroll = scroll_of(target, max);
+    if (view.h <= 0 || max <= 0)
+        return;
+    const auto stop = std::find_if(hits.begin(), hits.end(), [](const Hit& h) {
+        const Ctl id = h.id == kLayerOn || h.id == kLayerUp || h.id == kLayerDown ? kLayerList : h.id;
+        return id == app.focus && (app.focusOption < 0 || h.option == app.focusOption);
+    });
+    if (stop == hits.end() || !(stop->r.bottom() > view.y - 4000 && stop->r.y < view.bottom() + 4000))
+        return;
+    constexpr float kRoom = 24;  // clear of the cut edge's fade, with the ring's reach
+    float by = 0;
+    if (stop->r.y < view.y + kRoom)
+        by = stop->r.y - (view.y + kRoom);
+    else if (stop->r.bottom() > view.bottom() - kRoom)
+        by = std::min(stop->r.bottom() - (view.bottom() - kRoom), stop->r.y - (view.y + kRoom));  // its top kept in view
+    if (by != 0)
+        *scroll = std::clamp(*scroll + by, 0.0f, max);
+}
+
 }  // namespace
 
 void on_key(WPARAM key) {
@@ -677,14 +710,19 @@ void on_key(WPARAM key) {
     }
     if (key == VK_TAB) {
         const auto order = focus_order();
-        const auto it = std::find_if(order.begin(), order.end(), [](const FocusStop& s) {
-            return s.id == app.focus && (s.option < 0 || s.option == app.focusOption);
-        });
+        // The stop the focus is on: its own (a panel's Done, option 1, beside its ✕), else its control's.
+        auto it = std::find_if(order.begin(), order.end(),
+                               [](const FocusStop& s) { return s.id == app.focus && s.option == app.focusOption; });
+        if (it == order.end())
+            it = std::find_if(order.begin(), order.end(), [](const FocusStop& s) {
+                return s.id == app.focus && (s.option < 0 || s.option == app.focusOption);
+            });
         int i = it == order.end() ? (shift ? 0 : -1) : static_cast<int>(it - order.begin());
         i = (i + (shift ? static_cast<int>(order.size()) - 1 : 1)) % static_cast<int>(order.size());
         app.focus = order[static_cast<size_t>(i)].id;
         app.focusOption = order[static_cast<size_t>(i)].option;
         app.keyboard = true;
+        bring_focus_into_view();
         if (app.focus == kDiagDescription)  // typing goes to the description box
             activate(kDiagDescription, -1);
         InvalidateRect(app.hwnd, nullptr, FALSE);

@@ -45,7 +45,20 @@ std::vector<fs::path> record_files(const std::wstring& folder) {
         if (it->is_regular_file(ec) && name.rfind(L"session-", 0) == 0 && it->path().extension() == L".ini")
             files.push_back(it->path());
     }
-    std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) { return a.filename() > b.filename(); });
+    // By the session's start, then its stint ("-s02" after the run's first stint, whose name has none): a plain name
+    // order put a run's first stint before its second ("…213558.ini" > "…213558-s02.ini"), so the list read 22:01, 21:38,
+    // 21:40.
+    const auto key = [](const fs::path& p) {
+        std::wstring stem = p.stem().wstring();
+        int stint = 1;
+        if (const size_t s = stem.rfind(L"-s"); s != std::wstring::npos && s + 2 < stem.size() &&
+                                                  stem.find_first_not_of(L"0123456789", s + 2) == std::wstring::npos) {
+            stint = std::stoi(stem.substr(s + 2));
+            stem.erase(s);
+        }
+        return std::make_pair(stem, stint);
+    };
+    std::sort(files.begin(), files.end(), [&key](const fs::path& a, const fs::path& b) { return key(a) > key(b); });
     return files;
 }
 
@@ -96,11 +109,14 @@ std::wstring session_record_id(const SessionInfo& s) {
     return id + suffix;
 }
 
-std::wstring stint_text(const SessionRecord& r) {
+std::wstring stint_text(const SessionRecord& r, bool shown) {
     std::wstring length;
-    if (r.seconds >= 0)
-        length = r.seconds < 60 ? std::to_wstring(static_cast<int>(std::lround(r.seconds))) + L" s"
-                                : std::to_wstring(static_cast<int>(std::lround(r.seconds / 60))) + L" min";
+    if (r.seconds >= 0) {
+        const bool minutes = r.seconds >= 60;
+        const std::wstring count = std::to_wstring(static_cast<int>(std::lround(minutes ? r.seconds / 60 : r.seconds)));
+        length = shown ? lang::trf(minutes ? I18N(L"{count} min") : I18N(L"{count} s"), {{L"count", count}})
+                       : count + (minutes ? L" min" : L" s");
+    }
     if (r.stint <= 1)
         return length;
     const std::wstring stint = lang::trf(L"Stint {number}", {{L"number", std::to_wstring(r.stint)}});
@@ -187,77 +203,85 @@ std::vector<SessionRecord> load_sessions(const std::wstring& folder) {
     return out;
 }
 
-std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) {
+std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b, bool shown) {
     std::vector<std::wstring> out;
+    // A name or a value word as shown: in the launcher's language (each marked I18N where it is written), else English.
+    const auto L = [shown](const std::wstring& english) { return shown ? lang::tr(english) : english; };
     const auto values = [&](const std::wstring& label, const std::wstring& x, const std::wstring& y) {
         if (x != y)
-            out.push_back(label + L" " + x + L" → " + y);
+            out.push_back(L(label) + L" " + L(x) + L" → " + L(y));
     };
     const auto on_off = [&](const std::wstring& label, bool x, bool y) {
         if (x != y)
-            out.push_back(label + (y ? L" on" : L" off"));
+            out.push_back(shown ? lang::trf(y ? I18N(L"{setting} on") : I18N(L"{setting} off"), {{L"setting", L(label)}})
+                                : label + (y ? L" on" : L" off"));
     };
     if (a.eyeTracking != b.eyeTracking)
-        values(L"Foveated mode", a.eyeTracking ? L"Eye tracked" : L"Fixed", b.eyeTracking ? L"Eye tracked" : L"Fixed");
-    values(L"Periphery", percent(a.outer), percent(b.outer));
-    values(L"Focus density", percent(a.inner), percent(b.inner));
-    values(L"Object detail", percent(a.objectDetail), percent(b.objectDetail));
-    values(L"Sharpening", percent(a.sharpen), percent(b.sharpen));
-    values(L"Periphery texture match", percent(a.textureMatch), percent(b.textureMatch));
+        values(I18N(L"Foveated mode"), a.eyeTracking ? I18N(L"Eye tracked") : I18N(L"Fixed"),
+               b.eyeTracking ? I18N(L"Eye tracked") : I18N(L"Fixed"));
+    values(I18N(L"Periphery"), percent(a.outer), percent(b.outer));
+    values(I18N(L"Focus density"), percent(a.inner), percent(b.inner));
+    values(I18N(L"Object detail"), percent(a.objectDetail), percent(b.objectDetail));
+    values(I18N(L"Sharpening"), percent(a.sharpen), percent(b.sharpen));
+    values(I18N(L"Periphery texture match"), percent(a.textureMatch), percent(b.textureMatch));
     {
         const auto grade = [](const ColorGrade& g) {
             if (!g.on)
-                return std::wstring(L"Off");
+                return std::wstring(I18N(L"Off"));
             return color_exposure_text(g.exposure) + L", " + color_percent_text(g.brightness) + L" / " +
                    color_percent_text(g.contrast) + L" / " + color_percent_text(g.saturation);
         };
-        values(L"Color correction", grade(a.grade), grade(b.grade));
+        values(I18N(L"Colour correction"), grade(a.grade), grade(b.grade));
     }
     {
-        const auto eye = [](int v) { return std::wstring(v == 1 ? L"Left" : v == 2 ? L"Right" : L"None"); };
-        values(L"Eye off", eye(a.eyeOff), eye(b.eyeOff));  // a session with one eye off renders far less
+        const auto eye = [](int v) {
+            return std::wstring(v == 1 ? I18N(L"Left") : v == 2 ? I18N(L"Right") : I18N(L"None"));
+        };
+        values(I18N(L"Eye off"), eye(a.eyeOff), eye(b.eyeOff));  // a session with one eye off renders far less
     }
-    on_off(L"Runtime composition", a.nativeQuad != 0, b.nativeQuad != 0);
-    on_off(L"Crop", a.crop, b.crop);
+    on_off(I18N(L"Runtime composition"), a.nativeQuad != 0, b.nativeQuad != 0);
+    on_off(I18N(L"Crop"), a.crop, b.crop);
     if (a.crop && b.crop) {
-        values(L"Crop top", percent(a.cropTop), percent(b.cropTop));
-        values(L"Crop bottom", percent(a.cropBottom), percent(b.cropBottom));
-        values(L"Crop outer side", percent(a.cropOuter), percent(b.cropOuter));
-        values(L"Crop inner side", percent(a.cropInner), percent(b.cropInner));
+        values(I18N(L"Crop top"), percent(a.cropTop), percent(b.cropTop));
+        values(I18N(L"Crop bottom"), percent(a.cropBottom), percent(b.cropBottom));
+        values(I18N(L"Crop outer side"), percent(a.cropOuter), percent(b.cropOuter));
+        values(I18N(L"Crop inner side"), percent(a.cropInner), percent(b.cropInner));
     }
-    on_off(L"Helmet", a.helmet.on, b.helmet.on);
+    on_off(I18N(L"Helmet"), a.helmet.on, b.helmet.on);
     if (a.helmet.on && b.helmet.on) {
         if (a.helmet.detail != b.helmet.detail)
-            values(L"Helmet detail", a.helmet.detail ? L"Detail" : L"Performance", b.helmet.detail ? L"Detail" : L"Performance");
+            values(I18N(L"Helmet detail"), a.helmet.detail ? I18N(L"Detail") : I18N(L"Performance"),
+                   b.helmet.detail ? I18N(L"Detail") : I18N(L"Performance"));
         HelmetSettings x = a.helmet, y = b.helmet;
         x.detail = y.detail;
         if (!(x == y))
-            out.push_back(L"Helmet look");
+            out.push_back(L(I18N(L"Helmet look")));
     }
-    values(L"Focus width", percent(a.width), percent(b.width));
-    values(L"Focus height", percent(a.height), percent(b.height));
+    values(I18N(L"Focus width"), percent(a.width), percent(b.width));
+    values(I18N(L"Focus height"), percent(a.height), percent(b.height));
     if (!a.shape.custom && !b.shape.custom)
-        values(L"Corner radius", percent(a.corner), percent(b.corner));
-    values(L"Feather", percent(a.feather), percent(b.feather));
+        values(I18N(L"Corner radius"), percent(a.corner), percent(b.corner));
+    values(I18N(L"Feather"), percent(a.feather), percent(b.feather));
     if (a.eyeTracking && b.eyeTracking) {
-        values(L"Gaze offset", degrees(a.offset.gaze), degrees(b.offset.gaze));
-        values(L"Horizontal gaze offset", degrees(a.offset.gazeX), degrees(b.offset.gazeX));
-        values(L"Gaze dead-zone", gaze_deadzone_text(a.gazeDeadzone) + L"°", gaze_deadzone_text(b.gazeDeadzone) + L"°");
+        values(I18N(L"Gaze offset"), degrees(a.offset.gaze), degrees(b.offset.gaze));
+        values(I18N(L"Horizontal gaze offset"), degrees(a.offset.gazeX), degrees(b.offset.gazeX));
+        values(I18N(L"Gaze dead-zone"), gaze_deadzone_text(a.gazeDeadzone) + L"°", gaze_deadzone_text(b.gazeDeadzone) + L"°");
     } else if (!a.eyeTracking && !b.eyeTracking) {
-        values(L"Vertical position", degrees(a.offset.fixed), degrees(b.offset.fixed));
-        values(L"Horizontal position", degrees(a.offset.fixedX), degrees(b.offset.fixedX));
+        values(I18N(L"Vertical position"), degrees(a.offset.fixed), degrees(b.offset.fixed));
+        values(I18N(L"Horizontal position"), degrees(a.offset.fixedX), degrees(b.offset.fixedX));
     }
     if (a.shape.custom != b.shape.custom)
-        values(L"Focus shape", a.shape.custom ? L"Custom shape" : L"Rectangle", b.shape.custom ? L"Custom shape" : L"Rectangle");
+        values(I18N(L"Focus shape"), a.shape.custom ? I18N(L"Custom shape") : I18N(L"Rectangle"),
+               b.shape.custom ? I18N(L"Custom shape") : I18N(L"Rectangle"));
     else if (a.shape.custom && !(a.shape == b.shape))
-        out.push_back(L"Focus shape points");
-    on_off(L"Focus outline", a.outline, b.outline);
+        out.push_back(L(I18N(L"Focus shape points")));
+    on_off(I18N(L"Focus outline"), a.outline, b.outline);
     // Sim-QVFR's own DLSS (LMU), or AMD FSR in its place: the switch, then each option, by the DLSS card's names. The
     // DLL's folder isn't compared (which DLL, not a setting of the picture).
     const DlssSettings &e = a.dlss, &f = b.dlss;
     const auto upscaler = [](const DlssSettings& d) { return std::wstring(d.upscaler == 1 ? L"FSR" : L"DLSS"); };
     if (e.on && f.on && e.upscaler != f.upscaler)
-        values(L"Upscaler", upscaler(e), upscaler(f));
+        values(I18N(L"Upscaler"), upscaler(e), upscaler(f));
     on_off(upscaler(f), e.on, f.on);
     if (e.on && f.on) {
         const auto mode = [](const DlssSettings& d) {
@@ -265,38 +289,48 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
                                                 : kDlssFocusModes[dlss_choice_index(kDlssFocusModes, d.focusScale, true)].name);
         };
         if (e.focusScale != f.focusScale)  // by value: DLSS and FSR name the same mode differently (DLAA, Native AA)
-            values(L"Focus views", mode(e), mode(f));
-        values(L"Focus preset", kDlssFocusPresets[dlss_choice_index(kDlssFocusPresets, e.focusPreset)].name,
+            values(I18N(L"Focus views"), mode(e), mode(f));
+        values(I18N(L"Focus preset"), kDlssFocusPresets[dlss_choice_index(kDlssFocusPresets, e.focusPreset)].name,
                kDlssFocusPresets[dlss_choice_index(kDlssFocusPresets, f.focusPreset)].name);
-        values(L"Periphery preset", kDlssEyePresets[dlss_choice_index(kDlssEyePresets, e.eyePreset)].name,
+        values(I18N(L"Periphery preset"), kDlssEyePresets[dlss_choice_index(kDlssEyePresets, e.eyePreset)].name,
                kDlssEyePresets[dlss_choice_index(kDlssEyePresets, f.eyePreset)].name);
-        values(L"Texture sharpening",
+        values(I18N(L"Texture sharpening"),
                kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, e.textureSharpening, true)].name,
                kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, f.textureSharpening, true)].name);
-        on_off(L"Other cars’ motion", e.carVectors, f.carVectors);
+        on_off(I18N(L"Other cars’ motion"), e.carVectors, f.carVectors);
         if (e.carVectors && f.carVectors)
-            values(L"Cars’ motion from",
+            values(I18N(L"Cars’ motion from"),
                    kDlssCarMotionSources[dlss_choice_index(kDlssCarMotionSources, e.carMotion)].name,
                    kDlssCarMotionSources[dlss_choice_index(kDlssCarMotionSources, f.carMotion)].name);
-        values(L"Light glow", kDlssLightGlow[dlss_choice_index(kDlssLightGlow, e.lightGlow, true)].name,
+        values(I18N(L"Light glow"), kDlssLightGlow[dlss_choice_index(kDlssLightGlow, e.lightGlow, true)].name,
                kDlssLightGlow[dlss_choice_index(kDlssLightGlow, f.lightGlow, true)].name);
     }
     // DLSS-NR on those views: the switch, and one line for its options (preset, style, the sliders, the periphery).
-    on_off(L"Use DLSS-NR", a.nr.on, b.nr.on);
+    on_off(I18N(L"Use DLSS-NR"), a.nr.on, b.nr.on);
     if (a.nr.on && b.nr.on) {
         NrSettings x = a.nr;
         x.folder = b.nr.folder;
         if (!(x == b.nr))
-            out.push_back(L"DLSS-NR options");
+            out.push_back(L(I18N(L"DLSS-NR options")));
     }
-    on_off(L"Main thread’s own core", a.cpuIsolateMain, b.cpuIsolateMain);  // CPU boost: the main thread's frame time
-    on_off(L"Turbo mode", a.turbo, b.turbo);
+    on_off(I18N(L"Main thread’s own core"), a.cpuIsolateMain, b.cpuIsolateMain);  // CPU boost: the main thread's frame time
+    on_off(I18N(L"Turbo mode"), a.turbo, b.turbo);
     return out;
 }
 
-std::wstring changes_text(const std::vector<std::wstring>& changes, size_t max) {
+std::wstring changes_text(const std::vector<std::wstring>& changes, size_t max, bool inLanguage) {
     std::wstring text;
     const size_t shown = std::min(changes.size(), std::max<size_t>(max, 1));
+    if (inLanguage) {  // the language's "and": "{list} and {last}", "{list} and {count} more"
+        for (size_t i = 0; i + 1 < shown; ++i)
+            text += (i == 0 ? L"" : L", ") + changes[i];
+        if (shown == changes.size())
+            return shown == 1 ? changes[0] : lang::trf(I18N(L"{list} and {last}"), {{L"list", text}, {L"last", changes[shown - 1]}});
+        text += (shown > 1 ? L", " : L"") + changes[shown - 1];
+        const long long more = static_cast<long long>(changes.size() - shown);
+        return lang::trn(more, L"{list} and {count} more", L"{list} and {count} more",
+                         {{L"list", text}, {L"count", std::to_wstring(more)}});
+    }
     for (size_t i = 0; i < shown; ++i) {
         const bool last = i + 1 == shown && shown == changes.size();
         text += (i == 0 ? L"" : last ? L" and " : L", ") + changes[i];
@@ -320,12 +354,15 @@ int other_kind_session(const std::vector<SessionRecord>& records, size_t index) 
     return -1;
 }
 
-std::wstring difference_text(const SessionRecord& now, const SessionRecord& before) {
+std::wstring difference_text(const SessionRecord& now, const SessionRecord& before, bool shown) {
     std::wstring text;
     if (now.fps > 0 && before.fps > 0)
         text = signed_number(now.fps - before.fps, 1, L" fps");
-    if (now.frameP90 > 0 && before.frameP90 > 0)
-        text += (text.empty() ? L"" : L", ") + std::wstring(L"90th percentile ") + signed_number(now.frameP90 - before.frameP90, 2, L" ms");
+    if (now.frameP90 > 0 && before.frameP90 > 0) {
+        const std::wstring ms = signed_number(now.frameP90 - before.frameP90, 2, L" ms");
+        text += (text.empty() ? L"" : L", ") +
+                (shown ? lang::trf(I18N(L"90th percentile {ms}"), {{L"ms", ms}}) : std::wstring(L"90th percentile ") + ms);
+    }
     return text;
 }
 

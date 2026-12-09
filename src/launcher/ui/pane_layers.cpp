@@ -54,7 +54,29 @@ std::wstring friendly_layer(const std::string& name, const std::wstring& manifes
             return label;
     if (name.empty())
         return std::filesystem::path(manifest).filename().wstring();
-    return widen(name);
+    // Another: its own part of the name, without "XR_APILAYER_" and the vendor, in words ("XR_APILAYER_NOVENDOR_OBSMirror"
+    // -> "OBS Mirror"); the registered name stays in the tooltip where it is listed.
+    std::string own = name;
+    if (_strnicmp(own.c_str(), "XR_APILAYER_", 12) == 0) {
+        own.erase(0, 12);
+        if (const size_t vendor = own.find('_'); vendor != std::string::npos && vendor + 1 < own.size())
+            own.erase(0, vendor + 1);
+    }
+    std::wstring out;
+    for (size_t i = 0; i < own.size(); ++i) {
+        const char c = own[i], prev = i ? own[i - 1] : ' ', next = i + 1 < own.size() ? own[i + 1] : ' ';
+        if (c == '_' || c == '-') {
+            out += L' ';
+            continue;
+        }
+        // a word starts at a capital after a small letter ("ObsMirror"), or at the last capital of a run ("OBSMirror")
+        if (i && isupper(static_cast<unsigned char>(c)) &&
+            (islower(static_cast<unsigned char>(prev)) || (isupper(static_cast<unsigned char>(prev)) && islower(static_cast<unsigned char>(next)))) &&
+            !out.empty() && out.back() != L' ')
+            out += L' ';
+        out += static_cast<wchar_t>(static_cast<unsigned char>(c));
+    }
+    return out.empty() ? widen(name) : out;
 }
 
 // The launcher's profile changes in the ini, then the plan is read again.
@@ -176,15 +198,24 @@ Card layers_card() {
     c.body = [](Body& b) {
         // What loads, in a line; the list, its order and Windows' own list behind a More (for troubleshooting).
         int below = 0;
-        std::wstring names;
+        std::wstring names, raw;
         for (const PlannedLayer& l : app.layerPlan.layers)
             if (l.on) {
                 names += (below++ ? L", " : L"") + friendly_layer(l.name);
+                raw += (raw.empty() ? L"" : L", ") + widen(l.name);
             }
-        b.note(below == 0   ? trf(L"No other VR add-ons load with {game} from here.", {{L"game", short_name()}})
-                            : trn(below, L"{count} other VR add-on loads with {game} from here: {names}.",
-                                  L"{count} other VR add-ons load with {game} from here: {names}.",
-                                  {{L"count", std::to_wstring(below)}, {L"game", short_name()}, {L"names", names}}));
+        const std::wstring line = below == 0 ? trf(L"No other VR add-ons load with {game} from here.", {{L"game", short_name()}})
+                                             : trn(below, L"{count} other VR add-on loads with {game} from here: {names}.",
+                                                   L"{count} other VR add-ons load with {game} from here: {names}.",
+                                                   {{L"count", std::to_wstring(below)}, {L"game", short_name()}, {L"names", names}});
+        // Their names as people know them; the names OpenXR registers them under in the line's tooltip.
+        const float lh = app.canvas.measure_height(line, t::kCallout, b.width());
+        b.custom(lh, [line, lh, raw](const Rect& r) {
+            reader_text(r, line);
+            app.canvas.text(line, t::kCallout, {r.x, r.y, r.w, lh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
+            if (!raw.empty())
+                app.hits.push_back({kNone, r, -1, trf(L"As OpenXR lists them: {names}", {{L"names", raw}})});
+        });
         b.more(tr(kLayersMore), {tr(L"Layers for"), tr(L"Load order, nearest the game first"), tr(L"A frame’s path")},
                [](Body& b) {
             b.segments(kLayerProfile, tr(L"Layers for"), {tr(kLayerProfileNames[0]), tr(kLayerProfileNames[1])},

@@ -46,7 +46,7 @@ struct Key {
 bool counted(Ctl id) { return id == kNone || id == kText; }
 
 bool listed(const Hit& h) {
-    if (h.r.w <= 0 || h.r.h <= 0 || h.id == kHelpIcon)
+    if (h.r.w <= 0 || h.r.h <= 0 || h.id == kHelpIcon || h.id == kScrollbar)  // a scrollbar: the pointer's only
         return false;
     if (h.id == kNone)
         return !h.tip.empty();
@@ -85,7 +85,10 @@ std::vector<Key> element_keys() {
     std::vector<Key> region[3];
     const bool modal = app.sheet.open || app.panel != PanelKind::None;
     each_hit([&region, modal](const Hit& h, const Key& k) {
-        const int r = modal ? 2 : h.r.x < rail_width() ? 0 : h.r.bottom() <= t::kTopbarHeight + 1 ? 1 : 2;
+        // The page's own controls are the page's wherever the scroll put them (one scrolled under the top bar too).
+        const size_t index = static_cast<size_t>(&h - app.hits.data());
+        const bool page = index >= app.pageHitsBegin && index < app.pageHitsEnd;
+        const int r = modal || page ? 2 : h.r.x < rail_width() ? 0 : h.r.bottom() <= t::kTopbarHeight + 1 ? 1 : 2;
         if (std::find(region[r].begin(), region[r].end(), k) == region[r].end())
             region[r].push_back(k);
         return true;
@@ -107,6 +110,12 @@ const Hit* find_hit(const Key& k) {
 
 // The label of the row the hit sits in: the smallest drawn label's rect holding its centre (shown rows only).
 std::wstring row_label(const Hit& h) {
+    // Outside a panel or sheet, a control of the window's own (the top bar, the page strip, the rail) has no row: the
+    // page's rows scrolled under it don't name it.
+    const bool modal = app.sheet.open || app.panel != PanelKind::None;
+    const size_t index = static_cast<size_t>(&h - app.hits.data());
+    if (!modal && index < app.hits.size() && (index < app.pageHitsBegin || index >= app.pageHitsEnd))
+        return L"";
     const float cx = h.r.x + h.r.w / 2, cy = h.r.y + h.r.h / 2;
     const DrawnLabel* best = nullptr;
     for (const DrawnLabel& d : app.drawnLabels)
@@ -150,7 +159,7 @@ std::wstring own_name(const Hit& h) {
     case kSettings: return tr(L"Settings");
     case kSupport: return tr(L"Support Sim-QVFR on Ko-fi");
     case kDiscord: return tr(L"Sim-QVFR’s Discord server");
-    case kPanelClose: return tr(L"Close");
+    case kPanelClose: return h.option == 1 && !h.name.empty() ? h.name : std::wstring(tr(L"Close"));  // option 1: its Done
     case kCardMenu:
         return h.option >= 0 && h.option < static_cast<int>(app.cardTitles.size())
                    ? trf(L"{card} card menu", {{L"card", app.cardTitles[static_cast<size_t>(h.option)]}})

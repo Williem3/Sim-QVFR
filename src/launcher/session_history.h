@@ -40,8 +40,9 @@ std::wstring sessions_folder(const std::wstring& settingsIni);
 std::wstring session_id(const std::wstring& log);
 // A record's id: the session's, with "-s02" on for its second stint on (record files sort newest first by name).
 std::wstring session_record_id(const SessionInfo& session);
-// "Stint 2 · 6 min", "4 min", "45 s": a record's stint and length for the lists (empty: neither known).
-std::wstring stint_text(const SessionRecord& record);
+// "Stint 2 · 6 min", "4 min", "45 s": a record's stint and length for the lists (empty: neither known). `shown`: in the
+// launcher's language (the lists); else English (the copied summary, a report). The same `shown` below.
+std::wstring stint_text(const SessionRecord& record, bool shown = false);
 // The run folder's copy of the ini for a session's log (logs\run-<stamp>\sim-qvfr.ini), where the launch wrote the
 // game's id; empty if `log` isn't a session log.
 std::wstring session_run_ini(const std::wstring& log);
@@ -58,9 +59,9 @@ std::vector<SessionRecord> load_sessions(const std::wstring& folder);
 
 // What changed from `before` to `after` that a session can measure, in the panes' order: "Outer 50% → 40%",
 // "Crop on". Empty: nothing.
-std::vector<std::wstring> setting_changes(const Settings& before, const Settings& after);
+std::vector<std::wstring> setting_changes(const Settings& before, const Settings& after, bool shown = false);
 // The first `max` changes as one phrase: "Outer 50% → 40%, Inner 100% → 120% and 2 more".
-std::wstring changes_text(const std::vector<std::wstring>& changes, size_t max = 3);
+std::wstring changes_text(const std::vector<std::wstring>& changes, size_t max = 3, bool shown = false);
 
 // The record before records[index] (newest first) of the same game and kind (with QVFR or without); -1: none.
 int previous_session(const std::vector<SessionRecord>& records, size_t index);
@@ -68,7 +69,7 @@ int previous_session(const std::vector<SessionRecord>& records, size_t index);
 // it, and the other way round); -1: none.
 int other_kind_session(const std::vector<SessionRecord>& records, size_t index);
 // How `now` differs from `before`: "+6.0 fps, 90th percentile −1.20 ms" (the minus sign U+2212).
-std::wstring difference_text(const SessionRecord& now, const SessionRecord& before);
+std::wstring difference_text(const SessionRecord& now, const SessionRecord& before, bool shown = false);
 // The comparison as a line: "vs previous: +6.0 fps, 90th percentile −1.20 ms, after Outer 50% → 40%". `label`: "vs
 // previous", "vs without QVFR".
 std::wstring comparison_text(const std::wstring& label, const SessionRecord& now, const SessionRecord& before);

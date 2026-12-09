@@ -58,7 +58,7 @@ std::wstring note_text(const SettingsUpgrade& u) {
                                   {{L"setting", tr(v.label.c_str())}, {L"value", v.was}, {L"now", v.now}});
     }
     if (!u.played.empty() && app.pickerOpen)
-        text += L"\n\n" + std::wstring(tr(L"Choose Games has the games you used ticked; nothing installs until you say so."));
+        text += L"\n\n" + std::wstring(tr(L"Choose games has the games you used ticked; nothing installs until you say so."));
     if (!u.backup.empty())
         text += L"\n\n" + trf(L"The settings as they were are backed up in {folder}.", {{L"folder", u.backup}});
     return text;
@@ -73,7 +73,7 @@ bool show_note(std::function<void()> then) {
     s.title = tr(L"Your settings came along");
     s.text = note_text(u);
     s.width = 520;
-    s.buttons = {tr(L"Open Backup Folder"), tr(L"OK")};
+    s.buttons = {tr(L"Open the backup folder"), tr(L"OK")};
     s.cancel = 1;
     s.done = [backup = u.backup, then](int button, const std::wstring&) {
         clear_upgrade_note(app.ini);  // shown: not again
@@ -160,7 +160,7 @@ bool show_settings_upgrade_note(std::function<void()> then) {
     s.title = tr(L"Used Sim-QVFR 1.2 before?");
     s.text = tr(L"Bring its settings, saved profiles and each game’s own settings over from its folder. That folder stays "
                 L"as it is. You can also do this later: Settings, Import from Sim-QVFR 1.2.");
-    s.buttons = {tr(L"Not Now"), tr(L"Import…")};
+    s.buttons = {tr(L"Not now"), tr(L"Import…")};
     s.cancel = 0;
     s.done = [then](int button, const std::wstring&) {
         // Answered: not asked again. Written here, not when shown, so a launcher closed before an answer asks again.

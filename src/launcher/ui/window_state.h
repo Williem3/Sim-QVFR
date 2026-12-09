@@ -196,8 +196,8 @@ enum Ctl {
     kModsCheck, kModsAdd, kGoStable, kImportSettings, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
     // A mod's Details… (its window over the Settings panel: pane_mods.cpp show_details).
     kModDetails0, kModDetailsLast = kModDetails0 + 7,
-    // The Details window's own: close (and Done), Technical details, Copy the hash, Show in Explorer, View Source,
-    // Remove Mod…, Approve…, Open on the Game tab.
+    // The Details window's own: close (and Done), Technical details, Copy the hash, Show in Explorer, View source,
+    // Remove mod…, Approve…, Open on the Game tab.
     kModDetailClose, kModDetailTech, kModDetailCopy, kModDetailFolder, kModDetailSource, kModDetailRemove, kModDetailApprove,
     kModDetailSettings,
     // The game picker (game_picker_ui.cpp, a nightly's first start): a mod's tick and its Retry (+ its row), Select found
@@ -205,8 +205,14 @@ enum Ctl {
     // and Go back (+ its row).
     kPickerTick0, kPickerTickLast = kPickerTick0 + 15, kPickerRetry0, kPickerRetryLast = kPickerRetry0 + 15,
     kPickerSelectFound, kPickerSkip, kPickerInstall, kPickerRetryIndex,
-    kMoreInstall0, kMoreInstallLast = kMoreInstall0 + 15, kMoreRestore0, kMoreRestoreLast = kMoreRestore0 + 15
+    kMoreInstall0, kMoreInstallLast = kMoreInstall0 + 15, kMoreRestore0, kMoreRestoreLast = kMoreRestore0 + 15,
+    // A scrollbar (controls.cpp scroll_marks; option: its ScrollTarget): its thumb dragged, its track clicked a page on.
+    // The pointer's only: the wheel and the keyboard scroll as ever, and a screen reader isn't shown it.
+    kScrollbar
 };
+
+// What a scrollbar scrolls: the page, the open panel, a mod's Details over the Settings panel.
+enum ScrollTarget { kScrollPage, kScrollPanel, kScrollDetails, kScrollTargets };
 
 // A panel (panels.cpp): a modal card over the dimmed window for what doesn't fit a card.
 enum class PanelKind { None, Report, Color, Profiles, About, Settings };
@@ -312,7 +318,7 @@ inline constexpr UINT kCaptureMs = 30;
 // The hotkeys' names, in HotkeyAction's order.
 inline constexpr const wchar_t* kHotkeyLabels[kHotkeyActions] = {
     I18N(L"Open or close"), I18N(L"Up"),          I18N(L"Down"),        I18N(L"Left"),         I18N(L"Right"),
-    I18N(L"Overlay"),       I18N(L"Helmet visor"), I18N(L"CPU capture"), I18N(L"Frame capture"), I18N(L"Stock / QVFR"),
+    I18N(L"Overlay"),       I18N(L"Helmet visor"), I18N(L"CPU capture"), I18N(L"Frame capture"), I18N(L"QVFR on / off, to compare"),
     I18N(L"Clock")};
 
 struct Hit {
@@ -477,6 +483,9 @@ struct App {
     std::wstring error;
     float scroll = 0, scrollMax = 0;
     Rect scrollArea;
+    // The hits the page's content pushed this frame ([begin, end) in hits): a screen reader reads them as the page's,
+    // wherever the scroll put them (under the top bar too), and only they take a row's label from the page's labels.
+    size_t pageHitsBegin = 0, pageHitsEnd = 0;
     // Report an issue: the kind (kIssueKinds) and the description, a native multi-line edit over the canvas
     // at reportEditRect (empty when this frame drew none), with its font and background brush.
     int reportKind = 0;
@@ -656,6 +665,18 @@ struct App {
     int modDetail = -1;           // the mod whose Details are open over the Settings panel (pane_mods.cpp); -1 none
     bool modDetailTech = false;   // its Technical details shown
     float modDetailScroll = 0, modDetailScrollMax = 0;
+    // The scrollbars as last drawn (scroll_marks), by ScrollTarget: the view, the thumb's top and height, the length it
+    // travels; and the one being dragged (-1 none), where the pointer holds its thumb.
+    struct ScrollBar {
+        Rect view;
+        float thumbY = 0, thumbH = 0, top = 0, travel = 0;
+    } scrollBars[kScrollTargets];
+    int scrollDrag = -1;
+    float scrollGrab = 0;
+    // An open panel's (or a mod's Details') controls as drawn, before its clip dropped those scrolled out of sight: its
+    // Tab order reaches them all (focus_order), scrolling the one it reaches into view.
+    std::vector<Hit> panelStops;
+    size_t panelStopsBegin = 0, panelStopsEnd = 0;  // its scrolled content's in it (the rest: its header and footer)
     std::wstring modsMessage;
     int modsTone = 3;
     bool lmuGameRead = false;
@@ -770,6 +791,18 @@ struct OwnHelpOnly {
 const wchar_t* help_for(const std::wstring& label);
 // shell.cpp: `text` cut to `w` in `style` with an ellipsis when it doesn't fit.
 std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w);
+// `text` in lines of at most `w` in `style`: broken at spaces or after a hyphen, or inside a word longer than a line (and
+// in CJK, which has none). One line when it fits.
+// A line broken at a separator (" · ") doesn't show it: the next line never starts with a lone "·".
+std::vector<std::wstring> break_lines(const std::wstring& text, const t::TypeStyle& style, float w);
+// A summary of parts joined by " · " ("Eye tracked · Periphery 40% · Focus 129%") in lines of at most `w` (joined by
+// "\n"), broken between its parts rather than inside one: a part that fits on a line by itself stays whole, a longer one
+// breaks between its words; where a line breaks, its separator isn't drawn; the parts joined with one spacing (" · ").
+// Without a separator, `text` as it is. Drawn only: what is read keeps the line as it is.
+std::wstring part_lines(const std::wstring& text, const t::TypeStyle& style, float w);
+// `style`, or a size smaller when one of `text`'s words (a long German compound) is wider than `w` in it: a label shrinks
+// a step before a word of it is split.
+t::TypeStyle fit_words(const std::wstring& text, const t::TypeStyle& style, float w);
 void help_icon(const std::wstring& label, float x, float y);
 void help_tip();
 
@@ -784,6 +817,10 @@ void create_sheet_edit();
 void refresh_layers(bool keepDraft = true);
 int layer_rows();
 std::wstring friendly_layer(const std::string& name, const std::wstring& manifest = {});
+// pane_diagnostics.cpp: what limited a session's frame (SessionInfo::limited, the layer's words) in plain words.
+std::wstring limited_text(const std::wstring& reason);
+// overview.cpp: a session's time ("2026-11-12 14:35") as the launcher shows it ("12 Nov, 14:35").
+std::wstring short_time(const std::wstring& time);
 void edit_launcher_layers(const std::function<void(LauncherLayers&)>& change);
 void toggle_layer(int i);
 void move_layer(int i, int step);
@@ -920,7 +957,7 @@ bool game_picker_press(Ctl id, int option);
 void close_game_picker(bool skipped);
 // The picker opened again on request (Launch with no game yet): the same window, picked already set.
 void open_game_picker();
-// Settings > Mods' "More games from Sim-QVFR": the mods index read once a session (or again on Check for Updates), the
+// Settings > Mods' "More games from Sim-QVFR": the mods index read once a session (or again on Check for updates), the
 // group drawn into the Settings panel.
 void read_games_index();
 // The rows again from the index last read (a mod installed, removed or gone back), without reading it again.

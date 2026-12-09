@@ -74,7 +74,7 @@ std::wstring where(const SearchEntry& e) {
     if (!e.section.empty() && e.section != e.label)
         s += L" › " + e.section;
     if (!e.hiddenBy.empty())
-        s += L"  ·  " + trf(L"shows with {setting}", {{L"setting", e.hiddenBy}});
+        s += L" · " + trf(L"shows with {setting}", {{L"setting", e.hiddenBy}});
     return s;
 }
 

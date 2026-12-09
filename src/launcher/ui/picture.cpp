@@ -170,9 +170,15 @@ Card resolution_card() {
                        L"focus size. Higher applies at the next launch.",
                        {{L"periphery", std::to_wstring(launch.outer) + L"%"},
                         {L"density", std::to_wstring(density) + L"%"}}));
-        } else {
-            b.note(tr(L"Live changes go down from what you launch with, and back up to it: launch with your highest "
-                      L"settings, then lower them in the headset."));
+        } else {  // how live changes work, and Auto-fit: behind Show details, so the sliders lead the card
+            b.more(tr(L"details"), {}, [](Body& m) {
+                m.note(tr(L"Live changes go down from what you launch with, and back up to it: launch with your highest "
+                          L"settings, then lower them in the headset."));
+                if (auto_fit_game())
+                    m.note(tr(L"In the headset, Auto-fit to headset rate sets these and the focus size to fill your GPU’s "
+                              L"frame budget while you drive (Right starts it, Left undoes it)."));
+            });
+            return;
         }
         if (auto_fit_game())
             b.note(tr(L"In the headset, Auto-fit to headset rate sets these and the focus size to fill your GPU’s "
@@ -194,12 +200,12 @@ Card resolution_card() {
 // Colour correction (quad/color_grade.h): the headset image's exposure, brightness, contrast and saturation, the
 // periphery and the focus views alike; the headset menu's Color page holds the same.
 Card color_card() {
-    Card c{Tab::Picture, tr(L"Color"), Applies::Live};
+    Card c{Tab::Picture, tr(L"Colour"), Applies::Live};
     c.body = [](Body& b) {
         const ColorGrade& g = app.s.grade;
-        b.toggle(kGradeOn, tr(L"Color correction"), g.on,
+        b.toggle(kGradeOn, tr(L"Colour correction"), g.on,
                  g.on ? tr(L"The headset image’s exposure, brightness, contrast and saturation.") : tr(L"Off"));
-        b.reveal(kGradeOn, g.on, tr(L"Color correction"),
+        b.reveal(kGradeOn, g.on, tr(L"Colour correction"),
                  {tr(L"Exposure"), tr(L"Brightness"), tr(L"Contrast"), tr(L"Saturation")}, [](Body& r) {
             const ColorGrade& cg = app.s.grade;
             r.slider({kGradeExposure, tr(L"Exposure"), cg.exposure, L" EV", L"", true});
@@ -237,7 +243,7 @@ Card night_cars_card() {
         b.reveal(kNightOn, l.on && !flowOff, tr(L"Game Lighting Enhancement"),
                  {tr(L"Quality"), tr(L"Fill light"), tr(L"Ambient occlusion"), tr(L"Highlights"), tr(L"Paint gloss"),
                   tr(L"Smoothing"), tr(L"Floodlight shadows"), tr(L"Paint detail"), tr(L"Lacquer reflections"),
-                  tr(L"Headlight highlights"), tr(L"Shadows on the ground"), tr(L"Night vision color")},
+                  tr(L"Headlight highlights"), tr(L"Shadows on the ground"), tr(L"Night vision colour")},
                  [](Body& r) {
             const CarLighting& cl = app.s.carLight;
             std::vector<std::wstring> items;
@@ -256,7 +262,7 @@ Card night_cars_card() {
                      tr(L"Other cars’ headlights shine on the paint as the floodlights do."));
             r.toggle(kNightGround, tr(L"Shadows on the ground"), cl.ground,
                      tr(L"The cars’ shadows on the track and walls around them."));
-            r.toggle(kNightVision, tr(L"Night vision color"), cl.nightVision,
+            r.toggle(kNightVision, tr(L"Night vision colour"), cl.nightVision,
                      tr(L"The dark loses its colour and turns a little blue, as eyes see at night."));
             r.note(tr(L"Quality sets how finely each effect is worked out, not which are on: Low takes a quarter to a "
                       L"third less GPU time than High. Game Lighting Enhancement itself starts at the next launch; "
@@ -271,7 +277,7 @@ Card night_cars_card() {
 
 void outline_color_row(Body& b) {
     b.custom(32, [](const Rect& r) {
-        const std::wstring label = tr(L"Outline color");
+        const std::wstring label = tr(L"Outline colour");
         const float sw = segmented_width();
         // Cut with an ellipsis before the help icon and the segments (help, hits and labels keep the full text).
         const float labelW = std::max(0.0f, std::min(r.w / 2, r.w - sw - 30));
@@ -372,7 +378,7 @@ Card foveation_card() {
         b.divider();
         b.toggle(kOutline, tr(L"Show focus outline"), s.outline,
                  s.outline ? tr(L"Its edge in the headset, to see where it is.") : tr(L"Off"));
-        b.reveal(kOutline, s.outline, tr(L"Show focus outline"), {tr(L"Outline color")}, outline_color_row);
+        b.reveal(kOutline, s.outline, tr(L"Show focus outline"), {tr(L"Outline colour")}, outline_color_row);
     };
     c.reset = [](Settings& s) {
         const Settings d;
@@ -414,8 +420,14 @@ Card regulator_card() {
                  r.requireGpuBusy ? tr(L"Lower only while GPU load is at least 90%.") : tr(L"Use GPU frame time alone."));
         b.sliders({kRegDecrease, tr(L"Lower above"), r.decreaseAbove, L" ms", L"", true},
                   {kRegIncrease, tr(L"Raise below"), r.increaseBelow, L" ms", L"", true});
-        b.sliders({kRegLowerFrames, tr(L"Frames before lowering"), r.lowerFrames, L" frames"},
-                  {kRegRaiseFrames, tr(L"Frames before raising"), r.raiseFrames, L" frames"});
+        // A count of frames, in the language's own word and form ("1 frame", "50 frames").
+        const auto frames = [](int n) {
+            return trn(n, L"{count} frame", L"{count} frames", {{L"count", std::to_wstring(n)}});
+        };
+        b.sliders({.id = kRegLowerFrames, .label = tr(L"Frames before lowering"), .value = r.lowerFrames, .unit = L"",
+                   .text = frames(r.lowerFrames)},
+                  {.id = kRegRaiseFrames, .label = tr(L"Frames before raising"), .value = r.raiseFrames, .unit = L"",
+                   .text = frames(r.raiseFrames)});
         b.note(r.increaseBelow > r.decreaseAbove
                    ? tr(L"Raise below is held at Lower above: nothing is raised while the frames are over the limit.")
                    : r.on() ? tr(L"GPU time of the eye passes per frame, as the log’s scene span. Between the two limits nothing changes.")
