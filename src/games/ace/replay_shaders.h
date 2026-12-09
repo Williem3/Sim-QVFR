@@ -277,7 +277,7 @@ constexpr char kShadowShader[] = R"(
 // (2026-12-09 fix4 run R dumps).
 cbuffer Normals : register(b0) { float4 nrm[256]; };
 cbuffer Shadow : register(b1) { float4 shd[256]; };
-cbuffer Params : register(b2) { float box; uint mode; uint eye; float fw; float fh; float boxY; float4 gaze; };  // gaze: value 8
+cbuffer Params : register(b2) { float box; uint mode; uint eye; float fw; float fh; float boxY; uint camRows; uint pad; float4 gaze; };  // gaze: value 8
 RWByteAddressBuffer dst : register(u0);
 #if ACE_010
 static const uint kLeftInv = 16, kRightInv = 20;
@@ -328,6 +328,13 @@ uint inv_block(uint i, out bool right) {
     if (i == 3) v = v - ox * shd[0] - oy * shd[1];
 #if ACE_010
     if (i == 101) v.xy = float2(2 * fw, fh);  // the deferred shadow target's size (ours: both focus views, full size)
+    // The eye's camera block (88 position, 89-92 view, 93-96 viewProjection, rows the outputs x, y, z, w; 97-100 its
+    // inverse, columns the inputs NDC x, y, depth, 1; 101 the target size): the projection to the focus view's NDC (ndc'
+    // = (ndc - C) / box, C = -(ox, oy)) and the inverse from it (ndc = box ndc' + C). camRows (replay_shadow_cam): bit 0
+    // the inverse, bit 1 the projection.
+    if ((camRows & 2) != 0 && i == 93) v = (v + ox * shd[96]) / box;
+    if ((camRows & 2) != 0 && i == 94) v = (v + oy * shd[96]) / boxY;
+    if ((camRows & 1) != 0 && i >= 97 && i <= 100) v = float4(v.x * box, v.y * boxY, v.z, v.w - ox * v.x - oy * v.y);
 #endif
     dst.Store4(i * 16, asuint(v));
 }

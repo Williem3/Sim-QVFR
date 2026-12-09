@@ -111,6 +111,7 @@ struct ReplayFocusSettings {
     bool recordTiming = false;    // replay_record_timing=1 (diagnostic): where the CPU time recording the focus scene
                                   // replays goes (lock wait, work under the lock, setup, re-emission, its sky checks,
                                   // Close), logged every 900 frames at debug level ("replay record:")
+    uint32_t shadowCam = 3;       // replay_shadow_cam (ACE 0.10): the shadow pass's camera rows remapped, bit 0 the inverse, bit 1 the projection
     uint32_t constDump = 0;       // replay_const_dump: dump frames of ACE's raw root-1 constants (replay_const_dump.cpp)
     uint64_t constDumpFirst = 3600;  // replay_const_dump_first: the first of them
     int diagMode = 0;            // replay_diag value (2: our MSAA refraction source only before samples 1, 3, ...)

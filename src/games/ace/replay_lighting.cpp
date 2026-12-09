@@ -972,10 +972,10 @@ void focus_shadow_record(List* gameList, const Stream& s) {
                 focus.shadowFw = fw;
                 focus.shadowFh = fh;
                 focus.shadowFull = full;
-                logd("replay focus: shadow: our normals %ux%u, deferred shadow %ux%u at bindless %u (%s, as ACE's: its draw's viewport %.0fx%.0f of the eye's %ux%u)",
+                logd("replay focus: shadow: our normals %ux%u, deferred shadow %ux%u at bindless %u (%s, as ACE's: its draw's viewport %.0fx%.0f of the eye's %ux%u; camera rows remapped %u)",
                      2 * fw, fh, full ? 2 * fw : fw, full ? fh : (fh + 1) / 2, focus.slotFirst + 15 - focus.baseIndex,
                      full ? "the focus views' full size" : "half size", s.shadowDraws[0].viewport.Width,
-                     s.shadowDraws[0].viewport.Height, twin->eyeW, twin->eyeH);
+                     s.shadowDraws[0].viewport.Height, twin->eyeW, twin->eyeH, focus.settings.shadowCam);
             }
         }
         if (!focus.shadowBroken)
@@ -1012,6 +1012,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         std::memcpy(&p[3], &ffw, 4);
         std::memcpy(&p[4], &ffh, 4);
         p[5] = boxYBits;
+        p[6] = focus.settings.shadowCam;  // (ACE 0.10: the shadow pass's camera rows, kShadowShader camRows)
         std::memcpy(&p[8], focus.gazeOffset, sizeof(focus.gazeOffset));
         l->SetComputeRootConstantBufferView(1, k == 0 ? normalsPass->cbv2 : s.shadowDraws[k - 1].cbv);
         l->SetComputeRoot32BitConstants(2, 12, p, 0);

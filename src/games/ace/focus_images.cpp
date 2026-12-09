@@ -64,6 +64,7 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.rightAtmo = read_uint(ini, L"replay_right_atmo", 1) != 0;
     f.rightOwn = read_uint(ini, L"replay_right_eye_own", 0) != 0;
     f.rightSkyFog = static_cast<int>(std::min(2u, read_uint(ini, L"replay_right_sky_fog", 1)));
+    f.shadowCam = std::min(3u, read_uint(ini, L"replay_shadow_cam", 3));
     f.constDump = std::min(4u, read_uint(ini, L"replay_const_dump", 0));
     f.constDumpFirst = std::max(1u, read_uint(ini, L"replay_const_dump_first", 3600));
     f.diagMode = static_cast<int>(read_uint(ini, L"replay_diag", 0));
