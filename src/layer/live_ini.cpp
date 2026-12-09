@@ -1,4 +1,4 @@
-// Live settings: re-reading sim-qvfr.ini while the game runs (on the ini worker), applying them, and
+﻿// Live settings: re-reading sim-qvfr.ini while the game runs (on the ini worker), applying them, and
 // writing the menu's changes back.
 #include <algorithm>
 #include <chrono>
@@ -175,6 +175,19 @@ void live_apply(const LiveSettings& l) {
         if (experiment.replayCompose)
             if (FocusImages* images = focus_images())
                 images->set_stock(stock);
+    }
+    // focus_layer_alpha (the headset menu's Focus layer edge): applied when the ini's value changes, so a Ctrl+Alt+A pick
+    // (views4_submit) holds until then; unset leaves the runtime's choice (focus_layer_alpha_for_runtime).
+    if (experiment.focusLayer && l.focusLayerAlpha != experiment.focusLayerAlphaIni) {
+        experiment.focusLayerAlphaIni = l.focusLayerAlpha;
+        if (l.focusLayerAlpha >= 0 && experiment.focusLayerAlpha.exchange(l.focusLayerAlpha) != l.focusLayerAlpha)
+            logf("live: focus_layer_alpha=%d: %s", l.focusLayerAlpha,
+                 l.focusLayerAlpha == 8   ? "the focus alone, feather in alpha, premultiplied in linear light"
+                 : l.focusLayerAlpha == 7 ? "the focus alone, feather in alpha, premultiplied sRGB-encoded"
+                 : l.focusLayerAlpha == 2 ? "premultiplied in sRGB-encoded values"
+                 : l.focusLayerAlpha == 1 ? "premultiplied in linear light"
+                 : l.focusLayerAlpha == 0 ? "unpremultiplied (the layer's flag set)"
+                                          : "DIAGNOSTIC (3-6: see the experiment line's list)");
     }
     if (experiment.focusLayer == 2 && experiment.focusQuadDistance.exchange(l.focusQuadDistance) != l.focusQuadDistance)
         logf("live: focus_layer=2: the focus quads %d m out", l.focusQuadDistance);

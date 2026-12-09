@@ -1,4 +1,4 @@
-#include "settings_menu.h"
+﻿#include "settings_menu.h"
 
 #include "corner_fit.h"
 #include "focus_mask.h"
@@ -67,6 +67,8 @@ constexpr Spec kSpecs[] = {
     spec_of(MenuItem::EyeOff, I18N(L"Eye off"), kEyeOff),  // [quad] eye_off: none, left, right
     // Steps of kFocusQuadDistances.
     {MenuItem::FocusQuadDistance, I18N(L"Focus quad distance"), 0, kFocusQuadSteps - 1, 1},
+    // [experiment] focus_layer_alpha (with focus_layer on): the focus layer's edge modes 0-8.
+    {MenuItem::FocusLayerEdge, I18N(L"Focus layer edge"), 0, 8, 1},
     spec_of(MenuItem::Width, I18N(L"Focus width"), kFocusPercent),
     spec_of(MenuItem::Height, I18N(L"Focus height"), kFocusHeightPercent),
     spec_of(MenuItem::Feather, I18N(L"Feather"), kFeatherPercent),
@@ -235,6 +237,7 @@ int* value_of(MenuValues& v, MenuItem item) {
     case MenuItem::CarLightSmooth: return &v.carLight.smooth;
     case MenuItem::EyeOff: return &v.eyeOff;
     case MenuItem::FocusQuadDistance: return &v.focusQuadStep;
+    case MenuItem::FocusLayerEdge: return &v.focusLayerAlpha;
     case MenuItem::Width: return &v.width;
     case MenuItem::Height: return &v.height;
     case MenuItem::Feather: return &v.feather;
@@ -514,6 +517,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             items.push_back(MenuItem::GazeDeadzone);
         if (l.focusQuads)  // focus_layer=2's test
             items.push_back(MenuItem::FocusQuadDistance);
+        if (l.focusLayer)  // focus_layer: its edge mode
+            items.push_back(MenuItem::FocusLayerEdge);
         if (l.focusCorridor && !v.eyeTracking) {  // road focus: fixed foveation only
             items.push_back(MenuItem::FocusCorridor);
             if (v.focusCorridor)
@@ -906,14 +911,19 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.eyeOff = ini_int(ini, kEyeOff);
     v.stock = ini_flag(ini, kStock);
     v.focusQuadStep = focus_quad_step(read_focus_quad_distance(ini));
+    v.focusLayerAlpha =  // (unset: the runtime picks it at the session's start; shown as 7, Pimax's)
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 7, ini)), 0, 8);
     v.dlss = read_dlss_settings(ini);
     v.nr = read_nr_settings(ini);
     return v;
 }
 
 bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetail, bool focusQuads,
-                       bool sharpening, bool eyeOff, bool carLighting, bool focusCorridor, bool textureMatch, bool showcase) {
+                       bool sharpening, bool eyeOff, bool carLighting, bool focusCorridor, bool textureMatch, bool showcase,
+                       bool focusLayer) {
     bool ok = true;
+    if (focusLayer)
+        ok &= write(ini, L"experiment", L"focus_layer_alpha", std::clamp(v.focusLayerAlpha, 0, 8));
     if (showcase)
         ok &= write(ini, kStock, v.stock ? 1 : 0);
     if (textureMatch)
@@ -1547,7 +1557,16 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
                                                : gaze_deadzone_text(v.gazeDeadzone) + L"°";
         else if (items[i] == MenuItem::FocusQuadDistance)
             line.value = std::to_wstring(focus_quad_metres(v.focusQuadStep)) + L" m";
-        else if ((items[i] == MenuItem::Sharpening && v.sharpen == 0) ||
+        else if (items[i] == MenuItem::FocusLayerEdge) {
+            // [experiment] focus_layer_alpha's modes, numbered as in the log ("focus_layer_alpha=N")
+            static const wchar_t* const kEdgeModes[9] = {
+                I18N(L"Unpremultiplied"),       I18N(L"Premultiplied, linear"), I18N(L"Premultiplied, sRGB"),
+                I18N(L"Test: periphery copy"),  I18N(L"Test: hidden"),          I18N(L"Test: half, linear"),
+                I18N(L"Test: half, sRGB"),      I18N(L"Focus alone, feather in alpha"),
+                I18N(L"Focus alone, linear")};
+            const int mode = std::clamp(v.focusLayerAlpha, 0, 8);
+            line.value = std::to_wstring(mode) + L" " + w.t(kEdgeModes[mode]);
+        } else if ((items[i] == MenuItem::Sharpening && v.sharpen == 0) ||
                  (items[i] == MenuItem::TextureMatch && v.textureMatch == 0))
             line.value = w.t(I18N(L"Off"));
         else if (items[i] == MenuItem::EyeOff)

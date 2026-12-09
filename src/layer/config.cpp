@@ -126,6 +126,10 @@ LiveSettings read_live(const wchar_t* ini) {
     l.offset = read_focus_offset(ini);
     l.gazeDeadzone = read_gaze_deadzone(ini) / 10.0;
     l.focusQuadDistance = read_focus_quad_distance(ini);
+    {
+        const UINT alpha = GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 99, ini);
+        l.focusLayerAlpha = alpha <= 8 ? static_cast<int>(alpha) : -1;
+    }
     l.focusMask = ini_flag(ini, kFocusMask);
     l.focusMaskMargin = ini_int(ini, kFocusMaskMargin);
     if (features.focusCorridor) {

@@ -122,6 +122,9 @@ struct Experiment {
     // xrCreateSession (focusLayerAlphaAuto; focus_layer_alpha_for_runtime).
     std::atomic<int> focusLayerAlpha = 8;
     bool focusLayerAlphaAuto = true;
+    // focus_layer_alpha as the ini last gave it (-1 unset; live_apply on the ini worker): a live change of the key (the
+    // headset menu's Focus layer edge) applies, a Ctrl+Alt+A pick holds until the key itself changes.
+    int focusLayerAlphaIni = -1;
     // [experiment] copy_at_release (D3D11 compositor with the game's whole target in its chain: ACC, X-Plane): the
     // game's image copied at its release, read from that copy at xrEndFrame (V4D3D11::Chain::held). Unset
     // (copyAtReleaseAuto): on for Varjo's runtime only (it shares a released image with its compositor; issue 61),
@@ -312,6 +315,7 @@ struct LiveSettings {
     bool stock = false;      // [quad] stock (a game with GameFeatures::showcase; quad/showcase.h)
     int eyeOff = -1;         // [quad] eye_off (a game with GameFeatures::eyeOff; quad/eye_off.h): -1 none, 0 left, 1 right
     int focusQuadDistance = 100;  // [experiment] focus_quad_distance, metres (focus_layer=2)
+    int focusLayerAlpha = -1;     // [experiment] focus_layer_alpha 0-8; -1 unset (the runtime's choice)
     bool focusMask = true;        // [quad] focus_mask (quad/focus_mask.h)
     // [quad] focus_corridor (a game with GameFeatures::focusCorridor): road focus (applied with fixed foveation only).
     bool focusCorridor = kFocusCorridor.def != 0;
