@@ -281,14 +281,15 @@ int SIM_QVFR_TEST_MAIN() {
             a.aceQuadViews = 0;
             std::vector<Check> sps = preflight_checks(a);
             const Check* off = find(sps, "ace_single_pass_stereo");
-            check(off && off->tone == CheckTone::Bad && off->confirm &&
-                      off->detail.find(L"turn on Single pass stereo") != std::wstring::npos,
-                  "preflight: ACE's Single pass stereo off: held back, how to turn it on");
+            check(off && off->tone == CheckTone::Warn && !off->confirm &&
+                      off->detail.find(L"turns it on") != std::wstring::npos && !find(sps, "ace_quad_views"),
+                  "preflight: ACE's Single pass stereo off: a note that Launch turns it on, nothing held back");
             a.aceQuadViews = 1;
             sps = preflight_checks(a);
-            off = find(sps, "ace_single_pass_stereo");
-            check(off && off->tone == CheckTone::Warn && !off->confirm && off->detail.find(L"own quad views") != std::wstring::npos,
-                  "preflight: ACE's Single pass stereo off with its quad views on: a warning, the game's own route named");
+            const Check* quadViews = find(sps, "ace_quad_views");
+            check(quadViews && quadViews->tone == CheckTone::Warn && !quadViews->confirm &&
+                      quadViews->detail.find(L"own quad views") != std::wstring::npos,
+                  "preflight: ACE's quad views on: a warning, the game's own route named");
             a.mode = LaunchMode::Off;
             check(!find(preflight_checks(a), "ace_single_pass_stereo"), "preflight: mode=off: no stereo check");
         }

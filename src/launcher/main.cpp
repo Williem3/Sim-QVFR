@@ -441,6 +441,68 @@ std::wstring start_error_text(DWORD error, const wchar_t* game, const std::wstri
     return simqvfr::lang::trf(L"starting {game} failed (error {code})", {{L"game", game}, {L"code", code}});
 }
 
+// ACE 0.10's Single pass stereo (Saved Games\ACE\vr.videosettings, games/ace/vr_settings.h), which Sim-QVFR's own
+// route needs: turned on before a QVFR launch when it is off, the file as it was kept beside it once
+// (vr.videosettings.sqvfr-backup). A line for the launch's report either way it changes something; none when it is on
+// already, the file isn't there yet (ACE not started in VR) or isn't one this version reads.
+void ace_turn_on_single_pass_stereo(bool dryRun, std::vector<std::wstring>& lines) {
+    PWSTR saved = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &saved)) || !saved) {
+        CoTaskMemFree(saved);
+        return;
+    }
+    const fs::path path = fs::path(saved) / L"ACE" / L"vr.videosettings";
+    CoTaskMemFree(saved);
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec || size == 0 || size > (1u << 20))
+        return;
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f)
+            return;
+        bytes.resize(fread(bytes.data(), 1, bytes.size(), f));
+        fclose(f);
+    }
+    const simqvfr::ace_vr::VrSettings vr = simqvfr::ace_vr::parse(bytes.data(), bytes.size());
+    if (!vr.parsed || vr.singlePassStereo == 1)
+        return;
+    std::vector<uint8_t> on;
+    if (!simqvfr::ace_vr::with_single_pass_stereo(bytes.data(), bytes.size(), on)) {
+        lines.push_back(L"ace: Single pass stereo is off in ACE's VR video settings, and its file isn't one this version can "
+                        L"change: turn it on in the game");
+        return;
+    }
+    if (dryRun) {
+        lines.push_back(L"ace: Single pass stereo is off in ACE's VR video settings (a real launch would turn it on)");
+        return;
+    }
+    const fs::path backup = fs::path(path).concat(L".sqvfr-backup"), temp = fs::path(path).concat(L".sqvfr-new");
+    if (!fs::exists(backup, ec))
+        fs::copy_file(path, backup, ec);
+    bool written = false;
+    {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, temp.c_str(), L"wb") == 0 && f) {
+            written = fwrite(on.data(), 1, on.size(), f) == on.size();
+            written &= fclose(f) == 0;
+        }
+    }
+    // (checked as the layer will read it, then put in place in one step)
+    const simqvfr::ace_vr::VrSettings check = simqvfr::ace_vr::parse(on.data(), on.size());
+    if (written && check.parsed && check.singlePassStereo == 1 && check.quadViews == vr.quadViews &&
+        check.majorVersion == vr.majorVersion &&
+        MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        lines.push_back(L"ace: Single pass stereo was off in ACE's VR video settings: turned on (" + path.wstring() +
+                        L"; the file as it was: " + backup.filename().wstring() + L")");
+        return;
+    }
+    DeleteFileW(temp.c_str());
+    lines.push_back(L"ace: Single pass stereo is off in ACE's VR video settings and couldn't be turned on (" + path.wstring() +
+                    L"): turn it on in the game");
+}
+
 // `launched`: the started game, its process handle kept open for the caller (the window follows it).
 int run(bool dryRun, LaunchedGame* launched = nullptr) {
     const fs::path here = exe_folder();
@@ -525,6 +587,9 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
                     L": verify the game's files in Steam");
 
     const std::wstring mode = ini_string(settings.wstring(), L"experiment", L"mode");
+    // ACE: its Single pass stereo on for a QVFR launch (the route needs it; ACE reads the file when it starts)
+    if (std::strcmp(info.id, "ace") == 0 && _wcsicmp(mode.c_str(), L"off") != 0)
+        ace_turn_on_single_pass_stereo(dryRun, importLines);
     const std::vector<std::wstring> environment = current_environment();
     const LayerPlan plan = plan_layers(implicit_registrations(), ini_layer_options(settings.wstring(), environment));
     // Nothing of Cheeky's runs in a game its anti-cheat protects: its layer is off (ini_layer_options), so the launch

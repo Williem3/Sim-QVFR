@@ -201,19 +201,17 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
     // ACE 0.10: Sim-QVFR's own route needs the game's Single pass stereo (a VR video setting since 0.10); off, with the
     // game's quad views off too, the layer turns QVFR off at the start (games/ace/stereo_flag.cpp). With quad views on,
     // the game's own quad views run through the layer instead (offered_quad.cpp), without Sim-QVFR's own settings.
-    if (method && in.aceSinglePassStereo == 0) {
-        Check& c = add("ace_single_pass_stereo", in.aceQuadViews == 1 ? CheckTone::Warn : CheckTone::Bad,
-                       trf(L"Single pass stereo is off in {game}", {{L"game", shortName}}),
-                       in.aceQuadViews == 1
-                           ? trf(L"{game}’s own quad views will run instead, without Sim-QVFR’s periphery, focus and "
-                                 L"DLSS settings. In the game’s VR video settings, turn on Single pass stereo and turn "
-                                 L"off Quad views, then launch again.",
-                                 {{L"game", shortName}})
-                           : trf(L"Sim-QVFR needs it: without it {game} runs as normal, without foveated rendering. In "
-                                 L"the game’s VR video settings, turn on Single pass stereo, then launch again.",
-                                 {{L"game", shortName}}));
-        c.confirm = in.aceQuadViews != 1;
-    }
+    // Launch turns Single pass stereo on (main.cpp ace_turn_on_single_pass_stereo): a note, nothing held back.
+    if (method && in.aceSinglePassStereo == 0)
+        add("ace_single_pass_stereo", CheckTone::Warn, trf(L"Single pass stereo is off in {game}", {{L"game", shortName}}),
+            trf(L"Sim-QVFR needs it, and turns it on in {game}’s VR video settings when you press Launch. The "
+                L"settings file as it was is kept beside it.",
+                {{L"game", shortName}}));
+    if (method && in.aceQuadViews == 1)
+        add("ace_quad_views", CheckTone::Warn, trf(L"Quad views is on in {game}", {{L"game", shortName}}),
+            trf(L"{game}’s own quad views will run instead, without Sim-QVFR’s periphery, focus and DLSS settings. In "
+                L"the game’s VR video settings, turn off Quad views, then launch again.",
+                {{L"game", shortName}}));
 
     // The program that starts the game (GameInfo::launchExe), beside the exe the layer recognises: both are needed.
     if (!in.gameExe.empty() && game.launchExe && !in.launchExeFound) {
