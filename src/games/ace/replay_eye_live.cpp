@@ -19,22 +19,41 @@ namespace simqvfr::replay_detail {
 
 namespace {
 constexpr char kEyeShader[] = R"(
-cbuffer Source : register(b0) { float4 src[35]; };
+// ACE_010 (pass_rows_macros): 0.10's layouts (from its shaders' reflection, the 2026-12-09 X capture): normal
+// reconstruction 572 B (inverseProjection[4] 16-31, bufferSize 32, viewStartX 33, rcpViewWidth 34), deferred shadows
+// 960 B (uvScaleAndOffset 57). 0.9's: 288 B (inverse projections 4-7 / 12-15, eyeSplitX / rcpEyeWidth 17.z/w), 560 B
+// (uvScaleAndOffset 32). The other passes' layouts are the same in both.
+cbuffer Source : register(b0) { float4 src[60]; };
 cbuffer Params : register(b1) { uint mode; float fx; float fy; };
 RWByteAddressBuffer dst : register(u0);
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+#if ACE_010
+    const uint rows = mode == 1 ? 15 : mode == 2 ? 36 : mode == 3 ? 60 : mode == 4 ? 22 : mode == 5 ? 2 : mode == 7 ? 17 : 3;
+#else
     const uint rows = mode == 1 ? 15 : mode == 2 ? 18 : mode == 3 ? 35 : mode == 4 ? 22 : mode == 5 ? 2 : mode == 7 ? 17 : 3;
+#endif
     if (i >= rows) return;
     float4 v = src[i];
     const float4 f = float4(fx, fy, fx, fy);
     if (mode == 1) {  // tile culling: int2 dimension, int2 pixelOffset
         if (i == 13) v = asfloat(int4(round(float4(asint(v)) * f)));
-    } else if (mode == 2) {  // normal reconstruction: the inverse projections' columns in rows 4-7 and 12-15
+    } else if (mode == 2) {  // normal reconstruction: the inverse projections' columns (0.9 rows 4-7 / 12-15, 0.10 16-19 / 20-23)
+#if ACE_010
+        if (i == 17 || i == 21) v = v / fy;
+        if (i == 19 || i == 23) v = v + (1 - 1 / fy) * src[i - 2];
+        if (i == 33) v = v * fx;                       // viewStartX
+        if (i == 34) { v.x = v.x / fx; v.y = v.y / fx; }  // rcpViewWidth (views 0, 1)
+#else
         if (i == 5 || i == 13) v = v / fy;
         if (i == 7 || i == 15) v = v + (1 - 1 / fy) * src[i - 2];
         if (i == 17) { v.z = v.z * fx; v.w = v.w / fx; }
-    } else if (mode == 3) {  // deferred shadows
+#endif
+    } else if (mode == 3) {  // deferred shadows: uvScaleAndOffset (0.9 row 32, 0.10 row 57)
+#if ACE_010
+        if (i == 57) v = v * f;
+#else
         if (i == 32) v = v * f;
+#endif
     } else if (mode == 5) {  // histogram: uint2 resolution (the colour is loaded by pixel below it)
         if (i == 0) { uint4 r = asuint(v); r.z = uint(round(r.z * fx)); r.w = uint(round(r.w * fy)); v = asfloat(r); }
     } else if (mode == 6) {  // histogramAverage: uint pixelCount
@@ -66,7 +85,7 @@ bool eye_ready() {
     const D3D12_RESOURCE_DESC buffer{D3D12_RESOURCE_DIMENSION_BUFFER, 0, UINT64{kEyeSlots} * kSlotBytes, 1, 1, 1,
                                      DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-    if (FAILED(D3DCompile(kEyeShader, sizeof(kEyeShader) - 1, "eye-live", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code,
+    if (FAILED(D3DCompile(kEyeShader, sizeof(kEyeShader) - 1, "eye-live", pass_rows_macros(), nullptr, "main", "cs_5_0", 0, 0, &code,
                           &errors))) {
         logf("replay eye: the constants shader did not compile (%s); the periphery keeps its launch size",
              errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
