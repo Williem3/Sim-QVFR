@@ -1,0 +1,216 @@
+// [experiment] replay_const_dump=N (a diagnostic, ACE 0.10's port): ACE's root-1 pass constants (renderPassData) as ACE
+// gave them, 4096 bytes (256 rows), from one stereo scene list and one per-eye list a dump frame, logged row by row a few
+// frames later; N dump frames, the first at replay_const_dump_first (default 3600), then every 900. Rows shaped like a
+// projection's w row ((0,0,-1,0) or (0,0,1,0)) are flagged. kPatchShader reads 128 rows of 0.9's layout: these dumps are
+// to find 0.10's. Also the first stereo scene vertex shaders' containers saved and their parts listed (shader reflection:
+// the cbuffer's size), see const_dump_note_vs.
+#include "replay_internal.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include <d3dcompiler.h>
+
+#include "../../log.h"
+
+namespace simqvfr::replay_detail {
+namespace {
+
+constexpr UINT kRows = 256;
+constexpr UINT kBytes = kRows * 16;
+constexpr int kDumpSlots = 8;  // up to 4 dump frames x (stereo, per-eye)
+
+constexpr char kRawShader[] = R"(
+cbuffer Source : register(b0) { float4 src[256]; };
+RWByteAddressBuffer dst : register(u0);
+[numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+    if (i < 256) dst.Store4(i * 16, asuint(src[i]));
+}
+)";
+
+struct ConstDump {
+    std::atomic<uint32_t> count{0};  // dump frames asked for (replay_const_dump)
+    uint64_t first = 3600;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12Resource> raw, read;
+    const uint8_t* mapped = nullptr;
+    // per slot: the frame recorded at (0 free), what it was
+    std::atomic<uint64_t> at[kDumpSlots] = {};
+    bool stereo[kDumpSlots] = {};
+    UINT64 va[kDumpSlots] = {};
+    std::atomic<int> next{0};
+    // per dump frame: a stereo and a per-eye list taken yet
+    std::atomic<uint64_t> stereoFrame{0}, monoFrame{0};
+    std::atomic<int> vsSaved{0};
+} dump;
+
+// The game's bytecode copied out (a bad pointer: false), in a function of its own: __try can't sit beside objects that
+// unwind.
+bool copy_bytes(const void* from, size_t size, char* to) {
+    __try {
+        std::memcpy(to, from, size);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool dump_frame(uint64_t frame) {
+    const uint32_t n = dump.count.load(std::memory_order_relaxed);
+    return n && frame >= dump.first && (frame - dump.first) % 900 == 0 && (frame - dump.first) / 900 < n;
+}
+
+}  // namespace
+
+void const_dump_setup(uint32_t count, uint64_t first) {
+    if (!count || !device || !focus.patchRoot)
+        return;
+    ComPtr<ID3DBlob> code, errors;
+    if (FAILED(D3DCompile(kRawShader, sizeof(kRawShader) - 1, "const-dump", nullptr, nullptr, "main", "cs_5_0", 0, 0,
+                          &code, &errors))) {
+        logf("replay const dump: the shader did not compile: %s",
+             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+        return;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature = focus.patchRoot.Get();
+    pso.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT}, readHeap{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC buffer{D3D12_RESOURCE_DIMENSION_BUFFER, 0, UINT64{kDumpSlots} * kBytes, 1, 1, 1,
+                               DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC read = buffer;
+    read.Flags = D3D12_RESOURCE_FLAG_NONE;
+    void* mapped = nullptr;
+    const D3D12_RANGE all{0, 0};
+    if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&dump.pso))) ||
+        FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                               nullptr, IID_PPV_ARGS(&dump.raw))) ||
+        FAILED(device->CreateCommittedResource(&readHeap, D3D12_HEAP_FLAG_NONE, &read, D3D12_RESOURCE_STATE_COPY_DEST,
+                                               nullptr, IID_PPV_ARGS(&dump.read))) ||
+        FAILED(dump.read->Map(0, &all, &mapped)) || !mapped) {
+        log_line("replay const dump: its pipeline or buffers could not be made: no dumps");
+        dump.pso.Reset();
+        return;
+    }
+    dump.mapped = static_cast<const uint8_t*>(mapped);
+    dump.first = first;
+    dump.count.store(count);
+    logf("replay const dump: on: ACE's root-1 pass constants, %u bytes (%u rows) from one stereo and one per-eye list at "
+         "frames %llu, then every 900, %u times",
+         kBytes, kRows, static_cast<unsigned long long>(first), count);
+}
+
+// In the focus constants step (replay_focus.cpp), with the patch root signature and patchPso set: on a dump frame, the
+// first stereo (and the first per-eye) list's root-1 constants copied raw; patchPso set again after.
+void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo) {
+    if (!dump.pso || !dump.mapped)
+        return;
+    const uint64_t frame = focus.frame.load(std::memory_order_relaxed);
+    if (!dump_frame(frame))
+        return;
+    std::atomic<uint64_t>& taken = stereo ? dump.stereoFrame : dump.monoFrame;
+    uint64_t was = taken.load();
+    if (was == frame || !taken.compare_exchange_strong(was, frame))
+        return;
+    const int slot = dump.next.fetch_add(1);
+    if (slot >= kDumpSlots)
+        return;
+    l->SetPipelineState(dump.pso.Get());
+    l->SetComputeRootConstantBufferView(0, va);
+    l->SetComputeRootUnorderedAccessView(2, dump.raw->GetGPUVirtualAddress() + UINT64(slot) * kBytes);
+    l->Dispatch(kRows / 64, 1, 1);
+    barrier(l, dump.raw.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    l->CopyBufferRegion(dump.read.Get(), UINT64(slot) * kBytes, dump.raw.Get(), UINT64(slot) * kBytes, kBytes);
+    barrier(l, dump.raw.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    l->SetPipelineState(focus.patchPso.Get());
+    dump.stereo[slot] = stereo;
+    dump.va[slot] = va;
+    dump.at[slot].store(frame + 1);
+}
+
+// Each frame (the focus constants step): dumps recorded at least 8 frames ago logged.
+void const_dump_poll() {
+    if (!dump.mapped)
+        return;
+    const uint64_t frame = focus.frame.load(std::memory_order_relaxed);
+    for (int k = 0; k < kDumpSlots; ++k) {
+        uint64_t at = dump.at[k].load();
+        const uint64_t taken = at;
+        if (!at || frame < at + 8 || !dump.at[k].compare_exchange_strong(at, 0))
+            continue;
+        at = taken;
+        const float* f = reinterpret_cast<const float*>(dump.mapped + size_t(k) * kBytes);
+        std::string flagged;
+        for (UINT r = 0; r < kRows; ++r) {
+            const float* v = f + r * 4;
+            if (v[0] == 0 && v[1] == 0 && std::fabs(v[2]) == 1 && v[3] == 0)
+                flagged += " " + std::to_string(r) + (v[2] < 0 ? "(-1)" : "(+1)");
+        }
+        logf("replay const dump: frame %llu, %s list, root 1 at 0x%llx: projection-like w rows (0,0,+-1,0):%s",
+             static_cast<unsigned long long>(at - 1), dump.stereo[k] ? "a stereo scene" : "a per-eye",
+             static_cast<unsigned long long>(dump.va[k]), flagged.empty() ? " none" : flagged.c_str());
+        for (UINT r0 = 0; r0 < kRows; r0 += 8) {
+            std::string line;
+            char cell[120];
+            for (UINT r = r0; r < r0 + 8; ++r) {
+                const float* v = f + r * 4;
+                uint32_t u[4];
+                std::memcpy(u, v, 16);
+                // a value that reads as a small integer (an index) shown as one, else as a float
+                const auto one = [&](int c) {
+                    char b[32];
+                    if (u[c] != 0 && u[c] < 0x00800000u)
+                        std::snprintf(b, sizeof(b), "#%u", u[c]);
+                    else
+                        std::snprintf(b, sizeof(b), "%.6g", v[c]);
+                    return std::string(b);
+                };
+                std::snprintf(cell, sizeof(cell), " %u:%s,%s,%s,%s", r, one(0).c_str(), one(1).c_str(), one(2).c_str(),
+                              one(3).c_str());
+                line += cell;
+            }
+            logf("replay const dump:   %s rows%s", dump.stereo[k] ? "stereo" : "per-eye", line.c_str());
+        }
+    }
+}
+
+// A stereo scene vertex shader (SV_InstanceID and SV_ViewportArrayIndex, replay_probe.cpp note_tyre_pso): the first two
+// saved to logs\replay\stereo-vs-N.bin and their container's parts listed (DXIL keeps reflection in STAT unless stripped).
+void const_dump_note_vs(const D3D12_SHADER_BYTECODE& vs) {
+    if (!dump.count.load(std::memory_order_relaxed) || !vs.pShaderBytecode || vs.BytecodeLength < 32)
+        return;
+    const int n = dump.vsSaved.fetch_add(1);
+    if (n >= 2)
+        return;
+    std::string parts;
+    std::string bytes(vs.BytecodeLength, '\0');
+    if (!copy_bytes(vs.pShaderBytecode, vs.BytecodeLength, bytes.data()))
+        bytes.clear();
+    if (bytes.size() >= 32 && std::memcmp(bytes.data(), "DXBC", 4) == 0) {
+        uint32_t count = 0;
+        std::memcpy(&count, bytes.data() + 28, 4);
+        for (uint32_t i = 0; i < count && i < 32 && 32 + i * 4 + 4 <= bytes.size(); ++i) {
+            uint32_t off = 0, size = 0;
+            std::memcpy(&off, bytes.data() + 32 + i * 4, 4);
+            if (off + 8 > bytes.size())
+                break;
+            std::memcpy(&size, bytes.data() + off + 4, 4);
+            parts += " " + bytes.substr(off, 4) + ":" + std::to_string(size);
+        }
+    }
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"replay";
+    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path file = dir / (L"stereo-vs-" + std::to_wstring(n) + L".bin");
+    std::ofstream(file, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    logf("replay const dump: stereo scene vertex shader %d: %zu bytes, container parts:%s; saved to %s", n, bytes.size(),
+         parts.empty() ? " (not a DXBC container)" : parts.c_str(), file.string().c_str());
+}
+
+}  // namespace simqvfr::replay_detail

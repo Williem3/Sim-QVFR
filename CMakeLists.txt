@@ -214,7 +214,7 @@ set(SIM_QVFR_XPLANE_SOURCES
 set(SIM_QVFR_ACE_SOURCES
   src/games/ace/replay_probe.cpp
   src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp
-  src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp
+  src/games/ace/replay_eye_live.cpp src/games/ace/replay_const_dump.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp
   src/games/ace/replay_mirror.cpp
   src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp
   src/games/ace/focus_images.cpp

@@ -63,6 +63,7 @@ bool focus_compile() {
         log_line("replay focus: constants buffer or fence failed");
         return false;
     }
+    const_dump_setup(focus.settings.constDump, focus.settings.constDumpFirst);
     for (int i = kRtvSlots - 1; i >= 0; --i) focus.freeRtv.push_back(i);
     for (int i = kDsvSlots - 1; i >= 0; --i) focus.freeDsv.push_back(i);
     {  // frameData with the focus tile grid
@@ -1595,7 +1596,9 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     }
     l->SetComputeRoot32BitConstants(1, kPatchParams, params, 0);
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> passMine;
+    const_dump_poll();
     for (const D3D12_GPU_VIRTUAL_ADDRESS va : s.passConstants) {
+        const_dump_record(l, va, !mono);  // (replay_const_dump; patchPso set again after)
         const uint32_t slot = focus.nextSlot.fetch_add(1) % kSlots;
         if (sample && !mono) {  // the sample's eye centres come from a stereo list's constants (per-eye lists differ)
             uint32_t none = UINT32_MAX;

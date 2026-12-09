@@ -272,6 +272,8 @@ bool ace_stereo_flag_found(std::string* why) {
     return f.ok;
 }
 
+bool ace_single_pass_stereo_is_setting() { return found().setting; }
+
 bool ace_single_pass_stereo_on() {
     const Found& f = found();
     if (!f.ok) {

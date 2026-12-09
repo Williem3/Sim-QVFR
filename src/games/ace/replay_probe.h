@@ -111,7 +111,9 @@ struct ReplayFocusSettings {
     bool recordTiming = false;    // replay_record_timing=1 (diagnostic): where the CPU time recording the focus scene
                                   // replays goes (lock wait, work under the lock, setup, re-emission, its sky checks,
                                   // Close), logged every 900 frames at debug level ("replay record:")
-    int diagMode = 0;             // replay_diag value (2: our MSAA refraction source only before samples 1, 3, ...)
+    uint32_t constDump = 0;       // replay_const_dump: dump frames of ACE's raw root-1 constants (replay_const_dump.cpp)
+    uint64_t constDumpFirst = 3600;  // replay_const_dump_first: the first of them
+    int diagMode = 0;            // replay_diag value (2: our MSAA refraction source only before samples 1, 3, ...)
     bool diag = false;            // a per-sample schedule: sample 1 as set, 2 our fog off, 3 our 3D atmosphere maps on,
                                   // 4 also the sky maps (needs `atmosphere` for the maps to exist)          // cost A/B: every focus replay on for 2 windows (1800 frames), off for 2, ...
     int atmosphere = 0;           // R2c: the atmospheric scattering maps (per eye, screen-shaped) resampled through each

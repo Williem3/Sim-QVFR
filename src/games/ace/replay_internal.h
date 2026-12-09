@@ -883,6 +883,12 @@ void eye_record(List* gameList, const Stream& s);
 // The region of a borrowed eye image in use (the live periphery); `output`: an image after the game's DLSS (its output size).
 void atmo_source_region(List* l, bool eyeImage, bool output = false);
 
+// ---- replay_const_dump.cpp (replay_const_dump: ACE's raw root-1 constants, ACE 0.10's port)
+void const_dump_setup(uint32_t count, uint64_t first);
+void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo);
+void const_dump_poll();
+void const_dump_note_vs(const D3D12_SHADER_BYTECODE& vs);
+
 // ---- replay_samples.cpp
 void focus_copy_sample();
 

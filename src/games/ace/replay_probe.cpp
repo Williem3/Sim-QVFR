@@ -1585,6 +1585,8 @@ void note_tyre_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& vs) {
         AcquireSRWLockExclusive(&focus.psoLock);
         focus.vsSeen[pso] = info;
         ReleaseSRWLockExclusive(&focus.psoLock);
+        if ((bits & 24) == 24)  // a stereo scene vertex shader (replay_const_dump: its container saved)
+            const_dump_note_vs(vs);
     }
     if (bits != 7)
         return;

@@ -15,6 +15,8 @@ namespace simqvfr {
 // match (the log says why). True when it is on.
 bool ace_stereo_flag_found(std::string* why = nullptr);
 bool ace_single_pass_stereo_on();
+// ACE 0.10 and later: single_pass_stereo found as the player's VR video setting (not the engine flag of builds before).
+bool ace_single_pass_stereo_is_setting();
 
 // Whether this process is a build of ACE Sim-QVFR was tested on (the exe's SHA-256 among game.h's builds): a label in
 // the log ("verified build" or "unverified build"), and the fingerprints' trust in their own expectations
