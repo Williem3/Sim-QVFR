@@ -294,7 +294,8 @@ ID3D11Texture2D* v4d3d11_image(V4D3D11::Chain& chain) {
         return chain.images[chain.acquired];
     chain.read = true;  // copied from its next release on
     const uint64_t reads = v4d3d11.heldCopies + v4d3d11.heldMisses;
-    if (reads > 0 && reads % kHeldNoteFrames == 0)
+    static uint64_t notedAt = 0;  // the count last noted: one note however many reads a frame makes
+    if (reads >= notedAt + kHeldNoteFrames && (notedAt = reads, true))
         logf("views4 d3d11: copy_at_release: %llu copies, %llu reads without one (read after release), %llu failed",
              static_cast<unsigned long long>(v4d3d11.heldCopies), static_cast<unsigned long long>(v4d3d11.heldMisses),
              static_cast<unsigned long long>(v4d3d11.heldFailed));
