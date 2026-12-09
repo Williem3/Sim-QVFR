@@ -215,6 +215,9 @@ const char* mvr_shape_missing(int eye);
 // counts say, the default). Unknown: found by their bindings.
 void mvr_roles_known_for_tests(int copy, int blit);
 void mvr_shape_force_bad(bool bad);
+// lmu_mvr_no_checksums=1 (experiment): no YEBIS shader known by its checksum; the copy, composite and final blit by
+// their bindings alone (the mod's own lookup, role_of_ps; the core's marking obeys the same key up to 2.0.1).
+void mvr_no_checksums(bool on);
 // Tests: RSGetViewports calls from this image taken as the game's (else ours: they see what is bound).
 void mvr_test_reads_as_game(bool on);
 // LMU's FSR is on (each eye's post-processing ends in FSR's compute upscale of the whole scene target into the eye's

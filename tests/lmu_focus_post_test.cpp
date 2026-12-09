@@ -19,12 +19,15 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         unsigned char code[24] = {'D', 'X', 'B', 'C'};
         std::memcpy(code + 4, lmu::kYebisCompositePs, 16);
         const lmu::YebisRole composite = lmu::yebis_role(code, sizeof(code));
+        std::memcpy(code + 4, lmu::kYebisCompositeAltPs, 16);
+        const lmu::YebisRole compositeAlt = lmu::yebis_role(code, sizeof(code));
         std::memcpy(code + 4, lmu::kYebisCopyPs, 16);
         const lmu::YebisRole copy = lmu::yebis_role(code, sizeof(code));
         code[4] ^= 1;
-        check(composite == lmu::YebisRole::composite && copy == lmu::YebisRole::copy &&
+        check(composite == lmu::YebisRole::composite && compositeAlt == lmu::YebisRole::composite &&
+                  copy == lmu::YebisRole::copy &&
                   lmu::yebis_role(code, sizeof(code)) == lmu::YebisRole::none && lmu::yebis_role(code, 12) == lmu::YebisRole::none,
-              "roles by DXBC checksum: YEBIS's copy and composite known, any other shader none");
+              "roles by DXBC checksum: YEBIS's copy and both composites known, any other shader none");
     }
     {  // R6: the vertex shaders' roles (the probe's marking at creation).
         unsigned char code[24] = {'D', 'X', 'B', 'C'};

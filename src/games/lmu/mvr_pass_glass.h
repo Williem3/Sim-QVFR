@@ -17,11 +17,11 @@ bool light_depth_copy(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv)
     auto& gl = g.glass;
     ComPtr<ID3D11Resource> resource;
     dsv->GetResource(&resource);
-    ComPtr<ID3D11Texture2D> depth;
-    if (!resource || FAILED(resource.As(&depth)))
+    ComPtr<ID3D11Texture2D> depthTexture;
+    if (!resource || FAILED(resource.As(&depthTexture)))
         return false;
     D3D11_TEXTURE2D_DESC d{};
-    depth->GetDesc(&d);
+    depthTexture->GetDesc(&d);
     if (!(d.BindFlags & D3D11_BIND_SHADER_RESOURCE))
         return false;  // (car_light's depth view needs one too)
     D3D11_TEXTURE2D_DESC have{};
@@ -42,7 +42,7 @@ bool light_depth_copy(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv)
             return false;
         }
     }
-    context->CopyResource(gl.lightDepth.Get(), depth.Get());
+    context->CopyResource(gl.lightDepth.Get(), depthTexture.Get());
     return true;
 }
 

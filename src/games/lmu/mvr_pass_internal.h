@@ -465,6 +465,9 @@ struct State {
     // The probe knows no copy / no final blit shader by its checksum (as of this pass's begin): found by bindings.
     bool copyUnknown = false, blitUnknown = false, byBindingsLogged = false;
     int copyKnownForTests = -1, blitKnownForTests = -1;
+    // The mod's own sightings of a copy / final blit shader known by checksum (role_of_ps), beside the core's count of
+    // those it marked (cores up to 2.0.1); lmu_mvr_no_checksums=1: no shader known by its checksum (mvr_no_checksums).
+    bool copySeen = false, blitSeen = false, noChecksums = false;
     // mvr_shape_ready: this pass's steps as observe_post_draw saw them; each eye pass's outcome; the last frame's.
     bool obsCopied = false, obsComposited = false, obsFinal = false;
     // Every scene-sized image a draw made from the resolve's target this pass (raw, compared only): the composite

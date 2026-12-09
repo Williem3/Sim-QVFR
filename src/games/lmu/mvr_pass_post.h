@@ -61,7 +61,9 @@ void trace_post_draw(ID3D11DeviceContext* context, ID3D11PixelShader* ps) {
 
 // After the copy: YEBIS's composite by what it does, whatever its tone curve (LMU switches between variants, e.g. in the
 // pits and on track: 60678228, b7eb8877, 2026-11-09): a draw into the resolve's target reading the copy's output (t0),
-// a glare (t1) and the 1x1 exposure (t2).
+// a glare (t1) and the 1x1 exposure (t2). The copy's output, or an image just like it (same size, format, one sample):
+// a full-size stage between the copy and the downsamples (pixel shader aa30cec5) can write the image the composite
+// reads (issue 66: t0 1827x931 f9, not the copy's own target).
 bool composite_by_bindings(ID3D11DeviceContext* context) {
     ComPtr<ID3D11RenderTargetView> rtv;
     context->OMGetRenderTargets(1, &rtv, nullptr);
@@ -80,8 +82,18 @@ bool composite_by_bindings(ID3D11DeviceContext* context) {
         }
     ComPtr<ID3D11Texture2D> exposure;
     D3D11_TEXTURE2D_DESC ed{};
-    if (!r[0] || r[0].Get() != g.copyTarget.Get() || !r[1] || !r[2] || FAILED(r[2].As(&exposure)))
+    if (!r[0] || !r[1] || !r[2] || FAILED(r[2].As(&exposure)))
         return false;
+    if (r[0].Get() != g.copyTarget.Get()) {
+        ComPtr<ID3D11Texture2D> scene, copy;
+        D3D11_TEXTURE2D_DESC sd{}, cd{};
+        if (FAILED(r[0].As(&scene)) || FAILED(g.copyTarget.As(&copy)))
+            return false;
+        scene->GetDesc(&sd);
+        copy->GetDesc(&cd);
+        if (sd.Width != cd.Width || sd.Height != cd.Height || sd.Format != cd.Format || sd.SampleDesc.Count != 1)
+            return false;
+    }
     exposure->GetDesc(&ed);
     return ed.Width == 1 && ed.Height == 1;
 }

@@ -110,7 +110,7 @@ void mvr_frame_end(unsigned long long frame) {
     g.finalThisFrame[0] = g.finalThisFrame[1] = false;  // the next frame's are its own (a menu frame has none)
     g.shapeReady = g.shapeOk[0] && g.shapeOk[1] && !g.shapeForceBad;
     if (g.copyKnownForTests < 0)
-        g.copyUnknown = mvr_probe_yebis_copies() == 0;
+        g.copyUnknown = !g.copySeen && mvr_probe_yebis_copies() == 0;
     g.stats.shapeFrames += g.shapeOk[0] && g.shapeOk[1] ? 1 : 0;
     for (int e = 0; e < 2; ++e) {
         g.shapeMissingLast[e] = g.shapeOk[e] ? 0 : g.shapeMissing[e] ? g.shapeMissing[e] : 5;
