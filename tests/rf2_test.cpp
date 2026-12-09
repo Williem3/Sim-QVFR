@@ -2,6 +2,7 @@
 // any eye size, the views' layout and per-draw viewports (games/rf2/render_backend.h, draw_backend.h), the focus box's
 // mapping, the GPU regulator (quad/gpu_regulator.h) with its GPU-busy rule, and the eye-pass rule (pass_state.h).
 #include <cmath>
+#include <limits>
 #include <cstdio>
 
 #include <windows.h>
@@ -71,7 +72,40 @@ void focus_checks() {
     FocusMapping up;
     check(calculate_focus_mapping(sym, 0.5, 0.5, up, 10.0) && up.rect[0][1] < m.rect[0][1],
           "focus: an offset up moves the box up in the image");
-    const float bad[2][4] = {{t, -t, -t, t}, {-t, t, -t, t}};
+     // Eye tracking: each eye follows its own valid gaze tangent.
+ const float gaze[2][2] = {{-0.25f, 0.20f}, {0.25f, -0.20f}};
+ const bool valid[2] = {true, true};
+ FocusMapping tracked;
+ check(calculate_focus_mapping(sym, 0.5, 0.5, tracked, 0.0, gaze, valid) &&
+       tracked.rect[0][0] < m.rect[0][0] &&
+       tracked.rect[1][0] > m.rect[1][0] &&
+       tracked.rect[0][1] < m.rect[0][1] &&
+       tracked.rect[1][1] > m.rect[1][1],
+       "focus: each eye follows its own gaze");
+
+ // An invalid eye falls back to the forward axis.
+ const bool oneValid[2] = {true, false};
+ FocusMapping oneEye;
+ check(calculate_focus_mapping(sym, 0.5, 0.5, oneEye, 0.0, gaze, oneValid) &&
+       oneEye.rect[0][0] < m.rect[0][0] &&
+       close_to(oneEye.rect[1][0], m.rect[1][0], 1e-5),
+       "focus: invalid gaze falls back per eye");
+
+ // The core's gaze tangents already hold the ini's offset: the fixed offset is not added a second time.
+ FocusMapping gazeUp;
+ check(calculate_focus_mapping(sym, 0.5, 0.5, gazeUp, 10.0, gaze, valid) &&
+       close_to(gazeUp.rect[0][1], tracked.rect[0][1], 1e-5),
+       "focus: a tracked gaze carries the offset already: not added twice");
+
+ // Non-finite gaze is ignored.
+ const float nan = std::numeric_limits<float>::quiet_NaN();
+ const float invalidGaze[2][2] = {{nan, 0.0f}, {0.0f, nan}};
+ FocusMapping fallback;
+ check(calculate_focus_mapping(sym, 0.5, 0.5, fallback, 0.0, invalidGaze, valid) &&
+       close_to(fallback.rect[0][0], m.rect[0][0], 1e-5) &&
+       close_to(fallback.rect[1][1], m.rect[1][1], 1e-5),
+       "focus: non-finite gaze uses the forward axis");
+ const float bad[2][4] = {{t, -t, -t, t}, {-t, t, -t, t}};
     FocusMapping kept = m;
     check(!calculate_focus_mapping(bad, 0.5, 0.5, kept) && kept.rect[0][0] == m.rect[0][0],
           "focus: a FOV with no width gives no mapping and leaves the last one");

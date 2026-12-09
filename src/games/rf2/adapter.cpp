@@ -56,7 +56,14 @@ public:
     bool has_qvfr() const override { return true; }
     bool adapter_qvfr() const override { return true; }
 
-    // The ini's focus box (at the start and live): the share of the eye's field of view the focus view covers.
+     // The core sets up eye gaze and calls qvfr_set_gaze only for a game that asks (GameAdapter::wants_gaze).
+     bool wants_gaze() const override { return analysis(); }
+     // OpenXR gaze per eye, forwarded by the core through the mod API.
+ void qvfr_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool) override {
+     if (analysis())
+         renderer.set_gaze(tan, valid);
+ }
+ // The ini's focus box (at the start and live): the share of the eye's field of view the focus view covers.
     void qvfr_set_live(double focusFraction, double focusFractionY, double, bool) override {
         if (analysis())
             renderer.set_focus(focusFraction, focusFractionY);
