@@ -912,7 +912,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         return;
     Replay* r = nullptr;
     ID3D12Resource* depth = nullptr;
-    UINT fw = 0, fh = 0, aceW = 0, aceH = 0;
+    UINT fw = 0, fh = 0;
     AcquireSRWLockExclusive(&focus.lock);
     const Twin* twin = scene_depth_twin();
     const bool ok = !focus.shadowBroken && !focus.tilesBroken && focus.gameHeap && focus.slotFirst && focus.shadowPatchPso &&
@@ -928,8 +928,6 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     if (ok) {
         fw = twin->focusW;
         fh = twin->focusH;
-        aceW = 2 * twin->eyeW;  // ACE's eye target (both eyes): its shadow constants' size row (kShadowShader)
-        aceH = twin->eyeH;
         depth = twin->focus.Get();
         if (!focus.normals || fw != focus.shadowFw || fh != focus.shadowFh || full != focus.shadowFull) {
             retire(focus.normals.Get());
@@ -975,10 +973,10 @@ void focus_shadow_record(List* gameList, const Stream& s) {
                 focus.shadowFw = fw;
                 focus.shadowFh = fh;
                 focus.shadowFull = full;
-                logd("replay focus: shadow: our normals %ux%u, deferred shadow %ux%u at bindless %u (%s, as ACE's: its draw's viewport %.0fx%.0f of the eye's %ux%u; camera rows remapped %u)",
+                logd("replay focus: shadow: our normals %ux%u, deferred shadow %ux%u at bindless %u (%s, as ACE's: its draw's viewport %.0fx%.0f of the eye's %ux%u)",
                      2 * fw, fh, full ? 2 * fw : fw, full ? fh : (fh + 1) / 2, focus.slotFirst + 15 - focus.baseIndex,
                      full ? "the focus views' full size" : "half size", s.shadowDraws[0].viewport.Width,
-                     s.shadowDraws[0].viewport.Height, twin->eyeW, twin->eyeH, focus.settings.shadowCam);
+                     s.shadowDraws[0].viewport.Height, twin->eyeW, twin->eyeH);
             }
         }
         if (!focus.shadowBroken)
@@ -1022,8 +1020,6 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         std::memcpy(&p[3], &ffw, 4);
         std::memcpy(&p[4], &ffh, 4);
         p[5] = boxYBits;
-        p[6] = focus.settings.shadowCam;  // (ACE 0.10: the shadow pass's camera rows, kShadowShader camRows)
-        p[7] = (std::min(aceW, 0xffffu) << 16) | std::min(aceH, 0xffffu);  // kShadowShader aceSize
         std::memcpy(&p[8], focus.gazeOffset, sizeof(focus.gazeOffset));
         l->SetComputeRootConstantBufferView(1, k == 0 ? normalsPass->cbv2 : s.shadowDraws[k - 1].cbv);
         l->SetComputeRoot32BitConstants(2, 12, p, 0);
@@ -1068,6 +1064,11 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         l->SetGraphicsRootDescriptorTable(3, listed(d.tables[3]));
         l->SetGraphicsRootDescriptorTable(4, listed(d.tables[4]));
         l->SetGraphicsRootConstantBufferView(5, mine[1 + e]);
+        // ACE 0.10: root 6 is the cascade shadow maps' bindless array (SRVs at t0 space 4: the PS's sampleCmp of each
+        // cascade, textureIndex in Csm[]); 0.9 had no root 6. Left unbound, the focus views read no shadow map and came
+        // out all in shadow (2026-12-09 run Y: "[6] table SRV x131072 at 0 space 4").
+        if (d.tables[6].ptr)
+            l->SetGraphicsRootDescriptorTable(6, listed(d.tables[6]));
         l->DrawInstanced(3, 1, 0, 0);
     }
     barrier(l, focus.shadow.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
