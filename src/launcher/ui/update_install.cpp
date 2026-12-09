@@ -110,17 +110,34 @@ void startup_updates_poll() {
     }
     if (!core && mods == 0)
         return;
+    // Close; Update Sim-QVFR (with a Sim-QVFR update); Update all (with mod updates: the mods first, then Sim-QVFR,
+    // whose install restarts the launcher). Sim-QVFR where this copy can't install it itself (a development build, no
+    // checked zip): About, with its Download.
     Sheet s;
     s.title = tr(L"Updates are available");
-    const wchar_t* where = core && mods ? tr(L"Install Sim-QVFR in About, and the mods in Settings. Nothing downloads until you do.")
-                           : core       ? tr(L"Install it in About. Nothing downloads until you do.")
-                                        : tr(L"Install them in Settings. Nothing downloads until you do.");
-    s.text = lines + L"\n" + where + L" " + tr(L"You can turn this window off in About.");
-    s.buttons = {tr(L"Not now"), tr(L"Show me")};
+    s.text = lines + L"\n" + tr(L"Nothing downloads until you choose to update.") +
+             (core ? L" " + std::wstring(tr(L"Updating Sim-QVFR restarts the launcher.")) : std::wstring()) + L"\n\n" +
+             tr(L"You can turn this window off in About.");
+    s.buttons = {tr(L"Close")};
+    if (core)
+        s.buttons.push_back(tr(L"Update Sim-QVFR"));
+    if (mods)
+        s.buttons.push_back(tr(L"Update all"));
     s.cancel = 0;
-    s.done = [core](int button, const std::wstring&) {
-        if (button == 1)
-            open_panel(core ? PanelKind::About : PanelKind::Settings);
+    const auto update_core = [] {
+        open_panel(PanelKind::About);  // its progress shows there, or its Download
+        if (installable())
+            start_install(false);
+    };
+    s.done = [core, update_core](int button, const std::wstring&) {
+        if (button == 0)
+            return;
+        if (core && button == 1) {
+            update_core();
+            return;
+        }
+        open_panel(PanelKind::Settings);  // each mod's progress shows there
+        start_mods_update_all(core ? std::function<void()>(update_core) : std::function<void()>());
     };
     open_sheet(std::move(s));
 }
@@ -181,13 +198,17 @@ void run_install(bool toStable = false) {
 }  // namespace
 
 // Install: asked first, in a sheet.
-void start_install() {
+void start_install(bool ask) {
     if (app.installing || !installable())
         return;
     refresh_checks();
     if (game_running()) {
         notify(trf(L"Close {game} first", {{L"game", game_name()}}),
                tr(L"Sim-QVFR’s layer is in use while the game runs, so it can’t be replaced yet."));
+        return;
+    }
+    if (!ask) {
+        run_install();
         return;
     }
     const std::wstring mb = std::to_wstring((app.release.zipSize + (1 << 19)) >> 20);

@@ -312,6 +312,10 @@ void start_mod_add(const std::wstring& zip);
 // Settings > Mods' update check for every mod (Sim-QVFR's own and community mods that name their releases), on a
 // worker: Check for updates, and the launcher's own at start-up (start_startup_update_checks).
 void start_mods_check();
+// Every mod with a newer release installed, one after the other (the start-up window's Update all), then `then` (its
+// Sim-QVFR update). A failure stops there with its error in Settings, and `then` doesn't run.
+void start_mods_update_all(std::function<void()> then);
+bool mods_queue_next();
 
 // The Hotkeys pane catching a wheel or controller button: polled this often.
 inline constexpr UINT_PTR kCaptureTimer = 2;
@@ -668,6 +672,12 @@ struct App {
     // Where the Settings-type panel and a mod's Details were last drawn: a click outside one closes it.
     Rect panelCard, modDetailCard;
     bool modsChecked = false, modsBusy = false;
+    // Update all (start_mods_update_all): the mods still to install (by id), how many were, a community mod's "approve it
+    // again" to say at the end, and what runs after the last.
+    std::vector<std::wstring> modsQueue;
+    int modsQueueCount = 0;
+    std::wstring modsQueueNote;
+    std::function<void()> modsQueueDone;
     int modDetail = -1;           // the mod whose Details are open over the Settings panel (pane_mods.cpp); -1 none
     bool modDetailTech = false;   // its Technical details shown
     float modDetailScroll = 0, modDetailScrollMax = 0;
@@ -771,7 +781,8 @@ void start_startup_update_checks();
 void startup_updates_poll();
 bool installable();
 bool game_running();
-void start_install();
+// Install: asked first in a sheet, or (`ask` false: the start-up window's Update, already the user's answer) straight away.
+void start_install(bool ask = true);
 void install_done(InstallResult* r);
 void refresh_backup();
 void skip_release(bool skip);

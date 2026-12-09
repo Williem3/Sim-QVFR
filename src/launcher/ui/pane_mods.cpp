@@ -1204,6 +1204,67 @@ void mods_work_done(ModWork* raw) {
                 app.modsMessage = tr(L"Installed. It changed, so it won’t run until you approve it again.");
                 app.modsTone = 1;
             }
+    // Update all (start_mods_update_all): the next mod, or what comes after the last. A failure stops it there, its
+    // error left showing, and what comes after (Sim-QVFR's own update) doesn't run.
+    if (w->kind == ModWork::Kind::Install && (!app.modsQueue.empty() || app.modsQueueDone)) {
+        if (!w->result.ok) {
+            app.modsQueue.clear();
+            app.modsQueueDone = nullptr;
+            return;
+        }
+        if (app.modsTone == 1)  // a community mod to approve again: said again at the end
+            app.modsQueueNote = app.modsMessage;
+        ++app.modsQueueCount;
+        if (mods_queue_next())
+            return;
+        app.modsMessage = !app.modsQueueNote.empty()
+                              ? app.modsQueueNote
+                              : trn(app.modsQueueCount, L"{count} mod updated. It’s used from the next launch.",
+                                    L"{count} mods updated. They’re used from the next launch.",
+                                    {{L"count", std::to_wstring(app.modsQueueCount)}});
+        app.modsTone = app.modsQueueNote.empty() ? 0 : 1;
+        const std::function<void()> then = std::move(app.modsQueueDone);
+        app.modsQueueDone = nullptr;
+        if (then)
+            then();
+    }
+}
+
+// Update all's next mod, by id (the list is read again after each install): false when none is left.
+bool mods_queue_next() {
+    while (!app.modsQueue.empty()) {
+        const std::wstring id = app.modsQueue.front();
+        app.modsQueue.erase(app.modsQueue.begin());
+        for (size_t i = 0; i < app.mods.size(); ++i)
+            if (app.mods[i].id == id && update_available(i)) {
+                start_mod_install(i, false);
+                if (app.modsBusy)
+                    return true;
+            }
+    }
+    return false;
+}
+
+void start_mods_update_all(std::function<void()> then) {
+    if (app.modsBusy)
+        return;
+    if (game_running()) {
+        notify(trf(L"Close {game} first", {{L"game", game_name()}}), tr(L"Close the game first: the mod’s DLL is in use."));
+        return;
+    }
+    app.modsQueue.clear();
+    app.modsQueueNote.clear();
+    app.modsQueueCount = 0;
+    for (size_t i = 0; i < app.mods.size(); ++i)
+        if (update_available(i))
+            app.modsQueue.push_back(app.mods[i].id);
+    app.modsQueueDone = std::move(then);
+    if (!mods_queue_next()) {  // no mod to update: straight on
+        const std::function<void()> next = std::move(app.modsQueueDone);
+        app.modsQueueDone = nullptr;
+        if (next)
+            next();
+    }
 }
 
 void start_mod_add(const std::wstring& zip) {
