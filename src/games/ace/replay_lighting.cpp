@@ -9,6 +9,7 @@
 
 #include "../../log.h"
 #include "fingerprint.h"
+#include "fingerprint_gate.h"
 #include "replay_mirror.h"
 #include "replay_shaders.h"
 
@@ -994,6 +995,10 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     if (static std::atomic<bool> said{false}; shader_capture_on() && !said.exchange(true))
         logd("replay shaders: the shadow pass: normals pso %p, deferredShadows pso %p / %p", static_cast<void*>(normalsPass->pso),
              static_cast<void*>(s.shadowDraws[0].pso), static_cast<void*>(s.shadowDraws[1].pso));
+    if (static std::atomic<bool> rootSaid{false}; !rootSaid.exchange(true)) {  // which table holds which texture
+        ace_fingerprint_log_root(s.shadowDraws[0].root, "deferredShadows: we bind our depth at table 1, our normals at table 2");
+        ace_fingerprint_log_root(normalsPass->root, "normalReconstructionViewSpace: our depth at table 0, our normals' UAV at table 1, constants at 2");
+    }
     ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     // 1. The constants: normals', then each eye's shadow.
