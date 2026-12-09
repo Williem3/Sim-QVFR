@@ -317,6 +317,12 @@ void load_experiment() {
              "(feather in alpha); composed as before with the helmet on",
              experiment.focusLayer,
              experiment.focusLayer == 2 ? "a quad layer per eye, 100 m out" : "a second projection layer");
+        experiment.focusLayerEdge =
+            static_cast<float>(std::min(20u, GetPrivateProfileIntW(L"experiment", L"focus_layer_edge", 3, ini.c_str()))) /
+            100.0f;
+        logf("experiment: focus_layer_edge=%.0f%%: the focus layer's outer edge fades out over the periphery's colour "
+             "(alpha unpremultiplied)%s",
+             experiment.focusLayerEdge * 100, experiment.focusLayerEdge > 0 ? "" : "; 0: a hard opaque edge");
     }
     // native_quad_views (auto by default): the runtime composes the four views if it offers quad views
     // (layer/native_quad.cpp). The instance already asked for the extension (native_quad_wanted); here only whether this

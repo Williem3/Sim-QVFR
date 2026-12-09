@@ -46,6 +46,8 @@ With ACC's DLSS on in its video settings (its quality setting doesn't matter), S
   it, and the sharp area goes as a second layer on top of it, which the headset's software blends in itself. Without it,
   Sim-QVFR builds each eye's picture at the focus density (a 140% focus density makes a 140% picture). With the helmet
   on, the picture is put together as before.
+- `focus_layer_edge=3`: with `focus_layer`, the outer 3% of the sharp area fades out over the side vision's own colours,
+  so there's no hard line where the two layers meet. 0 gives a hard edge; up to 20.
 
 ## What's different with Sim-QVFR
 

@@ -109,6 +109,10 @@ struct Experiment {
     // feather in alpha), so the runtime samples the focus views at their own density (V4D3D11::focusChain).
     // 2: the focus views as two quad layers instead, one per eye (SteamVR misplaced and warped the projection layer).
     int focusLayer = 0;
+    // focus_layer (not native quad views): the focus layer's outer edge, as a share of the box (the feather's units),
+    // that fades out to nothing over the periphery's own colour ([experiment] focus_layer_edge, percent, default 3;
+    // 0: a hard opaque edge, round 2's). Hides a hard line and the runtime's colour fringe at the layer's edge.
+    float focusLayerEdge = 0.03f;
     // [experiment] native_quad_views=1: the runtime composes quad views if it can (NativeQuad below); a D3D11 game with
     // separate views (LMU) only for now. Read before the instance exists (native_quad_wanted).
     bool nativeQuadViews = false;

@@ -265,7 +265,7 @@ bool v4d3d11_focus_resources(XrSession session, uint32_t w, uint32_t h) {
     v4d3d11.focusW = w;
     v4d3d11.focusH = h;
     v4d3d11.focusFailed = false;
-    logf("views4 d3d11: focus_layer: focus views' swapchain %p %ux%u (%u images, RGBA8 sRGB, premultiplied alpha); "
+    logf("views4 d3d11: focus_layer: focus views' swapchain %p %ux%u (%u images, RGBA8 sRGB, unpremultiplied alpha); "
          "no %ux%u output chain",
          static_cast<void*>(chain), info.width, info.height, count, 2 * quad.nativeW, quad.nativeH);
     return true;
@@ -655,8 +655,13 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     for (int e = 0; e < 2; ++e) {
         EyeComposition& d = drawn[e];
         d.viewTan[0] = 1;
-        d.viewTan[1] = nativeQuad.active ? kNativeOutlineInset : 0.0f;
-        d.viewTan[2] = d.viewTan[3] = 0;
+        // focus_layer: the outermost focusLayerEdge of the box is the periphery's own colour, its alpha fading 1 -> 0
+        // outward (viewTan.w; unpremultiplied, so where the two layers match the runtime's blend changes nothing in any
+        // colour space), the feather and the outline moved in by it.
+        const float edge = nativeQuad.active ? 0.0f : experiment.focusLayerEdge;
+        d.viewTan[1] = nativeQuad.active ? kNativeOutlineInset : edge;
+        d.viewTan[2] = 0;
+        d.viewTan[3] = edge;
         if (overRegion)
             std::memcpy(d.regionTan, regionImage[e].tan, sizeof(d.regionTan));
     }
@@ -748,7 +753,7 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     }
     if (v4d3d11.layered++ == 0 || v4d3d11.lastFallback) {
         logf("views4 d3d11: %s (eye 0: periphery %dx%d of the game's image at %d,%d, FOV tangents %.3f %.3f %.3f %.3f; "
-             "focus %dx%d over tangents %.3f %.3f %.3f %.3f, feather %.0f%%)%s",
+             "focus %dx%d over tangents %.3f %.3f %.3f %.3f, feather %.0f%%, edge fade %.0f%%)%s",
              nativeQuad.active ? "native quad views: the eyes and the focus views as one four-view layer"
              : padded          ? "focus_layer: two layers, the periphery from a chain of its own, the focus opaque with "
                                  "its feather blended in"
@@ -756,7 +761,8 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
              outer[0].width, outer[0].height, copy[0].subImage.imageRect.offset.x, copy[0].subImage.imageRect.offset.y,
              eyes[0].outerTan[0], eyes[0].outerTan[1], eyes[0].outerTan[2], eyes[0].outerTan[3], rects[0][2],
              rects[0][3], eyes[0].focusTan[0], eyes[0].focusTan[1], eyes[0].focusTan[2], eyes[0].focusTan[3],
-             experiment.feather * 100, padded && nativeQuad.active ? "; the periphery padded out to the runtime's eyes" : "");
+             experiment.feather * 100, nativeQuad.active ? 0.0f : experiment.focusLayerEdge * 100,
+             padded && nativeQuad.active ? "; the periphery padded out to the runtime's eyes" : "");
         v4d3d11.lastFallback = nullptr;
     }
     return true;
