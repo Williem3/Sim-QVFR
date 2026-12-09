@@ -911,7 +911,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         return;
     Replay* r = nullptr;
     ID3D12Resource* depth = nullptr;
-    UINT fw = 0, fh = 0;
+    UINT fw = 0, fh = 0, aceW = 0, aceH = 0;
     AcquireSRWLockExclusive(&focus.lock);
     const Twin* twin = scene_depth_twin();
     const bool ok = !focus.shadowBroken && !focus.tilesBroken && focus.gameHeap && focus.slotFirst && focus.shadowPatchPso &&
@@ -927,6 +927,8 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     if (ok) {
         fw = twin->focusW;
         fh = twin->focusH;
+        aceW = 2 * twin->eyeW;  // ACE's eye target (both eyes): its shadow constants' size row (kShadowShader)
+        aceH = twin->eyeH;
         depth = twin->focus.Get();
         if (!focus.normals || fw != focus.shadowFw || fh != focus.shadowFh || full != focus.shadowFull) {
             retire(focus.normals.Get());
@@ -989,6 +991,9 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepShadow);
+    if (static std::atomic<bool> said{false}; shader_capture_on() && !said.exchange(true))
+        logd("replay shaders: the shadow pass: normals pso %p, deferredShadows pso %p / %p", static_cast<void*>(normalsPass->pso),
+             static_cast<void*>(s.shadowDraws[0].pso), static_cast<void*>(s.shadowDraws[1].pso));
     ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     // 1. The constants: normals', then each eye's shadow.
@@ -1013,6 +1018,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         std::memcpy(&p[4], &ffh, 4);
         p[5] = boxYBits;
         p[6] = focus.settings.shadowCam;  // (ACE 0.10: the shadow pass's camera rows, kShadowShader camRows)
+        p[7] = (std::min(aceW, 0xffffu) << 16) | std::min(aceH, 0xffffu);  // kShadowShader aceSize
         std::memcpy(&p[8], focus.gazeOffset, sizeof(focus.gazeOffset));
         l->SetComputeRootConstantBufferView(1, k == 0 ? normalsPass->cbv2 : s.shadowDraws[k - 1].cbv);
         l->SetComputeRoot32BitConstants(2, 12, p, 0);

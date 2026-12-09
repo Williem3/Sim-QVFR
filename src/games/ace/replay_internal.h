@@ -911,6 +911,9 @@ void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo);
 void const_dump_record_kind(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo, int kind);
 void const_dump_poll();
 void const_dump_note_vs(const D3D12_SHADER_BYTECODE& vs);
+// replay_shader_capture: a pipeline's shader saved (once per distinct shader) and logged with the pipeline.
+void shader_capture_note(ID3D12PipelineState* pso, const char* stage, const D3D12_SHADER_BYTECODE& bc);
+bool shader_capture_on();
 
 // ---- replay_samples.cpp
 void focus_copy_sample();

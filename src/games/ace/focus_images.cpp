@@ -99,6 +99,8 @@ public:
         // ACE's API path draws its focus views from ACE's single-pass stereo lists: on before ACE makes its renderer.
         if (s.compose && !simqvfr::ace_fingerprints_closed())
             simqvfr::ace_single_pass_stereo_on();
+        if (s.mode == 3 && read_uint(ini, L"replay_shader_capture", 0) != 0)
+            simqvfr::replay_shader_capture_enable();  // (before the game makes its pipelines)
         if (s.mode == 3)
             simqvfr::replay_probe_early_swap_chain();  // before the game makes its window swap chain
         const bool sky = read_uint(ini, L"replay_sky", api) != 0, tiles = read_uint(ini, L"replay_tiles", api) != 0;

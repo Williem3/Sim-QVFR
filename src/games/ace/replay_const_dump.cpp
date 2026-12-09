@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_set>
 
 #include <d3dcompiler.h>
 
@@ -359,4 +360,47 @@ void const_dump_note_vs(const D3D12_SHADER_BYTECODE& vs) {
          parts.empty() ? " (not a DXBC container)" : parts.c_str(), file.string().c_str());
 }
 
+// ---- [experiment] replay_shader_capture=1 (a diagnostic): every distinct shader ACE makes a pipeline with saved to
+// logs\replay\shaders\<fnv32>.bin, and each pipeline's stages logged ("replay shaders: pso P vs H"), so a pass the
+// census names by its pipeline can be read offline (dxc -dumpbin).
+namespace {
+std::atomic<bool> captureOn{false};
+SRWLOCK captureLock = SRWLOCK_INIT;
+std::unordered_set<uint32_t> captured;  // under captureLock
+}  // namespace
+
+bool shader_capture_on() { return captureOn.load(std::memory_order_relaxed); }
+
+void shader_capture_note(ID3D12PipelineState* pso, const char* stage, const D3D12_SHADER_BYTECODE& bc) {
+    if (!captureOn.load(std::memory_order_relaxed) || !pso || !bc.pShaderBytecode || bc.BytecodeLength < 32 ||
+        bc.BytecodeLength > (16u << 20))
+        return;
+    std::string bytes(bc.BytecodeLength, '\0');
+    if (!copy_bytes(bc.pShaderBytecode, bc.BytecodeLength, bytes.data()))
+        return;
+    uint32_t h = 2166136261u;
+    for (const char c : bytes)
+        h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+    AcquireSRWLockExclusive(&captureLock);
+    const bool fresh = captured.insert(h).second;
+    ReleaseSRWLockExclusive(&captureLock);
+    char name[16];
+    std::snprintf(name, sizeof(name), "%08x", h);
+    if (fresh) {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"replay" / L"shaders";
+        std::filesystem::create_directories(dir, ec);
+        std::ofstream(dir / (std::string(name) + ".bin"), std::ios::binary)
+            .write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    logd("replay shaders: pso %p %s %s (%zu B%s)", static_cast<void*>(pso), stage, name, bytes.size(), fresh ? ", saved" : "");
+}
+
 }  // namespace simqvfr::replay_detail
+
+namespace simqvfr {
+void replay_shader_capture_enable() {
+    replay_detail::captureOn.store(true);
+    log_line("replay shaders: capture on: every pipeline's shaders saved to logs\\replay\\shaders (replay_shader_capture=1)");
+}
+}  // namespace simqvfr

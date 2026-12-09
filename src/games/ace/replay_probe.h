@@ -152,6 +152,8 @@ void replay_probe_frame_end();
 // pipeline-library loads, constant-buffer views) on D3D12's shared device vtable, through a throwaway device. The game's
 // pipelines come from its PSO cache before the session; hooks installed at the session see none of them.
 void replay_probe_early_sky();
+// [experiment] replay_shader_capture=1: every distinct shader of ACE's pipelines saved (logs\replay\shaders), a diagnostic.
+void replay_shader_capture_enable();
 // At instance creation too: the game's window swap chain is watched from its creation, so its back buffers never enter
 // the view records (they hold references, and DXGI refuses to resize a swap chain whose buffers are still held).
 void replay_probe_early_swap_chain();

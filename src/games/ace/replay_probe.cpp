@@ -770,6 +770,8 @@ int pso_kind(ID3D12PipelineState* pso) {
                : std::wcscmp(name, L"InstanceVisibilityInstanceCullForDirectionalShadowDepth") == 0 ? 26
                : std::wcscmp(name, L"InstanceVisibilityFinalizeDrawCommands") == 0 ? 27
                                                                          : 0;
+    if (name[0] && shader_capture_on())  // (replay_shader_capture: the pipeline's name beside its shaders)
+        logd("replay shaders: pso %p named %ls (kind %d)", static_cast<void*>(pso), name, kind);
     AcquireSRWLockExclusive(&focus.psoLock);
     focus.psoKinds[pso] = kind;
     ReleaseSRWLockExclusive(&focus.psoLock);
@@ -1548,6 +1550,7 @@ void count_pipeline() {
 void note_sky_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& ps) {
     if (!pso)
         return;
+    shader_capture_note(pso, "ps", ps);  // (replay_shader_capture)
     AcquireSRWLockExclusive(&focus.psoLock);  // a pipeline just made: what an older one at this address was is forgotten
     focus.skyPsos.erase(pso);
     focus.psoKinds.erase(pso);
@@ -1567,6 +1570,7 @@ void note_sky_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& ps) {
 void note_tyre_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& vs) {
     if (!pso)
         return;
+    shader_capture_note(pso, "vs", vs);  // (replay_shader_capture)
     AcquireSRWLockExclusive(&focus.psoLock);  // a pipeline just made: an older one's record at this address goes
     focus.tyrePsos.erase(pso);
     focus.vsSeen.erase(pso);
@@ -1654,8 +1658,11 @@ HRESULT STDMETHODCALLTYPE libStreamHook(ID3D12PipelineLibrary1* lib, LPCWSTR nam
 // 32-bit enum), its struct follows at that struct's own alignment. (Testing every 8 bytes for the VS / PS type, as
 // before, took other subobjects' data for shaders: the guarded faults in is_sky_shader, 13-22 a session.) An unknown
 // type ends the walk: its size isn't known, so nothing after it can be found.
-bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_BYTECODE& vs, D3D12_SHADER_BYTECODE& ps) {
+bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_BYTECODE& vs, D3D12_SHADER_BYTECODE& ps,
+                    D3D12_SHADER_BYTECODE* cs = nullptr) {
     vs = ps = {};
+    if (cs)
+        *cs = {};
     if (!desc || !desc->pPipelineStateSubobjectStream)
         return false;
     const auto* p = static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream);
@@ -1698,7 +1705,7 @@ bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_B
             SUBOBJECT(RASTERIZER2, D3D12_RASTERIZER_DESC2)
 #undef SUBOBJECT
         default:
-            return vs.pShaderBytecode || ps.pShaderBytecode;
+            return vs.pShaderBytecode || ps.pShaderBytecode || (cs && cs->pShaderBytecode);
         }
         const size_t inner = up(at + sizeof(type), align);
         if (inner + size > total)
@@ -1707,16 +1714,20 @@ bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_B
             std::memcpy(&vs, p + inner, sizeof(vs));
         else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)
             std::memcpy(&ps, p + inner, sizeof(ps));
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS && cs)
+            std::memcpy(cs, p + inner, sizeof(*cs));
         at = up(inner + size, sizeof(void*));
     }
-    return vs.pShaderBytecode || ps.pShaderBytecode;
+    return vs.pShaderBytecode || ps.pShaderBytecode || (cs && cs->pShaderBytecode);
 }
 void note_stream_pso(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, void* pso) {
     count_pipeline();
-    D3D12_SHADER_BYTECODE vs, ps;
-    if (!stream_shaders(desc, vs, ps))
+    D3D12_SHADER_BYTECODE vs, ps, cs;
+    if (!stream_shaders(desc, vs, ps, &cs))
         return;
     auto* const state = static_cast<ID3D12PipelineState*>(pso);
+    if (cs.pShaderBytecode)  // (replay_shader_capture)
+        shader_capture_note(state, "cs", cs);
     if (vs.pShaderBytecode)
         note_tyre_pso(state, vs);
     if (ps.pShaderBytecode)
