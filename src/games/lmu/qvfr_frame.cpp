@@ -26,6 +26,7 @@
 #include "../../sha256_file.h"
 #include "../qvfr_off.h"
 #include "car_light.h"
+#include "dlss_inputs.h"
 #include "../../engine/dlss_math.h"
 #include "../../engine/dlss_views.h"
 #include "../../engine/ngx_dlss.h"
@@ -1179,6 +1180,17 @@ void ab_frame_begin(simqvfr::CarLighting& light) {
             simqvfr::logf("lmu car light: Ctrl+Alt+K: the debug view %s", kViews[car_light_debug_view()]);
         }
         debugKeyHeld = debugDown;
+        // Ctrl+Alt+Q: a mark in the log, pressed when a glitch is seen (the camera watch's lines about it are found by
+        // its time; dlss_inputs.h lmu_camera_watch_mark says the pass's cameras in full at the next passes).
+        static bool markKeyHeld = false;
+        const bool markDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('Q') & 0x8000);
+        if (markDown && !markKeyHeld) {
+            static unsigned marks = 0;
+            simqvfr::logf("lmu glitch mark %u: Ctrl+Alt+Q pressed", ++marks);
+            lmu_camera_watch_mark();
+        }
+        markKeyHeld = markDown;
         // Ctrl+Alt+J: the reflections' check against the other eye (car_light.h car_light_set_both_eyes).
         static bool bothKeyHeld = false;
         const bool bothDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&

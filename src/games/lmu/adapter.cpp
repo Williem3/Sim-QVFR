@@ -530,6 +530,8 @@ public:
         const bool mvr = has_qvfr() && simqvfr::games::multi_view_on(&kGame, ini);
         mvrProbe_ = (mvr || GetPrivateProfileIntW(L"experiment", L"lmu_mvr_probe", 0, ini) != 0) &&
                     mvr_probe_install(ini, mvr, mvr);
+        // The YEBIS roles are the mod's own, by the checksums the probe names the shaders with (mvr, above).
+        mvr_no_checksums(GetPrivateProfileIntW(L"experiment", L"lmu_mvr_no_checksums", 0, ini) != 0);
     }
     void d3d11_session(ID3D11Device* device) override {
         if (mvrProbe_)

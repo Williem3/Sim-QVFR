@@ -590,6 +590,7 @@ void keep_view_pair(int& identity) {
     if (p.frame != g.carFrame) {
         p.frame = g.carFrame;
         p.count = p.next = 0;
+        p.added = 0;
         p.last = -1;
     }
     if (identity < 0)
@@ -606,8 +607,20 @@ void keep_view_pair(int& identity) {
             p.worldDraws[i] += world;
             return;
         }
-    const int at = p.count < State::kViewPairs ? p.count++ : p.next;
+    // Full: the one with the fewest static-world draws goes (view_pair.h pair_to_replace), never the world's camera.
+    const bool full = p.count >= State::kViewPairs;
+    const int at = full ? pair_to_replace(p.worldDraws, State::kViewPairs, p.next) : p.count++;
     p.next = (at + 1) % State::kViewPairs;
+    if (full) {  // the camera watch's: a pair lost to a later one, and whether it was a camera of the static world
+        ++g.pairReplaced;
+        if (p.worldDraws[at]) {
+            ++g.pairReplacedWorld;
+            if (p.worldDraws[at] > g.pairReplacedWorldMost)
+                g.pairReplacedWorldMost = p.worldDraws[at];
+        }
+    }
+    if (static_cast<uint32_t>(++p.added) > g.pairAddedMost)
+        g.pairAddedMost = static_cast<uint32_t>(p.added);
     std::memcpy(p.pair[at], g.viewPair, sizeof(g.viewPair));
     p.worldDraws[at] = world;
     p.carDraws[at] = 0;

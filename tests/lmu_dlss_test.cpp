@@ -2,6 +2,7 @@
 // located FOV moves the image by the pixels asked, and depth reprojection gives a still world's motion vectors, with the
 // eye's and the focus view's jitter taken out. The projection is LMU's (tests/lmu_focus_test.cpp; docs/recon-lmu.md A2).
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -355,6 +356,37 @@ int SIM_QVFR_TEST_MAIN() {
         for (int i = 0; i < 16; ++i)
             skew[i] = static_cast<float>(sheared[i]);
         check(!lmu::projection_of_pair(v, skew, mirrorP), "view pair: a product not of the shape refused");
+    }
+
+    {  // The camera ring when full (view_pair.h pair_to_replace): the world's camera stays, the rest go in turn.
+        std::uint32_t world[16] = {};
+        world[5] = 930;  // the world's camera
+        int next = 0;
+        bool kept = true, turned = true;
+        int last = -1;
+        for (int i = 0; i < 600; ++i) {  // a grid's worth of the cars' own cameras, none with static-world draws
+            const int at = lmu::pair_to_replace(world, 16, next);
+            kept = kept && at != 5;
+            turned = turned && at != last;
+            last = at;
+            world[at] = 0;
+            next = (at + 1) % 16;
+        }
+        check(kept, "view pair: a full ring never gives up the pair with the most static-world draws");
+        check(turned, "view pair: a full ring replaces its other pairs in turn");
+        std::uint32_t ones[16];
+        for (auto& w : ones)
+            w = 1;
+        ones[3] = 0;
+        check(lmu::pair_to_replace(ones, 16, 7) == 3, "view pair: the pair with the fewest static-world draws goes");
+        const M4 camView = view_of(459.8, 21.0, -373.4, 0.7);
+        float vf[16];
+        for (int i = 0; i < 16; ++i)
+            vf[i] = static_cast<float>(camView[i]);
+        double at[3];
+        lmu::camera_position(vf, at);
+        check(std::fabs(at[0] - 459.8) < 0.01 && std::fabs(at[1] - 21.0) < 0.01 && std::fabs(at[2] + 373.4) < 0.01,
+              "view pair: the camera's place from its view matrix");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

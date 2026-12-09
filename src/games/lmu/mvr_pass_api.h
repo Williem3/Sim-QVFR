@@ -208,8 +208,8 @@ void mvr_pass_begin(int pass, const MvrPassView* view, bool sample, bool replace
     g.obsCopyCount = 0;
     g.observeShape = !g.drawFocus || !g.lastFrameFinals;
     g.stats.shapeSkippedPasses += pass < 2 && !g.observeShape ? 1 : 0;
-    g.copyUnknown = g.copyKnownForTests >= 0 ? g.copyKnownForTests == 0 : mvr_probe_yebis_copies() == 0;
-    g.blitUnknown = g.blitKnownForTests >= 0 ? g.blitKnownForTests == 0 : mvr_probe_final_blits() == 0;
+    g.copyUnknown = g.copyKnownForTests >= 0 ? g.copyKnownForTests == 0 : !g.copySeen && mvr_probe_yebis_copies() == 0;
+    g.blitUnknown = g.blitKnownForTests >= 0 ? g.blitKnownForTests == 0 : !g.blitSeen && mvr_probe_final_blits() == 0;
     if (pass == 0)
         g.finalThisFrame[0] = g.finalThisFrame[1] = false;  // a new frame: its own focus finals
     if (pass == 0 && cb_track()) {  // car (or view) tracking: the matrices drawn from now on are this frame's
@@ -448,6 +448,10 @@ void mvr_roles_known_for_tests(int copy, int blit) {
     g.blitUnknown = blit == 0;
 }
 void mvr_shape_force_bad(bool bad) { g.shapeForceBad = bad; }
+void mvr_no_checksums(bool on) {
+    g.noChecksums = on;
+    ++g.roleEpoch;  // the cached roles looked up again
+}
 void mvr_test_reads_as_game(bool on) { g.readsAsGameForTests = on; }
 
 void mvr_fsr(bool on, ID3D11Resource* eye0, ID3D11Resource* eye1) {
@@ -504,6 +508,16 @@ int mvr_view_pairs(int pass, float (*pairs)[32], unsigned* worldDraws, int max) 
             worldDraws[i] = p.worldDraws[i];
     }
     return n;
+}
+
+void mvr_view_pair_watch(unsigned long long& replaced, unsigned long long& replacedWorld, unsigned& replacedWorldMost,
+                         unsigned& addedMost) {
+    replaced = g.pairReplaced;
+    replacedWorld = g.pairReplacedWorld;
+    replacedWorldMost = g.pairReplacedWorldMost;
+    addedMost = g.pairAddedMost;
+    g.pairReplaced = g.pairReplacedWorld = 0;
+    g.pairReplacedWorldMost = g.pairAddedMost = 0;
 }
 
 bool mvr_scene_size(unsigned& width, unsigned& height) {
