@@ -426,6 +426,7 @@ float4 FocusLayerPS(V v) : SV_Target {
     // premultiplied in sRGB-encoded values (the runtime's blend, run 7): the runtime cross-fades it over its own
     // periphery, so no filter or lens-fringe difference between two copies of the periphery can show, and the edge
     // reaches alpha 0.
+    // 8: the same premultiplied in linear light (a runtime that blends as OpenXR says: SteamVR).
     if (mode > 6.5) {
         float aw = saturate(e / max(params.x, 1e-4));
         aw = aw * aw * (3 - 2 * aw);
@@ -434,6 +435,8 @@ float4 FocusLayerPS(V v) : SV_Target {
             c = saturate(border_color().rgb);
             aw = 1;
         }
+        if (mode > 7.5)
+            return float4(c * aw, aw);
         const float3 p = aw * (c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055);
         return float4(p <= 0.04045 ? p / 12.92 : pow((p + 0.055) / 1.055, 2.4), aw);
     }

@@ -320,20 +320,24 @@ void load_experiment() {
         experiment.focusLayerEdge =
             static_cast<float>(std::min(20u, GetPrivateProfileIntW(L"experiment", L"focus_layer_edge", 3, ini.c_str()))) /
             100.0f;
-        experiment.focusLayerAlpha =
-            static_cast<int>(std::min(7u, GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 7, ini.c_str())));
+        const UINT alphaIni = GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 99, ini.c_str());
+        experiment.focusLayerAlphaAuto = alphaIni == 99;  // unset: by the runtime at xrCreateSession
+        experiment.focusLayerAlpha = static_cast<int>(experiment.focusLayerAlphaAuto ? 8u : std::min(8u, alphaIni));
         const int alphaMode = experiment.focusLayerAlpha.load();
-        static const char* const kAlphaModes[8] = {"unpremultiplied (the layer's flag set)",
+        static const char* const kAlphaModes[9] = {"unpremultiplied (the layer's flag set)",
                                                    "premultiplied in linear light",
                                                    "premultiplied in sRGB-encoded values",
                                                   "DIAGNOSTIC: the box our copy of the periphery, opaque",
                                                   "DIAGNOSTIC: the focus layer invisible (alpha 0)",
                                                   "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied linear",
                                                   "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded",
-                                                  "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)"};
+                                                  "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)",
+                                                  "the focus alone, feather in alpha, premultiplied in linear light (no periphery copy)"};
         logf("experiment: focus_layer_edge=%.0f%%: the focus layer's outer edge fades out over the periphery's colour; "
-             "focus_layer_alpha=%d: alpha %s %s%s",
-             experiment.focusLayerEdge * 100, alphaMode, kAlphaModes[alphaMode],
+             "focus_layer_alpha=%d%s: alpha %s %s%s",
+             experiment.focusLayerEdge * 100, alphaMode,
+             experiment.focusLayerAlphaAuto ? " (unset: chosen by the runtime once the session starts)" : "",
+             kAlphaModes[alphaMode],
              simqvfr::kDevBuild ? "(Ctrl+Alt+A cycles it)" : "",
              experiment.focusLayerEdge > 0 ? "" : "; edge 0: a hard opaque edge");
     }

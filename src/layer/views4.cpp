@@ -351,15 +351,16 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         static bool held = false;
         const bool down = key_held(KeyCombo{'A', true, true, false});
         if (down && !held) {
-            const int nextMode = (experiment.focusLayerAlpha.load() + 1) % 8;
+            const int nextMode = (experiment.focusLayerAlpha.load() + 1) % 9;
             experiment.focusLayerAlpha = nextMode;
-            static const char* const kModes[8] = {"unpremultiplied (the layer's flag set)", "premultiplied in linear light",
+            static const char* const kModes[9] = {"unpremultiplied (the layer's flag set)", "premultiplied in linear light",
                                                   "premultiplied in sRGB-encoded values",
                                                   "DIAGNOSTIC: the box our copy of the periphery, opaque",
                                                   "DIAGNOSTIC: the focus layer invisible (alpha 0)",
                                                   "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied linear",
                                                   "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded",
-                                                  "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)"};
+                                                  "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)",
+                                                  "the focus alone, feather in alpha, premultiplied in linear light (no periphery copy)"};
             logf("live: focus_layer_alpha=%d: alpha %s (Ctrl+Alt+A)", nextMode, kModes[nextMode]);
         }
         held = down;

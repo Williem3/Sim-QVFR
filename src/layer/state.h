@@ -117,7 +117,11 @@ struct Experiment {
     // UNPREMULTIPLIED flag; a runtime ignoring it shows a bright, hazy ring), 1 premultiplied in linear light (a runtime
     // blending sRGB-encoded values shows a pale ring), 2 premultiplied in sRGB-encoded values (exact for a runtime that
     // blends encoded values and ignores the flag). Live: Ctrl+Alt+A cycles it (views4_submit), a log line each time.
-    std::atomic<int> focusLayerAlpha = 7;  // 7: clean on Pimax (2026-12-09 run 8, accfl8-m7)
+    // 7: clean on Pimax (blends sRGB-encoded values, ignores the unpremultiplied flag; run 8), 8: its linear twin, clean
+    // on SteamVR (blends in linear light as OpenXR says; 2026-12-09). Unset in the ini: chosen by the runtime at
+    // xrCreateSession (focusLayerAlphaAuto; focus_layer_alpha_for_runtime).
+    std::atomic<int> focusLayerAlpha = 8;
+    bool focusLayerAlphaAuto = true;
     // [experiment] native_quad_views=1: the runtime composes quad views if it can (NativeQuad below); a D3D11 game with
     // separate views (LMU) only for now. Read before the instance exists (native_quad_wanted).
     bool nativeQuadViews = false;
