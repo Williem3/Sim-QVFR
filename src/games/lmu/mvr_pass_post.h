@@ -17,6 +17,8 @@ void trace_post_draw(ID3D11DeviceContext* context, ID3D11PixelShader* ps) {
     if (rtv)
         rtv->GetResource(&target);
     const bool intoResolved = target && target.Get() == g.resolved[g.pass].Get();
+    if (target && !intoResolved && g.afterCopyCount < static_cast<int>(std::size(g.afterCopyTargets)))
+        g.afterCopyTargets[g.afterCopyCount++] = target.Get();  // composite_by_bindings: drawn after the copy
     if (g.postTrace.size() < 3000) {
         char s[96];
         std::snprintf(s, sizeof(s), " %08x%s>%s%s", named ? c[0] : 0, named ? "" : "?", describe(target.Get()).c_str(),
@@ -61,9 +63,10 @@ void trace_post_draw(ID3D11DeviceContext* context, ID3D11PixelShader* ps) {
 
 // After the copy: YEBIS's composite by what it does, whatever its tone curve (LMU switches between variants, e.g. in the
 // pits and on track: 60678228, b7eb8877, 2026-11-09): a draw into the resolve's target reading the copy's output (t0),
-// a glare (t1) and the 1x1 exposure (t2). The copy's output, or an image just like it (same size, format, one sample):
-// a full-size stage between the copy and the downsamples (pixel shader aa30cec5) can write the image the composite
-// reads (issue 66: t0 1827x931 f9, not the copy's own target).
+// a glare (t1) and the 1x1 exposure (t2). The copy's output, or an image just like it (same size, format, one sample)
+// that a draw of this pass wrote after the copy: a full-size stage between the copy and the downsamples (pixel shader
+// aa30cec5) can write the image the composite reads (issue 66: t0 1827x931 f9, not the copy's own target). Any other
+// image of that size (another frame's, the other eye's) isn't taken: replaying the wrong draw would mar the focus view.
 bool composite_by_bindings(ID3D11DeviceContext* context) {
     ComPtr<ID3D11RenderTargetView> rtv;
     context->OMGetRenderTargets(1, &rtv, nullptr);
@@ -82,9 +85,12 @@ bool composite_by_bindings(ID3D11DeviceContext* context) {
         }
     ComPtr<ID3D11Texture2D> exposure;
     D3D11_TEXTURE2D_DESC ed{};
-    if (!r[0] || !r[1] || !r[2] || FAILED(r[2].As(&exposure)))
+    if (!r[0] || !r[1] || !r[2] || r[1].Get() == r[0].Get() || FAILED(r[2].As(&exposure)))
         return false;
     if (r[0].Get() != g.copyTarget.Get()) {
+        const ID3D11Resource* const t0 = r[0].Get();
+        if (std::find(g.afterCopyTargets, g.afterCopyTargets + g.afterCopyCount, t0) == g.afterCopyTargets + g.afterCopyCount)
+            return false;
         ComPtr<ID3D11Texture2D> scene, copy;
         D3D11_TEXTURE2D_DESC sd{}, cd{};
         if (FAILED(r[0].As(&scene)) || FAILED(g.copyTarget.As(&copy)))

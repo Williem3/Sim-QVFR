@@ -31,14 +31,16 @@
                             depth = texture(device.Get(), W, H, DXGI_FORMAT_D24_UNORM_S8_UINT, 4, D3D11_BIND_DEPTH_STENCIL),
                             scene = texture(device.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT),
                             sceneCopy = texture(device.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                            midImage = texture(device.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                            staleImage = texture(device.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT),
                             half = texture(device.Get(), W / 2, H / 2, DXGI_FORMAT_R16G16B16A16_FLOAT),
                             glare = texture(device.Get(), glareW, glareH, DXGI_FORMAT_R11G11B10_FLOAT);
     const uint32_t grey = 0xff808080;
     ComPtr<ID3D11Texture2D> exposure =
         texture(device.Get(), 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1, D3D11_BIND_SHADER_RESOURCE, &grey, 4);
-    ComPtr<ID3D11RenderTargetView> msaaRtv, sceneRtv, copyRtv, halfRtv, glareRtv;
+    ComPtr<ID3D11RenderTargetView> msaaRtv, sceneRtv, copyRtv, halfRtv, glareRtv, midRtv;
     ComPtr<ID3D11DepthStencilView> dsv;
-    ComPtr<ID3D11ShaderResourceView> sceneSrv, copySrv, glareSrv, exposureSrv;
+    ComPtr<ID3D11ShaderResourceView> sceneSrv, copySrv, glareSrv, exposureSrv, midSrv, staleSrv;
     device->CreateRenderTargetView(msaa.Get(), nullptr, &msaaRtv);
     device->CreateDepthStencilView(depth.Get(), nullptr, &dsv);
     device->CreateRenderTargetView(scene.Get(), nullptr, &sceneRtv);
@@ -47,6 +49,9 @@
     device->CreateRenderTargetView(glare.Get(), nullptr, &glareRtv);
     device->CreateShaderResourceView(scene.Get(), nullptr, &sceneSrv);
     device->CreateShaderResourceView(sceneCopy.Get(), nullptr, &copySrv);
+    device->CreateRenderTargetView(midImage.Get(), nullptr, &midRtv);
+    device->CreateShaderResourceView(midImage.Get(), nullptr, &midSrv);
+    device->CreateShaderResourceView(staleImage.Get(), nullptr, &staleSrv);
     device->CreateShaderResourceView(glare.Get(), nullptr, &glareSrv);
     device->CreateShaderResourceView(exposure.Get(), nullptr, &exposureSrv);
     // The eye's final (RGBA8, as LMU's): the game's blit puts the eye there, the focus post its focus view beside it.
@@ -231,6 +236,20 @@
                   "after the copy: the game's shaders, target, texture, constants and viewport as it set them");
         }
         }
+        if (k.midStage == 1) {
+            // Issue 66's stage after the copy: the resolved scene into an image of the copy's size and format, by a
+            // shader that isn't YEBIS's; the composite reads that image. YEBIS's chain goes on as before.
+            write(context.Get(), stageCb.Get(), copyConstants, sizeof(copyConstants));
+            context->PSSetShader(stagePs.Get(), nullptr, 0);
+            context->PSSetConstantBuffers(0, 1, stageCb.GetAddressOf());
+            context->PSSetSamplers(0, 1, point.GetAddressOf());
+            context->OMSetRenderTargets(1, midRtv.GetAddressOf(), nullptr);
+            context->PSSetShaderResources(0, 1, sceneSrv.GetAddressOf());
+            context->RSSetViewports(1, &eyeVp);
+            context->DrawIndexed(3, 0, 0);
+            context->PSSetShader(k.copy, nullptr, 0);
+            context->PSSetConstantBuffers(0, 1, &k.copyCb);
+        }
         // A downsample (the copy's shader on another texture; the game's constants rewritten): not the scene's copy.
         write(context.Get(), k.copyCb, k.downData, k.downBytes);
         const D3D11_VIEWPORT halfVp = {0, 0, eyeW / 2.0f, eyeH / 2.0f, 0, 1};
@@ -244,7 +263,9 @@
         context->PSSetConstantBuffers(0, 1, &k.compositeCb);
         ID3D11SamplerState* samplers[3] = {point.Get(), linear.Get(), point.Get()};
         context->PSSetSamplers(0, 3, samplers);
-        ID3D11ShaderResourceView* inputs[3] = {copySrv.Get(), glareSrv.Get(), exposureSrv.Get()};
+        ID3D11ShaderResourceView* const compositeScene =
+            k.midStage == 1 ? midSrv.Get() : k.midStage == 2 ? staleSrv.Get() : copySrv.Get();
+        ID3D11ShaderResourceView* inputs[3] = {compositeScene, glareSrv.Get(), exposureSrv.Get()};
         context->PSSetShaderResources(0, 3, inputs);
         context->OMSetRenderTargets(1, sceneRtv.GetAddressOf(), nullptr);
         context->RSSetViewports(1, &eyeVp);

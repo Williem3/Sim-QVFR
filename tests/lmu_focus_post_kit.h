@@ -273,6 +273,10 @@ struct Kit {
     // A stage between the resolve and YEBIS (reflections high, 2026-11-11): 0 none; 1 its image over the whole target;
     // 2 over the eye only. YEBIS's chain then starts from its image (no copy of the resolve).
     int stage = 0;
+    // Between the copy and the composite (issue 66, LMU's on-track post: pixel shader aa30cec5): 0 none; 1 a full-size
+    // image drawn from the resolve after the copy, which the composite reads in place of the copy's; 2 the composite
+    // reads an image of the copy's size and format that no draw of the pass wrote (a look-alike, not to be taken).
+    int midStage = 0;
     bool fsr = false;  // FSR on: no final blit, the eye's image written whole from the scene's target
     bool resolveTwice = false;  // a second multisample resolve right after the first (not a new post)
 };
