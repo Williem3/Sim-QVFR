@@ -291,8 +291,21 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
                   : extension_offered(runtimeGipa, true, XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
     bool tryClock = !gameClock && clockOffer == QuadOffer::Yes &&
                     GetPrivateProfileIntW(L"experiment", L"framegen", 0, experiment_ini().c_str()) != 0;
+    // [experiment] strip_varjo_foveated=1 (a test): the game's own XR_VARJO_foveated_rendering left off the instance (ACE asks
+    // for it though it renders without it: 'OpenXR Quad Views eye tracking ... wanted=false'), so the runtime never sees
+    // it enabled. To test whether the runtime's handling of a session with it (Pimax) moves focus_layer's layers.
+    const bool stripFoveated =
+        GetPrivateProfileIntW(L"experiment", L"strip_varjo_foveated", 0, experiment_ini().c_str()) != 0;
     const auto create = [&](bool withGaze, bool withQuad, bool withFoveated) {
-        std::vector<const char*> names(info->enabledExtensionNames, info->enabledExtensionNames + info->enabledExtensionCount);
+        std::vector<const char*> names;
+        for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+            if (stripFoveated && !withFoveated &&
+                std::strcmp(info->enabledExtensionNames[i], XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME) == 0) {
+                log_line("experiment: strip_varjo_foveated=1: the game's XR_VARJO_foveated_rendering left off the instance");
+                continue;
+            }
+            names.push_back(info->enabledExtensionNames[i]);
+        }
         if (tryClock)
             names.push_back(XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
         if (withGaze)
