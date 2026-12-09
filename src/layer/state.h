@@ -108,10 +108,12 @@ struct Experiment {
     // feather in alpha), so the runtime samples the focus views at their own density (V4D3D11::focusChain).
     // 2: the focus views as two quad layers instead, one per eye (SteamVR misplaced and warped the projection layer).
     int focusLayer = 0;
-    // [experiment] copy_at_release=1 (default; D3D11 compositor with the game's whole target in its chain: ACC): the
-    // game's image copied at its release, read from that copy at xrEndFrame (V4D3D11::Chain::held). 0: read the
-    // released image itself, as before (black or stale on Varjo).
-    bool copyAtRelease = true;
+    // [experiment] copy_at_release (D3D11 compositor with the game's whole target in its chain: ACC, X-Plane): the
+    // game's image copied at its release, read from that copy at xrEndFrame (V4D3D11::Chain::held). Unset
+    // (copyAtReleaseAuto): on for Varjo's runtime only (it shares a released image with its compositor; issue 61),
+    // chosen at xrCreateSession; other runtimes skip the copy's cost. 1 / 0: forced on / off.
+    bool copyAtRelease = false;
+    bool copyAtReleaseAuto = true;
     // [experiment] native_quad_views=1: the runtime composes quad views if it can (NativeQuad below); a D3D11 game with
     // separate views (LMU) only for now. Read before the instance exists (native_quad_wanted).
     bool nativeQuadViews = false;
@@ -568,8 +570,9 @@ struct Quad {
 // projection layer's first view shows into a double-wide output of its own, at the runtime's native eye size,
 // and submits that in its place. The game's image was released before xrEndFrame. Some runtimes (Varjo's) share a
 // released image with their compositor, so reading it at xrEndFrame gives black or stale texels (issue 61; LMU's
-// fix was its own eye images): with copy_at_release (on by default) each chain the layer reads is copied at its
-// release into a texture of the layer's own (Chain::held), and every read takes that copy (v4d3d11_image).
+// fix was its own eye images): with copy_at_release (Varjo's runtime, or set in the ini) each chain the layer reads
+// is copied at its release into a texture of the layer's own (Chain::held), and every read takes that copy
+// (v4d3d11_image).
 struct V4D3D11 {
     std::mutex mutex;
     D3D11Compositor compositor;  // on the session's device (sessionGraphics)
