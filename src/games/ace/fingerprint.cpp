@@ -366,7 +366,8 @@ void ace_fingerprint_pass_constants(bool ok, const std::string& why) {
         ok = false;
     else if (!ok)
         ok = trusted_anyway(ace_fp::kPassConstants, why);
-    record(ace_fp::kPassConstants, ok, forced == ace_fp::kPassConstants ? "forced" : why, true);
+    // (not remembered for the exe: checked again every launch, a few samples deep; a false failure must not stick)
+    record(ace_fp::kPassConstants, ok, forced == ace_fp::kPassConstants ? "forced" : why, false);
     ReleaseSRWLockExclusive(&lock);
 }
 

@@ -7,7 +7,7 @@
 // (stereo_flag.h). Every shader that names these rows takes them from pass_rows_macros.
 //
 // pass_constants (a fingerprint, fingerprint_gate.h): the first stereo scene list's constants read back and checked
-// against the layout in use (each projection's w row (0,0,-1,0), the stereo row's singlePassStereoPS 1 and
+// against the layout in use (the current projections' w rows (0,0,-1,0), the stereo row's singlePassStereoPS 1 and
 // eyeHalfWidthPixels the viewport row's width). A mismatch (an ACE update that moved them again)
 // closes the gate: the API path off, as without Sim-QVFR, instead of drawing with wrong rows.
 //
@@ -17,6 +17,7 @@
 // Also the first two stereo scene vertex shaders' containers saved and their parts listed (const_dump_note_vs).
 #include "replay_internal.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -45,6 +46,8 @@ constexpr UINT kBytes = kRows * 16;
 constexpr int kDumpSlots = 8;            // up to 4 dump frames x (stereo, per-eye)
 constexpr int kCheckSlot = kDumpSlots;   // pass_constants: the first stereo scene list's
 constexpr int kSlots = kDumpSlots + 1;
+constexpr uint64_t kCheckFirst = 300, kCheckEvery = 300;
+constexpr int kCheckTries = 3;
 
 constexpr char kRawShader[] = R"(
 cbuffer Source : register(b0) { float4 src[256]; };
@@ -65,7 +68,12 @@ struct ConstDump {
     bool stereo[kSlots] = {};
     UINT64 va[kSlots] = {};
     std::atomic<int> next{0};
-    std::atomic<bool> checkTaken{false};
+    // pass_constants: sampled from the replays' frame kCheckFirst on, again kCheckEvery frames later while a sample
+    // doesn't match, judged FAILED only when kCheckTries samples in a row don't (a list at a scene change, the first
+    // frames' constants: not enough on its own).
+    std::atomic<bool> checkPending{false}, checkDone{false};
+    std::atomic<uint64_t> checkNext{0};
+    int checkMisses = 0;
     // per dump frame: a stereo and a per-eye list taken yet
     std::atomic<uint64_t> stereoFrame{0}, monoFrame{0};
     std::atomic<int> vsSaved{0};
@@ -111,7 +119,10 @@ bool w_row(const float* f, UINT r) {
 std::string mismatch(const float* f, const PassRows& rows) {
     std::string why;
     char text[160];
-    for (const UINT r : {16u, 20u, 24u, 28u, rows.rightProj + 3, rows.rightUnjit + 3, rows.rightPrev + 3})
+    // The current projections only (projection, projectionUnjittered, each eye): the previous frame's (left 24/28, right
+    // rightPrev) hold an identity before ACE's first frame of a scene (2026-12-09 run J: row 24 0,0,0,1 at the first
+    // list, a false failure).
+    for (const UINT r : {16u, 20u, rows.rightProj + 3, rows.rightUnjit + 3})
         if (!w_row(f, r)) {
             const float* v = f + r * 4;
             std::snprintf(text, sizeof(text), "row %u (a projection's w) is %g,%g,%g,%g, not 0,0,-1,0; ", r, v[0], v[1], v[2],
@@ -215,7 +226,8 @@ void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo) {
         return;
     const uint64_t frame = focus.frame.load(std::memory_order_relaxed);
     bool expected = false;
-    if (stereo && !dump.checkTaken.load(std::memory_order_relaxed) && dump.checkTaken.compare_exchange_strong(expected, true))
+    if (stereo && !dump.checkDone.load(std::memory_order_relaxed) && frame >= std::max(kCheckFirst, dump.checkNext.load()) &&
+        dump.checkPending.compare_exchange_strong(expected, true))
         record_slot(l, va, kCheckSlot, true, frame);
     if (!dump_frame(frame))
         return;
@@ -244,11 +256,19 @@ void const_dump_poll() {
         if (k == kCheckSlot) {
             const PassRows& rows = pass_rows();
             const std::string why = mismatch(f, rows);
-            char text[200];
-            std::snprintf(text, sizeof(text), "ACE %s layout: projection w rows 16/20/24/28 and %u/%u/%u, stereo row %u, viewport %u (frame %llu)",
-                          rows.name, rows.rightProj + 3, rows.rightUnjit + 3, rows.rightPrev + 3, rows.half, rows.viewport,
-                          static_cast<unsigned long long>(at - 1));
-            ace_fingerprint_pass_constants(why.empty(), why.empty() ? std::string(text) : std::string(text) + ": " + why);
+            char text[220];
+            std::snprintf(text, sizeof(text), "ACE %s layout: projection w rows 16/20 and %u/%u, stereo row %u, viewport %u (frame %llu, sample %d)",
+                          rows.name, rows.rightProj + 3, rows.rightUnjit + 3, rows.half, rows.viewport,
+                          static_cast<unsigned long long>(at - 1), dump.checkMisses + 1);
+            if (why.empty() || ++dump.checkMisses >= kCheckTries) {
+                dump.checkDone.store(true);
+                ace_fingerprint_pass_constants(why.empty(), why.empty() ? std::string(text) : std::string(text) + ": " + why);
+            } else {
+                logf("ace fingerprint: pass_constants not matched yet (%s: %s): sampled again from frame %llu", text, why.c_str(),
+                     static_cast<unsigned long long>(frame + kCheckEvery));
+                dump.checkNext.store(frame + kCheckEvery);
+            }
+            dump.checkPending.store(false);
             continue;
         }
         std::string flagged;
