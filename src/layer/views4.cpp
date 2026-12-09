@@ -229,10 +229,25 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
         log_line("views4 d3d12: focus_layer: colour correction isn't applied (the runtime shows ACE's own periphery)");
     }
     images->gpu_scope(true);
-    const bool ok = quad.compositor.draw_focus_layer(focusImage, focusState, quad.focusImages[index], drawn,
-                                                     quad.layerFocusRect);
+    // Modes 0-6 blend into the focus layer's edge from a copy of the periphery (FocusLayerPS's outerTex: ACE's image,
+    // the live region per eye as composing reads it); 7-8 (the runtime's own blend, the default) need none. Ctrl+Alt+A
+    // in a development build cycles them live, as for LMU and ACC.
+    bool outerOk = true;
+    if (alphaMode < 7)
+        outerOk = quad.compositor.capture_outer(quad.appImages[quad.appAcquired]);
+    static int outerMode = -1;
+    if (outerMode != (alphaMode < 7)) {
+        outerMode = alphaMode < 7;
+        logf("views4 d3d12: focus_layer: alpha mode %d: %s", alphaMode,
+             alphaMode < 7 ? (outerOk ? "the periphery copied each frame for the edge's blend" : "the periphery's copy failed")
+                           : "the focus alone (no periphery copy)");
+    }
+    const bool ok = outerOk && quad.compositor.draw_focus_layer(focusImage, focusState, quad.focusImages[index], drawn,
+                                                                quad.layerFocusRect);
     images->gpu_scope(false);
     next.ReleaseSwapchainImage(quad.focusChain, &release);
+    if (!outerOk)
+        return false;  // (this frame only: composed as without focus_layer)
     if (!ok) {
         log_line("views4 d3d12: focus_layer: the focus layer failed; composed as without focus_layer from now on");
         quad.focusFailed = true;
