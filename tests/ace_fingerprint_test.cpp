@@ -315,9 +315,15 @@ int SIM_QVFR_TEST_MAIN() {
                   ace_vr::parse(out.data(), out.size()).majorVersion == 4,
               "vr settings: single pass stereo appended when absent, the message's length re-encoded");
         const uint8_t zero[] = {0x2A, 0x0A, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x68, 0x01, 0x98, 0x01, 0x00, 0x30, 0x04};
+        const uint8_t ours[] = {0x2A, 0x0A, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x68, 0x00, 0x98, 0x01, 0x01, 0x30, 0x04};
         check(ace_vr::with_single_pass_stereo(zero, sizeof(zero), out) &&
-                  out == std::vector<uint8_t>(on, on + sizeof(on)),
-              "vr settings: single pass stereo 0 set to 1 in place, quad views and the version kept");
+                  out == std::vector<uint8_t>(ours, ours + sizeof(ours)),
+              "vr settings: single pass stereo 0 set to 1 and quad views 1 set to 0, in place, the version kept");
+        const uint8_t quadNoStereo[] = {0x2A, 0x07, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x68, 0x01, 0x30, 0x04};
+        const uint8_t quadNoStereoOurs[] = {0x2A, 0x0A, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x68, 0x00, 0x98, 0x01, 0x01, 0x30, 0x04};
+        check(ace_vr::with_single_pass_stereo(quadNoStereo, sizeof(quadNoStereo), out) &&
+                  out == std::vector<uint8_t>(quadNoStereoOurs, quadNoStereoOurs + sizeof(quadNoStereoOurs)),
+              "vr settings: quad views off and single pass stereo appended in one change");
         out.assign(3, 7);
         check(!ace_vr::with_single_pass_stereo(cut, sizeof(cut), out) && out.size() == 3,
               "vr settings: a file it can't read isn't changed");

@@ -207,10 +207,10 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
             trf(L"Sim-QVFR needs it, and turns it on in {game}’s VR video settings when you press Launch. The "
                 L"settings file as it was is kept beside it.",
                 {{L"game", shortName}}));
-    if (method && in.aceQuadViews == 1)
+    if (method && in.aceQuadViews == 1)  // (Launch turns it off too: Sim-QVFR's own route, not the game's quad views)
         add("ace_quad_views", CheckTone::Warn, trf(L"Quad views is on in {game}", {{L"game", shortName}}),
-            trf(L"{game}’s own quad views will run instead, without Sim-QVFR’s periphery, focus and DLSS settings. In "
-                L"the game’s VR video settings, turn off Quad views, then launch again.",
+            trf(L"{game}’s own quad views would run instead of Sim-QVFR’s. Sim-QVFR turns them off in its VR video "
+                L"settings when you press Launch. The settings file as it was is kept beside it.",
                 {{L"game", shortName}}));
 
     // The program that starts the game (GameInfo::launchExe), beside the exe the layer recognises: both are needed.

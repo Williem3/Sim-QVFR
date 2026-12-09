@@ -91,8 +91,9 @@ inline VrSettings parse(const uint8_t* data, size_t size) {
     return s;
 }
 
-// The file with Single pass stereo on (the VirtualReality message's field 19 = 1), every other byte as it was: its value
-// changed in place when the field is there, else the field appended to the message (its length re-encoded). False
+// The file set for Sim-QVFR's own route: Single pass stereo on (the VirtualReality message's field 19 = 1: changed in place
+// when the field is there, else appended to the message, its length re-encoded) and the game's own quad views off (field
+// 13 = 0 in place when there; absent is off), every other byte as it was. False
 // (out untouched): not a file this version reads (not parsed, not exactly one VirtualReality message, field 19 not a
 // one-byte varint). The launcher turns it on at Launch (main.cpp ace_turn_on_single_pass_stereo).
 inline bool with_single_pass_stereo(const uint8_t* data, size_t size, std::vector<uint8_t>& out) {
@@ -150,12 +151,18 @@ inline bool with_single_pass_stereo(const uint8_t* data, size_t size, std::vecto
         return false;
     const uint8_t* const vr = data + payloadAt;
     const uint8_t* const vrEnd = vr + payloadSize;
-    size_t valueAt = SIZE_MAX;
+    size_t valueAt = SIZE_MAX, quadAt = SIZE_MAX;
     for (const uint8_t* p = vr; p < vrEnd;) {
         uint64_t key = 0;
         if (!detail::varint(p, vrEnd, key))
             return false;
-        if ((key >> 3) == 19) {
+        if ((key >> 3) == 13) {  // quad_views: turned off in place (Sim-QVFR's own route; absent is off)
+            const uint8_t* const v0 = p;
+            uint64_t v = 0;
+            if ((key & 7) != 0 || !detail::varint(p, vrEnd, v) || p - v0 != 1)
+                return false;
+            quadAt = static_cast<size_t>(v0 - data);
+        } else if ((key >> 3) == 19) {
             const uint8_t* const v0 = p;
             uint64_t v = 0;
             if ((key & 7) != 0 || !detail::varint(p, vrEnd, v) || p - v0 != 1)
@@ -168,6 +175,8 @@ inline bool with_single_pass_stereo(const uint8_t* data, size_t size, std::vecto
     if (valueAt != SIZE_MAX) {  // there: its one byte set to 1
         out.assign(data, end);
         out[valueAt] = 1;
+        if (quadAt != SIZE_MAX)
+            out[quadAt] = 0;
         return true;
     }
     // Not there (the protobuf default, off): appended, key 19 varint (0x98 0x01), value 1.
@@ -177,7 +186,10 @@ inline bool with_single_pass_stereo(const uint8_t* data, size_t size, std::vecto
         result.push_back(static_cast<uint8_t>((n & 0x7F) | (n > 0x7F ? 0x80 : 0)));
         n >>= 7;
     } while (n);
+    const size_t vrAt = result.size();  // (the message's first byte in esult)
     result.insert(result.end(), vr, vrEnd);
+    if (quadAt != SIZE_MAX)
+        result[vrAt + (quadAt - payloadAt)] = 0;
     result.insert(result.end(), {0x98, 0x01, 0x01});
     result.insert(result.end(), vrEnd, end);
     (void)keyAt;

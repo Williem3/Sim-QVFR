@@ -445,7 +445,10 @@ std::wstring start_error_text(DWORD error, const wchar_t* game, const std::wstri
 // route needs: turned on before a QVFR launch when it is off, the file as it was kept beside it once
 // (vr.videosettings.sqvfr-backup). A line for the launch's report either way it changes something; none when it is on
 // already, the file isn't there yet (ACE not started in VR) or isn't one this version reads.
-void ace_turn_on_single_pass_stereo(bool dryRun, std::vector<std::wstring>& lines) {
+// `nativeQuadViews`: a future mode that runs ACE's own quad views keeps them (and its settings) as they are: nothing done.
+void ace_turn_on_single_pass_stereo(bool dryRun, std::vector<std::wstring>& lines, bool nativeQuadViews = false) {
+    if (nativeQuadViews)
+        return;
     PWSTR saved = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &saved)) || !saved) {
         CoTaskMemFree(saved);
@@ -466,16 +469,22 @@ void ace_turn_on_single_pass_stereo(bool dryRun, std::vector<std::wstring>& line
         fclose(f);
     }
     const simqvfr::ace_vr::VrSettings vr = simqvfr::ace_vr::parse(bytes.data(), bytes.size());
-    if (!vr.parsed || vr.singlePassStereo == 1)
-        return;
+    if (!vr.parsed || (vr.singlePassStereo == 1 && vr.quadViews != 1))
+        return;  // (set already for Sim-QVFR's route)
+    // What changes, for the report: "Single pass stereo on", "Quad views off" or both.
+    std::wstring what;
+    if (vr.singlePassStereo != 1)
+        what = L"Single pass stereo on";
+    if (vr.quadViews == 1)
+        what += std::wstring(what.empty() ? L"" : L" and ") + L"Quad views off";
     std::vector<uint8_t> on;
     if (!simqvfr::ace_vr::with_single_pass_stereo(bytes.data(), bytes.size(), on)) {
-        lines.push_back(L"ace: Single pass stereo is off in ACE's VR video settings, and its file isn't one this version can "
-                        L"change: turn it on in the game");
+        lines.push_back(L"ace: ACE's VR video settings need " + what + L", and the file isn't one this version can change: "
+                        L"set them in the game");
         return;
     }
     if (dryRun) {
-        lines.push_back(L"ace: Single pass stereo is off in ACE's VR video settings (a real launch would turn it on)");
+        lines.push_back(L"ace: ACE's VR video settings need " + what + L" (a real launch would set them)");
         return;
     }
     const fs::path backup = fs::path(path).concat(L".sqvfr-backup"), temp = fs::path(path).concat(L".sqvfr-new");
@@ -491,16 +500,16 @@ void ace_turn_on_single_pass_stereo(bool dryRun, std::vector<std::wstring>& line
     }
     // (checked as the layer will read it, then put in place in one step)
     const simqvfr::ace_vr::VrSettings check = simqvfr::ace_vr::parse(on.data(), on.size());
-    if (written && check.parsed && check.singlePassStereo == 1 && check.quadViews == vr.quadViews &&
+    if (written && check.parsed && check.singlePassStereo == 1 && check.quadViews != 1 &&
         check.majorVersion == vr.majorVersion &&
         MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        lines.push_back(L"ace: Single pass stereo was off in ACE's VR video settings: turned on (" + path.wstring() +
+        lines.push_back(L"ace: set ACE's " + what + L" in its VR video settings (" + path.wstring() +
                         L"; the file as it was: " + backup.filename().wstring() + L")");
         return;
     }
     DeleteFileW(temp.c_str());
-    lines.push_back(L"ace: Single pass stereo is off in ACE's VR video settings and couldn't be turned on (" + path.wstring() +
-                    L"): turn it on in the game");
+    lines.push_back(L"ace: ACE's VR video settings need " + what + L" and couldn't be changed (" + path.wstring() +
+                    L"): set them in the game");
 }
 
 // `launched`: the started game, its process handle kept open for the caller (the window follows it).

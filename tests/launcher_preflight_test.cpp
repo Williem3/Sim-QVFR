@@ -288,8 +288,8 @@ int SIM_QVFR_TEST_MAIN() {
             sps = preflight_checks(a);
             const Check* quadViews = find(sps, "ace_quad_views");
             check(quadViews && quadViews->tone == CheckTone::Warn && !quadViews->confirm &&
-                      quadViews->detail.find(L"own quad views") != std::wstring::npos,
-                  "preflight: ACE's quad views on: a warning, the game's own route named");
+                      quadViews->detail.find(L"turns them off") != std::wstring::npos,
+                  "preflight: ACE's quad views on: a note that Launch turns them off, nothing held back");
             a.mode = LaunchMode::Off;
             check(!find(preflight_checks(a), "ace_single_pass_stereo"), "preflight: mode=off: no stereo check");
         }
