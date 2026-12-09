@@ -22,6 +22,7 @@
 #include "quad/native_quad.h"
 #include "quad/output_density.h"
 #include "xr.h"
+#include "dev_build.h"
 #include "layer/layer.h"
 #include "layer/views4_internal.h"
 
@@ -344,8 +345,9 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     XrCompositionLayerProjectionView focusViews[2] = {};
     XrCompositionLayerQuad focusQuads[2] = {};  // focus_layer=2: the same images as a quad per eye
     int focusAfter = -1;
-    // focus_layer's alpha mode, cycled live by Ctrl+Alt+A (on the press): which blend the runtime really does.
-    if (experiment.focusLayer) {
+    // focus_layer's alpha mode, cycled live by Ctrl+Alt+A (on the press): which blend the runtime really does. A
+    // diagnostic hotkey: development builds only (dev_build.h).
+    if (simqvfr::kDevBuild && experiment.focusLayer) {
         static bool held = false;
         const bool down = key_held(KeyCombo{'A', true, true, false});
         if (down && !held) {

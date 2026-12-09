@@ -332,8 +332,9 @@ void load_experiment() {
                                                   "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded",
                                                   "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)"};
         logf("experiment: focus_layer_edge=%.0f%%: the focus layer's outer edge fades out over the periphery's colour; "
-             "focus_layer_alpha=%d: alpha %s (Ctrl+Alt+A cycles it)%s",
+             "focus_layer_alpha=%d: alpha %s %s%s",
              experiment.focusLayerEdge * 100, alphaMode, kAlphaModes[alphaMode],
+             simqvfr::kDevBuild ? "(Ctrl+Alt+A cycles it)" : "",
              experiment.focusLayerEdge > 0 ? "" : "; edge 0: a hard opaque edge");
     }
     // native_quad_views (auto by default): the runtime composes the four views if it offers quad views

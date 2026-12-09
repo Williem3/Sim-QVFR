@@ -48,8 +48,8 @@ With ACC's DLSS on in its video settings (its quality setting doesn't matter), S
   on, the picture is put together as before.
 - `focus_layer_alpha=7`: how the sharp area's edge is handed to the headset. 7 (default) sends the sharp picture alone
   with Feather as its fade, so the headset blends it over its own side vision with no coloured fringe (clean on Pimax).
-  0-6 are for headsets that blend layers differently and for diagnostics; Ctrl+Alt+A cycles them while driving and the
-  log says which one is on. `focus_layer_edge` (percent) only applies to modes 0-2.
+  0-6 are for headsets that blend layers differently and for diagnostics; the log says which one is on.
+  `focus_layer_edge` (percent) only applies to modes 0-2.
 
 ## What's different with Sim-QVFR
 
