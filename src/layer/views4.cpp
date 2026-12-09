@@ -349,8 +349,8 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         static bool held = false;
         const bool down = key_held(KeyCombo{'A', true, true, false});
         if (down && !held) {
-            const int next = (experiment.focusLayerAlpha.load() + 1) % 3;
-            experiment.focusLayerAlpha = next;
+            const int nextMode = (experiment.focusLayerAlpha.load() + 1) % 3;
+            experiment.focusLayerAlpha = nextMode;
             static const char* const kModes[3] = {"unpremultiplied (the layer's flag set)", "premultiplied in linear light",
                                                   "premultiplied in sRGB-encoded values"};
             logf("live: focus_layer_alpha=%d: alpha %s (Ctrl+Alt+A)", next, kModes[next]);
