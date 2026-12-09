@@ -1,4 +1,4 @@
-// D3D12 quad-view compositor: keeps a copy of frame A's image (full FOV, "outer") and draws the
+﻿// D3D12 quad-view compositor: keeps a copy of frame A's image (full FOV, "outer") and draws the
 // final stereo image as the outer view upscaled to the full FOV with frame B's image (focus FOV)
 // blended into the focus rectangle.
 //
@@ -99,6 +99,12 @@ public:
     // the frame's light (from the outer copy capture_outer made), then the pieces, premultiplied, with alpha
     // = how much of the scene they hide. False without pieces.
     bool draw_helmet_layer(ID3D12Resource* target, const HelmetLayerDraw& draw);
+    // focus_layer (ACE's API path): each eye's focus view from ocusImage (eye e's region its focusSource) drawn texel
+    // for texel into rects[e] (x, y, w, h) of 	arget (a kHelmetLayerFormat swapchain image in RENDER_TARGET state) by
+    // FocusLayerPS, the feather in alpha (eyes' viewTan: 1, the edge, texels per display pixel, the alpha mode in its
+    // tens). No outer copy needed (capture_outer isn't called).
+    bool draw_focus_layer(ID3D12Resource* focusImage, D3D12_RESOURCE_STATES focusState, ID3D12Resource* target,
+                          const EyeComposition (&eyes)[2], const int (&rects)[2][4]);
     // The helmet's pieces: HelmetPieceSet (helmet_pieces.h); a load stalls the GPU once.
     // The helmet's light for the log (HelmetPieceSet): copied at the next composition with the helmet on.
     void request_light() override { lightWanted_ = true; }
@@ -158,7 +164,7 @@ private:
     bool outerValid_ = false;
     // The helmet overlay: the frame's light along each eye's sides (4 x 2: left, right, top, bottom per
     // eye, blended over frames by lightPipeline_) and the optional image.
-    Com<ID3D12PipelineState> lightPipeline_, helmetLayerPipeline_;
+    Com<ID3D12PipelineState> lightPipeline_, helmetLayerPipeline_, focusLayerPipeline_;
     Com<ID3D12Resource> light_;
     Com<ID3D12Resource> pieces_[3];  // the pieces' textures, HelmetPiece order
     bool lightFresh_ = true;

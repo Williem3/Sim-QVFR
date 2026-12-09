@@ -1,4 +1,4 @@
-// The session hooks: view configuration, create, destroy, begin, wait and begin frame, and the swapchain
+﻿// The session hooks: view configuration, create, destroy, begin, wait and begin frame, and the swapchain
 // create, enumerate and acquire hooks.
 #include <algorithm>
 #include <cctype>
@@ -411,7 +411,11 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     {
         std::lock_guard guard(quad.mutex);
         quad.compositor.shutdown();
-        quad.appChain = quad.outChain = XR_NULL_HANDLE;
+        quad.appChain = quad.outChain = quad.focusChain = XR_NULL_HANDLE;  // (the runtime's: gone with the session)
+        quad.focusImages.clear();
+        quad.focusPending = {};
+        quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
+        quad.focusFailed = quad.v4Layered = false;
         quad.appImages.clear();
         quad.outImages.clear();
         quad.fgEyes.clear();
@@ -800,7 +804,13 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
                      "eye chain is adopted");
             if (quad.outChain)
                 next.DestroySwapchain(quad.outChain);  // a pending (acquired) image goes with it
-            quad.appChain = quad.outChain = XR_NULL_HANDLE;
+            if (quad.focusChain)
+                next.DestroySwapchain(quad.focusChain);  // focus_layer's: made again for the next eye chain
+            quad.appChain = quad.outChain = quad.focusChain = XR_NULL_HANDLE;
+            quad.focusImages.clear();
+            quad.focusPending = {};
+            quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
+            quad.focusFailed = quad.v4Layered = false;
             quad.appImages.clear();
             quad.outImages.clear();
             quad.fgEyes.clear();

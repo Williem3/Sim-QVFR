@@ -1,4 +1,4 @@
-// views4: composing the game's four views into the eyes' images, on D3D12 (D3D11: views4_d3d11.cpp), and submitting them.
+﻿// views4: composing the game's four views into the eyes' images, on D3D12 (D3D11: views4_d3d11.cpp), and submitting them.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -169,12 +169,102 @@ void framegen_record(uint32_t index, const EyeComposition (&eyes)[2]) {
     quad.fgLast = index;
 }
 
+// focus_layer on ACE's API path (under quad.mutex, in ACE's xrReleaseSwapchainImage): each eye's focus view drawn
+// texel for texel into the focus chain (FocusLayerPS, the feather in alpha per focus_layer_alpha), the periphery left in
+// ACE's own image (its live region), nothing composed at native size. True: this frame goes out as two layers
+// (views4_submit); false: composed as without focus_layer (the chain not made yet, the helmet on, a failure).
+bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_RESOURCE_STATES focusState,
+                        const EyeComposition (&eyes)[2], float eyeX, float eyeY) {
+    if (!experiment.focusLayer || quad.focusFailed)
+        return false;
+    if (eyes[0].helmet > 0 || eyes[1].helmet > 0) {
+        if (!quad.layerHelmetLogged) {
+            quad.layerHelmetLogged = true;
+            log_line("views4 d3d12: focus_layer: the helmet is on: composed as without focus_layer while it is");
+        }
+        return false;
+    }
+    const D3D12_RESOURCE_DESC fd = focusImage->GetDesc();
+    const uint32_t fw = static_cast<uint32_t>(fd.Width / 2), fh = fd.Height;
+    if (!quad.focusChain || fw > quad.focusW || fh > quad.focusH) {  // made (again, larger) at xrEndFrame
+        quad.focusWantW = std::max(fw, quad.focusW);
+        quad.focusWantH = std::max(fh, quad.focusH);
+        return false;
+    }
+    uint32_t index = 0;
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    const XrResult waited = acquire_wait(quad.focusChain, quad.focusPending, kImageWaitNs, kImageWaitTries, index,
+                                         "views4 d3d12: focus layer image wait");
+    if (waited != XR_SUCCESS)
+        return false;  // (timed out: the image stays acquired, waited on at the next frame; composed this one)
+    if (index >= quad.focusImages.size()) {
+        next.ReleaseSwapchainImage(quad.focusChain, &release);
+        return false;
+    }
+    const int alphaMode = experiment.focusLayerAlpha.load(std::memory_order_relaxed);
+    EyeComposition drawn[2] = {eyes[0], eyes[1]};
+    for (int e = 0; e < 2; ++e) {
+        EyeComposition& d = drawn[e];
+        quad.layerFocusRect[e][0] = e * static_cast<int>(quad.focusW);
+        quad.layerFocusRect[e][1] = 0;
+        quad.layerFocusRect[e][2] = static_cast<int>(fw);
+        quad.layerFocusRect[e][3] = static_cast<int>(fh);
+        // FocusLayerPS (as views4_d3d11's v4d3d11_layered): viewTan.x 1, the edge fade, the focus view's texels per
+        // display pixel (sharpened above 1.25), the alpha mode in its tens. The periphery is ACE's own: never graded,
+        // so neither is the focus.
+        const float edge = experiment.focusLayerEdge;
+        const double boxTan = d.focusTan[1] - d.focusTan[0], outerTan = d.outerTan[1] - d.outerTan[0];
+        const double displayPx = outerTan > 0 ? static_cast<double>(quad.nativeW) * boxTan / outerTan : 0;
+        d.viewTan[0] = 1;
+        d.viewTan[1] = edge;
+        d.viewTan[2] = displayPx > 0 ? static_cast<float>(fw / displayPx) : 0;
+        d.viewTan[3] = edge + 10.0f * static_cast<float>(alphaMode);
+        std::memset(d.regionTan, 0, sizeof(d.regionTan));
+        std::memset(d.color, 0, sizeof(d.color));
+        std::memcpy(quad.layerFocusTan[e], d.focusTan, sizeof(d.focusTan));
+        std::memcpy(quad.layerOuterTan[e], d.outerTan, sizeof(d.outerTan));
+    }
+    if (drawn[0].color[0] == 0 && eyes[0].color[0] > 0 && !quad.layerGradeLogged) {
+        quad.layerGradeLogged = true;
+        log_line("views4 d3d12: focus_layer: colour correction isn't applied (the runtime shows ACE's own periphery)");
+    }
+    images->gpu_scope(true);
+    const bool ok = quad.compositor.draw_focus_layer(focusImage, focusState, quad.focusImages[index], drawn,
+                                                     quad.layerFocusRect);
+    images->gpu_scope(false);
+    next.ReleaseSwapchainImage(quad.focusChain, &release);
+    if (!ok) {
+        log_line("views4 d3d12: focus_layer: the focus layer failed; composed as without focus_layer from now on");
+        quad.focusFailed = true;
+        return false;
+    }
+    // The periphery: each eye's live region of ACE's image, packed from its left (the live periphery draws eye 1 at
+    // its region's width, replay_probe's copies too).
+    const D3D12_RESOURCE_DESC ad = quad.appImages[quad.appAcquired]->GetDesc();
+    const int halfW = static_cast<int>(ad.Width / 2);
+    const int lw = std::clamp(static_cast<int>(std::lround(halfW * eyeX)), 1, halfW);
+    const int lh = std::clamp(static_cast<int>(std::lround(ad.Height * eyeY)), 1, static_cast<int>(ad.Height));
+    for (int e = 0; e < 2; ++e)
+        quad.layerOuterRect[e] = {{e * lw, 0}, {lw, lh}};
+    quad.v4Layered = true;
+    images->eye_allow(true);
+    if (quad.layered++ == 0)
+        logf("views4 d3d12: focus_layer: two layers (eye 0: periphery %dx%d of ACE's image at %d,%d, FOV tangents %.3f %.3f "
+             "%.3f %.3f; focus %dx%d over tangents %.3f %.3f %.3f %.3f, feather %.0f%%, edge fade %.0f%%, alpha mode %d, "
+             "%.2f focus texels per display pixel); nothing composed at native size",
+             lw, lh, quad.layerOuterRect[0].offset.x, quad.layerOuterRect[0].offset.y, drawn[0].outerTan[0],
+             drawn[0].outerTan[1], drawn[0].outerTan[2], drawn[0].outerTan[3], fw, fh, drawn[0].focusTan[0],
+             drawn[0].focusTan[1], drawn[0].focusTan[2], drawn[0].focusTan[3], experiment.feather * 100,
+             experiment.focusLayerEdge * 100, alphaMode, drawn[0].viewTan[2]);
+    return true;
+}
+
 // P3, the API-level path (replay_compose): ACE renders only its two eyes (single-pass stereo); the replay probe has
 // drawn both focus views into its own image. Each eye: the outer view is ACE's eye (its half of the image, over the
 // FOV it was located with), the focus view the probe's image (its half), over the box centred on the eye's forward
 // axis, unturned (the probe's replay renders it there). Composed into the output chain at native size, on ACE's queue.
 void replay_compose() {
-    quad.v4Composed = false;
+    quad.v4Composed = quad.v4Layered = false;
     if (!quad.outChain || quad.appAcquired >= quad.appImages.size() || !quad.v4FovValid)
         return;
     FocusImages* images = focus_images();
@@ -224,6 +314,8 @@ void replay_compose() {
         quad.v4Extent[e] = extent;
         views4_helmet_eye(helmet, helmetFrame, e, c, quad.v4SubmitFov[e], quad.v4Extent[e], quad.outDensity, focusTexels);
     }
+    if (replay_focus_layer(images, focusImage, focusState, eyes, eyeX, eyeY))
+        return;  // two layers this frame: nothing composed at native size
     views4_output_density(quad.outDensity, "replay compose");
     uint32_t outIndex = 0;
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -280,6 +372,54 @@ void replay_compose() {
 
 }  // namespace
 
+// focus_layer on ACE's API path (under quad.mutex, at xrEndFrame: the session is known here): the focus views'
+// swapchain made at the size replay_compose asked for (both eyes side by side), made again larger when the focus image
+// grows (a live resize). Fails once: composed as without focus_layer for the session.
+static void replay_focus_chain(XrSession session) {
+    if (!experiment.focusLayer || !experiment.replayCompose || quad.focusFailed || !quad.focusWantW || !quad.focusWantH)
+        return;
+    if (quad.focusChain && quad.focusWantW <= quad.focusW && quad.focusWantH <= quad.focusH)
+        return;
+    if (quad.focusChain) {  // too small for the focus image now
+        next.DestroySwapchain(quad.focusChain);
+        quad.focusChain = XR_NULL_HANDLE;
+        quad.focusImages.clear();
+        quad.focusPending = {};
+    }
+    XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    info.format = kHelmetLayerFormat;  // RGBA8 sRGB: alpha for the feather, whatever ACE's format
+    info.sampleCount = info.faceCount = info.arraySize = info.mipCount = 1;
+    info.width = 2 * quad.focusWantW;
+    info.height = quad.focusWantH;
+    XrSwapchain chain = XR_NULL_HANDLE;
+    XrResult r = next.CreateSwapchain(session, &info, &chain);
+    uint32_t count = 0;
+    if (XR_SUCCEEDED(r))
+        r = next.EnumerateSwapchainImages(chain, 0, &count, nullptr);
+    std::vector<XrSwapchainImageD3D12KHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+    if (XR_SUCCEEDED(r) && count)
+        r = next.EnumerateSwapchainImages(chain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
+    if (XR_FAILED(r) || !count) {
+        logf("views4 d3d12: focus_layer: its swapchain %ux%u failed (%d); composed as without it", info.width, info.height, r);
+        if (chain)
+            next.DestroySwapchain(chain);
+        quad.focusFailed = true;
+        return;
+    }
+    quad.focusChain = chain;
+    quad.focusImages.clear();
+    for (const auto& image : images)
+        quad.focusImages.push_back(image.texture);
+    quad.focusPending = {};
+    quad.focusW = quad.focusWantW;
+    quad.focusH = quad.focusWantH;
+    const D3D12_RESOURCE_DESC out = quad.outImages.empty() ? D3D12_RESOURCE_DESC{} : quad.outImages[0]->GetDesc();
+    logf("views4 d3d12: focus_layer: focus views' swapchain %p %ux%u (%u images, RGBA8 sRGB, alpha per focus_layer_alpha); "
+         "the %llux%u output chain unused while it runs",
+         static_cast<void*>(chain), info.width, info.height, count, static_cast<unsigned long long>(out.Width), out.Height);
+}
+
 // The game's eye image is composed (views4_compose, replay_compose) before the runtime gets it back.
 XrResult XRAPI_CALL layerReleaseSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageReleaseInfo* info) {
     game->swapchain_releasing(swapchain);  // the game's last change before the runtime reads the image (ATS's corner)
@@ -329,7 +469,8 @@ void views4_focus_quads(const XrCompositionLayerProjectionView (&views)[2], XrCo
     static float logged = 0;
     if (logged != distance) {
         logged = distance;
-        logf("views4 d3d11: focus_layer=2: eye 0's quad %.2f x %.2f m, %.0f m out (its image %dx%d)", quads[0].size.width,
+        logf("views4 %s: focus_layer=2: eye 0's quad %.2f x %.2f m, %.0f m out (its image %dx%d)",
+             experiment.replayCompose ? "d3d12" : "d3d11", quads[0].size.width,
              quads[0].size.height, distance, quads[0].subImage.imageRect.extent.width,
              quads[0].subImage.imageRect.extent.height);
     }
@@ -367,6 +508,10 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         held = down;
     }
     const int alphaMode = experiment.focusLayerAlpha.load(std::memory_order_relaxed);
+    if (experiment.focusLayer && experiment.replayCompose) {
+        std::lock_guard guard(quad.mutex);
+        replay_focus_chain(session);  // ACE: the focus views' swapchain, once replay_compose knows their size
+    }
     std::vector<XrCompositionLayerProjection> projections;
     std::vector<std::vector<XrCompositionLayerProjectionView>> views;
     projections.reserve(info->layerCount);
@@ -381,6 +526,40 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 v4outline.chain = proj->views[0].subImage.swapchain;  // ACE's eye chain
         }
         auto& copy = views.emplace_back(proj->views, proj->views + proj->viewCount);
+        if (experiment.replayCompose && proj->viewCount == 2 && focusAfter < 0) {
+            std::lock_guard guard(quad.mutex);
+            if (quad.v4Layered && proj->views[0].subImage.swapchain == quad.appChain) {
+                // focus_layer (replay_focus_layer): the periphery out of ACE's own image (its live region, over the FOV it
+                // rendered), the focus views a layer of their own over it, each with the eye's pose and the box's FOV.
+                quad.v4Layered = false;
+                for (uint32_t v = 0; v < 2; ++v) {
+                    copy[v].fov = tangents_fov(quad.layerOuterTan[v]);
+                    copy[v].next = nullptr;  // depth info would describe ACE's whole eye
+                    copy[v].subImage.imageRect = quad.layerOuterRect[v];
+                    copy[v].subImage.imageArrayIndex = 0;
+                    focusViews[v] = copy[v];
+                    focusViews[v].fov = tangents_fov(quad.layerFocusTan[v]);
+                    focusViews[v].subImage.swapchain = quad.focusChain;
+                    focusViews[v].subImage.imageRect = {{quad.layerFocusRect[v][0], quad.layerFocusRect[v][1]},
+                                                        {quad.layerFocusRect[v][2], quad.layerFocusRect[v][3]}};
+                }
+                projections.push_back(*proj);
+                projections.back().views = copy.data();
+                layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
+                focusLayer.layerFlags = proj->layerFlags | XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                if (alphaMode == 0)
+                    focusLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+                else
+                    focusLayer.layerFlags &= ~static_cast<XrCompositionLayerFlags>(XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
+                focusLayer.space = proj->space;
+                focusLayer.viewCount = 2;
+                focusLayer.views = focusViews;
+                focusAfter = static_cast<int>(i);
+                if (experiment.focusLayer == 2)
+                    views4_focus_quads(focusViews, focusLayer.layerFlags, proj->space, focusQuads);
+                continue;
+            }
+        }
         if ((experiment.views4Compose || experiment.replayCompose) && proj->viewCount == 2) {
             std::lock_guard guard(quad.mutex);
             if (quad.v4Composed && proj->views[0].subImage.swapchain == quad.appChain) {

@@ -1,4 +1,4 @@
-#include "compositor.h"
+﻿#include "compositor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -54,7 +54,7 @@ bool QuadCompositor::initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
     queue_ = queue;
     viewFormat_ = viewFormat;
 
-    Com<ID3DBlob> vs, ps, lightPs, helmetPs, errors;
+    Com<ID3DBlob> vs, ps, lightPs, helmetPs, focusLayerPs, errors;
     if (FAILED(D3DCompile(kComposeShader, sizeof(kComposeShader) - 1, "quad-compose", nullptr, nullptr, "VS", "vs_5_0", 0, 0, &vs,
                           &errors)) ||
         FAILED(D3DCompile(kComposeShader, sizeof(kComposeShader) - 1, "quad-compose", nullptr, nullptr, "PS", "ps_5_0", 0, 0, &ps,
@@ -62,7 +62,9 @@ bool QuadCompositor::initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
         FAILED(D3DCompile(kComposeShader, sizeof(kComposeShader) - 1, "quad-compose", nullptr, nullptr, "LightPS", "ps_5_0", 0, 0,
                           &lightPs, &errors)) ||
         FAILED(D3DCompile(kComposeShader, sizeof(kComposeShader) - 1, "quad-compose", nullptr, nullptr, "HelmetLayerPS", "ps_5_0", 0, 0,
-                          &helmetPs, &errors))) {
+                          &helmetPs, &errors)) ||
+        FAILED(D3DCompile(kComposeShader, sizeof(kComposeShader) - 1, "quad-compose", nullptr, nullptr, "FocusLayerPS", "ps_5_0", 0, 0,
+                          &focusLayerPs, &errors))) {
         logf("compositor: shader compile failed: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
         return false;
     }
@@ -115,6 +117,10 @@ bool QuadCompositor::initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
             log_line("compositor: helmet layer pipeline failed");
             return false;
         }
+        // focus_layer: the focus views into their own swapchain (the same format, alpha the feather)
+        layer.PS = {focusLayerPs->GetBufferPointer(), focusLayerPs->GetBufferSize()};
+        if (FAILED(device->CreateGraphicsPipelineState(&layer, IID_PPV_ARGS(&focusLayerPipeline_))))
+            focusLayerPipeline_.Reset();  // focus_layer only: draw_focus_layer refuses, composed as without it
     }
     // The helmet's light pass: into the light texture, blended with the last frames' by the blend factor.
     pso.PS = {lightPs->GetBufferPointer(), lightPs->GetBufferSize()};
@@ -321,7 +327,16 @@ UINT QuadCompositor::bind_sources(UINT slotIndex, ID3D12Resource* focus) {
         v.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(r, &v, srv_cpu(index));
     };
-    srv(outer_.Get(), slotIndex * kSrvsPerSlot);
+    if (outer_) {
+        srv(outer_.Get(), slotIndex * kSrvsPerSlot);
+    } else {  // focus_layer: no outer copy made (FocusLayerPS's modes 7-8 never read it)
+        D3D12_SHADER_RESOURCE_VIEW_DESC none = {};
+        none.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        none.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        none.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(nullptr, &none, srv_cpu(slotIndex * kSrvsPerSlot));
+    }
     srv(focus, slotIndex * kSrvsPerSlot + 1);
     srv(light_.Get(), slotIndex * kSrvsPerSlot + 2);
     UINT pieceMask = 0;
@@ -426,6 +441,55 @@ bool QuadCompositor::draw_helmet_layer(ID3D12Resource* target, const HelmetLayer
     if (ok && lightCopied)
         lightCopyFence_ = slot->fenceValue;
     return ok;
+}
+
+bool QuadCompositor::draw_focus_layer(ID3D12Resource* focusImage, D3D12_RESOURCE_STATES focusState, ID3D12Resource* target,
+                                      const EyeComposition (&eyes)[2], const int (&rects)[2][4]) {
+    if (!ready_ || !focusLayerPipeline_ || !focusImage || !target)
+        return false;
+    const UINT slotIndex = slotIndex_ % kSlots;
+    Slot* slot = next_slot();
+    if (!slot)
+        return false;
+    bind_sources(slotIndex, focusImage);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += static_cast<SIZE_T>(slotIndex) * rtvIncrement_;
+    D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+    rtvDesc.Format = kHelmetLayerFormat;
+    rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    device_->CreateRenderTargetView(target, &rtvDesc, rtv);
+    ID3D12GraphicsCommandList* list = slot->list.Get();
+    const bool focusTransition = focusState != D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    D3D12_RESOURCE_BARRIER toRead = transition(focusImage, focusState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (focusTransition)
+        list->ResourceBarrier(1, &toRead);
+    ID3D12DescriptorHeap* heaps[] = {srvHeap_.Get()};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetGraphicsRootSignature(rootSignature_.Get());
+    list->SetGraphicsRootDescriptorTable(1, srv_gpu(slotIndex * kSrvsPerSlot));
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list->SetPipelineState(focusLayerPipeline_.Get());
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    // The whole image cleared first: past a smaller focus view (a live resize) nothing shows (alpha 0).
+    const float clear[4] = {0, 0, 0, 0};
+    list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+    for (int eye = 0; eye < 2; ++eye) {
+        float constants[kConstants] = {};
+        compose_constants(eyes[eye], eye, constants);
+        for (int i = 0; i < 4; ++i)  // FocusLayerPS: the region's tangents in the helmet opening's slot (none: the box)
+            constants[40 + i] = eyes[eye].regionTan[i];
+        const D3D12_VIEWPORT vp{static_cast<float>(rects[eye][0]), static_cast<float>(rects[eye][1]),
+                                static_cast<float>(rects[eye][2]), static_cast<float>(rects[eye][3]), 0, 1};
+        const D3D12_RECT scissor{rects[eye][0], rects[eye][1], rects[eye][0] + rects[eye][2], rects[eye][1] + rects[eye][3]};
+        list->RSSetViewports(1, &vp);
+        list->RSSetScissorRects(1, &scissor);
+        list->SetGraphicsRoot32BitConstants(0, kComposeRootConstants, constants, 0);
+        list->DrawInstanced(3, 1, 0, 0);
+    }
+    D3D12_RESOURCE_BARRIER back = transition(focusImage, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, focusState);
+    if (focusTransition)
+        list->ResourceBarrier(1, &back);
+    return submit(*slot);
 }
 
 bool QuadCompositor::read_light(float (&rgb)[2][4][3]) {
@@ -634,6 +698,7 @@ void QuadCompositor::shutdown() {
         lightReadback_.Detach();
         lightPipeline_.Detach();
         helmetLayerPipeline_.Detach();
+        focusLayerPipeline_.Detach();
         pipeline_.Detach();
         rootSignature_.Detach();
         srvHeap_.Detach();
@@ -653,6 +718,7 @@ void QuadCompositor::shutdown() {
     clear_pieces();
     lightPipeline_.Reset();
     helmetLayerPipeline_.Reset();
+    focusLayerPipeline_.Reset();
     lightFresh_ = true;
     pipeline_.Reset();
     rootSignature_.Reset();

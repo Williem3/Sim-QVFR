@@ -1,4 +1,4 @@
-// The layer's state: the structs behind its globals (the dispatch table, the experiment, gaze, the quad
+﻿// The layer's state: the structs behind its globals (the dispatch table, the experiment, gaze, the quad
 // pipeline, the menu, the overlay, ...), the constants more than one file uses, and the globals' extern
 // declarations. The globals themselves are in globals.cpp, in one file so they're built and torn down in
 // the order they always were.
@@ -562,6 +562,22 @@ struct Quad {
     XrFovf v4SubmitFov[2] = {};  // the FOV the composed output covers (views4_compose), for views4_submit
     XrFovf v4LoggedGameFov[2] = {};  // ACE's submitted FOV, as last logged against v4SubmitFov
     bool v4Composed = false;
+    // focus_layer on ACE's API path (replay_compose; views4_d3d12 in the log): the focus views drawn into a swapchain of
+    // their own (kHelmetLayerFormat, both eyes side by side, focusW x focusH each: the replay's focus image), the
+    // periphery submitted out of ACE's own image, nothing composed at native size. The swapchain is made at xrEndFrame
+    // (views4_submit, which has the session) once replay_compose asked for its size (focusWantW/H); until then, and with
+    // the helmet on, frames are composed as before. focusFailed: its swapchain failed (composed as without it).
+    XrSwapchain focusChain = XR_NULL_HANDLE;
+    std::vector<ID3D12Resource*> focusImages;
+    PendingImage focusPending;
+    uint32_t focusW = 0, focusH = 0, focusWantW = 0, focusWantH = 0;
+    bool focusFailed = false;
+    bool v4Layered = false;  // this frame went out as two layers (replay_compose -> views4_submit)
+    int layerFocusRect[2][4] = {};   // each eye's focus view in focusChain: x, y, w, h
+    XrRect2Di layerOuterRect[2] = {};  // each eye's periphery in ACE's image (the live periphery's region)
+    float layerFocusTan[2][4] = {}, layerOuterTan[2][4] = {};
+    uint64_t layered = 0;  // frames sent as two layers
+    bool layerHelmetLogged = false, layerGradeLogged = false;
     int captures = 0;
     ULONGLONG lastCapture = 0;
     bool failureLogged = false;

@@ -319,10 +319,12 @@ void load_experiment() {
     }
     // focus_layer=1: the focus views as a layer of their own over the periphery, nothing composed at native size
     // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game composed by the layer: separate views
-    // (LMU) or eye columns (ACC: the periphery is its eye view's region of the game's whole image).
+    // (LMU) or eye columns (ACC: the periphery is its eye view's region of the game's whole image); or ACE's API path
+    // (D3D12: replay_compose, checked again below once the path is known).
     experiment.focusLayer =
         static_cast<int>(std::min(2u, GetPrivateProfileIntW(L"experiment", L"focus_layer", 0, ini.c_str())));
-    if (experiment.focusLayer &&
+    const bool aceFocusLayer = std::strcmp(game->info()->id, "ace") == 0;
+    if (experiment.focusLayer && !aceFocusLayer &&
         !(experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()))) {
         logf("experiment: focus_layer ignored: %ls is not a D3D11 game the layer composes (separate views or eye columns)",
              game->info()->name);
@@ -389,6 +391,10 @@ void load_experiment() {
         experiment.replayPost = GetPrivateProfileIntW(L"experiment", L"replay_post", api, ini.c_str()) != 0;
         experiment.replayCompose = experiment.replayPost && !experiment.views4 &&
                                    GetPrivateProfileIntW(L"experiment", L"replay_compose", api, ini.c_str()) != 0;
+        if (experiment.focusLayer && std::strcmp(game->info()->id, "ace") == 0 && !experiment.replayCompose) {
+            log_line("experiment: focus_layer ignored: ACE's API path isn't composing (replay_compose off or views4)");
+            experiment.focusLayer = 0;
+        }
         experiment.replayDlss = GetPrivateProfileIntW(L"experiment", L"replay_dlss", api, ini.c_str());
         experiment.replayEyeCapture = GetPrivateProfileIntW(L"experiment", L"replay_eye_capture", 0, ini.c_str()) != 0;
         {  // the API path's DLSS presets, by letter (F the cheaper older model, K, M ...); empty: ACE's own
@@ -546,6 +552,12 @@ void load_experiment() {
     experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
     if (experiment.framegen)
         framegen_configure(ini.c_str());
+    // ACE's focus_layer: frame generation warps the composed output image, which focus_layer doesn't make (its own
+    // layers then): composed as before while frame generation is asked for.
+    if (experiment.framegen && experiment.focusLayer && experiment.replayCompose) {
+        log_line("experiment: focus_layer off for this launch: frame generation warps the composed image (ACE)");
+        experiment.focusLayer = 0;
+    }
     if (experiment.framegen)
         logf("experiment: framegen asked for (2x: the game at half the refresh, the slots between filled by the layer%s)",
              experiment.cpuSettings ? "" : "; stays off: a baseline or log-only run");
