@@ -1,6 +1,7 @@
 // The session hooks: view configuration, create, destroy, begin, wait and begin frame, and the swapchain
 // create, enumerate and acquire hooks.
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <atomic>
 #include <mutex>
@@ -192,6 +193,26 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
     return r;
 }
 
+// copy_at_release unset in the ini: on for Varjo's runtime only. Varjo shares a released swapchain image with its
+// compositor, so the D3D11 compositor's reads at xrEndFrame came back black or stale (issue 61); other runtimes give
+// the image as released and skip the copy's GPU time and memory.
+static void copy_at_release_for_runtime(XrInstance instance) {
+    if (!experiment.views4ComposeD3D11 || game->qvfr_separate_views())
+        return;  // not read from the game's swapchain image (LMU: its own eye images)
+    XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
+    PFN_xrVoidFunction function = nullptr;
+    const bool known = next.GetInstanceProcAddr &&
+                       XR_SUCCEEDED(next.GetInstanceProcAddr(instance, "xrGetInstanceProperties", &function)) && function &&
+                       XR_SUCCEEDED(reinterpret_cast<PFN_xrGetInstanceProperties>(function)(instance, &properties));
+    const std::string name = known ? properties.runtimeName : "";
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    experiment.copyAtRelease = lower.find("varjo") != std::string::npos;
+    logf("experiment: copy_at_release for the runtime %s: %s", known ? name.c_str() : "(unknown)",
+         experiment.copyAtRelease ? "on (Varjo shares a released image: composed from a copy taken at release)"
+                                  : "off (the released image read at xrEndFrame; [experiment] copy_at_release=1 forces it)");
+}
+
 XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreateInfo* info, XrSession* session) {
     const auto* binding = static_cast<const XrBaseInStructure*>(info->next);
     game->session_running(false);  // no views until it begins
@@ -201,6 +222,8 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
         gaze_session_created(instance, info->systemId);
     if (XR_SUCCEEDED(r))
         native_quad_plan(instance, info->systemId);  // begun as a quad view session if the runtime composes them
+    if (XR_SUCCEEDED(r) && experiment.copyAtReleaseAuto)
+        copy_at_release_for_runtime(instance);
     if (XR_SUCCEEDED(r)) {
         {
             std::lock_guard guard(quad.mutex);
