@@ -16,6 +16,11 @@
 //                         bind on ACE's own root signature: the root parameters they set are of the kinds they set them
 //                         as (pass_expectations below, taken from the replay code's bindings). Checked at the pass's
 //                         first dispatch or draw, before anything of ours is bound on that root signature.
+//   pass_constants        ACE's pass constants (renderPassData, root 1) in the row layout the replays use for this ACE
+//                         (0.9's or 0.10's, replay_const_dump.cpp): read back from the first stereo scene list, each
+//                         projection's w row (0,0,-1,0), singlePassStereoPS 1 and eyeHalfWidthPixels the viewport row's
+//                         width. Checked a few frames after the first stereo list: an ACE update that moves them again
+//                         turns the API path off instead of drawing with wrong rows.
 //
 // The exe's SHA-256 stays only as a label in the log: a build Sim-QVFR was tested on ("verified build") or not
 // ("unverified build, running on its fingerprints"). Pure (no D3D12 device, no game): tests/ace_fingerprint_test.cpp.
@@ -33,7 +38,7 @@
 
 namespace simqvfr::ace_fp {
 
-enum Id : int { kExe, kStereoFlag, kSceneRootSignature, kPassLayout, kCount };
+enum Id : int { kExe, kStereoFlag, kSceneRootSignature, kPassLayout, kPassConstants, kCount };
 
 inline const char* name(int id) {
     switch (id) {
@@ -41,6 +46,7 @@ inline const char* name(int id) {
     case kStereoFlag: return "stereo_flag";
     case kSceneRootSignature: return "scene_root_signature";
     case kPassLayout: return "pass_layout";
+    case kPassConstants: return "pass_constants";
     default: return "?";
     }
 }
@@ -61,7 +67,7 @@ inline int parse_forced(const wchar_t* text) {
 
 // Bump when the expectations below change: a failure remembered for an exe (fingerprint.cpp) holds only for the
 // revision that found it.
-inline constexpr int kRevision = 3;  // 3: ACE 0.10 single_pass_stereo as a VR video setting (stereo_flag). 2: root 5 is not the scene's (a table there; deferredShadows' root 5 is pass_layout's)
+inline constexpr int kRevision = 4;  // 4: pass_constants (ACE 0.10 moved renderPassData's rows). 3: ACE 0.10 single_pass_stereo as a VR video setting (stereo_flag). 2: root 5 is not the scene's (a table there; deferredShadows' root 5 is pass_layout's)
 
 // ---- Root signature layouts -----------------------------------------------------------------------------------------
 

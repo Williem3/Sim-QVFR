@@ -107,7 +107,11 @@ bool eye_ready() {
 void eye_dump_log(int k, uint64_t at) {
     const auto rows = [&](int half, const char* which) {
         const float* f = reinterpret_cast<const float*>(eyeLive.dumpMapped + size_t(k) * 4096 + size_t(half) * 2048);
-        static const int kRows[] = {84, 85, 112, 73, 75, 76, 13, 17, 21, 25, 14, 18, 22, 26, 16, 95, 103, 107, 96, 104, 108, 98, 110};
+        const PassRows& p = pass_rows();  // (ACE 0.9's or 0.10's rows)
+        const int kRows[] = {int(p.viewport), int(p.jitter), int(p.half), int(p.atmo), int(p.sky), int(p.maps), 13, 17, 21,
+                             25, 14, 18, 22, 26, 16, int(p.rightProj), int(p.rightUnjit), int(p.rightPrev),
+                             int(p.rightProj + 1), int(p.rightUnjit + 1), int(p.rightPrev + 1), int(p.rightProj + 3),
+                             int(p.rightPrev + 3)};
         std::string line;
         char cell[96];
         for (const int r : kRows) {

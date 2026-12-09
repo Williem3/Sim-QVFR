@@ -883,7 +883,26 @@ void eye_record(List* gameList, const Stream& s);
 // The region of a borrowed eye image in use (the live periphery); `output`: an image after the game's DLSS (its output size).
 void atmo_source_region(List* l, bool eyeImage, bool output = false);
 
+// ---- replay_const_dump.cpp: ACE's pass constants (renderPassData, root 1) rows by ACE version, their check, the dumps
+// The rows that moved between ACE 0.9 and 0.10 (0.10: everything from row 72 on; rows 0-38 kept their places).
+struct PassRows {
+    const char* name;  // "0.9" or "0.10"
+    UINT viewport;     // screenOffset / screenSizeDiv (0.9 84)
+    UINT jitter;       // jitter / jitterOffset (0.9 85)
+    UINT mipBias;      // globalMaterialMipBias .x (0.9 90; 0.10 not confirmed: no row)
+    UINT half;         // singlePassStereoPS, entityTilesIndexRight, eyeHalfWidthPixels (0.9 112)
+    UINT atmo;         // .y atmosphereInScatter, .z OutScatter (0.9 73)
+    UINT sky;          // .x / .y the sky maps (0.9 75)
+    UINT maps;         // deferredShadow, heroShadow, refraction, volumetricFog (0.9 76); +1 the screen-space maps (77)
+    UINT rightView, rightPrevView, rightProj, rightUnjit, rightPrev;  // the right eye's 4-row blocks (0.9 91/99/95/103/107)
+};
+const PassRows& pass_rows();
+// The macros the shaders that read those rows are compiled with (R_VP, R_JIT, ...), null-terminated. The first call
+// logs the layout.
+const D3D_SHADER_MACRO* pass_rows_macros();
+
 // ---- replay_const_dump.cpp (replay_const_dump: ACE's raw root-1 constants, ACE 0.10's port)
+// Made at the focus setup whatever `count` (the pass_constants check reads back through it too).
 void const_dump_setup(uint32_t count, uint64_t first);
 void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo);
 void const_dump_poll();

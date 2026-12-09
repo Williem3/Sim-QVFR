@@ -360,6 +360,16 @@ bool ace_fingerprint_pass(int kind, ID3D12RootSignature* root) {
     return ok && ace_fingerprints_open();
 }
 
+void ace_fingerprint_pass_constants(bool ok, const std::string& why) {
+    AcquireSRWLockExclusive(&lock);
+    if (forced == ace_fp::kPassConstants)
+        ok = false;
+    else if (!ok)
+        ok = trusted_anyway(ace_fp::kPassConstants, why);
+    record(ace_fp::kPassConstants, ok, forced == ace_fp::kPassConstants ? "forced" : why, true);
+    ReleaseSRWLockExclusive(&lock);
+}
+
 void ace_fingerprints_frame_end(uint64_t framesSinceStart) {
     if ((hotkey || failAfterMs) && gateState.load(std::memory_order_relaxed) == 1) {
         const bool keys = hotkey && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&

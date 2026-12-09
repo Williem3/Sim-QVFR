@@ -104,11 +104,18 @@ std::atomic<int> verifiedForTests{-1};
 
 // ACE 0.10's VirtualReality message descriptor names single_pass_stereo as its field 19, a bool ("\x12" the name's
 // length 18, "\x18\x13" field number 19): the setting, where builds before it had the engine flag.
+// The pattern is kept XORed (0x5a) so it never sits in this module's own read-only data: where this code is linked into
+// the process's exe (the offline tests) the search would find itself there and take any exe for ACE 0.10.
 bool has_setting_descriptor(const Range& rdata) {
-    static const char kField[] = "\x12single_pass_stereo\x18\x13";
-    const size_t n = sizeof(kField) - 1;
+    static const uint8_t kHidden[] = {0x12 ^ 0x5a, 's' ^ 0x5a, 'i' ^ 0x5a, 'n' ^ 0x5a, 'g' ^ 0x5a, 'l' ^ 0x5a, 'e' ^ 0x5a,
+                                      '_' ^ 0x5a,  'p' ^ 0x5a, 'a' ^ 0x5a, 's' ^ 0x5a, 's' ^ 0x5a, '_' ^ 0x5a, 's' ^ 0x5a,
+                                      't' ^ 0x5a,  'e' ^ 0x5a, 'r' ^ 0x5a, 'e' ^ 0x5a, 'o' ^ 0x5a, 0x18 ^ 0x5a, 0x13 ^ 0x5a};
+    constexpr size_t n = sizeof(kHidden);
+    uint8_t field[n];
+    for (size_t i = 0; i < n; ++i)
+        field[i] = static_cast<uint8_t>(kHidden[i] ^ 0x5a);
     for (const uint8_t* p = rdata.lo; p + n <= rdata.hi; ++p)
-        if (*p == 0x12 && std::memcmp(p, kField, n) == 0)
+        if (*p == 0x12 && std::memcmp(p, field, n) == 0)
             return true;
     return false;
 }

@@ -24,7 +24,7 @@ namespace simqvfr::replay_detail {
 
 bool focus_compile() {
     ComPtr<ID3DBlob> code, errors;
-    if (FAILED(D3DCompile(kPatchShader, sizeof(kPatchShader) - 1, "focus-constants", nullptr, nullptr, "main", "cs_5_0", 0,
+    if (FAILED(D3DCompile(kPatchShader, sizeof(kPatchShader) - 1, "focus-constants", pass_rows_macros(), nullptr, "main", "cs_5_0", 0,
                           0, &code, &errors))) {
         logf("replay focus: the constants shader did not compile: %s",
              errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
@@ -87,7 +87,7 @@ bool focus_compile() {
         const D3D12_ROOT_SIGNATURE_DESC tyreDesc{2, tyreParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
         D3D12_RESOURCE_DESC tyreBuffer = buffer;
         tyreBuffer.Width = UINT64{kTyreSlots} * kTyreSlotBytes;
-        bool okTyre = SUCCEEDED(D3DCompile(kTyreRightShader, sizeof(kTyreRightShader) - 1, "tyre-right", nullptr, nullptr,
+        bool okTyre = SUCCEEDED(D3DCompile(kTyreRightShader, sizeof(kTyreRightShader) - 1, "tyre-right", pass_rows_macros(), nullptr,
                                            "main", "cs_5_0", 0, 0, &tyreCode, &tyreErrors)) &&
                       SUCCEEDED(D3D12SerializeRootSignature(&tyreDesc, D3D_ROOT_SIGNATURE_VERSION_1, &tyreBlob, &tyreErrors)) &&
                       SUCCEEDED(device->CreateRootSignature(0, tyreBlob->GetBufferPointer(), tyreBlob->GetBufferSize(),

@@ -1,9 +1,20 @@
-// [experiment] replay_const_dump=N (a diagnostic, ACE 0.10's port): ACE's root-1 pass constants (renderPassData) as ACE
-// gave them, 4096 bytes (256 rows), from one stereo scene list and one per-eye list a dump frame, logged row by row a few
-// frames later; N dump frames, the first at replay_const_dump_first (default 3600), then every 900. Rows shaped like a
-// projection's w row ((0,0,-1,0) or (0,0,1,0)) are flagged. kPatchShader reads 128 rows of 0.9's layout: these dumps are
-// to find 0.10's. Also the first stereo scene vertex shaders' containers saved and their parts listed (shader reflection:
-// the cbuffer's size), see const_dump_note_vs.
+// ACE's pass constants (renderPassData, root 1 of its scene root signature) by ACE version, and what reads them raw.
+//
+// The rows: ACE 0.10 moved every renderPassData row from 72 on (2026-12-09 dumps, aceport-diag2 run G, against the 0.9
+// dump of session-20261202-082920): 0.9's 72-90 by +14 (the viewport 84 -> 98, jitter 85 -> 99, the bindless map
+// indices 72-78 -> 86-92), its right-eye block 91-112 by +15 (projectionRight 95 -> 110 ... eyeHalfWidthPixels 112 ->
+// 127). Rows 0-38 kept their places. The layout is 0.10's when ACE's single pass stereo is its video setting
+// (stereo_flag.h). Every shader that names these rows takes them from pass_rows_macros.
+//
+// pass_constants (a fingerprint, fingerprint_gate.h): the first stereo scene list's constants read back and checked
+// against the layout in use (each projection's w row (0,0,-1,0), the stereo row's singlePassStereoPS 1 and
+// eyeHalfWidthPixels the viewport row's width). A mismatch (an ACE update that moved them again)
+// closes the gate: the API path off, as without Sim-QVFR, instead of drawing with wrong rows.
+//
+// [experiment] replay_const_dump=N (a diagnostic): ACE's root-1 constants as ACE gave them, 4096 bytes (256 rows), from
+// one stereo scene list and one per-eye list a dump frame, logged row by row a few frames later; N dump frames, the
+// first at replay_const_dump_first (default 3600), then every 900. Rows shaped like a projection's w row are flagged.
+// Also the first two stereo scene vertex shaders' containers saved and their parts listed (const_dump_note_vs).
 #include "replay_internal.h"
 
 #include <atomic>
@@ -17,13 +28,23 @@
 #include <d3dcompiler.h>
 
 #include "../../log.h"
+#include "fingerprint_gate.h"
+#include "stereo_flag.h"
 
 namespace simqvfr::replay_detail {
 namespace {
 
+constexpr PassRows kRows09{"0.9", 84, 85, 90, 112, 73, 75, 76, 91, 99, 95, 103, 107};
+// 0.10: the mip bias row not confirmed (0.9's 90 + 14 = 104 holds 0 there): none, so the periphery texture bias writes
+// nothing.
+constexpr UINT kNoRow = 0xffff;
+constexpr PassRows kRows010{"0.10", 98, 99, kNoRow, 127, 87, 89, 90, 106, 114, 110, 118, 122};
+
 constexpr UINT kRows = 256;
 constexpr UINT kBytes = kRows * 16;
-constexpr int kDumpSlots = 8;  // up to 4 dump frames x (stereo, per-eye)
+constexpr int kDumpSlots = 8;            // up to 4 dump frames x (stereo, per-eye)
+constexpr int kCheckSlot = kDumpSlots;   // pass_constants: the first stereo scene list's
+constexpr int kSlots = kDumpSlots + 1;
 
 constexpr char kRawShader[] = R"(
 cbuffer Source : register(b0) { float4 src[256]; };
@@ -39,11 +60,12 @@ struct ConstDump {
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12Resource> raw, read;
     const uint8_t* mapped = nullptr;
-    // per slot: the frame recorded at (0 free), what it was
-    std::atomic<uint64_t> at[kDumpSlots] = {};
-    bool stereo[kDumpSlots] = {};
-    UINT64 va[kDumpSlots] = {};
+    // per slot: the frame recorded at + 1 (0 free), what it was
+    std::atomic<uint64_t> at[kSlots] = {};
+    bool stereo[kSlots] = {};
+    UINT64 va[kSlots] = {};
     std::atomic<int> next{0};
+    std::atomic<bool> checkTaken{false};
     // per dump frame: a stereo and a per-eye list taken yet
     std::atomic<uint64_t> stereoFrame{0}, monoFrame{0};
     std::atomic<int> vsSaved{0};
@@ -65,62 +87,8 @@ bool dump_frame(uint64_t frame) {
     return n && frame >= dump.first && (frame - dump.first) % 900 == 0 && (frame - dump.first) / 900 < n;
 }
 
-}  // namespace
-
-void const_dump_setup(uint32_t count, uint64_t first) {
-    if (!count || !device || !focus.patchRoot)
-        return;
-    ComPtr<ID3DBlob> code, errors;
-    if (FAILED(D3DCompile(kRawShader, sizeof(kRawShader) - 1, "const-dump", nullptr, nullptr, "main", "cs_5_0", 0, 0,
-                          &code, &errors))) {
-        logf("replay const dump: the shader did not compile: %s",
-             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
-        return;
-    }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
-    pso.pRootSignature = focus.patchRoot.Get();
-    pso.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT}, readHeap{D3D12_HEAP_TYPE_READBACK};
-    D3D12_RESOURCE_DESC buffer{D3D12_RESOURCE_DIMENSION_BUFFER, 0, UINT64{kDumpSlots} * kBytes, 1, 1, 1,
-                               DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-    D3D12_RESOURCE_DESC read = buffer;
-    read.Flags = D3D12_RESOURCE_FLAG_NONE;
-    void* mapped = nullptr;
-    const D3D12_RANGE all{0, 0};
-    if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&dump.pso))) ||
-        FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                               nullptr, IID_PPV_ARGS(&dump.raw))) ||
-        FAILED(device->CreateCommittedResource(&readHeap, D3D12_HEAP_FLAG_NONE, &read, D3D12_RESOURCE_STATE_COPY_DEST,
-                                               nullptr, IID_PPV_ARGS(&dump.read))) ||
-        FAILED(dump.read->Map(0, &all, &mapped)) || !mapped) {
-        log_line("replay const dump: its pipeline or buffers could not be made: no dumps");
-        dump.pso.Reset();
-        return;
-    }
-    dump.mapped = static_cast<const uint8_t*>(mapped);
-    dump.first = first;
-    dump.count.store(count);
-    logf("replay const dump: on: ACE's root-1 pass constants, %u bytes (%u rows) from one stereo and one per-eye list at "
-         "frames %llu, then every 900, %u times",
-         kBytes, kRows, static_cast<unsigned long long>(first), count);
-}
-
-// In the focus constants step (replay_focus.cpp), with the patch root signature and patchPso set: on a dump frame, the
-// first stereo (and the first per-eye) list's root-1 constants copied raw; patchPso set again after.
-void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo) {
-    if (!dump.pso || !dump.mapped)
-        return;
-    const uint64_t frame = focus.frame.load(std::memory_order_relaxed);
-    if (!dump_frame(frame))
-        return;
-    std::atomic<uint64_t>& taken = stereo ? dump.stereoFrame : dump.monoFrame;
-    uint64_t was = taken.load();
-    if (was == frame || !taken.compare_exchange_strong(was, frame))
-        return;
-    const int slot = dump.next.fetch_add(1);
-    if (slot >= kDumpSlots)
-        return;
+// The raw copy of `va` into `slot`, then to readback (the patch root signature set; patchPso set again after).
+void record_slot(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, int slot, bool stereo, uint64_t frame) {
     l->SetPipelineState(dump.pso.Get());
     l->SetComputeRootConstantBufferView(0, va);
     l->SetComputeRootUnorderedAccessView(2, dump.raw->GetGPUVirtualAddress() + UINT64(slot) * kBytes);
@@ -134,18 +102,155 @@ void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo) {
     dump.at[slot].store(frame + 1);
 }
 
-// Each frame (the focus constants step): dumps recorded at least 8 frames ago logged.
+bool w_row(const float* f, UINT r) {
+    const float* v = f + r * 4;
+    return v[0] == 0 && v[1] == 0 && v[2] == -1 && v[3] == 0;
+}
+
+// pass_constants: a stereo scene list's rows against the layout in use. Empty: they match.
+std::string mismatch(const float* f, const PassRows& rows) {
+    std::string why;
+    char text[160];
+    for (const UINT r : {16u, 20u, 24u, 28u, rows.rightProj + 3, rows.rightUnjit + 3, rows.rightPrev + 3})
+        if (!w_row(f, r)) {
+            const float* v = f + r * 4;
+            std::snprintf(text, sizeof(text), "row %u (a projection's w) is %g,%g,%g,%g, not 0,0,-1,0; ", r, v[0], v[1], v[2],
+                          v[3]);
+            why += text;
+        }
+    // ACE's own rows against each other (the live periphery changes the eye's viewports, not ACE's constants): the
+    // stereo row's singlePassStereoPS 1 and eyeHalfWidthPixels the viewport row's width, a viewport of some size.
+    uint32_t sps = 0;
+    std::memcpy(&sps, f + rows.half * 4, 4);
+    const float halfW = f[rows.half * 4 + 2];
+    const float* vp = f + rows.viewport * 4;
+    if (sps != 1 || !(vp[2] >= 16 && vp[3] >= 16) || std::fabs(halfW - vp[2]) > 1) {
+        std::snprintf(text, sizeof(text), "row %u (singlePassStereoPS, eyeHalfWidthPixels) is %u, %g and row %u (the viewport) "
+                      "%g,%g,%g,%g: not 1 and the viewport's width; ", rows.half, sps, halfW, rows.viewport, vp[0], vp[1], vp[2], vp[3]);
+        why += text;
+    }
+    return why;
+}
+
+}  // namespace
+
+const PassRows& pass_rows() {
+    static const PassRows& rows = ace_single_pass_stereo_is_setting() ? kRows010 : kRows09;
+    return rows;
+}
+
+const D3D_SHADER_MACRO* pass_rows_macros() {
+    struct Macros {
+        std::string text[14];
+        D3D_SHADER_MACRO list[15] = {};
+    };
+    static const Macros* macros = [] {
+        auto* m = new Macros;
+        const PassRows& r = pass_rows();
+        const std::pair<const char*, UINT> rows[] = {{"R_VP", r.viewport},      {"R_JIT", r.jitter},       {"R_MIP", r.mipBias},
+                                                     {"R_HALF", r.half},        {"R_ATMO", r.atmo},        {"R_SKY", r.sky},
+                                                     {"R_MAPS", r.maps},        {"R_RVIEW", r.rightView},  {"R_RPVIEW", r.rightPrevView},
+                                                     {"R_RPROJ", r.rightProj},  {"R_RUNJ", r.rightUnjit},  {"R_RPREV", r.rightPrev}};
+        int n = 0;
+        for (const auto& [name, row] : rows) {
+            m->text[n] = std::to_string(row);
+            m->list[n] = {name, m->text[n].c_str()};
+            ++n;
+        }
+        m->list[n] = {nullptr, nullptr};
+        logf("replay rows: ACE %s layout of its pass constants: viewport %u, jitter %u, half width %u, atmosphere %u, sky "
+             "%u, map indices %u-%u, right eye view %u / previous %u, projection %u / unjittered %u / previous %u, mip "
+             "bias %s",
+             r.name, r.viewport, r.jitter, r.half, r.atmo, r.sky, r.maps, r.maps + 1, r.rightView, r.rightPrevView,
+             r.rightProj, r.rightUnjit, r.rightPrev, r.mipBias == kNoRow ? "none (not confirmed)" : std::to_string(r.mipBias).c_str());
+        return m;
+    }();
+    return macros->list;
+}
+
+void const_dump_setup(uint32_t count, uint64_t first) {
+    if (!device || !focus.patchRoot)
+        return;
+    ComPtr<ID3DBlob> code, errors;
+    if (FAILED(D3DCompile(kRawShader, sizeof(kRawShader) - 1, "const-dump", nullptr, nullptr, "main", "cs_5_0", 0, 0,
+                          &code, &errors))) {
+        logf("replay rows: the readback shader did not compile: %s",
+             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+        return;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature = focus.patchRoot.Get();
+    pso.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT}, readHeap{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC buffer{D3D12_RESOURCE_DIMENSION_BUFFER, 0, UINT64{kSlots} * kBytes, 1, 1, 1,
+                               DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC read = buffer;
+    read.Flags = D3D12_RESOURCE_FLAG_NONE;
+    void* mapped = nullptr;
+    const D3D12_RANGE all{0, 0};
+    if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&dump.pso))) ||
+        FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                               nullptr, IID_PPV_ARGS(&dump.raw))) ||
+        FAILED(device->CreateCommittedResource(&readHeap, D3D12_HEAP_FLAG_NONE, &read, D3D12_RESOURCE_STATE_COPY_DEST,
+                                               nullptr, IID_PPV_ARGS(&dump.read))) ||
+        FAILED(dump.read->Map(0, &all, &mapped)) || !mapped) {
+        log_line("replay rows: the readback pipeline or buffers could not be made: pass_constants not checked, no dumps");
+        dump.pso.Reset();
+        return;
+    }
+    dump.mapped = static_cast<const uint8_t*>(mapped);
+    dump.first = first;
+    dump.count.store(count);
+    if (count)
+        logf("replay const dump: on: ACE's root-1 pass constants, %u bytes (%u rows) from one stereo and one per-eye list "
+             "at frames %llu, then every 900, %u times",
+             kBytes, kRows, static_cast<unsigned long long>(first), count);
+}
+
+// In the focus constants step (replay_focus.cpp), with the patch root signature and patchPso set: the first stereo
+// list's root-1 constants (pass_constants), and on a dump frame the first stereo and per-eye list's, copied raw.
+void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo) {
+    if (!dump.pso || !dump.mapped)
+        return;
+    const uint64_t frame = focus.frame.load(std::memory_order_relaxed);
+    bool expected = false;
+    if (stereo && !dump.checkTaken.load(std::memory_order_relaxed) && dump.checkTaken.compare_exchange_strong(expected, true))
+        record_slot(l, va, kCheckSlot, true, frame);
+    if (!dump_frame(frame))
+        return;
+    std::atomic<uint64_t>& taken = stereo ? dump.stereoFrame : dump.monoFrame;
+    uint64_t was = taken.load();
+    if (was == frame || !taken.compare_exchange_strong(was, frame))
+        return;
+    const int slot = dump.next.fetch_add(1);
+    if (slot >= kDumpSlots)
+        return;
+    record_slot(l, va, slot, stereo, frame);
+}
+
+// Each frame (the focus constants step): the check, and dumps recorded at least 8 frames ago logged.
 void const_dump_poll() {
     if (!dump.mapped)
         return;
     const uint64_t frame = focus.frame.load(std::memory_order_relaxed);
-    for (int k = 0; k < kDumpSlots; ++k) {
+    for (int k = 0; k < kSlots; ++k) {
         uint64_t at = dump.at[k].load();
         const uint64_t taken = at;
         if (!at || frame < at + 8 || !dump.at[k].compare_exchange_strong(at, 0))
             continue;
         at = taken;
         const float* f = reinterpret_cast<const float*>(dump.mapped + size_t(k) * kBytes);
+        if (k == kCheckSlot) {
+            const PassRows& rows = pass_rows();
+            const std::string why = mismatch(f, rows);
+            char text[200];
+            std::snprintf(text, sizeof(text), "ACE %s layout: projection w rows 16/20/24/28 and %u/%u/%u, stereo row %u, viewport %u (frame %llu)",
+                          rows.name, rows.rightProj + 3, rows.rightUnjit + 3, rows.rightPrev + 3, rows.half, rows.viewport,
+                          static_cast<unsigned long long>(at - 1));
+            ace_fingerprint_pass_constants(why.empty(), why.empty() ? std::string(text) : std::string(text) + ": " + why);
+            continue;
+        }
         std::string flagged;
         for (UINT r = 0; r < kRows; ++r) {
             const float* v = f + r * 4;
@@ -180,8 +285,8 @@ void const_dump_poll() {
     }
 }
 
-// A stereo scene vertex shader (SV_InstanceID and SV_ViewportArrayIndex, replay_probe.cpp note_tyre_pso): the first two
-// saved to logs\replay\stereo-vs-N.bin and their container's parts listed (DXIL keeps reflection in STAT unless stripped).
+// A stereo scene vertex shader (SV_InstanceID and SV_ViewportArrayIndex, replay_probe.cpp note_tyre_pso), while the
+// dumps are on: the first two saved to logs\replay\stereo-vs-N.bin and their container's parts listed.
 void const_dump_note_vs(const D3D12_SHADER_BYTECODE& vs) {
     if (!dump.count.load(std::memory_order_relaxed) || !vs.pShaderBytecode || vs.BytecodeLength < 32)
         return;
