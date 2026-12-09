@@ -494,6 +494,24 @@ float4 GradePS(V v) : SV_Target {
     c.rgb = color_grade(c.rgb);
     return c;
 }
+// focus_layer's periphery enlarged (focus_layer_periphery_upscale): outerSrc the eye's region of outerTex (u0, v0, du,
+// dv), Catmull-Rom in nine bilinear taps (kept inside the region), opaque.
+float4 UpscalePS(V v) : SV_Target {
+    float2 size;
+    outerTex.GetDimensions(size.x, size.y);
+    const float2 p = (outerSrc.xy + v.uv * outerSrc.zw) * size - 0.5, f0 = floor(p), f = p - f0;
+    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    const float2 w12 = w1 + w2;
+    const float2 t0 = (f0 - 0.5) / size, t3 = (f0 + 2.5) / size, t12 = (f0 + 0.5 + w2 / w12) / size;
+    const float2 xs[3] = {float2(t0.x, w0.x), float2(t12.x, w12.x), float2(t3.x, w3.x)};
+    const float2 ys[3] = {float2(t0.y, w0.y), float2(t12.y, w12.y), float2(t3.y, w3.y)};
+    float4 c = 0;
+    [unroll] for (int j = 0; j < 3; ++j)
+        [unroll] for (int i = 0; i < 3; ++i)
+            c += outerTex.SampleLevel(linearClamp, inside(float2(xs[i].x, ys[j].x), outerSrc, size), 0) * (xs[i].y * ys[j].y);
+    return float4(max(c.rgb, 0), 1);
+}
 )"
     R"(// The helmet as its own layer: the quad spans tangents +-outerTan.xy of the images' plane, the images
 // +-outerTan.zw; focusTan.x is the visor's slide; helmet as in helmet_apply's looks 2 and 4. Premultiplied

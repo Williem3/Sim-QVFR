@@ -122,7 +122,10 @@ struct Experiment {
     // xrCreateSession (focusLayerAlphaAuto; focus_layer_alpha_for_runtime).
     std::atomic<int> focusLayerAlpha = 8;
     bool focusLayerAlphaAuto = true;
-    bool focusLayerTrace = false;  // [experiment] focus_layer_trace=1: the wobble trace at the 600th frame (views4_submit)
+    bool focusLayerTrace = false;
+    // [experiment] focus_layer_periphery_upscale, percent (0 off; 100 the same pass at 1x, 250 2.5x): ACE's periphery
+    // enlarged by our own pass (Catmull-Rom) before the runtime gets it, with focus_layer on ACE's API path.
+    int focusLayerUpscale = 0;  // [experiment] focus_layer_trace=1: the wobble trace at the 600th frame (views4_submit)
     // focus_layer_alpha as the ini last gave it (-1 unset; live_apply on the ini worker): a live change of the key (the
     // headset menu's Focus layer edge) applies, a Ctrl+Alt+A pick holds until the key itself changes.
     int focusLayerAlphaIni = -1;
@@ -584,6 +587,13 @@ struct Quad {
     uint32_t focusW = 0, focusH = 0, focusWantW = 0, focusWantH = 0;
     bool focusFailed = false;
     bool v4Layered = false;  // this frame went out as two layers (replay_compose -> views4_submit)
+    // [experiment] focus_layer_periphery_upscale: the periphery enlarged into a swapchain of its own (upChain, both eyes
+    // side by side, upW x upH each), submitted in place of ACE's image; made at xrEndFrame as focusChain.
+    XrSwapchain upChain = XR_NULL_HANDLE;
+    std::vector<ID3D12Resource*> upImages;
+    PendingImage upPending;
+    uint32_t upW = 0, upH = 0, upWantW = 0, upWantH = 0;
+    bool upFailed = false, layerPeripheryOwn = false;
     int layerFocusRect[2][4] = {};   // each eye's focus view in focusChain: x, y, w, h
     XrRect2Di layerOuterRect[2] = {};  // each eye's periphery in ACE's image (the live periphery's region)
     float layerFocusTan[2][4] = {}, layerOuterTan[2][4] = {};

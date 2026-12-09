@@ -105,6 +105,10 @@ public:
     // tens). No outer copy needed (capture_outer isn't called).
     bool draw_focus_layer(ID3D12Resource* focusImage, D3D12_RESOURCE_STATES focusState, ID3D12Resource* target,
                           const EyeComposition (&eyes)[2], const int (&rects)[2][4]);
+    // focus_layer_periphery_upscale: each eye's region src[e] (u0, v0, du, dv of the outer copy capture_outer made) drawn
+    // enlarged into dst[e] (x, y, w, h) of 	arget (a kHelmetLayerFormat swapchain image in RENDER_TARGET state),
+    // Catmull-Rom (UpscalePS).
+    bool draw_periphery_upscale(ID3D12Resource* target, const float (&src)[2][4], const int (&dst)[2][4]);
     // The helmet's pieces: HelmetPieceSet (helmet_pieces.h); a load stalls the GPU once.
     // The helmet's light for the log (HelmetPieceSet): copied at the next composition with the helmet on.
     void request_light() override { lightWanted_ = true; }
@@ -164,7 +168,7 @@ private:
     bool outerValid_ = false;
     // The helmet overlay: the frame's light along each eye's sides (4 x 2: left, right, top, bottom per
     // eye, blended over frames by lightPipeline_) and the optional image.
-    Com<ID3D12PipelineState> lightPipeline_, helmetLayerPipeline_, focusLayerPipeline_;
+    Com<ID3D12PipelineState> lightPipeline_, helmetLayerPipeline_, focusLayerPipeline_, upscalePipeline_;
     Com<ID3D12Resource> light_;
     Com<ID3D12Resource> pieces_[3];  // the pieces' textures, HelmetPiece order
     bool lightFresh_ = true;

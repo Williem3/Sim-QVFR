@@ -402,6 +402,11 @@ void load_experiment() {
             experiment.focusLayer = 0;
         }
         experiment.focusLayerTrace = GetPrivateProfileIntW(L"experiment", L"focus_layer_trace", 0, ini.c_str()) != 0;
+        experiment.focusLayerUpscale = static_cast<int>(
+            std::min(400u, GetPrivateProfileIntW(L"experiment", L"focus_layer_periphery_upscale", 0, ini.c_str())));
+        if (experiment.focusLayer && experiment.focusLayerUpscale)
+            logf("experiment: focus_layer_periphery_upscale=%d: ACE's periphery enlarged %.2fx by our own pass before the "
+                 "runtime gets it", experiment.focusLayerUpscale, experiment.focusLayerUpscale / 100.0);
         experiment.replayDlss = GetPrivateProfileIntW(L"experiment", L"replay_dlss", api, ini.c_str());
         experiment.replayEyeCapture = GetPrivateProfileIntW(L"experiment", L"replay_eye_capture", 0, ini.c_str()) != 0;
         {  // the API path's DLSS presets, by letter (F the cheaper older model, K, M ...); empty: ACE's own

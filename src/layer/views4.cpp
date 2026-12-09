@@ -261,6 +261,55 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
     const int lh = std::clamp(static_cast<int>(std::lround(ad.Height * eyeY)), 1, static_cast<int>(ad.Height));
     for (int e = 0; e < 2; ++e)
         quad.layerOuterRect[e] = {{e * lw, 0}, {lw, lh}};
+    quad.layerPeripheryOwn = false;
+    if (experiment.focusLayerUpscale > 0 && !quad.upFailed) {
+        // focus_layer_periphery_upscale: the periphery enlarged by our pass into its own chain (made at xrEndFrame)
+        const double k = experiment.focusLayerUpscale / 100.0;
+        const uint32_t uw = static_cast<uint32_t>(std::lround(lw * k)), uh = static_cast<uint32_t>(std::lround(lh * k));
+        if (!quad.upChain || uw > quad.upW || uh > quad.upH) {
+            quad.upWantW = std::max(uw, quad.upW);
+            quad.upWantH = std::max(uh, quad.upH);
+        } else {
+            uint32_t upIndex = 0;
+            XrSwapchainImageReleaseInfo upRelease{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            const XrResult got = acquire_wait(quad.upChain, quad.upPending, kImageWaitNs, kImageWaitTries, upIndex,
+                                              "views4 d3d12: periphery upscale image wait");
+            if (got == XR_SUCCESS && upIndex < quad.upImages.size()) {
+                const float texW = static_cast<float>(ad.Width), texH = static_cast<float>(ad.Height);
+                float src[2][4];
+                int dst[2][4];
+                for (int e = 0; e < 2; ++e) {
+                    src[e][0] = e * lw / texW;
+                    src[e][1] = 0;
+                    src[e][2] = lw / texW;
+                    src[e][3] = lh / texH;
+                    dst[e][0] = e * static_cast<int>(quad.upW);
+                    dst[e][1] = 0;
+                    dst[e][2] = static_cast<int>(uw);
+                    dst[e][3] = static_cast<int>(uh);
+                }
+                images->gpu_scope(true);
+                const bool up = (alphaMode < 7 || quad.compositor.capture_outer(quad.appImages[quad.appAcquired])) &&
+                                quad.compositor.draw_periphery_upscale(quad.upImages[upIndex], src, dst);
+                images->gpu_scope(false);
+                next.ReleaseSwapchainImage(quad.upChain, &upRelease);
+                if (up) {
+                    for (int e = 0; e < 2; ++e)
+                        quad.layerOuterRect[e] = {{dst[e][0], 0}, {dst[e][2], dst[e][3]}};
+                    quad.layerPeripheryOwn = true;
+                    static bool said = false;
+                    if (!said) {
+                        said = true;
+                        logf("views4 d3d12: focus_layer: the periphery enlarged %.2fx by our pass: %dx%d of ACE's image -> "
+                             "%ux%u per eye (Catmull-Rom), submitted from our own chain",
+                             k, lw, lh, uw, uh);
+                    }
+                }
+            } else if (got == XR_SUCCESS) {
+                next.ReleaseSwapchainImage(quad.upChain, &upRelease);
+            }
+        }
+    }
     quad.v4Layered = true;
     images->eye_allow(true);
     if (quad.layered++ == 0)
@@ -406,6 +455,52 @@ void replay_compose() {
 // focus_layer on ACE's API path (under quad.mutex, at xrEndFrame: the session is known here): the focus views'
 // swapchain made at the size replay_compose asked for (both eyes side by side), made again larger when the focus image
 // grows (a live resize). Fails once: composed as without focus_layer for the session.
+// focus_layer_periphery_upscale's chain (under quad.mutex, at xrEndFrame): made at the size replay_focus_layer asked
+// for, again larger when that grows. Fails once: the periphery as ACE drew it.
+static void replay_upscale_chain(XrSession session) {
+    if (!experiment.focusLayerUpscale || quad.upFailed || !quad.upWantW || !quad.upWantH)
+        return;
+    if (quad.upChain && quad.upWantW <= quad.upW && quad.upWantH <= quad.upH)
+        return;
+    if (quad.upChain) {
+        next.DestroySwapchain(quad.upChain);
+        quad.upChain = XR_NULL_HANDLE;
+        quad.upImages.clear();
+        quad.upPending = {};
+    }
+    XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    info.format = kHelmetLayerFormat;  // RGBA8 sRGB, as ACE's own eye chain
+    info.sampleCount = info.faceCount = info.arraySize = info.mipCount = 1;
+    info.width = 2 * quad.upWantW;
+    info.height = quad.upWantH;
+    XrSwapchain chain = XR_NULL_HANDLE;
+    XrResult r = next.CreateSwapchain(session, &info, &chain);
+    uint32_t count = 0;
+    if (XR_SUCCEEDED(r))
+        r = next.EnumerateSwapchainImages(chain, 0, &count, nullptr);
+    std::vector<XrSwapchainImageD3D12KHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+    if (XR_SUCCEEDED(r) && count)
+        r = next.EnumerateSwapchainImages(chain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
+    if (XR_FAILED(r) || !count) {
+        logf("views4 d3d12: focus_layer: the periphery upscale's swapchain %ux%u failed (%d); the periphery as ACE drew it",
+             info.width, info.height, r);
+        if (chain)
+            next.DestroySwapchain(chain);
+        quad.upFailed = true;
+        return;
+    }
+    quad.upChain = chain;
+    quad.upImages.clear();
+    for (const auto& image : images)
+        quad.upImages.push_back(image.texture);
+    quad.upPending = {};
+    quad.upW = quad.upWantW;
+    quad.upH = quad.upWantH;
+    logf("views4 d3d12: focus_layer: the periphery upscale's swapchain %p %ux%u (%u images)", static_cast<void*>(chain),
+         info.width, info.height, count);
+}
+
 static void replay_focus_chain(XrSession session) {
     if (!experiment.focusLayer || !experiment.replayCompose || quad.focusFailed || !quad.focusWantW || !quad.focusWantH)
         return;
@@ -596,6 +691,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     if (experiment.focusLayer && experiment.replayCompose) {
         std::lock_guard guard(quad.mutex);
         replay_focus_chain(session);  // ACE: the focus views' swapchain, once replay_compose knows their size
+        replay_upscale_chain(session);  // and the periphery upscale's (focus_layer_periphery_upscale)
     }
     std::vector<XrCompositionLayerProjection> projections;
     std::vector<std::vector<XrCompositionLayerProjectionView>> views;
@@ -618,6 +714,8 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 // rendered), the focus views a layer of their own over it, each with the eye's pose and the box's FOV.
                 quad.v4Layered = false;
                 for (uint32_t v = 0; v < 2; ++v) {
+                    if (quad.layerPeripheryOwn)  // focus_layer_periphery_upscale: our enlarged copy
+                        copy[v].subImage.swapchain = quad.upChain;
                     copy[v].fov = tangents_fov(quad.layerOuterTan[v]);
                     copy[v].next = nullptr;  // depth info would describe ACE's whole eye
                     copy[v].subImage.imageRect = quad.layerOuterRect[v];

@@ -416,6 +416,11 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         quad.focusPending = {};
         quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
         quad.focusFailed = quad.v4Layered = quad.outDeferred = false;
+        quad.upChain = XR_NULL_HANDLE;  // (destroyed with its session, or with the eye chain below)
+        quad.upImages.clear();
+        quad.upPending = {};
+        quad.upW = quad.upH = quad.upWantW = quad.upWantH = 0;
+        quad.upFailed = quad.layerPeripheryOwn = false;
         quad.appImages.clear();
         quad.outImages.clear();
         quad.fgEyes.clear();
@@ -831,11 +836,18 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
                 next.DestroySwapchain(quad.outChain);  // a pending (acquired) image goes with it
             if (quad.focusChain)
                 next.DestroySwapchain(quad.focusChain);  // focus_layer's: made again for the next eye chain
+            if (quad.upChain)
+                next.DestroySwapchain(quad.upChain);
             quad.appChain = quad.outChain = quad.focusChain = XR_NULL_HANDLE;
             quad.focusImages.clear();
             quad.focusPending = {};
             quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
             quad.focusFailed = quad.v4Layered = quad.outDeferred = false;
+        quad.upChain = XR_NULL_HANDLE;  // (destroyed with its session, or with the eye chain below)
+        quad.upImages.clear();
+        quad.upPending = {};
+        quad.upW = quad.upH = quad.upWantW = quad.upWantH = 0;
+        quad.upFailed = quad.layerPeripheryOwn = false;
             quad.appImages.clear();
             quad.outImages.clear();
             quad.fgEyes.clear();
