@@ -621,6 +621,7 @@ struct V4D3D11 {
     bool padGradeFailed = false;
     int padGradeRetry = 0;          // frames left before a failed graded copy is tried again (the focus views ungraded)
     bool padGradeLogged = false;    // that failure, logged once a session
+    bool ownPeripheryFailLogged = false;  // focus_layer on eye columns: the periphery's own chain missing, once
     bool gradeLayerLogged = false;  // focus_layer without native quad views: "colour correction isn't applied", once
     // How the last race frame's colour correction went (the headset menu's Color page): 0 applied or off, 1 paused
     // (the periphery couldn't be graded this frame), 2 not available in this mode.

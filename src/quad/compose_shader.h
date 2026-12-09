@@ -435,7 +435,7 @@ float4 FocusLayerPS(V v) : SV_Target {
             color = border_color();
         return float4(color.rgb, 1);
     }
-    if (e < params.y) {
+    if (e >= 0 && e < params.y) {  // outside the box (a rounded corner's, e < 0) stays clear, as in PS
         color = border_color();
         w = 1;
     }
