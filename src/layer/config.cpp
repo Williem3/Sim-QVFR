@@ -321,7 +321,7 @@ void load_experiment() {
             static_cast<float>(std::min(20u, GetPrivateProfileIntW(L"experiment", L"focus_layer_edge", 3, ini.c_str()))) /
             100.0f;
         experiment.focusLayerAlpha =
-            static_cast<int>(std::min(7u, GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 2, ini.c_str())));
+            static_cast<int>(std::min(7u, GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 7, ini.c_str())));
         const int alphaMode = experiment.focusLayerAlpha.load();
         static const char* const kAlphaModes[8] = {"unpremultiplied (the layer's flag set)",
                                                    "premultiplied in linear light",

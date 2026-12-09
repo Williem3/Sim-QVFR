@@ -46,11 +46,10 @@ With ACC's DLSS on in its video settings (its quality setting doesn't matter), S
   it, and the sharp area goes as a second layer on top of it, which the headset's software blends in itself. Without it,
   Sim-QVFR builds each eye's picture at the focus density (a 140% focus density makes a 140% picture). With the helmet
   on, the picture is put together as before.
-- `focus_layer_edge=3`: with `focus_layer`, the outer 3% of the sharp area fades out over the side vision's own colours,
-  so there's no hard line where the two layers meet. 0 gives a hard edge; up to 20.
-- `focus_layer_alpha=2`: how that fading edge's see-through is handed to the headset (2 is clean on Pimax; 0 and 1 are
-  for headsets that blend layers differently, 3 and 4 are diagnostics). Ctrl+Alt+A cycles 0-4 while driving; the log
-  says which one is on.
+- `focus_layer_alpha=7`: how the sharp area's edge is handed to the headset. 7 (default) sends the sharp picture alone
+  with Feather as its fade, so the headset blends it over its own side vision with no coloured fringe (clean on Pimax).
+  0-6 are for headsets that blend layers differently and for diagnostics; Ctrl+Alt+A cycles them while driving and the
+  log says which one is on. `focus_layer_edge` (percent) only applies to modes 0-2.
 
 ## What's different with Sim-QVFR
 
