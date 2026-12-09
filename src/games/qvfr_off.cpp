@@ -1,4 +1,4 @@
-﻿#include "qvfr_off.h"
+#include "qvfr_off.h"
 
 #include <windows.h>
 

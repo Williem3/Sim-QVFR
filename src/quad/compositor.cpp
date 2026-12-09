@@ -1,4 +1,4 @@
-﻿#include "compositor.h"
+#include "compositor.h"
 
 #include <algorithm>
 #include <cmath>

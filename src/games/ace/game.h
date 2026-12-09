@@ -1,4 +1,4 @@
-﻿// Assetto Corsa EVO's identity (../game.h). The build below is the one Sim-QVFR was tested on: a label in the log and the
+// Assetto Corsa EVO's identity (../game.h). The build below is the one Sim-QVFR was tested on: a label in the log and the
 // launcher's checks. Whether QVFR runs on another build is decided by its fingerprints at the start (fingerprint.h).
 #pragma once
 

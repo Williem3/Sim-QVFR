@@ -1,4 +1,4 @@
-﻿// The in-headset settings menu: its keys and controllers, profiles, rendering and frame layer.
+// The in-headset settings menu: its keys and controllers, profiles, rendering and frame layer.
 #include <algorithm>
 #include <cmath>
 #include <cstring>

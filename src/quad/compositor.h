@@ -1,4 +1,4 @@
-﻿// D3D12 quad-view compositor: keeps a copy of frame A's image (full FOV, "outer") and draws the
+// D3D12 quad-view compositor: keeps a copy of frame A's image (full FOV, "outer") and draws the
 // final stereo image as the outer view upscaled to the full FOV with frame B's image (focus FOV)
 // blended into the focus rectangle.
 //

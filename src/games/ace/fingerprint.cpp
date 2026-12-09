@@ -1,4 +1,4 @@
-﻿// fingerprint_gate.h: the gate at run time. fingerprint.h holds what is compared (pure); here, where the facts come from
+// fingerprint_gate.h: the gate at run time. fingerprint.h holds what is compared (pure); here, where the facts come from
 // (the exe, the stereo flag scan, ACE's root signatures as it makes them), the log, and a failure remembered per exe.
 #include "fingerprint_gate.h"
 

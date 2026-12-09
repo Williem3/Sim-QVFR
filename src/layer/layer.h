@@ -1,4 +1,4 @@
-﻿// The OpenXR layer's internal header (src/layer/): the state, the configuration, and every function one
+// The OpenXR layer's internal header (src/layer/): the state, the configuration, and every function one
 // of the layer's files calls in another, including the hooked layer* entry points. The tests include it.
 #pragma once
 

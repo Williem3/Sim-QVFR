@@ -1,4 +1,4 @@
-﻿#include "preflight.h"
+#include "preflight.h"
 
 #include <cstring>
 #include <filesystem>

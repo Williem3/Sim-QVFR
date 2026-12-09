@@ -1,4 +1,4 @@
-﻿// Launch checks: what would stop Sim-QVFR working at the next launch, found before it, each with
+// Launch checks: what would stop Sim-QVFR working at the next launch, found before it, each with
 // what to do about it (the launcher's Launch checks pane and its action bar badge). The checks are
 // pure (preflight_checks); the scans that gather their input are the small Windows functions below
 // and launcher_preflight (main.cpp).

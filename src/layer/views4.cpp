@@ -1,4 +1,4 @@
-﻿// views4: composing the game's four views into the eyes' images, on D3D12 (D3D11: views4_d3d11.cpp), and submitting them.
+// views4: composing the game's four views into the eyes' images, on D3D12 (D3D11: views4_d3d11.cpp), and submitting them.
 #include <algorithm>
 #include <atomic>
 #include <cmath>

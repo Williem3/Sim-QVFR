@@ -1,4 +1,4 @@
-﻿// Offline check of ACE's fingerprints (games/ace/fingerprint.h, fingerprint_gate.h): the matcher on root signature layouts
+// Offline check of ACE's fingerprints (games/ace/fingerprint.h, fingerprint_gate.h): the matcher on root signature layouts
 // as ACE's scene and pass root signatures are laid out, each kind of mismatch, and the gate: pending until every
 // fingerprint is known, open when they match, closed (the API path off, a notice) when one fails, and a build Sim-QVFR
 // was tested on trusting itself over a wrong expectation. Root signatures are serialized here as ACE's would be and read

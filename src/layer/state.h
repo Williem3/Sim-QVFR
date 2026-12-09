@@ -1,4 +1,4 @@
-﻿// The layer's state: the structs behind its globals (the dispatch table, the experiment, gaze, the quad
+// The layer's state: the structs behind its globals (the dispatch table, the experiment, gaze, the quad
 // pipeline, the menu, the overlay, ...), the constants more than one file uses, and the globals' extern
 // declarations. The globals themselves are in globals.cpp, in one file so they're built and torn down in
 // the order they always were.

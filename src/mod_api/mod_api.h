@@ -1,4 +1,4 @@
-﻿/* SPDX-License-Identifier: MIT. Part of the Sim-QVFR mod SDK (its LICENSE); the rest of Sim-QVFR is PolyForm
+/* SPDX-License-Identifier: MIT. Part of the Sim-QVFR mod SDK (its LICENSE); the rest of Sim-QVFR is PolyForm
  * Noncommercial 1.0.0. Copyright (c) 2026 Williem3. */
 /* Sim-QVFR's game-mod ABI: the one contract between the core (sim-qvfr.dll,
  * the OpenXR layer) and a game mod (sim-qvfr-<game>.dll), first-party or not.

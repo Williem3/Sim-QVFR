@@ -1,4 +1,4 @@
-﻿// Offline check of the launcher's launch checks (preflight.h): the game build, Steam and the game, Cheeky's loader left behind,
+// Offline check of the launcher's launch checks (preflight.h): the game build, Steam and the game, Cheeky's loader left behind,
 // runtime and layer, OpenXR Toolkit's place and Turbo mode, eye tracking, and the files' hashes.
 #include "launcher_test_kit.h"
 

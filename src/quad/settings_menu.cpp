@@ -1,4 +1,4 @@
-﻿#include "settings_menu.h"
+#include "settings_menu.h"
 
 #include "corner_fit.h"
 #include "focus_mask.h"

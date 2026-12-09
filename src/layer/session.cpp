@@ -1,4 +1,4 @@
-﻿// The session hooks: view configuration, create, destroy, begin, wait and begin frame, and the swapchain
+// The session hooks: view configuration, create, destroy, begin, wait and begin frame, and the swapchain
 // create, enumerate and acquire hooks.
 #include <algorithm>
 #include <cctype>

@@ -1,4 +1,4 @@
-﻿// "Sim-QVFR is off": a game's QVFR gave up for this launch and the game renders as without Sim-QVFR (its build isn't
+// "Sim-QVFR is off": a game's QVFR gave up for this launch and the game renders as without Sim-QVFR (its build isn't
 // one Sim-QVFR runs on, or it draws its frames in a way Sim-QVFR doesn't recognise). Every game says so through here,
 // from wherever it decides (instance creation, the frame thread, a D3D11 or D3D12 hook on the game's render thread), and
 // the layer shows the headset's notice once and the log says why. Community mods reach it through the mod ABI's host

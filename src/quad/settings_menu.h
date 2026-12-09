@@ -1,4 +1,4 @@
-﻿// The in-headset settings menu (Ctrl+Alt+arrows while ACE has focus): the live keys as the launcher
+// The in-headset settings menu (Ctrl+Alt+arrows while ACE has focus): the live keys as the launcher
 // shows them, stepped from hotkeys and written to the ini the layer reloads from (and the
 // launcher's), so a change applies like one made in the launcher window. Pure: no D3D12 or OpenXR.
 #pragma once

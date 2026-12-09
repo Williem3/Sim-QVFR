@@ -1,4 +1,4 @@
-﻿// sim-qvfr-launcher: starts the chosen game (src/games) in VR with the Sim-QVFR layer for this launch
+// sim-qvfr-launcher: starts the chosen game (src/games) in VR with the Sim-QVFR layer for this launch
 // only, nearest the game and above every implicit layer it can move (launch_plan.h). Settings come
 // from sim-qvfr.ini next to the launcher; [launcher] holds the launcher's own:
 //   game=       the game to launch: ace (default) or acc (games/<id>/game.h)

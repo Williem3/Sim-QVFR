@@ -1,4 +1,4 @@
-﻿// ACE 0.10's VR video settings file (Saved Games\ACE\vr.videosettings): a binary protobuf. ACE 0.10 made
+// ACE 0.10's VR video settings file (Saved Games\ACE\vr.videosettings): a binary protobuf. ACE 0.10 made
 // single_pass_stereo one of its VR video settings (the VirtualReality message's field 19, a bool; the file's field 5 is
 // that message, field 6 its major version) in place of the engine flag stereo_flag.h finds in builds before 0.10. ACE
 // reads it once, when it makes its renderer. Pure (no file, no game): tests/ace_fingerprint_test.cpp.

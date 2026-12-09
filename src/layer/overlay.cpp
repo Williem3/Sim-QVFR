@@ -1,4 +1,4 @@
-﻿// The performance overlay and the session notice: measuring, placing, hotkeys and drawing them.
+// The performance overlay and the session notice: measuring, placing, hotkeys and drawing them.
 #include <algorithm>
 #include <atomic>
 #include <chrono>

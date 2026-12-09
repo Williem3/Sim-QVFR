@@ -1,4 +1,4 @@
-﻿// sim-qvfr.ini at the start of a session: the experiment, the live keys, the crop, views4's sizes, runtime.ini.
+// sim-qvfr.ini at the start of a session: the experiment, the live keys, the crop, views4's sizes, runtime.ini.
 #include <algorithm>
 #include <cmath>
 #include <cstring>

@@ -1,4 +1,4 @@
-﻿// Live settings: re-reading sim-qvfr.ini while the game runs (on the ini worker), applying them, and
+// Live settings: re-reading sim-qvfr.ini while the game runs (on the ini worker), applying them, and
 // writing the menu's changes back.
 #include <algorithm>
 #include <chrono>
