@@ -2,10 +2,12 @@
 // of the layer's files calls in another, including the hooked layer* entry points. The tests include it.
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
 
+#include "games/game.h"
 #include "input/hotkeys.h"
 #include "quad/compositor.h"
 #include "quad/eye_off.h"
@@ -392,6 +394,26 @@ void cpu_profile_poll();
 // frame.cpp
 XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info);
 XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo);
+
+// offered_quad.cpp: quad views offered to a game (GameFeatures::quadViewsOffer) on a runtime without them; the game's
+// quad view session translated into a stereo one at this layer's top edge.
+struct OfferedQuad {
+    bool offered = false;  // the game has the feature (the launcher listed the extension in this launch's manifest)
+    bool active = false;   // the game enabled XR_VARJO_quad_views and this layer runs it (the runtime doesn't offer it)
+    std::atomic<bool> session{false};  // the game began a PRIMARY_QUAD_VARJO session
+    uint32_t eyeW = 0, eyeH = 0, focusW = 0, focusH = 0;  // the sizes offered for views 0-1 and 2-3
+};
+extern OfferedQuad offeredQuad;
+// At xrCreateApiLayerInstance: `names` the game's extensions, less XR_VARJO_quad_views when this layer takes it (the game
+// enabled it, has the feature, the runtime doesn't offer it: `runtimeOffers` false). True when taken.
+bool offered_quad_take(const games::GameInfo& game, bool runtimeOffers, const XrInstanceCreateInfo& info,
+                       std::vector<const char*>& names);
+// After the instance exists: the runtime's view configuration calls loaded (the wrappers need them).
+void offered_quad_install(XrInstance instance, PFN_xrGetInstanceProcAddr gipa);
+// layerGetInstanceProcAddr, first: the translating wrapper for `name` when the layer runs the game's quad views.
+bool offered_quad_intercept(const char* name, PFN_xrVoidFunction* function);
+// At xrDestroySession: the counts logged, the state reset.
+void offered_quad_session_ended();
 
 // native_quad.cpp (quad/native_quad.h): the runtime composes quad views ([experiment] native_quad_views=1).
 enum class QuadOffer { Yes, No, Unknown };

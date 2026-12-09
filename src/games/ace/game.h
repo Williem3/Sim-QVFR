@@ -18,7 +18,9 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     // drawn after their clear; 2026-11-16 A/B
     // about -0.2 to -0.3 ms GPU for a 30% trapezoid).
     // Periphery texture match (replay_eye_live.cpp: the eyes' pass constants with a mip bias).
-    {true, true, true, false, false, false, true, false, false, false, true, false, false, true, true},  // ..., the showcase
+    // Quad views offered (0.10 renders them itself when the runtime has XR_VARJO_quad_views; layer/offered_quad.cpp).
+    {true, true, true, false, false, false, true, false, false, false, true, false, false, true, true, false, false,
+     true},  // ..., the showcase, no regulator, no MVR switch, quad views offered
     kBuilds, std::size(kBuilds),
     false,    // earlyLoad
     nullptr,  // crashReports

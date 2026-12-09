@@ -309,6 +309,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     gaze_thread_stop();
     gaze_trace_session_ended();  // after the thread: its last lookups written
     native_quad_session_ended();
+    offered_quad_session_ended();
     hang_watch_disarm();
     ini_worker_sync();  // the menu's and hotkeys' last changes reach the ini
     menu_shutdown();  // its swapchain and space belong to the session

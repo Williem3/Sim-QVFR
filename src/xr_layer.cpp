@@ -61,6 +61,9 @@ XrResult XRAPI_CALL layerGetInstanceProcAddr(XrInstance instance, const char* na
     if (!name || !function)
         return XR_ERROR_VALIDATION_FAILURE;
     SIMQVFR_INTERCEPT(GetInstanceProcAddr)
+    // The game's quad view session translated first (offered_quad.cpp): the rest of the layer sees a stereo one.
+    if (offered_quad_intercept(name, function))
+        return XR_SUCCESS;
     if (next.EndFrame) {
         SIMQVFR_INTERCEPT(EnumerateViewConfigurationViews)
         SIMQVFR_INTERCEPT(CreateSession)
@@ -214,6 +217,24 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     if (!thisGame) {
         next = Dispatch{gipa};
         return own->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
+    }
+    // Quad views offered to the game (GameFeatures::quadViewsOffer, offered_quad.cpp): the launcher listed
+    // XR_VARJO_quad_views in this launch's manifest; when the game enables it and the runtime doesn't offer it, it is
+    // this layer's alone, taken off what goes down. The runtime asked itself past the layers between (as native quad views
+    // do below), so a runtime that composes quad views keeps the game's request.
+    std::vector<const char*> gameNames;
+    XrInstanceCreateInfo gameInfo = *info;
+    {
+        const XrApiLayerNextInfo* bottom = own;
+        while (bottom->next)
+            bottom = bottom->next;
+        const bool runtimeOffers = extension_offered(bottom->nextGetInstanceProcAddr, true, XR_VARJO_QUAD_VIEWS_EXTENSION_NAME) ==
+                                   QuadOffer::Yes;
+        if (offered_quad_take(*thisGame, runtimeOffers, *info, gameNames)) {
+            gameInfo.enabledExtensionNames = gameNames.data();
+            gameInfo.enabledExtensionCount = static_cast<uint32_t>(gameNames.size());
+            info = &gameInfo;
+        }
     }
     // Eye tracking needs XR_EXT_eye_gaze_interaction on the instance. ACE and X-Plane ask for it themselves; ACC
     // (through OpenComposite) doesn't, so its gaze worked only with a layer below that adds it (Cheeky, OpenXR Toolkit,
@@ -485,6 +506,10 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         native_quad_install(*instance, gipa);  // its wrappers below everything else of this layer's but eye off's
     else
         nativeQuad.extension = false;
+    if (ok)
+        offered_quad_install(*instance, gipa);  // the game's quad view session, translated above everything else
+    else
+        offeredQuad.active = false;
     return r;
 }
 
