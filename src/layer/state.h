@@ -117,7 +117,7 @@ struct Experiment {
     // UNPREMULTIPLIED flag; a runtime ignoring it shows a bright, hazy ring), 1 premultiplied in linear light (a runtime
     // blending sRGB-encoded values shows a pale ring), 2 premultiplied in sRGB-encoded values (exact for a runtime that
     // blends encoded values and ignores the flag). Live: Ctrl+Alt+A cycles it (views4_submit), a log line each time.
-    std::atomic<int> focusLayerAlpha = 0;
+    std::atomic<int> focusLayerAlpha = 2;  // 2: clean on Pimax (2026-12-09 run, accfl5)
     // [experiment] native_quad_views=1: the runtime composes quad views if it can (NativeQuad below); a D3D11 game with
     // separate views (LMU) only for now. Read before the instance exists (native_quad_wanted).
     bool nativeQuadViews = false;

@@ -48,8 +48,9 @@ With ACC's DLSS on in its video settings (its quality setting doesn't matter), S
   on, the picture is put together as before.
 - `focus_layer_edge=3`: with `focus_layer`, the outer 3% of the sharp area fades out over the side vision's own colours,
   so there's no hard line where the two layers meet. 0 gives a hard edge; up to 20.
-- `focus_layer_alpha=0`: how that fading edge's see-through is handed to the headset: 0, 1 or 2 (headsets blend layers
-  differently). Ctrl+Alt+A cycles it while driving; the log says which one is on.
+- `focus_layer_alpha=2`: how that fading edge's see-through is handed to the headset (2 is clean on Pimax; 0 and 1 are
+  for headsets that blend layers differently, 3 and 4 are diagnostics). Ctrl+Alt+A cycles 0-4 while driving; the log
+  says which one is on.
 
 ## What's different with Sim-QVFR
 
