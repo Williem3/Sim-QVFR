@@ -173,6 +173,14 @@ function New-Stage([string]$BuildFolder, [string]$RunFolder) {
     Set-IniKey $ini 'launcher' 'update_check' '0'       # no network
     Set-IniKey $ini 'launcher' 'update_asked' '1'       # no first-start question
     Set-IniKey $ini 'mods' 'parity-mod_sha256' $dllSha  # the test mod approved, so its game has a tab
+    # No running game: runtime.ini's live_pid and live_ini name the game a Sim-QVFR launch is running (its live settings
+    # file in the installed Sim-QVFR's logs). Left in, a replayed change would be pushed live into a game someone is
+    # driving, as the launcher sends any change to a running game. Cleared, the stage's launchers never find one.
+    $rt = Join-Path $seedOut 'runtime.ini'
+    if (Test-Path $rt) {
+        Set-IniKey $rt 'runtime' 'live_pid' '0'
+        Set-IniKey $rt 'runtime' 'live_ini' ''
+    }
     return $stage
 }
 
