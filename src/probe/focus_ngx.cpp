@@ -1075,12 +1075,18 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
     // DLSS is given, the eye's region of each (the colour's base; the opaque scene's the same where it is as large).
     const char* glassWhy = "";
     unsigned gb[2] = {e.colorBase[0], e.colorBase[1]};
+    double liveFx = 1;  // the live periphery's share of the eye's width (1: off)
     if (const uint64_t live = eyeLiveState.load(std::memory_order_relaxed)) {  // the live periphery's region
         const double fx = static_cast<double>(live & 0xffff) / static_cast<double>((live >> 32) & 0xffff);
         const double fy = static_cast<double>((live >> 16) & 0xffff) / static_cast<double>(live >> 48);
         gb[0] = static_cast<unsigned>(std::lround(gb[0] * fx));
         gb[1] = static_cast<unsigned>(std::lround(gb[1] * fy));
+        liveFx = fx;
     }
+    // The opaque scene's region: the colour's, or (ACE 0.10: the colour a per-view texture, one eye wide, the opaque
+    // scene still both eyes side by side) the eye's half of it.
+    unsigned ob[2] = {gb[0], gb[1]};
+    bool perViewColour = false;  // (set below)
     const bool glassAsked = fgGlass.load(std::memory_order_relaxed);
     AcquireSRWLockShared(&lock);
     ID3D12Resource* opaque = glassAsked ? fgOpaque : nullptr;
@@ -1105,9 +1111,13 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
         if (od.SampleDesc.Count != 1 || cd.SampleDesc.Count != 1 ||
             (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || (cd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
             glassWhy = "the opaque scene or the colour is multisampled or depth-stencil";
-        else if (od.Width != cd.Width || od.Height != cd.Height)
+        else if ((od.Width != cd.Width || od.Height != cd.Height) &&
+                 !(perViewColour = od.Width == 2 * cd.Width && od.Height == cd.Height && gb[0] == 0))
             glassWhy = "the opaque scene and the colour differ in size (their eye regions not known to match)";
-        else if (gb[0] + w > cd.Width || gb[1] + h > cd.Height)
+        else if ((perViewColour &&
+                  (ob[0] = static_cast<unsigned>(eye) *
+                           static_cast<unsigned>(std::lround(static_cast<double>(cd.Width) * liveFx))) + w > od.Width) ||
+                 gb[0] + w > cd.Width || gb[1] + h > cd.Height)
             glassWhy = "the eye's region is past the colour";
         else if ((cs = watched_state(0, e.color)) < 0)
             glassWhy = "the colour's state not seen yet";
@@ -1154,7 +1164,7 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
         ID3D12Resource *game, *ours;
         const unsigned* base;
         int state;
-    } copies[5] = {{e.motion, m, mb, ms}, {e.depth, d, db, ds}, {e.bias, r, rb, bs}, {opaque, go, gb, os},
+    } copies[5] = {{e.motion, m, mb, ms}, {e.depth, d, db, ds}, {e.bias, r, rb, bs}, {opaque, go, ob, os},
                    {e.color, gc, gb, cs}};
     const int stamp = stamp_begin(l, kStampEyes);  // (the 'ace framegen cost' line)
     for (const auto& c : copies) {
@@ -1523,9 +1533,10 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
             e.outputBase[1] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
             const uint64_t n = evaluations.fetch_add(1);
             e.sequence = n + 1;
-            // The right eye: the colour subrect starts past x 0 (one double-wide target); with separate targets per eye
-            // (both at 0) the order in the frame decides.
-            const int eye = e.colorBase[0] > 0 ? 1 : (e.colorBase[0] == 0 && e.outputBase[0] > 0 ? 1 : 0);
+            // The right eye: the colour subrect starts past x 0 (one double-wide target, ACE 0.9); with separate targets per
+            // eye, both at 0 (ACE 0.10: dlss_color_view0 / _view1, its per-view textures), the textures' names decide.
+            const bool perView = e.colorName.find("_view1") != std::string::npos || e.outputName.find("_view1") != std::string::npos;
+            const int eye = perView || e.colorBase[0] > 0 ? 1 : (e.colorBase[0] == 0 && e.outputBase[0] > 0 ? 1 : 0);
             AcquireSRWLockExclusive(&lock);
             eyes[eye] = e;
             ReleaseSRWLockExclusive(&lock);
@@ -1612,7 +1623,7 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
                              static_cast<const void*>(mine), fx * 100, fy * 100, fresh ? ", reset" : "");
                     // The right eye at x 0 here too: the live periphery's smaller eye still starts past 0 of the
                     // double-wide targets, where NGX's transformer presets smear it (2026-12-02 headset run).
-                    if (eye == 1 && rightOwnInputs.load(std::memory_order_relaxed) &&
+                    if (eye == 1 && e.colorBase[0] > 0 && rightOwnInputs.load(std::memory_order_relaxed) &&
                         !ownPaused.load(std::memory_order_relaxed)) {
                         EyeEval lv = e;  // the regions as the bag now has them
                         lv.colorBase[0] = X(e.colorBase[0]);
@@ -1640,7 +1651,8 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
             if (traceIt)
                 logd("focus dlss:   evaluated by %s %p%s", use == h ? "the game's own feature" : "our remade feature",
                      static_cast<const void*>(use), fresh ? ", reset" : "");
-            if (eye == 1 && rightOwnInputs.load(std::memory_order_relaxed) && !ownPaused.load(std::memory_order_relaxed))
+            // (the right eye's own inputs: only past x 0 of a double-wide target; ACE 0.10's per-view textures start at 0)
+            if (eye == 1 && e.colorBase[0] > 0 && rightOwnInputs.load(std::memory_order_relaxed) && !ownPaused.load(std::memory_order_relaxed))
                 return evaluated(l, e, eye, [&] { return evaluate_own(l, use, const_cast<Bag*>(bag), e, callback); });
             return evaluated(l, e, eye, [&] { return evaluateOriginal(l, use, bag, callback); });
         }

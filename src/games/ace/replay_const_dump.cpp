@@ -37,10 +37,9 @@ namespace simqvfr::replay_detail {
 namespace {
 
 constexpr PassRows kRows09{"0.9", 84, 85, 90, 112, 73, 75, 76, 91, 99, 95, 103, 107};
-// 0.10: the mip bias row not confirmed (0.9's 90 + 14 = 104 holds 0 there): none, so the periphery texture bias writes
-// nothing.
+// 0.10's rows from its shaders' reflection (renderPassData, 2026-12-09 X capture): globalMaterialMipBias at 105.x.
 constexpr UINT kNoRow = 0xffff;
-constexpr PassRows kRows010{"0.10", 98, 99, kNoRow, 127, 87, 89, 90, 106, 114, 110, 118, 122};
+constexpr PassRows kRows010{"0.10", 98, 99, 105, 127, 87, 89, 90, 106, 114, 110, 118, 122};
 
 constexpr UINT kRows = 256;
 constexpr UINT kBytes = kRows * 16;
