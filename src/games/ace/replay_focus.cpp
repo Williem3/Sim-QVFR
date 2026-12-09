@@ -1669,7 +1669,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
             const D3D12_GPU_VIRTUAL_ADDRESS mine = focus.constants->GetGPUVirtualAddress() + UINT64{slot} * kSlotBytes;
             l->SetComputeRootConstantBufferView(0, va);
             l->SetComputeRootUnorderedAccessView(2, mine);
-            l->Dispatch(2, 1, 1);
+            l->Dispatch(4, 1, 1);  // 256 rows (kFrameShader: the whole of 0.10's frameData)
             constantsFrom.push_back(va);
             slots.push_back(mine);
             frameMine.push_back(mine);
