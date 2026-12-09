@@ -212,6 +212,13 @@ void frame_census_set_burst(int frames) { frameCensusBurst = std::clamp(frames, 
 // The frame capture hotkey (d3d11_capture_hotkey, probe/d3d11_capture.h): each press saves the next frame's swapchain
 // images, the game's and the composed output: what the headset gets at that moment.
 void frame_capture_poll() {
+    // replay_census_frame=N (a diagnostic run, ACE's API path): the draw census once, at frame N, without a key press
+    // and whichever window is in front.
+    if (experiment.replayCensusFrame && endFrames == experiment.replayCensusFrame) {
+        FocusImages* images = focus_images();
+        logf("replay census: replay_census_frame=%u reached: %s", experiment.replayCensusFrame,
+             images && images->census(2) ? "armed" : "not armed (no API path running)");
+    }
     if (!experiment.d3d11CaptureHotkey && !experiment.pixCaptureHotkey && !experiment.replayCensusHotkey &&
         !experiment.framegen)
         return;

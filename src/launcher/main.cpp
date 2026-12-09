@@ -571,11 +571,12 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
                                      kDebugLogLaunches);
     const fs::path log = logs / (std::wstring(L"session-") + stamp + L".log"), iniCopy = runFolder / L"sim-qvfr.ini";
     std::wstring error;
-    // Quad views offered to a game that renders them itself (GameFeatures::quadViewsOffer: ACE since 0.10), unless
-    // [experiment] quad_views_offer=0: listed in the layer's manifest for this launch (layer/offered_quad.cpp).
+    // Quad views offered to a game that renders them itself (GameFeatures::quadViewsOffer: ACE since 0.10), with
+    // [experiment] quad_views_offer=1 (off by default: Sim-QVFR's own QVFR runs; the game's quad views are the
+    // optional native route): listed in the layer's manifest for this launch (layer/offered_quad.cpp).
     const bool offerQuadViews =
         info.features.quadViewsOffer &&
-        GetPrivateProfileIntW(L"experiment", L"quad_views_offer", 1, settings.c_str()) != 0;
+        GetPrivateProfileIntW(L"experiment", L"quad_views_offer", 0, settings.c_str()) != 0;
     if (!write_run_folder(runFolder.wstring(), manifest.wstring(), library.wstring(), plan, error, offerQuadViews))
         return fail(error);
     if (!CopyFileW(settings.c_str(), iniCopy.c_str(), FALSE))
@@ -641,7 +642,7 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
         say(L"  " + line);
     say(L"  layer:     " + library.wstring());
     if (offerQuadViews)
-        say(L"  quad:      XR_VARJO_quad_views offered to the game ([experiment] quad_views_offer=0 turns it off)");
+        say(L"  quad:      XR_VARJO_quad_views offered to the game ([experiment] quad_views_offer=1: the game's own quad views)");
     if (viaAntiCheat)
         say(L"  signature: " + signature_line(signature) +
             (dryRun && signature.state != SignatureState::Trusted ? L" (a real launch would refuse)" : L""));

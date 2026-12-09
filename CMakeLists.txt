@@ -432,7 +432,7 @@ if(SIM_QVFR_ACE_AS_MOD)
     target_include_directories(sim_qvfr_ace PRIVATE "${NGX_SDK_DIR}/include")
     target_compile_definitions(sim_qvfr_ace PRIVATE SIM_QVFR_NGX)
   endif()
-  target_link_libraries(sim_qvfr_ace PRIVATE d3d12 d3d11 dxgi d3dcompiler windowscodecs ole32 dxguid bcrypt)
+  target_link_libraries(sim_qvfr_ace PRIVATE d3d12 d3d11 dxgi d3dcompiler windowscodecs ole32 shell32 dxguid bcrypt)
   set_target_properties(sim_qvfr_ace PROPERTIES OUTPUT_NAME sim-qvfr-ace
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/ace)
   sim_qvfr_version_info(sim_qvfr_ace sim-qvfr-ace.dll VFT_DLL "Sim-QVFR game mod: Assetto Corsa EVO")

@@ -12,6 +12,7 @@
 
 #include "games/ace/fingerprint.h"
 #include "games/ace/fingerprint_gate.h"
+#include "games/ace/vr_settings.h"
 #include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
@@ -290,6 +291,19 @@ int SIM_QVFR_TEST_MAIN() {
         ace_fingerprints_reset_for_tests(true, ace_fp::kExe);
         created(fake_root(7), scene());
         check(ace_fingerprints_closed() && !ace_fingerprints_open(), "verified, forced exe: closed from the start");
+    }
+    {
+        // ACE 0.10's vr.videosettings: field 5 the VR message (pixel_density float 1, quad_views 13, single_pass_stereo
+        // 19), field 6 the major version.
+        const uint8_t on[] = {0x2A, 0x0A, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x68, 0x01, 0x98, 0x01, 0x01, 0x30, 0x04};
+        const ace_vr::VrSettings a = ace_vr::parse(on, sizeof(on));
+        check(a.parsed && a.singlePassStereo == 1 && a.quadViews == 1 && a.majorVersion == 4,
+              "vr settings: single pass stereo on, quad views on, version 4");
+        const uint8_t off[] = {0x2A, 0x05, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x30, 0x04};
+        const ace_vr::VrSettings b = ace_vr::parse(off, sizeof(off));
+        check(b.parsed && b.singlePassStereo == -1 && b.quadViews == -1, "vr settings: not in the file (off)");
+        const uint8_t cut[] = {0x2A, 0x0A, 0x0D, 0x00};
+        check(!ace_vr::parse(cut, sizeof(cut)).parsed, "vr settings: a cut file is not parsed");
     }
     return test_result();
 }

@@ -8,6 +8,9 @@ namespace simqvfr {
 // It is an engine flag, off by default and not read from the command line. Found by name in the running exe (its flag
 // registration), confirmed a bool (registered as another known bool flag is): fingerprint.h's stereo_flag.
 // ace_stereo_flag_found looks (once; nothing written), `why` saying what was found or what was not;
+// ACE 0.10 and later have no such flag: single_pass_stereo is the player's VR video setting (vr_settings.h, read from
+// Saved Games\ACE\vr.videosettings), found by its settings descriptor in the exe; stereo_flag then matches when that
+// setting is on, and nothing is written.
 // ace_single_pass_stereo_on sets it to true, before ACE makes its renderer, and nothing is written when anything does not
 // match (the log says why). True when it is on.
 bool ace_stereo_flag_found(std::string* why = nullptr);

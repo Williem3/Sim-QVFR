@@ -167,6 +167,7 @@ struct Experiment {
     UINT pixCaptureFrame = 0;              // PIX GPU capture from this xrEndFrame (probe/pix_capture.h), 0 = off
     bool pixCaptureHotkey = false;         // pix_capture_hotkey=1: the frame capture hotkey takes a PIX capture (D3D12)
     bool logCppExceptions = false;         // log_cpp_exceptions=1 (development builds): probe/cpp_exceptions.h
+    uint32_t replayCensusFrame = 0;       // replay_census_frame=N (ACE's API path): the draw census once, at frame N
     bool replayCensusHotkey = false;      // replay_census_hotkey=1 (development builds, ACE's API path): the frame capture
                                            // hotkey logs the next frames' draws by pipeline and saves the eye images
     double eyeScale = 1.0;        // round 8: scales the recommended eye size ACE sees (linear)

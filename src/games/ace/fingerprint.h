@@ -61,7 +61,7 @@ inline int parse_forced(const wchar_t* text) {
 
 // Bump when the expectations below change: a failure remembered for an exe (fingerprint.cpp) holds only for the
 // revision that found it.
-inline constexpr int kRevision = 2;  // 2: root 5 is not the scene's (a table there; deferredShadows' root 5 is pass_layout's)
+inline constexpr int kRevision = 3;  // 3: ACE 0.10 single_pass_stereo as a VR video setting (stereo_flag). 2: root 5 is not the scene's (a table there; deferredShadows' root 5 is pass_layout's)
 
 // ---- Root signature layouts -----------------------------------------------------------------------------------------
 
