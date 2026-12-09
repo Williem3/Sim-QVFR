@@ -207,8 +207,12 @@ static void copy_at_release_for_runtime(XrInstance instance) {
     const std::string name = known ? properties.runtimeName : "";
     std::string lower = name;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    experiment.copyAtRelease = lower.find("varjo") != std::string::npos;
-    logf("experiment: copy_at_release for the runtime %s: %s", known ? name.c_str() : "(unknown)",
+    // Varjo's OpenXR runtime loads VarjoRuntime.dll into the game (its loader log, issue 61): proof even if its name
+    // were to change.
+    const bool varjoDll = GetModuleHandleW(L"VarjoRuntime.dll") != nullptr;
+    experiment.copyAtRelease = lower.find("varjo") != std::string::npos || varjoDll;
+    logf("experiment: copy_at_release for the runtime %s%s: %s", known ? name.c_str() : "(unknown)",
+         varjoDll ? " (VarjoRuntime.dll loaded)" : "",
          experiment.copyAtRelease ? "on (Varjo shares a released image: composed from a copy taken at release)"
                                   : "off (the released image read at xrEndFrame; [experiment] copy_at_release=1 forces it)");
 }
