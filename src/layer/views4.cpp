@@ -329,6 +329,15 @@ void replay_compose() {
         quad.v4Extent[e] = extent;
         views4_helmet_eye(helmet, helmetFrame, e, c, quad.v4SubmitFov[e], quad.v4Extent[e], quad.outDensity, focusTexels);
     }
+    // (the trace's record of this frame, both paths: views4_submit's 'layer trace' lines)
+    for (int e = 0; e < 2; ++e) {
+        std::memcpy(quad.layerFocusTan[e], eyes[e].focusTan, sizeof(eyes[e].focusTan));
+        std::memcpy(quad.layerOuterTan[e], eyes[e].outerTan, sizeof(eyes[e].outerTan));
+    }
+    std::memcpy(quad.layerGaze, focus.offset, sizeof(quad.layerGaze));
+    quad.layerBox[0] = box;
+    quad.layerBox[1] = boxY;
+    ++quad.composeFrames;
     if (replay_focus_layer(images, focusImage, focusState, eyes, eyeX, eyeY))
         return;  // two layers this frame: nothing composed at native size
     if (!quad.outChain) {
@@ -472,6 +481,45 @@ XrResult XRAPI_CALL layerReleaseSwapchainImage(XrSwapchain swapchain, const XrSw
 
 namespace {
 
+// focus_layer's wobble trace, one frame (under quad.mutex): what the runtime gets for each eye's periphery and focus,
+// against ACE's own view, and what the focus was drawn with. "layered": two layers (focus_layer), else composed.
+void layer_trace(const XrCompositionLayerProjection* proj, const XrCompositionLayerProjectionView* periphery,
+                 const XrCompositionLayerProjectionView* focus, XrCompositionLayerFlags focusFlags, XrTime displayTime,
+                 bool layered) {
+    const auto nextTypes = [](const void* next) {
+        std::string s;
+        for (auto* b = static_cast<const XrBaseInStructure*>(next); b && s.size() < 60; b = b->next)
+            s += (s.empty() ? "" : ",") + std::to_string(static_cast<int>(b->type));
+        return s.empty() ? std::string("none") : s;
+    };
+    for (uint32_t v = 0; v < 2 && v < proj->viewCount; ++v) {
+        const XrCompositionLayerProjectionView& g = proj->views[v];
+        const XrFovf& gf = g.fov;
+        logf("layer trace %s: frame %llu t %lld eye %u: ACE pose %.4f %.4f %.4f q %.5f %.5f %.5f %.5f fov %.4f %.4f %.4f %.4f "
+             "rect %d,%d %dx%d next %s flags 0x%llx space %p | periphery fov %.4f %.4f %.4f %.4f rect %d,%d %dx%d next %s | "
+             "focus fov %.4f %.4f %.4f %.4f rect %d,%d %dx%d next %s flags 0x%llx | drawn: gaze %.4f %.4f box %.4f %.4f "
+             "focusTan %.4f %.4f %.4f %.4f outerTan %.4f %.4f %.4f %.4f",
+             layered ? "layered" : "composed", static_cast<unsigned long long>(quad.composeFrames),
+             static_cast<long long>(displayTime), v, g.pose.position.x, g.pose.position.y, g.pose.position.z,
+             g.pose.orientation.x, g.pose.orientation.y, g.pose.orientation.z, g.pose.orientation.w, std::tan(gf.angleLeft),
+             std::tan(gf.angleRight), std::tan(gf.angleUp), std::tan(gf.angleDown), g.subImage.imageRect.offset.x,
+             g.subImage.imageRect.offset.y, g.subImage.imageRect.extent.width, g.subImage.imageRect.extent.height,
+             nextTypes(g.next).c_str(), static_cast<unsigned long long>(proj->layerFlags), static_cast<void*>(proj->space),
+             std::tan(periphery[v].fov.angleLeft), std::tan(periphery[v].fov.angleRight), std::tan(periphery[v].fov.angleUp),
+             std::tan(periphery[v].fov.angleDown), periphery[v].subImage.imageRect.offset.x,
+             periphery[v].subImage.imageRect.offset.y, periphery[v].subImage.imageRect.extent.width,
+             periphery[v].subImage.imageRect.extent.height, nextTypes(periphery[v].next).c_str(),
+             focus ? std::tan(focus[v].fov.angleLeft) : 0.0f, focus ? std::tan(focus[v].fov.angleRight) : 0.0f,
+             focus ? std::tan(focus[v].fov.angleUp) : 0.0f, focus ? std::tan(focus[v].fov.angleDown) : 0.0f,
+             focus ? focus[v].subImage.imageRect.offset.x : 0, focus ? focus[v].subImage.imageRect.offset.y : 0,
+             focus ? focus[v].subImage.imageRect.extent.width : 0, focus ? focus[v].subImage.imageRect.extent.height : 0,
+             focus ? nextTypes(focus[v].next).c_str() : "-", static_cast<unsigned long long>(focusFlags),
+             quad.layerGaze[v][0], quad.layerGaze[v][1], quad.layerBox[0], quad.layerBox[1], quad.layerFocusTan[v][0],
+             quad.layerFocusTan[v][1], quad.layerFocusTan[v][2], quad.layerFocusTan[v][3], quad.layerOuterTan[v][0],
+             quad.layerOuterTan[v][1], quad.layerOuterTan[v][2], quad.layerOuterTan[v][3]);
+    }
+}
+
 // focus_layer=2: each focus view (`views`: its eye's pose, its own FOV and image) as a quad seen by that eye only,
 // placed by focus_quad (quad/focus_quad.h).
 void views4_focus_quads(const XrCompositionLayerProjectionView (&views)[2], XrCompositionLayerFlags flags, XrSpace space,
@@ -530,6 +578,21 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         held = down;
     }
     const int alphaMode = experiment.focusLayerAlpha.load(std::memory_order_relaxed);
+    if (experiment.replayCompose) {  // the wobble trace: Ctrl+Alt+W (development builds), or focus_layer_trace at frame 600
+        static bool traceHeld = false;
+        const bool down = simqvfr::kDevBuild && key_held(KeyCombo{'W', true, true, false});
+        std::lock_guard guard(quad.mutex);
+        if (down && !traceHeld) {
+            quad.traceFrames = 270;
+            log_line("layer trace: 270 frames (Ctrl+Alt+W)");
+        }
+        traceHeld = down;
+        if (!quad.traceAutoDone && experiment.focusLayerTrace && quad.composeFrames >= 600) {
+            quad.traceAutoDone = true;
+            quad.traceFrames = 270;
+            log_line("layer trace: 270 frames ([experiment] focus_layer_trace, at the 600th frame)");
+        }
+    }
     if (experiment.focusLayer && experiment.replayCompose) {
         std::lock_guard guard(quad.mutex);
         replay_focus_chain(session);  // ACE: the focus views' swapchain, once replay_compose knows their size
@@ -579,6 +642,10 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 focusAfter = static_cast<int>(i);
                 if (experiment.focusLayer == 2)
                     views4_focus_quads(focusViews, focusLayer.layerFlags, proj->space, focusQuads);
+                if (quad.traceFrames > 0) {
+                    --quad.traceFrames;
+                    layer_trace(proj, copy.data(), focusViews, focusLayer.layerFlags, info->displayTime, true);
+                }
                 continue;
             }
         }
@@ -603,6 +670,10 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 projections.push_back(*proj);
                 projections.back().views = copy.data();
                 layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
+                if (experiment.replayCompose && quad.traceFrames > 0) {
+                    --quad.traceFrames;
+                    layer_trace(proj, copy.data(), nullptr, 0, info->displayTime, false);
+                }
                 views4_helmet_submit(session, static_cast<int>(i), helmetLayers, helmetCount, helmetAfter);
                 continue;
             }

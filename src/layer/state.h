@@ -122,6 +122,7 @@ struct Experiment {
     // xrCreateSession (focusLayerAlphaAuto; focus_layer_alpha_for_runtime).
     std::atomic<int> focusLayerAlpha = 8;
     bool focusLayerAlphaAuto = true;
+    bool focusLayerTrace = false;  // [experiment] focus_layer_trace=1: the wobble trace at the 600th frame (views4_submit)
     // focus_layer_alpha as the ini last gave it (-1 unset; live_apply on the ini worker): a live change of the key (the
     // headset menu's Focus layer edge) applies, a Ctrl+Alt+A pick holds until the key itself changes.
     int focusLayerAlphaIni = -1;
@@ -587,6 +588,14 @@ struct Quad {
     XrRect2Di layerOuterRect[2] = {};  // each eye's periphery in ACE's image (the live periphery's region)
     float layerFocusTan[2][4] = {}, layerOuterTan[2][4] = {};
     uint64_t layered = 0;  // frames sent as two layers
+    // focus_layer's wobble trace (views4_submit's 'layer trace' lines): frames still to log (Ctrl+Alt+W in a development
+    // build, or [experiment] focus_layer_trace at the 600th frame), and what replay_compose used for this frame: the
+    // gaze offset the focus was drawn with, the box, its count of composed or layered frames.
+    int traceFrames = 0;
+    bool traceAutoDone = false;
+    float layerGaze[2][2] = {};
+    double layerBox[2] = {};
+    uint64_t composeFrames = 0;
     bool layerHelmetLogged = false, layerGradeLogged = false;
     int captures = 0;
     ULONGLONG lastCapture = 0;
