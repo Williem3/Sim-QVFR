@@ -303,11 +303,14 @@ void load_experiment() {
         experiment.views4Compose = false;
     }
     // focus_layer=1: the focus views as a layer of their own over the periphery, nothing composed at native size
-    // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game with separate views only (LMU) for now.
+    // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game composed by the layer: separate views
+    // (LMU) or eye columns (ACC: the periphery is its eye view's region of the game's whole image).
     experiment.focusLayer =
         static_cast<int>(std::min(2u, GetPrivateProfileIntW(L"experiment", L"focus_layer", 0, ini.c_str())));
-    if (experiment.focusLayer && !(experiment.views4ComposeD3D11 && game->qvfr_separate_views())) {
-        logf("experiment: focus_layer ignored: %ls is not a D3D11 game with separate views (LMU)", game->info()->name);
+    if (experiment.focusLayer &&
+        !(experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()))) {
+        logf("experiment: focus_layer ignored: %ls is not a D3D11 game the layer composes (separate views or eye columns)",
+             game->info()->name);
         experiment.focusLayer = 0;
     } else if (experiment.focusLayer) {
         logf("experiment: focus_layer=%d: the periphery submitted as the game rendered it, the focus views over it as %s "

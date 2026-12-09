@@ -575,6 +575,14 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
                      bool* focusTimedOut) {
     int render[2] = {}, output[2] = {};
     game->qvfr_target_sizes(render, output);  // the game's view images (LMU: one size for all four)
+    // Eye columns (ACC): no image per view; any focus view (live sizes included) fits in one eye's column of the game's
+    // image (views4_rect_eye_columns: at most half its width, its whole height), the game's eye rect's size.
+    const bool separate = game->qvfr_separate_views();
+    if (!separate) {
+        const XrExtent2Di column = proj->views[0].subImage.imageRect.extent;
+        render[0] = column.width;
+        render[1] = column.height;
+    }
     // Each view's size as rendered (live resolution), from its region of the views' image.
     const auto pixels = [](float share, float size, uint32_t most) {
         return static_cast<int32_t>(std::clamp<long>(std::lround(share * size), 1, static_cast<long>(most)));
@@ -656,6 +664,12 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
         periphery[v].fov = tangents_fov(eyes[v].outerTan);
         periphery[v].next = nullptr;
         periphery[v].subImage.imageRect.extent = outer[v];
+        // Eye columns (ACC): each eye's image is the game's whole image (OpenComposite copies all of it into each eye's
+        // swapchain), so its outer view sits where the layout put it, not at the eye rect's corner.
+        if (!separate)
+            periphery[v].subImage.imageRect.offset = {
+                static_cast<int32_t>(std::lround(eyes[v].outerSource[0] * texW)),
+                static_cast<int32_t>(std::lround(eyes[v].outerSource[1] * texH))};
     }
     // Native quad views: the periphery padded out to the runtime's eyes with the FOV crop (issue 29), and drawn graded
     // with colour correction. First, so the focus views are graded only when the periphery was: the two always match.
@@ -822,9 +836,12 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
             std::lock_guard helmetGuard(quad.mutex);
             helmetOn = helmetSettings.on;
         }
-        const bool sceneAtlas = separate && render[0] > 0 && render[1] > 0 &&
-                                desc.Width == 2u * static_cast<UINT>(render[0]) &&
-                                desc.Height == 2u * static_cast<UINT>(render[1]);
+        // Eye columns (ACC): a frame the game recorded with its four views (its record places them in its image), not
+        // one with its eyes only.
+        const bool sceneAtlas = separate ? render[0] > 0 && render[1] > 0 &&
+                                               desc.Width == 2u * static_cast<UINT>(render[0]) &&
+                                               desc.Height == 2u * static_cast<UINT>(render[1])
+                                         : recorded && !frame.eyesOnly;
         useLayered = sceneAtlas && !helmetOn;
         if (sceneAtlas && helmetOn && !v4d3d11.helmetComposedLogged) {
             log_line("views4 d3d11: focus_layer: the helmet is on: composed as without focus_layer while it is");

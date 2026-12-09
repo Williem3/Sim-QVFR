@@ -103,7 +103,8 @@ struct Experiment {
     bool views4ShowCopies = false;         // views4 debug: submit quarters 2-3 (the copies) instead of 0-1
     bool views4Compose = false;            // views4: blend the focus views into the outer views (native-size output)
     bool views4ComposeD3D11 = false;       // views4_compose for a D3D11 game (qvfr_compose_d3d11; V4D3D11 below)
-    // [experiment] focus_layer=1 (a D3D11 game with separate views: LMU): nothing composed at native size. The periphery
+    // [experiment] focus_layer=1 (a D3D11 game the layer composes: LMU's separate views, ACC's eye columns): nothing
+    // composed at the output's size. The periphery
     // goes to the runtime as the game rendered it, the focus views as a second projection layer over it (their
     // feather in alpha), so the runtime samples the focus views at their own density (V4D3D11::focusChain).
     // 2: the focus views as two quad layers instead, one per eye (SteamVR misplaced and warped the projection layer).

@@ -42,6 +42,10 @@ With ACC's DLSS on in its video settings (its quality setting doesn't matter), S
 - `acc_four_views_dlss_dll=0`: ACC's own DLSS DLL instead of Sim-QVFR's.
 - `acc_bloom_rule=0`: the focus views' bloom as before 2.0.1.
 - `acc_rendering_method=api`: the older API route (no game code changed), for comparisons.
+- `focus_layer=1`: no full-size picture put together by Sim-QVFR. ACC's side vision goes to the headset as ACC drew
+  it, and the sharp area goes as a second layer on top of it, which the headset's software blends in itself. Without it,
+  Sim-QVFR builds each eye's picture at the focus density (a 140% focus density makes a 140% picture). With the helmet
+  on, the picture is put together as before.
 
 ## What's different with Sim-QVFR
 

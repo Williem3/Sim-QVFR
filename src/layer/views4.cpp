@@ -472,16 +472,29 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             continue;
         if (proj->viewCount == 2 && game->qvfr_eye_columns() && game->qvfr_wants_game_image())
             v4d3d11_game_image(proj, layout);
-        bool composedColumns = false;
+        bool composedColumns = false, layeredColumns = false;
         if (experiment.views4ComposeD3D11 && proj->viewCount == 2 && game->qvfr_eye_columns()) {
             d3d11_compose_timer_begin();
-            composedColumns = v4d3d11_compose(session, proj, copy);
+            // focus_layer: the periphery as the game's eye views (their regions of its image), the focus views a layer
+            // of their own over them; nothing composed at the output's size (v4d3d11_compose, v4d3d11_layered).
+            composedColumns = v4d3d11_compose(session, proj, copy, focusAfter < 0 ? &focusViews : nullptr,
+                                              &layeredColumns, info->displayTime);
             d3d11_compose_timer_end();
         }
         if (composedColumns) {
             projections.push_back(*proj);
             projections.back().views = copy.data();
             layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
+            if (layeredColumns) {  // as for separate views above: the game's space and flags, premultiplied alpha
+                focusLayer.layerFlags = proj->layerFlags | XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                focusLayer.layerFlags &= ~static_cast<XrCompositionLayerFlags>(XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
+                focusLayer.space = proj->space;
+                focusLayer.viewCount = 2;
+                focusLayer.views = focusViews;
+                focusAfter = static_cast<int>(i);
+                if (experiment.focusLayer == 2)
+                    views4_focus_quads(focusViews, focusLayer.layerFlags, proj->space, focusQuads);
+            }
             std::lock_guard guard(quad.mutex);
             views4_helmet_submit(session, static_cast<int>(i), helmetLayers, helmetCount, helmetAfter);
             continue;
