@@ -147,19 +147,20 @@ UINT role_of_ps(ID3D11PixelShader* ps) {
             return set.entry[k].role;
         }
     ++g.stats.roleLookupMisses;
-    // The mod's own list (yebis_shaders.h) by the checksum the core's shader service names each shader with; a core
-    // that names none: the role it marked itself (cores up to 2.0.1 still do). lmu_mvr_no_checksums=1: none.
+    // The mod's own list (yebis_shaders.h) by the checksum the core's shader service names each shader with; a
+    // checksum the list doesn't know, or none: the role the core marked itself (cores up to 2.0.1 mark them), so a core
+    // that knows a shader this mod doesn't still has it found. lmu_mvr_no_checksums=1: none.
     UINT role = 0;
     uint32_t c[4] = {};
     UINT size = sizeof(c);
-    if (g.noChecksums) {
-        role = 0;
-    } else if (SUCCEEDED(ps->GetPrivateData(kShaderChecksumGuid, &size, c)) && size == sizeof(c)) {
-        role = static_cast<UINT>(yebis_role_of_checksum(c));
-    } else {
-        size = sizeof(role);
-        if (FAILED(ps->GetPrivateData(kYebisRoleGuid, &size, &role)) || size != sizeof(role))
-            role = 0;
+    if (!g.noChecksums) {
+        if (SUCCEEDED(ps->GetPrivateData(kShaderChecksumGuid, &size, c)) && size == sizeof(c))
+            role = static_cast<UINT>(yebis_role_of_checksum(c));
+        if (!role) {
+            size = sizeof(role);
+            if (FAILED(ps->GetPrivateData(kYebisRoleGuid, &size, &role)) || size != sizeof(role))
+                role = 0;
+        }
     }
     g.copySeen = g.copySeen || role == static_cast<UINT>(YebisRole::copy);
     g.blitSeen = g.blitSeen || role == static_cast<UINT>(YebisRole::blit);

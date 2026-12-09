@@ -202,6 +202,7 @@ void mvr_pass_begin(int pass, const MvrPassView* view, bool sample, bool replace
     g.postWindow = g.focusCopied = g.focusComposited = false;
     g.postTrace.clear();
     g.copyTarget.Reset();
+    g.afterCopyCount = 0;
     g.compositeOk = g.focusBlitted = g.overlayTarget = false;
     g.obsCopied = g.obsComposited = g.obsFinal = false;
     std::fill(std::begin(g.obsCopyTargets), std::end(g.obsCopyTargets), nullptr);
@@ -450,7 +451,8 @@ void mvr_roles_known_for_tests(int copy, int blit) {
 void mvr_shape_force_bad(bool bad) { g.shapeForceBad = bad; }
 void mvr_no_checksums(bool on) {
     g.noChecksums = on;
-    ++g.roleEpoch;  // the cached roles looked up again
+    g.copySeen = g.blitSeen = false;  // sightings by checksum made before the switch no longer count
+    ++g.roleEpoch;                    // the cached roles looked up again
 }
 void mvr_test_reads_as_game(bool on) { g.readsAsGameForTests = on; }
 
