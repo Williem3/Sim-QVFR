@@ -435,6 +435,15 @@ float4 FocusLayerPS(V v) : SV_Target {
             outer.rgb = color_grade(outer.rgb);  // as GradePS grades the periphery's copy
         // focus_layer_alpha diagnostics: 3 the whole box our copy of the periphery, opaque (brighter than around it:
         // our copy is off); 4 nothing (alpha 0: the box should vanish, the periphery layer alone).
+        // 5/6: the whole box our periphery copy at a constant alpha 0.5, premultiplied in linear light (5) or in
+        // sRGB-encoded values (6): the one where the box vanishes is the runtime's blend space.
+        if (mode > 5.5) {
+            const float3 c = saturate(outer.rgb);
+            const float3 p = 0.5 * (c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055);
+            return float4(p <= 0.04045 ? p / 12.92 : pow((p + 0.055) / 1.055, 2.4), 0.5);
+        }
+        if (mode > 4.5)
+            return float4(outer.rgb * 0.5, 0.5);
         if (mode > 3.5)
             return float4(0, 0, 0, 0);
         if (mode > 2.5)

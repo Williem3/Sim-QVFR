@@ -349,12 +349,14 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         static bool held = false;
         const bool down = key_held(KeyCombo{'A', true, true, false});
         if (down && !held) {
-            const int nextMode = (experiment.focusLayerAlpha.load() + 1) % 5;
+            const int nextMode = (experiment.focusLayerAlpha.load() + 1) % 7;
             experiment.focusLayerAlpha = nextMode;
-            static const char* const kModes[5] = {"unpremultiplied (the layer's flag set)", "premultiplied in linear light",
+            static const char* const kModes[7] = {"unpremultiplied (the layer's flag set)", "premultiplied in linear light",
                                                   "premultiplied in sRGB-encoded values",
                                                   "DIAGNOSTIC: the box our copy of the periphery, opaque",
-                                                  "DIAGNOSTIC: the focus layer invisible (alpha 0)"};
+                                                  "DIAGNOSTIC: the focus layer invisible (alpha 0)",
+                                                  "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied linear",
+                                                  "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded"};
             logf("live: focus_layer_alpha=%d: alpha %s (Ctrl+Alt+A)", nextMode, kModes[nextMode]);
         }
         held = down;
