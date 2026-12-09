@@ -262,6 +262,7 @@ bool v4d3d11_focus_resources(XrSession session, uint32_t w, uint32_t h) {
     v4d3d11.focusImages.clear();
     for (const auto& image : images)
         v4d3d11.focusImages.push_back(image.texture);
+    d3d11_capture_images(chain, images.data(), count);  // the capture hotkey saves the focus layer's image too
     v4d3d11.focusW = w;
     v4d3d11.focusH = h;
     v4d3d11.focusFailed = false;
@@ -473,6 +474,7 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         v4d3d11.padImages.clear();
         for (const auto& image : images)
             v4d3d11.padImages.push_back(image.texture);
+        d3d11_capture_images(chain, images.data(), count);  // and the periphery's own chain
         v4d3d11.padFormat = format;
         v4d3d11.padW = eyeW;
         v4d3d11.padH = eyeH;
@@ -554,6 +556,10 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
                                        D3D11CalcSubresource(0, copy[e].subImage.imageArrayIndex, d.MipLevels), &box, "views4_d3d11.cpp:511");
     }
     context->Release();
+    if (experiment.d3d11CaptureFrame) {  // the periphery as the runtime gets it (d3d11_capture_hotkey)
+        d3d11_capture_acquired(v4d3d11.padChain, index);
+        d3d11_capture_release(v4d3d11.padChain, endFrames);
+    }
     next.ReleaseSwapchainImage(v4d3d11.padChain, &release);
     for (int e = 0; e < 2; ++e) {
         copy[e].fov = tangents_fov(pad[e].tan);
@@ -710,6 +716,10 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
         log_line("views4 d3d11: focus_layer: colour correction isn't applied (the runtime shows the game's own periphery)");
     }
     const bool ok = v4d3d11.compositor.draw_focus_layer(views, v4d3d11.focusImages[index], drawn, rects);
+    if (ok && experiment.d3d11CaptureFrame) {  // the focus layer as the runtime gets it (alpha not kept in the PNG)
+        d3d11_capture_acquired(v4d3d11.focusChain, index);
+        d3d11_capture_release(v4d3d11.focusChain, endFrames);
+    }
     next.ReleaseSwapchainImage(v4d3d11.focusChain, &release);
     v4d3d11.focusLast = index;
     if (!ok)

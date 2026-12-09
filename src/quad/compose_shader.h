@@ -433,6 +433,12 @@ float4 FocusLayerPS(V v) : SV_Target {
             outer = float4(0, 0, 0, 1);  // black past what the eye rendered, as the pad's clear: never graded
         else
             outer.rgb = color_grade(outer.rgb);  // as GradePS grades the periphery's copy
+        // focus_layer_alpha diagnostics: 3 the whole box our copy of the periphery, opaque (brighter than around it:
+        // our copy is off); 4 nothing (alpha 0: the box should vanish, the periphery layer alone).
+        if (mode > 3.5)
+            return float4(0, 0, 0, 0);
+        if (mode > 2.5)
+            return float4(outer.rgb, 1);
         color = lerp(outer, color, w);
         if (e >= viewTan.y && e < viewTan.y + params.y)
             color = border_color();
