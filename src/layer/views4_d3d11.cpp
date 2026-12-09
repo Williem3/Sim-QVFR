@@ -265,7 +265,7 @@ bool v4d3d11_focus_resources(XrSession session, uint32_t w, uint32_t h) {
     v4d3d11.focusW = w;
     v4d3d11.focusH = h;
     v4d3d11.focusFailed = false;
-    logf("views4 d3d11: focus_layer: focus views' swapchain %p %ux%u (%u images, RGBA8 sRGB, unpremultiplied alpha); "
+    logf("views4 d3d11: focus_layer: focus views' swapchain %p %ux%u (%u images, RGBA8 sRGB, alpha per focus_layer_alpha); "
          "no %ux%u output chain",
          static_cast<void*>(chain), info.width, info.height, count, 2 * quad.nativeW, quad.nativeH);
     return true;
@@ -652,6 +652,7 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     // viewTan.x 1), so the runtime's alpha blend (sRGB-encoded on some: a pale ring around the focus, Pimax 2026-12-09)
     // never touches it; the layer's edge is the periphery's own texels, under which the periphery layer shows the same.
     EyeComposition drawn[2] = {eyes[0], eyes[1]};
+    const int alphaMode = experiment.focusLayerAlpha.load(std::memory_order_relaxed);
     for (int e = 0; e < 2; ++e) {
         EyeComposition& d = drawn[e];
         d.viewTan[0] = 1;
@@ -661,7 +662,8 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
         const float edge = nativeQuad.active ? 0.0f : experiment.focusLayerEdge;
         d.viewTan[1] = nativeQuad.active ? kNativeOutlineInset : edge;
         d.viewTan[2] = 0;
-        d.viewTan[3] = edge;
+        // The alpha mode in its tens (FocusLayerPS: edge = w mod 10, mode = w / 10), the edge at most 0.2.
+        d.viewTan[3] = edge + (nativeQuad.active ? 0.0f : 10.0f * static_cast<float>(alphaMode));
         if (overRegion)
             std::memcpy(d.regionTan, regionImage[e].tan, sizeof(d.regionTan));
     }
@@ -753,7 +755,7 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     }
     if (v4d3d11.layered++ == 0 || v4d3d11.lastFallback) {
         logf("views4 d3d11: %s (eye 0: periphery %dx%d of the game's image at %d,%d, FOV tangents %.3f %.3f %.3f %.3f; "
-             "focus %dx%d over tangents %.3f %.3f %.3f %.3f, feather %.0f%%, edge fade %.0f%%)%s",
+             "focus %dx%d over tangents %.3f %.3f %.3f %.3f, feather %.0f%%, edge fade %.0f%%, alpha mode %d)%s",
              nativeQuad.active ? "native quad views: the eyes and the focus views as one four-view layer"
              : padded          ? "focus_layer: two layers, the periphery from a chain of its own, the focus opaque with "
                                  "its feather blended in"
@@ -762,6 +764,7 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
              eyes[0].outerTan[0], eyes[0].outerTan[1], eyes[0].outerTan[2], eyes[0].outerTan[3], rects[0][2],
              rects[0][3], eyes[0].focusTan[0], eyes[0].focusTan[1], eyes[0].focusTan[2], eyes[0].focusTan[3],
              experiment.feather * 100, nativeQuad.active ? 0.0f : experiment.focusLayerEdge * 100,
+             nativeQuad.active ? 0 : alphaMode,
              padded && nativeQuad.active ? "; the periphery padded out to the runtime's eyes" : "");
         v4d3d11.lastFallback = nullptr;
     }

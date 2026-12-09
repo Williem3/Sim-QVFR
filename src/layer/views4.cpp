@@ -344,6 +344,20 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     XrCompositionLayerProjectionView focusViews[2] = {};
     XrCompositionLayerQuad focusQuads[2] = {};  // focus_layer=2: the same images as a quad per eye
     int focusAfter = -1;
+    // focus_layer's alpha mode, cycled live by Ctrl+Alt+A (on the press): which blend the runtime really does.
+    if (experiment.focusLayer) {
+        static bool held = false;
+        const bool down = key_held(KeyCombo{'A', true, true, false});
+        if (down && !held) {
+            const int next = (experiment.focusLayerAlpha.load() + 1) % 3;
+            experiment.focusLayerAlpha = next;
+            static const char* const kModes[3] = {"unpremultiplied (the layer's flag set)", "premultiplied in linear light",
+                                                  "premultiplied in sRGB-encoded values"};
+            logf("live: focus_layer_alpha=%d: alpha %s (Ctrl+Alt+A)", next, kModes[next]);
+        }
+        held = down;
+    }
+    const int alphaMode = experiment.focusLayerAlpha.load(std::memory_order_relaxed);
     std::vector<XrCompositionLayerProjection> projections;
     std::vector<std::vector<XrCompositionLayerProjectionView>> views;
     projections.reserve(info->layerCount);
@@ -412,7 +426,10 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 if (layered && !quadViews) {
                     // The same space and flags as the game's layer, blended over it by its (unpremultiplied) alpha.
                     focusLayer.layerFlags = proj->layerFlags | XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-                    focusLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;  // FocusLayerPS's faded edge
+                    if (alphaMode == 0)  // FocusLayerPS's faded edge, unpremultiplied
+                        focusLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+                    else
+                        focusLayer.layerFlags &= ~static_cast<XrCompositionLayerFlags>(XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
                     focusLayer.space = proj->space;
                     focusLayer.viewCount = 2;
                     focusLayer.views = focusViews;
@@ -485,9 +502,12 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             projections.push_back(*proj);
             projections.back().views = copy.data();
             layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
-            if (layeredColumns) {  // as for separate views above: the game's space and flags, premultiplied alpha
+            if (layeredColumns) {  // as for separate views above: the game's space and flags, alpha per alphaMode
                 focusLayer.layerFlags = proj->layerFlags | XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-                focusLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;  // FocusLayerPS's faded edge
+                if (alphaMode == 0)  // FocusLayerPS's faded edge, unpremultiplied
+                    focusLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+                else
+                    focusLayer.layerFlags &= ~static_cast<XrCompositionLayerFlags>(XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
                 focusLayer.space = proj->space;
                 focusLayer.viewCount = 2;
                 focusLayer.views = focusViews;

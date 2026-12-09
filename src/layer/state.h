@@ -113,6 +113,11 @@ struct Experiment {
     // that fades out to nothing over the periphery's own colour ([experiment] focus_layer_edge, percent, default 3;
     // 0: a hard opaque edge, round 2's). Hides a hard line and the runtime's colour fringe at the layer's edge.
     float focusLayerEdge = 0.03f;
+    // How the faded edge's alpha goes to the runtime ([experiment] focus_layer_alpha): 0 unpremultiplied (the layer's
+    // UNPREMULTIPLIED flag; a runtime ignoring it shows a bright, hazy ring), 1 premultiplied in linear light (a runtime
+    // blending sRGB-encoded values shows a pale ring), 2 premultiplied in sRGB-encoded values (exact for a runtime that
+    // blends encoded values and ignores the flag). Live: Ctrl+Alt+A cycles it (views4_submit), a log line each time.
+    std::atomic<int> focusLayerAlpha = 0;
     // [experiment] native_quad_views=1: the runtime composes quad views if it can (NativeQuad below); a D3D11 game with
     // separate views (LMU) only for now. Read before the instance exists (native_quad_wanted).
     bool nativeQuadViews = false;

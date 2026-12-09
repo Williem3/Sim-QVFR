@@ -320,9 +320,16 @@ void load_experiment() {
         experiment.focusLayerEdge =
             static_cast<float>(std::min(20u, GetPrivateProfileIntW(L"experiment", L"focus_layer_edge", 3, ini.c_str()))) /
             100.0f;
-        logf("experiment: focus_layer_edge=%.0f%%: the focus layer's outer edge fades out over the periphery's colour "
-             "(alpha unpremultiplied)%s",
-             experiment.focusLayerEdge * 100, experiment.focusLayerEdge > 0 ? "" : "; 0: a hard opaque edge");
+        experiment.focusLayerAlpha =
+            static_cast<int>(std::min(2u, GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 0, ini.c_str())));
+        const int alphaMode = experiment.focusLayerAlpha.load();
+        static const char* const kAlphaModes[3] = {"unpremultiplied (the layer's flag set)",
+                                                   "premultiplied in linear light",
+                                                   "premultiplied in sRGB-encoded values"};
+        logf("experiment: focus_layer_edge=%.0f%%: the focus layer's outer edge fades out over the periphery's colour; "
+             "focus_layer_alpha=%d: alpha %s (Ctrl+Alt+A cycles it)%s",
+             experiment.focusLayerEdge * 100, alphaMode, kAlphaModes[alphaMode],
+             experiment.focusLayerEdge > 0 ? "" : "; edge 0: a hard opaque edge");
     }
     // native_quad_views (auto by default): the runtime composes the four views if it offers quad views
     // (layer/native_quad.cpp). The instance already asked for the extension (native_quad_wanted); here only whether this

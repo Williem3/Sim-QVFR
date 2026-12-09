@@ -406,7 +406,8 @@ float4 FocusLayerPS(V v) : SV_Target {
     }
     const float e = inside_box(f);
     // focus_layer's faded edge (viewTan.w, the box's share): the feather starts inside it.
-    const float m = viewTan.x > 0.5 ? viewTan.w : 0;
+    const float mode = viewTan.x > 0.5 ? floor(viewTan.w / 10 + 0.01) : 0;  // focus_layer_alpha
+    const float m = viewTan.x > 0.5 ? viewTan.w - 10 * mode : 0;
     float w = saturate((e - m) / max(params.x, 1e-4));
     w = w * w * (3 - 2 * w);
     const float2 uv = focusSrc.xy + f * focusSrc.zw;
@@ -436,7 +437,15 @@ float4 FocusLayerPS(V v) : SV_Target {
         if (e >= viewTan.y && e < viewTan.y + params.y)
             color = border_color();
         // The faded edge: alpha 0 at the box's edge to 1 at m in (unpremultiplied: the colour stays the periphery's).
-        return float4(color.rgb, m > 0 ? saturate(e / m) : 1);
+        const float alpha = m > 0 ? saturate(e / m) : 1;
+        if (mode > 1.5) {
+            // Premultiplied in sRGB-encoded values: the target (sRGB) stores encode(c) * alpha.
+            const float3 c = saturate(color.rgb);
+            const float3 enc = c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055;
+            const float3 p = enc * alpha;
+            return float4(p <= 0.04045 ? p / 12.92 : pow((p + 0.055) / 1.055, 2.4), alpha);
+        }
+        return float4(mode > 0.5 ? color.rgb * alpha : color.rgb, alpha);
     }
     if (e >= 0 && e < params.y) {  // outside the box (a rounded corner's, e < 0) stays clear, as in PS
         color = border_color();
