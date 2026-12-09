@@ -6,6 +6,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "games/adapter.h"
@@ -157,6 +158,42 @@ void note_loader_negotiation() {
     }
 }
 
+// SIM_QVFR_UNSILENCE: disable variables the launcher set to keep the loader off a layer's installed copy, of layers
+// whose own DLL also reads them and goes quiet (launch_plan.h reads_own_disable: GoFast overlays). Cleared while the
+// chained layers load and the game's instance is created through them, set again after (Unsilence's destructor), so
+// a later xrCreateInstance still keeps the installed copies out.
+struct Unsilence {
+    std::vector<std::pair<std::wstring, std::wstring>> saved;  // name, value
+    void clear_now() {
+        wchar_t list[1024] = {};
+        const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_UNSILENCE", list, static_cast<DWORD>(std::size(list)));
+        if (n == 0 || n >= std::size(list))
+            return;
+        std::wstring all(list), name;
+        for (size_t i = 0; i <= all.size(); ++i) {
+            if (i < all.size() && all[i] != L';') {
+                name += all[i];
+                continue;
+            }
+            wchar_t value[256] = {};
+            const DWORD m = GetEnvironmentVariableW(name.c_str(), value, static_cast<DWORD>(std::size(value)));
+            if (!name.empty() && m > 0 && m < std::size(value)) {
+                saved.emplace_back(name, value);
+                SetEnvironmentVariableW(name.c_str(), nullptr);
+                logf("chain: %ls cleared while the layers below load (the installed copy it silenced is already passed "
+                     "over; that layer reads it itself and would go quiet)", name.c_str());
+            }
+            name.clear();
+        }
+    }
+    ~Unsilence() {
+        for (const auto& [name, value] : saved)
+            SetEnvironmentVariableW(name.c_str(), value.c_str());
+        if (!saved.empty())
+            logf("chain: %zu disable variable(s) set again once the instance was created", saved.size());
+    }
+};
+
 // The layers named in SIM_QVFR_CHAIN, loaded from their manifests in XR_API_LAYER_PATH and linked below
 // `self` (layer_chain.h: the launcher does this for a game whose OpenXR loader can't take a list of layers).
 // A layer that fails to load is left out and logged, as the loader would. `self` when there is none.
@@ -203,7 +240,10 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         std::strcmp(layerInfo->nextInfo->layerName, kLayerName) != 0)
         return XR_ERROR_INITIALIZATION_FAILED;
     instanceReachedLayer = true;
-    // This layer's node, with the layers the launcher asked it to chain (SIM_QVFR_CHAIN) linked below it.
+    // This layer's node, with the layers the launcher asked it to chain (SIM_QVFR_CHAIN) linked below it; any disable
+    // variable a chained layer reads itself cleared until this call returns (Unsilence).
+    Unsilence unsilence;
+    unsilence.clear_now();
     const XrApiLayerNextInfo* own = chain_layers_below(layerInfo->nextInfo);
     XrApiLayerCreateInfo nextLayerInfo = *layerInfo;
     nextLayerInfo.nextInfo = own->next;

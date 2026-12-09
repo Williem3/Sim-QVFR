@@ -91,6 +91,38 @@ int SIM_QVFR_TEST_MAIN() {
               }),
               (std::string("a layer named ") + odd + " is left out, with a note").c_str());
     }
+    {
+        // GoFast overlays read their own disable variable: still below (in registry order), still silenced for the
+        // loader, but chained by the Sim-QVFR layer, which clears DISABLE_GOFAST_XR_OVERLAY while it loads them.
+        std::vector<Registration> regs = registrations;
+        regs.push_back({layer("gofast", "XR_APILAYER_GOFAST_overlay", "DISABLE_GOFAST_XR_OVERLAY"), true});
+        const LayerPlan p = plan_layers(regs, Options{});
+        std::vector<std::string> withGoFast = expected;
+        withGoFast.push_back("XR_APILAYER_GOFAST_overlay");
+        check(names(p) == withGoFast && p.below.back().readsOwnDisable && !p.below.front().readsOwnDisable,
+              "GoFast overlays go below the Sim-QVFR layer, marked as reading their own disable variable");
+        check(chains_below(p, false) && !chains_below(plan, false), "only a plan with GoFast below is chained by the layer");
+        const auto vars = launch_variables(p, L"C:\\run", L"ini", L"log", L"rt");
+        const auto value = [&](const wchar_t* name) {
+            for (const auto& [n, v] : vars)
+                if (n == name)
+                    return v;
+            return std::wstring(L"<unset>");
+        };
+        check(value(L"XR_ENABLE_API_LAYERS") == L"XR_APILAYER_SIM_qvfr" &&
+                  value(L"SIM_QVFR_CHAIN") ==
+                      L"XR_APILAYER_MBUCCHIA_toolkit;XR_APILAYER_DIENERTECH_VECTORXR;XR_APILAYER_GOFAST_overlay" &&
+                  value(L"DISABLE_GOFAST_XR_OVERLAY") == L"1" && value(L"SIM_QVFR_UNSILENCE") == L"DISABLE_GOFAST_XR_OVERLAY",
+              "with GoFast below: the layer chains the rest in order and unsilences only GoFast's variable");
+        check(
+                  [&] {
+                      const auto plain = launch_variables(plan, L"C:\\run", L"ini", L"log", L"rt");
+                      return std::none_of(plain.begin(), plain.end(), [](const auto& v) {
+                          return v.first == L"SIM_QVFR_UNSILENCE" || v.first == L"SIM_QVFR_CHAIN";
+                      });
+                  }(),
+              "without GoFast nothing changes: the loader chains the layers, nothing unsilenced");
+    }
     check(names(plan_layers(std::vector<Registration>{{layer("plain", "XR_APILAYER_Plain-1.2", "DISABLE_PLAIN"), true}}, Options{})) ==
               std::vector<std::string>{"XR_APILAYER_Plain-1.2"},
           "a plain layer name with dots and dashes is taken");

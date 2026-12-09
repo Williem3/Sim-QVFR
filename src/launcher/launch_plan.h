@@ -51,6 +51,8 @@ struct MovedLayer {
     std::string name;
     std::wstring library;     // absolute
     std::wstring disableVar;  // silences the implicit copy (empty: switched off in Windows, nothing to silence)
+    bool readsOwnDisable = false;  // its DLL goes quiet when disableVar is set (reads_own_disable): chained by the
+                                   // Sim-QVFR layer, which clears disableVar while it loads it (SIM_QVFR_UNSILENCE)
     json::Value manifest;     // the explicit copy: absolute library_path, no enable/disable switches
 };
 
@@ -74,6 +76,15 @@ struct LayerPlan {
 // Reads each registered manifest and decides where its layer goes.
 LayerPlan plan_layers(const std::vector<Registration>& registrations, const Options& options);
 
+// Layers whose own DLL reads their disable_environment variable and goes quiet when it is set, the explicit copy
+// below the Sim-QVFR layer included (GoFast overlays). The launcher still sets the variable (it keeps the loader off
+// the installed copy above), but has the Sim-QVFR layer load them (SIM_QVFR_CHAIN) and clear it while they load.
+bool reads_own_disable(const std::string& name);
+
+// Whether a launch has the Sim-QVFR layer chain the layers below it (SIM_QVFR_CHAIN) instead of the loader: the
+// game's loader can't take a list (`layerChains`), or a layer below reads its own disable variable.
+bool chains_below(const LayerPlan& plan, bool layerChains);
+
 // Why the OpenXR loader would refuse `manifest` as an explicit layer (empty: it accepts it). Such a layer is
 // left out of a launch: a name in XR_ENABLE_API_LAYERS without a valid manifest fails xrCreateInstance.
 std::string loader_rejects(const json::Value& manifest);
@@ -93,7 +104,8 @@ bool write_run_folder(const std::wstring& folder, const std::wstring& layerManif
 // launcher's own ini, where the in-headset menu saves its changes (SIM_QVFR_SETTINGS; empty: not set).
 // `layerChains`: the game's OpenXR loader can't take a list of layers (OpenComposite's splits it wrongly), so
 // XR_ENABLE_API_LAYERS names only the Sim-QVFR layer and SIM_QVFR_CHAIN lists the rest for it to load
-// (layer_chain.h); their manifests are in the run folder either way.
+// (layer_chain.h); their manifests are in the run folder either way. The same when a layer below reads its own
+// disable variable (chains_below): SIM_QVFR_UNSILENCE then names the variables the layer clears while it loads them.
 std::vector<std::pair<std::wstring, std::wstring>> launch_variables(const LayerPlan& plan, const std::wstring& runFolder,
                                                                     const std::wstring& ini, const std::wstring& log,
                                                                     const std::wstring& runtimeInfo,

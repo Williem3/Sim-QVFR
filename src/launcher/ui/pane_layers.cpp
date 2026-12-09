@@ -48,6 +48,7 @@ std::wstring friendly_layer(const std::string& name, const std::wstring& manifes
         {"XR_APILAYER_NOVENDOR_motion_compensation", L"OpenXR Motion Compensation"},
         {"XR_APILAYER_FREDEMMOTT_OpenKneeboard", L"OpenKneeboard"},
         {"XR_APILAYER_FREDEMMOTT_HandTrackedCockpitClicking", L"Hand Tracked Cockpit Clicking"},
+        {"XR_APILAYER_GOFAST_overlay", L"GoFast overlays"},
     };
     for (const auto& [n, label] : kKnown)
         if (_stricmp(n, name.c_str()) == 0)

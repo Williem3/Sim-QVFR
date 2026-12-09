@@ -675,7 +675,12 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     for (const MovedLayer& m : plan.below)
         order += L" -> " + widen(m.name);
     say(L"  OpenXR:    " + order + L" -> runtime" +
-        (info.openComposite && !plan.below.empty() ? L" (the layers below Sim-QVFR chained by it: SIM_QVFR_CHAIN)" : L""));
+        (chains_below(plan, info.openComposite != nullptr) ? L" (the layers below Sim-QVFR chained by it: SIM_QVFR_CHAIN)"
+                                                           : L""));
+    for (const MovedLayer& m : plan.below)
+        if (m.readsOwnDisable)
+            say(L"  unsilence: " + widen(m.name) + L" goes quiet with " + m.disableVar +
+                L" set: the Sim-QVFR layer clears it while it loads that layer (SIM_QVFR_UNSILENCE)");
     for (const PlannedLayer& p : plan.layers)
         if (!p.on)
             say(L"  off:       " + widen(p.name) +

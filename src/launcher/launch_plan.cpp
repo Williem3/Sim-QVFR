@@ -36,6 +36,11 @@ std::vector<std::string> quoted_tokens(const std::string& line) {
     return out;
 }
 
+// reads_own_disable's list. Only layers seen to go quiet: the rest keep the loader's own chain.
+constexpr const char* kReadsOwnDisable[] = {
+    "XR_APILAYER_GOFAST_overlay",  // GoFast overlays: loaded with DISABLE_GOFAST_XR_OVERLAY=1 set, it showed nothing
+};
+
 bool is_variable_name(const std::string& s) {
     if (s.empty() || !(isalpha(static_cast<unsigned char>(s[0])) || s[0] == '_'))
         return false;
@@ -152,6 +157,17 @@ bool explicit_copy(const json::Value& manifest, const std::wstring& manifestPath
     return true;
 }
 
+bool reads_own_disable(const std::string& name) {
+    return std::any_of(std::begin(kReadsOwnDisable), std::end(kReadsOwnDisable),
+                       [&](const char* n) { return _stricmp(n, name.c_str()) == 0; });
+}
+
+bool chains_below(const LayerPlan& plan, bool layerChains) {
+    return !plan.below.empty() && (layerChains || std::any_of(plan.below.begin(), plan.below.end(), [](const MovedLayer& m) {
+                                       return m.readsOwnDisable;
+                                   }));
+}
+
 LayerPlan plan_layers(const std::vector<Registration>& registrations, const Options& options) {
     LayerPlan plan;
     const auto is_set = [&](const std::string& variable) {
@@ -254,7 +270,8 @@ LayerPlan plan_layers(const std::vector<Registration>& registrations, const Opti
                 p.lock = f.why;
             }
         if (p.on)
-            plan.below.push_back(MovedLayer{c.name, c.library, c.disable, std::move(c.copy)});
+            plan.below.push_back(
+                MovedLayer{c.name, c.library, c.disable, !c.disable.empty() && reads_own_disable(c.name), std::move(c.copy)});
         else if (c.systemOn)
             plan.off.emplace_back(c.name, c.disable);
         plan.layers.push_back(std::move(p));
@@ -308,7 +325,11 @@ std::vector<std::pair<std::wstring, std::wstring>> launch_variables(const LayerP
     std::wstring below;  // listed nearest the game first
     for (const MovedLayer& m : plan.below)
         below += (below.empty() ? L"" : L";") + widen(m.name);
-    const std::wstring enabled = widen(kLayerName) + (layerChains || below.empty() ? L"" : L";" + below);
+    // Chained by the Sim-QVFR layer (layer_chain.h) when the game's loader can't take a list, or a layer below reads
+    // its own disable variable: the layer clears that variable while it loads them, once the loader has passed over
+    // the installed copies it silences.
+    const bool chained = chains_below(plan, layerChains);
+    const std::wstring enabled = widen(kLayerName) + (chained || below.empty() ? L"" : L";" + below);
     std::vector<std::pair<std::wstring, std::wstring>> v = {
         {L"XR_API_LAYER_PATH", runFolder},
         {L"XR_ENABLE_API_LAYERS", enabled},
@@ -321,8 +342,14 @@ std::vector<std::pair<std::wstring, std::wstring>> launch_variables(const LayerP
     };
     if (!settings.empty())
         v.emplace_back(L"SIM_QVFR_SETTINGS", settings);
-    if (layerChains && !below.empty())
+    if (chained)
         v.emplace_back(L"SIM_QVFR_CHAIN", below);
+    std::wstring unsilence;
+    for (const MovedLayer& m : plan.below)
+        if (m.readsOwnDisable && !m.disableVar.empty())
+            unsilence += (unsilence.empty() ? L"" : L";") + m.disableVar;
+    if (chained && !unsilence.empty())
+        v.emplace_back(L"SIM_QVFR_UNSILENCE", unsilence);
     for (const MovedLayer& m : plan.below)
         if (!m.disableVar.empty())
             v.emplace_back(m.disableVar, L"1");
