@@ -402,15 +402,11 @@ void load_experiment() {
             experiment.focusLayer = 0;
         }
         experiment.focusLayerTrace = GetPrivateProfileIntW(L"experiment", L"focus_layer_trace", 0, ini.c_str()) != 0;
-        // Unset: 100 with focus_layer (the periphery submitted from our own chain at 1x: Willie's 2026-12-09 W8, no wobble
-        // and no lean, where ACE's own image of the same size and rect wobbled on a Pimax), 0 without.
-        experiment.focusLayerUpscale = static_cast<int>(std::min(
-            400u, GetPrivateProfileIntW(L"experiment", L"focus_layer_periphery_upscale", experiment.focusLayer ? 100 : 0,
-                                        ini.c_str())));
+        experiment.focusLayerUpscale = static_cast<int>(
+            std::min(400u, GetPrivateProfileIntW(L"experiment", L"focus_layer_periphery_upscale", 0, ini.c_str())));
         if (experiment.focusLayer && experiment.focusLayerUpscale)
-            logf("experiment: focus_layer_periphery_upscale=%d: ACE's periphery drawn %.2fx by our own pass into our own "
-                 "chain before the runtime gets it (0: ACE's image as it is)", experiment.focusLayerUpscale,
-                 experiment.focusLayerUpscale / 100.0);
+            logf("experiment: focus_layer_periphery_upscale=%d: ACE's periphery enlarged %.2fx by our own pass before the "
+                 "runtime gets it", experiment.focusLayerUpscale, experiment.focusLayerUpscale / 100.0);
         experiment.replayDlss = GetPrivateProfileIntW(L"experiment", L"replay_dlss", api, ini.c_str());
         experiment.replayEyeCapture = GetPrivateProfileIntW(L"experiment", L"replay_eye_capture", 0, ini.c_str()) != 0;
         {  // the API path's DLSS presets, by letter (F the cheaper older model, K, M ...); empty: ACE's own
