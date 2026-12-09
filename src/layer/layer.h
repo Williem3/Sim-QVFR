@@ -1,4 +1,4 @@
-// The OpenXR layer's internal header (src/layer/): the state, the configuration, and every function one
+﻿// The OpenXR layer's internal header (src/layer/): the state, the configuration, and every function one
 // of the layer's files calls in another, including the hooked layer* entry points. The tests include it.
 #pragma once
 
@@ -165,6 +165,9 @@ XrExtent2Di views4_output_extent(const OutputDensity& d);
 // A new output chain's size for `d`: the launch focus density or what the last compositions wanted, if more.
 // `slicesAllowed` (the D3D11 chain): each eye in a slice of its own where two don't fit side by side (d.slices).
 void views4_output_chain(OutputDensity& d, bool slicesAllowed = false);
+// focus_layer's deferred output chain (Quad::outDeferred), made now (under quad.mutex). False: it failed (logged); the
+// frame then goes out as ACE drew it.
+bool quad_output_chain();
 // After a composition: the next one's scale from what its eyes wanted (views4_helmet_eye); `who` names the path in the log.
 void views4_output_density(OutputDensity& d, const char* who);
 

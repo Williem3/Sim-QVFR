@@ -325,9 +325,11 @@ void load_experiment() {
     // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game composed by the layer: separate views
     // (LMU) or eye columns (ACC: the periphery is its eye view's region of the game's whole image); or ACE's API path
     // (D3D12: replay_compose, checked again below once the path is known).
-    experiment.focusLayer =
-        static_cast<int>(std::min(2u, GetPrivateProfileIntW(L"experiment", L"focus_layer", 0, ini.c_str())));
+    // Unset: 1 for ACE (its API path: Willie's 2026-12-09 A/B, a locked 72 fps against ~55 composed on a Pimax), 0 for
+    // the others.
     const bool aceFocusLayer = std::strcmp(game->info()->id, "ace") == 0;
+    experiment.focusLayer = static_cast<int>(
+        std::min(2u, GetPrivateProfileIntW(L"experiment", L"focus_layer", aceFocusLayer ? 1 : 0, ini.c_str())));
     if (experiment.focusLayer && !aceFocusLayer &&
         !(experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()))) {
         logf("experiment: focus_layer ignored: %ls is not a D3D11 game the layer composes (separate views or eye columns)",

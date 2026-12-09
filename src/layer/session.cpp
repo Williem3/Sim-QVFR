@@ -415,7 +415,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         quad.focusImages.clear();
         quad.focusPending = {};
         quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
-        quad.focusFailed = quad.v4Layered = false;
+        quad.focusFailed = quad.v4Layered = quad.outDeferred = false;
         quad.appImages.clear();
         quad.outImages.clear();
         quad.fgEyes.clear();
@@ -626,8 +626,31 @@ void quad_adopt_chain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
     out.height = quad.outDensity.eyeH;
     out.mipCount = 1;
     out.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    quad.outInfo = out;
+    quad.outSession = session;
+    // focus_layer on ACE's API path (frame generation off: config.cpp): made only when a frame must be composed.
+    quad.outDeferred = experiment.focusLayer && experiment.replayCompose;
+    if (!quad.outDeferred && !quad_output_chain())
+        return;  // (quad pipeline off, logged)
+    quad.appChain = chain;
+    quad.appW = info->width;
+    quad.appH = info->height;
+    quad.format = static_cast<DXGI_FORMAT>(info->format);
+    logf("quad: ACE eye chain %p %ux%u (%.2fx the %ux%u offered: ACE's own resolution setting) -> output chain %p "
+         "%ux%u%s, focus %.0f%% of the FOV, feather %.0f%%",
+         static_cast<void*>(chain), info->width, info->height, info->height / static_cast<double>(quad.reportedH),
+         quad.reportedW, quad.reportedH, static_cast<void*>(quad.outChain), out.width, out.height,
+         quad.outDeferred ? " not made (focus_layer: made only if a frame must be composed: the helmet on, a fallback)" : "",
+         experiment.focusFraction * 100, experiment.feather * 100);
+}
+
+}  // namespace
+
+bool quad_output_chain() {
+    if (quad.outChain)
+        return true;
     XrSwapchain outChain = XR_NULL_HANDLE;
-    XrResult r = next.CreateSwapchain(session, &out, &outChain);
+    XrResult r = next.CreateSwapchain(quad.outSession, &quad.outInfo, &outChain);
     uint32_t count = 0;
     if (XR_SUCCEEDED(r))
         r = next.EnumerateSwapchainImages(outChain, 0, &count, nullptr);
@@ -636,22 +659,24 @@ void quad_adopt_chain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
         r = next.EnumerateSwapchainImages(outChain, count, &count,
                                           reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
     if (XR_FAILED(r)) {
-        logf("quad: output swapchain %ux%u failed (%d); quad pipeline off", out.width, out.height, r);
-        return;
+        logf("quad: output swapchain %ux%u failed (%d); %s", quad.outInfo.width, quad.outInfo.height, r,
+             quad.outDeferred ? "this frame goes out as ACE drew it" : "quad pipeline off");
+        if (outChain)
+            next.DestroySwapchain(outChain);
+        quad.outDeferred = false;  // tried once: not again
+        return false;
     }
-    quad.appChain = chain;
-    quad.appW = info->width;
-    quad.appH = info->height;
-    quad.format = static_cast<DXGI_FORMAT>(info->format);
     quad.outChain = outChain;
+    quad.outImages.clear();
     for (const auto& image : images)
         quad.outImages.push_back(image.texture);
-    logf("quad: ACE eye chain %p %ux%u (%.2fx the %ux%u offered: ACE's own resolution setting) -> output chain %p "
-         "%ux%u (%u images), focus %.0f%% of the FOV, feather %.0f%%",
-         static_cast<void*>(chain), info->width, info->height, info->height / static_cast<double>(quad.reportedH),
-         quad.reportedW, quad.reportedH, static_cast<void*>(outChain), out.width, out.height, count,
-         experiment.focusFraction * 100, experiment.feather * 100);
+    if (quad.outDeferred)
+        logf("quad: output chain %p %ux%u (%u images) made now: a frame to compose (focus_layer: the helmet on, or "
+             "its fallback)", static_cast<void*>(outChain), quad.outInfo.width, quad.outInfo.height, count);
+    return true;
 }
+
+namespace {
 
 }  // namespace
 
@@ -810,7 +835,7 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
             quad.focusImages.clear();
             quad.focusPending = {};
             quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
-            quad.focusFailed = quad.v4Layered = false;
+            quad.focusFailed = quad.v4Layered = quad.outDeferred = false;
             quad.appImages.clear();
             quad.outImages.clear();
             quad.fgEyes.clear();

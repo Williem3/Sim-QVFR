@@ -280,7 +280,7 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
 // axis, unturned (the probe's replay renders it there). Composed into the output chain at native size, on ACE's queue.
 void replay_compose() {
     quad.v4Composed = quad.v4Layered = false;
-    if (!quad.outChain || quad.appAcquired >= quad.appImages.size() || !quad.v4FovValid)
+    if ((!quad.outChain && !quad.outDeferred) || quad.appAcquired >= quad.appImages.size() || !quad.v4FovValid)
         return;
     FocusImages* images = focus_images();
     if (!images)
@@ -331,6 +331,13 @@ void replay_compose() {
     }
     if (replay_focus_layer(images, focusImage, focusState, eyes, eyeX, eyeY))
         return;  // two layers this frame: nothing composed at native size
+    if (!quad.outChain) {
+        // focus_layer without its output chain: made now only for a frame that must be composed (the helmet on, the
+        // focus layer failed or off); until its own swapchain is made (a frame or two), ACE's eyes go out as drawn.
+        const bool compose = quad.focusFailed || !experiment.focusLayer || eyes[0].helmet > 0 || eyes[1].helmet > 0;
+        if (!compose || !quad_output_chain())
+            return;
+    }
     views4_output_density(quad.outDensity, "replay compose");
     uint32_t outIndex = 0;
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -429,10 +436,10 @@ static void replay_focus_chain(XrSession session) {
     quad.focusPending = {};
     quad.focusW = quad.focusWantW;
     quad.focusH = quad.focusWantH;
-    const D3D12_RESOURCE_DESC out = quad.outImages.empty() ? D3D12_RESOURCE_DESC{} : quad.outImages[0]->GetDesc();
     logf("views4 d3d12: focus_layer: focus views' swapchain %p %ux%u (%u images, RGBA8 sRGB, alpha per focus_layer_alpha); "
-         "the %llux%u output chain unused while it runs",
-         static_cast<void*>(chain), info.width, info.height, count, static_cast<unsigned long long>(out.Width), out.Height);
+         "the %ux%u output chain %s",
+         static_cast<void*>(chain), info.width, info.height, count, quad.outInfo.width, quad.outInfo.height,
+         quad.outChain ? "made, unused while it runs" : "not made (only if a frame must be composed)");
 }
 
 // The game's eye image is composed (views4_compose, replay_compose) before the runtime gets it back.

@@ -525,6 +525,12 @@ struct Quad {
     uint32_t appAcquired = 0;
     XrSwapchain outChain = XR_NULL_HANDLE;  // this layer's double-wide output
     std::vector<ID3D12Resource*> outImages;
+    // focus_layer on ACE's API path: the output chain isn't made at adoption (nothing is composed at native size; about
+    // 1 GB of VRAM at a Pimax's density), but at the first frame that must be composed (the helmet on, the focus layer
+    // failed): quad_output_chain, from ACE's chain's description and session kept here.
+    bool outDeferred = false;
+    XrSession outSession = XR_NULL_HANDLE;
+    XrSwapchainCreateInfo outInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     PendingImage outPending;  // outChain's image left acquired by a timed-out wait
     ID3D12Device* device = nullptr;
     ID3D12CommandQueue* queue = nullptr;
