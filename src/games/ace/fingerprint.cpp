@@ -1,4 +1,4 @@
-// fingerprint_gate.h: the gate at run time. fingerprint.h holds what is compared (pure); here, where the facts come from
+﻿// fingerprint_gate.h: the gate at run time. fingerprint.h holds what is compared (pure); here, where the facts come from
 // (the exe, the stereo flag scan, ACE's root signatures as it makes them), the log, and a failure remembered per exe.
 #include "fingerprint_gate.h"
 
@@ -225,7 +225,10 @@ bool ace_fingerprints_start(const wchar_t* ini, std::string* why) {
         if (forced == ace_fp::kStereoFlag)
             record(ace_fp::kStereoFlag, false, "single_pass_stereo", false);
         else
-            record(ace_fp::kStereoFlag, stereo, stereo ? stereoWhy : "single_pass_stereo: " + stereoWhy, true);
+            // (ACE 0.10's setting off, or its file unread: the player's setting, not the build: never remembered, so the
+            // next launch after turning it on runs)
+            record(ace_fp::kStereoFlag, stereo, stereo ? stereoWhy : "single_pass_stereo: " + stereoWhy,
+                   !ace_single_pass_stereo_is_setting());
     }
     const bool ok = !gate.closed();
     if (why && !ok) {
@@ -382,7 +385,7 @@ void ace_fingerprint_log_root(ID3D12RootSignature* root, const char* label) {
             }
         }
     ReleaseSRWLockShared(&lock);
-    logf("ace root signature %p (%s):%s", static_cast<void*>(root), label, text.empty() ? " not read (made before the hook)" : text.c_str());
+    logd("ace root signature %p (%s):%s", static_cast<void*>(root), label, text.empty() ? " not read (made before the hook)" : text.c_str());
 }
 void ace_fingerprint_pass_constants(bool ok, const std::string& why) {
     AcquireSRWLockExclusive(&lock);

@@ -1,4 +1,4 @@
-// Assetto Corsa EVO's identity (../game.h). The build below is the one Sim-QVFR was tested on: a label in the log and the
+﻿// Assetto Corsa EVO's identity (../game.h). The build below is the one Sim-QVFR was tested on: a label in the log and the
 // launcher's checks. Whether QVFR runs on another build is decided by its fingerprints at the start (fingerprint.h).
 #pragma once
 
@@ -8,7 +8,9 @@
 
 namespace ace {
 
-inline constexpr const char* kBuilds[] = {"ab11fc2a35ef9c2c61c6e0bcbdeb755b0d7787d101c3fdebfee12df3eadedbcb"};
+// 0.9 (2026-11), 0.10 (2026-12-09: the API path's headset runs, parity1/2)
+inline constexpr const char* kBuilds[] = {"ab11fc2a35ef9c2c61c6e0bcbdeb755b0d7787d101c3fdebfee12df3eadedbcb",
+                                          "182ac4960e9fddda4cd1bc4b1231583c276436e4f5f40957e365cfdafa19f4e4"};
 
 inline constexpr simqvfr::games::GameInfo kGame = {
     "ace", L"Assetto Corsa EVO", L"ACE", L"AssettoCorsaEVO.exe", L"Assetto Corsa EVO", L"", L"3058630", L"-vr",

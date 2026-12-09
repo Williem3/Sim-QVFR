@@ -1,4 +1,4 @@
-// sim-qvfr.ini at the start of a session: the experiment, the live keys, the crop, views4's sizes, runtime.ini.
+﻿// sim-qvfr.ini at the start of a session: the experiment, the live keys, the crop, views4's sizes, runtime.ini.
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -266,7 +266,11 @@ void load_experiment() {
                     logf("experiment: ACE's QVFR off for this launch (fingerprint %s): running as mode=off (ini mode=%ls)",
                          why.c_str(), mode);
                     experiment.aceFingerprintOff = true;
-                    games::qvfr_off(games::QvfrOffReason::GameBuild, ("ACE fingerprint " + why).c_str());  // the notice
+                    // ACE 0.10's Single pass stereo off: a setting to turn on, not a build to wait for (stereo_flag.cpp's
+                    // refusal names it so)
+                    const bool setting = why.find("Single pass stereo video setting is off") != std::string::npos;
+                    games::qvfr_off(setting ? games::QvfrOffReason::GameSetting : games::QvfrOffReason::GameBuild,
+                                    ("ACE fingerprint " + why).c_str());  // the notice
                 } else {
                     logf("experiment: %ls's QVFR off for this launch (its mod: %s): running as mode=off (ini mode=%ls)",
                          game->info()->name, why.c_str(), mode);

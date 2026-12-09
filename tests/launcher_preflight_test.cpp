@@ -1,4 +1,4 @@
-// Offline check of the launcher's launch checks (preflight.h): the game build, Steam and the game, Cheeky's loader left behind,
+﻿// Offline check of the launcher's launch checks (preflight.h): the game build, Steam and the game, Cheeky's loader left behind,
 // runtime and layer, OpenXR Toolkit's place and Turbo mode, eye tracking, and the files' hashes.
 #include "launcher_test_kit.h"
 
@@ -269,6 +269,29 @@ int SIM_QVFR_TEST_MAIN() {
             in.launchExeFound = true;
         }
         simqvfr::games::set_launcher_game(ace::kGame);
+        {
+            // ACE 0.10's Single pass stereo (vr.videosettings): off holds the launch back; with the game's quad views on,
+            // a warning (its own quad views run instead); on or unknown, no check.
+            PreflightInput a = in;
+            a.build = BuildState::Supported;
+            check(!find(preflight_checks(a), "ace_single_pass_stereo"), "preflight: ACE's settings unknown: no stereo check");
+            a.aceSinglePassStereo = 1;
+            check(!find(preflight_checks(a), "ace_single_pass_stereo"), "preflight: ACE's Single pass stereo on: no check");
+            a.aceSinglePassStereo = 0;
+            a.aceQuadViews = 0;
+            std::vector<Check> sps = preflight_checks(a);
+            const Check* off = find(sps, "ace_single_pass_stereo");
+            check(off && off->tone == CheckTone::Bad && off->confirm &&
+                      off->detail.find(L"turn on Single pass stereo") != std::wstring::npos,
+                  "preflight: ACE's Single pass stereo off: held back, how to turn it on");
+            a.aceQuadViews = 1;
+            sps = preflight_checks(a);
+            off = find(sps, "ace_single_pass_stereo");
+            check(off && off->tone == CheckTone::Warn && !off->confirm && off->detail.find(L"own quad views") != std::wstring::npos,
+                  "preflight: ACE's Single pass stereo off with its quad views on: a warning, the game's own route named");
+            a.mode = LaunchMode::Off;
+            check(!find(preflight_checks(a), "ace_single_pass_stereo"), "preflight: mode=off: no stereo check");
+        }
         write_file((folder / "valve_openvr.dll").wstring(), std::string("MZ...OpenVR Loader DLL...Valve"));
         write_file((folder / "oc_openvr.dll").wstring(), std::string("MZ...OpenComposite...runtime"));
         check(open_composite((folder / "valve_openvr.dll").wstring()) == OpenComposite::Valve &&

@@ -1,4 +1,4 @@
-// sim-qvfr-launcher: starts the chosen game (src/games) in VR with the Sim-QVFR layer for this launch
+﻿// sim-qvfr-launcher: starts the chosen game (src/games) in VR with the Sim-QVFR layer for this launch
 // only, nearest the game and above every implicit layer it can move (launch_plan.h). Settings come
 // from sim-qvfr.ini next to the launcher; [launcher] holds the launcher's own:
 //   game=       the game to launch: ace (default) or acc (games/<id>/game.h)
@@ -23,6 +23,7 @@
 //                                            then takes out the layers registered for it (explicit_layers.h)
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <string>
@@ -31,9 +32,11 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 
 #include "../engine/nvapi_gpus.h"
+#include "../games/ace/vr_settings.h"
 #include "../games/game.h"
 #include "../ini.h"
 #include "../lang.h"
@@ -992,6 +995,34 @@ void choose_launcher_game() {
         games::set_launcher_game(*game);
 }
 
+// ACE 0.10's Single pass stereo and quad views from Saved Games\ACE\vr.videosettings (as the layer reads them,
+// games/ace/stereo_flag.cpp); -1 each when the file isn't there or isn't read.
+static void ace_vr_settings(int& singlePassStereo, int& quadViews) {
+    singlePassStereo = quadViews = -1;
+    PWSTR saved = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &saved)) || !saved) {
+        CoTaskMemFree(saved);
+        return;
+    }
+    const fs::path path = fs::path(saved) / L"ACE" / L"vr.videosettings";
+    CoTaskMemFree(saved);
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec || size == 0 || size > (1u << 20))
+        return;
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f)
+        return;
+    const size_t got = fread(bytes.data(), 1, bytes.size(), f);
+    fclose(f);
+    const ace_vr::VrSettings vr = ace_vr::parse(bytes.data(), got);
+    if (!vr.parsed)
+        return;
+    singlePassStereo = vr.singlePassStereo == 1 ? 1 : 0;  // (not in the file: the protobuf default, off)
+    quadViews = vr.quadViews == 1 ? 1 : 0;
+}
+
 PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
     const std::wstring ini = settings_path();
     PreflightInput in;
@@ -1039,6 +1070,8 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
     }
     in.layers = launcher_layer_plan();
     in.toolkitTurbo = exe.empty() ? -1 : toolkit_turbo(exe);
+    if (std::strcmp(games::launcher_game().id, "ace") == 0)
+        ace_vr_settings(in.aceSinglePassStereo, in.aceQuadViews);
     {
         const Settings settings = load_settings(ini);
         in.eyeTracked = settings.eyeTracking;

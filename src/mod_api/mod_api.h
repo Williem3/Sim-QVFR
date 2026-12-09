@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT. Part of the Sim-QVFR mod SDK (its LICENSE); the rest of Sim-QVFR is PolyForm
+﻿/* SPDX-License-Identifier: MIT. Part of the Sim-QVFR mod SDK (its LICENSE); the rest of Sim-QVFR is PolyForm
  * Noncommercial 1.0.0. Copyright (c) 2026 Williem3. */
 /* Sim-QVFR's game-mod ABI: the one contract between the core (sim-qvfr.dll,
  * the OpenXR layer) and a game mod (sim-qvfr-<game>.dll), first-party or not.
@@ -189,6 +189,7 @@ enum { SQVFR_LOG_INFO = 0, SQVFR_LOG_DEBUG = 1 };
 /* SqvfrHost::qvfr_off's reason */
 #define SQVFR_QVFR_OFF_GAME_BUILD 0 /* the game's build isn't one the mod runs on (an update) */
 #define SQVFR_QVFR_OFF_RENDERING 1  /* the build was accepted, but the game draws in a way the mod doesn't follow */
+#define SQVFR_QVFR_OFF_GAME_SETTING 2 /* a game setting the mod needs is off (the player turns it on, restarts) */
 /* SqvfrHost::qvfr_off_test's `when` */
 #define SQVFR_QVFR_OFF_TEST_START 0
 #define SQVFR_QVFR_OFF_TEST_RUNNING 1

@@ -1,4 +1,4 @@
-// Launch checks: what would stop Sim-QVFR working at the next launch, found before it, each with
+﻿// Launch checks: what would stop Sim-QVFR working at the next launch, found before it, each with
 // what to do about it (the launcher's Launch checks pane and its action bar badge). The checks are
 // pure (preflight_checks); the scans that gather their input are the small Windows functions below
 // and launcher_preflight (main.cpp).
@@ -69,6 +69,9 @@ struct PreflightInput {
     std::vector<std::wstring> cheekyLoaders;  // Cheeky's loader DLLs in the game folder
     LayerPlan layers;      // the launch's layers (plan_layers)
     int toolkitTurbo = -1; // OpenXR Toolkit's Turbo mode for ACE: 1 on, 0 off, -1 not set (or no Toolkit)
+    // ACE 0.10's VR video settings (Saved Games\ACE\vr.videosettings, games/ace/vr_settings.h): Single pass stereo and
+    // quad views, 1 on, 0 off, -1 unknown (another game, no file yet, a format not read).
+    int aceSinglePassStereo = -1, aceQuadViews = -1;
     bool turbo = false;    // Sim-QVFR's own Turbo mode ([cpu] turbo, layer/turbo.h)
     bool eyeTracked = true;
     EyeTracker eyeTracker = EyeTracker::Unknown;
