@@ -422,6 +422,21 @@ float4 FocusLayerPS(V v) : SV_Target {
         color = focus_sample(focusTex, uv, focusSrc, size, w);
     }
     color.rgb = color_grade(color.rgb);  // only with the periphery graded too (the layer zeroes it otherwise)
+    // focus_layer_alpha 7: no copy of the periphery at all. The focus picture alone, the feather purely in alpha,
+    // premultiplied in sRGB-encoded values (the runtime's blend, run 7): the runtime cross-fades it over its own
+    // periphery, so no filter or lens-fringe difference between two copies of the periphery can show, and the edge
+    // reaches alpha 0.
+    if (mode > 6.5) {
+        float aw = saturate(e / max(params.x, 1e-4));
+        aw = aw * aw * (3 - 2 * aw);
+        float3 c = saturate(color.rgb);
+        if (e >= 0 && e < params.y) {
+            c = saturate(border_color().rgb);
+            aw = 1;
+        }
+        const float3 p = aw * (c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055);
+        return float4(p <= 0.04045 ? p / 12.92 : pow((p + 0.055) / 1.055, 2.4), aw);
+    }
     if (viewTan.x > 0.5) {
         // Where this texel lies in the outer view.
         const float2 t = a.xy / max(-a.z, 1e-6);

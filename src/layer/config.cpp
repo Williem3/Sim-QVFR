@@ -321,15 +321,16 @@ void load_experiment() {
             static_cast<float>(std::min(20u, GetPrivateProfileIntW(L"experiment", L"focus_layer_edge", 3, ini.c_str()))) /
             100.0f;
         experiment.focusLayerAlpha =
-            static_cast<int>(std::min(6u, GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 2, ini.c_str())));
+            static_cast<int>(std::min(7u, GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 2, ini.c_str())));
         const int alphaMode = experiment.focusLayerAlpha.load();
-        static const char* const kAlphaModes[7] = {"unpremultiplied (the layer's flag set)",
+        static const char* const kAlphaModes[8] = {"unpremultiplied (the layer's flag set)",
                                                    "premultiplied in linear light",
                                                    "premultiplied in sRGB-encoded values",
                                                   "DIAGNOSTIC: the box our copy of the periphery, opaque",
                                                   "DIAGNOSTIC: the focus layer invisible (alpha 0)",
                                                   "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied linear",
-                                                  "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded"};
+                                                  "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded",
+                                                  "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)"};
         logf("experiment: focus_layer_edge=%.0f%%: the focus layer's outer edge fades out over the periphery's colour; "
              "focus_layer_alpha=%d: alpha %s (Ctrl+Alt+A cycles it)%s",
              experiment.focusLayerEdge * 100, alphaMode, kAlphaModes[alphaMode],
