@@ -12,7 +12,6 @@
       "Read(./Testing/**)",
       "Read(./.vs/**)",
       "Read(./.idea/**)",
-      "Read(./.claude/worktrees/**)",
 
       "Read(**/*.obj)",
       "Read(**/*.pdb)",
