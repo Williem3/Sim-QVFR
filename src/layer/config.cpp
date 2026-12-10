@@ -128,7 +128,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.focusQuadDistance = read_focus_quad_distance(ini);
     {
         const UINT alpha = GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 99, ini);
-        l.focusLayerAlpha = alpha <= 8 ? static_cast<int>(alpha) : -1;
+        l.focusLayerAlpha = alpha <= 9 ? static_cast<int>(alpha) : -1;
     }
     l.focusMask = ini_flag(ini, kFocusMask);
     l.focusMaskMargin = ini_int(ini, kFocusMaskMargin);
@@ -209,6 +209,23 @@ bool native_quad_wanted(std::string* why) {
     if (why)
         *why = "auto";
     return true;
+}
+
+bool focus_tail_wanted(std::string* why) {
+    const std::wstring ini = experiment_ini();
+    // The same keys load_experiment() reads later (the instance, and so the chain below it, comes first).
+    const bool asked = GetPrivateProfileIntW(L"quad", L"focus_layer_on", 0, ini.c_str()) != 0;
+    const bool quads = GetPrivateProfileIntW(L"experiment", L"focus_layer", 99, ini.c_str()) == 2;
+    const char* reason = nullptr;
+    if (GetPrivateProfileIntW(L"experiment", L"focus_layer_tail", 1, ini.c_str()) == 0)
+        reason = "off ([experiment] focus_layer_tail=0): the focus layer passes through the layers below as before";
+    else if (!asked)
+        reason = "the focus layer isn't on ([quad] focus_layer_on=0)";
+    else if (quads)
+        reason = "the focus views go out as quad layers ([experiment] focus_layer=2), which the layers below pass on";
+    if (why)
+        *why = reason ? reason : "the focus layer is on";
+    return reason == nullptr;
 }
 
 void load_experiment() {
@@ -365,9 +382,9 @@ void load_experiment() {
             100.0f;
         const UINT alphaIni = GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 99, ini.c_str());
         experiment.focusLayerAlphaAuto = alphaIni == 99;  // unset: by the runtime at xrCreateSession
-        experiment.focusLayerAlpha = static_cast<int>(experiment.focusLayerAlphaAuto ? 8u : std::min(8u, alphaIni));
+        experiment.focusLayerAlpha = static_cast<int>(experiment.focusLayerAlphaAuto ? 8u : std::min(9u, alphaIni));
         const int alphaMode = experiment.focusLayerAlpha.load();
-        static const char* const kAlphaModes[9] = {"unpremultiplied (the layer's flag set)",
+        static const char* const kAlphaModes[10] = {"unpremultiplied (the layer's flag set)",
                                                    "premultiplied in linear light",
                                                    "premultiplied in sRGB-encoded values",
                                                   "DIAGNOSTIC: the box our copy of the periphery, opaque",
@@ -375,7 +392,8 @@ void load_experiment() {
                                                   "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied linear",
                                                   "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded",
                                                   "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)",
-                                                  "the focus alone, feather in alpha, premultiplied in linear light (no periphery copy)"};
+                                                  "the focus alone, feather in alpha, premultiplied in linear light (no periphery copy)",
+                                                  "the focus alone, feather in alpha, unpremultiplied with the layer's flag set (no periphery copy)"};
         logf("experiment: focus_layer_edge=%.0f%%: the focus layer's outer edge fades out over the periphery's colour; "
              "focus_layer_alpha=%d%s: alpha %s %s%s",
              experiment.focusLayerEdge * 100, alphaMode,

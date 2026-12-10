@@ -24,6 +24,7 @@
 #include "quad/output_density.h"
 #include "xr.h"
 #include "dev_build.h"
+#include "layer/focus_tail.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
 #include "layer/views4_internal.h"
@@ -177,7 +178,7 @@ void framegen_record(uint32_t index, const EyeComposition (&eyes)[2]) {
 // (views4_submit); false: composed as without focus_layer (the chain not made yet, the helmet on, a failure).
 bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_RESOURCE_STATES focusState,
                         const EyeComposition (&eyes)[2], float eyeX, float eyeY) {
-    if (!experiment.focusLayer || quad.focusFailed)
+    if (!experiment.focusLayer || quad.focusFailed || focus_layer_given_up())
         return false;
     if (eyes[0].helmet > 0 || eyes[1].helmet > 0) {
         if (!quad.layerHelmetLogged) {
@@ -257,7 +258,7 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
     }
     images->gpu_scope(true);
     // Modes 0-6 blend into the focus layer's edge from a copy of the periphery (FocusLayerPS's outerTex: ACE's image,
-    // the live region per eye as composing reads it); 7-8 (the runtime's own blend, the default) need none. Ctrl+Alt+A
+    // the live region per eye as composing reads it); 7-9 (the runtime's own blend, the default) need none. Ctrl+Alt+A
     // in a development build cycles them live, as for LMU and ACC.
     bool outerOk = true;
     if (alphaMode < 7)
@@ -460,7 +461,8 @@ void replay_compose() {
     if (!quad.outChain) {
         // focus_layer without its output chain: made now only for a frame that must be composed (the helmet on, the
         // focus layer failed or off); until its own swapchain is made (a frame or two), ACE's eyes go out as drawn.
-        const bool compose = quad.focusFailed || !experiment.focusLayer || eyes[0].helmet > 0 || eyes[1].helmet > 0;
+        const bool compose = quad.focusFailed || focus_layer_given_up() || !experiment.focusLayer || eyes[0].helmet > 0 ||
+                             eyes[1].helmet > 0;
         if (!compose || !quad_output_chain())
             return;
     }
@@ -577,7 +579,8 @@ void layer_gpu_scope(bool ours) {
 }
 
 static void replay_focus_chain(XrSession session) {
-    if (!experiment.focusLayer || !experiment.replayCompose || quad.focusFailed || !quad.focusWantW || !quad.focusWantH)
+    if (!experiment.focusLayer || !experiment.replayCompose || quad.focusFailed || focus_layer_given_up() ||
+        !quad.focusWantW || !quad.focusWantH)
         return;
     if (quad.focusChain && quad.focusWantW <= quad.focusW && quad.focusWantH <= quad.focusH)
         return;
@@ -594,7 +597,12 @@ static void replay_focus_chain(XrSession session) {
     info.width = 2 * quad.focusWantW;
     info.height = quad.focusWantH;
     XrSwapchain chain = XR_NULL_HANDLE;
-    XrResult r = next.CreateSwapchain(session, &info, &chain);
+    XrResult r;
+    {
+        // The focus layer's own: on the runtime itself when its tail is linked (layer/focus_tail.h).
+        const FocusChainScope focusChain;
+        r = next.CreateSwapchain(session, &info, &chain);
+    }
     uint32_t count = 0;
     if (XR_SUCCEEDED(r))
         r = next.EnumerateSwapchainImages(chain, 0, &count, nullptr);
@@ -734,16 +742,17 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         static bool held = false;
         const bool down = key_held(KeyCombo{'A', true, true, false});
         if (down && !held) {
-            const int nextMode = (experiment.focusLayerAlpha.load() + 1) % 9;
+            const int nextMode = (experiment.focusLayerAlpha.load() + 1) % 10;
             experiment.focusLayerAlpha = nextMode;
-            static const char* const kModes[9] = {"unpremultiplied (the layer's flag set)", "premultiplied in linear light",
+            static const char* const kModes[10] = {"unpremultiplied (the layer's flag set)", "premultiplied in linear light",
                                                   "premultiplied in sRGB-encoded values",
                                                   "DIAGNOSTIC: the box our copy of the periphery, opaque",
                                                   "DIAGNOSTIC: the focus layer invisible (alpha 0)",
                                                   "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied linear",
                                                   "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded",
                                                   "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)",
-                                                  "the focus alone, feather in alpha, premultiplied in linear light (no periphery copy)"};
+                                                  "the focus alone, feather in alpha, premultiplied in linear light (no periphery copy)",
+                                                  "the focus alone, feather in alpha, unpremultiplied with the layer's flag set (no periphery copy)"};
             logf("live: focus_layer_alpha=%d: alpha %s (Ctrl+Alt+A)", nextMode, kModes[nextMode]);
         }
         held = down;
@@ -811,7 +820,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 projections.back().views = copy.data();
                 layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
                 focusLayer.layerFlags = proj->layerFlags | XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-                if (alphaMode == 0)
+                if (alphaMode == 0 || alphaMode == 9)
                     focusLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
                 else
                     focusLayer.layerFlags &= ~static_cast<XrCompositionLayerFlags>(XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
@@ -886,7 +895,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 if (layered && !quadViews) {
                     // The same space and flags as the game's layer, blended over it by its (unpremultiplied) alpha.
                     focusLayer.layerFlags = proj->layerFlags | XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-                    if (alphaMode == 0)  // FocusLayerPS's faded edge, unpremultiplied
+                    if (alphaMode == 0 || alphaMode == 9)  // FocusLayerPS's faded edge, unpremultiplied
                         focusLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
                     else
                         focusLayer.layerFlags &= ~static_cast<XrCompositionLayerFlags>(XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
@@ -964,7 +973,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
             if (layeredColumns) {  // as for separate views above: the game's space and flags, alpha per alphaMode
                 focusLayer.layerFlags = proj->layerFlags | XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-                if (alphaMode == 0)  // FocusLayerPS's faded edge, unpremultiplied
+                if (alphaMode == 0 || alphaMode == 9)  // FocusLayerPS's faded edge, unpremultiplied
                     focusLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
                 else
                     focusLayer.layerFlags &= ~static_cast<XrCompositionLayerFlags>(XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);

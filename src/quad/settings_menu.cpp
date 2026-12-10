@@ -67,8 +67,8 @@ constexpr Spec kSpecs[] = {
     spec_of(MenuItem::EyeOff, I18N(L"Eye off"), kEyeOff),  // [quad] eye_off: none, left, right
     // Steps of kFocusQuadDistances.
     {MenuItem::FocusQuadDistance, I18N(L"Focus quad distance"), 0, kFocusQuadSteps - 1, 1},
-    // [experiment] focus_layer_alpha (with focus_layer on): the focus layer's edge modes 0-8.
-    {MenuItem::FocusLayerEdge, I18N(L"Focus layer edge"), 0, 8, 1},
+    // [experiment] focus_layer_alpha (with focus_layer on): the focus layer's edge modes 0-9.
+    {MenuItem::FocusLayerEdge, I18N(L"Focus layer edge"), 0, 9, 1},
     spec_of(MenuItem::Width, I18N(L"Focus width"), kFocusPercent),
     spec_of(MenuItem::Height, I18N(L"Focus height"), kFocusHeightPercent),
     spec_of(MenuItem::Feather, I18N(L"Feather"), kFeatherPercent),
@@ -912,7 +912,7 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.stock = ini_flag(ini, kStock);
     v.focusQuadStep = focus_quad_step(read_focus_quad_distance(ini));
     v.focusLayerAlpha =  // (unset: the runtime picks it at the session's start; shown as 7, Pimax's)
-        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 7, ini)), 0, 8);
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 7, ini)), 0, 9);
     v.dlss = read_dlss_settings(ini);
     v.nr = read_nr_settings(ini);
     return v;
@@ -923,7 +923,7 @@ bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetai
                        bool focusLayer) {
     bool ok = true;
     if (focusLayer)
-        ok &= write(ini, L"experiment", L"focus_layer_alpha", std::clamp(v.focusLayerAlpha, 0, 8));
+        ok &= write(ini, L"experiment", L"focus_layer_alpha", std::clamp(v.focusLayerAlpha, 0, 9));
     if (showcase)
         ok &= write(ini, kStock, v.stock ? 1 : 0);
     if (textureMatch)
@@ -1559,12 +1559,12 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = std::to_wstring(focus_quad_metres(v.focusQuadStep)) + L" m";
         else if (items[i] == MenuItem::FocusLayerEdge) {
             // [experiment] focus_layer_alpha's modes, numbered as in the log ("focus_layer_alpha=N")
-            static const wchar_t* const kEdgeModes[9] = {
+            static const wchar_t* const kEdgeModes[10] = {
                 I18N(L"Unpremultiplied"),       I18N(L"Premultiplied, linear"), I18N(L"Premultiplied, sRGB"),
                 I18N(L"Test: periphery copy"),  I18N(L"Test: hidden"),          I18N(L"Test: half, linear"),
                 I18N(L"Test: half, sRGB"),      I18N(L"Focus alone, feather in alpha"),
-                I18N(L"Focus alone, linear")};
-            const int mode = std::clamp(v.focusLayerAlpha, 0, 8);
+                I18N(L"Focus alone, linear"),   I18N(L"Focus alone, unpremultiplied")};
+            const int mode = std::clamp(v.focusLayerAlpha, 0, 9);
             line.value = std::to_wstring(mode) + L" " + w.t(kEdgeModes[mode]);
         } else if ((items[i] == MenuItem::Sharpening && v.sharpen == 0) ||
                  (items[i] == MenuItem::TextureMatch && v.textureMatch == 0))

@@ -427,6 +427,8 @@ float4 FocusLayerPS(V v) : SV_Target {
     // periphery, so no filter or lens-fringe difference between two copies of the periphery can show, and the edge
     // reaches alpha 0.
     // 8: the same premultiplied in linear light (a runtime that blends as OpenXR says: SteamVR).
+    // 9: the same not premultiplied at all, the layer's UNPREMULTIPLIED_ALPHA flag set (views4_submit): the runtime
+    // multiplies in whatever space it blends in, so the fade can't be darker or lighter than its own blend.
     if (mode > 6.5) {
         float aw = saturate(e / max(params.x, 1e-4));
         aw = aw * aw * (3 - 2 * aw);
@@ -435,6 +437,8 @@ float4 FocusLayerPS(V v) : SV_Target {
             c = saturate(border_color().rgb);
             aw = 1;
         }
+        if (mode > 8.5)
+            return float4(c, aw);
         if (mode > 7.5)
             return float4(c * aw, aw);
         const float3 p = aw * (c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055);

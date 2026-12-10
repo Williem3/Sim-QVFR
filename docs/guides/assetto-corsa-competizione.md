@@ -50,7 +50,9 @@ With ACC's DLSS on in its video settings (its quality setting doesn't matter), S
 - `focus_layer_alpha`: how the sharp area's edge is handed to the headset. Unset (default), it's picked for the
   headset's software: 7 on Pimax, 8 elsewhere (SteamVR). Both send the sharp picture alone with Feather as its fade,
   so the headset blends it over its own side vision with no coloured fringe.
-  0-6 are for headsets that blend layers differently and for diagnostics; the log says which one is on.
+  9 sends the same picture not premultiplied, with OpenXR's flag for that set, for headset software that fades 7 and
+  8 too dark or too light. 0-6 are for headsets that blend layers differently and for diagnostics; the log says which
+  one is on.
   `focus_layer_edge` (percent) only applies to modes 0-2.
 
 ## What's different with Sim-QVFR

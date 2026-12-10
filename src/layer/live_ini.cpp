@@ -182,7 +182,8 @@ void live_apply(const LiveSettings& l) {
         experiment.focusLayerAlphaIni = l.focusLayerAlpha;
         if (l.focusLayerAlpha >= 0 && experiment.focusLayerAlpha.exchange(l.focusLayerAlpha) != l.focusLayerAlpha)
             logf("live: focus_layer_alpha=%d: %s", l.focusLayerAlpha,
-                 l.focusLayerAlpha == 8   ? "the focus alone, feather in alpha, premultiplied in linear light"
+                 l.focusLayerAlpha == 9   ? "the focus alone, feather in alpha, unpremultiplied (the layer's flag set)"
+                 : l.focusLayerAlpha == 8 ? "the focus alone, feather in alpha, premultiplied in linear light"
                  : l.focusLayerAlpha == 7 ? "the focus alone, feather in alpha, premultiplied sRGB-encoded"
                  : l.focusLayerAlpha == 2 ? "premultiplied in sRGB-encoded values"
                  : l.focusLayerAlpha == 1 ? "premultiplied in linear light"

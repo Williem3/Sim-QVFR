@@ -20,6 +20,10 @@ std::wstring experiment_ini();
 // [experiment] native_quad_views (1, auto, the default; 0 off) in it: read before the instance exists, to ask for
 // XR_VARJO_quad_views. `why`: the reason, for the log.
 bool native_quad_wanted(std::string* why);
+// Whether the focus layer's tail (layer/focus_tail.h) is linked in at the end of the chain: [experiment]
+// focus_layer_tail (1, the default) with the focus layer asked for as a projection layer ([quad] focus_layer_on=1,
+// [experiment] focus_layer not 2). Read before the instance exists, like native_quad_wanted. `why`: for the log.
+bool focus_tail_wanted(std::string* why);
 void load_experiment();
 // Why the showcase's Stock can't run now (quad/showcase.h), null when it can: it is the whole native eye, so not with the
 // FOV crop on, nor on ACE's API path launched below the native size (ACE sizes its targets once).

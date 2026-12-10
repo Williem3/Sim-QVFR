@@ -2,6 +2,7 @@
 // create, enumerate and acquire hooks.
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cmath>
 #include <atomic>
 #include <mutex>
@@ -28,6 +29,7 @@
 #include "xr.h"
 #include "layer/frame_latency.h"
 #include "layer/xr_clock.h"
+#include "layer/focus_tail.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
 #include "layer/turbo.h"
@@ -208,8 +210,15 @@ static void focus_layer_alpha_for_runtime(XrInstance instance) {
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     const bool encoded = lower.find("pimax") != std::string::npos;
     experiment.focusLayerAlpha = encoded ? 7 : 8;
-    logf("focus_layer: blend for the runtime %s: mode %d, the focus alone with its feather in alpha, premultiplied %s",
-         known ? name.c_str() : "(unknown)", encoded ? 7 : 8,
+    // The runtime's exact name and version: what a report of a misplaced or oddly coloured focus area is sorted by.
+    char version[48] = "?";
+    if (known)
+        std::snprintf(version, sizeof(version), "%u.%u.%u", static_cast<unsigned>(XR_VERSION_MAJOR(properties.runtimeVersion)),
+                      static_cast<unsigned>(XR_VERSION_MINOR(properties.runtimeVersion)),
+                      static_cast<unsigned>(XR_VERSION_PATCH(properties.runtimeVersion)));
+    logf("focus_layer: blend for the runtime \"%s\" %s: mode %d, the focus alone with its feather in alpha, premultiplied "
+         "%s (the headset menu's Focus layer edge, or [experiment] focus_layer_alpha, picks another: 7, 8 or 9)",
+         known ? name.c_str() : "(unknown)", version, encoded ? 7 : 8,
          encoded ? "in sRGB-encoded values (Pimax blends those)" : "in linear light (as OpenXR says)");
 }
 
@@ -341,6 +350,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     clock_shutdown();
     eye_off_session_ended();
     submit_trace_session_ended();
+    focus_tail_session_ended();
     game->session_destroyed();
     dred_stop();
     d3d11_capture_stop();

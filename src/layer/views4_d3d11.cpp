@@ -23,6 +23,7 @@
 #include "quad/showcase.h"
 #include "engine/gpu_marks.h"
 #include "xr.h"
+#include "layer/focus_tail.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
 #include "layer/views4_internal.h"
@@ -232,7 +233,7 @@ bool v4d3d11_compositor_ready(int64_t format) {
 bool v4d3d11_focus_resources(XrSession session, uint32_t w, uint32_t h) {
     if (v4d3d11.focusChain)
         return true;
-    if (v4d3d11.focusFailed)
+    if (v4d3d11.focusFailed || (!nativeQuad.active && focus_layer_given_up()))
         return false;
     if (!w || !h)
         return false;  // not known yet: composed this frame, tried again at the next
@@ -244,7 +245,15 @@ bool v4d3d11_focus_resources(XrSession session, uint32_t w, uint32_t h) {
     info.width = 2 * w;
     info.height = h;
     XrSwapchain chain = XR_NULL_HANDLE;
-    XrResult r = next.CreateSwapchain(session, &info, &chain);
+    XrResult r;
+    if (nativeQuad.active) {
+        // A quad view session: the focus views are views 2-3 of the game's own layer, which goes down whole.
+        r = next.CreateSwapchain(session, &info, &chain);
+    } else {
+        // The focus layer's own: on the runtime itself when its tail is linked (layer/focus_tail.h).
+        const FocusChainScope focusChain;
+        r = next.CreateSwapchain(session, &info, &chain);
+    }
     uint32_t count = 0;
     if (XR_SUCCEEDED(r))
         r = next.EnumerateSwapchainImages(chain, 0, &count, nullptr);
@@ -942,7 +951,8 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     // focus_layer needs only the compositor; whether this frame is layered is known once its views are (below). The
     // output chain is made there too, before quad.mutex is taken (v4d3d11_resources takes it).
     const bool tryLayered =
-        focus && layered && (experiment.focusLayer || nativeQuad.active) && !v4d3d11.focusFailed;
+        focus && layered && (experiment.focusLayer || nativeQuad.active) && !v4d3d11.focusFailed &&
+        (nativeQuad.active || !focus_layer_given_up());
     if (layered)
         *layered = false;
     if (!v4d3d11_compositor_ready(it->second.format))

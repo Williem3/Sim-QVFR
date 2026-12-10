@@ -179,7 +179,7 @@ struct MenuValues {
     int eyeOff = 0;           // [quad] eye_off (a game with it): 0 both eyes on, 1 the left off, 2 the right (eye_off.h)
     bool stock = false;       // [quad] stock (a game with the showcase): Stock, else QVFR (showcase.h)
     int focusQuadStep = kFocusQuadSteps - 1;
-    int focusLayerAlpha = 7;  // [experiment] focus_layer_alpha 0-8 (7: the focus alone, the feather in alpha)  // [experiment] focus_quad_distance, as a step of kFocusQuadDistances
+    int focusLayerAlpha = 7;  // [experiment] focus_layer_alpha 0-9 (7: the focus alone, the feather in alpha)  // [experiment] focus_quad_distance, as a step of kFocusQuadDistances
     DlssSettings dlss;        // [dlss]: Sim-QVFR's own DLSS (a game with it: LMU; the DLSS page)
     NrSettings nr;            // [dlss_nr]: DLSS-NR on those views (the DLSS-NR page)
     // The outer views' kept share of the eye (percent; 100 without a crop).

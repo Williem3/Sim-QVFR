@@ -18,6 +18,7 @@
 #include "probe/cpp_exceptions.h"
 #include "probe/pix_capture.h"
 #include "xr.h"
+#include "layer/focus_tail.h"
 #include "layer/xr_clock.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
@@ -225,6 +226,14 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     if (!thisGame) {
         next = Dispatch{gipa};
         return own->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
+    }
+    // focus_layer's tail (layer/focus_tail.h): with focus_layer asked for and a layer between this one and the runtime,
+    // a second node of this layer's linked at the chain's end, so the focus layer reaches the runtime past the layers
+    // between. Only what goes down the chain changes: `own` stays the list the checks below read.
+    {
+        std::string tailWhy;
+        const bool tailWanted = focus_tail_wanted(&tailWhy);
+        nextLayerInfo.nextInfo = focus_tail_splice(own, tailWanted, tailWhy.c_str())->next;
     }
     // Quad views offered to the game (GameFeatures::quadViewsOffer, offered_quad.cpp): the launcher listed
     // XR_VARJO_quad_views in this launch's manifest; when the game enables it and the runtime doesn't offer it, it is
@@ -498,6 +507,10 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     SIMQVFR_LOAD(PathToString)
 #undef SIMQVFR_LOAD
     gipa(*instance, "xrGetVisibilityMaskKHR", reinterpret_cast<PFN_xrVoidFunction*>(&d.GetVisibilityMaskKHR));
+    // focus_layer's tail and safety net (layer/focus_tail.h): under every other wrapper of this layer's, so they all
+    // see the frame whole (the trace, the clean mirror, eye off, frame generation).
+    if (ok)
+        focus_tail_wrap_dispatch(d);
     if (ok && (experiment.views4 || experiment.measure)) {  // time what runs below this layer (report_cpu_times)
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);

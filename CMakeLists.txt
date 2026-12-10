@@ -334,7 +334,7 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
   src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
-  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp)
+  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp src/layer/focus_tail.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
@@ -1013,6 +1013,17 @@ sim_qvfr_test(mirror_share_test tests/mirror_share_test.cpp)
 target_compile_definitions(mirror_share_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(mirror_share_test PRIVATE d3d12 d3d11 dxgi)
 
+# Offline checks of the focus layer's tail (src/layer/focus_tail.h): its carry-over maths (tests/focus_tail_test.cpp),
+# and the tail itself on a fake chain with a Toolkit-like layer between and a fake runtime below
+# (tests/focus_tail_chain_test.cpp).
+sim_qvfr_test(focus_tail_test tests/focus_tail_test.cpp)
+target_include_directories(focus_tail_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(focus_tail_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(focus_tail_test PRIVATE /W4 /permissive- /utf-8)
+sim_qvfr_test(focus_tail_chain_test tests/focus_tail_chain_test.cpp)
+target_include_directories(focus_tail_chain_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(focus_tail_chain_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(focus_tail_chain_test PRIVATE /W4 /permissive- /utf-8)
 # Offline check of the gaze turn on ACE's row-vector view matrices (tests/focus_turn_test.cpp).
 sim_qvfr_test(focus_turn_test tests/focus_turn_test.cpp)
 target_include_directories(focus_turn_test PRIVATE src ${THIRD_PARTY}/openxr/include)
