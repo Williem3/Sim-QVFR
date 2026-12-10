@@ -269,6 +269,30 @@ int SIM_QVFR_TEST_MAIN() {
             in.launchExeFound = true;
         }
         simqvfr::games::set_launcher_game(ace::kGame);
+        {
+            // ACE 0.10's Single pass stereo (vr.videosettings): off holds the launch back; with the game's quad views on,
+            // a warning (its own quad views run instead); on or unknown, no check.
+            PreflightInput a = in;
+            a.build = BuildState::Supported;
+            check(!find(preflight_checks(a), "ace_single_pass_stereo"), "preflight: ACE's settings unknown: no stereo check");
+            a.aceSinglePassStereo = 1;
+            check(!find(preflight_checks(a), "ace_single_pass_stereo"), "preflight: ACE's Single pass stereo on: no check");
+            a.aceSinglePassStereo = 0;
+            a.aceQuadViews = 0;
+            std::vector<Check> sps = preflight_checks(a);
+            const Check* off = find(sps, "ace_single_pass_stereo");
+            check(off && off->tone == CheckTone::Warn && !off->confirm &&
+                      off->detail.find(L"turns it on") != std::wstring::npos && !find(sps, "ace_quad_views"),
+                  "preflight: ACE's Single pass stereo off: a note that Launch turns it on, nothing held back");
+            a.aceQuadViews = 1;
+            sps = preflight_checks(a);
+            const Check* quadViews = find(sps, "ace_quad_views");
+            check(quadViews && quadViews->tone == CheckTone::Warn && !quadViews->confirm &&
+                      quadViews->detail.find(L"turns them off") != std::wstring::npos,
+                  "preflight: ACE's quad views on: a note that Launch turns them off, nothing held back");
+            a.mode = LaunchMode::Off;
+            check(!find(preflight_checks(a), "ace_single_pass_stereo"), "preflight: mode=off: no stereo check");
+        }
         write_file((folder / "valve_openvr.dll").wstring(), std::string("MZ...OpenVR Loader DLL...Valve"));
         write_file((folder / "oc_openvr.dll").wstring(), std::string("MZ...OpenComposite...runtime"));
         check(open_composite((folder / "valve_openvr.dll").wstring()) == OpenComposite::Valve &&

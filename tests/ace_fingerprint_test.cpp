@@ -12,6 +12,7 @@
 
 #include "games/ace/fingerprint.h"
 #include "games/ace/fingerprint_gate.h"
+#include "games/ace/vr_settings.h"
 #include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
@@ -290,6 +291,48 @@ int SIM_QVFR_TEST_MAIN() {
         ace_fingerprints_reset_for_tests(true, ace_fp::kExe);
         created(fake_root(7), scene());
         check(ace_fingerprints_closed() && !ace_fingerprints_open(), "verified, forced exe: closed from the start");
+    }
+    {
+        // ACE 0.10's vr.videosettings: field 5 the VR message (pixel_density float 1, quad_views 13, single_pass_stereo
+        // 19), field 6 the major version.
+        const uint8_t on[] = {0x2A, 0x0A, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x68, 0x01, 0x98, 0x01, 0x01, 0x30, 0x04};
+        const ace_vr::VrSettings a = ace_vr::parse(on, sizeof(on));
+        check(a.parsed && a.singlePassStereo == 1 && a.quadViews == 1 && a.majorVersion == 4,
+              "vr settings: single pass stereo on, quad views on, version 4");
+        const uint8_t off[] = {0x2A, 0x05, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x30, 0x04};
+        const ace_vr::VrSettings b = ace_vr::parse(off, sizeof(off));
+        check(b.parsed && b.singlePassStereo == -1 && b.quadViews == -1, "vr settings: not in the file (off)");
+        const uint8_t cut[] = {0x2A, 0x0A, 0x0D, 0x00};
+        check(!ace_vr::parse(cut, sizeof(cut)).parsed, "vr settings: a cut file is not parsed");
+
+        // Single pass stereo turned on (the launcher at Launch): appended when absent, set in place when 0, nothing
+        // else changed; a file it can't read is left alone.
+        std::vector<uint8_t> out;
+        const uint8_t appended[] = {0x2A, 0x08, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x98, 0x01, 0x01, 0x30, 0x04};
+        check(ace_vr::with_single_pass_stereo(off, sizeof(off), out) &&
+                  out == std::vector<uint8_t>(appended, appended + sizeof(appended)) &&
+                  ace_vr::parse(out.data(), out.size()).singlePassStereo == 1 &&
+                  ace_vr::parse(out.data(), out.size()).majorVersion == 4,
+              "vr settings: single pass stereo appended when absent, the message's length re-encoded");
+        const uint8_t zero[] = {0x2A, 0x0A, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x68, 0x01, 0x98, 0x01, 0x00, 0x30, 0x04};
+        const uint8_t ours[] = {0x2A, 0x0A, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x68, 0x00, 0x98, 0x01, 0x01, 0x30, 0x04};
+        check(ace_vr::with_single_pass_stereo(zero, sizeof(zero), out) &&
+                  out == std::vector<uint8_t>(ours, ours + sizeof(ours)),
+              "vr settings: single pass stereo 0 set to 1 and quad views 1 set to 0, in place, the version kept");
+        const uint8_t quadNoStereo[] = {0x2A, 0x07, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x68, 0x01, 0x30, 0x04};
+        const uint8_t quadNoStereoOurs[] = {0x2A, 0x0A, 0x0D, 0x00, 0x00, 0xC8, 0x42, 0x68, 0x00, 0x98, 0x01, 0x01, 0x30, 0x04};
+        check(ace_vr::with_single_pass_stereo(quadNoStereo, sizeof(quadNoStereo), out) &&
+                  out == std::vector<uint8_t>(quadNoStereoOurs, quadNoStereoOurs + sizeof(quadNoStereoOurs)),
+              "vr settings: quad views off and single pass stereo appended in one change");
+        out.assign(3, 7);
+        check(!ace_vr::with_single_pass_stereo(cut, sizeof(cut), out) && out.size() == 3,
+              "vr settings: a file it can't read isn't changed");
+        // A long message: its length grows from one byte to two
+        std::vector<uint8_t> big = {0x2A, 0x7F, 0x0A, 0x7D};  // the message: field 1, 125 bytes (127 in all)
+        big.resize(big.size() + 0x7D, 0);
+        check(ace_vr::with_single_pass_stereo(big.data(), big.size(), out) && out[1] == 0x82 && out[2] == 0x01 &&
+                  ace_vr::parse(out.data(), out.size()).singlePassStereo == 1,
+              "vr settings: a 127-byte message grows to 130, its length re-encoded in two bytes");
     }
     return test_result();
 }

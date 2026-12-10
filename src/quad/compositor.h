@@ -99,6 +99,16 @@ public:
     // the frame's light (from the outer copy capture_outer made), then the pieces, premultiplied, with alpha
     // = how much of the scene they hide. False without pieces.
     bool draw_helmet_layer(ID3D12Resource* target, const HelmetLayerDraw& draw);
+    // focus_layer (ACE's API path): each eye's focus view from ocusImage (eye e's region its focusSource) drawn texel
+    // for texel into rects[e] (x, y, w, h) of 	arget (a kHelmetLayerFormat swapchain image in RENDER_TARGET state) by
+    // FocusLayerPS, the feather in alpha (eyes' viewTan: 1, the edge, texels per display pixel, the alpha mode in its
+    // tens). No outer copy needed (capture_outer isn't called).
+    bool draw_focus_layer(ID3D12Resource* focusImage, D3D12_RESOURCE_STATES focusState, ID3D12Resource* target,
+                          const EyeComposition (&eyes)[2], const int (&rects)[2][4]);
+    // focus_layer_periphery_upscale: each eye's region src[e] (u0, v0, du, dv of the outer copy capture_outer made) drawn
+    // enlarged into dst[e] (x, y, w, h) of 	arget (a kHelmetLayerFormat swapchain image in RENDER_TARGET state),
+    // Catmull-Rom (UpscalePS).
+    bool draw_periphery_upscale(ID3D12Resource* target, const float (&src)[2][4], const int (&dst)[2][4]);
     // The helmet's pieces: HelmetPieceSet (helmet_pieces.h); a load stalls the GPU once.
     // The helmet's light for the log (HelmetPieceSet): copied at the next composition with the helmet on.
     void request_light() override { lightWanted_ = true; }
@@ -112,6 +122,10 @@ public:
     // Development builds' census capture: all of each image (both eyes): -views, -focus, -output.
     bool save_census_captures(ID3D12Resource* views, ID3D12Resource* focus, D3D12_RESOURCE_STATES focusState,
                               ID3D12Resource* output, const std::wstring& prefix);
+    // All of image (in state, left so) as a PNG at path. Stalls the GPU (focus_layer's measuring capture).
+    bool save_image(ID3D12Resource* image, D3D12_RESOURCE_STATES state, const std::wstring& path) {
+        return ready_ && image && save_left_eye(image, state, path, 1);
+    }
     void shutdown();
 
 protected:
@@ -158,7 +172,7 @@ private:
     bool outerValid_ = false;
     // The helmet overlay: the frame's light along each eye's sides (4 x 2: left, right, top, bottom per
     // eye, blended over frames by lightPipeline_) and the optional image.
-    Com<ID3D12PipelineState> lightPipeline_, helmetLayerPipeline_;
+    Com<ID3D12PipelineState> lightPipeline_, helmetLayerPipeline_, focusLayerPipeline_, upscalePipeline_;
     Com<ID3D12Resource> light_;
     Com<ID3D12Resource> pieces_[3];  // the pieces' textures, HelmetPiece order
     bool lightFresh_ = true;

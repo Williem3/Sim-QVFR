@@ -61,6 +61,9 @@ XrResult XRAPI_CALL layerGetInstanceProcAddr(XrInstance instance, const char* na
     if (!name || !function)
         return XR_ERROR_VALIDATION_FAILURE;
     SIMQVFR_INTERCEPT(GetInstanceProcAddr)
+    // The game's quad view session translated first (offered_quad.cpp): the rest of the layer sees a stereo one.
+    if (offered_quad_intercept(name, function))
+        return XR_SUCCESS;
     if (next.EndFrame) {
         SIMQVFR_INTERCEPT(EnumerateViewConfigurationViews)
         SIMQVFR_INTERCEPT(CreateSession)
@@ -106,6 +109,13 @@ void log_layer_order(const XrApiLayerNextInfo* below) {
     if (!vectorxrBelow && GetModuleHandleW(L"XR_APILAYER_DIENERTECH_VECTORXR.dll"))
         log_line("VectorXR is loaded above this layer: its frame generation would see the game's four-view image; move "
                  "this layer above VectorXR (machine-wide registration, then VectorXR's layer order)");
+    // focus_layer hands the runtime two layers (periphery + focus); VectorXR's frame generation works on one composed
+    // image: composed as before while VectorXR is loaded (as for Sim-QVFR's own frame generation, config.cpp).
+    if (experiment.vectorXrLoaded && experiment.focusLayer) {
+        log_line("experiment: focus_layer off for this launch: VectorXR is loaded (its frame generation warps one "
+                 "composed image)");
+        experiment.focusLayer = 0;
+    }
 }
 
 // Whether the layer adds XR_EXT_eye_gaze_interaction to the game's instance (layerCreateApiLayerInstance).
@@ -215,6 +225,24 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         next = Dispatch{gipa};
         return own->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
     }
+    // Quad views offered to the game (GameFeatures::quadViewsOffer, offered_quad.cpp): the launcher listed
+    // XR_VARJO_quad_views in this launch's manifest; when the game enables it and the runtime doesn't offer it, it is
+    // this layer's alone, taken off what goes down. The runtime asked itself past the layers between (as native quad views
+    // do below), so a runtime that composes quad views keeps the game's request.
+    std::vector<const char*> gameNames;
+    XrInstanceCreateInfo gameInfo = *info;
+    {
+        const XrApiLayerNextInfo* bottom = own;
+        while (bottom->next)
+            bottom = bottom->next;
+        const bool runtimeOffers = extension_offered(bottom->nextGetInstanceProcAddr, true, XR_VARJO_QUAD_VIEWS_EXTENSION_NAME) ==
+                                   QuadOffer::Yes;
+        if (offered_quad_take(*thisGame, runtimeOffers, *info, gameNames)) {
+            gameInfo.enabledExtensionNames = gameNames.data();
+            gameInfo.enabledExtensionCount = static_cast<uint32_t>(gameNames.size());
+            info = &gameInfo;
+        }
+    }
     // Eye tracking needs XR_EXT_eye_gaze_interaction on the instance. ACE and X-Plane ask for it themselves; ACC
     // (through OpenComposite) doesn't, so its gaze worked only with a layer below that adds it (Cheeky, OpenXR Toolkit,
     // VectorXR), and failed with none (the eye gaze profile's bindings rejected, XR_ERROR_PATH_UNSUPPORTED). So the
@@ -270,8 +298,21 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
                   : extension_offered(runtimeGipa, true, XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
     bool tryClock = !gameClock && clockOffer == QuadOffer::Yes &&
                     GetPrivateProfileIntW(L"experiment", L"framegen", 0, experiment_ini().c_str()) != 0;
+    // [experiment] strip_varjo_foveated=1 (a test): the game's own XR_VARJO_foveated_rendering left off the instance (ACE asks
+    // for it though it renders without it: 'OpenXR Quad Views eye tracking ... wanted=false'), so the runtime never sees
+    // it enabled. To test whether the runtime's handling of a session with it (Pimax) moves focus_layer's layers.
+    const bool stripFoveated =
+        GetPrivateProfileIntW(L"experiment", L"strip_varjo_foveated", 0, experiment_ini().c_str()) != 0;
     const auto create = [&](bool withGaze, bool withQuad, bool withFoveated) {
-        std::vector<const char*> names(info->enabledExtensionNames, info->enabledExtensionNames + info->enabledExtensionCount);
+        std::vector<const char*> names;
+        for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+            if (stripFoveated && !withFoveated &&
+                std::strcmp(info->enabledExtensionNames[i], XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME) == 0) {
+                log_line("experiment: strip_varjo_foveated=1: the game's XR_VARJO_foveated_rendering left off the instance");
+                continue;
+            }
+            names.push_back(info->enabledExtensionNames[i]);
+        }
         if (tryClock)
             names.push_back(XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
         if (withGaze)
@@ -306,8 +347,8 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         if (XR_FAILED(r))
             tryClock = false;  // refused with it: as the game asked
     }
-    if (!quadAdded && !gazeAdded && !tryClock)
-        r = own->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
+    if (!quadAdded && !gazeAdded && !tryClock)  // as the game asked (less XR_VARJO_foveated_rendering with strip_varjo_foveated)
+        r = stripFoveated ? create(false, false, false) : own->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
     const bool clockAdded = tryClock && XR_SUCCEEDED(r);
     nativeQuad.extension = quadAdded;
     nativeQuad.foveated = foveatedAdded;
@@ -485,6 +526,10 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         native_quad_install(*instance, gipa);  // its wrappers below everything else of this layer's but eye off's
     else
         nativeQuad.extension = false;
+    if (ok)
+        offered_quad_install(*instance, gipa);  // the game's quad view session, translated above everything else
+    else
+        offeredQuad.active = false;
     return r;
 }
 

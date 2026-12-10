@@ -84,9 +84,11 @@ bool explicit_copy(const json::Value& manifest, const std::wstring& manifestPath
                    std::wstring& library);
 
 // Writes the run folder: this layer's explicit manifest (pointing at `layerLibrary`) and each moved
-// layer's copy, as <name>.json. False with `error` set on failure.
+// layer's copy, as <name>.json. False with `error` set on failure. `offerQuadViews` (GameFeatures::quadViewsOffer,
+// [experiment] quad_views_offer): the manifest lists XR_VARJO_quad_views, so the game sees it offered (the OpenXR
+// loader adds an enabled layer's instance_extensions to what it lists; layer/offered_quad.cpp runs it).
 bool write_run_folder(const std::wstring& folder, const std::wstring& layerManifest, const std::wstring& layerLibrary,
-                      const LayerPlan& plan, std::wstring& error);
+                      const LayerPlan& plan, std::wstring& error, bool offerQuadViews = false);
 
 // The variables this launch sets (name, value). `runtimeInfo`: where the layer reports the headset's
 // recommended size and eye tracking for the launcher window (SIM_QVFR_RUNTIME_INFO). `settings`: the

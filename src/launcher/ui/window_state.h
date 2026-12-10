@@ -191,7 +191,7 @@ enum Ctl {
     // (kModRemove0 + its index).
     kSettings, kModsOpenFolder, kModRemove0, kModRemoveLast = kModRemove0 + 7,
     // The Settings panel's System tray switches ([launcher] close_to_tray, tray_on_game_start; tray.cpp).
-    kCloseToTray, kTrayOnGameStart,
+    kCloseToTray, kTrayOnGameStart, kFocusLayerToggle,
     // Sim-QVFR's own mods' updates (mod_update.h): check them all, a mod's Install and Go back (+ its index).
     kModsCheck, kModsAdd, kGoStable, kImportSettings, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
     // A mod's Details… (its window over the Settings panel: pane_mods.cpp show_details).

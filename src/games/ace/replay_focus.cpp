@@ -24,7 +24,7 @@ namespace simqvfr::replay_detail {
 
 bool focus_compile() {
     ComPtr<ID3DBlob> code, errors;
-    if (FAILED(D3DCompile(kPatchShader, sizeof(kPatchShader) - 1, "focus-constants", nullptr, nullptr, "main", "cs_5_0", 0,
+    if (FAILED(D3DCompile(kPatchShader, sizeof(kPatchShader) - 1, "focus-constants", pass_rows_macros(), nullptr, "main", "cs_5_0", 0,
                           0, &code, &errors))) {
         logf("replay focus: the constants shader did not compile: %s",
              errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
@@ -63,13 +63,14 @@ bool focus_compile() {
         log_line("replay focus: constants buffer or fence failed");
         return false;
     }
+    const_dump_setup(focus.settings.constDump, focus.settings.constDumpFirst);
     for (int i = kRtvSlots - 1; i >= 0; --i) focus.freeRtv.push_back(i);
     for (int i = kDsvSlots - 1; i >= 0; --i) focus.freeDsv.push_back(i);
     {  // frameData with the focus tile grid
         ComPtr<ID3DBlob> frameCode, frameErrors;
         D3D12_COMPUTE_PIPELINE_STATE_DESC framePso{};
         framePso.pRootSignature = focus.patchRoot.Get();
-        if (SUCCEEDED(D3DCompile(kFrameShader, sizeof(kFrameShader) - 1, "focus-frame-data", nullptr, nullptr, "main", "cs_5_0",
+        if (SUCCEEDED(D3DCompile(kFrameShader, sizeof(kFrameShader) - 1, "focus-frame-data", pass_rows_macros(), nullptr, "main", "cs_5_0",
                                  0, 0, &frameCode, &frameErrors))) {
             framePso.CS = {frameCode->GetBufferPointer(), frameCode->GetBufferSize()};
             if (FAILED(device->CreateComputePipelineState(&framePso, IID_PPV_ARGS(&focus.framePso))))
@@ -86,7 +87,7 @@ bool focus_compile() {
         const D3D12_ROOT_SIGNATURE_DESC tyreDesc{2, tyreParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
         D3D12_RESOURCE_DESC tyreBuffer = buffer;
         tyreBuffer.Width = UINT64{kTyreSlots} * kTyreSlotBytes;
-        bool okTyre = SUCCEEDED(D3DCompile(kTyreRightShader, sizeof(kTyreRightShader) - 1, "tyre-right", nullptr, nullptr,
+        bool okTyre = SUCCEEDED(D3DCompile(kTyreRightShader, sizeof(kTyreRightShader) - 1, "tyre-right", pass_rows_macros(), nullptr,
                                            "main", "cs_5_0", 0, 0, &tyreCode, &tyreErrors)) &&
                       SUCCEEDED(D3D12SerializeRootSignature(&tyreDesc, D3D_ROOT_SIGNATURE_VERSION_1, &tyreBlob, &tyreErrors)) &&
                       SUCCEEDED(device->CreateRootSignature(0, tyreBlob->GetBufferPointer(), tyreBlob->GetBufferSize(),
@@ -180,7 +181,7 @@ bool focus_compile() {
         const D3D12_RESOURCE_DESC buf2{D3D12_RESOURCE_DIMENSION_BUFFER, 0, UINT64{kShadowSlots} * kShadowSlotBytes, 1, 1, 1,
                                        DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        if (FAILED(D3DCompile(kShadowShader, sizeof(kShadowShader) - 1, "focus-shadow", nullptr, nullptr, "main", "cs_5_0", 0,
+        if (FAILED(D3DCompile(kShadowShader, sizeof(kShadowShader) - 1, "focus-shadow", pass_rows_macros(), nullptr, "main", "cs_5_0", 0,
                               0, &code2, &errors2)) ||
             FAILED(D3D12SerializeRootSignature(&d2, D3D_ROOT_SIGNATURE_VERSION_1, &blob2, &errors2)) ||
             FAILED(device->CreateRootSignature(0, blob2->GetBufferPointer(), blob2->GetBufferSize(),
@@ -308,7 +309,7 @@ bool focus_compile() {
         const D3D12_RESOURCE_DESC buf6{D3D12_RESOURCE_DIMENSION_BUFFER, 0, UINT64{kPostSlots} * 512, 1, 1, 1,
                                        DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        bool ok6 = SUCCEEDED(D3DCompile(kPackShader, sizeof(kPackShader) - 1, "focus-pack", nullptr, nullptr, "main",
+        bool ok6 = SUCCEEDED(D3DCompile(kPackShader, sizeof(kPackShader) - 1, "focus-pack", pass_rows_macros(), nullptr, "main",
                                         "cs_5_0", 0, 0, &code6, &errors6)) &&
                    SUCCEEDED(D3D12SerializeRootSignature(&d6, D3D_ROOT_SIGNATURE_VERSION_1, &blob6, &errors6)) &&
                    SUCCEEDED(device->CreateRootSignature(0, blob6->GetBufferPointer(), blob6->GetBufferSize(),
@@ -1595,7 +1596,9 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     }
     l->SetComputeRoot32BitConstants(1, kPatchParams, params, 0);
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> passMine;
+    const_dump_poll();
     for (const D3D12_GPU_VIRTUAL_ADDRESS va : s.passConstants) {
+        const_dump_record(l, va, !mono);  // (replay_const_dump; patchPso set again after)
         const uint32_t slot = focus.nextSlot.fetch_add(1) % kSlots;
         if (sample && !mono) {  // the sample's eye centres come from a stereo list's constants (per-eye lists differ)
             uint32_t none = UINT32_MAX;
@@ -1654,6 +1657,9 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     }
     // frameData with the focus tile grid (tileCount: the stride of our tile lists), one copy per root-0 address.
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> constantsFrom = s.passConstants;
+    for (const D3D12_GPU_VIRTUAL_ADDRESS va : s.frameConstants)  // (replay_const_dump: ACE's frameData)
+        const_dump_record_kind(l, va, !mono, 1);
+    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> frameMine;
     if (focusTilesX) {
         l->SetPipelineState(focus.framePso.Get());
         const uint32_t grid[3] = {focusTilesX, focusTilesY, sceneDepthSrv};
@@ -1663,12 +1669,17 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
             const D3D12_GPU_VIRTUAL_ADDRESS mine = focus.constants->GetGPUVirtualAddress() + UINT64{slot} * kSlotBytes;
             l->SetComputeRootConstantBufferView(0, va);
             l->SetComputeRootUnorderedAccessView(2, mine);
-            l->Dispatch(2, 1, 1);
+            l->Dispatch(4, 1, 1);  // 256 rows (kFrameShader: the whole of 0.10's frameData)
             constantsFrom.push_back(va);
             slots.push_back(mine);
+            frameMine.push_back(mine);
         }
     }
     barrier(l, focus.constants.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    if (!passMine.empty())  // (replay_const_dump: our copies, as the focus draws read them)
+        const_dump_record_kind(l, passMine[0], !mono, 2);
+    if (!frameMine.empty())
+        const_dump_record_kind(l, frameMine[0], !mono, 3);
     // 2. Both focus views into the focus twins.
     const float fw = static_cast<float>(fwi), fh = static_cast<float>(fhi);
     const D3D12_VIEWPORT focusViews[2] = {{0, 0, fw, fh, 0, 1}, {fw, 0, fw, fh, 0, 1}};

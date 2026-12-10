@@ -32,6 +32,12 @@ bool ace_fingerprint_scene_root(ID3D12RootSignature* root);
 // pair (checked once). False: the gate is closed (this one, or another, failed): the caller leaves the call as ACE
 // made it.
 bool ace_fingerprint_pass(int kind, ID3D12RootSignature* root);
+// pass_constants (replay_const_dump.cpp): ACE's pass constants read back from the first stereo scene list, `ok` when
+// they are in the row layout in use (`why`: what was checked, and what didn't match).
+void ace_fingerprint_pass_constants(bool ok, const std::string& why);
+// A diagnostic: `root`'s layout as read at its creation (each parameter's kind; a table's ranges: type, count, register,
+// space), logged with `label`. Nothing when it was made before the hook.
+void ace_fingerprint_log_root(ID3D12RootSignature* root, const char* label);
 // Once a frame from the replay's frame end, frames since its start: scene_root_signature not seen within a while fails.
 void ace_fingerprints_frame_end(uint64_t framesSinceStart);
 // True once after the gate closed while running (the layer's notice, from its frame thread).

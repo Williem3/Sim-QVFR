@@ -229,6 +229,11 @@ bool D3D11Compositor::draw_focus_layer(ID3D11Texture2D* views, ID3D11Texture2D* 
     c->PSSetSamplers(0, 1, &sampler);
     c->PSSetShader(focusPs_.Get(), nullptr, 0);
     c->OMSetRenderTargets(1, &rtv, nullptr);
+    // The whole image to alpha 0 first: after a live shrink the texels past the new rects would keep the old, larger
+    // focus view, which a runtime's lens colour correction samples just past a rect's edge (LMU 2026-12-09: a colour
+    // fringe left at the old box's edge). As the D3D12 compositor does.
+    const float clear[4] = {0, 0, 0, 0};
+    c->ClearRenderTargetView(rtv, clear);
     bind_sources(srv);  // t1: the focus views' image
     for (int eye = 0; eye < 2; ++eye) {
         float constants[kComposeConstants] = {};

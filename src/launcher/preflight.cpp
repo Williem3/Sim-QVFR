@@ -198,6 +198,21 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         }
     }
 
+    // ACE 0.10: Sim-QVFR's own route needs the game's Single pass stereo (a VR video setting since 0.10); off, with the
+    // game's quad views off too, the layer turns QVFR off at the start (games/ace/stereo_flag.cpp). With quad views on,
+    // the game's own quad views run through the layer instead (offered_quad.cpp), without Sim-QVFR's own settings.
+    // Launch turns Single pass stereo on (main.cpp ace_turn_on_single_pass_stereo): a note, nothing held back.
+    if (method && in.aceSinglePassStereo == 0)
+        add("ace_single_pass_stereo", CheckTone::Warn, trf(L"Single pass stereo is off in {game}", {{L"game", shortName}}),
+            trf(L"Sim-QVFR needs it, and turns it on in {game}’s VR video settings when you press Launch. The "
+                L"settings file as it was is kept beside it.",
+                {{L"game", shortName}}));
+    if (method && in.aceQuadViews == 1)  // (Launch turns it off too: Sim-QVFR's own route, not the game's quad views)
+        add("ace_quad_views", CheckTone::Warn, trf(L"Quad views is on in {game}", {{L"game", shortName}}),
+            trf(L"{game}’s own quad views would run instead of Sim-QVFR’s. Sim-QVFR turns them off in its VR video "
+                L"settings when you press Launch. The settings file as it was is kept beside it.",
+                {{L"game", shortName}}));
+
     // The program that starts the game (GameInfo::launchExe), beside the exe the layer recognises: both are needed.
     if (!in.gameExe.empty() && game.launchExe && !in.launchExeFound) {
         Check& c = add("launch_exe", CheckTone::Bad, trf(L"{file} isn’t in the game’s folder", {{L"file", game.launchExe}}),

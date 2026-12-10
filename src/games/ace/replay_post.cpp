@@ -168,6 +168,18 @@ void focus_resolve_record(List* gameList, const Stream& s) {
 namespace {
 // ---- P2a: our DLSS per focus view ---------------------------------------------------------------------------------
 
+// ACE 0.10 gives DLSS per-view copies (dlss_color_view0 / _view1 and the like, each one eye wide, copied from its
+// double-wide targets with CopyTextureRegion): the name of the target each is copied from, which our twins carry. The
+// 0.9 names (the targets themselves) unchanged.
+std::string dlss_source_name(const std::string& name) {
+    static const std::pair<const char*, const char*> kPerView[] = {
+        {"dlss_color_view", "upscaling"}, {"dlss_velocity_view", "velocity"}, {"dlss_depth_view", "depthResolveTarget"}};
+    for (const auto& [prefix, source] : kPerView)
+        if (name.rfind(prefix, 0) == 0)
+            return source;
+    return name;
+}
+
 // The focus twin of a resource ACE's DLSS evaluation names, by its name (none: nullptr).
 ID3D12Resource* twin_named(const std::string& name, bool depth) {  // under focus.lock
     if (depth) {
@@ -316,17 +328,18 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
     }
     // ACE's inputs -> ours, by name: the colour and depth twins, our packing outputs for the motion vectors.
     if (why.empty() && !focus.dlssBroken) {
-        colourIn = (game[0].colorName == "msaaColor" || game[0].colorName == "upscaling") ? colour
-                                                                                            : twin_named(game[0].colorName, false);
-        const std::string& mv = game[0].motionName;
+        const std::string colourName = dlss_source_name(game[0].colorName), mv = dlss_source_name(game[0].motionName),
+                          depthName = dlss_source_name(game[0].depthName);
+        colourIn = (colourName == "msaaColor" || colourName == "upscaling") ? colour : twin_named(colourName, false);
         motionIn = mv == "velocityAndDepthAA" ? focus.packAa.Get() : mv == "velocity" ? focus.packVelocity.Get() : nullptr;
         ID3D12Resource* depthNamed = !game[0].depth                                           ? nullptr
-                                     : game[0].depthName == "closestDepth" && focus.closestDepth ? focus.closestDepth.Get()
-                                                                                                  : twin_named(game[0].depthName, true);
+                                     : depthName == "closestDepth" && focus.closestDepth ? focus.closestDepth.Get()
+                                                                                        : twin_named(depthName, true);
         if (depthNamed)
             depth = depthNamed;
         if (!colourIn || !motionIn)
-            why = "ACE's DLSS colour '" + game[0].colorName + "' or motion '" + mv + "' has no focus counterpart";
+            why = "ACE's DLSS colour '" + game[0].colorName + "' (" + colourName + ") or motion '" + game[0].motionName + "' (" + mv +
+                  ") has no focus counterpart";
     }
     ReleaseSRWLockExclusive(&focus.lock);
     if (focus.dlssBroken)
@@ -660,8 +673,16 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
     // 3. ACE's CAS (FidelityFX contrast-adaptive sharpening, its only constant the sharpness: size-independent) over our
     // DLSS image into casOut, as ACE sharpens its eyes' DLSS output.
     focus.casDone = false;
+    // ACE 0.10: its CAS replayed this way wrote nothing (2026-12-09 P1/P2: frame-*-dlss-cas.png black, our DLSS image
+    // fine, the focus black): our DLSS image read as it is until 0.10's CAS bindings are known.
+    const bool casKnown = std::strcmp(pass_rows().name, "0.10") != 0;
+    static bool casSkipLogged = false;
+    if (!casKnown && !casSkipLogged) {
+        casSkipLogged = true;
+        log_line("replay focus: dlss: ACE 0.10's CAS not replayed on our DLSS image (its bindings not confirmed): the tonemap reads our DLSS image");
+    }
     for (const auto& d : s.tileDispatches) {
-        if (d.kind != 13)
+        if (d.kind != 13 || !casKnown)
             continue;
         barrier(l, focus.casOut.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         l->SetComputeRootSignature(d.root);

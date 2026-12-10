@@ -10,6 +10,7 @@
 #include <dxgi1_4.h>
 
 #include "probe/frame_parts.h"
+#include "dev_build.h"
 #include "engine/dlss_settings.h"
 #include "engine/ngx_dlss.h"
 #include "engine/nvapi_gpus.h"
@@ -88,6 +89,8 @@ MenuLaunch menu_launch_sizes() {
     m.focusMask = features.focusMask;  // the pixels saved leave out what it skips (LMU)
     m.focusCorridor = features.focusCorridor && experiment.views4;  // road focus: QVFR's (LMU)
     m.focusQuads = experiment.focusLayer == 2 && !nativeQuad.active;  // its test: the quads' distance
+    // Focus layer edge: a development build's test row (dev_build.h), as the Ctrl+Alt+A hotkey
+    m.focusLayer = simqvfr::kDevBuild && experiment.focusLayer != 0 && !nativeQuad.active;
     m.runtimeComposes = nativeQuad.active;  // Pimax / Varjo: the box inside their focus region
     m.runtimeFocusWidth = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareX * 100) : 0;
     m.runtimeFocusHeight = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareY * 100) : 0;
@@ -424,16 +427,18 @@ void menu_press(MenuKey key, int64_t now) {
                      quads = menu.model.launch.focusQuads, sharpening = menu.model.launch.sharpening,
                      eyeOff = menu.model.launch.eyeOff, carLighting = menu.model.launch.carLighting,
                      corridor = menu.model.launch.focusCorridor, match = menu.model.launch.textureMatch,
-                     showcase = menu.model.launch.showcase,
+                     showcase = menu.model.launch.showcase, layer = menu.model.launch.focusLayer,
                      ownDlss = menu.model.launch.ownDlss || menu.model.launch.apiDlss, ownNr = menu.model.launch.ownNr] {
-        write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase);
+        write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase,
+                          layer);
         if (ownDlss)
             write_dlss_settings(ini.c_str(), values.dlss);
         if (ownNr)
             write_nr_settings(ini.c_str(), values.nr);
         if (!settings.empty()) {
             const std::wstring target = game_settings_ini(settings);
-            write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false);
+            write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false,
+                              layer);
             if (ownDlss)
                 write_dlss_settings(target.c_str(), values.dlss);
             if (ownNr)

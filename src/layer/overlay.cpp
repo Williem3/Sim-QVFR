@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -83,9 +84,24 @@ void notice_qvfr_off_poll() {
     games::QvfrOffNotice off;
     if (!games::qvfr_off_take_notice(&off))
         return;
+    // The game's build refused the old route (ACE 0.10's fingerprints), but its own quad view session runs through this
+    // layer (offered_quad.cpp): foveated rendering is on, so the notice would be wrong. Logged instead.
+    if (off.reason != games::QvfrOffReason::Rendering && offeredQuad.session) {
+        log_line("notice: \"Sim-QVFR is off\" not shown: the game's own quad views run through this layer instead");
+        return;
+    }
     const games::GameInfo* g = game ? game->info() : nullptr;
     const std::wstring name = g && g->name ? g->name : L"";
-    if (off.reason == games::QvfrOffReason::Rendering)
+    if (off.reason == games::QvfrOffReason::GameSetting)
+        notice_set(lang::tr(L"Sim-QVFR is off"),
+                   {lang::trf(L"A setting Sim-QVFR needs is off in {game}, so the game runs as normal, without "
+                              L"foveated rendering.",
+                              {{L"game", name}}),
+                    g && g->id && std::strcmp(g->id, "ace") == 0
+                        ? lang::tr(L"In the game’s VR video settings, turn on Single pass stereo, then start the game "
+                                   L"again.")
+                        : lang::tr(L"The launcher’s Launch checks name the setting.")});
+    else if (off.reason == games::QvfrOffReason::Rendering)
         notice_set(lang::tr(L"Sim-QVFR is off"),
                    {lang::trf(L"Sim-QVFR doesn’t recognise how {game} draws its frames, so the game runs as normal, "
                               L"without foveated rendering. A game update or one of the game’s settings can do this.",

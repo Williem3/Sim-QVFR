@@ -50,6 +50,8 @@ const char* qvfr_off_reason_name(QvfrOffReason reason) {
     switch (reason) {
     case QvfrOffReason::Rendering:
         return "rendering not recognised";
+    case QvfrOffReason::GameSetting:
+        return "a game setting it needs is off";
     case QvfrOffReason::GameBuild:
     default:
         return "game build not supported";
@@ -57,7 +59,11 @@ const char* qvfr_off_reason_name(QvfrOffReason reason) {
 }
 
 QvfrOffReason qvfr_off_reason_from(int32_t value) {
-    return value == static_cast<int32_t>(QvfrOffReason::Rendering) ? QvfrOffReason::Rendering : QvfrOffReason::GameBuild;
+    if (value == static_cast<int32_t>(QvfrOffReason::Rendering))
+        return QvfrOffReason::Rendering;
+    if (value == static_cast<int32_t>(QvfrOffReason::GameSetting))
+        return QvfrOffReason::GameSetting;
+    return QvfrOffReason::GameBuild;
 }
 
 bool qvfr_off(QvfrOffReason reason, const char* detail) {

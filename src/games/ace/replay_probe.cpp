@@ -70,6 +70,7 @@ extern "C" size_t simqvfr_slot_SetComputeRootConstantBufferView(void);
 extern "C" size_t simqvfr_slot_SetComputeRootDescriptorTable(void);
 extern "C" size_t simqvfr_slot_Dispatch(void);
 extern "C" size_t simqvfr_slot_CopyBufferRegion(void);
+extern "C" size_t simqvfr_slot_CopyTextureRegion(void);
 extern "C" size_t simqvfr_slot_ResourceBarrier(void);
 extern "C" size_t simqvfr_slot_CreateShaderResourceView(void);
 extern "C" size_t simqvfr_slot_CopyDescriptorsSimple(void);
@@ -138,6 +139,9 @@ TableFn computeTableOriginal;
 DispatchFn dispatchOriginal;
 using CopyRegionFn = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
 CopyRegionFn copyRegionOriginal;
+using CopyTextureFn = void(STDMETHODCALLTYPE*)(List*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                                              const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*);
+CopyTextureFn copyTextureOriginal;
 using BarrierFn = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
 BarrierFn barrierOriginal;
 }  // namespace
@@ -359,9 +363,15 @@ int64_t now_ticks() {
 }
 }  // namespace replay_detail
 namespace {
-// The active stream of `list` on this thread, or null (not recording: no Reset seen, a bundle, inside a replay).
+// The layer's own GPU work on this thread (replay_probe_gpu_scope(true): its compositor's lists, recorded inside ACE's
+// xrReleaseSwapchainImage): never recorded as ACE's. Recorded, an eye-shaped draw of ours followed ACE's live periphery
+// (eye_apply): the focus layer's views and the periphery's stretch drawn at ACE's eye size (2076x1666 at 0,0 and at
+// 2076,0) were shrunk into the top left by the live share (2026-12-09 L1-40 / X2-40 runs).
+thread_local bool ourGpuWork = false;
+// The active stream of `list` on this thread, or null (not recording: no Reset seen, a bundle, inside a replay, the
+// layer's own work).
 Stream* stream_of(List* list) {
-    if (inReplay || !installed.load(std::memory_order_relaxed))  // hooks in, but the start not done (or failed)
+    if (inReplay || ourGpuWork || !installed.load(std::memory_order_relaxed))  // hooks in, but the start not done (or failed)
         return nullptr;
     if (current.list == list)
         return current.stream && current.stream->active ? current.stream : nullptr;
@@ -770,6 +780,8 @@ int pso_kind(ID3D12PipelineState* pso) {
                : std::wcscmp(name, L"InstanceVisibilityInstanceCullForDirectionalShadowDepth") == 0 ? 26
                : std::wcscmp(name, L"InstanceVisibilityFinalizeDrawCommands") == 0 ? 27
                                                                          : 0;
+    if (name[0] && shader_capture_on())  // (replay_shader_capture: the pipeline's name beside its shaders)
+        logd("replay shaders: pso %p named %ls (kind %d)", static_cast<void*>(pso), name, kind);
     AcquireSRWLockExclusive(&focus.psoLock);
     focus.psoKinds[pso] = kind;
     ReleaseSRWLockExclusive(&focus.psoLock);
@@ -1046,6 +1058,24 @@ void eye_apply(List* l, Stream* s) {
         want = v.TopLeftY == 0 && std::fabs(v.Height - now.eh) <= 1 && width &&
                (v.TopLeftX == 0 || std::fabs(v.TopLeftX - v.Width) <= 1);
     }
+    // A diagnostic (ACE 0.10's live periphery): a whole-target draw (twice the eye's width) left at ACE's size, each
+    // pipeline once (up to 32): its pointer (replay_shader_capture names its shaders), name and viewport.
+    if (now.on && other && !want && s->vpN >= 1 && s->pso && std::fabs(s->vpAll[0].Width - 2 * now.ew) <= 1) {
+        static SRWLOCK seenLock = SRWLOCK_INIT;
+        static std::unordered_set<ID3D12PipelineState*> seen;
+        AcquireSRWLockExclusive(&seenLock);
+        const bool fresh = seen.size() < 32 && seen.insert(s->pso).second;
+        ReleaseSRWLockExclusive(&seenLock);
+        if (fresh) {
+            wchar_t name[64] = {};
+            UINT size = sizeof(name) - sizeof(wchar_t);
+            if (FAILED(s->pso->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name)))
+                name[0] = 0;
+            logd("replay eye: a whole-target draw left at ACE's size while the periphery is live: pso %p '%ls', %u viewport(s), the first %.0f,%.0f %.0fx%.0f",
+                 static_cast<void*>(s->pso), name, s->vpN, s->vpAll[0].TopLeftX, s->vpAll[0].TopLeftY, s->vpAll[0].Width,
+                 s->vpAll[0].Height);
+        }
+    }
     if (want && other) {
         static std::atomic<int> said{0};
         if (said.fetch_add(1) < 12) {
@@ -1074,8 +1104,8 @@ void eye_apply(List* l, Stream* s) {
                 target = debug_name(t->second.resource.Get());
             ReleaseSRWLockShared(&focus.lock);
             logd("replay eye: a scene-root draw left at its own size: %u viewport(s), the first %.1f,%.1f %.1fx%.1f (the eye "
-                 "%.0fx%.0f); pipeline '%ls', render target '%s'",
-                 s->vpN, v.TopLeftX, v.TopLeftY, v.Width, v.Height, now.ew, now.eh, name, target.c_str());
+                 "%.0fx%.0f); pipeline '%ls' %p, render target '%s'",
+                 s->vpN, v.TopLeftX, v.TopLeftY, v.Width, v.Height, now.ew, now.eh, name, static_cast<void*>(s->pso), target.c_str());
         }
     }
     if (want) {
@@ -1459,7 +1489,7 @@ HRESULT STDMETHODCALLTYPE resetHook(List* list, ID3D12CommandAllocator* allocato
     const HRESULT hr = resetOriginal(list, allocator, pso);
     if (FAILED(hr))
         note_failed_call("Reset", list, hr);
-    if (inReplay || FAILED(hr) || !installed.load(std::memory_order_relaxed) ||
+    if (inReplay || ourGpuWork || FAILED(hr) || !installed.load(std::memory_order_relaxed) ||
         list->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE)
         return hr;
     // Closed and Reset again without an execution (or executed on another queue): what we recorded for it never runs.
@@ -1548,6 +1578,7 @@ void count_pipeline() {
 void note_sky_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& ps) {
     if (!pso)
         return;
+    shader_capture_note(pso, "ps", ps);  // (replay_shader_capture)
     AcquireSRWLockExclusive(&focus.psoLock);  // a pipeline just made: what an older one at this address was is forgotten
     focus.skyPsos.erase(pso);
     focus.psoKinds.erase(pso);
@@ -1567,6 +1598,7 @@ void note_sky_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& ps) {
 void note_tyre_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& vs) {
     if (!pso)
         return;
+    shader_capture_note(pso, "vs", vs);  // (replay_shader_capture)
     AcquireSRWLockExclusive(&focus.psoLock);  // a pipeline just made: an older one's record at this address goes
     focus.tyrePsos.erase(pso);
     focus.vsSeen.erase(pso);
@@ -1585,6 +1617,8 @@ void note_tyre_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& vs) {
         AcquireSRWLockExclusive(&focus.psoLock);
         focus.vsSeen[pso] = info;
         ReleaseSRWLockExclusive(&focus.psoLock);
+        if ((bits & 24) == 24)  // a stereo scene vertex shader (replay_const_dump: its container saved)
+            const_dump_note_vs(vs);
     }
     if (bits != 7)
         return;
@@ -1652,8 +1686,11 @@ HRESULT STDMETHODCALLTYPE libStreamHook(ID3D12PipelineLibrary1* lib, LPCWSTR nam
 // 32-bit enum), its struct follows at that struct's own alignment. (Testing every 8 bytes for the VS / PS type, as
 // before, took other subobjects' data for shaders: the guarded faults in is_sky_shader, 13-22 a session.) An unknown
 // type ends the walk: its size isn't known, so nothing after it can be found.
-bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_BYTECODE& vs, D3D12_SHADER_BYTECODE& ps) {
+bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_BYTECODE& vs, D3D12_SHADER_BYTECODE& ps,
+                    D3D12_SHADER_BYTECODE* cs = nullptr) {
     vs = ps = {};
+    if (cs)
+        *cs = {};
     if (!desc || !desc->pPipelineStateSubobjectStream)
         return false;
     const auto* p = static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream);
@@ -1696,7 +1733,7 @@ bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_B
             SUBOBJECT(RASTERIZER2, D3D12_RASTERIZER_DESC2)
 #undef SUBOBJECT
         default:
-            return vs.pShaderBytecode || ps.pShaderBytecode;
+            return vs.pShaderBytecode || ps.pShaderBytecode || (cs && cs->pShaderBytecode);
         }
         const size_t inner = up(at + sizeof(type), align);
         if (inner + size > total)
@@ -1705,16 +1742,20 @@ bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_B
             std::memcpy(&vs, p + inner, sizeof(vs));
         else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)
             std::memcpy(&ps, p + inner, sizeof(ps));
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS && cs)
+            std::memcpy(cs, p + inner, sizeof(*cs));
         at = up(inner + size, sizeof(void*));
     }
-    return vs.pShaderBytecode || ps.pShaderBytecode;
+    return vs.pShaderBytecode || ps.pShaderBytecode || (cs && cs->pShaderBytecode);
 }
 void note_stream_pso(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, void* pso) {
     count_pipeline();
-    D3D12_SHADER_BYTECODE vs, ps;
-    if (!stream_shaders(desc, vs, ps))
+    D3D12_SHADER_BYTECODE vs, ps, cs;
+    if (!stream_shaders(desc, vs, ps, &cs))
         return;
     auto* const state = static_cast<ID3D12PipelineState*>(pso);
+    if (cs.pShaderBytecode)  // (replay_shader_capture)
+        shader_capture_note(state, "cs", cs);
     if (vs.pShaderBytecode)
         note_tyre_pso(state, vs);
     if (ps.pShaderBytecode)
@@ -2218,6 +2259,42 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
                 focus_ngx::note_transition(b[i].Transition.pResource, b[i].Transition.StateAfter);
     barrierOriginal(l, n, b);
 }
+// The live periphery (ACE 0.10): ACE copies each eye between its double-wide scene target and its per-view DLSS
+// textures (dlss_color_view1 ..., then the output back), the right eye at x = the launch eye's width. With the eyes
+// drawn smaller at the top left, eye 1 sits at x = the live width: those copies are moved there, or the right eye's
+// DLSS read (and showed back) a stale part of the target, zoomed (2026-12-09 resize run R2: "zoomed in and frozen").
+void STDMETHODCALLTYPE copyTextureHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT dx, UINT dy, UINT dz,
+                                       const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
+    Stream* s = inReplay ? nullptr : stream_of(l);
+    if (s && s->eyeState && dst && src && dst->pResource && src->pResource) {
+        const EyeNow now = eye_now(s->eyeState);
+        const UINT ew = static_cast<UINT>(now.ew + 0.5f), lw = static_cast<UINT>(now.lw + 0.5f);
+        if (now.on && ew && lw && lw < ew) {
+            const UINT64 srcW = src->pResource->GetDesc().Width, dstW = dst->pResource->GetDesc().Width;
+            D3D12_BOX moved{};
+            const D3D12_BOX* useBox = box;
+            UINT useDx = dx;
+            if (box && box->left + 1 >= ew && box->left <= ew + 1 && srcW + 1 >= 2ull * ew) {
+                moved = *box;
+                moved.left = lw;
+                moved.right = lw + (box->right - box->left);
+                useBox = &moved;
+            }
+            if (dx + 1 >= ew && dx <= ew + 1 && dstW + 1 >= 2ull * ew)
+                useDx = lw;
+            if (useBox != box || useDx != dx) {
+                static std::atomic<int> said{0};
+                if (said.fetch_add(1) < 16)
+                    logd("replay eye: a right-eye copy moved to the live region: %s -> %s, source x %u -> %u, destination x %u -> %u",
+                         debug_name(src->pResource).c_str(), debug_name(dst->pResource).c_str(), box ? box->left : 0,
+                         useBox ? useBox->left : 0, dx, useDx);
+                copyTextureOriginal(l, dst, useDx, dy, dz, src, useBox);
+                return;
+            }
+        }
+    }
+    copyTextureOriginal(l, dst, dx, dy, dz, src, box);
+}
 void STDMETHODCALLTYPE copyRegionHook(List* l, ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* src, UINT64 srcOffset,
                                       UINT64 bytes) {
     if (Stream* s = stream_of(l); s && s->bufferCopies.size() < 64)
@@ -2274,6 +2351,16 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         d.dims[1] = y;
         d.dims[2] = z;
         s->visDispatches.push_back(d);
+    }
+    // A diagnostic (ACE 0.10's live periphery): a dispatch of a pipeline the replays don't know while the periphery is    // live, each pipeline once (up to 48): its pointer (replay_shader_capture names its shader) and group counts.
+    if (Stream* s = stream_of(l); s && s->eyeState && !s->psoKind && s->pso && eye_now(s->eyeState).on) {
+        static SRWLOCK seenLock = SRWLOCK_INIT;
+        static std::unordered_set<ID3D12PipelineState*> seen;
+        AcquireSRWLockExclusive(&seenLock);
+        const bool fresh = seen.size() < 48 && seen.insert(s->pso).second;
+        ReleaseSRWLockExclusive(&seenLock);
+        if (fresh)
+            logd("replay eye: an unknown dispatch while the periphery is live: pso %p, groups %ux%ux%u", static_cast<void*>(s->pso), x, y, z);
     }
     // The live periphery: ACE's by-pixel post passes over the region's share of their groups, plus one (the next
     // pass's taps just past the region read something made this frame).
@@ -2722,7 +2809,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT a, UINT b, UINT c, UINT d) {
             std::memcpy(s->oitTables, s->gfxTables, sizeof(s->oitTables));
         }
         if (fits && s->psoKind == 6) {
-            Stream::ShadowDraw sd{s->pso, s->gfxRoot, {}, s->gfxCbvs[5]};
+            Stream::ShadowDraw sd{s->pso, s->gfxRoot, {}, s->gfxCbvs[5], s->vpAll[0]};
             std::memcpy(sd.tables, s->gfxTables, sizeof(sd.tables));
             s->shadowDraws.push_back(sd);
         }
@@ -3053,6 +3140,7 @@ bool replay_probe_start(ID3D12Device* d, int mode, ID3D12CommandQueue* queue, co
              vtable_hook(*reinterpret_cast<void***>(queue), simqvfr_slot_ExecuteCommandLists(), &executeHook,
                          &executeOriginal) &&
              (!settings.dlss || vtable_hook(vtable, simqvfr_slot_ResourceBarrier(), &barrierHook, &barrierOriginal)) &&
+             vtable_hook(vtable, simqvfr_slot_CopyTextureRegion(), &copyTextureHook, &copyTextureOriginal) &&
              focus_compile();
         if (ok && settings.cull) {  // focus culling: the buffer copies of ACE's visibility list
             cull.mode = settings.cull;
@@ -3181,7 +3269,10 @@ void replay_probe_set_eye_texture_match(double share, double mips) {
     eyeLive.match.store(static_cast<float>(std::clamp(share, 0.0, 1.0)), std::memory_order_relaxed);
     eyeLive.mipBias.store(static_cast<float>(std::clamp(mips, -3.0, 1.0)), std::memory_order_relaxed);
 }
-void replay_probe_gpu_scope(bool compositor) { gpuBatchKind = compositor ? kStepCompose : kStepGame; }
+void replay_probe_gpu_scope(bool compositor) {
+    gpuBatchKind = compositor ? kStepCompose : kStepGame;
+    ourGpuWork = compositor;  // (stream_of, resetHook: our lists aren't ACE's)
+}
 bool replay_probe_eye_region(float& fx, float& fy) {
     // The eye image the compositor reads is the game's final one: at its DLSS output size when it upscales.
     const EyeNow now = eye_now(eyeLive.state.load(std::memory_order_relaxed));

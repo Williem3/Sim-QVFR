@@ -2,10 +2,12 @@
 // of the layer's files calls in another, including the hooked layer* entry points. The tests include it.
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
 
+#include "games/game.h"
 #include "input/hotkeys.h"
 #include "quad/compositor.h"
 #include "quad/eye_off.h"
@@ -163,6 +165,9 @@ XrExtent2Di views4_output_extent(const OutputDensity& d);
 // A new output chain's size for `d`: the launch focus density or what the last compositions wanted, if more.
 // `slicesAllowed` (the D3D11 chain): each eye in a slice of its own where two don't fit side by side (d.slices).
 void views4_output_chain(OutputDensity& d, bool slicesAllowed = false);
+// focus_layer's deferred output chain (Quad::outDeferred), made now (under quad.mutex). False: it failed (logged); the
+// frame then goes out as ACE drew it.
+bool quad_output_chain();
 // After a composition: the next one's scale from what its eyes wanted (views4_helmet_eye); `who` names the path in the log.
 void views4_output_density(OutputDensity& d, const char* who);
 
@@ -186,6 +191,9 @@ bool quad_capture_due();
 void views4_capture(ID3D12Resource* views, ID3D12Resource* output);
 // The draw census hotkey's capture (development builds): ACE's eye image, the focus views and the composed output, all
 // of each (both eyes), as frame `index` of a burst (v4censNN-hhmmss-fK-*.png).
+// focus_layer's measuring capture (captures.cpp): the periphery as submitted and the focus image, named by frame.
+void focus_layer_capture(ID3D12Resource* periphery, ID3D12Resource* focus, D3D12_RESOURCE_STATES focusState,
+                         unsigned long long frame);
 void views4_census_capture(ID3D12Resource* views, ID3D12Resource* focus, D3D12_RESOURCE_STATES focusState,
                            ID3D12Resource* output, int index);
 
@@ -392,6 +400,26 @@ void cpu_profile_poll();
 // frame.cpp
 XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info);
 XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo);
+
+// offered_quad.cpp: quad views offered to a game (GameFeatures::quadViewsOffer) on a runtime without them; the game's
+// quad view session translated into a stereo one at this layer's top edge.
+struct OfferedQuad {
+    bool offered = false;  // the game has the feature (the launcher listed the extension in this launch's manifest)
+    bool active = false;   // the game enabled XR_VARJO_quad_views and this layer runs it (the runtime doesn't offer it)
+    std::atomic<bool> session{false};  // the game began a PRIMARY_QUAD_VARJO session
+    uint32_t eyeW = 0, eyeH = 0, focusW = 0, focusH = 0;  // the sizes offered for views 0-1 and 2-3
+};
+extern OfferedQuad offeredQuad;
+// At xrCreateApiLayerInstance: `names` the game's extensions, less XR_VARJO_quad_views when this layer takes it (the game
+// enabled it, has the feature, the runtime doesn't offer it: `runtimeOffers` false). True when taken.
+bool offered_quad_take(const games::GameInfo& game, bool runtimeOffers, const XrInstanceCreateInfo& info,
+                       std::vector<const char*>& names);
+// After the instance exists: the runtime's view configuration calls loaded (the wrappers need them).
+void offered_quad_install(XrInstance instance, PFN_xrGetInstanceProcAddr gipa);
+// layerGetInstanceProcAddr, first: the translating wrapper for `name` when the layer runs the game's quad views.
+bool offered_quad_intercept(const char* name, PFN_xrVoidFunction* function);
+// At xrDestroySession: the counts logged, the state reset.
+void offered_quad_session_ended();
 
 // native_quad.cpp (quad/native_quad.h): the runtime composes quad views ([experiment] native_quad_views=1).
 enum class QuadOffer { Yes, No, Unknown };

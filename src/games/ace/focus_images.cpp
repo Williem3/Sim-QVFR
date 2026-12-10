@@ -64,6 +64,8 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.rightAtmo = read_uint(ini, L"replay_right_atmo", 1) != 0;
     f.rightOwn = read_uint(ini, L"replay_right_eye_own", 0) != 0;
     f.rightSkyFog = static_cast<int>(std::min(2u, read_uint(ini, L"replay_right_sky_fog", 1)));
+    f.constDump = std::min(4u, read_uint(ini, L"replay_const_dump", 0));
+    f.constDumpFirst = std::max(1u, read_uint(ini, L"replay_const_dump_first", 3600));
     f.diagMode = static_cast<int>(read_uint(ini, L"replay_diag", 0));
     f.diag = f.diagMode == 1;
     f.gpuSteps = read_uint(ini, L"replay_gpu_steps", 0) != 0;
@@ -96,6 +98,8 @@ public:
         // ACE's API path draws its focus views from ACE's single-pass stereo lists: on before ACE makes its renderer.
         if (s.compose && !simqvfr::ace_fingerprints_closed())
             simqvfr::ace_single_pass_stereo_on();
+        if (s.mode == 3 && read_uint(ini, L"replay_shader_capture", 0) != 0)
+            simqvfr::replay_shader_capture_enable();  // (before the game makes its pipelines)
         if (s.mode == 3)
             simqvfr::replay_probe_early_swap_chain();  // before the game makes its window swap chain
         const bool sky = read_uint(ini, L"replay_sky", api) != 0, tiles = read_uint(ini, L"replay_tiles", api) != 0;
@@ -118,7 +122,10 @@ public:
             simqvfr::focus_ngx::set_options(static_cast<float>(jitterX), dlaa, remake);
             // ACE draws the right eye's vertical jitter the other way round from the one its velocity packing and NGX
             // take: drawn with the left's sign in our copy of the stereo constants (replay_dlss_right_jitter_y_flip).
-            const bool flipY = read_uint(ini, L"replay_dlss_right_jitter_y_flip", 1) != 0;
+            // ACE 0.10 (single pass stereo a video setting): off by default. Its pass constants are not 0.9's: with the
+            // flip on, ACE's own stereo draws read our copy of them and its right eye broke (aceport-bisect1, B vs run 1).
+            const bool flipY =
+                read_uint(ini, L"replay_dlss_right_jitter_y_flip", simqvfr::ace_single_pass_stereo_is_setting() ? 0 : 1) != 0;
             simqvfr::replay_probe_set_right_jitter_flip(flipY);
             // The right eye's DLSS from inputs of its own at x 0: preset K smeared the right eye read at x 778 of ACE's
             // double-wide targets (2026-11-24, test 9).

@@ -11,8 +11,11 @@
 #include <vector>
 
 #include <windows.h>
+#include <knownfolders.h>
+#include <shlobj.h>
 
 #include "game.h"
+#include "vr_settings.h"
 #include "../../log.h"
 #include "../../sha256_file.h"
 
@@ -99,12 +102,66 @@ bool writable(const void* p) {
 namespace {
 std::atomic<int> verifiedForTests{-1};
 
+// ACE 0.10's VirtualReality message descriptor names single_pass_stereo as its field 19, a bool ("\x12" the name's
+// length 18, "\x18\x13" field number 19): the setting, where builds before it had the engine flag.
+// The pattern is kept XORed (0x5a) so it never sits in this module's own read-only data: where this code is linked into
+// the process's exe (the offline tests) the search would find itself there and take any exe for ACE 0.10.
+bool has_setting_descriptor(const Range& rdata) {
+    static const uint8_t kHidden[] = {0x12 ^ 0x5a, 's' ^ 0x5a, 'i' ^ 0x5a, 'n' ^ 0x5a, 'g' ^ 0x5a, 'l' ^ 0x5a, 'e' ^ 0x5a,
+                                      '_' ^ 0x5a,  'p' ^ 0x5a, 'a' ^ 0x5a, 's' ^ 0x5a, 's' ^ 0x5a, '_' ^ 0x5a, 's' ^ 0x5a,
+                                      't' ^ 0x5a,  'e' ^ 0x5a, 'r' ^ 0x5a, 'e' ^ 0x5a, 'o' ^ 0x5a, 0x18 ^ 0x5a, 0x13 ^ 0x5a};
+    constexpr size_t n = sizeof(kHidden);
+    uint8_t field[n];
+    for (size_t i = 0; i < n; ++i)
+        field[i] = static_cast<uint8_t>(kHidden[i] ^ 0x5a);
+    for (const uint8_t* p = rdata.lo; p + n <= rdata.hi; ++p)
+        if (*p == 0x12 && std::memcmp(p, field, n) == 0)
+            return true;
+    return false;
+}
+
+// Saved Games\ACE\vr.videosettings (ACE 0.10's VR video settings), read and parsed; `why` when not.
+ace_vr::VrSettings read_vr_settings(std::string& why) {
+    PWSTR saved = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &saved)) || !saved) {
+        CoTaskMemFree(saved);
+        why = "the Saved Games folder was not found";
+        return {};
+    }
+    const std::wstring path = std::wstring(saved) + L"\\ACE\\vr.videosettings";
+    CoTaskMemFree(saved);
+    std::vector<uint8_t> bytes;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size{};
+        if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart < (1 << 20)) {
+            bytes.resize(static_cast<size_t>(size.QuadPart));
+            DWORD got = 0;
+            if (!ReadFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr) || got != bytes.size())
+                bytes.clear();
+        }
+        CloseHandle(h);
+    }
+    if (bytes.empty()) {
+        why = "Saved Games\\ACE\\vr.videosettings could not be read (ACE not started with VR yet?)";
+        return {};
+    }
+    const ace_vr::VrSettings vr = ace_vr::parse(bytes.data(), bytes.size());
+    if (!vr.parsed)
+        why = "Saved Games\\ACE\\vr.videosettings is not in the format this version knows";
+    return vr;
+}
+
 // The flag's registration as found in the running exe (found once: the image does not change).
 struct Found {
     bool ok = false;
     std::string why;  // when not
     uint8_t* storage[2] = {};
     ULONGLONG ms = 0;
+    // ACE 0.10 and later: single_pass_stereo is a VR video setting (vr_settings.h), not an engine flag: nothing written,
+    // the user's setting read from the file instead.
+    bool setting = false;
+    ace_vr::VrSettings vr;
 };
 
 Found find_flag() {
@@ -129,6 +186,19 @@ Found find_flag() {
     };
     if (!text.lo || !rdata.lo)
         return refuse("the exe's sections were not found");
+    // ACE 0.10 and later: the user's VR video setting, read once (ACE reads it when it makes its renderer, after this).
+    if (has_setting_descriptor(rdata)) {
+        f.setting = true;
+        std::string why;
+        f.vr = read_vr_settings(why);
+        if (!f.vr.parsed)
+            return refuse(("ACE's single pass stereo setting: " + why).c_str());
+        if (f.vr.singlePassStereo != 1)
+            return refuse("ACE's Single pass stereo video setting is off (turn it on in ACE's VR video settings)");
+        f.ok = true;
+        f.ms = GetTickCount64() - t0;
+        return f;
+    }
     const uint8_t* name = find_string(rdata, "single_pass_stereo");
     const uint8_t* known = find_string(rdata, "no_intro");  // a bool flag: its registration names the bool type
     if (!name || !known)
@@ -200,15 +270,28 @@ bool ace_verified_build(std::string* sha256) {
 bool ace_stereo_flag_found(std::string* why) {
     const Found& f = found();
     if (why)
-        *why = f.ok ? "single_pass_stereo found by its name, registered as a bool, its value writable" : f.why;
+        *why = !f.ok      ? f.why
+               : f.setting ? "single_pass_stereo is ACE's VR video setting (0.10 and later), on in vr.videosettings" +
+                                 std::string(f.vr.quadViews == 1 ? "; ACE's Quad views setting on too (unused: stereo "
+                                                                   "unless quad views are offered)"
+                                                                 : "")
+                           : "single_pass_stereo found by its name, registered as a bool, its value writable";
     return f.ok;
 }
+
+bool ace_single_pass_stereo_is_setting() { return found().setting; }
 
 bool ace_single_pass_stereo_on() {
     const Found& f = found();
     if (!f.ok) {
         logf("ace stereo: ACE's single-pass stereo NOT turned on (%s): no focus views on the API path", f.why.c_str());
         return false;
+    }
+    if (f.setting) {
+        logf("ace stereo: ACE's single-pass stereo is its own VR video setting, on (vr.videosettings, read in %llu ms): "
+             "nothing written",
+             f.ms);
+        return true;
     }
     int written = 0;
     bool was = false;

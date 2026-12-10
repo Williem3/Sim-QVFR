@@ -18,6 +18,9 @@ enum class QvfrOffReason : int32_t {
     // The build was accepted, but the game draws its frames in a way Sim-QVFR doesn't follow (the passes it needs not
     // found, a tracker that gave up): a setting of the game's, or an update.
     Rendering = 1,
+    // The build was accepted, but one of the game's own settings that Sim-QVFR needs is off (ACE 0.10's Single pass
+    // stereo VR video setting): the player turns it on and starts the game again.
+    GameSetting = 2,
 };
 
 // What the layer's notice shows (qvfr_off_take_notice).

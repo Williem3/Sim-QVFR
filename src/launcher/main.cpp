@@ -23,6 +23,7 @@
 //                                            then takes out the layers registered for it (explicit_layers.h)
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <string>
@@ -31,9 +32,11 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 
 #include "../engine/nvapi_gpus.h"
+#include "../games/ace/vr_settings.h"
 #include "../games/game.h"
 #include "../ini.h"
 #include "../lang.h"
@@ -438,6 +441,83 @@ std::wstring start_error_text(DWORD error, const wchar_t* game, const std::wstri
     return simqvfr::lang::trf(L"starting {game} failed (error {code})", {{L"game", game}, {L"code", code}});
 }
 
+// ACE 0.10's Single pass stereo (Saved Games\ACE\vr.videosettings, games/ace/vr_settings.h), which Sim-QVFR's own
+// route needs: turned on before a QVFR launch when it is off, the file as it was kept beside it once
+// (vr.videosettings.sqvfr-backup). A line for the launch's report either way it changes something; none when it is on
+// already, the file isn't there yet (ACE not started in VR) or isn't one this version reads.
+// `nativeQuadViews`: a future mode that runs ACE's own quad views keeps them (and its settings) as they are: nothing done.
+void ace_turn_on_single_pass_stereo(bool dryRun, std::vector<std::wstring>& lines, bool nativeQuadViews = false) {
+    if (nativeQuadViews)
+        return;
+    PWSTR saved = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &saved)) || !saved) {
+        CoTaskMemFree(saved);
+        return;
+    }
+    const fs::path path = fs::path(saved) / L"ACE" / L"vr.videosettings";
+    CoTaskMemFree(saved);
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec || size == 0 || size > (1u << 20))
+        return;
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f)
+            return;
+        bytes.resize(fread(bytes.data(), 1, bytes.size(), f));
+        fclose(f);
+    }
+    const simqvfr::ace_vr::VrSettings vr = simqvfr::ace_vr::parse(bytes.data(), bytes.size());
+    if (!vr.parsed || (vr.singlePassStereo == 1 && vr.quadViews != 1))
+        return;  // (set already for Sim-QVFR's route)
+    // What changes, for the report: "Single pass stereo on", "Quad views off" or both.
+    std::wstring what;
+    if (vr.singlePassStereo != 1)
+        what = L"Single pass stereo on";
+    if (vr.quadViews == 1)
+        what += std::wstring(what.empty() ? L"" : L" and ") + L"Quad views off";
+    std::vector<uint8_t> on;
+    if (!simqvfr::ace_vr::with_single_pass_stereo(bytes.data(), bytes.size(), on)) {
+        lines.push_back(L"ace: ACE's VR video settings need " + what + L", and the file isn't one this version can change: "
+                        L"set them in the game");
+        return;
+    }
+    if (dryRun) {
+        lines.push_back(L"ace: ACE's VR video settings need " + what + L" (a real launch would set them)");
+        return;
+    }
+    const fs::path backup = fs::path(path).concat(L".sqvfr-backup"), temp = fs::path(path).concat(L".sqvfr-new");
+    // The file as it was first: no backup, no change (the report would name a backup that isn't there).
+    if (!fs::exists(backup, ec)) {
+        if (ec || !fs::copy_file(path, backup, ec) || ec) {
+            lines.push_back(L"ace: ACE's VR video settings need " + what + L"; the file as it was couldn't be kept (" +
+                            backup.wstring() + L"), so it was left alone: set them in the game");
+            return;
+        }
+    }
+    bool written = false;
+    {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, temp.c_str(), L"wb") == 0 && f) {
+            written = fwrite(on.data(), 1, on.size(), f) == on.size();
+            written &= fclose(f) == 0;
+        }
+    }
+    // (checked as the layer will read it, then put in place in one step)
+    const simqvfr::ace_vr::VrSettings check = simqvfr::ace_vr::parse(on.data(), on.size());
+    if (written && check.parsed && check.singlePassStereo == 1 && check.quadViews != 1 &&
+        check.majorVersion == vr.majorVersion &&
+        MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        lines.push_back(L"ace: set ACE's " + what + L" in its VR video settings (" + path.wstring() +
+                        L"; the file as it was: " + backup.filename().wstring() + L")");
+        return;
+    }
+    DeleteFileW(temp.c_str());
+    lines.push_back(L"ace: ACE's VR video settings need " + what + L" and couldn't be changed (" + path.wstring() +
+                    L"): set them in the game");
+}
+
 // `launched`: the started game, its process handle kept open for the caller (the window follows it).
 int run(bool dryRun, LaunchedGame* launched = nullptr) {
     const fs::path here = exe_folder();
@@ -522,6 +602,9 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
                     L": verify the game's files in Steam");
 
     const std::wstring mode = ini_string(settings.wstring(), L"experiment", L"mode");
+    // ACE: its Single pass stereo on for a QVFR launch (the route needs it; ACE reads the file when it starts)
+    if (std::strcmp(info.id, "ace") == 0 && _wcsicmp(mode.c_str(), L"off") != 0)
+        ace_turn_on_single_pass_stereo(dryRun, importLines);
     const std::vector<std::wstring> environment = current_environment();
     const LayerPlan plan = plan_layers(implicit_registrations(), ini_layer_options(settings.wstring(), environment));
     // Nothing of Cheeky's runs in a game its anti-cheat protects: its layer is off (ini_layer_options), so the launch
@@ -571,7 +654,13 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
                                      kDebugLogLaunches);
     const fs::path log = logs / (std::wstring(L"session-") + stamp + L".log"), iniCopy = runFolder / L"sim-qvfr.ini";
     std::wstring error;
-    if (!write_run_folder(runFolder.wstring(), manifest.wstring(), library.wstring(), plan, error))
+    // Quad views offered to a game that renders them itself (GameFeatures::quadViewsOffer: ACE since 0.10), with
+    // [experiment] quad_views_offer=1 (off by default: Sim-QVFR's own QVFR runs; the game's quad views are the
+    // optional native route): listed in the layer's manifest for this launch (layer/offered_quad.cpp).
+    const bool offerQuadViews =
+        info.features.quadViewsOffer &&
+        GetPrivateProfileIntW(L"experiment", L"quad_views_offer", 0, settings.c_str()) != 0;
+    if (!write_run_folder(runFolder.wstring(), manifest.wstring(), library.wstring(), plan, error, offerQuadViews))
         return fail(error);
     if (!CopyFileW(settings.c_str(), iniCopy.c_str(), FALSE))
         return fail(L"cannot copy sim-qvfr.ini into " + runFolder.wstring());
@@ -635,6 +724,8 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     for (const std::wstring& line : importLines)
         say(L"  " + line);
     say(L"  layer:     " + library.wstring());
+    if (offerQuadViews)
+        say(L"  quad:      XR_VARJO_quad_views offered to the game ([experiment] quad_views_offer=1: the game's own quad views)");
     if (viaAntiCheat)
         say(L"  signature: " + signature_line(signature) +
             (dryRun && signature.state != SignatureState::Trusted ? L" (a real launch would refuse)" : L""));
@@ -984,6 +1075,34 @@ void choose_launcher_game() {
         games::set_launcher_game(*game);
 }
 
+// ACE 0.10's Single pass stereo and quad views from Saved Games\ACE\vr.videosettings (as the layer reads them,
+// games/ace/stereo_flag.cpp); -1 each when the file isn't there or isn't read.
+static void ace_vr_settings(int& singlePassStereo, int& quadViews) {
+    singlePassStereo = quadViews = -1;
+    PWSTR saved = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &saved)) || !saved) {
+        CoTaskMemFree(saved);
+        return;
+    }
+    const fs::path path = fs::path(saved) / L"ACE" / L"vr.videosettings";
+    CoTaskMemFree(saved);
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec || size == 0 || size > (1u << 20))
+        return;
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f)
+        return;
+    const size_t got = fread(bytes.data(), 1, bytes.size(), f);
+    fclose(f);
+    const ace_vr::VrSettings vr = ace_vr::parse(bytes.data(), got);
+    if (!vr.parsed)
+        return;
+    singlePassStereo = vr.singlePassStereo == 1 ? 1 : 0;  // (not in the file: the protobuf default, off)
+    quadViews = vr.quadViews == 1 ? 1 : 0;
+}
+
 PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
     const std::wstring ini = settings_path();
     PreflightInput in;
@@ -1031,6 +1150,8 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
     }
     in.layers = launcher_layer_plan();
     in.toolkitTurbo = exe.empty() ? -1 : toolkit_turbo(exe);
+    if (std::strcmp(games::launcher_game().id, "ace") == 0)
+        ace_vr_settings(in.aceSinglePassStereo, in.aceQuadViews);
     {
         const Settings settings = load_settings(ini);
         in.eyeTracked = settings.eyeTracking;

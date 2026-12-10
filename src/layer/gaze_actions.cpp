@@ -135,7 +135,10 @@ void gaze_init(XrInstance instance, bool extensionEnabled) {
         gaze.space = XR_NULL_HANDLE;
         gaze.extensionEnabled = extensionEnabled;
     }
-    if ((!experiment.composing() && !game->wants_gaze()) || !next.CreateActionSet)
+    // The game's quad view session (offered_quad.cpp) places its focus views on the gaze too, whatever mode says (ACE 0.10:
+    // the old route's fingerprint fails, mode is off, and without this the gaze set was never made: box stuck ahead).
+    // [quad] gaze changes live, so the set is made whatever it says now.
+    if ((!experiment.composing() && !game->wants_gaze() && !offeredQuad.active) || !next.CreateActionSet)
         return;
     XrActionSetCreateInfo setInfo{XR_TYPE_ACTION_SET_CREATE_INFO};
     strcpy_s(setInfo.actionSetName, "simqvfr_gaze");

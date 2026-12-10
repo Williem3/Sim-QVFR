@@ -6,6 +6,8 @@
 
 namespace simqvfr::replay_detail {
 
+// (Row numbers in these notes are ACE 0.9's. ACE 0.10 moved every row from 72 on: the shaders name those rows by the
+// macros of pass_rows_macros (replay_const_dump.cpp), which has both layouts and logs the one in use.)
 // The pass constants copied into our slot with the off-axis focus remap (ACE's layout, recon-ace.md "R1"): left
 // projections at rows 13/17/21/25, right at 95/103/107, each 4 rows x, y, z, w with w = (0,0,-1,0); row 38.xy target
 // size, row 84 the viewport rect, row 112.z eyeHalfWidthPixels. Rows 128-131 keep each eye's unjittered x/y rows.
@@ -16,6 +18,7 @@ namespace simqvfr::replay_detail {
 // eye's NDC off). The focus views take the same jitter in their own pixels
 // (the eye's NDC jitter x eye size / focus size), not the box's magnification of it: DLSS takes sub-pixel jitter.
 constexpr char kPatchShader[] = R"(
+// The rows that moved in ACE 0.10 come as macros (pass_rows_macros, replay_const_dump.cpp: 0.9's or 0.10's layout).
 cbuffer Source : register(b0) { float4 src[128]; };
 cbuffer Params : register(b1) { float2 halfExtent; float2 focusSize; uint4 from0; uint4 from1; uint4 to0; uint4 to1; uint fogSrv; uint shadowSrv; uint flipRightY; uint rawCopy; uint4 atmo0; uint4 atmo1; uint blurSrv; uint fogSrv1; uint eyeMode; float mipBias; float4 gaze; float4 gazePrev; uint4 sbs; };
 RWByteAddressBuffer dst : register(u0);
@@ -26,7 +29,7 @@ bool is_in(uint r, uint a, uint b, uint c, uint d) { return r == a || r == b || 
 // left's sign. Per-eye lists are left as they are.
 float4 row(uint r) {
     float4 v = src[r];
-    if (flipRightY != 0 && src[112].z != 0 && (r == 96 || r == 104 || r == 108)) v.z -= 2 * src[85].y;
+    if (flipRightY != 0 && src[R_HALF].z != 0 && (r == R_RPROJ + 1 || r == R_RUNJ + 1 || r == R_RPREV + 1)) v.z -= 2 * src[R_JIT].y;
     return v;
 }
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
@@ -36,9 +39,9 @@ float4 row(uint r) {
         return;
     }
     if (i >= 128) {
-        const uint from[4] = {17, 18, 103, 104};
+        const uint from[4] = {17, 18, R_RUNJ, R_RUNJ + 1};
         float4 kept = src[from[i - 128]];
-        kept.z += (i & 1) ? src[85].y : src[85].x;  // without the jitter
+        kept.z += (i & 1) ? src[R_JIT].y : src[R_JIT].x;  // without the jitter
         dst.Store4(i * 16, asuint(kept));
         return;
     }
@@ -47,40 +50,40 @@ float4 row(uint r) {
     // The box's centre off the eye's forward axis (the gaze; NDC, per eye: gaze.xy left, .zw right; a right-eye list
     // holds its eye in the left rows). The previous frame's projections take the previous frame's centre, so velocities
     // and reprojection stay right while the box moves.
-    const bool rightEye = !left || src[84].x > 0;
-    const bool prevRow = (i >= 21 && i <= 28) || (i >= 107 && i <= 110);
+    const bool rightEye = !left || src[R_VP].x > 0;
+    const bool prevRow = (i >= 21 && i <= 28) || (i >= R_RPREV && i <= R_RPREV + 3);
     const float2 g = prevRow ? (rightEye ? gazePrev.zw : gazePrev.xy) : (rightEye ? gaze.zw : gaze.xy);
-    const float2 jitter = src[85].xy;
-    const float ux = (left ? src[17].z : src[103].z) + jitter.x;  // each eye's own centre, without the jitter
-    const float uy = (left ? src[18].z : row(104).z) + jitter.y;
+    const float2 jitter = src[R_JIT].xy;
+    const float ux = (left ? src[17].z : src[R_RUNJ].z) + jitter.x;  // each eye's own centre, without the jitter
+    const float uy = (left ? src[18].z : row(R_RUNJ + 1).z) + jitter.y;
     // eyeMode (the live periphery): the eye's own projection, drawn smaller: no remap, the jitter kept in pixels
     const float ox = eyeMode ? 0 : ux - g.x, oy = eyeMode ? 0 : uy - g.y;
     const bool remap = eyeMode == 0;
     const float ax = 1.0 / halfExtent.x, ay = 1.0 / halfExtent.y;
     // The jitter's scale into the focus view's NDC: the same pixels' worth there as in the eye.
-    const float sx = src[84].z > 0 ? src[84].z / focusSize.x : ax, sy = src[84].w > 0 ? src[84].w / focusSize.y : ay;
-    if (is_in(i, 1, 13, 17, 21) || is_in(i, 25, 95, 103, 107)) {  // viewProjection and the projections
+    const float sx = src[R_VP].z > 0 ? src[R_VP].z / focusSize.x : ax, sy = src[R_VP].w > 0 ? src[R_VP].w / focusSize.y : ay;
+    if (is_in(i, 1, 13, 17, 21) || is_in(i, 25, R_RPROJ, R_RUNJ, R_RPREV)) {  // viewProjection and the projections
         const float own = i == 21 ? 0 : jitter.x;                 // this row's own jitter: all but prevProjection carry it
         v = ax * v + (ax * ox - own * (ax - sx)) * row(i + 3);    // x' = a x + b w, b = -a * centre = a * ox
-    } else if (is_in(i, 2, 14, 18, 22) || is_in(i, 26, 96, 104, 108)) {
+    } else if (is_in(i, 2, 14, 18, 22) || is_in(i, 26, R_RPROJ + 1, R_RUNJ + 1, R_RPREV + 1)) {
         const float own = i == 22 ? 0 : jitter.y;
         v = ay * v + (ay * oy - own * (ay - sy)) * row(i + 2);    // y' = c y + d w
     }
-    if (i == 85) v.xy = jitter * float2(sx, sy);
-    if (i == 90) v.x += mipBias;  // globalMaterialMipBias (the periphery texture bias: ACE's own eyes; 0 otherwise)
+    if (i == R_JIT) v.xy = jitter * float2(sx, sy);
+    if (i == R_MIP) v.x += mipBias;  // globalMaterialMipBias (the periphery texture bias: ACE's own eyes; 0 otherwise)
     if (i == 38 && remap) v.xy = float2(focusSize.x * 2, focusSize.y);  // (the eye stays in ACE's own target)
-    if (i == 84) v = float4(v.x > 0 ? focusSize.x : 0, 0, focusSize.x, focusSize.y);  // a right-eye list: its offset
+    if (i == R_VP) v = float4(v.x > 0 ? focusSize.x : 0, 0, focusSize.x, focusSize.y);  // a right-eye list: its offset
     if (i >= 29 && i <= 32)  // inverseViewProjection: inverse(R VP) = inverse(VP) inverse(R)
         v = float4(v.x * halfExtent.x, v.y * halfExtent.y, v.z, v.w - v.x * ox - v.y * oy);
-    if (i == 112 && v.z != 0) v.z = focusSize.x;  // eyeHalfWidthPixels (a float, as ACE writes it; 0 in per-eye lists)
+    if (i == R_HALF && v.z != 0) v.z = focusSize.x;  // eyeHalfWidthPixels (a float, as ACE writes it; 0 in per-eye lists)
     // Bindless indices the game's -> ours (R2b tile lists, R2c previous-frame colour): entityTilesIndex (row 0.x),
     // entityTilesIndexRight (112.y), the screen-space map indices (rows 76, 77). Unused pairs never match.
     const uint from[8] = {from0.x, from0.y, from0.z, from0.w, from1.x, from1.y, from1.z, from1.w};
     const uint to[8] = {to0.x, to0.y, to0.z, to0.w, to1.x, to1.y, to1.z, to1.w};
     [unroll] for (uint k = 0; k < 8; ++k) {
         if (remap && i == 0 && asuint(v.x) == from[k]) v.x = asfloat(to[k]);
-        if (remap && i == 112 && asuint(v.y) == from[k]) v.y = asfloat(to[k]);
-        if (remap && (i == 76 || i == 77)) {
+        if (remap && i == R_HALF && asuint(v.y) == from[k]) v.y = asfloat(to[k]);
+        if (remap && (i == R_MAPS || i == R_MAPS + 1)) {
             if (asuint(v.x) == from[k]) v.x = asfloat(to[k]);
             if (asuint(v.y) == from[k]) v.y = asfloat(to[k]);
             if (asuint(v.z) == from[k]) v.z = asfloat(to[k]);
@@ -88,16 +91,16 @@ float4 row(uint r) {
         }
     }
     // volumetricFogMapIndex (76.w): ACE's stereo lighting reads voxelGrid0 for both eyes; ours is eye 0's focus grid.
-    if (i == 76 && fogSrv != 0) v.w = asfloat(src[84].x > 0 && fogSrv1 != 0 ? fogSrv1 : fogSrv);  // right-eye list: grid 1
+    if (i == R_MAPS && fogSrv != 0) v.w = asfloat(src[R_VP].x > 0 && fogSrv1 != 0 ? fogSrv1 : fogSrv);  // right-eye list: grid 1
     // deferredShadowMapIndex (76.x): ours, from the focus depth (R2c).
-    if (i == 76 && shadowSrv != 0) v.x = asfloat(shadowSrv);
+    if (i == R_MAPS && shadowSrv != 0) v.x = asfloat(shadowSrv);
     // refractionMapIndex (76.z): our opaqueSceneBlur (P1).
-    if (i == 76 && blurSrv != 0) v.z = asfloat(blurSrv);
+    if (i == R_MAPS && blurSrv != 0) v.z = asfloat(blurSrv);
     // The atmosphere maps (73.y in-scatter, 73.z out-scatter, 75.x / 75.y sky): our focus copies, the right eye's set
     // for a right-eye list (its own offset, row 84.x > 0), eye 0's otherwise (ACE's stereo lists read _0 for both).
-    if (atmo0.x != 0 && (i == 73 || i == 75)) {
-        const uint4 a = src[84].x > 0 ? atmo1 : atmo0;
-        if (i == 73) { v.y = asfloat(a.x); v.z = asfloat(a.y); }
+    if (atmo0.x != 0 && (i == R_ATMO || i == R_SKY)) {
+        const uint4 a = src[R_VP].x > 0 ? atmo1 : atmo0;
+        if (i == R_ATMO) { v.y = asfloat(a.x); v.z = asfloat(a.y); }
         else if (a.z != 0) { v.x = asfloat(a.z); v.y = asfloat(a.w); }  // sky maps: 0 = keep ACE's
     }
     // sbs (the right eye's own haze, replay_right_eye_own): a single-pass-stereo list (112.z set) reads side-by-side
@@ -105,14 +108,14 @@ float4 row(uint r) {
     // (84.z doubled): ACE's own shaders read them at (pos - 84.xy) / 84.zw, so each eye's half reads its own eye's
     // data instead of eye 0's clamped last column. (The sky's copies leave sbs 0: its screen clouds read the screen uv
     // when 84.z equals the target's width, 38.x.)
-    if (sbs.w == 1 && src[112].z != 0) {
-        if (i == 84) v.z = 2 * v.z;
-        if (i == 73) { v.y = asfloat(sbs.x); v.z = asfloat(sbs.y); }
-        if (i == 76) v.w = asfloat(sbs.z);
+    if (sbs.w == 1 && src[R_HALF].z != 0) {
+        if (i == R_VP) v.z = 2 * v.z;
+        if (i == R_ATMO) { v.y = asfloat(sbs.x); v.z = asfloat(sbs.y); }
+        if (i == R_MAPS) v.w = asfloat(sbs.z);
     }
     // sbs.w 2 (fix D own): the right half of a stereo sky draw drawn again with these constants: the fog grid (76.w)
     // voxelGrid1, which the sky shader reads at its eye's own uv.
-    if (sbs.w == 2 && i == 76) v.w = asfloat(sbs.z);
+    if (sbs.w == 2 && i == R_MAPS) v.w = asfloat(sbs.z);
     dst.Store4(i * 16, asuint(v));
 }
 )";
@@ -128,38 +131,46 @@ constexpr UINT kPatchParams = 48;
 // prevProjectionUnjitteredRight (107-110; the previous jitter = the left eye's 21-24 minus its unjittered 25-28). The
 // pixel shader takes its eye from the pixel position, as in ACE's stereo draws: the rest stays.
 constexpr char kTyreRightShader[] = R"(
-cbuffer Src : register(b0) { float4 src[113]; };
+cbuffer Src : register(b0) { float4 src[128]; };
 RWByteAddressBuffer dst : register(u0);
+// (the right eye's rows as macros: pass_rows_macros, 0.9's or 0.10's layout)
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
-    if (i >= 113) return;
+    if (i >= 128) return;
     float4 v = src[i];
-    if (i >= 5 && i <= 8) v = src[i + 86];
-    else if (i >= 9 && i <= 12) v = src[i + 90];
-    else if (i >= 13 && i <= 16) v = src[i + 82];
-    else if (i >= 17 && i <= 20) v = src[i + 86];
-    else if (i >= 21 && i <= 24) v = src[i + 86] + (src[i] - src[i + 4]);
-    else if (i >= 25 && i <= 28) v = src[i + 82];
+    if (i >= 5 && i <= 8) v = src[i - 5 + R_RVIEW];
+    else if (i >= 9 && i <= 12) v = src[i - 9 + R_RPVIEW];
+    else if (i >= 13 && i <= 16) v = src[i - 13 + R_RPROJ];
+    else if (i >= 17 && i <= 20) v = src[i - 17 + R_RUNJ];
+    else if (i >= 21 && i <= 24) v = src[i - 21 + R_RPREV] + (src[i] - src[i + 4]);
+    else if (i >= 25 && i <= 28) v = src[i - 25 + R_RPREV];
     dst.Store4(i * 16, asuint(v));
 }
 )";
 constexpr UINT kTyreSlots = 64, kTyreSlotBytes = 2048;
 
-// frameData (root 0, 1136 B) for the focus replays: tileCount (uint2 at 0, the lighting's tile-list stride) is the
+// frameData (root 0: 1136 B in ACE 0.9, about 2.8 KB in 0.10, whose new rows 72-175 hold its lighting: the sun, ambient,
+// light and probe data; copied whole, 256 rows = the slot's 4096 bytes: a 72-row copy left them stale and the focus views
+// dark, 2026-12-09 fix2 dumps) for the focus replays: tileCount (uint2 at 0, the lighting's tile-list stride) is the
 // focus views' own grid. The game's grid is its eye's; a focus view with more pixels than the eye has more tiles, and
 // with the game's stride its lists wrapped and ran out (18:39 capture: a dark band and blocks in the focus image).
-// depthBindlessIndex (int at 1024, row 64.x): the scene depth ACE's particles sample at their own screen position for
+// depthBindlessIndex (int at 1024, row 64.x in 0.9; 1440, row 90.x in 0.10 by its shaders' reflection, 2026-12-09: row
+// 64 there is shadow data, and the spray kept reading ACE's eye depth, cut by our cockpit's shape): the scene depth ACE's particles sample at their own screen position for
 // their depth fade (water spray, smoke: Material DepthFade_Enable). The game's names its eye's depth; read at a focus
 // view's coordinates the spray compared against another part of the scene and faded out or flickered (2026-11-20, a
 // wet race). Ours is the focus views' resolved scene depth (0: left as the game's).
 constexpr char kFrameShader[] = R"(
-cbuffer Src : register(b0) { float4 src[72]; };
+cbuffer Src : register(b0) { float4 src[256]; };
 cbuffer P : register(b1) { uint tx; uint ty; uint depthSrv; };
 RWByteAddressBuffer dst : register(u0);
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
-    if (i >= 72) return;
+    if (i >= 256) return;
     uint4 v = asuint(src[i]);
     if (i == 0) { v.x = tx; v.y = ty; }
+#if ACE_010
+    if (i == 90 && depthSrv != 0) v.x = depthSrv;
+#else
     if (i == 64 && depthSrv != 0) v.x = depthSrv;
+#endif
     dst.Store4(i * 16, v);
 }
 )";
@@ -200,7 +211,7 @@ RWTexture3D<float4> dst : register(u0);
     dst[uint3(id.x + off, id.y, id.z)] = src.Load(int4(id, 0));
 }
 )";constexpr UINT kFogFirst = 16, kFogUavSlots = 40;  // 0-11 fog, 24-27 packing, 28 CAS, 29-31 resolves, 32 MSAA AA
-constexpr UINT kShadowSlots = 48, kShadowSlotBytes = 1024;
+constexpr UINT kShadowSlots = 48, kShadowSlotBytes = 4096;  // (ACE 0.10's shadow constants run past 1 KB)
 constexpr UINT kPostSlots = 16;  // 256 B each
 constexpr UINT kFogSlots = 32, kFogSlotBytes = 16384;  // the injection constants are 15,840 B
 
@@ -264,30 +275,58 @@ RWByteAddressBuffer dst : register(u0);
 // rcpEyeWidth the focus width. Mode 1: deferredShadows' (560 B) for eye `eye`: inverseViewProjection (0-3) the same
 // way, with that eye's centre from the normals constants (b0).
 constexpr char kShadowShader[] = R"(
-cbuffer Normals : register(b0) { float4 nrm[18]; };
-cbuffer Shadow : register(b1) { float4 shd[35]; };
+// ACE_010 (pass_rows_macros): ACE 0.10's layouts. normalReconstructionViewSpace (root 2): four inverse projections in
+// column registers, left 16-19, right 20-23, and (the previous frame's) 24-27 / 28-31; bufferSize 32; 33 (0, eyeSplitX,
+// width, width); 34 (rcpEyeWidth, rcpEyeWidth, 1, 1). 0.9's: inverse projections 4-7 / 12-15, bufferSize 16, eyeSplitX
+// and rcpEyeWidth 17.z/w. deferredShadows (root 5, 960 B in 0.10: its PS's params cbuffer): inverseViewProjection 0-3 in
+// both, the rest the eye's own (uvScaleAndOffset at 57 picks the eye's half of the target). (2026-12-09: the fix4 run R
+// dumps and the X capture's disassembly.)
+cbuffer Normals : register(b0) { float4 nrm[256]; };
+cbuffer Shadow : register(b1) { float4 shd[256]; };
 cbuffer Params : register(b2) { float box; uint mode; uint eye; float fw; float fh; float boxY; float4 gaze; };  // gaze: value 8
 RWByteAddressBuffer dst : register(u0);
+#if ACE_010
+static const uint kLeftInv = 16, kRightInv = 20;
+#else
+static const uint kLeftInv = 4, kRightInv = 12;
+#endif
+// The inverse projection block (4 registers) holding register i, its eye: 0 none.
+uint inv_block(uint i, out bool right) {
+    right = false;
+#if ACE_010
+    if (i >= 16 && i <= 31) { right = ((i - 16) / 4) % 2 == 1; return 16 + ((i - 16) / 4) * 4; }
+#else
+    if (i >= 4 && i <= 7) return 4;
+    if (i >= 12 && i <= 15) { right = true; return 12; }
+#endif
+    return 0;
+}
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+    if (i >= 256) return;  // (the slot's 4096 B: 0.9's 288 / 560 B, 0.10's larger buffers)
     if (mode == 0) {
-        if (i >= 18) return;
         float4 v = nrm[i];
-        if ((i >= 4 && i <= 7) || (i >= 12 && i <= 15)) {
-            const uint b = i < 8 ? 4 : 12;
-            const float2 g = i < 8 ? gaze.xy : gaze.zw;
+        bool right;
+        const uint b = inv_block(i, right);
+        if (b != 0) {
+            const float2 g = right ? gaze.zw : gaze.xy;
             const float ox = nrm[b + 3].x / nrm[b].x - g.x, oy = nrm[b + 3].y / nrm[b + 1].y - g.y;
             if (i == b) v *= box;
             if (i == b + 1) v *= boxY;
             if (i == b + 3) v = v - ox * nrm[b] - oy * nrm[b + 1];
         }
+#if ACE_010
+        if (i == 32) v = float4(2 * fw, fh, 1.0 / (2 * fw), 1.0 / fh);
+        if (i == 33) { v.y = fw; v.z = 2 * fw; v.w = 2 * fw; }
+        if (i == 34) { v.x = 1.0 / fw; v.y = 1.0 / fw; }
+#else
         if (i == 16) v = float4(2 * fw, fh, 1.0 / (2 * fw), 1.0 / fh);
         if (i == 17) { v.z = fw; v.w = 1.0 / fw; }
+#endif
         dst.Store4(i * 16, asuint(v));
         return;
     }
-    if (i >= 35) return;
     float4 v = shd[i];
-    const uint b = eye == 0 ? 4 : 12;
+    const uint b = eye == 0 ? kLeftInv : kRightInv;
     const float2 g = eye == 0 ? gaze.xy : gaze.zw;
     const float ox = nrm[b + 3].x / nrm[b].x - g.x, oy = nrm[b + 3].y / nrm[b + 1].y - g.y;
     if (i == 0) v *= box;
@@ -380,7 +419,11 @@ cbuffer P : register(b1) { float box; float ox; float oy; float k; float fw; flo
                            uint depthSrv; uint flagsSrv; uint mbUav; uint velOnlyUav; uint flagsUav; uint aaUav; float pox; float poy; float boxY; float ky; };
 RWByteAddressBuffer dst : register(u0);
 [numthreads(32, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+#if ACE_010
+    if (i >= 20) return;  // 0.10's packing constants: 320 B (flagsTextureOutputIndex 19.x; no AA output)
+#else
     if (i >= 22) return;
+#endif
     float4 v = src[i];
     const float a = 1.0 / box, ay = 1.0 / boxY;
     if (i == 0) v *= box;
@@ -393,8 +436,12 @@ RWByteAddressBuffer dst : register(u0);
     if (i == 15) { v.x = asfloat(mbUav); v.y = asfloat(uint(fw)); v.z = asfloat(uint(fh)); }
     if (i == 16) { v.y = asfloat(velOnlyUav); v.w = asfloat(flagsSrv); }
     if (i == 17) v.x = offX;
+#if ACE_010
+    if (i == 19) v.x = asfloat(flagsUav);  // flagsTextureOutputIndex: ACE's own flags texture left alone
+#else
     if (i == 20) v.w = asfloat(flagsUav);
     if (i == 21) v.w = asfloat(aaUav);
+#endif
     dst.Store4(i * 16, asuint(v));
 }
 )";

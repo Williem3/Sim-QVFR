@@ -60,6 +60,10 @@ struct GameFeatures {
     // RTX 20 series or newer, SMVR elsewhere): the launcher's Rendering card says how, the overlay's badge shows what each
     // frame drew (ACC's API path). Not multiView (the layer's layout: LMU).
     bool multiViewSwitch = false;
+    // Quad views offered to the game ([experiment] quad_views_offer, at launch; layer/offered_quad.cpp): a game that renders
+    // quad views itself when the runtime offers XR_VARJO_quad_views (ACE since 0.10) gets them on any runtime: the launcher
+    // lists the extension in the launch's layer manifest, the layer runs the game's quad view session over a stereo one.
+    bool quadViewsOffer = false;
 };
 
 // Sim-QVFR's own DLSS inside the game's anti-aliasing chain (the SCS games: sideLoadedDlss with layerMultiView;

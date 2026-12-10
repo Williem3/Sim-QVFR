@@ -126,6 +126,10 @@ LiveSettings read_live(const wchar_t* ini) {
     l.offset = read_focus_offset(ini);
     l.gazeDeadzone = read_gaze_deadzone(ini) / 10.0;
     l.focusQuadDistance = read_focus_quad_distance(ini);
+    {
+        const UINT alpha = GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 99, ini);
+        l.focusLayerAlpha = alpha <= 8 ? static_cast<int>(alpha) : -1;
+    }
     l.focusMask = ini_flag(ini, kFocusMask);
     l.focusMaskMargin = ini_int(ini, kFocusMaskMargin);
     if (features.focusCorridor) {
@@ -266,7 +270,11 @@ void load_experiment() {
                     logf("experiment: ACE's QVFR off for this launch (fingerprint %s): running as mode=off (ini mode=%ls)",
                          why.c_str(), mode);
                     experiment.aceFingerprintOff = true;
-                    games::qvfr_off(games::QvfrOffReason::GameBuild, ("ACE fingerprint " + why).c_str());  // the notice
+                    // ACE 0.10's Single pass stereo off: a setting to turn on, not a build to wait for (stereo_flag.cpp's
+                    // refusal names it so)
+                    const bool setting = why.find("Single pass stereo video setting is off") != std::string::npos;
+                    games::qvfr_off(setting ? games::QvfrOffReason::GameSetting : games::QvfrOffReason::GameBuild,
+                                    ("ACE fingerprint " + why).c_str());  // the notice
                 } else {
                     logf("experiment: %ls's QVFR off for this launch (its mod: %s): running as mode=off (ini mode=%ls)",
                          game->info()->name, why.c_str(), mode);
@@ -314,17 +322,61 @@ void load_experiment() {
                                           : "the game's image read at xrEndFrame, after its release (black on Varjo)");
     }
     // focus_layer=1: the focus views as a layer of their own over the periphery, nothing composed at native size
-    // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game with separate views only (LMU) for now.
-    experiment.focusLayer =
-        static_cast<int>(std::min(2u, GetPrivateProfileIntW(L"experiment", L"focus_layer", 0, ini.c_str())));
-    if (experiment.focusLayer && !(experiment.views4ComposeD3D11 && game->qvfr_separate_views())) {
-        logf("experiment: focus_layer ignored: %ls is not a D3D11 game with separate views (LMU)", game->info()->name);
+    // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game composed by the layer: separate views
+    // (LMU) or eye columns (ACC: the periphery is its eye view's region of the game's whole image); or ACE's API path
+    // (D3D12: replay_compose, checked again below once the path is known).
+    // On by default for every game the layer composes (the launcher's Settings, Advanced: Focus as its own layer, [quad]
+    // focus_layer; 0 off: composed as before). [experiment] focus_layer=2 (a test) the quads instead. Games that compose
+    // in-game themselves (ATS/ETS2, rFactor 2) or another way: not applicable, said once.
+    const bool aceFocusLayer = std::strcmp(game->info()->id, "ace") == 0;
+    const UINT quadKey = GetPrivateProfileIntW(L"quad", L"focus_layer", 1, ini.c_str());
+    const UINT testKey = GetPrivateProfileIntW(L"experiment", L"focus_layer", 99, ini.c_str());
+    experiment.focusLayer = testKey == 2 ? 2 : quadKey != 0 ? 1 : 0;
+    const bool composedHere =
+        aceFocusLayer || (experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()));
+    // On by default (the Settings toggle) for ACE and ACC only, for now: LMU and X-Plane keep the composed picture
+    // until their own release (colour correction with focus_layer, frame generation with it); [experiment]
+    // focus_layer=1 turns it on there for a test.
+    const bool defaultOnGame = aceFocusLayer || std::strcmp(game->info()->id, "acc") == 0;
+    if (experiment.focusLayer == 1 && composedHere && !defaultOnGame && testKey != 1) {
+        logf("experiment: focus_layer off for %ls in this release (on for ACE and ACC; [experiment] focus_layer=1 "
+             "turns it on)",
+             game->info()->name);
+        experiment.focusLayer = 0;
+    }
+    if (experiment.focusLayer && !composedHere) {
+        logf("experiment: focus_layer not applicable: %ls's picture isn't composed by the layer (separate views or eye "
+             "columns on D3D11, or ACE's API path)",
+             game->info()->name);
         experiment.focusLayer = 0;
     } else if (experiment.focusLayer) {
         logf("experiment: focus_layer=%d: the periphery submitted as the game rendered it, the focus views over it as %s "
              "(feather in alpha); composed as before with the helmet on",
              experiment.focusLayer,
              experiment.focusLayer == 2 ? "a quad layer per eye, 100 m out" : "a second projection layer");
+        experiment.focusLayerEdge =
+            static_cast<float>(std::min(20u, GetPrivateProfileIntW(L"experiment", L"focus_layer_edge", 3, ini.c_str()))) /
+            100.0f;
+        const UINT alphaIni = GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 99, ini.c_str());
+        experiment.focusLayerAlphaAuto = alphaIni == 99;  // unset: by the runtime at xrCreateSession
+        experiment.focusLayerAlpha = static_cast<int>(experiment.focusLayerAlphaAuto ? 8u : std::min(8u, alphaIni));
+        const int alphaMode = experiment.focusLayerAlpha.load();
+        static const char* const kAlphaModes[9] = {"unpremultiplied (the layer's flag set)",
+                                                   "premultiplied in linear light",
+                                                   "premultiplied in sRGB-encoded values",
+                                                  "DIAGNOSTIC: the box our copy of the periphery, opaque",
+                                                  "DIAGNOSTIC: the focus layer invisible (alpha 0)",
+                                                  "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied linear",
+                                                  "DIAGNOSTIC: the box our periphery copy at alpha 0.5, premultiplied sRGB-encoded",
+                                                  "the focus alone, feather in alpha, premultiplied sRGB-encoded (no periphery copy)",
+                                                  "the focus alone, feather in alpha, premultiplied in linear light (no periphery copy)"};
+        logf("experiment: focus_layer_edge=%.0f%%: the focus layer's outer edge fades out over the periphery's colour; "
+             "focus_layer_alpha=%d%s: alpha %s %s%s",
+             experiment.focusLayerEdge * 100, alphaMode,
+             experiment.focusLayerAlphaAuto ? " (unset: chosen by the runtime once the session starts)" : "",
+             kAlphaModes[alphaMode],
+             simqvfr::kDevBuild ? "(Ctrl+Alt+A cycles it)" : "",
+             experiment.focusLayerEdge > 0 ? "" : "; edge 0: a hard opaque edge");
     }
     // native_quad_views (auto by default): the runtime composes the four views if it offers quad views
     // (layer/native_quad.cpp). The instance already asked for the extension (native_quad_wanted); here only whether this
@@ -359,6 +411,24 @@ void load_experiment() {
         experiment.replayPost = GetPrivateProfileIntW(L"experiment", L"replay_post", api, ini.c_str()) != 0;
         experiment.replayCompose = experiment.replayPost && !experiment.views4 &&
                                    GetPrivateProfileIntW(L"experiment", L"replay_compose", api, ini.c_str()) != 0;
+        if (experiment.focusLayer && std::strcmp(game->info()->id, "ace") == 0 && !experiment.replayCompose) {
+            log_line("experiment: focus_layer ignored: ACE's API path isn't composing (replay_compose off or views4)");
+            experiment.focusLayer = 0;
+        }
+        experiment.focusLayerTrace = GetPrivateProfileIntW(L"experiment", L"focus_layer_trace", 0, ini.c_str()) != 0;
+        experiment.focusLayerTurned = GetPrivateProfileIntW(L"experiment", L"focus_layer_turned", 0, ini.c_str()) != 0;
+        // On by default (0 turns it off): Willie's T4 run on a Pimax (2026-12-09), ACE's odd 833-row periphery submitted
+        // at 832 rows took away the step and wobble at the focus layer's edge.
+        experiment.focusLayerEvenRows =
+            GetPrivateProfileIntW(L"experiment", L"focus_layer_even_rows", 1, ini.c_str()) != 0;
+        if (experiment.focusLayer && experiment.focusLayerTurned)
+            log_line("experiment: focus_layer_turned=1: the focus layer as ACC's, a pose turned to the box's centre and a "
+                     "symmetric FOV, the focus image resampled into it");
+        experiment.focusLayerUpscale = static_cast<int>(
+            std::min(400u, GetPrivateProfileIntW(L"experiment", L"focus_layer_periphery_upscale", 0, ini.c_str())));
+        if (experiment.focusLayer && experiment.focusLayerUpscale)
+            logf("experiment: focus_layer_periphery_upscale=%d: ACE's periphery enlarged %.2fx by our own pass before the "
+                 "runtime gets it", experiment.focusLayerUpscale, experiment.focusLayerUpscale / 100.0);
         experiment.replayDlss = GetPrivateProfileIntW(L"experiment", L"replay_dlss", api, ini.c_str());
         experiment.replayEyeCapture = GetPrivateProfileIntW(L"experiment", L"replay_eye_capture", 0, ini.c_str()) != 0;
         {  // the API path's DLSS presets, by letter (F the cheaper older model, K, M ...); empty: ACE's own
@@ -416,6 +486,7 @@ void load_experiment() {
     // A diagnostic hotkey: development builds only (dev_build.h).
     experiment.logCppExceptions =
         simqvfr::kDevBuild && GetPrivateProfileIntW(L"experiment", L"log_cpp_exceptions", 0, ini.c_str()) != 0;
+    experiment.replayCensusFrame = GetPrivateProfileIntW(L"experiment", L"replay_census_frame", 0, ini.c_str());
     experiment.replayCensusHotkey =
         simqvfr::kDevBuild && GetPrivateProfileIntW(L"experiment", L"replay_census_hotkey", 0, ini.c_str()) != 0;
     experiment.d3d11CaptureFrame = GetPrivateProfileIntW(L"experiment", L"d3d11_capture_frame", 0, ini.c_str());
@@ -515,6 +586,12 @@ void load_experiment() {
     experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
     if (experiment.framegen)
         framegen_configure(ini.c_str());
+    // focus_layer: frame generation warps the composed output image, which focus_layer doesn't make (its own layers
+    // then): composed as before while frame generation is asked for, in every game.
+    if (experiment.framegen && experiment.focusLayer) {
+        log_line("experiment: focus_layer off for this launch: frame generation warps the composed image");
+        experiment.focusLayer = 0;
+    }
     if (experiment.framegen)
         logf("experiment: framegen asked for (2x: the game at half the refresh, the slots between filled by the layer%s)",
              experiment.cpuSettings ? "" : "; stays off: a baseline or log-only run");

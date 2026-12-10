@@ -214,7 +214,7 @@ set(SIM_QVFR_XPLANE_SOURCES
 set(SIM_QVFR_ACE_SOURCES
   src/games/ace/replay_probe.cpp
   src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp
-  src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp
+  src/games/ace/replay_eye_live.cpp src/games/ace/replay_const_dump.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp
   src/games/ace/replay_mirror.cpp
   src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp
   src/games/ace/focus_images.cpp
@@ -332,7 +332,7 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/gaze_actions.cpp src/layer/gaze.cpp src/layer/gaze_trace.cpp src/layer/quad_state.cpp src/layer/reports.cpp src/layer/session.cpp
   src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/captures.cpp src/layer/visibility_mask.cpp
   src/layer/views.cpp src/layer/live_ini.cpp
-  src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp
+  src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
   src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -432,7 +432,7 @@ if(SIM_QVFR_ACE_AS_MOD)
     target_include_directories(sim_qvfr_ace PRIVATE "${NGX_SDK_DIR}/include")
     target_compile_definitions(sim_qvfr_ace PRIVATE SIM_QVFR_NGX)
   endif()
-  target_link_libraries(sim_qvfr_ace PRIVATE d3d12 d3d11 dxgi d3dcompiler windowscodecs ole32 dxguid bcrypt)
+  target_link_libraries(sim_qvfr_ace PRIVATE d3d12 d3d11 dxgi d3dcompiler windowscodecs ole32 shell32 dxguid bcrypt)
   set_target_properties(sim_qvfr_ace PROPERTIES OUTPUT_NAME sim-qvfr-ace
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/ace)
   sim_qvfr_version_info(sim_qvfr_ace sim-qvfr-ace.dll VFT_DLL "Sim-QVFR game mod: Assetto Corsa EVO")

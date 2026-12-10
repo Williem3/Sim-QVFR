@@ -83,6 +83,7 @@ struct Stream {
         ID3D12RootSignature* root;
         D3D12_GPU_DESCRIPTOR_HANDLE tables[8];
         D3D12_GPU_VIRTUAL_ADDRESS cbv;  // root 5: the eye's 560-B constants
+        D3D12_VIEWPORT viewport;        // as ACE drew it: half the eye's size in 0.9, the whole eye in 0.10
     };
     std::vector<ShadowDraw> shadowDraws;
     // R2c: a list with one eye-size viewport (ACE's per-eye transparents), and the OIT composite's tables
@@ -411,6 +412,7 @@ struct Focus {
     uint32_t shadowSlot = 0;
     ComPtr<ID3D12Resource> normals, shadow;
     UINT shadowFw = 0, shadowFh = 0;
+    bool shadowFull = false;  // our deferred shadow at the focus views' full size (ACE 0.10 draws its at the eye's), else half
     int shadowRtvSlot = -1;
     D3D12_CPU_DESCRIPTOR_HANDLE shadowRtv{};
     bool shadowBroken = false, shadowReady = false;
@@ -882,6 +884,36 @@ Replay* eye_acquire();
 void eye_record(List* gameList, const Stream& s);
 // The region of a borrowed eye image in use (the live periphery); `output`: an image after the game's DLSS (its output size).
 void atmo_source_region(List* l, bool eyeImage, bool output = false);
+
+// ---- replay_const_dump.cpp: ACE's pass constants (renderPassData, root 1) rows by ACE version, their check, the dumps
+// The rows that moved between ACE 0.9 and 0.10 (0.10: everything from row 72 on; rows 0-38 kept their places).
+struct PassRows {
+    const char* name;  // "0.9" or "0.10"
+    UINT viewport;     // screenOffset / screenSizeDiv (0.9 84)
+    UINT jitter;       // jitter / jitterOffset (0.9 85)
+    UINT mipBias;      // globalMaterialMipBias .x (0.9 90; 0.10 not confirmed: no row)
+    UINT half;         // singlePassStereoPS, entityTilesIndexRight, eyeHalfWidthPixels (0.9 112)
+    UINT atmo;         // .y atmosphereInScatter, .z OutScatter (0.9 73)
+    UINT sky;          // .x / .y the sky maps (0.9 75)
+    UINT maps;         // deferredShadow, heroShadow, refraction, volumetricFog (0.9 76); +1 the screen-space maps (77)
+    UINT rightView, rightPrevView, rightProj, rightUnjit, rightPrev;  // the right eye's 4-row blocks (0.9 91/99/95/103/107)
+};
+const PassRows& pass_rows();
+// The macros the shaders that read those rows are compiled with (R_VP, R_JIT, ...), null-terminated. The first call
+// logs the layout.
+const D3D_SHADER_MACRO* pass_rows_macros();
+
+// ---- replay_const_dump.cpp (replay_const_dump: ACE's raw root-1 constants, ACE 0.10's port)
+// Made at the focus setup whatever `count` (the pass_constants check reads back through it too).
+void const_dump_setup(uint32_t count, uint64_t first);
+void const_dump_record(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo);
+// kind 1 ACE's root 0 (frameData), 2 / 3 our copies of root 1 / root 0 (recorded after the copies, in CBV state)
+void const_dump_record_kind(List* l, D3D12_GPU_VIRTUAL_ADDRESS va, bool stereo, int kind);
+void const_dump_poll();
+void const_dump_note_vs(const D3D12_SHADER_BYTECODE& vs);
+// replay_shader_capture: a pipeline's shader saved (once per distinct shader) and logged with the pipeline.
+void shader_capture_note(ID3D12PipelineState* pso, const char* stage, const D3D12_SHADER_BYTECODE& bc);
+bool shader_capture_on();
 
 // ---- replay_samples.cpp
 void focus_copy_sample();

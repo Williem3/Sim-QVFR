@@ -103,11 +103,39 @@ struct Experiment {
     bool views4ShowCopies = false;         // views4 debug: submit quarters 2-3 (the copies) instead of 0-1
     bool views4Compose = false;            // views4: blend the focus views into the outer views (native-size output)
     bool views4ComposeD3D11 = false;       // views4_compose for a D3D11 game (qvfr_compose_d3d11; V4D3D11 below)
-    // [experiment] focus_layer=1 (a D3D11 game with separate views: LMU): nothing composed at native size. The periphery
+    // [experiment] focus_layer=1 (a D3D11 game the layer composes: LMU's separate views, ACC's eye columns): nothing
+    // composed at the output's size. The periphery
     // goes to the runtime as the game rendered it, the focus views as a second projection layer over it (their
     // feather in alpha), so the runtime samples the focus views at their own density (V4D3D11::focusChain).
     // 2: the focus views as two quad layers instead, one per eye (SteamVR misplaced and warped the projection layer).
     int focusLayer = 0;
+    // focus_layer (not native quad views): the focus layer's outer edge, as a share of the box (the feather's units),
+    // that fades out to nothing over the periphery's own colour ([experiment] focus_layer_edge, percent, default 3;
+    // 0: a hard opaque edge, round 2's). Hides a hard line and the runtime's colour fringe at the layer's edge.
+    float focusLayerEdge = 0.03f;
+    // How the faded edge's alpha goes to the runtime ([experiment] focus_layer_alpha): 0 unpremultiplied (the layer's
+    // UNPREMULTIPLIED flag; a runtime ignoring it shows a bright, hazy ring), 1 premultiplied in linear light (a runtime
+    // blending sRGB-encoded values shows a pale ring), 2 premultiplied in sRGB-encoded values (exact for a runtime that
+    // blends encoded values and ignores the flag). Live: Ctrl+Alt+A cycles it (views4_submit), a log line each time.
+    // 7: clean on Pimax (blends sRGB-encoded values, ignores the unpremultiplied flag; run 8), 8: its linear twin, clean
+    // on SteamVR (blends in linear light as OpenXR says; 2026-12-09). Unset in the ini: chosen by the runtime at
+    // xrCreateSession (focusLayerAlphaAuto; focus_layer_alpha_for_runtime).
+    std::atomic<int> focusLayerAlpha = 8;
+    bool focusLayerAlphaAuto = true;
+    bool focusLayerTrace = false;
+    // [experiment] focus_layer_periphery_upscale, percent (0 off; 100 the same pass at 1x, 250 2.5x): ACE's periphery
+    // enlarged by our own pass (Catmull-Rom) before the runtime gets it, with focus_layer on ACE's API path.
+    int focusLayerUpscale = 0;
+    // [experiment] focus_layer_turned=1: ACE's focus layer submitted as ACC's is, a pose turned to the box's centre with
+    // a symmetric FOV around it, the off-axis focus image resampled into that frustum (FocusLayerPS's region path).
+    bool focusLayerTurned = false;
+    // [experiment] focus_layer_even_rows (default 1): the periphery layer's rect an even number of rows (an odd height
+    // loses its bottom row and the down tangent moves up by that row): with ACE's odd 833 rows a Pimax showed a step and
+    // a wobble at the focus layer's edge (Willie's T4 run, 2026-12-09), gone at 832.
+    bool focusLayerEvenRows = true;  // [experiment] focus_layer_trace=1: the wobble trace at the 600th frame (views4_submit)
+    // focus_layer_alpha as the ini last gave it (-1 unset; live_apply on the ini worker): a live change of the key (the
+    // headset menu's Focus layer edge) applies, a Ctrl+Alt+A pick holds until the key itself changes.
+    int focusLayerAlphaIni = -1;
     // [experiment] copy_at_release (D3D11 compositor with the game's whole target in its chain: ACC, X-Plane): the
     // game's image copied at its release, read from that copy at xrEndFrame (V4D3D11::Chain::held). Unset
     // (copyAtReleaseAuto): on for Varjo's runtime only (it shares a released image with its compositor; issue 61),
@@ -167,6 +195,7 @@ struct Experiment {
     UINT pixCaptureFrame = 0;              // PIX GPU capture from this xrEndFrame (probe/pix_capture.h), 0 = off
     bool pixCaptureHotkey = false;         // pix_capture_hotkey=1: the frame capture hotkey takes a PIX capture (D3D12)
     bool logCppExceptions = false;         // log_cpp_exceptions=1 (development builds): probe/cpp_exceptions.h
+    uint32_t replayCensusFrame = 0;       // replay_census_frame=N (ACE's API path): the draw census once, at frame N
     bool replayCensusHotkey = false;      // replay_census_hotkey=1 (development builds, ACE's API path): the frame capture
                                            // hotkey logs the next frames' draws by pipeline and saves the eye images
     double eyeScale = 1.0;        // round 8: scales the recommended eye size ACE sees (linear)
@@ -297,6 +326,7 @@ struct LiveSettings {
     bool stock = false;      // [quad] stock (a game with GameFeatures::showcase; quad/showcase.h)
     int eyeOff = -1;         // [quad] eye_off (a game with GameFeatures::eyeOff; quad/eye_off.h): -1 none, 0 left, 1 right
     int focusQuadDistance = 100;  // [experiment] focus_quad_distance, metres (focus_layer=2)
+    int focusLayerAlpha = -1;     // [experiment] focus_layer_alpha 0-8; -1 unset (the runtime's choice)
     bool focusMask = true;        // [quad] focus_mask (quad/focus_mask.h)
     // [quad] focus_corridor (a game with GameFeatures::focusCorridor): road focus (applied with fixed foveation only).
     bool focusCorridor = kFocusCorridor.def != 0;
@@ -506,6 +536,12 @@ struct Quad {
     uint32_t appAcquired = 0;
     XrSwapchain outChain = XR_NULL_HANDLE;  // this layer's double-wide output
     std::vector<ID3D12Resource*> outImages;
+    // focus_layer on ACE's API path: the output chain isn't made at adoption (nothing is composed at native size; about
+    // 1 GB of VRAM at a Pimax's density), but at the first frame that must be composed (the helmet on, the focus layer
+    // failed): quad_output_chain, from ACE's chain's description and session kept here.
+    bool outDeferred = false;
+    XrSession outSession = XR_NULL_HANDLE;
+    XrSwapchainCreateInfo outInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     PendingImage outPending;  // outChain's image left acquired by a timed-out wait
     ID3D12Device* device = nullptr;
     ID3D12CommandQueue* queue = nullptr;
@@ -547,6 +583,42 @@ struct Quad {
     XrFovf v4SubmitFov[2] = {};  // the FOV the composed output covers (views4_compose), for views4_submit
     XrFovf v4LoggedGameFov[2] = {};  // ACE's submitted FOV, as last logged against v4SubmitFov
     bool v4Composed = false;
+    // focus_layer on ACE's API path (replay_compose; views4_d3d12 in the log): the focus views drawn into a swapchain of
+    // their own (kHelmetLayerFormat, both eyes side by side, focusW x focusH each: the replay's focus image), the
+    // periphery submitted out of ACE's own image, nothing composed at native size. The swapchain is made at xrEndFrame
+    // (views4_submit, which has the session) once replay_compose asked for its size (focusWantW/H); until then, and with
+    // the helmet on, frames are composed as before. focusFailed: its swapchain failed (composed as without it).
+    XrSwapchain focusChain = XR_NULL_HANDLE;
+    std::vector<ID3D12Resource*> focusImages;
+    PendingImage focusPending;
+    uint32_t focusW = 0, focusH = 0, focusWantW = 0, focusWantH = 0;
+    bool focusFailed = false;
+    bool v4Layered = false;  // this frame went out as two layers (replay_compose -> views4_submit)
+    // [experiment] focus_layer_periphery_upscale: the periphery enlarged into a swapchain of its own (upChain, both eyes
+    // side by side, upW x upH each), submitted in place of ACE's image; made at xrEndFrame as focusChain.
+    XrSwapchain upChain = XR_NULL_HANDLE;
+    std::vector<ID3D12Resource*> upImages;
+    PendingImage upPending;
+    uint32_t upW = 0, upH = 0, upWantW = 0, upWantH = 0;
+    bool upFailed = false, layerPeripheryOwn = false;
+    int layerFocusRect[2][4] = {};   // each eye's focus view in focusChain: x, y, w, h
+    XrRect2Di layerOuterRect[2] = {};  // each eye's periphery in ACE's image (the live periphery's region)
+    float layerFocusTan[2][4] = {}, layerOuterTan[2][4] = {};
+    // focus_layer_turned: each eye's turn (eye frame -> the box centre's) and the symmetric FOV submitted in it
+    bool layerTurned = false;
+    XrQuaternionf layerTurn[2] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
+    float layerTurnTan[2][4] = {};
+    uint64_t layered = 0;  // frames sent as two layers
+    // focus_layer's wobble trace (views4_submit's 'layer trace' lines): frames still to log (Ctrl+Alt+W in a development
+    // build, or [experiment] focus_layer_trace at the 600th frame), and what replay_compose used for this frame: the
+    // gaze offset the focus was drawn with, the box, its count of composed or layered frames.
+    int traceFrames = 0;
+    int layerCaptures = 0;  // focus_layer's measuring capture: images still to save (every 8th frame), Ctrl+Alt+W
+    bool traceAutoDone = false;
+    float layerGaze[2][2] = {};
+    double layerBox[2] = {};
+    uint64_t composeFrames = 0;
+    bool layerHelmetLogged = false, layerGradeLogged = false;
     int captures = 0;
     ULONGLONG lastCapture = 0;
     bool failureLogged = false;
@@ -633,6 +705,7 @@ struct V4D3D11 {
     bool padGradeFailed = false;
     int padGradeRetry = 0;          // frames left before a failed graded copy is tried again (the focus views ungraded)
     bool padGradeLogged = false;    // that failure, logged once a session
+    bool ownPeripheryFailLogged = false;  // focus_layer on eye columns: the periphery's own chain missing, once
     bool gradeLayerLogged = false;  // focus_layer without native quad views: "colour correction isn't applied", once
     // How the last race frame's colour correction went (the headset menu's Color page): 0 applied or off, 1 paused
     // (the periphery couldn't be graded this frame), 2 not available in this mode.

@@ -263,7 +263,7 @@ LayerPlan plan_layers(const std::vector<Registration>& registrations, const Opti
 }
 
 bool write_run_folder(const std::wstring& folder, const std::wstring& layerManifest, const std::wstring& layerLibrary,
-                      const LayerPlan& plan, std::wstring& error) {
+                      const LayerPlan& plan, std::wstring& error, bool offerQuadViews) {
     std::error_code ec;
     fs::create_directories(folder, ec);
     if (ec) {
@@ -281,6 +281,12 @@ bool write_run_folder(const std::wstring& folder, const std::wstring& layerManif
     layer->set_string("library_path", narrow(layerLibrary));
     layer->erase("disable_environment");  // that variable silences an installed copy for this launch
     layer->erase("enable_environment");
+    if (offerQuadViews) {  // XR_VARJO_quad_views_SPEC_VERSION 2 (third_party/openxr)
+        json::Value list;
+        json::parse(R"([{"name": "XR_VARJO_quad_views", "extension_version": "2"}])", list);
+        layer->erase("instance_extensions");
+        layer->members.emplace_back("instance_extensions", std::move(list));
+    }
     if (!write_file((fs::path(folder) / (std::string(kLayerName) + ".json")).wstring(), json::dump(ours))) {
         error = L"cannot write the layer manifest in " + folder;
         return false;

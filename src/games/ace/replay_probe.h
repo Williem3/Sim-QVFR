@@ -111,7 +111,9 @@ struct ReplayFocusSettings {
     bool recordTiming = false;    // replay_record_timing=1 (diagnostic): where the CPU time recording the focus scene
                                   // replays goes (lock wait, work under the lock, setup, re-emission, its sky checks,
                                   // Close), logged every 900 frames at debug level ("replay record:")
-    int diagMode = 0;             // replay_diag value (2: our MSAA refraction source only before samples 1, 3, ...)
+    uint32_t constDump = 0;       // replay_const_dump: dump frames of ACE's raw root-1 constants (replay_const_dump.cpp)
+    uint64_t constDumpFirst = 3600;  // replay_const_dump_first: the first of them
+    int diagMode = 0;            // replay_diag value (2: our MSAA refraction source only before samples 1, 3, ...)
     bool diag = false;            // a per-sample schedule: sample 1 as set, 2 our fog off, 3 our 3D atmosphere maps on,
                                   // 4 also the sky maps (needs `atmosphere` for the maps to exist)          // cost A/B: every focus replay on for 2 windows (1800 frames), off for 2, ...
     int atmosphere = 0;           // R2c: the atmospheric scattering maps (per eye, screen-shaped) resampled through each
@@ -149,6 +151,8 @@ void replay_probe_frame_end();
 // pipeline-library loads, constant-buffer views) on D3D12's shared device vtable, through a throwaway device. The game's
 // pipelines come from its PSO cache before the session; hooks installed at the session see none of them.
 void replay_probe_early_sky();
+// [experiment] replay_shader_capture=1: every distinct shader of ACE's pipelines saved (logs\replay\shaders), a diagnostic.
+void replay_shader_capture_enable();
 // At instance creation too: the game's window swap chain is watched from its creation, so its back buffers never enter
 // the view records (they hold references, and DXGI refuses to resize a swap chain whose buffers are still held).
 void replay_probe_early_swap_chain();
