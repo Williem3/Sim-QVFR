@@ -4,6 +4,7 @@
 // GetInstanceProcAddr, the layer order and gaze extension checks, CreateApiLayerInstance and the exported
 // negotiation; the rest is in src/layer/ (layer.h).
 #include <cstring>
+#include <cwchar>
 #include <exception>
 #include <string>
 #include <utility>
@@ -187,10 +188,18 @@ struct Unsilence {
         }
     }
     ~Unsilence() {
+        if (saved.empty())
+            return;
+        // [experiment] chain_unsilence_restore=1 sets them again; 0 (the default, gofast-test2) leaves them cleared
+        // for the whole run, for a layer that reads its variable after the instance (xrCreateSession, a frame).
+        if (GetPrivateProfileIntW(L"experiment", L"chain_unsilence_restore", 0, experiment_ini().c_str()) == 0) {
+            logf("chain: %zu disable variable(s) left cleared for the rest of the run (chain_unsilence_restore=0)",
+                 saved.size());
+            return;
+        }
         for (const auto& [name, value] : saved)
             SetEnvironmentVariableW(name.c_str(), value.c_str());
-        if (!saved.empty())
-            logf("chain: %zu disable variable(s) set again once the instance was created", saved.size());
+        logf("chain: %zu disable variable(s) set again once the instance was created", saved.size());
     }
 };
 
@@ -496,6 +505,30 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     SIMQVFR_LOAD(PathToString)
 #undef SIMQVFR_LOAD
     gipa(*instance, "xrGetVisibilityMaskKHR", reinterpret_cast<PFN_xrVoidFunction*>(&d.GetVisibilityMaskKHR));
+    // Which DLL answers each call this layer passes down: the layer below when it hooks the call, else the runtime.
+    // A layer below that shows nothing (GoFast overlays) hooks xrEndFrame and xrCreateSession when it is active; if the
+    // runtime's DLL answers them, the layer below went pass-through on its own.
+    if (own->next) {
+        const auto module_of = [](const void* address) {
+            HMODULE module = nullptr;
+            wchar_t path[MAX_PATH] = {};
+            if (address && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                              static_cast<LPCWSTR>(address), &module))
+                GetModuleFileNameW(module, path, MAX_PATH);
+            const wchar_t* slash = std::wcsrchr(path, L'\\');
+            return std::wstring(path[0] ? (slash ? slash + 1 : path) : L"(none)");
+        };
+        logf("chain: below this layer xrCreateSession -> %ls, xrCreateSwapchain -> %ls, xrWaitFrame -> %ls, xrBeginFrame "
+             "-> %ls, xrEndFrame -> %ls, xrPollEvent -> %ls, xrCreateReferenceSpace -> %ls",
+             module_of(reinterpret_cast<const void*>(d.CreateSession)).c_str(),
+             module_of(reinterpret_cast<const void*>(d.CreateSwapchain)).c_str(),
+             module_of(reinterpret_cast<const void*>(d.WaitFrame)).c_str(),
+             module_of(reinterpret_cast<const void*>(d.BeginFrame)).c_str(),
+             module_of(reinterpret_cast<const void*>(d.EndFrame)).c_str(),
+             module_of(reinterpret_cast<const void*>(d.PollEvent)).c_str(),
+             module_of(reinterpret_cast<const void*>(d.CreateReferenceSpace)).c_str());
+    }
     if (ok && (experiment.views4 || experiment.measure)) {  // time what runs below this layer (report_cpu_times)
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);
