@@ -487,8 +487,15 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         return false;
     // Off for the session: the padding when the crop needed it (with colour correction, both), only colour correction
     // when the copy was for it alone, so a crop turned on later is still padded (issue 29).
-    const auto fail = [any](const char* why) {
-        if (any) {
+    // focus_layer's own copy (`own`, eye columns): off for the session too, so a failure isn't retried every frame;
+    // the runtime then reads the game's image around the periphery, as before focus_layer copied it.
+    const auto fail = [any, own](const char* why) {
+        if (own && !any) {
+            logf("focus_layer: the periphery can't be copied into its own chain (%s): the game's image as rendered, for "
+                 "the session",
+                 why);
+            v4d3d11.padFailed = true;
+        } else if (any) {
             logf("native quad views: the FOV crop's periphery can't be padded out to the runtime's eyes (%s): views 0-1 "
                  "as rendered (the runtime may stretch them)",
                  why);

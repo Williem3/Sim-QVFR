@@ -488,8 +488,14 @@ void ace_turn_on_single_pass_stereo(bool dryRun, std::vector<std::wstring>& line
         return;
     }
     const fs::path backup = fs::path(path).concat(L".sqvfr-backup"), temp = fs::path(path).concat(L".sqvfr-new");
-    if (!fs::exists(backup, ec))
-        fs::copy_file(path, backup, ec);
+    // The file as it was first: no backup, no change (the report would name a backup that isn't there).
+    if (!fs::exists(backup, ec)) {
+        if (ec || !fs::copy_file(path, backup, ec) || ec) {
+            lines.push_back(L"ace: ACE's VR video settings need " + what + L"; the file as it was couldn't be kept (" +
+                            backup.wstring() + L"), so it was left alone: set them in the game");
+            return;
+        }
+    }
     bool written = false;
     {
         FILE* f = nullptr;

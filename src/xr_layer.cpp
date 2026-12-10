@@ -109,6 +109,13 @@ void log_layer_order(const XrApiLayerNextInfo* below) {
     if (!vectorxrBelow && GetModuleHandleW(L"XR_APILAYER_DIENERTECH_VECTORXR.dll"))
         log_line("VectorXR is loaded above this layer: its frame generation would see the game's four-view image; move "
                  "this layer above VectorXR (machine-wide registration, then VectorXR's layer order)");
+    // focus_layer hands the runtime two layers (periphery + focus); VectorXR's frame generation works on one composed
+    // image: composed as before while VectorXR is loaded (as for Sim-QVFR's own frame generation, config.cpp).
+    if (experiment.vectorXrLoaded && experiment.focusLayer) {
+        log_line("experiment: focus_layer off for this launch: VectorXR is loaded (its frame generation warps one "
+                 "composed image)");
+        experiment.focusLayer = 0;
+    }
 }
 
 // Whether the layer adds XR_EXT_eye_gaze_interaction to the game's instance (layerCreateApiLayerInstance).
