@@ -586,11 +586,21 @@ void load_experiment() {
     experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
     if (experiment.framegen)
         framegen_configure(ini.c_str());
-    // focus_layer: frame generation warps the composed output image, which focus_layer doesn't make (its own layers
-    // then): composed as before while frame generation is asked for, in every game.
-    if (experiment.framegen && experiment.focusLayer) {
-        log_line("experiment: focus_layer off for this launch: frame generation warps the composed image");
+    // focus_layer with frame generation: both layers warped per generated slot, in lockstep (layer/framegen.cpp
+    // warp_layer_source; the focus layer at its own size). focus_layer off (Settings > Advanced) leaves the composed
+    // picture, warped as before. Only focus_layer_turned (ACE's test key: a turned layer frame frame generation doesn't
+    // draw) and focus_layer=2 (a test: the focus as quad layers) keep the old fallback: composed while frame generation
+    // is asked for.
+    if (experiment.framegen && experiment.focusLayer && (experiment.focusLayerTurned || experiment.focusLayer == 2)) {
+        log_line(experiment.focusLayer == 2
+                     ? "experiment: focus_layer off for this launch: frame generation doesn't warp focus_layer=2's quad "
+                       "layers (the composed picture is warped instead)"
+                     : "experiment: focus_layer off for this launch: frame generation doesn't warp focus_layer_turned's "
+                       "turned layer (the composed picture is warped instead)");
         experiment.focusLayer = 0;
+    } else if (experiment.framegen && experiment.focusLayer) {
+        log_line("experiment: focus_layer with frame generation: both layers warped per generated slot, to the same "
+                 "predicted pose (both or neither)");
     }
     if (experiment.framegen)
         logf("experiment: framegen asked for (2x: the game at half the refresh, the slots between filled by the layer%s)",
