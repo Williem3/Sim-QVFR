@@ -602,6 +602,7 @@ struct Quad {
     // build, or [experiment] focus_layer_trace at the 600th frame), and what replay_compose used for this frame: the
     // gaze offset the focus was drawn with, the box, its count of composed or layered frames.
     int traceFrames = 0;
+    int layerCaptures = 0;  // focus_layer's measuring capture: images still to save (every 8th frame), Ctrl+Alt+W
     bool traceAutoDone = false;
     float layerGaze[2][2] = {};
     double layerBox[2] = {};

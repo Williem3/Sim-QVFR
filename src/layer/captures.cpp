@@ -59,4 +59,20 @@ void views4_census_capture(ID3D12Resource* views, ID3D12Resource* focus, D3D12_R
     logf("replay census: capture %ls %s (ACE's eyes, the focus views, the output; both eyes)", name, ok ? "saved" : "FAILED");
 }
 
+// focus_layer's measuring capture (Ctrl+Alt+W with focus_layer on ACE's API path; quad.mutex held, in ACE's release):
+// the periphery as submitted (ACE's image, both eyes) and the focus views' image (both eyes), named by the frame the
+// 'layer trace' lines carry, for tools/focus_layer_align.py.
+void focus_layer_capture(ID3D12Resource* periphery, ID3D12Resource* focus, D3D12_RESOURCE_STATES focusState,
+                         unsigned long long frame) {
+    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    wchar_t name[64];
+    swprintf_s(name, L"fl-f%llu", frame);
+    const std::wstring stem = (dir / name).wstring();
+    const bool ok = quad.compositor.save_image(periphery, D3D12_RESOURCE_STATE_RENDER_TARGET, stem + L"-periphery.png") &&
+                    quad.compositor.save_image(focus, focusState, stem + L"-focus.png");
+    logf("layer capture: frame %llu %s (%ls-periphery.png, -focus.png)", frame, ok ? "saved" : "FAILED", name);
+}
+
 }  // namespace simqvfr::layer

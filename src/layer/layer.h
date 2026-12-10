@@ -191,6 +191,9 @@ bool quad_capture_due();
 void views4_capture(ID3D12Resource* views, ID3D12Resource* output);
 // The draw census hotkey's capture (development builds): ACE's eye image, the focus views and the composed output, all
 // of each (both eyes), as frame `index` of a burst (v4censNN-hhmmss-fK-*.png).
+// focus_layer's measuring capture (captures.cpp): the periphery as submitted and the focus image, named by frame.
+void focus_layer_capture(ID3D12Resource* periphery, ID3D12Resource* focus, D3D12_RESOURCE_STATES focusState,
+                         unsigned long long frame);
 void views4_census_capture(ID3D12Resource* views, ID3D12Resource* focus, D3D12_RESOURCE_STATES focusState,
                            ID3D12Resource* output, int index);
 

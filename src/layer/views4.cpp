@@ -311,6 +311,11 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
         }
     }
     quad.v4Layered = true;
+    if (quad.layerCaptures > 0 && quad.composeFrames % 8 == 0) {  // the measuring capture (stalls the GPU: a test)
+        --quad.layerCaptures;
+        focus_layer_capture(quad.layerPeripheryOwn ? quad.upImages[0] : quad.appImages[quad.appAcquired], focusImage,
+                            focusState, static_cast<unsigned long long>(quad.composeFrames));
+    }
     images->eye_allow(true);
     if (quad.layered++ == 0)
         logf("views4 d3d12: focus_layer: two layers (eye 0: periphery %dx%d of ACE's image at %d,%d, FOV tangents %.3f %.3f "
@@ -679,6 +684,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         std::lock_guard guard(quad.mutex);
         if (down && !traceHeld) {
             quad.traceFrames = 270;
+            quad.layerCaptures = experiment.focusLayer ? 8 : 0;  // and 8 image pairs, every 8th frame (focus_layer)
             log_line("layer trace: 270 frames (Ctrl+Alt+W)");
         }
         traceHeld = down;

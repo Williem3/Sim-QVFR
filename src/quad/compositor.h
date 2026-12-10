@@ -122,6 +122,10 @@ public:
     // Development builds' census capture: all of each image (both eyes): -views, -focus, -output.
     bool save_census_captures(ID3D12Resource* views, ID3D12Resource* focus, D3D12_RESOURCE_STATES focusState,
                               ID3D12Resource* output, const std::wstring& prefix);
+    // All of image (in state, left so) as a PNG at path. Stalls the GPU (focus_layer's measuring capture).
+    bool save_image(ID3D12Resource* image, D3D12_RESOURCE_STATES state, const std::wstring& path) {
+        return ready_ && image && save_left_eye(image, state, path, 1);
+    }
     void shutdown();
 
 protected:
