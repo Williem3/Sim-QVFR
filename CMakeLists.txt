@@ -892,6 +892,12 @@ sim_qvfr_test(framegen_vectors_test tests/framegen_vectors_test.cpp)
 target_include_directories(framegen_vectors_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(framegen_vectors_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(framegen_vectors_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# Offline check of frame generation with focus_layer: the focus layer's alpha after the warp (layer/framegen_warp.h
+# warp_layer_alpha, and the shader's layer_alpha on a WARP device) (tests/framegen_layer_test.cpp).
+sim_qvfr_test(framegen_layer_test tests/framegen_layer_test.cpp)
+target_include_directories(framegen_layer_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(framegen_layer_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(framegen_layer_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
 # Offline check of the quad pipeline's frame flow on a WARP device against a fake runtime (tests/quad_flow_test.cpp).
 sim_qvfr_test(quad_flow_test tests/quad_flow_test.cpp)
@@ -1567,7 +1573,7 @@ set(SIM_QVFR_GPU_TESTS
   acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test focus_outline_test framegen_interp_test framegen_test
-  framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
+  framegen_vectors_test framegen_layer_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test)
