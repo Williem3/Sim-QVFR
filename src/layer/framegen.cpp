@@ -103,6 +103,14 @@ struct KeptFrame {
         // the outer view's and the focus view's (null: none; the focus box then reads the outer view's).
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> glassOpaque, glassComposed, focusGlassOpaque, focusGlassComposed;
         bool inPlace = false;  // warped into the output chain's next image (no copy of the layer's own)
+        // focus_layer (two layers, nothing composed: FgLayerView): which of the two this view is (None: a composed eye
+        // or a view of the game's), its push map and colour check slot (the eye's 0-1, the focus layer's 2-3), the eye ->
+        // this view's turn (the focus camera's: its predicted pose is the slot's eye pose turned so), and the focus
+        // layer's alpha mode (its alpha kept as frame N's at each place: the cbuffer's `layer`).
+        FgLayerRole role = FgLayerRole::None;
+        int slot = -1;
+        float turn[4] = {0, 0, 0, 1};
+        int alphaMode = 8;
     };
     std::vector<Source> sources;
     std::vector<XrSwapchain> chains;  // every swapchain the frame shows (dropped if one of them goes)
@@ -466,7 +474,7 @@ struct WarpPass {
         XrTime time = 0;
         float orientation[4] = {0, 0, 0, 1};
     };
-    Luma luma[2][2];
+    Luma luma[4][2];  // per push map slot (0-1 the eyes, 2-3 focus_layer's focus layers), the last two real frames
     uint64_t inPlace = 0;  // of the warped, drawn into the output chain itself
     unsigned countEvery = 16;  // the counted pixels: one in this many (the last slot's: framegen_trim_counts 256)
     // Of the views pushed, with the head's own motion taken out of their vectors; and those whose vectors carry it but
@@ -504,6 +512,7 @@ struct WarpConstants {
     float hmVar[4];   // push_ps: head_vector's factor x, y (framegen_head_removal), z 1 subtracted
     float diag[4];    // diag_ps: the image (0 the game's vectors, 1 head_vector, 2 the push), the view (0 outer, 1 focus)
     float cnt[4];     // ps: the counted pixels' mask (0 the shader's default 3; trimCounts kWarpCountMaskTrimmed)
+    float layer[4];   // ps: focus_layer's focus layer (its alpha kept as frame N's at each place), its alpha mode
 };
 
 struct Framegen {
@@ -608,6 +617,25 @@ struct Framegen {
     };
     EyeRecord eyeRecord[2];
     bool headLogged = false;
+    // focus_layer (two layers per frame, warped in lockstep: warp_layer_source, copy_kept): the frame before's eye
+    // record as the periphery's view found it (the focus layer's view, later in the same frame, takes its head motion
+    // from it, not from eyeRecord, which the periphery's view replaced), whether it was known; and since the stats
+    // line: frames kept as two layers, slots with both warped, slots both sent as frame N (and the first reasons, by
+    // count), the warp's focus layer pixels counted and of those edge filled (read back from the shader's counters).
+    EyeRecord layerBefore[2];
+    bool layerBeforeKnown[2] = {};
+    struct LayerStats {
+        uint64_t frames = 0, warpedSlots = 0, frameNSlots = 0, broken = 0;
+        uint64_t focusCounted = 0, focusFilled = 0;
+        uint64_t pixels[2] = {};  // the last slot's warped pixels: periphery (both eyes), focus layer (both eyes)
+    } layer;
+    struct LayerReason {
+        const char* why = nullptr;
+        uint64_t count = 0;
+    };
+    std::vector<LayerReason> layerReasons;  // why a frame's two layers weren't warped (since the stats line)
+    int layerBrokenLogged = 0;              // lockstep broken in a slot (one layer warped, the other not): first few
+    bool layerLogged = false;               // "focus_layer kept on" said once, at the first frame kept as two layers
     // Split threads (framegen.h FramegenThreads::Split): the game's xrWaitFrame held on splitCv (with fg.mutex) until
     // the ending thread made the slot owed; whether framegen_wait last chose that path; the game's threads (waiting,
     // beginning; endThread above); the session (the ending thread's runtime calls); the first slots and let-gos logged
@@ -753,9 +781,115 @@ WarpHead head_of(const Framegen::EyeRecord& now, const Framegen::EyeRecord& befo
     return warp_head(mc, now.position, mp, before.position, focus ? before.focusTan : before.outerTan);
 }
 
+// A reason a frame's two layers aren't warped (counted for the stats line; the first time each logged).
+void layer_reason(const char* why) {
+    for (Framegen::LayerReason& r : fg.layerReasons)
+        if (r.why == why) {
+            ++r.count;
+            return;
+        }
+    fg.layerReasons.push_back({why, 1});
+    logf("framegen: focus_layer: a frame's two layers not warped, first time for this reason (%s): its generated slots "
+         "show frame N's two layers again, each with frame N's pose (the runtime turns both the same way)",
+         why);
+}
+
+// focus_layer: one of this frame's two layers (`lv`): its extrapolation's inputs, as for a composed eye but over the one
+// view it shows. The periphery: the eye's outer view with its own vectors, over the FOV it was submitted with; the focus
+// layer: the focus view with the focus view's vectors, in the focus camera's frame (its tangents and turn), at the focus
+// layer's own size (no cap at the native eye: the focus keeps its sharpness in the generated frame). The periphery comes
+// first in the frame (its projection layer is below the focus layer's) and records the eye's pose; the focus layer's
+// view takes the head's motion from that record.
+void warp_layer_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptFrame::Source& s, XrTime displayTime,
+                       const FgLayerView& lv) {
+    s.role = lv.role;
+    s.slot = lv.role == FgLayerRole::Focus ? 2 + static_cast<int>(v) : static_cast<int>(v);
+    std::memcpy(s.turn, lv.turn, sizeof(s.turn));
+    s.alphaMode = lv.alphaMode;
+    const ComposedEyes& eyes = lv.eyes;
+    const bool focus = lv.role == FgLayerRole::Focus;
+    if (!focus) {
+        Framegen::EyeRecord before;
+        fg.layerBeforeKnown[v] = head_motion(view, v, eyes, displayTime, before);
+        fg.layerBefore[v] = before;
+    }
+    if (warpSettings.mode != FramegenMode::Extrapolate)
+        return;
+    if (focus && !eyes.focus) {
+        layer_reason("the frame has no focus views");
+        return;
+    }
+    games::FramegenView fv;  // the game's mod's (adapter.h framegen_view): the outer view's, or the focus view's
+    const int index = focus ? 2 + static_cast<int>(v) : static_cast<int>(v);
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion12, depth12, reactive12, glassOpaque12, glassComposed12;
+    if (!game || !game->framegen_view(index, fv) || !fv.fresh || !fv.width || !fv.height) {
+        layer_reason(focus ? "no vectors of the focus view this frame (none from the game's mod, or not fresh)"
+                           : "no vectors of the outer view this frame (none from the game's mod, or not fresh)");
+        return;
+    }
+    if (fv.motion12 && !framegen_d3d12_inputs(index, fv, motion12, depth12, &reactive12, &glassOpaque12, &glassComposed12)) {
+        layer_reason("the game's D3D12 vectors couldn't be wrapped");
+        return;
+    }
+    WarpGeometry& g = s.geometry;
+    fov_tangents_of(view.fov, g.outTan);  // as submitted (even_rect may have cut a texel off)
+    std::memcpy(g.outerTan, focus ? eyes.focusTan[v] : eyes.outerTan[v], sizeof(g.outerTan));  // as rendered
+    g.outW = static_cast<float>(view.subImage.imageRect.extent.width);
+    g.outH = static_cast<float>(view.subImage.imageRect.extent.height);
+    g.vecW = static_cast<float>(fv.viewWidth ? fv.viewWidth : fv.width);
+    g.vecH = static_cast<float>(fv.viewHeight ? fv.viewHeight : fv.height);
+    s.texW = fv.width;
+    s.texH = fv.height;
+    s.dstW = view.subImage.imageRect.extent.width;  // the layer's own size: its sharpness kept
+    s.dstH = view.subImage.imageRect.extent.height;
+    if (!(g.outTan[1] > g.outTan[0]) || !(g.outTan[2] > g.outTan[3]) || !(g.outerTan[1] > g.outerTan[0]) ||
+        !(g.outerTan[2] > g.outerTan[3]) || s.dstW <= 0 || s.dstH <= 0) {
+        layer_reason("a layer's view with no area");
+        return;
+    }
+    s.motion = fv.motion;
+    s.depth = fv.depth;
+    s.reactive = fv.reactive;
+    if (fv.glassOpaque && fv.glassComposed) {
+        s.glassOpaque = fv.glassOpaque;
+        s.glassComposed = fv.glassComposed;
+    }
+    s.depthTerms[0] = static_cast<float>(fv.depthTerms[0]);
+    s.depthTerms[1] = static_cast<float>(fv.depthTerms[1]);
+    s.depthReversed = fv.depthTerms[1] > 0;
+    // The head's own motion out of the vectors: the eye's two real frames (the periphery's view recorded them), the
+    // focus view's frame and tangents for the focus layer.
+    const Framegen::EyeRecord& now = fg.eyeRecord[v];
+    const bool beforeKnown = fg.layerBeforeKnown[v] && now.time == displayTime && (!focus || fg.layerBefore[v].focus);
+    if (!fv.headRemoved && beforeKnown) {
+        s.head = head_of(now, fg.layerBefore[v], focus);
+        s.headSwapped = head_of(fg.layerBefore[v], now, focus);
+    }
+    if (!fv.headRemoved)
+        ++(beforeKnown ? fg.warp.headTakenOut : fg.warp.headLeftIn);
+    s.jitter[0] = fv.jitter[0];
+    s.jitter[1] = fv.jitter[1];
+    s.orientation[0] = view.pose.orientation.x, s.orientation[1] = view.pose.orientation.y;
+    s.orientation[2] = view.pose.orientation.z, s.orientation[3] = view.pose.orientation.w;
+    s.position[0] = view.pose.position.x, s.position[1] = view.pose.position.y, s.position[2] = view.pose.position.z;
+    if (eyes.uiMask) {  // the view's own region of the UI mask (no focus box inside a layer's view)
+        s.uiMask = eyes.uiMask;
+        std::memcpy(s.uiOuter, focus ? eyes.focusSource[v] : eyes.outerSource[v], sizeof(s.uiOuter));
+    }
+    s.warp = true;
+}
+
 // A composed eye of this frame with this frame's vectors: its extrapolation's inputs (Source::warp). Else copied.
+// focus_layer: one of the frame's two layers (warp_layer_source).
 void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptFrame::Source& s, XrTime displayTime) {
-    if (warpSettings.mode != FramegenMode::Extrapolate || v > 1)
+    if (v > 1)
+        return;
+    FgLayerView lv;
+    if (v4d3d11_layer_view(view.subImage.swapchain, v, lv) || framegen_d3d12_layer_view(view.subImage.swapchain, v, lv)) {
+        warp_layer_source(view, v, s, displayTime, lv);
+        return;
+    }
+    if (warpSettings.mode != FramegenMode::Extrapolate)
         return;
     ComposedEyes eyes;
     games::FramegenView fv;  // the game's mod's (adapter.h framegen_view)
@@ -879,6 +1013,47 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     }
 }
 
+// focus_layer: a frame's two layers warped both or neither (all four views: both eyes, both layers), so a generated slot
+// never shows a warped periphery under a focus layer that isn't (a seam, the box a frame behind), nor one eye warped to
+// the slot's pose and the other at frame N's. Neither: each view goes out as frame N's with frame N's pose.
+void layer_lockstep(KeptFrame& k) {
+    int layered = 0, warps = 0;
+    uint32_t px[2] = {};
+    for (const KeptFrame::Source& s : k.sources)
+        if (s.role != FgLayerRole::None) {
+            ++layered;
+            warps += s.warp ? 1 : 0;
+            px[s.role == FgLayerRole::Focus ? 1 : 0] += static_cast<uint32_t>(std::max(s.dstW, 0) * std::max(s.dstH, 0));
+        }
+    if (!layered)
+        return;
+    ++fg.layer.frames;
+    if (warps > 0 && (warps < 4 || layered < 4)) {
+        if (warps == layered)  // (a layer's views missing from the frame: its other views were found)
+            layer_reason("not all four of the frame's layer views found (both eyes, both layers)");
+        for (KeptFrame::Source& s : k.sources)
+            if (s.role != FgLayerRole::None)
+                s.warp = false;
+        warps = 0;
+    }
+    if (warps && !fg.layerLogged) {
+        fg.layerLogged = true;
+        const KeptFrame::Source* p = nullptr;
+        const KeptFrame::Source* f = nullptr;
+        for (const KeptFrame::Source& s : k.sources) {
+            if (s.role == FgLayerRole::Periphery && !p)
+                p = &s;
+            if (s.role == FgLayerRole::Focus && !f)
+                f = &s;
+        }
+        logf("framegen: focus_layer kept on: both layers warped per slot, to the same predicted pose (eye 0: periphery "
+             "%dx%d, focus layer %dx%d at its own size, alpha mode %d; %u + %u pixels a slot), both or neither",
+             p ? p->dstW : 0, p ? p->dstH : 0, f ? f->dstW : 0, f ? f->dstH : 0, f ? f->alphaMode : 0, px[0], px[1]);
+    }
+    fg.layer.pixels[0] = px[0];
+    fg.layer.pixels[1] = px[1];
+}
+
 // `info` deep-copied into `k`; false: a layer of a type it can't copy (the frame isn't shown again).
 bool deep_copy(const XrFrameEndInfo* info, KeptFrame& k) {
     k = KeptFrame{};
@@ -924,6 +1099,7 @@ bool deep_copy(const XrFrameEndInfo* info, KeptFrame& k) {
     }
     k.info.layers = k.layers.data();
     k.info.layerCount = static_cast<uint32_t>(k.layers.size());
+    layer_lockstep(k);
     return true;
 }
 
@@ -1149,6 +1325,8 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         w.maskCounted[1] += u[15];
         for (unsigned g = 0; g < 8; ++g)
             w.glass[g] += u[kWarpGlassOffset + g];
+        fg.layer.focusCounted += u[kWarpLayerOffset + kWarpLayerCounted];  // focus_layer's focus layer
+        fg.layer.focusFilled += u[kWarpLayerOffset + kWarpLayerFilled];
         if (u[14] || u[15])
             for (int b = 0; b < 2; ++b)
                 for (int v = 1; v < 256; ++v)
@@ -1890,6 +2068,14 @@ void head_probe_read(ID3D11DeviceContext* context) {
 
 // Frame N's composed eye `s` extrapolated into `target` at (x, y). On the game's immediate context, its state
 // guarded by the caller. False: not drawn (the caller copies).
+// a * b (x, y, z, w): the eye's orientation `a` turned by `b` (the view's turn against the eye), as views4's qmul.
+void warp_quat_mul(const XrQuaternionf& a, const float (&b)[4], float (&out)[4]) {
+    out[0] = a.w * b[0] + a.x * b[3] + a.y * b[2] - a.z * b[1];
+    out[1] = a.w * b[1] - a.x * b[2] + a.y * b[3] + a.z * b[0];
+    out[2] = a.w * b[2] + a.x * b[1] - a.y * b[0] + a.z * b[3];
+    out[3] = a.w * b[3] - a.x * b[0] - a.y * b[1] - a.z * b[2];
+}
+
 bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, ID3D11Texture2D* target,
                int64_t format, int32_t x, int32_t y) {
     WarpPass& w = fg.warp;
@@ -1898,9 +2084,11 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     const Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colour = cached_srv(device, s.image.Get(), format);
     const Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv = cached_rtv(device, target, format);
     const int e = s.view & 1;
-    if (!colour || !rtv || !push_map(device, e, s.texW, s.texH))
+    // Its push map and colour check slot: the eye's (0-1); focus_layer's focus layer the focus view's (2-3).
+    const int slot = s.slot >= 0 && s.slot < 4 ? s.slot : e;
+    if (!colour || !rtv || !push_map(device, slot, s.texW, s.texH))
         return false;
-    const bool focus = s.focusMotion && push_map(device, 2 + e, s.focusTexW, s.focusTexH);
+    const bool focus = slot < 2 && s.focusMotion && push_map(device, 2 + e, s.focusTexW, s.focusTexH);
     D3D11_TEXTURE2D_DESC desc;
     s.image->GetDesc(&desc);
     const WarpGeometry& g = s.geometry;
@@ -1957,9 +2145,9 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     context->VSSetShader(w.vs.Get(), nullptr, 0);
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    draw_push(context, e, c, s.motion.Get(), s.depth.Get());  // the outer view's push map, at its vectors' size
+    draw_push(context, slot, c, s.motion.Get(), s.depth.Get());  // the view's push map, at its vectors' size
     // The head removal check (once a stats window per view, a frame with the head moving): the vectors as made.
-    head_probe(device, context, e, s.motion.Get(), s.depth.Get(), s.head, s.headSwapped, g.outerTan, g.vecW, g.vecH,
+    head_probe(device, context, slot, s.motion.Get(), s.depth.Get(), s.head, s.headSwapped, g.outerTan, g.vecW, g.vecH,
                s.jitter[0], s.jitter[1], s);
     if (focus) {  // the focus view's own, at its vectors' size: its vectors scaled from its pixels to the output's
         WarpConstants fc = c;
@@ -1992,13 +2180,13 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     const unsigned lumaW = (static_cast<unsigned>(g.outW) + 1) / 2, lumaH = (static_cast<unsigned>(g.outH) + 1) / 2;
     int before = -1;
     for (int k = 0; k < 2; ++k) {
-        const WarpPass::Luma& l = w.luma[e][k];
+        const WarpPass::Luma& l = w.luma[slot][k];
         if (l.texture && l.w == lumaW && l.h == lumaH && fg.previousRealTime > 0 && l.time == fg.previousRealTime)
             before = k;
     }
     ID3D11ShaderResourceView* histSrv = nullptr;
     if (before >= 0) {
-        const WarpPass::Luma& l = w.luma[e][before];
+        const WarpPass::Luma& l = w.luma[slot][before];
         float turn[9];
         warp_turn(l.orientation, s.orientation, turn);
         for (int r = 0; r < 3; ++r) {
@@ -2015,7 +2203,9 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     // The head's motion to the slot (its predicted pose): drawn here, the slot's pose submitted (end_generated).
     if (warpSettings.head && fg.slotPoseValid && e < 2) {
         const XrPosef& p = fg.slotPose[e];
-        const float slotQ[4] = {p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w};
+        // The view's predicted orientation: the eye's, turned as the view is (focus_layer's focus camera; else none).
+        float slotQ[4];
+        warp_quat_mul(p.orientation, s.turn, slotQ);
         float rel[9];
         warp_turn(s.orientation, slotQ, rel);  // the slot's eye frame -> frame N's
         for (int r = 0; r < 3; ++r) {
@@ -2059,7 +2249,7 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         c.react2[0] = warpSettings.debugReactive ? 1.0f : 0.0f;
         ++w.reactiveEyes;
         w.focusReactiveEyes += focusReactive ? 1 : 0;
-        if (s.reactive)
+        if (s.reactive && slot < 2)
             reactive_probe(device, context, e, s.reactive.Get());
     }
     // The glass mask (the scene before and after its translucent layers): the outer view's, and the focus view's in its box.
@@ -2072,6 +2262,11 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         c.react2[0] = warpSettings.debugReactive ? 1.0f : 0.0f;
         ++w.glassEyes;
         w.focusGlassEyes += focusGlass ? 1 : 0;
+    }
+    // focus_layer's focus layer: its alpha kept as frame N's at each place (the shader's layer_alpha).
+    if (s.role == FgLayerRole::Focus) {
+        c.layer[0] = 1;
+        c.layer[1] = static_cast<float>(s.alphaMode);
     }
     context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
     const D3D11_VIEWPORT vp{static_cast<float>(x), static_cast<float>(y), static_cast<float>(s.dstW),
@@ -2117,10 +2312,10 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     fg.current.headed += c.head[3] > 0 ? 1 : 0;
     // Frame N's luma kept for the next real frame's check, once (its first warp), in the slot the check didn't read.
     bool kept = false;
-    for (const WarpPass::Luma& l : w.luma[e])
+    for (const WarpPass::Luma& l : w.luma[slot])
         kept = kept || (l.texture && l.time == fg.realTime && l.w == lumaW && l.h == lumaH);
     if (!kept && fg.realTime > 0) {
-        WarpPass::Luma& l = w.luma[e][before == 0 ? 1 : 0];
+        WarpPass::Luma& l = w.luma[slot][before == 0 ? 1 : 0];
         if (luma_texture(device, l, lumaW, lumaH)) {
             const D3D11_VIEWPORT lv{0, 0, static_cast<float>(lumaW), static_cast<float>(lumaH), 0, 1};
             context->RSSetViewports(1, &lv);
@@ -2218,6 +2413,9 @@ void copy_kept(XrSession session) {
     // The composed eyes warped in place: into the output chain's next image, each at its place there, from the image
     // frame N composed (the chain's last released: a round robin never hands it out next). No chain of the layer's own
     // for them (framegen5: ~0.8 GB less at a 130% output).
+    // focus_layer: its two layers the same way, each into its own chain of the layer's (the periphery's copy and the
+    // focus layer's), both acquired before either is drawn: all or none in place (none: the D3D11 views copied as frame
+    // N's below, unwarped; on D3D12 frame N's shown again).
     std::vector<KeptFrame::Source*> inPlace;
     if (anyWarp)
         for (KeptFrame::Source& s : k.sources)
@@ -2243,55 +2441,108 @@ void copy_kept(XrSession session) {
         gpu_timing_end(fg.gpu, context.Get(), timing);
         cost_end();
     };
-    if (!inPlace.empty()) {
-        const XrSwapchain out = inPlace[0]->original.swapchain;
-        ID3D11Texture2D* target = nullptr;
-        bool sameChain = true;
-        for (const KeptFrame::Source* s : inPlace)
-            sameChain &= s->original.swapchain == out;
-        if (sameChain && (target = on12 ? framegen_d3d12_acquire(out) : v4d3d11_framegen_acquire(out)) != nullptr) {
-            cost_mark(kCostSetup);
-            for (KeptFrame::Source* s : inPlace) {
-                const XrRect2Di& r = s->original.imageRect;
-                if (!warp_draw(device, context.Get(), *s, target, s->format, r.offset.x, r.offset.y)) {
-                    // Frame N's eye copied to its place instead: the chain's next image is what the runtime shows now.
-                    const D3D11_BOX box{static_cast<UINT>(r.offset.x), static_cast<UINT>(r.offset.y), 0,
-                                        static_cast<UINT>(r.offset.x + r.extent.width),
-                                        static_cast<UINT>(r.offset.y + r.extent.height), 1};
-                    context->CopySubresourceRegion(target, 0, static_cast<UINT>(r.offset.x),
-                                                   static_cast<UINT>(r.offset.y), 0, s->image.Get(), 0, &box);
-                    ++fg.warp.unwarped;
-                    s->inPlace = true;  // its view keeps its rect, in the same chain
-                    if (on12)
-                        framegen_d3d12_in_place(false);
-                    continue;
-                }
-                auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(const_cast<XrCompositionLayerBaseHeader*>(k.layers[s->layer]));
-                XrSwapchainSubImage& sub = const_cast<XrCompositionLayerProjectionView*>(proj->views)[s->view].subImage;
-                sub.imageRect = {r.offset, {s->dstW, s->dstH}};  // the same chain, its next image
-                s->inPlace = true;
-                ++fg.warp.inPlace;
+    std::vector<XrSwapchain> chains;
+    for (const KeptFrame::Source* s : inPlace)
+        if (std::find(chains.begin(), chains.end(), s->original.swapchain) == chains.end())
+            chains.push_back(s->original.swapchain);
+    bool layered = false;
+    for (const KeptFrame::Source* s : inPlace)
+        layered |= s->role != FgLayerRole::None;
+    // A composed frame: its eyes in one chain (as before focus_layer); two layers: two chains.
+    const bool chainsOk = !chains.empty() && (layered ? chains.size() <= 2 : chains.size() == 1);
+    std::vector<ID3D11Texture2D*> targets;
+    if (chainsOk) {
+        for (const XrSwapchain chain : chains) {
+            ID3D11Texture2D* t = on12 ? framegen_d3d12_acquire(chain) : v4d3d11_framegen_acquire(chain);
+            if (!t)
+                break;
+            targets.push_back(t);
+        }
+        if (targets.size() < chains.size()) {  // not all: those acquired released untouched (frame N's shown again)
+            for (size_t i = 0; i < targets.size(); ++i)
+                on12 ? framegen_d3d12_release(chains[i]) : v4d3d11_framegen_release(chains[i]);
+            targets.clear();
+            if (layered)
+                layer_reason(on12 ? "a layer chain's next image not to be had (D3D12)"
+                                  : "a layer chain's next image not to be had");
+        }
+    }
+    if (!targets.empty()) {
+        cost_mark(kCostSetup);
+        const auto target_of = [&](const KeptFrame::Source* s) {
+            return targets[std::find(chains.begin(), chains.end(), s->original.swapchain) - chains.begin()];
+        };
+        // Frame N's view copied to its place (the chain's next image is what the runtime shows now), its rect as it was.
+        const auto copy_frame_n = [&](KeptFrame::Source* s) {
+            const XrRect2Di& r = s->original.imageRect;
+            const D3D11_BOX box{static_cast<UINT>(r.offset.x), static_cast<UINT>(r.offset.y), 0,
+                                static_cast<UINT>(r.offset.x + r.extent.width),
+                                static_cast<UINT>(r.offset.y + r.extent.height), 1};
+            context->CopySubresourceRegion(target_of(s), 0, static_cast<UINT>(r.offset.x), static_cast<UINT>(r.offset.y),
+                                           0, s->image.Get(), 0, &box);
+            auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(const_cast<XrCompositionLayerBaseHeader*>(k.layers[s->layer]));
+            const_cast<XrCompositionLayerProjectionView*>(proj->views)[s->view].subImage.imageRect = r;
+            s->headed = false;  // frame N's pose (end_generated)
+        };
+        int warpedLayers = 0, failedLayers = 0;
+        for (KeptFrame::Source* s : inPlace) {
+            const XrRect2Di& r = s->original.imageRect;
+            if (!warp_draw(device, context.Get(), *s, target_of(s), s->format, r.offset.x, r.offset.y)) {
+                copy_frame_n(s);
+                ++fg.warp.unwarped;
+                s->inPlace = true;  // its view keeps its rect, in the same chain
+                failedLayers += s->role != FgLayerRole::None ? 1 : 0;
                 if (on12)
-                    framegen_d3d12_in_place(true);
+                    framegen_d3d12_in_place(false);
+                continue;
             }
-            if (on12 && trimFlush)
-                finish();  // the slot's last commands go with the release's flush (framegen_trim_flush)
+            auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(const_cast<XrCompositionLayerBaseHeader*>(k.layers[s->layer]));
+            XrSwapchainSubImage& sub = const_cast<XrCompositionLayerProjectionView*>(proj->views)[s->view].subImage;
+            sub.imageRect = {r.offset, {s->dstW, s->dstH}};  // the same chain, its next image
+            s->inPlace = true;
+            ++fg.warp.inPlace;
+            warpedLayers += s->role != FgLayerRole::None ? 1 : 0;
             if (on12)
-                framegen_d3d12_release(out);  // the slot's work flushed to the game's queue first
-            else
-                v4d3d11_framegen_release(out);
-        } else if (on12) {
-            framegen_d3d12_skipped(sameChain ? nullptr : "the eyes in more than one chain", inPlace.size());
+                framegen_d3d12_in_place(true);
+        }
+        // focus_layer, both or neither: a layer that couldn't be warped takes the others back to frame N's.
+        if (warpedLayers && failedLayers) {
+            for (KeptFrame::Source* s : inPlace)
+                if (s->role != FgLayerRole::None && s->headed)
+                    copy_frame_n(s);
+            ++fg.layer.broken;
+            if (fg.layerBrokenLogged < 8) {
+                ++fg.layerBrokenLogged;
+                logf("framegen: focus_layer: lockstep broken in a slot: %d of the frame's layer views warped, %d not (the "
+                     "warp refused: its shaders, push maps or views); all sent as frame N's with frame N's poses",
+                     warpedLayers, failedLayers);
+            }
+        }
+        if (layered)
+            ++(warpedLayers && !failedLayers ? fg.layer.warpedSlots : fg.layer.frameNSlots);
+        if (on12 && trimFlush)
+            finish();  // the slot's last commands go with the release's flush (framegen_trim_flush)
+        for (const XrSwapchain chain : chains)
+            on12 ? framegen_d3d12_release(chain) : v4d3d11_framegen_release(chain);  // (D3D12: flushed to the queue first)
+    } else if (!inPlace.empty()) {
+        if (layered) {
+            ++fg.layer.frameNSlots;
+            for (KeptFrame::Source& s : k.sources)  // the D3D11 views copied below as they are, never warped alone
+                if (s.role != FgLayerRole::None)
+                    s.warp = false;
+        }
+        if (on12) {
+            framegen_d3d12_skipped(chainsOk ? nullptr : "the eyes in more than one chain", inPlace.size());
             for (KeptFrame::Source* s : inPlace)
                 s->inPlace = true;  // counted here, not again below
         }
-    }
-    // D3D12: no swapchain of the layer's own (it would be a D3D11 one): a view not drawn in place is frame N's again.
-    if (on12)
+    } else {
+        bool anyLayer = false;
         for (const KeptFrame::Source& s : k.sources)
-            if (!s.inPlace)
-                framegen_d3d12_skipped(s.warp ? "the warp not ready (its shaders or resources)"
-                                              : "no vectors of its frame (none from the game's mod, or not fresh)");
+            anyLayer |= s.role != FgLayerRole::None;
+        if (anyLayer)
+            ++fg.layer.frameNSlots;  // (not warped this frame: layer_lockstep or warp_source said why)
+    }
     // Per format: the views side by side.
     std::vector<int64_t> formats;
     for (const KeptFrame::Source& s : k.sources)
@@ -2489,6 +2740,10 @@ XrResult end_generated(XrSession session, XrTime displayTime) {
             XrPosef& pose = const_cast<XrCompositionLayerProjectionView*>(proj->views)[s.view].pose;
             if (s.headed) {
                 pose = fg.slotPose[s.view];
+                // focus_layer's focus layer: the slot's eye pose turned as the focus camera is (the warp drew it so).
+                float q[4];
+                warp_quat_mul(fg.slotPose[s.view].orientation, s.turn, q);
+                pose.orientation = {q[0], q[1], q[2], q[3]};
             } else {
                 pose.orientation = {s.orientation[0], s.orientation[1], s.orientation[2], s.orientation[3]};
                 pose.position = {s.position[0], s.position[1], s.position[2]};
@@ -2742,6 +2997,33 @@ void log_stats() {
     fg.copyNs = 0;
     fg.copySlots = 0;
     fg.copied = fg.copyFallbacks = 0;
+    // focus_layer: how the two layers went (both warped, both frame N's and why, lockstep broken in a slot), how much
+    // of the focus layer was edge filled from the periphery under it, and the warp's GPU time with the pixels it drew.
+    if (fg.layer.frames) {
+        std::string why;
+        for (const Framegen::LayerReason& r : fg.layerReasons) {
+            if (!r.count)
+                continue;
+            if (!why.empty())
+                why += "; ";
+            why += std::to_string(r.count) + " " + r.why;
+        }
+        logf("framegen: layers: %llu frames kept as two layers; slots both warped %llu, both frame N's %llu%s%s, lockstep "
+             "broken %llu; focus layer edge filled from the periphery %.2f%% of its counted pixels (%llu); warp GPU %.3f ms "
+             "a slot (periphery %llu px, focus layer %llu px, both eyes)",
+             static_cast<unsigned long long>(fg.layer.frames), static_cast<unsigned long long>(fg.layer.warpedSlots),
+             static_cast<unsigned long long>(fg.layer.frameNSlots), why.empty() ? "" : " (frames not warped: ",
+             why.empty() ? "" : (why + ")").c_str(), static_cast<unsigned long long>(fg.layer.broken),
+             fg.layer.focusCounted ? 100.0 * static_cast<double>(fg.layer.focusFilled) / static_cast<double>(fg.layer.focusCounted)
+                                   : 0.0,
+             static_cast<unsigned long long>(fg.layer.focusCounted), gpuMs,
+             static_cast<unsigned long long>(fg.layer.pixels[0]), static_cast<unsigned long long>(fg.layer.pixels[1]));
+        const uint64_t pixels0 = fg.layer.pixels[0], pixels1 = fg.layer.pixels[1];
+        fg.layer = Framegen::LayerStats{};
+        fg.layer.pixels[0] = pixels0, fg.layer.pixels[1] = pixels1;
+        for (Framegen::LayerReason& r : fg.layerReasons)
+            r.count = 0;  // (each reason's first time logged once a session)
+    }
     fg.gpu.sumMs = 0;
     fg.gpu.count = 0;
     framegen_d3d12_log_stats();

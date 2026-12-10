@@ -585,11 +585,39 @@ inline constexpr const char* kWarpReactiveBitNames[8] = {"red", "green", "blue",
 // The warp's counts buffer: 16 counters, then the mask's byte histogram of the counted pixels (outside the focus box,
 // then in it: 256 each), then the glass mask's 8 (kWarpGlass*: outside the focus box, in it).
 inline constexpr unsigned kWarpCounters = 16, kWarpHistogramOffset = kWarpCounters, kWarpGlassOffset = kWarpCounters + 512,
-                          kWarpCountsTotal = kWarpGlassOffset + 8;
+                          kWarpLayerOffset = kWarpGlassOffset + 8, kWarpCountsTotal = kWarpLayerOffset + 4;
 // The glass counters, each a pair (outside the focus box, in it), from kWarpGlassOffset: the counted pixels with glass
 // inputs, of those held (the hold at least 0.5), the sum of the glass value there (x 255), with any glass (over 0.02).
 inline constexpr unsigned kWarpGlassCounted = 0, kWarpGlassHeld = 2, kWarpGlassValueSum = 4, kWarpGlassAny = 6;
 static_assert(kWarpGlassOffset * 4 == 2112, "the warp shader's glass counters start at byte 2112");
+// focus_layer's focus layer warped (the cbuffer's `layer`), from kWarpLayerOffset: its counted pixels, and of those the
+// edge filled (less opaque than frame N's layer at that place: what it pushed there came from nearer the box's edge, or
+// from outside the box, so the warped periphery under it shows through).
+inline constexpr unsigned kWarpLayerCounted = 0, kWarpLayerFilled = 1;
+static_assert(kWarpLayerOffset * 4 == 2144, "the warp shader's focus layer counters start at byte 2144");
+
+// The focus layer's alpha after the warp (the shader's layer_alpha, here for tests/framegen_vectors_test.cpp): `src` the
+// premultiplied colour the warp pushed to a pixel (its alpha the box's fade where it came from), `alphaOut` frame N's
+// alpha at that pixel (the box's fade there: the box doesn't move between real frames). Never more opaque than frame N
+// there (alpha alphaOut at most, the colour scaled with it as premultiplied); less where the push came from nearer the
+// edge. Mode 8 (and the diagnostics 1-6): premultiplied in linear light; 7: in sRGB-encoded values; 0: unpremultiplied.
+struct WarpLayerColour {
+    float r, g, b, a;
+};
+inline float warp_srgb_encode(float c) {
+    c = c < 0 ? 0 : c > 1 ? 1 : c;
+    return c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f;
+}
+inline float warp_srgb_decode(float p) { return p <= 0.04045f ? p / 12.92f : std::pow((p + 0.055f) / 1.055f, 2.4f); }
+inline WarpLayerColour warp_layer_alpha(WarpLayerColour src, float alphaOut, int mode) {
+    if (mode == 0)
+        return {src.r, src.g, src.b, src.a < alphaOut ? src.a : alphaOut};
+    const float k = src.a > alphaOut ? alphaOut / (src.a > 1e-5f ? src.a : 1e-5f) : 1.0f;
+    if (mode != 7)
+        return {src.r * k, src.g * k, src.b * k, src.a * k};
+    return {warp_srgb_decode(k * warp_srgb_encode(src.r)), warp_srgb_decode(k * warp_srgb_encode(src.g)),
+            warp_srgb_decode(k * warp_srgb_encode(src.b)), src.a * k};
+}
 
 inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1
 
@@ -950,6 +978,8 @@ cbuffer W : register(b0) {
     float4 diag;        // diag_ps: x the image (0 the game's vectors, 1 head_vector, 2 the push), y the view (0 outer,
                         // 1 focus: only where its share is over a half)
     float4 cnt;         // x: the counted pixels' mask on x | y (0: 3, every 4th each way; trimCounts 15: every 16th)
+    float4 layer;       // focus_layer's focus layer (layer_alpha): x on (its alpha kept as frame N's at each place), y the
+                        // alpha mode it was drawn with (focus_layer_alpha: 7 sRGB-encoded, 8 linear, 0 unpremultiplied)
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
@@ -1534,9 +1564,39 @@ float4 shade(float4 pos) {
     c = reactive_shown(c, qd, q, reactiveHere);
     return uiHere > 0 ? ui_shown(c, uiHere) : c;
 }
+// focus_layer's focus layer (layer.x): its alpha is the box's fade at each place, which doesn't move between real frames,
+// so the warped colour (premultiplied, its alpha where it came from) is never more opaque than frame N's layer at the
+// pixel; less where it came from nearer the box's edge or from outside it (read clamps to the image's edge, alpha 0
+// there): the warped periphery under it shows through. As warp_layer_alpha (framegen_warp.h, C++).
+float3 srgb_encode3(float3 c) {
+    c = saturate(c);
+    return c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055;
+}
+float3 srgb_decode3(float3 p) { return p <= 0.04045 ? p / 12.92 : pow((p + 0.055) / 1.055, 2.4); }
+float4 layer_alpha(float4 c, float aOut) {
+    if (layer.y < 0.5)
+        return float4(c.rgb, min(c.a, aOut));
+    float k = c.a > aOut ? aOut / max(c.a, 1e-5) : 1;
+    if (layer.y < 6.5 || layer.y > 7.5)
+        return c * k;
+    return float4(srgb_decode3(k * srgb_encode3(c.rgb)), c.a * k);
+}
 // A late-frame cover (ui.y): violet over everything in debug 2.
 float4 ps(float4 pos : SV_Position) : SV_Target0 {
     float4 c = shade(pos);
+    if (layer.x > 0) {
+        float2 ql = (pos.xy - dst.xy) * size.xy / dsz.xy;
+        float aOut = read(ql).a;  // frame N's layer at this place
+        bool filled = c.a < aOut - 0.02;
+        if (counted(pos.xy - dst.xy)) {
+            counts.InterlockedAdd(2144, 1);
+            if (filled)
+                counts.InterlockedAdd(2148, 1);
+        }
+        c = layer_alpha(c, aOut);
+        if (misc.z == 1 && filled)  // framegen_debug 1: the edge filled from the periphery, blue
+            c.rgb = lerp(c.rgb, float3(0.2, 0.4, 1) * c.a, 0.5);
+    }
     // How much the slot changed frame N's image: counted pixels whose luma moved more than 0.2 from frame N's at the
     // same place, in the periphery (24) and in the focus box (28).
     float2 qd = pos.xy - dst.xy;
