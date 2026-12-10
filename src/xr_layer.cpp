@@ -340,8 +340,8 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         if (XR_FAILED(r))
             tryClock = false;  // refused with it: as the game asked
     }
-    if (!quadAdded && !gazeAdded && !tryClock)
-        r = own->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
+    if (!quadAdded && !gazeAdded && !tryClock)  // as the game asked (less XR_VARJO_foveated_rendering with strip_varjo_foveated)
+        r = stripFoveated ? create(false, false, false) : own->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
     const bool clockAdded = tryClock && XR_SUCCEEDED(r);
     nativeQuad.extension = quadAdded;
     nativeQuad.foveated = foveatedAdded;
