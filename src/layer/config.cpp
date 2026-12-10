@@ -334,6 +334,16 @@ void load_experiment() {
     experiment.focusLayer = testKey == 2 ? 2 : quadKey != 0 ? 1 : 0;
     const bool composedHere =
         aceFocusLayer || (experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()));
+    // On by default (the Settings toggle) for ACE and ACC only, for now: LMU and X-Plane keep the composed picture
+    // until their own release (colour correction with focus_layer, frame generation with it); [experiment]
+    // focus_layer=1 turns it on there for a test.
+    const bool defaultOnGame = aceFocusLayer || std::strcmp(game->info()->id, "acc") == 0;
+    if (experiment.focusLayer == 1 && composedHere && !defaultOnGame && testKey != 1) {
+        logf("experiment: focus_layer off for %ls in this release (on for ACE and ACC; [experiment] focus_layer=1 "
+             "turns it on)",
+             game->info()->name);
+        experiment.focusLayer = 0;
+    }
     if (experiment.focusLayer && !composedHere) {
         logf("experiment: focus_layer not applicable: %ls's picture isn't composed by the layer (separate views or eye "
              "columns on D3D11, or ACE's API path)",
