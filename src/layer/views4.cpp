@@ -343,7 +343,7 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
         int changed[2] = {};
         for (int e = 0; e < 2; ++e) {
             changed[0] |= even_rect(quad.layerOuterRect[e].extent.width, quad.layerOuterRect[e].extent.height,
-                                    quad.layerOuterTan[e]);
+                                    quad.layerOuterTan[e]) ? 1 : 0;
             int32_t fwe = quad.layerFocusRect[e][2], fhe = quad.layerFocusRect[e][3];
             if (!experiment.focusLayerTurned && even_rect(fwe, fhe, quad.layerFocusTan[e])) {
                 quad.layerFocusRect[e][2] = fwe;
@@ -648,9 +648,9 @@ namespace {
 void layer_trace(const XrCompositionLayerProjection* proj, const XrCompositionLayerProjectionView* periphery,
                  const XrCompositionLayerProjectionView* focus, XrCompositionLayerFlags focusFlags, XrTime displayTime,
                  bool layered) {
-    const auto nextTypes = [](const void* next) {
+    const auto nextTypes = [](const void* chain) {
         std::string s;
-        for (auto* b = static_cast<const XrBaseInStructure*>(next); b && s.size() < 60; b = b->next)
+        for (auto* b = static_cast<const XrBaseInStructure*>(chain); b && s.size() < 60; b = b->next)
             s += (s.empty() ? "" : ",") + std::to_string(static_cast<int>(b->type));
         return s.empty() ? std::string("none") : s;
     };
