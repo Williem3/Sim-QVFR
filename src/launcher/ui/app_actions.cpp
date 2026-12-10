@@ -387,6 +387,7 @@ int* slider_value(Ctl id) {
         return id == kShapePointY ? &p.y : &p.x;
     }
     case kMenuYaw: return &app.s.menuYaw;
+    case kStreamFov: return &app.s.mirror.fov;  // Settings > Streaming
     case kMenuPitch: return &app.s.menuPitch;
     case kMenuWidth: return &app.s.menuWidth;
     case kOwnFgBelow: return &app.s.ownFgBelow;
@@ -456,6 +457,7 @@ Range slider_range(Ctl id) {
     case kShapePointY:
     case kShapePointX: return kFocusPointRange;
     case kMenuYaw: return kMenuYawRange;
+    case kStreamFov: return {kMirrorFov.min, kMirrorFov.max};
     case kMenuPitch: return kMenuPitchRange;
     case kMenuWidth: return kMenuWidthRange;
     case kOwnFgBelow: return {kFramegenAutoBelow.min, kFramegenAutoBelow.max};
