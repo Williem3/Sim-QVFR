@@ -363,9 +363,15 @@ int64_t now_ticks() {
 }
 }  // namespace replay_detail
 namespace {
-// The active stream of `list` on this thread, or null (not recording: no Reset seen, a bundle, inside a replay).
+// The layer's own GPU work on this thread (replay_probe_gpu_scope(true): its compositor's lists, recorded inside ACE's
+// xrReleaseSwapchainImage): never recorded as ACE's. Recorded, an eye-shaped draw of ours followed ACE's live periphery
+// (eye_apply): the focus layer's views and the periphery's stretch drawn at ACE's eye size (2076x1666 at 0,0 and at
+// 2076,0) were shrunk into the top left by the live share (2026-12-09 L1-40 / X2-40 runs).
+thread_local bool ourGpuWork = false;
+// The active stream of `list` on this thread, or null (not recording: no Reset seen, a bundle, inside a replay, the
+// layer's own work).
 Stream* stream_of(List* list) {
-    if (inReplay || !installed.load(std::memory_order_relaxed))  // hooks in, but the start not done (or failed)
+    if (inReplay || ourGpuWork || !installed.load(std::memory_order_relaxed))  // hooks in, but the start not done (or failed)
         return nullptr;
     if (current.list == list)
         return current.stream && current.stream->active ? current.stream : nullptr;
@@ -1483,7 +1489,7 @@ HRESULT STDMETHODCALLTYPE resetHook(List* list, ID3D12CommandAllocator* allocato
     const HRESULT hr = resetOriginal(list, allocator, pso);
     if (FAILED(hr))
         note_failed_call("Reset", list, hr);
-    if (inReplay || FAILED(hr) || !installed.load(std::memory_order_relaxed) ||
+    if (inReplay || ourGpuWork || FAILED(hr) || !installed.load(std::memory_order_relaxed) ||
         list->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE)
         return hr;
     // Closed and Reset again without an execution (or executed on another queue): what we recorded for it never runs.
@@ -3263,7 +3269,10 @@ void replay_probe_set_eye_texture_match(double share, double mips) {
     eyeLive.match.store(static_cast<float>(std::clamp(share, 0.0, 1.0)), std::memory_order_relaxed);
     eyeLive.mipBias.store(static_cast<float>(std::clamp(mips, -3.0, 1.0)), std::memory_order_relaxed);
 }
-void replay_probe_gpu_scope(bool compositor) { gpuBatchKind = compositor ? kStepCompose : kStepGame; }
+void replay_probe_gpu_scope(bool compositor) {
+    gpuBatchKind = compositor ? kStepCompose : kStepGame;
+    ourGpuWork = compositor;  // (stream_of, resetHook: our lists aren't ACE's)
+}
 bool replay_probe_eye_region(float& fx, float& fy) {
     // The eye image the compositor reads is the game's final one: at its DLSS output size when it upscales.
     const EyeNow now = eye_now(eyeLive.state.load(std::memory_order_relaxed));
