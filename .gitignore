@@ -43,3 +43,15 @@ amd_fidelityfx_*.dll
 # NVIDIA's Nsight Aftermath SDK: local only like the DLSS SDK (CMake's AFTERMATH_SDK_DIR), never committed.
 GFSDK_Aftermath*
 *.nv-gpudmp
+
+# IDE and CMake leftovers outside build/: CLion (.idea, cmake-build-*), a ctest run from the checkout root (Testing/)
+.idea/
+cmake-build-*/
+/Testing/
+# Profiler traces, PIX captures and crash dumps: large, machine-local
+*.etl
+*.wpix
+*.dmp
+# Coding-agent scratch: per-developer settings and the agent's own worktrees (each a full copy of the tree)
+.claude/settings.local.json
+.claude/worktrees/

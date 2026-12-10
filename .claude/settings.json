@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "env": {
+    "CLAUDE_CODE_GLOB_NO_IGNORE": "false"
+  },
+  "permissions": {
+    "deny": [
+      "Read(./build/**)",
+      "Read(./out/**)",
+      "Read(./dist/**)",
+      "Read(./cmake-build-*/**)",
+      "Read(./Testing/**)",
+      "Read(./.vs/**)",
+      "Read(./.idea/**)",
+      "Read(./.claude/worktrees/**)",
+
+      "Read(**/*.obj)",
+      "Read(**/*.pdb)",
+      "Read(**/*.ilk)",
+      "Read(**/*.idb)",
+      "Read(**/*.pch)",
+      "Read(**/*.ipch)",
+      "Read(**/*.tlog)",
+      "Read(**/*.lib)",
+      "Read(**/*.exp)",
+      "Read(**/*.dll)",
+      "Read(**/*.exe)",
+      "Read(**/*.cso)",
+      "Read(**/*.etl)",
+      "Read(**/*.wpix)",
+      "Read(**/*.nv-gpudmp)",
+      "Read(**/*.dmp)",
+      "Read(**/*.zip)",
+      "Read(**/*.7z)",
+
+      "Read(./tests/fixtures/**)",
+      "Read(./assets/helmet/**)",
+      "Read(./third_party/fonts/**)",
+      "Read(./docs/qvfr-launcher-kit/**/bundle.js)",
+      "Read(./docs/qvfr-launcher-kit/**/bundle.css)"
+    ]
+  }
+}
