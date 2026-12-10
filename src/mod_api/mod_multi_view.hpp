@@ -28,6 +28,14 @@
 
 namespace sqvfr {
 
+// On a game ID3D11VertexShader or ID3D11PixelShader, with the service installed with nameShaders 1: its DXBC checksum,
+// 16 bytes (four little-endian words from offset 4 of its bytecode: what RenderDoc shows as the shader hash). The core
+// names the shaders; which one is which is the mod's own list (bindings first, checksums as the fast path; the LMU mod's
+// games/lmu/yebis_shaders.h is the worked example). Since 2.0.2; an older core names them only for its own LMU mod.
+//
+//   uint32_t c[4]; UINT size = sizeof(c);
+//   if (SUCCEEDED(gameShader->GetPrivateData(sqvfr::kShaderChecksum, &size, c)) && size == sizeof(c)) { ... }
+inline constexpr GUID kShaderChecksum = {0x7a2e9c43, 0x51d0, 0x4b8f, {0xa6, 0x3c, 0x0e, 0x94, 0x2b, 0x7f, 0x18, 0xc5}};
 // On a game ID3D11VertexShader: its twin for NVIDIA's multi-view (an ID3D11VertexShader; draw with it between
 // host->nvapi_set_two_views(context, 1, 1, 0) and (context, 0, 1, 0)). None: the shader couldn't be converted (the
 // log's "no ... twin" line says why), and its draws show in the eye alone.

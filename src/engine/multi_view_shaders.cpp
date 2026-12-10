@@ -27,11 +27,20 @@
 #include "../quad/car_lighting.h"
 #include "../games/lmu/dlss_flow_key.h"
 #include "MinHook.h"
-#include "../games/lmu/yebis_shaders.h"
+#include "../mod_api/mod_multi_view.hpp"
 
 namespace simqvfr::mvs {
 namespace {
-using namespace ::lmu;  // LMU's shader roles (games/lmu/yebis_shaders.h)
+// A DXBC container's checksum words (the 16 bytes from offset 4: RenderDoc's shader hash), none if it isn't one. What
+// the service names each game shader with (sqvfr::kShaderChecksum); which shader is which is the mod's own list.
+bool dxbc_checksum(const void* code, size_t size, uint32_t (&out)[4]) {
+    const auto* b = static_cast<const unsigned char*>(code);
+    if (!b || size < 20 || std::memcmp(b, "DXBC", 4) != 0)
+        return false;
+    std::memcpy(out, b + 4, 16);
+    return true;
+}
+constexpr GUID kShaderChecksumGuid = sqvfr::kShaderChecksum;
 
 namespace dxbc = simqvfr::dxbc;
 // The SDK's promise (mod_multi_view.hpp): the twins read their remap from the slot it names, view 0 in viewport 0 and
@@ -82,13 +91,9 @@ bool makeSlotNormals = false;  // night car lighting on at launch: the slot twin
 bool markChecksums = false;  // with the focus post: every shader's checksum as private data (the traces' names)
 bool underRenderDoc = false;
 bool forceInstanced = false;  // [experiment] multi_view_software=1: instancing even where NVIDIA's is there
-// [experiment] lmu_mvr_no_checksums=1: no pixel shader is given a YEBIS role by its checksum, as after a game update
-// that compiled them anew: the copy, composite and final blit are then found by what they bind (mvr_pass.cpp).
-bool noRoles = false;
 std::atomic<bool> nvapiUsable{false};
 std::atomic<bool> instancedUsable{false};  // the device lets a vertex shader pick the viewport (D3D11_OPTIONS3)
 std::atomic<uint64_t> perInstanceLayouts{0};
-std::atomic<uint64_t> yebisCopiesMarked{0}, finalBlitsMarked{0};  // as stats.yebisCopies and stats.finalBlits
 // Any per-instance layout seen (twinned or not), or the device hooked late (layouts made before it not known): doubled
 // draws look at the bound layout's kind. The layouts made (each marked before it counts).
 std::atomic<bool> layoutsToCheck{false};
@@ -531,14 +536,8 @@ HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void*
     uint32_t checksum[4];
     if (SUCCEEDED(hr) && markChecksums && !inProbe && shader && *shader && dxbc_checksum(code, size, checksum))
         (*shader)->SetPrivateData(kShaderChecksumGuid, sizeof(checksum), checksum);  // the overlay trace's names
-    // The lens mask's and the VR UI panel's: their draws handled at the d3d11 level (mvr_pass.cpp, R6).
-    if (const VsRole role = SUCCEEDED(hr) && !inProbe && shader && *shader ? vs_role(code, size) : VsRole::none;
-        role != VsRole::none) {
-        const UINT value = static_cast<UINT>(role);
-        (*shader)->SetPrivateData(kVsRoleGuid, sizeof(value), &value);
-        std::lock_guard guard(statsMutex);
-        ++(role == VsRole::lensMask ? stats.lensMasks : stats.vruiPanels);
-    }
+    // (Since 2.0.2 no shader is given a game's role here: the lens mask's and VR UI panel's vertex shaders are known by
+    // the LMU mod's own list, from the checksum above; games/lmu/yebis_shaders.h.)
     // Other cars' motion vectors: where it reads its worldMatrix (once per distinct bytecode).
     if (SUCCEEDED(hr) && markWorldMatrix && !inProbe && shader && *shader && code && size) {
         const uint64_t id = id_of(static_cast<const uint8_t*>(code), size);
@@ -652,7 +651,8 @@ HRESULT STDMETHODCALLTYPE create_input_layout(ID3D11Device* device, const D3D11_
     return hr;
 }
 
-// YEBIS's copy and composite marked with their role (yebis_shaders.h), for the focus post (mvr_pass.cpp, focus_post.h).
+// Each pixel shader named by its checksum for a mod that asks (nameShaders); the LMU mod finds YEBIS's copy, composite
+// and final blit in its own list (games/lmu/yebis_shaders.h; the core marked them itself up to 2.0.1).
 HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* code, SIZE_T size,
                                               ID3D11ClassLinkage* linkage, ID3D11PixelShader** shader) {
     const HRESULT hr = currentHook->pixel(device, code, size, linkage, shader);
@@ -663,18 +663,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
         (*shader)->SetPrivateData(kCb0VectorsGuid, sizeof(vectors), &vectors);
         tag_tint_rows(*shader, code, size);
     }
-    const YebisRole role = noRoles ? YebisRole::none : yebis_role(code, size);
-    if (role != YebisRole::none) {
-        const UINT value = static_cast<UINT>(role);
-        (*shader)->SetPrivateData(kYebisRoleGuid, sizeof(value), &value);
-        std::lock_guard guard(statsMutex);
-        ++(role == YebisRole::copy ? stats.yebisCopies : role == YebisRole::composite ? stats.yebisComposites : stats.finalBlits);
-        if (role == YebisRole::copy)
-            yebisCopiesMarked.fetch_add(1, std::memory_order_relaxed);
-        else if (role != YebisRole::composite)
-            finalBlitsMarked.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (markChecksums) {  // the focus post's diagnostics (lmu_focus_replay): which shaders the post-processing runs
+    if (markChecksums) {  // the mod's own shader list (LMU: YEBIS's roles) and the traces' names
         uint32_t checksum[4];
         if (dxbc_checksum(code, size, checksum))
             (*shader)->SetPrivateData(kShaderChecksumGuid, sizeof(checksum), checksum);
@@ -690,7 +679,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
             (*shader)->SetPrivateData(kCb0StaticRowsGuid, sizeof(rows), rows);
     }
     // Night car lighting (car_light.h): a car body's lacquer shader marked (once per distinct bytecode).
-    if (attach && makeSlotTwins && !inProbe && role == YebisRole::none && code && size) {
+    if (attach && makeSlotTwins && !inProbe && code && size) {
         const uint64_t id = id_of(static_cast<const uint8_t*>(code), size);
         bool paint = false, seen = false;
         {
@@ -714,7 +703,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
     if (dump && code)
         save(static_cast<const uint8_t*>(code), size, "PS");
     // Texture sharpening (mvr_pass.cpp): the mip bias twin, one per distinct bytecode, made when it is first seen.
-    if (attach && makeBiasTwins && !inProbe && role == YebisRole::none && code && size) {
+    if (attach && makeBiasTwins && !inProbe && code && size) {
         const auto* bytes = static_cast<const uint8_t*>(code);
         const uint64_t id = id_of(bytes, size);
         Microsoft::WRL::ComPtr<ID3D11PixelShader> twin;
@@ -776,7 +765,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
     }
     // Other cars' motion vectors (lmu_car_vectors): the slot twin, and the slot twin of the mip bias twin, one each per
     // distinct bytecode, made when first seen.
-    if (attach && makeSlotTwins && !inProbe && role == YebisRole::none && code && size) {
+    if (attach && makeSlotTwins && !inProbe && code && size) {
         const auto* bytes = static_cast<const uint8_t*>(code);
         const uint64_t id = id_of(bytes, size);
         std::pair<Microsoft::WRL::ComPtr<ID3D11PixelShader>, Microsoft::WRL::ComPtr<ID3D11PixelShader>> pair;
@@ -995,12 +984,8 @@ bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
         (void)track;
     }
     forceInstanced = ini && GetPrivateProfileIntW(L"experiment", L"multi_view_software", 0, ini) != 0;
-    noRoles = ini && GetPrivateProfileIntW(L"experiment", L"lmu_mvr_no_checksums", 0, ini) != 0;
-    if (noRoles)
-        simqvfr::log_line("lmu mvr probe: lmu_mvr_no_checksums=1: no YEBIS shader known by its checksum; the copy, "
-                          "composite and final blit by their bindings");
-    markChecksums =
-        attach && (nameShaders || (ini && GetPrivateProfileIntW(L"experiment", L"lmu_focus_replay", 0, ini) != 0));
+    // Every shader named by its checksum when the mod asks (the LMU mod's YEBIS roles and lens mask come from that).
+    markChecksums = attach && nameShaders;
     underRenderDoc = GetModuleHandleW(L"renderdoc.dll") != nullptr;
     if (!simqvfr::minhook_ready("lmu mvr probe", "; probe off"))
         return false;
@@ -1077,8 +1062,7 @@ void mvr_probe_frame_end() {
     simqvfr::logf("lmu mvr probe: %llu vertex shaders created (%llu distinct), %llu converted%s%s%s; NVAPI created %llu, "
                   "failed %llu; instanced twins %llu converted%s%s%s, %llu created, %llu failed (%.3f ms avg); %llu game "
                   "shaders given twins; input layouts %llu (%llu with per-instance data, twinned); conversion %.3f ms avg "
-                  "(max %.3f), NVAPI creation %.3f ms avg%s; YEBIS's copy and composite pixel shaders marked %llu and %llu "
-                  "times",
+                  "(max %.3f), NVAPI creation %.3f ms avg%s",
                   static_cast<unsigned long long>(stats.created),
                   static_cast<unsigned long long>(stats.created - stats.repeats),
                   static_cast<unsigned long long>(stats.converted),
@@ -1092,8 +1076,7 @@ void mvr_probe_frame_end() {
                   static_cast<unsigned long long>(stats.attached), static_cast<unsigned long long>(stats.layouts),
                   static_cast<unsigned long long>(stats.instancedLayouts), stats.convertMs / n, stats.maxConvertMs,
                   tried > 0 ? stats.nvapiMs / tried : 0.0,
-                  dump ? (", " + std::to_string(stats.dumped) + " dumped").c_str() : "",
-                  static_cast<unsigned long long>(stats.yebisCopies), static_cast<unsigned long long>(stats.yebisComposites));
+                  dump ? (", " + std::to_string(stats.dumped) + " dumped").c_str() : "");
     if (stats.pixelCreated) {
         std::string pixelRefused;
         for (const auto& [why, count] : stats.pixelRefused)
@@ -1147,8 +1130,9 @@ MvrProbeStats mvr_probe_stats() {
     return stats;
 }
 
-uint64_t mvr_probe_yebis_copies() { return yebisCopiesMarked.load(std::memory_order_relaxed); }
-uint64_t mvr_probe_final_blits() { return finalBlitsMarked.load(std::memory_order_relaxed); }
+// The core marks no game's shaders since 2.0.2 (the ABI's SQVFR_MVC_YEBIS_* counters stay, always 0).
+uint64_t mvr_probe_yebis_copies() { return 0; }
+uint64_t mvr_probe_final_blits() { return 0; }
 
 uint64_t mvr_shader_generation() { return shaderGeneration.load(std::memory_order_acquire); }
 uint64_t mvr_pixel_shader_generation() { return pixelGeneration.load(std::memory_order_acquire); }

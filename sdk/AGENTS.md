@@ -165,6 +165,12 @@ pass and switches them in. What each side does:
   D3D11.3 GPU), `sqvfr::kMultiViewLayoutKind` and, on a layout with per-instance data,
   `sqvfr::kMultiViewInstancedLayout`. `multi_view_shaders_backend()` says which way this device draws
   (`SQVFR_MVS_BACKEND_NVAPI`, `_INSTANCED`, or `_NONE`: fall back to passes of your own).
+- **Knowing the game's shaders.** With `multi_view_shaders_install(ini, 1, 1)` (nameShaders 1) every vertex and pixel
+  shader the game creates also carries its 16-byte DXBC checksum under `sqvfr::kShaderChecksum` (RenderDoc's shader
+  hash), from Sim-QVFR 2.0.2. Keep your game's list (which shader is the tonemap, the final copy, the lens mask) in
+  your mod, and find a pass by its bindings first, with checksums as the fast path: a game update recompiles shaders
+  and changes their checksums. The LMU mod's `src/games/lmu/yebis_shaders.h` and its `role_of_ps` are the worked
+  example. The core never marks a game's shaders itself. Hooking `CreatePixelShader` yourself is still allowed.
 - **What a twin draws.** View 0 is the game's own, unchanged. View 1's clip position is the game's with x and y
   remapped: `(a x + b w, c y + d w, z, w)`, with (a, b, c, d) the first vector of the vertex stage's constant buffer
   in slot 13 (`sqvfr::kMultiViewRemapSlot`). View 0 goes to viewport 0, view 1 to viewport 1. So the focus view shares
