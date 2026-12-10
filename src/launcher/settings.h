@@ -23,6 +23,7 @@
 #include "../quad/focus_shape.h"
 #include "../quad/gaze_deadzone.h"
 #include "../quad/helmet.h"
+#include "../quad/mirror_settings.h"
 #include "../quad/osd.h"
 #include "../quad/qvfr_settings.h"
 #include "../quad/regulator_settings.h"
@@ -106,6 +107,9 @@ struct Settings {
     bool crop = false;        // [crop] enabled
     int cropTop = 0, cropBottom = 0, cropOuter = 0, cropInner = 0;  // [crop] top, bottom, outer, inner: percent
     HelmetSettings helmet;    // [helmet] (QVFR): the helmet overlay round the view (live)
+    // [mirror] (quad/mirror_settings.h; Settings > Streaming): the clean streaming mirror, its window and its Spout2
+    // feed. Every game's (not in a game's copy or a profile), live.
+    MirrorSettings mirror;
     // The outer views' kept share of the eye's width and height (1 without a crop).
     double crop_width() const;
     double crop_height() const;

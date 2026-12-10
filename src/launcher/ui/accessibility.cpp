@@ -136,6 +136,7 @@ bool popup_ctl(Ctl id) {
     case kNrStyle:
     case kNrPreset:
     case kDiagKind:
+    case kStreamFeed:
     case kLanguage: return true;
     default: return false;
     }

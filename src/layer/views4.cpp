@@ -25,6 +25,7 @@
 #include "xr.h"
 #include "dev_build.h"
 #include "layer/layer.h"
+#include "layer/mirror.h"
 #include "layer/views4_internal.h"
 
 namespace simqvfr::layer {
@@ -568,6 +569,13 @@ static void replay_upscale_chain(XrSession session) {
          info.width, info.height, count);
 }
 
+// The clean mirror's D3D12 copies on the game's queue (layer/mirror.cpp) as the layer's own GPU work, as the compositor's
+// (FocusImages::gpu_scope: ACE's replay hooks skip it); nothing for a game without focus images.
+void layer_gpu_scope(bool ours) {
+    if (FocusImages* images = focus_images())
+        images->gpu_scope(ours);
+}
+
 static void replay_focus_chain(XrSession session) {
     if (!experiment.focusLayer || !experiment.replayCompose || quad.focusFailed || !quad.focusWantW || !quad.focusWantH)
         return;
@@ -601,6 +609,7 @@ static void replay_focus_chain(XrSession session) {
         return;
     }
     quad.focusChain = chain;
+    mirror_focus_chain(chain);  // its layers are the focus the clean mirror stacks (layer/mirror.h)
     quad.focusImages.clear();
     for (const auto& image : images)
         quad.focusImages.push_back(image.texture);

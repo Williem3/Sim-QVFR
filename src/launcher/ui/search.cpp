@@ -132,8 +132,8 @@ void search_index_pages(float x, float w) {
                     app.searchIndex.push_back({d.label, d.section, p, d.hiddenBy, d.more});
             }
         }
-    // Manage profiles and About: their labels open them (Overview's panels).
-    for (const PanelKind kind : {PanelKind::Profiles, PanelKind::About}) {
+    // Manage profiles, About and Streaming: their labels open them (Overview's panels; Streaming's from Settings).
+    for (const PanelKind kind : {PanelKind::Profiles, PanelKind::About, PanelKind::Streaming}) {
         app.drawnLabels.clear();
         app.drawingSection = panel_title(kind);
         app.searchIndex.push_back({panel_title(kind), L"", Pane::Overview, L"", L"", kind});

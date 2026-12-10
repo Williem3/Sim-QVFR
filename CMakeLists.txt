@@ -334,11 +334,11 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
   src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
-  src/layer/xr_clock.cpp src/layer/frame_latency.cpp)
+  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_layer PUBLIC sim_qvfr_core)
+target_link_libraries(sim_qvfr_layer PUBLIC sim_qvfr_core d3d11)  # d3d11: the mirror's own device (layer/mirror.cpp)
 target_precompile_headers(sim_qvfr_layer PRIVATE ${SIM_QVFR_PCH})
 
 add_library(sim_qvfr SHARED src/early_load.cpp src/vk_early_layer.cpp)
@@ -1004,6 +1004,15 @@ target_include_directories(pass_census_test PRIVATE src ${THIRD_PARTY}/openxr/in
 target_compile_definitions(pass_census_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(pass_census_test PRIVATE sim_qvfr_core)
 
+# The clean mirror's crop: centred on the head's forward, fitted inside the eye's FOV (tests/mirror_crop_test.cpp).
+sim_qvfr_test(mirror_crop_test tests/mirror_crop_test.cpp)
+target_include_directories(mirror_crop_test PRIVATE src)
+target_compile_options(mirror_crop_test PRIVATE /utf-8)
+# The clean mirror's D3D12 slots opened on its D3D11 device, per adapter and format (tests/mirror_share_test.cpp).
+sim_qvfr_test(mirror_share_test tests/mirror_share_test.cpp)
+target_compile_definitions(mirror_share_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(mirror_share_test PRIVATE d3d12 d3d11 dxgi)
+
 # Offline check of the gaze turn on ACE's row-vector view matrices (tests/focus_turn_test.cpp).
 sim_qvfr_test(focus_turn_test tests/focus_turn_test.cpp)
 target_include_directories(focus_turn_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -1185,7 +1194,7 @@ add_executable(sim_qvfr_launcher WIN32 src/launcher/main.cpp src/input/pad_input
   src/launcher/ui/controls.cpp src/launcher/ui/help.cpp src/launcher/ui/sheet.cpp src/launcher/ui/form.cpp
   src/launcher/ui/pane_checks.cpp src/launcher/ui/pane_profiles.cpp src/launcher/ui/picture.cpp src/launcher/ui/headset.cpp src/launcher/ui/developer.cpp src/launcher/ui/card.cpp
   src/launcher/ui/pane_foveation.cpp src/launcher/ui/pane_menu.cpp
-  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_mods.cpp src/launcher/ui/game_picker_ui.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
+  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_mods.cpp src/launcher/ui/pane_streaming.cpp src/launcher/ui/game_picker_ui.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
   src/launcher/ui/pane_diagnostics.cpp src/launcher/ui/pane_report.cpp src/launcher/ui/pane_about.cpp
   src/launcher/ui/panels.cpp src/launcher/ui/overview.cpp src/launcher/ui/accessibility.cpp src/launcher/ui/chrome.cpp src/launcher/ui/shell.cpp src/launcher/ui/search.cpp src/launcher/ui/pointer.cpp
   src/launcher/ui/input.cpp src/launcher/ui/tray.cpp)
@@ -1570,7 +1579,7 @@ set(SIM_QVFR_GPU_TESTS
   framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
-  scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test)
+  mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

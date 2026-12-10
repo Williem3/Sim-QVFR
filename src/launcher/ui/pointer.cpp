@@ -187,6 +187,8 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
         items = {tr(L"Left"), tr(L"Both"), tr(L"Right")};
         return std::clamp(app.previewEye, 0, 2);
     }
+    if (owner == kStreamEye || owner == kStreamFeed)  // Settings > Streaming (pane_streaming.cpp)
+        return streaming_choice_items(owner, items);
     if (owner == kDlssFocusMode || owner == kDlssFocusPreset || owner == kDlssEyePreset ||
                owner == kDlssSharpening || owner == kDlssGlow || owner == kDlssCarMotion ||
                owner == kDlssUpscaler || owner == kDlssFsrVersion) {  // DLSS in LMU, DLSS or FSR in ATS and ETS2
@@ -275,6 +277,7 @@ bool segmented_ctl(Ctl id) {
     case kVisor:
     case kHelmetDetail:
     case kEyeOff:
+    case kStreamEye:
     case kCorridorPreset:
     case kNightQuality:
     case kDlssFocusPreset:
@@ -470,6 +473,11 @@ void choose(Ctl owner, int option) {
     if (owner == kPreviewEye) {  // a view, not a setting
         app.previewEye = std::clamp(option, 0, 2);
         InvalidateRect(app.hwnd, nullptr, FALSE);
+        return;
+    }
+    if (owner == kStreamEye || owner == kStreamFeed) {  // Settings > Streaming: saved and sent to a running game
+        streaming_choose(owner, option);
+        changed();
         return;
     }
     if (owner == kMode)

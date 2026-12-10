@@ -1931,6 +1931,10 @@ float settings_pane(float x, float y, float w, bool draw) {
                          L"files in the lang folder; a line not translated yet shows in English."),
                       popup_width(&value, 1, 160));
     });
+    // The clean mirror for OBS, recording and streaming: its own panel (pane_streaming.cpp).
+    b.boxed(tr(L"Streaming"), [](Body& in) {
+        in.action(tr(L"Streaming mirror"), streaming_summary(), kStreamingOpen, tr(L"Open…"));
+    });
     // The launcher's window and the system tray (tray.cpp).
     b.boxed(tr(L"System tray"), [](Body& in) {
         in.toggle(kCloseToTray, tr(L"Close to tray"), app.s.closeToTray,

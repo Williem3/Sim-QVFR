@@ -54,6 +54,7 @@ void activate(Ctl id, int option) {
     case kProfileMenu: open_profile_menu(); return;
     case kVersion: open_panel(PanelKind::About); return;
     case kSettings: open_panel(PanelKind::Settings); return;
+    case kStreamingOpen: open_panel(PanelKind::Streaming); return;
     case kSearchResult:
         if (option >= 0 && option < static_cast<int>(app.searchResults.size()))
             jump_to(app.searchIndex[static_cast<size_t>(app.searchResults[static_cast<size_t>(option)])]);
@@ -177,6 +178,7 @@ void activate(Ctl id, int option) {
         return;
     }
     case kDiagKind:
+    case kStreamFeed:
     case kLanguage: open_popup(id); return;
     case kTabMenu: open_tab_menu(); return;
     case kDiagDescription:
@@ -232,6 +234,7 @@ void activate(Ctl id, int option) {
     case kVisor:
     case kHelmetDetail:
     case kEyeOff:
+    case kStreamEye:
     case kCorridorPreset:
     case kDlssFocusPreset:
     case kDlssEyePreset:
@@ -329,6 +332,11 @@ void activate(Ctl id, int option) {
     case kCloseToTray: app.s.closeToTray = !app.s.closeToTray; changed(); return;
     case kTrayOnGameStart: app.s.trayOnGameStart = !app.s.trayOnGameStart; changed(); return;
     case kFocusLayerToggle: app.s.focusLayer = !app.s.focusLayer; changed(); return;
+    // Settings > Streaming: saved, and a running game follows within half a second ([mirror] is live).
+    case kStreamOn: app.s.mirror.on = !app.s.mirror.on; changed(); return;
+    case kStreamWindow: app.s.mirror.window = !app.s.mirror.window; changed(); return;
+    case kStreamSpout: app.s.mirror.spout = !app.s.mirror.spout; changed(); return;
+    case kStreamColor: app.s.mirror.unormSrgb = !app.s.mirror.unormSrgb; changed(); return;
     case kUpdateDownload:
         // The page GitHub's API named: opened only if it is one of this repository's release pages.
         if (trusted_release_page(app.release.url))
@@ -485,6 +493,7 @@ bool push_button(Ctl id) {
     case kLayerDown:
     case kSupport:
     case kSettings:
+    case kStreamingOpen:
     case kDiscord:
     case kRestore:
     case kCardMenu:
@@ -586,6 +595,12 @@ bool space_control(Ctl id) {
     case kCloseToTray:
     case kTrayOnGameStart:
     case kFocusLayerToggle:
+    case kStreamOn:
+    case kStreamWindow:
+    case kStreamSpout:
+    case kStreamColor:
+    case kStreamEye:
+    case kStreamFeed:
     case kCropOn:
     case kHelmetOn:
     case kVisor:

@@ -24,6 +24,7 @@
 #include "engine/gpu_marks.h"
 #include "xr.h"
 #include "layer/layer.h"
+#include "layer/mirror.h"
 #include "layer/views4_internal.h"
 
 namespace simqvfr::layer {
@@ -258,6 +259,7 @@ bool v4d3d11_focus_resources(XrSession session, uint32_t w, uint32_t h) {
         return false;
     }
     v4d3d11.focusChain = chain;
+    mirror_focus_chain(chain);  // its layers are the focus the clean mirror stacks (layer/mirror.h)
     v4d3d11.focusLast = UINT32_MAX;
     v4d3d11.focusFormat = info.format;
     v4d3d11.focusImages.clear();

@@ -192,6 +192,9 @@ enum Ctl {
     kSettings, kModsOpenFolder, kModRemove0, kModRemoveLast = kModRemove0 + 7,
     // The Settings panel's System tray switches ([launcher] close_to_tray, tray_on_game_start; tray.cpp).
     kCloseToTray, kTrayOnGameStart, kFocusLayerToggle,
+    // Settings > Streaming (pane_streaming.cpp): its Open… in the Settings panel, then the panel's controls ([mirror]:
+    // enabled, window, spout, eye, fov, feed_width, unorm_srgb).
+    kStreamingOpen, kStreamOn, kStreamWindow, kStreamSpout, kStreamEye, kStreamFov, kStreamFeed, kStreamColor,
     // Sim-QVFR's own mods' updates (mod_update.h): check them all, a mod's Install and Go back (+ its index).
     kModsCheck, kModsAdd, kGoStable, kImportSettings, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
     // A mod's Details… (its window over the Settings panel: pane_mods.cpp show_details).
@@ -215,7 +218,7 @@ enum Ctl {
 enum ScrollTarget { kScrollPage, kScrollPanel, kScrollDetails, kScrollTargets };
 
 // A panel (panels.cpp): a modal card over the dimmed window for what doesn't fit a card.
-enum class PanelKind { None, Report, Color, Profiles, About, Settings };
+enum class PanelKind { None, Report, Color, Profiles, About, Settings, Streaming };
 
 // A stop in the keyboard's Tab order: a control, and which one of several (a card's menu), or -1.
 struct FocusStop {
@@ -946,6 +949,14 @@ int mod_choice_items(Ctl id, std::vector<std::wstring>& items);
 // The mod sliders moved since they were last written, into [mod_<id>] (changed() calls it).
 void mods_sliders_flush();
 float settings_pane(float x, float y, float w, bool draw);  // the Settings panel: the Mods section
+
+// pane_streaming.cpp: Settings > Streaming (a panel): the clean mirror for OBS ([mirror], quad/mirror_settings.h).
+float streaming_pane(float x, float y, float w, bool draw);
+// Its pop-up's items (the Spout feed's size) and the one chosen; its choices applied.
+int streaming_choice_items(Ctl id, std::vector<std::wstring>& items);
+void streaming_choose(Ctl id, int option);
+// Settings' Streaming row: on or off, and its outputs.
+std::wstring streaming_summary();
 
 // pane_lmu_game.cpp: Le Mans Ultimate's own graphics settings (lmu_game_settings.h). The page; its files read again (the
 // page opened, the window back in front); whether a control is one of its own, a choice's items and the one chosen, a

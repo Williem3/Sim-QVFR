@@ -29,6 +29,7 @@
 #include "layer/frame_latency.h"
 #include "layer/xr_clock.h"
 #include "layer/layer.h"
+#include "layer/mirror.h"
 #include "layer/turbo.h"
 
 namespace simqvfr::layer {
@@ -250,6 +251,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
             std::lock_guard guard(quad.mutex);
             sessionGraphics = session_graphics(binding);
         }
+        mirror_session_created(binding);  // the clean mirror's copy kit and thread (layer/mirror.h)
         hang_watch_arm(experiment.hangWatchSeconds);
         log_async(true);  // while the session runs, the game's threads don't wait on the log's disk writes
         games::anticheat_session_check();  // a mod's game judged offline: its anti-cheat may be up by now
@@ -324,6 +326,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     game->session_running(false);
     turboWait.stop();  // no runtime wait of the session's left on the worker
     framegen_session_destroyed();  // its own swapchains, before the session's
+    mirror_session_destroyed();    // its thread, window and shared slots, before the game's device can go
     gpu_watch_stop();              // the GPU watch's clock thread
     // First: the gaze thread locates spaces in the runtime; nothing of the session may go while it still runs (it crashed
     // inside the runtime at a game exit, 2026-11-10 15:56, with the teardown below under way).
