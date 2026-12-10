@@ -1,0 +1,102 @@
+# Auto-moderator for issues: removes the "here's the fix, paste this into PowerShell" / "download fix.zip"
+# malware comments bots post on issues, within seconds of posting, and scans attached files.
+#
+# Rules and verdicts: .github/automod/automod.js (text), .github/automod/scan-attachments.sh + scan_files.py
+# (attachments). Offline check of the text rules: node .github/automod/test-automod.js
+#
+# What each run did is on its Actions run page (job summary): verdict, account age, and the rules that matched.
+#
+# Optional secret MOD_TOKEN: a fine-grained personal access token of the repo owner with the account permission
+# "Block another user: read and write". With it, accounts whose comments are removed are also blocked.
+#
+# Workflows on issue events only run from the default branch, so this protects the repo once it is on main.
+name: Auto-moderator
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+  issue_comment:
+    types: [created, edited]
+  schedule:
+    - cron: '*/10 * * * *'   # backup sweep in case an event was missed or delayed
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: 'Sweep comments and issues created or edited in the last N hours'
+        default: '24'
+      dry_run:
+        description: 'Only report, change nothing'
+        type: boolean
+        default: true
+
+permissions:
+  issues: write
+  pull-requests: write   # comments on pull requests are issue comments too
+  contents: read
+
+concurrency:
+  group: automod-${{ github.event.comment.id || github.event.issue.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  moderate:
+    # Skip our own bots and the maintainers straight away (saves a runner per comment).
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event.sender.type != 'Bot' &&
+       !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+                 github.event.comment.author_association || github.event.issue.author_association))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/automod
+          persist-credentials: false
+
+      - name: Check text
+        id: text
+        uses: actions/github-script@v7
+        env:
+          MOD_TOKEN: ${{ secrets.MOD_TOKEN }}
+          SWEEP_HOURS: ${{ github.event.inputs.hours || '1' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        with:
+          script: |
+            const automod = require(`${process.env.GITHUB_WORKSPACE}/.github/automod/automod.js`);
+            if (context.eventName === 'schedule' || context.eventName === 'workflow_dispatch') {
+              await automod.sweep({ github, context, core, hours: Number(process.env.SWEEP_HOURS) || 1,
+                                    dryRun: process.env.DRY_RUN === 'true' });
+              core.setOutput('attachments', '[]');
+            } else {
+              await automod.onEvent({ github, context, core });
+            }
+
+      - name: Install scanners
+        if: steps.text.outputs.attachments != '' && steps.text.outputs.attachments != '[]'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clamav clamav-freshclam p7zip-full file jq > /dev/null
+          sudo systemctl stop clamav-freshclam || true
+          # Signature download can be refused for busy runner IPs; the byte/text checks still run without it.
+          sudo freshclam --quiet || echo "::warning::ClamAV signatures could not be refreshed; virus scan skipped"
+
+      - name: Scan attachments
+        id: scan
+        if: steps.text.outputs.attachments != '' && steps.text.outputs.attachments != '[]'
+        env:
+          ATTACHMENTS: ${{ steps.text.outputs.attachments }}
+        run: bash .github/automod/scan-attachments.sh "$ATTACHMENTS" "$RUNNER_TEMP/findings.json"
+
+      - name: Act on scan
+        if: steps.scan.outcome == 'success'
+        uses: actions/github-script@v7
+        env:
+          TARGET: ${{ steps.text.outputs.target }}
+        with:
+          script: |
+            const fs = require('fs');
+            const automod = require(`${process.env.GITHUB_WORKSPACE}/.github/automod/automod.js`);
+            const findings = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/findings.json`, 'utf8'));
+            await automod.onScan({ github, context, core, target: JSON.parse(process.env.TARGET), findings });
