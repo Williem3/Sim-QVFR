@@ -323,9 +323,7 @@ void activate(Ctl id, int option) {
     case kUpdateCheck:
         app.s.updateCheck = !app.s.updateCheck;
         app.s.updateAsked = true;  // a choice: the first start's question is answered
-        changed();
-        if (app.s.updateCheck && app.update == Update::Off)
-            start_update_check();
+        changed();  // the check runs at every start anyway: this only says whether a window tells about it
         return;
     case kUpdateNow: start_update_check(); InvalidateRect(app.hwnd, nullptr, FALSE); return;
     case kCloseToTray: app.s.closeToTray = !app.s.closeToTray; changed(); return;
