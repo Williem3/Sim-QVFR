@@ -126,6 +126,10 @@ struct Experiment {
     // [experiment] focus_layer_periphery_upscale, percent (0 off; 100 the same pass at 1x, 250 2.5x): ACE's periphery
     // enlarged by our own pass (Catmull-Rom) before the runtime gets it, with focus_layer on ACE's API path.
     int focusLayerUpscale = 0;
+    // [experiment] focus_layer_periphery_launch_size (default 1): while ACE's live periphery is below its launch size,
+    // the periphery stretched back to the launch size by that pass (upChain), so the runtime never gets a periphery rect
+    // smaller than at launch (Pimax drew the focus layer with that shrink too, 2026-12-09 L1-40 runs).
+    bool focusLayerLaunchSize = true;
     // [experiment] focus_layer_turned=1: ACE's focus layer submitted as ACC's is, a pose turned to the box's centre with
     // a symmetric FOV around it, the off-axis focus image resampled into that frustum (FocusLayerPS's region path).
     bool focusLayerTurned = false;

@@ -426,6 +426,11 @@ void load_experiment() {
                      "symmetric FOV, the focus image resampled into it");
         experiment.focusLayerUpscale = static_cast<int>(
             std::min(400u, GetPrivateProfileIntW(L"experiment", L"focus_layer_periphery_upscale", 0, ini.c_str())));
+        experiment.focusLayerLaunchSize =
+            GetPrivateProfileIntW(L"experiment", L"focus_layer_periphery_launch_size", 1, ini.c_str()) != 0;
+        if (experiment.focusLayer && !experiment.focusLayerLaunchSize)
+            log_line("experiment: focus_layer_periphery_launch_size=0: a live periphery below its launch size goes to the "
+                     "runtime as ACE's smaller region");
         if (experiment.focusLayer && experiment.focusLayerUpscale)
             logf("experiment: focus_layer_periphery_upscale=%d: ACE's periphery enlarged %.2fx by our own pass before the "
                  "runtime gets it", experiment.focusLayerUpscale, experiment.focusLayerUpscale / 100.0);

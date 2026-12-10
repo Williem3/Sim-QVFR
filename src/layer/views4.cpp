@@ -299,10 +299,15 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
     for (int e = 0; e < 2; ++e)
         quad.layerOuterRect[e] = {{e * lw, 0}, {lw, lh}};
     quad.layerPeripheryOwn = false;
-    if (experiment.focusLayerUpscale > 0 && !quad.upFailed) {
+    // focus_layer_periphery_launch_size: a live periphery below its launch size stretched back to it by the same pass,
+    // so the periphery's rect stays the launch size (state.h focusLayerLaunchSize).
+    const bool toLaunch = experiment.focusLayerUpscale == 0 && experiment.focusLayerLaunchSize &&
+                          (lw < halfW || lh < static_cast<int>(ad.Height));
+    if ((experiment.focusLayerUpscale > 0 || toLaunch) && !quad.upFailed) {
         // focus_layer_periphery_upscale: the periphery enlarged by our pass into its own chain (made at xrEndFrame)
-        const double k = experiment.focusLayerUpscale / 100.0;
-        const uint32_t uw = static_cast<uint32_t>(std::lround(lw * k)), uh = static_cast<uint32_t>(std::lround(lh * k));
+        const double k = toLaunch ? static_cast<double>(halfW) / lw : experiment.focusLayerUpscale / 100.0;
+        const uint32_t uw = toLaunch ? static_cast<uint32_t>(halfW) : static_cast<uint32_t>(std::lround(lw * k));
+        const uint32_t uh = toLaunch ? static_cast<uint32_t>(ad.Height) : static_cast<uint32_t>(std::lround(lh * k));
         if (!quad.upChain || uw > quad.upW || uh > quad.upH) {
             quad.upWantW = std::max(uw, quad.upW);
             quad.upWantH = std::max(uh, quad.upH);
@@ -334,12 +339,12 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
                     for (int e = 0; e < 2; ++e)
                         quad.layerOuterRect[e] = {{dst[e][0], 0}, {dst[e][2], dst[e][3]}};
                     quad.layerPeripheryOwn = true;
-                    static bool said = false;
-                    if (!said) {
-                        said = true;
-                        logf("views4 d3d12: focus_layer: the periphery enlarged %.2fx by our pass: %dx%d of ACE's image -> "
+                    static int saidLw = 0, saidLh = 0;  // once per live size
+                    if (saidLw != lw || saidLh != lh) {
+                        saidLw = lw, saidLh = lh;
+                        logf("views4 d3d12: focus_layer: %sthe periphery enlarged %.2fx by our pass: %dx%d of ACE's image -> "
                              "%ux%u per eye (Catmull-Rom), submitted from our own chain",
-                             k, lw, lh, uw, uh);
+                             toLaunch ? "(live periphery, back to its launch size) " : "", k, lw, lh, uw, uh);
                     }
                 }
             } else if (got == XR_SUCCESS) {
@@ -536,7 +541,8 @@ void replay_compose() {
 // focus_layer_periphery_upscale's chain (under quad.mutex, at xrEndFrame): made at the size replay_focus_layer asked
 // for, again larger when that grows. Fails once: the periphery as ACE drew it.
 static void replay_upscale_chain(XrSession session) {
-    if (!experiment.focusLayerUpscale || quad.upFailed || !quad.upWantW || !quad.upWantH)
+    if ((!experiment.focusLayerUpscale && !experiment.focusLayerLaunchSize) || quad.upFailed || !quad.upWantW ||
+        !quad.upWantH)
         return;
     if (quad.upChain && quad.upWantW <= quad.upW && quad.upWantH <= quad.upH)
         return;
