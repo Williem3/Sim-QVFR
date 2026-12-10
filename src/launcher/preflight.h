@@ -92,6 +92,9 @@ struct PreflightInput {
     // one the player chose; found, its version.
     bool ownDlss = false, ownDlssIncluded = true, ownDlssFound = false;
     std::wstring ownDlssPath, ownDlssVersion;
+    // The game's own Sim-QVFR mod (mods\<id>\mod.json) when it is older than this Sim-QVFR runs
+    // (version_compare.h first_party_mod_floor): its name, its version and the oldest one this Sim-QVFR runs. Empty: fine.
+    std::wstring modTooOldName, modTooOldVersion, modFloor;
     bool elevated = false;  // the launcher runs as administrator (above medium integrity): the game would too
     bool elevatedRegistration = true;  // then the launch's layers are registered in HKLM for it (explicit_layers.h)
     std::wstring parent;    // the program that started the launcher ("explorer.exe"); empty: unknown

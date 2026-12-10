@@ -54,6 +54,7 @@
 #include "leftovers.h"
 #include "log_retention.h"
 #include "mod_catalog.h"
+#include "../version_compare.h"
 #include "preflight.h"
 #include "report.h"
 #include "safe_mode.h"
@@ -1147,6 +1148,19 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
         in.ownDlssFound = !in.ownDlssPath.empty() && GetFileAttributesW(in.ownDlssPath.c_str()) != INVALID_FILE_ATTRIBUTES;
         if (in.ownDlssFound)
             in.ownDlssVersion = file_version(in.ownDlssPath);
+    }
+    {  // the game's own mod older than this Sim-QVFR runs (the layer would refuse it; mod_loader.cpp)
+        const fs::path layerFolder = layer_folder();
+        const fs::path mods = _wcsicmp(layerFolder.filename().c_str(), L"layer") == 0 ? layerFolder.parent_path() / L"mods"
+                                                                                      : layerFolder / L"mods";
+        const std::wstring gameId = games::wide_id(games::launcher_game());
+        for (const ModEntry& m : scan_mods(mods.wstring()))
+            if (m.error.empty() && _wcsicmp(m.id.c_str(), gameId.c_str()) == 0 &&
+                simqvfr::mod_older_than_floor(m.id, m.version)) {
+                in.modTooOldName = m.name.empty() ? m.id : m.name;
+                in.modTooOldVersion = m.version;
+                in.modFloor = simqvfr::first_party_mod_floor(m.id);
+            }
     }
     in.layers = launcher_layer_plan();
     in.toolkitTurbo = exe.empty() ? -1 : toolkit_turbo(exe);

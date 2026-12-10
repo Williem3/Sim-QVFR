@@ -218,6 +218,11 @@ std::string mod_needs_newer_core(const std::wstring& modFolder, const std::wstri
     if (modFolder.empty() || !read_small(std::filesystem::path(modFolder) / L"mod.json", text) || !json::parse(text, root) ||
         root.type != json::Value::Type::Object)
         return {};
+    // One of Sim-QVFR's own mods older than this core runs (version_compare.h first_party_mod_floor): refused too.
+    const std::string id = root.string_at("id"), version = root.string_at("version");
+    if (id.size() <= 40 && version.size() <= 40 && mod_older_than_floor(utf8_wide(id), utf8_wide(version)))
+        return "this Sim-QVFR (" + narrow(core) + ") needs the " + id + " mod " + narrow(first_party_mod_floor(utf8_wide(id))) +
+               " or newer, this is " + version + ": update the mod (Settings > Mods)";
     const std::string floor = root.string_at("minSimQvfr");
     if (floor.size() > 40 || !core_older_than(utf8_wide(floor), core))
         return {};

@@ -364,6 +364,15 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         }
     }
 
+    // The game's mod older than this Sim-QVFR runs: the layer refuses it and the game starts without Sim-QVFR.
+    if (!in.modFloor.empty()) {
+        Check& c = add("mod_floor", CheckTone::Bad, trf(L"Update the {mod} mod", {{L"mod", in.modTooOldName}}),
+                       trf(L"This version of Sim-QVFR needs version {floor} or newer of it (you have {version}), so the "
+                           L"game would start without Sim-QVFR. Install the update under Settings > Mods.",
+                           {{L"floor", in.modFloor}, {L"version", in.modTooOldVersion}}));
+        c.confirm = true;
+    }
+
     // Cheeky's loader in the game folder.
     if (!in.cheekyLoaders.empty()) {
         for (const std::wstring& loader : in.cheekyLoaders) {

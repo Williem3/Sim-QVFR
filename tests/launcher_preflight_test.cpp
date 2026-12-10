@@ -293,6 +293,20 @@ int SIM_QVFR_TEST_MAIN() {
             a.mode = LaunchMode::Off;
             check(!find(preflight_checks(a), "ace_single_pass_stereo"), "preflight: mode=off: no stereo check");
         }
+        {
+            // The game's mod older than this Sim-QVFR runs (version_compare.h first_party_mod_floor): held back, named.
+            PreflightInput m = in;
+            check(!find(preflight_checks(m), "mod_floor"), "preflight: the mod new enough: no mod check");
+            m.modTooOldName = L"Le Mans Ultimate";
+            m.modTooOldVersion = L"1.0.0";
+            m.modFloor = L"1.0.1";
+            const std::vector<Check> mc = preflight_checks(m);
+            const Check* floor = find(mc, "mod_floor");
+            check(floor && floor->tone == CheckTone::Bad && floor->confirm &&
+                      floor->title.find(L"Le Mans Ultimate") != std::wstring::npos &&
+                      floor->detail.find(L"1.0.1") != std::wstring::npos && floor->detail.find(L"1.0.0") != std::wstring::npos,
+                  "preflight: the mod too old: a held-back check naming the mod, its version and the one needed");
+        }
         write_file((folder / "valve_openvr.dll").wstring(), std::string("MZ...OpenVR Loader DLL...Valve"));
         write_file((folder / "oc_openvr.dll").wstring(), std::string("MZ...OpenComposite...runtime"));
         check(open_composite((folder / "valve_openvr.dll").wstring()) == OpenComposite::Valve &&

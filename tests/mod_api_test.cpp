@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "games/scssoftware/adapter.h"
+#include "version_compare.h"
 #include "games/scssoftware/ats/game.h"
 #include "games/scssoftware/ets2/game.h"
 #include "games/adapter.h"
@@ -1909,6 +1910,19 @@ void core_refuses_newer_mods() {
           "floor: load_checked_mod refuses it before the trust check, the reason for the log");
     std::ofstream(dir / L"mod.json", std::ios::binary) << R"({"id":"later","version":"1.0.0","dll":"later.dll"})";
     check(mod_needs_newer_core(dir.wstring(), L"2.0.0").empty(), "floor: none in mod.json: any core");
+    // One of Sim-QVFR's own mods older than this core runs (version_compare.h first_party_mod_floor: LMU 1.0.1 since
+    // 2.0.2): refused whatever the core's version; the floor's release and newer load.
+    std::ofstream(dir / L"mod.json", std::ios::binary) << R"({"id":"lmu","version":"1.0.0","dll":"later.dll"})";
+    const std::string old = mod_needs_newer_core(dir.wstring(), L"2.0.2");
+    check(old.find("lmu mod 1.0.1") != std::string::npos && old.find("this is 1.0.0") != std::string::npos &&
+              !mod_needs_newer_core(dir.wstring(), L"dev").empty(),
+          "mod floor: LMU mod 1.0.0 refused, the floor and its version said");
+    std::ofstream(dir / L"mod.json", std::ios::binary) << R"({"id":"lmu","version":"1.0.1","dll":"later.dll"})";
+    check(mod_needs_newer_core(dir.wstring(), L"2.0.2").empty(), "mod floor: LMU mod 1.0.1 loads");
+    check(simqvfr::mod_older_than_floor(L"lmu", L"1.0.0") && !simqvfr::mod_older_than_floor(L"lmu", L"1.0.1") &&
+              !simqvfr::mod_older_than_floor(L"lmu", L"1.1.0") && !simqvfr::mod_older_than_floor(L"ace", L"1.0.0") &&
+              !simqvfr::mod_older_than_floor(L"lmu", L"dev"),
+          "mod floor: only LMU below 1.0.1; other mods and unversioned ones never");
     fs::remove_all(dir.parent_path(), ec);
 }
 

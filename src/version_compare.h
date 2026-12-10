@@ -71,4 +71,19 @@ inline bool core_older_than(const std::wstring& minSimQvfr, const std::wstring& 
            compare_version_numbers(core, minSimQvfr) < 0;
 }
 
+// The oldest release of one of Sim-QVFR's own mods that this core still runs: a release that relies on something the
+// core no longer does. Empty: any. Raise it only when the core's change stops the older mod working (Willie's rule).
+// - lmu 1.0.1: since 2.0.2 the core no longer marks YEBIS's shaders; the mod finds them in its own list (issue 66).
+inline const wchar_t* first_party_mod_floor(const std::wstring& id) {
+    if (id == L"lmu")
+        return L"1.0.1";
+    return L"";
+}
+
+// Whether mod `id` at `version` (its mod.json) is older than this core runs (first_party_mod_floor).
+inline bool mod_older_than_floor(const std::wstring& id, const std::wstring& version) {
+    const std::wstring floor = first_party_mod_floor(id);
+    return !floor.empty() && !version_numbers(version).empty() && compare_version_numbers(version, floor) < 0;
+}
+
 }  // namespace simqvfr
