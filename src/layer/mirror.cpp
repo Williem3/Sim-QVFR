@@ -158,6 +158,9 @@ Published pub;
 std::atomic<uint64_t> latest{0};
 std::atomic<uint32_t> slotSize[kSlots]{};  // the crop each slot holds: width << 16 | height (the slots may be larger)
 HANDLE frameEvent = nullptr;  // set after each frame published
+// The slot generation the mirror couldn't open on its device (0: none), base and focus: the game side then makes them
+// once more in the other kind of format (typed <-> typeless, game_make_slots), and gives up after that.
+std::atomic<uint32_t> slotsOpenFailed{0}, focusOpenFailed{0};
 
 // What the frame in base slot i stacks over it (written at its xrEndFrame before the fence signal, every frame: a frame
 // without a focus layer has hasFocus false, so a focus slot from before is never drawn). Geometry in the base eye's
@@ -223,7 +226,7 @@ struct GameSide {  // under gameMutex (the game's release calls; session create 
         uint32_t nextSlot = 0;
         std::map<XrSwapchain, Pending> pending;
         uint32_t generation = 0, remakes = 0;
-        bool broken = false, msaaLogged = false;
+        bool broken = false, msaaLogged = false, flipped = false;
         uint64_t copies = 0, missed = 0;  // stats since the last line
     } focus;
     // the mirror's read fence, opened here
@@ -232,6 +235,10 @@ struct GameSide {  // under gameMutex (the game's release calls; session create 
     ComPtr<ID3D12Fence> read12;
     bool broken = false;  // a creation failed: no more copies this session (logged once)
     uint32_t remakes = 0;  // slot creations this session (game_make_slots' guard)
+    uint32_t generation = 0;  // pub.generation of the slots made
+    // The mirror couldn't open the slots in the kind of format tried first (D3D12: typed, D3D11: typeless): the other
+    // kind first now (once).
+    bool flipped = false;
     bool msaaLogged = false, cropLogged = false;
     // stats since the last line
     uint64_t copies = 0, published = 0, dropped = 0, noSlot = 0;
@@ -314,8 +321,12 @@ bool game_make_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FORMAT v
     const DXGI_FORMAT family = typeless_of(resource != DXGI_FORMAT_UNKNOWN ? resource : view);
     DXGI_FORMAT made = family;
     HRESULT hr = E_FAIL;
+    // D3D11: typeless first (some drivers share only typed textures: then typed). D3D12: typed first: a TYPELESS D3D12
+    // shared texture never opens on a D3D11 device (OpenSharedResource1 E_INVALIDARG on an RTX 5070 Ti and on WARP,
+    // tests/mirror_share_test.cpp; ACE's first run, 2026-12-09), and D3D12 copies between formats of one typeless group.
+    const bool typedFirst = (game.api == Api::D3D12) != game.flipped;
     for (int attempt = 0; attempt < 2; ++attempt) {
-        made = attempt == 0 ? family : view;  // typeless first; some drivers share only typed textures
+        made = (attempt == 0) != typedFirst ? family : view;
         hr = S_OK;
         for (uint32_t i = 0; i < kSlots && SUCCEEDED(hr); ++i) {
             if (game.api == Api::D3D11) {
@@ -355,7 +366,7 @@ bool game_make_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FORMAT v
         if (SUCCEEDED(hr))
             break;
         game_release_slots();
-        if (made == view)
+        if (made == family && family == view)
             break;
     }
     if (FAILED(hr)) {
@@ -371,7 +382,7 @@ bool game_make_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FORMAT v
     game.viewFormat = view;
     {
         std::lock_guard guard(pubMutex);
-        ++pub.generation;
+        game.generation = ++pub.generation;
         pub.width = w;
         pub.height = h;
         pub.format = made;
@@ -380,8 +391,33 @@ bool game_make_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FORMAT v
             pub.slots[i] = game.handles[i];
         pub.written = game.fenceHandle;
     }
-    logf("mirror: %u shared slots %ux%u (format %d, shown as %d) made on the game's %s device", kSlots, w, h,
-         static_cast<int>(made), static_cast<int>(view), api_name(game.api));
+    logf("mirror: %u shared slots %ux%u (format %d %s, shown as %d) made on the game's %s device (generation %u)", kSlots,
+         w, h, static_cast<int>(made), made == view ? "typed" : "typeless", static_cast<int>(view), api_name(game.api),
+         game.generation);
+    return true;
+}
+
+// The mirror couldn't open the slots it was given (slotsOpenFailed / focusOpenFailed holds their generation): they are
+// made again once in the other kind of format (typed <-> typeless), the next copy making them; a second failure turns
+// that pool off for the session (the base: no mirror; the focus: the periphery only). The caller holds gameMutex.
+// False: give up.
+bool game_reopen_check(std::atomic<uint32_t>& failed, uint32_t generation, bool& flipped, uint32_t& width, bool& broken,
+                       const char* what) {
+    const uint32_t g = failed.load(std::memory_order_relaxed);
+    if (!g || g != generation)
+        return true;
+    if (flipped) {
+        logf("mirror: the mirror's device couldn't open the %s in either kind of format (typed or typeless): %s this "
+             "session",
+             what, std::strcmp(what, "focus slots") == 0 ? "the periphery only" : "no mirror");
+        broken = true;
+        return false;
+    }
+    flipped = true;
+    width = 0;  // made again at this copy
+    logf("mirror: the mirror's device couldn't open the %s (generation %u): made again in the other kind of format "
+         "(typed <-> typeless), once",
+         what, g);
     return true;
 }
 
@@ -632,7 +668,8 @@ void game_copy(XrSwapchain chain, uint32_t index) {
              rect.extent.height, sub.arrayIndex, static_cast<int>(resourceFormat), static_cast<int>(info.format),
              fov.angleLeft * 57.2958f, fov.angleRight * 57.2958f, fov.angleUp * 57.2958f, fov.angleDown * 57.2958f, tx,
              ty, box.width, box.height, box.x, box.y, fovWanted.load());
-    if (!game_make_slots(box.width, box.height, resourceFormat, info.format))
+    if (!game_reopen_check(slotsOpenFailed, game.generation, game.flipped, game.width, game.broken, "shared slots") ||
+        !game_make_slots(box.width, box.height, resourceFormat, info.format))
         return;
     game_open_read_fence();
     const uint32_t slot = game_free_slot(chain);
@@ -735,8 +772,10 @@ bool game_make_focus_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FO
                 hr = game.d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.allocators[i]));
     const DXGI_FORMAT family = typeless_of(resource != DXGI_FORMAT_UNKNOWN ? resource : view);
     DXGI_FORMAT made = family;
-    for (int attempt = 0; attempt < 2 && SUCCEEDED(hr); ++attempt) {
-        made = attempt == 0 ? family : view;  // typeless first; some drivers share only typed textures
+    const bool typedFirst = (game.api == Api::D3D12) != f.flipped;  // as game_make_slots
+    const HRESULT kitHr = hr;
+    for (int attempt = 0; attempt < 2 && SUCCEEDED(kitHr); ++attempt) {
+        made = (attempt == 0) != typedFirst ? family : view;
         hr = S_OK;
         for (uint32_t i = 0; i < kSlots && SUCCEEDED(hr); ++i) {
             if (game.api == Api::D3D11) {
@@ -775,7 +814,7 @@ bool game_make_focus_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FO
         if (SUCCEEDED(hr))
             break;
         game_release_focus_slots();
-        if (made == view)
+        if (made == family && family == view)
             break;
     }
     if (FAILED(hr)) {
@@ -800,8 +839,9 @@ bool game_make_focus_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FO
         for (uint32_t i = 0; i < kSlots; ++i)
             pub.focusSlots[i] = f.handles[i];
     }
-    logf("mirror: %u focus slots %ux%u (format %d, shown as %d) made on the game's %s device", kSlots, w, h,
-         static_cast<int>(made), static_cast<int>(view), api_name(game.api));
+    logf("mirror: %u focus slots %ux%u (format %d %s, shown as %d) made on the game's %s device (generation %u)", kSlots,
+         w, h, static_cast<int>(made), made == view ? "typed" : "typeless", static_cast<int>(view), api_name(game.api),
+         f.generation);
     return true;
 }
 
@@ -898,7 +938,8 @@ void game_copy_focus(XrSwapchain chain, uint32_t index) {
         mips = d.MipLevels;
     }
     const uint32_t w = static_cast<uint32_t>(rect.extent.width), h = static_cast<uint32_t>(rect.extent.height);
-    if (!game_make_focus_slots(w, h, resourceFormat, static_cast<DXGI_FORMAT>(viewFormat)))
+    if (!game_reopen_check(focusOpenFailed, f.generation, f.flipped, f.width, f.broken, "focus slots") ||
+        !game_make_focus_slots(w, h, resourceFormat, static_cast<DXGI_FORMAT>(viewFormat)))
         return;
     game_open_read_fence();
     const uint32_t slot = game_free_focus_slot(chain);
@@ -1628,33 +1669,60 @@ bool mirror_make_device(Mirror& m) {
     return true;
 }
 
+// Every slot, its view and the game's fence open on the mirror's device.
+bool mirror_slots_open(const Mirror& m) {
+    if (!m.generation || !m.written)
+        return false;
+    for (uint32_t i = 0; i < kSlots; ++i)
+        if (!m.slots[i] || !m.srvs[i])
+            return false;
+    return true;
+}
+
+bool mirror_focus_slots_open(const Mirror& m) {
+    if (!m.focusGeneration)
+        return false;
+    for (uint32_t i = 0; i < kSlots; ++i)
+        if (!m.focusSlots[i] || !m.focusSrvs[i])
+            return false;
+    return true;
+}
+
 bool mirror_open_slots(Mirror& m) {
     Published p;
     {
         std::lock_guard guard(pubMutex);
         p = pub;
     }
+    // Open only when every slot and the fence are: a generation that failed to open stays failed (m.generation set,
+    // nothing open) until the game makes new ones, and never reads as open (sqvfr-mirror7: a null fence waited on).
     if (!p.generation || p.generation == m.generation)
-        return m.generation != 0;
+        return mirror_slots_open(m);
     mirror_close_slots(m);
+    const char* call = "OpenSharedFence";
+    uint32_t failedSlot = kSlots;
     HRESULT hr = m.device->OpenSharedFence(p.written, IID_PPV_ARGS(&m.written));
     for (uint32_t i = 0; i < kSlots && SUCCEEDED(hr); ++i) {
+        call = "OpenSharedResource1";
+        failedSlot = i;
         hr = m.device->OpenSharedResource1(p.slots[i], IID_PPV_ARGS(&m.slots[i]));
         if (SUCCEEDED(hr)) {
             D3D11_SHADER_RESOURCE_VIEW_DESC v{};
             v.Format = p.viewFormat;
             v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             v.Texture2D.MipLevels = 1;
+            call = "CreateShaderResourceView";
             hr = m.device->CreateShaderResourceView(m.slots[i].Get(), &v, &m.srvs[i]);
         }
     }
     if (FAILED(hr)) {
         logf("mirror: the game's shared slots (generation %u, %ux%u, format %d shown as %d) couldn't be opened on the "
-             "mirror's device (0x%08lx)",
+             "mirror's device (0x%08lx at %s, slot %d): the game side makes them again in the other kind of format",
              p.generation, p.width, p.height, static_cast<int>(p.format), static_cast<int>(p.viewFormat),
-             static_cast<unsigned long>(hr));
+             static_cast<unsigned long>(hr), call, failedSlot < kSlots ? static_cast<int>(failedSlot) : -1);
         mirror_close_slots(m);
         m.generation = p.generation;  // not retried until the game makes new ones
+        slotsOpenFailed.store(p.generation, std::memory_order_relaxed);
         return false;
     }
     m.generation = p.generation;
@@ -1681,26 +1749,33 @@ bool mirror_open_focus_slots(Mirror& m) {
         std::memcpy(handles, pub.focusSlots, sizeof(handles));
     }
     if (!generation || generation == m.focusGeneration)
-        return m.focusGeneration != 0 && m.focusSrvs[0];
+        return mirror_focus_slots_open(m);
     mirror_close_focus_slots(m);
     m.focusGeneration = generation;  // not retried until the game makes new ones
     HRESULT hr = S_OK;
+    const char* call = "OpenSharedResource1";
+    uint32_t failedSlot = 0;
     for (uint32_t i = 0; i < kSlots && SUCCEEDED(hr); ++i) {
+        call = "OpenSharedResource1";
+        failedSlot = i;
         hr = m.device->OpenSharedResource1(handles[i], IID_PPV_ARGS(&m.focusSlots[i]));
         if (SUCCEEDED(hr)) {
             D3D11_SHADER_RESOURCE_VIEW_DESC v{};
             v.Format = view;
             v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             v.Texture2D.MipLevels = 1;
+            call = "CreateShaderResourceView";
             hr = m.device->CreateShaderResourceView(m.focusSlots[i].Get(), &v, &m.focusSrvs[i]);
         }
     }
     if (FAILED(hr)) {
         logf("mirror: the game's focus slots (generation %u, %ux%u, format %d shown as %d) couldn't be opened on the "
-             "mirror's device (0x%08lx): the periphery only",
-             generation, w, h, static_cast<int>(format), static_cast<int>(view), static_cast<unsigned long>(hr));
+             "mirror's device (0x%08lx at %s, slot %u): the periphery only until the game makes them again",
+             generation, w, h, static_cast<int>(format), static_cast<int>(view), static_cast<unsigned long>(hr), call,
+             failedSlot);
         mirror_close_focus_slots(m);
         m.focusGeneration = generation;
+        focusOpenFailed.store(generation, std::memory_order_relaxed);
         return false;
     }
     m.focusWidth = w;
@@ -2121,6 +2196,8 @@ void mirror_session_created(const XrBaseInStructure* binding) {
         }
     }
     latest.store(0);
+    slotsOpenFailed.store(0);  // this session's generations start again at 1
+    focusOpenFailed.store(0);
     if (!frameEvent)
         frameEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     {
