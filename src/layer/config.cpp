@@ -329,17 +329,18 @@ void load_experiment() {
     // focus_layer; 0 off: composed as before). [experiment] focus_layer=2 (a test) the quads instead. Games that compose
     // in-game themselves (ATS/ETS2, rFactor 2) or another way: not applicable, said once.
     const bool aceFocusLayer = std::strcmp(game->info()->id, "ace") == 0;
-    const UINT quadKey = GetPrivateProfileIntW(L"quad", L"focus_layer", 1, ini.c_str());
+    const UINT quadKey = GetPrivateProfileIntW(L"quad", L"focus_layer", 0, ini.c_str());  // off by default (kFocusLayer)
     const UINT testKey = GetPrivateProfileIntW(L"experiment", L"focus_layer", 99, ini.c_str());
     experiment.focusLayer = testKey == 2 ? 2 : quadKey != 0 ? 1 : 0;
     const bool composedHere =
         aceFocusLayer || (experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()));
-    // On by default (the Settings toggle) for ACE and ACC only, for now: LMU and X-Plane keep the composed picture
-    // until their own release (colour correction with focus_layer, frame generation with it); [experiment]
-    // focus_layer=1 turns it on there for a test.
-    const bool defaultOnGame = aceFocusLayer || std::strcmp(game->info()->id, "acc") == 0;
-    if (experiment.focusLayer == 1 && composedHere && !defaultOnGame && testKey != 1) {
-        logf("experiment: focus_layer off for %ls in this release (on for ACE and ACC; [experiment] focus_layer=1 "
+    // Off by default everywhere (kFocusLayer). Turned on (the Settings toggle): ACE, ACC and LMU (colour correction,
+    // the helmet and frame generation all work on it); X-Plane keeps the composed picture until it is checked there;
+    // [experiment] focus_layer=1 turns it on there for a test.
+    const bool layerGame = aceFocusLayer || std::strcmp(game->info()->id, "acc") == 0 ||
+                           std::strcmp(game->info()->id, "lmu") == 0;
+    if (experiment.focusLayer == 1 && composedHere && !layerGame && testKey != 1) {
+        logf("experiment: focus_layer off for %ls in this release (on for ACE, ACC and LMU; [experiment] focus_layer=1 "
              "turns it on)",
              game->info()->name);
         experiment.focusLayer = 0;
@@ -351,7 +352,7 @@ void load_experiment() {
         experiment.focusLayer = 0;
     } else if (experiment.focusLayer) {
         logf("experiment: focus_layer=%d: the periphery submitted as the game rendered it, the focus views over it as %s "
-             "(feather in alpha); composed as before with the helmet on",
+             "(feather in alpha); the helmet as its own layer",
              experiment.focusLayer,
              experiment.focusLayer == 2 ? "a quad layer per eye, 100 m out" : "a second projection layer");
         experiment.focusLayerEdge =

@@ -121,8 +121,9 @@ inline constexpr IniInt kCpuIsolateMain{L"cpu", L"isolate_main_thread", 0, 0, 1,
 // or a log-only run.
 inline constexpr IniInt kTurbo{L"cpu", L"turbo", 0, 0, 1, 1};
 // [quad] focus_layer: the focus area as a layer of its own over the periphery (the headset's compositor places it; no
-// picture composed at the headset's native size), 1 by default; 0 composed as before (layer/config.cpp).
-inline constexpr IniInt kFocusLayer{L"quad", L"focus_layer", 1, 0, 1, 1};
+// picture composed at the headset's native size); 0 by default (composed as before: the focus layer had trouble on
+// runtimes other than Pimax's, Willie 2026-12-10), 1 on (layer/config.cpp).
+inline constexpr IniInt kFocusLayer{L"quad", L"focus_layer", 0, 0, 1, 1};
 // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h FramegenAutomatic), live: on (else Fixed 2x); 2x below this
 // share of the refresh in delivered fps (the menu shows it as fps); the headroom the game must leave in a refresh before
 // the full rate again.

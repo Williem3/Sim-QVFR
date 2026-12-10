@@ -1942,7 +1942,7 @@ float settings_pane(float x, float y, float w, bool draw) {
         in.toggle(kTrayOnGameStart, tr(L"Hide to tray when a game starts"), app.s.trayOnGameStart,
                   tr(L"The window goes to the tray once Launch has started the game."));
     });
-    // Advanced: the focus area as a layer of its own ([quad] focus_layer, layer/config.cpp), on by default.
+    // Advanced: the focus area as a layer of its own ([quad] focus_layer, layer/config.cpp), off by default.
     b.boxed(tr(L"Advanced"), [](Body& in) {
         in.toggle(kFocusLayerToggle, tr(L"Focus as its own layer"), app.s.focusLayer,
                   tr(L"The headset places the sharp focus area over the periphery itself, which saves GPU time. Off: "
