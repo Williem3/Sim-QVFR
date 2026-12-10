@@ -796,7 +796,9 @@ extern EyeLive eyeLive;
 inline uint32_t right_eye_fix_flags() { return eyeLive.rightFlipY.load(std::memory_order_relaxed) ? 1u : 0u; }
 
 std::string debug_name(ID3D12Resource* r);  // here: called per draw (eye_apply) and per SRV write (tile_view_kind)
-void gpu_stamp(List* l, uint8_t kind);
+void gpu_stamp(List* l, uint8_t kind);  // also a DRED breadcrumb (gpu_mark) naming the step
+// A DRED breadcrumb in a list of ours: "Sim-QVFR <what>: <detail>" at this point of the list (replay_probe.cpp).
+void gpu_mark(List* l, const char* what, const char* detail = nullptr);
 void barrier(List* l, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);  // here: per tyre draw
 int64_t now_ticks();
 int64_t emit(List* l, const Stream& s, const Substitution* sub);

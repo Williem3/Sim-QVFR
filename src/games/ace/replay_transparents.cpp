@@ -234,8 +234,10 @@ void focus_blur_record(List* gameList) {
     }
     // Without MSAA: the particles' depth fade (frameData's depthBindlessIndex) gets a copy of our opaque focus depth,
     // made here, after the opaque scene and before the transparents (the twin itself stays bound for writing).
+    // replay_depth_fade=0 leaves the copy out too (not only its use): the A/B for AMD's device hangs (issues 69/71),
+    // where DRED stopped in this list at that copy.
     ID3D12Resource* fadeFrom = nullptr;
-    if (r && !focus.resolvedColour && !focus.fadeBroken && focus.depthForTiles &&
+    if (r && focus.settings.depthFade && !focus.resolvedColour && !focus.fadeBroken && focus.depthForTiles &&
         focus.depthForTiles->GetDesc().SampleDesc.Count == 1) {
         fadeFrom = focus.depthForTiles;
         if (focus.fadeSource != fadeFrom) {
@@ -380,6 +382,7 @@ void focus_prev_copy(ID3D12CommandQueue* queue) {
         inReplay = true;
         replayStep = "previous-frame colour copy";
         List* l = focus.prevList.Get();
+        gpu_mark(l, replayStep);
         barrier(l, colour->focus.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         barrier(l, focus.prevColour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         l->CopyResource(focus.prevColour.Get(), colour->focus.Get());

@@ -872,8 +872,28 @@ const char* step_name(uint8_t kind) {
     return kind < kStepKinds ? names[kind] : "?";
 }
 
+// A DRED breadcrumb (probe/dred.h): the GPU's own record of which of our steps a list was at when the device hung,
+// "dred:     context at op N: Sim-QVFR <step>" in the log. Our lists also get one name ("Sim-QVFR focus replay"), so
+// DRED's "unfinished command list" line tells ours from ACE's (ACE names most of its own). Markers cost nothing
+// without a tool or DRED listening.
+void gpu_mark(List* l, const char* what, const char* detail) {
+    wchar_t text[160];
+    const int n = std::swprintf(text, 160, L"Sim-QVFR %hs%hs%hs", what, detail && *detail ? ": " : "", detail ? detail : "");
+    if (n <= 0)
+        return;
+    l->SetMarker(0, text, static_cast<UINT>((n + 1) * sizeof(wchar_t)));  // 0: a wide string (PIX's convention)
+    static SRWLOCK namedLock = SRWLOCK_INIT;
+    static std::unordered_set<List*> named;  // (a pool's lists: few, kept for the process)
+    AcquireSRWLockExclusive(&namedLock);
+    const bool fresh = named.insert(l).second;
+    ReleaseSRWLockExclusive(&namedLock);
+    if (fresh)
+        l->SetName(L"Sim-QVFR focus replay");
+}
+
 void gpu_stamp(List* l, uint8_t kind) {
     replayStep = step_name(kind);
+    gpu_mark(l, replayStep);
     if (gpuSteps.frame.load(std::memory_order_relaxed) != focus.frame.load(std::memory_order_relaxed))
         return;
     const uint32_t i = gpuSteps.next.fetch_add(1);

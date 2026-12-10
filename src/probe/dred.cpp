@@ -30,7 +30,9 @@ void log_ops(const D3D12_AUTO_BREADCRUMB_OP* history, UINT count, UINT last) {
     const UINT from = last > 8 ? last - 8 : 0, to = last + 4 < count ? last + 4 : count;
     for (UINT i = from; i < to; ++i) {
         const char* name = op_name(history[i]);
-        logf("dred:     op %u%s %s%s", i, i == last ? " <- last completed" : "", name ? name : "op",
+        // `last` counts the ops the GPU finished, so op `last` is the first one it had NOT finished: the one running
+        // (or about to) when the device hung. (Before 2026-12-10 this said "last completed", one op too early.)
+        logf("dred:     op %u%s %s%s", i, i == last ? " <- running (first not finished)" : "", name ? name : "op",
              name ? "" : (" #" + std::to_string(history[i])).c_str());
     }
 }

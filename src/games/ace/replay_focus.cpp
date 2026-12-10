@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -706,6 +707,7 @@ bool record_clear() {
             return false;
         inReplay = true;
         replayStep = "clear lists (twins and mask)";
+        gpu_mark(l.Get(), replayStep);
         const float zero[4] = {}, one[4] = {1, 1, 1, 1};
         for (const auto& [game, t] : focus.twins) {
             const D3D12_CPU_DESCRIPTOR_HANDLE v = which == 1 ? t.eyeView : t.focusView;
@@ -1535,6 +1537,14 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, mono ? kStepMono : kStepScene);
+    {  // which of ACE's lists this replays, for a DRED report (ACE names most of its lists, e.g. 'gameUi #1')
+        wchar_t name[64] = {};
+        UINT size = sizeof(name) - sizeof(wchar_t);
+        char game[64] = "unnamed";
+        if (SUCCEEDED(gameList->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name)) && name[0])
+            std::snprintf(game, sizeof(game), "%ls", name);
+        gpu_mark(l, "of ACE's list", game);
+    }
     if (!skyPatches.empty()) {  // the sky's clouds and cbSky copies, before the draws
         const float c0[2] = {focus.eyeCentre[0][0] + focus.gazeOffset[0][0], focus.eyeCentre[0][1] + focus.gazeOffset[0][1]};
         focus_sky_record(l, skyPatches, c0);
