@@ -969,7 +969,7 @@ bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
         const simqvfr::DlssSettings player = ini ? simqvfr::read_dlss_settings(ini) : simqvfr::DlssSettings{};
         // (DLSS on, or frame generation's vectors with it off: dlss_flow_key.h)
         const bool playerCars =
-            (player.on || simqvfr::framegen_wanted(ini)) && player.carVectors && !dlss_flow_replaces_cars(ini);
+            (player.on || simqvfr::framegen_wanted(ini)) && player.carVectors && !::lmu::dlss_flow_replaces_cars(ini);
         const int track = ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_track", 0, ini)) : 0;
         const int slots = ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_vectors", 0, ini)) : 0;
         // Every vertex shader's worldMatrix, viewMatrix and viewProjMatrix places, whatever the cars: DLSS's camera on any
