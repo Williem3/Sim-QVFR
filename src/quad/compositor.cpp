@@ -449,7 +449,7 @@ bool QuadCompositor::draw_helmet_layer(ID3D12Resource* target, const HelmetLayer
 }
 
 bool QuadCompositor::draw_focus_layer(ID3D12Resource* focusImage, D3D12_RESOURCE_STATES focusState, ID3D12Resource* target,
-                                      const EyeComposition (&eyes)[2], const int (&rects)[2][4], int onlyEye) {
+                                      const EyeComposition (&eyes)[2], const int (&rects)[2][4]) {
     if (!ready_ || !focusLayerPipeline_ || !focusImage || !target)
         return false;
     const UINT slotIndex = slotIndex_ % kSlots;
@@ -479,8 +479,6 @@ bool QuadCompositor::draw_focus_layer(ID3D12Resource* focusImage, D3D12_RESOURCE
     const float clear[4] = {0, 0, 0, 0};
     list->ClearRenderTargetView(rtv, clear, 0, nullptr);
     for (int eye = 0; eye < 2; ++eye) {
-        if (onlyEye >= 0 && eye != onlyEye)  // (a swapchain per eye: this target holds that eye alone)
-            continue;
         float constants[kConstants] = {};
         compose_constants(eyes[eye], eye, constants);
         for (int i = 0; i < 4; ++i)  // FocusLayerPS: the region's tangents in the helmet opening's slot (none: the box)

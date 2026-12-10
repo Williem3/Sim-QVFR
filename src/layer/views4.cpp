@@ -187,33 +187,26 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
     }
     const D3D12_RESOURCE_DESC fd = focusImage->GetDesc();
     const uint32_t fw = static_cast<uint32_t>(fd.Width / 2), fh = fd.Height;
-    if (!quad.focusChain[0] || !quad.focusChain[1] || fw > quad.focusW || fh > quad.focusH) {  // made (again) at xrEndFrame
+    if (!quad.focusChain || fw > quad.focusW || fh > quad.focusH) {  // made (again, larger) at xrEndFrame
         quad.focusWantW = std::max(fw, quad.focusW);
         quad.focusWantH = std::max(fh, quad.focusH);
         return false;
     }
-    // Each eye's own swapchain (state.h focusChain): both images, or neither this frame.
-    uint32_t index[2] = {};
+    uint32_t index = 0;
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    for (int e = 0; e < 2; ++e) {
-        const XrResult waited = acquire_wait(quad.focusChain[e], quad.focusPending[e], kImageWaitNs, kImageWaitTries,
-                                             index[e], "views4 d3d12: focus layer image wait");
-        if (waited != XR_SUCCESS) {  // (timed out: the image stays acquired, waited on at the next frame; composed this one)
-            if (e == 1)
-                next.ReleaseSwapchainImage(quad.focusChain[0], &release);
-            return false;
-        }
-    }
-    if (index[0] >= quad.focusImages[0].size() || index[1] >= quad.focusImages[1].size()) {
-        for (int e = 0; e < 2; ++e)
-            next.ReleaseSwapchainImage(quad.focusChain[e], &release);
+    const XrResult waited = acquire_wait(quad.focusChain, quad.focusPending, kImageWaitNs, kImageWaitTries, index,
+                                         "views4 d3d12: focus layer image wait");
+    if (waited != XR_SUCCESS)
+        return false;  // (timed out: the image stays acquired, waited on at the next frame; composed this one)
+    if (index >= quad.focusImages.size()) {
+        next.ReleaseSwapchainImage(quad.focusChain, &release);
         return false;
     }
     const int alphaMode = experiment.focusLayerAlpha.load(std::memory_order_relaxed);
     EyeComposition drawn[2] = {eyes[0], eyes[1]};
     for (int e = 0; e < 2; ++e) {
         EyeComposition& d = drawn[e];
-        quad.layerFocusRect[e][0] = 0;  // (its own swapchain)
+        quad.layerFocusRect[e][0] = e * static_cast<int>(quad.focusW);
         quad.layerFocusRect[e][1] = 0;
         quad.layerFocusRect[e][2] = static_cast<int>(fw);
         quad.layerFocusRect[e][3] = static_cast<int>(fh);
@@ -275,13 +268,10 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
              alphaMode < 7 ? (outerOk ? "the periphery copied each frame for the edge's blend" : "the periphery's copy failed")
                            : "the focus alone (no periphery copy)");
     }
-    bool ok = outerOk;
-    for (int e = 0; e < 2 && ok; ++e)
-        ok = quad.compositor.draw_focus_layer(focusImage, focusState, quad.focusImages[e][index[e]], drawn,
-                                              quad.layerFocusRect, e);
+    const bool ok = outerOk && quad.compositor.draw_focus_layer(focusImage, focusState, quad.focusImages[index], drawn,
+                                                                quad.layerFocusRect);
     images->gpu_scope(false);
-    for (int e = 0; e < 2; ++e)
-        next.ReleaseSwapchainImage(quad.focusChain[e], &release);
+    next.ReleaseSwapchainImage(quad.focusChain, &release);
     if (!outerOk)
         return false;  // (this frame only: composed as without focus_layer)
     if (!ok) {
@@ -581,58 +571,45 @@ static void replay_upscale_chain(XrSession session) {
 static void replay_focus_chain(XrSession session) {
     if (!experiment.focusLayer || !experiment.replayCompose || quad.focusFailed || !quad.focusWantW || !quad.focusWantH)
         return;
-    if (quad.focusChain[0] && quad.focusChain[1] && quad.focusWantW <= quad.focusW && quad.focusWantH <= quad.focusH)
+    if (quad.focusChain && quad.focusWantW <= quad.focusW && quad.focusWantH <= quad.focusH)
         return;
-    for (int e = 0; e < 2; ++e)  // too small for the focus image now (or one missing)
-        if (quad.focusChain[e]) {
-            next.DestroySwapchain(quad.focusChain[e]);
-            quad.focusChain[e] = XR_NULL_HANDLE;
-            quad.focusImages[e].clear();
-            quad.focusPending[e] = {};
-        }
-    // One per eye, each eye's view at 0,0 of its own (state.h focusChain: the runtime read a side-by-side pair wrong).
+    if (quad.focusChain) {  // too small for the focus image now
+        next.DestroySwapchain(quad.focusChain);
+        quad.focusChain = XR_NULL_HANDLE;
+        quad.focusImages.clear();
+        quad.focusPending = {};
+    }
     XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
     info.format = kHelmetLayerFormat;  // RGBA8 sRGB: alpha for the feather, whatever ACE's format
     info.sampleCount = info.faceCount = info.arraySize = info.mipCount = 1;
-    info.width = quad.focusWantW;
+    info.width = 2 * quad.focusWantW;
     info.height = quad.focusWantH;
+    XrSwapchain chain = XR_NULL_HANDLE;
+    XrResult r = next.CreateSwapchain(session, &info, &chain);
     uint32_t count = 0;
-    for (int e = 0; e < 2; ++e) {
-        XrSwapchain chain = XR_NULL_HANDLE;
-        XrResult r = next.CreateSwapchain(session, &info, &chain);
-        count = 0;
-        if (XR_SUCCEEDED(r))
-            r = next.EnumerateSwapchainImages(chain, 0, &count, nullptr);
-        std::vector<XrSwapchainImageD3D12KHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
-        if (XR_SUCCEEDED(r) && count)
-            r = next.EnumerateSwapchainImages(chain, count, &count,
-                                              reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
-        if (XR_FAILED(r) || !count) {
-            logf("views4 d3d12: focus_layer: eye %d's swapchain %ux%u failed (%d); composed as without it", e, info.width,
-                 info.height, r);
-            if (chain)
-                next.DestroySwapchain(chain);
-            for (int k = 0; k < e; ++k) {  // the other eye's, made already
-                next.DestroySwapchain(quad.focusChain[k]);
-                quad.focusChain[k] = XR_NULL_HANDLE;
-                quad.focusImages[k].clear();
-            }
-            quad.focusFailed = true;
-            return;
-        }
-        quad.focusChain[e] = chain;
-        quad.focusImages[e].clear();
-        for (const auto& image : images)
-            quad.focusImages[e].push_back(image.texture);
-        quad.focusPending[e] = {};
+    if (XR_SUCCEEDED(r))
+        r = next.EnumerateSwapchainImages(chain, 0, &count, nullptr);
+    std::vector<XrSwapchainImageD3D12KHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+    if (XR_SUCCEEDED(r) && count)
+        r = next.EnumerateSwapchainImages(chain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
+    if (XR_FAILED(r) || !count) {
+        logf("views4 d3d12: focus_layer: its swapchain %ux%u failed (%d); composed as without it", info.width, info.height, r);
+        if (chain)
+            next.DestroySwapchain(chain);
+        quad.focusFailed = true;
+        return;
     }
+    quad.focusChain = chain;
+    quad.focusImages.clear();
+    for (const auto& image : images)
+        quad.focusImages.push_back(image.texture);
+    quad.focusPending = {};
     quad.focusW = quad.focusWantW;
     quad.focusH = quad.focusWantH;
-    logf("views4 d3d12: focus_layer: focus views' swapchains %p + %p, %ux%u each (one per eye, %u images, RGBA8 sRGB, "
-         "alpha per focus_layer_alpha); the %ux%u output chain %s",
-         static_cast<void*>(quad.focusChain[0]), static_cast<void*>(quad.focusChain[1]), info.width, info.height, count,
-         quad.outInfo.width, quad.outInfo.height,
+    logf("views4 d3d12: focus_layer: focus views' swapchain %p %ux%u (%u images, RGBA8 sRGB, alpha per focus_layer_alpha); "
+         "the %ux%u output chain %s",
+         static_cast<void*>(chain), info.width, info.height, count, quad.outInfo.width, quad.outInfo.height,
          quad.outChain ? "made, unused while it runs" : "not made (only if a frame must be composed)");
 }
 
@@ -817,7 +794,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                         focusViews[v].pose.orientation = qmul(copy[v].pose.orientation, quad.layerTurn[v]);
                         focusViews[v].fov = tangents_fov(quad.layerTurnTan[v]);
                     }
-                    focusViews[v].subImage.swapchain = quad.focusChain[v];
+                    focusViews[v].subImage.swapchain = quad.focusChain;
                     focusViews[v].subImage.imageRect = {{quad.layerFocusRect[v][0], quad.layerFocusRect[v][1]},
                                                         {quad.layerFocusRect[v][2], quad.layerFocusRect[v][3]}};
                 }
