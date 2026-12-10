@@ -418,8 +418,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         quad.focusImages.clear();
         quad.focusPending = {};
         quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
-        quad.focusFailed = quad.v4Layered = quad.outDeferred = quad.outFailed = quad.outHelmetWas = false;
-        quad.outTries = 0;
+        quad.focusFailed = quad.v4Layered = quad.outDeferred = quad.outFailed = false;
         quad.upChain = XR_NULL_HANDLE;  // (destroyed with its session, or with the eye chain below)
         quad.upImages.clear();
         quad.upPending = {};
@@ -440,7 +439,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         sessionGraphics = {};
         // The helmet's layer goes with the session; its pieces load again into the next one's compositor.
         helmet_layer_release();
-        quad.helmetLayerFailed = false;
+        quad.helmetLayerFailed = quad.helmetSkipLogged = false;
         quad.helmetBandsLogged.clear();
         for (int p = 0; p < 3; ++p) {
             quad.helmetPiecesTried[p].clear();
@@ -641,7 +640,7 @@ void quad_adopt_chain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
     out.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     quad.outInfo = out;
     quad.outSession = session;
-    // focus_layer on ACE's API path (frame generation off: config.cpp): made only when a frame must be composed.
+    // focus_layer on ACE's API path: made only when a frame must be composed (the focus layer failed or is off).
     quad.outDeferred = experiment.focusLayer && experiment.replayCompose;
     if (!quad.outDeferred && !quad_output_chain())
         return;  // (quad pipeline off, logged)
@@ -653,7 +652,7 @@ void quad_adopt_chain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
          "%ux%u%s, focus %.0f%% of the FOV, feather %.0f%%",
          static_cast<void*>(chain), info->width, info->height, info->height / static_cast<double>(quad.reportedH),
          quad.reportedW, quad.reportedH, static_cast<void*>(quad.outChain), out.width, out.height,
-         quad.outDeferred ? " not made (focus_layer: made only if a frame must be composed: the helmet on, a fallback)" : "",
+         quad.outDeferred ? " not made (focus_layer: made only if a frame must be composed: the focus layer failed)" : "",
          experiment.focusFraction * 100, experiment.feather * 100);
 }
 
@@ -680,13 +679,11 @@ bool quad_output_chain() {
             logf("quad: output swapchain %ux%u failed (%d); quad pipeline off", quad.outInfo.width, quad.outInfo.height, r);
             return false;
         }
-        // focus_layer (deferred): only the composed frames are lost (the helmet's look); the focus layer goes on.
+        // focus_layer (deferred): only the composed fallback is lost; the focus layer (and the helmet's own layer) go on.
         quad.outFailed = true;
-        ++quad.outTries;
-        logf("quad: output swapchain %ux%u failed (%d; try %d of %d, low video memory?); the focus layer goes on without "
-             "the helmet's look%s",
-             quad.outInfo.width, quad.outInfo.height, r, quad.outTries, kOutChainTries,
-             quad.outTries < kOutChainTries ? ", tried again when the helmet is next turned on" : ", not tried again this session");
+        logf("quad: output swapchain %ux%u failed (%d, low video memory?); the composed fallback is off for the session "
+             "(the focus layer never needs it)",
+             quad.outInfo.width, quad.outInfo.height, r);
         return false;
     }
     quad.outChain = outChain;
@@ -694,7 +691,7 @@ bool quad_output_chain() {
     for (const auto& image : images)
         quad.outImages.push_back(image.texture);
     if (quad.outDeferred)
-        logf("quad: output chain %p %ux%u (%u images) made now: a frame to compose (focus_layer: the helmet on, or "
+        logf("quad: output chain %p %ux%u (%u images) made now: a frame to compose (focus_layer: "
              "its fallback)", static_cast<void*>(outChain), quad.outInfo.width, quad.outInfo.height, count);
     return true;
 }
@@ -863,8 +860,7 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
             quad.focusImages.clear();
             quad.focusPending = {};
             quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
-            quad.focusFailed = quad.v4Layered = quad.outDeferred = quad.outFailed = quad.outHelmetWas = false;
-            quad.outTries = 0;
+            quad.focusFailed = quad.v4Layered = quad.outDeferred = quad.outFailed = false;
         quad.upChain = XR_NULL_HANDLE;  // (destroyed with its session, or with the eye chain below)
         quad.upImages.clear();
         quad.upPending = {};
@@ -875,6 +871,8 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
             quad.outImages.clear();
             quad.fgEyes.clear();
             quad.fgLast = quad.fgSubmitted = UINT32_MAX;
+            quad.focusLast = quad.upLast = UINT32_MAX;  // (frame generation: the old chains' images are gone)
+            quad.fgLayerFrame = 0;
             quad.outPending = {};
             quad.outDensity = {};
             quad.appAcquired = 0;

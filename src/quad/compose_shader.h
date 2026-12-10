@@ -93,6 +93,13 @@ inline void helmet_layer_constants(const HelmetLayerDraw& d, unsigned pieceMask,
     constants[47] = d.checkLight ? 4.0f : 2.0f;
 }
 
+// HelmetLookPS's constants for eye `eye` of `c` (focus_layer: the built-in look as the helmet's own layer): the
+// composed picture's (compose_constants: outerTan, params.w the eye) and its look's (helmet_constants, no pieces).
+inline void helmet_look_constants(const EyeComposition& c, int eye, float (&constants)[kComposeConstants]) {
+    compose_constants(c, eye, constants);
+    helmet_constants(c, 0, false, 0, constants);
+}
+
 // LightPS's constants: each eye's outer view in the image it samples (eye 0's as outerSrc, eye 1's as focusSrc).
 inline void light_constants(const float (&source0)[4], const float (&source1)[4], float (&constants)[kComposeConstants]) {
     std::memcpy(&constants[20], source0, sizeof(source0));
@@ -270,22 +277,35 @@ float inside_box(float2 f) {
 // at the nearest sides and brightest where light comes in; a dark seal runs along the opening's edge,
 // and deeper in the shell takes less light. The lining is a mid grey, so the frame's light (a tunnel,
 // a bright sky) shows plainly. Look 3 (the light diagnostic) shows the frame's light itself.
-float3 helmet_apply(float3 scene, float2 a, float2 p) {
+// The frame's light at `p` (0..1 across the eye's view), this eye's (params.w) four sides weighted by nearness.
+float3 helmet_frame(float2 p) {
+    float4 w = float4((1 - p.x) * (1 - p.x), p.x * p.x, (1 - p.y) * (1 - p.y), p.y * p.y);
+    w /= dot(w, float4(1, 1, 1, 1));
+    const int row = (int)params.w;  // the eye
+    return w.x * lightTex.Load(int3(0, row, 0)).rgb + w.y * lightTex.Load(int3(1, row, 0)).rgb +
+           w.z * lightTex.Load(int3(2, row, 0)).rgb + w.w * lightTex.Load(int3(3, row, 0)).rgb;
+}
+// The built-in look (1) or the light diagnostic (3) at `a` (tangents) / `p`: the lining's colour, `alpha` how much of
+// the scene it covers. Shared by the composed picture (helmet_apply) and the look's own layer (HelmetLookPS).
+float3 helmet_look(float2 a, float2 p, out float alpha) {
     const float2 c = 0.5 * float2(helmetOpening.x + helmetOpening.y, helmetOpening.z + helmetOpening.w);
     const float2 hs = 0.5 * float2(helmetOpening.y - helmetOpening.x, helmetOpening.z - helmetOpening.w);
     const float r = min(helmet.y, min(hs.x, hs.y));
     const float2 q = abs(a - c) - hs + r;
     const float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - r;  // > 0 outside the opening
     const float rim = max(helmet.x, 1e-4);
-    float4 w = float4((1 - p.x) * (1 - p.x), p.x * p.x, (1 - p.y) * (1 - p.y), p.y * p.y);
-    w /= dot(w, float4(1, 1, 1, 1));
-    const int row = (int)params.w;  // the eye
-    const float3 frame = w.x * lightTex.Load(int3(0, row, 0)).rgb + w.y * lightTex.Load(int3(1, row, 0)).rgb +
-                         w.z * lightTex.Load(int3(2, row, 0)).rgb + w.w * lightTex.Load(int3(3, row, 0)).rgb;
-    const float alpha = smoothstep(-rim, -0.4 * rim, d);
+    const float3 frame = helmet_frame(p);
+    alpha = smoothstep(-rim, -0.4 * rim, d);
     if (helmet.w > 2.5 && helmet.w < 3.5)
-        return lerp(scene, frame, alpha);
-    if (helmet.w > 1.5) {
+        return frame;
+    const float3 light = lerp(0.3, frame, helmet.z);
+    const float lip = exp(-max(d + rim, 0) / (1.2 * rim));
+    const float seal = 1 - 0.55 * exp(-(d * d) / (0.02 * rim * rim));
+    return 0.30 * (0.35 + 1.4 * lip) * seal * light;
+}
+float3 helmet_apply(float3 scene, float2 a, float2 p) {
+    if (helmet.w > 1.5 && !(helmet.w > 2.5 && helmet.w < 3.5)) {
+        const float3 frame = helmet_frame(p);
         // The pieces, fixed to the head: this eye's direction in the images' frame, then over each other.
         const float3 a3 = float3(a, -1);
         const float3 d = float3(dot(helmetRot0.xyz, a3), dot(helmetRot1.xyz, a3), dot(helmetRot2.xyz, a3));
@@ -318,10 +338,9 @@ float3 helmet_apply(float3 scene, float2 a, float2 p) {
         }
         return color;
     }
-    const float3 light = lerp(0.3, frame, helmet.z);
-    const float lip = exp(-max(d + rim, 0) / (1.2 * rim));
-    const float seal = 1 - 0.55 * exp(-(d * d) / (0.02 * rim * rim));
-    return lerp(scene, 0.30 * (0.35 + 1.4 * lip) * seal * light, alpha);
+    float alpha;
+    const float3 lining = helmet_look(a, p, alpha);
+    return lerp(scene, lining, alpha);
 }
 )"
     R"(float4 PS(V v) : SV_Target {
@@ -556,6 +575,15 @@ float4 HelmetLayerPS(V v) : SV_Target {
         through *= 1 - v4.a;
     }
     return float4(color, 1 - through);
+}
+// The built-in look (or the light diagnostic) as the helmet's own layer with focus_layer: a quad per eye covering the
+// eye's rendered view (outerTan), texel for texel the look the composed picture draws (helmet_look), premultiplied,
+// alpha how much of the scene the lining hides. params.w the eye (its row of the light).
+float4 HelmetLookPS(V v) : SV_Target {
+    const float2 a = float2(lerp(outerTan.x, outerTan.y, v.uv.x), lerp(outerTan.z, outerTan.w, v.uv.y));
+    float alpha;
+    const float3 lining = helmet_look(a, v.uv, alpha);
+    return float4(lining * alpha, alpha);
 }
 // The helmet's light: one texel per eye side (x: left, right, top, bottom; y: the eye), from a band 30%
 // deep along that side of the rendered outer view (eye 0's region in outerSrc, eye 1's in focusSrc),

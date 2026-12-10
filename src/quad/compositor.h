@@ -99,6 +99,10 @@ public:
     // the frame's light (from the outer copy capture_outer made), then the pieces, premultiplied, with alpha
     // = how much of the scene they hide. False without pieces.
     bool draw_helmet_layer(ID3D12Resource* target, const HelmetLayerDraw& draw);
+    // focus_layer: the helmet's built-in look (EyeComposition::helmet 1, or 3 the light diagnostic) into `target` (the
+    // helmet's own swapchain image), eye e at rects[e] (x, y, w, h) covering its rendered view (outerTan): the frame's
+    // light from the outer copy (capture_outer this frame, eyes' outerSource) first. Premultiplied (HelmetLookPS).
+    bool draw_helmet_look(ID3D12Resource* target, const EyeComposition (&eyes)[2], const int (&rects)[2][4]);
     // focus_layer (ACE's API path): each eye's focus view from ocusImage (eye e's region its focusSource) drawn texel
     // for texel into rects[e] (x, y, w, h) of 	arget (a kHelmetLayerFormat swapchain image in RENDER_TARGET state) by
     // FocusLayerPS, the feather in alpha (eyes' viewTan: 1, the edge, texels per display pixel, the alpha mode in its
@@ -175,7 +179,7 @@ private:
     bool outerValid_ = false;
     // The helmet overlay: the frame's light along each eye's sides (4 x 2: left, right, top, bottom per
     // eye, blended over frames by lightPipeline_) and the optional image.
-    Com<ID3D12PipelineState> lightPipeline_, helmetLayerPipeline_, focusLayerPipeline_, upscalePipeline_;
+    Com<ID3D12PipelineState> lightPipeline_, helmetLayerPipeline_, focusLayerPipeline_, upscalePipeline_, helmetLookPipeline_;
     Com<ID3D12Resource> light_;
     Com<ID3D12Resource> pieces_[3];  // the pieces' textures, HelmetPiece order
     bool lightFresh_ = true;

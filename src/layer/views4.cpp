@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <mutex>
 #include <vector>
 
@@ -189,21 +191,7 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
                         const EyeComposition (&eyes)[2], float eyeX, float eyeY) {
     if (!experiment.focusLayer || quad.focusFailed)
         return false;
-    if (eyes[0].helmet > 0 || eyes[1].helmet > 0) {
-        if (!quad.outFailed) {
-            if (!quad.layerHelmetLogged) {
-                quad.layerHelmetLogged = true;
-                log_line("views4 d3d12: focus_layer: the helmet is on: composed as without focus_layer while it is");
-            }
-            return false;
-        }
-        // Its output chain couldn't be made (quad_output_chain, logged): the focus layer still, without the helmet.
-        if (!quad.layerHelmetSkipLogged) {
-            quad.layerHelmetSkipLogged = true;
-            log_line("views4 d3d12: focus_layer: the helmet is on but its output chain failed: the focus layer without "
-                     "the helmet's look");
-        }
-    }
+    // The helmet stays two layers too: its own head-locked layer (views4_helmet_layer, the built-in look included).
     const D3D12_RESOURCE_DESC fd = focusImage->GetDesc();
     const uint32_t fw = static_cast<uint32_t>(fd.Width / 2), fh = fd.Height;
     if (!quad.focusChain || fw > quad.focusW || fh > quad.focusH) {  // made (again, larger) at xrEndFrame
@@ -280,9 +268,16 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
     // Modes 0-6 blend into the focus layer's edge from a copy of the periphery (FocusLayerPS's outerTex: ACE's image,
     // the live region per eye as composing reads it); 7-8 (the runtime's own blend, the default) need none. Ctrl+Alt+A
     // in a development build cycles them live, as for LMU and ACC.
+    // The helmet's light (its layer, views4_helmet_layer) reads the periphery's copy too: made each frame it is on.
+    const bool helmetLight = helmetSettings.on;
     bool outerOk = true;
-    if (alphaMode < 7)
+    if (alphaMode < 7 || helmetLight)
         outerOk = quad.compositor.capture_outer(quad.appImages[quad.appAcquired]);
+    if (helmetLight && !quad.layerHelmetLogged) {
+        quad.layerHelmetLogged = true;
+        logf("views4 d3d12: focus_layer: periphery copied for the helmet's light each frame (alpha mode %d, upscale %s)",
+             alphaMode, periphery_upscale_percent() > 0 ? "on" : "off");
+    }
     static int outerMode = -1;
     if (outerMode != (alphaMode < 7)) {
         outerMode = alphaMode < 7;
@@ -336,7 +331,8 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
                     dst[e][3] = static_cast<int>(uh);
                 }
                 images->gpu_scope(true);
-                const bool up = (alphaMode < 7 || quad.compositor.capture_outer(quad.appImages[quad.appAcquired])) &&
+                const bool up = (alphaMode < 7 || helmetLight ||
+                                 quad.compositor.capture_outer(quad.appImages[quad.appAcquired])) &&
                                 quad.compositor.draw_periphery_upscale(quad.upImages[upIndex], src, dst,
                                                                        quad.layerGradeWanted ? &eyes[0].color : nullptr);
                 images->gpu_scope(false);
@@ -439,6 +435,25 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
              drawn[0].outerTan[1], drawn[0].outerTan[2], drawn[0].outerTan[3], fw, fh, drawn[0].focusTan[0],
              drawn[0].focusTan[1], drawn[0].focusTan[2], drawn[0].focusTan[3], experiment.feather * 100,
              experiment.focusLayerEdge * 100, alphaMode, drawn[0].viewTan[2]);
+    // The heartbeat (every 600 layered frames, and on any change): what each layer is this frame, for a log-only check.
+    {
+        const char* periphery = quad.layerPeripheryOwn ? "our copy (upscale chain)" : "ACE's image";
+        const char* helmetNow = !helmetSettings.on ? "off" : helmet_set().has_helmet_pieces() ? "pieces" : "built-in look";
+        const int recordable = quad.layerPeripheryOwn && !quad.layerTurned ? 1 : 0;
+        static std::string last;
+        char key[160];
+        std::snprintf(key, sizeof(key), "%s|%dx%d|%dx%d|%d|%s|%d", periphery, quad.layerOuterRect[0].extent.width,
+                      quad.layerOuterRect[0].extent.height, quad.layerFocusRect[0][2], quad.layerFocusRect[0][3],
+                      graded ? 1 : 0, helmetNow, recordable);
+        if (key != last || quad.layered % 600 == 0) {
+            last = key;
+            logf("views4 d3d12: focus_layer: frame %llu: periphery %s %dx%d, focus %dx%d, graded %d, helmet %s, "
+                 "framegen-recordable %d",
+                 static_cast<unsigned long long>(quad.layered), periphery, quad.layerOuterRect[0].extent.width,
+                 quad.layerOuterRect[0].extent.height, quad.layerFocusRect[0][2], quad.layerFocusRect[0][3],
+                 graded ? 1 : 0, helmetNow, recordable);
+        }
+    }
     return true;
 }
 
@@ -506,30 +521,21 @@ void replay_compose() {
     quad.layerBox[0] = box;
     quad.layerBox[1] = boxY;
     ++quad.composeFrames;
-    // The helmet turned on again after its output chain failed (low VRAM): one more try at it (up to kOutChainTries a
-    // session), since memory may have been freed since.
-    const bool helmetOn = eyes[0].helmet > 0 || eyes[1].helmet > 0;
-    if (helmetOn && !quad.outHelmetWas && quad.outFailed && quad.outTries < kOutChainTries) {
-        quad.outFailed = false;
-        quad.layerHelmetSkipLogged = false;
-        logf("quad: the helmet is on again: its output chain tried again (try %d of %d)", quad.outTries + 1,
-             kOutChainTries);
+    if (replay_focus_layer(images, focusImage, focusState, eyes, eyeX, eyeY)) {
+        // Two layers this frame, nothing composed at native size; the helmet (pieces or built-in look) its own layer
+        // over them, drawn inside our GPU scope (replay_probe's hooks must never take these draws for ACE's).
+        images->gpu_scope(true);
+        views4_helmet_layer(helmet, helmetFrame, eyes, nullptr, true);
+        images->gpu_scope(false);
+        return;
     }
-    quad.outHelmetWas = helmetOn;
-    if (replay_focus_layer(images, focusImage, focusState, eyes, eyeX, eyeY))
-        return;  // two layers this frame: nothing composed at native size
     if (!quad.outChain) {
-        // focus_layer without its output chain: made now only for a frame that must be composed (the helmet on, the
-        // focus layer failed or off); until its own swapchain is made (a frame or two), ACE's eyes go out as drawn.
-        const bool compose = quad.focusFailed || !experiment.focusLayer || helmetOn;
-        if (!compose)
+        // focus_layer without its output chain: made now only for a frame that must be composed (the focus layer failed
+        // or is off); until its own swapchain is made (a frame or two), ACE's eyes go out as drawn. Its failure (low
+        // video memory, quad.outFailed) leaves ACE's eyes as drawn, not tried again (logged).
+        const bool compose = quad.focusFailed || !experiment.focusLayer;
+        if (!compose || !quad_output_chain())
             return;
-        if (!quad_output_chain()) {
-            // Failed just now (quad.outFailed): this frame already as the focus layer, without the helmet's look.
-            if (quad.outFailed)
-                replay_focus_layer(images, focusImage, focusState, eyes, eyeX, eyeY);
-            return;
-        }
     }
     views4_output_density(quad.outDensity, "replay compose");
     uint32_t outIndex = 0;
@@ -577,7 +583,9 @@ void replay_compose() {
     quad.v4Composed = true;
     framegen_record(outIndex, eyes);
     images->eye_allow(true);
+    images->gpu_scope(true);  // (the helmet layer's draws: ours, never ACE's to replay_probe's hooks)
     views4_helmet_layer(helmet, helmetFrame, eyes, nullptr);
+    images->gpu_scope(false);
     if (quad.composed++ == 0)
         logf("replay compose: first composed frame: eye 0 outer tangents %.3f/%.3f/%.3f/%.3f, focus +-%.3f x +-%.3f "
              "(box %.0f%%), output %dx%d per eye",
@@ -907,6 +915,8 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                     --quad.traceFrames;
                     layer_trace(proj, copy.data(), focusViews, focusLayer.layerFlags, info->displayTime, true);
                 }
+                // The helmet's own layer over both (pieces or the built-in look; inserted above the focus layer).
+                views4_helmet_submit(session, static_cast<int>(i), helmetLayers, helmetCount, helmetAfter);
                 continue;
             }
         }

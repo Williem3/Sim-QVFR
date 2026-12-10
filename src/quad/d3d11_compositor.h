@@ -35,6 +35,11 @@ public:
     // `views` (d.outerSource), then the pieces, premultiplied, with alpha = how much of the scene they hide; only
     // d.bands (all of it when empty). False without pieces.
     bool draw_helmet_layer(ID3D11Texture2D* views, ID3D11Texture2D* target, const HelmetLayerDraw& d);
+    // focus_layer: the helmet's built-in look (EyeComposition::helmet 1, or 3 the light diagnostic) into `target` (the
+    // helmet's own swapchain image), eye e at rects[e] (x, y, w, h) covering its rendered view (outerTan), the frame's
+    // light from `views` (eyes' outerSource) first. Premultiplied (HelmetLookPS).
+    bool draw_helmet_look(ID3D11Texture2D* views, ID3D11Texture2D* target, const EyeComposition (&eyes)[2],
+                          const int (&rects)[2][4]);
     // focus_layer: draws each eye's focus view into `target` (a kHelmetLayerFormat swapchain image), eye e at `rects[e]`
     // (x, y, width, height in pixels: the focus view's own size, so its region of `views` is copied texel for texel),
     // premultiplied, alpha its feather (FocusLayerPS).
@@ -71,7 +76,7 @@ private:
     Com<ID3D11Device> device_;
     Com<ID3D11DeviceContext> immediate_, deferred_;
     Com<ID3D11VertexShader> vs_;
-    Com<ID3D11PixelShader> ps_, lightPs_, helmetPs_, focusPs_, gradePs_;
+    Com<ID3D11PixelShader> ps_, lightPs_, helmetPs_, focusPs_, gradePs_, helmetLookPs_;
     static constexpr int kLightBuffer = 2, kLayerBuffer = 3;
     Com<ID3D11Buffer> constants_[4];  // one per eye, the light pass, the helmet layer
     Com<ID3D11SamplerState> sampler_;

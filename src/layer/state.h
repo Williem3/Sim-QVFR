@@ -540,11 +540,9 @@ struct Quad {
     // 1 GB of VRAM at a Pimax's density), but at the first frame that must be composed (the helmet on, the focus layer
     // failed): quad_output_chain, from ACE's chain's description and session kept here.
     bool outDeferred = false;
-    // The deferred chain failed (low VRAM: ~1.1 GB at focus density): no composed frames until a retry, the focus layer
-    // goes on without the helmet's look. outTries: failures this session (a retry at each new helmet-on, up to
-    // kOutChainTries); outHelmetWas: the last frame wanted the helmet composed (the edge that re-arms a retry).
-    bool outFailed = false, outHelmetWas = false;
-    int outTries = 0;
+    // The deferred chain failed (low VRAM: ~1.1 GB at focus density): no composed frames this session (the focus
+    // layer, the helmet's own layer included, never needs it).
+    bool outFailed = false;
     XrSession outSession = XR_NULL_HANDLE;
     XrSwapchainCreateInfo outInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     PendingImage outPending;  // outChain's image left acquired by a timed-out wait
@@ -573,6 +571,7 @@ struct Quad {
     PendingImage helmetPending;  // helmetChain's image left acquired by a timed-out wait
     bool helmetPiecesLoaded = false;  // the composing compositor holds pieces (helmet_pieces), for the menu and submit
     bool helmetLayerFailed = false, helmetDrawn = false;
+    bool helmetSkipLogged = false;  // focus_layer: "the helmet is left out" said (its layer failed)
     // Its quads this frame: the bands the pieces draw on (helmet_bands), one or two, from the same image; with a
     // near depth each band twice, one per eye (helmet_layer_draw: kept far so it never covers the menu or overlay).
     XrCompositionLayerQuad helmetQuads[kHelmetQuadsMax] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD},
@@ -623,7 +622,7 @@ struct Quad {
     float layerGaze[2][2] = {};
     double layerBox[2] = {};
     uint64_t composeFrames = 0;
-    bool layerHelmetLogged = false, layerHelmetSkipLogged = false;
+    bool layerHelmetLogged = false;
     // Colour correction with focus_layer: wanted this frame (the periphery then goes through the upscale pass at 1x,
     // graded), and its last logged state (replay_focus_layer: 0 off, 1 graded, 2 waiting for the chain, 3 chain failed).
     bool layerGradeWanted = false;
@@ -728,6 +727,7 @@ struct V4D3D11 {
     PendingImage padPending;
     XrSwapchain padRetired = XR_NULL_HANDLE;
     int padRetiredFrames = 0;
+    uint64_t padRetireTick = 0;  // the xrEndFrame the retired chain's count last went down (v4d3d11_pad_retire_tick)
     bool padFailed = false;  // a chain, view or copy that can't be made: views 0-1 as rendered from then on
     // Colour correction can't grade the periphery's copy (an array or a view the compositor can't read): no colour
     // correction under native quad views from then on, so the focus views never differ from it.

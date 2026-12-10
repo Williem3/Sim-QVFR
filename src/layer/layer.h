@@ -165,10 +165,9 @@ XrExtent2Di views4_output_extent(const OutputDensity& d);
 // A new output chain's size for `d`: the launch focus density or what the last compositions wanted, if more.
 // `slicesAllowed` (the D3D11 chain): each eye in a slice of its own where two don't fit side by side (d.slices).
 void views4_output_chain(OutputDensity& d, bool slicesAllowed = false);
-// focus_layer's deferred output chain (Quad::outDeferred), made now (under quad.mutex). False: it failed (logged,
-// Quad::outFailed: not tried again until replay_compose re-arms it at the next helmet-on, up to kOutChainTries a
-// session); the focus layer then goes on without the helmet's look.
-inline constexpr int kOutChainTries = 3;
+// focus_layer's deferred output chain (Quad::outDeferred), made now (under quad.mutex), only for the composed fallback
+// (the focus layer failed or is off). False: it failed (logged, Quad::outFailed: not tried again this session); ACE's
+// eyes then go out as drawn.
 bool quad_output_chain();
 // After a composition: the next one's scale from what its eyes wanted (views4_helmet_eye); `who` names the path in the log.
 void views4_output_density(OutputDensity& d, const char* who);
@@ -181,7 +180,7 @@ V4Helmet views4_helmet_start(const HelmetSettings& helmet);
 void views4_helmet_eye(const HelmetSettings& helmet, V4Helmet& h, int e, EyeComposition& c, XrFovf& submitFov,
                        XrExtent2Di& extent, OutputDensity& out, double focusTexels);
 void views4_helmet_layer(const HelmetSettings& helmet, const V4Helmet& h, const EyeComposition (&eyes)[2],
-                         ID3D11Texture2D* views11);
+                         ID3D11Texture2D* views11, bool layered = false);
 void views4_helmet_submit(XrSession session, int layer, XrCompositionLayerQuad (&quads)[kHelmetQuadsMax], int& count,
                           int& after);
 

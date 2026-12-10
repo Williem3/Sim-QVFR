@@ -107,8 +107,11 @@ bool helmet_layer_resources(XrSession session) {
                                           d3d11 ? reinterpret_cast<XrSwapchainImageBaseHeader*>(images11.data())
                                                 : reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
     if (XR_FAILED(r) || !count) {
-        logf("helmet: its own layer failed (%d); the pieces are drawn into the scene image instead (frame "
-             "generation may then smear)", r);
+        logf("helmet: its own layer failed (%d); %s", r,
+             experiment.focusLayer ? "with focus_layer the helmet is left out (not composed: the composed picture needs "
+                                     "more video memory)"
+                                   : "the pieces are drawn into the scene image instead (frame generation may then "
+                                     "smear)");
         if (quad.helmetChain)
             next.DestroySwapchain(quad.helmetChain);
         if (quad.helmetSpace)
@@ -247,6 +250,51 @@ bool helmet_layer_draw(const HelmetSettings& h, const EyeComposition (&eyes)[2],
     if (quad.helmetBandsLogged != text) {
         quad.helmetBandsLogged = text;
         logf("helmet: layer drawn and submitted over %s of the quad (top to bottom)", text);
+    }
+    return ok;
+}
+
+// focus_layer: the built-in look (no pieces) as the helmet's own layer this frame (under quad.mutex, after the focus
+// layer's draw): eye e into its half of the helmet chain's image, a quad seen by that eye only, in VIEW space, turned as
+// the eye (v4EyeTurn) from where it sits (v4EyeOffset), kHelmetFarM out, spanning the eye's rendered view (outerTan).
+// The pixels then match the composed picture's look. Frame generation repeats it unwarped (head-locked). `views11`:
+// as helmet_layer_draw's. False: not drawn (nothing submitted).
+bool helmet_look_draw(const EyeComposition (&eyes)[2], ID3D11Texture2D* views11) {
+    uint32_t index = 0;
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    const size_t images = views11 ? quad.helmetImages11.size() : quad.helmetImages.size();
+    if (acquire_wait(quad.helmetChain, quad.helmetPending, kImageWaitNs, kImageWaitTries, index,
+                     "helmet: look image wait") != XR_SUCCESS)
+        return false;
+    if (index >= images) {
+        next.ReleaseSwapchainImage(quad.helmetChain, &release);
+        return false;
+    }
+    const int32_t side = static_cast<int32_t>(quad.helmetSide), half = side / 2;
+    const int rects[2][4] = {{0, 0, half, side}, {half, 0, half, side}};
+    const bool ok = views11 ? v4d3d11.compositor.draw_helmet_look(views11, quad.helmetImages11[index], eyes, rects)
+                            : quad.compositor.draw_helmet_look(quad.helmetImages[index], eyes, rects);
+    next.ReleaseSwapchainImage(quad.helmetChain, &release);
+    const double distance = kHelmetFarM;
+    for (int e = 0; e < 2; ++e) {
+        const float* t = eyes[e].outerTan;  // left, right, up, down
+        XrCompositionLayerQuad& l = quad.helmetQuads[e];
+        l.eyeVisibility = e == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+        l.pose.orientation = quad.v4EyeTurn[e];
+        const XrVector3f centre{static_cast<float>(distance * 0.5 * (t[0] + t[1])),
+                                static_cast<float>(distance * 0.5 * (t[2] + t[3])), static_cast<float>(-distance)};
+        const XrVector3f at = rotate(quad.v4EyeTurn[e], centre);
+        l.pose.position = {quad.v4EyeOffset[e].x + at.x, quad.v4EyeOffset[e].y + at.y, quad.v4EyeOffset[e].z + at.z};
+        l.size = {static_cast<float>(distance * (t[1] - t[0])), static_cast<float>(distance * (t[2] - t[3]))};
+        l.subImage.imageRect = {{rects[e][0], rects[e][1]}, {rects[e][2], rects[e][3]}};
+    }
+    quad.helmetQuadCount = 2;
+    char text[160];
+    std::snprintf(text, sizeof(text), "look: eye 0 tangents %.3f %.3f %.3f %.3f, %dx%d per eye%s", eyes[0].outerTan[0],
+                  eyes[0].outerTan[1], eyes[0].outerTan[2], eyes[0].outerTan[3], half, side, ok ? "" : " (draw FAILED)");
+    if (quad.helmetBandsLogged != text) {
+        quad.helmetBandsLogged = text;
+        logf("helmet: focus_layer: the built-in look as its own head-locked layer (%s)", text);
     }
     return ok;
 }
@@ -394,10 +442,21 @@ void views4_helmet_eye(const HelmetSettings& helmet, V4Helmet& h, int e, EyeComp
 
 // After a composition (as views4_helmet_start): the helmet's own layer drawn for it, unless its size changed
 // ([helmet] detail: the next submission makes it again). `views11`: as helmet_layer_draw's.
+// `layered` (focus_layer: two layers this frame, nothing composed): the built-in look drawn into the helmet's layer too
+// (helmet_look_draw), and pieces that couldn't get their layer are left out (logged once) rather than composed.
 void views4_helmet_layer(const HelmetSettings& helmet, const V4Helmet& h, const EyeComposition (&eyes)[2],
-                         ID3D11Texture2D* views11) {
+                         ID3D11Texture2D* views11, bool layered) {
     if (quad.helmetChain && helmet_layer_side(helmet) != quad.helmetSide)
         quad.helmetResize = true;
+    if (layered && helmet.on && !h.pieces) {
+        quad.helmetDrawn = quad.helmetChain && !quad.helmetResize && helmet_look_draw(eyes, views11);
+        return;
+    }
+    if (layered && h.piecesInScene && !quad.helmetSkipLogged) {
+        quad.helmetSkipLogged = true;
+        log_line("helmet: own layer failed with focus_layer: the helmet is left out (not composed: the composed picture "
+                 "needs more video memory)");
+    }
     quad.helmetDrawn = h.pieces && !h.piecesInScene && quad.helmetChain && !quad.helmetResize &&
                        helmet_layer_draw(helmet, eyes, h.fullView, h.visorOffset, views11);
 }
@@ -415,7 +474,8 @@ void views4_helmet_submit(XrSession session, int layer, XrCompositionLayerQuad (
     quad.helmetDrawn = false;
     if (quad.helmetResize)
         helmet_layer_release();  // nothing of it submitted this frame
-    if (helmetSettings.on && quad.helmetPiecesLoaded)
+    // With focus_layer the built-in look (no pieces) has its layer too (helmet_look_draw).
+    if (helmetSettings.on && (quad.helmetPiecesLoaded || experiment.focusLayer))
         helmet_layer_resources(session);
 }
 

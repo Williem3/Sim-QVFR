@@ -2,7 +2,9 @@
 // views, the focus views' own layer and the periphery (the state: v4d3d11, state.h). Called from views4_submit.
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <mutex>
 #include <vector>
 
@@ -438,6 +440,18 @@ void v4d3d11_region_note() {
     v4d3d11.regionShareMin = 1;
 }
 
+// The pad chain replaced by a larger one goes once unused (8 frames), counted once per xrEndFrame: from the pad copy and
+// from every composition (under v4d3d11.mutex), so it goes even when the copy stops (colour correction turned off live).
+void v4d3d11_pad_retire_tick() {
+    if (!v4d3d11.padRetired || v4d3d11.padRetireTick == endFrames)
+        return;
+    v4d3d11.padRetireTick = endFrames;
+    if (--v4d3d11.padRetiredFrames <= 0) {
+        next.DestroySwapchain(v4d3d11.padRetired);
+        v4d3d11.padRetired = XR_NULL_HANDLE;
+    }
+}
+
 // Native quad views with the FOV crop, a race frame (under v4d3d11.mutex): each eye's periphery as rendered (`copy`,
 // the game's own image) copied texel for texel into the pad chain over the runtime's whole located eye, black around
 // it, and `copy` pointed there with that FOV. The runtime may draw views 0-1 over its eye whatever FOV they carry
@@ -459,10 +473,7 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
                            bool own = false, bool asRendered = false) {
     if (graded)
         *graded = false;
-    if (v4d3d11.padRetired && --v4d3d11.padRetiredFrames <= 0) {
-        next.DestroySwapchain(v4d3d11.padRetired);
-        v4d3d11.padRetired = XR_NULL_HANDLE;
-    }
+    v4d3d11_pad_retire_tick();
     if (grade && v4d3d11.padGradeRetry > 0) {  // a graded copy failed lately: ungraded (and the focus views) a while
         --v4d3d11.padGradeRetry;
         grade = nullptr;
@@ -957,6 +968,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     Views4Frame frame{};
     const bool recorded = game->qvfr_take_frame(frame);
     std::lock_guard guard(v4d3d11.mutex);
+    v4d3d11_pad_retire_tick();
     const auto fallback = [](const char* why) {
         ++v4d3d11.fallbacks;
         if (v4d3d11.lastFallback != why)
@@ -1002,28 +1014,20 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     D3D11_TEXTURE2D_DESC desc;
     views->GetDesc(&desc);
     const float texW = static_cast<float>(desc.Width), texH = static_cast<float>(desc.Height);
-    // focus_layer only for a scene frame (the game's atlas of its four views: two of its view images wide and high)
-    // with the helmet off. The menus (a native-size image of their own) and the helmet are composed as without it.
+    // focus_layer only for a scene frame (the game's atlas of its four views: two of its view images wide and high).
+    // The menus (a native-size image of their own) are composed as without it. The helmet stays two layers: its own
+    // head-locked layer over them (views4_helmet_layer, the built-in look included).
     bool useLayered = false;
     if (tryLayered) {
         int render[2] = {}, output[2] = {};
         game->qvfr_target_sizes(render, output);
-        bool helmetOn;
-        {
-            std::lock_guard helmetGuard(quad.mutex);
-            helmetOn = helmetSettings.on;
-        }
         // Eye columns (ACC): a frame the game recorded with its four views (its record places them in its image), not
         // one with its eyes only.
         const bool sceneAtlas = separate ? render[0] > 0 && render[1] > 0 &&
                                                desc.Width == 2u * static_cast<UINT>(render[0]) &&
                                                desc.Height == 2u * static_cast<UINT>(render[1])
                                          : recorded && !frame.eyesOnly;
-        useLayered = sceneAtlas && !helmetOn;
-        if (sceneAtlas && helmetOn && !v4d3d11.helmetComposedLogged) {
-            log_line("views4 d3d11: focus_layer: the helmet is on: composed as without focus_layer while it is");
-            v4d3d11.helmetComposedLogged = true;
-        }
+        useLayered = sceneAtlas;
     }
     if (!useLayered && !v4d3d11_resources(session, it->second.format))
         return false;
@@ -1084,6 +1088,15 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         if (v4d3d11_layered(session, proj, frame, eyes, views, texW, texH, texelsPerPixel,
                             displayTime, copy, *focus, &focusTimedOut)) {
             *layered = true;
+            // The helmet's own layer over the two (pieces, or the built-in look: helmet_look_draw), submitted by
+            // views4_submit (views4_helmet_submit) as for a composed frame.
+            views4_helmet_layer(helmet, helmetFrame, eyes, views, true);
+            if (helmet.on && !v4d3d11.helmetComposedLogged) {
+                v4d3d11.helmetComposedLogged = true;
+                logf("views4 d3d11: focus_layer: the helmet on: kept as two layers, the helmet in its own layer (%s)",
+                     helmetFrame.pieces ? (helmetFrame.piecesInScene ? "none: its layer failed" : "pieces")
+                                        : "built-in look");
+            }
             // Frame generation with focus_layer (layer/framegen.cpp, v4d3d11_layer_view): this frame's two layers, with
             // the geometry a composed frame records (the focus view's tangents in its own frame, the eye -> focus turn).
             if (!nativeQuad.active) {
@@ -1100,6 +1113,25 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
                 v4d3d11.fgUiMask = uiMask;
                 v4d3d11.fgLayerAlpha = experiment.focusLayerAlpha.load(std::memory_order_relaxed);
                 v4d3d11.fgLayeredFrame = endFrames;
+            }
+            // The heartbeat (every 600 layered frames, and on any change): what each layer is this frame.
+            {
+                static uint64_t layeredFrames = 0;
+                static std::string last;
+                const bool own = !nativeQuad.active && copy[0].subImage.swapchain == v4d3d11.padChain && v4d3d11.padChain;
+                const char* helmetNow = !helmet.on ? "off" : helmetFrame.pieces ? "pieces" : "built-in look";
+                char key[160];
+                std::snprintf(key, sizeof(key), "%d|%dx%d|%d|%s", own ? 1 : 0, copy[0].subImage.imageRect.extent.width,
+                              copy[0].subImage.imageRect.extent.height, v4d3d11.gradeLayerSaid, helmetNow);
+                if (key != last || layeredFrames % 600 == 0) {
+                    last = key;
+                    logf("views4 d3d11: focus_layer: frame %llu: periphery %s %dx%d, graded %d, helmet %s, "
+                         "framegen-recordable %d",
+                         static_cast<unsigned long long>(layeredFrames), own ? "our copy (pad chain)" : "the game's image",
+                         copy[0].subImage.imageRect.extent.width, copy[0].subImage.imageRect.extent.height,
+                         v4d3d11.gradeLayerSaid == 1 ? 1 : 0, helmetNow, nativeQuad.active ? 0 : 1);
+                }
+                ++layeredFrames;
             }
             return true;
         }
