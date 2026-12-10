@@ -28,7 +28,8 @@ struct Wrapped {
     ComPtr<ID3D11Resource> resource11;
     ComPtr<ID3D11ShaderResourceView> srv;  // inputs: their view
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-    bool output = false;  // one of the layer's output chain's images
+    bool output = false;  // one of the layer's own chains' images (the output, or focus_layer's focus or periphery chain)
+    XrSwapchain chain = XR_NULL_HANDLE;  // ... which chain
     int outIndex = -1;
     bool acquired = false;
     uint64_t used = 0;  // the slot it was last read in
@@ -51,6 +52,9 @@ struct Fg12 {
     std::vector<Wrapped> wraps;
     XrSwapchain outChain = XR_NULL_HANDLE;  // the chain the output wrappers are of
     std::unique_lock<std::mutex> quadHold;  // quad.mutex from the acquire of the output's next image to its release
+    // The chains whose next image is acquired in this slot (focus_layer: the periphery's and the focus layer's, both
+    // under the one quadHold), released one by one; quadHold let go with the last.
+    std::vector<XrSwapchain> held;
     uint64_t slots = 0;
     bool slotOpen = false;
     bool releasedThisSlot = false;  // the output released (and flushed) in the open slot
@@ -144,25 +148,55 @@ Wrapped* wrap(ID3D12Resource* r, D3D12_RESOURCE_STATES state, bool output, UINT 
     return &made;
 }
 
-// The output wrappers let go (the chain changed or goes). An acquired one stays to its release.
-void drop_outputs() {
+// The output wrappers let go (the chain changed or goes; `chain` null: every chain's). An acquired one stays to its
+// release.
+void drop_outputs(XrSwapchain chain = XR_NULL_HANDLE) {
     fg12.wraps.erase(std::remove_if(fg12.wraps.begin(), fg12.wraps.end(),
-                                    [](const Wrapped& w) { return w.output && !w.acquired; }),
+                                    [chain](const Wrapped& w) {
+                                        return w.output && !w.acquired && (!chain || w.chain == chain);
+                                    }),
                      fg12.wraps.end());
 }
 
-// The output chain's image `index` wrapped (quad.mutex held by the caller), the wrappers made again for a new chain.
+// A chain of the layer's own that frame generation draws into in place (quad.mutex held by the caller): the composed
+// output, or focus_layer's focus chain or the periphery's own chain (upChain). Its images, its timed-out image's record,
+// and its image frame N showed. False: none of them.
+struct OwnChain12 {
+    std::vector<ID3D12Resource*>* images = nullptr;
+    PendingImage* pending = nullptr;
+    uint32_t last = UINT32_MAX;
+    const char* what = nullptr;
+};
+bool own_chain12(XrSwapchain chain, OwnChain12& c) {
+    if (chain == XR_NULL_HANDLE)
+        return false;
+    if (chain == quad.outChain)
+        c = {&quad.outImages, &quad.outPending, quad.fgSubmitted, "framegen: D3D12 output image wait"};
+    else if (chain == quad.focusChain)
+        c = {&quad.focusImages, &quad.focusPending, quad.focusLast, "framegen: D3D12 focus layer image wait"};
+    else if (chain == quad.upChain)
+        c = {&quad.upImages, &quad.upPending, quad.upLast, "framegen: D3D12 periphery image wait"};
+    else
+        return false;
+    return true;
+}
+
+// Image `index` of the layer's chain `chain` wrapped (quad.mutex held by the caller), the output chain's wrappers made
+// again for a new output chain.
 Wrapped* wrap_output(XrSwapchain chain, uint32_t index) {
-    if (chain != fg12.outChain) {
-        drop_outputs();
+    if (chain == quad.outChain && chain != fg12.outChain) {
+        drop_outputs(fg12.outChain);
         fg12.outChain = chain;
     }
-    if (index >= quad.outImages.size())
+    OwnChain12 c;
+    if (!own_chain12(chain, c) || index >= c.images->size())
         return nullptr;
-    Wrapped* w = wrap(quad.outImages[index], D3D12_RESOURCE_STATE_RENDER_TARGET, true,
+    Wrapped* w = wrap((*c.images)[index], D3D12_RESOURCE_STATE_RENDER_TARGET, true,
                       D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
-    if (w)
+    if (w) {
         w->outIndex = static_cast<int>(index);
+        w->chain = chain;
+    }
     if (w && !fg12.loggedImage) {
         fg12.loggedImage = true;
         const D3D12_RESOURCE_DESC d = quad.outImages[index]->GetDesc();
@@ -238,6 +272,17 @@ bool framegen_d3d12_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, 
     if (!framegen_d3d12_active() || chain == XR_NULL_HANDLE)
         return false;
     std::lock_guard guard(quad.mutex);
+    if (chain == quad.focusChain || chain == quad.upChain) {  // focus_layer: one of this frame's two layers
+        OwnChain12 c;
+        if (quad.fgLayerFrame != endFrames || !own_chain12(chain, c) || c.last >= c.images->size())
+            return false;
+        Wrapped* w = wrap_output(chain, c.last);
+        if (!w)
+            return false;
+        *image = w->texture.Get();
+        *format = static_cast<int64_t>(kHelmetLayerFormat);  // both made in it (views4.cpp)
+        return true;
+    }
     if (chain != quad.outChain || quad.fgSubmitted >= quad.outImages.size() || quad.fgSubmittedFrame != endFrames)
         return false;
     Wrapped* w = wrap_output(chain, quad.fgSubmitted);
@@ -266,46 +311,86 @@ bool framegen_d3d12_composed_eyes(XrSwapchain chain, ComposedEyes& eyes) {
     return true;
 }
 
+bool framegen_d3d12_layer_view(XrSwapchain chain, uint32_t view, FgLayerView& out) {
+    if (!framegen_d3d12_active() || chain == XR_NULL_HANDLE || view > 1)
+        return false;
+    std::lock_guard guard(quad.mutex);
+    if (quad.fgLayerFrame != endFrames)
+        return false;
+    if (chain == quad.focusChain)
+        out.role = FgLayerRole::Focus;
+    else if (chain == quad.upChain)
+        out.role = FgLayerRole::Periphery;
+    else
+        return false;
+    const Quad::FgEyes& r = quad.fgLayerEyes;
+    std::memcpy(out.eyes.outerTan, r.outerTan, sizeof(out.eyes.outerTan));
+    std::memcpy(out.eyes.focusTan, r.focusTan, sizeof(out.eyes.focusTan));
+    std::memcpy(out.eyes.rotation, r.rotation, sizeof(out.eyes.rotation));
+    out.eyes.feather = r.feather;
+    out.eyes.focus = r.focus;
+    out.eyes.uiMask = nullptr;  // (ACE: no UI mask)
+    out.turn[0] = out.turn[1] = out.turn[2] = 0;  // ACE's focus layer: the eye's own pose (focus_layer_turned: no layers
+    out.turn[3] = 1;                              // for frame generation, views4.cpp)
+    out.alphaMode = quad.fgLayerAlpha;
+    return true;
+}
+
 ID3D11Texture2D* framegen_d3d12_acquire(XrSwapchain chain) {
-    if (!framegen_d3d12_active() || chain == XR_NULL_HANDLE || fg12.quadHold.owns_lock())
+    if (!framegen_d3d12_active() || chain == XR_NULL_HANDLE ||
+        std::find(fg12.held.begin(), fg12.held.end(), chain) != fg12.held.end())
         return nullptr;
-    std::unique_lock lock(quad.mutex);
-    if (chain != quad.outChain)
+    // A second chain in the same slot (focus_layer) under the quad.mutex the first one's acquire holds.
+    std::unique_lock<std::mutex> lock;
+    if (!fg12.quadHold.owns_lock())
+        lock = std::unique_lock<std::mutex>(quad.mutex);
+    OwnChain12 c;
+    if (!own_chain12(chain, c))
         return nullptr;
+    const bool output = chain == quad.outChain;
     fg12.acquireFailed = nullptr;
-    if (quad.outPending.acquired || quad.outImages.size() < 2) {
-        fg12.acquireFailed = quad.outPending.acquired ? "the output's image left out by a timed-out wait"
-                                                      : "an output chain of one image";
+    if (c.pending->acquired || c.images->size() < 2) {
+        fg12.acquireFailed = c.pending->acquired ? (output ? "the output's image left out by a timed-out wait"
+                                                           : "a focus layer chain's image left out by a timed-out wait")
+                                                 : (output ? "an output chain of one image"
+                                                           : "a focus layer chain of one image");
         return nullptr;
     }
     uint32_t index = 0;
-    if (acquire_wait(quad.outChain, quad.outPending, kImageWaitNs, kImageWaitTries, index,
-                     "framegen: D3D12 output image wait") != XR_SUCCESS) {
-        fg12.acquireFailed = "the output's next image not to be had (its wait timed out or failed)";
+    if (acquire_wait(chain, *c.pending, kImageWaitNs, kImageWaitTries, index, c.what) != XR_SUCCESS) {
+        fg12.acquireFailed = output ? "the output's next image not to be had (its wait timed out or failed)"
+                                    : "a focus layer chain's next image not to be had (its wait timed out or failed)";
         return nullptr;
     }
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    if (index >= quad.outImages.size() || index == quad.fgSubmitted) {  // (frame N's own: never in a round robin)
-        next.ReleaseSwapchainImage(quad.outChain, &release);
-        fg12.acquireFailed = "the output's next image was frame N's";
+    if (index >= c.images->size() || index == c.last) {  // (frame N's own: never in a round robin)
+        next.ReleaseSwapchainImage(chain, &release);
+        fg12.acquireFailed = output ? "the output's next image was frame N's" : "a focus layer chain's next image was frame N's";
         return nullptr;
     }
     Wrapped* w = wrap_output(chain, index);
     if (!w) {
-        next.ReleaseSwapchainImage(quad.outChain, &release);
-        fg12.acquireFailed = "the output's next image couldn't be wrapped";
+        next.ReleaseSwapchainImage(chain, &release);
+        fg12.acquireFailed = output ? "the output's next image couldn't be wrapped"
+                                    : "a focus layer chain's next image couldn't be wrapped";
         return nullptr;
     }
-    fg12.quadHold = std::move(lock);
+    if (lock.owns_lock())
+        fg12.quadHold = std::move(lock);
+    fg12.held.push_back(chain);
     return w->texture.Get();
 }
 
 void framegen_d3d12_release(XrSwapchain chain) {
-    if (!fg12.quadHold.owns_lock() || chain != quad.outChain)
+    const auto it = std::find(fg12.held.begin(), fg12.held.end(), chain);
+    if (!fg12.quadHold.owns_lock() || it == fg12.held.end())
         return;
-    release_all_and_flush();  // the warp on the game's queue before the runtime may read the image
+    release_all_and_flush();  // the warp on the game's queue before the runtime may read the image (both chains' work)
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    next.ReleaseSwapchainImage(quad.outChain, &release);
+    next.ReleaseSwapchainImage(chain, &release);
+    fg12.held.erase(it);
+    if (!fg12.held.empty())
+        return;
     fg12.quadHold.unlock();
     ++fg12.inPlaceSlots;
     fg12.releasedThisSlot = fg12.slotOpen;
@@ -436,9 +521,20 @@ void framegen_d3d12_slot_end(bool skipEmptyFlush) {
         release_all_and_flush();
     fg12.slotOpen = false;
     fg12.releasedThisSlot = false;
+    // Inputs unused a while, and the images of a chain of the layer's own that's gone (focus_layer's focus or periphery
+    // chain made again larger: views4.cpp retires the old one a few frames on).
+    XrSwapchain live[3];
+    {
+        std::lock_guard guard(quad.mutex);
+        live[0] = quad.outChain, live[1] = quad.focusChain, live[2] = quad.upChain;
+    }
     fg12.wraps.erase(std::remove_if(fg12.wraps.begin(), fg12.wraps.end(),
-                                    [](const Wrapped& w) {
-                                        return !w.output && !w.acquired && w.used + kIdleSlots < fg12.slots;
+                                    [&live](const Wrapped& w) {
+                                        if (w.acquired)
+                                            return false;
+                                        if (w.output)
+                                            return w.chain != live[0] && w.chain != live[1] && w.chain != live[2];
+                                        return w.used + kIdleSlots < fg12.slots;
                                     }),
                      fg12.wraps.end());
 }
@@ -488,19 +584,25 @@ void framegen_d3d12_log_stats() {
     fg12.flushesSkipped = 0;
 }
 
-XrSwapchain framegen_d3d12_output_of(XrSwapchain chain) {
+void framegen_d3d12_own_chains_of(XrSwapchain chain, std::vector<XrSwapchain>& out) {
     std::lock_guard guard(quad.mutex);
-    return chain != XR_NULL_HANDLE && chain == quad.appChain ? quad.outChain : XR_NULL_HANDLE;
+    if (chain == XR_NULL_HANDLE || chain != quad.appChain)
+        return;
+    for (const XrSwapchain c : {quad.outChain, quad.focusChain, quad.upChain})
+        if (c != XR_NULL_HANDLE)
+            out.push_back(c);
 }
 
 void framegen_d3d12_chain_destroyed(XrSwapchain chain) {
-    if (chain != XR_NULL_HANDLE && chain == fg12.outChain) {
-        drop_outputs();
+    if (chain == XR_NULL_HANDLE)
+        return;
+    drop_outputs(chain);
+    if (chain == fg12.outChain)
         fg12.outChain = XR_NULL_HANDLE;
-    }
 }
 
 void framegen_d3d12_session_destroyed() {
+    fg12.held.clear();
     if (fg12.quadHold.owns_lock())
         fg12.quadHold.unlock();
     if (fg12.context && fg12.slotOpen)

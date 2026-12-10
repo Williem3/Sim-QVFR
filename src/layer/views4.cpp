@@ -174,6 +174,15 @@ void framegen_record(uint32_t index, const EyeComposition (&eyes)[2]) {
 // texel for texel into the focus chain (FocusLayerPS, the feather in alpha per focus_layer_alpha), the periphery left in
 // ACE's own image (its live region), nothing composed at native size. True: this frame goes out as two layers
 // (views4_submit); false: composed as without focus_layer (the chain not made yet, the helmet on, a failure).
+// focus_layer_periphery_upscale as it applies (percent, 0 off): with frame generation asked for, at least 100 (the same
+// pass at 1x), so the periphery is always in a chain of the layer's own and a generated frame can be warped in place
+// into its next image (layer/framegen_d3d12.cpp).
+static int periphery_upscale_percent() {
+    if (experiment.focusLayerUpscale > 0)
+        return experiment.focusLayerUpscale;
+    return experiment.framegen ? 100 : 0;
+}
+
 bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_RESOURCE_STATES focusState,
                         const EyeComposition (&eyes)[2], float eyeX, float eyeY) {
     if (!experiment.focusLayer || quad.focusFailed)
@@ -249,7 +258,15 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
         }
         std::memcpy(quad.layerFocusTan[e], d.focusTan, sizeof(d.focusTan));
         std::memcpy(quad.layerOuterTan[e], d.outerTan, sizeof(d.outerTan));
+        // Frame generation (framegen_d3d12_layer_view): the views as rendered (before even_rect's cut), what their
+        // vectors cover.
+        std::memcpy(quad.fgLayerEyes.outerTan[e], d.outerTan, sizeof(d.outerTan));
+        std::memcpy(quad.fgLayerEyes.focusTan[e], d.focusTan, sizeof(d.focusTan));
+        std::memcpy(quad.fgLayerEyes.rotation[e], eyes[e].rotation, sizeof(eyes[e].rotation));
     }
+    quad.fgLayerEyes.feather = eyes[0].feather;
+    quad.fgLayerEyes.focus = eyes[0].focusTan[1] > eyes[0].focusTan[0];
+    quad.fgLayerAlpha = alphaMode;
     if (drawn[0].color[0] == 0 && eyes[0].color[0] > 0 && !quad.layerGradeLogged) {
         quad.layerGradeLogged = true;
         log_line("views4 d3d12: focus_layer: colour correction isn't applied (the runtime shows ACE's own periphery)");
@@ -272,6 +289,7 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
                                                                 quad.layerFocusRect);
     images->gpu_scope(false);
     next.ReleaseSwapchainImage(quad.focusChain, &release);
+    quad.focusLast = index;  // frame generation: frame N's focus layer
     if (!outerOk)
         return false;  // (this frame only: composed as without focus_layer)
     if (!ok) {
@@ -288,9 +306,9 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
     for (int e = 0; e < 2; ++e)
         quad.layerOuterRect[e] = {{e * lw, 0}, {lw, lh}};
     quad.layerPeripheryOwn = false;
-    if (experiment.focusLayerUpscale > 0 && !quad.upFailed) {
+    if (periphery_upscale_percent() > 0 && !quad.upFailed) {
         // focus_layer_periphery_upscale: the periphery enlarged by our pass into its own chain (made at xrEndFrame)
-        const double k = experiment.focusLayerUpscale / 100.0;
+        const double k = periphery_upscale_percent() / 100.0;
         const uint32_t uw = static_cast<uint32_t>(std::lround(lw * k)), uh = static_cast<uint32_t>(std::lround(lh * k));
         if (!quad.upChain || uw > quad.upW || uh > quad.upH) {
             quad.upWantW = std::max(uw, quad.upW);
@@ -320,6 +338,7 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
                 images->gpu_scope(false);
                 next.ReleaseSwapchainImage(quad.upChain, &upRelease);
                 if (up) {
+                    quad.upLast = upIndex;  // frame generation: frame N's periphery
                     for (int e = 0; e < 2; ++e)
                         quad.layerOuterRect[e] = {{dst[e][0], 0}, {dst[e][2], dst[e][3]}};
                     quad.layerPeripheryOwn = true;
@@ -327,8 +346,11 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
                     if (!said) {
                         said = true;
                         logf("views4 d3d12: focus_layer: the periphery enlarged %.2fx by our pass: %dx%d of ACE's image -> "
-                             "%ux%u per eye (Catmull-Rom), submitted from our own chain",
-                             k, lw, lh, uw, uh);
+                             "%ux%u per eye (Catmull-Rom), submitted from our own chain%s",
+                             k, lw, lh, uw, uh,
+                             experiment.focusLayerUpscale > 0 ? ""
+                                                              : " (frame generation: so its generated frames are warped "
+                                                                "in place there)");
                     }
                 }
             } else if (got == XR_SUCCESS) {
@@ -525,18 +547,19 @@ void replay_compose() {
 // focus_layer_periphery_upscale's chain (under quad.mutex, at xrEndFrame): made at the size replay_focus_layer asked
 // for, again larger when that grows. Fails once: the periphery as ACE drew it.
 static void replay_upscale_chain(XrSession session) {
-    if (!experiment.focusLayerUpscale || quad.upFailed || !quad.upWantW || !quad.upWantH)
+    if (!periphery_upscale_percent() || quad.upFailed || !quad.upWantW || !quad.upWantH)
         return;
     if (quad.upChain && quad.upWantW <= quad.upW && quad.upWantH <= quad.upH)
         return;
     if (quad.upChain) {
-        next.DestroySwapchain(quad.upChain);
+        quad.layerRetired.push_back({quad.upChain, 8});  // (frame generation's kept frame may still show it)
         quad.upChain = XR_NULL_HANDLE;
         quad.upImages.clear();
         quad.upPending = {};
     }
     XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    // Sampled too: frame generation reads frame N's periphery from it (layer/framegen_d3d12.cpp).
+    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     info.format = kHelmetLayerFormat;  // RGBA8 sRGB, as ACE's own eye chain
     info.sampleCount = info.faceCount = info.arraySize = info.mipCount = 1;
     info.width = 2 * quad.upWantW;
@@ -558,6 +581,7 @@ static void replay_upscale_chain(XrSession session) {
         return;
     }
     quad.upChain = chain;
+    quad.upLast = UINT32_MAX;
     quad.upImages.clear();
     for (const auto& image : images)
         quad.upImages.push_back(image.texture);
@@ -574,13 +598,14 @@ static void replay_focus_chain(XrSession session) {
     if (quad.focusChain && quad.focusWantW <= quad.focusW && quad.focusWantH <= quad.focusH)
         return;
     if (quad.focusChain) {  // too small for the focus image now
-        next.DestroySwapchain(quad.focusChain);
+        quad.layerRetired.push_back({quad.focusChain, 8});  // (frame generation's kept frame may still show it)
         quad.focusChain = XR_NULL_HANDLE;
         quad.focusImages.clear();
         quad.focusPending = {};
     }
     XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    // Sampled too: frame generation reads frame N's focus layer from it (layer/framegen_d3d12.cpp).
+    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     info.format = kHelmetLayerFormat;  // RGBA8 sRGB: alpha for the feather, whatever ACE's format
     info.sampleCount = info.faceCount = info.arraySize = info.mipCount = 1;
     info.width = 2 * quad.focusWantW;
@@ -601,6 +626,7 @@ static void replay_focus_chain(XrSession session) {
         return;
     }
     quad.focusChain = chain;
+    quad.focusLast = UINT32_MAX;
     quad.focusImages.clear();
     for (const auto& image : images)
         quad.focusImages.push_back(image.texture);
@@ -758,6 +784,14 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     }
     if (experiment.focusLayer && experiment.replayCompose) {
         std::lock_guard guard(quad.mutex);
+        for (auto it = quad.layerRetired.begin(); it != quad.layerRetired.end();) {  // replaced chains, once unused
+            if (--it->second <= 0) {
+                next.DestroySwapchain(it->first);
+                it = quad.layerRetired.erase(it);
+            } else {
+                ++it;
+            }
+        }
         replay_focus_chain(session);  // ACE: the focus views' swapchain, once replay_compose knows their size
         replay_upscale_chain(session);  // and the periphery upscale's (focus_layer_periphery_upscale)
     }
@@ -810,6 +844,9 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 focusLayer.viewCount = 2;
                 focusLayer.views = focusViews;
                 focusAfter = static_cast<int>(i);
+                // Frame generation (framegen_d3d12_layer_view): this frame's two layers, both in chains of the layer's
+                // own (the periphery's only through the upscale pass: else not warped, frame N's two layers repeated).
+                quad.fgLayerFrame = quad.layerPeripheryOwn && !quad.layerTurned ? endFrames : 0;
                 if (experiment.focusLayer == 2)
                     views4_focus_quads(focusViews, focusLayer.layerFlags, proj->space, focusQuads);
                 if (quad.traceFrames > 0) {

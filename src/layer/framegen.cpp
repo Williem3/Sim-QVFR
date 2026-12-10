@@ -3939,14 +3939,19 @@ void drop_matching(Match match) {
 }  // namespace
 
 void framegen_swapchain_destroyed(XrSwapchain chain) {
-    // ACE's eye chain takes the layer's D3D12 output chain with it (session.cpp): a kept frame showing that goes too.
-    const XrSwapchain output = framegen_d3d12_output_of(chain);
-    drop_matching([chain, output](const KeptFrame& k) {
-        return std::find(k.chains.begin(), k.chains.end(), chain) != k.chains.end() ||
-               (output && std::find(k.chains.begin(), k.chains.end(), output) != k.chains.end());
+    // ACE's eye chain takes the layer's D3D12 chains with it (session.cpp: the output, focus_layer's focus chain and the
+    // periphery's own): a kept frame showing any of them goes too.
+    std::vector<XrSwapchain> gone{chain};
+    framegen_d3d12_own_chains_of(chain, gone);
+    drop_matching([&gone](const KeptFrame& k) {
+        for (const XrSwapchain c : gone)
+            if (std::find(k.chains.begin(), k.chains.end(), c) != k.chains.end())
+                return true;
+        return false;
     });
     std::lock_guard guard(fg.mutex);
-    framegen_d3d12_chain_destroyed(output ? output : chain);
+    for (const XrSwapchain c : gone)
+        framegen_d3d12_chain_destroyed(c);
 }
 
 void framegen_space_destroyed(XrSpace space) {

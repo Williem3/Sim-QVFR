@@ -33,6 +33,7 @@
 namespace simqvfr::layer {
 
 struct ComposedEyes;  // layer.h
+struct FgLayerView;   // layer.h
 
 // The guard's composedD3D12: replay compose on a D3D12 session, the D3D11On12 device made (made here at the first call,
 // its outcome logged once). False elsewhere (a D3D11 session, a test with no device).
@@ -47,8 +48,13 @@ bool framegen_d3d12_active();
 bool framegen_d3d12_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t* format);
 // Its composition's eyes, if `chain` is the output chain and this frame (endFrames) submitted a composed image.
 bool framegen_d3d12_composed_eyes(XrSwapchain chain, ComposedEyes& eyes);
+// focus_layer (two layers, nothing composed): `chain` view `view` of this frame's two layers (the periphery's own chain,
+// upChain, or the focus layer's); frame N's image of either through framegen_d3d12_submitted_image. False: not one.
+bool framegen_d3d12_layer_view(XrSwapchain chain, uint32_t view, FgLayerView& out);
 // The output chain's next image acquired (quad.mutex held until framegen_d3d12_release), wrapped. Null: not that chain,
-// an image already out, a chain of one image, the wait timed out, or frame N's own image came back.
+// an image already out, a chain of one image, the wait timed out, or frame N's own image came back. With focus_layer
+// the same for its focus chain and the periphery's own chain, both acquired in one slot (quad.mutex held until the
+// last is released; the first release flushes the slot's work for both).
 ID3D11Texture2D* framegen_d3d12_acquire(XrSwapchain chain);
 // The slot's D3D11 work flushed to the game's queue (its wrapped resources released first), then the image released.
 void framegen_d3d12_release(XrSwapchain chain);
@@ -77,8 +83,9 @@ void framegen_d3d12_skipped(const char* why, uint64_t views = 1);
 void framegen_d3d12_in_place(bool warped);
 // Its line on the stats line's cadence (nothing when no slot ran on D3D12).
 void framegen_d3d12_log_stats();
-// The layer's output chain that goes with `chain` (ACE's adopted eye chain), or null: a kept frame showing it is dropped.
-XrSwapchain framegen_d3d12_output_of(XrSwapchain chain);
+// The layer's own chains that go with `chain` (ACE's adopted eye chain: the output, focus_layer's focus chain and the
+// periphery's own chain) added to `out`: a kept frame showing any of them is dropped.
+void framegen_d3d12_own_chains_of(XrSwapchain chain, std::vector<XrSwapchain>& out);
 // `chain` (ACE's eye chain or the layer's output chain) is going: the output's wrappers let go.
 void framegen_d3d12_chain_destroyed(XrSwapchain chain);
 // The session goes: every wrapper and the device let go.

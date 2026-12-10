@@ -635,6 +635,17 @@ struct Quad {
     std::vector<FgEyes> fgEyes;
     uint32_t fgLast = UINT32_MAX, fgSubmitted = UINT32_MAX;
     uint64_t fgSubmittedFrame = 0;
+    // ... and with focus_layer (two layers, nothing composed): the focus chain's and the periphery's own chain's
+    // (upChain: with frame generation asked for, the periphery always goes through it, at 1x at least) images last
+    // drawn, and the frame (endFrames) that submitted them as two layers with their geometry (fgLayerEyes; the alpha
+    // mode the focus layer was drawn with).
+    uint32_t focusLast = UINT32_MAX, upLast = UINT32_MAX;
+    // focus_layer's focus or periphery chain replaced by a larger one: destroyed a few frames on (a kept frame of frame
+    // generation may still show it in the slot between), the frames left for each.
+    std::vector<std::pair<XrSwapchain, int>> layerRetired;
+    uint64_t fgLayerFrame = 0;
+    FgEyes fgLayerEyes;
+    int fgLayerAlpha = 8;
 };
 
 // views4 composition for a D3D11 game (experiment.views4ComposeD3D11; ACC): its eye swapchains each hold its whole
@@ -674,6 +685,15 @@ struct V4D3D11 {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> fgUiMask;
     float fgOuterSource[2][4] = {};
     float fgFocusSource[2][4] = {};
+    // Frame generation with focus_layer (v4d3d11_layered): this frame's (endFrames) two layers: each eye's periphery
+    // chain (padChain, the periphery's copy of the layer's own, with frame generation asked for) and the focus layer's
+    // (focusChain), the focus cameras' turns (the eye -> the focus view), the focus layer's alpha mode. The geometry is
+    // fgOuterTan and the rest above, written for a layered frame too.
+    uint64_t fgLayeredFrame = 0;
+    XrSwapchain fgLayerPeriphery[2] = {};
+    XrQuaternionf fgLayerTurn[2] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
+    int fgLayerAlpha = 8;
+    uint32_t padLast = UINT32_MAX;  // padChain's image last released (frame generation reads it as frame N's)
     uint32_t outW = 0, outH = 0;  // one eye's size in it
     OutputDensity outDensity;     // its scale of the native eye; grown live (v4d3d11_resources)
     // A chain replaced by a larger one: destroyed once the runtime is surely done with its last image.
