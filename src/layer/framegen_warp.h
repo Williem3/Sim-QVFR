@@ -596,7 +596,7 @@ static_assert(kWarpGlassOffset * 4 == 2112, "the warp shader's glass counters st
 inline constexpr unsigned kWarpLayerCounted = 0, kWarpLayerFilled = 1;
 static_assert(kWarpLayerOffset * 4 == 2144, "the warp shader's focus layer counters start at byte 2144");
 
-// The focus layer's alpha after the warp (the shader's layer_alpha, here for tests/framegen_vectors_test.cpp): `src` the
+// The focus layer's alpha after the warp (the shader's layer_alpha, here for tests/framegen_layer_test.cpp): `src` the
 // premultiplied colour the warp pushed to a pixel (its alpha the box's fade where it came from), `alphaOut` frame N's
 // alpha at that pixel (the box's fade there: the box doesn't move between real frames). Never more opaque than frame N
 // there (alpha alphaOut at most, the colour scaled with it as premultiplied); less where the push came from nearer the
