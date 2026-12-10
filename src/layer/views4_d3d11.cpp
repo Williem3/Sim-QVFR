@@ -238,7 +238,8 @@ bool v4d3d11_focus_resources(XrSession session, uint32_t w, uint32_t h) {
         return false;  // not known yet: composed this frame, tried again at the next
     v4d3d11.focusFailed = true;  // until it is made
     XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    // Sampled too: frame generation reads frame N's focus layer from it (layer/framegen.cpp).
+    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     info.format = kHelmetLayerFormat;  // RGBA8 sRGB: alpha for the feather, whatever the game's format
     info.sampleCount = info.faceCount = info.arraySize = info.mipCount = 1;
     info.width = 2 * w;
@@ -450,9 +451,12 @@ void v4d3d11_region_note() {
 // `own` (focus_layer on eye columns, ACC): the periphery always copied into the chain, padded or not, so the runtime
 // never reads the game's image around it (the focus views sit right below the outer views there: a reprojected frame
 // showed them creeping up from the bottom, 2026-12-09).
+// `asRendered` (frame generation with focus_layer on LMU's separate views: the periphery copied into a chain of the
+// layer's own only so the generated frame can be warped in place there): never padded out to the runtime's eyes, each
+// eye exactly as the game rendered it (what the runtime gets without frame generation).
 bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<XrCompositionLayerProjectionView>& copy,
                            ID3D11Device* device, const float (*grade)[3] = nullptr, bool* graded = nullptr,
-                           bool own = false) {
+                           bool own = false, bool asRendered = false) {
     if (graded)
         *graded = false;
     if (v4d3d11.padRetired && --v4d3d11.padRetiredFrames <= 0) {
@@ -475,7 +479,7 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         const XrExtent2Di ext = copy[e].subImage.imageRect.extent;
         float tan[4];
         fov_tangents(copy[e].fov, tan);  // the FOV the view was rendered over
-        if (eyesKnown && narrower_than_eye(tan, runtimeEyes[e]) &&
+        if (!asRendered && eyesKnown && narrower_than_eye(tan, runtimeEyes[e]) &&
             eye_pad_image(tan, ext.width, ext.height, runtimeEyes[e], pad[e])) {
             any = true;
             continue;
@@ -529,7 +533,9 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         if (v4d3d11.padChain && (v4d3d11.padPending.acquired || v4d3d11.padRetired))
             return false;
         XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-        info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+        // Sampled too: frame generation reads frame N's periphery from it (focus_layer, layer/framegen.cpp).
+        info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT |
+                          XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
         info.format = format;
         info.sampleCount = info.faceCount = info.arraySize = info.mipCount = 1;
         // A few texels to spare, for live resolution's small changes.
@@ -561,6 +567,7 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
                 t->Release();
         v4d3d11.padTargets.assign(count, nullptr);
         v4d3d11.padChain = chain;
+        v4d3d11.padLast = UINT32_MAX;
         v4d3d11.padImages.clear();
         for (const auto& image : images)
             v4d3d11.padImages.push_back(image.texture);
@@ -651,6 +658,7 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         d3d11_capture_release(v4d3d11.padChain, endFrames);
     }
     next.ReleaseSwapchainImage(v4d3d11.padChain, &release);
+    v4d3d11.padLast = index;
     for (int e = 0; e < 2; ++e) {
         copy[e].fov = tangents_fov(pad[e].tan);
         copy[e].subImage.swapchain = v4d3d11.padChain;
@@ -787,21 +795,32 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     // Under quad.mutex (v4d3d11_compose): the device read here, not inside (a second lock of it threw: issue 29).
     // Eye columns (ACC): the periphery copied into a chain of its own (graded there with colour correction), never
     // submitted out of the game's image with the focus views right below it.
-    const bool ownPeriphery = nativeQuad.active || !separate;
-    const bool wantGrade = ownPeriphery && drawn[0].color[0] > 0;
+    // Frame generation asked for (separate views, LMU): the periphery copied as rendered into the pad chain too, a chain
+    // of the layer's own, so a generated frame can be warped in place into its next image (frame N's read from the
+    // last): never padded, never graded (as the game's own image would be shown without frame generation).
+    const bool gradeCapable = nativeQuad.active || !separate;
+    const bool framegenCopy = separate && !nativeQuad.active && experiment.framegen;
+    const bool ownPeriphery = gradeCapable || framegenCopy;
+    const bool wantGrade = gradeCapable && drawn[0].color[0] > 0;
     bool graded = false;
     const bool padded = ownPeriphery && v4d3d11_pad_periphery(session, displayTime, periphery, sessionGraphics.d3d11,
-                                                              wantGrade ? &drawn[0].color : nullptr, &graded, !separate);
+                                                              wantGrade ? &drawn[0].color : nullptr, &graded,
+                                                              !separate || framegenCopy, framegenCopy);
     if (!separate && !padded && !v4d3d11.ownPeripheryFailLogged) {
         v4d3d11.ownPeripheryFailLogged = true;
         log_line("views4 d3d11: focus_layer: the periphery's own chain isn't there: submitted out of the game's image "
                  "(a reprojected frame may show the focus views below it)");
     }
+    if (framegenCopy && !padded && !v4d3d11.ownPeripheryFailLogged) {
+        v4d3d11.ownPeripheryFailLogged = true;
+        log_line("views4 d3d11: focus_layer: frame generation's copy of the periphery failed: submitted out of the game's "
+                 "image (generated frames then repeat frame N's two layers, not warped)");
+    }
     if (!graded)
         for (EyeComposition& d : drawn)
             std::memset(d.color, 0, sizeof(d.color));
-    v4d3d11.gradeState = wantGrade ? (graded ? 0 : 1) : eyes[0].color[0] > 0 && !ownPeriphery ? 2 : 0;
-    if (eyes[0].color[0] > 0 && !ownPeriphery && !v4d3d11.gradeLayerLogged) {
+    v4d3d11.gradeState = wantGrade ? (graded ? 0 : 1) : eyes[0].color[0] > 0 && !gradeCapable ? 2 : 0;
+    if (eyes[0].color[0] > 0 && !gradeCapable && !v4d3d11.gradeLayerLogged) {
         v4d3d11.gradeLayerLogged = true;
         log_line("views4 d3d11: focus_layer: colour correction isn't applied (the runtime shows the game's own periphery)");
     }
@@ -1056,6 +1075,23 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         if (v4d3d11_layered(session, proj, frame, eyes, views, texW, texH, texelsPerPixel,
                             displayTime, copy, *focus, &focusTimedOut)) {
             *layered = true;
+            // Frame generation with focus_layer (layer/framegen.cpp, v4d3d11_layer_view): this frame's two layers, with
+            // the geometry a composed frame records (the focus view's tangents in its own frame, the eye -> focus turn).
+            if (!nativeQuad.active) {
+                for (int e = 0; e < 2; ++e) {
+                    std::memcpy(v4d3d11.fgOuterTan[e], eyes[e].outerTan, sizeof(v4d3d11.fgOuterTan[e]));
+                    std::memcpy(v4d3d11.fgFocusTan[e], eyes[e].focusTan, sizeof(v4d3d11.fgFocusTan[e]));
+                    std::memcpy(v4d3d11.fgRotation[e], eyes[e].rotation, sizeof(v4d3d11.fgRotation[e]));
+                    std::memcpy(v4d3d11.fgOuterSource[e], eyes[e].outerSource, sizeof(v4d3d11.fgOuterSource[e]));
+                    std::memcpy(v4d3d11.fgFocusSource[e], eyes[e].focusSource, sizeof(v4d3d11.fgFocusSource[e]));
+                    v4d3d11.fgLayerPeriphery[e] = copy[e].subImage.swapchain;
+                    v4d3d11.fgLayerTurn[e] = frame.turn[e];
+                }
+                v4d3d11.fgFeather = eyes[0].feather;
+                v4d3d11.fgUiMask = uiMask;
+                v4d3d11.fgLayerAlpha = experiment.focusLayerAlpha.load(std::memory_order_relaxed);
+                v4d3d11.fgLayeredFrame = endFrames;
+            }
             return true;
         }
         if (focusTimedOut)  // a slow image, not a broken layer: focus_layer stays on, this frame goes out as it is
@@ -1148,20 +1184,45 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
 
 // Frame generation (layer/framegen.cpp): the image `chain` last showed (the layer's output or focus layer chain, or
 // one of the game's), with the format its chain was made with. False: not a chain known here.
+namespace {
+// A chain frame generation warps into in place: the composed output, or focus_layer's two chains of the layer's own
+// (the periphery's copy, the focus layer). Its images, its timed-out image's record, and its image last released
+// (frame N's). False: none of them.
+struct InPlaceChain {
+    std::vector<ID3D11Texture2D*>* images = nullptr;
+    PendingImage* pending = nullptr;
+    uint32_t* last = nullptr;
+    const char* what = nullptr;
+};
+bool in_place_chain(XrSwapchain chain, InPlaceChain& c) {
+    if (chain == XR_NULL_HANDLE)
+        return false;
+    if (chain == v4d3d11.outChain)
+        c = {&v4d3d11.outImages, &v4d3d11.outPending, &v4d3d11.outLast, "framegen: output image wait"};
+    else if (chain == v4d3d11.focusChain)
+        c = {&v4d3d11.focusImages, &v4d3d11.focusPending, &v4d3d11.focusLast, "framegen: focus layer image wait"};
+    else if (chain == v4d3d11.padChain)
+        c = {&v4d3d11.padImages, &v4d3d11.padPending, &v4d3d11.padLast, "framegen: periphery image wait"};
+    else
+        return false;
+    return true;
+}
+}  // namespace
+
 ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain) {
     std::lock_guard guard(v4d3d11.mutex);
-    if (chain == XR_NULL_HANDLE || chain != v4d3d11.outChain || v4d3d11.outPending.acquired || v4d3d11.outImages.size() < 2)
+    InPlaceChain c;
+    if (!in_place_chain(chain, c) || c.pending->acquired || c.images->size() < 2)
         return nullptr;
     uint32_t index = 0;
-    if (acquire_wait(v4d3d11.outChain, v4d3d11.outPending, kImageWaitNs, kImageWaitTries, index,
-                     "framegen: output image wait") != XR_SUCCESS)
+    if (acquire_wait(chain, *c.pending, kImageWaitNs, kImageWaitTries, index, c.what) != XR_SUCCESS)
         return nullptr;
-    if (index >= v4d3d11.outImages.size() || index == v4d3d11.outLast) {  // (never in a round robin; kept safe)
+    if (index >= c.images->size() || index == *c.last) {  // (never in a round robin; kept safe)
         XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+        next.ReleaseSwapchainImage(chain, &release);
         return nullptr;
     }
-    return v4d3d11.outImages[index];
+    return (*c.images)[index];
 }
 
 int v4d3d11_out_index(ID3D11Texture2D* image) {
@@ -1174,10 +1235,11 @@ int v4d3d11_out_index(ID3D11Texture2D* image) {
 
 void v4d3d11_framegen_release(XrSwapchain chain) {
     std::lock_guard guard(v4d3d11.mutex);
-    if (chain != v4d3d11.outChain)
+    InPlaceChain c;
+    if (!in_place_chain(chain, c))
         return;
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+    next.ReleaseSwapchainImage(chain, &release);
 }
 
 bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes) {
@@ -1192,6 +1254,31 @@ bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes) {
     eyes.uiMask = v4d3d11.fgUiMask.Get();
     std::memcpy(eyes.outerSource, v4d3d11.fgOuterSource, sizeof(eyes.outerSource));
     std::memcpy(eyes.focusSource, v4d3d11.fgFocusSource, sizeof(eyes.focusSource));
+    return true;
+}
+
+bool v4d3d11_layer_view(XrSwapchain chain, uint32_t view, FgLayerView& out) {
+    std::lock_guard guard(v4d3d11.mutex);
+    if (chain == XR_NULL_HANDLE || view > 1 || v4d3d11.fgLayeredFrame != endFrames)
+        return false;
+    if (chain == v4d3d11.focusChain)
+        out.role = FgLayerRole::Focus;
+    else if (chain == v4d3d11.fgLayerPeriphery[view])
+        out.role = FgLayerRole::Periphery;
+    else
+        return false;
+    ComposedEyes& eyes = out.eyes;
+    std::memcpy(eyes.outerTan, v4d3d11.fgOuterTan, sizeof(eyes.outerTan));
+    std::memcpy(eyes.focusTan, v4d3d11.fgFocusTan, sizeof(eyes.focusTan));
+    std::memcpy(eyes.rotation, v4d3d11.fgRotation, sizeof(eyes.rotation));
+    eyes.feather = v4d3d11.fgFeather;
+    eyes.focus = eyes.focusTan[0][1] > eyes.focusTan[0][0];
+    eyes.uiMask = v4d3d11.fgUiMask.Get();
+    std::memcpy(eyes.outerSource, v4d3d11.fgOuterSource, sizeof(eyes.outerSource));
+    std::memcpy(eyes.focusSource, v4d3d11.fgFocusSource, sizeof(eyes.focusSource));
+    const XrQuaternionf q = out.role == FgLayerRole::Focus ? v4d3d11.fgLayerTurn[view] : XrQuaternionf{0, 0, 0, 1};
+    out.turn[0] = q.x, out.turn[1] = q.y, out.turn[2] = q.z, out.turn[3] = q.w;
+    out.alphaMode = v4d3d11.fgLayerAlpha;
     return true;
 }
 
@@ -1211,6 +1298,13 @@ bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t
             return false;
         *image = v4d3d11.focusImages[v4d3d11.focusLast];
         *format = v4d3d11.focusFormat;
+        return true;
+    }
+    if (chain == v4d3d11.padChain) {  // the periphery's own copy (focus_layer with frame generation, native quad views)
+        if (v4d3d11.padLast >= v4d3d11.padImages.size())
+            return false;
+        *image = v4d3d11.padImages[v4d3d11.padLast];
+        *format = v4d3d11.padFormat;
         return true;
     }
     const auto it = v4d3d11.chains.find(chain);

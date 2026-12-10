@@ -428,6 +428,9 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         quad.outImages.clear();
         quad.fgEyes.clear();
         quad.fgLast = quad.fgSubmitted = UINT32_MAX;
+        quad.focusLast = quad.upLast = UINT32_MAX;
+        quad.fgLayerFrame = 0;
+        quad.layerRetired.clear();  // (destroyed with the session)
         quad.outPending = {};
         quad.outDensity = {};
         quad.device = nullptr;
@@ -841,6 +844,9 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
                 next.DestroySwapchain(quad.focusChain);  // focus_layer's: made again for the next eye chain
             if (quad.upChain)
                 next.DestroySwapchain(quad.upChain);
+            for (const auto& retired : quad.layerRetired)  // replaced ones not yet destroyed
+                next.DestroySwapchain(retired.first);
+            quad.layerRetired.clear();
             quad.appChain = quad.outChain = quad.focusChain = XR_NULL_HANDLE;
             quad.focusImages.clear();
             quad.focusPending = {};

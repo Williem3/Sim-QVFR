@@ -236,9 +236,24 @@ struct ComposedEyes {
     float focusSource[2][4] = {};
 };
 bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes);
+// Frame generation with focus_layer (two layers, no composed eye): what one view of this frame's (endFrames) two layers
+// is. Periphery: the eye's outer view (its own vectors); Focus: the eye's focus view (the focus view's vectors), drawn
+// in the focus camera's frame (`turn`: the eye's orientation -> the view's, as the layer submitted it). `eyes` the
+// frame's geometry as ComposedEyes gives it for a composed eye.
+enum class FgLayerRole { None, Periphery, Focus };
+struct FgLayerView {
+    FgLayerRole role = FgLayerRole::None;
+    ComposedEyes eyes;
+    float turn[4] = {0, 0, 0, 1};  // x, y, z, w
+    int alphaMode = 8;             // focus_layer_alpha as the focus layer was drawn with (the warp keeps its alpha so)
+};
+// D3D11 (LMU): `chain` view `view` of this frame's two layers. False: not one of them (or not layered this frame).
+bool v4d3d11_layer_view(XrSwapchain chain, uint32_t view, FgLayerView& out);
 // Frame generation warping in place: the composed output chain's next image acquired (its last released, frame N's,
 // is never the next in a round robin of two or more), and released. Null: not that chain, an image already out, a
 // chain of one image, or the wait timed out (the image then stays out for the next composition's wait).
+// With focus_layer the same for its two chains of the layer's own (the periphery's copy, padChain, and the focus
+// layer's, focusChain): each acquired and released on its own.
 ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain);
 void v4d3d11_framegen_release(XrSwapchain chain);
 // The composed output chain's index of `image` (-1: not one of its images).
