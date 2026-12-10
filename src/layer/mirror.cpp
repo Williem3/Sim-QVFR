@@ -28,9 +28,21 @@
 
 namespace simqvfr::layer {
 
+// views4.cpp (state.h's game adapter, whose name this file's own `game` would hide): marks this thread's D3D12 work as
+// the layer's, so a mod hooking the game's command lists (ACE's replay) never records the mirror's copies as the game's.
+void layer_gpu_scope(bool ours);
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+// The mirror's D3D12 recording on the game's queue, inside the game's xrReleaseSwapchainImage, as the layer's own work.
+struct OurGpuWork {
+    OurGpuWork() { layer_gpu_scope(true); }
+    ~OurGpuWork() { layer_gpu_scope(false); }
+    OurGpuWork(const OurGpuWork&) = delete;
+    OurGpuWork& operator=(const OurGpuWork&) = delete;
+};
 
 // Shared texture slots: copies waiting for their frame's xrEndFrame (frame generation: two threads' at once), the one
 // the mirror is reading, and one to write.
@@ -687,6 +699,7 @@ void game_copy(XrSwapchain chain, uint32_t index) {
         game.ctx->CopySubresourceRegion(game.t11[slot].Get(), 0, 0, 0, 0, static_cast<ID3D11Texture2D*>(image),
                                         srcSub, &b);
     } else {
+        const OurGpuWork ours;  // barriers, copy, Close and Execute: never the game's (ACE's replay hooks)
         auto* src = static_cast<ID3D12Resource*>(image);
         ID3D12CommandAllocator* allocator = game.allocators[slot].Get();
         allocator->Reset();
@@ -953,6 +966,7 @@ void game_copy_focus(XrSwapchain chain, uint32_t index) {
         const D3D11_BOX b{left, top, 0, left + w, top + h, 1};
         game.ctx->CopySubresourceRegion(f.t11[slot].Get(), 0, 0, 0, 0, static_cast<ID3D11Texture2D*>(image), srcSub, &b);
     } else {
+        const OurGpuWork ours;  // as game_copy's
         auto* src = static_cast<ID3D12Resource*>(image);
         ID3D12CommandAllocator* allocator = f.allocators[slot].Get();
         allocator->Reset();
