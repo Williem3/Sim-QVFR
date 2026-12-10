@@ -540,6 +540,11 @@ struct Quad {
     // 1 GB of VRAM at a Pimax's density), but at the first frame that must be composed (the helmet on, the focus layer
     // failed): quad_output_chain, from ACE's chain's description and session kept here.
     bool outDeferred = false;
+    // The deferred chain failed (low VRAM: ~1.1 GB at focus density): no composed frames until a retry, the focus layer
+    // goes on without the helmet's look. outTries: failures this session (a retry at each new helmet-on, up to
+    // kOutChainTries); outHelmetWas: the last frame wanted the helmet composed (the edge that re-arms a retry).
+    bool outFailed = false, outHelmetWas = false;
+    int outTries = 0;
     XrSession outSession = XR_NULL_HANDLE;
     XrSwapchainCreateInfo outInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     PendingImage outPending;  // outChain's image left acquired by a timed-out wait
@@ -618,7 +623,11 @@ struct Quad {
     float layerGaze[2][2] = {};
     double layerBox[2] = {};
     uint64_t composeFrames = 0;
-    bool layerHelmetLogged = false, layerGradeLogged = false;
+    bool layerHelmetLogged = false, layerHelmetSkipLogged = false;
+    // Colour correction with focus_layer: wanted this frame (the periphery then goes through the upscale pass at 1x,
+    // graded), and its last logged state (replay_focus_layer: 0 off, 1 graded, 2 waiting for the chain, 3 chain failed).
+    bool layerGradeWanted = false;
+    int layerGradeState = 0;
     int captures = 0;
     ULONGLONG lastCapture = 0;
     bool failureLogged = false;
@@ -726,7 +735,7 @@ struct V4D3D11 {
     int padGradeRetry = 0;          // frames left before a failed graded copy is tried again (the focus views ungraded)
     bool padGradeLogged = false;    // that failure, logged once a session
     bool ownPeripheryFailLogged = false;  // focus_layer on eye columns: the periphery's own chain missing, once
-    bool gradeLayerLogged = false;  // focus_layer without native quad views: "colour correction isn't applied", once
+    int gradeLayerSaid = 0;  // focus_layer: colour correction's state last logged (0 off, 1 graded, 2 not this frame)
     // How the last race frame's colour correction went (the headset menu's Color page): 0 applied or off, 1 paused
     // (the periphery couldn't be graded this frame), 2 not available in this mode.
     std::atomic<int> gradeState = 0;

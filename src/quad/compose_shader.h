@@ -494,8 +494,9 @@ float4 GradePS(V v) : SV_Target {
     c.rgb = color_grade(c.rgb);
     return c;
 }
-// focus_layer's periphery enlarged (focus_layer_periphery_upscale): outerSrc the eye's region of outerTex (u0, v0, du,
-// dv), Catmull-Rom in nine bilinear taps (kept inside the region), opaque.
+// focus_layer's periphery enlarged (focus_layer_periphery_upscale, or at 1x for colour correction): outerSrc the eye's
+// region of outerTex (u0, v0, du, dv), Catmull-Rom in nine bilinear taps (kept inside the region), opaque, graded
+// (grade: colour correction, off when 0).
 float4 UpscalePS(V v) : SV_Target {
     float2 size;
     outerTex.GetDimensions(size.x, size.y);
@@ -510,7 +511,7 @@ float4 UpscalePS(V v) : SV_Target {
     [unroll] for (int j = 0; j < 3; ++j)
         [unroll] for (int i = 0; i < 3; ++i)
             c += outerTex.SampleLevel(linearClamp, inside(float2(xs[i].x, ys[j].x), outerSrc, size), 0) * (xs[i].y * ys[j].y);
-    return float4(max(c.rgb, 0), 1);
+    return float4(color_grade(max(c.rgb, 0)), 1);
 }
 )"
     R"(// The helmet as its own layer: the quad spans tangents +-outerTan.xy of the images' plane, the images
