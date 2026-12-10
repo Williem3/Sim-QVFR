@@ -104,7 +104,7 @@ public:
     // FocusLayerPS, the feather in alpha (eyes' viewTan: 1, the edge, texels per display pixel, the alpha mode in its
     // tens). No outer copy needed (capture_outer isn't called).
     bool draw_focus_layer(ID3D12Resource* focusImage, D3D12_RESOURCE_STATES focusState, ID3D12Resource* target,
-                          const EyeComposition (&eyes)[2], const int (&rects)[2][4]);
+                          const EyeComposition (&eyes)[2], const int (&rects)[2][4], int onlyEye = -1);
     // focus_layer_periphery_upscale: each eye's region src[e] (u0, v0, du, dv of the outer copy capture_outer made) drawn
     // enlarged into dst[e] (x, y, w, h) of 	arget (a kHelmetLayerFormat swapchain image in RENDER_TARGET state),
     // Catmull-Rom (UpscalePS).

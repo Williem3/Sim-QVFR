@@ -584,13 +584,16 @@ struct Quad {
     XrFovf v4LoggedGameFov[2] = {};  // ACE's submitted FOV, as last logged against v4SubmitFov
     bool v4Composed = false;
     // focus_layer on ACE's API path (replay_compose; views4_d3d12 in the log): the focus views drawn into a swapchain of
-    // their own (kHelmetLayerFormat, both eyes side by side, focusW x focusH each: the replay's focus image), the
+    // their own, one per eye (kHelmetLayerFormat, focusW x focusH each: the replay's focus image), the
     // periphery submitted out of ACE's own image, nothing composed at native size. The swapchain is made at xrEndFrame
     // (views4_submit, which has the session) once replay_compose asked for its size (focusWantW/H); until then, and with
     // the helmet on, frames are composed as before. focusFailed: its swapchain failed (composed as without it).
-    XrSwapchain focusChain = XR_NULL_HANDLE;
-    std::vector<ID3D12Resource*> focusImages;
-    PendingImage focusPending;
+    // One swapchain per eye, each view at 0,0: with both eyes side by side in one image (eye 1 at x = focusW), Pimax
+    // showed both in the left eye's box and none in the right after a live periphery change, the focus image as wide
+    // as ACE's eye image (L1-40 run, 2026-12-09): it read the focus image as half its width.
+    XrSwapchain focusChain[2] = {};
+    std::vector<ID3D12Resource*> focusImages[2];
+    PendingImage focusPending[2];
     uint32_t focusW = 0, focusH = 0, focusWantW = 0, focusWantH = 0;
     bool focusFailed = false;
     bool v4Layered = false;  // this frame went out as two layers (replay_compose -> views4_submit)
@@ -601,7 +604,7 @@ struct Quad {
     PendingImage upPending;
     uint32_t upW = 0, upH = 0, upWantW = 0, upWantH = 0;
     bool upFailed = false, layerPeripheryOwn = false;
-    int layerFocusRect[2][4] = {};   // each eye's focus view in focusChain: x, y, w, h
+    int layerFocusRect[2][4] = {};   // each eye's focus view in its focusChain[e]: x, y, w, h
     XrRect2Di layerOuterRect[2] = {};  // each eye's periphery in ACE's image (the live periphery's region)
     float layerFocusTan[2][4] = {}, layerOuterTan[2][4] = {};
     // focus_layer_turned: each eye's turn (eye frame -> the box centre's) and the symmetric FOV submitted in it

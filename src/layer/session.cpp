@@ -411,9 +411,12 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     {
         std::lock_guard guard(quad.mutex);
         quad.compositor.shutdown();
-        quad.appChain = quad.outChain = quad.focusChain = XR_NULL_HANDLE;  // (the runtime's: gone with the session)
-        quad.focusImages.clear();
-        quad.focusPending = {};
+        quad.appChain = quad.outChain = XR_NULL_HANDLE;  // (the runtime's: gone with the session)
+        for (int e = 0; e < 2; ++e) {
+            quad.focusChain[e] = XR_NULL_HANDLE;
+            quad.focusImages[e].clear();
+            quad.focusPending[e] = {};
+        }
         quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
         quad.focusFailed = quad.v4Layered = quad.outDeferred = false;
         quad.upChain = XR_NULL_HANDLE;  // (destroyed with its session, or with the eye chain below)
@@ -834,13 +837,17 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
                      "eye chain is adopted");
             if (quad.outChain)
                 next.DestroySwapchain(quad.outChain);  // a pending (acquired) image goes with it
-            if (quad.focusChain)
-                next.DestroySwapchain(quad.focusChain);  // focus_layer's: made again for the next eye chain
+            for (XrSwapchain& c : quad.focusChain)
+                if (c)
+                    next.DestroySwapchain(c);  // focus_layer's: made again for the next eye chain
             if (quad.upChain)
                 next.DestroySwapchain(quad.upChain);
-            quad.appChain = quad.outChain = quad.focusChain = XR_NULL_HANDLE;
-            quad.focusImages.clear();
-            quad.focusPending = {};
+            quad.appChain = quad.outChain = XR_NULL_HANDLE;
+            for (int e = 0; e < 2; ++e) {
+                quad.focusChain[e] = XR_NULL_HANDLE;
+                quad.focusImages[e].clear();
+                quad.focusPending[e] = {};
+            }
             quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
             quad.focusFailed = quad.v4Layered = quad.outDeferred = false;
         quad.upChain = XR_NULL_HANDLE;  // (destroyed with its session, or with the eye chain below)
