@@ -20,3 +20,9 @@ git worktree add .claude/worktrees/<branch-name-with-dashes> -b <branch> develop
 - Work, build and run tests from inside that worktree; leave the main checkout's branch alone.
 - A fresh worktree has no SDKs: configure CMake with `NGX_SDK_DIR` and `FFX_SDK_DIR` pointing at the existing SDK folders, or DLSS/FSR build as stubs.
 - Remove the worktree (`git worktree remove`) once its branch is merged.
+
+## Pushing and pull requests
+
+- Commit locally as often as you like, but do **not** push a feature/bugfix branch until the work is complete.
+- Once it is complete: push the branch and open a pull request into `development`. Never push straight to `development` or `main`.
+- Work-in-progress that must outlive a cloud session (ephemeral container) is saved as a `.patch` / `git bundle` outside the repo, not pushed.
