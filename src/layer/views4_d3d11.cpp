@@ -15,6 +15,7 @@
 #include "log.h"
 #include "probe/d3d11_capture.h"
 #include "quad/compositor.h"
+#include "quad/even_rect.h"
 #include "quad/focus_turn.h"
 #include "quad/helmet.h"
 #include "quad/native_quad.h"
@@ -815,6 +816,29 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
         focus[v].subImage.swapchain = v4d3d11.focusChain;
         focus[v].subImage.imageRect = {{rects[v][0], rects[v][1]}, {rects[v][2], rects[v][3]}};
         focus[v].subImage.imageArrayIndex = 0;
+    }
+    // focus_layer_even_rows (quad/even_rect.h): each view an even number of texels each way, its FOV cut by the texel left
+    // off (not over the runtime's focus views: native quad views' regions are the runtime's own).
+    if (experiment.focusLayerEvenRows && !nativeQuad.active) {
+        bool changed = false;
+        for (uint32_t v = 0; v < 2; ++v)
+            for (XrCompositionLayerProjectionView* view : {&periphery[v], &focus[v]}) {
+                float tan[4];
+                fov_tangents(view->fov, tan);
+                if (even_rect(view->subImage.imageRect.extent.width, view->subImage.imageRect.extent.height, tan)) {
+                    view->fov = tangents_fov(tan);
+                    changed = true;
+                }
+            }
+        static int32_t said[4] = {};  // once per size
+        const int32_t now[4] = {outer[0].width, outer[0].height, rects[0][2], rects[0][3]};
+        if (changed && std::memcmp(said, now, sizeof(now)) != 0) {
+            std::memcpy(said, now, sizeof(now));
+            logf("views4 d3d11: focus_layer_even_rows: periphery %dx%d -> %dx%d, focus %dx%d -> %dx%d (the FOV cut by the "
+                 "texel left off)", now[0], now[1], periphery[0].subImage.imageRect.extent.width,
+                 periphery[0].subImage.imageRect.extent.height, now[2], now[3], focus[0].subImage.imageRect.extent.width,
+                 focus[0].subImage.imageRect.extent.height);
+        }
     }
     copy.swap(periphery);
     if (nativeQuad.active) {

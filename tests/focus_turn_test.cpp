@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "quad/even_rect.h"
 #include "quad/focus_quad.h"
 #include "quad/focus_turn.h"
 
@@ -224,6 +225,31 @@ int SIM_QVFR_TEST_MAIN() {
         expect(exact && worst < 1e-4, "focus quad: its corners on the focus view's FOV edges, seen from the eye");
         expect(std::fabs(q.size.width - 40.0f) < 1e-3f && std::fabs(q.size.height - 30.0f) < 1e-3f,
                "focus quad: as large as the FOV 100 m out (0.40 x 0.30 tangents: 40 x 30 m)");
+    }
+
+    {
+        // even_rect (focus_layer_even_rows): odd sides lose one texel, the tangent cut by exactly that texel
+        int32_t w = 1038, h = 833;
+        float tan[4] = {-1.432f, 1.019f, 0.984f, -0.984f};
+        const float rowTan = (0.984f + 0.984f) / 833.0f;
+        expect(even_rect(w, h, tan) && w == 1038 && h == 832 && std::fabs(tan[3] - (-0.984f + rowTan)) < 1e-6f &&
+                   tan[0] == -1.432f && tan[1] == 1.019f && tan[2] == 0.984f,
+               "even rect: 1038x833 -> 1038x832, the down tangent up by one row, the rest as it was");
+        // the per-texel tangent is the same after the cut (the FOV still spans the rect's texels)
+        expect(std::fabs((tan[2] - tan[3]) / h - rowTan) < 1e-7f, "even rect: one row's tangent height unchanged");
+        int32_t w2 = 973, h2 = 781;
+        float tan2[4] = {-0.3f, 0.31f, 0.25f, -0.25f};
+        const float colTan = 0.61f / 973.0f;
+        expect(even_rect(w2, h2, tan2) && w2 == 972 && h2 == 780 && std::fabs(tan2[1] - (0.31f - colTan)) < 1e-6f &&
+                   std::fabs((tan2[1] - tan2[0]) / w2 - colTan) < 1e-7f,
+               "even rect: 973x781 -> 972x780, the right tangent left by one column");
+        int32_t w3 = 1946, h3 = 1562;
+        float tan3[4] = {-0.3f, 0.31f, 0.25f, -0.25f};
+        expect(!even_rect(w3, h3, tan3) && w3 == 1946 && h3 == 1562 && tan3[1] == 0.31f && tan3[3] == -0.25f,
+               "even rect: an even rect is left as it is");
+        int32_t w4 = 1, h4 = 1;
+        float tan4[4] = {-0.1f, 0.1f, 0.1f, -0.1f};
+        expect(!even_rect(w4, h4, tan4) && w4 == 1 && h4 == 1, "even rect: a 1-texel side is left as it is");
     }
 
     std::printf("RESULT: %s\n", failures == 0 ? "pass" : "FAIL");

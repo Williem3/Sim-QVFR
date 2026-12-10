@@ -15,6 +15,7 @@
 #include "probe/d3d11_capture.h"
 #include "probe/gpu_frame_timer.h"
 #include "quad/compositor.h"
+#include "quad/even_rect.h"
 #include "quad/focus_shape.h"
 #include "quad/focus_quad.h"
 #include "quad/focus_turn.h"
@@ -337,19 +338,26 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
     }
     // focus_layer_even_rows: an even periphery rect, the down tangent moved up by the row left off (its FOV then still
     // spans the rect's texels exactly)
-    if (experiment.focusLayerEvenRows && (quad.layerOuterRect[0].extent.height & 1)) {
-        const int rows = quad.layerOuterRect[0].extent.height;
+    // (both the periphery's and the focus layer's views, any size, live resizes included; quad/even_rect.h)
+    if (experiment.focusLayerEvenRows) {
+        int changed[2] = {};
         for (int e = 0; e < 2; ++e) {
-            quad.layerOuterRect[e].extent.height = rows - 1;
-            const float u = quad.layerOuterTan[e][2], d = quad.layerOuterTan[e][3];
-            quad.layerOuterTan[e][3] = u - (u - d) * static_cast<float>(rows - 1) / static_cast<float>(rows);
+            changed[0] |= even_rect(quad.layerOuterRect[e].extent.width, quad.layerOuterRect[e].extent.height,
+                                    quad.layerOuterTan[e]);
+            int32_t fwe = quad.layerFocusRect[e][2], fhe = quad.layerFocusRect[e][3];
+            if (!experiment.focusLayerTurned && even_rect(fwe, fhe, quad.layerFocusTan[e])) {
+                quad.layerFocusRect[e][2] = fwe;
+                quad.layerFocusRect[e][3] = fhe;
+                changed[1] = 1;
+            }
         }
-        static bool evenSaid = false;
-        if (!evenSaid) {
-            evenSaid = true;
-            logf("views4 d3d12: focus_layer_even_rows: the periphery rect %d -> %d rows, down tangent %.5f -> %.5f", rows,
-                 rows - 1, quad.layerOuterTan[0][2] - (quad.layerOuterTan[0][2] - quad.layerOuterTan[0][3]) * rows / (rows - 1),
-                 quad.layerOuterTan[0][3]);
+        static int32_t saidW = 0, saidH = 0, saidFw = 0, saidFh = 0;  // once per size
+        if ((changed[0] || changed[1]) && (saidW != lw || saidH != lh || saidFw != static_cast<int32_t>(fw) ||
+                                           saidFh != static_cast<int32_t>(fh))) {
+            saidW = lw, saidH = lh, saidFw = static_cast<int32_t>(fw), saidFh = static_cast<int32_t>(fh);
+            logf("views4 d3d12: focus_layer_even_rows: periphery %dx%d -> %dx%d, focus %ux%u -> %dx%d (the FOV cut by the "
+                 "texel left off)", lw, lh, quad.layerOuterRect[0].extent.width, quad.layerOuterRect[0].extent.height, fw,
+                 fh, quad.layerFocusRect[0][2], quad.layerFocusRect[0][3]);
         }
     }
     quad.layerTurned = experiment.focusLayerTurned;

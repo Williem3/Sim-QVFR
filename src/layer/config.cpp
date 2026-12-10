@@ -403,8 +403,10 @@ void load_experiment() {
         }
         experiment.focusLayerTrace = GetPrivateProfileIntW(L"experiment", L"focus_layer_trace", 0, ini.c_str()) != 0;
         experiment.focusLayerTurned = GetPrivateProfileIntW(L"experiment", L"focus_layer_turned", 0, ini.c_str()) != 0;
+        // On by default (0 turns it off): Willie's T4 run on a Pimax (2026-12-09), ACE's odd 833-row periphery submitted
+        // at 832 rows took away the step and wobble at the focus layer's edge.
         experiment.focusLayerEvenRows =
-            GetPrivateProfileIntW(L"experiment", L"focus_layer_even_rows", 0, ini.c_str()) != 0;
+            GetPrivateProfileIntW(L"experiment", L"focus_layer_even_rows", 1, ini.c_str()) != 0;
         if (experiment.focusLayer && experiment.focusLayerTurned)
             log_line("experiment: focus_layer_turned=1: the focus layer as ACC's, a pose turned to the box's centre and a "
                      "symmetric FOV, the focus image resampled into it");

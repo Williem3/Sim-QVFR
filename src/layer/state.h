@@ -129,9 +129,10 @@ struct Experiment {
     // [experiment] focus_layer_turned=1: ACE's focus layer submitted as ACC's is, a pose turned to the box's centre with
     // a symmetric FOV around it, the off-axis focus image resampled into that frustum (FocusLayerPS's region path).
     bool focusLayerTurned = false;
-    // [experiment] focus_layer_even_rows=1: the periphery layer's rect an even number of rows (an odd height loses its
-    // bottom row and the down tangent moves up by that row), for a runtime that aligns a layer's rect to even rows.
-    bool focusLayerEvenRows = false;  // [experiment] focus_layer_trace=1: the wobble trace at the 600th frame (views4_submit)
+    // [experiment] focus_layer_even_rows (default 1): the periphery layer's rect an even number of rows (an odd height
+    // loses its bottom row and the down tangent moves up by that row): with ACE's odd 833 rows a Pimax showed a step and
+    // a wobble at the focus layer's edge (Willie's T4 run, 2026-12-09), gone at 832.
+    bool focusLayerEvenRows = true;  // [experiment] focus_layer_trace=1: the wobble trace at the 600th frame (views4_submit)
     // focus_layer_alpha as the ini last gave it (-1 unset; live_apply on the ini worker): a live change of the key (the
     // headset menu's Focus layer edge) applies, a Ctrl+Alt+A pick holds until the key itself changes.
     int focusLayerAlphaIni = -1;
