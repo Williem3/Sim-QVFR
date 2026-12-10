@@ -1,6 +1,5 @@
 // views4: composing the game's four views into the eyes' images, on D3D12 (D3D11: views4_d3d11.cpp), and submitting them.
 #include <algorithm>
-#include <initializer_list>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -598,23 +597,6 @@ static void replay_focus_chain(XrSession session) {
     info.sampleCount = info.faceCount = info.arraySize = info.mipCount = 1;
     info.width = quad.focusWantW;
     info.height = quad.focusWantH;
-    // Kept apart from ACE's eye image's size: a focus swapchain within a texel of it (4152x1666, then 2076x1666 per eye,
-    // against ACE's 4152x1667) was drawn by Pimax with the periphery's live region scale once that shrank (its focus
-    // squeezed into the top left, 2026-12-09 L1-40 runs); 3860x1550 (focus density 120) stayed right. The views' rects
-    // stay their size (the rest of the image unused, alpha 0).
-    constexpr uint32_t kApart = 128;
-    const auto apart = [](uint32_t v, std::initializer_list<uint32_t> others) {
-        for (uint32_t o : others)
-            if (o && v < o + kApart && v + kApart > o)
-                v = o + kApart;
-        return v;
-    };
-    info.width = apart(info.width, {quad.appW, quad.appW / 2});
-    info.height = apart(info.height, {quad.appH});
-    if (info.width != quad.focusWantW || info.height != quad.focusWantH)
-        logf("views4 d3d12: focus_layer: focus swapchains %ux%u instead of %ux%u, apart from ACE's eye image %ux%u (a "
-             "runtime mixed up near-equal sizes)",
-             info.width, info.height, quad.focusWantW, quad.focusWantH, quad.appW, quad.appH);
     uint32_t count = 0;
     for (int e = 0; e < 2; ++e) {
         XrSwapchain chain = XR_NULL_HANDLE;
