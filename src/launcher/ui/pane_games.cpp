@@ -425,6 +425,29 @@ Card cpu_card() {
     return c;
 }
 
+// Composer: how the focus area reaches the headset, per game ([quad] focus_layer_on is a per-game key, so each game keeps
+// its own choice). Off by default: blended into one picture by Sim-QVFR. On: the focus area as a layer of its own that
+// the headset places (layer/config.cpp). Only the games the layer lets use it (ACE and ACC in this release); it had
+// trouble on runtimes other than Pimax's, so a player turns it on per game where it works for them.
+bool composer_game_shown() {
+    const std::wstring id = games::wide_id(games::launcher_game());
+    return id == L"ace" || id == L"acc";
+}
+
+Card composer_card() {
+    Card c{Tab::Game, tr(L"Composer"), Applies::NextLaunch};
+    c.body = [](Body& b) {
+        b.toggle(kFocusLayerToggle, tr(L"Focus as its own layer"), app.s.focusLayer,
+                 tr(L"The headset places the sharp focus area over the periphery itself, which saves GPU time. Off: "
+                    L"Sim-QVFR blends them into one picture, as before. Frame generation and the helmet overlay switch "
+                    L"back to the blended picture on their own."));
+        b.note(tr(L"For this game only, off by default. On some headsets (outside Pimax’s software) the focus area can "
+                  L"sit in the wrong place or show a coloured edge: turn it off again if you see that."));
+    };
+    c.reset = [](Settings& s) { s.focusLayer = Settings{}.focusLayer; };
+    return c;
+}
+
 // Sim-QVFR's frame generation (LMU and ACE, layer/framegen.h), on the Picture tab (picture.cpp, after the upscaler's
 // cards): on (the next launch), Automatic or Fixed 2x and Automatic's two settings (live; the headset menu's Game page
 // has them too). The things that keep it off said, as the layer's FramegenBlock has them.
@@ -494,6 +517,11 @@ bool game_core_card(const std::string& id, Card& out) {
         out = help_card();
     else if (id == "cpu")
         out = cpu_card();
+    else if (id == "composer") {
+        if (!composer_game_shown())
+            return false;
+        out = composer_card();
+    }
     else if (id == "diagnostics")
         out = diagnostics_card();
     else if (id == "openxr_layers")
