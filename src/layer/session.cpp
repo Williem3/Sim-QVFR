@@ -370,7 +370,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         v4d3d11.padGradeFailed = false;
         v4d3d11.padGradeRetry = 0;
         v4d3d11.padGradeLogged = false;
-        v4d3d11.gradeLayerLogged = false;
+        v4d3d11.gradeLayerSaid = 0;
         v4d3d11.gradeState = 0;
         if (v4d3d11.padded)
             logf("native quad views: %llu frames with views 0-1 padded out to the runtime's eyes (%llu of them without "
@@ -415,12 +415,14 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         quad.focusImages.clear();
         quad.focusPending = {};
         quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
-        quad.focusFailed = quad.v4Layered = quad.outDeferred = false;
+        quad.focusFailed = quad.v4Layered = quad.outDeferred = quad.outFailed = quad.outHelmetWas = false;
+        quad.outTries = 0;
         quad.upChain = XR_NULL_HANDLE;  // (destroyed with its session, or with the eye chain below)
         quad.upImages.clear();
         quad.upPending = {};
         quad.upW = quad.upH = quad.upWantW = quad.upWantH = 0;
-        quad.upFailed = quad.layerPeripheryOwn = false;
+        quad.upFailed = quad.layerPeripheryOwn = quad.layerGradeWanted = false;
+        quad.layerGradeState = 0;
         quad.appImages.clear();
         quad.outImages.clear();
         quad.fgEyes.clear();
@@ -654,6 +656,8 @@ void quad_adopt_chain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
 bool quad_output_chain() {
     if (quad.outChain)
         return true;
+    if (quad.outFailed)
+        return false;  // (failed: tried again at the next helmet-on, replay_compose)
     XrSwapchain outChain = XR_NULL_HANDLE;
     XrResult r = next.CreateSwapchain(quad.outSession, &quad.outInfo, &outChain);
     uint32_t count = 0;
@@ -664,11 +668,19 @@ bool quad_output_chain() {
         r = next.EnumerateSwapchainImages(outChain, count, &count,
                                           reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
     if (XR_FAILED(r)) {
-        logf("quad: output swapchain %ux%u failed (%d); %s", quad.outInfo.width, quad.outInfo.height, r,
-             quad.outDeferred ? "this frame goes out as ACE drew it" : "quad pipeline off");
         if (outChain)
             next.DestroySwapchain(outChain);
-        quad.outDeferred = false;  // tried once: not again
+        if (!quad.outDeferred) {
+            logf("quad: output swapchain %ux%u failed (%d); quad pipeline off", quad.outInfo.width, quad.outInfo.height, r);
+            return false;
+        }
+        // focus_layer (deferred): only the composed frames are lost (the helmet's look); the focus layer goes on.
+        quad.outFailed = true;
+        ++quad.outTries;
+        logf("quad: output swapchain %ux%u failed (%d; try %d of %d, low video memory?); the focus layer goes on without "
+             "the helmet's look%s",
+             quad.outInfo.width, quad.outInfo.height, r, quad.outTries, kOutChainTries,
+             quad.outTries < kOutChainTries ? ", tried again when the helmet is next turned on" : ", not tried again this session");
         return false;
     }
     quad.outChain = outChain;
@@ -842,12 +854,14 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
             quad.focusImages.clear();
             quad.focusPending = {};
             quad.focusW = quad.focusH = quad.focusWantW = quad.focusWantH = 0;
-            quad.focusFailed = quad.v4Layered = quad.outDeferred = false;
+            quad.focusFailed = quad.v4Layered = quad.outDeferred = quad.outFailed = quad.outHelmetWas = false;
+            quad.outTries = 0;
         quad.upChain = XR_NULL_HANDLE;  // (destroyed with its session, or with the eye chain below)
         quad.upImages.clear();
         quad.upPending = {};
         quad.upW = quad.upH = quad.upWantW = quad.upWantH = 0;
-        quad.upFailed = quad.layerPeripheryOwn = false;
+        quad.upFailed = quad.layerPeripheryOwn = quad.layerGradeWanted = false;
+        quad.layerGradeState = 0;
             quad.appImages.clear();
             quad.outImages.clear();
             quad.fgEyes.clear();

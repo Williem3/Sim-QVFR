@@ -108,7 +108,10 @@ public:
     // focus_layer_periphery_upscale: each eye's region src[e] (u0, v0, du, dv of the outer copy capture_outer made) drawn
     // enlarged into dst[e] (x, y, w, h) of 	arget (a kHelmetLayerFormat swapchain image in RENDER_TARGET state),
     // Catmull-Rom (UpscalePS).
-    bool draw_periphery_upscale(ID3D12Resource* target, const float (&src)[2][4], const int (&dst)[2][4]);
+    // `grade` (colour correction, color_grade_constants'; 0 or null: off): the periphery graded as it is drawn, so it
+    // matches the graded focus layer.
+    bool draw_periphery_upscale(ID3D12Resource* target, const float (&src)[2][4], const int (&dst)[2][4],
+                                const float (*grade)[3] = nullptr);
     // The helmet's pieces: HelmetPieceSet (helmet_pieces.h); a load stalls the GPU once.
     // The helmet's light for the log (HelmetPieceSet): copied at the next composition with the helmet on.
     void request_light() override { lightWanted_ = true; }

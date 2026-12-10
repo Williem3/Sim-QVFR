@@ -781,11 +781,13 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     }
     // Native quad views: the periphery padded out to the runtime's eyes with the FOV crop (issue 29), and drawn graded
     // with colour correction. First, so the focus views are graded only when the periphery was: the two always match.
-    // With focus_layer alone the runtime shows the game's own periphery, so neither is graded.
+    // With focus_layer on separate views (LMU) and colour correction on, the periphery is copied into the pad chain too
+    // (as rendered, never padded: no FOV crop without native quad views) only to be graded there; without colour
+    // correction the runtime shows the game's own periphery, as before.
     // Under quad.mutex (v4d3d11_compose): the device read here, not inside (a second lock of it threw: issue 29).
     // Eye columns (ACC): the periphery copied into a chain of its own (graded there with colour correction), never
     // submitted out of the game's image with the focus views right below it.
-    const bool ownPeriphery = nativeQuad.active || !separate;
+    const bool ownPeriphery = nativeQuad.active || !separate || drawn[0].color[0] > 0;
     const bool wantGrade = ownPeriphery && drawn[0].color[0] > 0;
     bool graded = false;
     const bool padded = ownPeriphery && v4d3d11_pad_periphery(session, displayTime, periphery, sessionGraphics.d3d11,
@@ -798,10 +800,15 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     if (!graded)
         for (EyeComposition& d : drawn)
             std::memset(d.color, 0, sizeof(d.color));
-    v4d3d11.gradeState = wantGrade ? (graded ? 0 : 1) : eyes[0].color[0] > 0 && !ownPeriphery ? 2 : 0;
-    if (eyes[0].color[0] > 0 && !ownPeriphery && !v4d3d11.gradeLayerLogged) {
-        v4d3d11.gradeLayerLogged = true;
-        log_line("views4 d3d11: focus_layer: colour correction isn't applied (the runtime shows the game's own periphery)");
+    v4d3d11.gradeState = wantGrade && !graded ? 1 : 0;
+    // Colour correction's state, logged when it changes (the trail for "the colours don't match / aren't applied").
+    const int gradeSay = !wantGrade ? 0 : graded ? 1 : 2;
+    if (gradeSay != v4d3d11.gradeLayerSaid) {
+        v4d3d11.gradeLayerSaid = gradeSay;
+        static const char* const kGradeSaid[] = {
+            "off", "on: the periphery graded in its copy (pad chain), the focus views too",
+            "on, not this frame: the periphery's graded copy failed or isn't ready; neither layer graded"};
+        logf("views4 d3d11: focus_layer: colour correction %s", kGradeSaid[gradeSay]);
     }
     const bool ok = v4d3d11.compositor.draw_focus_layer(views, v4d3d11.focusImages[index], drawn, rects);
     if (ok && experiment.d3d11CaptureFrame) {  // the focus layer as the runtime gets it (alpha not kept in the PNG)

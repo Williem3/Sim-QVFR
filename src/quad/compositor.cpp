@@ -497,7 +497,8 @@ bool QuadCompositor::draw_focus_layer(ID3D12Resource* focusImage, D3D12_RESOURCE
     return submit(*slot);
 }
 
-bool QuadCompositor::draw_periphery_upscale(ID3D12Resource* target, const float (&src)[2][4], const int (&dst)[2][4]) {
+bool QuadCompositor::draw_periphery_upscale(ID3D12Resource* target, const float (&src)[2][4], const int (&dst)[2][4],
+                                            const float (*grade)[3]) {
     if (!ready_ || !outerValid_ || !upscalePipeline_ || !target)
         return false;
     const UINT slotIndex = slotIndex_ % kSlots;
@@ -523,6 +524,9 @@ bool QuadCompositor::draw_periphery_upscale(ID3D12Resource* target, const float 
         float constants[kConstants] = {};
         for (int i = 0; i < 4; ++i)
             constants[20 + i] = src[eye][i];  // outerSrc
+        if (grade)
+            for (int i = 0; i < 3; ++i)
+                constants[60 + i] = (*grade)[i];  // the shader's grade (color_grade)
         const D3D12_VIEWPORT vp{static_cast<float>(dst[eye][0]), static_cast<float>(dst[eye][1]),
                                 static_cast<float>(dst[eye][2]), static_cast<float>(dst[eye][3]), 0, 1};
         const D3D12_RECT scissor{dst[eye][0], dst[eye][1], dst[eye][0] + dst[eye][2], dst[eye][1] + dst[eye][3]};

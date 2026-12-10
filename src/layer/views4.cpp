@@ -174,16 +174,32 @@ void framegen_record(uint32_t index, const EyeComposition (&eyes)[2]) {
 // texel for texel into the focus chain (FocusLayerPS, the feather in alpha per focus_layer_alpha), the periphery left in
 // ACE's own image (its live region), nothing composed at native size. True: this frame goes out as two layers
 // (views4_submit); false: composed as without focus_layer (the chain not made yet, the helmet on, a failure).
+// focus_layer_periphery_upscale as it applies (percent, 0 off): with colour correction on, at least 100 (the same pass
+// at 1x, graded), so the runtime never shows ACE's own ungraded periphery next to a graded focus.
+static int periphery_upscale_percent() {
+    if (experiment.focusLayerUpscale > 0)
+        return experiment.focusLayerUpscale;
+    return quad.layerGradeWanted ? 100 : 0;
+}
+
 bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_RESOURCE_STATES focusState,
                         const EyeComposition (&eyes)[2], float eyeX, float eyeY) {
     if (!experiment.focusLayer || quad.focusFailed)
         return false;
     if (eyes[0].helmet > 0 || eyes[1].helmet > 0) {
-        if (!quad.layerHelmetLogged) {
-            quad.layerHelmetLogged = true;
-            log_line("views4 d3d12: focus_layer: the helmet is on: composed as without focus_layer while it is");
+        if (!quad.outFailed) {
+            if (!quad.layerHelmetLogged) {
+                quad.layerHelmetLogged = true;
+                log_line("views4 d3d12: focus_layer: the helmet is on: composed as without focus_layer while it is");
+            }
+            return false;
         }
-        return false;
+        // Its output chain couldn't be made (quad_output_chain, logged): the focus layer still, without the helmet.
+        if (!quad.layerHelmetSkipLogged) {
+            quad.layerHelmetSkipLogged = true;
+            log_line("views4 d3d12: focus_layer: the helmet is on but its output chain failed: the focus layer without "
+                     "the helmet's look");
+        }
     }
     const D3D12_RESOURCE_DESC fd = focusImage->GetDesc();
     const uint32_t fw = static_cast<uint32_t>(fd.Width / 2), fh = fd.Height;
@@ -211,8 +227,8 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
         quad.layerFocusRect[e][2] = static_cast<int>(fw);
         quad.layerFocusRect[e][3] = static_cast<int>(fh);
         // FocusLayerPS (as views4_d3d11's v4d3d11_layered): viewTan.x 1, the edge fade, the focus view's texels per
-        // display pixel (sharpened above 1.25), the alpha mode in its tens. The periphery is ACE's own: never graded,
-        // so neither is the focus.
+        // display pixel (sharpened above 1.25), the alpha mode in its tens. Colour correction (d.color) kept only if the
+        // periphery is graded this frame (below).
         const float edge = experiment.focusLayerEdge;
         const double boxTan = d.focusTan[1] - d.focusTan[0], outerTan = d.outerTan[1] - d.outerTan[0];
         const double displayPx = outerTan > 0 ? static_cast<double>(quad.nativeW) * boxTan / outerTan : 0;
@@ -221,7 +237,6 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
         d.viewTan[2] = displayPx > 0 ? static_cast<float>(fw / displayPx) : 0;
         d.viewTan[3] = edge + 10.0f * static_cast<float>(alphaMode);
         std::memset(d.regionTan, 0, sizeof(d.regionTan));
-        std::memset(d.color, 0, sizeof(d.color));
         if (experiment.focusLayerTurned) {
             // As ACC's: the layer's frame turned (yaw, then pitch) to the box's centre, a symmetric FOV around it
             // covering the box's corners; FocusLayerPS's region path takes each texel's direction in that frame into
@@ -250,10 +265,6 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
         std::memcpy(quad.layerFocusTan[e], d.focusTan, sizeof(d.focusTan));
         std::memcpy(quad.layerOuterTan[e], d.outerTan, sizeof(d.outerTan));
     }
-    if (drawn[0].color[0] == 0 && eyes[0].color[0] > 0 && !quad.layerGradeLogged) {
-        quad.layerGradeLogged = true;
-        log_line("views4 d3d12: focus_layer: colour correction isn't applied (the runtime shows ACE's own periphery)");
-    }
     images->gpu_scope(true);
     // Modes 0-6 blend into the focus layer's edge from a copy of the periphery (FocusLayerPS's outerTex: ACE's image,
     // the live region per eye as composing reads it); 7-8 (the runtime's own blend, the default) need none. Ctrl+Alt+A
@@ -268,19 +279,14 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
              alphaMode < 7 ? (outerOk ? "the periphery copied each frame for the edge's blend" : "the periphery's copy failed")
                            : "the focus alone (no periphery copy)");
     }
-    const bool ok = outerOk && quad.compositor.draw_focus_layer(focusImage, focusState, quad.focusImages[index], drawn,
-                                                                quad.layerFocusRect);
     images->gpu_scope(false);
-    next.ReleaseSwapchainImage(quad.focusChain, &release);
-    if (!outerOk)
+    if (!outerOk) {
+        next.ReleaseSwapchainImage(quad.focusChain, &release);
         return false;  // (this frame only: composed as without focus_layer)
-    if (!ok) {
-        log_line("views4 d3d12: focus_layer: the focus layer failed; composed as without focus_layer from now on");
-        quad.focusFailed = true;
-        return false;
     }
-    // The periphery: each eye's live region of ACE's image, packed from its left (the live periphery draws eye 1 at
-    // its region's width, replay_probe's copies too).
+    // The periphery first, so the focus views are graded only when it was (colour correction: the two always match):
+    // each eye's live region of ACE's image, packed from its left (the live periphery draws eye 1 at its region's width,
+    // replay_probe's copies too).
     const D3D12_RESOURCE_DESC ad = quad.appImages[quad.appAcquired]->GetDesc();
     const int halfW = static_cast<int>(ad.Width / 2);
     const int lw = std::clamp(static_cast<int>(std::lround(halfW * eyeX)), 1, halfW);
@@ -288,9 +294,13 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
     for (int e = 0; e < 2; ++e)
         quad.layerOuterRect[e] = {{e * lw, 0}, {lw, lh}};
     quad.layerPeripheryOwn = false;
-    if (experiment.focusLayerUpscale > 0 && !quad.upFailed) {
+    // Colour correction: the periphery can't be ACE's own image (the runtime would show it ungraded), so it goes through
+    // the upscale pass (at 1x unless focus_layer_periphery_upscale asks more), graded there (UpscalePS).
+    quad.layerGradeWanted = eyes[0].color[0] > 0;
+    bool graded = false;
+    if (periphery_upscale_percent() > 0 && !quad.upFailed) {
         // focus_layer_periphery_upscale: the periphery enlarged by our pass into its own chain (made at xrEndFrame)
-        const double k = experiment.focusLayerUpscale / 100.0;
+        const double k = periphery_upscale_percent() / 100.0;
         const uint32_t uw = static_cast<uint32_t>(std::lround(lw * k)), uh = static_cast<uint32_t>(std::lround(lh * k));
         if (!quad.upChain || uw > quad.upW || uh > quad.upH) {
             quad.upWantW = std::max(uw, quad.upW);
@@ -316,25 +326,53 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
                 }
                 images->gpu_scope(true);
                 const bool up = (alphaMode < 7 || quad.compositor.capture_outer(quad.appImages[quad.appAcquired])) &&
-                                quad.compositor.draw_periphery_upscale(quad.upImages[upIndex], src, dst);
+                                quad.compositor.draw_periphery_upscale(quad.upImages[upIndex], src, dst,
+                                                                       quad.layerGradeWanted ? &eyes[0].color : nullptr);
                 images->gpu_scope(false);
                 next.ReleaseSwapchainImage(quad.upChain, &upRelease);
                 if (up) {
                     for (int e = 0; e < 2; ++e)
                         quad.layerOuterRect[e] = {{dst[e][0], 0}, {dst[e][2], dst[e][3]}};
                     quad.layerPeripheryOwn = true;
+                    graded = quad.layerGradeWanted;
                     static bool said = false;
                     if (!said) {
                         said = true;
                         logf("views4 d3d12: focus_layer: the periphery enlarged %.2fx by our pass: %dx%d of ACE's image -> "
-                             "%ux%u per eye (Catmull-Rom), submitted from our own chain",
-                             k, lw, lh, uw, uh);
+                             "%ux%u per eye (Catmull-Rom), submitted from our own chain%s",
+                             k, lw, lh, uw, uh,
+                             experiment.focusLayerUpscale > 0 ? ""
+                                                              : " (colour correction: graded there, the focus views too)");
                     }
                 }
             } else if (got == XR_SUCCESS) {
                 next.ReleaseSwapchainImage(quad.upChain, &upRelease);
             }
         }
+    }
+    // Colour correction's state, logged when it changes (the trail for "the colours don't match / aren't applied").
+    const int gradeState = !quad.layerGradeWanted ? 0 : graded ? 1 : quad.upFailed ? 3 : 2;
+    if (gradeState != quad.layerGradeState) {
+        quad.layerGradeState = gradeState;
+        static const char* const kGradeSaid[] = {
+            "off",
+            "on: the periphery graded in our periphery pass, the focus views too",
+            "on, not this frame: the periphery's chain isn't ready (made at xrEndFrame); neither layer graded till it is",
+            "OFF for the session: the periphery's chain failed (see above); neither layer graded"};
+        logf("views4 d3d12: focus_layer: colour correction %s", kGradeSaid[gradeState]);
+    }
+    if (!graded)
+        for (EyeComposition& d : drawn)
+            std::memset(d.color, 0, sizeof(d.color));
+    images->gpu_scope(true);
+    const bool ok = quad.compositor.draw_focus_layer(focusImage, focusState, quad.focusImages[index], drawn,
+                                                     quad.layerFocusRect);
+    images->gpu_scope(false);
+    next.ReleaseSwapchainImage(quad.focusChain, &release);
+    if (!ok) {
+        log_line("views4 d3d12: focus_layer: the focus layer failed; composed as without focus_layer from now on");
+        quad.focusFailed = true;
+        return false;
     }
     // focus_layer_even_rows: an even periphery rect, the down tangent moved up by the row left off (its FOV then still
     // spans the rect's texels exactly)
@@ -454,14 +492,30 @@ void replay_compose() {
     quad.layerBox[0] = box;
     quad.layerBox[1] = boxY;
     ++quad.composeFrames;
+    // The helmet turned on again after its output chain failed (low VRAM): one more try at it (up to kOutChainTries a
+    // session), since memory may have been freed since.
+    const bool helmetOn = eyes[0].helmet > 0 || eyes[1].helmet > 0;
+    if (helmetOn && !quad.outHelmetWas && quad.outFailed && quad.outTries < kOutChainTries) {
+        quad.outFailed = false;
+        quad.layerHelmetSkipLogged = false;
+        logf("quad: the helmet is on again: its output chain tried again (try %d of %d)", quad.outTries + 1,
+             kOutChainTries);
+    }
+    quad.outHelmetWas = helmetOn;
     if (replay_focus_layer(images, focusImage, focusState, eyes, eyeX, eyeY))
         return;  // two layers this frame: nothing composed at native size
     if (!quad.outChain) {
         // focus_layer without its output chain: made now only for a frame that must be composed (the helmet on, the
         // focus layer failed or off); until its own swapchain is made (a frame or two), ACE's eyes go out as drawn.
-        const bool compose = quad.focusFailed || !experiment.focusLayer || eyes[0].helmet > 0 || eyes[1].helmet > 0;
-        if (!compose || !quad_output_chain())
+        const bool compose = quad.focusFailed || !experiment.focusLayer || helmetOn;
+        if (!compose)
             return;
+        if (!quad_output_chain()) {
+            // Failed just now (quad.outFailed): this frame already as the focus layer, without the helmet's look.
+            if (quad.outFailed)
+                replay_focus_layer(images, focusImage, focusState, eyes, eyeX, eyeY);
+            return;
+        }
     }
     views4_output_density(quad.outDensity, "replay compose");
     uint32_t outIndex = 0;
@@ -525,7 +579,7 @@ void replay_compose() {
 // focus_layer_periphery_upscale's chain (under quad.mutex, at xrEndFrame): made at the size replay_focus_layer asked
 // for, again larger when that grows. Fails once: the periphery as ACE drew it.
 static void replay_upscale_chain(XrSession session) {
-    if (!experiment.focusLayerUpscale || quad.upFailed || !quad.upWantW || !quad.upWantH)
+    if (!periphery_upscale_percent() || quad.upFailed || !quad.upWantW || !quad.upWantH)
         return;
     if (quad.upChain && quad.upWantW <= quad.upW && quad.upWantH <= quad.upH)
         return;
