@@ -20,6 +20,7 @@
 #include "xr.h"
 #include "layer/xr_clock.h"
 #include "layer/layer.h"
+#include "layer/mirror.h"
 
 namespace simqvfr::layer {
 
@@ -506,6 +507,10 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         d.EndFrame = timedEndFrameBelow;
         d.LocateViews = timedLocateViewsBelow;
     }
+    // The clean mirror (layer/mirror.h): the calls below this layer wrapped, so it sees the final images whoever
+    // submits them (the game, or the layer's own output chains).
+    if (ok)
+        mirror_wrap_dispatch(d);
     next = ok ? d : Dispatch{gipa};
     if (!ok)
         log_line("missing downstream functions; pass-through only");

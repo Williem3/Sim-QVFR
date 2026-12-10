@@ -315,6 +315,7 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b, 
     }
     on_off(I18N(L"Main thread’s own core"), a.cpuIsolateMain, b.cpuIsolateMain);  // CPU boost: the main thread's frame time
     on_off(I18N(L"Turbo mode"), a.turbo, b.turbo);
+    on_off(I18N(L"Streaming mirror"), a.mirror.on, b.mirror.on);
     return out;
 }
 

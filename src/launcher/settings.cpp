@@ -118,6 +118,7 @@ Settings load_settings(const std::wstring& ini) {
     s.cropOuter = ini_int(f, kCropOuter);
     s.cropInner = ini_int(f, kCropInner);
     s.helmet = read_helmet_settings(ini.c_str());
+    s.mirror = read_mirror_settings(f);
     s.hotkeys = read_hotkeys(ini.c_str());
     return s;
 }
@@ -144,6 +145,7 @@ Settings restored_defaults(const Settings& current) {
     s.updateAsked = current.updateAsked;
     s.updateSkip = current.updateSkip;
     s.closeToTray = current.closeToTray;  // the launcher's own window, not the picture
+    s.mirror = current.mirror;            // the streaming mirror: not the picture either
     s.trayOnGameStart = current.trayOnGameStart;
     s.trayHintShown = current.trayHintShown;
     s.hiddenGames = current.hiddenGames;
@@ -200,6 +202,20 @@ bool save_settings(const std::wstring& ini, const Settings& in) {
     for (int i = 0; i < kDevSwitchCount; ++i)  // the Developer tab's (at the next launch; [launcher] developer is the user's)
         ok &= write(ini, kDevSwitches[i].section, kDevSwitches[i].key, n(s.dev[i]));
     return save_live_settings(ini, s) && ok;
+}
+
+// [mirror] (quad/mirror_settings.h's keys and ranges): the layer re-reads them twice a second.
+static bool write_mirror_settings(const std::wstring& ini, const MirrorSettings& m) {
+    const auto n = [](int v) { return std::to_wstring(v); };
+    bool ok = true;
+    ok &= write(ini, kMirrorEnabled, m.on ? L"1" : L"0");
+    ok &= write(ini, kMirrorWindow, m.window ? L"1" : L"0");
+    ok &= write(ini, kMirrorSpout, m.spout ? L"1" : L"0");
+    ok &= write(ini, kMirrorEye, n(kMirrorEye.clamp(m.eye)));
+    ok &= write(ini, kMirrorFov, n(kMirrorFov.clamp(m.fov)));
+    ok &= write(ini, kMirrorFeedWidth, n(kMirrorFeedWidth.clamp(m.feedWidth) & ~1));
+    ok &= write(ini, kMirrorUnormSrgb, m.unormSrgb ? L"1" : L"0");
+    return ok;
 }
 
 bool save_live_settings(const std::wstring& ini, const Settings& in) {
@@ -259,6 +275,7 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write_osd_placement(ini.c_str(), s.osd);
     ok &= write_clock_placement(ini.c_str(), s.clock);
     ok &= write_hotkeys(ini.c_str(), s.hotkeys);
+    ok &= write_mirror_settings(ini, s.mirror);
     return ok;
 }
 
@@ -287,6 +304,8 @@ bool per_game_key(const std::wstring& section, const std::wstring& key) {
         if (section == d.section && key == d.key)
             return false;
     if (section == L"mods" || section.rfind(L"mod_", 0) == 0)  // mod approvals and mods' own settings: shared
+        return false;
+    if (section == L"mirror")  // the streaming mirror (Settings > Streaming): one choice for every game
         return false;
     return !(section == L"menu" || section == L"osd" || section == L"clock" || section == L"hotkeys" || section == L"launcher" ||
              section == L"profiles" || (section == L"experiment" && (key == L"cpu_profile" || key == L"d3d11_capture_hotkey")) ||

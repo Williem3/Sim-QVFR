@@ -23,6 +23,7 @@ std::wstring panel_title(PanelKind kind) {
     case PanelKind::Profiles: return tr(L"Manage profiles");
     case PanelKind::About: return tr(L"About");
     case PanelKind::Settings: return tr(L"Settings");
+    case PanelKind::Streaming: return tr(L"Streaming");
     default: return L"";
     }
 }
@@ -34,6 +35,7 @@ float panel_content(PanelKind kind, float x, float y, float w, bool draw) {
     case PanelKind::Profiles: return profiles_pane(x, y, w, draw);
     case PanelKind::About: return about_pane(x, y, w, draw);
     case PanelKind::Settings: return settings_pane(x, y, w, draw);
+    case PanelKind::Streaming: return streaming_pane(x, y, w, draw);
     default: return 0;
     }
 }
@@ -90,9 +92,9 @@ void close_panel() {
 void panel_overlay() {
     if (app.panel == PanelKind::None)
         return;
-    // The Settings panel (Settings, its Mods): buttons and links with a clear hover (controls.h StrongHover).
+    // The Settings panel (Settings, its Mods) and Streaming: buttons and links with a clear hover (controls.h StrongHover).
     std::optional<StrongHover> clearHover;
-    if (app.panel == PanelKind::Settings)
+    if (app.panel == PanelKind::Settings || app.panel == PanelKind::Streaming)
         clearHover.emplace();
     Canvas& cv = app.canvas;
     const float W = cv.width(), H = cv.height();
