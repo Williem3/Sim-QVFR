@@ -50,13 +50,14 @@ float about_pane(float x, float y, float w, bool draw) {
         button(kSupport, {x, y + h, bw, t::kControlHeight}, supportLabel, Btn::Support, kIconHeart);
     h += t::kControlHeight + t::kSpace6;
     // (The launcher's language is in Settings, with the app's other settings: pane_mods.cpp settings_pane.)
-    // Updates (update_check.h): the start-up switch, then where the last check stands with Check now and Download.
+    // Updates (update_check.h): the start-up window's switch, then where the last check stands with Check now and Download.
     Row autoCheck;
-    const std::wstring autoDesc = tr(L"Asks GitHub for the newest Sim-QVFR release when the launcher starts. Nothing else "
-                                     L"is sent, and nothing downloads by itself.");
+    const std::wstring autoDesc = tr(L"The launcher always asks GitHub for the newest Sim-QVFR and mod releases when it "
+                                     L"starts, and shows them here and in Settings. With this on, a window also tells you "
+                                     L"when one is found. Nothing else is sent, and nothing downloads by itself.");
     autoCheck.fullHeight = [autoDesc](float width) { return checkbox_height(autoDesc, width); };
     autoCheck.full = [autoDesc](const Rect& r) {
-        checkbox(kUpdateCheck, r, app.s.updateCheck, tr(L"Check for updates when the launcher starts"), autoDesc);
+        checkbox(kUpdateCheck, r, app.s.updateCheck, tr(L"Tell me about updates when the launcher starts"), autoDesc);
     };
     Row status;
     const std::wstring mine = widen(SIM_QVFR_VERSION);
