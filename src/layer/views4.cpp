@@ -25,6 +25,7 @@
 #include "xr.h"
 #include "dev_build.h"
 #include "layer/layer.h"
+#include "layer/mirror.h"
 #include "layer/views4_internal.h"
 
 namespace simqvfr::layer {
@@ -601,6 +602,7 @@ static void replay_focus_chain(XrSession session) {
         return;
     }
     quad.focusChain = chain;
+    mirror_focus_chain(chain);  // its layers are the focus the clean mirror stacks (layer/mirror.h)
     quad.focusImages.clear();
     for (const auto& image : images)
         quad.focusImages.push_back(image.texture);

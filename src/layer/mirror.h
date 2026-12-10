@@ -24,5 +24,9 @@ void mirror_wrap_dispatch(Dispatch& d);
 // layerCreateSession / layerDestroySession.
 void mirror_session_created(const XrBaseInStructure* binding);
 void mirror_session_destroyed();
+// focus_layer: the layer's focus chain (views4: ACE's D3D12 path, the D3D11 compositor's), made through the wrapped
+// xrCreateSwapchain. Its quads (focus_layer=2) are then the focus the mirror stacks over the periphery, never taken for
+// a helmet's or an overlay's.
+void mirror_focus_chain(XrSwapchain chain);
 
 }  // namespace simqvfr::layer

@@ -21,6 +21,7 @@
 
 #include "log.h"
 #include "quad/mirror_crop.h"
+#include "quad/mirror_focus.h"
 #include "quad/mirror_settings.h"
 #include "layer/layer.h"
 #include "layer/spout_sender.h"
@@ -78,6 +79,7 @@ struct ChainInfo {
     uint32_t released = UINT32_MAX;            // the image index last released (what an xrEndFrame shows)
     std::vector<void*> images;                 // ID3D11Texture2D* or ID3D12Resource*, the runtime's
     bool enumerated = false;
+    bool focus = false;  // the layer's focus_layer chain (mirror_focus_chain): its quads are the focus, not a helmet's
 };
 
 // Where an eye's final image sat the last time a chain was submitted with it (the first projection layer the runtime
@@ -107,9 +109,22 @@ struct Real {  // the runtime's functions the wrappers call
     PFN_xrEndFrame EndFrame = nullptr;
 } real;
 
-std::mutex chainsMutex;  // chains, eyeSubs
+// The focus layer (focus_layer=1: a second projection layer, focus_layer=2: a quad per eye) over the wanted eye's base,
+// where it sat the last time a chain was submitted with it: its whole submitted rect is copied at the chain's release.
+enum class FocusKind { Projection, Quad };
+struct FocusSub {
+    XrRect2Di rect{};
+    uint32_t arrayIndex = 0;
+    FocusKind kind = FocusKind::Projection;
+    uint64_t lastFrame = 0;  // as EyeSub::lastFrame
+};
+
+std::mutex chainsMutex;  // chains, eyeSubs, focusSubs, focusPresent
 std::map<XrSwapchain, ChainInfo> chains;
 std::map<XrSwapchain, EyeSub> eyeSubs[2];
+std::map<XrSwapchain, FocusSub> focusSubs;  // the wanted eye's focus chains (frame generation: real and generated)
+bool focusPresent = false;  // the last xrEndFrame had a focus layer (mirror_focus_presence)
+std::atomic<bool> focusEver{false};  // a focus layer was seen this session (until then releases skip its half)
 uint64_t mirrorEndFrames = 0;  // xrEndFrame calls with a projection layer (under chainsMutex)
 std::atomic<uint64_t> staleReleases{0};  // releases of an eye chain not submitted lately: not copied
 
@@ -131,6 +146,11 @@ struct Published {  // under pubMutex
     LUID adapter{};
     bool adapterKnown = false;
     const char* api = "none";
+    // The focus slots (a pool of their own, made only once a focus layer is seen): grow-only as the base's.
+    uint32_t focusGeneration = 0;
+    uint32_t focusWidth = 0, focusHeight = 0;
+    DXGI_FORMAT focusFormat = DXGI_FORMAT_UNKNOWN, focusViewFormat = DXGI_FORMAT_UNKNOWN;
+    HANDLE focusSlots[kSlots]{};
 };
 std::mutex pubMutex;
 Published pub;
@@ -138,6 +158,24 @@ Published pub;
 std::atomic<uint64_t> latest{0};
 std::atomic<uint32_t> slotSize[kSlots]{};  // the crop each slot holds: width << 16 | height (the slots may be larger)
 HANDLE frameEvent = nullptr;  // set after each frame published
+
+// What the frame in base slot i stacks over it (written at its xrEndFrame before the fence signal, every frame: a frame
+// without a focus layer has hasFocus false, so a focus slot from before is never drawn). Geometry in the base eye's
+// view (quad/mirror_focus.h); the mirror's psf reads it as constants.
+struct FrameMeta {
+    uint64_t value = 0;  // the frame (fence value) it describes
+    bool hasFocus = false;
+    FocusKind kind = FocusKind::Projection;
+    uint32_t focusSlot = 0, focusGeneration = 0;
+    uint32_t focusW = 0, focusH = 0;  // the focus view's submitted rect, copied whole into its slot's top left
+    int blend = 0;                    // mirror_blend_mode
+    MirrorTan crop;                   // the mirror crop's tangent box in the base eye
+    float rotation[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // base eye -> focus view (Projection)
+    MirrorTan focusTan;                               // the focus view's tangents (Projection)
+    MirrorQuadInEye quad;                             // the quad in the base eye (Quad)
+};
+std::mutex metaMutex;
+FrameMeta meta[kSlots];
 
 // ---- the game's side ----
 
@@ -168,8 +206,26 @@ struct GameSide {  // under gameMutex (the game's release calls; session create 
     struct Pending {  // a copy made at a release, published at the xrEndFrame that submits that image
         uint32_t slot = 0, index = 0, arrayIndex = 0;
         XrRect2Di rect{};
+        MirrorBox box{};   // the crop copied (base copies), in the rect
+        MirrorFov fov{};   // the FOV it was cut for
     };
     std::map<XrSwapchain, Pending> pending;
+    // The focus slots: the focus view's whole submitted rect per frame, paired with the base's at xrEndFrame.
+    struct Focus {
+        uint32_t width = 0, height = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN, viewFormat = DXGI_FORMAT_UNKNOWN;
+        ComPtr<ID3D11Texture2D> t11[kSlots];
+        ComPtr<ID3D12Resource> t12[kSlots];
+        HANDLE handles[kSlots]{};
+        ComPtr<ID3D12CommandAllocator> allocators[kSlots];
+        uint64_t slotCopyValue[kSlots]{};
+        uint64_t slotValue[kSlots]{};  // the frame each holds (0: none, or a copy not attached)
+        uint32_t nextSlot = 0;
+        std::map<XrSwapchain, Pending> pending;
+        uint32_t generation = 0, remakes = 0;
+        bool broken = false, msaaLogged = false;
+        uint64_t copies = 0, missed = 0;  // stats since the last line
+    } focus;
     // the mirror's read fence, opened here
     uint32_t readGeneration = 0;
     ComPtr<ID3D11Fence> read11;
@@ -440,14 +496,17 @@ void game_stats(int64_t now) {
         return;
     logf("mirror: game side, last %.0f s: %llu copies at release, %llu published (submitted as the eye's final image), "
          "%llu dropped (released but not what the frame submitted), %llu skipped (no free slot: the mirror behind), "
-         "%llu not copied (a chain not submitted in the last %llu frames); copy CPU avg %.3f ms, max %.3f ms",
+         "%llu not copied (a chain not submitted in the last %llu frames); copy CPU avg %.3f ms, max %.3f ms; "
+         "%llu focus copies, %llu focus missed (a frame with a focus layer published with the periphery only)",
          ms_of(now - game.statsAt) / 1000.0, static_cast<unsigned long long>(game.copies),
          static_cast<unsigned long long>(game.published), static_cast<unsigned long long>(game.dropped),
          static_cast<unsigned long long>(game.noSlot),
          static_cast<unsigned long long>(staleReleases.exchange(0, std::memory_order_relaxed)),
          static_cast<unsigned long long>(kCopyWindowFrames),
-         game.copies ? ms_of(game.cpuTicks) / static_cast<double>(game.copies) : 0.0, ms_of(game.cpuMaxTicks));
+         game.copies ? ms_of(game.cpuTicks) / static_cast<double>(game.copies) : 0.0, ms_of(game.cpuMaxTicks),
+         static_cast<unsigned long long>(game.focus.copies), static_cast<unsigned long long>(game.focus.missed));
     game.copies = game.published = game.dropped = game.noSlot = 0;
+    game.focus.copies = game.focus.missed = 0;
     game.cpuTicks = game.cpuMaxTicks = 0;
     game.statsAt = now;
 }
@@ -619,7 +678,7 @@ void game_copy(XrSwapchain chain, uint32_t index) {
     }
     game.slotValue[slot] = 0;  // holds a copy not yet submitted
     slotSize[slot].store(box.width << 16 | box.height, std::memory_order_relaxed);
-    game.pending[chain] = {slot, info.acquired, sub.arrayIndex, rect};
+    game.pending[chain] = {slot, info.acquired, sub.arrayIndex, rect, box, f};
     const int64_t end = qpc_now();
     ++game.copies;
     game.cpuTicks += end - start;
@@ -627,12 +686,323 @@ void game_copy(XrSwapchain chain, uint32_t index) {
     game_stats(end);
 }
 
+// ---- the focus layer, on the game's side ----
+
+// The focus slots' textures freed (the caller holds gameMutex), the GPU done with their copies first (D3D12).
+void game_release_focus_slots() {
+    GameSide::Focus& f = game.focus;
+    if (game.api == Api::D3D12 && game.copyFence && game.copyValue &&
+        game.copyFence->GetCompletedValue() < game.copyValue) {
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (done && SUCCEEDED(game.copyFence->SetEventOnCompletion(game.copyValue, done)))
+            WaitForSingleObject(done, 1000);
+        if (done)
+            CloseHandle(done);
+    }
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        f.t11[i].Reset();
+        f.t12[i].Reset();
+        close_handle(f.handles[i]);
+        f.slotValue[i] = 0;
+    }
+    f.pending.clear();
+    f.width = f.height = 0;
+}
+
+// The focus slots for a whole focus rect of `w` x `h` (resource format `resource`, view `view`), as game_make_slots
+// makes the base's: grow-only, shared, the same guard against making them again and again. A failure turns the focus
+// off for the session (logged); the base mirror goes on.
+bool game_make_focus_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FORMAT view) {
+    GameSide::Focus& f = game.focus;
+    if (w <= f.width && h <= f.height && f.viewFormat == view)
+        return true;
+    if (f.viewFormat == view) {
+        w = std::max(w, f.width);
+        h = std::max(h, f.height);
+    }
+    if (++f.remakes > 16) {
+        logf("mirror: the focus slots were made %u times this session (last %ux%u format %d): the mirror shows the "
+             "periphery only for the rest of this session",
+             f.remakes - 1, w, h, static_cast<int>(view));
+        f.broken = true;
+        return false;
+    }
+    game_release_focus_slots();
+    HRESULT hr = S_OK;
+    if (game.api == Api::D3D12)
+        for (uint32_t i = 0; i < kSlots && SUCCEEDED(hr); ++i)
+            if (!f.allocators[i])
+                hr = game.d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.allocators[i]));
+    const DXGI_FORMAT family = typeless_of(resource != DXGI_FORMAT_UNKNOWN ? resource : view);
+    DXGI_FORMAT made = family;
+    for (int attempt = 0; attempt < 2 && SUCCEEDED(hr); ++attempt) {
+        made = attempt == 0 ? family : view;  // typeless first; some drivers share only typed textures
+        hr = S_OK;
+        for (uint32_t i = 0; i < kSlots && SUCCEEDED(hr); ++i) {
+            if (game.api == Api::D3D11) {
+                D3D11_TEXTURE2D_DESC d{};
+                d.Width = w;
+                d.Height = h;
+                d.MipLevels = d.ArraySize = 1;
+                d.Format = made;
+                d.SampleDesc.Count = 1;
+                d.Usage = D3D11_USAGE_DEFAULT;
+                d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+                d.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+                hr = game.d11->CreateTexture2D(&d, nullptr, &f.t11[i]);
+                ComPtr<IDXGIResource1> shared;
+                if (SUCCEEDED(hr))
+                    hr = f.t11[i].As(&shared);
+                if (SUCCEEDED(hr))
+                    hr = shared->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                    nullptr, &f.handles[i]);
+            } else {
+                D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+                D3D12_RESOURCE_DESC d{};
+                d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                d.Width = w;
+                d.Height = h;
+                d.DepthOrArraySize = d.MipLevels = 1;
+                d.Format = made;
+                d.SampleDesc.Count = 1;
+                d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                hr = game.d12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &d, D3D12_RESOURCE_STATE_COMMON,
+                                                       nullptr, IID_PPV_ARGS(&f.t12[i]));
+                if (SUCCEEDED(hr))
+                    hr = game.d12->CreateSharedHandle(f.t12[i].Get(), nullptr, GENERIC_ALL, nullptr, &f.handles[i]);
+            }
+        }
+        if (SUCCEEDED(hr))
+            break;
+        game_release_focus_slots();
+        if (made == view)
+            break;
+    }
+    if (FAILED(hr)) {
+        logf("mirror: the focus slots (%ux%u, format %d or %d) couldn't be made on the game's %s device (0x%08lx): the "
+             "mirror shows the periphery only this session",
+             w, h, static_cast<int>(family), static_cast<int>(view), api_name(game.api), static_cast<unsigned long>(hr));
+        f.broken = true;
+        return false;
+    }
+    f.width = w;
+    f.height = h;
+    f.format = made;
+    f.viewFormat = view;
+    ++f.generation;
+    {
+        std::lock_guard guard(pubMutex);
+        pub.focusGeneration = f.generation;
+        pub.focusWidth = w;
+        pub.focusHeight = h;
+        pub.focusFormat = made;
+        pub.focusViewFormat = view;
+        for (uint32_t i = 0; i < kSlots; ++i)
+            pub.focusSlots[i] = f.handles[i];
+    }
+    logf("mirror: %u focus slots %ux%u (format %d, shown as %d) made on the game's %s device", kSlots, w, h,
+         static_cast<int>(made), static_cast<int>(view), api_name(game.api));
+    return true;
+}
+
+// A focus slot to copy into for `chain` (the caller holds gameMutex), or kSlots if none is free: as game_free_slot.
+uint32_t game_free_focus_slot(XrSwapchain chain) {
+    GameSide::Focus& f = game.focus;
+    const uint64_t readDone = game_read_done();
+    for (uint32_t tries = 0; tries < kSlots; ++tries) {
+        const uint32_t slot = (f.nextSlot + tries) % kSlots;
+        bool held = false;
+        for (const auto& [c, p] : f.pending)
+            held |= c != chain && p.slot == slot;
+        if (held)
+            continue;
+        const uint64_t v = f.slotValue[slot];
+        if (v && readDone < v && v + kSlots - 1 > game.value)
+            continue;
+        if (game.api == Api::D3D12 && game.copyFence->GetCompletedValue() < f.slotCopyValue[slot])
+            continue;
+        f.nextSlot = (slot + 1) % kSlots;
+        return slot;
+    }
+    return kSlots;
+}
+
+// The release wrapper's focus half: if `chain` has held the wanted eye's focus view lately, its WHOLE submitted rect of
+// image `index` is copied into a free focus slot's top left (the same commands and barriers as the base's copy). It is
+// attached to the frame whose xrEndFrame submits this very image at this place (game_publish), else dropped.
+void game_copy_focus(XrSwapchain chain, uint32_t index) {
+    FocusSub sub;
+    void* image = nullptr;
+    uint32_t samples = 1, viewFormat = 0;
+    {
+        std::lock_guard guard(chainsMutex);
+        auto where = focusSubs.find(chain);
+        auto it = chains.find(chain);
+        if (where == focusSubs.end() || it == chains.end() || index == UINT32_MAX)
+            return;
+        if (where->second.lastFrame + kCopyWindowFrames < mirrorEndFrames)
+            return;  // not submitted lately
+        ChainInfo& c = it->second;
+        if (!c.enumerated) {
+            c.enumerated = true;
+            uint32_t count = 0;
+            if (XR_SUCCEEDED(real.EnumerateSwapchainImages(chain, 0, &count, nullptr)) && count) {
+                if (game.api == Api::D3D11) {
+                    std::vector<XrSwapchainImageD3D11KHR> list(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
+                    if (XR_SUCCEEDED(real.EnumerateSwapchainImages(
+                            chain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(list.data()))))
+                        for (auto& i : list)
+                            c.images.push_back(i.texture);
+                } else {
+                    std::vector<XrSwapchainImageD3D12KHR> list(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+                    if (XR_SUCCEEDED(real.EnumerateSwapchainImages(
+                            chain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(list.data()))))
+                        for (auto& i : list)
+                            c.images.push_back(i.texture);
+                }
+            }
+            logf("mirror: focus source chain %p: %ux%u, %u images, format %d, %u samples, array %u",
+                 static_cast<void*>(chain), c.width, c.height, static_cast<unsigned>(c.images.size()),
+                 static_cast<int>(c.format), c.samples, c.arraySize);
+        }
+        if (index >= c.images.size())
+            return;
+        image = c.images[index];
+        samples = c.samples;
+        viewFormat = static_cast<uint32_t>(c.format);
+        sub = where->second;
+    }
+    std::lock_guard guard(gameMutex);
+    GameSide::Focus& f = game.focus;
+    if (game.broken || f.broken || game.api == Api::None || !image)
+        return;
+    if (samples > 1) {
+        if (!f.msaaLogged)
+            logf("mirror: the focus layer's swapchain is multisampled (%u samples): the periphery only", samples);
+        f.msaaLogged = true;
+        return;
+    }
+    const XrRect2Di& rect = sub.rect;  // the submitted rect, never the image's size (even-row rounding)
+    if (rect.extent.width <= 0 || rect.extent.height <= 0 || rect.offset.x < 0 || rect.offset.y < 0)
+        return;
+    DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
+    uint32_t mips = 1;
+    if (game.api == Api::D3D11) {
+        D3D11_TEXTURE2D_DESC d{};
+        static_cast<ID3D11Texture2D*>(image)->GetDesc(&d);
+        resourceFormat = d.Format;
+        mips = d.MipLevels;
+    } else {
+        const D3D12_RESOURCE_DESC d = static_cast<ID3D12Resource*>(image)->GetDesc();
+        resourceFormat = d.Format;
+        mips = d.MipLevels;
+    }
+    const uint32_t w = static_cast<uint32_t>(rect.extent.width), h = static_cast<uint32_t>(rect.extent.height);
+    if (!game_make_focus_slots(w, h, resourceFormat, static_cast<DXGI_FORMAT>(viewFormat)))
+        return;
+    game_open_read_fence();
+    const uint32_t slot = game_free_focus_slot(chain);
+    if (slot >= kSlots) {
+        f.pending.erase(chain);
+        return;  // counted as focus missed when its frame publishes
+    }
+    const UINT srcSub = sub.arrayIndex * mips;
+    const UINT left = static_cast<UINT>(rect.offset.x), top = static_cast<UINT>(rect.offset.y);
+    if (game.api == Api::D3D11) {
+        const D3D11_BOX b{left, top, 0, left + w, top + h, 1};
+        game.ctx->CopySubresourceRegion(f.t11[slot].Get(), 0, 0, 0, 0, static_cast<ID3D11Texture2D*>(image), srcSub, &b);
+    } else {
+        auto* src = static_cast<ID3D12Resource*>(image);
+        ID3D12CommandAllocator* allocator = f.allocators[slot].Get();
+        allocator->Reset();
+        game.list->Reset(allocator, nullptr);
+        D3D12_RESOURCE_BARRIER to[2]{};
+        to[0].Type = to[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        to[0].Transition = {src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE};
+        to[1].Transition = {f.t12[slot].Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        game.list->ResourceBarrier(2, to);
+        D3D12_TEXTURE_COPY_LOCATION dst{f.t12[slot].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        dst.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION from{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        from.SubresourceIndex = srcSub;
+        const D3D12_BOX b{left, top, 0, left + w, top + h, 1};
+        game.list->CopyTextureRegion(&dst, 0, 0, 0, &from, &b);
+        std::swap(to[0].Transition.StateBefore, to[0].Transition.StateAfter);
+        std::swap(to[1].Transition.StateBefore, to[1].Transition.StateAfter);
+        game.list->ResourceBarrier(2, to);
+        game.list->Close();
+        ID3D12CommandList* lists[] = {game.list.Get()};
+        game.queue->ExecuteCommandLists(1, lists);
+        game.queue->Signal(game.copyFence.Get(), ++game.copyValue);
+        f.slotCopyValue[slot] = game.copyValue;
+    }
+    f.slotValue[slot] = 0;  // holds a copy not yet attached
+    f.pending[chain] = {slot, index, sub.arrayIndex, rect, {}, {}};
+    ++f.copies;
+}
+
+// Whether `chain`'s focus copy made at its release is of image `released` at this place (D3D11 copies again at
+// xrEndFrame when not, as the base does).
+bool game_focus_ready(XrSwapchain chain, uint32_t released, const XrRect2Di& rect, uint32_t arrayIndex) {
+    std::lock_guard guard(gameMutex);
+    auto it = game.focus.pending.find(chain);
+    return it != game.focus.pending.end() && it->second.index == released && it->second.arrayIndex == arrayIndex &&
+           !std::memcmp(&it->second.rect, &rect, sizeof(rect));
+}
+
+// What xrEndFrame submitted over the wanted eye's base (mirror_end_frame), for game_publish to pair with the base.
+struct FocusSubmit {
+    FocusKind kind = FocusKind::Projection;
+    XrSwapchain chain = XR_NULL_HANDLE;
+    uint32_t released = UINT32_MAX, arrayIndex = 0;
+    XrRect2Di rect{};
+    XrCompositionLayerFlags flags = 0;
+    XrPosef basePose{}, pose{};  // the base eye's view pose; the focus view's (Projection) or the quad's (Quad)
+    XrFovf fov{};                // the focus view's (Projection)
+    XrExtent2Df size{};          // the quad's (Quad)
+};
+
+MirrorQuat mq(const XrQuaternionf& o) { return MirrorQuat{o.x, o.y, o.z, o.w}; }
+
+// The frame's metadata for the focus attached in focus slot `slot` (the caller holds gameMutex): the geometry of
+// quad/mirror_focus.h in the base eye's view. `p` is the base's copy (its crop box, FOV and rect).
+FrameMeta focus_meta(const GameSide::Pending& p, const FocusSubmit& s, uint32_t slot) {
+    FrameMeta m;
+    m.hasFocus = true;
+    m.kind = s.kind;
+    m.focusSlot = slot;
+    m.focusGeneration = game.focus.generation;
+    m.focusW = static_cast<uint32_t>(s.rect.extent.width);
+    m.focusH = static_cast<uint32_t>(s.rect.extent.height);
+    m.blend = mirror_blend_mode((s.flags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT) != 0,
+                                (s.flags & XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT) != 0);
+    m.crop = mirror_crop_tangents(p.fov, static_cast<uint32_t>(p.rect.extent.width),
+                                  static_cast<uint32_t>(p.rect.extent.height), p.box);
+    if (s.kind == FocusKind::Projection) {
+        mirror_base_to_focus(mq(s.basePose.orientation), mq(s.pose.orientation), m.rotation);
+        m.focusTan = mirror_tangents(MirrorFov{s.fov.angleLeft, s.fov.angleRight, s.fov.angleUp, s.fov.angleDown});
+    } else {
+        const auto pose = [](const XrPosef& x) {
+            return MirrorPose{mq(x.orientation), MirrorVec3{x.position.x, x.position.y, x.position.z}};
+        };
+        m.quad = mirror_quad_in_eye(pose(s.basePose), pose(s.pose), s.size.width, s.size.height);
+    }
+    return m;
+}
+
 // At xrEndFrame, before the runtime gets it: the wanted eye's image is in `chain`, image `released`, at `rect`. If the
 // copy made at its release is of that image and place, the frame is published: the shared fence signalled on the
 // game's queue (after the copy) and the mirror woken. Every real and every generated frame that reaches the headset is
 // published this way, in order; none is shown twice or skipped by the tap itself.
 enum class Publish { Done, NoCopy, Mismatch, Off };
-Publish game_publish(XrSwapchain chain, uint32_t released, const XrRect2Di& rect, uint32_t arrayIndex, bool last) {
+//
+// `focus` (null: the frame has no focus layer): the focus copy made at its release is attached if it is of the image and
+// place submitted (its metadata written for the base slot before the fence signal), else the frame goes out with the
+// periphery only, counted as focus missed. Every published frame writes its slot's metadata, so a frame without a focus
+// layer never shows a focus slot from before.
+Publish game_publish(XrSwapchain chain, uint32_t released, const XrRect2Di& rect, uint32_t arrayIndex, bool last,
+                     const FocusSubmit* focus = nullptr) {
     std::lock_guard guard(gameMutex);
     if (game.broken || game.api == Api::None)
         return Publish::Off;
@@ -649,6 +1019,27 @@ Publish game_publish(XrSwapchain chain, uint32_t released, const XrRect2Di& rect
     }
     game.pending.erase(it);
     const uint64_t n = ++game.value;
+    FrameMeta m;  // no focus: the base alone, as without a focus layer
+    if (focus) {
+        GameSide::Focus& f = game.focus;
+        auto fit = f.pending.find(focus->chain);
+        const bool match = fit != f.pending.end() && fit->second.index == focus->released &&
+                           fit->second.arrayIndex == focus->arrayIndex &&
+                           !std::memcmp(&fit->second.rect, &focus->rect, sizeof(XrRect2Di));
+        if (match && !f.broken) {
+            m = focus_meta(p, *focus, fit->second.slot);
+            f.slotValue[fit->second.slot] = n;
+        } else {
+            ++f.missed;
+        }
+        if (fit != f.pending.end())
+            f.pending.erase(fit);
+    }
+    m.value = n;
+    {
+        std::lock_guard g(metaMutex);
+        meta[p.slot] = m;
+    }
     if (game.api == Api::D3D11)
         game.ctx->Signal(game.f11.Get(), n);
     else
@@ -690,10 +1081,12 @@ XrResult XRAPI_CALL mirror_destroy_swapchain(XrSwapchain chain) {
         chains.erase(chain);
         eyeSubs[0].erase(chain);
         eyeSubs[1].erase(chain);
+        focusSubs.erase(chain);
     }
     {
         std::lock_guard guard(gameMutex);
         game.pending.erase(chain);
+        game.focus.pending.erase(chain);
     }
     return real.DestroySwapchain(chain);
 }
@@ -715,23 +1108,79 @@ XrResult XRAPI_CALL mirror_release(XrSwapchain chain, const XrSwapchainImageRele
         if (auto it = chains.find(chain); it != chains.end())
             released = it->second.released = it->second.acquired;
     }
-    if (wanted.load(std::memory_order_relaxed))
+    if (wanted.load(std::memory_order_relaxed)) {
         game_copy(chain, released);
+        if (focusEver.load(std::memory_order_relaxed))
+            game_copy_focus(chain, released);  // a focus layer's chain (returns at once for any other)
+    }
     return real.ReleaseSwapchainImage(chain, info);
+}
+
+// The focus layer over the base (the first projection layer, layers[base]) for eye `eye`, decided from what this
+// xrEndFrame submits (focus_layer 0, 1 or 2, live): the next layer after the base that is a projection layer with two
+// views or more (focus_layer=1: views[eye]), or a quad of the layer's focus chain seen by this eye (focus_layer=2, one
+// per eye). The helmet's quads (its own chain, after the focus layer: views4_submit inserts the focus right over the
+// periphery, the helmet over that), the overlay's and the menu's are passed over: their chains aren't focus chains.
+// False: none (the periphery alone). The caller holds chainsMutex (ChainInfo::focus).
+bool find_focus(const XrFrameEndInfo* info, uint32_t base, int eye, FocusSubmit& out) {
+    const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[base]);
+    const XrEyeVisibility mine = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+    for (uint32_t i = base + 1; i < info->layerCount; ++i) {
+        const XrCompositionLayerBaseHeader* l = info->layers[i];
+        if (!l)
+            continue;
+        if (l->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+            const auto* p = reinterpret_cast<const XrCompositionLayerProjection*>(l);
+            if (p->viewCount < 2 || p->space != proj->space)
+                return false;  // not a focus layer the mirror can place
+            const XrCompositionLayerProjectionView& v = p->views[eye];
+            out.kind = FocusKind::Projection;
+            out.chain = v.subImage.swapchain;
+            out.rect = v.subImage.imageRect;
+            out.arrayIndex = v.subImage.imageArrayIndex;
+            out.flags = p->layerFlags;
+            out.pose = v.pose;
+            out.fov = v.fov;
+            return true;
+        }
+        if (l->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+            const auto* q = reinterpret_cast<const XrCompositionLayerQuad*>(l);
+            if (q->eyeVisibility != mine && q->eyeVisibility != XR_EYE_VISIBILITY_BOTH)
+                continue;
+            auto it = chains.find(q->subImage.swapchain);
+            if (it == chains.end() || !it->second.focus || q->space != proj->space)
+                continue;
+            out.kind = FocusKind::Quad;
+            out.chain = q->subImage.swapchain;
+            out.rect = q->subImage.imageRect;
+            out.arrayIndex = q->subImage.imageArrayIndex;
+            out.flags = q->layerFlags;
+            out.pose = q->pose;
+            out.size = q->size;
+            return true;
+        }
+    }
+    return false;
 }
 
 XrResult XRAPI_CALL mirror_end_frame(XrSession session, const XrFrameEndInfo* info) {
     if (info) {
         const XrCompositionLayerProjection* proj = nullptr;
+        uint32_t baseIndex = 0;
         for (uint32_t i = 0; i < info->layerCount && !proj; ++i)
-            if (info->layers[i] && info->layers[i]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION)
+            if (info->layers[i] && info->layers[i]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
                 proj = reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[i]);
+                baseIndex = i;
+            }
         if (proj && proj->viewCount >= 2) {
             const int eye = eyeWanted.load(std::memory_order_relaxed);
             const XrCompositionLayerProjectionView& v = proj->views[eye];
             uint32_t released = UINT32_MAX;
             bool newChain = false;
             size_t chainsSeen = 0;
+            FocusSubmit focus;
+            bool hasFocus = false;
+            MirrorFocusEvent focusEvent = MirrorFocusEvent::None;
             {
                 std::lock_guard guard(chainsMutex);
                 ++mirrorEndFrames;
@@ -751,7 +1200,33 @@ XrResult XRAPI_CALL mirror_end_frame(XrSession session, const XrFrameEndInfo* in
                 chainsSeen = eyeSubs[eye].size();
                 if (auto it = chains.find(v.subImage.swapchain); it != chains.end())
                     released = it->second.released;
+                // The focus layer, frame by frame: none -> the base alone (today's path), no focus slot drawn.
+                hasFocus = find_focus(info, baseIndex, eye, focus);
+                bool focusChanged = false;
+                if (hasFocus) {
+                    focus.basePose = v.pose;
+                    auto [where, added] = focusSubs.try_emplace(focus.chain);
+                    FocusSub& fs = where->second;
+                    focusChanged = added || fs.kind != focus.kind ||
+                                   std::memcmp(&fs.rect, &focus.rect, sizeof(XrRect2Di)) != 0;
+                    fs.rect = focus.rect;
+                    fs.arrayIndex = focus.arrayIndex;
+                    fs.kind = focus.kind;
+                    fs.lastFrame = mirrorEndFrames;
+                    if (auto it = chains.find(focus.chain); it != chains.end())
+                        focus.released = it->second.released;
+                    focusEver.store(true, std::memory_order_relaxed);
+                }
+                focusEvent = mirror_focus_presence(focusPresent, hasFocus, focusChanged);
             }
+            if (focusEvent == MirrorFocusEvent::Seen && wanted.load(std::memory_order_relaxed))
+                logf("mirror: focus layer seen: %s chain %p rect %d,%d %dx%d array %u, flags 0x%llx (the mirror stacks it "
+                     "over the periphery)",
+                     focus.kind == FocusKind::Quad ? "quad" : "projection", static_cast<void*>(focus.chain),
+                     focus.rect.offset.x, focus.rect.offset.y, focus.rect.extent.width, focus.rect.extent.height,
+                     focus.arrayIndex, static_cast<unsigned long long>(focus.flags));
+            else if (focusEvent == MirrorFocusEvent::Gone && wanted.load(std::memory_order_relaxed))
+                log_line("mirror: focus layer gone, periphery only");
             if (newChain && wanted.load(std::memory_order_relaxed)) {
                 // Frame generation shows as a second chain here (its generated frames' own), each logged once.
                 logf("mirror: the %s eye's final image is in chain %p rect %d,%d %dx%d array %u (%zu chains seen for "
@@ -763,12 +1238,17 @@ XrResult XRAPI_CALL mirror_end_frame(XrSession session, const XrFrameEndInfo* in
             }
             if (wanted.load(std::memory_order_relaxed)) {
                 const XrSwapchainSubImage& si = v.subImage;
-                const Publish p = game_publish(si.swapchain, released, si.imageRect, si.imageArrayIndex, false);
+                const FocusSubmit* f = hasFocus ? &focus : nullptr;
+                // D3D11: the focus copy made here when its release didn't (a chain's first frame, a quad submitted
+                // again without a release), as the base's below.
+                if (f && game_is_d3d11() && !game_focus_ready(f->chain, f->released, f->rect, f->arrayIndex))
+                    game_copy_focus(f->chain, f->released);
+                const Publish p = game_publish(si.swapchain, released, si.imageRect, si.imageArrayIndex, false, f);
                 // D3D11: a frame whose place differs from the chain's last (frame gen warping to another size in the
                 // same chain), or a chain's first frame, is copied here instead, so none is lost.
                 if ((p == Publish::Mismatch || p == Publish::NoCopy) && game_is_d3d11()) {
                     game_copy(si.swapchain, released);
-                    game_publish(si.swapchain, released, si.imageRect, si.imageArrayIndex, true);
+                    game_publish(si.swapchain, released, si.imageRect, si.imageArrayIndex, true, f);
                 }
             }
         }
@@ -802,6 +1282,75 @@ float4 ps(V i) : SV_Target {
 }
 )";
 
+// The same view with the focus layer stacked over it (a frame with one: FrameMeta), the math of quad/mirror_focus.h
+// per pixel: the pixel's tangent in the base eye from the crop's box (mirror_crop_dir), then the focus view's uv
+// (projection: mirror_focus_projection_uv; quad: mirror_focus_quad_uv), blended by the layer's flags (mirror_blend).
+constexpr char kFocusShader[] = R"(
+cbuffer F : register(b0) {
+    float4 rect;     // the base crop in its slot: offset, extent (uv)
+    float encode;    // the output encoded to sRGB (the base's values linear)
+    float kind;      // 1 projection, 2 quad
+    float blend;     // 0 replace, 1 unpremultiplied alpha, 2 premultiplied alpha
+    float convert;   // the focus sample into the base's space: 0 as it is, 1 linear -> sRGB-encoded, 2 the reverse
+    float4 crop;     // the crop's tangent box in the base eye: l, r, u, d
+    float4 ftan;     // the focus view's tangents: l, r, u, d (projection)
+    float4 fuv;      // the focus rect's share of its slot (u, v), half a texel (u, v)
+    float4 r0; float4 r1; float4 r2;  // base eye -> focus view, rows (projection)
+    float4 qc;       // the quad's centre in the base eye, its width (quad)
+    float4 qr;       // its right axis, its height
+    float4 qu;       // its up axis
+};
+Texture2D t : register(t0);
+Texture2D f : register(t1);
+SamplerState s : register(s0);
+struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float3 srgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, c));
+}
+float3 linear_of(float3 c) {
+    c = saturate(c);
+    return lerp(c / 12.92, pow((c + 0.055) / 1.055, 2.4), step(0.04045, c));
+}
+float4 psf(V i) : SV_Target {
+    float3 c = t.Sample(s, rect.xy + i.uv * rect.zw).rgb;
+    float tx = crop.x + i.uv.x * (crop.y - crop.x);
+    float ty = crop.z - i.uv.y * (crop.z - crop.w);
+    float3 dir = normalize(float3(tx, ty, -1));
+    float2 uv = float2(-1, -1);
+    if (kind < 1.5) {
+        float3 d = float3(dot(r0.xyz, dir), dot(r1.xyz, dir), dot(r2.xyz, dir));
+        if (d.z < 0) {
+            float2 ft = d.xy / -d.z;
+            uv = float2((ft.x - ftan.x) / (ftan.y - ftan.x), (ftan.z - ft.y) / (ftan.z - ftan.w));
+        }
+    } else {
+        float3 n = cross(qr.xyz, qu.xyz);
+        float den = dot(dir, n);
+        if (abs(den) > 1e-6) {
+            float hit = dot(qc.xyz, n) / den;
+            if (hit > 0) {
+                float3 local = dir * hit - qc.xyz;
+                uv = float2(dot(local, qr.xyz) / qc.w + 0.5, 0.5 - dot(local, qu.xyz) / qr.w);
+            }
+        }
+    }
+    if (all(uv >= 0) && all(uv <= 1)) {
+        float4 fc = f.SampleLevel(s, clamp(uv * fuv.xy, fuv.zw, fuv.xy - fuv.zw), 0);
+        if (convert > 1.5)
+            fc.rgb = linear_of(fc.rgb);
+        else if (convert > 0.5)
+            fc.rgb = srgb(fc.rgb);
+        c = blend < 0.5 ? fc.rgb : blend < 1.5 ? lerp(c, fc.rgb, fc.a) : c * (1 - fc.a) + fc.rgb;
+    }
+    return float4(encode > 0.5 ? srgb(c) : saturate(c), 1);
+}
+)";
+
+constexpr uint32_t kFocusConstants = 44;  // kFocusShader's cbuffer F, floats (11 float4)
+
 struct Mirror {  // the mirror thread's own
     ComPtr<ID3D11Device5> device;
     ComPtr<ID3D11DeviceContext4> ctx;
@@ -819,6 +1368,14 @@ struct Mirror {  // the mirror thread's own
     ComPtr<ID3D11ShaderResourceView> srvs[kSlots];
     ComPtr<ID3D11Fence> written;
     uint64_t shown = 0;
+    // the focus slots, opened here (FrameMeta says which frames use them)
+    ComPtr<ID3D11PixelShader> psf;
+    ComPtr<ID3D11Buffer> focusConstants;
+    uint32_t focusGeneration = 0, focusWidth = 0, focusHeight = 0;
+    DXGI_FORMAT focusViewFormat = DXGI_FORMAT_UNKNOWN;
+    ComPtr<ID3D11Texture2D> focusSlots[kSlots];
+    ComPtr<ID3D11ShaderResourceView> focusSrvs[kSlots];
+    uint64_t focusDrawn = 0;
     // the window
     HWND window = nullptr;
     bool userClosed = false, resize = false;
@@ -905,6 +1462,15 @@ void mirror_close_slots(Mirror& m) {
     m.width = m.height = 0;
 }
 
+void mirror_close_focus_slots(Mirror& m) {
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        m.focusSrvs[i].Reset();
+        m.focusSlots[i].Reset();
+    }
+    m.focusGeneration = 0;
+    m.focusWidth = m.focusHeight = 0;
+}
+
 void mirror_free_window_targets(Mirror& m) {
     m.backbuffer.Reset();
     m.windowTex.Reset();
@@ -944,6 +1510,7 @@ void mirror_close_device(Mirror& m) {
     mirror_close_window(m);
     mirror_close_feed(m);
     mirror_close_slots(m);
+    mirror_close_focus_slots(m);
     {
         std::lock_guard guard(pubMutex);
         pub.readFence = nullptr;
@@ -952,6 +1519,8 @@ void mirror_close_device(Mirror& m) {
     close_handle(m.readHandle);
     m.readFence.Reset();
     m.constants.Reset();
+    m.focusConstants.Reset();
+    m.psf.Reset();
     m.sampler.Reset();
     m.ps.Reset();
     m.vs.Reset();
@@ -1029,6 +1598,25 @@ bool mirror_make_device(Mirror& m) {
     }
     m.deviceFailed = false;
     {
+        // The focus layer's shader and constants: a failure leaves the mirror as it was, the periphery only.
+        ComPtr<ID3DBlob> psfCode, psfErrors;
+        HRESULT fhr = D3DCompile(kFocusShader, sizeof(kFocusShader) - 1, "mirror_focus", nullptr, nullptr, "psf", "ps_5_0",
+                                 0, 0, &psfCode, &psfErrors);
+        if (SUCCEEDED(fhr))
+            fhr = m.device->CreatePixelShader(psfCode->GetBufferPointer(), psfCode->GetBufferSize(), nullptr, &m.psf);
+        if (SUCCEEDED(fhr)) {
+            D3D11_BUFFER_DESC b{static_cast<UINT>(sizeof(float) * kFocusConstants), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+            fhr = m.device->CreateBuffer(&b, nullptr, &m.focusConstants);
+        }
+        if (FAILED(fhr)) {
+            logf("mirror: the focus layer's shader failed (0x%08lx)%s%s: the mirror shows the periphery only",
+                 static_cast<unsigned long>(fhr), psfErrors ? ": " : "",
+                 psfErrors ? static_cast<const char*>(psfErrors->GetBufferPointer()) : "");
+            m.psf.Reset();
+            m.focusConstants.Reset();
+        }
+    }
+    {
         std::lock_guard guard(pubMutex);
         pub.readFence = m.readHandle;
         ++pub.readGeneration;
@@ -1075,6 +1663,50 @@ bool mirror_open_slots(Mirror& m) {
     m.viewFormat = p.viewFormat;
     m.shown = 0;
     logf("mirror: opened the game's slots (generation %u, %ux%u)", p.generation, p.width, p.height);
+    return true;
+}
+
+// The game's focus slots, opened when it has made (new) ones. False: none to draw from (the periphery only).
+bool mirror_open_focus_slots(Mirror& m) {
+    uint32_t generation, w, h;
+    DXGI_FORMAT format, view;
+    HANDLE handles[kSlots];
+    {
+        std::lock_guard guard(pubMutex);
+        generation = pub.focusGeneration;
+        w = pub.focusWidth;
+        h = pub.focusHeight;
+        format = pub.focusFormat;
+        view = pub.focusViewFormat;
+        std::memcpy(handles, pub.focusSlots, sizeof(handles));
+    }
+    if (!generation || generation == m.focusGeneration)
+        return m.focusGeneration != 0 && m.focusSrvs[0];
+    mirror_close_focus_slots(m);
+    m.focusGeneration = generation;  // not retried until the game makes new ones
+    HRESULT hr = S_OK;
+    for (uint32_t i = 0; i < kSlots && SUCCEEDED(hr); ++i) {
+        hr = m.device->OpenSharedResource1(handles[i], IID_PPV_ARGS(&m.focusSlots[i]));
+        if (SUCCEEDED(hr)) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC v{};
+            v.Format = view;
+            v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            v.Texture2D.MipLevels = 1;
+            hr = m.device->CreateShaderResourceView(m.focusSlots[i].Get(), &v, &m.focusSrvs[i]);
+        }
+    }
+    if (FAILED(hr)) {
+        logf("mirror: the game's focus slots (generation %u, %ux%u, format %d shown as %d) couldn't be opened on the "
+             "mirror's device (0x%08lx): the periphery only",
+             generation, w, h, static_cast<int>(format), static_cast<int>(view), static_cast<unsigned long>(hr));
+        mirror_close_focus_slots(m);
+        m.focusGeneration = generation;
+        return false;
+    }
+    m.focusWidth = w;
+    m.focusHeight = h;
+    m.focusViewFormat = view;
+    logf("mirror: opened the game's focus slots (generation %u, %ux%u)", generation, w, h);
     return true;
 }
 
@@ -1252,8 +1884,10 @@ bool mirror_make_feed(Mirror& m, uint32_t width) {
     return true;
 }
 
+// `focus` (null: the base alone, as without a focus layer): kFocusShader's constants past its first 8 (mirror_focus_constants),
+// the focus slot's view bound at t1 by the caller.
 void mirror_draw(Mirror& m, ID3D11RenderTargetView* target, uint32_t tw, uint32_t th, bool letterbox, bool encode,
-                 float u, float v) {
+                 float u, float v, const float* focus = nullptr) {
     D3D11_VIEWPORT vp{0, 0, static_cast<float>(tw), static_cast<float>(th), 0, 1};
     if (letterbox) {
         const float src = 16.0f / 9.0f, dst = static_cast<float>(tw) / th;  // the view is 16:9 in angle
@@ -1267,17 +1901,53 @@ void mirror_draw(Mirror& m, ID3D11RenderTargetView* target, uint32_t tw, uint32_
         const float black[4] = {0, 0, 0, 1};
         m.ctx->ClearRenderTargetView(target, black);
     }
-    const float constants[8] = {0, 0, u, v, encode ? 1.0f : 0.0f, 0, 0, 0};  // the crop: the slot's top left u x v
-    m.ctx->UpdateSubresource(m.constants.Get(), 0, nullptr, constants, 0, 0);
+    if (focus) {
+        float constants[kFocusConstants];
+        std::memcpy(constants, focus, sizeof(constants));
+        constants[0] = constants[1] = 0;
+        constants[2] = u;
+        constants[3] = v;
+        constants[4] = encode ? 1.0f : 0.0f;
+        m.ctx->UpdateSubresource(m.focusConstants.Get(), 0, nullptr, constants, 0, 0);
+    } else {
+        const float constants[8] = {0, 0, u, v, encode ? 1.0f : 0.0f, 0, 0, 0};  // the crop: the slot's top left u x v
+        m.ctx->UpdateSubresource(m.constants.Get(), 0, nullptr, constants, 0, 0);
+    }
     m.ctx->OMSetRenderTargets(1, &target, nullptr);
     m.ctx->RSSetViewports(1, &vp);
     m.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m.ctx->IASetInputLayout(nullptr);
     m.ctx->VSSetShader(m.vs.Get(), nullptr, 0);
-    m.ctx->PSSetShader(m.ps.Get(), nullptr, 0);
-    m.ctx->PSSetConstantBuffers(0, 1, m.constants.GetAddressOf());
+    m.ctx->PSSetShader(focus ? m.psf.Get() : m.ps.Get(), nullptr, 0);
+    m.ctx->PSSetConstantBuffers(0, 1, focus ? m.focusConstants.GetAddressOf() : m.constants.GetAddressOf());
     m.ctx->PSSetSamplers(0, 1, m.sampler.GetAddressOf());
     m.ctx->Draw(3, 0);
+}
+
+// kFocusShader's constants for a frame with a focus layer (`fm`), the base's crop and encode filled by mirror_draw.
+// `baseLinear`: the base's samples are linear light (the output encodes them); the focus sample is brought into the
+// base's space when its view format's differs (an sRGB chain over a UNORM one read as sRGB-encoded, or the reverse).
+void mirror_focus_constants(const Mirror& m, const FrameMeta& fm, bool baseLinear, bool unormSrgb,
+                            float (&c)[kFocusConstants]) {
+    std::memset(c, 0, sizeof(c));
+    const bool focusLinear = is_srgb(m.focusViewFormat) || is_float(m.focusViewFormat) || !unormSrgb;
+    c[5] = fm.kind == FocusKind::Quad ? 2.0f : 1.0f;
+    c[6] = static_cast<float>(fm.blend);
+    c[7] = baseLinear == focusLinear ? 0.0f : baseLinear ? 2.0f : 1.0f;
+    c[8] = fm.crop.l, c[9] = fm.crop.r, c[10] = fm.crop.u, c[11] = fm.crop.d;
+    c[12] = fm.focusTan.l, c[13] = fm.focusTan.r, c[14] = fm.focusTan.u, c[15] = fm.focusTan.d;
+    float su = 0, sv = 0;
+    mirror_uv_extent(fm.focusW, fm.focusH, m.focusWidth, m.focusHeight, su, sv);
+    c[16] = su, c[17] = sv;
+    c[18] = m.focusWidth ? 0.5f / static_cast<float>(m.focusWidth) : 0.0f;
+    c[19] = m.focusHeight ? 0.5f / static_cast<float>(m.focusHeight) : 0.0f;
+    for (int r = 0; r < 3; ++r)
+        for (int k = 0; k < 3; ++k)
+            c[20 + r * 4 + k] = fm.rotation[r * 3 + k];
+    const MirrorQuadInEye& q = fm.quad;
+    c[32] = q.centre.x, c[33] = q.centre.y, c[34] = q.centre.z, c[35] = q.width;
+    c[36] = q.right.x, c[37] = q.right.y, c[38] = q.right.z, c[39] = q.height;
+    c[40] = q.up.x, c[41] = q.up.y, c[42] = q.up.z;
 }
 
 void mirror_stats(Mirror& m, int64_t now) {
@@ -1289,11 +1959,12 @@ void mirror_stats(Mirror& m, int64_t now) {
         return;
     logf("mirror: mirror side, last %.0f s: %llu frames drawn, %llu newer than the last drawn but passed over (the "
          "window's monitor slower than the headset), %llu window paints (avg %.2f ms, max %.2f ms on the mirror thread: readback + GDI), "
-         "%llu Spout frames",
+         "%llu Spout frames, %llu with the focus layer stacked",
          ms_of(now - m.statsAt) / 1000.0, static_cast<unsigned long long>(m.drawn), static_cast<unsigned long long>(m.skipped),
          static_cast<unsigned long long>(m.presents), m.presents ? ms_of(m.presentTicks) / m.presents : 0.0,
-         ms_of(m.presentMaxTicks), static_cast<unsigned long long>(m.spoutFrames));
-    m.drawn = m.skipped = m.presents = m.spoutFrames = 0;
+         ms_of(m.presentMaxTicks), static_cast<unsigned long long>(m.spoutFrames),
+         static_cast<unsigned long long>(m.focusDrawn));
+    m.drawn = m.skipped = m.presents = m.spoutFrames = m.focusDrawn = 0;
     m.presentTicks = m.presentMaxTicks = 0;
     m.statsAt = now;
 }
@@ -1364,17 +2035,38 @@ void mirror_thread_main() {
         const float u = m.width ? std::min(1.0f, static_cast<float>(size >> 16) / m.width) : 1.0f;
         const float uv = m.height ? std::min(1.0f, static_cast<float>(size & 0xffff) / m.height) : 1.0f;
         ID3D11ShaderResourceView* nullSrv = nullptr;
+        // This frame's focus layer, if it had one (FrameMeta, written before the frame's fence signal): stacked over
+        // the base by psf. None, or its slots not open: the base alone, exactly as without a focus layer.
+        FrameMeta fm;
+        {
+            std::lock_guard guard(metaMutex);
+            fm = meta[slot];
+        }
+        float focusConstants[kFocusConstants];
+        const float* focus = nullptr;
+        if (fm.hasFocus && fm.value == v && fm.focusSlot < kSlots && m.psf && mirror_open_focus_slots(m) &&
+            fm.focusGeneration == m.focusGeneration) {
+            mirror_focus_constants(m, fm, encode, s.unormSrgb != 0, focusConstants);
+            focus = focusConstants;
+            ++m.focusDrawn;
+        }
         if (s.spout && mirror_make_feed(m, static_cast<uint32_t>(s.feedWidth))) {
             m.ctx->PSSetShaderResources(0, 1, m.srvs[slot].GetAddressOf());
-            mirror_draw(m, m.feedRtv.Get(), m.feedW, m.feedH, false, encode, u, uv);
+            if (focus)
+                m.ctx->PSSetShaderResources(1, 1, m.focusSrvs[fm.focusSlot].GetAddressOf());
+            mirror_draw(m, m.feedRtv.Get(), m.feedW, m.feedH, false, encode, u, uv, focus);
             ++m.spoutFrames;
         }
         const bool toWindow = m.window && mirror_window_targets(m);
         if (toWindow) {
             m.ctx->PSSetShaderResources(0, 1, m.srvs[slot].GetAddressOf());
-            mirror_draw(m, m.backbuffer.Get(), m.windowW, m.windowH, true, encode, u, uv);
+            if (focus)
+                m.ctx->PSSetShaderResources(1, 1, m.focusSrvs[fm.focusSlot].GetAddressOf());
+            mirror_draw(m, m.backbuffer.Get(), m.windowW, m.windowH, true, encode, u, uv, focus);
         }
         m.ctx->PSSetShaderResources(0, 1, &nullSrv);
+        if (focus)
+            m.ctx->PSSetShaderResources(1, 1, &nullSrv);
         m.ctx->OMSetRenderTargets(0, nullptr, nullptr);
         m.ctx->Signal(m.readFence.Get(), v);  // the slot's free once this is reached
         m.ctx->Flush();
@@ -1413,6 +2105,12 @@ void mirror_wrap_dispatch(Dispatch& d) {
     d.EndFrame = mirror_end_frame;
 }
 
+void mirror_focus_chain(XrSwapchain chain) {
+    std::lock_guard guard(chainsMutex);
+    if (auto it = chains.find(chain); it != chains.end())
+        it->second.focus = true;
+}
+
 void mirror_session_created(const XrBaseInStructure* binding) {
     {
         std::lock_guard guard(gameMutex);
@@ -1445,6 +2143,7 @@ void mirror_session_destroyed() {
     {
         std::lock_guard guard(gameMutex);
         game_release_slots();
+        game_release_focus_slots();
         close_handle(game_side().fenceHandle);
         {
             std::lock_guard g(pubMutex);
@@ -1455,6 +2154,9 @@ void mirror_session_destroyed() {
     std::lock_guard c(chainsMutex);
     eyeSubs[0].clear();
     eyeSubs[1].clear();
+    focusSubs.clear();
+    focusPresent = false;
+    focusEver.store(false);
     mirrorEndFrames = 0;
     relogCrop.store(true);
 }
