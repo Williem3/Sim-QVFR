@@ -103,6 +103,7 @@ Settings load_settings(const std::wstring& ini) {
     s.hotkeyFooter = ini_flag(f, kHotkeyFooter);
     s.cpuIsolateMain = ini_flag(f, kCpuIsolateMain);
     s.turbo = ini_flag(f, kTurbo);
+    s.focusLayer = ini_flag(f, kFocusLayer);
     s.ownFg = ini_flag(f, kFramegenOn);
     s.ownFgAuto = ini_flag(f, kFramegenAutomatic);
     s.ownFgBelow = ini_int(f, kFramegenAutoBelow);
@@ -248,6 +249,7 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, kHotkeyFooter, s.hotkeyFooter ? L"1" : L"0");
     ok &= write(ini, kCpuIsolateMain, s.cpuIsolateMain ? L"1" : L"0");
     ok &= write(ini, kTurbo, s.turbo ? L"1" : L"0");
+    ok &= write(ini, kFocusLayer, s.focusLayer ? L"1" : L"0");
     ok &= write(ini, kFramegenOn, s.ownFg ? L"1" : L"0");
     ok &= write(ini, kFramegenAutomatic, s.ownFgAuto ? L"1" : L"0");
     ok &= write(ini, kFramegenAutoBelow, n(kFramegenAutoBelow.clamp(s.ownFgBelow)));

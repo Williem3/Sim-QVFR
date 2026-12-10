@@ -325,14 +325,18 @@ void load_experiment() {
     // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game composed by the layer: separate views
     // (LMU) or eye columns (ACC: the periphery is its eye view's region of the game's whole image); or ACE's API path
     // (D3D12: replay_compose, checked again below once the path is known).
-    // Unset: 1 for ACE (its API path: Willie's 2026-12-09 A/B, a locked 72 fps against ~55 composed on a Pimax), 0 for
-    // the others.
+    // On by default for every game the layer composes (the launcher's Settings, Advanced: Focus as its own layer, [quad]
+    // focus_layer; 0 off: composed as before). [experiment] focus_layer=2 (a test) the quads instead. Games that compose
+    // in-game themselves (ATS/ETS2, rFactor 2) or another way: not applicable, said once.
     const bool aceFocusLayer = std::strcmp(game->info()->id, "ace") == 0;
-    experiment.focusLayer = static_cast<int>(
-        std::min(2u, GetPrivateProfileIntW(L"experiment", L"focus_layer", aceFocusLayer ? 1 : 0, ini.c_str())));
-    if (experiment.focusLayer && !aceFocusLayer &&
-        !(experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()))) {
-        logf("experiment: focus_layer ignored: %ls is not a D3D11 game the layer composes (separate views or eye columns)",
+    const UINT quadKey = GetPrivateProfileIntW(L"quad", L"focus_layer", 1, ini.c_str());
+    const UINT testKey = GetPrivateProfileIntW(L"experiment", L"focus_layer", 99, ini.c_str());
+    experiment.focusLayer = testKey == 2 ? 2 : quadKey != 0 ? 1 : 0;
+    const bool composedHere =
+        aceFocusLayer || (experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()));
+    if (experiment.focusLayer && !composedHere) {
+        logf("experiment: focus_layer not applicable: %ls's picture isn't composed by the layer (separate views or eye "
+             "columns on D3D11, or ACE's API path)",
              game->info()->name);
         experiment.focusLayer = 0;
     } else if (experiment.focusLayer) {
@@ -572,10 +576,10 @@ void load_experiment() {
     experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
     if (experiment.framegen)
         framegen_configure(ini.c_str());
-    // ACE's focus_layer: frame generation warps the composed output image, which focus_layer doesn't make (its own
-    // layers then): composed as before while frame generation is asked for.
-    if (experiment.framegen && experiment.focusLayer && experiment.replayCompose) {
-        log_line("experiment: focus_layer off for this launch: frame generation warps the composed image (ACE)");
+    // focus_layer: frame generation warps the composed output image, which focus_layer doesn't make (its own layers
+    // then): composed as before while frame generation is asked for, in every game.
+    if (experiment.framegen && experiment.focusLayer) {
+        log_line("experiment: focus_layer off for this launch: frame generation warps the composed image");
         experiment.focusLayer = 0;
     }
     if (experiment.framegen)

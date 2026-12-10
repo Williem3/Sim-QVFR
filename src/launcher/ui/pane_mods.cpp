@@ -1865,6 +1865,13 @@ float settings_pane(float x, float y, float w, bool draw) {
         in.toggle(kTrayOnGameStart, tr(L"Hide to tray when a game starts"), app.s.trayOnGameStart,
                   tr(L"The window goes to the tray once Launch has started the game."));
     });
+    // Advanced: the focus area as a layer of its own ([quad] focus_layer, layer/config.cpp), on by default.
+    b.boxed(tr(L"Advanced"), [](Body& in) {
+        in.toggle(kFocusLayerToggle, tr(L"Focus as its own layer"), app.s.focusLayer,
+                  tr(L"The headset places the sharp focus area over the periphery itself, which saves GPU time. Off: "
+                     L"Sim-QVFR blends them into one picture, as before. Frame generation and the helmet overlay switch "
+                     L"back to the blended picture on their own."));
+    });
     // Settings from an older Sim-QVFR in another folder (an install beside a portable 1.2; settings_upgrade_ui.cpp).
     b.boxed(tr(L"Earlier settings"), [](Body& in) {
         in.action(tr(L"Import from Sim-QVFR 1.2"),
