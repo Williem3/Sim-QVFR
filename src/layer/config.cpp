@@ -402,6 +402,12 @@ void load_experiment() {
             experiment.focusLayer = 0;
         }
         experiment.focusLayerTrace = GetPrivateProfileIntW(L"experiment", L"focus_layer_trace", 0, ini.c_str()) != 0;
+        experiment.focusLayerTurned = GetPrivateProfileIntW(L"experiment", L"focus_layer_turned", 0, ini.c_str()) != 0;
+        experiment.focusLayerEvenRows =
+            GetPrivateProfileIntW(L"experiment", L"focus_layer_even_rows", 0, ini.c_str()) != 0;
+        if (experiment.focusLayer && experiment.focusLayerTurned)
+            log_line("experiment: focus_layer_turned=1: the focus layer as ACC's, a pose turned to the box's centre and a "
+                     "symmetric FOV, the focus image resampled into it");
         experiment.focusLayerUpscale = static_cast<int>(
             std::min(400u, GetPrivateProfileIntW(L"experiment", L"focus_layer_periphery_upscale", 0, ini.c_str())));
         if (experiment.focusLayer && experiment.focusLayerUpscale)

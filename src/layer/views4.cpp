@@ -221,6 +221,31 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
         d.viewTan[3] = edge + 10.0f * static_cast<float>(alphaMode);
         std::memset(d.regionTan, 0, sizeof(d.regionTan));
         std::memset(d.color, 0, sizeof(d.color));
+        if (experiment.focusLayerTurned) {
+            // As ACC's: the layer's frame turned (yaw, then pitch) to the box's centre, a symmetric FOV around it
+            // covering the box's corners; FocusLayerPS's region path takes each texel's direction in that frame into
+            // the eye's (rotation) and samples the off-axis focus image there (outside the box: alpha 0).
+            const double cx = 0.5 * (d.focusTan[0] + d.focusTan[1]), cy = 0.5 * (d.focusTan[2] + d.focusTan[3]);
+            const double yaw = -std::atan(cx), pitch = std::atan(cy / std::sqrt(1 + cx * cx));
+            const XrQuaternionf qYaw{0, static_cast<float>(std::sin(yaw / 2)), 0, static_cast<float>(std::cos(yaw / 2))};
+            const XrQuaternionf qPitch{static_cast<float>(std::sin(pitch / 2)), 0, 0, static_cast<float>(std::cos(pitch / 2))};
+            const XrQuaternionf turn = qmul(qYaw, qPitch);
+            float back[9];
+            to_matrix(qconj(turn), back);  // eye frame -> the turned frame
+            float mx = 0, my = 0;
+            for (int c = 0; c < 4; ++c) {
+                const float x = d.focusTan[c & 1], y = d.focusTan[2 + (c >> 1)], z = -1;
+                const float tx = back[0] * x + back[1] * y + back[2] * z, ty = back[3] * x + back[4] * y + back[5] * z,
+                            tz = back[6] * x + back[7] * y + back[8] * z;
+                mx = std::max(mx, std::fabs(tx / -tz));
+                my = std::max(my, std::fabs(ty / -tz));
+            }
+            const float region[4] = {-mx, mx, my, -my};
+            std::memcpy(d.regionTan, region, sizeof(region));
+            to_matrix(turn, d.rotation);  // the turned frame -> the eye's (the focus image's)
+            quad.layerTurn[e] = turn;
+            std::memcpy(quad.layerTurnTan[e], region, sizeof(region));
+        }
         std::memcpy(quad.layerFocusTan[e], d.focusTan, sizeof(d.focusTan));
         std::memcpy(quad.layerOuterTan[e], d.outerTan, sizeof(d.outerTan));
     }
@@ -308,6 +333,35 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
             } else if (got == XR_SUCCESS) {
                 next.ReleaseSwapchainImage(quad.upChain, &upRelease);
             }
+        }
+    }
+    // focus_layer_even_rows: an even periphery rect, the down tangent moved up by the row left off (its FOV then still
+    // spans the rect's texels exactly)
+    if (experiment.focusLayerEvenRows && (quad.layerOuterRect[0].extent.height & 1)) {
+        const int rows = quad.layerOuterRect[0].extent.height;
+        for (int e = 0; e < 2; ++e) {
+            quad.layerOuterRect[e].extent.height = rows - 1;
+            const float u = quad.layerOuterTan[e][2], d = quad.layerOuterTan[e][3];
+            quad.layerOuterTan[e][3] = u - (u - d) * static_cast<float>(rows - 1) / static_cast<float>(rows);
+        }
+        static bool evenSaid = false;
+        if (!evenSaid) {
+            evenSaid = true;
+            logf("views4 d3d12: focus_layer_even_rows: the periphery rect %d -> %d rows, down tangent %.5f -> %.5f", rows,
+                 rows - 1, quad.layerOuterTan[0][2] - (quad.layerOuterTan[0][2] - quad.layerOuterTan[0][3]) * rows / (rows - 1),
+                 quad.layerOuterTan[0][3]);
+        }
+    }
+    quad.layerTurned = experiment.focusLayerTurned;
+    if (quad.layerTurned) {
+        static bool turnSaid = false;
+        if (!turnSaid) {
+            turnSaid = true;
+            logf("views4 d3d12: focus_layer_turned: eye 0's focus layer turned to the box's centre (q %.4f %.4f %.4f %.4f), "
+                 "symmetric FOV tangents %.4f %.4f %.4f %.4f (the box %.4f %.4f %.4f %.4f in the eye's frame), resampled",
+                 quad.layerTurn[0].x, quad.layerTurn[0].y, quad.layerTurn[0].z, quad.layerTurn[0].w, quad.layerTurnTan[0][0],
+                 quad.layerTurnTan[0][1], quad.layerTurnTan[0][2], quad.layerTurnTan[0][3], quad.layerFocusTan[0][0],
+                 quad.layerFocusTan[0][1], quad.layerFocusTan[0][2], quad.layerFocusTan[0][3]);
         }
     }
     quad.v4Layered = true;
@@ -728,6 +782,10 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                     copy[v].subImage.imageArrayIndex = 0;
                     focusViews[v] = copy[v];
                     focusViews[v].fov = tangents_fov(quad.layerFocusTan[v]);
+                    if (quad.layerTurned) {  // focus_layer_turned: the turned frame and its symmetric FOV
+                        focusViews[v].pose.orientation = qmul(copy[v].pose.orientation, quad.layerTurn[v]);
+                        focusViews[v].fov = tangents_fov(quad.layerTurnTan[v]);
+                    }
                     focusViews[v].subImage.swapchain = quad.focusChain;
                     focusViews[v].subImage.imageRect = {{quad.layerFocusRect[v][0], quad.layerFocusRect[v][1]},
                                                         {quad.layerFocusRect[v][2], quad.layerFocusRect[v][3]}};

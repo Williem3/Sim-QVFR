@@ -125,7 +125,13 @@ struct Experiment {
     bool focusLayerTrace = false;
     // [experiment] focus_layer_periphery_upscale, percent (0 off; 100 the same pass at 1x, 250 2.5x): ACE's periphery
     // enlarged by our own pass (Catmull-Rom) before the runtime gets it, with focus_layer on ACE's API path.
-    int focusLayerUpscale = 0;  // [experiment] focus_layer_trace=1: the wobble trace at the 600th frame (views4_submit)
+    int focusLayerUpscale = 0;
+    // [experiment] focus_layer_turned=1: ACE's focus layer submitted as ACC's is, a pose turned to the box's centre with
+    // a symmetric FOV around it, the off-axis focus image resampled into that frustum (FocusLayerPS's region path).
+    bool focusLayerTurned = false;
+    // [experiment] focus_layer_even_rows=1: the periphery layer's rect an even number of rows (an odd height loses its
+    // bottom row and the down tangent moves up by that row), for a runtime that aligns a layer's rect to even rows.
+    bool focusLayerEvenRows = false;  // [experiment] focus_layer_trace=1: the wobble trace at the 600th frame (views4_submit)
     // focus_layer_alpha as the ini last gave it (-1 unset; live_apply on the ini worker): a live change of the key (the
     // headset menu's Focus layer edge) applies, a Ctrl+Alt+A pick holds until the key itself changes.
     int focusLayerAlphaIni = -1;
@@ -597,6 +603,10 @@ struct Quad {
     int layerFocusRect[2][4] = {};   // each eye's focus view in focusChain: x, y, w, h
     XrRect2Di layerOuterRect[2] = {};  // each eye's periphery in ACE's image (the live periphery's region)
     float layerFocusTan[2][4] = {}, layerOuterTan[2][4] = {};
+    // focus_layer_turned: each eye's turn (eye frame -> the box centre's) and the symmetric FOV submitted in it
+    bool layerTurned = false;
+    XrQuaternionf layerTurn[2] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
+    float layerTurnTan[2][4] = {};
     uint64_t layered = 0;  // frames sent as two layers
     // focus_layer's wobble trace (views4_submit's 'layer trace' lines): frames still to log (Ctrl+Alt+W in a development
     // build, or [experiment] focus_layer_trace at the 600th frame), and what replay_compose used for this frame: the
