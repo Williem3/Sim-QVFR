@@ -91,7 +91,7 @@ struct Settings {
     bool cpuIsolateMain = kCpuIsolateMain.def != 0;
     // [cpu] turbo (layer/turbo.h): the game's xrWaitFrame returns at once, the runtime's wait beside its CPU work (live).
     bool turbo = kTurbo.def != 0;
-    bool focusLayer = kFocusLayer.def != 0;  // [quad] focus_layer (Settings, Advanced: Focus as its own layer)
+    bool focusLayer = kFocusLayer.def != 0;  // [quad] focus_layer_on (Settings, Advanced: Focus as its own layer)
     // Sim-QVFR's frame generation (LMU, layer/framegen.h): on (at launch), Automatic (else Fixed 2x), Automatic's kick-in
     // (percent of the refresh) and headroom (percent); the last three live.
     bool ownFg = kFramegenOn.def != 0;

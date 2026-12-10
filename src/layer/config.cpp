@@ -325,16 +325,22 @@ void load_experiment() {
     // (experiment.focusLayer); 2: as two quad layers, one per eye. A D3D11 game composed by the layer: separate views
     // (LMU) or eye columns (ACC: the periphery is its eye view's region of the game's whole image); or ACE's API path
     // (D3D12: replay_compose, checked again below once the path is known).
-    // On by default for every game the layer composes (the launcher's Settings, Advanced: Focus as its own layer, [quad]
-    // focus_layer; 0 off: composed as before). [experiment] focus_layer=2 (a test) the quads instead. Games that compose
-    // in-game themselves (ATS/ETS2, rFactor 2) or another way: not applicable, said once.
+    // Off by default (the launcher's Settings, Advanced: Focus as its own layer, [quad] focus_layer_on=1 turns it on; 0
+    // composed as before): it had trouble on runtimes other than Pimax's. [experiment] focus_layer=2 (a test) the quads
+    // instead. Games that compose in-game themselves (ATS/ETS2, rFactor 2) or another way: not applicable, said once.
+    // 2.0.2's key, [quad] focus_layer, is no longer read: its launcher wrote focus_layer=1 into every ini, so the new key
+    // turns it off once for everyone (said in the log when the old key is still 1).
     const bool aceFocusLayer = std::strcmp(game->info()->id, "ace") == 0;
-    const UINT quadKey = GetPrivateProfileIntW(L"quad", L"focus_layer", 1, ini.c_str());
+    const UINT quadKey = GetPrivateProfileIntW(L"quad", L"focus_layer_on", 0, ini.c_str());
     const UINT testKey = GetPrivateProfileIntW(L"experiment", L"focus_layer", 99, ini.c_str());
     experiment.focusLayer = testKey == 2 ? 2 : quadKey != 0 ? 1 : 0;
+    if (!experiment.focusLayer && GetPrivateProfileIntW(L"quad", L"focus_layer", 0, ini.c_str()) != 0)
+        log_line("experiment: focus_layer off: [quad] focus_layer=1 (from 2.0.2) is no longer read; off by default now "
+                 "(trouble on runtimes other than Pimax's). Settings, Advanced: Focus as its own layer turns it on "
+                 "([quad] focus_layer_on=1)");
     const bool composedHere =
         aceFocusLayer || (experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()));
-    // On by default (the Settings toggle) for ACE and ACC only, for now: LMU and X-Plane keep the composed picture
+    // When turned on (the Settings toggle): ACE and ACC only, for now: LMU and X-Plane keep the composed picture
     // until their own release (colour correction with focus_layer, frame generation with it); [experiment]
     // focus_layer=1 turns it on there for a test.
     const bool defaultOnGame = aceFocusLayer || std::strcmp(game->info()->id, "acc") == 0;

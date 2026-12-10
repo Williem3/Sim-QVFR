@@ -42,10 +42,11 @@ With ACC's DLSS on in its video settings (its quality setting doesn't matter), S
 - `acc_four_views_dlss_dll=0`: ACC's own DLSS DLL instead of Sim-QVFR's.
 - `acc_bloom_rule=0`: the focus views' bloom as before 2.0.1.
 - `acc_rendering_method=api`: the older API route (no game code changed), for comparisons.
-- `focus_layer=1`: no full-size picture put together by Sim-QVFR. ACC's side vision goes to the headset as ACC drew
-  it, and the sharp area goes as a second layer on top of it, which the headset's software blends in itself. Without it,
-  Sim-QVFR builds each eye's picture at the focus density (a 140% focus density makes a 140% picture). With the helmet
-  on, the picture is put together as before.
+- Focus as its own layer (Settings, Advanced; `[quad] focus_layer_on=1`, off by default): no full-size picture put
+  together by Sim-QVFR. ACC's side vision goes to the headset as ACC drew it, and the sharp area goes as a second layer
+  on top of it, which the headset's software blends in itself. Without it, Sim-QVFR builds each eye's picture at the
+  focus density (a 140% focus density makes a 140% picture). With the helmet on, the picture is put together as before.
+  Off by default because some headsets' software (outside Pimax's) shows it misplaced or with a coloured edge.
 - `focus_layer_alpha`: how the sharp area's edge is handed to the headset. Unset (default), it's picked for the
   headset's software: 7 on Pimax, 8 elsewhere (SteamVR). Both send the sharp picture alone with Feather as its fade,
   so the headset blends it over its own side vision with no coloured fringe.

@@ -120,9 +120,12 @@ inline constexpr IniInt kCpuIsolateMain{L"cpu", L"isolate_main_thread", 0, 0, 1,
 // CPU work, joined in its xrBeginFrame; 0 off (the default). Live; off with VectorXR's frame generation and in a baseline
 // or a log-only run.
 inline constexpr IniInt kTurbo{L"cpu", L"turbo", 0, 0, 1, 1};
-// [quad] focus_layer: the focus area as a layer of its own over the periphery (the headset's compositor places it; no
-// picture composed at the headset's native size), 1 by default; 0 composed as before (layer/config.cpp).
-inline constexpr IniInt kFocusLayer{L"quad", L"focus_layer", 1, 0, 1, 1};
+// [quad] focus_layer_on: the focus area as a layer of its own over the periphery (the headset's compositor places it;
+// no picture composed at the headset's native size); 0 by default (composed as before), 1 on (layer/config.cpp).
+// Off by default from 2.0.3: the focus layer had trouble on runtimes other than Pimax's (Willie, 2026-12-10). A new key,
+// not [quad] focus_layer: 2.0.2's launcher wrote focus_layer=1 into every ini, so the old key is no longer read and
+// every install starts off; the Settings toggle writes this one.
+inline constexpr IniInt kFocusLayer{L"quad", L"focus_layer_on", 0, 0, 1, 1};
 // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h FramegenAutomatic), live: on (else Fixed 2x); 2x below this
 // share of the refresh in delivered fps (the menu shows it as fps); the headroom the game must leave in a refresh before
 // the full rate again.
