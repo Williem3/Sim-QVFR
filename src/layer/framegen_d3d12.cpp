@@ -523,17 +523,17 @@ void framegen_d3d12_slot_end(bool skipEmptyFlush) {
     fg12.releasedThisSlot = false;
     // Inputs unused a while, and the images of a chain of the layer's own that's gone (focus_layer's focus or periphery
     // chain made again larger: views4.cpp retires the old one a few frames on).
-    XrSwapchain live[3];
+    XrSwapchain liveChains[3];
     {
         std::lock_guard guard(quad.mutex);
-        live[0] = quad.outChain, live[1] = quad.focusChain, live[2] = quad.upChain;
+        liveChains[0] = quad.outChain, liveChains[1] = quad.focusChain, liveChains[2] = quad.upChain;
     }
     fg12.wraps.erase(std::remove_if(fg12.wraps.begin(), fg12.wraps.end(),
-                                    [&live](const Wrapped& w) {
+                                    [&liveChains](const Wrapped& w) {
                                         if (w.acquired)
                                             return false;
                                         if (w.output)
-                                            return w.chain != live[0] && w.chain != live[1] && w.chain != live[2];
+                                            return w.chain != liveChains[0] && w.chain != liveChains[1] && w.chain != liveChains[2];
                                         return w.used + kIdleSlots < fg12.slots;
                                     }),
                      fg12.wraps.end());

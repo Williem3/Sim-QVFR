@@ -1429,8 +1429,9 @@ int SIM_QVFR_TEST_MAIN() {
             warp_crop_part(0.5f, 0.5f, 800, 600, part);
             check(part[0] == 0 && part[1] == 0 && part[2] == 1 && part[3] == 1, "crop: a smaller eye whole");
         }
-        check(kWarpGlassOffset == kWarpCounters + 512 && kWarpCountsTotal == kWarpGlassOffset + 8,
-              "glass: its 8 counters after the histogram");
+        check(kWarpGlassOffset == kWarpCounters + 512 && kWarpLayerOffset == kWarpGlassOffset + 8 &&
+                  kWarpCountsTotal == kWarpLayerOffset + 4,
+              "glass: its 8 counters after the histogram, then focus_layer's 4");
         // framegen_reactive_bits: the mask read as the game's bit flags (ACE's post_process_flags).
         check(FramegenWarpSettings{}.reactiveBits == kWarpReactiveBitsUnset && kWarpReactiveBitsDefault == 0 &&
                   !FramegenWarpSettings{}.debugReactive && !FramegenWarpSettings{}.diag,
