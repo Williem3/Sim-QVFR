@@ -20,7 +20,8 @@ endif()
 # ran the machine out of memory.
 set(CMAKE_VS_GLOBALS "UseMultiToolTask=true" "EnforceProcessCountAcrossBuilds=true")
 # The standard and Windows headers most sources include, precompiled once per big target (sim_qvfr_core, sim_qvfr_layer,
-# the launcher's two): a clean build takes about a fifth less. A source that sets macros before its own includes skips it.
+# the launcher's two, the game mods): a clean build takes about a fifth less. A source that sets macros before its own
+# includes skips it.
 set(SIM_QVFR_PCH <algorithm> <atomic> <cmath> <cstdint> <cstdio> <cstring> <filesystem> <map> <mutex> <string> <vector>
   <windows.h>)
 
@@ -1542,6 +1543,14 @@ target_link_options(sim_qvfr_tests PRIVATE /Brepro)
 # quarantined small unsigned test exes (Program:Win32/Wacapew.A!ml, Trojan:Win32/Cloxer). Scans of variants of the
 # same exe: the linker's default manifest is what got them flagged (with or without version info); with no manifest
 # they are clean. Their manifest only asked to run as the invoker, which an x64 console exe does without one.
+# The game mods and their in-process copies take the same precompiled headers: their sources are about half of a clean
+# build, and the standard headers were most of a small source's compile time (clean build ~190 s -> ~145 s).
+foreach(_pch_target sim_qvfr_scs sim_qvfr_scs_inproc sim_qvfr_xplane sim_qvfr_ace sim_qvfr_ace_inproc sim_qvfr_lmu
+        sim_qvfr_lmu_inproc sim_qvfr_acc sim_qvfr_acc_inproc sim_qvfr_rf2)
+  if(TARGET ${_pch_target})
+    target_precompile_headers(${_pch_target} PRIVATE ${SIM_QVFR_PCH})
+  endif()
+endforeach()
 get_property(_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 foreach(_target IN LISTS _targets)
   get_target_property(_type ${_target} TYPE)
