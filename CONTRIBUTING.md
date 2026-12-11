@@ -110,7 +110,8 @@ and `LIB`), which an ordinary shell doesn't have, so `build.ps1` loads it itself
 - It finds Visual Studio with `vswhere`, runs `vcvars64.bat` and keeps what it changed in
   `%LOCALAPPDATA%\sim-qvfr-dev`, so later builds start in under a second.
 - It configures `build\` with the `Ninja Multi-Config` generator on the first run.
-- It builds and tests at below-normal priority, so a game in the headset keeps its frames.
+- It builds and tests at normal priority: several builds often run at once, and a raised or lowered one makes them
+  starve or crash one another.
 
 Options:
 - `-Filter lmu` runs only the tests whose names match.
@@ -172,6 +173,11 @@ after running every test. It needs the same Visual Studio setup and loads its en
 launcher's About pane names in a development build. Update that line when the next release is planned.
 The whole release process, step by step (stable, nightly, mods, signing, the mods index), is
 [docs/RELEASING.md](docs/RELEASING.md).
+
+A test package for a headset run doesn't need that second build: `package.ps1 -FromBuild build -Version <name>`
+(with the same `-NgxSdk` / `-FfxSdk` the folder was configured with) packages what `build.ps1` built and tested in
+`build\`, in seconds. It refuses a folder whose binaries are newer than its last test run or whose last run failed,
+writes the folder and that run into `VERSION.txt`, makes no SDK zip, and is never used for a release.
 
 Every package says whether it has DLSS: `-NgxSdk <folder>` (the SDK folder above) builds with it and ships
 `nvngx_dlss.dll` beside the layer, with NVIDIA's licence in `licenses\`; `-NoDlss` builds without it. The package

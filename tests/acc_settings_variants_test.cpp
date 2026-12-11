@@ -12,13 +12,16 @@
 // and with them off (`off`) they must still show the miss they had. The others are expected suspects: reported, not
 // failed (a crash fails).
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <windows.h>
@@ -1088,11 +1091,38 @@ struct ChildRun {
     int exit = -1;
     std::string out;
 };
+// The environment block for one child: the parent's, with TEMP, TMP and SIM_QVFR_LOG in a folder of the child's own, so
+// children running side by side never share a settings folder or a log.
+std::vector<wchar_t> child_environment(const std::wstring& folder) {
+    std::vector<wchar_t> block;
+    const auto add = [&block](const std::wstring& entry) { block.insert(block.end(), entry.c_str(), entry.c_str() + entry.size() + 1); };
+    if (wchar_t* env = GetEnvironmentStringsW()) {
+        for (const wchar_t* e = env; *e; e += std::wcslen(e) + 1) {
+            const std::wstring entry(e);
+            if (_wcsnicmp(e, L"TEMP=", 5) != 0 && _wcsnicmp(e, L"TMP=", 4) != 0 && _wcsnicmp(e, L"SIM_QVFR_LOG=", 13) != 0)
+                add(entry);
+        }
+        FreeEnvironmentStringsW(env);
+    }
+    add(L"TEMP=" + folder);
+    add(L"TMP=" + folder);
+    add(L"SIM_QVFR_LOG=" + folder + L"\\test.log");
+    block.push_back(0);
+    return block;
+}
+
 ChildRun run_child(const char* variant, bool fixesOff) {
     ChildRun r;
     char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     std::string cmd = std::string("\"") + exe + "\" acc_settings_variants_test " + variant + (fixesOff ? " off" : "");
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::string leaf = std::string("child-") + variant + (fixesOff ? "-off" : "");
+    const std::filesystem::path folder = std::filesystem::path(tmp) / std::wstring(leaf.begin(), leaf.end());
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    std::vector<wchar_t> environment = child_environment(folder.wstring());
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
     HANDLE readPipe = nullptr, writePipe = nullptr;
     if (!CreatePipe(&readPipe, &writePipe, &sa, 0))
@@ -1107,7 +1137,8 @@ ChildRun run_child(const char* variant, bool fixesOff) {
     PROCESS_INFORMATION pi = {};
     std::vector<char> line(cmd.begin(), cmd.end());
     line.push_back(0);
-    if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT, environment.data(), nullptr,
+                        &si, &pi)) {
         CloseHandle(readPipe);
         CloseHandle(writePipe);
         return r;
@@ -1125,6 +1156,7 @@ ChildRun run_child(const char* variant, bool fixesOff) {
     r.exit = static_cast<int>(code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    std::filesystem::remove_all(folder, ec);
     return r;
 }
 
@@ -1146,6 +1178,40 @@ std::vector<std::string> lines_with(const std::string& text, const char* prefix)
     return out;
 }
 
+// Every child run the checks below read, started side by side before them, a few at a time (each is a WARP device that
+// runs several threads itself): the test then takes about as long as its slowest few children, not all of them in a row.
+std::map<std::string, ChildRun> prefetched;
+std::string run_key(const std::string& variant, bool off) { return variant + (off ? "|off" : "|on"); }
+void prefetch_children() {
+    std::vector<std::pair<std::string, bool>> jobs;
+    for (const Variant& v : kVariants) {
+        jobs.emplace_back(v.name, false);
+        if (fixed_of(v.name))
+            jobs.emplace_back(v.name, true);
+        if (std::strncmp(v.name, "room-", 5) == 0)
+            jobs.emplace_back(std::string(v.name) + "-noroom", false);
+    }
+    jobs.emplace_back("room-fsr-ratios-nodiag", false);
+    std::vector<ChildRun> results(jobs.size());
+    std::atomic<size_t> next{0};
+    const unsigned width = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 6u);
+    std::printf("     %zu child runs, %u side by side\n", jobs.size(), width);
+    std::vector<std::thread> workers;
+    for (unsigned w = 0; w < width; ++w)
+        workers.emplace_back([&] {
+            for (size_t i = next++; i < jobs.size(); i = next++)
+                results[i] = run_child(jobs[i].first.c_str(), jobs[i].second);
+        });
+    for (std::thread& t : workers)
+        t.join();
+    for (size_t i = 0; i < jobs.size(); ++i)
+        prefetched[run_key(jobs[i].first, jobs[i].second)] = std::move(results[i]);
+}
+ChildRun child(const std::string& variant, bool off) {
+    const auto found = prefetched.find(run_key(variant, off));
+    return found != prefetched.end() ? found->second : run_child(variant.c_str(), off);
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
@@ -1161,6 +1227,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     v.kind == pc::ViewKind::kEye ? "TAKEN FOR AN EYE" : v.kind == pc::ViewKind::kAdopt ? "ADOPTED AS THE EYE PAIR" : "not an eye",
                     v.v.failed, v.v.refusal.test, v.v.refusal.wanted.c_str(), v.v.refusal.got.c_str());
     }
+    prefetch_children();
     std::printf("\n| variant | fixes | steps claimed | steps missed | replayed roles agree |\n|---|---|---|---|---|\n");
     std::string details;
     double mirrorFix[3] = {-1, 0, 0}, mirrorNoFix[3] = {-1, 0, 0};  // focus mean, prepass, base (the last frame)
@@ -1170,7 +1237,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             if (off && !fx)
                 continue;
             const std::string tag = std::string(v.name) + (fx ? (off ? " (fixes off)" : " (fixes on)") : "");
-            const ChildRun r = run_child(v.name, off);
+            const ChildRun r = child(v.name, off);
             const std::vector<std::string> claimed = lines_with(r.out, "CLAIMED "), missed = lines_with(r.out, "MISSED "),
                                            agree = lines_with(r.out, "AGREE "), ledgerLine = lines_with(r.out, "LEDGER");
             int a = 0, c = -1;
@@ -1248,7 +1315,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                       tag + ": the atlas's four views hold an image (" + (views.empty() ? std::string("not read") : views[0]) + ")");
                 // the eyes the same picture as without the room (the cut and FSR's upscale keep the eye whole): a 16 x 12
                 // grid of each eye cell, against the variant run without the room
-                const ChildRun ref = run_child((std::string(v.name) + "-noroom").c_str(), false);
+                const ChildRun ref = child(std::string(v.name) + "-noroom", false);
                 bool nouvDiffers = false;
                 for (int eye = 0; eye < 2; ++eye) {
                     const std::string key = "ATLASGRID" + std::to_string(eye);
@@ -1295,7 +1362,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             }
             // phase 7 (P2): the same run with every diagnostic off gives the same picture bit for bit
             if (std::strcmp(v.name, "room-fsr-ratios") == 0 && !off) {
-                const ChildRun quiet = run_child("room-fsr-ratios-nodiag", false);
+                const ChildRun quiet = child("room-fsr-ratios-nodiag", false);
                 bool same = true;
                 std::string hashes;
                 for (int k = 0; k < 4; ++k) {
