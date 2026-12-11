@@ -19,6 +19,7 @@
 #include "../../engine/multi_view_shaders.h"
 #include "corner.h"
 #include "dlss_probe.h"
+#include "launch_sizes.h"
 #include "fixation.h"
 #include "ats/game.h"
 #include "ets2/game.h"
@@ -46,8 +47,8 @@ public:
         // QVFR at the D3D11 level: on by default, with the launcher's QVFR switch ([experiment] mode other than off) and
         // [experiment] scs_qvfr (default 1). The focus view's scene draws by NVIDIA's multi-view rendering where the
         // device has it, by Sim-QVFR's own (instancing) on every other GPU: the corner picks at xrCreateSession.
-        // scs_corner / scs_focus: the launch's sizes in percent (70 / 30; 0: that part off); the headset menu's sizes
-        // ([experiment] periphery_scale, focus_percent) take over at the first live read.
+        // The launch's sizes: the launcher's (periphery_scale, focus_percent, focus_height_percent, focus_density), fitted
+        // as the headset menu fits them (launch_sizes.h); [experiment] scs_corner / scs_focus, when set, as before.
         // NVIDIA Aftermath (dev builds with the SDK; [experiment] aftermath=1): crash dumps on before the game's device.
         if (simqvfr::kDevBuild && ini && GetPrivateProfileIntW(L"experiment", L"aftermath", 0, ini) != 0) {
             if (!simqvfr::aftermath::built())
@@ -56,13 +57,9 @@ public:
                 simqvfr::aftermath::enable_dumps();
         }
         wchar_t iniMode[32] = L"";
-        cornerPercent_ = launch_corner(ini, iniMode);
-        const simqvfr::games::GameInfo::Defaults& sizes = info()->defaults;
-        focusPercent_ = cornerPercent_ ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"scs_focus",
-                                                                                 sizes.focusWidth > 0 ? sizes.focusWidth : 30, ini))
-                                       : 0;
-        if (focusPercent_ < 0 || focusPercent_ + cornerPercent_ > 100)
-            focusPercent_ = cornerPercent_ <= 90 ? std::min(30, 100 - cornerPercent_) : 0;
+        launch_ = launch_sizes_of(ini, iniMode);
+        cornerPercent_ = launch_.corner;
+        focusPercent_ = cornerPercent_ ? launch_.focusX : 0;
         if (focusPercent_ > 0)
             shaderProbe_ = true;  // the scene draws need the shaders' twins
         // The focus replays' full-screen shaders that turn their vertex into screen pixels (the light list's tiles) get
@@ -123,15 +120,17 @@ public:
         // Sim-QVFR's own DLSS (corner.h CornerDlss): with the corner, [dlss] (live), unless [experiment] scs_dlss=0.
         if (cornerPercent_ && shaderProbe_ && GetPrivateProfileIntW(L"experiment", L"scs_dlss", 1, ini) != 0)
             configure_dlss(ini);
-        simqvfr::logf("scs: QVFR at the D3D11 level %s (mode=%ls, scs_qvfr): corner %d%%, focus box %d%%; probes: pass %s, "
-                      "shader %s",
-                      cornerPercent_ ? "on" : "off", iniMode, cornerPercent_, focusPercent_, passProbe_ ? "on" : "off",
+        simqvfr::logf("scs: QVFR at the D3D11 level %s (mode=%ls, scs_qvfr): corner %d%% (from %s%s), focus box %d%% x %d%% "
+                      "at %d%% density (from %s); probes: pass %s, shader %s",
+                      cornerPercent_ ? "on" : "off", iniMode, cornerPercent_, launch_.cornerFrom,
+                      launch_.raised ? ", raised to this path's least" : "", focusPercent_,
+                      focusPercent_ ? launch_.focusY : 0, launch_.density, launch_.focusFrom, passProbe_ ? "on" : "off",
                       shaderProbe_ ? "on" : "off");
     }
     // The layer's own reports and CPU settings: QVFR runs here whenever the corner will (read from the ini at load).
     bool own_qvfr(const wchar_t* ini) const override {
         wchar_t iniMode[32] = L"";
-        return launch_corner(ini, iniMode) > 0;
+        return launch_sizes_of(ini, iniMode).corner > 0;
     }
     bool observes_d3d11() const override { return passProbe_ || shaderProbe_ || cornerPercent_; }
     // The focus box follows the gaze: where it points on each eye's screen (x right, y down, 0..1), from the eye's
@@ -202,8 +201,9 @@ public:
     void d3d11_session(ID3D11Device* device) override {
         if (shaderProbe_)
             simqvfr::mvs::mvr_probe_device(device);
-        if (cornerPercent_)
-            corner_install(device, cornerPercent_, shaderProbe_ ? focusPercent_ : 0);
+        if (cornerPercent_ && corner_install(device, cornerPercent_, shaderProbe_ ? focusPercent_ : 0) && launch_.fitted &&
+            shaderProbe_ && focusPercent_)  // the box's height and density as the menu has them, from the first frame on
+            corner_set_live(launch_.corner, launch_.focusX, launch_.focusY, launch_.density);
         if (passProbe_)
             pass_probe_install(device);
     }
@@ -260,19 +260,16 @@ public:
     }
 
 private:
-    // The corner's launch share in percent, 0 when QVFR is off: the launcher's QVFR switch ([experiment] mode other than
-    // off), [experiment] scs_qvfr (default 1) and a corner inside 1..99 ([experiment] scs_corner, default the game's
-    // periphery size). `iniMode`: the ini's mode, for the log.
-    int launch_corner(const wchar_t* ini, wchar_t (&iniMode)[32]) const {
+    // The launch's sizes (launch_sizes.h), corner 0 when QVFR is off: the launcher's QVFR switch ([experiment] mode
+    // other than off) and [experiment] scs_qvfr (default 1). `iniMode`: the ini's mode, for the log.
+    LaunchSizes launch_sizes_of(const wchar_t* ini, wchar_t (&iniMode)[32]) const {
         if (ini)
             GetPrivateProfileStringW(L"experiment", L"mode", L"off", iniMode, 32, ini);
         if (!analysis() || !ini || _wcsicmp(iniMode, L"off") == 0 ||
             GetPrivateProfileIntW(L"experiment", L"scs_qvfr", 1, ini) == 0)
-            return 0;
+            return {};
         const simqvfr::games::GameInfo::Defaults& sizes = info()->defaults;
-        const int corner = static_cast<int>(
-            GetPrivateProfileIntW(L"experiment", L"scs_corner", sizes.periphery > 0 ? sizes.periphery : 70, ini));
-        return corner > 0 && corner < 100 ? corner : 0;
+        return launch_sizes(ini, {sizes.periphery, sizes.focusWidth, sizes.density});
     }
 
     // The GPU-hang bisection keys (corner_set_diag), read at launch: scs_focus_draws=0, scs_focus_replays=0,
@@ -417,6 +414,7 @@ private:
     bool fsrForced3_ = false;  // [experiment] scs_fsr_provider=3 (a test): FSR 3.1 whatever [dlss] fsr_version says
     simqvfr::DlssSettings dlssSettings_;
     bool passProbe_ = false, shaderProbe_ = false;
+    LaunchSizes launch_;
     int cornerPercent_ = 0, focusPercent_ = 0;
     bool liveSeen_ = false;
     std::atomic<bool> gaze_{true};

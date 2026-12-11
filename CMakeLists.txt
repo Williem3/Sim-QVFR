@@ -1296,6 +1296,12 @@ target_include_directories(lmu_game_settings_test PRIVATE src)
 target_compile_definitions(lmu_game_settings_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(lmu_game_settings_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_game_settings_test PRIVATE sim_qvfr_launcher_shared)
+# The SCS games' sizes at launch from the launcher's keys, fitted as the headset menu fits them; scs_corner /
+# scs_focus still override (tests/scs_launch_sizes_test.cpp; games/scssoftware/launch_sizes.h).
+sim_qvfr_test(scs_launch_sizes_test tests/scs_launch_sizes_test.cpp)
+target_include_directories(scs_launch_sizes_test PRIVATE src)
+target_compile_definitions(scs_launch_sizes_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_launch_sizes_test PRIVATE /W4 /permissive- /utf-8)
 # The SCS games' anti-aliasing set to TAA for their DLSS: config.cfg's r_aa line alone (tests/scs_game_config_test.cpp).
 sim_qvfr_test(scs_game_config_test tests/scs_game_config_test.cpp)
 target_include_directories(scs_game_config_test PRIVATE src)
