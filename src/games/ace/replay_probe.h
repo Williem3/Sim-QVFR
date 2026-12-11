@@ -11,7 +11,8 @@
 //   format and samples), and each OMSetRenderTargets of the list is redirected to the twins. The pass constants (root
 //   parameter 1) are copied on the GPU into our buffer with an off-axis focus remap of every projection (x' = a x + b w,
 //   y' = c y + d w around each eye's own centre); the viewports and scissors are our focus rects. The replay executes on
-//   the game's queue right after the batch that holds the game's list. At sample frames the same lists are also replayed
+//   the game's queue right after the game's list, inside its batch (replay_interleave; 0: after the whole batch). At
+//   sample frames the same lists are also replayed
 //   unchanged into eye-size reference twins; depth and colour twins are saved (logs\replay) and compared pixel by pixel
 //   through the remap. Nothing of the game's is written or transitioned.
 #pragma once
@@ -19,6 +20,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <d3d12.h>
 
@@ -97,7 +100,12 @@ struct ReplayFocusSettings {
                                   // eye 0's maps (the sky at its own place, the haze at their right edge)
     bool fixation = true;         // replay_fixation: the left focus view's depth at its centre read (replay_fixation.cpp),
                                   // the layer converging both eyes' boxes at that distance (qvfr_fixation_m)
-    int cull = 0;                 // replay_cull: ACE's instance visibility pass replayed with the focus frustums, the focus
+    bool interleave = true;       // replay_interleave (default 1): each focus replay runs right after the game's list it
+                                  // copies, inside the game's batch, so it reads the game's buffers as that list did. On
+                                  // AMD ACE's per-eye scene lists share one indirect argument buffer that the next eye's
+                                  // culling rewrites: replays after the whole batch read the other eye's arguments (GPU
+                                  // page fault, device hung; issues 69/71). 0: after the game's whole batch, as before.
+    int cull = 0;                // replay_cull: ACE's instance visibility pass replayed with the focus frustums, the focus
                                   // replays' indirect draws from its results: 1 computed only, 2 used, 3 used in alternate
                                   // 900-frame windows (an A/B)
     bool cullProbe = false;       // replay_cull_probe=1 (diagnostic): by 900-frame window, the focus scene replays whole,
@@ -127,6 +135,21 @@ struct ReplayFocusSettings {
 // Returns false when the matrix doesn't invert. Exposed for the offline test.
 bool replay_focus_inverse_projection(const float (&eye)[16], double box, float (&focus)[16], double gazeX = 0,
                                      double gazeY = 0, double boxY = 0);
+
+// One ExecuteCommandLists call of a game batch with focus replays: the game's lists [from, from + count) of the batch,
+// or (`ours`) the batch's replays [from, from + count), in the order they were found.
+struct ReplayBatchPart {
+    bool ours = false;
+    uint32_t from = 0;
+    uint32_t count = 0;
+};
+
+// The calls a game batch of `n` lists runs as. `found` holds, in batch order, each game list with replays: its index
+// in the batch and the number of the batch's replays up to and including its own. `interleave` (replay_interleave):
+// each such game list, and the game's lists before it, then its replays; then the rest of the batch. Otherwise the whole
+// batch, then every replay. Pure, for tests/replay_focus_test.cpp.
+std::vector<ReplayBatchPart> replay_batch_order(uint32_t n, const std::vector<std::pair<uint32_t, size_t>>& found,
+                                                bool interleave);
 
 // The depth terms (depth = a + b / w, w the view distance) and the centre ray's tangents (tx, ty) of a focus view from
 // its inverse projection as the tile culling takes it (q[i][k] = inverse[k * 4 + i], view = q . clip). False: not a

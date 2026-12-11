@@ -813,6 +813,35 @@ bool replay_focus_inverse_projection(const float (&eye)[16], double box, float (
     return true;
 }
 
+std::vector<ReplayBatchPart> replay_batch_order(uint32_t n, const std::vector<std::pair<uint32_t, size_t>>& found,
+                                                bool interleave) {
+    std::vector<ReplayBatchPart> parts;
+    const size_t replays = found.empty() ? 0 : found.back().second;
+    if (!interleave) {
+        if (n)
+            parts.push_back({false, 0, n});
+        if (replays)
+            parts.push_back({true, 0, static_cast<uint32_t>(replays)});
+        return parts;
+    }
+    uint32_t from = 0;
+    size_t done = 0;
+    for (const auto& [index, upTo] : found) {
+        if (index >= n || index < from || upTo < done)
+            continue;  // (not in batch order: never from execute_batch)
+        parts.push_back({false, from, index + 1 - from});
+        from = index + 1;
+        if (upTo > done)
+            parts.push_back({true, static_cast<uint32_t>(done), static_cast<uint32_t>(upTo - done)});
+        done = upTo;
+    }
+    if (from < n)
+        parts.push_back({false, from, n - from});
+    if (done < replays)  // (skipped entries' replays: still run, last)
+        parts.push_back({true, static_cast<uint32_t>(done), static_cast<uint32_t>(replays - done)});
+    return parts;
+}
+
 namespace replay_detail {  // declared in replay_internal.h
 std::string debug_name(ID3D12Resource* r) {
     wchar_t name[96] = {};
@@ -1265,6 +1294,22 @@ void gpu_marker(ID3D12CommandQueue* queue, uint8_t kind) {
     ReleaseSRWLockExclusive(&focus.lock);
 }
 
+// Under focus.lock, before the frame's first focus replay: the sample copy and last frame's focus colour, then the
+// frame's focus clear.
+void focus_frame_clear(ID3D12CommandQueue* queue) {
+    const uint64_t frame = focus.frame.load();
+    if (focus.clearedFrame.load() == frame || !focus.ready)
+        return;
+    if (focus.copyPending.load() && !focus.saving.load())
+        focus_copy_sample();  // the sample frame's replays are all done: copy before this frame's clear
+    focus_prev_copy(queue);   // last frame's focus colour, before this frame's clear
+    focus_mask_refresh();     // the focus mask's settings changed: the clear lists recorded again
+    ID3D12CommandList* clear[] = {focus_clear_list(frame), focus.eyeClearList.Get()};
+    // The eye references are drawn only at sample frames: cleared only then.
+    executeOriginal(queue, focus.sampleFrame.load() == frame ? 2u : 1u, clear);
+    focus.clearedFrame = frame;
+}
+
 void execute_batch(ID3D12CommandQueue* queue, UINT n, ID3D12CommandList* const* lists, bool stamped) {
     std::vector<Replay*> eyeFirst;  // the live periphery: our constants copies, ahead of the lists that read them
     if (probeMode == 3 && queue == focus.queue.Get() && eyeLive.lists.load(std::memory_order_relaxed)) {
@@ -1284,9 +1329,73 @@ void execute_batch(ID3D12CommandQueue* queue, UINT n, ID3D12CommandList* const* 
             executeOriginal(queue, static_cast<UINT>(ours.size()), ours.data());
         }
     }
+    // This batch's focus replays, found before it runs. Interleaved (replay_interleave), each runs right after the game's
+    // list it copies, so it reads the game's buffers (indirect arguments, counts, instances) as that list did. After the
+    // whole batch a later list may have rewritten them: on AMD ACE draws the scene in per-eye lists that share one
+    // indirect argument buffer, which the next eye's culling rewrites, and a replay read the other eye's arguments (DRED:
+    // our "focus replay" list's ExecuteIndirect faulting at 0xbeefdeadb000, device hung; issues 69/71).
+    const bool focusQueue = probeMode == 3 && queue == focus.queue.Get();
+    std::vector<Replay*> mine;
+    std::vector<std::pair<uint32_t, size_t>> found;  // a game list with replays: its index, the end of its replays in mine
+    bool interleave = false, holdsNgx = false;
+    if (focusQueue) {
+        AcquireSRWLockExclusive(&focus.lock);
+        for (UINT i = 0; i < n; ++i) {
+            // ID3D12GraphicsCommandList derives singly from ID3D12CommandList: the same object address.
+            const auto it = focus.pending.find(reinterpret_cast<List*>(lists[i]));
+            if (it != focus.pending.end()) {
+                mine.insert(mine.end(), it->second.begin(), it->second.end());
+                found.emplace_back(i, mine.size());
+                focus.pending.erase(it);
+            }
+        }
+        focus.pendingLists.store(focus.pending.size(), std::memory_order_relaxed);
+        if (!mine.empty()) {
+            ++focus.submitting;  // until signalled below (slots_writable)
+            // Our DLSS evaluations keep the old order: their submission holds NGX's lifetime (below), which the game's
+            // own lists must not run inside. (No NGX on AMD: there every batch is interleaved.)
+            holdsNgx = std::any_of(mine.begin(), mine.end(), [](const Replay* r) { return r->ngxLife != 0; });
+            interleave = focus.settings.interleave && !holdsNgx;
+            if (interleave)
+                focus_frame_clear(queue);  // ahead of the game's lists: none reads our images
+        }
+        ReleaseSRWLockExclusive(&focus.lock);
+    }
+    if (!mine.empty()) {
+        static std::atomic<bool> orderSaid{false}, ngxSaid{false};
+        if (!orderSaid.exchange(true)) {
+            if (focus.settings.interleave)
+                logf("replay order: interleaved (each focus replay right after its own ACE list; replay_interleave=0 for "
+                     "after the batch): %zu replay(s) after %zu of %u lists in the first batch",
+                     mine.size(), found.size(), n);
+            else
+                logf("replay order: after the batch (replay_interleave=0: every focus replay after ACE's whole batch, the "
+                     "old order)");
+        }
+        if (holdsNgx && focus.settings.interleave && !ngxSaid.exchange(true))
+            logf("replay order: a batch with our DLSS evaluations keeps the old order (its %zu focus replay(s) after ACE's "
+                 "whole batch of %u lists: their submission holds NGX's lifetime, which ACE's own lists must not run in)",
+                 mine.size(), n);
+    }
     if (stamped)
         gpu_marker(queue, gpuBatchKind);  // the game's batch (or our compositor's) starts here
-    executeOriginal(queue, n, lists);
+    if (interleave) {
+        std::vector<ID3D12CommandList*> ours;
+        for (const ReplayBatchPart& p : replay_batch_order(n, found, true)) {
+            if (!p.ours) {
+                if (stamped && p.from)
+                    gpu_marker(queue, gpuBatchKind);  // the game's time again, not the last replay step's
+                executeOriginal(queue, p.count, lists + p.from);
+                continue;
+            }
+            ours.clear();
+            for (uint32_t i = 0; i < p.count; ++i)
+                ours.push_back(mine[p.from + i]->list.Get());
+            executeOriginal(queue, p.count, ours.data());
+        }
+    } else {
+        executeOriginal(queue, n, lists);
+    }
     if (!eyeFirst.empty()) {
         const uint64_t value = focus.fenceValue.fetch_add(1) + 1;
         queue->Signal(focus.fence.Get(), value);
@@ -1298,62 +1407,39 @@ void execute_batch(ID3D12CommandQueue* queue, UINT n, ID3D12CommandList* const* 
         ReleaseSRWLockExclusive(&focus.lock);
         eyeLive.executed.fetch_add(eyeFirst.size(), std::memory_order_relaxed);
     }
-    if (probeMode != 3 || queue != focus.queue.Get())
-        return;
-    std::vector<Replay*> mine;
-    AcquireSRWLockExclusive(&focus.lock);
-    for (UINT i = 0; i < n; ++i) {
-        // ID3D12GraphicsCommandList derives singly from ID3D12CommandList: the same object address.
-        const auto it = focus.pending.find(reinterpret_cast<List*>(lists[i]));
-        if (it != focus.pending.end()) {
-            mine.insert(mine.end(), it->second.begin(), it->second.end());
-            focus.pending.erase(it);
-        }
-    }
-    focus.pendingLists.store(focus.pending.size(), std::memory_order_relaxed);
-    if (!mine.empty()) {
-        ++focus.submitting;  // until signalled below (slots_writable)
-        const uint64_t frame = focus.frame.load();
-        if (focus.clearedFrame.load() != frame && focus.ready) {
-            if (focus.copyPending.load() && !focus.saving.load())
-                focus_copy_sample();  // the sample frame's replays are all done: copy before this frame's clear
-            focus_prev_copy(queue);   // last frame's focus colour, before this frame's clear
-            focus_mask_refresh();     // the focus mask's settings changed: the clear lists recorded again
-            ID3D12CommandList* clear[] = {focus_clear_list(frame), focus.eyeClearList.Get()};
-            // The eye references are drawn only at sample frames: cleared only then.
-            executeOriginal(queue, focus.sampleFrame.load() == frame ? 2u : 1u, clear);
-            focus.clearedFrame = frame;
-        }
-    }
-    ReleaseSRWLockExclusive(&focus.lock);
     if (mine.empty())
         return;
-    // Our DLSS evaluations recorded before the game's last NGX shutdown name freed features: those replays are dropped
-    // (the game's lists above ran as they were). The submission holds NGX's lifetime, so no shutdown slips in between.
-    const uint64_t life = focus_ngx::lifetime();
     std::vector<Replay*> dropped;
-    const auto split = [&](uint64_t now) {
-        std::erase_if(mine, [&](Replay* r) {
-            const bool stale = r->ngxLife && r->ngxLife != now;
-            if (stale)
-                dropped.push_back(r);
-            return stale;
-        });
-    };
-    split(life);
-    const auto submit = [&] {
-        std::vector<ID3D12CommandList*> ours;
-        for (Replay* r : mine)
-            ours.push_back(r->list.Get());
-        if (!ours.empty())
-            executeOriginal(queue, static_cast<UINT>(ours.size()), ours.data());
-    };
-    const bool holdsNgx = std::any_of(mine.begin(), mine.end(), [](const Replay* r) { return r->ngxLife != 0; });
-    if (!holdsNgx) {
-        submit();
-    } else if (!focus_ngx::in_lifetime(life, submit)) {
-        split(UINT64_MAX);  // shut down just now: every stamped one goes, the rest run
-        submit();
+    if (!interleave) {  // the old order: every replay after the game's whole batch
+        AcquireSRWLockExclusive(&focus.lock);
+        focus_frame_clear(queue);
+        ReleaseSRWLockExclusive(&focus.lock);
+        // Our DLSS evaluations recorded before the game's last NGX shutdown name freed features: those replays are
+        // dropped (the game's lists above ran as they were). The submission holds NGX's lifetime, so no shutdown slips
+        // in between.
+        const uint64_t life = focus_ngx::lifetime();
+        const auto split = [&](uint64_t now) {
+            std::erase_if(mine, [&](Replay* r) {
+                const bool stale = r->ngxLife && r->ngxLife != now;
+                if (stale)
+                    dropped.push_back(r);
+                return stale;
+            });
+        };
+        split(life);
+        const auto submit = [&] {
+            std::vector<ID3D12CommandList*> ours;
+            for (Replay* r : mine)
+                ours.push_back(r->list.Get());
+            if (!ours.empty())
+                executeOriginal(queue, static_cast<UINT>(ours.size()), ours.data());
+        };
+        if (std::none_of(mine.begin(), mine.end(), [](const Replay* r) { return r->ngxLife != 0; })) {
+            submit();
+        } else if (!focus_ngx::in_lifetime(life, submit)) {
+            split(UINT64_MAX);  // shut down just now: every stamped one goes, the rest run
+            submit();
+        }
     }
     uint64_t value = 0;
     if (!mine.empty()) {

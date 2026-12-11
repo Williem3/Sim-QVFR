@@ -60,6 +60,8 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.flagsWidth = read_uint(ini, L"replay_flags_width", 1) != 0;
     f.depthFade = read_uint(ini, L"replay_depth_fade", 1) != 0;
     f.fixation = read_uint(ini, L"replay_fixation", 1) != 0;
+    // Each focus replay right after its own ACE list (AMD's shared indirect arguments, issues 69/71); 0: after the batch.
+    f.interleave = read_uint(ini, L"replay_interleave", 1) != 0;
     f.brightSteps = static_cast<int>(read_uint(ini, L"ace_brightness_steps", 0));
     f.rightAtmo = read_uint(ini, L"replay_right_atmo", 1) != 0;
     f.rightOwn = read_uint(ini, L"replay_right_eye_own", 0) != 0;
