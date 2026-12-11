@@ -29,6 +29,10 @@
 # -Installer: also sim-qvfr-setup-<release>.exe, the package's files as a per-user install (Inno Setup 6,
 # packaging\installer\sim-qvfr.iss; its ISCC.exe must be installed: https://jrsoftware.org/isdl.php). Signed with -Sign,
 # its uninstaller too. Never named sim-qvfr-*.zip: no launcher's update check takes it.
+# -FromBuild <build folder> (local test packages only): packages the binaries build.ps1 already built and tested in that
+# folder, with the source tree it was configured from, instead of a clean checkout, a second build and a second test run
+# (about 5 minutes less). The folder's last ctest run must be newer than every binary and have passed. No SDK zip. Pass
+# the same -NgxSdk / -FfxSdk the folder was configured with: the checks below refuse a mismatch. Releases never use it.
 # -TestBuild (local test packages only, never with -Sign): CMake SIM_QVFR_TEST_BUILD, so the launcher may take the
 # game picker's mods from a local stand-in (test-releases.txt beside the launcher, src/launcher/mod_update.h) and says TEST BUILD.
 param([string]$Version = '',
@@ -45,10 +49,14 @@ param([string]$Version = '',
       [switch]$TestBuild,    # local test packages only: SIM_QVFR_TEST_BUILD (the game picker's local stand-in)
       [switch]$Installer,    # also sim-qvfr-setup-<release>.exe (Inno Setup 6)
       [switch]$NoScan,  # local builds only: skips the Windows Defender scan before zipping
+      [string]$FromBuild = '',  # local test packages only: a build folder build.ps1 built and tested (see above)
       [string]$CertificateThumbprint = '4683DA63C881A76D5A1E803751B481F621ADF9C1',  # Certum, until 2027-11-04
       [string]$TimestampUrl = 'http://time.certum.pl')
 $ErrorActionPreference = 'Stop'
 if ($TestBuild -and $Sign) { throw '-TestBuild is never signed: a test package is for trying things on this PC' }
+if ($FromBuild -and ($Sign -or $Nightly -or $Installer -or $TestBuild -or $SkipTest)) {
+    throw '-FromBuild makes local test packages only: not with -Sign, -Nightly, -Installer, -TestBuild (a CMake option of the build) or -SkipTest'
+}
 if ($Installer -and $IncludeMods) { throw '-Installer installs the core only: not with -IncludeMods' }
 # Inno Setup 6's compiler, checked before anything is built.
 $iscc = ''
@@ -133,6 +141,32 @@ if ($Sign) {
     if ($certificate.NotAfter -lt (Get-Date)) { throw "Certificate $CertificateThumbprint expired on $($certificate.NotAfter)" }
 }
 $repo = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+# -FromBuild: the build folder's binaries and the source tree CMake configured it from, checked before anything else:
+# every binary built before the folder's last test run, and that run passed.
+$fromBuildNote = ''
+if ($FromBuild) {
+    $FromBuild = [IO.Path]::GetFullPath($FromBuild)
+    $cacheFile = Join-Path $FromBuild 'CMakeCache.txt'
+    if (-not (Test-Path -LiteralPath $cacheFile)) { throw "-FromBuild: $FromBuild has no CMakeCache.txt (not a build folder)" }
+    $cacheText = Get-Content -LiteralPath $cacheFile
+    $cacheValue = { param($key) ($cacheText | Where-Object { $_ -like "${key}:*=*" } | Select-Object -First 1) -replace '^[^=]*=', '' }
+    $repo = [IO.Path]::GetFullPath((& $cacheValue 'CMAKE_HOME_DIRECTORY'))
+    $lastTest = Join-Path $FromBuild 'Testing\Temporary\LastTest.log'
+    if (-not (Test-Path -LiteralPath $lastTest)) { throw "-FromBuild: $FromBuild has no test run (build.ps1 -Test, or -Filter <area>, first)" }
+    $tested = (Get-Item -LiteralPath $lastTest).LastWriteTime
+    $newest = Get-ChildItem -LiteralPath (Join-Path $FromBuild 'Release') -Recurse -File -Include *.exe, *.dll |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $newest) { throw "-FromBuild: $FromBuild\Release holds no binaries" }
+    if ($newest.LastWriteTime -gt $tested) {
+        throw "-FromBuild: $($newest.FullName) was built after the last test run ($tested): run build.ps1 -Test (or -Filter <area>) first"
+    }
+    $failedLog = Get-ChildItem -LiteralPath (Split-Path -Parent $lastTest) -Filter 'LastTestsFailed*.log' -File |
+        Where-Object { $_.LastWriteTime -ge $tested.AddSeconds(-5) }
+    if ($failedLog) { throw "-FromBuild: the last test run in $FromBuild failed ($($failedLog[0].FullName))" }
+    $passed = @(Select-String -LiteralPath $lastTest -SimpleMatch 'Test Passed.').Count
+    $fromBuildNote = "binaries: build folder $FromBuild (CMake SIM_QVFR_VERSION '$(& $cacheValue 'SIM_QVFR_VERSION')'), " +
+                     "its last test run $($tested.ToString('s')): $passed passed"
+}
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repo 'dist' }
 # Visual Studio's build environment for Ninja and the MSVC x64 tools, checked before anything is checked out.
 . (Join-Path $repo 'tools\vs_env.ps1')
@@ -163,7 +197,9 @@ $localCommitted = Invoke-Native 'git ls-tree' { git -C $repo ls-tree -r --name-o
 }
 if ($localCommitted) { throw "Commit $short has local analysis tools in it, which must never be committed: $($localCommitted -join ', ')" }
 if (Invoke-Native 'git status' { git -C $repo status --porcelain --untracked-files=no }) {
-    Write-Warning "The working tree has uncommitted changes; they are NOT in this package (it is built from $short)."
+    if ($FromBuild) { Write-Warning "The working tree has uncommitted changes: what $FromBuild built of them IS in this package." }
+    else { Write-Warning "The working tree has uncommitted changes; they are NOT in this package (it is built from $short)." }
+    if ($FromBuild) { $fromBuildNote += ", with uncommitted changes" }
 }
 if (-not $Version) {
     $cmake = (Invoke-Native 'git show' { git -C $repo show "${hash}:CMakeLists.txt" }) -join "`n"
@@ -189,68 +225,78 @@ $stage = Join-Path $OutputDirectory $name
 $archive = "$stage.zip"
 if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $archive)) { throw "$stage(.zip) already exists" }
 
-# Outside the repo's folder tree, so a sibling folder cannot stand in for a missing file. Under %TEMP%, not
-# %LOCALAPPDATA%: Defender's MpCmdRun can't scan folders directly under %LOCALAPPDATA% (fails with 0x80508023).
-$work = Join-Path (Join-Path $env:TEMP 'sim-qvfr-package') ([Guid]::NewGuid().ToString('N').Substring(0, 8))
-Invoke-Native 'git worktree add' { git -C $repo worktree add --detach $work $hash } | Out-Null
-# Built through a drive letter of its own (subst), so what the compiler and linker record of the build folder (the debug
-# symbols' object file names, the SDK's symbols\) is that letter alone, never the user's profile folder in %TEMP%.
 $buildDrive = $null
-foreach ($letter in [char[]]'QRSTUVWXYP') {
-    if (-not (Test-Path -LiteralPath "${letter}:\")) {
-        & subst "${letter}:" $work
-        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath "${letter}:\CMakeLists.txt")) { $buildDrive = "${letter}:"; break }
+if ($FromBuild) {
+    $work = $repo  # the source tree the build folder was configured from (manifests, assets, licences, lang)
+    $releaseFolder = Join-Path $FromBuild 'Release'
+} else {
+    # Outside the repo's folder tree, so a sibling folder cannot stand in for a missing file. Under %TEMP%, not
+    # %LOCALAPPDATA%: Defender's MpCmdRun can't scan folders directly under %LOCALAPPDATA% (fails with 0x80508023).
+    $work = Join-Path (Join-Path $env:TEMP 'sim-qvfr-package') ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+    Invoke-Native 'git worktree add' { git -C $repo worktree add --detach $work $hash } | Out-Null
+    # Built through a drive letter of its own (subst), so what the compiler and linker record of the build folder (the debug
+    # symbols' object file names, the SDK's symbols\) is that letter alone, never the user's profile folder in %TEMP%.
+    foreach ($letter in [char[]]'QRSTUVWXYP') {
+        if (-not (Test-Path -LiteralPath "${letter}:\")) {
+            & subst "${letter}:" $work
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath "${letter}:\CMakeLists.txt")) { $buildDrive = "${letter}:"; break }
+        }
     }
+    if (-not $buildDrive) { Invoke-Native 'git worktree remove' { git -C $repo worktree remove --force $work } | Out-Null; throw 'No free drive letter to build on (subst)' }
+    $src = "$buildDrive\"
+    $releaseFolder = Join-Path $work 'build\Release'
 }
-if (-not $buildDrive) { Invoke-Native 'git worktree remove' { git -C $repo worktree remove --force $work } | Out-Null; throw 'No free drive letter to build on (subst)' }
-$src = "$buildDrive\"
 try {
-    Write-Host "Building $short in $work (as $buildDrive)"
-    # The build and the tests at below-normal priority (the compilers and tests inherit it), so a game running in
-    # the headset meanwhile keeps its frames.
-    $self = [Diagnostics.Process]::GetCurrentProcess()
-    $priority = $self.PriorityClass
-    $self.PriorityClass = 'BelowNormal'
-    try {
-        # Never the local analysis tools, whatever the environment says (SIM_QVFR_LOCAL_DIR).
-        $env:SIM_QVFR_LOCAL_DIR = $null
-        $configure = @('-S', $src, '-B', (Join-Path $src 'build'), '-G', 'Ninja Multi-Config', "-DSIM_QVFR_VERSION=$Version ($short)",
-                       '-DSIM_QVFR_LOCAL_DIR=', "-DSIM_QVFR_CHANNEL=$channel")  # the package's name only: every game is its own mod DLL
-        if ($NgxSdk) { $configure += "-DNGX_SDK_DIR=$NgxSdk" }
-        $configure += "-DSIM_QVFR_TEST_BUILD=$(if ($TestBuild) { 'ON' } else { 'OFF' })"
-        $configure += "-DFFX_SDK_DIR=$FfxSdk"  # empty: no FSR (a local FFX_SDK_DIR never leaks in)
-        $configure += "-DNVOF_SDK_DIR=$NvofSdk"  # empty: no optical flow
-        Invoke-Native 'cmake configure' { cmake @configure } | Out-Null
-        $build = Invoke-Native 'cmake build' { cmake --build (Join-Path $src 'build') --config Release }
-        $warnings = $build | Where-Object { $_ -match ': warning ' }
-        if ($warnings) { $warnings | ForEach-Object { Write-Host $_ }; throw 'The build has warnings' }
+    if ($FromBuild) {
+        Write-Host "Packaging the build in $FromBuild (built and tested by build.ps1: no second build or test run)"
+    } else {
+        Write-Host "Building $short in $work (as $buildDrive)"
+        # The build and the tests at normal priority (the compilers and tests inherit it): several agents build at once,
+        # and a raised or lowered build makes them starve or crash one another (CONTRIBUTING.md, Build).
+        $self = [Diagnostics.Process]::GetCurrentProcess()
+        $priority = $self.PriorityClass
+        $self.PriorityClass = 'Normal'
+        try {
+            # Never the local analysis tools, whatever the environment says (SIM_QVFR_LOCAL_DIR).
+            $env:SIM_QVFR_LOCAL_DIR = $null
+            $configure = @('-S', $src, '-B', (Join-Path $src 'build'), '-G', 'Ninja Multi-Config', "-DSIM_QVFR_VERSION=$Version ($short)",
+                           '-DSIM_QVFR_LOCAL_DIR=', "-DSIM_QVFR_CHANNEL=$channel")  # the package's name only: every game is its own mod DLL
+            if ($NgxSdk) { $configure += "-DNGX_SDK_DIR=$NgxSdk" }
+            $configure += "-DSIM_QVFR_TEST_BUILD=$(if ($TestBuild) { 'ON' } else { 'OFF' })"
+            $configure += "-DFFX_SDK_DIR=$FfxSdk"  # empty: no FSR (a local FFX_SDK_DIR never leaks in)
+            $configure += "-DNVOF_SDK_DIR=$NvofSdk"  # empty: no optical flow
+            Invoke-Native 'cmake configure' { cmake @configure } | Out-Null
+            $build = Invoke-Native 'cmake build' { cmake --build (Join-Path $src 'build') --config Release }
+            $warnings = $build | Where-Object { $_ -match ': warning ' }
+            if ($warnings) { $warnings | ForEach-Object { Write-Host $_ }; throw 'The build has warnings' }
 
-        # Every offline test, side by side, each with its own TEMP folder and log (the ctest suite in CMakeLists.txt).
-        # -SkipTest: ctest leaves those tests out.
-        $ctestSkip = @()
-        if ($SkipTest) {
-            foreach ($t in $SkipTest) {
-                if ($t -notmatch '^[a-z0-9_]+_test$') { throw "-SkipTest takes test names (name_test), not '$t'" }
-                Write-Warning "Test $t is SKIPPED in this package"
+            # Every offline test, side by side, each with its own TEMP folder and log (the ctest suite in CMakeLists.txt).
+            # -SkipTest: ctest leaves those tests out.
+            $ctestSkip = @()
+            if ($SkipTest) {
+                foreach ($t in $SkipTest) {
+                    if ($t -notmatch '^[a-z0-9_]+_test$') { throw "-SkipTest takes test names (name_test), not '$t'" }
+                    Write-Warning "Test $t is SKIPPED in this package"
+                }
+                $ctestSkip = @('-E', ('^(' + ($SkipTest -join '|') + ')$'))
             }
-            $ctestSkip = @('-E', ('^(' + ($SkipTest -join '|') + ')$'))
-        }
-        # The tests that use the GPU (label gpu) under a PC-wide lock (tools\gpu_test_lock.ps1): one package at a time
-        # runs them, so two packages side by side don't each run them at a quarter speed into their timeouts. The rest
-        # first, without it.
-        $tests = Invoke-Native 'ctest (not the GPU tests)' {
-            ctest --test-dir (Join-Path $src 'build') -C Release -j $env:NUMBER_OF_PROCESSORS --output-on-failure --no-tests=error -LE gpu @ctestSkip
-        }
-        . (Join-Path $src 'tools\gpu_test_lock.ps1')  # (the packaged commit's own)
-        Invoke-WithGpuTestLock {
-            $script:gpuTests = Invoke-Native 'ctest (the GPU tests)' {
-                ctest --test-dir (Join-Path $src 'build') -C Release -j $env:NUMBER_OF_PROCESSORS --output-on-failure --no-tests=error -L gpu @ctestSkip
+            # The tests that use the GPU (label gpu) under a PC-wide lock (tools\gpu_test_lock.ps1): one package at a time
+            # runs them, so two packages side by side don't each run them at a quarter speed into their timeouts. The rest
+            # first, without it.
+            $tests = Invoke-Native 'ctest (not the GPU tests)' {
+                ctest --test-dir (Join-Path $src 'build') -C Release -j $env:NUMBER_OF_PROCESSORS --output-on-failure --no-tests=error -LE gpu @ctestSkip
             }
-        } "the GPU tests of a package of $short"
-        $tests = @($tests) + @($script:gpuTests)
-        $tests | Where-Object { $_ -match 'Test +#|tests passed' } | ForEach-Object { Write-Host "  $($_.ToString().Trim())" }
-    } finally {
-        $self.PriorityClass = $priority
+            . (Join-Path $src 'tools\gpu_test_lock.ps1')  # (the packaged commit's own)
+            Invoke-WithGpuTestLock {
+                $script:gpuTests = Invoke-Native 'ctest (the GPU tests)' {
+                    ctest --test-dir (Join-Path $src 'build') -C Release -j $env:NUMBER_OF_PROCESSORS --output-on-failure --no-tests=error -L gpu @ctestSkip
+                }
+            } "the GPU tests of a package of $short"
+            $tests = @($tests) + @($script:gpuTests)
+            $tests | Where-Object { $_ -match 'Test +#|tests passed' } | ForEach-Object { Write-Host "  $($_.ToString().Trim())" }
+        } finally {
+            $self.PriorityClass = $priority
+        }
     }
 
     New-Item -ItemType Directory -Path $stage, (Join-Path $stage 'layer'), (Join-Path $stage 'layer\helmet'), (Join-Path $stage 'layer\vulkan'), (Join-Path $stage 'licenses') | Out-Null
@@ -276,7 +322,8 @@ try {
         'third_party\fonts\inter\LICENSE.txt'              = 'licenses\Inter-OFL.txt'
     }
     foreach ($source in $files.Keys) {
-        Copy-Item -LiteralPath (Join-Path $work $source) -Destination (Join-Path $stage $files[$source])
+        $from = if ($source -like 'build\Release\*') { Join-Path $releaseFolder $source.Substring(14) } else { Join-Path $work $source }
+        Copy-Item -LiteralPath $from -Destination (Join-Path $stage $files[$source])
     }
     # Sim-QVFR's own game mods, each from this build (mods\<id>\, src/mod_api).
     $firstPartyMods = @('mods\scs\sim-qvfr-scs.dll', 'mods\scs\mod.json', 'mods\scs\layout.json',
@@ -289,7 +336,7 @@ try {
     foreach ($file in $firstPartyMods) {
         $target = Join-Path $stage $file
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $work "build\Release\$file") -Destination $target
+        Copy-Item -LiteralPath (Join-Path $releaseFolder $file) -Destination $target
     }
     # Each mod keeps its own version (its mod.json in src/games/<game>/: bumped when that mod is released on its own,
     # tools/publish-mod.ps1); the package stamps the SDK it was built with. A first-party mod.json must have a
@@ -385,6 +432,7 @@ try {
     if ($TestBuild) { $versionText += "`r`ntest build: the game picker may read a local stand-in (test-releases.txt beside the launcher); never published" }
     if ($FfxSdk) { $versionText += "`r`nFSR (experiment): AMD's $($fsrVersions -join ', ') included" }
     if ($SkipTest) { $versionText += "`r`ntests skipped: $($SkipTest -join ', ')" }
+    if ($FromBuild) { $versionText += "`r`n$fromBuildNote" }
     Set-Content -LiteralPath (Join-Path $stage 'VERSION.txt') -Value $versionText -Encoding ASCII
     # The mods out of the package (core only) unless -IncludeMods: built, checked and signed above, then kept
     # beside it for their own zips below. The package's SHA256.txt then lists no mods\.
@@ -402,7 +450,7 @@ try {
     # Windows Defender's verdict on what ships and on the build the suite ran (this repository's
     # tools\defender_scan.ps1, whichever commit is packaged): a flagged file stops the package, false positive or not.
     $scanner = Join-Path $PSScriptRoot 'tools\defender_scan.ps1'
-    foreach ($scanned in $(if ($NoScan) { @() } else { @($stage, (Join-Path $work 'build\Release')) + @($modsRoot | Where-Object { $_ -ne $stage }) })) {
+    foreach ($scanned in $(if ($NoScan) { @() } else { @($stage, $releaseFolder) + @($modsRoot | Where-Object { $_ -ne $stage }) })) {
         & $scanner -Folder $scanned
         if ($LASTEXITCODE -ne 0) { throw "Windows Defender flagged a file under $scanned (defender_scan above)" }
     }
@@ -449,82 +497,88 @@ try {
         Write-Output "Mod archive:     $modArchive"
     }
     if ($modsRoot -ne $stage) { Remove-Item -LiteralPath $modsRoot -Recurse -Force }
-    # The mod SDK (sdk/README.md): sdk\ as committed, with the core's ABI headers in its include\.
-    $sdkStage = Join-Path ([System.IO.Path]::GetTempPath()) "sqvfr-sdk-$Version"
-    if (Test-Path -LiteralPath $sdkStage) { Remove-Item -LiteralPath $sdkStage -Recurse -Force }
-    Copy-Item -LiteralPath (Join-Path $work 'sdk') -Destination $sdkStage -Recurse
-    New-Item -ItemType Directory -Force -Path (Join-Path $sdkStage 'include') | Out-Null
-    foreach ($header in 'mod_api.h', 'mod.hpp', 'mod_status.hpp', 'mod_multi_view.hpp') {
-        Copy-Item -LiteralPath (Join-Path $work "src\mod_api\$header") -Destination (Join-Path $sdkStage 'include')
-    }
-    # OpenXR's headers (Khronos, Apache-2.0 OR MIT) for the demo game (examples\demo-game), with their licences.
-    Copy-Item -LiteralPath (Join-Path $work 'third_party\openxr\include\openxr') -Destination (Join-Path $sdkStage 'include') -Recurse
-    New-Item -ItemType Directory -Force -Path (Join-Path $sdkStage 'licenses') | Out-Null
-    Copy-Item -LiteralPath (Join-Path $work 'third_party\openxr\LICENSE') -Destination (Join-Path $sdkStage 'licenses\OpenXR-LICENSE.txt')
-    if (Test-Path -LiteralPath (Join-Path $work 'third_party\openxr\LICENSES')) {
-        Get-ChildItem -LiteralPath (Join-Path $work 'third_party\openxr\LICENSES') -File | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $sdkStage "licenses\OpenXR-$($_.Name)")
+    if ($FromBuild) {
+        Write-Host '  SDK zip: not made for a -FromBuild test package'
+    } else {
+        # The mod SDK (sdk/README.md): sdk\ as committed, with the core's ABI headers in its include\.
+        $sdkStage = Join-Path ([System.IO.Path]::GetTempPath()) "sqvfr-sdk-$Version"
+        if (Test-Path -LiteralPath $sdkStage) { Remove-Item -LiteralPath $sdkStage -Recurse -Force }
+        Copy-Item -LiteralPath (Join-Path $work 'sdk') -Destination $sdkStage -Recurse
+        New-Item -ItemType Directory -Force -Path (Join-Path $sdkStage 'include') | Out-Null
+        foreach ($header in 'mod_api.h', 'mod.hpp', 'mod_status.hpp', 'mod_multi_view.hpp') {
+            Copy-Item -LiteralPath (Join-Path $work "src\mod_api\$header") -Destination (Join-Path $sdkStage 'include')
         }
-    }
-    Set-Content -LiteralPath (Join-Path $sdkStage 'VERSION') -Value $Version -Encoding ASCII  # stamped into each mod.json
-    # The debug symbols of what this package ships (public symbols: CMakeLists.txt sim_qvfr_public_pdb), so an
-    # author's debugger or crash dump names Sim-QVFR's frames: sdk\symbols\<the binary's own path in the package>.
-    # The stripped PDBs (<name>.public.pdb: public symbols and frame data), each under the name its binary asks for.
-    $symbols = @{ 'layer\sim-qvfr.pdb' = 'sim-qvfr.public.pdb'; 'sim-qvfr-launcher.pdb' = 'sim-qvfr-launcher.public.pdb' }
-    foreach ($mod in ($firstPartyMods | Where-Object { $_ -like '*.dll' })) {
-        $symbols[[IO.Path]::ChangeExtension($mod, '.pdb')] = [IO.Path]::ChangeExtension($mod, '.public.pdb')
-    }
-    $latin1 = [Text.Encoding]::GetEncoding(28591)
-    foreach ($entry in $symbols.GetEnumerator()) {
-        $from = Join-Path (Join-Path $work 'build\Release') $entry.Value
-        if (-not (Test-Path -LiteralPath $from)) { throw "No debug symbols for the SDK: $from" }
-        # Nothing of the build machine's user in what ships: built on its own drive letter (above).
-        $bytes = [IO.File]::ReadAllBytes($from)
-        foreach ($text in $latin1.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes)) {
-            if ($text.IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                $text.IndexOf("\$env:USERNAME\", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                throw "The debug symbols name this machine's user folder: $from"
+        # OpenXR's headers (Khronos, Apache-2.0 OR MIT) for the demo game (examples\demo-game), with their licences.
+        Copy-Item -LiteralPath (Join-Path $work 'third_party\openxr\include\openxr') -Destination (Join-Path $sdkStage 'include') -Recurse
+        New-Item -ItemType Directory -Force -Path (Join-Path $sdkStage 'licenses') | Out-Null
+        Copy-Item -LiteralPath (Join-Path $work 'third_party\openxr\LICENSE') -Destination (Join-Path $sdkStage 'licenses\OpenXR-LICENSE.txt')
+        if (Test-Path -LiteralPath (Join-Path $work 'third_party\openxr\LICENSES')) {
+            Get-ChildItem -LiteralPath (Join-Path $work 'third_party\openxr\LICENSES') -File | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $sdkStage "licenses\OpenXR-$($_.Name)")
             }
         }
-        $to = Join-Path (Join-Path $sdkStage 'symbols') $entry.Key
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
-        Copy-Item -LiteralPath $from -Destination $to
+        Set-Content -LiteralPath (Join-Path $sdkStage 'VERSION') -Value $Version -Encoding ASCII  # stamped into each mod.json
+        # The debug symbols of what this package ships (public symbols: CMakeLists.txt sim_qvfr_public_pdb), so an
+        # author's debugger or crash dump names Sim-QVFR's frames: sdk\symbols\<the binary's own path in the package>.
+        # The stripped PDBs (<name>.public.pdb: public symbols and frame data), each under the name its binary asks for.
+        $symbols = @{ 'layer\sim-qvfr.pdb' = 'sim-qvfr.public.pdb'; 'sim-qvfr-launcher.pdb' = 'sim-qvfr-launcher.public.pdb' }
+        foreach ($mod in ($firstPartyMods | Where-Object { $_ -like '*.dll' })) {
+            $symbols[[IO.Path]::ChangeExtension($mod, '.pdb')] = [IO.Path]::ChangeExtension($mod, '.public.pdb')
+        }
+        $latin1 = [Text.Encoding]::GetEncoding(28591)
+        foreach ($entry in $symbols.GetEnumerator()) {
+            $from = Join-Path $releaseFolder $entry.Value
+            if (-not (Test-Path -LiteralPath $from)) { throw "No debug symbols for the SDK: $from" }
+            # Nothing of the build machine's user in what ships: built on its own drive letter (above).
+            $bytes = [IO.File]::ReadAllBytes($from)
+            foreach ($text in $latin1.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes)) {
+                if ($text.IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                    $text.IndexOf("\$env:USERNAME\", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    throw "The debug symbols name this machine's user folder: $from"
+                }
+            }
+            $to = Join-Path (Join-Path $sdkStage 'symbols') $entry.Key
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+            Copy-Item -LiteralPath $from -Destination $to
+        }
+        $sdkArchive = Join-Path (Split-Path -Parent $archive) "sqvfr-sdk-$Version.zip"
+        Compress-Archive -Path $sdkStage -DestinationPath $sdkArchive
+        Remove-Item -LiteralPath $sdkStage -Recurse -Force
+        # The SDK proves itself: the example mod built from the zip alone, outside the repository, as sdk\README.md says
+        # an author does it. A package whose SDK can't build its own example isn't made.
+        $selfTest = Join-Path ([System.IO.Path]::GetTempPath()) ('sqvfr-sdk-selftest-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+        try {
+            Expand-Archive -LiteralPath $sdkArchive -DestinationPath $selfTest
+            $sdkRoot = Join-Path $selfTest "sqvfr-sdk-$Version"
+            if (-not (Test-Path -LiteralPath (Join-Path $sdkRoot 'include\mod_api.h'))) { throw "The SDK zip has no include\mod_api.h at its root folder" }
+            $example = Join-Path $sdkRoot 'examples\hello'
+            $exampleBuild = Join-Path $selfTest 'build'
+            Invoke-Native 'SDK self-test configure' { cmake -S $example -B $exampleBuild -A x64 } | Out-Null
+            Invoke-Native 'SDK self-test build' { cmake --build $exampleBuild --config Release --target sqvfr_mod_zip_hello } | Out-Null
+            $built = Get-ChildItem -LiteralPath $exampleBuild -Filter 'sqvfr-mod-hello-*.zip' -File
+            if (-not $built) { throw 'SDK self-test: the example built no sqvfr-mod-hello-*.zip' }
+            Write-Host "  SDK self-test: examples\hello built from the SDK zip alone ($($built[0].Name))"
+            # The demo game and its mod (the new-game walkthrough), from the zip alone too.
+            $demoGame = Join-Path $selfTest 'build-game'
+            Invoke-Native 'SDK self-test configure (demo game)' { cmake -S (Join-Path $sdkRoot 'examples\demo-game') -B $demoGame -A x64 } | Out-Null
+            Invoke-Native 'SDK self-test build (demo game)' { cmake --build $demoGame --config Release } | Out-Null
+            if (-not (Test-Path -LiteralPath (Join-Path $demoGame 'Release\SqvfrDemoGame.exe'))) { throw 'SDK self-test: no SqvfrDemoGame.exe' }
+            $demoMod = Join-Path $selfTest 'build-mod'
+            Invoke-Native 'SDK self-test configure (demo mod)' { cmake -S (Join-Path $sdkRoot 'examples\demo-mod') -B $demoMod -A x64 } | Out-Null
+            Invoke-Native 'SDK self-test build (demo mod)' { cmake --build $demoMod --config Release --target sqvfr_mod_zip_demo } | Out-Null
+            $demoZip = Get-ChildItem -LiteralPath $demoMod -Filter 'sqvfr-mod-sqvfr-demo-*.zip' -File
+            if (-not $demoZip) { throw 'SDK self-test: the demo mod built no sqvfr-mod-sqvfr-demo-*.zip' }
+            Write-Host "  SDK self-test: examples\demo-game and examples\demo-mod built from the SDK zip alone ($($demoZip[0].Name))"
+        } finally {
+            Remove-Item -LiteralPath $selfTest -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Write-Output "SDK archive:     $sdkArchive"
     }
-    $sdkArchive = Join-Path (Split-Path -Parent $archive) "sqvfr-sdk-$Version.zip"
-    Compress-Archive -Path $sdkStage -DestinationPath $sdkArchive
-    Remove-Item -LiteralPath $sdkStage -Recurse -Force
-    # The SDK proves itself: the example mod built from the zip alone, outside the repository, as sdk\README.md says
-    # an author does it. A package whose SDK can't build its own example isn't made.
-    $selfTest = Join-Path ([System.IO.Path]::GetTempPath()) ('sqvfr-sdk-selftest-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-    try {
-        Expand-Archive -LiteralPath $sdkArchive -DestinationPath $selfTest
-        $sdkRoot = Join-Path $selfTest "sqvfr-sdk-$Version"
-        if (-not (Test-Path -LiteralPath (Join-Path $sdkRoot 'include\mod_api.h'))) { throw "The SDK zip has no include\mod_api.h at its root folder" }
-        $example = Join-Path $sdkRoot 'examples\hello'
-        $exampleBuild = Join-Path $selfTest 'build'
-        Invoke-Native 'SDK self-test configure' { cmake -S $example -B $exampleBuild -A x64 } | Out-Null
-        Invoke-Native 'SDK self-test build' { cmake --build $exampleBuild --config Release --target sqvfr_mod_zip_hello } | Out-Null
-        $built = Get-ChildItem -LiteralPath $exampleBuild -Filter 'sqvfr-mod-hello-*.zip' -File
-        if (-not $built) { throw 'SDK self-test: the example built no sqvfr-mod-hello-*.zip' }
-        Write-Host "  SDK self-test: examples\hello built from the SDK zip alone ($($built[0].Name))"
-        # The demo game and its mod (the new-game walkthrough), from the zip alone too.
-        $demoGame = Join-Path $selfTest 'build-game'
-        Invoke-Native 'SDK self-test configure (demo game)' { cmake -S (Join-Path $sdkRoot 'examples\demo-game') -B $demoGame -A x64 } | Out-Null
-        Invoke-Native 'SDK self-test build (demo game)' { cmake --build $demoGame --config Release } | Out-Null
-        if (-not (Test-Path -LiteralPath (Join-Path $demoGame 'Release\SqvfrDemoGame.exe'))) { throw 'SDK self-test: no SqvfrDemoGame.exe' }
-        $demoMod = Join-Path $selfTest 'build-mod'
-        Invoke-Native 'SDK self-test configure (demo mod)' { cmake -S (Join-Path $sdkRoot 'examples\demo-mod') -B $demoMod -A x64 } | Out-Null
-        Invoke-Native 'SDK self-test build (demo mod)' { cmake --build $demoMod --config Release --target sqvfr_mod_zip_demo } | Out-Null
-        $demoZip = Get-ChildItem -LiteralPath $demoMod -Filter 'sqvfr-mod-sqvfr-demo-*.zip' -File
-        if (-not $demoZip) { throw 'SDK self-test: the demo mod built no sqvfr-mod-sqvfr-demo-*.zip' }
-        Write-Host "  SDK self-test: examples\demo-game and examples\demo-mod built from the SDK zip alone ($($demoZip[0].Name))"
-    } finally {
-        Remove-Item -LiteralPath $selfTest -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    Write-Output "SDK archive:     $sdkArchive"
 } finally {
-    & subst $buildDrive /D | Out-Null
-    Invoke-Native 'git worktree remove' { git -C $repo worktree remove --force $work } | Out-Null
+    if ($buildDrive) {
+        & subst $buildDrive /D | Out-Null
+        Invoke-Native 'git worktree remove' { git -C $repo worktree remove --force $work } | Out-Null
+    }
 }
 Write-Output "Package folder:  $stage"
 Write-Output "Package archive: $archive"
