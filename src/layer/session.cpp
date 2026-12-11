@@ -195,7 +195,7 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
 }
 
 // focus_layer with focus_layer_alpha unset: how the runtime blends the focus layer's feather. Pimax's runtime blends
-// sRGB-encoded values and ignores XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT (mode 7, run 2026-12-09); SteamVR,
+// sRGB-encoded values and ignores XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT (mode 7); SteamVR,
 // and any other runtime, as OpenXR says: in linear light (mode 8).
 static void focus_layer_alpha_for_runtime(XrInstance instance) {
     XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
@@ -329,7 +329,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     mirror_session_destroyed();    // its thread, window and shared slots, before the game's device can go
     gpu_watch_stop();              // the GPU watch's clock thread
     // First: the gaze thread locates spaces in the runtime; nothing of the session may go while it still runs (it crashed
-    // inside the runtime at a game exit, 2026-11-10 15:56, with the teardown below under way).
+    // inside the runtime at a game exit, with the teardown below under way).
     gaze_thread_stop();
     gaze_trace_session_ended();  // after the thread: its last lookups written
     native_quad_session_ended();

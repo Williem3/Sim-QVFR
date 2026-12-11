@@ -62,7 +62,7 @@ bool pointer_in(const Rect& r);
 
 // While one lives, buttons and links drawn show a clear hover: an accent border, an accent-tinted fill and brighter
 // text (a primary button a clearly lighter accent, a danger button a red tint and border; a link brighter, underlined).
-// The Settings panel and a mod's Details use it (Willie, 2026-11-26: the usual hover barely shows there).
+// The Settings panel and a mod's Details use it (Willie, the usual hover barely shows there).
 struct StrongHover {
     bool was;
     StrongHover();

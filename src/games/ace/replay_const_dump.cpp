@@ -1,6 +1,6 @@
 // ACE's pass constants (renderPassData, root 1 of its scene root signature) by ACE version, and what reads them raw.
 //
-// The rows: ACE 0.10 moved every renderPassData row from 72 on (2026-12-09 dumps, aceport-diag2 run G, against the 0.9
+// The rows: ACE 0.10 moved every renderPassData row from 72 on (aceport-diag2 run G, against the 0.9
 // dump of session-20261202-082920): 0.9's 72-90 by +14 (the viewport 84 -> 98, jitter 85 -> 99, the bindless map
 // indices 72-78 -> 86-92), its right-eye block 91-112 by +15 (projectionRight 95 -> 110 ... eyeHalfWidthPixels 112 ->
 // 127). Rows 0-38 kept their places. The layout is 0.10's when ACE's single pass stereo is its video setting
@@ -37,7 +37,7 @@ namespace simqvfr::replay_detail {
 namespace {
 
 constexpr PassRows kRows09{"0.9", 84, 85, 90, 112, 73, 75, 76, 91, 99, 95, 103, 107};
-// 0.10's rows from its shaders' reflection (renderPassData, 2026-12-09 X capture): globalMaterialMipBias at 105.x.
+// 0.10's rows from its shaders' reflection (renderPassData): globalMaterialMipBias at 105.x.
 constexpr UINT kNoRow = 0xffff;
 constexpr PassRows kRows010{"0.10", 98, 99, 105, 127, 87, 89, 90, 106, 114, 110, 118, 122};
 
@@ -122,7 +122,7 @@ std::string mismatch(const float* f, const PassRows& rows) {
     std::string why;
     char text[160];
     // The current projections only (projection, projectionUnjittered, each eye): the previous frame's (left 24/28, right
-    // rightPrev) hold an identity before ACE's first frame of a scene (2026-12-09 run J: row 24 0,0,0,1 at the first
+    // rightPrev) hold an identity before ACE's first frame of a scene (row 24 0,0,0,1 at the first
     // list, a false failure).
     for (const UINT r : {16u, 20u, rows.rightProj + 3, rows.rightUnjit + 3})
         if (!w_row(f, r)) {

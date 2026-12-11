@@ -24,7 +24,7 @@ void room_census_reads(void* const* items, UINT count);
 void room_census_mvr(ID3D11DeviceContext* context);
 
 // ---- R1 step 8: the two-eye re-issues batched per pass (acc_api_focus_batch, default 1) -----------------------------
-// Runs 4-6 (2026-11-16, recon "Step 8 run 6"): switching the game's targets to the twins and back around each re-issued
+// Runs 4-6 (recon "Step 8 run 6"): switching the game's targets to the twins and back around each re-issued
 // draw cost ~2.8 ms a frame by itself. So the two-eye draws (prepass, base pass, velocity, translucency) are recorded on
 // a deferred context of ours, each with its whole pipeline state as the game left it (our twins in place of its eye-size
 // targets, Views and screen inputs), and executed once: when the game changes its targets (the pass ends), and before

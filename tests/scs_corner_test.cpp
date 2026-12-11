@@ -546,7 +546,7 @@ void warp_checks() {
     }
     check(SUCCEEDED(device->GetDeviceRemovedReason()), "the device is fine");
 
-    // The game remakes its large constant buffers (a load, a menu: ATS 2026-11-16 filled all 16 mirror slots and left
+    // The game remakes its large constant buffers (a load, a menu: ATS filled all 16 mirror slots and left
     // 3.5 million binds unmirrored): once it lets the old ones go, the next frame mirrors the new ones.
     {
         const auto bound_is_copy = [&](ID3D11Buffer* b) {
@@ -591,7 +591,7 @@ void warp_checks() {
         set.clear();
     }
 
-    // A session restart as ATS does it (2026-11-15: three in 13 s before a freeze): the main thread ends the session and
+    // A session restart as ATS does it (three in 13 s before a freeze): the main thread ends the session and
     // starts the next; nothing is released or installed until the render thread's next xrEndFrame does both, in order.
     scs::corner_session_end();
     check(scs::corner_on(), "session end asked for: the state stays until the render thread's xrEndFrame");
@@ -652,7 +652,7 @@ void warp_checks() {
 }  // namespace
 
 // The eye's shape: its targets and their halvings only, not every texture of its proportions (a near-square Pimax eye
-// let small squares through, 2026-11-17).
+// let small squares through).
 void eye_shape_checks() {
     using scs::detail::eye_shaped;
     using scs::detail::g;

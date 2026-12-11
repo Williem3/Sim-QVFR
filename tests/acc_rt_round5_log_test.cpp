@@ -62,7 +62,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
               "1 floats differ: [1] exact 2 bound 2.5"),
           "\"acc rt exact: differs\" names the buffer, its path, its phase and the floats");
     check(has("acc rt check: round5"), "\"acc rt check: round5\" written");
-    // acccpu3's lines
+    // a test run's lines
     check(has("acc rt state once: 700.0 draws a frame") && has("500.0 reused") && has("450.0 with the slot work left out") &&
               has("600.0 put-backs left out (the old way 700.0, made 100.0: a new signature 60.0, the focus views' redraw 40.0)") &&
               has("2.0 fell back (exact frame 2.0") && has("check: 1 compared, differ 0"),

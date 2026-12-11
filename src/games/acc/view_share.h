@@ -8,7 +8,7 @@
 //    on a dark floor and darker on a light one. (The focus views' texels are some 2.2 times taller than wide, the
 //    eye column's width over a short box, which UE's AO doesn't expect.)
 //  - bloom (and lens flares): blurred in the view's own pixels, sized as a share of its width, so a focus view's
-//    glow was ~4x narrower in angle than the periphery's and stopped at the box edge (frame saves 2026-11-08: a
+//    glow was ~4x narrower in angle than the periphery's and stopped at the box edge (frame saves: a
 //    taillight's glow 0.3-0.7 of its eye's within ~1.5 deg); the bloom's dirt mask is laid over each view's own screen.
 // Each eye computes them as before; then its focus view's are refilled from its eye's, through the focus camera's
 // geometry (quad/d3d11_view_resample.h), before anything reads them.
@@ -22,7 +22,7 @@
 //    a draw per view into one texture: right after a focus view's, its region is refilled from its eye's.
 //  - Bloom: the tonemapper, a three-index draw (UE's screen triangle, DrawIndexed(3, 6, 0)) into the views' target
 //    at a view's output rect, reading the bloom (with the lens flares) from an R11G11B10 texture in t1, at half the
-//    view's size from 0,0, one texture all views reuse (capture acc_bloom_frame13365, 2026-11-08). At an eye's draw
+//    view's size from 0,0, one texture all views reuse (capture acc_bloom_frame13365). At an eye's draw
 //    its bloom region is copied aside; just before a focus view's, the focus view's region is refilled from that
 //    copy, and the dirt mask in t2 is swapped for one resampled through the box for that draw.
 // Dispatch, DrawIndexed and the two OMSetRenderTargets are hooked through the context's vtable; everything else
@@ -65,7 +65,7 @@ inline void bloom_size(int viewWidth, int viewHeight, int& width, int& height) {
     height = (viewHeight + 1) / 2;
 }
 
-// The bloom rule (acc_bloom_rule; run 2's numbers, 2026-12-04): with ACC's DLSS the tonemap's bloom texture is the
+// The bloom rule (acc_bloom_rule; run 2's numbers): with ACC's DLSS the tonemap's bloom texture is the
 // family's rendered union over 4 (UE's scene extent quantised to 4, then two halvings), not half a view's output: the
 // rendered rects ended at 2591,1596 and the texture was 648x399; at 25%/150% the eyes' output 1297x1042 and the texture
 // 650x435 (a union about 2600x1740). Each view's bloom is then its rendered rect (x, y, width, height) over 4, place

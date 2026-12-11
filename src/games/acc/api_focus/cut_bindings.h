@@ -16,10 +16,10 @@ namespace acc {
 
 namespace api_focus_impl {
 
-// ---- The cut from the bindings the game made (2026-11-26) -----------------------------------------------------------
+// ---- The cut from the bindings the game made ------------------------------------------------------------------------
 // The per-draw cut read the game's state back (constant buffers, viewports, scissors, every pixel shader resource and
 // its texture) and worked out each buffer's cut copy again at every one of ~900 draws a frame: ~3.5 ms of ACC's render
-// thread (2026-11-25 11:03 run, 3.7 us a draw). Here the game's bindings are kept as it makes them (context hooks on
+// thread (3.7 us a draw). Here the game's bindings are kept as it makes them (context hooks on
 // the setters), each slot's cut copy is kept until the game binds or writes another, and only the slots whose copy
 // differs are set (and put back after the draw, for the focus views' redraw that reads the game's state).
 struct GameBindings {

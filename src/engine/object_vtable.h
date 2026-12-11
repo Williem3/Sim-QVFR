@@ -4,7 +4,7 @@
 // entry taken from the object's own vtable. Only calls through this object's pointer are seen (and through interfaces
 // that share it, as each newer D3D11 device and context interface does), not other objects of its class.
 // Only for a vtable that never changes (a module's, like a D3D11 device's): D3D11's immediate context keeps its vtable
-// inside itself and rewrites entries as it runs, which a copy would freeze (and slow every call: measured 2026-11-09).
+// inside itself and rewrites entries as it runs, which a copy would freeze (and slow every call: measured ).
 #pragma once
 
 #include <cstddef>

@@ -19,7 +19,7 @@ namespace simqvfr {
 // The cockpit outline, percent of the box from its centre (x right, y up), clockwise from the windscreen's top left: the
 // windscreen's top between the pillars, the pillars out to the dash line a little below the middle (the horizon), the
 // full width down over the dash and wheel. (A raised bottom with the passenger's footwell cut, and the user's own traced
-// shape, were tried 2026-11-20; the user kept this one.)
+// shape, were tried; the user kept this one.)
 inline FocusShape road_focus_cockpit_shape() {
     FocusShape s = focus_shape_of({{-34, 50}, {34, 50}, {50, -10}, {50, -50}, {-50, -50}, {-50, -10}});
     s.custom = true;
@@ -28,7 +28,7 @@ inline FocusShape road_focus_cockpit_shape() {
 
 // A preset: the outline, its size (percent of the view) and its place (degrees up and right, fixed foveation). Under
 // native quad views the size is at most the runtime's own focus region and the place doesn't apply (the runtime places
-// it). A: large, centred (the windscreen, dash and wheel). B: the user's tuning (2026-11-20), smaller and lower, the
+// it). A: large, centred (the windscreen, dash and wheel). B: the user's tuning, smaller and lower, the
 // road and the dash.
 struct RoadFocusPreset {
     FocusShape shape;

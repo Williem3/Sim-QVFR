@@ -79,7 +79,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
     // the room itself: no fixed 200% refusal
     const acc::RoomFactor big = acc::plan_room_factor(0.2, 0.2, 0.52, 0.52, 2.0);
     check(big.factor == 2.0 && big.capped, "a room past ACC's DLSS limit is capped, not dropped");
-    // Live focus density (2026-11-28: ACC never followed it): the live layout an own-targets game gets carries the
+    // Live focus density (ACC never followed it): the live layout an own-targets game gets carries the
     // focus size asked, below and above the launch's, for every preset; the room planned from it fits.
     {
         simqvfr::Views4Layout launch;
@@ -111,7 +111,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
         const simqvfr::Views4Layout oneSize = simqvfr::views4_live_one_size(launch, 0.40, 0.90, 0.90);
         check(std::fabs(oneSize.focus - 0.90) > 1e-6, "views4_live_one_size keeps the launch size (not ACC's live path)");
     }
-    // Live steps as the runs made them (2026-11-28, a 5190x4168 eye, ACC's DLSS on, our DLSS at 77%, launch 30% periphery,
+    // Live steps as the runs made them (a 5190x4168 eye, ACC's DLSS on, our DLSS at 77%, launch 30% periphery,
     // 300% density, a 20% box): every step at or below the launch keeps the twins (nothing made again: the hitch), at the
     // density asked (not limited), drawn at one scale both ways. Past the twins (above the launch) is the only remake.
     {
@@ -203,7 +203,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
         const acc::FocusSizing up = plan({0.30, 3.0, 0.25, 0.20}, &cap);
         check(!up.withinCapacity, "a box past the launch's: made again (the twins grow)");
     }
-    {  // The glass's last-frame colour rule in the cut (2026-11-28: frosted focus glass below the launch periphery). The
+    {  // The glass's last-frame colour rule in the cut (frosted focus glass below the launch periphery). The
        // run's own values: ACC's View 3114 wide, its output 1557; at the cut's 100% (the launch periphery) the map gave
        // 0.12492 -0.5 0.12492 0.5 and the glass was right; at any lower periphery the rule must stay that (the output
        // doesn't shrink with the cut), where the cut's map took it to the cut's width (0.0627 at 50%).

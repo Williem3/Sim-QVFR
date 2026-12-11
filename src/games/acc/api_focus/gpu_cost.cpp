@@ -25,7 +25,7 @@ namespace api_focus_impl {
 
 simqvfr::D3D11SectionTimer gpuTimer;
 
-// ACC's own work timed (acc_api_gpu_game, sampled frames only): what R2's room made larger (2026-11-26 run 19:19: the
+// ACC's own work timed (acc_api_gpu_game, sampled frames only): what R2's room made larger (run 19:19: the
 // GPU 14-18 ms a frame against ~13.5 before it). A clear is timed from its observer to the next observed call.
 bool gamePieceOpen = false;
 
@@ -81,7 +81,7 @@ std::atomic<int> multiViewWay{0};
 
 bool mvrActive = false;   // this frame (taken from mvrOn at its start: Ctrl+Alt+M flips mvrOn)
 
-// Ctrl+Alt+D with MVR on (2026-11-26, the broken focus views of run 20:24): three frames after the dump, each with
+// Ctrl+Alt+D with MVR on (the broken focus views of run 20:24): three frames after the dump, each with
 // one source of the focus views' prepass and base pass, the base pass's first target (room and twin) dumped:
 // 1 MVR's draws alone (no redraws into the room), 2 the redraws into the room alone (no MVR), 3 MVR off (the twins).
 int mvrIsolate = 0;            // this frame's (0: none)
@@ -118,7 +118,7 @@ bool gbDsv = false;
 // three or more colour targets) read round the left focus box's centre in the left eye's rectangle (the cut's corner
 // when the room runs), UE's reversed infinite depth (view z = near / depth, near = the projection's m[14] in cm). The
 // layer aims both eyes' focus boxes at that point (GameAdapter::qvfr_fixation_m): what the old QVFR route did for ACC
-// (2026-11-19), back on the API path (2026-11-28). [experiment] acc_fixation=0: parallel boxes.
+// and on the API path. [experiment] acc_fixation=0: parallel boxes.
 #ifdef SIM_QVFR_MOD_BUILD
 sqvfr::Fixation fixation;  // ACC's mod: the core's service (host->fixation_*), as any SDK mod
 #else

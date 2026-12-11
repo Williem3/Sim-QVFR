@@ -65,7 +65,7 @@ struct ModApproval {
 
 // The re-approval rule for a changed (updated) community mod: a file signed (Windows trusting the signature) with the
 // same certificate as the approved one keeps the approval, Allow online included (same certificate, same author:
-// Willie's decision, 2026-11-30). An unsigned mod, or one signed by another certificate, is approved again. false
+// Willie's decision). An unsigned mod, or one signed by another certificate, is approved again. false
 // would make every changed file need the user's approval again.
 inline constexpr bool kSignedUpdatesKeepApproval = true;
 
@@ -124,7 +124,7 @@ bool write_mod_approval(const std::wstring& ini, const std::wstring& id, const M
 
 // Developer mode ([mods] developer_mode=1 and developer_folder in `ini`): the folder whose mod folders load without
 // approval, offline only. Empty when it is off or the folder isn't a full path to one that exists. In every build,
-// stable too (Willie's decision for 2.0.0, 2026-12-03: the nightly line becomes stable, and mod authors work on it).
+// stable too (Willie's decision for 2.0.0, the nightly line becomes stable, and mod authors work on it).
 std::wstring developer_folder(const std::wstring& ini);
 // The same from the ini the core and launcher read approvals from: SIM_QVFR_INI, else sim-qvfr.ini beside this module.
 std::wstring developer_folder();

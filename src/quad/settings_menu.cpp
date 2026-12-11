@@ -306,7 +306,7 @@ std::vector<MenuPage> menu_pages(const SettingsMenu& menu) {
     if (menu.launch.nrPage || menu.launch.ownNr)  // DLSS-NR's own page, after the Picture page's DLSS
         pages.push_back(MenuPage::Nr);
     pages.push_back(MenuPage::Foveation);
-    if (color_section(menu))  // after Foveation, at the user's ask (2026-11-18)
+    if (color_section(menu))  // after Foveation, at the user's ask
         pages.push_back(MenuPage::Color);
     if (view_section(menu))
         pages.push_back(MenuPage::View);

@@ -1,4 +1,4 @@
-// Offline check of acccpu3's own room measurements (games/acc/room_census.h): the census's counts (binds touching a
+// Offline check of a test run's own room measurements (games/acc/room_census.h): the census's counts (binds touching a
 // target MVR wrote, write-then-read copy-backs, read-only depth, ACC's DLSS reads, the draws by kind) and the native room
 // probe's (the eyes' viewports against the scene targets, top-left and the room beside them, grew or shrank over a launch).
 #include <cstdio>

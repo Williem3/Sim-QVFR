@@ -31,7 +31,7 @@ namespace acc {
 namespace api_focus_impl {
 
 // Why the last read_back / read_depth_box failed (the depth gate's "read-back failed" said only "multisampled
-// depth?"; 122 of 127 gates failed in the 2026-12-03 run)
+// depth?"; 122 of 127 gates failed in a run)
 const char* readBackWhy = "";
 
 // `box` of `tex` (all of it: null) through a staging texture of the box's size.
@@ -396,7 +396,7 @@ void eye_texel(int e, double x, double y, int& ex, int& ey) {
     const double nfx = (x + 0.5) / focusW * 2 - 1, nfy = 1 - (y + 0.5) / focusH * 2;
     const double nex = (nfx - ef.now.b) / ef.now.a, ney = (nfy - ef.now.d) / ef.now.c;
     // The room's cut draws each eye at its output size in its targets' corner (eye 0 at 0, eye 1 at cutW + gap): the
-    // dump's comparisons read the eye there, not at the View's rectangle (2026-11-26: every pass "differed" at 175%).
+    // dump's comparisons read the eye there, not at the View's rectangle (every pass "differed" at 175%).
     if (roomScale > 1.001 && cutW > 0 && cutH > 0 && cutW < ef.eyeSize[0] - 0.5f) {
         ex = static_cast<int>(std::floor((e ? cutW + cutGap : 0) + (nex + 1) / 2 * cutW));
         ey = static_cast<int>(std::floor((1 - ney) / 2 * cutH));
@@ -450,7 +450,7 @@ FrameState fs;
 bool frame_ab_off() { return fs.abOff; }
 
 // Levels 5-8 leave out more and more around the draws; 9 is everything on, the two-eye draws interleaved (run 7's
-// windows of 9 were taken for levels by >= and left everything out, 2026-11-16).
+// windows of 9 were taken for levels by >= and left everything out).
 bool ab_skips(int part) { return fs.abSkip == part || (fs.abSkip >= 5 && fs.abSkip <= 8); }
 
 bool ab_no_uploads() { return fs.abSkip >= 6 && fs.abSkip <= 8; }
@@ -585,7 +585,7 @@ bool is_gate_frame(uint64_t f) {
 // from the same head pose as its eye? At the base pass's start the focus view's depth is compared with the eye's depth
 // moved about by up to 24 eye pixels each way. A focus view drawn from an older pose than its eye (a View buffer of
 // ours behind the game's) agrees best at an offset that grows with the head's speed, and at none with the head still
-// (a double image inside the fovea that settles: 2026-11-23, "the focus area or the periphery lags behind").
+// (a double image inside the fovea that settles: "the focus area or the periphery lags behind").
 uint64_t poseCheckFrame = ~0ull;
 
 void dump_pose_check() {
@@ -791,7 +791,7 @@ bool depth_gate() {
             eyes[e].others = eyes[e].otherFrames = 0;
         }
         // A failing eye: its whole depth as the eye depth holds it, quarter size, the box outlined in red: where the
-        // gate looked (2026-11-15 09:05: eye 0 failing in gates 3-6, the box's eye panel a near surface).
+        // gate looked (eye 0 failing in gates 3-6, the box's eye panel a near surface).
         if (config.gateImages && agree0 < 0.5 && wholeEyeImages[e] < 1) {
             ++wholeEyeImages[e];
             const EyeFocus& ef = eyes[e];
@@ -888,7 +888,7 @@ bool depth_gate() {
 }
 
 // a booked target's twin looked up again at the gate. With MVR the base pass is booked at its MVR draw, before
-// the twins exist (the scene colour's is made by the first per-eye lighting redraw into it): the 2026-12-03 run's light
+// the twins exist (the scene colour's is made by the first per-eye lighting redraw into it): a run's light
 // gates all said "the scene colour has no twin". Returns how many it found now.
 int twins_refresh() {
     int found = 0;

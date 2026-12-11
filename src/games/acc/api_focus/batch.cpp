@@ -223,7 +223,7 @@ std::unordered_map<ID3D11DepthStencilState*, ComPtr<ID3D11DepthStencilState>> to
 
 std::unordered_map<ID3D11RasterizerState*, ComPtr<ID3D11RasterizerState>> tolerantRs;
 
-// A draw that only tests depth (the base pass after the prepass, velocity): the one the bias is for. 2026-11-26 (runs
+// A draw that only tests depth (the base pass after the prepass, velocity): the one the bias is for (runs
 // 22:13 / 22:23): 45% of the prepass draws have no twin (13 shaders made before the session) and were redrawn into the
 // room with the bias toward the viewer, while 95% of the base pass is MVR's, unbiased: the base pass's GREATER_EQUAL
 // test then failed for 100% of MVR's pixels (the dark focus box: no GBuffer). So the bias goes to the testing draws only,
@@ -281,7 +281,7 @@ ComPtr<ID3D11RasterizerState> tolerant_raster(ID3D11RasterizerState* r) {
 
 // The other way: a prepass draw drawn again for the focus views alone (no twin: MVR can't draw it) pushed back a little,
 // so MVR's base pass draw of the same mesh (its twin's position, a hair apart) still passes its depth test in the focus
-// views. The eyes' own depth is never biased (2026-11-26: MVR's base pass drawn biased toward the viewer in both views
+// views. The eyes' own depth is never biased (MVR's base pass drawn biased toward the viewer in both views
 // hid the road's white lines in the distance and swapped the sand's and the grass's layers, in the periphery too).
 std::unordered_map<ID3D11RasterizerState*, ComPtr<ID3D11RasterizerState>> recedingRs;
 
@@ -506,7 +506,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
                 if (srvs[i])
                     srvs[i]->AddRef();
             }
-            // and past them (2026-11-27: the glass's HZB and last frame's colour sit at t24+ in its larger shaders: the
+            // and past them (the glass's HZB and last frame's colour sit at t24+ in its larger shaders: the
             // focus views read the EYE's through their own scale, the band flickering in the focus box)
             if (!roomPhase && highSrvTwins)
                 for (int i = kSrvSlots; i < kBatchSrvs; ++i)

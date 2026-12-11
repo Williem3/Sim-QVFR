@@ -71,7 +71,7 @@ const Hooked& originals(ID3D11DeviceContext* ctx) {
 }
 
 // D3D11's own immediate context keeps its vtable per context, on the heap beside it, and rewrites its draw and
-// dispatch slots itself as state changes (a log, 2026-11-04: those two hooks never ran without RenderDoc, whose
+// dispatch slots itself as state changes (a log, those two hooks never ran without RenderDoc, whose
 // wrapper has a fixed vtable; OMSetRenderTargets, not rewritten, ran 400k times per 900 frames). So the target-set
 // hooks, which run before every pass, put those two back on the session's context, keeping what D3D11 last wrote
 // as the original to call. Same thread as D3D11's rewrites (the immediate context's), so no race.
@@ -119,10 +119,10 @@ simqvfr::ViewRegion eyeSsrRegion[2];
 bool eyeSsrFresh[2] = {};
 // The texture each eye last drew its AO into this frame (compared, never dereferenced): a focus view's draw is
 // refilled only from the same texture's eye region. Under DLSS several single-channel textures share the scene
-// textures' size (2026-11-04), so a focus view's draw into one must not take an eye's draw into another.
+// textures' size, so a focus view's draw into one must not take an eye's draw into another.
 ID3D11Resource* eyeAo[2] = {};
 // A focus view's refill, waiting for ACC to leave the AO texture: on track each view draws its AO several times a
-// frame into the same texture (2026-11-04: 3-4 draws per eye), so a refill after a focus view's first draw was drawn
+// frame into the same texture (3-4 draws per eye), so a refill after a focus view's first draw was drawn
 // over by its next ones. Done when the render target moves off that texture (or at the frame's end), from its eye's
 // finished region.
 struct AoPending {
@@ -175,7 +175,7 @@ bool bloomRuleLogged = false, bloomRuleMissLogged = false;
 std::uint64_t frames = 0;
 
 // Whether the hooks run at all, for the report: calls of each, and how many came on the session's context. The
-// share worked only under RenderDoc (its own context wrapper) and saw nothing without it (2026-11-04).
+// share worked only under RenderDoc (its own context wrapper) and saw nothing without it.
 struct HookCalls {
     std::atomic<std::uint64_t> draws{0}, drawsMine{0}, dispatches{0}, dispatchesMine{0}, targets{0}, targetsMine{0};
 };
@@ -198,9 +198,9 @@ bool scene_texture(ID3D11Resource* r, DXGI_FORMAT a, DXGI_FORMAT b) {
     views_target(target);
     // The scene textures span the views, rounded up to 4 (docs/recon-acc.md). The views can reach past the target: with
     // an odd eye width (1614) UE starts the right eye at an even x (1616), so its views end at 3230 and its
-    // scene textures are 3232 wide against a 3228 target (2026-11-04: none matched, nothing was shared). Under
+    // scene textures are 3232 wide against a 3228 target (none matched, nothing was shared). Under
     // DLSS (or any screen percentage) the views render smaller than the target and the scene textures with them
-    // (2026-11-04, Quality: views reach 1941x892, scene textures 1944x892 in a 2904x1336 target): so the views'
+    // (Quality: views reach 1941x892, scene textures 1944x892 in a 2904x1336 target): so the views'
     // final rects alone size them, the target only before the renderer first reported them.
     int extent[2] = {0, 0};
     for (int v = 0; v < 4; ++v) {
@@ -216,7 +216,7 @@ bool scene_texture(ID3D11Resource* r, DXGI_FORMAT a, DXGI_FORMAT b) {
     }
     // At least the views on both axes, but no bound above: UE keeps its scene textures at the largest size any
     // render asked for (on track a 2048x2048 one: 2904x2048 with DLSS off, 2048x2048 under DLSS, whose views reach
-    // only 1941 across; 2026-11-04). The passes that use them are told apart by more than size: AO by its draws at
+    // only 1941 across). The passes that use them are told apart by more than size: AO by its draws at
     // the views' viewports, the reflections by the composite that reads them with a cube array bound.
     const int w = static_cast<int>(d.Width), h = static_cast<int>(d.Height);
     const bool match = w >= extent[0] - 2 && h >= extent[1] - 2;
@@ -674,7 +674,7 @@ void on_tonemap(ID3D11DeviceContext* ctx, ComPtr<ID3D11ShaderResourceView>& game
     }
     if (!ruled && (bw > static_cast<int>(bd.Width) || bh > static_cast<int>(bd.Height))) {
         bloomCounts.failed.fetch_add(1, std::memory_order_relaxed);
-        // Once per view (run 2, 2026-12-04: every view failed here, 3600 a window): its output rect (what the bloom size
+        // Once per view (run 2, every view failed here, 3600 a window): its output rect (what the bloom size
         // is taken from) beside its rendered one (before ACC's DLSS upscales it) and the texture, so the rule UE sizes
         // the bloom by can be read off the next log
         static unsigned loggedViews = 0;
@@ -859,7 +859,7 @@ void view_share_set_off(bool off, bool bloomOff) {
 
 // [experiment] acc_view_share_observed (default 1; 0: its own vtable patch, as 1.2.4): the core's observed context
 // hooks (MinHook detours on d3d11's own functions, context_hooks.h) instead of patching the context's vtable, which
-// another layer or overlay can patch again after us (accprof4, 2026-12-04: "whose slots are NO LONGER the hooks
+// another layer or overlay can patch again after us ("whose slots are NO LONGER the hooks
 // (replaced)", nothing shared all session).
 thread_local ComPtr<ID3D11ShaderResourceView> observedDirt;  // the game's dirt mask, between a draw's before and after
 namespace hooks = simqvfr::context_hooks;

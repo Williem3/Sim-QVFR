@@ -2,14 +2,14 @@
 // itself (XR_VARJO_quad_views: Varjo's and Pimax's OpenXR runtimes), the session runs PRIMARY_QUAD_VARJO and every
 // projection layer has four views: the eyes (0-1) and the focus views (2-3). The runtime samples the focus views
 // straight onto the panel at their own resolution, which the layer's own composition into a native-size stereo image
-// can't (2026-11-09: focus density above 100% only antialiased).
+// can't (focus density above 100% only antialiased).
 //
 // The game keeps seeing a stereo session; the layer translates at its bottom edge. This header holds the pure part:
 // a frame's layers made fit for a quad view session, and the geometry that makes views 2-3 cover exactly the
 // runtime's own focus views.
 //
 // Views 2-3 always go to the runtime with the FOV it located for them: a runtime may draw them into its own focus
-// region whatever FOV it is given (2026-11-10, a Pimax tester: menu frames' eye copies, the whole eye's FOV, showed
+// region whatever FOV it is given (a Pimax tester: menu frames' eye copies, the whole eye's FOV, showed
 // shrunk into its focus region, an image in the image). So the copies are cut to the runtime's focus views
 // (crop_to_region), and the race frames' focus image covers them too, the focus box inside (focus_region_image).
 #pragma once
@@ -136,7 +136,7 @@ inline bool focus_region_image(const float (&box)[4], int boxW, int boxH, const 
 }
 
 // Views 0-1 go to the runtime over at least its own eye FOV: a runtime may draw them over its located eye whatever FOV
-// they carry, as it does views 2-3 (2026-11-16, issue 29: with Sim-QVFR's FOV crop the cropped periphery showed
+// they carry, as it does views 2-3 (issue 29: with Sim-QVFR's FOV crop the cropped periphery showed
 // stretched over the whole eye on Pimax, the focus views at their place, a picture in the picture). `tan` (left,
 // right, up, down) the eye view's FOV as rendered, `eye` the runtime's located one: the tangents covering both.
 inline void eye_union(const float (&tan)[4], const float (&eye)[4], float (&out)[4]) {

@@ -4,7 +4,7 @@
 // the shape it is (compose_shader.h inside_box): zero where that is negative, in both compositors and under native quad
 // views (where our layer blends the outer view into the focus view's edge itself). The mesh covers only texels more than
 // a margin outside the shape, so nothing that is shown, nor what DLSS, sharpening or ambient occlusion read next to it,
-// is lost. Header-only, for tests/focus_mask_test.cpp. Measured on LMU 2026-11-15 (30% of a 40% box: -2.0 ms GPU).
+// is lost. Header-only, for tests/focus_mask_test.cpp. Measured on LMU (30% of a 40% box: -2.0 ms GPU).
 #pragma once
 
 #include <algorithm>

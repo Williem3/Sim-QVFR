@@ -1,4 +1,4 @@
-// acccpu3's two measurements for the "own room" question (2026-12-03): what an own-room MVR (the focus views drawn into
+// a test run's two measurements for the "own room" question: what an own-room MVR (the focus views drawn into
 // textures of ours instead of the room beside ACC's eyes) would have to copy and switch, and whether ACC's own targets
 // already hold a room (UE's scene targets kept larger than the eyes: r.SceneRenderTargetResizeMethod=2, QVFR off).
 //

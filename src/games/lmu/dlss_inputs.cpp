@@ -26,7 +26,7 @@ bool drawnLogged = false;
 int drawnMisses = 0;
 int choiceSaid = 0;  // passes with more than one pair of the eye's FOV said (the first few)
 
-// The camera watch (the race-start tears, 2026-12-08): what DLSS's camera choice did, a line per second while anything
+// The camera watch (the race-start tears): what DLSS's camera choice did, a line per second while anything
 // is off (the first 20, then one per 30 s) and one per 5 minutes otherwise, and the pass's pairs in full for the first
 // of each kind (12 a session). What it counts:
 //   the ring: pairs a full pass replaced with later ones (mvr_view_pair_watch: it keeps 16);

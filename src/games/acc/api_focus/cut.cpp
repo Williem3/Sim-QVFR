@@ -48,7 +48,7 @@ void enter_cut() {
     cutSet.w = cutW;
     cutSet.h = cutH;
     // No flush: the focus views' recorded draws keep their own resources alive and the cut only rewrites the game's
-    // own calls (flushing at each one made 11 command lists a frame 235: the cut cost frames, 2026-11-25 analysis).
+    // own calls (flushing at each one made 11 command lists a frame 235: the cut cost frames).
     swap_set(cutSet, false);
     cutPhase = true;
 }
@@ -118,7 +118,7 @@ void drop_twins() {
 
 // Eye `e`'s View as the eye is actually drawn (R2's cut and the room: in its targets' corner at the cut's size, not
 // where and how large the game's View says): for a focus pass reading the EYE's own textures through it (the deferred
-// light's contact-shadow march, add_eye_march's cb12). Without the cut it is the game's View. 2026-11-26 MVR run: the
+// light's contact-shadow march, add_eye_march's cb12). Without the cut it is the game's View. MVR run: the
 // right focus view's dark shadow-like patches, the dump's pose check for eye 1 at 0%.
 std::unordered_map<ID3D11Buffer*, EyeLayoutView> eyeDrawnViews;
 
@@ -170,7 +170,7 @@ ID3D11Buffer* eye_drawn_view(ID3D11Buffer* b, int e) {
     return t.buffer.Get();
 }
 
-// Development A/Bs for the shadows rendering in and wobbling with the head (2026-11-27 analysis: the contact-shadow
+// Development A/Bs for the shadows rendering in and wobbling with the head (the contact-shadow
 // march's jitter misregistration, and the march itself): Ctrl+Alt+J the eye-layout View's jitter as drawn (default on),
 // Ctrl+Alt+H the march twin off (the light pass as ACC drew it, over the focus view's own depth).
 bool eyeLayoutJitterDrawn = true;
@@ -193,7 +193,7 @@ ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
     const double wv = focusW * r.a, hv = focusH * r.c;  // the eye at the focus view's density
     const double left = (0.5 - (1 + r.b) / (2 * r.a)) * wv, top = (0.5 - (1 - r.d) / (2 * r.c)) * hv;  // the focus view in it
     fv::Params p;  // no remap: the eye's own projection
-    if (eyeLayoutJitterDrawn) {  // its matrices' jitter the eye's as drawn (the march reads the eye's depth: 2026-11-27)
+    if (eyeLayoutJitterDrawn) {  // its matrices' jitter the eye's as drawn (the march reads the eye's depth)
         float dmin[2], dsize[2];
         drawn_eye(e, dmin, dsize);
         p.jitterSize[0] = dsize[0];
@@ -463,7 +463,7 @@ size_t ScanStep::step(size_t i, int& changed, bool& screen) {
     // A screen position to UV rule (scale x, -scale y, offset x, offset y with offset = scale: the whole view
     // onto a rectangle from 0, 0) into a texture that is not one of the eye pair's, so has no twin: SSR's
     // previous-frame colour (0.3746, -0.5, 0.3746, 0.5 of the 6928x4168 history) and ACC's own shadow input
-    // (0.0739, -0.0988, ...) in the 2026-11-15 11:14 census. The focus view reads the eye's texture where its
+    // (0.0739, -0.0988, ...) in a census. The focus view reads the eye's texture where its
     // own screen positions fall in the eye: the rule after the clip remap backwards. Rules into the eye
     // pair's own targets hold values the map knows (W/2BW, H/2BH) and are mapped below instead.
     if ((eye == 0 || eye == 1) && f > 0 && f < 8 && i + 3 < out.size()) {
@@ -471,7 +471,7 @@ size_t ScanStep::step(size_t i, int& changed, bool& screen) {
         double known;
         // The cut, a call that binds last frame's DLSS output (full size, each eye at its origin of a target the
         // pair's size): a screen-to-UV rule of the full eye over that size (W/2BW, H/2BH, offset = scale) is that
-        // texture's and stays as ACC wrote it (the reflections fetched from 60% of their place, 2026-11-25
+        // texture's and stays as ACC wrote it (the reflections fetched from 60% of their place,
         // analysis). Values alone can't tell it from the left eye's rule into the pair's own targets (the same
         // numbers), nor HZB rules (their own form, mapped): the bound texture decides.
         if (cutPhase && cutReadsLastOutput && sy < 0 && std::fabs(ox - f) <= 1e-6f * f &&
@@ -537,7 +537,7 @@ size_t ScanStep::step(size_t i, int& changed, bool& screen) {
     // The cut, the right eye: a UV transform of the eye in its target, (scale x, y) one of the targets' pairs then
     // (offset x, 0) with offset x the right eye's start X1/BW (0.5: never mapped alone). UE's HZB build of the right
     // eye read depth from the old right eye's place (x 2076 to the clamp), so the right eye's AO and reflections
-    // went dark (2026-11-25 analysis: the right-eye shades).
+    // went dark (the right-eye shades).
     if (cutPhase && eye == 1 && (i & 3) == 2 && i + 1 < src.size() && src[i + 1] == 0 && eyeBuffer[0] > 0 &&
         std::fabs(src[i] - eyes[1].eyeRectMin[0] / eyeBuffer[0]) <= 1e-6 &&
         (pair_class(src[i - 2], src[i - 1]) == 1 ||
@@ -549,7 +549,7 @@ size_t ScanStep::step(size_t i, int& changed, bool& screen) {
         return 2;
     }
     // The cut: a value that is both one of the targets' own and the eye's is the targets' when its float2 partner
-    // is (2/BW beside 2/BH: the AO pass's inverse half-target size, read 1.66x too far when mapped, 2026-11-25).
+    // is (2/BW beside 2/BH: the AO pass's inverse half-target size, read 1.66x too far when mapped).
     if (cutPhase && f != 0 && std::isfinite(f) && (may & F::kBuffers) && (may & F::kEntries) && is_buffer_value(f) &&
         map_value(valueMap.entries, f, m, 2e-6)) {
         const size_t q = (i & 1) ? i - 1 : i + 1;
@@ -1034,7 +1034,7 @@ ID3D11Buffer* focus_cb_fast(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeL
     }
     // UE's FVolumetricFogGlobalData in it (GridSizeInt, GridSize, GridZParams, SVPosToVolumeUV ...): its SVPosToVolumeUV
     // the focus view's (1 / its size: the twin volume over the focus view), set here rather than by the value map, whose
-    // 1 / (froxels x 8) can equal 1 / the eye buffer's height (2026-11-26 dump 3812: 1/2920 both, the focus views got
+    // 1 / (froxels x 8) can equal 1 / the eye buffer's height (1/2920 both, the focus views got
     // 1/912, their buffer's, not 1/899).
     if (!cutPhase && fogGrid[0] && fogGrid[1] && focusW && focusH)
         for (size_t i = 0; i + 16 <= src.size(); i += 4) {

@@ -102,28 +102,28 @@ struct ApiFocusConfig {
     bool traceUpscale = true;   // ... and are not traced again for the focus views: the eye's image of such a pass is
                                 // resampled smoothly into the focus view's (acc_api_focus_trace_upscale). The eye is
                                 // the low-resolution periphery, and rays traced through it for a focus view several
-                                // times denser land in steps of an eye texel (streaks and blocks, 2026-11-23)
+                                // times denser land in steps of an eye texel (streaks and blocks)
     bool aoUpscale = true;      // the screen-space ambient occlusion pass (a full-screen draw into an 8-bit single-
                                 // channel target, reading the eye's HZB) the same way: the eye's image resampled
                                 // (acc_api_focus_ao_upscale). Drawn again it differed most along the focus view's
-                                // border (2026-11-23 19:21 dumps: 74-95% of points agree)
+                                // border (74-95% of points agree)
     bool traceHybrid = true;    // ... and then the tracing pass IS drawn again, in the focus view's own screen (its own
                                 // depth pyramid: sharp, this frame's), over that resampled image: where its rays hit
                                 // inside the focus view its own reflection shows, where they leave it the eye's does
                                 // (acc_api_focus_trace_hybrid). The eye's image alone trailed behind a moving head at
-                                // the periphery's resolution (2026-11-23 20:17: gone with the eye's image off). The
+                                // the periphery's resolution (gone with the eye's image off). The
                                 // filter's image for the focus view is then that hybrid image, unfiltered
     bool hybridGameFilter = true;  // the hybrid image then goes through the GAME's own reflection filter, dispatched
                                    // again for the focus view (its own history, at the focus view's size): the game's
                                    // look. Off: the blur below in its place (acc_api_focus_hybrid_game_filter). That
                                    // filter failed for the focus views before because its viewport's last pixel
                                    // (X1+W-1, H-1 as integers) wasn't in the value map: with ACC's DLSS on the focus
-                                   // view was cut at the eye's 1039x834 (the hard-edged block of 2026-11-23 19:21)
+                                   // view was cut at the eye's 1039x834 (the hard-edged block)
     unsigned reflectionBlur = 6;  // the hybrid image's grain taken out in place of the game's filter: a blur of this
                                   // many focus pixels each way (0: none), kept on each surface by its depth (a
                                   // surface's device depth is a plane across the screen: texels off that plane don't
                                   // count). No history, so nothing trails (acc_api_focus_reflection_blur). The user,
-                                  // 2026-11-23: the hybrid "the most stable but ridiculously grainy"
+                                  // The hybrid "the most stable but ridiculously grainy"
     bool bloomUpscale = true;   // without DLSS, the tone mapping pass's bloom for a focus view is the eye's bloom image
                                 // resampled (acc_api_focus_bloom_upscale): the bloom chain below quarter size has no
                                 // focus twins, so the focus chain mixed in the eye's small images pixel for pixel
@@ -134,7 +134,7 @@ struct ApiFocusConfig {
     bool upscaleByDepth = true; // those resamples follow the focus view's own depth: each focus pixel takes the eye's
                                 // texels that lie on its surface (weighted by how close their depth is to its own),
                                 // so the eye's coarse edges don't show beside the focus view's sharp ones
-                                // (acc_api_focus_upscale_depth; 2026-11-23 19:51: a beam's AO outline beside the beam,
+                                // (acc_api_focus_upscale_depth; a beam's AO outline beside the beam,
                                 // moving with the head; a shimmering shade around a rail)
     bool toneEyeScreen = true;  // without DLSS, the eye-size tone mapping pass is drawn for a focus view over the whole
                                 // eye's screen (a viewport of the eye at the focus view's density, cut to the focus
@@ -237,7 +237,7 @@ struct ApiFocusTotals {
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
                        lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, screenLights = 0, eyeMarches = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0, cutPairsMapped = 0, roundPairsMapped = 0;  // screenRules: screen-to-UV rules taken through the clip remap
     // Phase 4: tone passes taken as an eye's second in a frame (a double claim); the tone pass's eye-layout colour
-    // texture made (again), and its MB (2026-12-02 FSR: 1.1 GB made every frame)
+    // texture made (again), and its MB (1.1 GB made every frame)
     unsigned long long toneSecondClaims = 0, virtualColourMade = 0;
     unsigned long long cutUvRects = 0;
     unsigned long long dlssTwinRefused = 0;  // our DLSS output refused by ACC's DLSS output twin (formats of two families)  // acc_cut_uv_rewrite: right-eye UV minimums rewritten beside their maximum

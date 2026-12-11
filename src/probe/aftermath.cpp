@@ -227,7 +227,7 @@ bool attach(ID3D11Device* device, ID3D11DeviceContext* immediate, bool shaderErr
     if (!loaded || context || !device || !immediate)
         return context != nullptr;
     // Markers only by default: the shader error reporting changes how the GPU runs shaders, and the hang under
-    // study needs the GPU's normal timing (two runs with it on didn't hang, 2026-11-17).
+    // study needs the GPU's normal timing (two runs with it on didn't hang).
     const uint32_t flags = GFSDK_Aftermath_FeatureFlags_EnableMarkers |
                            (shaderErrors ? GFSDK_Aftermath_FeatureFlags_EnableShaderErrorReporting : 0);
     const GFSDK_Aftermath_Result r = api.dx11Initialize(GFSDK_Aftermath_Version_API, flags, device);

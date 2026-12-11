@@ -181,7 +181,7 @@ void build_value_map() {
                                                  {x1h + wh, fx1h + fwh},
                                                  // A view's last pixel (UE's compute passes clamp to ViewportMax as
                                                  // integers: i3116 i1249 for the right eye at 1560, 1557x1250 in the
-                                                 // 2026-11-23 20:02 census, CS0 floats 86-87).
+                                                 // CS0 floats 86-87).
                                                  {w - 1, fw - 1}, {h - 1, fh - 1}, {x1 + w - 1, fx1 + fw - 1}};
     if (mapPost)  // the post chain's own targets: the two outputs side by side (the DLSS output it reads is bw)
         px.push_back({2 * w, fbw});
@@ -201,7 +201,7 @@ void build_value_map() {
         }
     } else if (!cutPhase && fogGrid[0] && fogGrid[1]) {
         // The fog's own parameters (VolumetricFog's SVPosToVolumeUV = 1 / (froxels x 8), outside the View: ACC's
-        // compute pass after the reflections, cb2/cb4 [3].xy; 2026-11-26 dump 1494): the focus view's pixels onto its
+        // compute pass after the reflections, cb2/cb4 [3].xy): the focus view's pixels onto its
         // twin volume's whole extent, as the View's (patch_fog_factors). Left as the eye's they read the first 70% of
         // the twin volume: the fog's light shifted in the focus views (the grandstand glass).
         add(1.0 / (8.0 * fogGrid[0]), 1.0 / fw);
@@ -215,7 +215,7 @@ void build_value_map() {
     }
     add(w / bw, fw / fbw);
     add(h / bh, fh / fbh);
-    // Their inverses (viewport UV from buffer UV: ACC's AO, 2.001155 and 1.000719 in the 2026-11-15 11:14 census).
+    // Their inverses (viewport UV from buffer UV: ACC's AO, 2.001155 and 1.000719 in a census).
     add(bw / w, fbw / fw);
     add(bh / h, fbh / fh);
     add(bwh / wh, fbwh / fwh);
@@ -255,7 +255,7 @@ void build_value_map() {
     for (int k = 2; k <= 3; ++k) {  // the quarter- and eighth-size passes' values, as the half-size ones
         const double wk = halved(w, k), hk = halved(h, k), x1k = halved(x1, k), bwk = bw / (1 << k), bhk = bh / (1 << k);
         // (the cut keeps the targets: their levels as the eye's, not rounded, or BH/8 = 130.5 mapped to 131 shadowed
-        // 1/(H/4), 2026-11-25 analysis)
+        // 1/(H/4))
         const double fbwk = cutPhase ? bwk : std::ceil(fbw / (1 << k)), fbhk = cutPhase ? bhk : std::ceil(fbh / (1 << k));
         const double fwk = halved(fw, k), fhk = halved(fh, k), fx1k = halved(fx1, k);
         for (const auto& [ev, fv2] : std::vector<std::pair<double, double>>{{wk, fwk}, {hk, fhk}, {x1k, fx1k}, {bhk, fbhk},
@@ -360,7 +360,7 @@ void build_value_map() {
     };
     // Round eye values aren't the eye's geometry alone: ACC's buffers hold 1, 2, 0.5 as weights, flags and transform
     // rows. With the eye at a 30% periphery the eighth level's (h8 - 0.5) / bh8 is exactly 1 and the half level's
-    // bw/2 : w/2 exactly 2, so every 1.0 and 2.0 was rewritten to the focus view's value (2026-11-23 captures: reflection
+    // bw/2 : w/2 exactly 2, so every 1.0 and 2.0 was rewritten to the focus view's value (reflection
     // captures 1% darker; the cars' AO volumes, their transform rows' w at 0.99, drawn as black wedges on the cage).
     // Exact small integers (to 16) and 0.5, 0.25, 0.125 are not mapped.
     all.erase(std::remove_if(all.begin(), all.end(),
@@ -380,7 +380,7 @@ void build_value_map() {
         // The eye's float2s (sizes, inverse sizes, eye-over-target UV scales) as pairs. In the cut the targets keep
         // their size; outside it the focus view's twins have their own. Outside the cut a pair maps only where one of
         // its values is too round to map alone (focus_cb): ACC's room at exactly 200% makes the post chain's H/BH 0.5
-        // and its screen rule's H/2BH 0.25, which single values never map (2026-11-28 run at 250% x 30%: the focus
+        // and its screen rule's H/2BH 0.25, which single values never map (run at 250% x 30%: the focus
         // view's tonemap read the top half of its input, the image stretched 2x down).
         auto& m = valueMap.eyePairMaps;
         for (int k = 0; k <= 3; ++k) {
@@ -434,7 +434,7 @@ void build_value_map() {
     }
     // In the cut ACC's targets keep their size, so their own values (sizes, inverse sizes) must stay. When the eye pair
     // fills its targets exactly (4152 = 2 x 2076) eye values coincide with them (0.5/W = 1/BW, BW = X1 + W): mapped as
-    // the eye's, the passes read 1.6x too far (seams at the predicted places, 2026-11-25 root-cause analysis).
+    // the eye's, the passes read 1.6x too far (seams at the predicted places).
     if (cutPhase) {
         // Only the targets' own size and inverse size (the analysis's proven cases: inverse texture sizes 1/4152,
         // 1/1668 and 4152 rewritten); halves are left to the map (BW/2 = W is the eye's width there, and must map).
@@ -493,7 +493,7 @@ bool round_value(double v) {
 // The focus value of an eye pair (x, y) (valueMap.eyePairMaps), false: none.
 bool eye_pair_map(float fx, float fy, double& mx, double& my) {
     const double x = std::fabs(as_number(fx)), y = std::fabs(as_number(fy));
-    // Round pairs ((0.5, 1), (2, 1): weights and settings in many passes, 2026-11-25 offline check) are never the
+    // Round pairs ((0.5, 1), (2, 1): weights and settings in many passes) are never the
     // eye's, even where the quarter level's W/BW is exactly 0.5 and H/BH exactly 1.
     if (round_value(x) && round_value(y))
         return false;
@@ -518,13 +518,13 @@ void set_like(float like, double v, float& out) {
     out = static_cast<float>(like < 0 ? -v : v);
 }
 
-// acc_cut_uv_rewrite (phase 7, 2026-12-02 accset5 dumps), the cut, either eye: a rectangle of the eye at a level of
+// acc_cut_uv_rewrite (phase 7), the cut, either eye: a rectangle of the eye at a level of
 // the targets (min x, min y, max x, max y), normalised by the targets at that level or in pixels, each edge within
 // kEdgeSlack px of the eye's own edge (UE's UVViewportMin/Max, its bilinear clamps, and ACC's tone pass's inset clamps:
 // (X1+1, 1, X1+W, H-1) and (X1+2, 2, X1+W+1, H) over (BW, BH), floats 132 and 160 of its 2048-byte buffer) -> the cut's
 // edges with the same offsets. The four values together are the guard: a lone value near an edge is left to the map.
 // Left uncut the right eye's clamp ran from about 0.5 to the cut's 0.33 (min above max): the right eye read one column,
-// dark (accset4/5 launch 2). out[i..i+3] set; false: not such a rectangle.
+// dark. out[i..i+3] set; false: not such a rectangle.
 bool cut_edge_rect(const float* src, size_t i, size_t n, int eye, float* out) {
     if (i + 3 >= n || (eye != 0 && eye != 1) || eyeBuffer[0] <= 0 || eyeBuffer[1] <= 0 || !eyes[eye].valid || focusW <= 0)
         return false;
@@ -595,7 +595,7 @@ bool pairParamsOn = true;  // Ctrl+Alt+B (development builds): off for the A/B
 std::vector<float> pairParamsScratch;
 
 // `prev` (the focus pair): PrevScreenPositionScaleBias as given (the focus views' place in last frame's colour twin),
-// not through the value map (2026-11-27 07:29 run: ACC's is the cut's, 2076 px of 7272, which the map doesn't hold:
+// not through the value map (ACC's is the cut's, 2076 px of 7272, which the map doesn't hold:
 // "0 of 4 mapped", the focus glass "frosted" where the eyes' is glossy).
 float pairPrev[4] = {};
 
@@ -800,7 +800,7 @@ std::vector<float> cbScratch;
 LightGrid drawGrid;  // the draw being made again binds a light grid's parameters (focus_cb sets it)
 
 // The grid each game parameter buffer held when last rewritten for an eye: a buffer rewritten earlier in the frame for
-// that eye is bound again as it was (focus_cb's early return), and its grid must come with it (2026-11-24 14:35: the
+// that eye is bound again as it was (focus_cb's early return), and its grid must come with it (the
 // right eye's reflection environment pass found "no grid in its parameters" and kept the eye's grid; its pit-wall posts
 // lit as in no other view).
 PtrMap<ID3D11Buffer*, LightGrid> cbGrids[2];
@@ -817,7 +817,7 @@ bool patch_light_grid(const std::vector<float>& src, std::vector<float>& f, int 
         return false;
     const double ew = eyes[e].eyeSize[0], eh = eyes[e].eyeSize[1];
     // Every copy: a two-eye (instanced) draw holds both eyes' (UE's Shared.Forward at float 0, ForwardISR at 160, each
-    // eye's shader picking its own: 2026-11-27, the right focus view read the eye's grid sizes against our focus grid,
+    // eye's shader picking its own: the right focus view read the eye's grid sizes against our focus grid,
     // the glass's reflection-capture lists from the wrong cells).
     g.blocks = 0;
     for (size_t i = 0; i + 12 <= src.size(); i += 4) {
@@ -892,9 +892,9 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
         default: break;
     }
     // Diagnostics: a grid found in the parameters but its buffer not taken (the focus views then index the eye's grid
-    // with their own pixels: the wrong cells; 2026-11-24 13:30, the pit-wall posts lit white in the focus views)
+    // with their own pixels: the wrong cells; the pit-wall posts lit white in the focus views)
     // Entries a cell: UE's two (count, offset), or four with the reflection captures' section after the lights' (2026-11-24
-    // 13:58: 64000 R32_UINT for 16000 cells; two sections, not interleaved: the dumped grid, 2026-11-25). The
+    // 13:58: 64000 R32_UINT for 16000 cells; two sections, not interleaved: the dumped grid). The
     // light lists themselves (128 a cell) are not the grid.
     const UINT eyeCells = g.eye[0] * g.eye[1] * g.eye[2];
     const UINT stride = eyeCells && elements % eyeCells == 0 ? elements / eyeCells : 0;
@@ -1044,7 +1044,7 @@ cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; };  
 
 // The draw's shader inputs `srvs` (n of them, twins already in `out`): the eye's light grid replaced by the focus view's.
 void swap_light_grid(ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResourceView** out, int n, int e) {
-    // Diagnostics (the right focus view's pit-wall posts, 2026-11-24: only the left eye's grid was ever taken): per eye,
+    // Diagnostics (the right focus view's pit-wall posts, only the left eye's grid was ever taken): per eye,
     // a few draws binding a grid-sized buffer (64000 or 32000 entries), with what the redraw made of them.
     static unsigned probeLogged[2] = {0, 0};
     if ((e == 0 || e == 1) && probeLogged[e] < 4) {
@@ -1080,7 +1080,7 @@ void swap_light_grid(ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResource
 }
 
 // The two-eye draws (UE's instanced stereo: the translucency, lit forward) bind both eyes' ForwardLightData and grids;
-// only their Views were made the focus views' (2026-11-26: the grandstand glass, translucent, black and changing in the
+// only their Views were made the focus views' (the grandstand glass, translucent, black and changing in the
 // focus views alone, whatever the reflections' mode). Each parameter buffer holding a grid gets the focus views' grid
 // (both eyes' focus views are the same size) and each eye's grid buffer the focus grid made from it.
 struct PairGridCb {
@@ -1229,7 +1229,7 @@ BoxDraw drawBox;  // the draw being made again (reissue_eye_draw sets it, focus_
 // and InvTargetSize.xy (at + 4) put back as ACC wrote them, so the rectangle covers the viewport we set, whole. The
 // value map took the eye's width (2076) to the focus view's (1454) in one and, as half the eye-pair buffer (4152 / 2),
 // to half the focus pair's (2912 / 2 = 1456) in the other: the rectangle covered 1454/1456 of the viewport, the colour
-// was read 1456/1454 too far along it, 4-7 px at the focus views (2026-11-25 dump 5583, measured against the tone
+// was read 1456/1454 too far along it, 4-7 px at the focus views (dump 5583, measured against the tone
 // pass's input), and their right edge showed the gap and the next view's left edge: the thin line of another picture.
 void set_rect_rule(const float* src, float* dst, int at) {
     std::memcpy(&dst[at], drawBox.rectUv, sizeof(drawBox.rectUv));
@@ -1300,7 +1300,7 @@ std::vector<float> eyeLayoutScratch;
 std::unordered_set<ID3D11Resource*> maskTextures;  // this frame's mask passes' targets (the shadow mask)
 
 // The deferred light's twin whose contact-shadow march reads the EYE's depth and GBuffer through the eye's own View
-// (dxbc::add_eye_march; 2026-11-26 dumps 5393/5761: inside the focus twin the march could not reach occluders outside
+// (dxbc::add_eye_march; dumps 5393/5761: inside the focus twin the march could not reach occluders outside
 // the box, the roof header over the dash, and crossed into the other focus view's depth). Null: none (code not kept,
 // or the patch refused).
 std::unordered_map<ID3D11PixelShader*, ComPtr<ID3D11PixelShader>> eyeMarchPs;

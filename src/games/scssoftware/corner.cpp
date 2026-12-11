@@ -409,7 +409,7 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) 
     mark(kMarkDraw, ++g.frameDraw & 0xFFFFFF);  // the full-screen passes: few, each marked
     two_views(false);  // the full-screen passes: one view
     // The game's final blit into a headset image: into the corner (this frame's corner holds the eye) or at full size
-    // (a frame the corner didn't take: its image must go out as drawn, not scaled back: the sky-flash, 2026-11-18).
+    // (a frame the corner didn't take: its image must go out as drawn, not scaled back: the sky-flash).
     if (g.boundSwapchain && g.boundChain >= 0 && count == 3 && entry == ch::kDraw) {
         std::lock_guard lock(g.frameMutex);
         if (static_cast<size_t>(g.boundChain) < g.chains.size()) {
@@ -438,7 +438,7 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) 
     // A full-screen pass onto the headset's image (the final blit, the tiredness dim over it): at full size, the game's
     // own constants, as without the corner. Its corner then holds the eye 1:1 for the scale-back (upscale_now). Its
     // constants rewritten into the corner (rule V3) left ETS2's corner untouched on a Pimax Crystal Super (5288x5360,
-    // taller than wide; 2026-12-01 pass trace: the pre-blit pass had the picture, the headset image's corner 0,0,0 a0):
+    // taller than wide; pass trace: the pre-blit pass had the picture, the headset image's corner 0,0,0 a0):
     // the black periphery. The focus replay rewrites its own copy (replay), so it stays as it was.
     if (g.boundSwapchain && g.active && g.cut && count == 3 && entry == ch::kDraw) {
         g.blitFull = true;
@@ -472,7 +472,7 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) 
         ps = rewrite(g.ps, true);
     }
     // Scene geometry drawn without an index buffer (ATS's rain: a compute pass makes the drops, then Draw of thousands of
-    // vertices into the full-size target with the scene's depth, 2026-11-18: no drops in the focus box): its focus
+    // vertices into the full-size target with the scene's depth, no drops in the focus box): its focus
     // view too, as an indexed scene draw's. More than 6 vertices: not a full-screen pass (3) nor a UI quad (6).
     if (focus_on() && !g.diagNoDraws && (g.mvr || g.instanced) && g.depthBound && g.fullSize && !g.boundSwapchain && count > 6) {
         const Timed t(State::kTimeFocusDraws);
@@ -813,7 +813,7 @@ namespace {
 // Session start and end come on the game's main thread (xrCreateSession, xrDestroySession) while its render thread
 // keeps drawing on the same immediate context, which isn't thread-safe: the install's probing (a Flush, a command of
 // ours, multithread protection switched on and off) and the end's release of everything the observers use would run
-// beside the render thread's own commands (ATS 2026-11-15 06:57: three session restarts in 13 s, then a freeze inside
+// beside the render thread's own commands (ATS three session restarts in 13 s, then a freeze inside
 // the runtime's xrEndFrame). So both are requests, done by the thread that ends the frames, at its next xrEndFrame
 // (service_lifecycle): between its commands, with none of our code running beside it.
 struct Lifecycle {

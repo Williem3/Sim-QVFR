@@ -282,7 +282,7 @@ void math_checks() {
     {
         // The camera lmu_pass_camera hands the pass (view_pair.h view_proj_of_pair): from a view and the eye slot's
         // projection (ordinary depth) the viewProj the draws upload (reversed depth), so the depth target unprojects
-        // to where the surface is. The ordinary product (the regression of 2026-11-19) puts it at the near plane.
+        // to where the surface is. The ordinary product (the regression) puts it at the near plane.
         namespace dlss = simqvfr::dlss;
         const float view[16] = {0.6f, 0, 0.8f, 0, 0, 1, 0, 0, -0.8f, 0, 0.6f, 0, -187.4f, -31.8f, -83.2f, 1};
         const dlss::M4 drawn = dlss::mul(dlss::from_floats(view), dlss::from_floats(p));  // as a draw uploads it
@@ -420,7 +420,7 @@ void pass_checks(bool hardware) {
         }
     check(carHalved, "pass: fill 50%: the car's pixels at half");
     {
-        // LMU's own camera as a race logged it (2026-12-07, session-20261207-222637: "the drawn view matrix is rigid
+        // LMU's own camera as a race logged it (session-20261207-222637: "the drawn view matrix is rigid
         // (rows 0.1009 0.1069 -0.9891 0 | 0.0572 0.9919 0.1130 0 | 0.9933 -0.0680 0.0939 0 | 24.693 12.041 -29.855 1);
         // projection m0 0.81590 m5 1.01596 m8 0.16857 m10 1.000008 m14 -0.075001", ordinary depth) and a surface ~17 m
         // out (the probe's depth 0.0043): the relight there must scale the car (fill 50%), as with the test's camera.
@@ -483,7 +483,7 @@ void pass_checks(bool hardware) {
     px = read();
     check(std::fabs(px[size_t{kH / 2} * kW + 8] - 0.2f) < 2e-3f, "pass: nothing within 1 m (the player's cockpit)");
 
-    // A faceted surface (run 1, 2026-11-18: the triangles showed in the highlights): a cylinder 1 m across, its axis
+    // A faceted surface (run 1, the triangles showed in the highlights): a cylinder 1 m across, its axis
     // upright 5 m out, made of flat facets 10 cm wide, seen through a narrow FOV (1.6 cm a pixel). Pixel to pixel the
     // highlight jumps at each facet's edge; smoothed over 15 cm it changes gradually.
     {
@@ -598,8 +598,8 @@ void pass_checks(bool hardware) {
               text);
 
         // Both eyes: a reflection is kept only where the other eye sees the reflected point too (the ground beside a
-        // car, hidden from one eye by the player's door, was mirrored in the paint in the other eye alone: race,
-        // 2026-11-19). The right eye 6.4 cm to the right (the room is the same along x: the same depth serves both).
+        // car, hidden from one eye by the player's door, was mirrored in the paint in the other eye alone: race).
+        // The right eye 6.4 cm to the right (the room is the same along x: the same depth serves both).
         // The other eye's depth is the one its own pass ran on, right before.
         {
             lmu::CarLightView right = view;
@@ -878,7 +878,7 @@ void pass_checks(bool hardware) {
     // The focus view and the periphery agree: an atlas of a 128x128 eye and its 128x128 focus view beside it (the
     // eye's middle half at twice the density). A car's side (a wall at x = 2.2 m, 3-9 m ahead, slot 1) stands mostly
     // past the focus view's edge; the ground beside it darkens alike in both views, compared over the same ground (run
-    // 4, 2026-11-19: the focus view lost the occluders past its edge, so its shadows ended short).
+    // 4, the focus view lost the occluders past its edge, so its shadows ended short).
     {
         constexpr UINT kE = 128, kAW = 2 * kE, kAH = kE;
         std::vector<float> fDepth(size_t{kAW} * kAH, 0.0f), worldX(size_t{kAW} * kAH, 0), worldZ(size_t{kAW} * kAH, 0);
@@ -1027,7 +1027,7 @@ void pass_checks(bool hardware) {
     // Reflections agree between the focus view and the periphery: a glossy bonnet (paint, slot 1, the floor 1 m down,
     // 2-8 m ahead) reflects a bright wall (8 m, not a car); the focus view (twice the density, its box low: d = 1.2)
     // holds the bonnet but not the wall it reflects. The bonnet reflects the wall alike in both views (replay,
-    // 2026-11-19: each eye's focus view only searched itself, its box placed differently per eye, so the eyes disagreed).
+    // Each eye's focus view only searched itself, its box placed differently per eye, so the eyes disagreed).
     {
         constexpr UINT kE = 128, kAW = 2 * kE, kAH = kE;
         const float a = 2, b = 0, c = 2, d = 1.2f;

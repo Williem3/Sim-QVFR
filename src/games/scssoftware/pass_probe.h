@@ -10,7 +10,7 @@
 //   - an eye pass runs from its G-buffer bind to the next G-buffer bind with other targets, to the first bind of a
 //     target under a third of the eye's width (the post's quarter size), or to the frame's end;
 //   - the frame's end is xrEndFrame (any thread), taken at the next bind on the game's render thread;
-//   - the render thread is the one that binds the first G-buffer (other threads bind too: 2026-11-14 14:31 run, where
+//   - the render thread is the one that binds the first G-buffer (other threads bind too: where
 //     following the first thread to bind anything found no passes at all).
 // Per frame: each segment's wall time on the render thread and draws (shared work, each pass, post), each pass's end
 // reason; a detailed line for the first frames with passes, a summary every 900 frames.

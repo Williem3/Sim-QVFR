@@ -32,7 +32,7 @@ int SIM_QVFR_TEST_MAIN() {
     check(near_(output_density_cap(2000, 2000, 16000, 8000, 150), 1.5), "cap: output_density_max 150%");
     check(near_(output_density_cap(2000, 2000, 16000, 8000, 100), 1.0), "cap: 100% is native, as before");
     check(near_(output_density_cap(2000, 2000, 1500, 1500, 400), 1.0), "cap: never below native");
-    // 2026-11-16, LMU on SteamVR: a 5190 x 4168 eye, the runtime's largest image 16384 x 16384. The chain is two eyes
+    // LMU on SteamVR: a 5190 x 4168 eye, the runtime's largest image 16384 x 16384. The chain is two eyes
     // across: 200% made it 20760 wide, past what a texture can be, and the right eye was broken.
     const double lmu = output_density_cap(5190, 4168, 16384, 16384, 400);
     check(2 * std::lround(5190 * lmu) <= 16384 && lmu > 1.5, "cap: two eyes at the cap fit the runtime's largest image");
@@ -41,7 +41,7 @@ int SIM_QVFR_TEST_MAIN() {
     check(output_eye_max_width(16384) == 8192 && output_eye_max_width(0) == 8192 && output_eye_max_width(40000) == 8192 &&
               output_eye_max_height(0) == 16384,
           "the chain's eye: half the largest width, at most the texture limit");
-    // 2026-11-27, Varjo (LMU, a 4148 x 3556 eye, the runtime's largest image 4148 x 4148): side by side each eye got
+    // Varjo (LMU, a 4148 x 3556 eye, the runtime's largest image 4148 x 4148): side by side each eye got
     // 2074 px, half its width, and the headset showed it stretched. Two eyes don't fit across: one slice each.
     check(output_eyes_in_slices(4148, 4148) && output_eye_max_width(4148, true) == 4148 &&
               output_eye_max_width(4148) == 2074,
@@ -78,7 +78,7 @@ int SIM_QVFR_TEST_MAIN() {
     check(output_density_pixels(2000, 2.5, 1.0, 4000) == 4000, "pixels: never past the chain's eye");
     check(output_density_pixels(2000, 0, 1.0, 0) == 1, "pixels: at least one");
 
-    // The video memory left (2026-11-28: a 5190x4168 eye at 158%, 1.2 GB, beside ACC at 11.5 of 12.75 GB)
+    // The video memory left (a 5190x4168 eye at 158%, 1.2 GB, beside ACC at 11.5 of 12.75 GB)
     const double mb = 1024.0 * 1024.0, gb = 1024.0 * mb;
     const double tight = output_vram_scale(1.58, 5190, 4168, 3, 12752 * mb - 11472 * mb, gb);
     check(near_(tight, 1.0), "video memory: 1.3 GB left, 1 GB kept: the native chain");

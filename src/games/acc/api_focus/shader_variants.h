@@ -20,7 +20,7 @@ namespace acc {
 namespace api_focus_impl {
 
 // ---- The glass's own reflection trace over the eye's image (dxbc::add_eye_trace) ----
-// 2026-11-27: inside the focus box the glass's screen-space reflections found nothing to hit (the trees and stands the
+// Inside the focus box the glass's screen-space reflections found nothing to hit (the trees and stands the
 // pit building's glass reflects are outside the box) and fell back to the probes: "frosted" glass in the focus views,
 // glossy in the periphery. The twin runs the trace block on the EYE's View, translucency parameters, HZB and last
 // frame's image (as the eye's own draw had them, the cut's where the cut runs): the periphery's reflection, at the
@@ -43,7 +43,7 @@ const GlassTwin* glass_twin(ID3D11PixelShader* game, uint32_t paramsSlot);
 ID3D11PixelShader* eye_march_ps(ID3D11PixelShader* ps);
 
 // ---- The focus views' leaf edges at the eye's coarseness (alpha-tested foliage) ----
-// 2026-11-26 dumps 5393/5761: the same tree meshes in both views, but the opacity mask's alpha test ran on mips
+// The same tree meshes in both views, but the opacity mask's alpha test ran on mips
 // log2(density) finer in the focus views (coverage 0.92 vs 0.97: thin, see-through canopies). The pixel shaders that
 // discard get a twin whose samples feeding the discard are biased by `leafMipPercent` % of log2(the focus views'
 // pixels per eye pixel) (dxbc::add_focus_mip_bias with discardOnly); colour and normals stay sharp. The twin's bias

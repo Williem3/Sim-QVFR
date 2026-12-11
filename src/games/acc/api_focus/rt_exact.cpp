@@ -21,7 +21,7 @@ namespace acc {
 
 namespace api_focus_impl {
 
-// ---- "acc rt exact:" (round 5, acccpu2): the rewritten parameter buffers worked out again from nothing --------------
+// ---- "acc rt exact:" (round 5): the rewritten parameter buffers worked out again from nothing -----------------------
 // On an exact frame (acc_rt_exact: every 300th, 150 after the gates'), each focus_cb answer (cut and focus views) is
 // made again with no memo, no layout entry, no ops cache, no slot keep and no pool: the full scan, the light grid, the
 // fog's UV and the box, into a fresh vector. A copy bound is read back from the GPU (one staging buffer, read two or

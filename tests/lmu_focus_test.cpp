@@ -240,7 +240,7 @@ int SIM_QVFR_TEST_MAIN() {
         unsigned eye[2], focus[2];
         check(fits(l, live, 6812, 6502, eye, focus), "beside, no crop: the rounded passes fit side by side");
     }
-    {  // 2026-11-16: focus density asked above the launch's (161% of a 25% box, launch 40% x 40% beside a 40% periphery, a
+    {  // Focus density asked above the launch's (161% of a 25% box, launch 40% x 40% beside a 40% periphery, a
        // 5190 x 4168 eye): capped at the room with its slack, the focus came out 2085 beside a 2076 eye in a 4160 target
        // and multi-view rendering stopped. Capped, it stays the launch's focus size, and fits.
         simqvfr::Views4Layout l = simqvfr::views4_layout(0.40, 0.40, 0.40);
@@ -257,7 +257,7 @@ int SIM_QVFR_TEST_MAIN() {
         const simqvfr::Views4Fit at = simqvfr::views4_fit_one_size(l, 0.40, 0.40, 0.40);
         check(!at.focusCapped && std::fabs(at.focus - 0.40) < 1e-9, "at the launch size: not capped, unchanged");
     }
-    {  // The 2026-11-09 Pimax report (issue 11): periphery 30%, focus 200% of a 20% x 20% box: focus 0.40 x 0.40 of a
+    {  // The Pimax report (issue 11): periphery 30%, focus 200% of a 20% x 20% box: focus 0.40 x 0.40 of a
        // 6812 x 6502 eye. The image was 0.80 x 0.60 (5449 x 3901): the eye rendered 2725 x 1951 (0.40 x 0.30, a third
        // wider than asked), and 2725 + 2725 overran 5449, so the eye's pass never drew its focus view.
         simqvfr::Views4Layout l = simqvfr::views4_layout(0.30, 0.40, 0.40);
@@ -305,7 +305,7 @@ int SIM_QVFR_TEST_MAIN() {
               "live_outer_share: off zero, at most the whole target");
     }
 
-    // Driver tags under live resolution (games/lmu/tag_viewport.h): the 2026-11-09 run, 2076 x 1667 targets, the eyes at
+    // Driver tags under live resolution (games/lmu/tag_viewport.h): the 2076 x 1667 targets, the eyes at
     // 75% (1557 x 1251), the focus views at 100%. The eyes' tag draw had the whole target: tags 1.33x out and too large.
     {
         lmu::TagViewport out{};
@@ -324,7 +324,7 @@ int SIM_QVFR_TEST_MAIN() {
         check(!lmu::tag_viewport_cut(whole, 0, 0, 1557, 1251, out), "tags: no target size known yet: left alone");
     }
 
-    // The game's render scale below 1 (games/lmu/focus_math.h final_extent): the tester's FSR run 2026-11-09 18:08,
+    // The game's render scale below 1 (games/lmu/focus_math.h final_extent): the tester's FSR run,
     // recommended 1562 x 1407, RenderScale 0.77 (FSR Ultra Quality). The main targets were 1203 x 1084; the outer views
     // rendered 860 x 774 of them (live 71%), the focus views all of them. FSR stretched each main target over the whole
     // eye target, so the views cover 1.3 times what they rendered; the atlas had copied only what they rendered (the

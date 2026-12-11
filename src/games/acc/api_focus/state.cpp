@@ -48,23 +48,23 @@ uint64_t noteClearsNoTwin = 0, noteClearsReplayed = 0;
 
 bool cutPhase = false;
 
-// Development switches for the 2026-11-25 run (Ctrl+Alt+4, Ctrl+Alt+5): 4, the eye-size tone pass's vertex parameters
+// Development switches for a run (Ctrl+Alt+4, Ctrl+Alt+5): 4, the eye-size tone pass's vertex parameters
 // kept as ACC wrote them (the focus area darker toward its edges: a vignette of its own?); 5, the cut held off (the
 // black pop-in while driving: does it need the cut?).
 bool toneEyeVs = false, cutHeldOff = false;
 
-// The cut's per-draw path as before 2026-11-26 (state read back and put back around every cut draw), for an A/B in one
+// The cut's per-draw path as earlier (state read back and put back around every cut draw), for an A/B in one
 // run against the bound-state path (Ctrl+Alt+4 in development builds; the tone pass's VS switch it replaced is done).
 bool cutLegacy = false;
 
 // The tone pass's large vertex parameter buffer (2048 B) left as ACC wrote it while the DrawRectangle buffer (64 B) is
 // mapped: with every VS buffer left (switch 4) the focus area's brightness matched the eye's but its image was zoomed
-// x5; mapped, the focus area was darker with a falloff of its own extent (2026-11-25 analysis, dumps 1006/4053/7859).
+// x5; mapped, the focus area was darker with a falloff of its own extent (dumps 1006/4053/7859).
 // On by default; Ctrl+Alt+6 back to mapping it (A/B).
 bool toneKeepBigVs = true;
 
 // Ctrl+Alt+7: the focus views' tone redraw reads a 1x1 white texture instead of each of the pass's inputs that has no
-// twin (static textures: the 1024x1024 BC t2 there, 2026-11-25 analysis: a mask stretched over the eye would make the
+// twin (static textures: the 1024x1024 BC t2 there, a mask stretched over the eye would make the
 // focus area's own falloff). Ctrl+Alt+8: the focus views' work all left out (the eyes alone in the headset): is the
 // road's black pop-in ACC's own?
 bool toneWhiteInputs = false, focusAllOff = false;
@@ -72,7 +72,7 @@ bool toneWhiteInputs = false, focusAllOff = false;
 // The tone pass's vignette for the focus redraw (default on; Ctrl+Alt+6 toggles it for an A/B): UE turns the pass's
 // UV into a pixel by the colour extent and then into a screen position by the eye's clip-to-pixel rule
 // (VS0 [Extent.xy, _, InvExtent.xy, W/2, -H/2, W/2, H/2]); the focus redraw's UV is the focus view's, so the vignette
-// was evaluated across the focus view (its own falloff: the focus area darker, 2026-11-25 analysis). Set to the twin's
+// was evaluated across the focus view (its own falloff: the focus area darker). Set to the twin's
 // extent and the eye-screen viewport's own rule, the vignette is the eye's at the box's place.
 bool toneVignetteFix = true;
 
@@ -96,15 +96,15 @@ uint64_t frameNoteCount = 0, frameNoteSeq = 0;
 // the focus views' work runs: the baseline for the road pop-in (flapping draw counts with our work on?).
 uint64_t gameDrawsNow = 0, gamePairDrawsNow = 0;
 
-// The focus views' side of each frame (the road's black pieces are in the focus views only, 2026-11-25): two-eye draws
+// The focus views' side of each frame (the road's black pieces are in the focus views only): two-eye draws
 // recorded for them, drawn directly (fallback), and left out (no View twin, no target twin, another depth target).
 uint64_t noteBatched = 0, noteFallback = 0, noteNoView = 0, noteNoTwin = 0, noteOtherDepth = 0, noteMask = 0;
 
 // This frame's shadow-mask target (UE's light attenuation: the per-eye "mask" passes) and its focus twin, for the
-// ring (the road pop-in: on single frames the focus views' lit surfaces drop to a third, 2026-11-25 ring 2206).
+// ring (the road pop-in: on single frames the focus views' lit surfaces drop to a third).
 ComPtr<ID3D11Texture2D> maskGameNow, maskTwinNow;
 
-// The lighting chain per frame (the focus-only drop to a third of the direct light, 2026-11-25): light draws (2376 /
+// The lighting chain per frame (the focus-only drop to a third of the direct light): light draws (2376 /
 // 1296 vertices) redrawn, 36-vertex projection draws redrawn and those with their box matrices found, 4-vertex draws
 // into an 8-bit eye-pair target (the mask's clear quad), parameter buffers rewritten in them; and the focus scene
 // colour right after the last light draw (copied into afterLights, kept by the ring).
@@ -205,7 +205,7 @@ double cutScale = 1;    // as taken at a frame's start
 
 // The cut lays its eyes out as ACC does: the right eye cutGap past the left's end, ACC's own gap (0 when the eye pair
 // fills its targets exactly, 4152 = 2 x 2076; 3 at 1557 in 3120). With UE's 2 px instead, the eye's 2076 stood for both
-// the cut's width and its right eye's x and every such value was mapped to one of them (2026-11-25 08:20 log).
+// the cut's width and its right eye's x and every such value was mapped to one of them.
 int cutGap = 2;
 
 int cutW = 0, cutH = 0;  // each eye's drawn size while cut (its corner: eye 0 at 0,0, eye 1 at cutW + 2, 0)
@@ -223,7 +223,7 @@ bool abWasOff = false, abResetDlaa = false;
 int warmFrames = 0;
 
 // Paired: each OFF window's mean frame time against the mean of the ON windows either side of it (track position moves
-// frame time far more than a part does: run 3, 2026-11-16).
+// frame time far more than a part does: run 3).
 int64_t abWindow = -1;   // the window being summed
 
 int abWindowSkip = 0;

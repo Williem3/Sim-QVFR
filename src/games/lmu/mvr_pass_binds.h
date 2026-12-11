@@ -15,7 +15,7 @@ bool overlay_target(UINT n, ID3D11RenderTargetView* const* rtvs) {
 
 // DLAA and night car lighting: which depth target a pass's render targets are drawn with (inside the tracked passes
 // only: the views are held). The relight reads it too, DLSS on or off (it was DLSS's alone: night cars did nothing
-// without DLSS, 2026-11-22).
+// without DLSS).
 void note_scene_bind(UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
     if (!dsv || !n || n == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL || !rtvs || !rtvs[0] ||
         !(simqvfr::dlss_wanted() || g.carLightOn))
@@ -258,7 +258,7 @@ void STDMETHODCALLTYPE rs_set_viewports(ID3D11DeviceContext* context, UINT n, co
 // processes (mvr_pass_internal.h SizeCut): while ours are bound (the live resolution's cut, or the focus view's beside
 // the eye's) the game is given its own, as it set them, so it sees what it would see without us. With Post Effects Low
 // (and MSAA off) nothing ends the cut before YEBIS starts (no depth copy), and YEBIS stretched the eye's corner over its
-// whole target: the periphery zoomed (2026-11-17, its copy's triangle scaled by full / eye). Our own reads (from this
+// whole target: the periphery zoomed (its copy's triangle scaled by full / eye). Our own reads (from this
 // image: the hooks, the focus post's state guards, the tests) see what is bound.
 bool from_this_image(const void* at) {
     static const auto base = reinterpret_cast<uintptr_t>(&__ImageBase);
@@ -425,7 +425,7 @@ void STDMETHODCALLTYPE resolve_subresource(ID3D11DeviceContext* context, ID3D11R
     const int eye = g.pass & 1;
     // A second multisample resolve in the same pass (its post began at the first): passed on as the game's, nothing
     // begun again. Else DLAA ran a second time, the post's scene (g.resolved) moved to the second's target and the
-    // focus window was reset. LMU resolving twice in a pass isn't seen yet (review 2026-11-17): logged once if it does.
+    // focus window was reset. LMU resolving twice in a pass isn't seen yet: logged once if it does.
     if (multisample && g.afterResolve) {
         realResolveSubresource(context, dst, dstSub, src, srcSub, format);
         ++g.stats.extraResolves;
@@ -467,7 +467,7 @@ void STDMETHODCALLTYPE resolve_subresource(ID3D11DeviceContext* context, ID3D11R
 // Night car lighting: the eye's camera. The world's first (dlss_inputs.h lmu_pass_camera: the renderer's or the drawn
 // pair with the static world's draws, as the race of 07:34 was right with; the same choice every pass and in both
 // eyes); only without one, the pair the pass drew the most recorded car parts with, when it has the eye's FOV. That
-// pair came first for a morning (2026-11-19) and wasn't one camera: its counts restart as the pass's 16 kept pairs turn
+// pair came first for a morning and wasn't one camera: its counts restart as the pass's 16 kept pairs turn
 // over, and one that isn't the eye's (a mirror's) fell back to lmu_pass_camera, whose depth was then the other way
 // round (view_pair.h view_proj_of_pair): doubled panels in one eye, flicker. False: none.
 bool car_light_camera(int eye, float (&view)[16], float (&viewProj)[16]) {
@@ -492,7 +492,7 @@ void car_light_run(ID3D11DeviceContext* context, ID3D11Resource* scene, ID3D11Re
     ComPtr<ID3D11Resource> depthTexture;
     if (g.glass.lightTaken && g.glass.lightDepth) {
         // The depth before the transparents (mvr_pass_glass.h light_depth_copy): what the car slots hold. The depth as
-        // the pass ends it has the player's windscreen in it, every car behind it read as ~0.75 m away (2026-12-07).
+        // the pass ends it has the player's windscreen in it, every car behind it read as ~0.75 m away.
         depthTexture = g.glass.lightDepth;
         ++g.stats.lightDepthRead;
     } else if (dsv) {

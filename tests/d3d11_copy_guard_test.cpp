@@ -14,7 +14,7 @@ using simqvfr::CopyExtent;
 
 int SIM_QVFR_TEST_MAIN() {
     const CopyExtent drawn{3080, 1248, 1}, atlas{6228, 5000, 1};
-    // the 2026-11-28 crash: the right focus view's shown box (3114x2500 at x 3116) from its drawn-size image
+    // a crash: the right focus view's shown box (3114x2500 at x 3116) from its drawn-size image
     const D3D11_BOX shownRight{3116, 0, 0, 3116 + 3114, 2500, 1};
     check(!simqvfr::copy_inside(drawn, atlas, 3114, 2500, 0, &shownRight), "the 300% crash's copy: refused");
     const D3D11_BOX shownLeft{0, 0, 0, 3114, 2500, 1};

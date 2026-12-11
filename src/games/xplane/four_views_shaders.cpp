@@ -118,8 +118,8 @@ std::string sha256_hex(const void* data, std::size_t size) {
 }
 
 // Diagnostics: a final resolve variant not in abi.h kFinalResolveFs (a shader using u_y_offset that the eye-columns
-// edit would apply to) stays unedited and breaks the image, as the MSAA variant did (frame saves 9716-9915,
-// 2026-11-06): each is saved once to <logs>\shaders and logged.
+// edit would apply to) stays unedited and breaks the image, as the MSAA variant did (frame saves 9716-9915):
+// each is saved once to <logs>\shaders and logged.
 void save_resolve_family(const ShaderModuleCreateInfo* info) {
     static const char kName[] = "u_y_offset";
     const auto* bytes = reinterpret_cast<const char*>(info->pCode);

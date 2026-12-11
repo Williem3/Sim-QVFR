@@ -1,6 +1,6 @@
 // The mirror diagnostic (dev builds, [experiment] scs_mirror_diag=1): which shaders read the pairs our copies rewrite,
 // and how. The copies rewrite every (1,1,1,1) followed by an eye-shaped size, by value; a white colour that looks like
-// a pair's first half turned violet (2026-11-18), and the lines and signs need the real pairs. Once a second one frame
+// a pair's first half turned violet, and the lines and signs need the real pairs. Once a second one frame
 // is sampled: each refresh's original data copied to a readback buffer, and each draw's bound copies (vertex and pixel
 // slots 0-3) recorded with its shader. Three frames on, the pairs are found on the CPU (the copy's own rule) and set
 // against what each shader reads by a fixed index (mvr_probe's kCbRows4Guid): the (1,1,1,1) row, the size row or both.

@@ -105,7 +105,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     SettingsMenu m;
     m.launch = {50, 39, 39};
     check(menu_items().size() == 10 && menu_items().front() == MenuItem::Periphery, "QVFR lists resolution first");
-    // The tabs (the user's layout, 2026-11-16): Picture, Foveation, View, Headset, Game; their sections the launcher's cards.
+    // The tabs (the user's layout): Picture, Foveation, View, Headset, Game; their sections the launcher's cards.
     check(menu_pages(m) == std::vector<MenuPage>{MenuPage::Picture, MenuPage::Foveation, MenuPage::View, MenuPage::Headset,
                                                  MenuPage::Game} &&
               menu_tabs(m) == std::vector<std::wstring>{L"Picture", L"Foveation", L"View", L"Headset", L"Perf. Enhancers"},
@@ -230,7 +230,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(menu_resolution(traded).current == L"4672x1250 (5.8 MP)" && !menu_resolution(traded).capped,
           "and the target now is under the max");
 
-    // The SCS corner path (quad/corner_fit.h), 2026-11-19 tester: the Performance profile asked a 20% periphery, the path
+    // The SCS corner path (quad/corner_fit.h), tester: the Performance profile asked a 20% periphery, the path
     // drew 25% (its least) and the menu said 20%. Now the menu says what the path draws.
     {
         const CornerFit raised = corner_fit(20, 25, 25, 140);

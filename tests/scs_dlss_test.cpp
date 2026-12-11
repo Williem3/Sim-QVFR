@@ -127,7 +127,7 @@ int SIM_QVFR_TEST_MAIN() {
         dc::eye_to_focus(remap, eu, ev, fu, fv);
         check(std::fabs(fu - 0.37) < 1e-9 && std::fabs(fv - 0.81) < 1e-9, "and back");
     }
-    // The game's encoding around its TAA: round trip, and what skipping its decode did (the run of 2026-11-30 14:00).
+    // The game's encoding around its TAA: round trip, and what skipping its decode did (the run).
     {
         bool trip = true;
         for (double c : {0.0, 0.01, 1.0, 37.5, 400.0})

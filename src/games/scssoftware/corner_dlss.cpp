@@ -1013,7 +1013,7 @@ bool can_run(int k, const char*& why) {
 // The vectors' and the mask's textures hold at least w x h; vecW x vecH, the part this chain draws, is set either way.
 // Made again only to grow: under super resolution the two chains can differ (one eye's focus view drawn small, the
 // other's at its size while its jitter isn't locked), which made them again twice a frame (the ATS FSR run of
-// 2026-12-01: 1526 times in 35 s).
+// 1526 times in 35 s).
 void ensure_vectors(unsigned w, unsigned h) {
     if (rd.vec && w <= rd.vecTexW && h <= rd.vecTexH) {
         rd.vecW = w;
@@ -1557,7 +1557,7 @@ bool dlss_draw(ch::Entry entry, UINT count) {
             ID3D11Resource* scene = resource_of(in);
             // The TAA's output T: what the game's copy back reads. The scene here is the copy in's: exposed and
             // compressed (c e / (1 + c e)); the copy back sharpens it and undoes that into the target the tonemapping
-            // reads. So DLSS's output goes into T and the copy back runs as the game's (the run of 2026-11-30 14:00
+            // reads. So DLSS's output goes into T and the copy back runs as the game's (the run
             // skipped it: the tonemapping read the compressed image, nearly black but for the bloom).
             ID3D11RenderTargetView* outView = nullptr;
             g.context->OMGetRenderTargets(1, &outView, nullptr);

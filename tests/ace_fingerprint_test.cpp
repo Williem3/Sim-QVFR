@@ -71,7 +71,7 @@ struct RootDesc {
     }
 };
 
-// ACE's scene root signature as the replays bind it (its 2026-11-27 layout: 22 parameters, root 5 a table): root 0/1
+// ACE's scene root signature as the replays bind it (its layout: 22 parameters, root 5 a table): root 0/1
 // CBVs, 2-3 tables, 4 the sky's table, more tables to 17, root 18 the bindless range (131,072 SRVs in space 45) and a UAV range after it, then one more.
 RootDesc scene() {
     RootDesc r;

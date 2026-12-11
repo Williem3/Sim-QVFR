@@ -950,7 +950,7 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
         // UE's volumetric fog (froxel volumes, 3D UAVs) is left as ACC issued it: its grid covers the eye's frustum,
         // which the cut keeps, and the cut eye reads that whole grid. Cut, the grid was rewritten to the cut's share
         // and only part of it computed, while the read still spanned all of it: the cells never computed read as zero,
-        // an exactly black band at the predicted place in two runs (2026-11-25 root-cause analysis of the cut traces).
+        // an exactly black band at the predicted place in two runs (root-cause analysis of the cut traces).
         ID3D11UnorderedAccessView* own[8] = {};
         ID3D11UnorderedAccessView** uavs = lean ? cv.uav : own;
         context->CSGetUnorderedAccessViews(0, 8, uavs);
@@ -1157,11 +1157,11 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
         return true;
     }
     // Groups over the eye's pixels (or its half, quarter: UE's lower levels) in tiles of 4 to 64 a side, each axis its
-    // own (the exposure histogram: 13x20 groups of 64x32 over the half-size eye, 2026-11-24 17:08 census): cut to the
+    // own (the exposure histogram: 13x20 groups of 64x32 over the half-size eye): cut to the
     // cut's share, one more each way.
     UINT gx = x, gy = y;
     const bool tiles64 = z == 1;  // (UE's fog volumes, 3D dispatches over 64-pixel tiles, keep their own rule)
-    for (const UINT g : {4u, 8u, 16u, 32u}) {  // the rule before 2026-11-24 17:08, every dispatch
+    for (const UINT g : {4u, 8u, 16u, 32u}) {  // the old rule (before the exposure census), every dispatch
         const double ew = eyes[e].eyeSize[0], eh = eyes[e].eyeSize[1];
         if (x == static_cast<UINT>(std::ceil(ew / g)) && y == static_cast<UINT>(std::ceil(eh / g))) {
             gx = std::min(x, static_cast<UINT>(std::ceil(cutW / static_cast<double>(g))) + 1);

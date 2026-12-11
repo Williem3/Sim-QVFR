@@ -149,7 +149,7 @@ void open() {
         MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
     // Detailed logs are written through to the disk: a system crash (a driver bugcheck) loses what sits in the file
-    // cache, which was the last ~18 s before one in AC Evo (settings7 run 2026-12-06 11:14: the log ended 18 s before
+    // cache, which was the last ~18 s before one in AC Evo (settings7 run the log ended 18 s before
     // the crash, the moment that mattered missing).
     logFile = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                           FILE_ATTRIBUTE_NORMAL | (debugLevel() ? FILE_FLAG_WRITE_THROUGH : 0), nullptr);
@@ -165,7 +165,7 @@ void line(const char* message) {
     if (m < 0)
         return;
     n += m;
-    if (n >= static_cast<int>(sizeof(text))) {  // cut: the line still ends (a long one glued the next onto it, acccpu3)
+    if (n >= static_cast<int>(sizeof(text))) {  // cut: the line still ends (a long one glued the next onto it)
         n = static_cast<int>(sizeof(text)) - 1;
         std::memcpy(text + n - 8, " [cut]\r\n", 8);
     }

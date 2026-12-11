@@ -166,7 +166,7 @@ int SIM_QVFR_TEST_MAIN() {
 
     // ---- the ledger: by windows, never silent ----
     {
-        // A noisy sequence built from the real run (2026-12-02 session-20261202-065916.log): 90 frames a second, per-eye
+        // A noisy sequence built from the real run: 90 frames a second, per-eye
         // draws about 87 and outputs without a twin about 8 (each +-20% from frame to frame), a tone field that
         // alternates every frame (the tone pass's DrawRectangle recognised / NOT recognised 3,371 times each); at 15 s
         // the break of 07:12:25: outputs without a twin 19-26, per-eye draws 62.

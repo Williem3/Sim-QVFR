@@ -333,8 +333,8 @@ int SIM_QVFR_TEST_MAIN() {
 
     {  // The desktop mirror as LMU's: its swapchain's back buffer bound with a depth target outside the passes, the
        // tracker on (it notes what is drawn with depth there, for MSAA off). Nothing of it may be held: ResizeBuffers
-       // fails while any reference to a back buffer is (it did, "Resize swap chain failed" at the session's start,
-       // 2026-11-10 19:13). The control: a view of ours kept alive makes it fail, so the check can see a reference.
+       // fails while any reference to a back buffer is (it did, "Resize swap chain failed" at the session's start).
+       // The control: a view of ours kept alive makes it fail, so the check can see a reference.
         WNDCLASSW wc{};
         wc.lpfnWndProc = DefWindowProcW;
         wc.hInstance = GetModuleHandleW(nullptr);

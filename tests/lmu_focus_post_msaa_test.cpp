@@ -8,7 +8,7 @@ int SIM_QVFR_TEST_MAIN() {
     char what[256];
 #include "lmu_focus_post_rig.h"
 
-    {  // A stage between the resolve and YEBIS (reflections high, the 2026-11-11 pass trace): a single-sample depth
+    {  // A stage between the resolve and YEBIS (reflections high, a pass trace): a single-sample depth
        // drawn, the scene's target bound again, YEBIS's chain from the stage's image. Its image over the focus view:
        // the focus view's scene from it (the eye's picture by construction); over the eye only: from the resolve.
         Kit staged = standIn;
@@ -213,7 +213,7 @@ int SIM_QVFR_TEST_MAIN() {
         lmu::mvr_track_drive(nullptr, nullptr);
         lmu::mvr_track_passes(false);
     }
-    {  // MSAA off past a stage (post effects medium and up, the 2026-11-12 pass trace): the stage draws its image of
+    {  // MSAA off past a stage (post effects medium and up, a pass trace): the stage draws its image of
        // the scene, YEBIS's copy starts from that image and its composite draws into the scene's target. The copy
        // never reads the scene's target, so it is learned from the composite (a draw reading the copy's source into a
        // target of its size drawn with depth); in the passes the post-processing begins at the stage's draw.
@@ -319,7 +319,7 @@ int SIM_QVFR_TEST_MAIN() {
         lmu::mvr_track_passes(false);
     }
 
-    {  // A second multisample resolve in a pass (review 2026-11-17): passed on, the post not begun again; the focus
+    {  // A second multisample resolve in a pass: passed on, the post not begun again; the focus
        // view's post as with one.
         Kit twice = standIn;
         twice.resolveTwice = true;
@@ -341,8 +341,8 @@ int SIM_QVFR_TEST_MAIN() {
         final_as_eye("two resolves in a pass", 100);
     }
 
-    {  // FSR with MSAA off and no focus view this frame (recovery's plain frames, one focus failure; review
-       // 2026-11-17): no final blit and our focus step not run, yet the eye's image bound is the pass's final, so both
+    {  // FSR with MSAA off and no focus view this frame (recovery's plain frames, one focus failure; review):
+       // no final blit and our focus step not run, yet the eye's image bound is the pass's final, so both
        // passes are found (before: pass 0 stayed open to the frame's end and took pass 1 into it).
         Kit fsrSingle = standIn;
         fsrSingle.fsr = true;

@@ -129,7 +129,7 @@ enum class GazeExtension {
 
 // `runtimeBelow`: no layer between this one and the runtime. The runtime's list is only asked for then: a layer below
 // may not answer before its own xrCreateApiLayerInstance has run (VectorXR forwards the call to a next layer it learns
-// of only there, so LMU crashed on a null call, 2026-11-08), and the Try path needs no list.
+// of only there, so LMU crashed on a null call), and the Try path needs no list.
 GazeExtension gaze_extension(const XrInstanceCreateInfo& info, PFN_xrGetInstanceProcAddr gipa, bool runtimeBelow) {
     for (uint32_t i = 0; i < info.enabledExtensionCount; ++i)
         if (std::strcmp(info.enabledExtensionNames[i], XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0)

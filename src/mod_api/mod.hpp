@@ -255,7 +255,7 @@ public:
     // A further table by name and version (mod_api.h SqvfrMod::extension), which must outlive the mod; null: none.
     virtual const void* extension(const char*, uint32_t) { return nullptr; }
 
-    // QVFR with the focus views in your own textures (appended to ABI 1 on 2026-12-01: a mod overriding these sets
+    // QVFR with the focus views in your own textures (appended to ABI 1: a mod overriding these sets
     // "minSimQvfr": "2.0.0"). Each with qvfr_separate_views; qvfr_offer_scale's layout is this build's.
     virtual int32_t qvfr_focus_own_targets() { return kDefault; }
     virtual double qvfr_offer_scale(const SqvfrLayout&) { return 1.0; }
@@ -266,13 +266,13 @@ public:
     }
     virtual int32_t defer_swapchain_destroy() { return kDefault; }
 
-    // Sim-QVFR's frame generation (appended to ABI 1 on 2026-12-02): what you deliver (nothing by default: frame
+    // Sim-QVFR's frame generation (appended to ABI 1): what you deliver (nothing by default: frame
     // generation stays off in your game), view `view`'s inputs this frame (false: none), and the UI mask for the atlas.
     virtual SqvfrFramegenCaps framegen_caps() { return sized<SqvfrFramegenCaps>(); }
     virtual bool framegen_view(int32_t, SqvfrFramegenView&) { return false; }
     virtual void* qvfr_ui_mask() { return nullptr; }
 
-    // Convergence's aim (appended to ABI 1 on 2026-12-03): the left eye's tangents to read the scene depth along for
+    // Convergence's aim (appended to ABI 1): the left eye's tangents to read the scene depth along for
     // qvfr_fixation_m, with no convergence (`valid` false: none, read at the focus box's centre). Before qvfr_set_gaze.
     virtual void qvfr_set_fixation_aim(const float (&)[2], bool) {}
 };

@@ -28,7 +28,7 @@ namespace acc {
 
 namespace api_focus_impl {
 
-// ---- NVIDIA's multi-view rendering (R2 step 3; stage 1, 2026-11-26) -------------------------------------------------
+// ---- NVIDIA's multi-view rendering (R2 step 3; stage 1) -------------------------------------------------------------
 // ACC's two-eye prepass and base pass draws drawn with their focus views in the same draw: each vertex shader's twin
 // (dxbc::add_second_view, the remap by instance: each eye's focus projection) writes a second position that NVAPI's
 // two views route to viewport 1, the focus pair laid out in the room beside the cut eyes (the room: option B).
@@ -131,7 +131,7 @@ void note_no_twin(ID3D11DeviceContext* context, ID3D11VertexShader* vs) {
 // View 1's viewport by eye (the twin's NV_VIEWPORT_MASK): left focus view viewport 1, right viewport 2. Both carry the
 // pair's transform; the scissors keep each eye's geometry inside its own focus view (one viewport and one scissor over
 // the pair let big cockpit meshes past an eye's box spill into the other eye's focus view: the double images, proven
-// 2026-11-26 from the vertex dumps).
+// from the vertex dumps).
 constexpr uint32_t kMvrMaskRight = 0x00040001;
 
 void mvr_focus_scissors(int x0, D3D11_RECT* out) {
@@ -279,7 +279,7 @@ int mvr_room_x() { return room_x(cutW, cutGap); }  // (room_plan.h)
 // viewport (x_sq = p/2 x + s (1 - p/2) w, s = -1 left, +1 right, p = 2 W / (2 W + gap): the View's width share), and
 // so does view 1 into the focus pair's (pf); with the focus remap x_f = a x + b w of the unsqueezed eye clip:
 // x_f_sq = (pf/p) a x_sq + (0.5 pf b + s (1 - pf/2) - (pf/p) a s (1 - p/2)) w; y as the focus remap (c, d).
-// This frame's focus boxes decided from a two-eye draw's own Views before MVR draws with them (2026-11-27, gaze on:
+// This frame's focus boxes decided from a two-eye draw's own Views before MVR draws with them (gaze on:
 // MVR's remap was locked at the frame's first MVR draw, before any redraw had called focus_for, so every MVR draw used
 // the PREVIOUS frame's box while the redraws, the per-eye passes, our DLSS and the layer used this frame's: the base
 // pass failed its depth test against prepass redraws a box-move apart, surfaces vanished while the box slid). True when
@@ -317,7 +317,7 @@ void mvr_remap_update() {
         r[4 * e + 1] = static_cast<float>(0.5 * pf * m.b + sgn * (1 - pf / 2) - pf / p * m.a * sgn * (1 - p / 2));
         r[4 * e + 2] = static_cast<float>(m.c);
         r[4 * e + 3] = static_cast<float>(m.d);
-        // The jitter (2026-11-26, run 21:19: the double images stayed with the differing shaders off, and the road went
+        // The jitter (run 21:19: the double images stayed with the differing shaders off, and the road went
         // black where its prepass came from MVR and its base pass from a redraw): the eye's sub-pixel offset jp pixels
         // is jp x 2 / cutW in the cut eye's clip, so MVR's view 1 carried a x that (1.5 focus pixels for 1 eye pixel),
         // while the focus Views (the redraws, the velocity pass, our DLSS's jitter input) carry jp x 2 / focusW: the

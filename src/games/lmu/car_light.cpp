@@ -167,7 +167,7 @@ void CarLightTable::add_spots(unsigned slot, uint32_t count, const uint32_t* pac
         return;
     // The slot's own: LMU's indices kept (the strongest six at it); the frame's list (what the GPU's spotlights are)
     // gets only kept ones, when a pass packs the slot. Every listed one there filled its 32 first-come, and cars drawn
-    // later lost their headlights (review, 2026-11-19).
+    // later lost their headlights (review).
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t index = (packed[k / 2] >> (16 * (k & 1))) & 0xffff;
         if (index >= capacity)
@@ -232,7 +232,7 @@ void CarLightTable::top_lights(int (&out)[4]) const {
 
 void CarLightTable::packed(unsigned slot, uint32_t (&out)[4]) const {
     out[0] = out[1] = out[3] = 0xffffffffu;
-    out[2] = 0xffff00u;  // no flags, no spotlights (a 0 there read as spotlight 0: review, 2026-11-19)
+    out[2] = 0xffff00u;  // no flags, no spotlights (a 0 there read as spotlight 0)
     if (slot >= slotLights_.size() || slotFrame_[slot] != frame_)
         return;
     slotFrozen_[slot] = frame_;
@@ -707,7 +707,7 @@ float ground_shade(float4 pos, int2 p, int r, float2 origin, float2 size, float 
             continue;
         // Soft: two rays toward either side of the light (a floodlight's panel, ~7 degrees across, turned per pixel),
         // each hidden by a car fading out with the distance to it (full within 1.5 m, gone at 4 m, where the search
-        // ends). One ray stopping at 4 m drew hard, blotchy patches cut off at their far end (run 4, 2026-11-19).
+        // ends). One ray stopping at 4 m drew hard, blotchy patches cut off at their far end (run 4).
         float3 lt = normalize(abs(L.y) < 0.99 ? cross(L, float3(0, 1, 0)) : cross(L, float3(1, 0, 0)));
         float3 lb = cross(L, lt);
         float turn = noise2 * 6.2831853;
@@ -952,7 +952,7 @@ Out ps_main(float4 pos : SV_Position) {
     if ((info.z & 1) == 0)
         spec *= 0.15;  // not a body's lacquer (tyres, carbon, the cockpit): a faint sheen at most
     // A glint, not a blowout: a nearby floodlight on glossy lacquer (gloss 100) reached tens of times the paint's own
-    // brightness and the game's bloom spread it into a haze over the car beside the player (run 2, 2026-11-18).
+    // brightness and the game's bloom spread it into a haze over the car beside the player (run 2).
     float peak = max(spec.r, max(spec.g, spec.b));
     spec *= peak > kHighlightMost ? kHighlightMost / peak : 1;
 
@@ -964,7 +964,7 @@ Out ps_main(float4 pos : SV_Position) {
     float3 refl = 0;
     if (mode.z > 0 && (info.z & 1) != 0) {
         // The ray off the smooth normal, the detail's only a little (the orange peel's ripples tipped grazing rays into
-        // the panel they left: the panel's own vents and edges reflected beside themselves, in one eye: 2026-11-19).
+        // the panel they left: the panel's own vents and edges reflected beside themselves, in one eye).
         float3 Nr = normalize(lerp(N, Nh, 0.3));
         if (dot(Nr, V) < 0)
             Nr = N;
@@ -974,7 +974,7 @@ Out ps_main(float4 pos : SV_Position) {
         if (weight > 0.002) {
             // Marched through both views (lookup_world: the focus view where the point falls in it, else the eye's),
             // faded at the eye's own screen edge: in the focus view alone each eye's ray stopped at its own box's edge
-            // (the boxes sit differently per eye), so the two eyes reflected different things (replay, 2026-11-19).
+            // (the boxes sit differently per eye), so the two eyes reflected different things (replay).
             float3 O = P + N * 0.03;
             float prev = 0;
             float lq;
@@ -1437,7 +1437,7 @@ bool CarLightPass::run(ID3D11DeviceContext* context, ID3D11Resource* scene, ID3D
             if (m.haveEyeTo)
                 std::memcpy(m.eyeTo[0], back, sizeof(back));
             // Said at first, then whenever it moves by over a centimetre (up to 6 times): two eyes 0 cm apart would be
-            // one camera for both (2026-11-19 run: "0.0 cm" said once, at the start).
+            // one camera for both ("0.0 cm" said once, at the start).
             const double apart = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
             if (m.haveEyeTo && m.eyeToSaidCount < 6 && (!m.eyeToSaid || std::fabs(apart - m.eyeToSaidApart) > 0.01)) {
                 m.eyeToSaid = true;

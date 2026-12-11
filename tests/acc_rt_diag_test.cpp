@@ -1,4 +1,4 @@
-// Offline check of acccpu3's diagnostics' pure parts (games/acc/rt_cpu.h): the draw classes ("acc rt cb by class:"), the
+// Offline check of a test run's diagnostics' pure parts (games/acc/rt_cpu.h): the draw classes ("acc rt cb by class:"), the
 // depth bands (UE's reversed infinite depth: near plane / depth), the light gate's band sums and their verdict ("OFF
 // BY"), the band tally over a phase, the bound-state repeat runs ("acc rt state repeat:") and the changed floats
 // ("acc rt boxes:").
@@ -22,7 +22,7 @@ void check(bool ok, const char* what) {
 
 int SIM_QVFR_TEST_MAIN(int, char**) {
     using namespace acc::rt;
-    {  // the classes of the 2026-12-03 census
+    {  // the classes a census found
         check(draw_class(true, false, 0, 0, false) == kClassDispatch, "a dispatch");
         check(draw_class(false, true, 2376, 4, true) == kClassPair, "a two-eye draw, whatever it draws");
         check(draw_class(false, false, 3, 1, false) == kClassFullScreen, "a full-screen triangle");

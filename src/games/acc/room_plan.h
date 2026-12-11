@@ -50,7 +50,7 @@ inline double room_fit_scale(double bufferW, double bufferH, int eyeW, int gap, 
 // UE's PrevScreenPositionScaleBias (scale x, scale y, bias x, bias y) for a draw in R2's cut: last frame's colour the
 // translucency's reflections read is ACC's previous DLSS OUTPUT, which the cut never shrinks (the eyes at their output
 // size whatever the periphery), so the rule follows the output, not the cut: across, the eye's View width to its output
-// width (as the cut at 100%); down, as ACC wrote it. 2026-11-28: taken through the cut's map it followed the cut, and
+// width (as the cut at 100%); down, as ACC wrote it. Taken through the cut's map it followed the cut, and
 // below the launch periphery the glass read last frame's colour from the wrong place (frosted where the eye is glossy).
 inline void cut_prev_screen_rule(const float (&src)[4], double outputW, double viewW, float (&out)[4]) {
     const double k = outputW > 0 && viewW > 0 ? outputW / viewW : 1.0;

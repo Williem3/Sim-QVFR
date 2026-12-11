@@ -225,7 +225,7 @@ void remapMatrix(uint j) {  // rows j, j+1 (x, y) with row j+3 (w)
 // The whole-buffer pass (corner.cpp's mirrors of the game's large constant buffers, each written once at the frame's
 // start): every normalized_to_texture / viewport_size pair whose size has the eye's shape (so a shadow map's or a
 // probe's size is left alone), in parallel, one thread per vector. cb0: f, count, a tag, the eye's size. (Measured on
-// ETS2 2026-11-15 over 10,800 frames: every pair it took was one of the eye's target sizes or their halvings.)
+// ETS2 over 10,800 frames: every pair it took was one of the eye's target sizes or their halvings.)
 // With a tag (its top bit set: corner_anomaly.cpp, dev builds), each pair rewritten is also appended to u1: a count at
 // byte 0, then 80-byte entries from byte 16 (the tag, the (1,1,1,1)'s index, two words free, the vectors before, at,
 // after it and the one after that).

@@ -50,7 +50,7 @@ inline constexpr IniInt kFocusCorridorWidth{L"quad", L"focus_corridor_width", 10
 inline constexpr IniInt kFocusCorridorHeight{L"quad", L"focus_corridor_height", 35, 20, 80, 5};
 // Road widening: degrees either side the corridor opens by with distance past its start, so a bend leaving the head's
 // line far ahead (Eau Rouge, a hairpin, the pit exit) stays inside. 10-25: below ~10 the corridor is a straight band
-// again and corners fall out (a 1-degree run at Spa, 2026-11-23); above 25 it takes in most of the far scenery.
+// again and corners fall out (a 1-degree run at Spa); above 25 it takes in most of the far scenery.
 inline constexpr IniInt kFocusCorridorSpread{L"quad", L"focus_corridor_spread", 15, 10, 25, 1};
 // The cockpit preset Road focus sets when it's switched on (quad/road_focus_shape.h): 0 A, 1 B.
 inline constexpr IniInt kFocusCorridorPreset{L"quad", L"focus_corridor_preset", 0, 0, 1, 1};
@@ -122,7 +122,7 @@ inline constexpr IniInt kCpuIsolateMain{L"cpu", L"isolate_main_thread", 0, 0, 1,
 inline constexpr IniInt kTurbo{L"cpu", L"turbo", 0, 0, 1, 1};
 // [quad] focus_layer_on: the focus area as a layer of its own over the periphery (the headset's compositor places it;
 // no picture composed at the headset's native size); 0 by default (composed as before), 1 on (layer/config.cpp).
-// Off by default from 2.0.3: the focus layer had trouble on runtimes other than Pimax's (Willie, 2026-12-10). A new key,
+// Off by default from 2.0.3: the focus layer had trouble on runtimes other than Pimax's (Willie). A new key,
 // not [quad] focus_layer: 2.0.2's launcher wrote focus_layer=1 into every ini, so the old key is no longer read and
 // every install starts off; the Settings toggle writes this one.
 inline constexpr IniInt kFocusLayer{L"quad", L"focus_layer_on", 0, 0, 1, 1};

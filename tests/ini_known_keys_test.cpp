@@ -1,5 +1,5 @@
 // The unknown-key check (src/ini_known_keys.cpp): keys the code reads are known, the misspelt keys a launch file wrote
-// (acccpu3's gate_first for acc_api_gate_first) are not, and the list is sorted as the lookup needs.
+// (a test run's gate_first for acc_api_gate_first) are not, and the list is sorted as the lookup needs.
 #include <cstdio>
 
 #include "ini_known_keys.h"

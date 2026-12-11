@@ -9,7 +9,7 @@
 // xrEndFrame the game's four views (ACE: one image, the four side by side) are composed into this layer's own stereo
 // swapchain by the quad compositor (feather, corners, shape, outline, sharpening, colour: the live settings) and that
 // goes to the runtime as the eyes. Anything missing (no D3D12 image, the compositor or the output chain failing): the
-// game's eyes (views 0-1) go out alone, as the 2026-12-09 diagnostic build did.
+// game's eyes (views 0-1) go out alone, as a diagnostic build did.
 #include <algorithm>
 #include <array>
 #include <atomic>

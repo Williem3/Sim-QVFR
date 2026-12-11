@@ -16,7 +16,7 @@ namespace acc {
 namespace api_focus_impl {
 
 // ---- The DLAA dump (development builds only: Ctrl+Alt+D) ------------------------------------------------------------
-// RenderDoc can't replay NGX (2026-11-23: the focus DLAA output, and ACC's whole post chain, replay black), so a frame's
+// RenderDoc can't replay NGX (the focus DLAA output, and ACC's whole post chain, replay black), so a frame's
 // DLAA inputs and output are saved from the live frame instead, when the user presses the key: the next frame's focus
 // colour, depth, velocity and the vectors we made, each focus view's DLAA output, the eye's own DLSS output, both final
 // images and the atlas, as DDS (logs\captures\acc-dump-<frame>-<name>.dds, rows packed: tools\dds_read.py), and each
@@ -24,9 +24,9 @@ namespace api_focus_impl {
 bool dumpArmed = false, dumpNow = false, dumpKeyDown = false;
 
 // Development A/B (Ctrl+Alt+R): the reflections' tracing pass recognised by the eye's HZB alone, without the taller
-// previous-colour texture (2026-11-26 dumps 2586/2738: no resample in the frame, the focus views' reflections half the
+// previous-colour texture (no resample in the frame, the focus views' reflections half the
 // eye's and lost on the grandstand glass: was the pass not recognised?)
-bool traceNoTall = true;  // (on since 2026-11-26: with ACC's DLSS off no taller texture is bound)
+bool traceNoTall = true;  // (on: with ACC's DLSS off no taller texture is bound)
 
 unsigned traceSeenLogged = 0;
 

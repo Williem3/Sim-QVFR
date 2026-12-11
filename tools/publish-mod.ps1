@@ -213,7 +213,7 @@ if (-not $FromCI) {
             Write-Host "== Waiting for run $RunId (gh run watch)"
             $resume = "tools\publish-mod.ps1 -Mod $Mod -FromCI -RunId $RunId -Branch $Branch$(if ($DryRun) { ' -DryRun' })"
             & gh run watch $RunId -R $ciRepo --exit-status
-            # gh run watch can return before the run has finished (2026-11-30: it came back while the run was
+            # gh run watch can return before the run has finished (it came back while the run was
             # in_progress): GitHub's own state decides, polled until completed.
             $deadline = (Get-Date).AddMinutes(90)
             for (;;) {

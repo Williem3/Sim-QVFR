@@ -41,7 +41,7 @@ namespace acc {
 namespace api_focus_impl {
 
 // ---- R1 step 5b: the focus views' tone mapping -----------------------------------------------------------------------
-// ACC tone-maps each eye in one pass over its whole output rectangle (2026-11-15 12:06 census, entries 138 / 169: a
+// ACC tone-maps each eye in one pass over its whole output rectangle (entries 138 / 169: a
 // viewport 5190x4168 at 0 or 5190 of the 10380x4168 pair; UE's DrawRectangle at VS1 = (5190 4168 0 0) (5190 4168 0 0)
 // (1/5190 1/4168 1/6928 1/4168); inputs: t0 the eye's upscaled colour, 5190x4168 of a 6928x4168 texture, t1 the
 // bloom, 2595x2084 of a 3464x2084 one, a 1024x1024 mask and a 32^3 colour table; exposure from 1x1 textures). The
@@ -260,7 +260,7 @@ int output_pass_eye(const D3D11_VIEWPORT& vp, ID3D11RenderTargetView* rtv, D3D11
 }
 
 // The tone mapper's draw, again for eye `e`'s focus view. True: drawn.
-// (2026-11-15, after three tries at mapping the pass's parameters: 12:20 a vignette lay over the focus view; a virtual
+// (after three tries at mapping the pass's parameters: 12:20 a vignette lay over the focus view; a virtual
 // viewport, a crop of ACC's 1024x1024 mask and a View over the virtual rectangle each left it there, and the pass's
 // shaders are made before the session, so their code can't be read at this level.) So nothing of the pass is
 // interpreted: it is the EYE's pass, every parameter and every input the eye's own (bloom, mask, exposure, colour
@@ -305,10 +305,10 @@ void eye_size_tone_made(int e, ID3D11RenderTargetView* twin) {
     t->GetDesc(&d);
     if (d.Width < static_cast<UINT>(pair_width()) || d.Height < static_cast<UINT>(focusH))
         return;
-    // Each eye's own: ACC tone-maps the two eyes into two targets (2026-11-23 15:45 run: the left focus view grey, its
+    // Each eye's own: ACC tone-maps the two eyes into two targets (the left focus view grey, its
     // half of the right eye's twin never written, when one image was taken for both).
     // And kept in a texture of ours from this moment: the game uses that target again later in the frame, and the twin
-    // follows (2026-11-23 16:26 dumps: the left focus view right in its twin when drawn, black in the atlas at the
+    // follows (the left focus view right in its twin when drawn, black in the atlas at the
     // frame's end). Several passes match in a frame; the last one's image stays.
     D3D11_TEXTURE2D_DESC od{};
     if (eyeSizeFinal)
@@ -335,7 +335,7 @@ void eye_size_tone_made(int e, ID3D11RenderTargetView* twin) {
                           "kept from the twin %ux%u (format %d)", e, d.Width, d.Height, static_cast<int>(d.Format));
     }
     toneMade[e] = fs.frame;
-    // Diagnostics (the right focus view black at periphery DLAA, 2026-11-24 11:40): the centre texel of this eye's slot
+    // Diagnostics (the right focus view black at periphery DLAA): the centre texel of this eye's slot
     // in the final image and in ACC's DLSS output twin (the colour the pass read), a few times a session.
     static unsigned toneChecks[2] = {0, 0};
     if (fs.frame % 600 == 0 || toneChecks[e] < 3) {
@@ -394,12 +394,12 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         dump_texture(colour, "eye-dlss-" + std::to_string(e));  // the game's own upscaled colour (its DLSS output)
     colour->GetDesc(&cd);
     // As tall as the output or a few rows taller (UE rounds its upscaled colour's extent up: 1252 for a 1250 output at
-    // 30% of a Pimax eye, 2026-11-23; 4168 for 4168 at native).
+    // 30% of a Pimax eye; 4168 for 4168 at native).
     if (cd.Height + 0.5f < gvp.Height || cd.Height - gvp.Height > 16.5f || cd.Width < gvp.Width || cd.SampleDesc.Count != 1)
         return false;
     const double wout = gvp.Width, hout = gvp.Height, cw = cd.Width, ch = cd.Height;
     // acc_tone_no_gap_target: a colour holding both eyes with no gap (FSR's right eye reads its pair-wide upscale,
-    // 2026-12-02 accset2 capture 26888 pass 1267): the eye's share of it sizes our texture. Without this the right eye's
+    // accset2 capture 26888 pass 1267): the eye's share of it sizes our texture. Without this the right eye's
     // texture was twice the left's and both were made again every frame, 371 MB and 743 MB (the 8 fps under FSR).
     const bool pairSource = fixToneNoGap.load(std::memory_order_relaxed) && cw >= 2 * wout - 2.5;
     const double cwEye = pairSource ? cw / 2 : cw;
@@ -583,7 +583,7 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         pc::Verdict v;
         v.coarse = v.explain = true;
         v.fail("DrawRectangle", [&] {
-            // What the bound buffers hold: each 12+ float one's first 12 (2026-12-02: the right eye's rect "no" under FSR,
+            // What the bound buffers hold: each 12+ float one's first 12 (the right eye's rect "no" under FSR,
             // its values never seen)
             std::string got;
             for (int stage = 0; stage < 2; ++stage)
@@ -830,7 +830,7 @@ void new_frame_if_needed() {
     if (config.composed && layoutWanted) {  // the adapter's sizes (launch, then live): every twin made again for them
         layoutWanted = false;
         // Compared as focus_for rounds them (the width 2 more than a multiple of 4): a request for 1557 is the 1558 in use
-        // (2026-11-23: every live read made the twins again, every ~12 s).
+        // (every live read made the twins again, every ~12 s).
         const int rw = std::max(16, 4 * static_cast<int>(std::lround((wantFocus[0] - 2) / 4.0)) + 2);
         const int rh = std::max(16, wantFocus[1]);
         if (rw != chosenOut[0] || rh != chosenOut[1] || wantBox[0] != config.box || wantBox[1] != config.boxY) {
@@ -848,7 +848,7 @@ void new_frame_if_needed() {
         const uint64_t seq = periphery_dlaa_sequence();
         accDlssRunning = seq != accEvalSeen;
         // A session launched without ACC's DLSS (the room offered by the layer) in which the player turned it on: its
-        // targets follow DLSS's render size now, not the room the layer offered (2026-11-26: the cut went to 0x0 and the
+        // targets follow DLSS's render size now, not the room the layer offered (the cut went to 0x0 and the
         // focus views vanished). The room and the cut off for the rest of the session: the focus views drawn again as
         // without a room; MVR back when ACC is launched with the setting it runs.
         if (roomNoDlss && accDlssRunning) {
@@ -878,7 +878,7 @@ void new_frame_if_needed() {
     }
     {  // R2's cut: the live periphery's share of the eyes, from the next frame
         // At least half the eyes' size: ACC's DLSS feature (made in Quality mode, periphery_dlaa.cpp) takes render
-        // sizes from 50% to 100% of its output (NGX refused 778x625 of a DLAA feature's 1028-1038, 2026-11-24 16:27).
+        // sizes from 50% to 100% of its output (NGX refused 778x625 of a DLAA feature's 1028-1038).
         const double s = std::clamp(wantCut, kMinCut, 1.0);
         int w = 0, h = 0;
         // (with the room: the base is the eye's output, its View's size / the room; the cut always runs)

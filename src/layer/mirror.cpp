@@ -107,7 +107,7 @@ struct EyeSub {
 
 // A chain submitted as the eye's final image within this many xrEndFrames is copied at its releases; one that hasn't
 // been (a menu chain the game stopped submitting, but still renders into) isn't: its copies were never shown and cost
-// a full-size GPU copy each (2026-12-09: 4106 copies for 2053 published). Frame generation alternates two chains, and
+// a full-size GPU copy each (4106 copies for 2053 published). Frame generation alternates two chains, and
 // a late real frame lets the generated chain show twice in a row, so 4 keeps both live; a chain that comes back after
 // longer is copied at its xrEndFrame instead (D3D11), as a chain's first frame is.
 constexpr uint64_t kCopyWindowFrames = 4;
@@ -312,7 +312,7 @@ void game_release_slots() {
 //
 // The slots only grow: a crop that fits goes in their top left, its size published with the frame (slotSize). Two
 // sources of different sizes in turn (LMU's menu: its own 1820x1461 eye chain and the layer's 5190-wide output, every
-// frame) once made the slots again twice a frame, ~160 MB each time, until the game crashed (sqvfr-mirror2, 2026-12-08).
+// frame) once made the slots again twice a frame, ~160 MB each time, until the game crashed.
 bool game_make_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FORMAT view) {
     if (w <= game.width && h <= game.height && game.viewFormat == view)
         return true;
@@ -335,7 +335,7 @@ bool game_make_slots(uint32_t w, uint32_t h, DXGI_FORMAT resource, DXGI_FORMAT v
     HRESULT hr = E_FAIL;
     // D3D11: typeless first (some drivers share only typed textures: then typed). D3D12: typed first: a TYPELESS D3D12
     // shared texture never opens on a D3D11 device (OpenSharedResource1 E_INVALIDARG on an RTX 5070 Ti and on WARP,
-    // tests/mirror_share_test.cpp; ACE's first run, 2026-12-09), and D3D12 copies between formats of one typeless group.
+    // tests/mirror_share_test.cpp; ACE's first run), and D3D12 copies between formats of one typeless group.
     const bool typedFirst = (game.api == Api::D3D12) != game.flipped;
     for (int attempt = 0; attempt < 2; ++attempt) {
         made = (attempt == 0) != typedFirst ? family : view;
@@ -1436,7 +1436,7 @@ struct Mirror {  // the mirror thread's own
     bool userClosed = false, resize = false;
     // The window is painted by GDI from a DIB, not by a DXGI swapchain: OBS's Window Capture on "Automatic" uses
     // BitBlt, which reads only a window's GDI redirection surface. A DXGI window (flip or blt model) has none
-    // that BitBlt sees, so OBS showed a stale frame (flip) or the screen behind the window (blt, 2026-12-08).
+    // that BitBlt sees, so OBS showed a stale frame (flip) or the screen behind the window (blt).
     // Each frame is drawn into windowTex, copied to a staging texture and read back one frame later (no stall).
     ComPtr<ID3D11Texture2D> windowTex;
     ComPtr<ID3D11RenderTargetView> backbuffer;
@@ -1709,7 +1709,7 @@ bool mirror_open_slots(Mirror& m) {
         p = pub;
     }
     // Open only when every slot and the fence are: a generation that failed to open stays failed (m.generation set,
-    // nothing open) until the game makes new ones, and never reads as open (sqvfr-mirror7: a null fence waited on).
+    // nothing open) until the game makes new ones, and never reads as open (a null fence waited on).
     if (!p.generation || p.generation == m.generation)
         return mirror_slots_open(m);
     mirror_close_slots(m);

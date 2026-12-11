@@ -492,7 +492,7 @@ void census_record(ID3D11DeviceContext* c, const char* kind, UINT a, UINT b, UIN
             eyeSrvs += e;
             halfSrvs += h;
             otherSrvs += !e && !h;
-            std::snprintf(t, sizeof(t), " t%d:", i);  // every input (2026-11-15 10:32: the light gate's misses read others)
+            std::snprintf(t, sizeof(t), " t%d:", i);  // every input (the light gate's misses read others)
             line += t + d2;
         }
     std::snprintf(t, sizeof(t), " (+%d others)", otherSrvs);

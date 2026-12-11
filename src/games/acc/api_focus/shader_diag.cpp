@@ -141,7 +141,7 @@ uint64_t dumpDispatchFrame = ~0ull;
 void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Buffer* const* game, ID3D11Buffer* const* focus,
                    ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResourceView* const* srvTwin, int nSrv, bool pixel) {
     // (pixel: a full-screen draw's pixel shader instead, logs\acc-dump-<frame>-ps<n>-eye<e>.txt, x and y its vertex count
-    // and instances; 2026-11-27, the reflection pass's parameters for the focus view and the eye side by side)
+    // and instances; the reflection pass's parameters for the focus view and the eye side by side)
     if (dumpDispatchFrame != fs.frame) {
         dumpDispatchFrame = fs.frame;
         dumpDispatchN = 0;
@@ -195,7 +195,7 @@ void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Bu
             for (const auto& [h, pp] : m)
                 if (!fv && pp.buffer.Get() == focus[i] && !pp.data.empty())
                     fv = &pp.data;
-        for (const auto& [h, tv] : twinViews)  // a View twin: its synthesized floats (2026-11-27, the ambulance)
+        for (const auto& [h, tv] : twinViews)  // a View twin: its synthesized floats (the ambulance)
             if (!fv && tv.buffer.Get() == focus[i] && !tv.data.empty())
                 fv = &tv.data;
         std::fprintf(f, "cb%d: game %s, focus %s\n", i, gs != shadows.end() ? "known" : "NOT known",

@@ -83,7 +83,7 @@ uint64_t lastFlipFrame = 0;
 bool flippedOnce = false;
 st::CaptureLimit captureLimit;
 constexpr uint32_t kFlipNoticeMs = 2500, kSettingNoticeMs = 3000;
-// Phase 6 (accset5): the picture probe's window, the mirrors' window, the step pictures asked for and their budget, the
+// Phase 6: the picture probe's window, the mirrors' window, the step pictures asked for and their budget, the
 // mirror View's image, the constant dumps' two frames (with the cut, then without it).
 st::PictureWindow pictureWindow;
 st::MirrorWindow mirrorWindow;
@@ -1040,7 +1040,7 @@ void start() {
 }
 
 void stop() {
-    // (wantedOn stays: ACC's next session starts the trace again; 2026-12-02 the trace was off from ACC's second session
+    // (wantedOn stays: ACC's next session starts the trace again; the trace was off from ACC's second session
     // on because this cleared it)
     on = false;
     ab = st::AutoAb{};
@@ -1060,7 +1060,7 @@ void pass_begin(ID3D11DeviceContext* c, bool compute, unsigned count, unsigned i
     release_held();
     passContext = c;
     passSize = -1;
-    // C2/C4: the mirror View's image, copied into a texture of its size after its draws (accset4: 1024x256 RGBA16F)
+    // C2/C4: the mirror View's image, copied into a texture of its size after its draws (1024x256 RGBA16F)
     if (!compute && mirrorSeenFrame == fs.frame && mirrorCopyFrame != fs.frame && mirrorLooks < 400) {
         ++mirrorLooks;
         ID3D11RenderTargetView* r = nullptr;

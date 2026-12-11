@@ -2169,7 +2169,7 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
     }
     std::vector<uint32_t> detailCode;
     if (wantDetail) {  // mov o<detail>.xyz, <the sample's coordinate>: as it is (a cube map's needn't be unit length; a
-                       // UNORM target's x 0.5 + 0.5 clamped one past 1 and bent its direction: review, 2026-11-19)
+                       // UNORM target's x 0.5 + 0.5 clamped one past 1 and bent its direction)
         detailCode.push_back(instruction(kOpMov, static_cast<uint32_t>(1 + 2 + detailCoord.size())));
         dst(detailCode, kOutput, options.detailReg, 0x7);
         detailCode.insert(detailCode.end(), detailCoord.begin(), detailCoord.end());

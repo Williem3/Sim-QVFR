@@ -3,7 +3,7 @@
 // hadn't) or the device is removed. Thread-safe on the watcher's side (ID3D11Fence::GetCompletedValue); marks are
 // issued from the thread that owns the immediate context. Off until armed: armed for a number of frames (a new size, the
 // session's first frames), so the per-mark cost (a Signal, ~1 us) is paid only where a hang is looked for.
-// 2026-11-28: ACC at 300% focus density stopped the GPU for 12-30 s at its first composed frames (device removed); no
+// ACC at 300% focus density stopped the GPU for 12-30 s at its first composed frames (device removed); no
 // CPU stack shows which GPU work.
 #pragma once
 

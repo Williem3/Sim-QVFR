@@ -98,7 +98,7 @@ double room_factor(const Views4Layout& l, int setting, double maxFactor) {
     return plan_room_factor(l.outer_width(), l.outer_height(), l.focus, l.focusHeight, maxFactor).factor;
 }
 
-// The four views, ACC's one rendering method (Willie, 2026-12-04): ACC's own engine draws all four views, its stereo
+// The four views, ACC's one rendering method (Willie): ACC's own engine draws all four views, its stereo
 // device and code patched at fixed addresses (abi.h), so only the ACC build those addresses were read from: ACC 1.10.4,
 // Steam build 21257365. Any other exe, or a patch refused at the start (views.cpp): Sim-QVFR off for the launch (ACC's
 // own stereo), the headset's "Sim-QVFR is off" notice and the log saying why. The API route stays in the tree for
@@ -163,12 +163,12 @@ public:
         const ApiFocusConfig focus = api_focus_config(ini);
         const bool qvfrOn = focus.on && !baseline && _wcsicmp(mode, L"views4") == 0;
         // [experiment] acc_baseline_draws (default 1, with baseline=1 only): the game's draws counted a frame ("acc
-        // baseline draws:"), to match the baseline's traffic with the QVFR run's (acccpu3)
+        // baseline draws:"), to match the baseline's traffic with the QVFR run's
         baselineDraws_ = baseline && GetPrivateProfileIntW(L"experiment", L"acc_baseline_draws", 1, ini) != 0;
         if (baselineDraws_)
-            api_focus_baseline_config(ini);  // (acccpu3c: the drawn eyes against the QVFR run's)
+            api_focus_baseline_config(ini);  // (the drawn eyes against the QVFR run's)
         // [experiment] acc_native_probe (default 0, with the baseline's draw hooks only): ACC's own scene targets against
-        // its eyes' viewports, one frame in 300 ("acc native room probe:", acccpu3)
+        // its eyes' viewports, one frame in 300 ("acc native room probe:")
         if (baselineDraws_ && GetPrivateProfileIntW(L"experiment", L"acc_native_probe", 0, ini) != 0)
             api_focus_baseline_probe(ini);
         // The rendering method: the four views always; [experiment] acc_rendering_method=api (measurement only, not offered
@@ -223,7 +223,7 @@ public:
                 simqvfr::logf("acc: ACC's FSR on at launch (aMDFSRQuality %d): the room planned for its render at %.0f%% of the offer",
                               fsrQuality, fsrShare_ * 100);
             // [experiment] acc_room_no_dlss (default 1): the room offered by the layer without ACC's DLSS, MVR in it.
-            // 2026-12-02 (accset2): the room was never set (qvfr_start ran set_room before the offer was known), so ACC
+            // The room was never set (qvfr_start ran set_room before the offer was known), so ACC
             // drew its eyes whole at the offered 298% (6192x2484 targets, GPU 95%) with MVR idle; it is set now once the
             // offer is known (views_offered). 0: offered nothing extra, MVR not available without ACC's DLSS.
             const bool roomNoDlssKey = GetPrivateProfileIntW(L"experiment", L"acc_room_no_dlss", 1, ini) != 0;
@@ -272,7 +272,7 @@ public:
     }
     // ACC destroys swapchains on its game thread (the menu's stereo layer at every track load, others at the menu and the
     // session's end) while its render thread acquires and submits: the runtime's destroy then used ACC's immediate context
-    // unprotected (a4497571: the driver crashed at track loads on the API route; run 2b, 2026-12-05: four views deadlocked
+    // unprotected (a4497571: the driver crashed at track loads on the API route; run 2b, four views deadlocked
     // in the Pimax runtime, the game thread in xrDestroySwapchain, the render thread in xrAcquireSwapchainImage). Both
     // methods defer them to the next xrEndFrame on the frame thread (the session's end flushes any left).
     bool defer_swapchain_destroy() const override {
@@ -396,7 +396,7 @@ public:
     bool qvfr_live_resolution() const override { return apiPath_ || (fourViews_ && GameAdapter::qvfr_live_resolution()); }
     // Live sizes and the box wait until the menu settles (kLiveSettleMs, 1 s, without a change: menu steps come ~0.4 s apart): a run of steps (300% down to
     // 150%, a box 40% down to 20%) makes the focus views and the cut once, at the size chosen, not at every step on the
-    // way (2026-11-28: each step remade the twins and our DLSS's features). The layer composes with the box each
+    // way (each step remade the twins and our DLSS's features). The layer composes with the box each
     // recorded frame carries (Views4Frame focusTan), so the picture keeps the old box whole until the new one comes.
     static constexpr ULONGLONG kLiveSettleMs = 1000;
     void qvfr_set_live_layout(const Views4Layout& live) override {

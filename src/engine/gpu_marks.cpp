@@ -200,7 +200,7 @@ void mark(ID3D11DeviceContext* context, const char* label, uint64_t detail) {
             logf("%s: the first mark issued (%s %llu)", tagText.c_str(), label, static_cast<unsigned long long>(detail));
         }
     } else {
-        // A refused signal stops the marks for good: a failing call costs far more than a mark (2026-11-28: ~30 ms a
+        // A refused signal stops the marks for good: a failing call costs far more than a mark (~30 ms a
         // frame of refused signals at ACC's draw count).
         logf("%s: a mark's signal failed (0x%08lx, %s): marks off for this session", tagText.c_str(),
              static_cast<unsigned long>(hr), label);

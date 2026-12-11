@@ -260,7 +260,7 @@ if ($DryRun) {
 
 # 6. Published only on an explicit yes.
 # gh is told the repository by name: without it gh asks git in the current folder, and from any folder but the
-# checkout every "gh release create" failed after the tags were pushed (the 2.0.0 publish, 2026-12-03).
+# checkout every "gh release create" failed after the tags were pushed (the 2.0.0 publish).
 $gitHubRepo = 'Williem3/Sim-QVFR'
 Invoke-Native 'gh auth status' { gh auth status } | Out-Null
 Invoke-Native "gh repo view $gitHubRepo" { gh repo view $gitHubRepo --json nameWithOwner } | Out-Null  # before any tag is pushed

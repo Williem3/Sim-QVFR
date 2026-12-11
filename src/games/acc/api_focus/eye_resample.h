@@ -48,7 +48,7 @@ extern ComPtr<ID3D11Buffer> reflectionBlurParams;
 extern ComPtr<ID3D11Texture2D> reflectionBlurScratch;
 extern bool reflectionBlurTried;
 
-// A compute pass fed by a tracing pass's image (UE's reflection filter over time: 2026-11-23 19:21 dumps, a hard-edged
+// A compute pass fed by a tracing pass's image (UE's reflection filter over time: a hard-edged
 // block and streaks in the focus view's output alone, 80% of points agreeing): its outputs for eye `e`'s focus view
 // are the eye's own too, resampled. False: not done (dispatched again as before).
 // A filter pass fed by the reflections whose output is resampled after ACC's dispatch (on_dispatch_after_cut).

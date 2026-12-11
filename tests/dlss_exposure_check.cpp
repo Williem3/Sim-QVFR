@@ -275,7 +275,7 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
                     scale == low ? " (Low) " : scale == high ? " (High)" : scale == 1 ? " (Off) " : "       ", err[0],
                     err[1], err[2], win, flicker, light);
     }
-    // The settings' scales against DLSS's own (measured 2026-11-22: lowering the exposure to x0.003 made the night's
+    // The settings' scales against DLSS's own (measured lowering the exposure to x0.003 made the night's
     // fine detail closer to the reference, not further, and flickered about as much; x0.001 flickered five times as much).
     check(outside[2] <= outside[0] * 1.1 && outside[3] <= outside[0] * 1.1,
           "Low and High: the fine detail as close to the reference as DLSS's own exposure (within 10%)");

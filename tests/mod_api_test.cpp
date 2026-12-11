@@ -1655,7 +1655,7 @@ void adapter_qvfr_through_the_tables() {
     }
 }
 
-// QVFR with the focus views in the mod's own textures: SqvfrMod's entries appended on 2026-12-01 (a community mod's
+// QVFR with the focus views in the mod's own textures: SqvfrMod's entries appended (a community mod's
 // through sqvfr::Mod), read only where the table's size reaches them; a shorter table's "sqvfr.focus_views" extension
 // (first-party builds from before) answers instead; neither: GameAdapter's defaults.
 int atlasTag = 0, rectsTag = 0;
@@ -2021,12 +2021,12 @@ void online_path_for_community_mods() {
         in.approval.online = false;
         check(decide_mod_trust(in).trust == ModTrust::Refused, "online path: Allow online taken back fails closed");
     }
-    // Willie's decision (2026-11-30): an update signed with the approved file's certificate keeps the approval and
+    // Willie's decision: an update signed with the approved file's certificate keeps the approval and
     // Allow online (trust_rules tests the update itself).
     check(simqvfr::mod_api::kSignedUpdatesKeepApproval, "signed updates keep their approval (as decided)");
 }
 
-// The online path's fail-closed rules (the security review of 2026-12-01): the verdict for a mod's game, Run with
+// The online path's fail-closed rules (the security review): the verdict for a mod's game, Run with
 // anti-cheat per game, the well-known anti-cheats, an official signature under a community id, an unreadable mod.json,
 // other DLLs in a mod's folder, and a mod turned off when its game's anti-cheat shows after it loaded.
 void online_path_fails_closed() {
@@ -2242,7 +2242,7 @@ void online_path_fails_closed() {
     }
 }
 
-// Sim-QVFR's frame generation through the tables (appended to ABI 1, 2026-12-02): a mod's caps, its views' SRVs as they
+// Sim-QVFR's frame generation through the tables (appended to ABI 1): a mod's caps, its views' SRVs as they
 // are (one device), its UI mask; a first-party adapter through AdapterMod; a table from before the entries (an older
 // size) delivers nothing, so the layer's guard keeps frame generation off there (FramegenBlock::NoVectors).
 int motionTag = 0, depthTag = 0, uiMaskTag = 0;
@@ -2300,7 +2300,7 @@ simqvfr::layer::FramegenBlock block_with(bool vectors) {
     g.vectors = vectors;
     return simqvfr::layer::framegen_block(g);
 }
-// Convergence's aim (SqvfrMod::qvfr_set_fixation_aim, appended 2026-12-03): the core's aim reaches a mod's table and a
+// Convergence's aim (SqvfrMod::qvfr_set_fixation_aim, appended ): the core's aim reaches a mod's table and a
 // first-party adapter behind AdapterMod; a table from before the entry never gets it.
 class AimMod final : public sqvfr::Mod {
 public:

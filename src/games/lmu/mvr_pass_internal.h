@@ -283,7 +283,7 @@ struct State {
     // The per-draw buffer's writes go into our copy (ordinary, cached memory) and on to the driver's at the Unmap,
     // so its matrix and the bytes beside it are read from ours: the driver's memory for a discarded map is
     // write-combined on some drivers (AMD's), where reading it back took ~77% of the main thread (a tester's CPU
-    // capture, 2026-11-20). worldShadowRes: the buffer the pending write is for (the Unmap it ends may come after
+    // capture). worldShadowRes: the buffer the pending write is for (the Unmap it ends may come after
     // another buffer was learned); worldReal: the driver's memory, until that Unmap.
     std::vector<uint8_t> worldShadow;
     ID3D11Resource* worldShadowRes = nullptr;
@@ -450,7 +450,7 @@ struct State {
     bool compositeOk = false;  // this pass's focus composite made (the blit's input)
     // In the post window before the focus copy: the last draw into a single-sample texture of the resolve's size other
     // than the resolve's target (a stage between the resolve and YEBIS, whose copy then starts from it: reflections
-    // high, 2026-11-11), raw, compared only; whether its viewports covered the focus view beside the eye; its pixel
+    // high), raw, compared only; whether its viewports covered the focus view beside the eye; its pixel
     // shader's checksum (the log). Logged once each: the focus copy from that image, from the resolve instead.
     ID3D11Resource* stageImage = nullptr;
     bool stageCovers = false;
@@ -475,7 +475,7 @@ struct State {
     // mvr_shape_ready: this pass's steps as observe_post_draw saw them; each eye pass's outcome; the last frame's.
     bool obsCopied = false, obsComposited = false, obsFinal = false;
     // Every scene-sized image a draw made from the resolve's target this pass (raw, compared only): the composite
-    // reads one of them, not always the latest (other steps read the resolve too: 2026-11-12 13:20 run, post high).
+    // reads one of them, not always the latest (other steps read the resolve too: post high).
     ID3D11Resource* obsCopyTargets[6] = {};
     unsigned obsCopyCount = 0;
     bool shapeOk[2] = {}, shapeReady = false, shapeForceBad = false;
@@ -516,7 +516,7 @@ struct State {
         // Night car lighting's own copy (car_light_run): the scene's depth before the transparents, as the car slots
         // see it (slot_writes: the glass writes no slot). The relight read the depth as the pass ends it, the player's
         // windscreen in it at ~0.75 m, so every car seen through the glass came out nearer than its 1 m cockpit fade
-        // and was left as drawn (2026-12-07). Whole (a depth target can't be copied in part); made on its first use.
+        // and was left as drawn. Whole (a depth target can't be copied in part); made on its first use.
         ComPtr<ID3D11Texture2D> lightDepth;
         bool lightStale = true;  // an unblended draw wrote the depth since the pass began or this copy was taken
         bool lightTaken = false; // this pass has one (car_light_run reads it in place of the depth target)
@@ -722,7 +722,7 @@ struct Tracker {
     bool open = false, resolved = false, blitSeen = false;
     // The open pass's multisample scene target (raw, compared only) and whether a YEBIS draw (any role) came after its
     // resolve. A stage between the resolve and YEBIS (reflections high: a single-sample depth for YEBIS made, then the
-    // scene target bound again, 2026-11-11 pass trace) rebinds the pass's own scene: still that pass, not the next's.
+    // scene target bound again) rebinds the pass's own scene: still that pass, not the next's.
     ID3D11Resource* sceneTarget = nullptr;
     bool postSeen = false, rebindLogged = false;
     bool fsrEndLogged = false;  // FSR with MSAA off: a pass ended at its eye image without our focus step (logged once)
@@ -744,9 +744,9 @@ struct Tracker {
     // This frame's single-sample textures bound as render target 0 with a depth target outside the tracked passes:
     // raw, compared only. No reference is held: one of them is the desktop mirror's swapchain back buffer, which the
     // game's ResizeBuffers needs every reference to gone (a reference kept here failed it at the session's start:
-    // "Resize swap chain failed", 2026-11-10 19:13).
+    // "Resize swap chain failed").
     ID3D11Resource* drawnWithDepth[32] = {};
-    // MSAA off past a stage (post effects medium and up, 2026-11-12 pass trace): YEBIS's copy reads the stage's image
+    // MSAA off past a stage (post effects medium and up): YEBIS's copy reads the stage's image
     // of the scene, not the scene's target, which YEBIS's composite then draws into. Outside the passes: the copy's
     // source this frame when it wasn't drawn with depth (raw, compared only) and its size; a draw reading it into a
     // target of that size drawn with depth teaches the scene's target. In an open single-sample pass: render target
@@ -760,7 +760,7 @@ struct Tracker {
     // A single-sample pass's own final blit (YEBIS's blit reading the scene's target, seen whether or not the focus post
     // ran) and its target (raw): the pass ends at another target after it. Without it a frame whose focus views
     // didn't fit (the first after loading, at the game's own size) found pass 0 alone, never pass 1, after which the
-    // live resolution is applied: so it never was, and the focus views never fitted (2026-11-10 19:19).
+    // live resolution is applied: so it never was, and the focus views never fitted.
     ID3D11Resource* finalTarget = nullptr;
     int blitsBeforePostLogged = 0, passesWithoutPostLogged = 0;
     bool singleSample = false;  // the open pass began on the learned scene target

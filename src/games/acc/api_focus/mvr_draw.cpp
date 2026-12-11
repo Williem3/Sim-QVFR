@@ -74,7 +74,7 @@ MvrPlan* mvr_plan(ID3D11VertexShader* vs, ID3D11PixelShader* ps, ID3D11InputLayo
         ID3D11PixelShader* posOld = pos_twin(ps, nullptr, &s0);
         ID3D11PixelShader* posNew = mvr_plan_pos(e.value, ps, false, s1);
         // Round 5 (A.2): the position twin's slot compared only where there is a twin. Without one pos_twin leaves the
-        // slot as given (0 here) while the plan keeps its default (12): acccpu1's "differs" were all that (the detail
+        // slot as given (0 here) while the plan keeps its default (12): a test run's "differs" were all that (the detail
         // line, cut at 200 characters, didn't show it). Every field compared is printed, each as plan/old.
         const bool slotSame = !posOld || s0 == s1;
         const bool same = o.twin == e.value.twin && o.layoutOk == e.value.layoutOk && o.layoutTwin == e.value.layoutTwin &&

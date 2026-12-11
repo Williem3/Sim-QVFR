@@ -557,7 +557,7 @@ void resample_bloom(int e, ID3D11ShaderResourceView* game, ID3D11ShaderResourceV
         return;
     const EyeFocus& ef = eyes[e];
     // At periphery DLAA ACC's post chain works per eye in textures of its own, the right eye's at the corner too
-    // (2026-11-24 12:36 dump: the right eye's bloom at 0 of its 1560x626 texture, and its tone pass reading the twin's
+    // (the right eye's bloom at 0 of its 1560x626 texture, and its tone pass reading the twin's
     // left slot): then the right eye's bloom is read and written at the corner.
     // Told apart by the textures themselves (with or without ACC's DLSS): the right eye's bloom in another texture than
     // the left's this frame is at its corner (DLSS off 12:40: the extra lights back in the right eye).

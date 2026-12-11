@@ -420,7 +420,7 @@ struct Focus {
     // R2c: SRVs the game made of its render targets (CPU handle -> resource, view), for the OIT composite's tables
     // A record goes when the game writes anything else at its handle (forget_view_records): records of the game's
     // ring copies of old views used to pile up to the cap (8192) and the views of targets made again after a live
-    // settings change (ACE's LOD / mirror options, 2026-12-05 22:57 run) were never recorded: post, atmosphere, fog
+    // settings change (ACE's LOD / mirror options) were never recorded: post, atmosphere, fog
     // and OIT stayed off until a restart.
     std::unordered_map<SIZE_T, std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>> srvInfo;
     SIZE_T srvIncrement = 0;  // the CBV/SRV/UAV handle step (set by the first descriptor hook)
@@ -430,7 +430,7 @@ struct Focus {
     // Records outside the game's shader-visible heap (its CPU-only heaps: copy sources, found by name) are kept
     // oldest-first and the oldest go past kSrvOffHeapCap, except the newest record of each resource (by-name lookups
     // find every live resource). ACE makes ~4800 views a window at handles it never writes again (bright7 run
-    // 2026-12-06 00:48: table full after ~3 min with overwrite tracking alone).
+    // Table full after ~3 min with overwrite tracking alone).
     std::deque<std::pair<SIZE_T, uint64_t>> srvOffOrder;  // (handle, its record's number), oldest first
     std::unordered_map<SIZE_T, uint64_t> srvOffNumber;      // the handle's current record number
     std::unordered_map<ID3D12Resource*, SIZE_T> srvNewest;  // a resource's newest off-heap record
@@ -474,7 +474,7 @@ struct Focus {
     // atmosphere maps, eye 0's, for both eyes: its sky shader reads the sky maps at each eye's own screen place, its
     // scene shaders the 3D maps (and the fog grid) at (SV_Position - row 84.xy) / row 84.zw, clamped, so its right eye
     // gets eye 0's last column. Our right focus view read our LEFT box's maps instead: 30% brighter (45% on the sky),
-    // 2026-12-06 bright1 run. atmoRight: set 2, eye 0's camera through the right box (maps 0-3 like atmo[0-3], its sky
+    // Set 2, eye 0's camera through the right box (maps 0-3 like atmo[0-3], its sky
     // work textures); the right half of the focus sky draws names its sky maps (Substitution::skyRight). atmoWide: our
     // eye-0 3D maps widened, the last column ACE's eye-0 edge (kEdgeColumnShader). Frames: when last made.
     ComPtr<ID3D12Resource> atmoRight[4], atmoRightWork[4], atmoWide[2];
@@ -617,7 +617,7 @@ struct Focus {
 
 // ---- Focus culling (replay_cull) -----------------------------------------------------------------------------------
 // The focus replays draw each eye's whole draw list into a view covering a small part of it: ~2.4 ms of GPU a frame in
-// geometry, whatever the focus views' size (2026-11-14: 9x fewer focus pixels saved 0.3 ms). About 1.4 ms of it is
+// geometry, whatever the focus views' size (9x fewer focus pixels saved 0.3 ms). About 1.4 ms of it is
 // ExecuteIndirect draws, whose instances and draw arguments come from ACE's instance visibility pass. That pass is
 // replayed for the focus views: the eyes' culling dispatches again (the ones with dualFrustumCull set: left eye's
 // frustum from viewProjectionTransform, right eye's from mainViewProjectionTransform), both matrices remapped to the

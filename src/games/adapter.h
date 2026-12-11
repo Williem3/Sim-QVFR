@@ -326,7 +326,7 @@ public:
     virtual double qvfr_fixation_m() const { return 0; }
     // The left eye's gaze (or straight ahead) as tangents with no convergence, the box's offset applied: where a game
     // reads its scene depth for qvfr_fixation_m, at every xrLocateViews before qvfr_set_gaze. Read at the converged
-    // box's centre instead, the distance moved the place it was read (LMU, gazefix1 run 2026-11-30: 0.67 <-> 2.2 m every
+    // box's centre instead, the distance moved the place it was read (LMU, gazefix1 run 0.67 <-> 2.2 m every
     // 120-230 ms at a depth edge, the boxes swinging 2 deg each). `valid` false: none (the box centre then).
     virtual void qvfr_set_fixation_aim(const float (&tan)[2], bool valid) {
         (void)tan;

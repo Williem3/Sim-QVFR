@@ -199,8 +199,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     ID3D11Texture2D* depthTex = fromMirror ? boundMirror.dsvTex : texture_of(dsv, dsvRes);
     const bool onEyeDepth = depthTex && eyeDepth && depthTex == eyeDepth.Get();
     // Gates. The depth gate at the base pass's first draw (3+ targets on the eye depth) once a real share of the frame's
-    // prepass was drawn again (a stray two-eye depth draw before UE's clear made the first build gate too early,
-    // 2026-11-15 08:30); the GBuffer gate at the first other draw once the base pass was.
+    // prepass was drawn again (a stray two-eye depth draw before UE's clear made the first build gate too early);
+    // the GBuffer gate at the first other draw once the base pass was.
     if (dumpNow && poseCheckFrame != fs.frame && rtCount >= 3 && onEyeDepth &&
         fs.prepass >= std::max<uint64_t>(4, previousPrepass / 2)) {
         poseCheckFrame = fs.frame;
@@ -294,7 +294,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         }
     }
     if (!pair && acc_dlss_now() && rtTop == 1 && !dsv && rtvs[0] && (fs.frame % 300 == 7 || toneProbeLogs < 6)) {
-        // Diagnostics (the right focus view not updated on track, 2026-11-24 12:09): every one-target pass after ACC's
+        // Diagnostics (the right focus view not updated on track): every one-target pass after ACC's
         // DLSS with a 3D texture bound (tone mapping candidates), and what the redraw makes of it.
         ID3D11ShaderResourceView* probeSrvs[kSrvSlots] = {};
         context->PSGetShaderResources(0, kSrvSlots, probeSrvs);
@@ -353,7 +353,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     int views = 0, otherViews = 0;
     // An eye View is a View whose BufferSize is the depth target this draw draws into: UE's other perspective Views
     // (ACC's planar reflection at 0,0, 2048x512; the shadow passes binding the main View over a shadow map) aren't, and
-    // one taken for the left eye made its focus box and the gate's mapping wrong in most frames (2026-11-15 08:49).
+    // one taken for the left eye made its focus box and the gate's mapping wrong in most frames.
     D3D11_TEXTURE2D_DESC depthDesc{};
     if (depthTex)
         depthTex->GetDesc(&depthDesc);
@@ -380,9 +380,9 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             // And one of a side-by-side pair filling the target: two views and UE's gap across it (3462 + 2 + 3462 of
             // 6928), its height (2781 of 2784). ACC's planar reflection draws into the eye targets' corner with
             // BufferSize the eye pair's (rect 0,0, 2048x512, its own projection): taken as the left eye's when it came
-            // first in a frame, it made eye 0's focus box and gate wrong in most gates (2026-11-15 09:32).
+            // first in a frame, it made eye 0's focus box and gate wrong in most gates.
             // (UE's targets can be wider than the pair: at a low periphery, eyes 778 wide, they were 2048 on track,
-            // the planar reflection's width, and no focus views were drawn: 2026-11-24 17:14)
+            // the planar reflection's width, and no focus views were drawn)
             const pc::ViewVerdict viewVerdict =
                 pc::eye_view({bufferSize[0], bufferSize[1], viewWidth, viewHeight, static_cast<float>(depthDesc.Width),
                               static_cast<float>(depthDesc.Height), eyeBuffer[0], eyeBuffer[1], baseDraw},
@@ -530,7 +530,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         build_value_map();
         // Last frame's colour as the focus views read it. ACC's history is its previous DLSS output; the focus views'
         // own is that texture's twin in the post set (our DLSS output at the shown size, outW x outH from 0): stable
-        // and anti-aliased as the eye's (2026-11-27 16:10 run: this frame's scene colour instead took the band away
+        // and anti-aliased as the eye's (this frame's scene colour instead took the band away
         // but flickered between frosted and glossy). Without it: this frame's scene colour (pair_history_srv).
         pairPostHistory = nullptr;
         if (!intoRoom && !postPhase && outW && outH) {
@@ -628,7 +628,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             if (srvs[i] && !intoRoom) {
                 // The glass's history (ACC's previous DLSS output): its twin in the scene's set holds nothing (the
                 // focus views' post set has the real one), so every reflection hit fetched black: the focus glass's
-                // band (2026-11-27 analysis). The focus views' own scene colour of this frame instead, copied once.
+                // band. The focus views' own scene colour of this frame instead, copied once.
                 if (pairParamsOn && (frameColourTwin || pairPostHistory)) {
                     ComPtr<ID3D11Resource> r;
                     srvs[i]->GetResource(&r);
@@ -740,7 +740,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             ++glassDraws;
         }
     }
-    // A dump frame (Ctrl+Alt+D): the glass draws' inputs saved for an offline replay of the trace (2026-11-28: the focus
+    // A dump frame (Ctrl+Alt+D): the glass draws' inputs saved for an offline replay of the trace (the focus
     // glass frosted below the launch periphery): the game's pixel shader, every constant buffer as the game bound it,
     // as the focus pair gets it and as the trace gets the eye's, the textures (the game's, the focus pair's twins, the
     // eye's for the trace), the sizes in play, and the target before and after.

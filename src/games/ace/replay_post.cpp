@@ -673,7 +673,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
     // 3. ACE's CAS (FidelityFX contrast-adaptive sharpening, its only constant the sharpness: size-independent) over our
     // DLSS image into casOut, as ACE sharpens its eyes' DLSS output.
     focus.casDone = false;
-    // ACE 0.10: its CAS replayed this way wrote nothing (2026-12-09 P1/P2: frame-*-dlss-cas.png black, our DLSS image
+    // ACE 0.10: its CAS replayed this way wrote nothing (frame-*-dlss-cas.png black, our DLSS image
     // fine, the focus black): our DLSS image read as it is until 0.10's CAS bindings are known.
     const bool casKnown = std::strcmp(pass_rows().name, "0.10") != 0;
     static bool casSkipLogged = false;

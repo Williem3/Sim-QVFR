@@ -849,7 +849,7 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
                     c, small_mean(a), small_spread(a), small_mean(g), small_spread(g), a.mean[3], a.mean[4], g.mean[3],
                     g.mean[4]);
     }
-    // The glow at its default (High, DLSS's exposure x0.003), measured 2026-11-23 at this bench's 1800-wide eye: lights
+    // The glow at its default (High, DLSS's exposure x0.003), measured at this bench's 1800-wide eye: lights
     // from a texel across keep 41-84% of their bloom (DLSS alone 0-45%), steady (strobe 0.01-0.25) and without a trail;
     // lights under a texel keep little whatever the exposure (DLSS drops a light it sees on some frames only).
     const Result &stillA = by_name("still: alone"), &stillG = by_name("still: glow"), &turnG = by_name("turning: glow"),

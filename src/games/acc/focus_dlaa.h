@@ -1,5 +1,5 @@
 // ACC's focus views through DLAA (API-level QVFR, R1 step 5; docs/recon-acc.md, local): ACC upscales each eye with its
-// own DLSS (3462x2781 to 5190x4168 in the 2026-11-15 runs); a focus view is drawn at the eye's output density already,
+// own DLSS (3462x2781 to 5190x4168 in test runs); a focus view is drawn at the eye's output density already,
 // so it is anti-aliased at its own size by a DLSS feature of ours (engine/ngx_dlss.h), with its own history. Every
 // input is the focus view's own, from the twins api_focus/ draws:
 //   - colour: the focus pair's lit scene colour (HDR), each view's rectangle of it;
@@ -29,7 +29,7 @@ struct FocusDlaaFrame {
     bool evaluate = true;                 // false: the inputs only (no NGX: checks on any GPU)
     bool reset = false;                   // no history this frame (the focus views back after frames without them)
     // The output's format (UNKNOWN: the colour's). Phase 8: the format of ACC's own DLSS output, whose twin the output is
-    // copied into (2026-12-02 accset6: at Effects below Epic ACC's scene colour is R11G11B10 and its DLSS output
+    // copied into (at Effects below Epic ACC's scene colour is R11G11B10 and its DLSS output
     // R16G16B16A16: the copy refused, the focus views black)
     DXGI_FORMAT outFormat = DXGI_FORMAT_UNKNOWN;
     struct View {
