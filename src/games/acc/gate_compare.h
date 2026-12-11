@@ -183,7 +183,7 @@ inline CopiesResult compare_copies(const GateImage& img, const GateRect& a, cons
 // own grid. Brightness: linear luminance in blocks of 4 x 4 eye pixels, focus / eye, classed by the detail the focus
 // view resolves inside each eye pixel (the spread of its pixels there, as a share of their mean). The focus view's
 // denser pixels resolve fine texture and thin highlights the eye averages away, and the tonemapper's toe lifts such
-// detail in dark areas (ACC's first focus gate, 2026-11-08: flat 0.999, finest detail 1.2-1.3; catalogue row 5), so
+// detail in dark areas (ACC's first focus gate, flat 0.999, finest detail 1.2-1.3; catalogue row 5), so
 // the verdict reads the flat blocks: there both see the same thing.
 struct FocusResult {
     bool valid = false;

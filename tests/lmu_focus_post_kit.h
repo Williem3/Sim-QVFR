@@ -270,7 +270,7 @@ struct Kit {
     size_t compositeBytes = 0;
     ID3D11VertexShader* blitVs = nullptr;  // the final blit's
     ID3D11PixelShader* blitPs = nullptr;
-    // A stage between the resolve and YEBIS (reflections high, 2026-11-11): 0 none; 1 its image over the whole target;
+    // A stage between the resolve and YEBIS (reflections high): 0 none; 1 its image over the whole target;
     // 2 over the eye only. YEBIS's chain then starts from its image (no copy of the resolve).
     int stage = 0;
     // Between the copy and the composite (issue 66, LMU's on-track post: pixel shader aa30cec5): 0 none; 1 a full-size

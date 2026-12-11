@@ -99,7 +99,7 @@ Field exact_field(const char* name, const std::string& value);
 void set_step_tag(const std::string& tag);  // "step=3", or "" (none)
 std::string tagged(const std::string& line);
 
-// The ledger by windows of kWindowMs (2026-12-02 phase 3: a ledger that waits for N identical frames can stay silent;
+// The ledger by windows of kWindowMs (a ledger that waits for N identical frames can stay silent;
 // this one cannot):
 //   - `acc pipeline: frame N ...`: the first frame with a base pass, every field as it was.
 //   - `acc pipeline: tick frames A-B (n frames, S s) ...`: every kWindowMs of frames, whatever happened: each count field
@@ -263,7 +263,7 @@ std::string ab_line(bool on, uint64_t frameNo, unsigned seconds, unsigned flip);
 // "+N more"; joined by '\n' (games/game_notice.h).
 std::string settings_notice_lines(const std::vector<Change>& changes);
 
-// ---- The test run's launches (accset4: the numbered launch files in the package root) -----------------------------
+// ---- The test run's launches (the numbered launch files in the package root) ----------------------------------------
 // Which launch this session is, from the settings snapshot (dLSSEnable, aMDFSREnable, isAATemporal; skipIntroSequence
 // set by every launch file): 1 DLSS on, 2 DLSS off FXAA, 3 DLSS off FSR; its steps file and its last card. `mismatch`:
 // what isn't as that launch intends ("" when it is), shown in the headset at the session's start.
@@ -273,7 +273,7 @@ struct LaunchPlan {
     bool allAsIntended = false;  // every key the launch file set up read as set (expected_differences)
 };
 LaunchPlan launch_of(const Settings& s);
-// Phase 8 (accset7): the launch file's expected graphics keys (games\acc\acc-launch-expected.txt: "key=value" lines as
+// Phase 8: the launch file's expected graphics keys (games\acc\acc-launch-expected.txt: "key=value" lines as
 // the snapshot names them, "(none)": not there; "written=<unix seconds>") against what the session read. Each difference
 // as "KEY is VALUE (wanted WANTED)"; numbers compared as numbers. `count`: the keys compared. `writtenAt`: its time (0:
 // none given).
@@ -296,7 +296,7 @@ struct Step {
 // blank lines and '#' comments skipped; a bad line named in `errors` and left out.
 std::vector<Step> parse_steps(const std::string& text, std::string* errors = nullptr);
 
-// User-paced (2026-12-02 phase 4: "no waiting on timers"), by the clock at the frames' ends and what the trace sees.
+// User-paced ("no waiting on timers"), by the clock at the frames' ends and what the trace sees.
 // on_track() (the first frame with more than 100 base-pass draws): the intro card (kIntroMs), then for each step:
 //   kBegin: its card "Step k/N: INSTRUCTION", waiting for the change: the trace sees one (a was, now line, the fixes'
 //     own flips left out by the caller), Ctrl+Alt+N, or the step's wait (20 s) passes -> kChanged (how);
@@ -354,7 +354,7 @@ std::string step_done_line(int n, uint64_t frame);
 std::string record_header(uint64_t frameNo, const Settings& s, const std::vector<Field>& ledger,
                           const std::vector<std::pair<std::string, std::string>>& context);
 
-// ---- Phase 6 (accset5): the picture, the mirrors, the step pictures -----------------------------------------------
+// ---- Phase 6: the picture, the mirrors, the step pictures -----------------------------------------------------------
 // The picture probe: each second a small downsample of the four views the layer composes (the atlas: eye L, eye R,
 // focus L, focus R) read back; its mean luma (Rec. 709 of the stored values, 0..1) and its black share (texels below
 // kBlackLuma). The window's mean of them logged at each 5 s tick, and a was, now line when the eyes (or the focus
@@ -394,7 +394,7 @@ private:
     unsigned focusN_[2] = {};
 };
 
-// Frames of a window by their pattern (the mirror flicker, 2026-12-02: ACC draws its mirror View on some frames only):
+// Frames of a window by their pattern (the mirror flicker, ACC draws its mirror View on some frames only):
 // each frame's signature ("mirror View drawn" / "no mirror View") with its claimed prepass and base draws and eye
 // redraws. At a tick: "acc pipeline: frames differ: A xN (prepass P, base B, eye redraws E a frame) / B xM (...)" when
 // two or more patterns met in the window, nothing otherwise. Cleared.
@@ -411,7 +411,7 @@ private:
 };
 
 // The mirrors per window (C4): every draw with a perspective View that is no eye's into the eye pair's depth (ACC's
-// planar mirror: 1024x256 at 0,0 of the scene targets, accset4), by its View; the recognisers' verdicts on it.
+// planar mirror: 1024x256 at 0,0 of the scene targets), by its View; the recognisers' verdicts on it.
 struct MirrorDraw {
     int viewW = 0, viewH = 0, rectX = 0, rectY = 0, bufferW = 0, bufferH = 0;
     std::string target;     // its target 0: "6336x2544 R16G16B16A16_FLOAT"

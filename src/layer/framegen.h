@@ -29,7 +29,7 @@
 //   Late-frame cover (cover = true): when real frame N came a refresh late, the runtime's next slot is two periods past
 //   N's display time; that slot (up to kCoverPeriods past it) is generated from N too (Waited::cover) and the game gets
 //   the slot after, so the game keeps two periods a frame instead of being handed one period for its next (the misses
-//   came in clusters, framegen13). Further (a stall) the state is the game's as before.
+//   came in clusters). Further (a stall) the state is the game's as before.
 // - drain(): xrEndSession: a pending early wait joined, nothing kept. drop(): the kept frame forgotten.
 // After kFailLimit generated frames in a row fail at the runtime's xrEndFrame the pacer gives up for the session
 // (gave_up(); FramegenBlock::Failed).

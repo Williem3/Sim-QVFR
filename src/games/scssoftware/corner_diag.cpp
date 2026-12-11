@@ -405,7 +405,7 @@ void read_vram() {
 }  // namespace
 
 // Every xrEndFrame with the corner installed: the GPU device checked (GetDeviceRemovedReason, a cheap call on a
-// free-threaded device). Testers' ATS runs (2026-11-17) lost the device seconds into driving, and the game then crashed
+// free-threaded device). Testers' ATS runs lost the device seconds into driving, and the game then crashed
 // on its next allocation with nothing in this log: the first failure is logged once with its reason, what the focus
 // view was doing and the VRAM, so a run says whether it was a hang, a fault or memory. The VRAM is read every 90 frames.
 void device_watch() {

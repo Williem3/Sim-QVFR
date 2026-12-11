@@ -97,7 +97,7 @@ void views4_compose() {
     // What this frame's views were rendered with (ACE's own eye projections, the focus boxes and
     // turns, views4.h); before the first focus cameras are filled, the located FOV, unturned.
     // Taken before anything can skip this frame: a frame filled but not taken would leave every later
-    // composition a frame behind, its focus placed by an older gaze (focus lagging the eyes, 2026-11-02).
+    // composition a frame behind, its focus placed by an older gaze (focus lagging the eyes).
     Views4Frame frame{};
     const bool recorded = game->qvfr_take_frame(frame);
     if (!quad.outChain || quad.appAcquired >= quad.appImages.size() || !quad.v4FovValid)

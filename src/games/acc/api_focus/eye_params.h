@@ -24,7 +24,7 @@ namespace api_focus_impl {
 
 // ---- The per-eye passes (step 4, acc_api_focus_eye) ---------------------------------------------------------------
 
-// UE's per-eye passes after the base pass (lighting, shadow projection, AO, reflections, fog; 2026-11-15 census) carry
+// UE's per-eye passes after the base pass (lighting, shadow projection, AO, reflections, fog) carry
 // the eye's geometry in their own parameter buffers besides the View: the full-screen rectangle's (64 B: sizes, the
 // right eye's x, inverse texture sizes), the post-process viewport's (extent, inverse extent, viewport min/max in
 // pixels and UV) and the compute passes' (128 B). The value map takes every such value of the eye pair to the focus
@@ -36,7 +36,7 @@ struct ValueMap {
     std::vector<std::pair<double, double>> pixels;   // the pixel ones (viewports, scissors, integers)
     // The cut only: the targets' own values (sizes and inverse sizes at each level: the cut keeps the targets), sorted.
     // One of them equal to an eye value is ambiguous (UE's buffers are the eye rounded up to 4 or 8, so the quarter
-    // level's eye size is the buffer's quarter: 1/(H/4) = 4/BH at every launch size, 2026-11-25 root-cause analysis):
+    // level's eye size is the buffer's quarter: 1/(H/4) = 4/BH at every launch size):
     // focus_cb decides by its float2 partner.
     std::vector<double> buffers;
     // Eye values standing for two focus values (clean, below): outside the cut, a float2 holding one is mapped as a pair
@@ -49,7 +49,7 @@ struct ValueMap {
     std::vector<std::array<double, 2>> bufferPairs, eyePairs;
     // The cut only: the eye's pairs with their cut values (eye x, y -> cut x, y): sizes and their inverses at each
     // level, and the eye-over-target UV scales (W/BW, H/BH: 0.5 and 0.9994 at a 40% launch, which single values never
-    // map: 0.5 is everywhere, 0.9994 met (H-1)/H; the reflections' temporal pass read 1.6x too far, 2026-11-25).
+    // map: 0.5 is everywhere, 0.9994 met (H-1)/H; the reflections' temporal pass read 1.6x too far).
     std::vector<std::array<double, 4>> eyePairMaps;
     // Values too round to map alone (43.5, 21.75): mapped only as an x, y pair in two floats side by side.
     struct Pair {
@@ -106,7 +106,7 @@ bool map_value(const std::vector<std::pair<double, double>>& m, double v, double
 // colour through them. A two-eye draw swapped only its Views, so these stayed the eye's: the focus views' glass marched
 // the focus HZB with the eye's UV scale (dark streaks moving with the head, focus only), and in the cut the eyes' glass
 // marched the cut's HZB and colour with the full eye's scale (a hard dark band when looking low, both views; stock ACC
-// smooth: 2026-11-27, dump 4516's separate translucency composite and the stock capture). The buffer's copy with those
+// smooth: dump 4516's separate translucency composite and the stock capture). The buffer's copy with those
 // two vectors through the value map (the current set's: the focus pair's or the cut's). `b` itself when it holds none.
 struct PairParams {
     ComPtr<ID3D11Buffer> buffer;
@@ -180,12 +180,12 @@ struct TwinCb {
 extern PtrMap<ID3D11Buffer*, TwinCb> twinCbs;
 extern std::vector<float> cbScratch;
 
-// Step 8, CPU (2026-11-16): a parameter buffer's rewrite worked out once per content, eye and value map, then replayed:
+// Step 8, CPU: a parameter buffer's rewrite worked out once per content, eye and value map, then replayed:
 // the floats it sets, and where a screen-to-UV rule sits (those follow the box as it moves, so they are made again from
 // the eye's remap each time). Run 7 had the per-eye passes at ~25 us a draw, most of it the float-by-float search.
 // UE's light grid (ForwardLightData: the lights and reflection captures culled into cells of 2^shift pixels of the
 // eye's screen, `depth` slices): a pass reading it with the focus view's pixels needs a grid of the focus view's cells
-// (2026-11-23 capture: the eye's 17 x 14 grid read with 25 x 20 cells' worth of focus pixels: blocky, wrong or black
+// (the eye's 17 x 14 grid read with 25 x 20 cells' worth of focus pixels: blocky, wrong or black
 // reflections).
 // (struct LightGrid: above TwinCb)
 struct RewriteOps {
@@ -266,7 +266,7 @@ void apply_box_matrices(const float* src, float* out, int eye, int toClipAt, int
 // The constant buffer a per-eye pass's focus re-issue binds in place of `b`: a View's focus twin, a parameter buffer
 // with the eye's geometry mapped to the focus pair's, or `b` itself.
 // The eye's View for a pixel shader that works from SV_Position with parameters made for the EYE's screen (UE's
-// shadow projection: its screen-to-shadow matrix; 2026-11-15 the garage's shadows lay in the focus box as dark shapes,
+// shadow projection: its screen-to-shadow matrix; the garage's shadows lay in the focus box as dark shapes,
 // the whole eye's shadow picture shrunk into it). The eye's matrices as they are, and its pixels laid out as the whole
 // eye would lie around the focus view in the twins (a rectangle larger than the focus view, its corner outside the
 // target): every screen position the shader derives from a focus pixel is then the eye's, and the eye's own

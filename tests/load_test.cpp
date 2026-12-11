@@ -77,7 +77,7 @@ int SIM_QVFR_TEST_MAIN() {
     {
         // Live: a thread spinning flat out is the busiest, at the share of a core it ran. That is near a whole core
         // only while the machine has one to spare: under the full suite (the machine 99-100% busy), this below-normal
-        // spinner ran 56-60% of one by its own count, and the sampler said so (2026-11-11). So it counts its own
+        // spinner ran 56-60% of one by its own count, and the sampler said so. So it counts its own
         // running on the time-stamp counter, the sampler's clock: a gap of more than kOffUs between two of its reads
         // is time it was switched out. What it ran over the sample's span is what the sampler must report.
         constexpr int kSlotShift = 20;  // 2^20 counts (about 0.3 ms) per slot

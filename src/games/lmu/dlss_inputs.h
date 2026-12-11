@@ -14,7 +14,7 @@ bool lmu_pass_projection(int eye, float (&projection)[16]);
 // Eye pass `eye`'s camera for night car lighting: its view and view x projection (row vectors, reversed depth: as the
 // draws upload them and the depth target holds it, not the eye slot's ordinary projection), the drawn pairs' as DLSS
 // takes them, strictly: none when several have the eye's FOV and none the world's draws (DLSS's own choice unchanged;
-// the drawn pairs alone took another camera with the eye's FOV in ~1 pass in 10 in replay, 2026-11-19); none found:
+// the drawn pairs alone took another camera with the eye's FOV in ~1 pass in 10 in replay); none found:
 // the eye's last within 50 ms. False: none at all.
 bool lmu_pass_camera(int eye, float (&view)[16], float (&viewProj)[16]);
 

@@ -43,7 +43,7 @@ struct TwinView {
     uint64_t version = 0;
 };
 
-// UE's volumetric fog (2026-11-15 census: per eye three compute passes into 433x348x128 RGBA16F volumes, one froxel
+// UE's volumetric fog (per eye three compute passes into 433x348x128 RGBA16F volumes, one froxel
 // per 8x8 pixels, 128 depth slices; read by the fog pass through the View: (SvPosition - ViewRectMin) x
 // VolumetricFogSVPosToVolumeUV, and by translucency through WorldToClip). The froxels follow the eye's frustum, so
 // the focus view's volume is a box of the eye's: a twin volume resampled from it each frame (not computed again),
@@ -62,7 +62,7 @@ struct FogVolume {
     ComPtr<ID3D11ShaderResourceView> altSrv;
     ComPtr<ID3D11UnorderedAccessView> altUav;
     uint64_t twinFilled = ~0ull, altFilled = ~0ull;
-    // The cut's (R2, 2026-11-26): the eye's fog computed at the cut's grid (ceil(cut / 8) froxels) in a volume of that
+    // The cut's (R2): the eye's fog computed at the cut's grid (ceil(cut / 8) froxels) in a volume of that
     // size, which ACC's fog passes write and its readers read while the cut runs. UE's fog grid follows the View's size
     // (455x365 for the room's 3633x2918 eyes: 2.9x the froxels of the 2076x1667 output), and a partial grid in ACC's own
     // volume can't work: its history is reprojected in 0-1 UV over the whole volume (the earlier black band).

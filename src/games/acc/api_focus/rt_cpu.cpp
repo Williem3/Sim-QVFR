@@ -151,9 +151,9 @@ uint64_t boundMirrorUses = 0, boundMirrorReads = 0, boundMirrorChecked = 0, boun
 
 uint64_t roomInputsLooked = 0, roomInputsSkipped = 0, edgeRejected = 0, edgeTried = 0;  // (the window line's counts)
 
-// [experiment] acc_rt_fog_twin_keep (acccpu3, default 1; 0: the old way; in the A/B from "plus fog keep"): a fog
+// [experiment] acc_rt_fog_twin_keep (default 1; 0: the old way; in the A/B from "plus fog keep"): a fog
 // volume's twin is kept at both sizes it alternates between within a frame (the focus views' drawn size, then their
-// shown size once the post set is in: 2026-12-03 run, 6583 "made again" lines, ~29 MB each) instead of made again each
+// shown size once the post set is in: 6583 "made again" lines, ~29 MB each) instead of made again each
 // time. A kept twin is filled again exactly as a new one would be (fog_twin); see there for what it may reuse.
 bool rtFogKeepOn = true;
 
@@ -184,7 +184,7 @@ int rtPhasePictureEvery = 0, rtPictureCap = 40, rtLightCrops = 0, rtLightCropEve
 
 // acc_rt_light_trail_every N (the trail on every Nth gate), acc_rt_picture_scale (50: half size),
 // acc_rt_gate_vram_cap / acc_rt_gate_max_ms (a gate's diagnostics skipped when the video memory is over that share of the
-// budget, or the last gate frame took longer: acccpu3b's run hung at 93% after gate frames of 0.5-4.6 s)
+// budget, or the last gate frame took longer: a test run's run hung at 93% after gate frames of 0.5-4.6 s)
 int rtLightTrailEvery = 1, rtPictureScale = 100, rtGateVramCap = 88, rtGateMaxMs = 1000;
 
 bool trailActive = true;
@@ -364,7 +364,7 @@ unsigned buffer_bytes(ID3D11Buffer* b) {
 bool shadowed_size(unsigned bytes) { return bytes == kViewBytes || bytes == kInstancedBytes; }
 
 // The per-eye pass census (acc_api_eye_census, log only): the first gate frame after the 1st counted gate and the
-// first after the 5th (scheduled gate frames in menus had no scene: 2026-11-15 10:13), latched at the frame's start.
+// first after the 5th (scheduled gate frames in menus had no scene), latched at the frame's start.
 // From the frame before one, every constant buffer's contents are copied as written (not only the View pools'), so the
 // census can say which of a pass's other constant buffers carry the eye's rectangle.
 unsigned gatesTaken = 0, censusesWritten = 0;

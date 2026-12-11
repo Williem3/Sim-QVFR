@@ -434,12 +434,12 @@ RWBuffer<uint> Counts : register(u0);
     return true;
 }
 
-// A differing draw's vertices for the offline analysis (2026-11-26: the base pass's focus colour held misplaced
+// A differing draw's vertices for the offline analysis (the base pass's focus colour held misplaced
 // geometry while the prepass depth matched the eye): its own shader's SV_Position streamed out with the cut's bindings
 // (what MVR remaps), with the focus Views (the redraw, known right), and the twin's view 1, plus every bound vertex
 // constant buffer both ways and the shader's code, in captures\mvrso-<frame>-<n>.bin. Read by the analysis script.
 // ---- MVR pass probe (Ctrl+Alt+D with MVR on; capture only) ----
-// 2026-11-26: with each focus view clipped to its own rectangle, MVR's base-pass draws left nothing in the focus views'
+// With each focus view clipped to its own rectangle, MVR's base-pass draws left nothing in the focus views'
 // colour and surface targets while their depth (the prepass, positions bit-identical to the base pass's) was complete;
 // run 22:23 measured 0% of their view-1 samples passing the base pass's GREATER_EQUAL test (stencil ALWAYS). Per MVR
 // draw of the dump frame (12 prepass, 12 base pass), after the draw: view 1 alone drawn again with our pixel shader
@@ -927,7 +927,7 @@ void mvr_pixel_verdicts() {
             if (sum[j] > sum[k] + 1e-9)
                 k = j;
         const double mean = sum[k] / std::max(1u, pixCount[vs]);
-        if (mean < 0.85)  // (logged only: taking a shader off MVR mixes its passes' paths, 2026-11-26 run 21:19)
+        if (mean < 0.85)  // (logged only: taking a shader off MVR mixes its passes' paths, run 21:19)
             ++changed[4];
         else if (k > 0)
             ++changed[k];

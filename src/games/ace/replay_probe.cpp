@@ -366,7 +366,7 @@ namespace {
 // The layer's own GPU work on this thread (replay_probe_gpu_scope(true): its compositor's lists, recorded inside ACE's
 // xrReleaseSwapchainImage): never recorded as ACE's. Recorded, an eye-shaped draw of ours followed ACE's live periphery
 // (eye_apply): the focus layer's views and the periphery's stretch drawn at ACE's eye size (2076x1666 at 0,0 and at
-// 2076,0) were shrunk into the top left by the live share (2026-12-09 L1-40 / X2-40 runs).
+// 2076,0) were shrunk into the top left by the live share.
 thread_local bool ourGpuWork = false;
 // The active stream of `list` on this thread, or null (not recording: no Reset seen, a bundle, inside a replay, the
 // layer's own work).
@@ -1374,7 +1374,7 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* queue, UINT n, ID3D12Comm
 
 // The game's window swap chain: its back buffers never go into our view records. Those records hold a reference to
 // each resource, and DXGI refuses ResizeBuffers while anything still holds a back buffer: ACE then throws "Failed to
-// resize swap chain" and aborts (under RenderDoc at every start, 2026-11-23; a window moved to another monitor
+// resize swap chain" and aborts (under RenderDoc at every start; a window moved to another monitor
 // mid-session resizes it too). The buffers carry a private tag, set when the swap chain is made and after each resize.
 // {6f0b7c1e-3a52-4d1b-9e5f-2c8a41d7b3a9}
 constexpr GUID kBackBufferTag = {0x6f0b7c1e, 0x3a52, 0x4d1b, {0x9e, 0x5f, 0x2c, 0x8a, 0x41, 0xd7, 0xb3, 0xa9}};
@@ -1385,7 +1385,7 @@ bool is_back_buffer(ID3D12Resource* resource) {
 }
 
 // The game's target views of its OIT targets (oitAccumulation / oitReveal), for the "OIT target list" line: which of
-// its lists draw into them and which path each takes. settings4 run 2026-12-06 10:26: their twins were made once at
+// its lists draw into them and which path each takes. in one test run their twins were made once at
 // the start and never again after a live settings change (the msaa / velocity / flags twins were), so the OIT
 // composite stayed off. Lock-free: compared at every list's Close.
 std::array<std::atomic<SIZE_T>, 8> oitRtvs{};
@@ -2100,7 +2100,7 @@ void STDMETHODCALLTYPE vbHook(List* l, UINT start, UINT n, const D3D12_VERTEX_BU
 // reveal with, so spray stays off the cockpit): its vertex shaders have no stereo variant, so the "stereo" list draws
 // the left eye only, and into a viewport half as wide as the eye (0,0 544x875 of a 2178-wide target; the right eye
 // gets a list of its own at the right place). The left eye's flags are then the scene squeezed to half width: the
-// composite cut the left eye's spray along the squeezed cockpit's edges (hard straight lines, 2026-11-20, a wet race),
+// composite cut the left eye's spray along the squeezed cockpit's edges (hard straight lines, a wet race),
 // in ACE's own image and in the focus views replayed from it. Here: a side-by-side pair a quarter of its target wide
 // is widened to the target's halves. False: not such a pair (or the target isn't known yet).
 float half_stereo_target_width(const Stream* s, float pairWidth) {
@@ -2262,7 +2262,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
 // The live periphery (ACE 0.10): ACE copies each eye between its double-wide scene target and its per-view DLSS
 // textures (dlss_color_view1 ..., then the output back), the right eye at x = the launch eye's width. With the eyes
 // drawn smaller at the top left, eye 1 sits at x = the live width: those copies are moved there, or the right eye's
-// DLSS read (and showed back) a stale part of the target, zoomed (2026-12-09 resize run R2: "zoomed in and frozen").
+// DLSS read (and showed back) a stale part of the target, zoomed ("zoomed in and frozen").
 void STDMETHODCALLTYPE copyTextureHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT dx, UINT dy, UINT dz,
                                        const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
     Stream* s = inReplay ? nullptr : stream_of(l);
@@ -2642,7 +2642,7 @@ void STDMETHODCALLTYPE srvViewHook(ID3D12Device* d, ID3D12Resource* r, const D3D
             });
         // Full: the oldest 3D texture that isn't one of ACE's fog grids makes room, so the newest are always recorded.
         // Names are read here, not of the new one: ACE names a texture after making its views (settings5 run
-        // 2026-12-06 10:40: the grids ACE made again at every second live settings change were refused, the track's
+        // The grids ACE made again at every second live settings change were refused, the track's
         // ~240 irradiance volumes filling the list; a check of the new texture's name never matched).
         if (focus.views3d.size() >= 256) {
             const auto other = std::find_if(focus.views3d.begin(), focus.views3d.end(), [](const ComPtr<ID3D12Resource>& v) {

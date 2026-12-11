@@ -776,7 +776,7 @@ bool miss_allowed(int& epoch, int& count, int limit) {
 
 // Under focus.lock: everything the focus views sized or learned from the game's targets goes, so the next lists
 // build it again exactly as at launch (a launch works in every mode; state carried across a size change did not:
-// 2026-11-13/14 runs). Called when the game remakes its targets (a DLSS mode or resolution change in its menu) and
+// earlier runs). Called when the game remakes its targets (a DLSS mode or resolution change in its menu) and
 // when our own sizes change (the headset menu's focus density and Focus views mode). Pipelines, constants buffers,
 // view slots of single resources, the game's view records and the bindless block's place stay.
 // Under focus.lock: our records of the game's views (target views, shader views, its 3D textures) whose resource the
@@ -1005,7 +1005,7 @@ void focus_rebuild(const char* why) {
     focus.fogMade = focus.fogHistoryValid = focus.fogReady = focus.fogMissLogged = focus.fogResampleViews = false;
     focus.uavBaseIndex = focus.fogUavFirst = 0;
     // ACE's grid descriptions are read again from its current grids: kept, our grids were made from the old ones with
-    // no current voxelGrid0 / 1 found, and the resampling fog never started (settings2 run 2026-12-06 08:40:50: "our
+    // no current voxelGrid0 / 1 found, and the resampling fog never started (settings2 run "our
     // grids" logged, no "resampling" line, fog 0.00 until the next rebuild).
     focus.gameGridDesc = focus.gameHistoryDesc = D3D12_RESOURCE_DESC{};
     // shadow
@@ -1153,7 +1153,7 @@ bool add_twin(const ViewInfo& v, const Stream* s) {
 
 // Under focus.lock: twins of a game target the OIT composite reads, made from a target view of it we saw. After a live
 // settings change the per-eye transparents list that made them at the start may not come back for a long time or at
-// all (settings6 run 2026-12-06 11:01: made once at 11:01:12, never after three rebuilds; OIT composites 0.00 to the
+// all (settings6 run made once at 11:01:12, never after three rebuilds; OIT composites 0.00 to the
 // end). The composite needs them at once: our per-eye replays draw into them when ACE's transparents come, the
 // composite of cleared twins changes nothing until then.
 bool focus_oit_twins(ID3D12Resource* game) {
@@ -1312,7 +1312,7 @@ bool focus_prepare(const Stream& s) {
     // Everything of ours goes, not only that target's twins. Our resolves, antialiasing, refraction copy, previous-frame
     // colour, depth fade copy and the bindless views of them were all made for the old sample count, and each only
     // checks its own source: retiring the twins alone left them naming freed or mismatched resources (2.0.0 user log
-    // 2026-12-04 22:51, 8x -> 4x while driving: msaaColor and msaaDepth twins swapped 6 s apart, then one of our lists'
+    // 8x -> 4x while driving: msaaColor and msaaDepth twins swapped 6 s apart, then one of our lists'
     // Close failed with E_INVALIDARG and the device was removed). The rebuild is the path every resolution and DLSS
     // mode change already takes.
     if (!msaaSwitch.name.empty()) {
@@ -1492,7 +1492,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     static std::atomic<bool> depthFadeLogged{false};
     // Without MSAA: our copy of the opaque focus depth (replay_transparents.cpp, at the blur); before it, the game's
     // index stayed, and the spray's depth fade compared against ACE's eye depth read at focus coordinates: the spray cut
-    // away around cars and the wiper somewhere else, a darker copy of them (2026-12-02, ace-glass1 steps 1, 7, 10).
+    // away around cars and the wiper somewhere else, a darker copy of them (ace-glass1 steps 1, 7, 10).
     const bool fadeOn = focus.settings.depthFade && !(liveDiag.load(std::memory_order_relaxed) & 1);
     const uint32_t sceneDepthSrv =
         fadeOn && focus.resolvedDepth && focus.resolveReady && !focus.resolveBroken &&
@@ -1698,7 +1698,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     // per-eye lists (transparents, the particles' OIT lists) draw from the same command buffer, but their commands are
     // counted by other culling dispatches we don't replay: in our buffer they keep the template's zero instances.
     // Pointed at ours, every instanced draw of a per-eye list came out empty in the focus views: no spray, no rain,
-    // no fence panels or crowd (RenderDoc capture 2026-11-23: 5,397 + 468 instances in ACE's eyes, 0 in the focus
+    // no fence panels or crowd (RenderDoc capture 5,397 + 468 instances in ACE's eyes, 0 in the focus
     // views), and they flashed back on the frames our culling wasn't ready. So a per-eye list keeps ACE's own buffers.
     if (!mono && cull.use.load(std::memory_order_relaxed) &&
         cull.readyFrame.load(std::memory_order_relaxed) == focus.frame.load(std::memory_order_relaxed)) {

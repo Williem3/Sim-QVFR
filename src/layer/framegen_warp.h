@@ -49,7 +49,7 @@ struct FramegenWarpSettings {
     // The head's motion to the generated slot drawn by the warp itself (its turn, and its move with depth) and the slot's
     // predicted pose submitted (framegen_head=1); off by default: frame N's pose submitted, the runtime reprojects. On,
     // fast head turns brought patches of wrong content (the band out of frame N's view stretched, the move with one depth
-    // across near/far edges): framegen15-16 runs, gone with it off (framegen16-headoff), the body shift on head turns not
+    // across near/far edges): framegen15-16 runs, gone with it off, the body shift on head turns not
     // back either. Kept for a re-do (per-side depth edges, a better out-of-view fill, the cover's prediction capped).
     bool head = false;
     // The push's fraction from the game's own frame timing (its frame starts: what its simulation advanced), held to
@@ -79,7 +79,7 @@ struct FramegenWarpSettings {
     // (nothing held), 1-255 a texel held fully where its byte has one of these bits (a one-texel bilinear feather, no
     // partial values blended in), kWarpReactiveThresholdMode the old threshold on its value (reactiveThreshold). ACE's
     // DLSS bias mask post_process_flags is a flags texture: read as a value, a flag like 0x20 gave a hold of 0.125,
-    // frame N's pixel blended with the warped one (the ace-framegen3 run's double image on a rain-covered windshield).
+    // frame N's pixel blended with the warped one (double image on a rain-covered windshield).
     // kWarpReactiveBitsUnset (the key not in the ini): the game's mod's default (FramegenView::reactiveBits: ACE's 0xff,
     // any flag held: its dash screens, side cameras and mirror), else the core's, off (warp_reactive_bits_effective).
     int reactiveBits = -2;  // kWarpReactiveBitsUnset
@@ -162,7 +162,7 @@ inline void warp_head_removal_scale(int mode, float& sx, float& sy) {
     }
 }
 
-// framegen_sweep=1 (a test, ace-framegen6c): frame generation off and on, the glass hold off and on, kWarpSweepSteps
+// framegen_sweep=1 (a test): frame generation off and on, the glass hold off and on, kWarpSweepSteps
 // steps of framegen_sweep_seconds each from the first stats window with eyes warped; then step 2's settings again
 // ("sweep done"). Head removal as made and the soft blend on in every step. Step k (1-based): 1 and 4 frame generation
 // off (real frames only, the game at its own rate: FramegenBlock::SweepOff); 2 and 5 on, framegen_glass_mode 0 (the
@@ -172,7 +172,7 @@ inline void warp_head_removal_scale(int mode, float& sx, float& sy) {
 // framegen_sweep's kinds: 1 (ace-framegen-trim1) the trims' A/B (FramegenWarpSettings::trimCounts and the rest): step 1
 // and 4 every trim on, 2 and 5 every trim off (the work as ace-framegen-final2 did it), 3 and 6 frame generation off (the
 // game's own GPU time, the baseline the slot's cost is read against); no automatic capture (its dump would stall a step);
-// done: the ini's trims again. 2 the glass sweep above (ace-framegen6c).
+// done: the ini's trims again. 2 the glass sweep above.
 // 3 (ace-framegen-trim2) Automatic 2x's settings (warp_sweep_auto_step), kWarpSweepAutoSteps steps, Automatic on
 // throughout; no capture; done: the ini's settings again.
 inline constexpr int kWarpSweepTrims = 1, kWarpSweepGlass = 2, kWarpSweepAutomatic = 3;
@@ -388,7 +388,7 @@ inline constexpr float kWarpHeadCheckNearM = 1.5f, kWarpHeadCheckFarM = 20.0f;
 // (`opaque`), 0-1: the largest channel's change over the brighter of the two (scale-free: the same in a dark tunnel and
 // in the sun; a constant exposure between them would show everywhere as the same value: the log's mean says so). Those
 // pixels don't move with the vectors (the opaque scene's): warped, the drops and the reflection are dragged with the
-// track behind the glass, a second shifted copy in blocks of the vectors' texels (ace-framegen4).
+// track behind the glass, a second shifted copy in blocks of the vectors' texels.
 inline float warp_glass_value(const float (&composed)[3], const float (&opaque)[3]) {
     float d = 0, c = 0, o = 0;
     for (int i = 0; i < 3; ++i) {
@@ -658,7 +658,7 @@ inline constexpr int kWarpIterations = 3;
 // A push this short: the pixel stays (the gather from q stays at q). A hundredth of a pixel: the read at q and at q
 // moved by this are the same, so there is no edge where it starts. (0.05 px with the colour check from 1 px drew an oval
 // about the point driven towards, where the far road and the sky move less than that: frame N's own pixels inside, the
-// warped and checked ones outside; the 2026-12-01 debug runs, untinted ovals on the road ahead.)
+// warped and checked ones outside; debug runs, untinted ovals on the road ahead.)
 inline constexpr float kWarpStill = 0.01f;
 
 struct Vec2 {
@@ -899,7 +899,7 @@ inline Vec2 warp_head_vector(const WarpHead& hm, const float (&tan)[4], float w,
 // - push_ps, at the vectors' own size (one per view: the outer view's, and the focus view's): each texel's push in the
 //   output's pixels (the vectors scaled, against them, by this slot's fraction, clamped to the limit). No dilation: a
 //   nearer surface's push spread over its neighbours froze a strip of the world beside the cockpit's frame in the
-//   generated frames (framegen8: windscreen and door window edges pulsing at the game's rate).
+//   generated frames (windscreen and door window edges pulsing at the game's rate).
 // - ps, over the eye's output. Where the view's four taps hold two surfaces (an edge: the farthest over the nearest by
 //   the suppression's depth ratio), each moves with its own push: the farther surface read where it came from, the
 //   nearer over it by its coverage where it came from (a still cockpit keeps its edge, the world beside it moves on in

@@ -140,7 +140,7 @@ void dump_pass(int e, ID3D11View* game, ID3D11View* twin, const char* kind, UINT
                   "| eye %.4f | %.4f; the block that differs most %d,%d of %dx%d (%.0f%% of its points)%s",
                   pass, kind, a, b, e, target.id, static_cast<int>(d.Format), share * 100, was, sumF / static_cast<double>(n),
                   sumE / static_cast<double>(n), wx, wy, kBlocks, kBlocks, worst * 100, marked ? "  <-- MARKED" : "");
-    // (images also of the resampled passes that differ at all: 2026-11-27, the reflections' filtered image under the
+    // (images also of the resampled passes that differ at all: the reflections' filtered image under the
     // reflection pass, 98% overall but the place that matters unseen)
     if (!marked && !(kind[0] == 'r' && share < 0.995))
         return;
@@ -282,7 +282,7 @@ void light_gate() {
         simqvfr::logf("acc api focus: light gate frame %llu: %d booked target(s) got their twin at the gate (made after "
                       "the base pass was booked: MVR)", static_cast<unsigned long long>(fs.frame), found);
     stage_gate();
-    // (2026-12-03 run: 6 gate frames reached here and none measured: with MVR the base pass is drawn two-eye and the
+    // (6 gate frames reached here and none measured: with MVR the base pass is drawn two-eye and the
     // targets were booked only by the per-eye base redraw, which MVR leaves out; now booked by the MVR draw too)
     if (!eyeTargets[0] || !twinTargets[0]) {
         if (lightSkips < 6 || lightSkips % 20 == 0)
@@ -332,7 +332,7 @@ void light_gate() {
         const int bw = (focusW + kBlock - 1) / kBlock, bh = (focusH + kBlock - 1) / kBlock;
         std::vector<float> blockF(static_cast<size_t>(bw) * bh * 3, 0.0f), blockE(blockF.size(), 0.0f);
         std::vector<int> blockN(static_cast<size_t>(bw) * bh, 0);
-        // The flip check (contact shadows, 2026-11-16): on the old views4 path the box showed regions lit in one view and
+        // The flip check (contact shadows): on the old views4 path the box showed regions lit in one view and
         // shadowed in the other (a sunlit strip on the dash shadowed inside the box, lit just outside) that the 32-pixel
         // means passed. 16-pixel blocks' brightness, a block flipped where one view's is over twice the other's, and the
         // largest connected region of flipped blocks one way: a shadow edge a pixel off makes thin lines, a flip areas.
@@ -505,7 +505,7 @@ void light_gate() {
                 c = std::isalnum(static_cast<unsigned char>(c)) ? static_cast<char>(std::tolower(static_cast<unsigned char>(c))) : '-';
             // focus | the eye at the same points, at the focus view's size (the lit scene colour, before post) | the
             // brightness ratio (grey 1:1, the focus brighter: yellow, darker: blue, by 32-pixel block)
-            wchar_t cropNo[8];  // (numbered by the crops taken, not the stage's gate: acccpu3b's overwrote 8 of 12)
+            wchar_t cropNo[8];  // (numbered by the crops taken, not the stage's gate: a test run's crops overwrote 8 of 12)
             swprintf_s(cropNo, L"%03u", lightCropsTaken);
             save_panels(L"acc-light-crop-" + std::wstring(cropNo) + L"-gate" + std::to_wstring(gatesTaken) + L"-eye" +
                             std::to_wstring(e) + L"-" +
@@ -632,7 +632,7 @@ uint64_t dlaaCopiedSeq = 0;  // ACC's last DLSS evaluation whose output twin got
 unsigned toneProbeLogs = 0;
 
 // Periphery DLAA: ACC evaluates DLSS once per eye (its colour subrect at 0 or at the right eye's x), each into a texture
-// of its own from a pool (2026-11-24 12:04: the textures change from frame to frame), and its post chain reads that
+// of its own from a pool (the textures change from frame to frame), and its post chain reads that
 // texture, drawn again from its twin: each new evaluation's output twin takes its eye's focus DLAA image, once our
 // DLAA has run this frame. Called from the observers (the evaluation itself is inside NGX).
 void copy_dlaa_into_outputs(ID3D11DeviceContext* context) {
@@ -778,7 +778,7 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
         dump_texture(frameColourTwin.Get(), "focus-colour");
         dump_texture(twinDepth.Get(), "focus-depth");
         // Each eye's HZB (mip 0) and its focus twin, with the eye the code took it for (the orange block on first
-        // load: both HZBs were taken for the right eye's at a 40% launch until a rebuild, 2026-11-25 analysis).
+        // load: both HZBs were taken for the right eye's at a 40% launch until a rebuild).
         int hzbN = 0;
         for (const auto& [res, eyeOf] : mipTwinEye) {
             const std::string tag = "hzb" + std::to_string(hzbN++) + "-eye" + std::to_string(eyeOf);

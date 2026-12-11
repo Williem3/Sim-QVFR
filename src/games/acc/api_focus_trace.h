@@ -18,7 +18,7 @@ namespace acc::focus_trace {
 extern bool on;  // this session (api_focus_start, from api_focus_config's [experiment] acc_settings_trace)
 
 // api_focus_config: [experiment] acc_settings_trace and acc_settings_steps, kept for every session of the process (ACC
-// ends its first OpenXR session and makes another: 2026-12-02 06:59:43, the trace's start in the second session must
+// ends its first OpenXR session and makes another: the trace's start in the second session must
 // see the key again; api_focus_config runs once).
 void configure(const wchar_t* ini);
 void start();  // api_focus_start (under api_focus/state.cpp's mutex): the settings snapshot, the step script loaded
@@ -54,7 +54,7 @@ void scene_end(int rule);            // the scene's end, by which rule (pass_cla
 void tallest(ID3D11View* target);   // a target after the base pass (the scene's end not seen: how tall they got)
 bool census_wanted(uint64_t frame);  // census_frame: a capture frame
 
-// Phase 6 (accset5). The picture probe's sample (api_focus_atlas, once a second): the window's picture lines.
+// Phase 6. The picture probe's sample (api_focus_atlas, once a second): the window's picture lines.
 void picture_sample(const settings_trace::PictureSample& s);
 // The step pictures asked for (a step's capture with the fixes ON or OFF): true once per request, with the file names'
 // lead ("launch1-step2-fixesON") and whether the mirror View's image goes with them (a Mirrors step).

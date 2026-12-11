@@ -2,7 +2,7 @@
 // hooks (games/lmu/mvr_pass_cars.h: an inline MinHook detour on the immediate context's function, a handler that compares
 // the context and the resource, then calls the original) costs per call over the plain call. Map and Unmap of a dynamic
 // constant buffer on a WARP device, in interleaved blocks hooked and not; the difference per call, and for the ~34,000
-// calls of the car hooks per frame in LMU's traffic (race 2026-11-16). WARP's own Map is far dearer than a GPU driver's,
+// calls of the car hooks per frame in LMU's traffic (race ). WARP's own Map is far dearer than a GPU driver's,
 // so only the difference means anything.
 #include <windows.h>
 #include <d3d11.h>

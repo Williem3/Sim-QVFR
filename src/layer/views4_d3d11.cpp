@@ -186,7 +186,7 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
 // The showcase's Stock (quad/showcase.h): after kStockIdleFrames frames of the eyes submitted as they are, the output
 // chain is let go, and v4d3d11_resources makes it again at the first composition back. Left alone while Stock shows,
 // Windows pages it out to make room for the native-size eyes and back in at the switch: a 5 s freeze on a 16 GB card at
-// native-size targets (2026-11-17).
+// native-size targets.
 constexpr int kStockIdleFrames = 8;  // the runtime is surely done with the chain's last image
 int stockIdleFrames = 0;
 void v4d3d11_release_for_stock() {
@@ -391,7 +391,7 @@ void v4d3d11_game_image(const XrCompositionLayerProjection* proj, const Views4La
 namespace {
 
 // Native quad views: the outline this far in from the focus box's edge (its share of the box, inside_box), past the
-// strip the runtime fades into the eyes (Pimax: the outermost lines hardly showed, 2026-11-09).
+// strip the runtime fades into the eyes (Pimax: the outermost lines hardly showed).
 constexpr float kNativeOutlineInset = 0.05f;
 
 // Native quad views: each eye's focus image over the runtime's focus view `region` (tangents, eye frame) for a box of
@@ -449,7 +449,7 @@ void v4d3d11_region_note() {
 // it matches the graded focus views; `*graded` says whether it was, the focus views graded only then.
 // `own` (focus_layer on eye columns, ACC): the periphery always copied into the chain, padded or not, so the runtime
 // never reads the game's image around it (the focus views sit right below the outer views there: a reprojected frame
-// showed them creeping up from the bottom, 2026-12-09).
+// showed them creeping up from the bottom).
 bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<XrCompositionLayerProjectionView>& copy,
                            ID3D11Device* device, const float (*grade)[3] = nullptr, bool* graded = nullptr,
                            bool own = false) {
@@ -745,7 +745,7 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     // a projection layer's views 2-3), the periphery blended into their edge by the feather and the outline drawn
     // kNativeOutlineInset in from it (FocusLayerPS); otherwise the feather in alpha.
     // focus_layer: opaque too, the feather blended here in linear light as the composed picture does (FocusLayerPS's
-    // viewTan.x 1), so the runtime's alpha blend (sRGB-encoded on some: a pale ring around the focus, Pimax 2026-12-09)
+    // viewTan.x 1), so the runtime's alpha blend (sRGB-encoded on some: a pale ring around the focus, Pimax )
     // never touches it; the layer's edge is the periphery's own texels, under which the periphery layer shows the same.
     EyeComposition drawn[2] = {eyes[0], eyes[1]};
     const int alphaMode = experiment.focusLayerAlpha.load(std::memory_order_relaxed);

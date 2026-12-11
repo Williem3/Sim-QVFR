@@ -521,7 +521,7 @@ int SIM_QVFR_TEST_MAIN() {
                                              static_cast<double>(w.focus.width) * w.focus.height)) < 1 &&
                   w.saved < 0,
               "readouts: views shrink with the clamped eye; more pixels than the runtime shows as negative saved");
-        // A Varjo XR-4 (2026-11-19 report): the maximum is the native width, 4148. ACE's double-wide target halves it, so
+        // A Varjo XR-4: the maximum is the native width, 4148. ACE's double-wide target halves it, so
         // a 30% periphery and a 20% box at 100% fill it exactly and anything more is too large; LMU offers each view as an
         // image of its own (the focus view beside its eye), so the same settings leave room up to about a 50% periphery.
         {

@@ -49,7 +49,7 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.fog = static_cast<int>(read_uint(ini, L"replay_fog", api * 2));
     // The OIT composite makes its inputs' twins itself when no list made them since a rebuild (7aa8bf7e). On: with
     // forgotten view records held until the GPU is past them (b380ba1f), 4 live applies incl. the main menu ran clean
-    // with fog and OIT at 1.00 every window (settings8-oit run 2026-12-06 11:41; glass fine in the headset). 0 turns
+    // with fog and OIT at 1.00 every window (settings8-oit run; glass fine in the headset). 0 turns
     // it off (transparents then wait for ACE's own per-eye OIT list to come back after a settings change).
     f.oitOwnTwins = read_uint(ini, L"replay_oit_own_twins", 1) != 0;
     f.shadows = static_cast<int>(read_uint(ini, L"replay_shadows", api));
@@ -117,7 +117,7 @@ public:
             const double jitterX = std::clamp(read_uint(ini, L"replay_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0;
             const bool dlaa = read_uint(ini, L"replay_dlss_periphery_dlaa", 0) != 0;
             // A live eye preset change remakes ACE's feature only with replay_dlss_eye_remake=1 (a remade K feature
-            // smeared the right eye, 2026-11-24); otherwise it applies when ACE next makes its DLSS.
+            // smeared the right eye); otherwise it applies when ACE next makes its DLSS.
             const bool remake = read_uint(ini, L"replay_dlss_eye_remake", 0) != 0;
             simqvfr::focus_ngx::set_options(static_cast<float>(jitterX), dlaa, remake);
             // ACE draws the right eye's vertical jitter the other way round from the one its velocity packing and NGX
@@ -128,7 +128,7 @@ public:
                 read_uint(ini, L"replay_dlss_right_jitter_y_flip", simqvfr::ace_single_pass_stereo_is_setting() ? 0 : 1) != 0;
             simqvfr::replay_probe_set_right_jitter_flip(flipY);
             // The right eye's DLSS from inputs of its own at x 0: preset K smeared the right eye read at x 778 of ACE's
-            // double-wide targets (2026-11-24, test 9).
+            // double-wide targets (test 9).
             const bool ownInputs = read_uint(ini, L"replay_dlss_right_own_inputs", 1) != 0;
             simqvfr::focus_ngx::set_right_own_inputs(ownInputs);
             simqvfr::logf("experiment: API path DLSS: the right eye's DLSS %s",

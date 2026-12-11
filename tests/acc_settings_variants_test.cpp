@@ -72,7 +72,7 @@ const Variant kVariants[] = {
     {"room-fxaa-250x40", "no DLSS, the layer's room: periphery 320x240 (250%), focus 31x24 (40%)"},
     // FSR (ACC's own, DLSS off): its eyes drawn at FSR's render size, tone-mapped there, upscaled by a compute pass to
     // the size offered (the left eye into a texture of its own, the right into a pair-wide one at x = the eye), then
-    // sharpened into the final image two eyes wide with no gap (accset2 capture 26888 passes 1231-1234, 1264-1267)
+    // sharpened into the final image two eyes wide with no gap
     {"room-fsr-quality", "no DLSS, FSR at 67%: the layer's room, eyes rendered at 67% of the offer, upscaled and sharpened"},
     {"room-fsr-performance", "no DLSS, FSR at 50%: the layer's room, eyes rendered at 50% of the offer, upscaled and sharpened"},
     // The real FSR's EASU constants (AMD's FsrEasuConOffset: con0 = the input viewport over the
@@ -84,12 +84,12 @@ const Variant kVariants[] = {
     {"room-fsr-ratios-nouv", "no DLSS, FSR at 67% with the real EASU constants, acc_cut_uv_rewrite off (the break)"},
     {"room-fxaa-uvrect", "no DLSS, the room, each eye's tone pass clamping to its UV rectangle, acc_cut_uv_rewrite on"},
     {"room-fxaa-uvrect-nouv", "no DLSS, the room, the tone pass clamping to its UV rectangle, acc_cut_uv_rewrite off (the break)"},
-    // Phase 7 (accset6): FSR at accset5's own proportions (room 4.02 at FSR's 67%: the focus pair 1.9 peripheries wide),
+    // Phase 7: FSR at a test run's own proportions (room 4.02 at FSR's 67%: the focus pair 1.9 peripheries wide),
     // the rest of the eye targets filled with a marker colour each frame (the eyes handed over must hold none of it)
     {"room-fsr-ratios-real", "FSR 67%, the room at 4.02 (accset5's), marker colour outside the drawn eye, acc_cut_uv_rewrite on"},
     {"room-fsr-ratios-real-nouv", "FSR 67%, the room at 4.02, marker colour outside the drawn eye, acc_cut_uv_rewrite off"},
     // ACC's mirror at its lowest quality: its View drawn on alternate frames into the eye depth and left bound in the
-    // pixel stage while the main view's depth-only prepass runs (accset5 launch 1 step 3), with acc_mirror_stale_view on
+    // pixel stage while the main view's depth-only prepass runs, with acc_mirror_stale_view on
     // and off
     {"mirror-stale", "a mirror View on alternate frames left in the pixel stage over the prepass, acc_mirror_stale_view on"},
     {"mirror-stale-nofix", "a mirror View on alternate frames left in the pixel stage over the prepass, acc_mirror_stale_view off"},
@@ -303,7 +303,7 @@ int run_variant(const std::string& name, bool fixesOff) {
     const bool noGapFinal = name == "taa-no-gap" || name == "room-taa",
                room = name.rfind("room-", 0) == 0 && name.find("-noroom") == std::string::npos;
     float peripheryW = 128, peripheryH = 96, focusW = 78, focusH = 60;
-    const bool realRoom = name.find("-real") != std::string::npos;  // (accset5's room 4.02 at FSR's 67%)
+    const bool realRoom = name.find("-real") != std::string::npos;  // (a test run's room 4.02 at FSR's 67%)
     if (realRoom) {
         focusW = 246;
         focusH = 184;
@@ -412,7 +412,7 @@ int run_variant(const std::string& name, bool fixesOff) {
         std::printf("SETUP api_focus_start failed\n");
         return 3;
     }
-    // ACC's own way (2026-12-02 06:59:43): its first OpenXR session ends and another starts; the trace stays on (it went
+    // ACC's own way: its first OpenXR session ends and another starts; the trace stays on (it went
     // off for the whole second session of the real run, its keys cleared at the first session's end)
     acc::api_focus_stop();
     const bool keptAfterStop = acc::focus_trace::wanted_for_test();
@@ -1280,7 +1280,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     check(nouvDiffers, tag + ": without acc_cut_uv_rewrite an eye differs from the run without the room (the "
                                              "rig shows the break it fixes)");
             }
-            // phase 7: FSR at accset5's room: no marker pixel in the eyes with the rewrite, some without it
+            // phase 7: FSR at a test run's room: no marker pixel in the eyes with the rewrite, some without it
             if (std::strstr(v.name, "-real") && !off) {
                 const std::vector<std::string> m0 = lines_with(r.out, "ATLASMARKER0 "), m1 = lines_with(r.out, "ATLASMARKER1 ");
                 const unsigned a0 = m0.empty() ? 99999u : static_cast<unsigned>(std::atoi(m0[0].c_str())),

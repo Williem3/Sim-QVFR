@@ -8,7 +8,7 @@ namespace simqvfr {
 
 // The immediate context's state the module's draws and NGX's evaluation may change, read before the work and put back
 // after it, call by call. (Not a context state swap, ID3D11DeviceContext1::SwapDeviceContextState: in the run of
-// 2026-11-10 15:53 the multi-view pass tracker then saw each eye pass end right after its resolve and no focus view
+// The multi-view pass tracker then saw each eye pass end right after its resolve and no focus view
 // was made.) Everything here happens inside the caller's window, in which its hooks pass calls through.
 class StateGuard {
 public:

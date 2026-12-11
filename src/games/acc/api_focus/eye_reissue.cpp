@@ -279,7 +279,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     context->PSGetShaderResources(0, kSrvSlots, srvs);
     // A pass tracing through the eye's screen (UE's screen-space reflections: it reads the eye's HZB and the previous
     // frame's upscaled colour, a texture taller than the eye targets). Traced inside the focus view alone, a ray that
-    // leaves the box finds nothing and the reflection is lost (2026-11-15 13:20, the garage: the focus views'
+    // leaves the box finds nothing and the reflection is lost (the garage: the focus views'
     // reflections 30% weaker than the eyes', scene colour 3% darker). So its pixel shader works in the EYE's screen:
     // the eye's View laid out around the focus view, the eye's own parameters and the eye's own HZB; what it reads at
     // its own pixel (depth, the GBuffer) and what it writes are the focus view's twins.
@@ -406,7 +406,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                           dsv ? ", on depth" : "", drawBox.toClipAt, drawBox.fromSvAt, r.a, r.b, r.c, r.d);
         }
     }
-    // ACC without DLSS (2026-11-23 capture acc_nodlss_frame2329: eyes rendered at the output size): its whole post chain
+    // ACC without DLSS (eyes rendered at the output size): its whole post chain
     // runs at the eye's size, so the per-eye passes drawn again include its tone mapping, into a twin of the eye's
     // 8-bit target. That pass (the eye's rectangle, one 8-bit target, no depth, a 3D colour table among its inputs) is
     // the focus view's final image when the layer composes.
@@ -432,7 +432,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     }
     const pc::Verdict toneVerdict = pc::tone_like(toneFacts, focus_trace::on);
     const bool toneLike = toneVerdict.yes;
-    // An eye's second tone pass in a frame, counted (the trace's cost line; 2026-12-02 FSR: two a frame per eye, the
+    // An eye's second tone pass in a frame, counted (the trace's cost line; FSR: two a frame per eye, the
     // second ACC's FXAA over the tone pass's image, refused above by acc_tone_single_claim's input test). Not refused by
     // order: the first isn't always the tone mapper (acc_api_focus_test's frame has another before it).
     if (toneLike && e >= 0 && e < 2) {
@@ -444,7 +444,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         focus_trace::near_miss("toneLike", toneVerdict);
     // Drawn over the whole eye's screen: UE's tone mapper makes its vignette (and ACC its own in VR) from the pass's
     // screen position, so drawn over the focus view alone the focus view got a whole eye's vignette of its own
-    // (2026-11-23 17:18 dumps: the focus image 0.75 of the eye's at its border, 0.98 at its centre). The viewport is the
+    // (the focus image 0.75 of the eye's at its border, 0.98 at its centre). The viewport is the
     // eye at the focus view's density, laid around the focus view and cut to it; the pass's DrawRectangle then reads the
     // twins where the focus view is (its UV rule set here, everything else by the value map as before).
     bool eyeScreen = false;
@@ -455,7 +455,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         focus_to_eye_uv(e, sx, sy, bx, by);
         const double vw = focusW / sx, vh = focusH / sy, left = bx * vw, top = by * vh;
         // The pass's own size: its viewport (the eye's, or at periphery DLAA the DLSS output's: 1557x1250 for an eye
-        // drawn at 1556x1249, 2026-11-24 11:17); the rectangle's place 0 or the eye's.
+        // drawn at 1556x1249); the rectangle's place 0 or the eye's.
         const float W = nVp ? oldVp[0].Width : eyes[e].eyeSize[0], H = nVp ? oldVp[0].Height : eyes[e].eyeSize[1],
                     X = eyes[e].eyeRectMin[0], Y = eyes[e].eyeRectMin[1];
         for (int stage = 0; stage < 2 && !eyeScreen; ++stage)
@@ -467,10 +467,10 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                 const float* r = sh->second.floats.data();
                 // The rectangle at the eye's own place, or at 0 with the right eye's offset added in the pixel shader
                 // (X1 in its parameters, mapped to the focus pair's by the value map): then the UV rule leaves the
-                // offset out, or the right eye's colour is read past its slot (2026-11-24 11:32 / 12:04)
+                // offset out, or the right eye's colour is read past its slot
                 // (the right eye's place in ACC's own final image can be a few pixels off its View's: an eye drawn
                 // 1453 wide lies at 1453 in a 2907-wide final image while its View says 1456, the scene targets
-                // being 2912 wide; 2026-11-26, the right focus view darker with a vignette border of its own)
+                // being 2912 wide; the right focus view darker with a vignette border of its own)
                 if (pc::eye_screen_rect(r, W, H, X, Y, e)) {
                     const bool placed = std::fabs(r[6]) >= 0.5f;
                     eyeScreenRect[0] = r[6];
@@ -488,7 +488,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                     eyeScreen = true;
                 }
             }
-        // Why not (2026-11-26: with ACC's DLSS off one eye's tone pass went unrecognised every frame, its focus view
+        // Why not (with ACC's DLSS off one eye's tone pass went unrecognised every frame, its focus view
         // darker): each candidate buffer's first ten floats against what the rule wants, a few times per eye.
         static int whyLogged[2] = {};
         if (!eyeScreen && e >= 0 && e < 2 && whyLogged[e] < 3) {
@@ -527,7 +527,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     if (focus_trace::on && toneLike)  // (the trace: tone passes claimed per eye and frame, a second one a double claim)
         focus_trace::tone_claim("eye-size", e, nVp ? &oldVp[0] : nullptr, rtvs[0],
                                 config.toneEyeScreen ? (eyeScreen ? 1 : 0) : -1);
-    // UE's deferred directional light (2026-11-26 captures 11184/11975/12469, pass 49): a full-screen draw into scene
+    // UE's deferred directional light (captures 11184/11975/12469, pass 49): a full-screen draw into scene
     // colour that reads the eye's depth and this frame's shadow mask, and ray-marches its contact shadows in screen space
     // from the eye's depth: their length is scene depth x the View's ClipToView y (cb0[37].y), so with the focus View
     // (5x the zoom) they were a fifth of the eye's (the dash's shadow shallower), and marched in the focus screen alone
@@ -615,7 +615,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             for (size_t k = 5; k + 3 < src.size() && !at; ++k)
                 // (the bias the eye's own pixels: hw, or hw + the rectangle's origin when ACC drew the right eye at its
                 // View's place, 2182.5 = 726.5 + 1456 for eyes 1453 wide: its focus view went without the eye's
-                // vignette, darker with a border of its own, 2026-11-26 dumps 1232/5393)
+                // vignette, darker with a border of its own)
                 if (is(src[k], hw) && is(src[k + 1], -hh) &&
                     (is(src[k + 2], hw) || std::fabs(src[k + 2] - (hw + eyeScreenRect[0])) < 0.5) &&
                     (is(src[k + 3], hh) || std::fabs(src[k + 3] - (hh + eyeScreenRect[1])) < 0.5) &&
@@ -634,7 +634,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             f[at + 1] = static_cast<float>(-vh / 2);
             // (the rectangle's own x offset, as rectUv: at the slot's place when ACC drew it at the eye's place, at 0
             // when the right eye's pass works from its own image's origin; the right view's vignette was taken far to
-            // the left, 2026-11-25 analysis of dump 7974)
+            // the left)
             f[at + 2] = static_cast<float>(vw / 2 + drawBox.rectUv[2]);
             f[at + 3] = static_cast<float>(vh / 2 + eyeScreenView[1]);
             const UINT bytes = static_cast<UINT>(f.size() * 4);
@@ -667,7 +667,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                 continue;
             // and the eye's previous frame (ACC's DLSS output at periphery DLAA, the eye's size: its twin holds the focus
             // views' images laid out as ours, or nothing yet in the scene's set): the eye's, through the clip remap as
-            // before (2026-11-24 13:30 dumps: the focus view's reflections 40% brighter than the eye's at DLAA)
+            // before (the focus view's reflections 40% brighter than the eye's at DLAA)
             if (periphery_dlaa_is_output(r.Get()))
                 continue;
         }
@@ -957,7 +957,7 @@ constexpr int kCsSrvSlots = 32, kCsUavSlots = 8;
 
 // A per-eye dispatch (one eye's View, every UAV of the eye pair's or half size): dispatched again for that eye's focus
 // view, its groups scaled by the focus/eye size (8x8 groups over 3462x2781 = 433x348 -> 195x157 over 1558x1251).
-// A dispatch with no View building an eye's HZB (2026-11-15 10:39 census): every UAV a 2D texture of neither eye-pair
+// A dispatch with no View building an eye's HZB: every UAV a 2D texture of neither eye-pair
 // size, reading an HZB already known (its later mips: that HZB's eye) or the eye depth (its first mip: the eye from the
 // view's UV maximum in its parameters, (X1+W)/BW for eye 1, W/BW for eye 0). Its UAV textures are marked as that eye's
 // HZB (twinned at their own size and mips). -1: not one.
@@ -1000,7 +1000,7 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
     if (e < 0 && readsEyeDepth) {
         // The view's UV maximum, as it is or half a texel in (UE's InputViewportMaxBound). The pass's own parameters
         // are the buffer's first floats; the rest of a pooled 4096-byte buffer is whatever a pass before it left
-        // (2026-11-15 10:54: both eyes' HZBs were taken for eye 1's from such a leftover), so those decide, and the
+        // (both eyes' HZBs were taken for eye 1's from such a leftover), so those decide, and the
         // whole buffer only when they don't.
         const double bw = eyeBuffer[0], end1 = eyes[1].eyeRectMin[0] + eyes[1].eyeSize[0], end0 = eyes[0].eyeSize[0];
         const auto is = [](float f, double v) { return std::fabs(f - v) <= 2e-6 * v; };
@@ -1013,7 +1013,7 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
                 const size_t n = std::min(reach, s->second.floats.size());
                 // When the right eye ends exactly at the targets' edge (a 40% launch: (2076 + 2076) / 4152), its UV
                 // maximum is 1.0, a value found in many buffers: it says nothing (both eyes' HZBs were taken for eye
-                // 1's on first load at 40%, until a rebuild; 2026-11-25 analysis of the orange block).
+                // 1's on first load at 40%, until a rebuild).
                 const bool roundEnd1 = std::fabs(end1 / bw - 1.0) < 1e-9;
                 for (size_t i = 0; i < n; ++i) {
                     const float f = s->second.floats[i];
@@ -1051,7 +1051,7 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
             hzbSize[1] = d.Height;
             // The focus pair's HZB sits in its twin at half its size: a pair too big for the main HZB (the largest
             // chain: ACC has smaller ones too, 512x512, whose consumers work at their own scale) is made again within
-            // it, once per size of it (focus_for's sizing). (2026-11-28: the small chain taken for it remade the focus
+            // it, once per size of it (focus_for's sizing). (the small chain taken for it remade the focus
             // views every frame.)
             if (d.Width * d.Height > mainHzb[0] * mainHzb[1]) {
                 mainHzb[0] = d.Width;
@@ -1160,7 +1160,7 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
             }
         // The eye's own output is read after ACC's dispatch has written it (pendingFilter, on_dispatch_after_cut):
         // resampled here, before it, the focus views got an older frame's filter image from ACC's pool, displaced by
-        // the head's motion since (2026-11-27 dump 6006: the ambulance's reflection jumping with the head, left and
+        // the head's motion since (the ambulance's reflection jumping with the head, left and
         // right focus views apart). This frame's own inputs (the trace, the hybrid) are ready now.
         const bool readsOutput = !config.traceHybrid && !config.filterFromTrace;
         if (fed && readsOutput && trace_ready_for(e)) {

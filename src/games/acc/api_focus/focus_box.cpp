@@ -64,7 +64,7 @@ int focusW = 0, focusH = 0;  // each focus view as drawn (the twins), fixed at t
 // shown size: capOutW), the size they were made at; never swapped with the phases' sets (the cut's twins are the eyes'
 // targets' size, and a cut's set swapped in must not hide the capacity from focus_for's sizing). A live change within it keeps every twin and only moves what is drawn
 // (focus views smaller in the corner of the same textures, as UE's views in its rounded-up targets); past it, or for any
-// other new size (the HZB, ACC's output, our DLSS mode), everything is made again. 2026-11-28: each live step remade
+// other new size (the HZB, ACC's output, our DLSS mode), everything is made again. Each live step remade
 // ~2 GB of twins near the memory budget, a 0.1-0.6 s hitch.
 int capW = 0, capH = 0;
 
@@ -83,7 +83,7 @@ int focusPreset = 0;    // their NGX preset (0: its default)
 int wantScale = 100, wantPreset = 0;  // [dlss] focus_scale, focus_preset (api_focus_set_dlss: any thread, under `mutex`)
 
 // The mode taken: the asked one once it has held for kScaleSettleFrames (stepping through modes in the menu made every
-// twin again for each step, four times in half a second, and ACC's driver failed at 14:54, 2026-11-24).
+// twin again for each step, four times in half a second, and ACC's driver failed at 14:54).
 int settledScale = 100, lastAskedScale = 100;
 
 uint64_t askedScaleFrames = 0;
@@ -149,7 +149,7 @@ int effective_focus_scale() {
 bool acc_dlss_now() { return periphery_dlaa_sequence() != accEvalSeen; }
 
 // Eye e's own DLSS evaluated this frame: ACC runs each eye's motion vectors, DLSS and post chain in turn, so the right
-// eye's motion vectors come after the left eye's DLSS (2026-11-25 08:35 trace: drawn full size into the cut's eyes,
+// eye's motion vectors come after the left eye's DLSS (drawn full size into the cut's eyes,
 // the right eye smeared and went black).
 uint64_t accEyeSeen[2] = {0, 0};
 
@@ -157,7 +157,7 @@ bool acc_dlss_done(int e) { return periphery_dlaa_eye_sequence(e) != accEyeSeen[
 
 // R2's room (option B): before an eye's DLSS its passes work at its View's size (the output times the room, the cut
 // keeping the output's share in the corner); after it, ACC's post chain works at the output: the eye's geometry is
-// the output's from its DLSS evaluation on (2026-11-26 run 18:51: the tone pass at 0,0 2076x1667 into 4152x1667 for
+// the output's from its DLSS evaluation on (run 18:51: the tone pass at 0,0 2076x1667 into 4152x1667 for
 // an eye of 3633x2918 was no eye's, no focus view was composed). Put back at the next frame's start.
 double roomScale = 1;
 
@@ -322,7 +322,7 @@ EyeFocus* focus_for(const std::vector<float>& f) {
         // The room (room_plan.h): ACC's targets beside its eyes hold the pair as drawn, or the pair is drawn smaller to
         // fit, the focus views' DLSS (when it runs: ACC's DLSS on) bringing it back up to 3x; past that, or without our
         // DLSS, the shown size comes down with it (the focus density limited: the compositor scales the views to the
-        // box). Every setting keeps the room and multi-view rendering (2026-11-28: past a fixed 200% the room was
+        // box). Every setting keeps the room and multi-view rendering (past a fixed 200% the room was
         // dropped at a low periphery or a big box; densities go to 400%).
         roomFit = 1;
         {
@@ -334,7 +334,7 @@ EyeFocus* focus_for(const std::vector<float>& f) {
             in.bufferW = eyeBuffer[0];
             in.bufferH = eyeBuffer[1];
             // The eyes' output width (the cut's): from the eye's View once known; before it (the first sizing, at the
-            // session's first frames) ACC's output or its targets' share, not 0 (2026-11-28 run: the first focus views
+            // session's first frames) ACC's output or its targets' share, not 0 (the first focus views
             // made 3090 wide for a room that held 1542, made again a frame later at the heaviest moment).
             in.eyeOut = static_cast<int>(eyes[0].eyeSize[0] / roomScale + 0.5);
             if (in.eyeOut < 16)
@@ -483,7 +483,7 @@ void api_focus_set_fixation_aim(const float (&tan)[2], bool valid) {
 
 // This frame's fixation read (and a finished one taken in): in the left eye's rectangle along the gaze with no
 // convergence (the frame's aim), else at the left focus box's centre. The box centre moves with the distance found, so
-// read there the distance could chase itself at a depth edge (LMU, gazefix1 run 2026-11-30).
+// read there the distance could chase itself at a depth edge (LMU, gazefix1 ).
 void fixation_request() {
     if (!fixationOn)
         return;

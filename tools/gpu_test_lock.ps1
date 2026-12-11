@@ -1,6 +1,6 @@
 # One package (or test run) at a time on the GPU tests: a PC-wide lock around ctest's tests labelled gpu (CMakeLists.txt
 # SIM_QVFR_GPU_TESTS: every test that makes a D3D11/D3D12 device, WARP or hardware). Two packages side by side ran
-# their warp and framegen replays at once and each took 4-6x as long (accfg14, 2026-12-03: framegen_vectors_test past
+# their warp and framegen replays at once and each took 4-6x as long (framegen_vectors_test past
 # its 120 s timeout, warp_replay_test and framegen_test at 119.5 s, all three 20-30 s alone). Builds aren't locked.
 #   . tools\gpu_test_lock.ps1; Invoke-WithGpuTestLock { ctest ... -L gpu }
 #   powershell -File tools\gpu_test_lock.ps1 -Command "ctest --test-dir build -C Release -L gpu"   (a run of its own)

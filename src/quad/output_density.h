@@ -43,14 +43,14 @@ inline uint32_t output_eye_max_height(uint32_t maxH) { return output_image_max(m
 
 // Whether the output's eyes go into two slices of an array chain instead of side by side: when two native eyes don't
 // fit across the runtime's largest image. Varjo's is the native eye's own width (4148 for a 4148 eye), so side by side
-// each eye got half the native width and the headset showed it stretched (2026-11-27, a Varjo report: jaggy, low
+// each eye got half the native width and the headset showed it stretched (a Varjo report: jaggy, low
 // resolution). Elsewhere (SteamVR, Pimax, WMR: room for two) the chain stays side by side, as before.
 inline bool output_eyes_in_slices(uint32_t nativeW, uint32_t maxW) {
     return nativeW && 2ull * nativeW > output_image_max(maxW);
 }
 
 // The largest scale of the native eye: the output chain's largest eye (output_eye_max_width: half the runtime's
-// largest image across, both eyes side by side; before 2026-11-16 the whole width, and above ~158% of a 5190 px eye
+// largest image across, both eyes side by side; earlier the whole width, and above ~158% of a 5190 px eye
 // the chain came out wider than a texture can be and the right eye was broken; the whole width again with `slices`)
 // and [quad] output_density_max (percent; 100 = native, as before this). At least 1.
 inline double output_density_cap(uint32_t nativeW, uint32_t nativeH, uint32_t maxW, uint32_t maxH, int maxPercent,
@@ -81,7 +81,7 @@ inline double output_chain_scale(double scale, double cap) {
 // The largest output scale whose chain fits the video memory left: a chain of `images` images of a double-wide eye at
 // `scale` x (`nativeW` x `nativeH`), 4 bytes a pixel, counted twice (the runtime's copy of what it is handed), within
 // `headroom` bytes less `reserve` (the game's own growth, a focus view made again). In kOutputDensityStep steps, at least
-// 1 (the native chain is made whatever is left); `scale` itself when it fits. 2026-11-28: a 5190 px eye at 158% (a
+// 1 (the native chain is made whatever is left); `scale` itself when it fits. a 5190 px eye at 158% (a
 // 1.2 GB chain) beside ACC at 11.5 of 12.75 GB stopped the game for 30 s at its first composition.
 inline double output_vram_scale(double scale, uint32_t nativeW, uint32_t nativeH, uint32_t images, double headroom,
                                 double reserve) {

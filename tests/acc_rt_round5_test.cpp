@@ -44,7 +44,7 @@ int dirty_scalar(const uint32_t* a, const uint32_t* b, size_t n, size_t most, st
 
 int SIM_QVFR_TEST_MAIN(int, char**) {
     using namespace acc::rt;
-    // The phases (acccpu3): round 5 in all three; fog keep from phase 1; state once in phase 2
+    // The phases: round 5 in all three; fog keep from phase 1; state once in phase 2
     for (int ph = 0; ph < 3; ++ph)
         check(round5_phase(ph).cuts && round5_phase(ph).round5, "every phase runs the cuts and round 5");
     check(!round5_phase(0).fogKeep && !round5_phase(0).stateOnce, "phase 0 \"Round 5 (cut)\": fog keep and state once off");

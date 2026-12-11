@@ -37,9 +37,9 @@ unsigned slotDifferLogged = 0;
 std::unordered_map<ID3D11ShaderResourceView*, ID3D11Resource*> srvResource;  // a view's texture (not held)
 
 // [experiment] acc_rt_srv_exact (round 5, A.1; =0: round 4's srvResource above): the same answers from views HELD while
-// cached (rt::HeldCache), so a view's address can't be freed and given to another view while its entry answers: the
-// "a view's resource: the cache's X, the view's own Y" of acccpu1 (3.0% of record_lean's checks) can't happen. The
-// resource needs no hold of its own (the view holds it). Entries not used for 90 frames let go (srv_exact_trim).
+// cached (rt::HeldCache), so a view's address can't be freed and given to another view while its entry answers (a
+// cache of bare addresses once read a freed-and-remade view's old resource). The resource needs no hold of its own (the
+// view holds it). Entries not used for 90 frames let go (srv_exact_trim). (recon: acc/rt-cpu-rounds)
 rt::HeldCache<ID3D11ShaderResourceView, ID3D11Resource*> srvResourceHeld;
 
 rt::HeldCache<ID3D11ShaderResourceView, bool> srvIsFogHeld;

@@ -2,7 +2,7 @@
 // the game's TAA chain (scssoftware/corner.h CornerDlss), so with [dlss] on the launcher sets the game's anti-aliasing
 // to TAA before each launch, in the one file the game keeps it in: Documents\<game>\config.cfg, the line
 // `uset r_aa "<n>"` (0 off, 1-4 SMAA low, medium, high, ultra, 5 TAA, 6 SMAA + TAA: the order of the game's option list
-// in its executable, ATS and ETS2 1.62; read 2026-11-30). The profiles' config_local.cfg carry no r_aa (both games
+// in its executable, ATS and ETS2 1.62; read ). The profiles' config_local.cfg carry no r_aa (both games
 // checked), so one file covers every profile.
 //
 // Only that line's value changes: the rest of the file's bytes are kept as they are (CRLF, no BOM, the game's own

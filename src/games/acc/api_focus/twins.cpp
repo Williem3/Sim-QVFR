@@ -30,7 +30,7 @@ namespace api_focus_impl {
 
 // The eye pair's target size (the Views' BufferSize): the largest side-by-side pair seen. ACC also draws two-eye at
 // half size (3464x1392 targets, 1731x1391 per eye), and a half-size View taken for the left eye made its focus box
-// half size in some frames (2026-11-15 08:56).
+// half size in some frames.
 float eyeBuffer[2] = {0, 0};
 
 int cut_buffer_dim(int axis) { return static_cast<int>(eyeBuffer[axis] + 0.5f); }
@@ -44,7 +44,7 @@ bool acc_output_eye_size() {
 std::unordered_map<ID3D11Resource*, TwinTexture> twinTextures;
 
 // UE's HZB (one 2048x2048 R16F chain of 11 mips per eye, built by compute from the eye depth between the prepass and
-// the base pass, read by AO and SSR; 2026-11-15 10:39 census): game textures a per-eye dispatch with no View wrote,
+// the base pass, read by AO and SSR): game textures a per-eye dispatch with no View wrote,
 // twinned at their own size and mips (the focus view's HZB in their top-left, at the eye's 2:1 scale), with the eye
 // they belong to.
 PtrMap<ID3D11Resource*, int> mipTwinEye;
@@ -65,17 +65,17 @@ ID3D11Texture2D* twin_texture(ID3D11Resource* r) {
     bool full = std::fabs(static_cast<float>(d.Width) - eyeBuffer[0]) < 0.5f &&
                 std::fabs(static_cast<float>(d.Height) - eyeBuffer[1]) < 0.5f;
     // At periphery DLAA ACC's post chain also draws into output-pair targets, two eyes side by side with no gap
-    // (3114x1250 for 1557x1250 eyes in 3120x1252 eye targets, 2026-11-24 11:26 census): the eye pair's twin too.
+    // (3114x1250 for 1557x1250 eyes in 3120x1252 eye targets): the eye pair's twin too.
     if (!full && acc_output_eye_size()) {
         const PeripheryDlaaEval ev = periphery_dlaa_last_eval();
         full = ev.eyeOutput[0] && d.Width == 2 * ev.eyeOutput[0] && d.Height == ev.eyeOutput[1];
     }
     // Without periphery DLAA too (acc_tone_no_gap_target): ACC's final image at two eyes' width with no gap (AA at TAA:
-    // 6186x2484 for 3093x2484 eyes in 6192x2484 targets, 2026-12-02 accset2 capture 20327), from the eyes' own size.
+    // 6186x2484 for 3093x2484 eyes in 6192x2484 targets), from the eyes' own size.
     if (!full && fixToneNoGap.load(std::memory_order_relaxed) && eyes[0].valid)
         full = pc::no_gap_pair(d.Width, d.Height, eyes[0].eyeSize[0], eyes[0].eyeSize[1]);
     // UE's half-size targets (3464x1392 of 6928x2784) and the quarter and eighth ones (1732x696: ACC's AO works a
-    // level lower in the pits and the garage, 2026-11-15 13:14): the per-eye passes' lower-resolution work.
+    // level lower in the pits and the garage): the per-eye passes' lower-resolution work.
     int level = 0;
     for (int k = 1; k <= 3 && config.eyePasses && !level; ++k)
         if (std::fabs(static_cast<float>(d.Width << k) - eyeBuffer[0]) < 0.5f &&
@@ -147,7 +147,7 @@ V* twin_view_of(V* view, Map& map, Make make) {
     view->GetResource(&r);
     // Known: the twin as made (or none: material textures, shadow maps), without describing the texture again.
     // A view found with no twin is looked at again once ACC's output-pair targets are twinned (periphery DLAA): the right
-    // eye's tone pass target was first seen before ACC's first DLSS evaluation and kept no twin (2026-11-24 11:48).
+    // eye's tone pass target was first seen before ACC's first DLSS evaluation and kept no twin.
     // (also with acc_tone_no_gap_target as it is now: the fixes' A/B takes a no-gap target's twin away and back)
     const bool pairs = acc_output_eye_size() || fixToneNoGap.load(std::memory_order_relaxed);
     if (const auto it = map.find(view); it != map.end() && it->second.game == r.Get() &&
@@ -311,7 +311,7 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
     const UINT tw = static_cast<UINT>((focusW + 7) / 8), th = static_cast<UINT>((focusH + 7) / 8);
     // Made again when the focus size it was made for isn't this phase's: made at the shown size (the post set swapped
     // in on a level's first frame) and filled at the drawn size, the froxels beyond were never written and the fog
-    // draw read them: the orange (left) and black (right) block on first load (dump 4053, 2026-11-25 analysis).
+    // draw read them: the orange (left) and black (right) block on first load (dump 4053).
     if (f.twin) {
         D3D11_TEXTURE3D_DESC cur{};
         f.twin->GetDesc(&cur);
@@ -339,7 +339,7 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
                 }
             }
             if (!swapped) {
-                // (2026-12-03: 6583 of these lines in one run, the size alternating twice per eye a frame: the first
+                // (6583 of these lines in one run, the size alternating twice per eye a frame: the first
                 // few, then the count in "acc rt fog twins:")
                 static unsigned remakesLogged = 0;
                 if (remakesLogged < 8) {
@@ -395,7 +395,7 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
     // froxels cover (froxels x 8) pixels, a little more than the view.
     // (R2's cut: the cut Views' fog factors are 1 / the cut's size, so the eye's volume spans the cut eye: 1 each way)
     // (d5619f6 leaves the fog whole under the cut: its volume follows the full eye again)
-    // (2026-11-26: with the fog following the cut, ACC's volume isn't written: the cut's volume is the eye's fog, over the
+    // (with the fog following the cut, ACC's volume isn't written: the cut's volume is the eye's fog, over the
     // cut eye's pixels at its own grid)
     const bool cutFog = f.cut && f.cutWritten == frame.load(std::memory_order_relaxed);
     const double ex = cutFog ? cutW_() / (cutFogGrid[0] * 8.0) : ef.eyeSize[0] / (f.game.Width * 8.0),

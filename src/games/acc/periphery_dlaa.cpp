@@ -130,8 +130,8 @@ void periphery_dlaa_four_views(bool on, int eyePreset, int focusPreset) {
                       on ? "Sim-QVFR's DLAA on the eyes and DLSS on the focus views" : "off: ACC's features as it makes them",
                       eyePreset, focusPreset);
 }
-// R2's room (option B, 2026-11-26): ACC's render size answered this many percent of its output (0 or 100: the
-// output), so UE makes its targets before its DLSS that much larger on both axes (probe 2026-11-26 02:47: at 170%
+// R2's room (option B): ACC's render size answered this many percent of its output (0 or 100: the
+// output), so UE makes its targets before its DLSS that much larger on both axes (probe at 170%
 // eyes 2205x1772 in 4416x1772 targets for a 1297x1042 output, the output and the post chain unchanged). The cut
 // (api_focus/) draws the eyes at their output size in the corner; the rest is room for the focus views. ACC's
 // feature is made at render = output (DLAA) and its evaluations read the corner (periphery_dlaa_set_cut).
@@ -142,7 +142,7 @@ int periphery_dlaa_room() { return roomPercent.load(); }
 void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsigned& rh, int mode) {
     // Mode 1: exactly the output, NGX's own minimum kept (the 10:56 run answered every bound at 100% and ACC's DLSS
     // didn't run at all; whether it was the minimum is what mode 1 tests). Mode 2: one part in a thousand under it (DLSS
-    // runs, but ACC's eyes are then one pixel smaller than its output: 1556x1249 for 1557x1250, 2026-11-24 11:17).
+    // runs, but ACC's eyes are then one pixel smaller than its output: 1556x1249 for 1557x1250).
     if (on && w > 16 && h > 16 && rw && rh) {
         const unsigned aw = mode == 2 ? w - (w + 999) / 1000 : w, ah = mode == 2 ? h - (h + 999) / 1000 : h;
         if (rw < aw || rh < ah) {
@@ -312,7 +312,7 @@ NVSDK_NGX_Result NVSDK_CONV optimalHook(Bag* p) {
 
 // A bag NGX hands out: the query's callback it carries, detoured once (one nvngx_dlss.dll in the process).
 // The query's callback, answered by ours: swapped in each parameter bag NGX hands out (capability, allocate, get
-// parameters), the bag's own pointer, no code patched. Run 2b's step A (2026-12-05) lost the inline detour of it to
+// parameters), the bag's own pointer, no code patched. Run 2b's step A lost the inline detour of it to
 // MH_ERROR_MEMORY_ALLOC (no free page within 2 GB of nvngx_dlss.dll, where it loaded that launch) and ran at ACC's own
 // Quality without a word; a pointer swap can't fail that way.
 std::atomic<unsigned> swaps{0};
@@ -601,7 +601,7 @@ NVSDK_NGX_Result createHook(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, B
         const bool nearly = enabled.load() && w * 100 >= ow * 99 && h * 100 >= oh * 99;  // our near-DLAA answer
         if (dlaa) {
             // Quality mode at render = output is DLAA, and its render range is 50-100% of the output (DLAA's own is
-            // 99-100%: NGX refused the live periphery's smaller eyes, 2026-11-24 16:27). DLAA's preset hint kept.
+            // 99-100%: NGX refused the live periphery's smaller eyes). DLAA's preset hint kept.
             unsigned preset = 0;
             if (ok(bag->Get(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, &preset)) && preset)
                 bag->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, preset);
@@ -813,7 +813,7 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
         const unsigned cutHeight = cutH.load();
         const bool right = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) > 0;
         // Motion vectors in the render's pixels (UE's DLSS: its UV velocity times the render size): the cut's render is
-        // smaller, so its scale too (2026-11-24 16:38: dark trails over the periphery at 87%). The history is dropped
+        // smaller, so its scale too (dark trails over the periphery at 87%). The history is dropped
         // when the cut's size changes (each eye's next evaluation).
         const unsigned fullW = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width);
         const unsigned fullH = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
@@ -834,7 +834,7 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
         b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, w);
         b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, cutHeight);
         if (right) {  // each input moved only where ACC had it at the right eye's x (its motion vectors: a texture
-                      // of the eye's own size at 0,0, 2026-11-24 17:08 census)
+                      // of the eye's own size at 0,0)
             const unsigned x = cutRightX.load();
             const unsigned depthX = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
             const unsigned mvX = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);

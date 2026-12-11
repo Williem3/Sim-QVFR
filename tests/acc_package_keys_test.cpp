@@ -149,7 +149,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     fs::remove_all(pkg, ec);
     write(pkg / L"games" / L"acc" / L"acc-settings-steps.txt",
           "require: acc_cut_uv_rewrite=1, acc_mirror_stale_view=1\r\nBaseline | Just drive | norestore | nochange\r\n");
-    // accset5's package: the key in the per-game copy only
+    // a test run's package: the key in the per-game copy only
     write(pkg / L"sim-qvfr.ini", "[launcher]\r\ngame=acc\r\n[experiment]\r\nmode=views4\r\nacc_api_focus=1\r\n");
     write(pkg / L"games" / L"acc" / L"sim-qvfr-acc.ini",
           "[experiment]\r\nacc_api_focus=1\r\nacc_cut_uv_rewrite=1\r\nacc_mirror_stale_view=1\r\n");

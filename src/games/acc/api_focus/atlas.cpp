@@ -162,7 +162,7 @@ ID3D11Texture2D* refuse_atlas(const char* why) {
 // ---- The atlas ring (development builds): the last 120 frames' atlases (eyes and focus views) at 1/8 size, written
 // at Ctrl+Alt+D to logs\captures\acc-atlas-ring-<frame>.raw (header 'QVRA', width, height, count, then the frames
 // oldest first, RGBA8 rows). The road's black pieces in the focus views come and go within frames; the press after
-// seeing one keeps it (2026-11-25).
+// seeing one keeps it.
 constexpr UINT kRingFrames = 120, kRingScale = 8;
 
 ComPtr<ID3D11ComputeShader> ringCs;
@@ -537,7 +537,7 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
     cutOutput[0] = static_cast<float>(rects[0].extent.width);
     cutOutput[1] = static_cast<float>(rects[0].extent.height);
     // ... unless ACC upscaled its eyes after the cut (FSR: their final image at the offered size, upscaled from the cut's
-    // corner, 2026-12-02 phase 5 rig room-fsr-*): the eyes then as submitted, whole
+    // corner, phase 5 rig room-fsr-*): the eyes then as submitted, whole
     const bool upscaledAfterCut = std::fabs(rects[0].extent.width - eyes[0].eyeSize[0]) > 1.5f && eyes[0].eyeSize[0] > 16;
     if (roomNoDlss && upscaledAfterCut && atlasUpscaledLogged++ == 0)
         simqvfr::logf("acc api focus: the eyes taken whole from their final image (%dx%d at %d and %dx%d at %d): ACC upscaled "
@@ -586,7 +586,7 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
                       td.Width, td.Height, static_cast<int>(td.Format), eyeW, eyeH, outW, outH);
     }
     // Each focus view's image holds it at its shown size: not on a frame where it is still at the drawn size (our DLSS
-    // not run yet: the first frames, a new size). 2026-11-28: at 300% the shown 3114x2500 box was copied out of a
+    // not run yet: the first frames, a new size). At 300% the shown 3114x2500 box was copied out of a
     // 3080x1248 drawn-size image (undefined, the device lost); no composition that frame.
     for (int e = 0; e < 2; ++e) {
         D3D11_TEXTURE2D_DESC sd{};

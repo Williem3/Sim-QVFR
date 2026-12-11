@@ -49,7 +49,7 @@ struct Views4Layout {
     // post-processing follows that scale), so the eye's region keeps the image's shape.
     // secondViewBeside: the image is the outer view's shape, beside_scale() times its size, so the eye at one scale of
     // 1 / beside_scale() renders exactly the outer view (no axis denser than asked), and the focus view fits beside it
-    // in the rest of the width, as tall as the image. Before 2026-11-09 the image was twice the wider view's width and
+    // in the rest of the width, as tall as the image. Earlier the image was twice the wider view's width and
     // twice the outer view's height: with the focus view wider than the outer view (focus density x box > periphery)
     // the eye's region came out wider than the outer view, e.g. 0.40 x 0.30 of the eye for a 0.30 x 0.30 periphery
     // (a third more periphery pixels). Otherwise: twice as large each way.
@@ -230,7 +230,7 @@ inline Views4Fit views4_fit_one_size(const Views4Layout& launch, double outer, d
     const double cw = cropWidth > 0 ? cropWidth : launch.cropWidth, ch = cropHeight > 0 ? cropHeight : launch.cropHeight;
     // One view's most. With room for a second view the layer is kRoomSlack larger than its views need, for the game's
     // rounding up: a focus view capped at the room alone, slack included, came out a pixel wider than fits beside its
-    // eye (2026-11-16, LMU: focus density asked above the launch's, eye 2076 + focus 2085 in a 4160 target, and
+    // eye (LMU: focus density asked above the launch's, eye 2076 + focus 2085 in a 4160 target, and
     // multi-view rendering stopped). So the slack stays out of it: beside, the room is exactly the launch's focus size.
     const double slackW = launch.secondViewRoom ? launch.layer_width() * Views4Layout::kRoomSlack / (1 + Views4Layout::kRoomSlack) : 0;
     const double slackH = launch.secondViewRoom ? launch.layer_height() * Views4Layout::kRoomSlack / (1 + Views4Layout::kRoomSlack) : 0;
@@ -266,12 +266,12 @@ inline Views4Layout views4_live_one_size(const Views4Layout& launch, double oute
 // A game whose focus views are images of its own adapter's (ACC's API path: qvfr_focus_own_targets): the live layout as
 // views4_live_one_size makes it, with `focus` / `focusHeight` the sizes asked (no launch layer holds them, so they go
 // above the launch size too; the adapter fits them to its room). views4_live_one_size keeps the launch's and puts the
-// live share in width[2], which such an adapter doesn't read (2026-11-28: ACC never followed a density change).
+// live share in width[2], which such an adapter doesn't read (ACC never followed a density change).
 inline Views4Layout views4_live_own_focus(const Views4Layout& launch, double outer, double focus, double focusHeight,
                                          double cropWidth = -1, double cropHeight = -1) {
     Views4Layout l = views4_live_one_size(launch, outer, focus, focusHeight, cropWidth, cropHeight);
     // Each view's share as a fraction of the native eye (the launch layer's), kept across the new focus size: the layer's
-    // size follows `focus` (layer_width), so the shares are taken to it again (2026-11-28: left as they were, a live
+    // size follows `focus` (layer_width), so the shares are taken to it again (left as they were, a live
     // focus size halved the periphery the adapter read back, 30% asked, 15% drawn).
     double absW[4], absH[4];
     for (int v = 0; v < 4; ++v) {
@@ -341,7 +341,7 @@ inline ViewRect views4_rect_eye_columns(const Views4Layout& l, int view, int tar
             r.top = outerRows;
             // Down to where the outer and focus shares end together, as the launch layout takes the rest of the target
             // (not the focus share floored on its own): a live layout at the launch sizes hands out the launch rects.
-            // One row less made ACC re-create its focus views' DLSS features at every live change (2026-11-08).
+            // One row less made ACC re-create its focus views' DLSS features at every live change.
             const int bottom = pixels(l.height[0] + l.height[view], targetHeight);
             r.height = std::clamp(bottom - outerRows, 1, targetHeight - outerRows);
         }

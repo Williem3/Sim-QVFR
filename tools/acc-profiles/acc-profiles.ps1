@@ -71,7 +71,7 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 $gusFolder = if ($GusDir) { $GusDir } elseif ($ConfigDir) { $ConfigDir } else { Join-Path $env:LOCALAPPDATA 'AC2\Saved\Config\WindowsNoEditor' }
 $gus = Join-Path $gusFolder 'GameUserSettings.ini'
 $gusBackup = Join-Path $gusFolder 'GameUserSettings.user-backup.ini'
-# accset1's first snapshot (2026-12-02 06:56): the scalability groups before any test changed them
+# a test run's first snapshot: the scalability groups before any test changed them
 $gusBaseline = [ordered]@{ 'sg.ShadingQuality' = '3' }
 
 # GameUserSettings.ini's [ScalabilityGroups] set to the baseline (its other sections as they are); the lines that changed.

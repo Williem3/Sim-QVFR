@@ -98,7 +98,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     ApiFocusConfig c;
     if (!ini)
         return c;
-    c.on = GetPrivateProfileIntW(L"experiment", L"acc_api_focus", 1, ini) != 0;  // ACC's QVFR since 2026-11-26
+    c.on = GetPrivateProfileIntW(L"experiment", L"acc_api_focus", 1, ini) != 0;  // ACC's QVFR
     c.base = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_base", 1, ini) != 0;
     c.after = c.base && GetPrivateProfileIntW(L"experiment", L"acc_api_focus_after", 1, ini) != 0;
     c.eyeCensus = GetPrivateProfileIntW(L"experiment", L"acc_api_eye_census", 1, ini) != 0;
@@ -113,7 +113,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.lightEyeMarch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye_march", 1, ini) != 0;
     c.traceInEye = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_eye", 1, ini) != 0;
     c.traceUpscale = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_upscale", 1, ini) != 0;
-    // Off since 2026-11-26: the hybrid's own trace over the eye's image left the focus views' reflections at 40-45% of
+    // Off: the hybrid's own trace over the eye's image left the focus views' reflections at 40-45% of
     // the eye's in every MVR dump (both eyes); the eye's image alone matches it (98-99% of points, the same brightness).
     c.traceHybrid = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_hybrid", 0, ini) != 0;
     c.hybridGameFilter = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_hybrid_game_filter", 1, ini) != 0;
@@ -157,7 +157,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     rtRecordLeanOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_record_lean", 1, ini) != 0;
     rtCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_check", 0, ini) != 0;
     rtSrvExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_srv_exact", 1, ini) != 0;
-    // (default 0: the 2026-11-15 probe runs found UE makes its device before xrCreateInstance, so the hook can't catch
+    // (default 0: probe runs found UE makes its device before xrCreateInstance, so the hook can't catch
     // it, and a device-creation hook then caught the runtime's own device and Pimax's runtime crashed; kept for a
     // run on another runtime only)
     lateTwinsOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr_late_twins", 0, ini) != 0 &&
@@ -379,11 +379,11 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
                       SUCCEEDED(hr) && th.DriverConcurrentCreates ? 1 : 0, SUCCEEDED(hr) && th.DriverCommandLists ? 1 : 0,
                       SUCCEEDED(hr) ? "" : " (not answered)");
     }
-    // (dump_acc_eval read ACC's DLSS images back inside its evaluation and hung ACC, 2026-11-24 17:48: replaced by
+    // (dump_acc_eval read ACC's DLSS images back inside its evaluation and hung ACC, replaced by
     // periphery_dlaa_capture_arm, which copies there and reads them evaluations later)
     if constexpr (simqvfr::kDevBuild)
         periphery_dlaa_set_watch(&trace_watch);
-    // (D3D11's multithread protection was tried here for the track-load crashes, 2026-11-24 3da08a1: our observers'
+    // (D3D11's multithread protection was tried here for the track-load crashes, 3da08a1: our observers'
     // CPU went about three times up with it, every call locking; removed.)
     simqvfr::logf("acc api focus: on (R1, log only: the two-eye depth prepass%s drawn again for the focus views); box "
                   "%.0f%%, density %.0f%%; gates from frame %u every %u, %u samples",

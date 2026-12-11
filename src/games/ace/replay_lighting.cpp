@@ -81,7 +81,7 @@ void structured_views(ID3D12Resource* r, UINT elements, UINT stride, UINT uavSlo
 
 // Under focus.lock: the twin of the stereo scene depth: single-sample R32_TYPELESS (what the tile and shadow passes
 // read as R32_FLOAT), the largest, ACE's msaaDepth by name on a tie. Not just "the largest depth": flagsDepth (D32) is
-// the same size, and hash order picked it in one run (tiles and shadows stopped, 2026-11-13 10:01).
+// the same size, and hash order picked it in one run (tiles and shadows stopped).
 const Twin* scene_depth_twin() {
     const Twin* best = nullptr;
     for (const auto& [game, tw] : focus.twins) {
@@ -923,7 +923,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
              twin ? twin->eyeH : 0, twin && focus.depthForTiles == twin->focus.Get() ? "the same" : "another");
     // ACE 0.9 draws its deferred shadow at half the eye's size, 0.10 at the eye's (its draws' viewports): ours alike, or
     // the shadow draws' constants (made for ACE's size) read our focus normals and depth at the wrong places and the focus
-    // views came out with no shadow at all (2026-12-09 fix3 run P; the census: deferredShadow 2076x833).
+    // views came out with no shadow at all (fix3 run P; the census: deferredShadow 2076x833).
     const bool full = ok && twin->eyeW > 0 && s.shadowDraws[0].viewport.Width >= 0.75f * static_cast<float>(twin->eyeW);
     if (ok) {
         fw = twin->focusW;
@@ -1066,7 +1066,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         l->SetGraphicsRootConstantBufferView(5, mine[1 + e]);
         // ACE 0.10: root 6 is the cascade shadow maps' bindless array (SRVs at t0 space 4: the PS's sampleCmp of each
         // cascade, textureIndex in Csm[]); 0.9 had no root 6. Left unbound, the focus views read no shadow map and came
-        // out all in shadow (2026-12-09 run Y: "[6] table SRV x131072 at 0 space 4").
+        // out all in shadow ("[6] table SRV x131072 at 0 space 4").
         if (d.tables[6].ptr)
             l->SetGraphicsRootDescriptorTable(6, listed(d.tables[6]));
         l->DrawInstanced(3, 1, 0, 0);

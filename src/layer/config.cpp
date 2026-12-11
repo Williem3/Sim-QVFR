@@ -423,7 +423,7 @@ void load_experiment() {
         }
         experiment.focusLayerTrace = GetPrivateProfileIntW(L"experiment", L"focus_layer_trace", 0, ini.c_str()) != 0;
         experiment.focusLayerTurned = GetPrivateProfileIntW(L"experiment", L"focus_layer_turned", 0, ini.c_str()) != 0;
-        // On by default (0 turns it off): Willie's T4 run on a Pimax (2026-12-09), ACE's odd 833-row periphery submitted
+        // On by default (0 turns it off): Willie's T4 run on a Pimax, ACE's odd 833-row periphery submitted
         // at 832 rows took away the step and wobble at the focus layer's edge.
         experiment.focusLayerEvenRows =
             GetPrivateProfileIntW(L"experiment", L"focus_layer_even_rows", 1, ini.c_str()) != 0;
@@ -441,7 +441,7 @@ void load_experiment() {
             // [dlss] eye_preset (K or F) and focus_preset (empty: ACE's own), the headset menu's two items
             const DlssSettings player = read_dlss_settings(ini.c_str());
             // The periphery (ACE's own eyes): the menu's preset (K or F), from ACE's first DLSS feature. K smeared the
-            // right eye only on a feature remade mid-session (2026-11-13, 2026-11-24), which a live change no longer
+            // right eye only on a feature remade mid-session, which a live change no longer
             // does (focus_ngx.h set_presets).
             experiment.replayDlssEyePreset = player.eyePreset;
             experiment.replayDlssFocusPreset = player.focusPreset;
@@ -635,7 +635,7 @@ void load_experiment() {
     experiment.hangWatchSeconds = GetPrivateProfileIntW(L"experiment", L"hang_watch_s", game->hang_watch_s(), ini.c_str());
     // At most 100 (the shared table's range). Only the modes that render through it scale what ACE is offered: with
     // mode=off (baseline=1 too) ACE gets the runtime's own size, the resolution the user set before launch (the launcher
-    // writes eye_scale for QVFR's fallback, so a baseline run got 30% of it, 2026-11-03).
+    // writes eye_scale for QVFR's fallback, so a baseline run got 30% of it).
     const int eyePercent = ini_int(ini.c_str(), kEyeScale);
     const bool scaledMode = experiment.views4 || experiment.focusOnly;
     experiment.eyeScale = scaledMode ? eyePercent / 100.0 : 1.0;
@@ -677,7 +677,7 @@ void load_experiment() {
     // A game whose views are separate images (LMU) draws its menus into the whole of each: views4_menu_scale makes the
     // views at least that share of the native eye (100: menus as sharp as without QVFR), the scene rendering inside them
     // at the periphery and focus sizes (live resolution, from the first frame). Default 0 (the views' own size): in LMU
-    // native-size targets cost ~3 ms of GPU per frame even with the scene in a corner of them (2026-11-08 runs).
+    // native-size targets cost ~3 ms of GPU per frame even with the scene in a corner of them.
     if (experiment.views4 && game->qvfr_separate_views()) {
         const UINT menuPercent = std::min(GetPrivateProfileIntW(L"experiment", L"views4_menu_scale", 0, ini.c_str()), 100u);
         experiment.views4Layout.layerFloor = menuPercent / 100.0;
@@ -700,7 +700,7 @@ void load_experiment() {
                  experiment.views4Layout.secondViewBeside ? "the outer views' shape" : "twice as large each way");
     }
     // Eye columns (ACC): each instanced pair its own width, unless acc_shared_width=1 (every view the periphery's width,
-    // the focus views' horizontal density following it: the layout before 2026-11-08).
+    // the focus views' horizontal density following it: the layout before ).
     experiment.views4Layout.sharedColumnWidth =
         GetPrivateProfileIntW(L"experiment", L"acc_shared_width", 0, ini.c_str()) != 0;
     if (experiment.views4 && experiment.views4Layout.sharedColumnWidth && game->qvfr_eye_columns())

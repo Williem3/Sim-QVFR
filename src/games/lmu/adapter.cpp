@@ -53,7 +53,7 @@ public:
     bool qvfr_composable() const override { return false; }     // not by the D3D12 compositor:
     bool qvfr_compose_d3d11() const override { return true; }   // LMU is D3D11
     bool qvfr_separate_views() const override { return true; }  // every view an image of its own, one size
-    // LMU uses no OpenXR input (no attach in a whole session, 2026-11-07 runs): the gaze set is attached alone.
+    // LMU uses no OpenXR input (no attach in a whole session): the gaze set is attached alone.
     bool attaches_action_sets() const override { return false; }
     bool qvfr_start(const simqvfr::games::QvfrStart& s) override {
         if (!has_qvfr())
@@ -102,7 +102,7 @@ public:
                 // With NVIDIA's optical flow taking the cars' motion (dlss_flow_key.h), no tracking for DLSS.
                 // DLSS on, or frame generation's vectors with DLSS off (engine/framegen_wanted.h): with DLSS off too,
                 // so the other cars' motion (the player's [dlss] car_vectors) goes into them as it would into DLSS's.
-                // Without it every car is warped as if it stood still beside the track (the framegen5 run's doubled cars).
+                // Without it every car is warped as if it stood still beside the track (doubled cars).
                 framegenVectors_ = simqvfr::framegen_wanted(s.ini);
                 const bool playerCars =
                     (player.on || framegenVectors_) && player.carVectors && !dlss_flow_replaces_cars(s.ini);

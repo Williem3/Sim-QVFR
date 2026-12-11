@@ -131,7 +131,7 @@ struct Experiment {
     bool focusLayerTurned = false;
     // [experiment] focus_layer_even_rows (default 1): the periphery layer's rect an even number of rows (an odd height
     // loses its bottom row and the down tangent moves up by that row): with ACE's odd 833 rows a Pimax showed a step and
-    // a wobble at the focus layer's edge (Willie's T4 run, 2026-12-09), gone at 832.
+    // a wobble at the focus layer's edge (Willie's T4 run), gone at 832.
     bool focusLayerEvenRows = true;  // [experiment] focus_layer_trace=1: the wobble trace at the 600th frame (views4_submit)
     // focus_layer_alpha as the ini last gave it (-1 unset; live_apply on the ini worker): a live change of the key (the
     // headset menu's Focus layer edge) applies, a Ctrl+Alt+A pick holds until the key itself changes.
@@ -227,7 +227,7 @@ struct Experiment {
     // replay_compose=1 (with replay_probe=3 and replay_post): ACE's two eyes composed with the replay probe's focus
     // images (P3, the API-level path), at native size, through the views4 compositor and output chain.
     bool replayCompose = false;
-    // ACE's QVFR is the API path (2026-11-14): mode=views4 (what the launcher writes for QVFR) runs ACE's own two eyes
+    // ACE's QVFR is the API path: mode=views4 (what the launcher writes for QVFR) runs ACE's own two eyes
     // with the focus views replayed at the D3D12 level, no game code hooked; the replay_* keys default to that set. Its
     // fingerprints (games/ace/fingerprint.h) decide whether it runs on this build of ACE.
     bool apiPath = false;
@@ -256,7 +256,7 @@ struct Experiment {
     float borderColor[4] = {0, 1, 0, 1};   // debug outline colour (linear RGBA): debug_border_color green|magenta|teal
     std::atomic<bool> gaze = true;         // quad: the focus box follows XR_EXT_eye_gaze_interaction
     // [quad] gaze_thread: the gaze is looked up on the layer's own thread, not inside ACE's xrLocateViews
-    // (a lookup took ~1.5 ms of ACE's render thread every frame on the Pimax runtime, 2026-11-03).
+    // (a lookup took ~1.5 ms of ACE's render thread every frame on the Pimax runtime).
     bool gazeThread = true;
     int gazePollHz = 250;
     // [experiment] gaze_trace=1 (diagnostic, gaze_trace.cpp): every gaze lookup and every frame's gaze pick written to
@@ -382,7 +382,7 @@ struct Gaze {
     uint64_t appSyncs = 0;
     // Attached alone: when the gaze thread last synced the set, and the settings menu (qpc_now; 0: never). The menu
     // reads its controllers from the thread's sync while it is recent; it syncs at most every kMenuSyncMs itself (a
-    // runtime call of ~0.45 ms on the game's thread with Pimax's runtime, 2026-11-16, when it ran every frame).
+    // runtime call of ~0.45 ms on the game's thread with Pimax's runtime, when it ran every frame).
     int64_t threadSyncQpc = 0, menuSyncQpc = 0;
     XrSpace space = XR_NULL_HANDLE;
     XrVector3f direction{0, 0, -1};  // last tracked gaze, in the space ACE locates its views in
@@ -415,7 +415,7 @@ struct Gaze {
 // space for the eyes-to-head transforms. The gaze is looked up in the space a call locates in and held there
 // (steady_gaze), so taking it from both mixed two frames: the gaze thread's result from one space was used
 // for the other, and the box jumped by the head's turn whenever the two came apart (every few seconds,
-// whatever the dead-zone; 2026-11-04). The gaze now follows only the calls in a scene space while there
+// whatever the dead-zone). The gaze now follows only the calls in a scene space while there
 // are any; a game that locates only in VIEW space still gets its gaze there.
 struct HeadSpaces {
     std::mutex mutex;
@@ -1045,7 +1045,7 @@ struct NativeQuad {
     std::atomic<float> regionShareX = 0, regionShareY = 0;
     // The gaze as the runtime's foveated rendering has it (foveated): the direction through the middle of its views 2-3
     // in the space and at the time of the last quad xrLocateViews, a fallback for the eye gaze extension (on Pimax's
-    // runtime it can give no samples while the runtime's own foveation tracks: 2026-11-09). Under gazeMutex.
+    // runtime it can give no samples while the runtime's own foveation tracks). Under gazeMutex.
     std::mutex gazeMutex;
     XrVector3f gaze{0, 0, -1};
     XrSpace gazeSpace = XR_NULL_HANDLE;

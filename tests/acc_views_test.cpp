@@ -54,7 +54,7 @@ int SIM_QVFR_TEST_MAIN() {
               "shared width: the focus views as wide as the outer views");
     }
     {
-        // A tester's run (2026-11-07, Quest 3 at 3656 x 3448): periphery 25%, focus density 300% over a 60% x 45% box.
+        // A tester's run (Quest 3 at 3656 x 3448): periphery 25%, focus density 300% over a 60% x 45% box.
         // The focus views are 1.8 x 1.35 of the native eye; with one shared width they were 914 px wide (42% density
         // across). With a width per pair the column is the focus views' width and the outer views take their own.
         const simqvfr::Views4Layout tester = simqvfr::views4_layout(0.25, 1.8, 1.35);
@@ -206,7 +206,7 @@ int SIM_QVFR_TEST_MAIN() {
     }
 
     {
-        // The left eye as UE's SteamVR plugin builds it from OpenComposite (this headset, 2026-11-04): the located FOV's
+        // The left eye as UE's SteamVR plugin builds it from OpenComposite (this headset): the located FOV's
         // tangents l, r, u, d = -1.4019, 1.2131, 1.0913, -1.0913; UE passes &Right, &Left, &Top, &Bottom to
         // GetProjectionRaw, negates them, and fills its matrix: [8] = -(r + l) / (r - l), [9] = -(u + d) / (u - d).
         const float eL = -1.4019f, eR = 1.2131f, eU = 1.0913f, eD = -1.0913f;
@@ -280,7 +280,7 @@ int SIM_QVFR_TEST_MAIN() {
     }
 
     {
-        // A live layout at the launch sizes hands out the launch rects (the Cheeky run of 2026-11-08: periphery 40%, focus
+        // A live layout at the launch sizes hands out the launch rects (the Cheeky run: periphery 40%, focus
         // views 37.5% x 37.5% of the native eye, target 3228 x 2616; the live focus rows came out 1265 against the
         // launch's 1266 and ACC re-created its focus views' DLSS features at every live change).
         const simqvfr::Views4Layout cheekyLaunch = simqvfr::views4_layout(0.4, 0.375, 0.375);

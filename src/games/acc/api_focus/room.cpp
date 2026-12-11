@@ -68,7 +68,7 @@ D3D11_RECT room_rect() {
 
 // The room of a target cleared once a frame (what MVR draws there is all it holds).
 // The room exists only while ACC's targets are enlarged for it (ACC's DLSS asked for the larger render size). DLSS
-// turned off in the game (2026-11-26) reallocated them at the eyes' size, 4152x1668, and the room's work went on at
+// turned off in the game reallocated them at the eyes' size, 4152x1668, and the room's work went on at
 // x 4176..6416: copies and clears outside the textures, then the device removed. Every piece of the room's work checks.
 bool room_fits_in(ID3D11Resource* r) {
     ComPtr<ID3D11Texture2D> t;
@@ -81,13 +81,13 @@ bool room_fits_in(ID3D11Resource* r) {
 
 bool room_fits() {
     // ... and only while the cut draws the eyes in their corner, which it does only while ACC's DLSS runs (cut_now). ACC
-    // without DLSS at Resolution scale 175% (2026-11-26 capture 2355): targets big enough, but the eyes drawn whole
+    // without DLSS at Resolution scale 175%: targets big enough, but the eyes drawn whole
     // (3633 wide), so the room at x 4176 lay inside the right eye: its periphery showed the focus views, and the focus
     // views took the eye's pixels.
     const bool fits = cut_runs() && mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) &&
                       focusH <= static_cast<int>(eyeBuffer[1]);
     // The room there but the pair too big for it (the estimate before the cut's sizes were known was off): the largest
-    // focus view it holds noted, the focus views made again within it (2026-11-28 run: 2046 wide drawn into room for
+    // focus view it holds noted, the focus views made again within it (2046 wide drawn into room for
     // 1538, the room refused and the views drawn without multi-view rendering).
     if (!fits && cut_runs() && cutW > 16 && focusW && eyeBuffer[0] > 0 && roomScale > 1.001) {
         const int maxW = 4 * ((static_cast<int>(eyeBuffer[0]) - mvr_room_x() - kGap) / 2 / 4) - 2;
@@ -101,7 +101,7 @@ bool room_fits() {
         }
     }
     static int logged = -1;
-    // (round 5, A.3: not while the focus views are being made again, focusW 0: acccpu1's "fits ... 2x0" right after the
+    // (round 5, A.3: not while the focus views are being made again, focusW 0: a test run's "fits ... 2x0" right after the
     // room refused the full-size pair was that remake's empty pair, not a room that fitted)
     if (logged != static_cast<int>(fits) && (focusW > 0 || !fits)) {
         logged = static_cast<int>(fits);
@@ -110,7 +110,7 @@ bool room_fits() {
                       fits ? "fits: MVR and the room's work on"
                            : "doesn't fit or the eyes aren't cut (ACC's DLSS off?): MVR and the room's work off",
                       eyeBuffer[0], eyeBuffer[1], mvr_room_x(), pair_width(), focusH);
-        // Why (2026-12-02: with DLSS changed live the room stayed off; what ACC asked for and what it was offered):
+        // Why (with DLSS changed live the room stayed off; what ACC asked for and what it was offered):
         if (!fits)
             simqvfr::logf("acc api focus: the room refused: %s; ACC's targets %gx%g (each eye %gx%g, the cut %dx%d), the room "
                           "asked at %.0f%% of the output (%s), the focus pair %dx%d needs x %d..%d of %g",

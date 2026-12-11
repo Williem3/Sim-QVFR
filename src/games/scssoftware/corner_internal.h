@@ -257,13 +257,13 @@ struct State {
     bool postPhase = false;  // past this eye's scene: the eye is the one whose final blit comes next
     int blits = 0;           // final blits into the headset's images this frame
     // The eyes (bit per view) whose final blit this frame has counted: a later full-screen draw onto the same image (the
-    // tiredness dim, 2026-11-22) is drawn over it, not the next eye's blit. Counted as one, it moved the eye order on
+    // tiredness dim) is drawn over it, not the next eye's blit. Counted as one, it moved the eye order on
     // mid-frame: the right eye's post passes ran through the left eye's box, its focus view flickering at every yawn.
     unsigned blitEyes = 0;
     uint64_t overBlits = 0;  // such draws over an eye's blit, all session
     int boundChainEye = -1;  // the eye of the swapchain image bound
     // The game's Scaling setting isn't 100%: its eye targets aren't the size of the headset's images, so its final blit
-    // resamples (ETS2 at 75%: 3896x3128 into 5192x4168, 2026-11-15). The path doesn't handle that and stays off for the
+    // resamples (ETS2 at 75%: 3896x3128 into 5192x4168). The path doesn't handle that and stays off for the
     // session's frames: the game draws as without Sim-QVFR. Checked whenever the eye's size is (re)learned.
     bool scaleMismatch = false;
     // The showcase's Stock (quad/showcase.h), taken at the frame's end: the corner doesn't start, the frame is the game's.
@@ -339,11 +339,11 @@ struct State {
     ID3D11VertexShader* gameVs = nullptr;  // the game's shader while its twin draws (a reference held)
     // The game's pixel shader while its own-pixel-loads twin draws (a reference held; corner_own_pixel_loads): a scene
     // draw that reads the lit image and G-buffer at its pixel through the eye's projected position, which in the focus
-    // view is the eye's corner (ATS's signs a mosaic at the periphery's resolution in the box, 2026-11-22).
+    // view is the eye's corner (ATS's signs a mosaic at the periphery's resolution in the box).
     ID3D11PixelShader* gamePs = nullptr;
     bool ownPixelLoads = false;
     // Draws whose shader reads a constant row as a colour read the mirror's tinted copy (pairs' whites left white) instead
-    // of the plain one (which rewrites a white tint before the viewport size as a pair: the violet flash, 2026-11-22; a
+    // of the plain one (which rewrites a white tint before the viewport size as a pair: the violet flash; a
     // per-draw rewrite of their ranges first cost the frame rate, 10 fps). [experiment] scs_tint_rows=0: off.
     bool tintRows = false;
     uint64_t tintDraws = 0;
@@ -468,7 +468,7 @@ inline bool only_ours(IUnknown* p) {
 }
 void evict_mirrors(bool orphans = false);
 // Every frame's end, outside the eye passes: the mirrors, twins and twin views whose game object is gone, let go at
-// once (ETS2 and ATS remake their targets and 2 MB constant buffers at loads and menus: 2026-11-16, the 16 mirror slots
+// once (ETS2 and ATS remake their targets and 2 MB constant buffers at loads and menus: the 16 mirror slots
 // stayed full for up to 900 frames, 3.5 million binds unmirrored and not rewritten for the corner).
 void release_orphans();
 void swap_bound(bool on);

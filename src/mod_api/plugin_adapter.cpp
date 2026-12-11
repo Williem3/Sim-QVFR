@@ -290,7 +290,7 @@ double PluginAdapter::qvfr_fixation_m() const {
     return fn ? fn(mod_->self) : GameAdapter::qvfr_fixation_m();
 }
 
-// Appended to ABI 1 (2026-12-03): a table from before it never gets the aim (its mod reads at the box's centre).
+// Appended to ABI 1: a table from before it never gets the aim (its mod reads at the box's centre).
 void PluginAdapter::qvfr_set_fixation_aim(const float (&tan)[2], bool valid) {
     if (auto fn = entry(&SqvfrMod::qvfr_set_fixation_aim, "qvfr_set_fixation_aim"))
         fn(mod_->self, tan, to_c(valid));
@@ -392,9 +392,9 @@ bool PluginAdapter::qvfr_upscaler(const wchar_t*& badge, unsigned long long& eva
     return true;
 }
 
-// The focus views in the mod's own textures: SqvfrMod's entries (appended 2026-12-01) where the mod's table reaches them,
+// The focus views in the mod's own textures: SqvfrMod's entries (appended ) where the mod's table reaches them,
 // else the "sqvfr.focus_views" extension of first-party mods built before them, else GameAdapter's defaults.
-// (2026-11-28: without the rects form a mod's adapter that has only it, ACC's, answered nothing: no focus area)
+// (without the rects form a mod's adapter that has only it, ACC's, answered nothing: no focus area)
 ID3D11Texture2D* PluginAdapter::qvfr_views_atlas_rects(ID3D11Texture2D* const (&eyes)[2], const XrRect2Di (&rects)[2],
                                                        float (&uv)[4][4]) {
     void* const e[2] = {eyes[0], eyes[1]};
@@ -407,7 +407,7 @@ ID3D11Texture2D* PluginAdapter::qvfr_views_atlas_rects(ID3D11Texture2D* const (&
     return qvfr_views_atlas(eyes, uv);
 }
 
-// Sim-QVFR's frame generation (appended 2026-12-02): a table too short for these entries, or null ones, deliver
+// Sim-QVFR's frame generation (appended ): a table too short for these entries, or null ones, deliver
 // nothing (GameAdapter's defaults: frame generation off in that game, FramegenBlock::NoVectors).
 games::FramegenCaps PluginAdapter::framegen_caps() const {
     games::FramegenCaps caps;

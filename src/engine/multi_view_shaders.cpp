@@ -139,7 +139,7 @@ void tag_cb_rows(ID3D11DeviceChild* shader, const void* code, SIZE_T size) {
     shader->SetPrivateData(kCbRows4Guid, sizeof(rows), rows);
 }
 
-// The game creates each of its ~135 vertex shaders many times (3,810 creations in a race, 2026-11-08): one conversion
+// The game creates each of its ~135 vertex shaders many times (3,810 creations in a race): one conversion
 // and one NVAPI shader per distinct bytecode, by its checksum (null: refused or not created).
 std::mutex twinMutex;
 std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11VertexShader>> twins, instancedTwins;
@@ -188,7 +188,7 @@ bool spots_place(const void* code, size_t size, UINT (&out)[5]) {
         return false;
     // The count's and the indices' buffer: its slot (the record checks the buffer bound there is the per-draw one the
     // matrix is read from; a pixel shader's reflection lists only the members it declares, worldMatrix not among them:
-    // a check by name refused every headlight, 2026-11-19).
+    // a check by name refused every headlight).
     out[4] = ~0u;
     D3D11_SHADER_DESC desc{};
     if (FAILED(r->GetDesc(&desc)))

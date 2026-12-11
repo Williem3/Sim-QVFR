@@ -43,7 +43,7 @@ namespace {
 
 constexpr int64_t kOsdDrawMs = 500;
 // The runtime's focus views held still this long: the card says so (a steady gaze still jitters them a little; on
-// Pimax's runtime they moved on ~60% of frames while menus were looked at, 2026-11-11).
+// Pimax's runtime they moved on ~60% of frames while menus were looked at).
 constexpr int64_t kOsdRuntimeGazeStillMs = 3000;
 
 constexpr int64_t kNoticeMs = 30000;
@@ -651,7 +651,7 @@ OsdInput osd_input(int64_t now) {
     }
     // The runtime composes quad views with its own foveated rendering: its eye tracking puts the focus views (and the
     // box) where the eyes look, and the layer may never ask the eye gaze extension (on Pimax's runtime it can even give
-    // no samples while the runtime tracks: 2026-11-09). The card then says whether the runtime moves its focus views.
+    // no samples while the runtime tracks). The card then says whether the runtime moves its focus views.
     const bool runtimeGaze = experiment.gaze && nativeQuad.active && nativeQuad.foveated;
     if (runtimeGaze) {
         uint64_t moves = 0;

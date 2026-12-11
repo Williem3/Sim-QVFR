@@ -240,7 +240,7 @@ namespace {
 // While the layer's own gaze action has never tracked: after kGazeUntrackedLookups lookups, logs why (the lookup's
 // result and flags, whether each gaze action is active), and moves the lookups to a space of the game's own gaze
 // action if it bound one (X-Plane: the layer's action stayed untracked while the game's set and its binding were in
-// place, 2026-11-06). From the gaze thread.
+// place). From the gaze thread.
 constexpr uint64_t kGazeUntrackedLookups = 500;
 
 void gaze_untracked_check(XrSession session, bool ok, XrResult located, XrSpaceLocationFlags flags) {

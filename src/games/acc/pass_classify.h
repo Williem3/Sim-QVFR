@@ -321,7 +321,7 @@ struct ToneFacts {
     bool anyFinal = false;  // [experiment] acc_tone_any_final_format: a 10-bit final target taken as well
     // [experiment] acc_tone_single_claim: the tone pass reads scene colour or a float colour (TAA's output), never
     // another 8-bit image: a pass that reads one is a later pass over the final image (ACC's FXAA drawn at the render
-    // size before FSR's upscale, 2026-12-02 accset2 capture 26888 passes 1232/1265: two tone passes per eye a frame).
+    // size before FSR's upscale, accset2 capture 26888 passes 1232/1265: two tone passes per eye a frame).
     bool singleClaim = false;
     bool input8bit = false;  // its first input (t0) an 8-bit texture, not this frame's scene colour
 };
@@ -345,7 +345,7 @@ inline Verdict tone_like(const ToneFacts& f, bool explain = false) {
     return v;
 }
 
-// ACC's final image two eyes wide with no gap between them (2026-12-02 accset2: AA at TAA, 6186x2484 for eyes 3093 wide
+// ACC's final image two eyes wide with no gap between them (AA at TAA, 6186x2484 for eyes 3093 wide
 // in 6192x2484 eye targets; FSR's output too): the right eye at x = the eye's width. [experiment] acc_tone_no_gap_target.
 inline bool no_gap_pair(unsigned targetW, unsigned targetH, float eyeW, float eyeH) {
     return eyeW > 0.5f && eyeH > 0.5f && std::fabs(static_cast<float>(targetW) - 2 * eyeW) < 2.5f &&

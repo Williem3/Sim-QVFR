@@ -344,7 +344,7 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
     }
 
     if (available) {
-        // ACC's focus views at the settings that stopped the GPU (2026-11-28: 300% x 30% and 300% x 10% on a 5190 px eye,
+        // ACC's focus views at the settings that stopped the GPU (300% x 30% and 300% x 10% on a 5190 px eye,
         // the room drawing them at about half or a third): Performance and Ultra Performance against a Balanced control.
         const NVSDK_NGX_PerfQuality_Value accPerf = NVSDK_NGX_PerfQuality_Value_MaxPerf,
                                           ultraPerf = NVSDK_NGX_PerfQuality_Value_UltraPerformance,
@@ -384,7 +384,7 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
         run_subrects(params, 1600, 1280, 1280, 1300);
 
         // A render at 77% each way (LMU's focus views 1947x1563 drawn at 1499x1204, the menu's "ultra quality"): NGX
-        // refuses its UltraQuality mode for DLSS super resolution (run 2026-11-11 00:08: 0xbad00010, unsupported
+        // refuses its UltraQuality mode for DLSS super resolution (run 0xbad00010, unsupported
         // parameter, every time); its quality mode takes the same sizes (the mode names the preset; the sizes are what
         // it works at).
         {

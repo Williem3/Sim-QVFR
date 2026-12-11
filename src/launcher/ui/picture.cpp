@@ -223,7 +223,7 @@ Card color_card() {
 
 // ---- Game Lighting Enhancement -----------------------------------------------------------------
 
-// Game Lighting Enhancement (quad/car_lighting.h; "Night cars" before 2026-11-23, its ini keys still car_light*): LMU's
+// Game Lighting Enhancement (quad/car_lighting.h; "Night cars" before its ini keys still car_light*): LMU's
 // cars relit at night; the headset menu's Color page, Game Lighting Enhancement, holds
 // the same. The switch takes effect at the next launch (it hooks the game's shaders as they're made); the rest changes
 // while you drive.

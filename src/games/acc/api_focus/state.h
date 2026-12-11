@@ -27,7 +27,7 @@ FILE* open_write(const wchar_t* path, const wchar_t* mode);
 
 constexpr int kSlots = 8;            // constant buffer slots looked at per stage
 
-constexpr UINT kViewBytes = 8192;    // UE's View pool size in ACC (2026-11-15 census)
+constexpr UINT kViewBytes = 8192;    // UE's View pool size in ACC
 
 constexpr UINT kInstancedBytes = 4096;  // InstancedView's
 
@@ -49,7 +49,7 @@ extern std::atomic<uint64_t> frame;
 // into it) takes it. ACC's render-target pool hands out a new texture now and then; its twin was made after ACC
 // cleared it, uninitialised, and the focus views read that for one frame: the decal buffers' twins (three format-90
 // eye-size targets before the base pass) left the road, kerbs and stands at a third of their light, the "black road"
-// flashes in the focus area (2026-11-25: 11 of 11 events in three runs fell on such a twin's creation).
+// flashes in the focus area (11 of 11 events in three runs fell on such a twin's creation).
 struct PendingClear {
     uint64_t frame = ~0ull;
     float color[4] = {};
@@ -88,7 +88,7 @@ extern uint64_t noteLights, note36, note36Box, noteMaskClear, noteLightCbs;
 extern ComPtr<ID3D11Texture2D> afterLights, afterLightsNow;
 
 // The two-eye depth-only draws (counted as prepass) of this frame and the last, by what they are: on the frames where
-// the focus views lose their direct light their count jumps by 25-60 (2026-11-25 rings 2206, 3133); the extra ones are
+// the focus views lose their direct light their count jumps by 25-60 (rings 2206, 3133); the extra ones are
 // logged with their state (development builds, the first 6 jumps).
 struct PrepassSig {
     const void* vs;
@@ -123,7 +123,7 @@ extern double abCpuMs[kAbGroups], abWallMs[kAbGroups], abGpuMs[kAbGroups], abFra
 extern uint64_t abFrames[kAbGroups], abGpuFrames[kAbGroups];
 extern bool abWasOff, abResetDlaa;
 
-// Frames the focus views are drawn but not shown after a gap (run 7, 2026-11-16: the user saw a black box right as
+// Frames the focus views are drawn but not shown after a gap (run 7, the user saw a black box right as
 // they came back: their first frames' histories, last frame's matrices and DLAA's, are seconds old).
 constexpr int kWarmFrames = 3;
 extern int warmFrames;

@@ -295,7 +295,7 @@ bool leaf_bind(ID3D11PixelShader* game, int cls, UINT& slot, ComPtr<ID3D11Buffer
 }
 
 // ---- MVR's focus pixels at the eye's screen position (dxbc::add_pixel_position_remap) ----
-// 2026-11-26 dumps 4345/5148: ACC's ground (grass, sand, the track) works out its world position from SV_Position with
+// Dumps 4345/5148: ACC's ground (grass, sand, the track) works out its world position from SV_Position with
 // the bound View's SvPositionToTranslatedWorld. In MVR's draws that View is the eye's, so the focus views' pixels (in the
 // room) landed at the wrong world points: the ground's normals and layers from elsewhere, the light on the sand and the
 // grass shifting as the car moved (GBuffer 80-85% agreeing with MVR, 92-94% without). Each such pixel shader gets a

@@ -8,7 +8,7 @@
 
 namespace ace {
 
-// 0.9 (2026-11), 0.10 (2026-12-09: the API path's headset runs, parity1/2)
+// 0.9 (2026-11), 0.10 (the API path's headset runs, parity1/2)
 inline constexpr const char* kBuilds[] = {"ab11fc2a35ef9c2c61c6e0bcbdeb755b0d7787d101c3fdebfee12df3eadedbcb",
                                           "182ac4960e9fddda4cd1bc4b1231583c276436e4f5f40957e365cfdafa19f4e4"};
 

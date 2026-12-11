@@ -11,7 +11,7 @@
 // those; at sample frames the focus region of pass 0/1's resolved scene is compared with pass 2/3's own (alignment,
 // brightness), the images saved in logs\captures. Gate D (lmu_mvr=2, mvr_keep_focus): the focus region is kept after
 // pass 0/1's resolve, and pass 2/3's resolve (in cubeDX11_ApplyPostProcess) becomes a copy of it into the top-left, so
-// their post-processing runs on the focus view the eye pass drew while they skip the scene (the four passes' code, gone 2026-11-12). The
+// their post-processing runs on the focus view the eye pass drew while they skip the scene (the four passes' code, gone ). The
 // eyes' post-processing reads only their own corner of the targets.
 #pragma once
 
@@ -260,7 +260,7 @@ bool mvr_car_view_pair(int pass, float (&view)[16], float (&viewProj)[16]);
 void mvr_ui_mips(bool on);
 // Frame generation's UI mask (layer/framegen_warp.h): each eye's VR UI panel drawn again into a mask of ours, the eye
 // final's size and layout (R8_UNORM: 1 - coverage), so the warp keeps the real frame's pixels where the UI is (its
-// panel takes the world's vectors behind it: the UI smeared, the framegen10 run). On: from the next panel draw.
+// panel takes the world's vectors behind it: the UI smeared). On: from the next panel draw.
 void mvr_ui_mask(bool on);
 // Eye `eye`'s UI mask if its panel was drawn this frame (before its frame end), else null. Render thread, at xrEndFrame.
 ID3D11Texture2D* mvr_ui_mask_of(int eye);
@@ -359,7 +359,7 @@ struct MvrPassStats {
     uint64_t focusNoComposite = 0, focusUnknownComposites = 0;
     uint64_t focusCompositesByBindings = 0;  // of the composites, those not of a known checksum (another variant)
     // A stage between the resolve and YEBIS (a draw making a resolve-sized image YEBIS's copy then starts from, seen with
-    // reflections high, 2026-11-11): focus copies from that image (its draw covered the focus view), and from the
+    // reflections high): focus copies from that image (its draw covered the focus view), and from the
     // resolve instead (it didn't, or its draw wasn't seen).
     uint64_t focusStageCopies = 0, focusStageResolves = 0;
     // R3: the focus view's final blits beside the eye; overlay draws doubled into it in the passes (the driver tags)
