@@ -289,6 +289,53 @@ struct-field displacement search (`disp_refs.py`) and callee labelling by refere
 (`label_callees.py`). `gen_launcher_theme.py` and `make_app_icon.py` generate the launcher's theme
 header and icon.
 
+## Code standards
+
+Goal: a project a newcomer can read. These apply to new and changed code; don't refactor untouched code just to
+meet them, but leave every file you touch a little clearer than you found it.
+
+**Formatting**
+- `.clang-format` at the root (4 spaces, 120 columns). Format only the lines you changed:
+  `git clang-format development`. Never reformat a whole file in a feature/bugfix commit.
+- C++20, MSVC `/W4 /permissive-`: no new warnings.
+
+**Naming** (what the code already does)
+- Functions, variables, files: `snake_case`. Types: `PascalCase`. Constants: `kPascalCase`. Members: trailing `_`.
+- Namespaces: `simqvfr`, `simqvfr::layer`, `simqvfr::launcher`, and one per game (`acc`, `lmu`, ...).
+- Names say what a thing is in full words (`focus_width`, not `fw`); abbreviate only the project's own terms
+  (QVFR, MVR, DLSS, FG).
+
+**Structure**
+- One file, one job. New files stay under ~1,000 lines; when a change adds a lot to a file over ~2,000 lines, put the
+  new part in its own file instead.
+- Functions do one thing and stay short (aim for one screen, ~60 lines); split long ones when you change them.
+- Game-specific code lives in `src/games/<id>/` only; shared code never checks a game id (use the adapter/mod
+  interface).
+- Headers: `#pragma once`, include what you use, declarations only unless it must be inline.
+
+**Comments**
+- Every file opens with a short comment: what it does and how it fits in.
+- Comments say *why* (the reason, the game behaviour, the log line that proved it), not what the next line does.
+  Keep them short and plain; put long investigations in the PR or a doc, not the source.
+- No commented-out code and no dead code. Temporary diagnostics sit behind an ini key and are removed when the
+  bug is closed.
+
+**Safety and resources**
+- RAII everywhere: `ComPtr` for COM/D3D objects, no raw `new`/`delete`, no manual Release.
+- No exceptions across the OpenXR, D3D or mod boundaries; return and log errors.
+- Validate everything from outside (game data, ini, mod tables, files) before using it; fail soft with a log line,
+  never crash the game.
+- Hot paths (per frame, per draw) don't allocate, log every frame, or take locks they don't need.
+
+**Settings and magic numbers**
+- No bare numbers with meaning: name them as constants next to where they're used, with the unit in the name
+  (`kFadeMs`, `kMaxViews`).
+- Every ini key is defined once, with its default and a one-line meaning; user-facing ones are documented in
+  `manifest/sim-qvfr.ini`.
+
+**Tests**
+- Every bug fix comes with a test that fails without it, where the code can be tested offline.
+
 ## Licence
 
 Contributions are under the project's [PolyForm Noncommercial License 1.0.0](LICENSE.md). MinHook and
