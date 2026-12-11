@@ -1,5 +1,5 @@
-// The settings resilience trace's side in api_focus.cpp (api_focus_trace.h), included at the end of api_focus.cpp inside
-// namespace acc: it reads that file's state (the eyes, the twins, the frame's counters) and writes nothing of it but the
+// The settings resilience trace's side in api_focus/ (api_focus_trace.h), included by api_focus/trace.cpp inside
+// namespace acc: it reads the route's state (the eyes, the twins, the frame's counters) and writes nothing of it but the
 // two extra gate frames of a capture (extraGates) and the fixes in effect (fixSceneAny, fixToneAny: the A/B's flips).
 namespace focus_trace {
 

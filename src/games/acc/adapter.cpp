@@ -86,7 +86,7 @@ double acc_fsr_render_share(bool& on, int& quality) {
 // The room's largest size, as a multiple of ACC's eyes: with ACC's DLSS its render size at most twice its output (UE's
 // upscalers stop at 2x); without it the size the layer offers, at most four times the periphery (the targets' memory).
 // Past either the focus views are drawn smaller to fit and Sim-QVFR's DLSS on them brings them to their size
-// (api_focus.cpp, room_plan.h): every setting keeps the room and multi-view rendering.
+// (api_focus/, room_plan.h): every setting keeps the room and multi-view rendering.
 // (Without ACC's DLSS, phase 5: up to eight times the periphery, so any periphery x focus setting keeps its room; the
 // layer clamps the offer to the runtime's largest image and the views_offered check logs whether the pair still fits.)
 constexpr double kRoomMaxWithDlss = 2.0, kRoomMaxOffered = 8.0;
@@ -341,7 +341,7 @@ public:
         }
         send_focus_size();
         if (noDlssRoom_ && offerScale_ > 1.0 && layout_.outer_width() > 0 && box_[0] > 0) {
-            // The room checked in pixels (room_plan.h room_x, api_focus.cpp pair_width): the eyes cut to the periphery in
+            // The room checked in pixels (room_plan.h room_x, api_focus/focus_box.cpp pair_width): the eyes cut to the periphery in
             // the offered targets' corner, the focus pair beside them
             const double nativeW = width / (layout_.outer_width() * offerScale_),
                          nativeH = height / (layout_.outer_height() * offerScale_);

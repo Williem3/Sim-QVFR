@@ -1,4 +1,4 @@
-// ACC's settings resilience trace ([experiment] acc_settings_trace=1, default 0; games/acc/api_focus.cpp): one log that
+// ACC's settings resilience trace ([experiment] acc_settings_trace=1, default 0; games/acc/api_focus/): one log that
 // shows which ACC graphics setting changed and which step of the focus views' chain changed with it.
 //   - `acc settings: snapshot ...` at the start: ACC's graphics settings only (menuSettings.json's graphicOptions and
 //     customGraphicOptions blocks and texCap/texDDS/texMips; vrSettings.json; GameUserSettings.ini's ScalabilityGroups
@@ -25,7 +25,7 @@
 //     records the step (`acc step: k/N begin ...`, `restore`, `done`; step=k on the trace's lines); each step's active
 //     time is split, the fixes ON then OFF.
 // The parts here are plain (no device): the files, the ledger's windows, the refusal and tone-claim tallies, the
-// near-miss limit, the capture schedule, the step script and the record file. api_focus.cpp gathers the facts
+// near-miss limit, the capture schedule, the step script and the record file. api_focus/ gathers the facts
 // (api_focus_trace.inl).
 #pragma once
 

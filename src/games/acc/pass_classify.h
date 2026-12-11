@@ -1,5 +1,5 @@
-// ACC's pass recognisers as plain decisions (games/acc/api_focus.cpp): which of UE's passes a draw or dispatch is, from
-// its shape alone (targets and their formats, sizes, inputs, counts), with no device and no game state. api_focus.cpp
+// ACC's pass recognisers as plain decisions (games/acc/api_focus/): which of UE's passes a draw or dispatch is, from
+// its shape alone (targets and their formats, sizes, inputs, counts), with no device and no game state. api_focus/
 // gathers the facts each one needs where it decides and asks here; tests/acc_settings_replay_test.cpp replays recorded
 // frames (logs\captures\acc-passes-<frame>.txt, [experiment] acc_settings_trace=1) through the same functions.
 //
@@ -141,7 +141,7 @@ inline std::string num(double v) {
 }
 inline std::string yesno(bool b) { return b ? "yes" : "no"; }
 
-// ---- Two-eye draws (api_focus.cpp on_draw_call) ----------------------------------------------------------------
+// ---- Two-eye draws (api_focus/observers.cpp on_draw_call) -----------------------------------------------------------
 struct PairFacts {
     unsigned instances = 0;
     bool instancedEntry = false;  // DrawIndexedInstanced or DrawInstanced
@@ -220,7 +220,7 @@ inline ViewVerdict eye_view(const ViewFacts& f, bool explain = false) {
     return r;
 }
 
-// ---- Per-eye passes (api_focus.cpp reissue_eye_draw) -------------------------------------------------------------
+// ---- Per-eye passes (api_focus/eye_reissue.cpp reissue_eye_draw) ----------------------------------------------------
 // A mask pass: geometry on the eye depth into one 8-bit target of the eye pair's size (UE's shadow projection).
 struct MaskFacts {
     bool enabled = true;  // config.maskEyeLayout
@@ -257,7 +257,7 @@ struct TraceFacts {
 inline bool trace_format(const TraceFacts& f) {
     return f.rt0Format == DXGI_FORMAT_R16G16B16A16_FLOAT || (f.anyFormat && is_scene_float_format(f.rt0Format));
 }
-// The target test alone (api_focus.cpp: whether to look at the inputs at all).
+// The target test alone (api_focus/: whether to look at the inputs at all).
 inline bool own_float_target(const TraceFacts& f) {
     return f.enabled && f.level == 0 && !f.dsv && f.rtTop == 1 && f.rt0 && trace_format(f) && !f.targetIsSceneColour;
 }
@@ -414,7 +414,7 @@ inline Verdict screen_light(const ScreenLightFacts& f, bool explain = false) {
     return v;
 }
 
-// ---- Dispatches (api_focus.cpp hzb_eye) --------------------------------------------------------------------------
+// ---- Dispatches (api_focus/eye_reissue.cpp hzb_eye) -----------------------------------------------------------------
 // An HZB build's UAV: a 2D texture of neither eye-pair size with a mip chain.
 inline bool hzb_uav_shape(bool tex2d, bool eyeSizeClass, unsigned mips) { return tex2d && !eyeSizeClass && mips >= 2; }
 struct HzbFacts {
@@ -440,7 +440,7 @@ inline Verdict hzb_build(const HzbFacts& f, bool explain = false) {
     return v;
 }
 
-// ---- The scene's end and the tone pass (api_focus.cpp past_scene, output_pass_eye, reissue_tone) ---------------------
+// ---- The scene's end and the tone pass (api_focus/ past_scene, output_pass_eye, reissue_tone) ---------------------
 enum SceneEnd { kSceneNotEnded = 0, kSceneEndDlss = 1, kSceneEndTaller = 2 };
 inline const char* scene_end_name(int r) {
     return r == kSceneEndDlss ? "ACC's DLSS ran" : r == kSceneEndTaller ? "a target taller than the eye targets" : "none";

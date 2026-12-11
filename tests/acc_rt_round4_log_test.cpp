@@ -1,4 +1,4 @@
-// Offline proof that round 4's logging runs before any headset run (games/acc/api_focus.cpp
+// Offline proof that round 4's logging runs before any headset run (games/acc/api_focus/test_hooks.cpp
 // api_focus_test_round4_dry_run): the A/B's three phases switch and report apart, each 900-frame line is written, the
 // "acc mvr no twin:" line lists a shader, and the self-check says "acc rt test:" valid (with DLSS built in) or names
 // only the DLSS check (a build without NVIDIA's SDK). Read back from the log file.
