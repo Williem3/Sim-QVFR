@@ -3,11 +3,15 @@
 // through, and the buffer regions behind ACE's root 0 / root 1 constant buffer addresses against what we copy of them.
 // The creation hooks pass straight through. The one thing used beyond the log: which command signatures run compute
 // work (signature_runs_compute), so the focus replays leave ACE's indirect dispatches out.
+// Also here: every command signature ACE makes (its first 64), each compute op left out of a replay (once per signature,
+// args buffer and list), the op census of the replayed lists (replay_op_census) and their DRED op tables (dred=1).
 #include "replay_internal.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
+#include <functional>
 #include <cinttypes>
 #include <cstdio>
 #include <map>
@@ -42,6 +46,8 @@ SRWLOCK sigLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12CommandSignature*, Signature> signatures;
 std::atomic<int> signaturesLogged{0};
 constexpr int kMaxSignaturesLogged = 32;
+std::atomic<int> signaturesMadeLogged{0};
+constexpr int kMaxSignaturesMadeLogged = 64;
 
 // The command signatures whose work is compute (ace_indirect::runs_compute): few (ACE's AMD legacy instance dispatch),
 // so a short lock-free list each replayed ExecuteIndirect reads. Written under sigLock only.
@@ -122,6 +128,8 @@ Committed3Fn committed3Original = nullptr;
 Placed2Fn placed2Original = nullptr;
 bool hooked = false;
 
+std::string args_text(const std::vector<D3D12_INDIRECT_ARGUMENT_DESC>& args);  // (below)
+
 HRESULT STDMETHODCALLTYPE createSigHook(ID3D12Device* d, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                         ID3D12RootSignature* root, REFIID riid, void** out) {
     const HRESULT hr = createSigOriginal(d, desc, root, riid, out);
@@ -138,6 +146,13 @@ HRESULT STDMETHODCALLTYPE createSigHook(ID3D12Device* d, const D3D12_COMMAND_SIG
         signatures[made] = std::move(s);  // (an address made again: the new one)
         note_compute_signature(made, compute);
         ReleaseSRWLockExclusive(&sigLock);
+        if (signaturesMadeLogged.fetch_add(1, std::memory_order_relaxed) < kMaxSignaturesMadeLogged) {
+            const std::vector<D3D12_INDIRECT_ARGUMENT_DESC> args(
+                desc->pArgumentDescs, desc->pArgumentDescs + (desc->pArgumentDescs ? desc->NumArgumentDescs : 0));
+            logf("ace amd diag: command signature 0x%p made: stride %u, %u args: %s; root signature %s%s", *out,
+                 desc->ByteStride, desc->NumArgumentDescs, args_text(args).c_str(), root ? "passed" : "none",
+                 compute ? " (compute: left out of the focus replays)" : "");
+        }
     }
     return hr;
 }
@@ -256,6 +271,11 @@ std::string arg_text(const D3D12_INDIRECT_ARGUMENT_DESC& a) {
         break;
     }
     return t;
+}
+std::string args_text(const std::vector<D3D12_INDIRECT_ARGUMENT_DESC>& args) {
+    std::string text;
+    for (size_t i = 0; i < args.size(); ++i) text += (i ? "; " : "") + arg_text(args[i]);
+    return text.empty() ? "none" : text;
 }
 std::string buffer_text(ID3D12Resource* r) {
     if (!r)
@@ -388,6 +408,141 @@ void amd_diag_root_cbvs(const Stream& s, UINT passBytes, UINT frameBytes) {
              ace_fingerprint_scene_root(s.cbv1Root) ? "ACE's scene one" : "not the scene one",
              layout.empty() ? " not read (made before the hook)" : layout.c_str());
     }
+}
+
+std::atomic<uint64_t> computeLeftOut{0};
+
+CensusOp signature_census(ID3D12CommandSignature* sig) {
+    CensusOp k = kCnIndirectUnknown;
+    AcquireSRWLockShared(&sigLock);
+    if (const auto it = signatures.find(sig); it != signatures.end() && !it->second.args.empty()) {
+        k = kCnKinds;
+        for (const D3D12_INDIRECT_ARGUMENT_DESC& a : it->second.args)
+            if (a.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ||
+                a.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS) {
+                k = kCnIndirectCompute;
+                break;
+            } else if (a.Type != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW &&
+                       a.Type != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) {
+                k = kCnIndirectState;  // (a dispatch after it still wins)
+            }
+    }
+    ReleaseSRWLockShared(&sigLock);
+    return k;
+}
+
+std::string signature_text(ID3D12CommandSignature* sig) {
+    std::string text = "unknown (made before the hook)";
+    AcquireSRWLockShared(&sigLock);
+    if (const auto it = signatures.find(sig); it != signatures.end() && !it->second.args.empty())
+        text = args_text(it->second.args);
+    ReleaseSRWLockShared(&sigLock);
+    return text;
+}
+
+void amd_diag_left_out(ID3D12CommandSignature* sig, ID3D12Resource* args, const char* listName) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static std::vector<std::string> said;  // signature, args buffer and list, as logged (32 at most)
+    char key[256];
+    std::snprintf(key, sizeof(key), "%p|%p|%s", static_cast<void*>(sig), static_cast<void*>(args),
+                  listName ? listName : "");
+    AcquireSRWLockExclusive(&lock);
+    const bool fresh = said.size() < 32 && std::find(said.begin(), said.end(), key) == said.end();
+    if (fresh) said.emplace_back(key);
+    ReleaseSRWLockExclusive(&lock);
+    if (fresh)
+        logf(
+            "ace amd diag: compute op left out of a focus replay: ExecuteIndirect, command signature 0x%p (%s), args "
+            "buffer %s, in ACE's list '%s'",
+            static_cast<void*>(sig), signature_text(sig).c_str(),
+            args ? ("'" + debug_name(args) + "'").c_str() : "none", listName ? listName : "unnamed");
+}
+
+namespace {
+constexpr uint64_t kDiagFrames = 5;
+std::atomic<uint64_t> diagFirstFrame{UINT64_MAX};
+const char* const kCensusNames[kCnKinds] = {
+    "SetComputeRootSignature (not recorded)",
+    "SetComputeRoot* arguments (not recorded)",
+    "Dispatch (not recorded: never replayed)",
+    "DispatchMesh (not recorded)",
+    "ExecuteBundle (not recorded)",
+    "SetDescriptorHeaps naming other heaps mid-list (recorded; replayed on our mirror)",
+    "BeginQuery/EndQuery (not recorded)",
+    "ResolveQueryData (not recorded)",
+    "ExecuteIndirect of a compute signature (left out of the replays)",
+    "ExecuteIndirect whose signature sets root arguments or buffer views (replayed as is)",
+    "ExecuteIndirect of a signature made before the hook (replayed as is)",
+    "ClearUnorderedAccessView* (not recorded)",
+    "ClearRenderTargetView (not recorded)",
+    "ClearDepthStencilView (not recorded)",
+    "CopyBufferRegion/CopyTextureRegion/CopyResource (not recorded)",
+    "ResolveSubresource (not recorded)",
+    "ResourceBarrier calls (not recorded: our twins keep their own states)",
+    "SetMarker (not recorded)",
+    "BeginEvent (not recorded)",
+    "SetGraphicsRootUnorderedAccessView (not recorded)",
+    "SetPredication (not recorded)"};
+}  // namespace
+
+bool amd_diag_first_frames(uint64_t frame) {
+    uint64_t first = diagFirstFrame.load(std::memory_order_relaxed);
+    if (first == UINT64_MAX) {
+        diagFirstFrame.compare_exchange_strong(first, frame);
+        first = diagFirstFrame.load();
+    }
+    return frame >= first && frame < first + kDiagFrames;
+}
+
+void amd_diag_census(const Stream& s, const char* listName, bool mono, uint64_t frame) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static std::vector<std::string> said;  // kind|list, as logged
+    static int lines = 0;
+    for (int k = 0; k < kCnKinds; ++k) {
+        if (!s.opCount[k]) continue;
+        const std::string key = std::to_string(k) + "|" + (listName ? listName : "");
+        AcquireSRWLockExclusive(&lock);
+        const bool fresh = lines < 256 && std::find(said.begin(), said.end(), key) == said.end();
+        if (fresh) {
+            said.push_back(key);
+            ++lines;
+        }
+        ReleaseSRWLockExclusive(&lock);
+        if (fresh)
+            logf("ace amd diag: op census: '%s' (%s, %u draws, frame %llu): %u x %s", listName ? listName : "unnamed",
+                 mono ? "per-eye" : "stereo", s.draws, static_cast<unsigned long long>(frame), s.opCount[k],
+                 kCensusNames[k]);
+    }
+}
+
+void amd_diag_op_table(const char* listName, bool mono, uint64_t frame, List* ours, uint32_t setupMarkers,
+                       const std::vector<dred_ops::Entry>& table) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static std::map<std::string, size_t>
+        last;  // the list's table as last logged (a hash): an unchanged one isn't again
+    static int lines = 0;
+    std::vector<std::string> text = dred_ops::table_lines(table, 900, 8);
+    size_t hash = std::hash<size_t>{}(setupMarkers);
+    for (const std::string& t : text) hash = hash * 31 + std::hash<std::string>{}(t);
+    const std::string name = (listName ? listName : "unnamed") + std::string(mono ? " (per-eye)" : "");
+    AcquireSRWLockExclusive(&lock);
+    const auto it = last.find(name);
+    const bool fresh = lines < 400 && (it == last.end() || it->second != hash);
+    if (fresh) {
+        last[name] = hash;
+        lines += static_cast<int>(text.size()) + 1;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    if (!fresh) return;
+    logf(
+        "ace amd diag: replay ops of '%s' (frame %llu, our list 0x%p 'Sim-QVFR focus replay'): SetMarkers #0-#%u are "
+        "our "
+        "setup (the step's name, ACE's list name, sky copies; then our constants Dispatches and a ResourceBarrier, no "
+        "markers); from #%u each marker is put right before the op it names (%zu items):",
+        name.c_str(), static_cast<unsigned long long>(frame), static_cast<void*>(ours),
+        setupMarkers ? setupMarkers - 1 : 0, setupMarkers, table.size());
+    for (size_t i = 0; i < text.size(); ++i)
+        logf("ace amd diag: replay ops of '%s' [%zu/%zu]: %s", name.c_str(), i + 1, text.size(), text[i].c_str());
 }
 
 bool signature_runs_compute(ID3D12CommandSignature* sig) {

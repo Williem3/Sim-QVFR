@@ -3,14 +3,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include <utility>
 
 #include <d3dcompiler.h>
 #include <wincodec.h>
 
 #include "../log.h"
+#include "../probe/d3d11_capture.h"  // write_png_bgra
 #include "compose_shader.h"
 #include "dxgi_formats.h"
+#include "report_images.h"
 
 namespace simqvfr {
 namespace {
@@ -684,6 +687,92 @@ bool QuadCompositor::save_left_eye(ID3D12Resource* image, D3D12_RESOURCE_STATES 
     if (SUCCEEDED(co))
         CoUninitialize();
     return ok;
+}
+
+bool QuadCompositor::save_report_image(ID3D12Resource* image, D3D12_RESOURCE_STATES state, const std::wstring& path,
+                                       UINT widthDivisor, std::shared_ptr<std::atomic<uint64_t>> budgetUsed) {
+    if (!ready_ || !image || !budgetUsed) return false;
+    const D3D12_RESOURCE_DESC desc = image->GetDesc();
+    const DXGI_FORMAT f = desc.Format;
+    const bool rgba =
+        f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    const bool bgra = f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                      f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8X8_UNORM ||
+                      f == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+    if ((!rgba && !bgra) || desc.SampleDesc.Count != 1 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+        logf("report images: %ls not saved: format %d, %u samples (8-bit colour, one sample only)", path.c_str(),
+             static_cast<int>(f), desc.SampleDesc.Count);
+        return false;
+    }
+    const UINT width = static_cast<UINT>(desc.Width / std::max(1u, widthDivisor)), height = desc.Height;
+    D3D12_RESOURCE_DESC part = desc;
+    part.Width = width;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+    UINT64 total = 0;
+    device_->GetCopyableFootprints(&part, 0, 1, 0, &footprint, nullptr, nullptr, &total);
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bufferDesc = {};
+    bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufferDesc.Width = total;
+    bufferDesc.Height = bufferDesc.DepthOrArraySize = bufferDesc.MipLevels = 1;
+    bufferDesc.SampleDesc.Count = 1;
+    bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    Com<ID3D12Resource> buffer;
+    if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer))))
+        return false;
+    Slot* slot = next_slot();
+    if (!slot) return false;
+    D3D12_RESOURCE_BARRIER toCopy = transition(image, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    slot->list->ResourceBarrier(1, &toCopy);
+    D3D12_TEXTURE_COPY_LOCATION dst{buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dst.PlacedFootprint = footprint;
+    D3D12_TEXTURE_COPY_LOCATION src{image, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    const D3D12_BOX box{0, 0, 0, width, height, 1};
+    slot->list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    D3D12_RESOURCE_BARRIER back = transition(image, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+    slot->list->ResourceBarrier(1, &back);
+    slot->keep[0] = buffer;  // (the thread holds it too: freed by whichever lets go last)
+    if (!submit(*slot)) return false;
+    // The wait, the read and the PNG on a thread of ours: the caller is inside the game's xrReleaseSwapchainImage.
+    std::thread([fence = fence_, value = slot->fenceValue, buffer, footprint, width, height, swap = rgba, path,
+                 budgetUsed] {
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const bool done = event && SUCCEEDED(fence->SetEventOnCompletion(value, event)) &&
+                          WaitForSingleObject(event, 10000) == WAIT_OBJECT_0 &&
+                          fence->GetCompletedValue() != UINT64_MAX;
+        if (event) CloseHandle(event);
+        uint8_t* mapped = nullptr;
+        if (!done || FAILED(buffer->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) {
+            logf("report images: %ls not saved (the copy didn't finish in 10 s)", path.c_str());
+            return;
+        }
+        unsigned w = 0, h = 0;
+        const std::vector<uint8_t> bgra = report_images::shrink_bgra(
+            mapped + footprint.Offset, width, height, footprint.Footprint.RowPitch,
+            report_images::shrink_factor(width, report_images::kReportImageMaxWidth), swap, w, h);
+        const D3D12_RANGE none{0, 0};
+        buffer->Unmap(0, &none);
+        // A PNG is at most its raw size (plus a little): reserved first, the file's real size kept.
+        const uint64_t reserve = bgra.size() + 4096;
+        uint64_t used = budgetUsed->load();
+        while (report_images::fits(used, reserve) && !budgetUsed->compare_exchange_weak(used, used + reserve)) {
+        }
+        if (!report_images::fits(used, reserve)) {
+            logf("report images: %ls not saved: the session's %llu MB for report pictures are used", path.c_str(),
+                 static_cast<unsigned long long>(report_images::kReportImageBytes >> 20));
+            return;
+        }
+        const bool ok = write_png_bgra(path, bgra, w, h);
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        const uint64_t bytes = ok && GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)
+                                   ? (uint64_t{a.nFileSizeHigh} << 32) | a.nFileSizeLow
+                                   : 0;
+        budgetUsed->fetch_sub(reserve - std::min(reserve, bytes));
+        logf("report images: %ls %s (%ux%u from %ux%u, %llu KB)", path.c_str(), ok ? "saved" : "FAILED", w, h, width,
+             height, static_cast<unsigned long long>(bytes >> 10));
+    }).detach();
+    return true;
 }
 
 bool QuadCompositor::save_views4_captures(ID3D12Resource* views, ID3D12Resource* output, const std::wstring& prefix) {

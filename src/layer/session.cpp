@@ -315,6 +315,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
                 cpu_load_start();
                 cpu_placement_start();
             }
+            log_vram("session start");  // then every 900 frames ("vram:", "gpu watch:")
         }
     }
     return r;

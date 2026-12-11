@@ -73,6 +73,8 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.gpuSteps = read_uint(ini, L"replay_gpu_steps", 0) != 0;
     f.maskAb = read_uint(ini, L"replay_mask_ab", 0) != 0 && f.gpuSteps;
     f.recordTiming = read_uint(ini, L"replay_record_timing", 0) != 0;
+    f.dredMarks = read_uint(ini, L"dred", 0) != 0;  // (the core reads it too: its DRED report)
+    f.opCensus = read_uint(ini, L"replay_op_census", 0) != 0;
     f.cullProbe = read_uint(ini, L"replay_cull_probe", 0) != 0;
     f.cull = static_cast<int>(read_uint(ini, L"replay_cull", api * 2));
     f.atmosphere = static_cast<int>(read_uint(ini, L"replay_atmosphere", api * 4));

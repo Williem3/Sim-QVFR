@@ -6,7 +6,9 @@
 // acquire and release, and are left in that state.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -126,6 +128,12 @@ public:
     bool save_image(ID3D12Resource* image, D3D12_RESOURCE_STATES state, const std::wstring& path) {
         return ready_ && image && save_left_eye(image, state, path, 1);
     }
+    // [experiment] report_images (quad/report_images.h): the left 1/widthDivisor of `image` (in `state`, left so) copied
+    // to a readback buffer on the queue and saved shrunk as a PNG at `path` by a thread of ours once the GPU is past the
+    // copy: no wait here (the caller is in the game's call). `budgetUsed`: the session's PNG bytes so far (the thread adds
+    // its file; a picture past the budget isn't written). False when the copy couldn't be recorded.
+    bool save_report_image(ID3D12Resource* image, D3D12_RESOURCE_STATES state, const std::wstring& path,
+                           UINT widthDivisor, std::shared_ptr<std::atomic<uint64_t>> budgetUsed);
     void shutdown();
 
 protected:

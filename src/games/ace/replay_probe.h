@@ -116,6 +116,13 @@ struct ReplayFocusSettings {
     bool gpuSteps = false;        // replay_gpu_steps=1 (diagnostic): GPU time by step from timestamps on ACE's queue, one
                                   // frame in sixteen, logged every 900 frames ("replay gpu:")
     bool costAb = false;
+    bool dredMarks = false;  // [experiment] dred=1 (diagnostic, the core's DRED report on): in the focus scene
+                             // replays a SetMarker before every draw and ExecuteIndirect, and per replayed ACE list
+                             // (its first frames) a table of what follows each marker ("ace amd diag: replay ops
+                             // of"): a DRED report's "after SetMarker #K" names the op (probe/dred_ops.h)
+    bool opCensus = false;   // replay_op_census=1 (diagnostic): the calls in a replayed ACE list that the recorder
+                             // doesn't replay as made, counted and logged once per kind and list over the first
+                             // frames with replays ("ace amd diag: op census:"); a few more pass-through hooks
     bool recordTiming = false;    // replay_record_timing=1 (diagnostic): where the CPU time recording the focus scene
                                   // replays goes (lock wait, work under the lock, setup, re-emission, its sky checks,
                                   // Close), logged every 900 frames at debug level ("replay record:")

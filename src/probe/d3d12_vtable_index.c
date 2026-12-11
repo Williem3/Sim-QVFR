@@ -61,3 +61,22 @@ size_t simqvfr_slot_CreatePipelineLibrary(void) { return SLOT(ID3D12Device1Vtbl,
 size_t simqvfr_slot_LoadGraphicsPipeline(void) { return SLOT(ID3D12PipelineLibraryVtbl, LoadGraphicsPipeline); }
 size_t simqvfr_slot_LoadPipeline(void) { return SLOT(ID3D12PipelineLibrary1Vtbl, LoadPipeline); }
 size_t simqvfr_slot_CreateCommandSignature(void) { return SLOT(ID3D12DeviceVtbl, CreateCommandSignature); }
+/* The ACE replay's op census (replay_op_census): pass-through counters on the command list's other calls. */
+size_t simqvfr_slot_ClearUnorderedAccessViewUint(void) { return SLOT(ID3D12GraphicsCommandListVtbl, ClearUnorderedAccessViewUint); }
+size_t simqvfr_slot_ClearUnorderedAccessViewFloat(void) { return SLOT(ID3D12GraphicsCommandListVtbl, ClearUnorderedAccessViewFloat); }
+size_t simqvfr_slot_ClearRenderTargetView(void) { return SLOT(ID3D12GraphicsCommandListVtbl, ClearRenderTargetView); }
+size_t simqvfr_slot_ClearDepthStencilView(void) { return SLOT(ID3D12GraphicsCommandListVtbl, ClearDepthStencilView); }
+size_t simqvfr_slot_CopyResource(void) { return SLOT(ID3D12GraphicsCommandListVtbl, CopyResource); }
+size_t simqvfr_slot_ResolveSubresource(void) { return SLOT(ID3D12GraphicsCommandListVtbl, ResolveSubresource); }
+size_t simqvfr_slot_ExecuteBundle(void) { return SLOT(ID3D12GraphicsCommandListVtbl, ExecuteBundle); }
+size_t simqvfr_slot_BeginQuery(void) { return SLOT(ID3D12GraphicsCommandListVtbl, BeginQuery); }
+size_t simqvfr_slot_EndQuery(void) { return SLOT(ID3D12GraphicsCommandListVtbl, EndQuery); }
+size_t simqvfr_slot_ResolveQueryData(void) { return SLOT(ID3D12GraphicsCommandListVtbl, ResolveQueryData); }
+size_t simqvfr_slot_SetMarker(void) { return SLOT(ID3D12GraphicsCommandListVtbl, SetMarker); }
+size_t simqvfr_slot_BeginEvent(void) { return SLOT(ID3D12GraphicsCommandListVtbl, BeginEvent); }
+size_t simqvfr_slot_SetGraphicsRootUnorderedAccessView(void) { return SLOT(ID3D12GraphicsCommandListVtbl, SetGraphicsRootUnorderedAccessView); }
+size_t simqvfr_slot_SetComputeRoot32BitConstant(void) { return SLOT(ID3D12GraphicsCommandListVtbl, SetComputeRoot32BitConstant); }
+size_t simqvfr_slot_SetComputeRootShaderResourceView(void) { return SLOT(ID3D12GraphicsCommandListVtbl, SetComputeRootShaderResourceView); }
+size_t simqvfr_slot_SetComputeRootUnorderedAccessView(void) { return SLOT(ID3D12GraphicsCommandListVtbl, SetComputeRootUnorderedAccessView); }
+size_t simqvfr_slot_SetPredication(void) { return SLOT(ID3D12GraphicsCommandListVtbl, SetPredication); }
+size_t simqvfr_slot_DispatchMesh(void) { return SLOT(ID3D12GraphicsCommandList6Vtbl, DispatchMesh); }
