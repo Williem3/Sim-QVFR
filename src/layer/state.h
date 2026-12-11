@@ -117,9 +117,9 @@ struct Experiment {
     // UNPREMULTIPLIED flag; a runtime ignoring it shows a bright, hazy ring), 1 premultiplied in linear light (a runtime
     // blending sRGB-encoded values shows a pale ring), 2 premultiplied in sRGB-encoded values (exact for a runtime that
     // blends encoded values and ignores the flag). Live: Ctrl+Alt+A cycles it (views4_submit), a log line each time.
-    // 7: clean on Pimax (blends sRGB-encoded values, ignores the unpremultiplied flag; run 8), 8: its linear twin, clean
-    // on SteamVR (blends in linear light as OpenXR says; 2026-12-09). Unset in the ini: chosen by the runtime at
-    // xrCreateSession (focusLayerAlphaAuto; focus_layer_alpha_for_runtime).
+    // 7: for Pimax (blends sRGB-encoded values, ignores the unpremultiplied flag), 8: its linear twin, for SteamVR (blends
+    // in linear light as OpenXR says). Unset in the ini: chosen by the runtime at xrCreateSession (focusLayerAlphaAuto;
+    // focus_layer_alpha_for_runtime). (recon: focus-layer/alpha-per-runtime)
     std::atomic<int> focusLayerAlpha = 8;
     bool focusLayerAlphaAuto = true;
     bool focusLayerTrace = false;

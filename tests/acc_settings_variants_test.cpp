@@ -75,10 +75,11 @@ const Variant kVariants[] = {
     // sharpened into the final image two eyes wide with no gap (accset2 capture 26888 passes 1231-1234, 1264-1267)
     {"room-fsr-quality", "no DLSS, FSR at 67%: the layer's room, eyes rendered at 67% of the offer, upscaled and sharpened"},
     {"room-fsr-performance", "no DLSS, FSR at 50%: the layer's room, eyes rendered at 50% of the offer, upscaled and sharpened"},
-    // Phase 6 (accset5): the real FSR's EASU constants (AMD's FsrEasuConOffset: con0 = the input viewport over the
+    // The real FSR's EASU constants (AMD's FsrEasuConOffset: con0 = the input viewport over the
     // output, 0.5 x that - 0.5 + the input's x; con1 = 1 / the input texture's size), and a right-eye post pass that
     // clamps to UE's UVViewportMin / UVViewportMax (X1/BW = 0.5 beside the eye's maximum). Each also run without
-    // acc_cut_uv_rewrite (-nouv): its eyes must then differ from the run without the room (the break accset4 saw).
+    // acc_cut_uv_rewrite (-nouv): its eyes must then differ from the run without the room (the break this guards
+    // against; recon: acc/settings-resilience).
     {"room-fsr-ratios", "no DLSS, FSR at 67% with the real EASU constants (ratios to the output), acc_cut_uv_rewrite on"},
     {"room-fsr-ratios-nouv", "no DLSS, FSR at 67% with the real EASU constants, acc_cut_uv_rewrite off (the break)"},
     {"room-fxaa-uvrect", "no DLSS, the room, each eye's tone pass clamping to its UV rectangle, acc_cut_uv_rewrite on"},

@@ -1,11 +1,11 @@
-// Phase 7 (accset6, P1): a test package's ACC keys as the game reads them. The launcher started with -acc makes this
-// launch's settings from the package root's sim-qvfr.ini (launcher/settings.h launch_game_settings: the ini itself when
-// its [launcher] game is acc, else that ini with ACC's per-game keys, its sizes, applied; [experiment] keys come from the
-// root ini alone) and copies them into logs\run-*\sim-qvfr.ini, which the game's layer reads (api_focus_config). In
-// accset5 acc_cut_uv_rewrite=1 was written into games\acc\sim-qvfr-acc.ini only (the per-game copy, which a launch never
-// reads for [experiment]), and the read-back checked that file: the run had it off.
-//   - without arguments: a package made here, the key in the per-game copy only (accset5's mistake: found missing),
-//     then in the root ini too (found as required);
+// A test package's ACC keys as the game reads them. The launcher started with -acc makes this launch's settings from
+// the package root's sim-qvfr.ini (launcher/settings.h launch_game_settings: the ini itself when its [launcher] game is
+// acc, else that ini with ACC's per-game keys, its sizes, applied; [experiment] keys come from the root ini alone) and
+// copies them into logs\run-*\sim-qvfr.ini, which the game's layer reads (api_focus_config). Why: an [experiment] key
+// written only into games\acc\sim-qvfr-acc.ini (the per-game copy, which a launch never reads for [experiment]) once
+// left a test run with the key off while the read-back said it was on. (recon: acc/settings-resilience)
+//   - without arguments: a package made here, the key in the per-game copy only (must be found missing), then in the
+//     root ini too (found as required);
 //   - with a package folder (sim_qvfr_tests.exe acc_package_keys_test <folder>): that package's steps files' "require:"
 //     lines checked against what its launch would hand the game.
 #include <windows.h>

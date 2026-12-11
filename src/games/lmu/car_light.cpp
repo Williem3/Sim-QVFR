@@ -452,14 +452,14 @@ float2 pixel_of(float3 v, int r, float2 origin, float2 size) {
 
 // A point (view space) looked up where it was drawn: in the focus view when it falls inside it (sharper), else in the
 // eye's own region, whichever view the pixel asking is in. Both views then see the same occluders: the focus view
-// alone lost every car past its edge, and its searches stopped there (run 4, 2026-11-19: shadows cast away from a
+// alone lost every car past its edge, and its searches stopped there (shadows cast away from a
 // light ended short or went missing in the focus area, not around it). `lq`: the drawn surface's distance from the
 // camera there, `slot` its car slot. 1: found; 0: nothing drawn there (the sky); -1: off both views (a search toward
-// a light stops there: it only leaves further, and carrying on doubled the floodlight shadows' cost, run 5).
+// a light stops there: it only leaves further, and carrying on doubled the floodlight shadows' cost).
 // Two values in [0, 1) fixed to the world point `P` (view space, `lp` its distance): the AO kernel's turn and the
 // shadow searches' offsets. In cells about a periphery pixel across at that distance (rounded to a power of two, so
 // neighbours share them), the same in both eyes and in the focus view as around it: from the screen's pixels the two
-// eyes dithered the same spot differently (review, 2026-11-19).
+// eyes dithered the same spot differently.
 float2 world_noise(float3 P, float lp) {
     float3 W = mul((float3x3)viewM, P - viewM[3].xyz);  // view to world (viewM is rigid: its rotation's transpose)
     float cell = exp2(round(log2(max(lp * 0.0008, 1e-4))));
@@ -555,8 +555,8 @@ float3 neighbour(int2 q, int r, float2 origin, float2 size, float3 none) {
 }
 
 // The surface's direction smoothed over `width` metres of the same car part (slot `s`): the depth is flat across each
-// triangle, so pixel-to-pixel differences give each triangle one direction and the shading steps at its edges (run 1,
-// 2026-11-18: facets in the highlights). Two rings of eight points around the pixel, at the width and half of it, each
+// triangle, so pixel-to-pixel differences give each triangle one direction and the shading steps at its edges
+// (facets in the highlights). Two rings of eight points around the pixel, at the width and half of it, each
 // point kept when it is the same part and on the same surface (its distance from the camera within a slope's reach);
 // the fan of triangles between consecutive kept points summed (each by its area) into one direction. Too few kept: the
 // pixel's own.

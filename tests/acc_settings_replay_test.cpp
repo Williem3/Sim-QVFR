@@ -5,12 +5,12 @@
 // agree with the replay's. A capture of a setting that breaks the focus area becomes a fixture here (missing steps
 // fail until the recognisers take it). With an argument: that folder's records instead (a run's logs\captures).
 //
-// Each fixture is replayed twice (phase 4, 2026-12-02):
-//   - "as recorded": the fixes as the capture had them (real-*: the accset2 run, before acc_tone_no_gap_target and
+// Each fixture is replayed twice:
+//   - "as recorded": the fixes as the capture had them (real-*: recorded before acc_tone_no_gap_target and
 //     acc_tone_single_claim existed). The captures of the settings that broke the focus area must show that break here:
 //     AA at TAA misses its tone passes (ACC's final image two eyes wide with no gap), FSR takes two tone passes per eye.
 //   - "fixes on": every fix on, as the package runs it: every chain step claimed, one tone pass per eye.
-// Steps a setting removes from ACC's frame (no pass of that shape drawn) are listed per fixture, with the reason.
+// (recon: acc/settings-resilience)
 #include <algorithm>
 #include <cstdio>
 #include <cstring>

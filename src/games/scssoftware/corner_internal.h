@@ -104,9 +104,8 @@ struct State {
     ComPtr<ID3D11Buffer> rowsCb;  // run_cs's b1 (512 bytes): the rewritten shader's rows read by a fixed index
     // A draw's rewritten range (rewrite): the game's copied in, the compute shader's output, the constant buffer bound for
     // the draw. A ring of sets, a fresh one for every rewrite: with one set, the next rewrite wrote the buffers while the
-    // GPU could still be running the draw before it, and on the user's RTX 5070 Ti (2026-11-17) a long full-screen pass
-    // (the tone mapping's) read another pass's constants, turned its debug number print on and printed a NaN: a digit
-    // loop of ~4 billion steps, the GPU hang (Aftermath dump of run 8). [experiment] scs_rewrite_ring=0: one set again.
+    // GPU could still be running the draw before it, so a long full-screen pass could read another pass's constants (a
+    // GPU hang on a user's card). [experiment] scs_rewrite_ring=0: one set again. (recon: ats/gpu-hangs)
     struct RewriteSet {
         ComPtr<ID3D11Buffer> in, out, cb;
         ComPtr<ID3D11ShaderResourceView> inView;

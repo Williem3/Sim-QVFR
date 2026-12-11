@@ -9,15 +9,13 @@
 #                                        backup, ACC's own file untouched)
 #   acc-profiles.ps1 -Switch launch-<n> -Start <launcher>   the numbered launch files (package root): the profile made
 #                                        from the backup, its keys read back from the written file, one line of what was
-#                                        set, then Sim-QVFR's launcher started straight into ACC (-acc)
-# Phase 8 (accset7): ACC also keeps its scalability groups in AppData\Local\AC2\Saved\Config\WindowsNoEditor\
-# GameUserSettings.ini [ScalabilityGroups]; accset5's "Effects one step down" left sg.EffectsQuality=0 there and the next
-# launches started at Effects Low. A launch file and the restore also back that file up (once, GameUserSettings.user-
-# backup.ini beside it, never overwritten) and set that section to the baseline: accset1's first snapshot (2026-12-02
-# 06:56, before any test changed it: sg.ShadingQuality=3 alone; no copy of the file from before the tests exists), every
-# other section left as it is, read back. A launch also writes games\acc\acc-launch-expected.txt beside the steps files:
-# every graphics key the launch set up, which the session compares with what ACC reads (the "Settings not as intended"
-# card names each difference).
+# ACC also keeps its scalability groups in AppData\Local\AC2\Saved\Config\WindowsNoEditor\GameUserSettings.ini
+# [ScalabilityGroups], and a profile left there carries into the next launches. So a launch file and the restore also
+# back that file up (once, GameUserSettings.user-backup.ini beside it, never overwritten) and set that section to the
+# baseline (sg.ShadingQuality=3 alone), every other section left as it is, read back. A launch also writes
+# games\acc\acc-launch-expected.txt beside the steps files: every graphics key the launch set up, which the session
+# compares with what ACC reads (the "Settings not as intended" card names each difference).
+# (recon: acc/settings-resilience)
 # Each profile changes its keys in graphicOptions and in customGraphicOptions, wherever the key is in that block, and
 # nothing else: the file's text stays as ACC wrote it except for those values. Refuses while ACC is running (it writes
 # the file itself when it closes).
