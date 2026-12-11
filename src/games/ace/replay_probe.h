@@ -105,7 +105,7 @@ struct ReplayFocusSettings {
                                   // AMD ACE's per-eye scene lists share one indirect argument buffer that the next eye's
                                   // culling rewrites: replays after the whole batch read the other eye's arguments (GPU
                                   // page fault, device hung; issues 69/71). 0: after the game's whole batch, as before.
-    int cull = 0;                // replay_cull: ACE's instance visibility pass replayed with the focus frustums, the focus
+    int cull = 0;                 // replay_cull: ACE's instance visibility pass replayed with the focus frustums, the focus
                                   // replays' indirect draws from its results: 1 computed only, 2 used, 3 used in alternate
                                   // 900-frame windows (an A/B)
     bool cullProbe = false;       // replay_cull_probe=1 (diagnostic): by 900-frame window, the focus scene replays whole,

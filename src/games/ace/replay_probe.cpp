@@ -647,6 +647,20 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             get(sig); get(max); get(args); get(argsOffset); get(count); get(countOffset);
             if (sub && sub->skip == 1)
                 break;
+            // ACE's compute work in a scene list (AMD: its legacy instance dispatch) stays out of the focus replays. The
+            // stream holds its compute PSO but not its compute root signature or arguments, so it would run under ours
+            // (GPU page fault, device hung; issues 69/71), and it writes ACE's buffers. ACE's own list just ran it for
+            // eyes that contain the focus views: the draws after read its results.
+            if (sub && signature_runs_compute(sig)) {
+                amd_diag_indirect(sig, max, args, argsOffset, count, countOffset, curRoot, s, *sub);
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    logf("replay: ACE's indirect dispatch (command signature 0x%p, compute) left out of the focus "
+                         "replays: ACE's own list runs it (its AMD legacy instance dispatch); our replays never run the "
+                         "game's compute work",
+                         static_cast<void*>(sig));
+                break;
+            }
             if (sub && sub->targets)
                 probeIndirect.fetch_add(1, std::memory_order_relaxed);
             if (sub && sub->argsFrom && args == sub->argsFrom)

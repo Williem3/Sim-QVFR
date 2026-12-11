@@ -776,6 +776,11 @@ target_link_libraries(scs_dlss_test PRIVATE sim_qvfr_core)
 sim_qvfr_test(ace_mirror_test tests/ace_mirror_test.cpp)
 target_include_directories(ace_mirror_test PRIVATE src)
 target_compile_options(ace_mirror_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of which command signatures the focus replays leave out: compute, not draws (tests/ace_indirect_kind_test.cpp).
+sim_qvfr_test(ace_indirect_kind_test tests/ace_indirect_kind_test.cpp)
+target_include_directories(ace_indirect_kind_test PRIVATE src)
+target_compile_definitions(ace_indirect_kind_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_indirect_kind_test PRIVATE /W4 /permissive- /utf-8)
 # Offline check of the API path's depth terms from a focus view's inverse projection (tests/ace_fixation_test.cpp).
 sim_qvfr_test(ace_fixation_test tests/ace_fixation_test.cpp)
 target_include_directories(ace_fixation_test PRIVATE src ${THIRD_PARTY}/openxr/include)

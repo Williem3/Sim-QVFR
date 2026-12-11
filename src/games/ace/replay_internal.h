@@ -811,6 +811,9 @@ void amd_diag_indirect(ID3D12CommandSignature* sig, UINT max, ID3D12Resource* ar
                        const Substitution& sub);
 // At the first focus record: the buffer regions behind ACE's root 1 / root 0 addresses against the bytes we copy.
 void amd_diag_root_cbvs(const Stream& s, UINT passBytes, UINT frameBytes);
+// Whether ACE made this command signature for compute work (DISPATCH / DISPATCH_RAYS: its AMD legacy instance
+// dispatch). Lock-free; false for draws and for a signature not followed (logged once).
+bool signature_runs_compute(ID3D12CommandSignature* sig);
 bool invert(const double (&m)[4][4], double (&out)[4][4]);
 EyeNow eye_now(uint64_t state);
 EyeOut eye_out(const EyeNow& now, uint64_t out);  // eye_now / eye_out: here, per draw and per dispatch

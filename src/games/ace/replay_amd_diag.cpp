@@ -1,7 +1,8 @@
 // AMD device-hung diagnostics (issues 69/71): what our focus replays hand the GPU at their first ExecuteIndirect, logged
 // once each ("ace amd diag:"). ACE's command signatures as it makes them, the args and count buffers our replay passes
 // through, and the buffer regions behind ACE's root 0 / root 1 constant buffer addresses against what we copy of them.
-// Info only: nothing here changes what is drawn. The creation hooks pass straight through.
+// The creation hooks pass straight through. The one thing used beyond the log: which command signatures run compute
+// work (signature_runs_compute), so the focus replays leave ACE's indirect dispatches out.
 #include "replay_internal.h"
 
 #include <windows.h>
@@ -17,6 +18,7 @@
 #include "../../engine/code_patch.h"
 #include "../../log.h"
 #include "fingerprint_gate.h"
+#include "indirect_kind.h"
 
 extern "C" size_t simqvfr_slot_CreateCommandSignature(void);
 extern "C" size_t simqvfr_slot_CreateCommittedResource(void);
@@ -40,6 +42,39 @@ SRWLOCK sigLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12CommandSignature*, Signature> signatures;
 std::atomic<int> signaturesLogged{0};
 constexpr int kMaxSignaturesLogged = 32;
+
+// The command signatures whose work is compute (ace_indirect::runs_compute): few (ACE's AMD legacy instance dispatch),
+// so a short lock-free list each replayed ExecuteIndirect reads. Written under sigLock only.
+constexpr int kMaxComputeSignatures = 32;
+std::atomic<ID3D12CommandSignature*> computeSignatures[kMaxComputeSignatures] = {};
+std::atomic<int> computeSignatureCount{0};
+
+void note_compute_signature(ID3D12CommandSignature* sig, bool compute) {
+    const int n = computeSignatureCount.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i)
+        if (computeSignatures[i].load(std::memory_order_relaxed) == sig) {
+            if (!compute)  // an address made again, now for draws
+                computeSignatures[i].store(nullptr, std::memory_order_release);
+            return;
+        }
+    if (!compute)
+        return;
+    for (int i = 0; i < n; ++i) {
+        ID3D12CommandSignature* none = nullptr;
+        if (computeSignatures[i].compare_exchange_strong(none, sig, std::memory_order_release))
+            return;
+    }
+    if (n < kMaxComputeSignatures) {
+        computeSignatures[n].store(sig, std::memory_order_release);
+        computeSignatureCount.store(n + 1, std::memory_order_release);
+        return;
+    }
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        logf("replay: more than %d compute command signatures: command signature 0x%p not followed, its indirect "
+             "dispatches stay in the focus replays",
+             kMaxComputeSignatures, static_cast<void*>(sig));
+}
 
 // Buffers as ACE made them, by GPU address. No reference is held: an entry may outlive its buffer, so a lookup takes
 // the newest buffer made over the address (a freed one's range is most likely reused by a later creation).
@@ -97,8 +132,11 @@ HRESULT STDMETHODCALLTYPE createSigHook(ID3D12Device* d, const D3D12_COMMAND_SIG
         s.root = root;
         if (desc->pArgumentDescs)
             s.args.assign(desc->pArgumentDescs, desc->pArgumentDescs + desc->NumArgumentDescs);
+        const bool compute = ace_indirect::runs_compute(s.args.data(), s.args.size());
         AcquireSRWLockExclusive(&sigLock);
-        signatures[static_cast<ID3D12CommandSignature*>(*out)] = std::move(s);  // (an address made again: the new one)
+        auto* const made = static_cast<ID3D12CommandSignature*>(*out);
+        signatures[made] = std::move(s);  // (an address made again: the new one)
+        note_compute_signature(made, compute);
         ReleaseSRWLockExclusive(&sigLock);
     }
     return hr;
@@ -350,6 +388,21 @@ void amd_diag_root_cbvs(const Stream& s, UINT passBytes, UINT frameBytes) {
              ace_fingerprint_scene_root(s.cbv1Root) ? "ACE's scene one" : "not the scene one",
              layout.empty() ? " not read (made before the hook)" : layout.c_str());
     }
+}
+
+bool signature_runs_compute(ID3D12CommandSignature* sig) {
+    if (!hooked) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            logf("replay: command signatures not followed (their creation hook is not installed): every indirect call "
+                 "is replayed as recorded, a compute one too");
+        return false;
+    }
+    const int n = computeSignatureCount.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i)
+        if (computeSignatures[i].load(std::memory_order_acquire) == sig)
+            return true;
+    return false;
 }
 
 }  // namespace simqvfr::replay_detail
