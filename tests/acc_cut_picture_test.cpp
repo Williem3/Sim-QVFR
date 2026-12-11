@@ -1,5 +1,5 @@
 ﻿// Phase 6 (accset5) offline checks, beside the WARP rig's variants (tests/acc_settings_variants_test.cpp):
-//   - acc_cut_uv_rewrite (games/acc/api_focus.cpp build_value_map, cut_uv_rect): the cut's value map with the fix off
+//   - acc_cut_uv_rewrite (games/acc/api_focus/eye_params.cpp build_value_map, cut_uv_rect): the cut's value map with the fix off
 //     and on, at accset4's own sizes. Launch 3 (FSR at 67%: eyes 2796x2246 in 5592x2248, handed over at 4172x3351, the
 //     cut 696x559): FSR's EASU constants as AMD's FsrEasuConOffset writes them (con0 = input viewport / output, 0.5 x
 //     that - 0.5 + the input's x) are not the cut's with the fix off and are with it on. Launch 2 (FXAA: eyes 3165x2542,

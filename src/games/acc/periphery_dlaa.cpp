@@ -133,7 +133,7 @@ void periphery_dlaa_four_views(bool on, int eyePreset, int focusPreset) {
 // R2's room (option B, 2026-11-26): ACC's render size answered this many percent of its output (0 or 100: the
 // output), so UE makes its targets before its DLSS that much larger on both axes (probe 2026-11-26 02:47: at 170%
 // eyes 2205x1772 in 4416x1772 targets for a 1297x1042 output, the output and the post chain unchanged). The cut
-// (api_focus.cpp) draws the eyes at their output size in the corner; the rest is room for the focus views. ACC's
+// (api_focus/) draws the eyes at their output size in the corner; the rest is room for the focus views. ACC's
 // feature is made at render = output (DLAA) and its evaluations read the corner (periphery_dlaa_set_cut).
 std::atomic<int> roomPercent{0};
 void periphery_dlaa_room_probe(int percent) { roomPercent = percent; }
@@ -881,7 +881,7 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
     }
     // Four views: ours if remade for a live preset (four_views_handle)
     const NVSDK_NGX_Handle* use = !ownDepth && bag ? four_views_handle(c, h, const_cast<Bag*>(bag)) : h;
-    ++evalDepth;  // NGX's own Direct3D calls while it runs (api_focus.cpp leaves them alone)
+    ++evalDepth;  // NGX's own Direct3D calls while it runs (api_focus/ leaves them alone)
     const NVSDK_NGX_Result r = evaluateOriginal(c, use, bag, progress);
     --evalDepth;
     if (watch)

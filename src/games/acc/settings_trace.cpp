@@ -365,7 +365,7 @@ bool Watch::poll(uint64_t frame, double nowMs, std::vector<Change>* changesOut) 
 }
 
 namespace {
-std::string stepTag;  // (set_step_tag: the game's thread, under api_focus.cpp's mutex)
+std::string stepTag;  // (set_step_tag: the game's thread, under api_focus/state.cpp's mutex)
 
 uint64_t to_u64(const std::string& s) { return std::strtoull(s.c_str(), nullptr, 10); }
 }  // namespace

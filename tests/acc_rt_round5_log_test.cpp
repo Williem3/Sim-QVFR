@@ -1,4 +1,4 @@
-// Offline proof that round 5's logging runs before any headset run (games/acc/api_focus.cpp
+// Offline proof that round 5's logging runs before any headset run (games/acc/api_focus/test_hooks.cpp
 // api_focus_test_round5_dry_run): acc_rt_ab=3's three phases switch and report apart, each round 5 line is written
 // ("acc rt round 5:", "acc rt dispatch cut:", "acc rt per-eye redraw:", "acc rt load buckets:", "acc rt per 1000 draws:",
 // "acc rt light gates:", "acc rt exact:" with a buffer that differs), and the self-check says "acc rt test:" valid (with

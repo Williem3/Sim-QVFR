@@ -32,7 +32,7 @@ inline RoomFactor plan_room_factor(double outerW, double outerH, double focusW, 
     return r;
 }
 
-constexpr int kRoomAlign = 16;  // the room's left edge on a 16-pixel step (api_focus.cpp mvr_room_x)
+constexpr int kRoomAlign = 16;  // the room's left edge on a 16-pixel step (api_focus/mvr.cpp mvr_room_x)
 // The room's left edge in ACC's targets: past both eyes (drawn at `eyeW`, `gap` apart) and a margin.
 inline int room_x(int eyeW, int gap) { return (2 * eyeW + gap + 16 + kRoomAlign - 1) / kRoomAlign * kRoomAlign; }
 
@@ -60,7 +60,7 @@ inline void cut_prev_screen_rule(const float (&src)[4], double outputW, double v
     out[3] = src[3];
 }
 
-// The focus views' sizes for one layout (api_focus.cpp focus_for): each shown at outW x outH (the layer composes them
+// The focus views' sizes for one layout (api_focus/focus_box.cpp focus_for): each shown at outW x outH (the layer composes them
 // there), drawn at the DLSS mode's share of it (focusScale percent) and smaller still to fit the room beside the eyes,
 // the focus pair's HZB and the twins already made (a live change keeps them: capW..capOutH, 0: none yet), our DLSS
 // bringing them up to 3x (`upscaler`); past that the shown size comes down too (the density limited). The twins'

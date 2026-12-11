@@ -1,7 +1,7 @@
 // ACC's focus views through DLAA (API-level QVFR, R1 step 5; docs/recon-acc.md, local): ACC upscales each eye with its
 // own DLSS (3462x2781 to 5190x4168 in the 2026-11-15 runs); a focus view is drawn at the eye's output density already,
 // so it is anti-aliased at its own size by a DLSS feature of ours (engine/ngx_dlss.h), with its own history. Every
-// input is the focus view's own, from the twins api_focus.cpp draws:
+// input is the focus view's own, from the twins api_focus/ draws:
 //   - colour: the focus pair's lit scene colour (HDR), each view's rectangle of it;
 //   - depth: the pair's depth (UE's reversed Z), each view's part copied out;
 //   - motion vectors: UE's velocity target where something moving was drawn (4.26's encoding: v x 0.2495 + 32767 /
