@@ -67,7 +67,7 @@ struct ValueMap {
     bool cutUv = false;     // built with acc_cut_uv_rewrite's entries (the cut: fixCutUv)
     float cutOut[2] = {};   // ... for this output size (cutOutput)
     uint64_t stamp = 0;  // which build: rewrites cached for one build hold for it alone
-    // [experiment] acc_rt_scan_prefilter (2026-12-02, accfg9): which of the sets above may hold a value near a float, by
+    // [experiment] acc_rt_scan_prefilter: which of the sets above may hold a value near a float, by
     // the float's magnitude (its bits >> 15: the exponent and the mantissa's top 8 bits, a bucket 1/256 to 1/128 of the
     // value wide), so focus_cb's full scan tests a float against a set only when the set has a value in its bucket or
     // the next. Each value is marked over (1 +- 1e-5) of itself, five times the widest tolerance a test uses (2e-6): a
@@ -138,9 +138,9 @@ struct LightGrid {
     int blocks = 0;           // ForwardLightData copies patched in the buffer (instanced stereo: the eyes' two)
 };
 
-// [experiment] acc_rt_layout_ops (2026-12-02, accfg11): a game buffer's last full scan for an eye, kept by its layout
+// [experiment] acc_rt_layout_ops: a game buffer's last full scan for an eye, kept by its layout
 // (size, eye, value map, cut state, box): a car's buffer changes every frame (its transform), so the ops cache, keyed by
-// the contents, missed ~825 times a frame at ~8.7 us each (accfg10). The next scan of that buffer runs again only the
+// the contents, missed ~825 times a frame at ~8.7 us each. The next scan of that buffer runs again only the
 // steps whose window holds a changed float (ScanStep), until it is back on a step of the last scan; the rest of the
 // last scan's output stands. The same output as the full scan, bit for bit (acc_layout_ops_test).
 struct LayoutScan {

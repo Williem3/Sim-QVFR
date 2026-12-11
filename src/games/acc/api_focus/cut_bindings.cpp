@@ -122,7 +122,7 @@ bool lastOutputReads = false;
 
 FastCut fastCut;
 
-// ---- acccpu3 change A: [experiment] acc_rt_state_once (rt::StateMirror: what the context holds in the cut's slots) ---
+// ---- change A: [experiment] acc_rt_state_once (rt::StateMirror: what the context holds in the cut's slots) ---
 // The constant buffer slots (VS, PS) and pixel shader views holding the cut's after a draw; the cut's viewports and
 // scissor left (soVp/soSc: as set). The game's own are gb's (the game's binds tracked as ever).
 rt::StateMirror<kSlots> soMirror;

@@ -130,7 +130,7 @@ struct RtGateTally {
     double sum[kKinds] = {}, worst[kKinds] = {2, 2, 2, 2, 2};
     double brightSum = 0;
     uint64_t brightN = 0;
-    // acccpu3: the depth gate's agreement at 0,0 by depth band (rt::DepthBand: points, agreeing), the light gate's
+    // the depth gate's agreement at 0,0 by depth band (rt::DepthBand: points, agreeing), the light gate's
     // focus/eye ratios by band and channel (rt::BandTally), the light gates run without a depth read-back
     uint64_t depthBandN[rt::kBandCount] = {}, depthBandAgree[rt::kBandCount] = {};
     rt::BandTally light;
@@ -172,7 +172,7 @@ void slack_queue(int kind);
 void slack_flush(int why);
 extern rt::AbClock rtAbClock;
 
-// acccpu3: who called focus_cb ("acc rt cb by class:"), set around each call site (CallerScope), and this draw's class
+// who called focus_cb ("acc rt cb by class:"), set around each call site (CallerScope), and this draw's class
 // (rt::draw_class, set by the draw and dispatch hooks)
 enum CbCaller { kCallerRedraw, kCallerDispatchRedraw, kCallerCutSlot, kCallerCutLegacy, kCallerDispatchCut, kCallerOther, kCallerCount };
 
@@ -190,7 +190,7 @@ struct CallerScope {
 
 // This 900-frame window's pieces (ticks unless named otherwise; counts per window)
 struct RtWindow {
-    // acccpu3 change A ("acc rt state once:"): draws through it, those that set nothing of the cut's shared state (the
+    // change A ("acc rt state once:"): draws through it, those that set nothing of the cut's shared state (the
     // context held it), those whose slot work was left out (the same signature), the draws the old way would have put
     // back after, the put-backs made (by SoWhy), the set calls made against the old way's (sets and put-backs), the
     // draws fallen back (SoFell), the game's binds over a slot holding ours, and the old-way compares
@@ -245,7 +245,7 @@ struct RtWindow {
     // The cut's hooks besides the bound-state path ("acc rt cut hooks besides:"): ticks per piece
     uint64_t hookLock = 0, hookNewFrame = 0, hookGpu = 0, hookBefore = 0, hookAfter = 0, hookAfterLock = 0;
     uint64_t hookDispatch = 0, hookBind = 0, hookBinds = 0, hookVp = 0, hookVps = 0, hookDraws = 0, hookAfters = 0;
-    // acccpu3: the fog twins made (new textures) and kept (the other size's twin swapped back in), "acc rt fog twins:"
+    // the fog twins made (new textures) and kept (the other size's twin swapped back in), "acc rt fog twins:"
     uint64_t fogMade = 0, fogKept = 0;
     // "acc rt focus passes:" the eyes' AO and reflection passes ACC drew (the per-eye redraw's verdicts) and what the
     // focus views got: resampled from the eye, hybrid (resampled, then traced over), or traced / drawn again in the

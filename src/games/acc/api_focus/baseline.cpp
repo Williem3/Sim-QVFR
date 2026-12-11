@@ -21,7 +21,7 @@
 
 namespace acc {
 
-// ---- [experiment] baseline=1 with acc_baseline_draws (acccpu3): ACC as it is, its draws counted -----------------------
+// ---- [experiment] baseline=1 with acc_baseline_draws: ACC as it is, its draws counted -----------------------
 // The QVFR-on run's "acc rt per 1000 draws:" divides the hooks' time by the game's draws; the baseline counts the same
 // draws (every direct draw the API path's draw hook sees: DrawIndexed, Draw, DrawIndexedInstanced, DrawInstanced) so the
 // two runs' traffic can be matched (the same track, grid and moment). Only the draw entries are hooked; the observer
@@ -34,7 +34,7 @@ uint64_t baseMin = ~0ull, baseMax = 0, baseFrameStart = 0;
 
 bool baselineOn = false;
 
-// [experiment] acc_native_probe (baseline=1 only, acccpu3): ACC's own scene targets against its eyes' viewports, one frame
+// [experiment] acc_native_probe (baseline=1 only): ACC's own scene targets against its eyes' viewports, one frame
 // every 300 ("acc native room probe:" every 900 frames; room_census.h). The draw hook reads the bound targets and
 // viewports only in a sampled frame (probeNow, set and cleared at the frames' ends); otherwise it counts as before.
 bool probeOn = false;
@@ -77,7 +77,7 @@ void probe_draw(ID3D11DeviceContext* c, UINT instances) {
         dsv->Release();
 }
 
-// acccpu3c: the eyes as ACC draws them (its own DLSS draws them smaller than offered): one frame in 900 (frame 450 of
+// the eyes as ACC draws them (its own DLSS draws them smaller than offered): one frame in 900 (frame 450 of
 // each window) the two-eye draws' viewports are counted, the most common logged with the QVFR run's cut eyes
 // ([experiment] baseline_match=WxH, the launch file's) as MATCH or DIFFER: "acc baseline drawn eyes:"
 std::atomic<bool> baseSizeNow{false};

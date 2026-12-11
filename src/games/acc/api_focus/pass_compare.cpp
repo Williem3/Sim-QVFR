@@ -310,7 +310,7 @@ void light_gate() {
         Readback eyeR;
         if (!read_back(eyeTargets[0].Get(), &box, eyeR))
             continue;
-        // acccpu3: each point's depth band from the eye's depth (cockpit, track, scenery, sky), the focus/eye colour per
+        // each point's depth band from the eye's depth (cockpit, track, scenery, sky), the focus/eye colour per
         // band and channel (rt::BandSums)
         Readback depthR;
         const bool haveDepth = eyeDepth && read_depth_box(eyeDepth.Get(), eye_box(e, eyeDepth.Get()), depthR);
@@ -467,7 +467,7 @@ void light_gate() {
         ratioEye[e] = sumE > 0 ? sumF / sumE : 0;
         totals.lastLightAgree[e] = agreeEye[e];
         totals.lastLightRatio[e] = ratioEye[e];
-        {  // acccpu3: by depth band and channel; a band more than 3% off logged on its own ("OFF BY")
+        {  // by depth band and channel; a band more than 3% off logged on its own ("OFF BY")
             RtGateTally& tally = rtGates[rt5_slot()];
             tally.light.add(bands);
             std::string line;
@@ -505,7 +505,7 @@ void light_gate() {
                 c = std::isalnum(static_cast<unsigned char>(c)) ? static_cast<char>(std::tolower(static_cast<unsigned char>(c))) : '-';
             // focus | the eye at the same points, at the focus view's size (the lit scene colour, before post) | the
             // brightness ratio (grey 1:1, the focus brighter: yellow, darker: blue, by 32-pixel block)
-            wchar_t cropNo[8];  // (acccpu3c: numbered by the crops taken, not the stage's gate: acccpu3b's overwrote 8 of 12)
+            wchar_t cropNo[8];  // (numbered by the crops taken, not the stage's gate: acccpu3b's overwrote 8 of 12)
             swprintf_s(cropNo, L"%03u", lightCropsTaken);
             save_panels(L"acc-light-crop-" + std::wstring(cropNo) + L"-gate" + std::to_wstring(gatesTaken) + L"-eye" +
                             std::to_wstring(e) + L"-" +

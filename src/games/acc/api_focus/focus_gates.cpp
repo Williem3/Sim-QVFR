@@ -30,7 +30,7 @@ namespace acc {
 
 namespace api_focus_impl {
 
-// Why the last read_back / read_depth_box failed (acccpu3: the depth gate's "read-back failed" said only "multisampled
+// Why the last read_back / read_depth_box failed (the depth gate's "read-back failed" said only "multisampled
 // depth?"; 122 of 127 gates failed in the 2026-12-03 run)
 const char* readBackWhy = "";
 
@@ -510,7 +510,7 @@ std::vector<StageTarget> stageTargets;
 uint64_t extraGates[2] = {~0ull, ~0ull};  // development builds: gates after a new size (new_frame's remake); with
 
                                           // acc_settings_trace any build: a capture's two (api_focus_trace.inl)
-// acccpu3c: a gate's diagnostics (read-backs, the trail, crops) skipped when the video memory is past
+// a gate's diagnostics (read-backs, the trail, crops) skipped when the video memory is past
 // acc_rt_gate_vram_cap% of the budget or the last gate frame took over acc_rt_gate_max_ms ("acc api focus: gate skipped:")
 // The GPU's local video memory now (DXGI): false when it can't be read
 bool video_memory(uint64_t& used, uint64_t& budget) {
@@ -548,7 +548,7 @@ bool gate_guard_ok(uint64_t f) {
     return false;
 }
 
-// acccpu4: the video memory QVFR's room needs at these targets, against the GPU's budget. acccpu3b/3c measured about
+// the video memory QVFR's room needs at these targets, against the GPU's budget. Test runs measured about
 // 210 bytes for each pixel of ACC's eye-pair targets with QVFR on (its ~60 scene targets at that size, our twins and
 // copies): 8304x3336 took 12.3 GB where QVFR off at 2776x1112 took 7.2 GB, and above ~90% of the budget the game
 // froze for 0.4-0.8 s every few seconds. Told once a launch ("acc api focus: video memory:"); nothing is changed.
@@ -670,7 +670,7 @@ unsigned depthReadFails = 0;
 
 bool depth_gate() {
     Readback focusR;
-    // (acccpu3: why it failed, and the twin's depth by box through a shader view when the copy can't be made)
+    // (why it failed, and the twin's depth by box through a shader view when the copy can't be made)
     const char* why = !eyeDepth ? "no eye depth this frame" : !twinDepth ? "the eye depth has no twin" : nullptr;
     bool read = !why && read_back(twinDepth.Get(), nullptr, focusR);
     if (!why && !read) {
@@ -839,7 +839,7 @@ bool depth_gate() {
                       static_cast<unsigned long long>(n0), best / 100.0, bestDx, bestDy, n0 ? 100.0 * skyBoth / n0 : 0.0,
                       n0 ? 100.0 * focusOnly / n0 : 0.0, n0 ? 100.0 * eyeOnly / n0 : 0.0, n0 ? 100.0 * apart / n0 : 0.0);
         rt_gate_note(0, agree0);
-        {  // acccpu3: by depth band (the eye's depth at the point): where the depths that differ are
+        {  // by depth band (the eye's depth at the point): where the depths that differ are
             RtGateTally& t = rtGates[rt5_slot()];
             std::string bands;
             for (int bd = 0; bd < rt::kBandCount; ++bd) {
@@ -887,7 +887,7 @@ bool depth_gate() {
     return true;
 }
 
-// acccpu3b: a booked target's twin looked up again at the gate. With MVR the base pass is booked at its MVR draw, before
+// a booked target's twin looked up again at the gate. With MVR the base pass is booked at its MVR draw, before
 // the twins exist (the scene colour's is made by the first per-eye lighting redraw into it): the 2026-12-03 run's light
 // gates all said "the scene colour has no twin". Returns how many it found now.
 int twins_refresh() {

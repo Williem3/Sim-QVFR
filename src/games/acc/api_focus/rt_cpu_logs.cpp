@@ -387,7 +387,7 @@ static void rt_test_check(double n) {
         rtMultiViewSeen = true;
     if (!rtAb && !rtCheck)
         return;  // (not a test run)
-    if (rtAbMode == 3) {  // round 5's run: its own self-check, every window from the first on track (acccpu3b: a short
+    if (rtAbMode == 3) {  // round 5's run: its own self-check, every window from the first on track (a short
                           // run has it too) and at the session's end (api_focus_stop)
         const bool onTrack = static_cast<double>(rtw.cutBoundDraws) / n > 100;
         if (!rtTestStaticDone && !onTrack)
@@ -541,7 +541,7 @@ void rt_round4_log(double n) {
 // cut:", "acc rt per-eye redraw:", "acc rt load buckets:", "acc rt per 1000 draws:", "acc rt light gates:", "acc rt
 // exact:", "acc rt check: round5"
 // A line longer than the log's 2048 bytes is written as several, each after the first headed "<its words> (continued):",
-// split at a "; " where one falls in the second half (acccpu3: a census line over 2048 bytes lost its end and glued the
+// split at a "; " where one falls in the second half (a census line over 2048 bytes lost its end and glued the
 // next line onto it)
 void log_long(const std::string& s) {
     constexpr size_t kMax = 1900;
@@ -647,7 +647,7 @@ void rt_round5_log(double n) {
                       each(w.eyePath[kCbPathFull]), each(w.eyeUploads), kinds.c_str());
         simqvfr::log_line(b);
     }
-    {  // acccpu3 change A: "acc rt state once:"
+    {  // change A: "acc rt state once:"
         std::string why, fell;
         for (int k = 0; k < kSoWhyCount; ++k)
             if (w.soWhy[k]) {
@@ -682,7 +682,7 @@ void rt_round5_log(double n) {
         log_long(roomCensus.frames() ? roomCensus.line() : "acc rt own room census: no gate frames in this window");
         roomCensus.window_reset();
     }
-    {  // acccpu3
+    {  // render-thread diagnostics
         std::snprintf(b, sizeof(b),
                       "acc rt fog twins: %.2f made a frame, %.2f kept (acc_rt_fog_twin_keep %s now; %llu made since the start)",
                       per(w.fogMade), per(w.fogKept), rt_fog_keep() ? "on" : "off",
@@ -814,7 +814,7 @@ void rt_round5_log(double n) {
                               t.brightN ? t.brightSum / static_cast<double>(t.brightN) : 0.0,
                               static_cast<unsigned long long>(t.brightN));
             line += part;
-            // acccpu3: the depth gate's agreement and the light gate's focus/eye colour by depth band
+            // the depth gate's agreement and the light gate's focus/eye colour by depth band
             std::string bands;
             for (int bd = 0; bd < rt::kBandCount; ++bd)
                 if (t.depthBandN[bd]) {
@@ -917,7 +917,7 @@ void rt_window_log(double n) {
                   "counted, not applied): of %.1f scans a frame (%.1f worked out or replayed) it would leave out %.1f "
                   "(%.3f ms a frame), %.2f of them rewrote something (the skip would draw those wrong)",
                   per(w.plainScans), per(worked), per(w.skipScans), ms(w.skipTicks), per(w.skipWrong));
-    {  // round 2 (accfg9): the prefilter, the caches' size, the cut's slot loop apart from what it calls
+    {  // round 2: the prefilter, the caches' size, the cut's slot loop apart from what it calls
         size_t opsBytes = 0;
         for (const auto& [k, o] : rewriteCache)
             opsBytes += sizeof(std::pair<const uint64_t, RewriteOps>) + 16 + o.sets.capacity() * 8 + o.screens.capacity() * 4;

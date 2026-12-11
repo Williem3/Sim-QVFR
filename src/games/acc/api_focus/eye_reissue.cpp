@@ -38,7 +38,7 @@ namespace api_focus_impl {
 
 // A per-eye draw (not two-eye) at an eye's rectangle into targets of the eye pair's or half size: drawn again for that
 // eye's focus view. True: drawn again.
-// [experiment] acc_rt_light_trail (acccpu3; gate frames only): where the focus view's lighting first departs from the
+// [experiment] acc_rt_light_trail (gate frames only): where the focus view's lighting first departs from the
 // eye's. The per-eye passes drawn again come in groups (the same eye, target, vertex count and kind in a row: 52 light
 // spheres, a shadow mask, a composite); when a group ends (the next redraw starts another, or the light gate), its
 // target's focus box is read back from the focus view's twin and from the eye at the same points, and the focus/eye
@@ -106,8 +106,8 @@ void trail_measure(TrailGroup& g) {
             ++n;
         }
     const auto ratio = [](double a, double b) { return b > 1e-6 ? a / b : 0.0; };
-    // (acccpu3c) a target nearly empty in the box (its eye mean under 2% of the frame's first group's): the ratio of two
-    // near-zero sums, not compared (acccpu3b: 0.0 / 4.5 / 39.8 at the group before the scene colour's next pass)
+    // a target nearly empty in the box (its eye mean under 2% of the frame's first group's): the ratio of two
+    // near-zero sums, not compared (0.0 / 4.5 / 39.8 at the group before the scene colour's next pass)
     const double eyeMean = n ? (v[0] + v[1] + v[2]) / (3.0 * static_cast<double>(n)) : 0.0;
     if (trailRefMean[e] <= 0 && eyeMean > 0)
         trailRefMean[e] = eyeMean;

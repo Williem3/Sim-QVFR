@@ -24,7 +24,7 @@
 
 namespace acc {
 
-// ---- Phase 6 (accset5): the picture probe (C1) and the step pictures (C2) ---------------------------------------
+// ---- Phase 6: the picture probe (C1) and the step pictures (C2) ---------------------------------------
 // A compute pass that box-filters a rectangle of a texture into a smaller RGBA8 one (4 x 4 samples a texel), the values
 // as stored (a plain view of the source: 8- or 10-bit as the eye sees them, floats clamped to 0..1). Read back:
 // once a second its 64 x 64 of each of the atlas's four views (the brightness probe, without waiting: the copy read a

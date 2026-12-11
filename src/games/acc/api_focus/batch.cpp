@@ -31,7 +31,7 @@ namespace acc {
 
 namespace api_focus_impl {
 
-// ---- acccpu3: the own room census (acc_rt_census, gate frames; room_census.h) ----------------------------------------
+// ---- The own room census (acc_rt_census, gate frames; room_census.h) ----------------------------------------
 uint64_t roomCensusFrame = ~0ull;
 
 bool room_census_now() {

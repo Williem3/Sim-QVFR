@@ -486,7 +486,7 @@ void rt_atlas_picture(ID3D11Texture2D* src, const PictureRect (&rects)[settings_
                       name.c_str(), w);
     const UINT k = rtPictureScale > 0 && rtPictureScale < 100 ? std::max(1u, static_cast<UINT>(100 / rtPictureScale)) : 1u;
     std::thread([path, bgra = std::move(bgra), w, y, k]() mutable {
-        if (k > 1) {  // acc_rt_picture_scale: a k x k box average (acccpu3c: 50 = half size)
+        if (k > 1) {  // acc_rt_picture_scale: a k x k box average (50 = half size)
             const UINT ow = w / k, oh = y / k;
             std::vector<uint8_t> o(static_cast<size_t>(ow) * oh * 4);
             for (UINT yy = 0; yy < oh; ++yy)
@@ -621,7 +621,7 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
         picture_probe(atlas.Get(), pr);
         step_pictures(atlas.Get(), pr);
     }
-    if (!rtPictureWanted.empty() && !fs.gateDue) {  // acc_rt_mark / acc_rt_phase_pictures (acccpu3c: never on a gate frame)
+    if (!rtPictureWanted.empty() && !fs.gateDue) {  // acc_rt_mark / acc_rt_phase_pictures (never on a gate frame)
         PictureRect pr[settings_trace::kPictureViews];
         picture_rects(cw, ch, eyeRect, pr);
         rt_atlas_picture(atlas.Get(), pr);

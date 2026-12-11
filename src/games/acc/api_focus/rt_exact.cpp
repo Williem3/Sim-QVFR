@@ -237,7 +237,7 @@ void box_census_note(ID3D11Buffer* b, bool rewritten) {
 ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout, bool eyeParameters) {
     const uint64_t t0 = rt::ticks();
     ID3D11Buffer* out = focus_cb_fast(b, rewritten, eye, eyeLayout, eyeParameters);
-    if (b) {  // acccpu3: "acc rt cb by class:"
+    if (b) {  // "acc rt cb by class:"
         ++rtw.cbBy[cbCallerNow][drawClassNow];
         rtw.cbByTicks[cbCallerNow][drawClassNow] += rt::ticks() - t0;
         rtw.cbByRewritten[cbCallerNow][drawClassNow] += rewritten ? 1 : 0;

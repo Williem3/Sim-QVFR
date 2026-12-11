@@ -103,7 +103,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 }
                 ds->Release();
             }
-            if (base && fs.gateDue) {  // acccpu3: what the gates compare, as the per-eye base redraw books it (MVR has none)
+            if (base && fs.gateDue) {  // what the gates compare, as the per-eye base redraw books it (MVR has none)
                 ID3D11RenderTargetView* all[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
                 context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, all, nullptr);
                 for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
