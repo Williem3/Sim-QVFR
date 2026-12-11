@@ -64,7 +64,7 @@ double windowObserverMs = 0, windowMapMs = 0, windowEyeCpuMs = 0, windowToneCpuM
 
 uint64_t windowObserverCalls = 0;
 
-// acccpu3 change A ([experiment] acc_rt_state_once): the cut's state left in the context put back (why: SoWhy)
+// change A ([experiment] acc_rt_state_once): the cut's state left in the context put back (why: SoWhy)
 
 bool postPhase = false;                 // ACC's post chain's twins swapped in (swap_phase)
 

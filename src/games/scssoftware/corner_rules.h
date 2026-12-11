@@ -105,11 +105,9 @@ inline constexpr char kCornerPatchCs[] = R"(
 cbuffer Params : register(b0) { float2 f; uint count; uint flags; float4 box; float4 remap; float2 px; uint rectRow; uint sizeRow; };
 static const uint kPositionAt = 4080;
 // flags & 4: the rows the shader reads by a fixed index (bit r & 31 of rows[r >> 7][(r >> 5) & 3]). Every focus rule writes
-// only such rows (a whole matrix, a pair, its ray, the AO's two): run 16's Aftermath markers (2026-11-17) put the hang in
-// the occluder pass's replay even with only the written rows checked: a leftover matrix at rows 31-34 remapped row 32.
-// Before: ATS's occluder pass (2026-11-17) keeps its occluder count in cb0[32].x and
-// its occluders in an array behind it (read cb0[i + 33]); leftovers of other draws' matrices there matched the rule,
-// its x and y rows were remapped over the count, and the occluder loop ran ~a billion times: the GPU hang.
+// only such rows (a whole matrix, a pair, its ray, the AO's two). Why: ATS's occluder pass keeps its occluder count in
+// cb0[32].x and its occluders in an array behind it (read cb0[i + 33]); a rule matching leftovers of other draws'
+// matrices there remapped the count, and the occluder loop ran ~a billion times: a GPU hang. (recon: ats/gpu-hangs)
 cbuffer Rows : register(b1) { uint4 rows[32]; };
 bool fixedRow(uint r) { return (flags & 4) == 0 || (r < 4096 && ((rows[r >> 7][(r >> 5) & 3] >> (r & 31)) & 1) != 0); }
 ByteAddressBuffer src : register(t0);

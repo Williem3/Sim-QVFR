@@ -98,24 +98,24 @@ bool roomNoDlss = false;
 
 bool cut_runs() { return accDlssRunning || roomNoDlss; }
 
-// Phase 4 (2026-12-02 accset2), flipped with them: ACC's final image two eyes wide with no gap (AA at TAA, FSR's
+// Settings resilience fix, flipped with them: ACC's final image two eyes wide with no gap (AA at TAA, FSR's
 // output: [experiment] acc_tone_no_gap_target) and the tone pass never one reading an 8-bit image other than scene
 // colour (FSR's render-size FXAA over the tone pass's image: acc_tone_single_claim).
 std::atomic<bool> fixToneNoGap{true}, fixToneSingle{true};
 
-// Phase 6 (2026-12-02 accset5), [experiment] acc_cut_uv_rewrite (flipped with the others): the cut rewrites the eye's
+// Settings resilience fix, [experiment] acc_cut_uv_rewrite (flipped with the others): the cut rewrites the eye's
 // normalised values too: its output ratios (FSR's upscale: W/O, 0.5 W/O - 0.5 + X1, O/W), the right eye's centre in
 // pixels (X1 + W/2: UE's ScreenPosToViewportBias) and the right eye's UV minimum beside its maximum (X1/BW = 0.5, which
 // is never mapped alone). cutOutput: each eye's size as the layer is handed it (api_focus_atlas), the O of those ratios.
 std::atomic<bool> fixCutUv{true};
 
-// Phase 7 (2026-12-02 accset5: the focus area showed bare sky on ACC's mirror frames at the lowest Mirrors quality, those
+// Settings resilience fix (the focus area showed bare sky on ACC's mirror frames at the lowest Mirrors quality, those
 // frames' prepass redraws 176 of 253), [experiment] acc_mirror_stale_view (flipped with the others): a View that is no
 // eye's bound only in the pixel stage of a draw with no pixel shader (a depth-only prepass draw after the mirror's base
 // pass left its View there) doesn't make the draw "another View's": the draw is redrawn for the focus views.
 std::atomic<bool> fixMirrorStale{true};
 
-// Phase 8 (2026-12-02 accset6, the focus area black at Effects below Epic with DLSS): ACC's scene colour is R11G11B10 there
+// Settings resilience fix (the focus area black at Effects below Epic with DLSS): ACC's scene colour is R11G11B10 there
 // while its DLSS output stays R16G16B16A16; our DLSS output took the scene colour's format, and its copy into the twin of
 // ACC's DLSS output (which ACC's post chain reads for the focus views) was refused: "ACC's DLSS output twin (format 10)
 // can't take the focus DLAA image (format 26)", the twin never written, the focus views black. [experiment]

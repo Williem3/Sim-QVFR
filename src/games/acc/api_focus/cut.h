@@ -84,7 +84,7 @@ void layout_keep(LayoutScan& L, const std::vector<float>& src, const std::vector
 
 bool layout_fits(const LayoutScan& L, size_t n, int eye, int toClipAt, int fromSvAt, int rectAt);
 
-// focus_cb's scan stage (acccpu3: one function for focus_cb_fast and api_focus_test_scan_check, so the test runs the
+// focus_cb's scan stage (one function for focus_cb_fast and api_focus_test_scan_check, so the test runs the
 // live code): from the layout entry when it fits (`layoutFirst`: asked first, acc_rt_layout_fast, and `out` NOT yet a
 // copy of src: whatever the last call left there), else, or when the entry gives up (more than a quarter of the floats
 // changed), the full scan from src's copy, which keeps the entry. `out`: the rewritten floats.

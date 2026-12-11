@@ -1,7 +1,7 @@
 // The clean mirror's D3D12 -> D3D11 sharing (layer/mirror.cpp): the game's D3D12 device makes the shared slots
 // (CreateCommittedResource, D3D12_HEAP_FLAG_SHARED, ALLOW_RENDER_TARGET, CreateSharedHandle), the mirror's own D3D11
-// device opens them (OpenSharedResource1) and reads them through a typed view. ACE's first headset run (sqvfr-mirror7,
-// 2026-12-09) got E_INVALIDARG opening a TYPELESS slot (format 27, shown as 29) on an RTX 5070 Ti. This prints, per
+// device opens them (OpenSharedResource1) and reads them through a typed view. A typeless slot can be refused:
+// E_INVALIDARG opening a TYPELESS slot (format 27) on an RTX 5070 Ti (recon: ace/clean-mirror). This prints, per
 // adapter (the hardware ones, then WARP) and per format (typed and typeless families), whether the slot opens and
 // whether its typed view can be made, so the format the game side tries first is known, not guessed. It checks that a
 // typed slot opens wherever D3D12 and D3D11 run on one adapter (the mirror's first try on D3D12 since this fix); the

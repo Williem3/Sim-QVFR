@@ -163,7 +163,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     lateTwinsOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr_late_twins", 0, ini) != 0 &&
                   GetPrivateProfileIntW(L"experiment", L"acc_d3d11_debug", 0, ini) == 0;  // (that one hooks it itself)
     rtAbMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_ab", 0, ini)), 0, 4);
-    // acc_rt_ab=4 (acccpu3b): round 5's machinery with one steady phase, every fix on ("plus state once"), so the gates,
+    // acc_rt_ab=4: round 5's machinery with one steady phase, every fix on ("plus state once"), so the gates,
     // census and pictures cover the whole session; its 10 s "phases" only pace the pictures
     rtSteady = rtAbMode == 4;
     if (rtSteady)
@@ -177,7 +177,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     rtUploadRingOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_ring", 0, ini) != 0;
     rtUploadTopupOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_topup", 1, ini) != 0;
     rtLayoutFastOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_layout_fast", 1, ini) != 0;
-    // accprof2's keys (each default 1; 0 the old way); the flat hash read once a process (its maps keep their entries)
+    // The CPU-profile cuts' keys (each default 1; 0 the old way); the flat hash read once a process (its maps keep their entries)
     rtRoomInputsOnce = GetPrivateProfileIntW(L"experiment", L"acc_rt_room_inputs_once", 1, ini) != 0;
     rtBoundMirror = GetPrivateProfileIntW(L"experiment", L"acc_rt_bound_mirror", 1, ini) != 0;
     rtTrimsOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_trims", 1, ini) != 0;
@@ -203,7 +203,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     rtPhasePictureEvery = std::max(0, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_phase_picture_every", 0, ini)));
     rtPictureCap = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_picture_cap", 40, ini)), 0, 400);
     rtLightCrops = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_light_crops", 0, ini)), 0, 100);
-    // acc_rt_light_crop_every N (acccpu3b, default 1): a crop at every Nth light gate, so they spread over the session
+    // acc_rt_light_crop_every N (default 1): a crop at every Nth light gate, so they spread over the session
     rtLightCropEvery = std::max(1, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_light_crop_every", 1, ini)));
     rtLightTrail = GetPrivateProfileIntW(L"experiment", L"acc_rt_light_trail", 0, ini) != 0;
     rtLightTrailEvery = std::max(1, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_light_trail_every", 1, ini)));
@@ -254,9 +254,9 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.toneAnyFinalFormat = GetPrivateProfileIntW(L"experiment", L"acc_tone_any_final_format", 1, ini) != 0;
     c.toneNoGapTarget = GetPrivateProfileIntW(L"experiment", L"acc_tone_no_gap_target", 1, ini) != 0;
     c.toneSingleClaim = GetPrivateProfileIntW(L"experiment", L"acc_tone_single_claim", 1, ini) != 0;
-    // Phase 6 (default 0, flipped with the others): the cut rewrites the eye's normalised values (fixCutUv)
-    // The settings resilience fixes, proven in the accset7 headset run (2026-12-02): every one ON by default; each key
-    // stays as an off switch for debugging (=0), the A/B flips them only while the guided steps run. In one place:
+    // The settings resilience fixes, proven in a headset run: every one ON by default; each key
+    // stays as an off switch for debugging (=0), the A/B flips them only while the guided steps run. In one place
+    // (recon: acc/settings-resilience):
     //   acc_scene_colour_any_format  scene colour known by identity in R11G11B10 too (Effects below Epic)
     //   acc_tone_any_final_format    a 10-bit final (tone) image composed into the atlas by a draw
     //   acc_tone_no_gap_target       ACC's final image two eyes wide with no gap (AA at TAA, FSR's output)
@@ -270,7 +270,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.cutUvRewrite = GetPrivateProfileIntW(L"experiment", L"acc_cut_uv_rewrite", 1, ini) != 0;
     c.mirrorStaleView = GetPrivateProfileIntW(L"experiment", L"acc_mirror_stale_view", 1, ini) != 0;
     c.dlaaOutputFormat = GetPrivateProfileIntW(L"experiment", L"acc_dlaa_output_format", 1, ini) != 0;
-    // Phase 7 (P1): every [experiment] acc_* key as this process read it, and from which file (accset5: a key set in the
+    // Every [experiment] acc_* key as this process read it, and from which file (a key set in the
     // per-game copy, which a launch doesn't read for [experiment], never reached the game)
     {
         std::vector<wchar_t> section(32768);
@@ -371,7 +371,7 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
         simqvfr::log_line("acc api focus: the immediate context's hooks NOT installed: off");
         return false;
     }
-    {  // accprof3: whether the driver records command lists itself and creates in parallel (the off-thread recorder's
+    {  // whether the driver records command lists itself and creates in parallel (the off-thread recorder's
        // question: a deferred context's recording is real work on its own thread only with DriverCommandLists)
         D3D11_FEATURE_DATA_THREADING th{};
         const HRESULT hr = device ? device->CheckFeatureSupport(D3D11_FEATURE_THREADING, &th, sizeof(th)) : E_POINTER;
@@ -702,7 +702,7 @@ void api_focus_frame_end() {
     if (windowFrames >= 900) {
         log_vram("now");
         rt_window_log(static_cast<double>(windowFrames));
-        {  // accprof2's keys at work this window
+        {  // The CPU-profile cuts' keys at work this window
             static uint64_t seen[8] = {};
             const uint64_t now[8] = {roomInputsLooked, roomInputsSkipped, edgeRejected, edgeTried,
                                      boundMirrorUses, boundMirrorReads, boundMirrorChecked, boundMirrorDiffer};
@@ -952,7 +952,7 @@ void api_focus_frame_end() {
 void api_focus_stop() {
     hooks::uninstall();
     std::lock_guard guard(mutex);
-    if (rtAbMode == 3 && rtTestStaticDone)  // acccpu3b: the verdict at the session's end too (a run cut short has one)
+    if (rtAbMode == 3 && rtTestStaticDone)  // the verdict at the session's end too (a run cut short has one)
         rt5_test_log(rt5_test_facts(true), "the session's end: the whole check");
     focus_trace::stop();
     fixationOn = false;

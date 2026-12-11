@@ -61,9 +61,9 @@ struct FramegenWarpSettings {
     // its time past the frame over the game's step, held to kWarpCoverFractionMin-Max. framegen_cover=0: off.
     bool cover = true;
     // The glitch capture (framegen_capture=1, a diagnostic): each slot's generated eyes and frame N's at a sixteenth of
-    // their size, kept for as many slots as kSnapBudgetBytes holds (up to kSnapSlotsMax); written as PNGs around the slot
-    // that changed the image most when the frame capture hotkey is pressed. (framegen15's eighth plus the focus box's
-    // middle took 1.5 GB at 5192x4168 eyes: over the VRAM budget.)
+    // their size (a larger share went over the VRAM budget at big eyes), kept for as many slots as kSnapBudgetBytes holds
+    // (up to kSnapSlotsMax); written as PNGs around the slot that changed the image most when the frame capture hotkey is
+    // pressed. (recon: framegen/warp)
     bool capture = false;
     // Automatic 2x (framegen_automatic=1): frame generation only while the game can't hold the full rate
     // (FramegenAutomatic); Fixed 2x always on. Its two settings (live, in the headset menu) and a test cycle

@@ -19,8 +19,8 @@ namespace simqvfr::replay_detail {
 // (accumulation, reveal, flags: fixed descriptors, not bindless) pointing at our views of our twins (slots 29-31).
 // Under focus.lock: why the OIT composite's input has no twin, for its "not replayed" line: the game's resource (size,
 // format, samples), whether a render-target view of ours names it (a list drawing into it was seen), and the twins of
-// the same name (another resource: the game made it again). settings2 run 2026-12-06 10:12: after the first live
-// settings change, "no twin of oitAccumulation" at every OIT composite until the end.
+// the same name (another resource: the game made it again, as after a live settings change).
+// (recon: ace/settings-live-change)
 static std::string oit_missing_twin(ID3D12Resource* r) {
     watch_oit_target(r);
     const D3D12_RESOURCE_DESC d = r->GetDesc();

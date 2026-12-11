@@ -770,7 +770,7 @@ void tone_gate(int e) {
 }
 
 void light_gate_if_due(ID3D11View* output) {
-    // (acccpu3: also when the depth gate ran but its read-back failed: not only after a counted one. Not after a gate
+    // (also when the depth gate ran but its read-back failed: not only after a counted one. Not after a gate
     // skipped for empty boxes (menus, loading).)
     if (fs.gateDue && (fs.depthCounted || (fs.depthDone && !fs.depthSky)) && !fs.lightDone &&
         fs.eyeDraws + fs.eyeDispatches >= 2 && past_scene(output))

@@ -1,4 +1,4 @@
-// Offline check of round 5's pure parts (games/acc/rt_cpu.h, acccpu2): the A/B's three phases and which cuts each runs,
+// Offline check of round 5's pure parts (games/acc/rt_cpu.h): the A/B's three phases and which cuts each runs,
 // the held cache (rt::HeldCache: an entry holds its object, so its address can't be handed to another object while the
 // entry answers; let go by age, all at clear), the layout entry's four-words compare (rt::dirty_words against the
 // word-by-word loop on random contents, timed), the load buckets (rt::LoadBuckets: buckets, the 95th percentile, the

@@ -373,7 +373,7 @@ bool api_focus_test_scan_check(const ApiFocusTestGeometry& g, unsigned seed, int
         const int eye = static_cast<int>(pick(3)) - 1;  // -1, 0, 1
         cutReadsLastOutput = g.cut && (next() & 1) != 0;
         LayoutScan L, L4, L5;  // (L4, L5: a hit timed round 4's way and round 5's, acc_rt_layout_fast)
-        LayoutScan L6;         // (acccpu3: the live stage, scan_stage, as focus_cb_fast calls it)
+        LayoutScan L6;         // (the live stage, scan_stage, as focus_cb_fast calls it)
         std::vector<float> o6;
         bool have = false, have4 = false, have5 = false;
         for (int fr = 0; fr < 24; ++fr) {
@@ -485,7 +485,7 @@ bool api_focus_test_scan_check(const ApiFocusTestGeometry& g, unsigned seed, int
                                     " differs from the full scan";
                 }
             }
-            {  // acccpu3: the live scan stage. Asked of the entry first while it answered the last scan, with the scratch
+            {  // the live scan stage. Asked of the entry first while it answered the last scan, with the scratch
                // then NOT src's copy (as focus_cb_fast leaves it: the last call's output, another buffer's): a stale
                // copy of the same size here, every float off; else src's copy first, as the live code makes it
                 const bool first6 = L6.lastHit && layout_fits(L6, src.size(), eye, toClipAt, -1, rectAt);
@@ -847,7 +847,7 @@ void api_focus_test_round5_dry_run() {
                 phase5_use(k);
         rt_gate_note(0, 0.999);
         rt_gate_note(3, 0.97, 1.01);
-        {  // acccpu3: the gates by depth band (the far band 5% bright in round 5)
+        {  // the gates by depth band (the far band 5% bright in round 5)
             RtGateTally& g = rtGates[phase];
             g.depthBandN[rt::kBandFar] += 100;
             g.depthBandAgree[rt::kBandFar] += 90;
@@ -877,7 +877,7 @@ void api_focus_test_round5_dry_run() {
     rtw.dspCount = rtw.dspCut = 900 * 40;
     rtw.eyeRedraws = 900 * 300;
     rtw.kindCount[0] = 900 * 4;
-    rtw.soDraws = 900 * 700;  // (acccpu3 change A's line: made up)
+    rtw.soDraws = 900 * 700;  // (change A's line: made up)
     rtw.soNothingSet = 900 * 500;
     rtw.soSigSame = 900 * 450;
     rtw.soOldPutBacks = 900 * 700;
@@ -886,8 +886,8 @@ void api_focus_test_round5_dry_run() {
     rtw.soWhy[kSoRedraw] = 900 * 40;
     rtw.soFell[kSoFellExact] = 900 * 2;
     rtCheckState.note(true, "dry run");
-    rtw.fogMade = 900 * 4;  // (acccpu3's lines: made up)
-    {  // acccpu3 own room census: one gate frame, made up (the depth MVR wrote, read once after)
+    rtw.fogMade = 900 * 4;  // (made up)
+    {  // own room census: one gate frame, made up (the depth MVR wrote, read once after)
         rtCensusOn = true;
         roomCensus.window_reset();
         roomCensus.frame_begin();
