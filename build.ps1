@@ -2,7 +2,7 @@
 # Visual Studio's build environment itself (tools\vs_env.ps1). -Test then runs the offline suite side by side;
 # -Filter runs only the tests whose names match (and implies -Test).
 #   powershell -ExecutionPolicy Bypass -File build.ps1 [-Test] [-Filter lmu] [-Target sim_qvfr_launcher] [-Jobs 8]
-# The build and the tests run at below-normal priority, so a game in the headset meanwhile keeps its frames.
+# The build and the tests run at normal priority, never raised or lowered.
 # A build folder made by another generator (the Visual Studio one) is switched to Ninja by removing only CMake's
 # cache (CMakeCache.txt and CMakeFiles\): build\Release keeps the development launcher's settings, logs and profiles.
 param([switch]$Test,
@@ -36,7 +36,7 @@ if (Test-Path -LiteralPath $cache) {
 
 $self = [Diagnostics.Process]::GetCurrentProcess()
 $priority = $self.PriorityClass
-$self.PriorityClass = 'BelowNormal'  # the compilers and tests inherit it
+$self.PriorityClass = 'Normal'  # the compilers and tests inherit it
 try {
     if (-not (Test-Path -LiteralPath $cache)) {
         cmake -S $repo -B $BuildDirectory -G $generator -DCMAKE_DEFAULT_BUILD_TYPE=Release
