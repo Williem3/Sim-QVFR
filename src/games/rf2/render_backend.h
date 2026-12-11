@@ -75,7 +75,7 @@ inline FocusMapping centred_focus_mapping(double fractionX, double fractionY) {
 // the eye's forward axis and moved `offsetYDegrees` up (+) or down (-) from it (the ini's fixed_offset_y), kept inside
 // the eye (clamp_focus_centre). False (`out` unchanged) for a FOV or box that gives no focus view.
 inline bool calculate_focus_mapping(const float (&tanFov)[2][4], double fractionX, double fractionY, FocusMapping& out,
-                                    double offsetYDegrees = 0.0) {
+                                    double offsetYDegrees = 0.0, const float (*gazeTan)[2] = nullptr, const bool* gazeValid = nullptr) {
     FocusMapping next{};
     for (int eye = 0; eye < 2; ++eye) {
         const double l = tanFov[eye][0], r = tanFov[eye][1], d = tanFov[eye][2], u = tanFov[eye][3];
@@ -93,7 +93,12 @@ inline bool calculate_focus_mapping(const float (&tanFov)[2][4], double fraction
             const double clamped = offsetYDegrees < -80.0 ? -80.0 : offsetYDegrees > 80.0 ? 80.0 : offsetYDegrees;
             cy = std::tan(clamped * 3.14159265358979 / 180.0);
         }
-        if (!simqvfr::clamp_focus_centre(ep, fractionX, fractionY, cx, cy))
+        if (gazeTan && gazeValid && gazeValid[eye] &&
+    std::isfinite(gazeTan[eye][0]) && std::isfinite(gazeTan[eye][1])) {
+    cx = gazeTan[eye][0];
+    cy = gazeTan[eye][1]; // the core's tangent already carries the ini's offset (fixed or gaze): not added twice
+}
+ if (!simqvfr::clamp_focus_centre(ep, fractionX, fractionY, cx, cy))
             return false;
         simqvfr::FocusBox box;
         float fp[16]{};
