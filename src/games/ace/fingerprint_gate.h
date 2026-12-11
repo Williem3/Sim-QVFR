@@ -38,6 +38,8 @@ void ace_fingerprint_pass_constants(bool ok, const std::string& why);
 // A diagnostic: `root`'s layout as read at its creation (each parameter's kind; a table's ranges: type, count, register,
 // space), logged with `label`. Nothing when it was made before the hook.
 void ace_fingerprint_log_root(ID3D12RootSignature* root, const char* label);
+// The same layout as text (" [0] CBV [1] CBV ..."); "" when it was made before the hook.
+std::string ace_fingerprint_root_text(ID3D12RootSignature* root);
 // Once a frame from the replay's frame end, frames since its start: scene_root_signature not seen within a while fails.
 void ace_fingerprints_frame_end(uint64_t framesSinceStart);
 // True once after the gate closed while running (the layer's notice, from its frame thread).

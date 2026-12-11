@@ -430,6 +430,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
     };
     int64_t draws = 0;
     ID3D12PipelineState* curPso = nullptr;
+    ID3D12RootSignature* curRoot = nullptr;  // (ace amd diag)
     UINT64 curTable4 = 0, curTable4Set = 0;  // root 4 as ACE set it, and as our list set it
     // ACE's tyres (one instance, the left eye only): drawn again for the right focus view
     bool curTyre = false;
@@ -489,7 +490,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             skyRight = skyRightCbv();
         }
         switch (op) {
-        case kRootSig: { ID3D12RootSignature* r; get(r); l->SetGraphicsRootSignature(r); break; }
+        case kRootSig: { ID3D12RootSignature* r; get(r); curRoot = r; l->SetGraphicsRootSignature(r); break; }
         case kPso: {
             ID3D12PipelineState* r; get(r);
             curPso = r;
@@ -650,6 +651,8 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
                 probeIndirect.fetch_add(1, std::memory_order_relaxed);
             if (sub && sub->argsFrom && args == sub->argsFrom)
                 args = sub->argsTo;  // focus culling: our draw arguments
+            if (sub)
+                amd_diag_indirect(sig, max, args, argsOffset, count, countOffset, curRoot, s, *sub);
             if (skyRight)
                 skySplit(skyRight, [&] { l->ExecuteIndirect(sig, max, args, argsOffset, count, countOffset); });
             else

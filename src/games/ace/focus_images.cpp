@@ -114,6 +114,8 @@ public:
             simqvfr::log_line("replay mirror: replay_mirror=0 (a test): our slots in ACE's own heap, as before 2.0.1");
         if (s.mode == 3 && ((sky && tiles) || tyres))
             simqvfr::replay_probe_early_sky();  // before the game makes its device and loads its pipelines
+        if (s.mode == 3)
+            simqvfr::ace_amd_diag_early_hooks();  // before the game makes its command signatures and buffers
         if (s.mode == 3 && s.dlss) {
             // ACE's own DLSS switches: the share of ACE's x jitter NGX is told, and the eyes at DLAA in every mode.
             const double jitterX = std::clamp(read_uint(ini, L"replay_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0;

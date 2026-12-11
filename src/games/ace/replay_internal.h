@@ -14,6 +14,7 @@
 //   replay_samples.cpp      samples: twins and their eye references read back, saved as pictures, compared
 //   replay_shaders.h        the HLSL sources of our compute passes and our slot / descriptor layout constants
 //   replay_mirror.cpp       the mirror of ACE's shader-visible heap our lists run on (hooks from instance creation)
+//   replay_amd_diag.cpp     AMD device-hung diagnostics: command signatures, indirect buffers, root CBV regions (logged once)
 #pragma once
 
 #include "replay_probe.h"
@@ -802,6 +803,14 @@ void gpu_mark(List* l, const char* what, const char* detail = nullptr);
 void barrier(List* l, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);  // here: per tyre draw
 int64_t now_ticks();
 int64_t emit(List* l, const Stream& s, const Substitution* sub);
+
+// ---- replay_amd_diag.cpp ("ace amd diag:", each logged once)
+// At an ExecuteIndirect our replay emits: the first one's buffers, and each command signature's layout at its first use.
+void amd_diag_indirect(ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args, UINT64 argsOffset,
+                       ID3D12Resource* count, UINT64 countOffset, ID3D12RootSignature* root, const Stream& s,
+                       const Substitution& sub);
+// At the first focus record: the buffer regions behind ACE's root 1 / root 0 addresses against the bytes we copy.
+void amd_diag_root_cbvs(const Stream& s, UINT passBytes, UINT frameBytes);
 bool invert(const double (&m)[4][4], double (&out)[4][4]);
 EyeNow eye_now(uint64_t state);
 EyeOut eye_out(const EyeNow& now, uint64_t out);  // eye_now / eye_out: here, per draw and per dispatch

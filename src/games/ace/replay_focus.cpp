@@ -1686,6 +1686,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
         }
     }
     barrier(l, focus.constants.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    amd_diag_root_cbvs(s, 3 * 64 * 16, focusTilesX ? 4 * 64 * 16 : 0);  // Dispatch(3) / Dispatch(4): 64 rows a group
     if (!passMine.empty())  // (replay_const_dump: our copies, as the focus draws read them)
         const_dump_record_kind(l, passMine[0], !mono, 2);
     if (!frameMine.empty())
