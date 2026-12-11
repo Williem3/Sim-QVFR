@@ -233,11 +233,26 @@ set(SIM_QVFR_LMU_SOURCES
 # uses stay the core's (through the host table in the mod).
 set(SIM_QVFR_RF2_SOURCES src/games/rf2/adapter.cpp src/games/rf2/mod_entry.cpp)
 
+# ACC's API route ([experiment] acc_rendering_method=api), one file per job (src/games/acc/api_focus/).
+set(SIM_QVFR_ACC_API_FOCUS_SOURCES
+  src/games/acc/api_focus/api_focus.cpp src/games/acc/api_focus/atlas.cpp src/games/acc/api_focus/baseline.cpp
+  src/games/acc/api_focus/batch.cpp src/games/acc/api_focus/cut.cpp src/games/acc/api_focus/cut_bindings.cpp
+  src/games/acc/api_focus/cut_draw.cpp src/games/acc/api_focus/dlaa_dump.cpp src/games/acc/api_focus/eye_census.cpp
+  src/games/acc/api_focus/eye_params.cpp src/games/acc/api_focus/eye_reissue.cpp
+  src/games/acc/api_focus/eye_resample.cpp src/games/acc/api_focus/focus_box.cpp
+  src/games/acc/api_focus/focus_gates.cpp src/games/acc/api_focus/gpu_cost.cpp src/games/acc/api_focus/mvr.cpp
+  src/games/acc/api_focus/mvr_draw.cpp src/games/acc/api_focus/mvr_probes.cpp src/games/acc/api_focus/observers.cpp
+  src/games/acc/api_focus/pass_compare.cpp src/games/acc/api_focus/picture_probe.cpp src/games/acc/api_focus/room.cpp
+  src/games/acc/api_focus/rt_cpu.cpp src/games/acc/api_focus/rt_cpu_logs.cpp src/games/acc/api_focus/rt_exact.cpp
+  src/games/acc/api_focus/shader_diag.cpp src/games/acc/api_focus/shader_variants.cpp
+  src/games/acc/api_focus/state.cpp src/games/acc/api_focus/test_hooks.cpp src/games/acc/api_focus/tone.cpp
+  src/games/acc/api_focus/trace.cpp src/games/acc/api_focus/twins.cpp src/games/acc/api_focus/view_buffers.cpp)
+
 # Assetto Corsa Competizione: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_ACC_AS_MOD),
 # mods/acc/sim-qvfr-acc.dll. Its focus views at the D3D11 and OpenXR level (acc/api_focus.h), with its DLSS views; the
 # context hooks and NVIDIA's multi-view shaders stay the core's (through the host table in the mod).
 set(SIM_QVFR_ACC_SOURCES
-  src/games/acc/adapter.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp
+  src/games/acc/adapter.cpp ${SIM_QVFR_ACC_API_FOCUS_SOURCES} src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp
   src/games/acc/mod_entry.cpp src/games/acc/settings_trace.cpp
   src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/fixation.cpp
   src/games/acc/mesh_passes.cpp src/games/acc/gates.cpp)  # (the four views: the player's choice)
