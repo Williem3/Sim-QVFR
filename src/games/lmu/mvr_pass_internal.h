@@ -532,13 +532,17 @@ struct State {
     CopySeen copies[kCopiesKept];
     unsigned copyNext = 0;
     // DLAA (engine/dlss_views.h): the latest depth target bound with each render target of this pass (the resolve hook finds
-    // the scene's by the render target it resolves).
+    // the scene's by the render target it resolves). The render target's texture is raw, compared only, never held: a
+    // pass can end at a bind of the desktop window's back buffer (LMU 1.5: pass 1 ends at "B <back buffer> depth"), and
+    // a reference held on it until xrEndFrame failed the game's ResizeBuffers on Alt-Tab ("Resize swap chain failed",
+    // 0x887A0001, then LMU's FATAL; user report 2026-12-09). The depth target is held (never a swapchain's).
     struct SceneBind {
-        ComPtr<ID3D11RenderTargetView> rtv;
+        ID3D11Resource* colour = nullptr;
         ComPtr<ID3D11DepthStencilView> dsv;
     };
     SceneBind sceneBinds[4];
     unsigned sceneBindNext = 0;
+    bool passEndBindLogged = false;  // a tracked pass ended at a bind with a depth target (logged once)
     FocusPost focusPost;
     bool focusPostFailed = false;  // couldn't be made: off for the session
     // mvr_ui_mips: the VR UI canvas's copy with mips, made once a frame for the panel's doubled draws.

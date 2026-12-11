@@ -20,27 +20,26 @@ void note_scene_bind(UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthSte
     if (!dsv || !n || n == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL || !rtvs || !rtvs[0] ||
         !(simqvfr::dlss_wanted() || g.carLightOn))
         return;
+    ComPtr<ID3D11Resource> colour;
+    rtvs[0]->GetResource(&colour);
+    if (!colour)
+        return;
     for (State::SceneBind& b : g.sceneBinds)
-        if (b.rtv.Get() == rtvs[0]) {
+        if (b.colour == colour.Get()) {
             if (b.dsv.Get() != dsv)
                 b.dsv = dsv;
             return;
         }
     State::SceneBind& b = g.sceneBinds[g.sceneBindNext++ % std::size(g.sceneBinds)];
-    b.rtv = rtvs[0];
+    b.colour = colour.Get();  // raw: no reference kept (State::SceneBind)
     b.dsv = dsv;
 }
 
 // The depth target last bound with a render target on `colour` (the scene's multisample target at its resolve).
 ID3D11DepthStencilView* scene_depth(ID3D11Resource* colour) {
-    for (State::SceneBind& b : g.sceneBinds) {
-        if (!b.rtv || !b.dsv)
-            continue;
-        ComPtr<ID3D11Resource> r;
-        b.rtv->GetResource(&r);
-        if (r.Get() == colour)
+    for (State::SceneBind& b : g.sceneBinds)
+        if (b.colour && b.dsv && b.colour == colour)
             return b.dsv.Get();
-    }
     return nullptr;
 }
 
@@ -132,6 +131,21 @@ void without_slot(UINT& n, ID3D11RenderTargetView* const*& rtvs, ID3D11RenderTar
     rtvs = own;
 }
 
+// The bind a tracked pass ended at, with a depth target (logged once): its render target's size and samples. On LMU 1.5
+// pass 1 ends at the desktop window's back buffer (the window's size, one sample): nothing of it may be held, or the
+// game's ResizeBuffers fails on Alt-Tab (State::SceneBind).
+void log_pass_end_bind(int pass, ID3D11RenderTargetView* rtv) {
+    ComPtr<ID3D11Resource> r;
+    rtv->GetResource(&r);
+    ComPtr<ID3D11Texture2D> t;
+    D3D11_TEXTURE2D_DESC d{};
+    if (r && SUCCEEDED(r.As(&t)))
+        t->GetDesc(&d);
+    simqvfr::logf("lmu mvr: pass %d ended at a bind of a %ux%u target (%u samples, format %d) with a depth target: not "
+                  "noted for DLAA, no reference kept (it may be the desktop window's back buffer; logged once)",
+                  pass, d.Width, d.Height, d.SampleDesc.Count, static_cast<int>(d.Format));
+}
+
 void STDMETHODCALLTYPE om_set_render_targets(ID3D11DeviceContext* context, UINT n, ID3D11RenderTargetView* const* rtvs,
                                              ID3D11DepthStencilView* dsv) {
     ID3D11RenderTargetView* own[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
@@ -156,11 +170,16 @@ void STDMETHODCALLTYPE om_set_render_targets(ID3D11DeviceContext* context, UINT 
     Timed timed(g.time.hooks);
     ++g.time.calls;
     realOMSetRenderTargets(context, n, rtvs, dsv);
+    const int passBefore = g.pass;
     if (tr.on)
         track_bind(n, rtvs, dsv);
-    note_scene_bind(n, rtvs, dsv);
-    if (ours(context))  // (a bind the tracker ended the pass at isn't the pass's)
+    if (ours(context)) {  // (a bind the tracker ended the pass at isn't the pass's)
+        note_scene_bind(n, rtvs, dsv);
         slot_bind(n, rtvs, dsv);
+    } else if (!g.passEndBindLogged && dsv && n && n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL && rtvs && rtvs[0]) {
+        g.passEndBindLogged = true;
+        log_pass_end_bind(passBefore, rtvs[0]);
+    }
     if (g.glass.mode && ours(context))
         glass_note_bind(dsv);
     if (g.fsr && g.compositeOk && !g.focusBlitted && ours(context) && g.pass < 2 && g.drawFocus)
