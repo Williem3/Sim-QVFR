@@ -1,10 +1,10 @@
-// AMD device-hung diagnostics (issues 69/71): what our focus replays hand the GPU at their first ExecuteIndirect, logged
-// once each ("ace amd diag:"). ACE's command signatures as it makes them, the args and count buffers our replay passes
-// through, and the buffer regions behind ACE's root 0 / root 1 constant buffer addresses against what we copy of them.
-// The creation hooks pass straight through. The one thing used beyond the log: which command signatures run compute
-// work (signature_runs_compute), so the focus replays leave ACE's indirect dispatches out.
-// Also here: every command signature ACE makes (its first 64), each compute op left out of a replay (once per signature,
-// args buffer and list), the op census of the replayed lists (replay_op_census) and their DRED op tables (dred=1).
+// ACE's command signatures, followed from their creation (recon: ace/amd-device-hung).
+// Always on: the CreateCommandSignature hook notes which signatures run compute work (signature_runs_compute), so the
+// focus replays leave ACE's indirect dispatches out. Nothing else, no log line per signature.
+// Only with [experiment] dred=1 or replay_op_census=1 (amd_diag_on), the "ace amd diag:" lines: each signature's
+// layout, the buffers made (their creation hooks are installed only then), what our replay's first ExecuteIndirect
+// reads, the regions behind ACE's root 0 / root 1 constant buffer addresses, each compute op left out, the op census of
+// the replayed lists (replay_op_census) and their DRED op tables (dred=1).
 #include "replay_internal.h"
 
 #include <windows.h>
@@ -126,7 +126,8 @@ Committed2Fn committed2Original = nullptr;
 Placed1Fn placed1Original = nullptr;
 Committed3Fn committed3Original = nullptr;
 Placed2Fn placed2Original = nullptr;
-bool hooked = false;
+bool hooked = false;     // the CreateCommandSignature hook (the fix's): installed
+bool diagHooks = false;  // dred=1 or replay_op_census=1 at instance creation: layouts kept, buffers followed
 
 std::string args_text(const std::vector<D3D12_INDIRECT_ARGUMENT_DESC>& args);  // (below)
 
@@ -134,19 +135,22 @@ HRESULT STDMETHODCALLTYPE createSigHook(ID3D12Device* d, const D3D12_COMMAND_SIG
                                         ID3D12RootSignature* root, REFIID riid, void** out) {
     const HRESULT hr = createSigOriginal(d, desc, root, riid, out);
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12CommandSignature)) {
-        Signature s;
-        s.stride = desc->ByteStride;
-        s.nodeMask = desc->NodeMask;
-        s.root = root;
-        if (desc->pArgumentDescs)
-            s.args.assign(desc->pArgumentDescs, desc->pArgumentDescs + desc->NumArgumentDescs);
-        const bool compute = ace_indirect::runs_compute(s.args.data(), s.args.size());
-        AcquireSRWLockExclusive(&sigLock);
+        const bool compute =
+            ace_indirect::runs_compute(desc->pArgumentDescs, desc->pArgumentDescs ? desc->NumArgumentDescs : 0);
         auto* const made = static_cast<ID3D12CommandSignature*>(*out);
-        signatures[made] = std::move(s);  // (an address made again: the new one)
+        AcquireSRWLockExclusive(&sigLock);
         note_compute_signature(made, compute);
+        if (diagHooks) {
+            Signature s;
+            s.stride = desc->ByteStride;
+            s.nodeMask = desc->NodeMask;
+            s.root = root;
+            if (desc->pArgumentDescs)
+                s.args.assign(desc->pArgumentDescs, desc->pArgumentDescs + desc->NumArgumentDescs);
+            signatures[made] = std::move(s);  // (an address made again: the new one)
+        }
         ReleaseSRWLockExclusive(&sigLock);
-        if (signaturesMadeLogged.fetch_add(1, std::memory_order_relaxed) < kMaxSignaturesMadeLogged) {
+        if (diagHooks && signaturesMadeLogged.fetch_add(1, std::memory_order_relaxed) < kMaxSignaturesMadeLogged) {
             const std::vector<D3D12_INDIRECT_ARGUMENT_DESC> args(
                 desc->pArgumentDescs, desc->pArgumentDescs + (desc->pArgumentDescs ? desc->NumArgumentDescs : 0));
             logf("ace amd diag: command signature 0x%p made: stride %u, %u args: %s; root signature %s%s", *out,
@@ -346,6 +350,8 @@ void log_root_region(const char* what, UINT root, D3D12_GPU_VIRTUAL_ADDRESS va, 
 void amd_diag_indirect(ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args, UINT64 argsOffset,
                        ID3D12Resource* count, UINT64 countOffset, ID3D12RootSignature* root, const Stream& s,
                        const Substitution& sub) {
+    if (!amd_diag_on())
+        return;
     // The first ExecuteIndirect our replay emits: what it reads.
     static std::atomic<bool> firstSaid{false};
     if (!firstSaid.exchange(true))
@@ -397,6 +403,8 @@ void amd_diag_indirect(ID3D12CommandSignature* sig, UINT max, ID3D12Resource* ar
 }
 
 void amd_diag_root_cbvs(const Stream& s, UINT passBytes, UINT frameBytes) {
+    if (!amd_diag_on())
+        return;
     static std::atomic<bool> passSaid{false}, frameSaid{false}, rootSaid{false};
     if (!s.passConstants.empty() && !passSaid.exchange(true))
         log_root_region("pass constants", 1, s.passConstants[0], passBytes, s.passConstants.size());
@@ -441,6 +449,8 @@ std::string signature_text(ID3D12CommandSignature* sig) {
 }
 
 void amd_diag_left_out(ID3D12CommandSignature* sig, ID3D12Resource* args, const char* listName) {
+    if (!amd_diag_on())
+        return;
     static SRWLOCK lock = SRWLOCK_INIT;
     static std::vector<std::string> said;  // signature, args buffer and list, as logged (32 at most)
     char key[256];
@@ -564,7 +574,7 @@ bool signature_runs_compute(ID3D12CommandSignature* sig) {
 
 namespace simqvfr {
 
-void ace_amd_diag_early_hooks() {
+void ace_amd_diag_early_hooks(bool diag) {
     using replay_detail::hooked;
     if (hooked)
         return;
@@ -576,13 +586,22 @@ void ace_amd_diag_early_hooks() {
     const auto create = d3d12 ? reinterpret_cast<CreateFn>(GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
     Microsoft::WRL::ComPtr<ID3D12Device> d;
     if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)))) {
-        log_line("ace amd diag: no early D3D12 device: command signatures and buffers are not followed");
+        log_line("replay: no early D3D12 device: command signatures are not followed (ACE's indirect dispatches stay "
+                 "in the focus replays)");
         return;
     }
     using namespace replay_detail;
     void** table = *reinterpret_cast<void***>(d.Get());
-    bool ok = vtable_hook(table, simqvfr_slot_CreateCommandSignature(), &createSigHook, &createSigOriginal) &&
-              vtable_hook(table, simqvfr_slot_CreateCommittedResource(), &committedHook, &committedOriginal) &&
+    // The fix's hook, always: which command signatures run compute work.
+    hooked = vtable_hook(table, simqvfr_slot_CreateCommandSignature(), &createSigHook, &createSigOriginal);
+    diagHooks = hooked && diag;
+    logf("replay: command signature creation hook %s at instance creation (compute signatures left out of the focus "
+         "replays)",
+         hooked ? "installed" : "FAILED");
+    if (!diagHooks)
+        return;
+    // The diagnostics' buffer hooks (dred=1 or replay_op_census=1 only): every buffer ACE makes, by GPU address.
+    bool ok = vtable_hook(table, simqvfr_slot_CreateCommittedResource(), &committedHook, &committedOriginal) &&
               vtable_hook(table, simqvfr_slot_CreatePlacedResource(), &placedHook, &placedOriginal);
     // Newer interfaces on the same object: their methods extend the device's single vtable.
     Microsoft::WRL::ComPtr<ID3D12Device4> d4;
@@ -601,8 +620,7 @@ void ace_amd_diag_early_hooks() {
                          &committed3Original) &&
              vtable_hook(*reinterpret_cast<void***>(d10.Get()), simqvfr_slot_CreatePlacedResource2(), &placed2Hook,
                          &placed2Original);
-    hooked = ok;
-    logf("ace amd diag: command signature and buffer creation hooks %s at instance creation (device4/8/10 %d/%d/%d)",
+    logf("ace amd diag: buffer creation hooks %s at instance creation (device4/8/10 %d/%d/%d)",
          ok ? "installed" : "FAILED", d4 ? 1 : 0, d8 ? 1 : 0, d10 ? 1 : 0);
 }
 

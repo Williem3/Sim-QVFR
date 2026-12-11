@@ -14,7 +14,7 @@
 //   replay_samples.cpp      samples: twins and their eye references read back, saved as pictures, compared
 //   replay_shaders.h        the HLSL sources of our compute passes and our slot / descriptor layout constants
 //   replay_mirror.cpp       the mirror of ACE's shader-visible heap our lists run on (hooks from instance creation)
-//   replay_amd_diag.cpp     AMD device-hung diagnostics: command signatures, indirect buffers, root CBV regions (logged once)
+//   replay_amd_diag.cpp     ACE's command signatures (which run compute: left out), and the "ace amd diag:" lines
 #pragma once
 
 #include "replay_probe.h"
@@ -832,13 +832,16 @@ inline uint32_t right_eye_fix_flags() { return eyeLive.rightFlipY.load(std::memo
 
 std::string debug_name(ID3D12Resource* r);  // here: called per draw (eye_apply) and per SRV write (tile_view_kind)
 void gpu_stamp(List* l, uint8_t kind);  // also a DRED breadcrumb (gpu_mark) naming the step
-// A DRED breadcrumb in a list of ours: "Sim-QVFR <what>: <detail>" at this point of the list (replay_probe.cpp).
+// A DRED breadcrumb in a list of ours: "Sim-QVFR <what>: <detail>" at this point of the list (replay_probe.cpp). Only
+// with [experiment] dred=1 (nothing reads them otherwise).
 void gpu_mark(List* l, const char* what, const char* detail = nullptr);
 void barrier(List* l, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);  // here: per tyre draw
 int64_t now_ticks();
 int64_t emit(List* l, const Stream& s, const Substitution* sub);
 
 // ---- replay_amd_diag.cpp ("ace amd diag:", each logged once)
+// The "ace amd diag:" lines: only with [experiment] dred=1 or replay_op_census=1 (recon: ace/amd-device-hung).
+inline bool amd_diag_on() { return focus.settings.dredMarks || focus.settings.opCensus; }
 // At an ExecuteIndirect our replay emits: the first one's buffers, and each command signature's layout at its first use.
 void amd_diag_indirect(ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args, UINT64 argsOffset,
                        ID3D12Resource* count, UINT64 countOffset, ID3D12RootSignature* root, const Stream& s,
@@ -846,7 +849,8 @@ void amd_diag_indirect(ID3D12CommandSignature* sig, UINT max, ID3D12Resource* ar
 // At the first focus record: the buffer regions behind ACE's root 1 / root 0 addresses against the bytes we copy.
 void amd_diag_root_cbvs(const Stream& s, UINT passBytes, UINT frameBytes);
 // Whether ACE made this command signature for compute work (DISPATCH / DISPATCH_RAYS: its AMD legacy instance
-// dispatch). Lock-free; false for draws and for a signature not followed (logged once).
+// dispatch). Always on (the focus replays leave such calls out). Lock-free; false for draws and for a signature not
+// followed (logged once).
 bool signature_runs_compute(ID3D12CommandSignature* sig);
 // The op census's reading of a command signature: kCnIndirectCompute, kCnIndirectState (root arguments or buffer views
 // set too), kCnIndirectUnknown (made before the hook), else kCnKinds (draws only). Takes a shared lock.

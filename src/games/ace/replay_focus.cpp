@@ -1538,14 +1538,14 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     l->Reset(r->allocator.Get(), nullptr);
     // DRED op naming ([experiment] dred=1): this list's SetMarkers counted from here; its op table in the first frames.
     const uint64_t recordFrame = focus.frame.load(std::memory_order_relaxed);
-    const bool firstFrames =
-        (focus.settings.dredMarks || focus.settings.opCensus) && amd_diag_first_frames(recordFrame);
+    const bool diag = amd_diag_on();
+    const bool firstFrames = diag && amd_diag_first_frames(recordFrame);
     std::vector<dred_ops::Entry> opTable;
     dred_ops_begin(l, focus.settings.dredMarks && firstFrames ? &opTable : nullptr);
     gpu_stamp(l, mono ? kStepMono : kStepScene);
-    char game[64] =
-        "unnamed";  // which of ACE's lists this replays, for a DRED report (ACE names most, e.g. 'gameUi #1')
-    {
+    // Which of ACE's lists this replays, for the diagnostics (ACE names most, e.g. 'gameUi #1').
+    char game[64] = "unnamed";
+    if (diag) {
         wchar_t name[64] = {};
         UINT size = sizeof(name) - sizeof(wchar_t);
         if (SUCCEEDED(gameList->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name)) && name[0])

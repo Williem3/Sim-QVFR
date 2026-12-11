@@ -491,6 +491,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
     // [experiment] dred=1: a SetMarker before every draw and ExecuteIndirect of a focus replay, and (its list's first
     // frames) what follows each in the list's table. A DRED report then names the op by its marker (probe/dred_ops.h).
     const bool marks = sub && sub->targets && focus.settings.dredMarks && dredOps.list == l;
+    const bool diag = sub && amd_diag_on();  // the "ace amd diag:" lines
     const auto mark = [&](const auto& what) {
         if (!marks) return;
         const uint32_t k = dredOps.markers++;
@@ -686,11 +687,13 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
                 break;
             // ACE's compute work in a scene list (AMD: its legacy instance dispatch) stays out of the focus replays. The
             // stream holds its compute PSO but not its compute root signature or arguments, so it would run under ours
-            // (GPU page fault, device hung; issues 69/71), and it writes ACE's buffers. ACE's own list just ran it for
-            // eyes that contain the focus views: the draws after read its results.
+            // (GPU page fault, device hung), and it writes ACE's buffers. ACE's own list just ran it for eyes that
+            // contain the focus views: the draws after read its results (recon: ace/amd-device-hung).
             if (sub && signature_runs_compute(sig)) {
-                amd_diag_indirect(sig, max, args, argsOffset, count, countOffset, curRoot, s, *sub);
-                amd_diag_left_out(sig, args, sub->listName);
+                if (diag) {
+                    amd_diag_indirect(sig, max, args, argsOffset, count, countOffset, curRoot, s, *sub);
+                    amd_diag_left_out(sig, args, sub->listName);
+                }
                 computeLeftOut.fetch_add(1, std::memory_order_relaxed);
                 if (marks && dredOps.table && dredOps.table->size() < 8192) {
                     char head[64];
@@ -709,7 +712,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
                 probeIndirect.fetch_add(1, std::memory_order_relaxed);
             if (sub && sub->argsFrom && args == sub->argsFrom)
                 args = sub->argsTo;  // focus culling: our draw arguments
-            if (sub)
+            if (diag)
                 amd_diag_indirect(sig, max, args, argsOffset, count, countOffset, curRoot, s, *sub);
             mark([&] {
                 char head[96];
@@ -970,9 +973,11 @@ const char* step_name(uint8_t kind) {
 
 // A DRED breadcrumb (probe/dred.h): the GPU's own record of which of our steps a list was at when the device hung,
 // "dred:     context at op N: Sim-QVFR <step>" in the log. Our lists also get one name ("Sim-QVFR focus replay"), so
-// DRED's "unfinished command list" line tells ours from ACE's (ACE names most of its own). Markers cost nothing
-// without a tool or DRED listening.
+// DRED's "unfinished command list" line tells ours from ACE's (ACE names most of its own). Only with dred=1: without
+// DRED nothing reads them, and the name check takes a lock.
 void gpu_mark(List* l, const char* what, const char* detail) {
+    if (!focus.settings.dredMarks)
+        return;
     wchar_t text[160];
     const int n = std::swprintf(text, 160, L"Sim-QVFR %hs%hs%hs", what, detail && *detail ? ": " : "", detail ? detail : "");
     if (n <= 0)
@@ -1404,9 +1409,7 @@ void execute_batch(ID3D12CommandQueue* queue, UINT n, ID3D12CommandList* const* 
     }
     // This batch's focus replays, found before it runs. Interleaved (replay_interleave), each runs right after the game's
     // list it copies, so it reads the game's buffers (indirect arguments, counts, instances) as that list did. After the
-    // whole batch a later list may have rewritten them: on AMD ACE draws the scene in per-eye lists that share one
-    // indirect argument buffer, which the next eye's culling rewrites, and a replay read the other eye's arguments (DRED:
-    // our "focus replay" list's ExecuteIndirect faulting at 0xbeefdeadb000, device hung; issues 69/71).
+    // whole batch a later list may have rewritten them (recon: ace/amd-device-hung).
     const bool focusQueue = probeMode == 3 && queue == focus.queue.Get();
     std::vector<Replay*> mine;
     std::vector<std::pair<uint32_t, size_t>> found;  // a game list with replays: its index, the end of its replays in mine
@@ -2431,7 +2434,8 @@ void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
     computeRootSigOriginal(l, r);
 }
 void STDMETHODCALLTYPE computeConstNHook(List* l, UINT i, UINT n, const void* data, UINT o) {
-    if (Stream* s = stream_of(l)) ++s->opCount[kCnComputeArgs];
+    if (focus.settings.opCensus)
+        if (Stream* s = stream_of(l)) ++s->opCount[kCnComputeArgs];
     if (Stream* s = stream_of(l); s && i == 0 && o + n <= 20 && data)
         std::memcpy(s->constants + o, data, size_t{n} * 4);
     if (Stream* s = stream_of(l); s && i == 0 && o + n <= 64 && data && cull.mode.load(std::memory_order_relaxed))
@@ -2494,7 +2498,8 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, ID3D12Resource* dst, UINT64 dstOf
     copyRegionOriginal(l, dst, dstOffset, src, srcOffset, bytes);
 }
 void STDMETHODCALLTYPE computeCbvHook(List* l, UINT i, D3D12_GPU_VIRTUAL_ADDRESS va) {
-    if (Stream* s = stream_of(l)) ++s->opCount[kCnComputeArgs];
+    if (focus.settings.opCensus)
+        if (Stream* s = stream_of(l)) ++s->opCount[kCnComputeArgs];
     if (Stream* s = stream_of(l); s && i < 8) {
         if (i == 0) s->computeCbv = va;
         s->computeCbvs[i] = va;
@@ -2510,7 +2515,8 @@ void STDMETHODCALLTYPE computeTableHook(List* l, UINT i, D3D12_GPU_DESCRIPTOR_HA
     computeTableOriginal(l, i, h);
 }
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
-    if (Stream* s = stream_of(l)) ++s->opCount[kCnDispatch];
+    if (focus.settings.opCensus)
+        if (Stream* s = stream_of(l)) ++s->opCount[kCnDispatch];
     // A pass the replays know by name: its root signature checked (pass_layout) before anything is captured or patched.
     if (Stream* s = stream_of(l); s && s->psoKind && !ace_fingerprint_pass(s->psoKind, s->computeRoot)) {
         dispatchOriginal(l, x, y, z);
