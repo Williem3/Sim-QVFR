@@ -13,6 +13,7 @@
 #include "probe/d3d11_capture.h"
 #include "games/acc/api_focus/common.h"
 #include "games/acc/api_focus/focus_box.h"
+#include "games/acc/api_focus/focus_gates.h"  // captures_path (save_panels, a template: MSVC looks it up here)
 #include "games/acc/api_focus/state.h"
 
 namespace acc {

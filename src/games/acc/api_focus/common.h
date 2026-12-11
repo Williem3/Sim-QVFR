@@ -6,6 +6,12 @@
 #include "engine/context_hooks.h"
 #include "games/acc/focus_view.h"
 #include "games/acc/pass_classify.h"
+// Read before the route's globals are declared (every route header includes this file first), so their parameters
+// named like those globals (frame, focusW, focusH, focusPreset) don't trip MSVC's C4459, as in the single file.
+#include "games/acc/periphery_dlaa.h"
+#include "games/acc/room_census.h"
+#include "games/acc/room_plan.h"
+#include "games/acc/rt_cpu.h"
 
 namespace acc {
 namespace api_focus_impl {
