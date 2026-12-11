@@ -215,7 +215,7 @@ set(SIM_QVFR_XPLANE_SOURCES
 set(SIM_QVFR_ACE_SOURCES
   src/games/ace/replay_probe.cpp
   src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp
-  src/games/ace/replay_eye_live.cpp src/games/ace/replay_const_dump.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp
+  src/games/ace/replay_eye_live.cpp src/games/ace/replay_const_dump.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp src/games/ace/replay_amd_diag.cpp
   src/games/ace/replay_mirror.cpp
   src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp
   src/games/ace/focus_images.cpp
@@ -776,6 +776,22 @@ target_link_libraries(scs_dlss_test PRIVATE sim_qvfr_core)
 sim_qvfr_test(ace_mirror_test tests/ace_mirror_test.cpp)
 target_include_directories(ace_mirror_test PRIVATE src)
 target_compile_options(ace_mirror_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of which command signatures the focus replays leave out: compute, not draws (tests/ace_indirect_kind_test.cpp).
+sim_qvfr_test(ace_indirect_kind_test tests/ace_indirect_kind_test.cpp)
+target_include_directories(ace_indirect_kind_test PRIVATE src)
+target_compile_definitions(ace_indirect_kind_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_indirect_kind_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of the DRED op naming: the running op after a list's SetMarkers, a focus replay's op table
+# (tests/dred_ops_test.cpp).
+sim_qvfr_test(dred_ops_test tests/dred_ops_test.cpp)
+target_include_directories(dred_ops_test PRIVATE src)
+target_compile_definitions(dred_ops_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(dred_ops_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of the report pictures' frames, shrink and byte budget (tests/report_images_test.cpp).
+sim_qvfr_test(report_images_test tests/report_images_test.cpp)
+target_include_directories(report_images_test PRIVATE src)
+target_compile_definitions(report_images_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(report_images_test PRIVATE /W4 /permissive- /utf-8)
 # Offline check of the API path's depth terms from a focus view's inverse projection (tests/ace_fixation_test.cpp).
 sim_qvfr_test(ace_fixation_test tests/ace_fixation_test.cpp)
 target_include_directories(ace_fixation_test PRIVATE src ${THIRD_PARTY}/openxr/include)

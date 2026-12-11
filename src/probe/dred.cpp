@@ -8,6 +8,7 @@
 #include <d3d12.h>
 
 #include "../log.h"
+#include "dred_ops.h"
 
 namespace simqvfr {
 namespace {
@@ -30,7 +31,9 @@ void log_ops(const D3D12_AUTO_BREADCRUMB_OP* history, UINT count, UINT last) {
     const UINT from = last > 8 ? last - 8 : 0, to = last + 4 < count ? last + 4 : count;
     for (UINT i = from; i < to; ++i) {
         const char* name = op_name(history[i]);
-        logf("dred:     op %u%s %s%s", i, i == last ? " <- last completed" : "", name ? name : "op",
+        // `last` counts the ops the GPU finished, so op `last` is the first one it had NOT finished: the one running
+        // (or about to) when the device hung.
+        logf("dred:     op %u%s %s%s", i, i == last ? " <- running (first not finished)" : "", name ? name : "op",
              name ? "" : (" #" + std::to_string(history[i])).c_str());
     }
 }
@@ -112,6 +115,15 @@ bool dred_report_if_removed(ID3D12Device* device) {
                 }
             }
             log_ops(node->pCommandHistory, node->BreadcrumbCount, last);
+            // Without marker strings (AMD), the running op by its place after the list's SetMarkers: a focus replay of
+            // ours logs which op follows each of its markers ("ace amd diag: replay ops of").
+            const dred_ops::MarkerPosition m =
+                dred_ops::marker_before(node->pCommandHistory, node->BreadcrumbCount, last);
+            if (m.found)
+                logf("dred:     op %u is %u op(s) after SetMarker #%u of this list (op %u; markers counted from 0)",
+                     last, m.after, m.marker, m.op);
+            else
+                logf("dred:     no SetMarker in this list up to op %u", last);
         }
         logf("dred:   %d command lists in the breadcrumb log, %d unfinished", lists, unfinished);
     } else {

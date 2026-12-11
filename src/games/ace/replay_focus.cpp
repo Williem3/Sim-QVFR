@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -706,6 +707,7 @@ bool record_clear() {
             return false;
         inReplay = true;
         replayStep = "clear lists (twins and mask)";
+        gpu_mark(l.Get(), replayStep);
         const float zero[4] = {}, one[4] = {1, 1, 1, 1};
         for (const auto& [game, t] : focus.twins) {
             const D3D12_CPU_DESCRIPTOR_HANDLE v = which == 1 ? t.eyeView : t.focusView;
@@ -1534,7 +1536,23 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     r->allocator->Reset();
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
+    // DRED op naming ([experiment] dred=1): this list's SetMarkers counted from here; its op table in the first frames.
+    const uint64_t recordFrame = focus.frame.load(std::memory_order_relaxed);
+    const bool diag = amd_diag_on();
+    const bool firstFrames = diag && amd_diag_first_frames(recordFrame);
+    std::vector<dred_ops::Entry> opTable;
+    dred_ops_begin(l, focus.settings.dredMarks && firstFrames ? &opTable : nullptr);
     gpu_stamp(l, mono ? kStepMono : kStepScene);
+    // Which of ACE's lists this replays, for the diagnostics (ACE names most, e.g. 'gameUi #1').
+    char game[64] = "unnamed";
+    if (diag) {
+        wchar_t name[64] = {};
+        UINT size = sizeof(name) - sizeof(wchar_t);
+        if (SUCCEEDED(gameList->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name)) && name[0])
+            std::snprintf(game, sizeof(game), "%ls", name);
+        gpu_mark(l, "of ACE's list", game);
+    }
+    if (focus.settings.opCensus && firstFrames) amd_diag_census(s, game, mono, recordFrame);
     if (!skyPatches.empty()) {  // the sky's clouds and cbSky copies, before the draws
         const float c0[2] = {focus.eyeCentre[0][0] + focus.gazeOffset[0][0], focus.eyeCentre[0][1] + focus.gazeOffset[0][1]};
         focus_sky_record(l, skyPatches, c0);
@@ -1676,6 +1694,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
         }
     }
     barrier(l, focus.constants.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    amd_diag_root_cbvs(s, 3 * 64 * 16, focusTilesX ? 4 * 64 * 16 : 0);  // Dispatch(3) / Dispatch(4): 64 rows a group
     if (!passMine.empty())  // (replay_const_dump: our copies, as the focus draws read them)
         const_dump_record_kind(l, passMine[0], !mono, 2);
     if (!frameMine.empty())
@@ -1689,6 +1708,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     const D3D12_VIEWPORT* fv = mono ? &focusViews[monoEye] : focusViews;
     const D3D12_RECT* fr = mono ? &focusRects[monoEye] : focusRects;
     Substitution sub{fv, fr, views, &constantsFrom, &slots, &focusTargets};
+    sub.listName = game;
     if (!skyMap.empty())
         sub.skyTables = &skyMap;
     if (!skyRight.empty())
@@ -1718,6 +1738,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     const int64_t tEmit = timed ? now_ticks() : 0;
     if (timed)
         skyCheckTicks = emitOps = 0;
+    const uint32_t setupMarkers = dredOps.markers;  // our step markers before ACE's ops (the table's "setup")
     int64_t draws = emit(l, s, &sub);
     const int64_t tEmitted = timed ? now_ticks() : 0;
     if (timed) {
@@ -1735,7 +1756,8 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
                                         {static_cast<LONG>(ewi), 0, static_cast<LONG>(2 * ewi), static_cast<LONG>(ehi)}};
         const D3D12_VIEWPORT* ev = mono ? &eyeViews[monoEye] : eyeViews;
         const D3D12_RECT* er = mono ? &eyeRects[monoEye] : eyeRects;
-        const Substitution eyeSub{ev, er, views, nullptr, nullptr, &eyeTargets};
+        Substitution eyeSub{ev, er, views, nullptr, nullptr, &eyeTargets};
+        eyeSub.listName = game;
         l->RSSetViewports(views, ev);
         l->RSSetScissorRects(views, er);
         if (emit(l, s, &eyeSub) < 0)
@@ -1748,6 +1770,9 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     const int64_t tClose = timed ? now_ticks() : 0;
     l->Close();
     inReplay = false;
+    dred_ops_begin(nullptr, nullptr);
+    if (!opTable.empty() || (focus.settings.dredMarks && firstFrames))
+        amd_diag_op_table(game, mono, recordFrame, l, setupMarkers, opTable);
     const int64_t tClosed = now_ticks();
     replayTicks.fetch_add(static_cast<uint64_t>(tClosed - start), std::memory_order_relaxed);
     if (timed) {

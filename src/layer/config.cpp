@@ -437,6 +437,7 @@ void load_experiment() {
                  "runtime gets it", experiment.focusLayerUpscale, experiment.focusLayerUpscale / 100.0);
         experiment.replayDlss = GetPrivateProfileIntW(L"experiment", L"replay_dlss", api, ini.c_str());
         experiment.replayEyeCapture = GetPrivateProfileIntW(L"experiment", L"replay_eye_capture", 0, ini.c_str()) != 0;
+        experiment.reportImages = GetPrivateProfileIntW(L"experiment", L"report_images", 0, ini.c_str()) != 0;
         {  // the API path's DLSS presets, by letter (F the cheaper older model, K, M ...); empty: ACE's own
             // [dlss] eye_preset (K or F) and focus_preset (empty: ACE's own), the headset menu's two items
             const DlssSettings player = read_dlss_settings(ini.c_str());
@@ -620,10 +621,11 @@ void load_experiment() {
     // Detailed logs launch (the launcher's Diagnostics pane: SIM_QVFR_LOG_LEVEL=debug), whatever the ini says. Captures
     // the player asks for with a hotkey stay.
     if (!log_debug()) {
-        const bool any = experiment.captureEverySeconds || experiment.replayEyeCapture ||
+        const bool any = experiment.captureEverySeconds || experiment.replayEyeCapture || experiment.reportImages ||
                          experiment.pixCaptureFrame || (experiment.d3d11CaptureFrame && !experiment.d3d11CaptureHotkey);
         experiment.captureEverySeconds = 0;
         experiment.replayEyeCapture = false;  // the replay's own diagnostics: ACE's mod applies the same gate
+        experiment.reportImages = false;
         experiment.pixCaptureFrame = 0;
         if (!experiment.d3d11CaptureHotkey)
             experiment.d3d11CaptureFrame = 0;

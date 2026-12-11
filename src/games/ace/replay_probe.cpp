@@ -75,6 +75,24 @@ extern "C" size_t simqvfr_slot_ResourceBarrier(void);
 extern "C" size_t simqvfr_slot_CreateShaderResourceView(void);
 extern "C" size_t simqvfr_slot_CopyDescriptorsSimple(void);
 extern "C" size_t simqvfr_slot_CreateUnorderedAccessView(void);
+extern "C" size_t simqvfr_slot_ClearUnorderedAccessViewUint(void);
+extern "C" size_t simqvfr_slot_ClearUnorderedAccessViewFloat(void);
+extern "C" size_t simqvfr_slot_ClearRenderTargetView(void);
+extern "C" size_t simqvfr_slot_ClearDepthStencilView(void);
+extern "C" size_t simqvfr_slot_CopyResource(void);
+extern "C" size_t simqvfr_slot_ResolveSubresource(void);
+extern "C" size_t simqvfr_slot_ExecuteBundle(void);
+extern "C" size_t simqvfr_slot_BeginQuery(void);
+extern "C" size_t simqvfr_slot_EndQuery(void);
+extern "C" size_t simqvfr_slot_ResolveQueryData(void);
+extern "C" size_t simqvfr_slot_SetMarker(void);
+extern "C" size_t simqvfr_slot_BeginEvent(void);
+extern "C" size_t simqvfr_slot_SetGraphicsRootUnorderedAccessView(void);
+extern "C" size_t simqvfr_slot_SetComputeRoot32BitConstant(void);
+extern "C" size_t simqvfr_slot_SetComputeRootShaderResourceView(void);
+extern "C" size_t simqvfr_slot_SetComputeRootUnorderedAccessView(void);
+extern "C" size_t simqvfr_slot_SetPredication(void);
+extern "C" size_t simqvfr_slot_DispatchMesh(void);
 
 namespace simqvfr {
 
@@ -430,6 +448,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
     };
     int64_t draws = 0;
     ID3D12PipelineState* curPso = nullptr;
+    ID3D12RootSignature* curRoot = nullptr;  // (ace amd diag)
     UINT64 curTable4 = 0, curTable4Set = 0;  // root 4 as ACE set it, and as our list set it
     // ACE's tyres (one instance, the left eye only): drawn again for the right focus view
     bool curTyre = false;
@@ -469,6 +488,18 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
         l->RSSetScissorRects(sub->count, sub->scissors);
         skyRightDraws.fetch_add(1, std::memory_order_relaxed);
     };
+    // [experiment] dred=1: a SetMarker before every draw and ExecuteIndirect of a focus replay, and (its list's first
+    // frames) what follows each in the list's table. A DRED report then names the op by its marker (probe/dred_ops.h).
+    const bool marks = sub && sub->targets && focus.settings.dredMarks && dredOps.list == l;
+    const bool diag = sub && amd_diag_on();  // the "ace amd diag:" lines
+    const auto mark = [&](const auto& what) {
+        if (!marks) return;
+        const uint32_t k = dredOps.markers++;
+        wchar_t text[40];
+        const int n = std::swprintf(text, 40, L"Sim-QVFR op #%u", k);
+        if (n > 0) l->SetMarker(0, text, static_cast<UINT>((n + 1) * sizeof(wchar_t)));
+        if (dredOps.table && dredOps.table->size() < 8192) dredOps.table->push_back({k, what()});
+    };
     while (p < end) {
         const Op op = static_cast<Op>(*p++);
         UINT64 skyMine = 0;
@@ -489,7 +520,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             skyRight = skyRightCbv();
         }
         switch (op) {
-        case kRootSig: { ID3D12RootSignature* r; get(r); l->SetGraphicsRootSignature(r); break; }
+        case kRootSig: { ID3D12RootSignature* r; get(r); curRoot = r; l->SetGraphicsRootSignature(r); break; }
         case kPso: {
             ID3D12PipelineState* r; get(r);
             curPso = r;
@@ -618,6 +649,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             UINT a, b, c, d; get(a); get(b); get(c); get(d);
             if (sub && sub->skip == 2)
                 break;
+            mark([&] { return std::string(skyRight ? "DrawInstanced, sky split (2 draws)" : "DrawInstanced"); });
             if (skyRight)
                 skySplit(skyRight, [&] { l->DrawInstanced(a, b, c, d); });
             else
@@ -631,12 +663,19 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
                 break;
             if (sub && sub->targets)
                 probeDirect.fetch_add(1, std::memory_order_relaxed);
+            const bool tyreRight = curTyre && b == 1 && curCbv1;
+            mark([&] {
+                std::string what = skyRight ? "DrawIndexedInstanced, sky split (2 draws)" : "DrawIndexedInstanced";
+                if (tyreRight)  // (its first use of an address: a barrier, our Dispatch and a barrier before its draw)
+                    what += ", then our right-eye tyre draw";
+                return what;
+            });
             if (skyRight)
                 skySplit(skyRight, [&] { l->DrawIndexedInstanced(a, b, c, d, e); });
             else
                 l->DrawIndexedInstanced(a, b, c, d, e);
             ++draws;
-            if (curTyre && b == 1 && curCbv1)
+            if (tyreRight)
                 tyre_right_draw(l, tyreConstants, curCbv1, curPso, sub->viewports, 2, sub->scissors, 2, a, c, d, e);
             break;
         }
@@ -646,10 +685,41 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             get(sig); get(max); get(args); get(argsOffset); get(count); get(countOffset);
             if (sub && sub->skip == 1)
                 break;
+            // ACE's compute work in a scene list (AMD: its legacy instance dispatch) stays out of the focus replays. The
+            // stream holds its compute PSO but not its compute root signature or arguments, so it would run under ours
+            // (GPU page fault, device hung), and it writes ACE's buffers. ACE's own list just ran it for eyes that
+            // contain the focus views: the draws after read its results (recon: ace/amd-device-hung).
+            if (sub && signature_runs_compute(sig)) {
+                if (diag) {
+                    amd_diag_indirect(sig, max, args, argsOffset, count, countOffset, curRoot, s, *sub);
+                    amd_diag_left_out(sig, args, sub->listName);
+                }
+                computeLeftOut.fetch_add(1, std::memory_order_relaxed);
+                if (marks && dredOps.table && dredOps.table->size() < 8192) {
+                    char head[64];
+                    std::snprintf(head, sizeof(head), "ExecuteIndirect sig 0x%p ", static_cast<void*>(sig));
+                    dredOps.table->push_back({dred_ops::kNoMarker, head + signature_text(sig)});
+                }
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    logf("replay: ACE's indirect dispatch (command signature 0x%p, compute) left out of the focus "
+                         "replays: ACE's own list runs it (its AMD legacy instance dispatch); our replays never run the "
+                         "game's compute work",
+                         static_cast<void*>(sig));
+                break;
+            }
             if (sub && sub->targets)
                 probeIndirect.fetch_add(1, std::memory_order_relaxed);
             if (sub && sub->argsFrom && args == sub->argsFrom)
                 args = sub->argsTo;  // focus culling: our draw arguments
+            if (diag)
+                amd_diag_indirect(sig, max, args, argsOffset, count, countOffset, curRoot, s, *sub);
+            mark([&] {
+                char head[96];
+                std::snprintf(head, sizeof(head), "ExecuteIndirect sig 0x%p max %u%s ", static_cast<void*>(sig), max,
+                              sub && sub->argsTo && args == sub->argsTo ? " (focus culling's args)" : "");
+                return head + signature_text(sig) + (skyRight ? ", sky split (2 calls)" : "");
+            });
             if (skyRight)
                 skySplit(skyRight, [&] { l->ExecuteIndirect(sig, max, args, argsOffset, count, countOffset); });
             else
@@ -813,6 +883,35 @@ bool replay_focus_inverse_projection(const float (&eye)[16], double box, float (
     return true;
 }
 
+std::vector<ReplayBatchPart> replay_batch_order(uint32_t n, const std::vector<std::pair<uint32_t, size_t>>& found,
+                                                bool interleave) {
+    std::vector<ReplayBatchPart> parts;
+    const size_t replays = found.empty() ? 0 : found.back().second;
+    if (!interleave) {
+        if (n)
+            parts.push_back({false, 0, n});
+        if (replays)
+            parts.push_back({true, 0, static_cast<uint32_t>(replays)});
+        return parts;
+    }
+    uint32_t from = 0;
+    size_t done = 0;
+    for (const auto& [index, upTo] : found) {
+        if (index >= n || index < from || upTo < done)
+            continue;  // (not in batch order: never from execute_batch)
+        parts.push_back({false, from, index + 1 - from});
+        from = index + 1;
+        if (upTo > done)
+            parts.push_back({true, static_cast<uint32_t>(done), static_cast<uint32_t>(upTo - done)});
+        done = upTo;
+    }
+    if (from < n)
+        parts.push_back({false, from, n - from});
+    if (done < replays)  // (skipped entries' replays: still run, last)
+        parts.push_back({true, static_cast<uint32_t>(done), static_cast<uint32_t>(replays - done)});
+    return parts;
+}
+
 namespace replay_detail {  // declared in replay_internal.h
 std::string debug_name(ID3D12Resource* r) {
     wchar_t name[96] = {};
@@ -872,8 +971,36 @@ const char* step_name(uint8_t kind) {
     return kind < kStepKinds ? names[kind] : "?";
 }
 
+// A DRED breadcrumb (probe/dred.h): the GPU's own record of which of our steps a list was at when the device hung,
+// "dred:     context at op N: Sim-QVFR <step>" in the log. Our lists also get one name ("Sim-QVFR focus replay"), so
+// DRED's "unfinished command list" line tells ours from ACE's (ACE names most of its own). Only with dred=1: without
+// DRED nothing reads them, and the name check takes a lock.
+void gpu_mark(List* l, const char* what, const char* detail) {
+    if (!focus.settings.dredMarks)
+        return;
+    wchar_t text[160];
+    const int n = std::swprintf(text, 160, L"Sim-QVFR %hs%hs%hs", what, detail && *detail ? ": " : "", detail ? detail : "");
+    if (n <= 0)
+        return;
+    l->SetMarker(0, text, static_cast<UINT>((n + 1) * sizeof(wchar_t)));  // 0: a wide string (PIX's convention)
+    if (dredOps.list == l) ++dredOps.markers;
+    static SRWLOCK namedLock = SRWLOCK_INIT;
+    static std::unordered_set<List*> named;  // (a pool's lists: few, kept for the process)
+    AcquireSRWLockExclusive(&namedLock);
+    const bool fresh = named.insert(l).second;
+    ReleaseSRWLockExclusive(&namedLock);
+    if (fresh)
+        l->SetName(L"Sim-QVFR focus replay");
+}
+
+thread_local DredOps dredOps;
+void dred_ops_begin(List* l, std::vector<dred_ops::Entry>* table) {
+    dredOps = {l, 0, table};
+}
+
 void gpu_stamp(List* l, uint8_t kind) {
     replayStep = step_name(kind);
+    gpu_mark(l, replayStep);
     if (gpuSteps.frame.load(std::memory_order_relaxed) != focus.frame.load(std::memory_order_relaxed))
         return;
     const uint32_t i = gpuSteps.next.fetch_add(1);
@@ -1245,6 +1372,22 @@ void gpu_marker(ID3D12CommandQueue* queue, uint8_t kind) {
     ReleaseSRWLockExclusive(&focus.lock);
 }
 
+// Under focus.lock, before the frame's first focus replay: the sample copy and last frame's focus colour, then the
+// frame's focus clear.
+void focus_frame_clear(ID3D12CommandQueue* queue) {
+    const uint64_t frame = focus.frame.load();
+    if (focus.clearedFrame.load() == frame || !focus.ready)
+        return;
+    if (focus.copyPending.load() && !focus.saving.load())
+        focus_copy_sample();  // the sample frame's replays are all done: copy before this frame's clear
+    focus_prev_copy(queue);   // last frame's focus colour, before this frame's clear
+    focus_mask_refresh();     // the focus mask's settings changed: the clear lists recorded again
+    ID3D12CommandList* clear[] = {focus_clear_list(frame), focus.eyeClearList.Get()};
+    // The eye references are drawn only at sample frames: cleared only then.
+    executeOriginal(queue, focus.sampleFrame.load() == frame ? 2u : 1u, clear);
+    focus.clearedFrame = frame;
+}
+
 void execute_batch(ID3D12CommandQueue* queue, UINT n, ID3D12CommandList* const* lists, bool stamped) {
     std::vector<Replay*> eyeFirst;  // the live periphery: our constants copies, ahead of the lists that read them
     if (probeMode == 3 && queue == focus.queue.Get() && eyeLive.lists.load(std::memory_order_relaxed)) {
@@ -1264,9 +1407,71 @@ void execute_batch(ID3D12CommandQueue* queue, UINT n, ID3D12CommandList* const* 
             executeOriginal(queue, static_cast<UINT>(ours.size()), ours.data());
         }
     }
+    // This batch's focus replays, found before it runs. Interleaved (replay_interleave), each runs right after the game's
+    // list it copies, so it reads the game's buffers (indirect arguments, counts, instances) as that list did. After the
+    // whole batch a later list may have rewritten them (recon: ace/amd-device-hung).
+    const bool focusQueue = probeMode == 3 && queue == focus.queue.Get();
+    std::vector<Replay*> mine;
+    std::vector<std::pair<uint32_t, size_t>> found;  // a game list with replays: its index, the end of its replays in mine
+    bool interleave = false, holdsNgx = false;
+    if (focusQueue) {
+        AcquireSRWLockExclusive(&focus.lock);
+        for (UINT i = 0; i < n; ++i) {
+            // ID3D12GraphicsCommandList derives singly from ID3D12CommandList: the same object address.
+            const auto it = focus.pending.find(reinterpret_cast<List*>(lists[i]));
+            if (it != focus.pending.end()) {
+                mine.insert(mine.end(), it->second.begin(), it->second.end());
+                found.emplace_back(i, mine.size());
+                focus.pending.erase(it);
+            }
+        }
+        focus.pendingLists.store(focus.pending.size(), std::memory_order_relaxed);
+        if (!mine.empty()) {
+            ++focus.submitting;  // until signalled below (slots_writable)
+            // Our DLSS evaluations keep the old order: their submission holds NGX's lifetime (below), which the game's
+            // own lists must not run inside. (No NGX on AMD: there every batch is interleaved.)
+            holdsNgx = std::any_of(mine.begin(), mine.end(), [](const Replay* r) { return r->ngxLife != 0; });
+            interleave = focus.settings.interleave && !holdsNgx;
+            if (interleave)
+                focus_frame_clear(queue);  // ahead of the game's lists: none reads our images
+        }
+        ReleaseSRWLockExclusive(&focus.lock);
+    }
+    if (!mine.empty()) {
+        static std::atomic<bool> orderSaid{false}, ngxSaid{false};
+        if (!orderSaid.exchange(true)) {
+            if (focus.settings.interleave)
+                logf("replay order: interleaved (each focus replay right after its own ACE list; replay_interleave=0 for "
+                     "after the batch): %zu replay(s) after %zu of %u lists in the first batch",
+                     mine.size(), found.size(), n);
+            else
+                logf("replay order: after the batch (replay_interleave=0: every focus replay after ACE's whole batch, the "
+                     "old order)");
+        }
+        if (holdsNgx && focus.settings.interleave && !ngxSaid.exchange(true))
+            logf("replay order: a batch with our DLSS evaluations keeps the old order (its %zu focus replay(s) after ACE's "
+                 "whole batch of %u lists: their submission holds NGX's lifetime, which ACE's own lists must not run in)",
+                 mine.size(), n);
+    }
     if (stamped)
         gpu_marker(queue, gpuBatchKind);  // the game's batch (or our compositor's) starts here
-    executeOriginal(queue, n, lists);
+    if (interleave) {
+        std::vector<ID3D12CommandList*> ours;
+        for (const ReplayBatchPart& p : replay_batch_order(n, found, true)) {
+            if (!p.ours) {
+                if (stamped && p.from)
+                    gpu_marker(queue, gpuBatchKind);  // the game's time again, not the last replay step's
+                executeOriginal(queue, p.count, lists + p.from);
+                continue;
+            }
+            ours.clear();
+            for (uint32_t i = 0; i < p.count; ++i)
+                ours.push_back(mine[p.from + i]->list.Get());
+            executeOriginal(queue, p.count, ours.data());
+        }
+    } else {
+        executeOriginal(queue, n, lists);
+    }
     if (!eyeFirst.empty()) {
         const uint64_t value = focus.fenceValue.fetch_add(1) + 1;
         queue->Signal(focus.fence.Get(), value);
@@ -1278,62 +1483,39 @@ void execute_batch(ID3D12CommandQueue* queue, UINT n, ID3D12CommandList* const* 
         ReleaseSRWLockExclusive(&focus.lock);
         eyeLive.executed.fetch_add(eyeFirst.size(), std::memory_order_relaxed);
     }
-    if (probeMode != 3 || queue != focus.queue.Get())
-        return;
-    std::vector<Replay*> mine;
-    AcquireSRWLockExclusive(&focus.lock);
-    for (UINT i = 0; i < n; ++i) {
-        // ID3D12GraphicsCommandList derives singly from ID3D12CommandList: the same object address.
-        const auto it = focus.pending.find(reinterpret_cast<List*>(lists[i]));
-        if (it != focus.pending.end()) {
-            mine.insert(mine.end(), it->second.begin(), it->second.end());
-            focus.pending.erase(it);
-        }
-    }
-    focus.pendingLists.store(focus.pending.size(), std::memory_order_relaxed);
-    if (!mine.empty()) {
-        ++focus.submitting;  // until signalled below (slots_writable)
-        const uint64_t frame = focus.frame.load();
-        if (focus.clearedFrame.load() != frame && focus.ready) {
-            if (focus.copyPending.load() && !focus.saving.load())
-                focus_copy_sample();  // the sample frame's replays are all done: copy before this frame's clear
-            focus_prev_copy(queue);   // last frame's focus colour, before this frame's clear
-            focus_mask_refresh();     // the focus mask's settings changed: the clear lists recorded again
-            ID3D12CommandList* clear[] = {focus_clear_list(frame), focus.eyeClearList.Get()};
-            // The eye references are drawn only at sample frames: cleared only then.
-            executeOriginal(queue, focus.sampleFrame.load() == frame ? 2u : 1u, clear);
-            focus.clearedFrame = frame;
-        }
-    }
-    ReleaseSRWLockExclusive(&focus.lock);
     if (mine.empty())
         return;
-    // Our DLSS evaluations recorded before the game's last NGX shutdown name freed features: those replays are dropped
-    // (the game's lists above ran as they were). The submission holds NGX's lifetime, so no shutdown slips in between.
-    const uint64_t life = focus_ngx::lifetime();
     std::vector<Replay*> dropped;
-    const auto split = [&](uint64_t now) {
-        std::erase_if(mine, [&](Replay* r) {
-            const bool stale = r->ngxLife && r->ngxLife != now;
-            if (stale)
-                dropped.push_back(r);
-            return stale;
-        });
-    };
-    split(life);
-    const auto submit = [&] {
-        std::vector<ID3D12CommandList*> ours;
-        for (Replay* r : mine)
-            ours.push_back(r->list.Get());
-        if (!ours.empty())
-            executeOriginal(queue, static_cast<UINT>(ours.size()), ours.data());
-    };
-    const bool holdsNgx = std::any_of(mine.begin(), mine.end(), [](const Replay* r) { return r->ngxLife != 0; });
-    if (!holdsNgx) {
-        submit();
-    } else if (!focus_ngx::in_lifetime(life, submit)) {
-        split(UINT64_MAX);  // shut down just now: every stamped one goes, the rest run
-        submit();
+    if (!interleave) {  // the old order: every replay after the game's whole batch
+        AcquireSRWLockExclusive(&focus.lock);
+        focus_frame_clear(queue);
+        ReleaseSRWLockExclusive(&focus.lock);
+        // Our DLSS evaluations recorded before the game's last NGX shutdown name freed features: those replays are
+        // dropped (the game's lists above ran as they were). The submission holds NGX's lifetime, so no shutdown slips
+        // in between.
+        const uint64_t life = focus_ngx::lifetime();
+        const auto split = [&](uint64_t now) {
+            std::erase_if(mine, [&](Replay* r) {
+                const bool stale = r->ngxLife && r->ngxLife != now;
+                if (stale)
+                    dropped.push_back(r);
+                return stale;
+            });
+        };
+        split(life);
+        const auto submit = [&] {
+            std::vector<ID3D12CommandList*> ours;
+            for (Replay* r : mine)
+                ours.push_back(r->list.Get());
+            if (!ours.empty())
+                executeOriginal(queue, static_cast<UINT>(ours.size()), ours.data());
+        };
+        if (std::none_of(mine.begin(), mine.end(), [](const Replay* r) { return r->ngxLife != 0; })) {
+            submit();
+        } else if (!focus_ngx::in_lifetime(life, submit)) {
+            split(UINT64_MAX);  // shut down just now: every stamped one goes, the rest run
+            submit();
+        }
     }
     uint64_t value = 0;
     if (!mine.empty()) {
@@ -2003,6 +2185,10 @@ void STDMETHODCALLTYPE psoHook(List* l, ID3D12PipelineState* r) {
 void STDMETHODCALLTYPE heapsHook(List* l, UINT n, ID3D12DescriptorHeap* const* heaps) {
     if (Stream* s = stream_of(l); s && n <= 2) {
         HookTimer t(s);
+        if (!s->opCountHeap)
+            s->opCountHeap = n ? heaps[0] : nullptr;
+        else if (!n || heaps[0] != s->opCountHeap)
+            ++s->opCount[kCnHeapChange];
         s->op(kHeaps);
         s->put(n);
         for (UINT i = 0; i < n; ++i) s->put(heaps[i]);
@@ -2241,10 +2427,15 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     }
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
-    if (Stream* s = stream_of(l)) s->computeRoot = r;
+    if (Stream* s = stream_of(l)) {
+        s->computeRoot = r;
+        ++s->opCount[kCnComputeRoot];
+    }
     computeRootSigOriginal(l, r);
 }
 void STDMETHODCALLTYPE computeConstNHook(List* l, UINT i, UINT n, const void* data, UINT o) {
+    if (focus.settings.opCensus)
+        if (Stream* s = stream_of(l)) ++s->opCount[kCnComputeArgs];
     if (Stream* s = stream_of(l); s && i == 0 && o + n <= 20 && data)
         std::memcpy(s->constants + o, data, size_t{n} * 4);
     if (Stream* s = stream_of(l); s && i == 0 && o + n <= 64 && data && cull.mode.load(std::memory_order_relaxed))
@@ -2253,6 +2444,8 @@ void STDMETHODCALLTYPE computeConstNHook(List* l, UINT i, UINT n, const void* da
 }
 // The game's transitions, for focus_ngx's copies of the right eye's DLSS inputs (their states as the game left them).
 void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
+    if (focus.settings.opCensus)
+        if (Stream* s = stream_of(l)) ++s->opCount[kCnBarrier];
     if (b && focus_ngx::watching())
         for (UINT i = 0; i < n; ++i)
             if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && (b[i].Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) == 0)
@@ -2266,6 +2459,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
 void STDMETHODCALLTYPE copyTextureHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT dx, UINT dy, UINT dz,
                                        const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
     Stream* s = inReplay ? nullptr : stream_of(l);
+    if (s) ++s->opCount[kCnCopy];
     if (s && s->eyeState && dst && src && dst->pResource && src->pResource) {
         const EyeNow now = eye_now(s->eyeState);
         const UINT ew = static_cast<UINT>(now.ew + 0.5f), lw = static_cast<UINT>(now.lw + 0.5f);
@@ -2297,11 +2491,15 @@ void STDMETHODCALLTYPE copyTextureHook(List* l, const D3D12_TEXTURE_COPY_LOCATIO
 }
 void STDMETHODCALLTYPE copyRegionHook(List* l, ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* src, UINT64 srcOffset,
                                       UINT64 bytes) {
-    if (Stream* s = stream_of(l); s && s->bufferCopies.size() < 64)
-        s->bufferCopies.push_back({dst, dstOffset, src, srcOffset, bytes});
+    if (Stream* s = stream_of(l)) {
+        ++s->opCount[kCnCopy];
+        if (s->bufferCopies.size() < 64) s->bufferCopies.push_back({dst, dstOffset, src, srcOffset, bytes});
+    }
     copyRegionOriginal(l, dst, dstOffset, src, srcOffset, bytes);
 }
 void STDMETHODCALLTYPE computeCbvHook(List* l, UINT i, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    if (focus.settings.opCensus)
+        if (Stream* s = stream_of(l)) ++s->opCount[kCnComputeArgs];
     if (Stream* s = stream_of(l); s && i < 8) {
         if (i == 0) s->computeCbv = va;
         s->computeCbvs[i] = va;
@@ -2310,10 +2508,15 @@ void STDMETHODCALLTYPE computeCbvHook(List* l, UINT i, D3D12_GPU_VIRTUAL_ADDRESS
     computeCbvOriginal(l, i, va);
 }
 void STDMETHODCALLTYPE computeTableHook(List* l, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h) {
-    if (Stream* s = stream_of(l); s && i < 10) s->tables[i] = h;
+    if (Stream* s = stream_of(l)) {
+        ++s->opCount[kCnComputeArgs];
+        if (i < 10) s->tables[i] = h;
+    }
     computeTableOriginal(l, i, h);
 }
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
+    if (focus.settings.opCensus)
+        if (Stream* s = stream_of(l)) ++s->opCount[kCnDispatch];
     // A pass the replays know by name: its root signature checked (pass_layout) before anything is captured or patched.
     if (Stream* s = stream_of(l); s && s->psoKind && !ace_fingerprint_pass(s->psoKind, s->computeRoot)) {
         dispatchOriginal(l, x, y, z);
@@ -2898,6 +3101,8 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
         HookTimer t(s);
         s->op(kIndirect); s->put(sig); s->put(max); s->put(args); s->put(argsOffset); s->put(count); s->put(countOffset);
         ++s->draws;
+        if (focus.settings.opCensus)
+            if (const CensusOp k = signature_census(sig); k != kCnKinds) ++s->opCount[k];
         census_draw(s, 2, max, 0, false);
         note_sky_draw(s);
         eye_apply(l, s);
@@ -2905,6 +3110,85 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
             return;
     }
     indirectOriginal(l, sig, max, args, argsOffset, count, countOffset);
+}
+
+// ---- The op census's pass-through hooks (replay_op_census=1): each counts its call in the game list's stream ------------
+#define SQVFR_CENSUS_HOOK(name, kind, params, args)       \
+    using name##Fn = void(STDMETHODCALLTYPE*) params;     \
+    name##Fn name##Original = nullptr;                    \
+    void STDMETHODCALLTYPE name##Hook params {            \
+        if (Stream* s = stream_of(l)) ++s->opCount[kind]; \
+        name##Original args;                              \
+    }
+SQVFR_CENSUS_HOOK(clearUavUint, kCnClearUav,
+                  (List * l, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c, ID3D12Resource* r,
+                   const UINT* v, UINT n, const D3D12_RECT* rects),
+                  (l, g, c, r, v, n, rects))
+SQVFR_CENSUS_HOOK(clearUavFloat, kCnClearUav,
+                  (List * l, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c, ID3D12Resource* r,
+                   const FLOAT* v, UINT n, const D3D12_RECT* rects),
+                  (l, g, c, r, v, n, rects))
+SQVFR_CENSUS_HOOK(clearRtv, kCnClearRtv,
+                  (List * l, D3D12_CPU_DESCRIPTOR_HANDLE h, const FLOAT* c, UINT n, const D3D12_RECT* rects),
+                  (l, h, c, n, rects))
+SQVFR_CENSUS_HOOK(clearDsv, kCnClearDsv,
+                  (List * l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f, FLOAT d, UINT8 st, UINT n,
+                   const D3D12_RECT* rects),
+                  (l, h, f, d, st, n, rects))
+SQVFR_CENSUS_HOOK(copyResource, kCnCopy, (List * l, ID3D12Resource* dst, ID3D12Resource* src), (l, dst, src))
+SQVFR_CENSUS_HOOK(resolveSub, kCnResolve,
+                  (List * l, ID3D12Resource* dst, UINT ds, ID3D12Resource* src, UINT ss, DXGI_FORMAT f),
+                  (l, dst, ds, src, ss, f))
+SQVFR_CENSUS_HOOK(executeBundle, kCnBundle, (List * l, ID3D12GraphicsCommandList* b), (l, b))
+SQVFR_CENSUS_HOOK(beginQuery, kCnQuery, (List * l, ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i), (l, h, t, i))
+SQVFR_CENSUS_HOOK(endQuery, kCnQuery, (List * l, ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i), (l, h, t, i))
+SQVFR_CENSUS_HOOK(resolveQuery, kCnResolveQuery,
+                  (List * l, ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i, UINT n, ID3D12Resource* dst, UINT64 o),
+                  (l, h, t, i, n, dst, o))
+SQVFR_CENSUS_HOOK(setMarker, kCnMarker, (List * l, UINT m, const void* d, UINT n), (l, m, d, n))
+SQVFR_CENSUS_HOOK(beginEvent, kCnEvent, (List * l, UINT m, const void* d, UINT n), (l, m, d, n))
+SQVFR_CENSUS_HOOK(gfxUav, kCnGfxUav, (List * l, UINT i, D3D12_GPU_VIRTUAL_ADDRESS va), (l, i, va))
+SQVFR_CENSUS_HOOK(computeConst1, kCnComputeArgs, (List * l, UINT i, UINT v, UINT o), (l, i, v, o))
+SQVFR_CENSUS_HOOK(computeSrv, kCnComputeArgs, (List * l, UINT i, D3D12_GPU_VIRTUAL_ADDRESS va), (l, i, va))
+SQVFR_CENSUS_HOOK(computeUav, kCnComputeArgs, (List * l, UINT i, D3D12_GPU_VIRTUAL_ADDRESS va), (l, i, va))
+SQVFR_CENSUS_HOOK(predication, kCnPredication, (List * l, ID3D12Resource* r, UINT64 o, D3D12_PREDICATION_OP op),
+                  (l, r, o, op))
+SQVFR_CENSUS_HOOK(dispatchMesh, kCnDispatchMesh, (List * l, UINT x, UINT y, UINT z), (l, x, y, z))
+#undef SQVFR_CENSUS_HOOK
+
+// The census hooks on the list vtable (and the barrier and buffer-copy hooks, where the settings left them out).
+bool census_hooks(void** vtable, List* list, const ReplayFocusSettings& settings) {
+    bool ok =
+        vtable_hook(vtable, simqvfr_slot_ClearUnorderedAccessViewUint(), &clearUavUintHook, &clearUavUintOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_ClearUnorderedAccessViewFloat(), &clearUavFloatHook, &clearUavFloatOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_ClearRenderTargetView(), &clearRtvHook, &clearRtvOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_ClearDepthStencilView(), &clearDsvHook, &clearDsvOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_CopyResource(), &copyResourceHook, &copyResourceOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_ResolveSubresource(), &resolveSubHook, &resolveSubOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_ExecuteBundle(), &executeBundleHook, &executeBundleOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_BeginQuery(), &beginQueryHook, &beginQueryOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_EndQuery(), &endQueryHook, &endQueryOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_ResolveQueryData(), &resolveQueryHook, &resolveQueryOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_SetMarker(), &setMarkerHook, &setMarkerOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_BeginEvent(), &beginEventHook, &beginEventOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_SetGraphicsRootUnorderedAccessView(), &gfxUavHook, &gfxUavOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_SetComputeRoot32BitConstant(), &computeConst1Hook, &computeConst1Original) &&
+        vtable_hook(vtable, simqvfr_slot_SetComputeRootShaderResourceView(), &computeSrvHook, &computeSrvOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_SetComputeRootUnorderedAccessView(), &computeUavHook, &computeUavOriginal) &&
+        vtable_hook(vtable, simqvfr_slot_SetPredication(), &predicationHook, &predicationOriginal);
+    if (ok && !settings.dlss) ok = vtable_hook(vtable, simqvfr_slot_ResourceBarrier(), &barrierHook, &barrierOriginal);
+    if (ok && !settings.cull)
+        ok = vtable_hook(vtable, simqvfr_slot_CopyBufferRegion(), &copyRegionHook, &copyRegionOriginal);
+    ComPtr<ID3D12GraphicsCommandList6> list6;
+    const bool mesh = SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&list6)));
+    if (ok && mesh) ok = vtable_hook(vtable, simqvfr_slot_DispatchMesh(), &dispatchMeshHook, &dispatchMeshOriginal);
+    logf(
+        "ace amd diag: op census %s (replay_op_census=1: the calls of each replayed ACE list the recorder doesn't "
+        "replay as made, logged once per kind and list over the first frames with replays; DispatchMesh %s; compute "
+        "calls counted %s)",
+        ok ? "on" : "hooks FAILED (passing through)", mesh ? "counted" : "not on this device",
+        settings.tiles ? "too" : "not (replay_tiles=0: no compute hooks)");
+    return ok;
 }
 
 void calibrate() {
@@ -3210,6 +3494,13 @@ bool replay_probe_start(ID3D12Device* d, int mode, ID3D12CommandQueue* queue, co
         else if (ok && !skyHooksEarly)
             cbvViewOriginal = reinterpret_cast<CbvFn>(deviceTable[simqvfr_slot_CreateConstantBufferView()]);
         focus.sampleFrame = settings.saveCount ? settings.saveFirst : UINT64_MAX;
+        if (ok && settings.opCensus)
+            census_hooks(vtable, list.Get(), settings);  // (diagnostic: a failure leaves the replay as it is)
+        if (ok && settings.dredMarks)
+            log_line(
+                "ace amd diag: DRED op naming on ([experiment] dred=1): a SetMarker before every draw and "
+                "ExecuteIndirect of the focus scene replays, and the replayed ACE lists' op tables (\"ace amd diag: "
+                "replay ops of\") over their first frames");
     }
     installed = ok;
     if (ok && mode == 3 && settings.dlss && !focus_ngx::install())
@@ -3767,16 +4058,41 @@ void replay_probe_frame_end() {
     const double gameDlss = static_cast<double>(gameDlssNow - gameDlssBefore);
     gameDlssBefore = gameDlssNow;
     if (probeMode == 3) {
-        logf("replay focus: window %llu, per frame: stereo lists replayed %.2f (executed %.2f), draws %.0f; tile replays "
-             "%.2f, fog replays %.2f, shadow replays %.2f, per-eye lists %.2f, OIT composites %.2f, atmosphere %.2f, "
-             "post %.2f, refraction %.2f, sky draws %.2f, focus DLSS %.2f (game's %.2f), focus MSAA AA %.2f; "
-             "recording the replays "
-             "%.3f ms, recording hooks %.3f ms, the game's own recording of those lists %.3f ms (CPU)",
-             static_cast<unsigned long long>(window), s.listsReplayed / n, s.focusReplays / n, s.drawsReplayed / n,
-             s.tileReplays / n, s.fogReplays / n, s.shadowReplays / n, s.monoReplays / n, s.oitReplays / n,
-             s.atmoReplays / n, s.postReplays / n, s.blurReplays / n, s.skyPatches / n, s.dlssEvaluations / n,
-             gameDlss / n, static_cast<double>(focus.aaReplays.exchange(0)) / n, s.replayMs / n,
-             s.hookMs / n, s.gameMs / n);
+        logf(
+            "replay focus: window %llu, per frame: stereo lists replayed %.2f (executed %.2f), draws %.0f; tile "
+            "replays "
+            "%.2f, fog replays %.2f, shadow replays %.2f, per-eye lists %.2f, OIT composites %.2f, atmosphere %.2f, "
+            "post %.2f, refraction %.2f, sky draws %.2f, focus DLSS %.2f (game's %.2f), focus MSAA AA %.2f, ACE's "
+            "compute left out %.2f; recording the replays "
+            "%.3f ms, recording hooks %.3f ms, the game's own recording of those lists %.3f ms (CPU)",
+            static_cast<unsigned long long>(window), s.listsReplayed / n, s.focusReplays / n, s.drawsReplayed / n,
+            s.tileReplays / n, s.fogReplays / n, s.shadowReplays / n, s.monoReplays / n, s.oitReplays / n,
+            s.atmoReplays / n, s.postReplays / n, s.blurReplays / n, s.skyPatches / n, s.dlssEvaluations / n,
+            gameDlss / n, static_cast<double>(focus.aaReplays.exchange(0)) / n,
+            static_cast<double>(computeLeftOut.exchange(0)) / n, s.replayMs / n, s.hookMs / n, s.gameMs / n);
+        {  // Each focus feature's state: on (settings), made and running (ready), or off after a failure (broken).
+            AcquireSRWLockShared(&focus.lock);
+            const auto st = [](bool on, bool ready, bool broken) {
+                return !on ? "off" : broken ? "BROKEN" : ready ? "ready" : "not ready";
+            };
+            const ReplayFocusSettings& f = focus.settings;
+            char line[640];
+            std::snprintf(
+                line, sizeof(line),
+                "replay focus: features: tiles %s, fog %s, shadow %s, atmosphere %s, sky %s, OIT/transparents "
+                "%s, refraction %s, resolve %s, post %s, focus DLSS %s, depth fade %s, mirror %s, culling %s "
+                "(mode %d, this window %s)",
+                st(f.tiles, focus.tilesReady, focus.tilesBroken), st(f.fog != 0, focus.fogReady, focus.fogBroken),
+                st(f.shadows != 0, focus.shadowReady, focus.shadowBroken),
+                st(f.atmosphere != 0, focus.atmoReady, focus.atmoBroken), st(f.sky, true, focus.skyBroken),
+                f.transparents ? "on" : "off", st(f.transparents != 0, focus.blurReady, focus.blurBroken),
+                st(true, focus.resolveReady, focus.resolveBroken), st(f.post, focus.postReady, focus.postBroken),
+                st(f.dlss != 0, focus.dlssReady, focus.dlssBroken),
+                st(f.depthFade, focus.fadeReady || focus.resolveReady, focus.fadeBroken), focus.mirror ? "on" : "off",
+                st(cull.mode.load() != 0, true, cull.broken), cull.mode.load(), cull.use.load() ? "ours" : "ACE's");
+            ReleaseSRWLockShared(&focus.lock);
+            log_line(line);
+        }
         {  // our records of the game's shader views (post, atmosphere, fog and OIT find the game's by them)
             AcquireSRWLockShared(&focus.lock);
             const size_t known = focus.srvInfo.size(), offHeap = view_records_off_heap(), known3d = focus.views3d.size();

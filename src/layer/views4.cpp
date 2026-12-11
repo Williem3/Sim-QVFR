@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -22,6 +24,7 @@
 #include "quad/helmet.h"
 #include "quad/native_quad.h"
 #include "quad/output_density.h"
+#include "quad/report_images.h"
 #include "xr.h"
 #include "dev_build.h"
 #include "layer/layer.h"
@@ -501,6 +504,23 @@ void replay_compose() {
             logf("replay eye: capture with the periphery at %.0f%% x %.0f%% of its launch size", eyeX * 100, eyeY * 100);
             views4_capture(app, out);
         }
+    }
+    if (experiment.reportImages && ok && report_images::due(quad.composed + 1)) {
+        // Small pictures for the report zip: the composed left eye and the left focus view, saved by a thread of ours.
+        static const auto used = std::make_shared<std::atomic<uint64_t>>(0);
+        const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"captures" / L"report";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::wstring stem = (dir / (L"report-f" + std::to_wstring(quad.composed + 1))).wstring();
+        const bool output = quad.compositor.save_report_image(out, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                              stem + L"-output-left.png", 2, used);
+        const bool focusQueued =
+            quad.compositor.save_report_image(focusImage, focusState, stem + L"-focus-left.png", 2, used);
+        logf(
+            "report images: composed frame %llu: the left eye's output %s, the left focus view %s (saved by a thread "
+            "of ours once the GPU is past the copy; \"report images:\" lines name the files)",
+            static_cast<unsigned long long>(quad.composed + 1), output ? "queued" : "NOT queued",
+            focusQueued ? "queued" : "NOT queued");
     }
     next.ReleaseSwapchainImage(quad.outChain, &release);
     if (!ok) {

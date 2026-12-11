@@ -14,6 +14,7 @@
 //   replay_samples.cpp      samples: twins and their eye references read back, saved as pictures, compared
 //   replay_shaders.h        the HLSL sources of our compute passes and our slot / descriptor layout constants
 //   replay_mirror.cpp       the mirror of ACE's shader-visible heap our lists run on (hooks from instance creation)
+//   replay_amd_diag.cpp     ACE's command signatures (which run compute: left out), and the "ace amd diag:" lines
 #pragma once
 
 #include "replay_probe.h"
@@ -33,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../probe/dred_ops.h"
 #include "../../probe/focus_ngx.h"
 
 namespace simqvfr::replay_detail {
@@ -47,6 +49,33 @@ using UavFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, ID3D12Res
 enum Op : uint8_t {
     kRootSig = 1, kPso, kHeaps, kTable, kConst1, kConstN, kCbv, kSrv, kTopology, kIb, kVb, kViewports, kScissors,
     kStencil, kDraw, kDrawIndexed, kIndirect, kOm
+};
+
+// The op census (replay_op_census, "ace amd diag: op census:"): calls in a recorded list that the stream doesn't
+// replay as the game made them (left out, or replayed under other state), counted per list. Names: replay_amd_diag.cpp.
+enum CensusOp : uint8_t {
+    kCnComputeRoot,      // SetComputeRootSignature (not recorded)
+    kCnComputeArgs,      // SetComputeRoot* arguments (not recorded)
+    kCnDispatch,         // Dispatch (not recorded: our replays never run the game's compute work)
+    kCnDispatchMesh,     // DispatchMesh (not recorded)
+    kCnBundle,           // ExecuteBundle (not recorded)
+    kCnHeapChange,       // SetDescriptorHeaps naming other heaps mid-list (recorded; replayed on our mirror)
+    kCnQuery,            // BeginQuery / EndQuery (not recorded)
+    kCnResolveQuery,     // ResolveQueryData (not recorded)
+    kCnIndirectCompute,  // ExecuteIndirect whose signature dispatches (left out of the replays)
+    kCnIndirectState,    // ExecuteIndirect whose signature also sets root arguments or buffer views (replayed as is)
+    kCnIndirectUnknown,  // ExecuteIndirect with a signature made before our hook (replayed as is)
+    kCnClearUav,         // ClearUnorderedAccessView* (not recorded)
+    kCnClearRtv,         // ClearRenderTargetView (not recorded)
+    kCnClearDsv,         // ClearDepthStencilView (not recorded)
+    kCnCopy,             // CopyBufferRegion / CopyTextureRegion / CopyResource (not recorded)
+    kCnResolve,          // ResolveSubresource (not recorded)
+    kCnBarrier,          // ResourceBarrier calls (not recorded: our twins have their own states)
+    kCnMarker,           // SetMarker (not recorded)
+    kCnEvent,            // BeginEvent (not recorded)
+    kCnGfxUav,           // SetGraphicsRootUnorderedAccessView (not recorded)
+    kCnPredication,      // SetPredication (not recorded)
+    kCnKinds
 };
 
 // One command list's recorded calls since its Reset.
@@ -181,9 +210,14 @@ struct Stream {
     // ACE's flags pass: its half-width viewport pair was widened (widen_half_stereo). The list draws the left eye only
     // and ACE draws the right eye in a list of its own, so nothing of ours draws its objects again for the right eye.
     bool halfStereo = false;
+    // The op census (replay_op_census): counts by CensusOp, and the first CBV/SRV/UAV heap set (a change is counted).
+    uint32_t opCount[kCnKinds] = {};
+    ID3D12DescriptorHeap* opCountHeap = nullptr;
 
     void begin(int64_t now) {
         bytes.clear();
+        std::memset(opCount, 0, sizeof(opCount));
+        opCountHeap = nullptr;
         census = false;
         halfStereo = false;
         censusPsos.clear();
@@ -686,6 +720,7 @@ struct Substitution {
     ID3D12Resource* argsTo = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS vbFrom = 0, vbTo = 0;
     UINT64 vbBytes = 0;
+    const char* listName = nullptr;  // the game list's debug name (the "left out" lines)
 };
 struct SkyPatch {
     UINT64 gameTable = 0, ourTable = 0;
@@ -796,10 +831,54 @@ extern EyeLive eyeLive;
 inline uint32_t right_eye_fix_flags() { return eyeLive.rightFlipY.load(std::memory_order_relaxed) ? 1u : 0u; }
 
 std::string debug_name(ID3D12Resource* r);  // here: called per draw (eye_apply) and per SRV write (tile_view_kind)
-void gpu_stamp(List* l, uint8_t kind);
+void gpu_stamp(List* l, uint8_t kind);  // also a DRED breadcrumb (gpu_mark) naming the step
+// A DRED breadcrumb in a list of ours: "Sim-QVFR <what>: <detail>" at this point of the list (replay_probe.cpp). Only
+// with [experiment] dred=1 (nothing reads them otherwise).
+void gpu_mark(List* l, const char* what, const char* detail = nullptr);
 void barrier(List* l, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);  // here: per tyre draw
 int64_t now_ticks();
 int64_t emit(List* l, const Stream& s, const Substitution* sub);
+
+// ---- replay_amd_diag.cpp ("ace amd diag:", each logged once)
+// The "ace amd diag:" lines: only with [experiment] dred=1 or replay_op_census=1 (recon: ace/amd-device-hung).
+inline bool amd_diag_on() { return focus.settings.dredMarks || focus.settings.opCensus; }
+// At an ExecuteIndirect our replay emits: the first one's buffers, and each command signature's layout at its first use.
+void amd_diag_indirect(ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args, UINT64 argsOffset,
+                       ID3D12Resource* count, UINT64 countOffset, ID3D12RootSignature* root, const Stream& s,
+                       const Substitution& sub);
+// At the first focus record: the buffer regions behind ACE's root 1 / root 0 addresses against the bytes we copy.
+void amd_diag_root_cbvs(const Stream& s, UINT passBytes, UINT frameBytes);
+// Whether ACE made this command signature for compute work (DISPATCH / DISPATCH_RAYS: its AMD legacy instance
+// dispatch). Always on (the focus replays leave such calls out). Lock-free; false for draws and for a signature not
+// followed (logged once).
+bool signature_runs_compute(ID3D12CommandSignature* sig);
+// The op census's reading of a command signature: kCnIndirectCompute, kCnIndirectState (root arguments or buffer views
+// set too), kCnIndirectUnknown (made before the hook), else kCnKinds (draws only). Takes a shared lock.
+CensusOp signature_census(ID3D12CommandSignature* sig);
+// "DRAW_INDEXED", "CONSTANT root 2 ...; DRAW": a command signature's arguments as ACE made them ("unknown": before the hook).
+std::string signature_text(ID3D12CommandSignature* sig);
+// An indirect dispatch left out of a focus replay: one line per distinct (signature, args buffer, ACE list), and the
+// count for the window's summary (computeLeftOut).
+void amd_diag_left_out(ID3D12CommandSignature* sig, ID3D12Resource* args, const char* listName);
+extern std::atomic<uint64_t> computeLeftOut;
+// Whether `frame` is one of the first kDiagFrames frames with focus replays (the first call starts the count): the op
+// census and the op tables log only then.
+bool amd_diag_first_frames(uint64_t frame);
+// The op census of a replayed ACE list (replay_op_census): over the first frames with replays, one line per (kind, list).
+void amd_diag_census(const Stream& s, const char* listName, bool mono, uint64_t frame);
+// DRED op naming ([experiment] dred=1): in a list of ours being recorded on this thread, the SetMarkers counted from its
+// Reset (gpu_mark's too), and (when `table` is set) what follows each marker emit puts before an op.
+struct DredOps {
+    List* list = nullptr;
+    uint32_t markers = 0;
+    std::vector<dred_ops::Entry>* table = nullptr;
+};
+extern thread_local DredOps dredOps;
+void dred_ops_begin(List* l, std::vector<dred_ops::Entry>* table);
+// The table of a replayed ACE list (its first frames with replays, a few lines per list).
+// `setupMarkers`: our own step markers before ACE's first op (gpu_stamp, the list's name, the sky).
+void amd_diag_op_table(const char* listName, bool mono, uint64_t frame, List* ours, uint32_t setupMarkers,
+                       const std::vector<dred_ops::Entry>& table);
 bool invert(const double (&m)[4][4], double (&out)[4][4]);
 EyeNow eye_now(uint64_t state);
 EyeOut eye_out(const EyeNow& now, uint64_t out);  // eye_now / eye_out: here, per draw and per dispatch
