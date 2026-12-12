@@ -44,6 +44,7 @@
 #include "mod_api/mod_multi_view.hpp"
 #include "engine/multi_view_shaders_abi.h"
 #include "engine/context_hooks.h"
+#include "engine/vectors_service.h"
 #include "mod_api/plugin_adapter.h"
 #include "quad/regulator_settings.h"
 
@@ -957,7 +958,8 @@ void host_table_filled() {
               h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension &&
               h.qvfr_off && h.qvfr_off_test && h.fixation_create && h.fixation_destroy && h.fixation_request &&
               h.fixation_frame_end && h.fixation_metres && h.framegen_wanted && h.multi_view_shaders_slots &&
-              h.view_rect_in_image && h.compare_regions && h.focus_mask_mesh,
+              h.view_rect_in_image && h.compare_regions && h.focus_mask_mesh &&
+              h.vectors_make,
           "every host entry is filled");
     // Convergence through the host (sqvfr::Fixation): on WARP, a depth texture with a near plane 1 m in front at the box's
     // centre (reversed infinite: depth = near / z, so 0.5 at 2 m), read without stalling a few frames later: the distance
@@ -3173,6 +3175,118 @@ void host_focus_mask_mesh() {
           "focus_mask_mesh: a core older than the entry offers none (no mesh, nothing saved): the mod goes on unmasked");
 }
 
+// The vector helper's ABI (SqvfrHost::vectors_make, appended 2026-12-12), as an older mod and an older core meet it:
+// a core cut before the entry offers nothing and leaves the mod's out struct as it was; a view struct cut before the
+// head's options (garbage past its size) is made with them off, while the whole struct with them on takes the head out
+// (the control: the options do work when the size reaches them); an out struct cut short is written only as far as its
+// size; framegen_view_from fills frame generation's fields and no others. The numbers: tests/vectors_service_test.cpp.
+void host_vectors_older_mod() {
+    using Microsoft::WRL::ComPtr;
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    simqvfr::vectors::session_ended();
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                                 nullptr, &context))) {
+        check(false, "vectors_make: a WARP device");
+        return;
+    }
+    constexpr unsigned W = 32, H = 16;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W, td.Height = H, td.MipLevels = td.ArraySize = 1, td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R32_TYPELESS, td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    std::vector<float> texels(W * H, 0.5f);
+    const D3D11_SUBRESOURCE_DATA init{texels.data(), W * sizeof(float), 0};
+    ComPtr<ID3D11Texture2D> depth;
+    if (FAILED(device->CreateTexture2D(&td, &init, &depth))) {
+        check(false, "vectors_make: the depth texture");
+        return;
+    }
+    SqvfrVectorsView in = sqvfr::sized<SqvfrVectorsView>();
+    in.view = 0;
+    in.purpose = SQVFR_VECTORS_FRAMEGEN;
+    in.depth = depth.Get();
+    in.rect[2] = W, in.rect[3] = H;
+    in.depthTerms[1] = 0.1;  // reversed infinite: a near plane 0.1 m
+    const double ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const double proj[16] = {1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0.1, 0};  // w = z, depth = 0.1 / z
+    std::memcpy(in.viewMatrix, ident, sizeof(ident));
+    std::memcpy(in.viewMatrixBefore, ident, sizeof(ident));
+    std::memcpy(in.projection, proj, sizeof(proj));
+    std::memcpy(in.projectionBefore, proj, sizeof(proj));
+    const float q[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}}, t[2][3] = {{0, 1.2f, 0}, {0.06f, 1.2f, 0}};
+    simqvfr::vectors::note_eye_poses(q, t);
+
+    // A core older than the entry.
+    SqvfrHost oldCore = h;
+    oldCore.size = static_cast<uint32_t>(offsetof(SqvfrHost, vectors_make));
+    SqvfrVectorsOut out = sqvfr::sized<SqvfrVectorsOut>();
+    out.width = 777;
+    out.motion = &out;
+    check(!sqvfr::vectors_offered(&oldCore) && sqvfr::vectors_offered(&h) &&
+              !sqvfr::vectors_make(&oldCore, context.Get(), in, out) && out.width == 777 && out.motion == &out,
+          "vectors_make: a core older than the entry offers none, the out struct left as it was");
+
+    // A view struct cut before the head's options, with garbage past its size: the options read as off.
+    SqvfrVectorsView older = in;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrVectorsView, headBoxOn));
+    older.headBoxOn = 1, older.removeHead = 1;
+    for (float& b : older.headBox) b = 1e30f;
+    bool ok = true;
+    for (int call = 0; call < 2 && ok; ++call) {  // two frames: the second has a frame before's pose
+        simqvfr::vectors::frame_ended();
+        simqvfr::vectors::note_eye_poses(q, t);
+        out = sqvfr::sized<SqvfrVectorsOut>();
+        ok = h.vectors_make(&h, context.Get(), &older, &out) == 1;
+    }
+    check(ok && out.headRemoved == 0 && out.headBox == 0 && out.fresh == 1 && out.width == W && out.height == H &&
+              out.motion && out.depth && out.motionTexture && out.depthTexture,
+          "vectors_make: a view struct cut before the head's options is made with them off");
+    // Control: the same with its whole size, the options on, takes the head out (a size that reaches them is read).
+    SqvfrVectorsView whole = in;
+    whole.headBoxOn = 1, whole.removeHead = 1;
+    whole.headBox[0] = whole.headBox[1] = whole.headBox[2] = whole.headBox[3] = whole.headBox[4] = whole.headBox[5] = 1;
+    for (int call = 0; call < 2 && ok; ++call) {
+        simqvfr::vectors::frame_ended();
+        simqvfr::vectors::note_eye_poses(q, t);
+        out = sqvfr::sized<SqvfrVectorsOut>();
+        ok = h.vectors_make(&h, context.Get(), &whole, &out) == 1;
+    }
+    check(ok && out.headRemoved == 1 && out.headBox == 1,
+          "vectors_make control: the whole struct with the options on takes the head out (the size is what decided)");
+
+    // An out struct cut before `headBox`: written only as far as its size.
+    struct Padded {
+        SqvfrVectorsOut out;
+        unsigned char guard[8];
+    } padded;
+    std::memset(&padded, 0xAB, sizeof(padded));
+    padded.out.size = static_cast<uint32_t>(offsetof(SqvfrVectorsOut, headBox));
+    const int32_t made = h.vectors_make(&h, context.Get(), &in, &padded.out);
+    const auto* bytes = reinterpret_cast<const unsigned char*>(&padded.out);
+    bool untouched = true;
+    for (size_t i = offsetof(SqvfrVectorsOut, headBox); i < sizeof(padded); ++i)
+        untouched = untouched && bytes[i] == 0xAB;
+    check(made == 1 && padded.out.size == offsetof(SqvfrVectorsOut, headBox) && padded.out.width == W &&
+              padded.out.fresh == 1 && untouched,
+          "vectors_make: an out struct cut short is written only as far as its size");
+
+    // framegen_view_from: frame generation's fields, the rest as it was.
+    SqvfrFramegenView fv = sqvfr::sized<SqvfrFramegenView>();
+    fv.reactive = &fv;
+    fv.reactiveBits = 5;
+    sqvfr::framegen_view_from(out, fv);
+    const bool copied = fv.motion == out.motion && fv.depth == out.depth && fv.width == out.width &&
+                        fv.height == out.height && fv.viewWidth == out.viewWidth && fv.viewHeight == out.viewHeight &&
+                        fv.depthTerms[1] == out.depthTerms[1] && fv.fresh == 1 && fv.headRemoved == out.headRemoved &&
+                        fv.api == 0 && fv.reactive == &fv && fv.reactiveBits == 5;
+    sqvfr::framegen_view_from(out, fv, false);
+    check(copied && fv.fresh == 0,
+          "framegen_view_from: frame generation's fields copied, the others kept; fresh false kept");
+    simqvfr::vectors::session_ended();
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
@@ -3206,6 +3320,7 @@ int SIM_QVFR_TEST_MAIN() {
     multi_view_remap_maths();
     framegen_through_the_tables();
     host_focus_mask_mesh();
+    host_vectors_older_mod();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);
         return 1;

@@ -12,6 +12,7 @@
 #include <dxgi1_4.h>
 
 #include "engine/texture_widen.h"
+#include "engine/vectors_service.h"
 #include "log.h"
 #include "probe/cpu_load.h"
 #include "probe/cpu_placement.h"
@@ -348,6 +349,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     eye_off_session_ended();
     submit_trace_session_ended();
     game->session_destroyed();
+    simqvfr::vectors::session_ended();  // the vector helper's textures, after the mod let go of what it handed out
     dred_stop();
     d3d11_capture_stop();
     {

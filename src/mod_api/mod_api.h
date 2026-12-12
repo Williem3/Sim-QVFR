@@ -653,6 +653,87 @@ typedef struct SqvfrFramegenView {
     int32_t reactiveBits;
 } SqvfrFramegenView;
 
+/* The vector helper (appended to ABI 1, 2026-12-12; SqvfrHost::vectors_make): a view's motion vectors made by the core
+ * from the view's depth and its camera of this frame and the frame before. One convention, for every field below:
+ *
+ *  - Matrices: 4x4, row-major, row vectors (clip = [x y z 1] x viewMatrix x projection), doubles. `viewMatrix` takes
+ *    the world into the camera's view space, `projection` the view space into clip space, both WITHOUT jitter. The
+ *    projection's clip z / clip w is the value in `depth`.
+ *  - `jitter`: the sub-pixel shift this frame's image was drawn with, in the view's render pixels, x right, y down (the
+ *    image moved by it; the clip shift it means is 2 jx / width, -2 jy / height, added after the projection). 0, 0
+ *    without. Only this frame's: the vectors carry no jitter, so the frame before's isn't needed.
+ *  - The vectors: in the view's render pixels, x right, y down, from where a pixel's point is now to where it was in
+ *    the frame before, both places without jitter (no jitter and no jitter difference in them). A pixel's point is the
+ *    one drawn at its centre in the jittered image. A point behind the frame before's camera: 0, 0.
+ *  - The head (optional): the core has the eyes' poses in the tracking space (the game's last stereo xrLocateViews when
+ *    the call is made, in a scene space; a game that locates only in a VIEW space has no head motion, and these options
+ *    stay off, logged). The frame before's: the pose at your call for that view and purpose in the frame before,
+ *    frames counted at the core's xrEndFrame. After a gap (a frame or more with no call for that view and purpose) and
+ *    at the first call there is none: for that one frame the box takes the head as still and the head's motion is left
+ *    in (`headRemoved` 0; frame generation then takes it out itself); the next consecutive frame has it again. Nothing
+ *    to do on a skipped frame; `viewMatrixBefore` is always the camera of the frame just before. For these the view
+ *    space is x right, y up, and +z forward (w = z) or -z forward (w = -z, OpenXR's eye frame); a projection of
+ *    neither shape leaves them off (logged). A focus view (2, 3) made after its eye in the same frame follows a focus
+ *    camera turned against the eye (from the two view matrices); otherwise it is taken to look where its eye looks.
+ *    `headBoxOn` with `headBox`: what lies in the box about the eye's position (metres to the left, right, down, up,
+ *    front and back in the tracking space's axes) moves with the head alone, as if fixed in the tracking space (a car's
+ *    cockpit, the seat: the box's size is your game's to pick). `removeHead`: the head's own motion taken out of every
+ *    pixel (the vector a point fixed in the tracking space would have, subtracted): frame generation's vectors, whose
+ *    runtime reprojection already moves the image with the head; what is in the box then comes out 0, 0.
+ *
+ * Booleans as int32_t; 0 for every optional field is "off". */
+enum {
+    SQVFR_VECTORS_FRAMEGEN = 0, /* for SqvfrMod::framegen_view */
+    SQVFR_VECTORS_UPSCALER = 1  /* for an upscaler (with the head's motion in, as DLSS and FSR take them) */
+};
+
+typedef struct SqvfrVectorsView {
+    uint32_t size;
+    /* 0: D3D11 (`context` an ID3D11DeviceContext*, `depth` an ID3D11Texture2D*); anything else is refused */
+    int32_t api;
+    int32_t view;    /* 0-1 the eyes, 2-3 their focus views */
+    int32_t purpose; /* SQVFR_VECTORS_*: the core keeps one result per view and purpose */
+    /* The view's depth: one sample, bound as a shader resource, R32_FLOAT or a typeless depth format
+     * (R32_TYPELESS, R24G8_TYPELESS, R32G8X24_TYPELESS, R16_TYPELESS); `rect` the view's x, y, width, height in it
+     * (the render size). */
+    void* depth;
+    int32_t rect[4];
+    /* depth = depthTerms[0] + depthTerms[1] / distance (as fixation_request and SqvfrFramegenView) */
+    double depthTerms[2];
+    double viewMatrix[16];
+    double projection[16];
+    double viewMatrixBefore[16]; /* the frame before's (on a view's first frame: this frame's) */
+    double projectionBefore[16];
+    float jitter[2];
+    int32_t headBoxOn;
+    float headBox[6]; /* left, right, down, up, front, back of the eye's position, metres */
+    int32_t removeHead;
+} SqvfrVectorsView;
+
+/* What vectors_make made (an out struct: its `size` set by the mod). `motion` an ID3D11ShaderResourceView* of the
+ * vectors (R16G16_FLOAT), `depth` one of the depth they were made from (R32_FLOAT, the view's rect at 0, 0), both
+ * `width` x `height` over the view's `viewWidth` x `viewHeight` render (the same in this version); `depthTerms`,
+ * `jitter` as handed over; `fresh` 1: made by this call; `headRemoved` 1: the head's motion is out of the vectors (0
+ * when removeHead wasn't asked or couldn't be done: no pose yet, or no frame before's); `headBox` 1: the box was
+ * applied.
+ * `motionTexture`, `depthTexture` the ID3D11Texture2D* themselves. The core's, on the context's device: valid until the
+ * next vectors_make for the same view and purpose, or the session's end; never released by the mod. The fields up to
+ * `jitter` are SqvfrFramegenView's (sqvfr::framegen_view_from copies them). */
+typedef struct SqvfrVectorsOut {
+    uint32_t size;
+    void* motion;
+    void* depth;
+    uint32_t width, height;
+    uint32_t viewWidth, viewHeight;
+    double depthTerms[2];
+    int32_t fresh;
+    int32_t headRemoved;
+    float jitter[2];
+    int32_t headBox;
+    void* motionTexture;
+    void* depthTexture;
+} SqvfrVectorsOut;
+
 /* ---- core -> mod ---- */
 
 typedef struct SqvfrHost {
@@ -798,7 +879,8 @@ typedef struct SqvfrHost {
 
     /* 1: Sim-QVFR's frame generation wants motion vectors from the mod this launch (on, and not its plain-copy mode):
      * draw them (SqvfrMod::framegen_view) only then. Any thread; the same answer for the whole launch. sqvfr::framegen_wanted
-     * (mod.hpp) wraps it. A vector helper (the core making vectors from depth and camera matrices) is planned. */
+     * (mod.hpp) wraps it. The core can make the vectors from depth and camera matrices: vectors_make (appended
+     * 2026-12-12). */
     int32_t (*framegen_wanted)(void);
 
     /* ---- Appended to ABI 1 (2026-12-06): multi-view for a game drawn as separate views ----
@@ -907,6 +989,23 @@ typedef struct SqvfrHost {
      * (mod.hpp) wraps it. */
     int32_t (*focus_mask_mesh)(const struct SqvfrHost* host, const SqvfrFocusArea* area, int32_t marginTexels,
                                uint32_t width, uint32_t height, float* out, uint32_t capacity, double* shareSaved);
+
+    /* ---- Appended to ABI 1 (2026-12-12): the vector helper ----
+     *
+     * A core older than this has a `size` that doesn't reach it (mod.hpp's wrapper answers 0: no vectors from the
+     * core). */
+
+    /* A view's motion vectors from its depth and its camera of this frame and the frame before (SqvfrVectorsView,
+     * read as far as its `size`; the convention above it), into the core's own textures (`out`, written as far as its
+     * `size`). Call on the thread that draws with `context`, the game's immediate context (`in->api` 0), once a frame
+     * for each view and purpose you use, after the view's depth is complete. The core draws with its D3D11 hooks
+     * bypassed, puts the context's state back before it returns and never waits on the GPU. 1 made; 0 not (`out`
+     * untouched), the log saying why: "vectors: <modId>: view <n> (<purpose>): refused: ...". The first call for a view
+     * and purpose, and each change of size, format or what the head's options could do, logs
+     * "vectors: <modId>: view <n> (<purpose>): ...".
+     * Everything is let go at the session's end. `host` is this table. sqvfr::vectors_make (mod.hpp) wraps it. */
+    int32_t (*vectors_make)(const struct SqvfrHost* host, void* context, const SqvfrVectorsView* in,
+                            SqvfrVectorsOut* out);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

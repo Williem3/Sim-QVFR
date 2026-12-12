@@ -8,6 +8,7 @@
 #include <mutex>
 
 #include "dev_build.h"
+#include "engine/vectors_service.h"
 #include "games/ac/crop_live.h"
 #include "log.h"
 #include "quad/focus_converge.h"
@@ -498,6 +499,23 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
                  static_cast<long long>(info->displayTime), i, views[i].fov.angleLeft, views[i].fov.angleRight,
                  views[i].fov.angleUp, views[i].fov.angleDown, views[i].pose.position.x, views[i].pose.position.y,
                  views[i].pose.position.z);
+    if (stereo) {  // the eyes' poses as the game gets them: the vector helper's head (engine/vectors_service.h)
+        float orientation[2][4], position[2][3];
+        for (int e = 0; e < 2; ++e) {
+            const XrPosef& p = views[e].pose;
+            const float q[4] = {p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w};
+            const float t[3] = {p.position.x, p.position.y, p.position.z};
+            std::memcpy(orientation[e], q, sizeof(q));
+            std::memcpy(position[e], t, sizeof(t));
+        }
+        bool headLocked = false;  // a VIEW space: the poses carry no head motion (the scene space's are taken first)
+        {
+            std::lock_guard guard(headSpaces.mutex);
+            headLocked =
+                std::find(headSpaces.view.begin(), headSpaces.view.end(), info->space) != headSpaces.view.end();
+        }
+        simqvfr::vectors::note_eye_poses(orientation, position, headLocked);
+    }
     if (stereo)  // the game's views as it gets them (adapter.h; the SCS DLSS probe's nudge test may move them)
         game->views_located(info, views, std::min(*countOutput, capacity));
     if (stereo && experiment.views4)  // last: the layer has read what it needs from the FOV (adapter.h)

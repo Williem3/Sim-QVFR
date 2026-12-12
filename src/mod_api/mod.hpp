@@ -236,6 +236,38 @@ inline uint32_t focus_mask_mesh(const SqvfrHost* host, const SqvfrFocusArea& are
     return static_cast<uint32_t>(n);
 }
 
+// The vector helper (SqvfrHost::vectors_make, appended 2026-12-12; the convention at SqvfrVectorsView): whether this
+// core offers it, and one view's vectors made from its depth and cameras into `out`. False (`out` untouched): not made,
+// the log says why, or a core without the entry (draw your own vectors, or report none).
+inline bool vectors_offered(const SqvfrHost* host) {
+    return host && host->size >= offsetof(SqvfrHost, vectors_make) + sizeof(host->vectors_make) && host->vectors_make;
+}
+inline bool vectors_make(const SqvfrHost* host, void* context, const SqvfrVectorsView& in, SqvfrVectorsOut& out) {
+    if (!vectors_offered(host)) return false;
+    SqvfrVectorsOut made = sized<SqvfrVectorsOut>();
+    if (host->vectors_make(host, context, &in, &made) == 0) return false;
+    out = made;
+    return true;
+}
+// What vectors_make made, as frame generation's inputs for that view (SqvfrMod::framegen_view): motion, depth, sizes,
+// depth terms, fresh, headRemoved, jitter, api 0. The rest of `fv` (reactive, glass) stays as it is. `fresh` false
+// for a result kept from an earlier frame (the core then repeats the real frame).
+inline void framegen_view_from(const SqvfrVectorsOut& v, SqvfrFramegenView& fv, bool fresh = true) {
+    fv.motion = v.motion;
+    fv.depth = v.depth;
+    fv.width = v.width;
+    fv.height = v.height;
+    fv.viewWidth = v.viewWidth;
+    fv.viewHeight = v.viewHeight;
+    fv.depthTerms[0] = v.depthTerms[0];
+    fv.depthTerms[1] = v.depthTerms[1];
+    fv.fresh = v.fresh && fresh ? 1 : 0;
+    fv.headRemoved = v.headRemoved;
+    fv.jitter[0] = v.jitter[0];
+    fv.jitter[1] = v.jitter[1];
+    fv.api = 0;
+}
+
 // Convergence (mod_api.h fixation_*): the core reads how far away the player looks from your game's scene depth; answer
 // qvfr_fixation_m with metres(). On a core without the service every call does nothing and metres() is 0 (the boxes stay
 // parallel).

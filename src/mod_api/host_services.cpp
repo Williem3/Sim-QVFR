@@ -26,6 +26,7 @@
 #include "../engine/nvapi_stereo.h"
 #include "../engine/multi_view_shaders.h"
 #include "../engine/texture_widen.h"
+#include "../engine/vectors_service.h"
 #include "../games/game_notice.h"
 #include "../games/qvfr_off.h"
 #include "../log.h"
@@ -1056,6 +1057,25 @@ static int32_t host_focus_mask_mesh(const SqvfrHost* host, const SqvfrFocusArea*
     }
 }
 
+// The vector helper (engine/vectors_service.h, SqvfrHost::vectors_make). [experiment] vectors_service_log=1 (the
+// launch's ini, else the mods' ini) adds a line every 90 calls per view and purpose. Nothing thrown crosses the table.
+static int32_t host_vectors_make(const SqvfrHost* host, void* context, const SqvfrVectorsView* in,
+                                 SqvfrVectorsOut* out) {
+    static const bool verbose = [] {
+        const wchar_t* ini = host_ini_path();
+        const bool on = GetPrivateProfileIntW(L"experiment", L"vectors_service_log", 0,
+                                              ini && *ini ? ini : mods_ini().c_str()) != 0;
+        simqvfr::vectors::set_verbose(on);
+        return on;
+    }();
+    (void)verbose;
+    try {
+        return simqvfr::vectors::make(host && host->modId ? host->modId : "", context, in, out);
+    } catch (...) {
+        return 0;
+    }
+}
+
 const SqvfrHost& host_table() {
     static const SqvfrHost host = [] {
         SqvfrHost h = {};
@@ -1107,6 +1127,7 @@ const SqvfrHost& host_table() {
         h.texture_widen = host_texture_widen;
         h.texture_widened = host_texture_widened;
         h.focus_mask_mesh = host_focus_mask_mesh;
+        h.vectors_make = host_vectors_make;
         return h;
     }();
     return host;
