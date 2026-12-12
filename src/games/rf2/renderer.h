@@ -170,25 +170,24 @@ public:
         update_focus_locked();
     }
 
-     // OpenXR gaze tangents per eye. Invalid samples use the forward axis.
- void set_gaze(const float (&tan)[2][2], const bool (&valid)[2]) {
-     std::lock_guard<std::mutex> lock(focusMutex_);
-     bool changed = false;
-     for (int eye = 0; eye < 2; ++eye) {
-         const bool v = valid[eye] && std::isfinite(tan[eye][0]) && std::isfinite(tan[eye][1]);
-         if (gazeValid_[eye] != v ||
-             (v && (gazeTan_[eye][0] != tan[eye][0] || gazeTan_[eye][1] != tan[eye][1])))
-             changed = true;
-         gazeValid_[eye] = v;
-         if (v) {
-             gazeTan_[eye][0] = tan[eye][0];
-             gazeTan_[eye][1] = tan[eye][1];
-         }
-     }
-     if (changed)
-         update_focus_locked();
- }
- // OpenXR FOV tangents (left, right, down, up per eye), at every stereo xrLocateViews.
+    // OpenXR gaze tangents per eye. Invalid samples use the forward axis.
+    void set_gaze(const float (&tan)[2][2], const bool (&valid)[2]) {
+        std::lock_guard<std::mutex> lock(focusMutex_);
+        bool changed = false;
+        for (int eye = 0; eye < 2; ++eye) {
+            const bool v = valid[eye] && std::isfinite(tan[eye][0]) && std::isfinite(tan[eye][1]);
+            if (gazeValid_[eye] != v || (v && (gazeTan_[eye][0] != tan[eye][0] || gazeTan_[eye][1] != tan[eye][1])))
+                changed = true;
+            gazeValid_[eye] = v;
+            if (v) {
+                gazeTan_[eye][0] = tan[eye][0];
+                gazeTan_[eye][1] = tan[eye][1];
+            }
+        }
+        if (changed)
+            update_focus_locked();
+    }
+    // OpenXR FOV tangents (left, right, down, up per eye), at every stereo xrLocateViews.
     void note_fov(const float (&tanFov)[2][4]) {
         std::lock_guard<std::mutex> lock(focusMutex_);
         if (haveTan_ && std::memcmp(lastTan_, tanFov, sizeof(lastTan_)) == 0)
@@ -653,8 +652,8 @@ private:
     // Under focusMutex_: the FOV, the box's share and offset -> the mapping the next frame takes up.
     std::mutex focusMutex_;
     float lastTan_[2][4]{};
- float gazeTan_[2][2]{};
- bool gazeValid_[2]{};
+    float gazeTan_[2][2]{};  // the core's gaze tangents per eye (set_gaze), with whether each is valid
+    bool gazeValid_[2]{};
     bool haveTan_ = false, focusSet_ = false, offsetSet_ = false, focusDirty_ = true;
     double offsetY_ = 0;
     double fx_ = kDefaultFocusFraction, fy_ = kDefaultFocusFraction;
