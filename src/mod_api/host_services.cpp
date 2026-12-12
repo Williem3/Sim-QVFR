@@ -6,13 +6,16 @@
 
 #include <d3d11.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <new>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "../dev_build.h"
 #include "../engine/code_patch.h"
@@ -36,6 +39,7 @@
 #include "../quad/car_lighting.h"
 #include "../quad/d3d11_fixation.h"
 #include "../quad/eye_off.h"
+#include "../quad/focus_mask.h"
 #include "../quad/showcase.h"
 #include "compare_regions.h"
 #include "mod.hpp"
@@ -902,6 +906,63 @@ int32_t host_save_region(void* context, void* texture, const int32_t rect[4], co
     }
 }
 
+// The focus mask's mesh (quad/focus_mask.h: the compositor's own shape and margin) for a mod drawing it; the first ask
+// and each changed one logged (16 a process); nothing thrown crosses the table.
+static int32_t host_focus_mask_mesh(const SqvfrHost* host, const SqvfrFocusArea* area, int32_t marginTexels, uint32_t width,
+                             uint32_t height, float* out, uint32_t capacity, double* shareSaved) {
+    try {
+        if (shareSaved)
+            *shareSaved = 0;
+        if (!area || area->size < sizeof(uint32_t) || !width || !height)
+            return 0;
+        const SqvfrFocusArea c = sqvfr::read_sized(area);
+        FocusArea a;
+        for (int i = 0; i < 2 * kFocusPointsMax; ++i)
+            a.point[i] = c.point[i];
+        a.points = std::clamp(c.points, 0, kFocusPointsMax);
+        a.radius = c.radius;
+        a.aspect = static_cast<float>(width) / static_cast<float>(height);  // square texels
+        if (area->size >= offsetof(SqvfrFocusArea, visible) + sizeof(c.visible))
+            for (int i = 0; i < 4; ++i)
+                a.visible[i] = c.visible[i];  // (an older struct without it: the whole box shown, FocusArea's default)
+        const unsigned margin = static_cast<unsigned>(std::clamp(marginTexels, 0, 4096));
+        const std::vector<float> mesh = focus_mask_mesh(a, focus_mask_margin(margin, width, height));
+        const auto vertices = static_cast<int32_t>(mesh.size() / 2);
+        const double share = vertices ? focus_mask_share(a, width, height, margin) : 0.0;
+        if (shareSaved)
+            *shareSaved = share;
+        if (out && vertices && capacity >= mesh.size())
+            std::memcpy(out, mesh.data(), mesh.size() * sizeof(float));
+        static std::mutex said;
+        static int lines = 0;
+        static std::string last;
+        char shape[64];
+        if (a.outline())
+            std::snprintf(shape, sizeof(shape), "an outline of %d points", a.points);
+        else if (a.radius > 0)
+            std::snprintf(shape, sizeof(shape), "a box rounded %.0f%%", a.radius * 100);
+        else
+            std::snprintf(shape, sizeof(shape), "the plain box");
+        char line[384];
+        std::snprintf(line, sizeof(line),
+                      "%s%s, margin %u texels, a %ux%u focus view: %d vertices (%d triangles), %.1f%% of its texels saved%s",
+                      shape, a.clipped() ? " shown only in part (the runtime's focus region)" : "", margin, width, height,
+                      vertices, vertices / 3, 100.0 * share, vertices ? "" : " (nothing to mask)");
+        std::lock_guard<std::mutex> guard(said);
+        if (line != last && lines <= 16) {
+            last = line;
+            const char* id = host && host->modId && *host->modId ? host->modId : "a mod";
+            if (++lines <= 16)
+                logf("focus mask mesh (%s): asked for %s", id, line);
+            else
+                logf("focus mask mesh (%s): further changed asks not logged (16 said)", id);
+        }
+        return vertices;
+    } catch (...) {
+        return 0;
+    }
+}
+
 const SqvfrHost& host_table() {
     static const SqvfrHost host = [] {
         SqvfrHost h = {};
@@ -952,6 +1013,7 @@ const SqvfrHost& host_table() {
         h.save_region = host_save_region;
         h.texture_widen = host_texture_widen;
         h.texture_widened = host_texture_widened;
+        h.focus_mask_mesh = host_focus_mask_mesh;
         return h;
     }();
     return host;

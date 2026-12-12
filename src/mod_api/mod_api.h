@@ -882,6 +882,23 @@ typedef struct SqvfrHost {
      * 1 with its sizes in `out` (an out struct: its `size` set by the mod), else 0 (`out` untouched). Any thread.
      * sqvfr::texture_widened (mod.hpp) wraps it. */
     int32_t (*texture_widened)(void* texture, SqvfrTextureWidened* out);
+
+    /* ---- Appended to ABI 1 (2026-12-12): the focus mask's mesh ----
+     *
+     * A core older than this has a `size` that doesn't reach it (mod.hpp's wrapper answers 0: no mesh, go on unmasked). */
+
+    /* The focus mask (SqvfrMod::qvfr_set_focus_mask) as triangles, so a mod masks exactly what the compositor leaves out:
+     * the focus view's texels more than `marginTexels` outside the shape in `area` (as qvfr_set_focus_mask gave it; read
+     * as far as its `size`; its `aspect` is replaced by width / height, square texels), for a focus view of `width` x
+     * `height` texels. A triangle list, x then y per vertex, in the focus view's clip space (x right, y up, the box -1..1;
+     * points past it are the viewport's to clip): drawn into the focus viewport's depth at the nearest depth before the
+     * scene, the scene's draws skip those texels. Returns the vertices the mesh has (0: nothing to mask: the plain box, a
+     * margin past the rounding, no area or size), whatever `capacity` is; `out` (`capacity` floats, 2 per vertex) is
+     * written only when it holds them all (ask with null first). `shareSaved` (may be null): the share 0..1 of the focus
+     * view's texels the mesh covers. Any thread, never blocks; the first ask and each changed one (16 a process) log
+     * "focus mask mesh (<modId>): ...". `host` is this table. sqvfr::focus_mask_mesh (mod.hpp) wraps it. */
+    int32_t (*focus_mask_mesh)(const struct SqvfrHost* host, const SqvfrFocusArea* area, int32_t marginTexels,
+                               uint32_t width, uint32_t height, float* out, uint32_t capacity, double* shareSaved);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "mod_api.h"
 
@@ -203,6 +204,34 @@ inline bool qvfr_off_test(const SqvfrHost* host, int32_t when) {
     if (!host || host->size < offsetof(SqvfrHost, qvfr_off_test) + sizeof(host->qvfr_off_test) || !host->qvfr_off_test)
         return false;
     return host->qvfr_off_test(when) != 0;
+}
+
+// The focus mask's mesh (SqvfrHost::focus_mask_mesh, appended 2026-12-12): whether this core offers it, and the
+// triangles for a focus view of width x height (x, y per vertex, the focus view's clip space) into `out`, with the share
+// of its texels they cover. 0 (`out` empty, the share 0): nothing to mask, or a core without the entry (go on unmasked).
+inline bool focus_mask_mesh_offered(const SqvfrHost* host) {
+    return host && host->size >= offsetof(SqvfrHost, focus_mask_mesh) + sizeof(host->focus_mask_mesh) &&
+           host->focus_mask_mesh;
+}
+inline uint32_t focus_mask_mesh(const SqvfrHost* host, const SqvfrFocusArea& area, int32_t marginTexels, uint32_t width,
+                                uint32_t height, std::vector<float>& out, double* shareSaved = nullptr) {
+    out.clear();
+    if (shareSaved)
+        *shareSaved = 0;
+    if (!focus_mask_mesh_offered(host))
+        return 0;
+    const int32_t n = host->focus_mask_mesh(host, &area, marginTexels, width, height, nullptr, 0, nullptr);
+    if (n <= 0)
+        return 0;
+    out.resize(static_cast<std::size_t>(n) * 2);
+    if (host->focus_mask_mesh(host, &area, marginTexels, width, height, out.data(), static_cast<uint32_t>(out.size()),
+                              shareSaved) != n) {
+        out.clear();
+        if (shareSaved)
+            *shareSaved = 0;
+        return 0;
+    }
+    return static_cast<uint32_t>(n);
 }
 
 // Convergence (mod_api.h fixation_*): the core reads how far away the player looks from your game's scene depth; answer

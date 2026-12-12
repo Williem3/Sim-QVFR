@@ -30,6 +30,7 @@
 #include "log.h"
 #include "probe/frame_parts.h"
 #include "quad/eye_off.h"
+#include "quad/focus_mask.h"
 #include "quad/showcase.h"
 #include "mod_api/adapter_mod.h"
 #include "mod_api/host_services.h"
@@ -955,7 +956,7 @@ void host_table_filled() {
               h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension &&
               h.qvfr_off && h.qvfr_off_test && h.fixation_create && h.fixation_destroy && h.fixation_request &&
               h.fixation_frame_end && h.fixation_metres && h.framegen_wanted && h.multi_view_shaders_slots &&
-              h.view_rect_in_image && h.compare_regions,
+              h.view_rect_in_image && h.compare_regions && h.focus_mask_mesh,
           "every host entry is filled");
     // Convergence through the host (sqvfr::Fixation): on WARP, a depth texture with a near plane 1 m in front at the box's
     // centre (reversed infinite: depth = near / z, so 0.5 at 2 m), read without stalling a few frames later: the distance
@@ -3032,6 +3033,57 @@ void host_d3d11_copy_hooks_on_warp() {
     check(copySeen.copies == 0, "nothing observed after uninstall");
 }
 
+// The focus mask's mesh as a host service (SqvfrHost::focus_mask_mesh, appended 2026-12-12): the compositor's own shape
+// and margin (quad/focus_mask.h) as triangles; the plain box none; a buffer too small left untouched; and a core older
+// than the entry (its table cut where the entry starts) offers none, so a mod asking goes on without a mask, as before.
+void host_focus_mask_mesh() {
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    SqvfrFocusArea rounded = sqvfr::sized<SqvfrFocusArea>();
+    rounded.radius = 0.5f;
+    rounded.visible[2] = rounded.visible[3] = 1;
+    const uint32_t W = 1000, H = 800;
+    const int32_t margin = 16;
+    simqvfr::FocusArea core;
+    core.radius = 0.5f;
+    core.aspect = static_cast<float>(W) / static_cast<float>(H);
+    const std::vector<float> want = simqvfr::focus_mask_mesh(core, simqvfr::focus_mask_margin(margin, W, H));
+    const double wantShare = simqvfr::focus_mask_share(core, W, H, margin);
+    std::vector<float> got;
+    double share = -1;
+    const uint32_t n = sqvfr::focus_mask_mesh(&h, rounded, margin, W, H, got, &share);
+    char what[200];
+    std::snprintf(what, sizeof(what), "focus_mask_mesh: a rounded box, %u vertices (the core's %zu), %.1f%% saved (%.1f%%)",
+                  n, want.size() / 2, 100 * share, 100 * wantShare);
+    check(n > 0 && n % 3 == 0 && got == want && n == want.size() / 2 && std::fabs(share - wantShare) < 1e-12 &&
+              share > 0 && share < 0.5,
+          what);
+    std::vector<float> tooSmall(6, 7.0f);
+    check(h.focus_mask_mesh(&h, &rounded, margin, W, H, tooSmall.data(), static_cast<uint32_t>(tooSmall.size()), nullptr) ==
+                  static_cast<int32_t>(n) &&
+              tooSmall == std::vector<float>(6, 7.0f) &&
+              h.focus_mask_mesh(&h, &rounded, margin, W, H, nullptr, 0, nullptr) == static_cast<int32_t>(n),
+          "focus_mask_mesh: the count asked with no buffer, a buffer too small left as it was");
+    SqvfrFocusArea box = rounded;
+    box.radius = 0;
+    check(sqvfr::focus_mask_mesh(&h, box, margin, W, H, got, &share) == 0 && got.empty() && share == 0 &&
+              h.focus_mask_mesh(&h, &rounded, margin, 0, H, nullptr, 0, nullptr) == 0 &&
+              h.focus_mask_mesh(&h, nullptr, margin, W, H, nullptr, 0, nullptr) == 0,
+          "focus_mask_mesh: the plain box, a view of no size or no area: nothing to mask");
+    // An area struct cut before `visible` reads as the whole box shown, not as a box shown nowhere.
+    SqvfrFocusArea older = rounded;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrFocusArea, visible));
+    older.visible[2] = older.visible[3] = 0;
+    check(sqvfr::focus_mask_mesh(&h, older, margin, W, H, got, nullptr) == n && got == want,
+          "focus_mask_mesh: an older area struct (no `visible`) masks as the whole box shown");
+    SqvfrHost oldCore = h;
+    oldCore.size = static_cast<uint32_t>(offsetof(SqvfrHost, focus_mask_mesh));
+    got.assign(3, 1.0f);
+    share = -1;
+    check(!sqvfr::focus_mask_mesh_offered(&oldCore) && sqvfr::focus_mask_mesh_offered(&h) &&
+              sqvfr::focus_mask_mesh(&oldCore, rounded, margin, W, H, got, &share) == 0 && got.empty() && share == 0,
+          "focus_mask_mesh: a core older than the entry offers none (no mesh, nothing saved): the mod goes on unmasked");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
@@ -3064,6 +3116,7 @@ int SIM_QVFR_TEST_MAIN() {
     periphery_next_start_through_the_tables();
     multi_view_remap_maths();
     framegen_through_the_tables();
+    host_focus_mask_mesh();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);
         return 1;
