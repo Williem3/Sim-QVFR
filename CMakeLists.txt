@@ -575,7 +575,7 @@ endif()
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
   src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
   src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
-  src/games/ac/mod_layout_probe.cpp)
+  src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1303,6 +1303,24 @@ add_dependencies(ac_w3b_warp_test sim_qvfr_ac)
 target_include_directories(ac_w3b_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_w3b_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_w3b_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# 0.9.4: the same with the focus mask on (a box rounded 50%): the mask drawn into each eye's depth through the mod's own
+# hooks, its checks, W3's compares over the shape, and the gate's lines (mask and its control, sweep, restart, cost).
+sim_qvfr_test(ac_w3m_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_w3m_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_W3_MASK=1
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w3m_warp_test sim_qvfr_ac)
+target_include_directories(ac_w3m_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w3m_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w3m_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# 0.9.4: the off test ([experiment] qvfr_off_test=1): QVFR refused with the notice, the game drawn as stock, its stock
+# numbers timed and written for the cost line.
+sim_qvfr_test(ac_off_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_off_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_OFF_TEST=1
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_off_warp_test sim_qvfr_ac)
+target_include_directories(ac_off_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_off_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_off_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # Stage W4 (mod 0.7.0): W4's pure parts (tests/ac_w4_test.cpp): the shaders' names and roles (ac_w4_shaders), the
 # chain's rule, the probe's maps, the replay check's rule, the split and the verdict.
 sim_qvfr_test(ac_w4_test tests/ac_w4_test.cpp)
@@ -1316,6 +1334,14 @@ target_compile_options(ac_w4_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ac_w5_test tests/ac_w5_test.cpp)
 target_include_directories(ac_w5_test PRIVATE src src/mod_api)
 target_compile_options(ac_w5_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.4, the focus mask and phase 7's gate lines (tests/ac_mask_test.cpp): the mask placed into the room, its scissor,
+# the compare it needs, the check's maths and its control; on WARP the core's mesh drawn with the game's state put back and
+# the eye's part untouched, read back as the run reads it; the gate's lines (backends, refusal, sweep, restart, cost).
+sim_qvfr_test(ac_mask_test tests/ac_mask_test.cpp)
+target_include_directories(ac_mask_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_mask_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_mask_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_mask_test PRIVATE d3d11 d3dcompiler)
 # Mod 0.9.0, a player's launch (tests/ac_release_test.cpp, src/games/ac/mod_release_logic.h): CSP's vr_tweaks.ini read
 # as CSP writes it, the setups QVFR refuses before it starts (no multi-view service, no CSP, CSP's single-pass stereo),
 # the session's give-up (targets not widened, partly widened, nothing composed), the health line.
@@ -1948,7 +1974,7 @@ set(SIM_QVFR_GPU_TESTS
   ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test
   ac_layout_probe_warp_test ac_w3b_warp_test
   # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
-  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test)
+  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

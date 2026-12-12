@@ -74,6 +74,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -94,6 +95,8 @@
 #include "mod_w3_logic.h"
 #include "mod_w4_logic.h"
 #include "mod_w5_logic.h"
+#include "mod_gate_logic.h"
+#include "mod_mask_draw.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -212,6 +215,16 @@ public:
     // Live (the mod's page in the headset menu, after xrEndFrame): ac_w4 off shows W3's transfer again, on the replay
     // (only where the session started with ac_w4 1: the observer it needs goes in at the session's start). -1: as is.
     void w4_set_live(int on);
+
+    // ---- 0.9.4: the focus mask (mod_mask.cpp, mod_mask_logic.h), the gate's lines and the cost (mod_gate.cpp) ----
+    // The core's threads (qvfr_set_focus_mask, at launch and live): the shape, the margin, on or off.
+    void mask_set(bool on, const SqvfrFocusArea& area, int32_t marginTexels);
+    // The off-test launch (qvfr_off_test at the start): the game drawn as stock, W0 only observing it to time its eyes'
+    // scene parts and its render thread (the cost's stock numbers, kStockFile). Before the session's attach.
+    void measure_stock();
+    bool stock() const { return stock_.load(); }
+    // [experiment] qvfr_off_test=N: from N s on, QVFR passes through for the rest of the session (as a give-up).
+    void off_test_running();
 
 private:
     struct PsInfo {
@@ -936,6 +949,12 @@ private:
         ID3D11Texture2D* saveA = nullptr;
         ID3D11Texture2D* saveB = nullptr;
         int32_t saveARect[4] = {}, saveBRect[4] = {};
+        // 0.9.4: where the grid lies (its first cell's eye pixel, the focus rectangle on the eye), the focus view's size,
+        // and the shape's map while the mask was on (null: the whole box compared, as before).
+        int32_t origin[2] = {};
+        float f[4] = {};
+        uint32_t fw = 0, fh = 0;
+        std::shared_ptr<const MaskMap> maskOutside;
     };
     std::vector<W3Read> w3Reads_;
     bool w3_tools();
@@ -1095,6 +1114,69 @@ private:
         bool said = false;
     };
     std::vector<W4SplitAt> w4Splits_;
+
+    // ---- 0.9.4: the focus mask ----
+    void mask_session_start();
+    void mask_session_end();
+    void mask_eye_start(int eye);
+    void mask_before_draw(ID3D11DeviceContext* context);  // at a scene draw in an eye's pass (w1_before)
+    void mask_scene_end(ID3D11DeviceContext* context, int eye);
+    void mask_collect(ID3D11DeviceContext* context);
+    bool mask_mesh(ID3D11DeviceContext* context, uint32_t w, uint32_t h);
+    bool mask_active() const { return maskT_.on && maskMeshVertices_ > 0; }
+    std::mutex maskMutex_;  // the core's threads' (mask_set) against the render thread's
+    bool maskOn_ = false;
+    SqvfrFocusArea maskArea_ = {};
+    int32_t maskMargin_ = 16;
+    uint64_t maskGen_ = 0;
+    // The render thread's.
+    MaskDraw maskDraw_;
+    uint64_t maskMeshGen_ = UINT64_MAX;
+    uint32_t maskMeshW_ = 0, maskMeshH_ = 0, maskMeshVertices_ = 0;
+    std::shared_ptr<const MaskMap> maskOutside_, maskPlanned_;  // the margin-0 mesh's map (the shape), the drawn one's
+    bool maskPending_[2] = {};
+    uint64_t maskDrawnView_[2] = {UINT64_MAX, UINT64_MAX};  // the frame the mask was drawn for view v
+    bool maskSkipSaid_ = false, maskFirstSaid_ = false, maskNoServiceSaid_ = false;
+    uint32_t maskMeshSaid_ = 0;
+    MaskTally maskT_;
+    struct MaskRead {
+        ID3D11Texture2D* staging = nullptr;
+        MaskCells cells;
+        std::shared_ptr<const MaskMap> outside, planned;
+        uint64_t frame = 0;
+        int eye = -1;
+    };
+    std::vector<MaskRead> maskReads_;
+
+    // ---- 0.9.4: the gate's lines and the cost ----
+    void gate_lines();
+    void cost_frame();                                  // finish_frame: the render thread's CPU, the frame's wall time
+    void cost_eye_start(ID3D11DeviceContext* context);  // an eye's depth clear
+    void cost_scene_end(ID3D11DeviceContext* context);  // its post's first draw
+    void cost_begin_frame(ID3D11DeviceContext* context);
+    void cost_release();
+    GateCost cost_now() const;
+    void stock_write();
+    std::atomic<bool> stock_{false};
+    struct CostTiming {
+        ID3D11Query* disjoint = nullptr;
+        ID3D11Query* ts[4] = {};
+        bool stamped[4] = {};
+        bool busy = false, ended = false;
+        uint64_t frame = 0;
+    };
+    std::vector<CostTiming> costTimings_;
+    CostTiming* costTiming_ = nullptr;
+    struct CostCounts {
+        double gpuMs = 0, cpuMs = 0, wallMs = 0;
+        uint64_t gpuFrames = 0, frames = 0;
+    } costC_;
+    uint64_t costCpuMark_ = 0;  // the render thread's user + kernel time (100 ns) at the last frame's end
+    int64_t costWallMark_ = 0;  // QueryPerformanceCounter then
+    uint64_t costWritten_ = 0;  // stock: the frames written to kStockFile last
+    GateSweep gateSweep_;
+    uint64_t w5EyeAloneAfter_ = 0, w5EyeAloneFrame_ = UINT64_MAX;  // the refusal: frames with a draw for the eye alone
+    std::atomic<bool> offTestDue_{false};  // qvfr_off_test=N's time came (give_up_check acts on it)
 };
 
 }  // namespace acmod

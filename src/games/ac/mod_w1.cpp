@@ -597,6 +597,7 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         ++w1Since_.outside;
         return;
     }
+    mask_before_draw(context);  // (0.9.4: once per eye pass, at its first depth-tested scene draw; the state put back)
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     const auto skipped = [&](W1Skip why) {
@@ -877,6 +878,7 @@ void W0::w1_scene_end(ID3D11DeviceContext* context) {
         w1_stamp(context, e * 2 + 1);
         w5_scene_cpu(false);
     }
+    mask_scene_end(context, e);
     if (!sceneWide_.widened || !sceneResource_ || w1OffFrame_)
         return;
     if (w2Settings_.on)

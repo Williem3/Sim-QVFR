@@ -22,11 +22,13 @@
 #include <vector>
 
 #include "games/ac/game.h"
+#include "games/qvfr_off.h"
 #include "log.h"
 #include "mod_api/host_services.h"
 #include "mod_api/mod_loader.h"
 #include "mod_api/plugin_adapter.h"
 #include "quad/views4_layout.h"
+#include "games/ac/mod_gate_logic.h"
 #include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
@@ -353,6 +355,75 @@ int SIM_QVFR_TEST_MAIN() {
     check(a != nullptr, ("Assetto Corsa's mod loads" + (why.empty() ? std::string() : ": " + why)).c_str());
     if (!a)
         return test_result();
+#ifdef SQVFR_AC_OFF_TEST
+    // 0.9.4, the off test ([experiment] qvfr_off_test=1): QVFR refused at the start with the core's notice, the game drawn
+    // as stock (nothing widened), W0 only timing it: the stock numbers written to the log's folder for the cost line.
+    {
+        simqvfr::games::qvfr_off_reset_for_tests();
+        simqvfr::games::qvfr_off_test_set_for_tests(1);
+        a->instance_created(ini.c_str(), L"views4");
+        simqvfr::games::QvfrStart s0;
+        s0.layout = simqvfr::views4_layout(0.5, 0.35, 0.35);
+        s0.focusFraction = s0.focusFractionY = 0.35;
+        s0.ini = ini.c_str();
+        check(!a->qvfr_start(s0), "the off test: QVFR refused at the start");
+        const UINT SW = 800, SH = 640;
+        a->views_offered(SW, SH);
+        const SqvfrHost& h0 = simqvfr::mod_api::host_table();
+        ComPtr<ID3D11Device> d0;
+        ComPtr<ID3D11DeviceContext> c0;
+        D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d0, nullptr, &c0);
+        if (d0)
+            a->d3d11_session(d0.Get());
+        check(d0 && h0.d3d11_hooks_installed() == 1, "the off test: the session observed (to time it)");
+        Gpu g0;
+        g0.d = d0.Get();
+        g0.c = c0.Get();
+        Game stockGame;
+        stockGame.g = &g0;
+        stockGame.W = SW;
+        stockGame.H = SH;
+        const bool made = d0 && g0.make() && stockGame.make();
+        D3D11_TEXTURE2D_DESC sd = {};
+        if (made)
+            stockGame.scene->GetDesc(&sd);
+        check(made && sd.Width == SW, "the off test: the game's targets as it asks them (nothing widened)");
+        for (int f = 0; made && f < 120; ++f) {
+            stockGame.frame();
+            a->frame_end();
+            c0->Flush();  // (the game's present does it)
+        }
+        a->session_destroyed();
+        const std::string log0 = log_text().substr(logStart);
+        const auto has0 = [&](const char* t) { return log0.find(t) != std::string::npos; };
+        const size_t at = log0.find("stock cost (session 1, the off test");
+        std::printf("%s\n", at == std::string::npos ? "(no stock line)" : log0.substr(at, log0.find('\n', at) - at).c_str());
+        const std::wstring file = std::wstring(h0.log_dir()) + L"\\ac-stock-cost.txt";
+        const acmod::GateCost stock = acmod::stock_parse(read_text(file));
+        check(has0("ac: QVFR not started: the off test ([experiment] qvfr_off_test=1)"), "the off test: the mod's line");
+        check(has0("qvfr off: "), "the off test: the core's \"qvfr off: \" line (the notice)");
+        check(at != std::string::npos && has0("written to") && !has0("W2 on (ac_w2 1, session"),
+              "the off test: the stock numbers written, no focus view");
+        check(stock.valid && stock.gpuFrames > 0 && stock.eyeW == SW && stock.eyeH == SH && stock.cpuMs > 0,
+              "the off test: the stock numbers' file read back (GPU frames timed, the full eye size)");
+        DeleteFileW(file.c_str());
+        simqvfr::games::qvfr_off_test_set_for_tests(0);
+        simqvfr::games::qvfr_off_reset_for_tests();
+        DeleteFileW(ini.c_str());
+        return test_result();
+    }
+#endif
+#ifdef SQVFR_AC_W3_MASK
+    // 0.9.4: the focus mask on, a box rounded 50% with a 4-texel margin, as the layer hands it at launch.
+    {
+        simqvfr::FocusArea rounded;
+        rounded.radius = 0.5f;
+        a->qvfr_set_focus_mask(true, rounded, 4);
+    }
+    const bool masked = true;
+#else
+    const bool masked = false;
+#endif
     a->instance_created(ini.c_str(), L"views4");
     check(a->qvfr_live_resolution(), "W3: live resolution on (the focus sizes from the headset menu)");
     simqvfr::games::QvfrStart start;
@@ -484,7 +555,8 @@ int SIM_QVFR_TEST_MAIN() {
         std::snprintf(what, sizeof(what), "%s: the room's focus view %ux%u against the scene drawn with the frame's recorded "
                                           "box: %zu of %zu values off by more than 2%% (mean %.5f)",
                       when, fw, fh, off, n, n ? sum / n : 0.0);
-        check(n && off <= n / 200 && sum / n < 0.005, what);
+        // (0.9.4, the mask on: the corners past the shape hold the clear colour, a few percent of the view)
+        check(n && (masked ? off <= n * 6 / 100 : off <= n / 200 && sum / n < 0.005), what);
     };
 
     // 1. The launch's box, fixed gaze: the eye order learned (the first frame refused), 60 frames.
@@ -588,6 +660,28 @@ int SIM_QVFR_TEST_MAIN() {
         const size_t at = log.find("ac mvr: W3: the box following");
         std::printf("%s\n",
                     at == std::string::npos ? "(no W3 verdict)" : log.substr(at, log.find('\n', at) - at).c_str());
+    }
+    if (masked) {
+        // 0.9.4: the mask drawn into each eye's depth, its check, W3's compares over the shape, the gate's lines.
+        const std::string full = log_text().substr(logStart);  // (the gate's lines come at the session's end)
+        const auto line = [&](const char* start) {
+            const size_t at = full.find(start);
+            const std::string l = at == std::string::npos ? std::string("(none)") : full.substr(at, full.find('\n', at) - at);
+            std::printf("%s\n", l.c_str());
+            return l;
+        };
+        line("ac mvr: mask (session ");
+        line("ac mvr: mask check (frame ");
+        check(has("ac mvr: mask: a box rounded 50%, margin 4 texels") && has("the first mask drawn: eye ") &&
+                  has("mask check (frame ") && !has("misplaced) -> FAIL"),
+              "the mask: its mesh from the core, drawn, its checks PASS");
+        check(has("masked: the shape's cells only") && !has(") -> FAIL ("), "W3's compares over the shape, PASS");
+        const std::string g = line("ac gate mask: ");
+        check(g.find(" lost=0 ") != std::string::npos && g.find("-> PASS") != std::string::npos, "ac gate mask PASS");
+        check(line("ac gate mask control: ").find("-> FAIL as it must") != std::string::npos, "its control fails as it must");
+        check(line("ac gate sweep: ").find("-> PASS") != std::string::npos, "ac gate sweep PASS (the sizes compared)");
+        check(line("ac gate restart: ").find("sessions=2 ") != std::string::npos, "ac gate restart: two sessions");
+        check(line("ac gate cost: ").find("gpu_ms=") != std::string::npos, "ac gate cost said");
     }
     check(!has("an exception in"), "no exception in any observer");
     DeleteFileW(ini.c_str());

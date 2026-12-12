@@ -1,0 +1,258 @@
+// Assetto Corsa's mod, 0.9.4: phase 7's gate lines (mod_gate_logic.h), the cost's timers in both launches, the stock
+// numbers of the off-test launch, and the off test's pass-through. Built with the SDK alone.
+#include "mod_w0.h"
+
+#include <windows.h>
+
+#include <d3d11.h>
+
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <string>
+
+#include "mod.hpp"
+
+namespace acmod {
+
+namespace {
+
+constexpr uint64_t kCostEvery = 10;      // a frame in 10 has its eyes' scene parts timed
+constexpr size_t kCostTimingsMax = 8;
+constexpr uint64_t kCostGiveUp = 120;    // frames a timing is waited for
+constexpr uint64_t kStockWriteEvery = 600;  // the stock numbers written again every this many frames (a launch quit hard)
+
+template <class T> void drop(T*& p) {
+    if (p)
+        p->Release();
+    p = nullptr;
+}
+
+uint64_t thread_time_100ns() {
+    FILETIME c, e, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u))
+        return 0;
+    const auto v = [](const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    return v(k) + v(u);
+}
+
+std::wstring stock_path(const SqvfrHost* host) {
+    const wchar_t* dir = host && host->log_dir ? host->log_dir() : L"";
+    std::wstring p = dir ? dir : L"";
+    if (!p.empty() && p.back() != L'\\' && p.back() != L'/')
+        p += L'\\';
+    const char* name = kStockFile;
+    while (*name)
+        p += static_cast<wchar_t>(*name++);
+    return p;
+}
+
+// The stock numbers' file, whole (empty: none).
+std::string read_file(const std::wstring& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+std::string narrow(const std::wstring& w) {
+    std::string s;
+    for (wchar_t c : w)
+        s += c < 128 ? static_cast<char>(c) : '?';
+    return s;
+}
+
+}  // namespace
+
+// ---- The off test ----
+
+void W0::measure_stock() {
+    stock_.store(true);
+    started_.store(true);
+    settings_.widen = false;
+    settings_.checks = false;
+    w1Settings_.on = false;
+    w2Settings_.on = false;
+    w3Settings_.on = false;
+    w4Settings_.on = false;
+    w5Settings_.on = false;
+}
+
+void W0::off_test_running() { offTestDue_.store(true); }  // (the render thread gives up at its next frame's end)
+
+// ---- The cost's timers (both launches alike) ----
+
+void W0::cost_begin_frame(ID3D11DeviceContext* context) {
+    if (costTiming_) {
+        if (!costTiming_->ended) {
+            context->End(costTiming_->disjoint);
+            costTiming_->ended = true;
+        }
+        costTiming_ = nullptr;
+    }
+    for (CostTiming& t : costTimings_) {
+        if (!t.busy || !t.ended)
+            continue;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
+        const HRESULT hr = context->GetData(t.disjoint, &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_FALSE && current_ < t.frame + kCostGiveUp)
+            continue;
+        uint64_t ts[4] = {};
+        bool all = hr == S_OK && !dj.Disjoint && dj.Frequency;
+        for (int i = 0; i < 4 && all; ++i)
+            all = t.stamped[i] && context->GetData(t.ts[i], &ts[i], sizeof(ts[i]), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        if (all && ts[1] >= ts[0] && ts[3] >= ts[2]) {
+            costC_.gpuMs += static_cast<double>((ts[1] - ts[0]) + (ts[3] - ts[2])) * 1000.0 / static_cast<double>(dj.Frequency);
+            ++costC_.gpuFrames;
+        }
+        t.busy = false;
+    }
+    if (current_ % kCostEvery != 0 || !device_)
+        return;
+    CostTiming* t = nullptr;
+    for (CostTiming& x : costTimings_)
+        if (!x.busy) {
+            t = &x;
+            break;
+        }
+    if (!t && costTimings_.size() < kCostTimingsMax) {
+        CostTiming n;
+        D3D11_QUERY_DESC dq = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, tq = {D3D11_QUERY_TIMESTAMP, 0};
+        bool ok = SUCCEEDED(device_->CreateQuery(&dq, &n.disjoint));
+        for (ID3D11Query*& q : n.ts)
+            ok = ok && SUCCEEDED(device_->CreateQuery(&tq, &q));
+        if (!ok) {
+            drop(n.disjoint);
+            for (ID3D11Query*& q : n.ts)
+                drop(q);
+            return;
+        }
+        costTimings_.push_back(n);
+        t = &costTimings_.back();
+    }
+    if (!t)
+        return;
+    t->busy = true;
+    t->ended = false;
+    t->frame = current_;
+    std::memset(t->stamped, 0, sizeof(t->stamped));
+    context->Begin(t->disjoint);
+    costTiming_ = t;
+}
+
+void W0::cost_eye_start(ID3D11DeviceContext* context) {
+    const int e = tracker_.eye();
+    if (!costTiming_ || e < 0 || e > 1 || costTiming_->stamped[2 * e])
+        return;
+    context->End(costTiming_->ts[2 * e]);
+    costTiming_->stamped[2 * e] = true;
+}
+
+void W0::cost_scene_end(ID3D11DeviceContext* context) {
+    const int e = tracker_.eye();
+    if (!costTiming_ || e < 0 || e > 1 || !costTiming_->stamped[2 * e] || costTiming_->stamped[2 * e + 1])
+        return;
+    context->End(costTiming_->ts[2 * e + 1]);
+    costTiming_->stamped[2 * e + 1] = true;
+}
+
+// At a frame's end (finish_frame), the render thread's: its CPU time and the wall time since the last frame's end, for
+// the frames that drew eyes.
+void W0::cost_frame() {
+    const uint64_t cpu = thread_time_100ns();
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    if (costWallMark_ && cpu >= costCpuMark_ && tracker_.last().hadSpan) {
+        costC_.cpuMs += static_cast<double>(cpu - costCpuMark_) / 10000.0;
+        costC_.wallMs += static_cast<double>(now.QuadPart - costWallMark_) * 1000.0 / static_cast<double>(freq.QuadPart);
+        ++costC_.frames;
+    }
+    costCpuMark_ = cpu;
+    costWallMark_ = now.QuadPart;
+    if (stock_.load() && costC_.frames >= costWritten_ + kStockWriteEvery)
+        stock_write();
+}
+
+void W0::cost_release() {
+    for (CostTiming& t : costTimings_) {
+        drop(t.disjoint);
+        for (ID3D11Query*& q : t.ts)
+            drop(q);
+    }
+    costTimings_.clear();
+    costTiming_ = nullptr;
+}
+
+GateCost W0::cost_now() const {
+    GateCost c;
+    c.frames = costC_.frames;
+    c.gpuFrames = costC_.gpuFrames;
+    c.valid = costC_.frames > 0;
+    c.cpuMs = costC_.frames ? costC_.cpuMs / static_cast<double>(costC_.frames) : 0;
+    c.fps = costC_.wallMs > 0 ? 1000.0 * static_cast<double>(costC_.frames) / costC_.wallMs : 0;
+    c.gpuMs = costC_.gpuFrames ? costC_.gpuMs / static_cast<double>(costC_.gpuFrames) : 0;
+    c.eyeW = offeredW_.load();
+    c.eyeH = offeredH_.load();
+    if (!stock_.load()) {
+        c.extraGpuMs = (w2c_.gpuTransferFrames ? w2c_.gpuTransfer / static_cast<double>(w2c_.gpuTransferFrames) : 0) +
+                       (w4c_.gpuFrames ? w4c_.gpuMs / static_cast<double>(w4c_.gpuFrames) : 0);
+        c.focusW = w3LastW_ ? w3LastW_ : room_.focusW;
+        c.focusH = w3LastH_ ? w3LastH_ : room_.focusH;
+    }
+    return c;
+}
+
+void W0::stock_write() {
+    const GateCost c = cost_now();
+    costWritten_ = c.frames;
+    const std::wstring path = stock_path(host_);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << stock_text(c);
+    const bool ok = static_cast<bool>(out);
+    log(printf_string("stock cost (session %u, the off test: the game as stock): the eyes' scene parts %.3f ms on the GPU "
+                      "(%llu timed frames), the render thread %.3f ms CPU a frame, %.1f fps over %llu frames, the eye "
+                      "%ux%u; %s %s",
+                      sessions_, c.gpuMs, static_cast<unsigned long long>(c.gpuFrames), c.cpuMs, c.fps,
+                      static_cast<unsigned long long>(c.frames), c.eyeW, c.eyeH, ok ? "written to" : "NOT written to",
+                      narrow(path).c_str()));
+}
+
+// ---- The gate's lines, at the end of a session that drew ----
+
+void W0::gate_lines() {
+    const auto line = [&](const std::string& s) {
+        if (host_ && host_->log)
+            host_->log(SQVFR_LOG_INFO, s.c_str());
+    };
+    if (stock_.load()) {
+        if (costC_.frames)
+            stock_write();
+        return;
+    }
+    if (!settings_.checks || !w2Settings_.on || !w2c_.composed)
+        return;
+    bool pass = false;
+    if (w5Settings_.on && w1Settings_.on) {
+        const W5Tally t = w5_tally();
+        line(gate_backends(t, pass) + printf_string(" [session %u]", sessions_));
+        line(gate_backends_control(t, pass));
+        GateRefusal r;
+        r.armed = w5Settings_.refuseAfter > 0;
+        r.refuseAfter = w5Settings_.refuseAfter;
+        r.fellBack = w1FellBack_;
+        r.fellBackFrame = w5FellBackFrame_;
+        r.afterDraws = w5AfterFallBack_;
+        r.eyeAloneFrames = w5EyeAloneAfter_;
+        line(gate_refusal(r, pass));
+    }
+    std::string sizes;
+    line(gate_sweep(gateSweep_, pass, &sizes));
+    line(sizes);
+    line(mask_gate(maskT_, pass));
+    line(mask_gate_control(maskT_, pass));
+    line(gate_restart(sessions_, w2c_.composed, pass));
+    const std::wstring path = stock_path(host_);
+    const GateCost stock = stock_parse(read_file(path));
+    line(gate_cost(cost_now(), stock, "read from " + narrow(path), pass));
+}
+
+}  // namespace acmod

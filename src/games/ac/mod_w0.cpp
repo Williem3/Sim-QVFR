@@ -159,6 +159,13 @@ void W0::started(const LayoutScales& layout) {
 std::string W0::offered(uint32_t width, uint32_t height) {
     offeredW_.store(width);
     offeredH_.store(height);
+    if (stock_.load()) {  // 0.9.4: the off test: nothing widened, the game as stock
+        sqvfr::texture_widen(host_, nullptr);
+        armed_.store(false);
+        return printf_string("the off test: the eye-size textures made as the game asks (%ux%u), nothing widened (the "
+                             "stock cost measured)",
+                             width, height);
+    }
     if (!settings_.widen) {
         sqvfr::texture_widen(host_, nullptr);
         armed_.store(false);
@@ -265,8 +272,22 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     midEye_ = -1;
     gaveUp_.store(false);
     gaveUpWhy_.clear();
+    costC_ = CostCounts();
+    costCpuMark_ = 0;
+    costWallMark_ = 0;
+    costWritten_ = 0;
+    gateSweep_ = GateSweep();
+    w5EyeAloneAfter_ = 0;
+    w5EyeAloneFrame_ = UINT64_MAX;
+    offTestDue_.store(false);
+    mask_session_start();
     w1_session_start();
     w2_session_start();
+    if (stock_.load())
+        log(printf_string("stock cost (session %u): the off test ([experiment] qvfr_off_test): QVFR refused at the start, "
+                          "the game drawn as stock at %ux%u; W0 only times its eyes' scene parts and its render thread "
+                          "(the cost's stock numbers, written to %s in the log's folder)",
+                          sessions_, offeredW_.load(), offeredH_.load(), kStockFile));
 }
 
 void W0::clear_ps_cache() {
@@ -294,8 +315,11 @@ void W0::release_caches() {
 void W0::detach() {
     if (!device_)
         return;
-    if (counts_.sceneFrames)
+    if (counts_.sceneFrames && !stock_.load())
         settings_.checks ? summary() : log(health() + " [at the session's end]");
+    gate_lines();  // (0.9.4: before W5's tally goes with W1's end)
+    cost_release();
+    mask_session_end();
     w1_session_end();  // (no D3D11 call: detach may run off the render thread)
     w2_session_end();
     release_caches();
@@ -455,6 +479,8 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     collect_results(context);
     w1_frame_begin(context);
     w2_frame_begin(context);
+    cost_begin_frame(context);
+    mask_collect(context);
     // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
     marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
     // Each frame redraws the eyes: every copy stale (and the GPU timings that came back taken).
@@ -516,6 +542,7 @@ void W0::finish_frame() {
     ++counts_.sceneFrames;
     ++sinceSummary_.sceneFrames;
     ++sceneFramesTotal_;
+    cost_frame();
     give_up_check();
     if (tracker_.shape_changes() != shapeChangesSaid_ && shapeChangesSaid_ < 8) {
         shapeChangesSaid_ = tracker_.shape_changes();
@@ -586,6 +613,17 @@ W0Tally W0::tally() const {
 void W0::give_up_check() {
     if (gaveUp_.load() || !w2Settings_.on)
         return;
+    // 0.9.4: [experiment] qvfr_off_test=N's time came (the mod asks it once a frame): a give-up as any other.
+    if (offTestDue_.load()) {
+        gaveUpWhy_ = "forced by [experiment] qvfr_off_test";
+        gaveUp_.store(true);
+        w1_views_off(context_);
+        log(printf_string("QVFR given up for session %u: %s; the game's eyes shown as it drew them (at the periphery's "
+                          "size) until the next race start",
+                          sessions_, gaveUpWhy_.c_str()));
+        sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, ("ac: " + gaveUpWhy_).c_str());
+        return;
+    }
     const std::string why = ac_give_up(true, sceneSaid_, sceneWide_.widened, depthWide_.widened, counts_.sceneFrames,
                                        w2c_.composed, w2Refused_.empty() ? std::string() : w2Refused_.front());
     if (why.empty())
@@ -941,6 +979,8 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
         eye0_final_done(context);
     w1_eye_start(context);
     w2_eye_start(context);
+    cost_eye_start(context);
+    mask_eye_start(tracker_.eye());
     if (tracker_.eye() == 0) {
         // The self-check's frames (the process's scene frames, counted at the frame's end: this frame is the next), and
         // the mid-scene check tried again where its grid couldn't judge.
@@ -1022,6 +1062,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
         if (tracker_.phase() == Phase::Post && tracker_.eye() >= 0 && tracker_.eye() != w1PostEye_) {
             w1PostEye_ = tracker_.eye();
             w1_views_off(context);
+            cost_scene_end(context);
             w1_scene_end(context);
         }
         w2_pass_start();

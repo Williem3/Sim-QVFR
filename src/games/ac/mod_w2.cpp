@@ -731,6 +731,8 @@ void W0::w2_take_box(bool again) {
         g.proof = !g.compare && w4_wants_check();
         g.save = w1SaveFrame_;
     }
+    if (!again && w2Frame_[0].valid)
+        gateSweep_.frame(w2Frame_[0].fw, w2Frame_[0].fh);  // (0.9.4: the sizes the session drew, for the gate's sweep)
     if (again) {  // (the move measured from the frame before's box again, not from this frame's first take)
         std::memcpy(w3PrevCentre_, w3PrevCentreFrame_, sizeof(w3PrevCentre_));
         w3HavePrev_ = w3HavePrevFrame_;
@@ -1851,6 +1853,18 @@ W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11S
     r.focus = focus;
     r.view = view;
     r.kind = kind >= 0 ? kind : focus ? 1 : 0;
+    // 0.9.4: where the grid lies, and the room's compares (the scene colour, the focus picture) over the shape alone
+    // while the mask was drawn for this view this frame (or the one before: the atlas comes at the frame's end).
+    r.origin[0] = region[0];
+    r.origin[1] = region[1];
+    r.f[0] = g.f.x;
+    r.f[1] = g.f.y;
+    r.f[2] = g.f.w;
+    r.f[3] = g.f.h;
+    r.fw = g.fw;
+    r.fh = g.fh;
+    if (r.kind != 2 && view >= 0 && view <= 1 && maskDrawnView_[view] != UINT64_MAX && maskDrawnView_[view] + 1 >= current_)
+        r.maskOutside = maskOutside_;
     D3D11_TEXTURE2D_DESC td = {2 * gw, gh, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
                                D3D11_BIND_UNORDERED_ACCESS, 0, 0};
     ID3D11UnorderedAccessView* uav = nullptr;
@@ -1978,6 +1992,9 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
                 }
             }
             context->Unmap(r.staging, 0);
+            const uint64_t cut = r.maskOutside ? mask_restrict_cells(cells.data(), r.gw, r.gh, r.origin, kW3Cell, r.f,
+                                                                     *r.maskOutside)
+                                               : 0;
             const W3Measure ms = acmod::w3_measure(cells.data(), r.gw, r.gh, r.focus);
             std::string why;
             if (r.kind == 2) {  // W4's replay check: its own rule
@@ -1995,10 +2012,16 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
             const bool ok = w3_measure_pass(r.focus, ms, &why);
             (r.focus ? w3FocusC_ : w3SceneC_).add(ms, ok);
             w5_compare(r.frame, ok);  // (W5: per backend)
-            log(printf_string("W3 compare (frame %llu, %s %d, %s): %s -> %s", static_cast<unsigned long long>(r.frame),
+            gateSweep_.compare(r.fw, r.fh, ok);  // (0.9.4: per live size)
+            if (r.maskOutside)
+                (ok ? maskT_.comparesPass : maskT_.comparesFail) += 1;
+            log(printf_string("W3 compare (frame %llu, %s %d, %s%s): %s -> %s", static_cast<unsigned long long>(r.frame),
                               r.focus ? "view" : "eye", r.view,
                               r.focus ? "the focus picture vs the eye's final, as displayed"
                                       : "the room vs the eye's scene colour, tone mapped",
+                              r.maskOutside ? printf_string(", masked: the shape's cells only, %llu outside it left out",
+                                                            static_cast<unsigned long long>(cut)).c_str()
+                                            : "",
                               w3_measure_text(r.focus, ms).c_str(),
                               ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
             w4_result(r, ms, ok);

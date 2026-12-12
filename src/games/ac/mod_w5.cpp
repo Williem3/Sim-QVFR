@@ -218,8 +218,13 @@ void W0::w5_count(ID3D11DeviceContext* context, int32_t entry, W5Way way, W1Skip
         ++b.eyeAlone;
     w5Census_.add(entry, way);
     w5CensusSince_.add(entry, way);
-    if (way == W5Way::EyeAlone)
+    if (way == W5Way::EyeAlone) {
         w5Left_.add(w5Pending_.on ? w5Pending_.vs : w5_vs_hash(context), entry, why);
+        if (w1FellBack_ && w5EyeAloneFrame_ != current_) {  // (0.9.4: the refusal's gate: frames with a hole after it)
+            w5EyeAloneFrame_ = current_;
+            ++w5EyeAloneAfter_;
+        }
+    }
     else if (w1FellBack_)
         ++w5AfterFallBack_;
 }

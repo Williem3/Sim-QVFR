@@ -65,7 +65,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.3";
+constexpr const char* kVersion = "0.9.4";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -176,6 +176,10 @@ public:
         return m;
     }
     int32_t qvfr_multi_view() override { return w0_.w2_multi_view(); }
+    // 0.9.4: the focus mask (mod_mask_logic.h): the shape the compositor composes and the margin, at launch and live.
+    void qvfr_set_focus_mask(bool on, const SqvfrFocusArea& area, int32_t marginTexels) override {
+        safely(host_, "qvfr_set_focus_mask", [&] { w0_.mask_set(on, area, marginTexels); });
+    }
     // W3 (ac_w3 with ac_w2): the focus view's sizes live (qvfr_set_live_layout's focus scales, inside the room sized once);
     // the periphery stays at the size the game made its eye targets at (the next race start). Otherwise: the launch's.
     int32_t qvfr_live_resolution() override { return liveSizes_.load() ? 1 : 0; }
@@ -240,6 +244,16 @@ public:
             ok = core_has_w0(host_);
             if (!ok) {
                 sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, "ac: this core has no texture widening (W0)");
+                return;
+            }
+            // 0.9.4, the off test ([experiment] qvfr_off_test=1, development cores only): refused as on a build the mod
+            // doesn't know; the game draws as stock, and W0 only times it (the cost's stock numbers, mod_gate_logic.h).
+            if (sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_START)) {
+                ok = false;
+                w0_.measure_stock();
+                log("ac: QVFR not started: the off test ([experiment] qvfr_off_test=1): the game renders as without "
+                    "Sim-QVFR; its eyes' scene parts and render thread timed for the cost's stock numbers");
+                sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_GAME_BUILD, "ac: forced by [experiment] qvfr_off_test=1");
                 return;
             }
             // 0.9.0: the setups this mod can't run on refuse QVFR here, before the layer offers a size: the game then
@@ -340,12 +354,14 @@ public:
                                      "eye over all of it)",
                                      width, height));
             if (core_has_w0(host_) && w0_.active())
-                log("ac mvr: " + w0_.offered(width, height));
+                log("ac mvr: " + w0_.offered(width, height));  // (the off test's too: nothing widened then)
         });
     }
     void d3d11_session(void* device) override {
         safely(host_, "d3d11_session", [&] {
             configure();  // again: each session reads the settings
+            if (w0_.stock())
+                w0_.measure_stock();  // (the off test: the stages off again after configure)
             auto* d = static_cast<ID3D11Device*>(device);
             if (!d)
                 return;
@@ -381,6 +397,9 @@ public:
     }
     void frame_end() override {
         safely(host_, "frame_end", [&] {
+            // 0.9.4: [experiment] qvfr_off_test=N asked once a frame: from N s on, QVFR passes through for the session.
+            if (w0Attached_ && !w0_.stock() && sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_RUNNING))
+                w0_.off_test_running();
             probe_.frame_end();
             w0_.frame_end();
             if (mvsInstalled_ && host_->multi_view_shaders_frame_end)
