@@ -97,6 +97,7 @@
 #include "mod_w5_logic.h"
 #include "mod_gate_logic.h"
 #include "mod_mask_draw.h"
+#include "mod_fg_probe_logic.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -225,6 +226,15 @@ public:
     bool stock() const { return stock_.load(); }
     // [experiment] qvfr_off_test=N: from N s on, QVFR passes through for the rest of the session (as a give-up).
     void off_test_running();
+
+    // ---- 0.9.4: the frame generation probe (mod_fg_probe.cpp, mod_fg_probe_logic.h; ac_fg_probe, off by default) ----
+    void configure_fg(bool on) { fgOn_ = on; }
+    bool fg_on() const { return fgOn_; }
+    // The thread an OpenXR entry came on (any thread): 0 the frame's end (frame_end), 1 a locate (qvfr_note_views).
+    void fg_thread(int which);
+    // The game's buffer writes (the update and unmap observers, installed with the probe on).
+    void on_update(void* resource, const void* box, const void* data);
+    void on_unmap(void* resource);
 
 private:
     struct PsInfo {
@@ -1176,7 +1186,47 @@ private:
     uint64_t costWritten_ = 0;  // stock: the frames written to kStockFile last
     GateSweep gateSweep_;
     uint64_t w5EyeAloneAfter_ = 0, w5EyeAloneFrame_ = UINT64_MAX;  // the refusal: frames with a draw for the eye alone
-    std::atomic<bool> offTestDue_{false};  // qvfr_off_test=N's time came (give_up_check acts on it)
+    std::atomic<bool> offTestDue_{false};
+
+    // ---- 0.9.4: the frame generation probe ----
+    void fg_session_start();
+    void fg_session_end();
+    void fg_frame_begin(ID3D11DeviceContext* context);
+    void fg_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call);
+    void fg_lines(const char* when);
+    bool fgOn_ = false, fgWindow_ = false, fgWindowSaid_ = false, fgDoneSaid_ = false;
+    std::atomic<unsigned long> fgEndThread_{0}, fgLocateThread_{0};
+    struct FgCamRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int eye = 0;
+    };
+    std::vector<FgCamRead> fgCamReads_;
+    FgCamera fgCams_[2][2];  // [frame & 1][eye]
+    FgCameraStats fgCam_;
+    bool fgCamTaken_[2] = {};
+    struct FgBuf {
+        uint32_t bytes = 0;
+        int write = 0;  // 0 none seen, 1 UpdateSubresource (its world hash kept), 2 Map
+        uint64_t world = 0;
+    };
+    std::unordered_map<const void*, FgBuf> fgBufs_;  // the game's buffers by address (80-byte ones tracked)
+    struct FgTex {
+        bool tex2d = false, rt = false;
+        uint32_t format = 0, samples = 0, w = 0, h = 0;
+    };
+    std::unordered_map<const void*, FgTex> fgTex_;  // shader resources' textures by address (this frame's)
+    FgObjects fgObj_;
+    FgKeys fgKeys_;
+    struct FgHud {
+        uint64_t frames = 0, found = 0;
+        uint32_t w = 0, h = 0, format = 0;
+        uint64_t index = 0, draws = 0;  // the last found one's place among its eye's scene draws, and their count
+    } fgHud_[2];
+    bool fgHudNow_[2] = {};
+    uint32_t fgHudW_[2] = {}, fgHudH_[2] = {}, fgHudFormat_[2] = {};
+    uint64_t fgHudIndex_[2] = {}, fgEyeDraws_[2] = {};
+    uint64_t fgWindowFrames_ = 0;  // qvfr_off_test=N's time came (give_up_check acts on it)
 };
 
 }  // namespace acmod

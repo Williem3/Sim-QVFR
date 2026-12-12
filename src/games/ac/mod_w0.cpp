@@ -281,6 +281,7 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     w5EyeAloneFrame_ = UINT64_MAX;
     offTestDue_.store(false);
     mask_session_start();
+    fg_session_start();
     w1_session_start();
     w2_session_start();
     if (stock_.load())
@@ -320,6 +321,7 @@ void W0::detach() {
     gate_lines();  // (0.9.4: before W5's tally goes with W1's end)
     cost_release();
     mask_session_end();
+    fg_session_end();
     w1_session_end();  // (no D3D11 call: detach may run off the render thread)
     w2_session_end();
     release_caches();
@@ -481,6 +483,7 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     w2_frame_begin(context);
     cost_begin_frame(context);
     mask_collect(context);
+    fg_frame_begin(context);
     // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
     marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
     // Each frame redraws the eyes: every copy stale (and the GPU timings that came back taken).

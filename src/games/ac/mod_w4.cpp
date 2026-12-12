@@ -412,6 +412,8 @@ ID3D11ShaderResourceView* W0::w4_view(W4Img& img, DXGI_FORMAT format) {
 // ---- The passes ----
 
 void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
+    if (fgOn_)
+        fg_draw(static_cast<ID3D11DeviceContext*>(c), call);  // (0.9.4: the frame generation probe, log only)
     if (w5Pending_.on)  // W5: the second view of a scene draw the backend couldn't double
         w5_redraw(static_cast<ID3D11DeviceContext*>(c), call);
     if (!w4Settings_.on || !w2Settings_.on || !device_ || !w4Live_.load(std::memory_order_relaxed))

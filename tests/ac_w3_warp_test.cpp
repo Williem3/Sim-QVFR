@@ -344,6 +344,9 @@ int SIM_QVFR_TEST_MAIN() {
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3_box_at_eye", L"0", ini.c_str());
     const bool boxAtEye = false;
 #endif
+#ifdef SQVFR_AC_W3_MASK
+    WritePrivateProfileStringW(L"mod_ac", L"ac_fg_probe", L"1", ini.c_str());  // (0.9.4: the probe beside the mask)
+#endif
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     const size_t logStart = log_text().size();
     std::wstring path = SQVFR_AC_DLL;
@@ -682,6 +685,13 @@ int SIM_QVFR_TEST_MAIN() {
         check(line("ac gate sweep: ").find("-> PASS") != std::string::npos, "ac gate sweep PASS (the sizes compared)");
         check(line("ac gate restart: ").find("sessions=2 ") != std::string::npos, "ac gate restart: two sessions");
         check(line("ac gate cost: ").find("gpu_ms=") != std::string::npos, "ac gate cost said");
+        // The frame generation probe (ac_fg_probe 1): its answers and summary said, nothing of the room changed.
+        line("ac probe: framegen: prev camera: ");
+        line("ac probe: framegen: objects: ");
+        line("ac probe: framegen: threads: ");
+        check(line("ac probe: framegen: summary: ").find("wait thread: not visible to a mod") != std::string::npos &&
+                  full.find("ac probe: framegen: hud: eye=1 ") != std::string::npos,
+              "the frame generation probe: its lines and summary");
     }
     check(!has("an exception in"), "no exception in any observer");
     DeleteFileW(ini.c_str());

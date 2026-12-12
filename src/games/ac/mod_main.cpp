@@ -79,7 +79,7 @@ constexpr const char* kDeveloperKeys[] = {
     "ac_w1_instancing", "ac_w1_ab", "ac_w1_views_per_draw", "ac_w1_pixel_twins", "ac_w2", "ac_w2_follow",
     "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
     "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
-    "ac_without_csp"};
+    "ac_without_csp", "ac_fg_probe"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -162,7 +162,10 @@ public:
         return ok;
     }
     void qvfr_note_views(const SqvfrView* views, uint32_t count) override {
-        safely(host_, "qvfr_note_views", [&] { w0_.w2_note_views(views, count); });
+        safely(host_, "qvfr_note_views", [&] {
+            w0_.fg_thread(1);
+            w0_.w2_note_views(views, count);
+        });
     }
     void qvfr_set_gaze(const float (&tan)[2][2], const int32_t (&valid)[2], bool sample) override {
         safely(host_, "qvfr_set_gaze", [&] { w0_.w2_set_gaze(tan, valid, sample); });
@@ -400,6 +403,7 @@ public:
             // 0.9.4: [experiment] qvfr_off_test=N asked once a frame: from N s on, QVFR passes through for the session.
             if (w0Attached_ && !w0_.stock() && sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_RUNNING))
                 w0_.off_test_running();
+            w0_.fg_thread(0);
             probe_.frame_end();
             w0_.frame_end();
             if (mvsInstalled_ && host_->multi_view_shaders_frame_end)
@@ -445,6 +449,7 @@ private:
                                             sqvfr::setting_int(host_, "ac_w5_refuse_after", -1),
                                             toggle("ac_w5_layout_probe")));
         w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
+        w0_.configure_fg(toggle("ac_fg_probe") == 1);  // (0.9.4: the frame generation probe, ini only, off by default)
         liveSizes_.store(w0_.w2_settings().on && w0_.w3_settings().on);
         // W2 rides on W1's doubling: ac_w2 1 turns it on whatever ac_w1 says.
         const int w1On = w0_.w2_settings().on ? 1 : toggle("ac_w1");

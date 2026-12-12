@@ -16,6 +16,7 @@ std::atomic<W0*> g_w0{nullptr};
 std::atomic<Probe*> g_probe{nullptr};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_w4{false};  // W4 (ac_w4 with ac_w2) or W5 (ac_w5 with ac_w1): W0 takes draw_call_after too
+std::atomic<bool> g_fg{false};  // 0.9.4: the frame generation probe (ac_fg_probe): W0 takes update and unmap too
 
 template <class F> void to_w0(const char* where, F&& f) {
     W0* w = g_w0.load(std::memory_order_acquire);
@@ -86,10 +87,14 @@ int32_t t_viewports(void* c, uint32_t count, const void* in, void*) {
 void t_unmap(void* c, void* resource, uint32_t) {
     w0_first(c);
     to_probe("unmap", [&](Probe& p) { p.on_unmap(c, resource); });
+    if (g_fg.load(std::memory_order_acquire))
+        to_w0("unmap", [&](W0& x) { x.on_unmap(resource); });
 }
-void t_update(void* c, void* resource, uint32_t, const void*, const void*, uint32_t, uint32_t) {
+void t_update(void* c, void* resource, uint32_t, const void* box, const void* data, uint32_t, uint32_t) {
     w0_first(c);
     to_probe("update", [&](Probe& p) { p.on_update(c, resource); });
+    if (g_fg.load(std::memory_order_acquire))
+        to_w0("update", [&](W0& x) { x.on_update(resource, box, data); });
 }
 void t_resolve(void* c, void* dst, uint32_t, void* src, uint32_t, uint32_t) {
     to_w0("resolve", [&](W0& x) { x.on_resolve(c, dst, src); });
@@ -117,8 +122,10 @@ constexpr uint32_t bit(int entry) { return 1u << entry; }
 
 }  // namespace
 
-uint32_t hooks_wanted(bool w0, bool probe, bool w1) {
+uint32_t hooks_wanted(bool w0, bool probe, bool w1, bool fg) {
     uint32_t w = 0;
+    if (w0 && fg)
+        w |= bit(SQVFR_D3D11_UNMAP) | bit(SQVFR_D3D11_UPDATE_SUBRESOURCE);
     if (w0 && w1)
         w |= bit(SQVFR_D3D11_EXECUTE_COMMAND_LIST);
     if (w0)
@@ -160,12 +167,15 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     // W4 (ac_w4 with ac_w2): after each draw with all its arguments (its replay redraws the game's tone pass and final
     // once into a 2x2 probe). Off: as before.
     // W5 (ac_w5 with ac_w1): the redraw of a scene draw the backend can't double, right after the game's own.
+    // 0.9.4, the frame generation probe (ac_fg_probe): its draws after they went on, the game's buffer writes seen.
+    const bool fg = w0 && w0->fg_on();
+    g_fg.store(fg, std::memory_order_release);
     const bool w4 = w0 && ((w0->w4_settings().on && w0->w2_settings().on) ||
-                           (w0->w5_settings().on && w0->w1_settings().on));
+                           (w0->w5_settings().on && w0->w1_settings().on) || fg);
     g_w4.store(w4, std::memory_order_release);
     o.draw_call_after = probe || w4 ? t_draw_call_after : nullptr;
-    o.unmap = probe ? t_unmap : nullptr;
-    o.update = probe ? t_update : nullptr;
+    o.unmap = probe || fg ? t_unmap : nullptr;
+    o.update = probe || fg ? t_update : nullptr;
     o.resolve = t_resolve;
     o.bind = t_bind;
     o.clear_target = t_clear_target;
@@ -176,10 +186,11 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     const bool w1 = w0 && w0->w1_settings().on;
     o.draw_replace = w1 ? t_draw_replace : nullptr;
     o.execute = w1 ? t_execute : nullptr;
-    if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr, w1), &o) != 1) {
+    if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr, w1, fg), &o) != 1) {
         g_w0.store(nullptr);
         g_probe.store(nullptr);
         g_w4.store(false);
+        g_fg.store(false);
         return false;
     }
     g_installed.store(true);
@@ -191,6 +202,7 @@ void hooks_uninstall(const SqvfrHost* host) {
         return;
     host->d3d11_hooks_uninstall();  // the observers waited out: the parts may be let go after this
     g_w4.store(false);
+    g_fg.store(false);
     g_w0.store(nullptr);
     g_probe.store(nullptr);
 }

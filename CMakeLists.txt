@@ -575,7 +575,8 @@ endif()
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
   src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
   src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
-  src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp)
+  src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp
+  src/games/ac/mod_fg_probe.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1342,6 +1343,12 @@ target_include_directories(ac_mask_test PRIVATE src src/mod_api)
 target_compile_definitions(ac_mask_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ac_mask_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_mask_test PRIVATE d3d11 d3dcompiler)
+# Mod 0.9.4, the frame generation probe's pure parts (tests/ac_fg_probe_test.cpp): the previous camera against the frame
+# before's in both orders of the product, the other eye's and the current; the draw keys' stability and motion; the UI
+# target's test.
+sim_qvfr_test(ac_fg_probe_test tests/ac_fg_probe_test.cpp)
+target_include_directories(ac_fg_probe_test PRIVATE src src/mod_api)
+target_compile_options(ac_fg_probe_test PRIVATE /W4 /permissive- /utf-8)
 # Mod 0.9.0, a player's launch (tests/ac_release_test.cpp, src/games/ac/mod_release_logic.h): CSP's vr_tweaks.ini read
 # as CSP writes it, the setups QVFR refuses before it starts (no multi-view service, no CSP, CSP's single-pass stereo),
 # the session's give-up (targets not widened, partly widened, nothing composed), the health line.
