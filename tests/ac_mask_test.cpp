@@ -43,6 +43,18 @@ void placement() {
     check(!mask_scissor(inEye, 1000, r), "mask: a viewport reaching into the eye's part is refused");
 }
 
+void visible_fold() {
+    SqvfrFocusArea a = {};
+    a.size = static_cast<uint32_t>(offsetof(SqvfrFocusArea, visible));  // (an older struct: no `visible`)
+    a.radius = 0.4f;
+    a.points = 0;
+    const float shown[4] = {0.1f, 0, 0.85f, 1};
+    const SqvfrFocusArea b = mask_area_with_visible(a, shown);
+    check(b.size == sizeof(SqvfrFocusArea) && b.radius == 0.4f && b.visible[0] == 0.1f && b.visible[2] == 0.85f &&
+              b.visible[3] == 1,
+          "mask: qvfr_set_focus_visible's part of the box folded into the area asked for (a whole struct)");
+}
+
 void compare_rule() {
     check(mask_at(true, false, 2) == MaskAt::Draw && mask_at(true, false, 4) == MaskAt::Draw,
           "mask: LESS and LESS_EQUAL: drawn (the mask at the nearest depth, 0)");
@@ -390,6 +402,7 @@ void gate_lines() {
 
 int SIM_QVFR_TEST_MAIN() {
     placement();
+    visible_fold();
     compare_rule();
     maps_and_judge();
     gate_mask();

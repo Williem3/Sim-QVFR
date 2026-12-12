@@ -220,6 +220,8 @@ public:
     // ---- 0.9.4: the focus mask (mod_mask.cpp, mod_mask_logic.h), the gate's lines and the cost (mod_gate.cpp) ----
     // The core's threads (qvfr_set_focus_mask, at launch and live): the shape, the margin, on or off.
     void mask_set(bool on, const SqvfrFocusArea& area, int32_t marginTexels);
+    // ... and the part of the box the headset shows (qvfr_set_focus_visible), folded into the area asked for.
+    void mask_set_visible(const float (&visible)[4]);
     // The off-test launch (qvfr_off_test at the start): the game drawn as stock, W0 only observing it to time its eyes'
     // scene parts and its render thread (the cost's stock numbers, kStockFile). Before the session's attach.
     void measure_stock();
@@ -1138,6 +1140,7 @@ private:
     bool maskOn_ = false;
     SqvfrFocusArea maskArea_ = {};
     int32_t maskMargin_ = 16;
+    float maskVisible_[4] = {0, 0, 1, 1};
     uint64_t maskGen_ = 0;
     // The render thread's.
     MaskDraw maskDraw_;

@@ -208,7 +208,9 @@ inline bool qvfr_off_test(const SqvfrHost* host, int32_t when) {
 
 // The focus mask's mesh (SqvfrHost::focus_mask_mesh, appended 2026-12-12): whether this core offers it, and the
 // triangles for a focus view of width x height (x, y per vertex, the focus view's clip space) into `out`, with the share
-// of its texels they cover. 0 (`out` empty, the share 0): nothing to mask, or a core without the entry (go on unmasked).
+// of its texels they cover. `area`: qvfr_set_focus_mask's with qvfr_set_focus_visible's four values in its `visible`.
+// Ask when an input changes and keep the mesh. 0 (`out` empty, the share 0): nothing to mask, or a core without the
+// entry (go on unmasked).
 inline bool focus_mask_mesh_offered(const SqvfrHost* host) {
     return host && host->size >= offsetof(SqvfrHost, focus_mask_mesh) + sizeof(host->focus_mask_mesh) &&
            host->focus_mask_mesh;

@@ -183,6 +183,10 @@ public:
     void qvfr_set_focus_mask(bool on, const SqvfrFocusArea& area, int32_t marginTexels) override {
         safely(host_, "qvfr_set_focus_mask", [&] { w0_.mask_set(on, area, marginTexels); });
     }
+    // ... and the part of the box the headset shows (all of it unless the runtime composes the views): in the mask.
+    void qvfr_set_focus_visible(const float (&visible)[4]) override {
+        safely(host_, "qvfr_set_focus_visible", [&] { w0_.mask_set_visible(visible); });
+    }
     // W3 (ac_w3 with ac_w2): the focus view's sizes live (qvfr_set_live_layout's focus scales, inside the room sized once);
     // the periphery stays at the size the game made its eye targets at (the next race start). Otherwise: the launch's.
     int32_t qvfr_live_resolution() override { return liveSizes_.load() ? 1 : 0; }

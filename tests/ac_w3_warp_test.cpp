@@ -624,6 +624,10 @@ int SIM_QVFR_TEST_MAIN() {
     geometry(400, 320, "clamped");
     // 6. On to the verdict (600 scene frames), the launch's sizes back.
     a->qvfr_set_live_layout(simqvfr::views4_layout(0.5, 0.35, 0.35));
+    if (masked) {  // (0.9.4: the runtime showing only the box's left 85%: folded into the mask from here on)
+        const float shown[4] = {0, 0, 0.85f, 1};
+        a->qvfr_set_focus_visible(shown);
+    }
     for (int f = 0; f < 360; ++f)
         one(false);
     const size_t logMain = log_text().size();
@@ -681,6 +685,9 @@ int SIM_QVFR_TEST_MAIN() {
         check(has("masked: the shape's cells only") && !has(") -> FAIL ("), "W3's compares over the shape, PASS");
         const std::string g = line("ac gate mask: ");
         check(g.find(" lost=0 ") != std::string::npos && g.find("-> PASS") != std::string::npos, "ac gate mask PASS");
+        check(full.find("focus mask mesh (ac): asked for a box rounded 50% shown only in part") != std::string::npos &&
+                  full.find("misplaced) -> FAIL") == std::string::npos,
+              "qvfr_set_focus_visible folded into the mask: the core's mesh for the part shown, the checks PASS");
         check(line("ac gate mask control: ").find("-> FAIL as it must") != std::string::npos, "its control fails as it must");
         check(line("ac gate sweep: ").find("-> PASS") != std::string::npos, "ac gate sweep PASS (the sizes compared)");
         check(line("ac gate restart: ").find("sessions=2 ") != std::string::npos, "ac gate restart: two sessions");

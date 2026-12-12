@@ -19,10 +19,23 @@
 #include <string>
 #include <vector>
 
+#include "mod_api.h"
 #include "mod_probe_logic.h"
 #include "mod_w3_logic.h"
 
 namespace acmod {
+
+// ---- What the mask is asked for ----
+
+// qvfr_set_focus_mask's area with the part of the box the headset shows (qvfr_set_focus_visible: 0 0 1 1 unless the
+// runtime composes the views itself), as the compositor leaves it out: the area the core's mesh is asked for.
+inline SqvfrFocusArea mask_area_with_visible(const SqvfrFocusArea& area, const float (&visible)[4]) {
+    SqvfrFocusArea a = area;
+    a.size = sizeof(SqvfrFocusArea);
+    for (int i = 0; i < 4; ++i)
+        a.visible[i] = visible[i];
+    return a;
+}
 
 // ---- Where the mask goes ----
 

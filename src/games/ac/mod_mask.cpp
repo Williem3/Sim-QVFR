@@ -30,6 +30,14 @@ void W0::mask_set(bool on, const SqvfrFocusArea& area, int32_t marginTexels) {
     ++maskGen_;
 }
 
+void W0::mask_set_visible(const float (&visible)[4]) {
+    std::lock_guard<std::mutex> guard(maskMutex_);
+    if (std::memcmp(maskVisible_, visible, sizeof(maskVisible_)) == 0)
+        return;
+    std::memcpy(maskVisible_, visible, sizeof(maskVisible_));
+    ++maskGen_;
+}
+
 void W0::mask_session_start() {
     maskDraw_.release();
     maskMeshGen_ = UINT64_MAX;
@@ -68,7 +76,7 @@ bool W0::mask_mesh(ID3D11DeviceContext* context, uint32_t w, uint32_t h) {
     {
         std::lock_guard<std::mutex> guard(maskMutex_);
         on = maskOn_;
-        area = maskArea_;
+        area = mask_area_with_visible(maskArea_, maskVisible_);
         margin = maskMargin_;
         gen = maskGen_;
     }

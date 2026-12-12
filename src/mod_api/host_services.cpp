@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <set>
@@ -906,56 +908,147 @@ int32_t host_save_region(void* context, void* texture, const int32_t rect[4], co
     }
 }
 
-// The focus mask's mesh (quad/focus_mask.h: the compositor's own shape and margin) for a mod drawing it; the first ask
-// and each changed one logged (16 a process); nothing thrown crosses the table.
-static int32_t host_focus_mask_mesh(const SqvfrHost* host, const SqvfrFocusArea* area, int32_t marginTexels, uint32_t width,
-                             uint32_t height, float* out, uint32_t capacity, double* shareSaved) {
+// The focus mask's mesh (quad/focus_mask.h: the compositor's own shape and margin) for a mod drawing it
+// (SqvfrHost::focus_mask_mesh). What the mod hands over is clamped as the core's own path does (focus_area_from: the
+// radius 0..1, an outline's radius 0) and a non-finite value is nothing to mask. The last few input sets' meshes are
+// kept (a mod's count-then-fill asks build one mesh), their share made only when asked for; a set not among them logs
+// one line (kMeshLines a process), formatted and written outside the lock. Nothing thrown crosses the table.
+namespace focus_mask_cache {
+
+constexpr size_t kSlots = 8;
+constexpr int kMeshLines = 32;
+struct Key {
+    std::string mod;
+    FocusArea area;
+    unsigned margin = 0;
+    uint32_t width = 0, height = 0;
+    bool operator==(const Key& o) const {
+        return mod == o.mod && area == o.area && margin == o.margin && width == o.width && height == o.height;
+    }
+};
+struct Slot {
+    bool used = false;
+    Key key;
+    std::shared_ptr<const std::vector<float>> mesh;
+    bool shareMade = false;
+    double share = 0;
+};
+std::mutex mutex;
+Slot slots[kSlots];
+size_t next = 0;
+int lines = 0;
+
+// The area as the core would compose it, or false for one with a non-finite value (nothing to mask).
+bool sanitize(const SqvfrFocusArea* in, uint32_t width, uint32_t height, FocusArea& a) {
+    const SqvfrFocusArea c = sqvfr::read_sized(in);
+    const auto finite = [](float v) { return std::isfinite(v); };
+    a = FocusArea();
+    a.points = std::clamp(c.points, 0, kFocusPointsMax);
+    for (int i = 0; i < 2 * a.points; ++i) {
+        if (!finite(c.point[i]))
+            return false;
+        a.point[i] = std::clamp(c.point[i], 0.0f, 1.0f);  // shares of the box
+    }
+    if (!finite(c.radius))
+        return false;
+    a.radius = a.outline() ? 0.0f : std::clamp(c.radius, 0.0f, 1.0f);
+    a.aspect = static_cast<float>(width) / static_cast<float>(height);  // square texels
+    if (in->size >= offsetof(SqvfrFocusArea, visible) + sizeof(c.visible)) {
+        for (int i = 0; i < 4; ++i) {
+            if (!finite(c.visible[i]))
+                return false;
+            a.visible[i] = std::clamp(c.visible[i], 0.0f, 1.0f);
+        }
+        if (!(a.visible[2] > a.visible[0]) || !(a.visible[3] > a.visible[1]))
+            return false;  // a box shown nowhere: nothing it could follow
+    }  // (an older struct without `visible`: the whole box shown, FocusArea's default)
+    return true;
+}
+
+}  // namespace focus_mask_cache
+
+static int32_t host_focus_mask_mesh(const SqvfrHost* host, const SqvfrFocusArea* area, int32_t marginTexels,
+                                    uint32_t width, uint32_t height, float* out, uint32_t capacity, double* shareSaved) {
+    namespace fc = focus_mask_cache;
     try {
         if (shareSaved)
             *shareSaved = 0;
         if (!area || area->size < sizeof(uint32_t) || !width || !height)
             return 0;
-        const SqvfrFocusArea c = sqvfr::read_sized(area);
-        FocusArea a;
-        for (int i = 0; i < 2 * kFocusPointsMax; ++i)
-            a.point[i] = c.point[i];
-        a.points = std::clamp(c.points, 0, kFocusPointsMax);
-        a.radius = c.radius;
-        a.aspect = static_cast<float>(width) / static_cast<float>(height);  // square texels
-        if (area->size >= offsetof(SqvfrFocusArea, visible) + sizeof(c.visible))
-            for (int i = 0; i < 4; ++i)
-                a.visible[i] = c.visible[i];  // (an older struct without it: the whole box shown, FocusArea's default)
-        const unsigned margin = static_cast<unsigned>(std::clamp(marginTexels, 0, 4096));
-        const std::vector<float> mesh = focus_mask_mesh(a, focus_mask_margin(margin, width, height));
-        const auto vertices = static_cast<int32_t>(mesh.size() / 2);
-        const double share = vertices ? focus_mask_share(a, width, height, margin) : 0.0;
+        fc::Key key;
+        key.mod = host && host->modId ? host->modId : "";
+        key.margin = static_cast<unsigned>(std::clamp(marginTexels, 0, 4096));
+        key.width = width;
+        key.height = height;
+        if (!fc::sanitize(area, width, height, key.area))
+            return 0;
+        std::shared_ptr<const std::vector<float>> mesh;
+        double share = 0;
+        bool known = false, shareKnown = false;
+        {
+            std::lock_guard<std::mutex> guard(fc::mutex);
+            for (fc::Slot& s : fc::slots)
+                if (s.used && s.key == key) {
+                    known = true;
+                    mesh = s.mesh;
+                    shareKnown = s.shareMade;
+                    share = s.share;
+                    break;
+                }
+        }
+        if (!known)
+            mesh = std::make_shared<const std::vector<float>>(
+                focus_mask_mesh(key.area, focus_mask_margin(key.margin, width, height)));
+        const auto vertices = static_cast<int32_t>(mesh->size() / 2);
+        const bool wantShare = shareSaved || !known;  // (the log line of a new set says it too)
+        if (wantShare && !shareKnown) {
+            share = vertices ? focus_mask_share(key.area, width, height, key.margin) : 0.0;
+            shareKnown = true;
+        }
         if (shareSaved)
             *shareSaved = share;
-        if (out && vertices && capacity >= mesh.size())
-            std::memcpy(out, mesh.data(), mesh.size() * sizeof(float));
-        static std::mutex said;
-        static int lines = 0;
-        static std::string last;
-        char shape[64];
-        if (a.outline())
-            std::snprintf(shape, sizeof(shape), "an outline of %d points", a.points);
-        else if (a.radius > 0)
-            std::snprintf(shape, sizeof(shape), "a box rounded %.0f%%", a.radius * 100);
-        else
-            std::snprintf(shape, sizeof(shape), "the plain box");
-        char line[384];
-        std::snprintf(line, sizeof(line),
-                      "%s%s, margin %u texels, a %ux%u focus view: %d vertices (%d triangles), %.1f%% of its texels saved%s",
-                      shape, a.clipped() ? " shown only in part (the runtime's focus region)" : "", margin, width, height,
-                      vertices, vertices / 3, 100.0 * share, vertices ? "" : " (nothing to mask)");
-        std::lock_guard<std::mutex> guard(said);
-        if (line != last && lines <= 16) {
-            last = line;
-            const char* id = host && host->modId && *host->modId ? host->modId : "a mod";
-            if (++lines <= 16)
-                logf("focus mask mesh (%s): asked for %s", id, line);
-            else
-                logf("focus mask mesh (%s): further changed asks not logged (16 said)", id);
+        if (out && vertices && capacity >= mesh->size())
+            std::memcpy(out, mesh->data(), mesh->size() * sizeof(float));
+        int line = 0;
+        {
+            std::lock_guard<std::mutex> guard(fc::mutex);
+            fc::Slot* slot = nullptr;
+            for (fc::Slot& s : fc::slots)
+                if (s.used && s.key == key)
+                    slot = &s;
+            if (!slot) {
+                slot = &fc::slots[fc::next];
+                fc::next = (fc::next + 1) % fc::kSlots;
+                slot->used = true;
+                slot->key = key;
+                slot->mesh = mesh;
+                slot->shareMade = false;
+                if (fc::lines <= fc::kMeshLines)
+                    line = ++fc::lines;
+            }
+            if (shareKnown) {
+                slot->shareMade = true;
+                slot->share = share;
+            }
+        }
+        if (line) {  // (formatted and written outside the lock)
+            const char* id = key.mod.empty() ? "a mod" : key.mod.c_str();
+            if (line > fc::kMeshLines) {
+                logf("focus mask mesh (%s): further new asks not logged (%d said)", id, fc::kMeshLines);
+            } else {
+                const FocusArea& a = key.area;
+                char shape[64];
+                if (a.outline())
+                    std::snprintf(shape, sizeof(shape), "an outline of %d points", a.points);
+                else if (a.radius > 0)
+                    std::snprintf(shape, sizeof(shape), "a box rounded %.0f%%", a.radius * 100);
+                else
+                    std::snprintf(shape, sizeof(shape), "the plain box");
+                logf("focus mask mesh (%s): asked for %s%s, margin %u texels, a %ux%u focus view: %d vertices (%d "
+                     "triangles), %.1f%% of its texels saved%s",
+                     id, shape, a.clipped() ? " shown only in part (the runtime's focus region)" : "", key.margin, width,
+                     height, vertices, vertices / 3, 100.0 * share, vertices ? "" : " (nothing to mask)");
+            }
         }
         return vertices;
     } catch (...) {

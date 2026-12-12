@@ -888,15 +888,23 @@ typedef struct SqvfrHost {
      * A core older than this has a `size` that doesn't reach it (mod.hpp's wrapper answers 0: no mesh, go on unmasked). */
 
     /* The focus mask (SqvfrMod::qvfr_set_focus_mask) as triangles, so a mod masks exactly what the compositor leaves out:
-     * the focus view's texels more than `marginTexels` outside the shape in `area` (as qvfr_set_focus_mask gave it; read
-     * as far as its `size`; its `aspect` is replaced by width / height, square texels), for a focus view of `width` x
-     * `height` texels. A triangle list, x then y per vertex, in the focus view's clip space (x right, y up, the box -1..1;
+     * the focus view's texels more than `marginTexels` outside the shape in `area`, for a focus view of `width` x
+     * `height` texels. `area`: as qvfr_set_focus_mask gave it, with the four values of the last
+     * SqvfrMod::qvfr_set_focus_visible (the part of the box the headset shows; 0 0 1 1 unless the runtime composes the
+     * views itself) copied into its `visible` first: qvfr_set_focus_mask's area always says the whole box, and a mod
+     * that leaves it so masks less than the compositor leaves out. Read as far as its `size`; clamped as the core's own
+     * (`radius` 0..1, 0 for an outline; `points` at most SQVFR_FOCUS_POINTS_MAX, each 0..1; `visible` 0..1); its
+     * `aspect` replaced by width / height (square texels); any value not finite, or a `visible` with no area: nothing
+     * to mask. A triangle list, x then y per vertex, in the focus view's clip space (x right, y up, the box -1..1;
      * points past it are the viewport's to clip): drawn into the focus viewport's depth at the nearest depth before the
-     * scene, the scene's draws skip those texels. Returns the vertices the mesh has (0: nothing to mask: the plain box, a
-     * margin past the rounding, no area or size), whatever `capacity` is; `out` (`capacity` floats, 2 per vertex) is
-     * written only when it holds them all (ask with null first). `shareSaved` (may be null): the share 0..1 of the focus
-     * view's texels the mesh covers. Any thread, never blocks; the first ask and each changed one (16 a process) log
-     * "focus mask mesh (<modId>): ...". `host` is this table. sqvfr::focus_mask_mesh (mod.hpp) wraps it. */
+     * scene, the scene's draws skip those texels. Returns the vertices the mesh has (0: nothing to mask: the plain box,
+     * a margin past the rounding, no area or size), whatever `capacity` is; `out` (`capacity` floats, 2 per vertex) is
+     * written only when it holds them all (ask with null first: the core keeps the last few meshes, so the second ask
+     * doesn't build it again). `shareSaved` (may be null; only then not worked out): the share 0..1 of the focus view's
+     * texels the mesh covers. Ask when the shape, the margin, the visible part or the focus view's size changes, and
+     * keep the mesh: not every frame. Any thread; a brief lock. A set of inputs not among the last few asked logs
+     * "focus mask mesh (<modId>): asked for ..." (32 lines a process). `host` is this table. sqvfr::focus_mask_mesh
+     * (mod.hpp) wraps it. */
     int32_t (*focus_mask_mesh)(const struct SqvfrHost* host, const SqvfrFocusArea* area, int32_t marginTexels,
                                uint32_t width, uint32_t height, float* out, uint32_t capacity, double* shareSaved);
 } SqvfrHost;

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -3075,6 +3076,94 @@ void host_focus_mask_mesh() {
     older.visible[2] = older.visible[3] = 0;
     check(sqvfr::focus_mask_mesh(&h, older, margin, W, H, got, nullptr) == n && got == want,
           "focus_mask_mesh: an older area struct (no `visible`) masks as the whole box shown");
+    // What a mod hands over, clamped as the core's own path does (focus_area_from), each against the core's mesh.
+    const auto core_mesh = [&](simqvfr::FocusArea a, uint32_t w, uint32_t hh, unsigned m) {
+        a.aspect = static_cast<float>(w) / static_cast<float>(hh);
+        return simqvfr::focus_mask_mesh(a, simqvfr::focus_mask_margin(m, w, hh));
+    };
+    {
+        SqvfrFocusArea big = rounded;
+        big.radius = 1.5f;
+        simqvfr::FocusArea one;
+        one.radius = 1.0f;
+        SqvfrFocusArea negative = rounded;
+        negative.radius = -0.2f;
+        SqvfrFocusArea nan = rounded;
+        nan.radius = std::nanf("");
+        SqvfrFocusArea inf = rounded;
+        inf.visible[2] = HUGE_VALF;
+        SqvfrFocusArea nowhere = rounded;
+        nowhere.visible[2] = 0;
+        check(sqvfr::focus_mask_mesh(&h, big, margin, W, H, got, nullptr) > 0 && got == core_mesh(one, W, H, margin) &&
+                  sqvfr::focus_mask_mesh(&h, negative, margin, W, H, got, nullptr) == 0 &&
+                  sqvfr::focus_mask_mesh(&h, nan, margin, W, H, got, nullptr) == 0 &&
+                  sqvfr::focus_mask_mesh(&h, inf, margin, W, H, got, nullptr) == 0 &&
+                  sqvfr::focus_mask_mesh(&h, nowhere, margin, W, H, got, nullptr) == 0,
+              "focus_mask_mesh: a radius past 1 is 1 (no corner past the box), below 0 none; a non-finite value or a "
+              "box shown nowhere: nothing to mask");
+        // An outline (a trapezoid narrower at the top), its points past the box clamped, too many points cut to the
+        // most allowed; a radius given with it ignored, as the compositor does.
+        simqvfr::FocusArea trap;
+        const float pts[8] = {0.2f, 0, 0.8f, 0, 1, 1, 0, 1};
+        std::memcpy(trap.point, pts, sizeof(pts));
+        trap.points = 4;
+        SqvfrFocusArea outline = rounded;
+        std::memcpy(outline.point, pts, sizeof(pts));
+        outline.points = 4;
+        outline.radius = 0.7f;
+        const bool outlineOk = sqvfr::focus_mask_mesh(&h, outline, margin, W, H, got, nullptr) > 0 &&
+                               got == core_mesh(trap, W, H, margin);
+        SqvfrFocusArea past = outline;
+        past.point[4] = 1.4f;   // x 1.4 -> 1
+        past.point[7] = -0.3f;  // (the last point's y) -> 0 ... as the core's area with those values clamped
+        simqvfr::FocusArea pastCore = trap;
+        pastCore.point[4] = 1.0f;
+        pastCore.point[7] = 0.0f;
+        const bool pastOk = sqvfr::focus_mask_mesh(&h, past, margin, W, H, got, nullptr) > 0 &&
+                            got == core_mesh(pastCore, W, H, margin);
+        SqvfrFocusArea many = outline;
+        many.points = 40;
+        simqvfr::FocusArea tenCore = trap;
+        tenCore.points = simqvfr::kFocusPointsMax;  // (the rest of the points 0,0: as the mod's struct has them)
+        const bool manyOk = sqvfr::focus_mask_mesh(&h, many, margin, W, H, got, nullptr) == core_mesh(tenCore, W, H, margin).size() / 2;
+        check(outlineOk && pastOk && manyOk,
+              "focus_mask_mesh: an outline as the core's (its radius ignored), points past the box clamped to it, too "
+              "many points cut to SQVFR_FOCUS_POINTS_MAX");
+        // A clipped `visible` (the runtime shows the box's left 80%), and a focus view taller than wide (aspect < 1).
+        SqvfrFocusArea clipped = rounded;
+        clipped.visible[2] = 0.8f;
+        simqvfr::FocusArea clippedCore = core;
+        clippedCore.visible[2] = 0.8f;
+        double clippedShare = 0;
+        const bool clipOk = sqvfr::focus_mask_mesh(&h, clipped, margin, W, H, got, &clippedShare) > n &&
+                            got == core_mesh(clippedCore, W, H, margin) && clippedShare > share + 0.15;
+        const bool tallOk = sqvfr::focus_mask_mesh(&h, rounded, margin, 600, 900, got, nullptr) > 0 &&
+                            got == core_mesh(core, 600, 900, margin);
+        check(clipOk && tallOk, "focus_mask_mesh: a clipped visible part masked past it; a focus view taller than wide");
+    }
+    // The log: a set of inputs asked again (a mod's count-then-fill, or two asks alternating) logs once.
+    {
+        SqvfrHost mine = h;
+        static const std::string id = "masklogtest" + std::to_string(GetTickCount64());  // (this run's lines only)
+        mine.modId = id.c_str();
+        SqvfrFocusArea a1 = rounded, a2 = rounded;
+        a1.radius = 0.31f;
+        a2.radius = 0.32f;
+        for (int i = 0; i < 4; ++i) {
+            sqvfr::focus_mask_mesh(&mine, a1, 8, 640, 480, got, nullptr);
+            sqvfr::focus_mask_mesh(&mine, a2, 0, 640, 480, got, nullptr);
+        }
+        std::ifstream in(simqvfr::log_file(), std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        size_t count = 0;
+        const std::string tag = "focus mask mesh (" + id + ")";
+        for (size_t at = text.find(tag); at != std::string::npos; at = text.find(tag, at + 1))
+            ++count;
+        char logWhat[160];
+        std::snprintf(logWhat, sizeof(logWhat), "focus_mask_mesh: two input sets asked alternately four times: %zu lines (2 "
+                      "wanted)", count);
+        check(count == 2, logWhat);
+    }
     SqvfrHost oldCore = h;
     oldCore.size = static_cast<uint32_t>(offsetof(SqvfrHost, focus_mask_mesh));
     got.assign(3, 1.0f);
