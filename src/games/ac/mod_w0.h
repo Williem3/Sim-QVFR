@@ -1187,6 +1187,7 @@ private:
     uint64_t costCpuMark_ = 0;  // the render thread's user + kernel time (100 ns) at the last frame's end
     int64_t costWallMark_ = 0;  // QueryPerformanceCounter then
     uint64_t costWritten_ = 0;  // stock: the frames written to kStockFile last
+    uint32_t costEyeW_ = 0, costEyeH_ = 0;  // the eye's scene target as the game bound it (the eye size drawn)
     GateSweep gateSweep_;
     uint64_t w5EyeAloneAfter_ = 0, w5EyeAloneFrame_ = UINT64_MAX;  // the refusal: frames with a draw for the eye alone
     std::atomic<bool> offTestDue_{false};

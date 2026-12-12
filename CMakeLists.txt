@@ -1322,6 +1322,15 @@ add_dependencies(ac_off_warp_test sim_qvfr_ac)
 target_include_directories(ac_off_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_off_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_off_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# ... and as a real off-test launch goes: the core skips the mod's qvfr_start (xr_layer.cpp), the mod hears only
+# instance_created, views_offered and the sessions; the stock numbers must still be timed and written.
+sim_qvfr_test(ac_off_skip_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_off_skip_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_OFF_TEST=1
+  SQVFR_AC_OFF_TEST_CORE_SKIP=1 UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_off_skip_warp_test sim_qvfr_ac)
+target_include_directories(ac_off_skip_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_off_skip_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_off_skip_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # Stage W4 (mod 0.7.0): W4's pure parts (tests/ac_w4_test.cpp): the shaders' names and roles (ac_w4_shaders), the
 # chain's rule, the probe's maps, the replay check's rule, the split and the verdict.
 sim_qvfr_test(ac_w4_test tests/ac_w4_test.cpp)
@@ -1981,7 +1990,7 @@ set(SIM_QVFR_GPU_TESTS
   ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test
   ac_layout_probe_warp_test ac_w3b_warp_test
   # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
-  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test)
+  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test ac_off_skip_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

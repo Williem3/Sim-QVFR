@@ -182,16 +182,23 @@ struct GateCost {
     double cpuMs = 0;    // the render thread's CPU a frame
     double fps = 0;
     uint64_t frames = 0, gpuFrames = 0;
-    uint32_t eyeW = 0, eyeH = 0;    // the eye as the game drew it (stock: the full offered size; QVFR: the periphery's)
+    uint32_t eyeW = 0, eyeH = 0;    // the eye as the game drew it (its scene target's size; the offered size until seen)
+    uint32_t offeredW = 0, offeredH = 0;  // the eye size the layer offered the game
     uint32_t focusW = 0, focusH = 0;  // QVFR: the focus view
+    // QVFR: the eye a stock launch should draw at these settings (the offered periphery over its scale of the native
+    // eye, the FOV crop kept: the layout of qvfr_start); 0: not known. A stock launch can't know it (the core skips the
+    // mod's start there: no layout reaches the mod).
+    uint32_t nativeW = 0, nativeH = 0;
 };
 
 inline constexpr const char* kStockFile = "ac-stock-cost.txt";
+inline constexpr double kStockEyeTolerance = 0.97;  // the stock eye at least this share of the native one, each way
 
 inline std::string stock_text(const GateCost& c) {
-    return printf_string("gpu_ms=%.4f\ncpu_ms=%.4f\nfps=%.3f\nframes=%llu\ngpu_frames=%llu\neye_w=%u\neye_h=%u\n", c.gpuMs,
-                         c.cpuMs, c.fps, static_cast<unsigned long long>(c.frames),
-                         static_cast<unsigned long long>(c.gpuFrames), c.eyeW, c.eyeH);
+    return printf_string("gpu_ms=%.4f\ncpu_ms=%.4f\nfps=%.3f\nframes=%llu\ngpu_frames=%llu\neye_w=%u\neye_h=%u\n"
+                         "offered_w=%u\noffered_h=%u\n",
+                         c.gpuMs, c.cpuMs, c.fps, static_cast<unsigned long long>(c.frames),
+                         static_cast<unsigned long long>(c.gpuFrames), c.eyeW, c.eyeH, c.offeredW, c.offeredH);
 }
 inline GateCost stock_parse(const std::string& text) {
     GateCost c;
@@ -222,6 +229,10 @@ inline GateCost stock_parse(const std::string& text) {
             c.eyeW = static_cast<uint32_t>(v);
         else if (k == "eye_h")
             c.eyeH = static_cast<uint32_t>(v);
+        else if (k == "offered_w")
+            c.offeredW = static_cast<uint32_t>(v);
+        else if (k == "offered_h")
+            c.offeredH = static_cast<uint32_t>(v);
     }
     c.valid = got == 7 && c.frames > 0;
     return c;
@@ -237,13 +248,19 @@ inline std::string gate_cost(const GateCost& q, const GateCost& stock, const std
         failed += std::string(failed.empty() ? "" : "; ") + "the stock launch timed no GPU frame";
     if (q.valid && !q.gpuFrames)
         failed += std::string(failed.empty() ? "" : "; ") + "no GPU frame timed this session";
+    if (stock.valid && q.nativeW && q.nativeH &&
+        (stock.eyeW < kStockEyeTolerance * q.nativeW || stock.eyeH < kStockEyeTolerance * q.nativeH))
+        failed += std::string(failed.empty() ? "" : "; ") +
+                  printf_string("the stock launch drew its eyes at %ux%u, under the %ux%u the headset's native eye gives at "
+                                "these settings (an eye_scale under 100 in the off launch?): not the stock game's cost",
+                                stock.eyeW, stock.eyeH, q.nativeW, q.nativeH);
     pass = failed.empty();
     return printf_string("ac gate cost: gpu_ms=%.3f stock_gpu_ms=%.3f cpu_ms=%.3f stock_cpu_ms=%.3f fps=%.1f "
-                         "stock_fps=%.1f extra_gpu_ms=%.3f eye=%ux%u stock_eye=%ux%u focus=%ux%u gpu_frames=%llu "
+                         "stock_fps=%.1f extra_gpu_ms=%.3f eye=%ux%u stock_eye=%ux%u native=%ux%u focus=%ux%u gpu_frames=%llu "
                          "stock_gpu_frames=%llu (gpu: the eyes' scene parts, both eyes, D3D11 timestamps; extra_gpu_ms: "
                          "the mod's own work outside them, QVFR only; cpu: the render thread a frame, GetThreadTimes) -> %s",
                          q.gpuMs, stock.gpuMs, q.cpuMs, stock.cpuMs, q.fps, stock.fps, q.extraGpuMs, q.eyeW, q.eyeH,
-                         stock.eyeW, stock.eyeH, q.focusW, q.focusH, static_cast<unsigned long long>(q.gpuFrames),
+                         stock.eyeW, stock.eyeH, q.nativeW, q.nativeH, q.focusW, q.focusH, static_cast<unsigned long long>(q.gpuFrames),
                          static_cast<unsigned long long>(stock.gpuFrames),
                          pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
 }

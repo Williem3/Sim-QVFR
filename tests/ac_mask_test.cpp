@@ -392,8 +392,26 @@ void gate_lines() {
     l = gate_cost(q, back, "read from x", pass);
     check(pass && has(l, "ac gate cost: gpu_ms=4.100 stock_gpu_ms=6.500 cpu_ms=4.250 stock_cpu_ms=4.250 fps=90.0 "
                          "stock_fps=90.0") &&
-              has(l, "eye=1008x1104 stock_eye=2016x2208 focus=806x772") && has(l, "-> PASS"),
+              has(l, "eye=1008x1104 stock_eye=2016x2208 native=0x0 focus=806x772") && has(l, "-> PASS"),
           l.c_str());
+    // The stock eye against the native one the QVFR launch knows (offered over its periphery scale): an off launch with
+    // eye_scale 50 drew half of it, not the stock game.
+    q.nativeW = 2016;
+    q.nativeH = 2208;
+    l = gate_cost(q, back, "read from x", pass);
+    check(pass && has(l, "native=2016x2208"), l.c_str());
+    GateCost half = back;
+    half.eyeW = 1008;
+    half.eyeH = 1104;
+    l = gate_cost(q, half, "read from x", pass);
+    check(!pass && has(l, "stock_eye=1008x1104") && has(l, "CHECK (the stock launch drew its eyes at 1008x1104, under the "
+                                                          "2016x2208"),
+          l.c_str());
+    GateCost withOffered = stock;
+    withOffered.offeredW = 2016;
+    withOffered.offeredH = 2208;
+    const GateCost back2 = stock_parse(stock_text(withOffered));
+    check(back2.offeredW == 2016 && back2.offeredH == 2208, "cost: the offered size kept in the stock file");
     l = gate_cost(q, GateCost(), "read from C:\\logs\\ac-stock-cost.txt: none", pass);
     check(!pass && has(l, "CHECK (no stock numbers (read from"), l.c_str());
 }

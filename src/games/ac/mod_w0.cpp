@@ -276,6 +276,7 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     costCpuMark_ = 0;
     costWallMark_ = 0;
     costWritten_ = 0;
+    costEyeW_ = costEyeH_ = 0;
     gateSweep_ = GateSweep();
     w5EyeAloneAfter_ = 0;
     w5EyeAloneFrame_ = UINT64_MAX;
@@ -908,6 +909,8 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     tracker_.bind(kind, {colour.format, colours, dsv != nullptr});
     w1_targets(count, rtvs, dsv, kind);
     if (kind == BindKind::Scene) {
+        costEyeW_ = boundW_;  // (0.9.4: the eye size drawn, for the cost's lines)
+        costEyeH_ = boundH_;
         if (boundResource_ != sceneResource_ || !sceneWide_.known) {
             sceneResource_ = boundResource_;
             sceneWide_ = widened_of(sceneResource_);

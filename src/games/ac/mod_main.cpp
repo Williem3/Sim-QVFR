@@ -226,6 +226,10 @@ public:
     void instance_created(const wchar_t* ini, const wchar_t* mode) override {
         safely(host_, "instance_created", [&] {
             configure();
+            // 0.9.4, the off test ([experiment] qvfr_off_test=1): the core skips the mod's qvfr_start then (xr_layer.cpp:
+            // "QVFR's start skipped"), so the stock measure is entered here, at xrCreateInstance, as in qvfr_start.
+            if (core_has_w0(host_) && sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_START))
+                enter_stock("at xrCreateInstance");
             install_multi_view(ini);
             std::string at;
             for (uint64_t n : probe_.at_pending())
@@ -257,10 +261,7 @@ public:
             // doesn't know; the game draws as stock, and W0 only times it (the cost's stock numbers, mod_gate_logic.h).
             if (sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_START)) {
                 ok = false;
-                w0_.measure_stock();
-                log("ac: QVFR not started: the off test ([experiment] qvfr_off_test=1): the game renders as without "
-                    "Sim-QVFR; its eyes' scene parts and render thread timed for the cost's stock numbers");
-                sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_GAME_BUILD, "ac: forced by [experiment] qvfr_off_test=1");
+                enter_stock("at qvfr_start");
                 return;
             }
             // 0.9.0: the setups this mod can't run on refuse QVFR here, before the layer offers a size: the game then
@@ -460,6 +461,16 @@ private:
         w0_.configure_w1(acmod::w1_settings(w1On, toggle("ac_w1_instancing"), toggle("ac_w1_ab"),
                                             toggle("ac_w1_views_per_draw"), toggle("ac_w1_pixel_twins")));
     }
+    // The off test's stock measure (W0 only observing the game as stock), once a launch, wherever it is first seen.
+    void enter_stock(const char* where) {
+        if (w0_.stock())
+            return;
+        w0_.measure_stock();
+        log(std::string("ac: QVFR not started: the off test ([experiment] qvfr_off_test=1), seen ") + where +
+            ": the game renders as without Sim-QVFR; its eyes' scene parts and render thread timed for the cost's stock "
+            "numbers");
+        sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_GAME_BUILD, "ac: forced by [experiment] qvfr_off_test=1");
+    }
     int toggle(const char* key) const {
         std::string v;
         if (sqvfr::setting(host_, key, v) && (v == "1" || v == "0"))
@@ -473,8 +484,8 @@ private:
     // MS-dims twins on, and every shader it sees made marked (SQVFR_MVS_MARK_SEEN: an unmarked one was made before the
     // adoption, W0's asked-size copies serve it). W0 binds none of the scene twins.
     void install_multi_view(const wchar_t* ini) {
-        if (mvsInstalled_ || mvsTried_ || !core_has_w0(host_) || !host_->multi_view_shaders_install)
-            return;
+        if (mvsInstalled_ || mvsTried_ || !core_has_w0(host_) || !host_->multi_view_shaders_install || w0_.stock())
+            return;  // (0.9.4: none in the off test: the game as stock)
         mvsTried_ = true;
         const bool slots = sqvfr::multi_view_shaders_slots(host_, kVertexRemapSlot, kPixelRemapSlot);
         if (host_->multi_view_shaders_option) {

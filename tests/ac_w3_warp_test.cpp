@@ -369,7 +369,14 @@ int SIM_QVFR_TEST_MAIN() {
         s0.layout = simqvfr::views4_layout(0.5, 0.35, 0.35);
         s0.focusFraction = s0.focusFractionY = 0.35;
         s0.ini = ini.c_str();
+#ifdef SQVFR_AC_OFF_TEST_CORE_SKIP
+        // As a real launch: the core skips the game's qvfr_start under qvfr_off_test=1 (xr_layer.cpp, "QVFR's start
+        // skipped") and says "qvfr off" itself; the mod hears only instance_created, views_offered, the sessions.
+        simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
+        (void)s0;
+#else
         check(!a->qvfr_start(s0), "the off test: QVFR refused at the start");
+#endif
         const UINT SW = 800, SH = 640;
         a->views_offered(SW, SH);
         const SqvfrHost& h0 = simqvfr::mod_api::host_table();
@@ -407,8 +414,10 @@ int SIM_QVFR_TEST_MAIN() {
         check(has0("qvfr off: "), "the off test: the core's \"qvfr off: \" line (the notice)");
         check(at != std::string::npos && has0("written to") && !has0("W2 on (ac_w2 1, session"),
               "the off test: the stock numbers written, no focus view");
-        check(stock.valid && stock.gpuFrames > 0 && stock.eyeW == SW && stock.eyeH == SH && stock.cpuMs > 0,
-              "the off test: the stock numbers' file read back (GPU frames timed, the full eye size)");
+        check(stock.valid && stock.gpuFrames > 0 && stock.eyeW == SW && stock.eyeH == SH && stock.offeredW == SW &&
+                  stock.cpuMs > 0,
+              "the off test: the stock numbers' file read back (GPU frames timed, the eye drawn and offered)");
+        check(has0("the eye drawn 800x640 (offered 800x640"), "the off test: the stock line names the eye drawn");
         DeleteFileW(file.c_str());
         simqvfr::games::qvfr_off_test_set_for_tests(0);
         simqvfr::games::qvfr_off_reset_for_tests();

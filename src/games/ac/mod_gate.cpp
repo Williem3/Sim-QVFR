@@ -190,9 +190,16 @@ GateCost W0::cost_now() const {
     c.cpuMs = costC_.frames ? costC_.cpuMs / static_cast<double>(costC_.frames) : 0;
     c.fps = costC_.wallMs > 0 ? 1000.0 * static_cast<double>(costC_.frames) / costC_.wallMs : 0;
     c.gpuMs = costC_.gpuFrames ? costC_.gpuMs / static_cast<double>(costC_.gpuFrames) : 0;
-    c.eyeW = offeredW_.load();
-    c.eyeH = offeredH_.load();
+    c.offeredW = offeredW_.load();
+    c.offeredH = offeredH_.load();
+    c.eyeW = costEyeW_ ? costEyeW_ : c.offeredW;
+    c.eyeH = costEyeH_ ? costEyeH_ : c.offeredH;
     if (!stock_.load()) {
+        // The eye a stock launch draws at these settings: the offered periphery over its scale of the native eye.
+        if (layoutKnown_ && layout_.outer > 0) {
+            c.nativeW = static_cast<uint32_t>(c.offeredW / layout_.outer + 0.5);
+            c.nativeH = static_cast<uint32_t>(c.offeredH / layout_.outer + 0.5);
+        }
         c.extraGpuMs = (w2c_.gpuTransferFrames ? w2c_.gpuTransfer / static_cast<double>(w2c_.gpuTransferFrames) : 0) +
                        (w4c_.gpuFrames ? w4c_.gpuMs / static_cast<double>(w4c_.gpuFrames) : 0);
         c.focusW = w3LastW_ ? w3LastW_ : room_.focusW;
@@ -209,11 +216,12 @@ void W0::stock_write() {
     out << stock_text(c);
     const bool ok = static_cast<bool>(out);
     log(printf_string("stock cost (session %u, the off test: the game as stock): the eyes' scene parts %.3f ms on the GPU "
-                      "(%llu timed frames), the render thread %.3f ms CPU a frame, %.1f fps over %llu frames, the eye "
-                      "%ux%u; %s %s",
+                      "(%llu timed frames), the render thread %.3f ms CPU a frame, %.1f fps over %llu frames, the eye drawn "
+                      "%ux%u (offered %ux%u; the native eye isn't known to a mod with QVFR off: the QVFR launch's cost "
+                      "line judges it); %s %s",
                       sessions_, c.gpuMs, static_cast<unsigned long long>(c.gpuFrames), c.cpuMs, c.fps,
-                      static_cast<unsigned long long>(c.frames), c.eyeW, c.eyeH, ok ? "written to" : "NOT written to",
-                      narrow(path).c_str()));
+                      static_cast<unsigned long long>(c.frames), c.eyeW, c.eyeH, c.offeredW, c.offeredH,
+                      ok ? "written to" : "NOT written to", narrow(path).c_str()));
 }
 
 // ---- The gate's lines, at the end of a session that drew ----
