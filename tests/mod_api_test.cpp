@@ -3256,6 +3256,23 @@ void host_vectors_older_mod() {
     check(ok && out.headRemoved == 1 && out.headBox == 1,
           "vectors_make control: the whole struct with the options on takes the head out (the size is what decided)");
 
+    // A view struct cut before the GPU cameras (garbage past its size: a camera buffer that isn't one, a post-projection
+    // that isn't finite) is made from its matrices as numbers, as before them. Control: the same garbage within the
+    // size is read (the non-finite post-projection refused).
+    SqvfrVectorsView beforeGpu = in;
+    beforeGpu.size = static_cast<uint32_t>(offsetof(SqvfrVectorsView, cameraBuffer));
+    beforeGpu.cameraBuffer = &beforeGpu;  // (not a COM object: reading it would crash)
+    beforeGpu.projectionForward = 7;
+    for (double& v : beforeGpu.postProjection) v = std::nan("");
+    simqvfr::vectors::frame_ended();
+    out = sqvfr::sized<SqvfrVectorsOut>();
+    const bool cutMade = h.vectors_make(&h, context.Get(), &beforeGpu, &out) == 1 && out.width == W;
+    SqvfrVectorsView wholeNaN = in;
+    for (double& v : wholeNaN.postProjection) v = std::nan("");
+    check(cutMade && h.vectors_make(&h, context.Get(), &wholeNaN, &out) == 0,
+          "vectors_make: a view struct cut before the GPU cameras is made from its numbers; control: within the size, "
+          "a non-finite post-projection is refused");
+
     // An out struct cut before `headBox`: written only as far as its size.
     struct Padded {
         SqvfrVectorsOut out;

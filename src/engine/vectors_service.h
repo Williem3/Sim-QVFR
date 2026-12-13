@@ -25,6 +25,10 @@ int32_t make(const char* modId, void* context, const SqvfrVectorsView* in, Sqvfr
 // [experiment] vectors_service_log=1: a line every 90 calls per view and purpose (off by default).
 void set_verbose(bool on);
 
+// The GPU cameras' shader bytecode compiled (started now if it wasn't), waiting up to `ms`: true when it is ready.
+// For the tests: in a game the first call that hands buffers starts it and is refused until it is done.
+bool gpu_shaders_wait(unsigned ms);
+
 // The session's end: every texture, shader and pose let go (results handed out are invalid from here on).
 void session_ended();
 

@@ -694,6 +694,10 @@ enum {
     SQVFR_VECTORS_FRAMEGEN = 0, /* for SqvfrMod::framegen_view */
     SQVFR_VECTORS_UPSCALER = 1  /* for an upscaler (with the head's motion in, as DLSS and FSR take them) */
 };
+/* SqvfrVectorsView::cameraLayout bits. */
+enum {
+    SQVFR_VECTORS_CAMERA_COLUMN_MAJOR = 1 /* the buffer's matrices are stored column-major (transposed) */
+};
 
 typedef struct SqvfrVectorsView {
     uint32_t size;
@@ -716,6 +720,30 @@ typedef struct SqvfrVectorsView {
     int32_t headBoxOn;
     float headBox[6]; /* left, right, down, up, front, back of the eye's position, metres */
     int32_t removeHead;
+    /* Cameras on the GPU (all 0 or null: the matrices above, as numbers). For a game whose camera exists only on the
+     * GPU (it writes its camera through write-only mapped memory, so a mod reads it back only frames late):
+     * `cameraBuffer` an ID3D11Buffer* (a constant buffer, at most 16384 bytes) holding this view's camera as it was at
+     * the view's draw: the game's buffer if it holds this view's camera now, else the mod's GPU copy of it made at the
+     * draw (a buffer the game rewrites per eye holds another view's camera by the time of the call).
+     * `cameraBufferBefore` the same for the frame before; null: the core keeps its own GPU copy of the `cameraBuffer`
+     * of this view and purpose's call in the frame before (none after a gap or at the first call: this frame's camera
+     * stands for both). `viewOffset`, `projectionOffset`: byte offsets of the two 4x4 float matrices in the buffers
+     * (multiples of 16); `cameraLayout` SQVFR_VECTORS_CAMERA_* bits. With `cameraBuffer` set, `viewMatrix`,
+     * `projection` and their frame before's twins aren't read: the core does the matrix work on the GPU and never maps
+     * or reads the buffers back. `projectionForward`: what the head's options need of the projection and the core can't
+     * read: 1 for w = z, -1 for w = -z, 0 unknown (the head's options stay off).
+     * `postProjection`, `postProjectionBefore` (either path; all zero reads as identity): a matrix applied after the
+     * projection, clip' = clip x postProjection (a focus view drawn through a remap of its eye's clip hands the remap
+     * here). With cameras on the GPU a focus view's head is its eye's: hand a focus view drawn through its eye's clip
+     * remap its remap in `postProjection`; a focus camera turned against its eye needs its matrices as numbers. */
+    void* cameraBuffer;
+    void* cameraBufferBefore;
+    uint32_t viewOffset;
+    uint32_t projectionOffset;
+    uint32_t cameraLayout;
+    int32_t projectionForward;
+    double postProjection[16];
+    double postProjectionBefore[16];
 } SqvfrVectorsView;
 
 /* What vectors_make made (an out struct: its `size` set by the mod). `motion` an ID3D11ShaderResourceView* of the

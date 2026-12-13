@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -29,12 +31,24 @@ using Microsoft::WRL::ComPtr;
 // One full-screen triangle; each pixel's depth read from the mod's texture at the view's rect and its vector made as
 // the DLSS views module's vectors shader makes it (dlss_views_shaders.h kVectorsShader: through this frame's clip as
 // drawn, into the frame before's without jitter, less where the pixel is now without jitter), plus the head's box and
-// removal.
+// removal. GPU_CAMERA: the cameras are read from constant buffers on the GPU and the three matrices made in the vertex
+// shader (once a vertex, three a draw; no extra pass or resource), handed down uninterpolated. The world's path is made
+// camera-relative there (inverse(view) x view before first, then the projections), so the large world translations
+// cancel before they meet the projections.
 constexpr char kShader[] = R"(
 cbuffer C : register(b0) {
+#ifdef GPU_CAMERA
+    row_major float4x4 postNow;    // clip' = clip x post, this frame's (identity for none)
+    row_major float4x4 postBefore; // the frame before's
+    row_major float4x4 headRel;    // inverse(head view now) x head view before: the tracking space's path
+    row_major float4x4 headInv;    // inverse(head view now): view space -> tracking space
+    float4 cam;                    // float4 indices: this frame's view, projection; the frame before's view, projection
+    float4 camFlags;               // x: 1 the matrices stored column-major
+#else
     row_major float4x4 R;   // this frame's clip as drawn -> the frame before's without jitter, through the world
     row_major float4x4 R2;  // the same through the tracking space (the head's motion alone)
     row_major float4x4 T;   // this frame's clip as drawn -> the tracking space
+#endif
     float4 js;              // this frame's clip shift x, y; the view's width, height
     float4 origin;          // the view's top-left in the depth; z: the head's box on; w: the head's motion taken out
     float4 head;            // the eye's position in the tracking space
@@ -42,10 +56,6 @@ cbuffer C : register(b0) {
     float4 boxMax;
 };
 Texture2D<float> depthIn : register(t0);
-float4 vs(uint id : SV_VertexID) : SV_Position {
-    float2 uv = float2((id << 1) & 2, id & 2);
-    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
-}
 float2 to_before(float4 before, float2 ndc) {
     return before.w > 1e-6 ? (before.xy / before.w - (ndc - js.xy)) * float2(0.5 * js.z, -0.5 * js.w) : float2(0, 0);
 }
@@ -53,7 +63,7 @@ struct Out {
     float depth : SV_Target0;
     float2 motion : SV_Target1;
 };
-Out ps(float4 pos : SV_Position) {
+Out vectors(float4 pos, float4x4 R, float4x4 R2, float4x4 T, bool valid) {
     int2 p = int2(pos.xy) + int2(origin.xy);
     float d = depthIn.Load(int3(p, 0));
     float2 ndc = float2(pos.x / js.z * 2 - 1, 1 - pos.y / js.w * 2);
@@ -71,9 +81,90 @@ Out ps(float4 pos : SV_Position) {
         v -= to_before(mul(c, R2), ndc);
     Out o;
     o.depth = d;
-    o.motion = v;
+    o.motion = valid ? v : float2(0, 0);
     return o;
 }
+#ifdef GPU_CAMERA
+cbuffer Now : register(b1) { float4 camNow[1024]; };  // (kCameraBufferMax / 16)
+cbuffer Before : register(b2) { float4 camBefore[1024]; };
+float4x4 stored(float4 a, float4 b, float4 c, float4 d) {
+    float4x4 m = float4x4(a, b, c, d);
+    return camFlags.x > 0 ? transpose(m) : m;
+}
+float4x4 now_at(uint i) { return stored(camNow[i], camNow[i + 1], camNow[i + 2], camNow[i + 3]); }
+float4x4 before_at(uint i) { return stored(camBefore[i], camBefore[i + 1], camBefore[i + 2], camBefore[i + 3]); }
+// The inverse by cofactors; `ok` false for a matrix that has none.
+float4x4 inverse4(float4x4 m, out bool ok) {
+    float a00 = m[0][0], a01 = m[0][1], a02 = m[0][2], a03 = m[0][3];
+    float a10 = m[1][0], a11 = m[1][1], a12 = m[1][2], a13 = m[1][3];
+    float a20 = m[2][0], a21 = m[2][1], a22 = m[2][2], a23 = m[2][3];
+    float a30 = m[3][0], a31 = m[3][1], a32 = m[3][2], a33 = m[3][3];
+    float b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10, b02 = a00 * a13 - a03 * a10;
+    float b03 = a01 * a12 - a02 * a11, b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12;
+    float b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30, b08 = a20 * a33 - a23 * a30;
+    float b09 = a21 * a32 - a22 * a31, b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
+    float det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    ok = abs(det) > 1e-30 && det == det;
+    float k = ok ? 1 / det : 0;
+    float4x4 r;
+    r[0] = float4(a11 * b11 - a12 * b10 + a13 * b09, a02 * b10 - a01 * b11 - a03 * b09,
+                  a31 * b05 - a32 * b04 + a33 * b03, a22 * b04 - a21 * b05 - a23 * b03);
+    r[1] = float4(a12 * b08 - a10 * b11 - a13 * b07, a00 * b11 - a02 * b08 + a03 * b07,
+                  a32 * b02 - a30 * b05 - a33 * b01, a20 * b05 - a22 * b02 + a23 * b01);
+    r[2] = float4(a10 * b10 - a11 * b08 + a13 * b06, a01 * b08 - a00 * b10 - a03 * b06,
+                  a30 * b04 - a31 * b02 + a33 * b00, a21 * b02 - a20 * b04 - a23 * b00);
+    r[3] = float4(a11 * b07 - a10 * b09 - a12 * b06, a00 * b09 - a01 * b07 + a02 * b06,
+                  a31 * b01 - a30 * b03 - a32 * b00, a20 * b03 - a21 * b01 + a22 * b00);
+    return r * k;
+}
+struct VOut {
+    float4 pos : SV_Position;
+    nointerpolation float4 r0 : R0;
+    nointerpolation float4 r1 : R1;
+    nointerpolation float4 r2 : R2;
+    nointerpolation float4 r3 : R3;
+    nointerpolation float4 h0 : H0;
+    nointerpolation float4 h1 : H1;
+    nointerpolation float4 h2 : H2;
+    nointerpolation float4 h3 : H3;
+    nointerpolation float4 t0 : T0;
+    nointerpolation float4 t1 : T1;
+    nointerpolation float4 t2 : T2;
+    nointerpolation float4 t3 : T3;
+    nointerpolation float valid : V0;
+};
+VOut vs(uint id : SV_VertexID) {
+    VOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    float4x4 V = now_at((uint)cam.x), P = now_at((uint)cam.y);
+    float4x4 Vb = before_at((uint)cam.z), Pb = before_at((uint)cam.w);
+    float4x4 S = float4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, js.x, js.y, 0, 1);
+    bool okP, okV;
+    // inverse(view x projection x post x shift) = inverse(projection x post x shift) x inverse(view).
+    float4x4 invP = inverse4(mul(mul(P, postNow), S), okP);
+    float4x4 invV = inverse4(V, okV);
+    float4x4 before = mul(Pb, postBefore);
+    float4x4 R = mul(mul(invP, mul(invV, Vb)), before);
+    float4x4 R2 = mul(mul(invP, headRel), before);
+    float4x4 T = mul(invP, headInv);
+    o.r0 = R[0], o.r1 = R[1], o.r2 = R[2], o.r3 = R[3];
+    o.h0 = R2[0], o.h1 = R2[1], o.h2 = R2[2], o.h3 = R2[3];
+    o.t0 = T[0], o.t1 = T[1], o.t2 = T[2], o.t3 = T[3];
+    o.valid = okP && okV ? 1 : 0;
+    return o;
+}
+Out ps(VOut i) {
+    return vectors(i.pos, float4x4(i.r0, i.r1, i.r2, i.r3), float4x4(i.h0, i.h1, i.h2, i.h3),
+                   float4x4(i.t0, i.t1, i.t2, i.t3), i.valid > 0.5);
+}
+#else
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+Out ps(float4 pos : SV_Position) { return vectors(pos, R, R2, T, true); }
+#endif
 )";
 
 struct Constants {
@@ -81,11 +172,20 @@ struct Constants {
     float js[4], origin[4], head[4], boxMin[4], boxMax[4];
 };
 static_assert(sizeof(Constants) % 16 == 0, "a constant buffer is whole float4s");
+// The GPU cameras' constants (kShader with GPU_CAMERA).
+struct GpuConstants {
+    float post[16], postBefore[16], headRel[16], headInv[16];
+    float cam[4], camFlags[4];
+    float js[4], origin[4], head[4], boxMin[4], boxMax[4];
+};
+static_assert(sizeof(GpuConstants) % 16 == 0, "a constant buffer is whole float4s");
+// The most of a camera buffer the core copies a call (up to 8 views and purposes a frame: 128 KB at most).
+constexpr unsigned kCameraBufferMax = 16384;
 
 // What a head option did this call.
 // kStill: the box applied with the head taken as still (no pose for the frame before); kNoBefore: the head's motion
 // left in for the same reason. Both pass at the next consecutive frame, so the state line doesn't count them a change.
-enum Option { kNotAsked = 0, kApplied, kNoPose, kNoBefore, kShape, kViewSpace, kStill, kShapeBefore };
+enum Option { kNotAsked = 0, kApplied, kNoPose, kNoBefore, kShape, kViewSpace, kStill, kShapeBefore, kNoForward };
 int settled(int o) {
     return o == kNoBefore || o == kStill ? kApplied : o;
 }
@@ -110,6 +210,8 @@ const char* option_text(int o) {
         case kShapeBefore:
             return "asked, the frame before's projection isn't w = z or w = -z like this frame's (a view x projection "
                    "handed over as viewMatrixBefore?): off";
+        case kNoForward:
+            return "asked, cameras on the GPU without projectionForward (+1 for w = z, -1 for w = -z): off";
         default:
             return "?";
     }
@@ -120,9 +222,12 @@ struct Said {
     unsigned w = 0, h = 0, depthW = 0, depthH = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     int box = -1, removed = -1;  // the head's options: an Option below
+    bool gpu = false;            // cameras on the GPU
+    unsigned viewOffset = 0, projectionOffset = 0, layout = 0;
     bool operator==(const Said& o) const {
         return w == o.w && h == o.h && depthW == o.depthW && depthH == o.depthH && format == o.format &&
-               settled(box) == settled(o.box) && settled(removed) == settled(o.removed);
+               settled(box) == settled(o.box) && settled(removed) == settled(o.removed) && gpu == o.gpu &&
+               viewOffset == o.viewOffset && projectionOffset == o.projectionOffset && layout == o.layout;
     }
 };
 
@@ -140,7 +245,13 @@ struct Slot {
     bool called = false;
     unsigned long long frame = 0, gaps = 0;
     unsigned long long serial = 0, outOfStep = 0;  // the pose sample at the last call; calls out of step counted
-    bool focusAloneSaid = false;                   // a focus view with no call of its eye in the pose sample: said once
+    bool focusAloneSaid = false;  // a focus view with no call of its eye in the pose sample: said once
+    // Cameras on the GPU: the core's own copies of the camera buffer (default usage, never mapped), taken at the
+    // calls: `now` this call's, `before` the one this call used as the frame before's (-1: this frame's own).
+    ComPtr<ID3D11Buffer> cameras[3];
+    unsigned camerasBytes = 0;
+    int cameraNow = -1, cameraBefore = -1;
+    bool gpuFirstSaid = false;  // the first call without a frame before's camera: said once
     dlss::M4 headAtLast = dlss::identity(), beforeAtLast = dlss::identity();
     bool headAtLastValid = false, beforeAtLastValid = false;
     double headZSign = 0;
@@ -160,14 +271,23 @@ struct Pose {
     bool headLocked = false;  // located in a VIEW space: the head's motion isn't in it
 };
 
+// The GPU cameras' shader bytecode (device-independent), compiled once a process off the render thread.
+struct GpuBlobs {
+    ComPtr<ID3DBlob> vs, ps;
+    std::string errors;
+    unsigned long long ms = 0;
+};
+
 struct State {
     std::mutex mutex;  // the render thread's calls and the session's end
+    std::mutex compileMutex;
+    std::shared_future<GpuBlobs> gpuBlobs;  // valid once started
     ComPtr<ID3D11Device> device;
-    ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps;
-    ComPtr<ID3D11Buffer> constants;
+    ComPtr<ID3D11VertexShader> vs, vsGpu;
+    ComPtr<ID3D11PixelShader> ps, psGpu;
+    ComPtr<ID3D11Buffer> constants, gpuConstants;
     ComPtr<ID3D11RasterizerState> raster;
-    bool shadersFailed = false;
+    bool shadersFailed = false, gpuShadersFailed = false;
     Slot slots[4][2];
     EyeCall eyes[2];
     std::mutex poseMutex;  // the locate thread's poses
@@ -243,6 +363,42 @@ dlss::M4 m4(const double (&m)[16]) {
     return r;
 }
 
+// A post-projection as handed over: all zero reads as identity.
+dlss::M4 post_of(const double (&m)[16]) {
+    for (double v : m)
+        if (v != 0) return m4(m);
+    return dlss::identity();
+}
+
+// A camera buffer as the GPU path takes it, or why not ("" when it can).
+std::string camera_buffer_problem(void* p, const char* which, uint32_t viewOffset, uint32_t projectionOffset,
+                                  ComPtr<ID3D11Buffer>& out, D3D11_BUFFER_DESC& desc) {
+    char why[256];
+    if (FAILED(static_cast<IUnknown*>(p)->QueryInterface(IID_PPV_ARGS(&out)))) {
+        std::snprintf(why, sizeof(why), "the %s isn't an ID3D11Buffer", which);
+        return why;
+    }
+    out->GetDesc(&desc);
+    if (!(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
+        std::snprintf(why, sizeof(why), "the %s isn't a constant buffer (bind flags 0x%x)", which, desc.BindFlags);
+        return why;
+    }
+    if (desc.ByteWidth > kCameraBufferMax) {
+        std::snprintf(why, sizeof(why), "the %s is %u bytes (the core copies at most %u bytes a call)", which,
+                      desc.ByteWidth, kCameraBufferMax);
+        return why;
+    }
+    if (viewOffset % 16 || projectionOffset % 16 || static_cast<unsigned long long>(viewOffset) + 64 > desc.ByteWidth ||
+        static_cast<unsigned long long>(projectionOffset) + 64 > desc.ByteWidth) {
+        std::snprintf(why, sizeof(why),
+                      "the %s's view offset %u or projection offset %u isn't inside its %u bytes (each a 64-byte "
+                      "matrix at a multiple of 16)",
+                      which, viewOffset, projectionOffset, desc.ByteWidth);
+        return why;
+    }
+    return "";
+}
+
 void to_floats(const dlss::M4& m, float (&out)[16]) {
     for (int i = 0; i < 16; ++i) out[i] = static_cast<float>(m[i]);
 }
@@ -263,14 +419,15 @@ void refuse(const char* mod, int view, int purpose, Slot* slot, const std::strin
 }
 
 bool ensure_device(State& s, ID3D11Device* device) {
-    if (s.device.Get() == device) return s.vs && s.ps && s.constants && s.raster;
+    if (s.device.Get() == device) return s.vs && s.ps && s.constants && s.gpuConstants && s.raster;
     // Another device (a game that made its device again): everything of the old one let go.
     for (auto& view : s.slots)
         for (Slot& slot : view) slot = Slot();
     for (EyeCall& e : s.eyes) e = EyeCall();
-    s.vs.Reset(), s.ps.Reset(), s.constants.Reset(), s.raster.Reset();
+    s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.constants.Reset(), s.gpuConstants.Reset();
+    s.raster.Reset();
     s.device = device;
-    s.shadersFailed = false;
+    s.shadersFailed = s.gpuShadersFailed = false;
     ComPtr<ID3DBlob> vsCode, psCode, errors;
     const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
     if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "vectors_service", nullptr, nullptr, "vs", "vs_4_0", flags, 0,
@@ -292,13 +449,62 @@ bool ensure_device(State& s, ID3D11Device* device) {
     rd.FillMode = D3D11_FILL_SOLID;
     rd.CullMode = D3D11_CULL_NONE;
     rd.DepthClipEnable = TRUE;
+    D3D11_BUFFER_DESC gd = bd;
+    gd.ByteWidth = sizeof(GpuConstants);
     if (FAILED(device->CreateBuffer(&bd, nullptr, &s.constants)) ||
+        FAILED(device->CreateBuffer(&gd, nullptr, &s.gpuConstants)) ||
         FAILED(device->CreateRasterizerState(&rd, &s.raster))) {
-        logf("vectors: the service's constant buffer or rasterizer state couldn't be made");
-        s.vs.Reset(), s.ps.Reset(), s.constants.Reset(), s.raster.Reset();
+        logf("vectors: the service's constant buffers or rasterizer state couldn't be made");
+        s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.constants.Reset(), s.gpuConstants.Reset();
+        s.raster.Reset();
         return false;
     }
     return true;
+}
+
+// The GPU cameras' bytecode: compiling it takes about half a second (its large camera arrays), so it is compiled once a
+// process on a thread of its own, started at the first call that hands its cameras as buffers; until it is done such
+// calls are refused ("being made"), never stalling the game's thread.
+std::shared_future<GpuBlobs> gpu_blobs(State& s) {
+    std::lock_guard guard(s.compileMutex);
+    if (!s.gpuBlobs.valid())
+        s.gpuBlobs = std::async(std::launch::async, [] {
+                         GpuBlobs b;
+                         const unsigned long long start = GetTickCount64();
+                         ComPtr<ID3DBlob> errors;
+                         const D3D_SHADER_MACRO gpu[] = {{"GPU_CAMERA", "1"}, {nullptr, nullptr}};
+                         const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+                         if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "vectors_service", gpu, nullptr, "vs",
+                                               "vs_4_0", flags, 0, &b.vs, &errors)) ||
+                             FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "vectors_service", gpu, nullptr, "ps",
+                                               "ps_4_0", flags, 0, &b.ps, &errors))) {
+                             b.vs.Reset(), b.ps.Reset();
+                             b.errors = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "";
+                         }
+                         b.ms = GetTickCount64() - start;
+                         return b;
+                     }).share();
+    return s.gpuBlobs;
+}
+
+// The GPU cameras' shaders on this device: 1 made, 0 still being compiled, -1 can't be made (logged once).
+int ensure_gpu_shaders(State& s, ID3D11Device* device) {
+    if (s.vsGpu && s.psGpu) return 1;
+    if (s.gpuShadersFailed) return -1;
+    const std::shared_future<GpuBlobs> blobs = gpu_blobs(s);
+    if (blobs.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 0;
+    const GpuBlobs& b = blobs.get();
+    if (!b.vs || !b.ps ||
+        FAILED(device->CreateVertexShader(b.vs->GetBufferPointer(), b.vs->GetBufferSize(), nullptr, &s.vsGpu)) ||
+        FAILED(device->CreatePixelShader(b.ps->GetBufferPointer(), b.ps->GetBufferSize(), nullptr, &s.psGpu))) {
+        s.gpuShadersFailed = true;
+        s.vsGpu.Reset(), s.psGpu.Reset();
+        logf("vectors: the GPU cameras' shaders couldn't be made on this device%s%s", b.errors.empty() ? "" : ": ",
+             b.errors.c_str());
+        return -1;
+    }
+    logf("vectors: the GPU cameras' shaders made on this device (compiled in %llu ms on a thread of their own)", b.ms);
+    return 1;
 }
 
 bool ensure_slot(ID3D11Device* device, Slot& slot, unsigned w, unsigned h) {
@@ -386,9 +592,13 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     const float box[6] = {in.headBox[0], in.headBox[1], in.headBox[2], in.headBox[3], in.headBox[4], in.headBox[5]};
     bool boxFinite = true, boxNegative = false;
     for (float b : box) boxFinite = boxFinite && std::isfinite(b), boxNegative = boxNegative || b < 0;
-    if (!finite(in.depthTerms, 2) || !finite(in.viewMatrix, 16) || !finite(in.projection, 16) ||
-        !finite(in.viewMatrixBefore, 16) || !finite(in.projectionBefore, 16) || !std::isfinite(in.jitter[0]) ||
-        !std::isfinite(in.jitter[1]) || (in.headBoxOn && !boxFinite)) {
+    // Cameras on the GPU: the matrices aren't read on the CPU (their numbers in the struct are ignored).
+    const bool gpu = in.cameraBuffer != nullptr;
+    const bool cpuMatricesFinite = finite(in.viewMatrix, 16) && finite(in.projection, 16) &&
+                                   finite(in.viewMatrixBefore, 16) && finite(in.projectionBefore, 16);
+    if (!finite(in.depthTerms, 2) || (!gpu && !cpuMatricesFinite) || !finite(in.postProjection, 16) ||
+        !finite(in.postProjectionBefore, 16) || !std::isfinite(in.jitter[0]) || !std::isfinite(in.jitter[1]) ||
+        (in.headBoxOn && !boxFinite)) {
         refuse(mod, view, purpose, &slot,
                "a value that isn't finite (a matrix, the depth terms, the jitter, or the box)");
         return 0;
@@ -397,6 +607,20 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         refuse(mod, view, purpose, &slot,
                "a head box side below 0 (each is a distance from the eye: left, right, down, up, front, back)");
         return 0;
+    }
+    ComPtr<ID3D11Buffer> camNow, camBefore;
+    D3D11_BUFFER_DESC camNowDesc{}, camBeforeDesc{};
+    if (gpu) {
+        std::string problem = camera_buffer_problem(in.cameraBuffer, "camera buffer", in.viewOffset,
+                                                    in.projectionOffset, camNow, camNowDesc);
+        if (problem.empty() && in.cameraBufferBefore)
+            problem = camera_buffer_problem(in.cameraBufferBefore, "frame before's camera buffer", in.viewOffset,
+                                            in.projectionOffset, camBefore, camBeforeDesc);
+        if (problem.empty() && (in.cameraLayout & ~1u)) problem = "a camera layout bit the core doesn't know";
+        if (!problem.empty()) {
+            refuse(mod, view, purpose, &slot, problem);
+            return 0;
+        }
     }
     const unsigned w = static_cast<unsigned>(r[2]), h = static_cast<unsigned>(r[3]);
     ComPtr<ID3D11Device> device;
@@ -410,11 +634,41 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         refuse(mod, view, purpose, &slot, why);
         return 0;
     }
+    if (gpu) {
+        const int shaders = ensure_gpu_shaders(s, device.Get());
+        if (shaders <= 0) {
+            refuse(mod, view, purpose, &slot,
+                   shaders < 0 ? "the GPU cameras' shaders couldn't be made on this device"
+                               : "the GPU cameras' shaders are being made (on a thread of their own, about half a "
+                                 "second at the first such call): not made this frame");
+            return 0;
+        }
+    }
+    if (gpu && slot.camerasBytes != camNowDesc.ByteWidth) {  // the core's copies at the buffer's size
+        D3D11_BUFFER_DESC cd{};
+        cd.ByteWidth = camNowDesc.ByteWidth;
+        cd.Usage = D3D11_USAGE_DEFAULT;
+        cd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bool made = true;
+        for (auto& b : slot.cameras) {
+            b.Reset();
+            made = made && SUCCEEDED(device->CreateBuffer(&cd, nullptr, &b));
+        }
+        slot.camerasBytes = made ? camNowDesc.ByteWidth : 0;
+        slot.cameraNow = slot.cameraBefore = -1;
+        if (!made) {
+            std::snprintf(why, sizeof(why), "its %u-byte camera copies couldn't be made", camNowDesc.ByteWidth);
+            refuse(mod, view, purpose, &slot, why);
+            return 0;
+        }
+    }
 
     // The head: the eye's located pose, the head view for this view's camera, the one at the last call as the frame
     // before's.
-    const dlss::M4 viewNow = m4(in.viewMatrix), projNow = m4(in.projection);
-    const dlss::M4 viewBefore = m4(in.viewMatrixBefore), projBefore = m4(in.projectionBefore);
+    // The projections as drawn: the game's, then the post-projection (clip' = clip x post; none: identity).
+    const dlss::M4 postNow = post_of(in.postProjection), postBefore = post_of(in.postProjectionBefore);
+    const dlss::M4 viewNow = m4(in.viewMatrix), projNow = dlss::mul(m4(in.projection), postNow);
+    const dlss::M4 viewBefore = m4(in.viewMatrixBefore), projBefore = dlss::mul(m4(in.projectionBefore), postBefore);
     const bool headAsked = in.headBoxOn || in.removeHead;
     int boxOption = in.headBoxOn ? kApplied : kNotAsked, removeOption = in.removeHead ? kApplied : kNotAsked;
     dlss::M4 headNow = dlss::identity();
@@ -428,18 +682,21 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         pose = s.pose[view & 1];
         serial = s.poseSerial;
     }
-    const bool shape = vectors::head_projection(projNow, zSign);
+    // On the GPU the shape can't be read: the mod says it (projectionForward).
+    if (gpu) zSign = in.projectionForward == 1 ? 1.0 : in.projectionForward == -1 ? -1.0 : 0.0;
+    const bool shape = gpu ? zSign != 0 : vectors::head_projection(projNow, zSign);
     // The head path takes the frame before's projection alone (head view x projectionBefore): it must be a projection
     // of the same shape, not a combined matrix (that gives the world's vectors right and the head's wrong).
     double zSignBefore = 0;
-    const bool shapeBefore = shape && vectors::head_projection(projBefore, zSignBefore) && zSignBefore == zSign;
+    const bool shapeBefore =
+        gpu ? shape : shape && vectors::head_projection(projBefore, zSignBefore) && zSignBefore == zSign;
     bool focusAlone = false;  // a focus view with no call of its eye in this pose sample: it looks where its eye looks
     if (shape && shapeBefore && pose.valid && !pose.headLocked) {
         headNow = vectors::head_view(pose.q, pose.t, zSign);
         for (int i = 0; i < 3; ++i) eyePos[i] = pose.t[i];
         headNowValid = true;
         const EyeCall& eye = s.eyes[view & 1];
-        if (view >= 2 && eye.valid && eye.serial == serial && eye.zSign == zSign) {
+        if (view >= 2 && !gpu && eye.valid && eye.serial == serial && eye.zSign == zSign) {
             dlss::M4 focusHead;
             if (vectors::focus_head_view(eye.head, eye.view, viewNow, focusHead)) headNow = focusHead;
         } else if (view >= 2) {
@@ -466,7 +723,7 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
             headBefore = slot.beforeAtLast, before = true;
     }
     if (headAsked) {
-        const int missing = !shape            ? kShape
+        const int missing = !shape            ? (gpu ? kNoForward : kShape)
                             : !shapeBefore    ? kShapeBefore
                             : !pose.valid     ? kNoPose
                             : pose.headLocked ? kViewSpace
@@ -477,12 +734,19 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     // The box without a frame before's head: the head taken as still (better for what's in it than the world's motion).
     const bool boxStill = boxOption == kStill;
     vectors::Matrices mats;
-    if (!vectors::matrices(viewNow, projNow, viewBefore, projBefore, in.jitter[0], in.jitter[1], w, h,
-                           before || boxStill ? &headNow : nullptr,
-                           before     ? &headBefore
-                           : boxStill ? &headNow
-                                      : nullptr,
-                           mats)) {
+    dlss::M4 headRel = dlss::identity(), headInv = dlss::identity();  // the GPU path's head (its world on the GPU)
+    if (gpu) {
+        dlss::clip_shift_for(in.jitter[0], in.jitter[1], w, h, mats.clipX, mats.clipY);
+        if ((before || boxStill) && dlss::invert(headNow, headInv)) {
+            headRel = dlss::mul(headInv, before ? headBefore : headNow);
+            mats.headOk = true;
+        }
+    } else if (!vectors::matrices(viewNow, projNow, viewBefore, projBefore, in.jitter[0], in.jitter[1], w, h,
+                                  before || boxStill ? &headNow : nullptr,
+                                  before     ? &headBefore
+                                  : boxStill ? &headNow
+                                             : nullptr,
+                                  mats)) {
         refuse(mod, view, purpose, &slot, "this frame's view x projection can't be inverted");
         return 0;
     }
@@ -508,6 +772,36 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     c.boxMin[0] = -box[0], c.boxMax[0] = box[1];
     c.boxMin[1] = -box[2], c.boxMax[1] = box[3];
     c.boxMin[2] = -box[4], c.boxMax[2] = box[5];
+    GpuConstants g{};
+    if (gpu) {
+        to_floats(postNow, g.post);
+        to_floats(postBefore, g.postBefore);
+        to_floats(headRel, g.headRel);
+        to_floats(headInv, g.headInv);
+        g.cam[0] = static_cast<float>(in.viewOffset / 16), g.cam[1] = static_cast<float>(in.projectionOffset / 16);
+        g.cam[2] = g.cam[0], g.cam[3] = g.cam[1];
+        g.camFlags[0] = (in.cameraLayout & 1u) ? 1.0f : 0.0f;
+        std::memcpy(g.js, c.js, sizeof(c.js));
+        std::memcpy(g.origin, c.origin, sizeof(c.origin));
+        std::memcpy(g.head, c.head, sizeof(c.head));
+        std::memcpy(g.boxMin, c.boxMin, sizeof(c.boxMin));
+        std::memcpy(g.boxMax, c.boxMax, sizeof(c.boxMax));
+    }
+    // The GPU path's frame before's camera: the mod's buffer; else the core's copy from this view and purpose's call in
+    // the frame before (or, for a second call in the same frame, the one that call used); else none: this frame's own
+    // stands for both, as a first frame's matrices do on the CPU path.
+    int beforeCopy = -1;
+    bool gpuFirst = false;
+    if (gpu && !camBefore) {
+        if (next && slot.cameraNow >= 0)
+            beforeCopy = slot.cameraNow;
+        else if (same && slot.cameraBefore >= 0)
+            beforeCopy = slot.cameraBefore;
+        else if (!same)
+            gpuFirst = true;
+    }
+    int copyTo = 0;  // this call's copy goes where neither the copy it reads nor (next frame) the one kept is
+    while (copyTo == beforeCopy || (next && copyTo == slot.cameraNow)) ++copyTo;
 
     D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
     sd.Format = viewFormat;
@@ -528,11 +822,25 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         spec.parts = d3d11_state::kInputLayout | d3d11_state::kIABuffers | d3d11_state::kVS | d3d11_state::kPS |
                      d3d11_state::kGsHsDs | d3d11_state::kOMUavs | d3d11_state::kBlend | d3d11_state::kDepth |
                      d3d11_state::kRSState | d3d11_state::kViewports | d3d11_state::kPredication;
+        spec.vsCb = {0, 3};
         spec.psCb = {0, 1};
         spec.psSrv = {0, 1};
         spec.unbindFirst = true;
         d3d11_state::Guard<> guard(context, spec);
-        context->UpdateSubresource(s.constants.Get(), 0, nullptr, &c, 0, 0);
+        ID3D11Buffer* constants = gpu ? s.gpuConstants.Get() : s.constants.Get();
+        if (gpu) {
+            context->UpdateSubresource(constants, 0, nullptr, &g, 0, 0);
+            // The game's buffer copied on the GPU into the core's own (never mapped or read back): the camera as it
+            // is now, kept as the next frame's frame before's.
+            context->CopyResource(slot.cameras[copyTo].Get(), camNow.Get());
+            ID3D11Buffer* cams[3] = {constants, slot.cameras[copyTo].Get(),
+                                     camBefore         ? camBefore.Get()
+                                     : beforeCopy >= 0 ? slot.cameras[beforeCopy].Get()
+                                                       : slot.cameras[copyTo].Get()};
+            context->VSSetConstantBuffers(0, 3, cams);
+        } else {
+            context->UpdateSubresource(constants, 0, nullptr, &c, 0, 0);
+        }
         ID3D11RenderTargetView* targets[2] = {slot.depthRtv.Get(), slot.motionRtv.Get()};
         // First: the depth leaves the game's depth binding (and its output merger UAVs come off).
         context->OMSetRenderTargetsAndUnorderedAccessViews(2, targets, nullptr, 2, 0, nullptr, nullptr);
@@ -541,12 +849,12 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         context->IASetInputLayout(nullptr);
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->IASetVertexBuffers(0, 0, nullptr, nullptr, nullptr);
-        context->VSSetShader(s.vs.Get(), nullptr, 0);
+        context->VSSetShader(gpu ? s.vsGpu.Get() : s.vs.Get(), nullptr, 0);
         context->GSSetShader(nullptr, nullptr, 0);
         context->HSSetShader(nullptr, nullptr, 0);
         context->DSSetShader(nullptr, nullptr, 0);
-        context->PSSetShader(s.ps.Get(), nullptr, 0);
-        context->PSSetConstantBuffers(0, 1, s.constants.GetAddressOf());
+        context->PSSetShader(gpu ? s.psGpu.Get() : s.ps.Get(), nullptr, 0);
+        context->PSSetConstantBuffers(0, 1, &constants);
         context->PSSetShaderResources(0, 1, depthSrv.GetAddressOf());
         context->RSSetState(s.raster.Get());
         const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
@@ -573,6 +881,13 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
                 "(call vectors_make before your xrEndFrame of the frame its views were located for; %llu so far)",
                 mod, view, purpose_text(purpose), slot.outOfStep);
     }
+    if (focusAlone && headAsked && !slot.focusAloneSaid && gpu) {
+        slot.focusAloneSaid = true;
+        logf(
+            "vectors: %s: view %d (%s): cameras on the GPU: the focus camera is taken to look where its eye (view %d) "
+            "looks (a focus camera turned against its eye needs its matrices as numbers)",
+            mod, view, purpose_text(purpose), view & 1);
+    }
     if (focusAlone && headAsked && !slot.focusAloneSaid) {
         slot.focusAloneSaid = true;
         logf(
@@ -580,6 +895,23 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
             "to "
             "look where its eye looks (call the eye first each frame for a focus camera turned against it)",
             mod, view, purpose_text(purpose), view & 1);
+    }
+    if (gpu) {
+        if (gpuFirst && !slot.gpuFirstSaid) {
+            slot.gpuFirstSaid = true;
+            logf(
+                "vectors: %s: view %d (%s): cameras on the GPU: no camera for the frame before (its first call, after "
+                "a gap or out of step, and no cameraBufferBefore): this frame's camera stands for both, as a first "
+                "frame's matrices do (said once)",
+                mod, view, purpose_text(purpose));
+        }
+        if (next)
+            slot.cameraBefore = slot.cameraNow;
+        else if (!same)
+            slot.cameraBefore = -1;
+        slot.cameraNow = copyTo;
+    } else {
+        slot.cameraNow = slot.cameraBefore = -1;  // (back to CPU matrices: the copies start again)
     }
     if (!same) {
         slot.beforeAtLast = headBefore;
@@ -593,7 +925,7 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     slot.serial = serial;
     if (view < 2) {
         EyeCall& eye = s.eyes[view];
-        eye.valid = headNowValid;
+        eye.valid = headNowValid && !gpu;  // (its view matrix is on the GPU: no focus camera can follow it)
         eye.serial = serial;
         eye.zSign = zSign;
         eye.head = headNow;
@@ -604,16 +936,26 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     Said now;
     now.w = w, now.h = h, now.depthW = dd.Width, now.depthH = dd.Height, now.format = dd.Format;
     now.box = boxOption, now.removed = removeOption;
+    now.gpu = gpu;
+    if (gpu) now.viewOffset = in.viewOffset, now.projectionOffset = in.projectionOffset, now.layout = in.cameraLayout;
     if (!slot.said || !(now == slot.last)) {
         const char* name = format_text(dd.Format);
+        char camerasText[160] = "";
+        if (gpu)
+            std::snprintf(camerasText, sizeof(camerasText),
+                          "; cameras on the GPU (a %u-byte buffer, view at byte %u, projection at %u%s; the frame "
+                          "before's %s)",
+                          camNowDesc.ByteWidth, in.viewOffset, in.projectionOffset,
+                          (in.cameraLayout & 1u) ? ", column-major" : "",
+                          camBefore ? "handed over" : "the core's copy");
         logf(
             "vectors: %s: view %d (%s): %ux%u at %d,%d of a %ux%u depth (%s), depth terms %.6g + %.6g / distance; "
-            "head box %s; head's motion taken out: %s",
+            "head box %s; head's motion taken out: %s%s",
             mod, view, purpose_text(purpose), w, h, r[0], r[1], dd.Width, dd.Height, name ? name : "?",
-            in.depthTerms[0], in.depthTerms[1], option_text(boxOption), option_text(removeOption));
+            in.depthTerms[0], in.depthTerms[1], option_text(boxOption), option_text(removeOption), camerasText);
         // A diagnostic hint, once a view and purpose: depth terms that aren't the projection's.
         double a = 0, b = 0;
-        if (!slot.said && shape) {
+        if (!slot.said && shape && !gpu) {
             vectors::projection_depth_terms(projNow, zSign, a, b);
             const double scale = (std::max)(1e-9, std::fabs(a) + std::fabs(b));
             if (std::fabs(a - in.depthTerms[0]) + std::fabs(b - in.depthTerms[1]) > 1e-3 * scale)
@@ -671,6 +1013,10 @@ void note_eye_poses(const float orientation[2][4], const float position[2][3], b
     ++s.poseSerial;
 }
 
+bool gpu_shaders_wait(unsigned ms) {
+    return gpu_blobs(st()).wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready;
+}
+
 void frame_ended() {
     st().frames.fetch_add(1, std::memory_order_relaxed);
 }
@@ -696,9 +1042,10 @@ void session_ended() {
         for (auto& view : s.slots)
             for (Slot& slot : view) slot = Slot();
         for (EyeCall& e : s.eyes) e = EyeCall();
-        s.vs.Reset(), s.ps.Reset(), s.constants.Reset(), s.raster.Reset();
+        s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.constants.Reset(), s.gpuConstants.Reset();
+        s.raster.Reset();
         s.device.Reset();
-        s.shadersFailed = false;
+        s.shadersFailed = s.gpuShadersFailed = false;
     }
     std::lock_guard guard(s.poseMutex);
     for (Pose& p : s.pose) p = Pose();

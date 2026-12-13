@@ -558,6 +558,41 @@ motion vectors for you, from what any renderer has: the view's depth and its cam
   that locates only in VIEW space gets the head's options off, and the state line says `asked, the game locates its
   views only in a head-locked (VIEW) space: no head motion known (off)`.
 
+**Cameras on the GPU** (the same struct's last fields; all 0 or null: the matrices as numbers, as above). For a game
+that writes its camera through write-only mapped memory, a mod can read the camera back only frames late, too late
+for `vectors_make`. Hand the camera where it is instead:
+
+- `cameraBuffer`: the constant buffer (`ID3D11Buffer`, at most 16384 bytes) holding this view's camera as it was at
+  the view's draw. If the game writes one buffer per eye and rewrites it for the next eye, copy it on the GPU at the
+  view's draw (`CopyResource` into a default-usage constant buffer of yours) and hand the copy.
+- `viewOffset`, `projectionOffset`: where the two 4x4 float matrices sit in it, in bytes (multiples of 16);
+  `cameraLayout` `SQVFR_VECTORS_CAMERA_COLUMN_MAJOR` when the game stores them transposed (column-major). They are
+  the same matrices as above: the view takes the world into the camera's view space, the projection that into clip
+  space, without jitter (the jitter still goes in `jitter`).
+- `cameraBufferBefore`: the same for the frame before, or null: the core keeps its own GPU copy of the buffer you
+  handed at this view and purpose's call in the frame before. Without one (the first call, after a gap or out of step)
+  this frame's camera stands for both, as a first frame's matrices do: the world's vectors are zero for that frame
+  (said once: `cameras on the GPU: no camera for the frame before ...`).
+- `projectionForward`: 1 when the projection's w is z, -1 when it is -z. The core can't read the buffer to see it,
+  and the head's options need it: 0 leaves them off (`asked, cameras on the GPU without projectionForward ...`).
+- `postProjection`, `postProjectionBefore` (both paths; all zero is identity): a matrix after the projection,
+  clip' = clip x postProjection. A focus view drawn through a remap of its eye's clip hands the remap here. With
+  cameras on the GPU a focus view's head is its eye's, so a focus camera turned against its eye needs its matrices as
+  numbers.
+- `depthTerms` stay numbers you hand over (near and far change rarely: a late read-back serves).
+
+The core never maps or reads these buffers. At each call it copies `cameraBuffer` on the GPU into its own buffer (the
+next frame's "before"), binds the buffers to its vertex shader, and builds the reprojection there, once per vertex of
+its one triangle: the products, the inverse, and the head's path from its own head poses. It works camera-relative
+(the inverse of this frame's view times the frame before's view first), so the world's large translations cancel
+before they meet the projections. The results match the numbers' path to within the same tolerances. The shaders for
+this path are compiled once per process, on a thread of their own (about half a second), started by the first call
+that hands buffers; until then such calls are refused (`the GPU cameras' shaders are being made ...`): no vectors for
+those frames, and no stall on the game's thread. Refusals with their own reasons: a buffer that isn't a constant
+buffer, one larger than 16384 bytes, an offset past the buffer or not a multiple of 16, a `cameraLayout` bit the core
+doesn't know. The state line ends `; cameras on the GPU (a <n>-byte buffer, view at byte <v>, projection at <p>[,
+column-major]; the frame before's handed over|the core's copy)`.
+
 **What you get** (`SqvfrVectorsOut`): `motion` and `depth` as shader views (`R16G16_FLOAT` vectors, `R32_FLOAT` depth
 copied from your rect), their textures (`motionTexture`, `depthTexture`), `width` and `height` (the view's render size,
 also `viewWidth`, `viewHeight`), the `depthTerms` and `jitter` you gave, `fresh` 1, `headRemoved` 1 when the head's
@@ -592,6 +627,8 @@ over, when your depth is complete, any jitter you draw with. The core only does 
 | `vectors: <modId>: view <n> (<purpose>): out of step: a new eye pose arrived since its last call while the core saw no xrEndFrame between them: ... (call vectors_make before your xrEndFrame of the frame its views were located for; <n> so far)` | Once at the first such call of a view and purpose that asks for a head option, then every 1000th. The mod calls for the next frame before the xrEndFrame of this one, or the game locates a frame ahead: move the call. |
 | `vectors: <modId>: view <n> (<purpose>): no call for its eye (view <e>) in this pose sample: the focus camera is taken to look where its eye looks ...` | Once per focus view and purpose with a head option on. Right for a focus view drawn off-axis from its eye's camera; for a focus camera turned against its eye, call the eye first each frame. |
 | `vectors: <modId>: view <n> (<purpose>): the depth terms handed over (...) aren't the projection's (...)` | Once a view and purpose: your `depthTerms` don't match your projection's. The vectors read the depth through the projection, frame generation through the terms: fix whichever is wrong. |
+| `vectors: the GPU cameras' shaders made on this device (compiled in <n> ms on a thread of their own)` | Once per device, at the first call that hands its cameras as buffers once the shaders are compiled. |
+| `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: no camera for the frame before (...)` | Once per view and purpose: a call with buffers and no frame before's camera (its first, after a gap or out of step); the world's vectors are zero that frame. |
 | `vectors: <modId>: view <n> (<purpose>): refused: <why> (<n> refused so far)` | Not made (`vectors_make` false, `out` untouched). Logged when the reason changes, and every 1000th time. A head box side below 0 has its own reason (`a head box side below 0 ...`). |
 
 `[experiment] vectors_service_log=1` in the launch's ini adds a line every 90 calls per view and purpose with the
