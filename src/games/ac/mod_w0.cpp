@@ -287,6 +287,7 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     offTestDue_.store(false);
     mask_session_start();
     fg_session_start();
+    fgen_session_start();
     jitter_session_start();
     w1_session_start();
     w2_session_start();
@@ -330,6 +331,7 @@ void W0::detach() {
     cost_release();
     mask_session_end();
     fg_session_end();
+    fgen_session_end();
     jitter_session_end();
     w1_session_end();  // (no D3D11 call: detach may run off the render thread)
     w2_session_end();
@@ -509,6 +511,7 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     cost_begin_frame(context);
     mask_collect(context);
     fg_frame_begin(context);
+    fgen_frame_begin(context);
     jitter_frame_begin(context);
     // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
     marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
@@ -1116,6 +1119,8 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
         }
     }
     w2_census_draw();
+    if (fgenLive_ && boundKind_ == BindKind::Scene)  // (0.9.7: cbCamera copied at each eye's first scene draw)
+        fgen_scene_draw(context);
     if (cameraWanted_ && boundKind_ == BindKind::Scene && tracker_.eye() == 0) {  // cbCamera bound at eye 0's first draw
         cameraWanted_ = false;
         camera_copy(context);

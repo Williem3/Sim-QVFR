@@ -57,6 +57,8 @@ void W0::fg_session_start() {
     fgObj_ = FgObjects();
     fgKeys_ = FgKeys();
     fgHud_[0] = fgHud_[1] = FgHud();
+    fgHudStates_[0].clear();
+    fgHudStates_[1].clear();
     fgHudNow_[0] = fgHudNow_[1] = false;
     fgEyeDraws_[0] = fgEyeDraws_[1] = 0;
     fgWindowFrames_ = 0;
@@ -90,10 +92,10 @@ void W0::fg_lines(const char* when) {
         line(printf_string("ac probe: framegen: hud: eye=%d found=%llu frames=%llu target=%ux%u format=%u index=%llu "
                            "scene_draws=%llu (the eye's scene draw reading the UI target: a single-sampled 8-bit render "
                            "target of another size than the eye; index: its place among the eye's scene draws, from 0, in "
-                           "the last frame it was found) [%s]",
+                           "the last frame it was found); states: %s [%s]",
                            e, static_cast<unsigned long long>(h.found), static_cast<unsigned long long>(h.frames), h.w, h.h,
                            h.format, static_cast<unsigned long long>(h.index), static_cast<unsigned long long>(h.draws),
-                           when));
+                           fgHudStates_[e].empty() ? "none seen" : fgHudStates_[e].c_str(), when));
     }
     const unsigned long end = fgEndThread_.load(), locate = fgLocateThread_.load(), draw = renderThread_.load();
     line(printf_string("ac probe: framegen: threads: end=%lu locate=%lu draw=%lu end_is_draw=%d locate_is_draw=%d wait "
@@ -364,6 +366,29 @@ void W0::fg_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
                 fgHudH_[e] = t.h;
                 fgHudFormat_[e] = t.format;
                 fgHudIndex_[e] = index;
+                // 0.9.7: what a UI mask would need of it: its blend (is its alpha the coverage?) and depth states.
+                ID3D11BlendState* blend = nullptr;
+                float factor[4] = {};
+                UINT mask = 0;
+                context->OMGetBlendState(&blend, factor, &mask);
+                D3D11_BLEND_DESC bd = {};
+                if (blend)
+                    blend->GetDesc(&bd);
+                ID3D11DepthStencilState* depth = nullptr;
+                UINT ref = 0;
+                context->OMGetDepthStencilState(&depth, &ref);
+                D3D11_DEPTH_STENCIL_DESC dd = {};
+                if (depth)
+                    depth->GetDesc(&dd);
+                const D3D11_RENDER_TARGET_BLEND_DESC& b = bd.RenderTarget[0];
+                fgHudStates_[e] = printf_string(
+                    "blend=%s enable=%d src=%d dst=%d op=%d src_alpha=%d dst_alpha=%d op_alpha=%d write=0x%x depth=%s "
+                    "depth_enable=%d depth_write=%d depth_func=%d",
+                    blend ? "set" : "default", b.BlendEnable, b.SrcBlend, b.DestBlend, b.BlendOp, b.SrcBlendAlpha,
+                    b.DestBlendAlpha, b.BlendOpAlpha, b.RenderTargetWriteMask, depth ? "set" : "default",
+                    dd.DepthEnable, static_cast<int>(dd.DepthWriteMask), static_cast<int>(dd.DepthFunc));
+                drop(blend);
+                drop(depth);
             }
             res->Release();
         }

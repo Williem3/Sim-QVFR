@@ -48,6 +48,10 @@
 // narrowed to the focus box, into a viewport of the focus view's size in the room); its final picture a colour transfer
 // of the eye's own post; the four views handed to the core's compositor through the SDK (qvfr_views_atlas_rects, the
 // record by qvfr_take_frame): the headset shows the eyes at the periphery's size with the focus picture composed in.
+//
+// 0.9.7: frame generation's inputs (ac_framegen, ini only, off by default; mod_fgen_logic.h): motion vectors and depth
+// for the four views made by the core's vector helper from cbCamera on the GPU and the mod's sample-0 depth copies,
+// handed over by framegen_view; drawn only while the core's frame generation wants vectors.
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -65,7 +69,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.6";
+constexpr const char* kVersion = "0.9.7";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -80,7 +84,7 @@ constexpr const char* kDeveloperKeys[] = {
     "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
     "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
     "ac_without_csp", "ac_fg_probe", "ac_sweep_sizes", "ac_cost_window", "ac_jitter_probe",
-    "ac_stock_plain"};
+    "ac_stock_plain", "ac_framegen", "ac_fg_box"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -184,6 +188,19 @@ public:
         return m;
     }
     int32_t qvfr_multi_view() override { return w0_.w2_multi_view(); }
+    // 0.9.7: frame generation's inputs (ac_framegen; mod_fgen_logic.h): vectors and depth for the eyes and their focus
+    // views, made by the core's helper. No UI mask (mod_fgen.cpp says why).
+    SqvfrFramegenCaps framegen_caps() override {
+        SqvfrFramegenCaps c = sqvfr::sized<SqvfrFramegenCaps>();
+        if (w0_.fgen_caps())
+            c.vectors = c.depth = c.focusVectors = 1;
+        return c;
+    }
+    bool framegen_view(int32_t view, SqvfrFramegenView& out) override {
+        bool ok = false;
+        safely(host_, "framegen_view", [&] { ok = w0Attached_ && w0_.fgen_view(view, out); });
+        return ok;
+    }
     // 0.9.4: the focus mask (mod_mask_logic.h): the shape the compositor composes and the margin, at launch and live.
     void qvfr_set_focus_mask(bool on, const SqvfrFocusArea& area, int32_t marginTexels) override {
         safely(host_, "qvfr_set_focus_mask", [&] { w0_.mask_set(on, area, marginTexels); });
@@ -493,6 +510,16 @@ private:
         w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
         w0_.configure_fg(toggle("ac_fg_probe") == 1);  // (0.9.4: the frame generation probe, ini only, off by default)
         w0_.configure_jitter(toggle("ac_jitter_probe") == 1);  // (0.9.5: the jitter-follow probe, ini only, off)
+        {  // 0.9.7: frame generation's inputs (ini only, off by default), after W2's settings
+            std::string box;
+            const bool boxSet = sqvfr::setting(host_, "ac_fg_box", box);
+            bool boxOk = true;
+            w0_.configure_fgen(acmod::fgen_settings(toggle("ac_framegen"), boxSet ? &box : nullptr, &boxOk),
+                               sqvfr::framegen_wanted(host_), sqvfr::vectors_offered(host_));
+            if (!boxOk)
+                log("ac framegen: ac_fg_box=" + box + " isn't six metres 0..10 (left,right,down,up,front,back): the "
+                    "default box taken");
+        }
         {  // The cost's quiet window (ac_cost_window, ini only): 1200:1800 by default with ac_checks or in the off test.
             std::string text;
             sqvfr::setting(host_, "ac_cost_window", text);

@@ -892,8 +892,10 @@ void W0::w1_scene_end(ID3D11DeviceContext* context) {
     mask_scene_end(context, e);
     if (!sceneWide_.widened || !sceneResource_ || w1OffFrame_)
         return;
-    if (w2Settings_.on)
+    if (w2Settings_.on) {
         w2_snapshot(context, e);  // (W2: the room holds the focus view: W1's same-camera compare doesn't apply)
+        fgen_scene_end(context, e);  // (0.9.7: frame generation's inputs, the depth complete)
+    }
     else if (w1CompareFrame_ && (e == 0 || e == 1))
         w1_compare(context, e);
     if (w1SaveFrame_ && e == 0) {

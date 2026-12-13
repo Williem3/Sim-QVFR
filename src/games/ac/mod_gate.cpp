@@ -265,6 +265,7 @@ void W0::gate_lines() {
             stock_write();
         return;
     }
+    fgen_gate_lines();  // (0.9.7: frame generation's rungs, with ac_checks and ac_framegen)
     if (!settings_.checks || !w2Settings_.on || !w2c_.composed)
         return;
     bool pass = false;

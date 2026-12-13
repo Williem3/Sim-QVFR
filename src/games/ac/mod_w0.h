@@ -98,6 +98,8 @@
 #include "mod_gate_logic.h"
 #include "mod_mask_draw.h"
 #include "mod_fg_probe_logic.h"
+#include "mod_fgen_draw.h"
+#include "mod_fgen_logic.h"
 #include "mod_jitter_logic.h"
 #include "mod_draw_memo.h"
 
@@ -244,6 +246,14 @@ public:
     // The game's buffer writes (the update and unmap observers, installed with the probe on).
     void on_update(void* resource, const void* box, const void* data);
     void on_unmap(void* resource);
+
+    // ---- 0.9.7: frame generation's inputs (mod_fgen.cpp, mod_fgen_logic.h, mod_fgen_draw.h; ac_framegen, off) ----
+    // The settings and what the core offers (sqvfr::framegen_wanted, sqvfr::vectors_offered), after configure_w2.
+    void configure_fgen(const FgenSettings& s, bool wanted, bool offered);
+    // framegen_caps (any thread): vectors and depth for the four views this launch.
+    bool fgen_caps() const { return fgenCaps_.load(); }
+    // framegen_view (xrEndFrame, the game's thread): view `view`'s inputs made for the frame being submitted.
+    bool fgen_view(int32_t view, SqvfrFramegenView& out);
 
 private:
     struct PsInfo {
@@ -1278,6 +1288,72 @@ private:
     uint32_t fgHudW_[2] = {}, fgHudH_[2] = {}, fgHudFormat_[2] = {};
     uint64_t fgHudIndex_[2] = {}, fgEyeDraws_[2] = {};
     uint64_t fgWindowFrames_ = 0;  // qvfr_off_test=N's time came (give_up_check acts on it)
+    // The HUD draw's blend and depth states as the probe found them (what a UI mask would need), per eye.
+    std::string fgHudStates_[2];
+
+    // ---- 0.9.7: frame generation's inputs ----
+    void fgen_log(const std::string& line) const;
+    std::string fgen_off_why() const;
+    void fgen_session_start();
+    void fgen_session_end();
+    void fgen_frame_begin(ID3D11DeviceContext* context);
+    void fgen_scene_draw(ID3D11DeviceContext* context);  // at an eye's scene draw: its cbCamera copied once a frame
+    void fgen_scene_end(ID3D11DeviceContext* context, int eye);
+    void fgen_read_cameras(ID3D11DeviceContext* context);
+    void fgen_read_checks(ID3D11DeviceContext* context);
+    bool fgen_tools();
+    bool fgen_texture(ID3D11Texture2D*& tex, ID3D11RenderTargetView*& rtv, ID3D11ShaderResourceView** srv, uint32_t& tw,
+                      uint32_t& th, uint32_t w, uint32_t h, DXGI_FORMAT format);
+    SqvfrVectorsView fgen_in(int eye, int view, const int32_t (&rect)[4], int32_t purpose) const;
+    bool fgen_make(ID3D11DeviceContext* context, const SqvfrVectorsView& in);
+    void fgen_gate_lines();
+    FgenSettings fgenSettings_;
+    bool fgenWanted_ = false, fgenOffered_ = false;
+    std::atomic<bool> fgenCaps_{false};  // the launch's answer (framegen_caps)
+    bool fgenLive_ = false;              // this session's (the render thread's)
+    FgenDraw fgenDraw_;
+    bool fgenToolsTried_ = false;
+    ID3D11Buffer* fgenCam_[2] = {};  // each tracker eye's cbCamera as at its first scene draw (GPU copies)
+    uint64_t fgenCamFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    struct FgenCamRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int view = -1;
+    };
+    std::vector<FgenCamRead> fgenCamReads_;
+    uint64_t fgenCamReadAt_ = 0;  // the frame the next read-back may be taken from
+    FgenConvention fgenConv_;
+    double fgenTerms_[2] = {};
+    float fgenNearFar_[2] = {};
+    bool fgenSettled_ = false;  // the convention and the depth terms known: the helper may be called
+    ID3D11Texture2D* fgenDepth_ = nullptr;  // sample 0 of the eye's depth, the widened target's size
+    ID3D11RenderTargetView* fgenDepthRtv_ = nullptr;
+    uint32_t fgenDepthW_ = 0, fgenDepthH_ = 0;
+    ID3D11Texture2D* fgenLuma_ = nullptr;  // the check's frame before: eye 0's luminance
+    ID3D11RenderTargetView* fgenLumaRtv_ = nullptr;
+    ID3D11ShaderResourceView* fgenLumaSrv_ = nullptr;
+    uint32_t fgenLumaW_ = 0, fgenLumaH_ = 0;
+    SqvfrVectorsOut fgenOut_[4] = {};  // the helper's results per view (its textures)
+    uint64_t fgenMade_[4] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};  // the frame each was made in
+    SqvfrVectorsOut fgenCheckOut_ = {};
+    float fgenRemap_[2][4] = {};  // each view's focus remap of the frame it was drawn in
+    uint64_t fgenRemapFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    uint32_t fgenFrameMask_ = 0, fgenViewsEver_ = 0;
+    bool fgenFrameSeen_ = false;
+    FgenGate fgenGate_;
+    FgenAsks fgenAsks_;
+    uint64_t fgenAskFrame_ = UINT64_MAX, fgenRefusedFrame_ = UINT64_MAX, fgenRefusedCounted_ = UINT64_MAX;
+    bool fgenAskFresh0_ = false;
+    uint64_t fgenPrimed_ = UINT64_MAX;  // the check's first frame (its luminance kept)
+    struct FgenFitRead {
+        ID3D11Texture2D* staging = nullptr;
+        uint64_t frame = 0;
+        uint32_t gx = 0, gy = 0, x0 = 0, y0 = 0, sx = 0, sy = 0;
+        FgenGeometry geo;
+    };
+    std::vector<FgenFitRead> fgenFitReads_;
+    bool fgenNoCameraSaid_ = false, fgenMadeSaid_ = false, fgenRefusedSaid_ = false, fgenNoDepthSaid_ = false;
+    bool fgenReadFailSaid_ = false;
 };
 
 }  // namespace acmod

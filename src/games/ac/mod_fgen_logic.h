@@ -1,0 +1,360 @@
+// Assetto Corsa's mod, 0.9.7: frame generation's inputs (ac_framegen, ini only, off by default), the pure parts
+// (tests/ac_framegen_test.cpp runs them alone). Built with the SDK alone. For each of the four views and each frame the
+// core's frame generation wants vectors, the mod hands the core's vector helper (SqvfrHost::vectors_make) the view's
+// depth and its camera where it is: cbCamera on the GPU (the game writes it by Map: it never reaches the CPU in time),
+// copied at the eye's first scene draw; the focus views (2, 3) through their eye's camera with the twins' clip remap as
+// `postProjection`. What the helper makes goes to framegen_view as it is.
+//
+// cbCamera's convention (determined offline from the census of the stock game, checked at run time from a read-back):
+// floats 4j..4j+3 of each matrix hold the coefficients of output j (view +12 and +44 hold the view's x and z
+// translation, 207.2 and -224.0; projection +72 holds the x offset term, -0.169 in the left eye, +0.169 in the right),
+// so stored as the helper's row-vector matrices transposed: SQVFR_VECTORS_CAMERA_COLUMN_MAJOR. The left eye's offset
+// (R+L)/(R-L) is negative and sits as clip x's z coefficient unchanged, which only w = -z gives (w = z flips its sign):
+// forward -1. The camera positions of the two eyes differ by 0.06 along the view's x: metres, as the helper wants.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+
+#include "mod_probe_logic.h"
+
+namespace acmod {
+
+// ---- Settings ----
+
+// The head box (left, right, down, up, front, back of the eye, metres): what moves with the head alone. A cockpit seen
+// from the driver's eyes: the door and the pillars within 0.9 m to either side (left- or right-hand drive alike; the
+// world rarely comes that close sideways), the floor and the seat 1.0 m below, the roof 0.5 m above, the dash, the wheel
+// and the windscreen's foot within 1.5 m ahead (the bonnet beyond takes the world's vectors), the headrest 0.6 m back.
+inline constexpr float kFgenBoxDefault[6] = {0.9f, 0.9f, 1.0f, 0.5f, 1.5f, 0.6f};
+
+struct FgenSettings {
+    bool on = false;  // [mod_ac] ac_framegen
+    float box[6] = {kFgenBoxDefault[0], kFgenBoxDefault[1], kFgenBoxDefault[2],
+                    kFgenBoxDefault[3], kFgenBoxDefault[4], kFgenBoxDefault[5]};
+    bool boxGiven = false;  // ac_fg_box set (and valid)
+};
+
+// "left,right,down,up,front,back": six numbers, each 0..10. False: not that (the default stays).
+inline bool fgen_parse_box(const std::string& text, float (&out)[6]) {
+    float v[6] = {};
+    const char* p = text.c_str();
+    for (int i = 0; i < 6; ++i) {
+        while (*p == ' ')
+            ++p;
+        char* end = nullptr;
+        const double x = std::strtod(p, &end);
+        if (end == p || !(x >= 0) || x > 10)
+            return false;
+        v[i] = static_cast<float>(x);
+        p = end;
+        while (*p == ' ')
+            ++p;
+        if (i < 5) {
+            if (*p != ',')
+                return false;
+            ++p;
+        }
+    }
+    if (*p)
+        return false;
+    std::copy(v, v + 6, out);
+    return true;
+}
+
+inline FgenSettings fgen_settings(int on, const std::string* box, bool* boxOk = nullptr) {
+    FgenSettings s;
+    s.on = on == 1;
+    if (boxOk)
+        *boxOk = true;
+    if (box && !box->empty()) {
+        s.boxGiven = fgen_parse_box(*box, s.box);
+        if (boxOk)
+            *boxOk = s.boxGiven;
+    }
+    return s;
+}
+
+inline std::string fgen_box_text(const float (&b)[6]) {
+    return printf_string("left %.2f right %.2f down %.2f up %.2f front %.2f back %.2f m", b[0], b[1], b[2], b[3], b[4],
+                         b[5]);
+}
+
+// ---- cbCamera's convention, from its projection's 16 floats as stored (+64..+127) ----
+
+struct FgenConvention {
+    bool known = false;
+    bool columnMajor = false;  // SQVFR_VECTORS_CAMERA_COLUMN_MAJOR
+    int forward = 0;           // projectionForward: 1 w = z, -1 w = -z
+    // The projection as the helper reads it (row-vector, row-major): x scale and offset, y scale and offset (clip x =
+    // sx x + ox z, clip y = sy y + oy z), and its own depth terms (depth = a + b / distance).
+    double sx = 0, ox = 0, sy = 0, oy = 0, a = 0, b = 0;
+    std::string why;
+};
+
+inline FgenConvention fgen_convention(const float (&m)[16]) {
+    FgenConvention c;
+    const auto zero = [](float x) { return std::fabs(x) < 1e-6f; };
+    const auto unit = [](float x) { return std::fabs(std::fabs(x) - 1.0f) < 1e-3f; };
+    // Floats 12..15 the clip w row (output w's coefficients): stored transposed. Floats 3, 7, 11, 15: as the helper's.
+    const bool transposed = zero(m[12]) && zero(m[13]) && unit(m[14]) && zero(m[15]) && !zero(m[11]);
+    const bool plain = zero(m[3]) && zero(m[7]) && unit(m[11]) && zero(m[15]) && !zero(m[14]);
+    if (transposed == plain) {
+        c.why = transposed ? "both layouts fit (the depth row's constant is +-1)" : "neither layout fits a projection";
+        return c;
+    }
+    c.known = true;
+    c.columnMajor = transposed;
+    const float w = transposed ? m[14] : m[11];
+    c.forward = w > 0 ? 1 : -1;
+    c.sx = m[0];
+    c.sy = m[5];
+    c.ox = transposed ? m[2] : m[8];
+    c.oy = transposed ? m[6] : m[9];
+    c.a = m[10] / w;
+    c.b = transposed ? m[11] : m[14];
+    if (!(std::fabs(c.sx) > 1e-6) || !(std::fabs(c.sy) > 1e-6)) {
+        c.known = false;
+        c.why = "the projection's x or y scale is 0";
+    }
+    return c;
+}
+
+// depth = a + b / distance from near and far (AC's ordinary depth: 0 near, 1 far). False: not a frustum.
+inline bool fgen_depth_terms(float n, float f, double (&t)[2]) {
+    if (!(n > 0) || !(f > n) || !std::isfinite(f))
+        return false;
+    t[0] = static_cast<double>(f) / (static_cast<double>(f) - n);
+    t[1] = -static_cast<double>(n) * f / (static_cast<double>(f) - n);
+    return true;
+}
+
+// ---- The focus view's clip remap as the helper's postProjection ----
+
+// The twins' remap (x' = a x + b w, y' = c y + d w; mod_w2_logic.h w2_remap) as a 4x4 the helper multiplies after the
+// projection (clip' = clip x M, row vectors, row-major): M[0][0] = a, M[3][0] = b, M[1][1] = c, M[3][1] = d.
+inline void fgen_post_projection(const float (&abcd)[4], double (&m)[16]) {
+    for (double& x : m)
+        x = 0;
+    m[0] = abcd[0];
+    m[12] = abcd[1];
+    m[5] = abcd[2];
+    m[13] = abcd[3];
+    m[10] = 1;
+    m[15] = 1;
+}
+
+// ---- The fit (the gate's fg-vectors check) ----
+
+// One grid texel's read: this frame's luminance, the frame before's fetched through the vector and at the same texel
+// (the control), the local contrast, the raw depth, the vector, and whether the vector stays on the eye.
+struct FgenSample {
+    float lNow = 0, lVec = 0, lZero = 0, contrast = 0;
+    float depth = 0, vx = 0, vy = 0;
+    bool inside = false;
+    uint32_t px = 0, py = 0;  // the texel (eye pixels)
+};
+
+// What a read needs to class its texels: the eye's size, the projection, the depth terms, the head box.
+struct FgenGeometry {
+    uint32_t w = 0, h = 0;
+    FgenConvention cam;
+    double terms[2] = {};
+    float box[6] = {};
+};
+
+inline constexpr float kFgenTolRel = 0.10f;       // a fetched luminance within 10% of this frame's
+inline constexpr float kFgenTolAbs = 0.02f;       // ... or this close in absolute (dark texels)
+inline constexpr float kFgenContrastRel = 0.25f;  // a texel judged only with this much 3x3 contrast for its brightness
+inline constexpr float kFgenMovingPx = 1.0f;      // a texel whose vector is this long moves
+
+enum class FgenClass { Skip, World, Cockpit };
+
+// Where a texel's point lies about the eye (view axes: right, up, forward; metres) from its depth.
+inline bool fgen_point(const FgenGeometry& g, const FgenSample& s, double& x, double& y, double& d) {
+    const double denom = s.depth - g.terms[0];
+    if (!g.cam.known || !(std::fabs(denom) > 1e-12) || !g.w || !g.h)
+        return false;
+    d = g.terms[1] / denom;
+    if (!(d > 0) || !std::isfinite(d))
+        return false;
+    const double nx = (s.px + 0.5) / g.w * 2 - 1, ny = 1 - (s.py + 0.5) / g.h * 2;
+    x = d * (nx - g.cam.ox * g.cam.forward) / g.cam.sx;
+    y = d * (ny - g.cam.oy * g.cam.forward) / g.cam.sy;
+    return true;
+}
+
+// The head box in the view's axes (the head taken as level: a check, not the helper's own test).
+inline FgenClass fgen_class(const FgenGeometry& g, const FgenSample& s) {
+    double x, y, d;
+    if (!fgen_point(g, s, x, y, d))
+        return s.depth >= 1.0f ? FgenClass::World : FgenClass::Skip;  // (the sky: as far as it gets)
+    const bool in = x > -g.box[0] && x < g.box[1] && y > -g.box[2] && y < g.box[3] && d < g.box[4] && d > -g.box[5];
+    return in ? FgenClass::Cockpit : FgenClass::World;
+}
+
+inline bool fgen_matches(float now, float other) {
+    return std::fabs(other - now) <= kFgenTolRel * std::max(now, other) + kFgenTolAbs;
+}
+
+struct FgenFitTally {
+    uint64_t checks = 0, reads = 0, judged = 0, moving = 0;
+    uint64_t worldJudged = 0, worldFit = 0, worldZeroFit = 0;
+    uint64_t cockpitJudged = 0, cockpitFit = 0, cockpitZeroFit = 0;
+};
+
+// A texel judged: on the eye through its vector, with contrast enough that a wrong place shows.
+inline bool fgen_judged(const FgenSample& s) {
+    return s.inside && std::isfinite(s.lNow) && std::isfinite(s.lVec) && std::isfinite(s.lZero) &&
+           s.contrast >= kFgenContrastRel * std::max(s.lNow, kFgenTolAbs * 4);
+}
+
+inline void fgen_fit_add(FgenFitTally& t, const FgenGeometry& g, const FgenSample& s) {
+    if (!fgen_judged(s))
+        return;
+    const FgenClass c = fgen_class(g, s);
+    if (c == FgenClass::Skip)
+        return;
+    ++t.judged;
+    if (std::hypot(s.vx, s.vy) >= kFgenMovingPx)
+        ++t.moving;
+    const bool fit = fgen_matches(s.lNow, s.lVec), zero = fgen_matches(s.lNow, s.lZero);
+    if (c == FgenClass::World) {
+        ++t.worldJudged;
+        t.worldFit += fit;
+        t.worldZeroFit += zero;
+    } else {
+        ++t.cockpitJudged;
+        t.cockpitFit += fit;
+        t.cockpitZeroFit += zero;
+    }
+}
+
+inline double fgen_pct(uint64_t part, uint64_t whole) {
+    return whole ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0;
+}
+
+// The gate's thresholds.
+inline constexpr double kFgenFitPass = 70.0;     // % of judged texels predicted by the vectors, each class
+inline constexpr double kFgenFreshPass = 95.0;   // % of frames with all four views made
+inline constexpr double kFgenMovingMin = 10.0;   // % of judged texels moving: below it there's no motion to judge
+inline constexpr uint64_t kFgenWorldMin = 200;   // judged world texels the verdict needs
+inline constexpr uint64_t kFgenCockpitMin = 50;  // ... cockpit texels
+inline constexpr double kFgenControlGap = 15.0;  // the zero vectors' world fit this far below the vectors' at least
+inline constexpr double kFgenStaleMax = 5.0;     // % of asked frames answered 0 or not fresh
+
+struct FgenGate {
+    FgenFitTally fit;
+    uint64_t frames = 0, framesAll = 0;  // frames the vectors were wanted for, and those with all four views made
+    uint32_t views = 0;                  // distinct views made at least once
+    uint64_t refused = 0;                // the helper's refusals
+    bool live = false;                   // the key on, frame generation wanting vectors, the helper offered
+    std::string off;                     // why not (live false)
+};
+
+inline std::string fgen_moving_text(const FgenFitTally& t) {
+    return printf_string("moving=%.1f", fgen_pct(t.moving, t.judged));
+}
+
+inline bool fgen_no_motion(const FgenFitTally& t) {
+    return t.judged && fgen_pct(t.moving, t.judged) < kFgenMovingMin;
+}
+
+inline std::string fgen_gate_vectors(const FgenGate& g, bool& pass) {
+    std::string failed;
+    const auto fail = [&](const std::string& why) { failed += (failed.empty() ? "" : "; ") + why; };
+    const FgenFitTally& t = g.fit;
+    const double world = fgen_pct(t.worldFit, t.worldJudged), cockpit = fgen_pct(t.cockpitFit, t.cockpitJudged);
+    const double fresh = fgen_pct(g.framesAll, g.frames);
+    if (!g.live)
+        fail("not live: " + g.off);
+    else if (!g.frames)
+        fail("no frame with the vectors wanted");
+    if (g.live && g.frames && fresh < kFgenFreshPass)
+        fail(printf_string("fresh below %.0f%%", kFgenFreshPass));
+    if (g.live && g.views < 4)
+        fail(printf_string("%u of 4 views made", g.views));
+    if (g.live && !t.reads)
+        fail("no check read back (ac_checks 0, or every frame in the cost window?)");
+    else if (fgen_no_motion(t))
+        fail(printf_string("no motion to judge (%s%% of judged texels' vectors %.0f pixel or longer)",
+                           fgen_moving_text(t).c_str(), kFgenMovingPx));
+    else if (g.live) {
+        if (t.worldJudged < kFgenWorldMin)
+            fail(printf_string("%llu world texels judged, %llu needed", static_cast<unsigned long long>(t.worldJudged),
+                               static_cast<unsigned long long>(kFgenWorldMin)));
+        else if (world < kFgenFitPass)
+            fail(printf_string("world_fit below %.0f", kFgenFitPass));
+        if (t.cockpitJudged < kFgenCockpitMin)
+            fail(printf_string("%llu cockpit texels judged, %llu needed (the head box sees none?)",
+                               static_cast<unsigned long long>(t.cockpitJudged),
+                               static_cast<unsigned long long>(kFgenCockpitMin)));
+        else if (cockpit < kFgenFitPass)
+            fail(printf_string("cockpit_fit below %.0f", kFgenFitPass));
+    }
+    pass = failed.empty();
+    return printf_string(
+        "ac gate fg-vectors: world_fit=%.1f cockpit_fit=%.1f fresh=%.1f views=%u refused=%llu "
+        "world_judged=%llu cockpit_judged=%llu %s checks=%llu reads=%llu -> %s",
+        world, cockpit, fresh, g.views, static_cast<unsigned long long>(g.refused),
+        static_cast<unsigned long long>(t.worldJudged), static_cast<unsigned long long>(t.cockpitJudged),
+        fgen_moving_text(t).c_str(), static_cast<unsigned long long>(t.checks),
+        static_cast<unsigned long long>(t.reads), pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
+}
+
+// The control: the same texels with vectors of zero (the frame before's luminance at the same texel). Fails as it must
+// when the vectors clearly beat none on the static world.
+inline std::string fgen_gate_vectors_control(const FgenGate& g, bool& failedAsItMust) {
+    const FgenFitTally& t = g.fit;
+    const double world = fgen_pct(t.worldFit, t.worldJudged), zero = fgen_pct(t.worldZeroFit, t.worldJudged),
+                 cockpit = fgen_pct(t.cockpitZeroFit, t.cockpitJudged);
+    const bool noMotion = !t.reads || fgen_no_motion(t);
+    failedAsItMust = !noMotion && t.worldJudged >= kFgenWorldMin && zero <= world - kFgenControlGap;
+    return printf_string(
+        "ac gate fg-vectors control: world_fit=%.1f cockpit_fit=%.1f (zero vectors; the vectors' world_fit %.1f) "
+        "world_judged=%llu %s -> %s",
+        zero, cockpit, world, static_cast<unsigned long long>(t.worldJudged), fgen_moving_text(t).c_str(),
+        failedAsItMust ? "FAIL as it must"
+        : noMotion ? printf_string("CHECK (no motion to judge: %s%% of judged texels' vectors %.0f pixel or longer)",
+                                   fgen_moving_text(t).c_str(), kFgenMovingPx)
+                         .c_str()
+                   : "CHECK (zero vectors fit the world about as well: the check can't tell vectors from none)");
+}
+
+// Frame generation's asks: frames the core asked for (view 0's asks), those answered fresh for both eyes, and the share
+// of asked frames answered 0 or not fresh.
+struct FgenAsks {
+    uint64_t asked = 0, generated = 0, refusedFrames = 0;
+};
+
+inline std::string fgen_gate_on(const FgenAsks& a, bool live, bool& pass) {
+    const double stale = fgen_pct(a.asked - std::min(a.generated, a.asked), a.asked);
+    std::string failed;
+    if (!live)
+        failed = "not live";
+    else if (!a.asked)
+        failed =
+            "frame generation never asked (is [experiment] framegen=1, and does the core's 'framegen: on' line show?)";
+    else if (!a.generated)
+        failed = "no frame answered fresh";
+    else if (stale > kFgenStaleMax)
+        failed = printf_string("stale above %.0f%%", kFgenStaleMax);
+    pass = failed.empty();
+    return printf_string("ac gate fg-on: generated=%llu asked=%llu stale=%.1f refused_frames=%llu -> %s",
+                         static_cast<unsigned long long>(a.generated), static_cast<unsigned long long>(a.asked), stale,
+                         static_cast<unsigned long long>(a.refusedFrames),
+                         pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
+}
+
+inline std::string fgen_gate_masks(bool ui, const std::string& uiWhy, bool& pass) {
+    pass = true;
+    return printf_string(
+        "ac gate fg-masks: ui=%d reactive=0 glass=0 (%s; reactive and glass masks not built: smoke, "
+        "spray and glass move with the vectors of what is behind them) -> PASS",
+        ui ? 1 : 0, ui ? "the HUD's coverage handed over" : ("no UI mask: " + uiWhy).c_str());
+}
+
+}  // namespace acmod

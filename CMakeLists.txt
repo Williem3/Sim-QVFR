@@ -576,7 +576,7 @@ set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src
   src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
   src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
   src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp
-  src/games/ac/mod_fg_probe.cpp src/games/ac/mod_jitter.cpp)
+  src/games/ac/mod_fg_probe.cpp src/games/ac/mod_jitter.cpp src/games/ac/mod_fgen.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1361,6 +1361,30 @@ target_include_directories(ac_mask_test PRIVATE src src/mod_api)
 target_compile_definitions(ac_mask_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ac_mask_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_mask_test PRIVATE d3d11 d3dcompiler)
+# Mod 0.9.7, frame generation's inputs (tests/ac_framegen_test.cpp): cbCamera's convention and its controls, the depth
+# terms, the focus view's remap as the helper's postProjection against the twins', the head box's key; on WARP the
+# sample-0 depth copy against the multisampled depth with the caller's state put back, the luminance copy, the check's
+# grid on a known shift; the gate's maths (fg-vectors and its control, no motion, fg-on, fg-masks).
+sim_qvfr_test(ac_framegen_test tests/ac_framegen_test.cpp)
+target_include_directories(ac_framegen_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_framegen_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_framegen_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_framegen_test PRIVATE d3d11 d3dcompiler)
+# Mod 0.9.7 on WARP through the core's hooks and its real vector helper (tests/ac_framegen_warp_test.cpp), the pre-flight
+# test of the live path: cbCamera written by Map as the game writes it, a known camera move, every texel of an eye and its
+# focus view against the analytic vector, the camera still giving zero, the helper's first refusals answered 0, the gate's
+# lines (fg-vectors PASS, its control FAIL as it must, fg-on), ac_framegen=0 and a restarted session. The _off variant:
+# [experiment] framegen=0: nothing offered, answered or asked of the helper.
+foreach(_fg ac_framegen_warp_test ac_framegen_off_warp_test)
+  sim_qvfr_test(${_fg} tests/ac_framegen_warp_test.cpp)
+  target_compile_definitions(${_fg} PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  add_dependencies(${_fg} sim_qvfr_ac)
+  target_include_directories(${_fg} PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+  target_compile_options(${_fg} PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(${_fg} PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+endforeach()
+target_compile_definitions(ac_framegen_off_warp_test PRIVATE SQVFR_FG_NOT_WANTED=1)
 # Mod 0.9.4, the frame generation probe's pure parts (tests/ac_fg_probe_test.cpp): the previous camera against the frame
 # before's in both orders of the product, the other eye's and the current; the draw keys' stability and motion; the UI
 # target's test.
@@ -2019,7 +2043,8 @@ set(SIM_QVFR_GPU_TESTS
   ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test
   ac_layout_probe_warp_test ac_w3b_warp_test
   # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
-  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test ac_off_skip_warp_test)
+  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test ac_off_skip_warp_test
+  ac_framegen_test ac_framegen_warp_test ac_framegen_off_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)
