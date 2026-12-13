@@ -79,7 +79,8 @@ constexpr const char* kDeveloperKeys[] = {
     "ac_w1_instancing", "ac_w1_ab", "ac_w1_views_per_draw", "ac_w1_pixel_twins", "ac_w2", "ac_w2_follow",
     "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
     "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
-    "ac_without_csp", "ac_fg_probe", "ac_sweep_sizes", "ac_cost_window", "ac_jitter_probe"};
+    "ac_without_csp", "ac_fg_probe", "ac_sweep_sizes", "ac_cost_window", "ac_jitter_probe",
+    "ac_stock_plain"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -387,7 +388,20 @@ public:
             d->GetImmediateContext(&context_);
             if (!context_)
                 return;
-            const bool w0On = w0_.active();
+            bool w0On = w0_.active();
+            // ac_stock_plain (ini only, the off test): nothing of the mod's in the game (no hooks, no timing, no
+            // stock file), for a profiler's stock capture.
+            if (w0_.stock()) {
+                const bool plain = toggle("ac_stock_plain") == 1;
+                log(plain ? "ac: the off test, plain (ac_stock_plain 1): nothing installed this session (no hooks, no "
+                            "timing, no stock file): the game exactly as without the mod's observers"
+                          : "ac: the off test, timed (ac_stock_plain 0): the mod observes the game to time it (its "
+                            "observers' own work in the stock numbers) and writes the stock file");
+                if (plain) {
+                    w0On = false;
+                    probe_.configure(acmod::probe_settings(0, -1, -1));
+                }
+            }
             if (w0On)
                 w0_.attach(d, context_);
             w0Attached_ = w0On;

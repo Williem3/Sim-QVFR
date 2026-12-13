@@ -80,7 +80,10 @@ void W0::off_test_running() { offTestDue_.store(true); }  // (the render thread 
 
 // ---- The cost's timers (both launches alike) ----
 
+// The cost's timers run with ac_checks or in the off test only: a player's launch has no timing queries of the mod's.
 void W0::cost_begin_frame(ID3D11DeviceContext* context) {
+    if (!settings_.checks && !stock_.load())
+        return;
     if (costTiming_) {
         if (!costTiming_->ended) {
             context->End(costTiming_->disjoint);
@@ -158,6 +161,8 @@ void W0::cost_scene_end(ID3D11DeviceContext* context) {
 // At a frame's end (finish_frame), the render thread's: its CPU time and the wall time since the last frame's end, for
 // the frames that drew eyes.
 void W0::cost_frame() {
+    if (!settings_.checks && !stock_.load())
+        return;
     const uint64_t cpu = thread_time_100ns();
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now);
