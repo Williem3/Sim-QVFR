@@ -304,6 +304,7 @@ void W0::clear_ps_cache() {
         release(info.posTwin);
     }
     psInfo_.clear();
+    psLast_.forget();
 }
 
 void W0::clear_vs_cache() {
@@ -312,6 +313,7 @@ void W0::clear_vs_cache() {
         release(info.instTwin);
     }
     vsInfo_.clear();
+    vsLast_.forget();
 }
 
 void W0::release_caches() {
@@ -1076,8 +1078,11 @@ void W0::note_writes(uint32_t count, void* const* rtvs, void* dsv) {
 void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances) {
     auto* context = static_cast<ID3D11DeviceContext*>(c);
     tick(context);
-    LARGE_INTEGER start;
-    QueryPerformanceCounter(&start);
+    // (0.9.6: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER start = {};
+    if (timed)
+        QueryPerformanceCounter(&start);
     unseenDraw_ = false;
     w1Draw_ = false;
     if (!drawnSinceBind_) {
@@ -1158,7 +1163,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
     }
     if ((selfCheckPending_ || dustPending_) && !midDone_ && check_ == Check::None)
         mid_check_before(context, entry, drawCount, instances);
-    const double ms = ms_since(start);
+    const double ms = (timed ? ms_since(start) : 0.0);
     counts_.checkMs += ms;
     sinceSummary_.checkMs += ms;
     w1_before(context, entry);  // (timed on its own)
@@ -1189,8 +1194,12 @@ void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
 }
 
 const W0::PsInfo& W0::ps_info(ID3D11PixelShader* ps) {
-    if (const auto it = psInfo_.find(ps); it != psInfo_.end())
+    if (const PsInfo* last = psLast_.find(ps))
+        return *last;
+    if (const auto it = psInfo_.find(ps); it != psInfo_.end()) {
+        psLast_.remember(ps, &it->second);  // (node-based map: the reference stays until the cache is cleared)
         return it->second;
+    }
     PsInfo info;
     UINT seen = 0, seenSize = sizeof(seen);
     info.seen = SUCCEEDED(ps->GetPrivateData(sqvfr::kMultiViewShaderSeen, &seenSize, &seen)) && seen == 1;
@@ -1232,12 +1241,18 @@ const W0::PsInfo& W0::ps_info(ID3D11PixelShader* ps) {
     }
     if (psInfo_.size() >= kCacheMax)
         clear_ps_cache();
-    return psInfo_.emplace(ps, info).first->second;
+    const PsInfo& made = psInfo_.emplace(ps, info).first->second;
+    psLast_.remember(ps, &made);
+    return made;
 }
 
 const W0::VsInfo& W0::vs_info(ID3D11VertexShader* vs) {
-    if (const auto it = vsInfo_.find(vs); it != vsInfo_.end())
+    if (const VsInfo* last = vsLast_.find(vs))
+        return *last;
+    if (const auto it = vsInfo_.find(vs); it != vsInfo_.end()) {
+        vsLast_.remember(vs, &it->second);
         return it->second;
+    }
     const int32_t backend = host_ && host_->size >= offsetof(SqvfrHost, multi_view_shaders_backend) + sizeof(void*) &&
                                     host_->multi_view_shaders_backend
                                 ? host_->multi_view_shaders_backend()
@@ -1262,7 +1277,9 @@ const W0::VsInfo& W0::vs_info(ID3D11VertexShader* vs) {
     }
     if (vsInfo_.size() >= kCacheMax)
         clear_vs_cache();
-    return vsInfo_.emplace(vs, info).first->second;
+    const VsInfo& made = vsInfo_.emplace(vs, info).first->second;
+    vsLast_.remember(vs, &made);
+    return made;
 }
 
 // The draw about to go on: a pixel shader that asks a widened multisampled texture its size draws with its MS-dims

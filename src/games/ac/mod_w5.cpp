@@ -280,8 +280,11 @@ void W0::w5_redraw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
     w5Pending_ = W5Pending();
     if (!p.on)
         return;
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    // (0.9.6: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER t0 = {};
+    if (timed)
+        QueryPerformanceCounter(&t0);
     const auto done = [&](W5Way way, const char* failure) {
         if (way == W5Way::Redrawn) {
             ++w1c_.doubled;
@@ -304,7 +307,7 @@ void W0::w5_redraw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
                               sessions_, static_cast<unsigned long long>(current_), w5_kind_name(w5_kind(p.entry)),
                               w1_skip_name(p.why), failure));
         }
-        const double ms = w5_ms_since(t0);
+        const double ms = (timed ? w5_ms_since(t0) : 0.0);
         w1c_.cpuMs += ms;
         w1Since_.cpuMs += ms;
     };

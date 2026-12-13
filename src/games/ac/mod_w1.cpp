@@ -600,15 +600,18 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         return;
     }
     mask_before_draw(context);  // (0.9.4: once per eye pass, at its first depth-tested scene draw; the state put back)
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    // (0.9.6: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER t0 = {};
+    if (timed)
+        QueryPerformanceCounter(&t0);
     const auto skipped = [&](W1Skip why) {
         ++w1c_.skips[static_cast<uint32_t>(why)];
         ++w1Since_.skips[static_cast<uint32_t>(why)];
         w1_views_off(context);
         if (why != W1Skip::OffFrame)
             w5_count(context, entry, W5Way::EyeAlone, why);
-        const double ms = since_ms(t0);
+        const double ms = (timed ? since_ms(t0) : 0.0);
         w1c_.cpuMs += ms;
         w1Since_.cpuMs += ms;
     };
@@ -621,7 +624,7 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         w5Pending_.why = why;
         w5Pending_.vs = w5_vs_hash(context);
         w5Pending_.backend = w1Nvidia_ ? kW5Nvidia : kW5Instancing;
-        const double ms = since_ms(t0);
+        const double ms = (timed ? since_ms(t0) : 0.0);
         w1c_.cpuMs += ms;
         w1Since_.cpuMs += ms;
     };
@@ -738,7 +741,7 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         if (instancedTwins && w5Settings_.on) {
             --w1c_.sceneDraws;
             --w1Since_.sceneDraws;
-            const double ms = since_ms(t0);
+            const double ms = (timed ? since_ms(t0) : 0.0);
             w1c_.cpuMs += ms;
             w1Since_.cpuMs += ms;
             return w1_before(context, entry);  // (instancing now: no NVIDIA's again)
@@ -797,7 +800,7 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
                           two[1].TopLeftY, two[1].Width, two[1].Height, w1AskedW_, w1RealW_, w1RealW_, nr,
                           nr ? " (each moved alike)" : "", s.ps ? "drawn by its pixel-position twin" : "as it is"));
     }
-    const double ms = since_ms(t0);
+    const double ms = (timed ? since_ms(t0) : 0.0);
     w1c_.cpuMs += ms;
     w1Since_.cpuMs += ms;
 }
@@ -806,8 +809,11 @@ bool W0::on_draw_replace(void* c, int32_t entry, const SqvfrDrawCall* call) {
     if (!w1Draw_ || !w1Saved_.instanced || !call)
         return false;
     auto* context = static_cast<ID3D11DeviceContext*>(c);
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    // (0.9.6: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER t0 = {};
+    if (timed)
+        QueryPerformanceCounter(&t0);
     W1Saved& s = w1Saved_;
     if (s.layoutTwin)
         context->IASetInputLayout(s.layoutTwin);
@@ -828,15 +834,18 @@ bool W0::on_draw_replace(void* c, int32_t entry, const SqvfrDrawCall* call) {
     }
     if (s.layoutTwin)
         context->IASetInputLayout(s.layout);
-    const double ms = since_ms(t0);
+    const double ms = (timed ? since_ms(t0) : 0.0);
     w1c_.cpuMs += ms;
     w1Since_.cpuMs += ms;
     return drawn;
 }
 
 void W0::w1_after(ID3D11DeviceContext* context) {
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    // (0.9.6: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER t0 = {};
+    if (timed)
+        QueryPerformanceCounter(&t0);
     W1Saved& s = w1Saved_;
     if (w1Settings_.viewsPerDraw)
         w1_views_off(context);
@@ -865,7 +874,7 @@ void W0::w1_after(ID3D11DeviceContext* context) {
     drop(s.layout);
     s = W1Saved();
     w1Draw_ = false;
-    const double ms = since_ms(t0);
+    const double ms = (timed ? since_ms(t0) : 0.0);
     w1c_.cpuMs += ms;
     w1Since_.cpuMs += ms;
 }

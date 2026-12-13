@@ -1366,6 +1366,10 @@ target_link_libraries(ac_mask_test PRIVATE d3d11 d3dcompiler)
 # target's test.
 # Mod 0.9.5, the jitter-follow probe's maths (tests/ac_jitter_test.cpp): its phases, the FOV moved by a sub-pixel offset,
 # the judge of a game that follows (with its lag) or read its projection once.
+# Mod 0.9.6, the draw path's last-lookup memo (tests/ac_draw_path_test.cpp).
+sim_qvfr_test(ac_draw_path_test tests/ac_draw_path_test.cpp)
+target_include_directories(ac_draw_path_test PRIVATE src src/mod_api)
+target_compile_options(ac_draw_path_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ac_jitter_test tests/ac_jitter_test.cpp)
 target_include_directories(ac_jitter_test PRIVATE src src/mod_api)
 target_compile_options(ac_jitter_test PRIVATE /W4 /permissive- /utf-8)

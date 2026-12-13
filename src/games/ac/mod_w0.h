@@ -99,6 +99,7 @@
 #include "mod_mask_draw.h"
 #include "mod_fg_probe_logic.h"
 #include "mod_jitter_logic.h"
+#include "mod_draw_memo.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -494,6 +495,8 @@ private:
     // Caches by object address, dropped when the service says shaders were made since (a new object may sit there).
     std::unordered_map<const void*, PsInfo> psInfo_;
     std::unordered_map<const void*, VsInfo> vsInfo_;
+    LastLookup<PsInfo> psLast_;  // 0.9.6: the last lookup of each (forgotten with its cache)
+    LastLookup<VsInfo> vsLast_;
     uint64_t psGeneration_ = UINT64_MAX, vsGeneration_ = UINT64_MAX;
     // The self-check's own objects.
     bool checkTried_ = false;

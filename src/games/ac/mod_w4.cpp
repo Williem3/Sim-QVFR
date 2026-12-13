@@ -427,8 +427,11 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
         w2Snap_[e].frame != current_)
         return;
     auto* context = static_cast<ID3D11DeviceContext*>(c);
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    // (0.9.6: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER t0 = {};
+    if (timed)
+        QueryPerformanceCounter(&t0);
     if (w4ChainEye_ != e || w4ChainFrame_ != current_)
         w4_chain_reset(e);
     const uint32_t order = w4PostDraws_++;
@@ -467,7 +470,7 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
         }
         ps->Release();
     }
-    const double ms = w4_ms_since(t0);
+    const double ms = (timed ? w4_ms_since(t0) : 0.0);
     w4c_.cpuMs += ms;
     w4Since_.cpuMs += ms;
 }
