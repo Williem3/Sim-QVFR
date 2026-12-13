@@ -171,7 +171,7 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     const bool fg = w0 && w0->fg_on();
     g_fg.store(fg, std::memory_order_release);
     const bool w4 = w0 && ((w0->w4_settings().on && w0->w2_settings().on) ||
-                           (w0->w5_settings().on && w0->w1_settings().on) || fg);
+                           (w0->w5_settings().on && w0->w1_settings().on) || fg || w0->jitter_on());
     g_w4.store(w4, std::memory_order_release);
     o.draw_call_after = probe || w4 ? t_draw_call_after : nullptr;
     o.unmap = probe || fg ? t_unmap : nullptr;

@@ -98,6 +98,7 @@
 #include "mod_gate_logic.h"
 #include "mod_mask_draw.h"
 #include "mod_fg_probe_logic.h"
+#include "mod_jitter_logic.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -234,6 +235,11 @@ public:
     bool fg_on() const { return fgOn_; }
     // The thread an OpenXR entry came on (any thread): 0 the frame's end (frame_end), 1 a locate (qvfr_note_views).
     void fg_thread(int which);
+    // ---- 0.9.5: the jitter-follow probe (mod_jitter.cpp, mod_jitter_logic.h; ac_jitter_probe, off by default) ----
+    void configure_jitter(bool on) { jitterOn_ = on; }
+    bool jitter_on() const { return jitterOn_; }
+    // qvfr_jitter_views (the core's locate thread): inside the window, the located FOV moved by the phase's offset.
+    void jitter_views(SqvfrView* views, uint32_t count);
     // The game's buffer writes (the update and unmap observers, installed with the probe on).
     void on_update(void* resource, const void* box, const void* data);
     void on_unmap(void* resource);
@@ -1205,6 +1211,24 @@ public:
 private:
     uint64_t w5EyeAloneAfter_ = 0, w5EyeAloneFrame_ = UINT64_MAX;  // the refusal: frames with a draw for the eye alone
     std::atomic<bool> offTestDue_{false};
+
+    // ---- 0.9.5: the jitter-follow probe ----
+    void jitter_session_start();
+    void jitter_session_end();
+    void jitter_frame_begin(ID3D11DeviceContext* context);
+    void jitter_draw(ID3D11DeviceContext* context);
+    bool jitterOn_ = false, jitterSaid_ = false, jitterDone_ = false;
+    std::atomic<bool> jitterActive_{false};
+    uint64_t jitterFrom_ = 0;
+    std::mutex jitterMutex_;                 // the locate thread's samples against the render thread's
+    std::vector<JitterSample> jitterSamples_;
+    struct JitterRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int view = 0;
+    };
+    std::vector<JitterRead> jitterReads_;
+    bool jitterTaken_[2] = {};
 
     // ---- 0.9.4: the frame generation probe ----
     void fg_session_start();

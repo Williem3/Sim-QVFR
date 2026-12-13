@@ -65,7 +65,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.4";
+constexpr const char* kVersion = "0.9.5";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -79,7 +79,7 @@ constexpr const char* kDeveloperKeys[] = {
     "ac_w1_instancing", "ac_w1_ab", "ac_w1_views_per_draw", "ac_w1_pixel_twins", "ac_w2", "ac_w2_follow",
     "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
     "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
-    "ac_without_csp", "ac_fg_probe", "ac_sweep_sizes", "ac_cost_window"};
+    "ac_without_csp", "ac_fg_probe", "ac_sweep_sizes", "ac_cost_window", "ac_jitter_probe"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -166,6 +166,10 @@ public:
             w0_.fg_thread(1);
             w0_.w2_note_views(views, count);
         });
+    }
+    // 0.9.5, the jitter-follow probe (ac_jitter_probe): inside its window the located FOV moved by a known offset.
+    void qvfr_jitter_views(SqvfrView* views, uint32_t count) override {
+        safely(host_, "qvfr_jitter_views", [&] { w0_.jitter_views(views, count); });
     }
     void qvfr_set_gaze(const float (&tan)[2][2], const int32_t (&valid)[2], bool sample) override {
         safely(host_, "qvfr_set_gaze", [&] { w0_.w2_set_gaze(tan, valid, sample); });
@@ -458,6 +462,7 @@ private:
                                             toggle("ac_w5_layout_probe")));
         w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
         w0_.configure_fg(toggle("ac_fg_probe") == 1);  // (0.9.4: the frame generation probe, ini only, off by default)
+        w0_.configure_jitter(toggle("ac_jitter_probe") == 1);  // (0.9.5: the jitter-follow probe, ini only, off)
         {  // The cost's quiet window (ac_cost_window, ini only): 1200:1800 by default with ac_checks or in the off test.
             std::string text;
             sqvfr::setting(host_, "ac_cost_window", text);

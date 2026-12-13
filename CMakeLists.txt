@@ -576,7 +576,7 @@ set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src
   src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
   src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
   src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp
-  src/games/ac/mod_fg_probe.cpp)
+  src/games/ac/mod_fg_probe.cpp src/games/ac/mod_jitter.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1364,6 +1364,11 @@ target_link_libraries(ac_mask_test PRIVATE d3d11 d3dcompiler)
 # Mod 0.9.4, the frame generation probe's pure parts (tests/ac_fg_probe_test.cpp): the previous camera against the frame
 # before's in both orders of the product, the other eye's and the current; the draw keys' stability and motion; the UI
 # target's test.
+# Mod 0.9.5, the jitter-follow probe's maths (tests/ac_jitter_test.cpp): its phases, the FOV moved by a sub-pixel offset,
+# the judge of a game that follows (with its lag) or read its projection once.
+sim_qvfr_test(ac_jitter_test tests/ac_jitter_test.cpp)
+target_include_directories(ac_jitter_test PRIVATE src src/mod_api)
+target_compile_options(ac_jitter_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ac_fg_probe_test tests/ac_fg_probe_test.cpp)
 target_include_directories(ac_fg_probe_test PRIVATE src src/mod_api)
 target_compile_options(ac_fg_probe_test PRIVATE /W4 /permissive- /utf-8)
