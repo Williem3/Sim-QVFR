@@ -213,7 +213,8 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
     }
     if (!w1Timings_.empty())
         w1_read_timings(context);
-    w1_collect(context);
+    if (!quiet_)
+        w1_collect(context);
     w5_frame(context);  // (W5: the frame's backend, the A/B's switch, the last frame's CPU per backend)
     if (w5Settings_.on) {
         layoutProbe_.poll(context);  // (0.8.1: the layout measures back on the GPU, never waited for)
@@ -221,12 +222,13 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
     }
     const uint64_t sceneFrame = counts_.sceneFrames + 1;  // the session's scene frame this one is (when it has eyes)
     const uint32_t every = std::max(1u, w1Settings_.compareEvery);
-    w1CompareFrame_ = settings_.checks && sceneFrame % every == every / 2;  // (0.9.0: only with ac_checks)
-    w1SaveFrame_ = settings_.save && std::find(saveAt_.begin(), saveAt_.end(), sceneFramesTotal_ + 1) != saveAt_.end();
+    w1CompareFrame_ = settings_.checks && !quiet_ && sceneFrame % every == every / 2;  // (0.9.0: only with ac_checks)
+    w1SaveFrame_ = settings_.save && !quiet_ &&
+                   std::find(saveAt_.begin(), saveAt_.end(), sceneFramesTotal_ + 1) != saveAt_.end();
     w1Timed_ = settings_.checks && current_ % kTimeEvery == 0;  // (0.9.0: the GPU timings only with ac_checks)
     // W2 (the headset shows the focus view): a frame in 600 without the second view, its focus picture the frame
     // before's (ac_w2_ab); W1 alone: every 20th frame (ac_w1_ab).
-    w1OffFrame_ = w2Settings_.on ? w2Settings_.ab && w1Timed_ && (current_ / kTimeEvery) % 60 == 59 && !w1CompareFrame_ &&
+    w1OffFrame_ = !quiet_ && w2Settings_.on ? w2Settings_.ab && w1Timed_ && (current_ / kTimeEvery) % 60 == 59 && !w1CompareFrame_ &&
                                        !w1SaveFrame_
                                  : w1Settings_.ab && w1Timed_ && (current_ / kTimeEvery) % 2 == 1 && !w1CompareFrame_ &&
                                        !w1SaveFrame_;
@@ -406,7 +408,7 @@ bool W0::w1_views_on(ID3D11DeviceContext* context) {
     if (w1ViewsOn_)
         return true;
     // W5's fallback test (ac_w5_refuse_after): NVIDIA's two views "refused" at the first doubled draw past that frame.
-    if (w5Settings_.on && w5Settings_.refuseAfter && w1c_.frames > w5Settings_.refuseAfter) {
+    if (w5Settings_.on && w5Settings_.refuseAfter && w1c_.frames > w5Settings_.refuseAfter && !quiet_) {
         w5RefusedTest_ = true;
         return false;
     }

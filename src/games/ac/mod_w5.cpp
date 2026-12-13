@@ -150,7 +150,7 @@ void W0::w5_frame(ID3D11DeviceContext* context) {
     w5SceneCpuFrame_ = 0;
     w5SceneStart_ = 0;
     // The A/B: this frame's block's backend (stops at a fallback).
-    if (w5Ab_ && !w1FellBack_) {
+    if (w5Ab_ && !w1FellBack_ && !quiet_) {  // (0.9.4: no switch in the quiet window)
         const bool nvidia = w5_ab_backend(w1c_.frames, w5Settings_.abFrames) == kW5Nvidia;
         if (nvidia != w1Nvidia_) {
             w1_views_off(context);

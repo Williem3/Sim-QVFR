@@ -347,6 +347,9 @@ int SIM_QVFR_TEST_MAIN() {
 #ifdef SQVFR_AC_W3_MASK
     WritePrivateProfileStringW(L"mod_ac", L"ac_fg_probe", L"1", ini.c_str());  // (0.9.4: the probe beside the mask)
 #endif
+#ifdef SQVFR_AC_OFF_TEST
+    WritePrivateProfileStringW(L"mod_ac", L"ac_cost_window", L"10:100", ini.c_str());  // (the quiet window in 120 frames)
+#endif
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     const size_t logStart = log_text().size();
     std::wstring path = SQVFR_AC_DLL;
@@ -415,7 +418,8 @@ int SIM_QVFR_TEST_MAIN() {
         check(at != std::string::npos && has0("written to") && !has0("W2 on (ac_w2 1, session"),
               "the off test: the stock numbers written, no focus view");
         check(stock.valid && stock.gpuFrames > 0 && stock.eyeW == SW && stock.eyeH == SH && stock.offeredW == SW &&
-                  stock.cpuMs > 0,
+                  stock.cpuMs > 0 && stock.windowSet && stock.windowFirst == 10 && stock.windowLast == 109 &&
+                  stock.frames == 100,
               "the off test: the stock numbers' file read back (GPU frames timed, the eye drawn and offered)");
         check(has0("the eye drawn 800x640 (offered 800x640"), "the off test: the stock line names the eye drawn");
         DeleteFileW(file.c_str());

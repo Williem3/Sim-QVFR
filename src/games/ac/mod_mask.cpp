@@ -241,6 +241,8 @@ void W0::mask_scene_end(ID3D11DeviceContext* context, int e) {
 }
 
 void W0::mask_collect(ID3D11DeviceContext* context) {
+    if (quiet_)
+        return;  // (the quiet window: read later)
     for (auto it = maskReads_.begin(); it != maskReads_.end();) {
         MaskRead& r = *it;
         if (current_ < r.frame + 2 || !MaskDraw::read(context, r.staging, r.cells, current_ > r.frame + 300)) {

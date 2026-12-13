@@ -79,7 +79,7 @@ constexpr const char* kDeveloperKeys[] = {
     "ac_w1_instancing", "ac_w1_ab", "ac_w1_views_per_draw", "ac_w1_pixel_twins", "ac_w2", "ac_w2_follow",
     "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
     "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
-    "ac_without_csp", "ac_fg_probe", "ac_sweep_sizes"};
+    "ac_without_csp", "ac_fg_probe", "ac_sweep_sizes", "ac_cost_window"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -458,6 +458,17 @@ private:
                                             toggle("ac_w5_layout_probe")));
         w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
         w0_.configure_fg(toggle("ac_fg_probe") == 1);  // (0.9.4: the frame generation probe, ini only, off by default)
+        {  // The cost's quiet window (ac_cost_window, ini only): 1200:1800 by default with ac_checks or in the off test.
+            std::string text;
+            sqvfr::setting(host_, "ac_cost_window", text);
+            const bool def = toggle("ac_checks") == 1 || w0_.stock();
+            bool ok = true;
+            w0_.configure_cost_window(acmod::cost_window(
+                text, def ? acmod::CostWindow{acmod::kCostWindowFirst, acmod::kCostWindowFrames} : acmod::CostWindow{},
+                &ok));
+            if (!ok)
+                log("ac: ac_cost_window=" + text + " isn't <first scene frame>:<frames>: the default taken");
+        }
         liveSizes_.store(w0_.w2_settings().on && w0_.w3_settings().on);
         // W2 rides on W1's doubling: ac_w2 1 turns it on whatever ac_w1 says.
         const int w1On = w0_.w2_settings().on ? 1 : toggle("ac_w1");

@@ -411,6 +411,45 @@ void gate_lines() {
     check(!pass && has(l, "stock_eye=1008x1104") && has(l, "CHECK (the stock launch drew its eyes at 1008x1104, under the "
                                                           "2016x2208"),
           l.c_str());
+    // The quiet window: its text, its frames, the stock numbers from the same frames, no size change inside.
+    bool okw = false;
+    const CostWindow def{kCostWindowFirst, kCostWindowFrames};
+    const CostWindow w1 = cost_window("1500:600", def, &okw);
+    bool badOk = true;
+    const CostWindow w2 = cost_window("15x", def, &badOk);
+    check(okw && w1.first == 1500 && w1.frames == 600 && w1.contains(1500) && w1.contains(2099) && !w1.contains(2100) &&
+              !w1.contains(1499) && !badOk && w2.first == kCostWindowFirst && cost_window("", def).frames == 1800 &&
+              !cost_window("0", def).set() && cost_window("100:0", def).frames == kCostWindowFrames,
+          "cost window: '<first>:<frames>', its frames, a bad text gives the default, 0 none");
+    CostWindowSeen seen;
+    for (uint64_t f = 1500; f < 2100; ++f)
+        if (w1.contains(f))
+            seen.add(f);
+    check(seen.frames == 600 && seen.first == 1500 && seen.last == 2099, "cost window: the frames counted, first and last");
+    GateCost qw = q;
+    qw.windowSet = true;
+    qw.windowFirst = 1200;
+    qw.windowLast = 2999;
+    qw.frameMs = 13.9;
+    GateCost sw = back;
+    sw.windowSet = true;
+    sw.windowFirst = 1200;
+    sw.windowLast = 2999;
+    l = gate_cost(qw, stock_parse(stock_text(sw)), "read from x", pass);
+    check(pass && has(l, "window=1200..2999 stock_window=1200..2999") && has(l, "frame_ms=13.900"), l.c_str());
+    GateCost swOther = sw;
+    swOther.windowFirst = 300;
+    swOther.windowLast = 900;
+    l = gate_cost(qw, swOther, "read from x", pass);
+    check(!pass && has(l, "aren't from the same frames (stock 300..900, QVFR 1200..2999)"), l.c_str());
+    GateCost qMoved = qw;
+    qMoved.sizeChanges = 3;
+    l = gate_cost(qMoved, sw, "read from x", pass);
+    check(!pass && has(l, "3 live size changes inside the quiet window"), l.c_str());
+    GateCost qNone = qw;
+    qNone.frames = 0;
+    l = gate_cost(qNone, sw, "read from x", pass);
+    check(!pass && has(l, "the quiet window wasn't reached"), l.c_str());
     GateCost withOffered = stock;
     withOffered.offeredW = 2016;
     withOffered.offeredH = 2208;

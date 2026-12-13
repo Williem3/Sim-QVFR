@@ -277,6 +277,10 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     costWallMark_ = 0;
     costWritten_ = 0;
     costEyeW_ = costEyeH_ = 0;
+    costSeen_ = CostWindowSeen();
+    quiet_ = quietSaid_ = false;
+    costOwn_[0] = costOwn_[1] = costOwn_[2] = costOwn_[3] = 0;
+    costSizeChanges_ = 0;
     gateSweep_ = GateSweep();
     w5EyeAloneAfter_ = 0;
     w5EyeAloneFrame_ = UINT64_MAX;
@@ -478,8 +482,24 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     tracker_.begin_frame();
     finalResource_ = nullptr;
     finalPending_ = false;
-    sqvfr::compare_regions_poll(host_, context);
-    collect_results(context);
+    // 0.9.4: the quiet window (ac_cost_window): nothing of the checks' in this frame.
+    quiet_ = costWindow_.contains(counts_.sceneFrames + 1);
+    if (quiet_ && !quietSaid_) {
+        quietSaid_ = true;
+        log(printf_string("cost: the quiet window opens at scene frame %llu for %llu frames (session %u): no compares, "
+                          "read-backs, A/B switch, refusal or probe work; the cost line's numbers from it alone",
+                          static_cast<unsigned long long>(costWindow_.first),
+                          static_cast<unsigned long long>(costWindow_.frames), sessions_));
+    }
+    costOwnMark_[0] = counts_.checkMs;
+    costOwnMark_[1] = w1c_.cpuMs;
+    costOwnMark_[2] = w2c_.cpuMs;
+    costOwnMark_[3] = w4c_.cpuMs;
+    costSizeMark_ = w3c_.sizeChanges;
+    if (!quiet_) {
+        sqvfr::compare_regions_poll(host_, context);
+        collect_results(context);
+    }
     w1_frame_begin(context);
     w2_frame_begin(context);
     cost_begin_frame(context);
@@ -490,7 +510,7 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     // Each frame redraws the eyes: every copy stale (and the GPU timings that came back taken).
     copies_.all_written();
     copies_.poll(context);
-    if (!cameraReads_.empty())
+    if (!cameraReads_.empty() && !quiet_)
         read_cameras(context);
     if (!dumps_.empty())
         read_dumps(context);
@@ -498,7 +518,7 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
         read_grids(context);
     if (!measures_.empty())
         read_measures(context);
-    if (frame && frame % kSummaryEvery == 0)
+    if (frame && frame % kSummaryEvery == 0 && !quiet_)
         settings_.checks ? summary() : log(health());  // (0.9.0: the summaries only with ac_checks)
     // The service's shaders made since the caches were filled: an address may hold a new shader now.
     const uint64_t psGen = count(host_, SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION),
@@ -994,10 +1014,10 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
         for (uint64_t at : kSelfCheckAt)
             selfCheckPending_ = selfCheckPending_ || sceneFramesTotal_ + 1 == at;
         selfCheckPending_ = selfCheckPending_ || (midRetryAt_ && sceneFramesTotal_ + 1 == midRetryAt_);
-        selfCheckPending_ = selfCheckPending_ && settings_.checks;  // (0.9.0: only with ac_checks)
+        selfCheckPending_ = selfCheckPending_ && settings_.checks && !quiet_;  // (0.9.0: only with ac_checks)
         dustPending_ = settings_.save && is_dust_frame(sceneFramesTotal_ + 1);
         midDone_ = postDone_ = false;
-        cameraWanted_ = settings_.checks && cameraReads_.size() < 8 &&
+        cameraWanted_ = settings_.checks && !quiet_ && cameraReads_.size() < 8 &&
                         (!cameraRead_ || (current_ % kSummaryEvery) == kSummaryEvery - 3);
     }
 }

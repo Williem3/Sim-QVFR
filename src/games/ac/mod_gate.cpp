@@ -99,7 +99,7 @@ void W0::cost_begin_frame(ID3D11DeviceContext* context) {
         bool all = hr == S_OK && !dj.Disjoint && dj.Frequency;
         for (int i = 0; i < 4 && all; ++i)
             all = t.stamped[i] && context->GetData(t.ts[i], &ts[i], sizeof(ts[i]), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
-        if (all && ts[1] >= ts[0] && ts[3] >= ts[2]) {
+        if (all && ts[1] >= ts[0] && ts[3] >= ts[2] && (!costWindow_.set() || t.quiet)) {
             costC_.gpuMs += static_cast<double>((ts[1] - ts[0]) + (ts[3] - ts[2])) * 1000.0 / static_cast<double>(dj.Frequency);
             ++costC_.gpuFrames;
         }
@@ -132,6 +132,7 @@ void W0::cost_begin_frame(ID3D11DeviceContext* context) {
         return;
     t->busy = true;
     t->ended = false;
+    t->quiet = quiet_;
     t->frame = current_;
     std::memset(t->stamped, 0, sizeof(t->stamped));
     context->Begin(t->disjoint);
@@ -161,10 +162,17 @@ void W0::cost_frame() {
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&freq);
-    if (costWallMark_ && cpu >= costCpuMark_ && tracker_.last().hadSpan) {
+    // With a quiet window, its frames alone (the frame just finished was in it when quiet_ says so).
+    if (costWallMark_ && cpu >= costCpuMark_ && tracker_.last().hadSpan && (!costWindow_.set() || quiet_)) {
         costC_.cpuMs += static_cast<double>(cpu - costCpuMark_) / 10000.0;
         costC_.wallMs += static_cast<double>(now.QuadPart - costWallMark_) * 1000.0 / static_cast<double>(freq.QuadPart);
         ++costC_.frames;
+        costSeen_.add(counts_.sceneFrames);
+        costOwn_[0] += counts_.checkMs - costOwnMark_[0];
+        costOwn_[1] += w1c_.cpuMs - costOwnMark_[1];
+        costOwn_[2] += w2c_.cpuMs - costOwnMark_[2];
+        costOwn_[3] += w4c_.cpuMs - costOwnMark_[3];
+        costSizeChanges_ += w3c_.sizeChanges - costSizeMark_;
     }
     costCpuMark_ = cpu;
     costWallMark_ = now.QuadPart;
@@ -190,6 +198,18 @@ GateCost W0::cost_now() const {
     c.cpuMs = costC_.frames ? costC_.cpuMs / static_cast<double>(costC_.frames) : 0;
     c.fps = costC_.wallMs > 0 ? 1000.0 * static_cast<double>(costC_.frames) / costC_.wallMs : 0;
     c.gpuMs = costC_.gpuFrames ? costC_.gpuMs / static_cast<double>(costC_.gpuFrames) : 0;
+    c.windowSet = costWindow_.set();
+    c.windowFirst = costSeen_.first;
+    c.windowLast = costSeen_.last;
+    if (c.windowSet && !costSeen_.frames)
+        c.windowFirst = costWindow_.first;  // (not reached)
+    c.sizeChanges = costSizeChanges_;
+    const double n = costC_.frames ? static_cast<double>(costC_.frames) : 1.0;
+    c.frameMs = costC_.wallMs / n;
+    c.observersMs = costOwn_[0] / n;
+    c.doubledMs = costOwn_[1] / n;
+    c.w2Ms = costOwn_[2] / n;
+    c.w4Ms = costOwn_[3] / n;
     c.offeredW = offeredW_.load();
     c.offeredH = offeredH_.load();
     c.eyeW = costEyeW_ ? costEyeW_ : c.offeredW;
@@ -218,9 +238,13 @@ void W0::stock_write() {
     log(printf_string("stock cost (session %u, the off test: the game as stock): the eyes' scene parts %.3f ms on the GPU "
                       "(%llu timed frames), the render thread %.3f ms CPU a frame, %.1f fps over %llu frames, the eye drawn "
                       "%ux%u (offered %ux%u; the native eye isn't known to a mod with QVFR off: the QVFR launch's cost "
-                      "line judges it); %s %s",
+                      "line judges it), window %s, frame %.3f ms; %s %s",
                       sessions_, c.gpuMs, static_cast<unsigned long long>(c.gpuFrames), c.cpuMs, c.fps,
                       static_cast<unsigned long long>(c.frames), c.eyeW, c.eyeH, c.offeredW, c.offeredH,
+                      c.windowSet ? printf_string("%llu..%llu", static_cast<unsigned long long>(c.windowFirst),
+                                                  static_cast<unsigned long long>(c.windowLast)).c_str()
+                                  : "all frames",
+                      c.frameMs,
                       ok ? "written to" : "NOT written to", narrow(path).c_str()));
 }
 

@@ -182,7 +182,7 @@ void W0::fg_frame_begin(ID3D11DeviceContext* context) {
         it = fgCamReads_.erase(it);
     }
     // The window: the session's scene frames kFgFrom..kFgTo.
-    const bool in = counts_.sceneFrames >= kFgFrom && counts_.sceneFrames < kFgTo;
+    const bool in = counts_.sceneFrames >= kFgFrom && counts_.sceneFrames < kFgTo && !quiet_;
     if (in && !fgWindowSaid_) {
         fgWindowSaid_ = true;
         log(printf_string("ac probe: framegen: the window opens (session %u, frame %llu, scene frame %llu)", sessions_,

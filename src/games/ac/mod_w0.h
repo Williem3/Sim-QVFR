@@ -1175,7 +1175,7 @@ private:
         ID3D11Query* disjoint = nullptr;
         ID3D11Query* ts[4] = {};
         bool stamped[4] = {};
-        bool busy = false, ended = false;
+        bool busy = false, ended = false, quiet = false;
         uint64_t frame = 0;
     };
     std::vector<CostTiming> costTimings_;
@@ -1188,6 +1188,16 @@ private:
     int64_t costWallMark_ = 0;  // QueryPerformanceCounter then
     uint64_t costWritten_ = 0;  // stock: the frames written to kStockFile last
     uint32_t costEyeW_ = 0, costEyeH_ = 0;  // the eye's scene target as the game bound it (the eye size drawn)
+    // The quiet window ([mod_ac] ac_cost_window): this frame is in it (no compares, read-backs, A/B switch, refusal or
+    // probe work), what it counted, the mod's own CPU parts and the live size changes at the frame's start.
+    CostWindow costWindow_;
+    CostWindowSeen costSeen_;
+    bool quiet_ = false, quietSaid_ = false;
+    double costOwnMark_[4] = {}, costOwn_[4] = {};
+    uint64_t costSizeMark_ = 0, costSizeChanges_ = 0;
+public:
+    void configure_cost_window(const CostWindow& w) { costWindow_ = w; }
+private:
     GateSweep gateSweep_;
     uint64_t sweepWanted_ = 1;  // [mod_ac] ac_sweep_sizes (8 with the core's [experiment] size_sweep on, else 1)
 public:

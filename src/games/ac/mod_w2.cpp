@@ -584,14 +584,16 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     w2_pass_done();
-    w2_collect(context);
+    if (!quiet_)
+        w2_collect(context);
     w4_frame_begin();
     if (w2Settings_.follow || w3Settings_.on)
         w2Fixation_.frame_end();
     ++w2c_.frames;
     ++w2Since_.frames;
     if (w3Settings_.on)
-        w3_read(context, false);
+        if (!quiet_)
+            w3_read(context, false);
     w2_take_box(false);
     w2_projection_check();
     w2_crop_check();
@@ -728,7 +730,7 @@ void W0::w2_take_box(bool again) {
         // (W4 0.8.0: a chain found by structure waits for a replay check to be shown: one every 30 frames until then;
         // 0.9.0: that replay check alone, the self-checks' compares only with ac_checks)
         g.compare = w1CompareFrame_;
-        g.proof = !g.compare && w4_wants_check();
+        g.proof = !g.compare && !quiet_ && w4_wants_check();
         g.save = w1SaveFrame_;
     }
     if (!again && w2Frame_[0].valid)

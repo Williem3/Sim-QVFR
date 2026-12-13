@@ -195,6 +195,53 @@ struct GateCost {
     // eye, the FOV crop kept: the layout of qvfr_start); 0: not known. A stock launch can't know it (the core skips the
     // mod's start there: no layout reaches the mod).
     uint32_t nativeW = 0, nativeH = 0;
+    // The quiet window the numbers come from (scene frames first..last; windowSet false: every frame), the live focus
+    // size changes inside it, the frame's wall time (the frame's period on the render thread: its work and its wait
+    // together; xrWaitFrame isn't visible to a mod), and the mod's own CPU a frame by part (QVFR only).
+    bool windowSet = false;
+    uint64_t windowFirst = 0, windowLast = 0, sizeChanges = 0;
+    double frameMs = 0;
+    double observersMs = 0, doubledMs = 0, w2Ms = 0, w4Ms = 0;
+};
+
+// ---- The quiet window ([mod_ac] ac_cost_window=<first scene frame>:<frames>) ----
+
+struct CostWindow {
+    uint64_t first = 0, frames = 0;  // frames 0: none (every frame counts)
+    bool set() const { return frames > 0; }
+    bool contains(uint64_t sceneFrame) const { return set() && sceneFrame >= first && sceneFrame < first + frames; }
+};
+inline constexpr uint64_t kCostWindowFirst = 1200, kCostWindowFrames = 1800;
+// "first:frames" (both whole numbers, frames > 0); empty or "0": `def`; anything else: `def` too (`ok` false).
+inline CostWindow cost_window(const std::string& text, const CostWindow& def, bool* ok = nullptr) {
+    if (ok)
+        *ok = true;
+    if (text.empty())
+        return def;
+    if (text == "0")
+        return CostWindow();
+    const size_t colon = text.find(':');
+    char* end = nullptr;
+    const unsigned long long a = std::strtoull(text.c_str(), &end, 10);
+    const bool firstOk = colon != std::string::npos && end == text.c_str() + colon;
+    const unsigned long long b = firstOk ? std::strtoull(text.c_str() + colon + 1, &end, 10) : 0;
+    if (!firstOk || !end || *end != '\0' || b == 0) {
+        if (ok)
+            *ok = false;
+        return def;
+    }
+    return CostWindow{a, b};
+}
+
+// The window's bookkeeping: frames counted inside it, its first and last scene frame seen.
+struct CostWindowSeen {
+    uint64_t frames = 0, first = 0, last = 0;
+    void add(uint64_t sceneFrame) {
+        if (!frames)
+            first = sceneFrame;
+        last = sceneFrame;
+        ++frames;
+    }
 };
 
 inline constexpr const char* kStockFile = "ac-stock-cost.txt";
@@ -202,9 +249,11 @@ inline constexpr double kStockEyeTolerance = 0.97;  // the stock eye at least th
 
 inline std::string stock_text(const GateCost& c) {
     return printf_string("gpu_ms=%.4f\ncpu_ms=%.4f\nfps=%.3f\nframes=%llu\ngpu_frames=%llu\neye_w=%u\neye_h=%u\n"
-                         "offered_w=%u\noffered_h=%u\n",
+                         "offered_w=%u\noffered_h=%u\nwindow_first=%llu\nwindow_last=%llu\nframe_ms=%.4f\n",
                          c.gpuMs, c.cpuMs, c.fps, static_cast<unsigned long long>(c.frames),
-                         static_cast<unsigned long long>(c.gpuFrames), c.eyeW, c.eyeH, c.offeredW, c.offeredH);
+                         static_cast<unsigned long long>(c.gpuFrames), c.eyeW, c.eyeH, c.offeredW, c.offeredH,
+                         static_cast<unsigned long long>(c.windowSet ? c.windowFirst : 0),
+                         static_cast<unsigned long long>(c.windowSet ? c.windowLast : 0), c.frameMs);
 }
 inline GateCost stock_parse(const std::string& text) {
     GateCost c;
@@ -239,8 +288,15 @@ inline GateCost stock_parse(const std::string& text) {
             c.offeredW = static_cast<uint32_t>(v);
         else if (k == "offered_h")
             c.offeredH = static_cast<uint32_t>(v);
+        else if (k == "window_first")
+            c.windowFirst = static_cast<uint64_t>(v);
+        else if (k == "window_last")
+            c.windowLast = static_cast<uint64_t>(v);
+        else if (k == "frame_ms")
+            c.frameMs = v;
     }
     c.valid = got == 7 && c.frames > 0;
+    c.windowSet = c.windowLast > 0;
     return c;
 }
 
@@ -260,15 +316,34 @@ inline std::string gate_cost(const GateCost& q, const GateCost& stock, const std
                   printf_string("the stock launch drew its eyes at %ux%u, under the %ux%u the headset's native eye gives at "
                                 "these settings (an eye_scale under 100 in the off launch?): not the stock game's cost",
                                 stock.eyeW, stock.eyeH, q.nativeW, q.nativeH);
+    const auto more = [&](const std::string& why) { failed += std::string(failed.empty() ? "" : "; ") + why; };
+    if (q.windowSet && !q.frames)
+        more("the quiet window wasn't reached this session");
+    if (q.windowSet && q.sizeChanges)
+        more(printf_string("%llu live size changes inside the quiet window (the sweep or the menu): not one setting",
+                           static_cast<unsigned long long>(q.sizeChanges)));
+    if (q.windowSet && stock.valid &&
+        (!stock.windowSet || stock.windowFirst != q.windowFirst || stock.windowLast < q.windowFirst))
+        more(printf_string("the stock numbers aren't from the same frames (stock %llu..%llu, QVFR %llu..%llu)",
+                           static_cast<unsigned long long>(stock.windowFirst),
+                           static_cast<unsigned long long>(stock.windowLast),
+                           static_cast<unsigned long long>(q.windowFirst), static_cast<unsigned long long>(q.windowLast)));
     pass = failed.empty();
-    return printf_string("ac gate cost: gpu_ms=%.3f stock_gpu_ms=%.3f cpu_ms=%.3f stock_cpu_ms=%.3f fps=%.1f "
-                         "stock_fps=%.1f extra_gpu_ms=%.3f eye=%ux%u stock_eye=%ux%u native=%ux%u focus=%ux%u gpu_frames=%llu "
-                         "stock_gpu_frames=%llu (gpu: the eyes' scene parts, both eyes, D3D11 timestamps; extra_gpu_ms: "
-                         "the mod's own work outside them, QVFR only; cpu: the render thread a frame, GetThreadTimes) -> %s",
-                         q.gpuMs, stock.gpuMs, q.cpuMs, stock.cpuMs, q.fps, stock.fps, q.extraGpuMs, q.eyeW, q.eyeH,
-                         stock.eyeW, stock.eyeH, q.nativeW, q.nativeH, q.focusW, q.focusH, static_cast<unsigned long long>(q.gpuFrames),
-                         static_cast<unsigned long long>(stock.gpuFrames),
-                         pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
+    const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    return printf_string(
+        "ac gate cost: gpu_ms=%.3f stock_gpu_ms=%.3f cpu_ms=%.3f stock_cpu_ms=%.3f fps=%.1f stock_fps=%.1f "
+        "frame_ms=%.3f stock_frame_ms=%.3f extra_gpu_ms=%.3f own_observers_ms=%.3f own_doubled_ms=%.3f own_w2_ms=%.3f "
+        "own_w4_ms=%.3f eye=%ux%u stock_eye=%ux%u native=%ux%u focus=%ux%u gpu_frames=%llu stock_gpu_frames=%llu "
+        "window=%s stock_window=%s (gpu: the eyes' scene parts, both eyes, D3D11 timestamps; extra_gpu_ms: the mod's own "
+        "work outside them, QVFR only; cpu: the render thread a frame, GetThreadTimes; frame_ms: the render thread's "
+        "frame period, work and wait together: the wait in xrWaitFrame isn't visible to a mod, the core's \"views4 "
+        "pacing:\" line has it; own_*: the mod's own CPU a frame by part) -> %s",
+        q.gpuMs, stock.gpuMs, q.cpuMs, stock.cpuMs, q.fps, stock.fps, q.frameMs, stock.frameMs, q.extraGpuMs,
+        q.observersMs, q.doubledMs, q.w2Ms, q.w4Ms, q.eyeW, q.eyeH, stock.eyeW, stock.eyeH, q.nativeW, q.nativeH,
+        q.focusW, q.focusH, u(q.gpuFrames), u(stock.gpuFrames),
+        q.windowSet ? printf_string("%llu..%llu", u(q.windowFirst), u(q.windowLast)).c_str() : "all",
+        stock.windowSet ? printf_string("%llu..%llu", u(stock.windowFirst), u(stock.windowLast)).c_str() : "all",
+        pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
 }
 
 }  // namespace acmod
