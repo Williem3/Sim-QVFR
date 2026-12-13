@@ -91,6 +91,18 @@ void judge() {
     check(!once.rebuilds && once.follow < 0.3 && lo.find("reads it once (jitter through the located FOV will not reach the "
                                                          "picture)") != std::string::npos,
           lo.c_str());
+    // A game that follows on even frames only (the run's 50% at lag 0, 4 of 8 phases, no error): not "rebuilds".
+    std::vector<JitterSample> half = run(0, false, 1.0);
+    for (JitterSample& m : half)
+        if (m.frame % 2 == 1) {
+            m.mX = m.unX;
+            m.mY = m.unY;
+        }
+    const JitterResult h = jitter_judge(half, tol);
+    const std::string lh = jitter_text(h, kJitterFrames);
+    check(!h.rebuilds && h.lag == 0 && close_to(h.follow, 0.5, 0.02) && h.phases == 4 && h.even > 0.99 && h.odd < 0.01 &&
+              lh.find("it follows on some frames only") != std::string::npos && lh.find("even=100.0 odd=0.0") != std::string::npos,
+          lh.c_str());
     check(!jitter_judge({}, tol).rebuilds && jitter_text(jitter_judge({}, tol), 0).find("not judged") != std::string::npos,
           "jitter: nothing measured: not judged");
 }

@@ -59,6 +59,7 @@ struct JitterSample {
     uint64_t frame = 0;
     int eye = 0;
     int phase = -1;  // the offset's phase at the locate (-1: unjittered)
+    int calls = 0;   // the stereo locates seen for this frame and view (the last one's FOV kept)
     bool located = false, measured = false;
     double unX = 0, unY = 0, jitX = 0, jitY = 0;  // expected (unjittered, jittered)
     double mX = 0, mY = 0;                        // measured (cbCamera +72, +88)
@@ -70,8 +71,12 @@ struct JitterResult {
     size_t judged = 0;
     double maxErr = 0;     // the largest clip-unit miss at the best lag, over the frames that followed
     int phases = 0;        // distinct phases among the judged frames
-    bool rebuilds = false; // the game rebuilds its projection each frame (follow at or over half)
+    bool rebuilds = false; // the game rebuilds its projection each frame (follow at or over kJitterRebuilds)
+    double byLag[kJitterMaxLag + 1] = {};   // the share followed at each lag
+    double even = 0, odd = 0;               // at the best lag, over the even and the odd frames
+    double callsPerFrame = 0;               // stereo locates a frame and view, as seen
 };
+inline constexpr double kJitterRebuilds = 0.9;  // under it (and over a tenth): it follows on some frames only
 
 // Each measured frame's shift from its own unjittered terms against each candidate lag's expected shift (the measured
 // terms' sign taken as the game's: the comparison is of magnitudes moved the same way). A frame follows when both axes
@@ -85,7 +90,7 @@ inline JitterResult jitter_judge(const std::vector<JitterSample>& s, double tol)
         return nullptr;
     };
     for (int lag = 0; lag <= kJitterMaxLag; ++lag) {
-        size_t judged = 0, followed = 0;
+        size_t judged = 0, followed = 0, evenJ = 0, evenF = 0;
         double maxErr = 0;
         bool phaseSeen[kJitterPhases] = {};
         for (const JitterSample& m : s) {
@@ -100,6 +105,10 @@ inline JitterResult jitter_judge(const std::vector<JitterSample>& s, double tol)
             const double deX = sx * (e->jitX - e->unX), deY = sy * (e->jitY - e->unY);
             const double err = std::max(std::fabs(dmX - deX), std::fabs(dmY - deY));
             ++judged;
+            const bool even = m.frame % 2 == 0;
+            evenJ += even ? 1 : 0;
+            if (err <= tol)
+                evenF += even ? 1 : 0;
             if (err <= tol) {
                 ++followed;
                 maxErr = std::max(maxErr, err);
@@ -108,7 +117,10 @@ inline JitterResult jitter_judge(const std::vector<JitterSample>& s, double tol)
             }
         }
         const double follow = judged ? static_cast<double>(followed) / static_cast<double>(judged) : 0;
+        best.byLag[lag] = follow;
         if (judged && (best.judged == 0 || follow > best.follow)) {
+            best.even = evenJ ? static_cast<double>(evenF) / static_cast<double>(evenJ) : 0;
+            best.odd = judged > evenJ ? static_cast<double>(followed - evenF) / static_cast<double>(judged - evenJ) : 0;
             best.follow = follow;
             best.lag = lag;
             best.judged = judged;
@@ -118,16 +130,28 @@ inline JitterResult jitter_judge(const std::vector<JitterSample>& s, double tol)
                 best.phases += b ? 1 : 0;
         }
     }
-    best.rebuilds = best.judged && best.follow >= 0.5;
+    best.rebuilds = best.judged && best.follow >= kJitterRebuilds;
+    size_t located = 0, calls = 0;
+    for (const JitterSample& x : s)
+        if (x.located) {
+            ++located;
+            calls += static_cast<size_t>(std::max(x.calls, 1));
+        }
+    best.callsPerFrame = located ? static_cast<double>(calls) / static_cast<double>(located) : 0;
     return best;
 }
 
 inline std::string jitter_text(const JitterResult& r, uint64_t frames) {
-    return printf_string("ac probe: jitter: follow=%.1f lag_frames=%d phases=%d max_err=%.6f judged=%zu frames=%llu -> %s",
-                         100.0 * r.follow, r.lag, r.phases, r.maxErr, r.judged, static_cast<unsigned long long>(frames),
-                         !r.judged     ? "not judged (no frame measured: ac_checks off, or the window not reached)"
-                         : r.rebuilds  ? "the game rebuilds its projection each frame"
-                                       : "reads it once (jitter through the located FOV will not reach the picture)");
+    return printf_string(
+        "ac probe: jitter: follow=%.1f lag_frames=%d phases=%d max_err=%.6f judged=%zu frames=%llu by_lag=%.1f/%.1f/%.1f/%.1f "
+        "even=%.1f odd=%.1f locates_per_frame=%.2f -> %s",
+        100.0 * r.follow, r.lag, r.phases, r.maxErr, r.judged, static_cast<unsigned long long>(frames), 100.0 * r.byLag[0],
+        100.0 * r.byLag[1], 100.0 * r.byLag[2], 100.0 * r.byLag[3], 100.0 * r.even, 100.0 * r.odd, r.callsPerFrame,
+        !r.judged         ? "not judged (no frame measured: ac_checks off, or the window not reached)"
+        : r.rebuilds      ? "the game rebuilds its projection each frame"
+        : r.follow > 0.1  ? "it follows on some frames only (by lag and even/odd frames above): jitter through the located FOV "
+                            "would reach only those frames' pictures"
+                          : "reads it once (jitter through the located FOV will not reach the picture)");
 }
 
 }  // namespace acmod

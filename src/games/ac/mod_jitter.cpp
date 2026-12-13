@@ -87,14 +87,17 @@ void W0::jitter_views(SqvfrView* views, uint32_t count) {
             if (x.frame == frame && x.eye == s.eye) {
                 const bool measured = x.measured;
                 const double mx = x.mX, my = x.mY;
+                s.calls = x.calls + 1;
                 x = s;
                 x.measured = measured;
                 x.mX = mx;
                 x.mY = my;
                 replaced = true;
             }
-        if (!replaced && (active || jitterSamples_.size() < 4096) && jitterSamples_.size() < 8192)
+        if (!replaced && (active || jitterSamples_.size() < 4096) && jitterSamples_.size() < 8192) {
+            s.calls = 1;
             jitterSamples_.push_back(s);
+        }
     }
 }
 
