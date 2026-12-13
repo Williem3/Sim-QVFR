@@ -532,14 +532,27 @@ motion vectors for you, from what any renderer has: the view's depth and its cam
   moves the image with the head); what is in the box then comes out still. For both, the core uses the eyes' poses from
   the game's last stereo xrLocateViews in a scene space (LOCAL, STAGE...), and its view space is x right, y up, with +z
   forward (w = z) or -z forward (w = -z); a projection of neither shape leaves them off, and the line says so. Call each
-  focus view after its eye in the same frame: the core then follows a focus camera turned against its eye.
+  focus view after its eye in the same frame: the core then follows a focus camera turned against its eye (a focus view
+  called without its eye is taken to look where its eye looks, said once).
+- **What the head's options need beyond the world's vectors.** Both `projection` and `projectionBefore` must be the
+  real projections, of the same shape: the head's path is the head's view times `projectionBefore`, so a mod that
+  hands the frame before's view x projection as `viewMatrixBefore` with an identity `projectionBefore` gets the world's
+  vectors right and the head's wrong. The core checks the frame before's projection's shape and leaves the options off
+  when it fails (`asked, the frame before's projection isn't w = z or w = -z like this frame's ...`). And the view
+  space is in metres, as the tracking space is: a game in other units folds the scale into both matrices, view x
+  diag(s, s, s, 1) and diag(1/s, 1/s, 1/s, 1) x projection, with s the metres per game unit (0.01 for centimetres), so
+  the clip coordinates stay the same, and hands its depth terms in metres.
 - **The frame before's head, frames skipped, a pause.** The frame before's head pose is the one at your call for that
   view and purpose in the frame before (the core counts frames at its xrEndFrame). On a frame you skip there is nothing
   to do. The first call after a gap of one frame or more (a pause, a loading screen, a menu), like a view's very first
   call, has no frame before's pose: for that one frame the box takes the head as still and the head's motion is left
   in (`headRemoved` 0; frame generation then takes it out itself from its own poses). The next consecutive frame has
   it again. `viewMatrixBefore` / `projectionBefore` are always the camera of the frame just before this one, whether
-  or not you called then. Call before your xrEndFrame of the frame the view belongs to.
+  or not you called then. Call before your xrEndFrame of the frame the view belongs to. The core checks it: a call
+  that sees a newer eye pose than its call before with no xrEndFrame between them (a call for the next frame made
+  before the xrEndFrame of this one, or the game locating the next frame before drawing this one) is out of step,
+  treated as after a gap for that call, and logged. Two calls for the same view and purpose in one frame are fine:
+  the second uses the first's frame before. A refused call counts as a frame without a call.
 - **A game that locates its views in a VIEW space.** Poses in a head-locked space carry no head motion. A game that
   locates in a scene space as well (OpenComposite's second call) is fine: the core takes the scene space's poses. One
   that locates only in VIEW space gets the head's options off, and the state line says `asked, the game locates its
@@ -559,8 +572,13 @@ earlier frame).
 
 **How to call it.** Once a frame for each view and purpose you use, on the thread that draws with the game's immediate
 context, after the view's depth is complete. The core draws with its D3D11 hooks bypassed (your observers don't see
-its calls), puts the context's state back before it returns (your depth bound as a depth target again included) and
-never waits on the GPU. It holds no reference on your depth after the call. Everything is let go at the session's end.
+its calls), sets your predicate off for its draw (it can't skip the draw and leave old vectors marked fresh), puts the
+context's state back before it returns and never waits on the GPU. Put back: the input assembler, the vertex and pixel
+shaders, the pixel shader's constant buffer and resource in slot 0, the output merger's targets and depth (your depth
+bound as a depth target again included) with its UAVs, blend, depth-stencil and rasterizer state, the viewports and
+the predicate. Not touched: stream-output targets (no geometry shader in its draw). The geometry, hull and domain
+shaders are set off for its draw and come back without class instances (only a game using class linkage on those
+stages would notice). It holds no reference on your depth after the call. Everything is let go at the session's end.
 
 **What stays in your mod.** Your game's tuning: the box's size (how far the cockpit reaches), which views you hand
 over, when your depth is complete, any jitter you draw with. The core only does the maths every game shares.
@@ -569,14 +587,16 @@ over, when your depth is complete, any jitter you draw with. The core only does 
 
 | The line | What it tells you |
 | --- | --- |
-| `vectors: <modId>: view <n> (<purpose>): <w>x<h> at <x>,<y> of a <W>x<H> depth (<format>), depth terms <a> + <b> / distance; head box <state>; head's motion taken out: <state>` | The first call for that view and purpose, and each change of size, format or what the head's options could do. A state is `not asked`, `applied`, `applied, the head taken as still this frame (...)`, or `asked, ...` with why it is off (no located eye pose yet; no pose for this view's frame before, normal on the first call; the projection isn't w = z or w = -z; the game locates its views only in a head-locked (VIEW) space). The first call's one-frame states don't log again when the next frame has the pose. |
+| `vectors: <modId>: view <n> (<purpose>): <w>x<h> at <x>,<y> of a <W>x<H> depth (<format>), depth terms <a> + <b> / distance; head box <state>; head's motion taken out: <state>` | The first call for that view and purpose, and each change of size, format or what the head's options could do. A state is `not asked`, `applied`, `applied, the head taken as still this frame (...)`, or `asked, ...` with why it is off (no located eye pose yet; no pose for this view's frame before, normal on the first call, after a gap or out of step; the projection, or the frame before's, isn't w = z or w = -z; the game locates its views only in a head-locked (VIEW) space). The first call's one-frame states don't log again when the next frame has the pose. |
 | `vectors: <modId>: view <n> (<purpose>): a gap of <n> frames since its last call: the head taken as still in the box and its motion left in for this frame (<n> gaps so far)` | Once at the first gap of a view and purpose that asks for a head option, then every 1000th. Expected after a pause or a menu; many in a row mean the mod skips frames, or calls after its xrEndFrame. |
+| `vectors: <modId>: view <n> (<purpose>): out of step: a new eye pose arrived since its last call while the core saw no xrEndFrame between them: ... (call vectors_make before your xrEndFrame of the frame its views were located for; <n> so far)` | Once at the first such call of a view and purpose that asks for a head option, then every 1000th. The mod calls for the next frame before the xrEndFrame of this one, or the game locates a frame ahead: move the call. |
+| `vectors: <modId>: view <n> (<purpose>): no call for its eye (view <e>) in this pose sample: the focus camera is taken to look where its eye looks ...` | Once per focus view and purpose with a head option on. Right for a focus view drawn off-axis from its eye's camera; for a focus camera turned against its eye, call the eye first each frame. |
 | `vectors: <modId>: view <n> (<purpose>): the depth terms handed over (...) aren't the projection's (...)` | Once a view and purpose: your `depthTerms` don't match your projection's. The vectors read the depth through the projection, frame generation through the terms: fix whichever is wrong. |
-| `vectors: <modId>: view <n> (<purpose>): refused: <why> (<n> refused so far)` | Not made (`vectors_make` false, `out` untouched). Logged when the reason changes, and every 1000th time. |
+| `vectors: <modId>: view <n> (<purpose>): refused: <why> (<n> refused so far)` | Not made (`vectors_make` false, `out` untouched). Logged when the reason changes, and every 1000th time. A head box side below 0 has its own reason (`a head box side below 0 ...`). |
 
 `[experiment] vectors_service_log=1` in the launch's ini adds a line every 90 calls per view and purpose with the
-jitter, the clip shift, the head options' state and the gaps counted (off by default). An older core has no entry:
-`sqvfr::vectors_offered` is false and `sqvfr::vectors_make` answers false without touching `out`.
+jitter, the clip shift, the head options' state and the gaps and out-of-step calls counted (off by default). An older
+core has no entry: `sqvfr::vectors_offered` is false and `sqvfr::vectors_make` answers false without touching `out`.
 
 ### Frame generation: is it running?
 

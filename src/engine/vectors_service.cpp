@@ -17,7 +17,7 @@
 #include "../log.h"
 #include "../mod_api/mod.hpp"
 #include "context_hooks.h"
-#include "d3d11_state_guard.h"
+#include "d3d11_state.h"
 #include "vectors_math.h"
 
 namespace simqvfr::vectors {
@@ -85,7 +85,7 @@ static_assert(sizeof(Constants) % 16 == 0, "a constant buffer is whole float4s")
 // What a head option did this call.
 // kStill: the box applied with the head taken as still (no pose for the frame before); kNoBefore: the head's motion
 // left in for the same reason. Both pass at the next consecutive frame, so the state line doesn't count them a change.
-enum Option { kNotAsked = 0, kApplied, kNoPose, kNoBefore, kShape, kViewSpace, kStill };
+enum Option { kNotAsked = 0, kApplied, kNoPose, kNoBefore, kShape, kViewSpace, kStill, kShapeBefore };
 int settled(int o) {
     return o == kNoBefore || o == kStill ? kApplied : o;
 }
@@ -98,14 +98,18 @@ const char* option_text(int o) {
         case kNoPose:
             return "asked, no located eye pose yet (off)";
         case kNoBefore:
-            return "asked, no pose for this view's frame before (its first call, or after a gap): off this frame";
+            return "asked, no pose for this view's frame before (its first call, after a gap, or out of step): off "
+                   "this frame";
         case kShape:
             return "asked, the projection isn't w = z or w = -z (off)";
         case kViewSpace:
             return "asked, the game locates its views only in a head-locked (VIEW) space: no head motion known (off)";
         case kStill:
-            return "applied, the head taken as still this frame (no pose for its frame before: its first call, or "
-                   "after a gap)";
+            return "applied, the head taken as still this frame (no pose for its frame before: its first call, after "
+                   "a gap, or out of step)";
+        case kShapeBefore:
+            return "asked, the frame before's projection isn't w = z or w = -z like this frame's (a view x projection "
+                   "handed over as viewMatrixBefore?): off";
         default:
             return "?";
     }
@@ -135,6 +139,8 @@ struct Slot {
     // and the frame before's it used (a second call in the same frame uses it again), with the projection's shape.
     bool called = false;
     unsigned long long frame = 0, gaps = 0;
+    unsigned long long serial = 0, outOfStep = 0;  // the pose sample at the last call; calls out of step counted
+    bool focusAloneSaid = false;                   // a focus view with no call of its eye in the pose sample: said once
     dlss::M4 headAtLast = dlss::identity(), beforeAtLast = dlss::identity();
     bool headAtLastValid = false, beforeAtLastValid = false;
     double headZSign = 0;
@@ -378,13 +384,18 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         return 0;
     }
     const float box[6] = {in.headBox[0], in.headBox[1], in.headBox[2], in.headBox[3], in.headBox[4], in.headBox[5]};
-    bool boxFinite = true;
-    for (float b : box) boxFinite = boxFinite && std::isfinite(b) && b >= 0;
+    bool boxFinite = true, boxNegative = false;
+    for (float b : box) boxFinite = boxFinite && std::isfinite(b), boxNegative = boxNegative || b < 0;
     if (!finite(in.depthTerms, 2) || !finite(in.viewMatrix, 16) || !finite(in.projection, 16) ||
         !finite(in.viewMatrixBefore, 16) || !finite(in.projectionBefore, 16) || !std::isfinite(in.jitter[0]) ||
         !std::isfinite(in.jitter[1]) || (in.headBoxOn && !boxFinite)) {
         refuse(mod, view, purpose, &slot,
                "a value that isn't finite (a matrix, the depth terms, the jitter, or the box)");
+        return 0;
+    }
+    if (in.headBoxOn && boxNegative) {
+        refuse(mod, view, purpose, &slot,
+               "a head box side below 0 (each is a distance from the eye: left, right, down, up, front, back)");
         return 0;
     }
     const unsigned w = static_cast<unsigned>(r[2]), h = static_cast<unsigned>(r[3]);
@@ -418,7 +429,12 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         serial = s.poseSerial;
     }
     const bool shape = vectors::head_projection(projNow, zSign);
-    if (shape && pose.valid && !pose.headLocked) {
+    // The head path takes the frame before's projection alone (head view x projectionBefore): it must be a projection
+    // of the same shape, not a combined matrix (that gives the world's vectors right and the head's wrong).
+    double zSignBefore = 0;
+    const bool shapeBefore = shape && vectors::head_projection(projBefore, zSignBefore) && zSignBefore == zSign;
+    bool focusAlone = false;  // a focus view with no call of its eye in this pose sample: it looks where its eye looks
+    if (shape && shapeBefore && pose.valid && !pose.headLocked) {
         headNow = vectors::head_view(pose.q, pose.t, zSign);
         for (int i = 0; i < 3; ++i) eyePos[i] = pose.t[i];
         headNowValid = true;
@@ -426,14 +442,21 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         if (view >= 2 && eye.valid && eye.serial == serial && eye.zSign == zSign) {
             dlss::M4 focusHead;
             if (vectors::focus_head_view(eye.head, eye.view, viewNow, focusHead)) headNow = focusHead;
+        } else if (view >= 2) {
+            focusAlone = true;
         }
     }
     // The frame before's head view: the head at this view and purpose's call in the frame before (the core's xrEndFrame
     // counts the frames); a second call in the same frame uses that call's again. After a gap (or at the first call)
     // there is none: the box takes the head as still for this frame, the removal is left out.
+    // A call in what the counter calls the same frame that sees a newer pose sample is out of step: the mod's call for
+    // the next frame came before the core's xrEndFrame of this one (or the game located the next frame before drawing
+    // this one). Its frame before's pose isn't known: treated as after a gap.
     const unsigned long long frame = s.frames.load(std::memory_order_relaxed);
-    const bool next = slot.called && frame == slot.frame + 1, same = slot.called && frame == slot.frame;
-    const bool gap = slot.called && !next && !same;
+    const bool next = slot.called && frame == slot.frame + 1;
+    const bool same = slot.called && frame == slot.frame && serial == slot.serial;
+    const bool outOfStep = slot.called && frame == slot.frame && serial != slot.serial;
+    const bool gap = slot.called && !next && !same && !outOfStep;
     dlss::M4 headBefore = dlss::identity();
     bool before = false;
     if (headNowValid && slot.headZSign == zSign) {
@@ -443,7 +466,11 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
             headBefore = slot.beforeAtLast, before = true;
     }
     if (headAsked) {
-        const int missing = !shape ? kShape : !pose.valid ? kNoPose : pose.headLocked ? kViewSpace : kApplied;
+        const int missing = !shape            ? kShape
+                            : !shapeBefore    ? kShapeBefore
+                            : !pose.valid     ? kNoPose
+                            : pose.headLocked ? kViewSpace
+                                              : kApplied;
         if (in.headBoxOn) boxOption = missing == kApplied && !before ? kStill : missing;
         if (in.removeHead) removeOption = missing == kApplied && !before ? kNoBefore : missing;
     }
@@ -462,32 +489,6 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     if (headAsked && (before || boxStill) && !mats.headOk) {
         boxOption = in.headBoxOn ? kShape : kNotAsked;
         removeOption = in.removeHead ? kShape : kNotAsked;
-    }
-    if (gap) {  // said at the first gap of a view and purpose and every 1000th; counted in the verbose line
-        ++slot.gaps;
-        if (headAsked && (slot.gaps == 1 || slot.gaps % 1000 == 0))
-            logf(
-                "vectors: %s: view %d (%s): a gap of %llu frames since its last call: the head taken as still in the "
-                "box and its motion left in for this frame (%llu gaps so far)",
-                mod, view, purpose_text(purpose), frame - slot.frame - 1, slot.gaps);
-    }
-    // This call's head view: the next frame's frame before's; an eye's: its focus view's in this pose sample.
-    if (!same) {
-        slot.beforeAtLast = headBefore;
-        slot.beforeAtLastValid = before;
-    }
-    slot.headAtLast = headNow;
-    slot.headAtLastValid = headNowValid;
-    slot.headZSign = zSign;
-    slot.called = true;
-    slot.frame = frame;
-    if (view < 2) {
-        EyeCall& eye = s.eyes[view];
-        eye.valid = headNowValid;
-        eye.serial = serial;
-        eye.zSign = zSign;
-        eye.head = headNow;
-        eye.view = viewNow;
     }
 
     Constants c{};
@@ -519,10 +520,22 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     }
     {
         context_hooks::Bypass bypass;  // our calls aren't the game's: the mod's observers don't see them
-        StateGuard guard(context);
+        // What the draw changes, put back (d3d11_state.h): the game's predicate is set off first (it can't skip the
+        // draw and leave stale vectors marked fresh), the output merger's UAVs kept with its targets. Not touched, so
+        // left as they are: stream-output targets (no geometry shader draws here). Put back without their class
+        // instances: the geometry, hull and domain shaders (set off for the draw).
+        d3d11_state::Spec spec;
+        spec.parts = d3d11_state::kInputLayout | d3d11_state::kIABuffers | d3d11_state::kVS | d3d11_state::kPS |
+                     d3d11_state::kGsHsDs | d3d11_state::kOMUavs | d3d11_state::kBlend | d3d11_state::kDepth |
+                     d3d11_state::kRSState | d3d11_state::kViewports | d3d11_state::kPredication;
+        spec.psCb = {0, 1};
+        spec.psSrv = {0, 1};
+        spec.unbindFirst = true;
+        d3d11_state::Guard<> guard(context, spec);
         context->UpdateSubresource(s.constants.Get(), 0, nullptr, &c, 0, 0);
         ID3D11RenderTargetView* targets[2] = {slot.depthRtv.Get(), slot.motionRtv.Get()};
-        context->OMSetRenderTargets(2, targets, nullptr);  // first: the depth leaves the game's depth binding
+        // First: the depth leaves the game's depth binding (and its output merger UAVs come off).
+        context->OMSetRenderTargetsAndUnorderedAccessViews(2, targets, nullptr, 2, 0, nullptr, nullptr);
         context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
         context->OMSetDepthStencilState(nullptr, 0);
         context->IASetInputLayout(nullptr);
@@ -539,6 +552,52 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
         context->RSSetViewports(1, &vp);
         context->Draw(3, 0);
+    }
+
+    // Made: the head chain moves on only now (a refused call is a frame without a call). This call's head view is the
+    // next frame's frame before's; an eye's is its focus view's in this pose sample.
+    if (gap) {  // said at the first gap of a view and purpose and every 1000th; counted in the verbose line
+        ++slot.gaps;
+        if (headAsked && (slot.gaps == 1 || slot.gaps % 1000 == 0))
+            logf(
+                "vectors: %s: view %d (%s): a gap of %llu frames since its last call: the head taken as still in the "
+                "box and its motion left in for this frame (%llu gaps so far)",
+                mod, view, purpose_text(purpose), frame - slot.frame - 1, slot.gaps);
+    }
+    if (outOfStep) {
+        ++slot.outOfStep;
+        if (headAsked && (slot.outOfStep == 1 || slot.outOfStep % 1000 == 0))
+            logf(
+                "vectors: %s: view %d (%s): out of step: a new eye pose arrived since its last call while the core saw "
+                "no xrEndFrame between them: the head taken as still in the box and its motion left in for this call "
+                "(call vectors_make before your xrEndFrame of the frame its views were located for; %llu so far)",
+                mod, view, purpose_text(purpose), slot.outOfStep);
+    }
+    if (focusAlone && headAsked && !slot.focusAloneSaid) {
+        slot.focusAloneSaid = true;
+        logf(
+            "vectors: %s: view %d (%s): no call for its eye (view %d) in this pose sample: the focus camera is taken "
+            "to "
+            "look where its eye looks (call the eye first each frame for a focus camera turned against it)",
+            mod, view, purpose_text(purpose), view & 1);
+    }
+    if (!same) {
+        slot.beforeAtLast = headBefore;
+        slot.beforeAtLastValid = before;
+    }
+    slot.headAtLast = headNow;
+    slot.headAtLastValid = headNowValid;
+    slot.headZSign = zSign;
+    slot.called = true;
+    slot.frame = frame;
+    slot.serial = serial;
+    if (view < 2) {
+        EyeCall& eye = s.eyes[view];
+        eye.valid = headNowValid;
+        eye.serial = serial;
+        eye.zSign = zSign;
+        eye.head = headNow;
+        eye.view = viewNow;
     }
 
     ++slot.calls;
@@ -570,9 +629,9 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     if (s.verbose.load(std::memory_order_relaxed) && slot.calls % 90 == 1)
         logf(
             "vectors: %s: view %d (%s): call %llu: jitter %.3f, %.3f px; clip shift %.5f, %.5f; head box %s; head's "
-            "motion taken out: %s; %llu refused, %llu gaps so far",
+            "motion taken out: %s; %llu refused, %llu gaps, %llu out of step so far",
             mod, view, purpose_text(purpose), slot.calls, in.jitter[0], in.jitter[1], mats.clipX, mats.clipY,
-            option_text(boxOption), option_text(removeOption), slot.refusals, slot.gaps);
+            option_text(boxOption), option_text(removeOption), slot.refusals, slot.gaps, slot.outOfStep);
 
     SqvfrVectorsOut o = sqvfr::sized<SqvfrVectorsOut>();
     o.motion = slot.motionSrv.Get();

@@ -671,10 +671,18 @@ typedef struct SqvfrFramegenView {
  *    frames counted at the core's xrEndFrame. After a gap (a frame or more with no call for that view and purpose) and
  *    at the first call there is none: for that one frame the box takes the head as still and the head's motion is left
  *    in (`headRemoved` 0; frame generation then takes it out itself); the next consecutive frame has it again. Nothing
- *    to do on a skipped frame; `viewMatrixBefore` is always the camera of the frame just before. For these the view
- *    space is x right, y up, and +z forward (w = z) or -z forward (w = -z, OpenXR's eye frame); a projection of
- *    neither shape leaves them off (logged). A focus view (2, 3) made after its eye in the same frame follows a focus
- *    camera turned against the eye (from the two view matrices); otherwise it is taken to look where its eye looks.
+ *    to do on a skipped frame; `viewMatrixBefore` is always the camera of the frame just before. The core checks the
+ *    call is in step: a call that sees a newer eye pose than the call before it with no xrEndFrame between (a call for
+ *    the next frame before the xrEndFrame of this one) is treated as after a gap, logged; call before your
+ *    xrEndFrame of the frame the views were located for. For these options both `projection` and `projectionBefore`
+ *    must be real projections of the same shape (not a view x projection in `viewMatrixBefore` with an identity
+ *    `projectionBefore`: the world's vectors would still be right, the head's not), the view space x right, y up, and
+ *    +z forward (w = z) or -z forward (w = -z, OpenXR's eye frame), in metres as the tracking space is: a game in other
+ *    units folds the scale into both matrices, view x diag(s, s, s, 1) and diag(1/s, 1/s, 1/s, 1) x projection (s the
+ *    metres per game unit, 0.01 for centimetres; the clip coordinates stay the same), and gives its depth terms in
+ *    metres. Anything else leaves the head's options off (logged). A focus view (2, 3) made after its eye in the same
+ *    pose sample follows a focus camera turned against the eye (from the two view matrices); otherwise it is taken to
+ *    look where its eye looks (logged once).
  *    `headBoxOn` with `headBox`: what lies in the box about the eye's position (metres to the left, right, down, up,
  *    front and back in the tracking space's axes) moves with the head alone, as if fixed in the tracking space (a car's
  *    cockpit, the seat: the box's size is your game's to pick). `removeHead`: the head's own motion taken out of every
@@ -999,8 +1007,12 @@ typedef struct SqvfrHost {
      * read as far as its `size`; the convention above it), into the core's own textures (`out`, written as far as its
      * `size`). Call on the thread that draws with `context`, the game's immediate context (`in->api` 0), once a frame
      * for each view and purpose you use, after the view's depth is complete. The core draws with its D3D11 hooks
-     * bypassed, puts the context's state back before it returns and never waits on the GPU. 1 made; 0 not (`out`
-     * untouched), the log saying why: "vectors: <modId>: view <n> (<purpose>): refused: ...". The first call for a view
+     * bypassed, sets the game's predicate off for its draw, puts the context's state back before it returns (the
+     * input assembler, the shaders, pixel constant buffer and resource slot 0, the output merger's targets with its
+     * UAVs, blend, depth, rasterizer state, viewports, the predicate; not touched: stream-output targets; the
+     * geometry, hull and domain shaders come back without class instances) and never waits on the GPU. 1 made; 0 not
+     * (`out` untouched; a frame without a call for the head's chain), the log saying why:
+     * "vectors: <modId>: view <n> (<purpose>): refused: ...". The first call for a view
      * and purpose, and each change of size, format or what the head's options could do, logs
      * "vectors: <modId>: view <n> (<purpose>): ...".
      * Everything is let go at the session's end. `host` is this table. sqvfr::vectors_make (mod.hpp) wraps it. */
