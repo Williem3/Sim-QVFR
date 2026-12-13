@@ -282,7 +282,7 @@ void W0::gate_lines() {
         line(gate_refusal(r, pass));
     }
     std::string sizes;
-    line(gate_sweep(gateSweep_, pass, &sizes, sweepWanted_));
+    line(gate_sweep(gateSweep_, pass, &sizes, sweepWanted_, sweepWhy_));
     line(sizes);
     line(mask_gate(maskT_, pass));
     line(mask_gate_control(maskT_, pass));

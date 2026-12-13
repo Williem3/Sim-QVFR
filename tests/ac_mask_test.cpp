@@ -362,6 +362,9 @@ void gate_lines() {
     check(pass && has(l, "ac gate sweep: sizes=2 failed=0 uncompared=1 seen=3 wanted=1 -> PASS") &&
               has(detail, "800x640 2 frames 1/1"),
           (l + " / " + detail).c_str());
+    l = gate_sweep(s, pass, nullptr, 8, "the core's scripted sweep ([experiment] size_sweep=5, a development core)");
+    check(!pass && has(l, "8 wanted by the core's scripted sweep ([experiment] size_sweep=5, a development core)"),
+          l.c_str());
     l = gate_sweep(s, pass, nullptr, 8);  // the scripted sweep's 8 wanted: 2 compared is not enough
     check(!pass && has(l, "sizes=2 ") && has(l, "wanted=8 -> CHECK (2 distinct sizes composed and compared, 8 wanted"),
           l.c_str());

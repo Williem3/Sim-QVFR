@@ -330,6 +330,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
 }
 
 XrResult XRAPI_CALL layerDestroySession(XrSession session) {
+    size_sweep_session_end();  // ([experiment] size_sweep: no swept step kept past the session)
     deferred_destroys_flush("before the session goes");
     deferred_destroys_frame_thread(0);
     game->session_running(false);

@@ -298,9 +298,25 @@ public:
             }
             w0_.started(l);
             w0_.w2_start(start.focusFraction, start.focusFractionY);
-            // The sizes the sweep's gate wants: ac_sweep_sizes, else 8 with the core's scripted sweep in the launch's ini.
-            const int sweep = start.ini && *start.ini ? GetPrivateProfileIntW(L"experiment", L"size_sweep", 0, start.ini) : 0;
-            w0_.sweep_wanted(static_cast<uint64_t>(sqvfr::setting_int(host_, "ac_sweep_sizes", sweep > 0 ? 8 : 1)));
+            // The sizes the sweep's gate wants: ac_sweep_sizes, else 8 when the core's scripted sweep runs (its key in the
+            // launch's ini, and a development core: a release ignores the key), else 1.
+            {
+                const int sweep =
+                    start.ini && *start.ini ? GetPrivateProfileIntW(L"experiment", L"size_sweep", 0, start.ini) : 0;
+                const bool dev = (host_->flags & SQVFR_HOST_DEV_BUILD) != 0;
+                const bool runs = sweep > 0 && dev;
+                std::string given;
+                const bool set = sqvfr::setting(host_, "ac_sweep_sizes", given);
+                const long long n = sqvfr::setting_int(host_, "ac_sweep_sizes", runs ? 8 : 1);
+                w0_.sweep_wanted(static_cast<uint64_t>(n > 0 ? n : 1),
+                                 set ? "ac_sweep_sizes=" + given
+                                 : runs ? acmod::printf_string("the core's scripted sweep ([experiment] size_sweep=%d, a "
+                                                               "development core)",
+                                                               sweep)
+                                 : sweep > 0 ? std::string("default: [experiment] size_sweep is set but this core is a "
+                                                           "release, which ignores it")
+                                             : std::string("default: no scripted sweep"));
+            }
             // 0.9.0: what this launch runs, and any developer key the ini sets in [mod_ac] (a clean ini: none).
             std::string overrides;
             for (const char* key : kDeveloperKeys) {

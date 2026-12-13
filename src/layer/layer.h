@@ -321,6 +321,8 @@ void live_reload();
 // reset at each xrCreateSession; stepped after live_reload once the session composes (frame.cpp).
 void size_sweep_session_start();
 void size_sweep_tick();
+// At xrDestroySession: a sweep cut short puts the launch's values back and the density override off.
+void size_sweep_session_end();
 // [launcher] language (lang.h) made current when it changed: at start-up (config), then on every ini worker pass.
 void follow_language(const wchar_t* ini);
 // How long the headset menu stays after the last press: kMenuHideOverlayMs with the performance overlay on, else

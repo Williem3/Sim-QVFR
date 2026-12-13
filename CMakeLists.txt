@@ -1458,6 +1458,12 @@ target_compile_definitions(focus_mask_test PRIVATE UNICODE _UNICODE WIN32_LEAN_A
 sim_qvfr_test(size_sweep_test tests/size_sweep_test.cpp)
 target_include_directories(size_sweep_test PRIVATE src)
 target_compile_definitions(size_sweep_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+# ... and its layer entry points: off does nothing, views4_sizes as the ini says with the override at 0
+# (tests/size_sweep_layer_test.cpp).
+sim_qvfr_test(size_sweep_layer_test tests/size_sweep_layer_test.cpp)
+target_include_directories(size_sweep_layer_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(size_sweep_layer_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(size_sweep_layer_test PRIVATE sim_qvfr_layer)
 
 # Offline check of LMU's multi-view recovery rule (tests/lmu_mvr_recovery_test.cpp).
 sim_qvfr_test(lmu_mvr_recovery_test tests/lmu_mvr_recovery_test.cpp)

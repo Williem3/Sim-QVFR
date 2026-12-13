@@ -1206,8 +1206,12 @@ public:
 private:
     GateSweep gateSweep_;
     uint64_t sweepWanted_ = 1;  // [mod_ac] ac_sweep_sizes (8 with the core's [experiment] size_sweep on, else 1)
+    std::string sweepWhy_;      // what set it (said in the gate's CHECK)
 public:
-    void sweep_wanted(uint64_t n) { sweepWanted_ = n ? n : 1; }
+    void sweep_wanted(uint64_t n, const std::string& why) {
+        sweepWanted_ = n ? n : 1;
+        sweepWhy_ = why;
+    }
 private:
     uint64_t w5EyeAloneAfter_ = 0, w5EyeAloneFrame_ = UINT64_MAX;  // the refusal: frames with a draw for the eye alone
     std::atomic<bool> offTestDue_{false};

@@ -51,8 +51,13 @@ inline std::vector<SizeSweepStep> size_sweep_table(const SizeSweepStep& launch) 
     return t;
 }
 
-// The stepping: start() at the session's first composed frame, then tick(now) each frame says which step is due (-1:
-// none new). Step i is due at start + i x the hold; after the last step's hold, done.
+// The stepping, by composed time: tick(now, composed) once a frame says which step to apply now (-1: none). The
+// first frame that composed the game's views applies step 0; each later step comes once the one before has been held
+// its full seconds of composed frames (a frame counts the time since the frame before, at most kSizeSweepFrameMs, and
+// only when both composed: a loading screen or a gap holds the clock, so steps never fire back to back). After the last
+// step's hold, finished() is true once (the launch's values come back). A settings change during the sweep re-applies
+// the current step (reapply()); a session's end before the last hold says to restore (session_end()).
+inline constexpr uint64_t kSizeSweepFrameMs = 100;
 class SizeSweep {
 public:
     void configure(int secondsPerStep, const std::vector<SizeSweepStep>& table) {
@@ -62,37 +67,68 @@ public:
     }
     bool on() const { return holdMs_ > 0 && !table_.empty(); }
     void reset() {
-        started_ = done_ = false;
+        started_ = done_ = finishedPending_ = false;
         next_ = 0;
-        startMs_ = 0;
+        heldMs_ = lastMs_ = 0;
+        current_ = -1;
     }
-    // A new step to apply now (its index), or -1. Starts the clock at the first call.
-    int tick(uint64_t nowMs) {
+    int tick(uint64_t nowMs, bool composed) {
         if (!on() || done_)
             return -1;
+        if (!composed) {
+            lastMs_ = 0;  // (no time counts until the next composed frame, and from it)
+            return -1;
+        }
         if (!started_) {
             started_ = true;
-            startMs_ = nowMs;
+            lastMs_ = nowMs;
+            heldMs_ = 0;
+            next_ = 1;
+            current_ = 0;
+            return 0;
         }
-        if (next_ < table_.size() && nowMs >= startMs_ + next_ * holdMs_)
+        if (lastMs_ && nowMs > lastMs_)
+            heldMs_ += std::min(nowMs - lastMs_, kSizeSweepFrameMs);
+        lastMs_ = nowMs;
+        if (heldMs_ < holdMs_)
+            return -1;
+        heldMs_ = 0;
+        if (next_ < table_.size()) {
+            current_ = static_cast<int>(next_);
             return static_cast<int>(next_++);
+        }
+        finishedPending_ = true;
         return -1;
     }
-    // True once, when the last step's hold is over: the launch's values come back.
-    bool finished(uint64_t nowMs) {
-        if (!on() || done_ || !started_ || next_ < table_.size() || nowMs < startMs_ + table_.size() * holdMs_)
+    // True once, when the last step's hold is over.
+    bool finished() {
+        if (!finishedPending_ || done_)
             return false;
         done_ = true;
+        current_ = -1;
         return true;
     }
+    // The step to apply again after a settings change (-1: none running).
+    int reapply() const { return done_ ? -1 : current_; }
+    // A session's end: true when a step is in effect (the launch's values to apply again); the sweep is over for the
+    // session.
+    bool session_end() {
+        const bool restore = started_ && !done_;
+        done_ = true;
+        current_ = -1;
+        return restore;
+    }
+    bool running() const { return started_ && !done_; }
     bool done() const { return done_; }
+    int current() const { return current_; }
     const std::vector<SizeSweepStep>& table() const { return table_; }
 
 private:
-    uint64_t holdMs_ = 0, startMs_ = 0;
+    uint64_t holdMs_ = 0, heldMs_ = 0, lastMs_ = 0;
     std::vector<SizeSweepStep> table_;
     size_t next_ = 0;
-    bool started_ = false, done_ = false;
+    int current_ = -1;
+    bool started_ = false, done_ = false, finishedPending_ = false;
 };
 
 }  // namespace simqvfr
