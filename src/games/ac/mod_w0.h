@@ -1153,6 +1153,8 @@ private:
     uint64_t maskMeshGen_ = UINT64_MAX;
     uint32_t maskMeshW_ = 0, maskMeshH_ = 0, maskMeshVertices_ = 0;
     std::shared_ptr<const MaskMap> maskOutside_, maskPlanned_;  // the margin-0 mesh's map (the shape), the drawn one's
+    // ... and both on the check's own cells at this size (mask_cell_grid: exact at any size)
+    std::shared_ptr<const MaskCellGrid> maskOutsideCells_, maskPlannedCells_;
     bool maskPending_[2] = {};
     uint64_t maskDrawnView_[2] = {UINT64_MAX, UINT64_MAX};  // the frame the mask was drawn for view v
     bool maskSkipSaid_ = false, maskFirstSaid_ = false, maskNoServiceSaid_ = false;
@@ -1161,7 +1163,7 @@ private:
     struct MaskRead {
         ID3D11Texture2D* staging = nullptr;
         MaskCells cells;
-        std::shared_ptr<const MaskMap> outside, planned;
+        std::shared_ptr<const MaskCellGrid> outside, planned;
         uint64_t frame = 0;
         int eye = -1;
     };

@@ -44,6 +44,8 @@ void W0::mask_session_start() {
     maskMeshW_ = maskMeshH_ = maskMeshVertices_ = 0;
     maskOutside_.reset();
     maskPlanned_.reset();
+    maskOutsideCells_.reset();
+    maskPlannedCells_.reset();
     maskPending_[0] = maskPending_[1] = false;
     maskDrawnView_[0] = maskDrawnView_[1] = UINT64_MAX;
     maskSkipSaid_ = maskFirstSaid_ = maskNoServiceSaid_ = false;
@@ -113,9 +115,13 @@ bool W0::mask_mesh(ID3D11DeviceContext* context, uint32_t w, uint32_t h) {
         maskMeshVertices_ = n;
         maskPlanned_ = std::make_shared<const MaskMap>(mask_map(mesh));
         maskOutside_ = std::make_shared<const MaskMap>(mask_map(shape));
+        maskPlannedCells_ = std::make_shared<const MaskCellGrid>(mask_cell_grid(mesh, w, h, kMaskCell));
+        maskOutsideCells_ = std::make_shared<const MaskCellGrid>(mask_cell_grid(shape, w, h, kMaskCell));
     } else {
         maskPlanned_.reset();
         maskOutside_.reset();
+        maskPlannedCells_.reset();
+        maskOutsideCells_.reset();
     }
     if (maskMeshSaid_++ < kMaskMeshSaidMax)
         log(printf_string("mask: %s, margin %d texels, the %ux%u focus view: %s", maskT_.shape.c_str(), margin, w, h,
@@ -223,7 +229,7 @@ void W0::mask_scene_end(ID3D11DeviceContext* context, int e) {
     maskPending_[e] = false;
     const W2Eye& g = w2Frame_[e];
     if (!w1CompareFrame_ || !g.valid || g.view < 0 || g.view > 1 || maskDrawnView_[g.view] != current_ ||
-        maskReads_.size() >= kMaskReadsMax || !maskOutside_ || !maskPlanned_)
+        maskReads_.size() >= kMaskReadsMax || !maskOutsideCells_ || !maskPlannedCells_)
         return;
     ID3D11ShaderResourceView* depth = own_depth_view();
     if (!depth)
@@ -233,8 +239,8 @@ void W0::mask_scene_end(ID3D11DeviceContext* context, int e) {
     r.staging = maskDraw_.count(context, depth, fv, kMaskCell, r.cells);
     if (!r.staging)
         return;
-    r.outside = maskOutside_;
-    r.planned = maskPlanned_;
+    r.outside = maskOutsideCells_;
+    r.planned = maskPlannedCells_;
     r.frame = current_;
     r.eye = e;
     maskReads_.push_back(r);

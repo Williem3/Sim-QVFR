@@ -146,6 +146,77 @@ inline MaskMap mask_map(const std::vector<float>& mesh) {
     return m;
 }
 
+// ---- The check's cells, exact at any size ----
+
+// The check's grid of `cell` x `cell` texel cells over a fw x fh focus view: a cell is marked when a triangle of the
+// mesh overlaps its rectangle (a separating-axis test on the texels' own rectangle, so any sample a triangle covers
+// inside a cell marks it, at any size). The map above (kMaskMap cells over the box) is coarser than the read's cells once
+// the view is wider than kMaskMap x 8 texels: the thin ends of the rounded mask (where its arc meets the box's edge) can
+// fall in map cells whose centres it doesn't cover, and the check then called texels the mesh does cover misplaced.
+struct MaskCellGrid {
+    uint32_t fw = 0, fh = 0, cell = 8, gw = 0, gh = 0;
+    std::vector<uint8_t> on;  // gw * gh, row-major
+    bool empty() const { return on.empty(); }
+    bool at(uint32_t x, uint32_t y) const { return !on.empty() && x < gw && y < gh && on[static_cast<size_t>(y) * gw + x]; }
+};
+
+// Whether the triangle (texel coordinates) overlaps the rectangle [x0, x1] x [y0, y1].
+inline bool mask_tri_rect(const double (&x)[3], const double (&y)[3], double x0, double y0, double x1, double y1) {
+    if (std::max({x[0], x[1], x[2]}) < x0 || std::min({x[0], x[1], x[2]}) > x1 || std::max({y[0], y[1], y[2]}) < y0 ||
+        std::min({y[0], y[1], y[2]}) > y1)
+        return false;
+    const double cx[4] = {x0, x1, x1, x0}, cy[4] = {y0, y0, y1, y1};
+    const double area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    for (int k = 0; k < 3; ++k) {  // each edge: the rectangle wholly on its outer side separates them
+        const int a = k, b = (k + 1) % 3;
+        bool allOut = true;
+        for (int i = 0; i < 4 && allOut; ++i) {
+            const double side = (x[b] - x[a]) * (cy[i] - y[a]) - (cx[i] - x[a]) * (y[b] - y[a]);
+            allOut = area > 0 ? side < 0 : side > 0;
+        }
+        if (allOut)
+            return false;
+    }
+    return true;
+}
+
+inline MaskCellGrid mask_cell_grid(const std::vector<float>& mesh, uint32_t fw, uint32_t fh, uint32_t cell) {
+    MaskCellGrid g;
+    if (!fw || !fh || !cell)
+        return g;
+    g.fw = fw;
+    g.fh = fh;
+    g.cell = cell;
+    g.gw = (fw + cell - 1) / cell;
+    g.gh = (fh + cell - 1) / cell;
+    if (mesh.size() < 6)
+        return g;
+    g.on.assign(static_cast<size_t>(g.gw) * g.gh, 0);
+    for (size_t t = 0; t + 5 < mesh.size(); t += 6) {
+        double x[3], y[3];
+        for (int k = 0; k < 3; ++k) {
+            x[k] = (mesh[t + 2 * k] + 1.0) * 0.5 * fw;
+            y[k] = (1.0 - mesh[t + 2 * k + 1]) * 0.5 * fh;
+        }
+        const double area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+        if (std::fabs(area) < 1e-12)
+            continue;
+        const auto cellOf = [&](double v, uint32_t n) {
+            return static_cast<uint32_t>(std::clamp(std::floor(v / cell), 0.0, static_cast<double>(n - 1)));
+        };
+        const uint32_t cx0 = cellOf(std::min({x[0], x[1], x[2]}), g.gw), cx1 = cellOf(std::max({x[0], x[1], x[2]}), g.gw);
+        const uint32_t cy0 = cellOf(std::min({y[0], y[1], y[2]}), g.gh), cy1 = cellOf(std::max({y[0], y[1], y[2]}), g.gh);
+        for (uint32_t cy = cy0; cy <= cy1; ++cy)
+            for (uint32_t cx = cx0; cx <= cx1; ++cx) {
+                uint8_t& o = g.on[static_cast<size_t>(cy) * g.gw + cx];
+                if (!o && mask_tri_rect(x, y, static_cast<double>(cx) * cell, static_cast<double>(cy) * cell,
+                                        std::min<double>((cx + 1.0) * cell, fw), std::min<double>((cy + 1.0) * cell, fh)))
+                    o = 1;
+            }
+    }
+    return g;
+}
+
 // ---- The check: the eye's depth read back over the focus viewport ----
 
 // One read: `gw` x `gh` cells of `cell` x `cell` focus-view texels (the last row and column may be smaller), each the
@@ -166,28 +237,28 @@ struct MaskJudge {
     double saved() const { return texels ? static_cast<double>(maskedTexels) / static_cast<double>(texels) : 0.0; }
 };
 
-// A read judged against the shape (`outside`: the margin-0 mesh's map) and the plan (`planned`: the drawn mesh's map).
-inline MaskJudge mask_judge(const MaskCells& r, const MaskMap& outside, const MaskMap& planned) {
+// A read judged against the shape (`outside`: the margin-0 mesh's cells) and the plan (`planned`: the drawn mesh's),
+// both on the read's own grid (mask_cell_grid at the read's size and cell).
+inline MaskJudge mask_judge(const MaskCells& r, const MaskCellGrid& outside, const MaskCellGrid& planned) {
     MaskJudge j;
     if (!r.gw || !r.gh || !r.fw || !r.fh || r.masked.size() < static_cast<size_t>(r.gw) * r.gh ||
         r.texels.size() < static_cast<size_t>(r.gw) * r.gh)
         return j;
+    const bool outsideFits = outside.gw == r.gw && outside.gh == r.gh;
+    const bool plannedFits = planned.gw == r.gw && planned.gh == r.gh;
     for (uint32_t y = 0; y < r.gh; ++y)
         for (uint32_t x = 0; x < r.gw; ++x) {
             const size_t i = static_cast<size_t>(y) * r.gw + x;
-            const double u0 = static_cast<double>(x * r.cell) / r.fw, v0 = static_cast<double>(y * r.cell) / r.fh;
-            const double u1 = std::min(1.0, static_cast<double>((x + 1) * r.cell) / r.fw);
-            const double v1 = std::min(1.0, static_cast<double>((y + 1) * r.cell) / r.fh);
             ++j.cells;
             j.maskedTexels += r.masked[i];
             j.texels += r.texels[i];
             const bool masked = r.masked[i] > 0;
-            const bool inside = !outside.empty() && !outside.touches(u0, v0, u1, v1);
+            const bool inside = outsideFits && !outside.empty() && !outside.at(x, y);
             if (inside) {
                 ++j.inside;
                 j.lost += masked ? 1 : 0;
             }
-            if (masked && !planned.touches(u0, v0, u1, v1))
+            if (masked && !(plannedFits && planned.at(x, y)))
                 ++j.misplaced;
             j.control += masked ? 1 : 0;
         }

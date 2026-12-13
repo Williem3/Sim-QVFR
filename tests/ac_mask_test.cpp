@@ -85,11 +85,12 @@ void maps_and_judge() {
     for (uint32_t y = 0; y < 4; ++y)
         for (uint32_t x = 0; x < 2; ++x)
             c.masked[y * 8 + x] = 64;
-    MaskJudge j = mask_judge(c, m, m);
+    const MaskCellGrid grid = mask_cell_grid(left_quarter(), 64, 32, 8);
+    MaskJudge j = mask_judge(c, grid, grid);
     check(j.lost == 0 && j.misplaced == 0 && j.control == 8 && close_to(j.saved(), 0.25, 1e-9) && j.inside > 0,
           "mask judge: a mask where planned: saved 25%, nothing lost, nothing misplaced; the control sees 8 cells");
     c.masked[3 * 8 + 6] = 10;  // a masked cell well inside the shape
-    j = mask_judge(c, m, m);
+    j = mask_judge(c, grid, grid);
     check(j.lost == 1 && j.misplaced == 1, "mask judge: a masked cell inside the shape: lost and misplaced");
 }
 
@@ -293,7 +294,7 @@ void warp_draw() {
     uint64_t eyeMasked = 0;
     for (uint32_t v : eye.masked)
         eyeMasked += v;
-    const MaskJudge j = mask_judge(room, mask_map(shape), mask_map(mesh));
+    const MaskJudge j = mask_judge(room, mask_cell_grid(shape, fw, fh, 8), mask_cell_grid(mesh, fw, fh, 8));
     const double planned = simqvfr::focus_mask_share(area, fw, fh, 4);
     char what[260];
     std::snprintf(what, sizeof(what),
@@ -306,6 +307,120 @@ void warp_draw() {
               std::fabs(j.saved() - planned) < 0.03 && eyeMasked == 0 && j.control > 0,
           what);
     m.release();
+}
+
+// The texels a triangle list covers at a sample position (dx, dy) inside each texel of a fw x fh view: per 8 x 8 cell,
+// how many (a CPU rasterisation at full resolution, edges as D3D's top-left rule would split them aside).
+std::vector<uint32_t> cpu_cells(const std::vector<float>& mesh, uint32_t fw, uint32_t fh, uint32_t cell, double dx,
+                                double dy) {
+    const uint32_t gw = (fw + cell - 1) / cell, gh = (fh + cell - 1) / cell;
+    std::vector<uint32_t> out(static_cast<size_t>(gw) * gh, 0);
+    for (size_t t = 0; t + 5 < mesh.size(); t += 6) {
+        double x[3], y[3];
+        for (int k = 0; k < 3; ++k) {
+            x[k] = (mesh[t + 2 * k] + 1.0) * 0.5 * fw;
+            y[k] = (1.0 - mesh[t + 2 * k + 1]) * 0.5 * fh;
+        }
+        const double area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+        if (std::fabs(area) < 1e-9)
+            continue;
+        const int x0 = std::max(0, static_cast<int>(std::floor(std::min({x[0], x[1], x[2]})))),
+                  x1 = std::min(static_cast<int>(fw) - 1, static_cast<int>(std::ceil(std::max({x[0], x[1], x[2]})))),
+                  y0 = std::max(0, static_cast<int>(std::floor(std::min({y[0], y[1], y[2]})))),
+                  y1 = std::min(static_cast<int>(fh) - 1, static_cast<int>(std::ceil(std::max({y[0], y[1], y[2]}))));
+        for (int py = y0; py <= y1; ++py)
+            for (int px = x0; px <= x1; ++px) {
+                const double sx = px + 0.5 + dx, sy = py + 0.5 + dy;
+                double w[3];
+                for (int k = 0; k < 3; ++k) {
+                    const int a = (k + 1) % 3, b = (k + 2) % 3;
+                    w[k] = (x[b] - x[a]) * (sy - y[a]) - (sx - x[a]) * (y[b] - y[a]);
+                }
+                const bool in = area > 0 ? (w[0] > 0 && w[1] > 0 && w[2] > 0) : (w[0] < 0 && w[1] < 0 && w[2] < 0);
+                if (in)
+                    ++out[static_cast<size_t>(py / cell) * gw + px / cell];
+            }
+    }
+    return out;
+}
+
+// The run's large focus views, on WARP: the core's rounded 50% mesh with a 16-texel margin drawn as the mod draws it,
+// read back as the check reads it; each cell's count against a CPU rasterisation at full resolution (the draw), and the
+// check's verdict on it (what it calls misplaced).
+void warp_large(uint32_t fw, uint32_t fh) {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> c;
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &device, nullptr,
+                                 &c))) {
+        check(false, "a WARP device");
+        return;
+    }
+    const UINT eyeW = 64, W = eyeW + 8 + fw, H = fh;
+    D3D11_TEXTURE2D_DESC td = {W, H, 1, 1, DXGI_FORMAT_R32_TYPELESS, {4, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    ComPtr<ID3D11Texture2D> depth;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    if (FAILED(device->CreateTexture2D(&td, nullptr, &depth)) || FAILED(device->CreateDepthStencilView(depth.Get(), &dd, &dsv)) ||
+        FAILED(device->CreateShaderResourceView(depth.Get(), &sd, &srv))) {
+        check(false, "WARP: a large widened depth");
+        return;
+    }
+    c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+    simqvfr::FocusArea area;
+    area.radius = 0.5f;
+    area.aspect = static_cast<float>(fw) / static_cast<float>(fh);
+    const std::vector<float> mesh = simqvfr::focus_mask_mesh(area, simqvfr::focus_mask_margin(16, fw, fh));
+    const std::vector<float> shape = simqvfr::focus_mask_mesh(area, simqvfr::focus_mask_margin(0, fw, fh));
+    MaskDraw m;
+    const float fv[4] = {static_cast<float>(eyeW + 8), 0, static_cast<float>(fw), static_cast<float>(fh)};
+    long r[4];
+    MaskCells cells;
+    const bool drawn = m.tools(device.Get()) && m.upload(c.Get(), mesh) && mask_scissor(fv, eyeW, r) &&
+                       m.draw(c.Get(), dsv.Get(), fv, r);
+    ID3D11Texture2D* st = drawn ? m.count(c.Get(), srv.Get(), fv, 8, cells) : nullptr;
+    const bool read = st && MaskDraw::read(c.Get(), st, cells, true);
+    // D3D's standard 4x pattern puts sample 0 at (-2/16, -6/16) of the texel's centre.
+    const std::vector<uint32_t> cpu = cpu_cells(mesh, fw, fh, 8, -2.0 / 16, -6.0 / 16);
+    uint64_t differ = 0, drawnTexels = 0, cpuTexels = 0;
+    for (size_t i = 0; read && i < cells.masked.size() && i < cpu.size(); ++i) {
+        differ += cells.masked[i] != cpu[i] ? 1 : 0;
+        drawnTexels += cells.masked[i];
+        cpuTexels += cpu[i];
+    }
+    // Cells the draw masked where no triangle covers a single texel of them (at any sample place): wrong draws.
+    const std::vector<uint32_t> anyPlace = cpu_cells(mesh, fw, fh, 8, 0.0, 0.0);
+    uint64_t outsideMesh = 0;
+    for (size_t i = 0; read && i < cells.masked.size(); ++i)
+        outsideMesh += cells.masked[i] && !cpu[i] && !anyPlace[i] ? 1 : 0;
+    const MaskJudge j = mask_judge(cells, mask_cell_grid(shape, fw, fh, 8), mask_cell_grid(mesh, fw, fh, 8));
+    char what[400];
+    std::snprintf(what, sizeof(what),
+                  "WARP %ux%u, rounded 50%%, margin 16: the draw's cells against a CPU rasterisation: %llu of %zu cells "
+                  "differ (%llu texels drawn, %llu by the CPU), %llu masked cells no triangle reaches; the check: %llu "
+                  "misplaced, %llu lost",
+                  fw, fh, static_cast<unsigned long long>(differ), cells.masked.size(),
+                  static_cast<unsigned long long>(drawnTexels), static_cast<unsigned long long>(cpuTexels),
+                  static_cast<unsigned long long>(outsideMesh), static_cast<unsigned long long>(j.misplaced),
+                  static_cast<unsigned long long>(j.lost));
+    check(read && outsideMesh == 0 && j.misplaced == 0 && j.lost == 0 && j.control > 0, what);
+    // The control: the same read shifted 2 cells (16 texels) right, as a mask drawn 2 cells too far: caught.
+    MaskCells shifted = cells;
+    for (uint32_t y = 0; y < cells.gh; ++y)
+        for (uint32_t x = 0; x < cells.gw; ++x)
+            shifted.masked[static_cast<size_t>(y) * cells.gw + x] =
+                x >= 2 ? cells.masked[static_cast<size_t>(y) * cells.gw + x - 2] : 0;
+    const MaskJudge k = mask_judge(shifted, mask_cell_grid(shape, fw, fh, 8), mask_cell_grid(mesh, fw, fh, 8));
+    std::snprintf(what, sizeof(what), "WARP %ux%u: a mask drawn 2 cells too far is caught (%llu misplaced)", fw, fh,
+                  static_cast<unsigned long long>(k.misplaced));
+    check(k.misplaced > 0, what);
 }
 
 void gate_lines() {
@@ -472,6 +587,9 @@ int SIM_QVFR_TEST_MAIN() {
     gate_mask();
     restrict_cells();
     warp_draw();
+    warp_large(2594, 2084);
+    warp_large(2595, 1668);
+    warp_large(1298, 1042);
     gate_lines();
     return test_result();
 }
