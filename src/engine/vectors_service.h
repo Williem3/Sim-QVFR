@@ -28,6 +28,8 @@ void set_verbose(bool on);
 // The GPU cameras' shader bytecode compiled (started now if it wasn't), waiting up to `ms`: true when it is ready.
 // For the tests: in a game the first call that hands buffers starts it and is refused until it is done.
 bool gpu_shaders_wait(unsigned ms);
+// For the tests: a compile not yet started waits while held (to see a call refused before it is done).
+void gpu_shaders_hold(bool hold);
 
 // The session's end: every texture, shader and pose let go (results handed out are invalid from here on).
 void session_ended();

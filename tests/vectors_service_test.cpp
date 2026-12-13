@@ -317,6 +317,108 @@ void camera_case(Rig& rig, const SqvfrHost& h, const char* rung, double a, doubl
     }
 }
 
+// The real-scale rungs: a focus-like view 2048 x 1024 with a narrow field (tangents -0.36..0.36 across, -0.18..0.18
+// up: about 2844 pixels per unit), the first user's projection (ordinary depth, near 0.05 m, far 15000 m), a camera
+// about 10 km from the origin, a car at 60 m/s and 72 frames a second (0.833 m a frame) and a head turn of 0.5 degrees
+// a frame. Left half: a cockpit 0.3-1 m away; right half: the world 5-50 m away. The GPU path against the numbers path
+// given the same float matrices (the game's own: what both paths see), in real pixels.
+struct RealScale {
+    static constexpr unsigned kW = 2048, kH = 1024;
+    static constexpr double kL = -0.36, kR = 0.36, kU = 0.18, kD = -0.18;
+    static constexpr double kNear = 0.05, kFar = 15000;
+};
+void real_projection(double (&m)[16]) {
+    using S = RealScale;
+    const double a = S::kFar / (S::kFar - S::kNear), b = -S::kNear * S::kFar / (S::kFar - S::kNear);
+    for (double& v : m) v = 0;
+    m[0] = 2 / (S::kR - S::kL);
+    m[5] = 2 / (S::kU - S::kD);
+    m[8] = -(S::kR + S::kL) / (S::kR - S::kL);
+    m[9] = -(S::kU + S::kD) / (S::kU - S::kD);
+    m[10] = a, m[11] = 1, m[14] = b;
+}
+double real_z(unsigned col, unsigned row) {
+    using S = RealScale;
+    return col < S::kW / 2 ? 0.3 + 0.7 * col / (S::kW / 2.0) : 5 + 45.0 * row / S::kH;
+}
+// Both paths' vectors for one real-scale frame pair; `beforeNudge` moves the numbers path's frame before's camera
+// (metres, along x: the control).
+void real_scale_vectors(Rig& rig, const SqvfrHost& h, const Cam& now, const Cam& before, double beforeNudge,
+                        std::vector<float>& numbers, std::vector<float>& gpu) {
+    using S = RealScale;
+    double p[16];
+    real_projection(p);
+    const double a = p[10], b = p[14];
+    std::vector<float> texels(S::kW * S::kH);
+    for (unsigned row = 0; row < S::kH; ++row)
+        for (unsigned col = 0; col < S::kW; ++col)
+            texels[row * S::kW + col] = static_cast<float>(a + b / real_z(col, row));
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = S::kW, td.Height = S::kH, td.MipLevels = td.ArraySize = 1, td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R32_TYPELESS, td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    const D3D11_SUBRESOURCE_DATA init{texels.data(), S::kW * sizeof(float), 0};
+    ComPtr<ID3D11Texture2D> depth;
+    rig.device->CreateTexture2D(&td, &init, &depth);
+    // The game's matrices are floats: both paths get the same float values.
+    const auto floats = [](double (&m)[16]) {
+        for (double& v : m) v = static_cast<float>(v);
+    };
+    SqvfrVectorsView in = sqvfr::sized<SqvfrVectorsView>();
+    in.view = 2, in.purpose = SQVFR_VECTORS_UPSCALER, in.depth = depth.Get();
+    in.rect[2] = S::kW, in.rect[3] = S::kH;
+    in.depthTerms[0] = a, in.depthTerms[1] = b;
+    view_matrix(now, in.viewMatrix);
+    view_matrix(before, in.viewMatrixBefore);
+    std::memcpy(in.projection, p, sizeof(p));
+    std::memcpy(in.projectionBefore, p, sizeof(p));
+    floats(in.viewMatrix), floats(in.viewMatrixBefore), floats(in.projection), floats(in.projectionBefore);
+    SqvfrVectorsView numbersIn = in;
+    if (beforeNudge != 0) {
+        Cam nudged = before;
+        nudged.C[0] += beforeNudge;
+        view_matrix(nudged, numbersIn.viewMatrixBefore);
+        floats(numbersIn.viewMatrixBefore);
+    }
+    SqvfrVectorsOut out = sqvfr::sized<SqvfrVectorsOut>();
+    numbers.clear(), gpu.clear();
+    if (h.vectors_make(&h, rig.context.Get(), &numbersIn, &out) == 1) numbers = read_vectors(rig, out.motionTexture);
+    GpuCameras keep;
+    keep.now = camera_buffer(rig, in.viewMatrix, in.projection, false);
+    keep.before = camera_buffer(rig, in.viewMatrixBefore, in.projectionBefore, false);
+    in.purpose = SQVFR_VECTORS_FRAMEGEN;
+    in.cameraBuffer = keep.now.Get(), in.cameraBufferBefore = keep.before.Get();
+    in.viewOffset = 0, in.projectionOffset = 64, in.projectionForward = 1;
+    if (h.vectors_make(&h, rig.context.Get(), &in, &out) == 1) gpu = read_vectors(rig, out.motionTexture);
+}
+// One half float's step at the value v (the output's own rounding).
+double half_step(double v) {
+    const double m = std::fabs(v);
+    return m < 6.1e-5 ? 6e-8 : std::ldexp(1.0, std::ilogb(m) - 10);
+}
+// Two real-scale vector sets over one half (`cockpit`: the left): the largest difference beyond each component's own
+// half-float step (what the maths adds, in real pixels), the largest raw difference and the largest vector.
+double real_apart(const std::vector<float>& a, const std::vector<float>& b, bool cockpit, double& largest,
+                  double& raw) {
+    using S = RealScale;
+    largest = raw = 0;
+    if (a.size() != b.size() || a.empty()) return 1e9;
+    double worst = 0;
+    for (unsigned row = 0; row < S::kH; ++row)
+        for (unsigned col = cockpit ? 0 : S::kW / 2; col < (cockpit ? S::kW / 2 : S::kW); ++col) {
+            const size_t i = (static_cast<size_t>(row) * S::kW + col) * 2;
+            largest = (std::max)(largest, std::hypot(double(a[i]), double(a[i + 1])));
+            raw = (std::max)(raw, std::hypot(double(a[i]) - b[i], double(a[i + 1]) - b[i + 1]));
+            for (int k = 0; k < 2; ++k) {
+                const double d = std::fabs(double(a[i + k]) - b[i + k]);
+                worst = (std::max)(worst, d - (std::max)(half_step(a[i + k]), half_step(b[i + k])));
+            }
+        }
+    return (std::max)(0.0, worst);
+}
+// Real pixels beyond the output's own rounding.
+constexpr double kRealTolerance = 0.05;
+
 bool log_has(const std::wstring& log, const char* text) {
     return read_text(log).find(text) != std::string::npos;
 }
@@ -345,12 +447,22 @@ int SIM_QVFR_TEST_MAIN() {
         SqvfrVectorsView in = view_in(depth.Get(), 0, 0.1, c, c, 0, 0, SQVFR_VECTORS_UPSCALER, 1);
         to_buffers(rig, in, kBuffers, keep);
         SqvfrVectorsOut out = sqvfr::sized<SqvfrVectorsOut>();
+        // The compile held back: the first call with buffers starts it and is refused; a call with numbers isn't
+        // held (control: the refusal is the GPU path's alone).
+        simqvfr::vectors::gpu_shaders_hold(true);
         const bool early = h.vectors_make(&h, rig.context.Get(), &in, &out) == 1;
+        SqvfrVectorsView numbers = view_in(depth.Get(), 0, 0.1, c, c, 0, 0, SQVFR_VECTORS_FRAMEGEN, 1);
+        const bool numbersMade = h.vectors_make(&h, rig.context.Get(), &numbers, &out) == 1;
+        simqvfr::vectors::gpu_shaders_hold(false);
         const bool ready = simqvfr::vectors::gpu_shaders_wait(20000);
         const bool after = h.vectors_make(&h, rig.context.Get(), &in, &out) == 1;
-        check(ready && after &&
-                  (early || log_has(log, "refused: the GPU cameras' shaders are being made (on a thread of their own")),
+        check(!early && ready && after &&
+                  log_has(log,
+                          "vectors: a mod: view 1 (upscaler): refused: the GPU cameras' shaders are being made (on "
+                          "a thread of their own, about half a second at the first such call): not made this "
+                          "frame (1 refused so far)"),
               "vectors: GPU cameras before their shaders are compiled: refused, said; made once they are");
+        check(numbersMade, "vectors compile control: a call with numbers during the compile is made");
     }
     const double nearM = 0.1, farM = 1000;
     const double revA = 0, revB = nearM;  // reversed infinite: 1 near, 0 far
@@ -374,6 +486,49 @@ int SIM_QVFR_TEST_MAIN() {
                 cam(-1, -2, -1, 0.1, 1, 0.3), -0.2, 0.3, true);
     camera_case(rig, h, "sky reversed infinite", revA, revB, yaw_cam(2, 0, 1, -0.2), yaw_cam(-2, 0, 1, 0.3), 0.1, 0.2,
                 false, true);
+
+    // Real scale (RealScale above): the GPU path against the numbers path, the cockpit and the world, in real pixels
+    // beyond the half floats' own step; a car at speed with a head turn, and the head alone (a turn of 0.5 degrees and
+    // 5 mm: small vectors, where the float maths shows). Control: the numbers path's frame before's camera 2 mm off.
+    {
+        simqvfr::vectors::gpu_shaders_wait(20000);
+        const double yaw = 30, rad = yaw * kPi / 180;
+        const Cam now = yaw_cam(yaw, 7000, 20, -7000);
+        struct Case {
+            const char* name;
+            Cam before;
+        };
+        const Case cases[2] = {
+            // The car 0.833 m behind along its heading (forward is the camera's -z), the head 0.5 degrees back.
+            {"60 m/s", yaw_cam(yaw - 0.5, 7000 + 0.833 * std::sin(rad), 20, -7000 + 0.833 * std::cos(rad))},
+            {"head only", yaw_cam(yaw - 0.5, 7000.005, 20, -7000)},
+        };
+        for (const Case& c : cases) {
+            std::vector<float> numbers, gpu, nudged, unused;
+            real_scale_vectors(rig, h, now, c.before, 0, numbers, gpu);
+            real_scale_vectors(rig, h, now, c.before, 0.002, nudged, unused);
+            for (int half = 0; half < 2; ++half) {
+                const bool cockpit = half == 0;
+                double largest = 0, raw = 0, cl = 0, craw = 0;
+                const double diff = real_apart(numbers, gpu, cockpit, largest, raw);
+                const double control = real_apart(nudged, gpu, cockpit, cl, craw);
+                char line[360];
+                const bool pass = diff <= kRealTolerance && largest > 1;
+                std::snprintf(line, sizeof(line),
+                              "vectors gate real scale, %s, %s (2048 px, 10 km out, GPU against numbers): beyond the "
+                              "half step %.4f px (raw %.4f) tol=%.2f largest=%.1f px -> %s",
+                              c.name, cockpit ? "cockpit 0.3-1 m" : "world 5-50 m", diff, raw, kRealTolerance, largest,
+                              pass ? "PASS" : "CHECK (the GPU path off the numbers path)");
+                check(pass, line);
+                std::snprintf(line, sizeof(line),
+                              "vectors gate real scale, %s, %s control (the numbers' camera 2 mm off): beyond the half "
+                              "step %.4f px tol=%.2f -> %s",
+                              c.name, cockpit ? "cockpit" : "world", control, kRealTolerance,
+                              control > kRealTolerance ? "FAIL as it must" : "PASSED (the check can't tell)");
+                check(control > kRealTolerance, line);
+            }
+        }
+    }
 
     // Precision: far from the origin (the world's translations 3 and 4 km: large in the buffer's floats) and a far
     // scene (600-2000 m under ordinary depth with a 10 km far plane), each way of handing the cameras, the same
@@ -617,6 +772,154 @@ int SIM_QVFR_TEST_MAIN() {
         check(vsAfter[1] != game[1].Get(),
               "vectors constant buffer control: a slot changed on purpose is seen -> FAIL as it must");
         rig.context->ClearState();
+    }
+
+    // The late probe: a good camera buffer says its matrices invert; a wrong view offset (pointing at zeros) says the
+    // matrix there can't be inverted and the vectors are zero. Each line comes a few calls later (never waiting).
+    {
+        simqvfr::vectors::session_ended();
+        std::vector<float> z(kW * kH);
+        for (unsigned row = 0; row < kH; ++row)
+            for (unsigned col = 0; col < kW; ++col) z[row * kW + col] = static_cast<float>(depth_z(col, row));
+        const ComPtr<ID3D11Texture2D> depth = depth_texture(rig, z, revA, revB);
+        const auto until = [&](int view, unsigned viewOffset, const char* line, std::vector<float>& last) {
+            for (int call = 0; call < 40; ++call) {
+                simqvfr::vectors::frame_ended();
+                GpuCameras keep;
+                SqvfrVectorsView in = view_in(depth.Get(), revA, revB, yaw_cam(2, 0, 1, 0), yaw_cam(0, 0, 1, 0.2), 0, 0,
+                                              SQVFR_VECTORS_UPSCALER, view);
+                to_buffers(rig, in, kBuffers, keep);
+                in.viewOffset = viewOffset;
+                SqvfrVectorsOut out = sqvfr::sized<SqvfrVectorsOut>();
+                if (h.vectors_make(&h, rig.context.Get(), &in, &out) != 1) return false;
+                last = read_vectors(rig, out.motionTexture);
+                if (log_has(log, line)) return true;
+            }
+            return false;
+        };
+        std::vector<float> good, bad;
+        const bool goodSaid = until(
+            2, 0, "vectors: a mod: view 2 (upscaler): cameras on the GPU: the matrices at +0 and +64 invert", good);
+        const bool badSaid = until(3, 128,
+                                   "vectors: a mod: view 3 (upscaler): cameras on the GPU: the matrix at +128 can't be "
+                                   "inverted (all zero? a wrong offset?): the vectors are zero until it can",
+                                   bad);
+        double unused = 0, badLargest = 0, goodLargest = 0;
+        const auto zero = [](unsigned, unsigned, double& ex, double& ey) { return ex = ey = 0, true; };
+        const double badErr = bad.empty() ? 1e9 : max_error(bad, zero, unused);
+        const double goodErr = good.empty() ? 0 : max_error(good, zero, goodLargest);
+        (void)badLargest;
+        check(goodSaid, "vectors: the late probe says a good camera buffer's matrices invert");
+        check(badSaid && badErr == 0,
+              "vectors: the late probe says a wrong offset's matrix can't be inverted, and the vectors are zero");
+        check(goodErr > tolerance(0),
+              "vectors probe control: the good buffer's vectors aren't zero -> FAIL as it must");
+    }
+
+    // A view that isn't affine (the view x projection handed as the view, an identity projection): the general inverse,
+    // the same vectors, and the probe says so.
+    {
+        simqvfr::vectors::session_ended();
+        std::vector<float> z(kW * kH);
+        for (unsigned row = 0; row < kH; ++row)
+            for (unsigned col = 0; col < kW; ++col) z[row * kW + col] = static_cast<float>(depth_z(col, row));
+        const ComPtr<ID3D11Texture2D> depth = depth_texture(rig, z, revA, revB);
+        const Cam now = yaw_cam(2, 0.1, 1, -0.2), before = yaw_cam(-3, 0.3, 1.05, 0.4);
+        const auto expect = [&](unsigned col, unsigned row, double& ex, double& ey) {
+            double p[3], bx, by;
+            point_at(now, col + 0.5, row + 0.5, 0, 0, z[row * kW + col], p);
+            if (!pixel_of(before, p, bx, by)) return false;
+            ex = bx - (col + 0.5), ey = by - (row + 0.5);
+            return true;
+        };
+        std::vector<float> got;
+        bool said = false;
+        for (int call = 0; call < 40 && !said; ++call) {
+            simqvfr::vectors::frame_ended();
+            SqvfrVectorsView in = view_in(depth.Get(), revA, revB, now, before, 0, 0, SQVFR_VECTORS_UPSCALER, 1);
+            const double identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            double vp[16];
+            mul4(in.viewMatrix, in.projection, vp);
+            std::memcpy(in.viewMatrix, vp, sizeof(vp));
+            std::memcpy(in.projection, identity, sizeof(identity));
+            mul4(in.viewMatrixBefore, in.projectionBefore, vp);
+            std::memcpy(in.viewMatrixBefore, vp, sizeof(vp));
+            std::memcpy(in.projectionBefore, identity, sizeof(identity));
+            GpuCameras keep;
+            to_buffers(rig, in, kBuffers, keep);
+            SqvfrVectorsOut out = sqvfr::sized<SqvfrVectorsOut>();
+            if (h.vectors_make(&h, rig.context.Get(), &in, &out) == 1) got = read_vectors(rig, out.motionTexture);
+            said = log_has(log, "the view isn't affine: inverted whole, less precise far from the origin");
+        }
+        double largest = 0;
+        const double err = got.empty() ? 1e9 : max_error(got, expect, largest);
+        gate("not affine (GPU cameras): the general inverse", err, largest,
+             said && err <= tolerance(largest) && largest > 0.5);
+    }
+
+    // The first user's case: focus views 2 and 3 drawn as clip remaps of their eyes (each its own remap in
+    // postProjection, this frame and the frame before), the head box and the head's motion taken out, cameras on the
+    // GPU, against the numbers path given the remapped projections; the car driving, the head turning, no eye call
+    // (a remap's head is its eye's either way). Control: view 2's GPU vectors against view 3's numbers (another remap).
+    {
+        simqvfr::vectors::session_ended();
+        std::vector<float> z(kW * kH);
+        for (unsigned row = 0; row < kH; ++row)
+            for (unsigned col = 0; col < kW; ++col) z[row * kW + col] = col < kW / 2 ? 0.6f : 20.0f;
+        const ComPtr<ID3D11Texture2D> depth = depth_texture(rig, z, revA, revB);
+        float qb[2][4], qn[2][4];
+        quat_of(0, qb[0]), quat_of(0, qb[1]), quat_of(2, qn[0]), quat_of(2, qn[1]);
+        const float tb[2][3] = {{0, 1.2f, 0}, {0.064f, 1.2f, 0}},
+                    tn[2][3] = {{0.01f, 1.2f, -0.02f}, {0.074f, 1.2f, -0.02f}};
+        const double remaps[2][4] = {{2, -0.5, 2.5, 0.3}, {2, 0.4, 2.5, 0.3}};  // x' = a x + b w, y' = c y + d w
+        std::vector<float> gpuVectors[2], numberVectors[2];
+        int removed = 0, boxed = 0;
+        for (int frame = 0; frame < 2; ++frame) {
+            simqvfr::vectors::frame_ended();
+            simqvfr::vectors::note_eye_poses(frame ? qn : qb, frame ? tn : tb);
+            for (int e = 0; e < 2; ++e) {
+                const double carNow = frame ? -0.5 : 0, ex = 0.064 * e;
+                const Cam worldBefore = yaw_cam(0, ex, 1.2, 0);
+                const Cam worldNow = frame ? yaw_cam(2, 0.01 + ex, 1.2, -0.02 + carNow) : worldBefore;
+                double remap[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                remap[0] = remaps[e][0], remap[12] = remaps[e][1], remap[5] = remaps[e][2], remap[13] = remaps[e][3];
+                const float box[6] = {1, 1, 1, 1, 1.5f, 1};
+                SqvfrVectorsView numbers =
+                    view_in(depth.Get(), revA, revB, worldNow, worldBefore, 0, 0, SQVFR_VECTORS_UPSCALER, 2 + e);
+                double pr[16];
+                mul4(numbers.projection, remap, pr);
+                std::memcpy(numbers.projection, pr, sizeof(pr));
+                mul4(numbers.projectionBefore, remap, pr);
+                std::memcpy(numbers.projectionBefore, pr, sizeof(pr));
+                numbers.removeHead = numbers.headBoxOn = 1;
+                std::memcpy(numbers.headBox, box, sizeof(box));
+                SqvfrVectorsView gpuIn =
+                    view_in(depth.Get(), revA, revB, worldNow, worldBefore, 0, 0, SQVFR_VECTORS_FRAMEGEN, 2 + e);
+                std::memcpy(gpuIn.postProjection, remap, sizeof(remap));
+                std::memcpy(gpuIn.postProjectionBefore, remap, sizeof(remap));
+                gpuIn.removeHead = gpuIn.headBoxOn = 1;
+                std::memcpy(gpuIn.headBox, box, sizeof(box));
+                GpuCameras keep;
+                to_buffers(rig, gpuIn, kBuffers, keep);
+                SqvfrVectorsOut out = sqvfr::sized<SqvfrVectorsOut>();
+                if (h.vectors_make(&h, rig.context.Get(), &numbers, &out) == 1 && frame)
+                    numberVectors[e] = read_vectors(rig, out.motionTexture);
+                if (h.vectors_make(&h, rig.context.Get(), &gpuIn, &out) == 1 && frame) {
+                    gpuVectors[e] = read_vectors(rig, out.motionTexture);
+                    removed += out.headRemoved, boxed += out.headBox;
+                }
+            }
+        }
+        for (int e = 0; e < 2; ++e) {
+            double largest = 0;
+            const double diff = apart(numberVectors[e], gpuVectors[e], largest);
+            char name[160];
+            std::snprintf(name, sizeof(name),
+                          "first user's case, view %d (remap, head box, head removed; GPU against numbers)", 2 + e);
+            gate(name, diff, largest, removed == 2 && boxed == 2 && diff <= tolerance(largest) && largest > 0.5);
+        }
+        double cl = 0;
+        control("first user's case", apart(numberVectors[1], gpuVectors[0], cl), cl);
     }
 
     // The head: the game's camera fixed in the tracking space (a parked car), the head turned 3 degrees and moved.

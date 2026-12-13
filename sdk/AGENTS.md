@@ -564,7 +564,12 @@ for `vectors_make`. Hand the camera where it is instead:
 
 - `cameraBuffer`: the constant buffer (`ID3D11Buffer`, at most 16384 bytes) holding this view's camera as it was at
   the view's draw. If the game writes one buffer per eye and rewrites it for the next eye, copy it on the GPU at the
-  view's draw (`CopyResource` into a default-usage constant buffer of yours) and hand the copy.
+  view's draw (`CopyResource` into a default-usage constant buffer of yours) and hand the copy. A larger game buffer is
+  refused: copy the two 64-byte matrices it holds into a small default-usage constant buffer of yours on the GPU
+  (`CopySubresourceRegion` with a box over them; the core does the same into its own 16 KB buffers, which works on
+  D3D11 devices that allow partial constant buffer copies; where one doesn't, copy them with a small shader pass of
+  your own) and hand that, with the offsets in it. The cap keeps the shader's compile near half a second (64 KB took
+  about 1.4 s).
 - `viewOffset`, `projectionOffset`: where the two 4x4 float matrices sit in it, in bytes (multiples of 16);
   `cameraLayout` `SQVFR_VECTORS_CAMERA_COLUMN_MAJOR` when the game stores them transposed (column-major). They are
   the same matrices as above: the view takes the world into the camera's view space, the projection that into clip
@@ -581,16 +586,32 @@ for `vectors_make`. Hand the camera where it is instead:
   numbers.
 - `depthTerms` stay numbers you hand over (near and far change rarely: a late read-back serves).
 
-The core never maps or reads these buffers. At each call it copies `cameraBuffer` on the GPU into its own buffer (the
-next frame's "before"), binds the buffers to its vertex shader, and builds the reprojection there, once per vertex of
-its one triangle: the products, the inverse, and the head's path from its own head poses. It works camera-relative
-(the inverse of this frame's view times the frame before's view first), so the world's large translations cancel
-before they meet the projections. The results match the numbers' path to within the same tolerances. The shaders for
+The core never maps or reads these buffers. At each call it copies `cameraBuffer` on the GPU into the start of a
+16 KB buffer of its own (the next frame's "before"; every buffer its shader reads is the size the shader declares, so
+the debug layer has no "buffer too small" to say), binds them to its vertex shader, and builds the reprojection
+there, once per vertex of its one triangle: the products, the inverse, and the head's path from its own head poses.
+For a view whose last column is 0, 0, 0, 1 (an affine view: every ordinary camera) it forms the frame before's view
+as seen from this frame's without ever letting the two cameras' absolute translations meet: their difference, exact
+in floats for nearby cameras, and the small rotation between them. So a camera kilometres from the origin keeps its
+precision: in the tests, a 2048-pixel focus-like view 10 km from the origin, a cockpit 0.3-1 m away and the world
+5-50 m away, the car at 60 m/s and 72 frames a second with a head turn, the GPU path is within 0.01 real pixels of
+the numbers path beyond the half floats' own rounding (the old whole-matrix inverse was off by 1.2 pixels on the
+cockpit with the head alone moving). A view that isn't affine is inverted whole: right, but less precise far from
+the origin, and the probe line below says so.
+
+A wrong offset or a matrix with no inverse can't be refused at the call (the core never reads the buffer back), so
+the vectors are zero for it. The core checks it without waiting: at a view and purpose's first call with buffers, and
+whenever the buffer's size, the offsets or the layout change (with `[experiment] vectors_service_log=1` also every
+90 calls), its vertex shader's verdict is read back a few calls later, and the log says either
+`cameras on the GPU: the matrices at +<v> and +<p> invert (determinants <dv> and <dp>)` or `cameras on the GPU: the
+matrix at +<off> can't be inverted (all zero? a wrong offset?): the vectors are zero until it can`. A wrong offset
+shows as that second line. The shaders for
 this path are compiled once per process, on a thread of their own (about half a second), started by the first call
 that hands buffers; until then such calls are refused (`the GPU cameras' shaders are being made ...`): no vectors for
-those frames, and no stall on the game's thread. Refusals with their own reasons: a buffer that isn't a constant
+those frames, and no stall on the game's thread. The compiled code outlives the session: a later session (or device)
+only makes the shaders from it, at once. Refusals with their own reasons: a buffer that isn't a constant
 buffer, one larger than 16384 bytes, an offset past the buffer or not a multiple of 16, a `cameraLayout` bit the core
-doesn't know. The state line ends `; cameras on the GPU (a <n>-byte buffer, view at byte <v>, projection at <p>[,
+doesn't know, a buffer or depth texture of another device than the context's. The state line ends `; cameras on the GPU (a <n>-byte buffer, view at byte <v>, projection at <p>[,
 column-major]; the frame before's handed over|the core's copy)`.
 
 **What you get** (`SqvfrVectorsOut`): `motion` and `depth` as shader views (`R16G16_FLOAT` vectors, `R32_FLOAT` depth
@@ -627,7 +648,11 @@ over, when your depth is complete, any jitter you draw with. The core only does 
 | `vectors: <modId>: view <n> (<purpose>): out of step: a new eye pose arrived since its last call while the core saw no xrEndFrame between them: ... (call vectors_make before your xrEndFrame of the frame its views were located for; <n> so far)` | Once at the first such call of a view and purpose that asks for a head option, then every 1000th. The mod calls for the next frame before the xrEndFrame of this one, or the game locates a frame ahead: move the call. |
 | `vectors: <modId>: view <n> (<purpose>): no call for its eye (view <e>) in this pose sample: the focus camera is taken to look where its eye looks ...` | Once per focus view and purpose with a head option on. Right for a focus view drawn off-axis from its eye's camera; for a focus camera turned against its eye, call the eye first each frame. |
 | `vectors: <modId>: view <n> (<purpose>): the depth terms handed over (...) aren't the projection's (...)` | Once a view and purpose: your `depthTerms` don't match your projection's. The vectors read the depth through the projection, frame generation through the terms: fix whichever is wrong. |
-| `vectors: the GPU cameras' shaders made on this device (compiled in <n> ms on a thread of their own)` | Once per device, at the first call that hands its cameras as buffers once the shaders are compiled. |
+| `vectors: the GPU cameras' shaders made on this device (compiled in <n> ms on a thread of their own)` | Once per device and session, at the first call that hands its cameras as buffers once the shaders are compiled (the compile itself is once per process). |
+| `vectors: the GPU cameras' shaders couldn't be made on this device: <compiler errors>` | Once per device and session: the GPU cameras' calls are refused (`the GPU cameras' shaders couldn't be made on this device`). Hand the matrices as numbers. |
+| `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: the matrices at +<v> and +<p> invert (determinants <dv> and <dp>[; the view isn't affine: ...])` | A few calls after the first call with buffers, and after each change of the buffer's size, offsets or layout: the camera checked. |
+| `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: the matrix at +<off> can't be inverted (all zero? a wrong offset?): the vectors are zero until it can` | The same check failed: most often a wrong `viewOffset` or `projectionOffset`, or the wrong buffer. |
+| `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: the focus camera is taken to look where its eye (view <e>) looks (...)` | Once per focus view and purpose with a head option on and cameras on the GPU: right for a focus view drawn as a remap of its eye's clip (`postProjection`); a focus camera turned against its eye needs its matrices as numbers. |
 | `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: no camera for the frame before (...)` | Once per view and purpose: a call with buffers and no frame before's camera (its first, after a gap or out of step); the world's vectors are zero that frame. |
 | `vectors: <modId>: view <n> (<purpose>): refused: <why> (<n> refused so far)` | Not made (`vectors_make` false, `out` untouched). Logged when the reason changes, and every 1000th time. A head box side below 0 has its own reason (`a head box side below 0 ...`). |
 

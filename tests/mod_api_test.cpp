@@ -3259,7 +3259,30 @@ void host_vectors_older_mod() {
     // A view struct cut before the GPU cameras (garbage past its size: a camera buffer that isn't one, a post-projection
     // that isn't finite) is made from its matrices as numbers, as before them. Control: the same garbage within the
     // size is read (the non-finite post-projection refused).
-    SqvfrVectorsView beforeGpu = in;
+    // Its vectors are compared, byte for byte, with those of the whole struct with the new fields zero (a camera that
+    // moved, so they aren't zero).
+    const auto motion_bytes = [&](void* texture) {
+        auto* src = static_cast<ID3D11Texture2D*>(texture);
+        D3D11_TEXTURE2D_DESC td;
+        src->GetDesc(&td);
+        td.Usage = D3D11_USAGE_STAGING, td.BindFlags = 0, td.CPUAccessFlags = D3D11_CPU_ACCESS_READ, td.MiscFlags = 0;
+        ComPtr<ID3D11Texture2D> staging;
+        std::vector<unsigned char> bytes;
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &staging))) return bytes;
+        context->CopyResource(staging.Get(), src);
+        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return bytes;
+        for (unsigned row = 0; row < td.Height; ++row)
+            bytes.insert(bytes.end(), static_cast<unsigned char*>(m.pData) + row * m.RowPitch,
+                         static_cast<unsigned char*>(m.pData) + row * m.RowPitch + td.Width * 4);
+        context->Unmap(staging.Get(), 0);
+        return bytes;
+    };
+    SqvfrVectorsView moving = in;
+    moving.purpose = SQVFR_VECTORS_UPSCALER;
+    moving.viewMatrix[12] = 0.05;  // the camera 5 cm along x since the frame before
+    moving.viewMatrix[13] = 0.02;
+    SqvfrVectorsView beforeGpu = moving;
     beforeGpu.size = static_cast<uint32_t>(offsetof(SqvfrVectorsView, cameraBuffer));
     beforeGpu.cameraBuffer = &beforeGpu;  // (not a COM object: reading it would crash)
     beforeGpu.projectionForward = 7;
@@ -3267,11 +3290,20 @@ void host_vectors_older_mod() {
     simqvfr::vectors::frame_ended();
     out = sqvfr::sized<SqvfrVectorsOut>();
     const bool cutMade = h.vectors_make(&h, context.Get(), &beforeGpu, &out) == 1 && out.width == W;
+    const std::vector<unsigned char> cutVectors =
+        cutMade ? motion_bytes(out.motionTexture) : std::vector<unsigned char>();
+    out = sqvfr::sized<SqvfrVectorsOut>();
+    const bool wholeMade = h.vectors_make(&h, context.Get(), &moving, &out) == 1;
+    const std::vector<unsigned char> wholeVectors =
+        wholeMade ? motion_bytes(out.motionTexture) : std::vector<unsigned char>();
+    bool moved = false;
+    for (unsigned char byte : wholeVectors) moved = moved || byte != 0;
     SqvfrVectorsView wholeNaN = in;
     for (double& v : wholeNaN.postProjection) v = std::nan("");
-    check(cutMade && h.vectors_make(&h, context.Get(), &wholeNaN, &out) == 0,
-          "vectors_make: a view struct cut before the GPU cameras is made from its numbers; control: within the size, "
-          "a non-finite post-projection is refused");
+    check(cutMade && wholeMade && moved && cutVectors == wholeVectors &&
+              h.vectors_make(&h, context.Get(), &wholeNaN, &out) == 0,
+          "vectors_make: a view struct cut before the GPU cameras makes the same vectors as the whole struct with them "
+          "zero; control: within the size, a non-finite post-projection is refused");
 
     // An out struct cut before `headBox`: written only as far as its size.
     struct Padded {

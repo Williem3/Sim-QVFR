@@ -735,7 +735,9 @@ typedef struct SqvfrVectorsView {
      * `postProjection`, `postProjectionBefore` (either path; all zero reads as identity): a matrix applied after the
      * projection, clip' = clip x postProjection (a focus view drawn through a remap of its eye's clip hands the remap
      * here). With cameras on the GPU a focus view's head is its eye's: hand a focus view drawn through its eye's clip
-     * remap its remap in `postProjection`; a focus camera turned against its eye needs its matrices as numbers. */
+     * remap its remap in `postProjection` (it needs no call of its eye first: a remap's head is its eye's on either
+     * path); a focus camera turned against its eye needs its matrices as numbers. A wrong offset or a matrix with no
+     * inverse makes zero vectors; the core says so in the log a few calls later ("... can't be inverted ..."). */
     void* cameraBuffer;
     void* cameraBufferBefore;
     uint32_t viewOffset;

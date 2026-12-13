@@ -93,8 +93,8 @@ float4x4 stored(float4 a, float4 b, float4 c, float4 d) {
 }
 float4x4 now_at(uint i) { return stored(camNow[i], camNow[i + 1], camNow[i + 2], camNow[i + 3]); }
 float4x4 before_at(uint i) { return stored(camBefore[i], camBefore[i + 1], camBefore[i + 2], camBefore[i + 3]); }
-// The inverse by cofactors; `ok` false for a matrix that has none.
-float4x4 inverse4(float4x4 m, out bool ok) {
+// The inverse by cofactors; `ok` false for a matrix that has none (its determinant in `det`).
+float4x4 inverse4(float4x4 m, out bool ok, out float det) {
     float a00 = m[0][0], a01 = m[0][1], a02 = m[0][2], a03 = m[0][3];
     float a10 = m[1][0], a11 = m[1][1], a12 = m[1][2], a13 = m[1][3];
     float a20 = m[2][0], a21 = m[2][1], a22 = m[2][2], a23 = m[2][3];
@@ -103,7 +103,7 @@ float4x4 inverse4(float4x4 m, out bool ok) {
     float b03 = a01 * a12 - a02 * a11, b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12;
     float b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30, b08 = a20 * a33 - a23 * a30;
     float b09 = a21 * a32 - a22 * a31, b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
-    float det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
     ok = abs(det) > 1e-30 && det == det;
     float k = ok ? 1 / det : 0;
     float4x4 r;
@@ -116,6 +116,34 @@ float4x4 inverse4(float4x4 m, out bool ok) {
     r[3] = float4(a11 * b07 - a10 * b09 - a12 * b06, a00 * b09 - a01 * b07 + a02 * b06,
                   a31 * b01 - a30 * b03 - a32 * b00, a20 * b03 - a21 * b01 + a22 * b00);
     return r * k;
+}
+float3x3 inverse3(float3x3 m, out bool ok, out float det) {
+    float3x3 c;
+    c[0] = float3(m[1][1] * m[2][2] - m[1][2] * m[2][1], m[0][2] * m[2][1] - m[0][1] * m[2][2],
+                  m[0][1] * m[1][2] - m[0][2] * m[1][1]);
+    c[1] = float3(m[1][2] * m[2][0] - m[1][0] * m[2][2], m[0][0] * m[2][2] - m[0][2] * m[2][0],
+                  m[0][2] * m[1][0] - m[0][0] * m[1][2]);
+    c[2] = float3(m[1][0] * m[2][1] - m[1][1] * m[2][0], m[0][1] * m[2][0] - m[0][0] * m[2][1],
+                  m[0][0] * m[1][1] - m[0][1] * m[1][0]);
+    det = m[0][0] * c[0][0] + m[0][1] * c[1][0] + m[0][2] * c[2][0];
+    ok = abs(det) > 1e-30 && det == det;
+    return c * (ok ? 1 / det : 0);
+}
+bool affine(float4x4 m) { return m[0][3] == 0 && m[1][3] == 0 && m[2][3] == 0 && m[3][3] == 1; }
+// inverse(V) x Vb, the frame before's view seen from this frame's: for affine views (rows x, y, z the 3x3 part A, row 4
+// the translation t) as I + D with D = inverse(A) x (Ab - A) and the translation (tb - t) - t x D, so the two cameras'
+// absolute translations (kilometres from the origin in floats) only meet in tb - t, exact for nearby cameras, and D
+// is small. Otherwise the general inverse (`general`).
+float4x4 relative_view(float4x4 V, float4x4 Vb, out bool ok, out float det, out bool general) {
+    general = !(affine(V) && affine(Vb));
+    if (general)
+        return mul(inverse4(V, ok, det), Vb);
+    float3x3 inv = inverse3((float3x3)V, ok, det);
+    precise float3x3 D = mul(inv, (float3x3)Vb - (float3x3)V);
+    precise float3 dt = Vb[3].xyz - V[3].xyz;
+    precise float3 T = dt - mul(V[3].xyz, D);
+    return float4x4(float4(1 + D[0][0], D[0][1], D[0][2], 0), float4(D[1][0], 1 + D[1][1], D[1][2], 0),
+                    float4(D[2][0], D[2][1], 1 + D[2][2], 0), float4(T, 1));
 }
 struct VOut {
     float4 pos : SV_Position;
@@ -131,7 +159,9 @@ struct VOut {
     nointerpolation float4 t1 : T1;
     nointerpolation float4 t2 : T2;
     nointerpolation float4 t3 : T3;
-    nointerpolation float valid : V0;
+    // x: 1 this frame's view inverts (+2 by the general inverse: not affine), y: 1 its projection x post x shift does;
+    // z, w: their determinants (the late probe reads them back).
+    nointerpolation float4 info : I0;
 };
 VOut vs(uint id : SV_VertexID) {
     VOut o;
@@ -140,24 +170,28 @@ VOut vs(uint id : SV_VertexID) {
     float4x4 V = now_at((uint)cam.x), P = now_at((uint)cam.y);
     float4x4 Vb = before_at((uint)cam.z), Pb = before_at((uint)cam.w);
     float4x4 S = float4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, js.x, js.y, 0, 1);
-    bool okP, okV;
+    bool okP, okV, general;
+    float detP, detV;
     // inverse(view x projection x post x shift) = inverse(projection x post x shift) x inverse(view).
-    float4x4 invP = inverse4(mul(mul(P, postNow), S), okP);
-    float4x4 invV = inverse4(V, okV);
+    float4x4 invP = inverse4(mul(mul(P, postNow), S), okP, detP);
+    float4x4 rel = relative_view(V, Vb, okV, detV, general);
     float4x4 before = mul(Pb, postBefore);
-    float4x4 R = mul(mul(invP, mul(invV, Vb)), before);
+    float4x4 R = mul(mul(invP, rel), before);
     float4x4 R2 = mul(mul(invP, headRel), before);
     float4x4 T = mul(invP, headInv);
     o.r0 = R[0], o.r1 = R[1], o.r2 = R[2], o.r3 = R[3];
     o.h0 = R2[0], o.h1 = R2[1], o.h2 = R2[2], o.h3 = R2[3];
     o.t0 = T[0], o.t1 = T[1], o.t2 = T[2], o.t3 = T[3];
-    o.valid = okP && okV ? 1 : 0;
+    o.info = float4((okV ? 1 : 0) + (general ? 2 : 0), okP ? 1 : 0, detV, detP);
     return o;
 }
 Out ps(VOut i) {
+    bool valid = fmod(i.info.x, 2) > 0.5 && i.info.y > 0.5;
     return vectors(i.pos, float4x4(i.r0, i.r1, i.r2, i.r3), float4x4(i.h0, i.h1, i.h2, i.h3),
-                   float4x4(i.t0, i.t1, i.t2, i.t3), i.valid > 0.5);
+                   float4x4(i.t0, i.t1, i.t2, i.t3), valid);
 }
+// The late probe: the vertex shader's verdict into a 1x1 target, read back frames later without waiting.
+float4 probe(VOut i) : SV_Target0 { return i.info; }
 #else
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -181,6 +215,8 @@ struct GpuConstants {
 static_assert(sizeof(GpuConstants) % 16 == 0, "a constant buffer is whole float4s");
 // The most of a camera buffer the core copies a call (up to 8 views and purposes a frame: 128 KB at most).
 constexpr unsigned kCameraBufferMax = 16384;
+// The tests hold the GPU shaders' compile back to see a call refused before it is done (gpu_shaders_hold).
+std::atomic<bool> holdCompile{false};
 
 // What a head option did this call.
 // kStill: the box applied with the head taken as still (no pose for the frame before); kNoBefore: the head's motion
@@ -245,13 +281,21 @@ struct Slot {
     bool called = false;
     unsigned long long frame = 0, gaps = 0;
     unsigned long long serial = 0, outOfStep = 0;  // the pose sample at the last call; calls out of step counted
-    bool focusAloneSaid = false;  // a focus view with no call of its eye in the pose sample: said once
+    bool focusAloneSaid = false;                   // a focus view with no call of its eye in the pose sample: said once
     // Cameras on the GPU: the core's own copies of the camera buffer (default usage, never mapped), taken at the
     // calls: `now` this call's, `before` the one this call used as the frame before's (-1: this frame's own).
-    ComPtr<ID3D11Buffer> cameras[3];
-    unsigned camerasBytes = 0;
+    // All kCameraBufferMax bytes, the size the shader declares (a game buffer is copied into the start of one): [0-2]
+    // the copies of `cameraBuffer`, [3] this call's copy of a `cameraBufferBefore` handed over.
+    ComPtr<ID3D11Buffer> cameras[4];
     int cameraNow = -1, cameraBefore = -1;
     bool gpuFirstSaid = false;  // the first call without a frame before's camera: said once
+    // The late probe: the vertex shader's verdict on the cameras (do they invert?) in a 1x1 target, copied to
+    // `probeRead` and read back with DO_NOT_WAIT at a later call; asked at the first GPU call and at each change of the
+    // buffer's size, offsets or layout (and every 90 calls with vectors_service_log).
+    ComPtr<ID3D11Texture2D> probeTarget, probeRead;
+    ComPtr<ID3D11RenderTargetView> probeRtv;
+    bool probePending = false, probeAsked = false;
+    unsigned probeBytes = 0, probeView = 0, probeProjection = 0, probeLayout = 0;
     dlss::M4 headAtLast = dlss::identity(), beforeAtLast = dlss::identity();
     bool headAtLastValid = false, beforeAtLastValid = false;
     double headZSign = 0;
@@ -273,7 +317,7 @@ struct Pose {
 
 // The GPU cameras' shader bytecode (device-independent), compiled once a process off the render thread.
 struct GpuBlobs {
-    ComPtr<ID3DBlob> vs, ps;
+    ComPtr<ID3DBlob> vs, ps, probe;
     std::string errors;
     unsigned long long ms = 0;
 };
@@ -284,7 +328,7 @@ struct State {
     std::shared_future<GpuBlobs> gpuBlobs;  // valid once started
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11VertexShader> vs, vsGpu;
-    ComPtr<ID3D11PixelShader> ps, psGpu;
+    ComPtr<ID3D11PixelShader> ps, psGpu, psProbe;
     ComPtr<ID3D11Buffer> constants, gpuConstants;
     ComPtr<ID3D11RasterizerState> raster;
     bool shadersFailed = false, gpuShadersFailed = false;
@@ -424,7 +468,8 @@ bool ensure_device(State& s, ID3D11Device* device) {
     for (auto& view : s.slots)
         for (Slot& slot : view) slot = Slot();
     for (EyeCall& e : s.eyes) e = EyeCall();
-    s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.constants.Reset(), s.gpuConstants.Reset();
+    s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.psProbe.Reset(), s.constants.Reset(),
+        s.gpuConstants.Reset();
     s.raster.Reset();
     s.device = device;
     s.shadersFailed = s.gpuShadersFailed = false;
@@ -455,7 +500,8 @@ bool ensure_device(State& s, ID3D11Device* device) {
         FAILED(device->CreateBuffer(&gd, nullptr, &s.gpuConstants)) ||
         FAILED(device->CreateRasterizerState(&rd, &s.raster))) {
         logf("vectors: the service's constant buffers or rasterizer state couldn't be made");
-        s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.constants.Reset(), s.gpuConstants.Reset();
+        s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.psProbe.Reset(), s.constants.Reset(),
+            s.gpuConstants.Reset();
         s.raster.Reset();
         return false;
     }
@@ -469,6 +515,7 @@ std::shared_future<GpuBlobs> gpu_blobs(State& s) {
     std::lock_guard guard(s.compileMutex);
     if (!s.gpuBlobs.valid())
         s.gpuBlobs = std::async(std::launch::async, [] {
+                         while (holdCompile.load()) Sleep(1);  // (the tests' hold)
                          GpuBlobs b;
                          const unsigned long long start = GetTickCount64();
                          ComPtr<ID3DBlob> errors;
@@ -477,8 +524,10 @@ std::shared_future<GpuBlobs> gpu_blobs(State& s) {
                          if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "vectors_service", gpu, nullptr, "vs",
                                                "vs_4_0", flags, 0, &b.vs, &errors)) ||
                              FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "vectors_service", gpu, nullptr, "ps",
-                                               "ps_4_0", flags, 0, &b.ps, &errors))) {
-                             b.vs.Reset(), b.ps.Reset();
+                                               "ps_4_0", flags, 0, &b.ps, &errors)) ||
+                             FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "vectors_service", gpu, nullptr, "probe",
+                                               "ps_4_0", flags, 0, &b.probe, &errors))) {
+                             b.vs.Reset(), b.ps.Reset(), b.probe.Reset();
                              b.errors = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "";
                          }
                          b.ms = GetTickCount64() - start;
@@ -489,16 +538,17 @@ std::shared_future<GpuBlobs> gpu_blobs(State& s) {
 
 // The GPU cameras' shaders on this device: 1 made, 0 still being compiled, -1 can't be made (logged once).
 int ensure_gpu_shaders(State& s, ID3D11Device* device) {
-    if (s.vsGpu && s.psGpu) return 1;
+    if (s.vsGpu && s.psGpu && s.psProbe) return 1;
     if (s.gpuShadersFailed) return -1;
     const std::shared_future<GpuBlobs> blobs = gpu_blobs(s);
     if (blobs.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 0;
     const GpuBlobs& b = blobs.get();
-    if (!b.vs || !b.ps ||
+    if (!b.vs || !b.ps || !b.probe ||
         FAILED(device->CreateVertexShader(b.vs->GetBufferPointer(), b.vs->GetBufferSize(), nullptr, &s.vsGpu)) ||
-        FAILED(device->CreatePixelShader(b.ps->GetBufferPointer(), b.ps->GetBufferSize(), nullptr, &s.psGpu))) {
+        FAILED(device->CreatePixelShader(b.ps->GetBufferPointer(), b.ps->GetBufferSize(), nullptr, &s.psGpu)) ||
+        FAILED(device->CreatePixelShader(b.probe->GetBufferPointer(), b.probe->GetBufferSize(), nullptr, &s.psProbe))) {
         s.gpuShadersFailed = true;
-        s.vsGpu.Reset(), s.psGpu.Reset();
+        s.vsGpu.Reset(), s.psGpu.Reset(), s.psProbe.Reset();
         logf("vectors: the GPU cameras' shaders couldn't be made on this device%s%s", b.errors.empty() ? "" : ": ",
              b.errors.c_str());
         return -1;
@@ -629,6 +679,23 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         refuse(mod, view, purpose, &slot, "the service's shaders couldn't be made on this device");
         return 0;
     }
+    // Everything handed over must be the context's device's (another device's resource would fail at the draw).
+    {
+        const auto other = [&](ID3D11DeviceChild* child) {
+            ComPtr<ID3D11Device> d;
+            child->GetDevice(&d);
+            return d.Get() != device.Get();
+        };
+        const char* foreign = other(depth.Get())                    ? "the depth texture"
+                              : camNow && other(camNow.Get())       ? "the camera buffer"
+                              : camBefore && other(camBefore.Get()) ? "the frame before's camera buffer"
+                                                                    : nullptr;
+        if (foreign) {
+            std::snprintf(why, sizeof(why), "%s belongs to another device than the context's", foreign);
+            refuse(mod, view, purpose, &slot, why);
+            return 0;
+        }
+    }
     if (!ensure_slot(device.Get(), slot, w, h)) {
         std::snprintf(why, sizeof(why), "its %ux%u textures couldn't be made", w, h);
         refuse(mod, view, purpose, &slot, why);
@@ -644,22 +711,53 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
             return 0;
         }
     }
-    if (gpu && slot.camerasBytes != camNowDesc.ByteWidth) {  // the core's copies at the buffer's size
+    if (gpu && !slot.probeRead) {  // the core's copies (all the size the shader declares) and the probe's target
         D3D11_BUFFER_DESC cd{};
-        cd.ByteWidth = camNowDesc.ByteWidth;
+        cd.ByteWidth = kCameraBufferMax;
         cd.Usage = D3D11_USAGE_DEFAULT;
         cd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_TEXTURE2D_DESC pd{};
+        pd.Width = pd.Height = pd.MipLevels = pd.ArraySize = 1, pd.SampleDesc.Count = 1;
+        pd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        pd.Usage = D3D11_USAGE_DEFAULT;
+        pd.BindFlags = D3D11_BIND_RENDER_TARGET;
+        D3D11_TEXTURE2D_DESC rd = pd;
+        rd.Usage = D3D11_USAGE_STAGING, rd.BindFlags = 0, rd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         bool made = true;
-        for (auto& b : slot.cameras) {
-            b.Reset();
-            made = made && SUCCEEDED(device->CreateBuffer(&cd, nullptr, &b));
-        }
-        slot.camerasBytes = made ? camNowDesc.ByteWidth : 0;
+        for (auto& b : slot.cameras) made = made && SUCCEEDED(device->CreateBuffer(&cd, nullptr, &b));
+        made = made && SUCCEEDED(device->CreateTexture2D(&pd, nullptr, &slot.probeTarget)) &&
+               SUCCEEDED(device->CreateRenderTargetView(slot.probeTarget.Get(), nullptr, &slot.probeRtv)) &&
+               SUCCEEDED(device->CreateTexture2D(&rd, nullptr, &slot.probeRead));
         slot.cameraNow = slot.cameraBefore = -1;
         if (!made) {
-            std::snprintf(why, sizeof(why), "its %u-byte camera copies couldn't be made", camNowDesc.ByteWidth);
-            refuse(mod, view, purpose, &slot, why);
+            for (auto& b : slot.cameras) b.Reset();
+            slot.probeTarget.Reset(), slot.probeRtv.Reset(), slot.probeRead.Reset();
+            refuse(mod, view, purpose, &slot, "its camera copies couldn't be made");
             return 0;
+        }
+    }
+    // A probe asked before: its verdict, if the GPU has it (never waiting).
+    if (slot.probePending) {
+        context_hooks::Bypass bypass;
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(context->Map(slot.probeRead.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
+            float info[4];
+            std::memcpy(info, m.pData, sizeof(info));
+            context->Unmap(slot.probeRead.Get(), 0);
+            slot.probePending = false;
+            const bool viewOk = std::fmod(info[0], 2.0f) > 0.5f, projectionOk = info[1] > 0.5f,
+                       general = info[0] > 1.5f;
+            if (viewOk && projectionOk)
+                logf(
+                    "vectors: %s: view %d (%s): cameras on the GPU: the matrices at +%u and +%u invert (determinants "
+                    "%.6g and %.6g%s)",
+                    mod, view, purpose_text(purpose), slot.probeView, slot.probeProjection, info[2], info[3],
+                    general ? "; the view isn't affine: inverted whole, less precise far from the origin" : "");
+            else
+                logf(
+                    "vectors: %s: view %d (%s): cameras on the GPU: the matrix at +%u can't be inverted (all zero? a "
+                    "wrong offset?): the vectors are zero until it can",
+                    mod, view, purpose_text(purpose), viewOk ? slot.probeProjection : slot.probeView);
         }
     }
 
@@ -812,6 +910,13 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         refuse(mod, view, purpose, &slot, "a shader view of the depth couldn't be made");
         return 0;
     }
+    // The late probe: at the first GPU call, at each change of the buffer's size, offsets or layout, and every 90
+    // calls with vectors_service_log (one at a time).
+    const bool probe =
+        gpu && !slot.probePending &&
+        (!slot.probeAsked || slot.probeBytes != camNowDesc.ByteWidth || slot.probeView != in.viewOffset ||
+         slot.probeProjection != in.projectionOffset || slot.probeLayout != in.cameraLayout ||
+         (s.verbose.load(std::memory_order_relaxed) && slot.calls % 90 == 0));
     {
         context_hooks::Bypass bypass;  // our calls aren't the game's: the mod's observers don't see them
         // What the draw changes, put back (d3d11_state.h): the game's predicate is set off first (it can't skip the
@@ -832,9 +937,15 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
             context->UpdateSubresource(constants, 0, nullptr, &g, 0, 0);
             // The game's buffer copied on the GPU into the core's own (never mapped or read back): the camera as it
             // is now, kept as the next frame's frame before's.
-            context->CopyResource(slot.cameras[copyTo].Get(), camNow.Get());
+            // Into the start of buffers the size the shader declares (nothing bound is smaller than declared).
+            const D3D11_BOX nowBox{0, 0, 0, camNowDesc.ByteWidth, 1, 1};
+            context->CopySubresourceRegion(slot.cameras[copyTo].Get(), 0, 0, 0, 0, camNow.Get(), 0, &nowBox);
+            if (camBefore) {
+                const D3D11_BOX beforeBox{0, 0, 0, camBeforeDesc.ByteWidth, 1, 1};
+                context->CopySubresourceRegion(slot.cameras[3].Get(), 0, 0, 0, 0, camBefore.Get(), 0, &beforeBox);
+            }
             ID3D11Buffer* cams[3] = {constants, slot.cameras[copyTo].Get(),
-                                     camBefore         ? camBefore.Get()
+                                     camBefore         ? slot.cameras[3].Get()
                                      : beforeCopy >= 0 ? slot.cameras[beforeCopy].Get()
                                                        : slot.cameras[copyTo].Get()};
             context->VSSetConstantBuffers(0, 3, cams);
@@ -860,6 +971,19 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
         context->RSSetViewports(1, &vp);
         context->Draw(3, 0);
+        if (probe) {  // the same vertex shader's verdict into the probe's 1x1 target, copied for a later read
+            context->OMSetRenderTargets(1, slot.probeRtv.GetAddressOf(), nullptr);
+            const D3D11_VIEWPORT one{0, 0, 1, 1, 0, 1};
+            context->RSSetViewports(1, &one);
+            context->PSSetShader(s.psProbe.Get(), nullptr, 0);
+            context->Draw(3, 0);
+            context->CopyResource(slot.probeRead.Get(), slot.probeTarget.Get());
+        }
+    }
+    if (probe) {
+        slot.probePending = slot.probeAsked = true;
+        slot.probeBytes = camNowDesc.ByteWidth, slot.probeView = in.viewOffset;
+        slot.probeProjection = in.projectionOffset, slot.probeLayout = in.cameraLayout;
     }
 
     // Made: the head chain moves on only now (a refused call is a frame without a call). This call's head view is the
@@ -1013,6 +1137,10 @@ void note_eye_poses(const float orientation[2][4], const float position[2][3], b
     ++s.poseSerial;
 }
 
+void gpu_shaders_hold(bool hold) {
+    holdCompile.store(hold);
+}
+
 bool gpu_shaders_wait(unsigned ms) {
     return gpu_blobs(st()).wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready;
 }
@@ -1037,12 +1165,21 @@ void set_verbose(bool on) {
 
 void session_ended() {
     State& s = st();
+    {  // the compile task finished before the layer could be unloaded (never at a frame: at the session's end)
+        std::shared_future<GpuBlobs> blobs;
+        {
+            std::lock_guard guard(s.compileMutex);
+            blobs = s.gpuBlobs;
+        }
+        if (blobs.valid()) blobs.wait();
+    }
     {
         std::lock_guard guard(s.mutex);
         for (auto& view : s.slots)
             for (Slot& slot : view) slot = Slot();
         for (EyeCall& e : s.eyes) e = EyeCall();
-        s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.constants.Reset(), s.gpuConstants.Reset();
+        s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.psProbe.Reset(), s.constants.Reset(),
+            s.gpuConstants.Reset();
         s.raster.Reset();
         s.device.Reset();
         s.shadersFailed = s.gpuShadersFailed = false;
