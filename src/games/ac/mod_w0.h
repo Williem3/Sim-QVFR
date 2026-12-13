@@ -1189,6 +1189,10 @@ private:
     uint64_t costWritten_ = 0;  // stock: the frames written to kStockFile last
     uint32_t costEyeW_ = 0, costEyeH_ = 0;  // the eye's scene target as the game bound it (the eye size drawn)
     GateSweep gateSweep_;
+    uint64_t sweepWanted_ = 1;  // [mod_ac] ac_sweep_sizes (8 with the core's [experiment] size_sweep on, else 1)
+public:
+    void sweep_wanted(uint64_t n) { sweepWanted_ = n ? n : 1; }
+private:
     uint64_t w5EyeAloneAfter_ = 0, w5EyeAloneFrame_ = UINT64_MAX;  // the refusal: frames with a draw for the eye alone
     std::atomic<bool> offTestDue_{false};
 

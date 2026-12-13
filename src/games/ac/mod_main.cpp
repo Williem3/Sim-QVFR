@@ -79,7 +79,7 @@ constexpr const char* kDeveloperKeys[] = {
     "ac_w1_instancing", "ac_w1_ab", "ac_w1_views_per_draw", "ac_w1_pixel_twins", "ac_w2", "ac_w2_follow",
     "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
     "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
-    "ac_without_csp", "ac_fg_probe"};
+    "ac_without_csp", "ac_fg_probe", "ac_sweep_sizes"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -293,6 +293,9 @@ public:
             }
             w0_.started(l);
             w0_.w2_start(start.focusFraction, start.focusFractionY);
+            // The sizes the sweep's gate wants: ac_sweep_sizes, else 8 with the core's scripted sweep in the launch's ini.
+            const int sweep = start.ini && *start.ini ? GetPrivateProfileIntW(L"experiment", L"size_sweep", 0, start.ini) : 0;
+            w0_.sweep_wanted(static_cast<uint64_t>(sqvfr::setting_int(host_, "ac_sweep_sizes", sweep > 0 ? 8 : 1)));
             // 0.9.0: what this launch runs, and any developer key the ini sets in [mod_ac] (a clean ini: none).
             std::string overrides;
             for (const char* key : kDeveloperKeys) {

@@ -1449,6 +1449,11 @@ sim_qvfr_test(focus_mask_test tests/focus_mask_test.cpp)
 target_include_directories(focus_mask_test PRIVATE src)
 target_compile_definitions(focus_mask_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
+# The scripted size sweep's table and stepping ([experiment] size_sweep; tests/size_sweep_test.cpp).
+sim_qvfr_test(size_sweep_test tests/size_sweep_test.cpp)
+target_include_directories(size_sweep_test PRIVATE src)
+target_compile_definitions(size_sweep_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+
 # Offline check of LMU's multi-view recovery rule (tests/lmu_mvr_recovery_test.cpp).
 sim_qvfr_test(lmu_mvr_recovery_test tests/lmu_mvr_recovery_test.cpp)
 target_include_directories(lmu_mvr_recovery_test PRIVATE src)

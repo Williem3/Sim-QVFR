@@ -1,5 +1,6 @@
 // sim-qvfr.ini at the start of a session: the experiment, the live keys, the crop, views4's sizes, runtime.ini.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -158,10 +159,17 @@ std::wstring restart_keys(const wchar_t* ini, bool views4) {
     return out;
 }
 
+namespace {
+std::atomic<int> sweepDensity{0};  // the scripted size sweep's focus density (quad/size_sweep.h); 0: none
+}  // namespace
+
+void size_sweep_density(int percent) { sweepDensity.store(percent); }
+
 Views4Sizes views4_sizes(const wchar_t* ini, double focusFraction, double focusFractionY) {
     const double eyeScale = ini_int(ini, kEyeScale) / 100.0;
     const int peripheryPercent = ini_raw(ini, kPeripheryScale, 0);
-    const int focusDensityPercent = ini_raw(ini, kFocusDensity, 0);
+    const int swept = sweepDensity.load();
+    const int focusDensityPercent = swept ? swept : ini_raw(ini, kFocusDensity, 0);
     Views4Sizes s;
     s.fromEyeScale = !peripheryPercent && !focusDensityPercent;
     s.outer = peripheryPercent ? kPeripheryScale.clamp(peripheryPercent) / 100.0 : eyeScale;

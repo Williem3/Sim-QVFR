@@ -135,7 +135,9 @@ struct GateSweep {
             (ok ? s->pass : s->fail) += 1;
     }
 };
-inline std::string gate_sweep(const GateSweep& s, bool& pass, std::string* detail = nullptr) {
+// `wanted`: the distinct sizes the run must compose and compare ([mod_ac] ac_sweep_sizes; 8 with the core's scripted
+// sweep on, else 1).
+inline std::string gate_sweep(const GateSweep& s, bool& pass, std::string* detail = nullptr, uint64_t wanted = 1) {
     uint64_t judged = 0, failed = 0, unjudged = 0;
     std::string list;
     for (const GateSize& z : s.sizes) {
@@ -149,17 +151,21 @@ inline std::string gate_sweep(const GateSweep& s, bool& pass, std::string* detai
                               static_cast<unsigned long long>(z.frames), static_cast<unsigned long long>(z.pass),
                               static_cast<unsigned long long>(z.pass + z.fail));
     }
-    pass = judged && !failed;
+    pass = judged >= std::max<uint64_t>(wanted, 1) && !failed;
     if (detail)
         *detail = "ac gate sweep sizes: " + (list.empty() ? std::string("none") : list) +
                   " (the focus view's size, its frames, its compares passed / made)";
-    return printf_string("ac gate sweep: sizes=%llu failed=%llu uncompared=%llu seen=%zu -> %s",
-                         static_cast<unsigned long long>(judged), static_cast<unsigned long long>(failed),
-                         static_cast<unsigned long long>(unjudged), s.sizes.size(),
+    const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    return printf_string("ac gate sweep: sizes=%llu failed=%llu uncompared=%llu seen=%zu wanted=%llu -> %s", u(judged),
+                         u(failed), u(unjudged), s.sizes.size(), u(wanted),
                          pass ? "PASS"
-                         : !judged ? "CHECK (no size compared: ac_checks 0, or no size held long enough)"
-                                   : printf_string("CHECK (%llu sizes with a failed compare)",
-                                                   static_cast<unsigned long long>(failed)).c_str());
+                         : failed ? printf_string("CHECK (%llu sizes with a failed compare)", u(failed)).c_str()
+                         : !judged
+                             ? "CHECK (no size compared: ac_checks 0, or no size held long enough)"
+                             : printf_string("CHECK (%llu distinct sizes composed and compared, %llu wanted: the scripted "
+                                             "sweep ([experiment] size_sweep) or the headset menu's sizes)",
+                                             u(judged), u(wanted))
+                                   .c_str());
 }
 
 // ---- restart ----

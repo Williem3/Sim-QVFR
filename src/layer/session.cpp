@@ -246,6 +246,8 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
     if (XR_SUCCEEDED(r))
         profile_events_session_created(*session);  // before the game can poll an event for it
     if (XR_SUCCEEDED(r))
+        size_sweep_session_start();  // ([experiment] size_sweep: starts again in each session)
+    if (XR_SUCCEEDED(r))
         gaze_session_created(instance, info->systemId);
     if (XR_SUCCEEDED(r))
         native_quad_plan(instance, info->systemId);  // begun as a quad view session if the runtime composes them

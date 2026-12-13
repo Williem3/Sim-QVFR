@@ -53,6 +53,7 @@ XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info)
             report_cpu_times();
     }
     live_reload();
+    size_sweep_tick();  // (after the ini's own changes: a step stands until the next)
     return r;
 }
 

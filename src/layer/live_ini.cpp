@@ -25,6 +25,7 @@
 #include "quad/regulator_settings.h"
 #include "quad/settings_menu.h"
 #include "quad/showcase.h"
+#include "quad/size_sweep.h"
 #include "xr.h"
 #include "dev_build.h"
 #include "layer/ini_diff.h"
@@ -573,6 +574,72 @@ void ini_worker_sync() {
 }
 
 // Applies the ini's live keys when the worker read a change, between display frames. No file access here.
+// ---- The scripted size sweep ([experiment] size_sweep; quad/size_sweep.h) ----
+
+namespace {
+SizeSweep sizeSweep;
+int sizeSweepRefused = 0;
+SizeSweepStep sizeSweepLaunch;
+}  // namespace
+
+void size_sweep_session_start() {
+    size_sweep_density(0);
+    sizeSweepRefused = 0;
+    const int seconds = live.ini.empty() ? 0 : GetPrivateProfileIntW(L"experiment", L"size_sweep", 0, live.ini.c_str());
+    if (seconds > 0 && !kDevBuild) {
+        logf("size sweep: [experiment] size_sweep=%d ignored: development builds only", seconds);
+        sizeSweep.configure(0, {});
+        return;
+    }
+    if (seconds <= 0) {
+        sizeSweep.configure(0, {});
+        return;
+    }
+    const LiveSettings l = read_live(live.ini.c_str());
+    const Views4Sizes sizes = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY);
+    sizeSweepLaunch.focusPercent = static_cast<int>(l.focusFraction * 100 + 0.5);
+    sizeSweepLaunch.focusHeightPercent =
+        static_cast<int>((l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction) * 100 + 0.5);
+    sizeSweepLaunch.densityPercent = static_cast<int>(sizes.density * 100 + 0.5);
+    sizeSweep.configure(seconds, size_sweep_table(sizeSweepLaunch));
+    logf("size sweep: armed for this session: %zu steps of %d s once the session composes (focus %d%% x %d%%, density "
+         "%d%% last: the launch's), each applied as a headset menu change is, nothing written to the ini",
+         sizeSweep.table().size(), seconds, sizeSweepLaunch.focusPercent, sizeSweepLaunch.focusHeightPercent,
+         sizeSweepLaunch.densityPercent);
+}
+
+void size_sweep_tick() {
+    if (!sizeSweep.on() || sizeSweep.done() || live.ini.empty() || !experiment.views4 || !experiment.composing())
+        return;
+    const uint64_t now = GetTickCount64();
+    const int step = sizeSweep.tick(now);
+    const size_t n = sizeSweep.table().size();
+    if (step >= 0) {
+        const SizeSweepStep& s = sizeSweep.table()[static_cast<size_t>(step)];
+        if (!game_features().liveResolution) {
+            ++sizeSweepRefused;
+            logf("size sweep: step %d of %zu: focus %d%% x %d%%, density %d%%: refused: %ls resizes its views at the next "
+                 "launch (no live resolution)",
+                 step + 1, n, s.focusPercent, s.focusHeightPercent, s.densityPercent, game->info()->shortName);
+        } else {
+            // The same apply as a headset menu step (live_reload -> live_apply), from the ini's live keys with the
+            // step's box and density, in memory only.
+            LiveSettings l = read_live(live.ini.c_str());
+            l.focusFraction = s.focusPercent / 100.0;
+            l.focusFractionY = s.focusHeightPercent / 100.0;
+            size_sweep_density(s.densityPercent);
+            live_apply(l);
+            logf("size sweep: step %d of %zu: focus %d%% x %d%%, density %d%%: applied", step + 1, n, s.focusPercent,
+                 s.focusHeightPercent, s.densityPercent);
+        }
+    }
+    if (sizeSweep.finished(now)) {
+        size_sweep_density(0);
+        live_apply(read_live(live.ini.c_str()));  // the launch's values (the ini's) back
+        logf("size sweep: done: %zu steps, %d refused (the ini's own values applied again)", n, sizeSweepRefused);
+    }
+}
+
 void live_reload() {
     if (live.ini.empty())
         return;
