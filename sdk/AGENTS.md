@@ -239,7 +239,11 @@ pass and switches them in. What each side does:
   `SV_ViewportArrayIndex` + 2, `SV_RenderTargetArrayIndex` 1), its PS's `SV_Position` mapped back to its eye's pixels
   (so screen-space reads stay the eye's). In a stereo pass the two viewports become four, the targets are bound
   through views of both slices, a clear clears slice 1 too, and each draw (and each `ExecuteIndirect`) under a twin is
-  made a second time with the focus flag set: the game's arguments, instance counts and input layouts are unchanged.
+  made a second time with the twin bound and the focus flag set (the eye pass always draws with the game's own
+  pipeline, so the eyes are exactly the game's): the game's arguments, instance counts and input layouts are unchanged.
+  Twins compile from the game's first frame on, below normal priority. `SqvfrD3D12MultiViewStart`'s `noSecondDraw` and
+  `noBind` turn the focus pass or the room's binding off for an A/B run; `census` logs, each second, the stereo passes'
+  draws that got no focus pass, by pipeline and reason (`SQVFR_MV12_NO_TWIN_*` count them).
   Needs `dxcompiler.dll` (and `dxil.dll` to validate and sign) of at least the version the game was compiled with:
   `SIM_QVFR_DXC_DIR`, the core's folder, else the Windows SDK's. Its log lines start `d3d12 multiview:` (each decision,
   and a summary each second); `count` (`SQVFR_MV12_*`) gives the same numbers. Safe by design: a twin is bound only

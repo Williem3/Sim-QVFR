@@ -235,6 +235,9 @@ VOut main(float2 p : POSITION, uint id : SV_InstanceID) {
     o.vp = id & 1;
     return o;
 })";
+constexpr char kOneViewVs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+float4 main(float2 p : POSITION) : SV_Position { return float4(p + shift.xy, 0.5, 1.0); })";
 constexpr char kPixel[] = R"(
 float4 main(float4 pos : SV_Position) : SV_Target { return float4(pos.xy, 0.0, 1.0); })";
 
@@ -412,6 +415,8 @@ bool service_checks() {
     pd.SampleDesc.Count = 1;
     ComPtr<ID3D12PipelineState> pso;
     r.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
+    // The worker compiles from the game's first frame on: one frame (no geometry yet: ignored, but counted).
+    mv::frame(mv::Geometry{});
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) == 0 && std::chrono::steady_clock::now() < until)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -543,10 +548,10 @@ bool service_checks() {
     const int wrongBefore = wrong_eyes();
     std::snprintf(
         what, sizeof(what),
-        "service: a frame recorded before any geometry: the twin bound (%llu), no focus pass, eyes right (%d wrong), "
-        "no debug layer error",
+        "service: a frame recorded before any geometry: the game's own pipeline (twin binds %llu), no focus pass, eyes "
+        "right (%d wrong), no debug layer error",
         static_cast<unsigned long long>(mv::count(mv::kTwinBinds)), wrongBefore);
-    check(mv::count(mv::kTwinBinds) >= 1 && mv::count(mv::kDoubledDraws) == 0 && wrongBefore == 0 &&
+    check(mv::count(mv::kTwinBinds) == 0 && mv::count(mv::kDoubledDraws) == 0 && wrongBefore == 0 &&
               errors("before geometry") == 0,
           what);
 
@@ -577,6 +582,8 @@ bool service_checks() {
         "service: slice 1 holds both focus views, remapped and mapped back (%d wrong pixels; draws made twice %llu)",
         wrongFocus, static_cast<unsigned long long>(mv::count(mv::kDoubledDraws)));
     check(wrongFocus == 0 && mv::count(mv::kDoubledDraws) == 1 && mv::count(mv::kSliceClears) >= 2, what);
+    check(mv::count(mv::kTwinBinds) == mv::count(mv::kDoubledDraws),
+          "service: the twin bound only for the focus pass (the eye pass draws with the game's own pipeline)");
 
     // The debug compose: our image of both focus views, tonemapped (sqrt(c / (1 + c))) from slice 1.
     ID3D12Resource* image = nullptr;
@@ -634,6 +641,44 @@ bool service_checks() {
                   "debug compose: the image is both focus views from slice 1, tonemapped (%d wrong pixels)",
                   wrongDebug);
     check(debugOk && wrongDebug == 0, what);
+
+    // The A/B switches: no second draw (slice 1 cleared only), then the room not bound (no four viewports: no stereo
+    // pass seen), each draws the eyes as the game does.
+    {
+        const uint64_t doubled = mv::count(mv::kDoubledDraws), passes = mv::count(mv::kStereoPasses);
+        mv::set_switches(false, true, false);
+        record(true);
+        const int wrongA = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used), eyesA = wrong_eyes();
+        mv::set_switches(true, false, false);
+        record(true);
+        const int eyesB = wrong_eyes();
+        const uint64_t passesB = mv::count(mv::kStereoPasses);
+        mv::set_switches(true, true, true);
+        std::snprintf(
+            what, sizeof(what),
+            "A/B: second draw off: no focus pass (%d focus pixels missing), eyes right (%d); room unbound: no stereo "
+            "pass (%llu), eyes right (%d)",
+            wrongA, eyesA, static_cast<unsigned long long>(passesB - passes - 1), eyesB);
+        check(mv::count(mv::kDoubledDraws) == doubled && wrongA > 0 && eyesA == 0 && eyesB == 0 &&
+                  passesB == passes + 1 && errors("A/B switches") == 0,
+              what);
+    }
+    // The census: a pipeline whose vertex shader isn't a stereo one, drawn in a stereo pass, counted as such.
+    {
+        const auto vs1 = dxil::compile_hlsl(kOneViewVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC one = pd;
+        one.VS = {vs1.data(), vs1.size()};
+        ComPtr<ID3D12PipelineState> onePso;
+        r.device->CreateGraphicsPipelineState(&one, IID_PPV_ARGS(&onePso));
+        const uint64_t before = mv::count(mv::kNoTwinNotStereoVs);
+        ComPtr<ID3D12PipelineState> keep = pso;
+        pso = onePso;
+        record(true);
+        pso = keep;
+        check(onePso && mv::count(mv::kNoTwinNotStereoVs) == before + 1 && errors("census") == 0,
+              "census: a one-view pipeline's draw in a stereo pass counted (not a stereo vertex shader)");
+        mv::set_switches(true, true, false);
+    }
 
     // The control: one viewport (no stereo pass): nothing doubled, slice 1 only cleared, the check fails as it must.
     record(false);

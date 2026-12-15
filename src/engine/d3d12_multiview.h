@@ -39,6 +39,11 @@ struct Options {
     uint32_t space = 999, reg = 0;
     bool debugImage = false;  // the debug compose's copies and image
     std::wstring cacheDir;    // the twins' disk cache; empty: <log folder>\dxil-cache
+    // A/B switches for a headset run (both on by default): the focus pass's second draw; the room bound (both-slice
+    // views and the four viewports). Off, the rest runs (rooms, root signatures, twins) so one run tells them apart.
+    bool secondDraw = true;
+    bool bind = true;
+    bool census = false;  // each second, the stereo passes' draws without a twin by pipeline (name, reason, instances)
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -54,6 +59,8 @@ void frame(const Geometry& geometry);
 void frame_from(Geometry geometry, double scale, double scaleY);
 // The debug image (both focus views side by side, R8G8B8A8_UNORM, tonemapped) and its state, recorded on the queue now.
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state);
+// The A/B switches and the census (Options), changed while running (the tests; a mod's live settings).
+void set_switches(bool secondDraw, bool bind, bool census);
 bool running();  // the hooks are in
 bool active();   // a session started and the service hasn't failed safe: twins and focus passes allowed
 // Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room
@@ -80,6 +87,18 @@ enum Count : uint32_t {
     kTwinsDropped,      // twins let go with the game's pipeline (released, or made again at its address)
     kRoomsDropped,      // room textures the game released
     kTwinBinds,         // a twin bound in place of the game's pipeline at a draw
+    // Draws in a stereo pass not drawn into the focus views, by why:
+    kNoTwinNotStereoVs,  // its vertex shader isn't a stereo one (one instance into viewport 0: ACE's tyres are)
+    kNoTwinRootRefused,  // a stereo vertex shader, its root signature without our parameter (the 64-DWORD budget)
+    kNoTwinNeverSeen,    // a pipeline made before our hooks or some way they don't see
+    kNoTwinPending,      // its twin not made yet (the worker)
+    kNoTwinRefused,      // its twin refused (the log names why)
+    // The game's pipeline library (its PSO cache): loads that found the pipeline, loads that didn't (the game then
+    // compiles it: a desc that differs from the stored one, e.g. its root signature with our parameter), pipelines made.
+    kLibraryHits,
+    kLibraryMisses,
+    kPipelinesMade,
+    kDebugPassesEnded,  // a twinned pass into the debug source ended (its slice 1 copied)
     kCounts
 };
 uint64_t count(Count which);

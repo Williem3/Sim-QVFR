@@ -879,6 +879,9 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     o.eyeW = st.eyeWidth;
     o.eyeH = st.eyeHeight;
     o.debugImage = st.debugImage != 0;
+    o.secondDraw = st.noSecondDraw == 0;
+    o.bind = st.noBind == 0;
+    o.census = st.census != 0;
     return o;
 }
 bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, double& scale, double& scaleY) {
@@ -935,7 +938,8 @@ int32_t mv12_debug_image(void** image, int32_t* state) {
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_TWIN_BINDS} + 1 == int{mv12::kCounts},
+                  int{SQVFR_MV12_DEBUG_PASSES_ENDED} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_LIBRARY_MISSES} == int{mv12::kLibraryMisses},
               "the ABI's SQVFR_MV12_* counters are mv12::Count's, in order");
 uint64_t mv12_count(uint32_t which) {
     return mv12::count(static_cast<mv12::Count>(which));

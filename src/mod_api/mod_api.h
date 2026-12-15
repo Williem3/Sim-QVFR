@@ -495,6 +495,10 @@ typedef struct SqvfrD3D12MultiViewStart {
     uint32_t eyeWidth, eyeHeight; /* one eye of the game's double-wide target; 0, 0: the size the core last offered the
                                      game (SqvfrMod::views_offered), read at each creation */
     int32_t debugImage; /* 1: debug_image answers (the focus views from the game's scene colour, before its post) */
+    /* A/B switches for a test run (0, the default, keeps each on): */
+    int32_t noSecondDraw; /* 1: no focus pass (rooms, root signatures and twins as usual) */
+    int32_t noBind;       /* 1: the room never bound (no both-slice views, no four viewports) */
+    int32_t census;       /* 1: each second, the stereo passes' draws without a twin by pipeline, logged */
 } SqvfrD3D12MultiViewStart;
 
 /* The focus views for the frames recorded from now on (each xrEndFrame). */
@@ -539,7 +543,16 @@ enum {
     SQVFR_MV12_BARRIERS_MIRRORED = 15,
     SQVFR_MV12_TWINS_DROPPED = 16,
     SQVFR_MV12_ROOMS_DROPPED = 17,
-    SQVFR_MV12_TWIN_BINDS = 18
+    SQVFR_MV12_TWIN_BINDS = 18,
+    SQVFR_MV12_NO_TWIN_NOT_STEREO_VS = 19,
+    SQVFR_MV12_NO_TWIN_ROOT_REFUSED = 20,
+    SQVFR_MV12_NO_TWIN_NEVER_SEEN = 21,
+    SQVFR_MV12_NO_TWIN_PENDING = 22,
+    SQVFR_MV12_NO_TWIN_REFUSED = 23,
+    SQVFR_MV12_LIBRARY_HITS = 24,
+    SQVFR_MV12_LIBRARY_MISSES = 25,
+    SQVFR_MV12_PIPELINES_MADE = 26,
+    SQVFR_MV12_DEBUG_PASSES_ENDED = 27
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
