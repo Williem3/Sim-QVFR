@@ -24,6 +24,9 @@
 //    again on slice 1, cut to the focus views: its tables remade in a tail of the game's heap with slice-1 views (every
 //    CBV/SRV/UAV view and descriptor copy recorded), veils (the atlas at 1 / 2^k) resampled per focus box first. The
 //    focus image is then slice 1 of the game's final room output.
+//  - F1b stage 2, per eye (kStagePerEye): a draw outside a stereo pass into room targets over exactly one eye
+//    (transparents, particles, mirrors) is made again into that eye's focus view by a per-eye twin (VS kPerEyeToPair,
+//    focus from the flag; its PS kPixelFocusToEye from viewport 1), with the eye's own constants (ring: 4 a frame).
 // Logs: one "d3d12 multiview:" line per decision (a root signature appended or refused, a room texture made, a twin made
 // or refused with its reason, the first doubled draw, ...) and a summary each second while it runs.
 #pragma once
@@ -165,6 +168,11 @@ enum Count : uint32_t {
     kVeilsResampled,
     kPostRingFull,
     kFinalCopies,
+    // F1b stage 2 (per eye): per-eye draws made again into their eye's focus view; those waiting for their per-eye
+    // twin (or refused one: the log names why); per-eye twins made.
+    kPerEyeDoubled,
+    kPerEyeWaiting,
+    kPerEyeTwins,
     kCounts
 };
 uint64_t count(Count which);
@@ -192,13 +200,14 @@ struct TwinShaders {
     bool fromCache = false;
     std::string why;  // refused: the reason
 };
+// perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
-                         const std::wstring& cacheDir);
+                         const std::wstring& cacheDir, bool perEye = false);
 // The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
 // to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
 inline constexpr uint32_t kTwinRewriteVersion = 3;
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
-                           uint32_t reg, uint32_t version = kTwinRewriteVersion);
+                           uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false);
 bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs);  // reads SV_InstanceID, writes SV_ViewportArrayIndex
 
 }  // namespace simqvfr::mv12

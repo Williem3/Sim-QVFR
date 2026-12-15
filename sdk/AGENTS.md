@@ -290,8 +290,18 @@ pass and switches them in. What each side does:
   shader-visible heap of N descriptors ...` and a summary each second (`post: last second ...`;
   `SQVFR_MV12_POST_*`, `_VEILS_RESAMPLED`, `_FINAL_COPIES` count it). Assumes the post reads by pixel position or by
   the atlas's UV (a pass that reads its own eye's constants by x sees the left eye's in the right focus view when that
-  view sits left of the eye split). `SQVFR_MV12_STAGE_PER_EYE` and `_DLSS`: not built yet (logged). Not yet: per-eye
-  passes (drawn eye only), the game's upscaler on the focus views, placed (heap) targets, multisampled final copies.
+  view sits left of the eye split). `SQVFR_MV12_STAGE_PER_EYE`: each draw (or `ExecuteIndirect`) outside a stereo pass
+  into room targets with one viewport over exactly one eye (transparents, OIT, particles, mirrors: drawn once per eye)
+  is made a second time into that eye's focus view by a **per-eye twin** of its pipeline (VS rewritten `kPerEyeToPair`
+  with the focus from the pass flag and slice 1; its PS's `SV_Position` mapped back to the eye's pixels from viewport 1),
+  with two viewports (the eye, its focus view) and the eye's own constants (the core's ring holds four views a frame).
+  A pipeline whose VS isn't a stereo one is kept (its stream and shaders, up to 256 MB) and its twin made on the core's
+  threads (disk-cached) at the first draw it makes into one eye; until it lands those draws stay eye only
+  (`SQVFR_MV12_PER_EYE_WAITING`). Lines: `d3d12 multiview: per eye: pipeline P <vs> <ps> into the left|right eye:
+  <what it got>` (once per pipeline, eye and outcome), `pipeline P: per-eye twin T ready (...)` or `no per-eye twin:
+  <why>`, and `per eye: last second ...` (`SQVFR_MV12_PER_EYE_DOUBLED`, `_PER_EYE_TWINS`). `SQVFR_MV12_STAGE_DLSS`: not
+  built yet (logged). Not yet: the game's upscaler on the focus views, placed (heap) targets, multisampled final
+  copies.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel

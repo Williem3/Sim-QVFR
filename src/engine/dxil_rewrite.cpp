@@ -815,9 +815,13 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         std::vector<int> rowList = stereo ? std::vector<int>{0, 1} : std::vector<int>{0};
         if (o.focusFromFlag) rowList.push_back(kFlagRow);
         emit_cbuffer(b, e, o, rangeId, rowList, rows);
-        const std::string raw = instId < 0 ? std::string()
-                                           : b.emit("raw", "call i32 @dx.op.loadInput.i32(i32 4, i32 " +
-                                                               std::to_string(instId) + ", i32 0, i8 0, i32 undef)");
+        // (the instance is read only where it says the eye or the original id: a per-eye shader with the focus from
+        // the flag reads none, and an unused loadInput declaration fails validation)
+        const bool readsInstance = instId >= 0 && (stereo || !o.focusFromFlag);
+        const std::string raw = !readsInstance
+                                    ? std::string()
+                                    : b.emit("raw", "call i32 @dx.op.loadInput.i32(i32 4, i32 " +
+                                                        std::to_string(instId) + ", i32 0, i8 0, i32 undef)");
         std::string id, focusI, right, eyeI;
         if (o.focusFromFlag) {  // the draw is made twice: the pass says which; the instances stay the game's
             const std::string on = b.emit("on", "fcmp une float " + rows.v[kFlagRow][0] + ", 0.000000e+00");
@@ -904,7 +908,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             r.error = "SV_Position.x/y are never stored";
             return r;
         }
-        add_declarations(m, e, true, false, true, true);
+        add_declarations(m, e, readsInstance, false, true, true);
         char notes[200];
         std::snprintf(notes, sizeof(notes),
                       "%s%s%s: instance reads %d, viewport stores %d, position stores remapped %d; ",

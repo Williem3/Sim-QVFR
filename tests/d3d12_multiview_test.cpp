@@ -1837,6 +1837,76 @@ RWByteAddressBuffer H : register(u1);
         mv::frame_from(g, 1.0, 0);
     }
 
+    // ---- F1b stage 2 (per eye): a draw into one eye made again into that eye's focus view ----
+    // A pipeline whose vertex shader isn't a stereo one (transparents, smoke, mirrors), drawn once per eye with that
+    // eye's viewport: its per-eye twin is queued at its first per-eye draw, then each draw is made again into the eye's
+    // focus view (two viewports, the eye's own constants). Slice 1 must hold both focus views as the stereo pass draws
+    // them. Control: the stage off leaves the focus views empty.
+    {
+        mv::set_stages(mv::kStagePost | mv::kStagePerEye, true);
+        const auto vs1 = dxil::compile_hlsl(kOneViewVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC one = pd;
+        one.VS = {vs1.data(), vs1.size()};
+        ComPtr<ID3D12PipelineState> eyePso;
+        r.device->CreateGraphicsPipelineState(&one, IID_PPV_ARGS(&eyePso));
+        auto perEyeRecord = [&]() {
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), eyePso.Get());
+            const float clear[4] = {-1, -1, -1, -1};
+            r.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+            r.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+            r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+            r.list->SetGraphicsRootSignature(root.Get());
+            const float shift[4] = {};
+            r.list->SetGraphicsRoot32BitConstants(0, 4, shift, 0);
+            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8};
+            r.list->IASetVertexBuffers(0, 1, &vbv);
+            for (int e = 0; e < 2; ++e) {
+                const D3D12_VIEWPORT v{float(e * kEye), 0, float(kEye), float(kEye), 0, 1};
+                const D3D12_RECT sc{LONG(e * kEye), 0, LONG((e + 1) * kEye), LONG(kEye)};
+                r.list->RSSetViewports(1, &v);
+                r.list->RSSetScissorRects(1, &sc);
+                r.list->DrawInstanced(4, 1, 0, 0);
+            }
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        };
+        const uint64_t twins0 = mv::count(mv::kPerEyeTwins), doubled0 = mv::count(mv::kPerEyeDoubled),
+                       waiting0 = mv::count(mv::kPerEyeWaiting);
+        perEyeRecord();  // (the first sight: the twin queued, the eyes only)
+        const uint64_t waited = mv::count(mv::kPerEyeWaiting) - waiting0;
+        const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (mv::count(mv::kPerEyeTwins) == twins0 && std::chrono::steady_clock::now() < by)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        mv::frame_from(g, 1.0, 0);
+        perEyeRecord();
+        const int eyesPerEye = wrong_eyes();
+        const int focusPerEye = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
+        const uint64_t doubled = mv::count(mv::kPerEyeDoubled) - doubled0;
+        std::snprintf(what, sizeof(what),
+                      "per eye: twin made after its first per-eye draw (waited %llu); then both eyes' draws made "
+                      "again into their focus views (%llu; eyes wrong %d, focus pixels wrong %d)",
+                      static_cast<unsigned long long>(waited), static_cast<unsigned long long>(doubled), eyesPerEye,
+                      focusPerEye);
+        const bool perEyeOk = waited >= 1 && doubled == 2 && eyesPerEye == 0 && focusPerEye == 0;
+        check(perEyeOk && errors("per eye") == 0, what);
+        std::printf("d3d12 multiview gate F1b per-eye: waited=%llu doubled=%llu eyes_wrong=%d focus_wrong=%d -> %s\n",
+                    static_cast<unsigned long long>(waited), static_cast<unsigned long long>(doubled), eyesPerEye,
+                    focusPerEye, perEyeOk ? "PASS" : "CHECK (see the FAIL lines)");
+        // Control: the stage off (a mod that doesn't ask for it): the per-eye draws stay eye only.
+        mv::set_stages(mv::kStagePost, true);
+        perEyeRecord();
+        const int focusOff = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
+        std::printf("d3d12 multiview gate F1b per-eye control: stage off, focus pixels wrong=%d -> %s\n", focusOff,
+                    focusOff > 0 ? "FAIL as it must" : "CHECK (the control passed)");
+        check(focusOff > 0 && wrong_eyes() == 0 && errors("per eye control") == 0,
+              "per eye: control, the stage off leaves the focus views empty (eyes still right)");
+        mv::set_stages(0, true);
+    }
+
     const uint64_t roomsBefore = mv::count(mv::kRoomsDropped);
     depth.Reset();
     check(mv::count(mv::kRoomsDropped) == roomsBefore + 1, "lifetime: a released room texture's record goes with it");

@@ -122,6 +122,13 @@ void offline_variant(const Variant& v) {
     const dxil::Result p = dxil::rewrite(perEye.data(), perEye.size(), o);
     note(p.error.empty() && p.changed && p.validated,
          "per-eye->pair validates" + (p.error.empty() ? " (" + p.notes + ")" : " (" + p.error + ")"));
+    // F1b's per-eye twin: the focus from the pass flag (no instance read at all), slice 1, the view output.
+    dxil::Options pf = o;
+    pf.focusFromFlag = pf.arrayIndex = pf.viewOutput = true;
+    const dxil::Result pff = dxil::rewrite(perEye.data(), perEye.size(), pf);
+    note(pff.error.empty() && pff.changed && pff.validated,
+         "per-eye->pair with the focus from the flag validates (no unused instance read)" +
+             (pff.error.empty() ? "" : " (" + pff.error + ")"));
     o.transform = dxil::Transform::kPixelFocusToEye;
     o.linkedVs = q.container.data();
     o.linkedVsSize = q.container.size();

@@ -580,6 +580,31 @@ inline bool veil_eye_uv(const Geometry& g, double u, double v, double& eu, doubl
     return true;
 }
 
+// ---- F1b stage 2 (per eye): a draw into one eye made a second time into that eye's focus view ----
+
+// The eye a per-eye pass draws: one viewport over exactly one eye of the atlas (the full height). False: another.
+inline bool eye_of_viewport(const Geometry& g, const D3D12_VIEWPORT& vp, int& eye) {
+    auto about = [](float a, double b) { return std::fabs(a - b) < 1.0; };
+    if (!g.eyeW || !about(vp.TopLeftY, 0) || !about(vp.Height, g.eyeH) || !about(vp.Width, g.eyeW)) return false;
+    for (int e = 0; e < 2; ++e)
+        if (about(vp.TopLeftX, e * static_cast<double>(g.eyeW))) {
+            eye = e;
+            return true;
+        }
+    return false;
+}
+
+// A per-eye twin's constants (dxil_rewrite kPerEyeToPair and its kPixelFocusToEye at first focus viewport 1): row 0
+// the eye's clip remap, rows 2-3 its focus view's pixel map, row 6.x the focus flag (1); rows 1, 4, 5 unused.
+inline void per_eye_rows(const Geometry& g, int eye, float (&rows)[kRows * 4]) {
+    float all[kRows * 4];
+    remap_rows(g, true, all);
+    std::memset(rows, 0, sizeof(rows));
+    std::memcpy(rows, all + 4 * eye, 4 * sizeof(float));
+    std::memcpy(rows + 8, all + 8 + 8 * eye, 8 * sizeof(float));
+    rows[24] = 1.0f;
+}
+
 // ---- a pipeline stream, copied deep (the twin is made later, on our worker) ----
 
 // The stream's bytes with every pointer it holds copied into `store` (input layout and its names, stream output,

@@ -511,7 +511,9 @@ typedef struct SqvfrD3D12MultiViewStart {
      * none, the focus views from the stereo passes only). POST: the game's full-screen post passes and compute passes
      * whose outputs are all room textures made again on slice 1 (their room reads through slice 1's views, veils
      * resampled per focus box); debug_image then answers slice 1 of the game's final room output (debugImage 1 keeps
-     * the scene colour, tonemapped). PER_EYE and DLSS: the next stages (logged as not built by a core without them). */
+     * the scene colour, tonemapped). PER_EYE: the game's per-eye draws into the room targets (one viewport over one
+     * eye) made again into that eye's focus view by per-eye twins. DLSS: the next stage (logged as not built by a core
+     * without it). */
     uint32_t stages;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
@@ -594,7 +596,12 @@ enum {
     SQVFR_MV12_POST_SINGLE = 34,
     SQVFR_MV12_VEILS_RESAMPLED = 35,
     SQVFR_MV12_POST_RING_FULL = 36,
-    SQVFR_MV12_FINAL_COPIES = 37
+    SQVFR_MV12_FINAL_COPIES = 37,
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_PER_EYE: per-eye draws made again into their eye's focus
+     * view, per-eye draws still waiting for (or refused) their per-eye twin, per-eye twins made. */
+    SQVFR_MV12_PER_EYE_DOUBLED = 38,
+    SQVFR_MV12_PER_EYE_WAITING = 39,
+    SQVFR_MV12_PER_EYE_TWINS = 40
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */

@@ -151,7 +151,9 @@ enum Said {
     kSayDebugSkip,
     kSayCached,
     kSayDrained,
-    kSayRect
+    kSayRect,
+    kSayPerEyeTwin,
+    kSayPerEye
 };
 
 struct Room {
@@ -179,6 +181,7 @@ std::unordered_map<ID3D12RootSignature*, uint32_t> roots;  // our parameter's in
 struct Twin {
     std::atomic<ID3D12PipelineState*> pso{nullptr};  // ours (one reference)
     uint64_t generation = 0;
+    std::atomic<bool> refused{false};  // its rewrite or D3D12 refused it (the log says why)
 };
 SRWLOCK twinLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Twin>> twins;  // the game's pipeline -> its twin
@@ -224,7 +227,9 @@ uint32_t rtvUsed = 0, dsvUsed = 0;
 constexpr uint32_t kRtvSlots = 4096, kDsvSlots = 1024;
 std::unordered_map<SIZE_T, uint32_t> rtvSlotOf, dsvSlotOf;
 
-// ---- the constants: an upload ring, two views a frame (flag 0, flag 1), zero (flag 0) until the first frame ----
+// ---- the constants: an upload ring, four views a frame (flag 0, flag 1, then each eye's own for its per-eye
+// twins: F1b stage 2), zero (flag 0) until the first frame ----
+constexpr uint32_t kViewsPerFrame = 4;
 
 constexpr uint32_t kFrames = 8;
 SRWLOCK constantsLock = SRWLOCK_INIT;
@@ -317,7 +322,7 @@ bool ensure_constants(ID3D12Device* d) {
         const D3D12_HEAP_PROPERTIES up{D3D12_HEAP_TYPE_UPLOAD};
         const D3D12_RESOURCE_DESC cd{D3D12_RESOURCE_DIMENSION_BUFFER,
                                      0,
-                                     kFrames * 2 * kCbvBytes,
+                                     kFrames * kViewsPerFrame * kCbvBytes,
                                      1,
                                      1,
                                      1,
@@ -331,7 +336,9 @@ bool ensure_constants(ID3D12Device* d) {
                                                 nullptr, IID_PPV_ARGS(&made));
         if (SUCCEEDED(hr)) hr = made->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
         if (SUCCEEDED(hr)) {
-            std::memset(mapped, 0, kFrames * 2 * kCbvBytes);  // every slot flag 0, no remap: the twin draws as the game
+            std::memset(
+                mapped, 0,
+                kFrames * kViewsPerFrame * kCbvBytes);  // every slot flag 0, no remap: the twin draws as the game
             constants = made;
             constantsMapped = mapped;
             constantsVa.store(made->GetGPUVirtualAddress(), std::memory_order_release);
@@ -346,7 +353,11 @@ bool ensure_constants(ID3D12Device* d) {
 
 D3D12_GPU_VIRTUAL_ADDRESS cbv_at(uint32_t slot, bool focus) {
     const D3D12_GPU_VIRTUAL_ADDRESS va = constantsVa.load(std::memory_order_acquire);
-    return va ? va + (slot * 2 + (focus ? 1 : 0)) * kCbvBytes : 0;
+    return va ? va + (slot * kViewsPerFrame + (focus ? 1 : 0)) * kCbvBytes : 0;
+}
+D3D12_GPU_VIRTUAL_ADDRESS per_eye_cbv(uint32_t slot, int eye) {  // eye's own rows (per_eye_rows), flag 1
+    const D3D12_GPU_VIRTUAL_ADDRESS va = constantsVa.load(std::memory_order_acquire);
+    return va ? va + (slot * kViewsPerFrame + 2 + eye) * kCbvBytes : 0;
 }
 D3D12_GPU_VIRTUAL_ADDRESS cbv(bool focus) {
     return cbv_at(frameSlot.load(std::memory_order_acquire), focus);
@@ -507,7 +518,7 @@ class Sentinel final : public IUnknown {
     void* key_;
     uint64_t generation_;
 };
-enum { kKindPipeline, kKindRoom, kKindHeap, kKindLive };
+enum { kKindPipeline, kKindRoom, kKindHeap, kKindLive, kKindPerEye };
 
 // {2b8f4c1a-7d3e-4a59-b6e0-9f1c2d3e4a5b}: a resource's liveness (F1b's remade views), beside a room texture's own
 constexpr GUID kLiveGuid = {0x2b8f4c1a, 0x7d3e, 0x4a59, {0xb6, 0xe0, 0x9f, 0x1c, 0x2d, 0x3e, 0x4a, 0x5b}};
@@ -552,6 +563,7 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
 
 void forget_heap(ID3D12DescriptorHeap* heap, uint64_t generation);
 void forget_live(ID3D12Resource* r);
+void erase_per_eye(ID3D12PipelineState* pso, uint64_t generation);
 void dropped(int kind, void* key, uint64_t generation) {
     if (kind == kKindPipeline)
         erase_twin(static_cast<ID3D12PipelineState*>(key), generation);
@@ -559,6 +571,8 @@ void dropped(int kind, void* key, uint64_t generation) {
         erase_room(static_cast<ID3D12Resource*>(key), generation);
     else if (kind == kKindHeap)
         forget_heap(static_cast<ID3D12DescriptorHeap*>(key), generation);
+    else if (kind == kKindPerEye)
+        erase_per_eye(static_cast<ID3D12PipelineState*>(key), generation);
     else
         forget_live(static_cast<ID3D12Resource*>(key));
 }
@@ -1417,7 +1431,36 @@ struct Job {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12Device2> device;
     std::vector<uint8_t> vs, ps;  // the game's containers (copied)
+    bool perEye = false;          // a per-eye pipeline's twin (F1b stage 2)
 };
+// F1b stage 2: a pipeline whose vertex shader isn't a stereo one, its twin job kept until the game first draws it into
+// one eye of the room targets (most never are: shadows, UI). The job's copies count against kPerEyeMostBytes.
+struct PerEye {
+    Job job;
+    std::shared_ptr<Twin> twin;
+    bool queued = false;
+    size_t bytes = 0;
+};
+SRWLOCK perEyeLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12PipelineState*, std::unique_ptr<PerEye>> perEyes;
+std::atomic<size_t> perEyeBytes{0};
+constexpr size_t kPerEyeMostBytes = 256u << 20;
+void erase_per_eye(ID3D12PipelineState* pso, uint64_t generation /* 0: any */) {
+    std::shared_ptr<Twin> gone;
+    AcquireSRWLockExclusive(&perEyeLock);
+    if (const auto it = perEyes.find(pso);
+        it != perEyes.end() && (!generation || (it->second->twin && it->second->twin->generation == generation))) {
+        gone = it->second->twin;
+        perEyeBytes.fetch_sub(it->second->bytes);
+        perEyes.erase(it);
+    }
+    ReleaseSRWLockExclusive(&perEyeLock);
+    if (gone)
+        if (ID3D12PipelineState* t = gone->pso.exchange(nullptr)) {
+            t->Release();
+            bump(kTwinsDropped);
+        }
+}
 std::mutex jobMutex;
 std::condition_variable jobWake;
 std::deque<Job> jobs;
@@ -1437,23 +1480,26 @@ std::wstring cache_dir() {
 }
 
 // Whether a twin's two shaders are in the disk cache already (twin_shaders reads them there: no rewrite).
-bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps) {
+bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps, bool perEye = false) {
     if (vs.empty()) return false;
     const D3D12_SHADER_BYTECODE v{vs.data(), vs.size()}, p{ps.data(), ps.size()};
     const std::wstring stem =
-        cache_dir() + L"\\" + std::filesystem::path(twin_cache_key(v, p, opts.space, opts.reg)).wstring();
+        cache_dir() + L"\\" +
+        std::filesystem::path(twin_cache_key(v, p, opts.space, opts.reg, kTwinRewriteVersion, perEye)).wstring();
     return GetFileAttributesW((stem + L".vs.dxil").c_str()) != INVALID_FILE_ATTRIBUTES &&
            GetFileAttributesW((stem + L".ps.dxil").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 void make_twin(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
-    const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir());
+    const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye);
     if (!s.why.empty()) {
-        set_kind(job.game, kPipeTwinRefused);
+        if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
+        job.twin->refused.store(true);
         bump(kTwinsRefused);
         if (say(kSayTwinRefused, 48))
-            logf("d3d12 multiview: pipeline %p: no twin: %s", static_cast<void*>(job.game), s.why.c_str());
+            logf("d3d12 multiview: pipeline %p: no %s: %s", static_cast<void*>(job.game),
+                 job.perEye ? "per-eye twin" : "twin", s.why.c_str());
         return;
     }
     set_stream_shader(job.stream, job.stream.vsAt, s.vs);
@@ -1466,7 +1512,8 @@ void make_twin(Job& job) {
         hr = streamPsoOriginal(job.device.Get(), &desc, IID_PPV_ARGS(&pso));
     }
     if (FAILED(hr) || !pso) {
-        set_kind(job.game, kPipeTwinRefused);
+        if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
+        job.twin->refused.store(true);
         bump(kTwinsRefused);
         if (say(kSayTwinRefused, 48))
             logf("d3d12 multiview: pipeline %p: its twin refused by D3D12 (0x%08lx)", static_cast<void*>(job.game),
@@ -1476,23 +1523,32 @@ void make_twin(Job& job) {
     // Published only if the game's pipeline is still the one this job was for (not released, not made again at its
     // address): else ours goes at once.
     bool published = false;
-    AcquireSRWLockExclusive(&twinLock);
-    if (const auto it = twins.find(job.game); it != twins.end() && it->second == job.twin) {
-        job.twin->pso.store(pso, std::memory_order_release);
-        published = true;
+    if (job.perEye) {
+        AcquireSRWLockExclusive(&perEyeLock);
+        if (const auto it = perEyes.find(job.game); it != perEyes.end() && it->second->twin == job.twin) {
+            job.twin->pso.store(pso, std::memory_order_release);
+            published = true;
+        }
+        ReleaseSRWLockExclusive(&perEyeLock);
+    } else {
+        AcquireSRWLockExclusive(&twinLock);
+        if (const auto it = twins.find(job.game); it != twins.end() && it->second == job.twin) {
+            job.twin->pso.store(pso, std::memory_order_release);
+            published = true;
+        }
+        ReleaseSRWLockExclusive(&twinLock);
     }
-    ReleaseSRWLockExclusive(&twinLock);
     if (!published) {
         pso->Release();
         bump(kTwinsDropped);
         return;
     }
-    bump(kTwinsMade);
-    if (s.fromCache) bump(kTwinsFromCache);
-    if (say(kSayTwin, 24))
-        logf("d3d12 multiview: pipeline %p: twin %p ready (%s; pixel shader %s)", static_cast<void*>(job.game),
-             static_cast<void*>(pso), s.fromCache ? "from the disk cache" : "rewritten",
-             s.ps.empty() ? "the game's" : "rewritten");
+    bump(job.perEye ? kPerEyeTwins : kTwinsMade);
+    if (s.fromCache && !job.perEye) bump(kTwinsFromCache);
+    if (say(job.perEye ? kSayPerEyeTwin : kSayTwin, 24))
+        logf("d3d12 multiview: pipeline %p: %s %p ready (%s; pixel shader %s)", static_cast<void*>(job.game),
+             job.perEye ? "per-eye twin" : "twin", static_cast<void*>(pso),
+             s.fromCache ? "from the disk cache" : "rewritten", s.ps.empty() ? "the game's" : "rewritten");
 }
 
 // Twins are made from the game's pipeline creations on (opts.twinsEarly), beside its own load, on a few threads below
@@ -1547,12 +1603,104 @@ std::vector<uint8_t> copy_shader(const D3D12_SHADER_BYTECODE& b) {
     return std::vector<uint8_t>(p, p + b.BytecodeLength);
 }
 
+void queue_job(Job&& job);
+
+// F1b stage 2: a pipeline that isn't a stereo one kept as a per-eye twin job (the stream and shaders copied now), queued
+// when the game first draws it into one eye of the room targets (per_eye_twin). Within kPerEyeMostBytes, else not kept.
+void keep_per_eye(ID3D12Device* device, ID3D12PipelineState* pso, Job&& job) {
+    if (job.stream.rootAt == SIZE_MAX) return;
+    ID3D12RootSignature* root = nullptr;
+    std::memcpy(&root, job.stream.bytes.data() + job.stream.rootAt, sizeof(root));
+    uint32_t index;
+    if (!root_index(root, index) || FAILED(device->QueryInterface(IID_PPV_ARGS(&job.device)))) return;
+    const D3D12_SHADER_BYTECODE vs = stream_shader(job.stream, job.stream.vsAt);
+    auto keep = std::make_unique<PerEye>();
+    keep->bytes =
+        job.stream.bytes.size() + vs.BytecodeLength + stream_shader(job.stream, job.stream.psAt).BytecodeLength;
+    for (const auto& b : job.stream.store) keep->bytes += b.size();
+    if (perEyeBytes.fetch_add(keep->bytes) + keep->bytes > kPerEyeMostBytes) {
+        perEyeBytes.fetch_sub(keep->bytes);
+        if (say(kSayPerEye, 1))
+            logf("d3d12 multiview: per eye: the pipelines kept for per-eye twins reached %zu MB: later ones get none",
+                 kPerEyeMostBytes >> 20);
+        return;
+    }
+    keep->twin = std::make_shared<Twin>();
+    keep->twin->generation = twinGeneration.fetch_add(1) + 1;
+    if (!attach_sentinel(pso, kKindPerEye, keep->twin->generation)) {
+        perEyeBytes.fetch_sub(keep->bytes);
+        return;
+    }
+    job.root = root;
+    job.vs = copy_shader(vs);
+    job.ps = copy_shader(stream_shader(job.stream, job.stream.psAt));
+    job.game = pso;
+    job.twin = keep->twin;
+    job.perEye = true;
+    keep->job = std::move(job);
+    AcquireSRWLockExclusive(&perEyeLock);
+    perEyes[pso] = std::move(keep);
+    ReleaseSRWLockExclusive(&perEyeLock);
+}
+
+// A per-eye pipeline's twin at a draw: 2 ready (in `twin`), 1 queued or refused (`refused`), 0 none kept. The first
+// sight queues its job.
+int per_eye_twin(ID3D12PipelineState* pso, ID3D12PipelineState*& twin, bool& refused) {
+    twin = nullptr;
+    refused = false;
+    AcquireSRWLockShared(&perEyeLock);
+    const auto it = perEyes.find(pso);
+    PerEye* p = it != perEyes.end() ? it->second.get() : nullptr;
+    if (p) {
+        twin = p->twin->pso.load(std::memory_order_acquire);
+        refused = p->twin->refused.load(std::memory_order_relaxed);
+    }
+    const bool queue = p && !p->queued;
+    ReleaseSRWLockShared(&perEyeLock);
+    if (!p) return 0;
+    if (twin) return 2;
+    if (queue) {
+        Job job;
+        bool take = false;
+        AcquireSRWLockExclusive(&perEyeLock);
+        if (const auto at = perEyes.find(pso); at != perEyes.end() && !at->second->queued) {
+            at->second->queued = true;
+            job = std::move(at->second->job);
+            perEyeBytes.fetch_sub(at->second->bytes);
+            at->second->bytes = 0;
+            take = true;
+        }
+        ReleaseSRWLockExclusive(&perEyeLock);
+        if (take) queue_job(std::move(job));
+    }
+    return 1;
+}
+
+// One line per (pipeline, eye, decision), the first 128: what a per-eye draw got.
+SRWLOCK perEyeSayLock = SRWLOCK_INIT;
+std::unordered_set<uint64_t> perEyeSaid;
+void per_eye_said(ID3D12PipelineState* pso, int eye, const char* what) {
+    const uint64_t key = (reinterpret_cast<uint64_t>(pso) * 1099511628211ull ^ reinterpret_cast<uint64_t>(what)) + eye;
+    AcquireSRWLockExclusive(&perEyeSayLock);
+    const bool first = perEyeSaid.size() < 128 && perEyeSaid.insert(key).second;
+    ReleaseSRWLockExclusive(&perEyeSayLock);
+    if (!first) return;
+    std::pair<uint64_t, uint64_t> h{};
+    AcquireSRWLockShared(&vsHashLock);
+    if (const auto it = vsHashes.find(pso); it != vsHashes.end()) h = it->second;
+    ReleaseSRWLockShared(&vsHashLock);
+    logf("d3d12 multiview: per eye: pipeline %p %016llx %016llx into the %s eye: %s", static_cast<void*>(pso),
+         static_cast<unsigned long long>(h.first), static_cast<unsigned long long>(h.second), eye ? "right" : "left",
+         what);
+}
+
 // A pipeline the game made or loaded: what its address held goes; if its vertex shader is a stereo one, a twin job (the
 // stream copied now: the game's desc is only valid during its call) and a sentinel that drops the twin with it.
 void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_t size) {
     if (!object || ownCalls) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
     erase_twin(pso, 0);
+    erase_per_eye(pso, 0);
     if (!hooked.load(std::memory_order_relaxed) || failed.load()) return;
     if (!opts.root) {  // (the bisect: no root signature appended, so no twin)
         set_kind(pso, kPipeRootRefused);
@@ -1579,6 +1727,7 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
     }
     if (!is_stereo_vs(vs)) {
         set_kind(pso, kPipeNotStereo);
+        if (opts.stages & kStagePerEye) keep_per_eye(device, pso, std::move(job));
         return;
     }
     set_kind(pso, kPipeRootRefused);  // (until the twin is queued below)
@@ -1616,8 +1765,13 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
     twins[pso] = twin;
     ReleaseSRWLockExclusive(&twinLock);
     set_kind(pso, kPipeTwin);
-    // Shaders already in the disk cache: queued first (no rewrite, one driver compile each).
-    const bool cached = twin_cached(job.vs, job.ps);
+    queue_job(std::move(job));
+}
+
+// A twin job on our threads (started with the first): shaders already in the disk cache first (no rewrite, one driver
+// compile each).
+void queue_job(Job&& job) {
+    const bool cached = twin_cached(job.vs, job.ps, job.perEye);
     (cached ? queuedHits : queuedMisses).fetch_add(1);
     {
         std::lock_guard<std::mutex> lock(jobMutex);
@@ -1937,15 +2091,69 @@ struct Passing {
 };
 // After the game's own call: its focus pass on slice 1 when post_prepare plans one (`again` repeats the call).
 template <typename Again>
-void post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
+bool post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
                 Again again) {
-    if (passing || ownCalls || !(opts.stages & kStagePost) || (!dispatch && s.stereo)) return;
+    if (passing || ownCalls || !(opts.stages & kStagePost)) return false;
+    if (!dispatch && (s.stereo || !s.roomTargets || !full_screen_draw(vertices, instances)))
+        return false;  // (a scene draw: per-eye territory; the cheap test first, every draw comes here)
     Passing p;
     PostPlan plan;
-    if (!post_prepare(l, s, dispatch, vertices, instances, groups, plan)) return;
+    if (!post_prepare(l, s, dispatch, vertices, instances, groups, plan)) return false;
     post_begin(l, s, dispatch, plan);
     again(plan);
     post_end(l, s, dispatch, plan);
+    return true;
+}
+
+// F1b stage 2: a draw outside a stereo pass into room targets over exactly one eye, made again into that eye's focus
+// view by its per-eye twin (two viewports: the eye, its focus view; the eye's own constants, flag 1). The game's
+// pipeline, viewports, scissors and flag-0 constants put back after.
+int per_eye_twin(ID3D12PipelineState* pso, ID3D12PipelineState*& twin, bool& refused);
+bool geometry_now(Geometry& g);
+void per_eye_said(ID3D12PipelineState* pso, int eye, const char* what);
+template <typename Again>
+void per_eye_after(List* l, ListState& s, Again again) {
+    if (passing || ownCalls || !(opts.stages & kStagePerEye) || s.stereo || !s.roomTargets || s.vpN != 1 ||
+        !s.gamePso || s.rootIndex == UINT32_MAX || !is_active() || !opts.secondDraw)
+        return;
+    Geometry g;
+    int eye = 0;
+    if (!geometry_now(g) || !eye_of_viewport(g, s.vps[0], eye)) return;
+    ID3D12PipelineState* twin = nullptr;
+    bool refused = false;
+    const int k = per_eye_twin(s.gamePso, twin, refused);
+    if (k != 2) {
+        if (k == 1) bump(kPerEyeWaiting);
+        per_eye_said(s.gamePso, eye,
+                     k == 0    ? "no per-eye twin kept (not a VS/PS pipeline, its root signature without "
+                                 "our parameter, or past the memory cap): eye only"
+                     : refused ? "its per-eye twin refused (the line above says why): eye only"
+                               : "its per-eye twin queued: eye only until it lands");
+        return;
+    }
+    Passing p;
+    const uint32_t slot = frameSlot.load(std::memory_order_acquire);
+    const D3D12_VIEWPORT v[2] = {s.vps[0], focus_viewport(g, eye, s.vps[0].MinDepth, s.vps[0].MaxDepth)};
+    const D3D12_RECT eyeRect =
+        s.scN ? s.scs[0]
+              : D3D12_RECT{static_cast<LONG>(v[0].TopLeftX), 0, static_cast<LONG>(v[0].TopLeftX + v[0].Width),
+                           static_cast<LONG>(v[0].Height)};
+    const D3D12_RECT r[2] = {eyeRect,
+                             {static_cast<LONG>(v[1].TopLeftX), 0, static_cast<LONG>(v[1].TopLeftX + v[1].Width),
+                              static_cast<LONG>(v[1].Height)}};
+    psoOriginal(l, twin);
+    viewportsOriginal(l, 2, v);
+    scissorsOriginal(l, 2, r);
+    l->SetGraphicsRootConstantBufferView(s.rootIndex, per_eye_cbv(slot, eye));
+    again();
+    l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
+    psoOriginal(l, s.gamePso);
+    viewportsOriginal(l, s.vpN, s.vps);
+    scissorsOriginal(l, s.scN ? s.scN : 1, s.scN ? s.scs : &eyeRect);
+    s.focusSlot = slot;
+    ++s.passFocusDraws;
+    bump(kPerEyeDoubled);
+    per_eye_said(s.gamePso, eye, "made again into its eye's focus view");
 }
 
 // ---- the census: draws in a stereo pass that get no focus pass, by pipeline (options.census) ----
@@ -2782,7 +2990,9 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     drawOriginal(l, v, i, sv, si);
     if (!twin) {
         const UINT none[3] = {};
-        return post_after(l, s, false, v, i, none, [&](const PostPlan&) { drawOriginal(l, v, i, sv, si); });
+        if (!post_after(l, s, false, v, i, none, [&](const PostPlan&) { drawOriginal(l, v, i, sv, si); }))
+            per_eye_after(l, s, [&] { drawOriginal(l, v, i, sv, si); });
+        return;
     }
     focus_pass(l, s, twin);
     drawOriginal(l, v, i, sv, si);
@@ -2797,8 +3007,9 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     drawIndexedOriginal(l, c, i, si, bv, sinst);
     if (!twin) {
         const UINT none[3] = {};
-        return post_after(l, s, false, c, i, none,
-                          [&](const PostPlan&) { drawIndexedOriginal(l, c, i, si, bv, sinst); });
+        if (!post_after(l, s, false, c, i, none, [&](const PostPlan&) { drawIndexedOriginal(l, c, i, si, bv, sinst); }))
+            per_eye_after(l, s, [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); });
+        return;
     }
     focus_pass(l, s, twin);
     drawIndexedOriginal(l, c, i, si, bv, sinst);
@@ -2813,7 +3024,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX);
     indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
-    if (!twin) return;
+    if (!twin) return per_eye_after(l, s, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); });
     // The same commands again with the focus flag: a signature's own root arguments are set again per command; ours is
     // a parameter no signature names (appended after the game's).
     focus_pass(l, s, twin);
@@ -3812,18 +4023,20 @@ bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs) {
 }
 
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
-                           uint32_t reg, uint32_t version) {
+                           uint32_t reg, uint32_t version, bool perEye) {
     // The options the twin rewrite runs with (twin_shaders), hashed: a change to them names new files too.
     char options[96];
-    std::snprintf(options, sizeof(options), "stereo-quad flag array view first2 s%u r%u", space, reg);
+    std::snprintf(options, sizeof(options),
+                  perEye ? "per-eye-pair flag array view first1 s%u r%u" : "stereo-quad flag array view first2 s%u r%u",
+                  space, reg);
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
 
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
-                         const std::wstring& cacheDir) {
+                         const std::wstring& cacheDir, bool perEye) {
     TwinShaders t;
-    const std::string key = twin_cache_key(vs, ps, space, reg);
+    const std::string key = twin_cache_key(vs, ps, space, reg, kTwinRewriteVersion, perEye);
     const std::filesystem::path dir(cacheDir);
     if (!cacheDir.empty()) {
         std::vector<uint8_t> v, p;
@@ -3841,7 +4054,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         return t;
     }
     dxil::Options o;
-    o.transform = dxil::Transform::kStereoToQuad;
+    o.transform = perEye ? dxil::Transform::kPerEyeToPair : dxil::Transform::kStereoToQuad;
     o.focusFromFlag = true;
     o.arrayIndex = true;
     o.viewOutput = true;  // the view on a row free in both the VS's outputs and the PS's inputs
@@ -3862,7 +4075,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
     if (ps.pShaderBytecode && ps.BytecodeLength) {
         dxil::Options po = o;
         po.transform = dxil::Transform::kPixelFocusToEye;
-        po.firstFocusViewport = 2;
+        po.firstFocusViewport = perEye ? 1 : 2;
         po.linkedVs = t.vs.data();
         po.linkedVsSize = t.vs.size();
         const dxil::Result p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, po);
@@ -4004,7 +4217,7 @@ bool early(const Options& o) {
     if (opts.stages)
         logf("d3d12 multiview: stages: post %s, per-eye %s, DLSS %s",
              opts.stages & kStagePost ? "on (full-screen and compute post made again on slice 1)" : "off",
-             opts.stages & kStagePerEye ? "asked (not built in this core: per-eye draws stay eye only)" : "off",
+             opts.stages & kStagePerEye ? "on (per-eye draws made again into their eye's focus view)" : "off",
              opts.stages & kStageDlss ? "asked (not built in this core)" : "off");
     hooksTick.store(GetTickCount64());
     hooked.store(true);
@@ -4245,7 +4458,11 @@ void frame(const Geometry& g) {
     float rows[kRows * 4];
     for (int focus = 0; focus < 2; ++focus) {
         remap_rows(g, focus != 0, rows);
-        std::memcpy(constantsMapped + (next * 2 + focus) * kCbvBytes, rows, sizeof(rows));
+        std::memcpy(constantsMapped + (next * kViewsPerFrame + focus) * kCbvBytes, rows, sizeof(rows));
+    }
+    for (int e = 0; e < 2; ++e) {
+        per_eye_rows(g, e, rows);
+        std::memcpy(constantsMapped + (next * kViewsPerFrame + 2 + e) * kCbvBytes, rows, sizeof(rows));
     }
     AcquireSRWLockExclusive(&geometryLock);
     const bool changed = geometry.focusW != g.focusW || geometry.focusH != g.focusH || geometry.capped != g.capped;
@@ -4315,6 +4532,11 @@ void frame(const Geometry& g) {
                 "%llu final-output copies",
                 u(c[kPostDraws]), u(c[kPostDispatches]), u(c[kPostSingle]), u(c[kVeilsResampled]), u(c[kPostRingFull]),
                 u(c[kFinalCopies]));
+        if (opts.stages & kStagePerEye)
+            logf(
+                "d3d12 multiview: per eye: last second %llu per-eye draws made again into their focus view, %llu "
+                "waiting for (or refused) their per-eye twin; %llu per-eye twins in all, %zu KB of pipelines kept",
+                u(c[kPerEyeDoubled]), u(c[kPerEyeWaiting]), u(count(kPerEyeTwins)), perEyeBytes.load() >> 10);
         if (opts.census) {
             census_log();
             room_census_log();
