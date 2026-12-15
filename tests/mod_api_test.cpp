@@ -3123,6 +3123,26 @@ void d3d12_multiview_append() {
     check(!simqvfr::mv12::running() && t && t->count(SQVFR_MV12_ROOM_TEXTURES) == 0 &&
               t->count(SQVFR_MV12_ROOTS_APPENDED) == 0 && t->count(999) == 0,
           "d3d12_multiview: off in a process where no mod started it (no hooks, no room, no root signature changed)");
+    // What a mod sees (mod.hpp's sqvfr::d3d12_multiview, ACE's path): null from 2.0.4's table, so it keeps its replay.
+    check(sqvfr::d3d12_multiview(&older) == nullptr && sqvfr::d3d12_multiview(&h) == t,
+          "d3d12_multiview: a mod gets null from a 2.0.4 core (its own path runs), the table from this one");
+    // The sized structs cut short, as a mod built before a field sends them: that field's default.
+    SqvfrD3D12MultiViewStart start{sizeof(SqvfrD3D12MultiViewStart), 2076, 1667, 1};
+    start.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, debugImage));
+    const simqvfr::mv12::Options o = simqvfr::mod_api::mv12_start_options(&start);
+    check(o.eyeW == 2076 && o.eyeH == 1667 && !o.debugImage,
+          "d3d12_multiview: a start cut before debugImage: no debug image");
+    SqvfrD3D12MultiViewFrame frame{sizeof(SqvfrD3D12MultiViewFrame), 0.23, 0.2, {{0.1f, 0}, {-0.1f, 0}}, 2.75, 2.5};
+    frame.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewFrame, scale));
+    simqvfr::mv12::Geometry g;
+    double scale = 0, scaleY = -1;
+    const bool read = simqvfr::mod_api::mv12_frame_args(&frame, g, scale, scaleY);
+    check(read && g.box == 0.23 && g.boxY == 0.2 && g.centre[0][0] == 0.1f && scale == 1.0 && scaleY == 0.0,
+          "d3d12_multiview: a frame cut before scale: density 1, the box and centres as sent");
+    frame.size = sizeof(frame);
+    frame.scale = std::nan("");
+    simqvfr::mod_api::mv12_frame_args(&frame, g, scale, scaleY);
+    check(scale == 1.0 && scaleY == 2.5, "d3d12_multiview: a NaN density read as 1");
 }
 
 int SIM_QVFR_TEST_MAIN() {

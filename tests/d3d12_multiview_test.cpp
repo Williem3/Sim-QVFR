@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 #include <thread>
@@ -70,6 +71,30 @@ void logic_checks() {
     check(!g.capped && g.focusW == 1312 && g.focusH == 1054 && g.focusW % 2 == 0,
           ("focus size: box 23% at 2.75 per eye pixel: " + std::to_string(g.focusW) + "x" + std::to_string(g.focusH))
               .c_str());
+    {  // a NaN or 0 density never reaches a cast: the smallest size, within the eye
+        mv::Geometry n = g;
+        mv::focus_size(n, std::nan(""), std::nan(""));
+        mv::Geometry z = g;
+        mv::focus_size(z, 0.0, -1.0);
+        check(n.focusW >= 16 && n.focusW <= n.eyeW && n.focusH >= 16 && z.focusW >= 16 && z.focusH <= z.eyeH,
+              "focus size: a NaN or 0 density gives a size within the eye, never a cast of a NaN");
+        std::string why;
+        mv::Geometry b = g;
+        const bool okBox = mv::geometry_usable(g, 2.75, 0, &why);
+        b.box = 0;
+        const bool zeroBox = mv::geometry_usable(b, 2.75, 0, &why);
+        b.box = std::nan("");
+        const bool nanBox = mv::geometry_usable(b, 2.75, 0, &why);
+        b = g;
+        b.centre[1][0] = std::numeric_limits<float>::infinity();
+        const bool infCentre = mv::geometry_usable(b, 2.75, 0, &why);
+        const bool nanScale = mv::geometry_usable(g, std::nan(""), 0, &why);
+        check(okBox && !zeroBox && !nanBox && !infCentre && !nanScale,
+              "geometry: a box of 0 or NaN, an infinite centre or a NaN density are refused");
+        check(mv::subresource(0, 1, 0, 1, 2) == 1 && mv::subresource(2, 1, 0, 4, 2) == 6 &&
+                  mv::subresource(1, 0, 0, 4, 2) == 1,
+              "subresource: slice 1's mip m is m + mips (as D3D12 numbers them)");
+    }
     mv::focus_size(g, 6.0, 0);  // 2865 wide: past the room
     check(g.capped && g.focusW <= g.eyeW && g.focusH <= g.eyeH,
           "focus size: a density past the room is scaled down and flagged");
@@ -299,11 +324,23 @@ int wrong_focus_pixels(const std::vector<float>& px, const mv::Geometry& g) {
 }
 
 bool service_checks() {
+    // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
+    // below is validated; the twins' cache a folder of this test's own, emptied first.
+    ComPtr<ID3D12Debug> debugLayer;
+    const bool layer = SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugLayer)));
+    if (layer)
+        debugLayer->EnableDebugLayer();
+    else
+        std::puts("note no D3D12 debug layer (Graphics Tools): the error checks below see nothing");
+    const std::wstring cache = temp_path(L"mv12-twin-cache");
+    std::error_code ec;
+    std::filesystem::remove_all(cache, ec);
     // The service's hooks first (as a mod's early does, before the game's device).
     mv::Options o;
     o.eyeW = kEye;
     o.eyeH = kEye;
     o.debugImage = true;
+    o.cacheDir = cache;
     const bool on = mv::early(o);
     check(on, "service: its hooks are on");
     if (!on) return false;
@@ -321,6 +358,25 @@ bool service_checks() {
     r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, r.allocator.Get(), nullptr, IID_PPV_ARGS(&r.list));
     r.list->Close();
     r.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&r.fence));
+    ComPtr<ID3D12InfoQueue> iq;
+    r.device.As(&iq);
+    auto errors = [&](const char* when) {  // the debug layer's errors since the last call, printed
+        int n = 0;
+        if (!iq) return 0;
+        for (UINT64 i = 0; i < iq->GetNumStoredMessages(); ++i) {
+            SIZE_T len = 0;
+            iq->GetMessage(i, nullptr, &len);
+            std::vector<char> buf(len);
+            auto* m = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
+            iq->GetMessage(i, m, &len);
+            if (m->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) {
+                std::printf("     debug layer (%s): %s\n", when, m->pDescription);
+                ++n;
+            }
+        }
+        iq->ClearStoredMessages();
+        return n;
+    };
 
     // The game's root signature (its constants at b0) and its stereo pipeline.
     D3D12_ROOT_PARAMETER rp{};
@@ -420,16 +476,21 @@ bool service_checks() {
     r.device->CreateDepthStencilView(depth.Get(), &dv, dsv);
 
     check(mv::session(r.device.Get(), r.queue.Get()), "service: the session started");
-    mv::Geometry g;
-    g.box = 0.5;
-    g.centre[1][0] = 0.25f;
-    g.centre[1][1] = -0.25f;
-    mv::frame_from(g, 1.0, 0);  // focus 32x32 each
+    check(errors("setup") == 0,
+          "service: no debug layer error making the room, its views, the root signature, the twin");
 
-    auto record = [&](bool stereo) {
+    auto record = [&](bool stereo, bool subresourceBarriers = false) {
         r.allocator->Reset();
-        r.list->Reset(r.allocator.Get(), pso.Get());  // (the hook binds the twin)
+        r.list->Reset(r.allocator.Get(), pso.Get());  // (the game's own pipeline; the twin chosen at the draw)
         const float clear[4] = {-1, -1, -1, -1};
+        if (subresourceBarriers) {  // a game moving only subresource 0 (the one it knows): slice 1 must follow
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {colour.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            r.list->ResourceBarrier(1, &b);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &b);
+        }
         r.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
         r.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
         r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
@@ -462,21 +523,53 @@ bool service_checks() {
         r.queue->ExecuteCommandLists(1, lists);
         r.wait();
     };
+    auto wrong_eyes = [&]() {
+        const std::vector<float> eyes = read_slice(r, colour.Get(), 0);
+        int wrong = 0;
+        for (UINT y = 0; y < kEye; ++y)
+            for (UINT x = 0; x < kAtlasW; ++x) {
+                const float* c = &eyes[(y * kAtlasW + x) * 4];
+                const UINT lx = x % kEye;
+                const bool in = lx >= kEye / 4 && lx < kEye / 2 && y >= kEye / 2 && y < kEye * 3 / 4;
+                wrong += (in ? close_to(c[0], x + 0.5, 1e-3) && close_to(c[1], y + 0.5, 1e-3) : c[0] == -1.0f) ? 0 : 1;
+            }
+        return wrong;
+    };
+    char what[200];
+
+    // Before any frame's geometry: the twin is bound with our constants as they start (zero: flag 0), no focus pass,
+    // the eyes as the game draws them, nothing the debug layer objects to.
     record(true);
+    const int wrongBefore = wrong_eyes();
+    std::snprintf(
+        what, sizeof(what),
+        "service: a frame recorded before any geometry: the twin bound (%llu), no focus pass, eyes right (%d wrong), "
+        "no debug layer error",
+        static_cast<unsigned long long>(mv::count(mv::kTwinBinds)), wrongBefore);
+    check(mv::count(mv::kTwinBinds) >= 1 && mv::count(mv::kDoubledDraws) == 0 && wrongBefore == 0 &&
+              errors("before geometry") == 0,
+          what);
+
+    mv::Geometry g;
+    g.box = 0.5;
+    g.centre[1][0] = 0.25f;
+    g.centre[1][1] = -0.25f;
+    mv::frame_from(g, 1.0, 0);  // focus 32x32 each
+    mv::Geometry bad = g;
+    bad.box = std::nan("");
+    mv::frame_from(bad, 1.0, 0);  // ignored (logged): the last geometry stays
+    record(true, true);
     mv::Geometry used = g;
     used.eyeW = used.eyeH = kEye;
     mv::focus_size(used, 1.0, 0);
-    const std::vector<float> eyes = read_slice(r, colour.Get(), 0), focus = read_slice(r, colour.Get(), 1);
-    int wrongEyes = 0;
-    for (UINT y = 0; y < kEye; ++y)
-        for (UINT x = 0; x < kAtlasW; ++x) {
-            const float* c = &eyes[(y * kAtlasW + x) * 4];
-            const UINT lx = x % kEye;
-            const bool in = lx >= kEye / 4 && lx < kEye / 2 && y >= kEye / 2 && y < kEye * 3 / 4;
-            wrongEyes += (in ? close_to(c[0], x + 0.5, 1e-3) && close_to(c[1], y + 0.5, 1e-3) : c[0] == -1.0f) ? 0 : 1;
-        }
+    const int wrongEyes = wrong_eyes();
+    const std::vector<float> focus = read_slice(r, colour.Get(), 1);
     const int wrongFocus = wrong_focus_pixels(focus, used);
-    char what[200];
+    std::snprintf(
+        what, sizeof(what),
+        "service: subresource-0 barriers on the room texture mirrored to slice 1 (%llu), no debug layer error",
+        static_cast<unsigned long long>(mv::count(mv::kBarriersMirrored)));
+    check(mv::count(mv::kBarriersMirrored) >= 2 && errors("subresource barriers, focus pass") == 0, what);
     std::snprintf(what, sizeof(what), "service: slice 0 holds the eyes as drawn (%d wrong pixels)", wrongEyes);
     check(wrongEyes == 0, what);
     std::snprintf(
@@ -552,9 +645,37 @@ bool service_checks() {
           "service: control, a one-viewport pass draws no focus views");
 
     // The disk cache: the same shaders again come from it.
-    const mv::TwinShaders t = mv::twin_shaders(pd.VS, pd.PS, 999, 0, simqvfr::log_directory() + L"\\dxil-cache");
+    const mv::TwinShaders t = mv::twin_shaders(pd.VS, pd.PS, 999, 0, cache);
     check(t.fromCache && !t.vs.empty() && !t.ps.empty(),
           "twin cache: the same pipeline's shaders read back from the disk cache");
+    const std::string key = mv::twin_cache_key(pd.VS, pd.PS, 999, 0);
+    check(key != mv::twin_cache_key(pd.VS, pd.PS, 998, 0) &&
+              key != mv::twin_cache_key(pd.VS, pd.PS, 999, 0, mv::kTwinRewriteVersion + 1) &&
+              key != mv::twin_cache_key(pd.VS, D3D12_SHADER_BYTECODE{}, 999, 0),
+          "twin cache: the key changes with the options, the rewrite's version and the shaders");
+    int leftovers = 0;
+    for (const auto& f : std::filesystem::directory_iterator(cache, ec))
+        leftovers += f.path().wstring().find(L".tmp") != std::wstring::npos ? 1 : 0;
+    check(leftovers == 0, "twin cache: written whole (no temporary file left)");
+
+    // Lifetimes: a pipeline made again (its twin from the cache) then released lets its twin go; the room texture
+    // released drops its record and views.
+    {
+        ComPtr<ID3D12PipelineState> again;
+        r.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&again));
+        const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (mv::count(mv::kTwinsMade) < 2 && std::chrono::steady_clock::now() < by)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const uint64_t before = mv::count(mv::kTwinsDropped);
+        again.Reset();
+        check(mv::count(mv::kTwinsMade) == 2 && mv::count(mv::kTwinsFromCache) >= 1 &&
+                  mv::count(mv::kTwinsDropped) == before + 1,
+              "lifetime: a released game pipeline's twin goes with it");
+    }
+    const uint64_t roomsBefore = mv::count(mv::kRoomsDropped);
+    depth.Reset();
+    check(mv::count(mv::kRoomsDropped) == roomsBefore + 1, "lifetime: a released room texture's record goes with it");
+    check(errors("lifetimes") == 0, "service: no debug layer error after the lifetime steps");
     std::printf(
         "d3d12 multiview gate F1a: roots=%llu rooms=%llu twins=%llu doubled=%llu eyes_wrong=%d focus_wrong=%d cache=%s "
         "-> %s\n",

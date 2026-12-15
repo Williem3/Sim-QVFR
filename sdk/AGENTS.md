@@ -225,7 +225,8 @@ pass and switches them in. What each side does:
   call is then not passed on). Not asked, those functions aren't hooked.
 - **D3D12 single-pass stereo to four views** (appended 2026-12-15, experimental; nothing happens until you call it). For a
   D3D12 game that draws both eyes in one draw (`SV_InstanceID & 1` written to `SV_ViewportArrayIndex`, two viewports
-  side by side in one double-wide target): `host->d3d12_multiview()` gives a sized `SqvfrD3D12MultiView` table. Call its
+  side by side in one double-wide target): `sqvfr::d3d12_multiview(host)` (mod.hpp; null from a core without it) gives
+  a sized `SqvfrD3D12MultiView` table. Call its
   `early` at `xrCreateInstance` (before the game's device, and before any D3D12 hook of your own, so yours still see the
   game's root signatures as it made them), `session` with the game's device and queue, and `frame` each `xrEndFrame`
   with the box, each eye's box centre and the density. What the core then does, all at the API: every 2D render or
@@ -241,7 +242,11 @@ pass and switches them in. What each side does:
   made a second time with the focus flag set: the game's arguments, instance counts and input layouts are unchanged.
   Needs `dxcompiler.dll` (and `dxil.dll` to validate and sign) of at least the version the game was compiled with:
   `SIM_QVFR_DXC_DIR`, the core's folder, else the Windows SDK's. Its log lines start `d3d12 multiview:` (each decision,
-  and a summary each second); `count` (`SQVFR_MV12_*`) gives the same numbers. Not yet: the game's post and upscaler on
+  and a summary each second); `count` (`SQVFR_MV12_*`) gives the same numbers. Safe by design: a twin is bound only
+  at a draw, after `session`, with the core's constants bound for that root signature; records of a pipeline or a
+  room texture go when the game releases it; the game's barriers on one subresource of a room texture are mirrored to
+  slice 1; enhanced barriers or render passes on a room texture make the service fail safe for the session
+  (`SQVFR_MV12_FAIL_SAFE`, logged), the game then drawing as it asks. Not yet: the game's post and upscaler on
   the focus views, per-eye passes (drawn eye only), placed (heap) targets, multisampled debug copies.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.

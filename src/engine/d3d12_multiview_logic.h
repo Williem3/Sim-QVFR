@@ -72,6 +72,11 @@ inline const char* room_verdict_name(RoomVerdict v) {
     return "?";
 }
 
+// A subresource's index, as D3D12 numbers them (d3dx12.h's D3D12CalcSubresource): mip, then array slice, then plane.
+inline uint32_t subresource(uint32_t mip, uint32_t slice, uint32_t plane, uint32_t mips, uint32_t slices) {
+    return mip + slice * mips + plane * mips * slices;
+}
+
 // ---- the focus views: sizes, places, constants ----
 
 struct Geometry {
@@ -86,9 +91,11 @@ struct Geometry {
 // (the second slice is the atlas: two focus views side by side need 2 x focusW <= 2 x eyeW and focusH <= eyeH). A size
 // that doesn't fit is scaled down whole (aspect kept) and `capped` set (the caller logs it: never a silent cap).
 inline void focus_size(Geometry& g, double scale, double scaleY) {
-    if (scaleY <= 0) scaleY = scale;
+    if (!(scaleY > 0) || !std::isfinite(scaleY)) scaleY = scale;
     const double boxY = g.boxY > 0 ? g.boxY : g.box;
     double w = g.eyeW * g.box * scale, h = g.eyeH * boxY * scaleY;
+    if (!std::isfinite(w) || !(w > 0)) w = 16;  // (geometry_usable refuses these first; never a cast of a NaN)
+    if (!std::isfinite(h) || !(h > 0)) h = 16;
     g.capped = false;
     const double fit = std::min(w > g.eyeW ? g.eyeW / w : 1.0, h > g.eyeH ? g.eyeH / h : 1.0);
     if (fit < 1.0) {
@@ -96,9 +103,29 @@ inline void focus_size(Geometry& g, double scale, double scaleY) {
         h *= fit;
         g.capped = true;
     }
+    w = std::clamp(w, 16.0, static_cast<double>(std::max<uint32_t>(16, g.eyeW)));
+    h = std::clamp(h, 16.0, static_cast<double>(std::max<uint32_t>(16, g.eyeH)));
     auto even = [](double v) { return std::max<uint32_t>(16, static_cast<uint32_t>(v) & ~1u); };
-    g.focusW = std::min(even(w), g.eyeW & ~1u);
-    g.focusH = std::min(even(h), g.eyeH & ~1u);
+    g.focusW = std::min(even(w), std::max<uint32_t>(16, g.eyeW & ~1u));
+    g.focusH = std::min(even(h), std::max<uint32_t>(16, g.eyeH & ~1u));
+}
+
+// Whether a frame's geometry can be used: an eye size, a box in (0, 1] each way, centres and densities finite (the box
+// as a mod passed it; a NaN or 0 would make inverse scales infinite). False with `why`.
+inline bool geometry_usable(const Geometry& g, double scale, double scaleY, std::string* why) {
+    auto bad = [&](const char* w) {
+        if (why) *why = w;
+        return false;
+    };
+    if (!g.eyeW || !g.eyeH) return bad("no eye size yet");
+    if (!std::isfinite(g.box) || !(g.box > 0) || g.box > 1) return bad("the box isn't in (0, 1]");
+    if (!std::isfinite(g.boxY) || g.boxY < 0 || g.boxY > 1) return bad("the box's height isn't in [0, 1]");
+    for (const auto& c : g.centre)
+        for (const float v : c)
+            if (!std::isfinite(v) || std::fabs(v) > 2) return bad("a box centre isn't finite or is off the view");
+    if (!std::isfinite(scale) || !(scale > 0)) return bad("the density isn't a finite number above 0");
+    if (!std::isfinite(scaleY) || scaleY < 0) return bad("the height density isn't finite");
+    return true;
 }
 
 // Focus view `eye` in the second slice: side by side from its top-left.

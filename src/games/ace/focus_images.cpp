@@ -15,6 +15,7 @@
 #include "../../engine/framegen_wanted.h"
 #include "../../engine/shader_dump.h"
 #include "../../log.h"
+#include "../../mod_api/mod.hpp"
 #include "../../mod_api/mod_api.h"
 #include "../../probe/focus_ngx.h"
 #ifdef SIM_QVFR_MOD_BUILD
@@ -41,12 +42,9 @@ UINT read_uint(const wchar_t* ini, const wchar_t* key, UINT def) { return GetPri
 // gets its debug image (the focus views from ACE's scene colour before its post, tonemapped by us).
 const SqvfrD3D12MultiView* multiview_table() {
 #ifdef SIM_QVFR_MOD_BUILD
-    const SqvfrHost* h = sqvfr_shim::bound_host();
-    if (!h || h->size < offsetof(SqvfrHost, d3d12_multiview) + sizeof(h->d3d12_multiview) || !h->d3d12_multiview)
-        return nullptr;
-    return h->d3d12_multiview();
+    return sqvfr::d3d12_multiview(sqvfr_shim::bound_host());  // (null from a core before 2026-12-15: the replay runs)
 #else
-    return simqvfr::mod_api::host_table().d3d12_multiview();
+    return sqvfr::d3d12_multiview(&simqvfr::mod_api::host_table());
 #endif
 }
 template <class T>
@@ -141,11 +139,20 @@ public:
             simqvfr::ace_fingerprints_start(ini);
         // The multi-view service's hooks before ACE's fingerprint hooks: those (installed after, so called first) still
         // read ACE's root signatures as ACE made them, before our parameter is appended.
-        if (s.mode == 3 && s.compose && read_uint(ini, L"ace_multiview", 0) != 0) {
+        const bool multiview = read_uint(ini, L"ace_multiview", 0) != 0;
+        if (multiview && (s.mode != 3 || !s.compose)) {
+            simqvfr::logf(
+                "ace multiview: ace_multiview=1 ignored: it needs the API path composing (mode %d, compose %d)", s.mode,
+                s.compose ? 1 : 0);
+        } else if (multiview && simqvfr::ace_fingerprints_closed()) {
+            // (ace.md: an ACE build the fingerprints don't know runs as without Sim-QVFR, never with our hooks on it)
+            simqvfr::log_line(
+                "ace multiview: ace_multiview=1 not started: ACE's fingerprints are closed (pass-through)");
+        } else if (multiview) {
             const SqvfrD3D12MultiView* t = multiview_table();
             SqvfrD3D12MultiViewStart start{sizeof(SqvfrD3D12MultiViewStart), 0, 0,
                                            read_uint(ini, L"ace_multiview_debug", 0) != 0};
-            if (!reaches(t, &SqvfrD3D12MultiView::early) || !reaches(t, &SqvfrD3D12MultiView::frame)) {
+            if (!t) {
                 simqvfr::log_line(
                     "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");
             } else if (!t->early(&start)) {
@@ -266,10 +273,22 @@ public:
         simqvfr::replay_probe_set_box(box, boxY);
     }
     void set_eye_scale(double scale) override {
-        if (!mv.table) simqvfr::replay_probe_set_eye_scale(scale);  // (F1a: the eyes at their launch size)
+        if (!mv.table) return simqvfr::replay_probe_set_eye_scale(scale);
+        static bool said = false;
+        if (!said && scale != 1.0) {
+            said = true;
+            simqvfr::logf(
+                "ace multiview: the live periphery (%.0f%%) ignored: the eyes stay at their launch size in this mode",
+                scale * 100);
+        }
     }
     void set_stock(bool on) override {
-        if (!mv.table) simqvfr::replay_probe_set_stock(on);
+        if (!mv.table) return simqvfr::replay_probe_set_stock(on);
+        static bool said = false;
+        if (!said && on) {
+            said = true;
+            simqvfr::log_line("ace multiview: the showcase's Stock ignored in this mode (the focus views stay drawn)");
+        }
     }
     void set_eye_texture_match(double share, double mips) override {
         if (!mv.table) simqvfr::replay_probe_set_eye_texture_match(share, mips);

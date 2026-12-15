@@ -38,20 +38,27 @@ struct Options {
              eyeH = 0;  // one eye of the game's atlas (2 x eyeW by eyeH); 0, 0: the size offered (texture_widen)
     uint32_t space = 999, reg = 0;
     bool debugImage = false;  // the debug compose's copies and image
+    std::wstring cacheDir;    // the twins' disk cache; empty: <log folder>\dxil-cache
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
 // runtime's, shared by the game's). False with the reason logged (no D3D12, a hook refused).
 bool early(const Options& options);
-// xrCreateSession: the game's device and the queue that presents (our worker's pipelines and the debug image's work).
+// xrCreateSession: the game's device and the queue that presents. Twins are bound and focus passes drawn only after
+// a session started (false: none for the process, logged).
 bool session(ID3D12Device* device, ID3D12CommandQueue* queue);
-// Each frame (xrEndFrame): the focus views' geometry for the frames recorded from now on.
+// Each frame (xrEndFrame): the focus views' geometry for the frames recorded from now on (a geometry that isn't
+// usable, a box of 0 or a size that isn't finite, is ignored and logged).
 void frame(const Geometry& geometry);
 // The same from the box and the density: the eye size the service started with, the focus size within the room.
 void frame_from(Geometry geometry, double scale, double scaleY);
 // The debug image (both focus views side by side, R8G8B8A8_UNORM, tonemapped) and its state, recorded on the queue now.
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state);
-bool running();
+bool running();  // the hooks are in
+bool active();   // a session started and the service hasn't failed safe: twins and focus passes allowed
+// Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room
+// slices stay, the game's views addressing slice 0).
+void fail_safe(const char* why);
 
 enum Count : uint32_t {
     kRootsAppended,
@@ -67,6 +74,12 @@ enum Count : uint32_t {
     kStereoDrawsNoTwin,
     kCopiesNarrowed,
     kSliceClears,
+    kViewSlotsFull,     // a game view of a room texture left single: our view slots full
+    kFailSafe,          // 1 once the service failed safe
+    kBarriersMirrored,  // a game barrier on a subresource of slice 0 mirrored to slice 1's
+    kTwinsDropped,      // twins let go with the game's pipeline (released, or made again at its address)
+    kRoomsDropped,      // room textures the game released
+    kTwinBinds,         // a twin bound in place of the game's pipeline at a draw
     kCounts
 };
 uint64_t count(Count which);
@@ -78,7 +91,7 @@ uint64_t count(Count which);
 bool append_root_cbv(const void* blob, size_t size, uint32_t reg, uint32_t space, std::vector<uint8_t>& out,
                      uint32_t& index, std::string& why);
 
-// The twin's two shaders (dxil_rewrite), from the disk cache when there: key = the containers' hashes.
+// The twin's two shaders (dxil_rewrite), from the disk cache when there.
 struct TwinShaders {
     std::vector<uint8_t> vs, ps;  // ps empty: the game's PS stays (none, or one that doesn't read SV_Position)
     bool fromCache = false;
@@ -86,6 +99,11 @@ struct TwinShaders {
 };
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
                          const std::wstring& cacheDir);
+// The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
+// to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
+inline constexpr uint32_t kTwinRewriteVersion = 3;
+std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
+                           uint32_t reg, uint32_t version = kTwinRewriteVersion);
 bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs);  // reads SV_InstanceID, writes SV_ViewportArrayIndex
 
 }  // namespace simqvfr::mv12

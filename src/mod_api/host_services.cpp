@@ -7,6 +7,7 @@
 #include <d3d11.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -869,14 +870,33 @@ int32_t host_texture_widen(const SqvfrTextureWidenRule* rule) {
         return 0;
     }
 }
-// The D3D12 multi-view service (engine/d3d12_multiview.h); sized structs read as far as their `size`.
-int32_t mv12_early(const SqvfrD3D12MultiViewStart* start) {
+
+// The D3D12 multi-view service's sized structs as far as their `size`: a field beyond it takes its default (the eye
+// size offered, no debug image; a density of 1, the box's height as its width).
+mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     const SqvfrD3D12MultiViewStart st = sqvfr::read_sized(start);
-    if (!start) return 0;
     mv12::Options o;
     o.eyeW = st.eyeWidth;
     o.eyeH = st.eyeHeight;
     o.debugImage = st.debugImage != 0;
+    return o;
+}
+bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, double& scale, double& scaleY) {
+    if (!frame) return false;
+    const SqvfrD3D12MultiViewFrame f = sqvfr::read_sized(frame);
+    g = {};
+    g.box = f.box;
+    g.boxY = f.boxY;
+    std::memcpy(g.centre, f.centre, sizeof(g.centre));
+    scale = std::isfinite(f.scale) && f.scale > 0 ? f.scale : 1.0;
+    scaleY = std::isfinite(f.scaleY) && f.scaleY > 0 ? f.scaleY : 0.0;
+    return true;
+}
+
+// The D3D12 multi-view service (engine/d3d12_multiview.h).
+int32_t mv12_early(const SqvfrD3D12MultiViewStart* start) {
+    if (!start) return 0;
+    const mv12::Options o = mv12_start_options(start);
     try {
         return mv12::early(o) ? 1 : 0;
     } catch (...) {
@@ -891,14 +911,11 @@ int32_t mv12_session(void* device, void* queue) {
     }
 }
 void mv12_frame(const SqvfrD3D12MultiViewFrame* frame) {
-    if (!frame) return;
-    const SqvfrD3D12MultiViewFrame f = sqvfr::read_sized(frame);
     mv12::Geometry g;
-    g.box = f.box;
-    g.boxY = f.boxY;
-    std::memcpy(g.centre, f.centre, sizeof(g.centre));
+    double scale = 1, scaleY = 0;
+    if (!mv12_frame_args(frame, g, scale, scaleY)) return;
     try {
-        mv12::frame_from(g, f.scale, f.scaleY);
+        mv12::frame_from(g, scale, scaleY);
     } catch (...) {
     }
 }
@@ -915,6 +932,11 @@ int32_t mv12_debug_image(void** image, int32_t* state) {
     *state = static_cast<int32_t>(s);
     return 1;
 }
+static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
+                  int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
+                  int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
+                  int{SQVFR_MV12_TWIN_BINDS} + 1 == int{mv12::kCounts},
+              "the ABI's SQVFR_MV12_* counters are mv12::Count's, in order");
 uint64_t mv12_count(uint32_t which) {
     return mv12::count(static_cast<mv12::Count>(which));
 }

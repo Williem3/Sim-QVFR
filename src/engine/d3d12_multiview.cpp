@@ -1,4 +1,14 @@
 // The D3D12 multi-view service (d3d12_multiview.h).
+//
+// Safety rules this file keeps (each a crash or device-removal risk otherwise):
+//  - a twin is bound only at a draw, only when a session started, the service hasn't failed safe and the list's root
+//    signature has our CBV bound (the constants exist from the first root signature we append to, zero: flag 0);
+//  - every record of a game object (a pipeline's twin, a room texture) goes when the object does: a private-data
+//    sentinel on it is released with it; a compute pipeline made at an address drops what that address held;
+//  - a both-slice view is made only after the resource's real desc says two layers, and bound only while the resource
+//    is still a room texture; a descriptor copied over a game view's handle drops our record of it;
+//  - slice 1 follows slice 0's states: each game barrier on one subresource of a room texture is mirrored to slice
+//    1's; enhanced barriers or render passes on a room texture make the service fail safe (it can't follow those).
 #include "engine/d3d12_multiview.h"
 
 #include <windows.h>
@@ -8,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -35,13 +46,19 @@ size_t simqvfr_slot_CreateCommittedResource3(void);
 size_t simqvfr_slot_CreatePlacedResource(void);
 size_t simqvfr_slot_CreateRootSignature(void);
 size_t simqvfr_slot_CreateGraphicsPipelineState(void);
+size_t simqvfr_slot_CreateComputePipelineState(void);
 size_t simqvfr_slot_CreatePipelineState(void);
 size_t simqvfr_slot_LoadGraphicsPipeline(void);
+size_t simqvfr_slot_LoadComputePipeline(void);
 size_t simqvfr_slot_LoadPipeline(void);
 size_t simqvfr_slot_CreateRenderTargetView(void);
 size_t simqvfr_slot_CreateDepthStencilView(void);
 size_t simqvfr_slot_CreateShaderResourceView(void);
 size_t simqvfr_slot_CreateUnorderedAccessView(void);
+size_t simqvfr_slot_CopyDescriptors(void);
+size_t simqvfr_slot_CopyDescriptorsSimple(void);
+size_t simqvfr_slot_CreateCommandList(void);
+size_t simqvfr_slot_CreateCommandList1(void);
 size_t simqvfr_slot_Reset(void);
 size_t simqvfr_slot_SetPipelineState(void);
 size_t simqvfr_slot_SetGraphicsRootSignature(void);
@@ -55,6 +72,8 @@ size_t simqvfr_slot_DrawIndexedInstanced(void);
 size_t simqvfr_slot_ExecuteIndirect(void);
 size_t simqvfr_slot_CopyResource(void);
 size_t simqvfr_slot_ResourceBarrier(void);
+size_t simqvfr_slot_EnhancedBarrier(void);
+size_t simqvfr_slot_BeginRenderPass(void);
 size_t simqvfr_slot_ResourceGetDesc(void);
 size_t simqvfr_slot_ResourceGetDesc1(void);
 size_t simqvfr_slot_ResourceSlots(void);
@@ -69,23 +88,57 @@ using List = ID3D12GraphicsCommandList;
 
 Options opts;
 std::atomic<bool> hooked{false};
+std::atomic<bool> sessionOk{false};
+std::atomic<bool> failed{false};
 std::atomic<uint64_t> counts[kCounts] = {};
 void bump(Count c, uint64_t n = 1) {
     counts[c].fetch_add(n, std::memory_order_relaxed);
 }
+bool is_active() {
+    return sessionOk.load(std::memory_order_acquire) && !failed.load(std::memory_order_acquire);
+}
 
-thread_local int ownCalls = 0;  // our own creations on this thread: passed through as asked
+thread_local int ownCalls = 0;  // our own creations and calls on this thread: passed through as asked
 struct Own {
     Own() { ++ownCalls; }
     ~Own() { --ownCalls; }
+};
+thread_local bool wantRealDesc = false;  // our own GetDesc calls on a room texture: its real two layers
+
+std::atomic<int> said[40] = {};
+bool say(int kind, int most = 16) {
+    return said[kind].fetch_add(1, std::memory_order_relaxed) < most;
+}
+enum Said {
+    kSayRoom,
+    kSayRoomFail,
+    kSayPlaced,
+    kSayRoot,
+    kSayRootRefused,
+    kSayTwin,
+    kSayTwinRefused,
+    kSayDoubled,
+    kSayMixed,
+    kSayCopy,
+    kSayDebug,
+    kSayGetDesc,
+    kSayView,
+    kSayIndirect,
+    kSayGeometry,
+    kSayNotLayered,
+    kSayShared,
+    kSayRuntime,
+    kSayDropped
 };
 
 struct Room {
     DXGI_FORMAT format;
     uint32_t mips, samples;
+    uint64_t generation;
 };
 SRWLOCK roomLock = SRWLOCK_INIT;
-std::unordered_map<ID3D12Resource*, Room> rooms;  // (no reference held; an address made again is erased at creation)
+std::unordered_map<ID3D12Resource*, Room> rooms;  // under roomLock; no reference held (the sentinel drops it)
+std::atomic<uint64_t> roomGeneration{0};
 
 bool room_of(ID3D12Resource* r, Room* out = nullptr) {
     if (!r) return false;
@@ -103,40 +156,75 @@ std::unordered_map<ID3D12RootSignature*, uint32_t> roots;  // our parameter's in
 struct Twin {
     std::atomic<ID3D12PipelineState*> pso{nullptr};  // ours (one reference)
     uint64_t generation = 0;
-    bool stereo = true;
 };
 SRWLOCK twinLock = SRWLOCK_INIT;
-std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Twin>> twins;
+std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Twin>> twins;  // the game's pipeline -> its twin
 std::atomic<uint64_t> twinGeneration{0};
 
-// Our views of a room texture, by the game's view's CPU handle: both slices (bound in its place) and slice 1 (cleared).
 struct View {
     ID3D12Resource* resource = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE both{}, second{};
     bool depth = false;
 };
 SRWLOCK viewLock = SRWLOCK_INIT;
-std::unordered_map<SIZE_T, View> views;
+std::unordered_map<SIZE_T, View> views;  // the game's RTV / DSV handle -> ours
 ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap;
 UINT rtvStep = 0, dsvStep = 0;
 uint32_t rtvUsed = 0, dsvUsed = 0;
 constexpr uint32_t kRtvSlots = 4096, kDsvSlots = 1024;
-std::unordered_map<SIZE_T, uint32_t> rtvSlotOf, dsvSlotOf;  // the game's handle -> our first slot (2 a view)
+std::unordered_map<SIZE_T, uint32_t> rtvSlotOf, dsvSlotOf;
 
-// ---- the per-frame constants: an upload ring, two views a frame (the eye pass, flag 0; the focus pass, flag 1) ----
+// ---- the constants: an upload ring, two views a frame (flag 0, flag 1), zero (flag 0) until the first frame ----
 
 constexpr uint32_t kFrames = 8;
+SRWLOCK constantsLock = SRWLOCK_INIT;
 ComPtr<ID3D12Resource> constants;
 uint8_t* constantsMapped = nullptr;
+std::atomic<D3D12_GPU_VIRTUAL_ADDRESS> constantsVa{0};
 std::atomic<uint32_t> frameSlot{0};
 std::atomic<bool> geometryKnown{false};
 SRWLOCK geometryLock = SRWLOCK_INIT;
 Geometry geometry;  // under geometryLock
+std::atomic<uint64_t> frames{0};
+
+bool ensure_constants(ID3D12Device* d) {
+    if (constantsVa.load(std::memory_order_acquire)) return true;
+    AcquireSRWLockExclusive(&constantsLock);
+    if (!constants && d) {
+        Own own;
+        const D3D12_HEAP_PROPERTIES up{D3D12_HEAP_TYPE_UPLOAD};
+        const D3D12_RESOURCE_DESC cd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                     0,
+                                     kFrames * 2 * kCbvBytes,
+                                     1,
+                                     1,
+                                     1,
+                                     DXGI_FORMAT_UNKNOWN,
+                                     {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                     D3D12_RESOURCE_FLAG_NONE};
+        uint8_t* mapped = nullptr;
+        ComPtr<ID3D12Resource> made;
+        HRESULT hr = d->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                nullptr, IID_PPV_ARGS(&made));
+        if (SUCCEEDED(hr)) hr = made->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+        if (SUCCEEDED(hr)) {
+            std::memset(mapped, 0, kFrames * 2 * kCbvBytes);  // every slot flag 0, no remap: the twin draws as the game
+            constants = made;
+            constantsMapped = mapped;
+            constantsVa.store(made->GetGPUVirtualAddress(), std::memory_order_release);
+        } else {
+            logf("d3d12 multiview: our constants buffer refused (0x%08lx): twins never bound",
+                 static_cast<unsigned long>(hr));
+        }
+    }
+    ReleaseSRWLockExclusive(&constantsLock);
+    return constantsVa.load(std::memory_order_acquire) != 0;
+}
 
 D3D12_GPU_VIRTUAL_ADDRESS cbv(bool focus) {
-    return constants ? constants->GetGPUVirtualAddress() +
-                           (frameSlot.load(std::memory_order_acquire) * 2 + (focus ? 1 : 0)) * kCbvBytes
-                     : 0;
+    const D3D12_GPU_VIRTUAL_ADDRESS va = constantsVa.load(std::memory_order_acquire);
+    return va ? va + (frameSlot.load(std::memory_order_acquire) * 2 + (focus ? 1 : 0)) * kCbvBytes : 0;
 }
 
 // ---- the original entries ----
@@ -160,10 +248,14 @@ using PlacedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64,
                                              D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
 using RootFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
 using GfxPsoFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
+using ComputePsoFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID,
+                                                 void**);
 using StreamPsoFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID,
                                                 void**);
 using LibGfxFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12PipelineLibrary*, LPCWSTR, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*,
                                              REFIID, void**);
+using LibComputeFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12PipelineLibrary*, LPCWSTR,
+                                                 const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
 using LibStreamFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12PipelineLibrary1*, LPCWSTR,
                                                 const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
 using RtvFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*,
@@ -174,6 +266,15 @@ using SrvFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D
                                        D3D12_CPU_DESCRIPTOR_HANDLE);
 using UavFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, ID3D12Resource*,
                                        const D3D12_UNORDERED_ACCESS_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+using CopyDescriptorsFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
+                                                   UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
+                                                   D3D12_DESCRIPTOR_HEAP_TYPE);
+using CopySimpleFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE,
+                                              D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE);
+using CreateListFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*,
+                                                 ID3D12PipelineState*, REFIID, void**);
+using CreateList1Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device4*, UINT, D3D12_COMMAND_LIST_TYPE,
+                                                  D3D12_COMMAND_LIST_FLAGS, REFIID, void**);
 using ResetFn = HRESULT(STDMETHODCALLTYPE*)(List*, ID3D12CommandAllocator*, ID3D12PipelineState*);
 using PsoFn = void(STDMETHODCALLTYPE*)(List*, ID3D12PipelineState*);
 using RootSigFn = void(STDMETHODCALLTYPE*)(List*, ID3D12RootSignature*);
@@ -191,6 +292,10 @@ using IndirectFn = void(STDMETHODCALLTYPE*)(List*, ID3D12CommandSignature*, UINT
                                             ID3D12Resource*, UINT64);
 using CopyResourceFn = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, ID3D12Resource*);
 using BarrierFn = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
+using EnhancedBarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList7*, UINT32, const D3D12_BARRIER_GROUP*);
+using RenderPassFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList4*, UINT,
+                                              const D3D12_RENDER_PASS_RENDER_TARGET_DESC*,
+                                              const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC*, D3D12_RENDER_PASS_FLAGS);
 using GetDescFn = D3D12_RESOURCE_DESC*(STDMETHODCALLTYPE*)(ID3D12Resource*, D3D12_RESOURCE_DESC*);
 using GetDesc1Fn = D3D12_RESOURCE_DESC1*(STDMETHODCALLTYPE*)(ID3D12Resource2*, D3D12_RESOURCE_DESC1*);
 
@@ -201,13 +306,19 @@ Committed3Fn committed3Original;
 PlacedFn placedOriginal;
 RootFn rootOriginal;
 GfxPsoFn gfxPsoOriginal;
+ComputePsoFn computePsoOriginal;
 StreamPsoFn streamPsoOriginal;
 LibGfxFn libGfxOriginal;
+LibComputeFn libComputeOriginal;
 LibStreamFn libStreamOriginal;
 RtvFn rtvOriginal;
 DsvFn dsvOriginal;
 SrvFn srvOriginal;
 UavFn uavOriginal;
+CopyDescriptorsFn copyDescriptorsOriginal;
+CopySimpleFn copySimpleOriginal;
+CreateListFn createListOriginal;
+CreateList1Fn createList1Original;
 ResetFn resetOriginal;
 PsoFn psoOriginal;
 RootSigFn rootSigOriginal;
@@ -221,48 +332,117 @@ DrawIndexedFn drawIndexedOriginal;
 IndirectFn indirectOriginal;
 CopyResourceFn copyResourceOriginal;
 BarrierFn barrierOriginal;
-GetDescFn getDescOriginal;
-GetDesc1Fn getDesc1Original;
+EnhancedBarrierFn enhancedBarrierOriginal;
+RenderPassFn renderPassOriginal;
 
-// ---- logging: the first lines of each kind, then counts ----
+// ---- object lifetimes: a sentinel in the object's private data, released with it ----
 
-std::atomic<int> said[32] = {};
-bool say(int kind, int most = 16) {
-    return said[kind].fetch_add(1, std::memory_order_relaxed) < most;
-}
-enum Said {
-    kSayRoom,
-    kSayRoomFail,
-    kSayPlaced,
-    kSayRoot,
-    kSayRootRefused,
-    kSayTwin,
-    kSayTwinRefused,
-    kSayDoubled,
-    kSayNoTwin,
-    kSayMixed,
-    kSayCopy,
-    kSayPerEye,
-    kSayDebug,
-    kSayGetDesc,
-    kSayView,
-    kSayIndirect
+// {6c1f0f6e-3b9a-4f1e-9c62-0d4b7a8e2f51}
+constexpr GUID kSentinelGuid = {0x6c1f0f6e, 0x3b9a, 0x4f1e, {0x9c, 0x62, 0x0d, 0x4b, 0x7a, 0x8e, 0x2f, 0x51}};
+void dropped(int kind, void* key, uint64_t generation);
+
+class Sentinel final : public IUnknown {
+  public:
+    Sentinel(int kind, void* key, uint64_t generation) : kind_(kind), key_(key), generation_(generation) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        if (riid == __uuidof(IUnknown)) {
+            *out = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = refs_.fetch_sub(1) - 1;
+        if (!left) {
+            dropped(kind_, key_, generation_);
+            delete this;
+        }
+        return left;
+    }
+
+  private:
+    std::atomic<ULONG> refs_{1};
+    int kind_;
+    void* key_;
+    uint64_t generation_;
 };
+enum { kKindPipeline, kKindRoom };
 
-// ---- GetDesc on a room texture: one slice, as the game asked ----
+bool attach_sentinel(ID3D12Object* object, int kind, uint64_t generation) {
+    auto* s = new Sentinel(kind, object, generation);
+    const bool ok = SUCCEEDED(object->SetPrivateDataInterface(kSentinelGuid, s));  // (it holds the sentinel from here)
+    s->Release();
+    return ok;
+}
 
-ObjectVtable descVtables[4];
+void erase_twin(ID3D12PipelineState* pso, uint64_t generation /* 0: any */) {
+    std::shared_ptr<Twin> gone;
+    AcquireSRWLockExclusive(&twinLock);
+    if (const auto it = twins.find(pso);
+        it != twins.end() && (!generation || (it->second && it->second->generation == generation))) {
+        gone = std::move(it->second);
+        twins.erase(it);
+    }
+    ReleaseSRWLockExclusive(&twinLock);
+    if (gone)
+        if (ID3D12PipelineState* t = gone->pso.exchange(nullptr)) {
+            t->Release();  // (the game released its own: the lists that used both are done with them)
+            bump(kTwinsDropped);
+        }
+}
+
+void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
+    bool erased = false;
+    AcquireSRWLockExclusive(&roomLock);
+    if (const auto it = rooms.find(r); it != rooms.end() && (!generation || it->second.generation == generation)) {
+        rooms.erase(it);
+        erased = true;
+    }
+    ReleaseSRWLockExclusive(&roomLock);
+    if (!erased) return;
+    AcquireSRWLockExclusive(&viewLock);
+    for (auto it = views.begin(); it != views.end();) it = it->second.resource == r ? views.erase(it) : std::next(it);
+    ReleaseSRWLockExclusive(&viewLock);
+    bump(kRoomsDropped);
+}
+
+void dropped(int kind, void* key, uint64_t generation) {
+    if (kind == kKindPipeline)
+        erase_twin(static_cast<ID3D12PipelineState*>(key), generation);
+    else
+        erase_room(static_cast<ID3D12Resource*>(key), generation);
+}
+
+// ---- GetDesc on a room texture: one layer to every caller but the runtime ----
+
+struct DescClass {
+    ObjectVtable vtable;
+    GetDescFn getDesc = nullptr;  // this class's own entries
+    GetDesc1Fn getDesc1 = nullptr;
+};
+DescClass descClasses[4];
 SRWLOCK descLock = SRWLOCK_INIT;
 
-// The D3D12 runtime reads a resource's desc through its vtable too (WARP, 2026-12-15: a one-layer answer to it made
-// our slice-1 views invalid and removed the device): its own modules get the real desc, every other caller (the game,
-// NGX) one layer. Each other module is logged once.
+const DescClass* class_of(void* self) {
+    void* const* vt = *static_cast<void* const* const*>(self);
+    for (const DescClass& c : descClasses)
+        if (c.vtable.copy() == vt) return &c;
+    return nullptr;
+}
+
+// The D3D12 runtime reads a resource's desc through its vtable (WARP, 2026-12-15: a one-layer answer to it made our
+// slice-1 views invalid and removed the device): its own modules get the real desc, every other caller (the game, NGX)
+// one layer. Each other module is logged once.
 SRWLOCK callerLock = SRWLOCK_INIT;
-std::unordered_map<HMODULE, bool> callerIsRuntime;  // under callerLock
-bool runtime_caller(void* ret) {
+std::unordered_map<HMODULE, bool> callerIsRuntime;
+bool runtime_module(void* address, bool logIt) {
     HMODULE m = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            static_cast<LPCWSTR>(ret), &m))
+                            static_cast<LPCWSTR>(address), &m))
         return false;
     AcquireSRWLockShared(&callerLock);
     const auto it = callerIsRuntime.find(m);
@@ -278,45 +458,58 @@ bool runtime_caller(void* ret) {
     AcquireSRWLockExclusive(&callerLock);
     callerIsRuntime[m] = runtime;
     ReleaseSRWLockExclusive(&callerLock);
-    logf("d3d12 multiview: GetDesc of a room texture asked by %ls: %s", name,
-         runtime ? "the runtime's own: its real two layers" : "answered one layer, as the game made it");
+    if (logIt)
+        logf("d3d12 multiview: GetDesc of a room texture asked by %ls: %s", name,
+             runtime ? "the runtime's own: its real two layers" : "answered one layer, as the game made it");
     return runtime;
 }
 
 D3D12_RESOURCE_DESC* STDMETHODCALLTYPE getDescHook(ID3D12Resource* self, D3D12_RESOURCE_DESC* out) {
-    D3D12_RESOURCE_DESC* r = getDescOriginal(self, out);
-    if (r && room_of(self) && !runtime_caller(_ReturnAddress())) r->DepthOrArraySize = 1;
+    const DescClass* c = class_of(self);
+    if (!c || !c->getDesc) {  // (never: the hook is only in the copies it was installed in; not our own entry again)
+        std::memset(out, 0, sizeof(*out));
+        return out;
+    }
+    D3D12_RESOURCE_DESC* r = c->getDesc(self, out);
+    if (r && !wantRealDesc && room_of(self) && !runtime_module(_ReturnAddress(), true)) r->DepthOrArraySize = 1;
     return r;
 }
 D3D12_RESOURCE_DESC1* STDMETHODCALLTYPE getDesc1Hook(ID3D12Resource2* self, D3D12_RESOURCE_DESC1* out) {
-    D3D12_RESOURCE_DESC1* r = getDesc1Original(self, out);
-    if (r && room_of(static_cast<ID3D12Resource*>(self)) && !runtime_caller(_ReturnAddress())) r->DepthOrArraySize = 1;
+    const DescClass* c = class_of(self);
+    if (!c || !c->getDesc1) {  // (never: the hook is only in classes it was installed for)
+        std::memset(out, 0, sizeof(*out));
+        return out;
+    }
+    D3D12_RESOURCE_DESC1* r = c->getDesc1(self, out);
+    if (r && !wantRealDesc && room_of(static_cast<ID3D12Resource*>(self)) && !runtime_module(_ReturnAddress(), true))
+        r->DepthOrArraySize = 1;
     return r;
 }
 
 void report_one_slice(ID3D12Resource* r) {
     AcquireSRWLockExclusive(&descLock);
     bool done = false;
-    for (ObjectVtable& v : descVtables)
-        if (v.own() && v.adopt(r)) {
+    for (DescClass& c : descClasses)
+        if (c.vtable.own() && c.vtable.adopt(r)) {
             done = true;
             break;
         }
     if (!done) {
-        for (ObjectVtable& v : descVtables) {
-            if (v.own()) continue;
+        for (DescClass& c : descClasses) {
+            if (c.vtable.own()) continue;
             ComPtr<ID3D12Resource2> r2;
             const bool two = SUCCEEDED(r->QueryInterface(IID_PPV_ARGS(&r2))) && r2.Get() == static_cast<void*>(r);
             void* d0 = nullptr;
             void* d1 = nullptr;
-            done = two ? v.install(r, simqvfr_slot_ResourceSlots(),
-                                   {{simqvfr_slot_ResourceGetDesc(), reinterpret_cast<void*>(&getDescHook), &d0},
-                                    {simqvfr_slot_ResourceGetDesc1(), reinterpret_cast<void*>(&getDesc1Hook), &d1}})
-                       : v.install(r, simqvfr_slot_ResourceGetDesc() + 1,
-                                   {{simqvfr_slot_ResourceGetDesc(), reinterpret_cast<void*>(&getDescHook), &d0}});
+            done =
+                two ? c.vtable.install(r, simqvfr_slot_ResourceSlots(),
+                                       {{simqvfr_slot_ResourceGetDesc(), reinterpret_cast<void*>(&getDescHook), &d0},
+                                        {simqvfr_slot_ResourceGetDesc1(), reinterpret_cast<void*>(&getDesc1Hook), &d1}})
+                    : c.vtable.install(r, simqvfr_slot_ResourceGetDesc() + 1,
+                                       {{simqvfr_slot_ResourceGetDesc(), reinterpret_cast<void*>(&getDescHook), &d0}});
             if (done) {
-                if (!getDescOriginal) getDescOriginal = reinterpret_cast<GetDescFn>(d0);
-                if (d1 && !getDesc1Original) getDesc1Original = reinterpret_cast<GetDesc1Fn>(d1);
+                c.getDesc = reinterpret_cast<GetDescFn>(d0);
+                c.getDesc1 = reinterpret_cast<GetDesc1Fn>(d1);
             }
             break;
         }
@@ -324,10 +517,18 @@ void report_one_slice(ID3D12Resource* r) {
     ReleaseSRWLockExclusive(&descLock);
     if (!done && say(kSayGetDesc, 4))
         logf(
-            "d3d12 multiview: room texture %p: its GetDesc not narrowed to one slice (a fifth resource class, or its "
+            "d3d12 multiview: room texture %p: its GetDesc not narrowed to one layer (a fifth resource class, or its "
             "vtable "
             "unreadable): it answers 2 layers",
             static_cast<void*>(r));
+}
+
+// The resource's own desc (two layers for a room texture), past our narrowing.
+D3D12_RESOURCE_DESC real_desc(ID3D12Resource* r) {
+    wantRealDesc = true;
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    wantRealDesc = false;
+    return d;
 }
 
 // ---- the room: creations ----
@@ -339,40 +540,55 @@ void eye_size(uint32_t& w, uint32_t& h) {
     if (!w || !h) widen::offered(w, h);
 }
 
+// A creation gets the room: the eye atlas's size (room_verdict), a heap of its own that isn't shared, made by the game
+// (not by the runtime for a swap chain, not by us).
 template <typename Desc>
-bool room_wanted(const Desc* desc) {
-    if (!hooked.load(std::memory_order_relaxed) || ownCalls || !desc) return false;
+bool room_wanted(const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller) {
+    if (!hooked.load(std::memory_order_relaxed) || failed.load(std::memory_order_relaxed) || ownCalls || !desc)
+        return false;
     uint32_t w, h;
     eye_size(w, h);
-    return w && room_verdict(*reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), 2 * w, h) == RoomVerdict::kRoom;
+    if (!w || room_verdict(*reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), 2 * w, h) != RoomVerdict::kRoom)
+        return false;
+    if (heapFlags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) {
+        if (say(kSayShared, 4))
+            log_line("d3d12 multiview: an eye-atlas texture in a shared heap: left as made (no room)");
+        return false;
+    }
+    if (runtime_module(caller, false)) {
+        if (say(kSayRuntime, 4))
+            log_line("d3d12 multiview: an eye-atlas texture made by the runtime (a swap chain's): left as made");
+        return false;
+    }
+    return true;
 }
 
-void forget_address(void* out) {  // a resource made at an address a room texture had
-    if (!out) return;
-    AcquireSRWLockExclusive(&roomLock);
-    rooms.erase(static_cast<ID3D12Resource*>(out));
-    ReleaseSRWLockExclusive(&roomLock);
+void forget_address(void* out) {  // a resource made at an address a room texture had (its sentinel should have gone)
+    if (out) erase_room(static_cast<ID3D12Resource*>(out), 0);
 }
 
 void note_room(void* object, const D3D12_RESOURCE_DESC& d, const char* how) {
     auto* r = static_cast<ID3D12Resource*>(object);
+    const uint64_t generation = roomGeneration.fetch_add(1) + 1;
     AcquireSRWLockExclusive(&roomLock);
-    rooms[r] = {d.Format, d.MipLevels ? d.MipLevels : 1u, d.SampleDesc.Count};
+    rooms[r] = {d.Format, d.MipLevels ? d.MipLevels : 1u, d.SampleDesc.Count, generation};
     ReleaseSRWLockExclusive(&roomLock);
+    if (!attach_sentinel(r, kKindRoom, generation) && say(kSayDropped, 4))
+        logf("d3d12 multiview: room texture %p: its lifetime can't be followed (private data refused)", object);
     report_one_slice(r);
     bump(kRoomTextures);
     if (say(kSayRoom, 32))
         logf(
             "d3d12 multiview: room texture %p (%s) %llux%u fmt %d samples %u: made with a second array slice for the "
-            "focus "
-            "views",
+            "focus views",
             object, how, static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format),
             d.SampleDesc.Count);
 }
 
 template <typename Desc, typename Make>
-HRESULT make_resource(const Desc* desc, void** out, const char* how, Make make) {
-    if (!room_wanted(desc)) {
+HRESULT make_resource(const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller, void** out, const char* how,
+                      Make make) {
+    if (!room_wanted(desc, heapFlags, caller)) {
         const HRESULT hr = make(desc);
         if (SUCCEEDED(hr) && out) forget_address(*out);
         return hr;
@@ -381,6 +597,7 @@ HRESULT make_resource(const Desc* desc, void** out, const char* how, Make make) 
     wide.DepthOrArraySize = 2;
     HRESULT hr = make(&wide);
     if (SUCCEEDED(hr) && out && *out) {
+        forget_address(*out);
         note_room(*out, *reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), how);
         return hr;
     }
@@ -398,7 +615,7 @@ HRESULT make_resource(const Desc* desc, void** out, const char* how, Make make) 
 HRESULT STDMETHODCALLTYPE committedHook(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
                                         const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s,
                                         const D3D12_CLEAR_VALUE* cv, REFIID riid, void** out) {
-    return make_resource(desc, out, "committed", [&](const D3D12_RESOURCE_DESC* x) {
+    return make_resource(desc, hf, _ReturnAddress(), out, "committed", [&](const D3D12_RESOURCE_DESC* x) {
         return committedOriginal(d, hp, hf, x, s, cv, riid, out);
     });
 }
@@ -406,7 +623,7 @@ HRESULT STDMETHODCALLTYPE committed1Hook(ID3D12Device4* d, const D3D12_HEAP_PROP
                                          const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s,
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, REFIID riid,
                                          void** out) {
-    return make_resource(desc, out, "committed1", [&](const D3D12_RESOURCE_DESC* x) {
+    return make_resource(desc, hf, _ReturnAddress(), out, "committed1", [&](const D3D12_RESOURCE_DESC* x) {
         return committed1Original(d, hp, hf, x, s, cv, ps, riid, out);
     });
 }
@@ -414,7 +631,7 @@ HRESULT STDMETHODCALLTYPE committed2Hook(ID3D12Device8* d, const D3D12_HEAP_PROP
                                          const D3D12_RESOURCE_DESC1* desc, D3D12_RESOURCE_STATES s,
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, REFIID riid,
                                          void** out) {
-    return make_resource(desc, out, "committed2", [&](const D3D12_RESOURCE_DESC1* x) {
+    return make_resource(desc, hf, _ReturnAddress(), out, "committed2", [&](const D3D12_RESOURCE_DESC1* x) {
         return committed2Original(d, hp, hf, x, s, cv, ps, riid, out);
     });
 }
@@ -422,7 +639,7 @@ HRESULT STDMETHODCALLTYPE committed3Hook(ID3D12Device10* d, const D3D12_HEAP_PRO
                                          const D3D12_RESOURCE_DESC1* desc, D3D12_BARRIER_LAYOUT layout,
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, UINT32 nf,
                                          const DXGI_FORMAT* formats, REFIID riid, void** out) {
-    return make_resource(desc, out, "committed3", [&](const D3D12_RESOURCE_DESC1* x) {
+    return make_resource(desc, hf, _ReturnAddress(), out, "committed3", [&](const D3D12_RESOURCE_DESC1* x) {
         return committed3Original(d, hp, hf, x, layout, cv, ps, nf, formats, riid, out);
     });
 }
@@ -430,34 +647,30 @@ HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 o
                                      D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* cv, REFIID riid, void** out) {
     const HRESULT hr = placedOriginal(d, heap, offset, desc, s, cv, riid, out);
     if (SUCCEEDED(hr) && out) forget_address(*out);
-    if (SUCCEEDED(hr) && room_wanted(desc) && say(kSayPlaced, 8))  // (the census found none: committed only)
+    if (SUCCEEDED(hr) && room_wanted(desc, D3D12_HEAP_FLAG_NONE, _ReturnAddress()) && say(kSayPlaced, 8))
         logf(
             "d3d12 multiview: an eye-atlas texture placed in a heap (%llux%u fmt %d): left as made (no room), its "
-            "passes "
-            "get no focus views",
+            "passes get "
+            "no focus views",
             static_cast<unsigned long long>(desc->Width), desc->Height, static_cast<int>(desc->Format));
     return hr;
 }
 
 // Views of a room texture that name no slice (null desc): one of slice 0, as the game's shaders declare (a Texture2D);
 // D3D12's default view of a 2-layer texture would be an array of both.
-D3D12_SHADER_RESOURCE_VIEW_DESC slice0_srv(const Room& r) {
-    D3D12_SHADER_RESOURCE_VIEW_DESC s{};
-    s.Format = r.format;
-    s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    if (r.samples > 1) {
-        s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
-    } else {
-        s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        s.Texture2D.MipLevels = r.mips;
-    }
-    return s;
-}
 void STDMETHODCALLTYPE srvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                D3D12_CPU_DESCRIPTOR_HANDLE h) {
     Room room;
-    if (!desc && room_of(r, &room)) {
-        const D3D12_SHADER_RESOURCE_VIEW_DESC s = slice0_srv(room);
+    if (!desc && !ownCalls && room_of(r, &room)) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+        s.Format = room.format;
+        s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (room.samples > 1) {
+            s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        } else {
+            s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            s.Texture2D.MipLevels = room.mips;
+        }
         return srvOriginal(d, r, &s, h);
     }
     srvOriginal(d, r, desc, h);
@@ -465,7 +678,7 @@ void STDMETHODCALLTYPE srvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_S
 void STDMETHODCALLTYPE uavHook(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* counter,
                                const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
     Room room;
-    if (!desc && room_of(r, &room)) {
+    if (!desc && !ownCalls && room_of(r, &room)) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
         u.Format = room.format;
         u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -474,7 +687,6 @@ void STDMETHODCALLTYPE uavHook(ID3D12Device* d, ID3D12Resource* r, ID3D12Resourc
     uavOriginal(d, r, counter, desc, h);
 }
 
-// The game's render target / depth view of a room texture: ours of both slices and of slice 1, made beside it.
 // Our view heaps, on the device the game makes its first room view on (a game may make its views before its session).
 bool view_heaps(ID3D12Device* d) {
     if (rtvHeap && dsvHeap) return true;
@@ -494,8 +706,20 @@ bool view_heaps(ID3D12Device* d) {
     return true;
 }
 
+// The game's render target / depth view of a room texture: ours of both slices and of slice 1, made beside it, only
+// when the resource's real desc says two layers (a resource made some way we don't see at a room's old address is not
+// one).
 void make_views(ID3D12Device* d, ID3D12Resource* r, const Room& room, bool depth, DXGI_FORMAT format, UINT mip,
                 D3D12_CPU_DESCRIPTOR_HANDLE game, D3D12_DSV_FLAGS dsvFlags = D3D12_DSV_FLAG_NONE) {
+    if (real_desc(r).DepthOrArraySize != 2) {
+        if (say(kSayNotLayered, 4))
+            logf(
+                "d3d12 multiview: a view of %p: our record says room texture, its desc says one layer: no views of "
+                "ours",
+                static_cast<void*>(r));
+        erase_room(r, 0);
+        return;
+    }
     AcquireSRWLockExclusive(&viewLock);
     if (!view_heaps(d)) {
         ReleaseSRWLockExclusive(&viewLock);
@@ -511,9 +735,15 @@ void make_views(ID3D12Device* d, ID3D12Resource* r, const Room& room, bool depth
         used += 2;
         slotOf[game.ptr] = slot;
     } else {
+        views.erase(game.ptr);
         ReleaseSRWLockExclusive(&viewLock);
+        bump(kViewSlotsFull);
         if (say(kSayView, 4))
-            log_line("d3d12 multiview: our render target / depth view slots are full: a view left single");
+            logf(
+                "d3d12 multiview: our %s view slots are full (%u): a view left single (%llu so far; the summary counts "
+                "them)",
+                depth ? "depth" : "render target", depth ? kDsvSlots : kRtvSlots,
+                static_cast<unsigned long long>(count(kViewSlotsFull)));
         return;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE both = (depth ? dsvHeap : rtvHeap)->GetCPUDescriptorHandleForHeapStart();
@@ -561,20 +791,28 @@ void forget_view(D3D12_CPU_DESCRIPTOR_HANDLE h) {
     views.erase(h.ptr);
     ReleaseSRWLockExclusive(&viewLock);
 }
+void forget_views(SIZE_T start, SIZE_T end) {  // [start, end): descriptors written over by a copy
+    AcquireSRWLockExclusive(&viewLock);
+    for (auto it = views.begin(); it != views.end();)
+        it = it->first >= start && it->first < end ? views.erase(it) : std::next(it);
+    ReleaseSRWLockExclusive(&viewLock);
+}
+// Our view for a game handle, while its resource is still a room texture.
 bool view_of(D3D12_CPU_DESCRIPTOR_HANDLE h, View& out) {
     AcquireSRWLockShared(&viewLock);
     const auto it = views.find(h.ptr);
     const bool found = it != views.end();
     if (found) out = it->second;
     ReleaseSRWLockShared(&viewLock);
-    return found;
+    return found && room_of(out.resource);
 }
 
 void STDMETHODCALLTYPE rtvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
                                D3D12_CPU_DESCRIPTOR_HANDLE h) {
     Room room;
-    if (ownCalls || !room_of(r, &room)) {
-        if (!ownCalls) forget_view(h);
+    if (ownCalls) return rtvOriginal(d, r, desc, h);
+    if (!room_of(r, &room)) {
+        forget_view(h);
         return rtvOriginal(d, r, desc, h);
     }
     D3D12_RENDER_TARGET_VIEW_DESC v{};
@@ -596,8 +834,9 @@ void STDMETHODCALLTYPE rtvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_R
 void STDMETHODCALLTYPE dsvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                D3D12_CPU_DESCRIPTOR_HANDLE h) {
     Room room;
-    if (ownCalls || !room_of(r, &room)) {
-        if (!ownCalls) forget_view(h);
+    if (ownCalls) return dsvOriginal(d, r, desc, h);
+    if (!room_of(r, &room)) {
+        forget_view(h);
         return dsvOriginal(d, r, desc, h);
     }
     D3D12_DEPTH_STENCIL_VIEW_DESC v{};
@@ -610,33 +849,61 @@ void STDMETHODCALLTYPE dsvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_D
     dsvOriginal(d, r, &v, h);
     const bool single =
         v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D || v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DMS;
-    if (single)  // (read-only depth views too: a stereo pass may test against slice 1 without writing it)
+    if (single)  // (read-only depth views too, with their flags)
         make_views(d, r, room, true, v.Format,
                    v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D ? v.Texture2D.MipSlice : 0, h, v.Flags);
     else
         forget_view(h);
 }
 
+// A descriptor copy over a game view's handle: the handle now names another view (ours of the old one goes).
+void STDMETHODCALLTYPE copyDescriptorsHook(ID3D12Device* d, UINT nDst, const D3D12_CPU_DESCRIPTOR_HANDLE* dst,
+                                           const UINT* dstSizes, UINT nSrc, const D3D12_CPU_DESCRIPTOR_HANDLE* src,
+                                           const UINT* srcSizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    copyDescriptorsOriginal(d, nDst, dst, dstSizes, nSrc, src, srcSizes, type);
+    if (ownCalls || (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) || !dst) return;
+    const UINT step = d->GetDescriptorHandleIncrementSize(type);
+    for (UINT i = 0; i < nDst; ++i)
+        forget_views(dst[i].ptr, dst[i].ptr + static_cast<SIZE_T>(dstSizes ? dstSizes[i] : 1) * step);
+}
+void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIPTOR_HANDLE dst,
+                                      D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    copySimpleOriginal(d, n, dst, src, type);
+    if (ownCalls || (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)) return;
+    forget_views(dst.ptr, dst.ptr + static_cast<SIZE_T>(n) * d->GetDescriptorHandleIncrementSize(type));
+}
+
 // ---- root signatures ----
 
 HRESULT STDMETHODCALLTYPE rootHook(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REFIID riid, void** out) {
-    if (ownCalls || !hooked.load(std::memory_order_relaxed)) return rootOriginal(d, node, blob, size, riid, out);
+    if (ownCalls || !hooked.load(std::memory_order_relaxed) || failed.load()) {
+        const HRESULT hr = rootOriginal(d, node, blob, size, riid, out);
+        if (!ownCalls && SUCCEEDED(hr) && out &&
+            *out) {  // (an address a root signature of ours had: not ours any more)
+            AcquireSRWLockExclusive(&rootLock);
+            roots.erase(static_cast<ID3D12RootSignature*>(*out));
+            ReleaseSRWLockExclusive(&rootLock);
+        }
+        return hr;
+    }
     std::vector<uint8_t> appended;
     uint32_t index = 0;
     std::string why;
-    if (!append_root_cbv(blob, size, opts.reg, opts.space, appended, index, why)) {
+    HRESULT hr = E_FAIL;
+    const bool ok = append_root_cbv(blob, size, opts.reg, opts.space, appended, index, why) && ensure_constants(d);
+    if (ok) hr = rootOriginal(d, node, appended.data(), appended.size(), riid, out);
+    if (!ok || FAILED(hr)) {
         bump(kRootsRefused);
         if (say(kSayRootRefused, 16))
-            logf("d3d12 multiview: a root signature left as made (%s): its pipelines get no twin", why.c_str());
-        return rootOriginal(d, node, blob, size, riid, out);
-    }
-    HRESULT hr = rootOriginal(d, node, appended.data(), appended.size(), riid, out);
-    if (FAILED(hr)) {
-        bump(kRootsRefused);
-        if (say(kSayRootRefused, 16))
-            logf("d3d12 multiview: a root signature with our parameter refused by D3D12 (0x%08lx): made as asked",
-                 static_cast<unsigned long>(hr));
-        return rootOriginal(d, node, blob, size, riid, out);
+            logf("d3d12 multiview: a root signature left as made (%s): its pipelines get no twin",
+                 !ok ? (why.empty() ? "no constants buffer" : why.c_str()) : "D3D12 refused it with our parameter");
+        hr = rootOriginal(d, node, blob, size, riid, out);
+        if (SUCCEEDED(hr) && out && *out) {
+            AcquireSRWLockExclusive(&rootLock);
+            roots.erase(static_cast<ID3D12RootSignature*>(*out));
+            ReleaseSRWLockExclusive(&rootLock);
+        }
+        return hr;
     }
     if (out && *out) {
         AcquireSRWLockExclusive(&rootLock);
@@ -664,7 +931,6 @@ bool root_index(ID3D12RootSignature* r, uint32_t& index) {
 struct Job {
     ID3D12PipelineState* game = nullptr;  // (identity only)
     std::shared_ptr<Twin> twin;
-    uint64_t generation = 0;
     StreamCopy stream;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12Device2> device;
@@ -673,11 +939,10 @@ struct Job {
 std::mutex jobMutex;
 std::condition_variable jobWake;
 std::deque<Job> jobs;
-std::thread worker;
 std::atomic<bool> workerOn{false};
 
 std::wstring cache_dir() {
-    return log_directory() + L"\\dxil-cache";
+    return opts.cacheDir.empty() ? log_directory() + L"\\dxil-cache" : opts.cacheDir;
 }
 
 void make_twin(Job& job) {
@@ -705,11 +970,20 @@ void make_twin(Job& job) {
                  static_cast<unsigned long>(hr));
         return;
     }
-    if (job.twin->generation != job.generation) {  // the game made another pipeline at that address meanwhile
+    // Published only if the game's pipeline is still the one this job was for (not released, not made again at its
+    // address): else ours goes at once.
+    bool published = false;
+    AcquireSRWLockExclusive(&twinLock);
+    if (const auto it = twins.find(job.game); it != twins.end() && it->second == job.twin) {
+        job.twin->pso.store(pso, std::memory_order_release);
+        published = true;
+    }
+    ReleaseSRWLockExclusive(&twinLock);
+    if (!published) {
         pso->Release();
+        bump(kTwinsDropped);
         return;
     }
-    job.twin->pso.store(pso, std::memory_order_release);
     bump(kTwinsMade);
     if (s.fromCache) bump(kTwinsFromCache);
     if (say(kSayTwin, 24))
@@ -737,25 +1011,15 @@ std::vector<uint8_t> copy_shader(const D3D12_SHADER_BYTECODE& b) {
     return std::vector<uint8_t>(p, p + b.BytecodeLength);
 }
 
-// A pipeline the game made or loaded: if its vertex shader is a stereo one, a twin job (the stream copied now: the
-// game's desc is only valid during its call).
+// A pipeline the game made or loaded: what its address held goes; if its vertex shader is a stereo one, a twin job (the
+// stream copied now: the game's desc is only valid during its call) and a sentinel that drops the twin with it.
 void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_t size) {
-    if (!object || !hooked.load(std::memory_order_relaxed) || ownCalls) return;
+    if (!object || ownCalls) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
-    auto twin = std::make_shared<Twin>();
-    twin->generation = twinGeneration.fetch_add(1) + 1;
-    {
-        AcquireSRWLockExclusive(&twinLock);
-        auto& slot = twins[pso];
-        if (slot) {
-            if (ID3D12PipelineState* old = slot->pso.exchange(nullptr)) old->Release();  // (made again at this address)
-        }
-        slot = nullptr;
-        ReleaseSRWLockExclusive(&twinLock);
-    }
+    erase_twin(pso, 0);
+    if (!hooked.load(std::memory_order_relaxed) || failed.load()) return;
     Job job;
-    if (!copy_stream(stream, size, job.stream))
-        return;  // (graphics with an unknown subobject: no twin, nothing logged per pipeline)
+    if (!copy_stream(stream, size, job.stream)) return;  // (an unknown subobject, or not a VS/PS pipeline: no twin)
     const D3D12_SHADER_BYTECODE vs = stream_shader(job.stream, job.stream.vsAt);
     if (!is_stereo_vs(vs)) return;
     if (job.stream.rootAt == SIZE_MAX) {
@@ -774,25 +1038,27 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
                  static_cast<void*>(root));
         return;
     }
-    job.root = root;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&job.device)))) return;
+    auto twin = std::make_shared<Twin>();
+    twin->generation = twinGeneration.fetch_add(1) + 1;
+    if (!attach_sentinel(pso, kKindPipeline, twin->generation)) {
+        bump(kTwinsRefused);
+        if (say(kSayTwinRefused, 48))
+            logf("d3d12 multiview: pipeline %p: no twin: its lifetime can't be followed", object);
+        return;
+    }
+    job.root = root;
     job.vs = copy_shader(vs);
     job.ps = copy_shader(stream_shader(job.stream, job.stream.psAt));
     job.game = pso;
     job.twin = twin;
-    job.generation = twin->generation;
-    {
-        AcquireSRWLockExclusive(&twinLock);
-        twins[pso] = twin;
-        ReleaseSRWLockExclusive(&twinLock);
-    }
+    AcquireSRWLockExclusive(&twinLock);
+    twins[pso] = twin;
+    ReleaseSRWLockExclusive(&twinLock);
     {
         std::lock_guard<std::mutex> lock(jobMutex);
         jobs.push_back(std::move(job));
-        if (!workerOn.exchange(true)) {
-            worker = std::thread(worker_loop);
-            worker.detach();
-        }
+        if (!workerOn.exchange(true)) std::thread(worker_loop).detach();
     }
     jobWake.notify_one();
 }
@@ -806,11 +1072,18 @@ HRESULT STDMETHODCALLTYPE gfxPsoHook(ID3D12Device* d, const D3D12_GRAPHICS_PIPEL
     }
     return hr;
 }
+HRESULT STDMETHODCALLTYPE computePsoHook(ID3D12Device* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid,
+                                         void** out) {
+    const HRESULT hr = computePsoOriginal(d, desc, riid, out);
+    if (SUCCEEDED(hr) && out && *out && !ownCalls) erase_twin(static_cast<ID3D12PipelineState*>(*out), 0);
+    return hr;
+}
 HRESULT STDMETHODCALLTYPE streamPsoHook(ID3D12Device2* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid,
                                         void** out) {
     const HRESULT hr = streamPsoOriginal(d, desc, riid, out);
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState))
-        note_pipeline(d, *out, desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
+        note_pipeline(d, *out, desc->pPipelineStateSubobjectStream,
+                      desc->SizeInBytes);  // (compute streams: only the erase)
     return hr;
 }
 HRESULT STDMETHODCALLTYPE libGfxHook(ID3D12PipelineLibrary* lib, LPCWSTR name,
@@ -823,6 +1096,12 @@ HRESULT STDMETHODCALLTYPE libGfxHook(ID3D12PipelineLibrary* lib, LPCWSTR name,
             note_pipeline(d.Get(), *out, s.data(), s.size());
         }
     }
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE libComputeHook(ID3D12PipelineLibrary* lib, LPCWSTR name,
+                                         const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** out) {
+    const HRESULT hr = libComputeOriginal(lib, name, desc, riid, out);
+    if (SUCCEEDED(hr) && out && *out && !ownCalls) erase_twin(static_cast<ID3D12PipelineState*>(*out), 0);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE libStreamHook(ID3D12PipelineLibrary1* lib, LPCWSTR name,
@@ -854,10 +1133,11 @@ int twin_of(ID3D12PipelineState* pso, ID3D12PipelineState*& twin) {
 // ---- command lists ----
 
 struct ListState {
-    int pipeline = 0;  // twin_of's answer for the pipeline bound
-    uint32_t rootIndex = UINT32_MAX;
-    bool stereo = false;       // the last viewports were a stereo pass's (made four)
-    bool roomTargets = false;  // its targets are bound through views of both slices
+    ID3D12PipelineState* gamePso = nullptr;  // what the game bound
+    bool twinBound = false;                  // our twin bound in its place right now
+    uint32_t rootIndex = UINT32_MAX;         // our CBV's parameter in the bound root signature (bound), or none
+    bool stereo = false;                     // the last viewports were a stereo pass's (made four)
+    bool roomTargets = false;                // its targets are bound through views of both slices
     D3D12_VIEWPORT eyes[2] = {};
     D3D12_RECT eyeRects[2] = {};
     bool eyeRectsSet = false;
@@ -886,24 +1166,42 @@ ListState& state_of(List* l) {
     lastState = s;
     return *s;
 }
+void new_list(List* l, ID3D12PipelineState* initial) {
+    ListState& s = state_of(l);
+    s = ListState{};
+    s.gamePso = initial;
+}
 
-HRESULT STDMETHODCALLTYPE resetHook(List* l, ID3D12CommandAllocator* a, ID3D12PipelineState* p) {
-    if (!ownCalls) state_of(l) = ListState{};
-    ID3D12PipelineState* twin = nullptr;
-    if (!ownCalls && twin_of(p, twin) == 2) {
-        state_of(l).pipeline = 2;
-        return resetOriginal(l, a, twin);
+HRESULT STDMETHODCALLTYPE createListHook(ID3D12Device* d, UINT mask, D3D12_COMMAND_LIST_TYPE type,
+                                         ID3D12CommandAllocator* a, ID3D12PipelineState* p, REFIID riid, void** out) {
+    const HRESULT hr = createListOriginal(d, mask, type, a, p, riid, out);
+    if (SUCCEEDED(hr) && out && *out && !ownCalls) {
+        ComPtr<List> l;  // (the state is keyed by the graphics list interface the hooks see)
+        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&l)))) new_list(l.Get(), p);
     }
-    if (!ownCalls) state_of(l).pipeline = twin_of(p, twin);
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE createList1Hook(ID3D12Device4* d, UINT mask, D3D12_COMMAND_LIST_TYPE type,
+                                          D3D12_COMMAND_LIST_FLAGS f, REFIID riid, void** out) {
+    const HRESULT hr = createList1Original(d, mask, type, f, riid, out);
+    if (SUCCEEDED(hr) && out && *out && !ownCalls) {
+        ComPtr<List> l;
+        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&l)))) new_list(l.Get(), nullptr);
+    }
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE resetHook(List* l, ID3D12CommandAllocator* a, ID3D12PipelineState* p) {
+    if (!ownCalls) new_list(l, p);  // (the game's own pipeline: a twin is chosen at a draw)
     return resetOriginal(l, a, p);
 }
 
 void STDMETHODCALLTYPE psoHook(List* l, ID3D12PipelineState* p) {
-    if (ownCalls) return psoOriginal(l, p);
-    ID3D12PipelineState* twin = nullptr;
-    ListState& s = state_of(l);
-    s.pipeline = twin_of(p, twin);
-    psoOriginal(l, s.pipeline == 2 ? twin : p);
+    if (!ownCalls) {
+        ListState& s = state_of(l);
+        s.gamePso = p;
+        s.twinBound = false;
+    }
+    psoOriginal(l, p);
 }
 
 void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
@@ -912,10 +1210,31 @@ void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
     ListState& s = state_of(l);
     s.rootIndex = UINT32_MAX;
     uint32_t index;
-    if (root_index(r, index) && geometryKnown.load(std::memory_order_acquire) && constants) {
+    // Our CBV bound with every root signature that has it (zero constants until a frame: flag 0), so a twin bound
+    // later always reads valid memory.
+    const D3D12_GPU_VIRTUAL_ADDRESS va = cbv(false);
+    if (va && root_index(r, index)) {
+        l->SetGraphicsRootConstantBufferView(index, va);
         s.rootIndex = index;
-        l->SetGraphicsRootConstantBufferView(index, cbv(false));
     }
+}
+
+// At a draw: the twin in place of the game's pipeline when it may be (a session, not failed safe, our CBV bound for this
+// root signature, the twin ready), the game's own otherwise. True: the twin is bound.
+bool choose_pipeline(List* l, ListState& s) {
+    ID3D12PipelineState* twin = nullptr;
+    const int kind = s.gamePso ? twin_of(s.gamePso, twin) : 0;
+    const bool want = kind == 2 && s.rootIndex != UINT32_MAX && is_active();
+    if (want && !s.twinBound) {
+        psoOriginal(l, twin);
+        s.twinBound = true;
+        bump(kTwinBinds);
+    } else if (!want && s.twinBound) {
+        psoOriginal(l, s.gamePso);
+        s.twinBound = false;
+    }
+    if (kind == 1 && s.stereo && s.roomTargets) bump(kStereoDrawsNoTwin);
+    return s.twinBound;
 }
 
 bool geometry_now(Geometry& g) {
@@ -939,11 +1258,8 @@ void set_four(List* l, ListState& s) {
 void STDMETHODCALLTYPE viewportsHook(List* l, UINT n, const D3D12_VIEWPORT* v) {
     if (ownCalls) return viewportsOriginal(l, n, v);
     ListState& s = state_of(l);
-    s.stereo = stereo_viewports(n, v);
-    if (!s.stereo || !geometryKnown.load(std::memory_order_acquire)) {
-        s.stereo = false;
-        return viewportsOriginal(l, n, v);
-    }
+    s.stereo = is_active() && geometryKnown.load(std::memory_order_acquire) && stereo_viewports(n, v);
+    if (!s.stereo) return viewportsOriginal(l, n, v);
     s.eyes[0] = v[0];
     s.eyes[1] = v[1];
     bump(kStereoPasses);
@@ -971,7 +1287,8 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     s.roomTargets = false;
     s.debugTarget = nullptr;
     s.twinnedSinceTarget = false;
-    if (n > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT || (!n && !ds)) return omOriginal(l, n, rts, single, ds);
+    if (!is_active() || n > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT || (!n && !ds) || (n && !rts))
+        return omOriginal(l, n, rts, single, ds);
     D3D12_CPU_DESCRIPTOR_HANDLE ours[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     int room = 0, other = 0;
     ID3D12Resource* first = nullptr;
@@ -1016,7 +1333,7 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
                                     const D3D12_RECT* r) {
     clearRtvOriginal(l, h, c, n, r);
     View v;
-    if (!ownCalls && view_of(h, v) && !v.depth) {
+    if (!ownCalls && is_active() && view_of(h, v) && !v.depth) {
         clearRtvOriginal(l, v.second, c, 0, nullptr);
         bump(kSliceClears);
     }
@@ -1025,93 +1342,100 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
                                     UINT8 stencil, UINT n, const D3D12_RECT* r) {
     clearDsvOriginal(l, h, f, depth, stencil, n, r);
     View v;
-    if (!ownCalls && view_of(h, v) && v.depth) {
+    if (!ownCalls && is_active() && view_of(h, v) && v.depth) {
         clearDsvOriginal(l, v.second, f, depth, stencil, 0, nullptr);
         bump(kSliceClears);
     }
 }
 
-// The draw again for the focus views: the twin bound, a stereo pass into room targets, our constants bound.
-bool doubled(List* l, ListState& s) {
+// Before a draw: the pipeline chosen; true when the draw is to be made again as the focus pass (the twin bound, a
+// stereo pass into room targets), our focus constants then bound.
+bool before_draw(List* l, ListState& s) {
     if (ownCalls) return false;
+    const bool twin = choose_pipeline(l, s);
     if (!s.stereo) {
         if (s.roomTargets) bump(kPerEyeDraws);
         return false;
     }
-    if (!s.roomTargets) return false;
-    if (s.pipeline != 2) {
-        if (s.pipeline == 1) bump(kStereoDrawsNoTwin);
-        return false;
-    }
-    if (s.rootIndex == UINT32_MAX) return false;
+    return twin && s.roomTargets;
+}
+void focus_pass(List* l, ListState& s) {
     l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(true));
     s.twinnedSinceTarget = true;
-    return true;
 }
-void undo(List* l, const ListState& s) {
+void eye_pass(List* l, const ListState& s) {
     l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
 }
 
 void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
-    drawOriginal(l, v, i, sv, si);
     ListState& s = state_of(l);
-    if (doubled(l, s)) {
-        drawOriginal(l, v, i, sv, si);
-        undo(l, s);
-        bump(kDoubledDraws);
-        if (say(kSayDoubled, 2))
-            log_line("d3d12 multiview: first stereo draw made twice (its focus pass into slice 1)");
-    }
+    const bool again = before_draw(l, s);
+    drawOriginal(l, v, i, sv, si);
+    if (!again) return;
+    focus_pass(l, s);
+    drawOriginal(l, v, i, sv, si);
+    eye_pass(l, s);
+    bump(kDoubledDraws);
+    if (say(kSayDoubled, 2)) log_line("d3d12 multiview: first stereo draw made twice (its focus pass into slice 1)");
 }
 void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv, UINT sinst) {
-    drawIndexedOriginal(l, c, i, si, bv, sinst);
     ListState& s = state_of(l);
-    if (doubled(l, s)) {
-        drawIndexedOriginal(l, c, i, si, bv, sinst);
-        undo(l, s);
-        bump(kDoubledDraws);
-        if (say(kSayDoubled, 2))
-            log_line("d3d12 multiview: first stereo indexed draw made twice (its focus pass into slice 1)");
-    }
+    const bool again = before_draw(l, s);
+    drawIndexedOriginal(l, c, i, si, bv, sinst);
+    if (!again) return;
+    focus_pass(l, s);
+    drawIndexedOriginal(l, c, i, si, bv, sinst);
+    eye_pass(l, s);
+    bump(kDoubledDraws);
+    if (say(kSayDoubled, 2))
+        log_line("d3d12 multiview: first stereo indexed draw made twice (its focus pass into slice 1)");
 }
 void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args,
                                     UINT64 argOffset, ID3D12Resource* count, UINT64 countOffset) {
-    indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
     ListState& s = state_of(l);
-    if (doubled(l, s)) {
-        // The same commands again with the focus flag: a signature's own root arguments are set again per command, ours
-        // is a parameter no signature names (appended after the game's).
-        indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
-        undo(l, s);
-        bump(kDoubledIndirect);
-        if (say(kSayIndirect, 2))
-            log_line("d3d12 multiview: first stereo ExecuteIndirect made twice (its focus pass into slice 1)");
-    }
+    const bool again = before_draw(l, s);
+    indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
+    if (!again) return;
+    // The same commands again with the focus flag: a signature's own root arguments are set again per command; ours is
+    // a parameter no signature names (appended after the game's).
+    focus_pass(l, s);
+    indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
+    eye_pass(l, s);
+    bump(kDoubledIndirect);
+    if (say(kSayIndirect, 2))
+        log_line("d3d12 multiview: first stereo ExecuteIndirect made twice (its focus pass into slice 1)");
 }
 
 void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Resource* src) {
     if (ownCalls) return copyResourceOriginal(l, dst, src);
-    const bool a = room_of(dst), b = room_of(src);
+    Room ra, rb;
+    const bool a = room_of(dst, &ra), b = room_of(src, &rb);
     if (a == b) return copyResourceOriginal(l, dst, src);
-    // One has two slices, the other one: the game's slice (subresource 0 of each; room textures have one mip and no
-    // plane beyond what room_verdict allowed).
-    const D3D12_TEXTURE_COPY_LOCATION to{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-        from{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    // One has two slices, the other one: slice 0, every mip (subresource m of each: mip m of slice 0; no planes).
+    const uint32_t mips = a ? ra.mips : rb.mips;
+    for (uint32_t m = 0; m < mips; ++m) {
+        D3D12_TEXTURE_COPY_LOCATION to{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            from{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        to.SubresourceIndex = from.SubresourceIndex = m;
+        l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
     bump(kCopiesNarrowed);
     if (say(kSayCopy, 4))
-        logf("d3d12 multiview: CopyResource %p -> %p (one of them a room texture): copied slice 0 only",
-             static_cast<void*>(src), static_cast<void*>(dst));
+        logf("d3d12 multiview: CopyResource %p -> %p (one of them a room texture): copied slice 0 only (%u mip(s))",
+             static_cast<void*>(src), static_cast<void*>(dst), mips);
 }
 
-// ---- the debug compose ----
+// ---- slice 1's states, and the debug compose ----
 
 struct Debug {
-    ComPtr<ID3D12Resource> raw;    // slice 1's focus views, copied from the game's target (its format)
-    ComPtr<ID3D12Resource> image;  // tonemapped, R8G8B8A8_UNORM (the focus image)
+    std::mutex rawLock;          // raw, rawFormat, w, h (the game's threads and the compositor's)
+    ComPtr<ID3D12Resource> raw;  // slice 1's focus views, copied from the game's target (its format)
     DXGI_FORMAT rawFormat = DXGI_FORMAT_UNKNOWN;
+    uint32_t rawW = 0, rawH = 0;
     uint32_t w = 0, h = 0;
     std::atomic<uint64_t> copies{0};
+    std::mutex composeLock;        // the compositor's side
+    ComPtr<ID3D12Resource> image;  // tonemapped, R8G8B8A8_UNORM (the focus image)
     uint64_t composed = 0;
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12RootSignature> root;
@@ -1120,11 +1444,20 @@ struct Debug {
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
     uint64_t fenceValue = 0;
-    std::mutex lock;
+    std::mutex graveLock;
+    std::vector<std::pair<uint64_t, ComPtr<ID3D12Resource>>>
+        grave;  // released this many frames on (lists may use them)
 };
 Debug debug;
 ComPtr<ID3D12Device> device;
 ComPtr<ID3D12CommandQueue> queue;
+constexpr uint64_t kGraveFrames = 16;
+
+void bury(ComPtr<ID3D12Resource> r) {
+    if (!r) return;
+    std::lock_guard<std::mutex> lock(debug.graveLock);
+    debug.grave.emplace_back(frames.load() + kGraveFrames, std::move(r));
+}
 
 DXGI_FORMAT readable(DXGI_FORMAT f) {
     switch (f) {
@@ -1143,22 +1476,14 @@ DXGI_FORMAT readable(DXGI_FORMAT f) {
     }
 }
 
-void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
-    barrierOriginal(l, n, b);
-    if (ownCalls || !opts.debugImage || !b) return;
-    ListState& s = state_of(l);
-    if (!s.debugTarget || !s.twinnedSinceTarget) return;
-    for (UINT i = 0; i < n; ++i) {
-        const D3D12_RESOURCE_BARRIER& x = b[i];
-        if (x.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || x.Transition.pResource != s.debugTarget ||
-            x.Transition.StateBefore != D3D12_RESOURCE_STATE_RENDER_TARGET ||
-            (x.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && x.Transition.Subresource != 0))
-            continue;
-        Room room;
-        Geometry g;
-        if (!room_of(s.debugTarget, &room) || room.samples > 1 || !geometry_now(g) || !device) return;
-        std::lock_guard<std::mutex> lock(debug.lock);
-        if (!debug.raw || debug.rawFormat != room.format) {
+// The debug copy: slice 1's focus views (subresource of mip 0, slice 1), taken from `state` (slice 1's, as mirrored).
+void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURCE_STATES state) {
+    Geometry g;
+    if (room.samples > 1 || !geometry_now(g) || !device) return;
+    ComPtr<ID3D12Resource> raw;
+    {
+        std::lock_guard<std::mutex> lock(debug.rawLock);
+        if (!debug.raw || debug.rawFormat != room.format || debug.rawW != 2 * g.eyeW || debug.rawH != g.eyeH) {
             Own own;
             const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
             const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1171,38 +1496,116 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
                                         {1, 0},
                                         D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                         D3D12_RESOURCE_FLAG_NONE};
-            debug.raw.Reset();
+            ComPtr<ID3D12Resource> made;
             if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                       nullptr, IID_PPV_ARGS(&debug.raw))))
+                                                       nullptr, IID_PPV_ARGS(&made))))
                 return;
+            bury(std::move(debug.raw));  // (a list recorded before may still copy into it)
+            debug.raw = made;
             debug.rawFormat = room.format;
+            debug.rawW = 2 * g.eyeW;
+            debug.rawH = g.eyeH;
         }
-        const UINT second = room.mips;  // subresource of mip 0, slice 1
-        D3D12_RESOURCE_BARRIER to{}, back{};
-        to.Transition = {s.debugTarget, second, x.Transition.StateAfter, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        back.Transition = {s.debugTarget, second, D3D12_RESOURCE_STATE_COPY_SOURCE, x.Transition.StateAfter};
-        const bool move = x.Transition.StateAfter != D3D12_RESOURCE_STATE_COPY_SOURCE;
-        if (move) barrierOriginal(l, 1, &to);
-        const D3D12_TEXTURE_COPY_LOCATION dst{debug.raw.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-        D3D12_TEXTURE_COPY_LOCATION src{s.debugTarget, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-        src.SubresourceIndex = second;
-        const D3D12_BOX box{0, 0, 0, 2 * g.focusW, g.focusH, 1};
-        {
-            Own own;
-            l->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
-        }
-        if (move) barrierOriginal(l, 1, &back);
+        raw = debug.raw;
         debug.w = 2 * g.focusW;
         debug.h = g.focusH;
-        debug.copies.fetch_add(1);
+    }
+    const UINT second = subresource(0, 1, 0, room.mips, 2);
+    D3D12_RESOURCE_BARRIER to{}, back{};
+    to.Transition = {target, second, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    back.Transition = {target, second, D3D12_RESOURCE_STATE_COPY_SOURCE, state};
+    const bool move = state != D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (move) barrierOriginal(l, 1, &to);
+    const D3D12_TEXTURE_COPY_LOCATION dst{raw.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    D3D12_TEXTURE_COPY_LOCATION src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    src.SubresourceIndex = second;
+    const D3D12_BOX box{0, 0, 0, 2 * g.focusW, g.focusH, 1};
+    {
+        Own own;
+        l->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    }
+    if (move) barrierOriginal(l, 1, &back);
+    debug.copies.fetch_add(1);
+    if (say(kSayDebug, 2))
+        logf(
+            "d3d12 multiview: debug: the focus views copied from %p's slice 1 (%ux%u, fmt %d) as it left the render "
+            "target state",
+            static_cast<void*>(target), 2 * g.focusW, g.focusH, static_cast<int>(room.format));
+}
+
+void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
+    if (ownCalls || !b || !n) return barrierOriginal(l, n, b);
+    // Each transition of one subresource of a room texture (slice 0's, as the game knows it) mirrored to slice 1's same
+    // mip: slice 1 follows slice 0's states. ALL_SUBRESOURCES covers both already.
+    D3D12_RESOURCE_BARRIER local[16];
+    std::vector<D3D12_RESOURCE_BARRIER> more;
+    UINT extra = 0;
+    for (UINT i = 0; i < n; ++i) {
+        const D3D12_RESOURCE_BARRIER& x = b[i];
+        Room room;
+        if (x.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+            x.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+            !room_of(x.Transition.pResource, &room) || x.Transition.Subresource >= room.mips)
+            continue;
+        D3D12_RESOURCE_BARRIER m = x;
+        m.Transition.Subresource = subresource(x.Transition.Subresource, 1, 0, room.mips, 2);
+        if (extra < 16)
+            local[extra] = m;
+        else
+            more.push_back(m);
+        ++extra;
+    }
+    if (!extra) {
+        barrierOriginal(l, n, b);
+    } else {
+        std::vector<D3D12_RESOURCE_BARRIER> all(b, b + n);
+        all.insert(all.end(), local, local + std::min<UINT>(extra, 16));
+        all.insert(all.end(), more.begin(), more.end());
+        barrierOriginal(l, static_cast<UINT>(all.size()), all.data());
+        bump(kBarriersMirrored, extra);
+    }
+    if (!opts.debugImage || !is_active()) return;
+    ListState& s = state_of(l);
+    if (!s.debugTarget || !s.twinnedSinceTarget) return;
+    for (UINT i = 0; i < n; ++i) {
+        const D3D12_RESOURCE_BARRIER& x = b[i];
+        if (x.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || x.Transition.pResource != s.debugTarget ||
+            x.Transition.StateBefore != D3D12_RESOURCE_STATE_RENDER_TARGET ||
+            (x.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && x.Transition.Subresource != 0))
+            continue;
+        Room room;
+        if (room_of(s.debugTarget, &room))
+            debug_copy(l, s.debugTarget, room, x.Transition.StateAfter);  // (mip 0 of slice 1 is there now)
         s.twinnedSinceTarget = false;
-        if (say(kSayDebug, 2))
-            logf(
-                "d3d12 multiview: debug: the focus views copied from %p's slice 1 (%ux%u, fmt %d) as it left the "
-                "render target state",
-                static_cast<void*>(s.debugTarget), 2 * g.focusW, g.focusH, static_cast<int>(room.format));
         return;
     }
+}
+
+// Enhanced barriers and render passes: slice 1's states can't be followed through them (the game names its own
+// subresource ranges and layouts). On a room texture: off for the session, as the game asks from here on.
+void STDMETHODCALLTYPE enhancedBarrierHook(ID3D12GraphicsCommandList7* l, UINT32 n, const D3D12_BARRIER_GROUP* groups) {
+    if (!ownCalls && groups && !failed.load(std::memory_order_relaxed))
+        for (UINT32 g = 0; g < n; ++g)
+            if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE)
+                for (UINT32 i = 0; i < groups[g].NumBarriers; ++i)
+                    if (room_of(groups[g].pTextureBarriers[i].pResource)) {
+                        fail_safe(
+                            "the game used enhanced barriers on a room texture (slice 1's layout can't be followed)");
+                        break;
+                    }
+    enhancedBarrierOriginal(l, n, groups);
+}
+void STDMETHODCALLTYPE renderPassHook(ID3D12GraphicsCommandList4* l, UINT n,
+                                      const D3D12_RENDER_PASS_RENDER_TARGET_DESC* rts,
+                                      const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds, D3D12_RENDER_PASS_FLAGS flags) {
+    if (!ownCalls && !failed.load(std::memory_order_relaxed)) {
+        View v;
+        bool room = ds && view_of(ds->cpuDescriptor, v);
+        for (UINT i = 0; i < n && rts && !room; ++i) room = view_of(rts[i].cpuDescriptor, v);
+        if (room)
+            fail_safe("the game began a render pass on a room texture (its targets can't be bound through our views)");
+    }
+    renderPassOriginal(l, n, rts, ds, flags);
 }
 
 constexpr char kTonemap[] = R"(
@@ -1245,6 +1648,37 @@ bool debug_setup() {
                                          IID_PPV_ARGS(&debug.list))))
         return false;
     debug.list->Close();
+    return true;
+}
+
+std::string hash_name(const D3D12_SHADER_BYTECODE& b) {
+    if (!b.pShaderBytecode || b.BytecodeLength < 20) return "none";
+    const auto* p = static_cast<const uint8_t*>(b.pShaderBytecode);
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < b.BytecodeLength; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    char t[24];
+    std::snprintf(t, sizeof(t), "%016llx", static_cast<unsigned long long>(h));
+    return t;
+}
+bool read_file(const std::filesystem::path& f, std::vector<uint8_t>& out) {
+    std::ifstream in(f, std::ios::binary);
+    if (!in) return false;
+    out.assign(std::istreambuf_iterator<char>(in), {});
+    return true;
+}
+// Written whole or not at all: a temporary file, then renamed over the name (a reader never sees half a file).
+bool write_file(const std::filesystem::path& f, const std::vector<uint8_t>& data) {
+    const std::filesystem::path tmp = f.wstring() + L".tmp" + std::to_wstring(GetCurrentThreadId());
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        if (!out) return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -1341,35 +1775,24 @@ bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs) {
     return std::memcmp(p, "DXBC", 4) == 0 && has("SV_InstanceID") && has("SV_ViewportArrayIndex");
 }
 
-namespace {
-std::string hash_name(const D3D12_SHADER_BYTECODE& b) {
-    if (!b.pShaderBytecode || b.BytecodeLength < 20) return "none";
-    const auto* p = static_cast<const uint8_t*>(b.pShaderBytecode);
-    uint64_t h = 14695981039346656037ull;
-    for (size_t i = 0; i < b.BytecodeLength; ++i) h = (h ^ p[i]) * 1099511628211ull;
-    char t[24];
-    std::snprintf(t, sizeof(t), "%016llx", static_cast<unsigned long long>(h));
-    return t;
+std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
+                           uint32_t reg, uint32_t version) {
+    // The options the twin rewrite runs with (twin_shaders), hashed: a change to them names new files too.
+    char options[96];
+    std::snprintf(options, sizeof(options), "stereo-quad flag array view first2 s%u r%u", space, reg);
+    const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
+    return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
-bool read_file(const std::filesystem::path& f, std::vector<uint8_t>& out) {
-    std::ifstream in(f, std::ios::binary);
-    if (!in) return false;
-    out.assign(std::istreambuf_iterator<char>(in), {});
-    return true;
-}
-}  // namespace
 
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
                          const std::wstring& cacheDir) {
     TwinShaders t;
-    // The cache key: both containers and this transform's version (a change of the rewrite names new files).
-    const std::string key =
-        hash_name(vs) + "-" + hash_name(ps) + "-mv12v2-s" + std::to_string(space) + "r" + std::to_string(reg);
+    const std::string key = twin_cache_key(vs, ps, space, reg);
     const std::filesystem::path dir(cacheDir);
     if (!cacheDir.empty()) {
         std::vector<uint8_t> v, p;
         if (read_file(dir / (key + ".vs.dxil"), v) && read_file(dir / (key + ".ps.dxil"), p) &&
-            dxil::is_dxil_container(v.data(), v.size())) {
+            dxil::is_dxil_container(v.data(), v.size()) && (p.empty() || dxil::is_dxil_container(p.data(), p.size()))) {
             t.vs = std::move(v);
             t.ps = std::move(p);
             t.fromCache = true;
@@ -1417,10 +1840,10 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
     if (!cacheDir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-        std::ofstream(dir / (key + ".vs.dxil"), std::ios::binary)
-            .write(reinterpret_cast<const char*>(t.vs.data()), t.vs.size());
-        std::ofstream(dir / (key + ".ps.dxil"), std::ios::binary)
-            .write(reinterpret_cast<const char*>(t.ps.data()), t.ps.size());
+        // The pixel shader first: the vertex shader's file is what says the pair is whole.
+        if (!write_file(dir / (key + ".ps.dxil"), t.ps) || !write_file(dir / (key + ".vs.dxil"), t.vs))
+            logf("d3d12 multiview: the twin cache %ls isn't writable: twins are rewritten each launch",
+                 cacheDir.c_str());
     }
     return t;
 }
@@ -1456,11 +1879,15 @@ bool early(const Options& o) {
               vtable_hook(dev, simqvfr_slot_CreatePlacedResource(), &placedHook, &placedOriginal) &&
               vtable_hook(dev, simqvfr_slot_CreateRootSignature(), &rootHook, &rootOriginal) &&
               vtable_hook(dev, simqvfr_slot_CreateGraphicsPipelineState(), &gfxPsoHook, &gfxPsoOriginal) &&
+              vtable_hook(dev, simqvfr_slot_CreateComputePipelineState(), &computePsoHook, &computePsoOriginal) &&
               vtable_hook(dev, simqvfr_slot_CreatePipelineState(), &streamPsoHook, &streamPsoOriginal) &&
               vtable_hook(dev, simqvfr_slot_CreateRenderTargetView(), &rtvHook, &rtvOriginal) &&
               vtable_hook(dev, simqvfr_slot_CreateDepthStencilView(), &dsvHook, &dsvOriginal) &&
               vtable_hook(dev, simqvfr_slot_CreateShaderResourceView(), &srvHook, &srvOriginal) &&
               vtable_hook(dev, simqvfr_slot_CreateUnorderedAccessView(), &uavHook, &uavOriginal) &&
+              vtable_hook(dev, simqvfr_slot_CopyDescriptors(), &copyDescriptorsHook, &copyDescriptorsOriginal) &&
+              vtable_hook(dev, simqvfr_slot_CopyDescriptorsSimple(), &copySimpleHook, &copySimpleOriginal) &&
+              vtable_hook(dev, simqvfr_slot_CreateCommandList(), &createListHook, &createListOriginal) &&
               vtable_hook(list, simqvfr_slot_Reset(), &resetHook, &resetOriginal) &&
               vtable_hook(list, simqvfr_slot_SetPipelineState(), &psoHook, &psoOriginal) &&
               vtable_hook(list, simqvfr_slot_SetGraphicsRootSignature(), &rootSigHook, &rootSigOriginal) &&
@@ -1474,23 +1901,34 @@ bool early(const Options& o) {
               vtable_hook(list, simqvfr_slot_ExecuteIndirect(), &indirectHook, &indirectOriginal) &&
               vtable_hook(list, simqvfr_slot_CopyResource(), &copyResourceHook, &copyResourceOriginal) &&
               vtable_hook(list, simqvfr_slot_ResourceBarrier(), &barrierHook, &barrierOriginal);
-    // Newer creation entries on the same object (their methods extend the device's one vtable), and the pipeline
-    // library's loads (twins of the pipelines the game loads from its cache).
+    // Newer entries on the same objects (their methods extend the one vtable): resources, lists, the list's render
+    // passes and enhanced barriers; and the pipeline library's loads.
     ComPtr<ID3D12Device4> d4;
     ComPtr<ID3D12Device8> d8;
     ComPtr<ID3D12Device10> d10;
+    ComPtr<ID3D12GraphicsCommandList4> l4;
+    ComPtr<ID3D12GraphicsCommandList7> l7;
     if (ok && SUCCEEDED(d.As(&d4)))
         ok = vtable_hook(*reinterpret_cast<void***>(d4.Get()), simqvfr_slot_CreateCommittedResource1(), &committed1Hook,
-                         &committed1Original);
+                         &committed1Original) &&
+             vtable_hook(*reinterpret_cast<void***>(d4.Get()), simqvfr_slot_CreateCommandList1(), &createList1Hook,
+                         &createList1Original);
     if (ok && SUCCEEDED(d.As(&d8)))
         ok = vtable_hook(*reinterpret_cast<void***>(d8.Get()), simqvfr_slot_CreateCommittedResource2(), &committed2Hook,
                          &committed2Original);
     if (ok && SUCCEEDED(d.As(&d10)))
         ok = vtable_hook(*reinterpret_cast<void***>(d10.Get()), simqvfr_slot_CreateCommittedResource3(),
                          &committed3Hook, &committed3Original);
+    if (ok && SUCCEEDED(l.As(&l4)))
+        ok = vtable_hook(*reinterpret_cast<void***>(l4.Get()), simqvfr_slot_BeginRenderPass(), &renderPassHook,
+                         &renderPassOriginal);
+    if (ok && SUCCEEDED(l.As(&l7)))
+        ok = vtable_hook(*reinterpret_cast<void***>(l7.Get()), simqvfr_slot_EnhancedBarrier(), &enhancedBarrierHook,
+                         &enhancedBarrierOriginal);
     if (ok && SUCCEEDED(d1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&lib)))) {
-        ok = vtable_hook(*reinterpret_cast<void***>(lib.Get()), simqvfr_slot_LoadGraphicsPipeline(), &libGfxHook,
-                         &libGfxOriginal);
+        void** lt = *reinterpret_cast<void***>(lib.Get());
+        ok = vtable_hook(lt, simqvfr_slot_LoadGraphicsPipeline(), &libGfxHook, &libGfxOriginal) &&
+             vtable_hook(lt, simqvfr_slot_LoadComputePipeline(), &libComputeHook, &libComputeOriginal);
         ComPtr<ID3D12PipelineLibrary1> lib1;
         if (ok && SUCCEEDED(lib.As(&lib1)))
             ok = vtable_hook(*reinterpret_cast<void***>(lib1.Get()), simqvfr_slot_LoadPipeline(), &libStreamHook,
@@ -1499,21 +1937,18 @@ bool early(const Options& o) {
     if (!ok) {
         log_line(
             "d3d12 multiview: a hook refused at instance creation: off (what was hooked passes everything through)");
+        failed.store(true);
         return false;
     }
     hooked.store(true);
-    if (opts.eyeW)
-        logf(
-            "d3d12 multiview: on: the eye atlas %ux%u gets a second slice; root CBV b%u space%u; twins on a worker "
-            "(cache %ls); "
-            "debug image %s",
-            2 * opts.eyeW, opts.eyeH, opts.reg, opts.space, cache_dir().c_str(), opts.debugImage ? "on" : "off");
-    else
-        logf(
-            "d3d12 multiview: on: the eye atlas (2 x the eye size offered) gets a second slice; root CBV b%u space%u; "
-            "twins on a "
-            "worker (cache %ls); debug image %s",
-            opts.reg, opts.space, cache_dir().c_str(), opts.debugImage ? "on" : "off");
+    logf(
+        "d3d12 multiview: on: the eye atlas (%s) gets a second slice; root CBV b%u space%u; twins on a worker (cache "
+        "%ls); "
+        "debug image %s; enhanced barriers %s, render passes %s on a room texture fail safe",
+        opts.eyeW ? (std::to_string(2 * opts.eyeW) + "x" + std::to_string(opts.eyeH)).c_str()
+                  : "2 x the eye size offered",
+        opts.reg, opts.space, cache_dir().c_str(), opts.debugImage ? "on" : "off",
+        l7 ? "followed" : "not in this runtime", l4 ? "followed" : "not in this runtime");
     return true;
 }
 
@@ -1521,32 +1956,14 @@ bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
     if (!hooked.load() || !d) return false;
     device = d;
     queue = q;
-    Own own;
-    const D3D12_HEAP_PROPERTIES up{D3D12_HEAP_TYPE_UPLOAD};
-    const D3D12_RESOURCE_DESC cd{D3D12_RESOURCE_DIMENSION_BUFFER,
-                                 0,
-                                 kFrames * 2 * kCbvBytes,
-                                 1,
-                                 1,
-                                 1,
-                                 DXGI_FORMAT_UNKNOWN,
-                                 {1, 0},
-                                 D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                                 D3D12_RESOURCE_FLAG_NONE};
     AcquireSRWLockExclusive(&viewLock);
     const bool heaps = view_heaps(d);
     ReleaseSRWLockExclusive(&viewLock);
-    if (!heaps) return false;
-    HRESULT hr = S_OK;
-    if (!constants &&
-        (FAILED(hr = d->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                                nullptr, IID_PPV_ARGS(&constants))) ||
-         FAILED(hr = constants->Map(0, nullptr, reinterpret_cast<void**>(&constantsMapped))))) {
-        logf("d3d12 multiview: our constants buffer refused (0x%08lx): off for this session",
-             static_cast<unsigned long>(hr));
-        constants.Reset();
+    if (!heaps || !ensure_constants(d)) {
+        fail_safe("our view heaps or constants buffer refused at the session");
         return false;
     }
+    sessionOk.store(true, std::memory_order_release);
     logf(
         "d3d12 multiview: session: %llu room texture(s), %llu root signature(s) with our constants, %llu twin(s) so "
         "far",
@@ -1555,7 +1972,34 @@ bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
     return true;
 }
 
+void fail_safe(const char* why) {
+    if (failed.exchange(true)) return;
+    bump(kFailSafe);
+    logf(
+        "d3d12 multiview: off for the rest of the session (fail-safe): %s. Lists record as the game asks from here; "
+        "the room "
+        "slices stay (the game's views address slice 0)",
+        why ? why : "?");
+}
+bool active() {
+    return is_active();
+}
+
 void frame(const Geometry& g) {
+    const uint64_t n = frames.fetch_add(1) + 1;
+    {  // what the debug compose let go 16 frames ago
+        std::lock_guard<std::mutex> lock(debug.graveLock);
+        debug.grave.erase(
+            std::remove_if(debug.grave.begin(), debug.grave.end(), [&](const auto& e) { return e.first <= n; }),
+            debug.grave.end());
+    }
+    std::string why;
+    if (!geometry_usable(g, 1.0, 0.0, &why) || !g.focusW || !g.focusH) {
+        if (say(kSayGeometry, 4))
+            logf("d3d12 multiview: a frame's focus geometry ignored (%s): the last one stays",
+                 why.empty() ? "no focus size" : why.c_str());
+        return;
+    }
     if (!constantsMapped) return;
     const uint32_t next = (frameSlot.load() + 1) % kFrames;
     float rows[kRows * 4];
@@ -1573,6 +2017,12 @@ void frame(const Geometry& g) {
         logf("d3d12 multiview: focus views %ux%u each in slice 1 (box %.0f%% x %.0f%% of the eye%s)", g.focusW,
              g.focusH, g.box * 100, (g.boxY > 0 ? g.boxY : g.box) * 100,
              g.capped ? "; the asked density didn't fit the room: scaled down to fit" : "");
+    if (n == 300 && is_active() && !count(kRoomTextures))
+        logf(
+            "d3d12 multiview: no texture matched the eye atlas (%ux%u, a render target or depth, one layer, made by "
+            "the game) in "
+            "300 frames: no focus views (an in-game upscaler below native renders smaller)",
+            2 * g.eyeW, g.eyeH);
     static uint64_t last[kCounts] = {};
     static ULONGLONG lastTick = 0;
     const ULONGLONG now = GetTickCount64();
@@ -1584,39 +2034,51 @@ void frame(const Geometry& g) {
             c[i] = v - last[i];
             last[i] = v;
         }
+        auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
         logf(
             "d3d12 multiview: last second: %llu stereo pass(es), %llu draws + %llu indirect made twice, %llu stereo "
-            "draws without "
-            "a twin yet, %llu per-eye draws into room targets (eye only), %llu slice-1 clears, %llu narrowed copies; "
-            "twins %llu made "
-            "(%llu from cache) %llu refused in all; debug copies %llu",
-            static_cast<unsigned long long>(c[kStereoPasses]), static_cast<unsigned long long>(c[kDoubledDraws]),
-            static_cast<unsigned long long>(c[kDoubledIndirect]),
-            static_cast<unsigned long long>(c[kStereoDrawsNoTwin]), static_cast<unsigned long long>(c[kPerEyeDraws]),
-            static_cast<unsigned long long>(c[kSliceClears]), static_cast<unsigned long long>(c[kCopiesNarrowed]),
-            static_cast<unsigned long long>(count(kTwinsMade)), static_cast<unsigned long long>(count(kTwinsFromCache)),
-            static_cast<unsigned long long>(count(kTwinsRefused)),
-            static_cast<unsigned long long>(debug.copies.load()));
+            "draws without a "
+            "twin yet, %llu per-eye draws into room targets (eye only), %llu slice-1 clears, %llu barriers mirrored, "
+            "%llu narrowed "
+            "copies; in all: %llu room textures (%llu released), %llu root signatures appended (%llu refused), twins "
+            "%llu made "
+            "(%llu from cache) %llu refused %llu let go, %llu view(s) left single (slots full); debug copies %llu%s",
+            u(c[kStereoPasses]), u(c[kDoubledDraws]), u(c[kDoubledIndirect]), u(c[kStereoDrawsNoTwin]),
+            u(c[kPerEyeDraws]), u(c[kSliceClears]), u(c[kBarriersMirrored]), u(c[kCopiesNarrowed]),
+            u(count(kRoomTextures)), u(count(kRoomsDropped)), u(count(kRootsAppended)), u(count(kRootsRefused)),
+            u(count(kTwinsMade)), u(count(kTwinsFromCache)), u(count(kTwinsRefused)), u(count(kTwinsDropped)),
+            u(count(kViewSlotsFull)), u(debug.copies.load()), failed.load() ? "; OFF (fail-safe)" : "");
     }
 }
 
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
-    if (!opts.debugImage || !device || !queue || !debug.copies.load()) return false;
-    std::lock_guard<std::mutex> lock(debug.lock);
-    if (!debug.raw || !debug.w || !debug_setup()) return false;
+    if (!opts.debugImage || !device || !queue || !debug.copies.load() || !is_active()) return false;
+    std::lock_guard<std::mutex> compose(debug.composeLock);  // (the game's threads never take this one)
+    ComPtr<ID3D12Resource> raw;
+    DXGI_FORMAT format;
+    uint32_t w, h;
+    {
+        std::lock_guard<std::mutex> lock(debug.rawLock);
+        raw = debug.raw;
+        format = debug.rawFormat;
+        w = debug.w;
+        h = debug.h;
+    }
+    if (!raw || !w || !h || !debug_setup()) return false;
     Own own;
-    if (debug.image && (debug.image->GetDesc().Width != debug.w || debug.image->GetDesc().Height != debug.h)) {
-        // (a size change: the old image may still be read by work in flight; wait for ours, then let it go)
-        if (debug.fence->GetCompletedValue() < debug.fenceValue)
-            debug.fence->SetEventOnCompletion(debug.fenceValue, nullptr);
-        debug.image.Reset();
+    // The allocator of three compositions ago: wait for its work (long done at any frame rate), outside every lock the
+    // game's threads take.
+    const uint64_t n = debug.fenceValue;
+    if (n >= 3 && debug.fence->GetCompletedValue() < n - 2) debug.fence->SetEventOnCompletion(n - 2, nullptr);
+    if (debug.image && (debug.image->GetDesc().Width != w || debug.image->GetDesc().Height != h)) {
+        bury(std::move(debug.image));  // (the compositor may still read it this frame)
     }
     if (!debug.image) {
         const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
         const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                     0,
-                                    debug.w,
-                                    debug.h,
+                                    w,
+                                    h,
                                     1,
                                     1,
                                     DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1632,27 +2094,23 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
             "tonemapped by us)");
     }
     const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_CPU_DESCRIPTOR_HANDLE h = debug.heap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE hd = debug.heap->GetCPUDescriptorHandleForHeapStart();
     D3D12_SHADER_RESOURCE_VIEW_DESC s{};
-    s.Format = readable(debug.rawFormat);
+    s.Format = readable(format);
     s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     s.Texture2D.MipLevels = 1;
-    srvOriginal(device.Get(), debug.raw.Get(), &s, h);
-    h.ptr += step;
+    srvOriginal(device.Get(), raw.Get(), &s, hd);
+    hd.ptr += step;
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    uavOriginal(device.Get(), debug.image.Get(), nullptr, &u, h);
-    // The allocator of three frames ago: wait for its work (it is long done at any frame rate).
-    const uint64_t n = debug.fenceValue;
-    if (n >= 3 && debug.fence->GetCompletedValue() < n - 2) debug.fence->SetEventOnCompletion(n - 2, nullptr);
+    uavOriginal(device.Get(), debug.image.Get(), nullptr, &u, hd);
     ID3D12CommandAllocator* a = debug.allocators[n % 3].Get();
     a->Reset();
     debug.list->Reset(a, debug.pso.Get());
     D3D12_RESOURCE_BARRIER b[2] = {};
-    b[0].Transition = {debug.raw.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST,
-                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    b[0].Transition = {raw.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
     b[1].Transition = {debug.image.Get(), 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
     barrierOriginal(debug.list.Get(), 2, b);
@@ -1660,7 +2118,7 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     debug.list->SetDescriptorHeaps(1, heaps);
     debug.list->SetComputeRootSignature(debug.root.Get());
     debug.list->SetComputeRootDescriptorTable(0, debug.heap->GetGPUDescriptorHandleForHeapStart());
-    debug.list->Dispatch((debug.w + 7) / 8, (debug.h + 7) / 8, 1);
+    debug.list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
     std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
     std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
     barrierOriginal(debug.list.Get(), 2, b);
@@ -1670,13 +2128,18 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     queue->Signal(debug.fence.Get(), ++debug.fenceValue);
     image = debug.image.Get();
     state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    if (++debug.composed == 1) logf("d3d12 multiview: debug: first focus image composed (%ux%u)", debug.w, debug.h);
+    if (++debug.composed == 1) logf("d3d12 multiview: debug: first focus image composed (%ux%u)", w, h);
     return true;
 }
 
 void frame_from(Geometry g, double scale, double scaleY) {
     eye_size(g.eyeW, g.eyeH);
-    if (!g.eyeW || !g.eyeH) return;
+    std::string why;
+    if (!geometry_usable(g, scale, scaleY, &why)) {
+        if (say(kSayGeometry, 4))
+            logf("d3d12 multiview: a frame's focus geometry ignored (%s): the last one stays", why.c_str());
+        return;
+    }
     focus_size(g, scale, scaleY);
     frame(g);
 }
