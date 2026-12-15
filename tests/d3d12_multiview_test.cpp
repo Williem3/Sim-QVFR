@@ -908,7 +908,15 @@ bool service_checks() {
     }
 
     // The control: one viewport (no stereo pass): nothing doubled, slice 1 only cleared, the check fails as it must.
+    // With the census on, that draw into the room targets is in the room census (F1b's list of passes to cover).
+    mv::set_switches(true, true, true);
+    const uint64_t perEye0 = mv::count(mv::kPerEyeDraws);
     record(false);
+    mv::RoomCensusRow row;
+    const bool listed = mv::room_census_first(row) && row.draws >= 1 && row.viewports == 1 && row.colourTargets == 1;
+    mv::set_switches(true, true, false);
+    check(listed && mv::count(mv::kPerEyeDraws) > perEye0,
+          "room census: a one-viewport draw into the room targets listed by pipeline (1 viewport, 1 colour target)");
     const int wrongCtrl = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
     std::printf("d3d12 multiview gate F1a control: one-viewport pass, focus pixels wrong=%d doubled=%llu -> %s\n",
                 wrongCtrl, static_cast<unsigned long long>(mv::count(mv::kDoubledDraws)),

@@ -81,6 +81,12 @@ bool running();  // the hooks are in
 // Whether the focus views are complete enough to show (the coverage gate, frame()): false while the stereo passes'
 // draws still wait for twins; debug_image answers nothing then, and the eyes go out without focus views.
 bool focus_ready();
+// The room census's busiest pipeline so far this second (the tests): draws into room targets outside a stereo pass.
+struct RoomCensusRow {
+    uint64_t draws = 0;
+    uint32_t viewports = 0, colourTargets = 0;
+};
+bool room_census_first(RoomCensusRow& out);
 void twin_queue(uint64_t& cachedHits, uint64_t& misses);  // twins queued with their shaders in the disk cache, or not
 void coverage_gate(double share, uint32_t inARow);        // the gate's bar (the tests; default 99.5% for 30 frames)
 bool active();   // a session started and the service hasn't failed safe: twins and focus passes allowed

@@ -178,6 +178,8 @@ enum PipeKind : uint8_t {
     kPipeTwinRefused,
     kPipeNotCopied
 };
+SRWLOCK vsHashLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12PipelineState*, std::pair<uint64_t, uint64_t>> vsHashes;  // census: VS / PS containers' hashes
 SRWLOCK pipeLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12PipelineState*, PipeKind> pipeKinds;
 void set_kind(ID3D12PipelineState* p, PipeKind k) {
@@ -1201,6 +1203,18 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
         return;
     }
     const D3D12_SHADER_BYTECODE vs = stream_shader(job.stream, job.stream.vsAt);
+    if (opts.census) {  // (the room census names pipelines by their shaders: ACE's are unnamed)
+        auto fnv = [](const D3D12_SHADER_BYTECODE& b) {
+            uint64_t h = 14695981039346656037ull;
+            const auto* p = static_cast<const uint8_t*>(b.pShaderBytecode);
+            for (size_t i = 0; p && i < b.BytecodeLength; ++i) h = (h ^ p[i]) * 1099511628211ull;
+            return h;
+        };
+        const std::pair<uint64_t, uint64_t> h{fnv(vs), fnv(stream_shader(job.stream, job.stream.psAt))};
+        AcquireSRWLockExclusive(&vsHashLock);
+        vsHashes[pso] = h;
+        ReleaseSRWLockExclusive(&vsHashLock);
+    }
     if (!is_stereo_vs(vs)) {
         set_kind(pso, kPipeNotStereo);
         return;
@@ -1386,6 +1400,12 @@ struct ListState {
     D3D12_RESOURCE_STATES debugState = D3D12_RESOURCE_STATE_RENDER_TARGET;  // its slice 1's state now (bound: RT)
     uint32_t passFocusDraws = 0;                                            // focus passes drawn in the pass so far
     uint32_t focusSlot = 0;  // the constants' ring slot the pass's focus draws read (its geometry: slotGeometry)
+    // The room census (opts.census): the last viewports and the room targets bound.
+    uint32_t vpCount = 0;
+    D3D12_VIEWPORT vp0{};
+    DXGI_FORMAT roomFormat = DXGI_FORMAT_UNKNOWN;
+    uint8_t roomRts = 0;
+    bool roomDepth = false;
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -1561,6 +1581,85 @@ void census_log() {
     if (rows.size() > shown) logf("d3d12 multiview: census: and %zu more pipeline(s)", rows.size() - shown);
 }
 
+// The room census: draws into room targets outside a stereo pass (per-eye passes, a whole-target post or composite), by
+// pipeline: what F1b's focus post and per-eye passes have to cover. Each second, with the stereo census.
+bool geometry_now(Geometry& g);
+struct RoomDrawEntry {
+    uint64_t draws = 0;
+    uint32_t instancesMin = UINT32_MAX, instancesMax = 0, vpCount = 0;
+    D3D12_VIEWPORT vp0{};
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint8_t rts = 0;
+    bool depth = false;
+};
+SRWLOCK roomCensusLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12PipelineState*, RoomDrawEntry> roomCensus;
+
+void note_room_draw(const ListState& s, uint32_t instances) {
+    AcquireSRWLockExclusive(&roomCensusLock);
+    RoomDrawEntry& e = roomCensus[s.gamePso];
+    ++e.draws;
+    if (instances != UINT32_MAX) {
+        e.instancesMin = std::min(e.instancesMin, instances);
+        e.instancesMax = std::max(e.instancesMax, instances);
+    }
+    e.vpCount = s.vpCount;
+    e.vp0 = s.vp0;
+    e.format = s.roomFormat;
+    e.rts = s.roomRts;
+    e.depth = s.roomDepth;
+    ReleaseSRWLockExclusive(&roomCensusLock);
+}
+
+}  // namespace
+bool room_census_first(RoomCensusRow& out) {
+    AcquireSRWLockShared(&roomCensusLock);
+    bool found = false;
+    for (const auto& [p, e] : roomCensus)
+        if (!found || e.draws > out.draws) {
+            out = {e.draws, e.vpCount, e.rts};
+            found = true;
+        }
+    ReleaseSRWLockShared(&roomCensusLock);
+    return found;
+}
+namespace {
+
+void room_census_log() {
+    std::vector<std::pair<ID3D12PipelineState*, RoomDrawEntry>> rows;
+    AcquireSRWLockExclusive(&roomCensusLock);
+    rows.assign(roomCensus.begin(), roomCensus.end());
+    roomCensus.clear();
+    ReleaseSRWLockExclusive(&roomCensusLock);
+    if (rows.empty()) return;
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.draws > b.second.draws; });
+    Geometry g;
+    const bool known = geometry_now(g);
+    const size_t shown = std::min<size_t>(rows.size(), 16);
+    for (size_t i = 0; i < shown; ++i) {
+        const RoomDrawEntry& e = rows[i].second;
+        std::pair<uint64_t, uint64_t> h{};
+        AcquireSRWLockShared(&vsHashLock);
+        if (const auto it = vsHashes.find(rows[i].first); it != vsHashes.end()) h = it->second;
+        ReleaseSRWLockShared(&vsHashLock);
+        const char* scope = "other";
+        if (known && e.vpCount == 1 && e.vp0.Width >= 2.0f * g.eyeW - 1)
+            scope = "the whole atlas";
+        else if (known && e.vpCount == 1 && std::fabs(e.vp0.Width - g.eyeW) < 1.0f)
+            scope = e.vp0.TopLeftX < 1.0f ? "the left eye" : "the right eye";
+        else if (known && e.vpCount == 1 && e.vp0.Width < g.eyeW)
+            scope = "part of an eye";
+        logf(
+            "d3d12 multiview: room census: pipeline %p vs %016llx ps %016llx: %llu draw(s) (instances %u-%u) into %u "
+            "room colour target(s)%s fmt %d, %u viewport(s), the first %.0f,%.0f %.0fx%.0f (%s): no focus pass",
+            static_cast<void*>(rows[i].first), static_cast<unsigned long long>(h.first),
+            static_cast<unsigned long long>(h.second), static_cast<unsigned long long>(e.draws),
+            e.instancesMin == UINT32_MAX ? 0 : e.instancesMin, e.instancesMax, e.rts, e.depth ? " + room depth" : "",
+            static_cast<int>(e.format), e.vpCount, e.vp0.TopLeftX, e.vp0.TopLeftY, e.vp0.Width, e.vp0.Height, scope);
+    }
+    if (rows.size() > shown) logf("d3d12 multiview: room census: and %zu more pipeline(s)", rows.size() - shown);
+}
+
 // At a draw: the twin in place of the game's pipeline when it may be (a session, not failed safe, our CBV bound for this
 // root signature, the twin ready), the game's own otherwise. True: the twin is bound.
 // The twin for this draw's focus pass, or null. The eye pass always draws with the game's own pipeline: slice 0 is
@@ -1598,6 +1697,8 @@ void STDMETHODCALLTYPE viewportsHook(List* l, UINT n, const D3D12_VIEWPORT* v) {
     ListState& s = state_of(l);
     s.stereo = is_active() && opts.bind && opts.rooms && geometryKnown.load(std::memory_order_acquire) &&
                stereo_viewports(n, v);
+    s.vpCount = n;
+    if (n && v) s.vp0 = v[0];
     if (!s.stereo) return viewportsOriginal(l, n, v);
     s.eyes[0] = v[0];
     s.eyes[1] = v[1];
@@ -1666,6 +1767,12 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
             ++other;
         }
     }
+    if (opts.census) {
+        Room bound{};
+        s.roomFormat = first && room_of(first, &bound) ? bound.format : DXGI_FORMAT_UNKNOWN;
+        s.roomRts = static_cast<uint8_t>(room - (depthRoom ? 1 : 0));
+        s.roomDepth = depthRoom;
+    }
     if (!room) return omOriginal(l, n, rts, single, ds);
     if (other) {  // all or none: render targets of one array size (D3D12 takes the array index for all of them)
         if (say(kSayMixed, 8))
@@ -1707,7 +1814,10 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
 ID3D12PipelineState* before_draw(List*, ListState& s, uint32_t instances) {
     if (ownCalls) return nullptr;
     if (!s.stereo) {
-        if (s.roomTargets) bump(kPerEyeDraws);
+        if (s.roomTargets) {
+            bump(kPerEyeDraws);
+            if (opts.census) note_room_draw(s, instances);
+        }
         return nullptr;
     }
     int kind = 0;
@@ -2620,7 +2730,10 @@ void frame(const Geometry& g) {
                 u(c[kDebugPassesEnded]), static_cast<void*>(debugSource.load()), u(skip[kSkipNotSource]),
                 u(skip[kSkipMsaa]), u(skip[kSkipGeometry]), u(skip[kSkipOff]));
         }
-        if (opts.census) census_log();
+        if (opts.census) {
+            census_log();
+            room_census_log();
+        }
     }
 }
 
