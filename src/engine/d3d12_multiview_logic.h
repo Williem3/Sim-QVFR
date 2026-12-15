@@ -249,6 +249,39 @@ inline void four_views(const Geometry& g, const D3D12_VIEWPORT (&eyes)[2], D3D12
     }
 }
 
+// ---- the coverage gate: focus views shown only once the stereo passes are drawn into them whole ----
+
+// Each frame: the stereo passes' draws made twice (drawn into the focus views) and those still waiting for their twin.
+// Draws that never get one (not a stereo vertex shader, a refused twin or root signature) don't count: they are the
+// game's by design or logged. On after `frames` frames in a row at `share` or more; off at the first frame below it.
+// A frame with no stereo draw (a menu, a loading screen) changes nothing.
+struct CoverageGate {
+    double share = 0.995;
+    uint32_t frames = 30;
+    bool on = false;
+    uint32_t streak = 0;
+    double last = 0;  // the last counted frame's coverage
+    enum class Step { kSame, kOn, kOff };
+    Step step(uint64_t made, uint64_t waiting) {
+        if (made + waiting == 0) return Step::kSame;
+        last = static_cast<double>(made) / static_cast<double>(made + waiting);
+        if (last >= share) {
+            streak = streak < UINT32_MAX ? streak + 1 : streak;
+            if (!on && streak >= frames) {
+                on = true;
+                return Step::kOn;
+            }
+            return Step::kSame;
+        }
+        streak = 0;
+        if (on) {
+            on = false;
+            return Step::kOff;
+        }
+        return Step::kSame;
+    }
+};
+
 // ---- a vertex shader's signature, read from its container's parts (no compiler: runs on the game's threads) ----
 
 // The input and output signature parts (ISG1/OSG1 of DXIL, ISGN/OSGN/OSG5 of DXBC) searched for one system value, by

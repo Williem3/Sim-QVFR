@@ -48,6 +48,10 @@ struct Options {
     // GetDesc narrowing, no view conversion, nothing bound); root: no root signature appended (so no twins).
     bool rooms = true;
     bool root = true;
+    // Twins made from the game's pipeline creations on (disk-cache hits first), on `twinThreads` threads of ours below
+    // normal priority; false: from its first frame on, one thread (as before 2026-12-15).
+    bool twinsEarly = true;
+    uint32_t twinThreads = 3;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -74,6 +78,11 @@ void set_switches(bool secondDraw, bool bind, bool census);
 // The bisect switches (Options::rooms, root), for the creations from now on (the tests).
 void set_touch(bool rooms, bool root);
 bool running();  // the hooks are in
+// Whether the focus views are complete enough to show (the coverage gate, frame()): false while the stereo passes'
+// draws still wait for twins; debug_image answers nothing then, and the eyes go out without focus views.
+bool focus_ready();
+void twin_queue(uint64_t& cachedHits, uint64_t& misses);  // twins queued with their shaders in the disk cache, or not
+void coverage_gate(double share, uint32_t inARow);        // the gate's bar (the tests; default 99.5% for 30 frames)
 bool active();   // a session started and the service hasn't failed safe: twins and focus passes allowed
 // Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room
 // slices stay, the game's views addressing slice 0).
@@ -113,6 +122,7 @@ enum Count : uint32_t {
     kDebugPassesEnded,  // a twinned pass into the debug source ended (its slice 1 copied)
     kCachedGiven,       // the game made a pipeline with its cached blob (D3D12_CACHED_PIPELINE_STATE)
     kCachedRefused,     // ... and D3D12 refused it (a blob made for another desc: the game then compiles it)
+    kFramesHeld,        // frames whose focus views were held back (coverage gate: draws still waiting for twins)
     kCounts
 };
 uint64_t count(Count which);

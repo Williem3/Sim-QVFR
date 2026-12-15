@@ -1062,6 +1062,9 @@ std::mutex jobMutex;
 std::condition_variable jobWake;
 std::deque<Job> jobs;
 std::atomic<bool> workerOn{false};
+std::atomic<uint64_t> poolBusy{0}, poolBusyAtFirstFrame{0};  // our twin threads' working time (QPC ticks)
+std::atomic<ULONGLONG> lastTwinTick{0};
+std::atomic<uint64_t> queuedHits{0}, queuedMisses{0};  // twins queued with their shaders in the disk cache, or not
 
 size_t queue_length() {
     std::lock_guard<std::mutex> lock(jobMutex);
@@ -1070,6 +1073,16 @@ size_t queue_length() {
 
 std::wstring cache_dir() {
     return opts.cacheDir.empty() ? log_directory() + L"\\dxil-cache" : opts.cacheDir;
+}
+
+// Whether a twin's two shaders are in the disk cache already (twin_shaders reads them there: no rewrite).
+bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps) {
+    if (vs.empty()) return false;
+    const D3D12_SHADER_BYTECODE v{vs.data(), vs.size()}, p{ps.data(), ps.size()};
+    const std::wstring stem =
+        cache_dir() + L"\\" + std::filesystem::path(twin_cache_key(v, p, opts.space, opts.reg)).wstring();
+    return GetFileAttributesW((stem + L".vs.dxil").c_str()) != INVALID_FILE_ATTRIBUTES &&
+           GetFileAttributesW((stem + L".ps.dxil").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 void make_twin(Job& job) {
@@ -1121,33 +1134,46 @@ void make_twin(Job& job) {
              s.ps.empty() ? "the game's" : "rewritten");
 }
 
-// The twins are compiled from the game's first frame on, below normal priority: at launch the game makes and loads its
-// own pipelines, and the driver's compiler is shared (F1a's first run: 29 s more to the first frame with ours beside it).
+// Twins are made from the game's pipeline creations on (opts.twinsEarly), beside its own load, on a few threads below
+// normal priority: a twin made from the disk cache is one driver compile, and a game's stereo draws get no focus pass
+// until their twin lands (F1a run 4: twins only from the first frame, one thread: the focus views filled in over 20 s).
+// twinsEarly off: from the first frame on, one thread (run 1: the rewrites beside the game's load cost 29 s).
 void worker_loop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     for (;;) {
         Job job;
         {
             std::unique_lock<std::mutex> lock(jobMutex);
-            jobWake.wait(lock, [] { return !jobs.empty() && frames.load() > 0; });
+            jobWake.wait(lock, [] { return !jobs.empty() && (opts.twinsEarly || frames.load() > 0); });
             job = std::move(jobs.front());
             jobs.pop_front();
         }
+        const int64_t t0 = ticks();
         make_twin(job);
+        poolBusy.fetch_add(static_cast<uint64_t>(ticks() - t0));
+        lastTwinTick.store(GetTickCount64());
         bool drained;
         {
             std::lock_guard<std::mutex> lock(jobMutex);
             drained = jobs.empty();
         }
         if (drained && say(kSayDrained, 8)) {
-            const ULONGLONG t0 = firstFrameTick.load();
+            const ULONGLONG now = GetTickCount64(), s0 = sessionTick.load(), f0 = firstFrameTick.load();
             logf(
-                "d3d12 multiview: twins: the queue is empty, the last twin landed %.1f s after the first frame (%llu "
-                "made, "
-                "%llu from cache, %llu refused in all)",
-                t0 ? (GetTickCount64() - t0) / 1000.0 : -1.0, static_cast<unsigned long long>(count(kTwinsMade)),
+                "d3d12 multiview: twins: the queue is empty, the last twin landed %.1f s after the session (%s%.1f s "
+                "%s the first frame); %llu made (%llu from the disk cache, %llu rewritten), %llu refused in all; "
+                "queued "
+                "%llu with their shaders cached, %llu not; our %u thread(s) busy %.1f s in all (%.1f s before the "
+                "first "
+                "frame)",
+                s0 ? (now - s0) / 1000.0 : -1.0, f0 ? "" : "no first frame yet: ", f0 ? (now - f0) / 1000.0 : 0.0,
+                f0 ? "after" : "before", static_cast<unsigned long long>(count(kTwinsMade)),
                 static_cast<unsigned long long>(count(kTwinsFromCache)),
-                static_cast<unsigned long long>(count(kTwinsRefused)));
+                static_cast<unsigned long long>(count(kTwinsMade) - count(kTwinsFromCache)),
+                static_cast<unsigned long long>(count(kTwinsRefused)),
+                static_cast<unsigned long long>(queuedHits.load()),
+                static_cast<unsigned long long>(queuedMisses.load()), opts.twinsEarly ? opts.twinThreads : 1u,
+                ms(poolBusy.load()) / 1000.0, ms(f0 ? poolBusyAtFirstFrame.load() : poolBusy.load()) / 1000.0);
         }
     }
 }
@@ -1214,10 +1240,22 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
     twins[pso] = twin;
     ReleaseSRWLockExclusive(&twinLock);
     set_kind(pso, kPipeTwin);
+    // Shaders already in the disk cache: queued first (no rewrite, one driver compile each).
+    const bool cached = twin_cached(job.vs, job.ps);
+    (cached ? queuedHits : queuedMisses).fetch_add(1);
     {
         std::lock_guard<std::mutex> lock(jobMutex);
-        jobs.push_back(std::move(job));
-        if (!workerOn.exchange(true)) std::thread(worker_loop).detach();
+        if (cached)
+            jobs.push_front(std::move(job));
+        else
+            jobs.push_back(std::move(job));
+        if (!workerOn.exchange(true)) {
+            const uint32_t n = opts.twinsEarly ? std::clamp<uint32_t>(opts.twinThreads, 1, 8) : 1;
+            for (uint32_t i = 0; i < n; ++i) std::thread(worker_loop).detach();
+            logf("d3d12 multiview: twins: %u thread(s) of ours below normal priority, %s", n,
+                 opts.twinsEarly ? "from the game's pipeline creations on (disk-cache hits first)"
+                                 : "from the game's first frame on (twinsAfterFirstFrame)");
+        }
     }
     jobWake.notify_one();
 }
@@ -2389,6 +2427,33 @@ void log_rects() {
         g.boxY > 0 ? g.boxY : g.box);
 }
 
+// The coverage gate (CoverageGate): last frame's stereo draws made twice against those still waiting for a twin.
+CoverageGate gate;
+std::atomic<bool> focusOn{false};
+void gate_frame() {
+    static uint64_t lastMade = 0, lastWaiting = 0;
+    const uint64_t made = count(kDoubledDraws) + count(kDoubledIndirect), waiting = count(kNoTwinPending);
+    const uint64_t m = made - lastMade, w = waiting - lastWaiting;
+    lastMade = made;
+    lastWaiting = waiting;
+    const CoverageGate::Step step = gate.step(m, w);
+    if (step == CoverageGate::Step::kSame) return;
+    focusOn.store(step == CoverageGate::Step::kOn, std::memory_order_release);
+    const ULONGLONG now = GetTickCount64(), f0 = firstFrameTick.load(), s0 = sessionTick.load();
+    if (step == CoverageGate::Step::kOn)
+        logf(
+            "d3d12 multiview: focus views on: coverage %.2f%% (last frame %llu draws made twice, %llu waiting for a "
+            "twin), %u frames in a row at %.1f%% or more, %.1f s after the first frame (%.1f s after the session)",
+            gate.last * 100, static_cast<unsigned long long>(m), static_cast<unsigned long long>(w), gate.frames,
+            gate.share * 100, f0 ? (now - f0) / 1000.0 : -1.0, s0 ? (now - s0) / 1000.0 : -1.0);
+    else
+        logf(
+            "d3d12 multiview: focus views held back: coverage %.2f%% (%llu draws waiting for a twin: pipelines the "
+            "game "
+            "made since); the eyes go out without focus views until it is %.1f%% again for %u frames",
+            gate.last * 100, static_cast<unsigned long long>(w), gate.share * 100, gate.frames);
+}
+
 // The launch cost of our hooks (HookClock), at the first frame: what they took on the game's threads, and what took the
 // time instead.
 void log_hook_times() {
@@ -2435,15 +2500,17 @@ void frame(const Geometry& g) {
             std::lock_guard<std::mutex> lock(jobMutex);
             queued = jobs.size();
         }
-        jobWake.notify_all();  // (the worker compiles from the first frame on)
+        jobWake.notify_all();  // (twinsEarly off: the worker compiles from the first frame on)
+        poolBusyAtFirstFrame.store(poolBusy.load());
         const ULONGLONG t0 = sessionTick.load();
         logf(
-            "d3d12 multiview: first frame %.1f s after the session; %zu twin(s) queued, compiled from now on (below "
-            "normal "
-            "priority); the game's pipeline library: %llu found, %llu not (compiled by the game), %llu pipelines made, "
+            "d3d12 multiview: first frame %.1f s after the session; %zu twin(s) still queued, %llu made so far (our "
+            "threads busy %.1f s before it); the game's pipeline library: %llu found, %llu not (compiled by the game), "
+            "%llu pipelines made, "
             "%llu "
             "with a cached blob of the game's (%llu refused); second slices %s, root append %s",
-            t0 ? (GetTickCount64() - t0) / 1000.0 : -1.0, queued, static_cast<unsigned long long>(count(kLibraryHits)),
+            t0 ? (GetTickCount64() - t0) / 1000.0 : -1.0, queued, static_cast<unsigned long long>(count(kTwinsMade)),
+            ms(poolBusy.load()) / 1000.0, static_cast<unsigned long long>(count(kLibraryHits)),
             static_cast<unsigned long long>(count(kLibraryMisses)),
             static_cast<unsigned long long>(count(kPipelinesMade)),
             static_cast<unsigned long long>(count(kCachedGiven)),
@@ -2452,6 +2519,7 @@ void frame(const Geometry& g) {
         firstFrameTick.store(GetTickCount64());
         log_hook_times();
     }
+    gate_frame();
     {  // the debug source for the frames from now on: last frame's most drawn first render target
         AcquireSRWLockExclusive(&tallyLock);
         ID3D12Resource* best = nullptr;  // the most colour-like format, then the most focus passes
@@ -2558,6 +2626,10 @@ void frame(const Geometry& g) {
 
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     if (!opts.debugImage || !device || !queue || !debug.copies.load() || !is_active()) return false;
+    if (!focus_ready()) {  // (half the scene drawn into the focus views: the eyes alone instead)
+        bump(kFramesHeld);
+        return false;
+    }
     std::lock_guard<std::mutex> compose(debug.composeLock);  // (the game's threads never take this one)
     ComPtr<ID3D12Resource> raw;
     DXGI_FORMAT format;
@@ -2716,6 +2788,17 @@ void set_touch(bool roomsOn, bool rootOn) {
 
 bool running() {
     return hooked.load();
+}
+bool focus_ready() {
+    return focusOn.load(std::memory_order_acquire);
+}
+void twin_queue(uint64_t& cachedHits, uint64_t& misses) {
+    cachedHits = queuedHits.load();
+    misses = queuedMisses.load();
+}
+void coverage_gate(double share, uint32_t inARow) {
+    gate.share = share;
+    gate.frames = inARow;
 }
 uint64_t count(Count which) {
     return which < kCounts ? counts[which].load(std::memory_order_relaxed) : 0;

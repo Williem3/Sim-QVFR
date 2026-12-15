@@ -3132,6 +3132,15 @@ void d3d12_multiview_append() {
     const simqvfr::mv12::Options o = simqvfr::mod_api::mv12_start_options(&start);
     check(o.eyeW == 2076 && o.eyeH == 1667 && !o.debugImage,
           "d3d12_multiview: a start cut before debugImage: no debug image");
+    // twinsAfterFirstFrame / twinThreads (appended 2026-12-15): cut before them, twins from creation on, 3 threads.
+    SqvfrD3D12MultiViewStart later{sizeof(SqvfrD3D12MultiViewStart)};
+    later.twinsAfterFirstFrame = 1;
+    later.twinThreads = 6;
+    const simqvfr::mv12::Options full = simqvfr::mod_api::mv12_start_options(&later);
+    later.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, twinsAfterFirstFrame));
+    const simqvfr::mv12::Options cut = simqvfr::mod_api::mv12_start_options(&later);
+    check(!full.twinsEarly && full.twinThreads == 6 && cut.twinsEarly && cut.twinThreads == 3,
+          "d3d12_multiview: a start cut before twinsAfterFirstFrame: twins from creation on, on 3 threads");
     SqvfrD3D12MultiViewFrame frame{sizeof(SqvfrD3D12MultiViewFrame), 0.23, 0.2, {{0.1f, 0}, {-0.1f, 0}}, 2.75, 2.5};
     frame.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewFrame, scale));
     simqvfr::mv12::Geometry g;

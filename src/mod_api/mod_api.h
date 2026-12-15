@@ -502,6 +502,11 @@ typedef struct SqvfrD3D12MultiViewStart {
     /* Bisect switches (0, the default, keeps each on): */
     int32_t noRooms; /* 1: no second slices (no GetDesc narrowing, no view conversion, nothing bound) */
     int32_t noRoot;  /* 1: no root signature appended (so no twins) */
+    /* Appended to ABI 1 (2026-12-15): twins are made from the game's pipeline creations on (cache hits first), on
+     * `twinThreads` threads of the core's (0: 3) below normal priority. 1 in twinsAfterFirstFrame: from the game's first
+     * frame on, on one thread (an A/B of the launch time). */
+    int32_t twinsAfterFirstFrame;
+    uint32_t twinThreads;
 } SqvfrD3D12MultiViewStart;
 
 /* The focus views for the frames recorded from now on (each xrEndFrame). */
@@ -565,7 +570,10 @@ enum {
     SQVFR_MV12_PIPELINES_MADE = 26,
     SQVFR_MV12_DEBUG_PASSES_ENDED = 27,
     SQVFR_MV12_CACHED_GIVEN = 28,
-    SQVFR_MV12_CACHED_REFUSED = 29
+    SQVFR_MV12_CACHED_REFUSED = 29,
+    /* Appended to ABI 1 (2026-12-15): frames whose focus views were held back (the stereo passes' draws still waiting
+     * for twins: debug_image answered nothing, the eyes went out without focus views). */
+    SQVFR_MV12_FRAMES_HELD = 30
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */

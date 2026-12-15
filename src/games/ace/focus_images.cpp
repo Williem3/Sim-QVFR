@@ -152,15 +152,14 @@ public:
             const SqvfrD3D12MultiView* t = multiview_table();
             // A/B switches for a test run: ace_multiview_second_draw=0 (no focus pass), ace_multiview_bind=0 (the room
             // never bound); ace_multiview_census=1: each second, the stereo passes' draws without a twin by pipeline.
-            SqvfrD3D12MultiViewStart start{sizeof(SqvfrD3D12MultiViewStart),
-                                           0,
-                                           0,
-                                           read_uint(ini, L"ace_multiview_debug", 0) != 0,
-                                           read_uint(ini, L"ace_multiview_second_draw", 1) == 0,
-                                           read_uint(ini, L"ace_multiview_bind", 1) == 0,
-                                           read_uint(ini, L"ace_multiview_census", 0) != 0,
-                                           read_uint(ini, L"ace_multiview_rooms", 1) == 0,
-                                           read_uint(ini, L"ace_multiview_root", 1) == 0};
+            SqvfrD3D12MultiViewStart start{
+                sizeof(SqvfrD3D12MultiViewStart), 0, 0, read_uint(ini, L"ace_multiview_debug", 0) != 0,
+                read_uint(ini, L"ace_multiview_second_draw", 1) == 0, read_uint(ini, L"ace_multiview_bind", 1) == 0,
+                read_uint(ini, L"ace_multiview_census", 0) != 0, read_uint(ini, L"ace_multiview_rooms", 1) == 0,
+                read_uint(ini, L"ace_multiview_root", 1) == 0,
+                // A/B of the launch: twins from ACE's first frame on, one thread (as run 4)
+                read_uint(ini, L"ace_multiview_twins_after_first_frame", 0) != 0,
+                read_uint(ini, L"ace_multiview_twin_threads", 0)};
             if (!t) {
                 simqvfr::log_line(
                     "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");

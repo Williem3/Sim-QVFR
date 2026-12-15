@@ -180,6 +180,36 @@ void logic_checks() {
     check(refused && c.why.find("999") != std::string::npos,
           ("stream copy: an unknown subobject refuses: " + c.why).c_str());
 
+    // The coverage gate, as F1a run 4's launch went: twins landing over 20 s (1179 draws waiting, then fewer).
+    {
+        mv::CoverageGate gate;  // 99.5% for 30 frames
+        bool early = false;
+        early |= gate.step(0, 0) != mv::CoverageGate::Step::kSame || gate.on;  // a menu: nothing
+        early |= gate.step(0, 1179) != mv::CoverageGate::Step::kSame || gate.on;
+        early |= gate.step(5000, 26000) != mv::CoverageGate::Step::kSame || gate.on;
+        for (int i = 0; i < 29; ++i) early |= gate.step(30000, 100) != mv::CoverageGate::Step::kSame;  // 99.67%
+        early |= gate.on || gate.step(0, 0) != mv::CoverageGate::Step::kSame;  // a loading screen: streak kept
+        const bool opened = gate.step(30000, 0) == mv::CoverageGate::Step::kOn && gate.on;
+        const bool dropped = gate.step(30000, 400) == mv::CoverageGate::Step::kOff && !gate.on;  // 98.7%: new pipelines
+        bool reopened = true;
+        for (int i = 0; i < 29; ++i) reopened &= gate.step(30000, 0) == mv::CoverageGate::Step::kSame;
+        reopened &= gate.step(30000, 0) == mv::CoverageGate::Step::kOn;
+        const bool gated = !early && opened && dropped && reopened;
+        check(gated,
+              "coverage gate: off while twins land, on after 30 covered frames, off when draws wait again, back on");
+        std::printf("d3d12 multiview gate F1a coverage: early=%d opened=%d dropped=%d reopened=%d -> %s\n",
+                    early ? 1 : 0, opened ? 1 : 0, dropped ? 1 : 0, reopened ? 1 : 0,
+                    gated ? "PASS" : "CHECK (see the FAIL lines)");
+        // Control: run 4's first frames (no twin for most stereo draws) through a gate of no bar show the focus views
+        // at once, half built.
+        mv::CoverageGate none;
+        none.share = 0;
+        none.frames = 1;
+        const bool shown = none.step(0, 1179) == mv::CoverageGate::Step::kOn;
+        std::printf("d3d12 multiview gate F1a coverage control: no bar, 0 of 1179 draws covered: %s -> %s\n",
+                    shown ? "shown" : "held", shown ? "FAIL as it must" : "CHECK (the control didn't fail)");
+    }
+
     // The launch verdict (F1a run 3's D launch: 32 s to the first frame, 1084 pipelines).
     check(mv::launch_verdict(5000, 1000, 32000) == mv::LaunchVerdict::kOurs, "launch: ours past a tenth: ours");
     check(mv::launch_verdict(50, 25000, 32000) == mv::LaunchVerdict::kPipelinesCompiled,
@@ -571,13 +601,16 @@ bool service_checks() {
     pd.SampleDesc.Count = 1;
     ComPtr<ID3D12PipelineState> pso;
     r.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
-    // The worker compiles from the game's first frame on: one frame (no geometry yet: ignored, but counted).
-    mv::frame(mv::Geometry{});
+    // Twins are made from the game's pipeline creations on (no frame yet: a game's launch), its shaders a cache miss.
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) == 0 && std::chrono::steady_clock::now() < until)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    check(pso && mv::count(mv::kTwinsMade) == 1,
-          "service: the stereo pipeline's twin made by the worker (dxil_rewrite, validated)");
+    uint64_t hits = 0, misses = 0;
+    mv::twin_queue(hits, misses);
+    check(pso && mv::count(mv::kTwinsMade) == 1 && hits == 0 && misses == 1,
+          "service: the stereo pipeline's twin made before any frame (a cache miss: dxil_rewrite, validated)");
+    // The game's first frame (no geometry yet: ignored, but counted).
+    mv::frame(mv::Geometry{});
 
     // The game's eye-atlas colour and depth: the room slice, GetDesc still one.
     const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
@@ -741,9 +774,17 @@ bool service_checks() {
     check(mv::count(mv::kTwinBinds) == mv::count(mv::kDoubledDraws),
           "service: the twin bound only for the focus pass (the eye pass draws with the game's own pipeline)");
 
-    // The debug compose: our image of both focus views, tonemapped (sqrt(c / (1 + c))) from slice 1.
+    // The coverage gate: no focus image until the stereo draws are covered for its frames in a row (here one).
     ID3D12Resource* image = nullptr;
     D3D12_RESOURCE_STATES imageState{};
+    const uint64_t heldBefore = mv::count(mv::kFramesHeld);
+    const bool held =
+        !mv::debug_image(image, imageState) && !mv::focus_ready() && mv::count(mv::kFramesHeld) == heldBefore + 1;
+    mv::coverage_gate(0.995, 1);
+    mv::frame_from(g, 1.0, 0);  // the frame that drew it: 1 draw made twice, none waiting
+    check(held && mv::focus_ready(),
+          "coverage gate: held back before the frame that covered the stereo draws, on after");
+    // The debug compose: our image of both focus views, tonemapped (sqrt(c / (1 + c))) from slice 1.
     bool debugOk = mv::debug_image(image, imageState) && image && image->GetDesc().Width == 2 * used.focusW &&
                    image->GetDesc().Height == used.focusH;
     int wrongDebug = -1;
@@ -897,6 +938,10 @@ bool service_checks() {
         const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (mv::count(mv::kTwinsMade) < 2 && std::chrono::steady_clock::now() < by)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        uint64_t hitsAgain = 0, missesAgain = 0;
+        mv::twin_queue(hitsAgain, missesAgain);
+        check(hitsAgain == 1 && missesAgain == 1,
+              "twin cache: the same shaders made again are queued as a disk-cache hit (first in the queue)");
         const uint64_t before = mv::count(mv::kTwinsDropped);
         again.Reset();
         check(mv::count(mv::kTwinsMade) == 2 && mv::count(mv::kTwinsFromCache) >= 1 &&

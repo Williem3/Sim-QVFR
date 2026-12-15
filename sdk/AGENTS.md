@@ -241,7 +241,12 @@ pass and switches them in. What each side does:
   through views of both slices, a clear clears slice 1 too, and each draw (and each `ExecuteIndirect`) under a twin is
   made a second time with the twin bound and the focus flag set (the eye pass always draws with the game's own
   pipeline, so the eyes are exactly the game's): the game's arguments, instance counts and input layouts are unchanged.
-  Twins compile from the game's first frame on, below normal priority. `SqvfrD3D12MultiViewStart`'s `noSecondDraw` and
+  Twins are made from the game's pipeline creations on, beside its load, on 3 threads of the core's below normal
+  priority (`twinThreads`), those whose shaders are in the disk cache first; `twinsAfterFirstFrame` 1 makes them from the
+  first frame on, on one thread (both appended 2026-12-15). **Coverage gate:** `debug_image` answers nothing (the eyes
+  go out without focus views, `SQVFR_MV12_FRAMES_HELD` counts the frames) until 99.5% of the stereo passes' draws were
+  drawn into the focus views for 30 frames in a row (draws that never get a twin don't count); it drops back when draws
+  wait for twins again. Lines: `d3d12 multiview: focus views on: coverage ...` and `... focus views held back: ...`. `SqvfrD3D12MultiViewStart`'s `noSecondDraw` and
   `noBind` turn the focus pass or the room's binding off for an A/B run; `census` logs, each second, the stereo passes'
   draws that got no focus pass, by pipeline and reason (`SQVFR_MV12_NO_TWIN_*` count them) `noRooms` (no second slices) and `noRoot`
   (no root signature appended, no twins) are bisect switches; with both the service touches nothing of the game's.

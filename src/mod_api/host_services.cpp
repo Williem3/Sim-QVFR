@@ -6,6 +6,7 @@
 
 #include <d3d11.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -884,6 +885,8 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     o.census = st.census != 0;
     o.rooms = st.noRooms == 0;
     o.root = st.noRoot == 0;
+    o.twinsEarly = st.twinsAfterFirstFrame == 0;
+    o.twinThreads = st.twinThreads ? std::min<uint32_t>(st.twinThreads, 8) : 3;
     return o;
 }
 bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, double& scale, double& scaleY,
@@ -958,7 +961,8 @@ int32_t mv12_debug_frame(SqvfrD3D12MultiViewFrame* out) {
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_CACHED_REFUSED} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FRAMES_HELD} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_CACHED_REFUSED} == int{mv12::kCachedRefused} &&
                   int{SQVFR_MV12_LIBRARY_MISSES} == int{mv12::kLibraryMisses},
               "the ABI's SQVFR_MV12_* counters are mv12::Count's, in order");
 uint64_t mv12_count(uint32_t which) {
