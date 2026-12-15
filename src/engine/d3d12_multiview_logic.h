@@ -1,0 +1,362 @@
+// The D3D12 multi-view service's pure parts (d3d12_multiview.h), checked offline (tests/d3d12_multiview_test.cpp):
+// which textures get a room slice, the focus views' sizes and places in that slice, the remap constants the rewritten
+// shaders read (dxil_rewrite.h's rows), the four viewports of a stereo pass, and the deep copy of a pipeline stream.
+#pragma once
+
+#include <d3d12.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace simqvfr::mv12 {
+
+// The remap constants' rows (dxil_rewrite.h kRemapRows): 0-5 as there, row 6.x the focus flag (1 in the focus pass).
+inline constexpr uint32_t kRows = 7;
+inline constexpr uint32_t kCbvBytes = 256;  // one constant buffer view of them, aligned as D3D12 asks
+
+// ---- the room: an eye-atlas texture made with a second array slice ----
+
+enum class RoomVerdict { kRoom, kNotTexture2D, kNotAtlasSize, kNotTarget, kArray, kPlanar };
+
+inline bool planar_format(
+    DXGI_FORMAT f) {  // depth-stencil formats with a stencil plane: their subresource indices move
+    switch (f) {
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        case DXGI_FORMAT_NV12:
+        case DXGI_FORMAT_P010:
+        case DXGI_FORMAT_P016:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// A creation gets the room when it is the eye atlas (both eyes side by side: 2 x eyeW by eyeH) that the stereo passes
+// draw into: 2D, one layer, a render target or depth, no stencil plane (one layer more would move its plane's indices).
+inline RoomVerdict room_verdict(const D3D12_RESOURCE_DESC& d, uint32_t atlasW, uint32_t atlasH) {
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return RoomVerdict::kNotTexture2D;
+    if (d.Width != atlasW || d.Height != atlasH || !atlasW) return RoomVerdict::kNotAtlasSize;
+    if (!(d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+        return RoomVerdict::kNotTarget;
+    if (d.DepthOrArraySize != 1) return RoomVerdict::kArray;
+    if (planar_format(d.Format)) return RoomVerdict::kPlanar;
+    return RoomVerdict::kRoom;
+}
+
+inline const char* room_verdict_name(RoomVerdict v) {
+    switch (v) {
+        case RoomVerdict::kRoom:
+            return "room";
+        case RoomVerdict::kNotTexture2D:
+            return "not a 2D texture";
+        case RoomVerdict::kNotAtlasSize:
+            return "not the eye atlas size";
+        case RoomVerdict::kNotTarget:
+            return "not a render target or depth";
+        case RoomVerdict::kArray:
+            return "an array already";
+        case RoomVerdict::kPlanar:
+            return "a stencil plane (its plane's indices would move)";
+    }
+    return "?";
+}
+
+// ---- the focus views: sizes, places, constants ----
+
+struct Geometry {
+    uint32_t eyeW = 0, eyeH = 0;      // one eye of the atlas
+    double box = 0, boxY = 0;         // the focus box's half extent in each eye's NDC
+    float centre[2][2] = {};          // each eye's box centre in its NDC (x right, y up)
+    uint32_t focusW = 0, focusH = 0;  // one focus view
+    bool capped = false;              // the asked size didn't fit the room (focus_size)
+};
+
+// The focus view's size: the box at `scale` focus pixels per eye pixel, each way (even, at least 16), within the room
+// (the second slice is the atlas: two focus views side by side need 2 x focusW <= 2 x eyeW and focusH <= eyeH). A size
+// that doesn't fit is scaled down whole (aspect kept) and `capped` set (the caller logs it: never a silent cap).
+inline void focus_size(Geometry& g, double scale, double scaleY) {
+    if (scaleY <= 0) scaleY = scale;
+    const double boxY = g.boxY > 0 ? g.boxY : g.box;
+    double w = g.eyeW * g.box * scale, h = g.eyeH * boxY * scaleY;
+    g.capped = false;
+    const double fit = std::min(w > g.eyeW ? g.eyeW / w : 1.0, h > g.eyeH ? g.eyeH / h : 1.0);
+    if (fit < 1.0) {
+        w *= fit;
+        h *= fit;
+        g.capped = true;
+    }
+    auto even = [](double v) { return std::max<uint32_t>(16, static_cast<uint32_t>(v) & ~1u); };
+    g.focusW = std::min(even(w), g.eyeW & ~1u);
+    g.focusH = std::min(even(h), g.eyeH & ~1u);
+}
+
+// Focus view `eye` in the second slice: side by side from its top-left.
+inline D3D12_VIEWPORT focus_viewport(const Geometry& g, int eye, float minDepth = 0, float maxDepth = 1) {
+    return {static_cast<float>(eye * g.focusW), 0.0f,     static_cast<float>(g.focusW),
+            static_cast<float>(g.focusH),       minDepth, maxDepth};
+}
+
+// The constants for one pass (dxil_rewrite.h rows; 4 floats a row), `focus` the flag of row 6:
+//  rows 0/1: each eye's clip remap (scale.xy, offset.xy): the focus view sees NDC' = (NDC - centre) / box;
+//  rows 2-5: each focus view's pixel map back to its eye's pixels in the atlas (focusOrigin.xy, eyeOrigin.xy; inv.xy).
+inline void remap_rows(const Geometry& g, bool focus, float (&rows)[kRows * 4]) {
+    std::memset(rows, 0, sizeof(rows));
+    const double bx = g.box, by = g.boxY > 0 ? g.boxY : g.box;
+    for (int e = 0; e < 2; ++e) {
+        const double cx = g.centre[e][0], cy = g.centre[e][1];
+        float* clip = rows + 4 * e;
+        clip[0] = static_cast<float>(1.0 / bx);
+        clip[1] = static_cast<float>(1.0 / by);
+        clip[2] = static_cast<float>(-cx / bx);
+        clip[3] = static_cast<float>(-cy / by);
+        const D3D12_VIEWPORT v = focus_viewport(g, e);
+        float* map = rows + 8 + 8 * e;
+        map[0] = v.TopLeftX;
+        map[1] = v.TopLeftY;
+        map[2] = static_cast<float>(e * g.eyeW + g.eyeW / 2.0 * (cx + 1 - bx));
+        map[3] = static_cast<float>(g.eyeH / 2.0 * (1 - cy - by));
+        map[4] = static_cast<float>(g.eyeW * bx / v.Width);
+        map[5] = static_cast<float>(g.eyeH * by / v.Height);
+    }
+    rows[24] = focus ? 1.0f : 0.0f;
+}
+
+// ACE-style single-pass stereo: two viewports of one size side by side from the target's left (an eye each).
+inline bool stereo_viewports(uint32_t n, const D3D12_VIEWPORT* v) {
+    return n == 2 && v && v[0].TopLeftX == 0 && v[0].TopLeftY == 0 && v[1].TopLeftY == 0 && v[0].Width == v[1].Width &&
+           v[0].Height == v[1].Height && v[1].TopLeftX == v[0].Width && v[0].Width >= 64;
+}
+
+// The four viewports and scissors of a stereo pass: the game's two, then the focus views (in the second slice).
+inline void four_views(const Geometry& g, const D3D12_VIEWPORT (&eyes)[2], D3D12_VIEWPORT (&out)[4],
+                       D3D12_RECT (&rects)[4],
+                       const D3D12_RECT* eyeRects /* the game's two scissors, or null: the viewports' */) {
+    for (int i = 0; i < 2; ++i) {
+        out[i] = eyes[i];
+        out[2 + i] = focus_viewport(g, i, eyes[i].MinDepth, eyes[i].MaxDepth);
+        rects[i] = eyeRects ? eyeRects[i]
+                            : D3D12_RECT{static_cast<LONG>(eyes[i].TopLeftX), static_cast<LONG>(eyes[i].TopLeftY),
+                                         static_cast<LONG>(eyes[i].TopLeftX + eyes[i].Width),
+                                         static_cast<LONG>(eyes[i].TopLeftY + eyes[i].Height)};
+        rects[2 + i] = {static_cast<LONG>(out[2 + i].TopLeftX), 0,
+                        static_cast<LONG>(out[2 + i].TopLeftX + out[2 + i].Width),
+                        static_cast<LONG>(out[2 + i].Height)};
+    }
+}
+
+// ---- a pipeline stream, copied deep (the twin is made later, on our worker) ----
+
+// The stream's bytes with every pointer it holds copied into `store` (input layout and its names, stream output,
+// view instancing) and the cached blob dropped; the VS / PS subobjects' places noted so the twin's shaders go in.
+// False with `why` on a subobject type it doesn't know (its size isn't known: nothing after it can be found).
+struct StreamCopy {
+    std::vector<uint8_t> bytes;
+    std::vector<std::vector<uint8_t>> store;  // the copied arrays and strings (the stream points into them)
+    size_t vsAt = SIZE_MAX, psAt = SIZE_MAX, layoutAt = SIZE_MAX, rootAt = SIZE_MAX;
+    std::string why;
+};
+
+inline const void* keep(StreamCopy& c, const void* p, size_t size) {
+    if (!p || !size) return nullptr;
+    c.store.emplace_back(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + size);
+    return c.store.back().data();
+}
+
+inline bool copy_layout(StreamCopy& c, D3D12_INPUT_LAYOUT_DESC& l) {
+    if (!l.NumElements || !l.pInputElementDescs) return true;
+    std::vector<D3D12_INPUT_ELEMENT_DESC> e(l.pInputElementDescs, l.pInputElementDescs + l.NumElements);
+    for (auto& x : e)
+        if (x.SemanticName)
+            x.SemanticName = static_cast<const char*>(keep(c, x.SemanticName, std::strlen(x.SemanticName) + 1));
+    l.pInputElementDescs = static_cast<const D3D12_INPUT_ELEMENT_DESC*>(keep(c, e.data(), e.size() * sizeof(e[0])));
+    return true;
+}
+
+inline bool copy_stream(const void* stream, size_t total, StreamCopy& c) {
+    c = {};
+    if (!stream || !total) {
+        c.why = "an empty stream";
+        return false;
+    }
+    c.bytes.assign(static_cast<const uint8_t*>(stream), static_cast<const uint8_t*>(stream) + total);
+    // (the store holds every copied array: reserve so no reallocation moves the vector of vectors' heads; each
+    // element's own buffer never moves)
+    c.store.reserve(256);
+    auto up = [](size_t v, size_t a) { return (v + a - 1) / a * a; };
+    size_t at = 0;
+    uint8_t* p = c.bytes.data();
+    while (at + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= total) {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        std::memcpy(&type, p + at, sizeof(type));
+        size_t size = 0, align = 0;
+        switch (type) {
+#define SQ_SUB(t, T)                              \
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_##t: \
+        size = sizeof(T);                         \
+        align = alignof(T);                       \
+        break;
+            SQ_SUB(ROOT_SIGNATURE, ID3D12RootSignature*)
+            SQ_SUB(VS, D3D12_SHADER_BYTECODE)
+            SQ_SUB(PS, D3D12_SHADER_BYTECODE) SQ_SUB(DS, D3D12_SHADER_BYTECODE) SQ_SUB(HS, D3D12_SHADER_BYTECODE)
+                SQ_SUB(GS, D3D12_SHADER_BYTECODE) SQ_SUB(CS, D3D12_SHADER_BYTECODE) SQ_SUB(
+                    STREAM_OUTPUT, D3D12_STREAM_OUTPUT_DESC) SQ_SUB(BLEND, D3D12_BLEND_DESC) SQ_SUB(SAMPLE_MASK, UINT)
+                    SQ_SUB(RASTERIZER, D3D12_RASTERIZER_DESC) SQ_SUB(DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC)
+                        SQ_SUB(INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC)
+                            SQ_SUB(IB_STRIP_CUT_VALUE, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE)
+                                SQ_SUB(PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE)
+                                    SQ_SUB(RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY)
+                                        SQ_SUB(DEPTH_STENCIL_FORMAT, DXGI_FORMAT) SQ_SUB(SAMPLE_DESC, DXGI_SAMPLE_DESC)
+                                            SQ_SUB(NODE_MASK, UINT) SQ_SUB(CACHED_PSO, D3D12_CACHED_PIPELINE_STATE)
+                                                SQ_SUB(FLAGS, D3D12_PIPELINE_STATE_FLAGS)
+                                                    SQ_SUB(DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1)
+                                                        SQ_SUB(VIEW_INSTANCING, D3D12_VIEW_INSTANCING_DESC)
+                                                            SQ_SUB(AS, D3D12_SHADER_BYTECODE)
+                                                                SQ_SUB(MS, D3D12_SHADER_BYTECODE)
+                                                                    SQ_SUB(DEPTH_STENCIL2, D3D12_DEPTH_STENCIL_DESC2)
+                                                                        SQ_SUB(RASTERIZER1, D3D12_RASTERIZER_DESC1)
+                                                                            SQ_SUB(RASTERIZER2, D3D12_RASTERIZER_DESC2)
+#undef SQ_SUB
+                                                                                default : c.why =
+                "a stream subobject of type " + std::to_string(static_cast<int>(type)) + " this build doesn't know";
+            return false;
+        }
+        const size_t inner = up(at + sizeof(type), align);
+        if (inner + size > total) {
+            c.why = "a stream cut short";
+            return false;
+        }
+        uint8_t* s = p + inner;
+        switch (type) {
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+                c.vsAt = inner;
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+                c.psAt = inner;
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
+                c.rootAt = inner;
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: {
+                c.layoutAt = inner;
+                D3D12_INPUT_LAYOUT_DESC l;
+                std::memcpy(&l, s, sizeof(l));
+                copy_layout(c, l);
+                std::memcpy(s, &l, sizeof(l));
+                break;
+            }
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: {
+                D3D12_STREAM_OUTPUT_DESC so;
+                std::memcpy(&so, s, sizeof(so));
+                if (so.NumEntries) {
+                    std::vector<D3D12_SO_DECLARATION_ENTRY> e(so.pSODeclaration, so.pSODeclaration + so.NumEntries);
+                    for (auto& x : e)
+                        if (x.SemanticName)
+                            x.SemanticName =
+                                static_cast<const char*>(keep(c, x.SemanticName, std::strlen(x.SemanticName) + 1));
+                    so.pSODeclaration =
+                        static_cast<const D3D12_SO_DECLARATION_ENTRY*>(keep(c, e.data(), e.size() * sizeof(e[0])));
+                }
+                so.pBufferStrides = static_cast<const UINT*>(keep(c, so.pBufferStrides, so.NumStrides * sizeof(UINT)));
+                std::memcpy(s, &so, sizeof(so));
+                break;
+            }
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: {
+                D3D12_VIEW_INSTANCING_DESC vi;
+                std::memcpy(&vi, s, sizeof(vi));
+                vi.pViewInstanceLocations = static_cast<const D3D12_VIEW_INSTANCE_LOCATION*>(
+                    keep(c, vi.pViewInstanceLocations, vi.ViewInstanceCount * sizeof(D3D12_VIEW_INSTANCE_LOCATION)));
+                std::memcpy(s, &vi, sizeof(vi));
+                break;
+            }
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: {
+                const D3D12_CACHED_PIPELINE_STATE none{};
+                std::memcpy(s, &none, sizeof(none));  // the game's cache holds its own pipeline, not the twin
+                break;
+            }
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: {
+                D3D12_SHADER_BYTECODE b;
+                std::memcpy(&b, s, sizeof(b));
+                if (b.pShaderBytecode && b.BytecodeLength) {
+                    c.why = "a stage other than VS / PS";  // (only the vertex and pixel stages are rewritten)
+                    return false;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        at = up(inner + size, sizeof(void*));
+    }
+    if (c.vsAt == SIZE_MAX) {
+        c.why = "no vertex shader";
+        return false;
+    }
+    return true;
+}
+
+inline D3D12_SHADER_BYTECODE stream_shader(const StreamCopy& c, size_t at) {
+    D3D12_SHADER_BYTECODE b{};
+    if (at != SIZE_MAX) std::memcpy(&b, c.bytes.data() + at, sizeof(b));
+    return b;
+}
+inline void set_stream_shader(StreamCopy& c, size_t at, const std::vector<uint8_t>& code) {
+    const D3D12_SHADER_BYTECODE b{code.data(), code.size()};
+    if (at != SIZE_MAX) std::memcpy(c.bytes.data() + at, &b, sizeof(b));
+}
+
+// A graphics desc as a stream (the twin is always made from a stream): the same subobjects.
+inline std::vector<uint8_t> stream_of_desc(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
+    std::vector<uint8_t> out;
+    auto put = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t, const void* v, size_t size, size_t align) {
+        auto up = [](size_t x, size_t a) { return (x + a - 1) / a * a; };
+        size_t at = up(out.size(), sizeof(void*));
+        const size_t inner = up(at + sizeof(t), align);
+        out.resize(up(inner + size, sizeof(void*)), 0);
+        std::memcpy(out.data() + at, &t, sizeof(t));
+        std::memcpy(out.data() + inner, v, size);
+    };
+#define SQ_PUT(t, v) put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_##t, &(v), sizeof(v), alignof(decltype(v)))
+    ID3D12RootSignature* root = d.pRootSignature;
+    SQ_PUT(ROOT_SIGNATURE, root);
+    SQ_PUT(VS, d.VS);
+    if (d.PS.pShaderBytecode) SQ_PUT(PS, d.PS);
+    if (d.DS.pShaderBytecode) SQ_PUT(DS, d.DS);
+    if (d.HS.pShaderBytecode) SQ_PUT(HS, d.HS);
+    if (d.GS.pShaderBytecode) SQ_PUT(GS, d.GS);
+    if (d.StreamOutput.NumEntries) SQ_PUT(STREAM_OUTPUT, d.StreamOutput);
+    SQ_PUT(BLEND, d.BlendState);
+    SQ_PUT(SAMPLE_MASK, d.SampleMask);
+    SQ_PUT(RASTERIZER, d.RasterizerState);
+    SQ_PUT(DEPTH_STENCIL, d.DepthStencilState);
+    SQ_PUT(INPUT_LAYOUT, d.InputLayout);
+    SQ_PUT(IB_STRIP_CUT_VALUE, d.IBStripCutValue);
+    SQ_PUT(PRIMITIVE_TOPOLOGY, d.PrimitiveTopologyType);
+    D3D12_RT_FORMAT_ARRAY rts{};
+    rts.NumRenderTargets = d.NumRenderTargets;
+    std::memcpy(rts.RTFormats, d.RTVFormats, sizeof(rts.RTFormats));
+    SQ_PUT(RENDER_TARGET_FORMATS, rts);
+    SQ_PUT(DEPTH_STENCIL_FORMAT, d.DSVFormat);
+    SQ_PUT(SAMPLE_DESC, d.SampleDesc);
+    SQ_PUT(NODE_MASK, d.NodeMask);
+    SQ_PUT(FLAGS, d.Flags);
+#undef SQ_PUT
+    return out;
+}
+
+}  // namespace simqvfr::mv12

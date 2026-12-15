@@ -116,7 +116,9 @@ struct Element {
 };
 
 // DXIL semantic kinds (DxilConstants.h SemanticKind) and component types (ComponentType)
-constexpr int kKindInstanceId = 2, kKindPosition = 3, kKindViewportIndex = 5;
+constexpr int kKindInstanceId = 2, kKindPosition = 3, kKindRenderTargetArrayIndex = 4, kKindViewportIndex = 5;
+constexpr int kFlagRow = 6;  // dxil_rewrite.h: row 6.x the focus pass flag
+constexpr const char* kViewSemantic = "SQVFR_VIEW";
 constexpr int kCompU32 = 5;
 constexpr int kInterpConstant = 1;
 constexpr uint64_t kFlagViewportAndRtIndex = 0x200;  // DxilShaderFlags: SV_ViewportArrayIndex from a non-GS stage
@@ -784,7 +786,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         const int posId = pos->id;
         const int vpIdOld = vp ? vp->id : -1;
         int instId = inst ? inst->id : -1;
-        if (!stereo && !inst)
+        if (!stereo && !inst && !o.focusFromFlag)
             add_element(m, e, true, "SV_InstanceID", kKindInstanceId, 0, next_free_row(e.in), 0, instId);
         int vpId = vpIdOld;
         if (!stereo) {
@@ -792,16 +794,43 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                         0, vpId);
             or_shader_flags(m, e, kFlagViewportAndRtIndex);
         }
+        int viewId = -1;
+        if (o.viewOutput) {  // the view (0-3) as a plain output on a row free on both sides: the pixel shader reads it
+            add_element(m, e, false, kViewSemantic, 0, kInterpConstant, std::max(o.viewRow, next_free_row(e.out)), 0,
+                        viewId);
+        }
+        int rtId = -1;
+        if (o.arrayIndex) {  // the focus views in the targets' second array slice
+            if (find_kind(e.out, kKindRenderTargetArrayIndex)) {
+                r.error = "writes SV_RenderTargetArrayIndex already";
+                return r;
+            }
+            add_element(m, e, false, "SV_RenderTargetArrayIndex", kKindRenderTargetArrayIndex, kInterpConstant,
+                        next_free_row(e.out), 0, rtId);
+            or_shader_flags(m, e, kFlagViewportAndRtIndex);
+        }
         if (!add_remap_cbuffer(m, e, o, rangeId, r.error)) return r;
         if (!check_valver(m, o, r.notes, r.error)) return r;
 
-        const std::string raw = b.emit(
-            "raw", "call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(instId) + ", i32 0, i8 0, i32 undef)");
-        std::string id, focusI, right;
-        if (stereo) {
+        std::vector<int> rowList = stereo ? std::vector<int>{0, 1} : std::vector<int>{0};
+        if (o.focusFromFlag) rowList.push_back(kFlagRow);
+        emit_cbuffer(b, e, o, rangeId, rowList, rows);
+        const std::string raw = instId < 0 ? std::string()
+                                           : b.emit("raw", "call i32 @dx.op.loadInput.i32(i32 4, i32 " +
+                                                               std::to_string(instId) + ", i32 0, i8 0, i32 undef)");
+        std::string id, focusI, right, eyeI;
+        if (o.focusFromFlag) {  // the draw is made twice: the pass says which; the instances stay the game's
+            const std::string on = b.emit("on", "fcmp une float " + rows.v[kFlagRow][0] + ", 0.000000e+00");
+            focusI = b.emit("focusi", "zext i1 " + on + " to i32");
+            if (stereo) {
+                eyeI = b.emit("eye", "and i32 " + raw + ", 1");
+                right = b.emit("right", "icmp ne i32 " + eyeI + ", 0");
+            }
+        } else if (stereo) {
             const std::string hi = b.emit("hi", "lshr i32 " + raw + ", 2");
             const std::string hi2 = b.emit("hi", "shl i32 " + hi + ", 1");
             const std::string eye = b.emit("eye", "and i32 " + raw + ", 1");
+            eyeI = eye;
             id = b.emit("id", "or i32 " + hi2 + ", " + eye);
             const std::string f = b.emit("f", "lshr i32 " + raw + ", 1");
             focusI = b.emit("focusi", "and i32 " + f + ", 1");
@@ -811,7 +840,6 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             focusI = b.emit("focusi", "and i32 " + raw + ", 1");
         }
         const std::string focus = b.emit("focus", "icmp ne i32 " + focusI + ", 0");
-        emit_cbuffer(b, e, o, rangeId, stereo ? std::vector<int>{0, 1} : std::vector<int>{0}, rows);
         std::string sel[4];  // scale.x, scale.y, offset.x, offset.y for this instance's eye
         for (int c = 0; c < 4; ++c)
             sel[c] = stereo
@@ -819,9 +847,22 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                          : rows.v[0][c];
 
         int loads = 0;
-        if (inst &&
+        if (inst && !o.focusFromFlag &&
             !replace_loads(m, body, instId, "dx.op.loadInput.i32", edit, {{0, "or i32 " + id + ", 0"}}, loads, r.error))
             return r;
+        if (viewId >= 0) {
+            const std::string two = b.emit("view", "shl i32 " + focusI + ", 1");
+            const std::string view = stereo ? b.emit("view", "or i32 " + two + ", " + eyeI) : focusI;
+            for (size_t i = body.begin; i < body.end; ++i)
+                if (trim(m.lines[i]) == "ret void")
+                    edit.before[i].push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(viewId) +
+                                             ", i32 0, i8 0, i32 " + view + ")");
+        }
+        if (rtId >= 0)
+            for (size_t i = body.begin; i < body.end; ++i)
+                if (trim(m.lines[i]) == "ret void")
+                    edit.before[i].push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(rtId) +
+                                             ", i32 0, i8 0, i32 " + focusI + ")");
         int vpStores = 0;
         if (stereo) {
             const std::string add2 = b.emit("vpadd", "shl i32 " + focusI + ", 1");
@@ -865,8 +906,10 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         add_declarations(m, e, true, false, true, true);
         char notes[200];
-        std::snprintf(notes, sizeof(notes), "%s: instance reads %d, viewport stores %d, position stores remapped %d; ",
-                      stereo ? "stereo->quad" : "per-eye->pair", loads, vpStores, remapped);
+        std::snprintf(notes, sizeof(notes),
+                      "%s%s%s: instance reads %d, viewport stores %d, position stores remapped %d; ",
+                      stereo ? "stereo->quad" : "per-eye->pair", o.focusFromFlag ? " (focus from the pass flag)" : "",
+                      rtId >= 0 ? " (focus in array slice 1)" : "", loads, vpStores, remapped);
         r.notes += notes;
     } else {  // kPixelFocusToEye
         const Element* pos = find_kind(e.in, kKindPosition);
@@ -890,7 +933,29 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         const int posId = pos->id;
         const Element* vp = find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
-        if (!vp) {
+        bool viaView = false;
+        if (!vp &&
+            !linkedVsIr.empty()) {  // the linked twin's SQVFR_VIEW, at its row (its SV_ViewportArrayIndex's register
+                                    // may hold a value the rasterizer makes in this pixel shader: SV_IsFrontFace)
+            Module vm;
+            vm.load(linkedVsIr);
+            Entry ve;
+            std::string err;
+            if (read_entry(vm, ve, err)) {
+                for (const Element& out : ve.out) {
+                    if (out.name != kViewSemantic) continue;
+                    if (occupies(e.in, out.row, out.col)) {
+                        r.error =
+                            "the pixel shader's input already uses the view's register " + std::to_string(out.row);
+                        return r;
+                    }
+                    add_element(m, e, true, kViewSemantic, 0, kInterpConstant, out.row, out.col, vpId);
+                    viaView = true;
+                    break;
+                }
+            }
+        }
+        if (!vp && !viaView) {
             int row = next_free_row(e.in), col = 0;
             if (!linkedVsIr.empty()) {
                 Module vm;
@@ -945,9 +1010,11 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (!replace_loads(m, body, posId, "dx.op.loadInput.f32", edit, byCol, loads, r.error)) return r;
         add_declarations(m, e, true, true, false, false);
         char notes[160];
-        std::snprintf(notes, sizeof(notes),
-                      "pixel focus->eye: SV_Position.xy reads %d, viewport index %s (element %d); ", loads,
-                      vp ? "read already" : "added", vpId);
+        std::snprintf(notes, sizeof(notes), "pixel focus->eye: SV_Position.xy reads %d, view %s (element %d); ", loads,
+                      vp        ? "SV_ViewportArrayIndex read already"
+                      : viaView ? "from the twin's SQVFR_VIEW"
+                                : "SV_ViewportArrayIndex added",
+                      vpId);
         r.notes += notes;
     }
     // add_declarations inserted lines above the body: shift the edits' line numbers to match.
@@ -1095,6 +1162,18 @@ const DxcStatus& dxc_load(const wchar_t* folder) {
                                 : "none (only the BYPASS hash, unvalidated)");
     });
     return d.status;
+}
+
+bool signature_free_rows(const uint8_t* data, size_t size, int& inputs, int& outputs) {
+    const std::string ir = disassemble(data, size);
+    Module m;
+    m.load(ir);
+    Entry e;
+    std::string error;
+    if (ir.empty() || !read_entry(m, e, error)) return false;
+    inputs = next_free_row(e.in);
+    outputs = next_free_row(e.out);
+    return true;
 }
 
 bool is_dxil_container(const uint8_t* data, size_t size) {

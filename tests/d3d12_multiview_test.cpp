@@ -1,0 +1,626 @@
+// Offline check of the D3D12 multi-view service (engine/d3d12_multiview.h), gate F1a of the four-view stereo route:
+//  - its pure parts: which textures get the room slice, the focus size within the room, the remap constants against
+//    an independent projection, the four viewports, a pipeline stream's deep copy;
+//  - the root signature append (budget and space refusals) and the twin shaders' disk cache;
+//  - the service end to end on WARP: its hooks on, a stereo pipeline's twin made by its worker, an eye-atlas render
+//    target and depth made with a second slice (GetDesc still one), one stereo draw recorded as a game would: slice 0
+//    holds the eyes as drawn, slice 1 the two focus views where the remap puts them, their pixel shader seeing its
+//    eye's pixels. Control: the same draw in a one-viewport pass leaves slice 1 empty, and the check fails as it must.
+//
+//   sim_qvfr_tests d3d12_multiview_test [--pairs <a shader_dump run's logs\shaders folder> <its session log>]
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include "engine/d3d12_multiview.h"
+#include "engine/dxil_rewrite.h"
+#include "log.h"
+#include "test_util.h"
+
+using Microsoft::WRL::ComPtr;
+namespace mv = simqvfr::mv12;
+namespace dxil = simqvfr::dxil;
+
+namespace {
+
+// ---- pure parts ----
+
+void logic_checks() {
+    D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                          0,
+                          4152,
+                          1667,
+                          1,
+                          1,
+                          DXGI_FORMAT_R11G11B10_FLOAT,
+                          {1, 0},
+                          D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                          D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    check(mv::room_verdict(d, 4152, 1667) == mv::RoomVerdict::kRoom, "room: an eye-atlas render target gets the slice");
+    D3D12_RESOURCE_DESC x = d;
+    x.Width = 2076;
+    check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kNotAtlasSize, "room: a per-eye size doesn't");
+    x = d;
+    x.Flags = D3D12_RESOURCE_FLAG_NONE;
+    check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kNotTarget, "room: a texture that is no target doesn't");
+    x = d;
+    x.Format = DXGI_FORMAT_R24G8_TYPELESS;
+    x.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kPlanar, "room: a depth with a stencil plane doesn't");
+    x.Format = DXGI_FORMAT_R32_TYPELESS;
+    check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kRoom, "room: a depth without one does");
+
+    mv::Geometry g;
+    g.eyeW = 2076;
+    g.eyeH = 1667;
+    g.box = 0.23;
+    mv::focus_size(g, 2.75, 0);
+    check(!g.capped && g.focusW == 1312 && g.focusH == 1054 && g.focusW % 2 == 0,
+          ("focus size: box 23% at 2.75 per eye pixel: " + std::to_string(g.focusW) + "x" + std::to_string(g.focusH))
+              .c_str());
+    mv::focus_size(g, 6.0, 0);  // 2865 wide: past the room
+    check(g.capped && g.focusW <= g.eyeW && g.focusH <= g.eyeH,
+          "focus size: a density past the room is scaled down and flagged");
+
+    // The remap against the projection itself: a point at eye NDC (x, y) inside eye e's box lands in its focus view at
+    // NDC (x - c) / b, and the pixel map takes that focus pixel back to the eye pixel of (x, y).
+    g = {};
+    g.eyeW = 2000;
+    g.eyeH = 1600;
+    g.box = 0.25;
+    g.boxY = 0.2;
+    g.centre[0][0] = 0.1f;
+    g.centre[0][1] = -0.05f;
+    g.centre[1][0] = -0.08f;
+    g.centre[1][1] = 0.12f;
+    mv::focus_size(g, 2.0, 0);
+    float rows[mv::kRows * 4];
+    mv::remap_rows(g, true, rows);
+    bool ok = rows[24] == 1.0f;
+    for (int e = 0; e < 2; ++e) {
+        const double nx = g.centre[e][0] + 0.1, ny = g.centre[e][1] - 0.07, w = 3.0;  // a clip point (w 3)
+        const double fx = (nx * w * rows[4 * e] + rows[4 * e + 2] * w) / w,
+                     fy = (ny * w * rows[4 * e + 1] + rows[4 * e + 3] * w) / w;
+        ok = ok && close_to(fx, (nx - g.centre[e][0]) / g.box, 1e-5) &&
+             close_to(fy, (ny - g.centre[e][1]) / g.boxY, 1e-5);
+        const D3D12_VIEWPORT v = mv::focus_viewport(g, e);
+        const double px = v.TopLeftX + (fx + 1) * v.Width / 2,
+                     py = v.TopLeftY + (1 - fy) * v.Height / 2;  // focus pixel
+        const float* m = rows + 8 + 8 * e;
+        const double ex = m[2] + (px - m[0]) * m[4], ey = m[3] + (py - m[1]) * m[5];
+        ok = ok && close_to(ex, e * g.eyeW + (nx + 1) * g.eyeW / 2, 1e-2) && close_to(ey, (1 - ny) * g.eyeH / 2, 1e-2);
+    }
+    check(
+        ok,
+        "remap rows: clip remap and pixel map agree with the projection (both eyes, off-centre boxes, row 6 the flag)");
+    mv::remap_rows(g, false, rows);
+    check(rows[24] == 0.0f, "remap rows: the eye pass's flag 0");
+
+    D3D12_VIEWPORT eyes[2] = {{0, 0, 2000, 1600, 0, 1}, {2000, 0, 2000, 1600, 0, 1}};
+    check(mv::stereo_viewports(2, eyes), "viewports: two side by side from the left are a stereo pass");
+    D3D12_VIEWPORT shifted[2] = {eyes[0], eyes[1]};
+    shifted[1].TopLeftX = 2010;
+    check(!mv::stereo_viewports(2, shifted) && !mv::stereo_viewports(1, eyes),
+          "viewports: a gap or one viewport is not");
+    D3D12_VIEWPORT four[4];
+    D3D12_RECT rects[4];
+    mv::four_views(g, eyes, four, rects, nullptr);
+    check(four[2].TopLeftX == 0 && four[3].TopLeftX == g.focusW && four[3].Width == g.focusW &&
+              rects[3].right == LONG(2 * g.focusW) && rects[1].left == 2000,
+          "viewports: the focus views follow the eyes, side by side in slice 1");
+
+    // A graphics desc as a stream, copied deep: the input layout and its names point into the copy's own store.
+    D3D12_INPUT_ELEMENT_DESC layout[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"INSTANCE_OUTPUT", 0, DXGI_FORMAT_R32_UINT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 2}};
+    const uint8_t fakeVs[64] = {'D', 'X', 'B', 'C'};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+    pd.VS = {fakeVs, sizeof(fakeVs)};
+    pd.InputLayout = {layout, 2};
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = DXGI_FORMAT_R11G11B10_FLOAT;
+    pd.SampleDesc.Count = 1;
+    const std::vector<uint8_t> stream = mv::stream_of_desc(pd);
+    mv::StreamCopy c;
+    const bool copied = mv::copy_stream(stream.data(), stream.size(), c);
+    D3D12_INPUT_LAYOUT_DESC got{};
+    if (copied && c.layoutAt != SIZE_MAX) std::memcpy(&got, c.bytes.data() + c.layoutAt, sizeof(got));
+    check(copied && got.NumElements == 2 && got.pInputElementDescs != layout &&
+              std::strcmp(got.pInputElementDescs[1].SemanticName, "INSTANCE_OUTPUT") == 0 &&
+              got.pInputElementDescs[1].SemanticName != layout[1].SemanticName &&
+              got.pInputElementDescs[1].InstanceDataStepRate == 2 && c.vsAt != SIZE_MAX && c.psAt == SIZE_MAX,
+          "stream copy: a graphics desc as a stream, its layout and names copied (step rates kept)");
+    std::vector<uint8_t> bad = stream;
+    const int unknown = 999;
+    std::memcpy(bad.data(), &unknown, sizeof(unknown));
+    const bool refused = !mv::copy_stream(bad.data(), bad.size(), c);
+    check(refused && c.why.find("999") != std::string::npos,
+          ("stream copy: an unknown subobject refuses: " + c.why).c_str());
+}
+
+// ---- the root signature append ----
+
+std::vector<uint8_t> serialize(const D3D12_ROOT_SIGNATURE_DESC& d) {
+    ComPtr<ID3DBlob> blob, errors;
+    if (FAILED(D3D12SerializeRootSignature(&d, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors))) return {};
+    const auto* p = static_cast<const uint8_t*>(blob->GetBufferPointer());
+    return std::vector<uint8_t>(p, p + blob->GetBufferSize());
+}
+
+void root_checks() {
+    D3D12_ROOT_PARAMETER p[2] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[0].Constants = {0, 0, 4};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p[1].Descriptor = {1, 0};
+    const std::vector<uint8_t> blob =
+        serialize({2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+    std::vector<uint8_t> out;
+    uint32_t index = 0;
+    std::string why;
+    const bool ok = mv::append_root_cbv(blob.data(), blob.size(), 0, 999, out, index, why);
+    ComPtr<ID3D12VersionedRootSignatureDeserializer> des;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = nullptr;
+    bool shape = ok &&
+                 SUCCEEDED(D3D12CreateVersionedRootSignatureDeserializer(out.data(), out.size(), IID_PPV_ARGS(&des))) &&
+                 SUCCEEDED(des->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &v));
+    if (shape) {
+        const D3D12_ROOT_SIGNATURE_DESC1& d = v->Desc_1_1;
+        shape = d.NumParameters == 3 && index == 2 && d.pParameters[2].ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV &&
+                d.pParameters[2].Descriptor.RegisterSpace == 999 &&
+                d.pParameters[2].ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL &&
+                d.pParameters[0].Constants.Num32BitValues == 4 &&
+                (d.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+    }
+    check(shape, ("root append: our CBV after the game's two parameters, theirs unchanged" +
+                  (why.empty() ? "" : " (" + why + ")"))
+                     .c_str());
+    p[0].Constants.Num32BitValues = 61;  // 61 + 2 (the CBV) = 63: room for 2 more? no: 63 + 2 = 65
+    const std::vector<uint8_t> full = serialize({2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    const bool fullRefused = !mv::append_root_cbv(full.data(), full.size(), 0, 999, out, index, why);
+    check(fullRefused && why.find("64") != std::string::npos, ("root append: a full budget refuses: " + why).c_str());
+    p[0].Constants = {0, 999, 4};
+    const std::vector<uint8_t> clash = serialize({2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    const bool clashRefused = !mv::append_root_cbv(clash.data(), clash.size(), 0, 999, out, index, why);
+    check(clashRefused && why.find("999") != std::string::npos,
+          ("root append: space 999 in use refuses: " + why).c_str());
+}
+
+// ---- end to end on WARP ----
+
+constexpr char kStereoVs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+struct VOut { float4 pos : SV_Position; nointerpolation uint inst : INSTANCE_INDEX; uint vp : SV_ViewportArrayIndex; };
+VOut main(float2 p : POSITION, uint id : SV_InstanceID) {
+    VOut o;
+    o.pos = float4(p + shift.xy, 0.5, 1.0);
+    o.inst = id >> 1;
+    o.vp = id & 1;
+    return o;
+})";
+constexpr char kPixel[] = R"(
+float4 main(float4 pos : SV_Position) : SV_Target { return float4(pos.xy, 0.0, 1.0); })";
+
+constexpr uint32_t kEye = 64, kAtlasW = 2 * kEye;  // (a stereo pass is at least 64 pixels an eye)
+
+struct Run {
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    uint64_t value = 0;
+    void wait() {
+        queue->Signal(fence.Get(), ++value);
+        const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        fence->SetEventOnCompletion(value, e);
+        WaitForSingleObject(e, INFINITE);
+        CloseHandle(e);
+    }
+};
+
+// The slice's pixels (kAtlasW x kEye RGBA32F).
+std::vector<float> read_slice(Run& r, ID3D12Resource* t, UINT slice) {
+    const D3D12_HEAP_PROPERTIES rb{D3D12_HEAP_TYPE_READBACK};
+    const UINT pitch = kAtlasW * 16;  // (2048: 256-aligned)
+    const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                 0,
+                                 pitch * kEye,
+                                 1,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_UNKNOWN,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                 D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> back;
+    r.device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                      IID_PPV_ARGS(&back));
+    r.allocator->Reset();
+    r.list->Reset(r.allocator.Get(), nullptr);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Transition = {t, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE};
+    r.list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, kAtlasW, kEye, 1, pitch};
+    D3D12_TEXTURE_COPY_LOCATION src{t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    src.SubresourceIndex = slice;
+    r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    r.list->ResourceBarrier(1, &b);
+    r.list->Close();
+    ID3D12CommandList* lists[] = {r.list.Get()};
+    r.queue->ExecuteCommandLists(1, lists);
+    r.wait();
+    std::vector<float> px(kAtlasW * kEye * 4);
+    void* p = nullptr;
+    back->Map(0, nullptr, &p);
+    for (UINT y = 0; y < kEye; ++y)
+        std::memcpy(&px[y * kAtlasW * 4], static_cast<uint8_t*>(p) + y * pitch, kAtlasW * 16);
+    back->Unmap(0, nullptr);
+    return px;
+}
+
+// Slice 1 against the projection: each focus view's pixels covered where the eye's square (clip -0.5..0 both ways)
+// falls in its box, the colour its eye's pixel (as the eye pass would see it), cleared elsewhere.
+int wrong_focus_pixels(const std::vector<float>& px, const mv::Geometry& g) {
+    int wrong = 0;
+    for (UINT y = 0; y < kEye; ++y)
+        for (UINT x = 0; x < kAtlasW; ++x) {
+            const float* c = &px[(y * kAtlasW + x) * 4];
+            const int e = x < g.focusW ? 0 : x < 2 * g.focusW ? 1 : -1;
+            bool in = false;
+            double ex = 0, ey = 0;
+            if (e >= 0 && y < g.focusH) {
+                const double fx = (x - e * g.focusW + 0.5) / g.focusW * 2 - 1,
+                             fy = 1 - (y + 0.5) / g.focusH * 2;                                   // focus NDC
+                const double nx = g.centre[e][0] + g.box * fx, ny = g.centre[e][1] + g.box * fy;  // eye NDC
+                in = nx > -0.5 && nx < 0 && ny > -0.5 && ny < 0;
+                ex = e * kEye + (nx + 1) * kEye / 2;
+                ey = (1 - ny) * kEye / 2;
+            }
+            const bool ok = in ? close_to(c[0], ex, 1e-2) && close_to(c[1], ey, 1e-2) : c[0] == -1.0f;
+            wrong += ok ? 0 : 1;
+        }
+    return wrong;
+}
+
+bool service_checks() {
+    // The service's hooks first (as a mod's early does, before the game's device).
+    mv::Options o;
+    o.eyeW = kEye;
+    o.eyeH = kEye;
+    o.debugImage = true;
+    const bool on = mv::early(o);
+    check(on, "service: its hooks are on");
+    if (!on) return false;
+    Run r;
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
+        FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&r.device)))) {
+        check(false, "service: a WARP device");
+        return false;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    r.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&r.queue));
+    r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&r.allocator));
+    r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, r.allocator.Get(), nullptr, IID_PPV_ARGS(&r.list));
+    r.list->Close();
+    r.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&r.fence));
+
+    // The game's root signature (its constants at b0) and its stereo pipeline.
+    D3D12_ROOT_PARAMETER rp{};
+    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rp.Constants = {0, 0, 4};
+    const std::vector<uint8_t> rootBlob =
+        serialize({1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+    ComPtr<ID3D12RootSignature> root;
+    r.device->CreateRootSignature(0, rootBlob.data(), rootBlob.size(), IID_PPV_ARGS(&root));
+    check(root && mv::count(mv::kRootsAppended) >= 1, "service: the game's root signature made with our parameter");
+    std::string err;
+    const auto vs = dxil::compile_hlsl(kStereoVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    const auto ps = dxil::compile_hlsl(kPixel, {L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    D3D12_INPUT_ELEMENT_DESC layout[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = root.Get();
+    pd.VS = {vs.data(), vs.size()};
+    pd.PS = {ps.data(), ps.size()};
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = UINT_MAX;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.DepthStencilState.DepthEnable = TRUE;
+    pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    pd.InputLayout = {layout, 1};
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    pd.SampleDesc.Count = 1;
+    ComPtr<ID3D12PipelineState> pso;
+    r.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) == 0 && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    check(pso && mv::count(mv::kTwinsMade) == 1,
+          "service: the stereo pipeline's twin made by the worker (dxil_rewrite, validated)");
+
+    // The game's eye-atlas colour and depth: the room slice, GetDesc still one.
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                           0,
+                           kAtlasW,
+                           kEye,
+                           1,
+                           1,
+                           DXGI_FORMAT_R32G32B32A32_FLOAT,
+                           {1, 0},
+                           D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                           D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    ComPtr<ID3D12Resource> colour, depth, vb;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      IID_PPV_ARGS(&colour));
+    td.Format = DXGI_FORMAT_D32_FLOAT;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    const D3D12_CLEAR_VALUE dc{DXGI_FORMAT_D32_FLOAT, {1.0f, 0}};
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
+                                      IID_PPV_ARGS(&depth));
+    check(colour && depth && mv::count(mv::kRoomTextures) == 2 && colour->GetDesc().DepthOrArraySize == 1 &&
+              depth->GetDesc().DepthOrArraySize == 1,
+          "service: the atlas colour and depth made with a room slice; their GetDesc answers one layer");
+
+    const float verts[8] = {-0.5f, -0.5f, -0.5f, 0.0f, 0.0f, -0.5f, 0.0f, 0.0f};
+    const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                 0,
+                                 sizeof(verts),
+                                 1,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_UNKNOWN,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                 D3D12_RESOURCE_FLAG_NONE};
+    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      IID_PPV_ARGS(&vb));
+    void* p = nullptr;
+    vb->Map(0, nullptr, &p);
+    std::memcpy(p, verts, sizeof(verts));
+    vb->Unmap(0, nullptr);
+    ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+    r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap));
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsvHeap));
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart(),
+                                      dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_RENDER_TARGET_VIEW_DESC rv{};  // as a game makes them: Texture2D views
+    rv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    r.device->CreateRenderTargetView(colour.Get(), &rv, rtv);
+    D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
+    dv.Format = DXGI_FORMAT_D32_FLOAT;
+    dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    r.device->CreateDepthStencilView(depth.Get(), &dv, dsv);
+
+    check(mv::session(r.device.Get(), r.queue.Get()), "service: the session started");
+    mv::Geometry g;
+    g.box = 0.5;
+    g.centre[1][0] = 0.25f;
+    g.centre[1][1] = -0.25f;
+    mv::frame_from(g, 1.0, 0);  // focus 32x32 each
+
+    auto record = [&](bool stereo) {
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), pso.Get());  // (the hook binds the twin)
+        const float clear[4] = {-1, -1, -1, -1};
+        r.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+        r.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+        r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        r.list->SetGraphicsRootSignature(root.Get());
+        const float shift[4] = {};
+        r.list->SetGraphicsRoot32BitConstants(0, 4, shift, 0);
+        D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                               {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+        D3D12_RECT s[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+        if (stereo) {
+            r.list->RSSetScissorRects(2, s);
+            r.list->RSSetViewports(2, v);
+        } else {
+            r.list->RSSetScissorRects(1, s);
+            r.list->RSSetViewports(1, v);
+        }
+        r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8};
+        r.list->IASetVertexBuffers(0, 1, &vbv);
+        r.list->DrawInstanced(4, 2, 0, 0);
+        // As a game leaves its scene colour after the pass (the debug compose copies slice 1 here), and back.
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        r.list->ResourceBarrier(1, &b);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        r.list->ResourceBarrier(1, &b);
+        r.list->Close();
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+    };
+    record(true);
+    mv::Geometry used = g;
+    used.eyeW = used.eyeH = kEye;
+    mv::focus_size(used, 1.0, 0);
+    const std::vector<float> eyes = read_slice(r, colour.Get(), 0), focus = read_slice(r, colour.Get(), 1);
+    int wrongEyes = 0;
+    for (UINT y = 0; y < kEye; ++y)
+        for (UINT x = 0; x < kAtlasW; ++x) {
+            const float* c = &eyes[(y * kAtlasW + x) * 4];
+            const UINT lx = x % kEye;
+            const bool in = lx >= kEye / 4 && lx < kEye / 2 && y >= kEye / 2 && y < kEye * 3 / 4;
+            wrongEyes += (in ? close_to(c[0], x + 0.5, 1e-3) && close_to(c[1], y + 0.5, 1e-3) : c[0] == -1.0f) ? 0 : 1;
+        }
+    const int wrongFocus = wrong_focus_pixels(focus, used);
+    char what[200];
+    std::snprintf(what, sizeof(what), "service: slice 0 holds the eyes as drawn (%d wrong pixels)", wrongEyes);
+    check(wrongEyes == 0, what);
+    std::snprintf(
+        what, sizeof(what),
+        "service: slice 1 holds both focus views, remapped and mapped back (%d wrong pixels; draws made twice %llu)",
+        wrongFocus, static_cast<unsigned long long>(mv::count(mv::kDoubledDraws)));
+    check(wrongFocus == 0 && mv::count(mv::kDoubledDraws) == 1 && mv::count(mv::kSliceClears) >= 2, what);
+
+    // The debug compose: our image of both focus views, tonemapped (sqrt(c / (1 + c))) from slice 1.
+    ID3D12Resource* image = nullptr;
+    D3D12_RESOURCE_STATES imageState{};
+    bool debugOk = mv::debug_image(image, imageState) && image && image->GetDesc().Width == 2 * used.focusW &&
+                   image->GetDesc().Height == used.focusH;
+    int wrongDebug = -1;
+    if (debugOk) {
+        r.queue->Wait(r.fence.Get(), 0);
+        const UINT w = 2 * used.focusW, h = used.focusH, pitch = 256;
+        const D3D12_HEAP_PROPERTIES rbh{D3D12_HEAP_TYPE_READBACK};
+        const D3D12_RESOURCE_DESC rbd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                      0,
+                                      pitch * h,
+                                      1,
+                                      1,
+                                      1,
+                                      DXGI_FORMAT_UNKNOWN,
+                                      {1, 0},
+                                      D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                      D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> back;
+        r.device->CreateCommittedResource(&rbh, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&back));
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), nullptr);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {image, 0, imageState, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        r.list->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 1, pitch};
+        D3D12_TEXTURE_COPY_LOCATION src{image, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        r.list->ResourceBarrier(1, &b);
+        r.list->Close();
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+        uint8_t* q = nullptr;
+        back->Map(0, nullptr, reinterpret_cast<void**>(&q));
+        wrongDebug = 0;
+        for (UINT y = 0; y < h; ++y)
+            for (UINT x = 0; x < w; ++x) {
+                const float* c = &focus[(y * kAtlasW + x) * 4];  // slice 1 as read above
+                const uint8_t* t = q + y * pitch + x * 4;
+                auto tone = [](float v) { return std::sqrt(std::max(v, 0.0f) / (1 + std::max(v, 0.0f))); };
+                wrongDebug +=
+                    close_to(t[0] / 255.0, tone(c[0]), 1.5 / 255) && close_to(t[1] / 255.0, tone(c[1]), 1.5 / 255) ? 0
+                                                                                                                   : 1;
+            }
+        back->Unmap(0, nullptr);
+    }
+    std::snprintf(what, sizeof(what),
+                  "debug compose: the image is both focus views from slice 1, tonemapped (%d wrong pixels)",
+                  wrongDebug);
+    check(debugOk && wrongDebug == 0, what);
+
+    // The control: one viewport (no stereo pass): nothing doubled, slice 1 only cleared, the check fails as it must.
+    record(false);
+    const int wrongCtrl = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
+    std::printf("d3d12 multiview gate F1a control: one-viewport pass, focus pixels wrong=%d doubled=%llu -> %s\n",
+                wrongCtrl, static_cast<unsigned long long>(mv::count(mv::kDoubledDraws)),
+                wrongCtrl > 0 ? "FAIL as it must" : "CHECK (the control passed)");
+    check(wrongCtrl > 0 && mv::count(mv::kDoubledDraws) == 1,
+          "service: control, a one-viewport pass draws no focus views");
+
+    // The disk cache: the same shaders again come from it.
+    const mv::TwinShaders t = mv::twin_shaders(pd.VS, pd.PS, 999, 0, simqvfr::log_directory() + L"\\dxil-cache");
+    check(t.fromCache && !t.vs.empty() && !t.ps.empty(),
+          "twin cache: the same pipeline's shaders read back from the disk cache");
+    std::printf(
+        "d3d12 multiview gate F1a: roots=%llu rooms=%llu twins=%llu doubled=%llu eyes_wrong=%d focus_wrong=%d cache=%s "
+        "-> %s\n",
+        static_cast<unsigned long long>(mv::count(mv::kRootsAppended)),
+        static_cast<unsigned long long>(mv::count(mv::kRoomTextures)),
+        static_cast<unsigned long long>(mv::count(mv::kTwinsMade)),
+        static_cast<unsigned long long>(mv::count(mv::kDoubledDraws)), wrongEyes, wrongFocus,
+        t.fromCache ? "hit" : "miss",
+        wrongEyes == 0 && wrongFocus == 0 && t.fromCache ? "PASS" : "CHECK (see the FAIL lines)");
+    return true;
+}
+
+}  // namespace
+
+// --pairs <shaders folder> <session log>: a game's stereo pipelines as a shader_dump run logged them ("shader dump: pso
+// P vs H ps H"), each pair's twin shaders made (no cache): the F1a rewrite on the game's own shaders (local only).
+int pairs(const std::filesystem::path& folder, const std::filesystem::path& logFile) {
+    std::ifstream in(logFile);
+    std::string line;
+    std::map<std::string, std::string> seen;  // vs+ps -> outcome
+    std::map<std::string, int> reasons;
+    int ok = 0, refused = 0;
+    auto read = [&](const std::string& h, std::vector<uint8_t>& out) {
+        std::ifstream f(folder / (h + ".dxil"), std::ios::binary);
+        out.assign(std::istreambuf_iterator<char>(f), {});
+        return !out.empty();
+    };
+    while (std::getline(in, line)) {
+        const size_t at = line.find("shader dump: pso ");
+        if (at == std::string::npos) continue;
+        char pso[32] = {}, vs[64] = {}, ps[64] = {};
+        if (sscanf_s(line.c_str() + at, "shader dump: pso %31s vs %63s ps %63s", pso, 32u, vs, 64u, ps, 64u) != 3)
+            continue;
+        const std::string key = std::string(vs) + "+" + ps;
+        if (seen.count(key)) continue;
+        std::vector<uint8_t> v, p;
+        if (!read(vs, v)) continue;
+        if (std::strcmp(ps, "-") != 0) read(ps, p);
+        const D3D12_SHADER_BYTECODE vb{v.data(), v.size()}, pb{p.data(), p.size()};
+        if (!mv::is_stereo_vs(vb)) {
+            seen[key] = "not stereo";
+            continue;
+        }
+        const mv::TwinShaders t = mv::twin_shaders(vb, pb, 999, 0, L"");
+        seen[key] = t.why.empty() ? "ok" : t.why;
+        if (t.why.empty()) {
+            ++ok;
+        } else {
+            ++refused;
+            ++reasons[t.why.substr(0, 140)];
+        }
+    }
+    for (const auto& [why, n] : reasons) std::printf("  refused %3d: %s\n", n, why.c_str());
+    std::printf("d3d12 multiview gate F1a pairs: stereo pipelines (distinct VS+PS) %d, twins ok %d, refused %d -> %s\n",
+                ok + refused, ok, refused, ok + refused > 0 && !refused ? "PASS" : "CHECK (see the refusals)");
+    return refused || !ok ? 1 : 0;
+}
+
+int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
+    if (argc > 3 && std::strcmp(argv[1], "--pairs") == 0) return pairs(argv[2], argv[3]);
+    logic_checks();
+    root_checks();
+    if (!dxil::dxc_load().compiler) {
+        std::puts("note no dxcompiler.dll (SIM_QVFR_DXC_DIR or the Windows SDK): the service run skipped");
+        return test_result();
+    }
+    service_checks();
+    return test_result();
+}

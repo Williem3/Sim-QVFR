@@ -1,0 +1,91 @@
+// The D3D12 multi-view service (a game-agnostic core service, a mod's opt-in: SqvfrHost::d3d12_multiview; off unless
+// a mod starts it): a game's own single-pass stereo draws (one draw, both eyes: SV_InstanceID & 1 to
+// SV_ViewportArrayIndex, two viewports side by side) also draw the two focus views, from the game's own draws, with no
+// replay. What it does, all at the D3D12 API:
+//  - the room: each 2D render or depth texture of the eye atlas's size (both eyes side by side) is made with a second
+//    array slice. The game's views of it (TEXTURE2D) address slice 0 as before (checked on WARP and an RTX 5070 Ti:
+//    Sample, Load and UAV writes); the focus views are drawn into slice 1. Its size is unchanged, so every read by
+//    normalised coordinates stays right. ID3D12Resource::GetDesc answers one slice (the object's vtable copy).
+//  - root signatures: every one the game makes gets one more parameter, a root CBV at b<reg> space<space> (all stages),
+//    when its 64-DWORD budget has room (else it stays as made and its pipelines get no twin).
+//  - twins: a graphics pipeline whose vertex shader is a stereo one gets a twin (VS: dxil_rewrite kStereoToQuad with
+//    focusFromFlag and arrayIndex; its PS: kPixelFocusToEye), made on our worker thread, cached on disk by the shaders'
+//    hashes. Until it is ready the game's own pipeline draws (stereo only). The game's pipelines and its pipeline
+//    library are left as they are (twins never go through the library).
+//  - command lists: the twin is bound in place of the game's pipeline; our CBV after each root signature; a stereo
+//    pass's two viewports and scissors become four; its render targets and depth are bound through views of both
+//    slices; a clear of one clears slice 1 too; a draw (or an ExecuteIndirect) under a twin in such a pass is made a
+//    second time with the focus flag set (the CBV's row 6), the game's arguments unchanged; a CopyResource between a
+//    room texture and another becomes a copy of slice 0.
+//  - debug compose: the first render target of a twinned pass, slice 1's focus views, copied when the game moves it
+//    out of the render target state, tonemapped into an image of ours (the focus image a mod hands the compositor).
+// Logs: one "d3d12 multiview:" line per decision (a root signature appended or refused, a room texture made, a twin made
+// or refused with its reason, the first doubled draw, ...) and a summary each second while it runs.
+#pragma once
+
+#include <d3d12.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "d3d12_multiview_logic.h"
+
+namespace simqvfr::mv12 {
+
+struct Options {
+    uint32_t eyeW = 0,
+             eyeH = 0;  // one eye of the game's atlas (2 x eyeW by eyeH); 0, 0: the size offered (texture_widen)
+    uint32_t space = 999, reg = 0;
+    bool debugImage = false;  // the debug compose's copies and image
+};
+
+// xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
+// runtime's, shared by the game's). False with the reason logged (no D3D12, a hook refused).
+bool early(const Options& options);
+// xrCreateSession: the game's device and the queue that presents (our worker's pipelines and the debug image's work).
+bool session(ID3D12Device* device, ID3D12CommandQueue* queue);
+// Each frame (xrEndFrame): the focus views' geometry for the frames recorded from now on.
+void frame(const Geometry& geometry);
+// The same from the box and the density: the eye size the service started with, the focus size within the room.
+void frame_from(Geometry geometry, double scale, double scaleY);
+// The debug image (both focus views side by side, R8G8B8A8_UNORM, tonemapped) and its state, recorded on the queue now.
+bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state);
+bool running();
+
+enum Count : uint32_t {
+    kRootsAppended,
+    kRootsRefused,
+    kRoomTextures,
+    kTwinsMade,
+    kTwinsRefused,
+    kTwinsFromCache,
+    kStereoPasses,
+    kDoubledDraws,
+    kDoubledIndirect,
+    kPerEyeDraws,
+    kStereoDrawsNoTwin,
+    kCopiesNarrowed,
+    kSliceClears,
+    kCounts
+};
+uint64_t count(Count which);
+
+// ---- the pieces, for the tests ----
+
+// The root signature `blob` with one root CBV appended (b`reg` space`space`, visibility all). False with `why`: not
+// readable, over 64 DWORDs with it, or the space already used.
+bool append_root_cbv(const void* blob, size_t size, uint32_t reg, uint32_t space, std::vector<uint8_t>& out,
+                     uint32_t& index, std::string& why);
+
+// The twin's two shaders (dxil_rewrite), from the disk cache when there: key = the containers' hashes.
+struct TwinShaders {
+    std::vector<uint8_t> vs, ps;  // ps empty: the game's PS stays (none, or one that doesn't read SV_Position)
+    bool fromCache = false;
+    std::string why;  // refused: the reason
+};
+TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
+                         const std::wstring& cacheDir);
+bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs);  // reads SV_InstanceID, writes SV_ViewportArrayIndex
+
+}  // namespace simqvfr::mv12

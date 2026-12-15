@@ -27,6 +27,7 @@
 #include "games/identity_adapter.h"
 #include "games/qvfr_off.h"
 #include "layer/framegen.h"
+#include "engine/d3d12_multiview.h"
 #include "log.h"
 #include "probe/frame_parts.h"
 #include "quad/eye_off.h"
@@ -3101,7 +3102,31 @@ void host_d3d11_copy_hooks_on_warp() {
     check(copySeen.copies == 0, "nothing observed after uninstall");
 }
 
+// The D3D12 multi-view service (appended 2026-12-15): an older core's table (2.0.4's, ending at texture_widened) doesn't
+// reach the entry, so a mod reading it as far as `size` sees "not offered"; the core's own table offers a full table;
+// and nothing of it runs in a process where no mod started it (every mod built before it: behaviour as before).
+void d3d12_multiview_append() {
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    constexpr std::uint32_t old204 =
+        static_cast<std::uint32_t>(offsetof(SqvfrHost, texture_widened) + sizeof(SqvfrHost::texture_widened));
+    const std::size_t end = offsetof(SqvfrHost, d3d12_multiview) + sizeof(SqvfrHost::d3d12_multiview);
+    check(end > old204 && end == sizeof(SqvfrHost) && offsetof(SqvfrHost, d3d12_multiview) == old204,
+          "d3d12_multiview: appended right after 2.0.4's last entry, the table's new end");
+    SqvfrHost older = h;
+    older.size = old204;
+    check(older.size < end,
+          "d3d12_multiview: a 2.0.4 core's table doesn't reach it (a mod then answers its default: not offered)");
+    const SqvfrD3D12MultiView* t = h.d3d12_multiview ? h.d3d12_multiview() : nullptr;
+    check(
+        t && t->size == sizeof(SqvfrD3D12MultiView) && t->early && t->session && t->frame && t->debug_image && t->count,
+        "d3d12_multiview: the core's own table offers every entry");
+    check(!simqvfr::mv12::running() && t && t->count(SQVFR_MV12_ROOM_TEXTURES) == 0 &&
+              t->count(SQVFR_MV12_ROOTS_APPENDED) == 0 && t->count(999) == 0,
+          "d3d12_multiview: off in a process where no mod started it (no hooks, no room, no root signature changed)");
+}
+
 int SIM_QVFR_TEST_MAIN() {
+    d3d12_multiview_append();
     refuses_other_tables();
     defaults_beyond_the_table();
     structs_round_trip();

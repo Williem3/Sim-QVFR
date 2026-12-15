@@ -482,6 +482,60 @@ typedef struct SqvfrTextureWidenRule {
                                  its vtable and, from 2026-12-07, at d3d11's functions: SQVFR_MVS_COUNT_GETDESC_*) */
 } SqvfrTextureWidenRule;
 
+/* The D3D12 multi-view service (SqvfrHost::d3d12_multiview; appended to ABI 1 2026-12-15): a D3D12 game's own
+ * single-pass stereo draws (one draw, both eyes: SV_InstanceID & 1 written to SV_ViewportArrayIndex, two viewports side
+ * by side in one double-wide target) also draw the two focus views, with no replay of the game's work. The core makes
+ * the game's eye-atlas render and depth textures with a second array slice (the game's views still address slice 0),
+ * appends a root constant buffer (b0 space999) to its root signatures, makes a twin of each pipeline with a stereo
+ * vertex shader (its shaders rewritten by their signatures: the focus pass remapped into slice 1, the pixel shader's
+ * SV_Position mapped back to its eye's pixels) and, in a stereo pass, draws each draw a second time as the focus pass.
+ * All sized (append-only). Nothing of it runs for a mod that doesn't call `early`. */
+typedef struct SqvfrD3D12MultiViewStart {
+    uint32_t size;
+    uint32_t eyeWidth, eyeHeight; /* one eye of the game's double-wide target; 0, 0: the size the core last offered the
+                                     game (SqvfrMod::views_offered), read at each creation */
+    int32_t debugImage; /* 1: debug_image answers (the focus views from the game's scene colour, before its post) */
+} SqvfrD3D12MultiViewStart;
+
+/* The focus views for the frames recorded from now on (each xrEndFrame). */
+typedef struct SqvfrD3D12MultiViewFrame {
+    uint32_t size;
+    double box, boxY;     /* the focus box's half extent in each eye's NDC (boxY 0: as box) */
+    float centre[2][2];   /* each eye's box centre in its NDC (x right, y up) */
+    double scale, scaleY; /* focus pixels per eye pixel each way (scaleY 0: as scale); capped by the room (logged) */
+} SqvfrD3D12MultiViewFrame;
+
+typedef struct SqvfrD3D12MultiView {
+    uint32_t size; /* sizeof as the core was built */
+    /* xrCreateInstance, before the game makes its device (call it before other D3D12 hooks of the mod: the game's own
+     * root signatures then reach those as the game made them). 1 on, 0 off (the log says why). */
+    int32_t (*early)(const SqvfrD3D12MultiViewStart* start);
+    /* xrCreateSession: `device` an ID3D12Device*, `queue` the ID3D12CommandQueue* that presents. */
+    int32_t (*session)(void* device, void* queue);
+    void (*frame)(const SqvfrD3D12MultiViewFrame* frame);
+    /* The debug image (both focus views side by side) as a SqvfrFocusImage's image and state (box and offset left to
+     * the caller), its work recorded on the queue now. 0: none yet. */
+    int32_t (*debug_image)(void** image, int32_t* state);
+    /* What it did since the process started (SQVFR_MV12_*); 0 for a counter this core doesn't know. */
+    uint64_t (*count)(uint32_t which);
+} SqvfrD3D12MultiView;
+
+enum {
+    SQVFR_MV12_ROOTS_APPENDED = 0,
+    SQVFR_MV12_ROOTS_REFUSED = 1,
+    SQVFR_MV12_ROOM_TEXTURES = 2,
+    SQVFR_MV12_TWINS_MADE = 3,
+    SQVFR_MV12_TWINS_REFUSED = 4,
+    SQVFR_MV12_TWINS_FROM_CACHE = 5,
+    SQVFR_MV12_STEREO_PASSES = 6,
+    SQVFR_MV12_DOUBLED_DRAWS = 7,
+    SQVFR_MV12_DOUBLED_INDIRECT = 8,
+    SQVFR_MV12_PER_EYE_DRAWS = 9,
+    SQVFR_MV12_STEREO_DRAWS_NO_TWIN = 10,
+    SQVFR_MV12_COPIES_NARROWED = 11,
+    SQVFR_MV12_SLICE_CLEARS = 12
+};
+
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
 typedef struct SqvfrTextureWidened {
     uint32_t size;
@@ -882,6 +936,9 @@ typedef struct SqvfrHost {
      * 1 with its sizes in `out` (an out struct: its `size` set by the mod), else 0 (`out` untouched). Any thread.
      * sqvfr::texture_widened (mod.hpp) wraps it. */
     int32_t (*texture_widened)(void* texture, SqvfrTextureWidened* out);
+    /* Appended to ABI 1 (2026-12-15): the D3D12 multi-view service's table (SqvfrD3D12MultiView), the process's; read
+     * each of its entries only where its `size` covers it. Null (an older core): not offered. */
+    const SqvfrD3D12MultiView* (*d3d12_multiview)(void);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

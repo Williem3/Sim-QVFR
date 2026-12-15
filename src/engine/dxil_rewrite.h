@@ -17,6 +17,7 @@
 //   2: the left focus view's pixel map    (focusOrigin.x, focusOrigin.y, eyeOrigin.x, eyeOrigin.y)
 //   3: the left focus view's inverse scale (invScale.x, invScale.y, unused, unused)
 //   4, 5: the right focus view's, as 2 and 3
+//   6: x the focus pass flag (Options::focusFromFlag: the draw is made twice, 0 then 1; else unused)
 // A per-eye pipeline (kPerEyeToPair) reads rows 0, 2 and 3 only: the caller binds a view of the buffer whose rows hold
 // that draw's eye.
 #pragma once
@@ -30,7 +31,7 @@ namespace simqvfr::dxil {
 
 inline constexpr uint32_t kRemapSpace = 999;
 inline constexpr uint32_t kRemapRegister = 0;
-inline constexpr uint32_t kRemapRows = 6;
+inline constexpr uint32_t kRemapRows = 7;
 inline constexpr uint32_t kRemapBytes = kRemapRows * 16;
 
 enum class Transform {
@@ -62,6 +63,16 @@ struct Options {
     // SV_ViewportArrayIndex; the pixel shader's input takes the same register and component. Null: its first free row.
     const uint8_t* linkedVs = nullptr;
     size_t linkedVsSize = 0;
+    // The vertex transforms: focus from row 6.x (1 in the focus pass, the draw made twice by the caller) instead of from
+    // the instance's bits; the game's instances are then left as they are (no doubled instances, no step-rate edit).
+    bool focusFromFlag = false;
+    // The vertex transforms: SV_RenderTargetArrayIndex = focus too (the focus views in the targets' second slice).
+    bool arrayIndex = false;
+    // The vertex transforms: the view (0-3: eye + 2 x focus; per-eye: focus) also written to a plain nointerpolation
+    // output SQVFR_VIEW at row max(viewRow, its first free output row), which kPixelFocusToEye then reads (its
+    // SV_ViewportArrayIndex register may hold a rasterizer value in the pixel shader, e.g. SV_IsFrontFace).
+    bool viewOutput = false;
+    int viewRow = 0;
     // The shader's dx.valver newer than dxil.dll's validator: lowered to the validator's (a test of an older DXC) instead
     // of refused.
     bool lowerValidatorVersion = false;
@@ -104,6 +115,8 @@ Result rewrite(const uint8_t* data, size_t size, const Options& options);
 // Writes the BYPASS hash (16 bytes of 0x01) at bytes 4-19 of a DXBC/DXIL container.
 void stamp_bypass(std::vector<uint8_t>& container);
 bool is_dxil_container(const uint8_t* data, size_t size);  // "DXBC" with a DXIL part
+// The first signature rows no element uses (inputs, outputs). False: not disassembled or read.
+bool signature_free_rows(const uint8_t* data, size_t size, int& inputs, int& outputs);
 
 // Compiles HLSL with dxcompiler (tests and fixtures): `args` as dxc's command line, e.g. {L"-T", L"vs_6_5"}.
 std::vector<uint8_t> compile_hlsl(const std::string& source, const std::vector<std::wstring>& args,

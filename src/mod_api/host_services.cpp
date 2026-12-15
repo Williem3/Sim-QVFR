@@ -20,6 +20,7 @@
 #include "../engine/framegen_wanted.h"
 #include "../engine/nvapi_stereo.h"
 #include "../engine/multi_view_shaders.h"
+#include "../engine/d3d12_multiview.h"
 #include "../engine/texture_widen.h"
 #include "../games/game_notice.h"
 #include "../games/qvfr_off.h"
@@ -868,6 +869,61 @@ int32_t host_texture_widen(const SqvfrTextureWidenRule* rule) {
         return 0;
     }
 }
+// The D3D12 multi-view service (engine/d3d12_multiview.h); sized structs read as far as their `size`.
+int32_t mv12_early(const SqvfrD3D12MultiViewStart* start) {
+    const SqvfrD3D12MultiViewStart st = sqvfr::read_sized(start);
+    if (!start) return 0;
+    mv12::Options o;
+    o.eyeW = st.eyeWidth;
+    o.eyeH = st.eyeHeight;
+    o.debugImage = st.debugImage != 0;
+    try {
+        return mv12::early(o) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+int32_t mv12_session(void* device, void* queue) {
+    try {
+        return mv12::session(static_cast<ID3D12Device*>(device), static_cast<ID3D12CommandQueue*>(queue)) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+void mv12_frame(const SqvfrD3D12MultiViewFrame* frame) {
+    if (!frame) return;
+    const SqvfrD3D12MultiViewFrame f = sqvfr::read_sized(frame);
+    mv12::Geometry g;
+    g.box = f.box;
+    g.boxY = f.boxY;
+    std::memcpy(g.centre, f.centre, sizeof(g.centre));
+    try {
+        mv12::frame_from(g, f.scale, f.scaleY);
+    } catch (...) {
+    }
+}
+int32_t mv12_debug_image(void** image, int32_t* state) {
+    if (!image || !state) return 0;
+    ID3D12Resource* r = nullptr;
+    D3D12_RESOURCE_STATES s{};
+    try {
+        if (!mv12::debug_image(r, s)) return 0;
+    } catch (...) {
+        return 0;
+    }
+    *image = r;
+    *state = static_cast<int32_t>(s);
+    return 1;
+}
+uint64_t mv12_count(uint32_t which) {
+    return mv12::count(static_cast<mv12::Count>(which));
+}
+const SqvfrD3D12MultiView* host_d3d12_multiview() {
+    static const SqvfrD3D12MultiView table = {
+        sizeof(SqvfrD3D12MultiView), mv12_early, mv12_session, mv12_frame, mv12_debug_image, mv12_count};
+    return &table;
+}
+
 int32_t host_texture_widened(void* texture, SqvfrTextureWidened* out) {
     simqvfr::widen::Widened w;
     if (!out || !simqvfr::widen::widened(texture, w))
@@ -952,6 +1008,7 @@ const SqvfrHost& host_table() {
         h.save_region = host_save_region;
         h.texture_widen = host_texture_widen;
         h.texture_widened = host_texture_widened;
+        h.d3d12_multiview = host_d3d12_multiview;
         return h;
     }();
     return host;

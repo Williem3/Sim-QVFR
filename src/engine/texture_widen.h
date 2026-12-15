@@ -50,6 +50,7 @@ bool set_rule(const Rule* rule, std::string* why = nullptr);
 bool active();  // a rule is set (one atomic load: the creation entries' fast path)
 // The eye size the layer offered the game (xrEnumerateViewConfigurationViews), for a rule of 0, 0.
 void note_offered(uint32_t width, uint32_t height);
+void offered(uint32_t& width, uint32_t& height);  // that size (0, 0 before the game asked)
 
 // A creation through a hooked device's entry (multi_view_shaders.cpp), the rule active: `original` the device's own
 // entry, `caller` the creating call's return address (the core's own and a mod's creations pass as asked).

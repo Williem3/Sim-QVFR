@@ -82,3 +82,12 @@ size_t simqvfr_slot_SetComputeRootShaderResourceView(void) { return SLOT(ID3D12G
 size_t simqvfr_slot_SetComputeRootUnorderedAccessView(void) { return SLOT(ID3D12GraphicsCommandListVtbl, SetComputeRootUnorderedAccessView); }
 size_t simqvfr_slot_SetPredication(void) { return SLOT(ID3D12GraphicsCommandListVtbl, SetPredication); }
 size_t simqvfr_slot_DispatchMesh(void) { return SLOT(ID3D12GraphicsCommandList6Vtbl, DispatchMesh); }
+size_t simqvfr_slot_ResourceGetDesc(void) {
+    return SLOT(ID3D12ResourceVtbl, GetDesc);
+}
+size_t simqvfr_slot_ResourceGetDesc1(void) {
+    return SLOT(ID3D12Resource2Vtbl, GetDesc1);
+}
+size_t simqvfr_slot_ResourceSlots(void) {
+    return sizeof(ID3D12Resource2Vtbl) / sizeof(void*);
+}

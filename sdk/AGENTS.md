@@ -223,6 +223,26 @@ pass and switches them in. What each side does:
   `_COPY_SUBRESOURCE_REGION1` (observer `copy`, appended 2026-12-07) and `resolve_replace` (with
   `SQVFR_D3D11_RESOLVE_SUBRESOURCE`) to see them and, returning nonzero, do them yourself on the asked part (the game's
   call is then not passed on). Not asked, those functions aren't hooked.
+- **D3D12 single-pass stereo to four views** (appended 2026-12-15, experimental; nothing happens until you call it). For a
+  D3D12 game that draws both eyes in one draw (`SV_InstanceID & 1` written to `SV_ViewportArrayIndex`, two viewports
+  side by side in one double-wide target): `host->d3d12_multiview()` gives a sized `SqvfrD3D12MultiView` table. Call its
+  `early` at `xrCreateInstance` (before the game's device, and before any D3D12 hook of your own, so yours still see the
+  game's root signatures as it made them), `session` with the game's device and queue, and `frame` each `xrEndFrame`
+  with the box, each eye's box centre and the density. What the core then does, all at the API: every 2D render or
+  depth texture of the eye atlas's size (2 x the eye offered, by the eye's height) is made with a **second array
+  slice** (the game's `TEXTURE2D` views still address slice 0, so reads by normalised coordinates don't move; `GetDesc`
+  answers one layer to every caller but the D3D12 runtime's own modules, which need the real two); every root signature
+  gets one root CBV appended (b0 space999, all stages; refused when the 64-DWORD budget is full or the space is used);
+  each pipeline with a stereo vertex shader gets a **twin** made on a worker thread and cached on disk (`logs\dxil-cache`):
+  its VS rewritten by its signature (the focus pass's `SV_Position` remapped into its eye's focus box,
+  `SV_ViewportArrayIndex` + 2, `SV_RenderTargetArrayIndex` 1), its PS's `SV_Position` mapped back to its eye's pixels
+  (so screen-space reads stay the eye's). In a stereo pass the two viewports become four, the targets are bound
+  through views of both slices, a clear clears slice 1 too, and each draw (and each `ExecuteIndirect`) under a twin is
+  made a second time with the focus flag set: the game's arguments, instance counts and input layouts are unchanged.
+  Needs `dxcompiler.dll` (and `dxil.dll` to validate and sign) of at least the version the game was compiled with:
+  `SIM_QVFR_DXC_DIR`, the core's folder, else the Windows SDK's. Its log lines start `d3d12 multiview:` (each decision,
+  and a summary each second); `count` (`SQVFR_MV12_*`) gives the same numbers. Not yet: the game's post and upscaler on
+  the focus views, per-eye passes (drawn eye only), placed (heap) targets, multisampled debug copies.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel
@@ -571,6 +591,7 @@ covers it; `mod.hpp`'s helpers do that for the ones they wrap.
 | `compare_regions` | Appended after ABI 1 froze. A diagnostic: two regions of the game's D3D11 textures (any of its colour formats, MSAA resolved, B resampled to A's size) compared without stalling, one line in the session log a few frames later: the best alignment, the brightness ratio, the cell median ratio and the share of cells that differ beyond it (`sqvfr::compare_regions`; call it with no texture once a frame while compares wait, `sqvfr::compare_regions_poll`). |
 | `compare_result`, `save_region` | Appended after ABI 1 froze. `compare_result`: a compare's numbers back to the mod (`sqvfr::compare_result`, a sized `SqvfrCompareResult`: alignment, brightness, cell median, differing share, and each region's luminance mean and 10th/50th/90th percentiles), the oldest per tag, so the mod can log its own verdict. `save_region`: a developer's diagnostic, never on by default: a region of a game texture as a PNG in the captures folder, at most 1024 pixels, without stalling (`sqvfr::save_region`; written at a later poll, the log names the file). Both false from an older core. |
 | `texture_widen`, `texture_widened` | Appended after ABI 1 froze. The game's multisampled targets of one size made wider at their creation (section 2, "Room in the game's own targets"); a texture's asked and real sizes. Both false from an older core. |
+| `d3d12_multiview` | Appended to ABI 1 (2026-12-15), experimental. The D3D12 single-pass stereo to four views service's table (section 2, "D3D12 single-pass stereo to four views"). Null or beyond `size` from an older core: not offered. |
 | `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
 | `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |
 | `eye_off` | The player's one eye off (the `eyeOff` feature): -1 both on, 0 the left off, 1 the right. |

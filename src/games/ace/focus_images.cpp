@@ -8,13 +8,20 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <cwchar>
 
 #include "../../engine/framegen_wanted.h"
 #include "../../engine/shader_dump.h"
 #include "../../log.h"
+#include "../../mod_api/mod_api.h"
 #include "../../probe/focus_ngx.h"
+#ifdef SIM_QVFR_MOD_BUILD
+#include "../../mod_api/core_shim.h"
+#else
+#include "../../mod_api/host_services.h"
+#endif
 #include "fingerprint_gate.h"
 #include "replay_mirror.h"
 #include "replay_probe.h"
@@ -28,6 +35,36 @@ using simqvfr::FocusImage;
 using simqvfr::FocusImagesStart;
 
 UINT read_uint(const wchar_t* ini, const wchar_t* key, UINT def) { return GetPrivateProfileIntW(L"experiment", key, def, ini); }
+
+// [experiment] ace_multiview=1 (gate F1a, a test): the core's D3D12 multi-view service (SqvfrHost::d3d12_multiview) draws
+// the focus views from ACE's own single-pass stereo draws instead of the replay. ace_multiview_debug=1: the compositor
+// gets its debug image (the focus views from ACE's scene colour before its post, tonemapped by us).
+const SqvfrD3D12MultiView* multiview_table() {
+#ifdef SIM_QVFR_MOD_BUILD
+    const SqvfrHost* h = sqvfr_shim::bound_host();
+    if (!h || h->size < offsetof(SqvfrHost, d3d12_multiview) + sizeof(h->d3d12_multiview) || !h->d3d12_multiview)
+        return nullptr;
+    return h->d3d12_multiview();
+#else
+    return simqvfr::mod_api::host_table().d3d12_multiview();
+#endif
+}
+template <class T>
+bool reaches(const SqvfrD3D12MultiView* t, T SqvfrD3D12MultiView::* field) {
+    return t &&
+           static_cast<size_t>(reinterpret_cast<const char*>(&(t->*field)) - reinterpret_cast<const char*>(t)) +
+                   sizeof(T) <=
+               t->size &&
+           t->*field;
+}
+
+struct Multiview {
+    const SqvfrD3D12MultiView* table = nullptr;  // set when ace_multiview=1 and the service started
+    bool debug = false;
+    double box = 0, boxY = 0, scale = 1, scaleY = 0;
+    float centre[2][2] = {};
+};
+Multiview mv;
 
 // The replay's own switches, as the layer's config read them before they moved here (layer/config.cpp).
 simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
@@ -102,12 +139,41 @@ public:
         // probes on their own (a research mode); ACE's root signatures read as it makes them, from before its device.
         if (!s.apiPath)
             simqvfr::ace_fingerprints_start(ini);
+        // The multi-view service's hooks before ACE's fingerprint hooks: those (installed after, so called first) still
+        // read ACE's root signatures as ACE made them, before our parameter is appended.
+        if (s.mode == 3 && s.compose && read_uint(ini, L"ace_multiview", 0) != 0) {
+            const SqvfrD3D12MultiView* t = multiview_table();
+            SqvfrD3D12MultiViewStart start{sizeof(SqvfrD3D12MultiViewStart), 0, 0,
+                                           read_uint(ini, L"ace_multiview_debug", 0) != 0};
+            if (!reaches(t, &SqvfrD3D12MultiView::early) || !reaches(t, &SqvfrD3D12MultiView::frame)) {
+                simqvfr::log_line(
+                    "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");
+            } else if (!t->early(&start)) {
+                simqvfr::log_line(
+                    "ace multiview: the core's multi-view service didn't start (its line above says why): the replay "
+                    "runs");
+            } else {
+                mv.table = t;
+                mv.debug = start.debugImage != 0;
+                mv.box = s.boxFraction;
+                mv.boxY = s.boxFractionY;
+                mv.scale = s.pixelScale;
+                mv.scaleY = s.pixelScaleY;
+                simqvfr::logf(
+                    "ace multiview: on (ace_multiview=1): ACE's own stereo draws draw the focus views, no replay; "
+                    "debug compose %s; box %.0f%%, %.2f focus pixels per eye pixel",
+                    mv.debug ? "on (ace_multiview_debug=1)" : "off: the focus views are drawn but not composed",
+                    s.boxFraction * 100, s.pixelScale);
+            }
+        }
         simqvfr::ace_fingerprints_early_hooks();
         // ACE's API path draws its focus views from ACE's single-pass stereo lists: on before ACE makes its renderer.
         if (s.compose && !simqvfr::ace_fingerprints_closed())
             simqvfr::ace_single_pass_stereo_on();
         if (s.mode == 3)  // [experiment] shader_dump: the core's dump of each pipeline's VS/PS (before ACE makes them)
             simqvfr::shader_dump_start(ini);
+        if (mv.table)  // (the replay's early hooks, DLSS and frame generation below are the replay's: not installed)
+            return;
         if (s.mode == 3 && read_uint(ini, L"replay_shader_capture", 0) != 0)
             simqvfr::replay_shader_capture_enable();  // (before the game makes its pipelines)
         if (s.mode == 3)
@@ -166,16 +232,62 @@ public:
         }
     }
     bool start(const FocusImagesStart& s) override {
+        if (mv.table) {
+            const bool on = reaches(mv.table, &SqvfrD3D12MultiView::session) && mv.table->session(s.device, s.queue);
+            simqvfr::logf("ace multiview: session %s", on ? "started" : "refused (the service's line above says why)");
+            return on;
+        }
         return simqvfr::replay_probe_start(s.device, s.mode, s.queue, read_switches(s));
     }
-    void frame_end() override { simqvfr::replay_probe_frame_end(); }
-    void set_gaze(const float (&ndc)[2][2]) override { simqvfr::replay_probe_set_gaze(ndc); }
-    void set_size(double k, double kY, double renderScale) override { simqvfr::replay_probe_set_size(k, kY, renderScale); }
-    void set_box(double box, double boxY) override { simqvfr::replay_probe_set_box(box, boxY); }
-    void set_eye_scale(double scale) override { simqvfr::replay_probe_set_eye_scale(scale); }
-    void set_stock(bool on) override { simqvfr::replay_probe_set_stock(on); }
-    void set_eye_texture_match(double share, double mips) override { simqvfr::replay_probe_set_eye_texture_match(share, mips); }
+    void frame_end() override {
+        if (!mv.table) return simqvfr::replay_probe_frame_end();
+        SqvfrD3D12MultiViewFrame f{sizeof(SqvfrD3D12MultiViewFrame), mv.box, mv.boxY, {}, mv.scale, mv.scaleY};
+        std::memcpy(f.centre, mv.centre, sizeof(f.centre));
+        mv.table->frame(&f);
+    }
+    void set_gaze(const float (&ndc)[2][2]) override {
+        if (mv.table) return static_cast<void>(std::memcpy(mv.centre, ndc, sizeof(mv.centre)));
+        simqvfr::replay_probe_set_gaze(ndc);
+    }
+    void set_size(double k, double kY, double renderScale) override {
+        if (mv.table) {  // k: the focus views' output share of the eye (box x density); 0 unchanged
+            if (k > 0 && mv.box > 0) mv.scale = k / mv.box;
+            if (kY > 0) mv.scaleY = kY / (mv.boxY > 0 ? mv.boxY : mv.box);
+            return;
+        }
+        simqvfr::replay_probe_set_size(k, kY, renderScale);
+    }
+    void set_box(double box, double boxY) override {
+        if (mv.table) {
+            mv.box = box;
+            mv.boxY = boxY;
+            return;
+        }
+        simqvfr::replay_probe_set_box(box, boxY);
+    }
+    void set_eye_scale(double scale) override {
+        if (!mv.table) simqvfr::replay_probe_set_eye_scale(scale);  // (F1a: the eyes at their launch size)
+    }
+    void set_stock(bool on) override {
+        if (!mv.table) simqvfr::replay_probe_set_stock(on);
+    }
+    void set_eye_texture_match(double share, double mips) override {
+        if (!mv.table) simqvfr::replay_probe_set_eye_texture_match(share, mips);
+    }
     bool focus_image(FocusImage& out) override {
+        if (mv.table) {
+            void* image = nullptr;
+            int32_t state = 0;
+            if (!mv.debug || !reaches(mv.table, &SqvfrD3D12MultiView::debug_image) ||
+                !mv.table->debug_image(&image, &state))
+                return false;
+            out.image = static_cast<ID3D12Resource*>(image);
+            out.state = state;
+            out.box = mv.box;
+            out.boxY = mv.boxY;
+            std::memcpy(out.offset, mv.centre, sizeof(mv.centre));
+            return true;
+        }
         ID3D12Resource* image = nullptr;
         D3D12_RESOURCE_STATES state{};
         double box = 0, boxY = 0;
@@ -189,11 +301,17 @@ public:
         std::memcpy(out.offset, offset, sizeof(offset));
         return true;
     }
-    bool eye_region(float& fx, float& fy) override { return simqvfr::replay_probe_eye_region(fx, fy); }
-    void eye_allow(bool composed) override { simqvfr::replay_probe_eye_allow(composed); }
-    void gpu_scope(bool compositor) override { simqvfr::replay_probe_gpu_scope(compositor); }
-    bool census(unsigned frames) override { return simqvfr::replay_probe_census(frames); }
-    void set_live_diag(unsigned bits) override { simqvfr::replay_probe_set_live_diag(bits); }
+    bool eye_region(float& fx, float& fy) override { return !mv.table && simqvfr::replay_probe_eye_region(fx, fy); }
+    void eye_allow(bool composed) override {
+        if (!mv.table) simqvfr::replay_probe_eye_allow(composed);
+    }
+    void gpu_scope(bool compositor) override {
+        if (!mv.table) simqvfr::replay_probe_gpu_scope(compositor);
+    }
+    bool census(unsigned frames) override { return !mv.table && simqvfr::replay_probe_census(frames); }
+    void set_live_diag(unsigned bits) override {
+        if (!mv.table) simqvfr::replay_probe_set_live_diag(bits);
+    }
     void set_dlss_presets(int eye, int focus) override { simqvfr::focus_ngx::set_presets(eye, focus); }
     bool dlss_state(simqvfr::FocusDlssState& out) override {
         const simqvfr::focus_ngx::State d = simqvfr::focus_ngx::state();
