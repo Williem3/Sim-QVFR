@@ -257,7 +257,8 @@ public:
     }
     void frame_end() override {
         if (!mv.table) return simqvfr::replay_probe_frame_end();
-        SqvfrD3D12MultiViewFrame f{sizeof(SqvfrD3D12MultiViewFrame), mv.box, mv.boxY, {}, mv.scale, mv.scaleY};
+        // The centres as set_gaze gave them, off each eye's forward axis (the compositor's way): the core places them.
+        SqvfrD3D12MultiViewFrame f{sizeof(SqvfrD3D12MultiViewFrame), mv.box, mv.boxY, {}, mv.scale, mv.scaleY, 1};
         std::memcpy(f.centre, mv.centre, sizeof(f.centre));
         mv.table->frame(&f);
     }
@@ -311,9 +312,18 @@ public:
                 return false;
             out.image = static_cast<ID3D12Resource*>(image);
             out.state = state;
-            out.box = mv.box;
-            out.boxY = mv.boxY;
-            std::memcpy(out.offset, mv.centre, sizeof(mv.centre));
+            // The box and centres this image was drawn with (not the latest frame's): from a core that offers them.
+            SqvfrD3D12MultiViewFrame drawn{sizeof(SqvfrD3D12MultiViewFrame)};
+            if (reaches(mv.table, &SqvfrD3D12MultiView::debug_frame) && mv.table->debug_frame(&drawn) &&
+                drawn.centreOffAxis) {
+                out.box = drawn.box;
+                out.boxY = drawn.boxY;
+                std::memcpy(out.offset, drawn.centre, sizeof(out.offset));
+            } else {
+                out.box = mv.box;
+                out.boxY = mv.boxY;
+                std::memcpy(out.offset, mv.centre, sizeof(mv.centre));
+            }
             return true;
         }
         ID3D12Resource* image = nullptr;

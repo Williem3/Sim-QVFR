@@ -3136,13 +3136,31 @@ void d3d12_multiview_append() {
     frame.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewFrame, scale));
     simqvfr::mv12::Geometry g;
     double scale = 0, scaleY = -1;
-    const bool read = simqvfr::mod_api::mv12_frame_args(&frame, g, scale, scaleY);
+    bool offAxis = true;
+    const bool read = simqvfr::mod_api::mv12_frame_args(&frame, g, scale, scaleY, offAxis);
     check(read && g.box == 0.23 && g.boxY == 0.2 && g.centre[0][0] == 0.1f && scale == 1.0 && scaleY == 0.0,
           "d3d12_multiview: a frame cut before scale: density 1, the box and centres as sent");
     frame.size = sizeof(frame);
     frame.scale = std::nan("");
-    simqvfr::mod_api::mv12_frame_args(&frame, g, scale, scaleY);
+    simqvfr::mod_api::mv12_frame_args(&frame, g, scale, scaleY, offAxis);
     check(scale == 1.0 && scaleY == 2.5, "d3d12_multiview: a NaN density read as 1");
+    // centreOffAxis (appended 2026-12-15): a frame cut before it keeps its centres in the eye's NDC, as before.
+    frame.scale = 2.75;
+    frame.centreOffAxis = 1;
+    frame.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewFrame, centreOffAxis));
+    offAxis = true;
+    simqvfr::mod_api::mv12_frame_args(&frame, g, scale, scaleY, offAxis);
+    const bool olderNdc = !offAxis && g.centre[0][0] == 0.1f;
+    frame.size = sizeof(frame);
+    simqvfr::mod_api::mv12_frame_args(&frame, g, scale, scaleY, offAxis);
+    check(olderNdc && offAxis, "d3d12_multiview: a frame cut before centreOffAxis: NDC centres; with it: off axis");
+    // debug_frame (appended 2026-12-15): a table as an earlier core of this branch built it ends before it.
+    const std::size_t beforeDebugFrame = offsetof(SqvfrD3D12MultiView, debug_frame);
+    check(t && t->debug_frame && beforeDebugFrame + sizeof(t->debug_frame) == sizeof(SqvfrD3D12MultiView) &&
+              offsetof(SqvfrD3D12MultiView, count) + sizeof(t->count) == beforeDebugFrame,
+          "d3d12_multiview: debug_frame appended after count, the table's new end");
+    SqvfrD3D12MultiViewFrame none{sizeof(none)};
+    check(t && t->debug_frame(&none) == 0, "d3d12_multiview: debug_frame answers 0 before any image");
 }
 
 int SIM_QVFR_TEST_MAIN() {

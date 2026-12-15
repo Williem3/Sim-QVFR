@@ -886,7 +886,8 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     o.root = st.noRoot == 0;
     return o;
 }
-bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, double& scale, double& scaleY) {
+bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, double& scale, double& scaleY,
+                     bool& offAxis) {
     if (!frame) return false;
     const SqvfrD3D12MultiViewFrame f = sqvfr::read_sized(frame);
     g = {};
@@ -895,6 +896,7 @@ bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, d
     std::memcpy(g.centre, f.centre, sizeof(g.centre));
     scale = std::isfinite(f.scale) && f.scale > 0 ? f.scale : 1.0;
     scaleY = std::isfinite(f.scaleY) && f.scaleY > 0 ? f.scaleY : 0.0;
+    offAxis = f.centreOffAxis != 0;  // (0 from a mod built before it: the centre in the eye's NDC)
     return true;
 }
 
@@ -918,9 +920,10 @@ int32_t mv12_session(void* device, void* queue) {
 void mv12_frame(const SqvfrD3D12MultiViewFrame* frame) {
     mv12::Geometry g;
     double scale = 1, scaleY = 0;
-    if (!mv12_frame_args(frame, g, scale, scaleY)) return;
+    bool offAxis = false;
+    if (!mv12_frame_args(frame, g, scale, scaleY, offAxis)) return;
     try {
-        mv12::frame_from(g, scale, scaleY);
+        mv12::frame_from(g, scale, scaleY, offAxis);
     } catch (...) {
     }
 }
@@ -937,6 +940,21 @@ int32_t mv12_debug_image(void** image, int32_t* state) {
     *state = static_cast<int32_t>(s);
     return 1;
 }
+int32_t mv12_debug_frame(SqvfrD3D12MultiViewFrame* out) {
+    mv12::Geometry g;
+    if (!out || !mv12::debug_geometry(g)) return 0;
+    SqvfrD3D12MultiViewFrame f{};
+    f.size = sizeof(f);
+    f.box = g.box;
+    f.boxY = g.boxY;
+    std::memcpy(f.centre, g.given, sizeof(f.centre));
+    f.scale = g.eyeW && g.box > 0 ? g.focusW / (g.eyeW * g.box) : 0.0;
+    const double boxY = g.boxY > 0 ? g.boxY : g.box;
+    f.scaleY = g.eyeH && boxY > 0 ? g.focusH / (g.eyeH * boxY) : 0.0;
+    f.centreOffAxis = g.offAxis ? 1 : 0;
+    sqvfr::write_sized(out, f);
+    return 1;
+}
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
@@ -947,8 +965,13 @@ uint64_t mv12_count(uint32_t which) {
     return mv12::count(static_cast<mv12::Count>(which));
 }
 const SqvfrD3D12MultiView* host_d3d12_multiview() {
-    static const SqvfrD3D12MultiView table = {
-        sizeof(SqvfrD3D12MultiView), mv12_early, mv12_session, mv12_frame, mv12_debug_image, mv12_count};
+    static const SqvfrD3D12MultiView table = {sizeof(SqvfrD3D12MultiView),
+                                              mv12_early,
+                                              mv12_session,
+                                              mv12_frame,
+                                              mv12_debug_image,
+                                              mv12_count,
+                                              mv12_debug_frame};
     return &table;
 }
 

@@ -701,7 +701,7 @@ target_link_libraries(gpu_marks_test PRIVATE sim_qvfr_core d3d11)
 # The D3D12 multi-view service (gate F1a): its pure parts, the root signature append, the twin cache, and the service
 # end to end on WARP (a room texture's second slice, a stereo draw made twice into it) (tests/d3d12_multiview_test.cpp).
 sim_qvfr_test(d3d12_multiview_test tests/d3d12_multiview_test.cpp)
-target_include_directories(d3d12_multiview_test PRIVATE src)
+target_include_directories(d3d12_multiview_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(d3d12_multiview_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(d3d12_multiview_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(d3d12_multiview_test PRIVATE sim_qvfr_core d3d12 dxgi)

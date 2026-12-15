@@ -35,6 +35,7 @@
 #include "engine/object_vtable.h"
 #include "engine/texture_widen.h"
 #include "log.h"
+#include "quad/focus_turn.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -133,7 +134,8 @@ enum Said {
     kSayLibrary,
     kSayDebugSkip,
     kSayCached,
-    kSayDrained
+    kSayDrained,
+    kSayRect
 };
 
 struct Room {
@@ -215,6 +217,10 @@ std::atomic<uint32_t> frameSlot{0};
 std::atomic<bool> geometryKnown{false};
 SRWLOCK geometryLock = SRWLOCK_INIT;
 Geometry geometry;  // under geometryLock
+Geometry slotGeometry[kFrames];  // under geometryLock: what each ring slot's constants were written from (kFrames)
+SRWLOCK tangentLock = SRWLOCK_INIT;
+float eyeTan[2][4] = {};  // under tangentLock (eye_tangents)
+bool eyeTanKnown = false;
 std::atomic<uint64_t> frames{0};
 std::atomic<ULONGLONG> sessionTick{0}, firstFrameTick{0}, hooksTick{0};
 
@@ -320,9 +326,12 @@ bool ensure_constants(ID3D12Device* d) {
     return constantsVa.load(std::memory_order_acquire) != 0;
 }
 
-D3D12_GPU_VIRTUAL_ADDRESS cbv(bool focus) {
+D3D12_GPU_VIRTUAL_ADDRESS cbv_at(uint32_t slot, bool focus) {
     const D3D12_GPU_VIRTUAL_ADDRESS va = constantsVa.load(std::memory_order_acquire);
-    return va ? va + (frameSlot.load(std::memory_order_acquire) * 2 + (focus ? 1 : 0)) * kCbvBytes : 0;
+    return va ? va + (slot * 2 + (focus ? 1 : 0)) * kCbvBytes : 0;
+}
+D3D12_GPU_VIRTUAL_ADDRESS cbv(bool focus) {
+    return cbv_at(frameSlot.load(std::memory_order_acquire), focus);
 }
 
 // ---- the original entries ----
@@ -1338,6 +1347,7 @@ struct ListState {
     ID3D12Resource* debugTarget = nullptr;  // the pass's first render target, a room texture (the debug compose's)
     D3D12_RESOURCE_STATES debugState = D3D12_RESOURCE_STATE_RENDER_TARGET;  // its slice 1's state now (bound: RT)
     uint32_t passFocusDraws = 0;                                            // focus passes drawn in the pass so far
+    uint32_t focusSlot = 0;  // the constants' ring slot the pass's focus draws read (its geometry: slotGeometry)
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -1673,7 +1683,8 @@ ID3D12PipelineState* before_draw(List*, ListState& s, uint32_t instances) {
 void focus_pass(List* l, ListState& s, ID3D12PipelineState* twin) {
     psoOriginal(l, twin);
     bump(kTwinBinds);
-    l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(true));
+    s.focusSlot = frameSlot.load(std::memory_order_acquire);
+    l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, true));
     ++s.passFocusDraws;
 }
 void eye_pass(List* l, const ListState& s) {  // the game's own pipeline and our flag-0 constants back
@@ -1751,6 +1762,9 @@ struct Debug {
     DXGI_FORMAT rawFormat = DXGI_FORMAT_UNKNOWN;
     uint32_t rawW = 0, rawH = 0;
     uint32_t w = 0, h = 0;
+    Geometry rawGeometry;    // the frame the last copy's focus passes were drawn with (under rawLock)
+    Geometry imageGeometry;  // ... the image debug_image last answered (under rawLock)
+    bool imageGeometryKnown = false;
     std::atomic<uint64_t> copies{0};
     std::mutex composeLock;        // the compositor's side
     ComPtr<ID3D12Resource> image;  // tonemapped, R8G8B8A8_UNORM (the focus image)
@@ -1795,9 +1809,12 @@ DXGI_FORMAT readable(DXGI_FORMAT f) {
 }
 
 // The debug copy: slice 1's focus views (subresource of mip 0, slice 1), taken from `state` (slice 1's, as mirrored).
-void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURCE_STATES state) {
+void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURCE_STATES state, uint32_t slot) {
     Geometry g;
-    if (room.samples > 1 || !geometry_now(g) || !device) return;
+    AcquireSRWLockShared(&geometryLock);
+    g = slotGeometry[slot % kFrames];  // (the pass's focus draws read this slot's constants)
+    ReleaseSRWLockShared(&geometryLock);
+    if (room.samples > 1 || !g.focusW || !g.focusH || !device) return;
     ComPtr<ID3D12Resource> raw;
     {
         std::lock_guard<std::mutex> lock(debug.rawLock);
@@ -1827,6 +1844,7 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
         raw = debug.raw;
         debug.w = 2 * g.focusW;
         debug.h = g.focusH;
+        debug.rawGeometry = g;
     }
     const UINT second = subresource(0, 1, 0, room.mips, 2);
     D3D12_RESOURCE_BARRIER to{}, back{};
@@ -1930,7 +1948,7 @@ void finish_pass(List* l, ListState& s) {
         debugSkipped[kSkipGeometry].fetch_add(1);
         return;
     }
-    debug_copy(l, target, room, s.debugState);
+    debug_copy(l, target, room, s.debugState, s.focusSlot);
     bump(kDebugPassesEnded);
 }
 
@@ -2344,6 +2362,33 @@ bool active() {
     return is_active();
 }
 
+// Each second, the debug image's frame: the rectangle each eye's focus view rendered and the one the compositor places
+// that image over (offset_focus_tangents, replay_compose's, from the same centres), both in the eye's tangents (left,
+// right, up, down). They match when the centres and the FOV agree; a difference is the misplacement in tangents.
+void log_rects() {
+    Geometry g;
+    if (!debug_geometry(g)) return;
+    if (!g.tanKnown) {
+        if (say(kSayRect, 2)) log_line("d3d12 multiview: rect: no located FOV yet (eye_tangents): rects not compared");
+        return;
+    }
+    float drawn[2][4], placed[2][4], most = 0;
+    for (int e = 0; e < 2; ++e) {
+        rendered_tangents(g, e, drawn[e]);
+        offset_focus_tangents(g.tan[e], g.box, g.boxY > 0 ? g.boxY : g.box, g.given[e], placed[e]);
+        for (int i = 0; i < 4; ++i) most = std::max(most, std::fabs(drawn[e][i] - placed[e][i]));
+    }
+    logf(
+        "d3d12 multiview: rect: eye 0 drawn %.4f %.4f %.4f %.4f composed %.4f %.4f %.4f %.4f; eye 1 drawn %.4f %.4f "
+        "%.4f %.4f composed %.4f %.4f %.4f %.4f; most apart %.5f (tangents; centres %s %.3f %.3f / %.3f %.3f, box %.3f "
+        "x "
+        "%.3f)",
+        drawn[0][0], drawn[0][1], drawn[0][2], drawn[0][3], placed[0][0], placed[0][1], placed[0][2], placed[0][3],
+        drawn[1][0], drawn[1][1], drawn[1][2], drawn[1][3], placed[1][0], placed[1][1], placed[1][2], placed[1][3],
+        most, g.offAxis ? "off axis" : "NDC", g.given[0][0], g.given[0][1], g.given[1][0], g.given[1][1], g.box,
+        g.boxY > 0 ? g.boxY : g.box);
+}
+
 // The launch cost of our hooks (HookClock), at the first frame: what they took on the game's threads, and what took the
 // time instead.
 void log_hook_times() {
@@ -2449,6 +2494,7 @@ void frame(const Geometry& g) {
     AcquireSRWLockExclusive(&geometryLock);
     const bool changed = geometry.focusW != g.focusW || geometry.focusH != g.focusH || geometry.capped != g.capped;
     geometry = g;
+    slotGeometry[next] = g;
     ReleaseSRWLockExclusive(&geometryLock);
     frameSlot.store(next, std::memory_order_release);
     geometryKnown.store(true, std::memory_order_release);
@@ -2467,6 +2513,7 @@ void frame(const Geometry& g) {
     const ULONGLONG now = GetTickCount64();
     if (now - lastTick >= 1000) {
         lastTick = now;
+        log_rects();
         uint64_t c[kCounts];
         for (uint32_t i = 0; i < kCounts; ++i) {
             const uint64_t v = count(static_cast<Count>(i));
@@ -2515,12 +2562,14 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     ComPtr<ID3D12Resource> raw;
     DXGI_FORMAT format;
     uint32_t w, h;
+    Geometry drawn;
     {
         std::lock_guard<std::mutex> lock(debug.rawLock);
         raw = debug.raw;
         format = debug.rawFormat;
         w = debug.w;
         h = debug.h;
+        drawn = debug.rawGeometry;
     }
     if (!raw || !w || !h || !debug_setup()) return false;
     Own own;
@@ -2586,12 +2635,58 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     queue->Signal(debug.fence.Get(), ++debug.fenceValue);
     image = debug.image.Get();
     state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    {
+        std::lock_guard<std::mutex> lock(debug.rawLock);
+        debug.imageGeometry = drawn;
+        debug.imageGeometryKnown = true;
+    }
     if (++debug.composed == 1) logf("d3d12 multiview: debug: first focus image composed (%ux%u)", w, h);
     return true;
 }
 
-void frame_from(Geometry g, double scale, double scaleY) {
+void eye_tangents(const float (&tan)[2][4]) {
+    AcquireSRWLockExclusive(&tangentLock);
+    std::memcpy(eyeTan, tan, sizeof(eyeTan));
+    eyeTanKnown = true;
+    ReleaseSRWLockExclusive(&tangentLock);
+}
+
+bool debug_geometry(Geometry& out) {
+    std::lock_guard<std::mutex> lock(debug.rawLock);
+    if (!debug.imageGeometryKnown) return false;
+    out = debug.imageGeometry;
+    return true;
+}
+
+void frame_from(Geometry g, double scale, double scaleY, bool offAxis) {
     eye_size(g.eyeW, g.eyeH);
+    std::memcpy(g.given, g.centre, sizeof(g.given));
+    g.offAxis = offAxis;
+    {
+        AcquireSRWLockShared(&tangentLock);
+        const bool known = eyeTanKnown;
+        float tan[2][4];
+        std::memcpy(tan, eyeTan, sizeof(tan));
+        ReleaseSRWLockShared(&tangentLock);
+        if (offAxis && known) {
+            place_off_axis(g,
+                           tan);  // the compositor's centres: off the axis, which an asymmetric eye's NDC origin isn't
+        } else if (known) {
+            std::memcpy(g.tan, tan, sizeof(g.tan));
+            g.tanKnown = true;
+        }
+        static std::atomic<int> saidPlace{-1};
+        const int how = offAxis ? (known ? 1 : 2) : 0;
+        if (saidPlace.exchange(how) != how) {
+            float axis[2][2] = {};
+            for (int e = 0; e < 2 && known; ++e) axis_ndc(tan[e], axis[e]);
+            logf("d3d12 multiview: box centres %s (the eyes' axes at NDC %.4f %.4f and %.4f %.4f)",
+                 how == 1   ? "off each eye's forward axis, placed with the located FOV (as the compositor places them)"
+                 : how == 2 ? "off each eye's forward axis, but no located FOV yet: taken as NDC until one comes"
+                            : "in each eye's NDC, as the mod gave them",
+                 axis[0][0], axis[0][1], axis[1][0], axis[1][1]);
+        }
+    }
     std::string why;
     if (!geometry_usable(g, scale, scaleY, &why)) {
         if (say(kSayGeometry, 4))

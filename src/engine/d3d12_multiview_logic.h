@@ -113,7 +113,46 @@ struct Geometry {
     float centre[2][2] = {};          // each eye's box centre in its NDC (x right, y up)
     uint32_t focusW = 0, focusH = 0;  // one focus view
     bool capped = false;              // the asked size didn't fit the room (focus_size)
+    // As the mod gave it: `given` each box's centre (in the eye's NDC, or off its forward axis with offAxis, the
+    // compositor's way: SqvfrFocusImage::offset); `tan` each eye's FOV tangents (left, right, up, down) that placed it.
+    float given[2][2] = {};
+    bool offAxis = false;
+    bool tanKnown = false;
+    float tan[2][4] = {};
 };
+
+// An eye's forward axis in its NDC: (0, 0) only for a symmetric FOV (tangents left, right, up, down).
+inline void axis_ndc(const float (&t)[4], float (&out)[2]) {
+    const float w = t[1] - t[0], h = t[2] - t[3];
+    out[0] = w > 1e-6f ? -(t[0] + t[1]) / w : 0.0f;
+    out[1] = h > 1e-6f ? -(t[2] + t[3]) / h : 0.0f;
+}
+
+// The box centres in each eye's NDC from centres off the forward axis (in units of the eye's half tangent span, as the
+// compositor places a focus image): plus the axis's NDC. The compositor's box is centred on tangent `off x half span`;
+// the NDC origin is the FOV's middle, which an asymmetric (canted) eye's axis isn't.
+inline void place_off_axis(Geometry& g, const float (&tan)[2][4]) {
+    std::memcpy(g.tan, tan, sizeof(g.tan));
+    g.tanKnown = true;
+    for (int e = 0; e < 2; ++e) {
+        float axis[2];
+        axis_ndc(tan[e], axis);
+        g.centre[e][0] = g.given[e][0] + axis[0];
+        g.centre[e][1] = g.given[e][1] + axis[1];
+    }
+}
+
+// The rectangle eye `e`'s focus view renders, in that eye's tangents (left, right, up, down): NDC [centre +- box].
+inline void rendered_tangents(const Geometry& g, int e, float (&out)[4]) {
+    const float* t = g.tan[e];
+    const double by = g.boxY > 0 ? g.boxY : g.box;
+    auto tx = [&](double ndc) { return static_cast<float>(t[0] + (ndc + 1) / 2 * (t[1] - t[0])); };
+    auto ty = [&](double ndc) { return static_cast<float>(t[3] + (ndc + 1) / 2 * (t[2] - t[3])); };
+    out[0] = tx(g.centre[e][0] - g.box);
+    out[1] = tx(g.centre[e][0] + g.box);
+    out[2] = ty(g.centre[e][1] + by);
+    out[3] = ty(g.centre[e][1] - by);
+}
 
 // The focus view's size: the box at `scale` focus pixels per eye pixel, each way (even, at least 16), within the room
 // (the second slice is the atlas: two focus views side by side need 2 x focusW <= 2 x eyeW and focusH <= eyeH). A size

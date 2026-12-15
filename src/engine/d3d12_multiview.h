@@ -60,7 +60,13 @@ bool session(ID3D12Device* device, ID3D12CommandQueue* queue);
 // usable, a box of 0 or a size that isn't finite, is ignored and logged).
 void frame(const Geometry& geometry);
 // The same from the box and the density: the eye size the service started with, the focus size within the room.
-void frame_from(Geometry geometry, double scale, double scaleY);
+// offAxis: the centres are off each eye's forward axis (the compositor's way), placed with eye_tangents' FOV.
+void frame_from(Geometry geometry, double scale, double scaleY, bool offAxis = false);
+// Each eye's FOV tangents (left, right, up, down) as the core located the game's views (the compositor's FOV): where an
+// off-axis centre sits in the eye's NDC.
+void eye_tangents(const float (&tan)[2][4]);
+// The geometry the image debug_image last answered was drawn with (the focus passes' frame, not the latest).
+bool debug_geometry(Geometry& out);
 // The debug image (both focus views side by side, R8G8B8A8_UNORM, tonemapped) and its state, recorded on the queue now.
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state);
 // The A/B switches and the census (Options), changed while running (the tests; a mod's live settings).

@@ -510,6 +510,10 @@ typedef struct SqvfrD3D12MultiViewFrame {
     double box, boxY;     /* the focus box's half extent in each eye's NDC (boxY 0: as box) */
     float centre[2][2];   /* each eye's box centre in its NDC (x right, y up) */
     double scale, scaleY; /* focus pixels per eye pixel each way (scaleY 0: as scale); capped by the room (logged) */
+    /* Appended to ABI 1 (2026-12-15): 1: `centre` is each box's centre off its eye's forward axis, as
+     * SqvfrFocusImages::set_gaze gives it and the core composes a focus image (SqvfrFocusImage::offset); the core places
+     * it with the FOV the game's views were located with. 0 (or not given): in the eye's NDC, as above. */
+    int32_t centreOffAxis;
 } SqvfrD3D12MultiViewFrame;
 
 typedef struct SqvfrD3D12MultiView {
@@ -525,6 +529,10 @@ typedef struct SqvfrD3D12MultiView {
     int32_t (*debug_image)(void** image, int32_t* state);
     /* What it did since the process started (SQVFR_MV12_*); 0 for a counter this core doesn't know. */
     uint64_t (*count)(uint32_t which);
+    /* Appended to ABI 1 (2026-12-15): the frame the image debug_image last answered was drawn with (box, boxY and
+     * centre as that frame's `frame` gave them): hand these to the compositor with that image (SqvfrFocusImage's box,
+     * boxY and offset), not the latest frame's. 0: none yet. */
+    int32_t (*debug_frame)(SqvfrD3D12MultiViewFrame* out);
 } SqvfrD3D12MultiView;
 
 enum {

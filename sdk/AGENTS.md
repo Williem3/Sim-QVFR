@@ -246,7 +246,14 @@ pass and switches them in. What each side does:
   draws that got no focus pass, by pipeline and reason (`SQVFR_MV12_NO_TWIN_*` count them) `noRooms` (no second slices) and `noRoot`
   (no root signature appended, no twins) are bisect switches; with both the service touches nothing of the game's.
   Needs `dxcompiler.dll` (and `dxil.dll` to validate and sign) of at least the version the game was compiled with:
-  `SIM_QVFR_DXC_DIR`, the core's folder, else the Windows SDK's. Its log lines start `d3d12 multiview:` (each decision,
+  `SIM_QVFR_DXC_DIR`, the core's folder, else the Windows SDK's. **Placing the box:** `frame`'s `centre` is in the
+  eye's NDC; set `centreOffAxis` 1 (appended 2026-12-15) to pass it as `SqvfrFocusImages::set_gaze` gives it (off the
+  eye's forward axis, in half spans), and the core places it with the FOV it located the game's views with, exactly
+  where the compositor places a focus image (an asymmetric, canted eye's axis is not NDC 0). With the debug image, fill
+  `SqvfrFocusImage`'s box, boxY and offset from `debug_frame` (appended 2026-12-15): the frame that image was drawn
+  with, not the latest. Each second `d3d12 multiview: rect:` logs both eyes' drawn and composed rectangles in tangents
+  and how far apart they are; the first frame logs `d3d12 multiview: hooks before the first frame` (our hooks' own time on
+  the game's threads at launch, and what took the time instead). Its log lines start `d3d12 multiview:` (each decision,
   and a summary each second); `count` (`SQVFR_MV12_*`) gives the same numbers. Safe by design: a twin is bound only
   at a draw, after `session`, with the core's constants bound for that root signature; records of a pipeline or a
   room texture go when the game releases it; the game's barriers on one subresource of a room texture are mirrored to

@@ -28,6 +28,7 @@
 #include "engine/d3d12_multiview.h"
 #include "engine/dxil_rewrite.h"
 #include "log.h"
+#include "quad/focus_turn.h"
 #include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
@@ -184,6 +185,90 @@ void logic_checks() {
     check(mv::launch_verdict(50, 25000, 32000) == mv::LaunchVerdict::kPipelinesCompiled,
           "launch: D3D12's pipeline time past half: compiled");
     check(mv::launch_verdict(50, 1000, 32000) == mv::LaunchVerdict::kGameLoading, "launch: else the game's loading");
+}
+
+// ---- the focus views where the compositor places them ----
+
+// How far (in tangents) points of the scene land from where they are, through the service's focus render (its clip
+// remap, rows 0/1, and its pixel map back to the eye, rows 2-5) and the compositor's placement of the focus image
+// (offset_focus_tangents over each eye's half of the image), both eyes, a grid over each box.
+struct Drift {
+    double compose = 0, pixelMap = 0;
+};
+Drift drift_of(const mv::Geometry& g, const float (&tan)[2][4], const float (&offset)[2][2]) {
+    Drift d;
+    float rows[mv::kRows * 4];
+    mv::remap_rows(g, true, rows);
+    for (int e = 0; e < 2; ++e) {
+        const float (&t)[4] = tan[e];
+        float placed[4];
+        simqvfr::offset_focus_tangents(t, g.box, g.boxY > 0 ? g.boxY : g.box, offset[e], placed);
+        for (int i = 0; i <= 8; ++i)
+            for (int j = 0; j <= 8; ++j) {
+                // A scene direction inside the composed box, as tangents of the eye.
+                const double tx = placed[0] + (placed[1] - placed[0]) * (0.05 + 0.9 * i / 8.0);
+                const double ty = placed[3] + (placed[2] - placed[3]) * (0.05 + 0.9 * j / 8.0);
+                // The eye's projection, then the focus pass's remap (clip.xy * scale + offset * w, w = 1).
+                const double nx = (2 * tx - (t[1] + t[0])) / (t[1] - t[0]),
+                             ny = (2 * ty - (t[2] + t[3])) / (t[2] - t[3]);
+                const double fx = nx * rows[4 * e] + rows[4 * e + 2], fy = ny * rows[4 * e + 1] + rows[4 * e + 3];
+                const double u = (fx + 1) / 2, v = (1 - fy) / 2;  // in the focus view (its half of the image)
+                // The compositor: that half over the placed box.
+                const double cx = placed[0] + u * (placed[1] - placed[0]), cy = placed[2] - v * (placed[2] - placed[3]);
+                d.compose = std::max({d.compose, std::fabs(cx - tx), std::fabs(cy - ty)});
+                // The pixel shader's map back: focus pixel -> eye pixel -> the eye's tangents.
+                const float* m = rows + 8 + 8 * e;
+                const double px = m[0] + u * g.focusW, py = m[1] + v * g.focusH;
+                const double ex = m[2] + (px - m[0]) * m[4] - e * g.eyeW, ey = m[3] + (py - m[1]) * m[5];
+                const double bx = t[0] + ex / g.eyeW * (t[1] - t[0]), by = t[2] - ey / g.eyeH * (t[2] - t[3]);
+                d.pixelMap = std::max({d.pixelMap, std::fabs(bx - tx), std::fabs(by - ty)});
+            }
+    }
+    return d;
+}
+
+void placement_checks() {
+    // A Pimax Dream Air's eyes as located (canted: asymmetric left/right), a box wider than tall, the gaze off centre
+    // and converged (each eye's own offset).
+    const float tan[2][4] = {{-1.4335f, 1.0175f, 0.9845f, -0.9845f}, {-1.0175f, 1.4335f, 0.9845f, -0.9845f}};
+    const float offset[2][2] = {{0.31f, -0.22f}, {0.24f, -0.22f}};
+    mv::Geometry g;
+    g.eyeW = 2076;
+    g.eyeH = 1667;
+    g.box = 0.23;
+    g.boxY = 0.20;
+    std::memcpy(g.centre, offset, sizeof(offset));
+    std::memcpy(g.given, offset, sizeof(offset));
+    g.offAxis = true;
+    mv::place_off_axis(g, tan);
+    mv::focus_size(g, 2.75, 2.75);
+    const Drift d = drift_of(g, tan, offset);
+    float drawn[2][4], placed[2][4];
+    double most = 0;
+    for (int e = 0; e < 2; ++e) {
+        mv::rendered_tangents(g, e, drawn[e]);
+        simqvfr::offset_focus_tangents(tan[e], g.box, g.boxY, offset[e], placed[e]);
+        for (int i = 0; i < 4; ++i) most = std::max(most, static_cast<double>(std::fabs(drawn[e][i] - placed[e][i])));
+    }
+    // 1e-4 tangents: under a tenth of a focus pixel at this density (a focus pixel ~4.5e-4 tangents here).
+    const bool aligned = d.compose < 1e-4 && d.pixelMap < 1e-4 && most < 1e-4;
+    check(aligned,
+          "placement: the focus render lands where the compositor places it (both eyes, off-centre, 23% x 20%)");
+    std::printf("d3d12 multiview gate F1a placement: drift compose=%.2e pixel_map=%.2e rect=%.2e (tangents) -> %s\n",
+                d.compose, d.pixelMap, most, aligned ? "PASS" : "CHECK (see the FAIL lines)");
+    // Control: the centres taken as NDC (run 3 A's placement): each eye off by its axis's NDC.
+    mv::Geometry old = g;
+    std::memcpy(old.centre, offset, sizeof(offset));
+    const Drift o = drift_of(old, tan, offset);
+    std::printf("d3d12 multiview gate F1a placement control: centres as NDC, drift compose=%.4f (tangents) -> %s\n",
+                o.compose, o.compose > 1e-3 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+    // A symmetric eye: its axis is NDC 0, the two readings agree (a mod's NDC centres keep working).
+    const float sym[2][4] = {{-1.2f, 1.2f, 1.0f, -1.0f}, {-1.2f, 1.2f, 1.0f, -1.0f}};
+    mv::Geometry s = g;
+    std::memcpy(s.given, offset, sizeof(offset));
+    mv::place_off_axis(s, sym);
+    check(s.centre[0][0] == offset[0][0] && s.centre[1][1] == offset[1][1],
+          "placement: a symmetric FOV's axis is NDC 0 (off-axis and NDC centres agree)");
 }
 
 // ---- the root signature append ----
@@ -925,6 +1010,7 @@ int pairs(const std::filesystem::path& folder, const std::filesystem::path& logF
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     if (argc > 3 && std::strcmp(argv[1], "--pairs") == 0) return pairs(argv[2], argv[3]);
     logic_checks();
+    placement_checks();
     root_checks();
     if (!dxil::dxc_load().compiler) {
         std::puts("note no dxcompiler.dll (SIM_QVFR_DXC_DIR or the Windows SDK): the service run skipped");

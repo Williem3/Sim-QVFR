@@ -460,14 +460,8 @@ void replay_compose() {
     for (int e = 0; e < 2; ++e) {
         EyeComposition& c = eyes[e];
         fov_tangents(quad.v4Fov[e], c.outerTan);
-        double hw, hh;
-        focus_extents(c.outerTan, box, boxY, hw, hh);
-        // The box's centre: the gaze offset (the eye's NDC) in tangents of the FOV ACE rendered.
-        const float cx = gazeNdc[e][0] * 0.5f * (c.outerTan[1] - c.outerTan[0]);
-        const float cy = gazeNdc[e][1] * 0.5f * (c.outerTan[2] - c.outerTan[3]);
-        const float focusTan[4] = {cx - static_cast<float>(hw), cx + static_cast<float>(hw), cy + static_cast<float>(hh),
-                                   cy - static_cast<float>(hh)};
-        std::memcpy(c.focusTan, focusTan, sizeof(focusTan));
+        // The box's centre: the gaze offset (half spans off the eye's forward axis) in tangents of the FOV ACE rendered.
+        offset_focus_tangents(c.outerTan, box, boxY > 0 ? boxY : box, gazeNdc[e], c.focusTan);
         const XrQuaternionf none{0, 0, 0, 1};
         to_matrix(none, c.rotation);
         const float half[4] = {0.5f * static_cast<float>(e), 0, 0.5f, 1};
