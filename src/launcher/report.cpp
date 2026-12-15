@@ -945,6 +945,45 @@ std::wstring write_zip(const std::wstring& zip, const std::vector<ReportFile>& f
     return {};
 }
 
+std::wstring read_zip(const std::string& zip, std::vector<ReportFile>& files) {
+    const auto get16 = [&](size_t at) -> uint32_t {
+        return at + 2 <= zip.size() ? static_cast<unsigned char>(zip[at]) | static_cast<unsigned char>(zip[at + 1]) << 8
+                                    : 0;
+    };
+    const auto get32 = [&](size_t at) -> uint32_t { return get16(at) | get16(at + 2) << 16; };
+    // The end record: in the last 22 bytes plus a comment of up to 64 KiB.
+    size_t end = std::string::npos;
+    for (size_t at = zip.size() >= 22 ? zip.size() - 22 : std::string::npos;
+         at != std::string::npos && zip.size() - at <= 22 + 0xffff; --at) {
+        if (get32(at) == 0x06054b50) {
+            end = at;
+            break;
+        }
+        if (at == 0) break;
+    }
+    if (end == std::string::npos) return L"not a zip (no end record)";
+    const uint32_t count = get16(end + 10);
+    size_t at = get32(end + 16);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (at + 46 > zip.size() || get32(at) != 0x02014b50) return L"damaged zip (central directory)";
+        const uint32_t method = get16(at + 10), packed = get32(at + 20), size = get32(at + 24);
+        const uint32_t nameLength = get16(at + 28), extra = get16(at + 30), comment = get16(at + 32);
+        const size_t local = get32(at + 42);
+        if (at + 46 + nameLength > zip.size()) return L"damaged zip (entry name)";
+        const std::wstring name = widen(zip.substr(at + 46, nameLength));
+        at += 46 + static_cast<size_t>(nameLength) + extra + comment;
+        if (!name.empty() && name.back() == L'/') continue;  // a folder
+        if (method != 0 || packed != size)
+            return L"compressed entry " + name + L": only stored zips (the launcher's own) are read";
+        if (local + 30 > zip.size() || get32(local) != 0x04034b50)
+            return L"damaged zip (local header of " + name + L")";
+        const size_t data = local + 30 + get16(local + 26) + get16(local + 28);
+        if (data + size > zip.size()) return L"damaged zip (data of " + name + L")";
+        files.push_back({name, L"", zip.substr(data, size), size});
+    }
+    return {};
+}
+
 std::wstring windows_name(int build, const std::wstring& displayVersion, int ubr) {
     std::wstring s = build >= 22000 ? L"Windows 11" : L"Windows 10";
     if (!displayVersion.empty())

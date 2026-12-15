@@ -340,6 +340,27 @@ int SIM_QVFR_TEST_MAIN() {
                       aceZipped.find("driver <player> in the box") != std::string::npos &&
                       aceZipped.find("Gavin Payne") != std::string::npos,
                   "report: the zip's loader output without the player's name and SteamID, nor any other file");
+
+            // An old zip read back (tools/redact_zip): the entries as written, then redacted again.
+            const std::wstring oldZip = (folder / L"report" / L"old.zip").wstring();
+            std::string oldBytes, againBytes;
+            std::vector<ReportFile> oldEntries;
+            const bool readBack = write_zip(oldZip, {{kLoaderOutputName, L"", "plain text", 0}}, Identity{}).empty() &&
+                                  read_file(oldZip, oldBytes) && read_zip(oldBytes, oldEntries).empty();
+            check(readBack && oldEntries.size() == 1 && oldEntries[0].name == kLoaderOutputName &&
+                      oldEntries[0].data == "plain text",
+                  "report: a stored zip read back entry by entry");
+            oldEntries[0].data = ace;
+            check(write_zip(oldZip, oldEntries, Identity{}).empty() && read_file(oldZip, againBytes) &&
+                      againBytes.find("Sam Racer") == std::string::npos &&
+                      againBytes.find("76561198000000002") == std::string::npos,
+                  "report: and through today's redaction again");
+            std::vector<ReportFile> none;
+            std::string deflated = oldBytes;
+            deflated[8] = 8;  // local header method: deflate
+            deflated[deflated.find("PK\x01\x02") + 10] = 8;
+            check(!read_zip("not a zip", none).empty() && !read_zip(deflated, none).empty() && none.empty(),
+                  "report: a damaged or compressed zip is refused with a reason");
         }
 
         // A failed launch (main.cpp run_and_record): its launch-failed.txt zipped, its ERROR line for the issue without

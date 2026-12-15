@@ -112,6 +112,9 @@ std::string redact_identity(std::string data, const Identity& who, bool keepSize
 std::wstring write_zip(const std::wstring& zip, const std::vector<ReportFile>& files,
                        const Identity& who = current_identity());
 uint32_t crc32(const void* data, size_t size, uint32_t crc = 0);
+// The entries of a stored zip `zip` (write_zip's kind: an old report from an issue) into `files` as data, for
+// write_zip to redact again (tools/redact_zip). Empty on success, else why: a compressed or damaged zip.
+std::wstring read_zip(const std::string& zip, std::vector<ReportFile>& files);
 
 // The machine, for the issue (system_info() asks Windows; the rest only format, for the test).
 struct SystemInfo {
