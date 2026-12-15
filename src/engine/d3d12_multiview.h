@@ -44,6 +44,10 @@ struct Options {
     bool secondDraw = true;
     bool bind = true;
     bool census = false;  // each second, the stereo passes' draws without a twin by pipeline (name, reason, instances)
+    // Bisect switches (both on by default): off, the service touches nothing of that kind. rooms: no second slices (no
+    // GetDesc narrowing, no view conversion, nothing bound); root: no root signature appended (so no twins).
+    bool rooms = true;
+    bool root = true;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -61,6 +65,8 @@ void frame_from(Geometry geometry, double scale, double scaleY);
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state);
 // The A/B switches and the census (Options), changed while running (the tests; a mod's live settings).
 void set_switches(bool secondDraw, bool bind, bool census);
+// The bisect switches (Options::rooms, root), for the creations from now on (the tests).
+void set_touch(bool rooms, bool root);
 bool running();  // the hooks are in
 bool active();   // a session started and the service hasn't failed safe: twins and focus passes allowed
 // Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room
@@ -99,6 +105,8 @@ enum Count : uint32_t {
     kLibraryMisses,
     kPipelinesMade,
     kDebugPassesEnded,  // a twinned pass into the debug source ended (its slice 1 copied)
+    kCachedGiven,       // the game made a pipeline with its cached blob (D3D12_CACHED_PIPELINE_STATE)
+    kCachedRefused,     // ... and D3D12 refused it (a blob made for another desc: the game then compiles it)
     kCounts
 };
 uint64_t count(Count which);

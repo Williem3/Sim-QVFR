@@ -212,6 +212,21 @@ int SIM_QVFR_TEST_MAIN() {
             return 1;
         }
     }
+    {  // a focus image resting in PIXEL_SHADER_RESOURCE (a mod's): composed (no barrier to the state it is in: that one
+        // fails the list's Close and nothing is composed, F1a run 2)
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC d = frameB->GetDesc();
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        Microsoft::WRL::ComPtr<ID3D12Resource> resting;
+        const bool made = SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
+                                                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                                        nullptr, IID_PPV_ARGS(&resting)));
+        const bool composed =
+            made && compositor.compose(resting.Get(), output.Get(), eyes, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
+            compositor.compose(frameB.Get(), output.Get(), eyes);
+        std::printf("%s a focus image resting in PIXEL_SHADER_RESOURCE is composed\n", composed ? "ok  " : "FAIL");
+        failures += composed ? 0 : 1;
+    }
     const Pixels p = read_back(gpu, output.Get());
 
     expect(p, 0, 0.05f, 0.05f, "outer", 255, 0, 0);

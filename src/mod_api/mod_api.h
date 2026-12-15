@@ -499,6 +499,9 @@ typedef struct SqvfrD3D12MultiViewStart {
     int32_t noSecondDraw; /* 1: no focus pass (rooms, root signatures and twins as usual) */
     int32_t noBind;       /* 1: the room never bound (no both-slice views, no four viewports) */
     int32_t census;       /* 1: each second, the stereo passes' draws without a twin by pipeline, logged */
+    /* Bisect switches (0, the default, keeps each on): */
+    int32_t noRooms; /* 1: no second slices (no GetDesc narrowing, no view conversion, nothing bound) */
+    int32_t noRoot;  /* 1: no root signature appended (so no twins) */
 } SqvfrD3D12MultiViewStart;
 
 /* The focus views for the frames recorded from now on (each xrEndFrame). */
@@ -552,7 +555,9 @@ enum {
     SQVFR_MV12_LIBRARY_HITS = 24,
     SQVFR_MV12_LIBRARY_MISSES = 25,
     SQVFR_MV12_PIPELINES_MADE = 26,
-    SQVFR_MV12_DEBUG_PASSES_ENDED = 27
+    SQVFR_MV12_DEBUG_PASSES_ENDED = 27,
+    SQVFR_MV12_CACHED_GIVEN = 28,
+    SQVFR_MV12_CACHED_REFUSED = 29
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */

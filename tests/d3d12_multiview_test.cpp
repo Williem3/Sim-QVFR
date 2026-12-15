@@ -91,6 +91,11 @@ void logic_checks() {
         const bool nanScale = mv::geometry_usable(g, std::nan(""), 0, &why);
         check(okBox && !zeroBox && !nanBox && !infCentre && !nanScale,
               "geometry: a box of 0 or NaN, an infinite centre or a NaN density are refused");
+        check(mv::colour_rank(DXGI_FORMAT_R11G11B10_FLOAT) > mv::colour_rank(DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+                  mv::colour_rank(DXGI_FORMAT_R16G16B16A16_FLOAT) > mv::colour_rank(DXGI_FORMAT_R8G8B8A8_UNORM) &&
+                  mv::colour_rank(DXGI_FORMAT_R8G8B8A8_UNORM) > 0 && mv::colour_rank(DXGI_FORMAT_R8_UINT) == 0 &&
+                  mv::colour_rank(DXGI_FORMAT_R16G16_FLOAT) == 0 && mv::colour_rank(DXGI_FORMAT_R32_FLOAT) == 0,
+              "colour rank: the lit colour formats first; flags, velocity and depth copies never the debug source");
         check(mv::subresource(0, 1, 0, 1, 2) == 1 && mv::subresource(2, 1, 0, 4, 2) == 6 &&
                   mv::subresource(1, 0, 0, 4, 2) == 1,
               "subresource: slice 1's mip m is m + mips (as D3D12 numbers them)");
@@ -641,6 +646,9 @@ bool service_checks() {
                   "debug compose: the image is both focus views from slice 1, tonemapped (%d wrong pixels)",
                   wrongDebug);
     check(debugOk && wrongDebug == 0, what);
+    check(imageState == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+          "debug compose: the image rests in ALL_SHADER_RESOURCE (a compositor reads it as it is: no same-state "
+          "barrier)");
 
     // The A/B switches: no second draw (slice 1 cleared only), then the room not bound (no four viewports: no stereo
     // pass seen), each draws the eyes as the game does.
@@ -678,6 +686,33 @@ bool service_checks() {
         check(onePso && mv::count(mv::kNoTwinNotStereoVs) == before + 1 && errors("census") == 0,
               "census: a one-view pipeline's draw in a stereo pass counted (not a stereo vertex shader)");
         mv::set_switches(true, true, false);
+    }
+
+    // The bisect switches: without second slices an atlas texture is made as asked; without the root append a root
+    // signature too; a pipeline with a cached blob made for another desc is counted refused.
+    {
+        const uint64_t rooms0 = mv::count(mv::kRoomTextures), roots0 = mv::count(mv::kRootsAppended);
+        mv::set_touch(false, false);
+        D3D12_RESOURCE_DESC plain = td;
+        plain.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        plain.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ComPtr<ID3D12Resource> asMade;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &plain, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                          nullptr, IID_PPV_ARGS(&asMade));
+        ComPtr<ID3D12RootSignature> rootAsMade;
+        r.device->CreateRootSignature(0, rootBlob.data(), rootBlob.size(), IID_PPV_ARGS(&rootAsMade));
+        mv::set_touch(true, true);
+        check(asMade && rootAsMade && mv::count(mv::kRoomTextures) == rooms0 &&
+                  mv::count(mv::kRootsAppended) == roots0 && errors("bisect switches") == 0,
+              "bisect: rooms and root off: the atlas texture and the root signature made as asked");
+        const uint8_t junk[64] = {1, 2, 3};
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC cached = pd;
+        cached.CachedPSO = {junk, sizeof(junk)};
+        ComPtr<ID3D12PipelineState> refused;
+        const HRESULT hr = r.device->CreateGraphicsPipelineState(&cached, IID_PPV_ARGS(&refused));
+        errors("cached blob (expected)");
+        check(FAILED(hr) && mv::count(mv::kCachedGiven) >= 1 && mv::count(mv::kCachedRefused) >= 1,
+              "census: a pipeline's cached blob made for another desc counted refused");
     }
 
     // The control: one viewport (no stereo pass): nothing doubled, slice 1 only cleared, the check fails as it must.

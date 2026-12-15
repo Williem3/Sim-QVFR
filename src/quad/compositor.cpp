@@ -1,6 +1,7 @@
 #include "compositor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <thread>
@@ -216,8 +217,15 @@ QuadCompositor::Slot* QuadCompositor::next_slot() {
 }
 
 bool QuadCompositor::submit(Slot& slot) {
-    if (FAILED(slot.list->Close()))
+    if (const HRESULT hr = slot.list->Close(); FAILED(hr)) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 4)
+            logf(
+                "compositor: our command list refused at Close (0x%08lx): a barrier or call in it isn't valid; nothing "
+                "composed this frame",
+                static_cast<unsigned long>(hr));
         return false;
+    }
     ID3D12CommandList* lists[] = {slot.list.Get()};
     queue_->ExecuteCommandLists(1, lists);
     slot.fenceValue = ++fenceCounter_;
@@ -290,8 +298,9 @@ bool QuadCompositor::compose(ID3D12Resource* focusImage, ID3D12Resource* output,
     device_->CreateRenderTargetView(output, &rtvDesc, rtv);
 
     ID3D12GraphicsCommandList* list = slot->list.Get();
-    // (a focus image resting as ALL_SHADER_RESOURCE is already readable by the pixel shader)
-    const bool focusTransition = focusState != D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    // (a focus image resting as ALL_SHADER_RESOURCE or PIXEL_SHADER_RESOURCE is already readable by the pixel shader; a
+    // transition to the state it is in is an invalid barrier: the list's Close fails and nothing is composed)
+    const bool focusTransition = (focusState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0;
     D3D12_RESOURCE_BARRIER toRead = transition(focusImage, focusState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (focusTransition)
         list->ResourceBarrier(1, &toRead);
@@ -472,7 +481,7 @@ bool QuadCompositor::draw_focus_layer(ID3D12Resource* focusImage, D3D12_RESOURCE
     rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     device_->CreateRenderTargetView(target, &rtvDesc, rtv);
     ID3D12GraphicsCommandList* list = slot->list.Get();
-    const bool focusTransition = focusState != D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    const bool focusTransition = (focusState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0;  // (as compose)
     D3D12_RESOURCE_BARRIER toRead = transition(focusImage, focusState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (focusTransition)
         list->ResourceBarrier(1, &toRead);

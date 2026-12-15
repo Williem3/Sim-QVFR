@@ -77,6 +77,34 @@ inline uint32_t subresource(uint32_t mip, uint32_t slice, uint32_t plane, uint32
     return mip + slice * mips + plane * mips * slices;
 }
 
+// How likely a render target holds the lit scene colour, by its format (the debug compose's source): 0 not a colour
+// image (one or two channels, integers: flags, velocity, depth copies), higher for the HDR formats scenes are lit into.
+inline int colour_rank(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+            return 5;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return 4;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+            return 3;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return 2;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 // ---- the focus views: sizes, places, constants ----
 
 struct Geometry {
@@ -191,6 +219,7 @@ struct StreamCopy {
     std::vector<uint8_t> bytes;
     std::vector<std::vector<uint8_t>> store;  // the copied arrays and strings (the stream points into them)
     size_t vsAt = SIZE_MAX, psAt = SIZE_MAX, layoutAt = SIZE_MAX, rootAt = SIZE_MAX;
+    size_t cachedBytes = 0;  // the game's cached blob, as given (the copy drops it)
     std::string why;
 };
 
@@ -307,6 +336,9 @@ inline bool copy_stream(const void* stream, size_t total, StreamCopy& c) {
                 break;
             }
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: {
+                D3D12_CACHED_PIPELINE_STATE given;
+                std::memcpy(&given, s, sizeof(given));
+                c.cachedBytes = given.CachedBlobSizeInBytes;
                 const D3D12_CACHED_PIPELINE_STATE none{};
                 std::memcpy(s, &none, sizeof(none));  // the game's cache holds its own pipeline, not the twin
                 break;

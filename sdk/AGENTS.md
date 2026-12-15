@@ -243,7 +243,8 @@ pass and switches them in. What each side does:
   pipeline, so the eyes are exactly the game's): the game's arguments, instance counts and input layouts are unchanged.
   Twins compile from the game's first frame on, below normal priority. `SqvfrD3D12MultiViewStart`'s `noSecondDraw` and
   `noBind` turn the focus pass or the room's binding off for an A/B run; `census` logs, each second, the stereo passes'
-  draws that got no focus pass, by pipeline and reason (`SQVFR_MV12_NO_TWIN_*` count them).
+  draws that got no focus pass, by pipeline and reason (`SQVFR_MV12_NO_TWIN_*` count them) `noRooms` (no second slices) and `noRoot`
+  (no root signature appended, no twins) are bisect switches; with both the service touches nothing of the game's.
   Needs `dxcompiler.dll` (and `dxil.dll` to validate and sign) of at least the version the game was compiled with:
   `SIM_QVFR_DXC_DIR`, the core's folder, else the Windows SDK's. Its log lines start `d3d12 multiview:` (each decision,
   and a summary each second); `count` (`SQVFR_MV12_*`) gives the same numbers. Safe by design: a twin is bound only

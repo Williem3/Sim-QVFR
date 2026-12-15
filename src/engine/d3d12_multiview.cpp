@@ -131,7 +131,9 @@ enum Said {
     kSayRuntime,
     kSayDropped,
     kSayLibrary,
-    kSayDebugSkip
+    kSayDebugSkip,
+    kSayCached,
+    kSayDrained
 };
 
 struct Room {
@@ -214,7 +216,7 @@ std::atomic<bool> geometryKnown{false};
 SRWLOCK geometryLock = SRWLOCK_INIT;
 Geometry geometry;  // under geometryLock
 std::atomic<uint64_t> frames{0};
-std::atomic<ULONGLONG> sessionTick{0};
+std::atomic<ULONGLONG> sessionTick{0}, firstFrameTick{0};
 
 bool ensure_constants(ID3D12Device* d) {
     if (constantsVa.load(std::memory_order_acquire)) return true;
@@ -575,7 +577,8 @@ void eye_size(uint32_t& w, uint32_t& h) {
 // (not by the runtime for a swap chain, not by us).
 template <typename Desc>
 bool room_wanted(const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller) {
-    if (!hooked.load(std::memory_order_relaxed) || failed.load(std::memory_order_relaxed) || ownCalls || !desc)
+    if (!hooked.load(std::memory_order_relaxed) || failed.load(std::memory_order_relaxed) || ownCalls || !desc ||
+        !opts.rooms)
         return false;
     uint32_t w, h;
     eye_size(w, h);
@@ -907,7 +910,7 @@ void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIP
 // ---- root signatures ----
 
 HRESULT STDMETHODCALLTYPE rootHook(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REFIID riid, void** out) {
-    if (ownCalls || !hooked.load(std::memory_order_relaxed) || failed.load()) {
+    if (ownCalls || !hooked.load(std::memory_order_relaxed) || failed.load() || !opts.root) {
         const HRESULT hr = rootOriginal(d, node, blob, size, riid, out);
         if (!ownCalls && SUCCEEDED(hr) && out &&
             *out) {  // (an address a root signature of ours had: not ours any more)
@@ -1043,6 +1046,21 @@ void worker_loop() {
             jobs.pop_front();
         }
         make_twin(job);
+        bool drained;
+        {
+            std::lock_guard<std::mutex> lock(jobMutex);
+            drained = jobs.empty();
+        }
+        if (drained && say(kSayDrained, 8)) {
+            const ULONGLONG t0 = firstFrameTick.load();
+            logf(
+                "d3d12 multiview: twins: the queue is empty, the last twin landed %.1f s after the first frame (%llu "
+                "made, "
+                "%llu from cache, %llu refused in all)",
+                t0 ? (GetTickCount64() - t0) / 1000.0 : -1.0, static_cast<unsigned long long>(count(kTwinsMade)),
+                static_cast<unsigned long long>(count(kTwinsFromCache)),
+                static_cast<unsigned long long>(count(kTwinsRefused)));
+        }
     }
 }
 
@@ -1059,6 +1077,10 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
     auto* pso = static_cast<ID3D12PipelineState*>(object);
     erase_twin(pso, 0);
     if (!hooked.load(std::memory_order_relaxed) || failed.load()) return;
+    if (!opts.root) {  // (the bisect: no root signature appended, so no twin)
+        set_kind(pso, kPipeRootRefused);
+        return;
+    }
     Job job;
     if (!copy_stream(stream, size, job.stream)) {  // (an unknown subobject, or not a VS/PS pipeline: no twin)
         set_kind(pso, kPipeNotCopied);
@@ -1129,10 +1151,23 @@ void library_load(HRESULT hr, LPCWSTR name) {
             name ? name : L"?", static_cast<unsigned long>(hr));
 }
 
+// A pipeline the game made with its own cached blob (a PSO cache it keeps between launches): taken, or refused (made
+// for another desc: with our root signature parameter every blob of a launch without it; the game then compiles).
+void cached_blob(size_t bytes, HRESULT hr) {
+    if (!bytes) return;
+    bump(kCachedGiven);
+    if (SUCCEEDED(hr)) return;
+    bump(kCachedRefused);
+    if (say(kSayCached, 4))
+        logf("d3d12 multiview: a pipeline's cached blob (%zu B) refused by D3D12 (0x%08lx): the game compiles it again",
+             bytes, static_cast<unsigned long>(hr));
+}
+
 HRESULT STDMETHODCALLTYPE gfxPsoHook(ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid,
                                      void** out) {
     const HRESULT hr = gfxPsoOriginal(d, desc, riid, out);
     if (SUCCEEDED(hr) && !ownCalls) bump(kPipelinesMade);
+    if (desc && !ownCalls) cached_blob(desc->CachedPSO.CachedBlobSizeInBytes, hr);
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState)) {
         const std::vector<uint8_t> s = stream_of_desc(*desc);
         note_pipeline(d, *out, s.data(), s.size());
@@ -1149,6 +1184,11 @@ HRESULT STDMETHODCALLTYPE streamPsoHook(ID3D12Device2* d, const D3D12_PIPELINE_S
                                         void** out) {
     const HRESULT hr = streamPsoOriginal(d, desc, riid, out);
     if (SUCCEEDED(hr) && !ownCalls) bump(kPipelinesMade);
+    if (desc && !ownCalls) {
+        StreamCopy look;
+        copy_stream(desc->pPipelineStateSubobjectStream, desc->SizeInBytes, look);
+        cached_blob(look.cachedBytes, hr);
+    }
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState))
         note_pipeline(d, *out, desc->pPipelineStateSubobjectStream,
                       desc->SizeInBytes);  // (compute streams: only the erase)
@@ -1417,7 +1457,8 @@ void set_four(List* l, ListState& s) {
 void STDMETHODCALLTYPE viewportsHook(List* l, UINT n, const D3D12_VIEWPORT* v) {
     if (ownCalls) return viewportsOriginal(l, n, v);
     ListState& s = state_of(l);
-    s.stereo = is_active() && opts.bind && geometryKnown.load(std::memory_order_acquire) && stereo_viewports(n, v);
+    s.stereo = is_active() && opts.bind && opts.rooms && geometryKnown.load(std::memory_order_acquire) &&
+               stereo_viewports(n, v);
     if (!s.stereo) return viewportsOriginal(l, n, v);
     s.eyes[0] = v[0];
     s.eyes[1] = v[1];
@@ -1453,14 +1494,19 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
         return omOriginal(l, n, rts, single, ds);
     D3D12_CPU_DESCRIPTOR_HANDLE ours[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     int room = 0, other = 0;
-    ID3D12Resource* first = nullptr;
+    ID3D12Resource* first = nullptr;  // the debug compose's candidate: the bound room target most like a lit colour
+    int bestRank = 0;
     for (UINT i = 0; i < n; ++i) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = single ? rts[0] : rts[i];
         if (single) h.ptr += static_cast<SIZE_T>(i) * rtvStep;
         View v;
         if (view_of(h, v) && !v.depth) {
             ours[i] = v.both;
-            if (!first) first = v.resource;
+            Room bound;
+            if (room_of(v.resource, &bound) && colour_rank(bound.format) > bestRank) {
+                bestRank = colour_rank(bound.format);
+                first = v.resource;
+            }
             ++room;
         } else {
             ours[i] = h;
@@ -2215,20 +2261,32 @@ void frame(const Geometry& g) {
         logf(
             "d3d12 multiview: first frame %.1f s after the session; %zu twin(s) queued, compiled from now on (below "
             "normal "
-            "priority); the game's pipeline library: %llu found, %llu not (compiled by the game), %llu pipelines made",
+            "priority); the game's pipeline library: %llu found, %llu not (compiled by the game), %llu pipelines made, "
+            "%llu "
+            "with a cached blob of the game's (%llu refused); second slices %s, root append %s",
             t0 ? (GetTickCount64() - t0) / 1000.0 : -1.0, queued, static_cast<unsigned long long>(count(kLibraryHits)),
             static_cast<unsigned long long>(count(kLibraryMisses)),
-            static_cast<unsigned long long>(count(kPipelinesMade)));
+            static_cast<unsigned long long>(count(kPipelinesMade)),
+            static_cast<unsigned long long>(count(kCachedGiven)),
+            static_cast<unsigned long long>(count(kCachedRefused)), opts.rooms ? "on" : "OFF",
+            opts.root ? "on" : "OFF");
+        firstFrameTick.store(GetTickCount64());
     }
     {  // the debug source for the frames from now on: last frame's most drawn first render target
         AcquireSRWLockExclusive(&tallyLock);
-        ID3D12Resource* best = nullptr;
+        ID3D12Resource* best = nullptr;  // the most colour-like format, then the most focus passes
         uint64_t most = 0;
-        for (const auto& [r, k] : tallies)
-            if (k > most && room_of(r)) {
+        int rank = 0;
+        for (const auto& [r, k] : tallies) {
+            Room room;
+            if (!room_of(r, &room)) continue;
+            const int rk = colour_rank(room.format);
+            if (rk > rank || (rk == rank && k > most)) {
+                rank = rk;
                 most = k;
                 best = r;
             }
+        }
         tallies.clear();
         ReleaseSRWLockExclusive(&tallyLock);
         if (best) debugSource.store(best);
@@ -2351,7 +2409,7 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
                                     D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
-                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                   D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
                                                    IID_PPV_ARGS(&debug.image))))
             return false;
         log_line(
@@ -2376,7 +2434,7 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     debug.list->Reset(a, debug.pso.Get());
     D3D12_RESOURCE_BARRIER b[2] = {};
     b[0].Transition = {raw.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-    b[1].Transition = {debug.image.Get(), 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    b[1].Transition = {debug.image.Get(), 0, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
     barrierOriginal(debug.list.Get(), 2, b);
     ID3D12DescriptorHeap* heaps[] = {debug.heap.Get()};
@@ -2392,7 +2450,7 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     queue->ExecuteCommandLists(1, run);
     queue->Signal(debug.fence.Get(), ++debug.fenceValue);
     image = debug.image.Get();
-    state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
     if (++debug.composed == 1) logf("d3d12 multiview: debug: first focus image composed (%ux%u)", w, h);
     return true;
 }
@@ -2416,6 +2474,14 @@ void set_switches(bool secondDraw, bool bind, bool censusOn) {
     opts.secondDraw = secondDraw;
     opts.bind = bind;
     opts.census = censusOn;
+}
+
+void set_touch(bool roomsOn, bool rootOn) {
+    if (opts.rooms != roomsOn || opts.root != rootOn)
+        logf("d3d12 multiview: bisect: second slices %s, root signature append %s", roomsOn ? "on" : "OFF",
+             rootOn ? "on" : "OFF");
+    opts.rooms = roomsOn;
+    opts.root = rootOn;
 }
 
 bool running() {

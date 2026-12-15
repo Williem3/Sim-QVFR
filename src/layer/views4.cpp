@@ -521,7 +521,12 @@ void replay_compose() {
     }
     ID3D12Resource* out = quad.outImages[outIndex];
     images->gpu_scope(true);
-    const bool ok = quad.compositor.capture_outer(app) && quad.compositor.compose(focusImage, out, eyes, focusState);
+    const bool outerOk = quad.compositor.capture_outer(app);
+    const bool ok = outerOk && quad.compositor.compose(focusImage, out, eyes, focusState);
+    if (!ok)
+        logf("replay compose: %s failed (the focus image %p in state 0x%x)",
+             outerOk ? "the composition" : "the eyes' copy", static_cast<void*>(focusImage),
+             static_cast<unsigned>(focusState));
     images->gpu_scope(false);
     int burstIndex = 0;
     if (frame_census_take_capture(burstIndex) && ok)  // the draw census hotkey: ACE's eyes, the focus views, the output

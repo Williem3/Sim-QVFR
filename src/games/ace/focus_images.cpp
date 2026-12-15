@@ -158,7 +158,9 @@ public:
                                            read_uint(ini, L"ace_multiview_debug", 0) != 0,
                                            read_uint(ini, L"ace_multiview_second_draw", 1) == 0,
                                            read_uint(ini, L"ace_multiview_bind", 1) == 0,
-                                           read_uint(ini, L"ace_multiview_census", 0) != 0};
+                                           read_uint(ini, L"ace_multiview_census", 0) != 0,
+                                           read_uint(ini, L"ace_multiview_rooms", 1) == 0,
+                                           read_uint(ini, L"ace_multiview_root", 1) == 0};
             if (!t) {
                 simqvfr::log_line(
                     "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");
