@@ -887,6 +887,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     o.root = st.noRoot == 0;
     o.twinsEarly = st.twinsAfterFirstFrame == 0;
     o.twinThreads = st.twinThreads ? std::min<uint32_t>(st.twinThreads, 8) : 3;
+    o.stages = st.stages & (SQVFR_MV12_STAGE_POST | SQVFR_MV12_STAGE_PER_EYE | SQVFR_MV12_STAGE_DLSS);
     return o;
 }
 bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, double& scale, double& scaleY,
@@ -964,7 +965,11 @@ uint64_t mv12_debug_serial() {
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_SLICE_COPIES} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FINAL_COPIES} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_POST_DRAWS} == int{mv12::kPostDraws} &&
+                  int{SQVFR_MV12_STAGE_POST} == int{mv12::kStagePost} &&
+                  int{SQVFR_MV12_STAGE_PER_EYE} == int{mv12::kStagePerEye} &&
+                  int{SQVFR_MV12_STAGE_DLSS} == int{mv12::kStageDlss} &&
                   int{SQVFR_MV12_FRAMES_HELD} == int{mv12::kFramesHeld} &&
                   int{SQVFR_MV12_CACHED_REFUSED} == int{mv12::kCachedRefused} &&
                   int{SQVFR_MV12_LIBRARY_MISSES} == int{mv12::kLibraryMisses},

@@ -358,6 +358,228 @@ inline LaunchVerdict launch_verdict(double oursMs, double pipelinesD3d12Ms, doub
     return LaunchVerdict::kGameLoading;
 }
 
+// ---- F1b stage 1 (option A): the game's post passes made a second time on slice 1, at the same coordinates ----
+
+// The stages a mod opts into (SqvfrD3D12MultiViewStart::stages, appended 2026-12-15): none for a mod built before it.
+inline constexpr uint32_t kStagePost = 1;    // full-screen draws and dispatches into room textures doubled on slice 1
+inline constexpr uint32_t kStagePerEye = 2;  // per-eye draws into room targets drawn a second time into the focus view
+inline constexpr uint32_t kStageDlss = 4;    // DLSS per focus view (not built yet: logged)
+
+// A compute shader's thread group size from its container's PSV0 part (PSVRuntimeInfo2, validator 1.6 on: bytes 36-47
+// of the runtime info; its stage byte at 24 says compute). False: no PSV0, an older one, or not a compute shader.
+inline bool psv_numthreads(const void* code, size_t size, uint32_t (&out)[3]) {
+    const auto* p = static_cast<const uint8_t*>(code);
+    uint32_t parts = 0, total = 0;
+    if (!p || size < 32 || std::memcmp(p, "DXBC", 4) != 0 || !read_u32(p, size, 24, total) || total > size ||
+        !read_u32(p, size, 28, parts) || parts > 64)
+        return false;
+    for (uint32_t i = 0; i < parts; ++i) {
+        uint32_t at = 0, length = 0;
+        if (!read_u32(p, size, 32 + 4 * static_cast<size_t>(i), at) ||
+            !read_u32(p, size, static_cast<size_t>(at) + 4, length))
+            return false;
+        if (std::memcmp(p + at, "PSV0", 4) != 0) continue;
+        const size_t base = static_cast<size_t>(at) + 8;
+        if (length > size - base) return false;
+        uint32_t infoSize = 0;
+        if (!read_u32(p + base, length, 0, infoSize) || infoSize < 48 || infoSize > length - 4) return false;
+        const uint8_t* info = p + base + 4;
+        if (info[24] != 5) return false;  // PSVShaderKind::Compute
+        for (int k = 0; k < 3; ++k) std::memcpy(&out[k], info + 36 + 4 * k, 4);
+        return out[0] && out[1] && out[2];
+    }
+    return false;
+}
+
+// A dispatch over the eye atlas cut to the focus views' area (0, 0 to areaW x areaH in slice 1): each axis's groups x
+// numthreads x k pixels a thread (1, 2, 4, 8 or 16) must cover the atlas once (the game's own dispatch over it); then
+// as few groups as cover the area. False with `why`: a dispatch that covers part of the atlas (one eye) or some other
+// grid (the focus views would be left half done or read with another eye's constants).
+struct DispatchCut {
+    uint32_t groups[3] = {};
+    uint32_t perThread[2] = {};
+    const char* why = nullptr;
+};
+inline bool dispatch_cut(const uint32_t (&groups)[3], const uint32_t (&threads)[3], uint32_t atlasW, uint32_t atlasH,
+                         uint32_t areaW, uint32_t areaH, DispatchCut& out) {
+    out = {};
+    const uint32_t atlas[2] = {atlasW, atlasH}, area[2] = {areaW, areaH};
+    for (int a = 0; a < 2; ++a) {
+        const uint64_t cover = static_cast<uint64_t>(groups[a]) * threads[a];
+        // (one eye's width at a thread a pixel reads as the atlas at two: a per-eye dispatch, refused)
+        if (a == 0 && cover >= atlas[0] / 2 && cover < atlas[0] / 2 + threads[0]) {
+            out.why = "its groups cover one eye's width (a per-eye dispatch: kept single)";
+            return false;
+        }
+        uint32_t k = 0;
+        for (uint32_t f = 1; f <= 16 && !k; f *= 2)
+            if (cover * f >= atlas[a] && cover * f < atlas[a] + static_cast<uint64_t>(f) * threads[a]) k = f;
+        if (!k || !threads[a]) {
+            out.why = a == 0 ? "its groups don't cover the atlas's width once"
+                             : "its groups don't cover the atlas's height once";
+            return false;
+        }
+        const uint64_t step = static_cast<uint64_t>(threads[a]) * k;
+        out.groups[a] = static_cast<uint32_t>(std::min<uint64_t>(groups[a], (area[a] + step - 1) / step));
+        out.perThread[a] = k;
+    }
+    out.groups[2] = groups[2];
+    return true;
+}
+
+// A texture the doubled passes read that is the atlas at 1 / 2^k each way (k 1-5: a veil, bloom or blur level of the
+// eyes): resampled per focus box into a texture of ours before the doubled pass reads it. 0: not one.
+inline uint32_t veil_level(uint64_t w, uint32_t h, uint32_t atlasW, uint32_t atlasH) {
+    for (uint32_t k = 1; k <= 5; ++k) {
+        const uint64_t lw = atlasW >> k, hw = (atlasW + (1u << k) - 1) >> k;
+        const uint32_t lh = atlasH >> k, hh = (atlasH + (1u << k) - 1) >> k;
+        if ((w == lw || w == hw) && (h == lh || h == hh) && w && h) return k;
+    }
+    return 0;
+}
+
+// The game's view of a room texture (slice 0: TEXTURE2D or TEXTURE2DMS) as slice 1's (the same mips, format and
+// mapping). False: a view of another kind (an array, a buffer: never made of a room texture by a game that sees one
+// layer).
+inline bool slice_srv(D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+    if (v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+        const D3D12_TEX2D_SRV t = v.Texture2D;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        v.Texture2DArray = {t.MostDetailedMip, t.MipLevels, 1, 1, t.PlaneSlice, t.ResourceMinLODClamp};
+        return true;
+    }
+    if (v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS) {
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+        v.Texture2DMSArray = {1, 1};
+        return true;
+    }
+    return false;
+}
+inline bool slice_uav(D3D12_UNORDERED_ACCESS_VIEW_DESC& v) {
+    if (v.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D) return false;
+    const D3D12_TEX2D_UAV t = v.Texture2D;
+    v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    v.Texture2DArray = {t.MipSlice, 1, 1, t.PlaneSlice};
+    return true;
+}
+
+// Descriptors of ours in the tail of the game's shader-visible heap, a ring by frames: a slot used in frame n is
+// taken again from frame n + safeFrames on (the GPU long past it). False: the slots ahead are still in flight.
+struct DescriptorRing {
+    uint32_t size = 0, cursor = 0, safeFrames = 3;
+    std::vector<uint64_t> used;  // each slot's frame + 1 (0: never used)
+    void reset(uint32_t n) {
+        size = n;
+        cursor = 0;
+        used.assign(n, 0);
+    }
+    bool alloc(uint32_t n, uint64_t frame, uint32_t& at) {
+        if (!n || n > size) return false;
+        uint32_t start = cursor + n > size ? 0 : cursor;
+        for (uint32_t i = start; i < start + n; ++i)
+            if (used[i] && used[i] - 1 + safeFrames > frame) return false;
+        for (uint32_t i = start; i < start + n; ++i) used[i] = frame + 1;
+        at = start;
+        cursor = start + n == size ? 0 : start + n;
+        return true;
+    }
+};
+
+// What a pass outside a stereo pass reads and writes, as its root arguments, tables and targets name them.
+struct PassTally {
+    uint32_t roomSrv = 0, roomUav = 0, otherUav = 0, veils = 0, otherSrv = 0;
+    uint32_t unrecorded = 0;   // a table slot whose view we never saw made (or saw only in a heap we can't follow)
+    uint32_t unbounded = 0;    // a bound table past 64 descriptors (bindless): not read
+    uint32_t badView = 0;      // a room view of a kind we can't make slice 1's of
+    bool rootUav = false;      // a root UAV (a buffer written)
+    bool otherTarget = false;  // a render target or depth that isn't a room texture
+    bool roomTarget = false;   // a room render target bound (draws)
+    bool roomDepth = false;    // a room depth bound (draws)
+};
+enum class PostVerdict {
+    kDouble,
+    kNoRoomOutput,  // writes no room texture
+    kOtherOutput,   // writes a texture or buffer that isn't a room texture (a histogram, a tile list, a swapchain)
+    kRootUav,       // a root UAV
+    kUnrecorded,    // a table slot we can't remake
+    kBadView,       // a room view that isn't a TEXTURE2D(MS) one
+    kNoRoomRead,    // reads no room texture and no veil through its tables (a bindless pass: per-eye territory)
+    kDepthBound,    // a room depth bound: a scene draw, not a post (stage 2's)
+};
+inline PostVerdict post_verdict(const PassTally& t, bool dispatch) {
+    if (t.rootUav) return PostVerdict::kRootUav;
+    if (t.otherUav || t.otherTarget) return PostVerdict::kOtherOutput;
+    if (!dispatch && t.roomDepth) return PostVerdict::kDepthBound;
+    if (dispatch ? !t.roomUav : !t.roomTarget) return PostVerdict::kNoRoomOutput;
+    if (t.unrecorded) return PostVerdict::kUnrecorded;
+    if (t.badView) return PostVerdict::kBadView;
+    if (!t.roomSrv && !t.veils && !(dispatch && t.roomUav)) return PostVerdict::kNoRoomRead;
+    return PostVerdict::kDouble;
+}
+inline const char* post_verdict_name(PostVerdict v) {
+    switch (v) {
+        case PostVerdict::kDouble:
+            return "doubled on slice 1";
+        case PostVerdict::kNoRoomOutput:
+            return "writes no room texture";
+        case PostVerdict::kOtherOutput:
+            return "writes a non-room output (never doubled)";
+        case PostVerdict::kRootUav:
+            return "writes a root UAV (never doubled)";
+        case PostVerdict::kUnrecorded:
+            return "a table slot whose view wasn't seen made (kept single)";
+        case PostVerdict::kBadView:
+            return "a room view that isn't a 2D one (kept single)";
+        case PostVerdict::kNoRoomRead:
+            return "reads no room texture through its tables (kept single)";
+        case PostVerdict::kDepthBound:
+            return "a room depth bound: a scene draw, not a post (stage 2's)";
+    }
+    return "?";
+}
+
+// A full-screen draw's place in slice 1: over the whole atlas (one viewport), scissored to both focus views; over one
+// eye, its viewport moved over that eye's focus view (x = eye x focusW) and scissored to it, so a pass that reads by
+// SV_Position reads its own focus view with its own eye's constants. False: another viewport (part of an eye).
+inline bool post_draw_area(const Geometry& g, const D3D12_VIEWPORT& vp, D3D12_VIEWPORT& outVp, D3D12_RECT& scissor) {
+    auto about = [](float a, double b) { return std::fabs(a - b) < 1.0; };
+    outVp = vp;
+    if (!about(vp.TopLeftY, 0) || !about(vp.Height, g.eyeH) || !g.focusW || !g.focusH) return false;
+    if (about(vp.TopLeftX, 0) && about(vp.Width, 2.0 * g.eyeW)) {
+        scissor = {0, 0, static_cast<LONG>(2 * g.focusW), static_cast<LONG>(g.focusH)};
+        return true;
+    }
+    for (int e = 0; e < 2; ++e)
+        if (about(vp.TopLeftX, e * static_cast<double>(g.eyeW)) && about(vp.Width, g.eyeW)) {
+            outVp.TopLeftX = static_cast<float>(e * g.focusW);
+            scissor = {static_cast<LONG>(e * g.focusW), 0, static_cast<LONG>((e + 1) * g.focusW),
+                       static_cast<LONG>(g.focusH)};
+            return true;
+        }
+    return false;
+}
+
+// A full-screen draw: a few vertices, one instance (a triangle or a quad over the viewport).
+inline bool full_screen_draw(uint32_t vertices, uint32_t instances) {
+    return instances == 1 && vertices >= 3 && vertices <= 6;
+}
+
+// The veil's resample: atlas UV (u, v) of slice 1 to the eye UV its focus view shows there (remap_rows' pixel map);
+// false outside both focus views (the veil there is read as it is).
+inline bool veil_eye_uv(const Geometry& g, double u, double v, double& eu, double& ev) {
+    const double ax = u * 2.0 * g.eyeW, ay = v * g.eyeH;
+    eu = u;
+    ev = v;
+    if (!g.focusW || !g.focusH || ay >= g.focusH || ax >= 2.0 * g.focusW || ax < 0 || ay < 0) return false;
+    float rows[kRows * 4];
+    remap_rows(g, true, rows);
+    const int e = ax >= g.focusW ? 1 : 0;
+    const float* m = rows + 8 + 8 * e;
+    eu = (m[2] + (ax - m[0]) * m[4]) / (2.0 * g.eyeW);
+    ev = (m[3] + (ay - m[1]) * m[5]) / g.eyeH;
+    return true;
+}
+
 // ---- a pipeline stream, copied deep (the twin is made later, on our worker) ----
 
 // The stream's bytes with every pointer it holds copied into `store` (input layout and its names, stream output,
@@ -367,6 +589,7 @@ struct StreamCopy {
     std::vector<uint8_t> bytes;
     std::vector<std::vector<uint8_t>> store;  // the copied arrays and strings (the stream points into them)
     size_t vsAt = SIZE_MAX, psAt = SIZE_MAX, layoutAt = SIZE_MAX, rootAt = SIZE_MAX;
+    size_t csAt = SIZE_MAX;  // a compute stream's shader (the copy is refused: only noted, for its numthreads)
     size_t cachedBytes = 0;  // the game's cached blob, as given (the copy drops it)
     std::string why;
 };
@@ -499,6 +722,7 @@ inline bool copy_stream(const void* stream, size_t total, StreamCopy& c) {
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: {
                 D3D12_SHADER_BYTECODE b;
                 std::memcpy(&b, s, sizeof(b));
+                if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) c.csAt = inner;
                 if (b.pShaderBytecode && b.BytecodeLength) {
                     c.why = "a stage other than VS / PS";  // (only the vertex and pixel stages are rewritten)
                     return false;

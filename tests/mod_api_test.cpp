@@ -3142,6 +3142,17 @@ void d3d12_multiview_append() {
     const simqvfr::mv12::Options cut = simqvfr::mod_api::mv12_start_options(&later);
     check(!full.twinsEarly && full.twinThreads == 6 && cut.twinsEarly && cut.twinThreads == 3,
           "d3d12_multiview: a start cut before twinsAfterFirstFrame: twins from creation on, on 3 threads");
+    // stages (appended 2026-12-15): a mod built before it asks for no stage (the focus views from stereo passes only, as
+    // that core did); bits this core doesn't know are dropped.
+    SqvfrD3D12MultiViewStart staged{sizeof(SqvfrD3D12MultiViewStart)};
+    staged.stages = SQVFR_MV12_STAGE_POST | 64u;
+    const simqvfr::mv12::Options withStages = simqvfr::mod_api::mv12_start_options(&staged);
+    staged.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, stages));
+    const simqvfr::mv12::Options beforeStages = simqvfr::mod_api::mv12_start_options(&staged);
+    check(withStages.stages == SQVFR_MV12_STAGE_POST && beforeStages.stages == 0 &&
+              offsetof(SqvfrD3D12MultiViewStart, stages) ==
+                  offsetof(SqvfrD3D12MultiViewStart, twinThreads) + sizeof(staged.twinThreads),
+          "d3d12_multiview: stages appended after twinThreads; a start cut before it asks for none (F1a's behaviour)");
     SqvfrD3D12MultiViewFrame frame{sizeof(SqvfrD3D12MultiViewFrame), 0.23, 0.2, {{0.1f, 0}, {-0.1f, 0}}, 2.75, 2.5};
     frame.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewFrame, scale));
     simqvfr::mv12::Geometry g;

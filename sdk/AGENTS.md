@@ -268,8 +268,30 @@ pass and switches them in. What each side does:
   at a draw, after `session`, with the core's constants bound for that root signature; records of a pipeline or a
   room texture go when the game releases it; the game's barriers on one subresource of a room texture are mirrored to
   slice 1; enhanced barriers or render passes on a room texture make the service fail safe for the session
-  (`SQVFR_MV12_FAIL_SAFE`, logged), the game then drawing as it asks. Not yet: the game's post and upscaler on
-  the focus views, per-eye passes (drawn eye only), placed (heap) targets, multisampled debug copies.
+  (`SQVFR_MV12_FAIL_SAFE`, logged), the game then drawing as it asks. **Stages** (`SqvfrD3D12MultiViewStart.stages`,
+  appended 2026-12-15; 0, and a mod built before it: none, all of the above unchanged): `SQVFR_MV12_STAGE_POST` makes
+  the game's post run on the focus views. Every full-screen draw (3 to 6 vertices, one instance, one viewport over the
+  atlas or one eye, no depth bound) outside a stereo pass, and every dispatch over the whole atlas, whose outputs are all
+  room textures (render targets, or UAVs in its descriptor tables; never a root UAV, a buffer, a histogram, a
+  swapchain) and that reads a room texture or a veil through its small tables (64 descriptors or fewer) is made again
+  on slice 1 at the same coordinates, cut to the focus views' area: its targets through slice-1 views, each table that
+  names a room texture remade (slice-1 views of the room textures, the other descriptors copied from the CPU-heap slot
+  they came from, or made again from their recorded desc while their resource lives) in a tail of ours at the end of
+  the game's main shader-visible heap (one of 65536 descriptors or more is made up to 4096 larger, within the device's
+  heap limit). A **veil** (a texture the atlas's size over 2^k each way: bloom, blur levels made from the eyes) is
+  resampled per focus box into a texture of ours just before the doubled pass reads it. A dispatch's groups are cut
+  with its compute shader's numthreads, read from its PSV0 part (validator 1.6 on: an older shader's dispatches stay
+  single), and a dispatch that covers one eye stays single. With the stage, `debug_image` answers slice 1 of the game's
+  final room output (last frame's last doubled pass's output, copied as each frame's doubled pass into it ends) as it
+  is, no tonemap (`debugImage` 1 keeps the scene-colour debug view). The core records every CBV/SRV/UAV view and
+  descriptor copy the game makes, and its compute root arguments (put back after its own dispatch) once a stage or the
+  census is asked for. Lines: `d3d12 multiview: post: pipeline P <vs> <ps> full-screen draw|dispatch WxHxD: <verdict>
+  (tables: ...)` once per pipeline and verdict, `post: veil ...`, `post: the focus image from ...`, `post: the game's
+  shader-visible heap of N descriptors ...` and a summary each second (`post: last second ...`;
+  `SQVFR_MV12_POST_*`, `_VEILS_RESAMPLED`, `_FINAL_COPIES` count it). Assumes the post reads by pixel position or by
+  the atlas's UV (a pass that reads its own eye's constants by x sees the left eye's in the right focus view when that
+  view sits left of the eye split). `SQVFR_MV12_STAGE_PER_EYE` and `_DLSS`: not built yet (logged). Not yet: per-eye
+  passes (drawn eye only), the game's upscaler on the focus views, placed (heap) targets, multisampled final copies.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel

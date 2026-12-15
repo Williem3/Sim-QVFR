@@ -17,12 +17,14 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -86,6 +88,13 @@ size_t simqvfr_slot_BeginRenderPass(void);
 size_t simqvfr_slot_ResourceGetDesc(void);
 size_t simqvfr_slot_ResourceGetDesc1(void);
 size_t simqvfr_slot_ResourceSlots(void);
+size_t simqvfr_slot_SetComputeRoot32BitConstant(void);
+size_t simqvfr_slot_SetComputeRoot32BitConstants(void);
+size_t simqvfr_slot_SetComputeRootConstantBufferView(void);
+size_t simqvfr_slot_SetComputeRootShaderResourceView(void);
+size_t simqvfr_slot_SetComputeRootUnorderedAccessView(void);
+size_t simqvfr_slot_SetGraphicsRootUnorderedAccessView(void);
+size_t simqvfr_slot_CreateConstantBufferView(void);
 }
 
 namespace simqvfr::mv12 {
@@ -498,11 +507,14 @@ class Sentinel final : public IUnknown {
     void* key_;
     uint64_t generation_;
 };
-enum { kKindPipeline, kKindRoom };
+enum { kKindPipeline, kKindRoom, kKindHeap, kKindLive };
 
+// {2b8f4c1a-7d3e-4a59-b6e0-9f1c2d3e4a5b}: a resource's liveness (F1b's remade views), beside a room texture's own
+constexpr GUID kLiveGuid = {0x2b8f4c1a, 0x7d3e, 0x4a59, {0xb6, 0xe0, 0x9f, 0x1c, 0x2d, 0x3e, 0x4a, 0x5b}};
 bool attach_sentinel(ID3D12Object* object, int kind, uint64_t generation) {
     auto* s = new Sentinel(kind, object, generation);
-    const bool ok = SUCCEEDED(object->SetPrivateDataInterface(kSentinelGuid, s));  // (it holds the sentinel from here)
+    // (it holds the sentinel from here)
+    const bool ok = SUCCEEDED(object->SetPrivateDataInterface(kind == kKindLive ? kLiveGuid : kSentinelGuid, s));
     s->Release();
     return ok;
 }
@@ -538,11 +550,17 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     bump(kRoomsDropped);
 }
 
+void forget_heap(ID3D12DescriptorHeap* heap, uint64_t generation);
+void forget_live(ID3D12Resource* r);
 void dropped(int kind, void* key, uint64_t generation) {
     if (kind == kKindPipeline)
         erase_twin(static_cast<ID3D12PipelineState*>(key), generation);
-    else
+    else if (kind == kKindRoom)
         erase_room(static_cast<ID3D12Resource*>(key), generation);
+    else if (kind == kKindHeap)
+        forget_heap(static_cast<ID3D12DescriptorHeap*>(key), generation);
+    else
+        forget_live(static_cast<ID3D12Resource*>(key));
 }
 
 // ---- GetDesc on a room texture: one layer to every caller but the runtime ----
@@ -692,8 +710,11 @@ bool room_wanted(const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller) {
     return true;
 }
 
+void note_live(void* object);
 void forget_address(void* out) {  // a resource made at an address a room texture had (its sentinel should have gone)
-    if (out) erase_room(static_cast<ID3D12Resource*>(out), 0);
+    if (!out) return;
+    erase_room(static_cast<ID3D12Resource*>(out), 0);
+    note_live(out);
 }
 
 void note_room(void* object, const D3D12_RESOURCE_DESC& d, const char* how) {
@@ -790,122 +811,292 @@ HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 o
     return hr;
 }
 
-// ---- the table census's descriptor records (opts.census only): which resource each SRV/UAV descriptor names ----
+// ---- view records: what each CBV/SRV/UAV descriptor the game writes names (the census; F1b remakes its tables) ----
 
-struct DescRecord {
-    ID3D12Resource* resource = nullptr;  // (no reference: a released resource leaves a stale pointer, compared only)
-    uint8_t kind = 0;                    // 1 SRV, 2 UAV
-    uint32_t w = 0, h = 0;               // the resource's size and format when the view was made
+// A view as the game made it: the resource (no reference: a released one leaves a stale pointer, never called through
+// unless its liveness says so), its full desc, and the resource's size and format when the view was made. Interned:
+// a heap slot holds the id of its view (4 bytes a slot: ACE's 999,424-slot heap costs 4 MB).
+struct ViewRec {
+    ID3D12Resource* resource = nullptr;
+    ID3D12Resource* counter = nullptr;
+    uint8_t kind = 0;  // 1 SRV, 2 UAV, 3 CBV
+    uint8_t hasDesc = 0;
+    uint16_t mips = 0;
+    uint32_t w = 0, h = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+    union {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav;
+        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv;
+    };
 };
-SRWLOCK descRecordLock = SRWLOCK_INIT;
-std::unordered_map<SIZE_T, DescRecord> descRecords;  // CPU handle -> what was written there
-struct ShaderHeap {
-    UINT64 gpu = 0;
-    SIZE_T cpu = 0;
-    UINT count = 0, step = 0;
-};
-std::vector<ShaderHeap> shaderHeaps;  // shader-visible CBV/SRV/UAV heaps (under descRecordLock)
-std::atomic<uint64_t> descCopied{0}, descUntracked{0};
-constexpr UINT kLargestTrackedCopy = 65536;  // (a bigger copy isn't followed: counted untracked)
+// (the census's name for what it reads of one)
+using DescRecord = ViewRec;
 
-void census_view(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r, uint8_t kind) {
-    if (!opts.census || ownCalls) return;
-    DescRecord rec{r, kind};
-    if (r) {
-        const D3D12_RESOURCE_DESC d = real_desc(r);
-        rec.w = static_cast<uint32_t>(d.Width);
-        rec.h = d.Height;
-        rec.format = d.Format;
-    }
-    AcquireSRWLockExclusive(&descRecordLock);
-    descRecords[h.ptr] = rec;
-    ReleaseSRWLockExclusive(&descRecordLock);
+SRWLOCK poolLock = SRWLOCK_INIT;
+std::vector<ViewRec> pool(1);                      // id 0: nothing recorded
+std::unordered_map<uint64_t, uint32_t> poolIndex;  // the record's bytes' hash -> id
+constexpr size_t kPoolMost = 4u << 20;             // ids past it aren't given (the slot then reads unrecorded)
+std::atomic<bool> poolFullSaid{false};
+
+uint64_t rec_hash(const ViewRec& r) {
+    uint64_t h = 14695981039346656037ull;
+    const auto* p = reinterpret_cast<const uint8_t*>(&r);
+    for (size_t i = 0; i < sizeof(r); ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
 }
-// A descriptor copy of n descriptors from src to dst (CBV/SRV/UAV heaps): the records follow.
-void census_copy(SIZE_T dst, SIZE_T src, UINT n, UINT step) {
-    if (n > kLargestTrackedCopy) {
-        descUntracked.fetch_add(n);
-        return;
+uint32_t intern(const ViewRec& r) {
+    const uint64_t h = rec_hash(r);
+    AcquireSRWLockShared(&poolLock);
+    if (const auto it = poolIndex.find(h);
+        it != poolIndex.end() && std::memcmp(&pool[it->second], &r, sizeof(r)) == 0) {
+        const uint32_t id = it->second;
+        ReleaseSRWLockShared(&poolLock);
+        return id;
     }
-    descCopied.fetch_add(n);
-    AcquireSRWLockExclusive(&descRecordLock);
-    for (UINT i = 0; i < n; ++i) {
-        const auto it = descRecords.find(src + static_cast<SIZE_T>(i) * step);
-        if (it != descRecords.end())
-            descRecords[dst + static_cast<SIZE_T>(i) * step] = it->second;
-        else
-            descRecords.erase(dst + static_cast<SIZE_T>(i) * step);
+    ReleaseSRWLockShared(&poolLock);
+    AcquireSRWLockExclusive(&poolLock);
+    uint32_t id = 0;
+    if (const auto it = poolIndex.find(h);
+        it != poolIndex.end() && std::memcmp(&pool[it->second], &r, sizeof(r)) == 0) {
+        id = it->second;
+    } else if (pool.size() < kPoolMost) {
+        id = static_cast<uint32_t>(pool.size());
+        pool.push_back(r);
+        poolIndex[h] = id;  // (a hash shared by two records: the later one indexed, both kept)
     }
-    ReleaseSRWLockExclusive(&descRecordLock);
+    ReleaseSRWLockExclusive(&poolLock);
+    if (!id && !poolFullSaid.exchange(true))
+        logf("d3d12 multiview: view records full (%zu distinct views): later ones read as not recorded", kPoolMost);
+    return id;
 }
-// What the descriptor at a shader-visible GPU handle names (false: not a heap we saw, or nothing recorded there).
-bool census_descriptor(UINT64 gpu, DescRecord& out) {
+bool rec_of(uint32_t id, ViewRec& out) {
+    if (!id) return false;
+    AcquireSRWLockShared(&poolLock);
+    const bool ok = id < pool.size();
+    if (ok) out = pool[id];
+    ReleaseSRWLockShared(&poolLock);
+    return ok;
+}
+
+// The game's CBV/SRV/UAV heaps, each slot's view id; a shader-visible one also each slot's origin (the CPU-heap slot it
+// was copied from: our tables copy the bytes from there, never reading the shader-visible heap, which D3D12 forbids).
+struct HeapRec {
+    ID3D12DescriptorHeap* heap = nullptr;  // (identity only)
+    SIZE_T cpu = 0;
+    UINT64 gpu = 0;
+    UINT count = 0, step = 0;  // the slots the game asked for
+    bool visible = false;
+    uint32_t tail = 0;  // our slots after the game's (a grown shader-visible heap: F1b's remade tables)
+    uint64_t generation = 0;
+    std::unique_ptr<std::atomic<uint32_t>[]> ids;
+    std::unique_ptr<std::atomic<SIZE_T>[]> origin;
+    std::mutex ringLock;
+    DescriptorRing ring;
+};
+SRWLOCK descRecordLock = SRWLOCK_INIT;           // the heap list
+std::vector<std::shared_ptr<HeapRec>> recHeaps;  // by CPU start
+std::atomic<uint64_t> heapGeneration{0};
+std::atomic<uint64_t> descCopied{0}, descUntracked{0};
+std::atomic<bool> recording{false};  // the census or a stage is on: views and copies recorded
+std::atomic<UINT> viewStep{0};       // a CBV/SRV/UAV descriptor's size on the game's device
+
+std::shared_ptr<HeapRec> heap_at_cpu(SIZE_T cpu, UINT& index) {
     AcquireSRWLockShared(&descRecordLock);
-    bool found = false;
-    for (const ShaderHeap& h : shaderHeaps)
-        if (gpu >= h.gpu && gpu < h.gpu + static_cast<UINT64>(h.count) * h.step) {
-            const auto it = descRecords.find(h.cpu + static_cast<SIZE_T>(gpu - h.gpu));
-            if (it != descRecords.end()) {
-                out = it->second;
-                found = true;
-            }
+    std::shared_ptr<HeapRec> found;
+    auto it = std::upper_bound(recHeaps.begin(), recHeaps.end(), cpu,
+                               [](SIZE_T v, const std::shared_ptr<HeapRec>& h) { return v < h->cpu; });
+    if (it != recHeaps.begin()) {
+        const auto& h = *std::prev(it);
+        if (cpu >= h->cpu && cpu < h->cpu + static_cast<SIZE_T>(h->count) * h->step) {
+            found = h;
+            index = static_cast<UINT>((cpu - h->cpu) / h->step);
+        }
+    }
+    ReleaseSRWLockShared(&descRecordLock);
+    return found;
+}
+std::shared_ptr<HeapRec> heap_at_gpu(UINT64 gpu, UINT& index) {
+    AcquireSRWLockShared(&descRecordLock);
+    std::shared_ptr<HeapRec> found;
+    for (const auto& h : recHeaps)
+        if (h->visible && gpu >= h->gpu && gpu < h->gpu + static_cast<UINT64>(h->count) * h->step) {
+            found = h;
+            index = static_cast<UINT>((gpu - h->gpu) / h->step);
             break;
         }
     ReleaseSRWLockShared(&descRecordLock);
     return found;
 }
+void forget_heap(ID3D12DescriptorHeap* heap, uint64_t generation) {
+    AcquireSRWLockExclusive(&descRecordLock);
+    recHeaps.erase(
+        std::remove_if(recHeaps.begin(), recHeaps.end(),
+                       [&](const auto& h) { return h->heap == heap && (!generation || h->generation == generation); }),
+        recHeaps.end());
+    ReleaseSRWLockExclusive(&descRecordLock);
+}
 
-// Each root signature's descriptor tables (the table census): per parameter, the descriptors a table spans (bounded
-// ranges only) and whether it has an unbounded range (bindless).
+// Resources alive now (made through our hooks, a sentinel each): a view of one may be made again in our tables.
+SRWLOCK liveLock = SRWLOCK_INIT;
+std::unordered_set<ID3D12Resource*> live;
+bool is_live(ID3D12Resource* r) {
+    AcquireSRWLockShared(&liveLock);
+    const bool yes = live.count(r) != 0;
+    ReleaseSRWLockShared(&liveLock);
+    return yes;
+}
+void forget_live(ID3D12Resource* r) {
+    AcquireSRWLockExclusive(&liveLock);
+    live.erase(r);
+    ReleaseSRWLockExclusive(&liveLock);
+}
+// A resource the game made (F1b: a view of it may be made again while it lives).
+void note_live(void* object) {
+    if (!object || ownCalls || !(opts.stages & kStagePost)) return;
+    auto* r = static_cast<ID3D12Resource*>(object);
+    AcquireSRWLockExclusive(&liveLock);
+    live.insert(r);
+    ReleaseSRWLockExclusive(&liveLock);
+    if (!attach_sentinel(r, kKindLive, 0)) forget_live(r);
+}
+
+void census_view(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r, uint8_t kind, const void* desc = nullptr,
+                 ID3D12Resource* counter = nullptr) {
+    if (!recording.load(std::memory_order_relaxed) || ownCalls) return;
+    UINT index = 0;
+    const std::shared_ptr<HeapRec> heap = heap_at_cpu(h.ptr, index);
+    if (!heap) return;
+    ViewRec rec;
+    std::memset(&rec, 0, sizeof(rec));  // (the bytes are the record's identity: no stray padding)
+    rec.resource = r;
+    rec.counter = counter;
+    rec.kind = kind;
+    rec.hasDesc = desc ? 1 : 0;
+    if (desc) {
+        if (kind == 1)
+            rec.srv = *static_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(desc);
+        else if (kind == 2)
+            rec.uav = *static_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(desc);
+        else
+            rec.cbv = *static_cast<const D3D12_CONSTANT_BUFFER_VIEW_DESC*>(desc);
+    }
+    if (r) {
+        const D3D12_RESOURCE_DESC d = real_desc(r);
+        rec.w = static_cast<uint32_t>(std::min<UINT64>(d.Width, UINT32_MAX));
+        rec.h = d.Height;
+        rec.format = d.Format;
+        rec.dim = d.Dimension;
+        rec.mips = d.MipLevels;
+    }
+    heap->ids[index].store(intern(rec), std::memory_order_relaxed);
+    if (heap->visible) heap->origin[index].store(0, std::memory_order_relaxed);
+}
+// A descriptor copy of n descriptors from src to dst (CBV/SRV/UAV heaps): the records follow, and a shader-visible
+// slot notes the CPU-heap slot its bytes came from.
+void census_copy(SIZE_T dst, SIZE_T src, UINT n, UINT step) {
+    if (!recording.load(std::memory_order_relaxed)) return;
+    descCopied.fetch_add(n, std::memory_order_relaxed);
+    UINT di = 0, si = 0;
+    for (UINT done = 0; done < n;) {
+        const std::shared_ptr<HeapRec> d = heap_at_cpu(dst + static_cast<SIZE_T>(done) * step, di);
+        const std::shared_ptr<HeapRec> s = heap_at_cpu(src + static_cast<SIZE_T>(done) * step, si);
+        if (!d) {  // (a heap we don't follow: the rest of this range not either)
+            descUntracked.fetch_add(n - done, std::memory_order_relaxed);
+            return;
+        }
+        const UINT run = std::min({n - done, d->count - di, s ? s->count - si : n - done});
+        for (UINT i = 0; i < run; ++i) {
+            const uint32_t id = s ? s->ids[si + i].load(std::memory_order_relaxed) : 0;
+            d->ids[di + i].store(id, std::memory_order_relaxed);
+            if (d->visible) {
+                SIZE_T from = 0;
+                if (s && !s->visible)
+                    from = s->cpu + static_cast<SIZE_T>(si + i) * step;
+                else if (s)
+                    from = s->origin[si + i].load(std::memory_order_relaxed);
+                d->origin[di + i].store(from, std::memory_order_relaxed);
+            }
+        }
+        done += run;
+    }
+}
+// What the descriptor at a shader-visible GPU handle names (false: not a heap we follow, or nothing recorded there).
+bool census_descriptor(UINT64 gpu, DescRecord& out) {
+    UINT index = 0;
+    const std::shared_ptr<HeapRec> h = heap_at_gpu(gpu, index);
+    return h && rec_of(h->ids[index].load(std::memory_order_relaxed), out);
+}
+
+// Each root signature's descriptor tables (the table census, F1b's remade tables): per parameter, the descriptors a
+// table spans (bounded ranges only), which of them its ranges use, whether it has an unbounded range (bindless), whether
+// it holds samplers (a sampler heap's: never remade) and whether it is a root UAV (a buffer the pass writes).
 struct TableShape {
-    bool table = false, unbounded = false;
+    bool table = false, unbounded = false, sampler = false, rootUav = false;
     uint32_t count = 0;
+    uint64_t used = 0;  // a bit per descriptor its ranges name (count <= 64)
 };
+using RootShape = std::vector<TableShape>;
 SRWLOCK rootShapeLock = SRWLOCK_INIT;
-std::unordered_map<ID3D12RootSignature*, std::vector<TableShape>> rootShapes;
+std::unordered_map<ID3D12RootSignature*, std::shared_ptr<const RootShape>> rootShapes;
 
 void census_root(ID3D12RootSignature* r, const void* blob, SIZE_T size) {
-    if (!opts.census || !r) return;
+    if (!recording.load(std::memory_order_relaxed) || !r) return;
     ComPtr<ID3D12VersionedRootSignatureDeserializer> de;
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = nullptr;
     if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(blob, size, IID_PPV_ARGS(&de))) ||
         FAILED(de->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &v)) || !v)
         return;
     const D3D12_ROOT_SIGNATURE_DESC1& d = v->Desc_1_1;
-    std::vector<TableShape> shape(d.NumParameters);
+    auto shape = std::make_shared<RootShape>(d.NumParameters);
     for (UINT i = 0; i < d.NumParameters; ++i) {
         const D3D12_ROOT_PARAMETER1& p = d.pParameters[i];
+        TableShape& t = (*shape)[i];
+        if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) t.rootUav = true;
         if (p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
-        shape[i].table = true;
+        t.table = true;
         uint32_t end = 0, at = 0;
         for (UINT k = 0; k < p.DescriptorTable.NumDescriptorRanges; ++k) {
             const D3D12_DESCRIPTOR_RANGE1& range = p.DescriptorTable.pDescriptorRanges[k];
-            if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) continue;
+            if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
+                t.sampler = true;
+                continue;
+            }
             if (range.NumDescriptors == UINT_MAX) {
-                shape[i].unbounded = true;
+                t.unbounded = true;
                 continue;
             }
             if (range.OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
                 at = range.OffsetInDescriptorsFromTableStart;
+            for (uint32_t n = 0; n < range.NumDescriptors && at + n < 64; ++n) t.used |= 1ull << (at + n);
             at += range.NumDescriptors;
             end = std::max(end, at);
         }
-        // A table past 64 descriptors is a bindless one (ACE's: 131072 SRVs, bounded): not scanned, counted as such.
-        if (end > 64) shape[i].unbounded = true;
-        shape[i].count = end > 64 ? 0 : end;
+        // A table past 64 descriptors is a bindless one (ACE's: 131072 SRVs, bounded): not read, counted as such.
+        if (end > 64) {
+            t.unbounded = true;
+            t.used = 0;
+        }
+        t.count = end > 64 ? 0 : end;
     }
     AcquireSRWLockExclusive(&rootShapeLock);
     rootShapes[r] = std::move(shape);
     ReleaseSRWLockExclusive(&rootShapeLock);
 }
+std::shared_ptr<const RootShape> shape_of(ID3D12RootSignature* r) {
+    AcquireSRWLockShared(&rootShapeLock);
+    std::shared_ptr<const RootShape> s;
+    if (const auto it = rootShapes.find(r); it != rootShapes.end()) s = it->second;
+    ReleaseSRWLockShared(&rootShapeLock);
+    return s;
+}
 
 // Views of a room texture that name no slice (null desc): one of slice 0, as the game's shaders declare (a Texture2D);
-// D3D12's default view of a 2-layer texture would be an array of both.
+// D3D12's default view of a 2-layer texture would be an array of both. Recorded as made (F1b: our tables remake them).
 void STDMETHODCALLTYPE srvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                D3D12_CPU_DESCRIPTOR_HANDLE h) {
     HookClock clock(kHookViews);
-    census_view(h, r, 1);
     Room room;
     if (!desc && !ownCalls && room_of(r, &room)) {
         D3D12_SHADER_RESOURCE_VIEW_DESC s{};
@@ -917,22 +1108,34 @@ void STDMETHODCALLTYPE srvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_S
             s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             s.Texture2D.MipLevels = room.mips;
         }
+        census_view(h, r, 1, &s);
         return srvOriginal(d, r, &s, h);
     }
+    census_view(h, r, 1, desc);
     srvOriginal(d, r, desc, h);
 }
 void STDMETHODCALLTYPE uavHook(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* counter,
                                const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
     HookClock clock(kHookViews);
-    census_view(h, r, 2);
     Room room;
     if (!desc && !ownCalls && room_of(r, &room)) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
         u.Format = room.format;
         u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        census_view(h, r, 2, &u, counter);
         return uavOriginal(d, r, counter, &u, h);
     }
+    census_view(h, r, 2, desc, counter);
     uavOriginal(d, r, counter, desc, h);
+}
+using CbvFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*,
+                                       D3D12_CPU_DESCRIPTOR_HANDLE);
+CbvFn cbvOriginal;
+void STDMETHODCALLTYPE cbvHook(ID3D12Device* d, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
+                               D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    HookClock clock(kHookViews);
+    census_view(h, nullptr, 3, desc);
+    cbvOriginal(d, desc, h);
 }
 
 // Our view heaps, on the device the game makes its first room view on (a game may make its views before its session).
@@ -1112,7 +1315,8 @@ void STDMETHODCALLTYPE copyDescriptorsHook(ID3D12Device* d, UINT nDst, const D3D
                                            const UINT* srcSizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     HookClock clock(kHookViews);
     copyDescriptorsOriginal(d, nDst, dst, dstSizes, nSrc, src, srcSizes, type);
-    if (opts.census && !ownCalls && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && dst && src) {
+    if (recording.load(std::memory_order_relaxed) && !ownCalls && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        dst && src) {
         // Walk both range lists in step (D3D12's rule: the same total, ranges of any sizes).
         const UINT step = d->GetDescriptorHandleIncrementSize(type);
         UINT di = 0, si = 0, dOff = 0, sOff = 0;
@@ -1136,7 +1340,7 @@ void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIP
                                       D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     HookClock clock(kHookViews);
     copySimpleOriginal(d, n, dst, src, type);
-    if (opts.census && !ownCalls && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    if (recording.load(std::memory_order_relaxed) && !ownCalls && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         census_copy(dst.ptr, src.ptr, n, d->GetDescriptorHandleIncrementSize(type));
     if (ownCalls || (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)) return;
     forget_views(dst.ptr, dst.ptr + static_cast<SIZE_T>(n) * d->GetDescriptorHandleIncrementSize(type));
@@ -1360,7 +1564,8 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
         return;
     }
     const D3D12_SHADER_BYTECODE vs = stream_shader(job.stream, job.stream.vsAt);
-    if (opts.census) {  // (the room census names pipelines by their shaders: ACE's are unnamed)
+    // (the censuses and F1b's lines name pipelines by their shaders: ACE's are unnamed)
+    if (opts.census || opts.stages) {
         auto fnv = [](const D3D12_SHADER_BYTECODE& b) {
             uint64_t h = 14695981039346656037ull;
             const auto* p = static_cast<const uint8_t*>(b.pShaderBytecode);
@@ -1460,6 +1665,30 @@ void cached_blob(size_t bytes, HRESULT hr) {
              bytes, static_cast<unsigned long>(hr));
 }
 
+// A compute pipeline's thread group size (its CS's PSV0), for cutting its dispatches to the focus views (F1b).
+SRWLOCK threadsLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12PipelineState*, std::array<uint32_t, 3>> computeThreads;
+void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
+    if (!object || ownCalls || !(opts.stages & kStagePost)) return;
+    auto* pso = static_cast<ID3D12PipelineState*>(object);
+    uint32_t n[3] = {};
+    const bool known = psv_numthreads(cs.pShaderBytecode, cs.BytecodeLength, n);
+    AcquireSRWLockExclusive(&threadsLock);
+    if (known)
+        computeThreads[pso] = {n[0], n[1], n[2]};
+    else
+        computeThreads.erase(pso);
+    ReleaseSRWLockExclusive(&threadsLock);
+}
+bool threads_of(ID3D12PipelineState* pso, uint32_t (&n)[3]) {
+    AcquireSRWLockShared(&threadsLock);
+    const auto it = computeThreads.find(pso);
+    const bool found = it != computeThreads.end();
+    if (found) std::memcpy(n, it->second.data(), sizeof(n));
+    ReleaseSRWLockShared(&threadsLock);
+    return found;
+}
+
 HRESULT STDMETHODCALLTYPE gfxPsoHook(ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid,
                                      void** out) {
     HookClock clock(kHookPipelines);
@@ -1476,7 +1705,8 @@ HRESULT STDMETHODCALLTYPE computePsoHook(ID3D12Device* d, const D3D12_COMPUTE_PI
                                          void** out) {
     HookClock clock(kHookPipelines);
     const HRESULT hr = clock.d3d12([&] { return computePsoOriginal(d, desc, riid, out); });
-    if (SUCCEEDED(hr) && out && *out && desc && opts.census && !ownCalls) {  // (the table census names it by its CS)
+    // (the logs name it by its CS)
+    if (SUCCEEDED(hr) && out && *out && desc && (opts.census || opts.stages) && !ownCalls) {
         uint64_t h = 14695981039346656037ull;
         const auto* p = static_cast<const uint8_t*>(desc->CS.pShaderBytecode);
         for (size_t i = 0; p && i < desc->CS.BytecodeLength; ++i) h = (h ^ p[i]) * 1099511628211ull;
@@ -1485,6 +1715,7 @@ HRESULT STDMETHODCALLTYPE computePsoHook(ID3D12Device* d, const D3D12_COMPUTE_PI
         ReleaseSRWLockExclusive(&vsHashLock);
     }
     if (SUCCEEDED(hr) && out && *out && !ownCalls) erase_twin(static_cast<ID3D12PipelineState*>(*out), 0);
+    if (SUCCEEDED(hr) && out && *out && desc) note_compute(*out, desc->CS);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE streamPsoHook(ID3D12Device2* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid,
@@ -1496,6 +1727,7 @@ HRESULT STDMETHODCALLTYPE streamPsoHook(ID3D12Device2* d, const D3D12_PIPELINE_S
         StreamCopy look;
         copy_stream(desc->pPipelineStateSubobjectStream, desc->SizeInBytes, look);
         cached_blob(look.cachedBytes, hr);
+        if (SUCCEEDED(hr) && out && *out && look.csAt != SIZE_MAX) note_compute(*out, stream_shader(look, look.csAt));
     }
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState))
         note_pipeline(d, *out, desc->pPipelineStateSubobjectStream,
@@ -1521,6 +1753,7 @@ HRESULT STDMETHODCALLTYPE libComputeHook(ID3D12PipelineLibrary* lib, LPCWSTR nam
     HookClock clock(kHookPipelines);
     const HRESULT hr = clock.d3d12([&] { return libComputeOriginal(lib, name, desc, riid, out); });
     if (SUCCEEDED(hr) && out && *out && !ownCalls) erase_twin(static_cast<ID3D12PipelineState*>(*out), 0);
+    if (SUCCEEDED(hr) && out && *out && desc) note_compute(*out, desc->CS);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE libStreamHook(ID3D12PipelineLibrary1* lib, LPCWSTR name,
@@ -1576,6 +1809,26 @@ struct ListState {
     ID3D12RootSignature* computeRoot = nullptr;
     UINT64 gfxTables[64] = {}, computeTables[64] = {};
     uint8_t otherRts = 0;  // render targets bound that aren't room textures
+    // F1b stage 1 (post): what a focus pass changes and then puts back. The game's own viewports and scissors (a
+    // stereo pass's two, as it set them); the room targets as bound (both-slice views) and their slice-1 views.
+    UINT vpN = 0, scN = 0;
+    D3D12_VIEWPORT vps[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    D3D12_RECT scs[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT rtN = 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtBoth[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {},
+                                rtSecond[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {}, dsBoth{}, dsSecond{};
+    bool dsBound = false, dsRoom = false;
+    ID3D12Resource* rtFirst = nullptr;  // the most colour-like room target bound (the pass's output)
+    // Root UAVs set (bits by parameter: a buffer the pass writes), and the compute root arguments as the game set them
+    // (put back after our own dispatch: the veil resample). Kinds: 0 none or a table (computeTables), 2 constants,
+    // 3 CBV, 4 SRV, 5 UAV.
+    uint64_t gfxUavSet = 0, computeUavSet = 0;
+    uint8_t computeKind[64] = {};
+    UINT64 computeVa[64] = {};
+    uint64_t constSet[64] = {};
+    std::unique_ptr<uint32_t[]> consts;  // 64 x 64 (made at the first constants)
+    // Each resource's state as this list's barriers left it ((resource, subresource), UINT_MAX: all of it).
+    std::map<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES> states;
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -1647,6 +1900,7 @@ void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
     ListState& s = state_of(l);
     s.gfxRoot = r;
     std::memset(s.gfxTables, 0, sizeof(s.gfxTables));
+    s.gfxUavSet = 0;
     s.rootIndex = UINT32_MAX;
     uint32_t index;
     // Our CBV bound with every root signature that has it (zero constants until a frame: flag 0), so a twin bound
@@ -1656,6 +1910,42 @@ void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
         l->SetGraphicsRootConstantBufferView(index, va);
         s.rootIndex = index;
     }
+}
+
+// F1b stage 1 (post): a pass's focus pass, planned (post_prepare) after the game's own call, made between post_begin and
+// post_end (the game's targets, viewports, scissors and tables put back).
+struct PostPlan {
+    struct Swap {
+        UINT param = 0;
+        UINT64 gpu = 0;
+    } swaps[8];
+    uint32_t nSwaps = 0;
+    D3D12_VIEWPORT vp{};
+    D3D12_RECT sc{};
+    uint32_t groups[3] = {};
+    ID3D12Resource* output = nullptr;
+    uint32_t slot = 0;
+};
+bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
+                  PostPlan& plan);
+void post_begin(List* l, ListState& s, bool dispatch, const PostPlan& plan);
+void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan);
+thread_local int passing = 0;  // our focus pass in progress on this thread: a wrapping layer's hooks pass through
+struct Passing {
+    Passing() { ++passing; }
+    ~Passing() { --passing; }
+};
+// After the game's own call: its focus pass on slice 1 when post_prepare plans one (`again` repeats the call).
+template <typename Again>
+void post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
+                Again again) {
+    if (passing || ownCalls || !(opts.stages & kStagePost) || (!dispatch && s.stereo)) return;
+    Passing p;
+    PostPlan plan;
+    if (!post_prepare(l, s, dispatch, vertices, instances, groups, plan)) return;
+    post_begin(l, s, dispatch, plan);
+    again(plan);
+    post_end(l, s, dispatch, plan);
 }
 
 // ---- the census: draws in a stereo pass that get no focus pass, by pipeline (options.census) ----
@@ -1898,24 +2188,21 @@ std::unordered_map<ID3D12PipelineState*, PassEntry> passCensus;
 
 PassEntry scan_tables(ID3D12RootSignature* root, const UINT64* tables) {
     PassEntry e;
-    if (!root) return e;
-    std::vector<TableShape> shape;
-    AcquireSRWLockShared(&rootShapeLock);
-    if (const auto it = rootShapes.find(root); it != rootShapes.end()) shape = it->second;
-    ReleaseSRWLockShared(&rootShapeLock);
-    UINT step = 0;
-    AcquireSRWLockShared(&descRecordLock);
-    if (!shaderHeaps.empty()) step = shaderHeaps.front().step;
-    ReleaseSRWLockShared(&descRecordLock);
-    for (size_t i = 0; i < shape.size() && i < 64; ++i) {
-        if (!shape[i].table || !tables[i]) continue;
-        if (shape[i].unbounded) ++e.unbounded;
-        for (uint32_t k = 0; k < shape[i].count && step; ++k) {
+    const std::shared_ptr<const RootShape> shape = root ? shape_of(root) : nullptr;
+    const UINT step = viewStep.load(std::memory_order_relaxed);
+    if (!shape || !step) return e;
+    for (size_t i = 0; i < shape->size() && i < 64; ++i) {
+        const TableShape& t = (*shape)[i];
+        if (!t.table || t.sampler || !tables[i]) continue;
+        if (t.unbounded) ++e.unbounded;
+        for (uint32_t k = 0; k < t.count; ++k) {
+            if (!(t.used >> k & 1)) continue;
             DescRecord d;
             if (!census_descriptor(tables[i] + static_cast<UINT64>(k) * step, d)) {
                 ++e.unknown;
                 continue;
             }
+            if (d.kind == 3) continue;  // (a CBV)
             const bool room = room_of(d.resource);
             if (d.kind == 1) {
                 ++(room ? e.roomSrv : e.otherSrv);
@@ -2017,7 +2304,8 @@ std::unordered_map<std::string, CopyEntry> copyCensus;
 
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     HookClock clock(kHookLists);
-    if (!ownCalls && opts.census) {
+    if (ownCalls || passing) return dispatchOriginal(l, x, y, z);
+    if (opts.census) {
         const ListState& s = state_of(l);
         const UINT groups[3] = {x, y, z};
         if (census_sampling() && !census_repeat(s.gamePso, s.computeRoot)) {  // (the lookup counts in the budget)
@@ -2032,7 +2320,13 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
             censusSkipped.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    dispatchOriginal(l, x, y, z);
+    {
+        Passing p;  // (a wrapping layer's own hook below ours passes it through)
+        dispatchOriginal(l, x, y, z);
+    }
+    const UINT groups[3] = {x, y, z};
+    post_after(l, state_of(l), true, 0, 0, groups,
+               [&](const PostPlan& plan) { dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]); });
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
     HookClock clock(kHookLists);
@@ -2040,8 +2334,58 @@ void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
         ListState& s = state_of(l);
         s.computeRoot = r;
         std::memset(s.computeTables, 0, sizeof(s.computeTables));
+        std::memset(s.computeKind, 0, sizeof(s.computeKind));
+        std::memset(s.constSet, 0, sizeof(s.constSet));
+        s.computeUavSet = 0;
     }
     computeRootSigOriginal(l, r);
+}
+// The compute root arguments (F1b: put back after the veil resample) and root UAVs (a pass writing a buffer).
+using Const1Fn = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
+using ConstsFn = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, const void*, UINT);
+using RootVaFn = void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+Const1Fn computeConst1Original;
+ConstsFn computeConstsOriginal;
+RootVaFn computeCbvOriginal, computeSrvOriginal, computeUavOriginal, gfxUavOriginal;
+void note_consts(List* l, UINT index, UINT n, const void* data, UINT offset) {
+    if (ownCalls || index >= 64 || offset >= 64 || !data) return;
+    ListState& s = state_of(l);
+    if (!s.consts) s.consts.reset(new uint32_t[64 * 64]());
+    n = std::min<UINT>(n, 64 - offset);
+    std::memcpy(&s.consts[index * 64 + offset], data, n * 4);
+    for (UINT i = 0; i < n; ++i) s.constSet[index] |= 1ull << (offset + i);
+    s.computeKind[index] = 2;
+}
+void STDMETHODCALLTYPE computeConst1Hook(List* l, UINT index, UINT value, UINT offset) {
+    note_consts(l, index, 1, &value, offset);
+    computeConst1Original(l, index, value, offset);
+}
+void STDMETHODCALLTYPE computeConstsHook(List* l, UINT index, UINT n, const void* data, UINT offset) {
+    note_consts(l, index, n, data, offset);
+    computeConstsOriginal(l, index, n, data, offset);
+}
+void note_root_va(List* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS va, uint8_t kind) {
+    if (ownCalls || index >= 64) return;
+    ListState& s = state_of(l);
+    s.computeKind[index] = kind;
+    s.computeVa[index] = va;
+    if (kind == 5) s.computeUavSet |= 1ull << index;
+}
+void STDMETHODCALLTYPE computeCbvHook(List* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    note_root_va(l, index, va, 3);
+    computeCbvOriginal(l, index, va);
+}
+void STDMETHODCALLTYPE computeSrvHook(List* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    note_root_va(l, index, va, 4);
+    computeSrvOriginal(l, index, va);
+}
+void STDMETHODCALLTYPE computeUavHook(List* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    note_root_va(l, index, va, 5);
+    computeUavOriginal(l, index, va);
+}
+void STDMETHODCALLTYPE gfxUavHook(List* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    if (!ownCalls && index < 64) state_of(l).gfxUavSet |= 1ull << index;
+    gfxUavOriginal(l, index, va);
 }
 void STDMETHODCALLTYPE gfxTableHook(List* l, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE h) {
     HookClock clock(kHookLists);
@@ -2050,7 +2394,11 @@ void STDMETHODCALLTYPE gfxTableHook(List* l, UINT index, D3D12_GPU_DESCRIPTOR_HA
 }
 void STDMETHODCALLTYPE computeTableHook(List* l, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE h) {
     HookClock clock(kHookLists);
-    if (!ownCalls && index < 64) state_of(l).computeTables[index] = h.ptr;
+    if (!ownCalls && index < 64) {
+        ListState& s = state_of(l);
+        s.computeTables[index] = h.ptr;
+        s.computeKind[index] = 1;
+    }
     computeTableOriginal(l, index, h);
 }
 void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
@@ -2097,19 +2445,69 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
     }
     bump(kSliceCopies);
 }
+// The game's CBV/SRV/UAV heaps followed (the census, F1b); its main shader-visible heap (65536 descriptors or more) made
+// with a tail of ours (F1b stage 1's remade tables live there: a table must be in the heap the list binds), up to the
+// device's heap limit. Refused with the tail: made as asked, logged (its passes then stay single).
+constexpr UINT kGrowFrom = 65536, kTailWanted = 4096, kTailLeast = 64;
+UINT heap_limit(ID3D12Device* d) {
+    UINT most = 1000000;  // (resource binding tiers 1 and 2; tier 3 may say more)
+    D3D12_FEATURE_DATA_D3D12_OPTIONS19 o19{};
+    if (SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &o19, sizeof(o19))) &&
+        o19.MaxViewDescriptorHeapSize > most)
+        most = o19.MaxViewDescriptorHeapSize;
+    return most;
+}
 HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid, void** out) {
-    const HRESULT hr = heapOriginal(d, desc, riid, out);
-    if (SUCCEEDED(hr) && desc && out && *out && opts.census && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-        (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && riid == __uuidof(ID3D12DescriptorHeap)) {
-        auto* heap = static_cast<ID3D12DescriptorHeap*>(*out);
-        const ShaderHeap h{heap->GetGPUDescriptorHandleForHeapStart().ptr,
-                           heap->GetCPUDescriptorHandleForHeapStart().ptr, desc->NumDescriptors,
-                           d->GetDescriptorHandleIncrementSize(desc->Type)};
-        AcquireSRWLockExclusive(&descRecordLock);
-        shaderHeaps.push_back(h);
-        ReleaseSRWLockExclusive(&descRecordLock);
-        logf("d3d12 multiview: table census: a shader-visible heap of %u descriptors followed", desc->NumDescriptors);
+    const bool follow = recording.load(std::memory_order_relaxed) && !ownCalls && desc &&
+                        desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && riid == __uuidof(ID3D12DescriptorHeap);
+    const bool visible = desc && (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+    UINT tail = 0;
+    HRESULT hr = E_FAIL;
+    if (follow && visible && (opts.stages & kStagePost) && desc->NumDescriptors >= kGrowFrom) {
+        const UINT most = heap_limit(d);
+        tail = most > desc->NumDescriptors ? std::min(kTailWanted, most - desc->NumDescriptors) : 0;
+        if (tail >= kTailLeast) {
+            D3D12_DESCRIPTOR_HEAP_DESC grown = *desc;
+            grown.NumDescriptors += tail;
+            hr = heapOriginal(d, &grown, riid, out);
+            logf("d3d12 multiview: post: the game's shader-visible heap of %u descriptors %s (the device's limit %u)",
+                 desc->NumDescriptors,
+                 SUCCEEDED(hr) ? ("made with " + std::to_string(tail) + " more of ours at its end").c_str()
+                               : "refused with our tail: made as asked, its passes stay single",
+                 most);
+        } else {
+            logf(
+                "d3d12 multiview: post: the game's shader-visible heap of %u descriptors leaves %u under the device's "
+                "limit %u (we need %u): made as asked, its passes stay single",
+                desc->NumDescriptors, tail, most, kTailLeast);
+        }
+        if (FAILED(hr)) tail = 0;
     }
+    if (!tail) hr = heapOriginal(d, desc, riid, out);
+    if (FAILED(hr) || !follow || !out || !*out) return hr;
+    auto* heap = static_cast<ID3D12DescriptorHeap*>(*out);
+    auto rec = std::make_shared<HeapRec>();
+    rec->heap = heap;
+    rec->cpu = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    rec->gpu = visible ? heap->GetGPUDescriptorHandleForHeapStart().ptr : 0;
+    rec->count = desc->NumDescriptors;
+    rec->step = d->GetDescriptorHandleIncrementSize(desc->Type);
+    rec->visible = visible;
+    rec->tail = tail;
+    rec->generation = heapGeneration.fetch_add(1) + 1;
+    rec->ids.reset(new std::atomic<uint32_t>[rec->count]());
+    if (visible) rec->origin.reset(new std::atomic<SIZE_T>[rec->count]());
+    if (tail) rec->ring.reset(tail);
+    viewStep.store(rec->step, std::memory_order_relaxed);
+    forget_heap(heap, 0);  // (one made at an address a released heap had)
+    AcquireSRWLockExclusive(&descRecordLock);
+    recHeaps.insert(std::upper_bound(recHeaps.begin(), recHeaps.end(), rec->cpu,
+                                     [](SIZE_T v, const std::shared_ptr<HeapRec>& h) { return v < h->cpu; }),
+                    rec);
+    ReleaseSRWLockExclusive(&descRecordLock);
+    attach_sentinel(heap, kKindHeap, rec->generation);
+    if (visible && opts.census)
+        logf("d3d12 multiview: table census: a shader-visible heap of %u descriptors followed", desc->NumDescriptors);
     return hr;
 }
 
@@ -2201,6 +2599,8 @@ void STDMETHODCALLTYPE viewportsHook(List* l, UINT n, const D3D12_VIEWPORT* v) {
                stereo_viewports(n, v);
     s.vpCount = n;
     if (n && v) s.vp0 = v[0];
+    s.vpN = v ? std::min<UINT>(n, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) : 0;
+    if (s.vpN) std::memcpy(s.vps, v, s.vpN * sizeof(*v));
     if (!s.stereo) return viewportsOriginal(l, n, v);
     s.eyes[0] = v[0];
     s.eyes[1] = v[1];
@@ -2212,6 +2612,8 @@ void STDMETHODCALLTYPE scissorsHook(List* l, UINT n, const D3D12_RECT* r) {
     HookClock clock(kHookLists);
     if (ownCalls) return scissorsOriginal(l, n, r);
     ListState& s = state_of(l);
+    s.scN = r ? std::min<UINT>(n, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) : 0;
+    if (s.scN) std::memcpy(s.scs, r, s.scN * sizeof(*r));
     if (n == 2 && r) {
         s.eyeRects[0] = r[0];
         s.eyeRects[1] = r[1];
@@ -2234,18 +2636,28 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     s.roomTargets = false;
     s.debugTarget = nullptr;
     s.passFocusDraws = 0;
+    s.rtN = 0;
+    s.dsBound = s.dsRoom = false;
+    s.rtFirst = nullptr;
+    s.otherRts = static_cast<uint8_t>(std::min<UINT>(n, 8) + (ds ? 1 : 0));  // (until the views are looked at)
+    s.roomRts = 0;
+    s.roomDepth = false;
     if (!is_active() || !opts.bind || n > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT || (!n && !ds) || (n && !rts))
         return omOriginal(l, n, rts, single, ds);
     D3D12_CPU_DESCRIPTOR_HANDLE ours[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    D3D12_CPU_DESCRIPTOR_HANDLE seconds[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     int room = 0, other = 0;
     ID3D12Resource* first = nullptr;  // the debug compose's candidate: the bound room target most like a lit colour
     int bestRank = 0;
+    ID3D12Resource* anyRoom = nullptr;  // (the post's output when no room target is colour-like)
     for (UINT i = 0; i < n; ++i) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = single ? rts[0] : rts[i];
         if (single) h.ptr += static_cast<SIZE_T>(i) * rtvStep;
         View v;
         if (view_of(h, v) && !v.depth) {
             ours[i] = v.both;
+            seconds[i] = v.second;
+            if (!anyRoom) anyRoom = v.resource;
             Room bound;
             if (room_of(v.resource, &bound) && colour_rank(bound.format) > bestRank) {
                 bestRank = colour_rank(bound.format);
@@ -2257,19 +2669,20 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
             ++other;
         }
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE oursDepth{};
+    D3D12_CPU_DESCRIPTOR_HANDLE oursDepth{}, secondDepth{};
     bool depthRoom = false;
     if (ds) {
         View v;
         if (view_of(*ds, v) && v.depth) {
             oursDepth = v.both;
+            secondDepth = v.second;
             depthRoom = true;
             ++room;
         } else {
             ++other;
         }
     }
-    if (opts.census) {
+    {
         Room bound{};
         s.roomFormat = first && room_of(first, &bound) ? bound.format : DXGI_FORMAT_UNKNOWN;
         s.roomRts = static_cast<uint8_t>(room - (depthRoom ? 1 : 0));
@@ -2286,6 +2699,14 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     s.roomTargets = true;
     s.debugTarget = first;
     s.debugState = D3D12_RESOURCE_STATE_RENDER_TARGET;  // (bound as a render target: D3D12 asks it to be in that state)
+    s.rtN = n;
+    std::memcpy(s.rtBoth, ours, n * sizeof(ours[0]));
+    std::memcpy(s.rtSecond, seconds, n * sizeof(seconds[0]));
+    s.dsBound = ds != nullptr;
+    s.dsRoom = depthRoom;
+    s.dsBoth = ds ? (depthRoom ? oursDepth : *ds) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+    s.dsSecond = secondDepth;
+    s.rtFirst = first ? first : anyRoom;
     omOriginal(l, n, ours, FALSE, ds ? (depthRoom ? &oursDepth : ds) : nullptr);
 }
 
@@ -2359,7 +2780,10 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, i);
     drawOriginal(l, v, i, sv, si);
-    if (!twin) return;
+    if (!twin) {
+        const UINT none[3] = {};
+        return post_after(l, s, false, v, i, none, [&](const PostPlan&) { drawOriginal(l, v, i, sv, si); });
+    }
     focus_pass(l, s, twin);
     drawOriginal(l, v, i, sv, si);
     eye_pass(l, s);
@@ -2371,7 +2795,11 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, i);
     drawIndexedOriginal(l, c, i, si, bv, sinst);
-    if (!twin) return;
+    if (!twin) {
+        const UINT none[3] = {};
+        return post_after(l, s, false, c, i, none,
+                          [&](const PostPlan&) { drawIndexedOriginal(l, c, i, si, bv, sinst); });
+    }
     focus_pass(l, s, twin);
     drawIndexedOriginal(l, c, i, si, bv, sinst);
     eye_pass(l, s);
@@ -2606,6 +3034,15 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
     }
     // The pass's debug target: its slice 1's state follows the game's barriers on it (whole, or subresource 0 mirrored).
     ListState& s = state_of(l);
+    if (opts.stages & kStagePost)  // (F1b: a veil's state when a doubled pass reads it)
+        for (UINT i = 0; i < n; ++i) {
+            const D3D12_RESOURCE_BARRIER& x = b[i];
+            if (x.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !x.Transition.pResource) continue;
+            ID3D12Resource* r = x.Transition.pResource;
+            if (x.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+                s.states.erase(s.states.lower_bound({r, 0}), s.states.upper_bound({r, UINT_MAX}));
+            s.states[{r, x.Transition.Subresource}] = x.Transition.StateAfter;
+        }
     if (!s.debugTarget) return;
     for (UINT i = 0; i < n; ++i) {
         const D3D12_RESOURCE_BARRIER& x = b[i];
@@ -2657,6 +3094,525 @@ void finish_pass(List* l, ListState& s) {
     bump(kDebugPassesEnded);
 }
 
+// ---- F1b stage 1 (option A): the game's post passes made a second time on slice 1 ----
+//
+// A full-screen draw outside a stereo pass, or a dispatch, whose outputs are all room textures and whose room reads go
+// through small descriptor tables is made again on slice 1 at the same coordinates (cut to the focus views' area):
+// its targets through slice-1 views, each table that names a room texture remade in the tail of the game's heap with
+// slice-1 views in place of the room ones (copied from the CPU-heap slot each descriptor came from, or made again from
+// its record), a veil (the atlas at 1 / 2^k: bloom, blur levels made from the eyes) resampled per focus box into a
+// texture of ours first. Never a pass with any other output: a histogram, a tile list, a buffer.
+
+struct PostVeil {
+    ID3D12Resource* source = nullptr;
+    ComPtr<ID3D12Resource> ours;
+    DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+    D3D12_RESOURCE_STATES state =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    uint32_t mips = 1;
+};
+struct Post {
+    std::mutex lock;  // the veils and the pipeline (made once)
+    std::unordered_map<ID3D12Resource*, std::unique_ptr<PostVeil>> veils;
+    std::unordered_map<int, bool> uavStore;  // a format's typed UAV stores
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    bool tried = false;
+    SRWLOCK sayLock = SRWLOCK_INIT;
+    std::unordered_set<uint64_t> said;  // (pipeline, verdict) pairs logged
+    std::atomic<ID3D12Resource*> lastOutput{nullptr}, finalSource{nullptr};
+};
+Post post;
+constexpr char kVeilResample[] = R"(
+Texture2D<float4> src : register(t0);
+RWTexture2D<float4> dst : register(u0);
+SamplerState lin : register(s0);
+cbuffer C : register(b0) { float4 atlas; float4 e0; float4 e1; float4 inv; float4 size; };
+[numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) {
+    if (p.x >= (uint)size.x || p.y >= (uint)size.y) return;
+    float2 u = (p + 0.5) / size.xy, uv = u, a = u * atlas.xy;
+    if (a.y < atlas.w && a.x < 2 * atlas.z) {  // a focus view: the eye's pixel it shows (remap_rows' pixel map)
+        bool r = a.x >= atlas.z;
+        float4 e = r ? e1 : e0;
+        float2 k = r ? inv.zw : inv.xy;
+        uv = (e.yz + (a - float2(e.x, 0)) * k) / atlas.xy;
+    }
+    dst[p] = src.SampleLevel(lin, uv, 0);
+})";
+
+bool post_setup() {
+    if (post.pso) return true;
+    if (post.tried || !device) return false;
+    post.tried = true;
+    Own own;
+    ComPtr<ID3DBlob> code, errors, blob;
+    if (FAILED(D3DCompile(kVeilResample, sizeof(kVeilResample) - 1, "mv12_veil", nullptr, nullptr, "main", "cs_5_0", 0,
+                          0, &code, &errors))) {
+        log_line("d3d12 multiview: post: our veil resample shader didn't compile: veils keep their passes single");
+        return false;
+    }
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+                                        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+    D3D12_ROOT_PARAMETER p[2] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[0].DescriptorTable = {2, ranges};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[1].Constants = {0, 0, 20};
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    const D3D12_ROOT_SIGNATURE_DESC rd{2, p, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+        FAILED(
+            rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&post.root))))
+        return false;
+    pd.pRootSignature = post.root.Get();
+    pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+    return SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&post.pso)));
+}
+
+bool uav_storable(DXGI_FORMAT f) {
+    if (const auto it = post.uavStore.find(static_cast<int>(f)); it != post.uavStore.end()) return it->second;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{f};
+    const bool ok = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) &&
+                    (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+    post.uavStore[static_cast<int>(f)] = ok;
+    return ok;
+}
+
+// The game's compute arguments back after our own dispatch (the pipeline too: it is shared with graphics).
+void restore_compute(List* l, const ListState& s) {
+    if (s.gamePso) psoOriginal(l, s.gamePso);
+    if (!s.computeRoot) return;
+    computeRootSigOriginal(l, s.computeRoot);
+    for (UINT i = 0; i < 64; ++i) switch (s.computeKind[i]) {
+            case 1:
+                computeTableOriginal(l, i, {s.computeTables[i]});
+                break;
+            case 2:
+                for (UINT at = 0; at < 64 && s.consts;) {
+                    if (!(s.constSet[i] >> at & 1)) {
+                        ++at;
+                        continue;
+                    }
+                    UINT n = 0;
+                    while (at + n < 64 && (s.constSet[i] >> (at + n) & 1)) ++n;
+                    computeConstsOriginal(l, i, n, &s.consts[i * 64 + at], at);
+                    at += n;
+                }
+                break;
+            case 3:
+                computeCbvOriginal(l, i, s.computeVa[i]);
+                break;
+            case 4:
+                computeSrvOriginal(l, i, s.computeVa[i]);
+                break;
+            case 5:
+                computeUavOriginal(l, i, s.computeVa[i]);
+                break;
+            default:
+                break;
+        }
+}
+
+// A state this list's barriers left a subresource in (UINT_MAX: all of it), or 0 (not known).
+D3D12_RESOURCE_STATES state_in_list(const ListState& s, ID3D12Resource* r, UINT sub) {
+    if (const auto it = s.states.find({r, sub}); it != s.states.end()) return it->second;
+    if (const auto it = s.states.find({r, UINT_MAX}); it != s.states.end()) return it->second;
+    return D3D12_RESOURCE_STATE_COMMON;
+}
+
+// The veil resampled per focus box into our texture of its size (each mip the game's view reads), on the game's list
+// just before the doubled pass reads it. False with `why`.
+bool resample_veil(List* l, const ListState& s, const ViewRec& rec, const Geometry& g, HeapRec& heap, PostVeil*& out,
+                   const char*& why) {
+    if (!post_setup()) return why = "our veil resample pipeline isn't there", false;
+    if (!is_live(rec.resource)) return why = "a veil whose lifetime we don't follow", false;
+    PostVeil* v = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(post.lock);
+        auto& slot = post.veils[rec.resource];
+        if (!slot) {
+            const D3D12_RESOURCE_DESC src = real_desc(rec.resource);
+            auto made = std::make_unique<PostVeil>();
+            made->source = rec.resource;
+            made->viewFormat =
+                rec.hasDesc && rec.srv.Format != DXGI_FORMAT_UNKNOWN ? rec.srv.Format : readable(src.Format);
+            made->mips = src.MipLevels ? src.MipLevels : 1;
+            if (is_typeless(made->viewFormat) || !uav_storable(made->viewFormat)) {
+                post.veils.erase(rec.resource);
+                return why = "a veil whose format takes no typed UAV store", false;
+            }
+            D3D12_RESOURCE_DESC d = src;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            d.Alignment = 0;
+            const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            Own own;
+            if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, made->state, nullptr,
+                                                       IID_PPV_ARGS(&made->ours)))) {
+                post.veils.erase(rec.resource);
+                return why = "our veil texture refused", false;
+            }
+            logf(
+                "d3d12 multiview: post: veil %p %ux%u fmt %d (%u mip(s), 1/%u of the atlas): resampled per focus box "
+                "into ours before each doubled pass that reads it",
+                static_cast<void*>(rec.resource), rec.w, rec.h, static_cast<int>(made->viewFormat), made->mips,
+                1u << veil_level(rec.w, rec.h, 2 * g.eyeW, g.eyeH));
+            slot = std::move(made);
+        }
+        v = slot.get();
+    }
+    uint32_t m0 = 0, n = v->mips;
+    if (rec.hasDesc && rec.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+        m0 = rec.srv.Texture2D.MostDetailedMip;
+        n = rec.srv.Texture2D.MipLevels == UINT(-1) ? v->mips - std::min(m0, v->mips) : rec.srv.Texture2D.MipLevels;
+    }
+    n = std::min(n, v->mips > m0 ? v->mips - m0 : 0u);
+    if (!n) return why = "a veil view of no mip", false;
+    // The source's state in this list: readable by a compute shader, or made so for our dispatch and put back.
+    std::vector<D3D12_RESOURCE_BARRIER> to, back;
+    for (uint32_t m = m0; m < m0 + n; ++m) {
+        const D3D12_RESOURCE_STATES st = state_in_list(s, rec.resource, m);
+        if (st == D3D12_RESOURCE_STATE_COMMON) return why = "a veil whose state isn't known in this list", false;
+        if (st & ~D3D12_RESOURCE_STATE_GENERIC_READ) return why = "a veil in a write state", false;
+        if (st & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) continue;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {rec.resource, m, st, st | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        to.push_back(b);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        back.push_back(b);
+    }
+    uint32_t at = 0;
+    {
+        std::lock_guard<std::mutex> lock(heap.ringLock);
+        if (!heap.ring.alloc(2 * n, frames.load(std::memory_order_relaxed), at)) {
+            bump(kPostRingFull);
+            return why = "our heap tail is full (slots still in flight)", false;
+        }
+    }
+    const SIZE_T cpu0 = heap.cpu + static_cast<SIZE_T>(heap.count + at) * heap.step;
+    const UINT64 gpu0 = heap.gpu + static_cast<UINT64>(heap.count + at) * heap.step;
+    float rows[kRows * 4];
+    remap_rows(g, true, rows);
+    Own own;
+    for (uint32_t i = 0; i < n; ++i) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = v->viewFormat;
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D = {m0 + i, 1, 0, 0.0f};
+        srvOriginal(device.Get(), rec.resource, &sv, {cpu0 + static_cast<SIZE_T>(2 * i) * heap.step});
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+        uv.Format = v->viewFormat;
+        uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        uv.Texture2D.MipSlice = m0 + i;
+        uavOriginal(device.Get(), v->ours.Get(), nullptr, &uv, {cpu0 + static_cast<SIZE_T>(2 * i + 1) * heap.step});
+    }
+    D3D12_RESOURCE_BARRIER mine{};
+    mine.Transition = {v->ours.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, v->state,
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    to.push_back(mine);
+    barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
+    psoOriginal(l, post.pso.Get());
+    computeRootSigOriginal(l, post.root.Get());
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t w = std::max(1u, rec.w >> (m0 + i)), h = std::max(1u, rec.h >> (m0 + i));
+        const float* e0 = rows + 8;
+        const float* e1 = rows + 16;
+        const float c[20] = {static_cast<float>(2 * g.eyeW),
+                             static_cast<float>(g.eyeH),
+                             static_cast<float>(g.focusW),
+                             static_cast<float>(g.focusH),
+                             e0[0],
+                             e0[2],
+                             e0[3],
+                             0,
+                             e1[0],
+                             e1[2],
+                             e1[3],
+                             0,
+                             e0[4],
+                             e0[5],
+                             e1[4],
+                             e1[5],
+                             static_cast<float>(w),
+                             static_cast<float>(h),
+                             0,
+                             0};
+        computeTableOriginal(l, 0, {gpu0 + static_cast<UINT64>(2 * i) * heap.step});
+        computeConstsOriginal(l, 1, 20, c, 0);
+        dispatchOriginal(l, (w + 7) / 8, (h + 7) / 8, 1);
+    }
+    std::swap(mine.Transition.StateBefore, mine.Transition.StateAfter);
+    back.push_back(mine);
+    barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
+    restore_compute(l, s);
+    bump(kVeilsResampled);
+    out = v;
+    return true;
+}
+
+void note_post(ID3D12PipelineState* pso, bool dispatch, const char* why, const PassTally& t, const UINT (&groups)[3]) {
+    const uint64_t key = reinterpret_cast<uint64_t>(pso) * 1099511628211ull ^ reinterpret_cast<uint64_t>(why);
+    AcquireSRWLockExclusive(&post.sayLock);
+    const bool first = post.said.size() < 256 && post.said.insert(key).second;
+    ReleaseSRWLockExclusive(&post.sayLock);
+    if (!first) return;
+    std::pair<uint64_t, uint64_t> h{};
+    AcquireSRWLockShared(&vsHashLock);
+    if (const auto it = vsHashes.find(pso); it != vsHashes.end()) h = it->second;
+    ReleaseSRWLockShared(&vsHashLock);
+    logf(
+        "d3d12 multiview: post: pipeline %p %016llx %016llx %s%s: %s (tables: room SRV %u, room UAV %u, veils %u, "
+        "other SRV %u, other UAV %u, not recorded %u, unbounded %u; root UAV %s; targets: room %s, room depth %s, "
+        "other %s)",
+        static_cast<void*>(pso), static_cast<unsigned long long>(h.first), static_cast<unsigned long long>(h.second),
+        dispatch ? "dispatch " : "full-screen draw",
+        dispatch
+            ? (std::to_string(groups[0]) + "x" + std::to_string(groups[1]) + "x" + std::to_string(groups[2])).c_str()
+            : "",
+        why, t.roomSrv, t.roomUav, t.veils, t.otherSrv, t.otherUav, t.unrecorded, t.unbounded, t.rootUav ? "yes" : "no",
+        t.roomTarget ? "yes" : "no", t.roomDepth ? "yes" : "no", t.otherTarget ? "yes" : "no");
+}
+
+// One descriptor of a remade table: a room texture's view as slice 1's, a veil's as ours, any other copied from the
+// CPU-heap slot it came from (still holding it) or made again from its record (its resource still alive).
+bool remake_descriptor(const ViewRec& rec, uint32_t id, HeapRec& heap, UINT index, SIZE_T dst, PostVeil* veil,
+                       const char*& why) {
+    Room room;
+    const D3D12_CPU_DESCRIPTOR_HANDLE to{dst};
+    if (rec.kind == 1 && rec.resource && room_of(rec.resource, &room)) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC v = rec.srv;
+        if (!rec.hasDesc || !slice_srv(v)) return why = "a room view that isn't a 2D one", false;
+        srvOriginal(device.Get(), rec.resource, &v, to);
+        return true;
+    }
+    if (rec.kind == 2 && rec.resource && room_of(rec.resource, &room)) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC v = rec.uav;
+        if (!rec.hasDesc || !slice_uav(v)) return why = "a room view that isn't a 2D one", false;
+        uavOriginal(device.Get(), rec.resource, rec.counter, &v, to);
+        return true;
+    }
+    if (veil) {
+        srvOriginal(device.Get(), veil->ours.Get(), rec.hasDesc ? &rec.srv : nullptr, to);
+        return true;
+    }
+    if (rec.kind == 3) {
+        if (!rec.hasDesc) return why = "a constant buffer view without a desc", false;
+        cbvOriginal(device.Get(), &rec.cbv, to);
+        return true;
+    }
+    if (const SIZE_T from = heap.origin[index].load(std::memory_order_relaxed)) {
+        UINT at = 0;
+        const std::shared_ptr<HeapRec> src = heap_at_cpu(from, at);
+        if (src && src->ids[at].load(std::memory_order_relaxed) == id) {
+            copySimpleOriginal(device.Get(), 1, to, {from}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            return true;
+        }
+    }
+    const bool alive = (!rec.resource || is_live(rec.resource)) && (!rec.counter || is_live(rec.counter));
+    if (!alive) return why = "a view of a resource whose lifetime we don't follow (made in the visible heap)", false;
+    if (!rec.resource && !rec.hasDesc) return why = "a null view without a desc", false;
+    if (rec.kind == 1)
+        srvOriginal(device.Get(), rec.resource, rec.hasDesc ? &rec.srv : nullptr, to);
+    else
+        uavOriginal(device.Get(), rec.resource, rec.counter, rec.hasDesc ? &rec.uav : nullptr, to);
+    return true;
+}
+
+bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
+                  PostPlan& plan) {
+    // (post_after checked `passing` and holds it now)
+    if (!(opts.stages & kStagePost) || ownCalls || !is_active() || !device || !s.gamePso) return false;
+    if (!dispatch && (!s.roomTargets || s.otherRts || !full_screen_draw(vertices, instances)))
+        return false;  // (no room target, or a scene draw: per-eye territory)
+    Geometry g;
+    if (!geometry_now(g)) return false;
+    ID3D12RootSignature* root = dispatch ? s.computeRoot : s.gfxRoot;
+    const std::shared_ptr<const RootShape> shape = root ? shape_of(root) : nullptr;
+    const UINT step = viewStep.load(std::memory_order_relaxed);
+    if (!shape || !step) return false;
+    const UINT64* tables = dispatch ? s.computeTables : s.gfxTables;
+    PassTally t;
+    t.rootUav = (dispatch ? s.computeUavSet : s.gfxUavSet) != 0;
+    t.roomTarget = !dispatch && s.roomRts > 0;
+    t.roomDepth = !dispatch && s.dsRoom;
+    t.otherTarget = !dispatch && s.otherRts > 0;
+    struct Use {
+        UINT param = 0, base = 0;
+        std::shared_ptr<HeapRec> heap;
+    };
+    Use uses[8];
+    uint32_t nUses = 0;
+    struct VeilUse {
+        ViewRec rec;
+        PostVeil* veil = nullptr;
+    };
+    std::vector<VeilUse> veils;
+    ID3D12Resource* output = dispatch ? nullptr : s.rtFirst;
+    int outputRank = -1;
+    for (UINT i = 0; i < shape->size() && i < 64; ++i) {
+        const TableShape& ts = (*shape)[i];
+        if (!ts.table || ts.sampler || !tables[i]) continue;
+        if (ts.unbounded) {
+            ++t.unbounded;
+            continue;
+        }
+        UINT base = 0;
+        std::shared_ptr<HeapRec> heap = heap_at_gpu(tables[i], base);
+        bool swap = false;
+        for (uint32_t k = 0; k < ts.count; ++k) {
+            if (!(ts.used >> k & 1)) continue;
+            ViewRec rec;
+            if (!heap || base + k >= heap->count || !rec_of(heap->ids[base + k].load(std::memory_order_relaxed), rec)) {
+                ++t.unrecorded;
+                continue;
+            }
+            Room room{};
+            const bool isRoom = rec.resource && room_of(rec.resource, &room);
+            if (rec.kind == 1 && isRoom) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC v = rec.srv;
+                ++(rec.hasDesc && slice_srv(v) ? t.roomSrv : t.badView);
+                swap = true;
+            } else if (rec.kind == 1 && rec.resource && rec.dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                       veil_level(rec.w, rec.h, 2 * g.eyeW, g.eyeH)) {
+                ++t.veils;
+                swap = true;
+                if (std::none_of(veils.begin(), veils.end(),
+                                 [&](const VeilUse& u) { return u.rec.resource == rec.resource; }))
+                    veils.push_back({rec, nullptr});
+            } else if (rec.kind == 1) {
+                ++t.otherSrv;
+            } else if (rec.kind == 2 && isRoom) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC v = rec.uav;
+                ++(rec.hasDesc && slice_uav(v) ? t.roomUav : t.badView);
+                swap = true;
+                if (dispatch && colour_rank(room.format) > outputRank) {
+                    outputRank = colour_rank(room.format);
+                    output = rec.resource;
+                }
+            } else if (rec.kind == 2) {
+                ++t.otherUav;
+            }
+        }
+        if (swap) {
+            if (nUses == 8 || !heap || !heap->tail) {
+                ++t.unrecorded;  // (no tail in that heap: nowhere to remake it)
+                continue;
+            }
+            uses[nUses++] = {i, base, heap};
+        }
+    }
+    const PostVerdict verdict = post_verdict(t, dispatch);
+    const char* why = verdict == PostVerdict::kDouble ? nullptr : post_verdict_name(verdict);
+    if (!why && !dispatch && !(s.vpN == 1 && post_draw_area(g, s.vps[0], plan.vp, plan.sc)))
+        why = "its viewport isn't the atlas or one eye (kept single)";
+    if (!why && dispatch) {
+        uint32_t n[3];
+        DispatchCut cut;
+        const uint32_t gr[3] = {groups[0], groups[1], groups[2]};
+        if (!threads_of(s.gamePso, n))
+            why = "its numthreads unknown (no PSV0 of validator 1.6 on: kept single)";
+        else if (!dispatch_cut(gr, n, 2 * g.eyeW, g.eyeH, 2 * g.focusW, g.focusH, cut))
+            why = cut.why;
+        else
+            std::memcpy(plan.groups, cut.groups, sizeof(plan.groups));
+    }
+    // The veils first (our dispatch changes the compute state, put back), then the remade tables.
+    for (VeilUse& v : veils) {
+        if (why) break;
+        if (!nUses) {
+            why = "no heap tail";
+            break;
+        }
+        const char* veilWhy = nullptr;
+        if (!resample_veil(l, s, v.rec, g, *uses[0].heap, v.veil, veilWhy)) why = veilWhy;
+    }
+    plan.nSwaps = 0;
+    for (uint32_t u = 0; u < nUses && !why; ++u) {
+        const TableShape& ts = (*shape)[uses[u].param];
+        HeapRec& heap = *uses[u].heap;
+        uint32_t at = 0;
+        {
+            std::lock_guard<std::mutex> lock(heap.ringLock);
+            if (!heap.ring.alloc(ts.count, frames.load(std::memory_order_relaxed), at)) {
+                bump(kPostRingFull);
+                why = "our heap tail is full (slots still in flight)";
+                break;
+            }
+        }
+        Own own;
+        for (uint32_t k = 0; k < ts.count && !why; ++k) {
+            if (!(ts.used >> k & 1)) continue;
+            const UINT index = uses[u].base + k;
+            const uint32_t id = heap.ids[index].load(std::memory_order_relaxed);
+            ViewRec rec;
+            rec_of(id, rec);
+            PostVeil* veil = nullptr;
+            for (const VeilUse& v : veils)
+                if (rec.kind == 1 && v.rec.resource == rec.resource && !room_of(rec.resource)) veil = v.veil;
+            const char* slotWhy = nullptr;
+            if (!remake_descriptor(rec, id, heap, index,
+                                   heap.cpu + static_cast<SIZE_T>(heap.count + at + k) * heap.step, veil, slotWhy))
+                why = slotWhy;
+        }
+        plan.swaps[plan.nSwaps++] = {uses[u].param, heap.gpu + static_cast<UINT64>(heap.count + at) * heap.step};
+    }
+    note_post(s.gamePso, dispatch, why ? why : post_verdict_name(PostVerdict::kDouble), t, groups);
+    if (why) {
+        bump(kPostSingle);
+        return false;
+    }
+    plan.output = output;
+    plan.slot = frameSlot.load(std::memory_order_acquire);
+    return true;
+}
+
+void post_begin(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
+    if (dispatch) {
+        for (uint32_t i = 0; i < plan.nSwaps; ++i) computeTableOriginal(l, plan.swaps[i].param, {plan.swaps[i].gpu});
+        return;
+    }
+    omOriginal(l, s.rtN, s.rtSecond, FALSE, nullptr);
+    viewportsOriginal(l, 1, &plan.vp);
+    scissorsOriginal(l, 1, &plan.sc);
+    for (uint32_t i = 0; i < plan.nSwaps; ++i) gfxTableOriginal(l, plan.swaps[i].param, {plan.swaps[i].gpu});
+}
+
+void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
+    if (dispatch) {
+        for (uint32_t i = 0; i < plan.nSwaps; ++i)
+            computeTableOriginal(l, plan.swaps[i].param, {s.computeTables[plan.swaps[i].param]});
+    } else {
+        for (uint32_t i = 0; i < plan.nSwaps; ++i)
+            gfxTableOriginal(l, plan.swaps[i].param, {s.gfxTables[plan.swaps[i].param]});
+        omOriginal(l, s.rtN, s.rtBoth, FALSE, s.dsBound ? &s.dsBoth : nullptr);
+        if (s.vpN) viewportsOriginal(l, s.vpN, s.vps);
+        if (s.scN) {
+            scissorsOriginal(l, s.scN, s.scs);
+        } else {
+            const D3D12_RECT whole{static_cast<LONG>(s.vps[0].TopLeftX), static_cast<LONG>(s.vps[0].TopLeftY),
+                                   static_cast<LONG>(s.vps[0].TopLeftX + s.vps[0].Width),
+                                   static_cast<LONG>(s.vps[0].TopLeftY + s.vps[0].Height)};
+            scissorsOriginal(l, 1, &whole);
+        }
+    }
+    bump(dispatch ? kPostDispatches : kPostDraws);
+    if (!plan.output) return;
+    post.lastOutput.store(plan.output, std::memory_order_relaxed);
+    // The focus image: slice 1 of the game's final room output (last frame's last doubled pass's), as this pass left it.
+    Room room;
+    if (!opts.debugImage && plan.output == post.finalSource.load(std::memory_order_relaxed) &&
+        room_of(plan.output, &room) && room.samples == 1) {
+        debug_copy(l, plan.output, room,
+                   dispatch ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET, plan.slot);
+        bump(kFinalCopies);
+    }
+}
+
 HRESULT STDMETHODCALLTYPE closeHook(List* l) {
     HookClock clock(kHookLists);
     if (!ownCalls) finish_pass(l, state_of(l));
@@ -2695,9 +3651,11 @@ void STDMETHODCALLTYPE renderPassHook(ID3D12GraphicsCommandList4* l, UINT n,
 constexpr char kTonemap[] = R"(
 Texture2D<float4> src : register(t0);
 RWTexture2D<float4> dst : register(u0);
+cbuffer M : register(b0) { uint passThrough; };
 [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) {
     float3 c = max(src[p].rgb, 0);
-    dst[p] = float4(sqrt(c / (1 + c)), 1);  // Reinhard, then about gamma 2 (a debug view: the game's post isn't run)
+    // The game's final output as it is (F1b post); the debug view: Reinhard, then about gamma 2 (no post run).
+    dst[p] = passThrough ? float4(saturate(src[p].rgb), 1) : float4(sqrt(c / (1 + c)), 1);
 })";
 
 bool debug_setup() {
@@ -2709,10 +3667,12 @@ bool debug_setup() {
         return false;
     D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
                                         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
-    D3D12_ROOT_PARAMETER p{};
-    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    p.DescriptorTable = {2, ranges};
-    const D3D12_ROOT_SIGNATURE_DESC rd{1, &p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    D3D12_ROOT_PARAMETER p[2] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[0].DescriptorTable = {2, ranges};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[1].Constants = {0, 0, 1};
+    const D3D12_ROOT_SIGNATURE_DESC rd{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
         FAILED(
             rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&debug.root))))
@@ -3018,18 +3978,34 @@ bool early(const Options& o) {
         failed.store(true);
         return false;
     }
-    // The table census's hooks (opts.census only: a diagnostic run): dispatches, compute root signatures, descriptor
-    // tables, region copies, shader-visible heaps.
-    if (opts.census) {
-        const bool censusOk =
+    // The table census's hooks (a diagnostic run) and F1b's stages: dispatches, compute root signatures and arguments,
+    // descriptor tables, root UAVs, every CBV/SRV/UAV view and heap recorded. Not for a mod that asks for neither.
+    if (opts.census || opts.stages) {
+        const bool tablesOk =
             vtable_hook(list, simqvfr_slot_Dispatch(), &dispatchHook, &dispatchOriginal) &&
             vtable_hook(list, simqvfr_slot_SetComputeRootSignature(), &computeRootSigHook, &computeRootSigOriginal) &&
             vtable_hook(list, simqvfr_slot_SetGraphicsRootDescriptorTable(), &gfxTableHook, &gfxTableOriginal) &&
             vtable_hook(list, simqvfr_slot_SetComputeRootDescriptorTable(), &computeTableHook, &computeTableOriginal) &&
+            vtable_hook(list, simqvfr_slot_SetComputeRoot32BitConstant(), &computeConst1Hook, &computeConst1Original) &&
+            vtable_hook(list, simqvfr_slot_SetComputeRoot32BitConstants(), &computeConstsHook,
+                        &computeConstsOriginal) &&
+            vtable_hook(list, simqvfr_slot_SetComputeRootConstantBufferView(), &computeCbvHook, &computeCbvOriginal) &&
+            vtable_hook(list, simqvfr_slot_SetComputeRootShaderResourceView(), &computeSrvHook, &computeSrvOriginal) &&
+            vtable_hook(list, simqvfr_slot_SetComputeRootUnorderedAccessView(), &computeUavHook, &computeUavOriginal) &&
+            vtable_hook(list, simqvfr_slot_SetGraphicsRootUnorderedAccessView(), &gfxUavHook, &gfxUavOriginal) &&
+            vtable_hook(dev, simqvfr_slot_CreateConstantBufferView(), &cbvHook, &cbvOriginal) &&
             vtable_hook(dev, simqvfr_slot_CreateDescriptorHeap(), &heapHook, &heapOriginal);
-        logf("d3d12 multiview: table census: %s", censusOk ? "its hooks in (dispatches, tables, region copies, heaps)"
-                                                           : "a hook refused: the census sees draws only");
+        recording.store(tablesOk);
+        logf("d3d12 multiview: tables: %s", tablesOk
+                                                ? "their hooks in (dispatches, tables, root arguments, views, heaps)"
+                                                : "a hook refused: no census of tables, no F1b stage");
+        if (!tablesOk) opts.stages = 0;
     }
+    if (opts.stages)
+        logf("d3d12 multiview: stages: post %s, per-eye %s, DLSS %s",
+             opts.stages & kStagePost ? "on (full-screen and compute post made again on slice 1)" : "off",
+             opts.stages & kStagePerEye ? "asked (not built in this core: per-eye draws stay eye only)" : "off",
+             opts.stages & kStageDlss ? "asked (not built in this core)" : "off");
     hooksTick.store(GetTickCount64());
     hooked.store(true);
     if (!opts.secondDraw || !opts.bind || opts.census)
@@ -3222,6 +4198,16 @@ void frame(const Geometry& g) {
     }
     gate_frame();
     if (opts.census) census_frame(n);
+    if ((opts.stages & kStagePost) && !opts.debugImage) {  // the focus image's source: last frame's last post output
+        ID3D12Resource* last = post.lastOutput.exchange(nullptr);
+        if (last && last != post.finalSource.exchange(last)) {
+            Room room;
+            const bool known = room_of(last, &room);
+            logf("d3d12 multiview: post: the focus image from %p's slice 1 (fmt %d%s): the last doubled pass's output",
+                 static_cast<void*>(last), known ? static_cast<int>(room.format) : -1,
+                 known && room.samples > 1 ? ", multisampled: not copied" : "");
+        }
+    }
     {  // the debug source for the frames from now on: last frame's most drawn first render target
         AcquireSRWLockExclusive(&tallyLock);
         ID3D12Resource* best = nullptr;  // the most colour-like format, then the most focus passes
@@ -3322,6 +4308,13 @@ void frame(const Geometry& g) {
                 u(c[kDebugPassesEnded]), static_cast<void*>(debugSource.load()), u(skip[kSkipNotSource]),
                 u(skip[kSkipMsaa]), u(skip[kSkipGeometry]), u(skip[kSkipOff]));
         }
+        if (opts.stages & kStagePost)
+            logf(
+                "d3d12 multiview: post: last second %llu full-screen draws + %llu dispatches made again on slice 1, "
+                "%llu passes into room textures kept single, %llu veils resampled, %llu left single (heap tail full), "
+                "%llu final-output copies",
+                u(c[kPostDraws]), u(c[kPostDispatches]), u(c[kPostSingle]), u(c[kVeilsResampled]), u(c[kPostRingFull]),
+                u(c[kFinalCopies]));
         if (opts.census) {
             census_log();
             room_census_log();
@@ -3332,7 +4325,9 @@ void frame(const Geometry& g) {
 }
 
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
-    if (!opts.debugImage || !device || !queue || !debug.copies.load() || !is_active()) return false;
+    const bool fromFinal =
+        !opts.debugImage && (opts.stages & kStagePost);  // the game's final output, not the debug view
+    if ((!opts.debugImage && !fromFinal) || !device || !queue || !debug.copies.load() || !is_active()) return false;
     if (!focus_ready()) {  // (half the scene drawn into the focus views: the eyes alone instead)
         bump(kFramesHeld);
         return false;
@@ -3376,9 +4371,10 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
                                                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
                                                    IID_PPV_ARGS(&debug.image))))
             return false;
-        log_line(
-            "d3d12 multiview: debug: composing the focus views from the game's scene colour (slice 1, before its post; "
-            "tonemapped by us)");
+        log_line(fromFinal ? "d3d12 multiview: post: composing the focus views from the game's final output (slice 1, "
+                             "after its post: as it is)"
+                           : "d3d12 multiview: debug: composing the focus views from the game's scene colour (slice 1, "
+                             "before its post; tonemapped by us)");
     }
     const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_CPU_DESCRIPTOR_HANDLE hd = debug.heap->GetCPUDescriptorHandleForHeapStart();
@@ -3405,6 +4401,7 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     debug.list->SetDescriptorHeaps(1, heaps);
     debug.list->SetComputeRootSignature(debug.root.Get());
     debug.list->SetComputeRootDescriptorTable(0, debug.heap->GetGPUDescriptorHandleForHeapStart());
+    debug.list->SetComputeRoot32BitConstant(1, fromFinal ? 1u : 0u, 0);
     debug.list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
     std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
     std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
@@ -3498,6 +4495,13 @@ void set_touch(bool roomsOn, bool rootOn) {
              rootOn ? "on" : "OFF");
     opts.rooms = roomsOn;
     opts.root = rootOn;
+}
+
+void set_stages(uint32_t stages, bool debugImage) {
+    if (opts.stages != stages || opts.debugImage != debugImage)
+        logf("d3d12 multiview: stages now %u, debug image %s", stages, debugImage ? "on" : "off");
+    opts.stages = recording.load() ? stages : 0;
+    opts.debugImage = debugImage;
 }
 
 bool running() {

@@ -19,6 +19,11 @@
 //    room texture and another becomes a copy of slice 0.
 //  - debug compose: the first render target of a twinned pass, slice 1's focus views, copied when the game moves it
 //    out of the render target state, tonemapped into an image of ours (the focus image a mod hands the compositor).
+//  - F1b stage 1, post (Options::stages kStagePost, a mod's opt-in): a full-screen draw outside a stereo pass or a
+//    dispatch over the atlas whose outputs are all room textures and whose room reads go through small tables is made
+//    again on slice 1, cut to the focus views: its tables remade in a tail of the game's heap with slice-1 views (every
+//    CBV/SRV/UAV view and descriptor copy recorded), veils (the atlas at 1 / 2^k) resampled per focus box first. The
+//    focus image is then slice 1 of the game's final room output.
 // Logs: one "d3d12 multiview:" line per decision (a root signature appended or refused, a room texture made, a twin made
 // or refused with its reason, the first doubled draw, ...) and a summary each second while it runs.
 #pragma once
@@ -52,6 +57,8 @@ struct Options {
     // normal priority; false: from its first frame on, one thread (as before 2026-12-15).
     bool twinsEarly = true;
     uint32_t twinThreads = 3;
+    // F1b's stages (kStagePost, kStagePerEye, kStageDlss; d3d12_multiview_logic.h), each a mod's opt-in: none, F1a.
+    uint32_t stages = 0;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -79,6 +86,9 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state);
 void set_switches(bool secondDraw, bool bind, bool census);
 // The bisect switches (Options::rooms, root), for the creations from now on (the tests).
 void set_touch(bool rooms, bool root);
+// F1b's stages and the debug image, for the lists recorded from now on (the tests: a stage's hooks go in at `early`
+// only, when it asks for one).
+void set_stages(uint32_t stages, bool debugImage);
 bool running();  // the hooks are in
 // Whether the focus views are complete enough to show (the coverage gate, frame()): false while the stereo passes'
 // draws still wait for twins; debug_image answers nothing then, and the eyes go out without focus views.
@@ -147,6 +157,14 @@ enum Count : uint32_t {
     kCachedRefused,     // ... and D3D12 refused it (a blob made for another desc: the game then compiles it)
     kFramesHeld,        // frames whose focus views were held back (coverage gate: draws still waiting for twins)
     kSliceCopies,       // region copies between two room textures made for slice 1 too
+    // F1b stage 1 (post): full-screen draws and dispatches made again on slice 1; passes into room textures kept
+    // single (the log names why); veils resampled; passes left single for want of heap-tail slots; final-output copies.
+    kPostDraws,
+    kPostDispatches,
+    kPostSingle,
+    kVeilsResampled,
+    kPostRingFull,
+    kFinalCopies,
     kCounts
 };
 uint64_t count(Count which);

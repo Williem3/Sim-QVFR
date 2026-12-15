@@ -8,6 +8,7 @@
 //    eye's pixels. Control: the same draw in a one-viewport pass leaves slice 1 empty, and the check fails as it must.
 //
 //   sim_qvfr_tests d3d12_multiview_test [--pairs <a shader_dump run's logs\shaders folder> <its session log>]
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -326,6 +327,105 @@ void placement_checks() {
           "placement: a symmetric FOV's axis is NDC 0 (off-axis and NDC centres agree)");
 }
 
+// ---- F1b stage 1 (post): the pure parts ----
+
+void post_logic_checks() {
+    // Dispatch cuts: ACE's 519x209 at 8x8 over 4152x1667 (a thread a pixel), its 65x53 rooms-only pass (8x8 threads,
+    // 8 pixels a thread), a per-eye 260x209 (half the atlas: refused).
+    const uint32_t eight[3] = {8, 8, 1};
+    mv::DispatchCut cut;
+    const uint32_t full[3] = {519, 209, 1}, coarse[3] = {65, 53, 1}, eye[3] = {260, 209, 1};
+    const bool a = mv::dispatch_cut(full, eight, 4152, 1667, 2 * 1400, 1100, cut) && cut.groups[0] == 350 &&
+                   cut.groups[1] == 138 && cut.groups[2] == 1 && cut.perThread[0] == 1;
+    const bool b = mv::dispatch_cut(coarse, eight, 4152, 1667, 2 * 1400, 1100, cut) && cut.perThread[0] == 8 &&
+                   cut.perThread[1] == 4 && cut.groups[0] == 44 && cut.groups[1] == 35;
+    const bool refused = !mv::dispatch_cut(eye, eight, 4152, 1667, 2 * 1400, 1100, cut) && cut.why;
+    check(a && b && refused,
+          "post: dispatch cuts by numthreads (a thread a pixel; 8x4 pixels a thread), a one-eye dispatch refused");
+    // Control: the one-eye dispatch cut as if it covered the atlas covers 2080 of the focus views' 2800 pixels.
+    const uint64_t covered = 260ull * 8;
+    std::printf("d3d12 multiview gate F1b post cut: full=%ux%u coarse=%ux%u eye_refused=%d -> %s\n", 350u, 138u, 44u,
+                35u, refused ? 1 : 0, a && b && refused ? "PASS" : "CHECK (see the FAIL lines)");
+    std::printf(
+        "d3d12 multiview gate F1b post cut control: the one-eye dispatch taken as the atlas covers %llu of 2800 "
+        "focus pixels -> %s\n",
+        static_cast<unsigned long long>(covered), covered < 2800 ? "FAIL as it must" : "CHECK");
+    // Veils: half to 1/32 of the atlas (either rounding), a per-eye texture and the atlas itself aren't.
+    check(mv::veil_level(2076, 834, 4152, 1667) == 1 && mv::veil_level(2076, 833, 4152, 1667) == 1 &&
+              mv::veil_level(519, 209, 4152, 1667) == 3 && mv::veil_level(2076, 1667, 4152, 1667) == 0 &&
+              mv::veil_level(4152, 1667, 4152, 1667) == 0 && mv::veil_level(1, 1, 4152, 1667) == 0,
+          "post: veils are the atlas at 1/2^k each way, not a per-eye texture or the atlas");
+    // Slice-1 views: a TEXTURE2D SRV keeps its mips, a TEXTURE2DMS one becomes an MS array, a buffer view refused.
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Texture2D = {1, 3, 0, 0.5f};
+    const bool srvOk = mv::slice_srv(sv) && sv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY &&
+                       sv.Texture2DArray.MostDetailedMip == 1 && sv.Texture2DArray.MipLevels == 3 &&
+                       sv.Texture2DArray.FirstArraySlice == 1 && sv.Texture2DArray.ArraySize == 1 &&
+                       sv.Texture2DArray.ResourceMinLODClamp == 0.5f;
+    D3D12_SHADER_RESOURCE_VIEW_DESC ms{};
+    ms.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+    D3D12_SHADER_RESOURCE_VIEW_DESC buf{};
+    buf.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    uv.Texture2D.MipSlice = 2;
+    check(srvOk && mv::slice_srv(ms) && ms.Texture2DMSArray.FirstArraySlice == 1 && !mv::slice_srv(buf) &&
+              mv::slice_uav(uv) && uv.Texture2DArray.MipSlice == 2 && uv.Texture2DArray.FirstArraySlice == 1,
+          "post: slice-1 views of the game's room views (2D, 2D MS, UAV); other kinds refused");
+    // The heap tail's ring: slots come back three frames on, never while in flight.
+    mv::DescriptorRing ring;
+    ring.reset(100);
+    uint32_t at = 0, at2 = 0;
+    const bool r1 = ring.alloc(60, 10, at) && at == 0 && !ring.alloc(60, 11, at2) && ring.alloc(40, 11, at2) &&
+                    at2 == 60 && !ring.alloc(10, 12, at2) && ring.alloc(10, 13, at2) && at2 == 0 &&
+                    !ring.alloc(101, 99, at);
+    check(r1, "post: the heap tail's ring hands out slots, and again only 3 frames on");
+    // Verdicts: a post (room in, room out), a histogram (other UAV), a scene draw (room depth), no room read.
+    mv::PassTally t;
+    t.roomSrv = 3;
+    t.roomTarget = true;
+    const bool d1 = mv::post_verdict(t, false) == mv::PostVerdict::kDouble;
+    mv::PassTally h;
+    h.roomSrv = 1;
+    h.otherUav = 2;
+    h.roomUav = 1;
+    mv::PassTally sc = t;
+    sc.roomDepth = true;
+    mv::PassTally none;
+    none.roomTarget = true;
+    mv::PassTally rw;
+    rw.roomUav = 2;
+    check(d1 && mv::post_verdict(h, true) == mv::PostVerdict::kOtherOutput &&
+              mv::post_verdict(sc, false) == mv::PostVerdict::kDepthBound &&
+              mv::post_verdict(none, false) == mv::PostVerdict::kNoRoomRead &&
+              mv::post_verdict(rw, true) == mv::PostVerdict::kDouble,
+          "post: verdicts (a post doubled; a histogram, a scene draw, a pass reading no room kept single)");
+    // A full-screen draw's place: the whole atlas scissored to both focus views; the right eye's moved over its own.
+    mv::Geometry g;
+    g.eyeW = 2076;
+    g.eyeH = 1667;
+    g.focusW = 1400;
+    g.focusH = 1100;
+    D3D12_VIEWPORT vo{};
+    D3D12_RECT so{};
+    const bool whole = mv::post_draw_area(g, {0, 0, 4152, 1667, 0, 1}, vo, so) && so.right == 2800 && so.bottom == 1100;
+    const bool right = mv::post_draw_area(g, {2076, 0, 2076, 1667, 0, 1}, vo, so) && vo.TopLeftX == 1400 &&
+                       so.left == 1400 && so.right == 2800;
+    const bool part = !mv::post_draw_area(g, {0, 0, 1038, 834, 0, 1}, vo, so);
+    check(whole && right && part, "post: a full-screen draw's area (the atlas, one eye moved over its focus view)");
+    // The veil's map is remap_rows' pixel map: a focus view's centre reads its box centre.
+    g.box = 0.25;
+    g.centre[0][0] = 0.1f;
+    g.centre[1][1] = -0.2f;
+    double eu = 0, ev = 0;
+    const bool inLeft = mv::veil_eye_uv(g, (700.0) / 4152, 550.0 / 1667, eu, ev);
+    const bool centreOk =
+        inLeft && close_to(eu * 4152, 2076 * (1 + 0.1) / 2, 0.5) && close_to(ev * 1667, 1667 / 2.0, 0.5);
+    const bool outside = !mv::veil_eye_uv(g, 3000.0 / 4152, 0.5, eu, ev) && close_to(eu, 3000.0 / 4152, 1e-12);
+    check(centreOk && outside, "post: the veil's map sends a focus view's centre to its box centre, outside unchanged");
+}
+
 // ---- the root signature append ----
 
 std::vector<uint8_t> serialize(const D3D12_ROOT_SIGNATURE_DESC& d) {
@@ -471,7 +571,8 @@ struct Run {
 };
 
 // The slice's pixels (kAtlasW x kEye RGBA32F).
-std::vector<float> read_slice(Run& r, ID3D12Resource* t, UINT slice) {
+std::vector<float> read_slice(Run& r, ID3D12Resource* t, UINT slice,
+                              D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET) {
     const D3D12_HEAP_PROPERTIES rb{D3D12_HEAP_TYPE_READBACK};
     const UINT pitch = kAtlasW * 16;  // (2048: 256-aligned)
     const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -490,8 +591,7 @@ std::vector<float> read_slice(Run& r, ID3D12Resource* t, UINT slice) {
     r.allocator->Reset();
     r.list->Reset(r.allocator.Get(), nullptr);
     D3D12_RESOURCE_BARRIER b{};
-    b.Transition = {t, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE};
+    b.Transition = {t, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
     r.list->ResourceBarrier(1, &b);
     D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
     dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, kAtlasW, kEye, 1, pitch};
@@ -555,11 +655,13 @@ bool service_checks() {
     o.eyeH = kEye;
     o.debugImage = true;
     o.census = true;  // (the table census's hooks go in at early only; switched off just below, on where checked)
+    o.stages = mv::kStagePost;  // (F1b stage 1's hooks too; its passes switched on where checked: set_stages)
     o.cacheDir = cache;
     const bool on = mv::early(o);
     check(on, "service: its hooks are on");
     if (!on) return false;
     mv::set_switches(true, true, false);
+    mv::set_stages(0, true);
     Run r;
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> warp;
@@ -1331,6 +1433,410 @@ RWTexture2D<float4> dst : register(u0);
               "region copy: a copy of a room texture's slice 0 into another's carries slice 1 too");
     }
 
+    // ---- F1b stage 1 (post): a full-screen post draw and a compute pass made again on slice 1 ----
+    // The game's post as ACE's: a full-screen draw reads the scene colour (a room texture), a half-size veil and a 1x1
+    // exposure through a small table (the room and exposure views copied from a CPU heap, the veil's made in the
+    // shader-visible heap) into a room target; a compute pass reads that and writes a room UAV texture over the atlas
+    // (8x8 threads). Slice 1 must hold the same passes over the focus views: the scene's focus views, the veil at the
+    // eye's place each focus pixel shows, the compute pass cut to the focus views' area. Control: the stage off.
+    {
+        constexpr char kPostVs[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position {
+    float2 p = float2((id << 1) & 2, id & 2);
+    return float4(p * float2(2, -2) + float2(-1, 1), 0.5, 1);
+})";
+        constexpr char kPostPs[] = R"(
+Texture2D<float4> A : register(t0);
+Texture2D<float4> V : register(t1);
+Texture2D<float4> E : register(t2);
+SamplerState lin : register(s0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    float4 a = A.Load(int3(pos.xy, 0));
+    float4 v = V.SampleLevel(lin, pos.xy / float2(128, 64), 0);
+    return float4(a.xy, v.x, v.y + E.Load(int3(0, 0, 0)).x);
+})";
+        constexpr char kPostCs[] = R"(
+Texture2D<float4> B : register(t0);
+RWTexture2D<float4> C : register(u0);
+[numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { C[p] = B[p] * 0.001; })";
+        constexpr char kHistCs[] = R"(
+Texture2D<float4> B : register(t0);
+RWTexture2D<float4> C : register(u0);
+RWByteAddressBuffer H : register(u1);
+[numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { C[p] = 7; H.Store(0, 1); })";
+        mv::set_stages(mv::kStagePost, true);
+        const auto pvs = dxil::compile_hlsl(kPostVs, {L"-T", L"vs_6_0", L"-E", L"main"}, &err);
+        const auto pps = dxil::compile_hlsl(kPostPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+        const auto pcs = dxil::compile_hlsl(kPostCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+        const auto hcs = dxil::compile_hlsl(kHistCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+        uint32_t nt[3] = {};
+        const bool psv = mv::psv_numthreads(pcs.data(), pcs.size(), nt) && nt[0] == 8 && nt[1] == 8 && nt[2] == 1;
+        const bool psvNotCs = !mv::psv_numthreads(pps.data(), pps.size(), nt);
+        check(psv && psvNotCs, "post: a compute shader's numthreads read from its PSV0 (a pixel shader's refused)");
+        // Root signatures: the draw's table (3 SRVs) and a static sampler; the dispatches' (SRV, UAV[, UAV]).
+        D3D12_DESCRIPTOR_RANGE gr{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
+        D3D12_ROOT_PARAMETER gp{};
+        gp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        gp.DescriptorTable = {1, &gr};
+        D3D12_STATIC_SAMPLER_DESC smp{};
+        smp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        smp.AddressU = smp.AddressV = smp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        smp.MaxLOD = D3D12_FLOAT32_MAX;
+        smp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        const auto gBlob = serialize({1, &gp, 1, &smp, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+        D3D12_DESCRIPTOR_RANGE cr[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+                                        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+        D3D12_ROOT_PARAMETER cp{};
+        cp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        cp.DescriptorTable = {2, cr};
+        const auto cBlob = serialize({1, &cp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+        cr[1].NumDescriptors = 2;
+        const auto hBlob = serialize({1, &cp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+        ComPtr<ID3D12RootSignature> gRoot, cRoot, hRoot;
+        r.device->CreateRootSignature(0, gBlob.data(), gBlob.size(), IID_PPV_ARGS(&gRoot));
+        r.device->CreateRootSignature(0, cBlob.data(), cBlob.size(), IID_PPV_ARGS(&cRoot));
+        r.device->CreateRootSignature(0, hBlob.data(), hBlob.size(), IID_PPV_ARGS(&hRoot));
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC fp{};
+        fp.pRootSignature = gRoot.Get();
+        fp.VS = {pvs.data(), pvs.size()};
+        fp.PS = {pps.data(), pps.size()};
+        fp.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        fp.SampleMask = UINT_MAX;
+        fp.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        fp.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        fp.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        fp.NumRenderTargets = 1;
+        fp.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        fp.SampleDesc.Count = 1;
+        ComPtr<ID3D12PipelineState> postPso, csPso2, histPso;
+        r.device->CreateGraphicsPipelineState(&fp, IID_PPV_ARGS(&postPso));
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+        cpd.pRootSignature = cRoot.Get();
+        cpd.CS = {pcs.data(), pcs.size()};
+        r.device->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&csPso2));
+        cpd.CS = {hcs.data(), hcs.size()};
+        cpd.pRootSignature = hRoot.Get();
+        r.device->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&histPso));
+        // The textures: B (room, target), C (room, target + UAV), the veil (64x32), the exposure (1x1), a buffer.
+        D3D12_RESOURCE_DESC rd2 = colour->GetDesc();
+        ComPtr<ID3D12Resource> bTex, cTex, veilTex, expo, hist, up2;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &rd2, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                          IID_PPV_ARGS(&bTex));
+        rd2.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &rd2, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                          IID_PPV_ARGS(&cTex));
+        D3D12_RESOURCE_DESC vd = colour->GetDesc();
+        vd.Width = kAtlasW / 2;
+        vd.Height = kEye / 2;
+        vd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &vd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&veilTex));
+        vd.Width = vd.Height = 1;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &vd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&expo));
+        D3D12_RESOURCE_DESC hb = bd;
+        hb.Width = 256;
+        hb.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &hb, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          nullptr, IID_PPV_ARGS(&hist));
+        const UINT vw = kAtlasW / 2, vh = kEye / 2, vpitch = vw * 16;  // (1024: 256-aligned)
+        hb = bd;
+        hb.Width = vpitch * vh + 512;
+        hb.Flags = D3D12_RESOURCE_FLAG_NONE;
+        r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &hb, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                          IID_PPV_ARGS(&up2));
+        {
+            float* q = nullptr;
+            up2->Map(0, nullptr, reinterpret_cast<void**>(&q));
+            for (UINT y = 0; y < vh; ++y)
+                for (UINT x = 0; x < vw; ++x) {
+                    float* px = q + (y * vpitch) / 4 + x * 4;
+                    px[0] = (x + 0.5f) / vw;  // the veil's own UV: a bilinear sample of it is its coordinate
+                    px[1] = (y + 0.5f) / vh;
+                    px[2] = px[3] = 0;
+                }
+            float* e = q + (vpitch * vh) / 4;
+            e[0] = 0.25f;
+            e[1] = e[2] = e[3] = 0;
+            up2->Unmap(0, nullptr);
+        }
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), nullptr);
+        D3D12_TEXTURE_COPY_LOCATION vdst{veilTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            vsrc{up2.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        vsrc.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, vw, vh, 1, vpitch};
+        r.list->CopyTextureRegion(&vdst, 0, 0, 0, &vsrc, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION edst{expo.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            esrc{up2.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        esrc.PlacedFootprint = {vpitch * vh, {DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, 256}};
+        r.list->CopyTextureRegion(&edst, 0, 0, 0, &esrc, nullptr);
+        r.list->Close();
+        {
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        }
+        // The heaps: the game's main shader-visible one (65536 or more: made with our tail), a CPU staging one.
+        ComPtr<ID3D12DescriptorHeap> big, stage, postRtv;
+        D3D12_DESCRIPTOR_HEAP_DESC bigDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 70000,
+                                           D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+        r.device->CreateDescriptorHeap(&bigDesc, IID_PPV_ARGS(&big));
+        D3D12_DESCRIPTOR_HEAP_DESC stageDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16};
+        r.device->CreateDescriptorHeap(&stageDesc, IID_PPV_ARGS(&stage));
+        D3D12_DESCRIPTOR_HEAP_DESC rd3{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2};
+        r.device->CreateDescriptorHeap(&rd3, IID_PPV_ARGS(&postRtv));
+        const bool tail = big && big->GetDesc().NumDescriptors > 70000;
+        const UINT inc = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto cpuAt = [&](ID3D12DescriptorHeap* h, UINT i) {
+            D3D12_CPU_DESCRIPTOR_HANDLE c = h->GetCPUDescriptorHandleForHeapStart();
+            c.ptr += static_cast<SIZE_T>(i) * inc;
+            return c;
+        };
+        auto gpuAt = [&](UINT i) {
+            D3D12_GPU_DESCRIPTOR_HANDLE g2 = big->GetGPUDescriptorHandleForHeapStart();
+            g2.ptr += static_cast<UINT64>(i) * inc;
+            return g2;
+        };
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv2{};
+        sv2.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        sv2.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv2.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv2.Texture2D.MipLevels = 1;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uv2{};
+        uv2.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        uv2.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC hv{};
+        hv.Format = DXGI_FORMAT_R32_TYPELESS;
+        hv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        hv.Buffer = {0, 64, 0, 0, D3D12_BUFFER_UAV_FLAG_RAW};
+        r.device->CreateShaderResourceView(colour.Get(), &sv2, cpuAt(stage.Get(), 0));  // scene colour: copied
+        r.device->CreateShaderResourceView(expo.Get(), &sv2, cpuAt(stage.Get(), 2));    // exposure: copied
+        r.device->CreateShaderResourceView(bTex.Get(), &sv2, cpuAt(stage.Get(), 3));
+        r.device->CreateUnorderedAccessView(cTex.Get(), nullptr, &uv2, cpuAt(stage.Get(), 4));
+        r.device->CreateUnorderedAccessView(hist.Get(), nullptr, &hv, cpuAt(stage.Get(), 5));
+        r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 100), cpuAt(stage.Get(), 0),
+                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        r.device->CreateShaderResourceView(veilTex.Get(), &sv2, cpuAt(big.Get(), 101));  // the veil: in the heap itself
+        r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 102), cpuAt(stage.Get(), 2),
+                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        r.device->CopyDescriptorsSimple(2, cpuAt(big.Get(), 200), cpuAt(stage.Get(), 3),
+                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        r.device->CopyDescriptorsSimple(3, cpuAt(big.Get(), 300), cpuAt(stage.Get(), 3),
+                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        r.device->CreateRenderTargetView(bTex.Get(), &rv, cpuAt(postRtv.Get(), 0));
+        D3D12_CPU_DESCRIPTOR_HANDLE bRtv = postRtv->GetCPUDescriptorHandleForHeapStart(), cRtv = bRtv;
+        cRtv.ptr += r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        r.device->CreateRenderTargetView(cTex.Get(), &rv, cRtv);
+        check(tail && errors("post setup") == 0,
+              "post: the game's main shader-visible heap made with our tail; views recorded; no debug layer error");
+
+        // The game's post list: B and C cleared, the full-screen draw over `vp`, the compute pass (or the histogram
+        // one) over the atlas.
+        auto postRecord = [&](const D3D12_VIEWPORT& vp, bool histogram) {
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), postPso.Get());
+            ID3D12DescriptorHeap* hs[] = {big.Get()};
+            r.list->SetDescriptorHeaps(1, hs);
+            D3D12_RESOURCE_BARRIER b3[3] = {};
+            b3[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            b3[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            b3[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            r.list->ResourceBarrier(3, b3);
+            const float clearB[4] = {-2, -2, -2, -2}, clearC[4] = {-3, -3, -3, -3};
+            r.list->ClearRenderTargetView(cRtv, clearC, 0, nullptr);
+            r.list->OMSetRenderTargets(1, &bRtv, FALSE, nullptr);
+            r.list->ClearRenderTargetView(bRtv, clearB, 0, nullptr);
+            const D3D12_RECT sc{static_cast<LONG>(vp.TopLeftX), 0, static_cast<LONG>(vp.TopLeftX + vp.Width),
+                                LONG(kEye)};
+            r.list->RSSetViewports(1, &vp);
+            r.list->RSSetScissorRects(1, &sc);
+            r.list->SetGraphicsRootSignature(gRoot.Get());
+            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(100));
+            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            r.list->DrawInstanced(3, 1, 0, 0);
+            D3D12_RESOURCE_BARRIER b2[2] = {};
+            b2[0].Transition = {bTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            b2[1].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            r.list->ResourceBarrier(2, b2);
+            r.list->SetPipelineState(histogram ? histPso.Get() : csPso2.Get());
+            r.list->SetComputeRootSignature(histogram ? hRoot.Get() : cRoot.Get());
+            r.list->SetComputeRootDescriptorTable(0, gpuAt(histogram ? 300 : 200));
+            r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+            b2[0].Transition = {bTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+            b2[1].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RENDER_TARGET};
+            r.list->ResourceBarrier(2, b2);
+            for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+            r.list->ResourceBarrier(3, b3);
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        };
+        // The expected slice 1: the veil as our resample leaves it (each texel the veil at the eye UV its centre shows)
+        // then sampled bilinearly by the pass, emulated (a bilinear sample of a linear ramp is its clamped coordinate).
+        auto ramp = [](double t, double n) { return (std::clamp(t, 0.0, n - 1) + 0.5) / n; };
+        auto ours = [&](int i, int j, int c) {
+            i = std::clamp(i, 0, int(vw) - 1);
+            j = std::clamp(j, 0, int(vh) - 1);
+            double eu = 0, ev = 0;
+            mv::veil_eye_uv(used, (i + 0.5) / vw, (j + 0.5) / vh, eu, ev);
+            return c == 0 ? ramp(eu * vw - 0.5, vw) : ramp(ev * vh - 0.5, vh);
+        };
+        auto sampled = [&](double u, double v, int c) {
+            const double tx = u * vw - 0.5, ty = v * vh - 0.5;
+            const int i0 = static_cast<int>(std::floor(tx)), j0 = static_cast<int>(std::floor(ty));
+            const double fx = tx - i0, fy = ty - j0;
+            return (ours(i0, j0, c) * (1 - fx) + ours(i0 + 1, j0, c) * fx) * (1 - fy) +
+                   (ours(i0, j0 + 1, c) * (1 - fx) + ours(i0 + 1, j0 + 1, c) * fx) * fy;
+        };
+        record(true);  // the scene: slice 1 holds both focus views
+        mv::frame_from(g, 1.0, 0);
+        const std::vector<float> a0 = read_slice(r, colour.Get(), 0), a1 = read_slice(r, colour.Get(), 1);
+        const uint64_t draws0 = mv::count(mv::kPostDraws), disp0 = mv::count(mv::kPostDispatches),
+                       veils0 = mv::count(mv::kVeilsResampled);
+        const D3D12_VIEWPORT whole{0, 0, float(kAtlasW), float(kEye), 0, 1};
+        postRecord(whole, false);
+        const std::vector<float> b0 = read_slice(r, bTex.Get(), 0), b1 = read_slice(r, bTex.Get(), 1),
+                                 c1 = read_slice(r, cTex.Get(), 1);
+        int eyeWrong = 0, drawWrong = 0, veilWrong = 0, outsideTouched = 0, dispatchWrong = 0, cutTouched = 0;
+        const UINT areaW = 2 * used.focusW, areaH = used.focusH;
+        for (UINT y = 0; y < kEye; ++y)
+            for (UINT x = 0; x < kAtlasW; ++x) {
+                const size_t i = (y * kAtlasW + x) * 4;
+                const double u = (x + 0.5) / kAtlasW, v = (y + 0.5) / kEye;
+                eyeWrong += close_to(b0[i], a0[i], 1e-4) && close_to(b0[i + 1], a0[i + 1], 1e-4) &&
+                                    close_to(b0[i + 2], ramp(u * vw - 0.5, vw), 2e-3) &&
+                                    close_to(b0[i + 3], ramp(v * vh - 0.5, vh) + 0.25, 2e-3)
+                                ? 0
+                                : 1;
+                if (x < areaW && y < areaH) {
+                    drawWrong += close_to(b1[i], a1[i], 1e-4) && close_to(b1[i + 1], a1[i + 1], 1e-4) ? 0 : 1;
+                    veilWrong += close_to(b1[i + 2], sampled(u, v, 0), 2e-3) &&
+                                         close_to(b1[i + 3], sampled(u, v, 1) + 0.25, 2e-3)
+                                     ? 0
+                                     : 1;
+                    dispatchWrong +=
+                        close_to(c1[i], b1[i] * 0.001, 1e-6) && close_to(c1[i + 3], b1[i + 3] * 0.001, 1e-6) ? 0 : 1;
+                } else {
+                    outsideTouched += b1[i] == -2.0f ? 0 : 1;
+                    cutTouched += c1[i] == -3.0f ? 0 : 1;
+                }
+            }
+        const bool counted = mv::count(mv::kPostDraws) == draws0 + 1 && mv::count(mv::kPostDispatches) == disp0 + 1 &&
+                             mv::count(mv::kVeilsResampled) == veils0 + 1;
+        std::snprintf(
+            what, sizeof(what),
+            "post: slice 0 as the game drew it (%d wrong); slice 1: the draw over the focus views (%d wrong), "
+            "the veil resampled (%d wrong), the dispatch cut to them (%d wrong); outside untouched (%d, %d)",
+            eyeWrong, drawWrong, veilWrong, dispatchWrong, outsideTouched, cutTouched);
+        check(eyeWrong == 0 && drawWrong == 0 && veilWrong == 0 && dispatchWrong == 0 && outsideTouched == 0 &&
+                  cutTouched == 0 && counted && errors("post draw and dispatch") == 0,
+              what);
+        // One eye's full-screen draw: its own focus view only (the viewport moved over it).
+        postRecord({float(kEye), 0, float(kEye), float(kEye), 0, 1}, false);
+        const std::vector<float> r1 = read_slice(r, bTex.Get(), 1);
+        int rightWrong = 0;
+        for (UINT y = 0; y < areaH; ++y)
+            for (UINT x = 0; x < areaW; ++x) {
+                const size_t i = (y * kAtlasW + x) * 4;
+                rightWrong += x >= used.focusW ? (close_to(r1[i], a1[i], 1e-4) ? 0 : 1) : (r1[i] == -2.0f ? 0 : 1);
+            }
+        std::snprintf(what, sizeof(what),
+                      "post: the right eye's full-screen draw drawn over the right focus view only (%d wrong)",
+                      rightWrong);
+        check(rightWrong == 0 && errors("post one eye") == 0, what);
+        // A dispatch that writes a buffer too (a histogram): never doubled.
+        const uint64_t single0 = mv::count(mv::kPostSingle);
+        postRecord(whole, true);
+        const std::vector<float> h1 = read_slice(r, cTex.Get(), 1);
+        int histTouched = 0;
+        for (UINT y = 0; y < areaH; ++y)
+            for (UINT x = 0; x < areaW; ++x) histTouched += h1[(y * kAtlasW + x) * 4] == -3.0f ? 0 : 1;
+        check(histTouched == 0 && mv::count(mv::kPostSingle) > single0 && errors("post histogram") == 0,
+              "post: a dispatch writing a buffer too (a histogram) is never made on slice 1");
+        // The focus image: slice 1 of the last doubled pass's output (C), as it is.
+        mv::set_stages(mv::kStagePost, false);
+        postRecord(whole, false);
+        mv::frame_from(g, 1.0, 0);  // (the final source: last frame's last doubled output)
+        postRecord(whole, false);
+        const std::vector<float> f1 = read_slice(r, cTex.Get(), 1);
+        ID3D12Resource* fin = nullptr;
+        D3D12_RESOURCE_STATES finState{};
+        int imageWrong = -1;
+        const uint64_t copies0 = mv::count(mv::kFinalCopies);
+        if (mv::debug_image(fin, finState) && fin && fin->GetDesc().Width == areaW) {
+            const D3D12_HEAP_PROPERTIES rbh{D3D12_HEAP_TYPE_READBACK};
+            D3D12_RESOURCE_DESC rbd = bd;
+            rbd.Width = 256 * areaH;
+            ComPtr<ID3D12Resource> back;
+            r.device->CreateCommittedResource(&rbh, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(&back));
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {fin, 0, finState, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &b);
+            D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, areaW, areaH, 1, 256};
+            D3D12_TEXTURE_COPY_LOCATION src{fin, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &b);
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+            uint8_t* q = nullptr;
+            back->Map(0, nullptr, reinterpret_cast<void**>(&q));
+            imageWrong = 0;
+            for (UINT y = 0; y < areaH; ++y)
+                for (UINT x = 0; x < areaW; ++x)
+                    for (int c = 0; c < 3; ++c)
+                        imageWrong += close_to(q[y * 256 + x * 4 + c] / 255.0,
+                                               std::clamp(f1[(y * kAtlasW + x) * 4 + c], 0.0f, 1.0f), 1.5 / 255)
+                                          ? 0
+                                          : 1;
+            back->Unmap(0, nullptr);
+        }
+        std::snprintf(
+            what, sizeof(what),
+            "post: the focus image is slice 1 of the game's last post output, as it is (%d wrong; %llu copies)",
+            imageWrong, static_cast<unsigned long long>(copies0));
+        check(imageWrong == 0 && copies0 >= 1 && errors("post focus image") == 0, what);
+        std::printf(
+            "d3d12 multiview gate F1b post: eyes_wrong=%d draw_wrong=%d veil_wrong=%d dispatch_wrong=%d "
+            "outside_touched=%d cut_outside_touched=%d right_eye_wrong=%d histogram_touched=%d image_wrong=%d "
+            "-> %s\n",
+            eyeWrong, drawWrong, veilWrong, dispatchWrong, outsideTouched, cutTouched, rightWrong, histTouched,
+            imageWrong,
+            eyeWrong + drawWrong + veilWrong + dispatchWrong + outsideTouched + cutTouched + rightWrong + histTouched +
+                        imageWrong ==
+                    0
+                ? "PASS"
+                : "CHECK (see the FAIL lines)");
+        // Control: the stage off (a mod that doesn't ask for it): slice 1 of the post's output stays as cleared.
+        mv::set_stages(0, true);
+        postRecord(whole, false);
+        const std::vector<float> off1 = read_slice(r, bTex.Get(), 1);
+        int offWrong = 0;
+        for (UINT y = 0; y < areaH; ++y)
+            for (UINT x = 0; x < areaW; ++x) {
+                const size_t i = (y * kAtlasW + x) * 4;
+                offWrong += close_to(off1[i], a1[i], 1e-4) ? 0 : 1;
+            }
+        std::printf("d3d12 multiview gate F1b post control: stage off, focus pixels wrong=%d of %u -> %s\n", offWrong,
+                    areaW * areaH, offWrong > 0 ? "FAIL as it must" : "CHECK (the control passed)");
+        check(offWrong > 0 && errors("post control") == 0, "post: control, the stage off leaves slice 1 unposted");
+        mv::frame_from(g, 1.0, 0);
+    }
+
     const uint64_t roomsBefore = mv::count(mv::kRoomsDropped);
     depth.Reset();
     check(mv::count(mv::kRoomsDropped) == roomsBefore + 1, "lifetime: a released room texture's record goes with it");
@@ -1437,7 +1943,9 @@ int pairs(const std::filesystem::path& folder, const std::filesystem::path& logF
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     if (argc > 3 && std::strcmp(argv[1], "--pairs") == 0) return pairs(argv[2], argv[3]);
+    simqvfr::log_async(false);  // (every line in the test's log, also when a check ends the run)
     logic_checks();
+    post_logic_checks();
     placement_checks();
     root_checks();
     if (!dxil::dxc_load().compiler) {

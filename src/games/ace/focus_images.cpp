@@ -59,6 +59,7 @@ bool reaches(const SqvfrD3D12MultiView* t, T SqvfrD3D12MultiView::* field) {
 struct Multiview {
     const SqvfrD3D12MultiView* table = nullptr;  // set when ace_multiview=1 and the service started
     bool debug = false;
+    bool post = false;  // the focus image is ACE's final output (stage post)
     double box = 0, boxY = 0, scale = 1, scaleY = 0;
     float centre[2][2] = {};
 };
@@ -160,6 +161,11 @@ public:
                 // A/B of the launch: twins from ACE's first frame on, one thread (as run 4)
                 read_uint(ini, L"ace_multiview_twins_after_first_frame", 0) != 0,
                 read_uint(ini, L"ace_multiview_twin_threads", 0)};
+            // F1b's stages (each on by default; 0 for an A/B run): ace_multiview_post (ACE's post and compute passes
+            // made again on slice 1; the focus image then its final output), ace_multiview_per_eye, ace_multiview_dlss.
+            start.stages = (read_uint(ini, L"ace_multiview_post", 1) ? SQVFR_MV12_STAGE_POST : 0u) |
+                           (read_uint(ini, L"ace_multiview_per_eye", 1) ? SQVFR_MV12_STAGE_PER_EYE : 0u) |
+                           (read_uint(ini, L"ace_multiview_dlss", 1) ? SQVFR_MV12_STAGE_DLSS : 0u);
             if (!t) {
                 simqvfr::log_line(
                     "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");
@@ -170,15 +176,19 @@ public:
             } else {
                 mv.table = t;
                 mv.debug = start.debugImage != 0;
+                mv.post = (start.stages & SQVFR_MV12_STAGE_POST) != 0;
                 mv.box = s.boxFraction;
                 mv.boxY = s.boxFractionY;
                 mv.scale = s.pixelScale;
                 mv.scaleY = s.pixelScaleY;
                 simqvfr::logf(
                     "ace multiview: on (ace_multiview=1): ACE's own stereo draws draw the focus views, no replay; "
-                    "debug compose %s; box %.0f%%, %.2f focus pixels per eye pixel",
-                    mv.debug ? "on (ace_multiview_debug=1)" : "off: the focus views are drawn but not composed",
-                    s.boxFraction * 100, s.pixelScale);
+                    "composed: %s; stages: post %d, per-eye %d, DLSS %d; box %.0f%%, %.2f focus pixels per eye pixel",
+                    mv.debug  ? "ACE's scene colour, tonemapped by us (ace_multiview_debug=1)"
+                    : mv.post ? "ACE's final output (its post on the focus views)"
+                              : "nothing (the focus views are drawn but not composed)",
+                    (start.stages & SQVFR_MV12_STAGE_POST) ? 1 : 0, (start.stages & SQVFR_MV12_STAGE_PER_EYE) ? 1 : 0,
+                    (start.stages & SQVFR_MV12_STAGE_DLSS) ? 1 : 0, s.boxFraction * 100, s.pixelScale);
             }
         }
         simqvfr::ace_fingerprints_early_hooks();
@@ -306,7 +316,7 @@ public:
         if (mv.table) {
             void* image = nullptr;
             int32_t state = 0;
-            if (!mv.debug || !reaches(mv.table, &SqvfrD3D12MultiView::debug_image) ||
+            if ((!mv.debug && !mv.post) || !reaches(mv.table, &SqvfrD3D12MultiView::debug_image) ||
                 !mv.table->debug_image(&image, &state))
                 return false;
             out.image = static_cast<ID3D12Resource*>(image);

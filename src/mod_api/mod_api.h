@@ -507,7 +507,14 @@ typedef struct SqvfrD3D12MultiViewStart {
      * frame on, on one thread (an A/B of the launch time). */
     int32_t twinsAfterFirstFrame;
     uint32_t twinThreads;
+    /* Appended to ABI 1 (2026-12-15): the stages a mod opts into (SQVFR_MV12_STAGE_*; 0, and a mod built before it:
+     * none, the focus views from the stereo passes only). POST: the game's full-screen post passes and compute passes
+     * whose outputs are all room textures made again on slice 1 (their room reads through slice 1's views, veils
+     * resampled per focus box); debug_image then answers slice 1 of the game's final room output (debugImage 1 keeps
+     * the scene colour, tonemapped). PER_EYE and DLSS: the next stages (logged as not built by a core without them). */
+    uint32_t stages;
 } SqvfrD3D12MultiViewStart;
+enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 
 /* The focus views for the frames recorded from now on (each xrEndFrame). */
 typedef struct SqvfrD3D12MultiViewFrame {
@@ -578,7 +585,16 @@ enum {
      * for twins: debug_image answered nothing, the eyes went out without focus views). */
     SQVFR_MV12_FRAMES_HELD = 30,
     /* Appended to ABI 1 (2026-12-15): region copies between two room textures made for slice 1 too. */
-    SQVFR_MV12_SLICE_COPIES = 31
+    SQVFR_MV12_SLICE_COPIES = 31,
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_POST: full-screen draws and dispatches made again on
+     * slice 1, passes into room textures kept single, veils resampled, passes left single for want of heap-tail slots,
+     * copies of the game's final output's focus views (the focus image). */
+    SQVFR_MV12_POST_DRAWS = 32,
+    SQVFR_MV12_POST_DISPATCHES = 33,
+    SQVFR_MV12_POST_SINGLE = 34,
+    SQVFR_MV12_VEILS_RESAMPLED = 35,
+    SQVFR_MV12_POST_RING_FULL = 36,
+    SQVFR_MV12_FINAL_COPIES = 37
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
