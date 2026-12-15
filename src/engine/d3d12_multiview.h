@@ -87,6 +87,13 @@ struct RoomCensusRow {
     uint32_t viewports = 0, colourTargets = 0;
 };
 bool room_census_first(RoomCensusRow& out);
+// A pipeline's table census row this second, and the copy census's rows (the tests).
+struct PassCensusRow {
+    uint64_t draws = 0, dispatches = 0;
+    uint32_t roomSrv = 0, roomUav = 0, otherUav = 0;
+};
+bool pass_census_of(ID3D12PipelineState* pso, PassCensusRow& out);
+size_t copy_census_rows();
 void twin_queue(uint64_t& cachedHits, uint64_t& misses);  // twins queued with their shaders in the disk cache, or not
 void coverage_gate(double share, uint32_t inARow);        // the gate's bar (the tests; default 99.5% for 30 frames)
 bool active();   // a session started and the service hasn't failed safe: twins and focus passes allowed

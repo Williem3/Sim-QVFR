@@ -529,10 +529,12 @@ bool service_checks() {
     o.eyeW = kEye;
     o.eyeH = kEye;
     o.debugImage = true;
+    o.census = true;  // (the table census's hooks go in at early only; switched off just below, on where checked)
     o.cacheDir = cache;
     const bool on = mv::early(o);
     check(on, "service: its hooks are on");
     if (!on) return false;
+    mv::set_switches(true, true, false);
     Run r;
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> warp;
@@ -914,9 +916,117 @@ bool service_checks() {
     record(false);
     mv::RoomCensusRow row;
     const bool listed = mv::room_census_first(row) && row.draws >= 1 && row.viewports == 1 && row.colourTargets == 1;
-    mv::set_switches(true, true, false);
     check(listed && mv::count(mv::kPerEyeDraws) > perEye0,
           "room census: a one-viewport draw into the room targets listed by pipeline (1 viewport, 1 colour target)");
+    // The table census: a compute pass reading the room colour through a descriptor table and writing a texture of
+    // its own (a non-room output: never doubled), and a region copy out of the room colour (ACE's per-view DLSS inputs).
+    {
+        constexpr char kCs[] = R"(
+Texture2D<float4> src : register(t0);
+RWTexture2D<float4> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { dst[p] = src[p]; })";
+        mv::set_switches(true, true,
+                         true);  // (on from the game's start in a census run: roots, heaps and views recorded)
+        const auto cs = dxil::compile_hlsl(kCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+                                            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+        D3D12_ROOT_PARAMETER tp{};
+        tp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        tp.DescriptorTable = {2, ranges};
+        const std::vector<uint8_t> csRootBlob = serialize({1, &tp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+        ComPtr<ID3D12RootSignature> csRoot;
+        r.device->CreateRootSignature(0, csRootBlob.data(), csRootBlob.size(), IID_PPV_ARGS(&csRoot));
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+        cd.pRootSignature = csRoot.Get();
+        cd.CS = {cs.data(), cs.size()};
+        ComPtr<ID3D12PipelineState> csPso;
+        r.device->CreateComputePipelineState(&cd, IID_PPV_ARGS(&csPso));
+        D3D12_RESOURCE_DESC ud = colour->GetDesc();
+        ud.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        ud.Width = kEye;  // (not the atlas's size: no room)
+        ComPtr<ID3D12Resource> out;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ud, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          nullptr, IID_PPV_ARGS(&out));
+        // As a game does: views made in a CPU heap, copied into its shader-visible heap.
+        ComPtr<ID3D12DescriptorHeap> staging, visible;
+        D3D12_DESCRIPTOR_HEAP_DESC sh{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2};
+        r.device->CreateDescriptorHeap(&sh, IID_PPV_ARGS(&staging));
+        sh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        r.device->CreateDescriptorHeap(&sh, IID_PPV_ARGS(&visible));
+        const UINT step = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_CPU_DESCRIPTOR_HANDLE c = staging->GetCPUDescriptorHandleForHeapStart();
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        r.device->CreateShaderResourceView(colour.Get(), &sv, c);
+        c.ptr += step;
+        r.device->CreateUnorderedAccessView(out.Get(), nullptr, nullptr, c);
+        r.device->CopyDescriptorsSimple(2, visible->GetCPUDescriptorHandleForHeapStart(),
+                                        staging->GetCPUDescriptorHandleForHeapStart(),
+                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        ComPtr<ID3D12Resource> perView;
+        D3D12_RESOURCE_DESC pv = colour->GetDesc();
+        pv.Width = kEye;
+        pv.Flags = D3D12_RESOURCE_FLAG_NONE;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pv, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&perView));
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), csPso.Get());
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE};
+        r.list->ResourceBarrier(1, &b);
+        ID3D12DescriptorHeap* heaps[] = {visible.Get()};
+        r.list->SetDescriptorHeaps(1, heaps);
+        r.list->SetComputeRootSignature(csRoot.Get());
+        r.list->SetComputeRootDescriptorTable(0, visible->GetGPUDescriptorHandleForHeapStart());
+        r.list->Dispatch(kEye / 8, kEye / 8, 1);
+        D3D12_TEXTURE_COPY_LOCATION to{perView.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            from{colour.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        const D3D12_BOX half{kEye, 0, 0, 2 * kEye, kEye, 1};  // the right eye's half, as ACE's per-view DLSS copies
+        r.list->CopyTextureRegion(&to, 0, 0, 0, &from, &half);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        r.list->ResourceBarrier(1, &b);
+        r.list->Close();
+        ID3D12CommandList* run[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, run);
+        r.wait();
+        mv::PassCensusRow pass;
+        const bool passListed = mv::pass_census_of(csPso.Get(), pass) && pass.dispatches == 1 && pass.roomSrv == 1 &&
+                                pass.otherUav == 1 && pass.roomUav == 0;
+        const size_t copies = mv::copy_census_rows();
+        mv::set_switches(true, true, false);
+        check(csPso && passListed && copies == 1 && errors("table census") == 0,
+              "table census: a dispatch reading the room through its table, writing its own texture, and a region "
+              "copy out of the room, listed");
+        std::printf("d3d12 multiview gate F1b census: dispatch room_srv=%u room_uav=%u other_uav=%u copies=%zu -> %s\n",
+                    pass.roomSrv, pass.roomUav, pass.otherUav, copies,
+                    passListed && copies == 1 ? "PASS" : "CHECK (see the FAIL lines)");
+        // Control: the same dispatch with the census off is not counted (the census costs nothing outside a census run).
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), csPso.Get());
+        r.list->SetDescriptorHeaps(1, heaps);
+        r.list->SetComputeRootSignature(csRoot.Get());
+        r.list->SetComputeRootDescriptorTable(0, visible->GetGPUDescriptorHandleForHeapStart());
+        b.Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        r.list->ResourceBarrier(1, &b);
+        r.list->Dispatch(kEye / 8, kEye / 8, 1);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        r.list->ResourceBarrier(1, &b);
+        r.list->Close();
+        r.queue->ExecuteCommandLists(1, run);
+        r.wait();
+        mv::PassCensusRow after;
+        mv::pass_census_of(csPso.Get(), after);
+        std::printf("d3d12 multiview gate F1b census control: a dispatch with the census off, counted %llu -> %s\n",
+                    static_cast<unsigned long long>(after.dispatches - pass.dispatches),
+                    after.dispatches == pass.dispatches ? "FAIL as it must" : "CHECK (the control was counted)");
+        check(after.dispatches == pass.dispatches && errors("table census control") == 0,
+              "table census: off, a dispatch isn't counted");
+    }
     const int wrongCtrl = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
     std::printf("d3d12 multiview gate F1a control: one-viewport pass, focus pixels wrong=%d doubled=%llu -> %s\n",
                 wrongCtrl, static_cast<unsigned long long>(mv::count(mv::kDoubledDraws)),

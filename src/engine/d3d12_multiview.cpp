@@ -73,6 +73,12 @@ size_t simqvfr_slot_DrawInstanced(void);
 size_t simqvfr_slot_DrawIndexedInstanced(void);
 size_t simqvfr_slot_ExecuteIndirect(void);
 size_t simqvfr_slot_CopyResource(void);
+size_t simqvfr_slot_Dispatch(void);
+size_t simqvfr_slot_SetComputeRootSignature(void);
+size_t simqvfr_slot_SetGraphicsRootDescriptorTable(void);
+size_t simqvfr_slot_SetComputeRootDescriptorTable(void);
+size_t simqvfr_slot_CopyTextureRegion(void);
+size_t simqvfr_slot_CreateDescriptorHeap(void);
 size_t simqvfr_slot_ResourceBarrier(void);
 size_t simqvfr_slot_EnhancedBarrier(void);
 size_t simqvfr_slot_BeginRenderPass(void);
@@ -401,6 +407,11 @@ using DrawIndexedFn = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT, INT, UIN
 using IndirectFn = void(STDMETHODCALLTYPE*)(List*, ID3D12CommandSignature*, UINT, ID3D12Resource*, UINT64,
                                             ID3D12Resource*, UINT64);
 using CopyResourceFn = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, ID3D12Resource*);
+using DispatchFn = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
+using TableFn = void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+using CopyRegionFn = void(STDMETHODCALLTYPE*)(List*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                                              const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*);
+using HeapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
 using BarrierFn = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
 using EnhancedBarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList7*, UINT32, const D3D12_BARRIER_GROUP*);
 using RenderPassFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList4*, UINT,
@@ -442,6 +453,11 @@ DrawFn drawOriginal;
 DrawIndexedFn drawIndexedOriginal;
 IndirectFn indirectOriginal;
 CopyResourceFn copyResourceOriginal;
+DispatchFn dispatchOriginal;
+RootSigFn computeRootSigOriginal;
+TableFn gfxTableOriginal, computeTableOriginal;
+CopyRegionFn copyRegionOriginal;
+HeapFn heapOriginal;
 BarrierFn barrierOriginal;
 EnhancedBarrierFn enhancedBarrierOriginal;
 RenderPassFn renderPassOriginal;
@@ -773,11 +789,120 @@ HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 o
     return hr;
 }
 
+// ---- the table census's descriptor records (opts.census only): which resource each SRV/UAV descriptor names ----
+
+struct DescRecord {
+    ID3D12Resource* resource = nullptr;  // (no reference: a released resource leaves a stale pointer, compared only)
+    uint8_t kind = 0;                    // 1 SRV, 2 UAV
+    uint32_t w = 0, h = 0;               // the resource's size and format when the view was made
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+SRWLOCK descRecordLock = SRWLOCK_INIT;
+std::unordered_map<SIZE_T, DescRecord> descRecords;  // CPU handle -> what was written there
+struct ShaderHeap {
+    UINT64 gpu = 0;
+    SIZE_T cpu = 0;
+    UINT count = 0, step = 0;
+};
+std::vector<ShaderHeap> shaderHeaps;  // shader-visible CBV/SRV/UAV heaps (under descRecordLock)
+std::atomic<uint64_t> descCopied{0}, descUntracked{0};
+constexpr UINT kLargestTrackedCopy = 65536;  // (a bigger copy isn't followed: counted untracked)
+
+void census_view(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r, uint8_t kind) {
+    if (!opts.census || ownCalls) return;
+    DescRecord rec{r, kind};
+    if (r) {
+        const D3D12_RESOURCE_DESC d = real_desc(r);
+        rec.w = static_cast<uint32_t>(d.Width);
+        rec.h = d.Height;
+        rec.format = d.Format;
+    }
+    AcquireSRWLockExclusive(&descRecordLock);
+    descRecords[h.ptr] = rec;
+    ReleaseSRWLockExclusive(&descRecordLock);
+}
+// A descriptor copy of n descriptors from src to dst (CBV/SRV/UAV heaps): the records follow.
+void census_copy(SIZE_T dst, SIZE_T src, UINT n, UINT step) {
+    if (n > kLargestTrackedCopy) {
+        descUntracked.fetch_add(n);
+        return;
+    }
+    descCopied.fetch_add(n);
+    AcquireSRWLockExclusive(&descRecordLock);
+    for (UINT i = 0; i < n; ++i) {
+        const auto it = descRecords.find(src + static_cast<SIZE_T>(i) * step);
+        if (it != descRecords.end())
+            descRecords[dst + static_cast<SIZE_T>(i) * step] = it->second;
+        else
+            descRecords.erase(dst + static_cast<SIZE_T>(i) * step);
+    }
+    ReleaseSRWLockExclusive(&descRecordLock);
+}
+// What the descriptor at a shader-visible GPU handle names (false: not a heap we saw, or nothing recorded there).
+bool census_descriptor(UINT64 gpu, DescRecord& out) {
+    AcquireSRWLockShared(&descRecordLock);
+    bool found = false;
+    for (const ShaderHeap& h : shaderHeaps)
+        if (gpu >= h.gpu && gpu < h.gpu + static_cast<UINT64>(h.count) * h.step) {
+            const auto it = descRecords.find(h.cpu + static_cast<SIZE_T>(gpu - h.gpu));
+            if (it != descRecords.end()) {
+                out = it->second;
+                found = true;
+            }
+            break;
+        }
+    ReleaseSRWLockShared(&descRecordLock);
+    return found;
+}
+
+// Each root signature's descriptor tables (the table census): per parameter, the descriptors a table spans (bounded
+// ranges only) and whether it has an unbounded range (bindless).
+struct TableShape {
+    bool table = false, unbounded = false;
+    uint32_t count = 0;
+};
+SRWLOCK rootShapeLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12RootSignature*, std::vector<TableShape>> rootShapes;
+
+void census_root(ID3D12RootSignature* r, const void* blob, SIZE_T size) {
+    if (!opts.census || !r) return;
+    ComPtr<ID3D12VersionedRootSignatureDeserializer> de;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = nullptr;
+    if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(blob, size, IID_PPV_ARGS(&de))) ||
+        FAILED(de->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &v)) || !v)
+        return;
+    const D3D12_ROOT_SIGNATURE_DESC1& d = v->Desc_1_1;
+    std::vector<TableShape> shape(d.NumParameters);
+    for (UINT i = 0; i < d.NumParameters; ++i) {
+        const D3D12_ROOT_PARAMETER1& p = d.pParameters[i];
+        if (p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+        shape[i].table = true;
+        uint32_t end = 0, at = 0;
+        for (UINT k = 0; k < p.DescriptorTable.NumDescriptorRanges; ++k) {
+            const D3D12_DESCRIPTOR_RANGE1& range = p.DescriptorTable.pDescriptorRanges[k];
+            if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) continue;
+            if (range.NumDescriptors == UINT_MAX) {
+                shape[i].unbounded = true;
+                continue;
+            }
+            if (range.OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
+                at = range.OffsetInDescriptorsFromTableStart;
+            at += range.NumDescriptors;
+            end = std::max(end, at);
+        }
+        shape[i].count = std::min<uint32_t>(end, 64);
+    }
+    AcquireSRWLockExclusive(&rootShapeLock);
+    rootShapes[r] = std::move(shape);
+    ReleaseSRWLockExclusive(&rootShapeLock);
+}
+
 // Views of a room texture that name no slice (null desc): one of slice 0, as the game's shaders declare (a Texture2D);
 // D3D12's default view of a 2-layer texture would be an array of both.
 void STDMETHODCALLTYPE srvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                D3D12_CPU_DESCRIPTOR_HANDLE h) {
     HookClock clock(kHookViews);
+    census_view(h, r, 1);
     Room room;
     if (!desc && !ownCalls && room_of(r, &room)) {
         D3D12_SHADER_RESOURCE_VIEW_DESC s{};
@@ -796,6 +921,7 @@ void STDMETHODCALLTYPE srvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_S
 void STDMETHODCALLTYPE uavHook(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* counter,
                                const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
     HookClock clock(kHookViews);
+    census_view(h, r, 2);
     Room room;
     if (!desc && !ownCalls && room_of(r, &room)) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
@@ -983,6 +1109,21 @@ void STDMETHODCALLTYPE copyDescriptorsHook(ID3D12Device* d, UINT nDst, const D3D
                                            const UINT* srcSizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     HookClock clock(kHookViews);
     copyDescriptorsOriginal(d, nDst, dst, dstSizes, nSrc, src, srcSizes, type);
+    if (opts.census && !ownCalls && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && dst && src) {
+        // Walk both range lists in step (D3D12's rule: the same total, ranges of any sizes).
+        const UINT step = d->GetDescriptorHandleIncrementSize(type);
+        UINT di = 0, si = 0, dOff = 0, sOff = 0;
+        while (di < nDst && si < nSrc) {
+            const UINT dLeft = (dstSizes ? dstSizes[di] : 1) - dOff, sLeft = (srcSizes ? srcSizes[si] : 1) - sOff;
+            const UINT n = std::min(dLeft, sLeft);
+            census_copy(dst[di].ptr + static_cast<SIZE_T>(dOff) * step, src[si].ptr + static_cast<SIZE_T>(sOff) * step,
+                        n, step);
+            dOff += n;
+            sOff += n;
+            if (dOff == (dstSizes ? dstSizes[di] : 1)) ++di, dOff = 0;
+            if (sOff == (srcSizes ? srcSizes[si] : 1)) ++si, sOff = 0;
+        }
+    }
     if (ownCalls || (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) || !dst) return;
     const UINT step = d->GetDescriptorHandleIncrementSize(type);
     for (UINT i = 0; i < nDst; ++i)
@@ -992,14 +1133,24 @@ void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIP
                                       D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     HookClock clock(kHookViews);
     copySimpleOriginal(d, n, dst, src, type);
+    if (opts.census && !ownCalls && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        census_copy(dst.ptr, src.ptr, n, d->GetDescriptorHandleIncrementSize(type));
     if (ownCalls || (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)) return;
     forget_views(dst.ptr, dst.ptr + static_cast<SIZE_T>(n) * d->GetDescriptorHandleIncrementSize(type));
 }
 
 // ---- root signatures ----
 
+HRESULT root_made(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REFIID riid, void** out, HookClock& clock);
 HRESULT STDMETHODCALLTYPE rootHook(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REFIID riid, void** out) {
     HookClock clock(kHookRoots);
+    const HRESULT hr = root_made(d, node, blob, size, riid, out, clock);
+    if (SUCCEEDED(hr) && out && *out && !ownCalls && riid == __uuidof(ID3D12RootSignature))
+        census_root(static_cast<ID3D12RootSignature*>(*out), blob, size);  // (the game's tables: ours is a root CBV)
+    return hr;
+}
+HRESULT root_made(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REFIID riid, void** out,
+                  HookClock& clock) {
     if (ownCalls || !hooked.load(std::memory_order_relaxed) || failed.load() || !opts.root) {
         const HRESULT hr = clock.d3d12([&] { return rootOriginal(d, node, blob, size, riid, out); });
         if (!ownCalls && SUCCEEDED(hr) && out &&
@@ -1319,6 +1470,14 @@ HRESULT STDMETHODCALLTYPE computePsoHook(ID3D12Device* d, const D3D12_COMPUTE_PI
                                          void** out) {
     HookClock clock(kHookPipelines);
     const HRESULT hr = clock.d3d12([&] { return computePsoOriginal(d, desc, riid, out); });
+    if (SUCCEEDED(hr) && out && *out && desc && opts.census && !ownCalls) {  // (the table census names it by its CS)
+        uint64_t h = 14695981039346656037ull;
+        const auto* p = static_cast<const uint8_t*>(desc->CS.pShaderBytecode);
+        for (size_t i = 0; p && i < desc->CS.BytecodeLength; ++i) h = (h ^ p[i]) * 1099511628211ull;
+        AcquireSRWLockExclusive(&vsHashLock);
+        vsHashes[static_cast<ID3D12PipelineState*>(*out)] = {h, 0};
+        ReleaseSRWLockExclusive(&vsHashLock);
+    }
     if (SUCCEEDED(hr) && out && *out && !ownCalls) erase_twin(static_cast<ID3D12PipelineState*>(*out), 0);
     return hr;
 }
@@ -1406,6 +1565,11 @@ struct ListState {
     DXGI_FORMAT roomFormat = DXGI_FORMAT_UNKNOWN;
     uint8_t roomRts = 0;
     bool roomDepth = false;
+    // The table census (opts.census): the bound root signatures and their descriptor tables.
+    ID3D12RootSignature* gfxRoot = nullptr;
+    ID3D12RootSignature* computeRoot = nullptr;
+    UINT64 gfxTables[64] = {}, computeTables[64] = {};
+    uint8_t otherRts = 0;  // render targets bound that aren't room textures
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -1475,6 +1639,8 @@ void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
     rootSigOriginal(l, r);
     if (ownCalls) return;
     ListState& s = state_of(l);
+    s.gfxRoot = r;
+    std::memset(s.gfxTables, 0, sizeof(s.gfxTables));
     s.rootIndex = UINT32_MAX;
     uint32_t index;
     // Our CBV bound with every root signature that has it (zero constants until a frame: flag 0), so a twin bound
@@ -1660,6 +1826,240 @@ void room_census_log() {
     if (rows.size() > shown) logf("d3d12 multiview: room census: and %zu more pipeline(s)", rows.size() - shown);
 }
 
+// ---- the table census (opts.census): passes that touch room textures outside a stereo pass, by their tables ----
+
+// What one pass's tables and targets name (max over its calls this second), by pipeline. F1b's option A doubles on
+// slice 1 only passes whose outputs are all room textures and whose room reads go through tables (not bindless).
+struct PassEntry {
+    uint64_t draws = 0, dispatches = 0;
+    uint32_t roomSrv = 0, roomUav = 0, otherSrv = 0, otherUav = 0, unknown = 0, unbounded = 0;
+    uint32_t roomRts = 0, otherRts = 0;
+    bool roomDepth = false;
+    uint32_t otherUavW = 0, otherUavH = 0, otherUavFormat = 0, groups[3] = {};
+};
+SRWLOCK passCensusLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12PipelineState*, PassEntry> passCensus;
+
+PassEntry scan_tables(ID3D12RootSignature* root, const UINT64* tables) {
+    PassEntry e;
+    if (!root) return e;
+    std::vector<TableShape> shape;
+    AcquireSRWLockShared(&rootShapeLock);
+    if (const auto it = rootShapes.find(root); it != rootShapes.end()) shape = it->second;
+    ReleaseSRWLockShared(&rootShapeLock);
+    UINT step = 0;
+    AcquireSRWLockShared(&descRecordLock);
+    if (!shaderHeaps.empty()) step = shaderHeaps.front().step;
+    ReleaseSRWLockShared(&descRecordLock);
+    for (size_t i = 0; i < shape.size() && i < 64; ++i) {
+        if (!shape[i].table || !tables[i]) continue;
+        if (shape[i].unbounded) ++e.unbounded;
+        for (uint32_t k = 0; k < shape[i].count && step; ++k) {
+            DescRecord d;
+            if (!census_descriptor(tables[i] + static_cast<UINT64>(k) * step, d)) {
+                ++e.unknown;
+                continue;
+            }
+            const bool room = room_of(d.resource);
+            if (d.kind == 1) {
+                ++(room ? e.roomSrv : e.otherSrv);
+            } else if (room) {
+                ++e.roomUav;
+            } else {
+                ++e.otherUav;
+                if (static_cast<uint64_t>(d.w) * d.h > static_cast<uint64_t>(e.otherUavW) * e.otherUavH) {
+                    e.otherUavW = d.w;
+                    e.otherUavH = d.h;
+                    e.otherUavFormat = static_cast<uint32_t>(d.format);
+                }
+            }
+        }
+    }
+    return e;
+}
+
+void note_pass(ID3D12PipelineState* pso, const PassEntry& one, bool dispatch, const UINT (&groups)[3]) {
+    if (!one.roomSrv && !one.roomUav && !one.roomRts && !one.roomDepth) return;  // (touches no room texture)
+    AcquireSRWLockExclusive(&passCensusLock);
+    PassEntry& e = passCensus[pso];
+    ++(dispatch ? e.dispatches : e.draws);
+    e.roomSrv = std::max(e.roomSrv, one.roomSrv);
+    e.roomUav = std::max(e.roomUav, one.roomUav);
+    e.otherSrv = std::max(e.otherSrv, one.otherSrv);
+    e.otherUav = std::max(e.otherUav, one.otherUav);
+    e.unknown = std::max(e.unknown, one.unknown);
+    e.unbounded = std::max(e.unbounded, one.unbounded);
+    e.roomRts = std::max(e.roomRts, one.roomRts);
+    e.otherRts = std::max(e.otherRts, one.otherRts);
+    e.roomDepth |= one.roomDepth;
+    if (static_cast<uint64_t>(one.otherUavW) * one.otherUavH >= static_cast<uint64_t>(e.otherUavW) * e.otherUavH) {
+        e.otherUavW = one.otherUavW;
+        e.otherUavH = one.otherUavH;
+        e.otherUavFormat = one.otherUavFormat;
+    }
+    if (dispatch) std::memcpy(e.groups, groups, sizeof(e.groups));
+    ReleaseSRWLockExclusive(&passCensusLock);
+}
+
+// A draw outside a stereo pass, or a dispatch: its tables and targets into the table census.
+void census_draw(const ListState& s) {
+    PassEntry one = scan_tables(s.gfxRoot, s.gfxTables);
+    one.roomRts = s.roomTargets ? s.roomRts : 0;
+    one.roomDepth = s.roomTargets && s.roomDepth;
+    one.otherRts = s.otherRts;
+    const UINT none[3] = {};
+    note_pass(s.gamePso, one, false, none);
+}
+
+void table_census_log() {
+    std::vector<std::pair<ID3D12PipelineState*, PassEntry>> rows;
+    AcquireSRWLockExclusive(&passCensusLock);
+    rows.assign(passCensus.begin(), passCensus.end());
+    passCensus.clear();
+    ReleaseSRWLockExclusive(&passCensusLock);
+    if (!rows.empty()) {
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+            return a.second.draws + a.second.dispatches > b.second.draws + b.second.dispatches;
+        });
+        const size_t shown = std::min<size_t>(rows.size(), 24);
+        for (size_t i = 0; i < shown; ++i) {
+            const PassEntry& e = rows[i].second;
+            std::pair<uint64_t, uint64_t> h{};
+            AcquireSRWLockShared(&vsHashLock);
+            if (const auto it = vsHashes.find(rows[i].first); it != vsHashes.end()) h = it->second;
+            ReleaseSRWLockShared(&vsHashLock);
+            const bool writesRoom = e.roomUav || e.roomRts || e.roomDepth;
+            const char* reading =
+                e.otherUav || (e.otherRts && !e.dispatches) ? "writes a non-room output: never doubled"
+                : !writesRoom                               ? "reads a room texture, writes none"
+                : !e.roomSrv && e.unbounded ? "room out, its room reads may be bindless (none in its tables)"
+                                            : "room in, room out: doubled on slice 1 (option A)";
+            logf(
+                "d3d12 multiview: table census: pipeline %p %016llx %016llx: %llu draw(s), %llu dispatch(es) (last "
+                "%ux%ux%u groups); tables: room SRV %u, room UAV %u, other SRV %u, other UAV %u (largest %ux%u fmt "
+                "%u), "
+                "not recorded %u, unbounded %u; targets: room colour %u%s, other %u -> %s",
+                static_cast<void*>(rows[i].first), static_cast<unsigned long long>(h.first),
+                static_cast<unsigned long long>(h.second), static_cast<unsigned long long>(e.draws),
+                static_cast<unsigned long long>(e.dispatches), e.groups[0], e.groups[1], e.groups[2], e.roomSrv,
+                e.roomUav, e.otherSrv, e.otherUav, e.otherUavW, e.otherUavH, e.otherUavFormat, e.unknown, e.unbounded,
+                e.roomRts, e.roomDepth ? " + depth" : "", e.otherRts, reading);
+        }
+        if (rows.size() > shown) logf("d3d12 multiview: table census: and %zu more pipeline(s)", rows.size() - shown);
+    }
+    logf("d3d12 multiview: table census: %llu descriptors followed through copies, %llu in copies too big to follow",
+         static_cast<unsigned long long>(descCopied.exchange(0)),
+         static_cast<unsigned long long>(descUntracked.exchange(0)));
+}
+
+// The copy census: CopyTextureRegion from or into a room texture (ACE 0.10's per-view DLSS inputs are such copies).
+struct CopyEntry {
+    uint64_t n = 0;
+};
+SRWLOCK copyCensusLock = SRWLOCK_INIT;
+std::unordered_map<std::string, CopyEntry> copyCensus;
+
+void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
+    HookClock clock(kHookLists);
+    if (!ownCalls && opts.census) {
+        const ListState& s = state_of(l);
+        const UINT groups[3] = {x, y, z};
+        note_pass(s.gamePso, scan_tables(s.computeRoot, s.computeTables), true, groups);
+    }
+    dispatchOriginal(l, x, y, z);
+}
+void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
+    HookClock clock(kHookLists);
+    if (!ownCalls) {
+        ListState& s = state_of(l);
+        s.computeRoot = r;
+        std::memset(s.computeTables, 0, sizeof(s.computeTables));
+    }
+    computeRootSigOriginal(l, r);
+}
+void STDMETHODCALLTYPE gfxTableHook(List* l, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE h) {
+    HookClock clock(kHookLists);
+    if (!ownCalls && index < 64) state_of(l).gfxTables[index] = h.ptr;
+    gfxTableOriginal(l, index, h);
+}
+void STDMETHODCALLTYPE computeTableHook(List* l, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE h) {
+    HookClock clock(kHookLists);
+    if (!ownCalls && index < 64) state_of(l).computeTables[index] = h.ptr;
+    computeTableOriginal(l, index, h);
+}
+void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
+                                      const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
+    HookClock clock(kHookLists);
+    if (!ownCalls && opts.census && dst && src && dst->pResource && src->pResource) {
+        Room rs, rd;
+        const bool fromRoom = room_of(src->pResource, &rs), intoRoom = room_of(dst->pResource, &rd);
+        if (fromRoom || intoRoom) {
+            const D3D12_RESOURCE_DESC dd = real_desc(dst->pResource), sd = real_desc(src->pResource);
+            char key[256];
+            std::snprintf(key, sizeof(key), "from %s %llux%u fmt %d box %s into %s %llux%u fmt %d at %u,%u (%s)",
+                          fromRoom ? "a room texture" : "a texture", static_cast<unsigned long long>(sd.Width),
+                          sd.Height, static_cast<int>(sd.Format),
+                          box ? (std::to_string(box->left) + "-" + std::to_string(box->right) + " x " +
+                                 std::to_string(box->top) + "-" + std::to_string(box->bottom))
+                                    .c_str()
+                              : "whole",
+                          intoRoom ? "a room texture" : "a texture", static_cast<unsigned long long>(dd.Width),
+                          dd.Height, static_cast<int>(dd.Format), x, y,
+                          src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? "texture to texture"
+                                                                                 : "with a buffer footprint");
+            AcquireSRWLockExclusive(&copyCensusLock);
+            ++copyCensus[key].n;
+            ReleaseSRWLockExclusive(&copyCensusLock);
+        }
+    }
+    copyRegionOriginal(l, dst, x, y, z, src, box);
+}
+HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid, void** out) {
+    const HRESULT hr = heapOriginal(d, desc, riid, out);
+    if (SUCCEEDED(hr) && desc && out && *out && opts.census && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && riid == __uuidof(ID3D12DescriptorHeap)) {
+        auto* heap = static_cast<ID3D12DescriptorHeap*>(*out);
+        const ShaderHeap h{heap->GetGPUDescriptorHandleForHeapStart().ptr,
+                           heap->GetCPUDescriptorHandleForHeapStart().ptr, desc->NumDescriptors,
+                           d->GetDescriptorHandleIncrementSize(desc->Type)};
+        AcquireSRWLockExclusive(&descRecordLock);
+        shaderHeaps.push_back(h);
+        ReleaseSRWLockExclusive(&descRecordLock);
+        logf("d3d12 multiview: table census: a shader-visible heap of %u descriptors followed", desc->NumDescriptors);
+    }
+    return hr;
+}
+
+}  // namespace
+bool pass_census_of(ID3D12PipelineState* pso, PassCensusRow& out) {
+    AcquireSRWLockShared(&passCensusLock);
+    const auto it = passCensus.find(pso);
+    const bool found = it != passCensus.end();
+    if (found)
+        out = {it->second.draws, it->second.dispatches, it->second.roomSrv, it->second.roomUav, it->second.otherUav};
+    ReleaseSRWLockShared(&passCensusLock);
+    return found;
+}
+size_t copy_census_rows() {
+    AcquireSRWLockShared(&copyCensusLock);
+    const size_t n = copyCensus.size();
+    ReleaseSRWLockShared(&copyCensusLock);
+    return n;
+}
+namespace {
+
+void copy_census_log() {
+    std::vector<std::pair<std::string, CopyEntry>> rows;
+    AcquireSRWLockExclusive(&copyCensusLock);
+    rows.assign(copyCensus.begin(), copyCensus.end());
+    copyCensus.clear();
+    ReleaseSRWLockExclusive(&copyCensusLock);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.n > b.second.n; });
+    for (size_t i = 0; i < rows.size() && i < 16; ++i)
+        logf("d3d12 multiview: copy census: %llu copy(ies) %s", static_cast<unsigned long long>(rows[i].second.n),
+             rows[i].first.c_str());
+}
+
 // At a draw: the twin in place of the game's pipeline when it may be (a session, not failed safe, our CBV bound for this
 // root signature, the twin ready), the game's own otherwise. True: the twin is bound.
 // The twin for this draw's focus pass, or null. The eye pass always draws with the game's own pipeline: slice 0 is
@@ -1772,6 +2172,7 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
         s.roomFormat = first && room_of(first, &bound) ? bound.format : DXGI_FORMAT_UNKNOWN;
         s.roomRts = static_cast<uint8_t>(room - (depthRoom ? 1 : 0));
         s.roomDepth = depthRoom;
+        s.otherRts = static_cast<uint8_t>(other);
     }
     if (!room) return omOriginal(l, n, rts, single, ds);
     if (other) {  // all or none: render targets of one array size (D3D12 takes the array index for all of them)
@@ -1818,6 +2219,7 @@ ID3D12PipelineState* before_draw(List*, ListState& s, uint32_t instances) {
             bump(kPerEyeDraws);
             if (opts.census) note_room_draw(s, instances);
         }
+        if (opts.census) census_draw(s);
         return nullptr;
     }
     int kind = 0;
@@ -1890,6 +2292,7 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
     if (a == b) return copyResourceOriginal(l, dst, src);
     // One has two slices, the other one: slice 0, every mip (subresource m of each: mip m of slice 0; no planes).
     const uint32_t mips = a ? ra.mips : rb.mips;
+    Own own;  // (our copies: not the table census's)
     for (uint32_t m = 0; m < mips; ++m) {
         D3D12_TEXTURE_COPY_LOCATION to{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
             from{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
@@ -2460,6 +2863,19 @@ bool early(const Options& o) {
         failed.store(true);
         return false;
     }
+    // The table census's hooks (opts.census only: a diagnostic run): dispatches, compute root signatures, descriptor
+    // tables, region copies, shader-visible heaps.
+    if (opts.census) {
+        const bool censusOk =
+            vtable_hook(list, simqvfr_slot_Dispatch(), &dispatchHook, &dispatchOriginal) &&
+            vtable_hook(list, simqvfr_slot_SetComputeRootSignature(), &computeRootSigHook, &computeRootSigOriginal) &&
+            vtable_hook(list, simqvfr_slot_SetGraphicsRootDescriptorTable(), &gfxTableHook, &gfxTableOriginal) &&
+            vtable_hook(list, simqvfr_slot_SetComputeRootDescriptorTable(), &computeTableHook, &computeTableOriginal) &&
+            vtable_hook(list, simqvfr_slot_CopyTextureRegion(), &copyRegionHook, &copyRegionOriginal) &&
+            vtable_hook(dev, simqvfr_slot_CreateDescriptorHeap(), &heapHook, &heapOriginal);
+        logf("d3d12 multiview: table census: %s", censusOk ? "its hooks in (dispatches, tables, region copies, heaps)"
+                                                           : "a hook refused: the census sees draws only");
+    }
     hooksTick.store(GetTickCount64());
     hooked.store(true);
     if (!opts.secondDraw || !opts.bind || opts.census)
@@ -2733,6 +3149,8 @@ void frame(const Geometry& g) {
         if (opts.census) {
             census_log();
             room_census_log();
+            table_census_log();
+            copy_census_log();
         }
     }
 }
