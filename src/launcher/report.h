@@ -79,26 +79,36 @@ std::vector<std::string> crash_context_ids(const std::string& xml);
 // A minidump with each of `ids` overwritten by '0's of the same length, as ASCII or UTF-16 and in any case
 // (Unreal copies its crash context into the dump): the dump keeps its size and layout, so it still opens.
 std::string redact_dump(std::string dump, const std::vector<std::string>& ids);
-// An Unreal game's log without who played: the computer and Windows user names (LogInit), the game account
-// (ACC's "loaded local account:" line) and Steam name (Steam's "user stats, user:" warning), wherever they
-// appear, and every SteamID64.
-std::string redact_game_log(std::string log);
-// Who this PC's files name: %USERPROFILE%, %USERNAME%, %COMPUTERNAME% (Windows' own calls if a variable is unset).
+// A game's log (or its stdout, openxr-loader.log) without who played: the computer and Windows user names (Unreal's
+// LogInit), the game account (ACC's "loaded local account:" line), the Steam name (Steam's "user stats, user:"
+// warning), a player's name before their SteamID64 in parentheses (AC EVO's "Creating Car (<name>\t<SteamID64>)"),
+// and `names` (learned from the zip's other files, game_log_names), wherever they appear; and every SteamID64.
+std::string redact_game_log(std::string log, const std::vector<std::string>& names = {});
+// The player names redact_game_log learns from `log`'s lines (4 characters or more), to take out of other files too.
+std::vector<std::string> game_log_names(const std::string& log);
+// Who this PC's files name: %USERPROFILE%, %USERNAME%, %COMPUTERNAME% (Windows' own calls if a variable is unset),
+// and `names`: the player's other names (the Steam account and persona names this PC signed in with, and what the
+// zip's game logs give away).
 struct Identity {
     std::wstring profile, user, computer;
+    std::vector<std::wstring> names;
 };
 Identity current_identity();
+// The AccountName and PersonaName values of Steam's config\loginusers.vdf `vdf`.
+std::vector<std::wstring> steam_login_names(const std::string& vdf);
 // The ERROR line of `logs`\launch-failed.txt (kLaunchFailedName) without "ERROR: ", `who` taken out (the issue is
 // public); empty when there is none (the last launch started the game).
 std::wstring last_launch_error(const std::wstring& logs, const Identity& who = current_identity());
 // `data` without `who`, in any case, as ASCII/UTF-8 and as UTF-16: the profile folder's name in its paths (with \, /
 // or JSON's \\), the user name in paths (\Users\<name>\) and USERNAME=, the computer name after COMPUTERNAME=,
-// USERDOMAIN= and \\; a name of 4 characters or more also wherever it stands as a word. Text gets <user> and
-// <computer>; `keepSize` (a minidump: its offsets must hold, as in redact_dump) gets '0's of the same length.
+// USERDOMAIN= and \\; a name of 4 characters or more also wherever it stands as a word; each of `who.names` of 4
+// characters or more wherever it stands as a word; every SteamID64. Text gets <user>, <computer>, <player> and
+// <steam id>; `keepSize` (a minidump: its offsets must hold, as in redact_dump) gets '0's of the same length.
 std::string redact_identity(std::string data, const Identity& who, bool keepSize);
-// Writes `files` into a new zip at `zip` (stored entries, CRC-32), each through redact_identity with `who` (a .dmp
-// keeping its size): launch.txt, the logs and the ini name the user's folders, and the zip goes into a public issue.
-// Empty on success, else why.
+// Writes `files` into a new zip at `zip` (stored entries, CRC-32): every text file through redact_game_log (the game's
+// stdout in openxr-loader.log names the player as its crash logs do), then each file through redact_identity with
+// `who` and the player names any text file gave away (a .dmp or .png keeping its size): launch.txt, the logs and the
+// ini name the user's folders, and the zip goes into a public issue. Empty on success, else why.
 std::wstring write_zip(const std::wstring& zip, const std::vector<ReportFile>& files,
                        const Identity& who = current_identity());
 uint32_t crc32(const void* data, size_t size, uint32_t crc = 0);

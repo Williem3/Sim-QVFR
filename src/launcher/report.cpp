@@ -332,6 +332,54 @@ std::wstring with_separators(const std::wstring& folder, const std::wstring& sep
     return out + separator;
 }
 
+// A SteamID64 at `at` in `data` of `unit`-byte characters: 7656119 and ten more digits, not after a digit. What
+// follows may be a digit: AC EVO writes "competitor_id <SteamID64><hex car id>".
+constexpr size_t kSteamIdDigits = 17;
+bool steam_id_at(const std::string& data, size_t at, size_t unit) {
+    const auto digit = [&](size_t i) {
+        return i + unit <= data.size() && data[i] >= '0' && data[i] <= '9' && (unit == 1 || data[i + 1] == '\0');
+    };
+    static const char kPrefix[] = "7656119";
+    for (size_t i = 0; i < kSteamIdDigits; ++i)
+        if (!digit(at + i * unit) || (i < 7 && data[at + i * unit] != kPrefix[i])) return false;
+    return !(at >= unit && digit(at - unit));
+}
+
+// Every SteamID64 in `data` of `unit`-byte characters replaced by `as`, or with `keepSize` overwritten by '0's.
+void redact_steam_ids(std::string& data, size_t unit, const std::string& as, bool keepSize) {
+    const std::string prefix = unit == 2 ? std::string(
+                                               "7\0"
+                                               "6\0"
+                                               "5\0"
+                                               "6\0"
+                                               "1\0"
+                                               "1\0"
+                                               "9\0",
+                                               14)
+                                         : "7656119";
+    std::string out;
+    size_t copied = 0;
+    for (size_t at = 0; (at = data.find(prefix, at)) != std::string::npos;) {
+        if (!steam_id_at(data, at, unit)) {
+            ++at;
+            continue;
+        }
+        const size_t end = at + kSteamIdDigits * unit;
+        if (keepSize) {
+            for (size_t i = at; i < end; i += unit) data[i] = '0';
+        } else {
+            out.append(data, copied, at - copied);
+            out += as;
+            copied = end;
+        }
+        at = end;
+    }
+    if (copied > 0) {
+        out.append(data, copied, std::string::npos);
+        data.swap(out);
+    }
+}
+
 std::wstring environment_value(const wchar_t* name) {
     const DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
     if (n == 0)
@@ -345,7 +393,8 @@ std::wstring environment_value(const wchar_t* name) {
 }  // namespace
 
 Identity current_identity() {
-    Identity who{environment_value(L"USERPROFILE"), environment_value(L"USERNAME"), environment_value(L"COMPUTERNAME")};
+    Identity who{
+        environment_value(L"USERPROFILE"), environment_value(L"USERNAME"), environment_value(L"COMPUTERNAME"), {}};
     if (who.user.empty()) {
         wchar_t name[257] = {};
         DWORD size = static_cast<DWORD>(std::size(name));
@@ -358,12 +407,36 @@ Identity current_identity() {
         if (GetComputerNameW(name, &size))
             who.computer = name;
     }
+    // The Steam names this PC signed in with: games print them (ACC's stats warning, AC EVO's car lines).
+    wchar_t steam[MAX_PATH] = {};
+    DWORD bytes = sizeof(steam);
+    std::string vdf;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, nullptr, steam,
+                     &bytes) == ERROR_SUCCESS &&
+        read_file((fs::path(steam) / L"config" / L"loginusers.vdf").wstring(), vdf))
+        who.names = steam_login_names(vdf);
     return who;
 }
 
+std::vector<std::wstring> steam_login_names(const std::string& vdf) {
+    std::vector<std::wstring> names;
+    for (const char* key : {"\"AccountName\"", "\"PersonaName\""})
+        for (size_t at = 0; (at = vdf.find(key, at)) != std::string::npos;) {
+            at += std::strlen(key);
+            const size_t eol = std::min(vdf.find('\n', at), vdf.size());
+            const size_t open = vdf.find('"', at);
+            const size_t close = open < eol ? vdf.find('"', open + 1) : std::string::npos;
+            if (close == std::string::npos || close > eol) continue;
+            const std::wstring name = widen(vdf.substr(open + 1, close - open - 1));
+            if (!name.empty() && std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
+        }
+    return names;
+}
+
 std::string redact_identity(std::string data, const Identity& who, bool keepSize) {
-    if (data.empty() || (who.profile.empty() && who.user.empty() && who.computer.empty()))
-        return data;
+    if (data.empty()) return data;
+    for (const bool wide : {false, true}) redact_steam_ids(data, wide ? 2 : 1, encoded(L"<steam id>", wide), keepSize);
+    if (who.profile.empty() && who.user.empty() && who.computer.empty() && who.names.empty()) return data;
     std::string folded = folded_copy(data);
     const fs::path profile(who.profile);
     const std::wstring profileName = profile.filename().wstring(), profileParent = profile.parent_path().wstring();
@@ -392,6 +465,12 @@ std::string redact_identity(std::string data, const Identity& who, bool keepSize
             if (who.computer.size() >= 4)
                 redact_form(data, folded, {{}, enc(who.computer), {}, true}, unit, computer, keepSize);
         }
+        // The player's names, longest first (a full name before its parts); a short one would match ordinary words.
+        std::vector<std::wstring> names = who.names;
+        std::sort(names.begin(), names.end(), [](const auto& a, const auto& b) { return a.size() > b.size(); });
+        const std::string player = encoded(L"<player>", wide);
+        for (const std::wstring& name : names)
+            if (name.size() >= 4) redact_form(data, folded, {{}, enc(name), {}, true}, unit, player, keepSize);
     }
     return data;
 }
@@ -629,7 +708,12 @@ std::string redact_dump(std::string dump, const std::vector<std::string>& ids) {
     return dump;
 }
 
-std::string redact_game_log(std::string log) {
+namespace {
+
+// A game log's player names, each replaced where its line names it; `anywhere` gets the values (and placeholders)
+// to take out wherever else they appear, `users` the Windows user names (for paths only).
+void redact_player_lines(std::string& log, std::vector<std::pair<std::string, std::string>>& anywhere,
+                         std::vector<std::string>& users) {
     // The lines that name the player, each value up to `stop` (the line's end when empty) replaced on the spot;
     // the longer values then wherever else they appear (a short one could match ordinary text).
     struct Rule {
@@ -642,8 +726,17 @@ std::string redact_game_log(std::string log) {
         {"steam user stats, user: ", " [", "<steam name>"},  // Steam's "has no stats entries" warning
     };
     constexpr size_t kMinAnywhere = 4;
-    std::vector<std::pair<std::string, std::string>> anywhere;  // value, placeholder
-    std::vector<std::string> users;
+    // A full name, and its words (a first or last name on its own elsewhere).
+    const auto learn = [&](const std::string& value, const char* as) {
+        std::vector<std::string> values = {value};
+        for (size_t at = 0; at < value.size();) {
+            const size_t space = std::min(value.find(' ', at), value.size());
+            if (at > 0 || space < value.size()) values.push_back(value.substr(at, space - at));
+            at = space + 1;
+        }
+        for (const std::string& v : values)
+            if (v.size() >= kMinAnywhere) anywhere.emplace_back(v, as);
+    };
     for (const Rule& r : kRules)
         for (size_t at = 0; (at = log.find(r.key, at)) != std::string::npos;) {
             const size_t begin = at + std::strlen(r.key);
@@ -661,8 +754,8 @@ std::string redact_game_log(std::string log) {
                 users.push_back(value);
                 continue;
             }
-            std::vector<std::string> values = {value};
             if (std::strcmp(r.as, "<account>") == 0) {  // the name after the id, without and with the nickname
+                std::vector<std::string> values = {value};
                 const size_t space = value.find(' ');
                 if (space != std::string::npos) {
                     const std::string name = trimmed(value.substr(space + 1));
@@ -673,12 +766,59 @@ std::string redact_game_log(std::string log) {
                         values.push_back(trimmed(name.substr(last + 1)));
                     }
                 }
+                for (const std::string& v : values)
+                    if (v.size() >= kMinAnywhere) anywhere.emplace_back(v, r.as);
+                continue;
             }
-            for (const std::string& v : values)
-                if (v.size() >= kMinAnywhere)
-                    anywhere.emplace_back(v, r.as);
+            learn(value, r.as);
         }
-    std::sort(anywhere.begin(), anywhere.end(), [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    // A player's name right before their SteamID64 in parentheses: AC EVO's "Creating Car (<name>\t<SteamID64>)" and
+    // "Connecting Car <car id> (<name> | <SteamID64> (AI: false)". AI drivers have no SteamID: their names stay.
+    constexpr size_t kMaxName = 64;
+    for (size_t at = 0; (at = log.find("7656119", at)) != std::string::npos;) {
+        if (!steam_id_at(log, at, 1)) {
+            ++at;
+            continue;
+        }
+        size_t next = at + kSteamIdDigits;
+        for (const std::string sep : {"\t", " | "}) {
+            if (at < sep.size() || log.compare(at - sep.size(), sep.size(), sep) != 0) continue;
+            const size_t sepAt = at - sep.size();
+            const size_t open = log.rfind('(', sepAt);
+            const size_t line = log.rfind('\n', sepAt);
+            if (open == std::string::npos || (line != std::string::npos && line > open) || sepAt - open - 1 > kMaxName)
+                break;
+            const std::string value = trimmed(log.substr(open + 1, sepAt - open - 1));
+            if (value.empty() || value == "<player>") break;
+            learn(value, "<player>");
+            log.replace(open + 1, sepAt - open - 1, "<player>");
+            next = open + 1 + std::strlen("<player>") + sep.size() + kSteamIdDigits;
+            break;
+        }
+        at = next;
+    }
+}
+
+}  // namespace
+
+std::vector<std::string> game_log_names(const std::string& log) {
+    std::string copy = log;
+    std::vector<std::pair<std::string, std::string>> anywhere;
+    std::vector<std::string> users, names;
+    redact_player_lines(copy, anywhere, users);
+    for (const auto& [value, as] : anywhere)
+        if (std::find(names.begin(), names.end(), value) == names.end()) names.push_back(value);
+    return names;
+}
+
+std::string redact_game_log(std::string log, const std::vector<std::string>& names) {
+    std::vector<std::pair<std::string, std::string>> anywhere;  // value, placeholder
+    std::vector<std::string> users;
+    redact_player_lines(log, anywhere, users);
+    for (const std::string& name : names)
+        if (name.size() >= 4) anywhere.emplace_back(name, "<player>");
+    std::stable_sort(anywhere.begin(), anywhere.end(),
+                     [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     for (const auto& [value, as] : anywhere)
         replace_all(log, value, as);
     for (const std::string& user : users)  // in paths only: a short name would match ordinary words
@@ -687,20 +827,7 @@ std::string redact_game_log(std::string log) {
             replace_all(log, std::string("Users") + sep + sep + user + sep + sep,
                         std::string("Users") + sep + sep + "<user>" + sep + sep);
         }
-    // SteamID64s: 7656119 and ten more digits, not inside a longer number.
-    const std::string prefix = "7656119", steamId = "<steam id>";
-    for (size_t at = 0; (at = log.find(prefix, at)) != std::string::npos;) {
-        size_t end = at + prefix.size();
-        while (end < log.size() && end - at < 18 && std::isdigit(static_cast<unsigned char>(log[end])))
-            ++end;
-        const bool before = at > 0 && std::isdigit(static_cast<unsigned char>(log[at - 1]));
-        if (end - at == 17 && !before) {
-            log.replace(at, 17, steamId);
-            at += steamId.size();
-        } else {
-            at = end;
-        }
-    }
+    redact_steam_ids(log, 1, "<steam id>", false);
     return log;
 }
 
@@ -728,17 +855,43 @@ std::wstring write_zip(const std::wstring& zip, const std::vector<ReportFile>& f
     GetLocalTime(&t);
     const uint32_t dosTime = (t.wHour << 11) | (t.wMinute << 5) | (t.wSecond / 2);
     const uint32_t dosDate = ((t.wYear - 1980) << 9) | (t.wMonth << 5) | t.wDay;
-    std::string out, directory;
-    uint32_t entries = 0;
+    // Every entry read first: a player name one file gives away (AC EVO's car lines in openxr-loader.log) comes out of
+    // all of them.
+    struct Entry {
+        const ReportFile* file;
+        std::string data;
+        bool binary;  // a .dmp or .png: its size and offsets must hold
+    };
+    std::vector<Entry> read;
+    Identity everyone = who;
+    std::vector<std::string> learned;
     for (const ReportFile& f : files) {
         std::string data;
         if (f.path.empty())
             data = f.data;
         else if (!read_file(f.path, data))
             continue;  // gone or locked meanwhile: the rest still helps
-        // Every entry, whatever made it: the hang dumps too (MiniDumpWithHandleData names files under the profile).
-        const bool dump = f.name.size() >= 4 && _wcsicmp(f.name.c_str() + f.name.size() - 4, L".dmp") == 0;
-        data = redact_identity(std::move(data), who, dump);
+        const auto ends = [&](const wchar_t* ext) {
+            return f.name.size() >= 4 && _wcsicmp(f.name.c_str() + f.name.size() - 4, ext) == 0;
+        };
+        const bool binary = ends(L".dmp") || ends(L".png");
+        if (!binary)
+            for (std::string& name : game_log_names(data))
+                if (std::find(learned.begin(), learned.end(), name) == learned.end()) {
+                    everyone.names.push_back(widen(name));
+                    learned.push_back(std::move(name));
+                }
+        read.push_back({&f, std::move(data), binary});
+    }
+    std::string out, directory;
+    uint32_t entries = 0;
+    for (Entry& e : read) {
+        const ReportFile& f = *e.file;
+        std::string data = std::move(e.data);
+        // Every entry, whatever made it: the hang dumps too (MiniDumpWithHandleData names files under the profile),
+        // and the game's own output (openxr-loader.log) through the game log rules.
+        if (!e.binary) data = redact_game_log(std::move(data), learned);
+        data = redact_identity(std::move(data), everyone, e.binary);
         if (out.size() + data.size() > 0xffffffffull - (1u << 20))
             return L"too large for a zip";
         const std::string name = utf8(f.name);
