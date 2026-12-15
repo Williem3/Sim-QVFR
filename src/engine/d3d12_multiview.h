@@ -173,6 +173,7 @@ enum Count : uint32_t {
     kPerEyeDoubled,
     kPerEyeWaiting,
     kPerEyeTwins,
+    kSliceResolves,  // F1b (post): resolves between two room textures made for slice 1 too
     kCounts
 };
 uint64_t count(Count which);

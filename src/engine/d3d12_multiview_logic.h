@@ -491,6 +491,7 @@ struct PassTally {
     uint32_t unrecorded = 0;   // a table slot whose view we never saw made (or saw only in a heap we can't follow)
     uint32_t unbounded = 0;    // a bound table past 64 descriptors (bindless): not read
     uint32_t badView = 0;      // a room view of a kind we can't make slice 1's of
+    uint32_t noTail = 0;       // a table to remake in a heap without our tail (a library's own: NGX's, a UI's)
     bool rootUav = false;      // a root UAV (a buffer written)
     bool otherTarget = false;  // a render target or depth that isn't a room texture
     bool roomTarget = false;   // a room render target bound (draws)
@@ -505,6 +506,7 @@ enum class PostVerdict {
     kBadView,       // a room view that isn't a TEXTURE2D(MS) one
     kNoRoomRead,    // reads no room texture and no veil through its tables (a bindless pass: per-eye territory)
     kDepthBound,    // a room depth bound: a scene draw, not a post (stage 2's)
+    kNoTail,        // a table to remake in a heap without our tail: its room outputs' slice 1 stays as it was
 };
 inline PostVerdict post_verdict(const PassTally& t, bool dispatch) {
     if (t.rootUav) return PostVerdict::kRootUav;
@@ -512,6 +514,7 @@ inline PostVerdict post_verdict(const PassTally& t, bool dispatch) {
     if (!dispatch && t.roomDepth) return PostVerdict::kDepthBound;
     if (dispatch ? !t.roomUav : !t.roomTarget) return PostVerdict::kNoRoomOutput;
     if (t.unrecorded) return PostVerdict::kUnrecorded;
+    if (t.noTail) return PostVerdict::kNoTail;
     if (t.badView) return PostVerdict::kBadView;
     if (!t.roomSrv && !t.veils && !(dispatch && t.roomUav)) return PostVerdict::kNoRoomRead;
     return PostVerdict::kDouble;
@@ -534,6 +537,9 @@ inline const char* post_verdict_name(PostVerdict v) {
             return "reads no room texture through its tables (kept single)";
         case PostVerdict::kDepthBound:
             return "a room depth bound: a scene draw, not a post (stage 2's)";
+        case PostVerdict::kNoTail:
+            return "its tables are in a heap without our tail (a library's own, e.g. NGX's): kept single, its room "
+                   "outputs' slice 1 stays as it was";
     }
     return "?";
 }

@@ -95,6 +95,7 @@ size_t simqvfr_slot_SetComputeRootShaderResourceView(void);
 size_t simqvfr_slot_SetComputeRootUnorderedAccessView(void);
 size_t simqvfr_slot_SetGraphicsRootUnorderedAccessView(void);
 size_t simqvfr_slot_CreateConstantBufferView(void);
+size_t simqvfr_slot_ResolveSubresource(void);
 }
 
 namespace simqvfr::mv12 {
@@ -153,7 +154,8 @@ enum Said {
     kSayDrained,
     kSayRect,
     kSayPerEyeTwin,
-    kSayPerEye
+    kSayPerEye,
+    kSayResolve
 };
 
 struct Room {
@@ -2665,6 +2667,34 @@ UINT heap_limit(ID3D12Device* d) {
         most = o19.MaxViewDescriptorHeapSize;
     return most;
 }
+// F1b (post): a resolve of a multisampled room texture into another room texture (the game's MSAA resolve of its scene
+// colour before its post) resolves slice 1 too, so the post made on slice 1 reads the focus views resolved.
+using ResolveFn = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, UINT, ID3D12Resource*, UINT, DXGI_FORMAT);
+ResolveFn resolveOriginal;
+void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID3D12Resource* src, UINT srcSub,
+                                   DXGI_FORMAT format) {
+    if (ownCalls || passing) return resolveOriginal(l, dst, dstSub, src, srcSub, format);
+    {
+        Passing p;  // (a wrapping layer's own hook below ours passes it through)
+        resolveOriginal(l, dst, dstSub, src, srcSub, format);
+    }
+    Room rd{}, rs{};
+    if (!(opts.stages & kStagePost) || !is_active() || !room_of(dst, &rd) || !room_of(src, &rs) || dstSub >= rd.mips ||
+        srcSub >= rs.mips)
+        return;
+    {
+        Own own;
+        resolveOriginal(l, dst, subresource(dstSub, 1, 0, rd.mips, 2), src, subresource(srcSub, 1, 0, rs.mips, 2),
+                        format);
+    }
+    bump(kSliceResolves);
+    if (say(kSayResolve, 2))
+        logf(
+            "d3d12 multiview: post: a resolve of room texture %p into room texture %p (%u samples, fmt %d) made for "
+            "slice 1 too",
+            static_cast<void*>(src), static_cast<void*>(dst), rs.samples, static_cast<int>(format));
+}
+
 HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid, void** out) {
     const bool follow = recording.load(std::memory_order_relaxed) && !ownCalls && desc &&
                         desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && riid == __uuidof(ID3D12DescriptorHeap);
@@ -3711,7 +3741,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         }
         if (swap) {
             if (nUses == 8 || !heap || !heap->tail) {
-                ++t.unrecorded;  // (no tail in that heap: nowhere to remake it)
+                ++(heap && !heap->tail ? t.noTail : t.unrecorded);  // (nowhere to remake it)
                 continue;
             }
             uses[nUses++] = {i, base, heap};
@@ -4207,7 +4237,9 @@ bool early(const Options& o) {
             vtable_hook(list, simqvfr_slot_SetComputeRootUnorderedAccessView(), &computeUavHook, &computeUavOriginal) &&
             vtable_hook(list, simqvfr_slot_SetGraphicsRootUnorderedAccessView(), &gfxUavHook, &gfxUavOriginal) &&
             vtable_hook(dev, simqvfr_slot_CreateConstantBufferView(), &cbvHook, &cbvOriginal) &&
-            vtable_hook(dev, simqvfr_slot_CreateDescriptorHeap(), &heapHook, &heapOriginal);
+            vtable_hook(dev, simqvfr_slot_CreateDescriptorHeap(), &heapHook, &heapOriginal) &&
+            (!(opts.stages & kStagePost) ||
+             vtable_hook(list, simqvfr_slot_ResolveSubresource(), &resolveHook, &resolveOriginal));
         recording.store(tablesOk);
         logf("d3d12 multiview: tables: %s", tablesOk
                                                 ? "their hooks in (dispatches, tables, root arguments, views, heaps)"

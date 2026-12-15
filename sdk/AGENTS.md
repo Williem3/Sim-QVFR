@@ -281,7 +281,9 @@ pass and switches them in. What each side does:
   heap limit). A **veil** (a texture the atlas's size over 2^k each way: bloom, blur levels made from the eyes) is
   resampled per focus box into a texture of ours just before the doubled pass reads it. A dispatch's groups are cut
   with its compute shader's numthreads, read from its PSV0 part (validator 1.6 on: an older shader's dispatches stay
-  single), and a dispatch that covers one eye stays single. With the stage, `debug_image` answers slice 1 of the game's
+  single), and a dispatch that covers one eye stays single; a pass whose tables are in another heap (a library's own,
+  NGX's) stays single and its room outputs' slice 1 is left as it was. A `ResolveSubresource` between two room textures
+  (the game's MSAA resolve) resolves slice 1 too (`SQVFR_MV12_SLICE_RESOLVES`). With the stage, `debug_image` answers slice 1 of the game's
   final room output (last frame's last doubled pass's output, copied as each frame's doubled pass into it ends) as it
   is, no tonemap (`debugImage` 1 keeps the scene-colour debug view). The core records every CBV/SRV/UAV view and
   descriptor copy the game makes, and its compute root arguments (put back after its own dispatch) once a stage or the

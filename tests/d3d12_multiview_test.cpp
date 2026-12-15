@@ -396,10 +396,13 @@ void post_logic_checks() {
     none.roomTarget = true;
     mv::PassTally rw;
     rw.roomUav = 2;
+    mv::PassTally lib = t;
+    lib.noTail = 1;  // (a library's own heap, NGX's: its dispatches can't be remade)
     check(d1 && mv::post_verdict(h, true) == mv::PostVerdict::kOtherOutput &&
               mv::post_verdict(sc, false) == mv::PostVerdict::kDepthBound &&
               mv::post_verdict(none, false) == mv::PostVerdict::kNoRoomRead &&
-              mv::post_verdict(rw, true) == mv::PostVerdict::kDouble,
+              mv::post_verdict(rw, true) == mv::PostVerdict::kDouble &&
+              mv::post_verdict(lib, false) == mv::PostVerdict::kNoTail,
           "post: verdicts (a post doubled; a histogram, a scene draw, a pass reading no room kept single)");
     // A full-screen draw's place: the whole atlas scissored to both focus views; the right eye's moved over its own.
     mv::Geometry g;
@@ -1400,6 +1403,63 @@ RWTexture2D<float4> dst : register(u0);
             check(resolved, what);
             std::printf("d3d12 multiview gate F1b msaa: resolved=%d differ=%d lit=%d -> %s\n", answered ? 1 : 0, differ,
                         lit, resolved ? "PASS" : "CHECK (see the FAIL lines)");
+            // F1b post: the game's own resolve of its multisampled scene into a room texture resolves slice 1 too
+            // (the post made on slice 1 reads it). Control: the stage off leaves slice 1 as cleared.
+            {
+                ComPtr<ID3D12Resource> resolved1;
+                D3D12_RESOURCE_DESC sd = colour->GetDesc();
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &sd, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                  nullptr, IID_PPV_ARGS(&resolved1));
+                ComPtr<ID3D12DescriptorHeap> rh;
+                D3D12_DESCRIPTOR_HEAP_DESC rhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                r.device->CreateDescriptorHeap(&rhd, IID_PPV_ARGS(&rh));
+                r.device->CreateRenderTargetView(resolved1.Get(), &rv, rh->GetCPUDescriptorHandleForHeapStart());
+                auto resolveRecord = [&]() {
+                    msRecord();
+                    r.allocator->Reset();
+                    r.list->Reset(r.allocator.Get(), nullptr);
+                    const float clear[4] = {-1, -1, -1, -1};
+                    const D3D12_CPU_DESCRIPTOR_HANDLE h = rh->GetCPUDescriptorHandleForHeapStart();
+                    r.list->ClearRenderTargetView(h, clear, 0, nullptr);
+                    D3D12_RESOURCE_BARRIER rb[2] = {};
+                    rb[0].Transition = {msColour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
+                    rb[1].Transition = {resolved1.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST};
+                    r.list->ResourceBarrier(2, rb);
+                    r.list->ResolveSubresource(resolved1.Get(), 0, msColour.Get(), 0, DXGI_FORMAT_R32G32B32A32_FLOAT);
+                    for (auto& x : rb) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                    r.list->ResourceBarrier(2, rb);
+                    r.list->Close();
+                    ID3D12CommandList* lists[] = {r.list.Get()};
+                    r.queue->ExecuteCommandLists(1, lists);
+                    r.wait();
+                    const std::vector<float> got = read_slice(r, resolved1.Get(), 1);
+                    int off = 0;  // the inside of the focus views must match the single-sample draw (edges may not)
+                    for (UINT y = 0; y < used.focusH; ++y)
+                        for (UINT x = 0; x < 2 * used.focusW; ++x) {
+                            const size_t i = (y * kAtlasW + x) * 4;
+                            off += close_to(got[i], focus[i], 1e-3) ? 0 : 1;
+                        }
+                    return off;
+                };
+                mv::set_stages(mv::kStagePost, true);
+                const uint64_t resolves0 = mv::count(mv::kSliceResolves);
+                const int offOn = resolveRecord();
+                const bool resolvesOk =
+                    offOn <= lit / 4 && mv::count(mv::kSliceResolves) == resolves0 + 1 && errors("room resolve") == 0;
+                mv::set_stages(0, true);
+                const int offOff = resolveRecord();
+                std::snprintf(what, sizeof(what),
+                              "post: a resolve between two room textures resolves slice 1 too (%d of %d lit pixels "
+                              "differ, edges)",
+                              offOn, lit);
+                check(resolvesOk, what);
+                std::printf("d3d12 multiview gate F1b resolve: differ=%d lit=%d -> %s\n", offOn, lit,
+                            resolvesOk ? "PASS" : "CHECK (see the FAIL lines)");
+                std::printf("d3d12 multiview gate F1b resolve control: stage off, differ=%d -> %s\n", offOff,
+                            offOff > lit / 4 ? "FAIL as it must" : "CHECK (the control passed)");
+            }
             mv::frame_from(g, 1.0, 0);
         }
     }

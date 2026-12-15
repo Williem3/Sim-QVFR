@@ -601,7 +601,10 @@ enum {
      * view, per-eye draws still waiting for (or refused) their per-eye twin, per-eye twins made. */
     SQVFR_MV12_PER_EYE_DOUBLED = 38,
     SQVFR_MV12_PER_EYE_WAITING = 39,
-    SQVFR_MV12_PER_EYE_TWINS = 40
+    SQVFR_MV12_PER_EYE_TWINS = 40,
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_POST: resolves between two room textures made for slice 1
+     * too (the game's MSAA resolve before its post). */
+    SQVFR_MV12_SLICE_RESOLVES = 41
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
