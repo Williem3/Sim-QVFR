@@ -1,0 +1,75 @@
+# Takes log zips off issues: an issue's logs can name the player (SteamID, Steam or driver name), and issues are
+# public. When an issue closes, its zips go. By hand (Actions > Strip issue zips > Run workflow): a sweep over the
+# closed issues, the open ones, or a list, as a dry run first.
+#
+# A link is replaced by a short note; a comment that held nothing but zips is deleted (its edit history goes with it).
+# Not possible from here: the uploaded file stays at its user-attachments URL, and an edited issue body keeps the old
+# text in its edit history (delete that revision in the web UI); GitHub Support purges the files.
+#
+# Logic and offline check: .github/zip-cleanup/strip-zips.js, node .github/zip-cleanup/test-strip-zips.js
+# Workflows on issue events run from the default branch, so the on-close part works once this is on main.
+name: Strip issue zips
+
+on:
+  issues:
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      state:
+        description: 'Which issues: closed, open or all (ignored when numbers are given)'
+        default: 'closed'
+      numbers:
+        description: 'Only these issues, e.g. "17, 32, 37" (empty: all issues in the state above)'
+        default: ''
+      skip:
+        description: 'Leave these issues alone, e.g. "99, 104"'
+        default: ''
+      delete_zip_only_comments:
+        description: 'Delete comments that held nothing but zips (removes their edit history too)'
+        type: boolean
+        default: true
+      dry_run:
+        description: 'Only report, change nothing'
+        type: boolean
+        default: true
+
+permissions:
+  issues: write
+  contents: read
+
+concurrency:
+  group: strip-issue-zips-${{ github.event.issue.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  strip:
+    # Not on pull requests (closing a PR is an issues event only for issues, but be explicit).
+    if: github.event_name == 'workflow_dispatch' || !github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/zip-cleanup
+          persist-credentials: false
+
+      - name: Strip zips
+        uses: actions/github-script@v7
+        env:
+          STATE: ${{ github.event.inputs.state || 'closed' }}
+          NUMBERS: ${{ github.event.inputs.numbers || '' }}
+          SKIP: ${{ github.event.inputs.skip || '' }}
+          DELETE_ZIP_ONLY: ${{ github.event.inputs.delete_zip_only_comments || 'true' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        with:
+          script: |
+            const z = require(`${process.env.GITHUB_WORKSPACE}/.github/zip-cleanup/strip-zips.js`);
+            const options = { github, context, core, dryRun: process.env.DRY_RUN === 'true',
+                              deleteZipOnly: process.env.DELETE_ZIP_ONLY === 'true' };
+            if (context.eventName === 'issues') {
+              await z.sweep({ ...options, numbers: [context.payload.issue.number] });
+            } else {
+              await z.sweep({ ...options, state: process.env.STATE, numbers: z.numberList(process.env.NUMBERS),
+                              skip: z.numberList(process.env.SKIP) });
+            }
