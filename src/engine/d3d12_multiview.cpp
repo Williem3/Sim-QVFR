@@ -216,7 +216,74 @@ std::atomic<bool> geometryKnown{false};
 SRWLOCK geometryLock = SRWLOCK_INIT;
 Geometry geometry;  // under geometryLock
 std::atomic<uint64_t> frames{0};
-std::atomic<ULONGLONG> sessionTick{0}, firstFrameTick{0};
+std::atomic<ULONGLONG> sessionTick{0}, firstFrameTick{0}, hooksTick{0};
+
+// ---- our hooks' own time on the game's threads, until the first frame (the launch: the game makes its pipelines) ----
+
+struct HookStats {
+    std::atomic<uint64_t> calls{0}, ours{0}, d3d12{0}, slowest{0}, threads{0};  // (QPC ticks)
+};
+HookStats hookStats[kHookKinds];
+std::atomic<bool> timingAlways{false};
+thread_local uint32_t timedKinds = 0;  // the kinds this thread was counted in (threads per kind)
+int64_t ticks() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+double ms(uint64_t t) {
+    static const double perMs = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return static_cast<double>(f.QuadPart) / 1000.0;
+    }();
+    return static_cast<double>(t) / perMs;
+}
+// One hook call: its whole time, less what d3d12() wrapped (the call into D3D12 it passes on), is ours. Our own calls
+// (Own) aren't counted again; after the first frame nothing is timed.
+class HookClock {
+  public:
+    explicit HookClock(HookKind kind)
+        : kind_(kind),
+          on_(!ownCalls &&
+              (frames.load(std::memory_order_relaxed) == 0 || timingAlways.load(std::memory_order_relaxed))),
+          start_(on_ ? ticks() : 0) {}
+    ~HookClock() {
+        if (!on_) return;
+        const int64_t total = ticks() - start_;
+        const uint64_t ours = static_cast<uint64_t>(std::max<int64_t>(0, total - inD3d12_));
+        HookStats& s = hookStats[kind_];
+        s.calls.fetch_add(1, std::memory_order_relaxed);
+        s.ours.fetch_add(ours, std::memory_order_relaxed);
+        s.d3d12.fetch_add(static_cast<uint64_t>(inD3d12_), std::memory_order_relaxed);
+        uint64_t slowest = s.slowest.load(std::memory_order_relaxed);
+        while (ours > slowest && !s.slowest.compare_exchange_weak(slowest, ours, std::memory_order_relaxed)) {
+        }
+        if (!(timedKinds & (1u << kind_))) {
+            timedKinds |= 1u << kind_;
+            s.threads.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    template <typename Call>
+    decltype(auto) d3d12(Call&& call) {
+        struct Add {
+            HookClock* clock;
+            int64_t at;
+            ~Add() {
+                if (clock->on_) clock->inD3d12_ += ticks() - at;
+            }
+        } add{this, on_ ? ticks() : 0};
+        return call();
+    }
+    HookClock(const HookClock&) = delete;
+    HookClock& operator=(const HookClock&) = delete;
+
+  private:
+    HookKind kind_;
+    bool on_;
+    int64_t start_;
+    int64_t inD3d12_ = 0;
+};
 
 bool ensure_constants(ID3D12Device* d) {
     if (constantsVa.load(std::memory_order_acquire)) return true;
@@ -649,37 +716,42 @@ HRESULT make_resource(const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller
 HRESULT STDMETHODCALLTYPE committedHook(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
                                         const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s,
                                         const D3D12_CLEAR_VALUE* cv, REFIID riid, void** out) {
+    HookClock clock(kHookResources);
     return make_resource(desc, hf, _ReturnAddress(), out, "committed", [&](const D3D12_RESOURCE_DESC* x) {
-        return committedOriginal(d, hp, hf, x, s, cv, riid, out);
+        return clock.d3d12([&] { return committedOriginal(d, hp, hf, x, s, cv, riid, out); });
     });
 }
 HRESULT STDMETHODCALLTYPE committed1Hook(ID3D12Device4* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
                                          const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s,
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, REFIID riid,
                                          void** out) {
+    HookClock clock(kHookResources);
     return make_resource(desc, hf, _ReturnAddress(), out, "committed1", [&](const D3D12_RESOURCE_DESC* x) {
-        return committed1Original(d, hp, hf, x, s, cv, ps, riid, out);
+        return clock.d3d12([&] { return committed1Original(d, hp, hf, x, s, cv, ps, riid, out); });
     });
 }
 HRESULT STDMETHODCALLTYPE committed2Hook(ID3D12Device8* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
                                          const D3D12_RESOURCE_DESC1* desc, D3D12_RESOURCE_STATES s,
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, REFIID riid,
                                          void** out) {
+    HookClock clock(kHookResources);
     return make_resource(desc, hf, _ReturnAddress(), out, "committed2", [&](const D3D12_RESOURCE_DESC1* x) {
-        return committed2Original(d, hp, hf, x, s, cv, ps, riid, out);
+        return clock.d3d12([&] { return committed2Original(d, hp, hf, x, s, cv, ps, riid, out); });
     });
 }
 HRESULT STDMETHODCALLTYPE committed3Hook(ID3D12Device10* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
                                          const D3D12_RESOURCE_DESC1* desc, D3D12_BARRIER_LAYOUT layout,
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, UINT32 nf,
                                          const DXGI_FORMAT* formats, REFIID riid, void** out) {
+    HookClock clock(kHookResources);
     return make_resource(desc, hf, _ReturnAddress(), out, "committed3", [&](const D3D12_RESOURCE_DESC1* x) {
-        return committed3Original(d, hp, hf, x, layout, cv, ps, nf, formats, riid, out);
+        return clock.d3d12([&] { return committed3Original(d, hp, hf, x, layout, cv, ps, nf, formats, riid, out); });
     });
 }
 HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 offset, const D3D12_RESOURCE_DESC* desc,
                                      D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* cv, REFIID riid, void** out) {
-    const HRESULT hr = placedOriginal(d, heap, offset, desc, s, cv, riid, out);
+    HookClock clock(kHookResources);
+    const HRESULT hr = clock.d3d12([&] { return placedOriginal(d, heap, offset, desc, s, cv, riid, out); });
     if (SUCCEEDED(hr) && out) forget_address(*out);
     if (SUCCEEDED(hr) && room_wanted(desc, D3D12_HEAP_FLAG_NONE, _ReturnAddress()) && say(kSayPlaced, 8))
         logf(
@@ -694,6 +766,7 @@ HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 o
 // D3D12's default view of a 2-layer texture would be an array of both.
 void STDMETHODCALLTYPE srvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    HookClock clock(kHookViews);
     Room room;
     if (!desc && !ownCalls && room_of(r, &room)) {
         D3D12_SHADER_RESOURCE_VIEW_DESC s{};
@@ -711,6 +784,7 @@ void STDMETHODCALLTYPE srvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_S
 }
 void STDMETHODCALLTYPE uavHook(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* counter,
                                const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    HookClock clock(kHookViews);
     Room room;
     if (!desc && !ownCalls && room_of(r, &room)) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
@@ -843,6 +917,7 @@ bool view_of(D3D12_CPU_DESCRIPTOR_HANDLE h, View& out) {
 
 void STDMETHODCALLTYPE rtvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
                                D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    HookClock clock(kHookViews);
     Room room;
     if (ownCalls) return rtvOriginal(d, r, desc, h);
     if (!room_of(r, &room)) {
@@ -867,6 +942,7 @@ void STDMETHODCALLTYPE rtvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_R
 }
 void STDMETHODCALLTYPE dsvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    HookClock clock(kHookViews);
     Room room;
     if (ownCalls) return dsvOriginal(d, r, desc, h);
     if (!room_of(r, &room)) {
@@ -894,6 +970,7 @@ void STDMETHODCALLTYPE dsvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_D
 void STDMETHODCALLTYPE copyDescriptorsHook(ID3D12Device* d, UINT nDst, const D3D12_CPU_DESCRIPTOR_HANDLE* dst,
                                            const UINT* dstSizes, UINT nSrc, const D3D12_CPU_DESCRIPTOR_HANDLE* src,
                                            const UINT* srcSizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    HookClock clock(kHookViews);
     copyDescriptorsOriginal(d, nDst, dst, dstSizes, nSrc, src, srcSizes, type);
     if (ownCalls || (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) || !dst) return;
     const UINT step = d->GetDescriptorHandleIncrementSize(type);
@@ -902,6 +979,7 @@ void STDMETHODCALLTYPE copyDescriptorsHook(ID3D12Device* d, UINT nDst, const D3D
 }
 void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIPTOR_HANDLE dst,
                                       D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    HookClock clock(kHookViews);
     copySimpleOriginal(d, n, dst, src, type);
     if (ownCalls || (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)) return;
     forget_views(dst.ptr, dst.ptr + static_cast<SIZE_T>(n) * d->GetDescriptorHandleIncrementSize(type));
@@ -910,8 +988,9 @@ void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIP
 // ---- root signatures ----
 
 HRESULT STDMETHODCALLTYPE rootHook(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REFIID riid, void** out) {
+    HookClock clock(kHookRoots);
     if (ownCalls || !hooked.load(std::memory_order_relaxed) || failed.load() || !opts.root) {
-        const HRESULT hr = rootOriginal(d, node, blob, size, riid, out);
+        const HRESULT hr = clock.d3d12([&] { return rootOriginal(d, node, blob, size, riid, out); });
         if (!ownCalls && SUCCEEDED(hr) && out &&
             *out) {  // (an address a root signature of ours had: not ours any more)
             AcquireSRWLockExclusive(&rootLock);
@@ -925,13 +1004,13 @@ HRESULT STDMETHODCALLTYPE rootHook(ID3D12Device* d, UINT node, const void* blob,
     std::string why;
     HRESULT hr = E_FAIL;
     const bool ok = append_root_cbv(blob, size, opts.reg, opts.space, appended, index, why) && ensure_constants(d);
-    if (ok) hr = rootOriginal(d, node, appended.data(), appended.size(), riid, out);
+    if (ok) hr = clock.d3d12([&] { return rootOriginal(d, node, appended.data(), appended.size(), riid, out); });
     if (!ok || FAILED(hr)) {
         bump(kRootsRefused);
         if (say(kSayRootRefused, 16))
             logf("d3d12 multiview: a root signature left as made (%s): its pipelines get no twin",
                  !ok ? (why.empty() ? "no constants buffer" : why.c_str()) : "D3D12 refused it with our parameter");
-        hr = rootOriginal(d, node, blob, size, riid, out);
+        hr = clock.d3d12([&] { return rootOriginal(d, node, blob, size, riid, out); });
         if (SUCCEEDED(hr) && out && *out) {
             AcquireSRWLockExclusive(&rootLock);
             roots.erase(static_cast<ID3D12RootSignature*>(*out));
@@ -1165,7 +1244,8 @@ void cached_blob(size_t bytes, HRESULT hr) {
 
 HRESULT STDMETHODCALLTYPE gfxPsoHook(ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid,
                                      void** out) {
-    const HRESULT hr = gfxPsoOriginal(d, desc, riid, out);
+    HookClock clock(kHookPipelines);
+    const HRESULT hr = clock.d3d12([&] { return gfxPsoOriginal(d, desc, riid, out); });
     if (SUCCEEDED(hr) && !ownCalls) bump(kPipelinesMade);
     if (desc && !ownCalls) cached_blob(desc->CachedPSO.CachedBlobSizeInBytes, hr);
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState)) {
@@ -1176,13 +1256,15 @@ HRESULT STDMETHODCALLTYPE gfxPsoHook(ID3D12Device* d, const D3D12_GRAPHICS_PIPEL
 }
 HRESULT STDMETHODCALLTYPE computePsoHook(ID3D12Device* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid,
                                          void** out) {
-    const HRESULT hr = computePsoOriginal(d, desc, riid, out);
+    HookClock clock(kHookPipelines);
+    const HRESULT hr = clock.d3d12([&] { return computePsoOriginal(d, desc, riid, out); });
     if (SUCCEEDED(hr) && out && *out && !ownCalls) erase_twin(static_cast<ID3D12PipelineState*>(*out), 0);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE streamPsoHook(ID3D12Device2* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid,
                                         void** out) {
-    const HRESULT hr = streamPsoOriginal(d, desc, riid, out);
+    HookClock clock(kHookPipelines);
+    const HRESULT hr = clock.d3d12([&] { return streamPsoOriginal(d, desc, riid, out); });
     if (SUCCEEDED(hr) && !ownCalls) bump(kPipelinesMade);
     if (desc && !ownCalls) {
         StreamCopy look;
@@ -1196,7 +1278,8 @@ HRESULT STDMETHODCALLTYPE streamPsoHook(ID3D12Device2* d, const D3D12_PIPELINE_S
 }
 HRESULT STDMETHODCALLTYPE libGfxHook(ID3D12PipelineLibrary* lib, LPCWSTR name,
                                      const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** out) {
-    const HRESULT hr = libGfxOriginal(lib, name, desc, riid, out);
+    HookClock clock(kHookPipelines);
+    const HRESULT hr = clock.d3d12([&] { return libGfxOriginal(lib, name, desc, riid, out); });
     library_load(hr, name);
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState)) {
         ComPtr<ID3D12Device> d;
@@ -1209,13 +1292,15 @@ HRESULT STDMETHODCALLTYPE libGfxHook(ID3D12PipelineLibrary* lib, LPCWSTR name,
 }
 HRESULT STDMETHODCALLTYPE libComputeHook(ID3D12PipelineLibrary* lib, LPCWSTR name,
                                          const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** out) {
-    const HRESULT hr = libComputeOriginal(lib, name, desc, riid, out);
+    HookClock clock(kHookPipelines);
+    const HRESULT hr = clock.d3d12([&] { return libComputeOriginal(lib, name, desc, riid, out); });
     if (SUCCEEDED(hr) && out && *out && !ownCalls) erase_twin(static_cast<ID3D12PipelineState*>(*out), 0);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE libStreamHook(ID3D12PipelineLibrary1* lib, LPCWSTR name,
                                         const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** out) {
-    const HRESULT hr = libStreamOriginal(lib, name, desc, riid, out);
+    HookClock clock(kHookPipelines);
+    const HRESULT hr = clock.d3d12([&] { return libStreamOriginal(lib, name, desc, riid, out); });
     library_load(hr, name);
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState)) {
         ComPtr<ID3D12Device> d;
@@ -1284,6 +1369,7 @@ void new_list(List* l, ID3D12PipelineState* initial) {
 
 HRESULT STDMETHODCALLTYPE createListHook(ID3D12Device* d, UINT mask, D3D12_COMMAND_LIST_TYPE type,
                                          ID3D12CommandAllocator* a, ID3D12PipelineState* p, REFIID riid, void** out) {
+    HookClock clock(kHookLists);
     const HRESULT hr = createListOriginal(d, mask, type, a, p, riid, out);
     if (SUCCEEDED(hr) && out && *out && !ownCalls) {
         ComPtr<List> l;  // (the state is keyed by the graphics list interface the hooks see)
@@ -1293,6 +1379,7 @@ HRESULT STDMETHODCALLTYPE createListHook(ID3D12Device* d, UINT mask, D3D12_COMMA
 }
 HRESULT STDMETHODCALLTYPE createList1Hook(ID3D12Device4* d, UINT mask, D3D12_COMMAND_LIST_TYPE type,
                                           D3D12_COMMAND_LIST_FLAGS f, REFIID riid, void** out) {
+    HookClock clock(kHookLists);
     const HRESULT hr = createList1Original(d, mask, type, f, riid, out);
     if (SUCCEEDED(hr) && out && *out && !ownCalls) {
         ComPtr<List> l;
@@ -1301,11 +1388,13 @@ HRESULT STDMETHODCALLTYPE createList1Hook(ID3D12Device4* d, UINT mask, D3D12_COM
     return hr;
 }
 HRESULT STDMETHODCALLTYPE resetHook(List* l, ID3D12CommandAllocator* a, ID3D12PipelineState* p) {
+    HookClock clock(kHookLists);
     if (!ownCalls) new_list(l, p);  // (the game's own pipeline: a twin is chosen at a draw)
     return resetOriginal(l, a, p);
 }
 
 void STDMETHODCALLTYPE psoHook(List* l, ID3D12PipelineState* p) {
+    HookClock clock(kHookLists);
     if (!ownCalls) {
         ListState& s = state_of(l);
         s.gamePso = p;
@@ -1314,6 +1403,7 @@ void STDMETHODCALLTYPE psoHook(List* l, ID3D12PipelineState* p) {
 }
 
 void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
+    HookClock clock(kHookLists);
     rootSigOriginal(l, r);
     if (ownCalls) return;
     ListState& s = state_of(l);
@@ -1455,6 +1545,7 @@ void set_four(List* l, ListState& s) {
 }
 
 void STDMETHODCALLTYPE viewportsHook(List* l, UINT n, const D3D12_VIEWPORT* v) {
+    HookClock clock(kHookLists);
     if (ownCalls) return viewportsOriginal(l, n, v);
     ListState& s = state_of(l);
     s.stereo = is_active() && opts.bind && opts.rooms && geometryKnown.load(std::memory_order_acquire) &&
@@ -1467,6 +1558,7 @@ void STDMETHODCALLTYPE viewportsHook(List* l, UINT n, const D3D12_VIEWPORT* v) {
 }
 
 void STDMETHODCALLTYPE scissorsHook(List* l, UINT n, const D3D12_RECT* r) {
+    HookClock clock(kHookLists);
     if (ownCalls) return scissorsOriginal(l, n, r);
     ListState& s = state_of(l);
     if (n == 2 && r) {
@@ -1484,6 +1576,7 @@ void finish_pass(List* l, ListState& s);  // (the debug compose, below)
 
 void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
                               const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
+    HookClock clock(kHookLists);
     if (ownCalls) return omOriginal(l, n, rts, single, ds);
     ListState& s = state_of(l);
     finish_pass(l, s);
@@ -1540,6 +1633,7 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
 
 void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, const FLOAT c[4], UINT n,
                                     const D3D12_RECT* r) {
+    HookClock clock(kHookLists);
     clearRtvOriginal(l, h, c, n, r);
     View v;
     if (!ownCalls && is_active() && view_of(h, v) && !v.depth) {
@@ -1549,6 +1643,7 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
 }
 void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f, FLOAT depth,
                                     UINT8 stencil, UINT n, const D3D12_RECT* r) {
+    HookClock clock(kHookLists);
     clearDsvOriginal(l, h, f, depth, stencil, n, r);
     View v;
     if (!ownCalls && is_active() && view_of(h, v) && v.depth) {
@@ -1587,6 +1682,7 @@ void eye_pass(List* l, const ListState& s) {  // the game's own pipeline and our
 }
 
 void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
+    HookClock clock(kHookLists);
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, i);
     drawOriginal(l, v, i, sv, si);
@@ -1598,6 +1694,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     if (say(kSayDoubled, 2)) log_line("d3d12 multiview: first stereo draw made twice (its focus pass into slice 1)");
 }
 void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv, UINT sinst) {
+    HookClock clock(kHookLists);
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, i);
     drawIndexedOriginal(l, c, i, si, bv, sinst);
@@ -1611,6 +1708,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
 }
 void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args,
                                     UINT64 argOffset, ID3D12Resource* count, UINT64 countOffset) {
+    HookClock clock(kHookLists);
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX);
     indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
@@ -1626,6 +1724,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
 }
 
 void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Resource* src) {
+    HookClock clock(kHookLists);
     if (ownCalls) return copyResourceOriginal(l, dst, src);
     Room ra, rb;
     const bool a = room_of(dst, &ra), b = room_of(src, &rb);
@@ -1751,6 +1850,7 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
 }
 
 void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
+    HookClock clock(kHookLists);
     if (ownCalls || !b || !n) return barrierOriginal(l, n, b);
     // Each transition of one subresource of a room texture (slice 0's, as the game knows it) mirrored to slice 1's same
     // mip: slice 1 follows slice 0's states. ALL_SUBRESOURCES covers both already.
@@ -1835,6 +1935,7 @@ void finish_pass(List* l, ListState& s) {
 }
 
 HRESULT STDMETHODCALLTYPE closeHook(List* l) {
+    HookClock clock(kHookLists);
     if (!ownCalls) finish_pass(l, state_of(l));
     return closeOriginal(l);
 }
@@ -1842,6 +1943,7 @@ HRESULT STDMETHODCALLTYPE closeHook(List* l) {
 // Enhanced barriers and render passes: slice 1's states can't be followed through them (the game names its own
 // subresource ranges and layouts). On a room texture: off for the session, as the game asks from here on.
 void STDMETHODCALLTYPE enhancedBarrierHook(ID3D12GraphicsCommandList7* l, UINT32 n, const D3D12_BARRIER_GROUP* groups) {
+    HookClock clock(kHookLists);
     if (!ownCalls && groups && !failed.load(std::memory_order_relaxed))
         for (UINT32 g = 0; g < n; ++g)
             if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE)
@@ -1856,6 +1958,7 @@ void STDMETHODCALLTYPE enhancedBarrierHook(ID3D12GraphicsCommandList7* l, UINT32
 void STDMETHODCALLTYPE renderPassHook(ID3D12GraphicsCommandList4* l, UINT n,
                                       const D3D12_RENDER_PASS_RENDER_TARGET_DESC* rts,
                                       const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds, D3D12_RENDER_PASS_FLAGS flags) {
+    HookClock clock(kHookLists);
     if (!ownCalls && !failed.load(std::memory_order_relaxed)) {
         View v;
         bool room = ds && view_of(ds->cpuDescriptor, v);
@@ -2022,15 +2125,7 @@ bool append_root_cbv(const void* blob, size_t size, uint32_t reg, uint32_t space
 }
 
 bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs) {
-    if (!vs.pShaderBytecode || vs.BytecodeLength < 64) return false;
-    const auto* p = static_cast<const char*>(vs.pShaderBytecode);
-    auto has = [&](const char* name) {
-        const size_t n = std::strlen(name);
-        for (size_t i = 0; i + n < vs.BytecodeLength; ++i)
-            if (p[i] == name[0] && std::memcmp(p + i, name, n) == 0 && p[i + n] == 0) return true;
-        return false;
-    };
-    return std::memcmp(p, "DXBC", 4) == 0 && has("SV_InstanceID") && has("SV_ViewportArrayIndex");
+    return stereo_signature(vs.pShaderBytecode, vs.BytecodeLength);
 }
 
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
@@ -2199,6 +2294,7 @@ bool early(const Options& o) {
         failed.store(true);
         return false;
     }
+    hooksTick.store(GetTickCount64());
     hooked.store(true);
     if (!opts.secondDraw || !opts.bind || opts.census)
         logf("d3d12 multiview: switches: second draw %s, room bound %s, census %s",
@@ -2248,6 +2344,44 @@ bool active() {
     return is_active();
 }
 
+// The launch cost of our hooks (HookClock), at the first frame: what they took on the game's threads, and what took the
+// time instead.
+void log_hook_times() {
+    const HookTime p = hook_time(kHookPipelines), r = hook_time(kHookRoots), res = hook_time(kHookResources),
+                   v = hook_time(kHookViews), l = hook_time(kHookLists);
+    const double ours = p.oursMs + r.oursMs + res.oursMs + v.oursMs + l.oursMs;
+    const ULONGLONG t0 = hooksTick.load();
+    const double wall = t0 ? static_cast<double>(GetTickCount64() - t0) : 0.0;
+    const LaunchVerdict verdict = launch_verdict(ours, p.d3d12Ms, wall);
+    const HookTime* most = &p;
+    const char* mostName = "pipelines";
+    for (const auto& [t, name] : {std::pair{&r, "root signatures"}, std::pair{&res, "resources"},
+                                  std::pair{&v, "views"}, std::pair{&l, "command lists"}})
+        if (t->oursMs > most->oursMs) most = t, mostName = name;
+    std::string why;
+    switch (verdict) {
+        case LaunchVerdict::kOurs:
+            why = std::string("ours delay it, ") + mostName + " the most";
+            break;
+        case LaunchVerdict::kPipelinesCompiled:
+            why = "not ours: the game's pipelines compiled in D3D12 (the driver)";
+            break;
+        default:
+            why = "not ours: the game's own loading";
+            break;
+    }
+    logf(
+        "d3d12 multiview: hooks before the first frame (%.1f s after they went in): ours at most %.0f ms on the game's "
+        "threads (%s); pipelines %llu on %llu thread(s), ours %.1f ms (slowest %.2f ms), D3D12's %.0f ms; root "
+        "signatures %llu, ours %.1f ms, D3D12's %.0f ms; resources %llu, ours %.1f ms, D3D12's %.0f ms; views %llu, "
+        "%.1f ms with D3D12's own; command lists %llu calls, %.1f ms with D3D12's own (times summed over threads)",
+        wall / 1000.0, ours, why.c_str(), static_cast<unsigned long long>(p.calls),
+        static_cast<unsigned long long>(p.threads), p.oursMs, p.slowestMs, p.d3d12Ms,
+        static_cast<unsigned long long>(r.calls), r.oursMs, r.d3d12Ms, static_cast<unsigned long long>(res.calls),
+        res.oursMs, res.d3d12Ms, static_cast<unsigned long long>(v.calls), v.oursMs,
+        static_cast<unsigned long long>(l.calls), l.oursMs);
+}
+
 void frame(const Geometry& g) {
     const uint64_t n = frames.fetch_add(1) + 1;
     if (n == 1) {
@@ -2271,6 +2405,7 @@ void frame(const Geometry& g) {
             static_cast<unsigned long long>(count(kCachedRefused)), opts.rooms ? "on" : "OFF",
             opts.root ? "on" : "OFF");
         firstFrameTick.store(GetTickCount64());
+        log_hook_times();
     }
     {  // the debug source for the frames from now on: last frame's most drawn first render target
         AcquireSRWLockExclusive(&tallyLock);
@@ -2489,6 +2624,21 @@ bool running() {
 }
 uint64_t count(Count which) {
     return which < kCounts ? counts[which].load(std::memory_order_relaxed) : 0;
+}
+
+HookTime hook_time(HookKind kind) {
+    HookTime t;
+    if (kind >= kHookKinds) return t;
+    const HookStats& s = hookStats[kind];
+    t.calls = s.calls.load(std::memory_order_relaxed);
+    t.threads = s.threads.load(std::memory_order_relaxed);
+    t.oursMs = ms(s.ours.load(std::memory_order_relaxed));
+    t.d3d12Ms = ms(s.d3d12.load(std::memory_order_relaxed));
+    t.slowestMs = ms(s.slowest.load(std::memory_order_relaxed));
+    return t;
+}
+void hook_timing(bool always) {
+    timingAlways.store(always);
 }
 
 }  // namespace simqvfr::mv12

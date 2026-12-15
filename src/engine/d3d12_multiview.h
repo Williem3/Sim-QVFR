@@ -111,6 +111,16 @@ enum Count : uint32_t {
 };
 uint64_t count(Count which);
 
+// Our hooks' time on the game's threads until the first frame (logged there), by kind. Pipelines, root signatures and
+// resources: ours apart from D3D12's (the call passed on); views and command lists: ours with D3D12's own (at most).
+enum HookKind : uint32_t { kHookPipelines, kHookRoots, kHookResources, kHookViews, kHookLists, kHookKinds };
+struct HookTime {
+    uint64_t calls = 0, threads = 0;
+    double oursMs = 0, d3d12Ms = 0, slowestMs = 0;
+};
+HookTime hook_time(HookKind kind);
+void hook_timing(bool always);  // timed after the first frame too (the tests)
+
 // ---- the pieces, for the tests ----
 
 // The root signature `blob` with one root CBV appended (b`reg` space`space`, visibility all). False with `why`: not

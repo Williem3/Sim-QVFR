@@ -178,6 +178,12 @@ void logic_checks() {
     const bool refused = !mv::copy_stream(bad.data(), bad.size(), c);
     check(refused && c.why.find("999") != std::string::npos,
           ("stream copy: an unknown subobject refuses: " + c.why).c_str());
+
+    // The launch verdict (F1a run 3's D launch: 32 s to the first frame, 1084 pipelines).
+    check(mv::launch_verdict(5000, 1000, 32000) == mv::LaunchVerdict::kOurs, "launch: ours past a tenth: ours");
+    check(mv::launch_verdict(50, 25000, 32000) == mv::LaunchVerdict::kPipelinesCompiled,
+          "launch: D3D12's pipeline time past half: compiled");
+    check(mv::launch_verdict(50, 1000, 32000) == mv::LaunchVerdict::kGameLoading, "launch: else the game's loading");
 }
 
 // ---- the root signature append ----
@@ -245,6 +251,66 @@ cbuffer Game : register(b0) { float4 shift; };
 float4 main(float2 p : POSITION) : SV_Position { return float4(p + shift.xy, 0.5, 1.0); })";
 constexpr char kPixel[] = R"(
 float4 main(float4 pos : SV_Position) : SV_Target { return float4(pos.xy, 0.0, 1.0); })";
+
+constexpr char kInstanceOnlyVs[] = R"(
+float4 main(float2 p : POSITION, uint id : SV_InstanceID) : SV_Position { return float4(p.x + id, p.y, 0.5, 1.0); })";
+
+// The stereo classifier reads the container's signature parts (it runs on the game's threads at every pipeline: no
+// compiler there), DXIL (ISG1/OSG1) and DXBC (ISGN/OSGN, from d3dcompiler_47 when Windows has it).
+void signature_checks() {
+    std::string err;
+    const std::vector<std::wstring> vs60{L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"};
+    const auto stereo = dxil::compile_hlsl(kStereoVs, vs60, &err);
+    const auto oneView = dxil::compile_hlsl(kOneViewVs, vs60, &err);
+    const auto instanceOnly = dxil::compile_hlsl(kInstanceOnlyVs, vs60, &err);
+    const auto pixel = dxil::compile_hlsl(kPixel, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+    auto is = [](const std::vector<uint8_t>& c) { return mv::stereo_signature(c.data(), c.size()); };
+    const bool dxilOk = !stereo.empty() && is(stereo) && !is(oneView) && !is(instanceOnly) && !is(pixel);
+    check(dxilOk, "signature: DXIL stereo VS yes; one-view VS, instance-only VS, pixel shader no");
+    // Damaged containers answer no (bounds-checked): cut short, a part offset past the end, its signature part renamed.
+    std::vector<uint8_t> cut(stereo.begin(), stereo.begin() + static_cast<ptrdiff_t>(stereo.size() / 3));
+    std::vector<uint8_t> wild = stereo, renamed = stereo;
+    if (wild.size() > 36) std::memset(wild.data() + 32, 0xff, 4);
+    for (size_t i = 0; i + 4 <= renamed.size(); ++i)
+        if (std::memcmp(renamed.data() + i, "ISG1", 4) == 0) std::memcpy(renamed.data() + i, "XSG1", 4);
+    const bool damaged = !is(cut) && !is(wild) && !is(renamed) && !mv::stereo_signature(nullptr, 100);
+    check(damaged, "signature: a cut, out-of-bounds or renamed container answers no");
+
+    // DXBC (SM5) signatures, through d3dcompiler_47 when Windows has it.
+    bool dxbcOk = true;
+    const char* dxbcNote = "d3dcompiler_47 not found: skipped";
+    using CompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR, UINT, UINT,
+                                       ID3DBlob**, ID3DBlob**);
+    if (HMODULE m = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        const auto compile = reinterpret_cast<CompileFn>(GetProcAddress(m, "D3DCompile"));
+        auto dxbc = [&](const char* src) {
+            ComPtr<ID3DBlob> code, errors;
+            if (!compile || FAILED(compile(src, std::strlen(src), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0,
+                                           &code, &errors)))
+                return std::vector<uint8_t>{};
+            const auto* b = static_cast<const uint8_t*>(code->GetBufferPointer());
+            return std::vector<uint8_t>(b, b + code->GetBufferSize());
+        };
+        const auto s5 = dxbc(kStereoVs), o5 = dxbc(kOneViewVs);
+        dxbcOk = !s5.empty() && !o5.empty() && is(s5) && !is(o5);
+        dxbcNote = "DXBC stereo VS yes, one-view VS no";
+    }
+    check(dxbcOk, (std::string("signature: ") + dxbcNote).c_str());
+    std::printf("d3d12 multiview gate F1a signature: dxil=%d damaged_no=%d dxbc=%d -> %s\n", dxilOk ? 1 : 0,
+                damaged ? 1 : 0, dxbcOk ? 1 : 0, dxilOk && damaged && dxbcOk ? "PASS" : "CHECK (see the FAIL lines)");
+    // Control: the old reading (the names anywhere in the container) also says yes for a container whose signature
+    // part was renamed: the classifier must not.
+    auto anywhere = [](const std::vector<uint8_t>& c, const char* name) {
+        const size_t n = std::strlen(name) + 1;
+        for (size_t i = 0; i + n <= c.size(); ++i)
+            if (std::memcmp(c.data() + i, name, n) == 0) return true;
+        return false;
+    };
+    const bool oldSays = anywhere(renamed, "SV_InstanceID") && anywhere(renamed, "SV_ViewportArrayIndex");
+    std::printf(
+        "d3d12 multiview gate F1a signature control: the names searched anywhere in a renamed container: %s -> %s\n",
+        oldSays ? "stereo" : "not stereo", oldSays ? "FAIL as it must" : "CHECK (the control didn't fail)");
+}
 
 constexpr uint32_t kEye = 64, kAtlasW = 2 * kEye;  // (a stereo pass is at least 64 pixels an eye)
 
@@ -756,6 +822,48 @@ bool service_checks() {
     depth.Reset();
     check(mv::count(mv::kRoomsDropped) == roomsBefore + 1, "lifetime: a released room texture's record goes with it");
     check(errors("lifetimes") == 0, "service: no debug layer error after the lifetime steps");
+
+    // The launch cost: a game's launch makes its pipelines through our hooks (ACE: 1084 before its first frame). Ours
+    // per pipeline, apart from D3D12's compile, timed as before a first frame.
+    {
+        const auto oneVs = dxil::compile_hlsl(kOneViewVs, {L"-T", L"vs_6_0", L"-E", L"main"}, &err);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC one = pd;
+        one.VS = {oneVs.data(), oneVs.size()};
+        constexpr int kOne = 300, kStereo = 30;
+        mv::hook_timing(true);
+        const mv::HookTime before = mv::hook_time(mv::kHookPipelines);
+        int made = 0;
+        for (int i = 0; i < kOne + kStereo; ++i) {
+            ComPtr<ID3D12PipelineState> made1;
+            made +=
+                SUCCEEDED(r.device->CreateGraphicsPipelineState(i < kOne ? &one : &pd, IID_PPV_ARGS(&made1))) ? 1 : 0;
+        }
+        const mv::HookTime after = mv::hook_time(mv::kHookPipelines);
+        mv::hook_timing(false);
+        const uint64_t timed = after.calls - before.calls;
+        const double oursUs = timed ? (after.oursMs - before.oursMs) * 1000.0 / static_cast<double>(timed) : 0.0;
+        const double d3d12Us = timed ? (after.d3d12Ms - before.d3d12Ms) * 1000.0 / static_cast<double>(timed) : 0.0;
+        // 50 us a pipeline: 54 ms for ACE's 1084 (the D launch's first frame came 32 s after its session).
+        const bool cheap = made == kOne + kStereo && timed == static_cast<uint64_t>(made) && oursUs < 50.0;
+        check(cheap, "launch cost: every pipeline timed, ours under 50 us each");
+        std::printf(
+            "d3d12 multiview gate F1a launch: pipelines=%d timed=%llu ours_us=%.2f slowest_ms=%.3f d3d12_us=%.0f -> "
+            "%s\n",
+            made, static_cast<unsigned long long>(timed), oursUs, after.slowestMs, d3d12Us,
+            cheap ? "PASS" : "CHECK (see the FAIL lines)");
+        // Control: after the first frame nothing is timed (the per-call cost the launch line is made of stops there).
+        int late = 0;
+        for (int i = 0; i < 10; ++i) {
+            ComPtr<ID3D12PipelineState> made1;
+            late += SUCCEEDED(r.device->CreateGraphicsPipelineState(&one, IID_PPV_ARGS(&made1))) ? 1 : 0;
+        }
+        const uint64_t lateTimed = mv::hook_time(mv::kHookPipelines).calls - after.calls;
+        std::printf(
+            "d3d12 multiview gate F1a launch control: %d pipelines after the first frame, timed=%llu -> %s\n", late,
+            static_cast<unsigned long long>(lateTimed),
+            lateTimed == static_cast<uint64_t>(late) ? "PASS (the control didn't fail: CHECK)" : "FAIL as it must");
+        check(lateTimed == 0, "launch cost: nothing timed after the first frame");
+    }
     std::printf(
         "d3d12 multiview gate F1a: roots=%llu rooms=%llu twins=%llu doubled=%llu eyes_wrong=%d focus_wrong=%d cache=%s "
         "-> %s\n",
@@ -822,6 +930,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         std::puts("note no dxcompiler.dll (SIM_QVFR_DXC_DIR or the Windows SDK): the service run skipped");
         return test_result();
     }
+    signature_checks();
     service_checks();
     return test_result();
 }

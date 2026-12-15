@@ -210,6 +210,77 @@ inline void four_views(const Geometry& g, const D3D12_VIEWPORT (&eyes)[2], D3D12
     }
 }
 
+// ---- a vertex shader's signature, read from its container's parts (no compiler: runs on the game's threads) ----
+
+// The input and output signature parts (ISG1/OSG1 of DXIL, ISGN/OSGN/OSG5 of DXBC) searched for one system value, by
+// its D3D_NAME (8 SV_InstanceID, 5 SV_ViewportArrayIndex) or its semantic name. Bounds-checked: a container that isn't
+// one, or a part out of its bounds, answers false.
+inline bool read_u32(const uint8_t* p, size_t size, size_t at, uint32_t& out) {
+    if (at > size || size - at < 4) return false;
+    std::memcpy(&out, p + at, 4);
+    return true;
+}
+inline bool same_name(const uint8_t* p, size_t size, size_t at, const char* name) {
+    for (size_t i = 0;; ++i) {
+        if (at + i >= size) return false;
+        auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+        const char a = lower(static_cast<char>(p[at + i])), b = lower(name[i]);  // (HLSL semantics ignore case)
+        if (a != b) return false;
+        if (!b) return true;
+    }
+}
+inline bool signature_has(const uint8_t* p, size_t size, bool output, uint32_t systemValue, const char* name) {
+    uint32_t parts = 0, total = 0;  // (a container cut short of its own size answers no)
+    if (size < 32 || std::memcmp(p, "DXBC", 4) != 0 || !read_u32(p, size, 24, total) || total > size ||
+        !read_u32(p, size, 28, parts) || parts > 64)
+        return false;
+    for (uint32_t i = 0; i < parts; ++i) {
+        uint32_t at = 0, length = 0;
+        if (!read_u32(p, size, 32 + 4 * static_cast<size_t>(i), at) ||
+            !read_u32(p, size, static_cast<size_t>(at) + 4, length))
+            return false;
+        const uint8_t* f = p + at;     // (read_u32 checked at + 8 <= size)
+        size_t stride = 0, first = 0;  // an element's size; the offset of its name field
+        if (std::memcmp(f, output ? "OSG1" : "ISG1", 4) == 0)
+            stride = 32, first = 4;
+        else if (std::memcmp(f, output ? "OSGN" : "ISGN", 4) == 0)
+            stride = 24, first = 0;
+        else if (output && std::memcmp(f, "OSG5", 4) == 0)
+            stride = 28, first = 4;
+        else
+            continue;
+        const size_t base = static_cast<size_t>(at) + 8;
+        if (length > size - base) return false;
+        const uint8_t* part = p + base;
+        uint32_t count = 0, offset = 0;
+        if (!read_u32(part, length, 0, count) || !read_u32(part, length, 4, offset)) return false;
+        for (uint32_t e = 0; e < count; ++e) {
+            const size_t el = offset + static_cast<size_t>(e) * stride;
+            uint32_t nameAt = 0, value = 0;
+            if (!read_u32(part, length, el + first, nameAt) || !read_u32(part, length, el + first + 8, value))
+                return false;
+            if (value == systemValue || same_name(part, length, nameAt, name)) return true;
+        }
+    }
+    return false;
+}
+// A stereo vertex shader: reads SV_InstanceID, writes SV_ViewportArrayIndex.
+inline bool stereo_signature(const void* code, size_t size) {
+    const auto* p = static_cast<const uint8_t*>(code);
+    return p && signature_has(p, size, false, 8, "SV_InstanceID") &&
+           signature_has(p, size, true, 5, "SV_ViewportArrayIndex");
+}
+
+// What delayed the first frame, from our hooks' own time and D3D12's pipeline time (both summed over the game's
+// threads) against the wall time since the hooks went in: ours past a tenth of it; else the game's pipelines compiled
+// in D3D12 (the driver) when they took half of it; else the game's own loading.
+enum class LaunchVerdict { kOurs, kPipelinesCompiled, kGameLoading };
+inline LaunchVerdict launch_verdict(double oursMs, double pipelinesD3d12Ms, double wallMs) {
+    if (oursMs > 0.1 * wallMs) return LaunchVerdict::kOurs;
+    if (pipelinesD3d12Ms > 0.5 * wallMs) return LaunchVerdict::kPipelinesCompiled;
+    return LaunchVerdict::kGameLoading;
+}
+
 // ---- a pipeline stream, copied deep (the twin is made later, on our worker) ----
 
 // The stream's bytes with every pointer it holds copied into `store` (input layout and its names, stream output,
