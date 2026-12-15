@@ -1,0 +1,1229 @@
+// DXIL edits by signature semantics (dxil_rewrite.h). The IR is DXC's disassembly: LLVM 3.7 text with the signatures,
+// resources and shader flags as metadata (DxilMetadataHelper.cpp's layouts). Our values are named %sq.* so the
+// module's numbered values keep their numbers; the edits add lines and rewrite metadata nodes, nothing else.
+#include "engine/dxil_rewrite.h"
+
+#include <windows.h>
+#include <ole2.h>  // (IUnknown, IStream, BSTR: WIN32_LEAN_AND_MEAN leaves them out)
+#include <dxcapi.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <optional>
+
+#include "log.h"
+
+using Microsoft::WRL::ComPtr;
+
+namespace simqvfr::dxil {
+namespace {
+
+// ---- text helpers ----
+
+std::string trim(const std::string& s) {
+    const size_t a = s.find_first_not_of(" \t\r");
+    if (a == std::string::npos) return {};
+    const size_t b = s.find_last_not_of(" \t\r");
+    return s.substr(a, b - a + 1);
+}
+
+bool starts_with(const std::string& s, const char* prefix) {
+    return s.rfind(prefix, 0) == 0;
+}
+
+// Splits at the commas outside brackets and strings: one metadata tuple's or one call's operands.
+std::vector<std::string> split_top(const std::string& s) {
+    std::vector<std::string> out;
+    int depth = 0;
+    bool quoted = false;
+    size_t from = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (c == '{' || c == '[' || c == '(' || c == '<')
+            ++depth;
+        else if (c == '}' || c == ']' || c == ')' || c == '>')
+            --depth;
+        else if (c == ',' && depth == 0) {
+            out.push_back(trim(s.substr(from, i - from)));
+            from = i + 1;
+        }
+    }
+    if (!trim(s.substr(from)).empty()) out.push_back(trim(s.substr(from)));
+    return out;
+}
+
+// "i32 12" -> 12; nullopt for a value that isn't a constant integer.
+std::optional<long long> int_of(const std::string& op) {
+    const size_t sp = op.find(' ');
+    const std::string v = sp == std::string::npos ? op : op.substr(sp + 1);
+    if (v.empty()) return std::nullopt;
+    char* end = nullptr;
+    const long long n = std::strtoll(v.c_str(), &end, 10);
+    if (!end || *end != 0) return std::nullopt;
+    return n;
+}
+
+// "float %483" -> "%483"
+std::string value_of(const std::string& op) {
+    const size_t sp = op.find(' ');
+    return sp == std::string::npos ? op : op.substr(sp + 1);
+}
+
+int ref_of(const std::string& op) {  // "!14" -> 14, "null" -> -1, anything else -2
+    if (op == "null") return -1;
+    if (op.size() > 1 && op[0] == '!' && std::isdigit(static_cast<unsigned char>(op[1])))
+        return std::atoi(op.c_str() + 1);
+    return -2;
+}
+
+// ---- the module's metadata ----
+
+struct Tuple {
+    std::string prefix;  // "distinct " or ""
+    std::vector<std::string> ops;
+};
+
+std::optional<Tuple> parse_tuple(const std::string& rhs) {
+    Tuple t;
+    std::string r = rhs;
+    if (starts_with(r, "distinct ")) {
+        t.prefix = "distinct ";
+        r = r.substr(9);
+    }
+    if (!starts_with(r, "!{") || r.back() != '}') return std::nullopt;
+    t.ops = split_top(r.substr(2, r.size() - 3));
+    return t;
+}
+
+std::string print_tuple(const Tuple& t) {
+    std::string s = t.prefix + "!{";
+    for (size_t i = 0; i < t.ops.size(); ++i) s += (i ? ", " : "") + t.ops[i];
+    return s + "}";
+}
+
+struct Element {
+    int node = -1;
+    int id = 0;
+    std::string name;
+    int comp = 0, kind = 0, interp = 0, rows = 0, cols = 0, row = -1, col = -1;
+};
+
+// DXIL semantic kinds (DxilConstants.h SemanticKind) and component types (ComponentType)
+constexpr int kKindInstanceId = 2, kKindPosition = 3, kKindViewportIndex = 5;
+constexpr int kCompU32 = 5;
+constexpr int kInterpConstant = 1;
+constexpr uint64_t kFlagViewportAndRtIndex = 0x200;  // DxilShaderFlags: SV_ViewportArrayIndex from a non-GS stage
+constexpr int kTagShaderFlags = 0;
+
+struct Module {
+    std::vector<std::string> lines;
+    std::map<int, size_t> md;             // numbered node -> line
+    std::map<std::string, size_t> named;  // "dx.entryPoints" -> line
+    int nextMd = 0;
+    std::vector<std::string> added;  // new metadata lines (appended at the end)
+
+    bool load(const std::string& text) {
+        size_t from = 0;
+        while (from <= text.size()) {
+            size_t to = text.find('\n', from);
+            if (to == std::string::npos) to = text.size();
+            std::string line = text.substr(from, to - from);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(line);
+            from = to + 1;
+        }
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string& l = lines[i];
+            if (l.size() < 2 || l[0] != '!') continue;
+            const size_t eq = l.find(" = ");
+            if (eq == std::string::npos) continue;
+            const std::string key = l.substr(1, eq - 1);
+            if (std::isdigit(static_cast<unsigned char>(key[0]))) {
+                const int id = std::atoi(key.c_str());
+                md[id] = i;
+                nextMd = std::max(nextMd, id + 1);
+            } else {
+                named[key] = i;
+            }
+        }
+        return true;
+    }
+    std::map<int, size_t> addedAt;  // a new node -> its index in `added`
+
+    std::optional<Tuple> node(int id) const {
+        const std::string* l = nullptr;
+        if (const auto it = md.find(id); it != md.end())
+            l = &lines[it->second];
+        else if (const auto a = addedAt.find(id); a != addedAt.end())
+            l = &added[a->second];
+        if (!l) return std::nullopt;
+        return parse_tuple(l->substr(l->find(" = ") + 3));
+    }
+    std::optional<Tuple> named_tuple(const char* name) const {
+        const auto it = named.find(name);
+        if (it == named.end()) return std::nullopt;
+        const std::string& l = lines[it->second];
+        return parse_tuple(l.substr(l.find(" = ") + 3));
+    }
+    void set_node(int id, const Tuple& t) {
+        const std::string line = "!" + std::to_string(id) + " = " + print_tuple(t);
+        if (const auto it = md.find(id); it != md.end())
+            lines[it->second] = line;
+        else if (const auto a = addedAt.find(id); a != addedAt.end())
+            added[a->second] = line;
+    }
+    int add_node(const std::vector<std::string>& ops) {
+        const int id = nextMd++;
+        addedAt[id] = added.size();
+        added.push_back("!" + std::to_string(id) + " = " + print_tuple(Tuple{"", ops}));
+        return id;
+    }
+    bool has(const char* text) const {
+        for (const std::string& l : lines)
+            if (l.find(text) != std::string::npos) return true;
+        return false;
+    }
+};
+
+std::optional<Element> parse_element(const Module& m, int node) {
+    const auto t = m.node(node);
+    if (!t || t->ops.size() < 10) return std::nullopt;
+    Element e;
+    e.node = node;
+    const auto id = int_of(t->ops[0]), comp = int_of(t->ops[2]), kind = int_of(t->ops[3]), interp = int_of(t->ops[5]),
+               rows = int_of(t->ops[6]), cols = int_of(t->ops[7]), row = int_of(t->ops[8]), col = int_of(t->ops[9]);
+    if (!id || !comp || !kind || !interp || !rows || !cols || !row || !col) return std::nullopt;
+    e.id = static_cast<int>(*id);
+    e.name = t->ops[1].size() > 3 ? t->ops[1].substr(2, t->ops[1].size() - 3) : std::string();
+    e.comp = static_cast<int>(*comp);
+    e.kind = static_cast<int>(*kind);
+    e.interp = static_cast<int>(*interp);
+    e.rows = static_cast<int>(*rows);
+    e.cols = static_cast<int>(*cols);
+    e.row = static_cast<int>(*row);
+    e.col = static_cast<int>(*col);
+    return e;
+}
+
+// The entry point's pieces: function, signatures (in, out), resources and properties nodes.
+struct Entry {
+    int entryNode = -1;
+    Tuple entry;
+    int sigNode = -1;  // -1: none
+    int inList = -1, outList = -1;
+    std::vector<Element> in, out;
+    std::string stage;
+    int smMajor = 0, smMinor = 0;
+};
+
+bool read_list(const Module& m, int list, std::vector<Element>& out, std::string& error) {
+    if (list < 0) return true;
+    const auto t = m.node(list);
+    if (!t) {
+        error = "a signature list isn't a tuple";
+        return false;
+    }
+    for (const std::string& op : t->ops) {
+        const auto e = parse_element(m, ref_of(op));
+        if (!e) {
+            error = "a signature element isn't in the expected layout";
+            return false;
+        }
+        out.push_back(*e);
+    }
+    return true;
+}
+
+bool read_entry(const Module& m, Entry& e, std::string& error) {
+    const auto eps = m.named_tuple("dx.entryPoints");
+    if (!eps || eps->ops.size() != 1) {
+        error = "not one entry point (a library?)";
+        return false;
+    }
+    e.entryNode = ref_of(eps->ops[0]);
+    const auto entry = m.node(e.entryNode);
+    if (!entry || entry->ops.size() != 5) {
+        error = "the entry point isn't in the expected layout";
+        return false;
+    }
+    e.entry = *entry;
+    if (const auto sm = m.named_tuple("dx.shaderModel")) {
+        const auto t = m.node(ref_of(sm->ops.empty() ? std::string() : sm->ops[0]));
+        if (t && t->ops.size() == 3) {
+            e.stage = t->ops[0].size() > 3 ? t->ops[0].substr(2, t->ops[0].size() - 3) : std::string();
+            e.smMajor = static_cast<int>(int_of(t->ops[1]).value_or(0));
+            e.smMinor = static_cast<int>(int_of(t->ops[2]).value_or(0));
+        }
+    }
+    if (e.stage.empty()) {
+        error = "no shader model";
+        return false;
+    }
+    e.sigNode = ref_of(e.entry.ops[2]);
+    if (e.sigNode >= 0) {
+        const auto s = m.node(e.sigNode);
+        if (!s || s->ops.size() != 3) {
+            error = "the signatures node isn't in the expected layout";
+            return false;
+        }
+        e.inList = ref_of(s->ops[0]);
+        e.outList = ref_of(s->ops[1]);
+    }
+    return read_list(m, e.inList, e.in, error) && read_list(m, e.outList, e.out, error);
+}
+
+const Element* find_kind(const std::vector<Element>& list, int kind) {
+    for (const Element& e : list)
+        if (e.kind == kind) return &e;
+    return nullptr;
+}
+
+int next_free_row(const std::vector<Element>& list) {
+    int row = 0;
+    for (const Element& e : list)
+        if (e.row >= 0) row = std::max(row, e.row + e.rows);
+    return row;
+}
+
+bool occupies(const std::vector<Element>& list, int row, int col) {
+    for (const Element& e : list)
+        if (e.row >= 0 && row >= e.row && row < e.row + e.rows && col >= e.col && col < e.col + e.cols) return true;
+    return false;
+}
+
+// Appends a one-scalar uint element to a signature list (making the list when the shader had none).
+void add_element(Module& m, Entry& e, bool input, const char* name, int kind, int interp, int row, int col,
+                 int& newId) {
+    std::vector<Element>& list = input ? e.in : e.out;
+    newId = static_cast<int>(list.size());
+    const int index = m.add_node({"i32 0"});
+    const int usage = m.add_node({"i32 3", "i32 1"});
+    const int node =
+        m.add_node({"i32 " + std::to_string(newId), std::string("!\"") + name + "\"", "i8 " + std::to_string(kCompU32),
+                    "i8 " + std::to_string(kind), "!" + std::to_string(index), "i8 " + std::to_string(interp), "i32 1",
+                    "i8 1", "i32 " + std::to_string(row), "i8 " + std::to_string(col), "!" + std::to_string(usage)});
+    int& listNode = input ? e.inList : e.outList;
+    if (listNode >= 0) {
+        Tuple t = *m.node(listNode);
+        t.ops.push_back("!" + std::to_string(node));
+        m.set_node(listNode, t);
+    } else {
+        listNode = m.add_node({"!" + std::to_string(node)});
+        if (e.sigNode >= 0) {
+            Tuple sig = *m.node(e.sigNode);
+            sig.ops[input ? 0 : 1] = "!" + std::to_string(listNode);
+            m.set_node(e.sigNode, sig);
+        } else {
+            std::vector<std::string> ops = {"null", "null", "null"};
+            ops[input ? 0 : 1] = "!" + std::to_string(listNode);
+            e.sigNode = m.add_node(ops);
+            e.entry.ops[2] = "!" + std::to_string(e.sigNode);
+            m.set_node(e.entryNode, e.entry);
+        }
+    }
+    Element added;
+    added.node = node;
+    added.id = newId;
+    added.name = name;
+    added.comp = kCompU32;
+    added.kind = kind;
+    added.interp = interp;
+    added.rows = added.cols = 1;
+    added.row = row;
+    added.col = col;
+    list.push_back(added);
+}
+
+void or_shader_flags(Module& m, Entry& e, uint64_t flags) {
+    const int props = ref_of(e.entry.ops[4]);
+    if (props >= 0) {
+        Tuple t = *m.node(props);
+        for (size_t i = 0; i + 1 < t.ops.size(); i += 2) {
+            if (int_of(t.ops[i]).value_or(-1) == kTagShaderFlags) {
+                const unsigned long long old = std::strtoull(value_of(t.ops[i + 1]).c_str(), nullptr, 10);
+                t.ops[i + 1] = "i64 " + std::to_string(old | flags);
+                m.set_node(props, t);
+                return;
+            }
+        }
+        t.ops.insert(t.ops.begin(), {"i32 0", "i64 " + std::to_string(flags)});
+        m.set_node(props, t);
+        return;
+    }
+    e.entry.ops[4] = "!" + std::to_string(m.add_node({"i32 0", "i64 " + std::to_string(flags)}));
+    m.set_node(e.entryNode, e.entry);
+}
+
+// Declares the remap constant buffer (b<reg> space<space>) in the module's resources; its range id for createHandle.
+bool add_remap_cbuffer(Module& m, Entry& e, const Options& o, int& rangeId, std::string& error) {
+    int res = ref_of(e.entry.ops[3]);
+    Tuple lists;
+    if (res >= 0) {
+        lists = *m.node(res);
+        if (lists.ops.size() != 4) {
+            error = "the resources node isn't in the expected layout";
+            return false;
+        }
+        for (const std::string& list : lists.ops) {  // our space must be free
+            const int l = ref_of(list);
+            if (l < 0) continue;
+            for (const std::string& r : m.node(l)->ops) {
+                const auto t = m.node(ref_of(r));
+                if (t && t->ops.size() > 3 && int_of(t->ops[3]).value_or(-1) == o.space) {
+                    error = "register space " + std::to_string(o.space) + " is already used";
+                    return false;
+                }
+            }
+        }
+    } else {
+        lists.ops = {"null", "null", "null", "null"};
+    }
+    int cbvList = ref_of(lists.ops[2]);
+    Tuple cbvs;
+    if (cbvList >= 0) cbvs = *m.node(cbvList);
+    rangeId = static_cast<int>(cbvs.ops.size());
+    const int cbv =
+        m.add_node({"i32 " + std::to_string(rangeId), "%sq.QuadRemap* undef", "!\"\"", "i32 " + std::to_string(o.space),
+                    "i32 " + std::to_string(o.reg), "i32 1", "i32 " + std::to_string(kRemapBytes), "null"});
+    cbvs.ops.push_back("!" + std::to_string(cbv));
+    if (cbvList >= 0) {
+        m.set_node(cbvList, cbvs);
+        return true;
+    }
+    cbvList = m.add_node(cbvs.ops);
+    lists.ops[2] = "!" + std::to_string(cbvList);
+    if (res >= 0) {
+        m.set_node(res, lists);
+        return true;
+    }
+    res = m.add_node(lists.ops);
+    e.entry.ops[3] = "!" + std::to_string(res);
+    m.set_node(e.entryNode, e.entry);
+    m.added.push_back("!dx.resources = !{!" + std::to_string(res) + "}");
+    return true;
+}
+
+// ---- the function body ----
+
+struct Call {
+    std::string lhs;  // "%5", empty for a void call
+    std::string fn;   // "dx.op.storeOutput.f32"
+    std::vector<std::string> args;
+    std::string indent, tail;  // what follows the closing parenthesis (metadata attachments, the comment)
+};
+
+std::optional<Call> parse_call(const std::string& line, const char* fnPrefix) {
+    const size_t at = line.find(std::string("@") + fnPrefix);
+    if (at == std::string::npos) return std::nullopt;
+    Call c;
+    c.indent = line.substr(0, line.find_first_not_of(' '));
+    const std::string t = trim(line);
+    if (t[0] == '%') c.lhs = t.substr(0, t.find(" = "));
+    const size_t open = line.find('(', at);
+    if (open == std::string::npos) return std::nullopt;
+    c.fn = line.substr(at + 1, open - at - 1);
+    int depth = 0;
+    size_t close = open;
+    for (; close < line.size(); ++close) {
+        if (line[close] == '(')
+            ++depth;
+        else if (line[close] == ')' && --depth == 0)
+            break;
+    }
+    if (close >= line.size()) return std::nullopt;
+    c.args = split_top(line.substr(open + 1, close - open - 1));
+    c.tail = line.substr(close + 1);
+    return c;
+}
+
+bool is_terminator(const std::string& line) {
+    const std::string t = trim(line);
+    return starts_with(t, "ret ") || t == "ret" || starts_with(t, "br ") || starts_with(t, "switch ") ||
+           starts_with(t, "unreachable") || starts_with(t, "indirectbr ");
+}
+
+struct Edit {  // the body's edits, by original line
+    std::map<size_t, std::vector<std::string>> before, after;
+    std::map<size_t, std::optional<std::string>> replace;  // nullopt: the line goes
+};
+
+class Builder {
+  public:
+    explicit Builder(std::vector<std::string>& out) : out_(out) {}
+    std::string tmp(const char* what) { return "%sq." + std::string(what) + std::to_string(n_++); }
+    std::string emit(const char* what, const std::string& rhs) {
+        const std::string v = tmp(what);
+        out_.push_back("  " + v + " = " + rhs);
+        return v;
+    }
+
+  private:
+    std::vector<std::string>& out_;
+    int n_ = 0;
+};
+
+// Loads the remap rows `rows` into named floats: rowN.{x,y,z,w}.
+struct Rows {
+    std::string v[kRemapRows][4];
+};
+
+void emit_cbuffer(Builder& b, const Entry& e, const Options& o, int rangeId, const std::vector<int>& rows, Rows& out) {
+    std::string handle;
+    if (e.smMajor > 6 || (e.smMajor == 6 && e.smMinor >= 6)) {
+        const std::string bind =
+            b.emit("cbb", "call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 " +
+                              std::to_string(o.reg) + ", i32 " + std::to_string(o.reg) + ", i32 " +
+                              std::to_string(o.space) + ", i8 2 }, i32 " + std::to_string(o.reg) + ", i1 false)");
+        handle =
+            b.emit("cb", "call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle " + bind +
+                             ", %dx.types.ResourceProperties { i32 13, i32 " + std::to_string(kRemapBytes) + " })");
+    } else {
+        handle = b.emit("cb", "call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 " + std::to_string(rangeId) +
+                                  ", i32 " + std::to_string(o.reg) + ", i1 false)");
+    }
+    for (const int r : rows) {
+        const std::string row =
+            b.emit("row", "call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle " + handle +
+                              ", i32 " + std::to_string(r) + ")");
+        for (int c = 0; c < 4; ++c)
+            out.v[r][c] = b.emit("r", "extractvalue %dx.types.CBufRet.f32 " + row + ", " + std::to_string(c));
+    }
+}
+
+// The types and dx.op declarations the edits use, added when the module lacks them.
+void add_declarations(Module& m, const Entry& e, bool loadI32, bool loadF32, bool storeI32, bool storeF32) {
+    std::vector<std::string> types, decls;
+    types.push_back("%sq.QuadRemap = type { [" + std::to_string(kRemapRows) + " x <4 x float>] }");
+    if (!m.has("%dx.types.Handle = type")) types.push_back("%dx.types.Handle = type { i8* }");
+    if (!m.has("%dx.types.CBufRet.f32 = type"))
+        types.push_back("%dx.types.CBufRet.f32 = type { float, float, float, float }");
+    const bool sm66 = e.smMajor > 6 || (e.smMajor == 6 && e.smMinor >= 6);
+    if (sm66) {
+        if (!m.has("%dx.types.ResBind = type")) types.push_back("%dx.types.ResBind = type { i32, i32, i32, i8 }");
+        if (!m.has("%dx.types.ResourceProperties = type"))
+            types.push_back("%dx.types.ResourceProperties = type { i32, i32 }");
+        if (!m.has("@dx.op.createHandleFromBinding("))
+            decls.push_back(
+                "declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1) nounwind "
+                "readnone");
+        if (!m.has("@dx.op.annotateHandle("))
+            decls.push_back(
+                "declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties) "
+                "nounwind readnone");
+    } else if (!m.has("@dx.op.createHandle(")) {
+        decls.push_back("declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) nounwind readonly");
+    }
+    if (!m.has("@dx.op.cbufferLoadLegacy.f32("))
+        decls.push_back(
+            "declare %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32, %dx.types.Handle, i32) nounwind readonly");
+    if (loadI32 && !m.has("@dx.op.loadInput.i32("))
+        decls.push_back("declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) nounwind readnone");
+    if (loadF32 && !m.has("@dx.op.loadInput.f32("))
+        decls.push_back("declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) nounwind readnone");
+    if (storeI32 && !m.has("@dx.op.storeOutput.i32("))
+        decls.push_back("declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) nounwind");
+    if (storeF32 && !m.has("@dx.op.storeOutput.f32("))
+        decls.push_back("declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) nounwind");
+    // Types after the target triple, declarations before the first named metadata.
+    for (size_t i = 0; i < m.lines.size(); ++i) {
+        if (starts_with(m.lines[i], "target triple")) {
+            m.lines.insert(m.lines.begin() + static_cast<std::ptrdiff_t>(i) + 1, types.begin(), types.end());
+            break;
+        }
+    }
+    for (size_t i = 0; i < m.lines.size(); ++i) {
+        if (starts_with(m.lines[i], "!") || starts_with(m.lines[i], "attributes #")) {
+            decls.push_back("");
+            m.lines.insert(m.lines.begin() + static_cast<std::ptrdiff_t>(i), decls.begin(), decls.end());
+            break;
+        }
+    }
+}
+
+struct Body {
+    size_t begin = 0, end = 0;  // the lines after "define void @main() {" up to its "}"
+};
+
+// The entry point's function (named in dx.entryPoints: "main", or the entry the game compiled with, e.g. "VS").
+bool find_body(const Module& m, const Entry& e, Body& body, std::string& error) {
+    const size_t at = e.entry.ops[0].find('@');
+    const std::string fn = at == std::string::npos ? std::string() : e.entry.ops[0].substr(at) + "(";
+    int defines = 0;
+    for (size_t i = 0; i < m.lines.size(); ++i) {
+        if (!starts_with(m.lines[i], "define ")) continue;
+        ++defines;
+        if (fn.size() < 3 || m.lines[i].find(fn) == std::string::npos || m.lines[i].back() != '{') {
+            error = "a function other than the entry point is defined";
+            return false;
+        }
+        body.begin = i + 1;
+        for (body.end = body.begin; body.end < m.lines.size() && m.lines[body.end] != "}"; ++body.end) {
+        }
+    }
+    if (defines != 1 || body.end >= m.lines.size()) {
+        error = defines ? "more than one function is defined" : "no entry point function";
+        return false;
+    }
+    return true;
+}
+
+// SV_Position x and y stores remapped for focus views: each block's x/y stores move after its last position store,
+// where its w is known. `remap(component, value, w)` returns the value to store.
+template <typename Remap>
+bool remap_position_stores(const Module& m, const Body& body, int posId, Edit& edit, Remap remap, int& remapped,
+                           std::string& error) {
+    struct Store {
+        size_t line;
+        int col;
+        std::string value, indent, tail;
+    };
+    std::vector<Store> block;
+    auto flush = [&]() -> bool {
+        std::optional<std::string> w;
+        size_t last = 0;
+        bool xy = false;
+        for (const Store& s : block) {
+            last = std::max(last, s.line);
+            if (s.col == 3) {
+                if (w) {
+                    error = "SV_Position.w is stored twice in one block";
+                    return false;
+                }
+                w = s.value;
+            }
+            xy = xy || s.col < 2;
+        }
+        if (xy && !w) {
+            error = "SV_Position.x/y stored in a block without its w";
+            return false;
+        }
+        for (const Store& s : block) {
+            if (s.col >= 2) continue;
+            edit.replace[s.line] = std::nullopt;
+            std::vector<std::string> lines;
+            const std::string v = remap(lines, s.col, s.value, *w);
+            lines.push_back(s.indent + "call void @dx.op.storeOutput.f32(i32 5, i32 " + std::to_string(posId) +
+                            ", i32 0, i8 " + std::to_string(s.col) + ", float " + v + ")" + s.tail);
+            auto& after = edit.after[last];
+            after.insert(after.end(), lines.begin(), lines.end());
+            ++remapped;
+        }
+        block.clear();
+        return true;
+    };
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const std::string& l = m.lines[i];
+        if (const auto c = parse_call(l, "dx.op.storeOutput.")) {
+            if (c->args.size() != 5) continue;
+            if (int_of(c->args[1]).value_or(-1) != posId) continue;
+            const auto row = int_of(c->args[2]), col = int_of(c->args[3]);
+            if (!row || *row != 0 || !col) {
+                error = "SV_Position stored with a dynamic row or column";
+                return false;
+            }
+            if (c->fn != "dx.op.storeOutput.f32") {
+                error = "SV_Position stored as " + c->fn;
+                return false;
+            }
+            block.push_back({i, static_cast<int>(*col), value_of(c->args[4]), c->indent, c->tail});
+        }
+        if (is_terminator(l) && !flush()) return false;
+    }
+    return flush();
+}
+
+// Replaces every loadInput of signature element `sigId` (column 0) with `replacement` (an `or`/`fadd` keeping its name).
+bool replace_loads(const Module& m, const Body& body, int sigId, const char* fn, Edit& edit,
+                   const std::map<int, std::string>& byCol, int& count, std::string& error) {
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.loadInput.");
+        if (!c || c->args.size() != 5 || int_of(c->args[1]).value_or(-1) != sigId) continue;
+        const auto row = int_of(c->args[2]), col = int_of(c->args[3]);
+        if (!row || *row != 0 || !col) {
+            error = "an input read with a dynamic row or column";
+            return false;
+        }
+        const auto it = byCol.find(static_cast<int>(*col));
+        if (it == byCol.end()) continue;
+        if (c->fn != fn || c->lhs.empty()) {
+            error = "an input read as " + c->fn;
+            return false;
+        }
+        edit.replace[i] = c->indent + c->lhs + " = " + it->second;
+        ++count;
+    }
+    return true;
+}
+
+bool uses_eval_of(const Module& m, const Body& body, int sigId) {
+    for (size_t i = body.begin; i < body.end; ++i) {
+        for (const char* fn :
+             {"dx.op.evalSnapped.", "dx.op.evalSampleIndex.", "dx.op.evalCentroid.", "dx.op.attributeAtVertex."}) {
+            const auto c = parse_call(m.lines[i], fn);
+            if (c && c->args.size() > 1 && int_of(c->args[1]).value_or(-1) == sigId) return true;
+        }
+    }
+    return false;
+}
+
+std::string apply(const Module& m, const Body& body, const Edit& edit, const std::vector<std::string>& prologue) {
+    std::string out;
+    out.reserve(m.lines.size() * 80);
+    for (size_t i = 0; i < m.lines.size(); ++i) {
+        if (const auto b = edit.before.find(i); b != edit.before.end())
+            for (const std::string& l : b->second) out += l + "\n";
+        const auto r = edit.replace.find(i);
+        if (r == edit.replace.end())
+            out += m.lines[i] + "\n";
+        else if (r->second)
+            out += *r->second + "\n";
+        if (i + 1 == body.begin)
+            for (const std::string& l : prologue) out += l + "\n";
+        if (const auto a = edit.after.find(i); a != edit.after.end())
+            for (const std::string& l : a->second) out += l + "\n";
+    }
+    for (const std::string& l : m.added) out += l + "\n";
+    return out;
+}
+
+std::string remap_component(std::vector<std::string>& lines, Builder& b, const std::string& focus,
+                            const std::string& scale, const std::string& offset, const std::string& v,
+                            const std::string& w) {
+    const std::string m1 = b.tmp("pm"), m2 = b.tmp("po"), sum = b.tmp("ps"), sel = b.tmp("pv");
+    lines.push_back("  " + m1 + " = fmul float " + v + ", " + scale);
+    lines.push_back("  " + m2 + " = fmul float " + offset + ", " + w);
+    lines.push_back("  " + sum + " = fadd float " + m1 + ", " + m2);
+    lines.push_back("  " + sel + " = select i1 " + focus + ", float " + sum + ", float " + v);
+    return sel;
+}
+
+// Validator version in the module (dx.valver) lowered to the validator's when asked.
+bool check_valver(Module& m, const Options& o, std::string& notes, std::string& error) {
+    const DxcStatus& dxc = dxc_load();
+    const auto vv = m.named_tuple("dx.valver");
+    if (!vv || vv->ops.empty() || !dxc.validator) return true;
+    const int node = ref_of(vv->ops[0]);
+    const auto t = m.node(node);
+    if (!t || t->ops.size() != 2) return true;
+    const uint32_t major = static_cast<uint32_t>(int_of(t->ops[0]).value_or(0)),
+                   minor = static_cast<uint32_t>(int_of(t->ops[1]).value_or(0));
+    if (major < dxc.validatorMajor || (major == dxc.validatorMajor && minor <= dxc.validatorMinor)) return true;
+    char what[160];
+    std::snprintf(what, sizeof(what), "the shader's validator version %u.%u is newer than dxil.dll's %u.%u", major,
+                  minor, dxc.validatorMajor, dxc.validatorMinor);
+    if (!o.lowerValidatorVersion) {
+        error = std::string(what) + " (a newer DXC is needed)";
+        return false;
+    }
+    m.set_node(node, Tuple{t->prefix,
+                           {"i32 " + std::to_string(dxc.validatorMajor), "i32 " + std::to_string(dxc.validatorMinor)}});
+    notes += std::string(what) + ": lowered; ";
+    return true;
+}
+
+}  // namespace
+
+// ---- the transforms on IR text ----
+
+IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& linkedVsIr) {
+    IrEdit r;
+    Module m;
+    m.load(ir);
+    Entry e;
+    if (!read_entry(m, e, r.error)) return r;
+    if (o.transform == Transform::kNone) {
+        r.ir = ir;
+        return r;
+    }
+    if (m.has("%sq.")) {
+        r.error = "already rewritten (%sq. values present)";
+        return r;
+    }
+    Body body;
+    if (!find_body(m, e, body, r.error)) return r;
+    const bool vs = e.stage == "vs", ps = e.stage == "ps";
+    if ((o.transform == Transform::kPixelFocusToEye) != ps || (o.transform != Transform::kPixelFocusToEye && !vs)) {
+        r.error = "a " + e.stage + " shader for this transform";
+        return r;
+    }
+    if (m.has("@dx.op.viewID(")) {
+        r.error = "the shader reads SV_ViewID (view instancing)";
+        return r;
+    }
+    Edit edit;
+    std::vector<std::string> prologue;
+    Builder b(prologue);
+    int rangeId = 0;
+    Rows rows;
+
+    if (o.transform == Transform::kStereoToQuad || o.transform == Transform::kPerEyeToPair) {
+        const bool stereo = o.transform == Transform::kStereoToQuad;
+        const Element* pos = find_kind(e.out, kKindPosition);
+        const Element* vp = find_kind(e.out, kKindViewportIndex);
+        const Element* inst = find_kind(e.in, kKindInstanceId);
+        if (!pos) {
+            r.error = "no SV_Position output";
+            return r;
+        }
+        if (stereo && (!inst || !vp)) {
+            r.error = !inst ? "not a stereo vertex shader: no SV_InstanceID input"
+                            : "not a stereo vertex shader: no SV_ViewportArrayIndex output";
+            return r;
+        }
+        if (!stereo && vp) {
+            r.error = "writes SV_ViewportArrayIndex already (a stereo vertex shader?)";
+            return r;
+        }
+        const int posId = pos->id;
+        const int vpIdOld = vp ? vp->id : -1;
+        int instId = inst ? inst->id : -1;
+        if (!stereo && !inst)
+            add_element(m, e, true, "SV_InstanceID", kKindInstanceId, 0, next_free_row(e.in), 0, instId);
+        int vpId = vpIdOld;
+        if (!stereo) {
+            add_element(m, e, false, "SV_ViewportArrayIndex", kKindViewportIndex, kInterpConstant, next_free_row(e.out),
+                        0, vpId);
+            or_shader_flags(m, e, kFlagViewportAndRtIndex);
+        }
+        if (!add_remap_cbuffer(m, e, o, rangeId, r.error)) return r;
+        if (!check_valver(m, o, r.notes, r.error)) return r;
+
+        const std::string raw = b.emit(
+            "raw", "call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(instId) + ", i32 0, i8 0, i32 undef)");
+        std::string id, focusI, right;
+        if (stereo) {
+            const std::string hi = b.emit("hi", "lshr i32 " + raw + ", 2");
+            const std::string hi2 = b.emit("hi", "shl i32 " + hi + ", 1");
+            const std::string eye = b.emit("eye", "and i32 " + raw + ", 1");
+            id = b.emit("id", "or i32 " + hi2 + ", " + eye);
+            const std::string f = b.emit("f", "lshr i32 " + raw + ", 1");
+            focusI = b.emit("focusi", "and i32 " + f + ", 1");
+            right = b.emit("right", "icmp ne i32 " + eye + ", 0");
+        } else {
+            id = b.emit("id", "lshr i32 " + raw + ", 1");
+            focusI = b.emit("focusi", "and i32 " + raw + ", 1");
+        }
+        const std::string focus = b.emit("focus", "icmp ne i32 " + focusI + ", 0");
+        emit_cbuffer(b, e, o, rangeId, stereo ? std::vector<int>{0, 1} : std::vector<int>{0}, rows);
+        std::string sel[4];  // scale.x, scale.y, offset.x, offset.y for this instance's eye
+        for (int c = 0; c < 4; ++c)
+            sel[c] = stereo
+                         ? b.emit("sel", "select i1 " + right + ", float " + rows.v[1][c] + ", float " + rows.v[0][c])
+                         : rows.v[0][c];
+
+        int loads = 0;
+        if (inst &&
+            !replace_loads(m, body, instId, "dx.op.loadInput.i32", edit, {{0, "or i32 " + id + ", 0"}}, loads, r.error))
+            return r;
+        int vpStores = 0;
+        if (stereo) {
+            const std::string add2 = b.emit("vpadd", "shl i32 " + focusI + ", 1");
+            for (size_t i = body.begin; i < body.end; ++i) {
+                const auto c = parse_call(m.lines[i], "dx.op.storeOutput.");
+                if (!c || c->args.size() != 5 || int_of(c->args[1]).value_or(-1) != vpId) continue;
+                if (c->fn != "dx.op.storeOutput.i32") {
+                    r.error = "SV_ViewportArrayIndex stored as " + c->fn;
+                    return r;
+                }
+                const std::string v = b.tmp("vp");
+                edit.replace[i] = c->indent + v + " = add i32 " + value_of(c->args[4]) + ", " + add2 + "\n" +
+                                  c->indent + "call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(vpId) +
+                                  ", i32 0, i8 0, i32 " + v + ")" + c->tail;
+                ++vpStores;
+            }
+            if (!vpStores) {
+                r.error = "SV_ViewportArrayIndex is never stored";
+                return r;
+            }
+        } else {
+            for (size_t i = body.begin; i < body.end; ++i) {
+                if (trim(m.lines[i]) == "ret void") {
+                    edit.before[i].push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(vpId) +
+                                             ", i32 0, i8 0, i32 " + focusI + ")");
+                    ++vpStores;
+                }
+            }
+        }
+        int remapped = 0;
+        if (!remap_position_stores(
+                m, body, posId, edit,
+                [&](std::vector<std::string>& lines, int col, const std::string& v, const std::string& w) {
+                    return remap_component(lines, b, focus, sel[col], sel[2 + col], v, w);
+                },
+                remapped, r.error))
+            return r;
+        if (!remapped) {
+            r.error = "SV_Position.x/y are never stored";
+            return r;
+        }
+        add_declarations(m, e, true, false, true, true);
+        char notes[200];
+        std::snprintf(notes, sizeof(notes), "%s: instance reads %d, viewport stores %d, position stores remapped %d; ",
+                      stereo ? "stereo->quad" : "per-eye->pair", loads, vpStores, remapped);
+        r.notes += notes;
+    } else {  // kPixelFocusToEye
+        const Element* pos = find_kind(e.in, kKindPosition);
+        bool readsXy = false;
+        if (pos) {
+            for (size_t i = body.begin; i < body.end && !readsXy; ++i) {
+                const auto c = parse_call(m.lines[i], "dx.op.loadInput.");
+                readsXy = c && c->args.size() == 5 && int_of(c->args[1]).value_or(-1) == pos->id &&
+                          int_of(c->args[3]).value_or(9) < 2;
+            }
+        }
+        if (!readsXy) {
+            r.ir = ir;
+            r.notes = "no SV_Position.xy read: unchanged";
+            return r;
+        }
+        if (uses_eval_of(m, body, pos->id)) {
+            r.error = "SV_Position read through an eval/attributeAtVertex op";
+            return r;
+        }
+        const int posId = pos->id;
+        const Element* vp = find_kind(e.in, kKindViewportIndex);
+        int vpId = vp ? vp->id : -1;
+        if (!vp) {
+            int row = next_free_row(e.in), col = 0;
+            if (!linkedVsIr.empty()) {
+                Module vm;
+                vm.load(linkedVsIr);
+                Entry ve;
+                std::string err;
+                if (!read_entry(vm, ve, err)) {
+                    r.error = "the linked vertex shader: " + err;
+                    return r;
+                }
+                const Element* out = find_kind(ve.out, kKindViewportIndex);
+                if (!out) {
+                    r.error = "the linked vertex shader writes no SV_ViewportArrayIndex";
+                    return r;
+                }
+                row = out->row;
+                col = out->col;
+            }
+            if (occupies(e.in, row, col)) {
+                r.error = "the pixel shader's input already uses SV_ViewportArrayIndex's register " +
+                          std::to_string(row) + "." + std::to_string(col);
+                return r;
+            }
+            add_element(m, e, true, "SV_ViewportArrayIndex", kKindViewportIndex, kInterpConstant, row, col, vpId);
+        }
+        if (!add_remap_cbuffer(m, e, o, rangeId, r.error)) return r;
+        if (!check_valver(m, o, r.notes, r.error)) return r;
+        const std::string index = b.emit(
+            "vpi", "call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(vpId) + ", i32 0, i8 0, i32 undef)");
+        const std::string focus =
+            b.emit("focus", "icmp uge i32 " + index + ", " + std::to_string(o.firstFocusViewport));
+        const std::string eyeI = b.emit("eyei", "sub i32 " + index + ", " + std::to_string(o.firstFocusViewport));
+        const std::string right = b.emit("right", "icmp eq i32 " + eyeI + ", 1");
+        emit_cbuffer(b, e, o, rangeId, {2, 3, 4, 5}, rows);
+        std::map<int, std::string> byCol;
+        for (int c = 0; c < 2; ++c) {
+            const std::string p = b.emit("p", "call float @dx.op.loadInput.f32(i32 4, i32 " + std::to_string(posId) +
+                                                  ", i32 0, i8 " + std::to_string(c) + ", i32 undef)");
+            const std::string fo =
+                b.emit("fo", "select i1 " + right + ", float " + rows.v[4][c] + ", float " + rows.v[2][c]);
+            const std::string eo =
+                b.emit("eo", "select i1 " + right + ", float " + rows.v[4][2 + c] + ", float " + rows.v[2][2 + c]);
+            const std::string inv =
+                b.emit("inv", "select i1 " + right + ", float " + rows.v[5][c] + ", float " + rows.v[3][c]);
+            const std::string d = b.emit("d", "fsub float " + p + ", " + fo);
+            const std::string s = b.emit("s", "fmul float " + d + ", " + inv);
+            const std::string mapped = b.emit("m", "fadd float " + eo + ", " + s);
+            const std::string v = b.emit("pos", "select i1 " + focus + ", float " + mapped + ", float " + p);
+            byCol[c] = "fadd float " + v + ", -0.000000e+00";
+        }
+        int loads = 0;
+        if (!replace_loads(m, body, posId, "dx.op.loadInput.f32", edit, byCol, loads, r.error)) return r;
+        add_declarations(m, e, true, true, false, false);
+        char notes[160];
+        std::snprintf(notes, sizeof(notes),
+                      "pixel focus->eye: SV_Position.xy reads %d, viewport index %s (element %d); ", loads,
+                      vp ? "read already" : "added", vpId);
+        r.notes += notes;
+    }
+    // add_declarations inserted lines above the body: shift the edits' line numbers to match.
+    Body moved;
+    if (!find_body(m, e, moved, r.error)) return r;
+    const size_t shift = moved.begin - body.begin;
+    Edit shifted;
+    for (auto& [line, v] : edit.before) shifted.before[line + shift] = v;
+    for (auto& [line, v] : edit.after) shifted.after[line + shift] = v;
+    for (auto& [line, v] : edit.replace) shifted.replace[line + shift] = v;
+    r.ir = apply(m, moved, shifted, prologue);
+    r.changed = true;
+    return r;
+}
+
+// ---- dxcompiler.dll and dxil.dll ----
+
+namespace {
+
+struct Dxc {
+    std::once_flag once;
+    DxcStatus status;
+    HMODULE compiler = nullptr, validator = nullptr;
+    DxcCreateInstanceProc compilerCreate = nullptr, validatorCreate = nullptr;
+};
+Dxc& dxc() {
+    static Dxc d;
+    return d;
+}
+
+std::wstring windows_sdk_bin() {
+    wchar_t root[MAX_PATH] = {};
+    DWORD size = sizeof(root);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots", L"KitsRoot10",
+                     RRF_RT_REG_SZ, nullptr, root, &size) != ERROR_SUCCESS)
+        return {};
+    std::error_code ec;
+    std::filesystem::path best;
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(root) / L"bin", ec)) {
+        const std::filesystem::path x64 = entry.path() / L"x64";
+        if (entry.path().filename().wstring().rfind(L"10.", 0) == 0 &&
+            std::filesystem::exists(x64 / L"dxcompiler.dll", ec) &&
+            (best.empty() || entry.path().filename().wstring() > best.parent_path().filename().wstring()))
+            best = x64;
+    }
+    return best.wstring();
+}
+
+bool try_folder(Dxc& d, const std::wstring& folder) {
+    if (folder.empty()) return false;
+    const std::filesystem::path dir(folder);
+    std::error_code ec;
+    if (!std::filesystem::exists(dir / L"dxcompiler.dll", ec)) return false;
+    // dxil.dll first, by its full path: dxcompiler then finds the one already loaded.
+    if (std::filesystem::exists(dir / L"dxil.dll", ec))
+        d.validator = LoadLibraryExW((dir / L"dxil.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    d.compiler = LoadLibraryExW((dir / L"dxcompiler.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!d.compiler) return false;
+    d.compilerCreate = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(d.compiler, "DxcCreateInstance"));
+    if (d.validator)
+        d.validatorCreate = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(d.validator, "DxcCreateInstance"));
+    d.status.folder = folder;
+    return d.compilerCreate != nullptr;
+}
+
+std::string narrow(const std::wstring& w) {
+    std::string s;
+    for (const wchar_t c : w) s += c < 128 ? static_cast<char>(c) : '?';
+    return s;
+}
+
+ComPtr<IDxcBlobEncoding> blob_of(const void* data, size_t size, UINT codePage) {
+    ComPtr<IDxcUtils> utils;
+    ComPtr<IDxcBlobEncoding> blob;
+    if (!dxc().compilerCreate || FAILED(dxc().compilerCreate(CLSID_DxcUtils, IID_PPV_ARGS(&utils))) ||
+        FAILED(utils->CreateBlob(data, static_cast<UINT32>(size), codePage, &blob)))
+        return nullptr;
+    return blob;
+}
+
+std::string error_text(IDxcOperationResult* result) {
+    ComPtr<IDxcBlobEncoding> errors;
+    if (!result || FAILED(result->GetErrorBuffer(&errors)) || !errors || !errors->GetBufferSize()) return "?";
+    std::string s(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+    while (!s.empty() && (s.back() == '\0' || s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    return s;
+}
+
+// Validates `container` (signing it in place when `sign`): empty on success, else the validator's message.
+std::string validate(std::vector<uint8_t>& container, bool sign, bool& ran) {
+    ran = false;
+    Dxc& d = dxc();
+    ComPtr<IDxcValidator> validator;
+    if (!d.validatorCreate || FAILED(d.validatorCreate(CLSID_DxcValidator, IID_PPV_ARGS(&validator))))
+        return "no dxil.dll validator";
+    ComPtr<IDxcBlobEncoding> blob = blob_of(container.data(), container.size(), DXC_CP_ACP);
+    if (!blob) return "no blob";
+    ComPtr<IDxcOperationResult> result;
+    HRESULT status = E_FAIL;
+    if (FAILED(validator->Validate(blob.Get(), sign ? DxcValidatorFlags_InPlaceEdit : DxcValidatorFlags_Default,
+                                   &result)) ||
+        !result || FAILED(result->GetStatus(&status)))
+        return "the validator didn't run";
+    ran = true;
+    if (FAILED(status)) return error_text(result.Get());
+    if (sign) std::memcpy(container.data(), blob->GetBufferPointer(), container.size());
+    return {};
+}
+
+}  // namespace
+
+const DxcStatus& dxc_load(const wchar_t* folder) {
+    Dxc& d = dxc();
+    std::call_once(d.once, [&] {
+        wchar_t env[MAX_PATH] = {};
+        const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_DXC_DIR", env, MAX_PATH);
+        const std::wstring tries[] = {folder ? std::wstring(folder) : std::wstring(),
+                                      n && n < MAX_PATH ? std::wstring(env) : std::wstring(), core_directory(),
+                                      windows_sdk_bin()};
+        for (const std::wstring& t : tries)
+            if (try_folder(d, t)) break;
+        d.status.compiler = d.compilerCreate != nullptr;
+        if (d.validatorCreate) {
+            ComPtr<IDxcValidator> v;
+            ComPtr<IDxcVersionInfo> info;
+            if (SUCCEEDED(d.validatorCreate(CLSID_DxcValidator, IID_PPV_ARGS(&v))) && SUCCEEDED(v.As(&info))) {
+                UINT32 major = 0, minor = 0;
+                info->GetVersion(&major, &minor);
+                d.status.validator = true;
+                d.status.validatorMajor = major;
+                d.status.validatorMinor = minor;
+            }
+        }
+        if (!d.status.compiler) {
+            d.status.error = "no dxcompiler.dll (SIM_QVFR_DXC_DIR, the core's folder, the Windows SDK)";
+            log_line(
+                "dxil rewrite: no dxcompiler.dll found (SIM_QVFR_DXC_DIR, the core's folder, the Windows SDK): "
+                "rewrites off");
+            return;
+        }
+        logf("dxil rewrite: dxcompiler.dll from %s; validator %s", narrow(d.status.folder).c_str(),
+             d.status.validator ? ("dxil.dll " + std::to_string(d.status.validatorMajor) + "." +
+                                   std::to_string(d.status.validatorMinor))
+                                      .c_str()
+                                : "none (only the BYPASS hash, unvalidated)");
+    });
+    return d.status;
+}
+
+bool is_dxil_container(const uint8_t* data, size_t size) {
+    if (!data || size < 32 || std::memcmp(data, "DXBC", 4) != 0) return false;
+    uint32_t count = 0;
+    std::memcpy(&count, data + 28, 4);
+    for (uint32_t i = 0; i < count && 32 + i * 4 + 4 <= size; ++i) {
+        uint32_t off = 0;
+        std::memcpy(&off, data + 32 + i * 4, 4);
+        if (off + 8 <= size && std::memcmp(data + off, "DXIL", 4) == 0) return true;
+    }
+    return false;
+}
+
+void stamp_bypass(std::vector<uint8_t>& container) {
+    if (container.size() >= 20) std::memset(container.data() + 4, 0x01, 16);
+}
+
+std::string disassemble(const uint8_t* data, size_t size, std::string* error) {
+    if (!dxc_load().compiler) {
+        if (error) *error = dxc_load().error;
+        return {};
+    }
+    ComPtr<IDxcCompiler> compiler;
+    ComPtr<IDxcBlobEncoding> text;
+    ComPtr<IDxcBlobEncoding> blob = blob_of(data, size, DXC_CP_ACP);
+    if (!blob || FAILED(dxc().compilerCreate(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) ||
+        FAILED(compiler->Disassemble(blob.Get(), &text)) || !text) {
+        if (error) *error = "Disassemble failed";
+        return {};
+    }
+    std::string s(static_cast<const char*>(text->GetBufferPointer()), text->GetBufferSize());
+    while (!s.empty() && s.back() == '\0') s.pop_back();
+    return s;
+}
+
+Result rewrite(const uint8_t* data, size_t size, const Options& o) {
+    Result r;
+    if (!is_dxil_container(data, size)) {
+        r.error = "not a DXIL container";
+        return r;
+    }
+    const std::string ir = disassemble(data, size, &r.error);
+    if (ir.empty()) return r;
+    std::string linked;
+    if (o.linkedVs && o.linkedVsSize) linked = disassemble(o.linkedVs, o.linkedVsSize, &r.error);
+    IrEdit edit = transform_ir(ir, o, linked);
+    {
+        Module m;
+        m.load(ir);
+        Entry e;
+        std::string ignored;
+        if (read_entry(m, e, ignored)) r.stage = e.stage;
+    }
+    r.notes = edit.notes;
+    if (!edit.error.empty()) {
+        r.error = edit.error;
+        logd("dxil rewrite: %s refused: %s", r.stage.c_str(), r.error.c_str());
+        return r;
+    }
+    r.changed = edit.changed;
+    if (o.transform != Transform::kNone && !edit.changed) {
+        r.container.assign(data, data + size);
+        return r;
+    }
+    ComPtr<IDxcAssembler> assembler;
+    ComPtr<IDxcOperationResult> assembled;
+    ComPtr<IDxcBlobEncoding> text = blob_of(edit.ir.data(), edit.ir.size(), DXC_CP_UTF8);
+    HRESULT status = E_FAIL;
+    ComPtr<IDxcBlob> out;
+    if (!text || FAILED(dxc().compilerCreate(CLSID_DxcAssembler, IID_PPV_ARGS(&assembler))) ||
+        FAILED(assembler->AssembleToContainer(text.Get(), &assembled)) || !assembled ||
+        FAILED(assembled->GetStatus(&status)) || FAILED(status) || FAILED(assembled->GetResult(&out)) || !out) {
+        r.error = "assembling failed: " + error_text(assembled.Get());
+        logd("dxil rewrite: %s assembling failed: %s", r.stage.c_str(), r.error.c_str());
+        return r;
+    }
+    r.container.assign(static_cast<const uint8_t*>(out->GetBufferPointer()),
+                       static_cast<const uint8_t*>(out->GetBufferPointer()) + out->GetBufferSize());
+    bool ran = false;
+    const std::string invalid = validate(r.container, o.hash == Hash::kValidator, ran);
+    r.validated = ran && invalid.empty();
+    if (o.hash == Hash::kValidator && !r.validated) {
+        r.error = "validation: " + invalid;
+        r.container.clear();
+        logd("dxil rewrite: %s not valid: %s", r.stage.c_str(), r.error.c_str());
+        return r;
+    }
+    if (o.hash == Hash::kBypass) {
+        if (ran && !invalid.empty()) {
+            r.error = "validation: " + invalid;
+            r.container.clear();
+            return r;
+        }
+        stamp_bypass(r.container);
+    }
+    logd("dxil rewrite: %s -> ok (%s, %zu -> %zu bytes): %s", r.stage.c_str(),
+         r.validated ? (o.hash == Hash::kBypass ? "validated, BYPASS hash" : "validated and signed")
+                     : "BYPASS hash, not validated",
+         size, r.container.size(), r.notes.c_str());
+    return r;
+}
+
+std::vector<uint8_t> compile_hlsl(const std::string& source, const std::vector<std::wstring>& args,
+                                  std::string* error) {
+    if (!dxc_load().compiler) {
+        if (error) *error = dxc_load().error;
+        return {};
+    }
+    ComPtr<IDxcCompiler3> compiler;
+    if (FAILED(dxc().compilerCreate(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))) {
+        if (error) *error = "no IDxcCompiler3";
+        return {};
+    }
+    std::vector<LPCWSTR> argv;
+    for (const std::wstring& a : args) argv.push_back(a.c_str());
+    const DxcBuffer buffer{source.data(), source.size(), DXC_CP_UTF8};
+    ComPtr<IDxcResult> result;
+    HRESULT status = E_FAIL;
+    ComPtr<IDxcBlob> object;
+    if (FAILED(compiler->Compile(&buffer, argv.data(), static_cast<UINT32>(argv.size()), nullptr,
+                                 IID_PPV_ARGS(&result))) ||
+        !result || FAILED(result->GetStatus(&status)) || FAILED(status) || FAILED(result->GetResult(&object)) ||
+        !object) {
+        if (error) *error = error_text(result.Get());
+        return {};
+    }
+    const auto* p = static_cast<const uint8_t*>(object->GetBufferPointer());
+    return std::vector<uint8_t>(p, p + object->GetBufferSize());
+}
+
+}  // namespace simqvfr::dxil

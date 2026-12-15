@@ -12,6 +12,7 @@
 #include <cwchar>
 
 #include "../../engine/framegen_wanted.h"
+#include "../../engine/shader_dump.h"
 #include "../../log.h"
 #include "../../probe/focus_ngx.h"
 #include "fingerprint_gate.h"
@@ -105,6 +106,8 @@ public:
         // ACE's API path draws its focus views from ACE's single-pass stereo lists: on before ACE makes its renderer.
         if (s.compose && !simqvfr::ace_fingerprints_closed())
             simqvfr::ace_single_pass_stereo_on();
+        if (s.mode == 3)  // [experiment] shader_dump: the core's dump of each pipeline's VS/PS (before ACE makes them)
+            simqvfr::shader_dump_start(ini);
         if (s.mode == 3 && read_uint(ini, L"replay_shader_capture", 0) != 0)
             simqvfr::replay_shader_capture_enable();  // (before the game makes its pipelines)
         if (s.mode == 3)

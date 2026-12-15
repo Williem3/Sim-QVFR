@@ -24,6 +24,7 @@
 #include <wrl/client.h>
 
 #include "../../engine/code_patch.h"
+#include "../../engine/shader_dump.h"
 #include "../../log.h"
 #include "../../xr.h"
 #include "../../probe/d3d11_capture.h"  // write_png_bgra
@@ -1808,6 +1809,7 @@ void note_sky_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& ps) {
     if (!pso)
         return;
     shader_capture_note(pso, "ps", ps);  // (replay_shader_capture)
+    shader_dump_note("ps", ps.pShaderBytecode, ps.BytecodeLength);  // ([experiment] shader_dump, the core's)
     AcquireSRWLockExclusive(&focus.psoLock);  // a pipeline just made: what an older one at this address was is forgotten
     focus.skyPsos.erase(pso);
     const int was = drop_kind_label(pso);
@@ -1848,6 +1850,7 @@ void note_tyre_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& vs) {
     if (!pso)
         return;
     shader_capture_note(pso, "vs", vs);  // (replay_shader_capture)
+    shader_dump_note("vs", vs.pShaderBytecode, vs.BytecodeLength);  // ([experiment] shader_dump, the core's)
     AcquireSRWLockExclusive(&focus.psoLock);  // a pipeline just made: an older one's record at this address goes
     focus.tyrePsos.erase(pso);
     focus.vsSeen.erase(pso);
