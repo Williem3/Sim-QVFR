@@ -512,8 +512,8 @@ typedef struct SqvfrD3D12MultiViewStart {
      * whose outputs are all room textures made again on slice 1 (their room reads through slice 1's views, veils
      * resampled per focus box); debug_image then answers slice 1 of the game's final room output (debugImage 1 keeps
      * the scene colour, tonemapped). PER_EYE: the game's per-eye draws into the room targets (one viewport over one
-     * eye) made again into that eye's focus view by per-eye twins. DLSS: the next stage (logged as not built by a core
-     * without it). */
+     * eye) made again into that eye's focus view by per-eye twins. DLSS: the mod upscales the focus views itself
+     * (focus_source, focus_hand_back, SqvfrD3D12MultiViewFrame::focusShift); needs POST. */
     uint32_t stages;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
@@ -528,7 +528,25 @@ typedef struct SqvfrD3D12MultiViewFrame {
      * SqvfrFocusImages::set_gaze gives it and the core composes a focus image (SqvfrFocusImage::offset); the core places
      * it with the FOV the game's views were located with. 0 (or not given): in the eye's NDC, as above. */
     int32_t centreOffAxis;
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_DLSS: a sub-pixel shift of each focus view's geometry in
+     * the focus pass, in focus pixels (x right, y down): the mod's own jitter for its focus views' upscaler in place of
+     * the eye's (0, and a mod built before it: none). */
+    float focusShift[2][2];
 } SqvfrD3D12MultiViewFrame;
+
+/* Stage SQVFR_MV12_STAGE_DLSS (appended to ABI 1, 2026-12-15): where a texture the game hands its upscaler has its
+ * focus views (SqvfrD3D12MultiView::focus_source). */
+typedef struct SqvfrD3D12MultiViewSource {
+    uint32_t size;
+    void* room;           /* the room texture (ID3D12Resource*) whose second array slice holds them */
+    uint32_t subresource; /* that slice's mip 0 */
+    int32_t state;        /* its D3D12_RESOURCE_STATES in the list as the game's barriers left it (0: not seen) */
+    int32_t how;          /* 1 the texture itself, 2 copied from the room texture, 3 made by a pass that read it,
+                             4 the only single-sample room texture of its format */
+    uint32_t rect[2][4];  /* each focus view's x, y, width, height in that slice (the frame being recorded) */
+    float density[2];     /* focus pixels per eye pixel, x and y: the eye's jitter and motion vectors scale by it */
+    int32_t format;       /* the room texture's DXGI_FORMAT */
+} SqvfrD3D12MultiViewSource;
 
 typedef struct SqvfrD3D12MultiView {
     uint32_t size; /* sizeof as the core was built */
@@ -550,6 +568,15 @@ typedef struct SqvfrD3D12MultiView {
     /* Appended to ABI 1 (2026-12-15): the serial of the image debug_image last answered (SqvfrFocusImage::serial):
      * it changes only when the game's passes copied new focus views. 0: none yet. */
     uint64_t (*debug_serial)(void);
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_DLSS: a mod that upscales the focus views itself (the
+     * game's upscaler can't read a second array slice). focus_source: `resource` (an input the game hands its upscaler)
+     * traced to its focus views, `list` the game's command list (ID3D12GraphicsCommandList*); 1 found. focus_hand_back:
+     * the mod's upscaled focus view `eye` (`ours`, an ID3D12Resource* in D3D12_RESOURCE_STATES `oursState`, held by the
+     * core until used) put into slice 1 of the room texture the game's upscaler output `gameOutput` goes to: 1 now
+     * (it is a room texture), 2 when the game next copies it into one or a pass reads it and writes one (within two
+     * frames), 0 refused. */
+    int32_t (*focus_source)(void* list, void* resource, SqvfrD3D12MultiViewSource* out);
+    int32_t (*focus_hand_back)(void* list, void* gameOutput, int32_t eye, void* ours, int32_t oursState);
 } SqvfrD3D12MultiView;
 
 enum {
@@ -604,7 +631,12 @@ enum {
     SQVFR_MV12_PER_EYE_TWINS = 40,
     /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_POST: resolves between two room textures made for slice 1
      * too (the game's MSAA resolve before its post). */
-    SQVFR_MV12_SLICE_RESOLVES = 41
+    SQVFR_MV12_SLICE_RESOLVES = 41,
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_DLSS: upscaler inputs traced to their room texture, focus
+     * outputs handed back into slice 1, hand-backs dropped. */
+    SQVFR_MV12_FOCUS_SOURCES = 42,
+    SQVFR_MV12_HAND_BACKS = 43,
+    SQVFR_MV12_HAND_BACKS_DROPPED = 44
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */

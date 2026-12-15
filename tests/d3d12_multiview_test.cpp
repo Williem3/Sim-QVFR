@@ -429,6 +429,89 @@ void post_logic_checks() {
     check(centreOk && outside, "post: the veil's map sends a focus view's centre to its box centre, outside unchanged");
 }
 
+// ---- F1b stage 3 (DLSS per focus view): the pure parts ----
+
+void dlss_logic_checks() {
+    // The focus shift moves only the focus pass's clip remap, by 2 shift / size in NDC (y down in pixels, up in NDC).
+    mv::Geometry g;
+    g.eyeW = 2076;
+    g.eyeH = 1667;
+    g.box = 0.25;
+    g.centre[1][0] = 0.1f;
+    mv::focus_size(g, 2.75, 0);
+    float a[mv::kRows * 4], b[mv::kRows * 4], e0[mv::kRows * 4], e1[mv::kRows * 4];
+    mv::remap_rows(g, true, a);
+    mv::Geometry s = g;
+    s.shift[1][0] = 0.5f;
+    s.shift[1][1] = -0.25f;
+    mv::remap_rows(s, true, b);
+    mv::per_eye_rows(s, 1, e1);
+    mv::remap_rows(s, false, e0);
+    const bool shifted = close_to(b[6] - a[6], 2 * 0.5 / g.focusW, 1e-7) &&
+                         close_to(b[7] - a[7], 2 * 0.25 / g.focusH, 1e-7) && b[2] == a[2] && b[3] == a[3] &&
+                         std::memcmp(a + 8, b + 8, 16 * sizeof(float)) == 0 && e1[2] == b[6] && e1[3] == b[7];
+    float a0[mv::kRows * 4];
+    mv::remap_rows(g, false, a0);
+    check(
+        shifted && std::memcmp(a0, e0, sizeof(a0)) == 0,
+        "dlss: a focus shift moves the focus pass's clip remap only (its eye, its per-eye rows; pixel maps unchanged)");
+    // The rects and density: focus view e at x = e x focusW; the density the remap scales jitter and vectors by.
+    uint32_t rect[2][4];
+    float density[2];
+    mv::focus_rects(g, rect, density);
+    check(rect[1][0] == g.focusW && rect[1][2] == g.focusW && rect[0][3] == g.focusH &&
+              close_to(density[0], g.focusW / (2076 * 0.25), 1e-5) &&
+              close_to(density[1], g.focusH / (1667 * 0.25), 1e-5),
+          "dlss: the focus views' rects in slice 1 and their density");
+    check(mv::copy_compatible(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT) &&
+              mv::copy_compatible(DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) &&
+              !mv::copy_compatible(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT),
+          "dlss: copy-compatible formats (one typeless family), others refused");
+    // Our sequence: 8 phases of Halton(2, 3) within half a pixel.
+    bool inHalf = true;
+    for (uint64_t f = 0; f < 16; ++f) {
+        float j[2];
+        mv::own_jitter(f, j);
+        inHalf = inHalf && j[0] >= -0.5f && j[0] < 0.5f && j[1] >= -0.5f && j[1] < 0.5f;
+    }
+    // ACE's jitter history: a period of 8 found and its next value predicted; a non-repeating history predicts none.
+    mv::JitterHistory h, noise;
+    for (int i = 0; i < 24; ++i) {
+        float j[2];
+        mv::own_jitter(static_cast<uint64_t>(i), j);
+        h.add(j[0] * 0.9f, j[1] * 0.9f);
+        noise.add(static_cast<float>(i) * 0.01f, 0);
+    }
+    float p[2] = {}, want[2], q[2];
+    mv::own_jitter(24, want);
+    const bool predicted = h.predict(p) && close_to(p[0], want[0] * 0.9f, 1e-6) &&
+                           close_to(p[1], want[1] * 0.9f, 1e-6) && !noise.predict(q);
+    check(inHalf && predicted, "dlss: our jitter stays within half a pixel; ACE's periodic jitter predicted");
+    // What the focus pass draws and what the upscaler is told agree: drawn = sign x (shift / sign + the eye's jitter
+    // x density as drawn) = sign x told, in mode 1 (with a prediction off by a bit) and mode 0 (no shift).
+    const float own[2] = {0.25f, -0.125f}, pred[2] = {0.2f, -0.3f}, eye[2] = {0.23f, -0.31f}, d[2] = {2.5f, 2.2f},
+                sign[2] = {-1, -1};
+    float shift[2], told1[2], told0[2];
+    mv::focus_shift(own, pred, 0.5f, d, sign, shift);
+    mv::focus_told_jitter(1, eye, own, pred, 0.5f, d, told1);
+    mv::focus_told_jitter(0, eye, own, pred, 0.5f, d, told0);
+    const float drawn1[2] = {shift[0] + sign[0] * d[0] * 0.5f * eye[0], shift[1] + sign[1] * d[1] * eye[1]};
+    const float drawn0[2] = {sign[0] * d[0] * 0.5f * eye[0], sign[1] * d[1] * eye[1]};
+    const bool agree = close_to(drawn1[0], sign[0] * told1[0], 1e-6) && close_to(drawn1[1], sign[1] * told1[1], 1e-6) &&
+                       close_to(drawn0[0], sign[0] * told0[0], 1e-6) && close_to(drawn0[1], sign[1] * told0[1], 1e-6) &&
+                       std::fabs(told1[0] - own[0]) < 0.1f;
+    // Control: a told jitter that ignores the density (the eye's as it is) disagrees with what the focus pass drew.
+    const float naive = eye[1];
+    std::printf(
+        "d3d12 multiview gate F1b dlss jitter: shift=%.4f,%.4f told1=%.4f,%.4f told0=%.4f,%.4f agree=%d -> %s\n",
+        shift[0], shift[1], told1[0], told1[1], told0[0], told0[1], agree ? 1 : 0,
+        agree ? "PASS" : "CHECK (see the FAIL lines)");
+    std::printf("d3d12 multiview gate F1b dlss jitter control: the eye's jitter told unscaled, off by %.4f px -> %s\n",
+                std::fabs(drawn0[1] - sign[1] * naive),
+                std::fabs(drawn0[1] - sign[1] * naive) > 1e-3 ? "FAIL as it must" : "CHECK (the control passed)");
+    check(agree, "dlss: the focus pass's drawn jitter and the told one agree in both modes");
+}
+
 // ---- the root signature append ----
 
 std::vector<uint8_t> serialize(const D3D12_ROOT_SIGNATURE_DESC& d) {
@@ -1881,6 +1964,213 @@ RWByteAddressBuffer H : register(u1);
                     0
                 ? "PASS"
                 : "CHECK (see the FAIL lines)");
+        // ---- F1b stage 3 (DLSS per focus view): the core's half (NGX doesn't run on WARP: the mod's evaluation isn't
+        // here). An upscaler input traced to its room texture (itself, copied from it); our focus output handed back
+        // into slice 1 now (the game's output a room texture), after the game copies its output into one, and after
+        // a full-screen pass reads it and writes one. The focus shift moves slice 1's coverage by its pixels.
+        {
+            mv::set_stages(mv::kStagePost | mv::kStageDlss, true);
+            const UINT fw = used.focusW, fh = used.focusH;
+            // upscaled: a focus view's upscaled image, 0.75 everywhere; the game's per-view output (not a room texture).
+            ComPtr<ID3D12Resource> upscaled, perView;
+            D3D12_RESOURCE_DESC od = colour->GetDesc();
+            od.Width = fw;
+            od.Height = fh;
+            od.Flags = D3D12_RESOURCE_FLAG_NONE;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(&upscaled));
+            od.Width = kEye;
+            od.Height = kEye;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(&perView));
+            {
+                float* q = nullptr;
+                up2->Map(0, nullptr, reinterpret_cast<void**>(&q));
+                for (UINT i = 0; i < 256 * fh / 4; ++i) q[i] = 0.75f;  // (rows of 256 bytes: 16 texels)
+                up2->Unmap(0, nullptr);
+            }
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            for (UINT x0 = 0; x0 < fw; x0 += 16) {  // (the upload's rows hold 16 texels: the image in strips)
+                D3D12_TEXTURE_COPY_LOCATION to{upscaled.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                    from{up2.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                from.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, std::min(16u, fw - x0), fh, 1, 256};
+                r.list->CopyTextureRegion(&to, x0, 0, 0, &from, nullptr);
+            }
+            D3D12_RESOURCE_BARRIER ob{};
+            ob.Transition = {upscaled.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &ob);
+            r.list->Close();
+            {
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            }
+            // focus_source: the room colour itself; the per-view texture once copied from it; a texture of a format
+            // several room textures share and no lineage: none.
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            D3D12_RESOURCE_BARRIER cb[2] = {};
+            cb[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, cb);
+            D3D12_TEXTURE_COPY_LOCATION to{perView.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                from{colour.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            const D3D12_BOX left{0, 0, 0, kEye, kEye, 1};
+            r.list->CopyTextureRegion(&to, 0, 0, 0, &from, &left);
+            mv::FocusSource itself, copied, none;
+            const bool srcItself = mv::focus_source(r.list.Get(), colour.Get(), itself) && itself.how == 1 &&
+                                   itself.subresource == 1 && itself.rect[1][0] == fw && itself.rect[1][2] == fw &&
+                                   itself.state == D3D12_RESOURCE_STATE_COPY_SOURCE &&
+                                   close_to(itself.density[0], fw / (kEye * g.box), 1e-4);
+            const bool srcCopied =
+                mv::focus_source(r.list.Get(), perView.Get(), copied) && copied.how == 2 && copied.room == colour.Get();
+            const bool srcNone = !mv::focus_source(r.list.Get(), veilTex.Get(), none);
+            std::swap(cb[0].Transition.StateBefore, cb[0].Transition.StateAfter);
+            r.list->ResourceBarrier(1, cb);
+            r.list->Close();
+            {
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            }
+            check(srcItself && srcCopied && srcNone && errors("dlss sources") == 0,
+                  "dlss: upscaler inputs traced (the room texture itself with its state in the list; a copy of it); "
+                  "a texture with no lineage and no single room of its format: none");
+            // Hand-backs: into cTex (a room texture, its slice 1 cleared to -3 by postRecord's clear) now; then a copy
+            // of the game's per-view output into bTex; then a full-screen pass that reads it and writes bTex.
+            auto rect_is = [&](const std::vector<float>& px, int eye, float v) {
+                int wrong = 0;
+                for (UINT y = 0; y < fh; ++y)
+                    for (UINT x = eye * fw; x < (eye + 1) * fw; ++x) wrong += px[(y * kAtlasW + x) * 4] == v ? 0 : 1;
+                return wrong;
+            };
+            const uint64_t hands0 = mv::count(mv::kHandBacks);
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            const float clearC[4] = {-3, -3, -3, -3}, clearB[4] = {-2, -2, -2, -2};
+            r.list->ClearRenderTargetView(cRtv, clearC, 0, nullptr);
+            r.list->ClearRenderTargetView(bRtv, clearB, 0, nullptr);
+            cb[0].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            r.list->ResourceBarrier(1, cb);
+            const int now =
+                mv::focus_hand_back(r.list.Get(), cTex.Get(), 1, upscaled.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+            const int later =
+                mv::focus_hand_back(r.list.Get(), perView.Get(), 0, upscaled.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+            std::swap(cb[0].Transition.StateBefore, cb[0].Transition.StateAfter);
+            cb[1].Transition = {perView.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(2, cb);
+            D3D12_RESOURCE_BARRIER bb{};
+            bb.Transition = {bTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                             D3D12_RESOURCE_STATE_COPY_DEST};
+            r.list->ResourceBarrier(1, &bb);
+            D3D12_TEXTURE_COPY_LOCATION intoB{bTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                fromView{perView.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            r.list->CopyTextureRegion(&intoB, 0, 0, 0, &fromView, nullptr);  // (the game composing its eye's output)
+            std::swap(bb.Transition.StateBefore, bb.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &bb);
+            std::swap(cb[1].Transition.StateBefore, cb[1].Transition.StateAfter);
+            r.list->ResourceBarrier(1, &cb[1]);
+            r.list->Close();
+            {
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            }
+            const std::vector<float> c1h = read_slice(r, cTex.Get(), 1), b1h = read_slice(r, bTex.Get(), 1),
+                                     b0h = read_slice(r, bTex.Get(), 0);
+            const int nowWrong = rect_is(c1h, 1, 0.75f) + rect_is(c1h, 0, -3.0f);
+            const int copyWrong = rect_is(b1h, 0, 0.75f) + rect_is(b1h, 1, -2.0f);
+            const bool b0Kept = b0h[0] != 0.75f;  // (slice 0 holds the game's copy, never upscaled)
+            // The pass trigger: the game's composite reads the per-view output (table at 400) and writes bTex.
+            r.device->CreateShaderResourceView(perView.Get(), &sv2, cpuAt(stage.Get(), 6));
+            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 400), cpuAt(stage.Get(), 6),
+                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            r.device->CreateShaderResourceView(veilTex.Get(), &sv2, cpuAt(big.Get(), 401));
+            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 402), cpuAt(stage.Get(), 2),
+                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), postPso.Get());
+            const int laterPass =
+                mv::focus_hand_back(r.list.Get(), perView.Get(), 1, upscaled.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+            ID3D12DescriptorHeap* hs[] = {big.Get()};
+            r.list->SetDescriptorHeaps(1, hs);
+            D3D12_RESOURCE_BARRIER pb[3] = {};
+            pb[0].Transition = {perView.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            pb[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            pb[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            r.list->ResourceBarrier(3, pb);
+            r.list->OMSetRenderTargets(1, &bRtv, FALSE, nullptr);
+            r.list->ClearRenderTargetView(bRtv, clearB, 0, nullptr);
+            r.list->RSSetViewports(1, &whole);
+            const D3D12_RECT wholeRect{0, 0, LONG(kAtlasW), LONG(kEye)};
+            r.list->RSSetScissorRects(1, &wholeRect);
+            r.list->SetGraphicsRootSignature(gRoot.Get());
+            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(400));
+            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            r.list->DrawInstanced(3, 1, 0, 0);
+            for (auto& x : pb) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+            r.list->ResourceBarrier(3, pb);
+            r.list->Close();
+            {
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            }
+            const int passWrong = rect_is(read_slice(r, bTex.Get(), 1), 1, 0.75f);
+            const uint64_t hands = mv::count(mv::kHandBacks) - hands0;
+            std::snprintf(what, sizeof(what),
+                          "dlss: focus outputs handed back into slice 1 (now %d wrong; after the game's copy %d wrong; "
+                          "after its composite pass %d wrong; %llu in all), slice 0 left the game's",
+                          nowWrong, copyWrong, passWrong, static_cast<unsigned long long>(hands));
+            const bool handsOk = now == 1 && later == 2 && laterPass == 2 && nowWrong == 0 && copyWrong == 0 &&
+                                 passWrong == 0 && b0Kept && hands == 3;
+            check(handsOk && errors("dlss hand-backs") == 0, what);
+            // The focus shift: a pixel to the right moves slice 1's covered pixels of that eye a pixel right.
+            auto covered = [&](const std::vector<float>& px, int eye) {
+                std::vector<int> c;
+                for (UINT y = 0; y < fh; ++y)
+                    for (UINT x = eye * fw; x < (eye + 1) * fw; ++x)
+                        if (px[(y * kAtlasW + x) * 4] != -1.0f) c.push_back(static_cast<int>(y * kAtlasW + x));
+                return c;
+            };
+            record(true);
+            const std::vector<float> plain = read_slice(r, colour.Get(), 1);
+            mv::Geometry moved = g;
+            moved.shift[0][0] = 1.0f;
+            mv::frame_from(moved, 1.0, 0);
+            record(true);
+            const std::vector<float> shiftedPx = read_slice(r, colour.Get(), 1);
+            mv::frame_from(g, 1.0, 0);
+            std::vector<int> c0 = covered(plain, 0), cMoved = covered(shiftedPx, 0);
+            for (int& i : c0) ++i;
+            const bool shiftOk = !c0.empty() && c0 == cMoved && covered(plain, 1) == covered(shiftedPx, 1);
+            check(shiftOk && errors("dlss shift") == 0,
+                  "dlss: a focus shift of one pixel moves that eye's focus view a pixel right (the other's unchanged)");
+            // Control: the stage off: no source, no hand-back.
+            mv::set_stages(mv::kStagePost, true);
+            mv::FocusSource offSrc;
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            const bool offRefused =
+                !mv::focus_source(r.list.Get(), colour.Get(), offSrc) &&
+                mv::focus_hand_back(r.list.Get(), cTex.Get(), 0, upscaled.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
+            r.list->Close();
+            std::printf(
+                "d3d12 multiview gate F1b dlss: sources=%d/%d/%d hand_backs=%llu now_wrong=%d copy_wrong=%d "
+                "pass_wrong=%d shift=%d -> %s\n",
+                srcItself ? 1 : 0, srcCopied ? 1 : 0, srcNone ? 1 : 0, static_cast<unsigned long long>(hands), nowWrong,
+                copyWrong, passWrong, shiftOk ? 1 : 0,
+                handsOk && srcItself && srcCopied && srcNone && shiftOk ? "PASS" : "CHECK (see the FAIL lines)");
+            std::printf("d3d12 multiview gate F1b dlss control: stage off, source and hand-back refused=%d -> %s\n",
+                        offRefused ? 1 : 0, offRefused ? "FAIL as it must" : "CHECK (the control was served)");
+            check(offRefused, "dlss: control, the stage off serves no source and no hand-back");
+        }
         // Control: the stage off (a mod that doesn't ask for it): slice 1 of the post's output stays as cleared.
         mv::set_stages(0, true);
         postRecord(whole, false);
@@ -2076,6 +2366,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     simqvfr::log_async(false);  // (every line in the test's log, also when a check ends the run)
     logic_checks();
     post_logic_checks();
+    dlss_logic_checks();
     placement_checks();
     root_checks();
     if (!dxil::dxc_load().compiler) {

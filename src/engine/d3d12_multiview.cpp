@@ -155,7 +155,10 @@ enum Said {
     kSayRect,
     kSayPerEyeTwin,
     kSayPerEye,
-    kSayResolve
+    kSayResolve,
+    kSayLineage,
+    kSayHandBack,
+    kSaySource
 };
 
 struct Room {
@@ -1985,6 +1988,11 @@ struct ListState {
     std::unique_ptr<uint32_t[]> consts;  // 64 x 64 (made at the first constants)
     // Each resource's state as this list's barriers left it ((resource, subresource), UINT_MAX: all of it).
     std::map<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES> states;
+    // F1b stage 3: the last analysed pass's non-room reads and room output (a pending hand-back's trigger).
+    ID3D12Resource* handReads[4] = {};
+    ID3D12Resource* handOut = nullptr;
+    D3D12_RESOURCE_STATES handState = D3D12_RESOURCE_STATE_COMMON;
+    bool handNew = false;
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -2086,6 +2094,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                   PostPlan& plan);
 void post_begin(List* l, ListState& s, bool dispatch, const PostPlan& plan);
 void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan);
+void note_lineage(ID3D12Resource* made, ID3D12Resource* room, int how);
+void hand_back_from(List* l, ID3D12Resource* const* reads, uint32_t n, ID3D12Resource* room,
+                    D3D12_RESOURCE_STATES roomState);
+void hand_back_after(List* l, ListState& s);
 thread_local int passing = 0;  // our focus pass in progress on this thread: a wrapping layer's hooks pass through
 struct Passing {
     Passing() { ++passing; }
@@ -2535,8 +2547,10 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         dispatchOriginal(l, x, y, z);
     }
     const UINT groups[3] = {x, y, z};
-    post_after(l, state_of(l), true, 0, 0, groups,
+    ListState& s = state_of(l);
+    post_after(l, s, true, 0, 0, groups,
                [&](const PostPlan& plan) { dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]); });
+    hand_back_after(l, s);
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
     HookClock clock(kHookLists);
@@ -2637,6 +2651,16 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
         }
     }
     copyRegionOriginal(l, dst, x, y, z, src, box);
+    // Stage 3: a copy out of a room texture into another texture (a per-view input of the upscaler) traces it to the
+    // room texture; a copy of a pending hand-back's game output into a room texture takes ours along.
+    if (!ownCalls && (opts.stages & kStageDlss) && dst && src && dst->pResource && src->pResource &&
+        dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+        src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+        const bool fromRoom = room_of(src->pResource), intoRoom = room_of(dst->pResource);
+        if (fromRoom && !intoRoom) note_lineage(dst->pResource, src->pResource, 2);
+        if (!fromRoom && intoRoom)
+            hand_back_from(l, &src->pResource, 1, dst->pResource, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
     // A copy from a room texture's slice 0 into another's (the game's own whole-target copies: scene colour into its
     // history or refraction source, depth into its float copy): slice 1 copied the same way, so the focus views follow.
     if (ownCalls || !dst || !src || dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
@@ -3022,7 +3046,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
         const UINT none[3] = {};
         if (!post_after(l, s, false, v, i, none, [&](const PostPlan&) { drawOriginal(l, v, i, sv, si); }))
             per_eye_after(l, s, [&] { drawOriginal(l, v, i, sv, si); });
-        return;
+        return hand_back_after(l, s);
     }
     focus_pass(l, s, twin);
     drawOriginal(l, v, i, sv, si);
@@ -3039,7 +3063,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
         const UINT none[3] = {};
         if (!post_after(l, s, false, c, i, none, [&](const PostPlan&) { drawIndexedOriginal(l, c, i, si, bv, sinst); }))
             per_eye_after(l, s, [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); });
-        return;
+        return hand_back_after(l, s);
     }
     focus_pass(l, s, twin);
     drawIndexedOriginal(l, c, i, si, bv, sinst);
@@ -3664,6 +3688,106 @@ bool remake_descriptor(const ViewRec& rec, uint32_t id, HeapRec& heap, UINT inde
     return true;
 }
 
+// ---- F1b stage 3: the upscaler's inputs traced to their room textures, its focus outputs handed back ----
+
+struct Lineage {
+    ID3D12Resource* room = nullptr;
+    int how = 0;
+};
+SRWLOCK lineageLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12Resource*, Lineage> lineage;  // a texture outside the room -> the room texture it came from
+void note_lineage(ID3D12Resource* made, ID3D12Resource* room, int how) {
+    AcquireSRWLockExclusive(&lineageLock);
+    Lineage& l = lineage[made];
+    const bool changed = l.room != room || l.how != how;
+    l = {room, how};
+    ReleaseSRWLockExclusive(&lineageLock);
+    if (changed && say(kSayLineage, 16))
+        logf("d3d12 multiview: dlss: texture %p traced to room texture %p (%s)", static_cast<void*>(made),
+             static_cast<void*>(room), how == 2 ? "copied from it" : "made by a pass that read it");
+}
+
+struct HandBack {
+    ID3D12Resource* gameOutput = nullptr;  // (identity only)
+    int eye = 0;
+    ComPtr<ID3D12Resource> ours;
+    D3D12_RESOURCE_STATES oursState = D3D12_RESOURCE_STATE_COMMON;
+    uint64_t frame = 0;
+};
+std::mutex handLock;
+std::vector<HandBack> pendingHands;
+std::atomic<uint32_t> pendingCount{0};
+
+// Our focus output into slice 1 of `room` at focus view `eye`: the room's slice 1 from `roomState` to a copy's and back.
+bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState, int eye, ID3D12Resource* ours,
+                 D3D12_RESOURCE_STATES oursState) {
+    Room r{};
+    Geometry g;
+    if (!room_of(room, &r) || r.samples != 1 || !geometry_now(g)) return false;
+    const D3D12_RESOURCE_DESC od = ours->GetDesc();
+    if (!copy_compatible(od.Format, r.format)) {
+        if (say(kSayHandBack, 8))
+            logf("d3d12 multiview: dlss: focus output fmt %d can't be copied into room texture %p fmt %d: dropped",
+                 static_cast<int>(od.Format), static_cast<void*>(room), static_cast<int>(r.format));
+        return false;
+    }
+    uint32_t rect[2][4];
+    float density[2];
+    focus_rects(g, rect, density);
+    const UINT sub = subresource(0, 1, 0, r.mips, 2);
+    std::vector<D3D12_RESOURCE_BARRIER> to, back;
+    auto move = [&](ID3D12Resource* res, UINT s1, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES into) {
+        if (from == into) return;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {res, s1, from, into};
+        to.push_back(b);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        back.push_back(b);
+    };
+    move(room, sub, roomState, D3D12_RESOURCE_STATE_COPY_DEST);
+    move(ours, 0, oursState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Own own;
+    if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
+    D3D12_TEXTURE_COPY_LOCATION dst{room, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        src{ours, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    dst.SubresourceIndex = sub;
+    const D3D12_BOX box{
+        0, 0, 0, std::min<UINT>(static_cast<UINT>(od.Width), rect[eye][2]), std::min<UINT>(od.Height, rect[eye][3]), 1};
+    copyRegionOriginal(l, &dst, rect[eye][0], rect[eye][1], 0, &src, &box);
+    if (!back.empty()) barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
+    bump(kHandBacks);
+    if (say(kSayHandBack, 8))
+        logf("d3d12 multiview: dlss: focus view %d's upscaled image put into room texture %p's slice 1 (%ux%u at %u,0)",
+             eye, static_cast<void*>(room), box.right, box.bottom, rect[eye][0]);
+    return true;
+}
+
+// After a copy or a pass that moves a pending hand-back's game output into a room texture: ours goes there too.
+void hand_back_from(List* l, ID3D12Resource* const* reads, uint32_t n, ID3D12Resource* room,
+                    D3D12_RESOURCE_STATES roomState) {
+    if (!pendingCount.load(std::memory_order_relaxed) || !room || !room_of(room)) return;
+    std::vector<HandBack> take;
+    {
+        std::lock_guard<std::mutex> lock(handLock);
+        for (auto it = pendingHands.begin(); it != pendingHands.end();) {
+            if (std::find(reads, reads + n, it->gameOutput) != reads + n) {
+                take.push_back(std::move(*it));
+                it = pendingHands.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        pendingCount.store(static_cast<uint32_t>(pendingHands.size()));
+    }
+    for (HandBack& h : take)
+        if (!write_focus(l, room, roomState, h.eye, h.ours.Get(), h.oursState)) bump(kHandBacksDropped);
+}
+void hand_back_after(List* l, ListState& s) {
+    if (!s.handNew) return;
+    s.handNew = false;
+    if (pendingCount.load(std::memory_order_relaxed)) hand_back_from(l, s.handReads, 4, s.handOut, s.handState);
+}
+
 bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
                   PostPlan& plan) {
     // (post_after checked `passing` and holds it now)
@@ -3695,6 +3819,11 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     std::vector<VeilUse> veils;
     ID3D12Resource* output = dispatch ? nullptr : s.rtFirst;
     int outputRank = -1;
+    ID3D12Resource* roomRead[4] = {};  // (stage 3: the room textures it read, the texture it wrote)
+    DXGI_FORMAT roomReadFormat[4] = {};
+    uint32_t nRoomRead = 0, nHandReads = 0, nOtherTex = 0;
+    ID3D12Resource* otherTex = nullptr;
+    std::memset(s.handReads, 0, sizeof(s.handReads));
     for (UINT i = 0; i < shape->size() && i < 64; ++i) {
         const TableShape& ts = (*shape)[i];
         if (!ts.table || ts.sampler || !tables[i]) continue;
@@ -3714,6 +3843,16 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             }
             Room room{};
             const bool isRoom = rec.resource && room_of(rec.resource, &room);
+            if (rec.kind == 1 && isRoom && nRoomRead < 4) {
+                roomReadFormat[nRoomRead] = room.format;
+                roomRead[nRoomRead++] = rec.resource;
+            } else if (rec.kind == 1 && rec.resource && !isRoom && nHandReads < 4) {
+                s.handReads[nHandReads++] = rec.resource;
+            }
+            if (rec.kind == 2 && rec.resource && !isRoom && rec.dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+                otherTex = rec.resource;
+                ++nOtherTex;
+            }
             if (rec.kind == 1 && isRoom) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC v = rec.srv;
                 ++(rec.hasDesc && slice_srv(v) ? t.roomSrv : t.badView);
@@ -3803,6 +3942,18 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         plan.swaps[plan.nSwaps++] = {uses[u].param, heap.gpu + static_cast<UINT64>(heap.count + at) * heap.step};
     }
     note_post(s.gamePso, dispatch, why ? why : post_verdict_name(PostVerdict::kDouble), t, groups);
+    s.handOut = output;
+    s.handState = dispatch ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
+    s.handNew = true;
+    // Stage 3: a dispatch kept single that wrote one texture outside the room from room reads (a per-view copy of the
+    // scene for the upscaler): that texture's focus views are the room texture's, of its format if it read several.
+    if (why && dispatch && (opts.stages & kStageDlss) && nOtherTex == 1 && nRoomRead) {
+        const DXGI_FORMAT f = real_desc(otherTex).Format;
+        ID3D12Resource* from = roomRead[0];
+        for (uint32_t i = 0; i < nRoomRead; ++i)
+            if (copy_compatible(roomReadFormat[i], f)) from = roomRead[i];
+        note_lineage(otherTex, from, 3);
+    }
     if (why) {
         bump(kPostSingle);
         return false;
@@ -4250,7 +4401,9 @@ bool early(const Options& o) {
         logf("d3d12 multiview: stages: post %s, per-eye %s, DLSS %s",
              opts.stages & kStagePost ? "on (full-screen and compute post made again on slice 1)" : "off",
              opts.stages & kStagePerEye ? "on (per-eye draws made again into their eye's focus view)" : "off",
-             opts.stages & kStageDlss ? "asked (not built in this core)" : "off");
+             opts.stages & kStageDlss ? "on (the upscaler's inputs traced to their focus views, its focus outputs "
+                                        "handed back into slice 1: the mod upscales)"
+                                      : "off");
     hooksTick.store(GetTickCount64());
     hooked.store(true);
     if (!opts.secondDraw || !opts.bind || opts.census)
@@ -4443,6 +4596,22 @@ void frame(const Geometry& g) {
     }
     gate_frame();
     if (opts.census) census_frame(n);
+    if (pendingCount.load(std::memory_order_relaxed)) {  // (stage 3: a hand-back the game never moved: dropped)
+        std::lock_guard<std::mutex> lock(handLock);
+        const size_t before = pendingHands.size();
+        pendingHands.erase(std::remove_if(pendingHands.begin(), pendingHands.end(),
+                                          [&](const HandBack& h) { return h.frame + 2 < n; }),
+                           pendingHands.end());
+        if (const size_t gone = before - pendingHands.size()) {
+            bump(kHandBacksDropped, gone);
+            if (say(kSayHandBack, 8))
+                logf(
+                    "d3d12 multiview: dlss: %zu focus output(s) dropped: the game didn't move its output into a room "
+                    "texture within two frames",
+                    gone);
+        }
+        pendingCount.store(static_cast<uint32_t>(pendingHands.size()));
+    }
     if ((opts.stages & kStagePost) && !opts.debugImage) {  // the focus image's source: last frame's last post output
         ID3D12Resource* last = post.lastOutput.exchange(nullptr);
         if (last && last != post.finalSource.exchange(last)) {
@@ -4564,6 +4733,11 @@ void frame(const Geometry& g) {
                 "%llu final-output copies",
                 u(c[kPostDraws]), u(c[kPostDispatches]), u(c[kPostSingle]), u(c[kVeilsResampled]), u(c[kPostRingFull]),
                 u(c[kFinalCopies]));
+        if (opts.stages & kStageDlss)
+            logf(
+                "d3d12 multiview: dlss: last second %llu upscaler inputs traced to their room texture, %llu focus "
+                "outputs put into slice 1, %llu dropped",
+                u(c[kFocusSources]), u(c[kHandBacks]), u(c[kHandBacksDropped]));
         if (opts.stages & kStagePerEye)
             logf(
                 "d3d12 multiview: per eye: last second %llu per-eye draws made again into their focus view, %llu "
@@ -4749,6 +4923,85 @@ void set_touch(bool roomsOn, bool rootOn) {
              rootOn ? "on" : "OFF");
     opts.rooms = roomsOn;
     opts.root = rootOn;
+}
+
+bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, FocusSource& out) {
+    out = {};
+    Geometry g;
+    if (!resource || !list || !(opts.stages & kStageDlss) || !is_active() || !geometry_now(g)) return false;
+    ID3D12Resource* room = nullptr;
+    int how = 0;
+    if (room_of(resource)) {
+        room = resource;
+        how = 1;
+    } else {
+        AcquireSRWLockShared(&lineageLock);
+        if (const auto it = lineage.find(resource); it != lineage.end() && room_of(it->second.room)) {
+            room = it->second.room;
+            how = it->second.how;
+        }
+        ReleaseSRWLockShared(&lineageLock);
+    }
+    if (!room && is_live(resource)) {  // the only single-sample room texture of its format
+        const DXGI_FORMAT f = real_desc(resource).Format;
+        int found = 0;
+        AcquireSRWLockShared(&roomLock);
+        for (const auto& [r, info] : rooms)
+            if (info.samples == 1 && copy_compatible(info.format, f) && ++found == 1) room = r;
+        ReleaseSRWLockShared(&roomLock);
+        if (found != 1) room = nullptr;
+        how = room ? 4 : 0;
+    }
+    Room r{};
+    if (!room || !room_of(room, &r) || r.samples != 1) {
+        if (say(kSaySource, 8))
+            logf(
+                "d3d12 multiview: dlss: texture %p traced to no single-sample room texture: its focus views aren't "
+                "found",
+                static_cast<void*>(resource));
+        return false;
+    }
+    out.room = room;
+    out.subresource = subresource(0, 1, 0, r.mips, 2);
+    out.how = how;
+    out.format = r.format;
+    focus_rects(g, out.rect, out.density);
+    out.state = state_in_list(state_of(list), room, 0);  // (slice 1 follows slice 0: its barriers are mirrored)
+    bump(kFocusSources);
+    if (say(kSaySource, 8))
+        logf(
+            "d3d12 multiview: dlss: texture %p's focus views are in room texture %p (%s; fmt %d, state 0x%x in the "
+            "list)",
+            static_cast<void*>(resource), static_cast<void*>(room),
+            how == 1   ? "itself"
+            : how == 2 ? "copied from it"
+            : how == 3 ? "made by a pass that read it"
+                       : "the only room texture of its format",
+            static_cast<int>(r.format), static_cast<unsigned>(out.state));
+    return true;
+}
+
+int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
+                    D3D12_RESOURCE_STATES oursState) {
+    if (!list || !gameOutput || !ours || eye < 0 || eye > 1 || !(opts.stages & kStageDlss) || !is_active()) return 0;
+    if (room_of(gameOutput)) {  // (the upscaler's output in the state it wrote it in: a UAV)
+        const D3D12_RESOURCE_STATES st = state_in_list(state_of(list), gameOutput, 0);
+        if (write_focus(list, gameOutput, st ? st : D3D12_RESOURCE_STATE_UNORDERED_ACCESS, eye, ours, oursState))
+            return 1;
+        bump(kHandBacksDropped);
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(handLock);
+    for (auto it = pendingHands.begin(); it != pendingHands.end();)  // (one per output and eye: the latest)
+        it = it->gameOutput == gameOutput && it->eye == eye ? pendingHands.erase(it) : std::next(it);
+    pendingHands.push_back({gameOutput, eye, ours, oursState, frames.load()});
+    pendingCount.store(static_cast<uint32_t>(pendingHands.size()));
+    if (say(kSayHandBack, 8))
+        logf(
+            "d3d12 multiview: dlss: focus view %d's upscaled image waits for the game to move its output %p into a "
+            "room texture",
+            eye, static_cast<void*>(gameOutput));
+    return 2;
 }
 
 void set_stages(uint32_t stages, bool debugImage) {

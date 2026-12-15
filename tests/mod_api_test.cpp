@@ -3181,9 +3181,9 @@ void d3d12_multiview_append() {
           "d3d12_multiview: debug_frame appended after count");
     check(t && t->debug_serial &&
               offsetof(SqvfrD3D12MultiView, debug_serial) == beforeDebugFrame + sizeof(t->debug_frame) &&
-              offsetof(SqvfrD3D12MultiView, debug_serial) + sizeof(t->debug_serial) == sizeof(SqvfrD3D12MultiView) &&
+              offsetof(SqvfrD3D12MultiView, debug_serial) + sizeof(t->debug_serial) <= sizeof(SqvfrD3D12MultiView) &&
               t->debug_serial() == 0,
-          "d3d12_multiview: debug_serial appended after debug_frame, the table's new end; 0 before any image");
+          "d3d12_multiview: debug_serial appended after debug_frame (entries appended after it since); 0 before any image");
     // SqvfrFocusImage::serial (appended 2026-12-15): an image from a mod built before it reads 0 (always composed).
     SqvfrFocusImage oldImage = sqvfr::sized<SqvfrFocusImage>();
     oldImage.serial = 77;
@@ -3194,6 +3194,28 @@ void d3d12_multiview_append() {
           "focus image: a mod's struct cut before serial leaves it 0 (no stale check); a new one carries it");
     SqvfrD3D12MultiViewFrame none{sizeof(none)};
     check(t && t->debug_frame(&none) == 0, "d3d12_multiview: debug_frame answers 0 before any image");
+    // Stage DLSS (appended 2026-12-15): focusShift after centreOffAxis (a frame cut before it: no shift); focus_source
+    // and focus_hand_back after debug_serial, the table's new end; refused while no mod started the service.
+    SqvfrD3D12MultiViewFrame shifted{sizeof(SqvfrD3D12MultiViewFrame), 0.23, 0.2, {}, 2.0, 0.0, 1};
+    shifted.focusShift[1][0] = 0.25f;
+    shifted.focusShift[1][1] = std::nanf("");
+    simqvfr::mod_api::mv12_frame_args(&shifted, g, scale, scaleY, offAxis);
+    const bool withShift = g.shift[1][0] == 0.25f && g.shift[1][1] == 0.0f;
+    shifted.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewFrame, focusShift));
+    simqvfr::mod_api::mv12_frame_args(&shifted, g, scale, scaleY, offAxis);
+    check(withShift && g.shift[1][0] == 0.0f &&
+              offsetof(SqvfrD3D12MultiViewFrame, focusShift) ==
+                  offsetof(SqvfrD3D12MultiViewFrame, centreOffAxis) + sizeof(shifted.centreOffAxis),
+          "d3d12_multiview: focusShift appended (a NaN read as 0); a frame cut before it shifts nothing");
+    SqvfrD3D12MultiViewSource source{sizeof(source)};
+    check(t && t->focus_source && t->focus_hand_back &&
+              offsetof(SqvfrD3D12MultiView, focus_source) ==
+                  offsetof(SqvfrD3D12MultiView, debug_serial) + sizeof(t->debug_serial) &&
+              offsetof(SqvfrD3D12MultiView, focus_hand_back) + sizeof(t->focus_hand_back) ==
+                  sizeof(SqvfrD3D12MultiView) &&
+              t->focus_source(nullptr, nullptr, &source) == 0 &&
+              t->focus_hand_back(nullptr, nullptr, 0, nullptr, 0) == 0,
+          "d3d12_multiview: focus_source / focus_hand_back appended after debug_serial; refused with nothing started");
 }
 
 int SIM_QVFR_TEST_MAIN() {

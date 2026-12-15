@@ -124,6 +124,9 @@ struct Geometry {
     bool offAxis = false;
     bool tanKnown = false;
     float tan[2][4] = {};
+    // F1b stage 3: a sub-pixel shift of each focus view's geometry in the focus pass, in focus pixels (x right, y down):
+    // the caller's own jitter for the focus views' DLSS in place of the eye's (0, 0: none).
+    float shift[2][2] = {};
 };
 
 // An eye's forward axis in its NDC: (0, 0) only for a symmetric FOV (tangents left, right, up, down).
@@ -219,6 +222,10 @@ inline void remap_rows(const Geometry& g, bool focus, float (&rows)[kRows * 4]) 
         clip[1] = static_cast<float>(1.0 / by);
         clip[2] = static_cast<float>(-cx / bx);
         clip[3] = static_cast<float>(-cy / by);
+        if (focus && g.focusW && g.focusH) {  // (NDC' += 2 shift / size: clip' = clip * scale + offset * w)
+            clip[2] += static_cast<float>(2.0 * g.shift[e][0] / g.focusW);
+            clip[3] -= static_cast<float>(2.0 * g.shift[e][1] / g.focusH);
+        }
         const D3D12_VIEWPORT v = focus_viewport(g, e);
         float* map = rows + 8 + 8 * e;
         map[0] = v.TopLeftX;
@@ -609,6 +616,110 @@ inline void per_eye_rows(const Geometry& g, int eye, float (&rows)[kRows * 4]) {
     std::memcpy(rows, all + 4 * eye, 4 * sizeof(float));
     std::memcpy(rows + 8, all + 8 + 8 * eye, 8 * sizeof(float));
     rows[24] = 1.0f;
+}
+
+// ---- F1b stage 3 (DLSS per focus view): the focus views' places and scale, for a caller's upscaler ----
+
+// Each focus view's rectangle in slice 1 (x, y, w, h) and its density (focus pixels per eye pixel, x and y): the factor
+// an eye's jitter and motion vectors (in eye pixels) take in the focus view, which the remap scales with the geometry.
+inline void focus_rects(const Geometry& g, uint32_t (&rect)[2][4], float (&density)[2]) {
+    for (int e = 0; e < 2; ++e) {
+        const D3D12_VIEWPORT v = focus_viewport(g, e);
+        rect[e][0] = static_cast<uint32_t>(v.TopLeftX);
+        rect[e][1] = 0;
+        rect[e][2] = g.focusW;
+        rect[e][3] = g.focusH;
+    }
+    const double by = g.boxY > 0 ? g.boxY : g.box;
+    density[0] = g.eyeW && g.box > 0 ? static_cast<float>(g.focusW / (g.eyeW * g.box)) : 0.0f;
+    density[1] = g.eyeH && by > 0 ? static_cast<float>(g.focusH / (g.eyeH * by)) : 0.0f;
+}
+
+// Two formats a texture copy may join (the same, or one typeless family).
+inline DXGI_FORMAT format_family(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT:
+            return DXGI_FORMAT_R32_TYPELESS;
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_TYPELESS:
+            return DXGI_FORMAT_R16G16_TYPELESS;
+        default:
+            return f;
+    }
+}
+inline bool copy_compatible(DXGI_FORMAT a, DXGI_FORMAT b) {
+    return a == b || format_family(a) == format_family(b);
+}
+
+// The focus views' jitter for their upscaler. An eye's jitter (as the game tells its upscaler, in eye pixels; `drawnX`
+// the share of x the game really draws: ACE's single-pass stereo draws half) reaches the focus views scaled by the
+// density, since the remap scales the geometry. Mode 0 (scaled): the focus pass draws as it is, the upscaler is told
+// the eye's jitter x density (exact, but past half a focus pixel at a density over 1). Mode 1 (swap): the focus pass
+// is shifted by our own sub-pixel sequence less the eye's predicted jitter x density (`sign`: how a jitter moves the
+// geometry, x right / y down, +1 or -1), and the upscaler told ours plus what the prediction missed.
+inline float halton(uint32_t i, uint32_t base) {
+    float f = 1, r = 0;
+    for (; i; i /= base) {
+        f /= static_cast<float>(base);
+        r += f * static_cast<float>(i % base);
+    }
+    return r;
+}
+inline void own_jitter(uint64_t frame, float (&out)[2]) {  // 8 phases of Halton(2, 3), in [-0.5, 0.5)
+    const uint32_t i = static_cast<uint32_t>(frame % 8) + 1;
+    out[0] = halton(i, 2) - 0.5f;
+    out[1] = halton(i, 3) - 0.5f;
+}
+// The eye's next jitter from its history: the shortest period (1-64) the last two periods repeat; false: none found.
+struct JitterHistory {
+    std::vector<float> v;  // x, y pairs, the oldest first (at most 256 pairs)
+    void add(float x, float y) {
+        if (v.size() >= 512) v.erase(v.begin(), v.begin() + 2);
+        v.push_back(x);
+        v.push_back(y);
+    }
+    bool predict(float (&out)[2]) const {
+        const size_t n = v.size() / 2;
+        for (size_t p = 1; p <= 64 && 2 * p <= n; ++p) {
+            bool same = true;
+            for (size_t i = n - p; i < n && same; ++i)
+                same = std::fabs(v[2 * i] - v[2 * (i - p)]) < 1e-5f &&
+                       std::fabs(v[2 * i + 1] - v[2 * (i - p) + 1]) < 1e-5f;
+            if (same) {
+                out[0] = v[2 * (n - p)];
+                out[1] = v[2 * (n - p) + 1];
+                return true;
+            }
+        }
+        return false;
+    }
+};
+// The shift the focus pass draws (mode 1), from our jitter and the eye's predicted one (as told, eye pixels).
+inline void focus_shift(const float (&own)[2], const float (&predicted)[2], float drawnX, const float (&density)[2],
+                        const float (&sign)[2], float (&shift)[2]) {
+    shift[0] = sign[0] * (own[0] - density[0] * drawnX * predicted[0]);
+    shift[1] = sign[1] * (own[1] - density[1] * predicted[1]);
+}
+// The jitter the focus upscaler is told (NGX's convention, focus pixels): mode 0 the eye's scaled; mode 1 ours plus
+// the eye's jitter the prediction missed, scaled.
+inline void focus_told_jitter(int mode, const float (&eye)[2], const float (&own)[2], const float (&predicted)[2],
+                              float drawnX, const float (&density)[2], float (&told)[2]) {
+    const float dx = drawnX * (eye[0] - (mode ? predicted[0] : 0.0f)), dy = eye[1] - (mode ? predicted[1] : 0.0f);
+    told[0] = (mode ? own[0] : 0.0f) + density[0] * dx;
+    told[1] = (mode ? own[1] : 0.0f) + density[1] * dy;
 }
 
 // ---- a pipeline stream, copied deep (the twin is made later, on our worker) ----

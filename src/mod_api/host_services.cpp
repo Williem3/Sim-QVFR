@@ -901,6 +901,9 @@ bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, d
     scale = std::isfinite(f.scale) && f.scale > 0 ? f.scale : 1.0;
     scaleY = std::isfinite(f.scaleY) && f.scaleY > 0 ? f.scaleY : 0.0;
     offAxis = f.centreOffAxis != 0;  // (0 from a mod built before it: the centre in the eye's NDC)
+    for (int e = 0; e < 2; ++e)      // (0 from a mod built before it: no shift)
+        for (int c = 0; c < 2; ++c)
+            g.shift[e][c] = std::isfinite(f.focusShift[e][c]) ? std::clamp(f.focusShift[e][c], -4.0f, 4.0f) : 0.0f;
     return true;
 }
 
@@ -962,10 +965,42 @@ int32_t mv12_debug_frame(SqvfrD3D12MultiViewFrame* out) {
 uint64_t mv12_debug_serial() {
     return mv12::debug_serial();
 }
+int32_t mv12_focus_source(void* list, void* resource, SqvfrD3D12MultiViewSource* out) {
+    if (!out) return 0;
+    mv12::FocusSource f;
+    try {
+        if (!mv12::focus_source(static_cast<ID3D12GraphicsCommandList*>(list), static_cast<ID3D12Resource*>(resource),
+                                f))
+            return 0;
+    } catch (...) {
+        return 0;
+    }
+    SqvfrD3D12MultiViewSource o{};
+    o.size = sizeof(o);
+    o.room = f.room;
+    o.subresource = f.subresource;
+    o.state = static_cast<int32_t>(f.state);
+    o.how = f.how;
+    std::memcpy(o.rect, f.rect, sizeof(o.rect));
+    std::memcpy(o.density, f.density, sizeof(o.density));
+    o.format = static_cast<int32_t>(f.format);
+    sqvfr::write_sized(out, o);
+    return 1;
+}
+int32_t mv12_focus_hand_back(void* list, void* gameOutput, int32_t eye, void* ours, int32_t oursState) {
+    try {
+        return mv12::focus_hand_back(static_cast<ID3D12GraphicsCommandList*>(list),
+                                     static_cast<ID3D12Resource*>(gameOutput), eye, static_cast<ID3D12Resource*>(ours),
+                                     static_cast<D3D12_RESOURCE_STATES>(oursState));
+    } catch (...) {
+        return 0;
+    }
+}
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_SLICE_RESOLVES} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_HAND_BACKS_DROPPED} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FOCUS_SOURCES} == int{mv12::kFocusSources} &&
                   int{SQVFR_MV12_PER_EYE_DOUBLED} == int{mv12::kPerEyeDoubled} &&
                   int{SQVFR_MV12_POST_DRAWS} == int{mv12::kPostDraws} &&
                   int{SQVFR_MV12_STAGE_POST} == int{mv12::kStagePost} &&
@@ -986,7 +1021,9 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_debug_image,
                                               mv12_count,
                                               mv12_debug_frame,
-                                              mv12_debug_serial};
+                                              mv12_debug_serial,
+                                              mv12_focus_source,
+                                              mv12_focus_hand_back};
     return &table;
 }
 

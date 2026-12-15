@@ -108,6 +108,10 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run);
 // has hooked NGX; one observer (ACE's views4 DLSS extents, which key NGX's handles).
 using ReleaseObserver = void (*)(const void* handle);
 void set_release_observer(ReleaseObserver observer);
+// Called after each of the game's DLSS evaluations, on its list, with what it sent (the D3D12 multi-view route's focus
+// DLSS: games/ace/focus_images.cpp). One observer; null removes it.
+using AfterEvaluation = void (*)(ID3D12GraphicsCommandList* list, const EyeEval& eval, int eye);
+void set_after_evaluation(AfterEvaluation after);
 
 // Frame generation (the core's, layer/framegen.h): after each of the game's DLSS evaluations, on the game's own list,
 // its eye's motion vectors and depth copied from their subrect into textures of ours at 0,0, a few in turn per eye (the

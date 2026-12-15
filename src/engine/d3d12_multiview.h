@@ -96,6 +96,26 @@ bool running();  // the hooks are in
 // Whether the focus views are complete enough to show (the coverage gate, frame()): false while the stereo passes'
 // draws still wait for twins; debug_image answers nothing then, and the eyes go out without focus views.
 bool focus_ready();
+// F1b stage 3 (kStageDlss): a texture the game hands its upscaler, traced to the room texture whose slice 1 holds its
+// focus views: itself, the room texture it was copied from, the one a pass that made it read, else the only
+// single-sample room texture of its format. `state`: that slice-1 subresource's state in `list` as the game's barriers
+// left it (0: not seen in that list). `rect`, `density`: focus_rects of the frame being recorded.
+struct FocusSource {
+    ID3D12Resource* room = nullptr;
+    UINT subresource = 0;  // slice 1, mip 0
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    int how = 0;  // 1 itself, 2 copied from it, 3 made by a pass that read it, 4 the room texture of its format
+    uint32_t rect[2][4] = {};
+    float density[2] = {};
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, FocusSource& out);
+// Our upscaled focus view `eye` (`ours`, focusW x focusH, in `oursState`) into slice 1 of the room texture the game's
+// upscaler output goes to: now when `gameOutput` is a room texture (1), else when the game next copies it into one or a
+// pass reads it and writes one (2, pending for two frames). 0: refused (logged).
+int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
+                    D3D12_RESOURCE_STATES oursState);
+
 // The room census's busiest pipeline so far this second (the tests): draws into room targets outside a stereo pass.
 struct RoomCensusRow {
     uint64_t draws = 0;
@@ -174,6 +194,11 @@ enum Count : uint32_t {
     kPerEyeWaiting,
     kPerEyeTwins,
     kSliceResolves,  // F1b (post): resolves between two room textures made for slice 1 too
+    // F1b stage 3: upscaler inputs traced to their room texture (focus_source), and focus outputs handed back into slice
+    // 1 (now or after the pass that moves the game's output into a room texture), or dropped (logged).
+    kFocusSources,
+    kHandBacks,
+    kHandBacksDropped,
     kCounts
 };
 uint64_t count(Count which);

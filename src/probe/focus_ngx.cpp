@@ -65,6 +65,7 @@ bool watching() { return false; }
 void note_transition(ID3D12Resource*, D3D12_RESOURCE_STATES) {}
 void set_eye_live_out(uint64_t) {}
 void set_release_observer(ReleaseObserver) {}
+void set_after_evaluation(AfterEvaluation) {}
 bool evaluate(ID3D12GraphicsCommandList*, Feature*, const Inputs&) { return false; }
 
 #else
@@ -95,6 +96,7 @@ ReleaseFn releaseOriginal = nullptr;  // the game's releases, seen
 SRWLOCK lifeLock = SRWLOCK_INIT;
 std::atomic<uint64_t> generation{1};
 std::atomic<ReleaseObserver> releaseObserver{nullptr};
+std::atomic<AfterEvaluation> afterEvaluation{nullptr};
 // This thread's shared hold on lifeLock: SRW locks don't nest (a second shared acquire behind a waiting shutdown
 // deadlocks), so only the outermost scope takes it; a shutdown reached under it can't wait for exclusive either.
 thread_local int lifeDepth = 0;
@@ -1484,6 +1486,8 @@ NVSDK_NGX_Result evaluated(ID3D12GraphicsCommandList* l, const EyeEval& e, int e
     const NVSDK_NGX_Result r = run();
     if (ok(r))
         framegen_after(l, e, eye);
+    if (ok(r))
+        if (const AfterEvaluation after = afterEvaluation.load()) after(l, e, eye);
     return r;
 }
 
@@ -1979,6 +1983,9 @@ void release(Feature* f) {
 bool alive(const Feature* f) { return f && f->generation == generation.load(); }
 uint64_t lifetime() { return generation.load(); }
 void set_release_observer(ReleaseObserver observer) { releaseObserver.store(observer); }
+void set_after_evaluation(AfterEvaluation after) {
+    afterEvaluation.store(after);
+}
 bool in_lifetime(uint64_t life, const std::function<void()>& run) {
     const LifeShared hold;
     if (life != generation.load())

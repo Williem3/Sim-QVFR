@@ -301,9 +301,20 @@ pass and switches them in. What each side does:
   threads (disk-cached) at the first draw it makes into one eye; until it lands those draws stay eye only
   (`SQVFR_MV12_PER_EYE_WAITING`). Lines: `d3d12 multiview: per eye: pipeline P <vs> <ps> into the left|right eye:
   <what it got>` (once per pipeline, eye and outcome), `pipeline P: per-eye twin T ready (...)` or `no per-eye twin:
-  <why>`, and `per eye: last second ...` (`SQVFR_MV12_PER_EYE_DOUBLED`, `_PER_EYE_TWINS`). `SQVFR_MV12_STAGE_DLSS`: not
-  built yet (logged). Not yet: the game's upscaler on the focus views, placed (heap) targets, multisampled final
-  copies.
+  <why>`, and `per eye: last second ...` (`SQVFR_MV12_PER_EYE_DOUBLED`, `_PER_EYE_TWINS`). `SQVFR_MV12_STAGE_DLSS`
+  (with POST): the game's upscaler can't read a second array slice, so a mod that knows the game's upscaler calls
+  (ACE: its NGX evaluations) upscales the focus views itself: `focus_source(list, input, &src)` traces each input to
+  the room texture whose slice 1 holds its focus views (the texture itself, one it was copied from, one a pass that
+  made it read, else the only single-sample room texture of its format) and gives that slice's subresource, its state
+  in the list, each focus view's rectangle and the density (the factor the eye's jitter and motion vectors take in the
+  focus view); the mod copies the focus view out, upscales it and calls `focus_hand_back(list, gameOutput, eye, ours,
+  state)`: ours goes into slice 1 of the game's output if it is a room texture, else after the game next copies its
+  output into one or a pass reads it and writes one (within two frames). `SqvfrD3D12MultiViewFrame.focusShift`
+  (appended) shifts each focus view's geometry in the focus pass by sub-pixels (focus pixels, x right, y down): the
+  mod's own jitter in place of the eye's. Lines: `d3d12 multiview: dlss: texture P's focus views are in room texture
+  R (...)`, `dlss: texture P traced to room texture R (...)`, `dlss: focus view E's upscaled image put into ... /
+  waits for ... / dropped`, `dlss: last second ...` (`SQVFR_MV12_FOCUS_SOURCES`, `_HAND_BACKS`, `_HAND_BACKS_DROPPED`).
+  Not yet: an upscaler below DLAA on the focus views, placed (heap) targets, multisampled final copies.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel
