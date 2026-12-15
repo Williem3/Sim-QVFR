@@ -212,12 +212,14 @@ int SIM_QVFR_TEST_MAIN() {
             return 1;
         }
     }
-    {  // a focus image resting in PIXEL_SHADER_RESOURCE (a mod's): composed (no barrier to the state it is in: that one
-        // fails the list's Close and nothing is composed, F1a run 2)
+    // A focus image resting in PIXEL_SHADER_RESOURCE (a mod's): composed (no barrier to the state it is in: that one fails
+    // the list's Close and nothing is composed, F1a run 2). It lives until read_back below has flushed the queue: compose
+    // returns before the GPU has read it (released inside the block, it crashed or hung the test in about half the runs).
+    Microsoft::WRL::ComPtr<ID3D12Resource> resting;
+    {
         const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC d = frameB->GetDesc();
         d.Flags = D3D12_RESOURCE_FLAG_NONE;
-        Microsoft::WRL::ComPtr<ID3D12Resource> resting;
         const bool made = SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
                                                                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                                                         nullptr, IID_PPV_ARGS(&resting)));
