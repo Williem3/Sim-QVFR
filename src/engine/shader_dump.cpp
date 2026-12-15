@@ -70,18 +70,18 @@ bool shader_dump_on() {
     return on.load(std::memory_order_relaxed);
 }
 
-void shader_dump_note(const char* stage, const void* bytecode, size_t size) {
-    if (!on.load(std::memory_order_relaxed) || !bytecode || size < 32 || size > kMaxShaderBytes) return;
+std::string shader_dump_note(const char* stage, const void* bytecode, size_t size) {
+    if (!on.load(std::memory_order_relaxed) || !bytecode || size < 32 || size > kMaxShaderBytes) return {};
     std::string bytes(size, '\0');
-    if (!copy_bytes(bytecode, size, bytes.data()) || std::memcmp(bytes.data(), "DXBC", 4) != 0) return;
+    if (!copy_bytes(bytecode, size, bytes.data()) || std::memcmp(bytes.data(), "DXBC", 4) != 0) return {};
     const std::string name = name_of(bytes);
     AcquireSRWLockExclusive(&lock);
     const bool fresh = seen.insert(name).second;
     ReleaseSRWLockExclusive(&lock);
-    if (!fresh) return;
+    if (!fresh) return name;
     if (saved.fetch_add(1) >= kMaxFiles) {
         if (saved.load() == kMaxFiles + 1) logf("shader dump: %d files saved: no more this session", kMaxFiles);
-        return;
+        return name;
     }
     std::error_code ec;
     const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"shaders";
@@ -90,6 +90,91 @@ void shader_dump_note(const char* stage, const void* bytecode, size_t size) {
     std::ofstream(file, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     logf("shader dump: %s %s %zu B saved to logs\\shaders\\%s.dxil", stage ? stage : "?", name.c_str(), size,
          name.c_str());
+    return name;
+}
+
+namespace {
+std::atomic<int> censusLines{0};
+bool census_line() {
+    return censusLines.fetch_add(1) < kMaxFiles;
+}
+bool is_target(const D3D12_RESOURCE_DESC& d) {
+    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+           (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+}
+}  // namespace
+
+// The layout's per-instance elements as text (C types only: __try can't unwind C++ objects); false if unreadable.
+static bool per_instance_text(const D3D12_INPUT_LAYOUT_DESC* layout, char* out, size_t size, UINT* count) {
+    out[0] = 0;
+    *count = 0;
+    __try {
+        if (!layout || !layout->pInputElementDescs) return true;
+        *count = layout->NumElements;
+        size_t used = 0;
+        for (UINT i = 0; i < layout->NumElements && used + 1 < size; ++i) {
+            const D3D12_INPUT_ELEMENT_DESC& e = layout->pInputElementDescs[i];
+            if (e.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA) continue;
+            const int n =
+                std::snprintf(out + used, size - used, " %.40s%u/slot%u/step%u", e.SemanticName ? e.SemanticName : "?",
+                              e.SemanticIndex, e.InputSlot, e.InstanceDataStepRate);
+            if (n < 0) break;
+            used += static_cast<size_t>(n);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void shader_dump_pso(const void* pso, const std::string& vs, const std::string& ps,
+                     const D3D12_INPUT_LAYOUT_DESC* layout) {
+    if (!on.load(std::memory_order_relaxed) || !pso || !census_line()) return;
+    char inputs[512];
+    UINT count = 0;
+    const bool readable = per_instance_text(layout, inputs, sizeof(inputs), &count);
+    logf("shader dump: pso %p vs %s ps %s inputs %u per-instance:%s", pso, vs.empty() ? "-" : vs.c_str(),
+         ps.empty() ? "-" : ps.c_str(), count,
+         !readable   ? " (unreadable)"
+         : inputs[0] ? inputs
+                     : " none");
+}
+
+void shader_dump_target(const char* how, const void* resource, const D3D12_RESOURCE_DESC* desc, ID3D12Heap* heap,
+                        uint64_t offset) {
+    if (!on.load(std::memory_order_relaxed) || !desc || !resource || !is_target(*desc) || !census_line()) return;
+    if (heap) {
+        const D3D12_HEAP_DESC h = heap->GetDesc();
+        logf(
+            "shader dump: target %p %s %llux%u x%u fmt %d samples %u flags 0x%x: placed in heap %p at %llu (heap %llu "
+            "B, "
+            "flags 0x%x)",
+            resource, how, static_cast<unsigned long long>(desc->Width), desc->Height, desc->DepthOrArraySize,
+            static_cast<int>(desc->Format), desc->SampleDesc.Count, static_cast<unsigned>(desc->Flags),
+            static_cast<void*>(heap), static_cast<unsigned long long>(offset),
+            static_cast<unsigned long long>(h.SizeInBytes), static_cast<unsigned>(h.Flags));
+    } else {
+        logf("shader dump: target %p %s %llux%u x%u fmt %d samples %u flags 0x%x: committed", resource, how,
+             static_cast<unsigned long long>(desc->Width), desc->Height, desc->DepthOrArraySize,
+             static_cast<int>(desc->Format), desc->SampleDesc.Count, static_cast<unsigned>(desc->Flags));
+    }
+}
+
+void shader_dump_copy(const char* what, ID3D12Resource* dst, ID3D12Resource* src) {
+    if (!on.load(std::memory_order_relaxed) || !dst || !src) return;
+    const D3D12_RESOURCE_DESC d = dst->GetDesc(), s = src->GetDesc();
+    if (!is_target(d) && !is_target(s)) return;
+    static SRWLOCK pairLock = SRWLOCK_INIT;
+    static std::unordered_set<std::string> pairs;
+    char key[64];
+    std::snprintf(key, sizeof(key), "%p>%p", static_cast<void*>(src), static_cast<void*>(dst));
+    AcquireSRWLockExclusive(&pairLock);
+    const bool fresh = pairs.insert(key).second;
+    ReleaseSRWLockExclusive(&pairLock);
+    if (!fresh || !census_line()) return;
+    logf("shader dump: copy %s %p %llux%u fmt %d -> %p %llux%u fmt %d", what, static_cast<void*>(src),
+         static_cast<unsigned long long>(s.Width), s.Height, static_cast<int>(s.Format), static_cast<void*>(dst),
+         static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format));
 }
 
 }  // namespace simqvfr
