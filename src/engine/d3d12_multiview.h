@@ -71,6 +71,8 @@ void frame_from(Geometry geometry, double scale, double scaleY, bool offAxis = f
 void eye_tangents(const float (&tan)[2][4]);
 // The geometry the image debug_image last answered was drawn with (the focus passes' frame, not the latest).
 bool debug_geometry(Geometry& out);
+// The serial of the image debug_image last answered: the debug copies recorded up to it (changes only with new ones).
+uint64_t debug_serial();
 // The debug image (both focus views side by side, R8G8B8A8_UNORM, tonemapped) and its state, recorded on the queue now.
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state);
 // The A/B switches and the census (Options), changed while running (the tests; a mod's live settings).
@@ -144,6 +146,7 @@ enum Count : uint32_t {
     kCachedGiven,       // the game made a pipeline with its cached blob (D3D12_CACHED_PIPELINE_STATE)
     kCachedRefused,     // ... and D3D12 refused it (a blob made for another desc: the game then compiles it)
     kFramesHeld,        // frames whose focus views were held back (coverage gate: draws still waiting for twins)
+    kSliceCopies,       // region copies between two room textures made for slice 1 too
     kCounts
 };
 uint64_t count(Count which);

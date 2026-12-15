@@ -444,6 +444,24 @@ void replay_compose() {
         fixed_output_upscale_eyes("no focus image this frame");
         return;
     }
+    static FreshFocus fresh;  // (never a stale focus: the eyes alone instead)
+    switch (fresh.step(focus.serial)) {
+        case FreshFocus::Step::kWentStale:
+            logf(
+                "replay compose: the focus image is unchanged since the last frame (serial %llu): the eyes go out "
+                "without focus views until a new one comes",
+                static_cast<unsigned long long>(focus.serial));
+            [[fallthrough]];
+        case FreshFocus::Step::kStale:
+            fixed_output_upscale_eyes("a stale focus image");
+            return;
+        case FreshFocus::Step::kFreshAgain:
+            logf("replay compose: a new focus image again (serial %llu) after %llu stale frame(s) in all",
+                 static_cast<unsigned long long>(focus.serial), static_cast<unsigned long long>(fresh.staleFrames));
+            break;
+        default:
+            break;
+    }
     ID3D12Resource* focusImage = focus.image;
     const D3D12_RESOURCE_STATES focusState = static_cast<D3D12_RESOURCE_STATES>(focus.state);
     const double box = focus.box, boxY = focus.boxY;

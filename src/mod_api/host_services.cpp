@@ -958,10 +958,14 @@ int32_t mv12_debug_frame(SqvfrD3D12MultiViewFrame* out) {
     sqvfr::write_sized(out, f);
     return 1;
 }
+uint64_t mv12_debug_serial() {
+    return mv12::debug_serial();
+}
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_FRAMES_HELD} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_SLICE_COPIES} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FRAMES_HELD} == int{mv12::kFramesHeld} &&
                   int{SQVFR_MV12_CACHED_REFUSED} == int{mv12::kCachedRefused} &&
                   int{SQVFR_MV12_LIBRARY_MISSES} == int{mv12::kLibraryMisses},
               "the ABI's SQVFR_MV12_* counters are mv12::Count's, in order");
@@ -975,7 +979,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_frame,
                                               mv12_debug_image,
                                               mv12_count,
-                                              mv12_debug_frame};
+                                              mv12_debug_frame,
+                                              mv12_debug_serial};
     return &table;
 }
 

@@ -538,6 +538,9 @@ typedef struct SqvfrD3D12MultiView {
      * centre as that frame's `frame` gave them): hand these to the compositor with that image (SqvfrFocusImage's box,
      * boxY and offset), not the latest frame's. 0: none yet. */
     int32_t (*debug_frame)(SqvfrD3D12MultiViewFrame* out);
+    /* Appended to ABI 1 (2026-12-15): the serial of the image debug_image last answered (SqvfrFocusImage::serial):
+     * it changes only when the game's passes copied new focus views. 0: none yet. */
+    uint64_t (*debug_serial)(void);
 } SqvfrD3D12MultiView;
 
 enum {
@@ -573,7 +576,9 @@ enum {
     SQVFR_MV12_CACHED_REFUSED = 29,
     /* Appended to ABI 1 (2026-12-15): frames whose focus views were held back (the stereo passes' draws still waiting
      * for twins: debug_image answered nothing, the eyes went out without focus views). */
-    SQVFR_MV12_FRAMES_HELD = 30
+    SQVFR_MV12_FRAMES_HELD = 30,
+    /* Appended to ABI 1 (2026-12-15): region copies between two room textures made for slice 1 too. */
+    SQVFR_MV12_SLICE_COPIES = 31
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
@@ -614,6 +619,10 @@ typedef struct SqvfrFocusImage {
     int32_t state;
     double box, boxY;     /* the focus box's half extent in each eye's NDC */
     float offset[2][2];   /* each eye's box centre off its forward axis (the gaze this frame used) */
+    /* Appended to ABI 1 (2026-12-15): a number that changes with each new focus image (0: not given). The core composes
+     * an image whose serial didn't change since the last composed frame as no image (the eyes alone), never a stale
+     * focus. */
+    uint64_t serial;
 } SqvfrFocusImage;
 
 /* What DLSS runs for the eyes and the focus views (the headset menu's note). */

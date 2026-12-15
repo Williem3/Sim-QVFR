@@ -2079,6 +2079,23 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
         }
     }
     copyRegionOriginal(l, dst, x, y, z, src, box);
+    // A copy from a room texture's slice 0 into another's (the game's own whole-target copies: scene colour into its
+    // history or refraction source, depth into its float copy): slice 1 copied the same way, so the focus views follow.
+    if (ownCalls || !dst || !src || dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
+        src->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+        return;
+    Room rs, rd;
+    if (!room_of(src->pResource, &rs) || !room_of(dst->pResource, &rd) || src->SubresourceIndex >= rs.mips ||
+        dst->SubresourceIndex >= rd.mips || rs.samples != rd.samples)
+        return;
+    D3D12_TEXTURE_COPY_LOCATION d1 = *dst, s1 = *src;
+    d1.SubresourceIndex = subresource(dst->SubresourceIndex, 1, 0, rd.mips, 2);
+    s1.SubresourceIndex = subresource(src->SubresourceIndex, 1, 0, rs.mips, 2);
+    {
+        Own own;
+        copyRegionOriginal(l, &d1, x, y, z, &s1, box);
+    }
+    bump(kSliceCopies);
 }
 HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid, void** out) {
     const HRESULT hr = heapOriginal(d, desc, riid, out);
@@ -2411,6 +2428,7 @@ struct Debug {
     Geometry rawGeometry;    // the frame the last copy's focus passes were drawn with (under rawLock)
     Geometry imageGeometry;  // ... the image debug_image last answered (under rawLock)
     bool imageGeometryKnown = false;
+    uint64_t imageSerial = 0;  // the copies recorded up to the image debug_image last answered (under rawLock)
     std::atomic<uint64_t> copies{0};
     std::mutex composeLock;        // the compositor's side
     ComPtr<ID3D12Resource> image;  // tonemapped, R8G8B8A8_UNORM (the focus image)
@@ -2437,6 +2455,26 @@ void bury(ComPtr<ID3D12Resource> r) {
     debug.grave.emplace_back(frames.load() + kGraveFrames, std::move(r));
 }
 
+bool is_typeless(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        case DXGI_FORMAT_R32G32B32_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R32G32_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R16G16_TYPELESS:
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_R8G8_TYPELESS:
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_R8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            return true;
+        default:
+            return false;
+    }
+}
+
 DXGI_FORMAT readable(DXGI_FORMAT f) {
     switch (f) {
         case DXGI_FORMAT_R16G16B16A16_TYPELESS:
@@ -2460,7 +2498,7 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
     AcquireSRWLockShared(&geometryLock);
     g = slotGeometry[slot % kFrames];  // (the pass's focus draws read this slot's constants)
     ReleaseSRWLockShared(&geometryLock);
-    if (room.samples > 1 || !g.focusW || !g.focusH || !device) return;
+    if (!g.focusW || !g.focusH || !device) return;
     ComPtr<ID3D12Resource> raw;
     {
         std::lock_guard<std::mutex> lock(debug.rawLock);
@@ -2493,6 +2531,27 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
         debug.rawGeometry = g;
     }
     const UINT second = subresource(0, 1, 0, room.mips, 2);
+    if (room.samples >
+        1) {  // MSAA: slice 1 resolved whole into our single-sample copy (the focus views at its top left)
+        D3D12_RESOURCE_BARRIER rb[2] = {};
+        rb[0].Transition = {target, second, state, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
+        rb[1].Transition = {raw.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RESOLVE_DEST};
+        const bool moveSource = state != D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+        barrierOriginal(l, 1, &rb[moveSource ? 0 : 1]);
+        if (moveSource) barrierOriginal(l, 1, &rb[1]);
+        l->ResolveSubresource(raw.Get(), 0, target, second, readable(room.format));
+        std::swap(rb[0].Transition.StateBefore, rb[0].Transition.StateAfter);
+        std::swap(rb[1].Transition.StateBefore, rb[1].Transition.StateAfter);
+        barrierOriginal(l, 1, &rb[1]);
+        if (moveSource) barrierOriginal(l, 1, &rb[0]);
+        debug.copies.fetch_add(1);
+        if (say(kSayDebug, 2))
+            logf(
+                "d3d12 multiview: debug: the focus views resolved from %p's slice 1 (%u samples, fmt %d) as its pass "
+                "ended",
+                static_cast<void*>(target), room.samples, static_cast<int>(room.format));
+        return;
+    }
     D3D12_RESOURCE_BARRIER to{}, back{};
     to.Transition = {target, second, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
     back.Transition = {target, second, D3D12_RESOURCE_STATE_COPY_SOURCE, state};
@@ -2586,8 +2645,8 @@ void finish_pass(List* l, ListState& s) {
     }
     Room room;
     Geometry g;
-    if (!room_of(target, &room) || room.samples > 1) {
-        debugSkipped[kSkipMsaa].fetch_add(1);
+    if (!room_of(target, &room) || (room.samples > 1 && is_typeless(readable(room.format)))) {
+        debugSkipped[kSkipMsaa].fetch_add(1);  // (a multisampled target is resolved: only a typeless one can't be)
         return;
     }
     if (!geometry_now(g)) {
@@ -2918,6 +2977,7 @@ bool early(const Options& o) {
               vtable_hook(list, simqvfr_slot_DrawIndexedInstanced(), &drawIndexedHook, &drawIndexedOriginal) &&
               vtable_hook(list, simqvfr_slot_ExecuteIndirect(), &indirectHook, &indirectOriginal) &&
               vtable_hook(list, simqvfr_slot_CopyResource(), &copyResourceHook, &copyResourceOriginal) &&
+              vtable_hook(list, simqvfr_slot_CopyTextureRegion(), &copyRegionHook, &copyRegionOriginal) &&
               vtable_hook(list, simqvfr_slot_ResourceBarrier(), &barrierHook, &barrierOriginal);
     // Newer entries on the same objects (their methods extend the one vtable): resources, lists, the list's render
     // passes and enhanced barriers; and the pipeline library's loads.
@@ -2966,7 +3026,6 @@ bool early(const Options& o) {
             vtable_hook(list, simqvfr_slot_SetComputeRootSignature(), &computeRootSigHook, &computeRootSigOriginal) &&
             vtable_hook(list, simqvfr_slot_SetGraphicsRootDescriptorTable(), &gfxTableHook, &gfxTableOriginal) &&
             vtable_hook(list, simqvfr_slot_SetComputeRootDescriptorTable(), &computeTableHook, &computeTableOriginal) &&
-            vtable_hook(list, simqvfr_slot_CopyTextureRegion(), &copyRegionHook, &copyRegionOriginal) &&
             vtable_hook(dev, simqvfr_slot_CreateDescriptorHeap(), &heapHook, &heapOriginal);
         logf("d3d12 multiview: table census: %s", censusOk ? "its hooks in (dispatches, tables, region copies, heaps)"
                                                            : "a hook refused: the census sees draws only");
@@ -3291,6 +3350,7 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
         h = debug.h;
         drawn = debug.rawGeometry;
     }
+    const uint64_t serial = debug.copies.load();  // (the copies recorded up to now: this image's)
     if (!raw || !w || !h || !debug_setup()) return false;
     Own own;
     // The allocator of three compositions ago: wait for its work (long done at any frame rate), outside every lock the
@@ -3359,6 +3419,7 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
         std::lock_guard<std::mutex> lock(debug.rawLock);
         debug.imageGeometry = drawn;
         debug.imageGeometryKnown = true;
+        debug.imageSerial = serial;
     }
     if (++debug.composed == 1) logf("d3d12 multiview: debug: first focus image composed (%ux%u)", w, h);
     return true;
@@ -3369,6 +3430,11 @@ void eye_tangents(const float (&tan)[2][4]) {
     std::memcpy(eyeTan, tan, sizeof(eyeTan));
     eyeTanKnown = true;
     ReleaseSRWLockExclusive(&tangentLock);
+}
+
+uint64_t debug_serial() {
+    std::lock_guard<std::mutex> lock(debug.rawLock);
+    return debug.imageSerial;
 }
 
 bool debug_geometry(Geometry& out) {

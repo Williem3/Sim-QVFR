@@ -47,8 +47,13 @@ inline bool planar_format(
 inline RoomVerdict room_verdict(const D3D12_RESOURCE_DESC& d, uint32_t atlasW, uint32_t atlasH) {
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return RoomVerdict::kNotTexture2D;
     if (d.Width != atlasW || d.Height != atlasH || !atlasW) return RoomVerdict::kNotAtlasSize;
-    if (!(d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
-        return RoomVerdict::kNotTarget;
+    // Render targets and depth, and (F1b) UAV textures and plain ones: a game's compute post writes atlas-size UAV
+    // textures and copies its scene colour into plain ones (F1b run 6), so the focus views need their slice there too.
+    // Any other flag (cross-adapter, video, ...) leaves it as made.
+    constexpr D3D12_RESOURCE_FLAGS kRoomFlags =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    if (d.Flags & ~kRoomFlags) return RoomVerdict::kNotTarget;
     if (d.DepthOrArraySize != 1) return RoomVerdict::kArray;
     if (planar_format(d.Format)) return RoomVerdict::kPlanar;
     return RoomVerdict::kRoom;

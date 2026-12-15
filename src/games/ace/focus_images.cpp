@@ -323,6 +323,8 @@ public:
                 out.boxY = mv.boxY;
                 std::memcpy(out.offset, mv.centre, sizeof(mv.centre));
             }
+            // A new image only when ACE's passes copied new focus views (the compositor never shows a stale one).
+            if (reaches(mv.table, &SqvfrD3D12MultiView::debug_serial)) out.serial = mv.table->debug_serial();
             return true;
         }
         ID3D12Resource* image = nullptr;

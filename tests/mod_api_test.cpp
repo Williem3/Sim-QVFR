@@ -33,6 +33,7 @@
 #include "quad/eye_off.h"
 #include "quad/showcase.h"
 #include "mod_api/adapter_mod.h"
+#include "mod_api/convert.h"
 #include "mod_api/host_services.h"
 #include "mod_api/mod_ext.h"
 #include "games/game_notice.h"
@@ -3165,9 +3166,21 @@ void d3d12_multiview_append() {
     check(olderNdc && offAxis, "d3d12_multiview: a frame cut before centreOffAxis: NDC centres; with it: off axis");
     // debug_frame (appended 2026-12-15): a table as an earlier core of this branch built it ends before it.
     const std::size_t beforeDebugFrame = offsetof(SqvfrD3D12MultiView, debug_frame);
-    check(t && t->debug_frame && beforeDebugFrame + sizeof(t->debug_frame) == sizeof(SqvfrD3D12MultiView) &&
-              offsetof(SqvfrD3D12MultiView, count) + sizeof(t->count) == beforeDebugFrame,
-          "d3d12_multiview: debug_frame appended after count, the table's new end");
+    check(t && t->debug_frame && offsetof(SqvfrD3D12MultiView, count) + sizeof(t->count) == beforeDebugFrame,
+          "d3d12_multiview: debug_frame appended after count");
+    check(t && t->debug_serial &&
+              offsetof(SqvfrD3D12MultiView, debug_serial) == beforeDebugFrame + sizeof(t->debug_frame) &&
+              offsetof(SqvfrD3D12MultiView, debug_serial) + sizeof(t->debug_serial) == sizeof(SqvfrD3D12MultiView) &&
+              t->debug_serial() == 0,
+          "d3d12_multiview: debug_serial appended after debug_frame, the table's new end; 0 before any image");
+    // SqvfrFocusImage::serial (appended 2026-12-15): an image from a mod built before it reads 0 (always composed).
+    SqvfrFocusImage oldImage = sqvfr::sized<SqvfrFocusImage>();
+    oldImage.serial = 77;
+    SqvfrFocusImage cutImage = sqvfr::sized<SqvfrFocusImage>();
+    cutImage.size = static_cast<uint32_t>(offsetof(SqvfrFocusImage, serial));
+    sqvfr::write_sized(&cutImage, oldImage);
+    check(cutImage.serial == 0 && simqvfr::mod_api::from_c(oldImage).serial == 77,
+          "focus image: a mod's struct cut before serial leaves it 0 (no stale check); a new one carries it");
     SqvfrD3D12MultiViewFrame none{sizeof(none)};
     check(t && t->debug_frame(&none) == 0, "d3d12_multiview: debug_frame answers 0 before any image");
 }

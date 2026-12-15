@@ -28,6 +28,7 @@
 #include "engine/d3d12_multiview.h"
 #include "engine/dxil_rewrite.h"
 #include "log.h"
+#include "quad/focus_images.h"
 #include "quad/focus_turn.h"
 #include "test_util.h"
 
@@ -56,7 +57,13 @@ void logic_checks() {
     check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kNotAtlasSize, "room: a per-eye size doesn't");
     x = d;
     x.Flags = D3D12_RESOURCE_FLAG_NONE;
-    check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kNotTarget, "room: a texture that is no target doesn't");
+    check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kRoom,
+          "room: a plain atlas texture (a copy destination) gets the slice");
+    x.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kRoom,
+          "room: an atlas UAV texture (a compute post's) too");
+    x.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+    check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kNotTarget, "room: a cross-adapter texture doesn't");
     x = d;
     x.Format = DXGI_FORMAT_R24G8_TYPELESS;
     x.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -208,6 +215,24 @@ void logic_checks() {
         const bool shown = none.step(0, 1179) == mv::CoverageGate::Step::kOn;
         std::printf("d3d12 multiview gate F1a coverage control: no bar, 0 of 1179 draws covered: %s -> %s\n",
                     shown ? "shown" : "held", shown ? "FAIL as it must" : "CHECK (the control didn't fail)");
+    }
+
+    // The compositor's rule against a stale focus image (F1b run 6 A2: the focus froze on its last image).
+    {
+        simqvfr::FreshFocus f;
+        using S = simqvfr::FreshFocus::Step;
+        const bool freshOk = f.step(0) == S::kCompose && f.step(0) == S::kCompose && f.step(5) == S::kCompose &&
+                             f.step(5) == S::kWentStale && f.step(5) == S::kStale && f.step(6) == S::kFreshAgain &&
+                             f.step(7) == S::kCompose && f.staleFrames == 2;
+        check(freshOk,
+              "fresh focus: an unchanged serial composes nothing, a new one composes again; serial 0 as before");
+        std::printf("d3d12 multiview gate F1b fresh: stale frames=%llu -> %s\n",
+                    static_cast<unsigned long long>(f.staleFrames), freshOk ? "PASS" : "CHECK (see the FAIL lines)");
+        // Control: a provider without serials (0, a mod built before them) repeats its image: composed every frame.
+        simqvfr::FreshFocus old;
+        const bool shown = old.step(0) == S::kCompose && old.step(0) == S::kCompose;
+        std::printf("d3d12 multiview gate F1b fresh control: no serial, the same image twice: %s -> %s\n",
+                    shown ? "composed" : "held", shown ? "FAIL as it must" : "CHECK (the control didn't fail)");
     }
 
     // The launch verdict (F1a run 3's D launch: 32 s to the first frame, 1084 pipelines).
@@ -1120,6 +1145,192 @@ RWTexture2D<float4> dst : register(u0);
                   mv::count(mv::kTwinsDropped) == before + 1,
               "lifetime: a released game pipeline's twin goes with it");
     }
+    // The image's serial: unchanged until the game's passes copy new focus views (the compositor's stale-image rule).
+    {
+        const uint64_t first = mv::debug_serial();
+        ID3D12Resource* again = nullptr;
+        D3D12_RESOURCE_STATES againState{};
+        mv::debug_image(again, againState);
+        const uint64_t same = mv::debug_serial();
+        record(true);
+        mv::debug_image(again, againState);
+        const uint64_t next = mv::debug_serial();
+        check(first > 0 && same == first && next > first,
+              "debug compose: the image's serial stays without a new pass, and moves with one");
+    }
+
+    // MSAA: a multisampled atlas's slice 1 resolved for the debug image (F1b run 6 A2: skipped, the focus froze).
+    {
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q{DXGI_FORMAT_R32G32B32A32_FLOAT, 4};
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS qDepth{DXGI_FORMAT_D32_FLOAT, 4};
+        const bool msaa =
+            SUCCEEDED(r.device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))) &&
+            q.NumQualityLevels > 0 &&
+            SUCCEEDED(
+                r.device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &qDepth, sizeof(qDepth))) &&
+            qDepth.NumQualityLevels > 0;
+        if (!msaa) {
+            std::puts("note 4x MSAA of RGBA32F / D32 not offered here: the MSAA debug resolve skipped");
+        } else {
+            D3D12_RESOURCE_DESC md = colour->GetDesc();
+            md.SampleDesc = {4, 0};
+            ComPtr<ID3D12Resource> msColour, msDepth;
+            const uint64_t rooms0 = mv::count(mv::kRoomTextures);
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                              nullptr, IID_PPV_ARGS(&msColour));
+            md.Format = DXGI_FORMAT_D32_FLOAT;
+            md.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
+                                              IID_PPV_ARGS(&msDepth));
+            ComPtr<ID3D12DescriptorHeap> msRtv, msDsv;
+            D3D12_DESCRIPTOR_HEAP_DESC h1{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+            r.device->CreateDescriptorHeap(&h1, IID_PPV_ARGS(&msRtv));
+            h1.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+            r.device->CreateDescriptorHeap(&h1, IID_PPV_ARGS(&msDsv));
+            D3D12_RENDER_TARGET_VIEW_DESC mrv{};
+            mrv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            mrv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+            const D3D12_CPU_DESCRIPTOR_HANDLE mr = msRtv->GetCPUDescriptorHandleForHeapStart(),
+                                              mdv = msDsv->GetCPUDescriptorHandleForHeapStart();
+            r.device->CreateRenderTargetView(msColour.Get(), &mrv, mr);
+            D3D12_DEPTH_STENCIL_VIEW_DESC mdd{};
+            mdd.Format = DXGI_FORMAT_D32_FLOAT;
+            mdd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+            r.device->CreateDepthStencilView(msDepth.Get(), &mdd, mdv);
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC mp = pd;
+            mp.SampleDesc = {4, 0};
+            ComPtr<ID3D12PipelineState> msPso;
+            const uint64_t twins0 = mv::count(mv::kTwinsMade);
+            r.device->CreateGraphicsPipelineState(&mp, IID_PPV_ARGS(&msPso));
+            const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (mv::count(mv::kTwinsMade) == twins0 && std::chrono::steady_clock::now() < by)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            auto msRecord = [&]() {
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), msPso.Get());
+                const float clear[4] = {-1, -1, -1, -1};
+                r.list->OMSetRenderTargets(1, &mr, FALSE, &mdv);
+                r.list->ClearRenderTargetView(mr, clear, 0, nullptr);
+                r.list->ClearDepthStencilView(mdv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                r.list->SetGraphicsRootSignature(root.Get());
+                const float shift[4] = {};
+                r.list->SetGraphicsRoot32BitConstants(0, 4, shift, 0);
+                D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                       {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+                D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+                r.list->RSSetScissorRects(2, sc);
+                r.list->RSSetViewports(2, v);
+                r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8};
+                r.list->IASetVertexBuffers(0, 1, &vbv);
+                r.list->DrawInstanced(4, 2, 0, 0);
+                D3D12_RESOURCE_BARRIER b{};
+                b.Transition = {msColour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                r.list->ResourceBarrier(1, &b);
+                std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                r.list->ResourceBarrier(1, &b);
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            };
+            msRecord();  // (its passes tallied, twice: the most drawn target is the next frame's debug source)
+            msRecord();
+            mv::frame_from(g, 1.0, 0);  // the debug source moves to the multisampled colour
+            msRecord();
+            ID3D12Resource* msImage = nullptr;
+            D3D12_RESOURCE_STATES msState{};
+            const uint64_t serial0 = mv::debug_serial();
+            const bool answered = mv::debug_image(msImage, msState) && msImage && mv::debug_serial() > serial0;
+            int differ = -1, lit = 0;
+            if (answered) {  // its pixels against the single-sample image's (the same draw): edges may differ
+                const UINT w = 2 * used.focusW, h = used.focusH, pitch = 256;
+                const D3D12_HEAP_PROPERTIES rbh{D3D12_HEAP_TYPE_READBACK};
+                const D3D12_RESOURCE_DESC rbd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                              0,
+                                              pitch * h,
+                                              1,
+                                              1,
+                                              1,
+                                              DXGI_FORMAT_UNKNOWN,
+                                              {1, 0},
+                                              D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                              D3D12_RESOURCE_FLAG_NONE};
+                ComPtr<ID3D12Resource> back;
+                r.device->CreateCommittedResource(&rbh, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                  nullptr, IID_PPV_ARGS(&back));
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), nullptr);
+                D3D12_RESOURCE_BARRIER b{};
+                b.Transition = {msImage, 0, msState, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                r.list->ResourceBarrier(1, &b);
+                D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 1, pitch};
+                D3D12_TEXTURE_COPY_LOCATION src{msImage, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                r.list->ResourceBarrier(1, &b);
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+                uint8_t* qd8 = nullptr;
+                back->Map(0, nullptr, reinterpret_cast<void**>(&qd8));
+                differ = 0;
+                for (UINT y = 0; y < h; ++y)
+                    for (UINT x = 0; x < w; ++x) {
+                        const float* c = &focus[(y * kAtlasW + x) * 4];
+                        const uint8_t* px = qd8 + y * pitch + x * 4;
+                        auto tone = [](float v) { return std::sqrt(std::max(v, 0.0f) / (1 + std::max(v, 0.0f))); };
+                        lit += c[0] > 0 ? 1 : 0;
+                        differ += close_to(px[0] / 255.0, tone(c[0]), 1.5 / 255) ? 0 : 1;
+                    }
+                back->Unmap(0, nullptr);
+            }
+            // (a resolve averages edge pixels: up to a perimeter's worth may differ, the inside must match)
+            const bool resolved = answered && lit > 0 && differ >= 0 && differ <= lit / 4 &&
+                                  mv::count(mv::kRoomTextures) >= rooms0 + 2 && errors("msaa debug resolve") == 0;
+            std::snprintf(what, sizeof(what),
+                          "msaa: slice 1 of a 4x atlas resolved into the debug image (%d of %d lit pixels differ, "
+                          "edges)",
+                          differ, lit);
+            check(resolved, what);
+            std::printf("d3d12 multiview gate F1b msaa: resolved=%d differ=%d lit=%d -> %s\n", answered ? 1 : 0, differ,
+                        lit, resolved ? "PASS" : "CHECK (see the FAIL lines)");
+            mv::frame_from(g, 1.0, 0);
+        }
+    }
+
+    // Region copies between two room textures: slice 1 copied too (the game's whole-target copies carry the focus).
+    {
+        ComPtr<ID3D12Resource> copyTo;
+        D3D12_RESOURCE_DESC cd2 = colour->GetDesc();
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &cd2, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                          IID_PPV_ARGS(&copyTo));
+        const uint64_t copies0 = mv::count(mv::kSliceCopies);
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), nullptr);
+        D3D12_RESOURCE_BARRIER cb[2] = {};
+        cb[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cb[1].Transition = {copyTo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_DEST};
+        r.list->ResourceBarrier(2, cb);
+        D3D12_TEXTURE_COPY_LOCATION to{copyTo.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            from{colour.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        r.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);  // (subresource 0: slice 0, as a game asks)
+        for (auto& x : cb) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+        r.list->ResourceBarrier(2, cb);
+        r.list->Close();
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+        const std::vector<float> a1 = read_slice(r, colour.Get(), 1), b1 = read_slice(r, copyTo.Get(), 1);
+        check(a1 == b1 && mv::count(mv::kSliceCopies) == copies0 + 1 && errors("region copy") == 0,
+              "region copy: a copy of a room texture's slice 0 into another's carries slice 1 too");
+    }
+
     const uint64_t roomsBefore = mv::count(mv::kRoomsDropped);
     depth.Reset();
     check(mv::count(mv::kRoomsDropped) == roomsBefore + 1, "lifetime: a released room texture's record goes with it");

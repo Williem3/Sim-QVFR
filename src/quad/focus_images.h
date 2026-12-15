@@ -47,6 +47,29 @@ struct FocusImage {
     int state = 0;                        // its D3D12_RESOURCE_STATES
     double box = 0, boxY = 0;             // the focus box's half extent in each eye's NDC
     float offset[2][2] = {};              // each eye's box centre off its forward axis (the gaze this frame used)
+    uint64_t serial = 0;                  // changes with each new image (0: not given): an unchanged one isn't composed
+};
+
+// The core's rule against a stale focus image: an image whose serial didn't change since the last composed frame is no
+// image this frame (the eyes go out alone). Serial 0 (a provider that doesn't give one): always composed, as before.
+struct FreshFocus {
+    uint64_t last = 0;
+    bool stale = false;
+    uint64_t staleFrames = 0;
+    enum class Step { kCompose, kStale, kWentStale, kFreshAgain };
+    Step step(uint64_t serial) {
+        if (!serial) return Step::kCompose;
+        if (serial == last) {
+            ++staleFrames;
+            if (stale) return Step::kStale;
+            stale = true;
+            return Step::kWentStale;
+        }
+        last = serial;
+        if (!stale) return Step::kCompose;
+        stale = false;
+        return Step::kFreshAgain;
+    }
 };
 
 // What DLSS runs for the eyes and the focus views (the headset menu's note). Not seen until the game made its feature.
