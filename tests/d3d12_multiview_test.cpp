@@ -675,7 +675,7 @@ bool service_checks() {
     check(errors("setup") == 0,
           "service: no debug layer error making the room, its views, the root signature, the twin");
 
-    auto record = [&](bool stereo, bool subresourceBarriers = false) {
+    auto record = [&](bool stereo, bool subresourceBarriers = false, int draws = 1) {
         r.allocator->Reset();
         r.list->Reset(r.allocator.Get(), pso.Get());  // (the game's own pipeline; the twin chosen at the draw)
         const float clear[4] = {-1, -1, -1, -1};
@@ -706,7 +706,7 @@ bool service_checks() {
         r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8};
         r.list->IASetVertexBuffers(0, 1, &vbv);
-        r.list->DrawInstanced(4, 2, 0, 0);
+        for (int i = 0; i < draws; ++i) r.list->DrawInstanced(4, 2, 0, 0);
         // As a game leaves its scene colour after the pass (the debug compose copies slice 1 here), and back.
         D3D12_RESOURCE_BARRIER b{};
         b.Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -912,6 +912,7 @@ bool service_checks() {
     // The control: one viewport (no stereo pass): nothing doubled, slice 1 only cleared, the check fails as it must.
     // With the census on, that draw into the room targets is in the room census (F1b's list of passes to cover).
     mv::set_switches(true, true, true);
+    mv::census_sample_now(0.5, true);
     const uint64_t perEye0 = mv::count(mv::kPerEyeDraws);
     record(false);
     mv::RoomCensusRow row;
@@ -972,6 +973,7 @@ RWTexture2D<float4> dst : register(u0);
         pv.Flags = D3D12_RESOURCE_FLAG_NONE;
         r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pv, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                           IID_PPV_ARGS(&perView));
+        mv::census_sample_now(0.5, true);
         r.allocator->Reset();
         r.list->Reset(r.allocator.Get(), csPso.Get());
         D3D12_RESOURCE_BARRIER b{};
@@ -1026,6 +1028,58 @@ RWTexture2D<float4> dst : register(u0);
                     after.dispatches == pass.dispatches ? "FAIL as it must" : "CHECK (the control was counted)");
         check(after.dispatches == pass.dispatches && errors("table census control") == 0,
               "table census: off, a dispatch isn't counted");
+
+        // The census's cost in a race (ACE: ~17k draws a second outside stereo passes): one sample frame of 17,000
+        // draws, against the same frame with the census off. Only the first sight of a pair is scanned.
+        constexpr int kDraws = 17000;
+        auto timed = [&](bool census) {
+            mv::set_switches(true, true, census);
+            if (census) mv::census_sample_now(0.5, true);
+            LARGE_INTEGER a, z, f;
+            QueryPerformanceFrequency(&f);
+            QueryPerformanceCounter(&a);
+            record(false, false, kDraws);
+            QueryPerformanceCounter(&z);
+            return 1000.0 * static_cast<double>(z.QuadPart - a.QuadPart) / static_cast<double>(f.QuadPart);
+        };
+        const double off = timed(false), withCensus = timed(true);
+        const mv::CensusCost cost = mv::census_cost();
+        mv::set_switches(true, true, false);
+        const double perDrawUs = (withCensus - off) * 1000.0 / kDraws;
+        // (The debug layer's list wraps the runtime's: each draw reaches our hooks on both, as two pairs.)
+        const bool cheap =
+            cost.ms < 0.5 && cost.scanned >= 1 && cost.scanned <= 2 && cost.repeats >= kDraws - 1 && !cost.spent;
+        check(cheap, "census cost: a 17,000-draw sample frame scans its one pair once, under 0.5 ms of its own");
+        std::printf(
+            "d3d12 multiview gate F1b census cost: draws=%d scanned=%u repeats=%u census_ms=%.3f frame_ms on=%.1f "
+            "off=%.1f (%.2f us a draw incl. WARP's noise) -> %s\n",
+            kDraws, cost.scanned, cost.repeats, cost.ms, withCensus, off, perDrawUs,
+            cheap ? "PASS" : "CHECK (see the FAIL lines)");
+        // Control: a budget of nothing: the sample frame's first scan spends it, the next pass is skipped.
+        mv::set_switches(true, true, true);
+        mv::census_sample_now(1e-9, true);
+        record(false);
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), csPso.Get());
+        r.list->SetDescriptorHeaps(1, heaps);
+        r.list->SetComputeRootSignature(csRoot.Get());
+        r.list->SetComputeRootDescriptorTable(0, visible->GetGPUDescriptorHandleForHeapStart());
+        b.Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        r.list->ResourceBarrier(1, &b);
+        r.list->Dispatch(kEye / 8, kEye / 8, 1);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        r.list->ResourceBarrier(1, &b);
+        r.list->Close();
+        r.queue->ExecuteCommandLists(1, run);
+        r.wait();
+        const mv::CensusCost over = mv::census_cost();
+        mv::set_switches(true, true, false);
+        std::printf("d3d12 multiview gate F1b census control: no budget, scanned=%u skipped=%u -> %s\n", over.scanned,
+                    over.skipped,
+                    over.spent && over.skipped >= 1 ? "FAIL as it must" : "CHECK (the control wasn't cut)");
+        check(over.spent && over.skipped >= 1 && errors("census budget") == 0,
+              "census budget: spent, the passes after it skipped until the next sample frame");
     }
     const int wrongCtrl = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
     std::printf("d3d12 multiview gate F1a control: one-viewport pass, focus pixels wrong=%d doubled=%llu -> %s\n",

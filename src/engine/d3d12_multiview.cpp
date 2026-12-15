@@ -29,6 +29,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "engine/code_patch.h"
 #include "engine/dxil_rewrite.h"
@@ -890,7 +891,9 @@ void census_root(ID3D12RootSignature* r, const void* blob, SIZE_T size) {
             at += range.NumDescriptors;
             end = std::max(end, at);
         }
-        shape[i].count = std::min<uint32_t>(end, 64);
+        // A table past 64 descriptors is a bindless one (ACE's: 131072 SRVs, bounded): not scanned, counted as such.
+        if (end > 64) shape[i].unbounded = true;
+        shape[i].count = end > 64 ? 0 : end;
     }
     AcquireSRWLockExclusive(&rootShapeLock);
     rootShapes[r] = std::move(shape);
@@ -1215,6 +1218,7 @@ std::mutex jobMutex;
 std::condition_variable jobWake;
 std::deque<Job> jobs;
 std::atomic<bool> workerOn{false};
+uint32_t jobsInFlight = 0;                                   // under jobMutex
 std::atomic<uint64_t> poolBusy{0}, poolBusyAtFirstFrame{0};  // our twin threads' working time (QPC ticks)
 std::atomic<ULONGLONG> lastTwinTick{0};
 std::atomic<uint64_t> queuedHits{0}, queuedMisses{0};  // twins queued with their shaders in the disk cache, or not
@@ -1300,6 +1304,7 @@ void worker_loop() {
             jobWake.wait(lock, [] { return !jobs.empty() && (opts.twinsEarly || frames.load() > 0); });
             job = std::move(jobs.front());
             jobs.pop_front();
+            ++jobsInFlight;
         }
         const int64_t t0 = ticks();
         make_twin(job);
@@ -1308,7 +1313,8 @@ void worker_loop() {
         bool drained;
         {
             std::lock_guard<std::mutex> lock(jobMutex);
-            drained = jobs.empty();
+            --jobsInFlight;
+            drained = jobs.empty() && jobsInFlight == 0;  // (the last of our threads to finish says it, once)
         }
         if (drained && say(kSayDrained, 8)) {
             const ULONGLONG now = GetTickCount64(), s0 = sessionTick.load(), f0 = firstFrameTick.load();
@@ -1830,6 +1836,56 @@ void room_census_log() {
 
 // What one pass's tables and targets name (max over its calls this second), by pipeline. F1b's option A doubles on
 // slice 1 only passes whose outputs are all room textures and whose room reads go through tables (not bindless).
+// The census runs on one sample frame every kCensusEvery ms, scanning each (pipeline, root signature) pair once a
+// session, within a budget of our own time per sample frame (F1b run 6: a scan at every draw made ACE's frames 40 ms).
+// Outside a sample frame a draw or dispatch costs the census one atomic load.
+constexpr ULONGLONG kCensusEvery = 5000;
+double censusBudgetMs = 0.5;
+std::atomic<uint64_t> censusFrame{0};   // the sample frame's number (0: none)
+std::atomic<uint64_t> censusSample{0};  // each sample frame's own number (the per-thread repeat caches restart)
+std::atomic<bool> censusSpent{false};   // the sample frame's budget used up
+std::atomic<uint64_t> censusTicks{0};
+std::atomic<uint32_t> censusScanned{0}, censusSkipped{0}, censusRepeats{0};
+SRWLOCK censusSeenLock = SRWLOCK_INIT;
+std::unordered_set<uint64_t> censusSeen;  // (pipeline, root signature) pairs scanned this session
+
+bool census_sampling() {
+    const uint64_t f = censusFrame.load(std::memory_order_relaxed);
+    return f && f == frames.load(std::memory_order_relaxed) && !censusSpent.load(std::memory_order_relaxed);
+}
+// The same pair as one of this thread's last calls (a pass's draws mostly are): counted, no lock, no clock.
+bool census_repeat(const void* pso, const void* root) {
+    thread_local uint64_t last[4] = {};  // (a few: wrapped lists, e.g. a debug layer's, alternate two pairs)
+    thread_local uint32_t next = 0;
+    thread_local uint64_t sample = 0;  // (each sample frame starts the cache afresh)
+    const uint64_t now = censusSample.load(std::memory_order_relaxed);
+    if (sample != now) {
+        sample = now;
+        std::memset(last, 0, sizeof(last));
+    }
+    const uint64_t key = reinterpret_cast<uint64_t>(pso) * 1099511628211ull ^ reinterpret_cast<uint64_t>(root);
+    for (const uint64_t k : last)
+        if (k == key) {
+            censusRepeats.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    last[next++ & 3] = key;
+    return false;
+}
+// The first sight of a pair this session (and a budget left): scan it.
+bool census_take(const void* pso, const void* root) {
+    const uint64_t key = reinterpret_cast<uint64_t>(pso) * 1099511628211ull ^ reinterpret_cast<uint64_t>(root);
+    AcquireSRWLockExclusive(&censusSeenLock);
+    const bool first = censusSeen.insert(key).second;
+    ReleaseSRWLockExclusive(&censusSeenLock);
+    if (!first) censusRepeats.fetch_add(1, std::memory_order_relaxed);
+    return first;
+}
+void census_spend(int64_t t0) {
+    const uint64_t t = censusTicks.fetch_add(static_cast<uint64_t>(ticks() - t0)) + static_cast<uint64_t>(ticks() - t0);
+    if (ms(t) > censusBudgetMs) censusSpent.store(true, std::memory_order_relaxed);
+}
+
 struct PassEntry {
     uint64_t draws = 0, dispatches = 0;
     uint32_t roomSrv = 0, roomUav = 0, otherSrv = 0, otherUav = 0, unknown = 0, unbounded = 0;
@@ -1964,7 +2020,17 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     if (!ownCalls && opts.census) {
         const ListState& s = state_of(l);
         const UINT groups[3] = {x, y, z};
-        note_pass(s.gamePso, scan_tables(s.computeRoot, s.computeTables), true, groups);
+        if (census_sampling() && !census_repeat(s.gamePso, s.computeRoot)) {  // (the lookup counts in the budget)
+            const int64_t t0 = ticks();
+            if (census_take(s.gamePso, s.computeRoot)) {
+                note_pass(s.gamePso, scan_tables(s.computeRoot, s.computeTables), true, groups);
+                censusScanned.fetch_add(1, std::memory_order_relaxed);
+            }
+            census_spend(t0);
+        } else if (censusSpent.load(std::memory_order_relaxed) &&
+                   censusFrame.load(std::memory_order_relaxed) == frames.load(std::memory_order_relaxed)) {
+            censusSkipped.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     dispatchOriginal(l, x, y, z);
 }
@@ -2031,6 +2097,25 @@ HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_
 }
 
 }  // namespace
+void census_sample_now(double budgetMs, bool forget) {
+    censusBudgetMs = budgetMs;
+    censusTicks.store(0);
+    censusSpent.store(false);
+    censusScanned.store(0);
+    censusSkipped.store(0);
+    censusRepeats.store(0);
+    if (forget) {
+        AcquireSRWLockExclusive(&censusSeenLock);
+        censusSeen.clear();
+        ReleaseSRWLockExclusive(&censusSeenLock);
+    }
+    censusSample.fetch_add(1);
+    censusFrame.store(frames.load());
+}
+CensusCost census_cost() {
+    return {ms(censusTicks.load()), censusScanned.load(), censusSkipped.load(), censusRepeats.load(),
+            censusSpent.load()};
+}
 bool pass_census_of(ID3D12PipelineState* pso, PassCensusRow& out) {
     AcquireSRWLockShared(&passCensusLock);
     const auto it = passCensus.find(pso);
@@ -2217,9 +2302,19 @@ ID3D12PipelineState* before_draw(List*, ListState& s, uint32_t instances) {
     if (!s.stereo) {
         if (s.roomTargets) {
             bump(kPerEyeDraws);
-            if (opts.census) note_room_draw(s, instances);
         }
-        if (opts.census) census_draw(s);
+        if (opts.census && census_sampling() && !census_repeat(s.gamePso, s.gfxRoot)) {  // (lookups in the budget)
+            const int64_t t0 = ticks();
+            if (census_take(s.gamePso, s.gfxRoot)) {
+                if (s.roomTargets) note_room_draw(s, instances);
+                census_draw(s);
+                censusScanned.fetch_add(1, std::memory_order_relaxed);
+            }
+            census_spend(t0);
+        } else if (opts.census && censusSpent.load(std::memory_order_relaxed) &&
+                   censusFrame.load(std::memory_order_relaxed) == frames.load(std::memory_order_relaxed)) {
+            censusSkipped.fetch_add(1, std::memory_order_relaxed);
+        }
         return nullptr;
     }
     int kind = 0;
@@ -2980,6 +3075,27 @@ void gate_frame() {
             gate.last * 100, static_cast<unsigned long long>(w), gate.share * 100, gate.frames);
 }
 
+// The census's sample frames: one every kCensusEvery ms; the last one's cost logged when it ends.
+void census_frame(uint64_t n) {
+    static ULONGLONG lastSample = 0;
+    const uint64_t was = censusFrame.load();
+    if (was && was + 1 == n)
+        logf(
+            "d3d12 multiview: census: sample frame %llu took %.2f ms of ours (%u pass(es) scanned, %u seen before, %u "
+            "skipped: %s)",
+            static_cast<unsigned long long>(was), ms(censusTicks.load()), censusScanned.exchange(0),
+            censusRepeats.exchange(0), censusSkipped.exchange(0),
+            censusSpent.load() ? "its budget used up" : "within its budget");
+    const ULONGLONG now = GetTickCount64();
+    if (now - lastSample >= kCensusEvery) {
+        lastSample = now;
+        censusTicks.store(0);
+        censusSpent.store(false);
+        censusSample.fetch_add(1);
+        censusFrame.store(n);  // (the frame recorded from now on: frames reads n until the next xrEndFrame)
+    }
+}
+
 // The launch cost of our hooks (HookClock), at the first frame: what they took on the game's threads, and what took the
 // time instead.
 void log_hook_times() {
@@ -3046,6 +3162,7 @@ void frame(const Geometry& g) {
         log_hook_times();
     }
     gate_frame();
+    if (opts.census) census_frame(n);
     {  // the debug source for the frames from now on: last frame's most drawn first render target
         AcquireSRWLockExclusive(&tallyLock);
         ID3D12Resource* best = nullptr;  // the most colour-like format, then the most focus passes

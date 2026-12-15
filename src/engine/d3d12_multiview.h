@@ -94,6 +94,14 @@ struct PassCensusRow {
 };
 bool pass_census_of(ID3D12PipelineState* pso, PassCensusRow& out);
 size_t copy_census_rows();
+// The census's sample frame made the current one (the tests), with this budget; forget: scan every pair again.
+void census_sample_now(double budgetMs, bool forget);
+struct CensusCost {
+    double ms = 0;
+    uint32_t scanned = 0, skipped = 0, repeats = 0;
+    bool spent = false;
+};
+CensusCost census_cost();                                 // the current sample frame's
 void twin_queue(uint64_t& cachedHits, uint64_t& misses);  // twins queued with their shaders in the disk cache, or not
 void coverage_gate(double share, uint32_t inARow);        // the gate's bar (the tests; default 99.5% for 30 frames)
 bool active();   // a session started and the service hasn't failed safe: twins and focus passes allowed
