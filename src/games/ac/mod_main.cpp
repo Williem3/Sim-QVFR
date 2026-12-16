@@ -112,6 +112,21 @@ bool is_game_process(std::wstring* folder) {
 // CSP's setup (csp_setup.h, shared with the launcher's card).
 acmod::CspSetup read_csp(const std::wstring& game, std::wstring& userFile) { return acmod::read_csp_setup(game, userFile); }
 
+// A path for the log (UTF-8), the user's profile folder as %USERPROFILE%: reports are posted publicly and the
+// profile folder carries the player's name.
+std::string log_path(const std::wstring& path) {
+    std::wstring p = path;
+    wchar_t profile[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+    if (n && n < MAX_PATH && p.size() >= n && _wcsnicmp(p.c_str(), profile, n) == 0)
+        p = L"%USERPROFILE%" + p.substr(n);
+    const int len = WideCharToMultiByte(CP_UTF8, 0, p.c_str(), static_cast<int>(p.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(len > 0 ? len : 0, '\0');
+    if (len > 0)
+        WideCharToMultiByte(CP_UTF8, 0, p.c_str(), static_cast<int>(p.size()), s.data(), len, nullptr, nullptr);
+    return s;
+}
+
 // The core has what W0 needs: texture widening (and the MS-dims twins with it) and the D3D11 hooks.
 bool core_has_w0(const SqvfrHost* h) {
     return h && h->size >= offsetof(SqvfrHost, texture_widened) + sizeof(h->texture_widened) && h->texture_widen &&
@@ -248,14 +263,26 @@ public:
             const bool isGame = is_game_process(&game);
             const acmod::CspSetup csp = isGame ? read_csp(game, userFile) : acmod::CspSetup{};
             const bool multiView = mvsInstalled_ || !w0_.w1_settings().on;
-            if (isGame)
+            if (isGame) {
                 log(acmod::printf_string("ac: setup: Custom Shaders Patch %s; its VR tweaks %s, single-pass stereo %s (CSP's "
                                          "defaults: VR tweaks %d, single-pass %d; the player's vr_tweaks.ini: %d, %d; -1 "
                                          "unset)",
                                          csp.installed ? "installed" : "NOT installed",
                                          acmod::csp_effective(csp.basicUser, csp.basicDefaults, true) ? "on" : "off",
-                                         acmod::csp_single_pass(csp) ? "ON" : "off", csp.basicDefaults, csp.spsDefaults,
-                                         csp.basicUser, csp.spsUser));
+                                         acmod::csp_single_pass(csp)       ? "ON"
+                                         : acmod::csp_sps_readable(csp) ? "off"
+                                                                          : "not read",
+                                         csp.basicDefaults, csp.spsDefaults, csp.basicUser, csp.spsUser));
+                // Which files and which CSP: the line above alone couldn't tell a stale file from CSP's (issue 133).
+                log(acmod::printf_string(
+                    "ac: setup: CSP version %s; CSP's defaults %s\\extension\\config\\vr_tweaks.ini; the player's %s%s",
+                    csp.version.empty() ? "unknown" : csp.version.c_str(), log_path(game).c_str(),
+                    userFile.empty() ? "(no Documents folder)" : log_path(userFile).c_str(),
+                    acmod::csp_sps_readable(csp) || !csp.installed
+                        ? ""
+                        : "; CSP's defaults don't declare [SINGLE_PASS_STEREO] ENABLED: this CSP keeps that switch "
+                          "elsewhere, the player's file's value isn't used"));
+            }
             const std::string refusal = acmod::ac_refusal(isGame, csp, toggle("ac_without_csp") == 1, multiView);
             if (!refusal.empty()) {
                 ok = false;

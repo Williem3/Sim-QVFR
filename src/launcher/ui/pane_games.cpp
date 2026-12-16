@@ -652,11 +652,18 @@ bool external_start_card(Card& out) {
                      e.csp.installed ? 0 : 2, e.csp.installed ? tr(L"OK") : tr(L"Problem"));
             if (e.csp.installed) {
                 const bool sps = acmod::csp_single_pass(e.csp);
-                b.status(tr(L"Single-pass stereo off"),
-                         sps ? tr(L"It’s on: turn it off in Content Manager (Settings, Custom Shaders Patch, VR tweaks). "
-                                  L"With it on, Sim-QVFR stays off.")
-                             : tr(L"Off, as Sim-QVFR needs (Custom Shaders Patch’s VR tweaks)."),
-                         sps ? 2 : 0, sps ? tr(L"Problem") : tr(L"OK"));
+                if (!acmod::csp_sps_readable(e.csp))
+                    // A newer CSP keeps the switch where this card can't read it: ask, don't claim (issues 119, 133).
+                    b.status(tr(L"Single-pass stereo off"),
+                             tr(L"This Custom Shaders Patch version keeps the setting where Sim-QVFR can’t read it: make "
+                                L"sure it’s off in Content Manager (Settings, Custom Shaders Patch, VR tweaks)."),
+                             1, tr(L"Check"));
+                else
+                    b.status(tr(L"Single-pass stereo off"),
+                             sps ? tr(L"It’s on: turn it off in Content Manager (Settings, Custom Shaders Patch, VR tweaks). "
+                                      L"With it on, Sim-QVFR stays off.")
+                                 : tr(L"Off, as Sim-QVFR needs (Custom Shaders Patch’s VR tweaks)."),
+                             sps ? 2 : 0, sps ? tr(L"Problem") : tr(L"OK"));
             }
             const bool oc = e.openvr == OpenVrDll::OpenComposite;
             if (oc)

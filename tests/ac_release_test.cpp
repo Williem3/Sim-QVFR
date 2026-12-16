@@ -47,6 +47,15 @@ int SIM_QVFR_TEST_MAIN() {
         c.installed = false;
         c.basicUser = 1;
         check(!csp_single_pass(c), "no CSP: no single-pass stereo");
+        // Issues 119, 127, 133: CSP's defaults without [SINGLE_PASS_STEREO] ENABLED, a leftover 1 in Documents.
+        CspSetup newer;
+        newer.installed = true;
+        newer.basicDefaults = 1;
+        newer.spsUser = 1;
+        check(!csp_sps_readable(newer) && !csp_single_pass(newer),
+              "CSP's defaults don't declare the switch: the player's leftover ENABLED=1 isn't read as on");
+        newer.spsDefaults = 0;
+        check(csp_sps_readable(newer) && csp_single_pass(newer), "CSP's defaults declare it (0.2.11): the player's 1 is on");
     }
     // ---- CSP read from files (csp_setup.h, shared with the launcher's card) ----
     {
@@ -61,10 +70,13 @@ int SIM_QVFR_TEST_MAIN() {
         std::ofstream(game / L"dwrite.dll") << "x";
         std::ofstream(game / L"extension" / L"config" / L"vr_tweaks.ini")
             << "[BASIC]\nENABLED=1 ; Active\n[SINGLE_PASS_STEREO]\nENABLED=1 ; Active\n";
+        std::ofstream(game / L"extension" / L"config" / L"data_manifest.ini")
+            << "[VERSION]\nSHADERS_PATCH=0.2.11\nSHADERS_PATCH_BUILD=3465\n";
         const CspSetup c = read_csp_setup(game.wstring(), userFile);
         check(c.installed && c.basicDefaults == 1 && c.spsDefaults == 1 && !userFile.empty() &&
                   userFile.find(L"Assetto Corsa\\cfg\\extension\\vr_tweaks.ini") != std::wstring::npos,
               "csp files: dwrite.dll + extension: installed; CSP's defaults read; the player's file named");
+        check(c.version == "0.2.11", ("csp files: CSP's version from data_manifest.ini: " + c.version).c_str());
         fs::remove_all(game, ec);
     }
     // ---- What ships: the mod's manifest and settings, nothing of the developer's keys ----
@@ -96,6 +108,7 @@ int SIM_QVFR_TEST_MAIN() {
     {
         CspSetup none, ok, sps;
         ok.installed = sps.installed = true;
+        sps.spsDefaults = 0;
         sps.spsUser = 1;
         check(ac_refusal(false, none, false, true).empty(), "a test program (not acs.exe): nothing read, QVFR starts");
         check(ac_refusal(true, none, false, false).find("multi-view shader service") != std::string::npos &&

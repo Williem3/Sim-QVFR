@@ -38,10 +38,16 @@ struct CspSetup {
     bool installed = false;     // dwrite.dll and the extension folder in the game's folder
     int basicUser = -1, basicDefaults = -1;  // [BASIC] ENABLED (VR tweaks on at all; CSP's default 1)
     int spsUser = -1, spsDefaults = -1;      // [SINGLE_PASS_STEREO] ENABLED (CSP's default 0)
+    std::string version;        // data_manifest.ini [VERSION] SHADERS_PATCH ("0.2.11"; empty: not found)
 };
 
+// CSP's own defaults declare [SINGLE_PASS_STEREO] ENABLED (0.2.11 does). When they don't, this CSP no longer keeps the
+// switch there, and a player's ENABLED=1 in Documents is a leftover it doesn't read (issues 119, 127, 133: off in
+// Content Manager, 1 in the old file).
+inline bool csp_sps_readable(const CspSetup& c) { return c.spsDefaults >= 0; }
+
 inline bool csp_single_pass(const CspSetup& c) {
-    return c.installed && csp_effective(c.basicUser, c.basicDefaults, true) &&
+    return c.installed && csp_sps_readable(c) && csp_effective(c.basicUser, c.basicDefaults, true) &&
            csp_effective(c.spsUser, c.spsDefaults, false);
 }
 
@@ -75,6 +81,11 @@ inline CspSetup read_csp_setup(const std::wstring& game, std::wstring& userFile)
     c.spsDefaults = csp_ini_flag(defaults, L"SINGLE_PASS_STEREO", L"ENABLED");
     c.basicUser = csp_ini_flag(userFile, L"BASIC", L"ENABLED");
     c.spsUser = csp_ini_flag(userFile, L"SINGLE_PASS_STEREO", L"ENABLED");
+    wchar_t v[64] = {};
+    GetPrivateProfileStringW(L"VERSION", L"SHADERS_PATCH", L"", v, 64,
+                             (game + L"\\extension\\config\\data_manifest.ini").c_str());
+    for (const wchar_t* ch = v; *ch; ++ch)
+        c.version += *ch < 0x80 ? static_cast<char>(*ch) : '?';
     return c;
 }
 
