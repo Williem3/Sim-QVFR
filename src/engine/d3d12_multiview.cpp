@@ -3665,6 +3665,7 @@ struct Debug {
     bool imageGeometryKnown = false;
     uint64_t imageSerial = 0;  // the copies recorded up to the image debug_image last answered (under rawLock)
     std::atomic<uint64_t> copies{0};
+    std::atomic<uint64_t> copyFrame{0};  // the frame the last copy was recorded in
     std::mutex composeLock;        // the compositor's side
     ComPtr<ID3D12Resource> image;  // tonemapped, R8G8B8A8_UNORM (the focus image)
     uint64_t composed = 0;
@@ -3786,6 +3787,7 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
         barrierOriginal(l, 1, &rb[1]);
         if (moveSource) barrierOriginal(l, 1, &rb[0]);
         debug.copies.fetch_add(1);
+        debug.copyFrame.store(frames.load());
         if (say(kSayDebug, 2))
             logf(
                 "d3d12 multiview: debug: the focus views resolved from %p's slice 1 (%u samples, fmt %d) as its pass "
@@ -3809,6 +3811,7 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
     }
     if (move) barrierOriginal(l, 1, &back);
     debug.copies.fetch_add(1);
+    debug.copyFrame.store(frames.load());
     if (say(kSayDebug, 2))
         logf("d3d12 multiview: debug: the focus views copied from %p's slice 1 (%ux%u, fmt %d) as its pass ended",
              static_cast<void*>(target), 2 * g.focusW, g.focusH, static_cast<int>(room.format));
@@ -6464,7 +6467,10 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
         !opts.debugImage && (opts.stages & kStagePost) && !fallback;  // the game's final output, not the debug view
     if ((!opts.debugImage && !fromFinal && !fallback) || !device || !queue || !debug.copies.load() || !is_active())
         return false;
-    if (!focus_ready() || (fromFinal && (post.held.load() || post_blocked()))) {
+    // (no copy for over two frames: the source stopped, e.g. a menu without the passes: the eyes alone, never an old
+    // focus image)
+    const bool stale = frames.load() > debug.copyFrame.load() + 2;
+    if (!focus_ready() || stale || (fromFinal && (post.held.load() || post_blocked()))) {
         bump(
             kFramesHeld);  // (half the scene drawn into the focus views, or last frame's post not whole: the eyes alone)
         return false;
