@@ -147,6 +147,9 @@ void set_source_hold(uint32_t ms);
 // The post chain (Options::postChain) for the lists recorded from now on (the tests), and the scene colour room the
 // final pass is fed from now (null: none chosen yet).
 void set_post_chain(bool on);
+// The tests' control: the final pass's input chosen among its room reads only (the old behaviour) instead of among all
+// its 2D texture reads.
+void final_input_rooms_only(bool on);
 const void* scene_room();
 // The A/B switches and the census (Options), changed while running (the tests; a mod's live settings).
 void set_switches(bool secondDraw, bool bind, bool census);

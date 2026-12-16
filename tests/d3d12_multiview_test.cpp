@@ -3705,6 +3705,120 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     ctlOff ? "FAIL as it must" : "CHECK (drawn from an old copy)");
                 check(ctlOff && errors("post chain off control") == 0,
                       "chain off: no scene copy within 2 frames: the final pass stays single, the periphery alone");
+                // ---- The chain off, the final pass's input outside the room (rooms for render targets and depth only:
+                // a compute pass's output): N written by a dispatch from the scene colour, made by the game but no room
+                // (made in our scope here, as ace_multiview_rooms_extra=0 leaves it); the final pass reads N. Its input
+                // is chosen among all its 2D reads, traced to the scene colour by the pass graph, and its view swapped
+                // to our copy of the scene's slice 1: the focus image is the tonemap of the scene's slice 1. Control:
+                // the input chosen among room reads only (the old way): none, the final pass single, no image.
+                {
+                    ComPtr<ID3D12Resource> nTex;
+                    D3D12_RESOURCE_DESC nd = colour->GetDesc();
+                    nd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    {
+                        const mv::OwnScope own;  // (no room: as an atlas-size UAV texture is with rooms_extra=0)
+                        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &nd,
+                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                          IID_PPV_ARGS(&nTex));
+                    }
+                    r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 800), cpuAt(stage.Get(), 0),
+                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);  // the scene colour
+                    r.device->CreateUnorderedAccessView(nTex.Get(), nullptr, &uv2, cpuAt(big.Get(), 801));
+                    r.device->CreateShaderResourceView(nTex.Get(), &sv2, cpuAt(big.Get(), 810));
+                    r.device->CreateShaderResourceView(veilTex.Get(), &sv2, cpuAt(big.Get(), 811));
+                    r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 812), cpuAt(stage.Get(), 2),
+                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);  // the exposure
+                    auto writeN = [&]() {  // N = the scene colour, by a dispatch (the graph: N <- the scene)
+                        begin(nullptr);
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(1, &b);
+                        r.list->SetPipelineState(finalPso.Get());
+                        r.list->SetComputeRootSignature(cRoot.Get());
+                        r.list->SetComputeRootDescriptorTable(0, gpuAt(800));
+                        r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        r.list->ResourceBarrier(1, &b);
+                        run();
+                    };
+                    auto tonemapN = [&]() {  // the final pass reading N (table 810) into the submitted image
+                        begin(tonemapPso.Get());
+                        D3D12_RESOURCE_BARRIER b3[3] = {};
+                        b3[0].Transition = {nTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b3[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b3[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(3, b3);
+                        r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                        const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                        r.list->RSSetViewports(1, &whole);
+                        r.list->RSSetScissorRects(1, &sc);
+                        r.list->SetGraphicsRootSignature(gRoot.Get());
+                        r.list->SetGraphicsRootDescriptorTable(0, gpuAt(810));
+                        r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        r.list->DrawInstanced(3, 1, 0, 0);
+                        for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                        r.list->ResourceBarrier(3, b3);
+                        run();
+                    };
+                    auto nFrame = [&]() {
+                        record(true);
+                        writeN();
+                        tonemapN();
+                        mv::frame_from(g, 1.0, 0);
+                    };
+                    auto image_wrong = [&]() {
+                        ID3D12Resource* img = nullptr;
+                        if (!mv::debug_image(img, fillState) || !img || img->GetDesc().Width != areaW) return -1;
+                        const std::vector<uint8_t> q = bytes8(img, fillState, areaW, areaH, img->GetDesc().Format);
+                        int wrong = 0;
+                        for (UINT y = 0; y < areaH; ++y)
+                            for (UINT x = 0; x < areaW; ++x)
+                                for (int c = 0; c < 3; ++c)
+                                    wrong += close_to(q[y * 512 + x * 4 + c] / 255.0,
+                                                      srgb(want1[(y * kAtlasW + x) * 4 + c]), 1.5 / 255)
+                                                 ? 0
+                                                 : 1;
+                        return wrong;
+                    };
+                    // Control first (the old way), then the new.
+                    mv::final_input_rooms_only(true);
+                    uint64_t ctlPasses = 0;
+                    for (int i = 0; i < 3; ++i) {
+                        ctlPasses = mv::final_passes();
+                        nFrame();
+                    }
+                    const bool oldSingle = mv::final_passes() == ctlPasses;
+                    const int oldSource = mv::post_source(), oldWrong = image_wrong();
+                    mv::final_input_rooms_only(false);
+                    nFrame();  // (the scene chosen at the final pass: copied from the next stereo pass on)
+                    const uint64_t nPasses0 = mv::final_passes();
+                    nFrame();
+                    const bool nDoubled = mv::final_passes() > nPasses0;
+                    const int nSource = mv::post_source(), nWrong = image_wrong();
+                    const bool nScene = mv::scene_room() == static_cast<const void*>(colour.Get());
+                    const bool nOk = nDoubled && nSource == 2 && nScene && nWrong == 0 && errors("final input") == 0;
+                    std::printf(
+                        "d3d12 multiview gate F1 final input outside the room: doubled=%d source=%d "
+                        "scene_is_colour=%d image_wrong=%d of %u -> %s\n",
+                        nDoubled ? 1 : 0, nSource, nScene ? 1 : 0, nWrong, areaW * areaH * 3,
+                        nOk ? "PASS" : "CHECK (see the FAIL lines)");
+                    const bool oldFails = oldSingle && (oldWrong != 0);
+                    std::printf(
+                        "d3d12 multiview gate F1 final input outside the room control: input among room reads only, "
+                        "doubled=%d source=%d image_wrong=%d -> %s\n",
+                        oldSingle ? 0 : 1, oldSource, oldWrong,
+                        oldFails ? "FAIL as it must" : "CHECK (the old way found it: the check can't tell)");
+                    check(nOk && oldFails,
+                          "chain off: the final pass's input outside the room (a compute pass's output) traced to "
+                          "the scene colour and read as its slice 1: the focus image is the tonemap of the scene's "
+                          "slice 1; chosen among room reads only, none");
+                }
                 mv::set_post_chain(true);
                 tonemap();
                 mv::frame_from(g, 1.0, 0);

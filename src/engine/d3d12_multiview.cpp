@@ -4680,17 +4680,19 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
             ms ? "resolved whole" : "copied (the focus views)");
 }
 
-// At the final pass (the chain off): the scene colour room chosen (pick_scene: the stereo passes' colour target its
-// most colour-like room input descends from by the pass graph, else the most colour-like most drawn one; logged at
-// each change), and our copy of its slice 1 when it was copied in the last 2 frames. Null, or why it stays single.
+// At the final pass (the chain off): its input chosen among every 2D texture it reads, rooms or not (the most
+// colour-like view format: with rooms for render targets and depth only, its colour input is a texture a compute pass
+// wrote), the scene colour room chosen (pick_scene: the stereo passes' colour target that input descends from by the
+// pass graph, else the most colour-like most drawn one; logged at each change), and our copy of its slice 1 when it
+// was copied in the last 2 frames. Null, or why it stays single.
+std::atomic<bool> finalRoomsOnly{false};  // (the tests' control: the input chosen among room reads only, as before)
 const char* final_scene(ID3D12Resource* const* reads, const DXGI_FORMAT* formats, uint32_t n, ID3D12Resource*& tex,
-                        ID3D12Resource*& scene) {
-    tex = scene = nullptr;
-    ID3D12Resource* input = nullptr;
+                        ID3D12Resource*& scene, ID3D12Resource*& input) {
+    tex = scene = input = nullptr;
     int inputRank = 0;
     for (uint32_t i = 0; i < n; ++i)
         if (colour_rank(formats[i]) > inputRank) inputRank = colour_rank(formats[i]), input = reads[i];
-    if (!input) return "it reads no colour room texture (nothing to feed from the scene colour)";
+    if (!input) return "it reads no colour 2D texture (nothing to feed from the scene colour)";
     std::vector<SceneCandidate> cands;
     AcquireSRWLockShared(&tallyLock);
     for (const auto* m : {&tallies, &talliesLast})
@@ -4736,10 +4738,11 @@ const char* final_scene(ID3D12Resource* const* reads, const DXGI_FORMAT* formats
             Room room{};
             const bool known = pick && room_of(pick, &room);
             logf(
-                "d3d12 multiview: post: scene colour: %s %p (fmt %d, %u sample(s)) of %zu stereo-drawn colour "
-                "target(s): %s",
-                pick ? "room" : "none", static_cast<void*>(pick), known ? static_cast<int>(room.format) : -1,
-                known ? room.samples : 0, cands.size(),
+                "d3d12 multiview: post: final pass input %p (%s, fmt %d) chosen of %u 2D read(s); scene colour: %s %p "
+                "(fmt %d, %u sample(s)) of %zu stereo-drawn colour target(s): %s",
+                static_cast<void*>(input), room_of(input) ? "a room" : "not a room",
+                static_cast<int>(real_desc(input).Format), n, pick ? "room" : "none", static_cast<void*>(pick),
+                known ? static_cast<int>(room.format) : -1, known ? room.samples : 0, cands.size(),
                 how == 1   ? ("the final pass's input descends from it (pass graph: " +
                               (route.empty() ? std::string("kept from an earlier frame") : route) + ")")
                                  .c_str()
@@ -5629,9 +5632,25 @@ void note_single(ID3D12PipelineState* pso, ID3D12Resource* output, bool dispatch
 // output as our texture holding the upscaled focus view, any other copied from the CPU-heap slot it came from (still
 // holding it) or made again from its record (its resource still alive).
 bool remake_descriptor(const ViewRec& rec, uint32_t id, HeapRec& heap, UINT index, SIZE_T dst, PostVeil* veil,
-                       ID3D12Resource* hand, const char*& why, ID3D12Resource* scene = nullptr) {
+                       ID3D12Resource* hand, const char*& why, ID3D12Resource* scene = nullptr,
+                       ID3D12Resource* sceneInput = nullptr) {
     Room room;
     const D3D12_CPU_DESCRIPTOR_HANDLE to{dst};
+    // The final pass's chosen input outside the room (a compute pass's output): read as our scene copy through a 2D
+    // view of its top mip; any other view of it keeps the eyes (refused: the focus image would show them).
+    if (scene && sceneInput && rec.kind == 1 && rec.resource == sceneInput && !room_of(rec.resource)) {
+        if (!rec.hasDesc || rec.srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+            rec.srv.Texture2D.MostDetailedMip != 0)
+            return why = "its chosen input isn't read through a 2D view of its top mip", false;
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = readable(scene->GetDesc().Format);
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Shader4ComponentMapping = rec.srv.Shader4ComponentMapping;
+        v.Texture2D = {0, 1, 0, 0.0f};
+        if (!safe_srv(kSiteRemake, scene, &v)) return why = "safe validation refused the scene copy's view", false;
+        srvOriginal(device.Get(), scene, &v, to);
+        return true;
+    }
     // The final pass with the chain off: a colour room read at its top mip through a 2D view reads our scene copy
     // (atlas-size, the focus views where slice 1 has them); any other room read keeps its own slice 1 (logged).
     if (scene && rec.kind == 1 && rec.resource && room_of(rec.resource, &room)) {
@@ -6258,6 +6277,13 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     const void* writes[6] = {};
     uint32_t nReads = 0, nWrites = 0;
     ID3D12Resource* msRead = nullptr;  // (a multisampled room texture it reads: a single-sample output is its resolve)
+    // (the final pass: every 2D texture it reads, rooms or not, by its view's format; the atlas-size ones outside the
+    // room: one of them may be the input fed from the scene colour)
+    ID3D12Resource* texRead[8] = {};
+    DXGI_FORMAT texReadFormat[8] = {};
+    uint32_t nTexRead = 0;
+    const void* atlasOtherRes[8] = {};
+    uint32_t nAtlasOther = 0;
     uint32_t nRoomRead = 0, nHandReads = 0, nOtherTex = 0, nRoomUav = 0;
     ID3D12Resource* otherTex = nullptr;
     std::memset(s.handReads, 0, sizeof(s.handReads));
@@ -6295,6 +6321,13 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             if (rec.kind == 2 && rec.resource && nWrites < 6 &&
                 std::find(writes, writes + nWrites, rec.resource) == writes + nWrites)
                 writes[nWrites++] = rec.resource;
+            if (finalPass && rec.kind == 1 && rec.resource && rec.dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                nTexRead < 8 && std::find(texRead, texRead + nTexRead, rec.resource) == texRead + nTexRead) {
+                texReadFormat[nTexRead] =
+                    rec.hasDesc && rec.srv.Format != DXGI_FORMAT_UNKNOWN ? rec.srv.Format : rec.format;
+                texRead[nTexRead++] = rec.resource;
+                if (!isRoom && !opts.postChain) swap = true;  // (its table remade: the input may be swapped)
+            }
             if (rec.kind == 1 && isRoom && nRoomRead < 8 &&
                 std::find(roomRead, roomRead + nRoomRead, rec.resource) == roomRead + nRoomRead) {
                 roomReadFormat[nRoomRead] = room.format;
@@ -6328,8 +6361,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             } else if (rec.kind == 1) {
                 ++t.otherSrv;
                 if (rec.resource && rec.dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rec.w == 2 * g.eyeW &&
-                    rec.h == g.eyeH)
+                    rec.h == g.eyeH) {
                     ++t.atlasOther;
+                    if (nAtlasOther < 8) atlasOtherRes[nAtlasOther++] = rec.resource;
+                }
             } else if (rec.kind == 2 && isRoom) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC v = rec.uav;
                 ++(rec.hasDesc && slice_uav(v) ? t.roomUav : t.badView);
@@ -6388,6 +6423,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     }
     ID3D12Resource* sceneTex = nullptr;  // (the chain off, the final pass: our scene copy, its colour reads' source)
     ID3D12Resource* sceneRoom = nullptr;
+    ID3D12Resource* sceneInput = nullptr;  // (... the input fed from it: rooms or not)
     const PostVerdict verdict = post_verdict(t, dispatch);
     const char* why = verdict == PostVerdict::kDouble ? nullptr : post_verdict_name(verdict);
     plan.perEyeMay = verdict != PostVerdict::kDouble && per_eye_may_take(verdict);
@@ -6409,7 +6445,19 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         if (!why) why = final_viewport(g, lay, s.vps[0], s.finalTarget.w, s.finalTarget.h, atlasVp);
         if (!why && !post_draw_area(g, atlasVp, plan.vp, plan.sc)) why = "no focus views to draw into";
         if (!why) final_texture(g, s.finalTarget, plan, why);
-        if (!why && chainOff) why = final_scene(roomRead, roomReadFormat, nRoomRead, sceneTex, sceneRoom);
+        if (!why && chainOff)
+            why = finalRoomsOnly.load(std::memory_order_relaxed)
+                      ? final_scene(roomRead, roomReadFormat, nRoomRead, sceneTex, sceneRoom, sceneInput)
+                      : final_scene(texRead, texReadFormat, nTexRead, sceneTex, sceneRoom, sceneInput);
+        if (!why && sceneInput && !room_of(sceneInput)) {
+            // (fed from the scene copy: not a veil to resample, not an atlas-size read in the eye layout)
+            veils.erase(std::remove_if(veils.begin(), veils.end(),
+                                       [&](const VeilUse& v) { return v.rec.resource == sceneInput; }),
+                        veils.end());
+            uint32_t left = 0;
+            for (uint32_t i = 0; i < nAtlasOther; ++i) left += atlasOtherRes[i] != sceneInput ? 1 : 0;
+            t.atlasOther = left;
+        }
     } else if (!why && !dispatch && !(s.vpN == 1 && post_draw_area(g, s.vps[0], plan.vp, plan.sc))) {
         why = "its viewport isn't the atlas or one eye (kept single)";
     }
@@ -6481,7 +6529,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             const char* slotWhy = nullptr;
             if (!remake_descriptor(rec, id, heap, index,
                                    heap.cpu + static_cast<SIZE_T>(heap.count + at + k) * heap.step, veil, hand, slotWhy,
-                                   sceneTex))
+                                   sceneTex, sceneInput))
                 why = slotWhy;
         }
         plan.swaps[plan.nSwaps++] = {uses[u].param, heap.gpu + static_cast<UINT64>(heap.count + at) * heap.step};
@@ -9018,6 +9066,9 @@ void twin_queue(uint64_t& cachedHits, uint64_t& misses) {
 void coverage_gate(double share, uint32_t inARow) {
     gate.share = share;
     gate.frames = inARow;
+}
+void final_input_rooms_only(bool on) {
+    finalRoomsOnly.store(on);
 }
 void doubling_frames(uint32_t n) {
     doublingFrames.store(n);

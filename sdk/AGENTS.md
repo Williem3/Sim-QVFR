@@ -389,11 +389,15 @@ pass and switches them in. What each side does:
   focus image (`check: THE FOCUS IMAGE DOESN'T MATCH THE EYE: ...`) until one matches.
   **The post chain and the scene colour** (`[experiment] ace_multiview_post_chain`, 0 by default; `post chain on|off`
   at start): off, only the final pass is made again; every other pass that would be doubled stays single (`... the
-  post chain off ...`, its reads and writes still recorded in the pass graph). The final pass's colour room inputs
-  (a 2D view of the top mip) read a copy of the **scene colour**'s slice 1 instead: the colour render target the stereo
-  passes drew this frame or last that the final pass's input descends from in the pass graph (any format, size or
-  pass order), else the most colour-like one most drawn (`post: scene colour: room P (fmt F, N sample(s)) of K
-  stereo-drawn colour target(s): the final pass's input descends from it (pass graph: ...)|fallback: ...`). Its
+  post chain off ...`, its reads and writes still recorded in the pass graph). The final pass's input is chosen among
+  all the 2D textures it reads, rooms or not (the most colour-like view format: with rooms for render targets and depth
+  only it is often a compute pass's output); it and the final pass's colour room inputs (a 2D view of the top mip)
+  read a copy of the **scene colour**'s slice 1 instead: the colour render target the stereo passes drew this frame or
+  last that the chosen input descends from in the pass graph (any format, size or pass order), else the most
+  colour-like one most drawn (`post: final pass input P (a room|not a room, fmt F) chosen of N 2D read(s); scene
+  colour: room P (fmt F, N sample(s)) of K stereo-drawn colour target(s): the final pass's input descends from it (pass
+  graph: ...)|fallback: ...`). A chosen input outside the room read through anything but a 2D view of its top mip
+  keeps the final pass single. Its
   slice 1 is copied (a multisampled one resolved) into a texture of the core's as each stereo pass into it ends
   (`post: scene copy: ...`); the final pass stays single without a copy in the last 2 frames. Other room reads keep
   their own slice 1 (`post: final pass reads room P ... through its own slice 1: <why>`). What the focus then lacks
