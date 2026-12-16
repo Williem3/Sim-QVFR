@@ -166,7 +166,8 @@ enum Said {
     kSayProbe,
     kSayHold,
     kSayCopyOut,
-    kSayAdapter
+    kSayAdapter,
+    kSayBudget
 };
 
 struct Room {
@@ -824,6 +825,106 @@ bool safe_barriers(Site site, const D3D12_RESOURCE_BARRIER* b, size_t n) {
     return !refused(site, nullptr, nullptr);
 }
 
+// ---- the video memory guard (Options::vramGuardPercent): fail safe before the process's video memory gets tight ----
+
+SRWLOCK memoryLock = SRWLOCK_INIT;
+ComPtr<IDXGIAdapter3> memoryAdapter;  // under memoryLock: the game's adapter (its LUID), found at the first query
+HANDLE budgetEvent = nullptr;         // the OS's budget-change notification on it, when it gives one
+std::atomic<uint64_t> vramTestUsage{0}, vramTestBudget{0};  // the tests' figures (budget 0: the adapter's)
+std::atomic<uint64_t> vramRefused{0};                       // things of ours the guard left out
+std::atomic<uint32_t> vramSaid{0};                          // one bit a VramWhat: logged once
+std::atomic<bool> vramOver{false};                          // past the guard in a frame: nothing more of ours
+
+enum VramWhat : uint32_t {
+    kVramRoom,
+    kVramVeil,
+    kVramHand,
+    kVramProbe,
+    kVramDebugRaw,
+    kVramDebugImage,
+    kVramDepthStage,
+    kVramTail
+};
+constexpr const char* kVramNames[] = {"a room texture's second slice", "a veil texture",         "a hand-back texture",
+                                      "the slice probe's buffers",     "the debug copy texture", "the debug image",
+                                      "a depth stage (DLSS copy)",     "the heap tail"};
+constexpr const char* kVramThen[] = {"the texture made as the game asked (no room, its passes get no focus views)",
+                                     "its pass kept single",
+                                     "the focus view not handed back",
+                                     "no probe",
+                                     "no debug copy",
+                                     "no debug image",
+                                     "the focus view not copied out",
+                                     "the heap made as asked, its passes stay single"};
+
+// The process's local video memory (usage, budget) on `d`'s adapter. False: not known (the guard then allows).
+bool memory_info(ID3D12Device* d, DXGI_QUERY_VIDEO_MEMORY_INFO& local) {
+    if (const uint64_t b = vramTestBudget.load()) {
+        local = {};
+        local.Budget = b;
+        local.CurrentUsage = vramTestUsage.load();
+        return true;
+    }
+    ComPtr<IDXGIAdapter3> a;
+    AcquireSRWLockShared(&memoryLock);
+    a = memoryAdapter;
+    ReleaseSRWLockShared(&memoryLock);
+    if (!a && d) {
+        ComPtr<IDXGIFactory4> f;
+        ComPtr<IDXGIAdapter3> found;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f))) &&
+            SUCCEEDED(f->EnumAdapterByLuid(d->GetAdapterLuid(), IID_PPV_ARGS(&found)))) {
+            AcquireSRWLockExclusive(&memoryLock);
+            bool first = false;
+            if (!memoryAdapter) {
+                memoryAdapter = found;
+                first = true;
+                DWORD cookie = 0;
+                budgetEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (budgetEvent &&
+                    FAILED(memoryAdapter->RegisterVideoMemoryBudgetChangeNotificationEvent(budgetEvent, &cookie))) {
+                    CloseHandle(budgetEvent);
+                    budgetEvent = nullptr;
+                }
+            }
+            a = memoryAdapter;
+            const bool notified = budgetEvent != nullptr;
+            ReleaseSRWLockExclusive(&memoryLock);
+            if (first)
+                logf("d3d12 multiview: memory guard: the game's adapter found; the OS's budget-change notification %s",
+                     notified ? "registered (checked each frame)" : "not given (usage checked each frame only)");
+        }
+    }
+    return a && SUCCEEDED(a->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local));
+}
+
+// The bytes `desc` takes on `d` (0 when the device can't size it: D3D12 then decides).
+uint64_t alloc_bytes(ID3D12Device* d, const D3D12_RESOURCE_DESC& desc) {
+    const uint64_t b = d ? d->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes : 0;
+    return b == UINT64_MAX ? 0 : b;
+}
+
+// Something of ours of `extra` bytes: made only while the process's usage plus it stays under the guard (and no frame
+// went past it). Refused: logged once for each kind, and the caller goes on as the game asked.
+bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what) {
+    const uint32_t pct = opts.vramGuardPercent;
+    if (!pct) return true;
+    DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+    const bool known = memory_info(d, m);
+    if (!vramOver.load(std::memory_order_relaxed) && (!known || vram_allows(m.CurrentUsage, m.Budget, extra, pct)))
+        return true;
+    vramRefused.fetch_add(1);
+    if (!(vramSaid.fetch_or(1u << what) & (1u << what)))
+        logf(
+            "d3d12 multiview: memory: %s (%llu MB) not made: the process uses %llu of %llu MB (budget), the guard %u%% "
+            "allows %llu MB%s: %s",
+            kVramNames[what], static_cast<unsigned long long>(extra >> 20),
+            static_cast<unsigned long long>(m.CurrentUsage >> 20), static_cast<unsigned long long>(m.Budget >> 20), pct,
+            static_cast<unsigned long long>(vram_guard_bytes(m.Budget, pct) >> 20),
+            vramOver.load() ? " (past it in a frame already)" : "", kVramThen[what]);
+    return false;
+}
+
 // ---- the room: creations ----
 
 // One eye of the atlas: the size the mod gave, else the size the core last offered the game.
@@ -895,15 +996,21 @@ void note_room(void* object, const D3D12_RESOURCE_DESC& d, const char* how) {
 }
 
 template <typename Desc, typename Make>
-HRESULT make_resource(const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller, void** out, const char* how,
-                      Make make) {
-    if (!room_wanted(desc, heapFlags, caller)) {
+HRESULT make_resource(ID3D12Device* dev, const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller, void** out,
+                      const char* how, Make make) {
+    bool room = room_wanted(desc, heapFlags, caller);
+    Desc wide = room ? *desc : Desc{};
+    wide.DepthOrArraySize = 2;
+    if (room && opts.vramGuardPercent) {  // the second slice's bytes: the wide texture's less the one asked
+        const uint64_t w = alloc_bytes(dev, *reinterpret_cast<const D3D12_RESOURCE_DESC*>(&wide)),
+                       a = alloc_bytes(dev, *reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));
+        room = vram_room_for(dev, w > a ? w - a : 0, kVramRoom);
+    }
+    if (!room) {
         const HRESULT hr = make(desc);
         if (SUCCEEDED(hr) && out) forget_address(*out);
         return hr;
     }
-    Desc wide = *desc;
-    wide.DepthOrArraySize = 2;
     HRESULT hr = make(&wide);
     if (SUCCEEDED(hr) && out && *out) {
         forget_address(*out);
@@ -925,7 +1032,7 @@ HRESULT STDMETHODCALLTYPE committedHook(ID3D12Device* d, const D3D12_HEAP_PROPER
                                         const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s,
                                         const D3D12_CLEAR_VALUE* cv, REFIID riid, void** out) {
     HookClock clock(kHookResources);
-    return make_resource(desc, hf, _ReturnAddress(), out, "committed", [&](const D3D12_RESOURCE_DESC* x) {
+    return make_resource(d, desc, hf, _ReturnAddress(), out, "committed", [&](const D3D12_RESOURCE_DESC* x) {
         return clock.d3d12([&] { return committedOriginal(d, hp, hf, x, s, cv, riid, out); });
     });
 }
@@ -934,7 +1041,7 @@ HRESULT STDMETHODCALLTYPE committed1Hook(ID3D12Device4* d, const D3D12_HEAP_PROP
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, REFIID riid,
                                          void** out) {
     HookClock clock(kHookResources);
-    return make_resource(desc, hf, _ReturnAddress(), out, "committed1", [&](const D3D12_RESOURCE_DESC* x) {
+    return make_resource(d, desc, hf, _ReturnAddress(), out, "committed1", [&](const D3D12_RESOURCE_DESC* x) {
         return clock.d3d12([&] { return committed1Original(d, hp, hf, x, s, cv, ps, riid, out); });
     });
 }
@@ -943,7 +1050,7 @@ HRESULT STDMETHODCALLTYPE committed2Hook(ID3D12Device8* d, const D3D12_HEAP_PROP
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, REFIID riid,
                                          void** out) {
     HookClock clock(kHookResources);
-    return make_resource(desc, hf, _ReturnAddress(), out, "committed2", [&](const D3D12_RESOURCE_DESC1* x) {
+    return make_resource(d, desc, hf, _ReturnAddress(), out, "committed2", [&](const D3D12_RESOURCE_DESC1* x) {
         return clock.d3d12([&] { return committed2Original(d, hp, hf, x, s, cv, ps, riid, out); });
     });
 }
@@ -952,7 +1059,7 @@ HRESULT STDMETHODCALLTYPE committed3Hook(ID3D12Device10* d, const D3D12_HEAP_PRO
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, UINT32 nf,
                                          const DXGI_FORMAT* formats, REFIID riid, void** out) {
     HookClock clock(kHookResources);
-    return make_resource(desc, hf, _ReturnAddress(), out, "committed3", [&](const D3D12_RESOURCE_DESC1* x) {
+    return make_resource(d, desc, hf, _ReturnAddress(), out, "committed3", [&](const D3D12_RESOURCE_DESC1* x) {
         return clock.d3d12([&] { return committed3Original(d, hp, hf, x, layout, cv, ps, nf, formats, riid, out); });
     });
 }
@@ -3044,7 +3151,10 @@ HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_
     if (follow && visible && (opts.stages & kStagePost) && desc->NumDescriptors >= kGrowFrom && opts.heapTail) {
         const UINT most = heap_limit(d);
         tail = most > desc->NumDescriptors ? std::min(kTailWanted, most - desc->NumDescriptors) : 0;
-        if (tail >= kTailLeast) {
+        if (tail >= kTailLeast &&
+            !vram_room_for(d, uint64_t{tail} * d->GetDescriptorHandleIncrementSize(desc->Type), kVramTail)) {
+            tail = 0;  // (logged by the guard)
+        } else if (tail >= kTailLeast) {
             D3D12_DESCRIPTOR_HEAP_DESC grown = *desc;
             grown.NumDescriptors += tail;
             hr = heapOriginal(d, &grown, riid, out);
@@ -3541,7 +3651,8 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
                                         D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                         D3D12_RESOURCE_FLAG_NONE};
             ComPtr<ID3D12Resource> made;
-            if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST,
+            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramDebugRaw) ||
+                FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST,
                                                        nullptr, IID_PPV_ARGS(&made))))
                 return;
             bury(std::move(debug.raw));  // (a list recorded before may still copy into it)
@@ -3995,6 +4106,10 @@ bool resample_veil(List* l, ListState& s, const ViewRec& rec, const Geometry& g,
             d.Alignment = 0;
             const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
             Own own;
+            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramVeil)) {
+                post.veils.erase(rec.resource);
+                return why = "our veil texture left out (memory guard)", false;
+            }
             if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, made->state, nullptr,
                                                        IID_PPV_ARGS(&made->ours)))) {
                 post.veils.erase(rec.resource);
@@ -4348,6 +4463,10 @@ ID3D12Resource* hand_texture(List* l, const HandBack& h, const char*& why) {
             d.DepthOrArraySize = 1;
             const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
             Own own;
+            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramHand)) {
+                post.hands.erase(h.gameOutput);
+                return why = "our hand-back texture left out (memory guard)", nullptr;
+            }
             if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, made->state, nullptr,
                                                        IID_PPV_ARGS(&made->ours)))) {
                 post.hands.erase(h.gameOutput);
@@ -4451,7 +4570,8 @@ void probe_before(List* l, ListState& s, const PostPlan& plan, std::shared_ptr<P
                                    D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                    D3D12_RESOURCE_FLAG_NONE};
             ProbeKit fresh;
-            bool ok = SUCCEEDED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd,
+            bool ok = vram_room_for(device.Get(), 4 * alloc_bytes(device.Get(), bd), kVramProbe) &&
+                      SUCCEEDED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd,
                                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                                 IID_PPV_ARGS(&fresh.before))) &&
                       SUCCEEDED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd,
@@ -5322,6 +5442,14 @@ bool early(const Options& o) {
         "rooms for UAV and plain textures %s, slice-1 copies %s",
         o.heapTail ? "on" : "OFF", o.heapGetDesc ? "on" : "OFF", o.executeHook ? "on" : "OFF",
         o.roomsExtra ? "on" : "OFF (render targets and depth only)", o.sliceCopies ? "on" : "OFF");
+    if (o.vramGuardPercent)
+        logf(
+            "d3d12 multiview: memory guard %u%% of the process's video memory budget "
+            "(ace_multiview_vram_guard_percent; 0 off): a room or a texture of ours past it is made as the game asked "
+            "or left out; a frame past it turns the focus views and stages off for the session",
+            o.vramGuardPercent);
+    else
+        log_line("d3d12 multiview: memory guard OFF (ace_multiview_vram_guard_percent=0)");
     logf("d3d12 multiview: safe validation %s (ace_multiview_validate); heap-tail slots freed by %s",
          o.validate ? "on: each copy, resolve, view and barrier of ours checked against the real desc first, one past "
                       "it refused"
@@ -5486,15 +5614,16 @@ void post_adapter(ID3D12Device* d) {
                   "as the game draws them)");
 }
 
-ComPtr<IDXGIAdapter3> memoryAdapter;  // (the game's adapter: its video memory each second)
 bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
     if (!hooked.load() || !d) return false;
     device = d;
     queue = q;
     {
-        ComPtr<IDXGIFactory4> f;
-        const LUID luid = d->GetAdapterLuid();
-        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) f->EnumAdapterByLuid(luid, IID_PPV_ARGS(&memoryAdapter));
+        auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+        DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+        if (memory_info(d, m))
+            logf("d3d12 multiview: memory guard: at the session the process uses %llu of %llu MB (budget), guard %u%%",
+                 u(m.CurrentUsage >> 20), u(m.Budget >> 20), opts.vramGuardPercent);
     }
     AcquireSRWLockExclusive(&viewLock);
     const bool heaps = view_heaps(d);
@@ -5680,6 +5809,30 @@ void post_frame() {
     }
 }
 
+// Each frame: the process past the guard (or the OS lowered its budget below its usage): the focus views and the stages
+// off for the session (fail_safe; the rooms made stay, they can't be shrunk safely), no more rooms or textures of ours.
+void vram_frame() {
+    const uint32_t pct = opts.vramGuardPercent;
+    if (!pct || vramOver.load(std::memory_order_relaxed) || !device) return;
+    auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+    if (!memory_info(device.Get(), m)) return;
+    bool osOver = false;
+    if (budgetEvent && WaitForSingleObject(budgetEvent, 0) == WAIT_OBJECT_0) {
+        osOver = m.Budget && m.CurrentUsage > m.Budget;
+        if (say(kSayBudget, 8))
+            logf("d3d12 multiview: memory: the OS changed the process's budget to %llu MB (it uses %llu MB)%s",
+                 u(m.Budget >> 20), u(m.CurrentUsage >> 20), osOver ? ": over it" : "");
+    }
+    if (!vram_over(m.CurrentUsage, m.Budget, pct, osOver)) return;
+    vramOver.store(true);
+    logf(
+        "d3d12 multiview: memory: over the guard (%llu of %llu MB, guard %u%%%s): focus views and stages off for the "
+        "session",
+        u(m.CurrentUsage >> 20), u(m.Budget >> 20), pct, osOver ? ", the OS's budget lowered under the usage" : "");
+    fail_safe("video memory over the guard (ace_multiview_vram_guard_percent)");
+}
+
 void frame(const Geometry& g) {
     const uint64_t n = frames.fetch_add(1) + 1;
     if (n == 1) {
@@ -5708,6 +5861,7 @@ void frame(const Geometry& g) {
         log_hook_times();
     }
     gate_frame();
+    vram_frame();
     if (opts.census) census_frame(n);
     if (pendingCount.load(std::memory_order_relaxed)) {  // (stage 3: a hand-back the game never moved: dropped)
         std::lock_guard<std::mutex> lock(handLock);
@@ -5867,15 +6021,28 @@ void frame(const Geometry& g) {
                 u(v - lastViews), ms(vt - lastViewTicks), u(b - lastBarriers), ms(bt - lastBarrierTicks));
             lastViews = v, lastViewTicks = vt, lastBarriers = b, lastBarrierTicks = bt;
         }
-        if (memoryAdapter) {  // (memory pressure: the rooms' second slices are VRAM the game didn't ask for)
+        AcquireSRWLockShared(&memoryLock);
+        const ComPtr<IDXGIAdapter3> adapter = memoryAdapter;
+        ReleaseSRWLockShared(&memoryLock);
+        if (adapter) {  // (memory pressure: the rooms' second slices are VRAM the game didn't ask for)
             DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
-            memoryAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
-            memoryAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared);
+            adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
+            adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared);
+            const uint32_t pct = opts.vramGuardPercent;
             logf(
                 "d3d12 multiview: memory: the process uses %llu of %llu MB of video memory (budget), %llu MB "
-                "shared; room textures %llu MB (both slices: about half of it ours)",
+                "shared; room textures %llu MB (both slices: about half of it ours); %s; %llu thing(s) of ours left "
+                "out by it",
                 u(local.CurrentUsage >> 20), u(local.Budget >> 20), u(shared.CurrentUsage >> 20),
-                u(roomBytes.load() >> 20));
+                u(roomBytes.load() >> 20),
+                !pct ? "guard OFF"
+                     : ("headroom to the guard (" + std::to_string(pct) + "%) " +
+                        std::to_string((static_cast<int64_t>(vram_guard_bytes(local.Budget, pct)) -
+                                        static_cast<int64_t>(local.CurrentUsage)) /
+                                       (1 << 20)) +
+                        " MB" + (vramOver.load() ? " (past it: focus views and stages off)" : ""))
+                           .c_str(),
+                u(vramRefused.load()));
         }
         if (opts.validate) {
             static uint64_t lastChecked = 0, lastRefused = 0, lastTicks = 0;
@@ -5952,7 +6119,8 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
                                     {1, 0},
                                     D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
+        if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramDebugImage) ||
+            FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
                                                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
                                                    IID_PPV_ARGS(&debug.image))))
             return false;
@@ -6072,6 +6240,17 @@ void set_switches(bool secondDraw, bool bind, bool censusOn) {
     opts.secondDraw = secondDraw;
     opts.bind = bind;
     opts.census = censusOn;
+}
+
+void vram_test(uint64_t usage, uint64_t budget) {
+    vramTestUsage.store(usage);
+    vramTestBudget.store(budget);
+}
+void set_vram_guard(uint32_t percent) {
+    opts.vramGuardPercent = percent;
+}
+uint64_t vram_refused() {
+    return vramRefused.load();
 }
 
 void set_touch(bool roomsOn, bool rootOn) {
@@ -6211,7 +6390,8 @@ int focus_copy(ID3D12GraphicsCommandList* l, const FocusSource& src, int eye, ID
         if (!slot.first) {
             const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
             Own own;
-            if (SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &sd,
+            if (vram_room_for(device.Get(), alloc_bytes(device.Get(), sd), kVramDepthStage) &&
+                SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &sd,
                                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                           IID_PPV_ARGS(&slot.first)))) {
                 slot.second = sd;

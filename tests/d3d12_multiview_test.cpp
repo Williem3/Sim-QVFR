@@ -881,6 +881,24 @@ void validate_logic_checks() {
     check(chainOld != nullptr, "validate: control, a whole mip chain's slice 1 at index 1 is past mip 1");
 }
 
+// The video memory guard's decisions: something of ours made while usage plus it stays under guard x budget; a frame
+// past it (or the OS's budget under the usage) fails safe; 0 is off; a budget not known allows.
+void vram_logic_checks() {
+    constexpr uint64_t kMB = 1ull << 20, kBudget = 12000 * kMB;
+    check(mv::vram_guard_bytes(kBudget, 85) == 10200 * kMB && mv::vram_guard_bytes(UINT64_MAX, 100) == UINT64_MAX,
+          "vram gate guard: budget=12000MB guard=85% -> 10200MB, no overflow at the top -> PASS");
+    check(mv::vram_allows(9000 * kMB, kBudget, 1000 * kMB, 85) && mv::vram_allows(9200 * kMB, kBudget, 1000 * kMB, 85),
+          "vram gate allow: usage=9000/9200MB extra=1000MB guard=10200MB -> made");
+    check(!mv::vram_allows(9201 * kMB, kBudget, 1000 * kMB, 85),
+          "vram gate refuse: usage=9201MB extra=1000MB guard=10200MB -> made as asked (control: one MB more refuses)");
+    check(mv::vram_allows(11999 * kMB, kBudget, 1000 * kMB, 0) && mv::vram_allows(11999 * kMB, 0, 1000 * kMB, 85),
+          "vram gate off: guard=0, or a budget not known -> made");
+    check(!mv::vram_over(10200 * kMB, kBudget, 85, false) && mv::vram_over(10201 * kMB, kBudget, 85, false),
+          "vram gate frame: usage=10200MB stays, 10201MB fails safe (guard 10200MB)");
+    check(mv::vram_over(100 * kMB, kBudget, 85, true) && !mv::vram_over(11999 * kMB, kBudget, 0, true),
+          "vram gate frame: the OS's budget under the usage fails safe; guard 0 never does");
+}
+
 bool service_checks() {
     // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
     // below is validated; the twins' cache a folder of this test's own, emptied first.
@@ -1291,6 +1309,29 @@ bool service_checks() {
         errors("cached blob (expected)");
         check(FAILED(hr) && mv::count(mv::kCachedGiven) >= 1 && mv::count(mv::kCachedRefused) >= 1,
               "census: a pipeline's cached blob made for another desc counted refused");
+    }
+
+    // The memory guard: an atlas texture whose second slice wouldn't fit under the guard is made as the game asked (one
+    // slice, no room); with room under it (the control) the same texture gets its room.
+    {
+        D3D12_RESOURCE_DESC plain = td;
+        plain.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        plain.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        constexpr uint64_t kMB = 1ull << 20;
+        const uint64_t rooms0 = mv::count(mv::kRoomTextures), refused0 = mv::vram_refused();
+        mv::vram_test(8500 * kMB - 1, 10000 * kMB);  // a byte under the 85% guard: no slice fits
+        ComPtr<ID3D12Resource> asked;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &plain, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                          nullptr, IID_PPV_ARGS(&asked));
+        mv::vram_test(1000 * kMB, 10000 * kMB);  // the control: plenty of room
+        ComPtr<ID3D12Resource> roomed;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &plain, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                          nullptr, IID_PPV_ARGS(&roomed));
+        mv::vram_test(0, 0);
+        const bool asMade = asked && mv::vram_refused() == refused0 + 1 && mv::count(mv::kRoomTextures) == rooms0 + 1;
+        check(asMade && roomed && errors("vram guard") == 0,
+              "vram gate room: usage=8500MB-1 budget=10000MB guard=85% -> the atlas texture made as asked (no room); "
+              "usage=1000MB (control) -> its room made");
     }
 
     // The control: one viewport (no stereo pass): nothing doubled, slice 1 only cleared, the check fails as it must.
@@ -3113,6 +3154,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     post_logic_checks();
     dlss_logic_checks();
     validate_logic_checks();
+    vram_logic_checks();
     placement_checks();
     root_checks();
     if (!dxil::dxc_load().compiler) {

@@ -897,6 +897,8 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.executeHook = GetPrivateProfileIntW(L"experiment", L"ace_multiview_execute_hook", 1, ini) != 0;
         o.roomsExtra = GetPrivateProfileIntW(L"experiment", L"ace_multiview_rooms_extra", 1, ini) != 0;
         o.sliceCopies = GetPrivateProfileIntW(L"experiment", L"ace_multiview_slice_copies", 1, ini) != 0;
+        o.vramGuardPercent =
+            std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_percent", 85, ini), 100);
     }
     return o;
 }

@@ -83,6 +83,11 @@ struct Options {
     bool executeHook = true;
     bool roomsExtra = true;
     bool sliceCopies = true;
+    // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): a room's second slice or a
+    // texture of ours (veils, probes, hand-backs, depth stages, the debug images, the heap tail) is made only while the
+    // process's usage plus it stays under this share of its budget (else the texture as the game asked, or ours left
+    // out); a frame past it (or the OS lowering the budget under the usage) fails safe for the session.
+    uint32_t vramGuardPercent = 85;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -157,6 +162,10 @@ void probe_last(uint32_t& done, uint32_t& slice0Changed, uint32_t& slice1Differs
 void probe_now();
 // The tail of ours a grown shader-visible heap has (its GetDesc answers the game's size), 0: not grown (the tests).
 uint32_t heap_tail(ID3D12DescriptorHeap* heap);
+// The memory guard's figures in place of the adapter's (the tests; budget 0: the adapter's again), and its share.
+void vram_test(uint64_t usage, uint64_t budget);
+void set_vram_guard(uint32_t percent);
+uint64_t vram_refused();  // things of ours the guard left out so far
 
 // The room census's busiest pipeline so far this second (the tests): draws into room targets outside a stereo pass.
 struct RoomCensusRow {

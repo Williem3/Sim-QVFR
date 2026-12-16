@@ -1275,4 +1275,21 @@ inline const char* barrier_fault(const D3D12_RESOURCE_DESC& d, uint32_t sub) {
                : "a transition of a subresource past the texture's";
 }
 
+// ---- the video memory guard ([experiment] ace_multiview_vram_guard_percent) ----
+
+// The bytes the guard allows the process: `percent` of the OS's budget for it (local segment).
+inline uint64_t vram_guard_bytes(uint64_t budget, uint32_t percent) {
+    return budget / 100 * percent + budget % 100 * percent / 100;
+}
+// Something of ours (a room's second slice, a texture, the heap tail) of `extra` bytes: made only while the process's
+// usage plus it stays under the guard. percent 0 (guard off) or a budget not known (0) allow it.
+inline bool vram_allows(uint64_t usage, uint64_t budget, uint64_t extra, uint32_t percent) {
+    return !percent || !budget || usage + extra <= vram_guard_bytes(budget, percent);
+}
+// Each frame: past the guard (or the OS said the process is over its budget): the service fails safe for the session.
+inline bool vram_over(uint64_t usage, uint64_t budget, uint32_t percent, bool osOverBudget) {
+    if (!percent) return false;
+    return osOverBudget || (budget && usage > vram_guard_bytes(budget, percent));
+}
+
 }  // namespace simqvfr::mv12

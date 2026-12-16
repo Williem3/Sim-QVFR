@@ -319,7 +319,13 @@ pass and switches them in. What each side does:
   `ace_multiview_heap_tail` (the game's big shader-visible heap grown with the core's tail), `_heap_getdesc` (that
   heap's GetDesc narrowed), `_execute_hook` (ExecuteCommandLists hooked; off implies frames counted), `_rooms_extra`
   (rooms for UAV and plain atlas textures too; off: render targets and depth only), `_slice_copies` (the game's copies
-  between room textures made for slice 1 too). `memory: the process uses N of B MB of video memory ...` each second. Assumes the post reads by pixel position or by
+  between room textures made for slice 1 too). `memory: the process uses N of B MB of video memory ...` each second.
+  Memory guard (`[experiment] ace_multiview_vram_guard_percent`, 85 by default, 0 off): a room's second slice or a
+  texture of the core's (veils, probes, hand-backs, depth stages, debug images, the heap tail) is made only while the
+  process's video memory use plus it stays under that share of its OS budget (else the texture as the game asked, or
+  the core's left out: `memory: <what> (N MB) not made: ...` once per kind); a frame past it, or the OS lowering the
+  budget under the use, turns the focus views and stages off for the session (`memory: over the guard (U of B MB,
+  guard G%): focus views and stages off for the session`; rooms already made stay). Assumes the post reads by pixel position or by
   the atlas's UV (a pass that reads its own eye's constants by x sees the left eye's in the right focus view when that
   view sits left of the eye split). `SQVFR_MV12_STAGE_PER_EYE`: each draw (or `ExecuteIndirect`) outside a stereo pass
   into room targets with one viewport over exactly one eye (transparents, OIT, particles, mirrors: drawn once per eye)
