@@ -1091,6 +1091,7 @@ struct ViewRec {
     uint32_t w = 0, h = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+    uint32_t samples = 0;  // the resource's when the view was made (a stale record told from the live one)
     union {
         D3D12_SHADER_RESOURCE_VIEW_DESC srv;
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav;
@@ -1272,6 +1273,7 @@ void census_view(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r, uint8_t kind,
         rec.format = d.Format;
         rec.dim = d.Dimension;
         rec.mips = d.MipLevels;
+        rec.samples = d.SampleDesc.Count;
     }
     heap->ids[index].store(intern(rec), std::memory_order_relaxed);
     if (heap->visible) heap->origin[index].store(0, std::memory_order_relaxed);
@@ -3870,6 +3872,17 @@ struct Post {
     // read an atlas-size texture outside the room.
     std::atomic<uint32_t> doubled{0}, transient[kTransients] = {}, atlasOther{0};
     std::atomic<bool> held{false};  // the focus image held: last frame's post wasn't whole
+    // This frame's last pass kept single that read the room and wrote a display format (a display-format output
+    // preferred): the pass that should have made the focus image, named when it is held.
+    struct Single {
+        ID3D12PipelineState* pso = nullptr;
+        ID3D12Resource* output = nullptr;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        bool dispatch = false;
+        const char* why = nullptr;
+    };
+    SRWLOCK singleLock = SRWLOCK_INIT;
+    Single single;
     std::atomic<int> block{0};      // 0 on; 1 not an NVIDIA adapter; 2 the slice probe failed
     std::atomic<bool> anyAdapter{false};
     ProbeKit kit;
@@ -4250,6 +4263,48 @@ void note_post(ID3D12PipelineState* pso, bool dispatch, const char* why, const P
         t.roomDepth ? "yes" : "no", t.otherTarget ? "yes" : "no");
 }
 
+// Slice 1's SRV of a room texture: the game's view as slice 1's while its record is current and fits the live texture;
+// else (a stale record: the address holds another texture now; or a view that doesn't fit) made from the live desc.
+// Logged once per room texture and cause.
+SRWLOCK refitLock = SRWLOCK_INIT;
+std::unordered_set<uint64_t> refitSaid;
+bool room_slice_view(const ViewRec& rec, D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+    const D3D12_RESOURCE_DESC d = real_desc(rec.resource);
+    const bool current = view_record_current(rec.w, rec.h, rec.format, rec.mips, rec.samples, d);
+    v = rec.srv;
+    const bool sliced = rec.hasDesc && slice_srv(v);
+    const char* fault = sliced ? srv_fault(&d, &v, is_typeless(d.Format)) : "not a 2D view";
+    if (current && !fault) return true;
+    const D3D12_SHADER_RESOURCE_VIEW_DESC game = rec.srv;
+    const bool made = room_slice_srv_from_live(d, is_typeless(d.Format), rec.hasDesc ? &game : nullptr,
+                                               rec.hasDesc && is_typeless(game.Format), v);
+    const uint64_t key = reinterpret_cast<uint64_t>(rec.resource) * 2 + (current ? 1 : 0);
+    AcquireSRWLockExclusive(&refitLock);
+    const bool first = refitSaid.size() < 64 && refitSaid.insert(key).second;
+    ReleaseSRWLockExclusive(&refitLock);
+    if (first)
+        logf(
+            "d3d12 multiview: post: room %p's slice-1 view made from the live texture (%llux%u fmt %d, %u sample(s), "
+            "%u mip(s)): %s (recorded: %llux%u fmt %d, %u sample(s), %u mip(s); view dimension %d fmt %d%s%s) -> "
+            "dimension %d fmt %d%s",
+            static_cast<void*>(rec.resource), static_cast<unsigned long long>(d.Width), d.Height,
+            static_cast<int>(d.Format), d.SampleDesc.Count, mip_count(d),
+            !current ? "a stale record (the address now holds another texture)" : "the game's view doesn't fit it",
+            static_cast<unsigned long long>(rec.w), rec.h, static_cast<int>(rec.format), rec.samples, rec.mips,
+            rec.hasDesc ? static_cast<int>(game.ViewDimension) : -1, rec.hasDesc ? static_cast<int>(game.Format) : -1,
+            fault ? ": " : "", fault ? fault : "", static_cast<int>(v.ViewDimension), static_cast<int>(v.Format),
+            made ? "" : " (none: no typed format; kept single)");
+    return made;
+}
+
+// A pass kept single that read the room: the frame's last one into a display format kept (or, none yet, any).
+void note_single(ID3D12PipelineState* pso, ID3D12Resource* output, bool dispatch, const char* why) {
+    const DXGI_FORMAT f = real_desc(output).Format;
+    AcquireSRWLockExclusive(&post.singleLock);
+    if (display_referred(f) || !display_referred(post.single.format)) post.single = {pso, output, f, dispatch, why};
+    ReleaseSRWLockExclusive(&post.singleLock);
+}
+
 // One descriptor of a remade table: a room texture's view as slice 1's, a veil's as ours, a pending hand-back's game
 // output as our texture holding the upscaled focus view, any other copied from the CPU-heap slot it came from (still
 // holding it) or made again from its record (its resource still alive).
@@ -4258,8 +4313,8 @@ bool remake_descriptor(const ViewRec& rec, uint32_t id, HeapRec& heap, UINT inde
     Room room;
     const D3D12_CPU_DESCRIPTOR_HANDLE to{dst};
     if (rec.kind == 1 && rec.resource && room_of(rec.resource, &room)) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC v = rec.srv;
-        if (!rec.hasDesc || !slice_srv(v)) return why = "a room view that isn't a 2D one", false;
+        D3D12_SHADER_RESOURCE_VIEW_DESC v;
+        if (!room_slice_view(rec, v)) return why = "a room view that doesn't fit its texture (no typed format)", false;
         if (!safe_srv(kSiteRemake, rec.resource, &v)) return why = "safe validation refused a remade view", false;
         srvOriginal(device.Get(), rec.resource, &v, to);
         return true;
@@ -4985,6 +5040,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     if (why) {
         bump(kPostSingle);
         if (transient >= 0) post.transient[transient].fetch_add(1, std::memory_order_relaxed);
+        if (output && (t.roomSrv || t.roomUav || nRoomRead)) note_single(s.gamePso, output, dispatch, why);
         return false;
     }
     for (const HandUse& h : hands) {  // (read by the doubled pass: nothing to write after it)
@@ -5782,18 +5838,40 @@ void post_frame() {
     ID3D12Resource* last = post.lastOutput.exchange(nullptr);
     const bool noDisplay = doubled && !last;
     const bool hold = kept || atlas || noDisplay;
+    AcquireSRWLockExclusive(&post.singleLock);
+    const Post::Single single = post.single;
+    post.single = {};
+    ReleaseSRWLockExclusive(&post.singleLock);
     if (hold) bump(kPostHeld);
     if (post.held.exchange(hold) != hold && say(kSayHold, 48)) {
         if (hold) {
             std::string why;
             for (int i = 0; i < kTransients; ++i)
                 if (tr[i]) why += (why.empty() ? "" : ", ") + std::to_string(tr[i]) + " " + kTransientNames[i];
+            // (the pass that should have made the display output: the last kept single that read the room)
+            std::string pass = "no pass that read the room was kept single";
+            if (single.pso) {
+                std::pair<uint64_t, uint64_t> h{};
+                AcquireSRWLockShared(&vsHashLock);
+                if (const auto it = vsHashes.find(single.pso); it != vsHashes.end()) h = it->second;
+                ReleaseSRWLockShared(&vsHashLock);
+                char text[512];
+                std::snprintf(text, sizeof(text), "%s %p %016llx %016llx into %p (fmt %d%s) kept single: %s",
+                              single.dispatch ? "dispatch" : "full-screen draw", static_cast<void*>(single.pso),
+                              static_cast<unsigned long long>(h.first), static_cast<unsigned long long>(h.second),
+                              static_cast<void*>(single.output), static_cast<int>(single.format),
+                              display_referred(single.format) ? ", a display format" : ", not a display format",
+                              single.why ? single.why : "?");
+                pass = text;
+            }
             logf(
                 "d3d12 multiview: post: focus image held: last frame %u pass(es) kept single for a passing reason "
-                "(%s), %u doubled pass(es) read an atlas-size texture outside the room, %s",
+                "(%s), %u doubled pass(es) read an atlas-size texture outside the room, %s; the display output's "
+                "pass: %s",
                 kept, why.empty() ? "none" : why.c_str(), atlas,
                 noDisplay ? "no doubled output in a display format (only HDR intermediates)"
-                          : "a display-format output doubled");
+                          : "a display-format output doubled",
+                pass.c_str());
         } else {
             log_line("d3d12 multiview: post: focus image shown again: last frame's post whole");
         }

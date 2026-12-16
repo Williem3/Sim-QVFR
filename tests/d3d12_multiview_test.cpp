@@ -868,6 +868,56 @@ void validate_logic_checks() {
     const bool resolveRight = !mv::resolve_fault(room, 1, ms, 1, room.Format);
     const bool resolveSize = mv::resolve_fault(ours, 0, ms, 1, room.Format) != nullptr;
     const bool barrierPast = mv::barrier_fault(room, 2) != nullptr && !mv::barrier_fault(room, 1);
+    // Launch 4: the probe's box (2076x724 of fmt 31) into a buffer GetCopyableFootprints sized (its last row unpadded);
+    // ACE's Texture2DMS view of a single-sample room; a stale record (an 8-mip MSAA texture here before) refitted.
+    D3D12_RESOURCE_DESC room4 = room;
+    room4.Width = 2076;
+    room4.Height = 833;
+    room4.Format = DXGI_FORMAT_R8G8B8A8_SNORM;
+    D3D12_RESOURCE_DESC buf4 = buffer;
+    buf4.Width = 6116208;
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp4{0, {DXGI_FORMAT_R8G8B8A8_SNORM, 2076, 724, 1, 8448}};
+    const D3D12_BOX box4{0, 0, 0, 2076, 724, 1};
+    const bool foot4 = !mv::footprint_fault(buf4, fp4, 0, 0, room4, 1, &box4);
+    const bool foot4Old =
+        fp4.Offset + static_cast<uint64_t>(fp4.Footprint.RowPitch) * fp4.Footprint.Height > buf4.Width;
+    room4.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    D3D12_SHADER_RESOURCE_VIEW_DESC aceMs{};
+    aceMs.Format = room4.Format;
+    aceMs.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+    const bool msKept = mv::slice_srv(aceMs) && !mv::srv_fault(&room4, &aceMs, false);
+    D3D12_SHADER_RESOURCE_VIEW_DESC stale{};
+    stale.Format = room4.Format;
+    stale.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    stale.Texture2D = {3, 1, 0, 0.0f};
+    D3D12_SHADER_RESOURCE_VIEW_DESC staleSliced = stale, fit{};
+    const char* staleAsIs = mv::slice_srv(staleSliced) ? mv::srv_fault(&room4, &staleSliced, false) : "not sliced";
+    const bool refit = !mv::view_record_current(2076, 833, room4.Format, 8, 4, room4) &&
+                       mv::view_record_current(2076, 833, room4.Format, 1, 1, room4) &&
+                       mv::room_slice_srv_from_live(room4, false, &stale, false, fit) &&
+                       fit.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY && fit.Format == room4.Format &&
+                       fit.Texture2DArray.FirstArraySlice == 1 && fit.Texture2DArray.ArraySize == 1 &&
+                       fit.Texture2DArray.MostDetailedMip == 0 && fit.Texture2DArray.MipLevels == 1 &&
+                       !mv::srv_fault(&room4, &fit, false);
+    D3D12_RESOURCE_DESC room4ms = room4;
+    room4ms.SampleDesc.Count = 4;
+    D3D12_SHADER_RESOURCE_VIEW_DESC fitMs{};
+    const bool refitMs = mv::room_slice_srv_from_live(room4ms, false, &stale, false, fitMs) &&
+                         fitMs.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY &&
+                         fitMs.Texture2DMSArray.FirstArraySlice == 1 && !mv::srv_fault(&room4ms, &fitMs, false);
+    const bool launch4 = foot4 && msKept && refit && refitMs;
+    std::printf(
+        "d3d12 multiview gate F1b launch 4 views: probe_footprint=%d ace_ms_view=%d stale_refit=%d stale_refit_ms=%d "
+        "-> "
+        "%s\n",
+        foot4, msKept, refit, refitMs, launch4 ? "PASS" : "CHECK (see the FAIL lines)");
+    check(launch4, "validate: launch 4's probe footprint, ACE's MS view, a stale record refitted from the live desc");
+    std::printf(
+        "d3d12 multiview gate F1b launch 4 views control: the old footprint bound %s; the stale view as recorded %s "
+        "(%s)\n",
+        foot4Old ? "refuses (FAIL as it must)" : "passes (CHECK)", staleAsIs ? "FAIL as it must" : "CHECK (passed)",
+        staleAsIs ? staleAsIs : "-");
+    check(foot4Old && staleAsIs, "validate: control, the old bound and the stale view as recorded both refused");
     const bool ok = oneMip && chainRight && mips == 13 && srvRight && srvPast && srvMip && uavRight && uavNoFlag &&
                     footShort && footRight && resolveRight && resolveSize && barrierPast;
     std::printf(
@@ -1076,6 +1126,70 @@ bool service_checks() {
           "post: stage 1 held off on an adapter that isn't NVIDIA's (WARP), on when overridden");
     check(errors("setup") == 0,
           "service: no debug layer error making the room, its views, the root signature, the twin");
+    {  // Launch 4's room (2076x833 x2, one sample): its slice-1 views and the probe's footprint on the device
+        D3D12_RESOURCE_DESC xd{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                               0,
+                               2076,
+                               833,
+                               2,
+                               1,
+                               DXGI_FORMAT_R16G16B16A16_FLOAT,
+                               {1, 0},
+                               D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                               D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> xt;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &xd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                          IID_PPV_ARGS(&xt));
+        ComPtr<ID3D12DescriptorHeap> xh;
+        D3D12_DESCRIPTOR_HEAP_DESC xhd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2};
+        r.device->CreateDescriptorHeap(&xhd, IID_PPV_ARGS(&xh));
+        errors("before the room views");
+        // ACE's own view (a Texture2DMS one: its MSAA shaders with MSAA off) as slice 1's: valid, kept as it is.
+        D3D12_SHADER_RESOURCE_VIEW_DESC xv{};
+        xv.Format = xd.Format;
+        xv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        xv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        const bool msSliced = mv::slice_srv(xv) && !mv::srv_fault(&xd, &xv, false);
+        r.device->CreateShaderResourceView(xt.Get(), &xv, xh->GetCPUDescriptorHandleForHeapStart());
+        const int msErrors = errors("ACE's Texture2DMS view of a single-sample room as slice 1's");
+        // A stale record (an MSAA texture of 8 mips at the same address before): made from the live desc.
+        D3D12_SHADER_RESOURCE_VIEW_DESC stale{};
+        stale.Format = xd.Format;
+        stale.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        stale.Texture2D.MostDetailedMip = 3;
+        stale.Texture2D.MipLevels = 1;
+        D3D12_SHADER_RESOURCE_VIEW_DESC fit{};
+        const bool made = !mv::view_record_current(2076, 833, xd.Format, 8, 4, xd) &&
+                          mv::room_slice_srv_from_live(xd, false, &stale, false, fit) &&
+                          fit.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY &&
+                          fit.Texture2DArray.FirstArraySlice == 1 && fit.Texture2DArray.MipLevels == 1 &&
+                          !mv::srv_fault(&xd, &fit, false);
+        r.device->CreateShaderResourceView(xt.Get(), &fit, xh->GetCPUDescriptorHandleForHeapStart());
+        const int fitErrors = errors("a stale record's slice-1 view made from the live desc");
+        // The probe's footprint of launch 4's box (2076x724 of fmt 31) as the device sizes it.
+        D3D12_RESOURCE_DESC pd2{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                0,
+                                2076,
+                                724,
+                                1,
+                                1,
+                                DXGI_FORMAT_R8G8B8A8_SNORM,
+                                {1, 0},
+                                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                D3D12_RESOURCE_FLAG_NONE};
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT pfp{};
+        UINT64 ptotal = 0;
+        r.device->GetCopyableFootprints(&pd2, 0, 1, 0, &pfp, nullptr, nullptr, &ptotal);
+        const bool sized = ptotal == mv::footprint_bytes(pfp.Footprint) && ptotal == 6116208;
+        const bool ok = msSliced && !msErrors && made && !fitErrors && sized;
+        std::printf(
+            "d3d12 multiview gate F1b room views: ace_ms_view=%d ms_errors=%d stale_fit=%d fit_errors=%d "
+            "probe_total=%llu footprint=%llu -> %s\n",
+            msSliced, msErrors, made, fitErrors, static_cast<unsigned long long>(ptotal),
+            static_cast<unsigned long long>(mv::footprint_bytes(pfp.Footprint)),
+            ok ? "PASS" : "CHECK (see the FAIL lines)");
+        check(ok, "service: launch 4's room views and probe footprint valid on the device (debug layer)");
+    }
 
     auto record = [&](bool stereo, bool subresourceBarriers = false, int draws = 1) {
         r.allocator->Reset();

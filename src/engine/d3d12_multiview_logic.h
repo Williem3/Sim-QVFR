@@ -1172,6 +1172,77 @@ inline const char* copy_fault(const D3D12_RESOURCE_DESC& dst, uint32_t dstSub, u
     if ((depth || src.SampleDesc.Count > 1) && !whole) return "part of a depth or multisampled subresource";
     return nullptr;
 }
+// Bytes of one texel of the uncompressed colour formats our copies touch; 0: not one of them.
+inline uint32_t texel_bytes(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_UINT:
+        case DXGI_FORMAT_R32G32B32A32_SINT:
+            return 16;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R16G16B16A16_UINT:
+        case DXGI_FORMAT_R16G16B16A16_SNORM:
+        case DXGI_FORMAT_R16G16B16A16_SINT:
+        case DXGI_FORMAT_R32G32_TYPELESS:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32_UINT:
+        case DXGI_FORMAT_R32G32_SINT:
+            return 8;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_UINT:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_UINT:
+        case DXGI_FORMAT_R8G8B8A8_SNORM:
+        case DXGI_FORMAT_R8G8B8A8_SINT:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R16G16_TYPELESS:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM:
+        case DXGI_FORMAT_R16G16_UINT:
+        case DXGI_FORMAT_R16G16_SNORM:
+        case DXGI_FORMAT_R16G16_SINT:
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_UINT:
+        case DXGI_FORMAT_R32_SINT:
+        case DXGI_FORMAT_D32_FLOAT:
+            return 4;
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R16_UINT:
+        case DXGI_FORMAT_R16_SNORM:
+        case DXGI_FORMAT_R16_SINT:
+        case DXGI_FORMAT_R8G8_TYPELESS:
+        case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8G8_UINT:
+            return 2;
+        case DXGI_FORMAT_R8_TYPELESS:
+        case DXGI_FORMAT_R8_UNORM:
+        case DXGI_FORMAT_R8_UINT:
+            return 1;
+        default:
+            return 0;
+    }
+}
+// The bytes a placed footprint spans, as GetCopyableFootprints sizes it: every row but the last at its pitch, the last
+// only its texels (a format not known: the last row at its pitch too, the stricter bound).
+inline uint64_t footprint_bytes(const D3D12_SUBRESOURCE_FOOTPRINT& f) {
+    if (!f.Height || !f.Depth) return 0;
+    const uint64_t rows = static_cast<uint64_t>(f.Height) * f.Depth;
+    const uint32_t texel = texel_bytes(f.Format);
+    const uint64_t last = texel ? static_cast<uint64_t>(f.Width) * texel : f.RowPitch;
+    return f.RowPitch * (rows - 1) + std::min<uint64_t>(last, f.RowPitch);
+}
 // A texture subresource into a buffer's placed footprint (the slice probe's copies).
 inline const char* footprint_fault(const D3D12_RESOURCE_DESC& buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp,
                                    uint32_t x, uint32_t y, const D3D12_RESOURCE_DESC& src, uint32_t srcSub,
@@ -1189,8 +1260,7 @@ inline const char* footprint_fault(const D3D12_RESOURCE_DESC& buffer, const D3D1
     if (l >= r || t >= b) return "an empty box";
     if (r > sw || b > sh) return "the box is past the source subresource";
     if (x + (r - l) > fp.Footprint.Width || y + (b - t) > fp.Footprint.Height) return "the copy is past the footprint";
-    if (fp.Offset + static_cast<uint64_t>(fp.Footprint.RowPitch) * fp.Footprint.Height > buffer.Width)
-        return "the footprint is past the buffer";
+    if (fp.Offset + footprint_bytes(fp.Footprint) > buffer.Width) return "the footprint is past the buffer";
     return nullptr;
 }
 inline const char* resolve_fault(const D3D12_RESOURCE_DESC& dst, uint32_t dstSub, const D3D12_RESOURCE_DESC& src,
@@ -1230,11 +1300,13 @@ inline const char* srv_fault(const D3D12_RESOURCE_DESC* res, const D3D12_SHADER_
                 v->Texture2DArray.FirstArraySlice + v->Texture2DArray.ArraySize > layers)
                 return "its slices are past the texture's";
             return mipsFault(v->Texture2DArray.MostDetailedMip, v->Texture2DArray.MipLevels);
+        // (A multisampled view of a single-sample texture is valid: the debug layer takes it, a Texture2DMS shader
+        // reads sample 0. A game whose MSAA is off keeps its MSAA shaders' views that way.)
         case D3D12_SRV_DIMENSION_TEXTURE2DMS:
-            if (!tex2d || res->SampleDesc.Count < 2) return "a multisampled view of a texture that isn't";
+            if (!tex2d) return "a multisampled view of a texture that isn't a 2D one";
             return nullptr;
         case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
-            if (!tex2d || res->SampleDesc.Count < 2) return "a multisampled view of a texture that isn't";
+            if (!tex2d) return "a multisampled view of a texture that isn't a 2D one";
             if (!v->Texture2DMSArray.ArraySize ||
                 v->Texture2DMSArray.FirstArraySlice + v->Texture2DMSArray.ArraySize > layers)
                 return "its slices are past the texture's";
@@ -1244,6 +1316,41 @@ inline const char* srv_fault(const D3D12_RESOURCE_DESC* res, const D3D12_SHADER_
         default:
             return nullptr;  // (other kinds: never made of the textures we touch)
     }
+}
+// A recorded view's resource (its desc when the view was made) against the live one at the same address: false, the
+// record is stale (the address now holds another texture).
+inline bool view_record_current(uint64_t w, uint32_t h, DXGI_FORMAT format, uint32_t mips, uint32_t samples,
+                                const D3D12_RESOURCE_DESC& live) {
+    return w == live.Width && h == live.Height && format == live.Format && mips == live.MipLevels &&
+           (!samples || samples == live.SampleDesc.Count);
+}
+// Slice 1's view of a room texture made from the live desc (a record that doesn't fit it): Texture2DArray or
+// Texture2DMSArray by its samples, the game's view's format if it is of the texture's family and typed, else the
+// texture's own; the game's first mip if a 2D view's and inside the texture, else 0, to the last. False: no typed
+// format (a typeless texture and no typed view format of its family).
+inline bool room_slice_srv_from_live(const D3D12_RESOURCE_DESC& live, bool liveTypeless,
+                                     const D3D12_SHADER_RESOURCE_VIEW_DESC* game, bool gameTypeless,
+                                     D3D12_SHADER_RESOURCE_VIEW_DESC& out) {
+    out = {};
+    const bool gameFormat =
+        game && game->Format != DXGI_FORMAT_UNKNOWN && !gameTypeless && copy_compatible(game->Format, live.Format);
+    out.Format = gameFormat ? game->Format : live.Format;
+    if (!gameFormat && liveTypeless) return false;
+    out.Shader4ComponentMapping = game && game->Shader4ComponentMapping ? game->Shader4ComponentMapping
+                                                                        : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    if (live.SampleDesc.Count > 1) {
+        out.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+        out.Texture2DMSArray = {1, 1};
+        return true;
+    }
+    const uint32_t mips = mip_count(live);
+    UINT most = 0;
+    if (game && game->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) most = game->Texture2D.MostDetailedMip;
+    if (game && game->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) most = game->Texture2DArray.MostDetailedMip;
+    if (most >= mips) most = 0;
+    out.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    out.Texture2DArray = {most, mips - most, 1, 1, 0, 0.0f};
+    return true;
 }
 inline const char* uav_fault(const D3D12_RESOURCE_DESC* res, const D3D12_UNORDERED_ACCESS_VIEW_DESC* v, bool typeless) {
     if (!res) return nullptr;
