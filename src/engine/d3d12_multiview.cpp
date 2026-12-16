@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -124,9 +125,20 @@ bool is_active() {
 // Instance doubling's own counts (not mv12::Count: the ABI mirrors that list). Stereo draws under a ready twin left as
 // the game made them, by DoubleVerdict; stereo ExecuteIndirects left so, by EiLeft; argument bytes copied.
 std::atomic<uint64_t> leftAlone[4] = {};
-enum EiLeft { kEiNoSignature, kEiNotDraw, kEiTooBig, kEiRingFull, kEiNoRing, kEiLefts };
+enum EiLeft { kEiNoSignature, kEiNotDraw, kEiTooBig, kEiRingFull, kEiNoRing, kEiState, kEiLefts };
 std::atomic<uint64_t> eiLeft[kEiLefts] = {};
-std::atomic<uint64_t> argBytes{0};
+std::atomic<uint64_t> argBytes{0}, argBarriers{0};
+// All or none (DoublingMode): the mode each list latches at its reset, decided at xrEndFrame; the frame's stereo draws
+// into the room targets (pipelines with a stereo vertex shader), those doubled, the blockers (couldn't be doubled),
+// those of them drawn by the game's pipeline in a doubling list (the eyes mixed), the stereo twins still pending.
+std::atomic<bool> doublingOn{false};
+std::atomic<uint32_t> doublingFrames{30};
+std::atomic<uint64_t> stereoRoomDraws{0}, doubledAll{0}, blockers{0}, mixedDraws{0};
+std::atomic<int64_t> stereoPending{0};
+std::atomic<uint64_t> twinWaits{0}, twinWaitTicks{0};
+std::atomic<bool> refusedDrawn{false};
+std::mutex refusedLock;
+std::string refusedWhy;  // under refusedLock
 
 thread_local int ownCalls = 0;  // our own creations and calls on this thread: passed through as asked
 struct Own {
@@ -186,9 +198,12 @@ enum Said {
     kSaySignature,
     kSayArgCopy,
     kSayLeftAlone,
-    kSayStepRate
+    kSayStepRate,
+    kSayTwinWait,
+    kSayMixed2,
+    kSayMode
 };
-static_assert(kSayStepRate < 64, "said[] holds every Said");
+static_assert(kSayMode < 64, "said[] holds every Said");
 
 struct Room {
     DXGI_FORMAT format;
@@ -262,6 +277,7 @@ struct Twin {
     std::atomic<ID3D12PipelineState*> pso{nullptr};  // ours (one reference)
     uint64_t generation = 0;
     std::atomic<bool> refused{false};  // its rewrite or D3D12 refused it (the log says why)
+    std::string why;                   // (written before `refused` is set)
 };
 SRWLOCK twinLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Twin>> twins;  // the game's pipeline -> its twin
@@ -1861,11 +1877,12 @@ bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps,
            GetFileAttributesW((stem + L".ps.dxil").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-void make_twin(Job& job) {
+void make_twin_now(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
     const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye);
     if (!s.why.empty()) {
         if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
+        job.twin->why = s.why;
         job.twin->refused.store(true);
         bump(kTwinsRefused);
         if (say(kSayTwinRefused, 48))
@@ -1878,6 +1895,7 @@ void make_twin(Job& job) {
     std::string stepWhy;
     if (!job.perEye && !double_instance_steps(job.stream, stepsDoubled, stepWhy)) {
         set_kind(job.game, kPipeTwinRefused);
+        job.twin->why = stepWhy;
         job.twin->refused.store(true);
         bump(kTwinsRefused);
         if (say(kSayTwinRefused, 48))
@@ -1897,6 +1915,9 @@ void make_twin(Job& job) {
     }
     if (FAILED(hr) || !pso) {
         if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
+        char why[64];
+        std::snprintf(why, sizeof(why), "D3D12 refused its pipeline (0x%08lx)", static_cast<unsigned long>(hr));
+        job.twin->why = why;
         job.twin->refused.store(true);
         bump(kTwinsRefused);
         if (say(kSayTwinRefused, 48))
@@ -1934,6 +1955,16 @@ void make_twin(Job& job) {
              static_cast<void*>(job.game), job.perEye ? "per-eye twin" : "twin", static_cast<void*>(pso),
              s.fromCache ? "from the disk cache" : "rewritten", s.ps.empty() ? "the game's" : "rewritten",
              stepsDoubled);
+}
+// A twin made (or refused): a stereo one is no longer pending, and a game thread waiting for it (twin_now) goes on.
+std::mutex twinReadyLock;
+std::condition_variable twinReady;
+void make_twin(Job& job) {
+    make_twin_now(job);
+    if (job.perEye) return;
+    stereoPending.fetch_sub(1);
+    std::lock_guard<std::mutex> lock(twinReadyLock);
+    twinReady.notify_all();
 }
 
 // Twins are made from the game's pipeline creations on (opts.twinsEarly), beside its own load, on a few threads below
@@ -2156,6 +2187,7 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
     twins[pso] = twin;
     ReleaseSRWLockExclusive(&twinLock);
     set_kind(pso, kPipeTwin);
+    stereoPending.fetch_add(1);
     queue_job(std::move(job));
 }
 
@@ -2336,6 +2368,56 @@ int twin_of(ID3D12PipelineState* pso, ID3D12PipelineState*& twin) {
     ReleaseSRWLockShared(&twinLock);
     return state;
 }
+// A stereo pipeline's twin refused: why (empty when it has none, or it isn't refused).
+std::string refused_why(ID3D12PipelineState* pso) {
+    std::string why;
+    AcquireSRWLockShared(&twinLock);
+    if (const auto it = twins.find(pso); it != twins.end() && it->second && it->second->refused.load())
+        why = it->second->why;
+    ReleaseSRWLockShared(&twinLock);
+    return why;
+}
+
+// In a doubling list, a stereo pipeline whose twin is still pending (made since the mode was decided): its twin made
+// now on this thread if its job is still queued, else waited for (3 s at most), so the list's eyes all come from
+// twins. Null: refused, or not in time (the caller draws it as the game made it and counts the eyes as mixed).
+ID3D12PipelineState* twin_now(ID3D12PipelineState* pso) {
+    const int64_t t0 = ticks();
+    Job job;
+    bool took = false;
+    {
+        std::lock_guard<std::mutex> lock(jobMutex);
+        for (auto it = jobs.begin(); it != jobs.end(); ++it)
+            if (!it->perEye && it->game == pso) {
+                job = std::move(*it);
+                jobs.erase(it);
+                ++jobsInFlight;
+                took = true;
+                break;
+            }
+    }
+    if (took) {
+        make_twin(job);
+        std::lock_guard<std::mutex> lock(jobMutex);
+        --jobsInFlight;
+    }
+    ID3D12PipelineState* twin = nullptr;
+    {
+        std::unique_lock<std::mutex> lock(twinReadyLock);
+        twinReady.wait_for(lock, std::chrono::seconds(3),
+                           [&] { return twin_of(pso, twin) != 1 || !refused_why(pso).empty(); });
+    }
+    const int64_t spent = ticks() - t0;
+    twinWaits.fetch_add(1);
+    twinWaitTicks.fetch_add(static_cast<uint64_t>(spent));
+    if (say(kSayTwinWait, 16))
+        logf(
+            "d3d12 multiview: doubling: waited %.1f ms on the game's thread for pipeline %p's twin (%s, %s): a "
+            "doubling list draws every stereo draw by its twin",
+            ms(static_cast<uint64_t>(spent)), static_cast<void*>(pso), took ? "made here" : "made by our thread",
+            twin ? "ready" : "not ready: drawn as the game made it");
+    return twin;
+}
 
 // ---- command lists ----
 
@@ -2414,6 +2496,11 @@ struct ListState {
     // the states the game's barriers left buffers in that it moved into or out of INDIRECT_ARGUMENT.
     D3D12_RESOURCE_STATES argRingState = D3D12_RESOURCE_STATE_COMMON;
     std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> argStates;
+    // All or none: the mode this list latched at its reset; the twin our last doubled draw left bound (the game's
+    // pipeline bound again before any draw that isn't doubled) and the ring slot of the focus constants bound.
+    bool doubling = false;
+    ID3D12PipelineState* boundTwin = nullptr;
+    uint32_t cbvSlot = UINT32_MAX;
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -2494,6 +2581,7 @@ void new_list(List* l, ID3D12PipelineState* initial) {
     }
     s = ListState{};
     s.gamePso = initial;
+    s.doubling = doublingOn.load(std::memory_order_acquire);
 }
 
 // ---- our fence on each queue the game submits our work on: the heap tail's slots and the probes freed by it ----
@@ -2592,6 +2680,7 @@ void STDMETHODCALLTYPE psoHook(List* l, ID3D12PipelineState* p) {
     if (!ownCalls) {
         ListState& s = state_of(l);
         s.gamePso = p;
+        s.boundTwin = nullptr;
     }
     psoOriginal(l, p);
 }
@@ -2602,6 +2691,7 @@ void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
     if (ownCalls) return;
     ListState& s = state_of(l);
     s.gfxRoot = r;
+    s.cbvSlot = UINT32_MAX;  // (our flag-0 constants bound below)
     std::memset(s.gfxTables, 0, sizeof(s.gfxTables));
     s.gfxUavSet = 0;
     s.rootIndex = UINT32_MAX;
@@ -2753,6 +2843,7 @@ void per_eye_after(List* l, ListState& s, Again again) {
     l->SetGraphicsRootConstantBufferView(s.rootIndex, per_eye_cbv(slot, eye));
     again();
     l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
+    s.cbvSlot = UINT32_MAX;
     psoOriginal(l, s.gamePso);
     viewportsOriginal(l, s.vpN, s.vps);
     scissorsOriginal(l, s.scN ? s.scN : 1, s.scN ? s.scs : &eyeRect);
@@ -3150,11 +3241,14 @@ void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
     HookClock clock(kHookLists);
     if (!ownCalls) {
         ListState& s = state_of(l);
-        s.computeRoot = r;
-        std::memset(s.computeTables, 0, sizeof(s.computeTables));
-        std::memset(s.computeKind, 0, sizeof(s.computeKind));
-        std::memset(s.constSet, 0, sizeof(s.constSet));
-        s.computeUavSet = 0;
+        // (the same root signature set again keeps its bindings, D3D12's rule: so do our records of them)
+        if (r != s.computeRoot) {
+            s.computeRoot = r;
+            std::memset(s.computeTables, 0, sizeof(s.computeTables));
+            std::memset(s.computeKind, 0, sizeof(s.computeKind));
+            std::memset(s.constSet, 0, sizeof(s.constSet));
+            s.computeUavSet = 0;
+        }
     }
     computeRootSigOriginal(l, r);
 }
@@ -3547,11 +3641,10 @@ void copy_census_log() {
              rows[i].first.c_str());
 }
 
-// At a draw: the twin in place of the game's pipeline when it may be (a session, not failed safe, our CBV bound for this
-// root signature, the twin ready), the game's own otherwise. True: the twin is bound.
-// The twin for this draw's focus pass, or null. The eye pass always draws with the game's own pipeline: slice 0 is
-// then exactly the game's, whatever a twin's compiled code does (F1a's first run lost the steering wheel and driver in
-// both eyes with twins drawing the eyes: a depth prepass and its main pass compiled apart can disagree on depth).
+// The twin for this draw, or null: when it may be bound (a session, not failed safe, our CBV bound for this root
+// signature, the twin ready). The twins draw the eyes too, so a depth prepass and its main pass must come from one
+// pipeline set (F1a's first run lost the steering wheel and driver with twins and the game's pipelines mixed): a list
+// doubles every stereo draw or none (DoublingMode, before_draw).
 ID3D12PipelineState* focus_twin(ListState& s, int& kind) {
     ID3D12PipelineState* twin = nullptr;
     kind = s.gamePso ? twin_of(s.gamePso, twin) : 0;
@@ -3731,9 +3824,37 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
     }
 }
 
-// Before a draw: the twin when the draw is to be doubled (a stereo pass into room targets, the second draw on), else
-// null; the census of the stereo passes' draws without one, and of those left as the game made them.
-ID3D12PipelineState* before_draw(List*, ListState& s, uint32_t instances) {
+// A stereo draw into the room targets that couldn't be doubled: a blocker (no doubling from the next frame until the
+// frames are clean again); in a doubling list it is drawn by the game's pipeline among twin-drawn eyes (mixed).
+void not_doubled(const ListState& s, const char* why, bool counted = false) {
+    if (!counted) stereoRoomDraws.fetch_add(1, std::memory_order_relaxed);
+    blockers.fetch_add(1, std::memory_order_relaxed);
+    if (!s.doubling) return;
+    mixedDraws.fetch_add(1, std::memory_order_relaxed);
+    if (say(kSayMixed2, 16))
+        logf(
+            "d3d12 multiview: doubling: a stereo draw in a doubling list drawn by the game's pipeline (%s): this "
+            "frame's eyes mix the two pipeline sets (its focus image held); doubling off from the next frame",
+            why);
+}
+// A stereo pipeline drawn into the room targets whose twin was refused: doubling off for the session (said once).
+void refused_drawn(ID3D12PipelineState* pso, PipeKind k) {
+    if (refusedDrawn.load()) return;
+    std::string why = k == kPipeRootRefused ? "its root signature has no parameter of ours, or no twin could be queued"
+                                            : refused_why(pso);
+    char head[64];
+    std::snprintf(head, sizeof(head), "pipeline %p's twin refused: ", static_cast<void*>(pso));
+    {
+        std::lock_guard<std::mutex> lock(refusedLock);
+        refusedWhy = head + (why.empty() ? std::string("?") : why);
+    }
+    refusedDrawn.store(true);
+}
+
+// Before a draw: the twin when the draw can be doubled (a stereo pass whose bound targets are all rooms, the second
+// draw on, its twin ready; in a doubling list a twin still pending is made or waited for now), else null. The caller
+// doubles it only in a doubling list. `indirect`: an ExecuteIndirect (its draw counted by the caller, after its plan).
+ID3D12PipelineState* before_draw(List*, ListState& s, uint32_t instances, bool indirect = false) {
     if (ownCalls) return nullptr;
     if (!s.stereo) {
         if (s.roomTargets) {
@@ -3755,27 +3876,65 @@ ID3D12PipelineState* before_draw(List*, ListState& s, uint32_t instances) {
     }
     int kind = 0;
     ID3D12PipelineState* twin = focus_twin(s, kind);
-    if (!twin) {
-        note_no_twin(s.gamePso, s.gamePso ? kind_of(s.gamePso) : kPipeNeverSeen, instances);
+    const PipeKind pk = s.gamePso ? kind_of(s.gamePso) : kPipeNeverSeen;
+    if (pk == kPipeNotStereo) {  // (one view, e.g. ACE's tyres: the game's pipeline in either mode)
+        note_no_twin(s.gamePso, pk, instances);
         return nullptr;
     }
-    // Doubled only where every bound target is a room seen through both slices; else the game's draw, counted.
-    const DoubleVerdict v = double_verdict(s.roomTargets, opts.secondDraw, instances == UINT32_MAX ? 0 : instances);
-    if (v == DoubleVerdict::kDouble) return twin;
-    leftAlone[static_cast<int>(v)].fetch_add(1, std::memory_order_relaxed);
-    return nullptr;
+    if (!s.roomTargets) {
+        if (!twin) note_no_twin(s.gamePso, pk, instances);
+        if (s.targetsSingle) {  // (a room bound beside other targets: drawn as bound, never doubled)
+            leftAlone[static_cast<int>(DoubleVerdict::kTargetsNotRooms)].fetch_add(1, std::memory_order_relaxed);
+            not_doubled(s, "a pass binding room and other targets");
+        }
+        return nullptr;
+    }
+    if (!twin && s.doubling && pk == kPipeTwin && s.rootIndex != UINT32_MAX && is_active()) twin = twin_now(s.gamePso);
+    if (!twin) {
+        note_no_twin(s.gamePso, pk, instances);
+        if (pk == kPipeTwinRefused || pk == kPipeRootRefused) refused_drawn(s.gamePso, pk);
+        not_doubled(s, pk == kPipeTwin        ? "its twin not ready"
+                       : pk == kPipeNeverSeen ? "a pipeline never seen made"
+                                              : "its twin refused");
+        return nullptr;
+    }
+    const DoubleVerdict v = double_verdict(true, opts.secondDraw, instances == UINT32_MAX ? 0 : instances);
+    if (v == DoubleVerdict::kSwitchOff) {  // (the A/B: nothing doubled, every eye the game's: not a blocker)
+        leftAlone[static_cast<int>(v)].fetch_add(1, std::memory_order_relaxed);
+        stereoRoomDraws.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    if (v != DoubleVerdict::kDouble) {
+        leftAlone[static_cast<int>(v)].fetch_add(1, std::memory_order_relaxed);
+        not_doubled(s, "more than 2^31 instances");
+        return nullptr;
+    }
+    if (!indirect) stereoRoomDraws.fetch_add(1, std::memory_order_relaxed);
+    return twin;
 }
-// The twin and our constants bound for one doubled draw (the eyes and the focus views by its instances' bit 0).
+// The twin and the focus constants bound for a doubled draw (the eyes and the focus views by its instances' bit 0),
+// each only when not bound already: the twin stays bound for the list's next doubled draw (the game's pipeline is bound
+// again before any draw that isn't doubled: game_pipeline).
 void focus_pass(List* l, ListState& s, ID3D12PipelineState* twin) {
-    psoOriginal(l, twin);
-    bump(kTwinBinds);
+    if (s.boundTwin != twin) {
+        psoOriginal(l, twin);
+        s.boundTwin = twin;
+        bump(kTwinBinds);
+    }
     s.focusSlot = frameSlot.load(std::memory_order_acquire);
-    l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, true));
+    if (s.cbvSlot != s.focusSlot) {
+        l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, true));
+        s.cbvSlot = s.focusSlot;
+    }
     ++s.passFocusDraws;
 }
-void eye_pass(List* l, const ListState& s) {  // the game's own pipeline and our flag-0 constants back
-    l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
+void game_pipeline(List* l, ListState& s) {  // the game's own pipeline back where a twin was left bound
+    if (!s.boundTwin) return;
     psoOriginal(l, s.gamePso);
+    s.boundTwin = nullptr;
+}
+void doubled(const ListState&) {
+    doubledAll.fetch_add(1, std::memory_order_relaxed);
 }
 
 void first_doubled(const char* what, UINT instances) {
@@ -3789,14 +3948,15 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, i);
-    if (twin) {  // one draw, four views: instance id' = 2 x the game's + focus
+    if (twin && s.doubling) {  // one draw, four views: instance id' = 2 x the game's + focus
         focus_pass(l, s, twin);
         drawOriginal(l, v, 2 * i, sv, si);
-        eye_pass(l, s);
         note_draw(s, false);
         bump(kDoubledDraws);
+        doubled(s);
         return first_doubled("draw", i);
     }
+    game_pipeline(l, s);
     drawOriginal(l, v, i, sv, si);
     const UINT none[3] = {};
     const PostOutcome o = post_after(l, s, false, v, i, none, [&](const PostPlan&) { drawOriginal(l, v, i, sv, si); });
@@ -3811,14 +3971,15 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, i);
-    if (twin) {
+    if (twin && s.doubling) {
         focus_pass(l, s, twin);
         drawIndexedOriginal(l, c, 2 * i, si, bv, sinst);
-        eye_pass(l, s);
         note_draw(s, false);
         bump(kDoubledDraws);
+        doubled(s);
         return first_doubled("indexed draw", i);
     }
+    game_pipeline(l, s);
     drawIndexedOriginal(l, c, i, si, bv, sinst);
     const UINT none[3] = {};
     const PostOutcome o =
@@ -3830,27 +3991,50 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
               o == PostOutcome::kKeptSingle || (o == PostOutcome::kNotPost && s.postWhy && s.passFocusDraws == drawn));
     return hand_back_after(l, s);
 }
-bool arg_copy(List* l, ListState& s, ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args, UINT64 argOffset,
-              ID3D12Resource*& copy, UINT64& copyOffset);
+struct ArgPlan;
+int arg_plan(const ListState& s, ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args, UINT64 argOffset,
+             ID3D12Resource* count, UINT64 countOffset, ArgPlan& plan);
+bool arg_copy(List* l, ListState& s, const ArgPlan& plan, ID3D12Resource*& copy, UINT64& copyOffset);
+void ei_left(const ListState& s, int why, bool counted);
+struct ArgPlan {
+    IndirectLayout lay;
+    UINT max = 0;
+    ID3D12Resource *args = nullptr, *count = nullptr;
+    UINT64 argOffset = 0, countOffset = 0, bytes = 0, groups = 0, blocks = 0;
+};
 void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args,
                                     UINT64 argOffset, ID3D12Resource* count, UINT64 countOffset) {
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
-    ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX);
-    ID3D12Resource* copy = nullptr;
-    UINT64 copyOffset = 0;
+    ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX, true);
     // Under a twin: the commands run from our copy of their arguments, each InstanceCount doubled on the GPU (the
     // count buffer as the game wrote it; a signature's own root arguments set per command as before, ours a parameter
-    // no signature names). A copy refused leaves the commands as the game made them (counted, the reason logged once).
-    if (twin && arg_copy(l, s, sig, max, args, argOffset, copy, copyOffset)) {
-        focus_pass(l, s, twin);
-        indirectOriginal(l, sig, max, copy, copyOffset, count, countOffset);
-        eye_pass(l, s);
-        note_draw(s, false);
-        unknownWrites.fetch_add(1, std::memory_order_relaxed);
-        bump(kDoubledIndirect);
-        return;
+    // no signature names). One that can't be copied is a blocker (counted, the reason logged).
+    if (twin) {
+        ArgPlan plan;
+        const int why = arg_plan(s, sig, max, args, argOffset, count, countOffset, plan);
+        if (why == kEiNotDraw) {
+            twin = nullptr;  // (it draws nothing: as the game made it in either mode)
+        } else {
+            stereoRoomDraws.fetch_add(1, std::memory_order_relaxed);
+            ID3D12Resource* copy = nullptr;
+            UINT64 copyOffset = 0;
+            if (why != kEiLefts) {
+                ei_left(s, why, true);
+            } else if (s.doubling) {
+                if (arg_copy(l, s, plan, copy, copyOffset)) {
+                    focus_pass(l, s, twin);
+                    indirectOriginal(l, sig, max, copy, copyOffset, count, countOffset);
+                    note_draw(s, false);
+                    unknownWrites.fetch_add(1, std::memory_order_relaxed);
+                    bump(kDoubledIndirect);
+                    doubled(s);
+                    return;
+                }
+            }
+        }
     }
+    game_pipeline(l, s);
     indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
     note_draw(s, false);
     unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (its commands' UAV writes aren't enumerated)
@@ -4770,7 +4954,8 @@ HRESULT STDMETHODCALLTYPE signatureHook(ID3D12Device* d, const D3D12_COMMAND_SIG
 struct ArgRing {
     std::mutex setupLock;
     std::atomic<bool> ready{false};
-    bool tried = false;
+    bool tried = false;       // (the pass: made once)
+    uint64_t guardFrame = 0;  // (the buffer: the memory guard asked again 120 frames after a refusal)
     ComPtr<ID3D12Resource> buffer;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
@@ -4778,43 +4963,48 @@ struct ArgRing {
 };
 ArgRing argRing;
 constexpr uint32_t kArgBlock = 256;
-constexpr uint32_t kArgBlocks = 65536;               // 16 MB: the stereo ExecuteIndirects of the frames in flight
-constexpr uint32_t kArgMostBlocks = kArgBlocks / 8;  // one ExecuteIndirect's most (2 MB of arguments)
+constexpr uint32_t kArgBlocks = 262144;               // 64 MB: the stereo ExecuteIndirects of the frames in flight
+constexpr uint32_t kArgMostBlocks = kArgBlocks / 16;  // one ExecuteIndirect's most (4 MB of arguments)
 
 bool arg_ring_setup() {
     if (argRing.ready.load(std::memory_order_acquire)) return true;
     std::lock_guard<std::mutex> lock(argRing.setupLock);
-    if (argRing.pso) return true;
-    if (argRing.tried || !device) return false;
-    argRing.tried = true;
+    if (argRing.buffer) return true;
+    if (!device) return false;
     Own own;
     auto fail = [](const char* why) {
         logf(
             "d3d12 multiview: doubling: our ExecuteIndirect argument copy not made (%s): stereo ExecuteIndirects stay "
-            "as the game makes them (eyes only)",
+            "as the game makes them (eyes only), doubling stays off while they're drawn",
             why);
         return false;
     };
-    ComPtr<ID3DBlob> code, errors, blob;
-    if (FAILED(D3DCompile(kArgDoubleCs, sizeof(kArgDoubleCs) - 1, "mv12_args", nullptr, nullptr, "main", "cs_5_0", 0, 0,
-                          &code, &errors)))
-        return fail("its shader didn't compile");
-    D3D12_ROOT_PARAMETER p[3] = {};
-    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-    p[0].Descriptor = {0, 0};
-    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    p[1].Descriptor = {0, 0};
-    p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p[2].Constants = {0, 0, 4};
-    const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-        FAILED(rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(),
-                            IID_PPV_ARGS(&argRing.root))))
-        return fail("its root signature");
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-    pd.pRootSignature = argRing.root.Get();
-    pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-    if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&argRing.pso)))) return fail("its pipeline");
+    if (!argRing.pso) {
+        if (argRing.tried) return false;
+        argRing.tried = true;
+        ComPtr<ID3DBlob> code, errors, blob;
+        if (FAILED(D3DCompile(kArgDoubleCs, sizeof(kArgDoubleCs) - 1, "mv12_args", nullptr, nullptr, "main", "cs_5_0",
+                              0, 0, &code, &errors)))
+            return fail("its shader didn't compile");
+        D3D12_ROOT_PARAMETER p[4] = {};
+        p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p[0].Descriptor = {0, 0};
+        p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p[1].Descriptor = {1, 0};
+        p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        p[2].Descriptor = {0, 0};
+        p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p[3].Constants = {0, 0, 5};
+        const D3D12_ROOT_SIGNATURE_DESC rd{4, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+            FAILED(rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                IID_PPV_ARGS(&argRing.root))))
+            return fail("its root signature");
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = argRing.root.Get();
+        pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&argRing.pso)))) return fail("its pipeline");
+    }
     const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT};
     const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
                                  0,
@@ -4826,7 +5016,13 @@ bool arg_ring_setup() {
                                  {1, 0},
                                  D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-    if (!vram_room_for(device.Get(), bd.Width, kVramArgRing)) return fail("the memory guard");
+    // (the memory guard refusing: asked again 120 frames on, said by vram_room_for once)
+    const uint64_t now = frames.load();
+    if (argRing.guardFrame && now < argRing.guardFrame + 120) return false;
+    if (!vram_room_for(device.Get(), bd.Width, kVramArgRing)) {
+        argRing.guardFrame = now ? now : 1;
+        return false;
+    }
     if (FAILED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                IID_PPV_ARGS(&argRing.buffer))))
         return fail("its buffer");
@@ -4834,91 +5030,137 @@ bool arg_ring_setup() {
     argRing.ring = std::make_shared<HeapRec>();
     argRing.ring->ring.reset(kArgBlocks);
     logf(
-        "d3d12 multiview: doubling: our ExecuteIndirect argument ring %u MB (%u-byte blocks, freed as %s), its copy "
-        "pass ready",
-        uint32_t(bd.Width >> 20), kArgBlock,
+        "d3d12 multiview: doubling: our ExecuteIndirect argument ring %u MB (%u-byte blocks, at most %u MB an "
+        "ExecuteIndirect, freed as %s), its copy pass ready",
+        uint32_t(bd.Width >> 20), kArgBlock, kArgMostBlocks * kArgBlock >> 20,
         opts.ringByFrames ? "frames pass" : "our fence on the game's queue passes them");
     argRing.ready.store(true, std::memory_order_release);
     return true;
 }
 
-// Before a doubled ExecuteIndirect: its arguments (MaxCommandCount commands at ArgumentBufferOffset, as its signature
-// lays them out) copied into our ring by our compute pass, each InstanceCount doubled; StartInstanceLocation and every
-// other argument as the game wrote them. The game's buffer is made readable for the pass and put back in its state
-// (this list's barriers say it, else INDIRECT_ARGUMENT as ExecuteIndirect needs; an upload heap's GENERIC_READ already
-// is); the game's compute pipeline and arguments are bound again after. False: left as the game made it (counted).
-bool arg_copy(List* l, ListState& s, ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args, UINT64 argOffset,
-              ID3D12Resource*& copy, UINT64& copyOffset) {
-    auto left = [](EiLeft why, const char* text) {
-        eiLeft[why].fetch_add(1, std::memory_order_relaxed);
-        if (say(kSayLeftAlone, 16))
-            logf("d3d12 multiview: doubling: a stereo ExecuteIndirect left as the game made it (eyes only): %s", text);
-        return false;
-    };
-    if (!max || !args) return false;  // (nothing drawn)
-    IndirectLayout lay;
-    bool known = false;
-    AcquireSRWLockShared(&signatureLock);
-    if (const auto it = signatures.find(sig); it != signatures.end()) lay = it->second, known = true;
-    ReleaseSRWLockShared(&signatureLock);
-    if (!known) return left(kEiNoSignature, "its command signature was made out of our hooks' sight");
-    if (lay.kind != 1 && lay.kind != 2) return left(kEiNotDraw, "its command signature has no draw argument");
-    const D3D12_RESOURCE_DESC d = real_desc(args);
-    const uint64_t bytes = indirect_bytes(lay, max, d.Width > argOffset ? d.Width - argOffset : 0);
-    const uint64_t groups = (uint64_t(max) * (lay.commandBytes / 4) + kArgDoubleGroup - 1) / kArgDoubleGroup;
-    const uint64_t blocks = (bytes + kArgBlock - 1) / kArgBlock;
-    if (!bytes || blocks > kArgMostBlocks || groups > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)
-        return left(kEiTooBig, "its arguments run past its buffer, or past our copy's limits (2 MB, 65535 groups)");
-    if (!arg_ring_setup()) return left(kEiNoRing, "our argument ring or its copy pass isn't there (logged)");
-    uint32_t at = 0;
-    if (!ring_take(s, argRing.ring, static_cast<uint32_t>(blocks), at))
-        return left(kEiRingFull, "our argument ring is full (the GPU hasn't passed the frames that used it)");
-    D3D12_RESOURCE_STATES argState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+const char* const kEiLeftWhy[kEiLefts] = {
+    "its command signature was made out of our hooks' sight",
+    "its command signature has no draw argument",
+    "its arguments run past its buffer, or past our copy's limits (4 MB, 65535 groups)",
+    "our argument ring is full (the GPU hasn't passed the frames that used it)",
+    "our argument ring or its copy pass isn't there (logged)",
+    "its argument or count buffer is in a write state (this list's barriers say so)",
+};
+void ei_left(const ListState& s, int why, bool counted) {
+    eiLeft[why].fetch_add(1, std::memory_order_relaxed);
+    if (say(kSayLeftAlone, 16))
+        logf("d3d12 multiview: doubling: a stereo ExecuteIndirect left as the game made it (eyes only): %s",
+             kEiLeftWhy[why]);
+    not_doubled(s, kEiLeftWhy[why], counted);
+}
+
+// A buffer's state for our copy pass: from this list's barriers (an upload heap's GENERIC_READ always), else COMMON
+// (D3D12's implicit promotion and decay: a buffer this list never moved is read straight from COMMON, no barrier).
+D3D12_RESOURCE_STATES arg_state(const ListState& s, ID3D12Resource* r) {
     D3D12_HEAP_PROPERTIES hp{};
     D3D12_HEAP_FLAGS hf{};
-    if (SUCCEEDED(args->GetHeapProperties(&hp, &hf)) && hp.Type == D3D12_HEAP_TYPE_UPLOAD)
-        argState = D3D12_RESOURCE_STATE_GENERIC_READ;
-    else
-        for (const auto& [r, st] : s.argStates)
-            if (r == args) argState = st;
-    const bool readable = (argState & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) != 0;
+    if (SUCCEEDED(r->GetHeapProperties(&hp, &hf)) && hp.Type == D3D12_HEAP_TYPE_UPLOAD)
+        return D3D12_RESOURCE_STATE_GENERIC_READ;
+    for (const auto& [res, st] : s.argStates)
+        if (res == r) return st;
+    return D3D12_RESOURCE_STATE_COMMON;
+}
+
+// Whether an ExecuteIndirect can be doubled, and how (kEiLefts: yes): its signature's layout, the bytes and groups of
+// the copy, the argument and count buffers' states read-only.
+int arg_plan(const ListState& s, ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args, UINT64 argOffset,
+             ID3D12Resource* count, UINT64 countOffset, ArgPlan& plan) {
+    if (!max || !args) return kEiNotDraw;  // (nothing drawn)
+    bool known = false;
+    AcquireSRWLockShared(&signatureLock);
+    if (const auto it = signatures.find(sig); it != signatures.end()) plan.lay = it->second, known = true;
+    ReleaseSRWLockShared(&signatureLock);
+    if (!known) return kEiNoSignature;
+    if (plan.lay.kind != 1 && plan.lay.kind != 2) return kEiNotDraw;
+    const D3D12_RESOURCE_DESC d = real_desc(args);
+    plan.bytes = indirect_bytes(plan.lay, max, d.Width > argOffset ? d.Width - argOffset : 0);
+    plan.groups = (uint64_t(max) * (plan.lay.commandBytes / 4) + kArgDoubleGroup - 1) / kArgDoubleGroup;
+    plan.blocks = (plan.bytes + kArgBlock - 1) / kArgBlock;
+    if (!plan.bytes || plan.blocks > kArgMostBlocks || plan.groups > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)
+        return kEiTooBig;
+    if (!read_only_state(arg_state(s, args)) || (count && !read_only_state(arg_state(s, count)))) return kEiState;
+    plan.max = max;
+    plan.args = args;
+    plan.argOffset = argOffset;
+    plan.count = count;
+    plan.countOffset = countOffset;
+    return kEiLefts;
+}
+
+// Before a doubled ExecuteIndirect: its arguments (the game's count of them when it gives a count buffer, at most
+// MaxCommandCount, laid out as its signature says) copied into our ring by our compute pass, each InstanceCount doubled;
+// StartInstanceLocation and every other argument as the game wrote them. A buffer in a read state of this list's
+// barriers gets NON_PIXEL_SHADER_RESOURCE beside it for the pass and its state back after; one this list never moved
+// is read from COMMON (no barrier). The game's compute pipeline and arguments are bound again after. False: a blocker
+// (the ring full, or none), drawn as the game made it.
+bool arg_copy(List* l, ListState& s, const ArgPlan& plan, ID3D12Resource*& copy, UINT64& copyOffset) {
+    if (!arg_ring_setup()) {
+        ei_left(s, kEiNoRing, true);
+        return false;
+    }
+    uint32_t at = 0;
+    if (!ring_take(s, argRing.ring, static_cast<uint32_t>(plan.blocks), at)) {
+        ei_left(s, kEiRingFull, true);
+        return false;
+    }
     ID3D12Resource* ring = argRing.buffer.Get();
     Own own;  // (our calls: the hooks pass them through)
-    D3D12_RESOURCE_BARRIER b[2] = {};
+    D3D12_RESOURCE_BARRIER b[3] = {};
     UINT n = 0;
-    if (!readable)
-        b[n++].Transition = {args, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, argState,
-                             argState | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    ID3D12Resource* reads[2] = {plan.args, plan.count != plan.args ? plan.count : nullptr};
+    D3D12_RESOURCE_STATES was[2] = {};
+    bool moved[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        if (!reads[i]) continue;
+        was[i] = arg_state(s, reads[i]);
+        moved[i] = was[i] != D3D12_RESOURCE_STATE_COMMON && !(was[i] & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (moved[i])
+            b[n++].Transition = {reads[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, was[i],
+                                 was[i] | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    }
     if (s.argRingState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
         b[n++].Transition = {ring, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, s.argRingState,
                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
     if (n) l->ResourceBarrier(n, b);
+    const UINT barriersBefore = n;
     l->SetPipelineState(argRing.pso.Get());
     l->SetComputeRootSignature(argRing.root.Get());
-    l->SetComputeRootShaderResourceView(0, args->GetGPUVirtualAddress() + argOffset);
-    l->SetComputeRootUnorderedAccessView(1, ring->GetGPUVirtualAddress() + uint64_t(at) * kArgBlock);
-    const UINT k[4] = {max, lay.stride, lay.commandBytes / 4, lay.instanceOffset / 4};
-    l->SetComputeRoot32BitConstants(2, 4, k, 0);
-    l->Dispatch(static_cast<UINT>(groups), 1, 1);
+    l->SetComputeRootShaderResourceView(0, plan.args->GetGPUVirtualAddress() + plan.argOffset);
+    l->SetComputeRootShaderResourceView(
+        1, plan.count ? plan.count->GetGPUVirtualAddress() + plan.countOffset : plan.args->GetGPUVirtualAddress());
+    l->SetComputeRootUnorderedAccessView(2, ring->GetGPUVirtualAddress() + uint64_t(at) * kArgBlock);
+    const UINT k[5] = {plan.max, plan.lay.stride, plan.lay.commandBytes / 4, plan.lay.instanceOffset / 4,
+                       plan.count ? 1u : 0u};
+    l->SetComputeRoot32BitConstants(3, 5, k, 0);
+    l->Dispatch(static_cast<UINT>(plan.groups), 1, 1);
     n = 0;
-    if (!readable)
-        b[n++].Transition = {args, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                             argState | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, argState};
+    for (int i = 0; i < 2; ++i)
+        if (moved[i])
+            b[n++].Transition = {reads[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 was[i] | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, was[i]};
     b[n++].Transition = {ring, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
     l->ResourceBarrier(n, b);
+    argBarriers.fetch_add(barriersBefore + n, std::memory_order_relaxed);
     s.argRingState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     restore_compute(l, s);
+    s.boundTwin = nullptr;  // (restore_compute bound the game's pipeline)
     copy = ring;
     copyOffset = uint64_t(at) * kArgBlock;
-    argBytes.fetch_add(bytes, std::memory_order_relaxed);
+    argBytes.fetch_add(plan.bytes, std::memory_order_relaxed);
     if (say(kSayArgCopy, 2))
         logf(
-            "d3d12 multiview: first stereo ExecuteIndirect doubled: %u command(s) of %u B (stride %u, InstanceCount at "
-            "+%u) copied from %p+%llu (state 0x%x%s) into our ring, InstanceCount x2, count buffer as is",
-            max, lay.commandBytes, lay.stride, lay.instanceOffset, static_cast<void*>(args),
-            static_cast<unsigned long long>(argOffset), static_cast<unsigned>(argState),
-            readable ? ", readable as it is" : ", made readable and put back");
+            "d3d12 multiview: first stereo ExecuteIndirect doubled: at most %u command(s) of %u B (stride %u, "
+            "InstanceCount at +%u, %s) copied from %p+%llu (state 0x%x%s) into our ring, InstanceCount x2",
+            plan.max, plan.lay.commandBytes, plan.lay.stride, plan.lay.instanceOffset,
+            plan.count ? "the game's count read on the GPU" : "no count buffer", static_cast<void*>(plan.args),
+            static_cast<unsigned long long>(plan.argOffset), static_cast<unsigned>(was[0]),
+            moved[0] ? ", made readable and put back" : ", read as it is");
     return true;
 }
 // Our ring back in COMMON as a list closes (the next list, maybe in the same submission, starts from COMMON).
@@ -6784,39 +7026,10 @@ HRESULT STDMETHODCALLTYPE closeHook(List* l) {
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 ExecuteFn executeOriginal;
 std::atomic<bool> ringByFramesSaid{false};
-void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
-    executeOriginal(q, n, cmds);
-    if (ownCalls || !n || !cmds) return;
-    std::vector<ListState*> ours;
-    AcquireSRWLockShared(&listLock);
-    for (UINT i = 0; i < n; ++i) {
-        // (a graphics list's ID3D12CommandList is the same object: the key the hooks keep its state by)
-        const auto it = lists.find(reinterpret_cast<List*>(cmds[i]));
-        if (it != lists.end() && it->second && (!it->second->ringUses.empty() || !it->second->probes.empty()))
-            ours.push_back(it->second.get());
-    }
-    ReleaseSRWLockShared(&listLock);
-    if (ours.empty()) return;
-    int qi = -1;
-    uint64_t value = 0;
-    if (opts.ringByFrames) {  // (stamped with the frame: free kRingFrames frames on, completed_values)
-        qi = 0;
-        value = frames.load(std::memory_order_relaxed) + 1;
-        if (!ringByFramesSaid.exchange(true))
-            logf(
-                "d3d12 multiview: post: heap-tail slots freed %llu frames after their submission (no fence of ours "
-                "on the game's queues: ace_multiview_ring_by_frames=1)",
-                static_cast<unsigned long long>(kRingFrames));
-    } else if ((qi = queue_index(q)) >= 0) {
-        QueueFence& f = queueFences[qi];
-        AcquireSRWLockExclusive(&f.signalLock);  // (two threads submitting on one queue: signalled in value order)
-        value = f.value.fetch_add(1) + 1;
-        {
-            Own own;
-            q->Signal(f.fence.Get(), value);
-        }
-        ReleaseSRWLockExclusive(&f.signalLock);
-    }
+// Each list's slots are stamped (and marked submitted) before the lists go to the queue: a list the game resets on
+// another thread as soon as ExecuteCommandLists returns can then neither give back slots still in flight nor race
+// with us on them. Our fence's value is taken first and signalled right after the game's lists, under one lock.
+void stamp_lists(const std::vector<ListState*>& ours, int qi, uint64_t value) {
     for (ListState* s : ours) {
         s->submitted = true;  // (its slots are never given back at its reset: stamped, or held for good)
         if (qi < 0) continue;
@@ -6830,6 +7043,43 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
             p->queue.store(qi, std::memory_order_release);
         }
     }
+}
+void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
+    if (ownCalls || !n || !cmds) return executeOriginal(q, n, cmds);
+    std::vector<ListState*> ours;
+    AcquireSRWLockShared(&listLock);
+    for (UINT i = 0; i < n; ++i) {
+        // (a graphics list's ID3D12CommandList is the same object: the key the hooks keep its state by)
+        const auto it = lists.find(reinterpret_cast<List*>(cmds[i]));
+        if (it != lists.end() && it->second && (!it->second->ringUses.empty() || !it->second->probes.empty()))
+            ours.push_back(it->second.get());
+    }
+    ReleaseSRWLockShared(&listLock);
+    if (ours.empty()) return executeOriginal(q, n, cmds);
+    if (opts.ringByFrames) {  // (stamped with the frame: free kRingFrames frames on, completed_values)
+        if (!ringByFramesSaid.exchange(true))
+            logf(
+                "d3d12 multiview: our ring slots (heap tail, argument ring) freed %llu frames after their submission "
+                "(no fence of ours on the game's queues: ace_multiview_ring_by_frames=1, or the hook refused)",
+                static_cast<unsigned long long>(kRingFrames));
+        stamp_lists(ours, 0, frames.load(std::memory_order_relaxed) + 1);
+        return executeOriginal(q, n, cmds);
+    }
+    const int qi = queue_index(q);
+    if (qi < 0) {
+        stamp_lists(ours, -1, 0);
+        return executeOriginal(q, n, cmds);
+    }
+    QueueFence& f = queueFences[qi];
+    AcquireSRWLockExclusive(&f.signalLock);  // (two threads submitting on one queue: signalled in value order)
+    const uint64_t value = f.value.fetch_add(1) + 1;
+    stamp_lists(ours, qi, value);
+    executeOriginal(q, n, cmds);
+    {
+        Own own;
+        q->Signal(f.fence.Get(), value);
+    }
+    ReleaseSRWLockExclusive(&f.signalLock);
 }
 
 // Enhanced barriers and render passes: slice 1's states can't be followed through them (the game names its own
@@ -7116,12 +7366,18 @@ bool early(const Options& o) {
     if (hooked.load()) return true;
     opts = o;
     if (!opts.executeHook) opts.ringByFrames = true;  // (no submission seen: slots freed by frames)
+    if (opts.postChain && !opts.roomsExtra) {  // (the chain's compute outputs and copy destinations need their slice)
+        opts.roomsExtra = true;
+        log_line(
+            "d3d12 multiview: rooms for UAV and plain atlas textures ON: the post chain needs them "
+            "(ace_multiview_post_chain=1 turns ace_multiview_rooms_extra on)");
+    }
     askedStages = o.stages;
     logf(
         "d3d12 multiview: bisect switches: heap tail %s, heap GetDesc narrowed %s, ExecuteCommandLists hook %s, "
         "rooms for UAV and plain textures %s, slice-1 copies %s",
         o.heapTail ? "on" : "OFF", o.heapGetDesc ? "on" : "OFF", o.executeHook ? "on" : "OFF",
-        o.roomsExtra ? "on" : "OFF (render targets and depth only)", o.sliceCopies ? "on" : "OFF");
+        opts.roomsExtra ? "on" : "OFF (render targets and depth only)", o.sliceCopies ? "on" : "OFF");
     if (o.vramGuardPercent)
         logf(
             "d3d12 multiview: memory guard %u%% of the process's video memory budget "
@@ -7145,9 +7401,11 @@ bool early(const Options& o) {
     logf(
         "d3d12 multiview: four views by instance doubling: a stereo draw under its twin is one draw of twice the "
         "instances (focus = instance bit 0, the game's id above it; per-instance step rates x2, StartInstanceLocation "
-        "as given), an ExecuteIndirect runs from our copy of its arguments with InstanceCount x2; rooms: %s",
-        o.roomsExtra ? "render targets, depth, UAV and plain atlas textures (ace_multiview_rooms_extra=1)"
-                     : "render targets and depth only");
+        "as given), an ExecuteIndirect runs from our copy of its arguments with InstanceCount x2; all or none: a "
+        "list doubles every stereo draw or none (on after %u clean frames, off with a blocker or a pending twin); "
+        "rooms: %s",
+        doublingFrames.load(),
+        opts.roomsExtra ? "render targets, depth, UAV and plain atlas textures" : "render targets and depth only");
     HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
     if (!d3d12) d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     using CreateFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -7208,8 +7466,14 @@ bool early(const Options& o) {
         vtable_hook(list, simqvfr_slot_SetComputeRoot32BitConstants(), &computeConstsHook, &computeConstsOriginal) &&
         vtable_hook(list, simqvfr_slot_SetComputeRootConstantBufferView(), &computeCbvHook, &computeCbvOriginal) &&
         vtable_hook(list, simqvfr_slot_SetComputeRootShaderResourceView(), &computeSrvHook, &computeSrvOriginal) &&
-        vtable_hook(list, simqvfr_slot_SetComputeRootUnorderedAccessView(), &computeUavHook, &computeUavOriginal) &&
-        (!opts.executeHook || hook_queue(d.Get()));
+        vtable_hook(list, simqvfr_slot_SetComputeRootUnorderedAccessView(), &computeUavHook, &computeUavOriginal);
+    // Our fence after the game's submissions frees our ring slots; without it they're freed by frames counted.
+    if (ok && opts.executeHook && !hook_queue(d.Get())) {
+        opts.ringByFrames = true;
+        log_line(
+            "d3d12 multiview: the ExecuteCommandLists hook refused: our ring slots (heap tail, argument ring) freed by "
+            "frames counted instead of our fence");
+    }
     // Newer entries on the same objects (their methods extend the one vtable): resources, lists, the list's render
     // passes and enhanced barriers; and the pipeline library's loads.
     ComPtr<ID3D12Device4> d4;
@@ -7378,30 +7642,72 @@ void log_rects() {
         g.boxY > 0 ? g.boxY : g.box);
 }
 
-// The coverage gate (CoverageGate): last frame's stereo draws made twice against those still waiting for a twin.
-CoverageGate gate;
+// All or none (DoublingMode), decided at each xrEndFrame for the lists reset from then on.
+DoublingMode mode;
+void doubling_frame() {
+    static uint64_t lastBlockers = 0;
+    const uint64_t b = blockers.load(), nb = b - lastBlockers;
+    lastBlockers = b;
+    const int64_t pending = std::max<int64_t>(0, stereoPending.load());
+    mode.frames = doublingFrames.load();
+    switch (mode.step(nb, static_cast<uint64_t>(pending), refusedDrawn.load())) {
+        case DoublingMode::Step::kOn:
+            doublingOn.store(true, std::memory_order_release);
+            logf(
+                "d3d12 multiview: doubling on: %u frame(s) in a row with every stereo draw doubleable and no twin "
+                "pending: the lists reset from now on draw every stereo draw by its twin (the eyes and the focus "
+                "views)",
+                mode.frames);
+            break;
+        case DoublingMode::Step::kOff:
+            doublingOn.store(false, std::memory_order_release);
+            if (say(kSayMode, 32))
+                logf(
+                    "d3d12 multiview: doubling off: last frame %llu stereo draw(s) couldn't be doubled, %lld stereo "
+                    "twin(s) pending: the lists reset from now on draw every stereo draw by the game's pipeline (eyes "
+                    "intact, no focus views) until %u clean frame(s)",
+                    static_cast<unsigned long long>(nb), static_cast<long long>(pending), mode.frames);
+            break;
+        case DoublingMode::Step::kSessionOff: {
+            doublingOn.store(false, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(refusedLock);
+            logf(
+                "d3d12 multiview: doubling off for the session: %s (a stereo pipeline drawn into the room targets "
+                "without a twin: its eyes would never come from the twins' set); every stereo draw is the game's",
+                refusedWhy.c_str());
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// The coverage gate (CoverageGate): last frame's stereo draws into the room targets doubled against those that weren't
+// (a list latched off, a blocker, an ExecuteIndirect left alone): 100% by default, the focus views on only from frames
+// whose every stereo draw drew them.
+CoverageGate gate{1.0};
 std::atomic<bool> focusOn{false};
 void gate_frame() {
-    static uint64_t lastMade = 0, lastWaiting = 0;
-    const uint64_t made = count(kDoubledDraws) + count(kDoubledIndirect), waiting = count(kNoTwinPending);
-    const uint64_t m = made - lastMade, w = waiting - lastWaiting;
+    static uint64_t lastMade = 0, lastAll = 0;
+    const uint64_t made = doubledAll.load(), all = stereoRoomDraws.load();
+    const uint64_t m = made - lastMade, w = (all - lastAll) > m ? (all - lastAll) - m : 0;
     lastMade = made;
-    lastWaiting = waiting;
+    lastAll = all;
     const CoverageGate::Step step = gate.step(m, w);
     if (step == CoverageGate::Step::kSame) return;
     focusOn.store(step == CoverageGate::Step::kOn, std::memory_order_release);
     const ULONGLONG now = GetTickCount64(), f0 = firstFrameTick.load(), s0 = sessionTick.load();
     if (step == CoverageGate::Step::kOn)
         logf(
-            "d3d12 multiview: focus views on: coverage %.2f%% (last frame %llu draws made twice, %llu waiting for a "
-            "twin), %u frames in a row at %.1f%% or more, %.1f s after the first frame (%.1f s after the session)",
+            "d3d12 multiview: focus views on: coverage %.2f%% (last frame %llu stereo draws doubled, %llu not), %u "
+            "frames in a row at %.1f%% or more, %.1f s after the first frame (%.1f s after the session)",
             gate.last * 100, static_cast<unsigned long long>(m), static_cast<unsigned long long>(w), gate.frames,
             gate.share * 100, f0 ? (now - f0) / 1000.0 : -1.0, s0 ? (now - s0) / 1000.0 : -1.0);
     else
         logf(
-            "d3d12 multiview: focus views held back: coverage %.2f%% (%llu draws waiting for a twin: pipelines the "
-            "game "
-            "made since); the eyes go out without focus views until it is %.1f%% again for %u frames",
+            "d3d12 multiview: focus views held back: coverage %.2f%% (%llu stereo draws not doubled: doubling off, a "
+            "twin pending, an ExecuteIndirect left alone); the eyes go out without focus views until it is %.1f%% "
+            "again for %u frames",
             gate.last * 100, static_cast<unsigned long long>(w), gate.share * 100, gate.frames);
 }
 
@@ -7815,6 +8121,7 @@ void frame(const Geometry& g) {
         firstFrameTick.store(GetTickCount64());
         log_hook_times();
     }
+    doubling_frame();
     gate_frame();
     vram_frame();
     if (opts.census) census_frame(n);
@@ -7931,24 +8238,43 @@ void frame(const Geometry& g) {
             u(c[kNoTwinNotStereoVs]), u(c[kNoTwinRootRefused]), u(c[kNoTwinNeverSeen]), u(c[kNoTwinPending]),
             u(c[kNoTwinRefused]), u(c[kLibraryHits]), u(c[kLibraryMisses]), u(c[kPipelinesMade]), queue_length());
         {  // instance doubling: what was doubled, what was left as the game made it and why
-            static uint64_t lastLeft[4] = {}, lastEi[kEiLefts] = {}, lastBytes = 0;
+            static uint64_t lastLeft[4] = {}, lastEi[kEiLefts] = {}, lastBytes = 0, lastBlock = 0, lastMixed = 0,
+                            lastWaits = 0, lastWaitTicks = 0, lastBarriers = 0;
             uint64_t left[4], ei[kEiLefts];
             for (int i = 0; i < 4; ++i) left[i] = leftAlone[i].load() - lastLeft[i], lastLeft[i] += left[i];
             for (int i = 0; i < kEiLefts; ++i) ei[i] = eiLeft[i].load() - lastEi[i], lastEi[i] += ei[i];
-            const uint64_t bytes = argBytes.load() - lastBytes;
-            lastBytes += bytes;
+            auto delta = [](const std::atomic<uint64_t>& a, uint64_t& last) {
+                const uint64_t v = a.load(), d = v - last;
+                last = v;
+                return d;
+            };
+            const uint64_t bytes = delta(argBytes, lastBytes), block = delta(blockers, lastBlock),
+                           mixed = delta(mixedDraws, lastMixed), waits = delta(twinWaits, lastWaits),
+                           waitTicks = delta(twinWaitTicks, lastWaitTicks), bars = delta(argBarriers, lastBarriers);
+            uint32_t ringBusy = 0;
+            if (argRing.ready.load(std::memory_order_acquire)) {
+                uint64_t done[DescriptorRing::kQueues];
+                completed_values(done);
+                std::lock_guard<std::mutex> lock(argRing.ring->ringLock);
+                ringBusy = argRing.ring->ring.busy(done);
+            }
             logf(
-                "d3d12 multiview: doubling: last second %llu draws + %llu ExecuteIndirect doubled (%llu B of arguments "
-                "copied); left as the game made them: %llu targets not all rooms, %llu second draw off, %llu too many "
-                "instances, ExecuteIndirect %llu signature not seen, %llu no draw argument, %llu past our limits, %llu "
-                "ring full, %llu no ring; in all: twins refused %llu, twins whose per-instance step rates were doubled "
+                "d3d12 multiview: doubling %s: last second %llu draws + %llu ExecuteIndirect doubled (%llu B of "
+                "arguments copied, %llu barriers of ours; ring %u of %u blocks in flight); %llu blocker(s), %llu "
+                "drawn mixed in a doubling list, %llu wait(s) for a twin (%.1f ms); left as the game made them: %llu "
+                "targets not all rooms, %llu second draw off, %llu too many instances, ExecuteIndirect %llu signature "
+                "not seen, %llu no draw argument, %llu past our limits, %llu ring full, %llu no ring, %llu write "
+                "state; in all: twins refused %llu, pending %lld, twins whose per-instance step rates were doubled "
                 "%llu",
-                u(c[kDoubledDraws]), u(c[kDoubledIndirect]), u(bytes),
-                u(left[static_cast<int>(DoubleVerdict::kTargetsNotRooms)]),
+                mode.sessionOff     ? "OFF for the session"
+                : doublingOn.load() ? "on"
+                                    : "off",
+                u(c[kDoubledDraws]), u(c[kDoubledIndirect]), u(bytes), u(bars), ringBusy, kArgBlocks, u(block),
+                u(mixed), u(waits), ms(waitTicks), u(left[static_cast<int>(DoubleVerdict::kTargetsNotRooms)]),
                 u(left[static_cast<int>(DoubleVerdict::kSwitchOff)]),
                 u(left[static_cast<int>(DoubleVerdict::kTooManyInstances)]), u(ei[kEiNoSignature]), u(ei[kEiNotDraw]),
-                u(ei[kEiTooBig]), u(ei[kEiRingFull]), u(ei[kEiNoRing]), u(count(kTwinsRefused)),
-                u(stepRatesDoubled.load()));
+                u(ei[kEiTooBig]), u(ei[kEiRingFull]), u(ei[kEiNoRing]), u(ei[kEiState]), u(count(kTwinsRefused)),
+                static_cast<long long>(stereoPending.load()), u(stepRatesDoubled.load()));
         }
         if (opts.debugImage) {
             uint64_t skip[4];
@@ -8692,6 +9018,23 @@ void twin_queue(uint64_t& cachedHits, uint64_t& misses) {
 void coverage_gate(double share, uint32_t inARow) {
     gate.share = share;
     gate.frames = inARow;
+}
+void doubling_frames(uint32_t n) {
+    doublingFrames.store(n);
+}
+bool doubling_on() {
+    return doublingOn.load(std::memory_order_acquire);
+}
+DoublingCounts doubling_counts() {
+    DoublingCounts c;
+    c.blockers = blockers.load();
+    c.mixed = mixedDraws.load();
+    c.twinWaits = twinWaits.load();
+    c.stereoDraws = stereoRoomDraws.load();
+    c.doubled = doubledAll.load();
+    c.pending = stereoPending.load();
+    c.sessionOff = refusedDrawn.load();
+    return c;
 }
 uint64_t count(Count which) {
     return which < kCounts ? counts[which].load(std::memory_order_relaxed) : 0;

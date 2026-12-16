@@ -1754,13 +1754,17 @@ inline uint64_t indirect_bytes(const IndirectLayout& l, uint32_t maxCommands, ui
 
 // The argument copy before a doubled ExecuteIndirect (our compute pass): each command's argument dwords copied from
 // the game's buffer (t0, at its ArgumentBufferOffset) into our ring (u0) at the same layout, its InstanceCount doubled
-// (capped below 2^32). One thread a dword. b0: commands, stride bytes, argument dwords, the InstanceCount's dword.
+// (capped below 2^32). One thread a dword; the commands past the game's count (t1, when it gives a count buffer) aren't
+// copied (the ExecuteIndirect never reads them). b0: commands at most, stride bytes, argument dwords, the
+// InstanceCount's dword, 1 when t1 holds the count.
 inline constexpr char kArgDoubleCs[] = R"(
 ByteAddressBuffer src : register(t0);
+ByteAddressBuffer cnt : register(t1);
 RWByteAddressBuffer dst : register(u0);
-cbuffer K : register(b0) { uint commands; uint stride; uint dwords; uint instanceDword; };
+cbuffer K : register(b0) { uint commands; uint stride; uint dwords; uint instanceDword; uint counted; };
 [numthreads(64, 1, 1)] void main(uint3 t : SV_DispatchThreadID) {
-    if (t.x >= commands * dwords) return;
+    const uint n = counted != 0 ? min(cnt.Load(0), commands) : commands;
+    if (t.x >= n * dwords) return;
     const uint c = t.x / dwords, k = t.x % dwords;
     const uint at = c * stride + k * 4;
     uint v = src.Load(at);
@@ -1770,12 +1774,48 @@ cbuffer K : register(b0) { uint commands; uint stride; uint dwords; uint instanc
 )";
 inline constexpr uint32_t kArgDoubleGroup = 64;
 
+// A state an argument buffer may be read in by our copy pass: read-only (a write state stays as it is: never a
+// UAV | NON_PIXEL_SHADER_RESOURCE).
+inline bool read_only_state(D3D12_RESOURCE_STATES s) {
+    return (s & ~D3D12_RESOURCE_STATE_GENERIC_READ) == 0;
+}
+
+// All or none (instance doubling): the twins draw the eyes, so a frame either doubles every stereo draw into the room
+// targets (every eye from the twins) or none (every eye from the game's pipelines): never a depth prepass of one set
+// tested EQUAL by the other. Decided at xrEndFrame for the lists reset from then on. On after `frames` frames in a row
+// with no blocker (a stereo draw or ExecuteIndirect that couldn't be doubled) and no stereo twin pending; off at once
+// with either; off for the session when a stereo pipeline drawn into the room targets has its twin refused.
+struct DoublingMode {
+    uint32_t frames = 30;
+    bool on = false, sessionOff = false;
+    uint32_t streak = 0;
+    enum class Step { kSame, kOn, kOff, kSessionOff };
+    Step step(uint64_t blockers, uint64_t pending, bool refused) {
+        if (sessionOff) return Step::kSame;
+        if (refused) {
+            sessionOff = true;
+            on = false;
+            return Step::kSessionOff;
+        }
+        if (blockers || pending) {
+            streak = 0;
+            if (!on) return Step::kSame;
+            on = false;
+            return Step::kOff;
+        }
+        streak = streak < UINT32_MAX ? streak + 1 : streak;
+        if (on || streak < frames) return Step::kSame;
+        on = true;
+        return Step::kOn;
+    }
+};
+
 // Whether a draw in a stereo pass is doubled, else why it is left as the game made it.
 enum class DoubleVerdict { kDouble, kTargetsNotRooms, kSwitchOff, kTooManyInstances };
 inline DoubleVerdict double_verdict(bool roomTargets, bool secondDraw, uint32_t instances) {
     if (!roomTargets) return DoubleVerdict::kTargetsNotRooms;
     if (!secondDraw) return DoubleVerdict::kSwitchOff;
-    if (instances > UINT_MAX / 2) return DoubleVerdict::kTooManyInstances;
+    if (instances > UINT32_MAX / 2) return DoubleVerdict::kTooManyInstances;  // (2 x instances must not wrap)
     return DoubleVerdict::kDouble;
 }
 

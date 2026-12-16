@@ -17,8 +17,9 @@
 //    a twin in such a pass (every target a room) is one draw of the twin with InstanceCount x2 (focus = instance bit
 //    0: the eyes in slice 0, the focus views in slice 1), StartInstanceLocation as given; an ExecuteIndirect under a
 //    twin runs from our copy of its arguments (a compute pass of ours, each InstanceCount x2, the count buffer as is);
-//    a draw left as the game made it is counted by why; a CopyResource between a room texture and another becomes a
-//    copy of slice 0.
+//    a draw left as the game made it is counted by why; a list doubles every stereo draw or none (all or none,
+//    DoublingMode: the eyes from one pipeline set, decided at xrEndFrame); a CopyResource between a room texture and
+//    another becomes a copy of slice 0.
 //  - debug compose: the first render target of a twinned pass, slice 1's focus views, copied when the game moves it
 //    out of the render target state, tonemapped into an image of ours (the focus image a mod hands the compositor).
 //  - F1b stage 1, post (Options::stages kStagePost, a mod's opt-in): a full-screen draw outside a stereo pass or a
@@ -242,6 +243,16 @@ CensusCost census_cost();                                 // the current sample 
 void twin_queue(uint64_t& cachedHits, uint64_t& misses);  // twins queued with their shaders in the disk cache, or not
 void coverage_gate(double share, uint32_t inARow);        // the gate's bar (the tests; default 99.5% for 30 frames)
 bool active();   // a session started and the service hasn't failed safe: twins and focus passes allowed
+// All or none (instance doubling): the clean frames before doubling turns on (30 by default; the tests), whether the
+// lists reset from now on double, and what kept it off.
+void doubling_frames(uint32_t n);
+bool doubling_on();
+struct DoublingCounts {
+    uint64_t blockers = 0, mixed = 0, twinWaits = 0, stereoDraws = 0, doubled = 0;
+    int64_t pending = 0;
+    bool sessionOff = false;
+};
+DoublingCounts doubling_counts();
 // Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room
 // slices stay, the game's views addressing slice 0).
 void fail_safe(const char* why);

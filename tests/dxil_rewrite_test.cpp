@@ -1283,6 +1283,222 @@ VOut main(float2 p : POSITION, uint id : SV_InstanceID) {
     return out;
 }
 
+// ---- all or none: a depth prepass and its EQUAL pass from the two pipeline sets (the game's, the twins') ----
+
+// A stereo VS with real perspective (w varying per vertex) so depth isn't a constant; the prepass PS writes red, the
+// EQUAL pass's green.
+constexpr char kDepthVs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+struct VOut { float4 pos : SV_Position; uint vp : SV_ViewportArrayIndex; };
+VOut main(float3 p : POSITION, uint id : SV_InstanceID) {
+    const float w = 0.61 + 0.37 * p.z + 0.05 * p.y;
+    const float3 q = float3(p.x * 0.83 + p.y * 0.21 + shift.x, p.y * 0.91 - p.x * 0.17 + shift.y,
+                            p.z * 0.73 + 0.13 * p.x + 0.29);
+    VOut o;
+    o.pos = float4(q.xy * w, q.z * w * 0.9, w);
+    o.vp = id & 1;
+    return o;
+}
+)";
+constexpr char kRedPs[] = "float4 main(float4 p : SV_Position) : SV_Target { return float4(1, 0, 0, 1); }\n";
+constexpr char kGreenPs[] = "float4 main(float4 p : SV_Position) : SV_Target { return float4(0, 1, 0, 1); }\n";
+
+struct DepthMix {
+    bool ran = false;
+    int gameThenTwin = -1, twinThenGame = -1, sameSet = -1, depthDiffer = -1, covered = 0, errors = 0;
+};
+
+DepthMix depth_mix_checks(Gpu& g) {
+    DepthMix out;
+    constexpr UINT kEyeW = 64, kW = 2 * kEyeW, kH = 64;
+    ID3D12Device* dev = g.device.Get();
+    const auto vs = compile(kDepthVs, L"vs_6_0", true), red = compile(kRedPs, L"ps_6_0", true),
+               green = compile(kGreenPs, L"ps_6_0", true);
+    const mv::TwinShaders tr = mv::twin_shaders({vs.data(), vs.size()}, {red.data(), red.size()}, 999, 0, L""),
+                          tg = mv::twin_shaders({vs.data(), vs.size()}, {green.data(), green.size()}, 999, 0, L"");
+    if (!tr.why.empty() || !tg.why.empty()) {
+        check(false, ("depth mix: the twins (" + tr.why + tg.why + ")").c_str());
+        return out;
+    }
+    ComPtr<ID3D12RootSignature> root = make_root(dev);
+    const D3D12_INPUT_ELEMENT_DESC el[1] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+    auto pso = [&](const std::vector<uint8_t>& v, const std::vector<uint8_t>& p, bool equal) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = root.Get();
+        d.VS = {v.data(), v.size()};
+        d.PS = {p.data(), p.size()};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.DepthStencilState.DepthEnable = TRUE;
+        d.DepthStencilState.DepthWriteMask = equal ? D3D12_DEPTH_WRITE_MASK_ZERO : D3D12_DEPTH_WRITE_MASK_ALL;
+        d.DepthStencilState.DepthFunc = equal ? D3D12_COMPARISON_FUNC_EQUAL : D3D12_COMPARISON_FUNC_LESS;
+        d.InputLayout = {el, 1};
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        d.SampleDesc.Count = 1;
+        ComPtr<ID3D12PipelineState> made;
+        dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&made));
+        return made;
+    };
+    const auto gamePre = pso(vs, red, false), gameEq = pso(vs, green, true);
+    const auto twinPre = pso(tr.vs, tr.ps.empty() ? red : tr.ps, false),
+               twinEq = pso(tg.vs, tg.ps.empty() ? green : tg.ps, true);
+    if (!gamePre || !gameEq || !twinPre || !twinEq) {
+        check(false, "depth mix: the pipelines are made");
+        return out;
+    }
+    out.ran = true;
+    D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD}, rb{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC cd{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                           0,
+                           kW,
+                           kH,
+                           2,
+                           1,
+                           DXGI_FORMAT_R32G32B32A32_FLOAT,
+                           {1, 0},
+                           D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                           D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    D3D12_RESOURCE_DESC dd = cd;
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    D3D12_CLEAR_VALUE cc{DXGI_FORMAT_R32G32B32A32_FLOAT, {0, 0, 0, 0}}, dc{DXGI_FORMAT_D32_FLOAT};
+    dc.DepthStencil = {1.0f, 0};
+    // A strip over most of each eye, its corners at different depths.
+    const float verts[12] = {-0.8f, -0.7f, 0.2f, -0.6f, 0.6f, 0.9f, 0.7f, -0.5f, 0.4f, 0.5f, 0.8f, 0.7f};
+    const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                 0,
+                                 sizeof(verts),
+                                 1,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_UNKNOWN,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                 D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> vb;
+    dev->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                 IID_PPV_ARGS(&vb));
+    void* p = nullptr;
+    vb->Map(0, nullptr, &p);
+    std::memcpy(p, verts, sizeof(verts));
+    vb->Unmap(0, nullptr);
+    float rows[dxil::kRemapRows * 4] = {kLeft.scale,  kLeft.scale,  kLeft.offset,  kLeft.offset,
+                                        kRight.scale, kRight.scale, kRight.offset, kRight.offset};
+    pixel_rows(rows + 8, kLeft, 0, 0);
+    pixel_rows(rows + 16, kRight, kEyeW, kEyeW);
+    // Draws the prepass (pso a, instances na) then the EQUAL pass (pso b, nb) into a fresh 2-slice atlas; slice 0's
+    // colour and depth read back.
+    auto run = [&](ID3D12PipelineState* a, UINT na, ID3D12PipelineState* b, UINT nb, std::vector<float>& colour,
+                   std::vector<float>& depth) {
+        ComPtr<ID3D12Resource> ct, dt, back;
+        dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_RENDER_TARGET, &cc,
+                                     IID_PPV_ARGS(&ct));
+        dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
+                                     IID_PPV_ARGS(&dt));
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fc{}, fd{};
+        UINT64 cTotal = 0, dTotal = 0;
+        dev->GetCopyableFootprints(&cd, 0, 1, 0, &fc, nullptr, nullptr, &cTotal);
+        dev->GetCopyableFootprints(&dd, 0, 1, 0, &fd, nullptr, nullptr, &dTotal);
+        fd.Offset = (cTotal + 511) & ~511ull;
+        D3D12_RESOURCE_DESC rd = bd;
+        rd.Width = fd.Offset + dTotal;
+        dev->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                     IID_PPV_ARGS(&back));
+        ComPtr<ID3D12DescriptorHeap> rh, dh;
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+        dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rh));
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+        dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dh));
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rh->GetCPUDescriptorHandleForHeapStart(),
+                                          dsv = dh->GetCPUDescriptorHandleForHeapStart();
+        D3D12_RENDER_TARGET_VIEW_DESC rv{DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RTV_DIMENSION_TEXTURE2DARRAY};
+        rv.Texture2DArray = {0, 0, 2, 0};
+        dev->CreateRenderTargetView(ct.Get(), &rv, rtv);
+        D3D12_DEPTH_STENCIL_VIEW_DESC dv{DXGI_FORMAT_D32_FLOAT, D3D12_DSV_DIMENSION_TEXTURE2DARRAY};
+        dv.Texture2DArray = {0, 0, 2};
+        dev->CreateDepthStencilView(dt.Get(), &dv, dsv);
+        g.allocator->Reset();
+        g.list->Reset(g.allocator.Get(), a);
+        const float zero[4] = {};
+        g.list->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        g.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+        g.list->SetGraphicsRootSignature(root.Get());
+        g.list->SetGraphicsRoot32BitConstants(0, 4, zero, 0);
+        g.list->SetGraphicsRoot32BitConstants(1, dxil::kRemapRows * 4, rows, 0);
+        D3D12_VIEWPORT vps[4];
+        D3D12_RECT sc[4];
+        for (int i = 0; i < 4; ++i) {
+            const float x = (i & 1) ? float(kEyeW) : 0.0f;
+            vps[i] = {x, 0, float(kEyeW), float(kH), 0, 1};
+            sc[i] = {LONG(x), 0, LONG(x) + LONG(kEyeW), LONG(kH)};
+        }
+        g.list->RSSetViewports(4, vps);
+        g.list->RSSetScissorRects(4, sc);
+        g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 12};
+        g.list->IASetVertexBuffers(0, 1, &vbv);
+        g.list->DrawInstanced(4, na, 0, 0);
+        if (b) {
+            g.list->SetPipelineState(b);
+            g.list->DrawInstanced(4, nb, 0, 0);
+        }
+        D3D12_RESOURCE_BARRIER br[2] = {};
+        br[0].Transition = {ct.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE};
+        br[1].Transition = {dt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE};
+        g.list->ResourceBarrier(2, br);
+        D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT},
+            src{ct.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        dst.PlacedFootprint = fc;
+        g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        dst.PlacedFootprint = fd;
+        src.pResource = dt.Get();
+        g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        g.run();
+        colour.assign(kW * kH * 4, 0);
+        depth.assign(kW * kH, 0);
+        back->Map(0, nullptr, &p);
+        for (UINT y = 0; y < kH; ++y) {
+            std::memcpy(&colour[y * kW * 4], static_cast<uint8_t*>(p) + fc.Offset + y * fc.Footprint.RowPitch, kW * 16);
+            std::memcpy(&depth[y * kW], static_cast<uint8_t*>(p) + fd.Offset + y * fd.Footprint.RowPitch, kW * 4);
+        }
+        back->Unmap(0, nullptr);
+    };
+    // Missing: pixels the prepass covered (depth < 1) that the EQUAL pass didn't colour green.
+    auto missing = [&](const std::vector<float>& c, const std::vector<float>& d) {
+        int n = 0, covered = 0;
+        for (UINT i = 0; i < kW * kH; ++i) {
+            if (d[i] >= 1.0f) continue;
+            ++covered;
+            n += c[i * 4 + 1] == 1.0f && c[i * 4] == 0.0f ? 0 : 1;
+        }
+        out.covered = covered;
+        return n;
+    };
+    std::vector<float> c, d, dGame, dTwin;
+    run(gamePre.Get(), 2, gameEq.Get(), 2, c, d);
+    out.sameSet = missing(c, d);
+    run(gamePre.Get(), 2, twinEq.Get(), 4, c, d);
+    out.gameThenTwin = missing(c, d);
+    run(twinPre.Get(), 4, gameEq.Get(), 2, c, d);
+    out.twinThenGame = missing(c, d);
+    run(gamePre.Get(), 2, nullptr, 0, c, dGame);
+    run(twinPre.Get(), 4, nullptr, 0, c, dTwin);
+    out.depthDiffer = 0;
+    for (size_t i = 0; i < dGame.size(); ++i) out.depthDiffer += std::memcmp(&dGame[i], &dTwin[i], 4) ? 1 : 0;
+    out.errors = debug_errors(dev, "depth mix");
+    return out;
+}
+
 // ---- the corpus: a game's shader containers ----
 
 // A vertex shader's input layout from its disassembly (non-system inputs, 4 components of the element's type) and a
@@ -1942,6 +2158,20 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             ctrl ? "FAIL as it must" : "CHECK (a control passed: the check can't tell)");
         check(pass, "the instance doubling gate passes");
         check(ctrl, "the instance doubling controls fail");
+    }
+    if (device) {  // (a report: the RTX's answer is what the all-or-none rule rests on; WARP's is WARP's)
+        const DepthMix dm = depth_mix_checks(gpu);
+        std::printf(
+            "dxil gate F1 depth mix: device=%s covered=%d missing: game prepass + game EQUAL=%d, game prepass + twin "
+            "EQUAL=%d, twin prepass + game EQUAL=%d; prepass depth bit-different pixels game vs twin=%d; debug errors "
+            "%d -> %s\n",
+            hardware ? "hardware" : "WARP", dm.covered, dm.sameSet, dm.gameThenTwin, dm.twinThenGame, dm.depthDiffer,
+            dm.errors,
+            !dm.ran || dm.sameSet != 0 ? "CHECK (the same-set control lost pixels: the check can't tell)"
+            : dm.gameThenTwin || dm.twinThenGame || dm.depthDiffer
+                ? "MIXED SETS DIFFER (all or none required on this device)"
+                : "bit-identical on this device");
+        check(dm.ran && dm.sameSet == 0 && dm.errors == 0, "depth mix: the same-set control keeps every pixel");
     }
     const bool drawOk = g60.ran && g60.pso && g60.sps && g60.perEye && (!g66.ran || (g66.pso && g66.sps && g66.perEye));
     std::printf("dxil gate F0: offline=%d/%d pso=%s draw_quad=%s draw_pair=%s sm66_draw=%s -> %s\n", offline_ok,

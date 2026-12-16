@@ -1328,9 +1328,24 @@ void doubling_logic_checks() {
     check(verdicts,
           "doubling: doubled only into rooms with the second draw on; rooms for render targets and depth only "
           "by default");
-    std::printf("d3d12 multiview gate F1 doubling logic: steps=%d big_refused=%d layouts=%d verdicts=%d -> %s\n", steps,
-                bigRefused, layouts, verdicts,
-                steps && bigRefused && layouts && verdicts ? "PASS" : "CHECK (see the FAIL lines)");
+    // All or none: on after 3 clean frames, off at a blocker or a pending twin, on again after 3, off for the session
+    // when a refused twin is drawn (never on again).
+    mv::DoublingMode m;
+    m.frames = 3;
+    using St = mv::DoublingMode::Step;
+    bool modeOk = m.step(0, 0, false) == St::kSame && m.step(0, 0, false) == St::kSame &&
+                  m.step(0, 0, false) == St::kOn && m.on && m.step(1, 0, false) == St::kOff && !m.on &&
+                  m.step(0, 2, false) == St::kSame && m.step(0, 0, false) == St::kSame &&
+                  m.step(0, 0, false) == St::kSame && m.step(0, 0, false) == St::kOn &&
+                  m.step(0, 0, true) == St::kSessionOff && !m.on;
+    for (int i = 0; i < 10; ++i) modeOk = modeOk && m.step(0, 0, false) == St::kSame && !m.on;
+    check(modeOk,
+          "all or none: on after the clean frames, off with a blocker or a pending twin, off for good after a "
+          "refused twin drawn");
+    std::printf(
+        "d3d12 multiview gate F1 doubling logic: steps=%d big_refused=%d layouts=%d verdicts=%d mode=%d -> %s\n", steps,
+        bigRefused, layouts, verdicts, modeOk,
+        steps && bigRefused && layouts && verdicts && modeOk ? "PASS" : "CHECK (see the FAIL lines)");
     // Control: the game's layout as given (no doubling) fetches element Start + id for the twin's id' = 2 x id + focus:
     // the right eye's focus copy reads element Start + 3, not Start + 1.
     const uint32_t start = 1, gameRight = 1, twinRightFocus = 2 * gameRight + 1;
@@ -1371,6 +1386,7 @@ bool service_checks() {
     if (!on) return false;
     mv::set_switches(true, true, false);
     mv::set_stages(0, true);
+    mv::doubling_frames(1);  // (all or none: on after one clean frame here; a game's 30)
     // (the post chain's own checks below run with it on, as ace_multiview_post_chain=1; the chain-off final pass has its
     // own; the source shown at once: the hysteresis has its own checks)
     mv::set_post_chain(true);
@@ -1705,8 +1721,8 @@ bool service_checks() {
         "service: slice 1 holds both focus views, remapped and mapped back (%d wrong pixels; draws made twice %llu)",
         wrongFocus, static_cast<unsigned long long>(mv::count(mv::kDoubledDraws)));
     check(wrongFocus == 0 && mv::count(mv::kDoubledDraws) == 1 && mv::count(mv::kSliceClears) >= 2, what);
-    check(mv::count(mv::kTwinBinds) == mv::count(mv::kDoubledDraws),
-          "service: the twin bound once for each doubled draw (one draw: the eyes and the focus views)");
+    check(mv::count(mv::kTwinBinds) >= 1 && mv::count(mv::kTwinBinds) <= mv::count(mv::kDoubledDraws),
+          "service: the twin bound for the doubled draw (left bound for the list's next doubled draw)");
 
     // The coverage gate: no focus image until the stereo draws are covered for its frames in a row (here one).
     ID3D12Resource* image = nullptr;
@@ -2298,6 +2314,115 @@ RWByteAddressBuffer count : register(u1);
             offDirect.focus, offIndirect.focus, offDirect.eyes, offIndirect.eyes,
             ctrl ? "FAIL as it must" : "CHECK (the control passed: the check can't tell)");
         check(ctrl, "doubling control: without doubling the focus views stay empty, the eyes right");
+        mv::frame_from(g, 1.0, 0);  // (the frame that drew them ends: the next one starts whole)
+
+        // The arguments written by another list (this one never moves them: COMMON, read by promotion), and a compute
+        // root signature set twice with its root UAV bound between: the bindings D3D12 keeps are put back after our
+        // copy pass, so the game's next Dispatch (no binding of its own) writes its marker where it bound it.
+        constexpr char kMarkCs[] = R"(
+RWByteAddressBuffer a : register(u0);
+RWByteAddressBuffer b : register(u1);
+[numthreads(1, 1, 1)] void main() { b.Store(0, 0x5157u); })";
+        const auto mcs = dxil::compile_hlsl(kMarkCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+        cpd.CS = {mcs.data(), mcs.size()};
+        ComPtr<ID3D12PipelineState> markPso;
+        r.device->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&markPso));
+        ComPtr<ID3D12Resource> scratch, marked, markBack;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ab, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          nullptr, IID_PPV_ARGS(&scratch));
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ab, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          nullptr, IID_PPV_ARGS(&marked));
+        D3D12_RESOURCE_DESC rbd = bd;
+        rbd.Width = 256;
+        const D3D12_HEAP_PROPERTIES rbh{D3D12_HEAP_TYPE_READBACK};
+        r.device->CreateCommittedResource(&rbh, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&markBack));
+        ComPtr<ID3D12Resource> args2, cnt2;  // (made in COMMON: the writer moves them, the drawing list never does)
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ab, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                          IID_PPV_ARGS(&args2));
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ab, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                          IID_PPV_ARGS(&cnt2));
+        // The writer, its own list and submission: COMMON -> UAV, written, UAV -> COMMON.
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), csPso.Get());
+        {
+            D3D12_RESOURCE_BARRIER b[2] = {};
+            b[0].Transition = {args2.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            b[1].Transition = {cnt2.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            r.list->ResourceBarrier(2, b);
+            r.list->SetComputeRootSignature(csRoot.Get());
+            r.list->SetComputeRootUnorderedAccessView(0, args2->GetGPUVirtualAddress());
+            r.list->SetComputeRootUnorderedAccessView(1, cnt2->GetGPUVirtualAddress());
+            r.list->Dispatch(1, 1, 1);
+            for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+            r.list->ResourceBarrier(2, b);
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        }
+        const uint64_t i1 = mv::count(mv::kDoubledIndirect);
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), ipso.Get());
+        {
+            r.list->SetComputeRootSignature(csRoot.Get());
+            r.list->SetComputeRootUnorderedAccessView(0, scratch->GetGPUVirtualAddress());
+            r.list->SetComputeRootUnorderedAccessView(1, marked->GetGPUVirtualAddress());
+            r.list->SetComputeRootSignature(csRoot.Get());  // (the same again: the bindings stay)
+            const float clear[4] = {-1, -1, -1, -1}, zero[4] = {};
+            r.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+            r.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+            r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+            r.list->SetGraphicsRootSignature(root.Get());
+            r.list->SetGraphicsRoot32BitConstants(0, 4, zero, 0);
+            D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                   {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+            D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+            r.list->RSSetScissorRects(2, sc);
+            r.list->RSSetViewports(2, v);
+            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            const D3D12_VERTEX_BUFFER_VIEW vbvs[2] = {{vb->GetGPUVirtualAddress(), sizeof(verts), 8},
+                                                      {ivb->GetGPUVirtualAddress(), sizeof(inst), 8}};
+            r.list->IASetVertexBuffers(0, 2, vbvs);
+            r.list->ExecuteIndirect(sig.Get(), 2, args2.Get(), 0, cnt2.Get(), 0);
+            r.list->SetPipelineState(markPso.Get());
+            r.list->Dispatch(1, 1, 1);  // (no binding of its own: the root UAVs set before the ExecuteIndirect)
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {marked.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &b);
+            r.list->CopyBufferRegion(markBack.Get(), 0, marked.Get(), 0, 4);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &b);
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        }
+        const Seen other = look();
+        uint32_t mark = 0;
+        {
+            void* q = nullptr;
+            markBack->Map(0, nullptr, &q);
+            std::memcpy(&mark, q, 4);
+            markBack->Unmap(0, nullptr);
+        }
+        const int otherErrors = errors("arguments from another list, compute root signature set twice");
+        const bool otherOk = other.eyes == 0 && other.focus == 0 && other.depth0 == 0 && other.depth1 == 0 &&
+                             mv::count(mv::kDoubledIndirect) == i1 + 1 && mark == 0x5157u && otherErrors == 0;
+        std::printf(
+            "d3d12 multiview gate F1 doubling other list: eyes=%d focus=%d depth=%d/%d doubled=%llu marker=0x%x "
+            "errors=%d (arguments and count in COMMON, read by promotion; compute root signature set twice, its "
+            "binding put back) -> %s\n",
+            other.eyes, other.focus, other.depth0, other.depth1,
+            static_cast<unsigned long long>(mv::count(mv::kDoubledIndirect) - i1), mark, otherErrors,
+            otherOk ? "PASS" : "CHECK (see the FAIL lines)");
+        check(otherOk,
+              "doubling: arguments written by another list (COMMON) doubled with no barrier of ours on them; "
+              "a compute binding kept across a repeated root signature is put back after our copy pass");
+        mv::frame_from(g, 1.0, 0);
     }
 
     // MSAA: a multisampled atlas's slice 1 resolved for the debug image (F1b run 6 A2: skipped, the focus froze).
@@ -4446,6 +4571,101 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.InterlockedAdd(0, 1); retu
             static_cast<unsigned long long>(lateTimed),
             lateTimed == static_cast<uint64_t>(late) ? "PASS (the control didn't fail: CHECK)" : "FAIL as it must");
         check(lateTimed == 0, "launch cost: nothing timed after the first frame");
+    }
+    // All or none, in the service: (1) doubling on, a stereo pipeline made just now and drawn at once: its twin is made
+    // (or waited for) on the drawing thread, the draw doubled, the eyes never mixed; (2) a stereo pipeline whose twin
+    // is refused, drawn into the room targets: doubling off for the session from the next frame, every eye the game's.
+    {
+        {  // (the lifetime steps released the depth room: the game's depth made again at its view)
+            D3D12_RESOURCE_DESC dd = colour->GetDesc();
+            dd.Format = DXGI_FORMAT_D32_FLOAT;
+            dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
+                                              IID_PPV_ARGS(&depth));
+            r.device->CreateDepthStencilView(depth.Get(), &dv, dsv);
+        }
+        const auto settle = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (mv::doubling_counts().pending > 0 && std::chrono::steady_clock::now() < settle)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));  // (the launch-cost pipelines' twins)
+        mv::frame_from(g, 1.0, 0);
+        mv::frame_from(g, 1.0, 0);
+        const bool onBefore = mv::doubling_on();
+        constexpr char kFreshVs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+struct VOut { float4 pos : SV_Position; nointerpolation uint inst : INSTANCE_INDEX; uint vp : SV_ViewportArrayIndex; };
+VOut main(float2 p : POSITION, uint id : SV_InstanceID) {
+    VOut o;
+    o.pos = float4(p + shift.xy, 0.5, 1.0);
+    o.inst = (id >> 1) * 3u;
+    o.vp = id & 1;
+    return o;
+})";
+        const auto fvs = dxil::compile_hlsl(kFreshVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC fd = pd;
+        fd.VS = {fvs.data(), fvs.size()};
+        const mv::DoublingCounts c0 = mv::doubling_counts();
+        const uint64_t d0 = mv::count(mv::kDoubledDraws);
+        ComPtr<ID3D12PipelineState> fresh;
+        r.device->CreateGraphicsPipelineState(&fd, IID_PPV_ARGS(&fresh));
+        ComPtr<ID3D12PipelineState> keep = pso;
+        pso = fresh;
+        record(true);
+        pso = keep;
+        const mv::DoublingCounts c1 = mv::doubling_counts();
+        const int freshEyes = wrong_eyes(), freshFocus = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
+        const bool waited = onBefore && mv::count(mv::kDoubledDraws) == d0 + 1 && c1.twinWaits == c0.twinWaits + 1 &&
+                            c1.mixed == c0.mixed && freshEyes == 0 && freshFocus == 0 && errors("twin now") == 0;
+        std::printf(
+            "d3d12 multiview gate F1 all or none, a new pipeline: on=%d doubled=%llu waits=%llu mixed=%llu eyes=%d "
+            "focus=%d -> %s\n",
+            onBefore, static_cast<unsigned long long>(mv::count(mv::kDoubledDraws) - d0),
+            static_cast<unsigned long long>(c1.twinWaits - c0.twinWaits),
+            static_cast<unsigned long long>(c1.mixed - c0.mixed), freshEyes, freshFocus,
+            waited ? "PASS" : "CHECK (see the FAIL lines)");
+        check(waited, "all or none: a stereo pipeline made while doubling is on gets its twin at its first draw");
+        mv::frame_from(g, 1.0, 0);
+        // (2): a stereo VS that writes SV_RenderTargetArrayIndex already: its twin refused.
+        constexpr char kTakenVs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+struct VOut { float4 pos : SV_Position; uint vp : SV_ViewportArrayIndex; uint rt : SV_RenderTargetArrayIndex; };
+VOut main(float2 p : POSITION, uint id : SV_InstanceID) {
+    VOut o;
+    o.pos = float4(p + shift.xy, 0.5, 1.0);
+    o.vp = id & 1;
+    o.rt = 0;
+    return o;
+})";
+        const auto tvs = dxil::compile_hlsl(kTakenVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC td2 = pd;
+        td2.VS = {tvs.data(), tvs.size()};
+        const uint64_t refused0 = mv::count(mv::kTwinsRefused);
+        ComPtr<ID3D12PipelineState> taken;
+        r.device->CreateGraphicsPipelineState(&td2, IID_PPV_ARGS(&taken));
+        const auto by2 = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (mv::count(mv::kTwinsRefused) == refused0 && std::chrono::steady_clock::now() < by2)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const mv::DoublingCounts c2 = mv::doubling_counts();
+        pso = taken;
+        record(true);
+        pso = keep;
+        const mv::DoublingCounts c3 = mv::doubling_counts();
+        mv::frame_from(g, 1.0, 0);
+        const bool offNow = !mv::doubling_on();
+        const uint64_t d1 = mv::count(mv::kDoubledDraws);
+        record(true);  // (the game's pipeline with a twin ready: drawn as the game made it, eyes right)
+        const int offEyes = wrong_eyes();
+        mv::frame_from(g, 1.0, 0);
+        const bool sessionOff = offNow && !mv::doubling_on() && c3.sessionOff && c3.mixed == c2.mixed + 1 &&
+                                mv::count(mv::kDoubledDraws) == d1 && offEyes == 0 && errors("session off") == 0;
+        std::printf(
+            "d3d12 multiview gate F1 all or none, a refused twin drawn: mixed=%llu session_off=%d then doubled=%llu "
+            "eyes=%d -> %s\n",
+            static_cast<unsigned long long>(c3.mixed - c2.mixed), c3.sessionOff ? 1 : 0,
+            static_cast<unsigned long long>(mv::count(mv::kDoubledDraws) - d1), offEyes,
+            sessionOff ? "PASS" : "CHECK (see the FAIL lines)");
+        check(sessionOff,
+              "all or none: a refused twin drawn into the room targets turns doubling off for the "
+              "session, every stereo draw then the game's");
     }
     std::printf(
         "d3d12 multiview gate F1a: roots=%llu rooms=%llu twins=%llu doubled=%llu eyes_wrong=%d focus_wrong=%d cache=%s "

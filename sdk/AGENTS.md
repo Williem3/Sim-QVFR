@@ -244,26 +244,39 @@ pass and switches them in. What each side does:
   targets are all room textures is **one draw of the twin with `InstanceCount` x2** (the eyes in slice 0, the focus
   views in slice 1); `StartInstanceLocation` stays the game's (it offsets the per-instance fetch, not `SV_InstanceID`:
   D3D11.3 functional spec 8.4.1 and 8.18). An `ExecuteIndirect` under a twin runs from the core's copy of its
-  arguments: a compute pass of the core's copies `MaxCommandCount` commands (laid out as the command signature says,
-  root constants, views and buffer views before the draw argument included) into a ring of its own (16 MB, its blocks
-  freed by a fence of the core's after the game's submission), each command's `InstanceCount` doubled; the count
-  buffer is used as the game wrote it. A signature without a draw argument, one made out of the hooks' sight, more than
-  2 MB of arguments, or the ring full leaves the `ExecuteIndirect` as the game made it (the eyes only). The eyes are
-  drawn by the twin, so a stereo pass's eyes are only as exact as the twin's compiled code; a draw whose twin isn't
-  ready draws as the game made it.
+  arguments: a compute pass of the core's copies the commands (laid out as the command signature says, root constants,
+  views and buffer views before the draw argument included; only as many as the game's count buffer says, read on the
+  GPU) into a ring of its own (64 MB, at most 4 MB an `ExecuteIndirect`, its blocks freed by a fence of the core's
+  after the game's submission), each command's `InstanceCount` doubled; the count buffer is used as the game wrote it.
+  An argument or count buffer the list's own barriers put in a read state gets `NON_PIXEL_SHADER_RESOURCE` beside it
+  for the copy and its state back; one the list never moved is read from `COMMON` (implicit promotion, no barrier); one
+  in a write state is left alone. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
+  into the room targets or none (the game's pipelines draw every eye): a depth prepass is never tested `EQUAL` by the
+  other set. The mode is decided at each `xrEndFrame` for the lists reset from then on: on after 30 frames in a row in
+  which every stereo draw could be doubled and no stereo twin was pending; off at once when one couldn't (a twin not
+  ready, a signature without a draw argument made out of the hooks' sight, more than 4 MB of arguments, the ring full,
+  a pass binding a room beside other targets) or a twin is pending; off for the session when a stereo pipeline drawn
+  into the room targets has its twin refused. In a doubling list a stereo pipeline made since (its twin pending) gets
+  its twin made, or waited for (3 s at most), on the drawing thread at its first draw. A draw that still can't be
+  doubled in a doubling list is drawn as the game made it and counted as mixed (that frame's focus image held). The
+  focus image is shown only from frames whose every stereo draw was doubled (`focus views on: coverage ...`, 100%).
   Twins are made from the game's pipeline creations on, beside its load, on 3 threads of the core's below normal
   priority (`twinThreads`), those whose shaders are in the disk cache first; `twinsAfterFirstFrame` 1 makes them from the
   first frame on, on one thread (both appended 2026-12-15). **Coverage gate:** `debug_image` answers nothing (the eyes
   go out without focus views, `SQVFR_MV12_FRAMES_HELD` counts the frames) until 99.5% of the stereo passes' draws were
   drawn into the focus views for 30 frames in a row (draws that never get a twin don't count); it drops back when draws
   wait for twins again. Lines: `d3d12 multiview: focus views on: coverage ...` and `... focus views held back: ...`.
-  Instance doubling's lines: `d3d12 multiview: four views by instance doubling: ...` at `early` (the route and the
-  rooms), `first stereo draw doubled` / `first stereo indexed draw doubled` and `first stereo ExecuteIndirect doubled:
+  Instance doubling's lines: `d3d12 multiview: four views by instance doubling: ...` at `early` (the route, all or
+  none and the rooms), `doubling on: ...` / `doubling off: ...` / `doubling off for the session: pipeline P's twin
+  refused: <why> ...` as the mode changes, `doubling: waited X ms on the game's thread for pipeline P's twin ...`,
+  `doubling: a stereo draw in a doubling list drawn by the game's pipeline (<why>): ...` (mixed),
+  `first stereo draw doubled` / `first stereo indexed draw doubled` and `first stereo ExecuteIndirect doubled: at most
   N command(s) of B B ...` once, `command signature P: DRAW|DRAW_INDEXED|no draw argument ...` for the first 16,
   `doubling: a stereo ExecuteIndirect left as the game made it (eyes only): <why>` for the first 16, `doubling: our
-  ExecuteIndirect argument ring ...` when the ring is made, and each second `doubling: last second N draws + M
-  ExecuteIndirect doubled (B B of arguments copied); left as the game made them: ...` (by reason, with the twins refused
-  and those whose per-instance step rates were doubled). `SQVFR_MV12_DOUBLED_DRAWS` and `_DOUBLED_INDIRECT` count the
+  ExecuteIndirect argument ring ...` when the ring is made, and each second `doubling on|off|OFF for the session: last
+  second N draws + M ExecuteIndirect doubled (B B of arguments copied, K barriers of ours; ring R of T blocks in
+  flight); X blocker(s), Y drawn mixed ..., W wait(s) for a twin ...; left as the game made them: ...` (by reason, with
+  the twins refused and pending, and those whose per-instance step rates were doubled). `SQVFR_MV12_DOUBLED_DRAWS` and `_DOUBLED_INDIRECT` count the
   stereo draws and `ExecuteIndirect`s that drew the focus views (one doubled call each). `SqvfrD3D12MultiViewStart`'s
   `noSecondDraw` and `noBind` turn the doubling (the draws as the game made them) or the room's binding off for an A/B
   run; `census` logs, each second, the stereo passes'
@@ -276,7 +289,8 @@ pass and switches them in. What each side does:
   gives the debug image's. Under MSAA the debug image resolves slice 1. Rooms: only the atlas-size textures made with
   `ALLOW_RENDER_TARGET` or `ALLOW_DEPTH_STENCIL` get the second slice by default (what a doubled draw draws into);
   `[experiment] ace_multiview_rooms_extra=1` gives UAV and plain atlas-size textures one too (a compute post's outputs,
-  the game's copy destinations: the post chain's stage 1 needs it). A region copy between two room textures copies
+  the game's copy destinations); `ace_multiview_post_chain=1` turns it on itself (logged: `rooms for UAV and plain atlas
+  textures ON: the post chain needs them ...`). A region copy between two room textures copies
   slice 1 as well (`SQVFR_MV12_SLICE_COPIES`). **Placing the box:** `frame`'s `centre` is in the
   eye's NDC; set `centreOffAxis` 1 (appended 2026-12-15) to pass it as `SqvfrFocusImages::set_gaze` gives it (off the
   eye's forward axis, in half spans), and the core places it with the FOV it located the game's views with, exactly
@@ -339,7 +353,8 @@ pass and switches them in. What each side does:
   Bisect switches (each 1 by default but `_rooms_extra`, `0` takes that part out; `bisect switches: ...` logs them):
   `ace_multiview_heap_tail` (the game's big shader-visible heap grown with the core's tail), `_heap_getdesc` (that
   heap's GetDesc narrowed), `_execute_hook` (ExecuteCommandLists hooked; off implies frames counted, for the heap tail
-  and the argument ring alike), `_rooms_extra` (0 by default: render targets and depth only; 1: rooms for UAV and plain
+  and the argument ring alike; a hook that is refused does the same, logged: `the ExecuteCommandLists hook refused:
+  ...`), `_rooms_extra` (0 by default: render targets and depth only; 1: rooms for UAV and plain
   atlas textures too), `_slice_copies` (the game's copies between room textures made for slice 1 too). `memory: the process uses N of B MB of video memory ...` each second.
   Memory guard (`[experiment] ace_multiview_vram_guard_percent`, 85 by default, 0 off): a room's second slice or a
   texture of the core's (veils, probes, hand-backs, depth stages, debug images, the heap tail) is made only while the
