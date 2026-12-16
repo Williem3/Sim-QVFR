@@ -226,6 +226,20 @@ inline const char* w4_by_name(W4By b) {
     }
 }
 
+// Extra per-pixel passes between the input pass and the tone pass (another setup: Custom Shaders Patch's extra effects,
+// a weather mod's post), each found by structure, replayed in order (recon: ac/emissive-green-focus). `kW4Extra`: such
+// a pass, as w4_match's role and as the latest pass of the chain.
+inline constexpr int kW4MaxExtra = 3;
+inline constexpr int kW4Extra = kW4Roles;
+
+inline W4RoleFacts w4_extra_facts(W4Layout layout) {
+    W4RoleFacts f;
+    f.layout = layout;
+    f.texcoords = 1;
+    f.sceneTexcoord = -1;  // (no probe: every TEXCOORD the focus picture's own UV)
+    return f;
+}
+
 // Each role seen (its first draw in the eye's post), in the order seen, its input slot found (the texture the pass
 // before wrote; the resolve's: the eye's multisampled scene colour).
 struct W4ChainSeen {
@@ -235,6 +249,12 @@ struct W4ChainSeen {
     W4By by[kW4Roles] = {};
     uint64_t hash[kW4Roles] = {};  // the pass's pixel shader (0: the hardware resolve)
     std::string miss;              // the first near miss of a rule this eye (a pass that read the chain and broke it)
+    // The extra passes between the input pass and the tone pass, in draw order (always by structure).
+    int extras = 0;
+    int extraOrder[kW4MaxExtra] = {};
+    bool extraLinked[kW4MaxExtra] = {};
+    uint64_t extraHash[kW4MaxExtra] = {};
+    W4Layout extraLayout[kW4MaxExtra] = {};
 };
 
 // The chain's signature (its roles and shaders): what a replay check proves or refuses for a chain found by structure.
@@ -247,12 +267,22 @@ inline uint64_t w4_chain_signature(const W4ChainSeen& c) {
             h *= 1099511628211ull;
         }
     }
+    // (a chain without extra passes keeps its signature)
+    for (int k = 0; k < c.extras && k < kW4MaxExtra; ++k) {
+        const uint64_t v = c.extraHash[k] ^ (static_cast<uint64_t>(k + 1) << 56) ^ static_cast<uint64_t>(c.extras);
+        for (int b = 0; b < 8; ++b) {
+            h ^= (v >> (8 * b)) & 0xff;
+            h *= 1099511628211ull;
+        }
+    }
     return h;
 }
 
 // Whether every pass seen was a known shader (or the hardware resolve): such a chain is shown at once; one with a pass
 // found by structure only after a replay check proved it this session.
 inline bool w4_chain_known(const W4ChainSeen& c) {
+    if (c.extras)
+        return false;
     for (int r = 0; r < kW4Roles; ++r)
         if (c.seen[r] && c.by[r] == W4By::Structure)
             return false;
@@ -265,6 +295,16 @@ inline bool w4_chain_ok(const W4ChainSeen& c, W4Role upTo, std::string* why = nu
     std::string w;
     int last = -2;  // (the hardware resolve's order is -1: before the post's first draw)
     for (int r = 0; r <= static_cast<int>(upTo); ++r) {
+        if (r == static_cast<int>(W4Role::Tone))  // the extra passes before the tone pass
+            for (int k = 0; k < c.extras && k < kW4MaxExtra && w.empty(); ++k) {
+                if (c.extraOrder[k] <= last)
+                    w = printf_string("the extra pass %d came before the pass it follows", k + 1);
+                else if (!c.extraLinked[k])
+                    w = printf_string("the extra pass %d doesn't read the output of the pass before it", k + 1);
+                last = c.extraOrder[k];
+            }
+        if (!w.empty())
+            break;
         const W4RoleFacts f = w4_role_facts(static_cast<W4Role>(r));
         if (!c.seen[r]) {
             if (f.required) {
@@ -310,8 +350,10 @@ inline bool w4_chain_ok(const W4ChainSeen& c, W4Role upTo, std::string* why = nu
 //    pyramid at half size and below, the luminance readout, the depth resolve, the DOF layer that reads an earlier
 //    output) is left alone, as the eye's own inputs;
 //  - brightness: the first such pass after the resolve with a non-8-bit target (CSP's x gBrightness and sRGB encode);
-//  - input: the next such non-8-bit pass (YEBIS's input copy); a third one before the tone pass breaks the chain (another
-//    setup: CSP's extra effects or DOF in between), said;
+//  - input: the next such non-8-bit pass (YEBIS's input copy);
+//  - extra: up to kW4MaxExtra more such non-8-bit passes before the tone pass (another setup: CSP's extra effects, a
+//    weather mod's post), each replayed in order at the focus view's size (w4_extra_layout); one more breaks the chain,
+//    said; a known shader whose role was already taken (YEBIS's input copy after an extra effect) counts as one too;
 //  - tone: the first such pass into an 8-bit target (YEBIS's tone pass), after the resolve, brightness or input;
 //  - final: after the tone pass, the first such pass into an 8-bit target that is the eye's final (the texture handed
 //    to the compositor, where known).
@@ -346,24 +388,48 @@ struct W4Match {
 
 inline constexpr uint32_t kW4FactLoadMs = 1u << 6;    // sqvfr::kMultiViewFactLoadMs
 inline constexpr uint32_t kW4FactExamined = 1u << 0;  // sqvfr::kMultiViewFactExamined
+inline constexpr uint32_t kW4FactPosition = 1u << 10;  // sqvfr::kMultiViewFactPosition
 
-// The role of one draw of the eye's post, given the chain so far (`c`; `latest` the last role seen, -1 none).
+// W4's vertex shader for an extra pass: its pixel shader's input layout isn't known; one that reads SV_Position takes
+// Custom Shaders Patch's (SV_Position then TEXCOORD0), else YEBIS's (TEXCOORD0.. then SV_Position, each the focus
+// picture's own UV). The replay check proves or refuses the guess.
+inline W4Layout w4_extra_layout(uint32_t facts) {
+    return (facts & kW4FactExamined) && (facts & kW4FactPosition) ? W4Layout::PosUv : W4Layout::Tex;
+}
+
+// The role of one draw of the eye's post, given the chain so far (`c`; `latest` the last role seen, kW4Extra an extra
+// pass, -1 none). m.role kW4Extra: an extra pass.
 inline W4Match w4_match(const W4ChainSeen& c, int latest, const W4DrawFacts& d, const std::vector<W4Shader>& table,
                         bool structure) {
     W4Match m;
+    const bool eyePass = d.targetEyeSize && d.targetSingle && d.fullScreen;
+    const bool eight = d.target == W4Target::Unorm8;
+    const char* tooMany = "a third per-pixel pass between the resolve and the tone pass (another setup: DOF or Custom "
+                          "Shaders Patch's extra effects in between)";
+    const auto extra = [&]() {
+        if (c.extras >= kW4MaxExtra) {
+            m.miss = tooMany;  // (the text as before extra passes: kW4MaxExtra of them already)
+            return m;
+        }
+        m.role = kW4Extra;
+        m.by = W4By::Structure;
+        return m;
+    };
     if (d.psKnown) {
         const int r = w4_role_of(table, d.psHash);
         if (r >= 0) {
             if (!c.seen[r]) {
                 m.role = r;
                 m.by = W4By::Hash;
+            } else if (structure && (latest == static_cast<int>(W4Role::Input) || latest == kW4Extra) && eyePass &&
+                       !eight && d.chainSlot >= 0) {
+                return extra();  // (a known pass whose role an earlier pass took: YEBIS's input after an extra effect)
             }
             return m;
         }
     }
     if (!structure)
         return m;
-    const bool eyePass = d.targetEyeSize && d.targetSingle && d.fullScreen;
     const auto role = [&](W4Role r) {
         m.role = static_cast<int>(r);
         m.by = W4By::Structure;
@@ -390,18 +456,15 @@ inline W4Match w4_match(const W4ChainSeen& c, int latest, const W4DrawFacts& d, 
         // (YEBIS's glare reads the input pass's output at half size: not a link of the chain.)
         return m;
     }
-    const bool eight = d.target == W4Target::Unorm8;
+    if (latest == kW4Extra)
+        return eight ? role(W4Role::Tone) : extra();
     switch (static_cast<W4Role>(latest)) {
         case W4Role::Resolve:
             return eight ? role(W4Role::Tone) : role(W4Role::Brightness);
         case W4Role::Brightness:
             return eight ? role(W4Role::Tone) : role(W4Role::Input);
         case W4Role::Input:
-            if (eight)
-                return role(W4Role::Tone);
-            m.miss = "a third per-pixel pass between the resolve and the tone pass (another setup: DOF or Custom Shaders "
-                     "Patch's extra effects in between)";
-            return m;
+            return eight ? role(W4Role::Tone) : extra();
         case W4Role::Tone:
             if (!eight)
                 return m;  // (YEBIS's DOF layer and second tone pass read earlier outputs; anything else non-8-bit: alone)

@@ -227,10 +227,15 @@ void W0::w4_session_start() {
                       : (w4Settings_.shaders.empty() ? "" : "; from ac_w4_shaders"),
         settings_.save ? "; ac_save 1: a failing compare's pictures saved (3 a session at most)" : "",
         w4Settings_.structure
-            ? "passes whose shader isn't a known one recognised by their structure (ac_w4_structure 1: the resolve reads "
-              "the eye's multisampled scene colour with ld2dms into a float target; then each full-screen pass of the "
-              "eye's size reading the chain's latest output: brightness, input, the tone pass into 8 bits, the final into "
-              "the eye's final), such a chain shown only once a replay check proves it"
+            ? printf_string(
+                  "passes whose shader isn't a known one recognised by their structure (ac_w4_structure 1: the "
+                  "resolve reads the eye's multisampled scene colour with ld2dms into a float target; then each "
+                  "full-screen pass of the eye's size reading the chain's latest output: brightness, input, the "
+                  "tone pass into 8 bits, the final into the eye's final; up to %d extra per-pixel passes "
+                  "between the input and the tone pass replayed in order), such a chain shown only once a "
+                  "replay check proves it",
+                  kW4MaxExtra)
+                  .c_str()
             : "the known shaders only (ac_w4_structure 0)"));
     if (!w2Settings_.on)
         log("W4 (session): ac_w2 is 0: W4 replays the post on W2's focus view, so it is off this session");
@@ -448,21 +453,36 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
         // The known shaders first (no state read); else, with ac_w4_structure, the pass's structure (w4_match).
         int role = info.identified ? w4_role_of(w4Shaders_, info.hash) : -1;
         W4By by = role >= 0 ? W4By::Hash : W4By::None;
-        if (role >= 0 && w4Chain_.seen[role])
+        const int latest = w4Latest_ >= kW4Roles ? kW4Extra : w4Latest_;
+        // A known shader whose role is taken may be an extra pass (YEBIS's input copy after an extra effect).
+        const bool knownTaken = role >= 0 && w4Chain_.seen[role];
+        const bool extraPlace = latest == static_cast<int>(W4Role::Input) || latest == kW4Extra;
+        if (knownTaken)
             role = -1;
-        else if (role < 0 && by == W4By::None && w4Settings_.structure &&
-                 !w4Chain_.seen[static_cast<int>(W4Role::Final)]) {  // (the chain complete: no state read after it)
+        if (role < 0 && (by == W4By::None || extraPlace) && w4Settings_.structure &&
+            !w4Chain_.seen[static_cast<int>(W4Role::Final)]) {  // (the chain complete: no state read after it)
             W4DrawFacts d;
             if (w4_facts(context, info, e, d)) {
-                const W4Match m = w4_match(w4Chain_, w4Latest_, d, w4Shaders_, true);
+                const W4Match m = w4_match(w4Chain_, latest, d, w4Shaders_, true);
                 role = m.role;
                 by = m.by;
                 if (!m.miss.empty() && w4Chain_.miss.empty())
                     w4Chain_.miss = m.miss;
             }
         }
-        if (role >= 0 && !w4Chain_.seen[role]) {
-            w4_record(context, static_cast<W4Role>(role), e, ps, info);
+        if (role == kW4Extra && w4Chain_.extras < kW4MaxExtra) {
+            const int k = w4Chain_.extras, slot = kW4Roles + k;
+            w4_record(context, slot, W4Role::Count, e, ps, info);
+            w4Pass_[slot].by = W4By::Structure;
+            w4Pass_[slot].layout = w4_extra_layout(info.facts);
+            w4Chain_.extraHash[k] = info.identified ? info.hash : reinterpret_cast<uintptr_t>(ps);
+            w4Chain_.extraOrder[k] = static_cast<int>(order);
+            w4Chain_.extraLayout[k] = w4Pass_[slot].layout;
+            w4Chain_.extras = k + 1;
+            w4Latest_ = slot;
+            w4EyeChain_[e] = w4Chain_;
+        } else if (role >= 0 && role < kW4Roles && !w4Chain_.seen[role]) {
+            w4_record(context, role, static_cast<W4Role>(role), e, ps, info);
             w4Pass_[role].by = by;
             w4Chain_.by[role] = by;
             w4Chain_.hash[role] = info.identified ? info.hash : reinterpret_cast<uintptr_t>(ps);
@@ -619,8 +639,10 @@ bool W0::w4_facts(ID3D11DeviceContext* context, const PsInfo& info, int e, W4Dra
     return true;
 }
 
-void W0::w4_record(ID3D11DeviceContext* context, W4Role role, int eye, ID3D11PixelShader* ps, const PsInfo& info) {
-    const int r = static_cast<int>(role);
+void W0::w4_record(ID3D11DeviceContext* context, int slot, W4Role role, int eye, ID3D11PixelShader* ps,
+                   const PsInfo& info) {
+    const int r = slot;  // (the cb snapshots and the pass by slot)
+    const int extra = slot >= kW4Roles ? slot - kW4Roles : -1;
     W4Pass& p = w4Pass_[r];
     p = W4Pass();  // (dropped at the eye's start)
     p.seen = true;
@@ -628,6 +650,7 @@ void W0::w4_record(ID3D11DeviceContext* context, W4Role role, int eye, ID3D11Pix
     p.frame = current_;
     p.ps = ps;
     ps->AddRef();
+    p.layout = w4_extra_layout(info.facts);  // (used by an extra pass, and an input by structure with extras)
     if (role == W4Role::Resolve && info.posTwin) {
         p.twin = info.posTwin;
         p.twin->AddRef();
@@ -674,12 +697,18 @@ void W0::w4_record(ID3D11DeviceContext* context, W4Role role, int eye, ID3D11Pix
     }
     context->PSGetSamplers(0, 16, p.samplers);
     context->PSGetShaderResources(0, 16, p.srvs);
-    // Its input: the eye's multisampled scene colour (the resolve), else the output of the closest role before it seen.
+    // Its input: the eye's multisampled scene colour (the resolve), else the output of the closest role before it seen;
+    // an extra pass's and the tone pass's after extra passes: the extra pass before it.
     void* expect = nullptr;
+    const int closest = extra >= 0 ? static_cast<int>(W4Role::Tone) : r;
     if (role == W4Role::Resolve)
         expect = sceneResource_;
+    else if (extra > 0)
+        expect = w4Pass_[kW4Roles + extra - 1].target;
+    else if (role == W4Role::Tone && w4Chain_.extras > 0)
+        expect = w4Pass_[kW4Roles + w4Chain_.extras - 1].target;
     else
-        for (int b = r - 1; b >= 0 && !expect; --b)
+        for (int b = closest - 1; b >= 0 && !expect; --b)
             if (w4Chain_.seen[b])
                 expect = w4Pass_[b].target;
     for (int s = 0; s < 16 && expect; ++s)
@@ -709,8 +738,24 @@ void W0::w4_record(ID3D11DeviceContext* context, W4Role role, int eye, ID3D11Pix
         drop(res);
         rtv->Release();
     }
+    if (extra >= 0) {
+        w4Chain_.extraLinked[extra] = p.inputSlot >= 0 && !offsets && p.target;
+        return;
+    }
     w4Chain_.seen[r] = true;
     w4Chain_.linked[r] = p.inputSlot >= 0 && !offsets && p.target && (role != W4Role::Resolve || p.twin);
+}
+
+int W0::w4_replay_order(int (&slots)[kW4Roles + kW4MaxExtra]) const {
+    int n = 0;
+    for (int r = 0; r <= static_cast<int>(W4Role::Tone); ++r) {
+        if (r == static_cast<int>(W4Role::Tone))
+            for (int k = 0; k < w4Chain_.extras && k < kW4MaxExtra; ++k)
+                slots[n++] = kW4Roles + k;
+        if (w4Pass_[r].seen)
+            slots[n++] = r;
+    }
+    return n;
 }
 
 // A 2x2 draw of the game's draw again (its vertex shader, vertices, topology as bound: right after its draw) with W4's
@@ -784,7 +829,12 @@ bool W0::w4_probe(ID3D11DeviceContext* context, int which, const SqvfrDrawCall* 
 }
 
 bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* in, W4Img& out, int probe) {
-    const W4RoleFacts f = w4_role_facts(role);
+    // (an extra pass: role W4Role::Count, its layout from its pixel shader's facts)
+    W4RoleFacts f = role == W4Role::Count ? w4_extra_facts(p.layout) : w4_role_facts(role);
+    // With extra passes the input slot may hold another setup's effect (one after the brightness pass): an input pass
+    // found by structure takes its own layout too. Without them, as before.
+    if (role == W4Role::Input && p.by == W4By::Structure && w4Chain_.extras > 0)
+        f.layout = p.layout;
     const bool box = role == W4Role::Resolve && p.box;
     // 0.9.11: the resolve's image in its typed format when the upscaler reads it (the service takes typed colour only).
     const DXGI_FORMAT texFormat =
@@ -927,9 +977,12 @@ void W0::w4_after_tone(ID3D11DeviceContext* context, int e, const SqvfrDrawCall*
     // 0.9.11: with the upscaler on for this eye's focus view, its resolve replayed at the render size (the room's region
     // drawn), run now and upscaled into upFocusOut_ at the focus view's size, which the rest of the replay reads.
     const bool up = up_focus_wanted(e);
-    for (int r = 0; r <= static_cast<int>(W4Role::Tone) && ok; ++r) {
-        if (!w4Pass_[r].seen)
-            continue;
+    int slots[kW4Roles + kW4MaxExtra];
+    const int n = w4_replay_order(slots);
+    const auto role_of = [](int s) { return s < kW4Roles ? static_cast<W4Role>(s) : W4Role::Count; };
+    const int tone = static_cast<int>(W4Role::Tone);
+    for (int i = 0; i < n && ok; ++i) {
+        const int r = slots[i];
         if (up && r == static_cast<int>(W4Role::Resolve)) {
             const W4Pass& p = w4Pass_[r];
             W4Geometry rg = geo;
@@ -949,7 +1002,7 @@ void W0::w4_after_tone(ID3D11DeviceContext* context, int e, const SqvfrDrawCall*
             in = &upFocusOut_;
             continue;
         }
-        ok = w4_replay(static_cast<W4Role>(r), w4Pass_[r], geo, in, w4Img_[r], r == static_cast<int>(W4Role::Tone) ? 0 : -1);
+        ok = w4_replay(role_of(r), w4Pass_[r], geo, in, w4Img_[r], r == tone ? 0 : -1);
         in = &w4Img_[r];
     }
     // The check on W3's compare frames: the same chain over the focus rectangle of the eye's own scene, at its density.
@@ -966,11 +1019,9 @@ void W0::w4_after_tone(ID3D11DeviceContext* context, int e, const SqvfrDrawCall*
         cg.msOffset[1] = static_cast<float>(g.fit[1]);
         w4CheckGeo_[e] = cg;
         in = nullptr;
-        for (int r = 0; r <= static_cast<int>(W4Role::Tone) && check; ++r) {
-            if (!w4Pass_[r].seen)
-                continue;
-            check = w4_replay(static_cast<W4Role>(r), w4Pass_[r], cg, in, w4ChkImg_[r],
-                              r == static_cast<int>(W4Role::Tone) ? 0 : -1);
+        for (int i = 0; i < n && check; ++i) {
+            const int r = slots[i];
+            check = w4_replay(role_of(r), w4Pass_[r], cg, in, w4ChkImg_[r], r == tone ? 0 : -1);
             in = &w4ChkImg_[r];
         }
     }
@@ -1047,6 +1098,14 @@ void W0::w4_after_final(ID3D11DeviceContext* context, int e, const SqvfrDrawCall
         w4Said_.push_back(sigKey);
         std::string chain;
         for (int r = 0; r < kW4Roles; ++r) {
+            if (r == static_cast<int>(W4Role::Tone))  // the extra passes before the tone pass
+                for (int k = 0; k < w4Chain_.extras && k < kW4MaxExtra; ++k) {
+                    const W4Pass& x = w4Pass_[kW4Roles + k];
+                    chain += printf_string(
+                        "%sextra %s %s (input t%d, %s layout)", chain.empty() ? "" : " -> ",
+                        w4_name_of(w4Chain_.extraHash[k]).c_str(), w4_by_name(x.by), x.inputSlot,
+                        x.layout == W4Layout::PosUv ? "SV_Position+TEXCOORD0" : "TEXCOORD0..+SV_Position");
+                }
             const W4Pass& q = w4Pass_[r];
             if (!q.seen)
                 continue;
@@ -1144,11 +1203,16 @@ bool W0::w4_compose(ID3D11DeviceContext* d, int v, int e, const W2Eye& g) {
         if (w4Reasons_.add(why, frame) && !warmUp) {  // (the first frames' reason counted, not said)
             const W4ChainSeen& c = w4EyeChain_[e];
             std::string seen;
-            for (int r = 0; r < kW4Roles; ++r)
+            for (int r = 0; r < kW4Roles; ++r) {
+                if (r == static_cast<int>(W4Role::Tone))
+                    for (int k = 0; k < c.extras && k < kW4MaxExtra; ++k)
+                        seen += printf_string("%sextra %d (by structure, draw %d%s)", seen.empty() ? "" : ", ", k + 1,
+                                              c.extraOrder[k], c.extraLinked[k] ? "" : ", NOT linked");
                 if (c.seen[r])
                     seen += printf_string("%s%s (%s, draw %d%s)", seen.empty() ? "" : ", ",
                                           w4_role_name(static_cast<W4Role>(r)), w4_by_name(c.by[r]), c.order[r],
                                           c.linked[r] ? "" : ", NOT linked");
+            }
             log(printf_string("W4 (session %u, frame %llu, view %d = eye %d): the post not replayed: %s; W3's transfer for "
                               "this view (the first of this reason: each counted in the summaries); that frame the eye's "
                               "post showed: %s; a ResolveSubresource of the eye's scene colour %s; draws in its post %u%s",

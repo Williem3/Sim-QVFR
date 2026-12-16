@@ -1045,6 +1045,7 @@ public:
         DXGI_FORMAT targetFormat = DXGI_FORMAT_UNKNOWN, rtvFormat = DXGI_FORMAT_UNKNOWN;
         bool box = false;  // 0.8.0: the resolve as the game's ResolveSubresource (W4's own box average of the samples)
         W4By by = W4By::None;
+        W4Layout layout = W4Layout::Tex;  // an extra pass's (w4_extra_layout); a role's from w4_role_facts
     };
     // 0.8.0: a ResolveSubresource of the eye's widened scene colour this frame (before its post): the chain's resolve.
     struct W4HwResolve {
@@ -1076,7 +1077,11 @@ public:
     bool w4_tools();
     bool w4_image(W4Img& img, uint32_t w, uint32_t h, DXGI_FORMAT format, DXGI_FORMAT rtvFormat);
     ID3D11ShaderResourceView* w4_view(W4Img& img, DXGI_FORMAT format);
-    void w4_record(ID3D11DeviceContext* context, W4Role role, int eye, ID3D11PixelShader* ps, const PsInfo& info);
+    // `slot`: a role's (its index), or an extra pass's (kW4Roles + k, `role` W4Role::Count).
+    void w4_record(ID3D11DeviceContext* context, int slot, W4Role role, int eye, ID3D11PixelShader* ps,
+                   const PsInfo& info);
+    // The slots replayed up to the tone pass, in order (the roles seen, the extra passes before the tone pass).
+    int w4_replay_order(int (&slots)[kW4Roles + kW4MaxExtra]) const;
     bool w4_probe(ID3D11DeviceContext* context, int which, const SqvfrDrawCall* call, uint32_t texcoords);
     // Records `role`'s replay on the deferred context into `out` from `in` (null: the resolve's multisampled source).
     bool w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* in, W4Img& out, int probe);
@@ -1103,7 +1108,7 @@ public:
     std::vector<W4Shader> w4Shaders_;
     bool w4ShadersBad_ = false;
     std::string w4ShadersWhy_;
-    W4Pass w4Pass_[kW4Roles];       // the current eye's (the eyes run one after the other)
+    W4Pass w4Pass_[kW4Roles + kW4MaxExtra];  // the current eye's (one eye after the other): the roles, the extras
     W4ChainSeen w4Chain_;
     W4ChainSeen w4EyeChain_[2];     // each eye's this frame (why an eye wasn't replayed, said at the atlas)
     int w4ChainEye_ = -1;
@@ -1114,11 +1119,11 @@ public:
     uint64_t w4CheckDone_[2] = {UINT64_MAX, UINT64_MAX};  // ... and its replay check
     uint32_t w4DoneW_[2] = {}, w4DoneH_[2] = {};
     W4Geometry w4CheckGeo_[2];
-    ID3D11Buffer* w4Cb_[kW4Roles][14] = {};
-    uint32_t w4CbBytes_[kW4Roles][14] = {};
-    W4Img w4Img_[kW4Roles];         // resolve, brightness, input, tone (shared by the eyes); final per eye below
+    ID3D11Buffer* w4Cb_[kW4Roles + kW4MaxExtra][14] = {};
+    uint32_t w4CbBytes_[kW4Roles + kW4MaxExtra][14] = {};
+    W4Img w4Img_[kW4Roles + kW4MaxExtra];  // the roles' and extras' (shared by the eyes); the final per eye below
     W4Img w4Final_[2];
-    W4Img w4ChkImg_[kW4Roles];
+    W4Img w4ChkImg_[kW4Roles + kW4MaxExtra];
     W4Img w4ChkFinal_[2];
     ID3D11Texture2D* w4Probe_[2][3] = {};  // [0] the tone pass's, [1] the final's: 2x2 RGBA32F, TEXCOORD0..4
     ID3D11RenderTargetView* w4ProbeRtv_[2][3] = {};
@@ -1145,7 +1150,7 @@ public:
         double gpuMs = 0, cpuMs = 0;
     } w4c_, w4Since_;
     W4HwResolve w4Hw_[2];
-    int w4Latest_ = -1;                 // the last role seen in the current eye's post
+    int w4Latest_ = -1;                 // the last pass seen in the current eye's post (a role, or kW4Roles + k)
     W4Reasons w4Reasons_;               // why focus pictures took the transfer, counted (0.8.0)
     std::string w4Why_[2];              // eye e's reason this frame (w4_fall_back), with its frame
     uint64_t w4WhyFrame_[2] = {UINT64_MAX, UINT64_MAX};

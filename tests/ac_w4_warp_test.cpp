@@ -125,6 +125,13 @@ cbuffer Yebis : register(b0) {
     float4 tonemap;  // x: max mapping, y: the curve's second term, z: gamma
     float4 misc;     // z: the dither's scale, w: its offset
 };
+// Another setup's extra per-pixel effect (Custom Shaders Patch's extra effects, a weather mod's post): a saturation
+// lift, reading its input at its pixel (SV_Position then TEXCOORD0, as Custom Shaders Patch's passes).
+float4 PsEffect(float4 p : SV_Position, float4 uv : TEXCOORD0) : SV_Target {
+    float4 c = tA.Load(int3(p.xy, 0));
+    float l = dot(c.rgb, float3(0.3, 0.59, 0.11));
+    return float4(max(lerp(l.xxx, c.rgb, 1.2), 0) * 0.95, c.a);
+}
 float4 PsInput(float4 uv : TEXCOORD0) : SV_Target {
     float a = tA.SampleLevel(s0, uv.xy, 0).a;
     return float4(tB.SampleLevel(s1, uv.xy, 0).rgb * modulate.rgb, a);
@@ -230,6 +237,7 @@ struct Gpu {
     ID3D11DeviceContext* c = nullptr;
     ComPtr<ID3D11VertexShader> planeVs, fullVs, uvFirstVs, vb5Vs, vb4Vs;
     ComPtr<ID3D11PixelShader> planePs, screenPs, resolvePs, brightPs, inputPs, downPs, blurPs, tonePs, finalPs;
+    ComPtr<ID3D11PixelShader> effectPs;  // issue 126: another setup's extra effect
     ComPtr<ID3D11InputLayout> layout5, layout4;
     ComPtr<ID3D11Buffer> camera, obj, cbData[2], yebis, blur[2], args;
     ComPtr<ID3D11SamplerState> linClamp, pointClamp, pointWrap;
@@ -241,8 +249,9 @@ struct Gpu {
                    v5 = compile("VsVb5", "vs_5_0"), v4 = compile("VsVb4", "vs_5_0"), pp = compile("PsPlane", "ps_5_0"),
                    sp = compile("PsScreen", "ps_5_0"), rp = compile("PsResolveW", "ps_5_0"),
                    bp = compile("PsBright", "ps_5_0"), ip = compile("PsInput", "ps_5_0"), dp = compile("PsGlareDown", "ps_5_0"),
-                   blp = compile("PsBlur", "ps_5_0"), tp = compile("PsTone", "ps_5_0"), fp = compile("PsFinal", "ps_5_0");
-        for (const auto* b : {&pv, &fv, &uvv, &v5, &v4, &pp, &sp, &rp, &bp, &ip, &dp, &blp, &tp, &fp})
+                   blp = compile("PsBlur", "ps_5_0"), tp = compile("PsTone", "ps_5_0"),
+                   fp = compile("PsFinal", "ps_5_0"), ep = compile("PsEffect", "ps_5_0");
+        for (const auto* b : {&pv, &fv, &uvv, &v5, &v4, &pp, &sp, &rp, &bp, &ip, &dp, &blp, &tp, &fp, &ep})
             if (b->empty())
                 return false;
         names[0] = shader_name(rp);
@@ -263,7 +272,8 @@ struct Gpu {
                   SUCCEEDED(d->CreatePixelShader(dp.data(), dp.size(), nullptr, &downPs)) &&
                   SUCCEEDED(d->CreatePixelShader(blp.data(), blp.size(), nullptr, &blurPs)) &&
                   SUCCEEDED(d->CreatePixelShader(tp.data(), tp.size(), nullptr, &tonePs)) &&
-                  SUCCEEDED(d->CreatePixelShader(fp.data(), fp.size(), nullptr, &finalPs));
+                  SUCCEEDED(d->CreatePixelShader(fp.data(), fp.size(), nullptr, &finalPs)) &&
+                  SUCCEEDED(d->CreatePixelShader(ep.data(), ep.size(), nullptr, &effectPs));
         const D3D11_INPUT_ELEMENT_DESC e5[6] = {{"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
                                                 {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
                                                 {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -384,14 +394,15 @@ struct Game {
     UINT W = 0, H = 0;
     int viewOf[2] = {1, 0};
     bool swapImages = true;
-    ComPtr<ID3D11Texture2D> scene, depth, res, bri, yin, glare[2], tone, finalTex[2], swap[2][3];
-    ComPtr<ID3D11RenderTargetView> sceneRtv, resRtv, briRtv, yinRtv, glareRtv[2], toneRtv, finalRtv[2];
+    ComPtr<ID3D11Texture2D> scene, depth, res, bri, yin, glare[2], tone, finalTex[2], swap[2][3], ext;
+    ComPtr<ID3D11RenderTargetView> sceneRtv, resRtv, briRtv, yinRtv, glareRtv[2], toneRtv, finalRtv[2], extRtv;
     ComPtr<ID3D11DepthStencilView> dsv;
-    ComPtr<ID3D11ShaderResourceView> sceneSrv, resSrv, briSrv, yinSrv, glareSrv[2], toneSrv;
+    ComPtr<ID3D11ShaderResourceView> sceneSrv, resSrv, briSrv, yinSrv, glareSrv[2], toneSrv, extSrv;
     ComPtr<ID3D11Buffer> vb5, vb4, ib;
     int frames = 0;
     bool hwResolve = false;  // 0.8.0: the resolve by ResolveSubresource (no resolve pass)
     bool indirect = false;   // W5: a scene plane by DrawInstancedIndirect
+    int effectAt = 0;        // issue 126: another setup's effect (PsEffect) 1 after the input pass, 2 before it; 0 none
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -404,7 +415,8 @@ struct Game {
                   g->texture(W / 2, H / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, glare[1]) &&
                   g->texture(W, H, DXGI_FORMAT_R8G8B8A8_TYPELESS, 1, rs, tone) &&
                   g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[0]) &&
-                  g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[1]);
+                  g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[1]) &&
+                  g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, ext);
         for (int v = 0; v < 2 && swapImages; ++v)
             for (int i = 0; i < 3; ++i)
                 ok = ok && g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1, rs, swap[v][i]);
@@ -438,7 +450,9 @@ struct Game {
              SUCCEEDED(d->CreateRenderTargetView(tone.Get(), &tr, &toneRtv)) &&
              SUCCEEDED(d->CreateShaderResourceView(tone.Get(), &ts, &toneSrv)) &&
              SUCCEEDED(d->CreateRenderTargetView(finalTex[0].Get(), nullptr, &finalRtv[0])) &&
-             SUCCEEDED(d->CreateRenderTargetView(finalTex[1].Get(), nullptr, &finalRtv[1]));
+             SUCCEEDED(d->CreateRenderTargetView(finalTex[1].Get(), nullptr, &finalRtv[1])) &&
+             SUCCEEDED(d->CreateRenderTargetView(ext.Get(), nullptr, &extRtv)) &&
+             SUCCEEDED(d->CreateShaderResourceView(ext.Get(), nullptr, &extSrv));
         // YEBIS's full-screen triangle: positions (-1,-1), (-1,3), (3,-1), UV (0,1), (0,-1), (2,1); TEXCOORD0 and 1 the
         // eye UV, 2 the vignette's coordinates, 3 the 1x1's, 4 the eye pixel / 4 (the 4x4 dither, wrapped).
         const float pos[3][2] = {{-1, -1}, {-1, 3}, {3, -1}}, uv[3][2] = {{0, 1}, {0, -1}, {2, 1}};
@@ -507,6 +521,8 @@ struct Game {
         c->PSSetSamplers(0, 4, samplers);
         c->Draw(3, 0);
         c->PSSetShaderResources(0, 4, none);
+        if (effectAt == 2)
+            effect(briSrv.Get());
         // YEBIS's constants (one buffer, mapped again for each of its draws).
         const float yeb[36] = {1, 1, 1, 1,                                      // modulate
                                0.768f, 0.0286f, 0.0029f, 0, 0.0085f, 0.789f, 0.0029f, 0, 0.0085f, 0.0286f, 0.763f, 0,
@@ -519,15 +535,20 @@ struct Game {
         target(yinRtv.Get(), W, H);
         c->VSSetShader(g->uvFirstVs.Get(), nullptr, 0);
         c->PSSetShader(g->inputPs.Get(), nullptr, 0);
-        ID3D11ShaderResourceView* in2[2] = {resSrv.Get(), briSrv.Get()};
+        ID3D11ShaderResourceView* in2[2] = {resSrv.Get(), effectAt == 2 ? extSrv.Get() : briSrv.Get()};
         c->PSSetShaderResources(0, 2, in2);
         c->Draw(3, 0);
         c->PSSetShaderResources(0, 4, none);
+        ID3D11ShaderResourceView* yinOut = yinSrv.Get();
+        if (effectAt == 1) {
+            effect(yinSrv.Get());
+            yinOut = extSrv.Get();
+        }
         // The glare: a bright pass at half size, a blur across and down (its own buffer at b2).
         c->VSSetShader(g->fullVs.Get(), nullptr, 0);
         target(glareRtv[0].Get(), W / 2, H / 2);
         c->PSSetShader(g->downPs.Get(), nullptr, 0);
-        c->PSSetShaderResources(0, 1, yinSrv.GetAddressOf());
+        c->PSSetShaderResources(0, 1, &yinOut);
         c->Draw(3, 0);
         c->PSSetShaderResources(0, 4, none);
         for (int pass = 0; pass < 2; ++pass) {
@@ -550,7 +571,7 @@ struct Game {
         c->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
         c->VSSetShader(g->vb5Vs.Get(), nullptr, 0);
         c->PSSetShader(g->tonePs.Get(), nullptr, 0);
-        ID3D11ShaderResourceView* in4[4] = {yinSrv.Get(), glareSrv[0].Get(), g->exposureSrv.Get(), g->ditherSrv.Get()};
+        ID3D11ShaderResourceView* in4[4] = {yinOut, glareSrv[0].Get(), g->exposureSrv.Get(), g->ditherSrv.Get()};
         c->PSSetShaderResources(0, 4, in4);
         c->DrawIndexed(3, 0, 0);
         c->PSSetShaderResources(0, 4, none);
@@ -569,6 +590,17 @@ struct Game {
         c->IASetInputLayout(nullptr);
         ID3D11Buffer* noVb = nullptr;
         c->IASetVertexBuffers(0, 1, &noVb, &stride5, &offset);
+    }
+    // The effect from `in` into ext (a full-screen pass of the eye's size, SV_Position then TEXCOORD0).
+    void effect(ID3D11ShaderResourceView* in) {
+        ID3D11DeviceContext* c = g->c;
+        ID3D11ShaderResourceView* none[4] = {};
+        target(extRtv.Get(), W, H);
+        c->VSSetShader(g->fullVs.Get(), nullptr, 0);
+        c->PSSetShader(g->effectPs.Get(), nullptr, 0);
+        c->PSSetShaderResources(0, 1, &in);
+        c->Draw(3, 0);
+        c->PSSetShaderResources(0, 4, none);
     }
     int image() const { return frames % 3; }
     void frame() {
@@ -1028,6 +1060,45 @@ int SIM_QVFR_TEST_MAIN() {
               has(log8, "[at the session's end]"),
           "a clean ini: the health line (at the session's end; also every 600 frames and at scene frame 600)");
     check(!has(log8, "an exception in") && !has(log8, "QVFR given up"), "a clean ini: no exception, nothing given up");
+
+    // 9-10. (issue 126) Another setup's extra per-pixel effect in the post, a clean [mod_ac]: 9 between YEBIS's input
+    // pass and the tone pass (an extra pass); 10 between the brightness and the input pass, YEBIS's input known by its
+    // shader (the reporter's chain: the effect takes the input's place, the known input copy is the extra pass). Each
+    // chain found by structure, proven by its replay check (the effect replayed in order), then shown.
+    for (int variant = 1; variant <= 2; ++variant) {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        if (variant == 2) {
+            const std::wstring input = L"input=" + std::wstring(gpu.names[2].begin(), gpu.names[2].end());
+            WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", input.c_str(), ini.c_str());
+        }
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.effectAt = variant;
+        composed = refused = 0;
+        check(session(gx), "the extra effect's session: its targets");
+        run(gx, 200);
+        a->session_destroyed();
+        const std::string logx = log_text().substr(logStartX);
+        const std::string chain = line_of(logx, "W4 chain (session");
+        const std::string proven = line_of(logx, "found by structure PROVEN");
+        std::printf("%s\n%s\n%s\n", chain.c_str(), proven.c_str(), line_of(logx, "W4 replay check (frame").c_str());
+        const char* name = variant == 1 ? "an effect after the input pass" : "an effect before the known input pass";
+        std::snprintf(what, sizeof(what), "%s: the chain with one extra pass (%s layout), by structure", name,
+                      variant == 1 ? "its SV_Position+TEXCOORD0" : "YEBIS's input copy's TEXCOORD0..+SV_Position");
+        check(chain.find(" -> extra ") != std::string::npos &&
+                  chain.find(variant == 1 ? "(input t0, SV_Position+TEXCOORD0 layout) -> tone "
+                                          : "by structure (input t1, TEXCOORD0..+SV_Position layout) -> tone ") !=
+                      std::string::npos &&
+                  chain.find("a pass found by STRUCTURE") != std::string::npos,
+              what);
+        std::snprintf(what, sizeof(what), "%s: the replay check proves it (no FAIL), %d of 200 frames composed", name,
+                      composed);
+        check(!proven.empty() && proven != "(none)" && !has(logx, "-> FAIL (") && composed >= 195, what);
+        const std::string health = line_of(logx, "ac mvr: health (session ");
+        std::printf("%s\n", health.c_str());
+        check(!has(logx, "a third per-pixel pass") && !has(logx, "an exception in"),
+              "the extra effect: no near miss, no exception");
+    }
     DeleteFileW(ini.c_str());
     return test_result();
 }
