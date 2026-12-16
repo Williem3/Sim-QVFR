@@ -1189,6 +1189,25 @@ bool service_checks() {
     check(colour && depth && mv::count(mv::kRoomTextures) == 2 && colour->GetDesc().DepthOrArraySize == 1 &&
               depth->GetDesc().DepthOrArraySize == 1,
           "service: the atlas colour and depth made with a room slice; their GetDesc answers one layer");
+    {  // Our own textures (the compositor's outer copy: an atlas-size colour texture) never become room textures
+        const D3D12_RESOURCE_DESC od = colour->GetDesc();
+        const uint64_t rooms0 = mv::count(mv::kRoomTextures);
+        ComPtr<ID3D12Resource> ours, game;
+        {
+            const mv::OwnScope own;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(&ours));
+        }
+        const bool oursNot = ours && mv::count(mv::kRoomTextures) == rooms0;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&game));
+        const bool gameRoom = game && mv::count(mv::kRoomTextures) == rooms0 + 1;
+        std::printf("d3d12 multiview gate F1b own textures: ours_room=%d -> %s\n", oursNot ? 0 : 1,
+                    oursNot ? "PASS" : "CHECK (our texture became a room)");
+        std::printf("d3d12 multiview gate F1b own textures control: the same texture made by the game, room=%d -> %s\n",
+                    gameRoom ? 1 : 0, gameRoom ? "FAIL as it must" : "CHECK (not a room)");
+        check(oursNot && gameRoom, "service: a texture made in our own scope is never a room texture (the game's is)");
+    }
 
     const float verts[8] = {-0.5f, -0.5f, -0.5f, 0.0f, 0.0f, -0.5f, 0.0f, 0.0f};
     const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,

@@ -650,6 +650,10 @@ struct PassTally {
     uint32_t noTail = 0;       // a table to remake in a heap without our tail (a library's own: NGX's, a UI's)
     uint32_t unboundedUav = 0;  // a bound table with an unbounded range of UAVs (may write anything)
     uint32_t atlasOther = 0;    // an atlas-size texture that isn't a room texture read (eye layout: wrong in slice 1)
+    uint32_t dummyUav = 0;      // ... of the other UAVs: null views or 1x1 textures (a dummy binding)
+    const void* otherUavRes = nullptr;  // the first other UAV's resource and size (the log names it)
+    uint64_t otherUavW = 0;
+    uint32_t otherUavH = 0;
     bool directHeap = false;    // its root signature lets the shaders index the heap themselves
     bool rootUav = false;      // a root UAV (a buffer written)
     bool otherTarget = false;  // a render target or depth that isn't a room texture

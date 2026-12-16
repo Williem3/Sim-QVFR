@@ -10,6 +10,7 @@
 #include <d3dcompiler.h>
 #include <wincodec.h>
 
+#include "../engine/d3d12_multiview.h"
 #include "../log.h"
 #include "../probe/d3d11_capture.h"  // write_png_bgra
 #include "compose_shader.h"
@@ -255,6 +256,8 @@ bool QuadCompositor::capture_outer(ID3D12Resource* appImage) {
         D3D12_RESOURCE_DESC outerDesc = desc;
         outerDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
         outer_.Reset();
+        const mv12::OwnScope
+            own;  // (an eye-atlas-size texture of ours: never a room texture of the multi-view service)
         if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &outerDesc,
                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&outer_)))) {
             log_line("compositor: outer texture creation failed");

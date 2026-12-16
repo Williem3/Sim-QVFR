@@ -135,6 +135,16 @@ void set_touch(bool rooms, bool root);
 // only, when it asks for one).
 void set_stages(uint32_t stages, bool debugImage);
 bool running();  // the hooks are in
+// Our own D3D12 work outside the service (the compositor's textures): never a room texture, never hooked work. While
+// one lives on this thread the service passes creations and calls through as asked.
+void own_begin();
+void own_end();
+struct OwnScope {
+    OwnScope() { own_begin(); }
+    ~OwnScope() { own_end(); }
+    OwnScope(const OwnScope&) = delete;
+    OwnScope& operator=(const OwnScope&) = delete;
+};
 // Whether the focus views are complete enough to show (the coverage gate, frame()): false while the stereo passes'
 // draws still wait for twins; debug_image answers nothing then, and the eyes go out without focus views.
 bool focus_ready();

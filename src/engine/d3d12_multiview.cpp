@@ -2168,6 +2168,14 @@ std::unordered_map<ID3D12PipelineState*, std::array<uint32_t, 3>> computeThreads
 void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     if (!object || ownCalls || !(opts.stages & kStagePost)) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
+    {  // (the logs name a compute pipeline by its CS, however it was made: a stream's or a library's too)
+        uint64_t h = 14695981039346656037ull;
+        const auto* p = static_cast<const uint8_t*>(cs.pShaderBytecode);
+        for (size_t i = 0; p && i < cs.BytecodeLength; ++i) h = (h ^ p[i]) * 1099511628211ull;
+        AcquireSRWLockExclusive(&vsHashLock);
+        vsHashes[pso] = {h, 0};
+        ReleaseSRWLockExclusive(&vsHashLock);
+    }
     uint32_t n[3] = {};
     const bool known = psv_numthreads(cs.pShaderBytecode, cs.BytecodeLength, n);
     AcquireSRWLockExclusive(&threadsLock);
@@ -4560,19 +4568,28 @@ bool resample_veil(List* l, ListState& s, const ViewRec& rec, const Geometry& g,
 }
 
 void note_post(ID3D12PipelineState* pso, bool dispatch, const char* why, const PassTally& t, const UINT (&groups)[3]) {
-    const uint64_t key = reinterpret_cast<uint64_t>(pso) * 1099511628211ull ^ reinterpret_cast<uint64_t>(why);
-    AcquireSRWLockExclusive(&post.sayLock);
-    const bool first = post.said.size() < 256 && post.said.insert(key).second;
-    ReleaseSRWLockExclusive(&post.sayLock);
-    if (!first) return;
     std::pair<uint64_t, uint64_t> h{};
     AcquireSRWLockShared(&vsHashLock);
     if (const auto it = vsHashes.find(pso); it != vsHashes.end()) h = it->second;
     ReleaseSRWLockShared(&vsHashLock);
+    // (by its shaders, so a pipeline the game makes again is one line; the pointer only when no hash is known; the
+    // groups too: one pipeline's dispatches over different grids are different passes)
+    const uint64_t who = h.first || h.second ? h.first * 31 + h.second : reinterpret_cast<uint64_t>(pso);
+    const uint64_t key = (who * 1099511628211ull ^ reinterpret_cast<uint64_t>(why)) * 1099511628211ull ^
+                         (dispatch ? (uint64_t(groups[0]) << 32 | uint64_t(groups[1]) << 16 | groups[2]) : 0);
+    AcquireSRWLockExclusive(&post.sayLock);
+    const bool first = post.said.size() < 1024 && post.said.insert(key).second;
+    ReleaseSRWLockExclusive(&post.sayLock);
+    if (!first) return;
+    char other[96] = "";
+    if (t.otherUav)
+        std::snprintf(other, sizeof(other), "; other UAV %p %llux%u%s", t.otherUavRes,
+                      static_cast<unsigned long long>(t.otherUavW), t.otherUavH,
+                      t.dummyUav == t.otherUav ? " (all null or 1x1: dummies)" : "");
     logf(
         "d3d12 multiview: post: pipeline %p %016llx %016llx %s%s: %s (tables: room SRV %u, room UAV %u, veils %u, "
         "hand-backs %u, other SRV %u (atlas-size %u), other UAV %u, not recorded %u, unbounded %u (UAV %u); root UAV "
-        "%s; heap indexed %s; targets: room %s, room depth %s, other %s)",
+        "%s; heap indexed %s; targets: room %s, room depth %s, other %s%s)",
         static_cast<void*>(pso), static_cast<unsigned long long>(h.first), static_cast<unsigned long long>(h.second),
         dispatch ? "dispatch " : "full-screen draw",
         dispatch
@@ -4580,7 +4597,7 @@ void note_post(ID3D12PipelineState* pso, bool dispatch, const char* why, const P
             : "",
         why, t.roomSrv, t.roomUav, t.veils, t.hands, t.otherSrv, t.atlasOther, t.otherUav, t.unrecorded, t.unbounded,
         t.unboundedUav, t.rootUav ? "yes" : "no", t.directHeap ? "yes" : "no", t.roomTarget ? "yes" : "no",
-        t.roomDepth ? "yes" : "no", t.otherTarget ? "yes" : "no");
+        t.roomDepth ? "yes" : "no", t.otherTarget ? "yes" : "no", other);
 }
 
 // Slice 1's SRV of a room texture: the game's view as slice 1's while its record is current and fits the live texture;
@@ -5410,6 +5427,12 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                 }
             } else if (rec.kind == 2) {
                 ++t.otherUav;
+                if (!rec.resource || (rec.w <= 1 && rec.h <= 1)) ++t.dummyUav;
+                if (t.otherUav == 1) {
+                    t.otherUavRes = rec.resource;
+                    t.otherUavW = rec.w;
+                    t.otherUavH = rec.h;
+                }
             }
         }
         if (swap) {
@@ -6505,7 +6528,13 @@ void post_frame() {
     post.single = {};
     ReleaseSRWLockExclusive(&post.singleLock);
     if (hold) bump(kPostHeld);
-    if (post.held.exchange(hold) != hold && say(kSayHold, 48)) {
+    const bool heldChanged = post.held.exchange(hold) != hold;
+    if (heldChanged) {  // (each held transition: the pass lines logged again, so the log shows the passes of each phase)
+        AcquireSRWLockExclusive(&post.sayLock);
+        post.said.clear();
+        ReleaseSRWLockExclusive(&post.sayLock);
+    }
+    if (heldChanged && say(kSayHold, 48)) {
         if (hold) {
             std::string why;
             for (int i = 0; i < kTransients; ++i)
@@ -7395,6 +7424,12 @@ uint32_t heap_tail(ID3D12DescriptorHeap* heap) {
     return tail;
 }
 
+void own_begin() {
+    ++ownCalls;
+}
+void own_end() {
+    --ownCalls;
+}
 bool running() {
     return hooked.load();
 }
