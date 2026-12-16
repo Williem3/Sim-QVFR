@@ -325,7 +325,21 @@ pass and switches them in. What each side does:
   process's video memory use plus it stays under that share of its OS budget (else the texture as the game asked, or
   the core's left out: `memory: <what> (N MB) not made: ...` once per kind); a frame past it, or the OS lowering the
   budget under the use, turns the focus views and stages off for the session (`memory: over the guard (U of B MB,
-  guard G%): focus views and stages off for the session`; rooms already made stay). Assumes the post reads by pixel position or by
+  guard G%): focus views and stages off for the session`; rooms already made stay).
+  **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
+  the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
+  F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded
+  as the eyes are`). **Slice 1's freshness:** each room texture's slice 0 and slice 1 last writes are followed from what
+  D3D12 shows (draws into its targets, its UAVs in a dispatch's tables, copies, resolves and clears into it, and the
+  UAV state entered and left while work the core can't read ran: an unseen writer such as NGX). A doubled or final pass
+  that reads a room whose slice 1 is behind gets it filled first from its lineage (copied from the room made readable
+  as the unseen writer's window opened, or resolved from a multisampled room a kept-single pass read): `post: room P
+  slice 1 filled from Q (copy|resolve): ...`; with none the focus image is held (`post: chain: <pass> reads room P (fmt
+  F): slice 1 stale: slice 0 last written by <writer> kept single: <why>; not filled: <why>` / `... fresh`), the debug
+  source after 30 frames. `[experiment] ace_multiview_check=1` (off by default): at each phase change and every 5 s a
+  small readback of the focus image and the eye over the box edge, logged as `check: focus vs eye at the box edge:
+  luma focus A eye B (ratio R) ...` and `check: tonemap input slice 1: mean ...`; 3 checks in a row outside 0.9-1.1
+  hold the focus image (`check: THE FOCUS IMAGE DOESN'T MATCH THE EYE: ...`) until one matches. Assumes the post reads by pixel position or by
   the atlas's UV (a pass that reads its own eye's constants by x sees the left eye's in the right focus view when that
   view sits left of the eye split). `SQVFR_MV12_STAGE_PER_EYE`: each draw (or `ExecuteIndirect`) outside a stereo pass
   into room targets with one viewport over exactly one eye (transparents, OIT, particles, mirrors: drawn once per eye)

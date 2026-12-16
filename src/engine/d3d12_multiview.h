@@ -88,6 +88,10 @@ struct Options {
     // process's usage plus it stays under this share of its budget (else the texture as the game asked, or ours left
     // out); a frame past it (or the OS lowering the budget under the usage) fails safe for the session.
     uint32_t vramGuardPercent = 85;
+    // The check ([experiment] ace_multiview_check, off by default): at each focus image phase change and every 5 s, a
+    // small readback of the focus image and the eye over the box edge (and the tonemap input's slices), logged; the
+    // focus image held while their luma disagrees for 3 checks in a row.
+    bool check = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -182,6 +186,9 @@ bool post_on();  // stage 1 not held off (the adapter, a failed slice probe)
 // Safe validation (Options::validate): our calls checked and refused so far; set_validate for the tests.
 void validate_counts(uint64_t& checked, uint64_t& refusedCalls);
 void set_validate(bool on);
+// The check (Options::check): on for the tests; its last verdict (the box edge's mean luma, focus and eye; held).
+void set_check(bool on);
+bool check_last(double& focus, double& eye, double& ratio, bool& held);
 // The slice probes read so far and the last one's counts (words of slice 0 our dispatch changed, of slice 1 that differ
 // from slice 0); probe_now: the next doubled dispatch probed (the tests).
 void probe_last(uint32_t& done, uint32_t& slice0Changed, uint32_t& slice1Differs);

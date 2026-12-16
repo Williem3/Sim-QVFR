@@ -1038,6 +1038,78 @@ inline bool slice_transition(SliceWrites& w, uint64_t seq, D3D12_RESOURCE_STATES
     }
     return false;
 }
+// ---- the check ([experiment] ace_multiview_check): readbacks of the focus image and the eye, judged on the CPU ----
+// A texel's colour as its bytes hold it (display-encoded bytes stay encoded: the focus and the eye compared as stored)
+// and its size; 0: a format the check doesn't read.
+inline float half_float(uint16_t h) {
+    const uint32_t e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 0    ? std::ldexp(static_cast<float>(m), -24)
+                    : e == 31 ? 65504.0f
+                              : std::ldexp(static_cast<float>(m | 1024), static_cast<int>(e) - 25);
+    return h & 0x8000 ? -v : v;
+}
+inline float small_float(uint32_t bits, uint32_t mantissa) {  // R11G11B10's unsigned 6- and 5-bit mantissas
+    const uint32_t e = bits >> mantissa, m = bits & ((1u << mantissa) - 1);
+    if (e == 31) return 65000.0f;
+    return e == 0 ? std::ldexp(static_cast<float>(m), -14 - static_cast<int>(mantissa))
+                  : std::ldexp(static_cast<float>(m | (1u << mantissa)),
+                               static_cast<int>(e) - 15 - static_cast<int>(mantissa));
+}
+inline uint32_t texel_rgb(DXGI_FORMAT f, const uint8_t* p, float (&rgb)[3]) {
+    switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            for (int c = 0; c < 3; ++c) rgb[c] = p[c] / 255.0f;
+            return 4;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            for (int c = 0; c < 3; ++c) rgb[c] = p[2 - c] / 255.0f;
+            return 4;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: {
+            uint32_t v;
+            std::memcpy(&v, p, 4);
+            for (int c = 0; c < 3; ++c) rgb[c] = ((v >> (10 * c)) & 1023) / 1023.0f;
+            return 4;
+        }
+        case DXGI_FORMAT_R11G11B10_FLOAT: {
+            uint32_t v;
+            std::memcpy(&v, p, 4);
+            rgb[0] = small_float(v & 2047, 6);
+            rgb[1] = small_float((v >> 11) & 2047, 6);
+            rgb[2] = small_float(v >> 22, 5);
+            return 4;
+        }
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: {
+            uint16_t h[3];
+            std::memcpy(h, p, 6);
+            for (int c = 0; c < 3; ++c) rgb[c] = half_float(h[c]);
+            return 8;
+        }
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+            std::memcpy(rgb, p, 12);
+            return 16;
+        default:
+            return 0;
+    }
+}
+inline float luma(const float (&rgb)[3]) {
+    return 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+}
+// The check's verdict on the focus against the eye at the box edge: their mean luma's ratio within 0.9-1.1 (both near
+// black, under 0.02: no verdict, in range). `bad` counts checks out of range in a row; past `most` the focus image is
+// held (true).
+inline bool check_ratio(double focus, double eye, double& ratio, uint32_t& bad, uint32_t most) {
+    ratio = eye > 1e-6 ? focus / eye : (focus > 1e-6 ? 99.0 : 1.0);
+    const bool dark = focus < 0.02 && eye < 0.02;
+    bad = dark || (ratio >= 0.9 && ratio <= 1.1) ? 0 : bad + 1;
+    return bad >= most;
+}
+
 // How a stale slice 1 is filled from its lineage's slice 1 just before a pass reads it: a multisampled source resolved
 // into a single-sample room, a source of the same samples copied; formats that resolve or copy into each other only.
 enum class SliceFill { kNone, kResolve, kCopy };

@@ -611,6 +611,22 @@ void post_logic_checks() {
               "freshness: an unseen writer told from a state round trip; kept-single writes leave slice 1 stale; fills "
               "by copy or resolve only");
     }
+    // The check's verdict: three checks in a row with the focus's luma off the eye's by more than 10% hold the focus
+    // image (a milky or dark focus); two don't; one in range clears it.
+    {
+        uint32_t bad = 0;
+        double ratio = 0;
+        const bool two = !mv::check_ratio(0.30, 0.50, ratio, bad, 3) && !mv::check_ratio(0.30, 0.50, ratio, bad, 3);
+        const bool third = mv::check_ratio(0.30, 0.50, ratio, bad, 3);
+        const bool clears = !mv::check_ratio(0.49, 0.50, ratio, bad, 3) && bad == 0;
+        const bool darkOk = !mv::check_ratio(0.001, 0.01, ratio, bad, 1);
+        std::printf("d3d12 multiview gate F1b check logic: two_kept=%d clears=%d dark_no_verdict=%d -> %s\n", two,
+                    clears, darkOk, two && clears && darkOk ? "PASS" : "CHECK (see above)");
+        std::printf(
+            "d3d12 multiview gate F1b check logic control: a focus at 0.6 of the eye three times, held=%d -> %s\n",
+            third, third ? "FAIL as it must" : "CHECK (not held)");
+        check(two && third && clears && darkOk, "check: the focus held after 3 mismatched checks in a row, not before");
+    }
 }
 
 // ---- F1b stage 3 (DLSS per focus view): the pure parts ----
@@ -2728,6 +2744,21 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                   "final pass: the draw into the submitted image made again into our texture (the focus image its "
                   "slice-1 content, sRGB as the game's view writes it), the game's image untouched, no debug layer "
                   "error");
+            // The check ([experiment] ace_multiview_check): the focus image against the eye at the box edge, read back
+            // after the final pass's list ran (never a stall), judged a frame on.
+            {
+                mv::set_check(true);
+                tonemap();
+                mv::frame_from(g, 1.0, 0);
+                double cf = 0, ce = 0, ratio = 0;
+                bool checkHeld = false;
+                const bool read = mv::check_last(cf, ce, ratio, checkHeld);
+                const bool checkOk = read && ratio >= 0.9 && ratio <= 1.1 && !checkHeld && errors("check") == 0;
+                std::printf("d3d12 multiview gate F1b check: read=%d focus=%.3f eye=%.3f ratio=%.2f held=%d -> %s\n",
+                            read ? 1 : 0, cf, ce, ratio, checkHeld ? 1 : 0, checkOk ? "PASS" : "CHECK (see above)");
+                check(checkOk, "check: the focus image's box edge read back and matched against the eye's");
+                mv::set_check(false);
+            }
             // The fallback: no final pass (the image not submitted), only HDR intermediates doubled: held for 29 frames
             // (control), the debug source from the 30th; the final pass back takes over.
             mv::submitted(nullptr, 0);

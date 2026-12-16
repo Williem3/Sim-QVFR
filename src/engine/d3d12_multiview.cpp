@@ -2555,8 +2555,10 @@ struct PostPlan {
     UINT outputMip = 0;      // the output view's mip (a dispatch's UAV; the slice probe reads mip 0 only)
     bool perEyeMay = false;  // kept single as a scene draw, not a post: stage 2 may take it
     uint32_t slot = 0;
-    // The final pass: drawn again into our texture (its RTV ours), never into the game's target.
+    // The final pass: drawn again into our texture (its RTV ours), never into the game's target; the room it reads
+    // (the most colour-like: the tonemap input, for the check).
     ID3D12Resource* ours = nullptr;
+    ID3D12Resource* input = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE oursRtv{};
 };
 // What became of a draw or dispatch at stage 1.
@@ -4214,6 +4216,26 @@ struct Post {
     // frames in a row with one (the debug source after kFallbackFrames).
     std::atomic<uint32_t> stale{0};
     uint32_t staleRun = 0;  // (frame() only)
+    // The check (opts.check): one readback in flight (stamped as a probe is), its regions (groups: 0 the focus image's
+    // box edge, 1 the eye's, 2 inside the box (focus), 3 the eye's same region, 4 the tonemap input's slice 1 there,
+    // 5 its slice 0), and the verdict's run.
+    struct CheckRegion {
+        uint64_t offset = 0;
+        uint32_t w = 0, h = 0, pitch = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        int group = 0;
+    };
+    std::shared_ptr<Probe> check;     // (under lock)
+    ComPtr<ID3D12Resource> checkBuf;  // (under lock)
+    uint64_t checkBufBytes = 0;
+    CheckRegion regions[16];  // (under lock)
+    uint32_t nRegions = 0;
+    std::atomic<bool> checkDue{true}, checkHold{false};
+    uint64_t checkTick = 0;  // (frame() only)
+    uint32_t checkBad = 0;
+    double lastInMean = -1, lastInMax = -1;
+    double lastFocus = -1, lastEye = -1, lastRatio = 0;  // (under lock: check_last)
+    uint32_t checksDone = 0;
 };
 Post post;
 constexpr uint32_t kFallbackFrames = 30;
@@ -5242,6 +5264,7 @@ void probe_after(List* l, ListState& s, const PostPlan& plan, std::shared_ptr<Pr
 void drop_probe(const std::shared_ptr<Probe>& p) {
     std::lock_guard<std::mutex> lock(post.lock);
     if (post.probe == p) post.probe.reset();
+    if (post.check == p) post.check.reset();
 }
 
 // Each frame: a probe whose list has run, read and judged.
@@ -5578,6 +5601,9 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     }
     if (finalPass) {  // (no room output: the focus image is our texture, copied after the draw)
         plan.slot = frameSlot.load(std::memory_order_acquire);
+        for (uint32_t i = 0; i < nRoomRead; ++i)
+            if (!plan.input || colour_rank(roomReadFormat[i]) > colour_rank(real_desc(plan.input).Format))
+                plan.input = roomRead[i];
         return true;
     }
     post.doubled.fetch_add(1, std::memory_order_relaxed);
@@ -5632,6 +5658,139 @@ void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
 }
 
 // ---- the final pass: the draw that writes the image submitted to OpenXR, made again into a texture of ours ----
+
+// The check (opts.check): on the final pass's list, after it, small copies into a readback buffer of the box edge and a
+// band inside the box from our texture (eye 0's focus view) and from the submitted image (eye 0's box), and the same
+// band of the tonemap input's two slices. Judged by check_frame once the list has run: never a stall.
+void check_record(List* l, ListState& s, const PostPlan& plan) {
+    if (!post.checkDue.load(std::memory_order_relaxed) || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !plan.ours)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(post.lock);
+        if (post.check) return;  // (one in flight)
+    }
+    Geometry g;
+    AcquireSRWLockShared(&geometryLock);
+    g = slotGeometry[plan.slot % kFrames];
+    ReleaseSRWLockShared(&geometryLock);
+    SubmittedLayout lay;
+    if (!g.focusW || !g.focusH || !g.eyeW || !submitted_layout(s.finalTarget.resource, lay) || !lay.on[0]) return;
+    struct Want {
+        ID3D12Resource* r;
+        UINT sub;
+        D3D12_BOX box;
+        int group;
+    };
+    std::vector<Want> want;
+    const UINT fw = g.focusW, fh = g.focusH, b = std::max(2u, fw / 32), bh = std::max(2u, fh / 32);
+    auto strips = [&](ID3D12Resource* r, UINT sub, UINT x0, UINT y0, UINT x1, UINT y1, UINT bx, UINT by, int group) {
+        if (x1 <= x0 + 2 * bx || y1 <= y0 + 2 * by) return;
+        want.push_back({r, sub, {x0, y0, 0, x1, y0 + by, 1}, group});
+        want.push_back({r, sub, {x0, y1 - by, 0, x1, y1, 1}, group});
+        want.push_back({r, sub, {x0, y0 + by, 0, x0 + bx, y1 - by, 1}, group});
+        want.push_back({r, sub, {x1 - bx, y0 + by, 0, x1, y1 - by, 1}, group});
+    };
+    auto band = [&](ID3D12Resource* r, UINT sub, UINT x0, UINT y0, UINT x1, UINT y1, UINT by, int group) {
+        const UINT mid = (y0 + y1) / 2;
+        if (x1 > x0 && y1 > y0 + by) want.push_back({r, sub, {x0, mid - by / 2, 0, x1, mid - by / 2 + by, 1}, group});
+    };
+    strips(plan.ours, 0, 0, 0, fw, fh, b, bh, 0);
+    band(plan.ours, 0, 0, 0, fw, fh, bh, 2);
+    // Eye 0's box on the submitted image (its view's rect), and in the atlas (the tonemap input's slice 0).
+    const double bx = g.box, by = g.boxY > 0 ? g.boxY : g.box, cx = g.centre[0][0], cy = g.centre[0][1];
+    auto rect = [&](double ox, double oy, double w, double h, UINT maxW, UINT maxH, UINT(&out)[4]) {
+        out[0] = static_cast<UINT>(std::clamp(ox + (cx - bx + 1) / 2 * w, 0.0, double(maxW)));
+        out[2] = static_cast<UINT>(std::clamp(ox + (cx + bx + 1) / 2 * w, 0.0, double(maxW)));
+        out[1] = static_cast<UINT>(std::clamp(oy + (1 - (cy + by)) / 2 * h, 0.0, double(maxH)));
+        out[3] = static_cast<UINT>(std::clamp(oy + (1 - (cy - by)) / 2 * h, 0.0, double(maxH)));
+    };
+    UINT e[4];
+    rect(lay.x[0], lay.y[0], lay.w[0], lay.h[0], static_cast<UINT>(s.finalTarget.w), s.finalTarget.h, e);
+    const UINT ebx = std::max(1u, b * (e[2] - e[0]) / fw), eby = std::max(1u, bh * (e[3] - e[1]) / fh);
+    strips(s.finalTarget.resource, 0, e[0], e[1], e[2], e[3], ebx, eby, 1);
+    band(s.finalTarget.resource, 0, e[0], e[1], e[2], e[3], eby, 3);
+    // The tonemap input (the room the final pass read): slice 1's band in the focus view, slice 0's in the eye's box.
+    Room in{};
+    D3D12_RESOURCE_STATES inState{};
+    const bool input = plan.input && room_of(plan.input, &in) && in.samples == 1 &&
+                       (state_in_list(s, plan.input, 0, inState) || closed_state(plan.input, 0, inState)) &&
+                       !write_state(inState);
+    if (input) {
+        UINT a[4];
+        rect(0, 0, g.eyeW, g.eyeH, g.eyeW, g.eyeH, a);
+        band(plan.input, subresource(0, 1, 0, in.mips, 2), 0, 0, fw, fh, bh, 4);
+        band(plan.input, 0, a[0], a[1], a[2], a[3], std::max(1u, bh * (a[3] - a[1]) / fh), 5);
+    }
+    // Their footprints in one buffer (rows 256-aligned, regions 512-aligned).
+    std::lock_guard<std::mutex> lock(post.lock);
+    post.nRegions = 0;
+    uint64_t total = 0;
+    float rgb[3];
+    const uint8_t zero[16] = {};
+    std::vector<const Want*> used;  // (each region's source)
+    for (const Want& w : want) {
+        if (post.nRegions == 16) break;
+        const DXGI_FORMAT f = real_desc(w.r).Format;
+        const uint32_t bpp = texel_rgb(f, zero, rgb);
+        if (!bpp) continue;
+        used.push_back(&w);
+        Post::CheckRegion& c = post.regions[post.nRegions++];
+        c.w = w.box.right - w.box.left;
+        c.h = w.box.bottom - w.box.top;
+        c.pitch = (c.w * bpp + 255) & ~255u;
+        c.offset = (total + 511) & ~511ull;
+        c.format = f;
+        c.group = w.group;
+        total = c.offset + static_cast<uint64_t>(c.pitch) * c.h;
+    }
+    if (!post.nRegions) return;
+    if (!post.checkBuf || post.checkBufBytes < total) {
+        Own own;
+        const D3D12_HEAP_PROPERTIES rb{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                               D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        ComPtr<ID3D12Resource> made;
+        if (FAILED(device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   nullptr, IID_PPV_ARGS(&made))))
+            return;
+        bury(std::move(post.checkBuf));
+        post.checkBuf = made;
+        post.checkBufBytes = total;
+    }
+    // Sources to COPY_SOURCE and back: ours and the submitted image (render targets at rest), the input's two slices.
+    std::vector<D3D12_RESOURCE_BARRIER> to, back;
+    auto move = [&](ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES from) {
+        D3D12_RESOURCE_BARRIER x{};
+        x.Transition = {r, sub, from, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        to.push_back(x);
+        std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+        back.push_back(x);
+    };
+    move(plan.ours, 0, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    move(s.finalTarget.resource, 0, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (input && inState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+        move(plan.input, 0, inState);
+        move(plan.input, subresource(0, 1, 0, in.mips, 2), inState);
+    }
+    if (!safe_barriers(kSiteProbe, to.data(), to.size())) return;
+    Own own;
+    barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
+    for (uint32_t i = 0; i < post.nRegions; ++i) {
+        const Want& w = *used[i];
+        const Post::CheckRegion& c = post.regions[i];
+        D3D12_TEXTURE_COPY_LOCATION dst{post.checkBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+            src{w.r, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        dst.PlacedFootprint = {c.offset, {c.format, c.w, c.h, 1, c.pitch}};
+        src.SubresourceIndex = w.sub;
+        l->CopyTextureRegion(&dst, 0, 0, 0, &src, &w.box);
+    }
+    barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
+    auto p = std::make_shared<Probe>();
+    p->frame = frames.load();
+    post.check = p;
+    s.probes.push_back(p);
+    post.checkDue.store(false);
+}
 
 void note_final(ID3D12PipelineState* pso, uint32_t roomSrv, const PlainRtv& target, const char* why) {
     const uint64_t key = reinterpret_cast<uint64_t>(pso) * 1099511628211ull ^ reinterpret_cast<uint64_t>(why) ^ 0x5a5a;
@@ -5742,6 +5901,7 @@ void final_end(List* l, ListState& s, const PostPlan& plan) {
         std::lock_guard<std::mutex> lock(post.finalLock);
         copyFormat = post.finalCopy;
     }
+    if (opts.check) check_record(l, s, plan);
     if (opts.debugImage) return;  // (the debug source's copies make the image then)
     if (post_fallback()) {        // (seen: the post source is back from the next frame on)
         post.finalThis.fetch_add(1, std::memory_order_relaxed);
@@ -6506,8 +6666,99 @@ void log_hook_times() {
 // pass that read an atlas-size texture outside the room (eye layout), or no doubled output the display reads as it is.
 // Then the focus image is held (the eyes go out without it) until a whole frame. Its source: last frame's last doubled
 // output of a display-referred format.
+// The check's readback once its list has run: the focus image against the eye at the box edge and inside it, the
+// tonemap input's slices; the focus image held while they disagree for 3 checks in a row.
+void check_frame() {
+    std::shared_ptr<Probe> p;
+    {
+        std::lock_guard<std::mutex> lock(post.lock);
+        p = post.check;
+    }
+    if (!p) return;
+    const int q = p->queue.load(std::memory_order_acquire);
+    if (q < 0 || q >= static_cast<int>(DescriptorRing::kQueues)) return;
+    uint64_t done[DescriptorRing::kQueues];
+    completed_values(done);
+    if (done[q] < p->value.load(std::memory_order_acquire)) return;
+    double sum[6] = {}, rgbSum[2][3] = {}, most[6] = {};
+    uint64_t n[6] = {};
+    {
+        std::lock_guard<std::mutex> lock(post.lock);
+        uint8_t* m = nullptr;
+        if (post.checkBuf && SUCCEEDED(post.checkBuf->Map(0, nullptr, reinterpret_cast<void**>(&m)))) {
+            for (uint32_t i = 0; i < post.nRegions; ++i) {
+                const Post::CheckRegion& c = post.regions[i];
+                float t[3];
+                const uint8_t zero[16] = {};
+                const uint32_t bpp = texel_rgb(c.format, zero, t);
+                for (uint32_t y = 0; y < c.h; ++y)
+                    for (uint32_t x = 0; x < c.w; ++x) {
+                        texel_rgb(c.format, m + c.offset + uint64_t(y) * c.pitch + uint64_t(x) * bpp, t);
+                        const double lum = luma(t);
+                        sum[c.group] += lum;
+                        most[c.group] = std::max(most[c.group], lum);
+                        ++n[c.group];
+                        if (c.group < 2)
+                            for (int k = 0; k < 3; ++k) rgbSum[c.group][k] += t[k];
+                    }
+            }
+            const D3D12_RANGE none{0, 0};
+            post.checkBuf->Unmap(0, &none);
+        }
+        post.check.reset();
+    }
+    double mean[6];
+    for (int g = 0; g < 6; ++g) mean[g] = n[g] ? sum[g] / n[g] : -1;
+    double ratio = 1;
+    const bool held = n[0] && n[1] && check_ratio(mean[0], mean[1], ratio, post.checkBad, 3);
+    {
+        std::lock_guard<std::mutex> lock(post.lock);
+        post.lastFocus = mean[0];
+        post.lastEye = mean[1];
+        post.lastRatio = ratio;
+        ++post.checksDone;
+    }
+    logf(
+        "d3d12 multiview: check: focus vs eye at the box edge: luma focus %.3f eye %.3f (ratio %.2f), rgb %.3f %.3f "
+        "%.3f vs %.3f %.3f %.3f; inside-box mean luma %.3f vs the eye's same region %.3f (%s)",
+        mean[0], mean[1], ratio, n[0] ? rgbSum[0][0] / n[0] : -1, n[0] ? rgbSum[0][1] / n[0] : -1,
+        n[0] ? rgbSum[0][2] / n[0] : -1, n[1] ? rgbSum[1][0] / n[1] : -1, n[1] ? rgbSum[1][1] / n[1] : -1,
+        n[1] ? rgbSum[1][2] / n[1] : -1, mean[2], mean[3], post.checkBad ? "out of 0.9-1.1" : "in range");
+    if (n[4]) {
+        const bool changed = mean[4] != post.lastInMean || most[4] != post.lastInMax;
+        logf(
+            "d3d12 multiview: check: tonemap input slice 1: mean %.4f, max %.4f, changed since last check: %s; slice 0 "
+            "same region mean %.4f",
+            mean[4], most[4],
+            post.lastInMean < 0 ? "first check"
+            : changed           ? "yes"
+                                : "no",
+            mean[5]);
+        post.lastInMean = mean[4];
+        post.lastInMax = most[4];
+    }
+    if (post.checkHold.exchange(held) != held) {
+        if (held)
+            logf(
+                "d3d12 multiview: check: THE FOCUS IMAGE DOESN'T MATCH THE EYE: luma ratio %.2f outside 0.9-1.1 for %u "
+                "checks in a row (stale, dark or encoded differently): the focus image held, the debug source after "
+                "30 frames, until it matches",
+                ratio, post.checkBad);
+        else
+            logf("d3d12 multiview: check: the focus image matches the eye again (ratio %.2f): shown", ratio);
+    }
+}
+
 void post_frame() {
     probe_frame();
+    if (opts.check) {
+        check_frame();
+        const uint64_t now = GetTickCount64();
+        if (now - post.checkTick >= 5000) {
+            post.checkTick = now;
+            post.checkDue.store(true);
+        }
+    }
     uint32_t tr[kTransients], kept = 0;
     for (int i = 0; i < kTransients; ++i) kept += tr[i] = post.transient[i].exchange(0);
     const uint32_t atlas = post.atlasOther.exchange(0), doubled = post.doubled.exchange(0);
@@ -6516,7 +6767,8 @@ void post_frame() {
     const bool noDisplay = doubled && !last && !finals;
     // (a pass read a room whose slice 1 was stale and couldn't be filled: held; kFallbackFrames in a row, no post
     // source: the debug source then, until slice 1 is fresh again)
-    const uint32_t stale = post.stale.exchange(0);
+    // (the check's verdict holds it as a stale read does)
+    const uint32_t stale = post.stale.exchange(0) + (post.checkHold.load(std::memory_order_relaxed) ? 1 : 0);
     post.staleRun = stale ? post.staleRun + 1 : 0;
     if (post.staleRun >= kFallbackFrames) {
         finals = 0;
@@ -6529,6 +6781,7 @@ void post_frame() {
     ReleaseSRWLockExclusive(&post.singleLock);
     if (hold) bump(kPostHeld);
     const bool heldChanged = post.held.exchange(hold) != hold;
+    if (heldChanged) post.checkDue.store(true);  // (a phase change: checked now)
     if (heldChanged) {  // (each held transition: the pass lines logged again, so the log shows the passes of each phase)
         AcquireSRWLockExclusive(&post.sayLock);
         post.said.clear();
@@ -6571,6 +6824,7 @@ void post_frame() {
     const FocusFrom now = focus_from(finals > 0, last != nullptr, post.framesWithout, kFallbackFrames, before);
     if (now != before) {
         post.from.store(static_cast<int>(now));
+        post.checkDue.store(true);
         if (say(kSayFrom, 64))  // (each change, up to 64: a source that comes and goes isn't logged every frame)
             logf("d3d12 multiview: post: focus image source: %s (was %s)%s", focus_from_name(now),
                  focus_from_name(before), now == FocusFrom::kDebugFallback ? ": 30 frames in a row without one" : "");
@@ -7404,6 +7658,18 @@ bool post_on() {
 void validate_counts(uint64_t& checked, uint64_t& refusedCalls) {
     checked = validated.load();
     refusedCalls = validateRefused.load();
+}
+void set_check(bool on) {
+    opts.check = on;
+    post.checkDue.store(on);
+}
+bool check_last(double& focus, double& eye, double& ratio, bool& held) {
+    std::lock_guard<std::mutex> lock(post.lock);
+    focus = post.lastFocus;
+    eye = post.lastEye;
+    ratio = post.lastRatio;
+    held = post.checkHold.load();
+    return post.checksDone > 0;
 }
 void set_validate(bool on) {
     opts.validate = on;
