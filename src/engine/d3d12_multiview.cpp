@@ -173,7 +173,9 @@ struct Room {
     DXGI_FORMAT format;
     uint32_t mips, samples;
     uint64_t generation;
+    uint64_t bytes = 0;  // both slices, as the device sizes them
 };
+std::atomic<uint64_t> roomBytes{0};  // the rooms alive, both slices
 SRWLOCK roomLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12Resource*, Room> rooms;  // under roomLock; no reference held (the sentinel drops it)
 std::atomic<uint64_t> roomGeneration{0};
@@ -564,6 +566,7 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     bool erased = false;
     AcquireSRWLockExclusive(&roomLock);
     if (const auto it = rooms.find(r); it != rooms.end() && (!generation || it->second.generation == generation)) {
+        roomBytes.fetch_sub(it->second.bytes);
         rooms.erase(it);
         erased = true;
     }
@@ -839,7 +842,8 @@ bool room_wanted(const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller) {
         return false;
     uint32_t w, h;
     eye_size(w, h);
-    if (!w || room_verdict(*reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), 2 * w, h) != RoomVerdict::kRoom)
+    if (!w || room_verdict(*reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), 2 * w, h, opts.roomsExtra) !=
+                  RoomVerdict::kRoom)
         return false;
     if (heapFlags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) {
         if (say(kSayShared, 4))
@@ -865,9 +869,18 @@ void note_room(void* object, const D3D12_RESOURCE_DESC& d, const char* how) {
     auto* r = static_cast<ID3D12Resource*>(object);
     const uint64_t generation = roomGeneration.fetch_add(1) + 1;
     // The mips as made: MipLevels 0 asks the whole chain, and every slice-1 subresource index counts them.
-    const uint32_t mips = mip_count(real_desc(r));
+    const D3D12_RESOURCE_DESC real = real_desc(r);
+    const uint32_t mips = mip_count(real);
+    uint64_t bytes = 0;
+    {
+        ComPtr<ID3D12Device> dev;
+        if (SUCCEEDED(r->GetDevice(IID_PPV_ARGS(&dev))))
+            bytes = dev->GetResourceAllocationInfo(0, 1, &real).SizeInBytes;
+    }
     AcquireSRWLockExclusive(&roomLock);
-    rooms[r] = {d.Format, mips, d.SampleDesc.Count, generation};
+    if (const auto old = rooms.find(r); old != rooms.end()) roomBytes.fetch_sub(old->second.bytes);
+    rooms[r] = {d.Format, mips, d.SampleDesc.Count, generation, bytes};
+    roomBytes.fetch_add(bytes);
     ReleaseSRWLockExclusive(&roomLock);
     if (!attach_sentinel(r, kKindRoom, generation) && say(kSayDropped, 4))
         logf("d3d12 multiview: room texture %p: its lifetime can't be followed (private data refused)", object);
@@ -2211,6 +2224,8 @@ bool ring_take(ListState& s, const std::shared_ptr<HeapRec>& heap, uint32_t n, u
     {
         std::lock_guard<std::mutex> lock(heap->ringLock);
         if (!heap->ring.alloc(n, done, at)) return false;
+        // (no ExecuteCommandLists hook: stamped now with the frame, freed kRingFrames frames on)
+        if (!opts.executeHook) heap->ring.submit(at, n, DescriptorRing::stamp_of(0, frames.load() + 1));
     }
     s.ringUses.push_back({heap, at, n});
     return true;
@@ -2889,7 +2904,7 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
     }
     // A copy from a room texture's slice 0 into another's (the game's own whole-target copies: scene colour into its
     // history or refraction source, depth into its float copy): slice 1 copied the same way, so the focus views follow.
-    if (ownCalls || !dst || !src || dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
+    if (ownCalls || !opts.sliceCopies || !dst || !src || dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
         src->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
         return;
     Room rs, rd;
@@ -3021,7 +3036,12 @@ HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_
     const bool visible = desc && (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
     UINT tail = 0;
     HRESULT hr = E_FAIL;
-    if (follow && visible && (opts.stages & kStagePost) && desc->NumDescriptors >= kGrowFrom) {
+    if (follow && visible && (opts.stages & kStagePost) && desc->NumDescriptors >= kGrowFrom && !opts.heapTail)
+        logf(
+            "d3d12 multiview: post: the game's shader-visible heap of %u descriptors made as asked (no tail of ours: "
+            "ace_multiview_heap_tail=0): its passes stay single",
+            desc->NumDescriptors);
+    if (follow && visible && (opts.stages & kStagePost) && desc->NumDescriptors >= kGrowFrom && opts.heapTail) {
         const UINT most = heap_limit(d);
         tail = most > desc->NumDescriptors ? std::min(kTailWanted, most - desc->NumDescriptors) : 0;
         if (tail >= kTailLeast) {
@@ -3070,7 +3090,14 @@ HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_
                     rec);
     ReleaseSRWLockExclusive(&descRecordLock);
     attach_sentinel(heap, kKindHeap, rec->generation);
-    if (tail) report_game_size(heap, tail);
+    if (tail && opts.heapGetDesc) {
+        report_game_size(heap, tail);
+    } else if (tail) {
+        logf(
+            "d3d12 multiview: post: the grown heap %p keeps its vtable (ace_multiview_heap_getdesc=0): it answers "
+            "GetDesc with our tail counted (%u more)",
+            static_cast<void*>(heap), tail);
+    }
     if (visible && opts.census)
         logf("d3d12 multiview: table census: a shader-visible heap of %u descriptors followed", desc->NumDescriptors);
     return hr;
@@ -4402,6 +4429,10 @@ void probe_before(List* l, ListState& s, const PostPlan& plan, std::shared_ptr<P
     made->h = h;
     made->words = static_cast<uint32_t>(rowBytes / 4);
     made->frame = frames.load();
+    if (!opts.executeHook) {  // (no submission seen: read kRingFrames frames on)
+        made->value.store(made->frame + 1);
+        made->queue.store(0);
+    }
     {
         std::lock_guard<std::mutex> lock(post.lock);
         ProbeKit& k = post.kit;
@@ -5284,12 +5315,19 @@ uint32_t askedStages = 0;  // the stages the mod asked for at early (the tests s
 bool early(const Options& o) {
     if (hooked.load()) return true;
     opts = o;
+    if (!opts.executeHook) opts.ringByFrames = true;  // (no submission seen: slots freed by frames)
     askedStages = o.stages;
+    logf(
+        "d3d12 multiview: bisect switches: heap tail %s, heap GetDesc narrowed %s, ExecuteCommandLists hook %s, "
+        "rooms for UAV and plain textures %s, slice-1 copies %s",
+        o.heapTail ? "on" : "OFF", o.heapGetDesc ? "on" : "OFF", o.executeHook ? "on" : "OFF",
+        o.roomsExtra ? "on" : "OFF (render targets and depth only)", o.sliceCopies ? "on" : "OFF");
     logf("d3d12 multiview: safe validation %s (ace_multiview_validate); heap-tail slots freed by %s",
          o.validate ? "on: each copy, resolve, view and barrier of ours checked against the real desc first, one past "
                       "it refused"
                     : "OFF",
-         o.ringByFrames ? "frames counted (ace_multiview_ring_by_frames=1)" : "a fence of ours on the game's queues");
+         opts.ringByFrames ? "frames counted (ace_multiview_ring_by_frames=1, or no ExecuteCommandLists hook)"
+                           : "a fence of ours on the game's queues");
     HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
     if (!d3d12) d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     using CreateFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -5398,7 +5436,7 @@ bool early(const Options& o) {
             vtable_hook(dev, simqvfr_slot_CreateDescriptorHeap(), &heapHook, &heapOriginal) &&
             (!(opts.stages & kStagePost) ||
              (vtable_hook(list, simqvfr_slot_ResolveSubresource(), &resolveHook, &resolveOriginal) &&
-              hook_queue(d.Get())));
+              (!opts.executeHook || hook_queue(d.Get()))));
         recording.store(tablesOk);
         logf("d3d12 multiview: tables: %s", tablesOk
                                                 ? "their hooks in (dispatches, tables, root arguments, views, heaps)"
@@ -5448,10 +5486,16 @@ void post_adapter(ID3D12Device* d) {
                   "as the game draws them)");
 }
 
+ComPtr<IDXGIAdapter3> memoryAdapter;  // (the game's adapter: its video memory each second)
 bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
     if (!hooked.load() || !d) return false;
     device = d;
     queue = q;
+    {
+        ComPtr<IDXGIFactory4> f;
+        const LUID luid = d->GetAdapterLuid();
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) f->EnumAdapterByLuid(luid, IID_PPV_ARGS(&memoryAdapter));
+    }
     AcquireSRWLockExclusive(&viewLock);
     const bool heaps = view_heaps(d);
     ReleaseSRWLockExclusive(&viewLock);
@@ -5822,6 +5866,16 @@ void frame(const Geometry& g) {
                 "their list's states (%.2f ms) on the game's threads",
                 u(v - lastViews), ms(vt - lastViewTicks), u(b - lastBarriers), ms(bt - lastBarrierTicks));
             lastViews = v, lastViewTicks = vt, lastBarriers = b, lastBarrierTicks = bt;
+        }
+        if (memoryAdapter) {  // (memory pressure: the rooms' second slices are VRAM the game didn't ask for)
+            DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
+            memoryAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
+            memoryAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared);
+            logf(
+                "d3d12 multiview: memory: the process uses %llu of %llu MB of video memory (budget), %llu MB "
+                "shared; room textures %llu MB (both slices: about half of it ours)",
+                u(local.CurrentUsage >> 20), u(local.Budget >> 20), u(shared.CurrentUsage >> 20),
+                u(roomBytes.load() >> 20));
         }
         if (opts.validate) {
             static uint64_t lastChecked = 0, lastRefused = 0, lastTicks = 0;

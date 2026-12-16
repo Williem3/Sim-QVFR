@@ -314,7 +314,12 @@ pass and switches them in. What each side does:
   real desc (subresource, box, format, flags, mips and slices); one past the resource is refused, never issued
   (`d3d12 multiview: validate: <site> refused (<why>): ...` once per site; `validate: last second N call(s) of ours
   checked (T ms), M refused`). `[experiment] ace_multiview_validate=0` turns it off; `ace_multiview_ring_by_frames=1`
-  frees the heap tail's slots by frames counted instead of a fence of the core's signalled on the game's queues. Assumes the post reads by pixel position or by
+  frees the heap tail's slots by frames counted instead of a fence of the core's signalled on the game's queues.
+  Bisect switches (each 1 by default, `0` takes that part out; `bisect switches: ...` logs them):
+  `ace_multiview_heap_tail` (the game's big shader-visible heap grown with the core's tail), `_heap_getdesc` (that
+  heap's GetDesc narrowed), `_execute_hook` (ExecuteCommandLists hooked; off implies frames counted), `_rooms_extra`
+  (rooms for UAV and plain atlas textures too; off: render targets and depth only), `_slice_copies` (the game's copies
+  between room textures made for slice 1 too). `memory: the process uses N of B MB of video memory ...` each second. Assumes the post reads by pixel position or by
   the atlas's UV (a pass that reads its own eye's constants by x sees the left eye's in the right focus view when that
   view sits left of the eye split). `SQVFR_MV12_STAGE_PER_EYE`: each draw (or `ExecuteIndirect`) outside a stereo pass
   into room targets with one viewport over exactly one eye (transparents, OIT, particles, mirrors: drawn once per eye)

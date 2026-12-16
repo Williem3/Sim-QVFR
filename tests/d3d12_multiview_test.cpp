@@ -63,6 +63,9 @@ void logic_checks() {
     x.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kRoom,
           "room: an atlas UAV texture (a compute post's) too");
+    check(mv::room_verdict(x, 4152, 1667, false) == mv::RoomVerdict::kNotTarget &&
+              mv::room_verdict(d, 4152, 1667, false) == mv::RoomVerdict::kRoom,
+          "room: ace_multiview_rooms_extra=0, render targets and depth only (a UAV atlas texture doesn't)");
     x.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
     check(mv::room_verdict(x, 4152, 1667) == mv::RoomVerdict::kNotTarget, "room: a cross-adapter texture doesn't");
     x = d;

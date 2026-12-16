@@ -72,6 +72,17 @@ struct Options {
     // (kRingFrames after their submission) instead of a fence of ours signalled on the game's queues.
     bool validate = true;
     bool ringByFrames = false;
+    // Bisect switches for what F1b added ([experiment] ace_multiview_*, each on by default; 0 takes it out):
+    // heapTail (the game's shader-visible heap grown with our tail; off, post finds no tail and stays single),
+    // heapGetDesc (that heap's GetDesc narrowed through a vtable copy; off, it answers the grown size), executeHook
+    // (ExecuteCommandLists hooked; off, slots stamped by frames as they are taken: ringByFrames implied), roomsExtra
+    // (rooms for UAV and plain atlas textures too; off, render targets and depth only), sliceCopies (the game's copies
+    // between room textures made for slice 1 too).
+    bool heapTail = true;
+    bool heapGetDesc = true;
+    bool executeHook = true;
+    bool roomsExtra = true;
+    bool sliceCopies = true;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the

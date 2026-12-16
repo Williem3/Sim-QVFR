@@ -44,9 +44,12 @@ inline bool planar_format(
 
 // A creation gets the room when it is the eye atlas (both eyes side by side: 2 x eyeW by eyeH) that the stereo passes
 // draw into: 2D, one layer, a render target or depth, no stencil plane (one layer more would move its plane's indices).
-inline RoomVerdict room_verdict(const D3D12_RESOURCE_DESC& d, uint32_t atlasW, uint32_t atlasH) {
+// extra false: render targets and depth only (as before F1b; ace_multiview_rooms_extra=0).
+inline RoomVerdict room_verdict(const D3D12_RESOURCE_DESC& d, uint32_t atlasW, uint32_t atlasH, bool extra = true) {
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return RoomVerdict::kNotTexture2D;
     if (d.Width != atlasW || d.Height != atlasH || !atlasW) return RoomVerdict::kNotAtlasSize;
+    if (!extra && !(d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+        return RoomVerdict::kNotTarget;
     // Render targets and depth, and (F1b) UAV textures and plain ones: a game's compute post writes atlas-size UAV
     // textures and copies its scene colour into plain ones (F1b run 6), so the focus views need their slice there too.
     // Any other flag (cross-adapter, video, ...) leaves it as made.

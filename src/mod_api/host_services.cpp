@@ -892,6 +892,11 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     if (const wchar_t* ini = host_ini_path(); *ini) {
         o.validate = GetPrivateProfileIntW(L"experiment", L"ace_multiview_validate", 1, ini) != 0;
         o.ringByFrames = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ring_by_frames", 0, ini) != 0;
+        o.heapTail = GetPrivateProfileIntW(L"experiment", L"ace_multiview_heap_tail", 1, ini) != 0;
+        o.heapGetDesc = GetPrivateProfileIntW(L"experiment", L"ace_multiview_heap_getdesc", 1, ini) != 0;
+        o.executeHook = GetPrivateProfileIntW(L"experiment", L"ace_multiview_execute_hook", 1, ini) != 0;
+        o.roomsExtra = GetPrivateProfileIntW(L"experiment", L"ace_multiview_rooms_extra", 1, ini) != 0;
+        o.sliceCopies = GetPrivateProfileIntW(L"experiment", L"ace_multiview_slice_copies", 1, ini) != 0;
     }
     return o;
 }
