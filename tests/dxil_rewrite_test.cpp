@@ -8,15 +8,22 @@
 //   sim_qvfr_tests dxil_rewrite_test [--hardware] [--dump-twin] [--runtime <an Agility SDK's folder>]
 //                                    [--corpus <folder of a game's .bin/.dxil containers> [--lower-valver]]
 //   sim_qvfr_tests dxil_rewrite_test --ir <container> stereo|pereye|pixel   (one shader's edited IR, or the refusal)
+//   sim_qvfr_tests dxil_rewrite_test [--hardware] --eye-corpus <folder>   (every stereo pair's eyes, the game's against
+//                                    the doubled twin's, bit for bit; --eye-pair <vs> <ps>: one pair, its child process)
 // The corpus run (local only, never a game's shaders in the repository) counts round trips, transforms and pipelines
 // made from each vertex shader, with the reasons of the refusals. The DXC folder: SIM_QVFR_DXC_DIR, else the Windows SDK's.
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <windows.h>
@@ -28,6 +35,7 @@
 #include "engine/d3d12_multiview_logic.h"
 #include "engine/dxbc_patch.h"
 #include "engine/dxil_rewrite.h"
+#include "games/ace/shader_names.h"
 #include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
@@ -1743,6 +1751,985 @@ std::string first_line(const std::string& s) {
     return l.size() > 140 ? l.substr(0, 140) : l;
 }
 
+// ---- eye equivalence: the eyes drawn by the game's pair and by its doubled twin, bit for bit ----
+//
+// One pair a child process (a shader fed made-up data may fault WARP: the pair is then counted, the run goes on). Its
+// data is deterministic: each constant buffer's dwords the shaders load as integers (cbufferLoadLegacy.i32/i16/i64)
+// small integers 0..15 (bindless indices stay in the 256 descriptors each unbounded table gets), every other dword a
+// float in [-1.2, 1.2]; each texture 8x8 (arrays, cubes, 3D as declared), floats in [0, 1] or small integers by its
+// element type; buffers small integers; vertex attributes floats, or small integers for integer elements. The game's
+// pair draws 2 instances, the twin 4 (doubled); slice 0's colour and depth (ALWAYS, written) compared per eye.
+
+// A call's arguments: "(a, b, c)" split at the top-level commas.
+std::vector<std::string> split_args(const std::string& call) {
+    std::vector<std::string> out;
+    const size_t open = call.find('(');
+    if (open == std::string::npos) return out;
+    int depth = 0;
+    size_t from = open + 1;
+    for (size_t i = open + 1; i < call.size(); ++i) {
+        const char c = call[i];
+        if (c == '(' || c == '{' || c == '[' || c == '<') {
+            ++depth;
+        } else if (c == ')' || c == '}' || c == ']' || c == '>') {
+            if (depth == 0) {
+                out.push_back(call.substr(from, i - from));
+                break;
+            }
+            --depth;
+        } else if (c == ',' && depth == 0) {
+            out.push_back(call.substr(from, i - from));
+            from = i + 1;
+        }
+    }
+    for (std::string& a : out) {
+        a.erase(0, a.find_first_not_of(' '));
+        a.erase(a.find_last_not_of(' ') + 1);
+    }
+    return out;
+}
+
+struct ResInfo {
+    int cls = 0;  // 0 SRV, 1 UAV, 2 CBV, 3 sampler
+    long long space = 0, lb = 0, size = 1;
+    int kind = 0, comp = 0, samplerKind = 0;
+    uint32_t stride = 0, cbBytes = 0;
+    int rangeId = 0;
+};
+
+struct ShaderData {
+    std::vector<ResInfo> res;
+    std::map<std::pair<long long, long long>, std::vector<int>>
+        intRows;                  // (space, lb) -> rows loaded as ints (-1: all)
+    std::vector<int> targetComp;  // per SV_Target index: component type (0 none)
+};
+
+ShaderData shader_data(const std::string& ir) {
+    ShaderData d;
+    std::map<int, std::string> md;
+    std::map<std::string, std::string> named;
+    std::vector<std::string> body;
+    size_t from = 0;
+    while (from < ir.size()) {
+        size_t to = ir.find('\n', from);
+        if (to == std::string::npos) to = ir.size();
+        const std::string l = ir.substr(from, to - from);
+        from = to + 1;
+        if (l.size() > 1 && l[0] == '!') {
+            if (std::isdigit(static_cast<unsigned char>(l[1])))
+                md[std::atoi(l.c_str() + 1)] = l;
+            else
+                named[l.substr(1, l.find(' ') - 1)] = l;
+        } else {
+            body.push_back(l);
+        }
+    }
+    const auto ep = tuple_ops(named["dx.entryPoints"]);
+    const auto entry = ep.empty() ? std::vector<std::string>{} : tuple_ops(md[ref(ep[0])]);
+    if (entry.size() != 5) return d;
+    if (const int res = ref(entry[3]); res >= 0) {
+        const auto lists = tuple_ops(md[res]);
+        for (size_t k = 0; k < lists.size() && k < 4; ++k) {
+            if (ref(lists[k]) < 0) continue;
+            int id = 0;
+            for (const std::string& r : tuple_ops(md[ref(lists[k])])) {
+                const auto t = tuple_ops(md[ref(r)]);
+                if (t.size() < 6) continue;
+                ResInfo ri;
+                ri.cls = static_cast<int>(k);
+                ri.rangeId = id++;
+                ri.space = num(t[3]);
+                ri.lb = num(t[4]);
+                ri.size = num(t[5]);
+                if (k < 2 && t.size() > 6) ri.kind = static_cast<int>(num(t[6]));
+                if (k == 2 && t.size() > 6) ri.cbBytes = static_cast<uint32_t>(num(t[6]));
+                if (k == 3 && t.size() > 6) ri.samplerKind = static_cast<int>(num(t[6]));
+                const std::string& extra = t.back();
+                if (ref(extra) >= 0) {
+                    const auto x = tuple_ops(md[ref(extra)]);
+                    for (size_t i = 0; i + 1 < x.size(); i += 2) {
+                        if (num(x[i]) == 0) ri.comp = static_cast<int>(num(x[i + 1]));
+                        if (num(x[i]) == 1) ri.stride = static_cast<uint32_t>(num(x[i + 1]));
+                    }
+                }
+                d.res.push_back(ri);
+            }
+        }
+    }
+    if (const int sig = ref(entry[2]); sig >= 0) {  // SV_Target outputs (pixel shaders)
+        const auto sigs = tuple_ops(md[sig]);
+        if (sigs.size() > 1 && ref(sigs[1]) >= 0)
+            for (const std::string& el : tuple_ops(md[ref(sigs[1])])) {
+                const auto e = tuple_ops(md[ref(el)]);
+                if (e.size() < 10 || num(e[3]) != 16) continue;
+                for (const std::string& idx : tuple_ops(md[ref(e[4])])) {
+                    const size_t i = static_cast<size_t>(num(idx));
+                    if (d.targetComp.size() <= i) d.targetComp.resize(i + 1, 0);
+                    d.targetComp[i] = static_cast<int>(num(e[2]));
+                }
+            }
+    }
+    // Constant buffer loads as integers: by handle (createHandle's range id, or createHandleFromBinding's binding).
+    std::map<std::string, std::pair<long long, long long>> cbOf;  // handle value -> (space, lb)
+    auto cb_by_range = [&](long long rangeId) -> std::pair<long long, long long> {
+        for (const ResInfo& r : d.res)
+            if (r.cls == 2 && r.rangeId == rangeId) return {r.space, r.lb};
+        return {-1, -1};
+    };
+    for (const std::string& l : body) {
+        const size_t eq = l.find(" = ");
+        const size_t pct = l.find('%');
+        if (eq == std::string::npos || pct == std::string::npos || pct > eq) continue;
+        const std::string lhs = l.substr(pct, eq - pct);
+        size_t at;
+        if ((at = l.find("@dx.op.createHandle(")) != std::string::npos) {
+            const auto a = split_args(l.substr(at));
+            if (a.size() >= 3 && num(a[1]) == 2) cbOf[lhs] = cb_by_range(num(a[2]));
+        } else if ((at = l.find("@dx.op.createHandleFromBinding(")) != std::string::npos) {
+            const size_t b = l.find("ResBind {", at);
+            if (b != std::string::npos) {
+                const auto f = split_args("(" + l.substr(b + 9, l.find('}', b) - b - 9) + ")");
+                if (f.size() == 4 && num(f[3]) == 2) cbOf[lhs] = {num(f[2]), num(f[0])};
+            }
+        } else if ((at = l.find("@dx.op.annotateHandle(")) != std::string::npos) {
+            const auto a = split_args(l.substr(at));
+            if (a.size() >= 2) {
+                const std::string h = a[1].substr(a[1].rfind(' ') + 1);
+                if (cbOf.count(h)) cbOf[lhs] = cbOf[h];
+            }
+        } else if ((at = l.find("@dx.op.cbufferLoadLegacy.i")) != std::string::npos) {
+            const auto a = split_args(l.substr(at));
+            if (a.size() < 3) continue;
+            const std::string h = a[1].substr(a[1].rfind(' ') + 1);
+            const auto it = cbOf.find(h);
+            if (it == cbOf.end()) continue;
+            const std::string row = a[2].substr(a[2].rfind(' ') + 1);
+            d.intRows[it->second].push_back(!row.empty() && row[0] == '%' ? -1 : std::atoi(row.c_str()));
+        }
+    }
+    return d;
+}
+
+uint32_t mix32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+float rnd_float(uint32_t seed, float lo, float hi) {
+    return lo + (hi - lo) * static_cast<float>(mix32(seed) & 0xffffff) / 16777215.0f;
+}
+
+DXGI_FORMAT format_of_comp(int comp) {
+    return comp == 5 || comp == 7   ? DXGI_FORMAT_R32G32B32A32_UINT
+           : comp == 4 || comp == 6 ? DXGI_FORMAT_R32G32B32A32_SINT
+                                    : DXGI_FORMAT_R32G32B32A32_FLOAT;
+}
+bool int_comp(int comp) {
+    return comp >= 4 && comp <= 7;
+}
+
+// The pair's draw: fresh resources each run (UAV writes of one never seen by the other).
+struct EyeRun {
+    std::vector<std::vector<float>> colour;  // per target: slice 0, RGBA32 bits (compared bitwise)
+    std::vector<float> depth;
+    bool ok = false;
+    std::string why;
+};
+
+constexpr UINT kEyeW = 128, kEyeH = 64;
+
+// `pad`: the view heap's slots past the tables hold views of a 1x1 texture of this value (an index past a table's
+// descriptors, e.g. a bindless index made from a float, reads it): two runs with different pads tell a pair whose
+// picture depends on such reads.
+EyeRun eye_draw(ID3D12Device* dev, ID3D12CommandQueue* queue, const std::vector<uint8_t>& vs,
+                const std::vector<uint8_t>& ps, UINT instances, uint32_t seed, float pad = 0.5f) {
+    EyeRun out;
+    const std::string vsIr = dxil::disassemble(vs.data(), vs.size()), psIr = dxil::disassemble(ps.data(), ps.size());
+    const VsBinding bv = vs_binding(vsIr);
+    const ShaderData dv = shader_data(vsIr), dp = shader_data(psIr);
+    if (!bv.ok) {
+        out.why = "vs binding: " + bv.why;
+        return out;
+    }
+    // The ranges of both shaders, one each (by class, space, lower bound).
+    std::vector<ResInfo> res;
+    std::map<std::pair<long long, long long>, std::vector<int>> intRows = dv.intRows;
+    for (const auto& [k, v] : dp.intRows) intRows[k].insert(intRows[k].end(), v.begin(), v.end());
+    for (const ShaderData* sd : {&dv, &dp})
+        for (const ResInfo& r : sd->res)
+            if (std::none_of(res.begin(), res.end(),
+                             [&](const ResInfo& h) { return h.cls == r.cls && h.space == r.space && h.lb == r.lb; }))
+                res.push_back(r);
+    std::sort(res.begin(), res.end(), [](const ResInfo& a, const ResInfo& b) {
+        return std::tie(a.cls, a.space, a.lb) < std::tie(b.cls, b.space, b.lb);
+    });
+    constexpr UINT kUnbounded = 256;
+    auto count_of = [&](const ResInfo& r) { return r.size < 0 || r.size > 1024 ? kUnbounded : UINT(r.size); };
+    std::vector<D3D12_DESCRIPTOR_RANGE1> ranges(res.size());
+    std::vector<D3D12_ROOT_PARAMETER1> params(res.size());
+    UINT viewSlots = 0, samplerSlots = 0;
+    std::vector<UINT> slotOf(res.size());
+    const D3D12_DESCRIPTOR_RANGE_TYPE types[4] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                                                  D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER};
+    for (size_t i = 0; i < res.size(); ++i) {
+        const ResInfo& r = res[i];
+        ranges[i] = {types[r.cls],
+                     r.size < 0 ? UINT_MAX : static_cast<UINT>(r.size),
+                     static_cast<UINT>(r.lb),
+                     static_cast<UINT>(r.space),
+                     D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+                     0};
+        if (r.cls != 3) ranges[i].Flags |= D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[i].DescriptorTable = {1, &ranges[i]};
+        UINT& slots = r.cls == 3 ? samplerSlots : viewSlots;
+        slotOf[i] = slots;
+        slots += count_of(r);
+    }
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rdesc{D3D_ROOT_SIGNATURE_VERSION_1_1};
+    rdesc.Desc_1_1 = {static_cast<UINT>(params.size()), params.data(), 0, nullptr,
+                      D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    ComPtr<ID3DBlob> blob, error;
+    ComPtr<ID3D12RootSignature> root;
+    if (FAILED(D3D12SerializeVersionedRootSignature(&rdesc, &blob, &error)) ||
+        FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)))) {
+        out.why = "root signature";
+        return out;
+    }
+    // Targets: as many as the PS writes (its component types), 2 slices; depth D32, 2 slices.
+    const size_t nRt = std::max<size_t>(1, dp.targetComp.size());
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = root.Get();
+    pd.VS = {vs.data(), vs.size()};
+    pd.PS = {ps.data(), ps.size()};
+    for (auto& b : pd.BlendState.RenderTarget) b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = UINT_MAX;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.DepthStencilState.DepthEnable = TRUE;
+    pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    pd.InputLayout = {bv.layout.data(), static_cast<UINT>(bv.layout.size())};
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = static_cast<UINT>(nRt);
+    std::vector<DXGI_FORMAT> rtFormats(nRt);
+    for (size_t i = 0; i < nRt; ++i)
+        pd.RTVFormats[i] = rtFormats[i] = format_of_comp(i < dp.targetComp.size() ? dp.targetComp[i] : 9);
+    pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    pd.SampleDesc.Count = 1;
+    ComPtr<ID3D12PipelineState> pso;
+    if (const HRESULT hr = dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)); FAILED(hr)) {
+        char t[48];
+        std::snprintf(t, sizeof(t), "pipeline 0x%08lx", static_cast<unsigned long>(hr));
+        out.why = t;
+        return out;
+    }
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT};
+    std::vector<ComPtr<ID3D12Resource>> keep;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+    dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+    auto buffer = [&](D3D12_HEAP_TYPE type, UINT64 size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
+        const D3D12_HEAP_PROPERTIES hp{type};
+        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0,    size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,  flags};
+        ComPtr<ID3D12Resource> r;
+        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, state, nullptr, IID_PPV_ARGS(&r));
+        keep.push_back(r);
+        return r.Get();
+    };
+    // Every subresource of `r` (made in COPY_DEST) filled from `fill(word index)`.
+    auto upload = [&](ID3D12Resource* r, const std::function<uint32_t(uint32_t)>& fill) {
+        const D3D12_RESOURCE_DESC rd = r->GetDesc();
+        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            ID3D12Resource* u =
+                buffer(D3D12_HEAP_TYPE_UPLOAD, rd.Width, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            uint32_t* p = nullptr;
+            u->Map(0, nullptr, reinterpret_cast<void**>(&p));
+            for (uint32_t i = 0; i < rd.Width / 4; ++i) p[i] = fill(i);
+            u->Unmap(0, nullptr);
+            list->CopyBufferRegion(r, 0, u, 0, rd.Width);
+            return;
+        }
+        const UINT subs =
+            rd.MipLevels * (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : rd.DepthOrArraySize);
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp(subs);
+        std::vector<UINT> rowsN(subs);
+        std::vector<UINT64> rowBytes(subs);
+        UINT64 total = 0;
+        dev->GetCopyableFootprints(&rd, 0, subs, 0, fp.data(), rowsN.data(), rowBytes.data(), &total);
+        ID3D12Resource* u =
+            buffer(D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        uint8_t* p = nullptr;
+        u->Map(0, nullptr, reinterpret_cast<void**>(&p));
+        uint32_t w = 0;
+        for (UINT s2 = 0; s2 < subs; ++s2)
+            for (UINT z = 0; z < fp[s2].Footprint.Depth; ++z)
+                for (UINT y = 0; y < rowsN[s2]; ++y) {
+                    auto* row = reinterpret_cast<uint32_t*>(p + fp[s2].Offset +
+                                                            (UINT64(z) * rowsN[s2] + y) * fp[s2].Footprint.RowPitch);
+                    for (UINT x = 0; x < rowBytes[s2] / 4; ++x) row[x] = fill(w++);
+                }
+        u->Unmap(0, nullptr);
+        for (UINT s2 = 0; s2 < subs; ++s2) {
+            D3D12_TEXTURE_COPY_LOCATION dst{r, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                src{u, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            dst.SubresourceIndex = s2;
+            src.PlacedFootprint = fp[s2];
+            list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        }
+    };
+    constexpr UINT kPad = 65536;
+    const D3D12_DESCRIPTOR_HEAP_DESC hv{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, viewSlots + kPad,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    const D3D12_DESCRIPTOR_HEAP_DESC hs{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, std::max<UINT>(1, samplerSlots),
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ComPtr<ID3D12DescriptorHeap> views, samplers;
+    dev->CreateDescriptorHeap(&hv, IID_PPV_ARGS(&views));
+    dev->CreateDescriptorHeap(&hs, IID_PPV_ARGS(&samplers));
+    const UINT vStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+               sStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    std::vector<D3D12_RESOURCE_BARRIER> bars;  // (after the uploads: each into the state its view reads it in)
+    auto ready = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+        bars.push_back(b);
+    };
+    std::vector<ComPtr<ID3D12DescriptorHeap>> msHeaps;
+    {  // the pad: one view made in a CPU heap, copied over every slot past the tables
+        const D3D12_RESOURCE_DESC pd1{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                      0,
+                                      1,
+                                      1,
+                                      1,
+                                      1,
+                                      DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                      {1, 0},
+                                      D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                      D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> padTex;
+        dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pd1, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                     IID_PPV_ARGS(&padTex));
+        keep.push_back(padTex);
+        uint32_t bits;
+        std::memcpy(&bits, &pad, 4);
+        upload(padTex.Get(), [&](uint32_t) { return bits; });
+        ready(padTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        ComPtr<ID3D12DescriptorHeap> cpu;
+        const D3D12_DESCRIPTOR_HEAP_DESC cd1{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1024};
+        dev->CreateDescriptorHeap(&cd1, IID_PPV_ARGS(&cpu));
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2D.MipLevels = 1;
+        for (UINT k = 0; k < 1024; ++k) {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = cpu->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += static_cast<SIZE_T>(k) * vStep;
+            dev->CreateShaderResourceView(padTex.Get(), &v, h);
+        }
+        for (UINT at = 0; at < kPad; at += 1024) {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = views->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += static_cast<SIZE_T>(viewSlots + at) * vStep;
+            dev->CopyDescriptorsSimple(1024, h, cpu->GetCPUDescriptorHandleForHeapStart(),
+                                       D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+    }
+    for (size_t i = 0; i < res.size(); ++i) {
+        const ResInfo& r = res[i];
+        for (UINT k = 0; k < count_of(r); ++k) {
+            const uint32_t base = mix32(seed ^ (static_cast<uint32_t>(i) * 7919u) ^ (k * 104729u));
+            if (r.cls == 3) {
+                D3D12_SAMPLER_DESC sd{};
+                sd.Filter =
+                    r.samplerKind == 1 ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+                sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+                sd.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+                sd.MaxLOD = D3D12_FLOAT32_MAX;
+                D3D12_CPU_DESCRIPTOR_HANDLE h = samplers->GetCPUDescriptorHandleForHeapStart();
+                h.ptr += static_cast<SIZE_T>(slotOf[i] + k) * sStep;
+                dev->CreateSampler(&sd, h);
+                continue;
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE h = views->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += static_cast<SIZE_T>(slotOf[i] + k) * vStep;
+            if (r.cls == 2) {  // a constant buffer: 64 KB, its integer rows small, the rest floats
+                const auto rowsIt = intRows.find({r.space, r.lb});
+                const bool allInt = rowsIt != intRows.end() &&
+                                    std::find(rowsIt->second.begin(), rowsIt->second.end(), -1) != rowsIt->second.end();
+                ID3D12Resource* cb =
+                    buffer(D3D12_HEAP_TYPE_DEFAULT, 65536, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+                upload(cb, [&](uint32_t w) {
+                    const int row = static_cast<int>(w / 4);
+                    const bool asInt =
+                        allInt || (rowsIt != intRows.end() && std::find(rowsIt->second.begin(), rowsIt->second.end(),
+                                                                        row) != rowsIt->second.end());
+                    if (asInt) return mix32(base + w) & 15u;
+                    const float f = rnd_float(base + w, -1.2f, 1.2f);
+                    uint32_t b;
+                    std::memcpy(&b, &f, 4);
+                    return b;
+                });
+                ready(cb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+                const D3D12_CONSTANT_BUFFER_VIEW_DESC cv{cb->GetGPUVirtualAddress(), 65536};
+                dev->CreateConstantBufferView(&cv, h);
+                continue;
+            }
+            const bool uav = r.cls == 1;
+            const DXGI_FORMAT f = format_of_comp(r.comp);
+            const bool ints = int_comp(r.comp);
+            auto texel = [&](uint32_t w) -> uint32_t {
+                if (ints) return mix32(base + w) & 15u;
+                const float v = rnd_float(base + w, 0.0f, 1.0f);
+                uint32_t b;
+                std::memcpy(&b, &v, 4);
+                return b;
+            };
+            const D3D12_RESOURCE_FLAGS flags =
+                uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+            const D3D12_RESOURCE_STATES state =
+                uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+            if (r.kind >= 10 && r.kind <= 12) {  // typed, raw, structured buffers
+                ID3D12Resource* b = buffer(D3D12_HEAP_TYPE_DEFAULT, 65536, flags, D3D12_RESOURCE_STATE_COPY_DEST);
+                upload(b, [&](uint32_t w) { return r.kind == 10 ? texel(w) : (mix32(base + w) & 15u); });
+                ready(b, D3D12_RESOURCE_STATE_COPY_DEST, state);
+                const uint32_t stride = r.kind == 12 ? (r.stride ? r.stride : 16) : r.kind == 11 ? 4 : 16;
+                if (uav) {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+                    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    u.Format = r.kind == 10 ? f : r.kind == 11 ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
+                    u.Buffer = {0, 65536 / stride, r.kind == 12 ? stride : 0, 0,
+                                r.kind == 11 ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE};
+                    dev->CreateUnorderedAccessView(b, nullptr, &u, h);
+                } else {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                    v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    v.Format = r.kind == 10 ? f : r.kind == 11 ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
+                    v.Buffer = {0, 65536 / stride, r.kind == 12 ? stride : 0,
+                                r.kind == 11 ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE};
+                    dev->CreateShaderResourceView(b, &v, h);
+                }
+                continue;
+            }
+            // Textures: 1D (1, 6), 2D (2, 7), 2D MS (3, 8: cleared, not uploaded), 3D (4), cubes (5, 9).
+            D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0,    8, 8, 1, 1, f, {1, 0},
+                                   D3D12_TEXTURE_LAYOUT_UNKNOWN,       flags};
+            if (r.kind == 1 || r.kind == 6) td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D, td.Height = 1;
+            if (r.kind == 4) td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D, td.DepthOrArraySize = 4;
+            if (r.kind == 6 || r.kind == 7) td.DepthOrArraySize = 2;
+            if (r.kind == 5) td.DepthOrArraySize = 6;
+            if (r.kind == 9) td.DepthOrArraySize = 12;
+            const bool ms = r.kind == 3 || r.kind == 8;
+            if (ms) {
+                if (uav) continue;
+                td.SampleDesc = {4, 0};
+                td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                td.DepthOrArraySize = r.kind == 8 ? 2 : 1;
+            }
+            const D3D12_CLEAR_VALUE cv{f, {0.25f, 0.5f, 0.75f, 1.0f}};
+            ComPtr<ID3D12Resource> made;
+            if (FAILED(dev->CreateCommittedResource(
+                    &def, D3D12_HEAP_FLAG_NONE, &td,
+                    ms ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST, ms ? &cv : nullptr,
+                    IID_PPV_ARGS(&made))))
+                continue;
+            keep.push_back(made);
+            if (ms) {
+                ComPtr<ID3D12DescriptorHeap> rh;
+                const D3D12_DESCRIPTOR_HEAP_DESC rhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                dev->CreateDescriptorHeap(&rhd, IID_PPV_ARGS(&rh));
+                dev->CreateRenderTargetView(made.Get(), nullptr, rh->GetCPUDescriptorHandleForHeapStart());
+                list->ClearRenderTargetView(rh->GetCPUDescriptorHandleForHeapStart(), cv.Color, 0, nullptr);
+                msHeaps.push_back(rh);
+                ready(made.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            } else {
+                upload(made.Get(), texel);
+                ready(made.Get(), D3D12_RESOURCE_STATE_COPY_DEST, state);
+            }
+            if (uav) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+                u.Format = f;
+                u.ViewDimension = r.kind == 1   ? D3D12_UAV_DIMENSION_TEXTURE1D
+                                  : r.kind == 6 ? D3D12_UAV_DIMENSION_TEXTURE1DARRAY
+                                  : r.kind == 4 ? D3D12_UAV_DIMENSION_TEXTURE3D
+                                  : r.kind == 2 ? D3D12_UAV_DIMENSION_TEXTURE2D
+                                                : D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                if (u.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY)
+                    u.Texture2DArray.ArraySize = td.DepthOrArraySize;
+                if (u.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE1DARRAY) u.Texture1DArray.ArraySize = 2;
+                if (u.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE3D) u.Texture3D.WSize = 4;
+                dev->CreateUnorderedAccessView(made.Get(), nullptr, &u, h);
+            } else {
+                D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                v.Format = f;
+                v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                switch (r.kind) {
+                    case 1:
+                        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+                        v.Texture1D.MipLevels = 1;
+                        break;
+                    case 6:
+                        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+                        v.Texture1DArray = {0, 1, 0, 2, 0};
+                        break;
+                    case 3:
+                        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+                        break;
+                    case 8:
+                        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+                        v.Texture2DMSArray = {0, 2};
+                        break;
+                    case 4:
+                        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                        v.Texture3D.MipLevels = 1;
+                        break;
+                    case 5:
+                        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+                        v.TextureCube.MipLevels = 1;
+                        break;
+                    case 9:
+                        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+                        v.TextureCubeArray = {0, 1, 0, 2, 0};
+                        break;
+                    case 7:
+                        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                        v.Texture2DArray = {0, 1, 0, 2, 0, 0};
+                        break;
+                    default:
+                        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        v.Texture2D.MipLevels = 1;
+                        break;
+                }
+                dev->CreateShaderResourceView(made.Get(), &v, h);
+            }
+        }
+    }
+    // Targets and depth.
+    std::vector<ComPtr<ID3D12Resource>> rts(nRt);
+    ComPtr<ID3D12Resource> ds;
+    ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap;
+    D3D12_DESCRIPTOR_HEAP_DESC rhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, static_cast<UINT>(nRt)};
+    dev->CreateDescriptorHeap(&rhd, IID_PPV_ARGS(&rtvHeap));
+    rhd = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+    dev->CreateDescriptorHeap(&rhd, IID_PPV_ARGS(&dsvHeap));
+    const UINT rtvStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> rtvs(nRt);
+    for (size_t i = 0; i < nRt; ++i) {
+        const D3D12_RESOURCE_DESC cd{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                     0,
+                                     kEyeW,
+                                     kEyeH,
+                                     2,
+                                     1,
+                                     rtFormats[i],
+                                     {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                     IID_PPV_ARGS(&rts[i]));
+        rtvs[i] = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        rtvs[i].ptr += i * rtvStep;
+        D3D12_RENDER_TARGET_VIEW_DESC rv{rtFormats[i], D3D12_RTV_DIMENSION_TEXTURE2DARRAY};
+        rv.Texture2DArray = {0, 0, 2, 0};
+        dev->CreateRenderTargetView(rts[i].Get(), &rv, rtvs[i]);
+    }
+    const D3D12_RESOURCE_DESC dd{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                 0,
+                                 kEyeW,
+                                 kEyeH,
+                                 2,
+                                 1,
+                                 DXGI_FORMAT_D32_FLOAT,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+    D3D12_CLEAR_VALUE dc{DXGI_FORMAT_D32_FLOAT};
+    dc.DepthStencil = {1.0f, 0};
+    dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
+                                 IID_PPV_ARGS(&ds));
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_DEPTH_STENCIL_VIEW_DESC dv2{DXGI_FORMAT_D32_FLOAT, D3D12_DSV_DIMENSION_TEXTURE2DARRAY};
+    dv2.Texture2DArray = {0, 0, 2};
+    dev->CreateDepthStencilView(ds.Get(), &dv2, dsv);
+    // The vertex buffer: 6 vertices (two triangles), floats, or small integers for integer elements.
+    UINT stride = 0;
+    std::vector<std::pair<UINT, bool>> elems;  // (bytes, integer)
+    for (const D3D12_INPUT_ELEMENT_DESC& e : bv.layout) {
+        const UINT bytes = e.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 16u;
+        elems.push_back(
+            {bytes, e.Format == DXGI_FORMAT_R32G32B32A32_UINT || e.Format == DXGI_FORMAT_R32G32B32A32_SINT});
+        stride += bytes;
+    }
+    ID3D12Resource* vb = nullptr;
+    if (stride) {
+        vb = buffer(D3D12_HEAP_TYPE_UPLOAD, std::max<UINT>(stride * 6, 256), D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ);
+        uint8_t* p = nullptr;
+        vb->Map(0, nullptr, reinterpret_cast<void**>(&p));
+        uint32_t w = 0;
+        for (UINT v = 0; v < 6; ++v) {
+            UINT at = v * stride;
+            for (const auto& [bytes, ints] : elems) {
+                const UINT n = 4;  // (4 components: half or full)
+                for (UINT c = 0; c < n; ++c, ++w) {
+                    if (bytes == 8) {  // (half floats: 0.5 .. 1)
+                        const uint16_t hf = static_cast<uint16_t>(0x3800 + (mix32(seed * 31 + w) & 0x3ff));
+                        std::memcpy(p + at + c * 2, &hf, 2);
+                    } else if (ints) {
+                        const uint32_t x = mix32(seed * 31 + w) & 15u;
+                        std::memcpy(p + at + c * 4, &x, 4);
+                    } else {
+                        const float fl = rnd_float(seed * 31 + w, -1.2f, 1.2f);
+                        std::memcpy(p + at + c * 4, &fl, 4);
+                    }
+                }
+                at += bytes;
+            }
+        }
+        vb->Unmap(0, nullptr);
+    }
+    if (!bars.empty()) list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
+    const float zero[4] = {0, 0, 0, 0};
+    for (size_t i = 0; i < nRt; ++i) list->ClearRenderTargetView(rtvs[i], zero, 0, nullptr);
+    list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    list->OMSetRenderTargets(static_cast<UINT>(nRt), rtvs.data(), FALSE, &dsv);
+    ID3D12DescriptorHeap* heaps[2] = {views.Get(), samplers.Get()};
+    list->SetDescriptorHeaps(2, heaps);
+    list->SetPipelineState(pso.Get());
+    list->SetGraphicsRootSignature(root.Get());
+    for (size_t i = 0; i < res.size(); ++i) {
+        D3D12_GPU_DESCRIPTOR_HANDLE gh = (res[i].cls == 3 ? samplers : views)->GetGPUDescriptorHandleForHeapStart();
+        gh.ptr += static_cast<UINT64>(slotOf[i]) * (res[i].cls == 3 ? sStep : vStep);
+        list->SetGraphicsRootDescriptorTable(static_cast<UINT>(i), gh);
+    }
+    D3D12_VIEWPORT vps[4];
+    D3D12_RECT scs[4];
+    for (int i = 0; i < 4; ++i) {  // the eyes side by side; the focus views (2, 3) at their eye's place in slice 1
+        const float x = (i & 1) ? kEyeW / 2.0f : 0.0f;
+        vps[i] = {x, 0, kEyeW / 2.0f, float(kEyeH), 0, 1};
+        scs[i] = {LONG(x), 0, LONG(x) + LONG(kEyeW / 2), LONG(kEyeH)};
+    }
+    list->RSSetViewports(4, vps);
+    list->RSSetScissorRects(4, scs);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (vb) {
+        const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), stride * 6, stride};
+        list->IASetVertexBuffers(0, 1, &vbv);
+    }
+    list->DrawInstanced(6, instances, 0, 0);
+    // Slice 0 of every target and of the depth, read back.
+    std::vector<D3D12_RESOURCE_BARRIER> back;
+    for (size_t i = 0; i <= nRt; ++i) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {i < nRt ? rts[i].Get() : ds.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        i < nRt ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE};
+        back.push_back(b);
+    }
+    list->ResourceBarrier(static_cast<UINT>(back.size()), back.data());
+    const UINT pitch = kEyeW * 16;  // (2048: 256-aligned)
+    ID3D12Resource* rbBuf = buffer(D3D12_HEAP_TYPE_READBACK, UINT64(pitch) * kEyeH * (nRt + 1),
+                                   D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    for (size_t i = 0; i <= nRt; ++i) {
+        D3D12_TEXTURE_COPY_LOCATION dst{rbBuf, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+            src{i < nRt ? rts[i].Get() : ds.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        dst.PlacedFootprint = {UINT64(pitch) * kEyeH * i,
+                               {i < nRt ? rtFormats[i] : DXGI_FORMAT_D32_FLOAT, kEyeW, kEyeH, 1, pitch}};
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    if (FAILED(list->Close())) {
+        out.why = "list";
+        return out;
+    }
+    ID3D12CommandList* lists[] = {list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    ComPtr<ID3D12Fence> fence;
+    dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    queue->Signal(fence.Get(), 1);
+    const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    fence->SetEventOnCompletion(1, e);
+    const bool finished = WaitForSingleObject(e, 20000) == WAIT_OBJECT_0;
+    CloseHandle(e);
+    if (!finished || dev->GetDeviceRemovedReason() != S_OK) {
+        out.why = finished ? "device removed" : "the GPU didn't finish";
+        return out;
+    }
+    uint8_t* p = nullptr;
+    rbBuf->Map(0, nullptr, reinterpret_cast<void**>(&p));
+    out.colour.resize(nRt);
+    for (size_t i = 0; i < nRt; ++i) {
+        out.colour[i].resize(kEyeW * kEyeH * 4);
+        for (UINT y = 0; y < kEyeH; ++y)
+            std::memcpy(&out.colour[i][y * kEyeW * 4], p + UINT64(pitch) * kEyeH * i + y * pitch, kEyeW * 16);
+    }
+    out.depth.resize(kEyeW * kEyeH);
+    for (UINT y = 0; y < kEyeH; ++y)
+        std::memcpy(&out.depth[y * kEyeW], p + UINT64(pitch) * kEyeH * nRt + y * pitch, kEyeW * 4);
+    rbBuf->Unmap(0, nullptr);
+    out.ok = true;
+    return out;
+}
+
+std::vector<uint8_t> read_bytes(const std::filesystem::path& path) {
+    std::vector<uint8_t> b;
+    if (FILE* f = nullptr; _wfopen_s(&f, path.c_str(), L"rb") == 0 && f) {
+        std::fseek(f, 0, SEEK_END);
+        b.resize(static_cast<size_t>(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        b.resize(std::fread(b.data(), 1, b.size(), f));
+        std::fclose(f);
+    }
+    return b;
+}
+
+// One pair (a child process): its game draw (2 instances), its twin's (4) and the control (the twin, 2), compared.
+// Prints one EYEPAIR line.
+int eye_pair(const char* vsPath, const char* psPath) {
+    const auto vs = read_bytes(vsPath), ps = read_bytes(psPath);
+    if (!dxil::dxc_load().compiler) return std::printf("EYEPAIR err=no-dxc\n"), 1;
+    const mv::TwinShaders t = mv::twin_shaders({vs.data(), vs.size()}, {ps.data(), ps.size()}, 999, 0, L"");
+    if (!t.why.empty()) return std::printf("EYEPAIR err=twin-refused %s\n", first_line(t.why).c_str()), 1;
+    Gpu g;
+    if (!g.make()) return std::printf("EYEPAIR err=no-device\n"), 1;
+    const std::vector<uint8_t>& tps = t.ps.empty() ? ps : t.ps;
+    const uint32_t seed = 0x5157u;
+    const EyeRun game = eye_draw(g.device.Get(), g.queue.Get(), vs, ps, 2, seed);
+    // (the game's pair again, another pad: a picture made from reads past the tables isn't compared)
+    const EyeRun again = eye_draw(g.device.Get(), g.queue.Get(), vs, ps, 2, seed, 0.125f);
+    const EyeRun again2 = eye_draw(g.device.Get(), g.queue.Get(), vs, ps, 2, seed);
+    const EyeRun twin = eye_draw(g.device.Get(), g.queue.Get(), t.vs, tps, 4, seed);
+    const EyeRun ctrl = eye_draw(g.device.Get(), g.queue.Get(), t.vs, tps, 2, seed);  // not doubled
+    if (!game.ok || !again.ok || !again2.ok || !twin.ok || !ctrl.ok)
+        return std::printf("EYEPAIR err=%s\n", (game.why + "|" + twin.why + "|" + ctrl.why).c_str()), 1;
+    int covered[2] = {}, diff[2] = {}, ctrlDiff[2] = {}, repeatDiff = 0;
+    double maxRel = 0;  // (the largest relative difference of a float colour channel or depth, game against twin)
+    auto rel = [](float a, float b) {
+        if (std::isnan(a) || std::isnan(b)) return std::isnan(a) == std::isnan(b) ? 0.0 : 1.0;
+        const double m = std::max(std::fabs(a), std::fabs(b));
+        return m > 0 ? std::fabs(double(a) - double(b)) / m : 0.0;
+    };
+    auto differs = [&](const EyeRun& a, const EyeRun& b, size_t i) {
+        bool d = std::memcmp(&a.depth[i], &b.depth[i], 4) != 0;
+        for (size_t r = 0; r < a.colour.size(); ++r)
+            d = d || std::memcmp(&a.colour[r][i * 4], &b.colour[r][i * 4], 16) != 0;
+        return d;
+    };
+    for (UINT y = 0; y < kEyeH; ++y)
+        for (UINT x = 0; x < kEyeW; ++x) {
+            const int eye = x < kEyeW / 2 ? 0 : 1;
+            const size_t i = y * kEyeW + x;
+            covered[eye] += game.depth[i] != 1.0f ? 1 : 0;
+            diff[eye] += differs(game, twin, i) ? 1 : 0;
+            for (size_t r = 0; r < game.colour.size(); ++r)
+                for (int c = 0; c < 4; ++c)
+                    maxRel = std::max(maxRel, rel(game.colour[r][i * 4 + c], twin.colour[r][i * 4 + c]));
+            ctrlDiff[eye] += differs(game, ctrl, i) ? 1 : 0;
+            repeatDiff += differs(game, again, i) || differs(game, again2, i) ? 1 : 0;
+        }
+    const ShaderData psd = shader_data(dxil::disassemble(ps.data(), ps.size()));
+    const bool psUav = std::any_of(psd.res.begin(), psd.res.end(), [](const ResInfo& r) { return r.cls == 1; });
+    const bool sky = simqvfr::ace_names::dxil_declares_name(ps.data(), ps.size(), "cbSky") ||
+                     simqvfr::ace_names::dxil_declares_name(vs.data(), vs.size(), "cbSky");
+    std::printf("EYEPAIR covered=%d,%d diff=%d,%d ctrl=%d,%d sky=%d targets=%zu repeat=%d uav=%d maxrel=%g\n",
+                covered[0], covered[1], diff[0], diff[1], ctrlDiff[0], ctrlDiff[1], sky ? 1 : 0, game.colour.size(),
+                repeatDiff, psUav ? 1 : 0, maxRel);
+    return 0;
+}
+
+// The corpus's pairs, each in a child process (4 at a time, 120 s each at most). First on WARP; a pair WARP draws
+// differently from the twin, or that the game's own pipeline doesn't draw the same twice there (WARP's linkage of a
+// rasterizer value in a register the VS writes: SV_IsFrontFace beside SV_ViewportArrayIndex gave garbage), is drawn
+// again on the hardware device, whose answer is the pair's verdict.
+struct EyeResult {
+    bool drawn = false;
+    std::string err;
+    int cl = 0, cr = 0, dl = 0, dr = 0, xl = 0, xr = 0, sky = 0, repeat = 0, uav = 0;
+    double maxRel = 0;
+};
+
+// One pair in a child process (120 s at most): its EYEPAIR line parsed.
+EyeResult eye_child(const std::pair<std::filesystem::path, std::filesystem::path>& job, bool hw) {
+    EyeResult r;
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 1 << 20)) {
+        r.err = "no pipe";
+        return r;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = wr;
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" dxil_rewrite_test " + std::wstring(hw ? L"--hardware " : L"") +
+                       L"--eye-pair \"" + job.first.wstring() + L"\" \"" + job.second.wstring() + L"\"";
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        r.err = "not started";
+        return r;
+    }
+    CloseHandle(wr);
+    std::string text;
+    auto drain = [&] {
+        DWORD got = 0;
+        char buf[4096];
+        while (PeekNamedPipe(rd, nullptr, 0, nullptr, &got, nullptr) && got &&
+               ReadFile(rd, buf, std::min<DWORD>(got, sizeof(buf)), &got, nullptr) && got)
+            text.append(buf, got);
+    };
+    const ULONGLONG started = GetTickCount64();
+    bool late = false;
+    while (WaitForSingleObject(pi.hProcess, 200) != WAIT_OBJECT_0) {
+        drain();
+        if (GetTickCount64() - started > 120000) {
+            late = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            break;
+        }
+    }
+    drain();
+    CloseHandle(rd);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    const size_t at = text.find("EYEPAIR ");
+    const std::string line = at == std::string::npos ? std::string() : first_line(text.substr(at + 8));
+    if (late || line.empty() || line.rfind("err=", 0) == 0) {
+        r.err = late ? "timed out" : line.empty() ? "crashed (no result)" : line.substr(0, 70);
+        return r;
+    }
+    size_t targets = 0;
+    sscanf_s(line.c_str(), "covered=%d,%d diff=%d,%d ctrl=%d,%d sky=%d targets=%zu repeat=%d uav=%d maxrel=%lf", &r.cl,
+             &r.cr, &r.dl, &r.dr, &r.xl, &r.xr, &r.sky, &targets, &r.repeat, &r.uav, &r.maxRel);
+    r.drawn = true;
+    return r;
+}
+
+// The jobs on 4 threads, each running one child at a time.
+std::vector<EyeResult> eye_children(const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& jobs,
+                                    bool hw) {
+    std::vector<EyeResult> results(jobs.size());
+    std::atomic<size_t> next{0}, done{0};
+    std::mutex printLock;
+    auto worker = [&] {
+        for (;;) {
+            const size_t k = next.fetch_add(1);
+            if (k >= jobs.size()) return;
+            results[k] = eye_child(jobs[k], hw);
+            const size_t d = done.fetch_add(1) + 1;
+            if (d % 25 == 0) {
+                std::lock_guard<std::mutex> lock(printLock);
+                std::printf("eye corpus (%s): %zu of %zu pairs\n", hw ? "hardware" : "WARP", d, jobs.size());
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) threads.emplace_back(worker);
+    for (std::thread& t : threads) t.join();
+    return results;
+}
+
+int eye_corpus(const std::filesystem::path& folder) {
+    std::vector<std::filesystem::path> stereo, pixel;
+    std::vector<VsBinding> stereoB, pixelB;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+        if (entry.path().extension() != ".dxil" && entry.path().extension() != ".bin") continue;
+        const std::vector<uint8_t> b = read_bytes(entry.path());
+        if (!dxil::is_dxil_container(b.data(), b.size())) continue;
+        const std::string ir = dxil::disassemble(b.data(), b.size());
+        if (ir.find("!\"vs\", i32 6") != std::string::npos && ir.find("SV_InstanceID") != std::string::npos &&
+            ir.find("SV_ViewportArrayIndex") != std::string::npos) {
+            stereo.push_back(entry.path());
+            stereoB.push_back(vs_binding(ir));
+        } else if (ir.find("!\"ps\", i32 6") != std::string::npos) {
+            pixel.push_back(entry.path());
+            pixelB.push_back(vs_binding(ir, false));
+        }
+    }
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> jobs;
+    for (size_t i = 0; i < stereo.size(); ++i)
+        for (size_t j = 0; j < pixel.size(); ++j)
+            if (stereoB[i].ok && pixelB[j].ok && links(stereoB[i], pixelB[j])) jobs.push_back({stereo[i], pixel[j]});
+    std::vector<EyeResult> res = eye_children(jobs, hardware);
+    // WARP's doubtful pairs (differing, or the game's pipeline not repeatable) drawn again on the hardware device.
+    int warpDiff = 0, warpUnrepeatable = 0;
+    std::vector<size_t> again;
+    if (!hardware) {
+        for (size_t k = 0; k < res.size(); ++k) {
+            if (!res[k].drawn) continue;
+            warpDiff += !res[k].repeat && (res[k].dl + res[k].dr) ? 1 : 0;
+            warpUnrepeatable += res[k].repeat ? 1 : 0;
+            if (res[k].repeat || res[k].dl + res[k].dr) again.push_back(k);
+        }
+        std::vector<std::pair<std::filesystem::path, std::filesystem::path>> sub;
+        for (const size_t k : again) sub.push_back(jobs[k]);
+        const std::vector<EyeResult> hw = eye_children(sub, true);
+        for (size_t n = 0; n < again.size(); ++n) res[again[n]] = hw[n];
+    }
+    int compared = 0, coveredPairs = 0, differing = 0, failed = 0, unrepeatable = 0, ctrlChecked = 0, ctrlFailed = 0,
+        skyPairs = 0, skyCovered = 0, skyDiff = 0;
+    long long coveredPixels = 0, diffPixels = 0;
+    std::map<std::string, int> errs;
+    for (size_t k = 0; k < res.size(); ++k) {
+        const EyeResult& r = res[k];
+        const std::string name = jobs[k].first.stem().string() + " + " + jobs[k].second.stem().string();
+        if (!r.drawn) {
+            ++failed;
+            ++errs[r.err];
+            continue;
+        }
+        if (r.repeat) {
+            ++unrepeatable;
+            std::printf("  eye pair not repeatable (the game's own pipeline, %d px): %s%s\n", r.repeat, name.c_str(),
+                        r.sky ? " (sky)" : "");
+            continue;
+        }
+        ++compared;
+        skyPairs += r.sky;
+        if (r.cl + r.cr) {
+            ++coveredPairs;
+            coveredPixels += r.cl + r.cr;
+            skyCovered += r.sky;
+        }
+        if (r.dl + r.dr) {
+            ++differing;
+            diffPixels += r.dl + r.dr;
+            skyDiff += r.sky;
+            std::printf("  eye pair DIFFERS: %s: left %d right %d of covered %d / %d, largest relative %.3g%s\n",
+                        name.c_str(), r.dl, r.dr, r.cl, r.cr, r.maxRel, r.sky ? " (sky)" : "");
+        }
+        if (r.cr) {  // (the control: the twin not doubled draws no right eye)
+            ++ctrlChecked;
+            ctrlFailed += r.xr ? 1 : 0;
+        }
+    }
+    for (const auto& [why, n] : errs) std::printf("  eye pair not drawn %4d: %s\n", n, why.c_str());
+    const bool pass = compared > 0 && differing == 0 && unrepeatable == 0 && coveredPairs > 0;
+    std::printf(
+        "dxil gate F1 eye equivalence corpus: device=%s stereo_vs=%zu ps=%zu linked_pairs=%zu compared=%d covered=%d "
+        "(%lld eye pixels) differing=%d (%lld pixels) not_repeatable=%d not_drawn=%d sky_pairs=%d (covered %d, "
+        "differing %d); WARP's doubtful pairs drawn again on the hardware: %zu (WARP: %d differing, %d not "
+        "repeatable) -> %s\n",
+        hardware ? "hardware" : "WARP, doubtful pairs hardware", stereo.size(), pixel.size(), jobs.size(), compared,
+        coveredPairs, coveredPixels, differing, diffPixels, unrepeatable, failed, skyPairs, skyCovered, skyDiff,
+        again.size(), warpDiff, warpUnrepeatable, pass ? "PASS" : "CHECK (see the lines above)");
+    const bool ctrl = ctrlChecked > 0 && ctrlFailed == ctrlChecked;
+    std::printf(
+        "dxil gate F1 eye equivalence corpus control: the twin drawn without doubling (2 instances), right eye "
+        "differs in %d of %d pairs that cover it -> %s\n",
+        ctrlFailed, ctrlChecked, ctrl ? "FAIL as it must" : "CHECK (the control passed: the check can't tell)");
+    return pass && ctrl ? 0 : 1;
+}
+
 int corpus(const std::filesystem::path& folder, bool lowerValver, Gpu* g) {
     std::map<std::string, int> stages, refusals;
     int files = 0, roundTrip = 0, vsTried = 0, vsOk = 0, stereoVs = 0, psTried = 0, psOk = 0, psSame = 0, other = 0;
@@ -2027,7 +3014,16 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             lowerValver = true;
         else if (std::strcmp(argv[i], "--corpus") == 0 && i + 1 < argc)
             corpusFolder = argv[++i];
-        else if (std::strcmp(argv[i], "--ir") == 0 && i + 2 < argc) {
+        else if (std::strcmp(argv[i], "--eye-pair") == 0 &&
+                 i + 2 < argc) {  // (no teardown: a WARP task still running can't hold the exit)
+            const int rc = eye_pair(argv[i + 1], argv[i + 2]);
+            std::fflush(stdout);
+            TerminateProcess(GetCurrentProcess(), static_cast<UINT>(rc));
+            return rc;
+        } else if (std::strcmp(argv[i], "--eye-corpus") == 0 && i + 1 < argc) {
+            if (!dxil::dxc_load().compiler) return std::puts("eye corpus: no dxcompiler.dll"), 1;
+            return eye_corpus(argv[i + 1]);
+        } else if (std::strcmp(argv[i], "--ir") == 0 && i + 2 < argc) {
             std::vector<uint8_t> bytes;
             if (FILE* f = nullptr; fopen_s(&f, argv[i + 1], "rb") == 0 && f) {
                 std::fseek(f, 0, SEEK_END);
