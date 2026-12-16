@@ -180,6 +180,7 @@ private:
     Slot slots_[kSlots];
     UINT slotIndex_ = 0;
     DXGI_FORMAT viewFormat_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT focusSaid_ = DXGI_FORMAT_UNKNOWN, outerSaid_ = DXGI_FORMAT_UNKNOWN;  // (the read formats last logged)
     Com<ID3D12Resource> outer_;
     bool outerValid_ = false;
     // The helmet overlay: the frame's light along each eye's sides (4 x 2: left, right, top, bottom per

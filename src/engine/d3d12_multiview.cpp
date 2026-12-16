@@ -3667,7 +3667,8 @@ struct Debug {
     std::atomic<uint64_t> copies{0};
     std::atomic<uint64_t> copyFrame{0};  // the frame the last copy was recorded in
     std::mutex composeLock;        // the compositor's side
-    ComPtr<ID3D12Resource> image;  // tonemapped, R8G8B8A8_UNORM (the focus image)
+    ComPtr<ID3D12Resource> image;  // the focus image: the submitted swap chain image's format (focus_image_formats)
+    ComPtr<ID3D12Resource> stage;  // the debug view's UAV target in that format's group, copied into the image
     uint64_t composed = 0;
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12RootSignature> root;
@@ -4007,6 +4008,8 @@ struct Post {
     std::atomic<uint64_t> finalPasses{0};
     std::atomic<int> from{0};
     uint32_t framesWithout = 0;  // (frame() only)
+    // The submitted swap chain's format (its first image's: the focus image's family) and the image format last said.
+    std::atomic<int> chainFormat{DXGI_FORMAT_UNKNOWN}, imageSaid{-1};
 };
 Post post;
 constexpr uint32_t kFallbackFrames = 30;
@@ -6495,21 +6498,62 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     // game's threads take.
     const uint64_t n = debug.fenceValue;
     if (n >= 3 && debug.fence->GetCompletedValue() < n - 2) debug.fence->SetEventOnCompletion(n - 2, nullptr);
-    if (debug.image && (debug.image->GetDesc().Width != w || debug.image->GetDesc().Height != h)) {
+    // The image in the submitted swap chain image's own format: the compositor reads it by the rule it reads the eyes
+    // by (compose_read_format), so a new format next build changes both together. The game's final output is copied
+    // into it byte for byte (the bytes its final pass wrote through its own view); the debug view is written through a
+    // UAV of that format's group (display-encoded bytes, as a swap chain holds) and copied in.
+    const auto chain = static_cast<DXGI_FORMAT>(post.chainFormat.load());
+    DXGI_FORMAT group, write, rawGroup, rawWrite;
+    const bool known = focus_image_formats(chain, group, write);
+    focus_image_formats(format, rawGroup, rawWrite);
+    const bool byteCopy = fromFinal && known && (format == chain || rawGroup == group);
+    bool storable = true;
+    if (!byteCopy) {
+        std::lock_guard<std::mutex> lock(post.lock);
+        storable = uav_storable(write);
+    }
+    // (no chain known, or a debug view the adapter can't store in the chain's group: our R8G8B8A8_UNORM, typed)
+    const DXGI_FORMAT imageFormat = known && (byteCopy || storable) ? chain : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const DXGI_FORMAT stageFormat = known && storable ? write : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (debug.image && (debug.image->GetDesc().Width != w || debug.image->GetDesc().Height != h ||
+                        debug.image->GetDesc().Format != imageFormat)) {
         bury(std::move(debug.image));  // (the compositor may still read it this frame)
     }
+    if (!byteCopy && debug.stage &&
+        (debug.stage->GetDesc().Width != w || debug.stage->GetDesc().Height != h ||
+         debug.stage->GetDesc().Format != stageFormat)) {
+        bury(std::move(debug.stage));
+    }
+    const int sayKey = static_cast<int>(imageFormat) * 2 + (byteCopy ? 1 : 0);
+    if (post.imageSaid.exchange(sayKey) != sayKey) {
+        DXGI_FORMAT finalView;
+        {
+            std::lock_guard<std::mutex> lock(post.finalLock);
+            finalView = post.finalView;
+        }
+        logf(
+            "d3d12 multiview: post: focus image handed as fmt %d (the submitted image's fmt %d; the game's final view "
+            "fmt %d; the source fmt %d): %s",
+            static_cast<int>(imageFormat), static_cast<int>(chain), static_cast<int>(finalView),
+            static_cast<int>(format),
+            !known     ? "no submitted colour chain known: typed, read as it is"
+            : byteCopy ? "the final pass's bytes copied as they are: read by the compositor as the eyes are"
+            : storable
+                ? "written through a UAV of its group, then copied: read by the compositor as the eyes are"
+                : "the adapter can't store the chain's group through a UAV: typed R8G8B8A8_UNORM, read as it is");
+    }
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     if (!debug.image) {
-        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
         const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                     0,
                                     w,
                                     h,
                                     1,
                                     1,
-                                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    imageFormat,
                                     {1, 0},
                                     D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+                                    D3D12_RESOURCE_FLAG_NONE};
         if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramDebugImage) ||
             FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
                                                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
@@ -6520,36 +6564,66 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
                            : "d3d12 multiview: debug: composing the focus views from the game's scene colour (slice 1, "
                              "before its post; tonemapped by us)");
     }
-    const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_CPU_DESCRIPTOR_HANDLE hd = debug.heap->GetCPUDescriptorHandleForHeapStart();
-    D3D12_SHADER_RESOURCE_VIEW_DESC s{};
-    s.Format = readable(format);
-    s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    s.Texture2D.MipLevels = 1;
-    srvOriginal(device.Get(), raw.Get(), &s, hd);
-    hd.ptr += step;
-    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-    u.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    uavOriginal(device.Get(), debug.image.Get(), nullptr, &u, hd);
+    if (!byteCopy && !debug.stage) {
+        D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, stageFormat, {1, 0}};
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramDebugImage) ||
+            FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                   nullptr, IID_PPV_ARGS(&debug.stage))))
+            return false;
+    }
     ID3D12CommandAllocator* a = debug.allocators[n % 3].Get();
     a->Reset();
     debug.list->Reset(a, debug.pso.Get());
-    D3D12_RESOURCE_BARRIER b[2] = {};
-    b[0].Transition = {raw.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-    b[1].Transition = {debug.image.Get(), 0, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-    barrierOriginal(debug.list.Get(), 2, b);
-    ID3D12DescriptorHeap* heaps[] = {debug.heap.Get()};
-    debug.list->SetDescriptorHeaps(1, heaps);
-    debug.list->SetComputeRootSignature(debug.root.Get());
-    debug.list->SetComputeRootDescriptorTable(0, debug.heap->GetGPUDescriptorHandleForHeapStart());
-    debug.list->SetComputeRoot32BitConstant(1, fromFinal ? 1u : 0u, 0);
-    debug.list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-    std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
-    std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
-    barrierOriginal(debug.list.Get(), 2, b);
+    // (the source of the copy into the image: the raw copy itself, or the stage our shader wrote)
+    ID3D12Resource* from = byteCopy ? raw.Get() : debug.stage.Get();
+    if (!byteCopy) {
+        const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_CPU_DESCRIPTOR_HANDLE hd = debug.heap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+        s.Format = readable(format);
+        s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        s.Texture2D.MipLevels = 1;
+        srvOriginal(device.Get(), raw.Get(), &s, hd);
+        hd.ptr += step;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.Format = stageFormat;
+        u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        uavOriginal(device.Get(), debug.stage.Get(), nullptr, &u, hd);
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        b[0].Transition = {raw.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        b[1].Transition = {debug.stage.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        barrierOriginal(debug.list.Get(), 2, b);
+        ID3D12DescriptorHeap* heaps[] = {debug.heap.Get()};
+        debug.list->SetDescriptorHeaps(1, heaps);
+        debug.list->SetComputeRootSignature(debug.root.Get());
+        debug.list->SetComputeRootDescriptorTable(0, debug.heap->GetGPUDescriptorHandleForHeapStart());
+        debug.list->SetComputeRoot32BitConstant(1, fromFinal ? 1u : 0u, 0);
+        debug.list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        barrierOriginal(debug.list.Get(), 2, b);
+    }
+    {
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        UINT nb = 0;
+        b[nb++].Transition = {debug.image.Get(), 0, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                              D3D12_RESOURCE_STATE_COPY_DEST};
+        if (byteCopy)
+            b[nb++].Transition = {raw.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        barrierOriginal(debug.list.Get(), nb, b);
+        D3D12_TEXTURE_COPY_LOCATION dst{debug.image.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        D3D12_TEXTURE_COPY_LOCATION src{from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        const D3D12_BOX box{0, 0, 0, w, h, 1};  // (the focus views at the source's top left)
+        debug.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        for (UINT i = 0; i < nb; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
+        barrierOriginal(debug.list.Get(), nb, b);
+    }
     debug.list->Close();
     ID3D12CommandList* run[] = {debug.list.Get()};
     queue->ExecuteCommandLists(1, run);
@@ -6873,6 +6947,9 @@ void swapchain_images(const void* chain, ID3D12Resource* const* images, uint32_t
     for (uint32_t i = 0; i < n; ++i)
         if (images[i]) chainOf[images[i]] = chain;
     ReleaseSRWLockExclusive(&chainLock);
+    DXGI_FORMAT image, write;  // (a colour chain's: a depth chain's format is no focus image family)
+    if (n && images[0] && focus_image_formats(real_desc(images[0]).Format, image, write))
+        post.chainFormat.store(static_cast<int>(real_desc(images[0]).Format));
     logf(
         "d3d12 multiview: post: swap chain %p's %u image(s) known (the final pass is the draw, copy or resolve that "
         "writes one submitted as a projection view)",

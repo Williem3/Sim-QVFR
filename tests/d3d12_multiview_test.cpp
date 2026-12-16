@@ -532,6 +532,13 @@ void post_logic_checks() {
         mv::final_formats(DXGI_FORMAT_R10G10B10A2_UNORM, ours, copy);
         const bool ten = ours == DXGI_FORMAT_R10G10B10A2_TYPELESS && copy == DXGI_FORMAT_R10G10B10A2_UNORM;
         const bool msaa = mv::final_target_why(4, DXGI_FORMAT_R8G8B8A8_UNORM) != nullptr;
+        // The focus image's copy group and UAV member of the submitted image's format (a BGRA sRGB chain: BGRA
+        // typeless, written through BGRA UNORM); a depth chain's format is no group of ours.
+        DXGI_FORMAT image{}, write{};
+        const bool bgra = mv::focus_image_formats(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, image, write) &&
+                          image == DXGI_FORMAT_B8G8R8A8_TYPELESS && write == DXGI_FORMAT_B8G8R8A8_UNORM;
+        const bool depthNot =
+            !mv::focus_image_formats(DXGI_FORMAT_D32_FLOAT, image, write) && image == DXGI_FORMAT_R8G8B8A8_UNORM;
         // The source: 29 frames without one hold, the 30th falls back to the debug view, a final pass takes over.
         uint32_t without = 0;
         mv::FocusFrom from = mv::FocusFrom::kRoomOutput;
@@ -544,11 +551,11 @@ void post_logic_checks() {
         from = mv::focus_from(true, true, without, 30, from);
         const bool back = from == mv::FocusFrom::kFinalPass && without == 0;
         const bool ok = wholeOk && rightOk && perEye && notSubmitted && partWhy && srgb && ten && msaa && held29 &&
-                        fell && stays && back;
+                        fell && stays && back && bgra && depthNot;
         std::printf(
             "d3d12 multiview gate F1b final logic: whole=%d right=%d per_eye=%d not_submitted=%d srgb=%d ten_bit=%d "
-            "msaa_refused=%d held29=%d fallback30=%d back=%d -> %s\n",
-            wholeOk, rightOk, perEye, notSubmitted, srgb, ten, msaa, held29, fell, back,
+            "msaa_refused=%d held29=%d fallback30=%d back=%d image_bgra=%d image_depth_not=%d -> %s\n",
+            wholeOk, rightOk, perEye, notSubmitted, srgb, ten, msaa, held29, fell, back, bgra, depthNot,
             ok ? "PASS" : "CHECK (see above)");
         std::printf("d3d12 multiview gate F1b final logic control: a viewport over part of the image (%s) -> %s\n",
                     partWhy ? partWhy : "taken", partWhy ? "FAIL as it must" : "CHECK (taken)");
@@ -2618,7 +2625,7 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
             const int fromFinal = mv::post_source();
             const std::vector<uint8_t> game =
                 bytes8(sw.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kAtlasW, kEye, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-            int gameWrong = 0, finalWrong = -1;
+            int gameWrong = 0, finalWrong = -1, handed = -1;
             for (UINT y = 0; y < kEye; ++y)
                 for (UINT x = 0; x < kAtlasW; ++x)
                     for (int c = 0; c < 3; ++c)
@@ -2630,7 +2637,9 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
             D3D12_RESOURCE_STATES imgState{};
             const uint64_t serial0 = mv::debug_serial();
             if (mv::debug_image(img, imgState) && img && img->GetDesc().Width == areaW) {
-                const std::vector<uint8_t> q = bytes8(img, imgState, areaW, areaH, DXGI_FORMAT_R8G8B8A8_UNORM);
+                // (handed in the submitted image's own format: the compositor reads it as it reads the eyes)
+                handed = static_cast<int>(img->GetDesc().Format);
+                const std::vector<uint8_t> q = bytes8(img, imgState, areaW, areaH, img->GetDesc().Format);
                 finalWrong = 0;
                 for (UINT y = 0; y < areaH; ++y)
                     for (UINT x = 0; x < areaW; ++x)
@@ -2641,10 +2650,12 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                                               : 1;
             }
             const bool finalOk = doubled && fromFinal == 2 && gameWrong == 0 && finalWrong == 0 &&
-                                 mv::debug_serial() >= serial0 && errors("final pass") == 0;
+                                 handed == static_cast<int>(sw->GetDesc().Format) && mv::debug_serial() >= serial0 &&
+                                 errors("final pass") == 0;
             std::printf(
-                "d3d12 multiview gate F1b final pass: doubled=%d source=%d game_wrong=%d image_wrong=%d of %u -> %s\n",
-                doubled ? 1 : 0, fromFinal, gameWrong, finalWrong, areaW * areaH * 3,
+                "d3d12 multiview gate F1b final pass: doubled=%d source=%d game_wrong=%d image_wrong=%d of %u "
+                "handed_fmt=%d -> %s\n",
+                doubled ? 1 : 0, fromFinal, gameWrong, finalWrong, areaW * areaH * 3, handed,
                 finalOk ? "PASS" : "CHECK (see the FAIL lines)");
             check(finalOk,
                   "final pass: the draw into the submitted image made again into our texture (the focus image its "

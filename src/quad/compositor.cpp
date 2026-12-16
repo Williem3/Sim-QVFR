@@ -249,7 +249,8 @@ bool QuadCompositor::capture_outer(ID3D12Resource* appImage) {
         return false;
     const D3D12_RESOURCE_DESC desc = appImage->GetDesc();
     bool fresh = false;
-    if (!outer_ || outer_->GetDesc().Width != desc.Width || outer_->GetDesc().Height != desc.Height) {
+    if (!outer_ || outer_->GetDesc().Width != desc.Width || outer_->GetDesc().Height != desc.Height ||
+        outer_->GetDesc().Format != desc.Format) {  // (a new chain format: CopyResource needs the same one)
         D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC outerDesc = desc;
         outerDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -343,7 +344,7 @@ UINT QuadCompositor::bind_sources(UINT slotIndex, ID3D12Resource* focus) {
     auto srv = [&](ID3D12Resource* r, UINT index) {
         const D3D12_RESOURCE_DESC d = r->GetDesc();
         D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
-        v.Format = is_typeless_colour(d.Format) ? viewFormat_ : d.Format;
+        v.Format = compose_read_format(d.Format, viewFormat_);  // (one rule: eyes, focus, pieces)
         v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.Texture2D.MipLevels = 1;
@@ -360,6 +361,21 @@ UINT QuadCompositor::bind_sources(UINT slotIndex, ID3D12Resource* focus) {
         device_->CreateShaderResourceView(nullptr, &none, srv_cpu(slotIndex * kSrvsPerSlot));
     }
     srv(focus, slotIndex * kSrvsPerSlot + 1);
+    if (outer_) {  // (each change: the focus image must be decoded as the eyes are, or it looks lifted and milky)
+        const DXGI_FORMAT focusFormat = focus->GetDesc().Format, outerFormat = outer_->GetDesc().Format;
+        if (focusFormat != focusSaid_ || outerFormat != outerSaid_) {
+            focusSaid_ = focusFormat;
+            outerSaid_ = outerFormat;
+            const DXGI_FORMAT focusRead = compose_read_format(focusFormat, viewFormat_),
+                              outerRead = compose_read_format(outerFormat, viewFormat_);
+            logf("compositor: focus image fmt %d read as %d, eyes fmt %d read as %d (view fmt %d): %s",
+                 static_cast<int>(focusFormat), static_cast<int>(focusRead), static_cast<int>(outerFormat),
+                 static_cast<int>(outerRead), static_cast<int>(viewFormat_),
+                 is_srgb_colour(focusRead) == is_srgb_colour(outerRead)
+                     ? "decoded as the eyes are"
+                     : "NOT decoded as the eyes are (sRGB on one side only)");
+        }
+    }
     srv(light_.Get(), slotIndex * kSrvsPerSlot + 2);
     UINT pieceMask = 0;
     for (UINT p = 0; p < 3; ++p) {
@@ -561,7 +577,7 @@ bool QuadCompositor::draw_scaled(ID3D12Resource* source, ID3D12Resource* target,
     {  // the source in the outer view's place (t0, which UpscalePS reads)
         const D3D12_RESOURCE_DESC d = source->GetDesc();
         D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
-        v.Format = is_typeless_colour(d.Format) ? viewFormat_ : d.Format;
+        v.Format = compose_read_format(d.Format, viewFormat_);  // (one rule: eyes, focus, pieces)
         v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.Texture2D.MipLevels = 1;

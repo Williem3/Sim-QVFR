@@ -790,6 +790,40 @@ inline void final_formats(DXGI_FORMAT view, DXGI_FORMAT& ours, DXGI_FORMAT& copy
             ours = copy = view;
     }
 }
+// The focus image is made in the submitted swap chain image's own format (the compositor then reads it by the rule it
+// reads the eyes by). Here: that format's copy group (its typeless format: a byte copy between members is allowed) and
+// a member a UAV can write (the debug view's stage). False: a format of no group of ours (unknown, depth): group and
+// write R8G8B8A8_UNORM.
+inline bool focus_image_formats(DXGI_FORMAT submitted, DXGI_FORMAT& image, DXGI_FORMAT& write) {
+    switch (submitted) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            image = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+            write = DXGI_FORMAT_R8G8B8A8_UNORM;
+            return true;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            image = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+            write = DXGI_FORMAT_B8G8R8A8_UNORM;
+            return true;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            image = DXGI_FORMAT_R10G10B10A2_TYPELESS;
+            write = DXGI_FORMAT_R10G10B10A2_UNORM;
+            return true;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            image = DXGI_FORMAT_R16G16B16A16_TYPELESS;
+            write = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            return true;
+        default:
+            image = write = DXGI_FORMAT_R8G8B8A8_UNORM;
+            return false;
+    }
+}
+
 // The post's focus image source after a frame (post_frame): the final pass's texture of ours when one was drawn (it
 // reads the room's last outputs: the latest display image), else the last doubled room output in a display format,
 // else, after `fallbackAfter` frames in a row with neither, the debug source (the scene colour's slice 1, tonemapped by
