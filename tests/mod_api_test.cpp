@@ -3211,11 +3211,36 @@ void d3d12_multiview_append() {
     check(t && t->focus_source && t->focus_hand_back &&
               offsetof(SqvfrD3D12MultiView, focus_source) ==
                   offsetof(SqvfrD3D12MultiView, debug_serial) + sizeof(t->debug_serial) &&
-              offsetof(SqvfrD3D12MultiView, focus_hand_back) + sizeof(t->focus_hand_back) ==
-                  sizeof(SqvfrD3D12MultiView) &&
               t->focus_source(nullptr, nullptr, &source) == 0 &&
               t->focus_hand_back(nullptr, nullptr, 0, nullptr, 0) == 0,
           "d3d12_multiview: focus_source / focus_hand_back appended after debug_serial; refused with nothing started");
+    // focus_copy (appended 2026-12-15) after focus_hand_back, the table's new end; SqvfrD3D12MultiViewSource::stateFrom
+    // after format: a source cut before it (a mod built before it) reads "not known", and focus_copy copies nothing
+    // (never an assumed state). Refused with nothing started.
+    SqvfrD3D12MultiViewSource oldSource{sizeof(oldSource)};
+    oldSource.stateFrom = 1;
+    oldSource.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewSource, stateFrom));
+    const SqvfrD3D12MultiViewSource readOldSource = sqvfr::read_sized(&oldSource);
+    check(t && t->focus_copy &&
+              offsetof(SqvfrD3D12MultiView, focus_copy) ==
+                  offsetof(SqvfrD3D12MultiView, focus_hand_back) + sizeof(t->focus_hand_back) &&
+              offsetof(SqvfrD3D12MultiView, focus_copy) + sizeof(t->focus_copy) == sizeof(SqvfrD3D12MultiView) &&
+              offsetof(SqvfrD3D12MultiViewSource, stateFrom) ==
+                  offsetof(SqvfrD3D12MultiViewSource, format) + sizeof(oldSource.format) &&
+              readOldSource.stateFrom == 0 && t->focus_copy(nullptr, &oldSource, 0, nullptr, 0) == 0 &&
+              t->focus_copy(nullptr, nullptr, 0, nullptr, 0) == 0,
+          "d3d12_multiview: focus_copy appended after focus_hand_back; a source cut before stateFrom reads it not "
+          "known; refused with nothing started");
+    // A table as this branch's core built it before focus_copy (cut at focus_hand_back): a mod's reach test says no.
+    SqvfrD3D12MultiView cutTable = *t;
+    cutTable.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_copy));
+    const auto* cutAt = &cutTable;
+    check(offsetof(SqvfrD3D12MultiView, focus_copy) + sizeof(cutAt->focus_copy) > cutAt->size,
+          "d3d12_multiview: a core's table cut before focus_copy doesn't reach it (ACE then runs no focus DLSS)");
+    // The counters appended after HAND_BACKS_DROPPED keep their numbers (a mod built before them never asks).
+    check(SQVFR_MV12_PER_EYE_UAV_KEPT == SQVFR_MV12_HAND_BACKS_DROPPED + 1 && SQVFR_MV12_FOCUS_COPIES == 52 &&
+              t->count(SQVFR_MV12_FOCUS_COPIES) == 0 && t->count(SQVFR_MV12_POST_HELD) == 0,
+          "d3d12_multiview: counters appended after HAND_BACKS_DROPPED, 0 in a process where nothing started");
 }
 
 int SIM_QVFR_TEST_MAIN() {

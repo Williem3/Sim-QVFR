@@ -281,16 +281,35 @@ pass and switches them in. What each side does:
   heap limit). A **veil** (a texture the atlas's size over 2^k each way: bloom, blur levels made from the eyes) is
   resampled per focus box into a texture of ours just before the doubled pass reads it. A dispatch's groups are cut
   with its compute shader's numthreads, read from its PSV0 part (validator 1.6 on: an older shader's dispatches stay
-  single), and a dispatch that covers one eye stays single; a pass whose tables are in another heap (a library's own,
-  NGX's) stays single and its room outputs' slice 1 is left as it was. A `ResolveSubresource` between two room textures
+  single), and a dispatch whose groups fit one eye (at any pixels a thread, unless its height says the atlas at the
+  same pixels a thread each way) stays single; a pass whose tables are in another heap (a library's own, NGX's) stays
+  single and its room outputs' slice 1 is left as it was. Never doubled either: a pass with a root UAV, a bound table
+  with an unbounded UAV range, a root signature with `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` (what its shaders touch isn't
+  in its tables), a pass on a compute list (async compute), and a full-screen draw stage 1 refused for any reason but
+  "a scene draw" never goes on to stage 2. The heap tail's slots are freed by a fence of the core's, signalled on the
+  queue right after each submission that holds them (`ExecuteCommandLists` is hooked with the stage); the grown heap's
+  `GetDesc` answers the game's size (the runtime's own modules see ours). **Post whole or no focus image:** a pass that
+  should be doubled but was kept single for a passing reason (the tail full, a veil's state or a numthreads not known),
+  a doubled pass that reads an atlas-size texture outside the room (eye layout at focus coordinates), or a frame whose
+  doubled outputs are all HDR intermediates holds the focus image (the eyes alone, `SQVFR_MV12_POST_HELD`) until a
+  whole frame: `post: focus image held: ...` / `post: focus image shown again ...`. **Slice probe:** stage 1 reaches
+  slice 1 through `Texture2DArray` views of first slice 1 where the game's shaders declare one layer, proven on WARP
+  and NVIDIA; at the first doubled dispatch and every 900 frames after, the core copies slice 0's focus-view area before
+  and after its doubled dispatch and slice 1's after, compares them on the GPU and reads the counts once the list has
+  run: `post: slice probe N on P (...): slice 0 unchanged by our dispatch (0 of W words), slice 1 differs from it in D
+  -> PASS`; slice 0 changed turns stage 1 off for the session (`-> CHECK`, `SQVFR_MV12_SLICE_PROBE_FAILS`). On an
+  adapter that isn't NVIDIA's stage 1 stays off (`post: adapter ... stage 1 OFF on this adapter`). Veils the game
+  releases or makes again at another size retire the core's texture made for them (`post: veil P changed ...`,
+  `SQVFR_MV12_VEILS_MADE` / `_VEILS_RETIRED`). A `ResolveSubresource` between two room textures
   (the game's MSAA resolve) resolves slice 1 too (`SQVFR_MV12_SLICE_RESOLVES`). With the stage, `debug_image` answers slice 1 of the game's
-  final room output (last frame's last doubled pass's output, copied as each frame's doubled pass into it ends) as it
-  is, no tonemap (`debugImage` 1 keeps the scene-colour debug view). The core records every CBV/SRV/UAV view and
+  final room output (last frame's last doubled pass's output in a display format, 8- or 10-bit UNORM: never an HDR
+  intermediate; copied as each frame's doubled pass into it ends) as it is, no tonemap (`debugImage` 1 keeps the scene-colour debug view). The core records every CBV/SRV/UAV view and
   descriptor copy the game makes, and its compute root arguments (put back after its own dispatch) once a stage or the
   census is asked for. Lines: `d3d12 multiview: post: pipeline P <vs> <ps> full-screen draw|dispatch WxHxD: <verdict>
   (tables: ...)` once per pipeline and verdict, `post: veil ...`, `post: the focus image from ...`, `post: the game's
   shader-visible heap of N descriptors ...` and a summary each second (`post: last second ...`;
-  `SQVFR_MV12_POST_*`, `_VEILS_RESAMPLED`, `_FINAL_COPIES` count it). Assumes the post reads by pixel position or by
+  `SQVFR_MV12_POST_*`, `_VEILS_RESAMPLED`, `_FINAL_COPIES` count it), and `post: last second heap tail slots in flight
+  N of T; ...` with `recording: last second ...` (what recording views and barriers cost on the game's threads). Assumes the post reads by pixel position or by
   the atlas's UV (a pass that reads its own eye's constants by x sees the left eye's in the right focus view when that
   view sits left of the eye split). `SQVFR_MV12_STAGE_PER_EYE`: each draw (or `ExecuteIndirect`) outside a stereo pass
   into room targets with one viewport over exactly one eye (transparents, OIT, particles, mirrors: drawn once per eye)
@@ -299,21 +318,33 @@ pass and switches them in. What each side does:
   with two viewports (the eye, its focus view) and the eye's own constants (the core's ring holds four views a frame).
   A pipeline whose VS isn't a stereo one is kept (its stream and shaders, up to 256 MB) and its twin made on the core's
   threads (disk-cached) at the first draw it makes into one eye; until it lands those draws stay eye only
-  (`SQVFR_MV12_PER_EYE_WAITING`). Lines: `d3d12 multiview: per eye: pipeline P <vs> <ps> into the left|right eye:
+  (`SQVFR_MV12_PER_EYE_WAITING`). Never a draw that may write a UAV (written twice would be wrong: OIT lists, counters):
+  its VS or PS declares one (PSV0), or, its shaders not saying, its root signature binds one (a root UAV set, a UAV
+  range in a bound table, the heap indexed by the shaders): `... into the left eye: its shaders declare a UAV ...: eye
+  only` (`SQVFR_MV12_PER_EYE_UAV_KEPT`). Lines: `d3d12 multiview: per eye: pipeline P <vs> <ps> into the left|right eye:
   <what it got>` (once per pipeline, eye and outcome), `pipeline P: per-eye twin T ready (...)` or `no per-eye twin:
   <why>`, and `per eye: last second ...` (`SQVFR_MV12_PER_EYE_DOUBLED`, `_PER_EYE_TWINS`). `SQVFR_MV12_STAGE_DLSS`
   (with POST): the game's upscaler can't read a second array slice, so a mod that knows the game's upscaler calls
   (ACE: its NGX evaluations) upscales the focus views itself: `focus_source(list, input, &src)` traces each input to
   the room texture whose slice 1 holds its focus views (the texture itself, one it was copied from, one a pass that
   made it read, else the only single-sample room texture of its format) and gives that slice's subresource, its state
-  in the list, each focus view's rectangle and the density (the factor the eye's jitter and motion vectors take in the
-  focus view); the mod copies the focus view out, upscales it and calls `focus_hand_back(list, gameOutput, eye, ours,
-  state)`: ours goes into slice 1 of the game's output if it is a room texture, else after the game next copies its
-  output into one or a pass reads it and writes one (within two frames). `SqvfrD3D12MultiViewFrame.focusShift`
+  (`stateFrom` 1: the list's own barriers; 2: as the list closed last that moved it left it; 0: not known, never
+  assume one), each focus view's rectangle and the density (the factor the eye's jitter and motion vectors take in the
+  focus view); `focus_copy(list, &src, eye, ours, oursState)` (appended 2026-12-15) copies the focus view out into
+  your texture at 0,0, moving slice 1 from its state and back (a depth-stencil room texture goes whole into a stage of
+  the core's first: D3D12 copies those only whole; refused, 0 and a line, when the state isn't known); the mod
+  upscales it and calls `focus_hand_back(list, gameOutput, eye, ours, state)`: ours goes into slice 1 of the game's
+  output if it is a room texture; else the game's next pass that reads its output over that eye and is made again on
+  slice 1 reads ours in its place (its own work, a composite or a sharpen, then applies to ours: `dlss: focus view E's
+  upscaled image read in place of the game's output ...`, `SQVFR_MV12_HANDS_READ`), or, when none is, ours is copied
+  after the game copies its output into a room texture or a pass reads it and writes one (within two frames; that
+  pass's own work is then missing from the focus view). Keep `ours` alive until the list has run: retire a texture or
+  upscaler you replace (a live resize) only frames later. `SqvfrD3D12MultiViewFrame.focusShift`
   (appended) shifts each focus view's geometry in the focus pass by sub-pixels (focus pixels, x right, y down): the
   mod's own jitter in place of the eye's. Lines: `d3d12 multiview: dlss: texture P's focus views are in room texture
   R (...)`, `dlss: texture P traced to room texture R (...)`, `dlss: focus view E's upscaled image put into ... /
-  waits for ... / dropped`, `dlss: last second ...` (`SQVFR_MV12_FOCUS_SOURCES`, `_HAND_BACKS`, `_HAND_BACKS_DROPPED`).
+  waits for ... / dropped`, `dlss: last second ...` (`SQVFR_MV12_FOCUS_SOURCES`, `_FOCUS_COPIES`, `_HAND_BACKS`,
+  `_HANDS_READ`, `_HAND_BACKS_DROPPED`).
   Not yet: an upscaler below DLAA on the focus views, placed (heap) targets, multisampled final copies.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.

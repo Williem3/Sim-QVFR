@@ -24,9 +24,13 @@
 //    again on slice 1, cut to the focus views: its tables remade in a tail of the game's heap with slice-1 views (every
 //    CBV/SRV/UAV view and descriptor copy recorded), veils (the atlas at 1 / 2^k) resampled per focus box first. The
 //    focus image is then slice 1 of the game's final room output.
+//    Its heap-tail slots are freed by our fence on the queue the game submits on; a pass that should be doubled kept
+//    single for a passing reason holds the focus image (the eyes alone) until a whole frame; a slice probe on sample
+//    frames checks a doubled dispatch leaves slice 0 alone (else stage 1 off); NVIDIA adapters only until proven.
 //  - F1b stage 2, per eye (kStagePerEye): a draw outside a stereo pass into room targets over exactly one eye
 //    (transparents, particles, mirrors) is made again into that eye's focus view by a per-eye twin (VS kPerEyeToPair,
-//    focus from the flag; its PS kPixelFocusToEye from viewport 1), with the eye's own constants (ring: 4 a frame).
+//    focus from the flag; its PS kPixelFocusToEye from viewport 1), with the eye's own constants (ring: 4 a frame);
+//    never a draw whose shaders (or root signature) write a UAV.
 // Logs: one "d3d12 multiview:" line per decision (a root signature appended or refused, a room texture made, a twin made
 // or refused with its reason, the first doubled draw, ...) and a summary each second while it runs.
 #pragma once
@@ -98,8 +102,9 @@ bool running();  // the hooks are in
 bool focus_ready();
 // F1b stage 3 (kStageDlss): a texture the game hands its upscaler, traced to the room texture whose slice 1 holds its
 // focus views: itself, the room texture it was copied from, the one a pass that made it read, else the only
-// single-sample room texture of its format. `state`: that slice-1 subresource's state in `list` as the game's barriers
-// left it (0: not seen in that list). `rect`, `density`: focus_rects of the frame being recorded.
+// single-sample room texture of its format. `state`: that slice-1 subresource's state (stateFrom 1: as `list`'s
+// barriers left it; 2: as the list closed last that moved it left it, `list` not moving it; 0: not known, `state` 0).
+// `rect`, `density`: focus_rects of the frame being recorded.
 struct FocusSource {
     ID3D12Resource* room = nullptr;
     UINT subresource = 0;  // slice 1, mip 0
@@ -108,13 +113,30 @@ struct FocusSource {
     uint32_t rect[2][4] = {};
     float density[2] = {};
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    int stateFrom = 0;
 };
 bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, FocusSource& out);
+// Focus view `eye` of `source` copied out of slice 1 into `ours` at 0,0 (in `oursState`, put back after), on `list`:
+// 1 copied, 2 copied through a stage of ours (a depth-stencil room texture: D3D12 copies those only whole), 0 refused
+// (logged: slice 1's state not known, a format that doesn't copy).
+int focus_copy(ID3D12GraphicsCommandList* list, const FocusSource& source, int eye, ID3D12Resource* ours,
+               D3D12_RESOURCE_STATES oursState);
 // Our upscaled focus view `eye` (`ours`, focusW x focusH, in `oursState`) into slice 1 of the room texture the game's
-// upscaler output goes to: now when `gameOutput` is a room texture (1), else when the game next copies it into one or a
-// pass reads it and writes one (2, pending for two frames). 0: refused (logged).
+// upscaler output goes to: now when `gameOutput` is a room texture (1); else (2, pending for two frames) read in place
+// of `gameOutput` by the game's next pass that reads it over that eye and is made again on slice 1 (its own work then
+// applies to ours), or, when no such pass does, copied after the game's copy or pass that moves it into a room texture.
+// 0: refused (logged). The core holds `ours` while pending; the caller keeps it alive until `list` has run.
 int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
                     D3D12_RESOURCE_STATES oursState);
+// Stage 1 on any adapter (the tests on WARP; else NVIDIA only until its slice-1 views are proven elsewhere).
+void post_any_adapter(bool any);
+bool post_on();  // stage 1 not held off (the adapter, a failed slice probe)
+// The slice probes read so far and the last one's counts (words of slice 0 our dispatch changed, of slice 1 that differ
+// from slice 0); probe_now: the next doubled dispatch probed (the tests).
+void probe_last(uint32_t& done, uint32_t& slice0Changed, uint32_t& slice1Differs);
+void probe_now();
+// The tail of ours a grown shader-visible heap has (its GetDesc answers the game's size), 0: not grown (the tests).
+uint32_t heap_tail(ID3D12DescriptorHeap* heap);
 
 // The room census's busiest pipeline so far this second (the tests): draws into room targets outside a stereo pass.
 struct RoomCensusRow {
@@ -199,6 +221,14 @@ enum Count : uint32_t {
     kFocusSources,
     kHandBacks,
     kHandBacksDropped,
+    kPerEyeUavKept,    // F1b stage 2: per-eye draws kept eye only, their shaders (or root signature) writing a UAV
+    kVeilsMade,        // F1b stage 1: veil textures of ours made (again when the game's veil changed size or format)
+    kVeilsRetired,     // ... retired (the game's veil released or changed)
+    kHandsRead,        // F1b stage 3: hand-backs read in place of the game's output by the pass made again on slice 1
+    kSliceProbes,      // F1b stage 1: slice probes read (slice 0 unchanged by our doubled dispatch, slice 1 its own)
+    kSliceProbeFails,  // ... that found slice 0 changed (stage 1 then off for the session)
+    kPostHeld,         // frames whose focus image was held: last frame's post wasn't whole (the log names why)
+    kFocusCopies,      // F1b stage 3: focus views copied out of slice 1 for the mod's upscaler (focus_copy)
     kCounts
 };
 uint64_t count(Count which);

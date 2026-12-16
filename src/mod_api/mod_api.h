@@ -546,6 +546,9 @@ typedef struct SqvfrD3D12MultiViewSource {
     uint32_t rect[2][4];  /* each focus view's x, y, width, height in that slice (the frame being recorded) */
     float density[2];     /* focus pixels per eye pixel, x and y: the eye's jitter and motion vectors scale by it */
     int32_t format;       /* the room texture's DXGI_FORMAT */
+    /* Appended to ABI 1 (2026-12-15): where `state` came from: 1 the list's own barriers, 2 the list closed last that
+     * moved the room texture (the list given doesn't move it), 0 not known (`state` 0: copy nothing). */
+    int32_t stateFrom;
 } SqvfrD3D12MultiViewSource;
 
 typedef struct SqvfrD3D12MultiView {
@@ -571,12 +574,21 @@ typedef struct SqvfrD3D12MultiView {
     /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_DLSS: a mod that upscales the focus views itself (the
      * game's upscaler can't read a second array slice). focus_source: `resource` (an input the game hands its upscaler)
      * traced to its focus views, `list` the game's command list (ID3D12GraphicsCommandList*); 1 found. focus_hand_back:
-     * the mod's upscaled focus view `eye` (`ours`, an ID3D12Resource* in D3D12_RESOURCE_STATES `oursState`, held by the
-     * core until used) put into slice 1 of the room texture the game's upscaler output `gameOutput` goes to: 1 now
-     * (it is a room texture), 2 when the game next copies it into one or a pass reads it and writes one (within two
-     * frames), 0 refused. */
+     * the mod's upscaled focus view `eye` (`ours`, an ID3D12Resource* in D3D12_RESOURCE_STATES `oursState`) put into
+     * slice 1 of the room texture the game's upscaler output `gameOutput` goes to: 1 now (it is a room texture), 2
+     * pending (within two frames): read in place of `gameOutput` by the game's next pass over that eye that the core
+     * makes again on slice 1, else copied after the game's copy or pass that moves `gameOutput` into a room texture;
+     * 0 refused. The core holds a reference to `ours` while it is pending; the mod keeps `ours` alive (and unchanged)
+     * until the list the copy is recorded in has run: a texture it replaces is released only frames later. */
     int32_t (*focus_source)(void* list, void* resource, SqvfrD3D12MultiViewSource* out);
     int32_t (*focus_hand_back)(void* list, void* gameOutput, int32_t eye, void* ours, int32_t oursState);
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_DLSS: focus view `eye` of `source` (focus_source's
+     * answer) copied out of slice 1 into the mod's `ours` (an ID3D12Resource* in `oursState`, put back after) at 0,0, on
+     * `list`: the core moves slice 1 from its state and back, and copies a depth-stencil room texture whole into a
+     * stage of its own first (D3D12 copies those only whole). 1 copied, 2 copied through the stage, 0 refused (the
+     * log says why: slice 1's state not known, a format that doesn't copy). */
+    int32_t (*focus_copy)(void* list, const SqvfrD3D12MultiViewSource* source, int32_t eye, void* ours,
+                          int32_t oursState);
 } SqvfrD3D12MultiView;
 
 enum {
@@ -636,7 +648,19 @@ enum {
      * outputs handed back into slice 1, hand-backs dropped. */
     SQVFR_MV12_FOCUS_SOURCES = 42,
     SQVFR_MV12_HAND_BACKS = 43,
-    SQVFR_MV12_HAND_BACKS_DROPPED = 44
+    SQVFR_MV12_HAND_BACKS_DROPPED = 44,
+    /* Appended to ABI 1 (2026-12-15): per-eye draws kept eye only (their shaders or root signature write a UAV); veil
+     * textures made and retired; hand-backs read in place of the game's output by the pass made again; slice probes
+     * read and failed (stage 1 then off); frames whose focus image was held (post not whole); focus views copied out
+     * (focus_copy). */
+    SQVFR_MV12_PER_EYE_UAV_KEPT = 45,
+    SQVFR_MV12_VEILS_MADE = 46,
+    SQVFR_MV12_VEILS_RETIRED = 47,
+    SQVFR_MV12_HANDS_READ = 48,
+    SQVFR_MV12_SLICE_PROBES = 49,
+    SQVFR_MV12_SLICE_PROBE_FAILS = 50,
+    SQVFR_MV12_POST_HELD = 51,
+    SQVFR_MV12_FOCUS_COPIES = 52
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */

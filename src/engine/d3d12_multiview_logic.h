@@ -370,7 +370,8 @@ inline LaunchVerdict launch_verdict(double oursMs, double pipelinesD3d12Ms, doub
 // The stages a mod opts into (SqvfrD3D12MultiViewStart::stages, appended 2026-12-15): none for a mod built before it.
 inline constexpr uint32_t kStagePost = 1;    // full-screen draws and dispatches into room textures doubled on slice 1
 inline constexpr uint32_t kStagePerEye = 2;  // per-eye draws into room targets drawn a second time into the focus view
-inline constexpr uint32_t kStageDlss = 4;    // DLSS per focus view (not built yet: logged)
+inline constexpr uint32_t kStageDlss = 4;    // DLSS per focus view: the mod upscales them (focus_source, focus_copy,
+                                             // focus_hand_back), needs kStagePost
 
 // A compute shader's thread group size from its container's PSV0 part (PSVRuntimeInfo2, validator 1.6 on: bytes 36-47
 // of the runtime info; its stage byte at 24 says compute). False: no PSV0, an older one, or not a compute shader.
@@ -398,6 +399,39 @@ inline bool psv_numthreads(const void* code, size_t size, uint32_t (&out)[3]) {
     return false;
 }
 
+// Whether a shader declares a UAV (PSV0's resource bindings: a typed, raw or structured UAV): 1 yes, 0 no, -1 not known
+// (no PSV0, a DXBC container, or one cut short). A per-eye draw whose shaders write a UAV is never made again.
+inline int psv_declares_uav(const void* code, size_t size) {
+    const auto* p = static_cast<const uint8_t*>(code);
+    uint32_t parts = 0, total = 0;
+    if (!p || size < 32 || std::memcmp(p, "DXBC", 4) != 0 || !read_u32(p, size, 24, total) || total > size ||
+        !read_u32(p, size, 28, parts) || parts > 64)
+        return -1;
+    for (uint32_t i = 0; i < parts; ++i) {
+        uint32_t at = 0, length = 0;
+        if (!read_u32(p, size, 32 + 4 * static_cast<size_t>(i), at) ||
+            !read_u32(p, size, static_cast<size_t>(at) + 4, length))
+            return -1;
+        if (std::memcmp(p + at, "PSV0", 4) != 0) continue;
+        const size_t base = static_cast<size_t>(at) + 8;
+        if (length > size - base) return -1;
+        const uint8_t* part = p + base;
+        uint32_t infoSize = 0, count = 0, entry = 0;
+        if (!read_u32(part, length, 0, infoSize) || !read_u32(part, length, 4 + static_cast<size_t>(infoSize), count))
+            return -1;
+        if (!count) return 0;
+        const size_t first = 8 + static_cast<size_t>(infoSize) + 4;
+        if (!read_u32(part, length, first - 4, entry) || entry < 16) return -1;
+        for (uint32_t k = 0; k < count; ++k) {
+            uint32_t type = 0;  // PSVResourceType: 6-9 the UAVs (typed, raw, structured, with a counter)
+            if (!read_u32(part, length, first + static_cast<size_t>(k) * entry, type)) return -1;
+            if (type >= 6 && type <= 9) return 1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
 // A dispatch over the eye atlas cut to the focus views' area (0, 0 to areaW x areaH in slice 1): each axis's groups x
 // numthreads x k pixels a thread (1, 2, 4, 8 or 16) must cover the atlas once (the game's own dispatch over it); then
 // as few groups as cover the area. False with `why`: a dispatch that covers part of the atlas (one eye) or some other
@@ -407,28 +441,42 @@ struct DispatchCut {
     uint32_t perThread[2] = {};
     const char* why = nullptr;
 };
+// The pixels a thread covers when `cover` threads span `extent` once (1-16, a power of two), 0: none.
+inline uint32_t per_thread(uint64_t cover, uint32_t threads, uint32_t extent) {
+    for (uint32_t f = 1; f <= 16; f *= 2)
+        if (cover * f >= extent && cover * f < extent + static_cast<uint64_t>(f) * threads) return f;
+    return 0;
+}
 inline bool dispatch_cut(const uint32_t (&groups)[3], const uint32_t (&threads)[3], uint32_t atlasW, uint32_t atlasH,
                          uint32_t areaW, uint32_t areaH, DispatchCut& out) {
     out = {};
-    const uint32_t atlas[2] = {atlasW, atlasH}, area[2] = {areaW, areaH};
+    if (!threads[0] || !threads[1]) {
+        out.why = "its numthreads is 0";
+        return false;
+    }
+    const uint64_t cover[2] = {static_cast<uint64_t>(groups[0]) * threads[0],
+                               static_cast<uint64_t>(groups[1]) * threads[1]};
+    const uint32_t kx = per_thread(cover[0], threads[0], atlasW), ky = per_thread(cover[1], threads[1], atlasH);
+    // One eye's width at some k pixels a thread is the atlas's at 2k: the same groups fit both. Taken as the atlas
+    // only when its height agrees (the same k each way) and the eye reading doesn't; else kept single.
+    const uint32_t keye = per_thread(cover[0], threads[0], atlasW / 2);
+    if (keye && !(kx && ky == kx && keye != ky)) {
+        out.why = "its groups cover one eye's width (a per-eye dispatch, or not told apart from one: kept single)";
+        return false;
+    }
+    if (!kx) {
+        out.why = "its groups don't cover the atlas's width once";
+        return false;
+    }
+    if (!ky) {
+        out.why = "its groups don't cover the atlas's height once";
+        return false;
+    }
+    const uint32_t k[2] = {kx, ky}, area[2] = {areaW, areaH};
     for (int a = 0; a < 2; ++a) {
-        const uint64_t cover = static_cast<uint64_t>(groups[a]) * threads[a];
-        // (one eye's width at a thread a pixel reads as the atlas at two: a per-eye dispatch, refused)
-        if (a == 0 && cover >= atlas[0] / 2 && cover < atlas[0] / 2 + threads[0]) {
-            out.why = "its groups cover one eye's width (a per-eye dispatch: kept single)";
-            return false;
-        }
-        uint32_t k = 0;
-        for (uint32_t f = 1; f <= 16 && !k; f *= 2)
-            if (cover * f >= atlas[a] && cover * f < atlas[a] + static_cast<uint64_t>(f) * threads[a]) k = f;
-        if (!k || !threads[a]) {
-            out.why = a == 0 ? "its groups don't cover the atlas's width once"
-                             : "its groups don't cover the atlas's height once";
-            return false;
-        }
-        const uint64_t step = static_cast<uint64_t>(threads[a]) * k;
+        const uint64_t step = static_cast<uint64_t>(threads[a]) * k[a];
         out.groups[a] = static_cast<uint32_t>(std::min<uint64_t>(groups[a], (area[a] + step - 1) / step));
-        out.perThread[a] = k;
+        out.perThread[a] = k[a];
     }
     out.groups[2] = groups[2];
     return true;
@@ -470,35 +518,136 @@ inline bool slice_uav(D3D12_UNORDERED_ACCESS_VIEW_DESC& v) {
     return true;
 }
 
-// Descriptors of ours in the tail of the game's shader-visible heap, a ring by frames: a slot used in frame n is
-// taken again from frame n + safeFrames on (the GPU long past it). False: the slots ahead are still in flight.
+// Descriptors of ours in the tail of the game's shader-visible heap, a ring freed by the GPU: a slot is taken while
+// the list it was recorded into isn't submitted (kPending), stamped at the submission with the fence value our signal
+// after it gets on that queue (stamp_of), and free again once that queue's fence has passed it. A list reset without a
+// submission gives its slots back (release). False: the slots ahead are still in flight.
 struct DescriptorRing {
-    uint32_t size = 0, cursor = 0, safeFrames = 3;
-    std::vector<uint64_t> used;  // each slot's frame + 1 (0: never used)
+    static constexpr uint32_t kQueues = 8;            // queues followed (a stamp names its queue)
+    static constexpr uint64_t kPending = UINT64_MAX;  // recorded, not submitted yet
+    static constexpr uint64_t kValueMask = (1ull << 56) - 1;
+    uint32_t size = 0, cursor = 0;
+    std::vector<uint64_t> stamp;  // each slot's: 0 free, kPending, or stamp_of(queue, value)
+    static uint64_t stamp_of(uint32_t queue, uint64_t value) {
+        return (static_cast<uint64_t>(queue + 1) << 56) | (value & kValueMask);
+    }
+    static bool done(uint64_t s, const uint64_t (&completed)[kQueues]) {
+        if (!s) return true;
+        if (s == kPending) return false;
+        const uint64_t q = (s >> 56) - 1;
+        return q < kQueues && (s & kValueMask) <= completed[q];
+    }
     void reset(uint32_t n) {
         size = n;
         cursor = 0;
-        used.assign(n, 0);
+        stamp.assign(n, 0);
     }
-    bool alloc(uint32_t n, uint64_t frame, uint32_t& at) {
+    bool alloc(uint32_t n, const uint64_t (&completed)[kQueues], uint32_t& at) {
         if (!n || n > size) return false;
-        uint32_t start = cursor + n > size ? 0 : cursor;
+        const uint32_t start = cursor + n > size ? 0 : cursor;
         for (uint32_t i = start; i < start + n; ++i)
-            if (used[i] && used[i] - 1 + safeFrames > frame) return false;
-        for (uint32_t i = start; i < start + n; ++i) used[i] = frame + 1;
+            if (!done(stamp[i], completed)) return false;
+        for (uint32_t i = start; i < start + n; ++i) stamp[i] = kPending;
         at = start;
         cursor = start + n == size ? 0 : start + n;
         return true;
     }
+    void submit(uint32_t at, uint32_t n, uint64_t s) {
+        for (uint32_t i = at; i < at + n && i < size; ++i) stamp[i] = s;
+    }
+    void release(uint32_t at, uint32_t n) {
+        for (uint32_t i = at; i < at + n && i < size; ++i)
+            if (stamp[i] == kPending) stamp[i] = 0;
+    }
+    uint32_t busy(const uint64_t (&completed)[kQueues]) const {
+        uint32_t b = 0;
+        for (const uint64_t s : stamp) b += done(s, completed) ? 0 : 1;
+        return b;
+    }
 };
+
+// Each root signature's descriptor tables (the table census, F1b's remade tables): per parameter, the descriptors a
+// table spans (bounded ranges only), which of them its ranges use and which are UAVs, whether it has an unbounded range
+// (bindless) and whether that one holds UAVs, whether it holds samplers (a sampler heap's: never remade) and whether it
+// is a root UAV (a buffer the pass writes). directHeap: the shaders may index the heap themselves (SM 6.6
+// ResourceDescriptorHeap): what they read and write isn't in the tables.
+struct TableShape {
+    bool table = false, unbounded = false, sampler = false, rootUav = false;
+    bool unboundedUav = false;  // an unbounded range of UAVs (a bindless pass that may write anything)
+    uint32_t count = 0;
+    uint64_t used = 0;  // a bit per descriptor its ranges name (count <= 64)
+    uint64_t uav = 0;   // ... of them UAVs
+};
+struct RootShape {
+    std::vector<TableShape> params;
+    bool directHeap = false;  // D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+};
+inline RootShape root_shape(const D3D12_ROOT_SIGNATURE_DESC1& d) {
+    RootShape shape;
+    shape.directHeap = (d.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0;
+    shape.params.resize(d.NumParameters);
+    for (UINT i = 0; i < d.NumParameters; ++i) {
+        const D3D12_ROOT_PARAMETER1& p = d.pParameters[i];
+        TableShape& t = shape.params[i];
+        if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) t.rootUav = true;
+        if (p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+        t.table = true;
+        uint32_t end = 0, at = 0;
+        for (UINT k = 0; k < p.DescriptorTable.NumDescriptorRanges; ++k) {
+            const D3D12_DESCRIPTOR_RANGE1& range = p.DescriptorTable.pDescriptorRanges[k];
+            const bool isUav = range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
+                t.sampler = true;
+                continue;
+            }
+            if (range.NumDescriptors == UINT_MAX) {
+                t.unbounded = true;
+                t.unboundedUav = t.unboundedUav || isUav;
+                continue;
+            }
+            if (range.OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
+                at = range.OffsetInDescriptorsFromTableStart;
+            for (uint32_t n = 0; n < range.NumDescriptors && at + n < 64; ++n) {
+                t.used |= 1ull << (at + n);
+                if (isUav) t.uav |= 1ull << (at + n);
+            }
+            if (isUav && at + range.NumDescriptors > 64) t.unboundedUav = true;  // (UAVs past what we read)
+            at += range.NumDescriptors;
+            end = std::max(end, at);
+        }
+        // A table past 64 descriptors is a bindless one (ACE's: 131072 SRVs, bounded): not read, counted as such.
+        if (end > 64) {
+            t.unbounded = true;
+            t.used = 0;
+            t.uav = 0;
+        }
+        t.count = end > 64 ? 0 : end;
+    }
+    return shape;
+}
+// Whether a draw under `shape` may write a UAV (its pixel shader: an OIT list, a counter): a UAV range in a bound table
+// (bounded or not), a root UAV set, or a heap its shaders index themselves. Such a draw is never made again.
+inline bool draw_may_write_uav(const RootShape& shape, const uint64_t* tables /* 64, 0: unbound */,
+                               uint64_t rootUavSet) {
+    if (rootUavSet || shape.directHeap) return true;
+    for (size_t i = 0; i < shape.params.size() && i < 64; ++i) {
+        const TableShape& t = shape.params[i];
+        if (t.rootUav || (t.table && tables[i] && (t.uav || t.unboundedUav))) return true;
+    }
+    return false;
+}
 
 // What a pass outside a stereo pass reads and writes, as its root arguments, tables and targets name them.
 struct PassTally {
     uint32_t roomSrv = 0, roomUav = 0, otherUav = 0, veils = 0, otherSrv = 0;
+    uint32_t hands = 0;        // a pending hand-back's game output read (stage 3): read as our upscaled focus view
     uint32_t unrecorded = 0;   // a table slot whose view we never saw made (or saw only in a heap we can't follow)
     uint32_t unbounded = 0;    // a bound table past 64 descriptors (bindless): not read
     uint32_t badView = 0;      // a room view of a kind we can't make slice 1's of
     uint32_t noTail = 0;       // a table to remake in a heap without our tail (a library's own: NGX's, a UI's)
+    uint32_t unboundedUav = 0;  // a bound table with an unbounded range of UAVs (may write anything)
+    uint32_t atlasOther = 0;    // an atlas-size texture that isn't a room texture read (eye layout: wrong in slice 1)
+    bool directHeap = false;    // its root signature lets the shaders index the heap themselves
     bool rootUav = false;      // a root UAV (a buffer written)
     bool otherTarget = false;  // a render target or depth that isn't a room texture
     bool roomTarget = false;   // a room render target bound (draws)
@@ -514,16 +663,20 @@ enum class PostVerdict {
     kNoRoomRead,    // reads no room texture and no veil through its tables (a bindless pass: per-eye territory)
     kDepthBound,    // a room depth bound: a scene draw, not a post (stage 2's)
     kNoTail,        // a table to remake in a heap without our tail: its room outputs' slice 1 stays as it was
+    kUnboundedUav,  // a bound table with an unbounded UAV range: what it writes isn't known
+    kDirectHeap,    // a root signature whose shaders index the heap themselves: what it reads and writes isn't known
 };
 inline PostVerdict post_verdict(const PassTally& t, bool dispatch) {
+    if (t.directHeap) return PostVerdict::kDirectHeap;
     if (t.rootUav) return PostVerdict::kRootUav;
+    if (t.unboundedUav) return PostVerdict::kUnboundedUav;
     if (t.otherUav || t.otherTarget) return PostVerdict::kOtherOutput;
     if (!dispatch && t.roomDepth) return PostVerdict::kDepthBound;
     if (dispatch ? !t.roomUav : !t.roomTarget) return PostVerdict::kNoRoomOutput;
     if (t.unrecorded) return PostVerdict::kUnrecorded;
     if (t.noTail) return PostVerdict::kNoTail;
     if (t.badView) return PostVerdict::kBadView;
-    if (!t.roomSrv && !t.veils && !(dispatch && t.roomUav)) return PostVerdict::kNoRoomRead;
+    if (!t.roomSrv && !t.veils && !t.hands && !(dispatch && t.roomUav)) return PostVerdict::kNoRoomRead;
     return PostVerdict::kDouble;
 }
 inline const char* post_verdict_name(PostVerdict v) {
@@ -547,8 +700,23 @@ inline const char* post_verdict_name(PostVerdict v) {
         case PostVerdict::kNoTail:
             return "its tables are in a heap without our tail (a library's own, e.g. NGX's): kept single, its room "
                    "outputs' slice 1 stays as it was";
+        case PostVerdict::kUnboundedUav:
+            return "a bound table with an unbounded UAV range (may write anything: never doubled)";
+        case PostVerdict::kDirectHeap:
+            return "its root signature lets the shaders index the heap themselves (what it touches isn't known: never "
+                   "doubled)";
     }
     return "?";
+}
+// A full-screen draw kept single by stage 1 that stage 2 may still make again (a scene draw, not a post: it reads no
+// room texture or binds room depth). Any other refusal keeps it single for both stages.
+inline bool per_eye_may_take(PostVerdict v) {
+    return v == PostVerdict::kDepthBound || v == PostVerdict::kNoRoomRead;
+}
+// A format the display reads as it is (8- or 10-bit UNORM): the game's final output, not an HDR intermediate.
+inline bool display_referred(DXGI_FORMAT f) {
+    const int r = colour_rank(f);
+    return r == 1 || r == 2;
 }
 
 // A full-screen draw's place in slice 1: over the whole atlas (one viewport), scissored to both focus views; over one
@@ -721,6 +889,26 @@ inline void focus_told_jitter(int mode, const float (&eye)[2], const float (&own
     told[0] = (mode ? own[0] : 0.0f) + density[0] * dx;
     told[1] = (mode ? own[1] : 0.0f) + density[1] * dy;
 }
+
+// Objects a list recorded before may still use (a texture or feature replaced on a size change): kept until a count
+// the caller advances as the GPU moves on (evaluations, frames) has passed their due, then handed back to be released.
+template <typename T>
+struct RetireQueue {
+    std::vector<std::pair<uint64_t, T>> held;
+    void retire(T t, uint64_t due) { held.emplace_back(due, std::move(t)); }
+    std::vector<T> due(uint64_t now) {
+        std::vector<T> out;
+        for (size_t i = 0; i < held.size();)
+            if (held[i].first <= now) {
+                out.push_back(std::move(held[i].second));
+                held[i] = std::move(held.back());
+                held.pop_back();
+            } else {
+                ++i;
+            }
+        return out;
+    }
+};
 
 // ---- a pipeline stream, copied deep (the twin is made later, on our worker) ----
 

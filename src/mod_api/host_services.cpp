@@ -984,8 +984,29 @@ int32_t mv12_focus_source(void* list, void* resource, SqvfrD3D12MultiViewSource*
     std::memcpy(o.rect, f.rect, sizeof(o.rect));
     std::memcpy(o.density, f.density, sizeof(o.density));
     o.format = static_cast<int32_t>(f.format);
+    o.stateFrom = f.stateFrom;
     sqvfr::write_sized(out, o);
     return 1;
+}
+int32_t mv12_focus_copy(void* list, const SqvfrD3D12MultiViewSource* source, int32_t eye, void* ours,
+                        int32_t oursState) {
+    if (!source) return 0;
+    const SqvfrD3D12MultiViewSource in = sqvfr::read_sized(source);  // (a mod's struct cut short: stateFrom 0)
+    mv12::FocusSource f;
+    f.room = static_cast<ID3D12Resource*>(in.room);
+    f.subresource = in.subresource;
+    f.state = static_cast<D3D12_RESOURCE_STATES>(in.state);
+    f.how = in.how;
+    std::memcpy(f.rect, in.rect, sizeof(f.rect));
+    std::memcpy(f.density, in.density, sizeof(f.density));
+    f.format = static_cast<DXGI_FORMAT>(in.format);
+    f.stateFrom = in.stateFrom;
+    try {
+        return mv12::focus_copy(static_cast<ID3D12GraphicsCommandList*>(list), f, eye,
+                                static_cast<ID3D12Resource*>(ours), static_cast<D3D12_RESOURCE_STATES>(oursState));
+    } catch (...) {
+        return 0;
+    }
 }
 int32_t mv12_focus_hand_back(void* list, void* gameOutput, int32_t eye, void* ours, int32_t oursState) {
     try {
@@ -999,7 +1020,9 @@ int32_t mv12_focus_hand_back(void* list, void* gameOutput, int32_t eye, void* ou
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_HAND_BACKS_DROPPED} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FOCUS_COPIES} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_PER_EYE_UAV_KEPT} == int{mv12::kPerEyeUavKept} &&
+                  int{SQVFR_MV12_POST_HELD} == int{mv12::kPostHeld} &&
                   int{SQVFR_MV12_FOCUS_SOURCES} == int{mv12::kFocusSources} &&
                   int{SQVFR_MV12_PER_EYE_DOUBLED} == int{mv12::kPerEyeDoubled} &&
                   int{SQVFR_MV12_POST_DRAWS} == int{mv12::kPostDraws} &&
@@ -1023,7 +1046,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_debug_frame,
                                               mv12_debug_serial,
                                               mv12_focus_source,
-                                              mv12_focus_hand_back};
+                                              mv12_focus_hand_back,
+                                              mv12_focus_copy};
     return &table;
 }
 

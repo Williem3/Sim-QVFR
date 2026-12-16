@@ -106,3 +106,9 @@ size_t simqvfr_slot_ResourceGetDesc1(void) {
 size_t simqvfr_slot_ResourceSlots(void) {
     return sizeof(ID3D12Resource2Vtbl) / sizeof(void*);
 }
+size_t simqvfr_slot_HeapGetDesc(void) {
+    return SLOT(ID3D12DescriptorHeapVtbl, GetDesc);
+}
+size_t simqvfr_slot_HeapSlots(void) {
+    return sizeof(ID3D12DescriptorHeapVtbl) / sizeof(void*);
+}
