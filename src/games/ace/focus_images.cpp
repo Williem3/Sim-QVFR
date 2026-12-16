@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
+#include <vector>
 
 #include "../../engine/d3d12_multiview_logic.h"
 #include "../../engine/framegen_wanted.h"
@@ -69,15 +71,18 @@ Multiview mv;
 
 // Stage 3 (ace_multiview_dlss): DLSS per focus view. NGX can't read a texture's second array slice, so after each of
 // ACE's eye evaluations (focus_ngx's observer) that eye's focus view is copied out of slice 1 of the room textures its
-// inputs came from (the core's focus_source) into textures of ours, upscaled by a feature of ours at DLAA with ACE's
-// flags and presets, and handed back into slice 1 of the room texture ACE's output goes to (focus_hand_back), so ACE's
-// post made on slice 1 reads it. DLAA only (ACE rendering at its output size).
+// inputs came from (the core's focus_source and focus_copy) into textures of ours, upscaled by a feature of ours at
+// DLAA with ACE's flags and presets, and handed back into slice 1 of the room texture ACE's output goes to
+// (focus_hand_back), so ACE's post made on slice 1 reads it. DLAA only (ACE rendering at its output size).
 using Microsoft::WRL::ComPtr;
 struct FocusDlss {
     bool on = false;
     int jitterMode = 0;        // ace_multiview_dlss_jitter: 0 the eye's scaled, 1 our own sequence swapped in
     float drawnX = 0.5f;       // ace_multiview_dlss_jitter_x_percent: the share of x jitter ACE draws
     float sign[2] = {-1, -1};  // ace_multiview_dlss_jitter_sign_x / _y: how a jitter moves the geometry
+    // ACE's evaluations run on its render threads, frame_end on the compositor's: the jitter's history and what the
+    // frames recorded now were drawn with are handed over under this lock.
+    std::mutex jitterLock;
     simqvfr::mv12::JitterHistory history;  // ACE's left eye's jitter as told, each evaluation
     float own[2] = {}, predicted[2] = {};  // what the frames recorded now were drawn with (mode 1)
     bool predictedKnown = false;
@@ -89,9 +94,18 @@ struct FocusDlss {
         D3D12_RESOURCE_STATES outputState = D3D12_RESOURCE_STATE_COPY_SOURCE;
         bool reset = true;
         bool said = false;
+        int refusedFormat = -1;  // a texture of ours NGX would read refused at this format (logged once, not retried)
     } eyes[2];
+    // Textures and features replaced on a size or format change: a list recorded with them may not have run yet, so
+    // they are released 64 of ACE's evaluations later (as focus_ngx's frame generation copies are).
+    struct Retired {
+        ComPtr<ID3D12Resource> texture;
+        simqvfr::focus_ngx::Feature* feature = nullptr;
+    };
+    simqvfr::mv12::RetireQueue<Retired> retired;
 };
 FocusDlss fd;
+constexpr uint64_t kRetireEvaluations = 64;
 
 void dlss_once(int which, const char* line) {
     static bool said[8] = {};
@@ -118,11 +132,28 @@ DXGI_FORMAT dlss_view_format(DXGI_FORMAT f) {  // a texture of ours NGX makes vi
     }
 }
 
-bool dlss_texture(ID3D12Device* d, ComPtr<ID3D12Resource>& t, unsigned w, unsigned h, DXGI_FORMAT f, bool uav,
-                  D3D12_RESOURCE_STATES state) {
+void retire_texture(ComPtr<ID3D12Resource>& t) {
+    if (t) fd.retired.retire({std::move(t), nullptr}, simqvfr::focus_ngx::game_evaluations() + kRetireEvaluations);
+    t.Reset();
+}
+
+// Ours of w x h in format f (made again on a change, the old one retired). False with a line once per format: a
+// two-plane depth format, or one D3D12 refuses, would fail every eye.
+bool dlss_texture(ID3D12Device* d, FocusDlss::Eye& me, ComPtr<ID3D12Resource>& t, unsigned w, unsigned h, DXGI_FORMAT f,
+                  bool uav, D3D12_RESOURCE_STATES state) {
     if (t) {
         const D3D12_RESOURCE_DESC have = t->GetDesc();
         if (have.Width == w && have.Height == h && have.Format == f) return true;
+    }
+    if (me.refusedFormat == static_cast<int>(f)) return false;
+    retire_texture(t);
+    if (simqvfr::mv12::planar_format(f)) {
+        me.refusedFormat = static_cast<int>(f);
+        simqvfr::logf(
+            "ace multiview: dlss: an input of format %d has two planes (depth and stencil): NGX gets no copy "
+            "of it, no focus DLSS",
+            static_cast<int>(f));
+        return false;
     }
     const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -135,18 +166,37 @@ bool dlss_texture(ID3D12Device* d, ComPtr<ID3D12Resource>& t, unsigned w, unsign
                              {1, 0},
                              D3D12_TEXTURE_LAYOUT_UNKNOWN,
                              uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
-    t.Reset();  // (a list recorded with the old one holds no reference: a size change mid-flight is a reset frame)
-    return SUCCEEDED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&t)));
+    const HRESULT hr = d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&t));
+    if (FAILED(hr)) {
+        me.refusedFormat = static_cast<int>(f);
+        simqvfr::logf(
+            "ace multiview: dlss: our %ux%u texture of format %d refused (0x%08lx): no focus DLSS while it is", w, h,
+            static_cast<int>(f), static_cast<unsigned long>(hr));
+        return false;
+    }
+    return true;
 }
 
 void multiview_after_dlss(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::EyeEval& e, int eye) {
     if (!fd.on || !mv.table || eye < 0 || eye > 1 || !l || !e.color || !e.depth || !e.motion || !e.output) return;
-    if (eye == 0) fd.history.add(e.jitter[0], e.jitter[1]);
+    for (FocusDlss::Retired& r : fd.retired.due(simqvfr::focus_ngx::game_evaluations()))
+        if (r.feature) simqvfr::focus_ngx::release(r.feature);  // (its texture goes with `r`)
+    float own[2], predicted[2];
+    {
+        std::lock_guard<std::mutex> lock(fd.jitterLock);
+        if (eye == 0) fd.history.add(e.jitter[0], e.jitter[1]);
+        std::memcpy(own, fd.own, sizeof(own));
+        std::memcpy(predicted, fd.predicted, sizeof(predicted));
+    }
     const simqvfr::focus_ngx::CreateInfo ci = simqvfr::focus_ngx::create_info();
     if (ci.seen && (ci.width != ci.outWidth || ci.height != ci.outHeight)) {
         dlss_once(0,
                   "ace multiview: dlss: ACE upscales (render below output): the focus views' DLSS runs only with "
                   "DLAA; the focus views pass its upscaler as drawn");
+        return;
+    }
+    if (!reaches(mv.table, &SqvfrD3D12MultiView::focus_copy)) {
+        dlss_once(4, "ace multiview: dlss: this core can't copy the focus views out (no focus_copy): no focus DLSS");
         return;
     }
     SqvfrD3D12MultiViewSource src[3] = {};
@@ -159,6 +209,12 @@ void multiview_after_dlss(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx
                       "above says which): no focus DLSS");
             return;
         }
+        if (!src[i].stateFrom) {  // (never assumed: a wrong state is a debug layer error or a device removal)
+            dlss_once(3,
+                      "ace multiview: dlss: a room texture's state is known neither in ACE's DLSS list nor from a "
+                      "closed list: no focus DLSS that frame (the core's line names it)");
+            return;
+        }
     }
     FocusDlss::Eye& me = fd.eyes[eye];
     const unsigned w = src[0].rect[eye][2], h = src[0].rect[eye][3];
@@ -167,18 +223,20 @@ void multiview_after_dlss(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx
     const D3D12_RESOURCE_STATES read =
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     const bool remade = me.w != w || me.h != h;
+    if (remade) me.refusedFormat = -1;  // (a new size: a refused format tried again)
     ComPtr<ID3D12Resource>* ours[3] = {&me.colour, &me.depth, &me.motion};
     for (int i = 0; i < 3; ++i)
-        if (!dlss_texture(d.Get(), *ours[i], w, h, dlss_view_format(static_cast<DXGI_FORMAT>(src[i].format)), false,
+        if (!dlss_texture(d.Get(), me, *ours[i], w, h, dlss_view_format(static_cast<DXGI_FORMAT>(src[i].format)), false,
                           read))
             return;
     const DXGI_FORMAT outFormat = dlss_view_format(e.output->GetDesc().Format);
     if (remade || !me.output || me.output->GetDesc().Format != outFormat) {
-        if (!dlss_texture(d.Get(), me.output, w, h, outFormat, true, D3D12_RESOURCE_STATE_COPY_SOURCE)) return;
+        if (!dlss_texture(d.Get(), me, me.output, w, h, outFormat, true, D3D12_RESOURCE_STATE_COPY_SOURCE)) return;
         me.outputState = D3D12_RESOURCE_STATE_COPY_SOURCE;
     }
     if (remade || !simqvfr::focus_ngx::alive(me.feature)) {
-        simqvfr::focus_ngx::release(me.feature);
+        if (me.feature)  // (a list may still evaluate it: released 64 evaluations on)
+            fd.retired.retire({nullptr, me.feature}, simqvfr::focus_ngx::game_evaluations() + kRetireEvaluations);
         me.feature = simqvfr::focus_ngx::make(l, w, h);  // DLAA (render = output), ACE's flags and presets
         me.w = w;
         me.h = h;
@@ -188,48 +246,24 @@ void multiview_after_dlss(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx
             return;
         }
     }
-    // The focus view out of each room texture's slice 1 into ours (the room's slice 1 from its state in the list,
-    // read state assumed when the list's barriers didn't show it).
-    std::vector<D3D12_RESOURCE_BARRIER> to, back;
-    auto move = [&](ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES into) {
-        for (const auto& b : to)
-            if (b.Transition.pResource == r && b.Transition.Subresource == sub) return;
-        if (from == into) return;
-        D3D12_RESOURCE_BARRIER b{};
-        b.Transition = {r, sub, from, into};
-        to.push_back(b);
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        back.push_back(b);
-    };
-    bool assumed = false;
+    // Each focus view out of its room texture's slice 1 into ours (the core moves slice 1 from its state and back, a
+    // depth-stencil one through a stage of its own).
+    int staged = 0;
     for (int i = 0; i < 3; ++i) {
-        D3D12_RESOURCE_STATES st = static_cast<D3D12_RESOURCE_STATES>(src[i].state);
-        if (!st) {
-            st = read;
-            assumed = true;
+        const int copied = mv.table->focus_copy(l, &src[i], eye, ours[i]->Get(), static_cast<int32_t>(read));
+        if (!copied) {
+            dlss_once(5,
+                      "ace multiview: dlss: a focus view wasn't copied out (the core's line says why): no focus "
+                      "DLSS that frame");
+            return;
         }
-        move(static_cast<ID3D12Resource*>(src[i].room), src[i].subresource, st, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        move(ours[i]->Get(), 0, read, D3D12_RESOURCE_STATE_COPY_DEST);
+        staged |= copied == 2 ? 1 << i : 0;
     }
-    l->ResourceBarrier(static_cast<UINT>(to.size()), to.data());
-    for (int i = 0; i < 3; ++i) {
-        D3D12_TEXTURE_COPY_LOCATION dst{ours[i]->Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-            from{static_cast<ID3D12Resource*>(src[i].room), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-        from.SubresourceIndex = src[i].subresource;
-        const D3D12_BOX box{src[i].rect[eye][0],     src[i].rect[eye][1],     0,
-                            src[i].rect[eye][0] + w, src[i].rect[eye][1] + h, 1};
-        l->CopyTextureRegion(&dst, 0, 0, 0, &from, &box);
-    }
-    l->ResourceBarrier(static_cast<UINT>(back.size()), back.data());
-    if (assumed)
-        dlss_once(3,
-                  "ace multiview: dlss: a room texture's state wasn't in ACE's DLSS list's barriers: taken as a "
-                  "shader-read state for our copies");
     // Our evaluation: the eye's jitter as the focus view drew it, ACE's vectors scaled into focus pixels.
     const float density[2] = {src[0].density[0], src[0].density[1]};
     const float eyeJ[2] = {e.jitter[0], e.jitter[1]};
     float told[2];
-    simqvfr::mv12::focus_told_jitter(fd.jitterMode, eyeJ, fd.own, fd.predicted, fd.drawnX, density, told);
+    simqvfr::mv12::focus_told_jitter(fd.jitterMode, eyeJ, own, predicted, fd.drawnX, density, told);
     simqvfr::focus_ngx::Inputs inputs;
     inputs.color = me.colour.Get();
     inputs.depth = me.depth.Get();
@@ -259,27 +293,21 @@ void multiview_after_dlss(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx
                            : 0;
     if (!me.said) {
         me.said = true;
+        auto traced = [](const SqvfrD3D12MultiViewSource& x) {
+            return x.how == 1 ? "itself" : x.how == 2 ? "by copy" : x.how == 3 ? "by pass" : "by format";
+        };
         simqvfr::logf(
             "ace multiview: dlss: eye %d's focus view upscaled by a feature of ours at DLAA %ux%u (inputs from room "
-            "textures traced %s, %s, %s); jitter %s, told %.3f,%.3f for ACE's %.3f,%.3f (density %.2f x %.2f); MV "
-            "scale %.2f,%.2f; output %s",
-            eye, w, h,
-            src[0].how == 1   ? "itself"
-            : src[0].how == 2 ? "by copy"
-            : src[0].how == 3 ? "by pass"
-                              : "by format",
-            src[1].how == 1   ? "itself"
-            : src[1].how == 2 ? "by copy"
-            : src[1].how == 3 ? "by pass"
-                              : "by format",
-            src[2].how == 1   ? "itself"
-            : src[2].how == 2 ? "by copy"
-            : src[2].how == 3 ? "by pass"
-                              : "by format",
+            "textures traced %s, %s, %s; states %s, %s, %s; depth %s); jitter %s, told %.3f,%.3f for ACE's %.3f,%.3f "
+            "(density %.2f x %.2f); MV scale %.2f,%.2f; output %s",
+            eye, w, h, traced(src[0]), traced(src[1]), traced(src[2]),
+            src[0].stateFrom == 1 ? "in the list" : "carried", src[1].stateFrom == 1 ? "in the list" : "carried",
+            src[2].stateFrom == 1 ? "in the list" : "carried",
+            staged & 2 ? "copied whole into the core's stage first" : "copied directly",
             fd.jitterMode ? "ours swapped in (ace_multiview_dlss_jitter=1)" : "the eye's, scaled (mode 0)", told[0],
             told[1], e.jitter[0], e.jitter[1], density[0], density[1], inputs.motionScale[0], inputs.motionScale[1],
             handed == 1   ? "put into ACE's output's slice 1"
-            : handed == 2 ? "waits for ACE to move its output into a room texture"
+            : handed == 2 ? "waits for ACE's next pass that reads its output (or its copy into a room texture)"
                           : "NOT handed back (the core's line says why)");
     }
 }
@@ -288,17 +316,25 @@ void multiview_after_dlss(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx
 void dlss_frame_shift(float (&shift)[2][2]) {
     std::memset(shift, 0, sizeof(shift));
     if (!fd.on || fd.jitterMode != 1) return;
-    simqvfr::mv12::own_jitter(++fd.frame, fd.own);
-    fd.predictedKnown = fd.history.predict(fd.predicted);
-    if (!fd.predictedKnown) fd.predicted[0] = fd.predicted[1] = 0;
+    float own[2], predicted[2];
+    bool known;
+    {
+        std::lock_guard<std::mutex> lock(fd.jitterLock);
+        simqvfr::mv12::own_jitter(++fd.frame, fd.own);
+        fd.predictedKnown = fd.history.predict(fd.predicted);
+        if (!fd.predictedKnown) fd.predicted[0] = fd.predicted[1] = 0;
+        std::memcpy(own, fd.own, sizeof(own));
+        std::memcpy(predicted, fd.predicted, sizeof(predicted));
+        known = fd.predictedKnown;
+    }
     const float density[2] = {static_cast<float>(mv.scale),
                               static_cast<float>(mv.scaleY > 0 ? mv.scaleY : mv.scale)};  // (focus px per eye px)
     float one[2];
-    simqvfr::mv12::focus_shift(fd.own, fd.predicted, fd.drawnX, density, fd.sign, one);
+    simqvfr::mv12::focus_shift(own, predicted, fd.drawnX, density, fd.sign, one);
     shift[0][0] = shift[1][0] = one[0];
     shift[0][1] = shift[1][1] = one[1];
     static bool said = false;
-    if (!said && fd.predictedKnown) {
+    if (!said && known) {
         said = true;
         simqvfr::log_line(
             "ace multiview: dlss: ACE's jitter sequence found periodic: its next jitter predicted, our "
