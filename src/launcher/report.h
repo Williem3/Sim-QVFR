@@ -23,7 +23,8 @@ inline constexpr size_t kIssueUrlMax = 8000;
 // The zip's limits: newest first, files older than kReportMaxAgeDays left out (the ini files and the
 // newest session log excepted), anything that would take the zip past kReportMaxBytes left out.
 inline constexpr int kReportLogs = 3, kReportCpuProfiles = 3, kReportDumps = 2, kReportMaxAgeDays = 7;
-inline constexpr uint64_t kReportMaxBytes = 24ull << 20, kReportMaxDumpBytes = 16ull << 20;
+// (23 MiB, 24.1 MB: under GitHub's 25 MB however it counts a megabyte, with room for the zip's own headers)
+inline constexpr uint64_t kReportMaxBytes = 23ull << 20, kReportMaxDumpBytes = 16ull << 20;
 // The game's stdout and stderr at a launch (the OpenXR loader's errors and warnings), in its run folder
 // logs\run-<time>\. The zip takes the newest run's, its last kReportLoaderOutputBytes, and that run's
 // launch.txt (the launch plan).

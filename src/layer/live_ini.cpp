@@ -18,6 +18,7 @@
 #include "lang.h"
 #include "log.h"
 #include "mod_api/mod_loader.h"
+#include "quad/focus_mask.h"
 #include "quad/focus_shape.h"
 #include "quad/fov_crop.h"
 #include "quad/helmet.h"
@@ -35,6 +36,10 @@
 namespace simqvfr::layer {
 
 namespace {
+
+// The focus mask last handed to the game live (live_apply): its line is logged on a change only.
+FocusMaskHanded liveMaskHanded;
+bool liveMaskHandedAny = false;
 
 // A game that takes its field of view once per start (GameFeatures fovCrop with peripheryNextStart: Assetto Corsa,
 // whose projection is taken when the race starts, a new acs.exe per race): the FOV crop it launched with stays until
@@ -291,14 +296,22 @@ void live_apply(const LiveSettings& l) {
             game->live_view(live_view_of(l, live.ini.c_str()));
     }
     if (experiment.views4 && game_features().gpuRegulator) { const Views4Sizes sizes = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY); game->qvfr_set_regulator(read_regulator(live.ini.c_str()), sizes.density); }
-    if (experiment.views4 && !experiment.views4EyeCamera) {  // the focus mask: the shape as the compositor has it
-        game->qvfr_set_focus_mask(l.focusMask, focus_area_from(focus_shape_words(l.shape), l.cornerRadius),
-                                  l.focusMaskMargin);
-        native_quad_focus_visible();  // what the runtime shows of the box (its size may have changed)
+    // The focus mask and road focus, live as at launch (config.cpp): every game, not only views4's (ACE's API path,
+    // focus-image and adapter QVFR mods run as mode=off and kept the launch mask: corners skipped after a live change).
+    {
+        const FocusMaskHanded mask{l.focusMask, focus_area_from(focus_shape_words(l.shape), l.cornerRadius),
+                                   l.focusMaskMargin};
+        if (focus_mask_changed(liveMaskHanded, liveMaskHandedAny, mask))
+            logf("live: focus mask to the game: on %d, shape %ls, corners %.0f%%, margin %d (views4 %d)",
+                 mask.on ? 1 : 0, focus_shape_text(l.shape).c_str(), mask.area.radius * 100.0, mask.margin,
+                 experiment.views4 ? 1 : 0);
+        game->qvfr_set_focus_mask(mask.on, mask.area, mask.margin);  // games only store it (ACE rebuilds on a change)
         game->qvfr_set_focus_corridor(l.focusCorridor && !l.gaze,  // road focus, fixed foveation (the game logs a change)
                                       l.focusCorridorWidth, l.focusCorridorHeight, l.focusCorridorSpread,
                                       l.focusCorridorBlend, l.focusCorridorShow);
     }
+    if (experiment.views4 && !experiment.views4EyeCamera)
+        native_quad_focus_visible();  // what the runtime shows of the box (its size may have changed)
     if (game->shows_overlay()) {
         game->live_view(live_view_of(l, live.ini.c_str()));
     }

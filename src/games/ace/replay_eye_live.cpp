@@ -260,10 +260,15 @@ void eye_record(List* gameList, const Stream& s) {
 }
 
 // The region of a borrowed eye image in use (kAtmoShader's ux, uy at constants 11-12; 0: all of it).
-void atmo_source_region(List* l, bool eyeImage, bool output) {
+void eye_source_region(bool eyeImage, bool output, float (&region)[2]) {
     const EyeNow now = eye_now(eyeImage ? eyeLive.state.load(std::memory_order_relaxed) : 0);
     const EyeOut o = eye_out(now, now.on && output ? eyeLive.out.load(std::memory_order_relaxed) : 0);
-    const float region[2] = {now.on ? o.lw / o.w : 0.0f, now.on ? o.lh / o.h : 0.0f};
+    region[0] = now.on ? o.lw / o.w : 0.0f;
+    region[1] = now.on ? o.lh / o.h : 0.0f;
+}
+void atmo_source_region(List* l, bool eyeImage, bool output) {
+    float region[2];
+    eye_source_region(eyeImage, output, region);
     l->SetComputeRoot32BitConstants(0, 2, region, 11);
 }
 

@@ -6,9 +6,10 @@
 //  - Custom Shaders Patch (CSP) not installed: every run of this mod was with CSP (0.2.11); stock Assetto Corsa draws
 //    each eye in its own pass too (the recon's acs.pdb names) but its passes, its shaders and its post were never
 //    measured, so the mod doesn't start there (`ac_without_csp`, ini only, a developer's: try it anyway).
-//  - CSP's single-pass stereo on (vr_tweaks.ini [BASIC] ENABLED and [SINGLE_PASS_STEREO] ENABLED, the player's file in
-//    Documents over CSP's defaults): one pass draws both eyes by CSP's own instancing, and its vertex shaders read their
-//    eye at constant buffer slot 8, the slot the mod's twins take (0.4.0: 93 of 94 refused twins were those variants).
+//  - CSP's single-pass stereo on (vr_tweaks.ini [SINGLE_PASS_STEREO_REAL] ENABLED on a newer CSP, else [BASIC] ENABLED
+//    and [SINGLE_PASS_STEREO] ENABLED; the player's file in Documents over CSP's defaults): one pass draws both eyes
+//    by CSP's own instancing, and its vertex shaders read their eye at constant buffer slot 8, the slot the mod's twins
+//    take (0.4.0: 93 of 94 refused twins were those variants).
 //  - The multi-view shader service not installed (the core's log says why): no focus view can be drawn.
 // During a session (QVFR given up for that session: the second view no longer drawn, nothing composed, the game's eyes
 // shown as drawn, at the periphery's size until the next race start; "Sim-QVFR is off" once):
@@ -40,9 +41,11 @@ inline std::string ac_refusal(bool isGame, const CspSetup& c, bool withoutCsp, b
         return "Custom Shaders Patch isn't installed (no dwrite.dll and extension folder in the game's folder): this mod "
                "runs with CSP only (stock Assetto Corsa was never measured; ac_without_csp=1 tries it)";
     if (csp_single_pass(c))
-        return "Custom Shaders Patch's single-pass stereo is on (vr_tweaks.ini [SINGLE_PASS_STEREO] ENABLED=1): one pass "
-               "draws both eyes and its shaders take the slot the focus view needs; turn it off in Content Manager "
-               "(Settings, Custom Shaders Patch, VR tweaks) for Sim-QVFR";
+        return printf_string(
+            "Custom Shaders Patch's single-pass stereo is on (vr_tweaks.ini %s=1): one pass draws both "
+            "eyes and its shaders take the slot the focus view needs; turn it off in Content Manager "
+            "(Settings, Custom Shaders Patch, VR tweaks) for Sim-QVFR",
+            csp_sps_key(c));
     return "";
 }
 

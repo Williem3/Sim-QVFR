@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -430,6 +431,7 @@ bool focus_compile() {
             focus.skyBroken = true;
         }
     }
+    if (focus.settings.screenShadow && focus.settings.tiles) focus_sss_compile();
     D3D12_DESCRIPTOR_HEAP_DESC rtvHeap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kRtvSlots};
     D3D12_DESCRIPTOR_HEAP_DESC dsvHeap{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kDsvSlots};
     return SUCCEEDED(device->CreateDescriptorHeap(&rtvHeap, IID_PPV_ARGS(&focus.rtvHeap))) &&
@@ -706,6 +708,7 @@ bool record_clear() {
             return false;
         inReplay = true;
         replayStep = "clear lists (twins and mask)";
+        gpu_mark(l.Get(), replayStep);
         const float zero[4] = {}, one[4] = {1, 1, 1, 1};
         for (const auto& [game, t] : focus.twins) {
             const D3D12_CPU_DESCRIPTOR_HANDLE v = which == 1 ? t.eyeView : t.focusView;
@@ -776,7 +779,7 @@ bool miss_allowed(int& epoch, int& count, int limit) {
 
 // Under focus.lock: everything the focus views sized or learned from the game's targets goes, so the next lists
 // build it again exactly as at launch (a launch works in every mode; state carried across a size change did not:
-// 2026-11-13/14 runs). Called when the game remakes its targets (a DLSS mode or resolution change in its menu) and
+// earlier runs). Called when the game remakes its targets (a DLSS mode or resolution change in its menu) and
 // when our own sizes change (the headset menu's focus density and Focus views mode). Pipelines, constants buffers,
 // view slots of single resources, the game's view records and the bindless block's place stay.
 // Under focus.lock: our records of the game's views (target views, shader views, its 3D textures) whose resource the
@@ -1005,7 +1008,7 @@ void focus_rebuild(const char* why) {
     focus.fogMade = focus.fogHistoryValid = focus.fogReady = focus.fogMissLogged = focus.fogResampleViews = false;
     focus.uavBaseIndex = focus.fogUavFirst = 0;
     // ACE's grid descriptions are read again from its current grids: kept, our grids were made from the old ones with
-    // no current voxelGrid0 / 1 found, and the resampling fog never started (settings2 run 2026-12-06 08:40:50: "our
+    // no current voxelGrid0 / 1 found, and the resampling fog never started (settings2 run "our
     // grids" logged, no "resampling" line, fog 0.00 until the next rebuild).
     focus.gameGridDesc = focus.gameHistoryDesc = D3D12_RESOURCE_DESC{};
     // shadow
@@ -1013,6 +1016,13 @@ void focus_rebuild(const char* why) {
     drop(focus.shadow);
     focus.shadowFw = focus.shadowFh = 0;
     focus.shadowReady = false;
+    // screen-space shadow: made again from ACE's next report of its map
+    drop(focus.sssMap);
+    focus.sssW = focus.sssH = 0;
+    focus.sssFormat = DXGI_FORMAT_UNKNOWN;
+    focus.sssReady = focus.sssMissLogged = false;
+    focus.sssViewsHeap = nullptr;
+    focus.sssInfoAt = focus.sssInfoNext = 0;
     focus.sceneEyeW = 0;
     focus.sceneEyeH = 0;
     // atmosphere
@@ -1146,14 +1156,14 @@ bool add_twin(const ViewInfo& v, const Stream* s) {
     else if (t.name.rfind("oit", 0) == 0)
         logf("replay focus: twin of %s made for the OIT composite (no list drawing into it was replayed since the rebuild)",
              t.name.c_str());
+    t.made = twinsMade.fetch_add(1) + 1;
     focus.twins.emplace(v.resource.Get(), std::move(t));
-    twinsMade.fetch_add(1);
     return true;
 }
 
 // Under focus.lock: twins of a game target the OIT composite reads, made from a target view of it we saw. After a live
 // settings change the per-eye transparents list that made them at the start may not come back for a long time or at
-// all (settings6 run 2026-12-06 11:01: made once at 11:01:12, never after three rebuilds; OIT composites 0.00 to the
+// all (settings6 run made once at 11:01:12, never after three rebuilds; OIT composites 0.00 to the
 // end). The composite needs them at once: our per-eye replays draw into them when ACE's transparents come, the
 // composite of cleared twins changes nothing until then.
 bool focus_oit_twins(ID3D12Resource* game) {
@@ -1312,7 +1322,7 @@ bool focus_prepare(const Stream& s) {
     // Everything of ours goes, not only that target's twins. Our resolves, antialiasing, refraction copy, previous-frame
     // colour, depth fade copy and the bindless views of them were all made for the old sample count, and each only
     // checks its own source: retiring the twins alone left them naming freed or mismatched resources (2.0.0 user log
-    // 2026-12-04 22:51, 8x -> 4x while driving: msaaColor and msaaDepth twins swapped 6 s apart, then one of our lists'
+    // 8x -> 4x while driving: msaaColor and msaaDepth twins swapped 6 s apart, then one of our lists'
     // Close failed with E_INVALIDARG and the device was removed). The rebuild is the path every resolution and DLSS
     // mode change already takes.
     if (!msaaSwitch.name.empty()) {
@@ -1324,6 +1334,47 @@ bool focus_prepare(const Stream& s) {
         changed = true;
         if (!slots_writable())
             return false;
+    }
+    // A new multisampled target just like a twinned one of its name while that one is still held: the game made its
+    // targets again before releasing the old ones (a window mode switch), so the release check above has not fired.
+    // Two twins of one name had our MSAA resolve pick one by hash order, flip-flop and remake itself mid-frame (a
+    // barrier of a step still holding the old one failed the list's Close). Everything of ours is made again, as on a
+    // release; not again within 300 frames (the game drawing to both: the newest twin is used meanwhile).
+    for (const SIZE_T h : s.targets) {
+        const ViewInfo& v = focus.views[h];
+        if (focus.twins.count(v.resource.Get())) continue;
+        const D3D12_RESOURCE_DESC d = v.resource->GetDesc();
+        if (d.SampleDesc.Count < 2) continue;
+        const std::string newName = debug_name(v.resource.Get());
+        ID3D12Resource* older = nullptr;
+        for (const auto& [game, o] : focus.twins)
+            if (o.name == newName && o.depth == v.depth && o.gameDesc.SampleDesc.Count == d.SampleDesc.Count &&
+                o.gameDesc.Width == d.Width && o.gameDesc.Height == d.Height && o.gameDesc.Format == d.Format) {
+                older = game;
+                break;
+            }
+        if (!older) continue;
+        constexpr uint64_t kDuplicateRebuildFrames = 300;
+        static uint64_t lastDuplicateRebuild = UINT64_MAX;  // (under focus.lock)
+        if (lastDuplicateRebuild != UINT64_MAX && frameNow - lastDuplicateRebuild < kDuplicateRebuildFrames) {
+            static int epoch = 0, count = 0;
+            if (miss_allowed(epoch, count, 3))
+                logf(
+                    "replay focus: twin of %s made while an older one of that name (game %p) is still alive: not "
+                    "rebuilt again within 300 frames of the last; the newest twin is used",
+                    newName.c_str(), static_cast<void*>(older));
+            break;
+        }
+        lastDuplicateRebuild = frameNow;
+        logf(
+            "replay focus: twin of %s made while an older one of that name (game %p) is still alive: rebuilt (the game "
+            "made its targets again before releasing the old ones)",
+            newName.c_str(), static_cast<void*>(older));
+        twinsRemade.fetch_add(focus.twins.size());
+        focus_rebuild("the game made a target again before releasing the old one");
+        changed = true;
+        if (!slots_writable()) return false;
+        break;
     }
     for (const SIZE_T h : s.targets) {
         const ViewInfo& v = focus.views[h];
@@ -1485,6 +1536,15 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     const uint32_t shadowSrv = shadowPhase && focus.shadowReady && !focus.shadowBroken && !focus.tilesBroken
                                    ? focus.slotFirst + 15 - focus.baseIndex
                                    : 0;
+    // The screen-space shadow: resampled in replays that light (a colour target), named in every list's constants.
+    ScreenShadowPlan sss;
+    if (r) {
+        bool colour = false;
+        for (const SIZE_T h : s.targets) colour = colour || !focus.twins.at(focus.views.at(h).resource.Get()).depth;
+        sss = focus_sss_prepare(s, mono, colour);
+    }
+    const uint32_t sssAce = focus.sssAceIndex;
+    const bool sssMade = focus.sssMap != nullptr;
     const UINT focusTilesX = focus.tilesReady && !focus.tilesBroken && focus.framePso ? focus.tilesX : 0, focusTilesY = focus.tilesY;
     // frameData's depthBindlessIndex (the particles' depth fade): our resolved focus scene depth, where slot 12 names
     // it (MSAA: the resolve replayed mid-frame rests as a shader resource; a depth twin still bound for writing can't
@@ -1492,7 +1552,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     static std::atomic<bool> depthFadeLogged{false};
     // Without MSAA: our copy of the opaque focus depth (replay_transparents.cpp, at the blur); before it, the game's
     // index stayed, and the spray's depth fade compared against ACE's eye depth read at focus coordinates: the spray cut
-    // away around cars and the wiper somewhere else, a darker copy of them (2026-12-02, ace-glass1 steps 1, 7, 10).
+    // away around cars and the wiper somewhere else, a darker copy of them (ace-glass1 steps 1, 7, 10).
     const bool fadeOn = focus.settings.depthFade && !(liveDiag.load(std::memory_order_relaxed) & 1);
     const uint32_t sceneDepthSrv =
         fadeOn && focus.resolvedDepth && focus.resolveReady && !focus.resolveBroken &&
@@ -1534,11 +1594,28 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     r->allocator->Reset();
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
+    // DRED op naming ([experiment] dred=1): this list's SetMarkers counted from here; its op table in the first frames.
+    const uint64_t recordFrame = focus.frame.load(std::memory_order_relaxed);
+    const bool diag = amd_diag_on();
+    const bool firstFrames = diag && amd_diag_first_frames(recordFrame);
+    std::vector<dred_ops::Entry> opTable;
+    dred_ops_begin(l, focus.settings.dredMarks && firstFrames ? &opTable : nullptr);
     gpu_stamp(l, mono ? kStepMono : kStepScene);
+    // Which of ACE's lists this replays, for the diagnostics (ACE names most, e.g. 'gameUi #1').
+    char game[64] = "unnamed";
+    if (diag) {
+        wchar_t name[64] = {};
+        UINT size = sizeof(name) - sizeof(wchar_t);
+        if (SUCCEEDED(gameList->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name)) && name[0])
+            std::snprintf(game, sizeof(game), "%ls", name);
+        gpu_mark(l, "of ACE's list", game);
+    }
+    if (focus.settings.opCensus && firstFrames) amd_diag_census(s, game, mono, recordFrame);
     if (!skyPatches.empty()) {  // the sky's clouds and cbSky copies, before the draws
         const float c0[2] = {focus.eyeCentre[0][0] + focus.gazeOffset[0][0], focus.eyeCentre[0][1] + focus.gazeOffset[0][1]};
         focus_sky_record(l, skyPatches, c0);
     }
+    focus_sss_record(l, s, sss);  // (before the constants step: it sets its own root signature)
     std::vector<std::pair<UINT64, UINT64>> skyMap;
     for (const SkyPatch& sp : skyPatches)
         skyMap.emplace_back(sp.gameTable, sp.ourTable);
@@ -1567,6 +1644,19 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     std::memcpy(params + 36, gazeNow, sizeof(gazeNow));
     std::memcpy(params + 40, gazeBefore, sizeof(gazeBefore));
     params[33] = fogSrv && focus.settings.fog == 2 ? focus.slotFirst + kFogFirst + 6 + 1 - focus.baseIndex : 0;
+    params[kPatchSssSrv] = sss.ourSrv;
+    static std::atomic<uint32_t> sssSaid{UINT32_MAX};  // which map the focus views read, logged as it changes (the A/B)
+    if (focus.settings.screenShadow && sssSaid.exchange(sss.ourSrv) != sss.ourSrv) {
+        if (sss.ourSrv)
+            logf("replay focus: screen-space shadow: the focus views now read ours (bindless %u) instead of ACE's (%u)",
+                 sss.ourSrv, sssAce);
+        else
+            logf(
+                "replay focus: screen-space shadow: the focus views read ACE's map (%d) as before the fix "
+                "(replay_screen_shadow %d, sample %u, ours %s)",
+                static_cast<int>(sssAce), focus.settings.screenShadow, focus.samplesTaken.load(),
+                sssMade ? "made" : "not made yet");
+    }
     // The right-eye match (replay_right_atmo): ACE's stereo lists read eye 0's maps for both eyes. Its right eye reads the
     // haze maps (73.y/z) past their right edge, clamped to eye 0's last column, and the sky maps (75.x/y) at its own
     // place. Our focus views do the same: the haze from our left box maps widened by that column (focus_atmo_record),
@@ -1676,6 +1766,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
         }
     }
     barrier(l, focus.constants.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    amd_diag_root_cbvs(s, 3 * 64 * 16, focusTilesX ? 4 * 64 * 16 : 0);  // Dispatch(3) / Dispatch(4): 64 rows a group
     if (!passMine.empty())  // (replay_const_dump: our copies, as the focus draws read them)
         const_dump_record_kind(l, passMine[0], !mono, 2);
     if (!frameMine.empty())
@@ -1689,6 +1780,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     const D3D12_VIEWPORT* fv = mono ? &focusViews[monoEye] : focusViews;
     const D3D12_RECT* fr = mono ? &focusRects[monoEye] : focusRects;
     Substitution sub{fv, fr, views, &constantsFrom, &slots, &focusTargets};
+    sub.listName = game;
     if (!skyMap.empty())
         sub.skyTables = &skyMap;
     if (!skyRight.empty())
@@ -1698,7 +1790,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     // per-eye lists (transparents, the particles' OIT lists) draw from the same command buffer, but their commands are
     // counted by other culling dispatches we don't replay: in our buffer they keep the template's zero instances.
     // Pointed at ours, every instanced draw of a per-eye list came out empty in the focus views: no spray, no rain,
-    // no fence panels or crowd (RenderDoc capture 2026-11-23: 5,397 + 468 instances in ACE's eyes, 0 in the focus
+    // no fence panels or crowd (RenderDoc capture 5,397 + 468 instances in ACE's eyes, 0 in the focus
     // views), and they flashed back on the frames our culling wasn't ready. So a per-eye list keeps ACE's own buffers.
     if (!mono && cull.use.load(std::memory_order_relaxed) &&
         cull.readyFrame.load(std::memory_order_relaxed) == focus.frame.load(std::memory_order_relaxed)) {
@@ -1718,6 +1810,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     const int64_t tEmit = timed ? now_ticks() : 0;
     if (timed)
         skyCheckTicks = emitOps = 0;
+    const uint32_t setupMarkers = dredOps.markers;  // our step markers before ACE's ops (the table's "setup")
     int64_t draws = emit(l, s, &sub);
     const int64_t tEmitted = timed ? now_ticks() : 0;
     if (timed) {
@@ -1735,7 +1828,8 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
                                         {static_cast<LONG>(ewi), 0, static_cast<LONG>(2 * ewi), static_cast<LONG>(ehi)}};
         const D3D12_VIEWPORT* ev = mono ? &eyeViews[monoEye] : eyeViews;
         const D3D12_RECT* er = mono ? &eyeRects[monoEye] : eyeRects;
-        const Substitution eyeSub{ev, er, views, nullptr, nullptr, &eyeTargets};
+        Substitution eyeSub{ev, er, views, nullptr, nullptr, &eyeTargets};
+        eyeSub.listName = game;
         l->RSSetViewports(views, ev);
         l->RSSetScissorRects(views, er);
         if (emit(l, s, &eyeSub) < 0)
@@ -1748,6 +1842,9 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     const int64_t tClose = timed ? now_ticks() : 0;
     l->Close();
     inReplay = false;
+    dred_ops_begin(nullptr, nullptr);
+    if (!opTable.empty() || (focus.settings.dredMarks && firstFrames))
+        amd_diag_op_table(game, mono, recordFrame, l, setupMarkers, opTable);
     const int64_t tClosed = now_ticks();
     replayTicks.fetch_add(static_cast<uint64_t>(tClosed - start), std::memory_order_relaxed);
     if (timed) {

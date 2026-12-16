@@ -127,7 +127,7 @@ Feature* create(ID3D11DeviceContext* context, unsigned renderWidth, unsigned ren
     c.Feature.InTargetWidth = outputWidth;
     c.Feature.InTargetHeight = outputHeight;
     // The mode nearest the ratio (it names the preset NGX picks; the sizes are what it works at). NGX refuses its
-    // UltraQuality mode for super resolution (0xbad00010, unsupported: LMU run 2026-11-11 00:08 and ngx_dlss_check),
+    // UltraQuality mode for super resolution (0xbad00010, unsupported: LMU run and ngx_dlss_check),
     // so a render above quality's 67% (Sim-QVFR's "ultra quality", 77%) runs in the quality mode, which takes it.
     const double ratio = static_cast<double>(renderWidth) / outputWidth;
     c.Feature.InPerfQualityValue = renderWidth == outputWidth && renderHeight == outputHeight ? NVSDK_NGX_PerfQuality_Value_DLAA

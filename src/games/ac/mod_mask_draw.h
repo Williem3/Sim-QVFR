@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.4: the focus mask's Direct3D part (mod_mask_logic.h says what it does), header-only so
+// Assetto Corsa's mod, 0.9.5: the focus mask's Direct3D part (mod_mask_logic.h says what it does), header-only so
 // tests/ac_mask_test.cpp draws it on WARP. Built with the SDK alone. Every call is made on the game's immediate context
 // from inside an observer (the core passes those straight to D3D11) and puts back exactly the state it changed.
 #pragma once

@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.7: frame generation's inputs (mod_fgen_logic.h says what they are and how cbCamera's
+// Assetto Corsa's mod, 0.9.8: frame generation's inputs (mod_fgen_logic.h says what they are and how cbCamera's
 // convention was settled; mod_fgen_draw.h draws them). Built with the SDK alone: the vectors are the core's
 // (sqvfr::vectors_make); a core without the helper, frame generation not wanting vectors, or ac_framegen 0 leave
 // everything here off: nothing copied, drawn or asked.
@@ -12,10 +12,10 @@
 // The check (ac_checks 1, the gate's fg-vectors): every kFgenCheckEvery frames outside the cost window, eye 0 asks the
 // helper for the same vectors with the head's motion left in (purpose UPSCALER: the true motion of each texel, what the
 // frame before's picture is fetched through) on two frames in a row; the first keeps the eye's luminance, the second
-// fetches it through the vectors at a grid of texels, read back frames later and judged per class (0.9.8: only texels
+// fetches it through the vectors at a grid of texels, read back frames later and judged per class (0.9.9: only texels
 // moving a pixel or more onto a different luminance, where zero vectors can't fit as well).
 //
-// 0.9.8, the UI mask (ac_fg_ui_mask, default 1 with ac_framegen; mod_fgen_logic.h "the UI mask"): the HUD's draw is
+// 0.9.9, the UI mask (ac_fg_ui_mask, default 1 with ac_framegen; mod_fgen_logic.h "the UI mask"): the HUD's draw is
 // recognised by its pixel shader (learned once: the eye's last scene draw whose shader reads a UI target) and drawn again
 // right after the game's own (draw_call_after) into the eye's coverage target of the mod's, for the eye and its focus
 // view; at qvfr_ui_mask the coverages go into one R8 mask laid out as the atlas. Per scene draw: one PSGetShader and a
@@ -481,7 +481,7 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
         r.staging = fgenDraw_.fit(
             context, colour, fgenLumaSrv_, static_cast<ID3D11ShaderResourceView*>(fgenCheckOut_.motion),
             static_cast<ID3D11ShaderResourceView*>(fgenCheckOut_.depth), r.gx, r.gy, r.x0, r.y0, sx, sy, W, H,
-            uiDrawnFrame_[e] == current_ ? uiCovSrv_[e] : nullptr);  // (0.9.8: texels under the HUD not judged)
+            uiDrawnFrame_[e] == current_ ? uiCovSrv_[e] : nullptr);  // (0.9.9: texels under the HUD not judged)
         if (r.staging) {
             fgenFitReads_.push_back(r);
             ++fgenGate_.fit.checks;
@@ -572,7 +572,7 @@ void W0::fgen_gate_lines() {
     fgen_log(fgen_gate_masks_control(ui, pass));
 }
 
-// ---- 0.9.8: the UI mask ----
+// ---- 0.9.9: the UI mask ----
 
 void W0::fgen_ui_session_start() {
     fgen_ui_session_end();

@@ -129,7 +129,7 @@ inline bool size_is(unsigned w, unsigned h, float bw, float bh) {
     return std::fabs(static_cast<float>(w) - bw) < 0.5f && std::fabs(static_cast<float>(h) - bh) < 0.5f;
 }
 
-// Whether the live code has a twin for a target of this size (api_focus.cpp twin_texture): the eye pair's size or a
+// Whether the live code has a twin for a target of this size (api_focus/twins.cpp twin_texture): the eye pair's size or a
 // half of it (levels 1-3), or two eyes wide with no gap (ACC's DLSS running at its output size: periphery DLAA's
 // output pairs; or acc_tone_no_gap_target).
 inline bool twinnable(const pc::Tex& t, const Context& c) {

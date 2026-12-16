@@ -307,7 +307,7 @@ ID3D11Texture2D* focus_dlaa_vectors(int eye) {
 
 void focus_dlaa_stop(ID3D11Device*) {
     // The features and textures go; NGX stays started: the game runs its own DLSS through NGX in this process, and a
-    // shutdown of ours could take the game's features with it (as ACE's took ours, 2026-11-14). A later session on
+    // shutdown of ours could take the game's features with it (as ACE's took ours). A later session on
     // the same device goes on with it.
     release_slots();
     d.inputs.Reset();

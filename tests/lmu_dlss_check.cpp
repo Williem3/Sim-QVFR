@@ -1141,9 +1141,9 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
     std::printf("     after 90 frames standing still: DLSS's upscale differs from the full-size render by %.4f (%.0f%% of "
                 "the render upscaled bilinearly, %.4f)\n",
                 placement[2][2], bilinearDiff > 0 ? 100 * placement[2][2] / bilinearDiff : 0.0, bilinearDiff);
-    // Measured 2026-11-10 (RTX 5070 Ti, nvngx_dlss.dll 310.9.1 from ACE): 32% with the inputs right; 54% with the focus view's
+    // Measured (RTX 5070 Ti, nvngx_dlss.dll 310.9.1 from ACE): 32% with the inputs right; 54% with the focus view's
     // jitter computed for its full size instead of its render size (a control, the inputs' likeliest mistake).
-    // FSR 3.1.5 (amd_fidelityfx_upscaler_dx12.dll 4.1.1, on the same 5070 Ti, 2026-11-15): 52% with the inputs right, 93%
+    // FSR 3.1.5 (amd_fidelityfx_upscaler_dx12.dll 4.1.1, on the same 5070 Ti): 52% with the inputs right, 93%
     // with the jitter handed to it negated (`flip`, the control: placed a pixel off too). Its bound sits between.
     check(placed && bilinearDiff > 0 && placement[2][2] < (fsrMode ? 0.7 : 0.45) * bilinearDiff,
           "super resolution: converged, DLSS's upscale is far nearer the full-size render than a bilinear upscale (jitter "

@@ -34,8 +34,8 @@ void stereo_off_failed(const char* where) {
 // into the eye's final) with one viewport and a shader with a twin.
 void update() {
     ID3D11VertexShader* twin = nullptr;
-    // The pass's draws with a depth target bound (any of them: the car shadows' own depth target is not the scene's,
-    // 2026-11-15) and, after the focus view's final blit, the overlays into the eye's final. One viewport only: the
+    // The pass's draws with a depth target bound (any of them: the car shadows' own depth target is not the scene's)
+    // and, after the focus view's final blit, the overlays into the eye's final. One viewport only: the
     // focus one is appended to it (apply_viewports); with more the twin would draw into the game's own second one.
     const bool can = g.drawFocus && !g.broken && (g.depthBound || g.overlayTarget) && g.vpCount == 1 && g.gameVs &&
                      !g.gsBound && !g.hsBound && !g.dsBound && !g.soBound;

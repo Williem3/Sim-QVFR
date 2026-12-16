@@ -123,7 +123,7 @@ struct Slot {  // a view: eye 0, eye 1, focus 0, focus 1; focus 0 and 1 over a b
 };
 
 // A view's feature is made again for a new size only once that size has held this long. Making one takes 40-250 ms on
-// the game's render thread (2026-11-16, LMU, 2000-2600 px focus views), and every step of the headset menu's Focus
+// the game's render thread (LMU, 2000-2600 px focus views), and every step of the headset menu's Focus
 // density or size made both focus views' again: a 80-330 ms freeze per press, more with a key held. Settled, a run of
 // steps costs one. Until then the view shows as drawn (no DLAA for that moment; super resolution: stretched).
 constexpr unsigned long long kResizeSettleMs = 500;
@@ -840,7 +840,7 @@ void note_projection(int eye, const M4& projection, const Jitter& asked) {
 
 // The immediate context's state the module's draws and NGX's evaluation may change, read before the work and put back
 // after it, call by call (d3d11_state.h). (Not a context state swap, ID3D11DeviceContext1::SwapDeviceContextState: in
-// the run of 2026-11-10 15:53 the multi-view pass tracker then saw each eye pass end right after its resolve and no
+// a run the multi-view pass tracker then saw each eye pass end right after its resolve and no
 // focus view was made.) Everything here happens inside the caller's window, in which its hooks pass calls through.
 // Every slot NGX's evaluation could bind: all API constant buffer and sampler slots, all vertex buffers; 32 of the 128
 // resource slots and feature level 11.0's 8 UAV slots. Ours and NGX's inputs and outputs off first (unbindFirst).
@@ -1443,7 +1443,7 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     context->PSSetShaderResources(0, 3, none);
 
     // Frame generation's vectors (the eyes'): the vectors less the head's motion, before the optical flow merges into
-    // DLSS's (frame generation copies pixels along them: the flow's blocks that missed flickered, the framegen9 run).
+    // DLSS's (frame generation copies pixels along them: the flow's blocks that missed flickered).
     if (index < 4 && s.fgVectorsRtv && d.framegenVectors) {
         if (ok) {
             context->UpdateSubresource(d.constants.Get(), 0, nullptr, &c, 0, 0);

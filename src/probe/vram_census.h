@@ -1,7 +1,7 @@
 // VRAM census: how much of ACE's video memory follows the resolution it is launched at. The device's
 // CreateCommittedResource* are patched (vtable entries, chained, so the D3D12 trace can patch them too)
 // to record every 2D texture that can be a render target, depth target or UAV, at its allocation size.
-// ACE makes its render targets as committed resources (d3d12 trace, 2026-11-02), so these are not
+// ACE makes its render targets as committed resources (d3d12 trace), so these are not
 // aliased. A small tracker attached as the texture's private data takes it off again when the texture is
 // destroyed (a new renderer after a graphics settings change frees the old one's).
 // vram_census sorts the live textures by size: those that follow ACE's render or output target (the

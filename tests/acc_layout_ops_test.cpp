@@ -1,4 +1,4 @@
-// Offline check of ACC's layout-keyed scan ([experiment] acc_rt_layout_ops, 2026-12-02 accfg11): a parameter buffer
+// Offline check of ACC's layout-keyed scan ([experiment] acc_rt_layout_ops, a parameter buffer
 // scanned again from its last scan for the same eye, size, value map, cut state and box, running again only the scan's
 // steps near the floats that changed, against the full scan every frame: buffers of the value map's values at fixed
 // floats and floats that change every frame (a car's transform), the gaze moving, now and then the layout moving (the
@@ -56,7 +56,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
                           static_cast<unsigned long long>(r.layoutMismatches), r.first.empty() ? "" : ": ", r.first.c_str());
             check(ok && r.layoutMismatches == 0 && r.layoutHits > 0 && r.layoutFails > 0, line);
             check(r.layoutFastMismatches == 0 && r.layoutFastHits > 0, "  acc_rt_layout_fast: the same output as the full scan");
-            {  // acccpu3: focus_cb's own scan stage, asked first with a stale scratch: held, and gave up (hit then fail)
+            {  // focus_cb's own scan stage, asked first with a stale scratch: held, and gave up (hit then fail)
                 char stage[200];
                 std::snprintf(stage, sizeof(stage),
                               "  scan_stage (the live code): %llu asked first and held, %llu asked first and gave up: %llu "

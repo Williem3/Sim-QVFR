@@ -1,11 +1,11 @@
-// Phase 7 (accset6) audit on real data: ACC's own constant buffers from accset5's dumps (tests/fixtures/acc-dumps: the
-// post chain from the scene's end on, launch 2 FXAA capture 1522 and launch 3 FSR capture 1292), every buffer of a pass
+// Audit on real data: ACC's own constant buffers from recorded dumps (tests/fixtures/acc-dumps: the post chain
+// from the scene's end on, launch 2 FXAA capture 1522 and launch 3 FSR capture 1292), every buffer of a pass
 // the cut works on (an eye's viewport at a level, or a compute pass binding an eye's View) taken through the cut's
 // rewrite (api_focus_test_cut_floats: the value map, its pairs and the edge rule) at the recorded sizes, with
 // acc_cut_uv_rewrite off and on. The output is scanned for any float still equal to an uncut eye quantity: the eye's
 // edges within 4 px over the targets (each level 0..3), its sizes, right-eye start and centre in pixels, its inverses,
 // its ratios to the targets and to the output. Every survivor is listed (pass, buffer, float, value, what it is). With
-// the rewrite on, none may remain but those named in kExplained.
+// the rewrite on, none may remain but those named in kExplained. (recon: acc/settings-resilience)
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

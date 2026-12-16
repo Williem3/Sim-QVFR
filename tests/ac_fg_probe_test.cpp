@@ -1,4 +1,4 @@
-// Assetto Corsa's mod 0.9.4, the frame generation probe's pure parts (src/games/ac/mod_fg_probe_logic.h): the previous
+// Assetto Corsa's mod 0.9.5, the frame generation probe's pure parts (src/games/ac/mod_fg_probe_logic.h): the previous
 // camera judged against the same eye's view x projection of the frame before in both orders of the product (a stored
 // transpose finds the other order), not against the other eye's or its own current one; the draw keys' stability and
 // motion over frames; the UI target's test.

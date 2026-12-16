@@ -1,4 +1,4 @@
-// Assetto Corsa's mod 0.9.7 (sim-qvfr-ac.dll, built with the SDK alone) on a WARP device through the core's real hooks
+// Assetto Corsa's mod 0.9.8 (sim-qvfr-ac.dll, built with the SDK alone) on a WARP device through the core's real hooks
 // and the core's real vector helper: frame generation's inputs on the live path (the pre-flight test of
 // .claude/rules/framegen.md). A synthetic frame of the game's shape: per eye cbCamera written by Map(WRITE_DISCARD) into
 // one dynamic 320-byte buffer as the game writes it (view +0, projection +64 stored as the game stores them: floats
@@ -17,7 +17,7 @@
 //  - a session with ac_framegen=0: nothing answered, no vectors made; the next session with it on again: fresh again.
 // SQVFR_FG_NOT_WANTED ([experiment] framegen=0): the core doesn't want vectors: no caps, nothing answered, the helper
 // never called (its first-call line never appears), the off line says why.
-// 0.9.8, the UI mask: the game's HUD as Assetto Corsa draws it (the eye's last scene draw: a quad reading a 1280x720
+// 0.9.9, the UI mask: the game's HUD as Assetto Corsa draws it (the eye's last scene draw: a quad reading a 1280x720
 // R8G8B8A8 UI target whose alpha is 1 over its left half, SRC_ALPHA / INV_SRC_ALPHA on colour, ONE / ONE MAX on alpha, no
 // depth test): qvfr_ui_mask's texels against the known coverage over an eye's region of the atlas and its focus view's;
 // the game's state after its HUD draw as it set it; a few frames without the HUD (that frame's mask holds no UI, the line
@@ -688,7 +688,7 @@ int SIM_QVFR_TEST_MAIN() {
                       fworst);
         check(fresh[0] && fresh[2] && worst < 1e-3 && fworst < 1e-3, what);
     }
-    // The UI mask (0.9.8): the HUD's coverage over view 0's eye and its focus view, the focus rect on the eye the box
+    // The UI mask (0.9.9): the HUD's coverage over view 0's eye and its focus view, the focus rect on the eye the box
     // 0.35 of the eye centred on its axis.
     const double focusRect[4] = {W * (0 - kEye[0][0]) / (kEye[0][1] - kEye[0][0]) - boxW / 2,
                                  H * kEye[0][2] / (kEye[0][2] - kEye[0][3]) - boxH / 2, boxW, boxH};
@@ -769,7 +769,7 @@ int SIM_QVFR_TEST_MAIN() {
     g3.g = &gpu;
     g3.W = W;
     g3.H = H;
-    g3.hud = false;  // (0.9.8: a session without a HUD)
+    g3.hud = false;  // (0.9.9: a session without a HUD)
     check(g3.make(), "the restart: a fresh game");
     int again = 0;
     for (; again < 60; ++again) {

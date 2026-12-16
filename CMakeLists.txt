@@ -20,12 +20,13 @@ endif()
 # ran the machine out of memory.
 set(CMAKE_VS_GLOBALS "UseMultiToolTask=true" "EnforceProcessCountAcrossBuilds=true")
 # The standard and Windows headers most sources include, precompiled once per big target (sim_qvfr_core, sim_qvfr_layer,
-# the launcher's two): a clean build takes about a fifth less. A source that sets macros before its own includes skips it.
+# the launcher's two, the game mods): a clean build takes about a fifth less. A source that sets macros before its own
+# includes skips it.
 set(SIM_QVFR_PCH <algorithm> <atomic> <cmath> <cstdint> <cstdio> <cstring> <filesystem> <map> <mutex> <string> <vector>
   <windows.h>)
 
 # The release this code is headed for: the About pane names it, and package.ps1 uses it when -Version is left out.
-set(SIM_QVFR_RELEASE "2.0.3")
+set(SIM_QVFR_RELEASE "2.0.4")
 set(SIM_QVFR_VERSION "dev" CACHE STRING "Version shown by the launcher (package.ps1 sets it)")
 # The release channel: stable, or nightly (package.ps1 -Nightly). Since 2.0.0 it names the package only: a stable
 # launcher's update check looks only at sim-qvfr-*.zip packages, a nightly one only at sqvfr-nightly-*.zip. Every build
@@ -198,7 +199,7 @@ set(SIM_QVFR_SCS_SOURCES
   src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp
   src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp
   src/games/scssoftware/fixation.cpp src/games/scssoftware/dlss_probe.cpp src/games/scssoftware/dlss_probe_math.cpp
-  src/games/scssoftware/corner_dlss.cpp src/games/scssoftware/dlss_chain.cpp)
+  src/games/scssoftware/corner_dlss.cpp src/games/scssoftware/dlss_chain.cpp src/games/scssoftware/fingerprint.cpp)
 
 # X-Plane 12: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_XPLANE_AS_MOD), mods/xplane/sim-qvfr-xplane.dll.
 # Its early start then runs from the Vulkan layer's vkCreateInstance (vk_early_layer.cpp), outside the loader lock.
@@ -214,7 +215,7 @@ set(SIM_QVFR_XPLANE_SOURCES
 set(SIM_QVFR_ACE_SOURCES
   src/games/ace/replay_probe.cpp
   src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp
-  src/games/ace/replay_eye_live.cpp src/games/ace/replay_const_dump.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp
+  src/games/ace/replay_eye_live.cpp src/games/ace/replay_const_dump.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp src/games/ace/replay_amd_diag.cpp
   src/games/ace/replay_mirror.cpp
   src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp
   src/games/ace/focus_images.cpp
@@ -233,11 +234,26 @@ set(SIM_QVFR_LMU_SOURCES
 # uses stay the core's (through the host table in the mod).
 set(SIM_QVFR_RF2_SOURCES src/games/rf2/adapter.cpp src/games/rf2/mod_entry.cpp)
 
+# ACC's API route ([experiment] acc_rendering_method=api), one file per job (src/games/acc/api_focus/).
+set(SIM_QVFR_ACC_API_FOCUS_SOURCES
+  src/games/acc/api_focus/api_focus.cpp src/games/acc/api_focus/atlas.cpp src/games/acc/api_focus/baseline.cpp
+  src/games/acc/api_focus/batch.cpp src/games/acc/api_focus/cut.cpp src/games/acc/api_focus/cut_bindings.cpp
+  src/games/acc/api_focus/cut_draw.cpp src/games/acc/api_focus/dlaa_dump.cpp src/games/acc/api_focus/eye_census.cpp
+  src/games/acc/api_focus/eye_params.cpp src/games/acc/api_focus/eye_reissue.cpp
+  src/games/acc/api_focus/eye_resample.cpp src/games/acc/api_focus/focus_box.cpp
+  src/games/acc/api_focus/focus_gates.cpp src/games/acc/api_focus/gpu_cost.cpp src/games/acc/api_focus/mvr.cpp
+  src/games/acc/api_focus/mvr_draw.cpp src/games/acc/api_focus/mvr_probes.cpp src/games/acc/api_focus/observers.cpp
+  src/games/acc/api_focus/pass_compare.cpp src/games/acc/api_focus/picture_probe.cpp src/games/acc/api_focus/room.cpp
+  src/games/acc/api_focus/rt_cpu.cpp src/games/acc/api_focus/rt_cpu_logs.cpp src/games/acc/api_focus/rt_exact.cpp
+  src/games/acc/api_focus/shader_diag.cpp src/games/acc/api_focus/shader_variants.cpp
+  src/games/acc/api_focus/state.cpp src/games/acc/api_focus/test_hooks.cpp src/games/acc/api_focus/tone.cpp
+  src/games/acc/api_focus/trace.cpp src/games/acc/api_focus/twins.cpp src/games/acc/api_focus/view_buffers.cpp)
+
 # Assetto Corsa Competizione: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_ACC_AS_MOD),
 # mods/acc/sim-qvfr-acc.dll. Its focus views at the D3D11 and OpenXR level (acc/api_focus.h), with its DLSS views; the
 # context hooks and NVIDIA's multi-view shaders stay the core's (through the host table in the mod).
 set(SIM_QVFR_ACC_SOURCES
-  src/games/acc/adapter.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp
+  src/games/acc/adapter.cpp ${SIM_QVFR_ACC_API_FOCUS_SOURCES} src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp
   src/games/acc/mod_entry.cpp src/games/acc/settings_trace.cpp
   src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/fixation.cpp
   src/games/acc/mesh_passes.cpp src/games/acc/gates.cpp)  # (the four views: the player's choice)
@@ -334,7 +350,8 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
   src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
-  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp src/layer/implicit_start.cpp)
+  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp src/layer/fixed_output.cpp
+  src/layer/implicit_start.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
@@ -812,6 +829,34 @@ target_link_libraries(scs_dlss_test PRIVATE sim_qvfr_core)
 sim_qvfr_test(ace_mirror_test tests/ace_mirror_test.cpp)
 target_include_directories(ace_mirror_test PRIVATE src)
 target_compile_options(ace_mirror_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of ACE's focus screen-space shadow: replay_screen_shadow, the resample's mapping, its shaders compiled
+# with both pass-constant layouts (tests/ace_screen_shadow_test.cpp).
+sim_qvfr_test(ace_screen_shadow_test tests/ace_screen_shadow_test.cpp)
+target_include_directories(ace_screen_shadow_test PRIVATE src)
+target_compile_definitions(ace_screen_shadow_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_screen_shadow_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ace_screen_shadow_test PRIVATE d3dcompiler dxguid)
+# Offline check of which command signatures the focus replays leave out: compute, not draws (tests/ace_indirect_kind_test.cpp).
+sim_qvfr_test(ace_indirect_kind_test tests/ace_indirect_kind_test.cpp)
+target_include_directories(ace_indirect_kind_test PRIVATE src)
+target_compile_definitions(ace_indirect_kind_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_indirect_kind_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of the shader container name rules: a DXIL metadata string at any bit, whole names, only in the parts
+# that hold names, bad part tables; 0.9's sky digest (tests/ace_shader_names_test.cpp).
+sim_qvfr_test(ace_shader_names_test tests/ace_shader_names_test.cpp)
+target_include_directories(ace_shader_names_test PRIVATE src)
+target_compile_options(ace_shader_names_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of the DRED op naming: the running op after a list's SetMarkers, a focus replay's op table
+# (tests/dred_ops_test.cpp).
+sim_qvfr_test(dred_ops_test tests/dred_ops_test.cpp)
+target_include_directories(dred_ops_test PRIVATE src)
+target_compile_definitions(dred_ops_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(dred_ops_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of the report pictures' frames, shrink and byte budget (tests/report_images_test.cpp).
+sim_qvfr_test(report_images_test tests/report_images_test.cpp)
+target_include_directories(report_images_test PRIVATE src)
+target_compile_definitions(report_images_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(report_images_test PRIVATE /W4 /permissive- /utf-8)
 # Offline check of the API path's depth terms from a focus view's inverse projection (tests/ace_fixation_test.cpp).
 sim_qvfr_test(ace_fixation_test tests/ace_fixation_test.cpp)
 target_include_directories(ace_fixation_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -1471,6 +1516,13 @@ target_include_directories(qvfr_off_test PRIVATE src)
 target_compile_definitions(qvfr_off_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(qvfr_off_test PRIVATE sim_qvfr_core)
 
+# Offline check of the eye size offered when Sim-QVFR is off for a launch: the native eye, not eye_scale's
+# (tests/qvfr_off_offer_test.cpp).
+sim_qvfr_test(qvfr_off_offer_test tests/qvfr_off_offer_test.cpp)
+target_include_directories(qvfr_off_offer_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(qvfr_off_offer_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(qvfr_off_offer_test PRIVATE sim_qvfr_layer)
+
 # Offline check of rFactor 2's compositor and HDR CAS shader on a WARP device.
 sim_qvfr_test(rf2_compositor_test tests/rf2_compositor_test.cpp)
 target_include_directories(rf2_compositor_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -1733,6 +1785,17 @@ target_include_directories(lmu_game_settings_test PRIVATE src)
 target_compile_definitions(lmu_game_settings_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(lmu_game_settings_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_game_settings_test PRIVATE sim_qvfr_launcher_shared)
+# The SCS games' sizes at launch from the launcher's keys, fitted as the headset menu fits them; scs_corner /
+# scs_focus still override (tests/scs_launch_sizes_test.cpp; games/scssoftware/launch_sizes.h).
+sim_qvfr_test(scs_launch_sizes_test tests/scs_launch_sizes_test.cpp)
+target_include_directories(scs_launch_sizes_test PRIVATE src)
+target_compile_definitions(scs_launch_sizes_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_launch_sizes_test PRIVATE /W4 /permissive- /utf-8)
+# The SCS games' fingerprints on an untested build: the corner's first window judged (tests/scs_fingerprint_test.cpp).
+sim_qvfr_test(scs_fingerprint_test tests/scs_fingerprint_test.cpp)
+target_include_directories(scs_fingerprint_test PRIVATE src)
+target_compile_definitions(scs_fingerprint_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_fingerprint_test PRIVATE /W4 /permissive- /utf-8)
 # The SCS games' anti-aliasing set to TAA for their DLSS: config.cfg's r_aa line alone (tests/scs_game_config_test.cpp).
 sim_qvfr_test(scs_game_config_test tests/scs_game_config_test.cpp)
 target_include_directories(scs_game_config_test PRIVATE src)
@@ -1925,6 +1988,15 @@ target_compile_definitions(acc_package_keys_test PRIVATE UNICODE _UNICODE WIN32_
 target_compile_options(acc_package_keys_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(acc_package_keys_test PRIVATE sim_qvfr_launcher_shared)
 
+# A first-party mod's shim (src/mod_api/core_shim.cpp) against older cores' host tables (tests/mod_api_shim_test.cpp):
+# a program of its own, since the shim defines the core's functions as the one test program links them.
+add_executable(mod_api_shim_test tests/mod_api_shim_test.cpp src/mod_api/core_shim.cpp)
+target_include_directories(mod_api_shim_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(mod_api_shim_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
+target_compile_options(mod_api_shim_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(mod_api_shim_test PRIVATE d3d11)
+target_link_options(mod_api_shim_test PRIVATE /Brepro)
+
 # The one test program: every test and check above (sim_qvfr_test), run by name (tests/tests_main.cpp.in).
 get_property(_tests GLOBAL PROPERTY SIM_QVFR_TESTS)
 set(SIM_QVFR_TEST_DECLARATIONS "")
@@ -1984,6 +2056,14 @@ target_link_libraries(sim_qvfr_tests PRIVATE delayimp)
 # quarantined small unsigned test exes (Program:Win32/Wacapew.A!ml, Trojan:Win32/Cloxer). Scans of variants of the
 # same exe: the linker's default manifest is what got them flagged (with or without version info); with no manifest
 # they are clean. Their manifest only asked to run as the invoker, which an x64 console exe does without one.
+# The game mods and their in-process copies take the same precompiled headers: their sources are about half of a clean
+# build, and the standard headers were most of a small source's compile time (clean build ~190 s -> ~145 s).
+foreach(_pch_target sim_qvfr_scs sim_qvfr_scs_inproc sim_qvfr_xplane sim_qvfr_ace sim_qvfr_ace_inproc sim_qvfr_lmu
+        sim_qvfr_lmu_inproc sim_qvfr_acc sim_qvfr_acc_inproc sim_qvfr_rf2)
+  if(TARGET ${_pch_target})
+    target_precompile_headers(${_pch_target} PRIVATE ${SIM_QVFR_PCH})
+  endif()
+endforeach()
 get_property(_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 foreach(_target IN LISTS _targets)
   get_target_property(_type ${_target} TYPE)
@@ -2052,5 +2132,6 @@ foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
 endforeach()
 # ACC's settings variants run ten WARP frames' worth of processes one after another (about a minute alone).
 set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
+add_test(NAME mod_api_shim_test COMMAND mod_api_shim_test)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)

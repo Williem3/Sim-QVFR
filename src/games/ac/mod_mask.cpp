@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.4: the focus mask (mod_mask_logic.h says what it does; mod_mask_draw.h draws it). Built with
+// Assetto Corsa's mod, 0.9.5: the focus mask (mod_mask_logic.h says what it does; mod_mask_draw.h draws it). Built with
 // the SDK alone: the triangles are the core's (sqvfr::focus_mask_mesh); an older core without them leaves the mask off.
 #include "mod_w0.h"
 

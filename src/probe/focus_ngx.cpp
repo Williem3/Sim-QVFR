@@ -141,7 +141,7 @@ std::atomic<bool> eyeRemake{false};             // set_options: a live eye prese
 std::atomic<float> jitterX{1.0f};        // set_options
 // The right eye evaluated from inputs of its own at x 0 (copies of its half of ACE's double-wide colour, motion, depth
 // and bias mask, and an output of ours copied back): NGX's preset K smears the right eye when it reads it at x past 0
-// of ACE's double-wide targets (2026-11-24 headset runs; F didn't).
+// of ACE's double-wide targets (F didn't).
 std::atomic<bool> rightOwnInputs{false};
 // From a release of the game's (its settings menu, a rebuild) to its next DLSS feature: the right eye as the game gave it.
 std::atomic<bool> ownPaused{false};
@@ -523,7 +523,7 @@ NVSDK_NGX_Result createHook(ID3D12GraphicsCommandList* l, NVSDK_NGX_Feature feat
 void retire_feature_later(NVSDK_NGX_Handle* handle);
 const NVSDK_NGX_Handle* eye_feature(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Handle* h, bool& fresh) {
     // A live change of the eyes' preset waits for the game's next feature (`create` applies it): a feature of ours
-    // remade mid-session with K smeared ACE's right eye (2026-11-24). [experiment] replay_dlss_eye_remake=1 remakes.
+    // remade mid-session with K smeared ACE's right eye. [experiment] replay_dlss_eye_remake=1 remakes.
     if (!eyeRemake.load())
         return h;
     const int want = eyePreset.load();
@@ -1622,7 +1622,7 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
                         logd("focus dlss:   evaluated by our live-periphery feature %p (%.0f%% x %.0f%%)%s",
                              static_cast<const void*>(mine), fx * 100, fy * 100, fresh ? ", reset" : "");
                     // The right eye at x 0 here too: the live periphery's smaller eye still starts past 0 of the
-                    // double-wide targets, where NGX's transformer presets smear it (2026-12-02 headset run).
+                    // double-wide targets, where NGX's transformer presets smear it.
                     if (eye == 1 && e.colorBase[0] > 0 && rightOwnInputs.load(std::memory_order_relaxed) &&
                         !ownPaused.load(std::memory_order_relaxed)) {
                         EyeEval lv = e;  // the regions as the bag now has them

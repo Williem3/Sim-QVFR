@@ -116,7 +116,7 @@ void track_bind(UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilV
 // there (fsr_final marks it only with the focus composite placed): the pass ends at the next other target. Without
 // this, a frame with no focus view (recovery's plain frames, one focus failure) left pass 0 open to the frame's end:
 // pass 1 taken into it, uncut, and recovery, which retries only on frames with both passes, never tried again
-// (review 2026-11-17).
+//.
 void track_fsr_final(UINT n, ID3D11RenderTargetView* const* rtvs) {
     if (!tr.on || !tr.open || !tr.singleSample || !tr.resolved || tr.blitSeen || !g.fsr || tr.pass < 0 || !n ||
         n == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL || !rtvs || !rtvs[0])
@@ -211,7 +211,7 @@ bool blit_by_bindings(ID3D11DeviceContext* context);
 // MSAA off: after a Draw in a pass begun on the scene's single-sample target, YEBIS's final blit (its pixel shader's
 // role, reading the scene's target) marks the pass's end-to-be, whether the focus post ran or not. Only once the
 // pass's post-processing has begun (at the copy): the real one comes after it, and a draw like it before the copy
-// ended a pass early, splitting an eye's pass in two and leaving the other eye untracked (2026-11-10 19:30, after eye
+// ended a pass early, splitting an eye's pass in two and leaving the other eye untracked (after eye
 // tracking went on; logged here to learn what it is).
 void note_final_blit(ID3D11DeviceContext* context) {
     ComPtr<ID3D11PixelShader> ps;

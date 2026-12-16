@@ -39,27 +39,25 @@ A new game supports QVFR or nothing.
 
 ## Adding a game
 
-0. Triage the exe: `python tools/triage_exe.py <exe> --strings` prints its build hash, graphics and VR APIs (and
-   OpenXR extensions), anti-cheat, whether its code is encrypted on disk, its engine, upscalers, Steam's launch
-   options and the rendering features it names. Its output starts the game's recon notes (step 5).
-1. Make `src/games/<id>/` with `game.h` (its `GameInfo`, in a namespace named after the game). A game with
-   anti-cheat lists its processes in `GameInfo::antiCheat`: while one runs, the layer stays log only.
-2. Add it to `kGames` in `games.cpp`, and give it the identity-only adapter in `adapters.cpp`
-   (`IdentityAdapter`, `identity_adapter.h`; derive from it for the game's log-only probes, as `lmu/adapter.cpp` does).
-   The layer now switches on in the game but **only logs**: it runs as `mode=off` whatever the ini says,
-   turns the session and swapchain logging on, and adds nothing to the game or the headset (no
-   menu, overlay or gaze actions). Its log shows the game's OpenXR session: graphics binding, views,
-   swapchain sizes and formats, frame submission. `acc/` and `xplane/` started this way, and `lmu/` did too.
-   `python tools/session_report.py <session log>` sums up any test run's log.
-3. Implement `GameAdapter` in `<id>/adapter.cpp` and return it from `adapter_for` in `adapters.cpp`.
-4. Add the new `.cpp` files to the shared library in `CMakeLists.txt` (`sim_qvfr_core`: the layer and the
-   tests link it).
-5. Keep the recon notes (the build the addresses are from, what is patched and why, how each address was
-   found, measurements, the open questions) in `docs/recon-<id>.md`, with a `## abi.h` section holding a
-   `### [name]` per group in `abi.h`. The file is local only: add it to `.gitignore` next to the other games'
-   and never commit it. Code comments point there (`docs/recon-<id>.md "Section"`) instead of retelling it.
+A new game is a mod built with the SDK, not an adapter in the core. `sdk/AGENTS.md` is the guide, and
+`sdk/examples/hello` and `sdk/examples/demo-mod` are the mods to start from:
 
-`ace/` is the worked example.
+- **Triage** (section 3): what to find out before any code. `python tools/triage_exe.py <exe> --strings` prints much
+  of it: the build hash, the graphics and VR APIs, anti-cheat, the engine, upscalers and Steam's launch options.
+- **The ladder** (section 4): one step per test run, from a mod that only identifies the game to quad views, eye
+  tracking and live resolution. `python tools/session_report.py <session log>` sums up any test run's log.
+- **The game's identity** (section 7): its name, exe, Steam folder, launch arguments and features go in the mod's
+  `mod.json`. Nothing is added to `games.cpp` or `adapters.cpp`.
+- **What the core does for a mod, and what the mod hands over** (section 5), and **the ABI rules** (section 6): a
+  capability the game needs and the core lacks is appended to the public ABI, so every mod can use it.
+- **Building, testing and debugging** (section 10).
+
+Findings about a game's engine stay out of the repository (section 2, "Never").
+
+The games listed in `games.cpp` (ACC, AC EVO, Le Mans Ultimate, rFactor 2, ATS and ETS2, X-Plane) are Sim-QVFR's
+own: each has a `GameInfo` in the core and a `GameAdapter` that the core reaches through the same mod ABI
+(`<id>/mod_entry.cpp`). The rest of this file describes them. That is how they are kept, not how a game is added: a
+game gets a `GameInfo` in the core only when it needs something a `mod.json` can't say, and the change says why.
 
 ## When QVFR can't run: "Sim-QVFR is off"
 

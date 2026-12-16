@@ -214,6 +214,25 @@ int SIM_QVFR_TEST_MAIN() {
         expect(both > alone + 0.05, "cockpit outline clipped: the runtime's region adds to its mask");
     }
 
+    // The live hand-over's change check (live_ini.cpp): the first one and each changed value log, a repeat does not.
+    {
+        FocusMaskHanded last;
+        bool handed = false;
+        const FocusMaskHanded launch{true, focus_area_from(FocusShapeWords{}, 0.30), 16};
+        FocusMaskHanded square = launch;
+        square.area.radius = 0.0f;
+        const bool first = focus_mask_changed(last, handed, launch);
+        const bool again = focus_mask_changed(last, handed, launch);
+        const bool corners = focus_mask_changed(last, handed, square);
+        FocusMaskHanded off = square;
+        off.on = false;
+        const bool switched = focus_mask_changed(last, handed, off);
+        std::printf("live hand-over: first %d, repeat %d, corners 30%% -> 0%% %d, off %d\n", first, again, corners,
+                    switched);
+        expect(first && !again && corners && switched && last == off,
+               "live hand-over: the first and every change counted, a repeat not");
+    }
+
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

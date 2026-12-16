@@ -16,7 +16,7 @@ std::atomic<W0*> g_w0{nullptr};
 std::atomic<Probe*> g_probe{nullptr};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_w4{false};  // W4 (ac_w4 with ac_w2) or W5 (ac_w5 with ac_w1): W0 takes draw_call_after too
-std::atomic<bool> g_fg{false};  // 0.9.4: the frame generation probe (ac_fg_probe): W0 takes update and unmap too
+std::atomic<bool> g_fg{false};  // 0.9.5: the frame generation probe (ac_fg_probe): W0 takes update and unmap too
 
 template <class F> void to_w0(const char* where, F&& f) {
     W0* w = g_w0.load(std::memory_order_acquire);
@@ -167,10 +167,10 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     // W4 (ac_w4 with ac_w2): after each draw with all its arguments (its replay redraws the game's tone pass and final
     // once into a 2x2 probe). Off: as before.
     // W5 (ac_w5 with ac_w1): the redraw of a scene draw the backend can't double, right after the game's own.
-    // 0.9.4, the frame generation probe (ac_fg_probe): its draws after they went on, the game's buffer writes seen.
+    // 0.9.5, the frame generation probe (ac_fg_probe): its draws after they went on, the game's buffer writes seen.
     const bool fg = w0 && w0->fg_on();
     g_fg.store(fg, std::memory_order_release);
-    // 0.9.8: the UI mask's redraw of the HUD's draw (ac_framegen with ac_fg_ui_mask).
+    // 0.9.9: the UI mask's redraw of the HUD's draw (ac_framegen with ac_fg_ui_mask).
     const bool w4 = w0 && ((w0->w4_settings().on && w0->w2_settings().on) ||
                            (w0->w5_settings().on && w0->w1_settings().on) || fg || w0->jitter_on() ||
                            w0->fgen_ui_wanted());

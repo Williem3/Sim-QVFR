@@ -176,6 +176,23 @@ bool quad_output_chain();
 // After a composition: the next one's scale from what its eyes wanted (views4_helmet_eye); `who` names the path in the log.
 void views4_output_density(OutputDensity& d, const char* who);
 
+// fixed_output.cpp (wmr fixed output, quad/fixed_output.h; under quad.mutex unless said)
+// At xrCreateSession: experiment.fixedOutput for the runtime named `runtimeName` ([experiment] wmr_fixed_output), logged.
+void fixed_output_for_runtime(const std::string& runtimeName);
+// replay_compose with nothing composed this frame (`why`, for the log), in ACE's xrReleaseSwapchainImage: ACE's eyes
+// enlarged over the whole recommended eye of our output chain. True: drawn (quad.v4Upscaled, for views4_submit).
+bool fixed_output_upscale_eyes(const char* why);
+// views4_submit, ACE's projection layer `proj` (`views` its copy) not composed this frame: `views` set to go out on our
+// chain (this frame's enlarged eyes, or our chain's last image again); false: nothing of ours yet, ACE's own chain goes
+// out (logged). Notes ACE's rects for the next upscale.
+bool fixed_output_submit(const XrCompositionLayerProjection* proj,
+                         std::vector<XrCompositionLayerProjectionView>& views);
+// A composed frame: ACE's eye rects in `proj` kept for the next upscale, and what went out on our chain (`views`, both
+// eyes) kept for a frame nothing is drawn into it.
+void fixed_output_composed(const XrCompositionLayerProjection* proj, const XrCompositionLayerProjectionView* views);
+// The adopted chain or the session gone: the counts logged, the state cleared.
+void fixed_output_reset();
+
 // helmet_layer.cpp
 void log_helmet_light();
 V4Helmet views4_helmet_start(const HelmetSettings& helmet);
@@ -359,6 +376,11 @@ const XrFrameEndInfo* menu_frame(XrSession session, const XrFrameEndInfo* info, 
 void menu_shutdown();
 // The A/B table's pixel rows (quad/showcase.h) for the menu's values, as the menu's pixel counts have them.
 AbPixels ab_pixels(const MenuValues& values);
+
+// session.cpp
+// views4 asked for, the game's QVFR start refused it (xrCreateApiLayerInstance): views4 off and the game offered the
+// native eye at xrEnumerateViewConfigurationViews; reports "Sim-QVFR is off" when the game's start didn't.
+void qvfr_refused_at_start();
 
 // overlay.cpp
 // The menu's values from the latest live reload: the A/B table's pixel rows follow them.

@@ -50,7 +50,7 @@ constexpr bool is_draw(int h) {
 constexpr bool is_undoubled_draw(int h) {
     return h == kHookDrawAuto || h == kHookDrawIndexedIndirect || h == kHookDrawInstancedIndirect;
 }
-// Per entry: 4 seen for each on WARP and on an RTX 5070 Ti (2026-11-09: idle and busy, multithread protection off, on,
+// Per entry: 4 seen for each on WARP and on an RTX 5070 Ti (idle and busy, multithread protection off, on,
 // and off again after it was on), room for more.
 constexpr int kFunctions = 8;
 struct Functions {

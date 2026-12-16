@@ -885,6 +885,75 @@ void scs_dll_through_the_loader() {
 #endif
 }
 
+// A first-party mod DLL (the SCS games', its core shim: mod_api/core_shim.cpp) given older cores' host tables, cut at
+// each historical end: from Sim-QVFR 2.0.0's (the oldest minSimQvfr of a first-party mod) on it loads, saying so when the
+// table is shorter than its own; an older one it refuses with a line naming both sizes. The forwarders' defaults on
+// such a table: mod_api_shim_test.
+std::vector<std::string> shimLines;
+void shim_log(int32_t, const char* message) { shimLines.emplace_back(message ? message : ""); }
+
+void scs_dll_binds_older_cores() {
+#ifdef SIM_QVFR_SCS_AS_MOD
+    const HMODULE dll = GetModuleHandleW(L"sim-qvfr-scs.dll");
+    check(dll != nullptr, "the SCS mod DLL is loaded (scs_dll_through_the_loader)");
+    const auto entry = dll ? reinterpret_cast<SqvfrModEntry>(GetProcAddress(dll, SQVFR_MOD_ENTRY_NAME)) : nullptr;
+    if (!entry)
+        return;
+    constexpr std::uint32_t oldest = offsetof(SqvfrHost, framegen_wanted) + sizeof(SqvfrHost::framegen_wanted);
+    check(oldest == 312, "Sim-QVFR 2.0.0's host table: 312 bytes (tests/sdk_abi1_snapshot_v2.0.1)");
+    struct Cut {
+        const char* name;
+        std::uint32_t size;
+    };
+#define SQVFR_END(field) static_cast<std::uint32_t>(offsetof(SqvfrHost, field) + sizeof(SqvfrHost::field))
+    const Cut cuts[] = {
+        {"the first table", SQVFR_END(extension)},
+        {"2026-11-27", SQVFR_END(qvfr_off_test)},
+        {"2026-11-28", SQVFR_END(fixation_metres)},
+        {"2.0.0 to 2.0.3", SQVFR_END(framegen_wanted)},
+        {"2026-12-06 multi-view", SQVFR_END(view_rect_in_image)},
+        {"2026-12-06 compare", SQVFR_END(compare_regions)},
+        {"2026-12-06 compare back", SQVFR_END(save_region)},
+        {"2.0.4", SQVFR_END(texture_widened)},
+    };
+#undef SQVFR_END
+    for (const Cut& c : cuts) {
+        auto* host = new SqvfrHost(simqvfr::mod_api::host_table());  // the DLL may keep it: for the process
+        host->size = c.size;
+        host->gameId = ::ats::kGame.id;
+        host->modId = "scs";
+        host->log = shim_log;
+        shimLines.clear();
+        const SqvfrMod* table = entry(host);
+        const std::string line = shimLines.empty() ? "" : shimLines[0];
+        std::printf("  scs DLL, %s's host table (%u bytes): %s; %s\n", c.name, c.size, table ? "loads" : "refused",
+                    line.empty() ? "(no line)" : line.c_str());
+        const std::string size = std::to_string(c.size);
+        if (c.size < oldest) {
+            check(!table && shimLines.size() == 1 &&
+                      line == "scs: this core's host table is " + size +
+                                  " bytes, shorter than Sim-QVFR 2.0.0's 312: the mod refuses this core",
+                  "a pre-2.0.0 host table: the mod refuses it, saying why");
+        } else if (c.size < sizeof(SqvfrHost)) {
+            check(table && shimLines.size() == 1 &&
+                      line == "scs: this core's host table is " + size + " bytes, the mod was built for " +
+                                  std::to_string(sizeof(SqvfrHost)) + ": entries beyond it answer their defaults",
+                  "an older host table from 2.0.0's on: the mod loads, saying so");
+        } else {
+            check(table && shimLines.empty(), "its own host table: the mod loads, no line");
+        }
+    }
+    // The DLL bound to a table as the loader gives it again, for the tests after this one.
+    auto* host = new SqvfrHost(simqvfr::mod_api::host_table());
+    host->gameId = ::ats::kGame.id;
+    host->modId = "scs";
+    simqvfr::mod_api::mark_first_party(host);
+    check(entry(host) != nullptr, "the SCS mod DLL bound to the core's own table again");
+#else
+    std::printf("mod_api_test: SIM_QVFR_SCS_AS_MOD off, the SCS DLL's older cores not tested\n");
+#endif
+}
+
 // The host's D3D11 hooks with a mod's C observers (what a mod DLL's context_hooks calls reach), on a WARP device: draws
 // and render-target binds seen, a draw replaced, the bypass passing our own calls straight on.
 int hookDraws = 0, hookTargets = 0, hookReplaced = 0;
@@ -1962,7 +2031,7 @@ void adapter_qvfr_through_the_tables() {
     }
 }
 
-// QVFR with the focus views in the mod's own textures: SqvfrMod's entries appended on 2026-12-01 (a community mod's
+// QVFR with the focus views in the mod's own textures: SqvfrMod's entries appended (a community mod's
 // through sqvfr::Mod), read only where the table's size reaches them; a shorter table's "sqvfr.focus_views" extension
 // (first-party builds from before) answers instead; neither: GameAdapter's defaults.
 int atlasTag = 0, rectsTag = 0;
@@ -2328,12 +2397,12 @@ void online_path_for_community_mods() {
         in.approval.online = false;
         check(decide_mod_trust(in).trust == ModTrust::Refused, "online path: Allow online taken back fails closed");
     }
-    // Willie's decision (2026-11-30): an update signed with the approved file's certificate keeps the approval and
+    // Willie's decision: an update signed with the approved file's certificate keeps the approval and
     // Allow online (trust_rules tests the update itself).
     check(simqvfr::mod_api::kSignedUpdatesKeepApproval, "signed updates keep their approval (as decided)");
 }
 
-// The online path's fail-closed rules (the security review of 2026-12-01): the verdict for a mod's game, Run with
+// The online path's fail-closed rules (the security review): the verdict for a mod's game, Run with
 // anti-cheat per game, the well-known anti-cheats, an official signature under a community id, an unreadable mod.json,
 // other DLLs in a mod's folder, and a mod turned off when its game's anti-cheat shows after it loaded.
 void online_path_fails_closed() {
@@ -2549,7 +2618,7 @@ void online_path_fails_closed() {
     }
 }
 
-// Sim-QVFR's frame generation through the tables (appended to ABI 1, 2026-12-02): a mod's caps, its views' SRVs as they
+// Sim-QVFR's frame generation through the tables (appended to ABI 1): a mod's caps, its views' SRVs as they
 // are (one device), its UI mask; a first-party adapter through AdapterMod; a table from before the entries (an older
 // size) delivers nothing, so the layer's guard keeps frame generation off there (FramegenBlock::NoVectors).
 int motionTag = 0, depthTag = 0, uiMaskTag = 0;
@@ -2607,7 +2676,7 @@ simqvfr::layer::FramegenBlock block_with(bool vectors) {
     g.vectors = vectors;
     return simqvfr::layer::framegen_block(g);
 }
-// Convergence's aim (SqvfrMod::qvfr_set_fixation_aim, appended 2026-12-03): the core's aim reaches a mod's table and a
+// Convergence's aim (SqvfrMod::qvfr_set_fixation_aim, appended ): the core's aim reaches a mod's table and a
 // first-party adapter behind AdapterMod; a table from before the entry never gets it.
 class AimMod final : public sqvfr::Mod {
 public:
@@ -3350,6 +3419,7 @@ int SIM_QVFR_TEST_MAIN() {
     online_path_for_community_mods();
     core_refuses_newer_mods();
     scs_dll_through_the_loader();
+    scs_dll_binds_older_cores();
     host_d3d11_hooks_on_warp();
     host_d3d11_copy_hooks_on_warp();
     host_table_filled();

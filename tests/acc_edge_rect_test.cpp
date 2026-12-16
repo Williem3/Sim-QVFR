@@ -1,4 +1,4 @@
-// accprof2's acc_rt_room_inputs_once (games/acc/edge_rect.h): the quick refusal before cut_edge_rect's eight tries must
+// a test run's acc_rt_room_inputs_once (games/acc/edge_rect.h): the quick refusal before cut_edge_rect's eight tries must
 // never change an answer. Every eye rectangle the full test takes (normalised and in pixels, levels 0-3, both eyes, the
 // edges anywhere within the slack and just past it), random floats, NaN and infinities, odd frames: the same answer and
 // the same output with and without it.

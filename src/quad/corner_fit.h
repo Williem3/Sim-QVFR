@@ -1,6 +1,6 @@
 // The sizes in effect on a corner path (the SCS games: src/games/scssoftware/corner.cpp): each eye drawn into the
 // top-left of the game's own targets, its focus region beside it. Shared by that path and the headset menu, so the menu
-// says what the path really draws (2026-11-19: a tester's Performance profile asked a 20% periphery, the path drew 25%
+// says what the path really draws (a tester's Performance profile asked a 20% periphery, the path drew 25%
 // and the menu said 20%).
 //
 // The focus region is the box x density of the targets: it keeps what it asks for first, up to the room beside a

@@ -1,4 +1,4 @@
-// LMU's QVFR frame (until 2026-11-12 four_passes, the eye loop run four times; that path is gone): the game's
+// LMU's QVFR frame (earlier four_passes, the eye loop run four times; that path is gone): the game's
 // own two eye passes draw their focus views too (multi-view rendering, mvr_pass.h), found and driven at the d3d11 level
 // (the pass tracker), and the layer composes all four views from the eyes' images (the focus finals beside the eyes).
 // No game code is hooked or patched and nothing is written into the game: the live resolution (the eyes at the

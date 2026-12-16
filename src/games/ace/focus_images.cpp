@@ -17,6 +17,7 @@
 #include "fingerprint_gate.h"
 #include "replay_mirror.h"
 #include "replay_probe.h"
+#include "screen_shadow.h"
 #include "stereo_flag.h"
 
 namespace ace {
@@ -49,10 +50,11 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.fog = static_cast<int>(read_uint(ini, L"replay_fog", api * 2));
     // The OIT composite makes its inputs' twins itself when no list made them since a rebuild (7aa8bf7e). On: with
     // forgotten view records held until the GPU is past them (b380ba1f), 4 live applies incl. the main menu ran clean
-    // with fog and OIT at 1.00 every window (settings8-oit run 2026-12-06 11:41; glass fine in the headset). 0 turns
+    // with fog and OIT at 1.00 every window (settings8-oit run; glass fine in the headset). 0 turns
     // it off (transparents then wait for ACE's own per-eye OIT list to come back after a settings change).
     f.oitOwnTwins = read_uint(ini, L"replay_oit_own_twins", 1) != 0;
     f.shadows = static_cast<int>(read_uint(ini, L"replay_shadows", api));
+    f.screenShadow = simqvfr::replay_detail::screen_shadow_mode(read_uint(ini, L"replay_screen_shadow", 1));
     f.transparents = static_cast<int>(read_uint(ini, L"replay_transparents", api));
     f.costAb = read_uint(ini, L"replay_cost_ab", 0) != 0;
     f.sky = read_uint(ini, L"replay_sky", api) != 0;
@@ -60,6 +62,8 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.flagsWidth = read_uint(ini, L"replay_flags_width", 1) != 0;
     f.depthFade = read_uint(ini, L"replay_depth_fade", 1) != 0;
     f.fixation = read_uint(ini, L"replay_fixation", 1) != 0;
+    // Each focus replay right after its own ACE list, reading ACE's buffers as that list did; 0: after the batch.
+    f.interleave = read_uint(ini, L"replay_interleave", 1) != 0;
     f.brightSteps = static_cast<int>(read_uint(ini, L"ace_brightness_steps", 0));
     f.rightAtmo = read_uint(ini, L"replay_right_atmo", 1) != 0;
     f.rightOwn = read_uint(ini, L"replay_right_eye_own", 0) != 0;
@@ -71,6 +75,9 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.gpuSteps = read_uint(ini, L"replay_gpu_steps", 0) != 0;
     f.maskAb = read_uint(ini, L"replay_mask_ab", 0) != 0 && f.gpuSteps;
     f.recordTiming = read_uint(ini, L"replay_record_timing", 0) != 0;
+    f.barrierTrace = read_uint(ini, L"ace_replay_barrier_trace", 0) != 0;
+    f.dredMarks = read_uint(ini, L"dred", 0) != 0;  // (the core reads it too: its DRED report)
+    f.opCensus = read_uint(ini, L"replay_op_census", 0) != 0;
     f.cullProbe = read_uint(ini, L"replay_cull_probe", 0) != 0;
     f.cull = static_cast<int>(read_uint(ini, L"replay_cull", api * 2));
     f.atmosphere = static_cast<int>(read_uint(ini, L"replay_atmosphere", api * 4));
@@ -110,14 +117,18 @@ public:
             simqvfr::replay_mirror_early_hooks();
         else if (s.mode == 3 && tiles)
             simqvfr::log_line("replay mirror: replay_mirror=0 (a test): our slots in ACE's own heap, as before 2.0.1");
-        if (s.mode == 3 && ((sky && tiles) || tyres))
-            simqvfr::replay_probe_early_sky();  // before the game makes its device and loads its pipelines
+        // Before the game makes its device and loads its pipelines; the tiles need the pipeline hooks too (their pass
+        // labels are dropped where the game makes a pipeline again).
+        if (s.mode == 3 && (tiles || tyres)) simqvfr::replay_probe_early_sky((sky && tiles) || tyres);
+        if (s.mode == 3)  // before the game makes its command signatures and buffers
+            simqvfr::ace_amd_diag_early_hooks(read_uint(ini, L"dred", 0) != 0 ||
+                                              read_uint(ini, L"replay_op_census", 0) != 0);
         if (s.mode == 3 && s.dlss) {
             // ACE's own DLSS switches: the share of ACE's x jitter NGX is told, and the eyes at DLAA in every mode.
             const double jitterX = std::clamp(read_uint(ini, L"replay_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0;
             const bool dlaa = read_uint(ini, L"replay_dlss_periphery_dlaa", 0) != 0;
             // A live eye preset change remakes ACE's feature only with replay_dlss_eye_remake=1 (a remade K feature
-            // smeared the right eye, 2026-11-24); otherwise it applies when ACE next makes its DLSS.
+            // smeared the right eye); otherwise it applies when ACE next makes its DLSS.
             const bool remake = read_uint(ini, L"replay_dlss_eye_remake", 0) != 0;
             simqvfr::focus_ngx::set_options(static_cast<float>(jitterX), dlaa, remake);
             // ACE draws the right eye's vertical jitter the other way round from the one its velocity packing and NGX
@@ -128,7 +139,7 @@ public:
                 read_uint(ini, L"replay_dlss_right_jitter_y_flip", simqvfr::ace_single_pass_stereo_is_setting() ? 0 : 1) != 0;
             simqvfr::replay_probe_set_right_jitter_flip(flipY);
             // The right eye's DLSS from inputs of its own at x 0: preset K smeared the right eye read at x 778 of ACE's
-            // double-wide targets (2026-11-24, test 9).
+            // double-wide targets (test 9).
             const bool ownInputs = read_uint(ini, L"replay_dlss_right_own_inputs", 1) != 0;
             simqvfr::focus_ngx::set_right_own_inputs(ownInputs);
             simqvfr::logf("experiment: API path DLSS: the right eye's DLSS %s",

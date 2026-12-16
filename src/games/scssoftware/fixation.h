@@ -5,7 +5,7 @@
 // range's rows 4-7, the scene shaders' cb0[4..7]) is read back now and then, and its z row is a w row times a plus
 // b (0,0,0,1): depth = a + b / w, w the view distance (fixation_depth_terms). ATS's depth target has no shader binding:
 // copied whole every 4th frame. The cab's first few draws have their own projection (0.1-15 m) into the same depth; the
-// world's terms are taken (headset A/B 2026-11-19: they put both boxes together on the dash and the road alike).
+// world's terms are taken (headset A/B they put both boxes together on the dash and the road alike).
 // [experiment] scs_fixation=0: no reads; scs_fixation_converge=0: reads only, the boxes parallel (Ctrl+Alt+V toggles it
 // in dev builds); views4_converge=0 turns the convergence off in the layer.
 #pragma once

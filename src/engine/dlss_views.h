@@ -90,7 +90,7 @@ struct DlssRun {
     // InExposureScale, per evaluation) at night to `glowScaleLow` at 50 and `glowScaleHigh` at 100 (log-linear
     // between), with the knee and the day gate below, so DLSS keeps the lights itself, with its own motion and history:
     // nothing of ours to strobe or smear. NVIDIA DLSS only (FSR's auto exposure has no scale). Earlier, PR 41 put the drawn peaks back over DLSS's output: they strobed
-    // with the jitter, and every hold tried left trails (headset runs 2026-11-22).
+    // with the jitter, and every hold tried left trails.
     //
     // kLightGlowBrightLights (200, "Bright lights", experimental): PR 41's own method (fabz011) instead, for the lights
     // the lowered exposure can't keep (under a texel: DLSS drops them at any exposure). DLSS's exposure stays its own;
@@ -107,7 +107,7 @@ struct DlssRun {
     double highlightFloor = 20.0;
     double highlightRatio = 4.0;
     double highlightStrength = 1.0;
-    // How Low and High keep the lights (2026-11-28; headset runs and tests/lmu_glow_trail_check): the exposure alone
+    // How Low and High keep the lights (headset runs and tests/lmu_glow_trail_check): the exposure alone
     // (x0.003 everywhere, as 1.2.4) left a livery-coloured trail behind other cars, the tail lights' smear and some of
     // the body's (DLSS saw the scene ~300x darker and kept stale history), and lowering it by day ghosted the cars. So:
     //   - our meter reads the scene's brightness (the eyes' mean luminance as drawn, every 8th texel, texels above the
@@ -146,7 +146,7 @@ struct DlssRun {
     bool framegenVectors = false;
     // Vectors only at half the render each way (a quarter of their memory and passes; each 2x2 block the nearest
     // surface's): [experiment] framegen_vectors_half=1. Off (the default): at the render's size, as DLSS's. Half size
-    // showed as blocky blending around cars in the headset (framegen6), so it is an option, not the default.
+    // showed as blocky blending around cars in the headset, so it is an option, not the default.
     bool framegenHalf = false;
 };
 // DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).

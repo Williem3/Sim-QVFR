@@ -4,7 +4,7 @@
       "type": "section",
       "id": "focus",
       "label": "Assetto Corsa: focus view",
-      "help": "Sim-QVFR draws the sharper focus view in the same pass as each eye (NVIDIA's multi-view rendering on an RTX 20 series or newer, else Sim-QVFR's own) and gives it the game's own look. Needs Custom Shaders Patch with its single-pass stereo off, and OpenComposite. The periphery's resolution applies at the next race start; the focus size and density apply at once."
+      "help": "Draws the sharp focus view in each eye's own pass (NVIDIA's multi-view rendering on RTX 20 or newer) with the game's own look. Needs Custom Shaders Patch with single-pass stereo off, and OpenComposite. Periphery resolution applies at the next race; focus size and density at once."
     },
     {
       "key": "ac_w3_follow",

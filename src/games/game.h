@@ -56,7 +56,7 @@ struct GameFeatures {
     // The GPU regulator ([regulator], quad/regulator_settings.h, live): the adapter makes QVFR (adapter_qvfr) and times its eye
     // passes, so it can take Periphery and Focus density down while frames run over a GPU time limit (rFactor 2).
     bool gpuRegulator = false;
-    // Multi-view rendering in the game's own passes, always on (no player switch, the user's call 2026-11-26: MVR on an
+    // Multi-view rendering in the game's own passes, always on (no player switch, the user's call MVR on an
     // RTX 20 series or newer, SMVR elsewhere): the launcher's Rendering card says how, the overlay's badge shows what each
     // frame drew (ACC's API path). Not multiView (the layer's layout: LMU).
     bool multiViewSwitch = false;

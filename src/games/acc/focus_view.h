@@ -8,7 +8,7 @@
 //   - the fields that follow the pixel rectangle are computed again as UE computes them (SV_Position to world, the
 //     screen position scale and bias, the bilinear clamp, ScreenToViewSpace, the field of view angles);
 //   - everything else (camera, lights, exposure, time, the TAA sample index) is the eye's.
-// Each rule checked against UE's own values in both eyes' buffers from the 2026-11-15 census (formulas within 3e-7).
+// Each rule checked against UE's own values in both eyes' buffers from a census (formulas within 3e-7).
 // Header-only: tests/acc_focus_view_test.cpp.
 #pragma once
 
@@ -298,7 +298,7 @@ inline bool synthesize(const float* eye, std::size_t floats, const Params& p, fl
 // CPU from the eye's projection: the vertex shader's box -> clip, and the pixel shader's (SV_Position x, y, device depth,
 // 1) -> box, the first one's inverse through the eye's pixel rectangle. Drawn again for a focus view with both as the
 // game wrote them, the box lands where it is in the EYE's clip space and each focus pixel is taken for the eye pixel of
-// the same number: the volume's shading at the wrong place (capture acc_artefact_frame4578, 2026-11-23, events 17152 /
+// the same number: the volume's shading at the wrong place (capture acc_artefact_frame4578, events 17152 /
 // 17159: the same clip positions in both draws; sharp black wedges in the focus view's AO).
 
 // The eye's clip -> the focus view's as their Views have it, TAA jitter included: x' = a x + b w, y' = c y + d w.

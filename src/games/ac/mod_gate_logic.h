@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.4: phase 7's verdict lines in the gate's convention ("ac gate <rung>: name=value ... -> PASS"
+// Assetto Corsa's mod, 0.9.5: phase 7's verdict lines in the gate's convention ("ac gate <rung>: name=value ... -> PASS"
 // or "-> CHECK (<what failed>)"; a control "ac gate <rung> control: ... -> FAIL as it must"), their pure parts (the tests
 // run them alone). Built with the SDK alone. Logged at the end of a session that composed frames, with ac_checks 1; the
 // `ac mvr: W<n>:` lines stay as they are beside them.

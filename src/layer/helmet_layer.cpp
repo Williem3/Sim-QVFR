@@ -208,7 +208,7 @@ bool helmet_layer_draw(const HelmetSettings& h, const EyeComposition (&eyes)[2],
     next.ReleaseSwapchainImage(quad.helmetChain, &release);
     // The quads, in VIEW space: the whole quad centred `height` above straight ahead, facing the eyes; each band its
     // slice of it (along the quad's own up) and of the image. Always kHelmetFarM away (helmet_far_centre: SteamVR drew
-    // a nearer helmet over the settings menu and the overlay, 2026-11-08); a near depth by one copy per eye.
+    // a nearer helmet over the settings menu and the overlay); a near depth by one copy per eye.
     const double scale = helmet_far_scale(distance);
     const bool perEye = scale > 1.0001;
     const float width = static_cast<float>(2 * distance * coverX), height = static_cast<float>(2 * distance * coverY);

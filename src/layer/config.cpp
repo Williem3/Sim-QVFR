@@ -306,6 +306,7 @@ void load_experiment() {
     }
     experiment.focusOnly = _wcsicmp(mode, L"focus_only") == 0;
     experiment.views4 = parse_render_mode(mode) == IniRenderMode::Qvfr;
+    experiment.qvfrOffAtStart = false;  // (each instance's start decides again)
     wcscpy_s(experiment.mode, mode);
     experiment.views4ShowCopies = GetPrivateProfileIntW(L"experiment", L"views4_show_copies", 0, ini.c_str()) != 0;
     experiment.views4Compose = experiment.views4 && !experiment.views4ShowCopies &&
@@ -371,6 +372,7 @@ void load_experiment() {
         experiment.focusLayerEdge =
             static_cast<float>(std::min(20u, GetPrivateProfileIntW(L"experiment", L"focus_layer_edge", 3, ini.c_str()))) /
             100.0f;
+        experiment.focusLayerWmr = GetPrivateProfileIntW(L"experiment", L"focus_layer_wmr", 0, ini.c_str()) != 0;
         const UINT alphaIni = GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 99, ini.c_str());
         experiment.focusLayerAlphaAuto = alphaIni == 99;  // unset: by the runtime at xrCreateSession
         experiment.focusLayerAlpha = static_cast<int>(experiment.focusLayerAlphaAuto ? 8u : std::min(8u, alphaIni));
@@ -391,6 +393,19 @@ void load_experiment() {
              kAlphaModes[alphaMode],
              simqvfr::kDevBuild ? "(Ctrl+Alt+A cycles it)" : "",
              experiment.focusLayerEdge > 0 ? "" : "; edge 0: a hard opaque edge");
+    }
+    // [experiment] wmr_fixed_output (quad/fixed_output.h): unset auto (on for Windows Mixed Reality only, decided at
+    // xrCreateSession), 0 off, 1 on for any runtime (a test).
+    {
+        const UINT fixedIni = GetPrivateProfileIntW(L"experiment", L"wmr_fixed_output", 99, ini.c_str());
+        experiment.wmrFixedOutputSetting = fixedIni == 99 ? kFixedOutputAuto : (fixedIni ? 1 : 0);
+        if (fixedIni != 99)
+            logf(
+                "experiment: wmr_fixed_output=%d: the output at exactly the runtime's recommended eye size from the "
+                "first frame %s",
+                experiment.wmrFixedOutputSetting,
+                experiment.wmrFixedOutputSetting ? "forced on, on any runtime"
+                                                 : "forced off, also on Windows Mixed Reality");
     }
     // native_quad_views (auto by default): the runtime composes the four views if it offers quad views
     // (layer/native_quad.cpp). The instance already asked for the extension (native_quad_wanted); here only whether this
@@ -431,7 +446,7 @@ void load_experiment() {
         }
         experiment.focusLayerTrace = GetPrivateProfileIntW(L"experiment", L"focus_layer_trace", 0, ini.c_str()) != 0;
         experiment.focusLayerTurned = GetPrivateProfileIntW(L"experiment", L"focus_layer_turned", 0, ini.c_str()) != 0;
-        // On by default (0 turns it off): Willie's T4 run on a Pimax (2026-12-09), ACE's odd 833-row periphery submitted
+        // On by default (0 turns it off): Willie's T4 run on a Pimax, ACE's odd 833-row periphery submitted
         // at 832 rows took away the step and wobble at the focus layer's edge.
         experiment.focusLayerEvenRows =
             GetPrivateProfileIntW(L"experiment", L"focus_layer_even_rows", 1, ini.c_str()) != 0;
@@ -445,11 +460,12 @@ void load_experiment() {
                  "runtime gets it", experiment.focusLayerUpscale, experiment.focusLayerUpscale / 100.0);
         experiment.replayDlss = GetPrivateProfileIntW(L"experiment", L"replay_dlss", api, ini.c_str());
         experiment.replayEyeCapture = GetPrivateProfileIntW(L"experiment", L"replay_eye_capture", 0, ini.c_str()) != 0;
+        experiment.reportImages = GetPrivateProfileIntW(L"experiment", L"report_images", 0, ini.c_str()) != 0;
         {  // the API path's DLSS presets, by letter (F the cheaper older model, K, M ...); empty: ACE's own
             // [dlss] eye_preset (K or F) and focus_preset (empty: ACE's own), the headset menu's two items
             const DlssSettings player = read_dlss_settings(ini.c_str());
             // The periphery (ACE's own eyes): the menu's preset (K or F), from ACE's first DLSS feature. K smeared the
-            // right eye only on a feature remade mid-session (2026-11-13, 2026-11-24), which a live change no longer
+            // right eye only on a feature remade mid-session, which a live change no longer
             // does (focus_ngx.h set_presets).
             experiment.replayDlssEyePreset = player.eyePreset;
             experiment.replayDlssFocusPreset = player.focusPreset;
@@ -628,10 +644,11 @@ void load_experiment() {
     // Detailed logs launch (the launcher's Diagnostics pane: SIM_QVFR_LOG_LEVEL=debug), whatever the ini says. Captures
     // the player asks for with a hotkey stay.
     if (!log_debug()) {
-        const bool any = experiment.captureEverySeconds || experiment.replayEyeCapture ||
+        const bool any = experiment.captureEverySeconds || experiment.replayEyeCapture || experiment.reportImages ||
                          experiment.pixCaptureFrame || (experiment.d3d11CaptureFrame && !experiment.d3d11CaptureHotkey);
         experiment.captureEverySeconds = 0;
         experiment.replayEyeCapture = false;  // the replay's own diagnostics: ACE's mod applies the same gate
+        experiment.reportImages = false;
         experiment.pixCaptureFrame = 0;
         if (!experiment.d3d11CaptureHotkey)
             experiment.d3d11CaptureFrame = 0;
@@ -643,7 +660,7 @@ void load_experiment() {
     experiment.hangWatchSeconds = GetPrivateProfileIntW(L"experiment", L"hang_watch_s", game->hang_watch_s(), ini.c_str());
     // At most 100 (the shared table's range). Only the modes that render through it scale what ACE is offered: with
     // mode=off (baseline=1 too) ACE gets the runtime's own size, the resolution the user set before launch (the launcher
-    // writes eye_scale for QVFR's fallback, so a baseline run got 30% of it, 2026-11-03).
+    // writes eye_scale for QVFR's fallback, so a baseline run got 30% of it).
     const int eyePercent = ini_int(ini.c_str(), kEyeScale);
     const bool scaledMode = experiment.views4 || experiment.focusOnly;
     experiment.eyeScale = scaledMode ? eyePercent / 100.0 : 1.0;
@@ -696,7 +713,7 @@ void load_experiment() {
     // A game whose views are separate images (LMU) draws its menus into the whole of each: views4_menu_scale makes the
     // views at least that share of the native eye (100: menus as sharp as without QVFR), the scene rendering inside them
     // at the periphery and focus sizes (live resolution, from the first frame). Default 0 (the views' own size): in LMU
-    // native-size targets cost ~3 ms of GPU per frame even with the scene in a corner of them (2026-11-08 runs).
+    // native-size targets cost ~3 ms of GPU per frame even with the scene in a corner of them.
     if (experiment.views4 && game->qvfr_separate_views()) {
         const UINT menuPercent = std::min(GetPrivateProfileIntW(L"experiment", L"views4_menu_scale", 0, ini.c_str()), 100u);
         experiment.views4Layout.layerFloor = menuPercent / 100.0;
@@ -719,7 +736,7 @@ void load_experiment() {
                  experiment.views4Layout.secondViewBeside ? "the outer views' shape" : "twice as large each way");
     }
     // Eye columns (ACC): each instanced pair its own width, unless acc_shared_width=1 (every view the periphery's width,
-    // the focus views' horizontal density following it: the layout before 2026-11-08).
+    // the focus views' horizontal density following it: the layout before ).
     experiment.views4Layout.sharedColumnWidth =
         GetPrivateProfileIntW(L"experiment", L"acc_shared_width", 0, ini.c_str()) != 0;
     if (experiment.views4 && experiment.views4Layout.sharedColumnWidth && game->qvfr_eye_columns())

@@ -459,7 +459,7 @@ void stock_frame_begin() {
     if (stock && !stockFrame) {
         // QVFR's own images let go while Stock shows (made again at the first frame back: the atlas at the frame end,
         // the DLSS features at their passes): left alone, Windows pages them out for the native-size eyes and back in
-        // at the switch, a 5 s freeze on a 16 GB card at native-size targets (2026-11-17).
+        // at the switch, a 5 s freeze on a 16 GB card at native-size targets.
         const double atlasMb = atlas ? 4.0 * 4 * viewW * viewH / (1024.0 * 1024.0) : 0;
         if (atlas) {
             atlas->Release();
@@ -1432,7 +1432,7 @@ void log_multi_view_summary() {
 
 // Multi-view rendering can't run at all (the driver refused it and instancing couldn't take over, or the game's device
 // can do neither): the eyes alone at full resolution, without focus views, for the rest of the session. Nothing of the
-// game's is hooked in its place (the four passes went on 2026-11-12). Logged once with `why`.
+// game's is hooked in its place (the four passes went). Logged once with `why`.
 void stop_multi_view(const char* why) {
     if (recovery.stopped)
         return;
@@ -1850,7 +1850,7 @@ ID3D11Texture2D* qvfr_frame_atlas(ID3D11Texture2D* const (&eyes)[2], float (&uv)
     const auto eyeH = [](int e) { return off_pass(e) ? std::min(kOffEyeSize, passH[e]) : passH[e]; };
     // Read from the game's own eye images (the sources of its copies into the swapchain images), not the swapchain
     // images: by xrEndFrame the game has released those to the runtime, and a runtime that shares them with its
-    // compositor (Varjo) hands back black when they are read then (2026-11-30: the four views and the output black on
+    // compositor (Varjo) hands back black when they are read then (the four views and the output black on
     // track, the swapchain images whole as released). Same pixels: the game's copy is the whole image.
     ID3D11Texture2D* src[2] = {eyes[0], eyes[1]};
     for (int e = 0; e < 2; ++e)

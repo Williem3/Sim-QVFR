@@ -1,7 +1,7 @@
-// Assetto Corsa's mod 0.9.5, the jitter-follow probe's maths (src/games/ac/mod_jitter_logic.h): the eight phases, the
+// Assetto Corsa's mod 0.9.6, the jitter-follow probe's maths (src/games/ac/mod_jitter_logic.h): the eight phases, the
 // FOV moved so the picture shifts by a sub-pixel offset (its off-axis terms by minus the clip shift), and the judge: a
 // game that rebuilds its projection each frame (followed, with its lag found), one that read it once (not followed), and
-// a game that flips the terms' sign (followed all the same). 0.9.8: off-axis terms exactly 0 (a symmetric FOV), the
+// a game that flips the terms' sign (followed all the same). 0.9.9: off-axis terms exactly 0 (a symmetric FOV), the
 // sign settled per eye and axis over the window, per eye and per phase shares, one frame late, and the sample dump.
 #include <cmath>
 #include <cstdio>
@@ -113,7 +113,7 @@ void judge() {
     check(!jitter_judge({}, tol).rebuilds && jitter_text(jitter_judge({}, tol), 0).find("not judged") != std::string::npos,
           "jitter: nothing measured: not judged");
 
-    // 0.9.8: the off-axis terms exactly 0 (a symmetric FOV; the headset's y term reads +88 0.00000): the measured term
+    // 0.9.9: the off-axis terms exactly 0 (a symmetric FOV; the headset's y term reads +88 0.00000): the measured term
     // then carries the jitter's own sign, and a sign taken per sample from it flipped every phase with a negative offset
     // (follow 50, even 50, odd 50, as the run's line). One sign per eye and axis over the window: 100.
     {

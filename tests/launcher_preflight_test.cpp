@@ -105,7 +105,9 @@ int SIM_QVFR_TEST_MAIN() {
               "preflight: still hashing holds nothing back");
         check(build_state("", true) == BuildState::Hashing && build_state("", false) == BuildState::Unknown &&
                   build_state("00", false) == BuildState::Unsupported &&
-                  build_state(ace::kBuilds[0], false) == BuildState::Supported,
+                  build_state(ace::kBuilds[0], false) == BuildState::Supported &&
+                  build_state("3f92e5da45c940868adde809c1aed837bbf3f8dabf923ce87cddc6d0b84199d3", false) ==
+                      BuildState::Supported,
               "preflight: build_state from the exe's hash");
         // The games: found by exe name in any case; the launcher starts ACE; ACC's build isn't ACE's.
         check(simqvfr::games::game_for_exe(L"AssettoCorsaEVO.exe") == &ace::kGame &&

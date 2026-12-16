@@ -242,7 +242,7 @@ bool view1_at(const Half& h, int baseX, int area0) {
 
 // 4. (--timing) The render thread's CPU for what the layer's eye-pass hooks add, on this GPU: passes of 400 small draws,
 //    each with its own vertex shader bind (four shaders in turn), as the game's eye pass does (~400 binds, ~22 stereo
-//    switches per pass in the 2026-11-08 runs). Thread cycles (busy time, not waits) per pass, converted at the TSC rate.
+//    switches per pass in test runs). Thread cycles (busy time, not waits) per pass, converted at the TSC rate.
 const GUID kTwinGuid = {0x6d1c4a52, 0x3b8e, 0x4f61, {0x9a, 0x27, 0x5e, 0x10, 0xc3, 0x7b, 0x44, 0xd9}};
 
 double cycles_per_ms() {
@@ -510,7 +510,7 @@ void timing(ID3D11Device* device, ID3D11DeviceContext* context) {
         std::printf("     %-64s CPU %.4f ms per pass (%+.4f; %+.1f ns per bind and draw)\n", names[mode], ms[mode],
                     ms[mode] - ms[0], 1e6 * (ms[mode] - ms[0]) / kDraws);
     char what[200];
-    // 0.8-2.6 ns on an RTX 5070 Ti (2026-11-09, by the CPU's clock state): under 10 us a frame at LMU's ~1,700 calls.
+    // 0.8-2.6 ns on an RTX 5070 Ti (by the CPU's clock state): under 10 us a frame at LMU's ~1,700 calls.
     std::snprintf(what, sizeof(what), "timing: the layer's hook costs at most 5 ns per bind and draw (%+.1f)",
                   1e6 * (ms[1] - ms[0]) / kDraws);
     check(ms[1] - ms[0] <= 5e-6 * kDraws, what);
@@ -529,7 +529,7 @@ HRESULT STDMETHODCALLTYPE counted_create(ID3D11Device* d, const void* code, SIZE
 }
 
 // RSSetViewports as one MinHook hook on the function its entry holds with multithread protection off (the layer's
-// hooks before 2026-11-09): counted, to show what such a hook misses once protection is on.
+// hooks before ): counted, to show what such a hook misses once protection is on.
 using RSSetViewportsFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
 RSSetViewportsFn realRSSetViewports = nullptr;
 int viewportSets = 0;
@@ -888,7 +888,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     const int area0 = c.half[0][0].count;
     std::snprintf(what, sizeof(what), "control: view 0 only, %d px in the left half", area0);
     check(c.ok && area0 > 3000 && c.half[0][1].count == 0, what);
-    // Measured 2026-11-08 (RTX 5070 Ti): with the independent mask NV_VIEWPORT_MASK's low 16 bits route view 0 and
+    // Measured (RTX 5070 Ti): with the independent mask NV_VIEWPORT_MASK's low 16 bits route view 0 and
     // its high 16 bits view 1; without it both views follow the low bits; NVAPI's second-mask type isn't read.
     const Variant viewports = {"independent mask 0x00020001 (the layer's)", true, true, 0, 1, true, 0x00020001};
     const Variant swapped = {"independent mask 0x00010002 (swapped)", true, true, 0, 1, true, 0x00010002};
@@ -901,7 +901,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     print(swapped, rs);
     check(rs.ok && view1_at(rs.half[0][0], 0, area0) && std::abs(rs.half[0][1].count - area0) <= area0 / 50,
           "the mask's halves route the views: swapped, view 1 left and view 0 right");
-    // ACC's right eye: view 1 to viewport 2 (a focus view's own viewport and scissor, 2026-11-26)
+    // ACC's right eye: view 1 to viewport 2 (a focus view's own viewport and scissor)
     const Variant third = {"independent mask 0x00040001 (view 1 to viewport 2)", true, true, 0, 1, true, 0x00040001};
     const Result r3 = draw(device.Get(), context.Get(), third);
     print(third, r3);
@@ -942,7 +942,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     // 6. What d3d11 does to the immediate context's vtable (it lives inside the context): the entries it rewrites as the
     //    context goes idle (a flush, the GPU done) and busy (a command), and as multithread protection goes on; and what
     //    a MinHook hook on one function an entry held misses then (why the layer hooks every function each entry is seen
-    //    holding, games/lmu/mvr_pass.cpp). 2026-11-09, RTX 5070 Ti: 24 entries (every command's) between idle and busy,
+    //    holding, games/lmu/mvr_pass.cpp). RTX 5070 Ti: 24 entries (every command's) between idle and busy,
     //    130 with protection, all of the layer's ten among those. Once protection has been on, the entries hold other
     //    plain functions than at first; a hook on one of those saw no call with protection on (its locking function calls
     //    the first plain one instead).

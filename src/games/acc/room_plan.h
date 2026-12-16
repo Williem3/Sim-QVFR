@@ -32,7 +32,7 @@ inline RoomFactor plan_room_factor(double outerW, double outerH, double focusW, 
     return r;
 }
 
-constexpr int kRoomAlign = 16;  // the room's left edge on a 16-pixel step (api_focus.cpp mvr_room_x)
+constexpr int kRoomAlign = 16;  // the room's left edge on a 16-pixel step (api_focus/mvr.cpp mvr_room_x)
 // The room's left edge in ACC's targets: past both eyes (drawn at `eyeW`, `gap` apart) and a margin.
 inline int room_x(int eyeW, int gap) { return (2 * eyeW + gap + 16 + kRoomAlign - 1) / kRoomAlign * kRoomAlign; }
 
@@ -50,7 +50,7 @@ inline double room_fit_scale(double bufferW, double bufferH, int eyeW, int gap, 
 // UE's PrevScreenPositionScaleBias (scale x, scale y, bias x, bias y) for a draw in R2's cut: last frame's colour the
 // translucency's reflections read is ACC's previous DLSS OUTPUT, which the cut never shrinks (the eyes at their output
 // size whatever the periphery), so the rule follows the output, not the cut: across, the eye's View width to its output
-// width (as the cut at 100%); down, as ACC wrote it. 2026-11-28: taken through the cut's map it followed the cut, and
+// width (as the cut at 100%); down, as ACC wrote it. Taken through the cut's map it followed the cut, and
 // below the launch periphery the glass read last frame's colour from the wrong place (frosted where the eye is glossy).
 inline void cut_prev_screen_rule(const float (&src)[4], double outputW, double viewW, float (&out)[4]) {
     const double k = outputW > 0 && viewW > 0 ? outputW / viewW : 1.0;
@@ -60,7 +60,7 @@ inline void cut_prev_screen_rule(const float (&src)[4], double outputW, double v
     out[3] = src[3];
 }
 
-// The focus views' sizes for one layout (api_focus.cpp focus_for): each shown at outW x outH (the layer composes them
+// The focus views' sizes for one layout (api_focus/focus_box.cpp focus_for): each shown at outW x outH (the layer composes them
 // there), drawn at the DLSS mode's share of it (focusScale percent) and smaller still to fit the room beside the eyes,
 // the focus pair's HZB and the twins already made (a live change keeps them: capW..capOutH, 0: none yet), our DLSS
 // bringing them up to 3x (`upscaler`); past that the shown size comes down too (the density limited). The twins'

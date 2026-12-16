@@ -14,6 +14,7 @@
 //   replay_samples.cpp      samples: twins and their eye references read back, saved as pictures, compared
 //   replay_shaders.h        the HLSL sources of our compute passes and our slot / descriptor layout constants
 //   replay_mirror.cpp       the mirror of ACE's shader-visible heap our lists run on (hooks from instance creation)
+//   replay_amd_diag.cpp     ACE's command signatures (which run compute: left out), and the "ace amd diag:" lines
 #pragma once
 
 #include "replay_probe.h"
@@ -33,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../probe/dred_ops.h"
 #include "../../probe/focus_ngx.h"
 
 namespace simqvfr::replay_detail {
@@ -47,6 +49,33 @@ using UavFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, ID3D12Res
 enum Op : uint8_t {
     kRootSig = 1, kPso, kHeaps, kTable, kConst1, kConstN, kCbv, kSrv, kTopology, kIb, kVb, kViewports, kScissors,
     kStencil, kDraw, kDrawIndexed, kIndirect, kOm
+};
+
+// The op census (replay_op_census, "ace amd diag: op census:"): calls in a recorded list that the stream doesn't
+// replay as the game made them (left out, or replayed under other state), counted per list. Names: replay_amd_diag.cpp.
+enum CensusOp : uint8_t {
+    kCnComputeRoot,      // SetComputeRootSignature (not recorded)
+    kCnComputeArgs,      // SetComputeRoot* arguments (not recorded)
+    kCnDispatch,         // Dispatch (not recorded: our replays never run the game's compute work)
+    kCnDispatchMesh,     // DispatchMesh (not recorded)
+    kCnBundle,           // ExecuteBundle (not recorded)
+    kCnHeapChange,       // SetDescriptorHeaps naming other heaps mid-list (recorded; replayed on our mirror)
+    kCnQuery,            // BeginQuery / EndQuery (not recorded)
+    kCnResolveQuery,     // ResolveQueryData (not recorded)
+    kCnIndirectCompute,  // ExecuteIndirect whose signature dispatches (left out of the replays)
+    kCnIndirectState,    // ExecuteIndirect whose signature also sets root arguments or buffer views (replayed as is)
+    kCnIndirectUnknown,  // ExecuteIndirect with a signature made before our hook (replayed as is)
+    kCnClearUav,         // ClearUnorderedAccessView* (not recorded)
+    kCnClearRtv,         // ClearRenderTargetView (not recorded)
+    kCnClearDsv,         // ClearDepthStencilView (not recorded)
+    kCnCopy,             // CopyBufferRegion / CopyTextureRegion / CopyResource (not recorded)
+    kCnResolve,          // ResolveSubresource (not recorded)
+    kCnBarrier,          // ResourceBarrier calls (not recorded: our twins have their own states)
+    kCnMarker,           // SetMarker (not recorded)
+    kCnEvent,            // BeginEvent (not recorded)
+    kCnGfxUav,           // SetGraphicsRootUnorderedAccessView (not recorded)
+    kCnPredication,      // SetPredication (not recorded)
+    kCnKinds
 };
 
 // One command list's recorded calls since its Reset.
@@ -181,9 +210,14 @@ struct Stream {
     // ACE's flags pass: its half-width viewport pair was widened (widen_half_stereo). The list draws the left eye only
     // and ACE draws the right eye in a list of its own, so nothing of ours draws its objects again for the right eye.
     bool halfStereo = false;
+    // The op census (replay_op_census): counts by CensusOp, and the first CBV/SRV/UAV heap set (a change is counted).
+    uint32_t opCount[kCnKinds] = {};
+    ID3D12DescriptorHeap* opCountHeap = nullptr;
 
     void begin(int64_t now) {
         bytes.clear();
+        std::memset(opCount, 0, sizeof(opCount));
+        opCountHeap = nullptr;
         census = false;
         halfStereo = false;
         censusPsos.clear();
@@ -287,6 +321,7 @@ struct Twin {
     std::string name;
     UINT eyeW = 0, eyeH = 0, focusW = 0, focusH = 0;
     int focusSlot = -1, eyeSlot = -1;  // view slots in our heaps
+    uint64_t made = 0;  // the order twins were made in (the newest of two of one name is the game's current target)
 };
 
 struct Focus {
@@ -417,10 +452,27 @@ struct Focus {
     D3D12_CPU_DESCRIPTOR_HANDLE shadowRtv{};
     bool shadowBroken = false, shadowReady = false;
     std::atomic<uint64_t> shadowReplays{0};
+    // The focus views' screen-space shadow (screen_shadow.h, replay_lighting.cpp focus_sss_*): ACE's map resampled
+    // through each box into sssMap (SRV kScreenShadowSrv, UAV kScreenShadowUav), the size and layout of ACE's map as
+    // the resample shader last reported it (sssInfo, copied to sssInfoRead; sssInfoAt: the frame + 1 of the copy in
+    // flight, 0 none).
+    ComPtr<ID3D12RootSignature> sssRoot;
+    ComPtr<ID3D12PipelineState> sssPso;
+    ComPtr<ID3D12Resource> sssMap, sssInfo, sssInfoRead;
+    const uint32_t* sssInfoMapped = nullptr;
+    UINT sssW = 0, sssH = 0;
+    UINT sssSkipW = 0, sssSkipH = 0;  // ACE's map last left alone as not screen-shaped (its "not a screen map" line)
+    DXGI_FORMAT sssFormat = DXGI_FORMAT_UNKNOWN;
+    bool sssStereo = false;
+    uint32_t sssAceIndex = UINT32_MAX;  // ACE's index the last report named
+    uint64_t sssInfoAt = 0, sssInfoNext = 0;
+    bool sssBroken = false, sssReady = false, sssNamesLogged = false, sssMissLogged = false;
+    ID3D12DescriptorHeap* sssViewsHeap = nullptr;  // the heap our slots' views were written for (another: again)
+    std::atomic<uint64_t> sssReplays{0};
     // R2c: SRVs the game made of its render targets (CPU handle -> resource, view), for the OIT composite's tables
     // A record goes when the game writes anything else at its handle (forget_view_records): records of the game's
     // ring copies of old views used to pile up to the cap (8192) and the views of targets made again after a live
-    // settings change (ACE's LOD / mirror options, 2026-12-05 22:57 run) were never recorded: post, atmosphere, fog
+    // settings change (ACE's LOD / mirror options) were never recorded: post, atmosphere, fog
     // and OIT stayed off until a restart.
     std::unordered_map<SIZE_T, std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>> srvInfo;
     SIZE_T srvIncrement = 0;  // the CBV/SRV/UAV handle step (set by the first descriptor hook)
@@ -430,7 +482,7 @@ struct Focus {
     // Records outside the game's shader-visible heap (its CPU-only heaps: copy sources, found by name) are kept
     // oldest-first and the oldest go past kSrvOffHeapCap, except the newest record of each resource (by-name lookups
     // find every live resource). ACE makes ~4800 views a window at handles it never writes again (bright7 run
-    // 2026-12-06 00:48: table full after ~3 min with overwrite tracking alone).
+    // Table full after ~3 min with overwrite tracking alone).
     std::deque<std::pair<SIZE_T, uint64_t>> srvOffOrder;  // (handle, its record's number), oldest first
     std::unordered_map<SIZE_T, uint64_t> srvOffNumber;      // the handle's current record number
     std::unordered_map<ID3D12Resource*, SIZE_T> srvNewest;  // a resource's newest off-heap record
@@ -474,7 +526,7 @@ struct Focus {
     // atmosphere maps, eye 0's, for both eyes: its sky shader reads the sky maps at each eye's own screen place, its
     // scene shaders the 3D maps (and the fog grid) at (SV_Position - row 84.xy) / row 84.zw, clamped, so its right eye
     // gets eye 0's last column. Our right focus view read our LEFT box's maps instead: 30% brighter (45% on the sky),
-    // 2026-12-06 bright1 run. atmoRight: set 2, eye 0's camera through the right box (maps 0-3 like atmo[0-3], its sky
+    // Set 2, eye 0's camera through the right box (maps 0-3 like atmo[0-3], its sky
     // work textures); the right half of the focus sky draws names its sky maps (Substitution::skyRight). atmoWide: our
     // eye-0 3D maps widened, the last column ACE's eye-0 edge (kEdgeColumnShader). Frames: when last made.
     ComPtr<ID3D12Resource> atmoRight[4], atmoRightWork[4], atmoWide[2];
@@ -617,7 +669,7 @@ struct Focus {
 
 // ---- Focus culling (replay_cull) -----------------------------------------------------------------------------------
 // The focus replays draw each eye's whole draw list into a view covering a small part of it: ~2.4 ms of GPU a frame in
-// geometry, whatever the focus views' size (2026-11-14: 9x fewer focus pixels saved 0.3 ms). About 1.4 ms of it is
+// geometry, whatever the focus views' size (9x fewer focus pixels saved 0.3 ms). About 1.4 ms of it is
 // ExecuteIndirect draws, whose instances and draw arguments come from ACE's instance visibility pass. That pass is
 // replayed for the focus views: the eyes' culling dispatches again (the ones with dualFrustumCull set: left eye's
 // frustum from viewProjectionTransform, right eye's from mainViewProjectionTransform), both matrices remapped to the
@@ -686,10 +738,22 @@ struct Substitution {
     ID3D12Resource* argsTo = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS vbFrom = 0, vbTo = 0;
     UINT64 vbBytes = 0;
+    const char* listName = nullptr;  // the game list's debug name (the "left out" lines)
 };
 struct SkyPatch {
     UINT64 gameTable = 0, ourTable = 0;
     D3D12_GPU_VIRTUAL_ADDRESS gameCbSky = 0, ourCbSky = 0;
+};
+// What a focus scene replay does for the screen-space shadow (focus_sss_prepare): `record` a dispatch of
+// kScreenShadowShader into its list, `probe` only its report (no map of ours yet), `copyInfo` the report read back;
+// `ourSrv` the bindless index its focus constants name (0: ACE's stays).
+struct ScreenShadowPlan {
+    bool record = false, probe = false, copyInfo = false;
+    uint32_t ourSrv = 0;
+    ComPtr<ID3D12Resource> map;  // (held: a remake on another thread retires it)
+    UINT w = 0, h = 0;
+    bool stereo = false;
+    float centre[2][2] = {};
 };
 constexpr UINT kEyeSlots = 512;
 
@@ -796,10 +860,54 @@ extern EyeLive eyeLive;
 inline uint32_t right_eye_fix_flags() { return eyeLive.rightFlipY.load(std::memory_order_relaxed) ? 1u : 0u; }
 
 std::string debug_name(ID3D12Resource* r);  // here: called per draw (eye_apply) and per SRV write (tile_view_kind)
-void gpu_stamp(List* l, uint8_t kind);
+void gpu_stamp(List* l, uint8_t kind);  // also a DRED breadcrumb (gpu_mark) naming the step
+// A DRED breadcrumb in a list of ours: "Sim-QVFR <what>: <detail>" at this point of the list (replay_probe.cpp). Only
+// with [experiment] dred=1 (nothing reads them otherwise).
+void gpu_mark(List* l, const char* what, const char* detail = nullptr);
 void barrier(List* l, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);  // here: per tyre draw
 int64_t now_ticks();
 int64_t emit(List* l, const Stream& s, const Substitution* sub);
+
+// ---- replay_amd_diag.cpp ("ace amd diag:", each logged once)
+// The "ace amd diag:" lines: only with [experiment] dred=1 or replay_op_census=1 (recon: ace/amd-device-hung).
+inline bool amd_diag_on() { return focus.settings.dredMarks || focus.settings.opCensus; }
+// At an ExecuteIndirect our replay emits: the first one's buffers, and each command signature's layout at its first use.
+void amd_diag_indirect(ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args, UINT64 argsOffset,
+                       ID3D12Resource* count, UINT64 countOffset, ID3D12RootSignature* root, const Stream& s,
+                       const Substitution& sub);
+// At the first focus record: the buffer regions behind ACE's root 1 / root 0 addresses against the bytes we copy.
+void amd_diag_root_cbvs(const Stream& s, UINT passBytes, UINT frameBytes);
+// Whether ACE made this command signature for compute work (DISPATCH / DISPATCH_RAYS: its AMD legacy instance
+// dispatch). Always on (the focus replays leave such calls out). Lock-free; false for draws and for a signature not
+// followed (logged once).
+bool signature_runs_compute(ID3D12CommandSignature* sig);
+// The op census's reading of a command signature: kCnIndirectCompute, kCnIndirectState (root arguments or buffer views
+// set too), kCnIndirectUnknown (made before the hook), else kCnKinds (draws only). Takes a shared lock.
+CensusOp signature_census(ID3D12CommandSignature* sig);
+// "DRAW_INDEXED", "CONSTANT root 2 ...; DRAW": a command signature's arguments as ACE made them ("unknown": before the hook).
+std::string signature_text(ID3D12CommandSignature* sig);
+// An indirect dispatch left out of a focus replay: one line per distinct (signature, args buffer, ACE list), and the
+// count for the window's summary (computeLeftOut).
+void amd_diag_left_out(ID3D12CommandSignature* sig, ID3D12Resource* args, const char* listName);
+extern std::atomic<uint64_t> computeLeftOut;
+// Whether `frame` is one of the first kDiagFrames frames with focus replays (the first call starts the count): the op
+// census and the op tables log only then.
+bool amd_diag_first_frames(uint64_t frame);
+// The op census of a replayed ACE list (replay_op_census): over the first frames with replays, one line per (kind, list).
+void amd_diag_census(const Stream& s, const char* listName, bool mono, uint64_t frame);
+// DRED op naming ([experiment] dred=1): in a list of ours being recorded on this thread, the SetMarkers counted from its
+// Reset (gpu_mark's too), and (when `table` is set) what follows each marker emit puts before an op.
+struct DredOps {
+    List* list = nullptr;
+    uint32_t markers = 0;
+    std::vector<dred_ops::Entry>* table = nullptr;
+};
+extern thread_local DredOps dredOps;
+void dred_ops_begin(List* l, std::vector<dred_ops::Entry>* table);
+// The table of a replayed ACE list (its first frames with replays, a few lines per list).
+// `setupMarkers`: our own step markers before ACE's first op (gpu_stamp, the list's name, the sky).
+void amd_diag_op_table(const char* listName, bool mono, uint64_t frame, List* ours, uint32_t setupMarkers,
+                       const std::vector<dred_ops::Entry>& table);
 bool invert(const double (&m)[4][4], double (&out)[4][4]);
 EyeNow eye_now(uint64_t state);
 EyeOut eye_out(const EyeNow& now, uint64_t out);  // eye_now / eye_out: here, per draw and per dispatch
@@ -858,6 +966,7 @@ ID3D12DescriptorHeap* list_heap();
 D3D12_GPU_DESCRIPTOR_HANDLE listed(D3D12_GPU_DESCRIPTOR_HANDLE aceTable);
 void structured_views(ID3D12Resource* r, UINT elements, UINT stride, UINT uavSlot, UINT srvSlot);
 const Twin* scene_depth_twin();
+// Under focus.lock: where `r` rests between our steps (take it while `r` is still the resource the step uses).
 D3D12_RESOURCE_STATES rest_of(ID3D12Resource* r, D3D12_RESOURCE_STATES otherwise);
 void focus_tiles_record(List* gameList, const Stream& s);
 std::vector<SkyPatch> focus_sky_prepare(const Stream& s);
@@ -865,6 +974,12 @@ void focus_sky_record(List* l, const std::vector<SkyPatch>& patches, const float
 void focus_fog_record(List* gameList, const Stream& s);
 void focus_shadow_record(List* gameList, const Stream& s);
 void focus_atmo_record(List* gameList, const Stream& s);
+// At focus_compile: the screen-space shadow's pipeline and report buffers (a failure: logged, sssBroken).
+void focus_sss_compile();
+// Under focus.lock, at a focus scene replay (`colour`: it draws colour, so it lights): the screen-space shadow's plan.
+ScreenShadowPlan focus_sss_prepare(const Stream& s, bool mono, bool colour);
+// Into the focus replay `l` before its constants step: the resample (or probe) the plan asks for.
+void focus_sss_record(List* l, const Stream& s, const ScreenShadowPlan& p);
 
 // ---- replay_transparents.cpp
 void focus_oit_record(List* gameList, const Stream& s);
@@ -884,6 +999,8 @@ Replay* eye_acquire();
 void eye_record(List* gameList, const Stream& s);
 // The region of a borrowed eye image in use (the live periphery); `output`: an image after the game's DLSS (its output size).
 void atmo_source_region(List* l, bool eyeImage, bool output = false);
+// The same region as two floats (0, 0: all of it), for shaders with other root layouts.
+void eye_source_region(bool eyeImage, bool output, float (&region)[2]);
 
 // ---- replay_const_dump.cpp: ACE's pass constants (renderPassData, root 1) rows by ACE version, their check, the dumps
 // The rows that moved between ACE 0.9 and 0.10 (0.10: everything from row 72 on; rows 0-38 kept their places).

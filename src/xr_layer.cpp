@@ -130,7 +130,7 @@ enum class GazeExtension {
 
 // `runtimeBelow`: no layer between this one and the runtime. The runtime's list is only asked for then: a layer below
 // may not answer before its own xrCreateApiLayerInstance has run (VectorXR forwards the call to a next layer it learns
-// of only there, so LMU crashed on a null call, 2026-11-08), and the Try path needs no list.
+// of only there, so LMU crashed on a null call), and the Try path needs no list.
 GazeExtension gaze_extension(const XrInstanceCreateInfo& info, PFN_xrGetInstanceProcAddr gipa, bool runtimeBelow) {
     for (uint32_t i = 0; i < info.enabledExtensionCount; ++i)
         if (std::strcmp(info.enabledExtensionNames[i], XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0)
@@ -457,11 +457,7 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
             log_line("experiment: QVFR's start skipped: [experiment] qvfr_off_test=1");
             games::qvfr_off(games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
         }
-        if (forcedOff || !game->qvfr_start(start)) {
-            experiment.views4 = false;  // no doubled eye width or rect rewrite without the engine side
-            if (!games::qvfr_off_reported())  // (the game's start said why itself)
-                games::qvfr_off(games::QvfrOffReason::GameBuild, "the game's QVFR start refused this build");
-        }
+        if (forcedOff || !game->qvfr_start(start)) qvfr_refused_at_start();
     }
     Dispatch d;
     d.GetInstanceProcAddr = gipa;

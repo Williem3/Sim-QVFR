@@ -44,7 +44,7 @@ Worker worker;
 
 // This process's threads, kept open between samples. Listing them takes a snapshot of every thread on the
 // system (thousands): done every kRefreshSamples samples, not every one (every half second it cost the
-// sampler ~15% of a core, CPU profile 2026-11-03). Between refreshes a new thread is not seen yet.
+// sampler ~15% of a core, CPU profile ). Between refreshes a new thread is not seen yet.
 constexpr int kRefreshSamples = 10;
 std::map<uint32_t, HANDLE> kept;  // the worker's only
 
@@ -227,7 +227,7 @@ CpuLoad cpu_load_from(const std::map<uint32_t, uint64_t>& before, const std::map
 }
 
 bool cpu_load_spins(const std::wstring& name) {
-    // ACE's "Physics"; LMU's (gMotor) "Le Mans Ultimate Physics Thread": a whole core at every sample of a 2026-11-12
+    // ACE's "Physics"; LMU's (gMotor) "Le Mans Ultimate Physics Thread": a whole core at every sample of a
     // run while the render thread ran 6% and the GPU 18%, frames on time.
     constexpr std::wstring_view kPhysicsThread = L" Physics Thread";
     const bool physics = name == L"Physics" ||

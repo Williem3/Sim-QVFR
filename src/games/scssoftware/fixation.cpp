@@ -66,7 +66,7 @@ ComPtr<ID3D11Texture2D> depth;  // the left eye's G-buffer depth while its pass 
 bool leftPass = false;
 std::uint64_t frames = 0, drawsThisPass = 0, leftPasses = 0;
 
-// The depth target has no shader binding (ATS 2026-11-19: D32_FLOAT_S8X24_UINT, bind 0x40): a whole copy of it (d3d11
+// The depth target has no shader binding (ATS D32_FLOAT_S8X24_UINT, bind 0x40): a whole copy of it (d3d11
 // copies depth only whole) into a texture of ours of its typeless format, every kDepthCopyEvery left passes.
 constexpr std::uint64_t kDepthCopyEvery = 4;
 ComPtr<ID3D11Texture2D> depthCopy;
@@ -143,9 +143,9 @@ double terms[2] = {};
 bool haveTerms = false;
 std::uint64_t matrices = 0, rejected = 0, attempts = 0;
 constexpr std::uint64_t kCopyEvery = 30;  // frames between matrix copies (the planes hardly change)
-// The world's terms only. The cab's first few draws have their own (ATS 2026-11-19: 0.1-15 m against the world's
+// The world's terms only. The cab's first few draws have their own (ATS 0.1-15 m against the world's
 // 0.2-4000 m) into the same depth, but the world's put both eyes' boxes together on the dash and on the road alike
-// (headset A/B 2026-11-19); the cab's didn't. A set whose far plane is within kWorldFarM is passed over.
+// (headset A/B ); the cab's didn't. A set whose far plane is within kWorldFarM is passed over.
 constexpr double kWorldFarM = 100;
 int termsSaid = 0;
 

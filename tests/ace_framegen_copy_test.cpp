@@ -47,7 +47,7 @@ int SIM_QVFR_TEST_MAIN() {
     check(framegen_copy_way(false, 4, DXGI_FORMAT_R16G16_FLOAT) == FramegenCopyWay::none, "multisampled vectors: not copied");
     check(framegen_copy_way(true, 1, DXGI_FORMAT_R24G8_TYPELESS) == FramegenCopyWay::none, "a stencil depth: not copied");
 
-    // ace-framegen1's first hand-over: NGX's jitter -0.3750,-0.0556 -> the content's shift 0.1875,0.0556 (eye 0) and
+    // ace-a test run's first hand-over: NGX's jitter -0.3750,-0.0556 -> the content's shift 0.1875,0.0556 (eye 0) and
     // 0.1875,-0.0556 (eye 1).
     const float ngx[2] = {-0.375f, -0.0556f};
     float out[2];

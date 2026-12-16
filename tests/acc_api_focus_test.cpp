@@ -281,7 +281,7 @@ int SIM_QVFR_TEST_MAIN() {
         acc::periphery_dlaa_answer(true, 1557, 1250, rw, rh);
         check(rw == 0 && rh == 0, "periphery DLAA: a mode NGX doesn't offer stays unoffered");
     }
-    {  // The value map at every room size a player's settings make (2026-11-28 run at 250% x 30%: ACC's room at exactly
+    {  // The value map at every room size a player's settings make (run at 250% x 30%: ACC's room at exactly
        // 200% made the post chain's H/BH 0.5 and H/2BH 0.25, which single values never map; the focus view's tonemap read
        // the top half of its input). Each eye float2 UE writes (UV scale, screen rule, inverse size, size) must reach the
        // focus view's value at every periphery, box, density and room, ACC's DLSS on (room at most 2x) and off (4x).
@@ -437,7 +437,7 @@ int SIM_QVFR_TEST_MAIN() {
     ComPtr<ID3D11ComputeShader> hzbCs;
     ComPtr<ID3D11PixelShader> hzbPs;
     // The post chain: an upscaled colour 1.5x the eye in a wider texture, a half-size bloom, the pair's final image.
-    const float wout = 1.5f * 128, houtPx = 1.5f * 96, cw = 260, ch = houtPx + 2;  // a little taller, as UE rounds it (ACC 2026-11-23)
+    const float wout = 1.5f * 128, houtPx = 1.5f * 96, cw = 260, ch = houtPx + 2;  // a little taller, as UE rounds it (ACC )
     ComPtr<ID3D11VertexShader> postVs;
     ComPtr<ID3D11PixelShader> upscalePs, bloomPs, tonePs;
     ComPtr<ID3D11Texture2D> upTex, bloomTex, finalTex;
@@ -774,7 +774,7 @@ int SIM_QVFR_TEST_MAIN() {
     float lastUv2[4][4] = {};
     ID3D11Texture2D* lastAtlas2 = nullptr;
     // Round 3: composed again (ACC's DLSS on), and at its 5th frame a live change to smaller focus views and a smaller
-    // box: within the twins' capacity, so nothing is made again (2026-11-28: every live step remade ~2 GB of twins, a
+    // box: within the twins' capacity, so nothing is made again (every live step remade ~2 GB of twins, a
     // hitch); every gate after it must agree as before.
     acc::ApiFocusTotals t1{}, tSoft{}, tSoftEnd{}, tHard{}, tHardEnd{};
     int atlases3 = 0;
@@ -865,7 +865,7 @@ int SIM_QVFR_TEST_MAIN() {
             context->VSSetConstantBuffers(0, 3, cbs);
         }
         // A planar reflection before the eyes, as ACC draws one: its own View (rect 0,0, 64x16, another projection)
-        // with the eye pair's BufferSize, drawn two-eye-looking into the eye depth's corner (2026-11-15 09:32: taken
+        // with the eye pair's BufferSize, drawn two-eye-looking into the eye depth's corner (taken
         // for the left eye). Not an eye: not drawn again, and not the left eye's focus box.
         if (SUCCEEDED(context->Map(reflectionView.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
             fill_view(static_cast<float*>(m.pData), 2048, 0.4, 0, 64, 16, bw, bh, 1.0f);
@@ -1523,7 +1523,7 @@ int SIM_QVFR_TEST_MAIN() {
                       std::fabs(lastUv2[3][2] - 78 / aw2) < 1e-5f,
                   what);
             // Both focus views hold an image (each eye tone-mapped into its own target: one taken for both left the
-            // left focus view empty, 2026-11-23).
+            // left focus view empty).
             double mean[2] = {0, 0}, edge[2] = {0, 0};
             if (lastAtlas2) {
                 D3D11_TEXTURE2D_DESC ad{};

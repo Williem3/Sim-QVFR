@@ -3,7 +3,7 @@
 // process) with a folder of its own, all at once, each lasting until its watch has answered (not a set time): frames
 // keep coming, or the session ends, so no dump; frames stop mid-session, so the helper writes a dump; no helper, or
 // one that can't start, so no dump (never one from inside); frames stop while another thread holds the loader lock
-// (X-Plane loading a plugin, 2026-11-06), so a dump all the same, and log_modules doesn't wait for the lock; and in
+// (X-Plane loading a plugin), so a dump all the same, and log_modules doesn't wait for the lock; and in
 // this process, armed twice with no frame at all, one dump, the modules logged, and dbghelp never loaded here.
 #include <cstdint>
 #include <cstdio>
@@ -83,7 +83,7 @@ size_t count(const std::string& text, const char* what) {
 
 // The longest a case waits for the watch. Its loop starts only once the helper stands by, and starting the helper
 // took up to 4.6 s with the whole suite running: Windows Defender checks a freshly linked launcher on its first
-// start, every case's helper waiting on that one check (2026-11-11). A set time per case (3 s) failed there.
+// start, every case's helper waiting on that one check. A set time per case (3 s) failed there.
 constexpr DWORD kWaitMs = 20000;
 
 // Waits up to kWaitMs for `log` to have `what` (this process's own log: the watch writes it). True if it came.
@@ -191,7 +191,7 @@ int stall_holding_loader_lock(const std::filesystem::path& dir) {
     const size_t standing = count(read(log), "dump helper standing by");
     hang_watch_arm(1);
     // In a game the helper stands by long before the hang, so the lock is taken only once it does: the watch
-    // thread's CreateProcessW, the first in this process, loads sechost.dll under the loader lock (2026-11-06).
+    // thread's CreateProcessW, the first in this process, loads sechost.dll under the loader lock.
     // Frames keep coming meanwhile, so the watch fires only with the lock held.
     bool ready = false;
     for (DWORD i = 0; i < kWaitMs / 10 && !ready; ++i) {
@@ -214,7 +214,7 @@ int stall_holding_loader_lock(const std::filesystem::path& dir) {
     ULONG_PTR cookie = 0;
     lock(0, nullptr, &cookie);
     // The lock held until the watch has the helper's answer (logged once the helper exits, its file closed): the
-    // watch fires after 1 s, and the dump took up to 0.6 s with the whole suite running (2026-11-11).
+    // watch fires after 1 s, and the dump took up to 0.6 s with the whole suite running.
     wait_logged(log, "hang watch: minidump");
     const bool dumped = dumps(dir) > before;
     SetEvent(modules.go);

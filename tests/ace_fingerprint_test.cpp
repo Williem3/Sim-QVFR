@@ -1,9 +1,11 @@
 // Offline check of ACE's fingerprints (games/ace/fingerprint.h, fingerprint_gate.h): the matcher on root signature layouts
 // as ACE's scene and pass root signatures are laid out, each kind of mismatch, and the gate: pending until every
 // fingerprint is known, open when they match, closed (the API path off, a notice) when one fails, and a build Sim-QVFR
-// was tested on trusting itself over a wrong expectation. Root signatures are serialized here as ACE's would be and read
+// was tested on trusting itself over a wrong expectation; a mismatching pass quarantined on its own, and a failure
+// remembered only after two launches in a row. Root signatures are serialized here as ACE's would be and read
 // back through D3D12's deserializer (no device: the root signature pointers are only names).
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -12,6 +14,7 @@
 
 #include "games/ace/fingerprint.h"
 #include "games/ace/fingerprint_gate.h"
+#include "games/ace/replay_rest.h"
 #include "games/ace/vr_settings.h"
 #include "test_util.h"
 
@@ -71,7 +74,7 @@ struct RootDesc {
     }
 };
 
-// ACE's scene root signature as the replays bind it (its 2026-11-27 layout: 22 parameters, root 5 a table): root 0/1
+// ACE's scene root signature as the replays bind it (its layout: 22 parameters, root 5 a table): root 0/1
 // CBVs, 2-3 tables, 4 the sky's table, more tables to 17, root 18 the bindless range (131,072 SRVs in space 45) and a UAV range after it, then one more.
 RootDesc scene() {
     RootDesc r;
@@ -261,6 +264,290 @@ int SIM_QVFR_TEST_MAIN() {
         ace_fingerprints_reset_for_tests(false, ace_fp::kStereoFlag);
         created(fake_root(3), scene());
         check(ace_fingerprints_closed() && !ace_fingerprints_open(), "run: a failed stereo_flag keeps it closed");
+    }
+
+    // ---- pass_layout after the game made its pipelines again (a display settings change reloads its PSO cache)
+    {
+        RootDesc normals;  // normalReconstructionViewSpace's (pass kind 5): two tables and a CBV
+        normals.srv_table(0).srv_table(1).cbv(0);
+
+        // A first failure of a kind is about the build: counted for an unverified exe (remembered on the 2nd in a row).
+        ace_fingerprints_reset_for_tests(false);
+        created(fake_root(3), scene());
+        created(fake_root(10), tiled_culling());
+        check(!ace_fingerprint_pass(5, fake_root(10)) && ace_fingerprints_closed() &&
+                  ace_fingerprints_last_failure_remembered_for_tests(),
+              "relaunch: a kind's first check failing is remembered for the exe");
+
+        // A kind that passed, then fails on another root signature: off for this launch, not remembered.
+        ace_fingerprints_reset_for_tests(false);
+        created(fake_root(3), scene());
+        created(fake_root(11), normals);
+        created(fake_root(10), tiled_culling());
+        check(ace_fingerprint_pass(5, fake_root(11)), "relaunch: kind 5 passes on its own root signature");
+        check(!ace_fingerprint_pass(5, fake_root(10)) && ace_fingerprints_closed() &&
+                  !ace_fingerprints_last_failure_remembered_for_tests(),
+              "relaunch: kind 5 failing after it passed: the API path off for this launch, nothing remembered");
+
+        // A stale label (a compute pipeline made at a freed kind-5 pipeline's address, its name tiledCulling's): the
+        // name read again, the kind replaced, no failure.
+        ace_fingerprints_reset_for_tests(false);
+        created(fake_root(3), scene());
+        created(fake_root(11), normals);
+        created(fake_root(10), tiled_culling());
+        check(ace_fingerprint_pass(5, fake_root(11)), "stale label: kind 5 passes first");
+        const auto named_as = [](void* ctx) {
+            int* n = static_cast<int*>(ctx);
+            ++n[0];
+            return n[1];
+        };
+        int ctx[2] = {0, 2};
+        int kind = 5;
+        check(ace_fingerprint_pass_labelled(kind, fake_root(10), named_as, ctx) && kind == 2 && ctx[0] == 1 &&
+                  ace_fingerprints_open(),
+              "stale label: the pipeline now named tiledCulling: checked as kind 2, which fits; the gate stays open");
+        ctx[1] = 0;
+        kind = 5;
+        created(fake_root(12), RootDesc().constants(4));
+        check(ace_fingerprint_pass_labelled(kind, fake_root(12), named_as, ctx) && kind == 0 && ace_fingerprints_open(),
+              "stale label: a pipeline the replays don't know by name: no kind, nothing checked");
+        kind = 2;
+        check(ace_fingerprint_pass_labelled(kind, fake_root(10), named_as, ctx) && ctx[0] == 2,
+              "stale label: a fitting pass never reads the name again");
+        ctx[1] = 5;
+        kind = 5;
+        check(!ace_fingerprint_pass_labelled(kind, fake_root(12), named_as, ctx) && kind == 5 &&
+                  ace_fingerprints_closed() && !ace_fingerprints_last_failure_remembered_for_tests(),
+              "stale label: the name still kind 5's: a real mismatch (off), not remembered (kind 5 passed earlier)");
+
+        check(ace_fp::pass_kind_of_name(L"normalReconstructionViewSpace") == 5 &&
+                  ace_fp::pass_kind_of_name(L"tiledCulling") == 2 &&
+                  ace_fp::pass_kind_of_name(L"vrAntialiasing4x") == 16 &&
+                  ace_fp::pass_kind_of_name(L"histogramAverage") == 19 &&
+                  ace_fp::pass_kind_of_name(L"histogram") == 18 &&
+                  ace_fp::pass_kind_of_name(L"InstanceVisibilityFinalizeDrawCommands") == 27 &&
+                  ace_fp::pass_kind_of_name(L"tiledCullingX") == 0 && ace_fp::pass_kind_of_name(L"") == 0 &&
+                  ace_fp::pass_kind_of_name(nullptr) == 0,
+              "names: pass kinds by pipeline name (exact; vrAntialiasing by prefix)");
+
+        bool roundTrip = true;
+        for (const auto& n : ace_fp::kPassNames)
+            roundTrip = roundTrip && ace_fp::pass_kind_of_name(ace_fp::pass_name_of_kind(n.kind)) == n.kind;
+        check(roundTrip && std::wstring(ace_fp::pass_name_of_kind(0)) == L"none" &&
+                  std::wstring(ace_fp::pass_name_of_kind(99)) == L"unknown" &&
+                  ace_fp::pass_label(5) == "pass kind 5 (normalReconstructionViewSpace)",
+              "names: every kind's name from the one table maps back to its kind; log labels carry the name");
+    }
+
+    // ---- A failure remembered for the exe (ace-fingerprints.ini) holds only for the revision that found it
+    {
+        wchar_t which[64];
+        const std::wstring now = std::to_wstring(ace_fp::kRevision) + L" pass_layout";
+        check(ace_fp::kRevision >= 5, "remembered: revision 5 or later (4 remembered false pass_layout failures)");
+        check(ace_fp::remembered_this_revision(now.c_str(), which) && std::wstring(which) == L"pass_layout",
+              "remembered: a line of this revision is honoured");
+        check(!ace_fp::remembered_this_revision(L"4 pass_layout", which) &&
+                  !ace_fp::remembered_this_revision(L"3 scene_root_signature", which),
+              "remembered: a line of an older revision (4's false pass_layout failure) is ignored");
+        check(!ace_fp::remembered_this_revision(L"", which) && !ace_fp::remembered_this_revision(nullptr, which) &&
+                  !ace_fp::remembered_this_revision(L"garbage", which),
+              "remembered: an empty or broken line is ignored");
+    }
+
+    // ---- A pass that mismatches is quarantined on its own: optional ones skipped, must-have ones off for the session
+    {
+        RootDesc normals;  // normalReconstructionViewSpace's (pass kind 5)
+        normals.srv_table(0).srv_table(1).cbv(0);
+        RootDesc cullBad;  // InstanceVisibilityInstanceCull's with fewer root constants than the 52 the replay sets
+        cullBad.constants(40);
+        RootDesc cullGood;
+        cullGood.constants(52);
+        for (int i = 0; i < 7; ++i) {
+            cullBad.srv_table(i);
+            cullGood.srv_table(i);
+        }
+        RootDesc finalize;  // InstanceVisibilityFinalizeDrawCommands's: four tables
+        for (int i = 0; i < 4; ++i) finalize.srv_table(i);
+
+        check(ace_fp::pass_optional(25) && ace_fp::pass_optional(26) && ace_fp::pass_optional(27) &&
+                  !ace_fp::pass_optional(2) && !ace_fp::pass_optional(10) && !ace_fp::pass_optional(13) &&
+                  !ace_fp::pass_optional(18) && !ace_fp::pass_optional(0),
+              "quarantine: focus culling is optional; lighting, fxaa, CAS and the histogram are must-have");
+
+        ace_fingerprints_reset_for_tests(false);
+        created(fake_root(3), scene());
+        created(fake_root(10), tiled_culling());
+        created(fake_root(20), cullBad);
+        created(fake_root(21), finalize);
+        created(fake_root(22), cullGood);
+        check(
+            !ace_fingerprint_pass(25, fake_root(20)) && ace_fingerprints_open() && !ace_fingerprints_closed() &&
+                !ace_fingerprints_take_notice() && !ace_fingerprints_last_failure_remembered_for_tests() &&
+                ace_fingerprints_memory_for_tests().empty(),
+            "quarantine: an optional pass that mismatches is refused; the gate stays open, no notice, nothing counted");
+        check(ace_fingerprint_pass(2, fake_root(10)) && ace_fingerprint_pass(27, fake_root(21)),
+              "quarantine: the other passes still bind (only the quarantined step is skipped)");
+        check(!ace_fingerprint_pass(25, fake_root(22)),
+              "quarantine: the kind stays quarantined for the session, whatever root signature it comes with");
+        ace_fingerprint_pass_new_pipeline(2);  // (another kind's new pipeline lifts nothing)
+        check(!ace_fingerprint_pass(25, fake_root(22)), "quarantine: a new pipeline of another kind lifts nothing");
+        ace_fingerprint_pass_new_pipeline(25);
+        check(ace_fingerprint_pass(25, fake_root(22)) && ace_fingerprints_open(),
+              "quarantine: a new pipeline of the kind (a reload): checked again, and it fits now");
+        ace_fingerprint_pass_new_pipeline(25);  // not quarantined: nothing to lift
+        check(!ace_fingerprint_pass(26, fake_root(20)) && ace_fingerprints_open(),
+              "quarantine: another optional kind on a mismatching root signature: quarantined too, still open");
+
+        ace_fingerprints_reset_for_tests(false);
+        created(fake_root(3), scene());
+        created(fake_root(10), tiled_culling());
+        created(fake_root(20), cullBad);
+        check(!ace_fingerprint_pass(5, fake_root(10)) && ace_fingerprints_closed() && ace_fingerprints_take_notice(),
+              "quarantine: a must-have pass that mismatches: the focus views off for the session, with the notice");
+        ace_fingerprint_pass_new_pipeline(5);
+        check(!ace_fingerprint_pass(5, fake_root(10)) && ace_fingerprints_closed(),
+              "quarantine: a must-have pass's new pipeline does not reopen the session");
+
+        // [experiment] ace_fingerprint_quarantine: an optional kind skipped, a must-have one off; neither counted.
+        ace_fingerprints_reset_for_tests(false);
+        ace_fingerprints_set_memory_for_tests(L"", 25);
+        created(fake_root(3), scene());
+        created(fake_root(22), cullGood);
+        check(!ace_fingerprint_pass(25, fake_root(22)) && ace_fingerprints_open() &&
+                  ace_fingerprints_memory_for_tests().empty(),
+              "quarantine forced: an optional kind skipped though its layout fits; open, nothing counted");
+        ace_fingerprints_reset_for_tests(false);
+        ace_fingerprints_set_memory_for_tests(L"", 5);
+        created(fake_root(3), scene());
+        created(fake_root(11), normals);
+        check(!ace_fingerprint_pass(5, fake_root(11)) && ace_fingerprints_closed() &&
+                  !ace_fingerprints_last_failure_remembered_for_tests() && ace_fingerprints_memory_for_tests().empty(),
+              "quarantine forced: a must-have kind turns the path off, never counted");
+        check(ace_fp::parse_forced_pass(L"InstanceVisibilityInstanceCull") == 25 &&
+                  ace_fp::parse_forced_pass(L"5") == 5 && ace_fp::parse_forced_pass(L"vrAntialiasing2x") == 16 &&
+                  ace_fp::parse_forced_pass(L"99") == 0 && ace_fp::parse_forced_pass(L"0") == 0 &&
+                  ace_fp::parse_forced_pass(L"nothing") == 0 && ace_fp::parse_forced_pass(L"") == 0 &&
+                  ace_fp::parse_forced_pass(nullptr) == 0,
+              "quarantine forced: the pass by its name or kind; an unknown one is none");
+    }
+
+    // ---- A failure is remembered after two launches in a row; a passing launch clears it; 7 days expire it
+    {
+        const long long now = static_cast<long long>(_time64(nullptr));
+        const long long day = ace_fp::kSecondsPerDay;
+        const std::wstring rev = std::to_wstring(ace_fp::kRevision);
+        const auto line = [&](const wchar_t* which, int count, long long at, int kind) {
+            return rev + L" " + which + L" " + std::to_wstring(count) + L" " + std::to_wstring(at) + L" " +
+                   std::to_wstring(kind);
+        };
+        ace_fp::Memory m;
+        check(ace_fp::parse_memory(line(L"pass_layout", 1, now, 5).c_str(), m) && m.count == 1 && m.kind == 5 &&
+                  m.at == now && std::wstring(m.which) == L"pass_layout" &&
+                  ace_fp::format_memory(m) == line(L"pass_layout", 1, now, 5),
+              "memory: the new line parses and formats back the same");
+        check(!ace_fp::parse_memory(L"5 pass_layout", m) && !ace_fp::parse_memory(L"", m) &&
+                  !ace_fp::parse_memory(nullptr, m) && !ace_fp::parse_memory(L"5 pass_layout 0 1 0", m),
+              "memory: an old-format, empty or zero-count line is not a new one");
+        const auto recalled = [&](const std::wstring& text) {
+            ace_fp::Memory stored;
+            ace_fp::parse_memory(text.c_str(), stored);
+            return ace_fp::recall(stored, now);
+        };
+        check(recalled(line(L"stereo_flag", 1, now, 0)) == ace_fp::Recall::Counted &&
+                  recalled(line(L"stereo_flag", 2, now - day, 0)) == ace_fp::Recall::Honoured,
+              "memory: one failure is only counted; two launches in a row are honoured");
+        check(recalled(line(L"stereo_flag", 2, now - 8 * day, 0)) == ace_fp::Recall::Expired &&
+                  recalled(line(L"stereo_flag", 2, now - 6 * day, 0)) == ace_fp::Recall::Honoured &&
+                  recalled(line(L"stereo_flag", 2, now + 3 * day, 0)) == ace_fp::Recall::Expired,
+              "memory: older than 7 days (or dated days ahead: a clock set back) is ignored");
+        const std::wstring older =
+            std::to_wstring(ace_fp::kRevision - 1) + L" stereo_flag 2 " + std::to_wstring(now) + L" 0";
+        check(recalled(older) == ace_fp::Recall::None, "memory: a line of another revision is ignored");
+        const std::wstring oldLine = rev + L" pass_layout";
+        check(ace_fp::memory_from_old_line(oldLine.c_str(), now, m) && m.count == 1 &&
+                  ace_fp::recall(m, now) == ace_fp::Recall::Counted &&
+                  !ace_fp::memory_from_old_line(L"4 pass_layout", now, m),
+              "memory: an old-format line of this revision counts as one failure (not honoured); an older one is "
+              "ignored");
+
+        ace_fp::Memory prior;
+        ace_fp::parse_memory(line(L"pass_layout", 1, now - day, 5).c_str(), prior);
+        check(ace_fp::after_failure(prior, "pass_layout", 5, now).count == 2 &&
+                  ace_fp::after_failure(prior, "pass_layout", 2, now).count == 1 &&
+                  ace_fp::after_failure(prior, "stereo_flag", 0, now).count == 1 &&
+                  ace_fp::after_failure(ace_fp::Memory{}, "pass_layout", 5, now).count == 1,
+              "memory: the same failure again is 2 in a row; another pass or fingerprint starts again at 1");
+        ace_fp::parse_memory(line(L"pass_layout", 1, now - 8 * day, 5).c_str(), prior);
+        check(ace_fp::after_failure(prior, "pass_layout", 5, now).count == 1,
+              "memory: the same failure after an expired one starts again at 1");
+
+        // The gate: a first failure counted, the same one in the next launch remembered.
+        ace_fingerprints_reset_for_tests(false);
+        created(fake_root(3), scene());
+        created(fake_root(10), tiled_culling());
+        check(!ace_fingerprint_pass(5, fake_root(10)) &&
+                  ace_fp::parse_memory(ace_fingerprints_memory_for_tests().c_str(), m) && m.count == 1 && m.kind == 5 &&
+                  ace_fp::recall(m, now) == ace_fp::Recall::Counted,
+              "memory run: a must-have pass's first failure: failure 1 of 2, not honoured at the next start");
+        const std::wstring first = ace_fingerprints_memory_for_tests();
+        ace_fingerprints_reset_for_tests(false);
+        ace_fingerprints_set_memory_for_tests(first.c_str());
+        created(fake_root(3), scene());
+        created(fake_root(10), tiled_culling());
+        check(!ace_fingerprint_pass(5, fake_root(10)) &&
+                  ace_fp::parse_memory(ace_fingerprints_memory_for_tests().c_str(), m) && m.count == 2 &&
+                  ace_fp::recall(m, now) == ace_fp::Recall::Honoured,
+              "memory run: the same failure in the next launch: remembered (honoured at the following start)");
+
+        // A passing launch clears a stored failure; one of a pass only once that pass passed too.
+        ace_fingerprints_reset_for_tests(false);
+        ace_fingerprints_set_memory_for_tests(line(L"stereo_flag", 1, now, 0).c_str());
+        created(fake_root(3), scene());
+        ace_fingerprint_pass_constants(true, "test");
+        check(ace_fingerprints_memory_for_tests().empty(),
+              "memory run: a launch whose fingerprints all pass clears it");
+        ace_fingerprints_reset_for_tests(false);
+        ace_fingerprints_set_memory_for_tests(line(L"pass_layout", 1, now, 5).c_str());
+        RootDesc normals;
+        normals.srv_table(0).srv_table(1).cbv(0);
+        created(fake_root(3), scene());
+        created(fake_root(11), normals);
+        ace_fingerprint_pass_constants(true, "test");
+        check(!ace_fingerprints_memory_for_tests().empty(),
+              "memory run: a pass's stored failure is kept until that pass ran and passed");
+        check(ace_fingerprint_pass(5, fake_root(11)) && ace_fingerprints_memory_for_tests().empty(),
+              "memory run: ...then cleared");
+        ace_fingerprints_reset_for_tests(false);
+        ace_fingerprints_set_memory_for_tests(line(L"stereo_flag", 1, now, 0).c_str());
+        created(fake_root(3), scene());
+        ace_fingerprint_pass_constants(false, "test");
+        check(!ace_fingerprints_memory_for_tests().empty(), "memory run: a launch that failed clears nothing");
+        ace_fingerprints_reset_for_tests(false);
+        ace_fingerprints_set_memory_for_tests(line(L"stereo_flag", 1, now, 0).c_str());
+        created(fake_root(3), scene());
+        created(fake_root(20), RootDesc().constants(40));
+        check(!ace_fingerprint_pass(25, fake_root(20)) && ace_fingerprints_open(),
+              "memory run: an optional pass quarantined");
+        ace_fingerprint_pass_constants(true, "test");
+        check(ace_fingerprints_memory_for_tests().empty(),
+              "memory run: a launch with an optional pass quarantined still passes (that quarantine is never "
+              "remembered)");
+    }
+
+    // ---- Where our replays leave a texture (replay_rest.h): never a state its flags don't allow
+    {
+        using replay_detail::rest_by_flags;
+        const D3D12_RESOURCE_STATES read =
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        check(rest_by_flags(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_DEPTH_WRITE) == read &&
+                  rest_by_flags(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RENDER_TARGET) == read,
+              "rest: our R32_FLOAT resolve (UAV only) rests as a shader resource, never DEPTH_WRITE / RENDER_TARGET");
+        check(rest_by_flags(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE) ==
+                      D3D12_RESOURCE_STATE_DEPTH_WRITE &&
+                  rest_by_flags(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET) ==
+                      D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                  rest_by_flags(D3D12_RESOURCE_FLAG_NONE, read) == read,
+              "rest: depth and colour twins rest as their kind; a shader-resource rest is kept");
     }
 
     // ---- A verified build: a wrong expectation is logged, the path runs as tested; forced failures still fail

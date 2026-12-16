@@ -1,10 +1,7 @@
-// ACC's render-thread CPU (2026-12-02, accfg8): the pieces of our per-draw work timed apart, the cuts that leave out
-// work whose result is known to be the same, and the hands-free A/B of those cuts ([experiment] acc_rt_ab).
-//
-// The full-grid run of 2026-12-02 11:26 (accfg7) had ACC's render thread at 94%: our observers 12.4 ms a frame and the
-// cut's own hooks 10.2 ms more, against 5.4-6.2 ms in a solo session. The number of cars drives it (each car's own
-// parameter buffers, rewritten for the focus views and the cut, and its draws, cut one by one). Pure logic here, so the
-// offline test (tests/acc_rt_cpu_test.cpp) checks it without D3D11.
+// ACC's render-thread CPU: the pieces of our per-draw work timed apart, the cuts that leave out work whose result is
+// known to be the same, and the hands-free A/B of those cuts ([experiment] acc_rt_ab). The number of cars drives the
+// cost (each car's parameter buffers, rewritten for the focus views and the cut, and its draws, cut one by one).
+// Pure logic here, so the offline test (tests/acc_rt_cpu_test.cpp) checks it without D3D11. (recon: acc/rt-cpu-rounds)
 #pragma once
 
 #include <emmintrin.h>
@@ -135,7 +132,7 @@ size_t evict_older(Map& m, uint64_t now, uint64_t keepFrames, LastFrame lastFram
     return gone;
 }
 
-// ---- Round 4 (2026-12-03, acccpu1): the pure parts, checked offline (tests/acc_rt_round4_test.cpp) ----------------
+// ---- Round 4: the pure parts, checked offline (tests/acc_rt_round4_test.cpp) ----------------------------------------
 
 // [experiment] acc_rt_ab=1 in round 4's build: three phases of 30 s. Which of round 4's fixes run in each (rounds 1-3
 // always on): 0 "Round 4 OFF", 1 "Round 4 ON, MVR per draw" (all but acc_rt_mvr_sticky), 2 "Round 4 ON".
@@ -354,12 +351,11 @@ struct DiffNotes {
 };
 
 
-// ---- Round 5 (2026-12-03, acccpu2): the pure parts, checked offline (tests/acc_rt_round5_test.cpp) ----------------
+// ---- Round 5: the pure parts, checked offline (tests/acc_rt_round5_test.cpp) ----------------------------------------
 
 // [experiment] acc_rt_ab=3: three phases, 10 s each (the first 10 frames after a switch left out), so traffic
-// differences average out. acccpu3: every phase runs rounds 1-5; 0 "Round 5 (cut)" (acc_rt_fog_twin_keep and
-// acc_rt_state_once off), 1 "plus fog keep", 2 "plus state once" (both on). (acccpu2's phases were "All cuts OFF",
-// "Rounds 1-4", "Round 5 ON".)
+// differences average out. Every phase runs rounds 1-5; 0 "Round 5 (cut)" (acc_rt_fog_twin_keep and
+// acc_rt_state_once off), 1 "plus fog keep", 2 "plus state once" (both on). (recon: acc/rt-cpu-rounds)
 constexpr double kRound5PhaseMs = 10000;
 constexpr int kRound5Settle = 10;
 constexpr int kRound5Phases = 3;
@@ -379,11 +375,10 @@ inline Round5Phase round5_phase(int phase) {
 }
 
 // A cache keyed by a D3D11 object's address that HOLDS the object (AddRef while cached), so the address can't be freed
-// and handed to another object while an entry answers for it: the answer stays exact. Round 4's srvResource kept the
-// view's address only, and a view freed and made again at its address read the old view's resource ("acc rt check:
-// record_lean differs ... the cache's X, the view's own Y", 3.0% of the checks in acccpu1). Entries not used for
-// `keep` frames are let go by evict_older (the object freed then, if the game let go of it); T needs AddRef/Release.
-// (No Release in the destructor: at the process's end d3d11 may be gone; clear() at the session's end.)
+// and handed to another object while an entry answers for it: the answer stays exact (a cache of bare addresses read
+// a freed-and-remade view's old resource). Entries not used for `keep` frames are let go by evict_older; T needs
+// AddRef/Release. No Release in the destructor: at process end d3d11 may be gone; clear() at the session's end.
+// (recon: acc/rt-cpu-rounds)
 template <class T, class V>
 class HeldCache {
 public:
@@ -546,7 +541,7 @@ struct Round5TestFacts {
     uint64_t gates[3] = {}, exact[3] = {};  // light gates run and exact compares made, by phase
     bool keys[kFixes] = {};
     bool multiView = false, dlss = false, checkOn = false, full = false;
-    bool steady = false;  // acc_rt_ab=4 (acccpu3b): "plus state once" held all session: only that phase is checked
+    bool steady = false;  // acc_rt_ab=4: "plus state once" held all session: only that phase is checked
     uint64_t checked = 0;
 };
 inline std::string round5_test_problems(const Round5TestFacts& f) {
@@ -592,9 +587,9 @@ inline std::string round5_test_problems(const Round5TestFacts& f) {
     return out;
 }
 
-// ---- acccpu3's diagnostics (pure: tested offline in acc_rt_diag_test) ----------------------------------------------
+// ---- Render-thread diagnostics (pure: tested offline in acc_rt_diag_test) -------------------------------------------
 
-// A draw's class for "acc rt cb by class:": what the 2026-12-03 census found the cut's one-eye draws to be. `pair`: a
+// A draw's class for "acc rt cb by class:": what a census found the cut's one-eye draws to be. `pair`: a
 // two-eye draw (MVR/SMVR/instanced); `count`: its vertex or index count; `rtCount`: the targets bound; `depth`: a depth
 // target bound. Dispatches are their own class.
 enum DrawClass : int { kClassPair, kClassFullScreen, kClassBox36, kClassDepthOnly, kClassVolume, kClassScene, kClassDispatch, kClassCount };
@@ -745,7 +740,7 @@ struct ChangedFloats {
     }
 };
 
-// ---- acccpu3 change A (2026-12-03): [experiment] acc_rt_state_once, the pure part (tests/acc_rt_state_once_test.cpp) --
+// ---- Change A: [experiment] acc_rt_state_once, the pure part (tests/acc_rt_state_once_test.cpp) ---------------------
 // The cut's bound-state path decided once per state, not once per draw. The old way set the cut's constant buffers
 // (the slots whose cut copy differs from the game's), fog views and viewports before each draw and put the game's back
 // after it. Now the state a draw set is left in the context, the next draw sets only the slots whose wanted binding

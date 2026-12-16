@@ -4,7 +4,7 @@
 // the shape it is (compose_shader.h inside_box): zero where that is negative, in both compositors and under native quad
 // views (where our layer blends the outer view into the focus view's edge itself). The mesh covers only texels more than
 // a margin outside the shape, so nothing that is shown, nor what DLSS, sharpening or ambient occlusion read next to it,
-// is lost. Header-only, for tests/focus_mask_test.cpp. Measured on LMU 2026-11-15 (30% of a 40% box: -2.0 ms GPU).
+// is lost. Header-only, for tests/focus_mask_test.cpp. Measured on LMU (30% of a 40% box: -2.0 ms GPU).
 #pragma once
 
 #include <algorithm>
@@ -39,6 +39,23 @@ inline FocusArea focus_area_from(const FocusShapeWords& words, double cornerRadi
     a.points = focus_shape_points(words, a.point);
     a.radius = a.outline() ? 0.0f : static_cast<float>(std::clamp(cornerRadius, 0.0, 1.0));
     return a;
+}
+
+// The focus mask as the layer hands it to the game (qvfr_set_focus_mask), at launch and on every live change.
+struct FocusMaskHanded {
+    bool on = false;
+    FocusArea area;
+    int margin = 0;
+    bool operator==(const FocusMaskHanded&) const = default;
+};
+
+// Whether `now` differs from what was handed over last (nothing yet: it does), keeping it as the last: the live path logs
+// only a change. The game is handed every value anyway (its setter only stores it).
+inline bool focus_mask_changed(FocusMaskHanded& last, bool& handed, const FocusMaskHanded& now) {
+    const bool changed = !handed || !(last == now);
+    last = now;
+    handed = true;
+    return changed;
 }
 
 // compose_shader.h's inside_box on the CPU: how far inside the focus area the point f is (0..1 across the box, y down),

@@ -1,6 +1,6 @@
 // Focus boxes that converge where the eyes do. One gaze ray (or the head's forward axis) turned into each eye's frame
 // points both boxes the same world direction: they meet at infinity. Looking at something near (a car's dash) the eyes
-// converge and the boxes don't: on ACC's dash, 2026-11-08, each eye's box sat 3.5 deg from the other's (the IPD at about
+// converge and the boxes don't: on ACC's dash, each eye's box sat 3.5 deg from the other's (the IPD at about
 // a metre), so the user saw two outlines that didn't fuse, and near a box edge an object sharp or shaded one way in one
 // eye only. Here each eye's box is aimed at the fixation point instead: the gaze origin plus `distance` along the
 // gaze, as that eye sees it. Pure, for tests/focus_converge_test.cpp.
@@ -89,7 +89,7 @@ inline double fixation_from_depths(const float* values, int n, double tx, double
 }
 
 // Smoothing a fixation distance: single outlier reads left out first (the median of the last three reads: one read at
-// the sky behind a near edge moved the distance 0.67 -> 2.2 m, gazefix1 run 2026-11-30), then in log space (the vergence
+// the sky behind a near edge moved the distance 0.67 -> 2.2 m, gazefix1 ), then in log space (the vergence
 // angle goes as 1 / distance) a time constant of `tau` seconds, and the value handed on only when it moved by more than
 // `band` (a share) from the last one handed on, so a steady gaze keeps the boxes still. A real change passes one read
 // later (two reads agreeing).

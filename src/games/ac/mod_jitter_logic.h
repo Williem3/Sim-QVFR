@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.5: the jitter-follow probe's pure parts (tests/ac_jitter_test.cpp). Built with the SDK
+// Assetto Corsa's mod, 0.9.6: the jitter-follow probe's pure parts (tests/ac_jitter_test.cpp). Built with the SDK
 // alone. The probe ([mod_ac] ac_jitter_probe=1, ini only, off by default) moves each eye's located FOV
 // (qvfr_jitter_views) by a known sub-pixel offset, eight phases in turn, for a window of scene frames, and reads the
 // game's projection of the same frames back from cbCamera (its off-axis terms: +72 x, +88 y, as stored): a game that
@@ -76,7 +76,7 @@ struct JitterResult {
     double byLag[kJitterMaxLag + 1] = {};   // the share followed at each lag
     double even = 0, odd = 0;               // at the best lag, over the even and the odd frames
     double callsPerFrame = 0;               // stereo locates a frame and view, as seen
-    // 0.9.8: at the best lag, each eye's share followed, each phase's (-1: none judged), and the sign taken per eye and
+    // 0.9.9: at the best lag, each eye's share followed, each phase's (-1: none judged), and the sign taken per eye and
     // axis (+1 the located FOV's own, -1 flipped, 0: no sample matched under either).
     double eye[2] = {};
     double byPhase[kJitterPhases] = {};
@@ -233,7 +233,7 @@ inline std::string jitter_text(const JitterResult& r, uint64_t frames) {
 
 inline constexpr size_t kJitterDumpMax = 400;
 
-// 0.9.8: the window's judged samples at the judge's lag and signs, one compact line each (at most kJitterDumpMax),
+// 0.9.9: the window's judged samples at the judge's lag and signs, one compact line each (at most kJitterDumpMax),
 // whatever the summary says: frame, eye, phase, the expected and measured shifts in pixels of a `w` x `h` view (x right,
 // y down: the clip shift's -dx W / 2, dy H / 2), followed 0/1.
 inline std::vector<std::string> jitter_dump(const std::vector<JitterSample>& s, const JitterResult& r, double tol,

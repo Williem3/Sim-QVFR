@@ -734,7 +734,7 @@ void W0::w2_take_box(bool again) {
         g.save = w1SaveFrame_;
     }
     if (!again && w2Frame_[0].valid)
-        gateSweep_.frame(w2Frame_[0].fw, w2Frame_[0].fh);  // (0.9.4: the sizes the session drew, for the gate's sweep)
+        gateSweep_.frame(w2Frame_[0].fw, w2Frame_[0].fh);  // (0.9.5: the sizes the session drew, for the gate's sweep)
     if (again) {  // (the move measured from the frame before's box again, not from this frame's first take)
         std::memcpy(w3PrevCentre_, w3PrevCentreFrame_, sizeof(w3PrevCentre_));
         w3HavePrev_ = w3HavePrevFrame_;
@@ -1317,7 +1317,7 @@ bool W0::w2_take_frame(SqvfrViews4Frame& f, bool take) {
 }
 
 void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]) {
-    uiAtlasAt_ = UINT64_MAX;  // (0.9.8: the UI mask's layout: set below for a fresh frame)
+    uiAtlasAt_ = UINT64_MAX;  // (0.9.9: the UI mask's layout: set below for a fresh frame)
     if (!w2Settings_.on || !device_ || gaveUp_.load())  // (0.9.0: given up: the eyes as drawn)
         return nullptr;
     const bool reuse = w2Reuse_;
@@ -1573,7 +1573,7 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
         ++w2Since_.reused;
     }
     std::memcpy(uv, layout.uv, sizeof(layout.uv));
-    if (!reuse) {  // (0.9.8: the UI mask laid out as this atlas)
+    if (!reuse) {  // (0.9.9: the UI mask laid out as this atlas)
         uiAtlas_ = layout;
         uiAtlasEyeOf_[0] = eyeOf[0];
         uiAtlasEyeOf_[1] = eyeOf[1];
@@ -1862,7 +1862,7 @@ W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11S
     r.focus = focus;
     r.view = view;
     r.kind = kind >= 0 ? kind : focus ? 1 : 0;
-    // 0.9.4: where the grid lies, and the room's compares (the scene colour, the focus picture) over the shape alone
+    // 0.9.5: where the grid lies, and the room's compares (the scene colour, the focus picture) over the shape alone
     // while the mask was drawn for this view this frame (or the one before: the atlas comes at the frame's end).
     r.origin[0] = region[0];
     r.origin[1] = region[1];
@@ -2021,7 +2021,7 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
             const bool ok = w3_measure_pass(r.focus, ms, &why);
             (r.focus ? w3FocusC_ : w3SceneC_).add(ms, ok);
             w5_compare(r.frame, ok);  // (W5: per backend)
-            gateSweep_.compare(r.fw, r.fh, ok);  // (0.9.4: per live size)
+            gateSweep_.compare(r.fw, r.fh, ok);  // (0.9.5: per live size)
             if (r.maskOutside)
                 (ok ? maskT_.comparesPass : maskT_.comparesFail) += 1;
             log(printf_string("W3 compare (frame %llu, %s %d, %s%s): %s -> %s", static_cast<unsigned long long>(r.frame),

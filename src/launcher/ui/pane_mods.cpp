@@ -386,7 +386,7 @@ void allow_online(size_t i) {
 
 namespace {
 
-// ---- The Settings panel's mods list and a mod's Details (drawn to Willie's mockups, 2026-11-24) ----------------------
+// ---- The Settings panel's mods list and a mod's Details (drawn to Willie's mockups) ---------------------------------
 
 constexpr const char* kIconCube = "M8 1.75l5.5 3.1v6.3L8 14.25l-5.5-3.1v-6.3zM2.5 4.85L8 8l5.5-3.15M8 8v6.25";
 constexpr const char* kIconChevronRight = "M6 3.5L10.5 8 6 12.5";

@@ -206,7 +206,7 @@ inline constexpr std::ptrdiff_t kRendererViewCount = 0xd0;  // FSceneRenderer::V
 inline constexpr std::ptrdiff_t kArrayNum = 8;             // TArray::ArrayNum
 
 // FRDGBuilder::Execute (recon "Engine map": called from ~25 places, after a builder in RenderViewFamily): the render
-// graph's passes run, timed by the pass probe as a cross-check of the D3D11-level per-pass split (run 2, 2026-12-04).
+// graph's passes run, timed by the pass probe as a cross-check of the D3D11-level per-pass split (run 2).
 inline constexpr std::uintptr_t kRdgExecute = 0x22a9c50;
 inline constexpr std::uint8_t kRdgExecuteAnchor[24] = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89,
                                                        0x7c, 0x24, 0x20, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57};

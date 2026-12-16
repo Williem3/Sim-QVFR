@@ -1,4 +1,4 @@
-// Offline proof that round 5's logging runs before any headset run (games/acc/api_focus.cpp
+// Offline proof that round 5's logging runs before any headset run (games/acc/api_focus/test_hooks.cpp
 // api_focus_test_round5_dry_run): acc_rt_ab=3's three phases switch and report apart, each round 5 line is written
 // ("acc rt round 5:", "acc rt dispatch cut:", "acc rt per-eye redraw:", "acc rt load buckets:", "acc rt per 1000 draws:",
 // "acc rt light gates:", "acc rt exact:" with a buffer that differs), and the self-check says "acc rt test:" valid (with
@@ -62,7 +62,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
               "1 floats differ: [1] exact 2 bound 2.5"),
           "\"acc rt exact: differs\" names the buffer, its path, its phase and the floats");
     check(has("acc rt check: round5"), "\"acc rt check: round5\" written");
-    // acccpu3's lines
+    // a test run's lines
     check(has("acc rt state once: 700.0 draws a frame") && has("500.0 reused") && has("450.0 with the slot work left out") &&
               has("600.0 put-backs left out (the old way 700.0, made 100.0: a new signature 60.0, the focus views' redraw 40.0)") &&
               has("2.0 fell back (exact frame 2.0") && has("check: 1 compared, differ 0"),

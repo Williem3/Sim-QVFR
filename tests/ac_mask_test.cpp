@@ -1,4 +1,4 @@
-// Assetto Corsa's mod 0.9.4, the focus mask and phase 7's gate lines (src/games/ac/mod_mask_logic.h, mod_mask_draw.h,
+// Assetto Corsa's mod 0.9.5, the focus mask and phase 7's gate lines (src/games/ac/mod_mask_logic.h, mod_mask_draw.h,
 // mod_gate_logic.h): the mask's vertices placed into the room, its scissor never in the eye's part, the "compare not as
 // assumed" skip, the shape's map and the check's maths (lost, misplaced, saved, and the control that must fail), W3's
 // cells cut to the shape; on WARP the core's own mesh (quad/focus_mask.h, what SqvfrHost::focus_mask_mesh hands a mod)

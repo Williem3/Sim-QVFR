@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.7: frame generation's inputs (ac_framegen, ini only, off by default), the pure parts
+// Assetto Corsa's mod, 0.9.8: frame generation's inputs (ac_framegen, ini only, off by default), the pure parts
 // (tests/ac_framegen_test.cpp runs them alone). Built with the SDK alone. For each of the four views and each frame the
 // core's frame generation wants vectors, the mod hands the core's vector helper (SqvfrHost::vectors_make) the view's
 // depth and its camera where it is: cbCamera on the GPU (the game writes it by Map: it never reaches the CPU in time),
@@ -36,7 +36,7 @@ struct FgenSettings {
     float box[6] = {kFgenBoxDefault[0], kFgenBoxDefault[1], kFgenBoxDefault[2],
                     kFgenBoxDefault[3], kFgenBoxDefault[4], kFgenBoxDefault[5]};
     bool boxGiven = false;  // ac_fg_box set (and valid)
-    bool uiMask = true;     // 0.9.8: ac_fg_ui_mask (ini only; 0 turns only the UI mask off)
+    bool uiMask = true;     // 0.9.9: ac_fg_ui_mask (ini only; 0 turns only the UI mask off)
 };
 
 // "left,right,down,up,front,back": six numbers, each 0..10. False: not that (the default stays).
@@ -151,7 +151,7 @@ inline void fgen_post_projection(const float (&abcd)[4], double (&m)[16]) {
 // ---- The fit (the gate's fg-vectors check) ----
 
 // One grid texel's read: this frame's luminance, the frame before's fetched through the vector and at the same texel
-// (the control), the local contrast, the raw depth, the vector, and whether the vector stays on the eye. 0.9.8: the frame
+// (the control), the local contrast, the raw depth, the vector, and whether the vector stays on the eye. 0.9.9: the frame
 // before's also fetched 1 pixel off the vector (+x, -x, +y, -y): where the vector lands among its neighbours.
 struct FgenSample {
     float lNow = 0, lVec = 0, lZero = 0, contrast = 0;
@@ -208,7 +208,7 @@ struct FgenFitTally {
     uint64_t checks = 0, reads = 0, judged = 0, moving = 0;  // judged: the contrasted texels on the eye (candidates)
     uint64_t worldJudged = 0, worldFit = 0, worldZeroFit = 0;
     uint64_t cockpitJudged = 0, cockpitFit = 0, cockpitZeroFit = 0;
-    uint64_t worldVecBest = 0, cockpitVecBest = 0, worldNear = 0, cockpitNear = 0;  // 0.9.8: the vector the best fetch
+    uint64_t worldVecBest = 0, cockpitVecBest = 0, worldNear = 0, cockpitNear = 0;  // 0.9.9: the vector the best fetch
 };
 
 // A candidate: on the eye through its vector, with contrast enough that a wrong place shows.
@@ -217,9 +217,9 @@ inline bool fgen_judged(const FgenSample& s) {
            s.contrast >= kFgenContrastRel * std::max(s.lNow, kFgenTolAbs * 4);
 }
 
-// 0.9.8: the fetch through the vector and the one at the same texel (zero vectors) can't both match this frame: they
+// 0.9.9: the fetch through the vector and the one at the same texel (zero vectors) can't both match this frame: they
 // differ by more than both tolerances together. Flat road and sky moved a pixel fetch the same luminance either way, so
-// there zero vectors "fit" as well as true ones (0.9.7's fg-vectors control saw 87.7 against 90.1); judged only here,
+// there zero vectors "fit" as well as true ones (0.9.8's fg-vectors control saw 87.7 against 90.1); judged only here,
 // exactly one of the two can be right, and the fit says which.
 inline bool fgen_distinct(const FgenSample& s) {
     const float m = std::max({s.lNow, s.lVec, s.lZero});
@@ -276,7 +276,7 @@ inline constexpr double kFgenMovingMin = 10.0;   // % of judged texels moving: b
 inline constexpr uint64_t kFgenWorldMin = 200;   // judged world texels the verdict needs
 inline constexpr uint64_t kFgenCockpitMin = 50;  // ... cockpit texels
 inline constexpr double kFgenControlGap = 40.0;  // the zero vectors' world fit this far below the vectors' at least
-inline constexpr double kFgenControlMax = 25.0;  // ... and at most this (0.9.8: on texels where only one can match)
+inline constexpr double kFgenControlMax = 25.0;  // ... and at most this (0.9.9: on texels where only one can match)
 inline constexpr double kFgenStaleMax = 5.0;     // % of asked frames answered 0 or not fresh
 
 struct FgenGate {
@@ -395,7 +395,7 @@ inline std::string fgen_gate_on(const FgenAsks& a, bool live, bool& pass) {
                          pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
 }
 
-// ---- 0.9.8: the UI mask (ac_fg_ui_mask, default 1 with ac_framegen) ----
+// ---- 0.9.9: the UI mask (ac_fg_ui_mask, default 1 with ac_framegen) ----
 //
 // The HUD is drawn into each eye by the eye's last scene draw: a quad reading the UI target (3840x2160 R8G8B8A8 in the
 // probe's run), blended SRC_ALPHA / INV_SRC_ALPHA on colour, ONE / ONE MAX on alpha, no depth test. Its pixel shader's

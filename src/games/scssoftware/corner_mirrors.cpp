@@ -299,7 +299,7 @@ void on_unmap(ID3D11DeviceContext*, ID3D11Resource* resource, UINT) {
 // 2880x1800 texture (its white elements turned violet: only they, not the panel's map, so there and not at its
 // composite onto the headset image), shadow maps.
 // The copies rewrite every eye-shaped pair by value, so a white colour (1,1,1,1) followed by such a size became the
-// corner's (0.4, 0.4, 2.5, 2.5): the one-frame violet UI and ground of 2026-11-18.
+// corner's (0.4, 0.4, 2.5, 2.5): the one-frame violet UI and ground.
 void mirrors_for_target() {
     const bool want = g.active && !g.mirrorsOff && g.cut;
     if (want == g.mirrorsBound)

@@ -1,4 +1,4 @@
-// Offline check of round 4's pure parts (games/acc/rt_cpu.h, acccpu1): the A/B's three phases and which fixes each runs,
+// Offline check of round 4's pure parts (games/acc/rt_cpu.h): the A/B's three phases and which fixes each runs,
 // the two-eye slot's "nothing to do" (rt::NoneVerdict: every input of the answer in its key), the MVR plan cache's
 // invalidation (rt::Serialed, rt::PlanKey), the pool's reuse rule (rt::pool_reusable), the flat set of a deferred list's
 // resources (rt::FlatPtrSet against std::unordered_set on random pointers) and the checks' notes (rt::DiffNotes). Then,

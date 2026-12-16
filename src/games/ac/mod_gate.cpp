@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.4: phase 7's gate lines (mod_gate_logic.h), the cost's timers in both launches, the stock
+// Assetto Corsa's mod, 0.9.5: phase 7's gate lines (mod_gate_logic.h), the cost's timers in both launches, the stock
 // numbers of the off-test launch, and the off test's pass-through. Built with the SDK alone.
 #include "mod_w0.h"
 
@@ -265,7 +265,7 @@ void W0::gate_lines() {
             stock_write();
         return;
     }
-    fgen_gate_lines();  // (0.9.7: frame generation's rungs, with ac_checks and ac_framegen)
+    fgen_gate_lines();  // (0.9.8: frame generation's rungs, with ac_checks and ac_framegen)
     if (!settings_.checks || !w2Settings_.on || !w2c_.composed)
         return;
     bool pass = false;

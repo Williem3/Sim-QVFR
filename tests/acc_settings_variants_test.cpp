@@ -12,13 +12,16 @@
 // and with them off (`off`) they must still show the miss they had. The others are expected suspects: reported, not
 // failed (a crash fails).
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <windows.h>
@@ -72,23 +75,24 @@ const Variant kVariants[] = {
     {"room-fxaa-250x40", "no DLSS, the layer's room: periphery 320x240 (250%), focus 31x24 (40%)"},
     // FSR (ACC's own, DLSS off): its eyes drawn at FSR's render size, tone-mapped there, upscaled by a compute pass to
     // the size offered (the left eye into a texture of its own, the right into a pair-wide one at x = the eye), then
-    // sharpened into the final image two eyes wide with no gap (accset2 capture 26888 passes 1231-1234, 1264-1267)
+    // sharpened into the final image two eyes wide with no gap
     {"room-fsr-quality", "no DLSS, FSR at 67%: the layer's room, eyes rendered at 67% of the offer, upscaled and sharpened"},
     {"room-fsr-performance", "no DLSS, FSR at 50%: the layer's room, eyes rendered at 50% of the offer, upscaled and sharpened"},
-    // Phase 6 (accset5): the real FSR's EASU constants (AMD's FsrEasuConOffset: con0 = the input viewport over the
+    // The real FSR's EASU constants (AMD's FsrEasuConOffset: con0 = the input viewport over the
     // output, 0.5 x that - 0.5 + the input's x; con1 = 1 / the input texture's size), and a right-eye post pass that
     // clamps to UE's UVViewportMin / UVViewportMax (X1/BW = 0.5 beside the eye's maximum). Each also run without
-    // acc_cut_uv_rewrite (-nouv): its eyes must then differ from the run without the room (the break accset4 saw).
+    // acc_cut_uv_rewrite (-nouv): its eyes must then differ from the run without the room (the break this guards
+    // against; recon: acc/settings-resilience).
     {"room-fsr-ratios", "no DLSS, FSR at 67% with the real EASU constants (ratios to the output), acc_cut_uv_rewrite on"},
     {"room-fsr-ratios-nouv", "no DLSS, FSR at 67% with the real EASU constants, acc_cut_uv_rewrite off (the break)"},
     {"room-fxaa-uvrect", "no DLSS, the room, each eye's tone pass clamping to its UV rectangle, acc_cut_uv_rewrite on"},
     {"room-fxaa-uvrect-nouv", "no DLSS, the room, the tone pass clamping to its UV rectangle, acc_cut_uv_rewrite off (the break)"},
-    // Phase 7 (accset6): FSR at accset5's own proportions (room 4.02 at FSR's 67%: the focus pair 1.9 peripheries wide),
+    // Phase 7: FSR at a test run's own proportions (room 4.02 at FSR's 67%: the focus pair 1.9 peripheries wide),
     // the rest of the eye targets filled with a marker colour each frame (the eyes handed over must hold none of it)
     {"room-fsr-ratios-real", "FSR 67%, the room at 4.02 (accset5's), marker colour outside the drawn eye, acc_cut_uv_rewrite on"},
     {"room-fsr-ratios-real-nouv", "FSR 67%, the room at 4.02, marker colour outside the drawn eye, acc_cut_uv_rewrite off"},
     // ACC's mirror at its lowest quality: its View drawn on alternate frames into the eye depth and left bound in the
-    // pixel stage while the main view's depth-only prepass runs (accset5 launch 1 step 3), with acc_mirror_stale_view on
+    // pixel stage while the main view's depth-only prepass runs, with acc_mirror_stale_view on
     // and off
     {"mirror-stale", "a mirror View on alternate frames left in the pixel stage over the prepass, acc_mirror_stale_view on"},
     {"mirror-stale-nofix", "a mirror View on alternate frames left in the pixel stage over the prepass, acc_mirror_stale_view off"},
@@ -302,7 +306,7 @@ int run_variant(const std::string& name, bool fixesOff) {
     const bool noGapFinal = name == "taa-no-gap" || name == "room-taa",
                room = name.rfind("room-", 0) == 0 && name.find("-noroom") == std::string::npos;
     float peripheryW = 128, peripheryH = 96, focusW = 78, focusH = 60;
-    const bool realRoom = name.find("-real") != std::string::npos;  // (accset5's room 4.02 at FSR's 67%)
+    const bool realRoom = name.find("-real") != std::string::npos;  // (a test run's room 4.02 at FSR's 67%)
     if (realRoom) {
         focusW = 246;
         focusH = 184;
@@ -411,7 +415,7 @@ int run_variant(const std::string& name, bool fixesOff) {
         std::printf("SETUP api_focus_start failed\n");
         return 3;
     }
-    // ACC's own way (2026-12-02 06:59:43): its first OpenXR session ends and another starts; the trace stays on (it went
+    // ACC's own way: its first OpenXR session ends and another starts; the trace stays on (it went
     // off for the whole second session of the real run, its keys cleared at the first session's end)
     acc::api_focus_stop();
     const bool keptAfterStop = acc::focus_trace::wanted_for_test();
@@ -1087,11 +1091,38 @@ struct ChildRun {
     int exit = -1;
     std::string out;
 };
+// The environment block for one child: the parent's, with TEMP, TMP and SIM_QVFR_LOG in a folder of the child's own, so
+// children running side by side never share a settings folder or a log.
+std::vector<wchar_t> child_environment(const std::wstring& folder) {
+    std::vector<wchar_t> block;
+    const auto add = [&block](const std::wstring& entry) { block.insert(block.end(), entry.c_str(), entry.c_str() + entry.size() + 1); };
+    if (wchar_t* env = GetEnvironmentStringsW()) {
+        for (const wchar_t* e = env; *e; e += std::wcslen(e) + 1) {
+            const std::wstring entry(e);
+            if (_wcsnicmp(e, L"TEMP=", 5) != 0 && _wcsnicmp(e, L"TMP=", 4) != 0 && _wcsnicmp(e, L"SIM_QVFR_LOG=", 13) != 0)
+                add(entry);
+        }
+        FreeEnvironmentStringsW(env);
+    }
+    add(L"TEMP=" + folder);
+    add(L"TMP=" + folder);
+    add(L"SIM_QVFR_LOG=" + folder + L"\\test.log");
+    block.push_back(0);
+    return block;
+}
+
 ChildRun run_child(const char* variant, bool fixesOff) {
     ChildRun r;
     char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     std::string cmd = std::string("\"") + exe + "\" acc_settings_variants_test " + variant + (fixesOff ? " off" : "");
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::string leaf = std::string("child-") + variant + (fixesOff ? "-off" : "");
+    const std::filesystem::path folder = std::filesystem::path(tmp) / std::wstring(leaf.begin(), leaf.end());
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    std::vector<wchar_t> environment = child_environment(folder.wstring());
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
     HANDLE readPipe = nullptr, writePipe = nullptr;
     if (!CreatePipe(&readPipe, &writePipe, &sa, 0))
@@ -1106,7 +1137,8 @@ ChildRun run_child(const char* variant, bool fixesOff) {
     PROCESS_INFORMATION pi = {};
     std::vector<char> line(cmd.begin(), cmd.end());
     line.push_back(0);
-    if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT, environment.data(), nullptr,
+                        &si, &pi)) {
         CloseHandle(readPipe);
         CloseHandle(writePipe);
         return r;
@@ -1124,6 +1156,7 @@ ChildRun run_child(const char* variant, bool fixesOff) {
     r.exit = static_cast<int>(code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    std::filesystem::remove_all(folder, ec);
     return r;
 }
 
@@ -1145,6 +1178,40 @@ std::vector<std::string> lines_with(const std::string& text, const char* prefix)
     return out;
 }
 
+// Every child run the checks below read, started side by side before them, a few at a time (each is a WARP device that
+// runs several threads itself): the test then takes about as long as its slowest few children, not all of them in a row.
+std::map<std::string, ChildRun> prefetched;
+std::string run_key(const std::string& variant, bool off) { return variant + (off ? "|off" : "|on"); }
+void prefetch_children() {
+    std::vector<std::pair<std::string, bool>> jobs;
+    for (const Variant& v : kVariants) {
+        jobs.emplace_back(v.name, false);
+        if (fixed_of(v.name))
+            jobs.emplace_back(v.name, true);
+        if (std::strncmp(v.name, "room-", 5) == 0)
+            jobs.emplace_back(std::string(v.name) + "-noroom", false);
+    }
+    jobs.emplace_back("room-fsr-ratios-nodiag", false);
+    std::vector<ChildRun> results(jobs.size());
+    std::atomic<size_t> next{0};
+    const unsigned width = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 6u);
+    std::printf("     %zu child runs, %u side by side\n", jobs.size(), width);
+    std::vector<std::thread> workers;
+    for (unsigned w = 0; w < width; ++w)
+        workers.emplace_back([&] {
+            for (size_t i = next++; i < jobs.size(); i = next++)
+                results[i] = run_child(jobs[i].first.c_str(), jobs[i].second);
+        });
+    for (std::thread& t : workers)
+        t.join();
+    for (size_t i = 0; i < jobs.size(); ++i)
+        prefetched[run_key(jobs[i].first, jobs[i].second)] = std::move(results[i]);
+}
+ChildRun child(const std::string& variant, bool off) {
+    const auto found = prefetched.find(run_key(variant, off));
+    return found != prefetched.end() ? found->second : run_child(variant.c_str(), off);
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
@@ -1160,6 +1227,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     v.kind == pc::ViewKind::kEye ? "TAKEN FOR AN EYE" : v.kind == pc::ViewKind::kAdopt ? "ADOPTED AS THE EYE PAIR" : "not an eye",
                     v.v.failed, v.v.refusal.test, v.v.refusal.wanted.c_str(), v.v.refusal.got.c_str());
     }
+    prefetch_children();
     std::printf("\n| variant | fixes | steps claimed | steps missed | replayed roles agree |\n|---|---|---|---|---|\n");
     std::string details;
     double mirrorFix[3] = {-1, 0, 0}, mirrorNoFix[3] = {-1, 0, 0};  // focus mean, prepass, base (the last frame)
@@ -1169,7 +1237,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             if (off && !fx)
                 continue;
             const std::string tag = std::string(v.name) + (fx ? (off ? " (fixes off)" : " (fixes on)") : "");
-            const ChildRun r = run_child(v.name, off);
+            const ChildRun r = child(v.name, off);
             const std::vector<std::string> claimed = lines_with(r.out, "CLAIMED "), missed = lines_with(r.out, "MISSED "),
                                            agree = lines_with(r.out, "AGREE "), ledgerLine = lines_with(r.out, "LEDGER");
             int a = 0, c = -1;
@@ -1247,7 +1315,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                       tag + ": the atlas's four views hold an image (" + (views.empty() ? std::string("not read") : views[0]) + ")");
                 // the eyes the same picture as without the room (the cut and FSR's upscale keep the eye whole): a 16 x 12
                 // grid of each eye cell, against the variant run without the room
-                const ChildRun ref = run_child((std::string(v.name) + "-noroom").c_str(), false);
+                const ChildRun ref = child(std::string(v.name) + "-noroom", false);
                 bool nouvDiffers = false;
                 for (int eye = 0; eye < 2; ++eye) {
                     const std::string key = "ATLASGRID" + std::to_string(eye);
@@ -1279,7 +1347,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     check(nouvDiffers, tag + ": without acc_cut_uv_rewrite an eye differs from the run without the room (the "
                                              "rig shows the break it fixes)");
             }
-            // phase 7: FSR at accset5's room: no marker pixel in the eyes with the rewrite, some without it
+            // phase 7: FSR at a test run's room: no marker pixel in the eyes with the rewrite, some without it
             if (std::strstr(v.name, "-real") && !off) {
                 const std::vector<std::string> m0 = lines_with(r.out, "ATLASMARKER0 "), m1 = lines_with(r.out, "ATLASMARKER1 ");
                 const unsigned a0 = m0.empty() ? 99999u : static_cast<unsigned>(std::atoi(m0[0].c_str())),
@@ -1294,7 +1362,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             }
             // phase 7 (P2): the same run with every diagnostic off gives the same picture bit for bit
             if (std::strcmp(v.name, "room-fsr-ratios") == 0 && !off) {
-                const ChildRun quiet = run_child("room-fsr-ratios-nodiag", false);
+                const ChildRun quiet = child("room-fsr-ratios-nodiag", false);
                 bool same = true;
                 std::string hashes;
                 for (int k = 0; k < 4; ++k) {

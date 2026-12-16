@@ -599,8 +599,8 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         ++w1Since_.outside;
         return;
     }
-    mask_before_draw(context);  // (0.9.4: once per eye pass, at its first depth-tested scene draw; the state put back)
-    // (0.9.6: timed only with ac_checks: a player's launch has no timers per draw)
+    mask_before_draw(context);  // (0.9.5: once per eye pass, at its first depth-tested scene draw; the state put back)
+    // (0.9.7: timed only with ac_checks: a player's launch has no timers per draw)
     const bool timed = settings_.checks;
     LARGE_INTEGER t0 = {};
     if (timed)
@@ -809,7 +809,7 @@ bool W0::on_draw_replace(void* c, int32_t entry, const SqvfrDrawCall* call) {
     if (!w1Draw_ || !w1Saved_.instanced || !call)
         return false;
     auto* context = static_cast<ID3D11DeviceContext*>(c);
-    // (0.9.6: timed only with ac_checks: a player's launch has no timers per draw)
+    // (0.9.7: timed only with ac_checks: a player's launch has no timers per draw)
     const bool timed = settings_.checks;
     LARGE_INTEGER t0 = {};
     if (timed)
@@ -841,7 +841,7 @@ bool W0::on_draw_replace(void* c, int32_t entry, const SqvfrDrawCall* call) {
 }
 
 void W0::w1_after(ID3D11DeviceContext* context) {
-    // (0.9.6: timed only with ac_checks: a player's launch has no timers per draw)
+    // (0.9.7: timed only with ac_checks: a player's launch has no timers per draw)
     const bool timed = settings_.checks;
     LARGE_INTEGER t0 = {};
     if (timed)
@@ -894,7 +894,7 @@ void W0::w1_scene_end(ID3D11DeviceContext* context) {
         return;
     if (w2Settings_.on) {
         w2_snapshot(context, e);  // (W2: the room holds the focus view: W1's same-camera compare doesn't apply)
-        fgen_scene_end(context, e);  // (0.9.7: frame generation's inputs, the depth complete)
+        fgen_scene_end(context, e);  // (0.9.8: frame generation's inputs, the depth complete)
     }
     else if (w1CompareFrame_ && (e == 0 || e == 1))
         w1_compare(context, e);

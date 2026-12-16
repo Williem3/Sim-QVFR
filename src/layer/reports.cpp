@@ -65,7 +65,7 @@ XrResult XRAPI_CALL timedLocateViewsBelow(XrSession session, const XrViewLocateI
 // The display period ACE's frames are measured against, from xrWaitFrame's predicted one: the shortest over the
 // last one or two runs of kCpuReportFrames waits. Varjo's runtime gives ACE a doubled period (22.2 ms at 90 Hz)
 // for a few seconds when frames run late, and back; taking that as the budget hid those frames from the late
-// count and gave the overlay and the optimizer twice the budget (2026-11-09 report: 81 fps, "2.8% late",
+// count and gave the overlay and the optimizer twice the budget (81 fps, "2.8% late",
 // "Neither").
 XrDuration pacing_waited(XrDuration predicted) {
     if (predicted <= 0)
@@ -246,7 +246,7 @@ struct VramLatest {
 } vramLatest;
 
 // The driver's clocks read on a thread of the watch's own, once a second: an NVAPI read took up to 10 ms on the game's
-// thread (framegen7's log; a hitch every 300th frame, every 30th in framegen5-6). Its sums under `mutex`, taken by
+// thread (a test run's log; a hitch every 300th frame, every 30th in framegen5-6). Its sums under `mutex`, taken by
 // report_gpu_watch; started at the first frame, stopped with the session (gpu_watch_stop).
 struct ClockWatch {
     std::mutex mutex;

@@ -95,7 +95,7 @@ void uv_scale(float share, unsigned w, unsigned h, float (&out)[4]) {
 }
 
 void region_checks() {
-    // The values the 2026-11-08 10:42 run logged at full size: 0.0015 0.0020 (1/646, 1/506), offsets 0.
+    // The values a run logged at full size: 0.0015 0.0020 (1/646, 1/506), offsets 0.
     float full[4], half[4], forty[4];
     uv_scale(1, kW, kH, full);
     uv_scale(0.5f, kW, kH, half);
@@ -137,7 +137,7 @@ void region_checks() {
     r = lmu::yebis_pass_region(whole540, 1.2, 1);
     check(r.width == 646, "pass region: a share over 1 stops at the region");
 
-    // MVR side by side (the 2026-11-08 runs: 3228x1266 targets, glare 1291x506): eye passes 1614x633 at YEBIS scale 0.5,
+    // MVR side by side (the 3228x1266 targets, glare 1291x506): eye passes 1614x633 at YEBIS scale 0.5,
     // focus passes 1514x1266 at 1.0 (the one scale that covers them). A view's glare is its own width and height's share
     // of the target, as YEBIS samples the glare at the scene's UV, not YEBIS's scale.
     float full1291[4];
@@ -196,7 +196,7 @@ void dds_checks(ID3D11Device* device) {
 }
 
 void share_checks(ID3D11Device* device, ID3D11DeviceContext* context) {
-    // An eye like the cropped one of the 2026-11-08 runs (wide, short), a 25% x 64% box off-centre on the gaze.
+    // An eye like the cropped one of test runs (wide, short), a 25% x 64% box off-centre on the gaze.
     const double l = -1.402, r = 1.213, d = -0.437, u = 0.415;
     float eye[16], focus[16];
     lmu_projection(l, r, d, u, eye);

@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.5: the jitter-follow probe (mod_jitter_logic.h says what it answers). Log only: inside its
+// Assetto Corsa's mod, 0.9.6: the jitter-follow probe (mod_jitter_logic.h says what it answers). Log only: inside its
 // window the located FOV moves by a sub-pixel offset (the picture with it, if the game follows); its GPU work is a copy of
 // cbCamera per eye into a staging buffer of its own. Built with the SDK alone.
 #include "mod_w0.h"
@@ -166,7 +166,7 @@ void W0::jitter_frame_begin(ID3D11DeviceContext* context) {
         const JitterResult r = jitter_judge(copy, tol);
         if (host_ && host_->log) {
             host_->log(SQVFR_LOG_INFO, jitter_text(r, kJitterFrames).c_str());
-            // 0.9.8: the window's samples, once, so the log answers the question whatever the summary says.
+            // 0.9.9: the window's samples, once, so the log answers the question whatever the summary says.
             for (const std::string& line : jitter_dump(copy, r, tol, w, h))
                 host_->log(SQVFR_LOG_INFO, line.c_str());
         }

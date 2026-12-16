@@ -29,15 +29,25 @@ bool ace_fingerprints_closed();
 // those is a list's table 18 taken as the bindless range. Lock-free (SetGraphicsRootDescriptorTable(18) asks).
 bool ace_fingerprint_scene_root(ID3D12RootSignature* root);
 // Before a pass of `kind` (replay_probe.cpp pso_kind) is captured or patched with `root` bound: pass_layout for that
-// pair (checked once). False: the gate is closed (this one, or another, failed): the caller leaves the call as ACE
-// made it.
+// pair (checked once). False: the gate is closed (this one, or another, failed) or the kind is quarantined: the caller
+// leaves the call as ACE made it.
 bool ace_fingerprint_pass(int kind, ID3D12RootSignature* root);
+// As ace_fingerprint_pass, for a kind labelled from the pipeline's name earlier (cached by its address). On a mismatch,
+// `name_kind(ctx)` reads the pipeline's name again: when it no longer names `kind` (the game made another pipeline at
+// a freed one's address), that is no failure: `kind` becomes the name's kind, which is checked instead.
+bool ace_fingerprint_pass_labelled(int& kind, ID3D12RootSignature* root, int (*name_kind)(void* ctx), void* ctx);
+// Both above: a mismatch quarantines the pass kind for the session (fingerprint.h pass_optional): an optional kind is
+// refused (its step left as ACE made it) with the gate still open; a must-have kind fails pass_layout.
+// A pipeline labelled `kind` for the first time (a reload makes new ones): a quarantined kind is checked again.
+void ace_fingerprint_pass_new_pipeline(int kind);
 // pass_constants (replay_const_dump.cpp): ACE's pass constants read back from the first stereo scene list, `ok` when
 // they are in the row layout in use (`why`: what was checked, and what didn't match).
 void ace_fingerprint_pass_constants(bool ok, const std::string& why);
 // A diagnostic: `root`'s layout as read at its creation (each parameter's kind; a table's ranges: type, count, register,
 // space), logged with `label`. Nothing when it was made before the hook.
 void ace_fingerprint_log_root(ID3D12RootSignature* root, const char* label);
+// The same layout as text (" [0] CBV [1] CBV ..."); "" when it was made before the hook.
+std::string ace_fingerprint_root_text(ID3D12RootSignature* root);
 // Once a frame from the replay's frame end, frames since its start: scene_root_signature not seen within a while fails.
 void ace_fingerprints_frame_end(uint64_t framesSinceStart);
 // True once after the gate closed while running (the layer's notice, from its frame thread).
@@ -47,5 +57,12 @@ bool ace_fingerprints_take_notice();
 void ace_fingerprints_reset_for_tests(bool verified, int forced = -1);
 // Offline tests: the gate open (the replay tests' WARP lists recorded as ACE's would be).
 void ace_fingerprints_open_for_tests();
+// Offline tests: whether the last failure recorded would have been remembered for an unverified exe.
+bool ace_fingerprints_last_failure_remembered_for_tests();
+// Offline tests: the stored failure as loaded at a start (fingerprint.h format_memory's line; "" for none), and the
+// pass kind [experiment] ace_fingerprint_quarantine names (0 none). Call after ace_fingerprints_reset_for_tests.
+void ace_fingerprints_set_memory_for_tests(const wchar_t* line, int forcedPass = 0);
+// Offline tests: the stored failure the gate would write now ("" for none).
+std::wstring ace_fingerprints_memory_for_tests();
 
 }  // namespace simqvfr

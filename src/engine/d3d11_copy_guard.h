@@ -1,6 +1,6 @@
 // CopySubresourceRegion with its bounds checked: a source box past the source's size, or a region past the
 // destination's, is undefined behaviour in D3D11 (no runtime check without the debug layer), and on NVIDIA it can fault
-// the GPU and remove the device. 2026-11-28: ACC at 300% focus density copied a 3114x2500 box out of its focus views'
+// the GPU and remove the device. ACC at 300% focus density copied a 3114x2500 box out of its focus views'
 // 3080x1248 drawn-size image on the first composed frame (our DLSS hadn't run yet) and lost the device; at 250% the
 // same overrun went unnoticed. Every copy of ours goes through copy_region: a copy out of bounds is skipped and logged
 // (once per call site) instead of reaching the GPU.

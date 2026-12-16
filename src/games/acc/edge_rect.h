@@ -1,4 +1,4 @@
-// acc_cut_uv_rewrite's eye rectangle (api_focus.cpp's cut_edge_rect), as pure maths: a rectangle of the eye at a level
+// acc_cut_uv_rewrite's eye rectangle (api_focus/eye_params.cpp's cut_edge_rect), as pure maths: a rectangle of the eye at a level
 // of the targets (min x, min y, max x, max y), normalised by the targets at that level or in pixels, each edge within
 // kEdgeSlack px of the eye's own edge, mapped to the cut's edges with the same offsets. `quick` (accprof2's
 // acc_rt_room_inputs_once) refuses at once what no scale can take; tests/acc_edge_rect_test.cpp checks it never changes

@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.4: the frame generation probe's pure parts (tests/ac_fg_probe_test.cpp runs them alone). Built
+// Assetto Corsa's mod, 0.9.5: the frame generation probe's pure parts (tests/ac_fg_probe_test.cpp runs them alone). Built
 // with the SDK alone. The probe (`ac_fg_probe`, ini only, a developer's; off by default) draws nothing and changes nothing
 // the game draws: over a window of driving frames it answers whether frame generation's motion vectors can be built for
 // this game as Le Mans Ultimate's are (from the cameras and the per-object world matrices):

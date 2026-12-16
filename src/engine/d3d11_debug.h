@@ -1,7 +1,7 @@
 // Direct3D's debug layer on a game's D3D11 device (development diagnostics): D3D11CreateDevice(AndSwapChain) detoured
 // from the layer's instance creation until the game makes its device, the debug flag added (d3d11_3SDKLayers.dll, the
 // Windows "Graphics Tools" feature), and the layer's errors, corruption and warnings written to the log, each kind a
-// few times. Off by default: the debug layer costs frame time. 2026-11-28: ACC lost its device within 50 ms of the first
+// few times. Off by default: the debug layer costs frame time. ACC lost its device within 50 ms of the first
 // composed frame at 300% focus density, an instant GPU fault no CPU stack names.
 #pragma once
 

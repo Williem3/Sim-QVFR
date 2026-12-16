@@ -27,6 +27,7 @@
 #include "quad/color_grade.h"
 #include "quad/compositor.h"
 #include "quad/d3d11_compositor.h"
+#include "quad/fixed_output.h"
 #include "quad/focus_offset.h"
 #include "quad/regulator_settings.h"
 #include "quad/focus_outline.h"
@@ -109,6 +110,16 @@ struct Experiment {
     // feather in alpha), so the runtime samples the focus views at their own density (V4D3D11::focusChain).
     // 2: the focus views as two quad layers instead, one per eye (SteamVR misplaced and warped the projection layer).
     int focusLayer = 0;
+    // [experiment] focus_layer_wmr=1: focus_layer kept on Windows Mixed Reality (a test). By default (0) it falls back to
+    // the composed picture there for the session (focus_layer_for_runtime): WMR shows a projection view smaller than
+    // its recommended size black, and focus_layer submits the game's periphery at its own, smaller size.
+    bool focusLayerWmr = false;
+    // [experiment] wmr_fixed_output (quad/fixed_output.h): unset auto, 0 off, 1 on. fixedOutput: what this session
+    // runs, decided at xrCreateSession (auto: on for Windows Mixed Reality only; never with focus_layer): the output
+    // chain at exactly the runtime's recommended eye size, every projection view the whole of it, the game's frames on
+    // that chain from its first (ACE's API path).
+    int wmrFixedOutputSetting = kFixedOutputAuto;
+    bool fixedOutput = false;
     // focus_layer (not native quad views): the focus layer's outer edge, as a share of the box (the feather's units),
     // that fades out to nothing over the periphery's own colour ([experiment] focus_layer_edge, percent, default 3;
     // 0: a hard opaque edge, round 2's). Hides a hard line and the runtime's colour fringe at the layer's edge.
@@ -117,9 +128,9 @@ struct Experiment {
     // UNPREMULTIPLIED flag; a runtime ignoring it shows a bright, hazy ring), 1 premultiplied in linear light (a runtime
     // blending sRGB-encoded values shows a pale ring), 2 premultiplied in sRGB-encoded values (exact for a runtime that
     // blends encoded values and ignores the flag). Live: Ctrl+Alt+A cycles it (views4_submit), a log line each time.
-    // 7: clean on Pimax (blends sRGB-encoded values, ignores the unpremultiplied flag; run 8), 8: its linear twin, clean
-    // on SteamVR (blends in linear light as OpenXR says; 2026-12-09). Unset in the ini: chosen by the runtime at
-    // xrCreateSession (focusLayerAlphaAuto; focus_layer_alpha_for_runtime).
+    // 7: for Pimax (blends sRGB-encoded values, ignores the unpremultiplied flag), 8: its linear twin, for SteamVR (blends
+    // in linear light as OpenXR says). Unset in the ini: chosen by the runtime at xrCreateSession (focusLayerAlphaAuto;
+    // focus_layer_alpha_for_runtime). (recon: focus-layer/alpha-per-runtime)
     std::atomic<int> focusLayerAlpha = 8;
     bool focusLayerAlphaAuto = true;
     bool focusLayerTrace = false;
@@ -131,7 +142,7 @@ struct Experiment {
     bool focusLayerTurned = false;
     // [experiment] focus_layer_even_rows (default 1): the periphery layer's rect an even number of rows (an odd height
     // loses its bottom row and the down tangent moves up by that row): with ACE's odd 833 rows a Pimax showed a step and
-    // a wobble at the focus layer's edge (Willie's T4 run, 2026-12-09), gone at 832.
+    // a wobble at the focus layer's edge (Willie's T4 run), gone at 832.
     bool focusLayerEvenRows = true;  // [experiment] focus_layer_trace=1: the wobble trace at the 600th frame (views4_submit)
     // focus_layer_alpha as the ini last gave it (-1 unset; live_apply on the ini worker): a live change of the key (the
     // headset menu's Focus layer edge) applies, a Ctrl+Alt+A pick holds until the key itself changes.
@@ -159,6 +170,8 @@ struct Experiment {
     UINT replayFocusPercent = 20;          // replay_focus_percent: the focus box, % of each eye's extent (half extent in NDC)
     UINT replayFocusScalePercent = 200;    // replay_focus_scale_percent: focus pixels per eye pixel, in %
     bool replayEyeCapture = false;         // replay_eye_capture=1 (diagnostic): PNGs after each live periphery change
+    bool reportImages = false;  // report_images=1 (diagnostic, ACE's API path): small PNGs of composed frames
+                                // 600, 1800, 3600 for the report zip (quad/report_images.h)
     int replayDlssEyePreset = 0;           // replay_dlss_eye_preset=F|K|M..: the eyes' (periphery's) NGX preset (empty: ACE's)
     int replayDlssFocusPreset = 0;         // replay_dlss_focus_preset: our focus features' (empty: ACE's)
     int replayDlssFocusScale = 100;        // [dlss] focus_scale: the focus views' DLSS mode on the API path (launch)
@@ -244,13 +257,16 @@ struct Experiment {
     // replay_compose=1 (with replay_probe=3 and replay_post): ACE's two eyes composed with the replay probe's focus
     // images (P3, the API-level path), at native size, through the views4 compositor and output chain.
     bool replayCompose = false;
-    // ACE's QVFR is the API path (2026-11-14): mode=views4 (what the launcher writes for QVFR) runs ACE's own two eyes
+    // ACE's QVFR is the API path: mode=views4 (what the launcher writes for QVFR) runs ACE's own two eyes
     // with the focus views replayed at the D3D12 level, no game code hooked; the replay_* keys default to that set. Its
     // fingerprints (games/ace/fingerprint.h) decide whether it runs on this build of ACE.
     bool apiPath = false;
     // ACE's QVFR asked for, but one of its fingerprints failed at the start (games/ace/fingerprint_gate.h): mode=off, the
     // headset's notice says why.
     bool aceFingerprintOff = false;
+    // views4 asked for, but the game's QVFR start refused it (qvfr_refused_at_start): the game renders as without
+    // Sim-QVFR, so it is offered the native eye, not eye_scale's.
+    bool qvfrOffAtStart = false;
     // QVFR runs on the game's own path below the layer (ACE's API path, the SCS games' D3D11 corner; GameAdapter::own_qvfr)
     // with the layer at mode=off: the reports say QVFR, and the CPU settings apply.
     bool ownQvfr = false;
@@ -273,7 +289,7 @@ struct Experiment {
     float borderColor[4] = {0, 1, 0, 1};   // debug outline colour (linear RGBA): debug_border_color green|magenta|teal
     std::atomic<bool> gaze = true;         // quad: the focus box follows XR_EXT_eye_gaze_interaction
     // [quad] gaze_thread: the gaze is looked up on the layer's own thread, not inside ACE's xrLocateViews
-    // (a lookup took ~1.5 ms of ACE's render thread every frame on the Pimax runtime, 2026-11-03).
+    // (a lookup took ~1.5 ms of ACE's render thread every frame on the Pimax runtime).
     bool gazeThread = true;
     int gazePollHz = 250;
     // [experiment] gaze_trace=1 (diagnostic, gaze_trace.cpp): every gaze lookup and every frame's gaze pick written to
@@ -399,7 +415,7 @@ struct Gaze {
     uint64_t appSyncs = 0;
     // Attached alone: when the gaze thread last synced the set, and the settings menu (qpc_now; 0: never). The menu
     // reads its controllers from the thread's sync while it is recent; it syncs at most every kMenuSyncMs itself (a
-    // runtime call of ~0.45 ms on the game's thread with Pimax's runtime, 2026-11-16, when it ran every frame).
+    // runtime call of ~0.45 ms on the game's thread with Pimax's runtime, when it ran every frame).
     int64_t threadSyncQpc = 0, menuSyncQpc = 0;
     XrSpace space = XR_NULL_HANDLE;
     XrVector3f direction{0, 0, -1};  // last tracked gaze, in the space ACE locates its views in
@@ -432,7 +448,7 @@ struct Gaze {
 // space for the eyes-to-head transforms. The gaze is looked up in the space a call locates in and held there
 // (steady_gaze), so taking it from both mixed two frames: the gaze thread's result from one space was used
 // for the other, and the box jumped by the head's turn whenever the two came apart (every few seconds,
-// whatever the dead-zone; 2026-11-04). The gaze now follows only the calls in a scene space while there
+// whatever the dead-zone). The gaze now follows only the calls in a scene space while there
 // are any; a game that locates only in VIEW space still gets its gaze there.
 struct HeadSpaces {
     std::mutex mutex;
@@ -533,7 +549,7 @@ struct OutputDensity {
     double vramCap = 0;     // the scale the video memory left allows (output_vram_scale), 0 none: a lower cap
     uint32_t eyeW = 0, eyeH = 0;  // the chain's eye, pixels
     // Each eye a slice of its own (the chain two slices of eyeW x eyeH) instead of side by side: two native eyes don't
-    // fit across the runtime's largest image (Varjo; output_eyes_in_slices). The D3D11 chain only.
+    // fit across the runtime's largest swapchain image (output_eyes_in_slices). The D3D11 chain only.
     bool slices = false;
     double logged = 0;      // the scale last logged
 };
@@ -544,7 +560,8 @@ struct OutputDensity {
 struct Quad {
     std::mutex mutex;
     uint32_t nativeW = 0, nativeH = 0;      // runtime's recommended eye size (before eye_scale)
-    uint32_t maxW = 0, maxH = 0;            // the runtime's largest eye image (output_density_cap)
+    uint32_t maxW = 0, maxH = 0;            // the runtime's largest image rect, per view (output_density_cap)
+    uint32_t maxSwapW = 0, maxSwapH = 0;    // the runtime's largest swapchain image, 0 unknown (output_density_cap)
     uint32_t reportedW = 0, reportedH = 0;  // what ACE was offered
     XrSwapchain appChain = XR_NULL_HANDLE;  // ACE's double-wide colour swapchain
     uint32_t appW = 0, appH = 0;
@@ -652,6 +669,17 @@ struct Quad {
     std::vector<FgEyes> fgEyes;
     uint32_t fgLast = UINT32_MAX, fgSubmitted = UINT32_MAX;
     uint64_t fgSubmittedFrame = 0;
+    // wmr fixed output (experiment.fixedOutput; layer/fixed_output.cpp). v4Upscaled: this frame the game's eyes went into
+    // our chain enlarged (nothing composed), for views4_submit; fixedGameRect: the game's eye rects as it last submitted
+    // them (0 wide: none yet, its image's halves); fixedDrawn: the rects that upscale drew; fixedLast: what last went out
+    // on our chain, resubmitted on a frame nothing was drawn into it; fixedWhy: why this frame wasn't composed (the log).
+    // The counts go to the log when the chain or the session ends.
+    bool v4Upscaled = false, fixedLastValid = false;
+    XrRect2Di fixedGameRect[2] = {};
+    XrRect2Di fixedDrawn[2] = {};
+    XrCompositionLayerProjectionView fixedLast[2] = {};
+    const char* fixedWhy = nullptr;
+    uint64_t fixedUpscaled = 0, fixedResubmitted = 0, fixedGameChain = 0;
 };
 
 // views4 composition for a D3D11 game (experiment.views4ComposeD3D11; ACC): its eye swapchains each hold its whole
@@ -1062,7 +1090,7 @@ struct NativeQuad {
     std::atomic<float> regionShareX = 0, regionShareY = 0;
     // The gaze as the runtime's foveated rendering has it (foveated): the direction through the middle of its views 2-3
     // in the space and at the time of the last quad xrLocateViews, a fallback for the eye gaze extension (on Pimax's
-    // runtime it can give no samples while the runtime's own foveation tracks: 2026-11-09). Under gazeMutex.
+    // runtime it can give no samples while the runtime's own foveation tracks). Under gazeMutex.
     std::mutex gazeMutex;
     XrVector3f gaze{0, 0, -1};
     XrSpace gazeSpace = XR_NULL_HANDLE;

@@ -5,7 +5,7 @@
 //
 //   sim_qvfr_tests lmu_glow_trail_check <folder with nvngx_dlss.dll> [frames]
 //
-// The headset report (2026-11-28): Low and High leave a trail with the livery's colour behind other cars' tyres; Off
+// The headset report: Low and High leave a trail with the livery's colour behind other cars' tyres; Off
 // none. Per case: the trail (behind the car's rear, the road it uncovered: how far the output is from the road as drawn,
 // in percent of the livery's contrast with the road), the same on road the car never covered (DLAA's own error there),
 // the car's own error (its livery against how it is drawn) and the tail lights' bloom kept (100% a light drawn steadily).

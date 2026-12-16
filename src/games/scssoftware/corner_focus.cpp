@@ -14,7 +14,7 @@ namespace scs {
 namespace detail {
 
 // Twins and twin views no draw has used for kEvictFrames frames, let go: the game made new targets (a menu, a loading
-// pause: ETS2 2026-11-15, 11 twins and 112 MB grew to 33 and 337 MB), and a twin view holds the game's old texture
+// pause: ETS2 11 twins and 112 MB grew to 33 and 337 MB), and a twin view holds the game's old texture
 // alive with it. Used ones are touched every frame (twin_of, twin_view, mark_bound_written).
 void evict_unused() {
     const uint64_t now = g.stats.frames;
@@ -366,7 +366,7 @@ void replay(UINT vertices, UINT start) {
     ++g.replays;
 }
 
-// A draw focus_draw had no twin for, onto the headset's image (ATS's UI panels, 2026-11-18: cut out of the focus box),
+// A draw focus_draw had no twin for, onto the headset's image (ATS's UI panels, cut out of the focus box),
 // drawn again with the game's own shader for the focus view: the focus view's clip position is the eye's through the box
 // remap (x' = a x + b w, y' = c y + d w), an affine map of the eye's screen, so a viewport scaled and moved by it draws
 // the eye's clip positions where the focus view's would land; the scissor keeps it to the focus region.
@@ -498,7 +498,7 @@ void focus_draw() {
 // A pixel shader that reads the lit image and the G-buffer at its own pixel through the eye's projected position: its
 // twin reads them at SV_Position (dxbc::add_own_pixel_loads), the same texel in the eye view and the focus region's in
 // the focus view (the eye's corner before: ATS's regulatory signs a mosaic in the box at the periphery's resolution,
-// RenderDoc 2026-11-22). Only while every eye-sized input is full size: SV_Position addresses the targets' own pixels,
+// RenderDoc ). Only while every eye-sized input is full size: SV_Position addresses the targets' own pixels,
 // not a half-size texture's. Put back after the draw (on_draw_after).
 void own_pixel_loads() {
     if (!g.ownPixelLoads || g.gamePs)

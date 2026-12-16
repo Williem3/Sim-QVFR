@@ -1,4 +1,4 @@
-// Assetto Corsa's mod 0.9.6, the draw path's last-lookup memo (src/games/ac/mod_draw_memo.h) beside ps_info and vs_info:
+// Assetto Corsa's mod 0.9.7, the draw path's last-lookup memo (src/games/ac/mod_draw_memo.h) beside ps_info and vs_info:
 // the same shader again answers from it, another shader (a shader changed between draws) never does, and once its
 // cache is cleared (the service made new shaders, a session's end: an address may hold a new object) it answers nothing
 // until the cache answered again. The draw path's behaviour (the A/B switch, the forced refusal, a session restart) is

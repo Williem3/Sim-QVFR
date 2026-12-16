@@ -221,7 +221,7 @@ public:
     // (only where the session started with ac_w4 1: the observer it needs goes in at the session's start). -1: as is.
     void w4_set_live(int on);
 
-    // ---- 0.9.4: the focus mask (mod_mask.cpp, mod_mask_logic.h), the gate's lines and the cost (mod_gate.cpp) ----
+    // ---- 0.9.5: the focus mask (mod_mask.cpp, mod_mask_logic.h), the gate's lines and the cost (mod_gate.cpp) ----
     // The core's threads (qvfr_set_focus_mask, at launch and live): the shape, the margin, on or off.
     void mask_set(bool on, const SqvfrFocusArea& area, int32_t marginTexels);
     // ... and the part of the box the headset shows (qvfr_set_focus_visible), folded into the area asked for.
@@ -233,12 +233,12 @@ public:
     // [experiment] qvfr_off_test=N: from N s on, QVFR passes through for the rest of the session (as a give-up).
     void off_test_running();
 
-    // ---- 0.9.4: the frame generation probe (mod_fg_probe.cpp, mod_fg_probe_logic.h; ac_fg_probe, off by default) ----
+    // ---- 0.9.5: the frame generation probe (mod_fg_probe.cpp, mod_fg_probe_logic.h; ac_fg_probe, off by default) ----
     void configure_fg(bool on) { fgOn_ = on; }
     bool fg_on() const { return fgOn_; }
     // The thread an OpenXR entry came on (any thread): 0 the frame's end (frame_end), 1 a locate (qvfr_note_views).
     void fg_thread(int which);
-    // ---- 0.9.5: the jitter-follow probe (mod_jitter.cpp, mod_jitter_logic.h; ac_jitter_probe, off by default) ----
+    // ---- 0.9.6: the jitter-follow probe (mod_jitter.cpp, mod_jitter_logic.h; ac_jitter_probe, off by default) ----
     void configure_jitter(bool on) { jitterOn_ = on; }
     bool jitter_on() const { return jitterOn_; }
     // qvfr_jitter_views (the core's locate thread): inside the window, the located FOV moved by the phase's offset.
@@ -247,14 +247,14 @@ public:
     void on_update(void* resource, const void* box, const void* data);
     void on_unmap(void* resource);
 
-    // ---- 0.9.7: frame generation's inputs (mod_fgen.cpp, mod_fgen_logic.h, mod_fgen_draw.h; ac_framegen, off) ----
+    // ---- 0.9.8: frame generation's inputs (mod_fgen.cpp, mod_fgen_logic.h, mod_fgen_draw.h; ac_framegen, off) ----
     // The settings and what the core offers (sqvfr::framegen_wanted, sqvfr::vectors_offered), after configure_w2.
     void configure_fgen(const FgenSettings& s, bool wanted, bool offered);
     // framegen_caps (any thread): vectors and depth for the four views this launch.
     bool fgen_caps() const { return fgenCaps_.load(); }
     // framegen_view (xrEndFrame, the game's thread): view `view`'s inputs made for the frame being submitted.
     bool fgen_view(int32_t view, SqvfrFramegenView& out);
-    // 0.9.8, the UI mask (mod_fgen.cpp; ac_fg_ui_mask, default 1 with ac_framegen). qvfr_ui_mask (xrEndFrame, right after
+    // 0.9.9, the UI mask (mod_fgen.cpp; ac_fg_ui_mask, default 1 with ac_framegen). qvfr_ui_mask (xrEndFrame, right after
     // the atlas, the game's thread): this frame's mask laid out as the atlas, or null.
     void* fgen_ui_mask();
     // framegen_caps' uiMask (any thread): the HUD's draw recognised this session, the mask being made.
@@ -512,7 +512,7 @@ private:
     // Caches by object address, dropped when the service says shaders were made since (a new object may sit there).
     std::unordered_map<const void*, PsInfo> psInfo_;
     std::unordered_map<const void*, VsInfo> vsInfo_;
-    LastLookup<PsInfo> psLast_;  // 0.9.6: the last lookup of each (forgotten with its cache)
+    LastLookup<PsInfo> psLast_;  // 0.9.7: the last lookup of each (forgotten with its cache)
     LastLookup<VsInfo> vsLast_;
     uint64_t psGeneration_ = UINT64_MAX, vsGeneration_ = UINT64_MAX;
     // The self-check's own objects.
@@ -987,7 +987,7 @@ private:
         ID3D11Texture2D* saveA = nullptr;
         ID3D11Texture2D* saveB = nullptr;
         int32_t saveARect[4] = {}, saveBRect[4] = {};
-        // 0.9.4: where the grid lies (its first cell's eye pixel, the focus rectangle on the eye), the focus view's size,
+        // 0.9.5: where the grid lies (its first cell's eye pixel, the focus rectangle on the eye), the focus view's size,
         // and the shape's map while the mask was on (null: the whole box compared, as before).
         int32_t origin[2] = {};
         float f[4] = {};
@@ -1153,7 +1153,7 @@ private:
     };
     std::vector<W4SplitAt> w4Splits_;
 
-    // ---- 0.9.4: the focus mask ----
+    // ---- 0.9.5: the focus mask ----
     void mask_session_start();
     void mask_session_end();
     void mask_eye_start(int eye);
@@ -1189,7 +1189,7 @@ private:
     };
     std::vector<MaskRead> maskReads_;
 
-    // ---- 0.9.4: the gate's lines and the cost ----
+    // ---- 0.9.5: the gate's lines and the cost ----
     void gate_lines();
     void cost_frame();                                  // finish_frame: the render thread's CPU, the frame's wall time
     void cost_eye_start(ID3D11DeviceContext* context);  // an eye's depth clear
@@ -1238,7 +1238,7 @@ private:
     uint64_t w5EyeAloneAfter_ = 0, w5EyeAloneFrame_ = UINT64_MAX;  // the refusal: frames with a draw for the eye alone
     std::atomic<bool> offTestDue_{false};
 
-    // ---- 0.9.5: the jitter-follow probe ----
+    // ---- 0.9.6: the jitter-follow probe ----
     void jitter_session_start();
     void jitter_session_end();
     void jitter_frame_begin(ID3D11DeviceContext* context);
@@ -1256,7 +1256,7 @@ private:
     std::vector<JitterRead> jitterReads_;
     bool jitterTaken_[2] = {};
 
-    // ---- 0.9.4: the frame generation probe ----
+    // ---- 0.9.5: the frame generation probe ----
     void fg_session_start();
     void fg_session_end();
     void fg_frame_begin(ID3D11DeviceContext* context);
@@ -1298,7 +1298,7 @@ private:
     // The HUD draw's blend and depth states as the probe found them (what a UI mask would need), per eye.
     std::string fgHudStates_[2];
 
-    // ---- 0.9.7: frame generation's inputs ----
+    // ---- 0.9.8: frame generation's inputs ----
     void fgen_log(const std::string& line) const;
     std::string fgen_off_why() const;
     void fgen_session_start();
@@ -1362,7 +1362,7 @@ private:
     bool fgenNoCameraSaid_ = false, fgenMadeSaid_ = false, fgenRefusedSaid_ = false, fgenNoDepthSaid_ = false;
     bool fgenReadFailSaid_ = false;
 
-    // ---- 0.9.8: the UI mask (mod_fgen.cpp) ----
+    // ---- 0.9.9: the UI mask (mod_fgen.cpp) ----
     void fgen_ui_session_start();
     void fgen_ui_session_end();
     void fgen_ui_draw(ID3D11DeviceContext* context);  // before a scene draw: is it the HUD's?

@@ -22,7 +22,7 @@ inline constexpr std::uint32_t kYebisCopyPs[4] = {0xa99a4efc, 0x0bbc5945, 0x1b33
 // exposure, glare scale, tone curve, colour matrix and gamma; per pixel.
 inline constexpr std::uint32_t kYebisCompositePs[4] = {0x60678228, 0xd8545570, 0xc4b42610, 0x164cfab4};
 // Its other variant, same inputs, another tone curve: LMU switches to it on track and back in the pits or the pause
-// (issue 66: from lap 2 of an online practice, 2026-12-07; the focus views fell back to the eyes alone without it).
+// (issue 66: from lap 2 of an online practice; the focus views fell back to the eyes alone without it).
 inline constexpr std::uint32_t kYebisCompositeAltPs[4] = {0xb7eb8877, 0x34a40f2c, 0xe4c4eba6, 0x42974284};
 // The game's final blit after YEBIS (not YEBIS's): t0 x COLOR0 at TEXCOORD0, from a pass-through vertex shader; the
 // resolved scene into the eye's final (and the desktop mirror's).

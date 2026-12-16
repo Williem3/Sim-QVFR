@@ -2,7 +2,7 @@
 // no mod reads them itself (layer/framegen.h; games/adapter.h framegen_caps, framegen_view). [experiment] framegen != 0
 // with framegen_mode other than copy (extrapolate, the default): the mod draws the views' vectors, with DLSS or without.
 // In a game mod's own DLL (SIM_QVFR_MOD_BUILD) framegen_wanted is the core's answer through the host table
-// (mod_api.h SqvfrHost::framegen_wanted; mod_api/core_shim.cpp), the ini read only from an older core.
+// (mod_api.h SqvfrHost::framegen_wanted; mod_api/core_shim.cpp), false without it, as sqvfr::framegen_wanted.
 #pragma once
 
 #include <windows.h>

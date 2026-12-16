@@ -25,13 +25,18 @@ headset shows the "Sim-QVFR is off" notice.
 - `scene_root_signature`: every root signature ACE makes is read (an early `CreateRootSignature` hook); until the scene
   one is seen and matches, the replay hooks pass every call straight through. None within 900 frames of the replay's
   start: failed.
-- `pass_layout`: each named pass's root signature at its first dispatch or draw, before it is captured or patched.
+- `pass_layout`: each named pass's root signature at its first dispatch or draw, before it is captured or patched. A
+  mismatch quarantines that pass kind for the session (`ace repair: pass <name>: QUARANTINED`): an optional one (focus
+  culling, `ace_fp::pass_optional`) is left as ACE made it and the focus views stay; a must-have one turns the API path
+  off as above. A new pipeline of a quarantined kind (a reload) checks it again.
 
-A failure that is about the build (not a test, not "never seen") is remembered for that exe in `ace-fingerprints.ini`
-next to the layer, so its next launches start as `mode=off` until a Sim-QVFR with other fingerprints
-(`ace_fp::kRevision`). On the build in `game.h` a mismatch of `scene_root_signature` or `pass_layout` is logged as the
-expectation's mistake and the path runs as tested. `[experiment] ace_fingerprint_fail=<name>` (a test) acts as if that
-fingerprint failed, on any build, and is never remembered.
+A failure that is about the build (not a test, not "never seen") is counted for that exe in `ace-fingerprints.ini`
+(`[failures]`) next to the layer. The same failure in two launches in a row is remembered: its next launches start as
+`mode=off`. One launch whose fingerprints all pass, a Sim-QVFR with other fingerprints (`ace_fp::kRevision`) or 7 days
+clear it (`ace repair: this exe:` lines). On the build in `game.h` a mismatch of `scene_root_signature` or `pass_layout`
+is logged as the expectation's mistake and the path runs as tested. `[experiment] ace_fingerprint_fail=<name>` (a test)
+acts as if that fingerprint failed, on any build, and `ace_fingerprint_quarantine=<pass name or kind>` as if that
+pass's layout mismatched; neither is remembered.
 
 The old 4views path (ACE's renderer patched at one build's addresses: `abi.h`, `views4.cpp`, `views3.cpp`,
 `double_render.cpp`, `batch_watch.cpp`, `dlss_extent.cpp`, the engine probes) is on the branch

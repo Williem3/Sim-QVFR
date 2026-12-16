@@ -159,7 +159,7 @@ void W0::started(const LayoutScales& layout) {
 std::string W0::offered(uint32_t width, uint32_t height) {
     offeredW_.store(width);
     offeredH_.store(height);
-    if (stock_.load()) {  // 0.9.4: the off test: nothing widened, the game as stock
+    if (stock_.load()) {  // 0.9.5: the off test: nothing widened, the game as stock
         sqvfr::texture_widen(host_, nullptr);
         armed_.store(false);
         return printf_string("the off test: the eye-size textures made as the game asks (%ux%u), nothing widened (the "
@@ -327,7 +327,7 @@ void W0::detach() {
         return;
     if (counts_.sceneFrames && !stock_.load())
         settings_.checks ? summary() : log(health() + " [at the session's end]");
-    gate_lines();  // (0.9.4: before W5's tally goes with W1's end)
+    gate_lines();  // (0.9.5: before W5's tally goes with W1's end)
     cost_release();
     mask_session_end();
     fg_session_end();
@@ -488,7 +488,7 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     tracker_.begin_frame();
     finalResource_ = nullptr;
     finalPending_ = false;
-    // 0.9.4: the quiet window (ac_cost_window): nothing of the checks' in this frame.
+    // 0.9.5: the quiet window (ac_cost_window): nothing of the checks' in this frame.
     quiet_ = costWindow_.contains(counts_.sceneFrames + 1);
     if (quiet_ && !quietSaid_) {
         quietSaid_ = true;
@@ -645,7 +645,7 @@ W0Tally W0::tally() const {
 void W0::give_up_check() {
     if (gaveUp_.load() || !w2Settings_.on)
         return;
-    // 0.9.4: [experiment] qvfr_off_test=N's time came (the mod asks it once a frame): a give-up as any other.
+    // 0.9.5: [experiment] qvfr_off_test=N's time came (the mod asks it once a frame): a give-up as any other.
     if (offTestDue_.load()) {
         gaveUpWhy_ = "forced by [experiment] qvfr_off_test";
         gaveUp_.store(true);
@@ -937,7 +937,7 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     tracker_.bind(kind, {colour.format, colours, dsv != nullptr});
     w1_targets(count, rtvs, dsv, kind);
     if (kind == BindKind::Scene) {
-        costEyeW_ = boundW_;  // (0.9.4: the eye size drawn, for the cost's lines)
+        costEyeW_ = boundW_;  // (0.9.5: the eye size drawn, for the cost's lines)
         costEyeH_ = boundH_;
         if (boundResource_ != sceneResource_ || !sceneWide_.known) {
             sceneResource_ = boundResource_;
@@ -1081,7 +1081,7 @@ void W0::note_writes(uint32_t count, void* const* rtvs, void* dsv) {
 void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances) {
     auto* context = static_cast<ID3D11DeviceContext*>(c);
     tick(context);
-    // (0.9.6: timed only with ac_checks: a player's launch has no timers per draw)
+    // (0.9.7: timed only with ac_checks: a player's launch has no timers per draw)
     const bool timed = settings_.checks;
     LARGE_INTEGER start = {};
     if (timed)
@@ -1119,7 +1119,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
         }
     }
     w2_census_draw();
-    if (fgenLive_ && boundKind_ == BindKind::Scene)  // (0.9.7: cbCamera copied at each eye's first scene draw)
+    if (fgenLive_ && boundKind_ == BindKind::Scene)  // (0.9.8: cbCamera copied at each eye's first scene draw)
         fgen_scene_draw(context);
     if (cameraWanted_ && boundKind_ == BindKind::Scene && tracker_.eye() == 0) {  // cbCamera bound at eye 0's first draw
         cameraWanted_ = false;
@@ -1169,7 +1169,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
     if ((selfCheckPending_ || dustPending_) && !midDone_ && check_ == Check::None)
         mid_check_before(context, entry, drawCount, instances);
     if (uiLive_)
-        fgen_ui_draw(context);  // (0.9.8: the UI mask: is this the HUD's draw? Before W1 binds its twins)
+        fgen_ui_draw(context);  // (0.9.9: the UI mask: is this the HUD's draw? Before W1 binds its twins)
     const double ms = (timed ? ms_since(start) : 0.0);
     counts_.checkMs += ms;
     sinceSummary_.checkMs += ms;

@@ -90,7 +90,7 @@ void fixation_pass(ID3D11DepthStencilView* dsv, const simqvfr::FocusBox& box, un
         return;
     // Where: along the gaze with no convergence (fixation_set_aim), in the eye's image (fractions, y down: the image spans
     // eyeTan) and as the eye's tangents; else the box centre. The box centre moves with the distance found (the boxes
-    // converge there), so read there the distance chased itself at a depth edge (gazefix1: 0.67 <-> 2.2 m).
+    // converge there), so read there the distance chased itself at a depth edge (0.67 <-> 2.2 m).
     double fx = (box.rect[0] + box.rect[2]) / 2, fy = (box.rect[1] + box.rect[3]) / 2;
     double tx = (box.focusTan[0] + box.focusTan[1]) / 2.0, ty = (box.focusTan[2] + box.focusTan[3]) / 2.0;
     {

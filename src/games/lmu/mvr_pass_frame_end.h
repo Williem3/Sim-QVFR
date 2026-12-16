@@ -38,7 +38,7 @@ void car_light_frame_end() {
     if (windows % 10 == 1) {  // the first average, then every 900 frames (debug logs: why the runs went as they did)
         const CarLightPass::Reasons r = g.carLightPass.take_reasons();
         // At info level: "passes relit" below counts night vision's colour-only runs too, so a player's log needs this
-        // split to tell a relight that ran from one that didn't (2026-12-07: the reason for a flat-looking run).
+        // split to tell a relight that ran from one that didn't (the reason for a flat-looking run).
         simqvfr::logf("lmu car light: runs: %llu relit, %llu night vision's colour alone (no car part %llu, no camera "
                       "%llu, no depth view %llu, depth and slots' samples differ %llu, camera singular %llu); the last "
                       "upload: %u slots drawn, %u with floodlights, %u paint, %u the game's normal, %u spotlights",

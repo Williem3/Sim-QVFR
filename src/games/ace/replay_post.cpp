@@ -35,13 +35,16 @@ void focus_resolve_record(List* gameList, const Stream& s) {
     ID3D12Resource *msDepth = nullptr, *msVelocity = nullptr;
     AcquireSRWLockExclusive(&focus.lock);
     const Twin *depthTwin = nullptr, *velocityTwin = nullptr;
-    for (const auto& [g, tw] : focus.twins) {
+    size_t depthTwins = 0;
+    for (const auto& [g, tw] : focus.twins) {  // the newest of each: a pick by hash order flip-flopped between two
         if (tw.gameDesc.SampleDesc.Count < 2)
             continue;
-        if (tw.depth && tw.name == "msaaDepth")
-            depthTwin = &tw;
-        else if (!tw.depth && tw.name.find("velocity") != std::string::npos)
-            velocityTwin = &tw;
+        if (tw.depth && tw.name == "msaaDepth") {
+            ++depthTwins;
+            if (!depthTwin || tw.made > depthTwin->made) depthTwin = &tw;
+        } else if (!tw.depth && tw.name.find("velocity") != std::string::npos) {
+            if (!velocityTwin || tw.made > velocityTwin->made) velocityTwin = &tw;
+        }
     }
     if (focus.resolveBroken || !focus.gameHeap || !focus.slotFirst || !focus.fogUavFirst || !depthTwin) {
         why = "the multisampled depth twin, our bindless block or our UAV block (fog) not there";
@@ -51,6 +54,9 @@ void focus_resolve_record(List* gameList, const Stream& s) {
         msDepth = depthTwin->focus.Get();
         msVelocity = velocityTwin ? velocityTwin->focus.Get() : nullptr;
         if (focus.resolveDepthSource != msDepth || focus.resolveVelocitySource != msVelocity) {
+            if (focus.settings.barrierTrace)
+                logf("replay trace: msaa: resolved depth made again: source twin %p -> %p, msaaDepth twins now %zu",
+                     static_cast<void*>(focus.resolveDepthSource), static_cast<void*>(msDepth), depthTwins);
             for (ID3D12Resource* old : {focus.resolvedDepth.Get(), focus.closestDepth.Get(), focus.resolvedVelocity.Get()})
                 retire(old);
             focus.resolvedDepth.Reset();
@@ -341,6 +347,15 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
             why = "ACE's DLSS colour '" + game[0].colorName + "' (" + colourName + ") or motion '" + game[0].motionName + "' (" + mv +
                   ") has no focus counterpart";
     }
+    // Rest states taken with their resources under the lock, the resources held until our list is recorded: our MSAA
+    // resolves may be made again on another thread meanwhile (rest_of would then no longer know them as ours).
+    const ComPtr<ID3D12Resource> depthHeld = depth, velocityHeld = focus.packVelocityTwin, colourHeld = colourIn;
+    const D3D12_RESOURCE_STATES depthRest = rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    const D3D12_RESOURCE_STATES velocityRest = rest_of(velocityHeld.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const D3D12_RESOURCE_STATES colourRest =
+        colourIn == colour ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                           : rest_of(colourIn, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     ReleaseSRWLockExclusive(&focus.lock);
     if (focus.dlssBroken)
         return false;
@@ -463,9 +478,9 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
     const float ky = static_cast<float>(focus.sizeKy / std::max(1e-6f, boxY));  // and vertically
     const UINT eyeW = ew;
     // 1. The packing, per eye: its constants patched, then ACE's dispatch over our focus eye.
-    barrier(l, focus.packVelocityTwin, rest_of(focus.packVelocityTwin, D3D12_RESOURCE_STATE_RENDER_TARGET), read);
+    barrier(l, velocityHeld.Get(), velocityRest, read);
     barrier(l, focus.packFlagsTwin, D3D12_RESOURCE_STATE_RENDER_TARGET, read);
-    barrier(l, depth, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE), read);
+    barrier(l, depth, depthRest, read);
     D3D12_GPU_VIRTUAL_ADDRESS cb[2];
     for (int e = 0; e < 2; ++e) {
         cb[e] = focus.packConstants->GetGPUVirtualAddress() + UINT64{focus.packSlot++ % kPostSlots} * 512;
@@ -504,7 +519,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         l->Dispatch((fw + 7) / 8, (fh + 7) / 8, 1);
     }
     barrier(l, focus.packConstants.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    barrier(l, focus.packVelocityTwin, read, rest_of(focus.packVelocityTwin, D3D12_RESOURCE_STATE_RENDER_TARGET));
+    barrier(l, velocityHeld.Get(), read, velocityRest);
     barrier(l, focus.packFlagsTwin, read, D3D12_RESOURCE_STATE_RENDER_TARGET);
     // 2. Our DLSS, per eye (its own feature and history).
     for (ID3D12Resource* r : {focus.packAa.Get(), focus.packVelocity.Get()})
@@ -554,7 +569,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         std::memcpy(motionScale[e], in.motionScale, sizeof(motionScale[e]));
         in.game = &game[e];
         in.reset = focus.dlssFresh || game[e].reset != 0;
-        const D3D12_RESOURCE_STATES colourState = colourIn == colour ? read : rest_of(colourIn, read);
+        const D3D12_RESOURCE_STATES colourState = colourRest;
         const auto to_x0 = [&]() {  // this eye's half of each input -> ours at 0,0
             barrier(l, colourIn, colourState, D3D12_RESOURCE_STATE_COPY_SOURCE);
             barrier(l, depth, read, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -665,7 +680,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         focus_ngx::framegen_focus_after(l, fs);
     }
     barrier(l, colour, read, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    barrier(l, depth, read, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE));
+    barrier(l, depth, read, depthRest);
     for (ID3D12Resource* r : {focus.packAa.Get(), focus.packVelocity.Get()})
         barrier(l, r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (!ok)
@@ -673,7 +688,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
     // 3. ACE's CAS (FidelityFX contrast-adaptive sharpening, its only constant the sharpness: size-independent) over our
     // DLSS image into casOut, as ACE sharpens its eyes' DLSS output.
     focus.casDone = false;
-    // ACE 0.10: its CAS replayed this way wrote nothing (2026-12-09 P1/P2: frame-*-dlss-cas.png black, our DLSS image
+    // ACE 0.10: its CAS replayed this way wrote nothing (frame-*-dlss-cas.png black, our DLSS image
     // fine, the focus black): our DLSS image read as it is until 0.10's CAS bindings are known.
     const bool casKnown = std::strcmp(pass_rows().name, "0.10") != 0;
     static bool casSkipLogged = false;
@@ -802,6 +817,9 @@ bool focus_aa_record(List* l, const Stream& s, UINT fw2, UINT fh, const float (&
             logd("replay focus: msaa: our antialiased focus colour and history %ux%u (ACE's vrAntialiasing replayed)", fw2, fh);
         }
     }
+    // The scene depth and its rest state taken together under the lock, held until recorded (focus_dlss_record).
+    const ComPtr<ID3D12Resource> depthHeld = focus.depthForTiles;
+    const D3D12_RESOURCE_STATES depthRest = rest_of(depthHeld.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
     ReleaseSRWLockExclusive(&focus.lock);
     if (focus.aaBroken || !focus.aaOut)
         return false;
@@ -824,7 +842,7 @@ bool focus_aa_record(List* l, const Stream& s, UINT fw2, UINT fh, const float (&
     }
     barrier(l, focus.aaConstants.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
     // 2. ACE's pipeline per eye. A fresh history (first frame) starts from the current resolve.
-    ID3D12Resource* depth = focus.depthForTiles;
+    ID3D12Resource* const depth = depthHeld.Get();
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     if (focus.aaFresh) {
         barrier(l, colour, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -835,7 +853,7 @@ bool focus_aa_record(List* l, const Stream& s, UINT fw2, UINT fh, const float (&
         focus.aaFresh = false;
     }
     barrier(l, ms, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    barrier(l, depth, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE), read);
+    barrier(l, depth, depthRest, read);
     barrier(l, focus.aaOut.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     for (int e = 0; e < 2; ++e) {
         const Stream::TileDispatch& d = *aa[e];
@@ -851,7 +869,7 @@ bool focus_aa_record(List* l, const Stream& s, UINT fw2, UINT fh, const float (&
         l->Dispatch((fw + 7) / 8, (fh + 7) / 8, 1);
     }
     barrier(l, focus.aaOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    barrier(l, depth, read, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE));
+    barrier(l, depth, read, depthRest);
     barrier(l, ms, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     barrier(l, focus.aaConstants.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // 3. Our history (ACE copies post_process_color into prev_frame_color the same way).

@@ -108,8 +108,31 @@ void check_inverse_projection() {
     check(worst < 1e-4, "focus NDC unprojects to the eye's centre + focus NDC x box");
 }
 
+// replay_interleave: a batch of 5 game lists, lists 1 and 3 with replays (2 and 1 of them).
+void check_batch_order() {
+    using simqvfr::ReplayBatchPart;
+    const auto same = [](const std::vector<ReplayBatchPart>& got, const std::vector<ReplayBatchPart>& want) {
+        if (got.size() != want.size())
+            return false;
+        for (size_t i = 0; i < got.size(); ++i)
+            if (got[i].ours != want[i].ours || got[i].from != want[i].from || got[i].count != want[i].count)
+                return false;
+        return true;
+    };
+    const std::vector<std::pair<uint32_t, size_t>> found = {{1, 2}, {3, 3}};
+    check(same(simqvfr::replay_batch_order(5, found, true),
+               {{false, 0, 2}, {true, 0, 2}, {false, 2, 2}, {true, 2, 1}, {false, 4, 1}}),
+          "interleaved: each game list's replays right after it, the rest of the batch after");
+    check(same(simqvfr::replay_batch_order(5, found, false), {{false, 0, 5}, {true, 0, 3}}),
+          "replay_interleave=0: the whole batch, then every replay");
+    check(same(simqvfr::replay_batch_order(2, {{1, 4}}, true), {{false, 0, 2}, {true, 0, 4}}),
+          "replays of the batch's last list: no empty game part after them");
+    check(same(simqvfr::replay_batch_order(3, {}, true), {{false, 0, 3}}), "no replays: the batch as it came");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     check_inverse_projection();
+    check_batch_order();
     const std::wstring logPath = temp_path(L"simqvfr-replay-focus-test.log");
     DeleteFileW(logPath.c_str());
     SetEnvironmentVariableW(L"SIM_QVFR_LOG", logPath.c_str());

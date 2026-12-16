@@ -1,6 +1,6 @@
 // focus_layer (layer/views4.cpp, views4_d3d11.cpp): a projection view's rect made an even number of texels each way, its
 // FOV cut by exactly the texel left off, so the FOV still spans the rect's texels edge to edge. A Pimax showed a step and a
-// wobble at the focus layer's edge with ACE's odd 833-row periphery, gone at 832 (Willie's T4 run, 2026-12-09):
+// wobble at the focus layer's edge with ACE's odd 833-row periphery, gone at 832 (Willie's T4 run):
 // [experiment] focus_layer_even_rows (default 1) applies it to the periphery's and the focus layer's views.
 #pragma once
 

@@ -203,7 +203,7 @@ OsdRow osd_badge(const OsdInput& input);
 // encoded sRGB again (the swapchain is _SRGB). Transparent is black: a runtime that blends the layer as premultiplied
 // (OpenXR's default, the layers carry no UNPREMULTIPLIED flag) shows nothing there. Straight alpha with the card's
 // grey left in the clear corners showed that grey on runtimes that blend as premultiplied: square corners over a dark
-// background, rounded over a bright one (2026-11-16).
+// background, rounded over a bright one.
 uint32_t panel_rgba(uint32_t gdi, uint8_t alpha);
 // A rounded rectangle's coverage (0..1) at pixel (x, y) of a width x height panel with corners of `radius`, antialiased.
 double panel_corner_coverage(int x, int y, int width, int height, int radius);

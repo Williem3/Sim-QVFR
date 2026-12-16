@@ -345,7 +345,7 @@ int SIM_QVFR_TEST_MAIN() {
     const bool boxAtEye = false;
 #endif
 #ifdef SQVFR_AC_W3_MASK
-    WritePrivateProfileStringW(L"mod_ac", L"ac_fg_probe", L"1", ini.c_str());  // (0.9.4: the probe beside the mask)
+    WritePrivateProfileStringW(L"mod_ac", L"ac_fg_probe", L"1", ini.c_str());  // (0.9.5: the probe beside the mask)
 #endif
 #ifdef SQVFR_AC_OFF_TEST
     WritePrivateProfileStringW(L"mod_ac", L"ac_cost_window", L"10:100", ini.c_str());  // (the quiet window in 120 frames)
@@ -362,7 +362,7 @@ int SIM_QVFR_TEST_MAIN() {
     if (!a)
         return test_result();
 #ifdef SQVFR_AC_OFF_TEST
-    // 0.9.4, the off test ([experiment] qvfr_off_test=1): QVFR refused at the start with the core's notice, the game drawn
+    // 0.9.5, the off test ([experiment] qvfr_off_test=1): QVFR refused at the start with the core's notice, the game drawn
     // as stock (nothing widened), W0 only timing it: the stock numbers written to the log's folder for the cost line.
     {
         simqvfr::games::qvfr_off_reset_for_tests();
@@ -430,7 +430,7 @@ int SIM_QVFR_TEST_MAIN() {
     }
 #endif
 #ifdef SQVFR_AC_W3_MASK
-    // 0.9.4: the focus mask on, a box rounded 50% with a 4-texel margin, as the layer hands it at launch.
+    // 0.9.5: the focus mask on, a box rounded 50% with a 4-texel margin, as the layer hands it at launch.
     {
         simqvfr::FocusArea rounded;
         rounded.radius = 0.5f;
@@ -571,7 +571,7 @@ int SIM_QVFR_TEST_MAIN() {
         std::snprintf(what, sizeof(what), "%s: the room's focus view %ux%u against the scene drawn with the frame's recorded "
                                           "box: %zu of %zu values off by more than 2%% (mean %.5f)",
                       when, fw, fh, off, n, n ? sum / n : 0.0);
-        // (0.9.4, the mask on: the corners past the shape hold the clear colour, a few percent of the view)
+        // (0.9.5, the mask on: the corners past the shape hold the clear colour, a few percent of the view)
         check(n && (masked ? off <= n * 6 / 100 : off <= n / 200 && sum / n < 0.005), what);
     };
 
@@ -637,7 +637,7 @@ int SIM_QVFR_TEST_MAIN() {
     geometry(400, 320, "clamped");
     // 6. On to the verdict (600 scene frames), the launch's sizes back.
     a->qvfr_set_live_layout(simqvfr::views4_layout(0.5, 0.35, 0.35));
-    if (masked) {  // (0.9.4: the runtime showing only the box's left 85%: folded into the mask from here on)
+    if (masked) {  // (0.9.5: the runtime showing only the box's left 85%: folded into the mask from here on)
         const float shown[4] = {0, 0, 0.85f, 1};
         a->qvfr_set_focus_visible(shown);
     }
@@ -682,7 +682,7 @@ int SIM_QVFR_TEST_MAIN() {
                     at == std::string::npos ? "(no W3 verdict)" : log.substr(at, log.find('\n', at) - at).c_str());
     }
     if (masked) {
-        // 0.9.4: the mask drawn into each eye's depth, its check, W3's compares over the shape, the gate's lines.
+        // 0.9.5: the mask drawn into each eye's depth, its check, W3's compares over the shape, the gate's lines.
         const std::string full = log_text().substr(logStart);  // (the gate's lines come at the session's end)
         const auto line = [&](const char* start) {
             const size_t at = full.find(start);

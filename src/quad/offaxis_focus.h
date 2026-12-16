@@ -1,5 +1,5 @@
 // Off-axis focus views: a focus view keeps its eye's camera and narrows its eye's projection to the focus box, wherever
-// the box sits in the eye (the gaze). LMU's from the start, ACC's since 2026-11-08 (docs/recon-lmu.md "Design notes",
+// the box sits in the eye (the gaze). LMU's from the start, ACC's (docs/recon-lmu.md "Design notes",
 // docs/recon-acc.md "Off-axis focus views"). Both games' per-eye projections are row-major 4x4s for row vectors with
 // w = z: x_ndc = m[0] t + m[8] and y_ndc = m[5] t + m[9] for the view-space tangents t = x / z, t = y / z, so the eye
 // spans x tangents [(-1 - m[8]) / m[0], (1 - m[8]) / m[0]] and likewise y. A focus view looks the same way with a

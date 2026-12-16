@@ -19,7 +19,7 @@ namespace simqvfr::launcher::lmu_settings {
 namespace {
 
 // The values as LMU stores them, named as LMU's in-game menu names them (checked against Willie's Settings.JSON and the
-// in-game menu, 2026-12-06). Settings.JSON's own comments are rFactor 2's and lag the menu: the detail ones say
+// in-game menu). Settings.JSON's own comments are rFactor 2's and lag the menu: the detail ones say
 // "3=Full"/"3=Max", the menu says Ultra; the reflections have no Off in the menu (0 is Low); motion blur is a 3-way
 // choice, not a sample count. The ini's post effects and MSAA as the game's menu writes them (post effects has no Off:
 // Low is 0; MSAA the sample count, None at 0).

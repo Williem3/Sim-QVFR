@@ -476,7 +476,7 @@ struct WarpPass {
     double fractionSum = 0, fractionMin = 1, fractionMax = 0;  // the push's fraction of the vectors (warp_fraction)
     uint64_t fractions = 0;
     // Views of the textures it reads and draws into (frame N's composed eye, the chain's next image), kept: made per eye
-    // per slot before (framegen7). A few kept, the oldest let go (each holds its texture).
+    // per slot before. A few kept, the oldest let go (each holds its texture).
     struct CachedView {
         ID3D11Texture2D* texture = nullptr;
         int64_t format = 0;
@@ -2217,7 +2217,7 @@ void copy_kept(XrSession session) {
     }
     // The composed eyes warped in place: into the output chain's next image, each at its place there, from the image
     // frame N composed (the chain's last released: a round robin never hands it out next). No chain of the layer's own
-    // for them (framegen5: ~0.8 GB less at a 130% output).
+    // for them (~0.8 GB less at a 130% output).
     std::vector<KeptFrame::Source*> inPlace;
     if (anyWarp)
         for (KeptFrame::Source& s : k.sources)
@@ -2822,7 +2822,7 @@ constexpr int kMissesLogged = 20;
 
 void log_miss(const FramegenPacer::Waited& w) {
     // A gap of many periods is a load or a pause, not a missed slot on track: not one of the lines kept for those
-    // (framegen5: all twenty went to the session's load).
+    // (all twenty went to the session's load).
     if (fg.missesLogged >= kMissesLogged || w.periodsAhead > 4.5)
         return;
     ++fg.missesLogged;
@@ -3544,7 +3544,7 @@ bool framegen_dump(bool sweepCapture) {
     const int64_t dumpStart = fg_qpc_ns();
     const uint64_t imagesFrom = fg.ringCount > w.snapSlots ? fg.ringCount - w.snapSlots : 0;
     // Only the slots since the last press (its own stall on the game's thread made a long frame that was every later
-    // press's worst: framegen4's presses 21:31:24-28 wrote the same slot's images). The ring stopped if none came since.
+    // press's worst: a test run's presses 21:31:24-28 wrote the same slot's images). The ring stopped if none came since.
     // (the two slots after it: the long frame the stall made and the one after it)
     const uint64_t since = w.dumpAtNs ? w.dumpRingCount + 2 : 0;
     if (w.dumpAtNs)
@@ -3963,7 +3963,7 @@ void framegen_configure(const wchar_t* ini) {
     // framegen_head=1: the head's motion to the slot drawn by the warp (FramegenWarpSettings::head); 0, the default:
     // frame N's pose submitted, the runtime reprojects the head.
     w.head = GetPrivateProfileIntW(L"experiment", L"framegen_head", 0, ini) != 0;
-    // framegen_fraction=display: the push's fraction from the display times (framegen8-12), else the game's frame starts.
+    // framegen_fraction=display: the push's fraction from the display times, else the game's frame starts.
     wchar_t fraction[32] = {};
     GetPrivateProfileStringW(L"experiment", L"framegen_fraction", L"game", fraction, 32, ini);
     w.gameFraction = _wcsicmp(fraction, L"display") != 0;

@@ -11,14 +11,17 @@
 //   format and samples), and each OMSetRenderTargets of the list is redirected to the twins. The pass constants (root
 //   parameter 1) are copied on the GPU into our buffer with an off-axis focus remap of every projection (x' = a x + b w,
 //   y' = c y + d w around each eye's own centre); the viewports and scissors are our focus rects. The replay executes on
-//   the game's queue right after the batch that holds the game's list. At sample frames the same lists are also replayed
-//   unchanged into eye-size reference twins; depth and colour twins are saved (logs\replay) and compared pixel by pixel
-//   through the remap. Nothing of the game's is written or transitioned.
+//   the game's queue right after the game's list, inside its batch (replay_interleave; 0: after the whole batch). At
+//   sample frames the same lists are also replayed unchanged into eye-size reference twins; depth and colour twins are
+//   saved (logs\replay) and compared pixel by pixel through the remap. Nothing of the game's is written or
+//   transitioned.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <d3d12.h>
 
@@ -40,6 +43,7 @@ struct ReplayProbeStats {
     uint64_t tileReplays = 0;     // R2b: focus tile-culling replays executed
     uint64_t fogReplays = 0;      // R2c: focus fog replays executed (both eyes each)
     uint64_t shadowReplays = 0;   // R2c: focus deferred-shadow replays (normals + both eyes' shadow)
+    uint64_t screenShadowResamples = 0;  // focus screen-space shadow resamples (ACE's map through the boxes)
     uint64_t monoReplays = 0;     // R2c: per-eye lists replayed into their eye's focus view
     uint64_t oitReplays = 0;      // R2c: OIT composites replayed
     uint64_t atmoReplays = 0;     // R2c: atmosphere resamples (8 maps each)
@@ -67,6 +71,9 @@ struct ReplayFocusSettings {
                                   // each focus box (its values, far scatter included, at the focus positions)
     int shadows = 0;              // R2c: the focus views' own deferred sun shadow (needs `tiles`: its depth view); 2: A/B,
                                   // the lighting uses it at samples 1, 3, ... and not at 2, 4, ... (replayed either way)
+    int screenShadow = 1;         // replay_screen_shadow: ACE's screen-space shadow map resampled through each box for
+                                  // the focus views (needs `tiles`); 0 ACE's map as before, 2 A/B (ours at samples 1,
+                                  // 3, ...; screen_shadow.h)
     int transparents = 0;         // R2c: the per-eye lists (transparents: one eye-size viewport) into that eye's focus
                                   // view, and the order-independent-transparency composite into the focus colour;
                                   // 2: A/B, replayed before samples 1, 3, ... and not before 2, 4, ...
@@ -87,7 +94,7 @@ struct ReplayFocusSettings {
                                   // lists and in the focus replays
     int brightSteps = 0;          // [experiment] ace_brightness_steps=1: the right-eye brightness steps (Ctrl+Alt+B);
                                   // 2: Ctrl+Alt+B turns the right-eye match (rightAtmo) off and on
-    bool rightOwn = false;        // replay_right_eye_own (default off: no measurable gain, bright7): ACE's right eye gets its own haze and fog (fix B; when off or
+    bool rightOwn = false;        // replay_right_eye_own (default off: no measurable gain): ACE's right eye gets its own haze and fog (fix B; when off or
                                   // unavailable, rightAtmo's match of ACE's eye-0 edge takes over); 3 in
                                   // ace_brightness_steps: Ctrl+Alt+B turns it off and on
     int rightSkyFog = 1;          // replay_right_sky_fog: the fog over the right focus box's sky (fix D): 0 off, 1 match
@@ -97,6 +104,10 @@ struct ReplayFocusSettings {
                                   // eye 0's maps (the sky at its own place, the haze at their right edge)
     bool fixation = true;         // replay_fixation: the left focus view's depth at its centre read (replay_fixation.cpp),
                                   // the layer converging both eyes' boxes at that distance (qvfr_fixation_m)
+    bool interleave = true;       // replay_interleave (default 1): each focus replay runs right after the game's list it
+                                  // copies, inside the game's batch, so it reads the game's buffers (indirect
+                                  // arguments, counts, instances) as that list did, before a later list rewrites them.
+                                  // 0: after the game's whole batch, as before (recon: ace/amd-device-hung)
     int cull = 0;                 // replay_cull: ACE's instance visibility pass replayed with the focus frustums, the focus
                                   // replays' indirect draws from its results: 1 computed only, 2 used, 3 used in alternate
                                   // 900-frame windows (an A/B)
@@ -108,9 +119,20 @@ struct ReplayFocusSettings {
     bool gpuSteps = false;        // replay_gpu_steps=1 (diagnostic): GPU time by step from timestamps on ACE's queue, one
                                   // frame in sixteen, logged every 900 frames ("replay gpu:")
     bool costAb = false;
+    bool dredMarks = false;       // [experiment] dred=1 (diagnostic, the core's DRED report on): our lists named and
+                                  // their steps marked, a SetMarker before every draw and ExecuteIndirect of the focus
+                                  // scene replays, and per replayed ACE list (its first frames) a table of what follows
+                                  // each marker ("ace amd diag: replay ops of"): a DRED report's "after SetMarker #K"
+                                  // names the op (probe/dred_ops.h)
+    bool opCensus = false;        // replay_op_census=1 (diagnostic): the calls in a replayed ACE list that the recorder
+                                  // doesn't replay as made, counted and logged once per kind and list over the first
+                                  // frames with replays ("ace amd diag: op census:"); a few more pass-through hooks
     bool recordTiming = false;    // replay_record_timing=1 (diagnostic): where the CPU time recording the focus scene
                                   // replays goes (lock wait, work under the lock, setup, re-emission, its sky checks,
                                   // Close), logged every 900 frames at debug level ("replay record:")
+    bool barrierTrace = false;    // ace_replay_barrier_trace=1 (diagnostic): the shadow and tiles steps' depth barriers,
+                                  // our MSAA depth resolve made again and pipeline kind labels dropped or found stale
+                                  // ("replay trace:")
     uint32_t constDump = 0;       // replay_const_dump: dump frames of ACE's raw root-1 constants (replay_const_dump.cpp)
     uint64_t constDumpFirst = 3600;  // replay_const_dump_first: the first of them
     int diagMode = 0;            // replay_diag value (2: our MSAA refraction source only before samples 1, 3, ...)
@@ -127,6 +149,21 @@ struct ReplayFocusSettings {
 // Returns false when the matrix doesn't invert. Exposed for the offline test.
 bool replay_focus_inverse_projection(const float (&eye)[16], double box, float (&focus)[16], double gazeX = 0,
                                      double gazeY = 0, double boxY = 0);
+
+// One ExecuteCommandLists call of a game batch with focus replays: the game's lists [from, from + count) of the batch,
+// or (`ours`) the batch's replays [from, from + count), in the order they were found.
+struct ReplayBatchPart {
+    bool ours = false;
+    uint32_t from = 0;
+    uint32_t count = 0;
+};
+
+// The calls a game batch of `n` lists runs as. `found` holds, in batch order, each game list with replays: its index
+// in the batch and the number of the batch's replays up to and including its own. `interleave` (replay_interleave):
+// each such game list, and the game's lists before it, then its replays; then the rest of the batch. Otherwise the whole
+// batch, then every replay. Pure, for tests/replay_focus_test.cpp.
+std::vector<ReplayBatchPart> replay_batch_order(uint32_t n, const std::vector<std::pair<uint32_t, size_t>>& found,
+                                                bool interleave);
 
 // The depth terms (depth = a + b / w, w the view distance) and the centre ray's tangents (tx, ty) of a focus view from
 // its inverse projection as the tile culling takes it (q[i][k] = inverse[k * 4 + i], view = q . clip). False: not a
@@ -147,10 +184,16 @@ std::string replay_probe_msaa_note();
 bool replay_probe_start(ID3D12Device* device, int mode, ID3D12CommandQueue* queue = nullptr,
                         const ReplayFocusSettings& focus = {});
 void replay_probe_frame_end();
-// At instance creation (before the game makes its D3D12 device and pipelines): the sky patch's hooks (pipeline creation,
-// pipeline-library loads, constant-buffer views) on D3D12's shared device vtable, through a throwaway device. The game's
-// pipelines come from its PSO cache before the session; hooks installed at the session see none of them.
-void replay_probe_early_sky();
+// At instance creation (before the game makes its D3D12 device and pipelines): the hooks on pipeline creation,
+// pipeline-library loads and constant-buffer views, on D3D12's shared device vtable, through a throwaway device. The
+// game's pipelines come from its PSO cache before the session; hooks installed at the session see none of them.
+// `skyCbvs`: every constant-buffer view's desc is kept (the sky, tyres); otherwise only checked against our slots.
+void replay_probe_early_sky(bool skyCbvs);
+// At instance creation too: ACE's command signatures followed from their creation, so the focus replays know which
+// indirect calls run compute work and leave them out (recon: ace/amd-device-hung). `diag` (dred=1 or
+// replay_op_census=1): each signature's layout kept and ACE's buffers followed too, for the "ace amd diag:" lines.
+// Pass-through hooks.
+void ace_amd_diag_early_hooks(bool diag);
 // [experiment] replay_shader_capture=1: every distinct shader of ACE's pipelines saved (logs\replay\shaders), a diagnostic.
 void replay_shader_capture_enable();
 // At instance creation too: the game's window swap chain is watched from its creation, so its back buffers never enter

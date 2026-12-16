@@ -49,9 +49,18 @@
 // of the eye's own post; the four views handed to the core's compositor through the SDK (qvfr_views_atlas_rects, the
 // record by qvfr_take_frame): the headset shows the eyes at the periphery's size with the focus picture composed in.
 //
-// 0.9.7: frame generation's inputs (ac_framegen, ini only, off by default; mod_fgen_logic.h): motion vectors and depth
+// 0.9.4 (development's, the published number): Custom Shaders Patch's single-pass stereo read where newer CSP
+// keeps it ([SINGLE_PASS_STEREO_REAL] ENABLED), a leftover switch CSP no longer uses not read, CSP's version and files
+// in the setup line (csp_setup.h). The unreleased work after 0.9.3 on this line (the focus mask, the probes, frame
+// generation's inputs) carries the numbers 0.9.5 to 0.9.9 and ships as 0.9.9.
+//
+// 0.9.8: frame generation's inputs (ac_framegen, ini only, off by default; mod_fgen_logic.h): motion vectors and depth
 // for the four views made by the core's vector helper from cbCamera on the GPU and the mod's sample-0 depth copies,
 // handed over by framegen_view; drawn only while the core's frame generation wants vectors.
+//
+// 0.9.9: the jitter probe's judge settles the sign per eye and axis over its window; the fg-vectors check judges only
+// texels where zero vectors can't fit as well; the UI mask (ac_fg_ui_mask): the HUD's draw drawn again into a coverage
+// of the mod's and handed over as 1 - coverage laid out as the atlas (mod_fgen.cpp).
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -69,7 +78,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.8";
+constexpr const char* kVersion = "0.9.9";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -116,6 +125,21 @@ bool is_game_process(std::wstring* folder) {
 
 // CSP's setup (csp_setup.h, shared with the launcher's card).
 acmod::CspSetup read_csp(const std::wstring& game, std::wstring& userFile) { return acmod::read_csp_setup(game, userFile); }
+
+// A path for the log (UTF-8), the user's profile folder as %USERPROFILE%: reports are posted publicly and the
+// profile folder carries the player's name.
+std::string log_path(const std::wstring& path) {
+    std::wstring p = path;
+    wchar_t profile[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+    if (n && n < MAX_PATH && p.size() >= n && _wcsnicmp(p.c_str(), profile, n) == 0)
+        p = L"%USERPROFILE%" + p.substr(n);
+    const int len = WideCharToMultiByte(CP_UTF8, 0, p.c_str(), static_cast<int>(p.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(len > 0 ? len : 0, '\0');
+    if (len > 0)
+        WideCharToMultiByte(CP_UTF8, 0, p.c_str(), static_cast<int>(p.size()), s.data(), len, nullptr, nullptr);
+    return s;
+}
 
 // The core has what W0 needs: texture widening (and the MS-dims twins with it) and the D3D11 hooks.
 bool core_has_w0(const SqvfrHost* h) {
@@ -172,7 +196,7 @@ public:
             w0_.w2_note_views(views, count);
         });
     }
-    // 0.9.5, the jitter-follow probe (ac_jitter_probe): inside its window the located FOV moved by a known offset.
+    // 0.9.6, the jitter-follow probe (ac_jitter_probe): inside its window the located FOV moved by a known offset.
     void qvfr_jitter_views(SqvfrView* views, uint32_t count) override {
         safely(host_, "qvfr_jitter_views", [&] { w0_.jitter_views(views, count); });
     }
@@ -188,8 +212,8 @@ public:
         return m;
     }
     int32_t qvfr_multi_view() override { return w0_.w2_multi_view(); }
-    // 0.9.7: frame generation's inputs (ac_framegen; mod_fgen_logic.h): vectors and depth for the eyes and their focus
-    // views, made by the core's helper. 0.9.8: the UI mask once the HUD's draw is being drawn into it (ac_fg_ui_mask).
+    // 0.9.8: frame generation's inputs (ac_framegen; mod_fgen_logic.h): vectors and depth for the eyes and their focus
+    // views, made by the core's helper. 0.9.9: the UI mask once the HUD's draw is being drawn into it (ac_fg_ui_mask).
     SqvfrFramegenCaps framegen_caps() override {
         SqvfrFramegenCaps c = sqvfr::sized<SqvfrFramegenCaps>();
         if (w0_.fgen_caps())
@@ -198,7 +222,7 @@ public:
             c.uiMask = 1;
         return c;
     }
-    // 0.9.8: the HUD's coverage for the atlas qvfr_views_atlas_rects just gave (R8, 1 - coverage), or null.
+    // 0.9.9: the HUD's coverage for the atlas qvfr_views_atlas_rects just gave (R8, 1 - coverage), or null.
     void* qvfr_ui_mask() override {
         void* mask = nullptr;
         safely(host_, "qvfr_ui_mask", [&] {
@@ -212,7 +236,7 @@ public:
         safely(host_, "framegen_view", [&] { ok = w0Attached_ && w0_.fgen_view(view, out); });
         return ok;
     }
-    // 0.9.4: the focus mask (mod_mask_logic.h): the shape the compositor composes and the margin, at launch and live.
+    // 0.9.5: the focus mask (mod_mask_logic.h): the shape the compositor composes and the margin, at launch and live.
     void qvfr_set_focus_mask(bool on, const SqvfrFocusArea& area, int32_t marginTexels) override {
         safely(host_, "qvfr_set_focus_mask", [&] { w0_.mask_set(on, area, marginTexels); });
     }
@@ -259,7 +283,7 @@ public:
     void instance_created(const wchar_t* ini, const wchar_t* mode) override {
         safely(host_, "instance_created", [&] {
             configure();
-            // 0.9.4, the off test ([experiment] qvfr_off_test=1): the core skips the mod's qvfr_start then (xr_layer.cpp:
+            // 0.9.5, the off test ([experiment] qvfr_off_test=1): the core skips the mod's qvfr_start then (xr_layer.cpp:
             // "QVFR's start skipped"), so the stock measure is entered here, at xrCreateInstance, as in qvfr_start.
             if (core_has_w0(host_) && sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_START))
                 enter_stock("at xrCreateInstance");
@@ -290,7 +314,7 @@ public:
                 sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, "ac: this core has no texture widening (W0)");
                 return;
             }
-            // 0.9.4, the off test ([experiment] qvfr_off_test=1, development cores only): refused as on a build the mod
+            // 0.9.5, the off test ([experiment] qvfr_off_test=1, development cores only): refused as on a build the mod
             // doesn't know; the game draws as stock, and W0 only times it (the cost's stock numbers, mod_gate_logic.h).
             if (sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_START)) {
                 ok = false;
@@ -303,14 +327,33 @@ public:
             const bool isGame = is_game_process(&game);
             const acmod::CspSetup csp = isGame ? read_csp(game, userFile) : acmod::CspSetup{};
             const bool multiView = mvsInstalled_ || !w0_.w1_settings().on;
-            if (isGame)
-                log(acmod::printf_string("ac: setup: Custom Shaders Patch %s; its VR tweaks %s, single-pass stereo %s (CSP's "
-                                         "defaults: VR tweaks %d, single-pass %d; the player's vr_tweaks.ini: %d, %d; -1 "
-                                         "unset)",
-                                         csp.installed ? "installed" : "NOT installed",
-                                         acmod::csp_effective(csp.basicUser, csp.basicDefaults, true) ? "on" : "off",
-                                         acmod::csp_single_pass(csp) ? "ON" : "off", csp.basicDefaults, csp.spsDefaults,
-                                         csp.basicUser, csp.spsUser));
+            if (isGame) {
+                log(acmod::printf_string(
+                    "ac: setup: Custom Shaders Patch %s; its VR tweaks %s, single-pass stereo %s (CSP's "
+                    "defaults: VR tweaks %d, single-pass %d; the player's vr_tweaks.ini: %d, %d; -1 "
+                    "unset); [SINGLE_PASS_STEREO_REAL] ENABLED: CSP's defaults %d, the player's %d; "
+                    "decided by %s",
+                    csp.installed ? "installed" : "NOT installed",
+                    acmod::csp_effective(csp.basicUser, csp.basicDefaults, true) ? "on" : "off",
+                    acmod::csp_single_pass(csp)    ? "ON"
+                    : acmod::csp_sps_readable(csp) ? "off"
+                                                   : "not read",
+                    csp.basicDefaults, csp.spsDefaults, csp.basicUser, csp.spsUser, csp.spsRealDefaults,
+                    csp.spsRealUser,
+                    !acmod::csp_sps_readable(csp) ? "neither key (CSP's defaults declare none)"
+                    : acmod::csp_sps_real(csp)
+                        ? "[SINGLE_PASS_STEREO_REAL] ENABLED ([BASIC] ENABLED does nothing in this CSP)"
+                        : "[BASIC] ENABLED and [SINGLE_PASS_STEREO] ENABLED"));
+                // Which files and which CSP: the line above alone couldn't tell a stale file from CSP's (issue 133).
+                log(acmod::printf_string(
+                    "ac: setup: CSP version %s; CSP's defaults %s\\extension\\config\\vr_tweaks.ini; the player's %s%s",
+                    csp.version.empty() ? "unknown" : csp.version.c_str(), log_path(game).c_str(),
+                    userFile.empty() ? "(no Documents folder)" : log_path(userFile).c_str(),
+                    acmod::csp_sps_readable(csp) || !csp.installed
+                        ? ""
+                        : "; CSP's defaults don't declare [SINGLE_PASS_STEREO] ENABLED or [SINGLE_PASS_STEREO_REAL] "
+                          "ENABLED: this CSP keeps that switch elsewhere, the player's file's value isn't used"));
+            }
             const std::string refusal = acmod::ac_refusal(isGame, csp, toggle("ac_without_csp") == 1, multiView);
             if (!refusal.empty()) {
                 ok = false;
@@ -470,7 +513,7 @@ public:
     }
     void frame_end() override {
         safely(host_, "frame_end", [&] {
-            // 0.9.4: [experiment] qvfr_off_test=N asked once a frame: from N s on, QVFR passes through for the session.
+            // 0.9.5: [experiment] qvfr_off_test=N asked once a frame: from N s on, QVFR passes through for the session.
             if (w0Attached_ && !w0_.stock() && sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_RUNNING))
                 w0_.off_test_running();
             w0_.fg_thread(0);
@@ -519,14 +562,14 @@ private:
                                             sqvfr::setting_int(host_, "ac_w5_refuse_after", -1),
                                             toggle("ac_w5_layout_probe")));
         w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
-        w0_.configure_fg(toggle("ac_fg_probe") == 1);  // (0.9.4: the frame generation probe, ini only, off by default)
-        w0_.configure_jitter(toggle("ac_jitter_probe") == 1);  // (0.9.5: the jitter-follow probe, ini only, off)
-        {  // 0.9.7: frame generation's inputs (ini only, off by default), after W2's settings
+        w0_.configure_fg(toggle("ac_fg_probe") == 1);  // (0.9.5: the frame generation probe, ini only, off by default)
+        w0_.configure_jitter(toggle("ac_jitter_probe") == 1);  // (0.9.6: the jitter-follow probe, ini only, off)
+        {  // 0.9.8: frame generation's inputs (ini only, off by default), after W2's settings
             std::string box;
             const bool boxSet = sqvfr::setting(host_, "ac_fg_box", box);
             bool boxOk = true;
             acmod::FgenSettings fs = acmod::fgen_settings(toggle("ac_framegen"), boxSet ? &box : nullptr, &boxOk);
-            fs.uiMask = toggle("ac_fg_ui_mask") != 0;  // (0.9.8: default 1; 0 turns only the UI mask off)
+            fs.uiMask = toggle("ac_fg_ui_mask") != 0;  // (0.9.9: default 1; 0 turns only the UI mask off)
             w0_.configure_fgen(fs, sqvfr::framegen_wanted(host_), sqvfr::vectors_offered(host_));
             if (!boxOk)
                 log("ac framegen: ac_fg_box=" + box + " isn't six metres 0..10 (left,right,down,up,front,back): the "
@@ -573,7 +616,7 @@ private:
     // adoption, W0's asked-size copies serve it). W0 binds none of the scene twins.
     void install_multi_view(const wchar_t* ini) {
         if (mvsInstalled_ || mvsTried_ || !core_has_w0(host_) || !host_->multi_view_shaders_install || w0_.stock())
-            return;  // (0.9.4: none in the off test: the game as stock)
+            return;  // (0.9.5: none in the off test: the game as stock)
         mvsTried_ = true;
         const bool slots = sqvfr::multi_view_shaders_slots(host_, kVertexRemapSlot, kPixelRemapSlot);
         if (host_->multi_view_shaders_option) {

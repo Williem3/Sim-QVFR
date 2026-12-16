@@ -9,7 +9,7 @@
 // xrEndFrame the game's four views (ACE: one image, the four side by side) are composed into this layer's own stereo
 // swapchain by the quad compositor (feather, corners, shape, outline, sharpening, colour: the live settings) and that
 // goes to the runtime as the eyes. Anything missing (no D3D12 image, the compositor or the output chain failing): the
-// game's eyes (views 0-1) go out alone, as the 2026-12-09 diagnostic build did.
+// game's eyes (views 0-1) go out alone, as a diagnostic build did.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -30,6 +30,7 @@
 #include "quad/focus_converge.h"
 #include "quad/focus_offset.h"
 #include "quad/focus_turn.h"
+#include "quad/output_density.h"
 #include "log.h"
 #include "xr.h"
 #include "layer/layer.h"
@@ -138,12 +139,10 @@ bool composer_start(XrSession session, const Chain& source) {
         std::lock_guard guard(quad.mutex);
         device = quad.device;
         queue = quad.queue;
-        composer.eyeW = quad.nativeW;
-        composer.eyeH = quad.nativeH;
-        if (quad.maxW)
-            composer.eyeW = std::min(composer.eyeW, quad.maxW / 2);
-        if (quad.maxH)
-            composer.eyeH = std::min(composer.eyeH, quad.maxH);
+        // Both eyes side by side within the runtime's largest image; with wmr fixed output each within its largest
+        // view, the pair within its largest swapchain image (quad/output_density.h).
+        composer.eyeW = output_composer_eye_width(quad.nativeW, quad.maxW, quad.maxSwapW, experiment.fixedOutput);
+        composer.eyeH = output_composer_eye_height(quad.nativeH, quad.maxH, quad.maxSwapH, experiment.fixedOutput);
     }
     if (!device || !queue) {
         composer_fail("not a D3D12 session");

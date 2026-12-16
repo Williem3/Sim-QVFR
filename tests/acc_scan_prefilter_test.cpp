@@ -1,4 +1,4 @@
-// Offline check of ACC's prefiltered full scan ([experiment] acc_rt_scan_prefilter, 2026-12-02 accfg9): focus_cb's
+// Offline check of ACC's prefiltered full scan ([experiment] acc_rt_scan_prefilter, focus_cb's
 // float-by-float scan of a parameter buffer, with each value set tested only where the value map's magnitude buckets
 // say a float may match it, against the scan as it was (every set tested at every float), on random buffers made from
 // real value maps (ACC's geometries outside the cut, in the cut, ACC's room at 200%): every float's bits, the screen

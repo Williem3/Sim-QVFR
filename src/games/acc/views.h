@@ -29,12 +29,12 @@ struct ViewsFixes {
     // more than 16 on edges, the tonemapper's dither a step apart everywhere).
     bool temporal = true;
     // acc_contact_shadows_off: UE's contact shadows held off (r.ContactShadows 0) while QVFR runs. They march each view's
-    // own depth buffer, so the denser focus view finds other occluders than its eye: on the Spa lap of 2026-11-08 the
+    // own depth buffer, so the denser focus view finds other occluders than its eye: on the Spa lap the
     // sunlit band below the windscreen base was lit in one view and shadowed in the other, both ways (docs/recon-acc.md
     // "The dash shadow mismatch"). Off, the gate's A/B had no such flips. Through the diagnostic hold (views_set_diag 3),
     // so Ctrl+Alt+5 and the gate's A/B switch it live.
     bool contactShadowsOff = true;
-    // acc_focus_turn=1: the focus cameras turned towards the gaze with a centred box (the way before 2026-11-08), not
+    // acc_focus_turn=1: the focus cameras turned towards the gaze with a centred box (the way before ), not
     // the eye's camera with the box off-axis.
     bool turnFocus = false;
 };

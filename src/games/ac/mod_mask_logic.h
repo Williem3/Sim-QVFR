@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.4: the focus mask's pure parts, no Direct3D (tests/ac_mask_test.cpp runs them alone). Built
+// Assetto Corsa's mod, 0.9.5: the focus mask's pure parts, no Direct3D (tests/ac_mask_test.cpp runs them alone). Built
 // with the SDK alone: the mask's triangles are the core's (SqvfrHost::focus_mask_mesh, the compositor's own shape and
 // margin); nothing here knows the shape's maths.
 //

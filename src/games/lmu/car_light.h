@@ -69,7 +69,7 @@ public:
     // A car part's draw's spotlights (the headlights; `count` of the indices packed two 16-bit to a uint in `packed`,
     // each below `capacity`): kept for the frame, each once, up to kMaxSpots; and for slot `slot` (drawn this frame:
     // draw() first), up to kSpotsPerSlot of them, so its pixels weigh only the headlights LMU handed that part (the
-    // frame's every one per pixel cost 0.35 ms GPU in the A/B of 2026-11-19).
+    // frame's every one per pixel cost 0.35 ms GPU in the A/B).
     // `origin`, `spotBuffer`: the part's place and LMU's spotlights (64 bytes each, world space): a part handed more
     // than kSpotsPerSlot keeps the strongest at it (colour x attenuation x range falloff), not LMU's first.
     void add_spots(unsigned slot, uint32_t count, const uint32_t* packed, unsigned capacity, const float (&origin)[3],

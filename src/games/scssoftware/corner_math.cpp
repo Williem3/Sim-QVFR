@@ -15,7 +15,7 @@ bool focus_on() { return g.focusPercent && !g.focusOff; }
 // The eye's own sizes: its targets (and the headset's images, within a few texels of them: ATS 5192 against the
 // recommended 5190) and their halvings (the half- and quarter-size passes, the bloom chain), within a pixel of rounding.
 // Not any texture of the eye's proportions: on a near-square eye (Pimax, 6240x6280) every square from 16 to about 157
-// px had them, so the replays twinned 128x128 material textures (2026-11-17).
+// px had them, so the replays twinned 128x128 material textures.
 bool eye_shaped(unsigned w, unsigned h) {
     if (!g.eyeW || w < 16 || w > g.eyeW + 8 || h > g.eyeH + 8)
         return false;

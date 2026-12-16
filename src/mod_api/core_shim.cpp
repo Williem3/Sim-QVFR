@@ -88,10 +88,48 @@ SQVFR_EXTENSION(notice_ext, SqvfrExtNotice, SQVFR_EXT_NOTICE)
 
 namespace sqvfr_shim {
 
+namespace {
+
+// Whether `h`'s table reaches `field` (the header's own fields are read only so far).
+template <class T> bool reaches(const SqvfrHost* h, T SqvfrHost::* field) {
+    const auto offset =
+        static_cast<std::size_t>(reinterpret_cast<const char*>(&(h->*field)) - reinterpret_cast<const char*>(h));
+    return offset + sizeof(T) <= h->size;
+}
+
+// The log's name for this mod: its folder id, else its game's.
+const char* mod_name(const SqvfrHost* h) {
+    if (reaches(h, &SqvfrHost::modId) && h->modId && *h->modId)
+        return h->modId;
+    if (reaches(h, &SqvfrHost::gameId) && h->gameId && *h->gameId)
+        return h->gameId;
+    return "game mod";
+}
+
+}  // namespace
+
 bool bind(const SqvfrHost* h) {
-    if (!h || h->abi != SQVFR_ABI_VERSION || h->size < sizeof(SqvfrHost))
-        return false;  // an older core: some service this mod calls would be missing
+    if (!h || h->abi != SQVFR_ABI_VERSION)
+        return false;
+    char line[256];
+    if (h->size < kOldestHostSize) {  // a pre-2.0.0 core: older than any first-party mod's minSimQvfr
+        if (reaches(h, &SqvfrHost::log) && h->log) {
+            std::snprintf(line, sizeof line,
+                          "%s: this core's host table is %u bytes, shorter than Sim-QVFR 2.0.0's %u: the mod refuses "
+                          "this core",
+                          mod_name(h), h->size, static_cast<unsigned>(kOldestHostSize));
+            h->log(SQVFR_LOG_INFO, line);
+        }
+        return false;
+    }
     host = h;
+    if (h->size < sizeof(SqvfrHost)) {  // an older core than the mod's: entry() answers each newer service's default
+        std::snprintf(line, sizeof line,
+                      "%s: this core's host table is %u bytes, the mod was built for %u: entries beyond it answer "
+                      "their defaults",
+                      mod_name(h), h->size, static_cast<unsigned>(sizeof(SqvfrHost)));
+        simqvfr::log_line(line);
+    }
     return true;
 }
 
@@ -103,11 +141,8 @@ const SqvfrHost* bound_host() { return host; }
 
 namespace simqvfr {
 
-bool framegen_wanted(const wchar_t* ini) {
-    if (auto fn = entry(&SqvfrHost::framegen_wanted))
-        return fn() != 0;
-    return framegen_wanted_ini(ini);
-}
+// Without the entry (every table bind takes reaches it; only a null one): false, as sqvfr::framegen_wanted (mod.hpp).
+bool framegen_wanted(const wchar_t*) { return SQVFR_CALL(framegen_wanted, 0) != 0; }
 
 }  // namespace simqvfr
 

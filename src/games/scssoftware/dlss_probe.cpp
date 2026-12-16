@@ -1012,7 +1012,7 @@ void summary() {
 
 void nudge_report() {
     // Each axis's half of the test on its own (the first 60 frames move x alone, the next 60 y alone): the axis moved per
-    // lag, and the other axis (cross-talk: what the run of 2026-11-30 couldn't tell apart, y only ~55% followed).
+    // lag, and the other axis (cross-talk: what the run couldn't tell apart, y only ~55% followed).
     for (int axis = 0; axis < 2; ++axis) {
         const pm::NudgeStats& s = r.nudgeAxis[axis];
         char lags[600] = "";

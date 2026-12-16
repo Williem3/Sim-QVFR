@@ -122,6 +122,7 @@ MenuLaunch menu_launch_sizes() {
         if (experiment.composing() && !nativeQuad.active && experiment.focusLayer == 0) {
             cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
                                      experiment.outputDensityMax.load(std::memory_order_relaxed));
+            if (experiment.fixedOutput) cap = 1;  // wmr fixed output: the native eye (views4_output_chain)
             if (!experiment.views4ComposeD3D11 && quad.outChain)
                 cap = std::min(cap, quad.outDensity.chainScale);
         }

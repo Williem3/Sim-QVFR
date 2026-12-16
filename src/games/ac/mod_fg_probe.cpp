@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.4: the frame generation probe (mod_fg_probe_logic.h says what it answers). Log only: it draws
+// Assetto Corsa's mod, 0.9.5: the frame generation probe (mod_fg_probe_logic.h says what it answers). Log only: it draws
 // nothing and changes nothing the game draws; its only GPU work is a copy of cbCamera per eye into a staging buffer of its
 // own. Built with the SDK alone. On with [mod_ac] ac_fg_probe=1 (ini only), over the session's scene frames
 // kFgFrom..kFgTo.
@@ -366,7 +366,7 @@ void W0::fg_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
                 fgHudH_[e] = t.h;
                 fgHudFormat_[e] = t.format;
                 fgHudIndex_[e] = index;
-                // 0.9.7: what a UI mask would need of it: its blend (is its alpha the coverage?) and depth states.
+                // 0.9.8: what a UI mask would need of it: its blend (is its alpha the coverage?) and depth states.
                 ID3D11BlendState* blend = nullptr;
                 float factor[4] = {};
                 UINT mask = 0;

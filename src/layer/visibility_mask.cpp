@@ -16,7 +16,7 @@ namespace simqvfr::layer {
 
 // views4 composing: the game draws each eye's hidden-area mesh into every view, so the focus views got the
 // lens mask's black corners in their own frame (ACE: composition run 2; ACC through OpenComposite: a dark rim
-// round the focus area, 2026-11-04). views4_mask=0 answers the hidden
+// round the focus area). views4_mask=0 answers the hidden
 // mesh with one zero-area triangle: nothing is masked in any view (the lenses hide those pixels anyway).
 // views4_test_visible_mask=1 answers the visible mesh with the whole view, as runtimes that offer one (VDXR) do, to
 // reproduce their path on one that doesn't (SteamVR with the Pimax).

@@ -85,7 +85,7 @@ int SIM_QVFR_TEST_MAIN() {
         check(f.feed(d, t, s) == Verdict::Live && f.event().kind == GazeFilterEvent::Dropped,
               "the next sample back where the eyes were: live, the candidate dropped");
     }
-    {  // A far look the tracker then holds (the value repeating, gazefix2's 31 deg right for 2.6 s): followed after 100 ms.
+    {  // A far look the tracker then holds (the value repeating, a test run's 31 deg right for 2.6 s): followed after 100 ms.
         GazeFilter f;
         double t = 0;
         settle(f, -21, 11, t, s);

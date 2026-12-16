@@ -44,7 +44,7 @@ inline bool projection_of_pair(const float (&view)[16], const float (&viewProj)[
 // projection_of_pair's inverse: the viewProj the draws upload (reversed depth, as the depth target holds it) from a view
 // and a projection in the eye slot's convention (ordinary depth: what projection_of_pair and the renderer's eye slot
 // give). Night car lighting unprojects the depth target with it: the ordinary product read every surface as at the
-// near plane (2026-11-19: lights off the cars, the car's own panels doubled, in whichever eye took this camera).
+// near plane (lights off the cars, the car's own panels doubled, in whichever eye took this camera).
 inline void view_proj_of_pair(const float (&view)[16], const float (&projection)[16], float (&viewProj)[16]) {
     namespace dlss = simqvfr::dlss;
     const dlss::M4 m = dlss::mul(dlss::from_floats(view), dlss::reversed_depth(dlss::from_floats(projection)));
@@ -65,7 +65,7 @@ inline bool same_eye(const float (&projection)[16], const float (&eye)[16]) {
 // The pair a full pass gives up for a new one (mvr_pass_cars.h keep_view_pair: it keeps `count`): the one with the
 // fewest static-world draws, among equals the first from `next` on. The world's camera has the most, so it stays
 // whatever is drawn after it: a grid of cars draws hundreds of pairs with the eye's FOV in their own spaces, and
-// replacing the oldest lost the world's camera to them for the first seconds of a race (2026-12-08: DLSS took one of
+// replacing the oldest lost the world's camera to them for the first seconds of a race (DLSS took one of
 // theirs, another each pass, and the picture tore).
 inline int pair_to_replace(const std::uint32_t* worldDraws, int count, int next) {
     int at = next % count;

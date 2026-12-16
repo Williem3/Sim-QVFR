@@ -970,7 +970,7 @@ int SIM_QVFR_TEST_MAIN() {
     }
     {
         // Frame records: filled and composed in lockstep, each composition gets its own frame's record. Two
-        // records filled and never composed (2026-11-02, the focus lagging the eyes) put every composition two
+        // records filled and never composed (the focus lagging the eyes) put every composition two
         // frames behind; after a while of that the queue resyncs to the newest record.
         using namespace simqvfr;
         using namespace simqvfr::layer;
@@ -1066,7 +1066,7 @@ int SIM_QVFR_TEST_MAIN() {
         check(!gazeThread.thread.joinable(), "gaze thread: stops with the session");
         // ACE syncing no actions: no gaze thread (none runs then), gaze_now looks up inline. Checked with the thread
         // stopped: while it ran, its own lookups at 40 Hz fell inside this call's window (a fifth to a whole ms, the
-        // runtime-info ini read) and counted as the call's, 3-7 in 300 calls under the full suite (2026-11-11).
+        // runtime-info ini read) and counted as the call's, 3-7 in 300 calls under the full suite.
         {
             std::lock_guard guard(gaze.mutex);
             gaze.appSyncs = 0;

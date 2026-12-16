@@ -2,16 +2,23 @@
 // shadow and the atmosphere maps, each prepared and recorded at the Close of the game list with its pass.
 #include "replay_internal.h"
 
+#include <d3dcompiler.h>
+
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../../log.h"
 #include "fingerprint.h"
 #include "fingerprint_gate.h"
 #include "replay_mirror.h"
+#include "replay_rest.h"
 #include "replay_shaders.h"
+#include "screen_shadow.h"
 
 namespace simqvfr::replay_detail {
 
@@ -81,7 +88,7 @@ void structured_views(ID3D12Resource* r, UINT elements, UINT stride, UINT uavSlo
 
 // Under focus.lock: the twin of the stereo scene depth: single-sample R32_TYPELESS (what the tile and shadow passes
 // read as R32_FLOAT), the largest, ACE's msaaDepth by name on a tie. Not just "the largest depth": flagsDepth (D32) is
-// the same size, and hash order picked it in one run (tiles and shadows stopped, 2026-11-13 10:01).
+// the same size, and hash order picked it in one run (tiles and shadows stopped).
 const Twin* scene_depth_twin() {
     const Twin* best = nullptr;
     for (const auto& [game, tw] : focus.twins) {
@@ -95,14 +102,48 @@ const Twin* scene_depth_twin() {
     return best;
 }
 
-// Our single-sample resolves rest as shader resources; twins rest as their kind (`otherwise`).
+// Our single-sample resolves rest as shader resources; twins rest as their kind (`otherwise`). Decided from the
+// resource too: a resolve retired since (made again on another thread) no longer matches by identity, and taken for a
+// depth twin it got a DEPTH_WRITE barrier, which its flags don't allow.
 D3D12_RESOURCE_STATES rest_of(ID3D12Resource* r, D3D12_RESOURCE_STATES otherwise) {
     if (r && (r == focus.resolvedDepth.Get() || r == focus.resolvedVelocity.Get() || r == focus.closestDepth.Get()))
         return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    return otherwise;
+    return r ? rest_by_flags(r->GetDesc().Flags, otherwise) : otherwise;
 }
 
 namespace {
+// ace_replay_barrier_trace: a step's depth barriers, for its first recordings after its depth or our resolve changed.
+struct BarrierTrace {
+    ID3D12Resource *depth = nullptr, *resolved = nullptr;
+    int left = 0;
+};
+void trace_barrier(BarrierTrace& t, const char* step, ID3D12Resource* res, D3D12_RESOURCE_STATES from,
+                   D3D12_RESOURCE_STATES to) {
+    if (!focus.settings.barrierTrace || !res) return;
+    AcquireSRWLockExclusive(&focus.lock);
+    ID3D12Resource* const resolved = focus.resolvedDepth.Get();
+    if (res != t.depth || resolved != t.resolved) {
+        t.depth = res;
+        t.resolved = resolved;
+        constexpr int kTracedRecordings = 8;
+        t.left = 2 * kTracedRecordings;  // two barriers a recording
+    }
+    const bool say = t.left > 0;
+    if (say) --t.left;
+    ReleaseSRWLockExclusive(&focus.lock);
+    if (!say) return;
+    const D3D12_RESOURCE_DESC d = res->GetDesc();
+    logf(
+        "replay trace: %s barrier res %p (fmt %d, samples %u, flags DS%d UAV%d RT%d) 0x%x -> 0x%x, resolvedDepth now "
+        "%p (same %d)",
+        step, static_cast<void*>(res), static_cast<int>(d.Format), d.SampleDesc.Count,
+        (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? 1 : 0,
+        (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? 1 : 0,
+        (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ? 1 : 0, static_cast<unsigned>(from),
+        static_cast<unsigned>(to), static_cast<void*>(resolved), res == resolved ? 1 : 0);
+}
+BarrierTrace tilesTrace, shadowTrace;  // (under focus.lock)
+
 // Under focus.lock: our tile resources and descriptors for this frame's tile passes; the game's tile-list indices.
 const Twin* focus_tiles_prepare(const Stream::TileDispatch& frustums) {
     if (focus.tilesBroken || !focus.bindlessBase.ptr || !frustums.heap)
@@ -254,7 +295,10 @@ void focus_tiles_record(List* gameList, const Stream& s) {
     }
     Replay* r = nullptr;
     UINT fw = 0, fh = 0;
-    ID3D12Resource* depth = nullptr;
+    // The depth and its rest state taken together under the lock: our MSAA resolve may be made again on another thread
+    // meanwhile (rest_of would then no longer know it as ours), and held until the list is recorded.
+    ComPtr<ID3D12Resource> depthHeld;
+    D3D12_RESOURCE_STATES depthRest = D3D12_RESOURCE_STATE_DEPTH_WRITE;
     bool fromShaderResource = false;
     AcquireSRWLockExclusive(&focus.lock);
     const Twin* twin = focus_tiles_prepare(*fr[0]);
@@ -274,13 +318,15 @@ void focus_tiles_record(List* gameList, const Stream& s) {
     if (r) {
         fw = twin->focusW;
         fh = twin->focusH;
-        depth = twin->focus.Get();
+        depthHeld = twin->focus;
+        depthRest = rest_of(depthHeld.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
         fromShaderResource = focus.tilesShaderResource;
         focus.tilesShaderResource = true;
     }
     ReleaseSRWLockExclusive(&focus.lock);
     if (!r)
         return;
+    ID3D12Resource* const depth = depthHeld.Get();
     const UINT ftx = (fw + 15) / 16, fty = (fh + 15) / 16;  // the focus views' tiles (per eye)
     inReplay = true;
     r->allocator->Reset();
@@ -289,7 +335,8 @@ void focus_tiles_record(List* gameList, const Stream& s) {
     gpu_stamp(l, kStepTiles);
     ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
-    barrier(l, depth, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    trace_barrier(tilesTrace, "tiles", depth, depthRest, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    barrier(l, depth, depthRest, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (fromShaderResource)
         for (int e = 0; e < 2; ++e)
             for (ID3D12Resource* b : {focus.opaque[e].Get(), focus.transparent[e].Get()})
@@ -371,7 +418,8 @@ void focus_tiles_record(List* gameList, const Stream& s) {
     for (int e = 0; e < 2; ++e)
         for (ID3D12Resource* b : {focus.opaque[e].Get(), focus.transparent[e].Get()})
             barrier(l, b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-    barrier(l, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE));
+    trace_barrier(tilesTrace, "tiles", depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthRest);
+    barrier(l, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthRest);
     l->Close();
     inReplay = false;
     AcquireSRWLockExclusive(&focus.lock);
@@ -911,7 +959,8 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     if (!normalsPass || s.shadowDraws.size() < 2 || !normalsPass->cbv2)
         return;
     Replay* r = nullptr;
-    ID3D12Resource* depth = nullptr;
+    ComPtr<ID3D12Resource> depthHeld;  // and its rest state: taken together under the lock (focus_tiles_record)
+    D3D12_RESOURCE_STATES depthRest = D3D12_RESOURCE_STATE_DEPTH_WRITE;
     UINT fw = 0, fh = 0;
     AcquireSRWLockExclusive(&focus.lock);
     const Twin* twin = scene_depth_twin();
@@ -923,12 +972,13 @@ void focus_shadow_record(List* gameList, const Stream& s) {
              twin ? twin->eyeH : 0, twin && focus.depthForTiles == twin->focus.Get() ? "the same" : "another");
     // ACE 0.9 draws its deferred shadow at half the eye's size, 0.10 at the eye's (its draws' viewports): ours alike, or
     // the shadow draws' constants (made for ACE's size) read our focus normals and depth at the wrong places and the focus
-    // views came out with no shadow at all (2026-12-09 fix3 run P; the census: deferredShadow 2076x833).
+    // views came out with no shadow at all (fix3 run P; the census: deferredShadow 2076x833).
     const bool full = ok && twin->eyeW > 0 && s.shadowDraws[0].viewport.Width >= 0.75f * static_cast<float>(twin->eyeW);
     if (ok) {
         fw = twin->focusW;
         fh = twin->focusH;
-        depth = twin->focus.Get();
+        depthHeld = twin->focus;
+        depthRest = rest_of(depthHeld.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
         if (!focus.normals || fw != focus.shadowFw || fh != focus.shadowFh || full != focus.shadowFull) {
             retire(focus.normals.Get());
             retire(focus.shadow.Get());
@@ -985,6 +1035,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     ReleaseSRWLockExclusive(&focus.lock);
     if (!r)
         return;
+    ID3D12Resource* const depth = depthHeld.Get();
     inReplay = true;
     r->allocator->Reset();
     List* l = r->list.Get();
@@ -1032,7 +1083,8 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     const_dump_record_kind(l, mine[0], true, 7);
     // 2. ACE's normal reconstruction from our focus depth into our normals.
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    barrier(l, depth, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE), read);
+    trace_barrier(shadowTrace, "shadow", depth, depthRest, read);
+    barrier(l, depth, depthRest, read);
     barrier(l, focus.normals.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     l->SetComputeRootSignature(normalsPass->root);
     l->SetPipelineState(normalsPass->pso);
@@ -1066,13 +1118,14 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         l->SetGraphicsRootConstantBufferView(5, mine[1 + e]);
         // ACE 0.10: root 6 is the cascade shadow maps' bindless array (SRVs at t0 space 4: the PS's sampleCmp of each
         // cascade, textureIndex in Csm[]); 0.9 had no root 6. Left unbound, the focus views read no shadow map and came
-        // out all in shadow (2026-12-09 run Y: "[6] table SRV x131072 at 0 space 4").
+        // out all in shadow ("[6] table SRV x131072 at 0 space 4").
         if (d.tables[6].ptr)
             l->SetGraphicsRootDescriptorTable(6, listed(d.tables[6]));
         l->DrawInstanced(3, 1, 0, 0);
     }
     barrier(l, focus.shadow.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-    barrier(l, depth, read, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE));
+    trace_barrier(shadowTrace, "shadow", depth, read, depthRest);
+    barrier(l, depth, read, depthRest);
     barrier(l, focus.shadowConstants.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     l->Close();
     inReplay = false;
@@ -1624,6 +1677,306 @@ void focus_atmo_record(List* gameList, const Stream& s) {
     focus.atmoReady = true;
     ReleaseSRWLockExclusive(&focus.lock);
     focus.atmoReplays.fetch_add(1, std::memory_order_relaxed);
+}
+
+// ---- The focus views' screen-space shadow (screen_shadow.h) -------------------------------------------------------
+//
+// ACE's screenSpaceShadowMapIndex (R_MAPS + 1 .x) names a map its lighting reads at the pixel's screen position; the
+// focus views read the eye's whole map squeezed into the box (issue 86). Ours is that map resampled through each box,
+// recorded at the start of each focus scene replay that draws colour: that replay runs right after ACE's own list
+// (replay_interleave), so ACE's screen-space shadow passes, which come before its lighting, have written this frame's
+// map, and the resample's shader takes the map by the index in the list's own constants, the one ACE's draws read.
+// (recon: ace/focus-screen-space-shadow)
+
+void focus_sss_compile() {
+    ComPtr<ID3DBlob> code, errors, blob;
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kBindlessRange, 0, 1, 0},
+                                        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0}};
+    D3D12_ROOT_PARAMETER p[5] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[0].Constants = {0, 0, kScreenShadowParams};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p[1].Descriptor = {1, 0};
+    p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[2].DescriptorTable = {1, &ranges[0]};
+    p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[3].DescriptorTable = {1, &ranges[1]};
+    p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p[4].Descriptor = {1, 0};
+    D3D12_STATIC_SAMPLER_DESC lin{};
+    lin.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    lin.AddressU = lin.AddressV = lin.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    lin.MaxLOD = D3D12_FLOAT32_MAX;
+    lin.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    const D3D12_ROOT_SIGNATURE_DESC desc{5, p, 1, &lin, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT}, readHeap{D3D12_HEAP_TYPE_READBACK};
+    constexpr UINT64 kInfoBytes = 256;  // the report: 32 bytes used
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = kInfoBytes;
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.SampleDesc = {1, 0};
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    buffer.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_RESOURCE_DESC read = buffer;
+    read.Flags = D3D12_RESOURCE_FLAG_NONE;
+    void* mapped = nullptr;
+    const D3D12_RANGE all{0, 0};
+    bool ok = SUCCEEDED(D3DCompile(kScreenShadowShader, sizeof(kScreenShadowShader) - 1, "focus-screen-shadow",
+                                   pass_rows_macros(), nullptr, "main", "cs_5_1",
+                                   D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, 0, &code, &errors)) &&
+              SUCCEEDED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) &&
+              SUCCEEDED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                    IID_PPV_ARGS(&focus.sssRoot)));
+    if (ok) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+        pso.pRootSignature = focus.sssRoot.Get();
+        pso.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        ok = SUCCEEDED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&focus.sssPso))) &&
+             SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                       IID_PPV_ARGS(&focus.sssInfo))) &&
+             SUCCEEDED(device->CreateCommittedResource(&readHeap, D3D12_HEAP_FLAG_NONE, &read,
+                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&focus.sssInfoRead))) &&
+             SUCCEEDED(focus.sssInfoRead->Map(0, &all, &mapped)) && mapped;
+    }
+    if (!ok) {
+        logf(
+            "replay focus: screen-space shadow: the resample shader or its buffers failed (%s); the focus views read "
+            "ACE's map as before",
+            errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+        focus.sssPso.Reset();
+        focus.sssBroken = true;
+        return;
+    }
+    focus.sssInfoMapped = static_cast<const uint32_t*>(mapped);
+}
+
+namespace {
+// Typed UAV stores every D3D12 GPU takes: our map in ACE's own format when it is one of these.
+bool sss_storable(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R8_UNORM:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Under focus.lock, once: every view of a texture whose name has "hadow" in it (what the map is called on this ACE).
+void sss_log_names() {
+    std::string names;
+    std::unordered_set<ID3D12Resource*> seen;
+    for (const auto& [ptr, info] : focus.srvInfo) {
+        ID3D12Resource* r = info.first.Get();
+        if (!r || seen.size() >= 32 || !seen.insert(r).second) continue;
+        const std::string n = debug_name(r);
+        if (n.find("hadow") == std::string::npos) continue;
+        const D3D12_RESOURCE_DESC d = r->GetDesc();
+        char one[160];
+        std::snprintf(one, sizeof(one), " %s %llux%u format %d;", n.c_str(), static_cast<unsigned long long>(d.Width),
+                      d.Height, static_cast<int>(d.Format));
+        names += one;
+    }
+    logf("replay focus: screen-space shadow: ACE's textures with \"hadow\" in their name among its shader views:%s",
+         names.empty() ? " none" : names.c_str());
+}
+
+// Under focus.lock: our slots' views of our map, or a null UAV before it is made (the probe binds the UAV table).
+void sss_write_views() {
+    const DXGI_FORMAT format = focus.sssMap ? focus.sssFormat : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    inReplay = true;
+    if (focus.sssMap) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = format;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2D.MipLevels = 1;
+        srvViewOriginal(device.Get(), focus.sssMap.Get(), &v, game_cpu(focus.slotFirst + kScreenShadowSrv));
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.Format = format;
+    u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    uavViewOriginal(device.Get(), focus.sssMap.Get(), nullptr, &u, game_cpu(focus.slotFirst + kScreenShadowUav));
+    inReplay = false;
+    focus.sssViewsHeap = focus.gameHeap.Get();
+}
+
+// Under focus.lock: ACE's report (kScreenShadowShader's info) read: our map made (again) at ACE's map's size and layout.
+void sss_take_info(const uint32_t (&u)[8]) {
+    float half, tw, th, ew, eh;
+    std::memcpy(&half, &u[3], 4);
+    std::memcpy(&tw, &u[4], 4);
+    std::memcpy(&th, &u[5], 4);
+    std::memcpy(&ew, &u[6], 4);
+    std::memcpy(&eh, &u[7], 4);
+    const uint32_t idx = u[0], w = u[1], h = u[2];
+    if (!focus.sssNamesLogged) {
+        focus.sssNamesLogged = true;
+        sss_log_names();
+    }
+    if (idx >= kBindlessRange || !w || !h || w > 16384 || h > 16384) {
+        if (!focus.sssMissLogged) {
+            focus.sssMissLogged = true;
+            logf("replay focus: screen-space shadow: ACE's stereo scene constants name no map (index %d, size %ux%u: "
+                 "its screen-space shadows off?); the focus views keep ACE's index",
+                 static_cast<int>(idx), w, h);
+        }
+        focus.sssAceIndex = idx;
+        return;
+    }
+    const bool stereo = screen_shadow_stereo(w, h, tw, th, ew, eh);
+    // ACE's own view of it: its debug name and format (our records of ACE's shader views)
+    std::string name = "(no view record)";
+    DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+    if (const auto it = focus.srvInfo.find(ace_cpu(focus.baseIndex + idx).ptr);
+        it != focus.srvInfo.end() && it->second.first) {
+        name = debug_name(it->second.first.Get());
+        viewFormat = it->second.second.Format;
+    }
+    if (!screen_shadow_screen_shaped(w, h, stereo, ew, eh)) {  // (ACE's 1x1 placeholder: its shadows off)
+        if (idx != focus.sssAceIndex || w != focus.sssSkipW || h != focus.sssSkipH)
+            logf(
+                "replay focus: screen-space shadow: ACE's map is %s %ux%u, not a screen map (an eye %gx%g); the focus "
+                "views keep ACE's index %u",
+                name.c_str(), w, h, ew, eh, idx);
+        focus.sssSkipW = w;
+        focus.sssSkipH = h;
+        retire(focus.sssMap.Get());
+        focus.sssMap.Reset();
+        focus.sssReady = false;
+        focus.sssW = focus.sssH = 0;
+        focus.sssAceIndex = idx;
+        sss_write_views();  // (a null UAV again: the probe binds it)
+        return;
+    }
+    focus.sssSkipW = focus.sssSkipH = 0;
+    const DXGI_FORMAT format = sss_storable(viewFormat) ? viewFormat : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (focus.sssMap && w == focus.sssW && h == focus.sssH && stereo == focus.sssStereo && format == focus.sssFormat) {
+        focus.sssAceIndex = idx;
+        return;
+    }
+    retire(focus.sssMap.Get());
+    focus.sssMap.Reset();
+    focus.sssReady = false;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = w;
+    d.Height = h;
+    d.DepthOrArraySize = d.MipLevels = 1;
+    d.Format = format;
+    d.SampleDesc = {1, 0};
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
+                                               D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
+                                               IID_PPV_ARGS(&focus.sssMap)))) {
+        logf("replay focus: screen-space shadow: our %ux%u map could not be made; the focus views keep ACE's index", w,
+             h);
+        focus.sssMap.Reset();
+        focus.sssBroken = true;
+        return;
+    }
+    focus.sssW = w;
+    focus.sssH = h;
+    focus.sssStereo = stereo;
+    focus.sssFormat = format;
+    focus.sssAceIndex = idx;
+    sss_write_views();
+    logf(
+        "replay focus: screen-space shadow: ACE's map found: %s, %ux%u, format %d (ours %d), bindless %u (row %u.x), "
+        "%s (the stereo target %gx%g, an eye %gx%g, half width %g); ours made at that size, bindless %u",
+        name.c_str(), w, h, static_cast<int>(viewFormat), static_cast<int>(format), idx, pass_rows().maps + 1,
+        stereo ? "both eyes side by side" : "one eye", tw, th, ew, eh, half,
+        focus.slotFirst + kScreenShadowSrv - focus.baseIndex);
+}
+}  // namespace
+
+ScreenShadowPlan focus_sss_prepare(const Stream& s, bool mono, bool colour) {
+    ScreenShadowPlan p;
+    if (!focus.settings.screenShadow || focus.sssBroken || !focus.sssPso || !focus.sssInfoMapped || !focus.gameHeap ||
+        !focus.slotFirst || focus.tilesBroken || !focus.centresKnown)
+        return p;
+    const uint64_t frame = focus.frame.load(std::memory_order_relaxed);
+    if (focus.sssViewsHeap != focus.gameHeap.Get()) sss_write_views();
+    // ACE's report: read 8 frames after its copy (the GPU is past it by then), then again every 300 frames (a live
+    // settings change can make ACE's map again at another size), every 30 until our map is made.
+    if (focus.sssInfoAt && frame >= focus.sssInfoAt - 1 + 8) {
+        uint32_t u[8];
+        std::memcpy(u, focus.sssInfoMapped, sizeof(u));
+        focus.sssInfoAt = 0;
+        focus.sssInfoNext = frame + (focus.sssMap ? 300 : 30);
+        if (std::any_of(std::begin(u), std::end(u), [](uint32_t x) { return x != 0; }))  // (all 0: its list never ran)
+            sss_take_info(u);
+        if (focus.sssBroken) return p;
+    }
+    const bool ours = screen_shadow_ours(focus.settings.screenShadow, focus.samplesTaken.load());
+    if (!mono && !s.passConstants.empty()) {
+        p.copyInfo = !focus.sssInfoAt && frame >= focus.sssInfoNext;
+        if (p.copyInfo) focus.sssInfoAt = frame + 1;
+        const bool resample = ours && colour && focus.sssMap;
+        p.record = p.copyInfo || resample;
+        p.probe = !resample;
+        if (resample) {
+            p.map = focus.sssMap;
+            p.w = focus.sssW;
+            p.h = focus.sssH;
+            p.stereo = focus.sssStereo;
+            focus_centres(p.centre);
+            focus.sssReady = true;  // (this replay writes it before its own draws read it)
+        }
+    }
+    if (ours && focus.sssReady && focus.sssMap) p.ourSrv = focus.slotFirst + kScreenShadowSrv - focus.baseIndex;
+    return p;
+}
+
+void focus_sss_record(List* l, const Stream& s, const ScreenShadowPlan& p) {
+    if (!p.record || s.passConstants.empty()) return;
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
+    l->SetDescriptorHeaps(1, heaps);
+    float region[2];
+    eye_source_region(true, false, region);  // ACE's map is drawn like its eyes: the region in use of it
+    uint32_t c[kScreenShadowParams] = {};
+    const float box[2] = {static_cast<float>(focus.settings.boxFraction), focus_box_y()};
+    std::memcpy(&c[0], box, sizeof(box));
+    std::memcpy(&c[2], p.centre, sizeof(p.centre));  // cx0, cy0, cx1, cy1
+    c[6] = p.w;
+    c[7] = p.h;
+    c[8] = p.stereo ? 1u : 0u;
+    c[9] = p.probe ? 1u : 0u;
+    std::memcpy(&c[10], region, sizeof(region));
+    if (!p.probe)
+        barrier(l, p.map.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    l->SetComputeRootSignature(focus.sssRoot.Get());
+    l->SetPipelineState(focus.sssPso.Get());
+    l->SetComputeRoot32BitConstants(0, kScreenShadowParams, c, 0);
+    l->SetComputeRootConstantBufferView(1, s.passConstants[0]);
+    l->SetComputeRootDescriptorTable(2, game_gpu(focus.baseIndex));
+    l->SetComputeRootDescriptorTable(3, game_gpu(focus.slotFirst + kScreenShadowUav));
+    l->SetComputeRootUnorderedAccessView(4, focus.sssInfo->GetGPUVirtualAddress());
+    l->Dispatch(p.probe ? 1 : (p.w + 7) / 8, p.probe ? 1 : (p.h + 7) / 8, 1);
+    if (!p.probe)
+        barrier(l, p.map.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    if (p.copyInfo) {
+        barrier(l, focus.sssInfo.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        l->CopyBufferRegion(focus.sssInfoRead.Get(), 0, focus.sssInfo.Get(), 0, 32);
+        barrier(l, focus.sssInfo.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    if (!p.probe) focus.sssReplays.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace simqvfr::replay_detail

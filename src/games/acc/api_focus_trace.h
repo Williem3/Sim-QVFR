@@ -1,7 +1,7 @@
-// The settings resilience trace's side in api_focus.cpp ([experiment] acc_settings_trace=1; settings_trace.h): the facts
-// of each frame's chain gathered where api_focus.cpp decides, into the ledger, near misses and pass records. Defined in
-// api_focus_trace.inl, compiled inside api_focus.cpp (it reads that file's state). Every hook is a no-op while `on` is
-// false (api_focus.cpp asks `on` first where a hook would cost anything).
+// The settings resilience trace's side in the API route, api_focus/ ([experiment] acc_settings_trace=1; settings_trace.h): the facts
+// of each frame's chain gathered where api_focus/ decides, into the ledger, near misses and pass records. Defined in
+// api_focus_trace.inl, compiled as api_focus/trace.cpp (it reads the route's state). Every hook is a no-op while `on` is
+// false (api_focus/ asks `on` first where a hook would cost anything).
 #pragma once
 
 #include <d3d11.h>
@@ -18,10 +18,10 @@ namespace acc::focus_trace {
 extern bool on;  // this session (api_focus_start, from api_focus_config's [experiment] acc_settings_trace)
 
 // api_focus_config: [experiment] acc_settings_trace and acc_settings_steps, kept for every session of the process (ACC
-// ends its first OpenXR session and makes another: 2026-12-02 06:59:43, the trace's start in the second session must
+// ends its first OpenXR session and makes another: the trace's start in the second session must
 // see the key again; api_focus_config runs once).
 void configure(const wchar_t* ini);
-void start();  // api_focus_start (under api_focus.cpp's mutex): the settings snapshot, the step script loaded
+void start();  // api_focus_start (under api_focus/state.cpp's mutex): the settings snapshot, the step script loaded
 void stop();   // api_focus_stop (the keys stay: the next session's start turns the trace on again)
 // api_focus_frame_end, every frame: the fixes' A/B ([experiment] acc_settings_ab_seconds, whether the trace is on or
 // not); with the trace on, the ledger, the settings' poll, captures, the marker.
@@ -30,7 +30,7 @@ void frame_end();
 // The draw or dispatch being observed (on_draw_call / on_dispatch): a capture frame's pass record line, and the bound
 // state a near miss describes.
 void pass_begin(ID3D11DeviceContext* context, bool compute, unsigned count, unsigned instances, unsigned z, int entry);
-void role(const char* role);  // what api_focus.cpp took it for (the record's role=)
+void role(const char* role);  // what api_focus/ took it for (the record's role=)
 // A recogniser's verdict on it: logged when it is a near miss (pass_classify.h Verdict), at most 3 per key and epoch.
 void near_miss(const char* recogniser, const pass_classify::Verdict& v);
 // hzb_eye's facts for a dispatch (its near miss), `eye` its answer.
@@ -54,7 +54,7 @@ void scene_end(int rule);            // the scene's end, by which rule (pass_cla
 void tallest(ID3D11View* target);   // a target after the base pass (the scene's end not seen: how tall they got)
 bool census_wanted(uint64_t frame);  // census_frame: a capture frame
 
-// Phase 6 (accset5). The picture probe's sample (api_focus_atlas, once a second): the window's picture lines.
+// Phase 6. The picture probe's sample (api_focus_atlas, once a second): the window's picture lines.
 void picture_sample(const settings_trace::PictureSample& s);
 // The step pictures asked for (a step's capture with the fixes ON or OFF): true once per request, with the file names'
 // lead ("launch1-step2-fixesON") and whether the mirror View's image goes with them (a Mirrors step).

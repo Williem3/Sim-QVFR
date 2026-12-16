@@ -1,23 +1,12 @@
 // The eye tracker's samples checked before the focus box follows them (gaze.cpp): a tracker that stops updating, or
 // sends far-off samples, while it still flags the gaze tracked.
 //
-// Measured 2026-11-30 (LMU, Pimax Dream Air, gaze trace): the gaze, eye-in-head, kept the very same value for 0.3-4.2 s
-// at a time (12 times over a second in three minutes, most when looking up), every lookup flagged valid and tracked;
-// the box sat where the tracker last had the eyes ("it hits a wall"). Twice a single sample 40-57 deg off came and then
-// held ("the focus disappeared"). Before the session was FOCUSED the gaze was one constant value for 88 s.
-//
-// The gazefix1 run (2026-11-30) showed both checks as first written missing: the "same" value differed in its low bits
-// (the VIEW lookup's head pose), so an exact compare never saw a freeze (31% of the time the gaze stayed within 0.01 deg
-// for over 150 ms, 0 freezes found); and a glitch that held for a few samples confirmed itself on its second sample
-// (8 of 8 far samples followed; 14 excursions over 15 deg, out and back within 0.7 s, followed for up to 35 frames).
-//
-// The gazefix2 run (2026-11-30, after a Pimax recalibration) showed what a freeze is on this tracker: it sends no new
-// value while the eye holds still (p50 190-320 ms, often over a second, up to 4-5 s, at the edges and inside alike),
-// the head still too (0.0-0.8 deg) at values the eyes plausibly held (a mirror, the screen's edge). Letting those go
-// after a second sent the box to the centre on every long look, and a held far look never confirmed. The gazefix3 run
-// showed the reading frozen through head turns both with the eyes on a spot in the cockpit (it froze 743 ms through a
-// 5 deg turn, then caught up with the gaze back on the spot) and with the eyes riding along with the head (22 deg in
-// 0.2 s): neither is a broken tracker, so a freeze never sends the box to the centre.
+// Why both checks exist (Pimax Dream Air gaze traces): a tracker can hold one value for seconds while flagged valid
+// (the box "hits a wall"), and can send a single sample 40+ deg off that then holds ("the focus disappeared"). A
+// frozen value still differs in its low bits (the VIEW lookup's head pose), so freezes are found by tolerance, not an
+// exact compare; and a jump must be confirmed over time, not by its second sample. A frozen reading is also what a
+// healthy tracker sends while the eye holds still, even through head turns, so a freeze never sends the box to the
+// centre. (recon: quad/gaze-filter-runs)
 //
 // Frozen: the gaze (eye-in-head) within `freezeTolDeg` of the value its run began with for `freezeMs` (measured against
 // the run's first value, so a slow drift can't keep it live). Held (the caller keeps the last live gaze's spot in the

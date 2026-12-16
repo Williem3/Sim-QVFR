@@ -135,7 +135,7 @@ int SIM_QVFR_TEST_MAIN() {
                   ls::option_index(*mirror, "150") == ls::option_index(*mirror, "150.0") &&
                   ls::option_index(*mirror, "0.0") == 0 && ls::option_index(*mirror, "120.0") == -1,
               "table: mirror draw distance finds LMU's float values, 0.0 is the circuit's default");
-        // What LMU's menu shows for a stored value: Willie's Settings.JSON against his in-game screenshots, 2026-12-06.
+        // What LMU's menu shows for a stored value: Willie's Settings.JSON against his in-game screenshots.
         auto shown_as = [](const char* key, const char* value) -> std::wstring {
             for (const ls::Def& d : ls::defs())
                 if (std::string(d.key) == key) {
@@ -160,7 +160,7 @@ int SIM_QVFR_TEST_MAIN() {
                   shown_as("Special FX", "1") == L"Low" && shown_as("Shadow Blur", "2") == L"Optimal" &&
                   shown_as("MSAA", "0") == L"None",
               "table: texture filter, shadows, special effects, shadow blur and MSAA named as the game names them");
-        // Visible Vehicles and Headlights: − / + steppers, as LMU's own arrows (Willie, 2026-12-06).
+        // Visible Vehicles and Headlights: − / + steppers, as LMU's own arrows (Willie).
         const ls::Def* cars = nullptr;
         const ls::Def* lights = nullptr;
         for (const ls::Def& d : ls::defs()) {

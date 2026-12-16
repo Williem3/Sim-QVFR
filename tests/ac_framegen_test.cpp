@@ -1,4 +1,4 @@
-// Assetto Corsa's mod 0.9.7, frame generation's inputs, their pure parts and their draws on WARP
+// Assetto Corsa's mod 0.9.8, frame generation's inputs, their pure parts and their draws on WARP
 // (src/games/ac/mod_fgen_logic.h, mod_fgen_draw.h): the head box's key; cbCamera's convention read from a projection
 // stored as the game stores it (and its controls: stored as the helper's, w = z, no projection); the depth terms from
 // near and far against the projection's own; the focus view's remap as the helper's postProjection against the twins'
@@ -68,7 +68,7 @@ float PsDepth(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Depth {
 }
 float g(float2 q) { return 0.5 + 0.4 * sin(q.x * 0.7) * cos(q.y * 0.5); }
 cbuffer K : register(b0) { float4 shift; };
-// 0.9.8: a HUD-like draw over the eye (96 wide): alpha 1 over eye x < 40, 0.5 over 40..60, 0 beyond (by its texture
+// 0.9.9: a HUD-like draw over the eye (96 wide): alpha 1 over eye x < 40, 0.5 over 40..60, 0 beyond (by its texture
 // coordinate, so a viewport mapped elsewhere draws the same eye pixels).
 struct U { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 U VsUv(uint id : SV_VertexID) {
@@ -265,7 +265,7 @@ int SIM_QVFR_TEST_MAIN() {
         g.views = 4;
         g.refused = 12;
         g.fit.reads = 20;
-        // The world: judged where the two fetches differ (0.9.8): 480 the vectors predict (zero vectors don't), 60 the
+        // The world: judged where the two fetches differ (0.9.9): 480 the vectors predict (zero vectors don't), 60 the
         // other way round; the 60 where both fetch about the same aren't judged.
         for (int i = 0; i < 600; ++i)
             fgen_fit_add(g.fit, geo, sample(40, 1.0f, i % 10 ? 1.02f : 1.5f, i % 5 ? 1.6f : 1.0f, 4.0f));
@@ -363,7 +363,7 @@ int SIM_QVFR_TEST_MAIN() {
         a = FgenAsks();
         check(fgen_gate_on(a, true, pass).find("frame generation never asked") != std::string::npos && !pass,
               "fg-on: never asked: CHECK, naming the core's key");
-        // 0.9.8, the UI mask's states: the HUD's as the probe read them pass; a colour not blended by its alpha, a depth
+        // 0.9.9, the UI mask's states: the HUD's as the probe read them pass; a colour not blended by its alpha, a depth
         // test, a UAV don't.
         FgenUiState hud;
         hud.blendSet = hud.blendEnable = true;
@@ -746,7 +746,7 @@ int SIM_QVFR_TEST_MAIN() {
                   ("fg-vectors gate flat picture on WARP: too few texels, not a pass: " + fl).c_str());
         }
     }
-    // ---- 0.9.8: the UI mask's draws on WARP: the redraw into an A8 coverage (the eye's pass, then a focus pass mapped
+    // ---- 0.9.9: the UI mask's draws on WARP: the redraw into an A8 coverage (the eye's pass, then a focus pass mapped
     // onto a viewport in the room), the compose into an R8 mask (1 - coverage), the caller's state put back ----
     {
         check(draw.ui_tools(device.Get()) && draw.ui_can_check(), "the UI mask's shaders");

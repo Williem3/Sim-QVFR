@@ -1281,7 +1281,7 @@ int SIM_QVFR_TEST_MAIN() {
         check(warp_reactive_threshold_of(L"2") == 1.0f && warp_reactive_threshold_of(L"-1") == 0.0f,
               "reactive threshold: held to 0-1");
         check(FramegenWarpSettings{}.reactiveThreshold == kWarpReactiveThreshold, "reactive threshold: 0.1 by default");
-        // The glass mask (ace-framegen5): the scene after its translucent layers against the opaque scene behind them.
+        // The glass mask: the scene after its translucent layers against the opaque scene behind them.
         {
             const float road[3] = {0.20f, 0.20f, 0.20f};
             check(warp_glass_value(road, road) == 0, "glass: no translucent layer, no glass");
@@ -1306,13 +1306,13 @@ int SIM_QVFR_TEST_MAIN() {
               "glass mode: by name; missing or not a number: 0");
         check(warp_glass_mode_run(0) == 0 && warp_glass_mode_run(1) == 1 && warp_glass_mode_run(2) == 1,
               "glass mode: two layers not made: run as hold");
-        // framegen_head_removal and the head removal check (ace-framegen6).
+        // framegen_head_removal and the head removal check.
         check(FramegenWarpSettings{}.headRemoval == 1 && warp_head_removal_of(L"") == 1 && warp_head_removal_of(nullptr) == 1 &&
                   warp_head_removal_of(L"0") == 0 && warp_head_removal_of(L"off") == 0 && warp_head_removal_of(L" 6") == 6 &&
                   warp_head_removal_of(L"9") == 6 && warp_head_removal_of(L"-1") == 0 && warp_head_removal_of(L"x") == 1,
               "head removal: 1 by default, 0-6 held to them");
         check(FramegenWarpSettings{}.softBlend, "soft blend: on by default");
-        {  // framegen_sweep (ace-framegen6c)
+        {  // framegen_sweep
             bool steps = true;
             for (int k = 1; k <= kWarpSweepSteps; ++k) {
                 const WarpSweepStep st = warp_sweep_step(k);

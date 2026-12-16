@@ -1,10 +1,10 @@
-// Assetto Corsa's mod, 0.9.7: frame generation's inputs, the Direct3D part (mod_fgen_logic.h says what they are),
+// Assetto Corsa's mod, 0.9.8: frame generation's inputs, the Direct3D part (mod_fgen_logic.h says what they are),
 // header-only so tests/ac_framegen_test.cpp draws it on WARP. Built with the SDK alone. Every call is made on the game's
 // immediate context from inside an observer (the core passes those straight to D3D11) and puts back the state it
 // changed: the input assembler's layout and topology, the five draw stages' shaders (with their class instances), the
 // pixel shader's resource 0, the rasterizer state, viewports and scissors, the output merger's targets, depth and UAVs,
 // depth-stencil and blend state, the predicate; for the check's dispatch the compute shader, its constant buffer 0,
-// resources 0-3, UAV 0 and sampler 0. 0.9.8, the UI mask: the HUD's draw again into the mod's coverage target (the
+// resources 0-3, UAV 0 and sampler 0. 0.9.9, the UI mask: the HUD's draw again into the mod's coverage target (the
 // game's state but its target, its blend and, for the focus view, its viewport, scissor, rasterizer and pixel shader),
 // the coverage into the atlas's R8 mask, and the cross-check's grid.
 #pragma once
@@ -48,7 +48,7 @@ float PS(float4 p : SV_Position) : SV_Target { return msDepth.Load(int2(p.xy), 0
 Texture2DMS<float4> msColour : register(t0);
 float PS(float4 p : SV_Position) : SV_Target { return dot(msColour.Load(int2(p.xy), 0).rgb, float3(0.2126, 0.7152, 0.0722)); })";
         // The check: at each grid texel this frame's luminance and its 3x3 contrast, the frame before's fetched through
-        // the vector and at the texel itself, the raw depth, the vector, and whether it stays on the eye; 0.9.8: the frame
+        // the vector and at the texel itself, the raw depth, the vector, and whether it stays on the eye; 0.9.9: the frame
         // before's 1 pixel off the vector (+x, -x, +y, -y), three texels a grid texel.
         static const char kFit[] = R"(
 cbuffer K : register(b0) { int4 grid; int4 step; };  // gx, gy, x0, y0; sx, sy, W, H
@@ -56,7 +56,7 @@ Texture2DMS<float4> now : register(t0);
 Texture2D<float> before : register(t1);
 Texture2D<float2> motion : register(t2);
 Texture2D<float> depth : register(t3);
-Texture2D<float4> ui : register(t4);  // 0.9.8: the eye's UI coverage this frame (unbound: none)
+Texture2D<float4> ui : register(t4);  // 0.9.9: the eye's UI coverage this frame (unbound: none)
 SamplerState lin : register(s0);
 RWTexture2D<float4> outTex : register(u0);
 float luma(int2 q) { return dot(now.Load(q, 0).rgb, float3(0.2126, 0.7152, 0.0722)); }
@@ -132,7 +132,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
     // The check's grid: `gx` x `gy` texels from (x0, y0) every (sx, sy) on an eye of w x h. `now` the eye's multisampled
     // scene colour, `before` the frame before's luminance (luma_copy), `motion` and `depth` the vectors made for this
     // frame (R16G16_FLOAT, R32_FLOAT at the eye's 0, 0). Copied into a staging texture of its own (returned, or null):
-    // three RGBA32F texels a grid texel (read()). `ui` (0.9.8, may be null): the eye's UI coverage; a texel under the
+    // three RGBA32F texels a grid texel (read()). `ui` (0.9.9, may be null): the eye's UI coverage; a texel under the
     // HUD reads as off the eye (not judged: the HUD doesn't move with the vectors, the UI mask holds it).
     ID3D11Texture2D* fit(ID3D11DeviceContext* c, ID3D11ShaderResourceView* now, ID3D11ShaderResourceView* before,
                          ID3D11ShaderResourceView* motion, ID3D11ShaderResourceView* depth, uint32_t gx, uint32_t gy,
@@ -247,7 +247,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
         return true;
     }
 
-    // ---- 0.9.8: the UI mask ----
+    // ---- 0.9.9: the UI mask ----
 
     // The format of the coverage target: A8 (one byte, blendable), else R8G8B8A8 where A8 can't be a blended target.
     static DXGI_FORMAT ui_coverage_format(ID3D11Device* device) {
@@ -674,7 +674,7 @@ void After(uint3 id : SV_DispatchThreadID) {
         return true;
     }
 
-    // 0.9.8: the grid's textures (the before kept on the GPU, the out copied to staging), made once per grid size.
+    // 0.9.9: the grid's textures (the before kept on the GPU, the out copied to staging), made once per grid size.
     bool ui_grid_textures(uint32_t gx, uint32_t gy) {
         if (uiBefore_ && uiGridW_ == gx && uiGridH_ == gy)
             return true;
@@ -764,7 +764,7 @@ void After(uint3 id : SV_DispatchThreadID) {
         ID3D11ClassInstance* inst[5][16] = {};
         UINT nInst[5] = {};
         ID3D11ShaderResourceView* psSrv = nullptr;
-        ID3D11Buffer* psCb = nullptr;  // (0.9.8: the pixel shader's constant buffer 0, the UI mask's compose)
+        ID3D11Buffer* psCb = nullptr;  // (0.9.9: the pixel shader's constant buffer 0, the UI mask's compose)
         ID3D11RasterizerState* raster = nullptr;
         D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
         UINT nVps = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -846,7 +846,7 @@ void After(uint3 id : SV_DispatchThreadID) {
     ID3D11UnorderedAccessView* outUav_ = nullptr;
     uint32_t outW_ = 0, outH_ = 0;
     bool failed_ = false;
-    // 0.9.8: the UI mask's.
+    // 0.9.9: the UI mask's.
     ID3D11Device* uiDevice_ = nullptr;  // (not held)
     ID3D11VertexShader* uiVs_ = nullptr;
     ID3D11PixelShader* uiComposePs_ = nullptr;
