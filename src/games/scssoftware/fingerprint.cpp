@@ -127,12 +127,15 @@ bool fingerprint_frame(const fp::Counts& now, bool eligible) {
         started = true;
         base = now;
         if (restarts == 0)
-            simqvfr::logf("scs fingerprint: judging the corner over its next %llu frames (eye_pass, rules, eye_images)",
-                          static_cast<unsigned long long>(fp::kWindowFrames));
+            simqvfr::logf(
+                "scs fingerprint: judging the corner over its next %llu frames with the eyes in the corner (eye_pass, "
+                "rules, eye_images; eye_pass gives up after %llu frames without them)",
+                static_cast<unsigned long long>(fp::kWindowFrames),
+                static_cast<unsigned long long>(fp::kEyePassGiveUpFrames));
         return false;
     }
     const fp::Counts w = fp::delta(now, base);
-    if (w.frames < fp::kWindowFrames) return false;
+    if (!fp::window_done(w)) return false;
     const int b = build.load(std::memory_order_acquire);
     if (b == kBuildPending) {  // the exe's hash not in yet: the window runs on until it is
         if (!std::exchange(waitSaid, true))
@@ -145,20 +148,22 @@ bool fingerprint_frame(const fp::Counts& now, bool eligible) {
     const bool untested = b == kBuildUntested;
     const unsigned long long frames = w.frames;
     if (v.failed == fp::Fingerprint::none) {
-        simqvfr::logf("scs fingerprint: all passed over %llu frames (%s) on %s build: QVFR stays on", frames,
-                      v.detail.c_str(), untested ? "an untested" : "a tested");
+        simqvfr::logf(
+            "scs fingerprint: all passed over %llu frames with the eyes in the corner (%s) on %s build: "
+            "QVFR stays on",
+            static_cast<unsigned long long>(w.cornerFrames), v.detail.c_str(), untested ? "an untested" : "a tested");
         return false;
     }
     // A mismatch on a tested build is the expectation's mistake, not the game's (a forced failure still fails).
     if (!untested && v.failed != f) {
         simqvfr::logf(
-            "scs fingerprint %s does NOT match on a tested build: %s (over %llu frames): the expectation is "
+            "scs fingerprint %s does NOT match on a tested build: %s (over %llu frames seen): the expectation is "
             "wrong, QVFR stays on. Please report this log.",
             fp::name(v.failed), v.detail.c_str(), frames);
         return false;
     }
     simqvfr::logf(
-        "scs fingerprint %s FAILED: %s (over %llu frames): QVFR off for the rest of the session (the game's "
+        "scs fingerprint %s FAILED: %s (over %llu frames seen): QVFR off for the rest of the session (the game's "
         "frames as it made them)",
         fp::name(v.failed), v.detail.c_str(), frames);
     const std::string shortName = narrow(game ? game->shortName : L"SCS");

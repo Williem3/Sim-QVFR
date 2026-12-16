@@ -1,7 +1,9 @@
 // Offline check of the SCS games' fingerprints on an untested build (games/scssoftware/fingerprint.h): the corner's
-// first 900 frames judged from its own counters. The baseline is a tested ATS build's 900 frames (every frame in the
-// corner, 96% of the full-screen draws rewritten, two eye images scaled back a frame); each fingerprint fails alone,
-// at its threshold's edge it passes, and a window taken after a session restart judges its deltas, not the totals.
+// first 900 frames with the eyes in the corner judged from its own counters. The baseline is a tested ATS build's 900
+// frames (every frame in the corner, 96% of the full-screen draws rewritten, two eye images scaled back a frame); each
+// fingerprint fails alone, at its threshold's edge it passes, and a window taken after a session restart judges its
+// deltas, not the totals. Frames without the eyes in the corner (loading) only lengthen the window: eye_pass fails only
+// when the cornered frames never come.
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -40,19 +42,41 @@ int SIM_QVFR_TEST_MAIN() {
         std::printf("scs gate fingerprint: frames=900 corner=900 rules=96.0%% images=2.00/frame -> %s\n",
                     v.failed == Fingerprint::none ? "PASS" : "CHECK (the baseline failed)");
     }
-    {  // control: no eye pass at all (an update that renamed the G-buffer's shape) must fail
+    {  // control: no eye pass at all (an update that renamed the G-buffer's shape) must fail, once the corner gives up
         Counts w = baseline();
+        w.frames = scs::fp::kEyePassGiveUpFrames;
         w.cornerFrames = 0;
         w.rewritten = w.notRewritten = w.scaledBack = 0;
-        const bool failed = fails(w, Fingerprint::eyePass);
-        check(failed, "control: nothing in the corner fails eye_pass");
-        std::printf("scs gate fingerprint control: frames=900 corner=0 -> %s\n",
+        const bool failed = scs::fp::window_done(w) && fails(w, Fingerprint::eyePass);
+        check(failed, "control: 27000 frames with nothing in the corner: the window is over, eye_pass fails");
+        std::printf("scs gate fingerprint control: frames=27000 corner=0 -> %s\n",
                     failed ? "FAIL as it must" : "CHECK (passed)");
+        w.frames = scs::fp::kEyePassGiveUpFrames - 1;
+        check(!scs::fp::window_done(w), "one frame short of giving up: not judged yet");
+    }
+    {  // ATS 1.62.3.2's first 900 frames after the world loaded: 549 cornered, the rest loading frames passed through
+        Counts w;
+        w.frames = 900;
+        w.cornerFrames = 549;
+        w.rewritten = 29914;
+        w.notRewritten = 1314;
+        w.scaledBack = 1098;
+        const bool notYet = !scs::fp::window_done(w);
+        check(notYet, "ATS 1.62.3.2's 900 seen, 549 cornered: the window isn't over, not judged yet");
+        check(fails(w, Fingerprint::none), "and nothing in it fails (rules 95.8%, eye images 2.00/frame)");
+        std::printf("scs gate fingerprint ats-1.62.3.2: frames=900 corner=549 rules=95.8%% images=2.00/frame -> %s\n",
+                    notYet && fails(w, Fingerprint::none) ? "PASS" : "CHECK (judged or failed on loading frames)");
+        Counts longer = baseline();  // 1500 seen, 900 cornered at the baseline's ratios
+        longer.frames = 1500;
+        check(scs::fp::window_done(longer) && fails(longer, Fingerprint::none),
+              "1500 seen with 900 cornered: the window is over and passes");
     }
     {  // each fingerprint failing alone
         Counts w = baseline();
-        w.cornerFrames = 809;
-        check(fails(w, Fingerprint::eyePass), "eye_pass: 809/900 in the corner fails");
+        w.frames = scs::fp::kEyePassGiveUpFrames;
+        w.cornerFrames = 899;
+        check(scs::fp::window_done(w) && fails(w, Fingerprint::eyePass),
+              "eye_pass: 899 cornered in 27000 seen (gave up) fails");
         w = baseline();
         w.rewritten = 20000;
         w.notRewritten = 30000;
@@ -75,9 +99,10 @@ int SIM_QVFR_TEST_MAIN() {
     }
     {  // the thresholds' edges pass
         Counts w = baseline();
-        w.cornerFrames = 810;
-        w.scaledBack = 1458;  // 1.8 per cornered frame
-        check(fails(w, Fingerprint::none), "eye_pass at 90.0% and eye_images at 1.80/frame pass");
+        w.scaledBack = 1620;  // 1.8 per cornered frame
+        check(fails(w, Fingerprint::none), "eye_images at 1.80/frame pass");
+        w.frames = scs::fp::kEyePassGiveUpFrames;  // the 900th cornered frame on the last frame before giving up
+        check(scs::fp::window_done(w) && fails(w, Fingerprint::none), "900 cornered in 27000 seen pass");
         w = baseline();
         w.rewritten = 85;
         w.notRewritten = 15;

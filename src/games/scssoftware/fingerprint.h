@@ -1,9 +1,11 @@
 // Whether the SCS games' QVFR runs on a build of the game Sim-QVFR wasn't tested on (sdk/AGENTS.md "Fingerprints"):
 // the corner works from D3D11 binds and constant-buffer patterns, nothing at the exe's addresses, so an update is judged
-// by what the corner itself sees over its first window of frames (its own counters: corner.h CornerStats and the
-// headset images'). Pure: no D3D11, no Windows (tests/scs_fingerprint_test.cpp). The glue: fingerprint.cpp.
+// by what the corner itself sees over its first window of frames with the eyes in it (its own counters: corner.h
+// CornerStats and the headset images'). A frame without the eyes in the corner (a loading screen, a transition) is
+// passed through as the game drew it, so how many there are is no fingerprint. Pure: no D3D11, no Windows (tests/scs_fingerprint_test.cpp). The glue: fingerprint.cpp.
 //
-//   eye_pass    the eyes' passes are found and put into the corner (the G-buffer bind at the eye's size);
+//   eye_pass    the eyes' passes are found and put into the corner at all (the G-buffer bind at the eye's size): it
+//               fails only when the window's cornered frames never come while the game keeps drawing;
 //   rules       the full-screen passes' constant ranges match the rewrite rules (corner_rules.h);
 //   eye_images  each headset image is scaled back from its corner at its release (corner_present.cpp).
 #pragma once
@@ -25,10 +27,12 @@ struct Counts {
     uint64_t fullSize = 0;                     // eye images drawn at full size in a cornered frame
 };
 
-// The window: 900 frames (~10 s at 90 Hz), long enough to leave a session's first frames behind.
+// The window: 900 frames with the eyes in the corner (~10 s of driving at 90 Hz).
 inline constexpr uint64_t kWindowFrames = 900;
-// eye_pass: a tested build has its eyes in the corner on every frame with a scene (900/900); slack for loading.
-inline constexpr double kEyePassMin = 0.90;
+// eye_pass: frames seen (~5 min at 90 Hz) without the window's cornered frames before it gives up. A tested build
+// corners from 60% (loading after the world appears) to 100% of its frames, so this only fires when the eye passes
+// are almost never recognised.
+inline constexpr uint64_t kEyePassGiveUpFrames = 27000;
 // rules: 96% of the full-screen draws are rewritten on a tested build; a changed constant layout drops far below.
 inline constexpr double kRulesMin = 0.85;
 // eye_images: two images (one per eye) scaled back every cornered frame on a tested build.
@@ -90,7 +94,12 @@ struct Verdict {
     std::string detail;  // the measured numbers ("eyes in the corner 900/900, rules 96.0%, eye images 2.00/frame")
 };
 
-// The window's verdict from its deltas: the first fingerprint that fails (eye_pass, rules, eye_images), or none.
+// The window is over: its cornered frames reached, or the corner gave up waiting for them.
+inline bool window_done(const Counts& w) {
+    return w.cornerFrames >= kWindowFrames || w.frames >= kEyePassGiveUpFrames;
+}
+
+// A finished window's verdict from its deltas: the first fingerprint that fails (eye_pass, rules, eye_images), or none.
 // `forced`: that fingerprint fails whatever the numbers ([experiment] scs_fingerprint_fail, a test).
 inline Verdict judge(const Counts& w, Fingerprint forced = Fingerprint::none) {
     char summary[160];
@@ -99,10 +108,12 @@ inline Verdict judge(const Counts& w, Fingerprint forced = Fingerprint::none) {
                   rules_share(w) * 100, images_per_frame(w));
     Verdict v;
     char why[200] = "";
-    if (forced == Fingerprint::eyePass || eye_pass_share(w) < kEyePassMin) {
+    if (forced == Fingerprint::eyePass ||
+        (w.cornerFrames < kWindowFrames && w.frames >= kEyePassGiveUpFrames)) {  // gave up waiting for the eyes
         v.failed = Fingerprint::eyePass;
-        std::snprintf(why, sizeof why, "eyes in the corner on %.1f%% of the frames (at least %.0f%%)",
-                      eye_pass_share(w) * 100, kEyePassMin * 100);
+        std::snprintf(why, sizeof why, "eyes in the corner on %llu of %llu frames (%.1f%%; the window needs %llu)",
+                      static_cast<unsigned long long>(w.cornerFrames), static_cast<unsigned long long>(w.frames),
+                      eye_pass_share(w) * 100, static_cast<unsigned long long>(kWindowFrames));
     } else if (forced == Fingerprint::rules || w.rewritten == 0 || rules_share(w) < kRulesMin) {
         v.failed = Fingerprint::rules;
         std::snprintf(why, sizeof why,
