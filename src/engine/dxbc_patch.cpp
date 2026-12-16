@@ -1328,10 +1328,10 @@ PixelPositionRemap add_pixel_position_remap(const uint8_t* data, size_t size, co
         r.error = "program length";
         return r;
     }
-    // First pass: declarations, and every read of SV_Position's register (a plain input operand).
+    // First pass: declarations, and every read of SV_Position's register (an input operand with one immediate index).
     uint32_t temps = 0;
     size_t tempsAt = 0, lastCbDcl = 0, firstInstruction = 0, globalFlagsEnd = 2;
-    std::vector<size_t> reads;  // token offsets of the operands to turn into the temp
+    std::vector<std::pair<size_t, size_t>> reads;  // the operands to turn into the temp: their token, their index
     std::vector<Op> ops;
     for (size_t i = 2; i < length;) {
         const uint32_t n = length_of(tokens + i, length - i);
@@ -1364,11 +1364,22 @@ PixelPositionRemap add_pixel_position_remap(const uint8_t* data, size_t size, co
             if (operands_of(tokens + i, n, ops))
                 for (const Op& o : ops)
                     if (o.o.type == kInput && o.o.dims == 1 && o.o.index0Immediate && o.o.index0 == posReg) {
-                        if (o.len != 2) {  // a modifier (extended operand token): not handled
-                            r.error = "SV_Position read with a modifier";
+                        // Extended operand tokens stay: a modifier (neg, abs; min precision, non-uniform) means the
+                        // same on the temp. Any other kind is refused.
+                        size_t index = o.at + 1;
+                        for (bool extended = (o.token >> 31) != 0; extended; ++index) {
+                            const uint32_t kind = tokens[i + index] & 0x3f;  // 0 empty, 1 modifier
+                            if (kind > 1) {
+                                r.error = "SV_Position read with an extended operand of type " + std::to_string(kind);
+                                return r;
+                            }
+                            extended = (tokens[i + index] >> 31) != 0;
+                        }
+                        if (index + 1 != o.at + o.len) {
+                            r.error = "SV_Position read with an unexpected operand layout";
                             return r;
                         }
-                        reads.push_back(i + o.at);
+                        reads.push_back({i + o.at, i + index});
                     }
         }
         i += n;
@@ -1430,10 +1441,10 @@ PixelPositionRemap add_pixel_position_remap(const uint8_t* data, size_t size, co
         out.insert(out.end(), tokens + i, tokens + i + n);
         if (i == tempsAt)
             out[start + 1] = temps + 2;
-        for (size_t at : reads)
+        for (const auto& [at, index] : reads)
             if (at >= i && at < i + n) {  // input -> temp, the index the temp's
                 out[start + (at - i)] = (out[start + (at - i)] & ~(0xffu << 12)) | (kTemp << 12);
-                out[start + (at - i) + 1] = tempP;
+                out[start + (index - i)] = tempP;
             }
         i += n;
     }

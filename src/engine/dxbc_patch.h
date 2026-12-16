@@ -149,7 +149,8 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
 // and others) gets the eye's matrix, so for the focus view's pixels SV_Position must say where that point is on the
 // EYE's screen. The twin reads SV_Position through a temp: inside rectangle k (cb[cbSlot][2k] = x0, y0, x1, y1) its x
 // and y become xy * cb[2k+1].xy + cb[2k+1].zw (z and w, the same in both views, stay); elsewhere as it was. Two
-// rectangles: the two focus views beside each other.
+// rectangles: the two focus views beside each other. A read with an operand modifier (-v, |v|, -|v|) keeps it, on
+// the temp.
 struct PixelPositionRemapOptions {
     uint32_t cbSlot = 12;
 };
