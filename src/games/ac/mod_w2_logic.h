@@ -279,8 +279,8 @@ inline W2Curve w2_curve(const uint32_t (&sums)[3][kW2Bins], const uint32_t (&cou
 // strong light glows (Custom Shaders Patch's emissive rev LEDs) a bin's MEAN final is lifted in that light's colour and
 // the curve tints every pixel of the box with it. The pixels the glow doesn't reach are the lower part of each bin's
 // final values: each bin's curve value is a low quantile of them instead, paired with the same quantile of the bin's
-// "before" values (so a bin's spread doesn't shift the curve), resampled at the bins' centres. The residual then carries
-// the glow where it is. (recon: ac/emissive-green-focus)
+// "before" values (so a bin's spread doesn't shift the curve), resampled at the bins' centres. The residual then
+// carries the glow where it is. (recon: ac/emissive-green-focus)
 inline constexpr float kW2Quantile = 0.25f;  // a clean pixel's value while under 3/4 of a bin glows (ac_w2_test)
 inline constexpr int kW2PostLevels = 64;     // a bin's final values in levels of 4 8-bit steps (count + offsets)
 inline constexpr int kW2PreSubs = 16;        // a bin's "before" values in sixteenths of the bin
@@ -295,8 +295,8 @@ inline void w2_bin_sub(float v, int& bin, int& sub) {
     sub = std::clamp(static_cast<int>(std::floor((t - static_cast<float>(bin)) * kW2PreSubs)), 0, kW2PreSubs - 1);
 }
 
-// One pixel's channel into the quantile fit's words (the shader's layout: per channel, bin and level a count and the sum
-// of the 8-bit values' offsets in the level; then per channel, bin and sixteenth a count).
+// One pixel's channel into the quantile fit's words (the shader's layout: per channel, bin and level a count and the
+// sum of the 8-bit values' offsets in the level; then per channel, bin and sixteenth a count).
 inline void w2_accumulate(uint32_t* acc, int ch, float pre, float post) {
     int b, s;
     w2_bin_sub(pre, b, s);

@@ -216,8 +216,9 @@ int SIM_QVFR_TEST_MAIN() {
         }
         w2_accumulate(acc.data(), 0, std::exp2(kW2LogMin + 30.5f * (kW2LogMax - kW2LogMin) / kW2Bins), 1.0f);
         const W2Curve qe = w2_curve_quantile(acc.data());
-        std::snprintf(what, sizeof(what), "the low-quantile fit's fill: bins 10 and 20 at %.4f and %.4f, 15 at %.4f, 5 at "
-                                          "%.4f, 40 at %.4f (used %u)",
+        std::snprintf(what, sizeof(what),
+                      "the low-quantile fit's fill: bins 10 and 20 at %.4f and %.4f, 15 at %.4f, 5 at %.4f, 40 at %.4f "
+                      "(used %u)",
                       qe.y[0][10], qe.y[0][20], qe.y[0][15], qe.y[0][5], qe.y[0][40], qe.used[0]);
         check(close_to(qe.y[0][10], 0.2, 0.5 / 255) && close_to(qe.y[0][20], 0.6, 0.5 / 255) &&
                   close_to(qe.y[0][15], 0.4, 0.5 / 255) && close_to(qe.y[0][5], 0.2, 0.5 / 255) &&
@@ -254,9 +255,10 @@ int SIM_QVFR_TEST_MAIN() {
             }
             lift[quantile] = (w2_apply(c, 1, 0.5f) - tone(0.5f)) * 255;
         }
-        std::snprintf(what, sizeof(what), "glow over 30%% of the box: the mean fit (ac_w2_fit 0) lifts green at a mid bin "
-                                          "by %.1f 8-bit steps and tints an unglowed neutral pixel green by up to %.1f; "
-                                          "the low-quantile fit (ac_w2_fit 1) by %.2f and %.2f",
+        std::snprintf(what, sizeof(what),
+                      "glow over 30%% of the box: the mean fit (ac_w2_fit 0) lifts green at a mid bin by %.1f 8-bit "
+                      "steps and tints an unglowed neutral pixel green by up to %.1f; the low-quantile fit "
+                      "(ac_w2_fit 1) by %.2f and %.2f",
                       lift[0], tint[0], lift[1], tint[1]);
         check(lift[0] > 10 && tint[0] > 10 && std::fabs(lift[1]) < 1.5 && tint[1] < 1.5, what);
     }

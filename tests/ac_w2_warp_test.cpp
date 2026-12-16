@@ -648,8 +648,9 @@ int SIM_QVFR_TEST_MAIN() {
         double meanM = 1, p99M = 1;
         if (px.size() == static_cast<size_t>(w0) * h0 * 4 && w0 == 2 * W)
             transfer_error(px, w0, meanM, p99M);
-        std::snprintf(what, sizeof(what), "ac_w2_fit=0 (the mean fit): mean %.2f, 99th percentile %.2f 8-bit steps (the "
-                                          "low-quantile fit's %.2f, %.2f)",
+        std::snprintf(what, sizeof(what),
+                      "ac_w2_fit=0 (the mean fit): mean %.2f, 99th percentile %.2f 8-bit steps (the low-quantile "
+                      "fit's %.2f, %.2f)",
                       meanM * 255, p99M * 255, mean * 255, p99 * 255);
         check(meanM * 255 < 2.5 && p99M * 255 < 10 && std::fabs(meanM - mean) * 255 < 1, what);
     }

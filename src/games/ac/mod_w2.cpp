@@ -53,8 +53,8 @@ constexpr const char* kFocusTag[2] = {"ac W2 focus picture vs the eye's final, v
                                       "ac W2 focus picture vs the eye's final, view 1"};
 constexpr const char* kSceneTag[2] = {"ac W2 room vs the eye's scene colour, eye 0",
                                       "ac W2 room vs the eye's scene colour, eye 1"};
-// The fit's words: the mean fit's sums (3 x 64) and counts (3 x 64) at the start; the low-quantile fit's (mod_w2_logic.h
-// w2_accumulate's layout) over the whole buffer.
+// The fit's words: the mean fit's sums (3 x 64) and counts (3 x 64) at the start; the low-quantile fit's
+// (mod_w2_logic.h w2_accumulate's layout) over the whole buffer.
 constexpr uint32_t kAccWords = kW2QAccWords;
 static_assert(kAccWords >= 384, "the mean fit's words");
 // The shaders' constants for the low-quantile fit (QUANT, POSTL, PRES, PREBASE below).
@@ -1146,8 +1146,10 @@ bool W0::w2_tools() {
          SUCCEEDED(device_->CreateComputeShader(curve->GetBufferPointer(), curve->GetBufferSize(), nullptr, &w2CurveCs_)) &&
          SUCCEEDED(device_->CreateComputeShader(residual->GetBufferPointer(), residual->GetBufferSize(), nullptr,
                                                 &w2ResidualCs_)) &&
-         SUCCEEDED(device_->CreateComputeShader(fitQ->GetBufferPointer(), fitQ->GetBufferSize(), nullptr, &w2FitQCs_)) &&
-         SUCCEEDED(device_->CreateComputeShader(curveQ->GetBufferPointer(), curveQ->GetBufferSize(), nullptr, &w2CurveQCs_));
+         SUCCEEDED(device_->CreateComputeShader(fitQ->GetBufferPointer(), fitQ->GetBufferSize(), nullptr,
+                                                &w2FitQCs_)) &&
+         SUCCEEDED(device_->CreateComputeShader(curveQ->GetBufferPointer(), curveQ->GetBufferSize(), nullptr,
+                                                &w2CurveQCs_));
     for (ID3DBlob* b : {vs, resolve, apply, upscale, fit, curve, residual, fitQ, curveQ})
         if (b)
             b->Release();
