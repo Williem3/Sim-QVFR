@@ -53,9 +53,16 @@ constexpr const char* kFocusTag[2] = {"ac W2 focus picture vs the eye's final, v
                                       "ac W2 focus picture vs the eye's final, view 1"};
 constexpr const char* kSceneTag[2] = {"ac W2 room vs the eye's scene colour, eye 0",
                                       "ac W2 room vs the eye's scene colour, eye 1"};
-constexpr uint32_t kAccWords = 384;  // the fit's sums (3 x 64) and counts (3 x 64)
+// The fit's words: the mean fit's sums (3 x 64) and counts (3 x 64) at the start; the low-quantile fit's (mod_w2_logic.h
+// w2_accumulate's layout) over the whole buffer.
+constexpr uint32_t kAccWords = kW2QAccWords;
+static_assert(kAccWords >= 384, "the mean fit's words");
+// The shaders' constants for the low-quantile fit (QUANT, POSTL, PRES, PREBASE below).
+static_assert(kW2Quantile == 0.25f && kW2PostLevels == 64 && kW2PreSubs == 16 && kW2QPreBase == 24576 && kW2Bins == 64,
+              "kW2Shaders' low-quantile constants");
 
-// The transfer's shaders (the bins and the fill as mod_w2_logic.h's reference).
+// The transfer's shaders (the bins and the fill as mod_w2_logic.h's reference: Fit/Curve its mean fit, FitQ/CurveQ its
+// low-quantile fit).
 constexpr char kW2Shaders[] = R"(
 #define LMIN (-14.0)
 #define LMAX (8.0)
@@ -132,6 +139,123 @@ void Curve(uint3 gid : SV_GroupID, uint b : SV_GroupIndex) {
         else y = saturate(exp2(LMIN + (b + 0.5) * (LMAX - LMIN) / BINS));
     }
     curveOut[ch * BINS + b] = y;
+}
+// The low-quantile fit (ac_w2_fit 1): per channel, bin and level of 4 8-bit steps a count and the sum of the values'
+// offsets in the level; per channel, bin and sixteenth of the bin a count. A group: 32 x 32 pixels, one channel at a
+// time in groupshared (a count of at most 1024 in the low 16 bits, the offsets' sum, at most 3072, in the high 16).
+#define QUANT 0.25
+#define POSTL 64
+#define PRES 16
+#define PREBASE 24576
+groupshared uint gq[BINS * POSTL + BINS * PRES];
+[numthreads(16, 16, 1)]
+void FitQ(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    float3 c[4];
+    uint3 o[4];
+    bool inside[4];
+    [unroll] for (uint k = 0; k < 4; ++k) {
+        int2 p = int2(gid.xy * 32 + gt.xy * 2 + uint2(k & 1, k >> 1));
+        inside[k] = p.x < region.x && p.y < region.y;
+        c[k] = inside[k] ? pre.Load(int3(p, 0)).rgb : 0;
+        o[k] = inside[k] ? (uint3)(saturate(post.Load(int3(p + src.xy, 0)).rgb) * 255.0 + 0.5) : 0;
+    }
+    [unroll] for (uint ch = 0; ch < 3; ++ch) {
+        for (uint i = gi; i < BINS * (POSTL + PRES); i += 256)
+            gq[i] = 0;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (uint j = 0; j < 4; ++j)
+            if (inside[j]) {
+                float t = (log2(max(c[j][ch], 1e-7)) - LMIN) / (LMAX - LMIN) * BINS;
+                uint b = (uint)clamp(floor(t), 0, BINS - 1);
+                uint s = (uint)clamp(floor((t - b) * PRES), 0, PRES - 1);
+                uint q = o[j][ch], was;
+                InterlockedAdd(gq[b * POSTL + (q >> 2)], 1 + ((q & 3) << 16), was);
+                InterlockedAdd(gq[BINS * POSTL + b * PRES + s], 1, was);
+            }
+        GroupMemoryBarrierWithGroupSync();
+        for (uint m = gi; m < BINS * (POSTL + PRES); m += 256) {
+            uint v = gq[m], was;
+            if (!v)
+                continue;
+            if (m < BINS * POSTL) {
+                uint at = (ch * BINS * POSTL + m) * 2;
+                acc.InterlockedAdd(at * 4, v & 0xffff, was);
+                if (v >> 16)
+                    acc.InterlockedAdd((at + 1) * 4, v >> 16, was);
+            } else {
+                acc.InterlockedAdd((PREBASE + ch * BINS * PRES + (m - BINS * POSTL)) * 4, v, was);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+// The value (8-bit steps) at share f of level l's pixels (mod_w2_logic.h w2_in_level).
+float InLevel(uint l, float meanOff, float f, bool spread) {
+    float m = 4.0 * l + meanOff;
+    if (spread) {
+        float h = min(m - (4.0 * l - 0.5), (4.0 * l + 3.5) - m);
+        return m - h + 2 * h * f;
+    }
+    float lo = floor(m), wLo = 1 - (m - lo);
+    return f < wLo ? lo - 0.5 + f / wLo : lo + 0.5 + (f - wLo) / (1 - wLo);
+}
+groupshared float gx[BINS];
+[numthreads(64, 1, 1)]
+void CurveQ(uint3 gid : SV_GroupID, uint b : SV_GroupIndex) {
+    uint ch = gid.x;
+    uint base = (ch * BINS + b) * POSTL * 2;
+    uint n = 0;
+    for (uint l = 0; l < POSTL; ++l)
+        n += sums.Load((base + l * 2) * 4);
+    bool ok = n >= 4;
+    float x = b + 0.5, y = 0;
+    if (ok) {
+        float target = QUANT * n, cum = 0;
+        for (uint l = 0; l < POSTL; ++l) {
+            float k = (float)sums.Load((base + l * 2) * 4);
+            if (k == 0)
+                continue;
+            if (cum + k > target) {
+                bool spread = (l > 0 && sums.Load((base + (l - 1) * 2) * 4) != 0) ||
+                              (l + 1 < POSTL && sums.Load((base + (l + 1) * 2) * 4) != 0);
+                y = InLevel(l, (float)sums.Load((base + l * 2 + 1) * 4) / k, (target - cum) / k, spread) / 255.0;
+                break;
+            }
+            cum += k;
+        }
+        uint pb = PREBASE + (ch * BINS + b) * PRES;
+        cum = 0;
+        for (uint s = 0; s < PRES; ++s) {
+            float k = (float)sums.Load((pb + s) * 4);
+            if (k == 0)
+                continue;
+            if (cum + k > target) {
+                x = b + (s + (target - cum) / k) / PRES;
+                break;
+            }
+            cum += k;
+        }
+    }
+    gx[b] = x;
+    gy[b] = y;
+    gok[b] = ok ? 1 : 0;
+    GroupMemoryBarrierWithGroupSync();
+    float centre = b + 0.5;
+    int lo = -1, hi = -1;
+    if (ok) {
+        if (x <= centre) lo = (int)b;
+        else hi = (int)b;
+    }
+    for (int i = (int)b - 1; lo < 0 && i >= 0; --i)
+        if (gok[i]) lo = i;
+    for (int j = (int)b + 1; hi < 0 && j < BINS; ++j)
+        if (gok[j]) hi = j;
+    float v;
+    if (lo >= 0 && hi >= 0) v = gy[lo] + (gy[hi] - gy[lo]) * (centre - gx[lo]) / (gx[hi] - gx[lo]);
+    else if (lo >= 0) v = gy[lo];
+    else if (hi >= 0) v = gy[hi];
+    else v = saturate(exp2(LMIN + centre * (LMAX - LMIN) / BINS));
+    curveOut[ch * BINS + b] = v;
 }
 Buffer<float> curve : register(t2);
 float CurveAt(uint ch, float v) {
@@ -457,13 +581,16 @@ void W0::w2_session_start() {
         "projection narrowed to the focus box by the twins' remap) into the room: viewport %g,%g %gx%g (the focus view "
         "%ux%u: ceil(the native eye x focus_percent x focus_density), from the launch's layout; the room %u wide, %u taller; "
         "the box %.3f x %.3f of each eye's tangents, %s); its final picture a colour transfer of the eye's own post (64 "
-        "log2 bins a channel fitted on the focus rectangle each frame, a 16 x 16 residual at %u%%); the four views handed "
+        "log2 bins a channel fitted on the focus rectangle each frame, %s, a 16 x 16 residual at %u%%); the four views "
+        "handed "
         "to the core's compositor (an atlas of the mod's own and the record of the tangents drawn with); %s; A/B frames "
         "without the focus view %s",
         sessions_, fv.x, fv.y, fv.w, fv.h, room_.focusW, room_.focusH, room_.width, room_.height, w2Fx_, w2Fy_,
         w2Settings_.follow ? "where the core puts it (ac_w2_follow 1: converged by the scene depth; on the gaze with eye "
                              "tracking)"
                            : "centred on each eye's view axis (fixed, parallel: ac_w2_follow 0)",
+        w2Settings_.lowQuantile ? "the curve each bin's 25th percentile (ac_w2_fit 1: glow-robust)"
+                                : "the curve each bin's mean (ac_w2_fit 0)",
         w2Settings_.residualPercent,
         w2Capable_ ? "compute shaders available (feature level 11+)"
                    : "NO compute shaders (feature level under 11): nothing composed, the eyes as stock",
@@ -507,6 +634,8 @@ void W0::w2_release() {
     drop(w2UpscalePs_);
     drop(w2FitCs_);
     drop(w2CurveCs_);
+    drop(w2FitQCs_);
+    drop(w2CurveQCs_);
     drop(w2ResidualCs_);
     drop(w2K_);
     drop(w2Sampler_);
@@ -1003,11 +1132,12 @@ bool W0::w2_tools() {
     if (!device_ || !make_check_tools())
         return false;
     ID3DBlob *vs = nullptr, *resolve = nullptr, *apply = nullptr, *upscale = nullptr, *fit = nullptr, *curve = nullptr,
-             *residual = nullptr;
+             *residual = nullptr, *fitQ = nullptr, *curveQ = nullptr;
     bool ok = w2_compile("VS", "vs_5_0", &vs) && w2_compile("Resolve", "ps_5_0", &resolve) &&
               w2_compile("Apply", "ps_5_0", &apply) && w2_compile("Upscale", "ps_5_0", &upscale) &&
               w2_compile("Fit", "cs_5_0", &fit) && w2_compile("Curve", "cs_5_0", &curve) &&
-              w2_compile("Residual", "cs_5_0", &residual);
+              w2_compile("Residual", "cs_5_0", &residual) && w2_compile("FitQ", "cs_5_0", &fitQ) &&
+              w2_compile("CurveQ", "cs_5_0", &curveQ);
     ok = ok && SUCCEEDED(device_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &w2Vs_)) &&
          SUCCEEDED(device_->CreatePixelShader(resolve->GetBufferPointer(), resolve->GetBufferSize(), nullptr, &w2ResolvePs_)) &&
          SUCCEEDED(device_->CreatePixelShader(apply->GetBufferPointer(), apply->GetBufferSize(), nullptr, &w2ApplyPs_)) &&
@@ -1015,8 +1145,10 @@ bool W0::w2_tools() {
          SUCCEEDED(device_->CreateComputeShader(fit->GetBufferPointer(), fit->GetBufferSize(), nullptr, &w2FitCs_)) &&
          SUCCEEDED(device_->CreateComputeShader(curve->GetBufferPointer(), curve->GetBufferSize(), nullptr, &w2CurveCs_)) &&
          SUCCEEDED(device_->CreateComputeShader(residual->GetBufferPointer(), residual->GetBufferSize(), nullptr,
-                                                &w2ResidualCs_));
-    for (ID3DBlob* b : {vs, resolve, apply, upscale, fit, curve, residual})
+                                                &w2ResidualCs_)) &&
+         SUCCEEDED(device_->CreateComputeShader(fitQ->GetBufferPointer(), fitQ->GetBufferSize(), nullptr, &w2FitQCs_)) &&
+         SUCCEEDED(device_->CreateComputeShader(curveQ->GetBufferPointer(), curveQ->GetBufferSize(), nullptr, &w2CurveQCs_));
+    for (ID3DBlob* b : {vs, resolve, apply, upscale, fit, curve, residual, fitQ, curveQ})
         if (b)
             b->Release();
     if (ok) {
@@ -1483,16 +1615,19 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             d->UpdateSubresource(w2K_, 0, nullptr, &k, 0, 0);
             // The fit: the eye's "before" against its final over the focus rectangle.
             d->ClearUnorderedAccessViewUint(w2AccUav_, zeros);
-            d->CSSetShader(w2FitCs_, nullptr, 0);
+            d->CSSetShader(w2Settings_.lowQuantile ? w2FitQCs_ : w2FitCs_, nullptr, 0);
             d->CSSetConstantBuffers(0, 1, &w2K_);
             ID3D11ShaderResourceView* fitIn[2] = {w2EyePre_[e].srv, w2AtlasPostSrv_};
             d->CSSetShaderResources(0, 2, fitIn);
             d->CSSetUnorderedAccessViews(0, 1, &w2AccUav_, nullptr);
-            d->Dispatch((g.fit[2] + 15) / 16, (g.fit[3] + 15) / 16, 1);
+            if (w2Settings_.lowQuantile)  // (32 x 32 pixels a group)
+                d->Dispatch((g.fit[2] + 31) / 32, (g.fit[3] + 31) / 32, 1);
+            else
+                d->Dispatch((g.fit[2] + 15) / 16, (g.fit[3] + 15) / 16, 1);
             d->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
             d->CSSetShaderResources(0, 4, none);
             // The curve.
-            d->CSSetShader(w2CurveCs_, nullptr, 0);
+            d->CSSetShader(w2Settings_.lowQuantile ? w2CurveQCs_ : w2CurveCs_, nullptr, 0);
             d->CSSetShaderResources(0, 1, &w2AccSrv_);
             d->CSSetUnorderedAccessViews(0, 1, &w2CurveUav_, nullptr);
             d->Dispatch(3, 1, 1);

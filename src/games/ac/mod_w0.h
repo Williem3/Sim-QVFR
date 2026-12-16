@@ -921,6 +921,8 @@ public:
     ID3D11PixelShader* w2UpscalePs_ = nullptr;
     ID3D11ComputeShader* w2FitCs_ = nullptr;
     ID3D11ComputeShader* w2CurveCs_ = nullptr;
+    ID3D11ComputeShader* w2FitQCs_ = nullptr;  // the low-quantile fit's (ac_w2_fit 1)
+    ID3D11ComputeShader* w2CurveQCs_ = nullptr;
     ID3D11ComputeShader* w2ResidualCs_ = nullptr;
     ID3D11Buffer* w2K_ = nullptr;
     ID3D11SamplerState* w2Sampler_ = nullptr;

@@ -122,6 +122,7 @@ constexpr const char* kDeveloperKeys[] = {"ac_checks",
                                           "ac_w2_follow",
                                           "ac_w2_residual",
                                           "ac_w2_ab",
+                                          "ac_w2_fit",
                                           "ac_w3",
                                           "ac_w3_room_mb",
                                           "ac_w3_box_at_eye",
@@ -473,10 +474,11 @@ public:
                                      w1.pixelTwins ? 1 : 0));
             const acmod::W2Settings& w2 = w0_.w2_settings();
             log(acmod::printf_string("ac: W2: ac_w2 %d, ac_w2_follow %d, ac_w2_residual %u, ac_w2_ab %d (the box %.3f x %.3f "
-                                     "of each eye's tangents)%s",
+                                     "of each eye's tangents)%s, ac_w2_fit %d",
                                      w2.on ? 1 : 0, w2.follow ? 1 : 0, w2.residualPercent, w2.ab ? 1 : 0,
                                      start.focusFraction, start.focusFractionY,
-                                     w2.on ? " (W1's doubling on with it: the second view is the focus view)" : ""));
+                                     w2.on ? " (W1's doubling on with it: the second view is the focus view)" : "",
+                                     w2.lowQuantile ? 1 : 0));
             const acmod::W3Settings& w3 = w0_.w3_settings();
             log(acmod::printf_string("ac: W3: ac_w3 %d, ac_w3_follow %d, ac_w3_room_mb %u%s, ac_w3_box_at_eye %d%s",
                                      w3.on ? 1 : 0, w3.follow ? 1 : 0, w3.roomCapMiB,
@@ -600,7 +602,8 @@ private:
                                          toggle("ac_sample_scale_fail"), toggle("ac_checks")));
         w0_.save_at(p.at);
         w0_.configure_w2(acmod::w2_settings(toggle("ac_w2"), toggle("ac_w2_follow"),
-                                            sqvfr::setting_int(host_, "ac_w2_residual", -1), toggle("ac_w2_ab")));
+                                            sqvfr::setting_int(host_, "ac_w2_residual", -1), toggle("ac_w2_ab"),
+                                            toggle("ac_w2_fit")));
         w0_.configure_w3(acmod::w3_settings(toggle("ac_w3"), toggle("ac_w3_follow"),
                                             sqvfr::setting_int(host_, "ac_w3_room_mb", -1), toggle("ac_w3_box_at_eye")));
         w0_.w3_set_live_switches(w0_.w3_settings().follow ? 1 : 0, w0_.w2_settings().residualPercent);

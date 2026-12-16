@@ -21,12 +21,14 @@ int SIM_QVFR_TEST_MAIN() {
     // ---- Settings ----
     {
         const W2Settings d = w2_settings(-1);
-        check(d.on && !d.follow && d.residualPercent == 100 && !d.ab && d.compareEvery == 150,
+        check(d.on && !d.follow && d.residualPercent == 100 && !d.ab && d.compareEvery == 150 && d.lowQuantile,
               "unset (0.9.0): on (the shipped behaviour), the box fixed without W3, the residual at 100%, no A/B frames, "
-              "compares every 150 scene frames (with ac_checks)");
+              "compares every 150 scene frames (with ac_checks), the low-quantile fit");
         const W2Settings s = w2_settings(1, 1, 999, 0);
-        check(s.on && s.follow && s.residualPercent == W2Settings::kMaxResidualPercent && !s.ab,
+        check(s.on && s.follow && s.residualPercent == W2Settings::kMaxResidualPercent && !s.ab && s.lowQuantile,
               "set: as given, the residual clamped to 200%");
+        check(!w2_settings(-1, -1, -1, -1, 0).lowQuantile && w2_settings(-1, -1, -1, -1, 1).lowQuantile,
+              "ac_w2_fit 0: the mean fit (0.9.3's); 1: the low-quantile fit");
     }
     // ---- Geometry ----
     {
@@ -158,17 +160,36 @@ int SIM_QVFR_TEST_MAIN() {
                 post.push_back(tone(c[ch], ch));
             }
         }
-        const W2Curve c = w2_fit(pre.data(), post.data(), pre.size() / 3);
-        double worst = 0;
-        for (int i = 0; i < 200; ++i) {
-            const float x = std::exp2(-7 + 10 * static_cast<float>(i) / 200);
-            for (int ch = 0; ch < 3; ++ch)
-                worst = std::fmax(worst, std::fabs(w2_apply(c, ch, x) - tone(x, ch)));
+        for (int quantile = 0; quantile < 2; ++quantile) {
+            const W2Curve c = w2_fit(pre.data(), post.data(), pre.size() / 3, quantile != 0);
+            double worst = 0;
+            for (int i = 0; i < 200; ++i) {
+                const float x = std::exp2(-7 + 10 * static_cast<float>(i) / 200);
+                for (int ch = 0; ch < 3; ++ch)
+                    worst = std::fmax(worst, std::fabs(w2_apply(c, ch, x) - tone(x, ch)));
+            }
+            std::snprintf(what, sizeof(what), "the %s fit recovers a per-channel tone curve (worst %.4f, an 8-bit step "
+                                              "%.4f; bins used %u/%u/%u)",
+                          quantile ? "low-quantile (ac_w2_fit 1)" : "mean (ac_w2_fit 0)", worst, 1 / 255.0, c.used[0],
+                          c.used[1], c.used[2]);
+            check(worst < 1.0 / 255 && c.used[0] > 20, what);
         }
-        std::snprintf(what, sizeof(what), "the fit recovers a per-channel tone curve (worst %.4f, an 8-bit step %.4f; "
-                                          "bins used %u/%u/%u)",
-                      worst, 1 / 255.0, c.used[0], c.used[1], c.used[2]);
-        check(worst < 1.0 / 255 && c.used[0] > 20, what);
+        {
+            // No glow, a neutral scene (the post a tone curve of the scene, every pixel): the low-quantile fit agrees
+            // with the mean fit within an 8-bit step over the fitted range (no change on an ordinary frame).
+            const W2Curve m = w2_fit(pre.data(), post.data(), pre.size() / 3, false);
+            const W2Curve q = w2_fit(pre.data(), post.data(), pre.size() / 3, true);
+            double diff = 0;
+            for (int i = 0; i < 200; ++i) {
+                const float x = std::exp2(-7 + 10 * static_cast<float>(i) / 200);
+                for (int ch = 0; ch < 3; ++ch)
+                    diff = std::fmax(diff, std::fabs(w2_apply(q, ch, x) - w2_apply(m, ch, x)) * 255);
+            }
+            std::snprintf(what, sizeof(what), "no glow: the low-quantile fit = the mean fit within %.2f 8-bit steps "
+                                              "(at most 1)",
+                          diff);
+            check(diff <= 1.0, what);
+        }
         // Empty bins filled between their neighbours; nothing fitted at all: the colour as it is.
         uint32_t sums[3][kW2Bins] = {}, counts[3][kW2Bins] = {};
         sums[0][10] = static_cast<uint32_t>(0.2f * kW2Fixed * 10);
@@ -184,6 +205,60 @@ int SIM_QVFR_TEST_MAIN() {
         check(e.used[1] == 0 && close_to(e.y[1][40], std::fmin(mid, 1.0f), 1e-5) && w2_bin(1e-9f) == 0 &&
                   w2_bin(1e9f) == kW2Bins - 1,
               "a channel with nothing fitted: the colour as it is (clamped); the bins' ends catch the rest");
+        // The low-quantile fit's fill: two bins with one value each (their "before" at the bins' centres): the bins
+        // between interpolated, flat past the ends; a bin with too few pixels unused; nothing fitted: as it is.
+        std::vector<uint32_t> acc(kW2QAccWords, 0);
+        const float c10 = std::exp2(kW2LogMin + 10.5f * (kW2LogMax - kW2LogMin) / kW2Bins);
+        const float c20 = std::exp2(kW2LogMin + 20.5f * (kW2LogMax - kW2LogMin) / kW2Bins);
+        for (int i = 0; i < 10; ++i) {
+            w2_accumulate(acc.data(), 0, c10, 51 / 255.0f);
+            w2_accumulate(acc.data(), 0, c20, 153 / 255.0f);
+        }
+        w2_accumulate(acc.data(), 0, std::exp2(kW2LogMin + 30.5f * (kW2LogMax - kW2LogMin) / kW2Bins), 1.0f);
+        const W2Curve qe = w2_curve_quantile(acc.data());
+        std::snprintf(what, sizeof(what), "the low-quantile fit's fill: bins 10 and 20 at %.4f and %.4f, 15 at %.4f, 5 at "
+                                          "%.4f, 40 at %.4f (used %u)",
+                      qe.y[0][10], qe.y[0][20], qe.y[0][15], qe.y[0][5], qe.y[0][40], qe.used[0]);
+        check(close_to(qe.y[0][10], 0.2, 0.5 / 255) && close_to(qe.y[0][20], 0.6, 0.5 / 255) &&
+                  close_to(qe.y[0][15], 0.4, 0.5 / 255) && close_to(qe.y[0][5], 0.2, 0.5 / 255) &&
+                  close_to(qe.y[0][40], 0.6, 0.5 / 255) && qe.used[0] == 2 && qe.used[1] == 0 &&
+                  close_to(qe.y[1][40], std::fmin(mid, 1.0f), 1e-5),
+              what);
+    }
+    // ---- Glow: a strong additive green glow over 30% of a neutral scene (issue 126: Custom Shaders Patch's emissive
+    // rev LEDs, YEBIS's glare screen-blended over the eye's final) ----
+    {
+        const auto tone = [](float x) { return std::pow(x / (1 + x), 1 / 2.2f); };
+        std::vector<float> pre, post;
+        uint32_t seed = 12345;
+        const auto rnd = [&]() {
+            seed = seed * 1664525u + 1013904223u;
+            return static_cast<float>(seed >> 8) / 16777216.0f;
+        };
+        for (int i = 0; i < 40000; ++i) {
+            const float x = std::exp2(-8 + 12 * rnd());
+            const bool glow = rnd() < 0.30f;
+            for (int ch = 0; ch < 3; ++ch) {
+                pre.push_back(x);
+                post.push_back(std::fmin(tone(x) + (glow && ch == 1 ? 0.30f : 0.0f), 1.0f));
+            }
+        }
+        double tint[2] = {}, lift[2] = {};
+        for (int quantile = 0; quantile < 2; ++quantile) {
+            const W2Curve c = w2_fit(pre.data(), post.data(), pre.size() / 3, quantile != 0);
+            // An unglowed neutral pixel's predicted colour: its green over its red and blue, in 8-bit steps.
+            for (int i = 0; i < 200; ++i) {
+                const float x = std::exp2(-7 + 9 * static_cast<float>(i) / 200);
+                const double g = w2_apply(c, 1, x), r = w2_apply(c, 0, x), b = w2_apply(c, 2, x);
+                tint[quantile] = std::fmax(tint[quantile], (g - std::fmin(r, b)) * 255);
+            }
+            lift[quantile] = (w2_apply(c, 1, 0.5f) - tone(0.5f)) * 255;
+        }
+        std::snprintf(what, sizeof(what), "glow over 30%% of the box: the mean fit (ac_w2_fit 0) lifts green at a mid bin "
+                                          "by %.1f 8-bit steps and tints an unglowed neutral pixel green by up to %.1f; "
+                                          "the low-quantile fit (ac_w2_fit 1) by %.2f and %.2f",
+                      lift[0], tint[0], lift[1], tint[1]);
+        check(lift[0] > 10 && tint[0] > 10 && std::fabs(lift[1]) < 1.5 && tint[1] < 1.5, what);
     }
     // ---- The compare rule and the verdict ----
     {

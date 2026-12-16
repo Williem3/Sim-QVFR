@@ -628,13 +628,40 @@ int SIM_QVFR_TEST_MAIN() {
                       mean0 * 255, mean * 255);
         check(mean0 > 1.5 * mean && mean0 * 255 > 2, what);
     }
+    // ac_w2_fit=0: the mean fit (0.9.3's shaders): on this glow-free post the same transfer as the low-quantile fit's.
+    {
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w2_fit", L"0", ini.c_str());
+        a->d3d11_session(device.Get());
+        a->views_offered(W, H);
+        Game g3;
+        g3.g = &gpu;
+        g3.W = W;
+        g3.H = H;
+        check(g3.make(), "ac_w2_fit=0: a fresh game");
+        composed = 0;
+        run(g3, 30);
+        check(composed >= 25, "ac_w2_fit=0: composed");
+        UINT w0 = 0, h0 = 0;
+        const std::vector<uint8_t> px = gpu.read(atlas, 4, w0, h0);
+        a->session_destroyed();
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w2_fit", nullptr, ini.c_str());
+        double meanM = 1, p99M = 1;
+        if (px.size() == static_cast<size_t>(w0) * h0 * 4 && w0 == 2 * W)
+            transfer_error(px, w0, meanM, p99M);
+        std::snprintf(what, sizeof(what), "ac_w2_fit=0 (the mean fit): mean %.2f, 99th percentile %.2f 8-bit steps (the "
+                                          "low-quantile fit's %.2f, %.2f)",
+                      meanM * 255, p99M * 255, mean * 255, p99 * 255);
+        check(meanM * 255 < 2.5 && p99M * 255 < 10 && std::fabs(meanM - mean) * 255 < 1, what);
+    }
 
     const std::string log = log_text().substr(logStart, logMain - logStart);
     const auto has = [&](const char* s) { return log.find(s) != std::string::npos; };
     check(has("ac: W2: ac_w2 1, ac_w2_follow 0, ac_w2_residual 100, ac_w2_ab 1 (the box 0.350 x 0.350 of each eye's "
               "tangents) (W1's doubling on with it") &&
-              has("W2 on (ac_w2 1, session ") && has("viewport 408,0 280x224 (the focus view 280x224"),
-          "W2 on: its settings, the focus viewport beside the eye past the gap");
+              has("W2 on (ac_w2 1, session ") && has("viewport 408,0 280x224 (the focus view 280x224") &&
+              has(", ac_w2_fit 1") && has("the curve each bin's 25th percentile (ac_w2_fit 1: glow-robust)") &&
+              log_text().find("the curve each bin's mean (ac_w2_fit 0)", logMain) != std::string::npos,
+          "W2 on: its settings, the focus viewport beside the eye past the gap, the fit (ac_w2_fit 0 in its own run)");
     check(has("W2 geometry (session ") && has("(2.000x the eye's density across, 2.000x down)"),
           "the geometry line: the focus view at twice the eye's density");
     check(has("W2 projection check (eye 0 = view 1): ") && has("-> MATCH (the record's eye edges are the frustum the game "

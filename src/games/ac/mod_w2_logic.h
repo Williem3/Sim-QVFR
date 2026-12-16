@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "mod_box_keep.h"
 #include "mod_probe_logic.h"
@@ -45,10 +46,12 @@ struct W2Settings {
     bool ab = false;               // ac_w2_ab (ini only, with ac_checks; 0.9.0 default 0): a frame in 600 without the
                                    // second view (the focus picture of the frame before reused), for the GPU A/B
     uint32_t compareEvery = 150;   // the session's scene frames between the self-checks (both eyes)
+    bool lowQuantile = true;       // ac_w2_fit (ini only, a developer's A/B): 1 (unset) each bin's curve value a low
+                                   // quantile of its final values (glow-robust); 0 the bin's mean, as 0.9.3
     static constexpr uint32_t kMaxResidualPercent = 200;
 };
 
-inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent = -1, int ab = -1) {
+inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent = -1, int ab = -1, int fit = -1) {
     W2Settings s;
     if (on >= 0)
         s.on = on != 0;
@@ -58,6 +61,8 @@ inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent
         s.residualPercent = static_cast<uint32_t>(std::min<long long>(residualPercent, W2Settings::kMaxResidualPercent));
     if (ab >= 0)
         s.ab = ab != 0;
+    if (fit >= 0)
+        s.lowQuantile = fit != 0;
     return s;
 }
 
@@ -268,8 +273,135 @@ inline W2Curve w2_curve(const uint32_t (&sums)[3][kW2Bins], const uint32_t (&cou
     return c;
 }
 
-// The fit on the CPU (tests): `pre` and `post` `n` RGB triples (post 0..1 as stored).
-inline W2Curve w2_fit(const float* pre, const float* post, size_t n) {
+// ---- The low-quantile fit (ac_w2_fit 1, the default) ----
+//
+// The game's glare and bloom are added on top of the scene (YEBIS screen-blends its glare in the tone pass), so where a
+// strong light glows (Custom Shaders Patch's emissive rev LEDs) a bin's MEAN final is lifted in that light's colour and
+// the curve tints every pixel of the box with it. The pixels the glow doesn't reach are the lower part of each bin's
+// final values: each bin's curve value is a low quantile of them instead, paired with the same quantile of the bin's
+// "before" values (so a bin's spread doesn't shift the curve), resampled at the bins' centres. The residual then carries
+// the glow where it is. (recon: ac/emissive-green-focus)
+inline constexpr float kW2Quantile = 0.25f;  // a clean pixel's value while under 3/4 of a bin glows (ac_w2_test)
+inline constexpr int kW2PostLevels = 64;     // a bin's final values in levels of 4 8-bit steps (count + offsets)
+inline constexpr int kW2PreSubs = 16;        // a bin's "before" values in sixteenths of the bin
+inline constexpr uint32_t kW2QPreBase = 3u * kW2Bins * kW2PostLevels * 2;  // the "before" counts' first word
+inline constexpr uint32_t kW2QAccWords = kW2QPreBase + 3u * kW2Bins * kW2PreSubs;
+
+// A pre-post channel's bin and its sixteenth of the bin (below the first bin: its first; above the last: its last).
+inline void w2_bin_sub(float v, int& bin, int& sub) {
+    const float l = std::log2(std::max(v, 1e-7f));
+    const float t = (l - kW2LogMin) / (kW2LogMax - kW2LogMin) * kW2Bins;
+    bin = std::clamp(static_cast<int>(std::floor(t)), 0, kW2Bins - 1);
+    sub = std::clamp(static_cast<int>(std::floor((t - static_cast<float>(bin)) * kW2PreSubs)), 0, kW2PreSubs - 1);
+}
+
+// One pixel's channel into the quantile fit's words (the shader's layout: per channel, bin and level a count and the sum
+// of the 8-bit values' offsets in the level; then per channel, bin and sixteenth a count).
+inline void w2_accumulate(uint32_t* acc, int ch, float pre, float post) {
+    int b, s;
+    w2_bin_sub(pre, b, s);
+    const uint32_t q = static_cast<uint32_t>(std::clamp(post, 0.0f, 1.0f) * 255.0f + 0.5f);
+    const uint32_t at = ((static_cast<uint32_t>(ch) * kW2Bins + b) * kW2PostLevels + (q >> 2)) * 2;
+    acc[at] += 1;
+    acc[at + 1] += q & 3;
+    acc[kW2QPreBase + (static_cast<uint32_t>(ch) * kW2Bins + b) * kW2PreSubs + s] += 1;
+}
+
+// The value (8-bit steps) at share `f` (0..1) of level `l`'s pixels whose offsets average `meanOff`. `spread` (a
+// neighbouring level holds pixels too: part of a wider spread): uniform round the mean, as wide as the level allows;
+// else (a level alone: concentrated values) the two 8-bit values either side of the mean, each over its own step.
+inline float w2_in_level(int l, float meanOff, float f, bool spread) {
+    const float m = 4.0f * static_cast<float>(l) + meanOff;
+    if (spread) {
+        const float h = std::min(m - (4.0f * static_cast<float>(l) - 0.5f), (4.0f * static_cast<float>(l) + 3.5f) - m);
+        return m - h + 2 * h * f;
+    }
+    const float lo = std::floor(m), wLo = 1.0f - (m - lo);
+    return f < wLo ? lo - 0.5f + f / wLo : lo + 0.5f + (f - wLo) / (1.0f - wLo);
+}
+
+// The quantile fit's words to a curve. Each bin with at least kW2MinCount pixels gives a point: x its "before" values'
+// kW2Quantile-th quantile (in bins, uniform within a sixteenth), y its final values' (w2_in_level within the level the
+// quantile falls in). The curve at each bin's centre: linear between the points either side of it, flat past the ends;
+// no point at all: the colour as it is (as w2_curve). Not clamped monotone: the mean fit isn't either, and a grade may
+// legitimately bend a channel; a stray bin is local and the residual sees it.
+inline W2Curve w2_curve_quantile(const uint32_t* acc) {
+    W2Curve c;
+    for (int ch = 0; ch < 3; ++ch) {
+        float px[kW2Bins], py[kW2Bins];
+        bool ok[kW2Bins];
+        for (int b = 0; b < kW2Bins; ++b) {
+            const uint32_t base = ((static_cast<uint32_t>(ch) * kW2Bins + b) * kW2PostLevels) * 2;
+            uint32_t n = 0;
+            for (int l = 0; l < kW2PostLevels; ++l)
+                n += acc[base + l * 2];
+            ok[b] = n >= kW2MinCount;
+            px[b] = static_cast<float>(b) + 0.5f;
+            py[b] = 0;
+            c.used[ch] += ok[b] ? 1 : 0;
+            if (!ok[b])
+                continue;
+            const float target = kW2Quantile * static_cast<float>(n);
+            float cum = 0;
+            for (int l = 0; l < kW2PostLevels; ++l) {
+                const float k = static_cast<float>(acc[base + l * 2]);
+                if (k == 0)
+                    continue;
+                if (cum + k > target) {
+                    const bool spread = (l > 0 && acc[base + (l - 1) * 2]) ||
+                                        (l + 1 < kW2PostLevels && acc[base + (l + 1) * 2]);
+                    py[b] = w2_in_level(l, static_cast<float>(acc[base + l * 2 + 1]) / k, (target - cum) / k, spread) /
+                            255.0f;
+                    break;
+                }
+                cum += k;
+            }
+            const uint32_t pre = kW2QPreBase + (static_cast<uint32_t>(ch) * kW2Bins + b) * kW2PreSubs;
+            cum = 0;
+            for (int s = 0; s < kW2PreSubs; ++s) {
+                const float k = static_cast<float>(acc[pre + s]);
+                if (k == 0)
+                    continue;
+                if (cum + k > target) {
+                    px[b] = static_cast<float>(b) + (static_cast<float>(s) + (target - cum) / k) / kW2PreSubs;
+                    break;
+                }
+                cum += k;
+            }
+        }
+        for (int b = 0; b < kW2Bins; ++b) {
+            const float centre = static_cast<float>(b) + 0.5f;
+            int l = -1, r = -1;
+            if (ok[b])
+                (px[b] <= centre ? l : r) = b;
+            for (int i = b - 1; l < 0 && i >= 0; --i)
+                if (ok[i])
+                    l = i;
+            for (int i = b + 1; r < 0 && i < kW2Bins; ++i)
+                if (ok[i])
+                    r = i;
+            if (l >= 0 && r >= 0)
+                c.y[ch][b] = py[l] + (py[r] - py[l]) * (centre - px[l]) / (px[r] - px[l]);
+            else if (l >= 0)
+                c.y[ch][b] = py[l];
+            else if (r >= 0)
+                c.y[ch][b] = py[r];
+            else
+                c.y[ch][b] = std::clamp(std::exp2(kW2LogMin + centre * (kW2LogMax - kW2LogMin) / kW2Bins), 0.0f, 1.0f);
+        }
+    }
+    return c;
+}
+
+// The fit on the CPU (tests): `pre` and `post` `n` RGB triples (post 0..1 as stored). `lowQuantile` as ac_w2_fit.
+inline W2Curve w2_fit(const float* pre, const float* post, size_t n, bool lowQuantile = true) {
+    if (lowQuantile) {
+        std::vector<uint32_t> acc(kW2QAccWords, 0);
+        for (size_t i = 0; i < n; ++i)
+            for (int ch = 0; ch < 3; ++ch)
+                w2_accumulate(acc.data(), ch, pre[i * 3 + ch], post[i * 3 + ch]);
+        return w2_curve_quantile(acc.data());
+    }
     uint32_t sums[3][kW2Bins] = {}, counts[3][kW2Bins] = {};
     for (size_t i = 0; i < n; ++i)
         for (int ch = 0; ch < 3; ++ch) {
