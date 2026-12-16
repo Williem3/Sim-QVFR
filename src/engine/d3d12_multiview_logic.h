@@ -964,6 +964,89 @@ inline bool copy_compatible(DXGI_FORMAT a, DXGI_FORMAT b) {
     return a == b || format_family(a) == format_family(b);
 }
 
+// ---- slice 1's freshness: decided by D3D12 semantics (the writes the API shows), never by a game's pass order ----
+// Each room texture's slice 0 and slice 1 last writes, as a sequence of write events: a draw with it bound as a target,
+// a UAV in a dispatch's tables, a copy, resolve or clear into it, or a write state entered and left with no write seen
+// in between while work whose writes we can't enumerate ran (an unseen writer: a library's own, e.g. NGX, which sees one
+// layer; a state round trip with no such work is no write). A pass that reads slice 1 while it is behind slice 0 reads
+// stale focus content.
+inline bool write_state(D3D12_RESOURCE_STATES s) {
+    return (s & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+                 D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_COPY_DEST |
+                 D3D12_RESOURCE_STATE_RESOLVE_DEST)) != 0;
+}
+constexpr char kUnseenWriter[] =
+    "the UAV state entered and left with no write seen while work we can't read ran (a library's own, e.g. NGX's)";
+struct SliceWrites {
+    uint64_t slice0 = 0, slice1 = 0;  // the sequence of each slice's last write
+    const void* writer = nullptr;     // slice 0's last writer that slice 1 didn't follow (a pipeline; null: none seen)
+    const char* why = nullptr;        // ... why it stayed single
+    bool open = false;                // a write state entered, no write seen since
+    const void* from = nullptr;       // lineage: the room texture slice 0's last single write came from
+    uint32_t fromSamples = 0;         // ... its samples (a multisampled source is resolved)
+    const void* openFrom = nullptr;   // the input made readable when the write window opened
+    uint32_t openFromSamples = 0;
+    uint64_t openUnknown = 0;  // the count of work with writes not enumerated, when it opened
+};
+inline bool slice1_stale(const SliceWrites& w) {
+    return w.slice0 > w.slice1;
+}
+inline void slice_written(SliceWrites& w, uint64_t seq, bool both, const void* writer = nullptr,
+                          const char* why = nullptr, const void* from = nullptr, uint32_t fromSamples = 0) {
+    w.slice0 = seq;
+    w.open = false;
+    if (both) {
+        w.slice1 = seq;
+        w.writer = nullptr;
+        w.why = nullptr;
+        w.from = nullptr;
+        w.fromSamples = 0;
+    } else {
+        w.writer = writer;
+        w.why = why;
+        w.from = from;
+        w.fromSamples = fromSamples;
+    }
+}
+// A transition of slice 0: into the UAV state opens a window (only a UAV can be written by work we don't see: a render
+// target needs a bind, a copy a call, both seen); out of it with no write seen in it, while work whose writes we can't
+// enumerate ran (`unknown`: a running count of it), is an unseen writer's write of slice 0 (true). `from`: a room
+// texture made readable in the same barrier call (its input; the one made readable as the window opened is preferred).
+inline bool slice_transition(SliceWrites& w, uint64_t seq, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after,
+                             uint64_t unknown, const void* from = nullptr, uint32_t fromSamples = 0) {
+    constexpr D3D12_RESOURCE_STATES kUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    if (!(before & kUav) && (after & kUav)) {
+        w.open = true;
+        w.openFrom = from;
+        w.openFromSamples = fromSamples;
+        w.openUnknown = unknown;
+        return false;
+    }
+    if ((before & kUav) && !(after & kUav) && w.open && unknown == w.openUnknown) {
+        w.open = false;  // (a round trip: nothing ran that could have written it unseen)
+        return false;
+    }
+    if ((before & kUav) && !(after & kUav) && w.open) {
+        const bool atOpen = w.openFrom != nullptr;
+        slice_written(w, seq, false, nullptr, kUnseenWriter, atOpen ? w.openFrom : from,
+                      atOpen ? w.openFromSamples : fromSamples);
+        return true;
+    }
+    return false;
+}
+// How a stale slice 1 is filled from its lineage's slice 1 just before a pass reads it: a multisampled source resolved
+// into a single-sample room, a source of the same samples copied; formats that resolve or copy into each other only.
+enum class SliceFill { kNone, kResolve, kCopy };
+inline SliceFill slice_fill(uint32_t fromSamples, DXGI_FORMAT from, uint32_t toSamples, DXGI_FORMAT to) {
+    if (!fromSamples || !toSamples || !copy_compatible(from, to)) return SliceFill::kNone;
+    if (fromSamples > 1 && toSamples == 1) return SliceFill::kResolve;
+    if (fromSamples == toSamples) return SliceFill::kCopy;
+    return SliceFill::kNone;
+}
+inline const char* slice_fill_name(SliceFill f) {
+    return f == SliceFill::kResolve ? "resolve" : f == SliceFill::kCopy ? "copy" : "none";
+}
+
 // The focus views' jitter for their upscaler. An eye's jitter (as the game tells its upscaler, in eye pixels; `drawnX`
 // the share of x the game really draws: ACE's single-pass stereo draws half) reaches the focus views scaled by the
 // density, since the remap scales the geometry. Mode 0 (scaled): the focus pass draws as it is, the upscaler is told

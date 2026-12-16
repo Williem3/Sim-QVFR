@@ -563,6 +563,54 @@ void post_logic_checks() {
               "post: the final pass's viewport traced from the submitted image to the atlas; its formats; the "
               "focus image's source and the debug fallback after 30 frames");
     }
+    // Slice 1's freshness by D3D12 semantics: a write window (a write state entered and left) with work whose writes
+    // aren't enumerated is an unseen writer's slice-0 write, its input the room made readable as it opened; a plain
+    // round trip is no write (the control). A stale slice 1 is filled by copy (same samples) or resolve (multisampled
+    // source), never across formats that don't copy.
+    {
+        const D3D12_RESOURCE_STATES rt = D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        static const int input = 0;
+        mv::SliceWrites w;
+        mv::slice_written(w, 1, true);
+        mv::slice_transition(w, 2, srv, uav, 5, &input, 1);
+        const bool unseen = mv::slice_transition(w, 3, uav, srv, 6) && mv::slice1_stale(w) && w.from == &input &&
+                            w.why == mv::kUnseenWriter;
+        mv::SliceWrites trip;
+        mv::slice_written(trip, 1, true);
+        mv::slice_transition(trip, 2, srv, rt, 7);
+        const bool roundTrip = !mv::slice_transition(trip, 3, rt, srv, 7) && !mv::slice1_stale(trip);
+        mv::SliceWrites seen;  // (a seen write in the window closes it: no unseen writer after it)
+        mv::slice_transition(seen, 1, srv, uav, 8);
+        mv::slice_written(seen, 2, true);
+        const bool seenClosed = !mv::slice_transition(seen, 3, uav, srv, 9) && !mv::slice1_stale(seen);
+        mv::SliceWrites single;
+        mv::slice_written(single, 4, false, &input, "kept single");
+        const bool singleStale = mv::slice1_stale(single);
+        const bool fills =
+            mv::slice_fill(1, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, DXGI_FORMAT_R16G16B16A16_TYPELESS) ==
+                mv::SliceFill::kCopy &&
+            mv::slice_fill(4, DXGI_FORMAT_R11G11B10_FLOAT, 1, DXGI_FORMAT_R11G11B10_FLOAT) == mv::SliceFill::kResolve &&
+            mv::slice_fill(1, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, DXGI_FORMAT_R11G11B10_FLOAT) == mv::SliceFill::kNone &&
+            mv::slice_fill(1, DXGI_FORMAT_R16G16B16A16_FLOAT, 4, DXGI_FORMAT_R16G16B16A16_FLOAT) ==
+                mv::SliceFill::kNone;
+        const bool ok = unseen && roundTrip && seenClosed && singleStale && fills;
+        std::printf(
+            "d3d12 multiview gate F1b freshness logic: unseen=%d round_trip_clean=%d seen_closes=%d single_stale=%d "
+            "fills=%d -> %s\n",
+            unseen, roundTrip, seenClosed, singleStale, fills, ok ? "PASS" : "CHECK (see above)");
+        mv::SliceWrites ctl;  // the control: the same window without unseen work counted as a write
+        mv::slice_written(ctl, 1, true);
+        mv::slice_transition(ctl, 2, srv, uav, 5);
+        const bool ctlStale = mv::slice_transition(ctl, 3, uav, srv, 5);
+        std::printf(
+            "d3d12 multiview gate F1b freshness logic control: a round trip with no unseen work, stale=%d -> %s\n",
+            ctlStale, ctlStale ? "CHECK (a round trip read as a write)" : "FAIL as it must");
+        check(ok && !ctlStale,
+              "freshness: an unseen writer told from a state round trip; kept-single writes leave slice 1 stale; fills "
+              "by copy or resolve only");
+    }
 }
 
 // ---- F1b stage 3 (DLSS per focus view): the pure parts ----
@@ -2694,6 +2742,113 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                   "composed; the final pass back takes over");
             mv::submitted(nullptr, 0);
             mv::swapchain_gone(&chainKey);
+            mv::set_stages(mv::kStagePost, true);
+        }
+        // ---- Slice 1's freshness: C written on slice 0 by an unseen writer (an indirect dispatch: its writes aren't
+        // enumerated) with the scene colour made readable as its window opened; the doubled pass that reads C (C into
+        // D) finds C's slice 1 stale and fills it from the scene colour's slice 1 first (a copy). Control: the same
+        // with no input made readable as the window opened: not filled, the focus image held.
+        {
+            mv::set_stages(mv::kStagePost, false);
+            ComPtr<ID3D12CommandSignature> sig;
+            const D3D12_INDIRECT_ARGUMENT_DESC arg{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+            const D3D12_COMMAND_SIGNATURE_DESC sd{sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &arg, 0};
+            r.device->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&sig));
+            D3D12_RESOURCE_DESC ad = bd;
+            ad.Width = 256;
+            ComPtr<ID3D12Resource> args;
+            r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &ad, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                              nullptr, IID_PPV_ARGS(&args));
+            {
+                D3D12_DISPATCH_ARGUMENTS* a = nullptr;
+                args->Map(0, nullptr, reinterpret_cast<void**>(&a));
+                *a = {kAtlasW / 8, kEye / 8, 1};
+                args->Unmap(0, nullptr);
+            }
+            // withInput: the scene colour made readable in the barrier that opens C's write window.
+            auto unseenThenRead = [&](bool withInput) {
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), nullptr);
+                ID3D12DescriptorHeap* hs[] = {big.Get()};
+                r.list->SetDescriptorHeaps(1, hs);
+                D3D12_RESOURCE_BARRIER open[3] = {};  // (the scene colour first: of B's format too, the first wins)
+                open[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                open[1].Transition = {bTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                open[2].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                if (withInput) {
+                    r.list->ResourceBarrier(3, open);
+                } else {
+                    r.list->ResourceBarrier(2, open);  // (the inputs readable first, on their own)
+                    r.list->ResourceBarrier(1, &open[2]);
+                }
+                r.list->SetPipelineState(csPso2.Get());  // (B into C, through an indirect dispatch: unseen)
+                r.list->SetComputeRootSignature(cRoot.Get());
+                r.list->SetComputeRootDescriptorTable(0, gpuAt(200));
+                r.list->ExecuteIndirect(sig.Get(), 1, args.Get(), 0, nullptr, 0);
+                D3D12_RESOURCE_BARRIER fb[2] = {};
+                fb[0].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                fb[1].Transition = {dTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                r.list->ResourceBarrier(2, fb);
+                r.list->SetPipelineState(finalPso.Get());  // (C into D: doubled, it reads C)
+                r.list->SetComputeRootSignature(cRoot.Get());
+                r.list->SetComputeRootDescriptorTable(0, gpuAt(500));
+                r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+                D3D12_RESOURCE_BARRIER back[4] = {};
+                back[0].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET};
+                back[1].Transition = {dTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RENDER_TARGET};
+                back[2] = open[0];
+                back[3] = open[1];
+                for (int k = 2; k < 4; ++k) std::swap(back[k].Transition.StateBefore, back[k].Transition.StateAfter);
+                r.list->ResourceBarrier(4, back);
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            };
+            auto sameAsScene = [&]() {  // C's slice 1 against the scene colour's (the fill's copy), in the focus area
+                const std::vector<float> c1 = read_slice(r, cTex.Get(), 1), s1 = read_slice(r, colour.Get(), 1);
+                int wrong = 0;
+                for (UINT y = 0; y < used.focusH; ++y)
+                    for (UINT x = 0; x < 2 * used.focusW; ++x)
+                        for (int c = 0; c < 4; ++c)
+                            wrong += c1[(y * kAtlasW + x) * 4 + c] == s1[(y * kAtlasW + x) * 4 + c] ? 0 : 1;
+                return wrong;
+            };
+            // Control first: no input as the window opened (C's slice 1 as the last doubled pass left it).
+            record(true);
+            mv::frame_from(g, 1.0, 0);
+            const uint64_t held0 = mv::count(mv::kPostHeld);
+            unseenThenRead(false);
+            mv::frame_from(g, 1.0, 0);
+            const int ctlWrong = sameAsScene();
+            const bool ctlHeld = mv::count(mv::kPostHeld) > held0;
+            std::printf(
+                "d3d12 multiview gate F1b freshness fill control: no input as the window opened, slice 1 differs in "
+                "%d, held=%d (%llu frames) -> %s\n",
+                ctlWrong, ctlHeld ? 1 : 0, static_cast<unsigned long long>(mv::count(mv::kPostHeld) - held0),
+                ctlWrong && ctlHeld ? "FAIL as it must" : "CHECK (filled without lineage)");
+            record(true);
+            mv::frame_from(g, 1.0, 0);
+            unseenThenRead(true);
+            mv::frame_from(g, 1.0, 0);
+            const int wrong = sameAsScene();
+            const bool ok = wrong == 0 && ctlWrong && ctlHeld && errors("freshness fill") == 0;
+            std::printf("d3d12 multiview gate F1b freshness fill: slice1_wrong=%d of %u -> %s\n", wrong,
+                        2 * used.focusW * used.focusH * 4, ok ? "PASS" : "CHECK (see the FAIL lines)");
+            check(ok,
+                  "freshness: a slice 1 left stale by an unseen writer is filled from the input made readable as its "
+                  "window opened, before the doubled pass reads it; without one the focus image is held");
             mv::set_stages(mv::kStagePost, true);
         }
         // ---- F1b stage 3 (DLSS per focus view): the core's half (NGX doesn't run on WARP: the mod's evaluation isn't

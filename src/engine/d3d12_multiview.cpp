@@ -169,7 +169,9 @@ enum Said {
     kSayAdapter,
     kSayFinal,
     kSayFrom,
-    kSayBudget
+    kSayBudget,
+    kSayFill,
+    kSayCheck
 };
 
 struct Room {
@@ -191,6 +193,39 @@ bool room_of(ID3D12Resource* r, Room* out = nullptr) {
     if (found && out) *out = it->second;
     ReleaseSRWLockShared(&roomLock);
     return found;
+}
+
+// Slice 1's freshness per room texture (SliceWrites: by the writes D3D12 shows, never a game's pass order), and the
+// room texture each texture outside the room was last copied from (an unseen writer's input traced to its room).
+SRWLOCK freshLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12Resource*, SliceWrites> freshness;       // under freshLock
+std::unordered_map<ID3D12Resource*, ID3D12Resource*> copiedFrom;  // under freshLock
+std::atomic<uint64_t> writeSeq{0};
+std::atomic<uint64_t> unknownWrites{0};  // dispatches whose writes weren't enumerated (an unseen writer's window)
+// A write into a room texture: both slices, or slice 0 only (its writer and why, and the room it came from if any).
+void note_write(ID3D12Resource* r, bool both, const void* writer = nullptr, const char* why = nullptr,
+                ID3D12Resource* from = nullptr) {
+    if (!r || !(opts.stages & kStagePost) || !room_of(r)) return;
+    Room fr{};
+    const bool fromRoom = from && room_of(from, &fr);
+    const uint64_t seq = writeSeq.fetch_add(1) + 1;
+    AcquireSRWLockExclusive(&freshLock);
+    slice_written(freshness[r], seq, both, writer, why, fromRoom ? from : nullptr, fromRoom ? fr.samples : 0);
+    ReleaseSRWLockExclusive(&freshLock);
+}
+void note_copied_from(ID3D12Resource* made, ID3D12Resource* room) {
+    if (!(opts.stages & kStagePost)) return;
+    AcquireSRWLockExclusive(&freshLock);
+    copiedFrom[made] = room;
+    ReleaseSRWLockExclusive(&freshLock);
+}
+void forget_freshness(ID3D12Resource* r) {
+    AcquireSRWLockExclusive(&freshLock);
+    freshness.erase(r);
+    copiedFrom.erase(r);
+    for (auto it = copiedFrom.begin(); it != copiedFrom.end();)
+        it = it->second == r ? copiedFrom.erase(it) : std::next(it);
+    ReleaseSRWLockExclusive(&freshLock);
 }
 
 SRWLOCK rootLock = SRWLOCK_INIT;
@@ -579,6 +614,7 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     for (auto it = views.begin(); it != views.end();) it = it->second.resource == r ? views.erase(it) : std::next(it);
     ReleaseSRWLockExclusive(&viewLock);
     forget_closed(r);
+    forget_freshness(r);
     bump(kRoomsDropped);
 }
 
@@ -728,11 +764,12 @@ enum Site {
     kSiteProbe,         // probe_before / probe_after: slice copies into our buffers
     kSiteFocusCopy,     // focus_copy: a focus view out of slice 1 (through our depth stage)
     kSiteMirror,        // barrierHook: a transition mirrored to slice 1
+    kSiteSliceFill,     // fill_slice1: a stale slice 1 filled from its lineage's (copy or resolve)
     kSites
 };
 const char* const kSiteNames[kSites] = {
-    "slice copy", "slice resolve",     "narrowed CopyResource", "debug copy", "veil resample",   "remade view",
-    "hand-back",  "hand-back texture", "slice probe",           "focus copy", "mirrored barrier"};
+    "slice copy", "slice resolve",     "narrowed CopyResource", "debug copy", "veil resample",    "remade view",
+    "hand-back",  "hand-back texture", "slice probe",           "focus copy", "mirrored barrier", "slice fill"};
 std::atomic<bool> siteSaid[kSites] = {};
 std::atomic<uint64_t> validateTicks{0}, validated{0}, validateRefused{0};  // (not mv12::Count: the ABI mirrors it)
 bool is_typeless(DXGI_FORMAT f);
@@ -2308,6 +2345,15 @@ struct ListState {
     std::vector<RingUse> ringUses;
     std::vector<std::shared_ptr<Probe>> probes;
     bool submitted = false;
+    // Slice 1's freshness: the room textures bound as targets (through views of both slices, or as the game bound them
+    // in a pass that mixes in other targets: slice 0 only), and the draws into them not yet noted (flush_writes).
+    ID3D12Resource* targetRooms[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1] = {};
+    uint32_t targetRoomsN = 0;
+    bool targetsSingle = false;  // bound as the game bound them (a mixed pass): its draws write slice 0 only
+    bool pendingWrites = false;
+    const char* postWhy = nullptr;  // why stage 1 last kept a pass single (its draw's write noted as slice 0's only)
+    bool writesKnown = false;       // the last analysed pass's writes all enumerated (its tables read whole)
+    ID3D12Resource* postFrom = nullptr;  // ... a multisampled room it read (its output: that room resolved)
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -2330,6 +2376,27 @@ ListState& state_of(List* l) {
     lastList = l;
     lastState = s;
     return *s;
+}
+// The draws into the bound room targets since the last flush: written on both slices (the focus views drawn with
+// them), or on slice 0 alone in a pass bound as the game bound it. Flushed before a barrier, a rebind, a close and a
+// post pass's reads, so a reader sees them in order.
+void flush_writes(ListState& s) {
+    if (!s.pendingWrites) return;
+    s.pendingWrites = false;
+    for (uint32_t i = 0; i < s.targetRoomsN; ++i)
+        note_write(
+            s.targetRooms[i], !s.targetsSingle, s.gamePso,
+            s.targetsSingle ? "a pass that binds room and other targets (left as bound: slice 0 only)" : nullptr);
+}
+// A draw into the bound targets: its write noted (a post draw kept single: slice 0 only, now).
+void note_draw(ListState& s, bool keptSingle) {
+    if (!s.targetRoomsN) return;
+    if (!keptSingle) {
+        s.pendingWrites = true;
+        return;
+    }
+    flush_writes(s);
+    for (uint32_t i = 0; i < s.targetRoomsN; ++i) note_write(s.targetRooms[i], false, s.gamePso, s.postWhy, s.postFrom);
 }
 void drop_probe(const std::shared_ptr<Probe>& p);
 // A list reset (or made): slots its last recording took and never submitted go back to the ring.
@@ -2514,6 +2581,9 @@ template <typename Again>
 PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances,
                        const UINT (&groups)[3], Again again) {
     if (passing || ownCalls) return PostOutcome::kNotPost;
+    s.postWhy = nullptr;  // (set when stage 1 keeps this one single: its write is slice 0's only)
+    s.postFrom = nullptr;
+    s.writesKnown = false;  // (set when its tables were read whole: every room texture it writes known)
     // The final pass: a full-screen draw into one plain display-format target (the swap chain image), no room bound.
     const bool finalPass =
         !dispatch && !s.stereo && !s.roomTargets && s.finalTarget.resource && full_screen_draw(vertices, instances);
@@ -2985,8 +3055,10 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     }
     const UINT groups[3] = {x, y, z};
     ListState& s = state_of(l);
+    s.writesKnown = false;
     post_after(l, s, true, 0, 0, groups,
                [&](const PostPlan& plan) { dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]); });
+    if (!s.writesKnown) unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (it may write a room unseen)
     hand_back_after(l, s);
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
@@ -3062,6 +3134,8 @@ void STDMETHODCALLTYPE computeTableHook(List* l, UINT index, D3D12_GPU_DESCRIPTO
     }
     computeTableOriginal(l, index, h);
 }
+bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
+                 const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box);
 void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
                                       const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
     HookClock clock(kHookLists);
@@ -3103,24 +3177,46 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
         if (!fromRoom && intoRoom)
             hand_back_from(l, &src->pResource, 1, dst->pResource, D3D12_RESOURCE_STATE_COPY_DEST, false);
     }
-    // A copy from a room texture's slice 0 into another's (the game's own whole-target copies: scene colour into its
-    // history or refraction source, depth into its float copy): slice 1 copied the same way, so the focus views follow.
+    // Slice 1's freshness: a copy into a room texture's slice 0 (mip 0) writes slice 1 only when made for it below.
+    const bool texToTex = !ownCalls && dst && src && dst->pResource && src->pResource &&
+                          dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+                          src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    const bool intoSlice0 = !ownCalls && dst && dst->pResource &&
+                            dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && dst->SubresourceIndex == 0 &&
+                            room_of(dst->pResource);
+    if (intoSlice0) flush_writes(state_of(l));
+    if (texToTex && !src->SubresourceIndex && room_of(src->pResource) && !room_of(dst->pResource))
+        note_copied_from(dst->pResource, src->pResource);
+    const bool made = copy_slice1(l, dst, x, y, z, src, box);
+    if (intoSlice0)
+        note_write(dst->pResource, made, nullptr,
+                   made ? nullptr
+                        : (src && src->pResource && room_of(src->pResource)
+                               ? "a copy from a room texture not made for slice 1"
+                               : "a copy from a texture outside the room (slice 1 not written)"),
+                   src && src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? src->pResource : nullptr);
+}
+// A copy from a room texture's slice 0 into another's (the game's own whole-target copies: scene colour into its
+// history or refraction source, depth into its float copy): slice 1 copied the same way, so the focus views follow.
+bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
+                 const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
     if (ownCalls || !opts.sliceCopies || !dst || !src || dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
         src->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
-        return;
+        return false;
     Room rs, rd;
     if (!room_of(src->pResource, &rs) || !room_of(dst->pResource, &rd) || src->SubresourceIndex >= rs.mips ||
         dst->SubresourceIndex >= rd.mips || rs.samples != rd.samples)
-        return;
+        return false;
     D3D12_TEXTURE_COPY_LOCATION d1 = *dst, s1 = *src;
     d1.SubresourceIndex = subresource(dst->SubresourceIndex, 1, 0, rd.mips, 2);
     s1.SubresourceIndex = subresource(src->SubresourceIndex, 1, 0, rs.mips, 2);
-    if (!safe_copy(kSiteSliceCopy, d1, x, y, z, s1, box)) return;
+    if (!safe_copy(kSiteSliceCopy, d1, x, y, z, s1, box)) return false;
     {
         Own own;
         copyRegionOriginal(l, &d1, x, y, z, &s1, box);
     }
     bump(kSliceCopies);
+    return true;
 }
 // The game's CBV/SRV/UAV heaps followed (the census, F1b); its main shader-visible heap (65536 descriptors or more) made
 // with a tail of ours (F1b stage 1's remade tables live there: a table must be in the heap the list binds), up to the
@@ -3148,16 +3244,24 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
     Room rd{}, rs{};
     if (srcSub == 0 && dstSub == 0 && !room_of(dst) && room_of(src))  // (into a submitted image: the final pass)
         return final_from_copy(l, dst, src, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, "resolve");
+    // Slice 1's freshness: a resolve into a room texture's slice 0 writes slice 1 only when made for it below.
+    const bool intoSlice0 = dstSub == 0 && room_of(dst);
+    if (intoSlice0) flush_writes(state_of(l));
+    auto single = [&](const char* why) {
+        if (intoSlice0) note_write(dst, false, nullptr, why, src);
+    };
     if (!(opts.stages & kStagePost) || !is_active() || !room_of(dst, &rd) || !room_of(src, &rs) || dstSub >= rd.mips ||
         srcSub >= rs.mips)
-        return;
+        return single("a resolve from a texture outside the room (slice 1 not written)");
     const UINT dst1 = subresource(dstSub, 1, 0, rd.mips, 2), src1 = subresource(srcSub, 1, 0, rs.mips, 2);
-    if (!safe_resolve(kSiteSliceResolve, dst, dst1, src, src1, format)) return;
+    if (!safe_resolve(kSiteSliceResolve, dst, dst1, src, src1, format))
+        return single("a resolve from a room texture not made for slice 1 (refused by the validation)");
     {
         Own own;
         resolveOriginal(l, dst, dst1, src, src1, format);
     }
     bump(kSliceResolves);
+    if (intoSlice0) note_write(dst, true);
     if (say(kSayResolve, 2))
         logf(
             "d3d12 multiview: post: a resolve of room texture %p into room texture %p (%u samples, fmt %d) made for "
@@ -3431,6 +3535,9 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     if (ownCalls) return omOriginal(l, n, rts, single, ds);
     ListState& s = state_of(l);
     finish_pass(l, s);
+    flush_writes(s);
+    s.targetRoomsN = 0;
+    s.targetsSingle = false;
     s.roomTargets = false;
     s.debugTarget = nullptr;
     s.passFocusDraws = 0;
@@ -3456,6 +3563,7 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
         if (view_of(h, v) && !v.depth) {
             ours[i] = v.both;
             seconds[i] = v.second;
+            s.targetRooms[s.targetRoomsN++] = v.resource;
             if (!anyRoom) anyRoom = v.resource;
             Room bound;
             if (room_of(v.resource, &bound) && colour_rank(bound.format) > bestRank) {
@@ -3475,6 +3583,7 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
         if (view_of(*ds, v) && v.depth) {
             oursDepth = v.both;
             secondDepth = v.second;
+            s.targetRooms[s.targetRoomsN++] = v.resource;
             depthRoom = true;
             ++room;
         } else {
@@ -3492,6 +3601,7 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
         s.finalRtv = rts[0];  // (a final pass's candidate: one plain display-format target)
     if (!room) return omOriginal(l, n, rts, single, ds);
     if (other) {  // all or none: render targets of one array size (D3D12 takes the array index for all of them)
+        s.targetsSingle = true;
         if (say(kSayMixed, 8))
             logf("d3d12 multiview: a pass binds %d room target(s) and %d other(s): left as bound, no focus views in it",
                  room, other);
@@ -3519,6 +3629,8 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
     if (!ownCalls && is_active() && view_of(h, v) && !v.depth) {
         clearRtvOriginal(l, v.second, c, 0, nullptr);
         bump(kSliceClears);
+        flush_writes(state_of(l));
+        note_write(v.resource, true);
     }
 }
 void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f, FLOAT depth,
@@ -3529,6 +3641,8 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
     if (!ownCalls && is_active() && view_of(h, v) && v.depth) {
         clearDsvOriginal(l, v.second, f, depth, stencil, 0, nullptr);
         bump(kSliceClears);
+        flush_writes(state_of(l));
+        note_write(v.resource, true);
     }
 }
 
@@ -3583,14 +3697,19 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     drawOriginal(l, v, i, sv, si);
     if (!twin) {
         const UINT none[3] = {};
-        if (post_after(l, s, false, v, i, none, [&](const PostPlan&) { drawOriginal(l, v, i, sv, si); }) ==
-            PostOutcome::kNotPost)
-            per_eye_after(l, s, [&] { drawOriginal(l, v, i, sv, si); });
+        const PostOutcome o =
+            post_after(l, s, false, v, i, none, [&](const PostPlan&) { drawOriginal(l, v, i, sv, si); });
+        const uint32_t drawn = s.passFocusDraws;
+        if (o == PostOutcome::kNotPost) per_eye_after(l, s, [&] { drawOriginal(l, v, i, sv, si); });
+        // (kept single by stage 1, or a full-screen draw it left to stage 2 that stage 2 didn't take: slice 0 only)
+        note_draw(
+            s, o == PostOutcome::kKeptSingle || (o == PostOutcome::kNotPost && s.postWhy && s.passFocusDraws == drawn));
         return hand_back_after(l, s);
     }
     focus_pass(l, s, twin);
     drawOriginal(l, v, i, sv, si);
     eye_pass(l, s);
+    note_draw(s, false);
     bump(kDoubledDraws);
     if (say(kSayDoubled, 2)) log_line("d3d12 multiview: first stereo draw made twice (its focus pass into slice 1)");
 }
@@ -3601,14 +3720,19 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     drawIndexedOriginal(l, c, i, si, bv, sinst);
     if (!twin) {
         const UINT none[3] = {};
-        if (post_after(l, s, false, c, i, none,
-                       [&](const PostPlan&) { drawIndexedOriginal(l, c, i, si, bv, sinst); }) == PostOutcome::kNotPost)
-            per_eye_after(l, s, [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); });
+        const PostOutcome o =
+            post_after(l, s, false, c, i, none, [&](const PostPlan&) { drawIndexedOriginal(l, c, i, si, bv, sinst); });
+        const uint32_t drawn = s.passFocusDraws;
+        if (o == PostOutcome::kNotPost) per_eye_after(l, s, [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); });
+        // (kept single by stage 1, or a full-screen draw it left to stage 2 that stage 2 didn't take: slice 0 only)
+        note_draw(
+            s, o == PostOutcome::kKeptSingle || (o == PostOutcome::kNotPost && s.postWhy && s.passFocusDraws == drawn));
         return hand_back_after(l, s);
     }
     focus_pass(l, s, twin);
     drawIndexedOriginal(l, c, i, si, bv, sinst);
     eye_pass(l, s);
+    note_draw(s, false);
     bump(kDoubledDraws);
     if (say(kSayDoubled, 2))
         log_line("d3d12 multiview: first stereo indexed draw made twice (its focus pass into slice 1)");
@@ -3619,6 +3743,8 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX);
     indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
+    note_draw(s, false);
+    unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (its commands' UAV writes aren't enumerated)
     if (!twin) return per_eye_after(l, s, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); });
     // The same commands again with the focus flag: a signature's own root arguments are set again per command; ours is
     // a parameter no signature names (appended after the game's).
@@ -3635,7 +3761,14 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
     if (ownCalls) return copyResourceOriginal(l, dst, src);
     Room ra, rb;
     const bool a = room_of(dst, &ra), b = room_of(src, &rb);
-    if (a == b) return copyResourceOriginal(l, dst, src);
+    if (a) flush_writes(state_of(l));
+    if (a == b) {  // (both rooms: every subresource, slice 1's too)
+        copyResourceOriginal(l, dst, src);
+        if (a) note_write(dst, true);
+        return;
+    }
+    if (a) note_write(dst, false, nullptr, "CopyResource from a texture outside the room (slice 1 not written)");
+    if (b) note_copied_from(dst, src);
     // One has two slices, the other one: slice 0, every mip (subresource m of each: mip m of slice 0; no planes).
     const uint32_t mips = a ? ra.mips : rb.mips;
     Own own;  // (our copies: not the table census's)
@@ -3818,9 +3951,67 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
              static_cast<void*>(target), 2 * g.focusW, g.focusH, static_cast<int>(room.format));
 }
 
+// Slice 1's freshness through the game's transitions of slice 0 (mip 0, or the whole texture): a write window opened, or
+// closed with no write seen (an unseen writer: slice 0 only). Its input: a colour room texture made readable in the same
+// call (or a texture copied from one), the most colour-like that copies into it.
+void freshness_barriers(const D3D12_RESOURCE_BARRIER* b, UINT n) {
+    constexpr D3D12_RESOURCE_STATES kRead =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ID3D12Resource* inputs[8];
+    uint32_t nInputs = 0;
+    bool any = false;
+    for (UINT i = 0; i < n; ++i) {
+        const D3D12_RESOURCE_BARRIER& x = b[i];
+        if (x.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !x.Transition.pResource ||
+            (x.Transition.Subresource != 0 && x.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES))
+            continue;
+        ID3D12Resource* r = x.Transition.pResource;
+        const bool room = room_of(r);
+        if (room) any = true;
+        if ((x.Transition.StateAfter & kRead) && !write_state(x.Transition.StateAfter) && nInputs < 8) {
+            if (room) {
+                inputs[nInputs++] = r;
+            } else {
+                AcquireSRWLockShared(&freshLock);
+                const auto it = copiedFrom.find(r);
+                if (it != copiedFrom.end()) inputs[nInputs++] = it->second;
+                ReleaseSRWLockShared(&freshLock);
+            }
+        }
+    }
+    if (!any) return;
+    for (UINT i = 0; i < n; ++i) {
+        const D3D12_RESOURCE_BARRIER& x = b[i];
+        Room room;
+        if (x.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+            (x.Transition.Subresource != 0 && x.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ||
+            !room_of(x.Transition.pResource, &room))
+            continue;
+        ID3D12Resource* from = nullptr;
+        uint32_t fromSamples = 0;
+        int best = 0;
+        for (uint32_t k = 0; k < nInputs; ++k) {  // (its own format first, then the most colour-like)
+            Room in;
+            if (inputs[k] == x.Transition.pResource || !room_of(inputs[k], &in) ||
+                !copy_compatible(in.format, room.format))
+                continue;
+            const int score = (in.format == room.format ? 100 : 0) + colour_rank(in.format);
+            if (score <= best) continue;
+            best = score;
+            from = inputs[k];
+            fromSamples = in.samples;
+        }
+        const uint64_t seq = writeSeq.fetch_add(1) + 1;
+        AcquireSRWLockExclusive(&freshLock);
+        slice_transition(freshness[x.Transition.pResource], seq, x.Transition.StateBefore, x.Transition.StateAfter,
+                         unknownWrites.load(std::memory_order_relaxed), from, fromSamples);
+        ReleaseSRWLockExclusive(&freshLock);
+    }
+}
 void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
     HookClock clock(kHookLists);
     if (ownCalls || !b || !n) return barrierOriginal(l, n, b);
+    flush_writes(state_of(l));  // (the draws before it wrote first: a write window it closes saw them)
     // Each transition of one subresource of a room texture (slice 0's, as the game knows it) mirrored to slice 1's same
     // mip: slice 1 follows slice 0's states. ALL_SUBRESOURCES covers both already.
     D3D12_RESOURCE_BARRIER local[16];
@@ -3853,6 +4044,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
     }
     // The pass's debug target: its slice 1's state follows the game's barriers on it (whole, or subresource 0 mirrored).
     ListState& s = state_of(l);
+    if (opts.stages & kStagePost) freshness_barriers(b, n);
     if (opts.stages & kStagePost) {  // (F1b: a veil's state when a doubled pass reads it; stage 3's sources)
         const int64_t t0 = ticks();
         for (UINT i = 0; i < n; ++i) {
@@ -4010,6 +4202,10 @@ struct Post {
     uint32_t framesWithout = 0;  // (frame() only)
     // The submitted swap chain's format (its first image's: the focus image's family) and the image format last said.
     std::atomic<int> chainFormat{DXGI_FORMAT_UNKNOWN}, imageSaid{-1};
+    // Slice 1's freshness: this frame's reads of a room texture whose slice 1 was stale and couldn't be filled, and the
+    // frames in a row with one (the debug source after kFallbackFrames).
+    std::atomic<uint32_t> stale{0};
+    uint32_t staleRun = 0;  // (frame() only)
 };
 Post post;
 constexpr uint32_t kFallbackFrames = 30;
@@ -4419,6 +4615,142 @@ bool room_slice_view(const ViewRec& rec, D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
             fault ? ": " : "", fault ? fault : "", static_cast<int>(v.ViewDimension), static_cast<int>(v.Format),
             made ? "" : " (none: no typed format; kept single)");
     return made;
+}
+
+// ---- slice 1's freshness at a reading pass (post_prepare): the chain lines, and a stale slice 1 filled ----
+
+bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out);
+std::string pipeline_text(const void* pso) {
+    std::pair<uint64_t, uint64_t> h{};
+    AcquireSRWLockShared(&vsHashLock);
+    if (const auto it = vsHashes.find(static_cast<ID3D12PipelineState*>(const_cast<void*>(pso))); it != vsHashes.end())
+        h = it->second;
+    ReleaseSRWLockShared(&vsHashLock);
+    char t[64];
+    std::snprintf(t, sizeof(t), "%p %016llx %016llx", pso, static_cast<unsigned long long>(h.first),
+                  static_cast<unsigned long long>(h.second));
+    return t;
+}
+// One line per (reader, room texture) each time its state changes: 0 fresh, 1 stale (not filled), 2 stale and filled.
+SRWLOCK chainLock2 = SRWLOCK_INIT;
+std::unordered_map<uint64_t, int> chainSaid;  // under chainLock2
+void chain_say(const void* reader, ID3D12Resource* r, const SliceWrites& w, int state, SliceFill how,
+               const char* notFilled) {
+    const uint64_t key = reinterpret_cast<uint64_t>(reader) * 1099511628211ull ^ reinterpret_cast<uint64_t>(r);
+    AcquireSRWLockExclusive(&chainLock2);
+    auto it = chainSaid.find(key);
+    const bool changed = it == chainSaid.end() ? chainSaid.size() < 1024 : it->second != state;
+    if (changed) chainSaid[key] = state;
+    ReleaseSRWLockExclusive(&chainLock2);
+    if (!changed) return;
+    Room room{};
+    room_of(r, &room);
+    if (!state) {
+        logf("d3d12 multiview: post: chain: %s reads room %p (fmt %d): slice 1 fresh", pipeline_text(reader).c_str(),
+             static_cast<void*>(r), static_cast<int>(room.format));
+        return;
+    }
+    const std::string writer = w.writer                 ? "pipeline " + pipeline_text(w.writer)
+                               : w.why == kUnseenWriter ? std::string("an unseen writer")
+                                                        : std::string("a copy or resolve");
+    char tail[160];
+    if (state == 2)
+        std::snprintf(tail, sizeof(tail), "filled from %p (%s) before it", w.from, slice_fill_name(how));
+    else
+        std::snprintf(tail, sizeof(tail), "not filled: %s", notFilled ? notFilled : "?");
+    logf(
+        "d3d12 multiview: post: chain: %s reads room %p (fmt %d): slice 1 stale: slice 0 last written by %s kept "
+        "single: %s; %s",
+        pipeline_text(reader).c_str(), static_cast<void*>(r), static_cast<int>(room.format), writer.c_str(),
+        w.why ? w.why : "?", tail);
+}
+// A stale slice 1 filled from its lineage's slice 1 on the reading pass's list, just before it: a multisampled source
+// resolved, one of the same samples copied (slice 0's writer can't be made on slice 1: NGX's, a per-eye dispatch's).
+SRWLOCK fillSayLock = SRWLOCK_INIT;
+std::unordered_set<uint64_t> fillSaid;
+bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w, SliceFill& how, const char*& why) {
+    how = SliceFill::kNone;
+    auto* from = static_cast<ID3D12Resource*>(const_cast<void*>(w.from));
+    Room to{}, fr{};
+    if (!from || !room_of(r, &to) || !room_of(from, &fr))
+        return why = "no lineage (slice 0's writer read no room texture that copies or resolves into it)", false;
+    bool fromStale = false;
+    AcquireSRWLockShared(&freshLock);
+    if (const auto it = freshness.find(from); it != freshness.end()) fromStale = slice1_stale(it->second);
+    ReleaseSRWLockShared(&freshLock);
+    if (fromStale) return why = "its source's slice 1 is stale too", false;
+    how = slice_fill(fr.samples, fr.format, to.samples, to.format);
+    if (how == SliceFill::kNone) return why = "its source's format or samples don't resolve or copy into it", false;
+    if (how == SliceFill::kResolve && l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return why = "a resolve on a list that isn't a direct one", false;
+    D3D12_RESOURCE_STATES ts{}, fs{};
+    if (!state_in_list(s, r, 0, ts) && !closed_state(r, 0, ts)) return why = "its state isn't known", false;
+    if (!state_in_list(s, from, 0, fs) && !closed_state(from, 0, fs))
+        return why = "its source's state isn't known", false;
+    if (write_state(fs)) return why = "its source is in a write state", false;
+    const bool resolve = how == SliceFill::kResolve;
+    const D3D12_RESOURCE_STATES dstOp = resolve ? D3D12_RESOURCE_STATE_RESOLVE_DEST : D3D12_RESOURCE_STATE_COPY_DEST;
+    const D3D12_RESOURCE_STATES srcOp =
+        resolve ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE;
+    const UINT d1 = subresource(0, 1, 0, to.mips, 2), s1 = subresource(0, 1, 0, fr.mips, 2);
+    D3D12_RESOURCE_BARRIER to2[2] = {}, back[2] = {};
+    UINT nb = 0;
+    if (ts != dstOp) to2[nb++].Transition = {r, d1, ts, dstOp};
+    if (fs != srcOp) to2[nb++].Transition = {from, s1, fs, srcOp};
+    for (UINT i = 0; i < nb; ++i) {
+        back[i] = to2[i];
+        std::swap(back[i].Transition.StateBefore, back[i].Transition.StateAfter);
+    }
+    if (nb && !safe_barriers(kSiteSliceFill, to2, nb)) return why = "safe validation refused its barriers", false;
+    const DXGI_FORMAT f = readable(to.format);
+    D3D12_TEXTURE_COPY_LOCATION dl{r, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        sl{from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    dl.SubresourceIndex = d1;
+    sl.SubresourceIndex = s1;
+    if (resolve ? !safe_resolve(kSiteSliceFill, r, d1, from, s1, f)
+                : !safe_copy(kSiteSliceFill, dl, 0, 0, 0, sl, nullptr))
+        return why = "safe validation refused it", false;
+    {
+        Own own;
+        if (nb) barrierOriginal(l, nb, to2);
+        if (resolve)
+            resolveOriginal(l, r, d1, from, s1, f);
+        else
+            copyRegionOriginal(l, &dl, 0, 0, 0, &sl, nullptr);
+        if (nb) barrierOriginal(l, nb, back);
+    }
+    const uint64_t seq = writeSeq.fetch_add(1) + 1;
+    AcquireSRWLockExclusive(&freshLock);
+    freshness[r].slice1 = seq;
+    ReleaseSRWLockExclusive(&freshLock);
+    const uint64_t key = reinterpret_cast<uint64_t>(r) * 1099511628211ull ^ reinterpret_cast<uint64_t>(from);
+    AcquireSRWLockExclusive(&fillSayLock);
+    const bool first = fillSaid.size() < 256 && fillSaid.insert(key).second;
+    ReleaseSRWLockExclusive(&fillSayLock);
+    if (first)
+        logf("d3d12 multiview: post: room %p slice 1 filled from %p (%s): its writer %s can't be made on slice 1: %s",
+             static_cast<void*>(r), static_cast<void*>(from), slice_fill_name(how),
+             w.writer ? ("pipeline " + pipeline_text(w.writer)).c_str()
+                      : (w.why == kUnseenWriter ? "an unseen writer" : "a copy or resolve"),
+             w.why ? w.why : "?");
+    return true;
+}
+// A room texture a doubled (or final) pass reads: fresh, stale and filled, or stale (false: the focus image held).
+bool fresh_read(List* l, ListState& s, ID3D12Resource* r) {
+    SliceWrites w;
+    bool known = false;
+    AcquireSRWLockShared(&freshLock);
+    if (const auto it = freshness.find(r); it != freshness.end()) w = it->second, known = true;
+    ReleaseSRWLockShared(&freshLock);
+    if (!known || !slice1_stale(w)) {
+        chain_say(s.gamePso, r, w, 0, SliceFill::kNone, nullptr);
+        return true;
+    }
+    SliceFill how = SliceFill::kNone;
+    const char* notFilled = nullptr;
+    const bool filled = fill_slice1(l, s, r, w, how, notFilled);
+    chain_say(s.gamePso, r, w, filled ? 2 : 1, how, notFilled);
+    return filled;
 }
 
 // A pass kept single that read the room: the frame's last one into a display format kept (or, none yet, any).
@@ -4964,8 +5296,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     const UINT step = viewStep.load(std::memory_order_relaxed);
     if (!shape || !step) return false;
     plan.perEyeMay = false;
+    flush_writes(s);  // (the draws before it: written before it reads)
     if (post_blocked()) {
         bump(kPostSingle);
+        s.postWhy = "stage 1 off for the session";
         return false;
     }
     const UINT64* tables = dispatch ? s.computeTables : s.gfxTables;
@@ -4997,9 +5331,11 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     ID3D12Resource* output = dispatch ? nullptr : s.rtFirst;
     UINT outputMip = 0;
     int outputRank = -1;
-    ID3D12Resource* roomRead[4] = {};  // (stage 3: the room textures it read, the texture it wrote)
-    DXGI_FORMAT roomReadFormat[4] = {};
-    uint32_t nRoomRead = 0, nHandReads = 0, nOtherTex = 0;
+    ID3D12Resource* roomRead[8] = {};  // (stage 3: the room textures it read, the texture it wrote)
+    DXGI_FORMAT roomReadFormat[8] = {};
+    ID3D12Resource* roomUavs[8] = {};  // (the room textures it writes: their slice 1 written with it, or not)
+    ID3D12Resource* msRead = nullptr;  // (a multisampled room texture it reads: a single-sample output is its resolve)
+    uint32_t nRoomRead = 0, nHandReads = 0, nOtherTex = 0, nRoomUav = 0;
     ID3D12Resource* otherTex = nullptr;
     std::memset(s.handReads, 0, sizeof(s.handReads));
     for (UINT i = 0; i < shape->params.size() && i < 64; ++i) {
@@ -5022,7 +5358,12 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             }
             Room room{};
             const bool isRoom = rec.resource && room_of(rec.resource, &room);
-            if (rec.kind == 1 && isRoom && nRoomRead < 4) {
+            if (rec.kind == 1 && isRoom && room.samples > 1) msRead = rec.resource;
+            if (rec.kind == 2 && isRoom && nRoomUav < 8 &&
+                std::find(roomUavs, roomUavs + nRoomUav, rec.resource) == roomUavs + nRoomUav)
+                roomUavs[nRoomUav++] = rec.resource;
+            if (rec.kind == 1 && isRoom && nRoomRead < 8 &&
+                std::find(roomRead, roomRead + nRoomRead, rec.resource) == roomRead + nRoomRead) {
                 roomReadFormat[nRoomRead] = room.format;
                 roomRead[nRoomRead++] = rec.resource;
             } else if (rec.kind == 1 && rec.resource && !isRoom && nHandReads < 4) {
@@ -5079,6 +5420,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             uses[nUses++] = {i, base, heap};
         }
     }
+    s.writesKnown = !t.unrecorded && !t.unboundedUav && !t.directHeap && !t.rootUav;
     const PostVerdict verdict = post_verdict(t, dispatch);
     const char* why = verdict == PostVerdict::kDouble ? nullptr : post_verdict_name(verdict);
     plan.perEyeMay = verdict != PostVerdict::kDouble && per_eye_may_take(verdict);
@@ -5111,6 +5453,12 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             std::memcpy(plan.groups, cut.groups, sizeof(plan.groups));
         }
     }
+    // Slice 1's freshness: every room texture it reads must have slice 1 as fresh as slice 0. A stale one is filled
+    // from its lineage just before; else the focus image is held (the debug source after kFallbackFrames). The pass is
+    // still made again (kept single, its own outputs would go stale in turn).
+    if (!why)
+        for (uint32_t i = 0; i < nRoomRead; ++i)
+            if (!fresh_read(l, s, roomRead[i])) post.stale.fetch_add(1, std::memory_order_relaxed);
     // The veils first (our dispatch changes the compute state, put back), then the hand-backs, then the remade tables.
     for (VeilUse& v : veils) {
         if (why) break;
@@ -5179,6 +5527,11 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     }
     if (why) {
         bump(kPostSingle);
+        // Its room outputs written on slice 0 only (a draw's: noted after it, note_draw); a single-sample output of a
+        // multisampled room read is that room resolved (its lineage).
+        s.postWhy = why;
+        s.postFrom = msRead;
+        for (uint32_t i = 0; i < nRoomUav && dispatch; ++i) note_write(roomUavs[i], false, s.gamePso, why, msRead);
         if (transient >= 0) post.transient[transient].fetch_add(1, std::memory_order_relaxed);
         if (output && (t.roomSrv || t.roomUav || nRoomRead)) note_single(s.gamePso, output, dispatch, why);
         if (finalPass && t.roomSrv) note_single(s.gamePso, s.finalTarget.resource, false, why);
@@ -5205,6 +5558,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         return true;
     }
     post.doubled.fetch_add(1, std::memory_order_relaxed);
+    for (uint32_t i = 0; i < nRoomUav && dispatch; ++i) note_write(roomUavs[i], true);
     plan.output = output;
     plan.outputMip = outputMip;
     plan.slot = frameSlot.load(std::memory_order_acquire);
@@ -5449,7 +5803,8 @@ HRESULT STDMETHODCALLTYPE closeHook(List* l) {
     if (!ownCalls) {
         ListState& s = state_of(l);
         finish_pass(l, s);
-        if (opts.stages & kStageDlss) note_closed(s);
+        flush_writes(s);
+        if (opts.stages & (kStageDlss | kStagePost)) note_closed(s);  // (stage 1: a slice fill's source state)
     }
     return closeOriginal(l);
 }
@@ -6134,9 +6489,17 @@ void post_frame() {
     for (int i = 0; i < kTransients; ++i) kept += tr[i] = post.transient[i].exchange(0);
     const uint32_t atlas = post.atlasOther.exchange(0), doubled = post.doubled.exchange(0);
     ID3D12Resource* last = post.lastOutput.exchange(nullptr);
-    const uint32_t finals = post.finalThis.exchange(0);
+    uint32_t finals = post.finalThis.exchange(0);
     const bool noDisplay = doubled && !last && !finals;
-    const bool hold = kept || atlas || noDisplay;
+    // (a pass read a room whose slice 1 was stale and couldn't be filled: held; kFallbackFrames in a row, no post
+    // source: the debug source then, until slice 1 is fresh again)
+    const uint32_t stale = post.stale.exchange(0);
+    post.staleRun = stale ? post.staleRun + 1 : 0;
+    if (post.staleRun >= kFallbackFrames) {
+        finals = 0;
+        last = nullptr;
+    }
+    const bool hold = kept || atlas || noDisplay || stale;
     AcquireSRWLockExclusive(&post.singleLock);
     const Post::Single single = post.single;
     post.single = {};
@@ -6165,9 +6528,9 @@ void post_frame() {
             }
             logf(
                 "d3d12 multiview: post: focus image held: last frame %u pass(es) kept single for a passing reason "
-                "(%s), %u doubled pass(es) read an atlas-size texture outside the room, %s; the display output's "
-                "pass: %s",
-                kept, why.empty() ? "none" : why.c_str(), atlas,
+                "(%s), %u doubled pass(es) read an atlas-size texture outside the room, %u read(s) of a room whose "
+                "slice 1 is stale (the chain lines say which), %s; the display output's pass: %s",
+                kept, why.empty() ? "none" : why.c_str(), atlas, stale,
                 noDisplay ? "no doubled output in a display format (only HDR intermediates)"
                           : "a display-format output doubled",
                 pass.c_str());
