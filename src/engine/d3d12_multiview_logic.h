@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace simqvfr::mv12 {
@@ -659,6 +661,7 @@ struct PassTally {
     bool otherTarget = false;  // a render target or depth that isn't a room texture
     bool roomTarget = false;   // a room render target bound (draws)
     bool roomDepth = false;    // a room depth bound (draws)
+    uint32_t uavMipLo = UINT32_MAX, uavMipHi = 0;  // the room UAVs' mips (a mip chain's dispatch: the log names them)
 };
 enum class PostVerdict {
     kDouble,
@@ -1122,6 +1125,134 @@ inline SliceFill slice_fill(uint32_t fromSamples, DXGI_FORMAT from, uint32_t toS
 inline const char* slice_fill_name(SliceFill f) {
     return f == SliceFill::kResolve ? "resolve" : f == SliceFill::kCopy ? "copy" : "none";
 }
+
+// The nearest fresh ancestor a stale slice 1 is filled from: up the room texture's lineage (slice 0's last single
+// writer's input, or the room made readable as an unseen writer's window opened) past ancestors whose slice 1 is stale
+// too, to the first fresh one. Each step must be of a format that copies into the target (a step of another format is
+// other content); a cycle or kFillHops steps stop it. `lookup(resource, node)`: a room texture's state, false if none.
+struct FillNode {
+    SliceWrites w;
+    uint32_t samples = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+constexpr uint32_t kFillHops = 6;
+template <class Lookup>
+inline const void* fill_walk(const void* target, const void* from, uint32_t toSamples, DXGI_FORMAT toFormat,
+                             Lookup&& lookup, const void* (&path)[kFillHops], uint32_t& hops, const char*& why) {
+    hops = 0;
+    for (const void* at = from; hops < kFillHops;) {
+        if (!at) {
+            why = hops ? "no fresh ancestor (the last stale one has no lineage)"
+                       : "no lineage (slice 0's writer read no room texture that copies or resolves into it)";
+            return nullptr;
+        }
+        if (at == target || std::find(path, path + hops, at) != path + hops) {
+            why = "its lineage runs in a cycle with no fresh room in it";
+            return nullptr;
+        }
+        FillNode n;
+        if (!lookup(at, n)) {
+            why = "an ancestor that is no room texture now";
+            return nullptr;
+        }
+        path[hops++] = at;
+        if (!copy_compatible(n.format, toFormat)) {
+            why = "its nearest ancestor is of a format that doesn't copy into it (other content)";
+            return nullptr;
+        }
+        if (!slice1_stale(n.w)) {
+            if (slice_fill(n.samples, n.format, toSamples, toFormat) == SliceFill::kNone) {
+                why = "its nearest fresh ancestor's samples don't resolve or copy into it";
+                return nullptr;
+            }
+            return at;
+        }
+        at = n.w.from;
+    }
+    why = "no fresh ancestor within the steps followed";
+    return nullptr;
+}
+
+// The frame's pass graph: what each pass wrote from what it read (textures by identity, room or not), so a stale read
+// holds the focus image only when it feeds the image the final pass makes (the root, kFinalRoot's inputs), by this
+// frame's and last frame's edges (lists recorded across a frame boundary keep their edges).
+inline const void* final_root() {
+    static const int root = 0;
+    return &root;
+}
+struct PassGraph {
+    struct Edge {
+        const void* out;
+        const void* in;
+    };
+    struct Stale {
+        const void* reader = nullptr;  // (the pass: its pipeline)
+        const void* room = nullptr;    // the room texture read stale
+        const void* outs[6] = {};      // what the pass wrote (final_root() for the final pass)
+        uint32_t nOuts = 0;
+    };
+    static constexpr size_t kMostEdges = 4096, kMostStale = 256;
+    struct EdgeHash {
+        size_t operator()(const std::pair<const void*, const void*>& e) const {
+            return std::hash<const void*>()(e.first) * 1099511628211ull ^ std::hash<const void*>()(e.second);
+        }
+    };
+    std::vector<Edge> now, last;
+    std::unordered_set<std::pair<const void*, const void*>, EdgeHash> nowKeys;  // (now's, each pass adds its own again)
+    std::vector<Stale> stale;
+    bool full = false, lastFull = false;  // (an edge dropped: no read judged off the path while it counts)
+    void wrote(const void* out, const void* in) {
+        if (!out || !in || out == in) return;
+        if (now.size() >= kMostEdges) {
+            full = true;
+            return;
+        }
+        if (!nowKeys.insert({out, in}).second) return;
+        now.push_back({out, in});
+    }
+    void read_stale(const Stale& s) {
+        if (stale.size() < kMostStale) stale.push_back(s);
+    }
+    bool rooted() const {
+        if (full || lastFull) return false;
+        auto has = [](const std::vector<Edge>& v) {
+            return std::any_of(v.begin(), v.end(), [](const Edge& e) { return e.out == final_root(); });
+        };
+        return has(now) || has(last);
+    }
+    // Whether `s`'s pass feeds the root; `path`: the root, the textures between, the pass's output, the room read.
+    bool feeds(const Stale& s, std::vector<const void*>& path) const {
+        path.clear();
+        std::vector<const void*> seen{final_root()}, parent{nullptr};
+        for (size_t i = 0; i < seen.size(); ++i) {
+            const void* at = seen[i];
+            if (std::find(s.outs, s.outs + s.nOuts, at) != s.outs + s.nOuts) {
+                for (size_t k = i; k != SIZE_MAX;) {
+                    path.insert(path.begin(), seen[k]);
+                    const void* p = parent[k];
+                    k = p ? static_cast<size_t>(std::find(seen.begin(), seen.end(), p) - seen.begin()) : SIZE_MAX;
+                }
+                path.push_back(s.room);
+                return true;
+            }
+            for (const std::vector<Edge>* v : {&now, &last})
+                for (const Edge& e : *v)
+                    if (e.out == at && std::find(seen.begin(), seen.end(), e.in) == seen.end()) {
+                        seen.push_back(e.in);
+                        parent.push_back(at);
+                    }
+        }
+        return false;
+    }
+    void next_frame() {
+        last = std::move(now);
+        now.clear();
+        nowKeys.clear();
+        stale.clear();
+        lastFull = full;
+        full = false;
+    }
+};
 
 // The focus views' jitter for their upscaler. An eye's jitter (as the game tells its upscaler, in eye pixels; `drawnX`
 // the share of x the game really draws: ACE's single-pass stereo draws half) reaches the focus views scaled by the

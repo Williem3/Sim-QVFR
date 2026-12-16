@@ -202,10 +202,20 @@ std::unordered_map<ID3D12Resource*, SliceWrites> freshness;       // under fresh
 std::unordered_map<ID3D12Resource*, ID3D12Resource*> copiedFrom;  // under freshLock
 std::atomic<uint64_t> writeSeq{0};
 std::atomic<uint64_t> unknownWrites{0};  // dispatches whose writes weren't enumerated (an unseen writer's window)
+// The frame's pass graph (PassGraph): which stale reads feed the image the final pass makes.
+SRWLOCK graphLock = SRWLOCK_INIT;
+PassGraph graph;  // under graphLock
+void graph_wrote(const void* out, const void* in) {
+    if (!(opts.stages & kStagePost) || !out || !in) return;
+    AcquireSRWLockExclusive(&graphLock);
+    graph.wrote(out, in);
+    ReleaseSRWLockExclusive(&graphLock);
+}
 // A write into a room texture: both slices, or slice 0 only (its writer and why, and the room it came from if any).
 void note_write(ID3D12Resource* r, bool both, const void* writer = nullptr, const char* why = nullptr,
                 ID3D12Resource* from = nullptr) {
     if (!r || !(opts.stages & kStagePost) || !room_of(r)) return;
+    if (from) graph_wrote(r, from);
     Room fr{};
     const bool fromRoom = from && room_of(from, &fr);
     const uint64_t seq = writeSeq.fetch_add(1) + 1;
@@ -215,6 +225,7 @@ void note_write(ID3D12Resource* r, bool both, const void* writer = nullptr, cons
 }
 void note_copied_from(ID3D12Resource* made, ID3D12Resource* room) {
     if (!(opts.stages & kStagePost)) return;
+    graph_wrote(made, room);
     AcquireSRWLockExclusive(&freshLock);
     copiedFrom[made] = room;
     ReleaseSRWLockExclusive(&freshLock);
@@ -600,6 +611,7 @@ void erase_twin(ID3D12PipelineState* pso, uint64_t generation /* 0: any */) {
 }
 
 void forget_closed(ID3D12Resource* r);
+void forget_stereo_write(ID3D12Resource* r);
 void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     bool erased = false;
     AcquireSRWLockExclusive(&roomLock);
@@ -615,6 +627,7 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     ReleaseSRWLockExclusive(&viewLock);
     forget_closed(r);
     forget_freshness(r);
+    forget_stereo_write(r);
     bump(kRoomsDropped);
 }
 
@@ -2388,9 +2401,32 @@ ListState& state_of(List* l) {
 // The draws into the bound room targets since the last flush: written on both slices (the focus views drawn with
 // them), or on slice 0 alone in a pass bound as the game bound it. Flushed before a barrier, a rebind, a close and a
 // post pass's reads, so a reader sees them in order.
+// The room each format's stereo draws (the scene, both slices drawn) last wrote, and in which frame: a stale slice 1
+// with no fresh lineage is filled from this frame's one of its format (fill_slice1's last resort).
+struct StereoWrite {
+    ID3D12Resource* room = nullptr;
+    uint64_t frame = 0;
+};
+SRWLOCK stereoLock = SRWLOCK_INIT;
+std::unordered_map<int, StereoWrite> stereoWrites;  // under stereoLock, by format
+void note_stereo_write(ID3D12Resource* r) {
+    Room room{};
+    if (!room_of(r, &room)) return;
+    AcquireSRWLockExclusive(&stereoLock);
+    stereoWrites[static_cast<int>(room.format)] = {r, frames.load(std::memory_order_relaxed)};
+    ReleaseSRWLockExclusive(&stereoLock);
+}
+void forget_stereo_write(ID3D12Resource* r) {
+    AcquireSRWLockExclusive(&stereoLock);
+    for (auto it = stereoWrites.begin(); it != stereoWrites.end();)
+        it = it->second.room == r ? stereoWrites.erase(it) : std::next(it);
+    ReleaseSRWLockExclusive(&stereoLock);
+}
 void flush_writes(ListState& s) {
     if (!s.pendingWrites) return;
     s.pendingWrites = false;
+    if (s.stereo && !s.targetsSingle)
+        for (uint32_t i = 0; i < s.targetRoomsN; ++i) note_stereo_write(s.targetRooms[i]);
     for (uint32_t i = 0; i < s.targetRoomsN; ++i)
         note_write(
             s.targetRooms[i], !s.targetsSingle, s.gamePso,
@@ -4013,9 +4049,12 @@ void freshness_barriers(const D3D12_RESOURCE_BARRIER* b, UINT n) {
         }
         const uint64_t seq = writeSeq.fetch_add(1) + 1;
         AcquireSRWLockExclusive(&freshLock);
-        slice_transition(freshness[x.Transition.pResource], seq, x.Transition.StateBefore, x.Transition.StateAfter,
-                         unknownWrites.load(std::memory_order_relaxed), from, fromSamples);
+        SliceWrites& w = freshness[x.Transition.pResource];
+        const bool unseen = slice_transition(w, seq, x.Transition.StateBefore, x.Transition.StateAfter,
+                                             unknownWrites.load(std::memory_order_relaxed), from, fromSamples);
+        const void* input = w.from;
         ReleaseSRWLockExclusive(&freshLock);
+        if (unseen) graph_wrote(x.Transition.pResource, input);
     }
 }
 void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
@@ -4161,6 +4200,8 @@ struct Probe {
     uint64_t frame = 0;
     std::atomic<int> queue{-1};
     std::atomic<uint64_t> value{0};
+    ID3D12Fence* fence = nullptr;  // (our own list's: debug.fence, alive for the session) else the queue's
+    int source = -1;               // (the check's: the focus image source it was recorded with, FocusFrom)
 };
 struct Post {
     std::mutex lock;  // veils, hands, uavStore, the probe kit
@@ -4207,6 +4248,7 @@ struct Post {
     DXGI_FORMAT finalView = DXGI_FORMAT_UNKNOWN, finalCopy = DXGI_FORMAT_UNKNOWN;
     std::atomic<uint32_t> finalThis{0};
     std::atomic<ID3D12Resource*> finalImage{nullptr}, finalImageSaid{nullptr};
+    PlainRtv checkEye{};  // (under finalLock) the submitted image the final pass last wrote: the check's eye
     std::atomic<uint64_t> finalPasses{0};
     std::atomic<int> from{0};
     uint32_t framesWithout = 0;  // (frame() only)
@@ -4236,6 +4278,7 @@ struct Post {
     double lastInMean = -1, lastInMax = -1;
     double lastFocus = -1, lastEye = -1, lastRatio = 0;  // (under lock: check_last)
     uint32_t checksDone = 0;
+    int lastCheckSource = -1;  // (under lock) the focus image source the last check read
 };
 Post post;
 constexpr uint32_t kFallbackFrames = 30;
@@ -4603,11 +4646,21 @@ void note_post(ID3D12PipelineState* pso, bool dispatch, const char* why, const P
     const bool first = post.said.size() < 1024 && post.said.insert(key).second;
     ReleaseSRWLockExclusive(&post.sayLock);
     if (!first) return;
-    char other[96] = "";
+    char other[200] = "";
     if (t.otherUav)
         std::snprintf(other, sizeof(other), "; other UAV %p %llux%u%s", t.otherUavRes,
                       static_cast<unsigned long long>(t.otherUavW), t.otherUavH,
                       t.dummyUav == t.otherUav ? " (all null or 1x1: dummies)" : "");
+    // (a dispatch's numthreads and the room UAVs' mips: a mip chain's levels told from a per-eye dispatch)
+    uint32_t n[3] = {};
+    if (dispatch && threads_of(pso, n)) {
+        const size_t at = std::strlen(other);
+        std::snprintf(other + at, sizeof(other) - at, "; numthreads %ux%ux%u", n[0], n[1], n[2]);
+    }
+    if (dispatch && t.roomUav) {
+        const size_t at = std::strlen(other);
+        std::snprintf(other + at, sizeof(other) - at, "; room UAV mips %u-%u", t.uavMipLo, t.uavMipHi);
+    }
     logf(
         "d3d12 multiview: post: pipeline %p %016llx %016llx %s%s: %s (tables: room SRV %u, room UAV %u, veils %u, "
         "hand-backs %u, other SRV %u (atlas-size %u), other UAV %u, not recorded %u, unbounded %u (UAV %u); root UAV "
@@ -4670,16 +4723,18 @@ std::string pipeline_text(const void* pso) {
                   static_cast<unsigned long long>(h.second));
     return t;
 }
-// One line per (reader, room texture) each time its state changes: 0 fresh, 1 stale (not filled), 2 stale and filled.
+// One line per (reader, room texture) each time its state (0 fresh, 1 stale and not filled, 2 stale and filled) or the
+// reason changes: the route walked up its lineage too, so the log says why a fill was or wasn't possible.
 SRWLOCK chainLock2 = SRWLOCK_INIT;
-std::unordered_map<uint64_t, int> chainSaid;  // under chainLock2
+std::unordered_map<uint64_t, uint64_t> chainSaid;  // under chainLock2
 void chain_say(const void* reader, ID3D12Resource* r, const SliceWrites& w, int state, SliceFill how,
-               const char* notFilled) {
+               const char* notFilled, const void* used, const std::string& route) {
     const uint64_t key = reinterpret_cast<uint64_t>(reader) * 1099511628211ull ^ reinterpret_cast<uint64_t>(r);
+    const uint64_t code = static_cast<uint64_t>(state) ^ reinterpret_cast<uint64_t>(state == 2 ? used : notFilled) << 2;
     AcquireSRWLockExclusive(&chainLock2);
     auto it = chainSaid.find(key);
-    const bool changed = it == chainSaid.end() ? chainSaid.size() < 1024 : it->second != state;
-    if (changed) chainSaid[key] = state;
+    const bool changed = it == chainSaid.end() ? chainSaid.size() < 1024 : it->second != code;
+    if (changed) chainSaid[key] = code;
     ReleaseSRWLockExclusive(&chainLock2);
     if (!changed) return;
     Room room{};
@@ -4692,32 +4747,82 @@ void chain_say(const void* reader, ID3D12Resource* r, const SliceWrites& w, int 
     const std::string writer = w.writer                 ? "pipeline " + pipeline_text(w.writer)
                                : w.why == kUnseenWriter ? std::string("an unseen writer")
                                                         : std::string("a copy or resolve");
-    char tail[160];
+    char tail[192];
     if (state == 2)
-        std::snprintf(tail, sizeof(tail), "filled from %p (%s) before it", w.from, slice_fill_name(how));
+        std::snprintf(tail, sizeof(tail), "filled from %p (%s) before it", used, slice_fill_name(how));
     else
         std::snprintf(tail, sizeof(tail), "not filled: %s", notFilled ? notFilled : "?");
     logf(
         "d3d12 multiview: post: chain: %s reads room %p (fmt %d): slice 1 stale: slice 0 last written by %s kept "
-        "single: %s; %s",
+        "single: %s; %s; its lineage: %s",
         pipeline_text(reader).c_str(), static_cast<void*>(r), static_cast<int>(room.format), writer.c_str(),
-        w.why ? w.why : "?", tail);
+        w.why ? w.why : "?", tail, route.empty() ? "none" : route.c_str());
 }
-// A stale slice 1 filled from its lineage's slice 1 on the reading pass's list, just before it: a multisampled source
-// resolved, one of the same samples copied (slice 0's writer can't be made on slice 1: NGX's, a per-eye dispatch's).
+// A room texture's state for fill_walk: its format, samples and slice writes.
+bool fill_node(const void* x, FillNode& n) {
+    auto* r = static_cast<ID3D12Resource*>(const_cast<void*>(x));
+    Room room{};
+    if (!room_of(r, &room)) return false;
+    n.samples = room.samples;
+    n.format = room.format;
+    AcquireSRWLockShared(&freshLock);
+    if (const auto it = freshness.find(r); it != freshness.end()) n.w = it->second;
+    ReleaseSRWLockShared(&freshLock);
+    return true;
+}
+// A stale slice 1 filled on the reading pass's list, just before it, from its nearest fresh ancestor's slice 1
+// (fill_walk: past stale ones; slice 0's writer can't be made on slice 1: NGX's, a per-eye dispatch's), a
+// multisampled one resolved, one of the same samples copied. Last resort: this frame's room of its format that the
+// stereo draws wrote on both slices (the lit scene, without the steps after it: no AA in the focus then). `route`: the
+// ancestors walked, for the chain line.
 SRWLOCK fillSayLock = SRWLOCK_INIT;
 std::unordered_set<uint64_t> fillSaid;
-bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w, SliceFill& how, const char*& why) {
+bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w, SliceFill& how, const char*& why,
+                 ID3D12Resource*& used, std::string& route) {
     how = SliceFill::kNone;
-    auto* from = static_cast<ID3D12Resource*>(const_cast<void*>(w.from));
+    used = nullptr;
     Room to{}, fr{};
-    if (!from || !room_of(r, &to) || !room_of(from, &fr))
-        return why = "no lineage (slice 0's writer read no room texture that copies or resolves into it)", false;
-    bool fromStale = false;
-    AcquireSRWLockShared(&freshLock);
-    if (const auto it = freshness.find(from); it != freshness.end()) fromStale = slice1_stale(it->second);
-    ReleaseSRWLockShared(&freshLock);
-    if (fromStale) return why = "its source's slice 1 is stale too", false;
+    if (!room_of(r, &to)) return why = "no room texture now", false;
+    const void* path[kFillHops] = {};
+    uint32_t hops = 0;
+    const char* walkWhy = nullptr;
+    const void* found = fill_walk(r, w.from, to.samples, to.format, fill_node, path, hops, walkWhy);
+    for (uint32_t i = 0; i < hops; ++i) {
+        FillNode n;
+        const bool known = fill_node(path[i], n);
+        char step[96];
+        std::snprintf(step, sizeof(step), "%s%p (fmt %d, slice 1 %s)", i ? " <- " : "", path[i],
+                      known ? static_cast<int>(n.format) : -1, known && !slice1_stale(n.w) ? "fresh" : "stale");
+        route += step;
+    }
+    bool lastResort = false;
+    if (!found) {
+        StereoWrite sw;
+        AcquireSRWLockShared(&stereoLock);
+        if (const auto it = stereoWrites.find(static_cast<int>(to.format)); it != stereoWrites.end()) sw = it->second;
+        ReleaseSRWLockShared(&stereoLock);
+        FillNode n;
+        const uint64_t now = frames.load(std::memory_order_relaxed);
+        if (sw.room && sw.room != r && sw.frame == now && fill_node(sw.room, n) && !slice1_stale(n.w) &&
+            slice_fill(n.samples, n.format, to.samples, to.format) != SliceFill::kNone) {
+            found = sw.room;
+            lastResort = true;
+            route += route.empty() ? "" : "; ";
+            route += "last resort: this frame's stereo-drawn room of its format";
+        } else {
+            char t[160];
+            std::snprintf(t, sizeof(t), "%sno stereo-drawn room of its format fresh this frame (%s)",
+                          route.empty() ? "" : "; ",
+                          !sw.room          ? "none seen"
+                          : sw.room == r    ? "it is that room"
+                          : sw.frame != now ? "the last drawn in an earlier frame"
+                                            : "it is stale or doesn't copy");
+            route += t;
+        }
+    }
+    if (!found) return why = walkWhy, false;
+    auto* from = static_cast<ID3D12Resource*>(const_cast<void*>(found));
+    if (!room_of(from, &fr)) return why = "its source is no room texture now", false;
     how = slice_fill(fr.samples, fr.format, to.samples, to.format);
     if (how == SliceFill::kNone) return why = "its source's format or samples don't resolve or copy into it", false;
     if (how == SliceFill::kResolve && l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
@@ -4726,7 +4831,8 @@ bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w,
     if (!state_in_list(s, r, 0, ts) && !closed_state(r, 0, ts)) return why = "its state isn't known", false;
     if (!state_in_list(s, from, 0, fs) && !closed_state(from, 0, fs))
         return why = "its source's state isn't known", false;
-    if (write_state(fs)) return why = "its source is in a write state", false;
+    // (a source in a write state, e.g. a render target at rest, is moved to the copy's source state and back: the
+    // barrier orders its writes before the copy)
     const bool resolve = how == SliceFill::kResolve;
     const D3D12_RESOURCE_STATES dstOp = resolve ? D3D12_RESOURCE_STATE_RESOLVE_DEST : D3D12_RESOURCE_STATE_COPY_DEST;
     const D3D12_RESOURCE_STATES srcOp =
@@ -4762,33 +4868,50 @@ bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w,
     AcquireSRWLockExclusive(&freshLock);
     freshness[r].slice1 = seq;
     ReleaseSRWLockExclusive(&freshLock);
+    graph_wrote(r, from);
+    used = from;
     const uint64_t key = reinterpret_cast<uint64_t>(r) * 1099511628211ull ^ reinterpret_cast<uint64_t>(from);
     AcquireSRWLockExclusive(&fillSayLock);
     const bool first = fillSaid.size() < 256 && fillSaid.insert(key).second;
     ReleaseSRWLockExclusive(&fillSayLock);
     if (first)
-        logf("d3d12 multiview: post: room %p slice 1 filled from %p (%s): its writer %s can't be made on slice 1: %s",
-             static_cast<void*>(r), static_cast<void*>(from), slice_fill_name(how),
-             w.writer ? ("pipeline " + pipeline_text(w.writer)).c_str()
-                      : (w.why == kUnseenWriter ? "an unseen writer" : "a copy or resolve"),
-             w.why ? w.why : "?");
+        logf(
+            "d3d12 multiview: post: room %p slice 1 filled from %p (%s, %s): its writer %s can't be made on slice 1: "
+            "%s; walked: %s",
+            static_cast<void*>(r), static_cast<void*>(from), slice_fill_name(how),
+            lastResort ? "the last resort: this frame's stereo-drawn room of its format, the steps between skipped"
+                       : (hops > 1 ? "its nearest fresh ancestor, the stale steps between skipped" : "its lineage"),
+            w.writer ? ("pipeline " + pipeline_text(w.writer)).c_str()
+                     : (w.why == kUnseenWriter ? "an unseen writer" : "a copy or resolve"),
+            w.why ? w.why : "?", route.c_str());
     return true;
 }
-// A room texture a doubled (or final) pass reads: fresh, stale and filled, or stale (false: the focus image held).
-bool fresh_read(List* l, ListState& s, ID3D12Resource* r) {
+// A room texture a doubled (or final) pass reads: fresh, stale and filled, or stale (false: noted in the frame's pass
+// graph with what the pass writes; post_frame holds the focus image if it feeds the final pass's image).
+bool fresh_read(List* l, ListState& s, ID3D12Resource* r, const PassGraph::Stale& pass) {
     SliceWrites w;
     bool known = false;
     AcquireSRWLockShared(&freshLock);
     if (const auto it = freshness.find(r); it != freshness.end()) w = it->second, known = true;
     ReleaseSRWLockShared(&freshLock);
     if (!known || !slice1_stale(w)) {
-        chain_say(s.gamePso, r, w, 0, SliceFill::kNone, nullptr);
+        chain_say(s.gamePso, r, w, 0, SliceFill::kNone, nullptr, nullptr, std::string());
         return true;
     }
     SliceFill how = SliceFill::kNone;
     const char* notFilled = nullptr;
-    const bool filled = fill_slice1(l, s, r, w, how, notFilled);
-    chain_say(s.gamePso, r, w, filled ? 2 : 1, how, notFilled);
+    ID3D12Resource* used = nullptr;
+    std::string route;
+    const bool filled = fill_slice1(l, s, r, w, how, notFilled, used, route);
+    chain_say(s.gamePso, r, w, filled ? 2 : 1, how, notFilled, used, route);
+    if (!filled) {
+        PassGraph::Stale st = pass;
+        st.reader = s.gamePso;
+        st.room = r;
+        AcquireSRWLockExclusive(&graphLock);
+        graph.read_stale(st);
+        ReleaseSRWLockExclusive(&graphLock);
+    }
     return filled;
 }
 
@@ -5321,6 +5444,23 @@ void probe_frame() {
 
 bool final_texture(const Geometry& g, const PlainRtv& target, PostPlan& plan, const char*& why);
 void note_final(ID3D12PipelineState* pso, uint32_t roomSrv, const PlainRtv& target, const char* why);
+// A kept-single pass's lineage for one room output (its mip 0): the room it read most like it, of its format first,
+// then the most colour-like of one that copies into it (never itself). A draw's targets' mip isn't recorded: only an
+// output of one mip.
+void note_final_target(const PlainRtv& target);
+ID3D12Resource* lineage_read(ID3D12Resource* output, ID3D12Resource* const* read, uint32_t n, bool draw) {
+    Room out{};
+    if (!output || !room_of(output, &out) || (draw && out.mips != 1)) return nullptr;
+    ID3D12Resource* best = nullptr;
+    int bestScore = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        Room in{};
+        if (read[i] == output || !room_of(read[i], &in) || !copy_compatible(in.format, out.format)) continue;
+        const int score = (in.format == out.format ? 100 : 0) + colour_rank(in.format) + 1;
+        if (score > bestScore) bestScore = score, best = read[i];
+    }
+    return best;
+}
 bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
                   PostPlan& plan, bool finalPass) {
     // (post_after checked `passing` and holds it now; plan.perEyeMay: where it stops before its verdict, a scene draw
@@ -5374,6 +5514,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     ID3D12Resource* roomRead[8] = {};  // (stage 3: the room textures it read, the texture it wrote)
     DXGI_FORMAT roomReadFormat[8] = {};
     ID3D12Resource* roomUavs[8] = {};  // (the room textures it writes: their slice 1 written with it, or not)
+    UINT roomUavMip[8] = {};
+    const void* reads[16] = {};  // (the pass graph: every texture it reads, every texture it writes)
+    const void* writes[6] = {};
+    uint32_t nReads = 0, nWrites = 0;
     ID3D12Resource* msRead = nullptr;  // (a multisampled room texture it reads: a single-sample output is its resolve)
     uint32_t nRoomRead = 0, nHandReads = 0, nOtherTex = 0, nRoomUav = 0;
     ID3D12Resource* otherTex = nullptr;
@@ -5400,8 +5544,18 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             const bool isRoom = rec.resource && room_of(rec.resource, &room);
             if (rec.kind == 1 && isRoom && room.samples > 1) msRead = rec.resource;
             if (rec.kind == 2 && isRoom && nRoomUav < 8 &&
-                std::find(roomUavs, roomUavs + nRoomUav, rec.resource) == roomUavs + nRoomUav)
+                std::find(roomUavs, roomUavs + nRoomUav, rec.resource) == roomUavs + nRoomUav) {
+                roomUavMip[nRoomUav] = rec.hasDesc && rec.uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D
+                                           ? rec.uav.Texture2D.MipSlice
+                                           : 0;
                 roomUavs[nRoomUav++] = rec.resource;
+            }
+            if (rec.kind == 1 && rec.resource && nReads < 16 &&
+                std::find(reads, reads + nReads, rec.resource) == reads + nReads)
+                reads[nReads++] = rec.resource;
+            if (rec.kind == 2 && rec.resource && nWrites < 6 &&
+                std::find(writes, writes + nWrites, rec.resource) == writes + nWrites)
+                writes[nWrites++] = rec.resource;
             if (rec.kind == 1 && isRoom && nRoomRead < 8 &&
                 std::find(roomRead, roomRead + nRoomRead, rec.resource) == roomRead + nRoomRead) {
                 roomReadFormat[nRoomRead] = room.format;
@@ -5440,6 +5594,11 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             } else if (rec.kind == 2 && isRoom) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC v = rec.uav;
                 ++(rec.hasDesc && slice_uav(v) ? t.roomUav : t.badView);
+                const UINT mip = rec.hasDesc && rec.uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D
+                                     ? rec.uav.Texture2D.MipSlice
+                                     : 0;
+                t.uavMipLo = std::min<uint32_t>(t.uavMipLo, mip);
+                t.uavMipHi = std::max<uint32_t>(t.uavMipHi, mip);
                 swap = true;
                 if (dispatch && colour_rank(room.format) > outputRank) {
                     outputRank = colour_rank(room.format);
@@ -5467,6 +5626,27 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         }
     }
     s.writesKnown = !t.unrecorded && !t.unboundedUav && !t.directHeap && !t.rootUav;
+    // The pass graph: what it writes from what it reads (the final pass: the root; a draw: its targets).
+    if (finalPass) {
+        nWrites = 0;
+        writes[nWrites++] = final_root();
+    } else if (!dispatch) {
+        for (uint32_t i = 0; i < s.targetRoomsN && nWrites < 6; ++i)
+            if (std::find(writes, writes + nWrites, s.targetRooms[i]) == writes + nWrites)
+                writes[nWrites++] = s.targetRooms[i];
+        if (s.rtFirst && nWrites < 6 && std::find(writes, writes + nWrites, s.rtFirst) == writes + nWrites)
+            writes[nWrites++] = s.rtFirst;
+    }
+    if (nReads) {
+        AcquireSRWLockExclusive(&graphLock);
+        for (uint32_t o = 0; o < nWrites; ++o)
+            for (uint32_t i = 0; i < nReads; ++i) graph.wrote(writes[o], reads[i]);
+        ReleaseSRWLockExclusive(&graphLock);
+    }
+    if (finalPass) {
+        SubmittedLayout seen;
+        if (submitted_layout(s.finalTarget.resource, seen)) note_final_target(s.finalTarget);
+    }
     const PostVerdict verdict = post_verdict(t, dispatch);
     const char* why = verdict == PostVerdict::kDouble ? nullptr : post_verdict_name(verdict);
     plan.perEyeMay = verdict != PostVerdict::kDouble && per_eye_may_take(verdict);
@@ -5502,9 +5682,13 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     // Slice 1's freshness: every room texture it reads must have slice 1 as fresh as slice 0. A stale one is filled
     // from its lineage just before; else the focus image is held (the debug source after kFallbackFrames). The pass is
     // still made again (kept single, its own outputs would go stale in turn).
-    if (!why)
+    if (!why) {
+        PassGraph::Stale pass;
+        std::copy(writes, writes + nWrites, pass.outs);
+        pass.nOuts = nWrites;
         for (uint32_t i = 0; i < nRoomRead; ++i)
-            if (!fresh_read(l, s, roomRead[i])) post.stale.fetch_add(1, std::memory_order_relaxed);
+            if (!fresh_read(l, s, roomRead[i], pass)) post.stale.fetch_add(1, std::memory_order_relaxed);
+    }
     // The veils first (our dispatch changes the compute state, put back), then the hand-backs, then the remade tables.
     for (VeilUse& v : veils) {
         if (why) break;
@@ -5576,8 +5760,11 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         // Its room outputs written on slice 0 only (a draw's: noted after it, note_draw); a single-sample output of a
         // multisampled room read is that room resolved (its lineage).
         s.postWhy = why;
-        s.postFrom = msRead;
-        for (uint32_t i = 0; i < nRoomUav && dispatch; ++i) note_write(roomUavs[i], false, s.gamePso, why, msRead);
+        s.postFrom = msRead ? msRead : lineage_read(s.rtFirst, roomRead, nRoomRead, true);
+        for (uint32_t i = 0; i < nRoomUav && dispatch; ++i)
+            note_write(
+                roomUavs[i], false, s.gamePso, why,
+                msRead ? msRead : (roomUavMip[i] ? nullptr : lineage_read(roomUavs[i], roomRead, nRoomRead, false)));
         if (transient >= 0) post.transient[transient].fetch_add(1, std::memory_order_relaxed);
         if (output && (t.roomSrv || t.roomUav || nRoomRead)) note_single(s.gamePso, output, dispatch, why);
         if (finalPass && t.roomSrv) note_single(s.gamePso, s.finalTarget.resource, false, why);
@@ -5659,22 +5846,28 @@ void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
 
 // ---- the final pass: the draw that writes the image submitted to OpenXR, made again into a texture of ours ----
 
-// The check (opts.check): on the final pass's list, after it, small copies into a readback buffer of the box edge and a
-// band inside the box from our texture (eye 0's focus view) and from the submitted image (eye 0's box), and the same
-// band of the tonemap input's two slices. Judged by check_frame once the list has run: never a stall.
-void check_record(List* l, ListState& s, const PostPlan& plan) {
-    if (!post.checkDue.load(std::memory_order_relaxed) || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !plan.ours)
-        return;
-    {
-        std::lock_guard<std::mutex> lock(post.lock);
-        if (post.check) return;  // (one in flight)
-    }
-    Geometry g;
-    AcquireSRWLockShared(&geometryLock);
-    g = slotGeometry[plan.slot % kFrames];
-    ReleaseSRWLockShared(&geometryLock);
-    SubmittedLayout lay;
-    if (!g.focusW || !g.focusH || !g.eyeW || !submitted_layout(s.finalTarget.resource, lay) || !lay.on[0]) return;
+// The check (opts.check): small copies into a readback buffer of the box edge and a band inside the box from the focus
+// image (eye 0's focus view, at its top left) and from the submitted image (eye 0's box), and the same band of the
+// tonemap input's two slices when known. Judged by check_frame once the list has run: never a stall. Recorded on the
+// final pass's list after it (check_record), or with the focus image the compositor is handed for any other source
+// (check_on_image, our own list). Each reason it isn't recorded is logged once (check_skip).
+SRWLOCK checkSayLock = SRWLOCK_INIT;
+std::unordered_set<const char*> checkSaid;
+void check_skip(const char* why) {
+    AcquireSRWLockExclusive(&checkSayLock);
+    const bool first = checkSaid.size() < 32 && checkSaid.insert(why).second;
+    ReleaseSRWLockExclusive(&checkSayLock);
+    if (first) logf("d3d12 multiview: check: not recorded: %s", why);
+}
+struct CheckImage {
+    ID3D12Resource* r = nullptr;
+    D3D12_RESOURCE_STATES state{};
+};
+bool check_copies(List* l, const Geometry& g, const SubmittedLayout& lay, CheckImage focus, CheckImage eye,
+                  uint64_t eyeImageW, uint32_t eyeImageH, ID3D12Resource* input, D3D12_RESOURCE_STATES inState,
+                  std::shared_ptr<Probe>& made, const char*& why) {
+    if (!g.focusW || !g.focusH || !g.eyeW) return why = "no focus views drawn yet", false;
+    if (!lay.on[0]) return why = "the submitted image's view 0 isn't known", false;
     struct Want {
         ID3D12Resource* r;
         UINT sub;
@@ -5694,8 +5887,8 @@ void check_record(List* l, ListState& s, const PostPlan& plan) {
         const UINT mid = (y0 + y1) / 2;
         if (x1 > x0 && y1 > y0 + by) want.push_back({r, sub, {x0, mid - by / 2, 0, x1, mid - by / 2 + by, 1}, group});
     };
-    strips(plan.ours, 0, 0, 0, fw, fh, b, bh, 0);
-    band(plan.ours, 0, 0, 0, fw, fh, bh, 2);
+    strips(focus.r, 0, 0, 0, fw, fh, b, bh, 0);
+    band(focus.r, 0, 0, 0, fw, fh, bh, 2);
     // Eye 0's box on the submitted image (its view's rect), and in the atlas (the tonemap input's slice 0).
     const double bx = g.box, by = g.boxY > 0 ? g.boxY : g.box, cx = g.centre[0][0], cy = g.centre[0][1];
     auto rect = [&](double ox, double oy, double w, double h, UINT maxW, UINT maxH, UINT(&out)[4]) {
@@ -5705,24 +5898,22 @@ void check_record(List* l, ListState& s, const PostPlan& plan) {
         out[3] = static_cast<UINT>(std::clamp(oy + (1 - (cy - by)) / 2 * h, 0.0, double(maxH)));
     };
     UINT e[4];
-    rect(lay.x[0], lay.y[0], lay.w[0], lay.h[0], static_cast<UINT>(s.finalTarget.w), s.finalTarget.h, e);
+    rect(lay.x[0], lay.y[0], lay.w[0], lay.h[0], static_cast<UINT>(eyeImageW), eyeImageH, e);
     const UINT ebx = std::max(1u, b * (e[2] - e[0]) / fw), eby = std::max(1u, bh * (e[3] - e[1]) / fh);
-    strips(s.finalTarget.resource, 0, e[0], e[1], e[2], e[3], ebx, eby, 1);
-    band(s.finalTarget.resource, 0, e[0], e[1], e[2], e[3], eby, 3);
+    strips(eye.r, 0, e[0], e[1], e[2], e[3], ebx, eby, 1);
+    band(eye.r, 0, e[0], e[1], e[2], e[3], eby, 3);
     // The tonemap input (the room the final pass read): slice 1's band in the focus view, slice 0's in the eye's box.
     Room in{};
-    D3D12_RESOURCE_STATES inState{};
-    const bool input = plan.input && room_of(plan.input, &in) && in.samples == 1 &&
-                       (state_in_list(s, plan.input, 0, inState) || closed_state(plan.input, 0, inState)) &&
-                       !write_state(inState);
-    if (input) {
+    const bool hasInput = input && room_of(input, &in) && in.samples == 1 && !write_state(inState);
+    if (hasInput) {
         UINT a[4];
         rect(0, 0, g.eyeW, g.eyeH, g.eyeW, g.eyeH, a);
-        band(plan.input, subresource(0, 1, 0, in.mips, 2), 0, 0, fw, fh, bh, 4);
-        band(plan.input, 0, a[0], a[1], a[2], a[3], std::max(1u, bh * (a[3] - a[1]) / fh), 5);
+        band(input, subresource(0, 1, 0, in.mips, 2), 0, 0, fw, fh, bh, 4);
+        band(input, 0, a[0], a[1], a[2], a[3], std::max(1u, bh * (a[3] - a[1]) / fh), 5);
     }
     // Their footprints in one buffer (rows 256-aligned, regions 512-aligned).
     std::lock_guard<std::mutex> lock(post.lock);
+    if (post.check) return why = "a check already in flight", false;
     post.nRegions = 0;
     uint64_t total = 0;
     float rgb[3];
@@ -5743,38 +5934,40 @@ void check_record(List* l, ListState& s, const PostPlan& plan) {
         c.group = w.group;
         total = c.offset + static_cast<uint64_t>(c.pitch) * c.h;
     }
-    if (!post.nRegions) return;
+    if (!post.nRegions) return why = "no region of a format the check reads", false;
     if (!post.checkBuf || post.checkBufBytes < total) {
         Own own;
         const D3D12_HEAP_PROPERTIES rb{D3D12_HEAP_TYPE_READBACK};
         D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
                                D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-        ComPtr<ID3D12Resource> made;
+        ComPtr<ID3D12Resource> buf;
         if (FAILED(device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                   nullptr, IID_PPV_ARGS(&made))))
-            return;
+                                                   nullptr, IID_PPV_ARGS(&buf))))
+            return why = "its readback buffer not made", false;
         bury(std::move(post.checkBuf));
-        post.checkBuf = made;
+        post.checkBuf = buf;
         post.checkBufBytes = total;
     }
-    // Sources to COPY_SOURCE and back: ours and the submitted image (render targets at rest), the input's two slices.
+    // Sources to COPY_SOURCE and back: the focus image and the submitted image as they rest, the input's two slices.
     std::vector<D3D12_RESOURCE_BARRIER> to, back;
     auto move = [&](ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES from) {
+        if (from == D3D12_RESOURCE_STATE_COPY_SOURCE) return;
         D3D12_RESOURCE_BARRIER x{};
         x.Transition = {r, sub, from, D3D12_RESOURCE_STATE_COPY_SOURCE};
         to.push_back(x);
         std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         back.push_back(x);
     };
-    move(plan.ours, 0, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    move(s.finalTarget.resource, 0, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    if (input && inState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-        move(plan.input, 0, inState);
-        move(plan.input, subresource(0, 1, 0, in.mips, 2), inState);
+    move(focus.r, 0, focus.state);
+    move(eye.r, 0, eye.state);
+    if (hasInput) {
+        move(input, 0, inState);
+        move(input, subresource(0, 1, 0, in.mips, 2), inState);
     }
-    if (!safe_barriers(kSiteProbe, to.data(), to.size())) return;
+    if (!to.empty() && !safe_barriers(kSiteProbe, to.data(), to.size()))
+        return why = "safe validation refused its barriers", false;
     Own own;
-    barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
+    if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
     for (uint32_t i = 0; i < post.nRegions; ++i) {
         const Want& w = *used[i];
         const Post::CheckRegion& c = post.regions[i];
@@ -5784,12 +5977,68 @@ void check_record(List* l, ListState& s, const PostPlan& plan) {
         src.SubresourceIndex = w.sub;
         l->CopyTextureRegion(&dst, 0, 0, 0, &src, &w.box);
     }
-    barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
-    auto p = std::make_shared<Probe>();
-    p->frame = frames.load();
-    post.check = p;
-    s.probes.push_back(p);
+    if (!back.empty()) barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
+    made = std::make_shared<Probe>();
+    made->frame = frames.load();
+    made->source = post.from.load(std::memory_order_relaxed);
+    post.check = made;
     post.checkDue.store(false);
+    return true;
+}
+// On the final pass's list, after it (its texture of ours and the submitted image as render targets).
+void check_record(List* l, ListState& s, const PostPlan& plan) {
+    if (!post.checkDue.load(std::memory_order_relaxed)) return;
+    const char* why = nullptr;
+    Geometry g;
+    AcquireSRWLockShared(&geometryLock);
+    g = slotGeometry[plan.slot % kFrames];
+    ReleaseSRWLockShared(&geometryLock);
+    SubmittedLayout lay;
+    D3D12_RESOURCE_STATES inState{};
+    const bool input = plan.input && (state_in_list(s, plan.input, 0, inState) || closed_state(plan.input, 0, inState));
+    std::shared_ptr<Probe> p;
+    if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !plan.ours)
+        why = "the final pass on a list that isn't a direct one";
+    else if (!submitted_layout(s.finalTarget.resource, lay))
+        why = "the final pass's target isn't a submitted image now";
+    else if (check_copies(l, g, lay, {plan.ours, D3D12_RESOURCE_STATE_RENDER_TARGET},
+                          {s.finalTarget.resource, D3D12_RESOURCE_STATE_RENDER_TARGET}, s.finalTarget.w,
+                          s.finalTarget.h, input ? plan.input : nullptr, inState, p, why)) {
+        // (no ExecuteCommandLists hook: no submission seen, read kRingFrames frames on, as the slice probe is)
+        if (!opts.executeHook) {
+            p->value.store(p->frame + 1);
+            p->queue.store(0);
+        }
+        s.probes.push_back(p);
+        return;
+    }
+    if (why) check_skip(why);
+}
+// The image the final pass last wrote (a submitted image): the eye the check compares any focus image source against.
+void note_final_target(const PlainRtv& target) {
+    std::lock_guard<std::mutex> lock(post.finalLock);
+    post.checkEye = target;
+}
+// With the focus image the compositor is handed (any source but the final pass, whose check rides its own list): on our
+// list, before it closes; stamped with our fence on our queue.
+void check_on_image(List* l, ID3D12Resource* image, const Geometry& g, std::shared_ptr<Probe>& out) {
+    out.reset();
+    if (!opts.check || !post.checkDue.load(std::memory_order_relaxed)) return;
+    PlainRtv eye;
+    {
+        std::lock_guard<std::mutex> lock(post.finalLock);
+        eye = post.checkEye;
+    }
+    SubmittedLayout lay;
+    const char* why = nullptr;
+    if (!eye.resource)
+        why = "no final pass seen (the submitted image it would be compared with is unknown)";
+    else if (!submitted_layout(eye.resource, lay))
+        why = "the image the final pass last wrote isn't a submitted image now";
+    else if (check_copies(l, g, lay, {image, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE},
+                          {eye.resource, D3D12_RESOURCE_STATE_RENDER_TARGET}, eye.w, eye.h, nullptr, {}, out, why))
+        return;
+    if (why) check_skip(why);
 }
 
 void note_final(ID3D12PipelineState* pso, uint32_t roomSrv, const PlainRtv& target, const char* why) {
@@ -6675,11 +6924,31 @@ void check_frame() {
         p = post.check;
     }
     if (!p) return;
-    const int q = p->queue.load(std::memory_order_acquire);
-    if (q < 0 || q >= static_cast<int>(DescriptorRing::kQueues)) return;
-    uint64_t done[DescriptorRing::kQueues];
-    completed_values(done);
-    if (done[q] < p->value.load(std::memory_order_acquire)) return;
+    bool ran = false;
+    const uint64_t value = p->value.load(std::memory_order_acquire);  // (stored after fence: read first)
+    if (value && p->fence) {
+        ran = p->fence->GetCompletedValue() >= value;
+    } else if (const int q = p->queue.load(std::memory_order_acquire);
+               q >= 0 && q < static_cast<int>(DescriptorRing::kQueues)) {
+        uint64_t done[DescriptorRing::kQueues];
+        completed_values(done);
+        ran = done[q] >= value;
+    }
+    if (!ran) {
+        // (a readback whose list never ran, or ran on a queue we don't follow: dropped, so the next one is recorded)
+        if (frames.load() > p->frame + 600) {
+            {
+                std::lock_guard<std::mutex> lock(post.lock);
+                if (post.check == p) post.check.reset();
+            }
+            post.checkDue.store(true);
+            logf(
+                "d3d12 multiview: check: the readback recorded at frame %llu never came back (its list not submitted, "
+                "or not stamped: queue %d): dropped, the next one recorded",
+                static_cast<unsigned long long>(p->frame), p->queue.load());
+        }
+        return;
+    }
     double sum[6] = {}, rgbSum[2][3] = {}, most[6] = {};
     uint64_t n[6] = {};
     {
@@ -6710,20 +6979,32 @@ void check_frame() {
     double mean[6];
     for (int g = 0; g < 6; ++g) mean[g] = n[g] ? sum[g] / n[g] : -1;
     double ratio = 1;
-    const bool held = n[0] && n[1] && check_ratio(mean[0], mean[1], ratio, post.checkBad, 3);
+    // (the debug source is the fallback already: its check is logged, never judged)
+    const bool judged = p->source != static_cast<int>(FocusFrom::kDebugFallback);
+    uint32_t bad = post.checkBad;
+    const bool verdict = n[0] && n[1] && check_ratio(mean[0], mean[1], ratio, bad, 3);
+    if (judged) post.checkBad = bad;
+    const bool held = judged ? verdict : post.checkHold.load();
     {
         std::lock_guard<std::mutex> lock(post.lock);
         post.lastFocus = mean[0];
         post.lastEye = mean[1];
         post.lastRatio = ratio;
+        post.lastCheckSource = p->source;
         ++post.checksDone;
     }
     logf(
         "d3d12 multiview: check: focus vs eye at the box edge: luma focus %.3f eye %.3f (ratio %.2f), rgb %.3f %.3f "
-        "%.3f vs %.3f %.3f %.3f; inside-box mean luma %.3f vs the eye's same region %.3f (%s)",
+        "%.3f vs %.3f %.3f %.3f; inside-box mean luma %.3f vs the eye's same region %.3f (%s; focus image source: "
+        "%s, recorded at frame %llu)",
         mean[0], mean[1], ratio, n[0] ? rgbSum[0][0] / n[0] : -1, n[0] ? rgbSum[0][1] / n[0] : -1,
         n[0] ? rgbSum[0][2] / n[0] : -1, n[1] ? rgbSum[1][0] / n[1] : -1, n[1] ? rgbSum[1][1] / n[1] : -1,
-        n[1] ? rgbSum[1][2] / n[1] : -1, mean[2], mean[3], post.checkBad ? "out of 0.9-1.1" : "in range");
+        n[1] ? rgbSum[1][2] / n[1] : -1, mean[2], mean[3],
+        !judged ? "not judged: the debug source"
+        : bad   ? "out of 0.9-1.1"
+                : "in range",
+        focus_from_name(static_cast<FocusFrom>(p->source < 0 ? 0 : p->source)),
+        static_cast<unsigned long long>(p->frame));
     if (n[4]) {
         const bool changed = mean[4] != post.lastInMean || most[4] != post.lastInMax;
         logf(
@@ -6749,6 +7030,69 @@ void check_frame() {
     }
 }
 
+// This frame's stale reads (not filled) judged by the pass graph: the count that feeds the final pass's image (with no
+// final pass seen in this frame or the last, every one, as before), `path` the first one's route from it. Each change
+// of the first path, and of whether some were off the path, logged.
+std::string node_text(const void* x) {
+    if (x == final_root()) return "the final pass";
+    Room room{};
+    char t[64];
+    if (room_of(static_cast<ID3D12Resource*>(const_cast<void*>(x)), &room))
+        std::snprintf(t, sizeof(t), "room %p (fmt %d)", x, static_cast<int>(room.format));
+    else
+        std::snprintf(t, sizeof(t), "%p (not a room texture)", x);
+    return t;
+}
+uint32_t judge_stale(std::string& path) {
+    uint32_t on = 0, off = 0;
+    std::string offText;
+    std::vector<const void*> p;
+    AcquireSRWLockExclusive(&graphLock);
+    const bool rooted = graph.rooted();
+    for (const PassGraph::Stale& st : graph.stale) {
+        if (!rooted || graph.feeds(st, p)) {
+            if (!on++) {
+                if (!rooted) {
+                    path = "no final pass seen: every stale read holds, " + node_text(st.room) + " read by pipeline " +
+                           pipeline_text(st.reader);
+                } else {
+                    for (size_t i = 0; i < p.size(); ++i)
+                        path += (i ? (i + 1 == p.size() ? " read stale by pipeline " + pipeline_text(st.reader) + ": "
+                                                        : std::string(" <- "))
+                                   : std::string()) +
+                                node_text(p[i]);
+                }
+            }
+        } else if (!off++) {
+            offText = node_text(st.room) + " read by pipeline " + pipeline_text(st.reader) + " writing " +
+                      (st.nOuts ? node_text(st.outs[0]) : std::string("nothing seen"));
+        }
+    }
+    graph.next_frame();
+    ReleaseSRWLockExclusive(&graphLock);
+    static std::string pathSaid;
+    static bool offWas = false;
+    static uint32_t pathSaidN = 0, offSaidN = 0;
+    if (!on) pathSaid.clear();
+    if (on && path != pathSaid && pathSaidN < 32) {
+        ++pathSaidN;
+        pathSaid = path;
+        logf("d3d12 multiview: post: stale read on the final pass's path (the focus image held): %s", path.c_str());
+    }
+    if ((off > 0) != offWas && offSaidN < 32) {
+        ++offSaidN;
+        offWas = off > 0;
+        if (off)
+            logf(
+                "d3d12 multiview: post: %u stale read(s) off the final pass's path: not held (its passes' outputs "
+                "don't reach the final pass this frame or last; first: %s)",
+                off, offText.c_str());
+        else
+            log_line("d3d12 multiview: post: no stale read off the final pass's path now");
+    }
+    return on;
+}
+
 void post_frame() {
     probe_frame();
     if (opts.check) {
@@ -6765,10 +7109,12 @@ void post_frame() {
     ID3D12Resource* last = post.lastOutput.exchange(nullptr);
     uint32_t finals = post.finalThis.exchange(0);
     const bool noDisplay = doubled && !last && !finals;
-    // (a pass read a room whose slice 1 was stale and couldn't be filled: held; kFallbackFrames in a row, no post
-    // source: the debug source then, until slice 1 is fresh again)
-    // (the check's verdict holds it as a stale read does)
-    const uint32_t stale = post.stale.exchange(0) + (post.checkHold.load(std::memory_order_relaxed) ? 1 : 0);
+    // (a pass read a room whose slice 1 was stale and couldn't be filled: held if that pass feeds the final pass's
+    // image (judge_stale); kFallbackFrames in a row, no post source: the debug source then, until slice 1 is fresh
+    // again) (the check's verdict holds it as a stale read does)
+    post.stale.exchange(0);
+    std::string stalePath;
+    const uint32_t stale = judge_stale(stalePath) + (post.checkHold.load(std::memory_order_relaxed) ? 1 : 0);
     post.staleRun = stale ? post.staleRun + 1 : 0;
     if (post.staleRun >= kFallbackFrames) {
         finals = 0;
@@ -6811,8 +7157,9 @@ void post_frame() {
             logf(
                 "d3d12 multiview: post: focus image held: last frame %u pass(es) kept single for a passing reason "
                 "(%s), %u doubled pass(es) read an atlas-size texture outside the room, %u read(s) of a room whose "
-                "slice 1 is stale (the chain lines say which), %s; the display output's pass: %s",
-                kept, why.empty() ? "none" : why.c_str(), atlas, stale,
+                "slice 1 is stale on the final pass's path (the chain lines say which; path: %s), %s; the display "
+                "output's pass: %s",
+                kept, why.empty() ? "none" : why.c_str(), atlas, stale, stalePath.empty() ? "none" : stalePath.c_str(),
                 noDisplay ? "no doubled output in a display format (only HDR intermediates)"
                           : "a display-format output doubled",
                 pass.c_str());
@@ -7270,10 +7617,18 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
         for (UINT i = 0; i < nb; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
         barrierOriginal(debug.list.Get(), nb, b);
     }
+    // The check with the image as handed (any source but the final pass's, checked on its own list).
+    std::shared_ptr<Probe> checked;
+    if (opts.check && post.from.load(std::memory_order_relaxed) != static_cast<int>(FocusFrom::kFinalPass))
+        check_on_image(debug.list.Get(), debug.image.Get(), drawn, checked);
     debug.list->Close();
     ID3D12CommandList* run[] = {debug.list.Get()};
     queue->ExecuteCommandLists(1, run);
     queue->Signal(debug.fence.Get(), ++debug.fenceValue);
+    if (checked) {
+        checked->fence = debug.fence.Get();
+        checked->value.store(debug.fenceValue, std::memory_order_release);
+    }
     image = debug.image.Get();
     state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
     {
@@ -7670,6 +8025,11 @@ bool check_last(double& focus, double& eye, double& ratio, bool& held) {
     ratio = post.lastRatio;
     held = post.checkHold.load();
     return post.checksDone > 0;
+}
+uint32_t check_count(int& lastSource) {
+    std::lock_guard<std::mutex> lock(post.lock);
+    lastSource = post.lastCheckSource;
+    return post.checksDone;
 }
 void set_validate(bool on) {
     opts.validate = on;

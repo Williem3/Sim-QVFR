@@ -611,6 +611,82 @@ void post_logic_checks() {
               "freshness: an unseen writer told from a state round trip; kept-single writes leave slice 1 stale; fills "
               "by copy or resolve only");
     }
+    // The fill's walk up a lineage: C (stale) <- B (stale) <- A (fresh): filled from A, two steps up; a step of another
+    // format stops it (other content), a cycle stops it. The control: the same walk with A stale too finds nothing.
+    {
+        static const int na = 0, nb = 0, nc = 0, nx = 0;
+        struct N {
+            const void* id;
+            mv::FillNode n;
+        };
+        std::vector<N> nodes;
+        auto node = [&](const void* id, uint64_t s0, uint64_t s1, const void* from, DXGI_FORMAT f) {
+            mv::FillNode n;
+            n.w.slice0 = s0;
+            n.w.slice1 = s1;
+            n.w.from = from;
+            n.samples = 1;
+            n.format = f;
+            nodes.push_back({id, n});
+        };
+        auto lookup = [&](const void* id, mv::FillNode& out) {
+            for (const N& k : nodes)
+                if (k.id == id) return out = k.n, true;
+            return false;
+        };
+        const DXGI_FORMAT hdr = DXGI_FORMAT_R11G11B10_FLOAT;
+        node(&na, 1, 1, nullptr, hdr);
+        node(&nb, 3, 2, &na, hdr);
+        const void* path[mv::kFillHops];
+        uint32_t hops = 0;
+        const char* why = nullptr;
+        const bool twoUp = mv::fill_walk(&nc, &nb, 1, hdr, lookup, path, hops, why) == &na && hops == 2;
+        nodes.clear();
+        node(&na, 1, 1, nullptr, hdr);
+        node(&nb, 3, 2, &na, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        const bool otherFormat = !mv::fill_walk(&nc, &nb, 1, hdr, lookup, path, hops, why);
+        nodes.clear();
+        node(&nb, 3, 2, &nx, hdr);
+        node(&nx, 3, 2, &nb, hdr);
+        const bool cycle = !mv::fill_walk(&nc, &nb, 1, hdr, lookup, path, hops, why);
+        nodes.clear();
+        node(&na, 2, 1, nullptr, hdr);
+        node(&nb, 3, 2, &na, hdr);
+        const bool ctlFound = mv::fill_walk(&nc, &nb, 1, hdr, lookup, path, hops, why) != nullptr;
+        // The pass graph: a stale read by a pass whose output reaches the final pass holds (its path named); one whose
+        // output the final pass never reads doesn't; with no final pass seen, every stale read holds (as before).
+        mv::PassGraph pg;
+        pg.wrote(mv::final_root(), &nc);  // the final pass reads C
+        pg.wrote(&nc, &nb);               // C written from B (e.g. NGX's)
+        pg.wrote(&nx, &na);               // X written from A: nothing reads X
+        mv::PassGraph::Stale onPath, offPath;
+        onPath.room = &na;  // (a pass that wrote B from a stale A)
+        onPath.outs[0] = &nb;
+        onPath.nOuts = 1;
+        offPath.room = &na;
+        offPath.outs[0] = &nx;
+        offPath.nOuts = 1;
+        std::vector<const void*> p;
+        const bool feeds = pg.feeds(onPath, p) && p.size() == 4 && p[0] == mv::final_root() && p[1] == &nc &&
+                           p[2] == &nb && p[3] == &na;
+        const bool notFeeds = !pg.feeds(offPath, p);
+        pg.next_frame();  // (last frame's edges still count)
+        const bool lastFrame = pg.rooted() && pg.feeds(onPath, p);
+        pg.next_frame();
+        const bool unrooted = !pg.rooted();
+        const bool ok = twoUp && otherFormat && cycle && feeds && notFeeds && lastFrame && unrooted;
+        std::printf(
+            "d3d12 multiview gate F1b fill walk and pass graph logic: two_up=%d other_format_stops=%d cycle_stops=%d "
+            "on_path=%d off_path_free=%d last_frame=%d unrooted=%d -> %s\n",
+            twoUp, otherFormat, cycle, feeds, notFeeds, lastFrame, unrooted, ok ? "PASS" : "CHECK (see above)");
+        std::printf(
+            "d3d12 multiview gate F1b fill walk and pass graph logic control: every ancestor stale, found=%d -> %s\n",
+            ctlFound, ctlFound ? "CHECK (a stale ancestor used)" : "FAIL as it must");
+        check(
+            ok && !ctlFound,
+            "fill walk: the nearest fresh ancestor of one format, past stale ones; pass graph: a stale read holds only "
+            "on the final pass's path");
+    }
     // The check's verdict: three checks in a row with the focus's luma off the eye's by more than 10% hold the focus
     // image (a milky or dark focus); two don't; one in range clears it.
     {
@@ -2790,6 +2866,249 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
             check(fallbackOk,
                   "final pass: 30 frames without a post source fall back to the debug source, its image "
                   "composed; the final pass back takes over");
+            // ---- The final pass's own input left stale: B written on slice 0 by a pass kept single (an odd viewport)
+            // from the scene colour; C written by an unseen writer (an indirect dispatch: NGX's place) with B made
+            // readable as its window opened; the final pass reads C. B's slice 1 is stale too, so C's is filled from
+            // the nearest fresh ancestor, the scene colour: the focus image is the tonemap of the scene's slice 1.
+            // Control: B written from no room texture and no stereo draw this frame: nothing to fill C from, held.
+            // Then a stale read off the final pass's path (C read by a dispatch into D, the final pass reading the
+            // scene colour) doesn't hold; the check runs with the debug source too.
+            {
+                r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 600), cpuAt(stage.Get(), 7),
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);  // C, the veil, the exposure
+                r.device->CreateShaderResourceView(veilTex.Get(), &sv2, cpuAt(big.Get(), 601));
+                r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 602), cpuAt(stage.Get(), 2),
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                r.device->CreateShaderResourceView(veilTex.Get(), &sv2, cpuAt(big.Get(), 610));  // no room texture
+                r.device->CreateShaderResourceView(veilTex.Get(), &sv2, cpuAt(big.Get(), 611));
+                r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 612), cpuAt(stage.Get(), 2),
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                ComPtr<ID3D12CommandSignature> isig;
+                const D3D12_INDIRECT_ARGUMENT_DESC iarg{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+                const D3D12_COMMAND_SIGNATURE_DESC isd{sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &iarg, 0};
+                r.device->CreateCommandSignature(&isd, nullptr, IID_PPV_ARGS(&isig));
+                D3D12_RESOURCE_DESC iad = bd;
+                iad.Width = 256;
+                ComPtr<ID3D12Resource> iargs;
+                r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &iad, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                  nullptr, IID_PPV_ARGS(&iargs));
+                {
+                    D3D12_DISPATCH_ARGUMENTS* a = nullptr;
+                    iargs->Map(0, nullptr, reinterpret_cast<void**>(&a));
+                    *a = {kAtlasW / 8, kEye / 8, 1};
+                    iargs->Unmap(0, nullptr);
+                }
+                auto run = [&]() {
+                    r.list->Close();
+                    ID3D12CommandList* lists[] = {r.list.Get()};
+                    r.queue->ExecuteCommandLists(1, lists);
+                    r.wait();
+                };
+                auto begin = [&](ID3D12PipelineState* pso) {
+                    r.allocator->Reset();
+                    r.list->Reset(r.allocator.Get(), pso);
+                    ID3D12DescriptorHeap* hs[] = {big.Get()};
+                    r.list->SetDescriptorHeaps(1, hs);
+                };
+                // B on slice 0 only: a full-screen draw over a third of the atlas (kept single), from `table`.
+                auto keptB = [&](UINT table) {
+                    begin(postPso.Get());
+                    D3D12_RESOURCE_BARRIER b3[3] = {};
+                    b3[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    b3[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    b3[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    r.list->ResourceBarrier(3, b3);
+                    r.list->OMSetRenderTargets(1, &bRtv, FALSE, nullptr);
+                    const D3D12_VIEWPORT third{0, 0, float(kAtlasW / 3), float(kEye), 0, 1};
+                    const D3D12_RECT sc{0, 0, LONG(kAtlasW / 3), LONG(kEye)};
+                    r.list->RSSetViewports(1, &third);
+                    r.list->RSSetScissorRects(1, &sc);
+                    r.list->SetGraphicsRootSignature(gRoot.Get());
+                    r.list->SetGraphicsRootDescriptorTable(0, gpuAt(table));
+                    r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    r.list->DrawInstanced(3, 1, 0, 0);
+                    for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                    r.list->ResourceBarrier(3, b3);
+                    run();
+                };
+                // C written by an unseen writer (B into C, indirect), B made readable as C's window opens.
+                auto unseenC = [&]() {
+                    begin(nullptr);
+                    D3D12_RESOURCE_BARRIER open[2] = {};
+                    open[0].Transition = {bTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                          D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                    open[1].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                          D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                    r.list->ResourceBarrier(2, open);
+                    r.list->SetPipelineState(csPso2.Get());
+                    r.list->SetComputeRootSignature(cRoot.Get());
+                    r.list->SetComputeRootDescriptorTable(0, gpuAt(200));
+                    r.list->ExecuteIndirect(isig.Get(), 1, iargs.Get(), 0, nullptr, 0);
+                    for (auto& x : open) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                    r.list->ResourceBarrier(2, open);
+                    run();
+                };
+                // The final pass reading C (table 600) into the submitted image.
+                auto tonemapC = [&]() {
+                    begin(tonemapPso.Get());
+                    D3D12_RESOURCE_BARRIER b3[3] = {};
+                    b3[0].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    b3[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    b3[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    r.list->ResourceBarrier(3, b3);
+                    r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                    const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                    r.list->RSSetViewports(1, &whole);
+                    r.list->RSSetScissorRects(1, &sc);
+                    r.list->SetGraphicsRootSignature(gRoot.Get());
+                    r.list->SetGraphicsRootDescriptorTable(0, gpuAt(600));
+                    r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    r.list->DrawInstanced(3, 1, 0, 0);
+                    for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                    r.list->ResourceBarrier(3, b3);
+                    run();
+                };
+                // C read by a doubled dispatch into D (off the final pass's path when the final pass reads the scene).
+                auto cIntoD = [&]() {
+                    begin(nullptr);
+                    D3D12_RESOURCE_BARRIER fb[2] = {};
+                    fb[0].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                    fb[1].Transition = {dTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                    r.list->ResourceBarrier(2, fb);
+                    r.list->SetPipelineState(finalPso.Get());
+                    r.list->SetComputeRootSignature(cRoot.Get());
+                    r.list->SetComputeRootDescriptorTable(0, gpuAt(500));
+                    r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+                    for (auto& x : fb) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                    r.list->ResourceBarrier(2, fb);
+                    run();
+                };
+                auto sliceDiff = [&](ID3D12Resource* a, ID3D12Resource* b) {  // slice 1s in the focus area
+                    const std::vector<float> a1 = read_slice(r, a, 1), b1 = read_slice(r, b, 1);
+                    int wrong = 0;
+                    for (UINT y = 0; y < used.focusH; ++y)
+                        for (UINT x = 0; x < 2 * used.focusW; ++x)
+                            for (int c = 0; c < 4; ++c)
+                                wrong += a1[(y * kAtlasW + x) * 4 + c] == b1[(y * kAtlasW + x) * 4 + c] ? 0 : 1;
+                    return wrong;
+                };
+                mv::submitted(views, 2);
+                // The expected focus image: the pass over the scene colour into B (both slices).
+                record(true);
+                mv::frame_from(g, 1.0, 0);
+                postRecord(whole, false);
+                const std::vector<float> want1 = read_slice(r, bTex.Get(), 1);
+                tonemap();
+                mv::frame_from(g, 1.0, 0);
+                record(true);  // (this frame: the scene drawn, then B kept single, C unseen, the final pass on C)
+                keptB(100);
+                unseenC();
+                const uint64_t held0 = mv::count(mv::kPostHeld);
+                tonemapC();
+                mv::frame_from(g, 1.0, 0);
+                const int cWrong = sliceDiff(cTex.Get(), colour.Get());
+                const bool notHeld = mv::count(mv::kPostHeld) == held0;
+                const int source = mv::post_source();
+                int fillImageWrong = -1;
+                ID3D12Resource* fillImg = nullptr;
+                D3D12_RESOURCE_STATES fillState{};
+                if (mv::debug_image(fillImg, fillState) && fillImg && fillImg->GetDesc().Width == areaW) {
+                    const std::vector<uint8_t> q = bytes8(fillImg, fillState, areaW, areaH, fillImg->GetDesc().Format);
+                    fillImageWrong = 0;
+                    for (UINT y = 0; y < areaH; ++y)
+                        for (UINT x = 0; x < areaW; ++x)
+                            for (int c = 0; c < 3; ++c)
+                                fillImageWrong += close_to(q[y * 512 + x * 4 + c] / 255.0,
+                                                           srgb(want1[(y * kAtlasW + x) * 4 + c]), 1.5 / 255)
+                                                      ? 0
+                                                      : 1;
+                }
+                // Control: B from no room texture, no stereo draw this frame: C can't be filled, the image held.
+                keptB(610);
+                unseenC();
+                const uint64_t held1 = mv::count(mv::kPostHeld);
+                tonemapC();
+                mv::frame_from(g, 1.0, 0);
+                const bool ctlHeld = mv::count(mv::kPostHeld) > held1;
+                ID3D12Resource* ctlImg = nullptr;
+                const bool ctlShown = mv::debug_image(ctlImg, fillState) && ctlImg;
+                std::printf(
+                    "d3d12 multiview gate F1b final input fill control: no fresh ancestor, held=%d shown=%d -> %s\n",
+                    ctlHeld ? 1 : 0, ctlShown ? 1 : 0,
+                    ctlHeld && !ctlShown ? "FAIL as it must" : "CHECK (filled or shown)");
+                const bool fillOk = cWrong == 0 && notHeld && source == 2 && fillImageWrong == 0 && ctlHeld &&
+                                    !ctlShown && errors("final input fill") == 0;
+                std::printf(
+                    "d3d12 multiview gate F1b final input fill: c_slice1_wrong=%d held=%d source=%d image_wrong=%d of "
+                    "%u -> %s\n",
+                    cWrong, notHeld ? 0 : 1, source, fillImageWrong, areaW * areaH * 3,
+                    fillOk ? "PASS" : "CHECK (see the FAIL lines)");
+                check(fillOk,
+                      "freshness: the final pass's input left stale by an unseen writer whose input is stale too is "
+                      "filled from the nearest fresh ancestor (the scene colour): the focus image is the tonemap of "
+                      "the scene's slice 1; with none, held");
+                // Off the path: C stale (no fill possible) read by a dispatch into D; the final pass reads the scene.
+                mv::frame_from(g, 1.0, 0);
+                keptB(610);
+                unseenC();
+                cIntoD();
+                const uint64_t held2 = mv::count(mv::kPostHeld);
+                tonemap();
+                mv::frame_from(g, 1.0, 0);
+                const bool offFree = mv::count(mv::kPostHeld) == held2 && mv::post_source() == 2;
+                std::printf(
+                    "d3d12 multiview gate F1b stale off the final path: held=%d source=%d -> %s (its control: the "
+                    "final input fill control, the same stale C on the path, held)\n",
+                    offFree ? 0 : 1, mv::post_source(), offFree && ctlHeld ? "PASS" : "CHECK (held off the path)");
+                check(offFree && ctlHeld && errors("stale off path") == 0,
+                      "pass graph: a stale room the final pass never reads (by this frame's writes and reads) doesn't "
+                      "hold the focus image; one it reads does");
+                // The check with the debug source: no final pass for 30 frames (the image submitted, only HDR
+                // intermediates doubled), then the scene's debug image handed and checked. Control: the check off.
+                int lastSource = -1;
+                const uint32_t checks0 = mv::check_count(lastSource);
+                for (int i = 0; i < 31; ++i) {
+                    postRecord(whole, false);
+                    mv::frame_from(g, 1.0, 0);
+                }
+                record(true);
+                mv::frame_from(g, 1.0, 0);
+                ID3D12Resource* dimg = nullptr;
+                mv::debug_image(dimg, fillState);
+                const bool ctlNone = mv::check_count(lastSource) == checks0;
+                std::printf("d3d12 multiview gate F1b check any source control: the check off, checks=%u -> %s\n",
+                            mv::check_count(lastSource) - checks0, ctlNone ? "FAIL as it must" : "CHECK (checked)");
+                mv::set_check(true);
+                record(true);
+                mv::frame_from(g, 1.0, 0);
+                const bool composed = mv::debug_image(dimg, fillState) && dimg;
+                uint32_t checks = 0;
+                for (int i = 0; i < 20 && (checks = mv::check_count(lastSource)) == checks0; ++i) {
+                    r.wait();
+                    record(true);
+                    mv::frame_from(g, 1.0, 0);
+                }
+                const bool anyOk =
+                    composed && checks > checks0 && lastSource == 3 && ctlNone && errors("check any source") == 0;
+                std::printf("d3d12 multiview gate F1b check any source: composed=%d checks=%u source=%d -> %s\n",
+                            composed ? 1 : 0, checks - checks0, lastSource, anyOk ? "PASS" : "CHECK (see above)");
+                check(anyOk,
+                      "check: run with the focus image as handed for the debug source too, not only the final "
+                      "pass's");
+                mv::set_check(false);
+                tonemap();
+                mv::frame_from(g, 1.0, 0);
+            }
             mv::submitted(nullptr, 0);
             mv::swapchain_gone(&chainKey);
             mv::set_stages(mv::kStagePost, true);

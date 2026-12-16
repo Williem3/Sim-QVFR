@@ -189,6 +189,8 @@ void set_validate(bool on);
 // The check (Options::check): on for the tests; its last verdict (the box edge's mean luma, focus and eye; held).
 void set_check(bool on);
 bool check_last(double& focus, double& eye, double& ratio, bool& held);
+// The checks read back so far and the focus image source (FocusFrom) the last one read (the tests).
+uint32_t check_count(int& lastSource);
 // The slice probes read so far and the last one's counts (words of slice 0 our dispatch changed, of slice 1 that differ
 // from slice 0); probe_now: the next doubled dispatch probed (the tests).
 void probe_last(uint32_t& done, uint32_t& slice0Changed, uint32_t& slice1Differs);
