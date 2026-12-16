@@ -12,6 +12,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -51,15 +52,49 @@ float PS(float4 p : SV_Position) : SV_Target { return dot(msColour.Load(int2(p.x
         // the vector and at the texel itself, the raw depth, the vector, and whether it stays on the eye; 0.9.9: the frame
         // before's 1 pixel off the vector (+x, -x, +y, -y), three texels a grid texel.
         static const char kFit[] = R"(
-cbuffer K : register(b0) { int4 grid; int4 step; };  // gx, gy, x0, y0; sx, sy, W, H
+cbuffer K : register(b0) { int4 grid; int4 step; float4 terms; int4 flags; };  // gx, gy, x0, y0; sx, sy, W, H; a, b
+// 0.9.10, the misses' alternatives: flags.x the frame generation vectors bound (t5), flags.y both cameras (b1, b2),
+// flags.z cbCamera stored column-major.
+cbuffer Now : register(b1) { float4 camNow[20]; };
+cbuffer Before : register(b2) { float4 camBefore[20]; };
 Texture2DMS<float4> now : register(t0);
 Texture2D<float> before : register(t1);
 Texture2D<float2> motion : register(t2);
 Texture2D<float> depth : register(t3);
 Texture2D<float4> ui : register(t4);  // 0.9.9: the eye's UI coverage this frame (unbound: none)
+Texture2D<float2> fgMotion : register(t5);
 SamplerState lin : register(s0);
 RWTexture2D<float4> outTex : register(u0);
 float luma(int2 q) { return dot(now.Load(q, 0).rgb, float3(0.2126, 0.7152, 0.0722)); }
+bool onEye(float2 at) { return all(at >= 0.5) && all(at <= float2(step.zw) - 0.5); }
+// A matrix as stored in the camera, as one that multiplies a column vector (out = mul(m, in)).
+float4x4 colform(float4 r0, float4 r1, float4 r2, float4 r3) {
+    float4x4 m = float4x4(r0, r1, r2, r3);
+    return flags.z ? m : transpose(m);
+}
+float3x3 inverse3(float3x3 m) {
+    float3 c0 = cross(m[1], m[2]), c1 = cross(m[2], m[0]), c2 = cross(m[0], m[1]);
+    return transpose(float3x3(c0, c1, c2)) / dot(m[0], c0);
+}
+// The vector of a point fixed in the world drawn at pixel centre c at raw depth z: unprojected with this frame's camera,
+// projected with the frame before's (0, 0 behind it, as the helper's).
+bool worldVec(float2 c, float z, out float2 v) {
+    v = 0;
+    float4x4 V = colform(camNow[0], camNow[1], camNow[2], camNow[3]), P = colform(camNow[4], camNow[5], camNow[6], camNow[7]);
+    float4x4 Vb = colform(camBefore[0], camBefore[1], camBefore[2], camBefore[3]);
+    float4x4 Pb = colform(camBefore[4], camBefore[5], camBefore[6], camBefore[7]);
+    float d = terms.y / (z - terms.x);
+    if (!(d > 0) || P[3].z == 0 || P[0].x == 0 || P[1].y == 0)
+        return false;
+    float2 n = float2(c.x / step.z * 2 - 1, 1 - c.y / step.w * 2);
+    float vz = (d - P[3].w) / P[3].z;
+    float3 vv = float3((n.x * d - P[0].z * vz - P[0].w) / P[0].x, (n.y * d - P[1].z * vz - P[1].w) / P[1].y, vz);
+    float3 w = mul(inverse3((float3x3)V), vv - float3(V[0].w, V[1].w, V[2].w));
+    float4 cb = mul(Pb, float4(mul(Vb, float4(w, 1)).xyz, 1));
+    if (cb.w > 1e-6)
+        v = float2((cb.x / cb.w + 1) * 0.5 * step.z, (1 - cb.y / cb.w) * 0.5 * step.w) - c;
+    return true;
+}
 [numthreads(8, 8, 1)]
 void CS(uint3 id : SV_DispatchThreadID) {
     if (id.x >= (uint)grid.x || id.y >= (uint)grid.y) return;
@@ -73,15 +108,34 @@ void CS(uint3 id : SV_DispatchThreadID) {
         }
     float2 v = motion.Load(int3(p, 0));
     float2 at = float2(p) + 0.5 + v;
-    bool inside = all(at >= 0.5) && all(at <= float2(step.zw) - 0.5) && ui.Load(int3(p, 0)).a < 0.02;
+    bool inside = onEye(at) && ui.Load(int3(p, 0)).a < 0.02;
     float lv = before.SampleLevel(lin, at / float2(step.zw), 0);
     float lz = before.Load(int3(p, 0));
     float2 px = 1 / float2(step.zw);
     float4 near4 = float4(before.SampleLevel(lin, (at + float2(1, 0)) * px, 0), before.SampleLevel(lin, (at - float2(1, 0)) * px, 0),
                           before.SampleLevel(lin, (at + float2(0, 1)) * px, 0), before.SampleLevel(lin, (at - float2(0, 1)) * px, 0));
-    outTex[int2(id.x * 3, id.y)] = float4(l, lv, lz, hi - lo);
-    outTex[int2(id.x * 3 + 1, id.y)] = float4(depth.Load(int3(p, 0)), v, inside ? 1 : 0);
-    outTex[int2(id.x * 3 + 2, id.y)] = near4;
+    float raw = depth.Load(int3(p, 0));
+    // 0.9.10: the head-only vector (the upscaler vectors minus the frame generation ones: the head's motion the core
+    // takes out) and the world's vector, each with the frame before's fetched through it.
+    float2 c = float2(p) + 0.5;
+    float4 alt = 0, alt2 = 0;
+    if (flags.x) {
+        float2 h = v - fgMotion.Load(int3(p, 0));
+        alt.zw = h;
+        alt2.z = onEye(c + h) ? 1 : 0;
+        alt.x = before.SampleLevel(lin, (c + h) * px, 0);
+    }
+    float2 wv;
+    if (flags.y && worldVec(c, raw, wv)) {
+        alt2.xy = wv;
+        alt2.w = onEye(c + wv) ? 1 : 0;
+        alt.y = before.SampleLevel(lin, (c + wv) * px, 0);
+    }
+    outTex[int2(id.x * 5, id.y)] = float4(l, lv, lz, hi - lo);
+    outTex[int2(id.x * 5 + 1, id.y)] = float4(raw, v, inside ? 1 : 0);
+    outTex[int2(id.x * 5 + 2, id.y)] = near4;
+    outTex[int2(id.x * 5 + 3, id.y)] = alt;
+    outTex[int2(id.x * 5 + 4, id.y)] = alt2;
 })";
         std::vector<uint8_t> vs, depthPs, lumaPs, fit;
         bool ok = compile(kVs, sizeof(kVs) - 1, "VS", "vs_5_0", vs) &&
@@ -97,7 +151,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
-        const D3D11_BUFFER_DESC cb = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_BUFFER_DESC cb = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         ok = ok && SUCCEEDED(device->CreateVertexShader(vs.data(), vs.size(), nullptr, &vs_)) &&
              SUCCEEDED(device->CreatePixelShader(depthPs.data(), depthPs.size(), nullptr, &depthPs_)) &&
              SUCCEEDED(device->CreatePixelShader(lumaPs.data(), lumaPs.size(), nullptr, &lumaPs_)) &&
@@ -134,15 +188,30 @@ void CS(uint3 id : SV_DispatchThreadID) {
     // frame (R16G16_FLOAT, R32_FLOAT at the eye's 0, 0). Copied into a staging texture of its own (returned, or null):
     // three RGBA32F texels a grid texel (read()). `ui` (0.9.9, may be null): the eye's UI coverage; a texel under the
     // HUD reads as off the eye (not judged: the HUD doesn't move with the vectors, the UI mask holds it).
+    // `alt` (0.9.10, may be null): what the misses' alternatives need (FitAlt); five RGBA32F texels a grid texel then.
+    struct FitAlt {
+        ID3D11ShaderResourceView* framegen = nullptr;  // this frame's frame generation vectors of the same view
+        ID3D11Buffer* camera = nullptr;                // cbCamera this frame (a 320-byte constant buffer, GPU copy)
+        ID3D11Buffer* cameraBefore = nullptr;          // ... at the check's first frame (the helper's frame before)
+        double terms[2] = {};                          // depth = terms[0] + terms[1] / distance
+        bool columnMajor = false;                      // cbCamera's matrices stored transposed
+    };
     ID3D11Texture2D* fit(ID3D11DeviceContext* c, ID3D11ShaderResourceView* now, ID3D11ShaderResourceView* before,
                          ID3D11ShaderResourceView* motion, ID3D11ShaderResourceView* depth, uint32_t gx, uint32_t gy,
                          uint32_t x0, uint32_t y0, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h,
-                         ID3D11ShaderResourceView* ui = nullptr) {
+                         ID3D11ShaderResourceView* ui = nullptr, const FitAlt* alt = nullptr) {
         if (!fitCs_ || !now || !before || !motion || !depth || !gx || !gy)
             return nullptr;
-        D3D11_TEXTURE2D_DESC td = {
-            3 * gx, gy, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS,
-            0,      0};
+        D3D11_TEXTURE2D_DESC td = {kFitTexels * gx,
+                                   gy,
+                                   1,
+                                   1,
+                                   DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                   {1, 0},
+                                   D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_UNORDERED_ACCESS,
+                                   0,
+                                   0};
         if (!out_ || outW_ != gx || outH_ != gy) {
             drop(outUav_);
             drop(out_);
@@ -161,17 +230,34 @@ void CS(uint3 id : SV_DispatchThreadID) {
         ID3D11Texture2D* staging = nullptr;
         if (FAILED(device_->CreateTexture2D(&td, nullptr, &staging)))
             return nullptr;
-        const int32_t k[8] = {static_cast<int32_t>(gx), static_cast<int32_t>(gy), static_cast<int32_t>(x0),
-                              static_cast<int32_t>(y0), static_cast<int32_t>(sx), static_cast<int32_t>(sy),
-                              static_cast<int32_t>(w),  static_cast<int32_t>(h)};
+        struct K {
+            int32_t i[8];
+            float terms[4];
+            int32_t flags[4];
+        } k = {{static_cast<int32_t>(gx), static_cast<int32_t>(gy), static_cast<int32_t>(x0), static_cast<int32_t>(y0),
+                static_cast<int32_t>(sx), static_cast<int32_t>(sy), static_cast<int32_t>(w), static_cast<int32_t>(h)},
+               {},
+               {}};
+        ID3D11Buffer* cams[2] = {};
+        if (alt) {
+            k.terms[0] = static_cast<float>(alt->terms[0]);
+            k.terms[1] = static_cast<float>(alt->terms[1]);
+            k.flags[0] = alt->framegen ? 1 : 0;
+            k.flags[1] = alt->camera && alt->cameraBefore ? 1 : 0;
+            k.flags[2] = alt->columnMajor ? 1 : 0;
+            if (k.flags[1]) {
+                cams[0] = alt->camera;
+                cams[1] = alt->cameraBefore;
+            }
+        }
         ID3D11ComputeShader* oldCs = nullptr;
         ID3D11ClassInstance* oldInst[16] = {};
         UINT nInst = 16;
         c->CSGetShader(&oldCs, oldInst, &nInst);
-        ID3D11Buffer* oldCb = nullptr;
-        c->CSGetConstantBuffers(0, 1, &oldCb);
-        ID3D11ShaderResourceView* oldSrv[5] = {};
-        c->CSGetShaderResources(0, 5, oldSrv);
+        ID3D11Buffer* oldCb[3] = {};
+        c->CSGetConstantBuffers(0, 3, oldCb);
+        ID3D11ShaderResourceView* oldSrv[6] = {};
+        c->CSGetShaderResources(0, 6, oldSrv);
         ID3D11UnorderedAccessView* oldUav = nullptr;
         c->CSGetUnorderedAccessViews(0, 1, &oldUav);
         ID3D11SamplerState* oldSampler = nullptr;
@@ -179,25 +265,26 @@ void CS(uint3 id : SV_DispatchThreadID) {
         Om om;
         save_om(c, om);
         c->OMSetRenderTargets(0, nullptr, nullptr);  // (a source still bound as a target would read as nothing)
-        c->UpdateSubresource(cb_, 0, nullptr, k, 0, 0);
+        c->UpdateSubresource(cb_, 0, nullptr, &k, 0, 0);
         c->CSSetShader(fitCs_, nullptr, 0);
-        c->CSSetConstantBuffers(0, 1, &cb_);
-        ID3D11ShaderResourceView* in[5] = {now, before, motion, depth, ui};
-        c->CSSetShaderResources(0, 5, in);
+        ID3D11Buffer* cbs[3] = {cb_, cams[0], cams[1]};
+        c->CSSetConstantBuffers(0, 3, cbs);
+        ID3D11ShaderResourceView* in[6] = {now, before, motion, depth, ui, alt ? alt->framegen : nullptr};
+        c->CSSetShaderResources(0, 6, in);
         c->CSSetUnorderedAccessViews(0, 1, &outUav_, nullptr);
         c->CSSetSamplers(0, 1, &sampler_);
         c->Dispatch((gx + 7) / 8, (gy + 7) / 8, 1);
         const UINT keep = static_cast<UINT>(-1);
         c->CSSetUnorderedAccessViews(0, 1, &oldUav, &keep);
-        c->CSSetShaderResources(0, 5, oldSrv);
-        c->CSSetConstantBuffers(0, 1, &oldCb);
+        c->CSSetShaderResources(0, 6, oldSrv);
+        c->CSSetConstantBuffers(0, 3, oldCb);
         c->CSSetSamplers(0, 1, &oldSampler);
         c->CSSetShader(oldCs, oldInst, nInst);
         restore_om(c, om);
         drop(oldCs);
         for (UINT i = 0; i < nInst && i < 16; ++i)
             drop(oldInst[i]);
-        drop(oldCb);
+        for (ID3D11Buffer*& b : oldCb) drop(b);
         for (ID3D11ShaderResourceView*& v : oldSrv)
             drop(v);
         drop(oldUav);
@@ -224,7 +311,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
             for (uint32_t y = 0; y < gy; ++y) {
                 const auto* row = reinterpret_cast<const float*>(static_cast<const uint8_t*>(m.pData) + y * m.RowPitch);
                 for (uint32_t x = 0; x < gx; ++x) {
-                    const float* a = row + 12 * x;
+                    const float* a = row + 4 * kFitTexels * x;
                     FgenSample s;
                     s.lNow = a[0];
                     s.lVec = a[1];
@@ -236,8 +323,18 @@ void CS(uint3 id : SV_DispatchThreadID) {
                     s.inside = a[7] > 0.5f;
                     std::memcpy(s.lNear, a + 8, sizeof(s.lNear));
                     s.nearRead = true;
+                    s.lHead = a[12];
+                    s.lWorld = a[13];
+                    s.hx = a[14];
+                    s.hy = a[15];
+                    s.wx = a[16];
+                    s.wy = a[17];
+                    s.headRead = a[18] > 0.5f && std::isfinite(s.lHead);
+                    s.worldRead = a[19] > 0.5f && std::isfinite(s.lWorld);
                     s.px = x0 + x * sx;
                     s.py = y0 + y * sy;
+                    s.gi = x;
+                    s.gj = y;
                     out.push_back(s);
                 }
             }
@@ -580,6 +677,8 @@ void After(uint3 id : SV_DispatchThreadID) {
             p->Release();
         p = nullptr;
     }
+
+    static constexpr uint32_t kFitTexels = 5;  // RGBA32F texels a grid texel in the check's output
 
   private:
     static bool compile(const char* source, size_t size, const char* entry, const char* profile,

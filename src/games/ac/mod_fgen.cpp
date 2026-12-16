@@ -20,6 +20,11 @@
 // right after the game's own (draw_call_after) into the eye's coverage target of the mod's, for the eye and its focus
 // view; at qvfr_ui_mask the coverages go into one R8 mask laid out as the atlas. Per scene draw: one PSGetShader and a
 // pointer compare; the HUD's draw (one an eye) also has its shader resources and blend and depth states read.
+//
+// 0.9.10, where the check's vectors miss (mod_fgen_logic.h, fgen_map_lines): the same grid read also fetches the frame
+// before through the head-only vector (the check's upscaler vectors minus this frame's frame generation ones, which the
+// core made with the head's motion taken out) and through the world's vector (the check's first frame's cbCamera, kept
+// by a 320-byte GPU copy, against this frame's). No helper call more, no read waited for.
 #include "mod_w0.h"
 
 #include <d3d11.h>
@@ -129,6 +134,8 @@ void W0::fgen_session_start() {
     for (FgenFitRead& r : fgenFitReads_)
         drop(r.staging);
     fgenFitReads_.clear();
+    drop(fgenCamBefore_);
+    fgenCamBeforeFrame_ = UINT64_MAX;
     fgenNoCameraSaid_ = fgenMadeSaid_ = fgenRefusedSaid_ = fgenNoDepthSaid_ = fgenReadFailSaid_ = false;
     fgen_ui_session_start();
     if (!fgenLive_) {
@@ -165,6 +172,7 @@ void W0::fgen_session_end() {
     for (FgenFitRead& r : fgenFitReads_)
         drop(r.staging);
     fgenFitReads_.clear();
+    drop(fgenCamBefore_);
     drop(fgenDepthRtv_);
     drop(fgenDepth_);
     drop(fgenLumaRtv_);
@@ -474,14 +482,28 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
         r.frame = current_;
         r.geo.w = W;
         r.geo.h = H;
+        r.geo.gx = r.gx;
+        r.geo.gy = r.gy;
         r.geo.cam = fgenConv_;
         r.geo.terms[0] = fgenTerms_[0];
         r.geo.terms[1] = fgenTerms_[1];
         std::memcpy(r.geo.box, fgenSettings_.box, sizeof(r.geo.box));
+        // 0.9.10, the misses' alternatives: the head-only vector from this frame's frame generation vectors of the same
+        // view (made above, before this call), the world's from the two cameras. No call of the helper's more.
+        FgenDraw::FitAlt alt;
+        alt.framegen = fgenMade_[v] == current_ ? static_cast<ID3D11ShaderResourceView*>(fgenOut_[v].motion) : nullptr;
+        alt.camera = fgenCam_[e];
+        alt.cameraBefore = fgenCamBeforeFrame_ + 1 == current_ ? fgenCamBefore_ : nullptr;
+        alt.terms[0] = fgenTerms_[0];
+        alt.terms[1] = fgenTerms_[1];
+        alt.columnMajor = fgenConv_.columnMajor;
+        r.head = alt.framegen != nullptr;
+        r.headRemoved = r.head && fgenOut_[v].headRemoved;
+        r.world = alt.camera && alt.cameraBefore;
         r.staging = fgenDraw_.fit(
             context, colour, fgenLumaSrv_, static_cast<ID3D11ShaderResourceView*>(fgenCheckOut_.motion),
             static_cast<ID3D11ShaderResourceView*>(fgenCheckOut_.depth), r.gx, r.gy, r.x0, r.y0, sx, sy, W, H,
-            uiDrawnFrame_[e] == current_ ? uiCovSrv_[e] : nullptr);  // (0.9.9: texels under the HUD not judged)
+            uiDrawnFrame_[e] == current_ ? uiCovSrv_[e] : nullptr, &alt);  // (0.9.9: texels under the HUD not judged)
         if (r.staging) {
             fgenFitReads_.push_back(r);
             ++fgenGate_.fit.checks;
@@ -489,8 +511,18 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
     } else {
         // The frame before's luminance for the next frame's measure.
         const int32_t eye[4] = {0, 0, static_cast<int32_t>(W), static_cast<int32_t>(H)};
-        if (fgenDraw_.luma_copy(context, colour, fgenLumaRtv_, eye))
+        if (fgenDraw_.luma_copy(context, colour, fgenLumaRtv_, eye)) {
             fgenPrimed_ = current_;
+            // 0.9.10: this frame's camera kept for the misses' world vector (the helper keeps its own the same way).
+            if (!fgenCamBefore_) {
+                const D3D11_BUFFER_DESC bd = {kCameraBytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+                if (FAILED(device_->CreateBuffer(&bd, nullptr, &fgenCamBefore_))) fgenCamBefore_ = nullptr;
+            }
+            if (fgenCamBefore_) {
+                context->CopyResource(fgenCamBefore_, fgenCam_[e]);
+                fgenCamBeforeFrame_ = current_;
+            }
+        }
     }
 }
 
@@ -521,6 +553,12 @@ void W0::fgen_read_checks(ID3D11DeviceContext* context) {
             ++fgenGate_.fit.reads;
             for (const FgenSample& s : samples)
                 fgen_fit_add(fgenGate_.fit, it->geo, s);
+            FgenMap& m = fgenGate_.map;  // (0.9.10: where they miss)
+            ++m.reads;
+            m.headReads += it->head;
+            m.headRemovedReads += it->headRemoved;
+            m.worldReads += it->world;
+            for (const FgenSample& s : samples) fgen_map_add(m, it->geo, s);
         }
         it = fgenFitReads_.erase(it);
     }
@@ -570,6 +608,10 @@ void W0::fgen_gate_lines() {
     ui.off = !g.live ? g.off : "ac_fg_ui_mask 0 (ini only)";
     fgen_log(fgen_gate_masks(ui, pass) + printf_string(" [session %u]", sessions_));
     fgen_log(fgen_gate_masks_control(ui, pass));
+    // 0.9.10: where the vectors miss, after the gate's lines (their names and order as before).
+    if (g.live && g.fit.reads)
+        for (const std::string& line : fgen_map_lines(g.map, fgenSettings_.box, fgenSettings_.boxGiven, sessions_))
+            fgen_log(line);
 }
 
 // ---- 0.9.9: the UI mask ----

@@ -11,7 +11,8 @@
 //     its car draws (vertex and index buffers, their offsets, the index range, the base vertex), how many keys a frame,
 //     how many seen the frame before, how many of those moved;
 //  4. the HUD: the eye's scene draw that reads the UI target (a single-sampled 8-bit render target of another size than
-//     the eye), found by what it binds.
+//     the eye), found by what it binds;
+//  5. (0.9.10) that HUD draw over the whole session, and a census of what else could be the HUD when it is gone.
 // Everything under "ac probe: framegen: ".
 #pragma once
 
@@ -19,8 +20,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "mod_probe_logic.h"
 
@@ -227,6 +230,372 @@ inline bool fg_ui_target(uint32_t format, uint32_t samples, bool renderTarget, u
                          uint32_t eyeH) {
     const bool eightBit = (format >= 27 && format <= 32) || (format >= 87 && format <= 93);
     return eightBit && samples == 1 && renderTarget && w >= 1280 && !(w == eyeW && h == eyeH);
+}
+
+// ---- 5. 0.9.10: the HUD over the whole session, and a census of what else could be it ----
+//
+// The HUD draw (eye 0's last scene draw reading a UI-like target, the rule above) watched over the whole session: a line
+// at each change (it appears, it goes, its pixel shader or its target changes), a summary every kFgHudEvery scene
+// frames and at the session's end. Census frames: at fixed scene frames of steady driving (kFgCensusFixed, whatever the
+// HUD draw does), and on events (the HUD draw gone, kFgCensusAgain scene frames after that, or none seen by scene frame
+// kFgCensusNoHud; at most kFgCensusEventMax). A census logs eye 0's last kFgCensusLast scene draws in full, every
+// blended draw after an eye's scene (its post, up to the frame's end; the first kFgCensusAfter in full), and every
+// render target the frame draws into with its draws and the later draws that read it (into an eye-size target or not):
+// a HUD of app windows drawn into a target of its own and composited onto the eye by a draw reading it shows there.
+
+inline constexpr uint64_t kFgHudEvery = 600;
+inline constexpr uint32_t kFgCensusMax = 4;
+inline constexpr uint32_t kFgCensusEventMax = 2;  // the event censuses' share (the fixed ones keep theirs)
+inline constexpr uint64_t kFgCensusFixed[2] = {1500, 3000};
+inline constexpr uint64_t kFgCensusAgain = 600;
+inline constexpr uint64_t kFgCensusNoHud = 600;
+inline constexpr size_t kFgCensusLast = 12;
+inline constexpr size_t kFgCensusAfter = 24;
+inline constexpr size_t kFgCensusTargets = 64;     // targets listed (the rest counted)
+inline constexpr uint32_t kFgChangeLinesMax = 16;  // change lines a session; later changes counted only
+
+// A frame's HUD draw as eye 0 had it.
+struct FgHudSeen {
+    bool scene = false;  // eye 0 drew scene draws this frame
+    bool found = false;  // one of them read a UI-like target (the last such kept)
+    uint64_t ps = 0;     // its pixel shader: the core's identity hash, or (psHash false) its address
+    bool psHash = false;
+    uint32_t w = 0, h = 0, format = 0;  // the UI target it read
+    uint64_t index = 0, draws = 0;      // its place among the eye's scene draws (from 0), and their count
+    bool eye1 = false;                  // eye 1 had one too
+};
+
+inline bool fg_hud_same(const FgHudSeen& a, const FgHudSeen& b) {
+    return a.ps == b.ps && a.psHash == b.psHash && a.w == b.w && a.h == b.h && a.format == b.format;
+}
+
+inline std::string fg_ps_text(uint64_t ps, bool hash) {
+    return hash ? printf_string("hash:%016llx", static_cast<unsigned long long>(ps))
+                : printf_string("ptr:0x%llx", static_cast<unsigned long long>(ps));
+}
+
+inline std::string fg_hud_text(const FgHudSeen& h) {
+    return printf_string("ps=%s reading a %ux%u format %u UI target, scene draw %llu of %llu",
+                         fg_ps_text(h.ps, h.psHash).c_str(), h.w, h.h, h.format,
+                         static_cast<unsigned long long>(h.index), static_cast<unsigned long long>(h.draws));
+}
+
+struct FgHudWatch {
+    uint64_t sceneFrames = 0, hudFrames = 0, eye1Frames = 0;  // the session's (eye 0's scene frames)
+    uint64_t periodFrames = 0, periodHud = 0;                 // since the last summary
+    bool periodOver = false;                                  // a summary said: the next frame starts a new period
+    bool present = false, ever = false;
+    FgHudSeen last;      // the HUD draw as last seen
+    uint64_t since = 0;  // the scene frame its state last changed
+    uint64_t changes = 0;
+    uint32_t censuses = 0, eventCensuses = 0;
+    uint32_t fixedTaken = 0;        // bits: kFgCensusFixed's taken
+    uint64_t eventAt = UINT64_MAX;  // the scene frame an event census is due at (taken at the first with scene draws)
+    bool followUp = false;          // that event is the HUD draw's going: one more kFgCensusAgain later
+    std::string eventWhy;
+};
+
+// The census a frame starting now would take: a fixed one first, else an event's.
+struct FgCensusPick {
+    bool due = false;
+    int fixed = -1;  // kFgCensusFixed's index; -1 an event's
+    std::string why;
+};
+
+inline FgCensusPick fg_census_pick(const FgHudWatch& w) {
+    FgCensusPick p;
+    if (w.censuses >= kFgCensusMax) return p;
+    for (int i = 0; i < 2; ++i)
+        if (!(w.fixedTaken & (1u << i)) && w.sceneFrames >= kFgCensusFixed[i]) {
+            p.due = true;
+            p.fixed = i;
+            p.why = printf_string("fixed at scene frame %llu of steady driving, the HUD draw %s",
+                                  static_cast<unsigned long long>(kFgCensusFixed[i]),
+                                  w.present ? "present"
+                                  : w.ever  ? "gone"
+                                            : "never seen");
+            return p;
+        }
+    if (w.eventCensuses < kFgCensusEventMax && w.eventAt != UINT64_MAX && w.sceneFrames >= w.eventAt) {
+        p.due = true;
+        p.why = w.eventWhy;
+    }
+    return p;
+}
+
+struct FgHudStep {
+    bool summary = false;  // a summary line is due
+    std::string line;      // the change's line (empty: no change, or past kFgChangeLinesMax)
+};
+
+// Eye 0's frame `f` over: the watch moved on, a change said, an event census scheduled.
+inline FgHudStep fg_hud_step(FgHudWatch& w, const FgHudSeen& f, unsigned session, uint64_t frame) {
+    FgHudStep out;
+    if (!f.scene) return out;
+    if (w.periodOver) {
+        w.periodOver = false;
+        w.periodFrames = w.periodHud = 0;
+    }
+    const uint64_t at = w.sceneFrames++;
+    ++w.periodFrames;
+    w.hudFrames += f.found;
+    w.periodHud += f.found;
+    w.eye1Frames += f.eye1;
+    const bool events = w.eventCensuses < kFgCensusEventMax && w.censuses < kFgCensusMax;
+    std::string what;
+    if (f.found && !w.present) {
+        what = printf_string(
+            "ac probe: framegen: hud draw appears (session %u, frame %llu, scene frame %llu): %s%s; "
+            "before it %s",
+            session, static_cast<unsigned long long>(frame), static_cast<unsigned long long>(at),
+            fg_hud_text(f).c_str(), f.eye1 ? ", eye 1 too" : ", eye 0 only",
+            !w.ever ? "none this session"
+            : fg_hud_same(f, w.last)
+                ? printf_string("none for %llu scene frames (the same draw as before)",
+                                static_cast<unsigned long long>(at - w.since))
+                      .c_str()
+                : printf_string("none for %llu scene frames; before that %s",
+                                static_cast<unsigned long long>(at - w.since), fg_hud_text(w.last).c_str())
+                      .c_str());
+    } else if (!f.found && w.present) {
+        what = printf_string(
+            "ac probe: framegen: hud draw gone (session %u, frame %llu, scene frame %llu): no scene draw "
+            "of eye 0 reads a UI-like target (a single-sampled 8-bit render target of another size than "
+            "the eye, 1280 wide or more) after %llu scene frames with it (%s)%s",
+            session, static_cast<unsigned long long>(frame), static_cast<unsigned long long>(at),
+            static_cast<unsigned long long>(at - w.since), fg_hud_text(w.last).c_str(),
+            events ? "; a census next frame" : "");
+        if (events) {
+            w.eventAt = w.sceneFrames;
+            w.followUp = true;
+            w.eventWhy = printf_string("the HUD draw gone since scene frame %llu", static_cast<unsigned long long>(at));
+        }
+    } else if (f.found && w.present && !fg_hud_same(f, w.last)) {
+        what =
+            printf_string("ac probe: framegen: hud draw changes (session %u, frame %llu, scene frame %llu): %s; was %s",
+                          session, static_cast<unsigned long long>(frame), static_cast<unsigned long long>(at),
+                          fg_hud_text(f).c_str(), fg_hud_text(w.last).c_str());
+    }
+    if (!what.empty()) {
+        if (w.changes++ < kFgChangeLinesMax)
+            out.line =
+                what +
+                (w.changes == kFgChangeLinesMax ? " (the last change line this session: more counted only)" : "");
+        w.since = at;
+    }
+    w.present = f.found;
+    if (f.found) {
+        w.ever = true;
+        w.last = f;
+    }
+    if (!w.ever && w.sceneFrames == kFgCensusNoHud && w.eventAt == UINT64_MAX && events) {
+        w.eventAt = w.sceneFrames;
+        w.followUp = false;
+        w.eventWhy = printf_string("no HUD draw seen in the session's first %llu scene frames",
+                                   static_cast<unsigned long long>(kFgCensusNoHud));
+    }
+    out.summary = w.periodOver = w.sceneFrames % kFgHudEvery == 0;
+    return out;
+}
+
+// The census `p` taken (its lines said): an event's follow-up scheduled after the HUD draw's going.
+inline void fg_census_taken(FgHudWatch& w, const FgCensusPick& p) {
+    ++w.censuses;
+    if (p.fixed >= 0) {
+        w.fixedTaken |= 1u << p.fixed;
+        return;
+    }
+    ++w.eventCensuses;
+    if (w.followUp) {
+        w.eventAt = w.sceneFrames + kFgCensusAgain;
+        w.followUp = false;
+        w.eventWhy = printf_string("%llu scene frames after the census of the HUD draw's going",
+                                   static_cast<unsigned long long>(kFgCensusAgain));
+    } else {
+        w.eventAt = UINT64_MAX;
+    }
+}
+
+inline std::string fg_hud_summary(const FgHudWatch& w, const std::string& mask, unsigned session, uint64_t frame,
+                                  const char* when) {
+    return printf_string(
+        "ac probe: framegen: hud watch (session %u, frame %llu, scene frame %llu, %s): hud_frames=%llu/%llu "
+        "(last %llu: %llu) eye1_frames=%llu present=%d %s; changes=%llu censuses=%u; %s",
+        session, static_cast<unsigned long long>(frame), static_cast<unsigned long long>(w.sceneFrames), when,
+        static_cast<unsigned long long>(w.hudFrames), static_cast<unsigned long long>(w.sceneFrames),
+        static_cast<unsigned long long>(w.periodFrames), static_cast<unsigned long long>(w.periodHud),
+        static_cast<unsigned long long>(w.eye1Frames), w.present ? 1 : 0,
+        w.ever ? ("last: " + fg_hud_text(w.last)).c_str() : "never seen this session",
+        static_cast<unsigned long long>(w.changes), w.censuses, mask.c_str());
+}
+
+// A census draw: what could put a HUD, an app window or a mirror onto the eye.
+struct FgTexInfo {
+    bool bound = false, tex2d = false, rt = false;
+    uint32_t w = 0, h = 0, format = 0, samples = 0;
+};
+
+struct FgDrawRecord {
+    uint64_t index = 0;  // a scene draw: its place among the eye's; after the scene: its place in the frame's draws
+    int eye = -1;
+    const char* phase = "none";
+    uint64_t ps = 0;
+    bool psHash = false, psBound = false;
+    FgTexInfo rt;
+    bool blendSet = false, blendEnable = false;
+    int src = 0, dst = 0, op = 0, srcA = 0, dstA = 0, opA = 0;
+    uint32_t writeMask = 0;
+    bool depthSet = false, depthEnable = false, depthWrite = false;
+    float vp[4] = {};
+    uint32_t vpCount = 0;
+    FgTexInfo srv[8];
+    uint32_t count = 0, instances = 0;
+};
+
+inline std::string fg_tex_text(const FgTexInfo& t) {
+    if (!t.bound) return "-";
+    if (!t.tex2d) return "not-2d";
+    return printf_string("%ux%u f%u x%u", t.w, t.h, t.format, t.samples);
+}
+
+// One record; `eyeW` x `eyeH` the eye, so a UI-like shader resource is marked (ui).
+inline std::string fg_record_text(const FgDrawRecord& r, uint32_t eyeW, uint32_t eyeH) {
+    std::string srvs;
+    for (int i = 0; i < 8; ++i)
+        if (r.srv[i].bound)
+            srvs += printf_string(" t%d=%s%s", i, fg_tex_text(r.srv[i]).c_str(),
+                                  r.srv[i].tex2d && fg_ui_target(r.srv[i].format, r.srv[i].samples, r.srv[i].rt,
+                                                                 r.srv[i].w, r.srv[i].h, eyeW, eyeH)
+                                      ? "(ui)"
+                                      : "");
+    return printf_string(
+        "#%llu eye %d %s: ps=%s rt=%s blend=%s en=%d src=%d dst=%d op=%d src_a=%d dst_a=%d op_a=%d "
+        "write=0x%x depth=%s en=%d write=%d viewport=%g,%g %gx%g%s count=%u instances=%u srv:%s",
+        static_cast<unsigned long long>(r.index), r.eye, r.phase,
+        r.psBound ? fg_ps_text(r.ps, r.psHash).c_str() : "none", fg_tex_text(r.rt).c_str(),
+        r.blendSet ? "set" : "default", r.blendEnable ? 1 : 0, r.src, r.dst, r.op, r.srcA, r.dstA, r.opA, r.writeMask,
+        r.depthSet ? "set" : "default", r.depthEnable ? 1 : 0, r.depthWrite ? 1 : 0, r.vp[0], r.vp[1], r.vp[2], r.vp[3],
+        r.vpCount > 1 ? printf_string(" (+%u)", r.vpCount - 1).c_str() : "", r.count, r.instances,
+        srvs.empty() ? " none" : srvs.c_str());
+}
+
+// A render target of the census frame: its draws, and the later draws reading it.
+inline constexpr uint32_t kFgPhaseNone = 1, kFgPhaseScene = 2, kFgPhasePost = 4;
+
+struct FgTarget {
+    FgTexInfo tex;
+    bool eyeSize = false;
+    uint64_t draws = 0, blended = 0, first = 0, last = 0;
+    uint32_t phases = 0;  // kFgPhase* bits
+    uint64_t readers = 0, readersIntoEye = 0;
+    uint64_t firstReader = UINT64_MAX;
+    FgTexInfo firstReaderRt;
+};
+
+struct FgTargets {
+    std::unordered_map<const void*, FgTarget> map;
+    std::vector<const void*> order;  // by first draw
+    // A draw (the frame's `n`th) into `rt`.
+    void drawn(const void* rt, const FgTexInfo& t, bool eyeSize, uint64_t n, uint32_t phase, bool blended) {
+        if (!rt) return;
+        auto [it, made] = map.try_emplace(rt);
+        FgTarget& x = it->second;
+        if (made) {
+            x.tex = t;
+            x.eyeSize = eyeSize;
+            x.first = n;
+            order.push_back(rt);
+        }
+        ++x.draws;
+        x.blended += blended;
+        x.last = n;
+        x.phases |= phase;
+    }
+    // A draw (the frame's `n`th, into `readerRt`) reading `res`: counted for a target drawn earlier this frame.
+    void read(const void* res, uint64_t n, const FgTexInfo& readerRt, bool readerEye) {
+        const auto it = map.find(res);
+        if (it == map.end() || n <= it->second.first) return;
+        FgTarget& x = it->second;
+        ++x.readers;
+        x.readersIntoEye += readerEye;
+        if (x.firstReader == UINT64_MAX) {
+            x.firstReader = n;
+            x.firstReaderRt = readerRt;
+        }
+    }
+};
+
+inline std::string fg_phases_text(uint32_t p) {
+    std::string s;
+    if (p & kFgPhaseNone) s += "none";
+    if (p & kFgPhaseScene) s += s.empty() ? "scene" : "+scene";
+    if (p & kFgPhasePost) s += s.empty() ? "post" : "+post";
+    return s.empty() ? "-" : s;
+}
+
+struct FgCensus {
+    std::deque<FgDrawRecord> last;    // eye 0's last scene draws
+    std::vector<FgDrawRecord> after;  // the first blended draws after an eye's scene (any target)
+    uint64_t afterCount = 0, afterEyeSize = 0, afterDepthOff = 0;
+    uint64_t sceneDraws = 0;      // eye 0's scene draws this frame
+    uint64_t frameDraws = 0;      // all draws this frame
+    uint64_t uiTargetDraws = 0;   // draws into a target of the UI target's size and format (any phase)
+    uint64_t uiTargetInEyes = 0;  // ... of those, inside an eye's span
+    uint32_t uiW = 0, uiH = 0, uiFormat = 0;
+    bool uiLearned = false;  // the UI target's size and format known (else the UI-like rule)
+    FgTargets targets;
+    void scene(const FgDrawRecord& r) {
+        last.push_back(r);
+        while (last.size() > kFgCensusLast) last.pop_front();
+    }
+    void after_scene(const FgDrawRecord& r, bool eyeSize) {
+        if (after.size() < kFgCensusAfter) after.push_back(r);
+        ++afterCount;
+        afterEyeSize += eyeSize;
+        afterDepthOff += !r.depthEnable;
+    }
+};
+
+inline std::vector<std::string> fg_census_lines(const FgCensus& c, uint32_t n, const std::string& why, unsigned session,
+                                                uint64_t frame, uint64_t sceneFrame, uint32_t eyeW, uint32_t eyeH) {
+    std::vector<std::string> out;
+    out.push_back(printf_string(
+        "ac probe: framegen: census %u/%u (session %u, frame %llu, scene frame %llu; %s): draws=%llu, eye 0's scene "
+        "draws=%llu (its last %zu below); ui_target_draws=%llu (%llu inside an eye's span; draws this frame into a %s "
+        "target%s); after_scene_blends=%llu (blended draws after an eye's scene up to the frame's end, any target; "
+        "%llu into an eye-size target, %llu with depth off; the first %zu below); targets=%zu (each target drawn "
+        "this frame, below: the first %zu by first draw)",
+        n, kFgCensusMax, session, static_cast<unsigned long long>(frame), static_cast<unsigned long long>(sceneFrame),
+        why.c_str(), static_cast<unsigned long long>(c.frameDraws), static_cast<unsigned long long>(c.sceneDraws),
+        c.last.size(), static_cast<unsigned long long>(c.uiTargetDraws),
+        static_cast<unsigned long long>(c.uiTargetInEyes),
+        c.uiLearned ? printf_string("%ux%u format %u", c.uiW, c.uiH, c.uiFormat).c_str() : "UI-like",
+        c.uiLearned ? ": the UI target's size and format" : " (no UI target learned: the UI-like rule)",
+        static_cast<unsigned long long>(c.afterCount), static_cast<unsigned long long>(c.afterEyeSize),
+        static_cast<unsigned long long>(c.afterDepthOff), c.after.size(), c.targets.order.size(),
+        std::min(c.targets.order.size(), kFgCensusTargets)));
+    for (const FgDrawRecord& r : c.last)
+        out.push_back(
+            printf_string("ac probe: framegen: census %u scene draw %s", n, fg_record_text(r, eyeW, eyeH).c_str()));
+    for (const FgDrawRecord& r : c.after)
+        out.push_back(printf_string("ac probe: framegen: census %u after-scene draw %s", n,
+                                    fg_record_text(r, eyeW, eyeH).c_str()));
+    for (size_t i = 0; i < c.targets.order.size() && i < kFgCensusTargets; ++i) {
+        const FgTarget& t = c.targets.map.at(c.targets.order[i]);
+        out.push_back(printf_string(
+            "ac probe: framegen: census %u target %zu: %s%s draws=%llu blended=%llu first=#%llu last=#%llu phases=%s "
+            "read_later=%llu into_eye=%llu%s",
+            n, i, fg_tex_text(t.tex).c_str(), t.eyeSize ? " (eye-size)" : "", static_cast<unsigned long long>(t.draws),
+            static_cast<unsigned long long>(t.blended), static_cast<unsigned long long>(t.first),
+            static_cast<unsigned long long>(t.last), fg_phases_text(t.phases).c_str(),
+            static_cast<unsigned long long>(t.readers), static_cast<unsigned long long>(t.readersIntoEye),
+            t.firstReader != UINT64_MAX
+                ? printf_string(" (first by #%llu into %s)", static_cast<unsigned long long>(t.firstReader),
+                                fg_tex_text(t.firstReaderRt).c_str())
+                      .c_str()
+                : ""));
+    }
+    return out;
 }
 
 }  // namespace acmod

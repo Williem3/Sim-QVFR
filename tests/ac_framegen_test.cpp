@@ -11,6 +11,7 @@
 #include <wrl/client.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -347,6 +348,129 @@ int SIM_QVFR_TEST_MAIN() {
         fgen_fit_add(t, geo, flat);
         fgen_fit_add(t, geo, off2);
         check(t.judged == 0, "a flat texel and one fetched off the eye aren't judged");
+    }
+    // ---- 0.9.10: where the vectors miss. A "bonnet": world-classed texels 1.8 m ahead (beyond the box's 1.5 m) at the
+    // bottom centre that in fact move with the head alone: the vectors and zero vectors miss there, the head-only
+    // vector fits. The map shows the misses in its cells, the depth line in 1-2 m, the misses line fit_as_cockpit high;
+    // without the patch, near zero. ----
+    {
+        const uint32_t gx = 48, gy = 32, sx = geo.w / gx, sy = geo.h / gy;
+        const auto grid_sample = [&](uint32_t i, uint32_t j, bool withBonnet) {
+            const bool bonnet = withBonnet && j >= 24 && i >= 16 && i < 32;  // cells rows 6-7, columns 4-7
+            FgenSample s;
+            s.px = sx / 2 + i * sx;
+            s.py = sy / 2 + j * sy;
+            s.gi = i;
+            s.gj = j;
+            s.depth = raw_depth(bonnet ? 1.8 : 40);
+            s.lNow = 1.0f;
+            s.contrast = 0.5f;
+            s.vx = 4.0f;
+            s.inside = true;
+            s.nearRead = true;
+            for (float& x : s.lNear) x = 2.0f;
+            s.headRead = s.worldRead = true;
+            s.lZero = 2.5f;
+            if (bonnet) {
+                s.lVec = 1.5f;    // the world's vector: missed
+                s.lHead = 1.01f;  // the head-only vector: fits
+                s.hx = 1.0f;
+            } else {
+                s.lVec = (i + j * gx) % 50 == 0 ? 0.4f : 1.02f;  // 1 in 50 missed, by none of the alternatives
+                s.lHead = 2.5f;
+                s.hx = 0.0f;
+            }
+            s.lWorld = s.lVec;
+            s.wx = s.vx;  // (the mod's world vector the helper's: they agree on world texels)
+            return s;
+        };
+        FgenGeometry gg = geo;
+        gg.gx = gx;
+        gg.gy = gy;
+        FgenMap with, without;
+        for (uint32_t j = 0; j < gy; ++j)
+            for (uint32_t i = 0; i < gx; ++i) {
+                fgen_map_add(with, gg, grid_sample(i, j, true));
+                fgen_map_add(without, gg, grid_sample(i, j, false));
+            }
+        // A few cockpit texels 0.7 m ahead the vectors miss and the world's vector fits.
+        for (int k = 0; k < 20; ++k) {
+            FgenSample s = sample(0.7, 1.0f, 1.6f, 2.5f, 3.0f);
+            s.worldRead = s.headRead = true;
+            s.lWorld = 1.0f;
+            s.lHead = 1.6f;
+            s.hx = 3.0f;  // (the head-only vector the helper's on a cockpit texel)
+            fgen_map_add(with, geo, s);
+        }
+        with.reads = without.reads = 3;
+        const std::vector<std::string> wl = fgen_map_lines(with, geo.box, false, 7),
+                                       nl = fgen_map_lines(without, geo.box, false, 7);
+        for (const std::string& l : wl) std::printf("    %s\n", l.c_str());
+        const auto find_line = [](const std::vector<std::string>& v, const char* start) {
+            for (const std::string& l : v)
+                if (l.rfind(start, 0) == 0) return l;
+            return std::string();
+        };
+        check(wl.size() == 1 + 16 + 2 + 2 + 1 && wl[0].find("ac fg-vectors map (session 7): ") == 0 &&
+                  wl[0].find("head box left 0.90 right 0.90 down 1.00 up 0.50 front 1.50 back 0.60 m (default)") !=
+                      std::string::npos,
+              "the map's lines: a header with the head box, 8 rows a class, the depth and length bands, the misses");
+        const std::string row7 = find_line(wl, "ac fg-vectors map world row 7:"),
+                          row3 = find_line(wl, "ac fg-vectors map world row 3:");
+        const auto cells = [](const std::string& row) {
+            std::vector<std::string> out;
+            size_t at = row.find(": ");  // (cells after it, one space apart)
+            if (at != std::string::npos) ++at;
+            while (at != std::string::npos && at + 1 < row.size()) {
+                const size_t next = row.find(' ', at + 1);
+                out.push_back(row.substr(at + 1, next == std::string::npos ? std::string::npos : next - at - 1));
+                at = next;
+            }
+            return out;
+        };
+        const std::vector<std::string> c7 = cells(row7);
+        bool bonnetCells = c7.size() == kFgenMapX;
+        for (size_t k = 0; bonnetCells && k < c7.size(); ++k)
+            bonnetCells = (k >= 4 && k < 8) ? c7[k] == "0/0/100/16" : c7[k].find("/100/") == std::string::npos;
+        check(bonnetCells,
+              ("the map: the bonnet's cells (row 7, columns 4-7) all missed, the head-only vector fits them: " + row7)
+                  .c_str());
+        check(row3.find("/0/0/") != std::string::npos && row3.find("/100/") == std::string::npos,
+              ("the map: a row of world above it fits, no head-only fit: " + row3).c_str());
+        const std::string depthW = find_line(wl, "ac fg-vectors depth world");
+        check(depthW.find(" 1-2m=0/0/100/128 ") != std::string::npos && depthW.find(" <1m=- ") != std::string::npos,
+              ("the depth line: the bonnet's 128 texels in 1-2 m, missed, fit by the head-only vector: " + depthW)
+                  .c_str());
+        check(find_line(wl, "ac fg-vectors length world").find(" 4-8px=") != std::string::npos,
+              "the length line: the texels' 4 pixel vectors in 4-8 px");
+        const std::string mw = find_line(wl, "ac fg-vectors misses:"), mn = find_line(nl, "ac fg-vectors misses:");
+        const auto value = [](const std::string& l, const char* key) {
+            const size_t at = l.find(key);
+            return at == std::string::npos ? -1.0 : std::atof(l.c_str() + at + std::strlen(key));
+        };
+        std::snprintf(what, sizeof(what),
+                      "world_missed_fit_as_cockpit: with the bonnet %.1f (high), without %.1f (near zero); "
+                      "cockpit_missed_fit_as_world %.1f; world_vec_agree %.1f, cockpit_head_agree %.1f",
+                      value(mw, "world_missed_fit_as_cockpit="), value(mn, "world_missed_fit_as_cockpit="),
+                      value(mw, "cockpit_missed_fit_as_world="), value(mw, "world_vec_agree="),
+                      value(mw, "cockpit_head_agree="));
+        check(value(mw, "world_missed_fit_as_cockpit=") > 75 && value(mn, "world_missed_fit_as_cockpit=") < 5 &&
+                  value(mw, "cockpit_missed_fit_as_world=") > 99 && value(mw, "world_vec_agree=") > 99 &&
+                  value(mw, "cockpit_head_agree=") > 99,
+              what);
+        // The control: the gate's own lines don't move with the map (fgen_fit_add's tally as before).
+        FgenFitTally t1, t2;
+        for (uint32_t j = 0; j < gy; ++j)
+            for (uint32_t i = 0; i < gx; ++i) {
+                FgenSample a = grid_sample(i, j, true), b = a;
+                b.headRead = b.worldRead = false;
+                b.lHead = b.lWorld = 0;
+                fgen_fit_add(t1, geo, a);
+                fgen_fit_add(t2, geo, b);
+            }
+        check(t1.worldJudged == t2.worldJudged && t1.worldFit == t2.worldFit && t1.worldZeroFit == t2.worldZeroFit &&
+                  t1.worldJudged == with.miss[0].missed + (t1.worldFit),
+              "the gate's tally the same with or without the alternatives read; the map's world texels the gate's");
     }
     {
         FgenAsks a;
@@ -725,6 +849,155 @@ int SIM_QVFR_TEST_MAIN() {
         check(kpass && kcontrol && withVectors.worldJudged >= kFgenWorldMin &&
                   fgen_pct(withVectors.worldVecBest, withVectors.worldNear) > 90,
               ("fg-vectors gate known shift: PASS, control FAIL as it must: " + kl + " / " + kc).c_str());
+        // 0.9.10, the misses' alternatives on the same shift (a point now at p was at p + (-3, 2)): the head-only vector
+        // (the vectors minus the frame generation ones) and the world's (two cameras, the depth a plane d metres ahead).
+        {
+            const auto texture2 = [&](float vx, float vy, ComPtr<ID3D11ShaderResourceView>& srv) {
+                std::vector<float> v(static_cast<size_t>(W) * H * 2);
+                for (size_t i = 0; i < v.size(); i += 2) {
+                    v[i] = vx;
+                    v[i + 1] = vy;
+                }
+                D3D11_TEXTURE2D_DESC d2 = {
+                    W, H, 1, 1, DXGI_FORMAT_R32G32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE,
+                    0, 0};
+                const D3D11_SUBRESOURCE_DATA init = {v.data(), W * 8, 0};
+                ComPtr<ID3D11Texture2D> t;
+                return SUCCEEDED(device->CreateTexture2D(&d2, &init, &t)) &&
+                       SUCCEEDED(device->CreateShaderResourceView(t.Get(), nullptr, &srv));
+            };
+            const auto depth_at = [&](double metres, ComPtr<ID3D11ShaderResourceView>& srv) {
+                std::vector<float> v(static_cast<size_t>(W) * H, raw_depth(metres));
+                D3D11_TEXTURE2D_DESC d1 = {
+                    W, H, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+                const D3D11_SUBRESOURCE_DATA init = {v.data(), W * 4, 0};
+                ComPtr<ID3D11Texture2D> t;
+                return SUCCEEDED(device->CreateTexture2D(&d1, &init, &t)) &&
+                       SUCCEEDED(device->CreateShaderResourceView(t.Get(), nullptr, &srv));
+            };
+            // cbCamera as the game stores it (view +0, projection +64, each float4 one output's coefficients) for the eye
+            // at (px, py, 0) looking down -z.
+            const auto camera = [&](float px, float py, ComPtr<ID3D11Buffer>& b) {
+                float cam[80] = {};
+                cam[0] = 1, cam[3] = -px;
+                cam[5] = 1, cam[7] = -py;
+                cam[10] = 1;
+                cam[15] = 1;
+                std::memcpy(cam + 16, proj, sizeof(proj));
+                const D3D11_BUFFER_DESC bd = {320, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+                const D3D11_SUBRESOURCE_DATA init = {cam, 0, 0};
+                return SUCCEEDED(device->CreateBuffer(&bd, &init, &b));
+            };
+            const double sxp = 2.0 / (R - L), syp = 2.0 / (U - D);
+            // The camera before, moved so a point d metres ahead was 3 pixels left and 2 lower: right and up by these.
+            const auto moved = [&](double d, ComPtr<ID3D11Buffer>& b) {
+                return camera(static_cast<float>(3 * d / (W / 2.0 * sxp)), static_cast<float>(2 * d / (H / 2.0 * syp)),
+                              b);
+            };
+            ComPtr<ID3D11ShaderResourceView> wrong, right, at2, at08;
+            ComPtr<ID3D11Buffer> camNow, before2, before08;
+            const bool made = texture2(-6, 4, wrong) && texture2(-3, 2, right) && depth_at(2.0, at2) &&
+                              depth_at(0.8, at08) && camera(0, 0, camNow) && moved(2.0, before2) &&
+                              moved(0.8, before08);
+            check(made, "the alternatives' inputs: vectors, depths, cameras");
+            FgenGeometry g96 = geo;
+            g96.w = W;
+            g96.h = H;
+            g96.gx = gx;
+            g96.gy = gy;
+            const auto run_alt = [&](ID3D11ShaderResourceView* vectors, ID3D11ShaderResourceView* d,
+                                     ID3D11ShaderResourceView* framegen, ID3D11Buffer* before, FgenMap& m,
+                                     std::vector<FgenSample>& s) {
+                FgenDraw::FitAlt alt;
+                alt.framegen = framegen;
+                alt.camera = camNow.Get();
+                alt.cameraBefore = before;
+                alt.terms[0] = geo.terms[0];
+                alt.terms[1] = geo.terms[1];
+                alt.columnMajor = true;
+                bind_game();
+                ID3D11Texture2D* staging = draw.fit(c.Get(), colourSrv.Get(), lumaSrv.Get(), vectors, d, gx, gy, sx / 2,
+                                                    sy / 2, sx, sy, W, H, nullptr, &alt);
+                const bool same = state_same();
+                c->SetPredication(nullptr, FALSE);
+                const bool read = FgenDraw::read(c.Get(), staging, gx, gy, sx / 2, sy / 2, sx, sy, s, true);
+                for (const FgenSample& x : s) fgen_map_add(m, g96, x);
+                return same && read && s.size() == static_cast<size_t>(gx) * gy;
+            };
+            // 1. A world plane at 2 m, the vectors wrong (-6, 4), the frame generation ones (-3, 2): the head-only
+            //    vector the true one (-3, 2) and fits where the vectors miss.
+            FgenMap m1;
+            std::vector<FgenSample> s1;
+            const bool r1a = made && run_alt(wrong.Get(), at2.Get(), wrong.Get(), before2.Get(), m1, s1);
+            FgenMap m1b;
+            std::vector<FgenSample> s1b;
+            const bool rh = made && run_alt(wrong.Get(), at2.Get(), right.Get(), before2.Get(), m1b, s1b);
+            double hErr = 0, wErr = 0;
+            size_t hRead = 0;
+            for (const FgenSample& x : s1b)
+                if (x.headRead) {
+                    ++hRead;
+                    hErr = std::fmax(hErr, std::fmax(std::fabs(x.hx - (-3.0)), std::fabs(x.hy - 2.0)));
+                }
+            for (const FgenSample& x : s1b)
+                if (x.worldRead) wErr = std::fmax(wErr, std::fmax(std::fabs(x.wx - (-3.0)), std::fabs(x.wy - 2.0)));
+            const FgenMissTally& t1 = m1b.miss[0];
+            std::snprintf(what, sizeof(what),
+                          "ac_framegen gate fg-alt head: head-only vector (-3, 2) on %zu texels (worst %.4f px), the "
+                          "world's from the cameras (worst %.4f px); world missed %llu, fit_as_cockpit %.1f%%; the "
+                          "caller's state put back -> %s",
+                          hRead, hErr, wErr, static_cast<unsigned long long>(t1.missed),
+                          fgen_pct(t1.altFit, t1.altRead),
+                          rh && hRead > 1000 && hErr < 1e-3 && wErr < 0.05 && t1.missed > 500 &&
+                                  fgen_pct(t1.altFit, t1.altRead) > 97
+                              ? "PASS"
+                              : "CHECK");
+            check(std::string(what).find("-> PASS") != std::string::npos, what);
+            // Its control: frame generation vectors equal to the vectors (the head taken as still): the head-only
+            // vector is zero and fits nothing the vectors missed.
+            const FgenMissTally& t0 = m1.miss[0];
+            std::snprintf(what, sizeof(what),
+                          "ac_framegen gate fg-alt head control: the head-only vector zero: fit_as_cockpit %.1f%% of "
+                          "%llu misses (the pattern matching by chance; fails as it must at %.0f or below) -> %s",
+                          fgen_pct(t0.altFit, t0.altRead), static_cast<unsigned long long>(t0.missed), kFgenControlMax,
+                          r1a && t0.missed > 500 && fgen_pct(t0.altFit, t0.altRead) <= kFgenControlMax
+                              ? "FAIL as it must"
+                              : "CHECK");
+            check(std::string(what).find("FAIL as it must") != std::string::npos, what);
+            // 2. The vectors right: the world's vector agrees with them on world texels.
+            FgenMap m2;
+            std::vector<FgenSample> s2;
+            const bool r2a = made && run_alt(right.Get(), at2.Get(), right.Get(), before2.Get(), m2, s2);
+            std::snprintf(what, sizeof(what),
+                          "the world's vector against the vectors on world texels: world_vec_agree %.1f%% of %llu",
+                          fgen_pct(m2.miss[0].agree, m2.miss[0].agreeRead),
+                          static_cast<unsigned long long>(m2.miss[0].agreeRead));
+            check(r2a && m2.miss[0].agreeRead > 500 && fgen_pct(m2.miss[0].agree, m2.miss[0].agreeRead) > 99, what);
+            // 3. A plane 0.8 m ahead (mostly in the head box: cockpit), the vectors wrong, the cameras moved so the world's
+            //    vector is (-3, 2): it fits the cockpit texels the vectors missed.
+            FgenMap m3;
+            std::vector<FgenSample> s3;
+            const bool r3 = made && run_alt(wrong.Get(), at08.Get(), wrong.Get(), before08.Get(), m3, s3);
+            const FgenMissTally& t3 = m3.miss[1];
+            std::snprintf(what, sizeof(what),
+                          "ac_framegen gate fg-alt world: a cockpit plane at 0.8 m: cockpit missed %llu, "
+                          "fit_as_world %.1f%% -> %s",
+                          static_cast<unsigned long long>(t3.missed), fgen_pct(t3.altFit, t3.altRead),
+                          r3 && t3.missed > 500 && fgen_pct(t3.altFit, t3.altRead) > 97 ? "PASS" : "CHECK");
+            check(std::string(what).find("-> PASS") != std::string::npos, what);
+            // No alternatives handed over: nothing read, the samples as before.
+            FgenMap m4;
+            std::vector<FgenSample> s4;
+            bind_game();
+            ID3D11Texture2D* st = draw.fit(c.Get(), colourSrv.Get(), lumaSrv.Get(), wrong.Get(), at2.Get(), gx, gy,
+                                           sx / 2, sy / 2, sx, sy, W, H);
+            c->SetPredication(nullptr, FALSE);
+            FgenDraw::read(c.Get(), st, gx, gy, sx / 2, sy / 2, sx, sy, s4, true);
+            size_t anyRead = 0;
+            for (const FgenSample& x : s4) anyRead += x.headRead || x.worldRead;
+            check(s4.size() == static_cast<size_t>(gx) * gy && anyRead == 0,
+                  "no alternatives handed over: none read (the check as 0.9.9's)");
+        }
         // A flat picture: nothing to judge, too few texels.
         {
             const float grey[4] = {0.5f, 0.5f, 0.5f, 1};

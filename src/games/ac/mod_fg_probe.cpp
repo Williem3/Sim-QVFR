@@ -1,7 +1,8 @@
 // Assetto Corsa's mod, 0.9.5: the frame generation probe (mod_fg_probe_logic.h says what it answers). Log only: it draws
 // nothing and changes nothing the game draws; its only GPU work is a copy of cbCamera per eye into a staging buffer of its
 // own. Built with the SDK alone. On with [mod_ac] ac_fg_probe=1 (ini only), over the session's scene frames
-// kFgFrom..kFgTo.
+// kFgFrom..kFgTo. 0.9.10: the HUD draw watched over the whole session (outside that window only each eye pass's last
+// kFgHudTail scene draws are looked at), and up to kFgCensusMax census frames (state reads only, on those frames).
 #include "mod_w0.h"
 
 #include <windows.h>
@@ -20,6 +21,9 @@ constexpr uint64_t kFgFrom = 300, kFgTo = 900;  // the window, in the session's 
 constexpr uint64_t kFgEvery = 150;              // a line of each answer every this many window frames
 constexpr uint32_t kObjectBytes = 80;           // cbPerObject's size (ksWorld @0 .. its pad @76)
 constexpr size_t kFgCamReadsMax = 16;
+constexpr uint64_t kFgHudTail =
+    32;  // 0.9.10: outside the window, the scene draws looked at for the HUD (the pass's last)
+constexpr uint64_t kFgCensusTail = 24;  // ... and recorded on a census frame (the ring keeps the last kFgCensusLast)
 
 template <class T> void drop(T*& p) {
     if (p)
@@ -62,16 +66,38 @@ void W0::fg_session_start() {
     fgHudNow_[0] = fgHudNow_[1] = false;
     fgEyeDraws_[0] = fgEyeDraws_[1] = 0;
     fgWindowFrames_ = 0;
-    if (fgOn_)
+    fgWatch_ = FgHudWatch();
+    fgCensus_ = FgCensus();
+    fgCensusNow_ = false;
+    fgCensusPick_ = FgCensusPick();
+    fgCensusFrameDraws_ = 0;
+    fgEyeDrawsPrev_[0] = fgEyeDrawsPrev_[1] = 0;
+    fgHudPs_[0] = fgHudPs_[1] = 0;
+    fgHudPsHash_[0] = fgHudPsHash_[1] = false;
+    if (fgOn_) {
         log(printf_string("ac probe: framegen: on (ac_fg_probe 1, session %u): scene frames %llu..%llu of the session "
                           "watched, a line every %llu; nothing drawn, nothing of the game's changed",
                           sessions_, static_cast<unsigned long long>(kFgFrom), static_cast<unsigned long long>(kFgTo),
                           static_cast<unsigned long long>(kFgEvery)));
+        log(printf_string(
+            "ac probe: framegen: hud watch on (session %u): the HUD draw (eye 0's scene draw reading a UI-like target) "
+            "over the whole session (outside the window above, each eye pass's last %llu scene draws looked at), a "
+            "line at each change, a summary every %llu scene frames and at the session's end; census frames (eye 0's last "
+            "%zu scene draws, every blended draw after an eye's scene, every render target drawn with the later draws "
+            "reading it, the draws into the UI target) at scene frames %llu and %llu of steady driving, and when the "
+            "HUD draw goes, %llu scene frames after that, or with none by scene frame %llu (%u of those), at most %u",
+            sessions_, static_cast<unsigned long long>(kFgHudTail), static_cast<unsigned long long>(kFgHudEvery),
+            kFgCensusLast, static_cast<unsigned long long>(kFgCensusFixed[0]),
+            static_cast<unsigned long long>(kFgCensusFixed[1]), static_cast<unsigned long long>(kFgCensusAgain),
+            static_cast<unsigned long long>(kFgCensusNoHud), kFgCensusEventMax, kFgCensusMax));
+    }
 }
 
 void W0::fg_session_end() {
     if (fgOn_ && fgWindowFrames_ && !fgDoneSaid_)
         fg_lines("at the session's end, the window cut short");
+    if (fgOn_ && fgWatch_.sceneFrames)
+        log(fg_hud_summary(fgWatch_, fg_mask_text(), sessions_, fgLastFrame_, "at the session's end"));
     for (FgCamRead& r : fgCamReads_)
         drop(r.staging);
     fgCamReads_.clear();
@@ -149,6 +175,10 @@ void W0::fg_frame_begin(ID3D11DeviceContext* context) {
                 fg_lines(printf_string("window frame %llu", static_cast<unsigned long long>(fgWindowFrames_)).c_str());
         }
     }
+    fg_hud_frame();  // (0.9.10: the frame before's HUD draw over the whole session; a census's lines)
+    fgLastFrame_ = current_;
+    fgEyeDrawsPrev_[0] = fgEyeDraws_[0];
+    fgEyeDrawsPrev_[1] = fgEyeDraws_[1];
     fgHudNow_[0] = fgHudNow_[1] = false;
     fgEyeDraws_[0] = fgEyeDraws_[1] = 0;
     fgCamTaken_[0] = fgCamTaken_[1] = false;
@@ -253,21 +283,26 @@ void W0::on_unmap(void* resource) {
     fgBufs_.emplace(resource, b);
 }
 
-// A scene draw of an eye's pass, after it went on (the game's state still bound).
+// A scene draw of an eye's pass, after it went on (the game's state still bound). 0.9.10: every draw of a census frame.
 void W0::fg_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
-    if (!fgOn_ || !fgWindow_ || !call || tracker_.phase() != Phase::Scene || boundKind_ != BindKind::Scene)
-        return;
+    if (!fgOn_ || !call) return;
+    if (fgCensusNow_) fg_census_draw(context, call);
+    if (tracker_.phase() != Phase::Scene || boundKind_ != BindKind::Scene) return;
     const int e = tracker_.eye();
     if (e < 0 || e > 1)
         return;
+    const uint64_t index = fgEyeDraws_[e]++;
+    // Outside the window only the HUD is looked for, among the pass's last draws (by the frame before's count).
+    if (!fgWindow_ && index + kFgHudTail < fgEyeDrawsPrev_[e]) return;
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
-    const uint64_t index = fgEyeDraws_[e]++;
-    ++fgObj_.sceneDraws;
     ID3D11Buffer* cbs[14] = {};
-    context->VSGetConstantBuffers(0, 14, cbs);
+    if (fgWindow_) {
+        ++fgObj_.sceneDraws;
+        context->VSGetConstantBuffers(0, 14, cbs);
+    }
     // 1. The eye's cbCamera (VS slot 0, 320 bytes), once a pass: a GPU copy into a staging buffer of the probe's.
-    if (!fgCamTaken_[e] && cbs[0] && fgCamReads_.size() < kFgCamReadsMax && device_) {
+    if (fgWindow_ && !fgCamTaken_[e] && cbs[0] && fgCamReads_.size() < kFgCamReadsMax && device_) {
         D3D11_BUFFER_DESC d = {};
         cbs[0]->GetDesc(&d);
         if (d.ByteWidth == kCameraBytes) {
@@ -285,7 +320,7 @@ void W0::fg_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
             }
         }
     }
-    // 3. The draw's cbPerObject (an 80-byte VS constant buffer) and how its last write came.
+    // 3. The draw's cbPerObject (an 80-byte VS constant buffer) and how its last write came (cbs empty outside it).
     for (uint32_t slot = 0; slot < 14; ++slot) {
         if (!cbs[slot])
             continue;
@@ -366,6 +401,16 @@ void W0::fg_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
                 fgHudH_[e] = t.h;
                 fgHudFormat_[e] = t.format;
                 fgHudIndex_[e] = index;
+                ID3D11PixelShader* ps = nullptr;  // (0.9.10: its identity, for the watch's lines)
+                context->PSGetShader(&ps, nullptr, nullptr);
+                fgHudPs_[e] = 0;
+                fgHudPsHash_[e] = false;
+                if (ps) {
+                    const PsInfo& info = ps_info(ps);
+                    fgHudPsHash_[e] = info.identified;
+                    fgHudPs_[e] = info.identified ? info.hash : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ps));
+                    drop(ps);
+                }
                 // 0.9.8: what a UI mask would need of it: its blend (is its alpha the coverage?) and depth states.
                 ID3D11BlendState* blend = nullptr;
                 float factor[4] = {};
@@ -394,7 +439,251 @@ void W0::fg_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
         }
         drop(v);
     }
-    fgObj_.cpuMs += fg_ms_since(t0);
+    if (fgWindow_) fgObj_.cpuMs += fg_ms_since(t0);
+}
+
+// ---- 0.9.10: the HUD over the whole session, the census ----
+
+void W0::fg_hud_frame() {
+    FgHudSeen f;
+    f.scene = fgEyeDraws_[0] > 0;
+    f.found = fgHudNow_[0];
+    if (f.found) {
+        f.ps = fgHudPs_[0];
+        f.psHash = fgHudPsHash_[0];
+        f.w = fgHudW_[0];
+        f.h = fgHudH_[0];
+        f.format = fgHudFormat_[0];
+        f.index = fgHudIndex_[0];
+    }
+    f.draws = fgEyeDraws_[0];
+    f.eye1 = fgHudNow_[1];
+    const FgHudStep step = fg_hud_step(fgWatch_, f, sessions_, fgLastFrame_);
+    if (!step.line.empty()) log(step.line);
+    if (step.summary) log(fg_hud_summary(fgWatch_, fg_mask_text(), sessions_, fgLastFrame_, "every 600 scene frames"));
+    // A census frame over: its lines (one with no scene draw of eye 0 waits for the next).
+    if (fgCensusNow_ && f.scene) {
+        const uint32_t eyeW = offeredW_.load(), eyeH = offeredH_.load();
+        fgCensus_.frameDraws = fgCensusFrameDraws_;
+        for (const std::string& line : fg_census_lines(fgCensus_, fgWatch_.censuses + 1, fgCensusPick_.why, sessions_,
+                                                       fgLastFrame_, fgWatch_.sceneFrames - 1, eyeW, eyeH))
+            log(line);
+        fg_census_taken(fgWatch_, fgCensusPick_);
+    }
+    fgCensusPick_ = fg_census_pick(fgWatch_);
+    fgCensusNow_ = fgCensusPick_.due;
+    if (fgCensusNow_) {
+        fgCensus_ = FgCensus();
+        fgCensusFrameDraws_ = 0;
+        // The UI target's size and format: the HUD draw's when it was seen, else the UI mask's, else the UI-like rule.
+        if (fgWatch_.ever) {
+            fgCensus_.uiLearned = true;
+            fgCensus_.uiW = fgWatch_.last.w;
+            fgCensus_.uiH = fgWatch_.last.h;
+            fgCensus_.uiFormat = fgWatch_.last.format;
+        } else if (uiTex_) {
+            fgCensus_.uiLearned = true;
+            fgCensus_.uiW = uiTexW_;
+            fgCensus_.uiH = uiTexH_;
+            fgCensus_.uiFormat = uiTexFormat_;
+        }
+    }
+}
+
+FgTexInfo W0::fg_tex_info(ID3D11View* view, const void** resource) {
+    FgTexInfo t;
+    if (resource) *resource = nullptr;
+    if (!view) return t;
+    t.bound = true;
+    ID3D11Resource* res = nullptr;
+    view->GetResource(&res);
+    if (!res) return t;
+    if (resource) *resource = res;  // (an address only, compared: the reference is let go below)
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    res->GetType(&dim);
+    if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+        D3D11_TEXTURE2D_DESC d = {};
+        static_cast<ID3D11Texture2D*>(res)->GetDesc(&d);
+        t.tex2d = true;
+        t.rt = (d.BindFlags & D3D11_BIND_RENDER_TARGET) != 0;
+        t.w = d.Width;
+        t.h = d.Height;
+        t.format = d.Format;
+        t.samples = d.SampleDesc.Count;
+    }
+    res->Release();
+    return t;
+}
+
+bool W0::fg_eye_size(uint32_t w, uint32_t h) const {
+    return (w == offeredW_.load() && h == offeredH_.load()) || (w == tracker_.width() && h == tracker_.height()) ||
+           (sceneWide_.known &&
+            ((w == sceneWide_.w && h == sceneWide_.h) || (w == sceneWide_.askedW && h == sceneWide_.askedH)));
+}
+
+// A draw's state as the census logs it (state reads only).
+void W0::fg_record(ID3D11DeviceContext* context, uint64_t index, const SqvfrDrawCall* call, FgDrawRecord& r) {
+    r.index = index;
+    r.eye = tracker_.eye();
+    r.phase = phase_name(tracker_.phase());
+    r.count = call ? call->count : 0;
+    r.instances = call ? call->instances : 0;
+    ID3D11PixelShader* ps = nullptr;
+    context->PSGetShader(&ps, nullptr, nullptr);
+    if (ps) {
+        const PsInfo& info = ps_info(ps);
+        r.psBound = true;
+        r.psHash = info.identified;
+        r.ps = info.identified ? info.hash : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ps));
+        drop(ps);
+    }
+    ID3D11RenderTargetView* rtv = nullptr;
+    context->OMGetRenderTargets(1, &rtv, nullptr);
+    r.rt = fg_tex_info(rtv);
+    drop(rtv);
+    ID3D11BlendState* blend = nullptr;
+    float factor[4] = {};
+    UINT mask = 0;
+    context->OMGetBlendState(&blend, factor, &mask);
+    if (blend) {
+        D3D11_BLEND_DESC bd = {};
+        blend->GetDesc(&bd);
+        const D3D11_RENDER_TARGET_BLEND_DESC& b = bd.RenderTarget[0];
+        r.blendSet = true;
+        r.blendEnable = b.BlendEnable != FALSE;
+        r.src = b.SrcBlend;
+        r.dst = b.DestBlend;
+        r.op = b.BlendOp;
+        r.srcA = b.SrcBlendAlpha;
+        r.dstA = b.DestBlendAlpha;
+        r.opA = b.BlendOpAlpha;
+        r.writeMask = b.RenderTargetWriteMask;
+        drop(blend);
+    } else {
+        r.writeMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    }
+    ID3D11DepthStencilState* depth = nullptr;
+    UINT ref = 0;
+    context->OMGetDepthStencilState(&depth, &ref);
+    if (depth) {
+        D3D11_DEPTH_STENCIL_DESC dd = {};
+        depth->GetDesc(&dd);
+        r.depthSet = true;
+        r.depthEnable = dd.DepthEnable != FALSE;
+        r.depthWrite = dd.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO;
+        drop(depth);
+    } else {
+        r.depthEnable = r.depthWrite = true;  // (the default state: depth tested and written)
+    }
+    D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT nv = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetViewports(&nv, vps);
+    r.vpCount = nv;
+    if (nv) {
+        r.vp[0] = vps[0].TopLeftX;
+        r.vp[1] = vps[0].TopLeftY;
+        r.vp[2] = vps[0].Width;
+        r.vp[3] = vps[0].Height;
+    }
+    ID3D11ShaderResourceView* srvs[8] = {};
+    context->PSGetShaderResources(0, 8, srvs);
+    for (int i = 0; i < 8; ++i) {
+        r.srv[i] = fg_tex_info(srvs[i]);
+        drop(srvs[i]);
+    }
+}
+
+// A census frame's draw (all of them, after they went on): its target and the targets it reads (drawn earlier this
+// frame) counted; into the UI target counted; eye 0's scene draws near the pass's end recorded; after an eye's scene, a
+// blended one recorded. State reads only.
+void W0::fg_census_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
+    const uint64_t n = fgCensusFrameDraws_++;
+    const int e = tracker_.eye();
+    const Phase ph = tracker_.phase();
+    ID3D11RenderTargetView* rtv = nullptr;
+    context->OMGetRenderTargets(1, &rtv, nullptr);
+    const void* rtRes = nullptr;
+    const FgTexInfo rt = fg_tex_info(rtv, &rtRes);
+    drop(rtv);
+    const bool eyeSize = rt.tex2d && fg_eye_size(rt.w, rt.h);
+    ID3D11BlendState* blend = nullptr;
+    float factor[4] = {};
+    UINT mask = 0;
+    context->OMGetBlendState(&blend, factor, &mask);
+    bool blends = false;
+    if (blend) {
+        D3D11_BLEND_DESC bd = {};
+        blend->GetDesc(&bd);
+        blends = bd.RenderTarget[0].BlendEnable != FALSE;
+        drop(blend);
+    }
+    ID3D11ShaderResourceView* srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    context->PSGetShaderResources(0, 16, srvs);
+    for (int i = 0; i < 16; ++i) {
+        if (!srvs[i]) continue;
+        ID3D11Resource* res = nullptr;
+        srvs[i]->GetResource(&res);
+        if (res) {
+            fgCensus_.targets.read(res, n, rt, eyeSize);
+            res->Release();
+        }
+        drop(srvs[i]);
+    }
+    const uint32_t phase = ph == Phase::Scene ? kFgPhaseScene : ph == Phase::Post ? kFgPhasePost : kFgPhaseNone;
+    fgCensus_.targets.drawn(rtRes, rt, eyeSize, n, phase, blends);
+    const bool ui =
+        rt.tex2d && (fgCensus_.uiLearned
+                         ? rt.w == fgCensus_.uiW && rt.h == fgCensus_.uiH && rt.format == fgCensus_.uiFormat
+                         : fg_ui_target(rt.format, rt.samples, rt.rt, rt.w, rt.h, offeredW_.load(), offeredH_.load()));
+    if (ui) {
+        ++fgCensus_.uiTargetDraws;
+        fgCensus_.uiTargetInEyes += e >= 0 ? 1 : 0;
+    }
+    if (ph == Phase::Scene && boundKind_ == BindKind::Scene) {
+        if (e != 0) return;
+        ++fgCensus_.sceneDraws;
+        const uint64_t index = fgEyeDraws_[0];  // (fg_draw counts it after this)
+        if (index + kFgCensusTail >= fgEyeDrawsPrev_[0]) {
+            FgDrawRecord r;
+            fg_record(context, index, call, r);
+            fgCensus_.scene(r);
+        }
+        return;
+    }
+    // After an eye's scene (its post, and what follows up to the frame's end): every blended draw, any target.
+    if (ph == Phase::Scene || !blends) return;
+    FgDrawRecord r;
+    if (fgCensus_.after.size() < kFgCensusAfter) {
+        fg_record(context, n, call, r);
+    } else {  // (counted only: its depth state for the depth-off count)
+        ID3D11DepthStencilState* depth = nullptr;
+        UINT ref = 0;
+        context->OMGetDepthStencilState(&depth, &ref);
+        r.depthEnable = true;
+        if (depth) {
+            D3D11_DEPTH_STENCIL_DESC dd = {};
+            depth->GetDesc(&dd);
+            r.depthEnable = dd.DepthEnable != FALSE;
+            drop(depth);
+        }
+    }
+    fgCensus_.after_scene(r, eyeSize);
+}
+
+std::string W0::fg_mask_text() const {
+    if (!uiLive_ && !uiPs_)
+        return fgenLive_ ? "ui_mask: off (ac_fg_ui_mask 0)"
+                         : "ui_mask: not running (it needs ac_framegen 1 with the core's frame generation on)";
+    const FgenUiTally& t = uiGate_.t;
+    return printf_string(
+        "ui_mask: %s, frames made=%llu missed=%llu, coverage %s",
+        uiPs_ ? "the HUD draw learned" : "looking for the HUD draw", static_cast<unsigned long long>(uiGate_.made),
+        static_cast<unsigned long long>(uiGate_.missed),
+        t.texels ? printf_string("%.2f%% mean over %llu grid texels of %llu cross-checks",
+                                 100.0 * t.coverSum / static_cast<double>(t.texels),
+                                 static_cast<unsigned long long>(t.texels), static_cast<unsigned long long>(t.reads))
+                       .c_str()
+                 : "not measured (its cross-check runs with ac_checks 1)");
 }
 
 }  // namespace acmod

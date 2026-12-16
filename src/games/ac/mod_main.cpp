@@ -61,6 +61,11 @@
 // 0.9.9: the jitter probe's judge settles the sign per eye and axis over its window; the fg-vectors check judges only
 // texels where zero vectors can't fit as well; the UI mask (ac_fg_ui_mask): the HUD's draw drawn again into a coverage
 // of the mod's and handed over as 1 - coverage laid out as the atlas (mod_fgen.cpp).
+//
+// 0.9.10, diagnostics only (nothing drawn or changed for the picture): the fg-vectors check's misses mapped on the eye,
+// by distance and vector length, with the head-only and the world's vectors tried on them (ac_checks with ac_framegen,
+// lines after the gate's); the frame generation probe (ac_fg_probe) watches the HUD draw over the whole session and
+// takes census frames of what else could be the HUD.
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -78,7 +83,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.9";
+constexpr const char* kVersion = "0.9.10";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).

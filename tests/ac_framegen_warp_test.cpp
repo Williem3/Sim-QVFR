@@ -22,6 +22,10 @@
 // depth test): qvfr_ui_mask's texels against the known coverage over an eye's region of the atlas and its focus view's;
 // the game's state after its HUD draw as it set it; a few frames without the HUD (that frame's mask holds no UI, the line
 // says so once); fg-masks PASS with its control FAIL as it must; a session without a HUD says so and passes.
+// 0.9.10, where the vectors miss: the map's lines after the gate's (the head box in the header); a session with a
+// "bonnet" (a plane 1.8 m ahead at the bottom centre, beyond the head box's 1.5 m, fixed to the head while the world
+// moves): its texels missed in the map's bottom centre cells and in the 1-2 m band, the head-only vector (zero here: the
+// head still in the tracking space) fitting them (world_missed_fit_as_cockpit high), the scene without it near zero.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -31,6 +35,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -50,7 +55,7 @@ namespace {
 
 constexpr char kShaders[] = R"(
 cbuffer Camera : register(b0) { float4 cam[20]; };
-cbuffer Obj : register(b1) { float4 rectXY; float4 zTone; };
+cbuffer Obj : register(b1) { float4 rectXY; float4 zTone; float4 texOff; };
 struct V { float4 pos : SV_Position; float2 world : TEXCOORD0; };
 V VsPlane(uint id : SV_VertexID) {
     const float2 c[6] = {float2(0, 0), float2(0, 1), float2(1, 0), float2(1, 0), float2(0, 1), float2(1, 1)};
@@ -64,7 +69,8 @@ V VsPlane(uint id : SV_VertexID) {
     return o;
 }
 float4 PsPlane(V v) : SV_Target {
-    float s = 0.5 + 0.5 * sin(v.world.x * 23 + zTone.z) * cos(v.world.y * 19 - zTone.z);
+    float2 q = v.world.xy - texOff.xy;  // (the bonnet's pattern fixed to it, not to the world)
+    float s = 0.5 + 0.5 * sin(q.x * 23 + zTone.z) * cos(q.y * 19 - zTone.z);
     return float4(s * 2.0 + 0.05, s * 1.2 + 0.1, (1 - s) * 1.5 + 0.02, 1) * zTone.y;
 }
 float4 VsFull(uint id : SV_VertexID) : SV_Position {
@@ -191,7 +197,7 @@ struct Gpu {
             return false;
         // cbCamera as the game makes it: dynamic, written by Map(WRITE_DISCARD) for each eye.
         D3D11_BUFFER_DESC cb = {320, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
-        D3D11_BUFFER_DESC ob = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        D3D11_BUFFER_DESC ob = {48, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         return SUCCEEDED(d->CreateVertexShader(pv.data(), pv.size(), nullptr, &planeVs)) &&
                SUCCEEDED(d->CreateVertexShader(fv.data(), fv.size(), nullptr, &fullVs)) &&
                SUCCEEDED(d->CreatePixelShader(pp.data(), pp.size(), nullptr, &planePs)) &&
@@ -203,7 +209,8 @@ struct Gpu {
         D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, f, {samples, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0};
         return SUCCEEDED(d->CreateTexture2D(&td, nullptr, &t));
     }
-    void planes(const float (&cam)[80]) {
+    // `bonnet` (0.9.10): the head's position, a plane 1.8 m ahead of it drawn too (fixed to the head), else null.
+    void planes(const float (&cam)[80], const float* bonnet = nullptr) {
         D3D11_MAPPED_SUBRESOURCE m = {};
         if (SUCCEEDED(c->Map(camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
             std::memcpy(m.pData, cam, sizeof(cam));
@@ -216,7 +223,23 @@ struct Gpu {
         c->VSSetShader(planeVs.Get(), nullptr, 0);
         c->PSSetShader(planePs.Get(), nullptr, 0);
         for (const auto& p : kPlanes) {
-            const float o[8] = {p[0], p[1], p[2], p[3], p[4], p[5], p[6], 0};
+            const float o[12] = {p[0], p[1], p[2], p[3], p[4], p[5], p[6], 0};
+            c->UpdateSubresource(obj.Get(), 0, nullptr, o, 0, 0);
+            c->Draw(6, 0);
+        }
+        if (bonnet) {
+            const float o[12] = {bonnet[0] - 0.6f,
+                                 bonnet[1] - 1.6f,
+                                 bonnet[0] + 0.6f,
+                                 bonnet[1] - 0.6f,
+                                 bonnet[2] - 1.8f,
+                                 1.2f,
+                                 2.3f,
+                                 0,
+                                 bonnet[0],
+                                 bonnet[1],
+                                 0,
+                                 0};
             c->UpdateSubresource(obj.Get(), 0, nullptr, o, 0, 0);
             c->Draw(6, 0);
         }
@@ -261,6 +284,7 @@ struct Game {
     ComPtr<ID3D11ShaderResourceView> sceneSrv, resolveSrv;
     int frames = 0;
     bool hud = false;          // the HUD drawn as each eye's last scene draw
+    bool bonnet = false;       // 0.9.10: a plane fixed to the head 1.8 m ahead (the car's own bonnet)
     uint64_t hudStateWrong = 0, hudDraws = 0;  // the game's state after its HUD draw not as it set it
     bool make() {
         ID3D11Device* d = g->d;
@@ -303,7 +327,7 @@ struct Game {
             viewport();
             c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
             c->ClearRenderTargetView(sceneRtv.Get(), black);
-            g->planes(cam);
+            g->planes(cam, bonnet ? head : nullptr);
             if (hud) {
                 const float factor[4] = {0.25f, 0.5f, 0.75f, 1};
                 c->OMSetBlendState(g->hudBlend.Get(), factor, 0xffffffffu);
@@ -481,6 +505,8 @@ int SIM_QVFR_TEST_MAIN() {
     WritePrivateProfileStringW(L"mod_ac", L"ac_w5", L"0", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_checks", L"1", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_framegen", L"1", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_fg_probe", L"1",
+                               ini.c_str());  // (0.9.10: the HUD watch on the live path)
 #ifdef SQVFR_FG_NOT_WANTED
     WritePrivateProfileStringW(L"experiment", L"framegen", L"0", ini.c_str());
 #else
@@ -769,7 +795,8 @@ int SIM_QVFR_TEST_MAIN() {
     g3.g = &gpu;
     g3.W = W;
     g3.H = H;
-    g3.hud = false;  // (0.9.9: a session without a HUD)
+    g3.hud = false;    // (0.9.9: a session without a HUD)
+    g3.bonnet = true;  // (0.9.10: with the car's own bonnet, fixed to the head while the world moves)
     check(g3.make(), "the restart: a fresh game");
     int again = 0;
     for (; again < 60; ++again) {
@@ -780,8 +807,11 @@ int SIM_QVFR_TEST_MAIN() {
     }
     std::snprintf(what, sizeof(what), "a session restarted: all four views fresh again after %d frames", again + 1);
     check(again < 60, what);
-    for (int f = 0; f < 10; ++f)
+    for (int f = 0; f < 300; ++f) {  // (moving: the checks' pairs, every 36 frames)
+        head[0] += (f / 10) % 2 ? -0.05f : 0.05f;
+        head[1] += (f / 25) % 2 ? 0.01f : -0.01f;
         frame(g3);
+    }
     check(!a->framegen_caps().uiMask && uiMask == nullptr, "a session without a HUD: no UI mask offered or handed over");
     const size_t logOn = log_text().size();
     a->session_destroyed();
@@ -790,7 +820,8 @@ int SIM_QVFR_TEST_MAIN() {
     const std::string log = all.substr(logStart, logMain - logStart), gate = all.substr(logMain, logGate - logMain),
                       off = all.substr(logGate, logOff - logGate), noHud = all.substr(logOn);
     const auto has = [](const std::string& s, const char* t) { return s.find(t) != std::string::npos; };
-    for (const char* key : {"ac gate fg-", "ac framegen"})
+    for (const char* key :
+         {"ac gate fg-", "ac framegen", "ac fg-vectors", "ac probe: framegen: census", "ac probe: framegen: hud"})
         for (size_t p = all.find(key, logStart); p != std::string::npos; p = all.find(key, p + 1))
             std::printf("    %s\n", all.substr(p, std::min<size_t>(all.find('\n', p) - p, 400)).c_str());
     check(has(log,
@@ -849,6 +880,47 @@ int SIM_QVFR_TEST_MAIN() {
               noHudMasks.find("no HUD drawn this session") != std::string::npos &&
               noHudMasks.find("-> PASS") != std::string::npos,
           ("a session without a HUD says so and passes: " + noHudMasks).c_str());
+    // 0.9.10: the map's lines after the gate's; the main scene's misses near zero, the bonnet's where it is.
+    const auto value = [](const std::string& l, const char* key) {
+        const size_t at = l.find(key);
+        return at == std::string::npos ? -1.0 : std::atof(l.c_str() + at + std::strlen(key));
+    };
+    const std::string mainMap = line_of(gate, "ac fg-vectors map (session "),
+                      mainMiss = line_of(gate, "ac fg-vectors misses: ");
+    const double mainShare = value(mainMiss, "world_missed=") * value(mainMiss, "world_missed_fit_as_cockpit=") / 100 /
+                             std::max(1.0, value(line_of(gate, "ac gate fg-vectors: "), "world_judged="));
+    check(
+        mainMap.find("head box left 0.90 right 0.90 down 1.00 up 0.50 front 1.50 back 0.60 m (default)") !=
+                std::string::npos &&
+            gate.find("ac fg-vectors map (") > gate.find("ac gate fg-masks control: ") && mainShare >= 0 &&
+            mainShare < 0.01,
+        ("the map after the gate's lines, the head box in its header; without a bonnet the world texels the head-only "
+         "vector rescues are near none (" +
+         std::to_string(100 * mainShare) + "% of the judged): " + mainMiss)
+            .c_str());
+    const std::string bMiss = line_of(noHud, "ac fg-vectors misses: "),
+                      bDepth = line_of(noHud, "ac fg-vectors depth world"),
+                      bRow6 = line_of(noHud, "ac fg-vectors map world row 6:"),
+                      bRow1 = line_of(noHud, "ac fg-vectors map world row 1:");
+    check(value(bMiss, "world_missed=") > 200 && value(bMiss, "world_missed_fit_as_cockpit=") > 90 &&
+              bDepth.find(" 1-2m=0/") != std::string::npos && bRow6.find(" 0/100/100/") != std::string::npos &&
+              bRow1.find("/100/") == std::string::npos,
+          ("the bonnet: its texels missed in the bottom centre cells and in 1-2 m, the head-only vector fits them: " +
+           bMiss + " / " + bDepth + " / " + bRow6)
+              .c_str());
+    // 0.9.10, the probe's HUD watch on the live path: the HUD draw appears, goes for 8 frames (a census the frame after:
+    // the eye's last scene draws, the blended draws after the scene, every target with its later readers) and comes back.
+    const std::string census = line_of(log, "ac probe: framegen: census 1/4 ");
+    check(has(log, "ac probe: framegen: hud watch on (session 2)") &&
+              has(log, "ac probe: framegen: hud draw appears (session 2, ") &&
+              has(log, "reading a 1280x720 format 28 UI target") &&
+              has(log, "ac probe: framegen: hud draw gone (session 2, ") &&
+              census.find("the HUD draw gone since scene frame ") != std::string::npos &&
+              census.find("ui_target_draws=0 ") != std::string::npos &&
+              has(log, "ac probe: framegen: census 1 scene draw #") &&
+              has(log, "ac probe: framegen: census 1 target 0: 400x320 f10 x4 (eye-size) ") &&
+              has(gate + log, "ac probe: framegen: hud watch (session 2, "),
+          ("the HUD watch on the live path: appears, goes, its census (scene draws, targets): " + census).c_str());
     check(has(off, "ac framegen: off (session 3): ac_framegen 0") && !has(off, "first vectors made") &&
               !has(off, "ac gate fg-vectors"),
           "ac_framegen=0: the off line, nothing made, no gate line");

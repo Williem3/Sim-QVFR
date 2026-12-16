@@ -1297,6 +1297,23 @@ private:
     uint64_t fgWindowFrames_ = 0;  // qvfr_off_test=N's time came (give_up_check acts on it)
     // The HUD draw's blend and depth states as the probe found them (what a UI mask would need), per eye.
     std::string fgHudStates_[2];
+    // 0.9.10: the HUD draw over the whole session (outside the window only the pass's last draws are looked at) and
+    // the census frames (mod_fg_probe_logic.h, part 5).
+    void fg_hud_frame();
+    void fg_census_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call);
+    void fg_record(ID3D11DeviceContext* context, uint64_t index, const SqvfrDrawCall* call, FgDrawRecord& r);
+    FgTexInfo fg_tex_info(ID3D11View* view, const void** resource = nullptr);
+    bool fg_eye_size(uint32_t w, uint32_t h) const;
+    std::string fg_mask_text() const;
+    FgHudWatch fgWatch_;
+    FgCensus fgCensus_;
+    bool fgCensusNow_ = false;
+    FgCensusPick fgCensusPick_;        // the census armed this frame (which, and why)
+    uint64_t fgCensusFrameDraws_ = 0;  // the census frame's draws so far (all of them)
+    uint64_t fgEyeDrawsPrev_[2] = {};  // each eye's scene draws in the frame before (where its pass's tail starts)
+    uint64_t fgHudPs_[2] = {};
+    bool fgHudPsHash_[2] = {};
+    uint64_t fgLastFrame_ = 0;  // the frame fg_frame_begin last began
 
     // ---- 0.9.8: frame generation's inputs ----
     void fgen_log(const std::string& line) const;
@@ -1357,8 +1374,11 @@ private:
         uint64_t frame = 0;
         uint32_t gx = 0, gy = 0, x0 = 0, y0 = 0, sx = 0, sy = 0;
         FgenGeometry geo;
+        bool head = false, headRemoved = false, world = false;  // 0.9.10: the misses' alternatives bound
     };
     std::vector<FgenFitRead> fgenFitReads_;
+    ID3D11Buffer* fgenCamBefore_ = nullptr;  // 0.9.10: eye 0's cbCamera at the check's first frame (a GPU copy)
+    uint64_t fgenCamBeforeFrame_ = UINT64_MAX;
     bool fgenNoCameraSaid_ = false, fgenMadeSaid_ = false, fgenRefusedSaid_ = false, fgenNoDepthSaid_ = false;
     bool fgenReadFailSaid_ = false;
 
