@@ -1097,6 +1097,7 @@ public:
     void w4_note_resolve(void* dst, uint32_t format);
     bool w4_facts(ID3D11DeviceContext* context, const PsInfo& info, int eye, W4DrawFacts& d);
     void w4_chain_reset(int eye);
+    void w4_draw_after(ID3D11DeviceContext* context, const SqvfrDrawCall* call);  // a post draw: W4's recognition
     void w4_prove(uint64_t sig, bool known, bool ok, const W3Measure& m);
     bool w4_wants_check() const;
     // w2_atlas's part: view `v`'s focus picture from eye `e`'s replay into W2's focus final (true), or not this frame.
@@ -1390,6 +1391,9 @@ private:
     uint64_t fgenAskFrame_ = UINT64_MAX, fgenRefusedFrame_ = UINT64_MAX, fgenRefusedCounted_ = UINT64_MAX;
     bool fgenAskFresh0_ = false;
     uint64_t fgenPrimed_ = UINT64_MAX;  // the check's first frame (its luminance kept)
+    float fgenPrimedJitter_[2] = {};    // 0.9.12: the jitter eye 0 was drawn with on that frame (pixels)
+    uint64_t fgenJitteredChecks_ = 0;   // 0.9.12: checks whose two frames were drawn with different jitters
+    double fgenJitterShiftMax_ = 0;     // ... the largest shift taken out (pixels)
     struct FgenFitRead {
         ID3D11Texture2D* staging = nullptr;
         uint64_t frame = 0;
@@ -1461,10 +1465,18 @@ private:
     void up_hw_resolve(ID3D11DeviceContext* context, int e);  // the post's first draw after a ResolveSubresource
     void up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT rtvFormat,
                          const char* where);
-    // w4_after_tone: the focus view's resolve replayed (`colour`, at the render size) upscaled into `out` (the focus
-    // view's size); false: W4's replay as before.
+    // 0.9.12: the focus view's colour made and upscaled every frame at its eye's resolve, whatever W4 does after it:
+    // the game's resolve replayed by W4 over the focus view where W4 saw it this frame, else W2's own box resolve of the
+    // room; upscaled into upFocusOut_[e] (FP16, the focus view's size), which W4's replay and W3's transfer both read.
     bool up_focus_wanted(int e) const;
-    bool up_focus_evaluate(ID3D11DeviceContext* context, int e, W4Img& colour, W4Img& out, uint32_t fw, uint32_t fh);
+    void up_focus_frame(ID3D11DeviceContext* context, int e);
+    bool up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D* colour, ID3D11ShaderResourceView* src,
+                           DXGI_FORMAT format, const std::string& source, W4Img& out);
+    bool up_focus_ready(int e, uint64_t frame) const;
+    // The transfer's focus colour for eye e's snapshot of `frame`: the upscaled image, or the room's drawn-smaller
+    // colour stretched to the focus view's size (recorded on `d`); null: W2's snapshot as it is.
+    ID3D11ShaderResourceView* up_focus_picture(ID3D11DeviceContext* d, int e, uint32_t fw, uint32_t fh, uint64_t frame);
+    void up_stretch(ID3D11DeviceContext* d, ID3D11ShaderResourceView* src, W4Img& out);
     bool up_tools();
     bool up_grid(ID3D11DeviceContext* context, ID3D11Texture2D* colour, ID3D11ShaderResourceView* motion,
                  ID3D11Texture2D*& staging, bool out);
@@ -1516,7 +1528,11 @@ private:
     int upDepthEye_ = -1;
     bool upInputsSaid_[4] = {};
     std::string upInputsKey_[4];
-    W4Img upFocusOut_;
+    W4Img upFocusOut_[2];                                  // per tracker eye (0.9.12: the transfer reads it too)
+    uint64_t upFocusFrame_[2] = {UINT64_MAX, UINT64_MAX};  // the frame upFocusOut_[e] was made in
+    uint64_t upFocusStretched_ =
+        0;                          // transfer frames whose drawn-smaller focus view was only stretched (not evaluated)
+    std::string upFocusSource_[2];  // the last source said, per eye
     bool w4TypedResolve_ = false;           // w4_replay makes the resolve's image in its typed (RTV) format
     ID3D11Texture2D* upEyeCopy_ = nullptr;  // a typeless eye target's typed copy (evaluated in place, copied back)
     uint32_t upEyeCopyW_ = 0, upEyeCopyH_ = 0;
@@ -1545,12 +1561,21 @@ private:
         ID3D11Texture2D* in = nullptr;
         ID3D11Texture2D* out = nullptr;
         uint64_t frame = 0;
+        uint64_t sessionFrame = 0;  // 0.9.12: the session's frame it was taken in (the selftest window's trigger)
         bool selftest = false;
     };
     std::vector<UpGridRead> upGridReads_;
+    UpSelftestWindow upSelftest_;  // 0.9.12: the steady control's window, started at the session's first still moment
     std::vector<std::vector<float>> upGridPrev_;  // the frame before's grid (in, out, v) when its pair is pending
     uint64_t upGridPrevFrame_ = UINT64_MAX;
     bool upGridPrevSelftest_ = false;
+    uint64_t upGridPrevSession_ = 0;
+    // 0.9.12: whether any of the next `frames` scene frames falls in the cost's quiet window.
+    bool cost_window_within(uint64_t frames) const {
+        for (uint64_t k = 1; k <= frames; ++k)
+            if (costWindow_.contains(counts_.sceneFrames + k)) return true;
+        return false;
+    }
     struct UpTiming {
         ID3D11Query* disjoint = nullptr;
         ID3D11Query* ts[2] = {};
@@ -1577,29 +1602,31 @@ private:
     int carsFrameNo_ = -1;                // which (kCarsAt's index), its pair's second frame +100
     std::vector<CarsDraw> carsDraws_[2];  // this census frame's scene draws, eye 0 and eye 1
     std::vector<CarsDraw> carsFirst_;     // the pair's first frame's eye 0 draws
-    std::vector<uint64_t> carsCopyKeys_;  // the groups copied on the pair's first frame (the second copies the same)
     int64_t carsQpc_[2] = {};             // the pair's frames' starts
     uint64_t carsSceneFrame_ = 0;
-    struct CarsSeen {
-        std::vector<CarsObject> objects;
-        int frameNo = -1;
-        int pending = 0;
-    } carsSeen_;
     void cars_lines(int frameNo, bool second);
     std::unordered_map<const void*, uint32_t> carsMaps_;  // per buffer: Maps this frame (census frames only)
-    struct CarsCopy {
+    // 0.9.12: each census frame's copy (cbCamera at 0, every eye 0 scene draw's cbPerObject after it), read back
+    // without waiting; the pair classed once both came back (mod_cars_logic.h cars_pair).
+    struct CarsFrameCopy {
         ID3D11Buffer* staging = nullptr;
         uint64_t frame = 0;
-        int frameNo = 0;
-        uint64_t group = 0;  // the group's identity it belongs to
-        uint32_t bytes = 0;
-    };
-    std::vector<CarsCopy> carsCopies_;
-    ID3D11Buffer* carsCam_ = nullptr;  // cbCamera's GPU copy on a census frame (eye 0)
-    ID3D11Buffer* carsCamStaging_ = nullptr;
-    uint64_t carsCamFrame_ = UINT64_MAX;
-    double carsCpuMs_ = 0;
-    uint64_t carsCpuFrames_ = 0;
+        uint32_t n = 0;       // draws copied
+        bool cam = false;     // cbCamera copied
+        bool capHit = false;  // more draws with a per-object buffer than kCarsWorldMax
+        bool done = false;    // read back (or given up)
+        bool ok = false;      // read back
+        std::vector<CarsWorld> worlds;
+        float camPos[3] = {};
+    } carsCopy_[2];
+    CarsPairIn carsPair_;  // the pair waiting for its copies
+    bool carsPairWaiting_ = false;
+    int carsPairNo_ = -1;                // its census number (0-3 fixed, 4 + the extra)
+    uint32_t carsPairsTaken_ = 0;        // pairs started this session
+    uint64_t carsExtraAt_ = UINT64_MAX;  // the extra pair's first scene frame
+    CarsMotionTally carsMotion_;
+    void cars_pair_lines(int no, const CarsPairIn& in, const CarsPairOut& o);
+    void cars_copy_drop();
 };
 
 }  // namespace acmod

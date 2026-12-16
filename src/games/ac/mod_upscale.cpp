@@ -8,8 +8,9 @@
 //    before the post's next draw; the result written back into that target (in place: the service may write over its
 //    colour), so every post pass the game runs reads it whatever the post's settings. A typeless target goes through a
 //    typed copy of the mod's and back.
-//  - the focus view's colour: W4's replay of that resolve over the focus view in the room (at the render size), upscaled
-//    into an image of W4's at the focus view's size that the rest of W4's replay reads.
+//  - the focus view's colour (0.9.12): at the eye's resolve, every frame, the game's resolve as W4 recorded it replayed
+//    over the focus view in the room (else W2's own box resolve of it), at the render size, upscaled into an FP16 image
+//    at the focus view's size that both W4's replay and W3's transfer read (up_focus_frame).
 //  - depth: the sample-0 copy frame generation's inputs make (one R32_FLOAT texture over the eye and its focus view).
 //  - vectors: the helper's, purpose UPSCALER, for the four views each frame (mod_fgen.cpp calls them after the depth copy).
 #include "mod_w0.h"
@@ -127,8 +128,11 @@ void W0::up_session_start() {
     }
     for (auto& p : upCall_)
         for (UpCall& c : p) c = UpCall();
+    upFocusStretched_ = 0;
     for (int e = 0; e < 2; ++e) {
         upFocusScale_[e] = 1;
+        upFocusFrame_[e] = UINT64_MAX;
+        upFocusSource_[e].clear();
         upEyeDone_[e] = false;
         upEyeFrame_[e] = upHwFrame_[e] = UINT64_MAX;
         upHwTarget_[e] = nullptr;
@@ -139,6 +143,7 @@ void W0::up_session_start() {
     upSwT_ = UpSwitchTally();
     upIn_ = UpInputsGate();
     upSteady_ = upSteadyCtl_ = UpSteadyTally();
+    upSelftest_ = UpSelftestWindow();
     upGridPrev_.clear();
     upGridPrevFrame_ = UINT64_MAX;
     upMs_ = 0;
@@ -152,16 +157,21 @@ void W0::up_session_start() {
     }
     up_log(printf_string(
         "ac upscale: on (ac_upscale 1, session %u): the four views handed to the core's upscaler service once the "
-        "eyes' scene is seen (MSAA wanted): the eyes' resolved scene (DLAA), the focus views' W4 resolve replay (DLAA, "
-        "or super resolution drawn smaller); jitter through the located FOV, vectors by the helper (UPSCALER, head box "
+        "eyes' scene is seen (MSAA wanted): the eyes' resolved scene (DLAA), the focus views' colour at each eye's "
+        "resolve every frame (the game's resolve replayed over the room, else the mod's box resolve; DLAA, or super "
+        "resolution drawn smaller), read by W4's replay and W3's transfer alike; jitter through the located FOV, "
+        "vectors by the helper (UPSCALER, head box "
         "%s, the head's motion left in); mip bias not applied (the mod hooks no sampler state)%s",
         sessions_, fgen_box_text(fgenSettings_.box).c_str(),
-        upSettings_.selftest ? printf_string("; ac_upscale_selftest 1: the jitter handed to the service negated over "
-                                             "session frames %llu..%llu (the dlss-steady control)",
-                                             static_cast<unsigned long long>(kUpSelftestFrom),
-                                             static_cast<unsigned long long>(kUpSelftestFrom + kUpSelftestFrames - 1))
-                                   .c_str()
-                             : ""));
+        upSettings_.selftest
+            ? printf_string("; ac_upscale_selftest 1: the jitter handed to the service negated over %llu frames, once, "
+                            "from the first still moment after session frame %llu (a steady pair with %llu still "
+                            "texels or more: the dlss-steady control)",
+                            static_cast<unsigned long long>(kUpSelftestFrames),
+                            static_cast<unsigned long long>(kUpSelftestAfter),
+                            static_cast<unsigned long long>(kUpSelftestStill))
+                  .c_str()
+            : ""));
 }
 
 void W0::up_session_end() {
@@ -172,13 +182,15 @@ void W0::up_session_end() {
         if (here) sqvfr::upscale_stop(host_, context_);
         up_log(printf_string(
             "ac upscale: session %u ends: view 0 %llu/%llu/%llu, view 1 %llu/%llu/%llu, view 2 %llu/%llu/%llu, view 3 "
-            "%llu/%llu/%llu (evaluated/failed/refused); %s",
+            "%llu/%llu/%llu (evaluated/failed/refused); focus pictures of W3's transfer only stretched (a focus view "
+            "drawn smaller, not evaluated that frame) %llu; %s",
             sessions_, static_cast<unsigned long long>(upT_[0].evals), static_cast<unsigned long long>(upT_[0].failed),
             static_cast<unsigned long long>(upT_[0].refused), static_cast<unsigned long long>(upT_[1].evals),
             static_cast<unsigned long long>(upT_[1].failed), static_cast<unsigned long long>(upT_[1].refused),
             static_cast<unsigned long long>(upT_[2].evals), static_cast<unsigned long long>(upT_[2].failed),
             static_cast<unsigned long long>(upT_[2].refused), static_cast<unsigned long long>(upT_[3].evals),
             static_cast<unsigned long long>(upT_[3].failed), static_cast<unsigned long long>(upT_[3].refused),
+            static_cast<unsigned long long>(upFocusStretched_),
             here ? "upscale_stop called" : "upscale_stop left to the core's session end (not the drawing thread)"));
     }
     upStarted_ = false;
@@ -196,10 +208,12 @@ void W0::up_session_end() {
     }
     upTimings_.clear();
     upTiming_ = nullptr;
-    for (ID3D11ShaderResourceView*& v : upFocusOut_.srv) drop(v);
-    drop(upFocusOut_.rtv);
-    drop(upFocusOut_.tex);
-    upFocusOut_ = W4Img();
+    for (W4Img& img : upFocusOut_) {
+        for (ID3D11ShaderResourceView*& v : img.srv) drop(v);
+        drop(img.rtv);
+        drop(img.tex);
+        img = W4Img();
+    }
     drop(upEyeCopy_);
     upEyeCopyW_ = upEyeCopyH_ = 0;
     drop(upGridPs_);
@@ -313,15 +327,12 @@ void W0::up_frame_begin(ID3D11DeviceContext* context) {
         }
         if (v >= 2 && st.on) upModes_.add(st.upscaler, st.renderScale);
     }
-    // A focus view drawn smaller only where W4 replayed its eye's post the frame before (its upscale is part of W4's
-    // replay; elsewhere the view stays at its size, shown as drawn).
+    // A focus view drawn smaller whenever the service asks it (0.9.12: W4's replay and W3's transfer both read the
+    // focus colour upscaled at the eye's resolve, or stretched where it wasn't).
     for (int e = 0; e < 2; ++e) {
         const int v = w2ViewOfEye_[e];
         const SqvfrUpscaleState& st = upView_[2 + (v & 1)].st;
-        upFocusScale_[e] = st.on && st.renderScale > 0 && st.renderScale < 1 && w4Settings_.on && w4Live_.load() &&
-                                   w4Done_[e] != UINT64_MAX && w4Done_[e] + 1 == current_
-                               ? st.renderScale
-                               : 1.0;
+        upFocusScale_[e] = st.on && st.renderScale > 0 && st.renderScale < 1 ? st.renderScale : 1.0;
     }
     if (settings_.checks && !quiet_ && current_ % kUpCheckEvery == 0 && upTimings_.size() < 4) {
         UpTiming t;
@@ -355,7 +366,7 @@ void W0::up_eye_start(int e) {
         u.j[0] = u.jitterOn ? upLocate_.j[v][0] : 0.0f;
         u.j[1] = u.jitterOn ? upLocate_.j[v][1] : 0.0f;
     }
-    const bool selftest = up_selftest_frame(upSettings_.selftest, upSessionFrames_);
+    const bool selftest = up_selftest_frame(upSelftest_, upSettings_.selftest, upSessionFrames_);
     u.handed[0] = selftest ? -u.j[0] : u.j[0];
     u.handed[1] = selftest ? -u.j[1] : u.j[1];
     up_clip_shift(u.j[0], u.j[1], W, H, u.clip[0], u.clip[1]);
@@ -483,6 +494,7 @@ void W0::up_post_draw(ID3D11DeviceContext* context) {
         up_eye_evaluate(context, e, res, rd.Format,
                         "after the game's resolve draw (the post's draw reading the eye's "
                         "multisampled scene colour), before the post's next draw");
+        up_focus_frame(context, e);
     }
     drop(res);
 }
@@ -494,6 +506,7 @@ void W0::up_hw_resolve(ID3D11DeviceContext* context, int e) {
     upEyeFrame_[e] = current_;
     up_eye_evaluate(context, e, static_cast<ID3D11Resource*>(upHwTarget_[e]), upHwFormat_[e],
                     "after the game's ResolveSubresource of the eye's scene colour, at its post's first draw");
+    up_focus_frame(context, e);
 }
 
 void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT rtvFormat,
@@ -555,7 +568,7 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
         colour = upEyeCopy_;
     }
     const bool check = settings_.checks && !quiet_ && e == 0 && up_tools();
-    const bool selftest = up_selftest_frame(upSettings_.selftest, upSessionFrames_);
+    const bool selftest = up_selftest_frame(upSelftest_, upSettings_.selftest, upSessionFrames_);
     const bool steadyFrame = check && (current_ % kUpCheckEvery <= 1 || selftest) && upGridReads_.size() < kUpReadsMax;
     UpGridRead gr;
     if (steadyFrame && !up_grid(context, colour, static_cast<ID3D11ShaderResourceView*>(u.out.motion), gr.in, false))
@@ -601,6 +614,7 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
     }
     if (gr.in && ok && up_grid(context, colour, static_cast<ID3D11ShaderResourceView*>(u.out.motion), gr.out, true)) {
         gr.frame = current_;
+        gr.sessionFrame = upSessionFrames_;
         gr.selftest = selftest;
         upGridReads_.push_back(gr);
     } else {
@@ -639,42 +653,108 @@ bool W0::up_focus_wanted(int e) const {
     return f.st.on && f.frame == current_;
 }
 
-// W4's replay of the eye's resolve over the focus view (`colour`, the render size) through the service into `out` (the
-// focus view's size, already made by the caller); answered 0: copied as it is, or stretched when drawn smaller.
-bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, W4Img& colour, W4Img& out, uint32_t fw, uint32_t fh) {
+bool W0::up_focus_ready(int e, uint64_t frame) const {
+    return e >= 0 && e <= 1 && upFocusFrame_[e] == frame && frame != UINT64_MAX && upFocusOut_[e].tex;
+}
+
+// At the eye's resolve (after its own evaluation), every frame the service is on for its focus view, whatever W4 makes of
+// the post after it: the focus view's single-sample linear HDR colour at its render size, upscaled into upFocusOut_[e]
+// at the focus view's size. The colour: the game's resolve as W4 recorded it this frame, replayed over the focus view in
+// the room (its pixel-position twin, or W4's box average for a ResolveSubresource: the game's own rule); else W2's own
+// box average of the room's samples (its snapshot at the scene's end: exact for a ResolveSubresource, a plain average
+// where the game's resolve draw weights its samples otherwise).
+void W0::up_focus_frame(ID3D11DeviceContext* context, int e) {
+    if (!up_focus_wanted(e) || upFocusFrame_[e] == current_ || w1OffFrame_) return;
+    const W2Eye& g = w2Frame_[e];
+    if (!g.valid || !g.fw || !g.fh) return;
+    const uint32_t rw = static_cast<uint32_t>(g.fv.w), rh = static_cast<uint32_t>(g.fv.h);
+    const int R = static_cast<int>(W4Role::Resolve);
+    const W4Pass& p = w4Pass_[R];
+    ID3D11Texture2D* colour = nullptr;
+    ID3D11ShaderResourceView* src = nullptr;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    std::string source;
+    const bool gameResolve = w4Settings_.on && w4Live_.load() && p.seen && p.eye == e && p.frame == current_ &&
+                             w4Chain_.linked[R] && (p.twin || p.box) && w4_tools();
+    if (gameResolve) {
+        const float W = static_cast<float>(offeredW_.load()), H = static_cast<float>(offeredH_.load());
+        W4Geometry rg;
+        rg.eyeUv[0] = g.f.x / W;
+        rg.eyeUv[1] = g.f.y / H;
+        rg.eyeUv[2] = g.f.w / W;
+        rg.eyeUv[3] = g.f.h / H;
+        rg.w = rw;
+        rg.h = rh;
+        rg.msOffset[0] = g.fv.x;
+        rg.msOffset[1] = g.fv.y;
+        w4TypedResolve_ = true;
+        bool ok = w4_replay(W4Role::Resolve, p, rg, nullptr, w4Img_[R], -1);
+        w4TypedResolve_ = false;
+        ID3D11CommandList* list = nullptr;
+        ok = SUCCEEDED(deferred_->FinishCommandList(FALSE, &list)) && list && ok;
+        if (list) {
+            if (ok) context->ExecuteCommandList(list, TRUE);
+            list->Release();
+        }
+        if (ok) {
+            colour = w4Img_[R].tex;
+            format = w4Img_[R].format;
+            src = w4_view(w4Img_[R], format);
+            source = p.box ? "the game's ResolveSubresource replayed by W4 (a box average)"
+                           : "the game's resolve draw replayed by W4 (its pixel-position twin)";
+        }
+    }
+    const W2Tex& snap = w2FocusPre_[e];
+    if (!src && w2Snap_[e].done && w2Snap_[e].frame == current_ && snap.tex && snap.w == rw && snap.h == rh) {
+        colour = snap.tex;
+        src = snap.srv;
+        format = snap.format;
+        source = "W2's own box average of the room's samples (the game's resolve not seen by W4 this frame)";
+    }
+    if (!src || !colour) return;
+    if (!w4_image(upFocusOut_[e], g.fw, g.fh, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT)) return;
+    if (up_focus_evaluate(
+            context, e, colour, src, format,
+            printf_string("%s over the focus view in the room at %.0f,%.0f", source.c_str(), g.fv.x, g.fv.y),
+            upFocusOut_[e]))
+        upFocusFrame_[e] = current_;
+}
+
+// The focus colour (`colour` at the render size, `src` its view) through the service into `out` (the focus view's size,
+// FP16); answered 0: stretched (bilinear) over the focus view's size, the view shown as drawn.
+bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D* colour, ID3D11ShaderResourceView* src,
+                           DXGI_FORMAT format, const std::string& source, W4Img& out) {
     const W2Eye& g = w2Frame_[e];
     const int v = 2 + (g.view & 1);
     UpView& u = upView_[v];
-    if (!colour.tex || !out.tex) return false;
+    const uint32_t fw = out.w, fh = out.h;
+    if (!colour || !out.tex) return false;
     ++upT_[v].asked;
     const bool depthOk = upDepthFrame_ == current_ && upDepthEye_ == e && fgenDepth_;
     const bool vectorsOk = u.vectorsFrame == current_ && u.out.motionTexture;
-    const std::string key = printf_string("%ux%u>%ux%u/%u/%d", u.rw, u.rh, fw, fh, static_cast<unsigned>(colour.format),
-                                          depthOk && vectorsOk ? 1 : 0);
+    const std::string key = printf_string("%ux%u>%ux%u/%u/%d/%s", u.rw, u.rh, fw, fh, static_cast<unsigned>(format),
+                                          depthOk && vectorsOk ? 1 : 0, source.substr(0, 24).c_str());
     if (key != upInputsKey_[v]) {
         upInputsKey_[v] = key;
         up_log(printf_string(
             "ac upscale: inputs (session %u, frame %llu, eye %d's focus view = view %d): colour %ux%u format %u x1 "
-            "(W4's "
-            "replay of the eye's resolve over the focus view in the room at %.0f,%.0f, after the eye's tone pass), "
-            "output "
-            "%ux%u (W4's own image the rest of its replay reads), depth at %.0f,%.0f of the mod's copy %s, vectors "
-            "%ux%u "
-            "(UPSCALER) %s; jitter %.4f,%.4f px: the eye's clip shift %.6f,%.6f through the remap's a %.5f c %.5f, its "
-            "offsets moved by %.6f, %.6f (b %.5f -> %.5f, d %.5f -> %.5f)",
-            sessions_, static_cast<unsigned long long>(current_), e, v, u.rw, u.rh,
-            static_cast<unsigned>(colour.format), g.fv.x, g.fv.y, fw, fh, g.fv.x, g.fv.y,
-            depthOk ? "made this frame" : "NOT made this frame", u.out.width, u.out.height,
-            vectorsOk ? "made this frame" : "NOT made this frame", u.j[0], u.j[1], u.clip[0], u.clip[1], g.remap0[0],
-            g.remap0[2], g.remap[1] - g.remap0[1], g.remap[3] - g.remap0[3], g.remap0[1], g.remap[1], g.remap0[3],
-            g.remap[3]));
+            "(%s, "
+            "at the eye's resolve: evaluated every frame whatever W4 replays after it), output %ux%u FP16 (the "
+            "focus colour W4's replay and W3's transfer both read), depth at %.0f,%.0f of the mod's copy %s, vectors "
+            "%ux%u (UPSCALER) %s; jitter %.4f,%.4f px: the eye's clip shift %.6f,%.6f through the remap's a %.5f c "
+            "%.5f, its offsets moved by %.6f, %.6f (b %.5f -> %.5f, d %.5f -> %.5f)",
+            sessions_, static_cast<unsigned long long>(current_), e, v, u.rw, u.rh, static_cast<unsigned>(format),
+            source.c_str(), fw, fh, g.fv.x, g.fv.y, depthOk ? "made this frame" : "NOT made this frame", u.out.width,
+            u.out.height, vectorsOk ? "made this frame" : "NOT made this frame", u.j[0], u.j[1], u.clip[0], u.clip[1],
+            g.remap0[0], g.remap0[2], g.remap[1] - g.remap0[1], g.remap[3] - g.remap0[3], g.remap0[1], g.remap[1],
+            g.remap0[3], g.remap[3]));
     }
     bool ok = false;
     if (depthOk && vectorsOk) {
         SqvfrUpscaleView in = sqvfr::sized<SqvfrUpscaleView>();
         in.api = 0;
         in.view = v;
-        in.colour = colour.tex;
+        in.colour = colour;
         in.colourRect[2] = static_cast<int32_t>(u.rw);
         in.colourRect[3] = static_cast<int32_t>(u.rh);
         in.depth = fgenDepth_;
@@ -713,15 +793,19 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, W4Img& colour, W
                 v, static_cast<unsigned long long>(u.zero),
                 u.rw < fw || u.rh < fh ? ", stretched from its render size" : ""));
     }
-    // As drawn: the same size copied, a smaller one stretched (bilinear) over the focus view's size.
-    if (u.rw == fw && u.rh == fh && colour.w == fw && colour.h == fh) {
-        context->CopyResource(out.tex, colour.tex);
-        return true;
-    }
-    ID3D11ShaderResourceView* src = w4_view(colour, colour.format);
+    // As drawn: stretched (bilinear; texel for texel at the same size) over the focus view's size.
     if (!src || !out.rtv || !up_tools()) return false;
-    ID3D11DeviceContext* d = deferred_;
-    const float k[4] = {static_cast<float>(fw), static_cast<float>(fh), 0, 0};
+    up_stretch(deferred_, src, out);
+    ID3D11CommandList* list = nullptr;
+    if (FAILED(deferred_->FinishCommandList(FALSE, &list)) || !list) return false;
+    context->ExecuteCommandList(list, TRUE);
+    list->Release();
+    return true;
+}
+
+// `src` over the whole of `out` (bilinear), recorded on `d` (a deferred context: the caller finishes it).
+void W0::up_stretch(ID3D11DeviceContext* d, ID3D11ShaderResourceView* src, W4Img& out) {
+    const float k[4] = {static_cast<float>(out.w), static_cast<float>(out.h), 0, 0};
     d->UpdateSubresource(upCb_, 0, nullptr, k, 0, 0);
     d->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     d->IASetInputLayout(nullptr);
@@ -730,18 +814,34 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, W4Img& colour, W
     d->PSSetConstantBuffers(0, 1, &upCb_);
     d->PSSetSamplers(0, 1, &upSampler_);
     d->PSSetShaderResources(0, 1, &src);
-    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(fw), static_cast<float>(fh), 0, 1};
+    d->RSSetState(nullptr);
+    d->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    d->OMSetDepthStencilState(nullptr, 0);
+    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(out.w), static_cast<float>(out.h), 0, 1};
     d->RSSetViewports(1, &vp);
     d->OMSetRenderTargets(1, &out.rtv, nullptr);
     d->Draw(3, 0);
     ID3D11ShaderResourceView* none = nullptr;
     d->PSSetShaderResources(0, 1, &none);
     d->OMSetRenderTargets(0, nullptr, nullptr);
-    ID3D11CommandList* list = nullptr;
-    if (FAILED(d->FinishCommandList(FALSE, &list)) || !list) return false;
-    context->ExecuteCommandList(list, TRUE);
-    list->Release();
-    return true;
+}
+
+// W3's transfer (w2_atlas, on its deferred context `d`): the focus colour of eye e's snapshot frame at fw x fh. The
+// upscaled one when made that frame; a focus view drawn smaller but not evaluated: the room's colour stretched (never the
+// room read past its drawn rectangle); null: W2's snapshot as it is (the focus view drawn at its size).
+ID3D11ShaderResourceView* W0::up_focus_picture(ID3D11DeviceContext* d, int e, uint32_t fw, uint32_t fh,
+                                               uint64_t frame) {
+    if (e < 0 || e > 1) return nullptr;
+    W4Img& out = upFocusOut_[e];
+    if (up_focus_ready(e, frame) && out.w == fw && out.h == fh) return w4_view(out, out.format);
+    const W2Tex& snap = w2FocusPre_[e];
+    if (!snap.srv || (snap.w == fw && snap.h == fh) || !up_tools() ||
+        !w4_image(out, fw, fh, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT))
+        return nullptr;
+    up_stretch(d, snap.srv, out);
+    upFocusFrame_[e] = UINT64_MAX;  // (not an evaluation: W4 doesn't take it)
+    ++upFocusStretched_;
+    return w4_view(out, out.format);
 }
 
 // A grid of the eye's luminance and its vectors' length (kUpGridX x kUpGridY over the eye) into a staging copy.
@@ -850,8 +950,9 @@ void W0::up_read(ID3D11DeviceContext* context) {
                 upGridPrevSelftest_ == it->selftest) {
                 UpSteadyTally& t = it->selftest ? upSteadyCtl_ : upSteady_;
                 ++t.pairs;
+                std::vector<UpSteadyTexel> texels(kUpGridX * kUpGridY);
                 for (uint32_t i = 0; i < kUpGridX * kUpGridY; ++i) {
-                    UpSteadyTexel x;
+                    UpSteadyTexel& x = texels[i];
                     x.inA = upGridPrev_[0][i * 4];
                     x.outA = upGridPrev_[1][i * 4];
                     x.vA = std::max(upGridPrev_[0][i * 4 + 1], upGridPrev_[1][i * 4 + 1]);
@@ -860,9 +961,29 @@ void W0::up_read(ID3D11DeviceContext* context) {
                     x.vB = std::max(grid[0][i * 4 + 1], grid[1][i * 4 + 1]);
                     up_steady_add(t, x);
                 }
+                // 0.9.12: the selftest's window starts at the first still pair after kUpSelftestAfter (not over the
+                // cost window: its frames grid every frame).
+                if (!it->selftest && upSettings_.selftest && upSelftest_.from == UINT64_MAX &&
+                    !cost_window_within(kUpSelftestFrames + 1)) {
+                    const uint64_t still = up_steady_still(texels);
+                    if (up_selftest_arm(upSelftest_, true, upGridPrevSession_, still, upSessionFrames_))
+                        up_log(printf_string(
+                            "ac upscale: dlss-steady control window started (session %u, frame %llu, session frame "
+                            "%llu): the steady pair of session frames %llu/%llu came back with %llu still texels of "
+                            "%u (%llu needed): the jitter handed to the service negated over session frames "
+                            "%llu..%llu, each frame's grid read",
+                            sessions_, static_cast<unsigned long long>(current_),
+                            static_cast<unsigned long long>(upSessionFrames_),
+                            static_cast<unsigned long long>(upGridPrevSession_),
+                            static_cast<unsigned long long>(it->sessionFrame), static_cast<unsigned long long>(still),
+                            kUpGridX * kUpGridY, static_cast<unsigned long long>(kUpSelftestStill),
+                            static_cast<unsigned long long>(upSelftest_.from),
+                            static_cast<unsigned long long>(upSelftest_.from + kUpSelftestFrames - 1)));
+                }
             }
             upGridPrev_ = {grid[0], grid[1]};
             upGridPrevFrame_ = it->frame;
+            upGridPrevSession_ = it->sessionFrame;
             upGridPrevSelftest_ = it->selftest;
         }
         drop(it->in);
@@ -930,7 +1051,7 @@ void W0::up_gate_lines() {
     up_log(up_gate_fsr(upT_, live, pass) + printf_string(" [session %u]", sessions_));
     up_log(up_gate_switch(upSwT_, live, pass) + printf_string(" [session %u]", sessions_));
     up_log(up_gate_steady(upSteady_, live, pass) + printf_string(" [session %u]", sessions_));
-    up_log(up_gate_steady_control(upSteadyCtl_, upSettings_.selftest, pass));
+    up_log(up_gate_steady_control(upSteadyCtl_, upSettings_.selftest, upSelftest_, pass));
 }
 
 }  // namespace acmod

@@ -131,6 +131,8 @@ void W0::fgen_session_start() {
     fgenAskFrame_ = fgenRefusedFrame_ = fgenRefusedCounted_ = UINT64_MAX;
     fgenAskFresh0_ = false;
     fgenPrimed_ = UINT64_MAX;
+    fgenJitteredChecks_ = 0;
+    fgenJitterShiftMax_ = 0;
     for (FgenFitRead& r : fgenFitReads_)
         drop(r.staging);
     fgenFitReads_.clear();
@@ -477,8 +479,18 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
         fgenPrimed_ = UINT64_MAX;
         return;
     }
+    // 0.9.12: the jitter eye 0 was drawn with this frame (the upscaler's; 0, 0 without it).
+    const bool jittered = upStarted_ && upView_[v].frame == current_;
+    const float jitterNow[2] = {jittered ? upView_[v].j[0] : 0.0f, jittered ? upView_[v].j[1] : 0.0f};
     if (measure) {
         fgenPrimed_ = UINT64_MAX;
+        // The two pictures' sub-pixel offsets differ by the jitters: every fetch of the frame before moves by it.
+        const float shift[2] = {fgenPrimedJitter_[0] - jitterNow[0], fgenPrimedJitter_[1] - jitterNow[1]};
+        if (shift[0] != 0 || shift[1] != 0) {
+            ++fgenJitteredChecks_;
+            fgenJitterShiftMax_ =
+                std::max<double>(fgenJitterShiftMax_, std::max(std::fabs(shift[0]), std::fabs(shift[1])));
+        }
         const uint32_t sx = std::max(1u, W / kFgenGridX), sy = std::max(1u, H / kFgenGridY);
         FgenFitRead r;
         r.gx = std::min(kFgenGridX, W);
@@ -511,7 +523,8 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
         r.staging = fgenDraw_.fit(
             context, colour, fgenLumaSrv_, static_cast<ID3D11ShaderResourceView*>(fgenCheckOut_.motion),
             static_cast<ID3D11ShaderResourceView*>(fgenCheckOut_.depth), r.gx, r.gy, r.x0, r.y0, sx, sy, W, H,
-            uiDrawnFrame_[e] == current_ ? uiCovSrv_[e] : nullptr, &alt);  // (0.9.9: texels under the HUD not judged)
+            uiDrawnFrame_[e] == current_ ? uiCovSrv_[e] : nullptr, &alt,  // (0.9.9: texels under the HUD not judged)
+            shift);
         if (r.staging) {
             fgenFitReads_.push_back(r);
             ++fgenGate_.fit.checks;
@@ -521,6 +534,8 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
         const int32_t eye[4] = {0, 0, static_cast<int32_t>(W), static_cast<int32_t>(H)};
         if (fgenDraw_.luma_copy(context, colour, fgenLumaRtv_, eye)) {
             fgenPrimed_ = current_;
+            fgenPrimedJitter_[0] = jitterNow[0];
+            fgenPrimedJitter_[1] = jitterNow[1];
             // 0.9.10: this frame's camera kept for the misses' world vector (the helper keeps its own the same way).
             if (!fgenCamBefore_) {
                 const D3D11_BUFFER_DESC bd = {kCameraBytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
@@ -610,6 +625,14 @@ void W0::fgen_gate_lines() {
     bool pass = false;
     fgen_log(fgen_gate_vectors(g, pass) + printf_string(" [session %u]", sessions_));
     fgen_log(fgen_gate_vectors_control(g, pass));
+    // 0.9.12: the check while jittering (the upscaler's): its two frames' jitters taken out of the comparison.
+    fgen_log(printf_string(
+        "ac framegen: fg-vectors check jitter (session %u): %llu of %llu checks had their two frames drawn with "
+        "different jitters (the upscaler's); every fetch of the frame before moved by the difference (largest %.3f "
+        "px): "
+        "the vectors carry no jitter",
+        sessions_, static_cast<unsigned long long>(fgenJitteredChecks_),
+        static_cast<unsigned long long>(fgenGate_.fit.checks), fgenJitterShiftMax_));
     fgen_log(fgen_gate_on(fgenAsks_, g.live, pass));
     FgenUiGate ui = uiGate_;
     ui.on = g.live && fgenSettings_.uiMask;

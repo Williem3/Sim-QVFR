@@ -11,6 +11,7 @@
 //  - two HUD shaders alternating: both found every frame;
 //  - the cars census: two cars of one model sharing vertex buffers (ambiguous), parts drawn in another order the next
 //    frame (the mesh follows them, the order doesn't), the player's car told from another by distance and speed.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -259,9 +260,60 @@ void gates() {
     }
     up_gate_steady(st, true, pass);
     bool failed = false;
-    const std::string sc = up_gate_steady_control(neg, true, failed);
+    UpSelftestWindow ran;
+    ran.from = 1234;
+    const std::string sc = up_gate_steady_control(neg, true, ran, failed);
     check(pass && st.texels == 400, "dlss-steady PASS where the output is steadier; moving texels left out");
-    check(failed, ("dlss-steady control FAIL as it must: " + sc).c_str());
+    check(failed && sc.find("window from session frame 1234") != std::string::npos,
+          ("dlss-steady control FAIL as it must: " + sc).c_str());
+    // 0.9.12, the control's window: started by the first still pair after session frame 300, once.
+    {
+        UpSelftestWindow w;
+        bool armed = up_selftest_arm(w, true, 120, 700, 122);     // still, but before frame 300 (the car on the grid?)
+        armed = armed || up_selftest_arm(w, true, 360, 40, 362);  // after 300, moving
+        const bool firstStill = up_selftest_arm(w, true, 396, 520, 399);
+        const bool again = up_selftest_arm(w, true, 432, 700, 435);
+        UpSelftestWindow off;
+        const bool offArmed = up_selftest_arm(off, false, 400, 700, 402);
+        check(!armed && firstStill && !again && !offArmed && w.from == 400 && w.triggerPair == 396 &&
+                  w.triggerStill == 520 && up_selftest_frame(w, true, 400) && up_selftest_frame(w, true, 459) &&
+                  !up_selftest_frame(w, true, 460) && !up_selftest_frame(w, true, 399) &&
+                  !up_selftest_frame(w, false, 420),
+              "the steady control's window: not before session frame 300, not on a moving pair, from the frame after "
+              "the first still pair for 60 frames, once; not without ac_upscale_selftest");
+        // A session that never offered a still moment: the control's line says so (and the stillest pair).
+        UpSelftestWindow never;
+        up_selftest_arm(never, true, 500, 150, 502);
+        up_selftest_arm(never, true, 900, 90, 902);
+        UpSteadyTally none;
+        bool f2 = true;
+        const std::string nl = up_gate_steady_control(none, true, never, f2);
+        check(!f2 && nl.find("offered no still moment after session frame 300: the stillest pair had 150 still "
+                             "texels (session frame 500)") != std::string::npos,
+              ("the control without a still moment: CHECK, said: " + nl).c_str());
+        // The still count of a pair is the steady rule's.
+        std::vector<UpSteadyTexel> texels(10, UpSteadyTexel{0.5f, 0.5f, 0.02f, 0.5f, 0.5f, 0.03f});
+        texels[3].vB = 0.4f;
+        check(up_steady_still(texels) == 9, "a pair's still texels: the steady rule's (one moving left out)");
+    }
+    // 0.9.12, dlss-focus: the focus views evaluated in 95% of the frames their eyes were, at least.
+    {
+        UpEvalTally v[4];
+        v[0].evals = v[1].evals = 1000;
+        v[2].evals = v[3].evals = 998;
+        UpFocusModes m;
+        m.add(1, 1.0);  // (DLSS, DLAA)
+        bool fp = false, fc = true;
+        const std::string ok = up_gate_focus(v, m, true, "", fp);
+        v[2].evals = 449;  // (the owner's session: the focus views evaluated where W4 replayed only)
+        v[3].evals = 449;
+        const std::string low = up_gate_focus(v, m, true, "", fc);
+        std::printf("    %s\n    %s\n", ok.c_str(), low.c_str());
+        check(fp && ok.find("focus_evals=1996/2000 -> PASS") != std::string::npos && !fc &&
+                  low.find("focus_evals=898/2000 -> CHECK (the focus views evaluated in under 95% of the frames "
+                           "their eyes were)") != std::string::npos,
+              "dlss-focus: focus_evals with the eyes' count; under 95% a CHECK");
+    }
     // dlaa / focus / fsr lines.
     UpEvalTally t[4];
     t[0].evals = t[1].evals = 100;
@@ -370,6 +422,188 @@ void cars() {
           "cars census frames: 900/901, 1800/1801, ...; none between");
 }
 
+// 0.9.12, the census's second version on fake draws: a static track, the player's car (its own model, wheels spinning),
+// three other cars of one model (shared meshes, wheels with their own spinning matrices), a sign drawn elsewhere in the
+// order the second frame. Checked: the classes, the draw-time rule, the cars' clusters, the cost numbers; controls: the
+// camera's motion left out (the player's car reads as another), a static draw with the cars' pixel shader (no strict
+// rule on it).
+struct FakeScene {
+    std::vector<CarsDraw> a, b;
+    std::vector<CarsWorld> wa, wb;
+};
+CarsWorld world_at(double x, double y, double z, double spin) {
+    CarsWorld w;
+    w.ok = true;
+    const double c = std::cos(spin), s = std::sin(spin);
+    const double r[9] = {1, 0, 0, 0, c, -s, 0, s, c};
+    for (int j = 0; j < 3; ++j)
+        for (int k = 0; k < 3; ++k) w.m[4 * j + k] = static_cast<float>(r[j * 3 + k]);
+    w.m[3] = static_cast<float>(x);
+    w.m[7] = static_cast<float>(y);
+    w.m[11] = static_cast<float>(z);
+    w.m[15] = 1;
+    return w;
+}
+CarsDraw fake_draw(uintptr_t vb, uint32_t count, uint32_t start, uint64_t ps, uint32_t stride, bool car,
+                   uint32_t maps) {
+    CarsDraw d;
+    d.vb = vb;
+    d.ib = vb + 1;
+    d.count = count;
+    d.start = start;
+    d.vs = 0x11;
+    d.ps = ps;
+    d.stride = stride;
+    d.om = 6;
+    d.object = 0x80;
+    d.objectMaps = maps;
+    d.doubled = true;
+    d.cbs.push_back({0, 0, kCarsCameraBytes, 0x100, 0});
+    d.cbs.push_back({0, 1, kCarsObjectBytes, 0x80, maps});
+    if (car) d.cbs.push_back({0, 5, 512, 0x500, maps});  // the cars' flex buffer (8 matrix blocks)
+    return d;
+}
+FakeScene fake_scene(double dt, bool carPsOnSign) {
+    FakeScene s;
+    const double camSpeed = 30, otherSpeed = 25, r = 0.33;
+    uint32_t maps = 0;
+    for (int f = 0; f < 2; ++f) {
+        std::vector<CarsDraw>& d = f ? s.b : s.a;
+        std::vector<CarsWorld>& w = f ? s.wb : s.wa;
+        const double t = f * dt, camZ = camSpeed * t;
+        const auto add = [&](CarsDraw x, const CarsWorld& m) {
+            x.world = static_cast<int32_t>(w.size());
+            w.push_back(m);
+            d.push_back(x);
+        };
+        CarsDraw sign = fake_draw(0x9000, 600, 0, carPsOnSign ? 0xC : 0xA, 32, false, ++maps);
+        const CarsWorld signAt = world_at(-6, 2, 40, 0);
+        for (int i = 0; i < 40; ++i) {  // the track (the sign the 11th draw the first frame, the last the second)
+            if (f == 0 && i == 10) add(sign, signAt);
+            add(fake_draw(0x1000 + 16 * i, 900 + i, 0, 0xA, 32, false, ++maps), world_at(i * 7.0, 0, i * 3.0, 0));
+        }
+        // The player's car: its body and four wheels around the head, moving with it.
+        add(fake_draw(0x3000, 12000, 0, 0xC, 48, true, ++maps), world_at(0, 0.3, camZ + 0.5, 0));
+        for (int k = 0; k < 4; ++k)
+            add(fake_draw(0x3100, 1500, 0, 0xC, 48, true, ++maps),
+                world_at(k & 1 ? 0.8 : -0.8, 0.33, camZ + (k & 2 ? 1.8 : -0.9), camSpeed * t / r));
+        // Three other cars of one model (the same meshes), wheels spinning, moving slower than the player.
+        for (int c = 0; c < 3; ++c) {
+            const double z0 = c == 0 ? 10 : c == 1 ? 20 : 50, z = z0 + otherSpeed * t, x = 3.0;
+            add(fake_draw(0x5000, 15000, 0, 0xC, 48, true, ++maps), world_at(x, 0.3, z, 0));
+            for (int k = 0; k < 4; ++k)
+                add(fake_draw(0x5100, 1500, 0, 0xC, 48, true, ++maps),
+                    world_at(x + (k & 1 ? 0.8 : -0.8), 0.33, z + (k & 2 ? 1.3 : -1.3), otherSpeed * t / r + k));
+        }
+        if (f == 1) add(sign, signAt);  // (every draw after the sign's old place one earlier: order keys break)
+    }
+    return s;
+}
+
+void cars_motion() {
+    const double dt = 1.0 / 60;
+    FakeScene s = fake_scene(dt, false);
+    CarsPairIn in;
+    in.a = s.a;
+    in.b = s.b;
+    in.eye1 = s.b;
+    in.wa = s.wa;
+    in.wb = s.wb;
+    in.camA[1] = in.camB[1] = 1.0f;
+    in.camA[2] = 0;
+    in.camB[2] = static_cast<float>(30 * dt);
+    in.camOk = true;
+    in.dt = dt;
+    const CarsPairOut o = cars_pair(in);
+    char what[600];
+    std::snprintf(what, sizeof(what),
+                  "cars motion: classes static=%llu own=%llu other=%llu unknown=%llu (41, 5, 15, 0); followed by "
+                  "order %llu (0), mesh %llu (42), k-th of its mesh %llu (19: the shared model's parts and the "
+                  "player's wheels), not %llu",
+                  static_cast<unsigned long long>(o.cls[0]), static_cast<unsigned long long>(o.cls[1]),
+                  static_cast<unsigned long long>(o.cls[2]), static_cast<unsigned long long>(o.cls[3]),
+                  static_cast<unsigned long long>(o.by[0]), static_cast<unsigned long long>(o.by[1]),
+                  static_cast<unsigned long long>(o.by[2]), static_cast<unsigned long long>(o.by[3]));
+    check(o.cls[0] == 41 && o.cls[1] == 5 && o.cls[2] == 15 && o.cls[3] == 0 && o.by[0] == 0 && o.by[1] == 42 &&
+              o.by[2] == 19 && o.by[3] == 0,
+          what);
+    // Control: mesh + draw order (the first census's identity) pairs the player's wheels, shifted by one draw, with
+    // their neighbours: their translations then differ by a wheel's spacing (they would read as moving).
+    {
+        uint64_t misread = 0;
+        for (size_t j = 0; j < in.b.size() && j < in.a.size(); ++j)
+            if (in.b[j].vb == 0x3100 && cars_key(in.a[j], CarsId::Order, j) == cars_key(in.b[j], CarsId::Order, j)) {
+                double ta[3], tb[3];
+                cars_translation(in.wa[in.a[j].world], ta);
+                cars_translation(in.wb[in.b[j].world], tb);
+                misread += std::fabs(tb[0] - ta[0]) > 0.5 || std::fabs(tb[2] - ta[2] - 0.5) > 0.5;
+            }
+        check(misread > 0,
+              "control: mesh + draw order pairs the player's wheels shifted by one draw with another wheel");
+    }
+    const CarsRule* best = cars_best_rule(o, false);
+    std::snprintf(what, sizeof(what),
+                  "cars rule: the best strict rule (%s, %llu values) marks %llu of 15 other draws, %llu static",
+                  best ? cars_kind_name(best->kind) : "none", static_cast<unsigned long long>(best ? best->values : 0),
+                  static_cast<unsigned long long>(best ? best->otherCovered : 0),
+                  static_cast<unsigned long long>(best ? best->staticCovered : 0));
+    check(best && best->otherCovered == 15 && best->staticCovered == 0, what);
+    uint64_t psOnly = 0, cbOnly = 0;
+    for (const CarsRule& r : o.rules)
+        if (!r.loose) {
+            psOnly += r.kind == CarsKind::Ps && r.values == 1 && r.otherCovered == 15 && r.ownCovered == 5;
+            cbOnly += r.kind == CarsKind::Cb && r.values == 1 && r.otherCovered == 15 && r.staticCovered == 0;
+        }
+    check(psOnly == 1 && cbOnly == 1,
+          "cars rule: the cars' pixel shader (one value) and their 512-byte buffer at vs b5 each mark all 15 other "
+          "draws and the player's 5, no static one");
+    bool clusters = o.cars.size() == 3 && o.nearCars == 2 && o.farCars == 1 && o.nearDraws == 10 && o.farDraws == 5;
+    double worstRate = 0;
+    const double wheel = 25 / 0.33;
+    for (const CarsCar& c : o.cars) {
+        clusters = clusters && c.draws == 5 && c.matrices == 5 && c.rotating == 4 && std::fabs(c.speed - 25) < 0.05;
+        worstRate = std::max(worstRate, std::fabs(c.maxRate - wheel));
+    }
+    std::snprintf(what, sizeof(what),
+                  "cars clusters: %zu cars (3), near %llu / far %llu, 5 draws, 5 matrices and 4 parts rotating each at "
+                  "25 m/s; the wheels' rate against the body off by %.3f rad/s of %.1f; nearest %.1f m",
+                  o.cars.size(), static_cast<unsigned long long>(o.nearCars),
+                  static_cast<unsigned long long>(o.farCars), worstRate, wheel, o.cars.empty() ? 0.0 : o.cars[0].dist);
+    check(clusters && worstRate < wheel * 0.01 && !o.cars.empty() && std::fabs(o.cars[0].dist - 10.35) < 0.2, what);
+    const bool skin =
+        o.skins.size() == 1 && o.skins[0].own == 5 && o.skins[0].other == 15 && (o.skins[0].value & 0xffffffffu) == 512;
+    check(skin && o.otherIndices == 3 * (15000 + 4 * 1500) && o.otherContents == 15 && o.otherEye1Same == 15 &&
+              o.otherDoubled == 15,
+          "cars cost: 15 other draws, their indices, 15 distinct per-object contents, eye 1 and the focus view the "
+          "same draws; the 512-byte flex buffer reported for the moving draws");
+    CarsMotionTally tally;
+    tally.pairs = 3;
+    tally.otherDraws = {15, 3, 40};
+    check(tally.text().find("min 3 median 15 max 40") != std::string::npos, "cars tally: min, median, max");
+    // Control: the camera's own motion left out: the player's car moves against the camera and reads as another.
+    CarsPairIn still = in;
+    still.camB[2] = 0;
+    const CarsPairOut sc = cars_pair(still);
+    check(sc.cls[1] == 0 && sc.cls[2] == 20, "control: without the camera's motion the player's car reads as another");
+    // Control: a static draw with the cars' pixel shader: the pixel shader is no strict rule any more.
+    FakeScene s2 = fake_scene(dt, true);
+    CarsPairIn in2 = in;
+    in2.a = s2.a;
+    in2.b = s2.b;
+    in2.eye1 = s2.b;
+    in2.wa = s2.wa;
+    in2.wb = s2.wb;
+    const CarsPairOut o2 = cars_pair(in2);
+    uint64_t psStrict = 0;
+    for (const CarsRule& r : o2.rules)
+        if (!r.loose && r.kind == CarsKind::Ps) psStrict = r.otherCovered;
+    check(psStrict == 0 && o2.cls[2] == 15, "control: the cars' pixel shader on a static sign: no strict rule on it");
+    // A missing copy reads unknown.
+    CarsPairIn miss = in;
+    miss.wb[miss.b[45].world].ok = false;
+    check(cars_pair(miss).cls[3] == 1, "a draw without its copy: unknown");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -379,5 +613,6 @@ int SIM_QVFR_TEST_MAIN() {
     gates();
     hud_shaders();
     cars();
+    cars_motion();
     return test_result();
 }

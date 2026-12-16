@@ -14,8 +14,9 @@
 //    takes the eye's jitter back out (up_unjitter; for a focus view, that times its unshifted remap): the cameras it
 //    reconstructs are the unjittered ones, and its `jitter` field is the view's own;
 //  - the eye's colour is the eye's resolved scene (single-sample FP16, linear HDR, before the post), evaluated in place
-//    right after the game's resolve; a focus view's colour is W4's replay of that resolve over the focus view, at the
-//    render size, upscaled into W4's own image at the focus view's size before the rest of W4's replay reads it.
+//    right after the game's resolve; a focus view's colour (0.9.12) is that resolve replayed over the focus view (or the
+//    mod's box resolve of it), at the render size, upscaled at the eye's resolve every frame into an image at the focus
+//    view's size that W4's replay and W3's transfer both read.
 #pragma once
 
 #include <algorithm>
@@ -334,9 +335,14 @@ struct UpFocusModes {
     }
 };
 
+// 0.9.12: the focus views evaluated in this share of the frames their eyes were, at least (every frame since 0.9.12,
+// whatever W4 replays; under it the focus view went between upscaled and not).
+inline constexpr double kUpFocusEvalsPass = 95.0;
+
 inline std::string up_gate_focus(const UpEvalTally (&v)[4], const UpFocusModes& m, bool live, const std::string& off,
                                  bool& pass) {
     const uint64_t evals = v[2].evals + v[3].evals, failed = v[2].failed + v[3].failed;
+    const uint64_t eyeEvals = v[0].evals + v[1].evals;
     std::string why;
     if (!live)
         why = "not live: " + off;
@@ -344,11 +350,16 @@ inline std::string up_gate_focus(const UpEvalTally (&v)[4], const UpFocusModes& 
         why = "no focus view evaluated";
     else if (failed)
         why = "evaluations failed";
+    else if (up_pct(evals, eyeEvals) < kUpFocusEvalsPass)
+        why =
+            printf_string("the focus views evaluated in under %.0f%% of the frames their eyes were", kUpFocusEvalsPass);
     pass = why.empty();
-    return printf_string("ac gate dlss-focus: modes=%zu evals=%llu failed=%llu refused=%llu scale_min=%.3f -> %s",
-                         m.seen.size(), static_cast<unsigned long long>(evals), static_cast<unsigned long long>(failed),
-                         static_cast<unsigned long long>(v[2].refused + v[3].refused),
-                         m.seen.empty() ? 1.0 : m.scaleMin, pass ? "PASS" : ("CHECK (" + why + ")").c_str());
+    return printf_string(
+        "ac gate dlss-focus: modes=%zu evals=%llu failed=%llu refused=%llu scale_min=%.3f focus_evals=%llu/%llu -> %s",
+        m.seen.size(), static_cast<unsigned long long>(evals), static_cast<unsigned long long>(failed),
+        static_cast<unsigned long long>(v[2].refused + v[3].refused), m.seen.empty() ? 1.0 : m.scaleMin,
+        static_cast<unsigned long long>(evals), static_cast<unsigned long long>(eyeEvals),
+        pass ? "PASS" : ("CHECK (" + why + ")").c_str());
 }
 
 inline std::string up_gate_fsr(const UpEvalTally (&v)[4], bool live, bool& pass) {
@@ -459,27 +470,71 @@ inline std::string up_gate_steady(const UpSteadyTally& t, bool live, bool& pass)
                          static_cast<unsigned long long>(t.texels), static_cast<unsigned long long>(t.pairs),
                          pass ? "PASS" : ("CHECK (" + why + ")").c_str());
 }
-// Its control (ac_upscale_selftest=1): the same measure over the frames the jitter was handed to the service negated.
-inline std::string up_gate_steady_control(const UpSteadyTally& t, bool selftest, bool& failedAsItMust) {
-    const double in = t.texels ? t.inSum / t.texels : 0, out = t.texels ? t.outSum / t.texels : 0;
-    failedAsItMust = selftest && t.texels >= kUpSteadyMin && !(out < in);
-    return printf_string(
-        "ac gate dlss-steady control: out_change=%.5f in_change=%.5f texels=%llu (the jitter handed to the "
-        "service negated) -> %s",
-        out, in, static_cast<unsigned long long>(t.texels),
-        failedAsItMust ? "FAIL as it must"
-        : !selftest    ? "CHECK (not run: ac_upscale_selftest=1 runs it)"
-        : t.texels < kUpSteadyMin
-            ? printf_string("CHECK (%llu still texels, %llu needed)", static_cast<unsigned long long>(t.texels),
-                            static_cast<unsigned long long>(kUpSteadyMin))
-                  .c_str()
-            : "CHECK (the negated jitter came out steady too: the measure can't see a wrong sign)");
+// The control window (ac_upscale_selftest=1; 0.9.12): kUpSelftestFrames frames handing the service the negated jitter,
+// once a session, from the first steady pair read back after session frame kUpSelftestAfter with at least
+// kUpSelftestStill still texels (the car and the head still: on the grid, in the pits), so the control has still texels
+// to judge. A session without such a moment runs no window, and the control's line says so.
+inline constexpr uint64_t kUpSelftestAfter = 300, kUpSelftestFrames = 60;
+inline constexpr uint64_t kUpSelftestStill = kUpSteadyMin;  // still texels in one pair (of kUpGridX x kUpGridY)
+
+struct UpSelftestWindow {
+    uint64_t from = UINT64_MAX;  // the window's first session frame (UINT64_MAX: not started)
+    uint64_t triggerPair = 0;    // the session frame of the pair that started it
+    uint64_t triggerStill = 0;   // its still texels
+    uint64_t bestStill = 0;      // the stillest pair seen after kUpSelftestAfter (when none started it)
+    uint64_t bestPair = 0;
+};
+// A steady pair read back (its first frame `pairFrame`, a session frame; `still` its still texels; `now` the session
+// frame it came back in): true when it starts the window, from the next session frame.
+inline bool up_selftest_arm(UpSelftestWindow& w, bool selftest, uint64_t pairFrame, uint64_t still, uint64_t now) {
+    if (!selftest || w.from != UINT64_MAX || pairFrame < kUpSelftestAfter) return false;
+    if (still > w.bestStill) {
+        w.bestStill = still;
+        w.bestPair = pairFrame;
+    }
+    if (still < kUpSelftestStill) return false;
+    w.from = now + 1;
+    w.triggerPair = pairFrame;
+    w.triggerStill = still;
+    return true;
+}
+inline bool up_selftest_frame(const UpSelftestWindow& w, bool selftest, uint64_t sessionFrame) {
+    return selftest && w.from != UINT64_MAX && sessionFrame >= w.from && sessionFrame < w.from + kUpSelftestFrames;
+}
+// The still texels of one pair (the steady rule's: both frames' vectors under kUpStillPx, finite values).
+inline uint64_t up_steady_still(const std::vector<UpSteadyTexel>& texels) {
+    UpSteadyTally t;
+    for (const UpSteadyTexel& x : texels) up_steady_add(t, x);
+    return t.texels;
 }
 
-// The control window: frames [first, first + kUpSelftestFrames) of the session hand the service the negated jitter.
-inline constexpr uint64_t kUpSelftestFrom = 900, kUpSelftestFrames = 60;
-inline bool up_selftest_frame(bool selftest, uint64_t sessionFrame) {
-    return selftest && sessionFrame >= kUpSelftestFrom && sessionFrame < kUpSelftestFrom + kUpSelftestFrames;
+// Its control (ac_upscale_selftest=1): the same measure over the frames the jitter was handed to the service negated.
+inline std::string up_gate_steady_control(const UpSteadyTally& t, bool selftest, const UpSelftestWindow& w,
+                                          bool& failedAsItMust) {
+    const double in = t.texels ? t.inSum / t.texels : 0, out = t.texels ? t.outSum / t.texels : 0;
+    failedAsItMust = selftest && t.texels >= kUpSteadyMin && !(out < in);
+    const std::string window =
+        w.from == UINT64_MAX ? std::string("no window")
+                             : printf_string("window from session frame %llu", static_cast<unsigned long long>(w.from));
+    return printf_string(
+        "ac gate dlss-steady control: out_change=%.5f in_change=%.5f texels=%llu (the jitter handed to the "
+        "service negated; %s) -> %s",
+        out, in, static_cast<unsigned long long>(t.texels), window.c_str(),
+        failedAsItMust ? "FAIL as it must"
+        : !selftest    ? "CHECK (not run: ac_upscale_selftest=1 runs it)"
+        : w.from == UINT64_MAX
+            ? printf_string("CHECK (not run: the session offered no still moment after session frame %llu: the "
+                            "stillest pair had %llu still texels (session frame %llu), %llu needed; hold the car "
+                            "and the head still a few seconds, on the grid or in the pits)",
+                            static_cast<unsigned long long>(kUpSelftestAfter),
+                            static_cast<unsigned long long>(w.bestStill), static_cast<unsigned long long>(w.bestPair),
+                            static_cast<unsigned long long>(kUpSelftestStill))
+                  .c_str()
+        : t.texels < kUpSteadyMin
+            ? printf_string("CHECK (%llu still texels, %llu needed: the car or the head moved in the window)",
+                            static_cast<unsigned long long>(t.texels), static_cast<unsigned long long>(kUpSteadyMin))
+                  .c_str()
+            : "CHECK (the negated jitter came out steady too: the measure can't see a wrong sign)");
 }
 
 }  // namespace acmod

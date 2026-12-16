@@ -52,7 +52,10 @@ float PS(float4 p : SV_Position) : SV_Target { return dot(msColour.Load(int2(p.x
         // the vector and at the texel itself, the raw depth, the vector, and whether it stays on the eye; 0.9.9: the frame
         // before's 1 pixel off the vector (+x, -x, +y, -y), three texels a grid texel.
         static const char kFit[] = R"(
-cbuffer K : register(b0) { int4 grid; int4 step; float4 terms; int4 flags; };  // gx, gy, x0, y0; sx, sy, W, H; a, b
+cbuffer K : register(b0) { int4 grid; int4 step; float4 terms; int4 flags; float4 shift; };  // gx, gy, x0, y0; sx, sy, W, H; a, b
+// 0.9.12, shift.xy: the frame before's jitter minus this frame's (pixels, x right, y down): the vectors carry no jitter,
+// the two pictures were drawn with different sub-pixel offsets, so each fetch of the frame before moves by it (the world
+// vector's cameras are the jittered ones as drawn: it has the difference already).
 // 0.9.10, the misses' alternatives: flags.x the frame generation vectors bound (t5), flags.y both cameras (b1, b2),
 // flags.z cbCamera stored column-major.
 cbuffer Now : register(b1) { float4 camNow[20]; };
@@ -107,10 +110,10 @@ void CS(uint3 id : SV_DispatchThreadID) {
             hi = max(hi, v);
         }
     float2 v = motion.Load(int3(p, 0));
-    float2 at = float2(p) + 0.5 + v;
+    float2 at = float2(p) + 0.5 + v + shift.xy;
     bool inside = onEye(at) && ui.Load(int3(p, 0)).a < 0.02;
     float lv = before.SampleLevel(lin, at / float2(step.zw), 0);
-    float lz = before.Load(int3(p, 0));
+    float lz = before.SampleLevel(lin, (float2(p) + 0.5 + shift.xy) / float2(step.zw), 0);
     float2 px = 1 / float2(step.zw);
     float4 near4 = float4(before.SampleLevel(lin, (at + float2(1, 0)) * px, 0), before.SampleLevel(lin, (at - float2(1, 0)) * px, 0),
                           before.SampleLevel(lin, (at + float2(0, 1)) * px, 0), before.SampleLevel(lin, (at - float2(0, 1)) * px, 0));
@@ -122,8 +125,8 @@ void CS(uint3 id : SV_DispatchThreadID) {
     if (flags.x) {
         float2 h = v - fgMotion.Load(int3(p, 0));
         alt.zw = h;
-        alt2.z = onEye(c + h) ? 1 : 0;
-        alt.x = before.SampleLevel(lin, (c + h) * px, 0);
+        alt2.z = onEye(c + h + shift.xy) ? 1 : 0;
+        alt.x = before.SampleLevel(lin, (c + h + shift.xy) * px, 0);
     }
     float2 wv;
     if (flags.y && worldVec(c, raw, wv)) {
@@ -151,7 +154,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
-        const D3D11_BUFFER_DESC cb = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_BUFFER_DESC cb = {80, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         ok = ok && SUCCEEDED(device->CreateVertexShader(vs.data(), vs.size(), nullptr, &vs_)) &&
              SUCCEEDED(device->CreatePixelShader(depthPs.data(), depthPs.size(), nullptr, &depthPs_)) &&
              SUCCEEDED(device->CreatePixelShader(lumaPs.data(), lumaPs.size(), nullptr, &lumaPs_)) &&
@@ -189,6 +192,8 @@ void CS(uint3 id : SV_DispatchThreadID) {
     // three RGBA32F texels a grid texel (read()). `ui` (0.9.9, may be null): the eye's UI coverage; a texel under the
     // HUD reads as off the eye (not judged: the HUD doesn't move with the vectors, the UI mask holds it).
     // `alt` (0.9.10, may be null): what the misses' alternatives need (FitAlt); five RGBA32F texels a grid texel then.
+    // `jitterShift` (0.9.12, may be null): the frame before's jitter minus this frame's, pixels: every fetch of the frame
+    // before through a jitter-free vector (and at the texel itself) moved by it.
     struct FitAlt {
         ID3D11ShaderResourceView* framegen = nullptr;  // this frame's frame generation vectors of the same view
         ID3D11Buffer* camera = nullptr;                // cbCamera this frame (a 320-byte constant buffer, GPU copy)
@@ -199,7 +204,8 @@ void CS(uint3 id : SV_DispatchThreadID) {
     ID3D11Texture2D* fit(ID3D11DeviceContext* c, ID3D11ShaderResourceView* now, ID3D11ShaderResourceView* before,
                          ID3D11ShaderResourceView* motion, ID3D11ShaderResourceView* depth, uint32_t gx, uint32_t gy,
                          uint32_t x0, uint32_t y0, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h,
-                         ID3D11ShaderResourceView* ui = nullptr, const FitAlt* alt = nullptr) {
+                         ID3D11ShaderResourceView* ui = nullptr, const FitAlt* alt = nullptr,
+                         const float* jitterShift = nullptr) {
         if (!fitCs_ || !now || !before || !motion || !depth || !gx || !gy)
             return nullptr;
         D3D11_TEXTURE2D_DESC td = {kFitTexels * gx,
@@ -234,10 +240,12 @@ void CS(uint3 id : SV_DispatchThreadID) {
             int32_t i[8];
             float terms[4];
             int32_t flags[4];
+            float shift[4];
         } k = {{static_cast<int32_t>(gx), static_cast<int32_t>(gy), static_cast<int32_t>(x0), static_cast<int32_t>(y0),
                 static_cast<int32_t>(sx), static_cast<int32_t>(sy), static_cast<int32_t>(w), static_cast<int32_t>(h)},
                {},
-               {}};
+               {},
+               {jitterShift ? jitterShift[0] : 0.0f, jitterShift ? jitterShift[1] : 0.0f, 0, 0}};
         ID3D11Buffer* cams[2] = {};
         if (alt) {
             k.terms[0] = static_cast<float>(alt->terms[0]);

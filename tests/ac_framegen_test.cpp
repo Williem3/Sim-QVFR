@@ -853,6 +853,64 @@ int SIM_QVFR_TEST_MAIN() {
         check(kpass && kcontrol && withVectors.worldJudged >= kFgenWorldMin &&
                   fgen_pct(withVectors.worldVecBest, withVectors.worldNear) > 90,
               ("fg-vectors gate known shift: PASS, control FAIL as it must: " + kl + " / " + kc).c_str());
+        // 0.9.12, the same shift with the upscaler's jitter: the frame before drawn at J0, this frame at J1 (the image
+        // moved by each), the vectors still (-3, +2) (they carry no jitter). With the jitters' difference taken out of
+        // the fetch the fit is the unjittered one's; without it (0.9.11) it drops; zero vectors still fail.
+        {
+            const float j0[2] = {0.40f, -0.30f}, j1[2] = {-0.35f, 0.45f};
+            const float shift[2] = {j0[0] - j1[0], j0[1] - j1[1]};
+            fill(j0[0], j0[1]);
+            c->OMSetRenderTargets(0, nullptr, nullptr);
+            draw.luma_copy(c.Get(), colourSrv.Get(), lumaRtv.Get(), eye);
+            c->OMSetRenderTargets(0, nullptr, nullptr);
+            fill(3 + j1[0], -2 + j1[1]);
+            const auto runJ = [&](ID3D11ShaderResourceView* vectors, const float* sh, FgenFitTally& t) {
+                ID3D11Texture2D* staging = draw.fit(c.Get(), colourSrv.Get(), lumaSrv.Get(), vectors, depthSrv2.Get(),
+                                                    gx, gy, sx / 2, sy / 2, sx, sy, W, H, nullptr, nullptr, sh);
+                std::vector<FgenSample> s;
+                const bool read = FgenDraw::read(c.Get(), staging, gx, gy, sx / 2, sy / 2, sx, sy, s, true);
+                FgenGeometry g96 = geo;
+                g96.w = W;
+                g96.h = H;
+                for (const FgenSample& x : s) fgen_fit_add(t, g96, x);
+                return read && s.size() == static_cast<size_t>(gx) * gy;
+            };
+            FgenFitTally taken, ignored, zeroTaken;
+            const bool ra = runJ(motionSrv.Get(), shift, taken), rb = runJ(motionSrv.Get(), nullptr, ignored),
+                       rc = runJ(zeroSrv.Get(), shift, zeroTaken);
+            const double fitTaken = fgen_pct(taken.worldFit, taken.worldJudged),
+                         fitIgnored = fgen_pct(ignored.worldFit, ignored.worldJudged),
+                         fitPlain = fgen_pct(withVectors.worldFit, withVectors.worldJudged);
+            FgenGate jg;
+            jg.live = true;
+            jg.frames = jg.framesAll = 10;
+            jg.views = 4;
+            jg.fit = taken;
+            jg.fit.reads = 1;
+            jg.fit.cockpitJudged = jg.fit.cockpitFit = kFgenCockpitMin;
+            jg.fit.cockpitNear = jg.fit.cockpitVecBest = kFgenCockpitMin;
+            bool jpass = false, jcontrol = false;
+            const std::string jl = fgen_gate_vectors(jg, jpass), jc = fgen_gate_vectors_control(jg, jcontrol);
+            std::printf("    jittered: %s\n    jittered: %s\n", jl.c_str(), jc.c_str());
+            std::snprintf(what, sizeof(what),
+                          "the known shift drawn with jitters (%.2f,%.2f then %.2f,%.2f): the vectors fit %.1f%% with "
+                          "the jitters' difference taken out (unjittered %.1f%%), %.1f%% without (0.9.11's fetch); "
+                          "zero vectors %.1f%% (%llu, %llu, %llu texels judged)",
+                          j0[0], j0[1], j1[0], j1[1], fitTaken, fitPlain, fitIgnored,
+                          fgen_pct(zeroTaken.worldFit, zeroTaken.worldJudged),
+                          static_cast<unsigned long long>(taken.worldJudged),
+                          static_cast<unsigned long long>(ignored.worldJudged),
+                          static_cast<unsigned long long>(zeroTaken.worldJudged));
+            check(ra && rb && rc && taken.worldJudged >= 100 && fitTaken >= fitPlain - 2.0 &&
+                      fitIgnored < fitTaken - 5.0 && jpass && jcontrol,
+                  what);
+            // (the frames as the checks below expect them: the frame before unshifted, this one at (3, -2))
+            fill(0, 0);
+            c->OMSetRenderTargets(0, nullptr, nullptr);
+            draw.luma_copy(c.Get(), colourSrv.Get(), lumaRtv.Get(), eye);
+            c->OMSetRenderTargets(0, nullptr, nullptr);
+            fill(3, -2);
+        }
         // 0.9.10, the misses' alternatives on the same shift (a point now at p was at p + (-3, 2)): the head-only vector
         // (the vectors minus the frame generation ones) and the world's (two cameras, the depth a plane d metres ahead).
         {

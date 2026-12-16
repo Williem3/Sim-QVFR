@@ -451,10 +451,15 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
         w5_redraw(static_cast<ID3D11DeviceContext*>(c), call);
     if (uiHudDraw_)  // 0.9.9: the HUD's draw again into the UI mask's coverage
         fgen_ui_redraw(static_cast<ID3D11DeviceContext*>(c), call);
-    if (upStarted_)  // 0.9.11: the eye's resolve through the upscaler, before the post's next draw reads it
-        up_post_draw(static_cast<ID3D11DeviceContext*>(c));
     if (carsFrame_)  // 0.9.11: the cars census (ac_fg_probe, log only)
         cars_draw(static_cast<ID3D11DeviceContext*>(c), call);
+    w4_draw_after(static_cast<ID3D11DeviceContext*>(c), call);
+    // The eye's resolve through the upscaler, before the post's next draw reads it (0.9.12: after W4 recorded the draw,
+    // so the focus view's colour can be the game's resolve replayed whatever W4 makes of the rest of the chain).
+    if (upStarted_) up_post_draw(static_cast<ID3D11DeviceContext*>(c));
+}
+
+void W0::w4_draw_after(ID3D11DeviceContext* c, const SqvfrDrawCall* call) {
     if (!w4Settings_.on || !w2Settings_.on || !device_ || !w4Live_.load(std::memory_order_relaxed))
         return;
     if (tracker_.phase() != Phase::Post)
@@ -463,7 +468,7 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
     if (e < 0 || e > 1 || w1OffFrame_ || !w2Frame_[e].valid || !sceneWide_.widened || !w2Snap_[e].done ||
         w2Snap_[e].frame != current_)
         return;
-    auto* context = static_cast<ID3D11DeviceContext*>(c);
+    ID3D11DeviceContext* context = c;
     // (0.9.7: timed only with ac_checks: a player's launch has no timers per draw)
     const bool timed = settings_.checks;
     LARGE_INTEGER t0 = {};
@@ -928,7 +933,9 @@ bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* i
     }
     ID3D11ShaderResourceView* input = nullptr;
     if (role != W4Role::Resolve) {
-        input = in ? w4_view(*in, p.inputView) : nullptr;
+        // (0.9.12: the upscaled focus colour is FP16 whatever the game's resolve target is: read in its own format)
+        const bool upscaled = in == &upFocusOut_[0] || in == &upFocusOut_[1];
+        input = in ? w4_view(*in, upscaled ? in->format : p.inputView) : nullptr;
         if (!input)
             return false;
     }
@@ -1020,9 +1027,10 @@ void W0::w4_after_tone(ID3D11DeviceContext* context, int e, const SqvfrDrawCall*
     }
     bool ok = true;
     W4Img* in = nullptr;
-    // 0.9.11: with the upscaler on for this eye's focus view, its resolve replayed at the render size (the room's region
-    // drawn), run now and upscaled into upFocusOut_ at the focus view's size, which the rest of the replay reads.
+    // 0.9.12: with the upscaler on for this eye's focus view, the resolve's output is the focus colour upscaled at the
+    // eye's resolve (up_focus_frame: the same image W3's transfer reads); the rest of the replay reads it.
     const bool up = up_focus_wanted(e);
+    std::string upWhy;
     int slots[kW4Roles + kW4MaxExtra];
     const int n = w4_replay_order(slots);
     const auto role_of = [](int s) { return s < kW4Roles ? static_cast<W4Role>(s) : W4Role::Count; };
@@ -1030,22 +1038,9 @@ void W0::w4_after_tone(ID3D11DeviceContext* context, int e, const SqvfrDrawCall*
     for (int i = 0; i < n && ok; ++i) {
         const int r = slots[i];
         if (up && r == static_cast<int>(W4Role::Resolve)) {
-            const W4Pass& p = w4Pass_[r];
-            W4Geometry rg = geo;
-            rg.w = static_cast<uint32_t>(g.fv.w);
-            rg.h = static_cast<uint32_t>(g.fv.h);
-            w4TypedResolve_ = true;
-            ok = w4_replay(W4Role::Resolve, p, rg, nullptr, w4Img_[r], -1);
-            w4TypedResolve_ = false;
-            ID3D11CommandList* list = nullptr;
-            ok = ok && SUCCEEDED(deferred_->FinishCommandList(FALSE, &list)) && list;
-            if (ok) {
-                context->ExecuteCommandList(list, TRUE);
-                list->Release();
-            }
-            ok = ok && w4_image(upFocusOut_, geo.w, geo.h, p.targetFormat, p.rtvFormat) &&
-                 up_focus_evaluate(context, e, w4Img_[r], upFocusOut_, geo.w, geo.h);
-            in = &upFocusOut_;
+            ok = up_focus_ready(e, current_);
+            if (!ok) upWhy = "the focus view's upscaled colour wasn't made this frame (its eye's resolve not seen)";
+            in = &upFocusOut_[e];
             continue;
         }
         ok = w4_replay(role_of(r), w4Pass_[r], geo, in, w4Img_[r], r == tone ? 0 : -1);
@@ -1082,7 +1077,10 @@ void W0::w4_after_tone(ID3D11DeviceContext* context, int e, const SqvfrDrawCall*
     w4ToneDone_[e] = ok;
     w4CheckDone_[e] = check ? UINT64_MAX - 1 : UINT64_MAX;  // (the final finishes it)
     if (!ok)
-        w4_fall_back(e, "a pass of the chain couldn't be replayed (a format or a view of W4's couldn't be made)");
+        w4_fall_back(e, !upWhy.empty()
+                            ? upWhy
+                            : "a pass of the chain couldn't be replayed (a format or a view of W4's couldn't "
+                              "be made)");
 }
 
 void W0::w4_after_final(ID3D11DeviceContext* context, int e, const SqvfrDrawCall* call) {

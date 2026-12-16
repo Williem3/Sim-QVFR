@@ -16,6 +16,16 @@
 //  - the service refusing (the fake fails): the eye shown as drawn (the final not the fake's), said;
 //  - frame generation on too: framegen_view fresh for the four views in the same frames as the evaluations;
 //  - ac_upscale=0 (a new session): nothing evaluated, no start line; the views drawn without jitter.
+// 0.9.12 (the fake now copying its colour, stretched, or moving it back by the jitter handed to it):
+//  - W4 never replaying (six extra float passes between the resolve and the tone pass) and W4 coming and going (blocks
+//    of frames with and without them), at the focus scale 100 and 50: the focus views evaluated every frame their eyes
+//    are; the focus picture (the atlas's view 2) the same on both paths and at both scales over a still frame (the
+//    transfer reads the upscaled focus colour at the focus view's size, never the room's smaller rectangle);
+//  - the dlss-steady control's window at the first still moment after session frame 300 (the fake moving its colour
+//    back by the handed jitter: right sign steadier, negated shakier): the window's start said, steady PASS, its
+//    control FAIL as it must;
+//  - the cars census's copy: an 80-byte constant buffer written by Map(WRITE_DISCARD) copied whole by
+//    CopySubresourceRegion into a staging buffer at its place after cbCamera's 320 bytes, read back exactly.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -75,12 +85,59 @@ float4 PsResolve(float4 p : SV_Position) : SV_Target {
     return c * 0.25;
 }
 Texture2D<float4> res : register(t0);
-float4 PsTone(float4 p : SV_Position) : SV_Target {
-    float3 c = res.Load(int3(p.xy, 0)).rgb;
+SamplerState pointClamp : register(s0);
+SamplerState linClamp : register(s1);
+// 0.9.12: the tone pass and the final as YEBIS lays them out (TEXCOORD0..n then SV_Position, the input at TEXCOORD0),
+// so W4 replays them; an extra float pass (SV_Position then TEXCOORD0, as Custom Shaders Patch's) between.
+struct T5 { float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2; float4 t3 : TEXCOORD3;
+            float4 t4 : TEXCOORD4; float4 pos : SV_Position; };
+T5 VsTone(uint id : SV_VertexID) {
+    T5 o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
+    o.t0 = o.t1 = o.t2 = o.t3 = o.t4 = float4(uv, 0, 0);
+    return o;
+}
+struct P5 { float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2; float4 t3 : TEXCOORD3; float4 t4 : TEXCOORD4; };
+float4 PsTone(P5 i) : SV_Target {
+    float3 c = res.SampleLevel(pointClamp, i.t0.xy, 0).rgb;
     return float4(c / (1 + c), 1);
 }
-float4 PsCopy(float4 p : SV_Position) : SV_Target { return res.Load(int3(p.xy, 0)); }
+struct T4 { float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2; float4 t3 : TEXCOORD3; float4 pos : SV_Position; };
+T4 VsFinal(uint id : SV_VertexID) {
+    T4 o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
+    o.t0 = o.t1 = o.t2 = o.t3 = float4(uv, 0, 0);
+    return o;
+}
+struct P4 { float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2; float4 t3 : TEXCOORD3; };
+float4 PsCopy(P4 i) : SV_Target { return res.SampleLevel(pointClamp, i.t0.xy, 0); }
+struct PT { float4 pos : SV_Position; float4 uv : TEXCOORD0; };
+PT VsFullTex(uint id : SV_VertexID) {
+    PT o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
+    o.uv = float4(uv, 0, 0);
+    return o;
+}
+float4 PsExtra(float4 p : SV_Position, float4 uv : TEXCOORD0) : SV_Target { return res.Load(int3(p.xy, 0)); }
+// The fake upscaler's copy: the output pixel p reads the colour at its origin + p x scale + the handed jitter x k.
+cbuffer FK : register(b0) { float4 fk0; float4 fk1; };  // origin x, y, scale x, y; jitter x, y, 1 / width, 1 / height
+float4 PsFake(float4 p : SV_Position) : SV_Target {
+    float2 s = fk0.xy + p.xy * fk0.zw + fk1.xy;
+    return res.SampleLevel(linClamp, s * fk1.zw, 0);
+}
 )";
+
+// The service's name of a shader: its DXBC checksum's first two words (sqvfr::multi_view_shader_name).
+std::string shader_name(const std::vector<uint8_t>& code) {
+    uint32_t w[2] = {};
+    if (code.size() >= 12) std::memcpy(w, code.data() + 4, 8);
+    char s[17];
+    std::snprintf(s, sizeof(s), "%08x%08x", w[0], w[1]);
+    return s;
+}
 
 std::vector<uint8_t> compile(const char* entry, const char* profile) {
     ComPtr<ID3DBlob> code, errors;
@@ -123,23 +180,44 @@ void camera_for(const float (&e)[4], const float (&pos)[3], float w, float h, fl
 struct Gpu {
     ID3D11Device* d = nullptr;
     ID3D11DeviceContext* c = nullptr;
-    ComPtr<ID3D11VertexShader> planeVs, fullVs;
-    ComPtr<ID3D11PixelShader> planePs, resolvePs, tonePs, finalPs;
-    ComPtr<ID3D11Buffer> camera, obj;
+    ComPtr<ID3D11VertexShader> planeVs, fullVs, toneVs, finalVs, texVs;
+    ComPtr<ID3D11PixelShader> planePs, resolvePs, tonePs, finalPs, extraPs, fakePs;
+    ComPtr<ID3D11Buffer> camera, obj, fakeCb;
+    ComPtr<ID3D11SamplerState> pointClamp, linClamp;
+    std::string names[3];  // the service's names of the resolve, the tone pass, the final (ac_w4_shaders)
     bool make() {
         const auto pv = compile("VsPlane", "vs_5_0"), fv = compile("VsFull", "vs_5_0"),
                    pp = compile("PsPlane", "ps_5_0"), rp = compile("PsResolve", "ps_5_0"),
-                   tp = compile("PsTone", "ps_5_0"), fp = compile("PsCopy", "ps_5_0");
-        if (pv.empty() || fv.empty() || pp.empty() || rp.empty() || tp.empty() || fp.empty()) return false;
+                   tp = compile("PsTone", "ps_5_0"), fp = compile("PsCopy", "ps_5_0"), tv = compile("VsTone", "vs_5_0"),
+                   fnv = compile("VsFinal", "vs_5_0"), xv = compile("VsFullTex", "vs_5_0"),
+                   xp = compile("PsExtra", "ps_5_0"), kp = compile("PsFake", "ps_5_0");
+        for (const auto* b : {&pv, &fv, &pp, &rp, &tp, &fp, &tv, &fnv, &xv, &xp, &kp})
+            if (b->empty()) return false;
+        names[0] = shader_name(rp);
+        names[1] = shader_name(tp);
+        names[2] = shader_name(fp);
         D3D11_BUFFER_DESC cb = {320, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
         D3D11_BUFFER_DESC ob = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        D3D11_SAMPLER_DESC sd = {};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        D3D11_SAMPLER_DESC ld = sd;
+        ld.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         return SUCCEEDED(d->CreateVertexShader(pv.data(), pv.size(), nullptr, &planeVs)) &&
                SUCCEEDED(d->CreateVertexShader(fv.data(), fv.size(), nullptr, &fullVs)) &&
+               SUCCEEDED(d->CreateVertexShader(tv.data(), tv.size(), nullptr, &toneVs)) &&
+               SUCCEEDED(d->CreateVertexShader(fnv.data(), fnv.size(), nullptr, &finalVs)) &&
+               SUCCEEDED(d->CreateVertexShader(xv.data(), xv.size(), nullptr, &texVs)) &&
                SUCCEEDED(d->CreatePixelShader(pp.data(), pp.size(), nullptr, &planePs)) &&
                SUCCEEDED(d->CreatePixelShader(rp.data(), rp.size(), nullptr, &resolvePs)) &&
                SUCCEEDED(d->CreatePixelShader(tp.data(), tp.size(), nullptr, &tonePs)) &&
                SUCCEEDED(d->CreatePixelShader(fp.data(), fp.size(), nullptr, &finalPs)) &&
-               SUCCEEDED(d->CreateBuffer(&cb, nullptr, &camera)) && SUCCEEDED(d->CreateBuffer(&ob, nullptr, &obj));
+               SUCCEEDED(d->CreatePixelShader(xp.data(), xp.size(), nullptr, &extraPs)) &&
+               SUCCEEDED(d->CreatePixelShader(kp.data(), kp.size(), nullptr, &fakePs)) &&
+               SUCCEEDED(d->CreateSamplerState(&sd, &pointClamp)) && SUCCEEDED(d->CreateSamplerState(&ld, &linClamp)) &&
+               SUCCEEDED(d->CreateBuffer(&cb, nullptr, &camera)) && SUCCEEDED(d->CreateBuffer(&ob, nullptr, &obj)) &&
+               SUCCEEDED(d->CreateBuffer(&ob, nullptr, &fakeCb));
     }
     bool texture(UINT w, UINT h, DXGI_FORMAT f, UINT samples, UINT bind, ComPtr<ID3D11Texture2D>& t) {
         D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, f, {samples, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0};
@@ -172,10 +250,11 @@ struct Gpu {
 struct Game {
     Gpu* g = nullptr;
     UINT W = 0, H = 0;
-    ComPtr<ID3D11Texture2D> scene, depth, resolve, tone, finalTex[2], swap[2][3];
-    ComPtr<ID3D11RenderTargetView> sceneRtv, resolveRtv, toneRtv, finalRtv[2];
+    ComPtr<ID3D11Texture2D> scene, depth, resolve, tone, finalTex[2], swap[2][3], extra[2];
+    ComPtr<ID3D11RenderTargetView> sceneRtv, resolveRtv, toneRtv, finalRtv[2], extraRtv[2];
     ComPtr<ID3D11DepthStencilView> dsv;
-    ComPtr<ID3D11ShaderResourceView> sceneSrv, resolveSrv, toneSrv;
+    ComPtr<ID3D11ShaderResourceView> sceneSrv, resolveSrv, toneSrv, extraSrv[2];
+    int extras = 0;  // 0.9.12: extra float passes between the resolve and the tone pass this frame (6: W4 can't replay)
     int frames = 0;
     uint64_t stateWrong = 0, resolves = 0;
     bool make() {
@@ -186,7 +265,12 @@ struct Game {
                   g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, resolve) &&
                   g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, tone) &&
                   g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[0]) &&
-                  g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[1]);
+                  g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[1]) &&
+                  g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, extra[0]) &&
+                  g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, extra[1]);
+        for (int k = 0; k < 2 && ok; ++k)
+            ok = SUCCEEDED(g->d->CreateRenderTargetView(extra[k].Get(), nullptr, &extraRtv[k])) &&
+                 SUCCEEDED(g->d->CreateShaderResourceView(extra[k].Get(), nullptr, &extraSrv[k]));
         for (int v = 0; v < 2; ++v)
             for (int i = 0; i < 3; ++i) ok = ok && g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1, rs, swap[v][i]);
         D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
@@ -269,17 +353,33 @@ struct Game {
                     if (u) u->Release();
             }
             c->PSSetShaderResources(0, 2, none);
+            // 0.9.12: another setup's extra float passes, each reading the one before (six: more than W4 takes)
+            ID3D11ShaderResourceView* latest = resolveSrv.Get();
+            for (int k = 0; k < extras; ++k) {
+                r = extraRtv[k & 1].Get();
+                c->OMSetRenderTargets(1, &r, nullptr);
+                viewport();
+                c->VSSetShader(g->texVs.Get(), nullptr, 0);
+                c->PSSetShader(g->extraPs.Get(), nullptr, 0);
+                c->PSSetShaderResources(0, 1, &latest);
+                c->Draw(3, 0);
+                c->PSSetShaderResources(0, 2, none);
+                latest = extraSrv[k & 1].Get();
+            }
+            ID3D11SamplerState* smp = g->pointClamp.Get();
+            c->PSSetSamplers(0, 1, &smp);
             r = toneRtv.Get();  // the tone pass (into 8 bits)
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
+            c->VSSetShader(g->toneVs.Get(), nullptr, 0);
             c->PSSetShader(g->tonePs.Get(), nullptr, 0);
-            s = resolveSrv.Get();
-            c->PSSetShaderResources(0, 1, &s);
+            c->PSSetShaderResources(0, 1, &latest);
             c->Draw(3, 0);
             c->PSSetShaderResources(0, 2, none);
             r = finalRtv[eye].Get();  // the final (into the eye's final)
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
+            c->VSSetShader(g->finalVs.Get(), nullptr, 0);
             c->PSSetShader(g->finalPs.Get(), nullptr, 0);
             s = toneSrv.Get();
             c->PSSetShaderResources(0, 1, &s);
@@ -310,6 +410,11 @@ std::vector<Seen> seen;
 int seenFrame = 0;
 bool fakeFails = false;
 
+// 0.9.12: what the fake writes: 0 kResult everywhere; 1 its colour copied (stretched to the output's size: an upscaler
+// that changes nothing); 2 its colour moved back by the jitter handed to it (an upscaler taking the jitter out by it).
+int fakeMode = 0;
+Gpu* fakeGpu = nullptr;
+
 bool fake_evaluate(ID3D11DeviceContext* context, const up::testing::Eval& e) {
     seen.push_back({e.view, e.width, e.height, e.outWidth, e.outHeight, e.jitterX, e.jitterY, e.reset, seenFrame});
     if (fakeFails) return false;
@@ -317,7 +422,54 @@ bool fake_evaluate(ID3D11DeviceContext* context, const up::testing::Eval& e) {
     context->GetDevice(&device);
     ComPtr<ID3D11RenderTargetView> rtv;
     device->CreateRenderTargetView(e.output, nullptr, &rtv);
-    context->ClearRenderTargetView(rtv.Get(), kResult);
+    if (fakeMode == 0 || !fakeGpu) {
+        context->ClearRenderTargetView(rtv.Get(), kResult);
+        return true;
+    }
+    // On a deferred context of its own, executed with the caller's state put back (the eye's is evaluated in place:
+    // its colour copied first).
+    ComPtr<ID3D11Texture2D> src;
+    if (!e.colour || FAILED(e.colour->QueryInterface(IID_PPV_ARGS(&src)))) return false;
+    D3D11_TEXTURE2D_DESC td = {};
+    src->GetDesc(&td);
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = 0;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.CPUAccessFlags = 0;
+    ComPtr<ID3D11Texture2D> copy;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11DeviceContext> dc;
+    ComPtr<ID3D11CommandList> list;
+    if (FAILED(device->CreateTexture2D(&td, nullptr, &copy)) ||
+        FAILED(device->CreateShaderResourceView(copy.Get(), nullptr, &srv)) ||
+        FAILED(device->CreateDeferredContext(0, &dc)))
+        return false;
+    dc->CopyResource(copy.Get(), src.Get());
+    const float k[8] = {static_cast<float>(e.colourX),
+                        static_cast<float>(e.colourY),
+                        static_cast<float>(e.width) / static_cast<float>(e.outWidth),
+                        static_cast<float>(e.height) / static_cast<float>(e.outHeight),
+                        fakeMode == 2 ? e.jitterX : 0.0f,
+                        fakeMode == 2 ? e.jitterY : 0.0f,
+                        1.0f / static_cast<float>(td.Width),
+                        1.0f / static_cast<float>(td.Height)};
+    dc->UpdateSubresource(fakeGpu->fakeCb.Get(), 0, nullptr, k, 0, 0);
+    dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    dc->VSSetShader(fakeGpu->fullVs.Get(), nullptr, 0);
+    dc->PSSetShader(fakeGpu->fakePs.Get(), nullptr, 0);
+    ID3D11Buffer* cb = fakeGpu->fakeCb.Get();
+    dc->PSSetConstantBuffers(0, 1, &cb);
+    ID3D11SamplerState* smp[2] = {fakeGpu->pointClamp.Get(), fakeGpu->linClamp.Get()};
+    dc->PSSetSamplers(0, 2, smp);
+    ID3D11ShaderResourceView* in = srv.Get();
+    dc->PSSetShaderResources(0, 1, &in);
+    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(e.outWidth), static_cast<float>(e.outHeight), 0, 1};
+    dc->RSSetViewports(1, &vp);
+    ID3D11RenderTargetView* out = rtv.Get();
+    dc->OMSetRenderTargets(1, &out, nullptr);
+    dc->Draw(3, 0);
+    if (FAILED(dc->FinishCommandList(FALSE, &list))) return false;
+    context->ExecuteCommandList(list.Get(), TRUE);
     return true;
 }
 
@@ -383,6 +535,53 @@ int SIM_QVFR_TEST_MAIN() {
     gpu.d = device.Get();
     gpu.c = context.Get();
     check(gpu.make(), "the game's shaders");
+    fakeGpu = &gpu;
+    {  // 0.9.12, the cars census's copy: cbCamera (320 bytes) and three 80-byte cbPerObject written by Map(WRITE_DISCARD),
+        // each copied whole by CopySubresourceRegion into one staging buffer (the camera at 0, object k at 320 + 80 k).
+        const D3D11_BUFFER_DESC ob = {80, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0,
+                                      0};
+        const D3D11_BUFFER_DESC sd = {320 + 80 * 3, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        const D3D11_BUFFER_DESC cd = {320, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0,
+                                      0};
+        ComPtr<ID3D11Buffer> object, camera, staging;
+        host.d3d11_hooks_bypass(1);  // (the test's own work, outside the game's frames)
+        bool ok = SUCCEEDED(device->CreateBuffer(&ob, nullptr, &object)) &&
+                  SUCCEEDED(device->CreateBuffer(&cd, nullptr, &camera)) &&
+                  SUCCEEDED(device->CreateBuffer(&sd, nullptr, &staging));
+        float cam[80] = {};
+        cam[48] = 1.5f, cam[49] = 2.5f, cam[50] = -3.5f;
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (ok && SUCCEEDED(context->Map(camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            std::memcpy(m.pData, cam, sizeof(cam));
+            context->Unmap(camera.Get(), 0);
+        }
+        const D3D11_BOX camBox = {0, 0, 0, 320, 1, 1}, objBox = {0, 0, 0, 80, 1, 1};
+        if (ok) context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, camera.Get(), 0, &camBox);
+        for (int k = 0; k < 3 && ok; ++k) {
+            float w[20] = {};
+            for (int i = 0; i < 20; ++i) w[i] = static_cast<float>(100 * k + i);
+            ok = SUCCEEDED(context->Map(object.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m));
+            if (ok) {
+                std::memcpy(m.pData, w, sizeof(w));
+                context->Unmap(object.Get(), 0);
+                context->CopySubresourceRegion(staging.Get(), 0, 320 + 80 * k, 0, 0, object.Get(), 0, &objBox);
+            }
+        }
+        size_t wrong = 0;
+        if (ok && SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+            const float* f = static_cast<const float*>(m.pData);
+            wrong += f[48] != 1.5f || f[49] != 2.5f || f[50] != -3.5f;
+            for (int k = 0; k < 3; ++k)
+                for (int i = 0; i < 20; ++i) wrong += f[80 + 20 * k + i] != static_cast<float>(100 * k + i);
+            context->Unmap(staging.Get(), 0);
+        } else {
+            ok = false;
+        }
+        host.d3d11_hooks_bypass(0);
+        check(ok && wrong == 0,
+              "the cars census's copy: cbCamera and each cbPerObject (Map WRITE_DISCARD) copied whole "
+              "into its place of one staging buffer, read back exactly");
+    }
     Game game;
     game.g = &gpu;
     game.W = W;
@@ -392,6 +591,8 @@ int SIM_QVFR_TEST_MAIN() {
                                 {{0, 0}, {static_cast<int32_t>(W), static_cast<int32_t>(H)}}};
     float head[3] = {0, 0, 0};
     bool fresh[4] = {};
+    ComPtr<ID3D11Texture2D> atlas;  // the last frame's atlas (0.9.12: its focus picture read)
+    float atlasUv[4][4] = {};
     uint64_t locateDiffer = 0;  // locates of one frame given different jitters
     // One frame as the layer plays it: the locate (the views noted, then jittered), the game's frame from the jittered
     // FOV, xrEndFrame (the helpers' frame boundaries, the mod's frame_end, the compose, frame generation's asks).
@@ -426,7 +627,10 @@ int SIM_QVFR_TEST_MAIN() {
         a->qvfr_take_frame(r);
         ID3D11Texture2D* const eyes[2] = {gm.swap[0][(gm.frames - 1) % 3].Get(), gm.swap[1][(gm.frames - 1) % 3].Get()};
         float u[4][4] = {};
-        const bool composed = a->qvfr_views_atlas_rects(eyes, rects, u) != nullptr;
+        ID3D11Texture2D* at = a->qvfr_views_atlas_rects(eyes, rects, u);
+        const bool composed = at != nullptr;
+        atlas = at;
+        std::memcpy(atlasUv, u, sizeof(u));
         for (int v = 0; v < 4; ++v) {
             simqvfr::games::FramegenView fv;
             fresh[v] = composed && a->framegen_view(v, fv) && fv.fresh;
@@ -578,6 +782,193 @@ int SIM_QVFR_TEST_MAIN() {
     }
     fakeFails = false;
     a->session_destroyed();
+    // ---- 0.9.12: the focus views upscaled whether or not W4 replays, at the focus scale 100 and 50 ----
+    // The fake moves its colour back by the jitter handed to it (an upscaler taking the jitter out), so a still frame's
+    // pictures compare across frames; W4 told the game's resolve, tone pass and final by their names (ac_w4_shaders): a
+    // frame without the extra passes is replayed by W4, one with six (more than W4 takes) by W3's transfer.
+    fakeMode = 2;
+    const std::wstring roles = L"resolve=" + std::wstring(gpu.names[0].begin(), gpu.names[0].end()) + L",tone=" +
+                               std::wstring(gpu.names[1].begin(), gpu.names[1].end()) + L",final=" +
+                               std::wstring(gpu.names[2].begin(), gpu.names[2].end());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", roles.c_str(), ini.c_str());
+    struct Pic {
+        std::vector<uint8_t> px;
+        int w = 0, h = 0;
+    };
+    const auto focus_picture = [&]() {
+        Pic p;
+        if (!atlas) return p;
+        UINT aw = 0, ah = 0;
+        const std::vector<uint8_t> all = gpu.read8(atlas.Get(), aw, ah);
+        const int x0 = static_cast<int>(std::lround(atlasUv[2][0] * aw)),
+                  y0 = static_cast<int>(std::lround(atlasUv[2][1] * ah));
+        p.w = static_cast<int>(std::lround(atlasUv[2][2] * aw));
+        p.h = static_cast<int>(std::lround(atlasUv[2][3] * ah));
+        if (all.empty() || x0 + p.w > static_cast<int>(aw) || y0 + p.h > static_cast<int>(ah)) return Pic();
+        p.px.resize(static_cast<size_t>(p.w) * p.h * 4);
+        for (int y = 0; y < p.h; ++y)
+            std::memcpy(p.px.data() + static_cast<size_t>(y) * p.w * 4,
+                        all.data() + (static_cast<size_t>(y0 + y) * aw + x0) * 4, static_cast<size_t>(p.w) * 4);
+        return p;
+    };
+    // The mean 8-bit difference of two pictures over their common part, `dx` columns of b moved (the control's crop).
+    const auto differ = [](const Pic& a, const Pic& b, int dx) {
+        if (a.px.empty() || a.w != b.w || a.h != b.h) return 255.0;
+        double sum = 0;
+        size_t n = 0;
+        for (int y = 2; y < a.h - 2; ++y)
+            for (int x = 2; x + dx < a.w - 2; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    sum += std::abs(static_cast<int>(a.px[(static_cast<size_t>(y) * a.w + x) * 4 + c]) -
+                                    static_cast<int>(b.px[(static_cast<size_t>(y) * a.w + x + dx) * 4 + c]));
+                    ++n;
+                }
+        return n ? sum / static_cast<double>(n) : 255.0;
+    };
+    struct Run {
+        uint64_t eyeEvals = 0, focusEvals = 0, frames = 0, smallFocus = 0;
+        Pic w4, transfer;
+    };
+    // `frames` still frames (the head at the origin) at the focus scale `scale`, extra passes as `extrasOf` says.
+    const auto still_run = [&](Game& gm, int scale, int frames, const auto& extrasOf) {
+        Run r;
+        up::settings_changed(settings(true, scale));
+        head[0] = head[1] = head[2] = 0;
+        for (int f = 0; f < frames; ++f) {
+            gm.extras = extrasOf(f);
+            seen.clear();
+            frame(gm);
+            if (f < 8) continue;  // (a scale change settles: the service's own frames)
+            ++r.frames;
+            for (const Seen& x : seen) {
+                (x.view >= 2 ? r.focusEvals : r.eyeEvals) += 1;
+                r.smallFocus +=
+                    x.view >= 2 && x.width == 140 && x.height == 112 && x.outWidth == 280 && x.outHeight == 224;
+            }
+            // (the last frame of a block: W4's when it had no extra passes, the transfer's when it had)
+            if (extrasOf(f + 1) != gm.extras) (gm.extras ? r.transfer : r.w4) = focus_picture();
+        }
+        if (gm.extras)
+            r.transfer = focus_picture();
+        else
+            r.w4 = focus_picture();
+        return r;
+    };
+    const auto new_session = [&](Game& gm, int extras) {
+        gm.extras = extras;
+        a->views_offered(W, H);
+        a->d3d11_session(device.Get());
+        gm.g = &gpu;
+        gm.W = W;
+        gm.H = H;
+        const bool made = gm.make();
+        for (int f = 0; f < 120; ++f) {  // (the eye order learned, the service started, W4's chain seen)
+            head[0] += 0.01f;
+            seen.clear();
+            frame(gm);
+            if (f > 30 && seen.size() == 4) break;
+        }
+        return made;
+    };
+    // Session 5: W4 never replays (six extra passes every frame).
+    const size_t logNever = log_text().size();
+    Game g5;
+    check(new_session(g5, 6), "W4 never replaying: a fresh game");
+    const auto always6 = [](int) { return 6; };
+    const Run n1 = still_run(g5, 100, 30, always6), n5 = still_run(g5, 50, 30, always6);
+    a->session_destroyed();
+    // Session 6: W4 comes and goes (blocks of 6 frames with and without the extra passes).
+    const size_t logCome = log_text().size();
+    Game g6;
+    check(new_session(g6, 0), "W4 coming and going: a fresh game");
+    const auto blocks = [](int f) { return (f / 6) % 2 ? 6 : 0; };
+    const Run c1 = still_run(g6, 100, 44, blocks), c5 = still_run(g6, 50, 44, blocks);
+    a->session_destroyed();
+    const size_t logComeEnd = log_text().size();
+    {
+        const std::string never = log_text().substr(logNever, logCome - logNever),
+                          come = log_text().substr(logCome, logComeEnd - logCome);
+        // W4's own count at the session's end: "N of M focus pictures by the game's own post replayed (K by W3's
+        // transfer".
+        const auto w4_counts = [](const std::string& s, unsigned long long& replayed, unsigned long long& viaTransfer) {
+            const size_t at = s.rfind("focus pictures (");
+            replayed = viaTransfer = 0;
+            if (at == std::string::npos) return false;
+            const size_t start = s.rfind(": ", at);
+            return start != std::string::npos &&
+                   sscanf_s(s.c_str() + start + 2, "%llu of %*llu focus pictures (%llu by W3's transfer", &replayed,
+                            &viaTransfer) == 2;
+        };
+        unsigned long long nr = 0, nt = 0, cr = 0, ct = 0;
+        const bool nOk = w4_counts(never, nr, nt), cOk = w4_counts(come, cr, ct);
+        std::snprintf(what, sizeof(what),
+                      "W4's own counts: never %llu replayed / %llu by the transfer (%s); coming and going %llu / %llu "
+                      "(%s)",
+                      nr, nt, nOk ? "read" : "NOT read", cr, ct, cOk ? "read" : "NOT read");
+        check(nOk && cOk && nr == 0 && nt > 0 && cr > 20 && ct > 20, what);
+        for (const Run* r : {&n1, &n5, &c1, &c5}) {
+            std::snprintf(what, sizeof(what),
+                          "%s, focus scale %d: the focus views evaluated %llu times, the eyes %llu, over %llu frames%s",
+                          r == &n1 || r == &n5 ? "W4 never" : "W4 coming and going", r == &n1 || r == &c1 ? 100 : 50,
+                          static_cast<unsigned long long>(r->focusEvals), static_cast<unsigned long long>(r->eyeEvals),
+                          static_cast<unsigned long long>(r->frames),
+                          r == &n5 || r == &c5 ? " (drawn 140x112, upscaled to 280x224 in every one)" : "");
+            check(r->eyeEvals == 2 * r->frames && r->focusEvals == r->eyeEvals &&
+                      (r == &n1 || r == &c1 || r->smallFocus == r->focusEvals),
+                  what);
+        }
+        const double w4VsTransfer1 = differ(c1.w4, c1.transfer, 0), w4VsTransfer5 = differ(c5.w4, c5.transfer, 0),
+                     neverVsW4 = differ(n1.transfer, c1.w4, 0), halfVsFull = differ(c5.w4, c1.w4, 0),
+                     halfTransferVsFull = differ(c5.transfer, n1.transfer, 0),
+                     control = differ(c1.w4, c1.w4, c1.w4.w / 8);
+        std::snprintf(what, sizeof(what),
+                      "the focus picture (%dx%d): W4's against the transfer's %.2f (scale 100) %.2f (scale 50); W4 "
+                      "never against W4's %.2f; scale 50 against 100 %.2f (W4) %.2f (the transfer); control: the "
+                      "picture against itself an eighth across %.2f (a wrong crop reads as this)",
+                      c1.w4.w, c1.w4.h, w4VsTransfer1, w4VsTransfer5, neverVsW4, halfVsFull, halfTransferVsFull,
+                      control);
+        std::printf("    %s\n", what);
+        // (each picture of a different still frame, moved back by its own jitter phase; the transfer's curve a few
+        // 8-bit steps from the tone pass's own mapping)
+        check(c1.w4.w == 280 && c5.transfer.w == 280 && w4VsTransfer1 < 3 && w4VsTransfer5 < 3 && neverVsW4 < 3 &&
+                  halfVsFull < 3 && halfTransferVsFull < 3 && control > 12,
+              what);
+        check(has_text(never, "W2's own box average of the room's samples") ||
+                  has_text(never, "the game's resolve draw replayed by W4"),
+              "the focus view's inputs line names where its colour came from");
+    }
+    // ---- 0.9.12: the dlss-steady control's window at the first still moment after session frame 300 ----
+    WritePrivateProfileStringW(L"mod_ac", L"ac_upscale_selftest", L"1", ini.c_str());
+    const size_t logSelf = log_text().size();
+    Game g7;
+    check(new_session(g7, 0), "the steady control's session: a fresh game");
+    up::settings_changed(settings(true, 100));
+    for (int f = 0; f < 300; ++f) {  // moving (no still texel) past session frame 300
+        head[0] += (f / 10) % 2 ? -0.02f : 0.02f;
+        frame(g7);
+    }
+    head[0] = head[1] = head[2] = 0;
+    for (int f = 0; f < 200; ++f) frame(g7);  // still: the window, then the steady pairs
+    a->session_destroyed();
+    WritePrivateProfileStringW(L"mod_ac", L"ac_upscale_selftest", L"0", ini.c_str());
+    {
+        const std::string self = log_text().substr(logSelf);
+        const auto line = [&](const char* t) {
+            const size_t at = self.find(t);
+            return at == std::string::npos ? std::string() : self.substr(at, self.find('\n', at) - at);
+        };
+        const std::string started = line("ac upscale: dlss-steady control window started"),
+                          steady = line("ac gate dlss-steady: "), control = line("ac gate dlss-steady control: ");
+        std::printf("    %s\n    %s\n    %s\n", started.c_str(), steady.c_str(), control.c_str());
+        check(!started.empty(), ("the window's start said: " + started).c_str());
+        check(steady.find("-> PASS") != std::string::npos, ("dlss-steady PASS: " + steady).c_str());
+        check(
+            control.find("FAIL as it must") != std::string::npos,
+            ("dlss-steady control FAIL as it must (an upscaler moving its colour back by a negated jitter): " + control)
+                .c_str());
+    }
+    fakeMode = 0;
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", nullptr, ini.c_str());
     const std::string all = log_text();
     const std::string log = all.substr(logStart, logMain - logStart), gate = all.substr(logMain, logGate - logMain),
                       off = all.substr(logGate, logOff - logGate), refusing = all.substr(logOff);
@@ -598,8 +989,10 @@ int SIM_QVFR_TEST_MAIN() {
               has(log,
                   "the eye's resolve target, after the game's "
                   "resolve draw") &&
-              has(log, "evaluated in place") && has(log, "W4's replay of the eye's resolve over the focus view"),
-          "the inputs lines: the eye's resolve target in place, the focus view's W4 replay");
+              has(log, "evaluated in place") && has(log, "the game's resolve draw replayed by W4") &&
+              has(log, "evaluated every frame whatever W4 replays after it"),
+          "the inputs lines: the eye's resolve target in place, the focus view's colour the game's resolve replayed "
+          "(0.9.12: at the eye's resolve, every frame)");
     check(passes("ac gate dlss-inputs: "), ("dlss-inputs PASS: " + line_of(gate, "ac gate dlss-inputs: ")).c_str());
     check(line_of(gate, "ac gate dlss-inputs control: ").find("FAIL as it must") != std::string::npos,
           ("dlss-inputs control FAIL as it must: " + line_of(gate, "ac gate dlss-inputs control: ")).c_str());

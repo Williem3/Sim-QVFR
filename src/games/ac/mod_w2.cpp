@@ -1253,7 +1253,8 @@ void W0::w2_snapshot(ID3D11DeviceContext* context, int e) {
     QueryPerformanceCounter(&t0);
     const W2Eye& g = w2Frame_[e];
     ID3D11ShaderResourceView* scene = w2_tools() ? w2_scene_view() : nullptr;
-    const uint32_t fw = g.fw, fh = g.fh;
+    // The room's focus view as drawn (0.9.12: drawn smaller for the upscaler, its render size; else the focus view's).
+    const uint32_t fw = static_cast<uint32_t>(g.fv.w), fh = static_cast<uint32_t>(g.fv.h);
     if (!scene || !w2_texture(w2FocusPre_[e], fw, fh, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
         !w2_texture(w2EyePre_[e], g.fit[2], g.fit[3], DXGI_FORMAT_R16G16B16A16_FLOAT, true))
         return;
@@ -1611,9 +1612,10 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             k.src[1] = static_cast<int32_t>(g.fit[1]);
             k.region[0] = static_cast<int32_t>(g.fit[2]);
             k.region[1] = static_cast<int32_t>(g.fit[3]);
-            // A focus pixel p: on the eye at f.xy + p * f.wh / fv.wh; its grid coordinate over the fit's rectangle.
-            k.grid[0] = g.f.w / g.fv.w / static_cast<float>(g.fit[2]) * kW2Grid;
-            k.grid[1] = g.f.h / g.fv.h / static_cast<float>(g.fit[3]) * kW2Grid;
+            // A focus pixel p: on the eye at f.xy + p * f.wh / (fw, fh) (0.9.12: the focus picture's size, not the
+            // room's drawn one, which is smaller for the upscaler); its grid coordinate over the fit's rectangle.
+            k.grid[0] = g.f.w / static_cast<float>(g.fw) / static_cast<float>(g.fit[2]) * kW2Grid;
+            k.grid[1] = g.f.h / static_cast<float>(g.fh) / static_cast<float>(g.fit[3]) * kW2Grid;
             k.grid[2] = (g.f.x - static_cast<float>(g.fit[0])) / static_cast<float>(g.fit[2]) * kW2Grid - 0.5f;
             k.grid[3] = (g.f.y - static_cast<float>(g.fit[1])) / static_cast<float>(g.fit[3]) * kW2Grid - 0.5f;
             k.misc[0] = strength;
@@ -1661,7 +1663,10 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             d->VSSetShader(w2Vs_, nullptr, 0);
             d->PSSetShader(w2ApplyPs_, nullptr, 0);
             d->PSSetConstantBuffers(0, 1, &w2K_);
-            ID3D11ShaderResourceView* applyIn[4] = {w2FocusPre_[e].srv, nullptr, w2CurveSrv_, w2ResidSrv_};
+            // (0.9.12: the focus colour the upscaler made at the eye's resolve, the one W4 reads too)
+            ID3D11ShaderResourceView* focusIn = up_focus_picture(d, e, fw, fh, w2Snap_[e].frame);
+            ID3D11ShaderResourceView* applyIn[4] = {focusIn ? focusIn : w2FocusPre_[e].srv, nullptr, w2CurveSrv_,
+                                                    w2ResidSrv_};
             d->PSSetShaderResources(0, 4, applyIn);
             const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(fw), static_cast<float>(fh), 0, 1};
             d->RSSetViewports(1, &vp);

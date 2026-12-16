@@ -72,6 +72,12 @@
 // the located FOV and the focus remap, the vectors by the helper; its gates with ac_checks. The UI mask follows every HUD
 // shader reading the learned UI target; frame generation's head box default 1.45 m to either side; the cars census
 // (with ac_fg_probe, log only: mod_cars_logic.h).
+//
+// 0.9.12: W4 replays up to three extra per-pixel passes before the tone pass, W3's transfer fits a low quantile
+// (ac_w2_fit; issue 126). The focus views are upscaled at their eye's resolve every frame whether or not W4 replays
+// (W4's replay and W3's transfer read the same upscaled colour; a focus view drawn smaller works on both paths); the
+// fg-vectors check takes the jitter of both its frames out; the dlss-steady control's window starts at the session's
+// first still moment; the cars census copies every scene draw's world matrix on its pairs and classes what moves.
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -89,7 +95,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.11";
+constexpr const char* kVersion = "0.9.12";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
