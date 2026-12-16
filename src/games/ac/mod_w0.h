@@ -923,6 +923,7 @@ public:
     ID3D11ComputeShader* w2CurveCs_ = nullptr;
     ID3D11ComputeShader* w2FitQCs_ = nullptr;  // the low-quantile fit's (ac_w2_fit 1)
     ID3D11ComputeShader* w2CurveQCs_ = nullptr;
+    bool w2QuantileOk_ = false;  // FitQ and CurveQ made (else the mean fit, said once)
     ID3D11ComputeShader* w2ResidualCs_ = nullptr;
     ID3D11Buffer* w2K_ = nullptr;
     ID3D11SamplerState* w2Sampler_ = nullptr;
@@ -995,6 +996,7 @@ public:
         int eye = -1;  // the game's eye the measured view is (W4's split)
         uint64_t sig = 0;  // W4's replay check: the chain's signature (w4_chain_signature) it proves or refuses
         bool known = true; // ... a chain of known shaders (else found by structure)
+        bool extras = false;  // ... with extra passes (w4_check_pass's stricter rule)
         ID3D11Texture2D* saveA = nullptr;
         ID3D11Texture2D* saveB = nullptr;
         int32_t saveARect[4] = {}, saveBRect[4] = {};
@@ -1074,6 +1076,8 @@ public:
     void w4_release();
     void w4_frame_begin();
     void w4_drop_passes();
+    void w4_drop_pass(W4Pass& p);  // its references released
+    void w4_prune_extras(int from);
     bool w4_tools();
     bool w4_image(W4Img& img, uint32_t w, uint32_t h, DXGI_FORMAT format, DXGI_FORMAT rtvFormat);
     ID3D11ShaderResourceView* w4_view(W4Img& img, DXGI_FORMAT format);
@@ -1156,6 +1160,7 @@ public:
     uint64_t w4WhyFrame_[2] = {UINT64_MAX, UINT64_MAX};
     uint64_t w4DoneSig_[2] = {};        // the chain eye e's replay ran with (its signature), known shaders or not
     bool w4DoneKnown_[2] = {true, true};
+    bool w4DoneExtras_[2] = {};
     bool w4DoneHw_[2] = {};
     std::vector<uint64_t> w4Proven_, w4Refused_;  // chains by structure a replay check proved / refused this session
     W3Compares w4Judge_, w4Check_;

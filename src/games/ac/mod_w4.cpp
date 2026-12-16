@@ -207,6 +207,7 @@ void W0::w4_session_start() {
         w4WhyFrame_[e] = UINT64_MAX;
         w4DoneSig_[e] = 0;
         w4DoneKnown_[e] = true;
+        w4DoneExtras_[e] = false;
         w4DoneHw_[e] = false;
     }
     if (!w4Settings_.on)
@@ -241,17 +242,42 @@ void W0::w4_session_start() {
         log("W4 (session): ac_w2 is 0: W4 replays the post on W2's focus view, so it is off this session");
 }
 
+void W0::w4_drop_pass(W4Pass& p) {
+    drop(p.ps);
+    drop(p.twin);
+    for (ID3D11SamplerState*& s : p.samplers)
+        drop(s);
+    for (ID3D11ShaderResourceView*& v : p.srvs)
+        drop(v);
+}
+
 void W0::w4_drop_passes() {
     for (W4Pass& p : w4Pass_) {
-        drop(p.ps);
-        drop(p.twin);
-        for (ID3D11SamplerState*& s : p.samplers)
-            drop(s);
-        for (ID3D11ShaderResourceView*& v : p.srvs)
-            drop(v);
+        w4_drop_pass(p);
         p = W4Pass();
     }
     w4Chain_ = W4ChainSeen();
+}
+
+// The tone pass reads extra pass `from` (-1: the input pass): the extra passes off its path dropped (side passes), the
+// rest moved to the first slots in order, their constant buffers' snapshots with them.
+void W0::w4_prune_extras(int from) {
+    int keep[kW4MaxExtra];
+    const int n = w4_extra_path(w4Chain_, from, keep);
+    if (n == w4Chain_.extras)
+        return;
+    for (int k = 0; k < w4Chain_.extras; ++k)
+        if (std::find(keep, keep + n, k) == keep + n) {
+            w4_drop_pass(w4Pass_[kW4Roles + k]);
+            w4Pass_[kW4Roles + k] = W4Pass();
+        }
+    for (int i = 0; i < n; ++i)
+        if (keep[i] != i) {  // (keep[i] > i: slot i's pass was dropped)
+            std::swap(w4Pass_[kW4Roles + i], w4Pass_[kW4Roles + keep[i]]);
+            std::swap(w4Cb_[kW4Roles + i], w4Cb_[kW4Roles + keep[i]]);
+            std::swap(w4CbBytes_[kW4Roles + i], w4CbBytes_[kW4Roles + keep[i]]);
+        }
+    w4_keep_extras(w4Chain_, keep, n);
 }
 
 void W0::w4_release() {
@@ -457,21 +483,26 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
         // A known shader whose role is taken may be an extra pass (YEBIS's input copy after an extra effect).
         const bool knownTaken = role >= 0 && w4Chain_.seen[role];
         const bool extraPlace = latest == static_cast<int>(W4Role::Input) || latest == kW4Extra;
+        // (a known tone pass after extra passes: which output it reads, for the path kept)
+        const bool knownTone = role == static_cast<int>(W4Role::Tone) && !knownTaken && w4Chain_.extras > 0;
+        int from = -1;
         if (knownTaken)
             role = -1;
-        if (role < 0 && (by == W4By::None || extraPlace) && w4Settings_.structure &&
+        if (((role < 0 && (by == W4By::None || extraPlace)) || knownTone) && w4Settings_.structure &&
             !w4Chain_.seen[static_cast<int>(W4Role::Final)]) {  // (the chain complete: no state read after it)
             W4DrawFacts d;
             if (w4_facts(context, info, e, d)) {
                 const W4Match m = w4_match(w4Chain_, latest, d, w4Shaders_, true);
                 role = m.role;
                 by = m.by;
+                from = m.from;
                 if (!m.miss.empty() && w4Chain_.miss.empty())
                     w4Chain_.miss = m.miss;
             }
         }
         if (role == kW4Extra && w4Chain_.extras < kW4MaxExtra) {
             const int k = w4Chain_.extras, slot = kW4Roles + k;
+            w4Chain_.extraParent[k] = from;
             w4_record(context, slot, W4Role::Count, e, ps, info);
             w4Pass_[slot].by = W4By::Structure;
             w4Pass_[slot].layout = w4_extra_layout(info.facts);
@@ -482,6 +513,8 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
             w4Latest_ = slot;
             w4EyeChain_[e] = w4Chain_;
         } else if (role >= 0 && role < kW4Roles && !w4Chain_.seen[role]) {
+            if (role == static_cast<int>(W4Role::Tone) && w4Chain_.extras > 0)
+                w4_prune_extras(from);
             w4_record(context, role, static_cast<W4Role>(role), e, ps, info);
             w4Pass_[role].by = by;
             w4Chain_.by[role] = by;
@@ -619,6 +652,9 @@ bool W0::w4_facts(ID3D11DeviceContext* context, const PsInfo& info, int e, W4Dra
     if (!d.targetEyeSize || !d.targetSingle || !d.fullScreen)
         return true;
     const void* latest = w4Latest_ >= 0 ? w4Pass_[w4Latest_].target : nullptr;
+    // After the input pass the chain's open outputs: the input pass's and each extra pass's (the most recent one read).
+    const bool open = w4Latest_ == static_cast<int>(W4Role::Input) || w4Latest_ >= kW4Roles;
+    const void* inputOut = w4Pass_[static_cast<int>(W4Role::Input)].target;
     ID3D11ShaderResourceView* srvs[16] = {};
     context->PSGetShaderResources(0, 16, srvs);
     for (int s = 0; s < 16; ++s) {
@@ -630,8 +666,18 @@ bool W0::w4_facts(ID3D11DeviceContext* context, const PsInfo& info, int e, W4Dra
         if (declared && r) {
             if (r == sceneResource_ && d.sceneMsSlot < 0)
                 d.sceneMsSlot = s;
-            if (latest && r == latest && d.chainSlot < 0)
+            if (open) {
+                int node = inputOut && r == inputOut ? -1 : -2;
+                for (int j = 0; j < w4Chain_.extras && j < kW4MaxExtra; ++j)
+                    if (r == w4Pass_[kW4Roles + j].target)
+                        node = j;
+                if (node > -2 && (d.chainSlot < 0 || node > d.chainNode)) {
+                    d.chainSlot = s;
+                    d.chainNode = node;
+                }
+            } else if (latest && r == latest && d.chainSlot < 0) {
                 d.chainSlot = s;
+            }
         }
         drop(r);
         drop(srvs[s]);
@@ -703,8 +749,8 @@ void W0::w4_record(ID3D11DeviceContext* context, int slot, W4Role role, int eye,
     const int closest = extra >= 0 ? static_cast<int>(W4Role::Tone) : r;
     if (role == W4Role::Resolve)
         expect = sceneResource_;
-    else if (extra > 0)
-        expect = w4Pass_[kW4Roles + extra - 1].target;
+    else if (extra >= 0 && w4Chain_.extraParent[extra] >= 0)
+        expect = w4Pass_[kW4Roles + w4Chain_.extraParent[extra]].target;
     else if (role == W4Role::Tone && w4Chain_.extras > 0)
         expect = w4Pass_[kW4Roles + w4Chain_.extras - 1].target;
     else
@@ -1091,6 +1137,7 @@ void W0::w4_after_final(ID3D11DeviceContext* context, int e, const SqvfrDrawCall
     const uint64_t sig = w4_chain_signature(w4Chain_);
     w4DoneSig_[e] = sig;
     w4DoneKnown_[e] = w4_chain_known(w4Chain_);
+    w4DoneExtras_[e] = w4Chain_.extras > 0;
     w4DoneHw_[e] = w4Chain_.by[static_cast<int>(W4Role::Resolve)] == W4By::HardwareResolve;
     // Each distinct chain said once (the first one, the hardware resolve's, one found by structure), at most 8.
     const std::string sigKey = printf_string("chain %016llx", static_cast<unsigned long long>(sig));
@@ -1271,6 +1318,7 @@ void W0::w4_check_measure(ID3D11DeviceContext* d, int v, int e, const W2Eye& g, 
         r->eye = e;
         r->sig = w4DoneSig_[e];
         r->known = w4DoneKnown_[e];
+        r->extras = w4DoneExtras_[e];
     }
     ++w4c_.checks;
 }

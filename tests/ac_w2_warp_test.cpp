@@ -92,6 +92,13 @@ float4 PsFinal(float4 p : SV_Position) : SV_Target {
     float2 d = p.xy / cam[14].xy - float2(0.2, 0.3);
     return float4(Tone(c) * (1 - 1.2 * dot(d, d)), 1);
 }
+// issue 126: the same with a strong green glow added over a disc (map: its centre in eye pixels, its radius, the
+// glow): an emissive light's glare over a quarter of the focus box.
+float4 PsFinalGlow(float4 p : SV_Position) : SV_Target {
+    float4 o = PsFinal(p);
+    o.g = saturate(o.g + map.w * saturate((map.z - length(p.xy - map.xy)) / 4));
+    return o;
+}
 )";
 
 std::vector<uint8_t> compile(const char* entry, const char* profile) {
@@ -136,13 +143,15 @@ struct Gpu {
     ID3D11Device* d = nullptr;
     ID3D11DeviceContext* c = nullptr;
     ComPtr<ID3D11VertexShader> planeVs, fullVs;
-    ComPtr<ID3D11PixelShader> planePs, screenPs, screenRefPs, resolvePs, finalPs;
+    ComPtr<ID3D11PixelShader> planePs, screenPs, screenRefPs, resolvePs, finalPs, finalGlowPs;
     ComPtr<ID3D11Buffer> camera, obj, refMap;
     bool make() {
         const auto pv = compile("VsPlane", "vs_5_0"), fv = compile("VsFull", "vs_5_0"), pp = compile("PsPlane", "ps_5_0"),
                    sp = compile("PsScreen", "ps_5_0"), sr = compile("PsScreenRef", "ps_5_0"),
-                   rp = compile("PsResolve", "ps_5_0"), fp = compile("PsFinal", "ps_5_0");
-        if (pv.empty() || fv.empty() || pp.empty() || sp.empty() || sr.empty() || rp.empty() || fp.empty())
+                   rp = compile("PsResolve", "ps_5_0"), fp = compile("PsFinal", "ps_5_0"),
+                   gp = compile("PsFinalGlow", "ps_5_0");
+        if (pv.empty() || fv.empty() || pp.empty() || sp.empty() || sr.empty() || rp.empty() || fp.empty() ||
+            gp.empty())
             return false;
         D3D11_BUFFER_DESC cb = {320, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         D3D11_BUFFER_DESC ob = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
@@ -154,6 +163,7 @@ struct Gpu {
                SUCCEEDED(d->CreatePixelShader(sr.data(), sr.size(), nullptr, &screenRefPs)) &&
                SUCCEEDED(d->CreatePixelShader(rp.data(), rp.size(), nullptr, &resolvePs)) &&
                SUCCEEDED(d->CreatePixelShader(fp.data(), fp.size(), nullptr, &finalPs)) &&
+               SUCCEEDED(d->CreatePixelShader(gp.data(), gp.size(), nullptr, &finalGlowPs)) &&
                SUCCEEDED(d->CreateBuffer(&cb, nullptr, &camera)) && SUCCEEDED(d->CreateBuffer(&ob, nullptr, &obj)) &&
                SUCCEEDED(d->CreateBuffer(&rb, nullptr, &refMap));
     }
@@ -213,6 +223,7 @@ struct Game {
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11ShaderResourceView> sceneSrv, resolveSrv;
     int frames = 0;
+    bool glow = false;  // issue 126: the final with PsFinalGlow
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -266,7 +277,14 @@ struct Game {
             r = finalRtv[eye].Get();
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
-            c->PSSetShader(g->finalPs.Get(), nullptr, 0);
+            if (glow) {  // the disc over the left half of the focus box (centred on the view axis, 0.735 tangents wide)
+                const float* e = kEye[viewOf[eye]];
+                const float bw = 0.735f / (e[1] - e[0]) * W, bh = 0.735f / (e[2] - e[3]) * H;
+                const float map[4] = {-e[0] / (e[1] - e[0]) * W - 0.25f * bw, e[2] / (e[2] - e[3]) * H,
+                                      0.28f * std::sqrt(bw * bh), 0.4f};
+                c->UpdateSubresource(g->refMap.Get(), 0, nullptr, map, 0, 0);
+            }
+            c->PSSetShader(glow ? g->finalGlowPs.Get() : g->finalPs.Get(), nullptr, 0);
             s = resolveSrv.Get();
             c->PSSetShaderResources(0, 1, &s);
             c->Draw(3, 0);
@@ -631,6 +649,7 @@ int SIM_QVFR_TEST_MAIN() {
     // ac_w2_fit=0: the mean fit (0.9.3's shaders): on this glow-free post the same transfer as the low-quantile fit's.
     {
         WritePrivateProfileStringW(L"mod_ac", L"ac_w2_fit", L"0", ini.c_str());
+        const size_t logFit0 = log_text().size();
         a->d3d11_session(device.Get());
         a->views_offered(W, H);
         Game g3;
@@ -639,8 +658,8 @@ int SIM_QVFR_TEST_MAIN() {
         g3.H = H;
         check(g3.make(), "ac_w2_fit=0: a fresh game");
         composed = 0;
-        run(g3, 30);
-        check(composed >= 25, "ac_w2_fit=0: composed");
+        run(g3, 150);  // (long enough for the transfer to be timed)
+        check(composed >= 140, "ac_w2_fit=0: composed");
         UINT w0 = 0, h0 = 0;
         const std::vector<uint8_t> px = gpu.read(atlas, 4, w0, h0);
         a->session_destroyed();
@@ -653,7 +672,62 @@ int SIM_QVFR_TEST_MAIN() {
                       "fit's %.2f, %.2f)",
                       meanM * 255, p99M * 255, mean * 255, p99 * 255);
         check(meanM * 255 < 2.5 && p99M * 255 < 10 && std::fabs(meanM - mean) * 255 < 1, what);
+        // The transfer's GPU time a frame (stamps 8-9 round the atlas's work: the fit, the curve, the residual, the
+        // apply), each fit's session (WARP: a CPU rasteriser, so only the ratio means anything).
+        const auto transfer_ms = [](const std::string& l) {
+            const size_t at = l.rfind(", the transfer ");
+            return at == std::string::npos ? std::string("(none)") : l.substr(at + 2, l.find(';', at) - at - 2);
+        };
+        const std::string all = log_text();
+        for (size_t at = all.find("W2: the focus view ", logStart); at != std::string::npos;
+             at = all.find("W2: the focus view ", at + 1))
+            std::printf("the transfer's GPU time (ac_w2_fit %d): %s\n", at >= logFit0 ? 0 : 1,
+                        transfer_ms(all.substr(at, all.find('\n', at) - at)).c_str());
     }
+    // issue 126 on the GPU: a strong green glow over a disc in the focus box's left half. The focus picture's right
+    // part, away from it, against the glow-free reference, each pixel's green over its red and blue (8-bit steps, its
+    // size averaged: the residual cancels a cell's mean, not the tint of the pixels whose bins the glow lifted): the
+    // mean fit (ac_w2_fit 0) tints them, the low-quantile fit (the default) stays at the glow-free picture's.
+    const auto right_tint = [&](const std::vector<uint8_t>& px, UINT stride) {
+        double s = 0;
+        size_t n = 0;
+        for (UINT y = 0; y < FH; ++y)
+            for (UINT x = FW * 13 / 20; x < FW; ++x, ++n) {
+                double er[3];
+                for (int ch = 0; ch < 3; ++ch)
+                    er[ch] = px[(static_cast<size_t>(H + y) * stride + x) * 4 + ch] - 255.0 * expected(x, y, ch);
+                s += std::fabs(er[1] - (er[0] + er[2]) / 2);
+            }
+        return n ? s / static_cast<double>(n) : 99.0;
+    };
+    const double clean =
+        atlasPx.size() == static_cast<size_t>(aw) * ah * 4 && aw == 2 * W ? right_tint(atlasPx, aw) : 99;
+    double tint[2] = {99, 99};
+    for (int fit = 0; fit < 2; ++fit) {
+        if (fit == 0)
+            WritePrivateProfileStringW(L"mod_ac", L"ac_w2_fit", L"0", ini.c_str());
+        a->d3d11_session(device.Get());
+        a->views_offered(W, H);
+        Game gg;
+        gg.g = &gpu;
+        gg.W = W;
+        gg.H = H;
+        gg.glow = true;
+        check(gg.make(), "the glow: a fresh game");
+        composed = 0;
+        run(gg, 30);
+        UINT w0 = 0, h0 = 0;
+        const std::vector<uint8_t> px = gpu.read(atlas, 4, w0, h0);
+        a->session_destroyed();
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w2_fit", nullptr, ini.c_str());
+        if (composed >= 25 && px.size() == static_cast<size_t>(w0) * h0 * 4 && w0 == 2 * W)
+            tint[fit] = right_tint(px, w0);
+    }
+    std::snprintf(what, sizeof(what),
+                  "a green glow over the box's left half: its right part's pixels tinted by %.2f 8-bit steps with "
+                  "the mean fit, %.2f with the low-quantile fit (%.2f without the glow)",
+                  tint[0], tint[1], clean);
+    check(tint[0] > tint[1] + 0.5 && tint[1] < clean + 0.3, what);
 
     const std::string log = log_text().substr(logStart, logMain - logStart);
     const auto has = [&](const char* s) { return log.find(s) != std::string::npos; };

@@ -141,8 +141,9 @@ void Curve(uint3 gid : SV_GroupID, uint b : SV_GroupIndex) {
     curveOut[ch * BINS + b] = y;
 }
 // The low-quantile fit (ac_w2_fit 1): per channel, bin and level of 4 8-bit steps a count and the sum of the values'
-// offsets in the level; per channel, bin and sixteenth of the bin a count. A group: 32 x 32 pixels, one channel at a
-// time in groupshared (a count of at most 1024 in the low 16 bits, the offsets' sum, at most 3072, in the high 16).
+// offsets in the level; per channel, bin and sixteenth of the bin a count. A group: 64 x 64 pixels (each thread 16,
+// keyed once: bin, sixteenth and 8-bit value a channel), one channel at a time in groupshared (a count of at most 4096
+// in the low 16 bits, the offsets' sum, at most 12288, in the high 16): the clear and the flush shared by 4096 pixels.
 #define QUANT 0.25
 #define POSTL 64
 #define PRES 16
@@ -150,28 +151,31 @@ void Curve(uint3 gid : SV_GroupID, uint b : SV_GroupIndex) {
 groupshared uint gq[BINS * POSTL + BINS * PRES];
 [numthreads(16, 16, 1)]
 void FitQ(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_GroupIndex) {
-    float3 c[4];
-    uint3 o[4];
-    bool inside[4];
-    [unroll] for (uint k = 0; k < 4; ++k) {
-        int2 p = int2(gid.xy * 32 + gt.xy * 2 + uint2(k & 1, k >> 1));
-        inside[k] = p.x < region.x && p.y < region.y;
-        c[k] = inside[k] ? pre.Load(int3(p, 0)).rgb : 0;
-        o[k] = inside[k] ? (uint3)(saturate(post.Load(int3(p + src.xy, 0)).rgb) * 255.0 + 0.5) : 0;
+    uint key[48];  // pixel k, channel ch at k * 3 + ch: bin | sixteenth << 6 | value << 10; ~0: outside
+    [unroll] for (uint k = 0; k < 16; ++k) {
+        int2 p = int2(gid.xy * 64 + gt.xy + 16 * uint2(k & 3, k >> 2));
+        bool inside = p.x < region.x && p.y < region.y;
+        float3 c = inside ? pre.Load(int3(p, 0)).rgb : 0;
+        uint3 o = inside ? (uint3)(saturate(post.Load(int3(p + src.xy, 0)).rgb) * 255.0 + 0.5) : 0;
+        [unroll] for (uint ch = 0; ch < 3; ++ch) {
+            float t = (log2(max(c[ch], 1e-7)) - LMIN) / (LMAX - LMIN) * BINS;
+            uint b = (uint)clamp(floor(t), 0, BINS - 1);
+            uint s = (uint)clamp(floor((t - b) * PRES), 0, PRES - 1);
+            key[k * 3 + ch] = inside ? (b | (s << 6) | (o[ch] << 10)) : 0xffffffff;
+        }
     }
     [unroll] for (uint ch = 0; ch < 3; ++ch) {
         for (uint i = gi; i < BINS * (POSTL + PRES); i += 256)
             gq[i] = 0;
         GroupMemoryBarrierWithGroupSync();
-        [unroll] for (uint j = 0; j < 4; ++j)
-            if (inside[j]) {
-                float t = (log2(max(c[j][ch], 1e-7)) - LMIN) / (LMAX - LMIN) * BINS;
-                uint b = (uint)clamp(floor(t), 0, BINS - 1);
-                uint s = (uint)clamp(floor((t - b) * PRES), 0, PRES - 1);
-                uint q = o[j][ch], was;
+        [unroll] for (uint j = 0; j < 16; ++j) {
+            uint e = key[j * 3 + ch], was;
+            if (e != 0xffffffff) {
+                uint b = e & 63, s = (e >> 6) & 15, q = e >> 10;
                 InterlockedAdd(gq[b * POSTL + (q >> 2)], 1 + ((q & 3) << 16), was);
                 InterlockedAdd(gq[BINS * POSTL + b * PRES + s], 1, was);
             }
+        }
         GroupMemoryBarrierWithGroupSync();
         for (uint m = gi; m < BINS * (POSTL + PRES); m += 256) {
             uint v = gq[m], was;
@@ -1136,8 +1140,16 @@ bool W0::w2_tools() {
     bool ok = w2_compile("VS", "vs_5_0", &vs) && w2_compile("Resolve", "ps_5_0", &resolve) &&
               w2_compile("Apply", "ps_5_0", &apply) && w2_compile("Upscale", "ps_5_0", &upscale) &&
               w2_compile("Fit", "cs_5_0", &fit) && w2_compile("Curve", "cs_5_0", &curve) &&
-              w2_compile("Residual", "cs_5_0", &residual) && w2_compile("FitQ", "cs_5_0", &fitQ) &&
-              w2_compile("CurveQ", "cs_5_0", &curveQ);
+              w2_compile("Residual", "cs_5_0", &residual);
+    // The low-quantile fit's own: without them the mean fit (W2 stays on).
+    w2QuantileOk_ = w2_compile("FitQ", "cs_5_0", &fitQ) && w2_compile("CurveQ", "cs_5_0", &curveQ) &&
+                    SUCCEEDED(device_->CreateComputeShader(fitQ->GetBufferPointer(), fitQ->GetBufferSize(), nullptr,
+                                                           &w2FitQCs_)) &&
+                    SUCCEEDED(device_->CreateComputeShader(curveQ->GetBufferPointer(), curveQ->GetBufferSize(), nullptr,
+                                                           &w2CurveQCs_));
+    if (!w2QuantileOk_ && w2Settings_.lowQuantile)
+        log("W2: the low-quantile fit's shaders couldn't be made: the curve each bin's mean (ac_w2_fit 0's fit) "
+            "instead");
     ok = ok && SUCCEEDED(device_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &w2Vs_)) &&
          SUCCEEDED(device_->CreatePixelShader(resolve->GetBufferPointer(), resolve->GetBufferSize(), nullptr, &w2ResolvePs_)) &&
          SUCCEEDED(device_->CreatePixelShader(apply->GetBufferPointer(), apply->GetBufferSize(), nullptr, &w2ApplyPs_)) &&
@@ -1145,11 +1157,7 @@ bool W0::w2_tools() {
          SUCCEEDED(device_->CreateComputeShader(fit->GetBufferPointer(), fit->GetBufferSize(), nullptr, &w2FitCs_)) &&
          SUCCEEDED(device_->CreateComputeShader(curve->GetBufferPointer(), curve->GetBufferSize(), nullptr, &w2CurveCs_)) &&
          SUCCEEDED(device_->CreateComputeShader(residual->GetBufferPointer(), residual->GetBufferSize(), nullptr,
-                                                &w2ResidualCs_)) &&
-         SUCCEEDED(device_->CreateComputeShader(fitQ->GetBufferPointer(), fitQ->GetBufferSize(), nullptr,
-                                                &w2FitQCs_)) &&
-         SUCCEEDED(device_->CreateComputeShader(curveQ->GetBufferPointer(), curveQ->GetBufferSize(), nullptr,
-                                                &w2CurveQCs_));
+                                                &w2ResidualCs_));
     for (ID3DBlob* b : {vs, resolve, apply, upscale, fit, curve, residual, fitQ, curveQ})
         if (b)
             b->Release();
@@ -1617,19 +1625,20 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             d->UpdateSubresource(w2K_, 0, nullptr, &k, 0, 0);
             // The fit: the eye's "before" against its final over the focus rectangle.
             d->ClearUnorderedAccessViewUint(w2AccUav_, zeros);
-            d->CSSetShader(w2Settings_.lowQuantile ? w2FitQCs_ : w2FitCs_, nullptr, 0);
+            const bool quantile = w2Settings_.lowQuantile && w2QuantileOk_;
+            d->CSSetShader(quantile ? w2FitQCs_ : w2FitCs_, nullptr, 0);
             d->CSSetConstantBuffers(0, 1, &w2K_);
             ID3D11ShaderResourceView* fitIn[2] = {w2EyePre_[e].srv, w2AtlasPostSrv_};
             d->CSSetShaderResources(0, 2, fitIn);
             d->CSSetUnorderedAccessViews(0, 1, &w2AccUav_, nullptr);
-            if (w2Settings_.lowQuantile)  // (32 x 32 pixels a group)
-                d->Dispatch((g.fit[2] + 31) / 32, (g.fit[3] + 31) / 32, 1);
+            if (quantile)  // (64 x 64 pixels a group)
+                d->Dispatch((g.fit[2] + 63) / 64, (g.fit[3] + 63) / 64, 1);
             else
                 d->Dispatch((g.fit[2] + 15) / 16, (g.fit[3] + 15) / 16, 1);
             d->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
             d->CSSetShaderResources(0, 4, none);
             // The curve.
-            d->CSSetShader(w2Settings_.lowQuantile ? w2CurveQCs_ : w2CurveCs_, nullptr, 0);
+            d->CSSetShader(quantile ? w2CurveQCs_ : w2CurveCs_, nullptr, 0);
             d->CSSetShaderResources(0, 1, &w2AccSrv_);
             d->CSSetUnorderedAccessViews(0, 1, &w2CurveUav_, nullptr);
             d->Dispatch(3, 1, 1);
@@ -2157,7 +2166,7 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
             const W3Measure ms = acmod::w3_measure(cells.data(), r.gw, r.gh, r.focus);
             std::string why;
             if (r.kind == 2) {  // W4's replay check: its own rule
-                const bool ok = w4_check_pass(ms, &why);
+                const bool ok = w4_check_pass(ms, &why, r.extras);
                 w4Check_.add(ms, ok);
                 w4_prove(r.sig, r.known, ok, ms);
                 log(printf_string("W4 replay check (frame %llu, view %d = the game's eye %d, the post replayed on the eye's "

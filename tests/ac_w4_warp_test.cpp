@@ -132,6 +132,12 @@ float4 PsEffect(float4 p : SV_Position, float4 uv : TEXCOORD0) : SV_Target {
     float l = dot(c.rgb, float3(0.3, 0.59, 0.11));
     return float4(max(lerp(l.xxx, c.rgb, 1.2), 0) * 0.95, c.a);
 }
+// ... or a vignette by its own UV (a screen-position effect: W4's replay can't place it, its check must refuse it).
+float4 PsVig(float4 uv : TEXCOORD0) : SV_Target {
+    float4 c = tA.SampleLevel(s0, uv.xy, 0);
+    float2 d = uv.xy - 0.5;
+    return float4(c.rgb * saturate(1 - 1.5 * dot(d, d)), c.a);
+}
 float4 PsInput(float4 uv : TEXCOORD0) : SV_Target {
     float a = tA.SampleLevel(s0, uv.xy, 0).a;
     return float4(tB.SampleLevel(s1, uv.xy, 0).rgb * modulate.rgb, a);
@@ -237,7 +243,7 @@ struct Gpu {
     ID3D11DeviceContext* c = nullptr;
     ComPtr<ID3D11VertexShader> planeVs, fullVs, uvFirstVs, vb5Vs, vb4Vs;
     ComPtr<ID3D11PixelShader> planePs, screenPs, resolvePs, brightPs, inputPs, downPs, blurPs, tonePs, finalPs;
-    ComPtr<ID3D11PixelShader> effectPs;  // issue 126: another setup's extra effect
+    ComPtr<ID3D11PixelShader> effectPs, vigPs;  // issue 126: another setup's extra effect
     ComPtr<ID3D11InputLayout> layout5, layout4;
     ComPtr<ID3D11Buffer> camera, obj, cbData[2], yebis, blur[2], args;
     ComPtr<ID3D11SamplerState> linClamp, pointClamp, pointWrap;
@@ -250,8 +256,9 @@ struct Gpu {
                    sp = compile("PsScreen", "ps_5_0"), rp = compile("PsResolveW", "ps_5_0"),
                    bp = compile("PsBright", "ps_5_0"), ip = compile("PsInput", "ps_5_0"), dp = compile("PsGlareDown", "ps_5_0"),
                    blp = compile("PsBlur", "ps_5_0"), tp = compile("PsTone", "ps_5_0"),
-                   fp = compile("PsFinal", "ps_5_0"), ep = compile("PsEffect", "ps_5_0");
-        for (const auto* b : {&pv, &fv, &uvv, &v5, &v4, &pp, &sp, &rp, &bp, &ip, &dp, &blp, &tp, &fp, &ep})
+                   fp = compile("PsFinal", "ps_5_0"), ep = compile("PsEffect", "ps_5_0"),
+                   vg = compile("PsVig", "ps_5_0");
+        for (const auto* b : {&pv, &fv, &uvv, &v5, &v4, &pp, &sp, &rp, &bp, &ip, &dp, &blp, &tp, &fp, &ep, &vg})
             if (b->empty())
                 return false;
         names[0] = shader_name(rp);
@@ -273,7 +280,8 @@ struct Gpu {
                   SUCCEEDED(d->CreatePixelShader(blp.data(), blp.size(), nullptr, &blurPs)) &&
                   SUCCEEDED(d->CreatePixelShader(tp.data(), tp.size(), nullptr, &tonePs)) &&
                   SUCCEEDED(d->CreatePixelShader(fp.data(), fp.size(), nullptr, &finalPs)) &&
-                  SUCCEEDED(d->CreatePixelShader(ep.data(), ep.size(), nullptr, &effectPs));
+                  SUCCEEDED(d->CreatePixelShader(ep.data(), ep.size(), nullptr, &effectPs)) &&
+                  SUCCEEDED(d->CreatePixelShader(vg.data(), vg.size(), nullptr, &vigPs));
         const D3D11_INPUT_ELEMENT_DESC e5[6] = {{"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
                                                 {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
                                                 {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -402,7 +410,9 @@ struct Game {
     int frames = 0;
     bool hwResolve = false;  // 0.8.0: the resolve by ResolveSubresource (no resolve pass)
     bool indirect = false;   // W5: a scene plane by DrawInstancedIndirect
-    int effectAt = 0;        // issue 126: another setup's effect (PsEffect) 1 after the input pass, 2 before it; 0 none
+    // issue 126: another setup's effect (PsEffect) 1 after the input pass, 2 before it; 3 PsVig after it; 4 PsEffect
+    // after it as a side pass (its output read by nothing); 0 none
+    int effectAt = 0;
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -540,9 +550,10 @@ struct Game {
         c->Draw(3, 0);
         c->PSSetShaderResources(0, 4, none);
         ID3D11ShaderResourceView* yinOut = yinSrv.Get();
-        if (effectAt == 1) {
-            effect(yinSrv.Get());
-            yinOut = extSrv.Get();
+        if (effectAt == 1 || effectAt == 3 || effectAt == 4) {
+            effect(yinSrv.Get(), effectAt == 3);
+            if (effectAt != 4)
+                yinOut = extSrv.Get();
         }
         // The glare: a bright pass at half size, a blur across and down (its own buffer at b2).
         c->VSSetShader(g->fullVs.Get(), nullptr, 0);
@@ -592,12 +603,12 @@ struct Game {
         c->IASetVertexBuffers(0, 1, &noVb, &stride5, &offset);
     }
     // The effect from `in` into ext (a full-screen pass of the eye's size, SV_Position then TEXCOORD0).
-    void effect(ID3D11ShaderResourceView* in) {
+    void effect(ID3D11ShaderResourceView* in, bool vignette = false) {
         ID3D11DeviceContext* c = g->c;
         ID3D11ShaderResourceView* none[4] = {};
         target(extRtv.Get(), W, H);
-        c->VSSetShader(g->fullVs.Get(), nullptr, 0);
-        c->PSSetShader(g->effectPs.Get(), nullptr, 0);
+        c->VSSetShader(vignette ? g->uvFirstVs.Get() : g->fullVs.Get(), nullptr, 0);
+        c->PSSetShader(vignette ? g->vigPs.Get() : g->effectPs.Get(), nullptr, 0);
         c->PSSetShaderResources(0, 1, &in);
         c->Draw(3, 0);
         c->PSSetShaderResources(0, 4, none);
@@ -1098,6 +1109,54 @@ int SIM_QVFR_TEST_MAIN() {
         std::printf("%s\n", health.c_str());
         check(!has(logx, "a third per-pixel pass") && !has(logx, "an exception in"),
               "the extra effect: no near miss, no exception");
+    }
+    // 11. A vignette by its own UV in an extra pass (W4 replays extra passes with the focus picture's UV): the replay
+    // check REFUSES the chain; W3's transfer for the session, nothing composed wrongly.
+    {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.effectAt = 3;
+        composed = refused = 0;
+        check(session(gx), "the vignette effect's session: its targets");
+        run(gx, 200);
+        a->session_destroyed();
+        const std::string logx = log_text().substr(logStartX);
+        const std::string chain = line_of(logx, "W4 chain (session");
+        const std::string verdict = line_of(logx, "found by structure REFUSED");
+        std::printf("%s\n%s\n%s\n", chain.c_str(), verdict.c_str(), line_of(logx, "W4 replay check (frame").c_str());
+        check(chain.find(" -> extra ") != std::string::npos && verdict != "(none)" &&
+                  !has(logx, "found by structure PROVEN") &&
+                  has(logx, "a chain found by structure that its replay check refused") && composed >= 195,
+              "a vignette in an extra pass: the replay check REFUSES the chain, W3's transfer composed");
+    }
+    // 12. A side pass after the input (its output read by nothing in the chain), the known shaders named: the chain
+    // exactly session 1's (known, shown at once, the same signature), no extra pass.
+    {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", roles.c_str(), ini.c_str());
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.effectAt = 4;
+        composed = refused = 0;
+        check(session(gx), "the side pass's session: its targets");
+        run(gx, 160);
+        a->session_destroyed();
+        const std::string logx = log_text().substr(logStartX);
+        const auto sig_of = [&](const std::string& log) {
+            const std::string l = line_of(log, "W4 chain (session");
+            const size_t at = l.find(", eye ");
+            return at == std::string::npos ? std::string() : l.substr(at + 9, 16);
+        };
+        const std::string chain = line_of(logx, "W4 chain (session");
+        std::printf("%s\n(session 1's: %s)\n", chain.c_str(), line_of(log1, "W4 chain (session").c_str());
+        std::snprintf(what, sizeof(what), "a side pass: the known chain shown at once, no extra pass, signature %s = "
+                                          "session 1's %s; %d of 160 composed",
+                      sig_of(logx).c_str(), sig_of(log1).c_str(), composed);
+        check(chain.find("shown at once (known shaders)") != std::string::npos &&
+                  chain.find(" -> extra ") == std::string::npos && !sig_of(logx).empty() &&
+                  sig_of(logx) == sig_of(log1) && !has(logx, "the post not replayed: the tone") && composed >= 155,
+              what);
     }
     DeleteFileW(ini.c_str());
     return test_result();

@@ -90,6 +90,10 @@ int SIM_QVFR_TEST_MAIN() {
     check(w4_check_pass(m, &why), "a replay within rounding PASSES");
     m.mean = 0.8;
     check(!w4_check_pass(m, &why) && why.find("mean") != std::string::npos, "a replay 0.8 steps off FAILS");
+    m.mean = 0.1;
+    m.seamMeasured = false;
+    check(w4_check_pass(m, &why) && !w4_check_pass(m, &why, true) && why.find("rim not measured") != std::string::npos,
+          "a chain with extra passes: the rim must be measured too");
 
     // The split names the largest part.
     W4Split s;

@@ -227,8 +227,11 @@ inline const char* w4_by_name(W4By b) {
 }
 
 // Extra per-pixel passes between the input pass and the tone pass (another setup: Custom Shaders Patch's extra effects,
-// a weather mod's post), each found by structure, replayed in order (recon: ac/emissive-green-focus). `kW4Extra`: such
-// a pass, as w4_match's role and as the latest pass of the chain.
+// a weather mod's post), each found by structure, replayed in order (recon: ac/emissive-green-focus). Each one is a
+// candidate until the tone pass: only those on the path the tone pass reads (its input, that pass's input, ... back to
+// the input pass) stay; a side pass (a mask or luminance pass nothing in the chain reads) is dropped, so a chain
+// without extra passes on that path is exactly the chain as before. `kW4Extra`: such a pass, as w4_match's role and as
+// its `latest` once one is seen.
 inline constexpr int kW4MaxExtra = 3;
 inline constexpr int kW4Extra = kW4Roles;
 
@@ -249,13 +252,44 @@ struct W4ChainSeen {
     W4By by[kW4Roles] = {};
     uint64_t hash[kW4Roles] = {};  // the pass's pixel shader (0: the hardware resolve)
     std::string miss;              // the first near miss of a rule this eye (a pass that read the chain and broke it)
-    // The extra passes between the input pass and the tone pass, in draw order (always by structure).
+    // The extra passes between the input pass and the tone pass, in draw order (always by structure): before the tone
+    // pass the candidates, after it the path it reads.
     int extras = 0;
     int extraOrder[kW4MaxExtra] = {};
     bool extraLinked[kW4MaxExtra] = {};
     uint64_t extraHash[kW4MaxExtra] = {};
     W4Layout extraLayout[kW4MaxExtra] = {};
+    int extraParent[kW4MaxExtra] = {};  // the output it reads: -1 the input pass's, j extra pass j's
 };
+
+// The extra passes on the path ending at `from` (-1: none), in order: their indices into `keep`, their count.
+inline int w4_extra_path(const W4ChainSeen& c, int from, int (&keep)[kW4MaxExtra]) {
+    int n = 0;
+    for (int j = from; j >= 0 && j < c.extras && n < kW4MaxExtra; j = c.extraParent[j])
+        keep[n++] = j;
+    std::reverse(keep, keep + n);
+    return n;
+}
+
+// The chain's extra passes cut to `keep` (w4_extra_path's): each one's parent the one before it.
+inline void w4_keep_extras(W4ChainSeen& c, const int (&keep)[kW4MaxExtra], int n) {
+    W4ChainSeen k = c;
+    for (int i = 0; i < n; ++i) {
+        c.extraOrder[i] = k.extraOrder[keep[i]];
+        c.extraLinked[i] = k.extraLinked[keep[i]];
+        c.extraHash[i] = k.extraHash[keep[i]];
+        c.extraLayout[i] = k.extraLayout[keep[i]];
+        c.extraParent[i] = i - 1;
+    }
+    for (int i = n; i < kW4MaxExtra; ++i) {
+        c.extraOrder[i] = 0;
+        c.extraLinked[i] = false;
+        c.extraHash[i] = 0;
+        c.extraLayout[i] = W4Layout::Tex;
+        c.extraParent[i] = 0;
+    }
+    c.extras = n;
+}
 
 // The chain's signature (its roles and shaders): what a replay check proves or refuses for a chain found by structure.
 inline uint64_t w4_chain_signature(const W4ChainSeen& c) {
@@ -351,8 +385,9 @@ inline bool w4_chain_ok(const W4ChainSeen& c, W4Role upTo, std::string* why = nu
 //    output) is left alone, as the eye's own inputs;
 //  - brightness: the first such pass after the resolve with a non-8-bit target (CSP's x gBrightness and sRGB encode);
 //  - input: the next such non-8-bit pass (YEBIS's input copy);
-//  - extra: up to kW4MaxExtra more such non-8-bit passes before the tone pass (another setup: CSP's extra effects, a
-//    weather mod's post), each replayed in order at the focus view's size (w4_extra_layout); one more breaks the chain,
+//  - extra: up to kW4MaxExtra more such non-8-bit passes before the tone pass, each reading the input pass's or another
+//    extra pass's output (another setup: CSP's extra effects, a weather mod's post); those the tone pass reads through
+//    are replayed in order at the focus view's size (w4_extra_layout), the others dropped; one more breaks the chain,
 //    said; a known shader whose role was already taken (YEBIS's input copy after an extra effect) counts as one too;
 //  - tone: the first such pass into an 8-bit target (YEBIS's tone pass), after the resolve, brightness or input;
 //  - final: after the tone pass, the first such pass into an 8-bit target that is the eye's final (the texture handed
@@ -378,12 +413,14 @@ struct W4DrawFacts {
     bool eyeFinalKnown = false;   // W2 knows the eye's final texture (the one copied to the compositor)
     bool targetIsEyeFinal = false;
     bool fullScreen = false;      // one viewport covering the whole target
+    int chainNode = -1;           // after the input pass: the output chainSlot holds, -1 the input pass's, j extra j's
 };
 
 struct W4Match {
     int role = -1;
     W4By by = W4By::None;
     std::string miss;  // a draw that read the chain (or the scene colour) and broke the rule: which rule
+    int from = -1;     // an extra pass or the tone pass after the input pass: the output it reads (as chainNode)
 };
 
 inline constexpr uint32_t kW4FactLoadMs = 1u << 6;    // sqvfr::kMultiViewFactLoadMs
@@ -392,7 +429,8 @@ inline constexpr uint32_t kW4FactPosition = 1u << 10;  // sqvfr::kMultiViewFactP
 
 // W4's vertex shader for an extra pass: its pixel shader's input layout isn't known; one that reads SV_Position takes
 // Custom Shaders Patch's (SV_Position then TEXCOORD0), else YEBIS's (TEXCOORD0.. then SV_Position, each the focus
-// picture's own UV). The replay check proves or refuses the guess.
+// picture's own UV). The replay check proves or refuses the guess (a YEBIS-style pass that also reads SV_Position gets
+// the wrong one and is refused: W3's transfer, safe).
 inline W4Layout w4_extra_layout(uint32_t facts) {
     return (facts & kW4FactExamined) && (facts & kW4FactPosition) ? W4Layout::PosUv : W4Layout::Tex;
 }
@@ -404,15 +442,16 @@ inline W4Match w4_match(const W4ChainSeen& c, int latest, const W4DrawFacts& d, 
     W4Match m;
     const bool eyePass = d.targetEyeSize && d.targetSingle && d.fullScreen;
     const bool eight = d.target == W4Target::Unorm8;
-    const char* tooMany = "a third per-pixel pass between the resolve and the tone pass (another setup: DOF or Custom "
-                          "Shaders Patch's extra effects in between)";
     const auto extra = [&]() {
-        if (c.extras >= kW4MaxExtra) {
-            m.miss = tooMany;  // (the text as before extra passes: kW4MaxExtra of them already)
+        if (c.extras >= kW4MaxExtra) {  // (the old phrase first: a log search for it still finds it)
+            m.miss = printf_string("a third per-pixel pass between the resolve and the tone pass: more than %d extra "
+                                   "passes (another setup: DOF or Custom Shaders Patch's extra effects in between)",
+                                   kW4MaxExtra);
             return m;
         }
         m.role = kW4Extra;
         m.by = W4By::Structure;
+        m.from = d.chainNode;
         return m;
     };
     if (d.psKnown) {
@@ -421,6 +460,7 @@ inline W4Match w4_match(const W4ChainSeen& c, int latest, const W4DrawFacts& d, 
             if (!c.seen[r]) {
                 m.role = r;
                 m.by = W4By::Hash;
+                m.from = r == static_cast<int>(W4Role::Tone) ? d.chainNode : -1;
             } else if (structure && (latest == static_cast<int>(W4Role::Input) || latest == kW4Extra) && eyePass &&
                        !eight && d.chainSlot >= 0) {
                 return extra();  // (a known pass whose role an earlier pass took: YEBIS's input after an extra effect)
@@ -433,6 +473,7 @@ inline W4Match w4_match(const W4ChainSeen& c, int latest, const W4DrawFacts& d, 
     const auto role = [&](W4Role r) {
         m.role = static_cast<int>(r);
         m.by = W4By::Structure;
+        m.from = r == W4Role::Tone ? d.chainNode : -1;
         return m;
     };
     if (!c.seen[static_cast<int>(W4Role::Resolve)]) {
@@ -562,7 +603,9 @@ inline std::string w4_probe_text(const float (&p00)[2], const float (&p10)[2], c
 // rounding at a few pixels' 8-bit steps.
 inline constexpr double kW4CheckMean = 0.5, kW4CheckP95 = 2.0, kW4CheckRim = 1.5;
 
-inline bool w4_check_pass(const W3Measure& m, std::string* why = nullptr) {
+// `extras` (a chain with extra passes, replayed with the focus picture's own UV and no probe): the box's rim must have
+// been measured too, so an effect that depends on the screen position (a vignette, grain) shows at the box's edge.
+inline bool w4_check_pass(const W3Measure& m, std::string* why = nullptr, bool extras = false) {
     std::string w;
     const auto fail = [&](const std::string& s) { w += (w.empty() ? "" : "; ") + s; };
     if (m.cells < kW3MinCells)
@@ -573,6 +616,8 @@ inline bool w4_check_pass(const W3Measure& m, std::string* why = nullptr) {
         fail(printf_string("95th percentile %.2f over %.1f", m.p95, kW4CheckP95));
     if (m.seamMeasured && !(m.rimDiff <= kW4CheckRim))
         fail(printf_string("the rim %.2f off the eye (over %.1f)", m.rimDiff, kW4CheckRim));
+    if (extras && !m.seamMeasured)
+        fail("the box's rim not measured (a chain with extra passes needs it)");
     if (why)
         *why = w;
     return w.empty();
