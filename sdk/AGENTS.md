@@ -340,14 +340,35 @@ pass and switches them in. What each side does:
   the read is held against the frame's pass graph (what each post pass wrote from what it read): the focus image is
   held only if that pass feeds the final pass's image (`post: stale read on the final pass's path (the focus image
   held): the final pass <- ... read stale by pipeline ...: room P`; off the path: `post: N stale read(s) off the final
-  pass's path: not held ...`), the debug source after 30 frames held. Each read's state and reason: `post: chain:
+  pass's path: not held ...`). Each read's state and reason: `post: chain:
   <pass> reads room P (fmt F): slice 1 stale: slice 0 last written by <writer> kept single: <why>; filled from Q|not
   filled: <why>; its lineage: ...` / `... fresh`. `[experiment] ace_multiview_check=1` (off by default): at each phase
   change and every 5 s a small readback of the focus image as handed (any source; the final pass's own texture when it
   is the source) and the eye over the box edge, logged as `check: focus vs eye at the box edge: luma focus A eye B
-  (ratio R) ... (in range|out of 0.9-1.1|not judged: the debug source; focus image source: ...)` and `check: tonemap
-  input slice 1: mean ...`; `check: not recorded: <why>` once per reason. 3 checks in a row outside 0.9-1.1 hold the
-  focus image (`check: THE FOCUS IMAGE DOESN'T MATCH THE EYE: ...`) until one matches. Assumes the post reads by pixel position or by
+  (ratio R) ... (in range|out of 0.9-1.1|not judged: the debug source; focus image source: ...)`, `check: eye 1
+  (right) at its box edge: luma focus A eye B (ratio R, ...); left vs right focus ..., eye ...` (each eye judged on its
+  own) and `check: tonemap input slice 1: mean ...`; `check: not recorded: <why>` once per reason; a readback not back
+  in 120 frames, or whose list was reset unsubmitted, is dropped and the next one recorded (`check: the readback
+  recorded at frame N ... dropped ...`). 3 checks in a row outside 0.9-1.1 (either eye) hold the
+  focus image (`check: THE FOCUS IMAGE DOESN'T MATCH THE EYE: ...`) until one matches.
+  **The post chain and the scene colour** (`[experiment] ace_multiview_post_chain`, 0 by default; `post chain on|off`
+  at start): off, only the final pass is made again; every other pass that would be doubled stays single (`... the
+  post chain off ...`, its reads and writes still recorded in the pass graph). The final pass's colour room inputs
+  (a 2D view of the top mip) read a copy of the **scene colour**'s slice 1 instead: the colour render target the stereo
+  passes drew this frame or last that the final pass's input descends from in the pass graph (any format, size or
+  pass order), else the most colour-like one most drawn (`post: scene colour: room P (fmt F, N sample(s)) of K
+  stereo-drawn colour target(s): the final pass's input descends from it (pass graph: ...)|fallback: ...`). Its
+  slice 1 is copied (a multisampled one resolved) into a texture of the core's as each stereo pass into it ends
+  (`post: scene copy: ...`); the final pass stays single without a copy in the last 2 frames. Other room reads keep
+  their own slice 1 (`post: final pass reads room P ... through its own slice 1: <why>`). What the focus then lacks
+  next to the eyes: every pass between the scene and the final pass (AA/upscaling such as TAA, DLSS, FXAA and the MSAA
+  resolve's own filter beyond a box resolve, sharpening, compute AO or effects applied after lighting); the final
+  pass's own work (exposure, LUT, bloom veil resampled per box, grain) stays. On (`=1`), every post pass is made again
+  on slice 1 and the final pass reads that chain, as before. **The shown source** changes only after its condition has
+  held 2 s (a frame between two final passes, or a phase that comes and goes, never flips it; no final pass for 2 s
+  shows the periphery alone; the debug source is the debug mode's only): `post: focus image source: S (was T): its
+  condition held N s (hold 2.0 s)` and each second `post: last second focus image source S; frames with the final
+  pass drawn again ... N, without M; scene colour P (...)`. Assumes the post reads by pixel position or by
   the atlas's UV (a pass that reads its own eye's constants by x sees the left eye's in the right focus view when that
   view sits left of the eye split). `SQVFR_MV12_STAGE_PER_EYE`: each draw (or `ExecuteIndirect`) outside a stereo pass
   into room targets with one viewport over exactly one eye (transparents, OIT, particles, mirrors: drawn once per eye)

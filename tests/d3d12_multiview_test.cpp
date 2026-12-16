@@ -539,29 +539,145 @@ void post_logic_checks() {
                           image == DXGI_FORMAT_B8G8R8A8_TYPELESS && write == DXGI_FORMAT_B8G8R8A8_UNORM;
         const bool depthNot =
             !mv::focus_image_formats(DXGI_FORMAT_D32_FLOAT, image, write) && image == DXGI_FORMAT_R8G8B8A8_UNORM;
-        // The source: 29 frames without one hold, the 30th falls back to the debug view, a final pass takes over.
-        uint32_t without = 0;
-        mv::FocusFrom from = mv::FocusFrom::kRoomOutput;
-        for (int i = 0; i < 29; ++i) from = mv::focus_from(false, false, without, 30, from);
-        const bool held29 = from == mv::FocusFrom::kNone;
-        from = mv::focus_from(false, false, without, 30, from);
-        const bool fell = from == mv::FocusFrom::kDebugFallback;
-        from = mv::focus_from(false, false, without, 30, from);
-        const bool stays = from == mv::FocusFrom::kDebugFallback;
-        from = mv::focus_from(true, true, without, 30, from);
-        const bool back = from == mv::FocusFrom::kFinalPass && without == 0;
-        const bool ok = wholeOk && rightOk && perEye && notSubmitted && partWhy && srgb && ten && msaa && held29 &&
-                        fell && stays && back && bgra && depthNot;
+        const bool ok =
+            wholeOk && rightOk && perEye && notSubmitted && partWhy && srgb && ten && msaa && bgra && depthNot;
         std::printf(
             "d3d12 multiview gate F1b final logic: whole=%d right=%d per_eye=%d not_submitted=%d srgb=%d ten_bit=%d "
-            "msaa_refused=%d held29=%d fallback30=%d back=%d image_bgra=%d image_depth_not=%d -> %s\n",
-            wholeOk, rightOk, perEye, notSubmitted, srgb, ten, msaa, held29, fell, back, bgra, depthNot,
-            ok ? "PASS" : "CHECK (see above)");
+            "msaa_refused=%d image_bgra=%d image_depth_not=%d -> %s\n",
+            wholeOk, rightOk, perEye, notSubmitted, srgb, ten, msaa, bgra, depthNot, ok ? "PASS" : "CHECK (see above)");
         std::printf("d3d12 multiview gate F1b final logic control: a viewport over part of the image (%s) -> %s\n",
                     partWhy ? partWhy : "taken", partWhy ? "FAIL as it must" : "CHECK (taken)");
-        check(ok,
-              "post: the final pass's viewport traced from the submitted image to the atlas; its formats; the "
-              "focus image's source and the debug fallback after 30 frames");
+        check(ok, "post: the final pass's viewport traced from the submitted image to the atlas; its formats");
+    }
+    // The shown source's hysteresis (SourceGate, 90 fps frames, hold 2 s): a final pass steady for 2 s is shown; a
+    // 1-frame gap (and a 2-frame one, within the grace) never changes it; a phase that comes and goes for under 2 s
+    // never flips it; 2 s without a final pass shows the periphery alone (kNone), never the debug source; back after 2 s
+    // steady. Control: hold 0 follows every frame (a 1-frame gap goes to none at once).
+    {
+        const uint64_t hold = 2000;
+        auto atMs = [](int frame) { return static_cast<uint64_t>(frame) * 1000 / 90; };
+        auto run = [&](mv::SourceGate& sg, uint32_t& since, int from, int to, bool final, uint64_t holdMs,
+                       int& changes) {
+            for (int f = from; f < to; ++f) {
+                since = final ? 0 : since + 1;
+                changes += mv::source_step(sg, mv::source_candidate(since, false, false), atMs(f), holdMs) ? 1 : 0;
+            }
+        };
+        mv::SourceGate sg;
+        uint32_t since = 1000;
+        int changes = 0;
+        run(sg, since, 0, 170, true, hold, changes);  // (1.9 s: not yet)
+        const bool notYetShown = sg.shown == mv::FocusFrom::kNone;
+        run(sg, since, 170, 200, true, hold, changes);
+        const bool shown = sg.shown == mv::FocusFrom::kFinalPass && changes == 1;
+        run(sg, since, 200, 203, false, hold, changes);  // (3 frames without: past the 2-frame grace)
+        run(sg, since, 203, 300, true, hold, changes);
+        const bool gapKept = sg.shown == mv::FocusFrom::kFinalPass && changes == 1;
+        for (int f = 300; f < 700; f += 60) {  // (on 0.33 s, off 0.33 s: comes and goes)
+            run(sg, since, f, f + 30, false, hold, changes);
+            run(sg, since, f + 30, f + 60, true, hold, changes);
+        }
+        const bool flickerKept = sg.shown == mv::FocusFrom::kFinalPass && changes == 1;
+        run(sg, since, 700, 900, false, hold, changes);  // (2 s without, past the grace)
+        const bool gone = sg.shown == mv::FocusFrom::kNone && changes == 2;
+        const bool neverDebug = sg.shown != mv::FocusFrom::kDebugFallback;
+        run(sg, since, 900, 1100, true, hold, changes);
+        const bool back = sg.shown == mv::FocusFrom::kFinalPass && changes == 3;
+        // A held frame (the check's verdict, a passing hold) is a candidate of none; the post chain's room output only
+        // without a final pass.
+        const bool heldNone = mv::source_candidate(0, true, true) == mv::FocusFrom::kNone &&
+                              mv::source_candidate(5, true, false) == mv::FocusFrom::kRoomOutput &&
+                              mv::source_candidate(1, true, false) == mv::FocusFrom::kFinalPass;
+        mv::SourceGate c;
+        uint32_t cs = 1000;
+        int cChanges = 0;
+        run(c, cs, 0, 10, true, 0, cChanges);
+        run(c, cs, 10, 13, false, 0, cChanges);
+        const bool ctlFlips = c.shown == mv::FocusFrom::kNone;
+        const bool ok = notYetShown && shown && gapKept && flickerKept && gone && neverDebug && back && heldNone;
+        std::printf(
+            "d3d12 multiview gate F1b source hysteresis: not_yet=%d shown=%d gap_kept=%d flicker_kept=%d "
+            "gone_after_2s=%d never_debug=%d back=%d held_none=%d changes=%d -> %s\n",
+            notYetShown, shown, gapKept, flickerKept, gone, neverDebug, back, heldNone, changes,
+            ok ? "PASS" : "CHECK (see above)");
+        std::printf("d3d12 multiview gate F1b source hysteresis control: hold 0, a 3-frame gap, shown=%d -> %s\n",
+                    static_cast<int>(c.shown), ctlFlips ? "FAIL as it must" : "CHECK (kept)");
+        check(ok && ctlFlips,
+              "source: shown after 2 s steady, kept through gaps and flicker under 2 s, the periphery alone after 2 s "
+              "without, never the debug source");
+    }
+    // The scene colour room by D3D12 facts (pick_scene, PassGraph::ancestor): the stereo passes' colour target the
+    // final pass's input descends from, whatever its format, size or the pass order; without a path, the most
+    // colour-like format class then the most drawn; never a non-colour target (depth, flags). Control: no candidate.
+    {
+        static const int scene16 = 0, scene11 = 0, other11 = 0, flags = 0, mid = 0, ngx = 0, input = 0, depthT = 0;
+        auto cands = [&](DXGI_FORMAT a, DXGI_FORMAT b) {
+            return std::vector<mv::SceneCandidate>{{&scene16, a, 10},
+                                                   {&other11, b, 50},
+                                                   {&flags, DXGI_FORMAT_R8_UINT, 500},
+                                                   {&depthT, DXGI_FORMAT_R32_FLOAT, 900}};
+        };
+        bool allOk = true;
+        int tried = 0;
+        // (pass orders: the chain written in either order, an edge from last frame; formats: the scene in RGBA16F or
+        // R11G11B10 with a more colour-like decoy drawn more)
+        const DXGI_FORMAT formats[2][2] = {{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT},
+                                           {DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT}};
+        for (int order = 0; order < 3; ++order)
+            for (const auto& f : formats) {
+                mv::PassGraph graph;
+                if (order == 0) {  // scene -> mid (a pass) -> ngx (an unseen writer) -> input
+                    graph.wrote(&mid, &scene16);
+                    graph.wrote(&ngx, &mid);
+                    graph.wrote(&input, &ngx);
+                } else if (order == 1) {  // the same edges recorded backwards, flags read on the way
+                    graph.wrote(&input, &ngx);
+                    graph.wrote(&ngx, &mid);
+                    graph.wrote(&ngx, &flags);
+                    graph.wrote(&mid, &scene16);
+                } else {  // the first edges last frame's
+                    graph.wrote(&mid, &scene16);
+                    graph.next_frame();
+                    graph.wrote(&ngx, &mid);
+                    graph.wrote(&input, &ngx);
+                }
+                const auto c = cands(f[0], f[1]);
+                std::vector<const void*> path;
+                const void* anc = graph.ancestor(
+                    &input,
+                    [&](const void* x) {
+                        return std::any_of(c.begin(), c.end(), [&](const mv::SceneCandidate& k) {
+                            return k.room == x && mv::colour_rank(k.format) > 0;
+                        });
+                    },
+                    &path);
+                int how = -1;
+                const void* pick = mv::pick_scene(c, anc, how);
+                const bool ok = pick == &scene16 && how == 1 && path.size() == 4 && path.front() == &input &&
+                                path.back() == &scene16;
+                allOk = allOk && ok;
+                ++tried;
+            }
+        // No path: the most colour-like class first (R11G11B10 over RGBA16F), then the most drawn; never flags/depth.
+        int how = -1;
+        const auto c = cands(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT);
+        const bool fallback = mv::pick_scene(c, nullptr, how) == &other11 && how == 2;
+        const auto same = std::vector<mv::SceneCandidate>{{&scene16, DXGI_FORMAT_R16G16B16A16_FLOAT, 10},
+                                                          {&scene11, DXGI_FORMAT_R16G16B16A16_FLOAT, 40}};
+        const bool mostDrawn = mv::pick_scene(same, nullptr, how) == &scene11 && how == 2;
+        const bool notFlags = mv::pick_scene(c, &flags, how) == &other11 && how == 2;  // (a non-colour ancestor)
+        const auto noColour = std::vector<mv::SceneCandidate>{{&flags, DXGI_FORMAT_R8_UINT, 5}};
+        const bool ctlNone = mv::pick_scene(noColour, nullptr, how) == nullptr && how == 0;
+        const bool ok = allOk && fallback && mostDrawn && notFlags;
+        std::printf(
+            "d3d12 multiview gate F1b scene colour: lineage=%d of %d (orders x formats) fallback_class=%d "
+            "most_drawn=%d not_flags=%d -> %s\n",
+            allOk ? tried : 0, tried, fallback, mostDrawn, notFlags, ok ? "PASS" : "CHECK (see above)");
+        std::printf("d3d12 multiview gate F1b scene colour control: only a flags target drawn, picked=%d -> %s\n",
+                    ctlNone ? 0 : 1, ctlNone ? "FAIL as it must" : "CHECK (picked one)");
+        check(ok && ctlNone,
+              "scene colour: the stereo colour target the final pass's input descends from (any format, pass order, "
+              "an edge from last frame); else the most colour-like most drawn; never flags or depth");
     }
     // Slice 1's freshness by D3D12 semantics: a write window (a write state entered and left) with work whose writes
     // aren't enumerated is an unseen writer's slice-0 write, its input the room made readable as it opened; a plain
@@ -1179,6 +1295,10 @@ bool service_checks() {
     if (!on) return false;
     mv::set_switches(true, true, false);
     mv::set_stages(0, true);
+    // (the post chain's own checks below run with it on, as ace_multiview_post_chain=1; the chain-off final pass has its
+    // own; the source shown at once: the hysteresis has its own checks)
+    mv::set_post_chain(true);
+    mv::set_source_hold(0);
     Run r;
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> warp;
@@ -2835,37 +2955,44 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                 check(checkOk, "check: the focus image's box edge read back and matched against the eye's");
                 mv::set_check(false);
             }
-            // The fallback: no final pass (the image not submitted), only HDR intermediates doubled: held for 29 frames
-            // (control), the debug source from the 30th; the final pass back takes over.
+            // No debug fallback: no final pass (the image not submitted), only HDR intermediates doubled, for 31 frames
+            // and with the scene drawn: the source is none, nothing composed (the periphery alone), never the debug
+            // source; the final pass back takes over. Control: with a hold of 100 s, a frame without one keeps it.
+            mv::set_source_hold(100000);
             mv::submitted(nullptr, 0);
-            int before30 = -1;
-            for (int i = 0; i < 30; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 postRecord(whole, false);
                 mv::frame_from(g, 1.0, 0);
-                if (i == 28) before30 = mv::post_source();
             }
-            const int after30 = mv::post_source();
-            record(true);  // (the scene: its first target's slice 1 copied, the debug source's image)
+            const int kept = mv::post_source();
+            mv::set_source_hold(0);
+            int most = 0;
+            for (int i = 0; i < 31; ++i) {
+                postRecord(whole, false);
+                mv::frame_from(g, 1.0, 0);
+                most = std::max(most, mv::post_source());
+            }
+            record(true);  // (the scene drawn: the debug mode's source, never the post path's)
             mv::frame_from(g, 1.0, 0);
+            const int after31 = mv::post_source();
             ID3D12Resource* fb = nullptr;
             D3D12_RESOURCE_STATES fbState{};
-            const bool fallbackImage = mv::debug_image(fb, fbState) && fb;
+            const bool noImage = !mv::debug_image(fb, fbState);
             std::printf(
-                "d3d12 multiview gate F1b final fallback control: 29 frames without a post source, source=%d "
-                "-> %s\n",
-                before30, before30 != 3 ? "FAIL as it must" : "CHECK (fell back early)");
+                "d3d12 multiview gate F1b no fallback control: a hold of 100 s, 4 frames without a final pass, "
+                "source=%d -> %s\n",
+                kept, kept == 2 ? "FAIL as it must" : "CHECK (let go)");
             mv::submitted(views, 2);
             tonemap();
             mv::frame_from(g, 1.0, 0);
             const int backTo = mv::post_source();
             const bool fallbackOk =
-                before30 != 3 && after30 == 3 && fallbackImage && backTo == 2 && errors("final fallback") == 0;
-            std::printf("d3d12 multiview gate F1b final fallback: source29=%d source30=%d image=%d back=%d -> %s\n",
-                        before30, after30, fallbackImage ? 1 : 0, backTo,
-                        fallbackOk ? "PASS" : "CHECK (see the FAIL lines)");
+                kept == 2 && most < 3 && after31 == 0 && noImage && backTo == 2 && errors("final fallback") == 0;
+            std::printf("d3d12 multiview gate F1b no fallback: most=%d source31=%d image=%d back=%d -> %s\n", most,
+                        after31, noImage ? 0 : 1, backTo, fallbackOk ? "PASS" : "CHECK (see the FAIL lines)");
             check(fallbackOk,
-                  "final pass: 30 frames without a post source fall back to the debug source, its image "
-                  "composed; the final pass back takes over");
+                  "final pass: without one the periphery alone (never the debug source, nothing composed); the "
+                  "final pass back takes over");
             // ---- The final pass's own input left stale: B written on slice 0 by a pass kept single (an odd viewport)
             // from the scene colour; C written by an unseen writer (an indirect dispatch: NGX's place) with B made
             // readable as its window opened; the final pass reads C. B's slice 1 is stale too, so C's is filled from
@@ -3073,39 +3200,100 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                 check(offFree && ctlHeld && errors("stale off path") == 0,
                       "pass graph: a stale room the final pass never reads (by this frame's writes and reads) doesn't "
                       "hold the focus image; one it reads does");
-                // The check with the debug source: no final pass for 30 frames (the image submitted, only HDR
-                // intermediates doubled), then the scene's debug image handed and checked. Control: the check off.
+                // The check with another source: no final pass drawn (the image submitted), a display-format output
+                // doubled (the post chain's room output), its image handed and checked. Control: the check off.
                 int lastSource = -1;
                 const uint32_t checks0 = mv::check_count(lastSource);
-                for (int i = 0; i < 31; ++i) {
-                    postRecord(whole, false);
+                for (int i = 0; i < 4; ++i) {
+                    postRecord(whole, false, true);
                     mv::frame_from(g, 1.0, 0);
                 }
-                record(true);
-                mv::frame_from(g, 1.0, 0);
                 ID3D12Resource* dimg = nullptr;
                 mv::debug_image(dimg, fillState);
                 const bool ctlNone = mv::check_count(lastSource) == checks0;
                 std::printf("d3d12 multiview gate F1b check any source control: the check off, checks=%u -> %s\n",
                             mv::check_count(lastSource) - checks0, ctlNone ? "FAIL as it must" : "CHECK (checked)");
                 mv::set_check(true);
-                record(true);
+                postRecord(whole, false, true);
                 mv::frame_from(g, 1.0, 0);
                 const bool composed = mv::debug_image(dimg, fillState) && dimg;
                 uint32_t checks = 0;
                 for (int i = 0; i < 20 && (checks = mv::check_count(lastSource)) == checks0; ++i) {
                     r.wait();
-                    record(true);
+                    postRecord(whole, false, true);
                     mv::frame_from(g, 1.0, 0);
+                    mv::debug_image(dimg, fillState);
                 }
                 const bool anyOk =
-                    composed && checks > checks0 && lastSource == 3 && ctlNone && errors("check any source") == 0;
+                    composed && checks > checks0 && lastSource == 1 && ctlNone && errors("check any source") == 0;
                 std::printf("d3d12 multiview gate F1b check any source: composed=%d checks=%u source=%d -> %s\n",
                             composed ? 1 : 0, checks - checks0, lastSource, anyOk ? "PASS" : "CHECK (see above)");
                 check(anyOk,
-                      "check: run with the focus image as handed for the debug source too, not only the final "
-                      "pass's");
+                      "check: run with the focus image as handed for another source too (a room output), not only "
+                      "the final pass's");
                 mv::set_check(false);
+                tonemap();
+                mv::frame_from(g, 1.0, 0);
+                // ---- The post chain off (the default): the same frame (the scene drawn, B kept single, C by an
+                // unseen writer, the final pass on C). The final pass's colour read is our copy of the stereo-drawn
+                // scene colour's slice 1, the room its input C descends from by the pass graph (C <- B <- the scene):
+                // the focus image is the final pass's tonemap of the scene's slice 1, as the eye's tonemap of the
+                // same scene content. Control: no stereo pass for 6 frames (no copy within 2 frames): the final pass
+                // stays single, the source none, nothing composed.
+                mv::set_post_chain(false);
+                auto chainOffFrame = [&](bool scene) {
+                    if (scene) record(true);
+                    keptB(100);
+                    unseenC();
+                    tonemapC();
+                    mv::frame_from(g, 1.0, 0);
+                };
+                chainOffFrame(true);  // (the scene chosen at the final pass: copied from the next stereo pass on)
+                const uint64_t offPasses0 = mv::final_passes();
+                chainOffFrame(true);
+                const bool offDoubled = mv::final_passes() > offPasses0;
+                const int offSource = mv::post_source();
+                const bool sceneIsColour = mv::scene_room() == static_cast<const void*>(colour.Get());
+                int offWrong = -1;
+                ID3D12Resource* offImg = nullptr;
+                if (mv::debug_image(offImg, fillState) && offImg && offImg->GetDesc().Width == areaW) {
+                    const std::vector<uint8_t> q = bytes8(offImg, fillState, areaW, areaH, offImg->GetDesc().Format);
+                    offWrong = 0;
+                    for (UINT y = 0; y < areaH; ++y)
+                        for (UINT x = 0; x < areaW; ++x)
+                            for (int c = 0; c < 3; ++c)
+                                offWrong += close_to(q[y * 512 + x * 4 + c] / 255.0,
+                                                     srgb(want1[(y * kAtlasW + x) * 4 + c]), 1.5 / 255)
+                                                ? 0
+                                                : 1;
+                }
+                const bool offOk =
+                    offDoubled && offSource == 2 && sceneIsColour && offWrong == 0 && errors("post chain off") == 0;
+                std::printf(
+                    "d3d12 multiview gate F1b chain off: doubled=%d source=%d scene_is_colour=%d image_wrong=%d of %u "
+                    "-> %s\n",
+                    offDoubled ? 1 : 0, offSource, sceneIsColour ? 1 : 0, offWrong, areaW * areaH * 3,
+                    offOk ? "PASS" : "CHECK (see the FAIL lines)");
+                check(offOk,
+                      "chain off: the final pass's input substituted with the stereo scene colour's slice 1 (found by "
+                      "its lineage) gives the eye's tonemap for the same scene content");
+                uint64_t lastPasses = 0;
+                for (int i = 0; i < 6; ++i) {
+                    lastPasses = mv::final_passes();
+                    chainOffFrame(false);
+                }
+                const bool ctlSingle = mv::final_passes() == lastPasses;
+                ID3D12Resource* ctlOffImg = nullptr;
+                const bool ctlOffShown = mv::debug_image(ctlOffImg, fillState);
+                const bool ctlOff = ctlSingle && mv::post_source() == 0 && !ctlOffShown;
+                std::printf(
+                    "d3d12 multiview gate F1b chain off control: no stereo pass for 6 frames, doubled=%d source=%d "
+                    "shown=%d -> %s\n",
+                    ctlSingle ? 0 : 1, mv::post_source(), ctlOffShown ? 1 : 0,
+                    ctlOff ? "FAIL as it must" : "CHECK (drawn from an old copy)");
+                check(ctlOff && errors("post chain off control") == 0,
+                      "chain off: no scene copy within 2 frames: the final pass stays single, the periphery alone");
+                mv::set_post_chain(true);
                 tonemap();
                 mv::frame_from(g, 1.0, 0);
             }

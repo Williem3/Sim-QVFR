@@ -128,7 +128,7 @@ struct Own {
 };
 thread_local bool wantRealDesc = false;  // our own GetDesc calls on a room texture: its real two layers
 
-std::atomic<int> said[40] = {};
+std::atomic<int> said[64] = {};  // (by Said, below)
 bool say(int kind, int most = 16) {
     return said[kind].fetch_add(1, std::memory_order_relaxed) < most;
 }
@@ -171,8 +171,13 @@ enum Said {
     kSayFrom,
     kSayBudget,
     kSayFill,
-    kSayCheck
+    kSayCheck,
+    kSayScene,
+    kSaySceneRoom,
+    kSaySceneKeep,
+    kSayCheckDrop
 };
+static_assert(kSayCheckDrop < 64, "said[] holds every Said");
 
 struct Room {
     DXGI_FORMAT format;
@@ -3307,7 +3312,7 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
         resolveOriginal(l, dst, dst1, src, src1, format);
     }
     bump(kSliceResolves);
-    if (intoSlice0) note_write(dst, true);
+    if (intoSlice0) note_write(dst, true, nullptr, nullptr, src);  // (its edge: the scene colour's lineage)
     if (say(kSayResolve, 2))
         logf(
             "d3d12 multiview: post: a resolve of room texture %p into room texture %p (%u samples, fmt %d) made for "
@@ -3810,7 +3815,7 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
     if (a) flush_writes(state_of(l));
     if (a == b) {  // (both rooms: every subresource, slice 1's too)
         copyResourceOriginal(l, dst, src);
-        if (a) note_write(dst, true);
+        if (a) note_write(dst, true, nullptr, nullptr, src);
         return;
     }
     if (a) note_write(dst, false, nullptr, "CopyResource from a texture outside the room (slice 1 not written)");
@@ -4121,6 +4126,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
 std::atomic<ID3D12Resource*> debugSource{nullptr};
 SRWLOCK tallyLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12Resource*, uint64_t> tallies;
+std::unordered_map<ID3D12Resource*, uint64_t> talliesLast;  // (under tallyLock) last frame's: the scene candidates
 std::atomic<uint64_t> debugSkipped[4] = {};  // not the source, multisampled, no geometry, not active / off
 enum { kSkipNotSource, kSkipMsaa, kSkipGeometry, kSkipOff };
 
@@ -4128,6 +4134,7 @@ enum { kSkipNotSource, kSkipMsaa, kSkipGeometry, kSkipOff };
 // views are copied from the state the pass left it in (tracked: bound as a render target, then the game's barriers on
 // it). Independent of where or how the game moves the texture next.
 bool post_fallback();
+void scene_copy(List* l, ListState& s, ID3D12Resource* target);
 void finish_pass(List* l, ListState& s) {
     if (!s.debugTarget || !s.passFocusDraws) return;
     ID3D12Resource* target = s.debugTarget;
@@ -4136,6 +4143,7 @@ void finish_pass(List* l, ListState& s) {
     AcquireSRWLockExclusive(&tallyLock);
     tallies[target] += drawn;
     ReleaseSRWLockExclusive(&tallyLock);
+    scene_copy(l, s, target);  // (the post chain off: the scene colour's slice 1 kept for the final pass)
     if (!(opts.debugImage || post_fallback()) || !is_active()) {
         debugSkipped[kSkipOff].fetch_add(1);
         return;
@@ -4240,7 +4248,7 @@ struct Post {
     std::atomic<uint32_t> lastChanged{0}, lastDiffers{0};  // the last probe's counts (the tests)
     // The final pass (the image submitted to OpenXR traced back): our texture (atlas-size, the target's format family,
     // a render target at rest) and its RTV; this frame's final passes and the image they wrote; the focus image's
-    // source (FocusFrom) and the frames in a row without a post source (the debug fallback past kFallbackFrames).
+    // source as shown (FocusFrom, the gate below).
     std::mutex finalLock;
     ComPtr<ID3D12Resource> finalTex;
     ComPtr<ID3D12DescriptorHeap> finalRtvHeap;
@@ -4251,13 +4259,10 @@ struct Post {
     PlainRtv checkEye{};  // (under finalLock) the submitted image the final pass last wrote: the check's eye
     std::atomic<uint64_t> finalPasses{0};
     std::atomic<int> from{0};
-    uint32_t framesWithout = 0;  // (frame() only)
     // The submitted swap chain's format (its first image's: the focus image's family) and the image format last said.
     std::atomic<int> chainFormat{DXGI_FORMAT_UNKNOWN}, imageSaid{-1};
-    // Slice 1's freshness: this frame's reads of a room texture whose slice 1 was stale and couldn't be filled, and the
-    // frames in a row with one (the debug source after kFallbackFrames).
+    // Slice 1's freshness: this frame's reads of a room texture whose slice 1 was stale and couldn't be filled.
     std::atomic<uint32_t> stale{0};
-    uint32_t staleRun = 0;  // (frame() only)
     // The check (opts.check): one readback in flight (stamped as a probe is), its regions (groups: 0 the focus image's
     // box edge, 1 the eye's, 2 inside the box (focus), 3 the eye's same region, 4 the tonemap input's slice 1 there,
     // 5 its slice 0), and the verdict's run.
@@ -4270,7 +4275,7 @@ struct Post {
     std::shared_ptr<Probe> check;     // (under lock)
     ComPtr<ID3D12Resource> checkBuf;  // (under lock)
     uint64_t checkBufBytes = 0;
-    CheckRegion regions[16];  // (under lock)
+    CheckRegion regions[24];  // (under lock) groups 6, 7: eye 1's box edge (focus, eye)
     uint32_t nRegions = 0;
     std::atomic<bool> checkDue{true}, checkHold{false};
     uint64_t checkTick = 0;  // (frame() only)
@@ -4279,9 +4284,27 @@ struct Post {
     double lastFocus = -1, lastEye = -1, lastRatio = 0;  // (under lock: check_last)
     uint32_t checksDone = 0;
     int lastCheckSource = -1;  // (under lock) the focus image source the last check read
+    // The shown source's hysteresis (frame() only): the frames since a final pass was drawn again, this second's frames
+    // with and without one.
+    SourceGate gate;
+    uint32_t framesSinceFinal = UINT32_MAX / 2;
+    uint32_t secondWith = 0, secondWithout = 0;
+    // The post chain off: the scene colour room the final pass is fed from (pick_scene's choice, `sceneHow` how), our
+    // copy of its slice 1 (atlas-size, single-sample, its format; a shader resource at rest), the room it was copied
+    // from and the frame it was copied in (the final pass reads it within 2 frames, else it stays single).
+    std::atomic<ID3D12Resource*> sceneRoom{nullptr}, sceneCopied{nullptr};
+    std::atomic<int> sceneHow{0};
+    std::atomic<uint64_t> sceneFrame{0}, sceneCopies{0};
+    std::mutex sceneLock;
+    ComPtr<ID3D12Resource> sceneTex;  // (under sceneLock)
+    D3D12_RESOURCE_DESC sceneMade{};  // (under sceneLock)
 };
 Post post;
-constexpr uint32_t kFallbackFrames = 30;
+constexpr uint64_t kCheckFrames =
+    120;  // a check's readback not back after these frames: dropped, the next one recorded
+constexpr D3D12_RESOURCE_STATES kSceneRest =
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+std::atomic<uint32_t> sourceHoldMs{2000};
 bool post_fallback() {
     return post.from.load(std::memory_order_relaxed) == static_cast<int>(FocusFrom::kDebugFallback);
 }
@@ -4307,6 +4330,187 @@ void forget_post(ID3D12Resource* r) {
 
 bool post_blocked() {
     return post.block.load(std::memory_order_relaxed) != 0;
+}
+
+// ---- the post chain off: the final pass fed from the stereo-drawn scene colour's slice 1 ----
+
+// A stereo pass into the scene colour room ended (finish_pass): its slice 1's focus views copied into ours (a
+// multisampled one resolved whole), from the state the pass left it in, on its own list; the last one before the final
+// pass is what it reads. Never with the chain on or in the debug mode.
+void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
+    if (!(opts.stages & kStagePost) || opts.postChain || opts.debugImage || !is_active() || !device ||
+        target != post.sceneRoom.load(std::memory_order_relaxed))
+        return;
+    Room room;
+    Geometry g;
+    if (!room_of(target, &room) || !geometry_now(g)) return;
+    const bool ms = room.samples > 1;
+    const DXGI_FORMAT typed = readable(room.format);
+    if (ms && (is_typeless(typed) || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)) {
+        if (say(kSayScene, 16))
+            logf("d3d12 multiview: post: scene copy of room %p (fmt %d, %u samples) not made: %s",
+                 static_cast<void*>(target), static_cast<int>(room.format), room.samples,
+                 ms && is_typeless(typed) ? "a multisampled typeless format with no typed member to resolve by"
+                                          : "a resolve on a list that isn't a direct one");
+        return;
+    }
+    const D3D12_RESOURCE_DESC rd = real_desc(target);
+    ComPtr<ID3D12Resource> ours;
+    {
+        std::lock_guard<std::mutex> lock(post.sceneLock);
+        const D3D12_RESOURCE_DESC& m = post.sceneMade;
+        if (!post.sceneTex || m.Width != rd.Width || m.Height != rd.Height || m.Format != room.format) {
+            const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                        0,
+                                        rd.Width,
+                                        rd.Height,
+                                        1,
+                                        1,
+                                        room.format,
+                                        {1, 0},
+                                        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                        D3D12_RESOURCE_FLAG_NONE};
+            const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            ComPtr<ID3D12Resource> made;
+            Own own;
+            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramFinal) ||
+                FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
+                                                       IID_PPV_ARGS(&made)))) {
+                if (say(kSayScene, 16))
+                    logf(
+                        "d3d12 multiview: post: scene copy texture %llux%u fmt %d not made (the memory guard, or "
+                        "refused): the final pass stays single",
+                        static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format));
+                return;
+            }
+            bury(std::move(post.sceneTex));  // (lists recorded before may still read it)
+            post.sceneTex = made;
+            post.sceneMade = d;
+            logf(
+                "d3d12 multiview: post: scene copy: our texture %llux%u fmt %d made for room %p (%u sample(s)): the "
+                "final pass's colour inputs read from it",
+                static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format),
+                static_cast<void*>(target), room.samples);
+        }
+        ours = post.sceneTex;
+    }
+    const UINT second = subresource(0, 1, 0, room.mips, 2);
+    const D3D12_RESOURCE_STATES srcOp = ms ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                dstOp = ms ? D3D12_RESOURCE_STATE_RESOLVE_DEST : D3D12_RESOURCE_STATE_COPY_DEST;
+    D3D12_RESOURCE_BARRIER to[2] = {}, back[2] = {};
+    UINT nb = 0;
+    if (s.debugState != srcOp) to[nb++].Transition = {target, second, s.debugState, srcOp};
+    to[nb++].Transition = {ours.Get(), 0, kSceneRest, dstOp};
+    for (UINT i = 0; i < nb; ++i) {
+        back[i] = to[i];
+        std::swap(back[i].Transition.StateBefore, back[i].Transition.StateAfter);
+    }
+    D3D12_TEXTURE_COPY_LOCATION dst{ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    src.SubresourceIndex = second;
+    const D3D12_BOX box{
+        0, 0, 0, static_cast<UINT>(std::min<uint64_t>(2ull * g.focusW, rd.Width)), std::min<UINT>(g.focusH, rd.Height),
+        1};
+    if (!safe_barriers(kSiteDebugCopy, to, nb) ||
+        (ms ? !safe_resolve(kSiteDebugCopy, ours.Get(), 0, target, second, typed)
+            : !safe_copy(kSiteDebugCopy, dst, 0, 0, 0, src, &box)))
+        return;
+    {
+        Own own;
+        barrierOriginal(l, nb, to);
+        if (ms)
+            resolveOriginal(l, ours.Get(), 0, target, second, typed);
+        else
+            copyRegionOriginal(l, &dst, 0, 0, 0, &src, &box);
+        barrierOriginal(l, nb, back);
+    }
+    post.sceneCopied.store(target, std::memory_order_relaxed);
+    post.sceneFrame.store(frames.load(), std::memory_order_relaxed);
+    if (post.sceneCopies.fetch_add(1) < 2)
+        logf(
+            "d3d12 multiview: post: scene copy: room %p's slice 1 (fmt %d, %u sample(s)) %s into ours as its stereo "
+            "pass ended",
+            static_cast<void*>(target), static_cast<int>(room.format), room.samples,
+            ms ? "resolved whole" : "copied (the focus views)");
+}
+
+// At the final pass (the chain off): the scene colour room chosen (pick_scene: the stereo passes' colour target its
+// most colour-like room input descends from by the pass graph, else the most colour-like most drawn one; logged at
+// each change), and our copy of its slice 1 when it was copied in the last 2 frames. Null, or why it stays single.
+const char* final_scene(ID3D12Resource* const* reads, const DXGI_FORMAT* formats, uint32_t n, ID3D12Resource*& tex,
+                        ID3D12Resource*& scene) {
+    tex = scene = nullptr;
+    ID3D12Resource* input = nullptr;
+    int inputRank = 0;
+    for (uint32_t i = 0; i < n; ++i)
+        if (colour_rank(formats[i]) > inputRank) inputRank = colour_rank(formats[i]), input = reads[i];
+    if (!input) return "it reads no colour room texture (nothing to feed from the scene colour)";
+    std::vector<SceneCandidate> cands;
+    AcquireSRWLockShared(&tallyLock);
+    for (const auto* m : {&tallies, &talliesLast})
+        for (const auto& [r, k] : *m) {
+            Room room{};
+            if (!room_of(r, &room)) continue;
+            const auto it =
+                std::find_if(cands.begin(), cands.end(), [&](const SceneCandidate& c) { return c.room == r; });
+            if (it != cands.end())
+                it->draws += k;
+            else
+                cands.push_back({r, room.format, k});
+        }
+    ReleaseSRWLockShared(&tallyLock);
+    std::vector<const void*> path;
+    const auto isCandidate = [&](const void* x) {
+        return std::any_of(cands.begin(), cands.end(),
+                           [&](const SceneCandidate& c) { return c.room == x && colour_rank(c.format) > 0; });
+    };
+    AcquireSRWLockShared(&graphLock);
+    const void* anc = graph.ancestor(input, isCandidate, &path);
+    ReleaseSRWLockShared(&graphLock);
+    int how = 0;
+    auto* pick = static_cast<ID3D12Resource*>(const_cast<void*>(pick_scene(cands, anc, how)));
+    ID3D12Resource* was = post.sceneRoom.load(std::memory_order_relaxed);
+    // (a frame whose graph lacks the path keeps the room the path named while it is still drawn: no flip)
+    if (how == 2 && was && post.sceneHow.load() == 1 && isCandidate(was)) pick = was, how = 1;
+    // (none this frame: the last one kept, so its copy is taken again as soon as its stereo passes return)
+    if ((pick && (pick != was || how != post.sceneHow.load())) || (!pick && post.sceneHow.exchange(0) != 0)) {
+        if (pick) post.sceneRoom.store(pick, std::memory_order_relaxed), post.sceneHow.store(how);
+        if (say(kSaySceneRoom, 32)) {
+            std::string route;
+            for (size_t i = 0; i < path.size(); ++i) {
+                Room nr{};
+                char t[64];
+                if (room_of(static_cast<ID3D12Resource*>(const_cast<void*>(path[i])), &nr))
+                    std::snprintf(t, sizeof(t), "%sroom %p (fmt %d)", i ? " <- " : "", path[i],
+                                  static_cast<int>(nr.format));
+                else
+                    std::snprintf(t, sizeof(t), "%s%p (not a room texture)", i ? " <- " : "", path[i]);
+                route += t;
+            }
+            Room room{};
+            const bool known = pick && room_of(pick, &room);
+            logf(
+                "d3d12 multiview: post: scene colour: %s %p (fmt %d, %u sample(s)) of %zu stereo-drawn colour "
+                "target(s): %s",
+                pick ? "room" : "none", static_cast<void*>(pick), known ? static_cast<int>(room.format) : -1,
+                known ? room.samples : 0, cands.size(),
+                how == 1   ? ("the final pass's input descends from it (pass graph: " +
+                              (route.empty() ? std::string("kept from an earlier frame") : route) + ")")
+                                 .c_str()
+                : how == 2 ? "fallback: no stereo-drawn colour target in the final pass's input lineage this frame "
+                             "or last: the most colour-like format class, then the most focus draws"
+                           : "no stereo pass drew a colour target this frame or last (the final pass stays single; "
+                             "the last scene colour kept for when they return)");
+        }
+    }
+    if (!pick) return "no colour render target drawn by the stereo passes this frame or last (no scene colour)";
+    std::lock_guard<std::mutex> lock(post.sceneLock);
+    if (!post.sceneTex || post.sceneCopied.load(std::memory_order_relaxed) != pick ||
+        frames.load() > post.sceneFrame.load(std::memory_order_relaxed) + 2)
+        return "the scene colour's slice 1 not copied in the last 2 frames (no stereo pass into it ended since)";
+    tex = post.sceneTex.Get();
+    scene = pick;
+    return nullptr;
 }
 
 constexpr char kVeilResample[] = R"(
@@ -4927,9 +5131,36 @@ void note_single(ID3D12PipelineState* pso, ID3D12Resource* output, bool dispatch
 // output as our texture holding the upscaled focus view, any other copied from the CPU-heap slot it came from (still
 // holding it) or made again from its record (its resource still alive).
 bool remake_descriptor(const ViewRec& rec, uint32_t id, HeapRec& heap, UINT index, SIZE_T dst, PostVeil* veil,
-                       ID3D12Resource* hand, const char*& why) {
+                       ID3D12Resource* hand, const char*& why, ID3D12Resource* scene = nullptr) {
     Room room;
     const D3D12_CPU_DESCRIPTOR_HANDLE to{dst};
+    // The final pass with the chain off: a colour room read at its top mip through a 2D view reads our scene copy
+    // (atlas-size, the focus views where slice 1 has them); any other room read keeps its own slice 1 (logged).
+    if (scene && rec.kind == 1 && rec.resource && room_of(rec.resource, &room)) {
+        const bool colour = colour_rank(room.format) > 0;
+        if (colour && rec.hasDesc && rec.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+            rec.srv.Texture2D.MostDetailedMip == 0) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+            v.Format = readable(scene->GetDesc().Format);
+            v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            v.Shader4ComponentMapping = rec.srv.Shader4ComponentMapping;
+            v.Texture2D = {0, 1, 0, 0.0f};
+            if (!safe_srv(kSiteRemake, scene, &v)) return why = "safe validation refused the scene copy's view", false;
+            srvOriginal(device.Get(), scene, &v, to);
+            return true;
+        }
+        if (say(kSaySceneKeep, 16))
+            logf(
+                "d3d12 multiview: post: final pass reads room %p (fmt %d, view dimension %d, top mip %u) through its "
+                "own slice 1: %s",
+                static_cast<void*>(rec.resource), static_cast<int>(room.format),
+                rec.hasDesc ? static_cast<int>(rec.srv.ViewDimension) : -1,
+                rec.hasDesc && rec.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D
+                    ? rec.srv.Texture2D.MostDetailedMip
+                    : 0u,
+                !colour ? "not a colour format (depth, flags: as the stereo passes drew it)"
+                        : "not a 2D view of its top mip (a multisampled or downsampled read)");
+    }
     if (rec.kind == 1 && rec.resource && room_of(rec.resource, &room)) {
         D3D12_SHADER_RESOURCE_VIEW_DESC v;
         if (!room_slice_view(rec, v)) return why = "a room view that doesn't fit its texture (no typed format)", false;
@@ -5385,9 +5616,19 @@ void probe_after(List* l, ListState& s, const PostPlan& plan, std::shared_ptr<Pr
 
 // A probe whose list was reset unsubmitted: never read (the next sample frame takes another).
 void drop_probe(const std::shared_ptr<Probe>& p) {
-    std::lock_guard<std::mutex> lock(post.lock);
-    if (post.probe == p) post.probe.reset();
-    if (post.check == p) post.check.reset();
+    bool check = false;
+    {
+        std::lock_guard<std::mutex> lock(post.lock);
+        if (post.probe == p) post.probe.reset();
+        if (post.check == p) post.check.reset(), check = true;
+    }
+    if (!check) return;
+    post.checkDue.store(true);  // (the next one recorded at once)
+    if (say(kSayCheckDrop, 16))
+        logf(
+            "d3d12 multiview: check: the readback recorded at frame %llu dropped: the list it was recorded on was "
+            "reset without being submitted; the next one recorded",
+            static_cast<unsigned long long>(p->frame));
 }
 
 // Each frame: a probe whose list has run, read and judged.
@@ -5647,9 +5888,16 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         SubmittedLayout seen;
         if (submitted_layout(s.finalTarget.resource, seen)) note_final_target(s.finalTarget);
     }
+    ID3D12Resource* sceneTex = nullptr;  // (the chain off, the final pass: our scene copy, its colour reads' source)
+    ID3D12Resource* sceneRoom = nullptr;
     const PostVerdict verdict = post_verdict(t, dispatch);
     const char* why = verdict == PostVerdict::kDouble ? nullptr : post_verdict_name(verdict);
     plan.perEyeMay = verdict != PostVerdict::kDouble && per_eye_may_take(verdict);
+    // The chain off: a pass that would be doubled stays single (its reads and writes are in the pass graph above: the
+    // scene colour's lineage); only the final pass is made again.
+    const bool chainOff = !opts.postChain;
+    if (!why && !finalPass && chainOff)
+        why = "the post chain off (ace_multiview_post_chain=0): only the final pass is made again";
     int transient = -1;  // (a Transient: the focus image held while it lasts)
     if (!why && l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
         why = "on a compute (or copy) list: async compute kept single";
@@ -5663,6 +5911,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         if (!why) why = final_viewport(g, lay, s.vps[0], s.finalTarget.w, s.finalTarget.h, atlasVp);
         if (!why && !post_draw_area(g, atlasVp, plan.vp, plan.sc)) why = "no focus views to draw into";
         if (!why) final_texture(g, s.finalTarget, plan, why);
+        if (!why && chainOff) why = final_scene(roomRead, roomReadFormat, nRoomRead, sceneTex, sceneRoom);
     } else if (!why && !dispatch && !(s.vpN == 1 && post_draw_area(g, s.vps[0], plan.vp, plan.sc))) {
         why = "its viewport isn't the atlas or one eye (kept single)";
     }
@@ -5679,10 +5928,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             std::memcpy(plan.groups, cut.groups, sizeof(plan.groups));
         }
     }
-    // Slice 1's freshness: every room texture it reads must have slice 1 as fresh as slice 0. A stale one is filled
-    // from its lineage just before; else the focus image is held (the debug source after kFallbackFrames). The pass is
-    // still made again (kept single, its own outputs would go stale in turn).
-    if (!why) {
+    // Slice 1's freshness (the chain on): every room texture it reads must have slice 1 as fresh as slice 0. A stale one
+    // is filled from its lineage just before; else the focus image is held. The pass is still made again (kept single,
+    // its own outputs would go stale in turn). The chain off: the final pass's colour reads are the scene copy.
+    if (!why && !chainOff) {
         PassGraph::Stale pass;
         std::copy(writes, writes + nWrites, pass.outs);
         pass.nOuts = nWrites;
@@ -5733,8 +5982,8 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                 if (rec.kind == 1 && h.hand.gameOutput == rec.resource) hand = h.ours;
             const char* slotWhy = nullptr;
             if (!remake_descriptor(rec, id, heap, index,
-                                   heap.cpu + static_cast<SIZE_T>(heap.count + at + k) * heap.step, veil, hand,
-                                   slotWhy))
+                                   heap.cpu + static_cast<SIZE_T>(heap.count + at + k) * heap.step, veil, hand, slotWhy,
+                                   sceneTex))
                 why = slotWhy;
         }
         plan.swaps[plan.nSwaps++] = {uses[u].param, heap.gpu + static_cast<UINT64>(heap.count + at) * heap.step};
@@ -5791,6 +6040,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         for (uint32_t i = 0; i < nRoomRead; ++i)
             if (!plan.input || colour_rank(roomReadFormat[i]) > colour_rank(real_desc(plan.input).Format))
                 plan.input = roomRead[i];
+        if (sceneRoom) plan.input = sceneRoom;  // (the chain off: the check reads the scene colour's slices)
         return true;
     }
     post.doubled.fetch_add(1, std::memory_order_relaxed);
@@ -5889,8 +6139,10 @@ bool check_copies(List* l, const Geometry& g, const SubmittedLayout& lay, CheckI
     };
     strips(focus.r, 0, 0, 0, fw, fh, b, bh, 0);
     band(focus.r, 0, 0, 0, fw, fh, bh, 2);
-    // Eye 0's box on the submitted image (its view's rect), and in the atlas (the tonemap input's slice 0).
-    const double bx = g.box, by = g.boxY > 0 ? g.boxY : g.box, cx = g.centre[0][0], cy = g.centre[0][1];
+    // Eye 0's box on the submitted image (its view's rect), and in the atlas (the tonemap input's slice 0); eye 1's box
+    // edge too (groups 6, 7: each eye judged on its own data).
+    const double bx = g.box, by = g.boxY > 0 ? g.boxY : g.box;
+    double cx = g.centre[0][0], cy = g.centre[0][1];
     auto rect = [&](double ox, double oy, double w, double h, UINT maxW, UINT maxH, UINT(&out)[4]) {
         out[0] = static_cast<UINT>(std::clamp(ox + (cx - bx + 1) / 2 * w, 0.0, double(maxW)));
         out[2] = static_cast<UINT>(std::clamp(ox + (cx + bx + 1) / 2 * w, 0.0, double(maxW)));
@@ -5902,6 +6154,17 @@ bool check_copies(List* l, const Geometry& g, const SubmittedLayout& lay, CheckI
     const UINT ebx = std::max(1u, b * (e[2] - e[0]) / fw), eby = std::max(1u, bh * (e[3] - e[1]) / fh);
     strips(eye.r, 0, e[0], e[1], e[2], e[3], ebx, eby, 1);
     band(eye.r, 0, e[0], e[1], e[2], e[3], eby, 3);
+    if (lay.on[1]) {
+        cx = g.centre[1][0];
+        cy = g.centre[1][1];
+        UINT e1[4];
+        rect(lay.x[1], lay.y[1], lay.w[1], lay.h[1], static_cast<UINT>(eyeImageW), eyeImageH, e1);
+        strips(focus.r, 0, fw, 0, 2 * fw, fh, b, bh, 6);
+        strips(eye.r, 0, e1[0], e1[1], e1[2], e1[3], std::max(1u, b * (e1[2] - e1[0]) / fw),
+               std::max(1u, bh * (e1[3] - e1[1]) / fh), 7);
+        cx = g.centre[0][0];
+        cy = g.centre[0][1];
+    }
     // The tonemap input (the room the final pass read): slice 1's band in the focus view, slice 0's in the eye's box.
     Room in{};
     const bool hasInput = input && room_of(input, &in) && in.samples == 1 && !write_state(inState);
@@ -5913,6 +6176,15 @@ bool check_copies(List* l, const Geometry& g, const SubmittedLayout& lay, CheckI
     }
     // Their footprints in one buffer (rows 256-aligned, regions 512-aligned).
     std::lock_guard<std::mutex> lock(post.lock);
+    if (post.check && frames.load() > post.check->frame + kCheckFrames) {  // (any queue, any source: never stuck)
+        if (say(kSayCheckDrop, 16))
+            logf(
+                "d3d12 multiview: check: the readback recorded at frame %llu not back after %llu frames (queue %d): "
+                "dropped, this one recorded",
+                static_cast<unsigned long long>(post.check->frame), static_cast<unsigned long long>(kCheckFrames),
+                post.check->queue.load());
+        post.check.reset();
+    }
     if (post.check) return why = "a check already in flight", false;
     post.nRegions = 0;
     uint64_t total = 0;
@@ -5920,7 +6192,7 @@ bool check_copies(List* l, const Geometry& g, const SubmittedLayout& lay, CheckI
     const uint8_t zero[16] = {};
     std::vector<const Want*> used;  // (each region's source)
     for (const Want& w : want) {
-        if (post.nRegions == 16) break;
+        if (post.nRegions == std::size(post.regions)) break;
         const DXGI_FORMAT f = real_desc(w.r).Format;
         const uint32_t bpp = texel_rgb(f, zero, rgb);
         if (!bpp) continue;
@@ -6176,6 +6448,15 @@ void final_from_copy(List* l, ID3D12Resource* dst, ID3D12Resource* src, D3D12_RE
         return;
     Geometry g;
     if (!geometry_now(g)) return;
+    // (the chain off: only the scene colour's slice 1 is drawn; another room's is the eye's steps the focus skipped)
+    if (!opts.postChain && src != post.sceneRoom.load(std::memory_order_relaxed)) {
+        if (say(kSayFinal, 8))
+            logf(
+                "d3d12 multiview: post: final pass: a %s of room %p (fmt %d) into the submitted image: not the scene "
+                "colour (post chain off: its slice 1 isn't drawn): no focus image from it",
+                what, static_cast<void*>(src), static_cast<int>(room.format));
+        return;
+    }
     if (post_fallback()) {  // (seen: the post source is back from the next frame on)
         post.finalThis.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -6597,6 +6878,12 @@ bool early(const Options& o) {
                     : "OFF",
          opts.ringByFrames ? "frames counted (ace_multiview_ring_by_frames=1, or no ExecuteCommandLists hook)"
                            : "a fence of ours on the game's queues");
+    logf("d3d12 multiview: post chain %s",
+         o.postChain ? "ON (ace_multiview_post_chain=1): every post pass made again on slice 1, the final pass fed "
+                       "from that chain"
+                     : "off: only the final pass made again, its colour inputs read from the stereo-drawn scene "
+                       "colour's slice 1 (the passes between skipped for the focus views; "
+                       "ace_multiview_post_chain=1 for the chain)");
     HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
     if (!d3d12) d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     using CreateFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -6936,21 +7223,23 @@ void check_frame() {
     }
     if (!ran) {
         // (a readback whose list never ran, or ran on a queue we don't follow: dropped, so the next one is recorded)
-        if (frames.load() > p->frame + 600) {
+        if (frames.load() > p->frame + kCheckFrames) {
             {
                 std::lock_guard<std::mutex> lock(post.lock);
                 if (post.check == p) post.check.reset();
             }
             post.checkDue.store(true);
-            logf(
-                "d3d12 multiview: check: the readback recorded at frame %llu never came back (its list not submitted, "
-                "or not stamped: queue %d): dropped, the next one recorded",
-                static_cast<unsigned long long>(p->frame), p->queue.load());
+            if (say(kSayCheckDrop, 16))
+                logf(
+                    "d3d12 multiview: check: the readback recorded at frame %llu never came back in %llu frames (its "
+                    "list not submitted, or not stamped: queue %d, value %llu): dropped, the next one recorded",
+                    static_cast<unsigned long long>(p->frame), static_cast<unsigned long long>(kCheckFrames),
+                    p->queue.load(), static_cast<unsigned long long>(value));
         }
         return;
     }
-    double sum[6] = {}, rgbSum[2][3] = {}, most[6] = {};
-    uint64_t n[6] = {};
+    double sum[8] = {}, rgbSum[2][3] = {}, most[8] = {};
+    uint64_t n[8] = {};
     {
         std::lock_guard<std::mutex> lock(post.lock);
         uint8_t* m = nullptr;
@@ -6976,13 +7265,19 @@ void check_frame() {
         }
         post.check.reset();
     }
-    double mean[6];
-    for (int g = 0; g < 6; ++g) mean[g] = n[g] ? sum[g] / n[g] : -1;
-    double ratio = 1;
+    double mean[8];
+    for (int g = 0; g < 8; ++g) mean[g] = n[g] ? sum[g] / n[g] : -1;
+    double ratio = 1, ratio1 = 1;
+    const bool eye1 = n[6] && n[7];
     // (the debug source is the fallback already: its check is logged, never judged)
     const bool judged = p->source != static_cast<int>(FocusFrom::kDebugFallback);
-    uint32_t bad = post.checkBad;
-    const bool verdict = n[0] && n[1] && check_ratio(mean[0], mean[1], ratio, bad, 3);
+    // (each eye judged on its own data: out of range in either counts)
+    uint32_t bad0 = post.checkBad, bad1 = post.checkBad;
+    const bool have = n[0] && n[1];
+    if (have) check_ratio(mean[0], mean[1], ratio, bad0, 3);
+    if (have && eye1) check_ratio(mean[6], mean[7], ratio1, bad1, 3);
+    const uint32_t bad = have ? std::max(bad0, eye1 ? bad1 : 0u) : post.checkBad;
+    const bool verdict = have && bad >= 3;
     if (judged) post.checkBad = bad;
     const bool held = judged ? verdict : post.checkHold.load();
     {
@@ -7005,6 +7300,14 @@ void check_frame() {
                 : "in range",
         focus_from_name(static_cast<FocusFrom>(p->source < 0 ? 0 : p->source)),
         static_cast<unsigned long long>(p->frame));
+    if (eye1)
+        logf(
+            "d3d12 multiview: check: eye 1 (right) at its box edge: luma focus %.3f eye %.3f (ratio %.2f, %s); left "
+            "vs right focus %.3f vs %.3f, eye %.3f vs %.3f",
+            mean[6], mean[7], ratio1, ratio1 >= 0.9 && ratio1 <= 1.1 ? "in range" : "out of 0.9-1.1", mean[0], mean[6],
+            mean[1], mean[7]);
+    else
+        check_skip("eye 1's box edge: the submitted image holds view 0 only (eye 1 not compared)");
     if (n[4]) {
         const bool changed = mean[4] != post.lastInMean || most[4] != post.lastInMax;
         logf(
@@ -7022,8 +7325,8 @@ void check_frame() {
         if (held)
             logf(
                 "d3d12 multiview: check: THE FOCUS IMAGE DOESN'T MATCH THE EYE: luma ratio %.2f outside 0.9-1.1 for %u "
-                "checks in a row (stale, dark or encoded differently): the focus image held, the debug source after "
-                "30 frames, until it matches",
+                "checks in a row (stale, dark or encoded differently): the focus image held (the periphery alone "
+                "once it has held for the source hold), until it matches",
                 ratio, post.checkBad);
         else
             logf("d3d12 multiview: check: the focus image matches the eye again (ratio %.2f): shown", ratio);
@@ -7107,19 +7410,13 @@ void post_frame() {
     for (int i = 0; i < kTransients; ++i) kept += tr[i] = post.transient[i].exchange(0);
     const uint32_t atlas = post.atlasOther.exchange(0), doubled = post.doubled.exchange(0);
     ID3D12Resource* last = post.lastOutput.exchange(nullptr);
-    uint32_t finals = post.finalThis.exchange(0);
+    const uint32_t finals = post.finalThis.exchange(0);
     const bool noDisplay = doubled && !last && !finals;
     // (a pass read a room whose slice 1 was stale and couldn't be filled: held if that pass feeds the final pass's
-    // image (judge_stale); kFallbackFrames in a row, no post source: the debug source then, until slice 1 is fresh
-    // again) (the check's verdict holds it as a stale read does)
+    // image (judge_stale; the chain on only); the check's verdict holds it as a stale read does)
     post.stale.exchange(0);
     std::string stalePath;
     const uint32_t stale = judge_stale(stalePath) + (post.checkHold.load(std::memory_order_relaxed) ? 1 : 0);
-    post.staleRun = stale ? post.staleRun + 1 : 0;
-    if (post.staleRun >= kFallbackFrames) {
-        finals = 0;
-        last = nullptr;
-    }
     const bool hold = kept || atlas || noDisplay || stale;
     AcquireSRWLockExclusive(&post.singleLock);
     const Post::Single single = post.single;
@@ -7167,14 +7464,23 @@ void post_frame() {
             log_line("d3d12 multiview: post: focus image shown again: last frame's post whole");
         }
     }
+    // The shown source (SourceGate): this frame's candidate must hold for the hold (2 s) before it is shown or let go:
+    // a frame between two final passes, a passing hold, a phase that comes and goes never flips it; no source for the
+    // hold shows the periphery alone. Never the debug source (the debug mode's only).
+    post.framesSinceFinal = finals ? 0 : std::min(post.framesSinceFinal + 1, UINT32_MAX / 2);
+    const FocusFrom candidate = source_candidate(post.framesSinceFinal, opts.postChain && last != nullptr, hold);
+    ++(candidate == FocusFrom::kFinalPass ? post.secondWith : post.secondWithout);
     const auto before = static_cast<FocusFrom>(post.from.load());
-    const FocusFrom now = focus_from(finals > 0, last != nullptr, post.framesWithout, kFallbackFrames, before);
-    if (now != before) {
+    const ULONGLONG nowMs = GetTickCount64();
+    if (source_step(post.gate, candidate, nowMs, sourceHoldMs.load(std::memory_order_relaxed))) {
+        const FocusFrom now = post.gate.shown;
         post.from.store(static_cast<int>(now));
         post.checkDue.store(true);
-        if (say(kSayFrom, 64))  // (each change, up to 64: a source that comes and goes isn't logged every frame)
-            logf("d3d12 multiview: post: focus image source: %s (was %s)%s", focus_from_name(now),
-                 focus_from_name(before), now == FocusFrom::kDebugFallback ? ": 30 frames in a row without one" : "");
+        if (say(kSayFrom, 64))  // (each change, up to 64)
+            logf("d3d12 multiview: post: focus image source: %s (was %s): its condition held %.1f s (hold %.1f s)%s",
+                 focus_from_name(now), focus_from_name(before), (nowMs - post.gate.since) / 1000.0,
+                 sourceHoldMs.load() / 1000.0,
+                 now == FocusFrom::kNone ? ": the periphery alone until a source holds again" : "");
     }
     if (finals) {  // (the image submitted to OpenXR: later than any room output, which then isn't copied)
         post.finalSource.store(nullptr);
@@ -7277,6 +7583,7 @@ void frame(const Geometry& g) {
                 best = r;
             }
         }
+        talliesLast.swap(tallies);
         tallies.clear();
         ReleaseSRWLockExclusive(&tallyLock);
         if (best) debugSource.store(best);
@@ -7373,6 +7680,23 @@ void frame(const Geometry& g) {
                 "%llu final-output copies",
                 u(c[kPostDraws]), u(c[kPostDispatches]), u(c[kPostSingle]), u(c[kVeilsResampled]), u(c[kPostRingFull]),
                 u(c[kFinalCopies]));
+        if ((opts.stages & kStagePost) && !opts.debugImage) {
+            Room sr{};
+            ID3D12Resource* scene = post.sceneRoom.load();
+            const bool sk = scene && room_of(scene, &sr);
+            logf(
+                "d3d12 multiview: post: last second focus image source %s; frames with the final pass drawn again "
+                "(or within 2 frames of one) %u, without %u; scene colour %p (fmt %d, %u sample(s), %s), %llu "
+                "copies of its slice 1 in all",
+                focus_from_name(static_cast<FocusFrom>(post.from.load())), post.secondWith, post.secondWithout,
+                static_cast<void*>(scene), sk ? static_cast<int>(sr.format) : -1, sk ? sr.samples : 0,
+                opts.postChain              ? "unused: the post chain on"
+                : post.sceneHow.load() == 1 ? "by the final pass's input lineage"
+                : post.sceneHow.load() == 2 ? "fallback: most colour-like, most drawn"
+                                            : "none",
+                u(post.sceneCopies.load()));
+            post.secondWith = post.secondWithout = 0;
+        }
         if (opts.stages & kStagePost) {
             std::string tails;
             uint64_t done[DescriptorRing::kQueues];
@@ -7458,15 +7782,18 @@ void frame(const Geometry& g) {
 }
 
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
-    const bool fallback = post_fallback();  // (no post source for 30 frames: the debug view, tonemapped by us)
+    const bool fallback = post_fallback();  // (the debug mode's view; never the post path's)
     const bool fromFinal =
         !opts.debugImage && (opts.stages & kStagePost) && !fallback;  // the game's final output, not the debug view
     if ((!opts.debugImage && !fromFinal && !fallback) || !device || !queue || !debug.copies.load() || !is_active())
         return false;
     // (no copy for over two frames: the source stopped, e.g. a menu without the passes: the eyes alone, never an old
     // focus image)
+    // (the post path: only a source shown by the gate; a passing hold within it is the gate's, the chain off)
     const bool stale = frames.load() > debug.copyFrame.load() + 2;
-    if (!focus_ready() || stale || (fromFinal && (post.held.load() || post_blocked()))) {
+    const bool notShown = fromFinal && (post.from.load() == static_cast<int>(FocusFrom::kNone) ||
+                                        (opts.postChain && post.held.load()) || post_blocked());
+    if (!focus_ready() || stale || notShown) {
         bump(
             kFramesHeld);  // (half the scene drawn into the focus views, or last frame's post not whole: the eyes alone)
         return false;
@@ -7986,6 +8313,15 @@ void submitted(const SubmittedView* subs, uint32_t n) {
             "%dx%d",
             subs[0].chain, subs[0].x, subs[0].y, subs[0].w, subs[0].h, n > 1 ? subs[1].chain : nullptr,
             n > 1 ? subs[1].x : 0, n > 1 ? subs[1].y : 0, n > 1 ? subs[1].w : 0, n > 1 ? subs[1].h : 0);
+}
+void set_source_hold(uint32_t ms) {
+    sourceHoldMs.store(ms);
+}
+void set_post_chain(bool on) {
+    opts.postChain = on;
+}
+const void* scene_room() {
+    return post.sceneRoom.load();
 }
 int post_source() {
     return post.from.load();

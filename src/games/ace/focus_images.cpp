@@ -483,7 +483,8 @@ public:
                     "ace multiview: on (ace_multiview=1): ACE's own stereo draws draw the focus views, no replay; "
                     "composed: %s; stages: post %d, per-eye %d, DLSS %d; box %.0f%%, %.2f focus pixels per eye pixel",
                     mv.debug  ? "ACE's scene colour, tonemapped by us (ace_multiview_debug=1)"
-                    : mv.post ? "ACE's final output (its post on the focus views)"
+                    : mv.post ? "ACE's final pass made again on the focus views (its inputs: the core's post chain "
+                                "line says which)"
                               : "nothing (the focus views are drawn but not composed)",
                     (start.stages & SQVFR_MV12_STAGE_POST) ? 1 : 0, (start.stages & SQVFR_MV12_STAGE_PER_EYE) ? 1 : 0,
                     (start.stages & SQVFR_MV12_STAGE_DLSS) ? 1 : 0, s.boxFraction * 100, s.pixelScale);

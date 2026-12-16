@@ -835,14 +835,56 @@ inline bool focus_image_formats(DXGI_FORMAT submitted, DXGI_FORMAT& image, DXGI_
 // reads the room's last outputs: the latest display image), else the last doubled room output in a display format,
 // else, after `fallbackAfter` frames in a row with neither, the debug source (the scene colour's slice 1, tonemapped by
 // us) until a post source comes back.
+// kDebugFallback: only the debug mode's (Options::debugImage); the post path never switches to it.
 enum class FocusFrom { kNone, kRoomOutput, kFinalPass, kDebugFallback };
-inline FocusFrom focus_from(bool finalPass, bool roomOutput, uint32_t& framesWithout, uint32_t fallbackAfter,
-                            FocusFrom before) {
-    if (finalPass) return framesWithout = 0, FocusFrom::kFinalPass;
-    if (roomOutput) return framesWithout = 0, FocusFrom::kRoomOutput;
-    if (framesWithout < fallbackAfter) ++framesWithout;
-    return framesWithout >= fallbackAfter ? FocusFrom::kDebugFallback
-                                          : (before == FocusFrom::kDebugFallback ? before : FocusFrom::kNone);
+// The shown source changes only once this frame's candidate has been the same for `holdMs` (a frame's gap or a phase
+// that comes and goes never flips it; no source for `holdMs` shows the periphery alone). True when `shown` changed.
+struct SourceGate {
+    FocusFrom shown = FocusFrom::kNone, want = FocusFrom::kNone;
+    uint64_t since = 0;  // when `want` became the candidate (ms)
+    bool started = false;
+};
+inline bool source_step(SourceGate& g, FocusFrom candidate, uint64_t nowMs, uint64_t holdMs) {
+    if (!g.started || candidate != g.want) {
+        g.want = candidate;
+        g.since = nowMs;
+        g.started = true;
+    }
+    if (g.want == g.shown || nowMs - g.since < holdMs) return false;
+    g.shown = g.want;
+    return true;
+}
+// A frame's candidate: the final pass while one was drawn again within the last `grace` frames (a frame between two
+// isn't an absence), else a doubled room output (the post chain), else none.
+inline FocusFrom source_candidate(uint32_t framesSinceFinal, bool roomOutput, bool held, uint32_t grace = 2) {
+    if (held) return FocusFrom::kNone;
+    if (framesSinceFinal <= grace) return FocusFrom::kFinalPass;
+    return roomOutput ? FocusFrom::kRoomOutput : FocusFrom::kNone;
+}
+
+// The scene colour the final pass is fed from: a colour render target the stereo passes drew this frame or last (the
+// lit scene, by D3D12's bindings: their tally of focus draws). The one the final pass's input descends from in the pass
+// graph (`ancestor`) when it is such a target (how 1); else the one of the most colour-like format class, then the most
+// focus draws (how 2); none: how 0.
+struct SceneCandidate {
+    const void* room = nullptr;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint64_t draws = 0;
+};
+inline const void* pick_scene(const std::vector<SceneCandidate>& c, const void* ancestor, int& how) {
+    how = 0;
+    if (ancestor)
+        for (const SceneCandidate& s : c)
+            if (s.room == ancestor && colour_rank(s.format) > 0) return how = 1, ancestor;
+    const SceneCandidate* best = nullptr;
+    for (const SceneCandidate& s : c) {
+        const int rk = colour_rank(s.format);
+        if (rk <= 0) continue;
+        if (!best || rk > colour_rank(best->format) || (rk == colour_rank(best->format) && s.draws > best->draws))
+            best = &s;
+    }
+    if (best) how = 2;
+    return best ? best->room : nullptr;
 }
 inline const char* focus_from_name(FocusFrom f) {
     switch (f) {
@@ -1243,6 +1285,30 @@ struct PassGraph {
                     }
         }
         return false;
+    }
+    // The nearest texture at or above `from` (what it was written from, and so on, breadth first over this frame's and
+    // last frame's edges) that `pred` takes; null if none in `most` nodes. `path`: `from` first, the one found last.
+    template <class Pred>
+    const void* ancestor(const void* from, Pred&& pred, std::vector<const void*>* path = nullptr,
+                         size_t most = 256) const {
+        if (path) path->clear();
+        if (!from) return nullptr;
+        std::vector<const void*> seen{from};
+        std::vector<size_t> parent{SIZE_MAX};
+        for (size_t i = 0; i < seen.size() && i < most; ++i) {
+            if (pred(seen[i])) {
+                if (path)
+                    for (size_t k = i; k != SIZE_MAX; k = parent[k]) path->insert(path->begin(), seen[k]);
+                return seen[i];
+            }
+            for (const std::vector<Edge>* v : {&now, &last})
+                for (const Edge& e : *v)
+                    if (e.out == seen[i] && std::find(seen.begin(), seen.end(), e.in) == seen.end()) {
+                        seen.push_back(e.in);
+                        parent.push_back(i);
+                    }
+        }
+        return nullptr;
     }
     void next_frame() {
         last = std::move(now);

@@ -23,7 +23,8 @@
 //    dispatch over the atlas whose outputs are all room textures and whose room reads go through small tables is made
 //    again on slice 1, cut to the focus views: its tables remade in a tail of the game's heap with slice-1 views (every
 //    CBV/SRV/UAV view and descriptor copy recorded), veils (the atlas at 1 / 2^k) resampled per focus box first. The
-//    focus image is then slice 1 of the game's final room output.
+//    focus image is then slice 1 of the game's final room output. That chain is Options::postChain's (off by default:
+//    only the final pass is made again, fed from the stereo-drawn scene colour's slice 1).
 //    Its heap-tail slots are freed by our fence on the queue the game submits on; a pass that should be doubled kept
 //    single for a passing reason holds the focus image (the eyes alone) until a whole frame; a slice probe on sample
 //    frames checks a doubled dispatch leaves slice 0 alone (else stage 1 off); NVIDIA adapters only until proven.
@@ -92,6 +93,11 @@ struct Options {
     // small readback of the focus image and the eye over the box edge (and the tonemap input's slices), logged; the
     // focus image held while their luma disagrees for 3 checks in a row.
     bool check = false;
+    // The post chain ([experiment] ace_multiview_post_chain, off by default): every post pass made again on slice 1
+    // (stage 1 as it was) and the final pass fed from that chain. Off: only the final pass is made again, its colour
+    // room inputs read from a copy of the stereo-drawn scene colour's slice 1 (resolved when multisampled), taken as the
+    // stereo passes into it end; the passes between are skipped for the focus views.
+    bool postChain = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -127,10 +133,16 @@ struct SubmittedView {
 void swapchain_images(const void* chain, ID3D12Resource* const* images, uint32_t n);
 void swapchain_gone(const void* chain);
 void submitted(const SubmittedView* views, uint32_t n);
-// The focus image's source (FocusFrom: 0 none, 1 a room output, 2 the final pass, 3 the debug fallback after 30 frames
-// without one) and the final passes drawn again so far (the tests).
+// The focus image's source as shown (FocusFrom: 0 none, 1 a room output (the post chain), 2 the final pass) and the final
+// passes drawn again so far (the tests). A source is shown, or let go, once it has held for the hold (2 s; the tests
+// set it); the debug source is the debug mode's only.
 int post_source();
 uint64_t final_passes();
+void set_source_hold(uint32_t ms);
+// The post chain (Options::postChain) for the lists recorded from now on (the tests), and the scene colour room the
+// final pass is fed from now (null: none chosen yet).
+void set_post_chain(bool on);
+const void* scene_room();
 // The A/B switches and the census (Options), changed while running (the tests; a mod's live settings).
 void set_switches(bool secondDraw, bool bind, bool census);
 // The bisect switches (Options::rooms, root), for the creations from now on (the tests).
