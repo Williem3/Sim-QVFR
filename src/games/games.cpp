@@ -157,6 +157,7 @@ GameFeatures features_of(const json::Value* f) {
     out.eyeOff = on("eyeOff");
     out.multiView = on("multiView");
     out.layerMultiView = on("layerMultiView");
+    out.upscalerService = on("upscaler");
     return out;
 }
 

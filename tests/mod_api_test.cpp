@@ -1593,7 +1593,8 @@ void mod_adds_a_game() {
     const std::wstring folder = mods + L"\\newgame";
     CreateDirectoryW(mods.c_str(), nullptr);
     CreateDirectoryW(folder.c_str(), nullptr);
-    const std::string manifest = R"({"id":"newgame","dll":"sim-qvfr-newgame.dll","source":"https://github.com/someone/demo","license":"MIT","games":[
+    const std::string manifest =
+        R"({"id":"newgame","dll":"sim-qvfr-newgame.dll","source":"https://github.com/someone/demo","license":"MIT","games":[
         {"id":"spacesim","name":"Space Sim","short":"SPC","exe":"SpaceSim.exe","steamFolder":"Space Sim","steamAppId":"123456",
          "launchArgs":"-openxr","features":{"liveResolution":true,"helmet":true,"carLighting":true},"image":"separateViews",
          "antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"start_protected_game.exe","accent":"#12ab34","icon":"space.png",
@@ -1604,7 +1605,7 @@ void mod_adds_a_game() {
         {"id":"eac","exe":"EasyAntiCheat_EOS.exe"},
         {"id":"selfstart","exe":"Self.exe","antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"self.EXE","launchExe":"SELF.exe",
          "openvr":{"dll":"bin\\openvr_api.dll","provide":"openvr_api.dll"}},
-        {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab",
+        {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab","features":{"upscaler":true},
          "openvr":{"dll":"..\\openvr_api.dll","provide":"..\\x.dll"},"accent":"green","icon":"..\\x.png",
          "antiCheatStart":"start_protected_game.exe"}]})";
     HANDLE f = CreateFileW((folder + L"\\mod.json").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
@@ -1646,6 +1647,11 @@ void mod_adds_a_game() {
     const games::ModGame* fm = games::mod_game(farm);
     check(fm && !fm->hasAccent && fm->icon.empty(), "an accent that isn't #rrggbb, an icon outside the mod's folder: dropped");
     check(farm && !farm->antiCheatStart, "a bootstrapper without anti-cheat processes to watch is dropped");
+    check(farm && farm->features.upscalerService && !farm->features.sideLoadedDlss && g &&
+              !g->features.upscalerService && !::lmu::kGame.features.upscalerService &&
+              !::ats::kGame.features.upscalerService,
+          "features.upscaler: the game uses the upscaler service; a mod.json without it, and Sim-QVFR's own games, "
+          "don't");
     check(g && g->launchExe && std::wcscmp(g->launchExe, L"SpaceStart.exe") == 0,
           "launchExe: the program the launcher starts in the exe's place");
     check(self && !self->launchExe && farm && !farm->launchExe && !::ats::kGame.launchExe,
@@ -3444,9 +3450,17 @@ void host_upscale_older_mod() {
     // A mod built before the entries reads the table as far as it knew: everything before them is there as before.
     SqvfrHost olderMod = h;
     olderMod.size = static_cast<uint32_t>(offsetof(SqvfrHost, upscale_start));
-    check(sqvfr::vectors_offered(&olderMod) && sqvfr::focus_mask_mesh_offered(&olderMod) &&
-              !sqvfr::upscale_offered(&olderMod),
-          "upscale: a mod built before the entries sees every older entry as before");
+    // It calls an older entry through its own cut copy and gets what the whole table gives (a rounded box's mask).
+    SqvfrFocusArea rounded = sqvfr::sized<SqvfrFocusArea>();
+    rounded.radius = 0.5f;
+    rounded.visible[2] = rounded.visible[3] = 1;
+    std::vector<float> olderMesh, wholeMesh;
+    const uint32_t olderN = sqvfr::focus_mask_mesh(&olderMod, rounded, 16, 640, 480, olderMesh);
+    const uint32_t wholeN = sqvfr::focus_mask_mesh(&h, rounded, 16, 640, 480, wholeMesh);
+    check(sqvfr::vectors_offered(&olderMod) && !sqvfr::upscale_offered(&olderMod) && olderN > 0 && olderN == wholeN &&
+              olderMesh == wholeMesh,
+          "upscale: a mod built before the entries calls an older entry through its cut table and gets what the whole "
+          "table gives; the new entries aren't offered to it");
     // Without a start the service does nothing: the frame boundary, settings and the session's end change nothing.
     simqvfr::DlssSettings on;
     on.on = true;
@@ -3517,6 +3531,32 @@ void host_upscale_older_mod() {
     check(h.upscale_state(&h, &ls.s) == 1 && ls.s.on == 1 && ls.s.renderScale == 1.0 && ls.s.jitterPhases == 32 &&
               ls.future[0] == 3 && ls.future[1] == 4 && ls.s.size == sizeof(LongState),
           "upscale_state: a newer, longer struct: the known fields written, the rest left, its size kept");
+    // One evaluation of the left eye (NGX faked), so the next frame's jitter is not zero.
+    {
+        const auto tex = [&](DXGI_FORMAT f, UINT bind, unsigned bytes) {
+            std::vector<unsigned char> zero(32 * 16 * bytes, 0);
+            D3D11_TEXTURE2D_DESC td{32, 16, 1, 1, f, {1, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0};
+            const D3D11_SUBRESOURCE_DATA init{zero.data(), 32 * bytes, 0};
+            ComPtr<ID3D11Texture2D> t;
+            device->CreateTexture2D(&td, &init, &t);
+            return t;
+        };
+        std::vector<float> depthTexels(32 * 16, 0.5f);
+        D3D11_TEXTURE2D_DESC dd{
+            32, 16, 1, 1, DXGI_FORMAT_R32_TYPELESS, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA dinit{depthTexels.data(), 32 * 4, 0};
+        ComPtr<ID3D11Texture2D> depthT;
+        device->CreateTexture2D(&dd, &dinit, &depthT);
+        const ComPtr<ID3D11Texture2D> colourT =
+            tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 8);
+        const ComPtr<ID3D11Texture2D> vectorsT = tex(DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE, 4);
+        SqvfrUpscaleView eye = sqvfr::sized<SqvfrUpscaleView>();
+        eye.colour = colourT.Get(), eye.depth = depthT.Get(), eye.motion = vectorsT.Get(), eye.output = colourT.Get();
+        eye.colourRect[2] = eye.outputRect[2] = 32, eye.colourRect[3] = eye.outputRect[3] = 16;
+        eye.depthTerms[1] = 0.1;
+        check(sqvfr::upscale_evaluate(&h, context.Get(), eye), "upscale: the left eye evaluated (in place)");
+        up::frame_ended();
+    }
     // A jitter struct cut before the clip shift: written only that far.
     struct PaddedJitter {
         SqvfrUpscaleJitter s;
@@ -3525,20 +3565,21 @@ void host_upscale_older_mod() {
     std::memset(&pj, 0xCD, sizeof(pj));
     pj.s.size = static_cast<uint32_t>(offsetof(SqvfrUpscaleJitter, clipShift));
     pj.s.view = 0, pj.s.renderWidth = pj.s.outputWidth = 32, pj.s.renderHeight = pj.s.outputHeight = 16;
-    h.upscale_jitter(&h, &pj.s);
+    const bool shortOn = h.upscale_jitter(&h, &pj.s) == 1;
     const auto* jb = reinterpret_cast<const unsigned char*>(&pj);
     bool jitterUntouched = true;
     for (size_t i = offsetof(SqvfrUpscaleJitter, clipShift); i < sizeof(pj); ++i)
         jitterUntouched = jitterUntouched && jb[i] == 0xCD;
-    check(jitterUntouched && pj.s.jitter[0] == 0 && pj.s.jitter[1] == 0,
-          "upscale_jitter: an older, shorter struct written only as far as its size (no jitter before an evaluation)");
+    check(shortOn && (pj.s.jitter[0] != 0 || pj.s.jitter[1] != 0) && jitterUntouched &&
+              pj.s.size == offsetof(SqvfrUpscaleJitter, clipShift),
+          "upscale_jitter: an older, shorter struct gets this frame's jitter and nothing past its size");
     // Control: the whole struct's own fields are written (phases, the clip shift zeroed).
     SqvfrUpscaleJitter whole = sqvfr::sized<SqvfrUpscaleJitter>();
     whole.renderWidth = whole.outputWidth = 32, whole.renderHeight = whole.outputHeight = 16;
     whole.clipShift[0] = 9;
     h.upscale_jitter(&h, &whole);
-    check(whole.phases == 32 && whole.clipShift[0] == 0,
-          "upscale_jitter control: a struct whose size reaches them gets every field");
+    check(whole.phases == 32 && whole.clipShift[0] == 2 * pj.s.jitter[0] / 32 && whole.jitter[0] == pj.s.jitter[0],
+          "upscale_jitter control: a struct whose size reaches them gets every field (the same jitter, its shift)");
     sqvfr::upscale_stop(&h, context.Get());
     check(up::testing::held() == 0 && fake.created == fake.released, "upscale: stopped, nothing held");
     up::testing::use_fake(nullptr);

@@ -559,6 +559,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
                 add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset, MenuItem::DlssSharpening,
                      MenuItem::DlssLightGlow});
         }
+        if (l.serviceDlss)  // the upscaler service honours no light glow (one game's own tuning)
+            items.erase(std::remove(items.begin(), items.end(), MenuItem::DlssLightGlow), items.end());
         if (l.eyeOff)  // a game with it (LMU): the Vision card
             add({MenuItem::HeadVision, MenuItem::EyeOff});
     }

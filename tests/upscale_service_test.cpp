@@ -21,8 +21,12 @@
 #include <string>
 #include <vector>
 
+#include <d3dcompiler.h>
+
 #include "engine/dlss_math.h"
+#include "engine/dlss_views.h"
 #include "engine/upscale_service.h"
+#include "engine/upscaler_owner.h"
 #include "mod_api/host_services.h"
 #include "mod_api/mod.hpp"
 #include "test_util.h"
@@ -169,6 +173,7 @@ struct Seen {
 Seen seen;
 Rig* fakeRig = nullptr;
 bool fakeFails = false;
+bool fakeDirties = false;  // the fake's evaluation leaves the context's state changed, as NGX's own work may
 
 bool fake_evaluate(ID3D11DeviceContext* context, const up::testing::Eval& e) {
     seen.e = e;
@@ -183,6 +188,22 @@ bool fake_evaluate(ID3D11DeviceContext* context, const up::testing::Eval& e) {
     ComPtr<ID3D11RenderTargetView> rtv;
     device->CreateRenderTargetView(e.output, nullptr, &rtv);
     context->ClearRenderTargetView(rtv.Get(), kResult);
+    if (fakeDirties) {
+        ID3D11UnorderedAccessView* noUav = nullptr;
+        ID3D11ShaderResourceView* noSrv = nullptr;
+        ID3D11Buffer* noCb = nullptr;
+        context->VSSetShader(nullptr, nullptr, 0);
+        context->PSSetShader(nullptr, nullptr, 0);
+        context->CSSetShader(nullptr, nullptr, 0);
+        context->IASetInputLayout(nullptr);
+        context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        context->OMSetDepthStencilState(nullptr, 0);
+        context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        context->CSSetShaderResources(3, 1, &noSrv);
+        context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+        context->CSSetConstantBuffers(0, 1, &noCb);
+        context->SetPredication(nullptr, FALSE);
+    }
     return true;
 }
 
@@ -216,6 +237,25 @@ bool inputs_seen(unsigned w = kW, unsigned h = kH) {
                 if (std::fabs(seen.vectors[(y * w + x) * 2 + c] - vector_at(x + kMX, y + kMY, c)) > 1e-2f) return false;
         }
     return true;
+}
+
+// The depth the fake was handed, against `expect` (texel x, y of the render) within `tolerance`.
+template <class Expect>
+bool depth_seen(Expect expect, double tolerance, unsigned w = kW, unsigned h = kH) {
+    if (seen.depth.size() != w * h) return false;
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x)
+            if (std::fabs(seen.depth[y * w + x] - expect(x, y)) > tolerance) return false;
+    return true;
+}
+double unit_depth(unsigned x, unsigned y) {  // 0..1, for the UNORM depth formats
+    return (x + kDX + 64.0 * (y + kDY)) / 4096.0;
+}
+
+ComPtr<ID3DBlob> compile(const char* source, const char* profile) {
+    ComPtr<ID3DBlob> code, errors;
+    D3DCompile(source, std::strlen(source), "test", nullptr, nullptr, "main", profile, 0, 0, &code, &errors);
+    return code;
 }
 
 SqvfrUpscaleJitter jitter_ask(const SqvfrHost& h, int view, unsigned w = kW, unsigned hh = kH, unsigned ow = kW,
@@ -348,7 +388,8 @@ int SIM_QVFR_TEST_MAIN() {
         bool jittered = true;
         jitter_ask(h, 0, kW, kH, kW, kH, &jittered);
         check(started && state_of(h, 0).on == 0 && !evaluated && !jittered && fake.evaluated == 0 &&
-                  log_has("upscale: test-mod: off now (the player's [dlss] on=0)") && output_is(rig, in, false),
+                  log_has("; off now (the player's [dlss] on=0): the upscaler starts when it is turned on") &&
+                  output_is(rig, in, false),
               "started with [dlss] off: 1, state off, nothing evaluated, no jitter");
         SqvfrUpscaleStart again = start;
         const int held = up::testing::held();
@@ -424,6 +465,32 @@ int SIM_QVFR_TEST_MAIN() {
         check(sqvfr::upscale_evaluate(&h, rig.context.Get(), v) && !seen.e.reset,
               "reset control: the next consecutive frame with reset 0 keeps its history");
     }
+    // The calling pattern (the header's): upscale_jitter answers 0 on a view's first frame; the mod draws without
+    // jitter and still calls upscale_evaluate; the next frame's answer is 1. The wrong pattern, skipping the evaluation
+    // while the answer is 0 (what the text warns against), never gets an evaluation or a jitter.
+    {
+        int skipped = 0;
+        const int evaluatedBefore = fake.evaluated;
+        for (int f = 0; f < 4; ++f) {  // the wrong pattern, on the right eye (never evaluated yet)
+            up::frame_ended();
+            bool on = true;
+            jitter_ask(h, 1, kW, kH, kW, kH, &on);
+            if (!on) ++skipped;  // ... and doesn't call upscale_evaluate
+        }
+        check(skipped == 4 && fake.evaluated == evaluatedBefore,
+              "the wrong pattern: a mod that evaluates only when the jitter answers 1 never gets either");
+        up::frame_ended();
+        bool first = true;
+        const SqvfrUpscaleJitter j0 = jitter_ask(h, 1, kW, kH, kW, kH, &first);
+        const bool done = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 1));
+        const bool firstReset = seen.e.reset;
+        up::frame_ended();
+        bool second = false;
+        const SqvfrUpscaleJitter j1 = jitter_ask(h, 1, kW, kH, kW, kH, &second);
+        check(!first && j0.jitter[0] == 0 && j0.jitter[1] == 0 && done && firstReset && second &&
+                  (j1.jitter[0] != 0 || j1.jitter[1] != 0),
+              "the right pattern: jitter 0 on the first frame, evaluated anyway (a reset), the jitter on the next");
+    }
     // The focus view by super resolution, its mip bias once evaluated.
     {
         simqvfr::DlssSettings s = settings_on();
@@ -464,9 +531,11 @@ int SIM_QVFR_TEST_MAIN() {
         Sleep(200);
         up::frame_ended();
         const bool done = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 0));
+        const bool remadeReset = seen.e.reset;
         check(notYet && stillK && done && seen.e.preset == 6 && fake.created == created + 1 &&
                   fake.released == released + 1 && log_has("view 0: feature remade in") && log_has("(preset changed)"),
               "a preset change taken once it held: the eye's feature remade with F, the old one released");
+        check(remadeReset, "the remade feature's first evaluation resets its history (the frame before was evaluated)");
     }
     // A new size: left as drawn until it holds, then remade.
     {
@@ -483,7 +552,115 @@ int SIM_QVFR_TEST_MAIN() {
                 log_has("upscale: test-mod: view 0: a new size 24x18 to 24x18: left as drawn until it holds 150 ms") &&
                 log_has("(size changed)"),
             "a new size left as drawn while it settles, then remade");
+        // After a refusal, no feature: a size that changes every frame makes none each frame; one that holds, one.
+        static int createCalls = 0;
+        createCalls = 0;
+        fake.create = [](const up::testing::Eval& e) {
+            ++createCalls;
+            return e.view != 1;
+        };
+        // (ordinary depth terms: another feature than the right eye's one, so it is made, and refused, at once)
+        const auto ordinary = [&](unsigned w) {
+            SqvfrUpscaleView v = view_of(in, 1, w, 20, w, 20);
+            v.depthTerms[0] = 1000 / (1000 - 0.1), v.depthTerms[1] = -0.1 * 1000 / (1000 - 0.1);
+            return v;
+        };
+        up::frame_ended();
+        const bool refusedFirst = !sqvfr::upscale_evaluate(&h, rig.context.Get(), ordinary(30));
+        const int afterRefusal = createCalls;
+        for (unsigned f = 0; f < 8; ++f) {
+            up::frame_ended();
+            sqvfr::upscale_evaluate(&h, rig.context.Get(), ordinary(29 - f));
+        }
+        const int whileChanging = createCalls;
+        Sleep(200);
+        up::frame_ended();
+        sqvfr::upscale_evaluate(&h, rig.context.Get(), ordinary(22));
+        // (each attempt is two creates under DLSS: the preset asked, then NGX's default for the mode)
+        check(refusedFirst && afterRefusal == 2 && whileChanging == afterRefusal && createCalls == 2 * afterRefusal,
+              "after a refusal a size changing every frame makes no feature each frame; one that held 150 ms, one");
+        fake.create = nullptr;
         up::testing::settle_ms(0);
+    }
+    // Colour formats: under DLSS a format without typed unordered access on this device is refused up front, named; the
+    // others run. Under FSR (faked: AMD's own D3D12 textures can't be shown here) each runs.
+    {
+        const DXGI_FORMAT formats[3] = {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT,
+                                        DXGI_FORMAT_R10G10B10A2_UNORM};
+        const char* names[3] = {"B8G8R8A8_UNORM", "R11G11B10_FLOAT", "R10G10B10A2_UNORM"};
+        bool all = true;
+        for (int u = 0; u < 2; ++u) {
+            simqvfr::DlssSettings s = settings_on();
+            s.upscaler = u;
+            apply(s);
+            for (int i = 0; i < 3; ++i) {
+                const ComPtr<ID3D11Texture2D> colour =
+                    texture(rig, kTexW, kTexH, formats[i], D3D11_BIND_SHADER_RESOURCE);
+                const ComPtr<ID3D11Texture2D> output =
+                    texture(rig, kTexW, kTexH, formats[i], D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+                SqvfrUpscaleView v = view_of(in, 0);
+                v.colour = colour.Get(), v.output = output.Get();
+                up::frame_ended();
+                const bool done = sqvfr::upscale_evaluate(&h, rig.context.Get(), v);
+                UINT support = 0;
+                rig.device->CheckFormatSupport(formats[i], &support);
+                const bool uav = (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) != 0;
+                char line[160];
+                std::snprintf(line, sizeof(line), "the colour's format %d can't be NVIDIA DLSS's output on this device",
+                              static_cast<int>(formats[i]));
+                const bool expected = u == 1 ? done : (uav ? done : (!done && log_has(line)));
+                std::printf("     %s under %s: %s (typed UAV on this device: %s)\n", names[i], u ? "FSR" : "DLSS",
+                            done ? "evaluated" : "refused", uav ? "yes" : "no");
+                all = all && expected;
+            }
+        }
+        check(all,
+              "BGRA8, R11G11B10_FLOAT, R10G10B10A2: under DLSS evaluated where the device has typed UAV for the "
+              "format, else refused up front naming it; under FSR evaluated");
+        apply(settings_on());
+        // Control: a colour format no device writes through a typed UAV (R9G9B9E5_SHAREDEXP) is refused up front under
+        // DLSS, named, and no feature is made for it.
+        const ComPtr<ID3D11Texture2D> shared =
+            texture(rig, kTexW, kTexH, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D11_BIND_SHADER_RESOURCE);
+        SqvfrUpscaleView v = view_of(in, 0);
+        v.colour = shared.Get(), v.output = shared.Get();
+        const int created = fake.created;
+        up::frame_ended();
+        check(shared && !sqvfr::upscale_evaluate(&h, rig.context.Get(), v) && fake.created == created &&
+                  log_has("refused: the colour's format 67 can't be NVIDIA DLSS's output on this device (no typed "
+                          "unordered access for it)"),
+              "format control: R9G9B9E5 refused up front under DLSS, named, no feature made");
+    }
+    // Depth formats: R24G8, R16 and R32G8X24 typeless read as the view's depth (R32_TYPELESS above).
+    {
+        std::vector<uint32_t> d24(kTexW * kTexH);
+        std::vector<uint16_t> d16(kTexW * kTexH);
+        std::vector<uint32_t> d32s8(kTexW * kTexH * 2);
+        for (unsigned y = 0; y < kTexH; ++y)
+            for (unsigned x = 0; x < kTexW; ++x) {
+                const double v = (x + 64.0 * y) / 4096.0;
+                d24[y * kTexW + x] = static_cast<uint32_t>(v * 16777215.0 + 0.5) | (0xABu << 24);
+                d16[y * kTexW + x] = static_cast<uint16_t>(v * 65535.0 + 0.5);
+                const float f = static_cast<float>(v);
+                std::memcpy(&d32s8[(y * kTexW + x) * 2], &f, 4);
+                d32s8[(y * kTexW + x) * 2 + 1] = 0x55;
+            }
+        const UINT bind = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+        const ComPtr<ID3D11Texture2D> t24 =
+            texture(rig, kTexW, kTexH, DXGI_FORMAT_R24G8_TYPELESS, bind, d24.data(), kTexW * 4);
+        const ComPtr<ID3D11Texture2D> t16 =
+            texture(rig, kTexW, kTexH, DXGI_FORMAT_R16_TYPELESS, bind, d16.data(), kTexW * 2);
+        const ComPtr<ID3D11Texture2D> t32 =
+            texture(rig, kTexW, kTexH, DXGI_FORMAT_R32G8X24_TYPELESS, bind, d32s8.data(), kTexW * 8);
+        const auto through = [&](ID3D11Texture2D* depth, double tolerance) {
+            SqvfrUpscaleView v = view_of(in, 0);
+            v.depth = depth;
+            up::frame_ended();
+            return sqvfr::upscale_evaluate(&h, rig.context.Get(), v) && depth_seen(unit_depth, tolerance);
+        };
+        const bool r24 = through(t24.Get(), 1e-5), r16 = through(t16.Get(), 3e-5), r32 = through(t32.Get(), 1e-6);
+        check(r24 && r16 && r32, "R24G8, R16 and R32G8X24 depth: each read as the view's depth from its origin");
+        check(!depth_seen([](unsigned, unsigned) { return 0.5; }, 1e-3), "depth control: not a constant");
     }
     // The format contract: each refused with its line, the output untouched; the good call then done.
     {
@@ -561,11 +738,17 @@ int SIM_QVFR_TEST_MAIN() {
               "the view struct read as far as its size: an older one without fovY takes 90 degrees, a longer one is "
               "read as far as the core knows, one without `reset` refused");
     }
-    // The caller's state put back; the mod's observers see none of the core's calls.
+    // The caller's state put back, with the fake's evaluation changing it as NGX's own work may; the mod's depth bound
+    // as the depth-stencil view while it is handed over; the mod's observers see none of the core's calls.
     {
-        const ComPtr<ID3D11Texture2D> rt = texture(rig, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+        const ComPtr<ID3D11Texture2D> rt =
+            texture(rig, kTexW, kTexH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
         ComPtr<ID3D11RenderTargetView> rtv;
         rig.device->CreateRenderTargetView(rt.Get(), nullptr, &rtv);
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsd{};
+        dsd.Format = DXGI_FORMAT_D32_FLOAT, dsd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11DepthStencilView> dsv;
+        rig.device->CreateDepthStencilView(in.depth.Get(), &dsd, &dsv);
         ComPtr<ID3D11ShaderResourceView> srv;
         rig.device->CreateShaderResourceView(in.vectors.Get(), nullptr, &srv);
         D3D11_BUFFER_DESC bd{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
@@ -575,30 +758,104 @@ int SIM_QVFR_TEST_MAIN() {
         rd.FillMode = D3D11_FILL_WIREFRAME, rd.CullMode = D3D11_CULL_FRONT;
         ComPtr<ID3D11RasterizerState> rs;
         rig.device->CreateRasterizerState(&rd, &rs);
-        rig.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        const ComPtr<ID3DBlob> vsCode =
+            compile("float4 main(float3 p : POSITION) : SV_Position { return float4(p, 1); }", "vs_4_0");
+        const ComPtr<ID3DBlob> psCode = compile("float4 main() : SV_Target { return 1; }", "ps_4_0");
+        const ComPtr<ID3DBlob> csCode = compile("[numthreads(1, 1, 1)] void main() {}", "cs_5_0");
+        ComPtr<ID3D11VertexShader> vs;
+        ComPtr<ID3D11PixelShader> ps;
+        ComPtr<ID3D11ComputeShader> cs;
+        ComPtr<ID3D11InputLayout> layout;
+        const D3D11_INPUT_ELEMENT_DESC element{
+            "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+        if (vsCode && psCode && csCode) {
+            rig.device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &vs);
+            rig.device->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &ps);
+            rig.device->CreateComputeShader(csCode->GetBufferPointer(), csCode->GetBufferSize(), nullptr, &cs);
+            rig.device->CreateInputLayout(&element, 1, vsCode->GetBufferPointer(), vsCode->GetBufferSize(), &layout);
+        }
+        D3D11_BLEND_DESC bld{};
+        bld.RenderTarget[0].BlendEnable = TRUE;
+        bld.RenderTarget[0].SrcBlend = bld.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bld.RenderTarget[0].DestBlend = bld.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        bld.RenderTarget[0].BlendOp = bld.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bld.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        ComPtr<ID3D11BlendState> blend;
+        rig.device->CreateBlendState(&bld, &blend);
+        D3D11_DEPTH_STENCIL_DESC dsdesc{};
+        dsdesc.DepthEnable = TRUE, dsdesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+        dsdesc.DepthFunc = D3D11_COMPARISON_GREATER;
+        ComPtr<ID3D11DepthStencilState> dss;
+        rig.device->CreateDepthStencilState(&dsdesc, &dss);
+        const ComPtr<ID3D11Texture2D> uavTex =
+            texture(rig, 4, 4, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
+        ComPtr<ID3D11UnorderedAccessView> uav;
+        rig.device->CreateUnorderedAccessView(uavTex.Get(), nullptr, &uav);
+        D3D11_QUERY_DESC qd{D3D11_QUERY_OCCLUSION_PREDICATE, 0};
+        ComPtr<ID3D11Predicate> predicate;
+        rig.device->CreatePredicate(&qd, &predicate);
+        const bool made = vs && ps && cs && layout && blend && dss && uav && predicate && dsv;
+        const float blendFactor[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+        rig.context->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
+        rig.context->OMSetBlendState(blend.Get(), blendFactor, 0x0f);
+        rig.context->OMSetDepthStencilState(dss.Get(), 3);
         rig.context->PSSetShaderResources(0, 1, srv.GetAddressOf());
         rig.context->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+        rig.context->VSSetShader(vs.Get(), nullptr, 0);
+        rig.context->PSSetShader(ps.Get(), nullptr, 0);
+        rig.context->CSSetShader(cs.Get(), nullptr, 0);
+        rig.context->CSSetShaderResources(3, 1, srv.GetAddressOf());
+        rig.context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+        rig.context->CSSetConstantBuffers(0, 1, cb.GetAddressOf());
+        rig.context->IASetInputLayout(layout.Get());
+        rig.context->SetPredication(predicate.Get(), TRUE);
         rig.context->RSSetState(rs.Get());
         const D3D11_VIEWPORT vp{1, 2, 5, 6, 0, 1};
         rig.context->RSSetViewports(1, &vp);
         rig.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
         const auto same = [&] {
             ComPtr<ID3D11RenderTargetView> r;
-            ComPtr<ID3D11ShaderResourceView> s;
-            ComPtr<ID3D11Buffer> b;
+            ComPtr<ID3D11DepthStencilView> ds;
+            ComPtr<ID3D11ShaderResourceView> sr, csr;
+            ComPtr<ID3D11Buffer> b, cb2;
             ComPtr<ID3D11RasterizerState> st;
+            ComPtr<ID3D11VertexShader> v2;
+            ComPtr<ID3D11PixelShader> p2;
+            ComPtr<ID3D11ComputeShader> c2;
+            ComPtr<ID3D11InputLayout> l2;
+            ComPtr<ID3D11BlendState> bl;
+            ComPtr<ID3D11DepthStencilState> dst;
+            ComPtr<ID3D11UnorderedAccessView> ua;
+            ComPtr<ID3D11Predicate> pr;
+            FLOAT factor[4] = {};
+            UINT mask = 0, ref = 0, nv = 1;
+            BOOL predValue = FALSE;
             D3D11_VIEWPORT v{};
-            UINT nv = 1;
             D3D11_PRIMITIVE_TOPOLOGY t;
-            rig.context->OMGetRenderTargets(1, &r, nullptr);
-            rig.context->PSGetShaderResources(0, 1, &s);
+            rig.context->OMGetRenderTargets(1, &r, &ds);
+            rig.context->PSGetShaderResources(0, 1, &sr);
             rig.context->PSGetConstantBuffers(0, 1, &b);
             rig.context->RSGetState(&st);
             rig.context->RSGetViewports(&nv, &v);
             rig.context->IAGetPrimitiveTopology(&t);
-            return r.Get() == rtv.Get() && s.Get() == srv.Get() && b.Get() == cb.Get() && st.Get() == rs.Get() &&
-                   nv == 1 && v.TopLeftX == 1 && v.Width == 5 && t == D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
+            rig.context->VSGetShader(&v2, nullptr, nullptr);
+            rig.context->PSGetShader(&p2, nullptr, nullptr);
+            rig.context->CSGetShader(&c2, nullptr, nullptr);
+            rig.context->IAGetInputLayout(&l2);
+            rig.context->OMGetBlendState(&bl, factor, &mask);
+            rig.context->OMGetDepthStencilState(&dst, &ref);
+            rig.context->CSGetShaderResources(3, 1, &csr);
+            rig.context->CSGetUnorderedAccessViews(0, 1, &ua);
+            rig.context->CSGetConstantBuffers(0, 1, &cb2);
+            rig.context->GetPredication(&pr, &predValue);
+            return r.Get() == rtv.Get() && ds.Get() == dsv.Get() && sr.Get() == srv.Get() && b.Get() == cb.Get() &&
+                   st.Get() == rs.Get() && nv == 1 && v.TopLeftX == 1 && v.Width == 5 &&
+                   t == D3D11_PRIMITIVE_TOPOLOGY_LINELIST && v2.Get() == vs.Get() && p2.Get() == ps.Get() &&
+                   c2.Get() == cs.Get() && l2.Get() == layout.Get() && bl.Get() == blend.Get() && factor[2] == 0.3f &&
+                   mask == 0x0f && dst.Get() == dss.Get() && ref == 3 && csr.Get() == srv.Get() &&
+                   ua.Get() == uav.Get() && cb2.Get() == cb.Get() && pr.Get() == predicate.Get() && predValue == TRUE;
         };
+        const bool setUp = made && same();
         static int draws = 0, copies = 0;
         static void* observed = nullptr;
         observed = rig.context.Get();
@@ -614,11 +871,17 @@ int SIM_QVFR_TEST_MAIN() {
             (1u << SQVFR_D3D11_DRAW) | (1u << SQVFR_D3D11_COPY_SUBRESOURCE_REGION) | (1u << SQVFR_D3D11_COPY_RESOURCE);
         const bool hooked = h.d3d11_hooks_install(rig.context.Get(), wanted, &o) == 1;
         up::frame_ended();
+        fakeDirties = true;
         const bool done = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 0));
+        fakeDirties = false;
+        const bool depthRead = inputs_seen();
         const bool unseen = draws == 0 && copies == 0;
-        check(done && same(),
-              "the caller's targets, resource and constant buffer, rasterizer, viewport and topology "
-              "put back after an evaluation");
+        check(setUp && done && same(),
+              "the caller's state put back after an evaluation whose upscaler changed it: targets and depth view, "
+              "shaders, input layout, topology, blend and depth-stencil state, rasterizer, viewport, PS and CS "
+              "resources, constant buffers and the CS UAV, the predicate");
+        check(done && depthRead, "the mod's depth read while it was bound as the depth-stencil view, then bound again");
+        rig.context->SetPredication(nullptr, FALSE);
         rig.context->Draw(3, 0);
         const bool seenDraw = draws == 1;
         h.d3d11_hooks_uninstall();
@@ -657,12 +920,15 @@ int SIM_QVFR_TEST_MAIN() {
                   log_has("upscale: test-mod: super resolution on the focus views off until the settings change"),
               "a focus feature refused for super resolution: said, the focus view's render scale back to 1");
         fake.create = nullptr;
+        up::frame_ended();  // (one feature made a frame for a new size: the refused one was this frame's)
         const bool dlaa = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 2));
         check(dlaa, "the focus view then at its size (DLAA) is done");
     }
     // AMD FSR, live: the colour copied into its own texture, the camera numbers, the DLSS features released.
     {
         const int released = fake.released;
+        up::frame_ended();
+        const bool dlssDone = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 0));  // the frame before
         simqvfr::DlssSettings s = settings_on();
         s.upscaler = 1;
         apply(s);
@@ -688,6 +954,20 @@ int SIM_QVFR_TEST_MAIN() {
               "fovY, the result in the output rect, DLSS's features released");
         check(seen.e.colour != in.colour.Get() && seen.e.colour != nullptr,
               "FSR control: FSR reads the core's copy of the colour, not the mod's texture (DLSS's way)");
+        check(dlssDone && seen.e.reset, "after the switch from DLSS the FSR feature's first evaluation resets");
+        // Settings the service ignores (one game's: light glow, the cars' motion; the DLL's folder at the start only)
+        // are no change: no settle, no line. Control: texture sharpening is one.
+        const size_t taken = log_count("settings taken at the frame boundary");
+        simqvfr::DlssSettings ignored = s;
+        ignored.lightGlow = 100, ignored.carVectors = !ignored.carVectors, ignored.carMotion = 1;
+        ignored.folder = L"C:\\elsewhere";
+        up::settings_changed(ignored);
+        up::frame_ended();
+        const size_t afterIgnored = log_count("settings taken at the frame boundary");
+        ignored.textureSharpening = 2;
+        apply(ignored);
+        check(afterIgnored == taken && log_count("settings taken at the frame boundary") == taken + 1,
+              "light glow, cars' motion and the folder changed: no change for the service; texture sharpening: one");
     }
     // Off live: features released, nothing evaluated, no jitter.
     {
@@ -708,9 +988,14 @@ int SIM_QVFR_TEST_MAIN() {
         apply(settings_on());
         sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 0));
         const int heldBefore = up::testing::held();
-        sqvfr::upscale_stop(&h, rig.context.Get());
+        Rig other;
+        D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &other.device,
+                          nullptr, &other.context);
+        sqvfr::upscale_stop(&h, other.context.Get());  // a context of another device: the start's own is used
         check(up::testing::held() == 0 && fake.released == fake.created && fake.shutdowns >= 1 &&
                   log_has("upscale: test-mod: stopped (by the mod): features released") &&
+                  log_has("upscale: test-mod: upscale_stop's context isn't of upscale_start's device: the features "
+                          "let go on that device's own immediate context") &&
                   log_has("upscale: test-mod: view 0: ") && log_has(" evaluated, 1 failed, ") &&
                   refs(in.colour.Get()) == colourRefs && refs(in.depth.Get()) == depthRefs &&
                   refs(in.vectors.Get()) == vectorsRefs && refs(in.output.Get()) == outputRefs &&
@@ -725,25 +1010,91 @@ int SIM_QVFR_TEST_MAIN() {
         const bool started = sqvfr::upscale_start(&h, rig.device.Get(), start);
         const bool done = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 1));
         const int kind = seen.e.kind;
+        const int shutdowns = fake.shutdowns;
         up::session_ended();
         fake.dlssStarts = true;
+        check(fake.shutdowns == shutdowns + 2,
+              "the session's end shuts down NGX too though its start failed (the layer forgets it: a later session "
+              "tries again) and FSR");
         check(started && done && kind == SQVFR_UPSCALE_FSR &&
                   log_has("upscale: test-mod: AMD FSR runs the views (AMD FSR where DLSS can't run: NGX didn't start "
                           "(the fake NGX didn't start))") &&
                   log_has("upscale: test-mod: stopped (at the session's end)") && up::testing::held() == 0,
               "NGX refusing: FSR in its place, said; the session's end stops the service, nothing held");
     }
-    // Neither upscaler starts: upscale_start 0, said.
+    // Neither upscaler starts: upscale_start 0, one line saying why.
     {
         fake.dlssStarts = fake.fsrStarts = false;
+        const size_t startedLines = log_count("upscale: test-mod: started:");
         const bool started = sqvfr::upscale_start(&h, rig.device.Get(), start);
         fake.dlssStarts = fake.fsrStarts = true;
         check(!started &&
-                  log_has("upscale: test-mod: no upscaler runs: AMD FSR couldn't start (the fake FSR didn't "
-                          "start)") &&
-                  log_has("upscale: test-mod: not started: no upscaler could start") && up::testing::held() == 0,
-              "no upscaler can start: upscale_start 0, said");
+                  log_has("upscale: test-mod: not started: no upscaler could start: AMD FSR couldn't start (the fake "
+                          "FSR didn't start)") &&
+                  log_count("upscale: test-mod: started:") == startedLines && up::testing::held() == 0 &&
+                  simqvfr::upscaler_owner::holder() == simqvfr::upscaler_owner::kNone && !up::page_offered(),
+              "no upscaler can start: upscale_start 0, one line saying why, nothing held, the claim let go");
         up::session_ended();
+    }
+    // The colour range: LDR reaches the feature's creation (no HDR flag), and the evaluation.
+    {
+        SqvfrUpscaleStart ldr = start;
+        ldr.colourRange = SQVFR_UPSCALE_COLOUR_LDR;
+        const bool started = sqvfr::upscale_start(&h, rig.device.Get(), ldr);
+        up::frame_ended();
+        const bool done = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 0));
+        check(
+            started && done && !fake.lastCreate.hdr && !seen.e.hdr && up::page_offered(),
+            "LDR colour: the feature made without HDR, evaluated so; the headset menu's page offered after the start");
+        up::session_ended();
+        check(!up::page_offered(), "page control: not offered once the session has ended");
+    }
+    // One user of NGX and FSR in the core. The service first: the core's own DLSS views (a game Sim-QVFR runs itself)
+    // are refused at their start, said in their line, and their shutdown leaves the service's NGX and FSR alone.
+    {
+        namespace own = simqvfr::upscaler_owner;
+        check(sqvfr::upscale_start(&h, rig.device.Get(), start) && own::holder() == own::kService,
+              "the service holds NGX and FSR once started");
+        const ComPtr<ID3D11Texture2D> resolved =
+            texture(rig, kTexW, kTexH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE);
+        const ComPtr<ID3D11Texture2D> depth =
+            texture(rig, kTexW, kTexH, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsd{};
+        dsd.Format = DXGI_FORMAT_D32_FLOAT, dsd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11DepthStencilView> dsv;
+        rig.device->CreateDepthStencilView(depth.Get(), &dsd, &dsv);
+        simqvfr::DlssRun run;
+        run.tag = "owner test dlss";
+        run.views = 1;
+        simqvfr::dlss_start(run);
+        simqvfr::DlssPass pass;
+        pass.eye = 0;
+        pass.eyeWidth = kW, pass.eyeHeight = kH;
+        simqvfr::dlss_after_resolve(rig.context.Get(), resolved.Get(), dsv.Get(), pass);
+        const int shutdowns = fake.shutdowns;
+        simqvfr::dlss_shutdown();
+        up::frame_ended();
+        const bool stillRuns = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 0));
+        check(log_has("owner test dlss: off for this session: NGX and AMD FSR are held by the upscaler service (a "
+                      "mod's) in this process") &&
+                  !simqvfr::dlss_wanted() && own::holder() == own::kService && fake.shutdowns == shutdowns && stillRuns,
+              "the service first: the core's DLSS views refused at their start, said; their shutdown leaves the "
+              "service's NGX and FSR (still evaluating)");
+        sqvfr::upscale_stop(&h, rig.context.Get());
+        // The core's DLSS views first (their claim at their start, as start_backend makes it: on WARP their NGX start
+        // itself can't run): the service refused, said; once their shutdown released it, the service starts.
+        const bool viewsHold = own::claim(own::kDlssViews);
+        const bool refused = !sqvfr::upscale_start(&h, rig.device.Get(), start);
+        simqvfr::dlss_shutdown();
+        const bool released = own::holder() == own::kNone;
+        const bool after = sqvfr::upscale_start(&h, rig.device.Get(), start);
+        check(viewsHold && refused &&
+                  log_has("upscale: test-mod: not started: NGX and AMD FSR are held by the core's own DLSS views (a "
+                          "game Sim-QVFR runs itself) in this process") &&
+                  released && after,
+              "the core's DLSS views first: the service refused, said; started once the views' shutdown let go");
+        up::session_ended();
+        check(own::holder() == own::kNone, "owner control: no one holds them after both ended");
     }
     up::testing::use_fake(nullptr);
     up::testing::settle_ms(500);

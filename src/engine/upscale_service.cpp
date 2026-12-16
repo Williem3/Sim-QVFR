@@ -22,9 +22,9 @@
 #include "context_hooks.h"
 #include "d3d11_state.h"
 #include "dlss_math.h"
-#include "dlss_views.h"
 #include "fsr_upscale.h"
 #include "ngx_dlss.h"
+#include "upscaler_owner.h"
 
 namespace simqvfr::upscale {
 
@@ -47,8 +47,27 @@ float ps(float4 pos : SV_Position) : SV_Target0 { return depthIn.Load(int3(int2(
 
 constexpr unsigned long long kNoFrame = ~0ull;
 constexpr float kDefaultFovY = 1.5707963f;  // 90 degrees, where the mod hands none
+constexpr int32_t kMaxRectSide = 16384;     // D3D11's largest texture side: no rectangle is larger
+// A create's result when the core's own textures for the feature couldn't be made (not NGX's or FSR's answer).
+constexpr unsigned kTexturesFailed = 0x5155ff01;
 
 std::atomic<int> settleMs{500};
+
+// The [dlss] settings the service honours, the rest cleared: a change of one game's own settings (light glow, the
+// cars' motion) is no change here. The DLL's folder is taken at the start only.
+DlssSettings honoured(const DlssSettings& in) {
+    DlssSettings s;
+    s.on = in.on;
+    s.upscaler = in.upscaler;
+    s.focusScale = in.focusScale;
+    s.focusPreset = in.focusPreset;
+    s.eyePreset = in.eyePreset;
+    s.textureSharpening = in.textureSharpening;
+    s.fsrVersion = in.fsrVersion;
+    s.lightGlow = s.carMotion = 0;
+    s.carVectors = false;
+    return s;
+}
 
 // What a view's feature is made for; another of any of these makes it again.
 struct Desc {
@@ -81,9 +100,11 @@ class Backend {
     virtual bool ngx_built() = 0;
     virtual bool fsr_built() = 0;
     virtual unsigned vendor(ID3D11Device* device) = 0;
-    virtual bool start(ID3D11Device* device, int kind, const DlssSettings& s, std::string& why) = 0;
+    virtual bool start(ID3D11Device* device, int kind, const DlssSettings& s, const std::wstring& folder,
+                       std::string& why) = 0;
     virtual void provider(int fsrVersion) = 0;
     virtual std::string provider_name() = 0;
+    virtual std::string providers() = 0;
     virtual bool create(ID3D11DeviceContext* context, int view, const Desc& d, Feature& f, unsigned& result) = 0;
     virtual bool evaluate(ID3D11DeviceContext* context, Feature& f, const testing::Eval& e, unsigned& result) = 0;
     virtual void release(ID3D11DeviceContext* context, int kind, Feature& f) = 0;
@@ -101,12 +122,13 @@ bool make_texture(ID3D11Device* device, ComPtr<ID3D11Texture2D>& t, unsigned w, 
     return SUCCEEDED(device->CreateTexture2D(&td, nullptr, &t));
 }
 
-// The core's own depth, vectors and output (DLSS's; the fake's DLSS too).
-bool make_own(ID3D11Device* device, const Desc& d, Feature& f) {
+// The core's own depth, vectors and output (DLSS's: NGX writes the output as a typed unordered-access texture).
+bool make_own(ID3D11Device* device, const Desc& d, Feature& f, bool outputUav) {
     const UINT readWrite = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     return make_texture(device, f.depth, d.w, d.h, DXGI_FORMAT_R32_FLOAT, readWrite) &&
            make_texture(device, f.vectors, d.w, d.h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE) &&
-           make_texture(device, f.output, d.ow, d.oh, d.format, readWrite | D3D11_BIND_UNORDERED_ACCESS);
+           make_texture(device, f.output, d.ow, d.oh, d.format,
+                        readWrite | (outputUav ? D3D11_BIND_UNORDERED_ACCESS : 0u));
 }
 
 class Real final : public Backend {
@@ -114,10 +136,11 @@ class Real final : public Backend {
     bool ngx_built() override { return ngx::built_in(); }
     bool fsr_built() override { return fsr::built_in(); }
     unsigned vendor(ID3D11Device* device) override { return fsr::adapter_vendor(device); }
-    bool start(ID3D11Device* device, int kind, const DlssSettings& s, std::string& why) override {
+    bool start(ID3D11Device* device, int kind, const DlssSettings& s, const std::wstring& folder,
+               std::string& why) override {
         if (kind == SQVFR_UPSCALE_DLSS) {
             const std::wstring data = (std::filesystem::path(log_directory()) / L"ngx").wstring();
-            return ngx::start(device, s.folder.c_str(), data.c_str(), why);
+            return ngx::start(device, folder.c_str(), data.c_str(), why);
         }
         const fsr::Provider p = s.fsrVersion == 3 ? fsr::Provider::Fsr3 : fsr::Provider::Newest;
         return fsr::start(device, L"", p, why);
@@ -126,6 +149,7 @@ class Real final : public Backend {
         fsr::set_provider(fsrVersion == 3 ? fsr::Provider::Fsr3 : fsr::Provider::Newest);
     }
     std::string provider_name() override { return fsr::provider_in_use(); }
+    std::string providers() override { return fsr::providers(); }
     bool create(ID3D11DeviceContext* context, int, const Desc& d, Feature& f, unsigned& result) override {
         ComPtr<ID3D11Device> device;
         context->GetDevice(&device);
@@ -137,8 +161,8 @@ class Real final : public Backend {
             f.colour = t.colour, f.depth = t.depth, f.vectors = t.vectors, f.output = t.output;
             return true;
         }
-        if (!make_own(device.Get(), d, f)) {
-            result = 0;
+        if (!make_own(device.Get(), d, f, true)) {
+            result = kTexturesFailed;
             return false;
         }
         f.handle = ngx::create(context, d.w, d.h, d.ow, d.oh, d.reversed, d.preset, result, d.hdr);
@@ -175,9 +199,10 @@ class Real final : public Backend {
     void frame(bool fsrOn) override {
         if (fsrOn) fsr::collect();
     }
-    void shutdown(ID3D11Device* device, ID3D11DeviceContext* context, bool ngxOn, bool fsrOn) override {
-        if (ngxOn) ngx::shutdown(device);
-        if (fsrOn) fsr::shutdown(context);
+    // Also after a start that failed: the layers forget it, so a later session tries again.
+    void shutdown(ID3D11Device* device, ID3D11DeviceContext* context, bool ngxTried, bool fsrTried) override {
+        if (ngxTried) ngx::shutdown(device);
+        if (fsrTried) fsr::shutdown(context);
     }
 };
 
@@ -188,7 +213,7 @@ class FakeBackend final : public Backend {
     bool ngx_built() override { return true; }
     bool fsr_built() override { return true; }
     unsigned vendor(ID3D11Device*) override { return f_->vendor; }
-    bool start(ID3D11Device*, int kind, const DlssSettings&, std::string& why) override {
+    bool start(ID3D11Device*, int kind, const DlssSettings&, const std::wstring&, std::string& why) override {
         ++f_->starts;
         const bool ok = kind == SQVFR_UPSCALE_DLSS ? f_->dlssStarts : f_->fsrStarts;
         if (!ok) why = kind == SQVFR_UPSCALE_DLSS ? "the fake NGX didn't start" : "the fake FSR didn't start";
@@ -196,15 +221,21 @@ class FakeBackend final : public Backend {
     }
     void provider(int) override {}
     std::string provider_name() override { return "fake FSR"; }
+    std::string providers() override { return "fake FSR"; }
     bool create(ID3D11DeviceContext* context, int view, const Desc& d, Feature& f, unsigned& result) override {
         testing::Eval e;
         e.kind = d.kind, e.view = view, e.width = d.w, e.height = d.h, e.outWidth = d.ow, e.outHeight = d.oh;
         e.reversed = d.reversed, e.infinite = d.infinite, e.hdr = d.hdr, e.preset = d.preset;
+        f_->lastCreate = e;
         result = 0xbad00001;
         if (f_->create && !f_->create(e)) return false;
         ComPtr<ID3D11Device> device;
         context->GetDevice(&device);
-        if (!make_own(device.Get(), d, f)) return false;
+        // DLSS's output as the real path makes it (typed UAV); FSR's shared textures are made on D3D12 by AMD's side.
+        if (!make_own(device.Get(), d, f, d.kind == SQVFR_UPSCALE_DLSS)) {
+            result = kTexturesFailed;
+            return false;
+        }
         if (d.kind == SQVFR_UPSCALE_FSR &&
             !make_texture(device.Get(), f.colour, d.w, d.h, d.format, D3D11_BIND_SHADER_RESOURCE))
             return false;
@@ -220,9 +251,9 @@ class FakeBackend final : public Backend {
         return ok;
     }
     void release(ID3D11DeviceContext*, int, Feature&) override { ++f_->released; }
-    void frame(bool) override {}
-    void shutdown(ID3D11Device*, ID3D11DeviceContext*, bool ngxOn, bool fsrOn) override {
-        f_->shutdowns += (ngxOn ? 1 : 0) + (fsrOn ? 1 : 0);
+    void frame(bool) override { ++f_->frames; }
+    void shutdown(ID3D11Device*, ID3D11DeviceContext*, bool ngxTried, bool fsrTried) override {
+        f_->shutdowns += (ngxTried ? 1 : 0) + (fsrTried ? 1 : 0);
     }
 
   private:
@@ -235,13 +266,15 @@ struct Slot {
     Desc desc;
     bool refusedSet = false;
     Desc refused;
+    bool askedSet = false;
+    Desc asked;    // the last one an evaluation asked for (a new size of it settles, feature or not)
     Desc waiting;  // a new size waiting to hold
     unsigned long long waitSince = 0;
     bool waitSet = false;
     bool fovSaid = false;
     std::string refusal;
     unsigned long long evaluated = 0, failed = 0, remade = 0, refusals = 0, settling = 0, off = 0;
-    unsigned long long okFrame = kNoFrame;  // the frame of its last evaluation done
+    unsigned long long okFrame = kNoFrame;  // the frame of its last evaluation done (with this feature)
 };
 
 // What upscale_state and upscale_jitter read (any thread): the data lock.
@@ -258,10 +291,11 @@ struct State {
     std::unique_ptr<FakeBackend> fakeBackend;
     // data
     bool started = false;
+    bool offered = false;  // a start succeeded this session: the headset menu offers the DLSS page
     std::string mod;
     uint32_t views = 0;
     int colourRange = 0;
-    DlssSettings cfg, pending;
+    DlssSettings cfg, pending;  // honoured() only
     bool pendingSet = false;
     Clock::time_point pendingAt;
     int running = SQVFR_UPSCALE_NONE;  // the backend running now
@@ -280,6 +314,7 @@ struct State {
     Clock::time_point lastEnd;
     // work
     ComPtr<ID3D11Device> device;
+    std::wstring folder;  // [dlss] folder at the start
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11Buffer> constants;
@@ -288,6 +323,7 @@ struct State {
     unsigned long long kept = kNoFrame;  // the frame housekeeping last ran in
     unsigned long long resizedFrame = kNoFrame;
     bool ngxStarted = false, fsrStarted = false;
+    bool ngxTried = false, fsrTried = false;  // a start was tried (shut down at the end, failed or not)
     bool offSaid = false;
     int fsrVersionSet = -1;
     std::atomic<bool> verbose{false};
@@ -320,16 +356,14 @@ std::string views_text(uint32_t views) {
 
 std::string settings_text(const DlssSettings& c, bool focusViews) {
     char text[256];
+    const std::string focus = focusViews ? std::string("the focus views ") + dlss::focus_mode_name(c.focusScale) +
+                                               " (" + std::to_string(c.focusScale) + "%), "
+                                         : std::string();
     std::snprintf(text, sizeof(text),
                   "[dlss] on=%d, upscaler %s, %sthe eyes' preset %s, the focus views' preset %s, texture "
                   "sharpening %d, FSR version %s",
-                  c.on ? 1 : 0, c.upscaler == 1 ? "fsr" : "dlss",
-                  focusViews ? (std::string("the focus views ") + dlss::focus_mode_name(c.focusScale) + " (" +
-                                std::to_string(c.focusScale) + "%), ")
-                                   .c_str()
-                             : "",
-                  dlss::preset_name(c.eyePreset), dlss::preset_name(c.focusPreset), c.textureSharpening,
-                  c.fsrVersion == 3 ? "3.1" : "the newest");
+                  c.on ? 1 : 0, c.upscaler == 1 ? "fsr" : "dlss", focus.c_str(), dlss::preset_name(c.eyePreset),
+                  dlss::preset_name(c.focusPreset), c.textureSharpening, c.fsrVersion == 3 ? "3.1" : "the newest");
     return text;
 }
 
@@ -392,23 +426,26 @@ void release_all(State& s, ID3D11DeviceContext* context) {
     for (Ok& o : s.ok) o = Ok();
 }
 
-// The backend for the settings started (once a session each), `running` published. A start that fails is not tried
-// again until the settings change.
-void start_backend(State& s, const DlssSettings& cfg) {
+// The backend for the settings started (once a session each), `running` published; the upscaler that runs, or NONE
+// with `whyNone` set. A start that fails is not tried again until the settings change. `quiet`: the caller says the
+// outcome itself (upscale_start).
+int start_backend(State& s, const DlssSettings& cfg, bool quiet, std::string* whyNone = nullptr) {
     Backend& b = backend(s);
     unsigned vendor;
     bool ngxFailed;
     std::string ngxWhy;
     {
         std::lock_guard guard(s.data);
-        if (s.failedSet && s.failedFor == cfg) return;
+        if (s.failedSet && s.failedFor == cfg) return SQVFR_UPSCALE_NONE;
         vendor = s.vendor, ngxFailed = s.ngxFailed, ngxWhy = s.ngxWhy;
     }
+    context_hooks::Bypass bypass;  // nothing of NGX's or AMD's start reaches the mod's observers
     std::string why;
     int want = choose(cfg.upscaler, vendor, b.ngx_built(), b.fsr_built(), ngxFailed, ngxWhy, why);
     if (want == SQVFR_UPSCALE_DLSS && !s.ngxStarted) {
         std::string failure;
-        if (b.start(s.device.Get(), SQVFR_UPSCALE_DLSS, cfg, failure)) {
+        s.ngxTried = true;
+        if (b.start(s.device.Get(), SQVFR_UPSCALE_DLSS, cfg, s.folder, failure)) {
             s.ngxStarted = true;
         } else {
             ngxFailed = true, ngxWhy = failure;
@@ -417,7 +454,8 @@ void start_backend(State& s, const DlssSettings& cfg) {
     }
     if (want == SQVFR_UPSCALE_FSR && !s.fsrStarted) {
         std::string failure;
-        if (b.start(s.device.Get(), SQVFR_UPSCALE_FSR, cfg, failure)) {
+        s.fsrTried = true;
+        if (b.start(s.device.Get(), SQVFR_UPSCALE_FSR, cfg, s.folder, failure)) {
             s.fsrStarted = true;
             s.fsrVersionSet = cfg.fsrVersion;
         } else {
@@ -440,13 +478,15 @@ void start_backend(State& s, const DlssSettings& cfg) {
     }
     if (want == SQVFR_UPSCALE_NONE) {
         if (why.empty()) why = "it couldn't start";
-        logf("upscale: %s: no upscaler runs: %s: the views left as drawn until the settings change", s.mod.c_str(),
-             why.c_str());
+        if (whyNone) *whyNone = why;
+        if (!quiet)
+            logf("upscale: %s: no upscaler runs: %s: the views left as drawn until the settings change", s.mod.c_str(),
+                 why.c_str());
     } else if (before != want) {
-        logf("upscale: %s: %s runs the views (%s)%s%s", s.mod.c_str(), kind_name(want), why.c_str(),
-             want == SQVFR_UPSCALE_FSR ? "; AMD's providers here: " : "",
-             want == SQVFR_UPSCALE_FSR ? fsr::providers().c_str() : "");
+        const std::string offered = want == SQVFR_UPSCALE_FSR ? "; AMD's providers here: " + b.providers() : "";
+        logf("upscale: %s: %s runs the views (%s)%s", s.mod.c_str(), kind_name(want), why.c_str(), offered.c_str());
     }
+    return want;
 }
 
 // The upscaler that runs (or will at the next evaluation) under the settings now: NONE while off or when none could
@@ -469,7 +509,10 @@ void housekeeping(State& s, ID3D11DeviceContext* context) {
     }
     if (s.kept == frame) return;
     s.kept = frame;
-    backend(s).frame(s.fsrStarted);
+    {
+        context_hooks::Bypass bypass;  // FSR's collect signals and waits on nothing of the game's, but stays ours
+        backend(s).frame(s.fsrStarted);
+    }
     if (!cfg.on) {
         if (!s.offSaid) {
             bool any = false;
@@ -489,13 +532,7 @@ void housekeeping(State& s, ID3D11DeviceContext* context) {
         std::lock_guard guard(s.data);
         before = s.running;
     }
-    start_backend(s, cfg);
-    int now;
-    {
-        std::lock_guard guard(s.data);
-        now = s.running;
-    }
-    if (now != before)  // another upscaler's features: made again by this one
+    if (start_backend(s, cfg, false) != before)  // another upscaler's features: made again by this one
         release_all(s, context);
 }
 
@@ -593,11 +630,11 @@ std::string mode_text(const Desc& d) {
 
 std::string desc_text(State& s, const Desc& d) {
     char t[320];
-    std::snprintf(t, sizeof(t), "%ux%u to %ux%u (%s), %s%s%s, depth %s%s, colour format %d (%s)", d.w, d.h, d.ow, d.oh,
-                  mode_text(d).c_str(), kind_name(d.kind), d.kind == SQVFR_UPSCALE_DLSS ? " preset " : " ",
-                  d.kind == SQVFR_UPSCALE_DLSS ? dlss::preset_name(d.preset) : backend(s).provider_name().c_str(),
-                  d.reversed ? "reversed" : "ordinary", d.infinite ? ", infinite far plane" : "",
-                  static_cast<int>(d.format), d.hdr ? "linear HDR" : "0..1");
+    const std::string provider = d.kind == SQVFR_UPSCALE_DLSS ? std::string(" preset ") + dlss::preset_name(d.preset)
+                                                              : " " + backend(s).provider_name();
+    std::snprintf(t, sizeof(t), "%ux%u to %ux%u (%s), %s%s, depth %s%s, colour format %d (%s)", d.w, d.h, d.ow, d.oh,
+                  mode_text(d).c_str(), kind_name(d.kind), provider.c_str(), d.reversed ? "reversed" : "ordinary",
+                  d.infinite ? ", infinite far plane" : "", static_cast<int>(d.format), d.hdr ? "linear HDR" : "0..1");
     return t;
 }
 
@@ -613,15 +650,29 @@ std::string changed_text(const Desc& a, const Desc& b) {
     return t;
 }
 
+d3d11_state::Spec guard_spec(bool unbindFirst) {
+    d3d11_state::Spec spec;
+    spec.parts = d3d11_state::kAll & ~d3d11_state::kStreamOut;
+    using G = d3d11_state::Guard<>;
+    spec.vsCb = spec.psCb = spec.csCb = {0, G::kCbs};
+    spec.vsSrv = spec.psSrv = spec.csSrv = {0, G::kSrvs};
+    spec.vsSamplers = spec.psSamplers = spec.csSamplers = {0, G::kSamplers};
+    spec.csUavs = {0, G::kUavs};
+    spec.unbindFirst = unbindFirst;
+    return spec;
+}
+
 // The view's feature for `d`: 1 ready; 0 not this frame (settling, or refused: said).
 int ensure(State& s, ID3D11DeviceContext* context, int view, Slot& slot, const Desc& d, unsigned long long frame) {
+    const bool askedBefore = slot.askedSet;
+    const Desc lastAsked = slot.asked;
+    slot.asked = d, slot.askedSet = true;
     if (slot.made && slot.desc == d) return 1;
-    if (slot.refusedSet && slot.refused == d) {
-        refuse(s.mod.c_str(), view, &slot,
-               "its feature at these sizes and settings couldn't be made (not tried again until they change)");
-        return 0;
-    }
-    if (slot.made && slot.desc.same_but_size(d)) {  // only its size: made again once the size has held
+    // Only the size changed since the last feature, or since the last evaluation asked (feature or not, a refusal
+    // included): made once the new size has held, so a size that changes every frame is never made each frame.
+    const bool sizeOnly = (slot.made && slot.desc.same_but_size(d)) ||
+                          (!slot.made && askedBefore && !(lastAsked == d) && lastAsked.same_but_size(d));
+    if (sizeOnly) {
         const unsigned long long now = GetTickCount64();
         if (!slot.waitSet || !(slot.waiting == d)) {
             slot.waiting = d, slot.waitSince = now, slot.waitSet = true;
@@ -634,10 +685,20 @@ int ensure(State& s, ID3D11DeviceContext* context, int view, Slot& slot, const D
         }
         s.resizedFrame = frame;  // one view's feature a frame: two short hitches, not one long one
     }
+    if (slot.refusedSet && slot.refused == d) {
+        refuse(s.mod.c_str(), view, &slot,
+               "its feature at these sizes and settings couldn't be made (not tried again until they change)");
+        return 0;
+    }
     const bool again = slot.made;
     const Desc old = slot.desc;
     release_feature(s, context, slot);
     slot.waitSet = false;
+    slot.okFrame = kNoFrame;  // a new feature has no history: its first evaluation resets
+    {
+        std::lock_guard guard(s.data);
+        s.ok[view] = Ok();
+    }
     LARGE_INTEGER t0{}, t1{}, freq{};
     QueryPerformanceCounter(&t0);
     unsigned result = 0;
@@ -646,17 +707,10 @@ int ensure(State& s, ID3D11DeviceContext* context, int view, Slot& slot, const D
     int presetUsed = d.preset;
     {
         context_hooks::Bypass bypass;
-        d3d11_state::Spec spec;
-        spec.parts = d3d11_state::kAll & ~d3d11_state::kStreamOut;
-        using G = d3d11_state::Guard<>;
-        spec.vsCb = spec.psCb = spec.csCb = {0, G::kCbs};
-        spec.vsSrv = spec.psSrv = spec.csSrv = {0, G::kSrvs};
-        spec.vsSamplers = spec.psSamplers = spec.csSamplers = {0, G::kSamplers};
-        spec.csUavs = {0, G::kUavs};
-        G guard(context, spec);
+        d3d11_state::Guard<> guard(context, guard_spec(false));
         made = backend(s).create(context, view, d, f, result);
-        if (!made && d.kind == SQVFR_UPSCALE_DLSS && d.preset != 0) {  // a DLL without that preset: NGX's default
-            Desc plain = d;
+        if (!made && result != kTexturesFailed && d.kind == SQVFR_UPSCALE_DLSS && d.preset != 0) {
+            Desc plain = d;  // a DLL without that preset: NGX's default for the mode
             plain.preset = 0;
             unsigned second = 0;
             f = Feature();
@@ -670,16 +724,25 @@ int ensure(State& s, ID3D11DeviceContext* context, int view, Slot& slot, const D
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     if (made && FAILED(device->CreateRenderTargetView(f.depth.Get(), nullptr, &f.depthRtv))) {
+        context_hooks::Bypass bypass;
         backend(s).release(context, d.kind, f);
         made = false;
-        result = 0;
+        result = kTexturesFailed;
     }
     if (!made) {
         slot.refused = d, slot.refusedSet = true;
-        logf(
-            "upscale: %s: view %d: its feature at %s couldn't be made (%s 0x%08x): the view left as drawn, not "
-            "tried again at these sizes and settings",
-            s.mod.c_str(), view, desc_text(s, d).c_str(), d.kind == SQVFR_UPSCALE_FSR ? "FSR" : "NGX", result);
+        if (result == kTexturesFailed)
+            logf(
+                "upscale: %s: view %d: the core's textures for its feature at %s couldn't be made on this device (the "
+                "output in the colour's format %d%s): the view left as drawn, not tried again at these sizes and "
+                "settings",
+                s.mod.c_str(), view, desc_text(s, d).c_str(), static_cast<int>(d.format),
+                d.kind == SQVFR_UPSCALE_DLSS ? ", which NGX writes as a typed unordered-access texture" : "");
+        else
+            logf(
+                "upscale: %s: view %d: its feature at %s couldn't be made (%s 0x%08x): the view left as drawn, not "
+                "tried again at these sizes and settings",
+                s.mod.c_str(), view, desc_text(s, d).c_str(), d.kind == SQVFR_UPSCALE_FSR ? "FSR" : "NGX", result);
         if (view >= 2 && (d.w < d.ow || d.h < d.oh)) {
             bool first;
             {
@@ -707,10 +770,19 @@ int ensure(State& s, ID3D11DeviceContext* context, int view, Slot& slot, const D
     return 1;
 }
 
-void log_start(State& s, const DlssSettings& cfg) {
-    logf("upscale: %s: started: views %s; colour %s; %s; jitter %u phases", s.mod.c_str(), views_text(s.views).c_str(),
-         s.colourRange == SQVFR_UPSCALE_COLOUR_LDR ? "already 0..1" : "linear HDR",
-         settings_text(cfg, (s.views & 0xCu) != 0).c_str(), s.phases);
+// Everything of the session let go (the features, the shaders, the device; the upscalers shut down when tried, which
+// also clears a failed start's memory in the NGX and FSR layers), the claim on them released.
+void let_go(State& s, ID3D11DeviceContext* context) {
+    if (context) {
+        release_all(s, context);
+        context_hooks::Bypass bypass;
+        backend(s).shutdown(s.device.Get(), context, s.ngxTried, s.fsrTried);
+    }
+    for (Slot& slot : s.slots) slot = Slot();
+    s.ngxStarted = s.fsrStarted = s.ngxTried = s.fsrTried = false;
+    s.vs.Reset(), s.ps.Reset(), s.constants.Reset(), s.raster.Reset();
+    s.device.Reset();
+    upscaler_owner::release(upscaler_owner::kService);
 }
 
 int32_t start_locked(State& s, const char* mod, const wchar_t* ini, void* devicePtr, const SqvfrUpscaleStart* inPtr) {
@@ -719,54 +791,56 @@ int32_t start_locked(State& s, const char* mod, const wchar_t* ini, void* device
         return 0;
     }
     const SqvfrUpscaleStart in = sqvfr::read_sized(inPtr);
-    const char* why = nullptr;
-    char text[160];
+    std::string why;
     {
         std::lock_guard guard(s.data);
-        if (s.started) {
-            std::snprintf(text, sizeof(text), "%s started the service this session (upscale_stop first)",
-                          s.mod == mod ? "it already" : ("another mod (" + s.mod + ")").c_str());
-            why = text;
-        }
+        if (s.started)
+            why = (s.mod == mod ? std::string("it already") : "another mod (" + s.mod + ")") +
+                  " started the service this session (upscale_stop first)";
     }
-    if (!why && in.api != 0)
-        std::snprintf(text, sizeof(text), "api %d isn't offered (0, D3D11, only in this version)", in.api), why = text;
-    else if (!why && !devicePtr)
+    char text[160];
+    if (!why.empty()) {
+    } else if (in.api != 0) {
+        std::snprintf(text, sizeof(text), "api %d isn't offered (0, D3D11, only in this version)", in.api);
+        why = text;
+    } else if (!devicePtr) {
         why = "no device";
-    else if (!why && (in.views & 0xFu) == 0)
+    } else if ((in.views & 0xFu) == 0) {
         why = "no view declared (views: bit 0-1 the eyes, 2-3 the focus views)";
-    else if (!why && (in.views & ~0xFu))
+    } else if (in.views & ~0xFu) {
         why = "a view bit past 3";
-    else if (!why && in.colourRange != SQVFR_UPSCALE_COLOUR_HDR && in.colourRange != SQVFR_UPSCALE_COLOUR_LDR)
+    } else if (in.colourRange != SQVFR_UPSCALE_COLOUR_HDR && in.colourRange != SQVFR_UPSCALE_COLOUR_LDR) {
         why = "a colour range the core doesn't know";
-    else if (!why && dlss_upscaler_in_use() >= 0)
-        why = "the core's own DLSS views already run in this process (they and the service would share NGX and FSR)";
+    }
     ComPtr<ID3D11Device> device;
-    if (!why && FAILED(static_cast<IUnknown*>(devicePtr)->QueryInterface(IID_PPV_ARGS(&device))))
+    if (why.empty() && FAILED(static_cast<IUnknown*>(devicePtr)->QueryInterface(IID_PPV_ARGS(&device))))
         why = "the device isn't an ID3D11Device";
     Backend& b = backend(s);
-    if (!why && !b.ngx_built() && !b.fsr_built())
+    if (why.empty() && !b.ngx_built() && !b.fsr_built())
         why = "this build has neither NGX nor FSR (CMake: NGX_SDK_DIR, FFX_SDK_DIR)";
-    if (!why && !make_shaders(s, device.Get())) {
-        s.vs.Reset(), s.ps.Reset(), s.constants.Reset(), s.raster.Reset();
-        why = "the service's depth copy couldn't be made on this device";
+    if (int other = 0; why.empty() && !upscaler_owner::claim(upscaler_owner::kService, &other))
+        why = std::string("NGX and AMD FSR are held by ") + upscaler_owner::name(other) + " in this process";
+    if (!why.empty()) {  // (a session already running keeps everything it has)
+        logf("upscale: %s: not started: %s", mod, why.c_str());
+        return 0;
     }
-    if (why) {  // (a session already running keeps everything it has)
-        logf("upscale: %s: not started: %s", mod, why);
+    if (!make_shaders(s, device.Get())) {
+        s.vs.Reset(), s.ps.Reset(), s.constants.Reset(), s.raster.Reset();
+        upscaler_owner::release(upscaler_owner::kService);
+        logf("upscale: %s: not started: the service's depth copy couldn't be made on this device", mod);
         return 0;
     }
     s.device = device;
-    s.ngxStarted = s.fsrStarted = s.offSaid = false;
+    s.ngxStarted = s.fsrStarted = s.ngxTried = s.fsrTried = s.offSaid = false;
     s.fsrVersionSet = -1;
     s.kept = s.resizedFrame = kNoFrame;
     for (Slot& slot : s.slots) slot = Slot();
     DlssSettings cfg;
     {
         std::lock_guard guard(s.data);
-        cfg = ini && *ini ? read_dlss_settings(ini) : s.cfg;  // (no ini: the settings last handed over)
-    }
-    {
-        std::lock_guard guard(s.data);
+        const DlssSettings fromIni = ini && *ini ? read_dlss_settings(ini) : DlssSettings();
+        cfg = ini && *ini ? honoured(fromIni) : s.cfg;  // (no ini: the settings last handed over)
+        s.folder = fromIni.folder;
         if (s.pendingSet) cfg = s.pending;  // a change seen before the start
         s.pendingSet = false;
         s.mod = mod;
@@ -783,26 +857,28 @@ int32_t start_locked(State& s, const char* mod, const wchar_t* ini, void* device
         for (Ok& o : s.ok) o = Ok();
         s.started = true;
     }
-    log_start(s, cfg);
-    if (!cfg.on) {
-        logf("upscale: %s: off now (the player's [dlss] on=0): the upscaler starts when it is turned on", mod);
-        s.offSaid = true;
-        return 1;
+    std::string none;
+    if (cfg.on && start_backend(s, cfg, true, &none) == SQVFR_UPSCALE_NONE) {
+        {
+            std::lock_guard guard(s.data);
+            s.started = false;  // nothing can run: the mod draws as without
+        }
+        logf("upscale: %s: not started: no upscaler could start: %s", mod, none.c_str());
+        ComPtr<ID3D11DeviceContext> context;
+        s.device->GetImmediateContext(&context);
+        let_go(s, context.Get());
+        return 0;
     }
-    start_backend(s, cfg);
     {
         std::lock_guard guard(s.data);
-        if (s.running != SQVFR_UPSCALE_NONE) return 1;
-        s.started = false;  // nothing can run: the mod draws as without
+        s.offered = true;
     }
-    logf("upscale: %s: not started: no upscaler could start (the line above says why)", mod);
-    ComPtr<ID3D11DeviceContext> context;
-    s.device->GetImmediateContext(&context);
-    backend(s).shutdown(s.device.Get(), context.Get(), s.ngxStarted, s.fsrStarted);
-    s.ngxStarted = s.fsrStarted = false;
-    s.vs.Reset(), s.ps.Reset(), s.constants.Reset(), s.raster.Reset();
-    s.device.Reset();
-    return 0;
+    logf("upscale: %s: started: views %s; colour %s; %s; jitter %u phases%s", mod, views_text(s.views).c_str(),
+         s.colourRange == SQVFR_UPSCALE_COLOUR_LDR ? "already 0..1" : "linear HDR",
+         settings_text(cfg, (s.views & 0xCu) != 0).c_str(), s.phases,
+         cfg.on ? "" : "; off now (the player's [dlss] on=0): the upscaler starts when it is turned on");
+    s.offSaid = !cfg.on;
+    return 1;
 }
 
 int32_t evaluate_locked(State& s, const char* modArg, void* contextPtr, const SqvfrUpscaleView* inPtr) {
@@ -830,7 +906,7 @@ int32_t evaluate_locked(State& s, const char* modArg, void* contextPtr, const Sq
         return 0;
     }
     Slot& slot = s.slots[view];
-    char why[320];
+    char why[384];
     if (in.api != 0) {
         std::snprintf(why, sizeof(why), "api %d isn't offered (0, D3D11, only in this version)", in.api);
         refuse(mod, view, &slot, why);
@@ -862,7 +938,7 @@ int32_t evaluate_locked(State& s, const char* modArg, void* contextPtr, const Sq
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     if (device.Get() != s.device.Get()) {
-        refuse(mod, view, &slot, "the context's device isn't upscale_start's");
+        refuse(mod, view, &slot, "the context's device isn't upscale_start's (a new device: upscale_stop, then start)");
         return 0;
     }
     housekeeping(s, context);
@@ -923,6 +999,19 @@ int32_t evaluate_locked(State& s, const char* modArg, void* contextPtr, const Sq
         refuse(mod, view, &slot, why);
         return 0;
     }
+    if (running == SQVFR_UPSCALE_DLSS) {  // NGX writes its output as a typed unordered-access texture of this format
+        UINT support = 0;
+        const UINT needed = D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW | D3D11_FORMAT_SUPPORT_RENDER_TARGET;
+        if (FAILED(device->CheckFormatSupport(cd.Format, &support)) || (support & needed) != needed) {
+            std::snprintf(why, sizeof(why),
+                          "the colour's format %d can't be NVIDIA DLSS's output on this device (no typed "
+                          "unordered access for it): hand a colour format that has it, such as R16G16B16A16_FLOAT, "
+                          "R11G11B10_FLOAT, R10G10B10A2_UNORM or R8G8B8A8_UNORM",
+                          static_cast<int>(cd.Format));
+            refuse(mod, view, &slot, why);
+            return 0;
+        }
+    }
     const DXGI_FORMAT depthView = depth_view_format(dd.Format);
     if (depthView == DXGI_FORMAT_UNKNOWN || dd.SampleDesc.Count != 1 || !(dd.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
         std::snprintf(why, sizeof(why),
@@ -950,7 +1039,7 @@ int32_t evaluate_locked(State& s, const char* modArg, void* contextPtr, const Sq
     }
     const int32_t* c = in.colourRect;
     const int32_t* o = in.outputRect;
-    if (!inside(c[0], c[1], c[2], c[3], cd) || c[2] > 16384 || c[3] > 16384) {
+    if (!inside(c[0], c[1], c[2], c[3], cd) || c[2] > kMaxRectSide || c[3] > kMaxRectSide) {
         std::snprintf(why, sizeof(why), "the colour rect %d,%d %dx%d isn't inside the %ux%u colour", c[0], c[1], c[2],
                       c[3], cd.Width, cd.Height);
         refuse(mod, view, &slot, why);
@@ -965,7 +1054,7 @@ int32_t evaluate_locked(State& s, const char* modArg, void* contextPtr, const Sq
         refuse(mod, view, &slot, why);
         return 0;
     }
-    if (!inside(o[0], o[1], o[2], o[3], od) || o[2] > 16384 || o[3] > 16384) {
+    if (!inside(o[0], o[1], o[2], o[3], od) || o[2] > kMaxRectSide || o[3] > kMaxRectSide) {
         std::snprintf(why, sizeof(why), "the output rect %d,%d %dx%d isn't inside the %ux%u output", o[0], o[1], o[2],
                       o[3], od.Width, od.Height);
         refuse(mod, view, &slot, why);
@@ -1034,18 +1123,12 @@ int32_t evaluate_locked(State& s, const char* modArg, void* contextPtr, const Sq
     bool done;
     {
         context_hooks::Bypass bypass;  // our calls aren't the game's: the mod's observers don't see them
-        // Everything NGX's or FSR's work and our draw may change, put back; the stream-output targets aren't touched.
-        d3d11_state::Spec spec;
-        spec.parts = d3d11_state::kAll & ~d3d11_state::kStreamOut;
-        using G = d3d11_state::Guard<>;
-        spec.vsCb = spec.psCb = spec.csCb = {0, G::kCbs};
-        spec.vsSrv = spec.psSrv = spec.csSrv = {0, G::kSrvs};
-        spec.vsSamplers = spec.psSamplers = spec.csSamplers = {0, G::kSamplers};
-        spec.csUavs = {0, G::kUavs};
-        spec.unbindFirst = true;
-        G guard(context, spec);
+        // The state NGX's or FSR's work and our draw may change, put back (guard_spec; sdk/AGENTS.md lists it).
+        d3d11_state::Guard<> guard(context, guard_spec(true));
         const int32_t origin[4] = {in.depthOrigin[0], in.depthOrigin[1], 0, 0};
         context->UpdateSubresource(s.constants.Get(), 0, nullptr, origin, 0, 0);
+        // First the targets: the mod's depth leaves the output merger (it may be bound there as the depth view) before
+        // it is bound as a shader resource.
         ID3D11RenderTargetView* target = slot.f.depthRtv.Get();
         context->OMSetRenderTargetsAndUnorderedAccessViews(1, &target, nullptr, 1, 0, nullptr, nullptr);
         context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
@@ -1115,7 +1198,19 @@ void stop_locked(State& s, ID3D11DeviceContext* contextArg, const char* reason) 
         if (!s.started) return;
         mod = s.mod;
     }
-    ComPtr<ID3D11DeviceContext> context = contextArg;
+    // The start's device's own immediate context; a context of another device (or none) isn't used for its work.
+    ComPtr<ID3D11DeviceContext> context;
+    if (contextArg) {
+        ComPtr<ID3D11Device> owner;
+        contextArg->GetDevice(&owner);
+        if (owner.Get() == s.device.Get())
+            context = contextArg;
+        else
+            logf(
+                "upscale: %s: upscale_stop's context isn't of upscale_start's device: the features let go on that "
+                "device's own immediate context",
+                mod.c_str());
+    }
     if (!context && s.device) s.device->GetImmediateContext(&context);
     for (int v = 0; v < 4; ++v) {
         const Slot& slot = s.slots[v];
@@ -1126,17 +1221,10 @@ void stop_locked(State& s, ID3D11DeviceContext* contextArg, const char* reason) 
             mod.c_str(), v, slot.evaluated, slot.failed, slot.remade, slot.refusals, slot.settling, slot.off,
             slot.made ? desc_text(s, slot.desc).c_str() : "none");
     }
-    if (context) {
-        release_all(s, context.Get());
-        context_hooks::Bypass bypass;
-        backend(s).shutdown(s.device.Get(), context.Get(), s.ngxStarted, s.fsrStarted);
-    }
+    const bool ngx = s.ngxTried, fsr = s.fsrTried;
+    let_go(s, context.Get());
     logf("upscale: %s: stopped (%s): features released%s%s, nothing of the device held", mod.c_str(), reason,
-         s.ngxStarted ? ", NGX shut down" : "", s.fsrStarted ? ", AMD FSR shut down" : "");
-    for (Slot& slot : s.slots) slot = Slot();
-    s.ngxStarted = s.fsrStarted = false;
-    s.vs.Reset(), s.ps.Reset(), s.constants.Reset(), s.raster.Reset();
-    s.device.Reset();
+         ngx ? ", NGX shut down" : "", fsr ? ", AMD FSR shut down" : "");
     std::lock_guard guard(s.data);
     s.started = false;
     s.running = SQVFR_UPSCALE_NONE;
@@ -1183,10 +1271,8 @@ int choose(int upscalerSetting, unsigned vendor, bool ngxBuilt, bool fsrBuilt, b
             want = SQVFR_UPSCALE_DLSS;
             std::snprintf(text, sizeof(text), "NVIDIA DLSS: AMD FSR asked for, but this build has no FSR SDK");
         } else {
-            want = SQVFR_UPSCALE_NONE;
-            std::string t = std::string(text) + "; and this build has no FSR SDK";
-            why = t;
-            return want;
+            why = std::string(text) + "; and this build has no FSR SDK";
+            return SQVFR_UPSCALE_NONE;
         }
     }
     why = text;
@@ -1287,10 +1373,15 @@ void stop(const char*, void* context) {
     }
 }
 
-void settings_changed(const DlssSettings& settings) {
+void settings_changed(const DlssSettings& settingsIn) {
+    const DlssSettings settings = honoured(settingsIn);
     State& s = st();
     std::lock_guard guard(s.data);
-    if (s.pendingSet ? s.pending == settings : s.cfg == settings) return;
+    if (s.pendingSet ? s.pending == settings : s.cfg == settings) return;  // (one game's own settings: no change)
+    if (s.pendingSet && s.cfg == settings) {                               // back to what runs: nothing to take
+        s.pendingSet = false;
+        return;
+    }
     s.pending = settings;
     s.pendingSet = true;
     s.pendingAt = Clock::now();
@@ -1331,8 +1422,16 @@ void session_ended() {
         State& s = st();
         std::lock_guard guard(s.work);
         stop_locked(s, nullptr, "at the session's end");
+        std::lock_guard data(s.data);
+        s.offered = false;
     } catch (...) {
     }
+}
+
+bool page_offered() {
+    State& s = st();
+    std::lock_guard guard(s.data);
+    return s.offered;
 }
 
 void set_verbose(bool on) {

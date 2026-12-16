@@ -72,6 +72,11 @@ struct GameFeatures {
     // the layer holds the launch's crop (layer/live_ini.cpp crop_held), the headset menu's View page and the launcher
     // say so.
     bool peripheryNextStart = false;
+    // The game's mod runs its views through Sim-QVFR's upscaler service (mod.json "features": {"upscaler": true};
+    // engine/upscale_service.h): the launcher shows the DLSS (or FSR) card with the controls the service honours (on,
+    // the upscaler, the focus views' mode, the presets, the FSR version, texture sharpening); the headset menu's page
+    // follows from the mod's own start (upscale::page_offered). Appended 2026-12-16: false for every other game.
+    bool upscalerService = false;
 };
 
 // Sim-QVFR's own DLSS inside the game's anti-aliasing chain (the SCS games: sideLoadedDlss with layerMultiView;

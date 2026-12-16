@@ -279,7 +279,8 @@ inline bool upscale_offered(const SqvfrHost* host) {
 inline bool upscale_start(const SqvfrHost* host, void* d3d11Device, const SqvfrUpscaleStart& start) {
     return upscale_offered(host) && host->upscale_start(host, d3d11Device, &start) != 0;
 }
-// `state.view` in; the rest out.
+// `state.view` in; the rest out. (Only `view` is copied in: an input field appended to SqvfrUpscaleState later needs
+// this wrapper updated to copy it too.)
 inline bool upscale_state(const SqvfrHost* host, SqvfrUpscaleState& state) {
     if (!upscale_offered(host)) return false;
     SqvfrUpscaleState s = sized<SqvfrUpscaleState>();
@@ -288,7 +289,8 @@ inline bool upscale_state(const SqvfrHost* host, SqvfrUpscaleState& state) {
     state = s;
     return true;
 }
-// `jitter.view` and the sizes in; the rest out. True: draw the view with jitter.jitter (it will be evaluated).
+// `jitter.view` and the sizes in; the rest out. True: draw the view with jitter.jitter. False: draw it without jitter
+// and still call upscale_evaluate: an evaluation done this frame is what turns the jitter on from the next.
 inline bool upscale_jitter(const SqvfrHost* host, SqvfrUpscaleJitter& jitter) {
     if (!upscale_offered(host)) return false;
     SqvfrUpscaleJitter j = jitter;

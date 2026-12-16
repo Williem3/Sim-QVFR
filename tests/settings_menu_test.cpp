@@ -641,6 +641,34 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         c.launch = {50, 39, 39};
         check(menu_pages(c).size() == 5 && menu_subtitle(c).empty(), "five pages, nothing under the title");
         {
+            // The upscaler service's page (a game a mod brings, its mod's upscale_start done: layer/menu.cpp sets
+            // ownDlss with serviceDlss): on, the focus views' mode, the presets and texture sharpening under DLSS; the
+            // Upscaler row and FSR's version under FSR; never the light glow (one game's tuning). Before a start
+            // (ownDlss false) no DLSS section. Control: Sim-QVFR's own DLSS page (serviceDlss false) keeps its light glow.
+            SettingsMenu none = c;
+            SettingsMenu svc = c;
+            svc.launch.ownDlss = svc.launch.serviceDlss = svc.launch.fsr = svc.launch.sharpeningReady = true;
+            svc.values.dlss.on = true;
+            SettingsMenu own = svc;
+            own.launch.serviceDlss = false;
+            const bool pagesOk =
+                go(none, MenuPage::Picture) && go(svc, MenuPage::Picture) && go(own, MenuPage::Picture);
+            check(pagesOk && !has(none, MenuItem::HeadDlss) && has(svc, MenuItem::HeadDlss) &&
+                      has(svc, MenuItem::DlssOn) && has(svc, MenuItem::DlssUpscaler) &&
+                      has(svc, MenuItem::DlssFocusMode) && has(svc, MenuItem::DlssFocusPreset) &&
+                      has(svc, MenuItem::DlssEyePreset) && has(svc, MenuItem::DlssSharpening) &&
+                      !has(svc, MenuItem::DlssLightGlow) && !has(svc, MenuItem::DlssFsrVersion),
+                  "the upscaler service's DLSS page: on, upscaler, focus mode, presets, texture sharpening; no light "
+                  "glow; none before a mod's start");
+            svc.values.dlss.upscaler = 1;
+            check(has(svc, MenuItem::DlssFsrVersion) && has(svc, MenuItem::DlssFocusMode) &&
+                      has(svc, MenuItem::DlssSharpening) && !has(svc, MenuItem::DlssFocusPreset) &&
+                      !has(svc, MenuItem::DlssLightGlow),
+                  "the upscaler service under FSR: FSR's version, focus mode, texture sharpening; no presets, no light "
+                  "glow");
+            check(has(own, MenuItem::DlssLightGlow), "control: Sim-QVFR's own DLSS page keeps its light glow");
+        }
+        {
             // A game without the FOV crop, the helmet or live resolution (ACC): no View page, and a note
             // that resolution changes apply at the next launch.
             SettingsMenu g = c;

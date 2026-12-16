@@ -269,6 +269,10 @@
               },
               "layerMultiView": {
                 "type": "boolean"
+              },
+              "upscaler": {
+                "type": "boolean",
+                "description": "Optional (2026-12-16): the mod runs its views through Sim-QVFR's upscaler service (SqvfrHost::upscale_*): the launcher shows the DLSS / FSR card with the controls the service honours. Absent or false: as before."
               }
             },
             "additionalProperties": false

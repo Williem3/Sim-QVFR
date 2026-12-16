@@ -27,6 +27,7 @@
 #include "nvof_flow.h"
 #include "nr_math.h"
 #include "nr_views.h"
+#include "upscaler_owner.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -530,6 +531,11 @@ bool start_backend() {
     const int want = wanted_backend();
     if (d.backend == want)
         return true;
+    if (int other = 0; !upscaler_owner::claim(upscaler_owner::kDlssViews, &other)) {  // one user of NGX and FSR
+        give_up(
+            (std::string("NGX and AMD FSR are held by ") + upscaler_owner::name(other) + " in this process").c_str());
+        return false;
+    }
     std::string why;
     char focusMode[96] = "";
     if (d.cfg.views >= 2)
@@ -2491,17 +2497,20 @@ int dlss_release_views() {
 
 void dlss_shutdown() {
     nr_shutdown();  // its features and its views of this device first
-    if (!d.device)
+    if (!d.device) {
+        upscaler_owner::release(upscaler_owner::kDlssViews);
         return;
+    }
     for (Slot& s : d.slots)
         release_slot(s);
     flow::shutdown();  // the optical flow's sessions and its views of this device
-    if (d.ready) {
+    if (d.ready && upscaler_owner::holder() != upscaler_owner::kService) {  // never the service's
         ngx::shutdown(d.device.Get());  // each only if it started
         ComPtr<ID3D11DeviceContext> context;
         d.device->GetImmediateContext(&context);
         fsr::shutdown(context.Get());
     }
+    upscaler_owner::release(upscaler_owner::kDlssViews);
     d.ready = false;
     d.backend = -1;
     d.fsrProviderNamed = false;

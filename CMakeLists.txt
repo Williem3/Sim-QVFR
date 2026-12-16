@@ -1128,6 +1128,17 @@ target_compile_definitions(vectors_service_test PRIVATE UNICODE _UNICODE WIN32_L
 target_compile_options(vectors_service_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(vectors_service_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# sdk/schemas/mod.schema.json against every shipped mod.json and the SDK's examples, and its optional keys
+# (tools/check_mod_schema.py): only where Python with jsonschema is found at configure time.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  execute_process(COMMAND ${Python3_EXECUTABLE} -c "import jsonschema" RESULT_VARIABLE _sqvfr_jsonschema
+                  OUTPUT_QUIET ERROR_QUIET)
+  if(_sqvfr_jsonschema EQUAL 0)
+    add_test(NAME mod_schema_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_mod_schema.py)
+  endif()
+endif()
+
 # The upscaler service (engine/upscale_service.h, SqvfrHost::upscale_*) on a WARP device with NGX and FSR faked: the
 # state machine, the jitter's convention, the format contract's refusals, live settings, sizes settling, the state put
 # back and nothing held after stop (tests/upscale_service_test.cpp).

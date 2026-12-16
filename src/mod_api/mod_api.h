@@ -796,6 +796,11 @@ typedef struct SqvfrVectorsOut {
  *  - Frames: the core's xrEndFrame is the frame boundary (live settings are taken there, the jitter's phase moves on,
  *    a view's history counts consecutive frames). A game whose xrEndFrame isn't on the thread that draws would need an
  *    entry appended for its own boundary.
+ *  - Sizes: a new render or output size is taken once it has held 500 ms (the view is left as drawn meanwhile), with
+ *    or without a feature made before; a size that changes every frame (a game's dynamic resolution) stays as drawn.
+ *    Appendable: an optional largest render size to make the feature for (0: as today).
+ *  - The calling pattern each frame: upscale_state, upscale_jitter (draw with its jitter, 0, 0 when it answers 0),
+ *    then upscale_evaluate whatever upscale_jitter answered: an evaluation is what turns the jitter on.
  *
  * Booleans as int32_t; 0 for every optional field is "off" / the default. */
 enum {
@@ -822,7 +827,7 @@ typedef struct SqvfrUpscaleStart {
  * the chosen mode (1: DLAA or FSR's native AA; the eyes always 1; a focus view the player's focus mode, 0.5-1): draw at
  * sqvfr::upscale_render_size(output, renderScale). `mipBias`: the texture mip bias that goes with it (0: sample as
  * the game does; [dlss] texture_sharpening), only while the view is being upscaled. `jitterPhases`: the sequence's
- * length. All 0 (renderScale 1) while off. */
+ * length, written on or off. While off: `on`, `upscaler` and `mipBias` 0, `renderScale` 1. */
 typedef struct SqvfrUpscaleState {
     uint32_t size;
     int32_t view;
@@ -836,9 +841,12 @@ typedef struct SqvfrUpscaleState {
 /* This frame's jitter for a view (upscale_jitter, an in/out struct: `size`, `view` and the four sizes in, the rest
  * out). In: the size the view will be drawn at this frame and the size it is upscaled to. Out: `jitter` (render
  * pixels, x right, y down), `clipShift` (2 jx / renderWidth, -2 jy / renderHeight), `phase` (this frame's place in the
- * sequence) and `phases` (its length). 0, 0 whenever the view won't be evaluated this frame: off, not handed over or
- * not evaluated the frame before (a new size, a new mode, a refusal, a failed evaluation), so a view left as drawn
- * never shows the jitter as a shake. */
+ * sequence) and `phases` (its length). 1 and the sequence's jitter only for a view the core evaluated the frame before
+ * at these sizes and settings; 0 with 0, 0 otherwise: off, the view not handed over, its first frame, a frame after one
+ * without an evaluation, a new size, mode or upscaler, a refusal, a failed evaluation. 0 does NOT mean "don't
+ * evaluate": draw the view without jitter and still call upscale_evaluate (with jitter 0, 0); the answer turns 1 the
+ * frame after an evaluation that was done. A mod that skips upscale_evaluate while the answer is 0 never gets one.
+ * This way a view left as drawn never shows the jitter as a shake. */
 typedef struct SqvfrUpscaleJitter {
     uint32_t size;
     int32_t view;
@@ -860,6 +868,7 @@ typedef struct SqvfrUpscaleView {
     uint32_t size;
     int32_t api; /* 0: D3D11 */
     int32_t view;
+    /* (4 bytes of padding at offset 12 on x64: keep them unused; a new field is appended at the end) */
     void* colour;
     int32_t colourRect[4];
     void* depth;
@@ -1161,14 +1170,15 @@ typedef struct SqvfrHost {
     /* Once a session, on the thread that draws with the game's immediate context: the views the mod will hand over and
      * its colour's range (`start`). The core picks NVIDIA DLSS or AMD FSR by the player's [dlss] settings and the GPU
      * (FSR where DLSS can't run: not an NVIDIA GPU, or NGX refuses to start) and starts it now if [dlss] on, else when
-     * the player turns it on. 1 started (on or off now); 0 not, the log saying why ("upscale: <modId>: not started:
-     * ..."): draw as without. */
+     * the player turns it on. 1 started (on or off now; the headset menu then offers its DLSS page for the game); 0
+     * not, one log line saying why ("upscale: <modId>: not started: ..."): draw as without. NGX and FSR have one user
+     * per process: the core's own DLSS for its own games, or this service; whichever starts second is refused. */
     int32_t (*upscale_start)(const struct SqvfrHost* host, void* device, const SqvfrUpscaleStart* start);
     /* A view's state now (SqvfrUpscaleState). Any thread, never blocks on the GPU. 1 answered; 0 not (no session, a
      * view outside 0-3, a struct too short): `state` untouched. */
     int32_t (*upscale_state)(const struct SqvfrHost* host, SqvfrUpscaleState* state);
-    /* This frame's jitter for a view (SqvfrUpscaleJitter). Any thread. 1: the view will be evaluated this frame, draw
-     * it with this jitter; 0: draw it without (`jitter` 0, 0; the out fields still written). */
+    /* This frame's jitter for a view (SqvfrUpscaleJitter). Any thread. 1: draw the view with this jitter; 0: draw it
+     * without (`jitter` 0, 0; the out fields still written), and still call upscale_evaluate: see SqvfrUpscaleJitter. */
     int32_t (*upscale_jitter)(const struct SqvfrHost* host, SqvfrUpscaleJitter* jitter);
     /* One view through the upscaler (SqvfrUpscaleView), on the thread that draws with `context`, the game's immediate
      * context, after the view's colour, depth and vectors are complete; at most once per view and frame. The core works
@@ -1179,9 +1189,13 @@ typedef struct SqvfrHost {
      * not, the output untouched (off now, settling, refused or failed; a refusal's reason logged:
      * "upscale: <modId>: view <n>: refused: ..."). */
     int32_t (*upscale_evaluate)(const struct SqvfrHost* host, void* context, const SqvfrUpscaleView* view);
-    /* The session's use ends (`context` the game's immediate context; null: the core takes its device's): features
-     * released, the upscaler shut down, nothing of the device held, the counters logged. The core does the same at the
-     * session's end on its own. upscale_start may be called again after. */
+    /* The session's use ends, on the thread that draws with the game's immediate context: features released, the
+     * upscaler shut down, nothing of the device held, the counters logged. `context`: that context, of the start's
+     * `api` (api 0: the ID3D11DeviceContext of upscale_start's device; a later api's context the same way); null, or a
+     * context of another device (logged), and the core takes the start's device's own immediate context. A new device
+     * (the game made its device again) needs upscale_stop, then upscale_start with it. Not called, the core does the
+     * same at the session's end on its own, on the thread that destroys the session (as its own DLSS does there).
+     * upscale_start may be called again after. */
     void (*upscale_stop)(const struct SqvfrHost* host, void* context);
 } SqvfrHost;
 

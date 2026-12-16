@@ -27,12 +27,18 @@ int32_t evaluate(const char* modId, void* context, const SqvfrUpscaleView* in);
 void stop(const char* modId, void* context);
 
 // The player's [dlss] settings changed (the headset menu, the ini), any thread: taken at a frame boundary once they
-// have held 500 ms (texture sharpening at the next boundary: no feature is made again for it).
+// have held 500 ms (texture sharpening at the next boundary: no feature is made again for it). Only the keys the
+// service honours count (on, upscaler, focus_scale, the presets, texture_sharpening, fsr_version); one game's own
+// (light glow, the cars' motion) and the DLL's folder (read at the start) are no change.
 void settings_changed(const DlssSettings& settings);
 // The core's xrEndFrame: the frame boundary (the jitter's phase, live settings, a view's consecutive frames).
 void frame_ended();
-// The session's end: everything let go as upscale_stop does, the counters logged.
+// The session's end (layer/session.cpp, on the thread that destroys the session, after the mod's session_destroyed, as
+// the DLSS views module's own shutdown runs there): everything let go as upscale_stop does, the counters logged.
 void session_ended();
+// A mod's upscale_start succeeded this session: the headset menu offers the DLSS page with the controls the service
+// honours (layer/menu.cpp). Any thread.
+bool page_offered();
 // [experiment] upscale_service_log=1: a line every 90 evaluations per view (off by default).
 void set_verbose(bool on);
 
@@ -71,7 +77,8 @@ struct Fake {
     std::function<bool(const Eval&)> create;
     std::function<bool(ID3D11DeviceContext*, const Eval&)> evaluate;
     // Counted by the service.
-    int starts = 0, shutdowns = 0, created = 0, released = 0, evaluated = 0;
+    int starts = 0, shutdowns = 0, created = 0, released = 0, evaluated = 0, frames = 0;
+    Eval lastCreate;  // what the last create was asked for (its textures not set)
 };
 // Null: the real NGX and FSR layers. Set before upscale_start.
 void use_fake(Fake* fake);

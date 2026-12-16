@@ -253,6 +253,9 @@ struct MenuLaunch {
     // That DLSS runs inside the game's own anti-aliasing chain (games::dlss_in_game_chain: the SCS games): it needs the
     // game's TAA, and has no texture sharpening, light glow or DLSS-NR (the page leaves them out and says so).
     bool dlssInGameChain = false;
+    // That DLSS is the upscaler service's, run for a game a mod brings (engine/upscale_service.h page_offered): only the
+    // controls the service honours (no light glow, no DLSS-NR).
+    bool serviceDlss = false;
     // AMD FSR may run those views instead: the page's Upscaler. The SCS games always (dlssInGameChain); LMU with its
     // experiment key ([experiment] lmu_fsr=1).
     bool fsr = false;
