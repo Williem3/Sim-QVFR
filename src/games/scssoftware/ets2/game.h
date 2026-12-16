@@ -9,8 +9,9 @@
 
 namespace ets2 {
 
-// 1.62.3.3 (file version), Steam build.
-inline constexpr const char* kBuilds[] = {"055ec5343d53bd427de54b06eca74937f0d348dbb0c5d71862edddcf45e2db66"};
+// 1.62.3.3 and 1.62.4.2 (file versions), Steam builds.
+inline constexpr const char* kBuilds[] = {"055ec5343d53bd427de54b06eca74937f0d348dbb0c5d71862edddcf45e2db66",
+                                           "a94f930a4321ec4f1e984e4550b72667af50e8ae0a0cb9057c22dfa69755c485"};
 
 inline constexpr simqvfr::games::GameInfo kGame = {
     "ets2", L"Euro Truck Simulator 2", L"ETS2", L"eurotrucks2.exe", L"Euro Truck Simulator 2", L"bin\\win_x64", L"227300",
