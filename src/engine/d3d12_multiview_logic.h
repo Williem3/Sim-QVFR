@@ -82,6 +82,53 @@ inline const char* room_verdict_name(RoomVerdict v) {
     return "?";
 }
 
+// What a room texture may be bound as (its creation flags): only a render target or depth can be drawn into by a
+// view-instanced stereo draw, whose view 1 goes to slice 1; a UAV or plain texture is written by compute or copies.
+inline const char* room_flags_name(D3D12_RESOURCE_FLAGS f) {
+    if (f & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) return "depth";
+    if (f & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        return (f & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? "render target + UAV" : "render target";
+    return (f & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? "UAV only" : "plain";
+}
+
+// ---- one draw, four views: D3D12 view instancing, else what the fallback would need ----
+
+// The twin's view instancing: 2 view instances, view 0 where the game draws (its own viewport index, slice 0), view 1
+// at its viewport index + 2 (the focus viewports 2 and 3) and slice 1. D3D12 adds a location to the index the shader
+// writes ("added to the view instance locations ... via 32 bit UINT arithmetic"); out-of-range goes to 0, so every
+// render target and depth bound to the twin must have its slice 1, or view 1 lands in slice 0.
+inline constexpr uint32_t kViewInstances = 2;
+inline constexpr D3D12_VIEW_INSTANCE_LOCATION kViewLocations[kViewInstances] = {{0, 0}, {2, 1}};
+
+enum class FourViews { kViewInstancing, kInstanceDoubling };
+
+// The route from the device's tier and whether D3D12 made the view-instanced twin. Tier 1 loops the draw in the driver
+// (one call from us still; the spec's tier 1 text forbids a viewport index from the shader feeding the rasterizer, a
+// later revision allows it on any tier: the twin's creation says which); tier 0 or a refused twin: the fallback.
+inline FourViews four_views_route(D3D12_VIEW_INSTANCING_TIER tier, bool twinMade, const char*& why) {
+    if (tier == D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED) {
+        why = "the device has no view instancing (tier 0)";
+        return FourViews::kInstanceDoubling;
+    }
+    if (!twinMade) {
+        why = "D3D12 refused the view-instanced twin";
+        return FourViews::kInstanceDoubling;
+    }
+    why = tier == D3D12_VIEW_INSTANCING_TIER_1   ? "view instancing tier 1 (the driver loops the draw per view)"
+          : tier == D3D12_VIEW_INSTANCING_TIER_2 ? "view instancing tier 2 (the driver may loop the draw)"
+                                                 : "view instancing tier 3 (in the first stage that reads SV_ViewID)";
+    return FourViews::kViewInstancing;
+}
+
+// What the fallback needs (not built): the twin by kStereoToQuad (instances x2: the game's code sees its own id), a
+// direct draw's InstanceCount x2, and an ExecuteIndirect's argument buffer copied by a compute pass of ours with each
+// command's InstanceCount x2 (its count buffer as is), executed from our copy.
+inline const char* instance_doubling_needs() {
+    return "a kStereoToQuad twin (instances x2), DrawInstanced/DrawIndexedInstanced with InstanceCount x2, and per "
+           "ExecuteIndirect a compute copy of its argument buffer with each command's InstanceCount x2 (count buffer "
+           "as is), executed from the copy";
+}
+
 // A subresource's index, as D3D12 numbers them (d3dx12.h's D3D12CalcSubresource): mip, then array slice, then plane.
 inline uint32_t subresource(uint32_t mip, uint32_t slice, uint32_t plane, uint32_t mips, uint32_t slices) {
     return mip + slice * mips + plane * mips * slices;

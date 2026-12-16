@@ -1049,10 +1049,11 @@ void note_room(void* object, const D3D12_RESOURCE_DESC& d, const char* how) {
     bump(kRoomTextures);
     if (say(kSayRoom, 32))
         logf(
-            "d3d12 multiview: room texture %p (%s) %llux%u fmt %d samples %u mips %u (asked %u): made with a second "
-            "array slice for the focus views",
+            "d3d12 multiview: room texture %p (%s) %llux%u fmt %d samples %u mips %u (asked %u) flags 0x%x (%s), %llu "
+            "MB both slices: made with a second array slice for the focus views",
             object, how, static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format),
-            d.SampleDesc.Count, mips, d.MipLevels);
+            d.SampleDesc.Count, mips, d.MipLevels, static_cast<unsigned>(d.Flags), room_flags_name(d.Flags),
+            static_cast<unsigned long long>(bytes >> 20));
 }
 
 template <typename Desc, typename Make>

@@ -122,6 +122,7 @@ constexpr const char* kViewSemantic = "SQVFR_VIEW";
 constexpr int kCompU32 = 5;
 constexpr int kInterpConstant = 1;
 constexpr uint64_t kFlagViewportAndRtIndex = 0x200;  // DxilShaderFlags: SV_ViewportArrayIndex from a non-GS stage
+constexpr uint64_t kFlagViewId = 0x200000;           // DxilShaderFlags: reads SV_ViewID (view instancing)
 constexpr int kTagShaderFlags = 0;
 
 struct Module {
@@ -500,7 +501,8 @@ void emit_cbuffer(Builder& b, const Entry& e, const Options& o, int rangeId, con
 }
 
 // The types and dx.op declarations the edits use, added when the module lacks them.
-void add_declarations(Module& m, const Entry& e, bool loadI32, bool loadF32, bool storeI32, bool storeF32) {
+void add_declarations(Module& m, const Entry& e, bool loadI32, bool loadF32, bool storeI32, bool storeF32,
+                      bool viewId = false) {
     std::vector<std::string> types, decls;
     types.push_back("%sq.QuadRemap = type { [" + std::to_string(kRemapRows) + " x <4 x float>] }");
     if (!m.has("%dx.types.Handle = type")) types.push_back("%dx.types.Handle = type { i8* }");
@@ -533,6 +535,7 @@ void add_declarations(Module& m, const Entry& e, bool loadI32, bool loadF32, boo
         decls.push_back("declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) nounwind");
     if (storeF32 && !m.has("@dx.op.storeOutput.f32("))
         decls.push_back("declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) nounwind");
+    if (viewId && !m.has("@dx.op.viewID.i32(")) decls.push_back("declare i32 @dx.op.viewID.i32(i32) nounwind readnone");
     // Types after the target triple, declarations before the first named metadata.
     for (size_t i = 0; i < m.lines.size(); ++i) {
         if (starts_with(m.lines[i], "target triple")) {
@@ -755,7 +758,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         r.error = "a " + e.stage + " shader for this transform";
         return r;
     }
-    if (m.has("@dx.op.viewID(")) {
+    if (m.has("@dx.op.viewID.")) {
         r.error = "the shader reads SV_ViewID (view instancing)";
         return r;
     }
@@ -765,8 +768,20 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
     int rangeId = 0;
     Rows rows;
 
-    if (o.transform == Transform::kStereoToQuad || o.transform == Transform::kPerEyeToPair) {
-        const bool stereo = o.transform == Transform::kStereoToQuad;
+    const bool viewInst = o.transform == Transform::kStereoToQuadViewId;
+    if (o.transform == Transform::kStereoToQuad || o.transform == Transform::kPerEyeToPair || viewInst) {
+        const bool stereo = o.transform != Transform::kPerEyeToPair;
+        if (viewInst && (o.focusFromFlag || o.arrayIndex)) {
+            r.error =
+                "view instancing takes the focus from SV_ViewID and the slice from the view instance location "
+                "(focusFromFlag and arrayIndex don't apply)";
+            return r;
+        }
+        if (viewInst && (e.smMajor < 6 || (e.smMajor == 6 && e.smMinor < 1))) {
+            r.error = "SV_ViewID needs shader model 6.1 (the shader is " + std::to_string(e.smMajor) + "." +
+                      std::to_string(e.smMinor) + ")";
+            return r;
+        }
         const Element* pos = find_kind(e.out, kKindPosition);
         const Element* vp = find_kind(e.out, kKindViewportIndex);
         const Element* inst = find_kind(e.in, kKindInstanceId);
@@ -795,7 +810,9 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             or_shader_flags(m, e, kFlagViewportAndRtIndex);
         }
         int viewId = -1;
-        if (o.viewOutput) {  // the view (0-3) as a plain output on a row free on both sides: the pixel shader reads it
+        // The view (0-3) as a plain output on a row free on both sides: the pixel shader reads it (view instancing:
+        // none, the pixel shader reads SV_ViewID itself).
+        if (o.viewOutput && !viewInst) {
             add_element(m, e, false, kViewSemantic, 0, kInterpConstant, std::max(o.viewRow, next_free_row(e.out)), 0,
                         viewId);
         }
@@ -823,7 +840,13 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                                     : b.emit("raw", "call i32 @dx.op.loadInput.i32(i32 4, i32 " +
                                                         std::to_string(instId) + ", i32 0, i8 0, i32 undef)");
         std::string id, focusI, right, eyeI;
-        if (o.focusFromFlag) {  // the draw is made twice: the pass says which; the instances stay the game's
+        if (viewInst) {  // view 1 = the focus views; the game's instances and its own code stay as they are
+            const std::string vid = b.emit("vid", "call i32 @dx.op.viewID.i32(i32 138)");
+            const std::string on = b.emit("on", "icmp ne i32 " + vid + ", 0");
+            focusI = b.emit("focusi", "zext i1 " + on + " to i32");
+            eyeI = b.emit("eye", "and i32 " + raw + ", 1");
+            right = b.emit("right", "icmp ne i32 " + eyeI + ", 0");
+        } else if (o.focusFromFlag) {  // the draw is made twice: the pass says which; the instances stay the game's
             const std::string on = b.emit("on", "fcmp une float " + rows.v[kFlagRow][0] + ", 0.000000e+00");
             focusI = b.emit("focusi", "zext i1 " + on + " to i32");
             if (stereo) {
@@ -851,12 +874,12 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                          : rows.v[0][c];
 
         int loads = 0;
-        if (inst && !o.focusFromFlag &&
+        if (inst && !o.focusFromFlag && !viewInst &&
             !replace_loads(m, body, instId, "dx.op.loadInput.i32", edit, {{0, "or i32 " + id + ", 0"}}, loads, r.error))
             return r;
         if (viewId >= 0) {
-            const std::string two = b.emit("view", "shl i32 " + focusI + ", 1");
-            const std::string view = stereo ? b.emit("view", "or i32 " + two + ", " + eyeI) : focusI;
+            const std::string view =
+                stereo ? b.emit("view", "or i32 " + b.emit("view", "shl i32 " + focusI + ", 1") + ", " + eyeI) : focusI;
             for (size_t i = body.begin; i < body.end; ++i)
                 if (trim(m.lines[i]) == "ret void")
                     edit.before[i].push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(viewId) +
@@ -869,13 +892,17 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                                              ", i32 0, i8 0, i32 " + focusI + ")");
         int vpStores = 0;
         if (stereo) {
-            const std::string add2 = b.emit("vpadd", "shl i32 " + focusI + ", 1");
+            const std::string add2 = viewInst ? std::string() : b.emit("vpadd", "shl i32 " + focusI + ", 1");
             for (size_t i = body.begin; i < body.end; ++i) {
                 const auto c = parse_call(m.lines[i], "dx.op.storeOutput.");
                 if (!c || c->args.size() != 5 || int_of(c->args[1]).value_or(-1) != vpId) continue;
                 if (c->fn != "dx.op.storeOutput.i32") {
                     r.error = "SV_ViewportArrayIndex stored as " + c->fn;
                     return r;
+                }
+                if (viewInst) {  // (the view instance location adds the focus viewports' offset: left as stored)
+                    ++vpStores;
+                    continue;
                 }
                 const std::string v = b.tmp("vp");
                 edit.replace[i] = c->indent + v + " = add i32 " + value_of(c->args[4]) + ", " + add2 + "\n" +
@@ -908,11 +935,15 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             r.error = "SV_Position.x/y are never stored";
             return r;
         }
-        add_declarations(m, e, readsInstance, false, true, true);
+        if (viewInst) or_shader_flags(m, e, kFlagViewId);
+        add_declarations(m, e, readsInstance, false, true, true, viewInst);
         char notes[200];
         std::snprintf(notes, sizeof(notes),
                       "%s%s%s: instance reads %d, viewport stores %d, position stores remapped %d; ",
-                      stereo ? "stereo->quad" : "per-eye->pair", o.focusFromFlag ? " (focus from the pass flag)" : "",
+                      viewInst ? "stereo->quad by view instancing (focus = SV_ViewID)"
+                      : stereo ? "stereo->quad"
+                               : "per-eye->pair",
+                      o.focusFromFlag ? " (focus from the pass flag)" : "",
                       rtId >= 0 ? " (focus in array slice 1)" : "", loads, vpStores, remapped);
         r.notes += notes;
     } else {  // kPixelFocusToEye
@@ -925,6 +956,13 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                           int_of(c->args[3]).value_or(9) < 2;
             }
         }
+        // The linked vertex shader reads SV_ViewID (a view-instanced twin): so does this one.
+        const bool viewIdVs = linkedVsIr.find("@dx.op.viewID.") != std::string::npos;
+        if (viewIdVs && (e.smMajor < 6 || (e.smMajor == 6 && e.smMinor < 1))) {
+            r.error = "behind a view-instanced twin SV_ViewID is read, which needs shader model 6.1 (the shader is " +
+                      std::to_string(e.smMajor) + "." + std::to_string(e.smMinor) + ")";
+            return r;
+        }
         if (!readsXy) {
             r.ir = ir;
             r.notes = "no SV_Position.xy read: unchanged";
@@ -935,10 +973,10 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             return r;
         }
         const int posId = pos->id;
-        const Element* vp = find_kind(e.in, kKindViewportIndex);
+        const Element* vp = viewIdVs ? nullptr : find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
         bool viaView = false;
-        if (!vp &&
+        if (!vp && !viewIdVs &&
             !linkedVsIr.empty()) {  // the linked twin's SQVFR_VIEW, at its row (its SV_ViewportArrayIndex's register
                                     // may hold a value the rasterizer makes in this pixel shader: SV_IsFrontFace)
             Module vm;
@@ -959,7 +997,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                 }
             }
         }
-        if (!vp && !viaView) {
+        if (!vp && !viaView && !viewIdVs) {
             int row = next_free_row(e.in), col = 0;
             if (!linkedVsIr.empty()) {
                 Module vm;
@@ -987,13 +1025,25 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         if (!add_remap_cbuffer(m, e, o, rangeId, r.error)) return r;
         if (!check_valver(m, o, r.notes, r.error)) return r;
-        const std::string index = b.emit(
-            "vpi", "call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(vpId) + ", i32 0, i8 0, i32 undef)");
-        const std::string focus =
-            b.emit("focus", "icmp uge i32 " + index + ", " + std::to_string(o.firstFocusViewport));
-        const std::string eyeI = b.emit("eyei", "sub i32 " + index + ", " + std::to_string(o.firstFocusViewport));
-        const std::string right = b.emit("right", "icmp eq i32 " + eyeI + ", 1");
-        emit_cbuffer(b, e, o, rangeId, {2, 3, 4, 5}, rows);
+        std::string focus, right;
+        if (viewIdVs) {
+            // Behind a view-instanced twin: view 1 (SV_ViewID != 0) is the focus views, the right one from row 3.z's x
+            // on (its left edge in slice 1). No signature element added: the pixel shader's inputs stay the game's
+            // (D3D12 refused a view-instanced pipeline whose pixel shader read an added SQVFR_VIEW, on WARP).
+            emit_cbuffer(b, e, o, rangeId, {2, 3, 4, 5}, rows);
+            const std::string vid = b.emit("vid", "call i32 @dx.op.viewID.i32(i32 138)");
+            focus = b.emit("focus", "icmp ne i32 " + vid + ", 0");
+            const std::string x = b.emit("px", "call float @dx.op.loadInput.f32(i32 4, i32 " + std::to_string(posId) +
+                                                   ", i32 0, i8 0, i32 undef)");
+            right = b.emit("right", "fcmp oge float " + x + ", " + rows.v[3][2]);
+        } else {
+            const std::string index = b.emit("vpi", "call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(vpId) +
+                                                        ", i32 0, i8 0, i32 undef)");
+            focus = b.emit("focus", "icmp uge i32 " + index + ", " + std::to_string(o.firstFocusViewport));
+            const std::string eyeI = b.emit("eyei", "sub i32 " + index + ", " + std::to_string(o.firstFocusViewport));
+            right = b.emit("right", "icmp eq i32 " + eyeI + ", 1");
+            emit_cbuffer(b, e, o, rangeId, {2, 3, 4, 5}, rows);
+        }
         std::map<int, std::string> byCol;
         for (int c = 0; c < 2; ++c) {
             const std::string p = b.emit("p", "call float @dx.op.loadInput.f32(i32 4, i32 " + std::to_string(posId) +
@@ -1012,10 +1062,12 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         int loads = 0;
         if (!replace_loads(m, body, posId, "dx.op.loadInput.f32", edit, byCol, loads, r.error)) return r;
-        add_declarations(m, e, true, true, false, false);
-        char notes[160];
+        if (viewIdVs) or_shader_flags(m, e, kFlagViewId);
+        add_declarations(m, e, !viewIdVs, true, false, false, viewIdVs);
+        char notes[240];
         std::snprintf(notes, sizeof(notes), "pixel focus->eye: SV_Position.xy reads %d, view %s (element %d); ", loads,
-                      vp        ? "SV_ViewportArrayIndex read already"
+                      viewIdVs  ? "from SV_ViewID, the eye from row 3.z"
+                      : vp      ? "SV_ViewportArrayIndex read already"
                       : viaView ? "from the twin's SQVFR_VIEW"
                                 : "SV_ViewportArrayIndex added",
                       vpId);
@@ -1126,6 +1178,60 @@ std::string validate(std::vector<uint8_t>& container, bool sign, bool& ran) {
     if (FAILED(status)) return error_text(result.Get());
     if (sign) std::memcpy(container.data(), blob->GetBufferPointer(), container.size());
     return {};
+}
+
+// The DXIL part's bitcode (past its program and bitcode headers), null when the container has none.
+const uint8_t* dxil_bitcode(const std::vector<uint8_t>& c, size_t& size) {
+    uint32_t count = 0;
+    if (c.size() < 32) return nullptr;
+    std::memcpy(&count, c.data() + 28, 4);
+    for (uint32_t i = 0; i < count && 32 + i * 4 + 4 <= c.size(); ++i) {
+        uint32_t off = 0, partSize = 0, bcOffset = 0, bcSize = 0;
+        std::memcpy(&off, c.data() + 32 + i * 4, 4);
+        if (off + 8 + 24 > c.size() || std::memcmp(c.data() + off, "DXIL", 4) != 0) continue;
+        std::memcpy(&partSize, c.data() + off + 4, 4);
+        const size_t program = off + 8;  // DxilProgramHeader: version, size, then the bitcode header ("DXIL", ...)
+        std::memcpy(&bcOffset, c.data() + program + 16, 4);
+        std::memcpy(&bcSize, c.data() + program + 20, 4);
+        if (program + 8 + bcOffset + bcSize > c.size() || 8 + bcOffset + bcSize > partSize) return nullptr;
+        size = bcSize;
+        return c.data() + program + 8 + bcOffset;
+    }
+    return nullptr;
+}
+
+// SV_ViewID's dependence tables (dx.viewIdState, which PSV0 carries to the runtime and the driver: the outputs that
+// differ per view) computed again by DXC's own pass on the edited module, and the container assembled from it. Without
+// it the tables keep the original shader's "no output depends on SV_ViewID".
+bool refresh_view_id_state(std::vector<uint8_t>& container, std::string& error) {
+    size_t size = 0;
+    const uint8_t* bitcode = dxil_bitcode(container, size);
+    ComPtr<IDxcOptimizer> optimizer;
+    ComPtr<IDxcAssembler> assembler;
+    if (!bitcode || FAILED(dxc().compilerCreate(CLSID_DxcOptimizer, IID_PPV_ARGS(&optimizer))) ||
+        FAILED(dxc().compilerCreate(CLSID_DxcAssembler, IID_PPV_ARGS(&assembler)))) {
+        error = "no DXIL part, or no optimizer/assembler in dxcompiler.dll";
+        return false;
+    }
+    ComPtr<IDxcBlobEncoding> in = blob_of(bitcode, size, DXC_CP_ACP);
+    LPCWSTR passes[] = {L"-viewid-state", L"-hlsl-dxilemit"};
+    ComPtr<IDxcBlob> module;
+    ComPtr<IDxcBlobEncoding> text;
+    if (!in || FAILED(optimizer->RunOptimizer(in.Get(), passes, 2, &module, &text)) || !module) {
+        error = "DXC's viewid-state pass failed";
+        return false;
+    }
+    ComPtr<IDxcOperationResult> assembled;
+    HRESULT status = E_FAIL;
+    ComPtr<IDxcBlob> out;
+    if (FAILED(assembler->AssembleToContainer(module.Get(), &assembled)) || !assembled ||
+        FAILED(assembled->GetStatus(&status)) || FAILED(status) || FAILED(assembled->GetResult(&out)) || !out) {
+        error = "assembling after the viewid-state pass failed: " + error_text(assembled.Get());
+        return false;
+    }
+    container.assign(static_cast<const uint8_t*>(out->GetBufferPointer()),
+                     static_cast<const uint8_t*>(out->GetBufferPointer()) + out->GetBufferSize());
+    return true;
 }
 
 }  // namespace
@@ -1257,6 +1363,15 @@ Result rewrite(const uint8_t* data, size_t size, const Options& o) {
     }
     r.container.assign(static_cast<const uint8_t*>(out->GetBufferPointer()),
                        static_cast<const uint8_t*>(out->GetBufferPointer()) + out->GetBufferSize());
+    // A shader that reads SV_ViewID now, or one linked behind it: its view-ID tables from the edited code.
+    if ((o.transform == Transform::kStereoToQuadViewId ||
+         (o.transform == Transform::kPixelFocusToEye && linked.find("@dx.op.viewID.") != std::string::npos)) &&
+        !refresh_view_id_state(r.container, r.error)) {
+        r.container.clear();
+        logd("dxil rewrite: %s view-ID tables not computed: %s", r.stage.c_str(), r.error.c_str());
+        return r;
+    }
+    if (o.transform == Transform::kStereoToQuadViewId) r.notes += "view-ID tables computed by DXC; ";
     bool ran = false;
     const std::string invalid = validate(r.container, o.hash == Hash::kValidator, ran);
     r.validated = ran && invalid.empty();

@@ -17,9 +17,10 @@
 //   2: the left focus view's pixel map    (focusOrigin.x, focusOrigin.y, eyeOrigin.x, eyeOrigin.y)
 //   3: the left focus view's inverse scale (invScale.x, invScale.y, unused, unused)
 //   4, 5: the right focus view's, as 2 and 3
+//   3.z: behind a view-instanced twin (kStereoToQuadViewId), the x where the right focus view starts in slice 1
 //   6: x the focus pass flag (Options::focusFromFlag: the draw is made twice, 0 then 1; else unused)
 // A per-eye pipeline (kPerEyeToPair) reads rows 0, 2 and 3 only: the caller binds a view of the buffer whose rows hold
-// that draw's eye.
+// that draw's eye. A view-instanced twin (kStereoToQuadViewId) reads rows 0 and 1; its pixel shader 2-5.
 #pragma once
 
 #include <cstddef>
@@ -46,6 +47,13 @@ enum class Transform {
     // A pixel shader that reads SV_Position: SV_ViewportArrayIndex read too; in a focus view (index >= firstFocusViewport)
     // SV_Position.xy is mapped back to its eye's pixels: eyeOrigin + (pos.xy - focusOrigin) * invScale.
     kPixelFocusToEye,
+    // A stereo vertex shader (as kStereoToQuad's) in a pipeline with D3D12 view instancing, 2 view instances: view 0 is
+    // the game's draw unchanged, view 1 its focus views. The game's code, instances and SV_ViewportArrayIndex stores stay
+    // as they are (the pipeline's view instance location for view 1 adds the focus viewports' offset and slice 1); only
+    // SV_Position.xy is remapped where SV_ViewID != 0, with its eye's row (eye = SV_InstanceID & 1). One draw, four views,
+    // ExecuteIndirect's GPU-written counts untouched. No output is added (viewOutput doesn't apply): kPixelFocusToEye
+    // behind it reads SV_ViewID itself (view 1: a focus view) and takes the right eye from SV_Position.x >= row 3.z.
+    kStereoToQuadViewId,
 };
 
 enum class Hash {
