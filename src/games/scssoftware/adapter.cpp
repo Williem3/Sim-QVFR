@@ -19,6 +19,7 @@
 #include "../../engine/multi_view_shaders.h"
 #include "corner.h"
 #include "dlss_probe.h"
+#include "fingerprint.h"
 #include "launch_sizes.h"
 #include "fixation.h"
 #include "ats/game.h"
@@ -104,6 +105,9 @@ public:
             shaderProbe_ = simqvfr::mvs::mvr_probe_install(ini, focusPercent_ > 0);
         if (cornerPercent_)
             passProbe_ = false;
+        // An untested build runs while its fingerprints pass (fingerprint.h): the exe hashed, the corner's first frames
+        // judged.
+        if (cornerPercent_) fingerprint_start(info(), ini);
         if (focusPercent_ > 0)
             read_diag(ini);
         // scs_fixation=0: no depth read for the focus boxes' convergence (fixation.h); scs_fixation_converge=0: read,

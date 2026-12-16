@@ -25,6 +25,10 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     false,                     // no early load
     nullptr, nullptr, nullptr, // no crash reporter of its own, no anti-cheat
     {40, 150, 25, 25},         // a fresh install: periphery 40%, focus density 150%, focus box 25% x 25%
+    true,                      // anyBuild: nothing at one build's addresses (the corner works from D3D11 binds) ...
+    simqvfr::games::QvfrImage::DoubleWide,
+    false,                     // quietGameOutput
+    true,                      // fingerprinted: ... and runs on any build whose fingerprints pass (../fingerprint.h)
 };
 
 }  // namespace ats

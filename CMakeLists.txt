@@ -199,7 +199,7 @@ set(SIM_QVFR_SCS_SOURCES
   src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp
   src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp
   src/games/scssoftware/fixation.cpp src/games/scssoftware/dlss_probe.cpp src/games/scssoftware/dlss_probe_math.cpp
-  src/games/scssoftware/corner_dlss.cpp src/games/scssoftware/dlss_chain.cpp)
+  src/games/scssoftware/corner_dlss.cpp src/games/scssoftware/dlss_chain.cpp src/games/scssoftware/fingerprint.cpp)
 
 # X-Plane 12: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_XPLANE_AS_MOD), mods/xplane/sim-qvfr-xplane.dll.
 # Its early start then runs from the Vulkan layer's vkCreateInstance (vk_early_layer.cpp), outside the loader lock.
@@ -1696,6 +1696,11 @@ sim_qvfr_test(scs_launch_sizes_test tests/scs_launch_sizes_test.cpp)
 target_include_directories(scs_launch_sizes_test PRIVATE src)
 target_compile_definitions(scs_launch_sizes_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(scs_launch_sizes_test PRIVATE /W4 /permissive- /utf-8)
+# The SCS games' fingerprints on an untested build: the corner's first window judged (tests/scs_fingerprint_test.cpp).
+sim_qvfr_test(scs_fingerprint_test tests/scs_fingerprint_test.cpp)
+target_include_directories(scs_fingerprint_test PRIVATE src)
+target_compile_definitions(scs_fingerprint_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_fingerprint_test PRIVATE /W4 /permissive- /utf-8)
 # The SCS games' anti-aliasing set to TAA for their DLSS: config.cfg's r_aa line alone (tests/scs_game_config_test.cpp).
 sim_qvfr_test(scs_game_config_test tests/scs_game_config_test.cpp)
 target_include_directories(scs_game_config_test PRIVATE src)
