@@ -187,9 +187,9 @@ void W0::fgen_session_end() {
 }
 
 void W0::fgen_frame_begin(ID3D11DeviceContext* context) {
-    if (!fgenLive_)
+    if (!fgenLive_ && !upLive_)  // (0.9.11: the upscaler shares the camera copies, the depth copy and the check)
         return;
-    if (fgenFrameSeen_) {
+    if (fgenFrameSeen_ && fgenLive_) {
         ++fgenGate_.frames;
         fgenGate_.framesAll += (fgenFrameMask_ & 0xFu) == 0xFu ? 1 : 0;
     }
@@ -396,13 +396,13 @@ bool W0::fgen_make(ID3D11DeviceContext* context, const SqvfrVectorsView& in) {
 void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
     if (e == 0 || e == 1)
         fgen_ui_scene_end(e);
-    if (!fgenLive_ || e < 0 || e > 1 || !fgenSettled_ || gaveUp_.load())
-        return;
+    if ((!fgenLive_ && !upStarted_) || e < 0 || e > 1 || !fgenSettled_ || gaveUp_.load()) return;
     const W2Eye& g = w2Frame_[e];
     if (!w2OrderSeen_ || !g.valid || !sceneWide_.widened || !depthWide_.widened || g.view < 0 || g.view > 1)
         return;  // (the eye order is learned at the first atlas: until then the views aren't known)
-    fgenFrameSeen_ = true;
+    fgenFrameSeen_ = fgenLive_;
     if (fgenCamFrame_[e] != current_ || !fgenCam_[e]) {
+        upIn_.cameraMissing += upStarted_ ? 1 : 0;
         if (!fgenNoCameraSaid_) {
             fgenNoCameraSaid_ = true;
             fgen_log(printf_string(
@@ -434,17 +434,22 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
                        rects[1][0] + rects[1][2] <= static_cast<int32_t>(depthWide_.w) &&
                        rects[1][1] + rects[1][3] <= static_cast<int32_t>(depthWide_.h);
     fgenDraw_.depth_copy(context, ms, fgenDepthRtv_, rects, focus ? 2 : 1);
-    const bool eyeMade = fgen_make(context, fgen_in(e, v, rects[0], SQVFR_VECTORS_FRAMEGEN));
-    bool focusMade = false;
-    if (focus) {
-        SqvfrVectorsView in = fgen_in(e, 2 + v, rects[1], SQVFR_VECTORS_FRAMEGEN);
-        fgen_post_projection(g.remap, in.postProjection);
-        const bool before = fgenRemapFrame_[v] != UINT64_MAX && fgenRemapFrame_[v] + 1 == current_;
-        fgen_post_projection(before ? fgenRemap_[v] : g.remap, in.postProjectionBefore);
-        focusMade = fgen_make(context, in);
-        std::memcpy(fgenRemap_[v], g.remap, sizeof(fgenRemap_[v]));
-        fgenRemapFrame_[v] = current_;
+    bool eyeMade = false, focusMade = false;
+    if (fgenLive_) {
+        // (0.9.11: the jitter the views were drawn with, if the upscaler jitters them, taken out of cbCamera and handed
+        // as the helper's `jitter`; none: the matrices as before)
+        SqvfrVectorsView eyeIn = fgen_in(e, v, rects[0], SQVFR_VECTORS_FRAMEGEN);
+        up_vectors_jitter(eyeIn, e, false);
+        eyeMade = fgen_make(context, eyeIn);
+        up_vectors_done(eyeIn, e, false);
+        if (focus) {
+            SqvfrVectorsView in = fgen_in(e, 2 + v, rects[1], SQVFR_VECTORS_FRAMEGEN);
+            up_vectors_jitter(in, e, true);
+            focusMade = fgen_make(context, in);
+            up_vectors_done(in, e, true);
+        }
     }
+    up_scene_end(context, e);  // (0.9.11: the upscaler's vectors, after the depth copy)
     if (!fgenMadeSaid_ && eyeMade && focusMade) {
         fgenMadeSaid_ = true;
         fgen_log(printf_string(
@@ -465,7 +470,10 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
     if (!colour ||
         !fgen_texture(fgenLuma_, fgenLumaRtv_, &fgenLumaSrv_, fgenLumaW_, fgenLumaH_, W, H, DXGI_FORMAT_R16_FLOAT))
         return;
-    if (!fgen_make(context, fgen_in(e, v, rects[0], SQVFR_VECTORS_UPSCALER))) {
+    // (0.9.11: while upscaling, the upscaler's own vectors of this view and frame: a second call would replace them)
+    if (upStarted_ && upView_[v].vectorsFrame == current_) {
+        fgenCheckOut_ = upView_[v].out;
+    } else if (!fgen_make(context, fgen_in(e, v, rects[0], SQVFR_VECTORS_UPSCALER))) {
         fgenPrimed_ = UINT64_MAX;
         return;
     }
@@ -625,6 +633,8 @@ void W0::fgen_ui_session_start() {
     uiScans_ = 0;
     uiScansFrame_ = UINT64_MAX;
     uiTexSeen_.clear();
+    uiShaders_.clear();
+    uiShadersSaid_ = 0;
     uiHudDraw_ = uiGridTaken_ = false;
     for (int e = 0; e < 2; ++e)
         uiDrawnFrame_[e] = uiClearedFrame_[e] = UINT64_MAX;
@@ -704,8 +714,7 @@ bool W0::fgen_ui_reads_target(ID3D11DeviceContext* context, ID3D11PixelShader* p
 
 // At an eye's scene end: until the HUD is known, its last scene draw's pixel shader is the next frames' candidate.
 void W0::fgen_ui_scene_end(int e) {
-    if (uiLive_ && !uiPs_)
-        uiCandidate_ = uiLastPs_[e];
+    if (uiLive_ && !uiTex_) uiCandidate_ = uiLastPs_[e];
 }
 
 // Before a scene draw (on_draw, before W1 binds its twins): the HUD's draw marked for its redraw. One PSGetShader and a
@@ -722,8 +731,29 @@ void W0::fgen_ui_draw(ID3D11DeviceContext* context) {
     context->PSGetShader(&ps, nullptr, nullptr);
     uiLastPs_[e] = ps;
     bool hud = false;
-    if (ps && uiPs_) {
-        hud = ps == uiPs_ && fgen_ui_reads_target(context, ps, false);
+    if (ps && uiTex_) {
+        // 0.9.11: any number of HUD shaders: a shader's first draw here decides whether it reads the learned UI target
+        // (one PSGetShaderResources a shader), a HUD shader's every draw checks it does (its draws only).
+        const int known = uiShaders_.find(ps);
+        if (known != 0) {
+            hud = fgen_ui_reads_target(context, ps, false);
+            if (known < 0) {
+                uiShaders_.learn(ps, hud);
+                if (hud && uiShaders_.huds > uiShadersSaid_ && uiShadersSaid_ < 8) {
+                    uiShadersSaid_ = uiShaders_.huds;
+                    const PsInfo& info = ps_info(ps);
+                    fgen_log(printf_string(
+                        "ac framegen (session %u, frame %llu): UI mask: HUD shader %llu found (%s, eye %d): its draws "
+                        "reading the UI target drawn into the mask too",
+                        sessions_, static_cast<unsigned long long>(current_),
+                        static_cast<unsigned long long>(uiShaders_.huds),
+                        info.identified
+                            ? printf_string("hash:%016llx", static_cast<unsigned long long>(info.hash)).c_str()
+                            : "no hash",
+                        e));
+                }
+            }
+        }
     } else if (ps && ps == uiCandidate_) {
         if (uiScansFrame_ != current_) {
             uiScansFrame_ = current_;
@@ -732,6 +762,7 @@ void W0::fgen_ui_draw(ID3D11DeviceContext* context) {
         if (uiScans_ < kUiScansMax) {
             ++uiScans_;
             hud = fgen_ui_reads_target(context, ps, true);
+            if (hud) uiShaders_.learn(ps, true);
             if (hud && !fgenDraw_.ui_tools(device_)) {
                 uiLive_ = false;
                 hud = false;
@@ -973,8 +1004,7 @@ void W0::fgen_ui_read(ID3D11DeviceContext* context) {
 // qvfr_ui_mask, right after w2_atlas on the same thread: each eye's coverage of this frame into the mask's regions of its
 // views (its eye and its focus view), 1 - coverage; an eye whose HUD wasn't drawn this frame left at 1 (no UI), counted.
 void* W0::fgen_ui_mask() {
-    if (!uiLive_ || !uiPs_ || uiAtlasAt_ != current_ || !deferred_ || !w2_on_render_thread())
-        return nullptr;
+    if (!uiLive_ || !uiTex_ || uiAtlasAt_ != current_ || !deferred_ || !w2_on_render_thread()) return nullptr;
     bool have[2];
     int missing = -1;
     for (int v = 0; v < 2; ++v) {

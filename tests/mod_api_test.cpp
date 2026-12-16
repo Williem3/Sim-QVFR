@@ -1570,7 +1570,7 @@ void ac_mod_loads() {
         return std::string(std::istreambuf_iterator<char>(in), {});
     };
     const std::string manifest = read_text(folder + L"\\mod.json");
-    check(manifest.find("\"id\": \"ac\"") != std::string::npos && manifest.find("\"games\": [{ \"id\": \"ac\" }]") != std::string::npos &&
+    check(manifest.find("\"id\": \"ac\"") != std::string::npos && manifest.find("\"games\": [{ \"id\": \"ac\", \"features\": { \"upscaler\": true } }]") != std::string::npos &&
               manifest.find("\"dll\": \"sim-qvfr-ac.dll\"") != std::string::npos,
           "its mod.json beside it: id ac, its DLL, the game ac");
     // 0.9.0: the player's page alone (the focus box's switch); the stage switches, the probe and the checks are ini-only.

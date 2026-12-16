@@ -420,6 +420,10 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
         w5_redraw(static_cast<ID3D11DeviceContext*>(c), call);
     if (uiHudDraw_)  // 0.9.9: the HUD's draw again into the UI mask's coverage
         fgen_ui_redraw(static_cast<ID3D11DeviceContext*>(c), call);
+    if (upStarted_)  // 0.9.11: the eye's resolve through the upscaler, before the post's next draw reads it
+        up_post_draw(static_cast<ID3D11DeviceContext*>(c));
+    if (carsFrame_)  // 0.9.11: the cars census (ac_fg_probe, log only)
+        cars_draw(static_cast<ID3D11DeviceContext*>(c), call);
     if (!w4Settings_.on || !w2Settings_.on || !device_ || !w4Live_.load(std::memory_order_relaxed))
         return;
     if (tracker_.phase() != Phase::Post)
@@ -782,8 +786,11 @@ bool W0::w4_probe(ID3D11DeviceContext* context, int which, const SqvfrDrawCall* 
 bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* in, W4Img& out, int probe) {
     const W4RoleFacts f = w4_role_facts(role);
     const bool box = role == W4Role::Resolve && p.box;
+    // 0.9.11: the resolve's image in its typed format when the upscaler reads it (the service takes typed colour only).
+    const DXGI_FORMAT texFormat =
+        role == W4Role::Resolve && w4TypedResolve_ && p.rtvFormat != DXGI_FORMAT_UNKNOWN ? p.rtvFormat : p.targetFormat;
     if (!p.seen || (!p.ps && !box) || (role == W4Role::Resolve && !p.twin && !box) || p.inputSlot < 0 ||
-        !w4_image(out, geo.w, geo.h, p.targetFormat, p.rtvFormat))
+        !w4_image(out, geo.w, geo.h, texFormat, p.rtvFormat))
         return false;
     if (box) {
         // The game's ResolveSubresource as W4's box average over the focus view (W0 resolved the eye's part alike).
@@ -917,9 +924,31 @@ void W0::w4_after_tone(ID3D11DeviceContext* context, int e, const SqvfrDrawCall*
     }
     bool ok = true;
     W4Img* in = nullptr;
+    // 0.9.11: with the upscaler on for this eye's focus view, its resolve replayed at the render size (the room's region
+    // drawn), run now and upscaled into upFocusOut_ at the focus view's size, which the rest of the replay reads.
+    const bool up = up_focus_wanted(e);
     for (int r = 0; r <= static_cast<int>(W4Role::Tone) && ok; ++r) {
         if (!w4Pass_[r].seen)
             continue;
+        if (up && r == static_cast<int>(W4Role::Resolve)) {
+            const W4Pass& p = w4Pass_[r];
+            W4Geometry rg = geo;
+            rg.w = static_cast<uint32_t>(g.fv.w);
+            rg.h = static_cast<uint32_t>(g.fv.h);
+            w4TypedResolve_ = true;
+            ok = w4_replay(W4Role::Resolve, p, rg, nullptr, w4Img_[r], -1);
+            w4TypedResolve_ = false;
+            ID3D11CommandList* list = nullptr;
+            ok = ok && SUCCEEDED(deferred_->FinishCommandList(FALSE, &list)) && list;
+            if (ok) {
+                context->ExecuteCommandList(list, TRUE);
+                list->Release();
+            }
+            ok = ok && w4_image(upFocusOut_, geo.w, geo.h, p.targetFormat, p.rtvFormat) &&
+                 up_focus_evaluate(context, e, w4Img_[r], upFocusOut_, geo.w, geo.h);
+            in = &upFocusOut_;
+            continue;
+        }
         ok = w4_replay(static_cast<W4Role>(r), w4Pass_[r], geo, in, w4Img_[r], r == static_cast<int>(W4Role::Tone) ? 0 : -1);
         in = &w4Img_[r];
     }

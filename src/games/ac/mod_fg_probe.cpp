@@ -263,6 +263,7 @@ void W0::on_update(void* resource, const void* box, const void* data) {
 void W0::on_unmap(void* resource) {
     if (!fgOn_ || !resource)
         return;
+    if (carsFrame_) cars_map(resource);  // (0.9.11: the cars census counts each buffer's Maps on its frames)
     const auto it = fgBufs_.find(resource);
     if (it != fgBufs_.end()) {
         if (it->second.bytes == kObjectBytes)

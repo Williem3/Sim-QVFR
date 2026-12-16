@@ -1,0 +1,383 @@
+// Assetto Corsa's mod 0.9.11, the upscaler's pure parts (src/games/ac/mod_upscale_logic.h), the UI mask's HUD shaders
+// (mod_fgen_logic.h FgenUiShaders) and the cars census (mod_cars_logic.h), each check with a control that must fail:
+//  - the focus view's jitter: a known jitter sequence (Halton, eight phases) through each eye's projection and the twins'
+//    remap shifted by up_focus_remap: every view's drawn offset (simulated through the clip maths, both eyes with their
+//    own remaps, both focus views) equals the jitter handed to the service, in sign and size; the unshifted remap
+//    (control) gives the eye's jitter times the focus density instead;
+//  - the vectors' postProjection: the eye's jitter taken out of a jittered projection, and a focus view's remap after
+//    it plus the service's own clip shift, reproduce the clip as drawn;
+//  - render sizes (even, at most the output, scale 1 the output), the reset rule, the switch rule;
+//  - the gates' logic with their controls (dlss-inputs and its flipped sign, dlss-steady and its negated jitter);
+//  - two HUD shaders alternating: both found every frame;
+//  - the cars census: two cars of one model sharing vertex buffers (ambiguous), parts drawn in another order the next
+//    frame (the mesh follows them, the order doesn't), the player's car told from another by distance and speed.
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "games/ac/mod_cars_logic.h"
+#include "games/ac/mod_fgen_logic.h"
+#include "games/ac/mod_jitter_logic.h"
+#include "games/ac/mod_upscale_logic.h"
+#include "games/ac/mod_w2_logic.h"
+#include "test_util.h"
+
+using namespace acmod;
+
+namespace {
+
+// The owner's sizes (session-20261216): the eye 2595x2084, the focus view 1298x1042 over a box of a quarter of each axis.
+constexpr uint32_t W = 2595, H = 2084, FW = 1298, FH = 1042;
+const float kEyeTan[2][4] = {{-1.30f, 0.98f, 1.10f, -1.22f}, {-0.98f, 1.30f, 1.10f, -1.22f}};
+
+// A clip point (x, y, w) of the eye's unjittered projection; the jittered one adds (cx w, cy w).
+struct Clip {
+    double x, y, w;
+};
+
+// The focus view's pixel position of a clip point through remap abcd (x' = a x + b w, y' = c y + d w) over rw x rh.
+void focus_px(const float (&r)[4], const Clip& c, uint32_t rw, uint32_t rh, double& px, double& py) {
+    const double x = r[0] * c.x + r[1] * c.w, y = r[2] * c.y + r[3] * c.w;
+    px = (x / c.w + 1) * rw / 2;
+    py = (1 - y / c.w) * rh / 2;
+}
+
+void focus_jitter() {
+    double worst = 0, worstControl = 1e9, ratio = 0;
+    int judged = 0;
+    for (int eye = 0; eye < 2; ++eye) {
+        // The box a quarter of the eye's tangents, off-centre for eye 1 (the gaze), as W2 makes it.
+        float focus[4];
+        w2_focus_tan(kEyeTan[eye], eye ? 0.12f : -0.05f, eye ? -0.08f : 0.02f, 0.25, 0.25, focus);
+        const W2Rect f = w2_on_eye(kEyeTan[eye], focus, static_cast<float>(W), static_cast<float>(H));
+        float remap0[4];
+        w2_remap({0, 0, static_cast<float>(W), static_cast<float>(H)}, f, remap0);
+        ratio = FW / f.w;
+        for (int scaleStep = 0; scaleStep < 2; ++scaleStep) {
+            // DLAA (the focus view's size) and Performance (half: drawn smaller, even).
+            const uint32_t rw = scaleStep ? up_render_size(FW, 0.5) : FW, rh = scaleStep ? up_render_size(FH, 0.5) : FH;
+            for (int p = 0; p < kJitterPhases; ++p) {
+                double jx, jy, fx, fy;
+                jitter_phase(p, jx, jy);
+                jitter_phase(p + 3, fx, fy);  // (the focus view's own phase: another point of the sequence)
+                double cx, cy;
+                up_clip_shift(static_cast<float>(jx), static_cast<float>(jy), W, H, cx, cy);
+                float remap[4];
+                up_focus_remap(remap0, cx, cy, static_cast<float>(fx), static_cast<float>(fy), rw, rh, remap);
+                for (const Clip c : {Clip{0.3, -0.2, 1.4}, Clip{-0.7, 0.5, 0.6}, Clip{0.05, 0.9, 12.0}}) {
+                    const Clip drawn = {c.x + cx * c.w, c.y + cy * c.w, c.w};
+                    double ux, uy, dx, dy, kx, ky;
+                    focus_px(remap0, c, rw, rh, ux, uy);      // unjittered
+                    focus_px(remap, drawn, rw, rh, dx, dy);   // as drawn
+                    focus_px(remap0, drawn, rw, rh, kx, ky);  // the control: the remap not shifted
+                    worst = std::fmax(worst, std::fmax(std::fabs(dx - ux - fx), std::fabs(dy - uy - fy)));
+                    if (std::fabs(fx - jx * rw / f.w) > 0.05 || std::fabs(fy - jy * rh / f.h) > 0.05)
+                        worstControl =
+                            std::fmin(worstControl, std::fmax(std::fabs(kx - ux - fx), std::fabs(ky - uy - fy)));
+                    ++judged;
+                }
+                // up_focus_drawn (the gate's) says the same from the remaps alone.
+                double gx, gy;
+                up_focus_drawn(remap, remap0, cx, cy, rw, rh, gx, gy);
+                worst = std::fmax(worst, std::fmax(std::fabs(gx - fx), std::fabs(gy - fy)));
+                // The eye's own drawn offset through the jittered FOV (jitter_tangents moves the picture by jx, jy).
+                double t[4], ox0, oy0, ox1, oy1;
+                const double et[4] = {kEyeTan[eye][0], kEyeTan[eye][1], kEyeTan[eye][2], kEyeTan[eye][3]};
+                up_tangents(kEyeTan[eye], jx, jy, W, H, t);
+                up_off_axis(et, ox0, oy0);
+                up_off_axis(t, ox1, oy1);
+                worst = std::fmax(worst,
+                                  std::fmax(std::fabs(-(ox1 - ox0) * W / 2 - jx), std::fabs((oy1 - oy0) * H / 2 - jy)));
+            }
+        }
+    }
+    char what[400];
+    std::snprintf(
+        what, sizeof(what),
+        "ac_dlss gate focus-jitter: views=4 phases=%d points=%d worst_px=%.2e (each view's drawn offset against "
+        "the jitter handed to the service; the eye's shift reaches the focus view %.4fx, the remap's offsets "
+        "take the difference) -> %s",
+        kJitterPhases, judged, worst, ratio, worst < 1e-3 ? "PASS" : "CHECK");
+    check(worst < 1e-3, what);
+    std::snprintf(what, sizeof(what),
+                  "ac_dlss gate focus-jitter control: the remap not shifted: closest miss %.3f px -> %s", worstControl,
+                  worstControl > 0.05 ? "FAIL as it must" : "CHECK");
+    check(worstControl > 0.05, what);
+}
+
+// clip' = clip x M (row vector [x y z w]).
+void apply(const double (&m)[16], const double (&c)[4], double (&out)[4]) {
+    for (int j = 0; j < 4; ++j) out[j] = c[0] * m[j] + c[1] * m[4 + j] + c[2] * m[8 + j] + c[3] * m[12 + j];
+}
+
+void post_projection() {
+    const float remap0[4] = {3.99f, -0.42f, 4.0f, 0.37f};
+    const double cx = 2 * 0.31 / W, cy = -2 * -0.27 / H;
+    const float jfx = -0.21f, jfy = 0.44f;
+    float remap[4];
+    up_focus_remap(remap0, cx, cy, jfx, jfy, FW, FH, remap);
+    double worst = 0, control = 0;
+    for (const double z : {-0.7, -3.0, -40.0}) {
+        // The game's clip as drawn (its projection jittered: x += cx w, y += cy w).
+        const double w = -z, c0[4] = {0.2 * w, -0.4 * w, 0.9 * w, w};
+        const double drawn[4] = {c0[0] + cx * w, c0[1] + cy * w, c0[2], w};
+        // The eye: the helper's P x post (the jitter taken out) x its own shift S equals the drawn clip.
+        double post[16], un[4];
+        up_post_projection(cx, cy, nullptr, post);
+        apply(post, drawn, un);
+        worst = std::fmax(worst, std::fmax(std::fabs(un[0] - c0[0]), std::fabs(un[1] - c0[1])));
+        // The focus view: P x post (jitter out, the unshifted remap) then the service's shift of jf equals the shifted
+        // remap of the drawn clip.
+        double fpost[16], f[4];
+        up_post_projection(cx, cy, remap0, fpost);
+        apply(fpost, drawn, f);
+        double fcx, fcy;
+        up_clip_shift(jfx, jfy, FW, FH, fcx, fcy);
+        const double helper[2] = {f[0] + fcx * f[3], f[1] + fcy * f[3]};
+        const double shader[2] = {remap[0] * drawn[0] + remap[1] * drawn[3], remap[2] * drawn[1] + remap[3] * drawn[3]};
+        worst = std::fmax(worst, std::fmax(std::fabs(helper[0] - shader[0]), std::fabs(helper[1] - shader[1])));
+        // The control: the jittered projection handed as it is (no postProjection) is off by the eye's shift.
+        double rm[16], g[4];
+        up_remap_matrix(remap0, rm);
+        apply(rm, drawn, g);
+        control = std::fmax(control, std::fabs(g[0] + fcx * g[3] - shader[0]));
+    }
+    char what[300];
+    std::snprintf(
+        what, sizeof(what),
+        "postProjection: the eye's jitter taken out of cbCamera's jittered projection, the focus view's remap "
+        "after it and the service's shift reproduce the clip as drawn (worst %.2e); control (no un-jitter): off "
+        "by %.2e",
+        worst, control);
+    check(worst < 1e-5 && control > 1e-3, what);  // (the remap is floats: 1e-5 clip is 0.007 focus px)
+    double zero[16];
+    up_post_projection(0, 0, nullptr, zero);
+    bool allZero = true;
+    for (double x : zero) allZero = allZero && x == 0;
+    double plain[16], old[16];
+    up_post_projection(0, 0, remap0, plain);
+    fgen_post_projection(remap0, old);
+    bool same = true;
+    for (int i = 0; i < 16; ++i) same = same && plain[i] == old[i];
+    check(allZero && same,
+          "without jitter the postProjection is today's: all zero for an eye, the remap for a focus view");
+}
+
+void sizes_and_rules() {
+    bool even = true, within = true;
+    for (uint32_t out = 2; out < 3000; out += 7)
+        for (const double s : {0.5, 0.58, 0.667, 0.77, 0.999}) {
+            const uint32_t r = up_render_size(out, s);
+            even = even && (r % 2 == 0 || r <= 2);
+            within = within && r <= out && r >= 1;
+        }
+    check(even && within && up_render_size(1298, 1.0) == 1298 && up_render_size(1299, 1.0) == 1299 &&
+              up_render_size(1298, 0.5) == 650 && up_render_size(1042, 0.5) == 522,
+          "render sizes: even, at most the output; scale 1 the output itself (DLAA); 1298x1042 at 0.5 -> 650x522");
+    check(up_reset(UINT64_MAX, 5) && !up_reset(4, 5) && up_reset(3, 5), "reset: first, after a gap; not consecutive");
+    check(!up_reset(4, 5) == true && up_reset(4, 6), "reset control: a gap of one frame resets");
+    UpSwitch s;
+    UpSwitchTally t;
+    up_switch_step(s, t, 1, 1, 1.0, 10);
+    up_switch_step(s, t, 1, 2, 1.0, 20);  // DLSS -> FSR
+    up_switch_evaluated(s);
+    up_switch_step(s, t, 0, 0, 1.0, 30);  // off: nothing to wait for
+    up_switch_step(s, t, 1, 1, 0.5, 40);  // on again, never evaluated
+    up_switch_step(s, t, 1, 1, 0.5, 40 + kUpSwitchFrames + 1);
+    bool pass = false;
+    const std::string line = up_gate_switch(t, true, pass);
+    check(t.switches == 3 && t.failed == 1 && !pass, ("switches: counted, one never evaluated fails: " + line).c_str());
+}
+
+void gates() {
+    // dlss-inputs: samples measured where the jittered FOV puts them pass; the control (sign flipped) fails.
+    UpInputsGate g;
+    g.live = true;
+    g.fit = "world 90.0/500 cockpit 85.0/120";
+    g.fitPass = true;
+    g.frames = g.colourOk = g.depthOk = 100;
+    for (int p = 0; p < 16; ++p) {
+        double jx, jy;
+        jitter_phase(p, jx, jy);
+        UpFollowSample s;
+        std::copy(kEyeTan[p & 1], kEyeTan[p & 1] + 4, s.eyeTan);
+        s.jitter[0] = static_cast<float>(jx);
+        s.jitter[1] = static_cast<float>(jy);
+        s.w = W;
+        s.h = H;
+        double t[4];
+        up_tangents(s.eyeTan, jx, jy, W, H, t);
+        up_off_axis(t, s.measured[0], s.measured[1]);
+        // the focus view drawn through the shifted remap
+        float focus[4];
+        w2_focus_tan(s.eyeTan, 0, 0, 0.25, 0.25, focus);
+        const W2Rect f = w2_on_eye(s.eyeTan, focus, static_cast<float>(W), static_cast<float>(H));
+        w2_remap({0, 0, static_cast<float>(W), static_cast<float>(H)}, f, s.remap0);
+        double fx, fy, cx, cy;
+        jitter_phase(p + 5, fx, fy);
+        up_clip_shift(s.jitter[0], s.jitter[1], W, H, cx, cy);
+        up_focus_remap(s.remap0, cx, cy, static_cast<float>(fx), static_cast<float>(fy), FW, FH, s.remapDrawn);
+        s.focus = true;
+        s.focusJitter[0] = static_cast<float>(fx);
+        s.focusJitter[1] = static_cast<float>(fy);
+        s.rw = FW;
+        s.rh = FH;
+        up_follow_add(g.follow, s);
+    }
+    bool pass = false, ctl = false;
+    const std::string line = up_gate_inputs(g, pass), control = up_gate_inputs_control(g, ctl);
+    std::printf("    %s\n    %s\n", line.c_str(), control.c_str());
+    check(pass && g.follow.focusFollowed == g.follow.focusJudged, ("dlss-inputs PASS: " + line).c_str());
+    check(ctl, ("dlss-inputs control FAIL as it must: " + control).c_str());
+    // A game that drew the jitter flipped: CHECK.
+    UpInputsGate bad = g;
+    bad.follow = UpFollowTally();
+    for (int p = 0; p < 16; ++p) {
+        double jx, jy;
+        jitter_phase(p, jx, jy);
+        UpFollowSample s;
+        std::copy(kEyeTan[0], kEyeTan[0] + 4, s.eyeTan);
+        s.jitter[0] = static_cast<float>(jx);
+        s.jitter[1] = static_cast<float>(jy);
+        s.w = W;
+        s.h = H;
+        double t[4];
+        up_tangents(s.eyeTan, -jx, -jy, W, H, t);
+        up_off_axis(t, s.measured[0], s.measured[1]);
+        up_follow_add(bad.follow, s);
+    }
+    up_gate_inputs(bad, pass);
+    check(!pass, "dlss-inputs: a jitter drawn with the wrong sign is a CHECK");
+    // dlss-steady: the output steadier than the input passes; its control (negated jitter) as wobbly fails.
+    UpSteadyTally st, neg;
+    for (int i = 0; i < 400; ++i) {
+        const float shake = 0.02f * ((i % 7) - 3);
+        up_steady_add(st, {0.5f, 0.5f, 0.02f, 0.5f + shake, 0.5f + shake * 0.1f, 0.03f});
+        up_steady_add(neg, {0.5f, 0.5f, 0.02f, 0.5f + shake, 0.5f + shake * 1.5f, 0.03f});
+        up_steady_add(st, {0.5f, 0.5f, 0.5f, 0.9f, 0.1f, 0.5f});  // moving texels: not judged
+    }
+    up_gate_steady(st, true, pass);
+    bool failed = false;
+    const std::string sc = up_gate_steady_control(neg, true, failed);
+    check(pass && st.texels == 400, "dlss-steady PASS where the output is steadier; moving texels left out");
+    check(failed, ("dlss-steady control FAIL as it must: " + sc).c_str());
+    // dlaa / focus / fsr lines.
+    UpEvalTally t[4];
+    t[0].evals = t[1].evals = 100;
+    t[2].evals = 50;
+    t[2].refused = 3;
+    std::string why;
+    up_gate_dlaa(t, 0.8, 4, true, "", pass);
+    check(pass, "dlaa: evaluations, none failed: PASS");
+    t[1].failed = 1;
+    up_gate_dlaa(t, 0.8, 4, true, "", pass);
+    check(!pass, "dlaa control: a failed evaluation is a CHECK");
+    const std::string fsr = up_gate_fsr(t, true, pass);
+    check(!pass && fsr.find("FSR never chosen this session") != std::string::npos, ("fsr: " + fsr).c_str());
+}
+
+void hud_shaders() {
+    FgenUiShaders s;
+    int a = 0x10, b = 0x20, other = 0x30;
+    const void* A = &a;
+    const void* B = &b;
+    const void* O = &other;
+    // The learned shader (A) and, from frame 3 on, B too; they alternate as the pass's last draw.
+    uint64_t found[2] = {};
+    for (int frame = 0; frame < 20; ++frame) {
+        for (const void* ps : {O, frame % 2 ? B : A, frame >= 3 ? (frame % 2 ? A : B) : O}) {
+            const bool readsUi = ps != O;
+            int k = s.find(ps);
+            if (k < 0) {
+                s.learn(ps, readsUi);
+                k = readsUi ? 1 : 0;
+            }
+            if (k == 1 && readsUi) ++found[ps == A ? 0 : 1];
+        }
+    }
+    check(found[0] == 19 && found[1] == 18 && s.huds == 2 && s.find(O) == 0,
+          "two HUD shaders alternating: both found every frame they draw, the other shader not");
+    // The control: 0.9.9's single learned shader finds B's draws never.
+    uint64_t single = 0;
+    for (int frame = 0; frame < 20; ++frame) single += frame % 2 ? 0 : 1;
+    check(single < 20, "control: one learned shader misses the frames it isn't the one drawn");
+    float box[6] = {kFgenBoxDefault[0], kFgenBoxDefault[1], kFgenBoxDefault[2],
+                    kFgenBoxDefault[3], kFgenBoxDefault[4], kFgenBoxDefault[5]};
+    FgenMap m;
+    const std::string head = fgen_map_lines(m, box, false, 1).front();
+    check(kFgenBoxDefault[0] == 1.45f && kFgenBoxDefault[1] == 1.45f && kFgenBoxDefault[4] == 1.5f &&
+              head.find("left 1.45 right 1.45") != std::string::npos &&
+              head.find("0.9.11 changed it: left and right 1.45 m, were 0.90") != std::string::npos,
+          ("the head box default 1.45 m to either side, said in the map's header: " + head).c_str());
+}
+
+CarsDraw car_draw(uintptr_t vb, uintptr_t ib, uint32_t count, uint32_t start, uintptr_t object, uint32_t maps,
+                  bool car) {
+    CarsDraw d;
+    d.vb = vb;
+    d.ib = ib;
+    d.count = count;
+    d.start = start;
+    d.object = object;
+    d.objectMaps = maps;
+    d.cbs.push_back({0, 0, kCarsCameraBytes, 0x100, 0});
+    d.cbs.push_back({0, 1, kCarsObjectBytes, object, maps});
+    if (car) d.cbs.push_back({0, 5, 512, 0x500, maps});  // a car's own buffer (512 bytes: several matrices fit)
+    return d;
+}
+
+void cars() {
+    // Frame N: scenery (20 draws), the player's car (3 parts), two cars of one model sharing their buffers (3 parts each).
+    std::vector<CarsDraw> a, b;
+    uint32_t maps = 0;
+    for (int i = 0; i < 20; ++i) a.push_back(car_draw(0x1000 + i, 0x2000 + i, 300, 0, 0x80, ++maps, false));
+    for (int p = 0; p < 3; ++p)
+        a.push_back(car_draw(0x3000, 0x4000, 5000 + p, p * 6000, 0x80, ++maps, true));  // the player's car
+    for (int c = 0; c < 2; ++c)
+        for (int p = 0; p < 3; ++p)
+            a.push_back(car_draw(0x5000, 0x6000, 4000 + p, p * 5000, 0x80, ++maps, true));  // one model, two cars
+    // Frame N + 1: the same, the shared model's parts drawn in another order.
+    for (int i = 0; i < 20; ++i) b.push_back(car_draw(0x1000 + i, 0x2000 + i, 300, 0, 0x80, ++maps, false));
+    for (int p = 0; p < 3; ++p) b.push_back(car_draw(0x3000, 0x4000, 5000 + p, p * 6000, 0x80, ++maps, true));
+    for (int c = 0; c < 2; ++c)
+        for (int p = 2; p >= 0; --p) b.push_back(car_draw(0x5000, 0x6000, 4000 + p, p * 5000, 0x80, ++maps, true));
+    const std::vector<CarsGroup> g = cars_groups(a, CarsId::Mesh);
+    uint64_t carGroups = 0, rewrites = 0;
+    for (const CarsGroup& x : g) {
+        carGroups += x.car;
+        rewrites += x.rewrites;
+    }
+    check(g.size() == 26 && carGroups == 6 && rewrites == 3,
+          "cars: groups by mesh (20 scenery, 3 player parts, 3 shared-model parts), the shared ones' buffer rewritten "
+          "between their two cars' draws");
+    const CarsFollow mesh = cars_follow(a, b, CarsId::Mesh, true), order = cars_follow(a, b, CarsId::Order, true);
+    check(mesh.found == 3 && mesh.ambiguous == 3 && mesh.lost == 0,
+          "cars follow by mesh: the player's parts found, the shared model's ambiguous (two cars, one mesh)");
+    check(order.found < mesh.found + mesh.ambiguous && order.lost > 0,
+          "cars follow by order (control): parts drawn in another order are lost");
+    // The player's car moves with the camera; another car passes at 30 m/s; a sign stands still.
+    std::vector<CarsObject> objs = {{1, {10, 0, 0}, {10, 1, 0.5f}, false}, {1, {11, 0, 0}, {11, 1, 0.5f}, true},
+                                    {2, {40, 0, 0}, {10, 1, 0.5f}, false}, {2, {40.5f, 0, 0}, {11, 1, 0.5f}, true},
+                                    {3, {50, 0, 5}, {10, 1, 0.5f}, false}, {3, {50, 0, 5}, {11, 1, 0.5f}, true}};
+    const std::vector<CarsSpeed> sp = cars_speeds(objs, 1.0 / 60);
+    check(sp.size() == 3 && sp[0].own && !sp[1].own && std::fabs(sp[1].speed - 30) < 0.01 && sp[2].speed < 0.01 &&
+              std::fabs(sp[0].speed - 60) < 0.01 && sp[0].relSpeed < 0.01,
+          "cars speeds: the player's car (1.1 m, moving with the camera), another at 30 m/s, a still object");
+    bool second = false;
+    check(cars_census_frame(900, second) == 0 && !second && cars_census_frame(1801, second) == 1 && second &&
+              cars_census_frame(1000, second) < 0,
+          "cars census frames: 900/901, 1800/1801, ...; none between");
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN() {
+    focus_jitter();
+    post_projection();
+    sizes_and_rules();
+    gates();
+    hud_shaders();
+    cars();
+    return test_result();
+}

@@ -54,8 +54,38 @@ void W0::jitter_session_end() {
 }
 
 void W0::jitter_views(SqvfrView* views, uint32_t count) {
-    if (!jitterOn_ || !views || count < 2)
+    if (!views || count < 2) return;
+    // 0.9.11: the upscaler's jitter (the service's for views 0 and 1 at the eye's size), the same for every locate of a
+    // frame (OpenComposite locates twice); the probe stays out of it while the upscaler jitters.
+    if (upJitterLive_.load(std::memory_order_acquire)) {
+        const uint64_t frame = frame_.load(std::memory_order_acquire);
+        const uint32_t w = offeredW_.load(), h = offeredH_.load();
+        std::lock_guard<std::mutex> guard(upMutex_);
+        if (upLocate_.frame != frame || upLocate_.w != w || upLocate_.h != h) {
+            upLocate_.frame = frame;
+            upLocate_.w = w;
+            upLocate_.h = h;
+            for (int v = 0; v < 2; ++v) {
+                SqvfrUpscaleJitter j = sqvfr::sized<SqvfrUpscaleJitter>();
+                j.view = v;
+                j.renderWidth = j.outputWidth = w;
+                j.renderHeight = j.outputHeight = h;
+                upLocate_.on[v] = sqvfr::upscale_jitter(host_, j);
+                upLocate_.j[v][0] = upLocate_.on[v] ? j.jitter[0] : 0.0f;
+                upLocate_.j[v][1] = upLocate_.on[v] ? j.jitter[1] : 0.0f;
+            }
+        }
+        for (uint32_t v = 0; v < 2; ++v) {
+            if (!upLocate_.on[v] || !w || !h) continue;
+            const float t[4] = {std::tan(views[v].fov[0]), std::tan(views[v].fov[1]), std::tan(views[v].fov[2]),
+                                std::tan(views[v].fov[3])};
+            double moved[4];
+            up_tangents(t, upLocate_.j[v][0], upLocate_.j[v][1], w, h, moved);
+            for (int i = 0; i < 4; ++i) views[v].fov[i] = static_cast<float>(std::atan(moved[i]));
+        }
         return;
+    }
+    if (!jitterOn_) return;
     const uint64_t frame = frame_.load(std::memory_order_acquire);
     const bool active = jitterActive_.load(std::memory_order_acquire);
     const uint32_t w = offeredW_.load(), h = offeredH_.load();
@@ -104,6 +134,18 @@ void W0::jitter_views(SqvfrView* views, uint32_t count) {
 void W0::jitter_frame_begin(ID3D11DeviceContext* context) {
     if (!jitterOn_)
         return;
+    if (upJitterLive_.load() && !upProbeSaid_) {
+        upProbeSaid_ = true;
+        log(printf_string(
+            "ac probe: jitter: not run this session (session %u): the upscaler jitters the views (ac_upscale "
+            "1); its dlss-inputs gate measures the same thing",
+            sessions_));
+    }
+    if (upJitterLive_.load()) {
+        jitterActive_.store(false);
+        jitterDone_ = true;
+        return;
+    }
     jitterTaken_[0] = jitterTaken_[1] = false;
     const uint64_t scene = counts_.sceneFrames + 1;
     const bool in = !jitterDone_ && scene >= jitterFrom_ && scene < jitterFrom_ + kJitterFrames && !quiet_;

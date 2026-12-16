@@ -23,6 +23,8 @@
 //    box and atlas follow from the cropped eye and the launch's layout, its boxes kept inside the cropped view. The
 //    game takes its projection once per start, so with peripheryNextStart the layer holds the launch's crop until the
 //    next race (live_ini.cpp crop_held), the headset menu and the launcher say so.
+//  - upscalerService (mod 0.9.11): the mod hands its four views to the core's upscaler service (developer key
+//    ac_upscale): the launcher's DLSS / FSR card and the headset menu's page offer the service's controls.
 // Not multiView (the layer's room beside each eye, LMU's layout: the mod's own room replaces it), nativeQuadViews (the
 // runtime's composition, untried with this mod), eyeOff, focusMask, showcase or gpuRegulator (each needs the mod's
 // passes to change), nor the features tied to another game's code.
@@ -44,8 +46,14 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     L"system\\x64\\openvr_api.dll",
     // features (above): the helmet, live resolution (the focus; the periphery at the next race), the FOV crop (at the
     // next race), sharpening (with colour correction), the Rendering card's multi-view.
-    {.helmet = true, .liveResolution = true, .fovCrop = true, .objectDetail = false, .sharpening = true,
-     .multiViewSwitch = true, .peripheryNextStart = true},
+    {.helmet = true,
+     .liveResolution = true,
+     .fovCrop = true,
+     .objectDetail = false,
+     .sharpening = true,
+     .multiViewSwitch = true,
+     .peripheryNextStart = true,
+     .upscalerService = true},
     nullptr,  // builds: none pinned (anyBuild)
     0,
     false,    // earlyLoad

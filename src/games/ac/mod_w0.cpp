@@ -288,6 +288,8 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     mask_session_start();
     fg_session_start();
     fgen_session_start();
+    up_session_start();  // (0.9.11: after frame generation's: it shares its depth copy and cbCamera copies)
+    cars_session_start();
     jitter_session_start();
     w1_session_start();
     w2_session_start();
@@ -306,6 +308,7 @@ void W0::clear_ps_cache() {
     }
     psInfo_.clear();
     psLast_.forget();
+    uiShaders_.clear();  // (0.9.11: the HUD shaders by address: a new shader may sit at one now)
 }
 
 void W0::clear_vs_cache() {
@@ -331,7 +334,9 @@ void W0::detach() {
     cost_release();
     mask_session_end();
     fg_session_end();
+    up_session_end();  // (before frame generation's: its textures are let go there)
     fgen_session_end();
+    cars_session_end();
     jitter_session_end();
     w1_session_end();  // (no D3D11 call: detach may run off the render thread)
     w2_session_end();
@@ -507,11 +512,13 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
         collect_results(context);
     }
     w1_frame_begin(context);
+    up_frame_begin(context);  // (0.9.11: before W2's box: a focus view drawn smaller is W2's viewport)
     w2_frame_begin(context);
     cost_begin_frame(context);
     mask_collect(context);
     fg_frame_begin(context);
     fgen_frame_begin(context);
+    cars_frame_begin(context);
     jitter_frame_begin(context);
     // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
     marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
@@ -1101,6 +1108,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
             w1_views_off(context);
             cost_scene_end(context);
             w1_scene_end(context);
+            up_hw_resolve(context, tracker_.eye());  // (0.9.11: after a ResolveSubresource, the depth complete now)
         }
         w2_pass_start();
         // The eyes' scene passes keep the game's own viewport: the whole eye at 0,0.
@@ -1119,7 +1127,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
         }
     }
     w2_census_draw();
-    if (fgenLive_ && boundKind_ == BindKind::Scene)  // (0.9.8: cbCamera copied at each eye's first scene draw)
+    if ((fgenLive_ || upLive_) && boundKind_ == BindKind::Scene)  // (0.9.8: cbCamera at each eye's first scene draw)
         fgen_scene_draw(context);
     if (cameraWanted_ && boundKind_ == BindKind::Scene && tracker_.eye() == 0) {  // cbCamera bound at eye 0's first draw
         cameraWanted_ = false;
@@ -1174,6 +1182,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
     counts_.checkMs += ms;
     sinceSummary_.checkMs += ms;
     w1_before(context, entry);  // (timed on its own)
+    carsDoubled_ = w1Draw_;     // (0.9.11: the cars census: this draw doubled into the focus view)
 }
 
 void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
@@ -2014,8 +2023,15 @@ bool W0::on_resolve_replace(void* c, void* dstRes, uint32_t dstSub, void* srcRes
                                             format_name(format).c_str())
                             : why;
             // W4 (0.8.0): the eye's scene colour resolved by the game itself: its post's resolve this frame.
-            if (replaced && srcRes == sceneResource_ && dst.samples == 1)
+            if (replaced && srcRes == sceneResource_ && dst.samples == 1) {
                 w4_note_resolve(dstRes, format);
+                const int e = tracker_.eye();
+                if (upStarted_ && (e == 0 || e == 1)) {  // (0.9.11: evaluated at the post's first draw)
+                    upHwTarget_[e] = dstRes;
+                    upHwFrame_[e] = current_;
+                    upHwFormat_[e] = static_cast<DXGI_FORMAT>(format);
+                }
+            }
         }
         copy_seen("ResolveSubresource", src, dst, plan, replaced, note);
     }

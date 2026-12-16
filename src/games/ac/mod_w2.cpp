@@ -717,11 +717,15 @@ void W0::w2_take_box(bool again) {
         w2_focus_tan(g.eyeTan, centre[g.view][0], centre[g.view][1], fx, fy, g.focusTan);
         g.f = w2_on_eye(g.eyeTan, g.focusTan, static_cast<float>(W), static_cast<float>(H));
         g.fv = fv;
+        // 0.9.11: a focus view the upscaler enlarges is drawn at its render size in the same place (even sizes).
+        if (upFocusScale_[e] < 1)
+            g.fv = w2_focus_viewport(W, up_render_size(fw, upFocusScale_[e]), up_render_size(fh, upFocusScale_[e]));
         const W2Rect full = {0, 0, static_cast<float>(W), static_cast<float>(H)};
         if (!w2_remap(full, g.f, g.remap))
             continue;
+        std::memcpy(g.remap0, g.remap, sizeof(g.remap0));
         sqvfr::MultiViewPixelRemap r;
-        const float vp[4] = {fv.x, fv.y, fv.w, fv.h}, onEye[4] = {g.f.x, g.f.y, g.f.w, g.f.h};
+        const float vp[4] = {g.fv.x, g.fv.y, g.fv.w, g.fv.h}, onEye[4] = {g.f.x, g.f.y, g.f.w, g.f.h};
         sqvfr::multi_view_pixel_remap(r, 0, vp, onEye);
         static_assert(sizeof(r) == sizeof(g.pixel), "the pixel remap's four rows");
         std::memcpy(g.pixel, &r, sizeof(r));
@@ -905,6 +909,7 @@ void W0::w2_eye_start(ID3D11DeviceContext* context) {
         w3_eye_latency(e);
     if (e < 0 || e > 1 || !w2Frame_[e].valid || !w2_buffers())
         return;
+    up_eye_start(e);  // (0.9.11: the upscaler's jitter: the focus remap shifted to the focus view's own jitter)
     const W2Eye& g = w2Frame_[e];
     context->UpdateSubresource(w2RemapCb_, 0, nullptr, g.remap, 0, 0);
     context->UpdateSubresource(w2PixelCb_, 0, nullptr, g.pixel, 0, 0);
@@ -914,8 +919,9 @@ void W0::w2_eye_start(ID3D11DeviceContext* context) {
         const W2Rect full = {0, 0, static_cast<float>(offeredW_.load()), static_cast<float>(offeredH_.load())};
         const W2Rect onEye = w2_on_eye(g.eyeTan, g.focusTan, full.w, full.h);
         float back[4];
-        if (w2_remap(full, onEye, back) && std::fabs(back[0] - g.remap[0]) < 1e-4f && std::fabs(back[1] - g.remap[1]) < 1e-4f &&
-            std::fabs(back[2] - g.remap[2]) < 1e-4f && std::fabs(back[3] - g.remap[3]) < 1e-4f) {
+        if (w2_remap(full, onEye, back) && std::fabs(back[0] - g.remap0[0]) < 1e-4f &&
+            std::fabs(back[1] - g.remap0[1]) < 1e-4f && std::fabs(back[2] - g.remap0[2]) < 1e-4f &&
+            std::fabs(back[3] - g.remap0[3]) < 1e-4f) {
             std::memcpy(w3Drawn_[e], g.focusTan, sizeof(w3Drawn_[e]));
             w3DrawnValid_[e] = true;
         } else {
@@ -947,6 +953,13 @@ bool W0::w2_draw(ID3D11DeviceContext* context, const float (&vp)[6], D3D11_VIEWP
         float abcd[4];
         if (!w2_remap({vp[0], vp[1], vp[2], vp[3]}, g.f, abcd))
             return false;
+        // 0.9.11: the upscaler's jitter: this remap's own scale takes the eye's clip shift (mod_upscale_logic.h).
+        const int fv = 2 + (g.view & 1);
+        if (upStarted_ && upView_[fv].frame == current_) {
+            const float plain[4] = {abcd[0], abcd[1], abcd[2], abcd[3]};
+            up_focus_remap(plain, upView_[fv].clip[0], upView_[fv].clip[1], upView_[fv].j[0], upView_[fv].j[1],
+                           upView_[fv].rw, upView_[fv].rh, abcd);
+        }
         context->UpdateSubresource(w2RemapDrawCb_, 0, nullptr, abcd, 0, 0);
         remap = w2RemapDrawCb_;
         ++w2c_.otherViewportDraws;

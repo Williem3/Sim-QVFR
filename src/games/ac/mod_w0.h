@@ -101,6 +101,8 @@
 #include "mod_fgen_draw.h"
 #include "mod_fgen_logic.h"
 #include "mod_jitter_logic.h"
+#include "mod_upscale_logic.h"
+#include "mod_cars_logic.h"
 #include "mod_draw_memo.h"
 
 struct ID3D11Device;
@@ -262,7 +264,13 @@ public:
     // The hooks take draw_call_after for it (the launch's settings).
     bool fgen_ui_wanted() const { return fgenCaps_.load() && fgenSettings_.uiMask; }
 
-private:
+    // ---- 0.9.11: the upscaler service (mod_upscale.cpp, mod_upscale_logic.h; ac_upscale, ini only, off by default) ----
+    // The settings and what the core offers (sqvfr::upscale_offered, sqvfr::vectors_offered), after configure_w4.
+    void configure_upscale(const UpscaleSettings& s, bool offered, bool vectors);
+    // The hooks take draw_call_after for it (the launch's settings).
+    bool upscale_wanted() const { return upWanted_; }
+
+  private:
     struct PsInfo {
         bool seen = false;         // the service saw it made (kMultiViewShaderSeen)
         bool identified = false;   // carries kMultiViewShaderIdentity (its hash and facts below)
@@ -783,6 +791,7 @@ private:
         float eyeTan[4] = {}, focusTan[4] = {};
         W2Rect f, fv;
         float remap[4] = {1, 0, 1, 0};
+        float remap0[4] = {1, 0, 1, 0};  // 0.9.11: the remap before the upscaler's jitter shift (equal without it)
         float pixel[16] = {};  // sqvfr::MultiViewPixelRemap
         uint32_t fit[4] = {};
         bool fitOk = false;
@@ -1423,6 +1432,162 @@ private:
     std::vector<FgenUiRead> uiReads_;
     uint64_t uiStreak_ = 0;  // frames in a row with both eyes' HUD drawn into the mask
     bool uiOnSaid_ = false, uiLostSaid_ = false, uiStateSaid_ = false, uiFailSaid_ = false, uiReadFailSaid_ = false;
+    FgenUiShaders uiShaders_;  // 0.9.11: every HUD shader reading the learned UI target
+    uint64_t uiShadersSaid_ = 0;
+
+    // ---- 0.9.11: the upscaler service ----
+    // The jitter of the views as drawn and the vectors' postProjection (the eye's jitter taken out of cbCamera; a focus
+    // view's unshifted remap after it), for either purpose, from the records of the calls in the frame before.
+    void up_vectors_jitter(SqvfrVectorsView& in, int e, bool focus);
+    void up_vectors_done(const SqvfrVectorsView& in, int e, bool focus);
+    void up_session_start();
+    void up_session_end();
+    void up_frame_begin(ID3D11DeviceContext* context);
+    void up_eye_start(int e);                                 // w2_eye_start: the eye's jitter, its focus's remap
+    void up_scene_end(ID3D11DeviceContext* context, int e);   // the vectors (UPSCALER), after the depth copy
+    void up_post_draw(ID3D11DeviceContext* context);          // draw_call_after in a post: the eye's resolve
+    void up_hw_resolve(ID3D11DeviceContext* context, int e);  // the post's first draw after a ResolveSubresource
+    void up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT rtvFormat,
+                         const char* where);
+    // w4_after_tone: the focus view's resolve replayed (`colour`, at the render size) upscaled into `out` (the focus
+    // view's size); false: W4's replay as before.
+    bool up_focus_wanted(int e) const;
+    bool up_focus_evaluate(ID3D11DeviceContext* context, int e, W4Img& colour, W4Img& out, uint32_t fw, uint32_t fh);
+    bool up_tools();
+    bool up_grid(ID3D11DeviceContext* context, ID3D11Texture2D* colour, ID3D11ShaderResourceView* motion,
+                 ID3D11Texture2D*& staging, bool out);
+    void up_read(ID3D11DeviceContext* context);
+    void up_gate_lines();
+    void up_log(const std::string& line) const { fgen_log(line); }
+    std::string up_off_why() const;
+    UpscaleSettings upSettings_;
+    bool upWanted_ = false, upOffered_ = false, upVectors_ = false;
+    bool upLive_ = false, upStarted_ = false, upTried_ = false, upOffSaid_ = false, upProbeSaid_ = false;
+    std::string upOff_;
+    struct UpLocate {  // the locate thread's (under upMutex_)
+        uint64_t frame = UINT64_MAX;
+        bool on[2] = {};
+        float j[2][2] = {};
+        uint32_t w = 0, h = 0;
+    };
+    std::mutex upMutex_;
+    UpLocate upLocate_;
+    std::atomic<bool> upJitterLive_{false};  // the locate thread may jitter
+    struct UpView {
+        SqvfrUpscaleState st = {};
+        bool stOk = false;
+        bool jitterOn = false;
+        float j[2] = {};       // as drawn (pixels of the view's render size)
+        float handed[2] = {};  // as handed to the service (the selftest's window negates it)
+        double clip[2] = {};   // the eye's clip shift as drawn (the eyes; a focus view: its eye's)
+        uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
+        uint64_t frame = UINT64_MAX;     // the frame these were set for
+        uint64_t lastEval = UINT64_MAX;  // the last frame evaluated
+        uint64_t vectorsFrame = UINT64_MAX;
+        SqvfrVectorsOut out = {};
+        bool said = false;
+        std::string lastState;
+        uint64_t zero = 0;  // answers of 0 said
+    } upView_[4];
+    struct UpCall {  // a view and purpose's last call of the helper: its jitter's clip shift and unshifted remap
+        uint64_t frame = UINT64_MAX;
+        double clip[2] = {};
+        float remap0[4] = {1, 0, 1, 0};
+    } upCall_[2][4];
+    double upFocusScale_[2] = {1, 1};  // per tracker eye, this frame: its focus view drawn smaller (W2's viewport)
+    bool upEyeDone_[2] = {};
+    uint64_t upEyeFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    void* upHwTarget_[2] = {};
+    uint64_t upHwFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    DXGI_FORMAT upHwFormat_[2] = {};
+    uint64_t upDepthFrame_ = UINT64_MAX;  // the frame the mod's depth copy was made in (by eye: the last)
+    int upDepthEye_ = -1;
+    bool upInputsSaid_[4] = {};
+    std::string upInputsKey_[4];
+    W4Img upFocusOut_;
+    bool w4TypedResolve_ = false;           // w4_replay makes the resolve's image in its typed (RTV) format
+    ID3D11Texture2D* upEyeCopy_ = nullptr;  // a typeless eye target's typed copy (evaluated in place, copied back)
+    uint32_t upEyeCopyW_ = 0, upEyeCopyH_ = 0;
+    DXGI_FORMAT upEyeCopyFormat_ = DXGI_FORMAT_UNKNOWN;
+    bool upToolsTried_ = false, upToolsOk_ = false;
+    ID3D11PixelShader* upGridPs_ = nullptr;
+    ID3D11PixelShader* upStretchPs_ = nullptr;
+    ID3D11SamplerState* upSampler_ = nullptr;
+    ID3D11Buffer* upCb_ = nullptr;
+    ID3D11Texture2D* upGridTex_ = nullptr;
+    ID3D11RenderTargetView* upGridRtv_ = nullptr;
+    // The gates.
+    UpEvalTally upT_[4];
+    UpFocusModes upModes_;
+    UpSwitch upSw_[4];
+    UpSwitchTally upSwT_;
+    UpInputsGate upIn_;
+    UpSteadyTally upSteady_, upSteadyCtl_;
+    struct UpFollowRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        UpFollowSample s;
+    };
+    std::vector<UpFollowRead> upFollowReads_;
+    struct UpGridRead {
+        ID3D11Texture2D* in = nullptr;
+        ID3D11Texture2D* out = nullptr;
+        uint64_t frame = 0;
+        bool selftest = false;
+    };
+    std::vector<UpGridRead> upGridReads_;
+    std::vector<std::vector<float>> upGridPrev_;  // the frame before's grid (in, out, v) when its pair is pending
+    uint64_t upGridPrevFrame_ = UINT64_MAX;
+    bool upGridPrevSelftest_ = false;
+    struct UpTiming {
+        ID3D11Query* disjoint = nullptr;
+        ID3D11Query* ts[2] = {};
+        uint64_t frame = 0;
+        bool busy = false;
+    };
+    std::vector<UpTiming> upTimings_;
+    UpTiming* upTiming_ = nullptr;
+    double upMs_ = 0;
+    uint64_t upMsFrames_ = 0;
+    uint64_t upSessionFrames_ = 0;
+    bool upMipSaid_ = false;
+
+    // ---- 0.9.11: the cars census (mod_cars.cpp, mod_cars_logic.h; with ac_fg_probe=1, log only) ----
+    void cars_session_start();
+    void cars_session_end();
+    void cars_frame_begin(ID3D11DeviceContext* context);
+    void cars_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call);  // draw_call_after, a scene draw
+    void cars_map(void* resource);                                            // the game's Map/Unmap of a buffer
+    void cars_read(ID3D11DeviceContext* context);
+    CarsCensus cars_;
+    bool carsFrame_ = false;              // this frame is a census frame
+    bool carsDoubled_ = false;            // the draw in flight was doubled into the focus view (W1)
+    int carsFrameNo_ = -1;                // which (kCarsAt's index), its pair's second frame +100
+    std::vector<CarsDraw> carsDraws_[2];  // this census frame's scene draws, eye 0 and eye 1
+    std::vector<CarsDraw> carsFirst_;     // the pair's first frame's eye 0 draws
+    std::vector<uint64_t> carsCopyKeys_;  // the groups copied on the pair's first frame (the second copies the same)
+    int64_t carsQpc_[2] = {};             // the pair's frames' starts
+    uint64_t carsSceneFrame_ = 0;
+    struct CarsSeen {
+        std::vector<CarsObject> objects;
+        int frameNo = -1;
+        int pending = 0;
+    } carsSeen_;
+    void cars_lines(int frameNo, bool second);
+    std::unordered_map<const void*, uint32_t> carsMaps_;  // per buffer: Maps this frame (census frames only)
+    struct CarsCopy {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int frameNo = 0;
+        uint64_t group = 0;  // the group's identity it belongs to
+        uint32_t bytes = 0;
+    };
+    std::vector<CarsCopy> carsCopies_;
+    ID3D11Buffer* carsCam_ = nullptr;  // cbCamera's GPU copy on a census frame (eye 0)
+    ID3D11Buffer* carsCamStaging_ = nullptr;
+    uint64_t carsCamFrame_ = UINT64_MAX;
+    double carsCpuMs_ = 0;
+    uint64_t carsCpuFrames_ = 0;
 };
 
 }  // namespace acmod

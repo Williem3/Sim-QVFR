@@ -1,0 +1,485 @@
+// Assetto Corsa's mod, 0.9.11: its four views through the core's upscaler service (SqvfrHost::upscale_*), the pure parts
+// (tests/ac_dlss_test.cpp runs them alone). Built with the SDK alone.
+//
+// [mod_ac] ac_upscale (ini only, a developer's key, default 0): 1 hands the views to the service when the core offers it
+// and the player's [dlss] on=1. What the mod does, per frame:
+//  - the eyes' jitter from upscale_jitter (views 0, 1 at the eye's size), put into the located FOV at xrLocateViews
+//    (qvfr_jitter_views; the same for both of OpenComposite's locates of a frame): the game rebuilds its projection from
+//    it each frame (the jitter probe's run), so cbCamera's projection carries it;
+//  - each focus view is drawn through the twins' clip remap of its eye's (jittered) projection, so it inherits the eye's
+//    clip shift times the remap's scale. The service gives the focus view its own jitter in its own render pixels: the
+//    difference goes into the remap's offsets (b, d) for that frame (up_focus_remap), so the focus view's drawn offset is
+//    exactly the one handed to the service;
+//  - the vector helper (purpose UPSCALER) is handed cbCamera as drawn (jittered) and, as postProjection, the matrix that
+//    takes the eye's jitter back out (up_unjitter; for a focus view, that times its unshifted remap): the cameras it
+//    reconstructs are the unjittered ones, and its `jitter` field is the view's own;
+//  - the eye's colour is the eye's resolved scene (single-sample FP16, linear HDR, before the post), evaluated in place
+//    right after the game's resolve; a focus view's colour is W4's replay of that resolve over the focus view, at the
+//    render size, upscaled into W4's own image at the focus view's size before the rest of W4's replay reads it.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "mod_probe_logic.h"
+
+namespace acmod {
+
+struct UpscaleSettings {
+    bool on = false;        // [mod_ac] ac_upscale (ini only, default 0)
+    bool selftest = false;  // [mod_ac] ac_upscale_selftest (ini only, default 0): the steady gate's control window
+};
+inline UpscaleSettings upscale_settings(int on, int selftest) {
+    UpscaleSettings s;
+    s.on = on == 1;
+    s.selftest = selftest == 1;
+    return s;
+}
+
+// A focus view's render size for its output size at `scale` (the core's rounding, sqvfr::upscale_render_size), then made
+// even (up to the next even size where it fits, else down; at least 2, never above the output): the focus-layer rule that every size is even.
+inline uint32_t up_render_size(uint32_t output, double scale) {
+    if (!(scale > 0 && scale < 1)) return output;  // (DLAA: the view's own size, whatever it is)
+    const double r = static_cast<double>(output) * scale + 0.5;
+    uint32_t n = std::min(output, std::max<uint32_t>(1, static_cast<uint32_t>(r)));
+    if (n & 1u)
+        n = n + 1 <= output ? n + 1 : n - 1;  // (up to even where it fits: the service's own size is the nearer)
+    return std::max<uint32_t>(std::min<uint32_t>(2, output), n);
+}
+
+// The service's convention: a jitter (render pixels, x right, y down) of a w x h view as its clip shift.
+inline void up_clip_shift(float jx, float jy, uint32_t w, uint32_t h, double& cx, double& cy) {
+    cx = w ? 2.0 * jx / w : 0;
+    cy = h ? -2.0 * jy / h : 0;
+}
+
+// 4x4 row-major identity, and a * b (row vectors: clip x a x b).
+inline void up_identity(double (&m)[16]) {
+    for (int i = 0; i < 16; ++i) m[i] = (i % 5 == 0) ? 1.0 : 0.0;
+}
+inline void up_mul(const double (&a)[16], const double (&b)[16], double (&out)[16]) {
+    double r[16];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            double s = 0;
+            for (int k = 0; k < 4; ++k) s += a[i * 4 + k] * b[k * 4 + j];
+            r[i * 4 + j] = s;
+        }
+    std::memcpy(out, r, sizeof(r));
+}
+
+// The matrix after a projection drawn with clip shift (cx, cy) (clip x += cx w, y += cy w) that takes it back out: x' =
+// x - cx w, y' = y - cy w (row vectors: row 3, w's, holds -cx, -cy).
+inline void up_unjitter(double cx, double cy, double (&m)[16]) {
+    up_identity(m);
+    m[12] = -cx;
+    m[13] = -cy;
+}
+
+// The twins' remap (x' = a x + b w, y' = c y + d w) as a 4x4 after the projection (mod_fgen_logic.h's
+// fgen_post_projection, repeated: this header stands alone).
+inline void up_remap_matrix(const float (&abcd)[4], double (&m)[16]) {
+    for (double& x : m) x = 0;
+    m[0] = abcd[0];
+    m[12] = abcd[1];
+    m[5] = abcd[2];
+    m[13] = abcd[3];
+    m[10] = 1;
+    m[15] = 1;
+}
+
+// A view's postProjection for the helper: the eye's clip shift (cx, cy) taken out; a focus view's unshifted remap after
+// it (`remap0` null for an eye). With no shift and no remap: all zero (the helper reads that as identity, as before).
+inline void up_post_projection(double cx, double cy, const float* remap0, double (&m)[16]) {
+    if (cx == 0 && cy == 0) {
+        if (!remap0) {
+            for (double& x : m) x = 0;
+            return;
+        }
+        float r[4];
+        std::memcpy(r, remap0, sizeof(r));
+        up_remap_matrix(r, m);
+        return;
+    }
+    double u[16];
+    up_unjitter(cx, cy, u);
+    if (!remap0) {
+        std::memcpy(m, u, sizeof(u));
+        return;
+    }
+    float r[4];
+    std::memcpy(r, remap0, sizeof(r));
+    double rm[16];
+    up_remap_matrix(r, rm);
+    up_mul(u, rm, m);
+}
+
+// The focus view's remap for this frame: its eye drawn with clip shift (ecx, ecy), the focus view's own jitter (jfx, jfy)
+// in its render pixels over rw x rh. The eye's shift reaches the focus view as (a ecx, c ecy) in its clip; the offsets
+// get the difference to the clip shift the service's jitter means: the drawn shift is then exactly the service's.
+inline void up_focus_remap(const float (&remap0)[4], double ecx, double ecy, float jfx, float jfy, uint32_t rw,
+                           uint32_t rh, float (&out)[4]) {
+    double fcx = 0, fcy = 0;
+    up_clip_shift(jfx, jfy, rw, rh, fcx, fcy);
+    out[0] = remap0[0];
+    out[2] = remap0[2];
+    out[1] = static_cast<float>(remap0[1] + (fcx - remap0[0] * ecx));
+    out[3] = static_cast<float>(remap0[3] + (fcy - remap0[2] * ecy));
+}
+
+// The offset a focus view is drawn with (its render pixels, x right, y down), from the remap drawn, the unshifted one and
+// its eye's clip shift: what the twins actually do to it.
+inline void up_focus_drawn(const float (&drawn)[4], const float (&remap0)[4], double ecx, double ecy, uint32_t rw,
+                           uint32_t rh, double& px, double& py) {
+    const double sx = drawn[0] * ecx + (drawn[1] - remap0[1]);
+    const double sy = drawn[2] * ecy + (drawn[3] - remap0[3]);
+    px = sx * rw / 2.0;
+    py = -sy * rh / 2.0;
+}
+
+// The reset rule: the history goes on a view's first evaluation, after a frame without one (a gap), and at a session's
+// start (the counters cleared there).
+inline bool up_reset(uint64_t lastEvaluated, uint64_t frame) {
+    return lastEvaluated == UINT64_MAX || lastEvaluated + 1 != frame;
+}
+
+// ---- The jitter-follow check (the gate's dlss-inputs) ----
+//
+// The eye's projection read back from its cbCamera copy (its off-axis terms +72 x, +88 y as stored: the located FOV's
+// (R+L)/(R-L), (U+D)/(U-D), sign +1 as the jitter probe settled) against the located FOV moved by the jitter handed to
+// the service. The off-axis terms move by minus the clip shift. A focus view's drawn offset follows from the eye's
+// measured shift and the remap uploaded.
+
+// Tangents (left, right, up, down) moved so the picture shifts by (jx, jy) pixels of a w x h view.
+inline void up_tangents(const float (&in)[4], double jx, double jy, uint32_t w, uint32_t h, double (&out)[4]) {
+    const double dx = w ? -jx * (in[1] - in[0]) / w : 0, dy = h ? jy * (in[2] - in[3]) / h : 0;
+    out[0] = in[0] + dx;
+    out[1] = in[1] + dx;
+    out[2] = in[2] + dy;
+    out[3] = in[3] + dy;
+}
+inline void up_off_axis(const double (&t)[4], double& ox, double& oy) {
+    ox = t[1] != t[0] ? (t[1] + t[0]) / (t[1] - t[0]) : 0;
+    oy = t[2] != t[3] ? (t[2] + t[3]) / (t[2] - t[3]) : 0;
+}
+
+struct UpFollowSample {
+    float eyeTan[4] = {};     // the eye's located FOV unjittered (tangents)
+    float jitter[2] = {};     // the eye's jitter handed to the service (pixels)
+    uint32_t w = 0, h = 0;    // the eye's render size
+    double measured[2] = {};  // cbCamera +72, +88
+    bool focus = false;       // its focus view's too:
+    float remap0[4] = {}, remapDrawn[4] = {};
+    float focusJitter[2] = {};
+    uint32_t rw = 0, rh = 0;
+};
+
+struct UpFollowTally {
+    uint64_t judged = 0, followed = 0;  // eye samples
+    uint64_t focusJudged = 0, focusFollowed = 0;
+    uint64_t controlJudged = 0, controlFollowed = 0;  // the sign flipped in the comparison
+    double maxErrPx = 0;
+};
+
+inline constexpr double kUpFollowTolPx = 0.05;  // a twentieth of a pixel (the jitter probe's tolerance)
+
+inline void up_follow_add(UpFollowTally& t, const UpFollowSample& s) {
+    if (!s.w || !s.h) return;
+    double un[2], jit[2], flip[2], t0[4], tj[4], tf[4];
+    const double e[4] = {s.eyeTan[0], s.eyeTan[1], s.eyeTan[2], s.eyeTan[3]};
+    std::memcpy(t0, e, sizeof(t0));
+    up_off_axis(t0, un[0], un[1]);
+    up_tangents(s.eyeTan, s.jitter[0], s.jitter[1], s.w, s.h, tj);
+    up_off_axis(tj, jit[0], jit[1]);
+    up_tangents(s.eyeTan, -s.jitter[0], -s.jitter[1], s.w, s.h, tf);
+    up_off_axis(tf, flip[0], flip[1]);
+    // The miss in pixels: off-axis units times W / 2 (x), H / 2 (y).
+    const double ex = std::fabs(s.measured[0] - jit[0]) * s.w / 2, ey = std::fabs(s.measured[1] - jit[1]) * s.h / 2;
+    ++t.judged;
+    const bool ok = ex <= kUpFollowTolPx && ey <= kUpFollowTolPx;
+    t.followed += ok;
+    t.maxErrPx = std::max(t.maxErrPx, std::max(ex, ey));
+    // The control: judged only where the jitter is large enough that flipping it moves more than twice the tolerance.
+    if (std::fabs(s.jitter[0]) > kUpFollowTolPx || std::fabs(s.jitter[1]) > kUpFollowTolPx) {
+        ++t.controlJudged;
+        const double fx = std::fabs(s.measured[0] - flip[0]) * s.w / 2,
+                     fy = std::fabs(s.measured[1] - flip[1]) * s.h / 2;
+        t.controlFollowed += fx <= kUpFollowTolPx && fy <= kUpFollowTolPx;
+    }
+    if (!s.focus || !s.rw || !s.rh) return;
+    // The eye's measured clip shift (the off-axis terms move by minus it), through the remap drawn.
+    const double ecx = -(s.measured[0] - un[0]), ecy = -(s.measured[1] - un[1]);
+    double px = 0, py = 0;
+    up_focus_drawn(s.remapDrawn, s.remap0, ecx, ecy, s.rw, s.rh, px, py);
+    ++t.focusJudged;
+    t.focusFollowed +=
+        std::fabs(px - s.focusJitter[0]) <= kUpFollowTolPx && std::fabs(py - s.focusJitter[1]) <= kUpFollowTolPx;
+}
+
+inline double up_pct(uint64_t part, uint64_t whole) {
+    return whole ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0;
+}
+
+// ---- The gates (ac_checks 1, at the session's end) ----
+
+inline constexpr double kUpFollowPass = 95.0;  // % of the judged samples within a twentieth of a pixel
+inline constexpr double kUpControlMax = 20.0;  // the flipped sign may match at most this share
+inline constexpr double kUpInputsPass = 95.0;  // % of frames with the colour and depth taken
+inline constexpr uint64_t kUpFollowMin = 8;    // samples the verdict needs (each eye's and focus view's)
+
+struct UpInputsGate {
+    bool live = false;
+    std::string off;
+    UpFollowTally follow;
+    std::string fit;  // the fg-vectors check's numbers (the strict fit by class), "" when it didn't run
+    bool fitPass = false;
+    uint64_t cameraMissing = 0;
+    uint64_t frames = 0, colourOk = 0, depthOk = 0;
+};
+
+inline std::string up_gate_inputs(const UpInputsGate& g, bool& pass) {
+    std::string failed;
+    const auto fail = [&](const std::string& why) { failed += (failed.empty() ? "" : "; ") + why; };
+    const UpFollowTally& t = g.follow;
+    if (!g.live)
+        fail("not live: " + g.off);
+    else {
+        if (t.judged < kUpFollowMin)
+            fail(printf_string("%llu jitter samples read back, %llu needed", static_cast<unsigned long long>(t.judged),
+                               static_cast<unsigned long long>(kUpFollowMin)));
+        else if (up_pct(t.followed, t.judged) < kUpFollowPass)
+            fail(printf_string("jitter_follow below %.0f", kUpFollowPass));
+        if (t.focusJudged >= kUpFollowMin && up_pct(t.focusFollowed, t.focusJudged) < kUpFollowPass)
+            fail(printf_string("focus_follow below %.0f", kUpFollowPass));
+        if (g.fit.empty())
+            fail("no vectors fit read back");
+        else if (!g.fitPass)
+            fail("vectors_fit CHECK");
+        if (g.cameraMissing) fail("cbCamera missing on some frames");
+        if (up_pct(g.colourOk, g.frames) < kUpInputsPass)
+            fail(printf_string("colour taken in under %.0f%% of frames", kUpInputsPass));
+        if (up_pct(g.depthOk, g.frames) < kUpInputsPass)
+            fail(printf_string("depth taken in under %.0f%% of frames", kUpInputsPass));
+    }
+    pass = failed.empty();
+    return printf_string(
+        "ac gate dlss-inputs: jitter_follow=%.1f focus_follow=%.1f judged=%llu focus_judged=%llu max_err_px=%.4f "
+        "vectors_fit=%s camera_missing=%llu colour=%llu/%llu depth=%llu/%llu -> %s",
+        up_pct(t.followed, t.judged), up_pct(t.focusFollowed, t.focusJudged), static_cast<unsigned long long>(t.judged),
+        static_cast<unsigned long long>(t.focusJudged), t.maxErrPx, g.fit.empty() ? "none" : g.fit.c_str(),
+        static_cast<unsigned long long>(g.cameraMissing), static_cast<unsigned long long>(g.colourOk),
+        static_cast<unsigned long long>(g.frames), static_cast<unsigned long long>(g.depthOk),
+        static_cast<unsigned long long>(g.frames), pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
+}
+
+// The control: the jitter's sign flipped in the comparison must not follow.
+inline std::string up_gate_inputs_control(const UpInputsGate& g, bool& failedAsItMust) {
+    const UpFollowTally& t = g.follow;
+    const double flipped = up_pct(t.controlFollowed, t.controlJudged);
+    failedAsItMust = g.live && t.controlJudged >= kUpFollowMin && flipped <= kUpControlMax;
+    return printf_string(
+        "ac gate dlss-inputs control: jitter_follow=%.1f (the jitter's sign flipped in the comparison; "
+        "fails as it must at %.0f or below) judged=%llu -> %s",
+        flipped, kUpControlMax, static_cast<unsigned long long>(t.controlJudged),
+        failedAsItMust                   ? "FAIL as it must"
+        : !g.live                        ? "CHECK (not live)"
+        : t.controlJudged < kUpFollowMin ? printf_string("CHECK (%llu samples with a jitter over %.2f px, %llu needed)",
+                                                         static_cast<unsigned long long>(t.controlJudged),
+                                                         kUpFollowTolPx, static_cast<unsigned long long>(kUpFollowMin))
+                                               .c_str()
+                                         : "CHECK (the flipped jitter matches too: the read can't tell the sign)");
+}
+
+// Per view's evaluations. `failed`: the service answered false while the jitter was on (the view evaluated the frame
+// before at these sizes and settings: no settling, no refusal expected); `refused`: false otherwise (settling, a new size,
+// the format contract; the core's own line says which).
+struct UpEvalTally {
+    uint64_t evals = 0, failed = 0, refused = 0;
+    uint64_t dlss = 0, fsr = 0, fsrFailed = 0;
+    uint64_t asked = 0;  // frames the view was on (the service on for it)
+};
+
+inline constexpr double kUpDlaaMsMax = 4.0;  // GPU ms a frame for both eyes' evaluations (a sanity bound, not a target)
+
+inline std::string up_gate_dlaa(const UpEvalTally (&v)[4], double ms, uint64_t msFrames, bool live,
+                                const std::string& off, bool& pass) {
+    const UpEvalTally e = {v[0].evals + v[1].evals, v[0].failed + v[1].failed, v[0].refused + v[1].refused};
+    std::string failed;
+    if (!live)
+        failed = "not live: " + off;
+    else if (!e.evals)
+        failed = "no eye evaluated (is [dlss] on=1?)";
+    else if (e.failed)
+        failed = "evaluations failed";
+    else if (msFrames && ms > kUpDlaaMsMax)
+        failed = printf_string("over %.1f ms a frame", kUpDlaaMsMax);
+    pass = failed.empty();
+    return printf_string(
+        "ac gate dlaa: evals=%llu failed=%llu refused=%llu ms=%s -> %s", static_cast<unsigned long long>(e.evals),
+        static_cast<unsigned long long>(e.failed), static_cast<unsigned long long>(e.refused),
+        msFrames ? printf_string("%.3f", ms).c_str() : "not timed", pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
+}
+
+struct UpFocusModes {
+    std::vector<std::pair<int, int>> seen;  // (upscaler, scale x 1000)
+    double scaleMin = 1;
+    void add(int upscaler, double scale) {
+        const std::pair<int, int> k(upscaler, static_cast<int>(std::lround(scale * 1000)));
+        if (std::find(seen.begin(), seen.end(), k) == seen.end() && seen.size() < 32) seen.push_back(k);
+        scaleMin = std::min(scaleMin, scale);
+    }
+};
+
+inline std::string up_gate_focus(const UpEvalTally (&v)[4], const UpFocusModes& m, bool live, const std::string& off,
+                                 bool& pass) {
+    const uint64_t evals = v[2].evals + v[3].evals, failed = v[2].failed + v[3].failed;
+    std::string why;
+    if (!live)
+        why = "not live: " + off;
+    else if (!evals)
+        why = "no focus view evaluated";
+    else if (failed)
+        why = "evaluations failed";
+    pass = why.empty();
+    return printf_string("ac gate dlss-focus: modes=%zu evals=%llu failed=%llu refused=%llu scale_min=%.3f -> %s",
+                         m.seen.size(), static_cast<unsigned long long>(evals), static_cast<unsigned long long>(failed),
+                         static_cast<unsigned long long>(v[2].refused + v[3].refused),
+                         m.seen.empty() ? 1.0 : m.scaleMin, pass ? "PASS" : ("CHECK (" + why + ")").c_str());
+}
+
+inline std::string up_gate_fsr(const UpEvalTally (&v)[4], bool live, bool& pass) {
+    uint64_t evals = 0, failed = 0;
+    for (const UpEvalTally& t : v) {
+        evals += t.fsr;
+        failed += t.fsrFailed;
+    }
+    std::string why;
+    if (!live)
+        why = "not live";
+    else if (!evals && !failed)
+        why = "FSR never chosen this session";
+    else if (failed)
+        why = "evaluations failed under FSR";
+    pass = why.empty();
+    return printf_string("ac gate fsr: evals=%llu failed=%llu -> %s", static_cast<unsigned long long>(evals),
+                         static_cast<unsigned long long>(failed), pass ? "PASS" : ("CHECK (" + why + ")").c_str());
+}
+
+// A change of the service's answer for a view (on, upscaler, render scale) seen by the mod; failed: on afterwards, and no
+// evaluation of that view within kUpSwitchFrames.
+inline constexpr uint64_t kUpSwitchFrames = 240;  // frames (over 3 s at 72 Hz: the core settles a change in 500 ms)
+
+struct UpSwitch {
+    int on = -1, upscaler = -1;
+    double scale = -1;
+    uint64_t pendingSince = UINT64_MAX;  // a switch to on waiting for its first evaluation
+};
+struct UpSwitchTally {
+    uint64_t switches = 0, failed = 0;
+};
+// The view's state this frame: true when it changed (a switch counted).
+inline bool up_switch_step(UpSwitch& s, UpSwitchTally& t, int on, int upscaler, double scale, uint64_t frame) {
+    if (s.pendingSince != UINT64_MAX && frame > s.pendingSince + kUpSwitchFrames) {
+        ++t.failed;
+        s.pendingSince = UINT64_MAX;
+    }
+    const bool first = s.on < 0;
+    const bool changed = !first && (on != s.on || upscaler != s.upscaler || std::fabs(scale - s.scale) > 1e-6);
+    s.on = on;
+    s.upscaler = upscaler;
+    s.scale = scale;
+    if (changed) {
+        ++t.switches;
+        s.pendingSince = on ? frame : UINT64_MAX;
+    }
+    return changed;
+}
+inline void up_switch_evaluated(UpSwitch& s) {
+    s.pendingSince = UINT64_MAX;
+}
+
+inline std::string up_gate_switch(const UpSwitchTally& t, bool live, bool& pass) {
+    std::string why;
+    if (!live)
+        why = "not live";
+    else if (!t.switches)
+        why = "no switch this session (change the headset menu's DLSS page: on/off, DLSS/FSR, focus mode)";
+    else if (t.failed)
+        why = "a switch on never evaluated";
+    pass = why.empty();
+    return printf_string("ac gate upscaler-switch: switches=%llu failed=%llu -> %s",
+                         static_cast<unsigned long long>(t.switches), static_cast<unsigned long long>(t.failed),
+                         pass ? "PASS" : ("CHECK (" + why + ")").c_str());
+}
+
+// ---- dlss-steady: the upscaled eye steadier than its jittered input where nothing moves ----
+//
+// A grid of eye 0's texels read before the evaluation (the jittered input) and after it (the output), with the vectors
+// there, on two consecutive frames; a texel counts where both frames' vectors are under kUpStillPx. The mean change of
+// the output against the input's: DLAA takes the jitter out, so the output changes less. A wrong jitter sign or wrong
+// vectors keep (or add) the shake.
+inline constexpr float kUpStillPx = 0.1f;
+inline constexpr uint64_t kUpSteadyMin = 200;  // texels the verdict needs
+
+struct UpSteadyTexel {
+    float inA = 0, outA = 0, vA = 0;  // frame N: input and output luminance, the vector's length
+    float inB = 0, outB = 0, vB = 0;  // frame N + 1
+};
+struct UpSteadyTally {
+    uint64_t pairs = 0, texels = 0;
+    double inSum = 0, outSum = 0;
+};
+inline void up_steady_add(UpSteadyTally& t, const UpSteadyTexel& x) {
+    if (!(x.vA < kUpStillPx) || !(x.vB < kUpStillPx) || !std::isfinite(x.inA) || !std::isfinite(x.inB) ||
+        !std::isfinite(x.outA) || !std::isfinite(x.outB))
+        return;
+    ++t.texels;
+    t.inSum += std::fabs(x.inB - x.inA);
+    t.outSum += std::fabs(x.outB - x.outA);
+}
+inline bool up_steady_ok(const UpSteadyTally& t) {
+    return t.texels >= kUpSteadyMin && t.outSum < t.inSum;
+}
+inline std::string up_gate_steady(const UpSteadyTally& t, bool live, bool& pass) {
+    const double in = t.texels ? t.inSum / t.texels : 0, out = t.texels ? t.outSum / t.texels : 0;
+    std::string why;
+    if (!live)
+        why = "not live";
+    else if (t.texels < kUpSteadyMin)
+        why = printf_string("%llu still texels, %llu needed (hold the head and the car still for a few seconds)",
+                            static_cast<unsigned long long>(t.texels), static_cast<unsigned long long>(kUpSteadyMin));
+    else if (!(out < in))
+        why = "the output moves as much as the jittered input";
+    pass = why.empty();
+    return printf_string("ac gate dlss-steady: out_change=%.5f in_change=%.5f texels=%llu pairs=%llu -> %s", out, in,
+                         static_cast<unsigned long long>(t.texels), static_cast<unsigned long long>(t.pairs),
+                         pass ? "PASS" : ("CHECK (" + why + ")").c_str());
+}
+// Its control (ac_upscale_selftest=1): the same measure over the frames the jitter was handed to the service negated.
+inline std::string up_gate_steady_control(const UpSteadyTally& t, bool selftest, bool& failedAsItMust) {
+    const double in = t.texels ? t.inSum / t.texels : 0, out = t.texels ? t.outSum / t.texels : 0;
+    failedAsItMust = selftest && t.texels >= kUpSteadyMin && !(out < in);
+    return printf_string(
+        "ac gate dlss-steady control: out_change=%.5f in_change=%.5f texels=%llu (the jitter handed to the "
+        "service negated) -> %s",
+        out, in, static_cast<unsigned long long>(t.texels),
+        failedAsItMust ? "FAIL as it must"
+        : !selftest    ? "CHECK (not run: ac_upscale_selftest=1 runs it)"
+        : t.texels < kUpSteadyMin
+            ? printf_string("CHECK (%llu still texels, %llu needed)", static_cast<unsigned long long>(t.texels),
+                            static_cast<unsigned long long>(kUpSteadyMin))
+                  .c_str()
+            : "CHECK (the negated jitter came out steady too: the measure can't see a wrong sign)");
+}
+
+// The control window: frames [first, first + kUpSelftestFrames) of the session hand the service the negated jitter.
+inline constexpr uint64_t kUpSelftestFrom = 900, kUpSelftestFrames = 60;
+inline bool up_selftest_frame(bool selftest, uint64_t sessionFrame) {
+    return selftest && sessionFrame >= kUpSelftestFrom && sessionFrame < kUpSelftestFrom + kUpSelftestFrames;
+}
+
+}  // namespace acmod

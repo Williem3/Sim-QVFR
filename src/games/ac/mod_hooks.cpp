@@ -171,9 +171,9 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     const bool fg = w0 && w0->fg_on();
     g_fg.store(fg, std::memory_order_release);
     // 0.9.9: the UI mask's redraw of the HUD's draw (ac_framegen with ac_fg_ui_mask).
-    const bool w4 = w0 && ((w0->w4_settings().on && w0->w2_settings().on) ||
-                           (w0->w5_settings().on && w0->w1_settings().on) || fg || w0->jitter_on() ||
-                           w0->fgen_ui_wanted());
+    const bool w4 =
+        w0 && ((w0->w4_settings().on && w0->w2_settings().on) || (w0->w5_settings().on && w0->w1_settings().on) || fg ||
+               w0->jitter_on() || w0->fgen_ui_wanted() || w0->upscale_wanted());  // (0.9.11: the eye's resolve)
     g_w4.store(w4, std::memory_order_release);
     o.draw_call_after = probe || w4 ? t_draw_call_after : nullptr;
     o.unmap = probe || fg ? t_unmap : nullptr;

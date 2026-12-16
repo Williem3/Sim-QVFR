@@ -827,7 +827,7 @@ int SIM_QVFR_TEST_MAIN() {
     check(has(log,
               "ac framegen: on (ac_framegen 1): vectors through the core's helper (cameras on the GPU, cbCamera view "
               "+0 projection +64, column-major, forward -1") &&
-              has(log, "head box left 0.90 right 0.90 down 1.00 up 0.50 front 1.50 back 0.60 m (default)") &&
+              has(log, "head box left 1.45 right 1.45 down 1.00 up 0.50 front 1.50 back 0.60 m (default") &&
               has(log, "UI mask looked for (ac_fg_ui_mask 1)"),
           "the start line: what is on");
     check(
@@ -890,7 +890,7 @@ int SIM_QVFR_TEST_MAIN() {
     const double mainShare = value(mainMiss, "world_missed=") * value(mainMiss, "world_missed_fit_as_cockpit=") / 100 /
                              std::max(1.0, value(line_of(gate, "ac gate fg-vectors: "), "world_judged="));
     check(
-        mainMap.find("head box left 0.90 right 0.90 down 1.00 up 0.50 front 1.50 back 0.60 m (default)") !=
+        mainMap.find("head box left 1.45 right 1.45 down 1.00 up 0.50 front 1.50 back 0.60 m (default") !=
                 std::string::npos &&
             gate.find("ac fg-vectors map (") > gate.find("ac gate fg-masks control: ") && mainShare >= 0 &&
             mainShare < 0.01,

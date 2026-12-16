@@ -239,11 +239,15 @@ int SIM_QVFR_TEST_MAIN() {
         check(fgen_class(geo, s) == FgenClass::World, "30 m ahead: the world");
         s.depth = 1.0f;
         check(fgen_class(geo, s) == FgenClass::World, "the sky (depth 1): the world");
-        // 1.4 m ahead but 1.0 m to the right: outside the box's side (0.9 m).
+        // 1.4 m ahead and 1.0 m to the right: inside the box's side since 0.9.11 (1.45 m: the passenger side is the
+        // car's own), outside 0.9.10's (0.9 m).
         s.px = static_cast<uint32_t>(((1.0 / 1.4) - L) / (R - L) * geo.w);
         s.depth = raw_depth(1.4);
-        check(fgen_point(geo, s, x, y, d) && close_to(x, 1.0, 0.01) && fgen_class(geo, s) == FgenClass::World,
-              "1.4 m ahead, 1.0 m right: the world");
+        check(fgen_point(geo, s, x, y, d) && close_to(x, 1.0, 0.01) && fgen_class(geo, s) == FgenClass::Cockpit,
+              "1.4 m ahead, 1.0 m right: the cockpit with the 0.9.11 box (1.45 m to either side)");
+        FgenGeometry before = geo;
+        std::memcpy(before.box, kFgenBoxBefore, sizeof(before.box));
+        check(fgen_class(before, s) == FgenClass::World, "... the world with 0.9.10's box (0.9 m)");
     }
     const auto sample = [&](double metres, float lNow, float lVec, float lZero, float vx) {
         FgenSample s;
@@ -412,7 +416,7 @@ int SIM_QVFR_TEST_MAIN() {
             return std::string();
         };
         check(wl.size() == 1 + 16 + 2 + 2 + 1 && wl[0].find("ac fg-vectors map (session 7): ") == 0 &&
-                  wl[0].find("head box left 0.90 right 0.90 down 1.00 up 0.50 front 1.50 back 0.60 m (default)") !=
+                  wl[0].find("head box left 1.45 right 1.45 down 1.00 up 0.50 front 1.50 back 0.60 m (default") !=
                       std::string::npos,
               "the map's lines: a header with the head box, 8 rows a class, the depth and length bands, the misses");
         const std::string row7 = find_line(wl, "ac fg-vectors map world row 7:"),

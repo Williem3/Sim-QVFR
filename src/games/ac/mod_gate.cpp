@@ -266,6 +266,7 @@ void W0::gate_lines() {
         return;
     }
     fgen_gate_lines();  // (0.9.8: frame generation's rungs, with ac_checks and ac_framegen)
+    up_gate_lines();    // (0.9.11: the upscaler's rungs, with ac_checks and ac_upscale)
     if (!settings_.checks || !w2Settings_.on || !w2c_.composed)
         return;
     bool pass = false;

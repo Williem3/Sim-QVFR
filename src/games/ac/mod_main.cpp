@@ -66,6 +66,12 @@
 // by distance and vector length, with the head-only and the world's vectors tried on them (ac_checks with ac_framegen,
 // lines after the gate's); the frame generation probe (ac_fg_probe) watches the HUD draw over the whole session and
 // takes census frames of what else could be the HUD.
+//
+// 0.9.11: the four views through the core's upscaler service (ac_upscale, ini only, off by default; mod_upscale_logic.h):
+// DLAA on the eyes' resolved scene, DLAA or super resolution on the focus views inside W4's replay, the jitter through
+// the located FOV and the focus remap, the vectors by the helper; its gates with ac_checks. The UI mask follows every HUD
+// shader reading the learned UI target; frame generation's head box default 1.45 m to either side; the cars census
+// (with ac_fg_probe, log only: mod_cars_logic.h).
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -83,22 +89,61 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.10";
+constexpr const char* kVersion = "0.9.11";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
 constexpr uint32_t kVertexRemapSlot = 8, kPixelRemapSlot = 9;
 // 0.9.0: the ini-only developer keys of [mod_ac] (settings.json shows only ac_w3_follow): named in the start line when
 // the ini sets them, so a support log says the launch wasn't the shipped one.
-constexpr const char* kDeveloperKeys[] = {
-    "ac_checks", "ac_widen", "ac_room_percent", "ac_widen_report_asked", "ac_unseen_copy", "ac_widen_any_bind",
-    "ac_copy_fix", "ac_depth_copy_fix", "ac_stretch_measure", "ac_sample_scale", "ac_sample_scale_fail",
-    "ac_dump_shaders", "ac_save", "ac_probe", "ac_probe_frames", "ac_probe_every", "ac_probe_at", "ac_w1",
-    "ac_w1_instancing", "ac_w1_ab", "ac_w1_views_per_draw", "ac_w1_pixel_twins", "ac_w2", "ac_w2_follow",
-    "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
-    "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
-    "ac_without_csp", "ac_fg_probe", "ac_sweep_sizes", "ac_cost_window", "ac_jitter_probe",
-    "ac_stock_plain", "ac_framegen", "ac_fg_box", "ac_fg_ui_mask"};
+constexpr const char* kDeveloperKeys[] = {"ac_checks",
+                                          "ac_widen",
+                                          "ac_room_percent",
+                                          "ac_widen_report_asked",
+                                          "ac_unseen_copy",
+                                          "ac_widen_any_bind",
+                                          "ac_copy_fix",
+                                          "ac_depth_copy_fix",
+                                          "ac_stretch_measure",
+                                          "ac_sample_scale",
+                                          "ac_sample_scale_fail",
+                                          "ac_dump_shaders",
+                                          "ac_save",
+                                          "ac_probe",
+                                          "ac_probe_frames",
+                                          "ac_probe_every",
+                                          "ac_probe_at",
+                                          "ac_w1",
+                                          "ac_w1_instancing",
+                                          "ac_w1_ab",
+                                          "ac_w1_views_per_draw",
+                                          "ac_w1_pixel_twins",
+                                          "ac_w2",
+                                          "ac_w2_follow",
+                                          "ac_w2_residual",
+                                          "ac_w2_ab",
+                                          "ac_w3",
+                                          "ac_w3_room_mb",
+                                          "ac_w3_box_at_eye",
+                                          "ac_w4",
+                                          "ac_w4_shaders",
+                                          "ac_w4_structure",
+                                          "ac_w5",
+                                          "ac_w5_redraw",
+                                          "ac_w5_ab_frames",
+                                          "ac_w5_refuse_after",
+                                          "ac_w5_layout_probe",
+                                          "ac_without_csp",
+                                          "ac_fg_probe",
+                                          "ac_sweep_sizes",
+                                          "ac_cost_window",
+                                          "ac_jitter_probe",
+                                          "ac_stock_plain",
+                                          "ac_framegen",
+                                          "ac_fg_box",
+                                          "ac_fg_ui_mask",
+                                          "ac_upscale",
+                                          "ac_upscale_selftest"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -580,6 +625,9 @@ private:
                 log("ac framegen: ac_fg_box=" + box + " isn't six metres 0..10 (left,right,down,up,front,back): the "
                     "default box taken");
         }
+        // 0.9.11: the upscaler service (ini only, off by default), after W2's and W4's settings.
+        w0_.configure_upscale(acmod::upscale_settings(toggle("ac_upscale"), toggle("ac_upscale_selftest")),
+                              sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
         {  // The cost's quiet window (ac_cost_window, ini only): 1200:1800 by default with ac_checks or in the off test.
             std::string text;
             sqvfr::setting(host_, "ac_cost_window", text);

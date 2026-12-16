@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "mod_probe_logic.h"
@@ -27,10 +28,12 @@ namespace acmod {
 // ---- Settings ----
 
 // The head box (left, right, down, up, front, back of the eye, metres): what moves with the head alone. A cockpit seen
-// from the driver's eyes: the door and the pillars within 0.9 m to either side (left- or right-hand drive alike; the
-// world rarely comes that close sideways), the floor and the seat 1.0 m below, the roof 0.5 m above, the dash, the wheel
-// and the windscreen's foot within 1.5 m ahead (the bonnet beyond takes the world's vectors), the headrest 0.6 m back.
-inline constexpr float kFgenBoxDefault[6] = {0.9f, 0.9f, 1.0f, 0.5f, 1.5f, 0.6f};
+// from the driver's eyes: the door, the pillars and the passenger side within 1.45 m to either side (0.9.11: the map
+// showed the car's own texels under 2 m at the view's right edge classed as world with 0.9; left- or right-hand drive
+// alike), the floor and the seat 1.0 m below, the roof 0.5 m above, the dash, the wheel and the windscreen's foot within
+// 1.5 m ahead (the bonnet beyond takes the world's vectors), the headrest 0.6 m back.
+inline constexpr float kFgenBoxDefault[6] = {1.45f, 1.45f, 1.0f, 0.5f, 1.5f, 0.6f};
+inline constexpr float kFgenBoxBefore[6] = {0.9f, 0.9f, 1.0f, 0.5f, 1.5f, 0.6f};  // 0.9.8-0.9.10's default
 
 struct FgenSettings {
     bool on = false;  // [mod_ac] ac_framegen
@@ -399,7 +402,8 @@ inline std::vector<std::string> fgen_map_lines(const FgenMap& m, const float (&b
         "texels, the world's for cockpit texels; '-' none); head box %s%s; %llu reads, the head-only vector in %llu "
         "(the head's motion taken out of the frame generation vectors in %llu: in the others it is 0, the head taken "
         "as still), the world's in %llu",
-        session, kFgenMapX, kFgenMapY, fgen_box_text(box).c_str(), boxGiven ? " (ac_fg_box)" : " (default)",
+        session, kFgenMapX, kFgenMapY, fgen_box_text(box).c_str(),
+        boxGiven ? " (ac_fg_box)" : " (default; 0.9.11 changed it: left and right 1.45 m, were 0.90)",
         static_cast<unsigned long long>(m.reads), static_cast<unsigned long long>(m.headReads),
         static_cast<unsigned long long>(m.headRemovedReads), static_cast<unsigned long long>(m.worldReads)));
     const char* names[2] = {"world", "cockpit"};
@@ -600,6 +604,32 @@ inline bool fgen_ui_state_ok(const FgenUiState& s, std::string& why) {
         why.clear();
     return why.empty();
 }
+
+// 0.9.11: the HUD's pixel shaders, any number of them. Assetto Corsa draws its apps with several (a census frame showed
+// three in one eye's pass, each a quad reading the UI target), and which is the pass's last changes with the apps
+// shown; 0.9.9 learned one, so the mask lost the others' quads, and lost everything once that one stopped drawing. Once
+// the UI target is learned, a scene draw's shader is looked up here: a shader seen for the first time has its shader
+// resources read once (does it read the UI target?), the verdict kept; a HUD shader's draws are checked again (they
+// must read the target at that draw). Per scene draw: one PSGetShader and one hash lookup.
+struct FgenUiShaders {
+    std::unordered_map<const void*, bool>
+        verdict;        // shader -> reads the UI target (addresses: cleared with the caches)
+    uint64_t huds = 0;  // shaders found reading it
+    // 1 a HUD shader, 0 not, -1 not seen yet.
+    int find(const void* ps) const {
+        const auto it = verdict.find(ps);
+        return it == verdict.end() ? -1 : (it->second ? 1 : 0);
+    }
+    void learn(const void* ps, bool hud) {
+        if (verdict.size() > 8192) verdict.clear();
+        verdict[ps] = hud;
+        huds += hud ? 1 : 0;
+    }
+    void clear() {
+        verdict.clear();
+        huds = 0;
+    }
+};
 
 // The cross-check's grid texel (eye 0, check frames): the coverage drawn there, how much the HUD's draw changed the eye's
 // scene colour (sample 0, before and after the game's own draw), and over the focus view: its coverage and the eye's at
