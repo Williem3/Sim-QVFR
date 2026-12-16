@@ -502,6 +502,60 @@ void post_logic_checks() {
         inLeft && close_to(eu * 4152, 2076 * (1 + 0.1) / 2, 0.5) && close_to(ev * 1667, 1667 / 2.0, 0.5);
     const bool outside = !mv::veil_eye_uv(g, 3000.0 / 4152, 0.5, eu, ev) && close_to(eu, 3000.0 / 4152, 1e-12);
     check(centreOk && outside, "post: the veil's map sends a focus view's centre to its box centre, outside unchanged");
+
+    // The final pass's viewport, traced from the submitted image to the atlas the room is laid out in: rooms of
+    // 4152x1667 with a submitted image of 2076x833 (views side by side), per-eye images, the atlas size itself.
+    {
+        mv::Geometry fg;
+        fg.eyeW = 2076;
+        fg.eyeH = 1667;
+        mv::SubmittedLayout pair;
+        pair.on[0] = pair.on[1] = true;
+        pair.x[1] = pair.w[0] = pair.w[1] = 1038;
+        pair.h[0] = pair.h[1] = 833;
+        D3D12_VIEWPORT out{};
+        const bool wholeOk = !mv::final_viewport(fg, pair, {0, 0, 2076, 833, 0, 1}, 2076, 833, out) &&
+                             out.Width == 4152 && out.Height == 1667 && out.TopLeftX == 0;
+        const bool rightOk = !mv::final_viewport(fg, pair, {1038, 0, 1038, 833, 0, 1}, 2076, 833, out) &&
+                             out.TopLeftX == 2076 && out.Width == 2076;
+        mv::SubmittedLayout one;  // (a chain per eye: view 1's alone on this image)
+        one.on[1] = true;
+        one.w[1] = 1038;
+        one.h[1] = 833;
+        const bool perEye = !mv::final_viewport(fg, one, {0, 0, 1038, 833, 0, 1}, 1038, 833, out) &&
+                            out.TopLeftX == 2076 && out.Width == 2076 && out.Height == 1667;
+        const bool notSubmitted = mv::final_viewport(fg, {}, {0, 0, 2076, 833, 0, 1}, 2076, 833, out) != nullptr;
+        const char* partWhy = mv::final_viewport(fg, pair, {0, 0, 2076, 400, 0, 1}, 2076, 833, out);
+        DXGI_FORMAT ours{}, copy{};
+        mv::final_formats(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, ours, copy);
+        const bool srgb = ours == DXGI_FORMAT_R8G8B8A8_TYPELESS && copy == DXGI_FORMAT_R8G8B8A8_UNORM;
+        mv::final_formats(DXGI_FORMAT_R10G10B10A2_UNORM, ours, copy);
+        const bool ten = ours == DXGI_FORMAT_R10G10B10A2_TYPELESS && copy == DXGI_FORMAT_R10G10B10A2_UNORM;
+        const bool msaa = mv::final_target_why(4, DXGI_FORMAT_R8G8B8A8_UNORM) != nullptr;
+        // The source: 29 frames without one hold, the 30th falls back to the debug view, a final pass takes over.
+        uint32_t without = 0;
+        mv::FocusFrom from = mv::FocusFrom::kRoomOutput;
+        for (int i = 0; i < 29; ++i) from = mv::focus_from(false, false, without, 30, from);
+        const bool held29 = from == mv::FocusFrom::kNone;
+        from = mv::focus_from(false, false, without, 30, from);
+        const bool fell = from == mv::FocusFrom::kDebugFallback;
+        from = mv::focus_from(false, false, without, 30, from);
+        const bool stays = from == mv::FocusFrom::kDebugFallback;
+        from = mv::focus_from(true, true, without, 30, from);
+        const bool back = from == mv::FocusFrom::kFinalPass && without == 0;
+        const bool ok = wholeOk && rightOk && perEye && notSubmitted && partWhy && srgb && ten && msaa && held29 &&
+                        fell && stays && back;
+        std::printf(
+            "d3d12 multiview gate F1b final logic: whole=%d right=%d per_eye=%d not_submitted=%d srgb=%d ten_bit=%d "
+            "msaa_refused=%d held29=%d fallback30=%d back=%d -> %s\n",
+            wholeOk, rightOk, perEye, notSubmitted, srgb, ten, msaa, held29, fell, back,
+            ok ? "PASS" : "CHECK (see above)");
+        std::printf("d3d12 multiview gate F1b final logic control: a viewport over part of the image (%s) -> %s\n",
+                    partWhy ? partWhy : "taken", partWhy ? "FAIL as it must" : "CHECK (taken)");
+        check(ok,
+              "post: the final pass's viewport traced from the submitted image to the atlas; its formats; the "
+              "focus image's source and the debug fallback after 30 frames");
+    }
 }
 
 // ---- F1b stage 3 (DLSS per focus view): the pure parts ----
@@ -2450,6 +2504,187 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     0
                 ? "PASS"
                 : "CHECK (see the FAIL lines)");
+        // ---- The final pass: the image the game submits to OpenXR (a swap chain image, not a room texture) written by
+        // a full-screen draw reading the room (a tonemap with FXAA off). Traced back from the submitted image, the draw
+        // is made again into a texture of ours: its focus views are the focus image (slice 1's content, sRGB-encoded as
+        // the game's view writes it), the game's image as the game drew it. Control: the image not submitted. Then the
+        // fallback: 30 frames without a post source compose the debug view; the final pass back takes over again.
+        {
+            mv::set_stages(mv::kStagePost, false);
+            D3D12_RESOURCE_DESC sd = colour->GetDesc();
+            sd.DepthOrArraySize = 1;
+            sd.MipLevels = 1;
+            sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            sd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            ComPtr<ID3D12Resource> sw;  // (a shared heap, as a runtime's swap chain image: never a room texture)
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_SHARED, &sd, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                              nullptr, IID_PPV_ARGS(&sw));
+            static const int chainKey = 0;
+            ID3D12Resource* swImages[] = {sw.Get()};
+            mv::swapchain_images(&chainKey, swImages, 1);
+            ComPtr<ID3D12DescriptorHeap> swHeap;
+            const D3D12_DESCRIPTOR_HEAP_DESC shd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+            r.device->CreateDescriptorHeap(&shd, IID_PPV_ARGS(&swHeap));
+            const D3D12_CPU_DESCRIPTOR_HANDLE swRtv = swHeap->GetCPUDescriptorHandleForHeapStart();
+            D3D12_RENDER_TARGET_VIEW_DESC srv8{};
+            srv8.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            srv8.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            r.device->CreateRenderTargetView(sw.Get(), &srv8, swRtv);
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC tp = fp;
+            tp.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            ComPtr<ID3D12PipelineState> tonemapPso;
+            r.device->CreateGraphicsPipelineState(&tp, IID_PPV_ARGS(&tonemapPso));
+            const mv::SubmittedView views[2] = {{&chainKey, 0, 0, int32_t(kEye), int32_t(kEye)},
+                                                {&chainKey, int32_t(kEye), 0, int32_t(kEye), int32_t(kEye)}};
+            auto tonemap = [&]() {  // the game's last pass: the room's scene colour into the submitted image
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), tonemapPso.Get());
+                ID3D12DescriptorHeap* hs[] = {big.Get()};
+                r.list->SetDescriptorHeaps(1, hs);
+                D3D12_RESOURCE_BARRIER b3[3] = {};
+                b3[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                b3[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                b3[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                r.list->ResourceBarrier(3, b3);
+                const float grey[4] = {0.5f, 0.5f, 0.5f, 1};
+                r.list->ClearRenderTargetView(swRtv, grey, 0, nullptr);
+                r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                r.list->RSSetViewports(1, &whole);
+                r.list->RSSetScissorRects(1, &sc);
+                r.list->SetGraphicsRootSignature(gRoot.Get());
+                r.list->SetGraphicsRootDescriptorTable(0, gpuAt(100));
+                r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                r.list->DrawInstanced(3, 1, 0, 0);
+                for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                r.list->ResourceBarrier(3, b3);
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            };
+            // An 8-bit texture's bytes (row pitch 512), from `state`.
+            auto bytes8 = [&](ID3D12Resource* t, D3D12_RESOURCE_STATES state, UINT w, UINT h, DXGI_FORMAT f) {
+                const D3D12_HEAP_PROPERTIES rbh{D3D12_HEAP_TYPE_READBACK};
+                D3D12_RESOURCE_DESC rbd = bd;
+                rbd.Width = 512ull * h;
+                ComPtr<ID3D12Resource> back;
+                r.device->CreateCommittedResource(&rbh, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                  nullptr, IID_PPV_ARGS(&back));
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), nullptr);
+                D3D12_RESOURCE_BARRIER b{};
+                b.Transition = {t, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                r.list->ResourceBarrier(1, &b);
+                D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                dst.PlacedFootprint.Footprint = {f, w, h, 1, 512};
+                D3D12_TEXTURE_COPY_LOCATION src{t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                r.list->ResourceBarrier(1, &b);
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+                std::vector<uint8_t> out(512ull * h);
+                uint8_t* q = nullptr;
+                back->Map(0, nullptr, reinterpret_cast<void**>(&q));
+                std::memcpy(out.data(), q, out.size());
+                back->Unmap(0, nullptr);
+                return out;
+            };
+            auto srgb = [](float c) {
+                const double v = std::clamp(static_cast<double>(c), 0.0, 1.0);
+                return v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1 / 2.4) - 0.055;
+            };
+            // Control first: the image not submitted as a projection view, the draw stays single.
+            mv::submitted(nullptr, 0);
+            const uint64_t passes0 = mv::final_passes();
+            tonemap();
+            const bool controlSingle = mv::final_passes() == passes0;
+            std::printf("d3d12 multiview gate F1b final pass control: the image not submitted, doubled=%llu -> %s\n",
+                        static_cast<unsigned long long>(mv::final_passes() - passes0),
+                        controlSingle ? "FAIL as it must" : "CHECK (doubled)");
+            check(controlSingle, "final pass: a draw into a swap chain image not submitted stays single");
+            mv::submitted(views, 2);
+            postRecord(whole, false);  // (B: the same pass into a room texture, the expected slice 0 and 1)
+            const std::vector<float> fb0 = read_slice(r, bTex.Get(), 0), fb1 = read_slice(r, bTex.Get(), 1);
+            tonemap();
+            const bool doubled = mv::final_passes() == passes0 + 1;
+            mv::frame_from(g, 1.0, 0);
+            const int fromFinal = mv::post_source();
+            const std::vector<uint8_t> game =
+                bytes8(sw.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kAtlasW, kEye, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+            int gameWrong = 0, finalWrong = -1;
+            for (UINT y = 0; y < kEye; ++y)
+                for (UINT x = 0; x < kAtlasW; ++x)
+                    for (int c = 0; c < 3; ++c)
+                        gameWrong +=
+                            close_to(game[y * 512 + x * 4 + c] / 255.0, srgb(fb0[(y * kAtlasW + x) * 4 + c]), 1.5 / 255)
+                                ? 0
+                                : 1;
+            ID3D12Resource* img = nullptr;
+            D3D12_RESOURCE_STATES imgState{};
+            const uint64_t serial0 = mv::debug_serial();
+            if (mv::debug_image(img, imgState) && img && img->GetDesc().Width == areaW) {
+                const std::vector<uint8_t> q = bytes8(img, imgState, areaW, areaH, DXGI_FORMAT_R8G8B8A8_UNORM);
+                finalWrong = 0;
+                for (UINT y = 0; y < areaH; ++y)
+                    for (UINT x = 0; x < areaW; ++x)
+                        for (int c = 0; c < 3; ++c)
+                            finalWrong += close_to(q[y * 512 + x * 4 + c] / 255.0, srgb(fb1[(y * kAtlasW + x) * 4 + c]),
+                                                   1.5 / 255)
+                                              ? 0
+                                              : 1;
+            }
+            const bool finalOk = doubled && fromFinal == 2 && gameWrong == 0 && finalWrong == 0 &&
+                                 mv::debug_serial() >= serial0 && errors("final pass") == 0;
+            std::printf(
+                "d3d12 multiview gate F1b final pass: doubled=%d source=%d game_wrong=%d image_wrong=%d of %u -> %s\n",
+                doubled ? 1 : 0, fromFinal, gameWrong, finalWrong, areaW * areaH * 3,
+                finalOk ? "PASS" : "CHECK (see the FAIL lines)");
+            check(finalOk,
+                  "final pass: the draw into the submitted image made again into our texture (the focus image its "
+                  "slice-1 content, sRGB as the game's view writes it), the game's image untouched, no debug layer "
+                  "error");
+            // The fallback: no final pass (the image not submitted), only HDR intermediates doubled: held for 29 frames
+            // (control), the debug source from the 30th; the final pass back takes over.
+            mv::submitted(nullptr, 0);
+            int before30 = -1;
+            for (int i = 0; i < 30; ++i) {
+                postRecord(whole, false);
+                mv::frame_from(g, 1.0, 0);
+                if (i == 28) before30 = mv::post_source();
+            }
+            const int after30 = mv::post_source();
+            record(true);  // (the scene: its first target's slice 1 copied, the debug source's image)
+            mv::frame_from(g, 1.0, 0);
+            ID3D12Resource* fb = nullptr;
+            D3D12_RESOURCE_STATES fbState{};
+            const bool fallbackImage = mv::debug_image(fb, fbState) && fb;
+            std::printf(
+                "d3d12 multiview gate F1b final fallback control: 29 frames without a post source, source=%d "
+                "-> %s\n",
+                before30, before30 != 3 ? "FAIL as it must" : "CHECK (fell back early)");
+            mv::submitted(views, 2);
+            tonemap();
+            mv::frame_from(g, 1.0, 0);
+            const int backTo = mv::post_source();
+            const bool fallbackOk =
+                before30 != 3 && after30 == 3 && fallbackImage && backTo == 2 && errors("final fallback") == 0;
+            std::printf("d3d12 multiview gate F1b final fallback: source29=%d source30=%d image=%d back=%d -> %s\n",
+                        before30, after30, fallbackImage ? 1 : 0, backTo,
+                        fallbackOk ? "PASS" : "CHECK (see the FAIL lines)");
+            check(fallbackOk,
+                  "final pass: 30 frames without a post source fall back to the debug source, its image "
+                  "composed; the final pass back takes over");
+            mv::submitted(nullptr, 0);
+            mv::swapchain_gone(&chainKey);
+            mv::set_stages(mv::kStagePost, true);
+        }
         // ---- F1b stage 3 (DLSS per focus view): the core's half (NGX doesn't run on WARP: the mod's evaluation isn't
         // here). An upscaler input traced to its room texture (itself, copied from it); our focus output handed back
         // into slice 1 now (the game's output a room texture), after the game copies its output into one, and after

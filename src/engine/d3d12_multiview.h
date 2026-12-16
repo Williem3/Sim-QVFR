@@ -111,6 +111,22 @@ bool debug_geometry(Geometry& out);
 uint64_t debug_serial();
 // The debug image (both focus views side by side, R8G8B8A8_UNORM, tonemapped) and its state, recorded on the queue now.
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state);
+// F1b stage 1's final pass, traced back from the image the game submits to OpenXR: the game's D3D12 swap chain images
+// (xrEnumerateSwapchainImages; swapchain_gone at xrDestroySwapchain) and, each xrEndFrame, its projection views'
+// sub-images (the chain and the rect on it, view 0 then 1). The draw, copy or resolve that writes such an image from
+// the room is the final pass: a draw made again into a texture of ours (the focus image), a copy or resolve read from
+// the room's slice 1.
+struct SubmittedView {
+    const void* chain = nullptr;
+    int32_t x = 0, y = 0, w = 0, h = 0;
+};
+void swapchain_images(const void* chain, ID3D12Resource* const* images, uint32_t n);
+void swapchain_gone(const void* chain);
+void submitted(const SubmittedView* views, uint32_t n);
+// The focus image's source (FocusFrom: 0 none, 1 a room output, 2 the final pass, 3 the debug fallback after 30 frames
+// without one) and the final passes drawn again so far (the tests).
+int post_source();
+uint64_t final_passes();
 // The A/B switches and the census (Options), changed while running (the tests; a mod's live settings).
 void set_switches(bool secondDraw, bool bind, bool census);
 // The bisect switches (Options::rooms, root), for the creations from now on (the tests).

@@ -167,6 +167,8 @@ enum Said {
     kSayHold,
     kSayCopyOut,
     kSayAdapter,
+    kSayFinal,
+    kSayFrom,
     kSayBudget
 };
 
@@ -843,11 +845,13 @@ enum VramWhat : uint32_t {
     kVramDebugRaw,
     kVramDebugImage,
     kVramDepthStage,
-    kVramTail
+    kVramTail,
+    kVramFinal
 };
-constexpr const char* kVramNames[] = {"a room texture's second slice", "a veil texture",         "a hand-back texture",
-                                      "the slice probe's buffers",     "the debug copy texture", "the debug image",
-                                      "a depth stage (DLSS copy)",     "the heap tail"};
+constexpr const char* kVramNames[] = {
+    "a room texture's second slice", "a veil texture",         "a hand-back texture",
+    "the slice probe's buffers",     "the debug copy texture", "the debug image",
+    "a depth stage (DLSS copy)",     "the heap tail",          "the final pass's texture"};
 constexpr const char* kVramThen[] = {"the texture made as the game asked (no room, its passes get no focus views)",
                                      "its pass kept single",
                                      "the focus view not handed back",
@@ -855,7 +859,8 @@ constexpr const char* kVramThen[] = {"the texture made as the game asked (no roo
                                      "no debug copy",
                                      "no debug image",
                                      "the focus view not copied out",
-                                     "the heap made as asked, its passes stay single"};
+                                     "the heap made as asked, its passes stay single",
+                                     "the final pass kept single"};
 
 // The process's local video memory (usage, budget) on `d`'s adapter. False: not known (the guard then allows).
 bool memory_info(ID3D12Device* d, DXGI_QUERY_VIDEO_MEMORY_INFO& local) {
@@ -1483,16 +1488,64 @@ void make_views(ID3D12Device* d, ID3D12Resource* r, const Room& room, bool depth
     views[game.ptr] = {r, both, second, depth};
     ReleaseSRWLockExclusive(&viewLock);
 }
+// F1b stage 1's final pass: the game's render target views of textures that aren't room textures, 2D, single-sample,
+// in a display format (its swap chain images among them): what a full-screen draw into one of them writes.
+struct PlainRtv {
+    ID3D12Resource* resource = nullptr;  // (identity and the bind's lifetime only: the game binds it alive)
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint64_t w = 0;
+    uint32_t h = 0, samples = 0;
+};
+SRWLOCK plainLock = SRWLOCK_INIT;
+std::unordered_map<SIZE_T, PlainRtv> plainRtvs;  // under plainLock, by the view's CPU handle
+// The game's OpenXR swap chain images (swapchain_images) and the projection views submitted last (submitted): the
+// image the headset gets, the final pass's target traced back from it.
+SRWLOCK chainLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12Resource*, const void*> chainOf;       // under chainLock (no reference: the chain holds them)
+std::unordered_map<const void*, SubmittedLayout> submittedNow;  // under chainLock: last xrEndFrame's, by chain
+bool swapchain_image(ID3D12Resource* r) {
+    AcquireSRWLockShared(&chainLock);
+    const bool found = chainOf.count(r) != 0;
+    ReleaseSRWLockShared(&chainLock);
+    return found;
+}
+bool submitted_layout(ID3D12Resource* r, SubmittedLayout& out) {
+    AcquireSRWLockShared(&chainLock);
+    bool found = false;
+    if (const auto it = chainOf.find(r); it != chainOf.end())
+        if (const auto sub = submittedNow.find(it->second); sub != submittedNow.end()) out = sub->second, found = true;
+    ReleaseSRWLockShared(&chainLock);
+    return found;
+}
+void forget_plain(SIZE_T start, SIZE_T end) {
+    AcquireSRWLockExclusive(&plainLock);
+    if (end == start + 1)
+        plainRtvs.erase(start);
+    else
+        for (auto it = plainRtvs.begin(); it != plainRtvs.end();)
+            it = it->first >= start && it->first < end ? plainRtvs.erase(it) : std::next(it);
+    ReleaseSRWLockExclusive(&plainLock);
+}
+bool plain_rtv(D3D12_CPU_DESCRIPTOR_HANDLE h, PlainRtv& out) {
+    AcquireSRWLockShared(&plainLock);
+    const auto it = plainRtvs.find(h.ptr);
+    const bool found = it != plainRtvs.end();
+    if (found) out = it->second;
+    ReleaseSRWLockShared(&plainLock);
+    return found;
+}
 void forget_view(D3D12_CPU_DESCRIPTOR_HANDLE h) {
     AcquireSRWLockExclusive(&viewLock);
     views.erase(h.ptr);
     ReleaseSRWLockExclusive(&viewLock);
+    forget_plain(h.ptr, h.ptr + 1);
 }
 void forget_views(SIZE_T start, SIZE_T end) {  // [start, end): descriptors written over by a copy
     AcquireSRWLockExclusive(&viewLock);
     for (auto it = views.begin(); it != views.end();)
         it = it->first >= start && it->first < end ? views.erase(it) : std::next(it);
     ReleaseSRWLockExclusive(&viewLock);
+    forget_plain(start, end);
 }
 // Our view for a game handle, while its resource is still a room texture.
 bool view_of(D3D12_CPU_DESCRIPTOR_HANDLE h, View& out) {
@@ -1511,7 +1564,21 @@ void STDMETHODCALLTYPE rtvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_R
     if (ownCalls) return rtvOriginal(d, r, desc, h);
     if (!room_of(r, &room)) {
         forget_view(h);
-        return rtvOriginal(d, r, desc, h);
+        rtvOriginal(d, r, desc, h);
+        if (r && (opts.stages & kStagePost) &&
+            (!desc || (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D && desc->Texture2D.MipSlice == 0) ||
+             (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY && desc->Texture2DArray.MipSlice == 0 &&
+              desc->Texture2DArray.FirstArraySlice == 0 && desc->Texture2DArray.ArraySize == 1)) &&
+            swapchain_image(r)) {
+            const D3D12_RESOURCE_DESC rd = r->GetDesc();  // (not a room texture: its own desc)
+            const DXGI_FORMAT f = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : rd.Format;
+            if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.DepthOrArraySize == 1) {
+                AcquireSRWLockExclusive(&plainLock);
+                plainRtvs[h.ptr] = {r, f, rd.Width, rd.Height, rd.SampleDesc.Count};
+                ReleaseSRWLockExclusive(&plainLock);
+            }
+        }
+        return;
     }
     D3D12_RENDER_TARGET_VIEW_DESC v{};
     if (desc) {
@@ -2213,6 +2280,10 @@ struct ListState {
                                 rtSecond[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {}, dsBoth{}, dsSecond{};
     bool dsBound = false, dsRoom = false;
     ID3D12Resource* rtFirst = nullptr;  // the most colour-like room target bound (the pass's output)
+    // The final pass's target: the one render target bound, not a room texture, in a display format, no depth (its
+    // view as the game bound it, put back after our draw into our own texture).
+    D3D12_CPU_DESCRIPTOR_HANDLE finalRtv{};
+    PlainRtv finalTarget{};
     // Root UAVs set (bits by parameter: a buffer the pass writes), and the compute root arguments as the game set them
     // (put back after our own dispatch: the veil resample). Kinds: 0 none or a table (computeTables), 2 constants,
     // 3 CBV, 4 SRV, 5 UAV.
@@ -2409,6 +2480,9 @@ struct PostPlan {
     UINT outputMip = 0;      // the output view's mip (a dispatch's UAV; the slice probe reads mip 0 only)
     bool perEyeMay = false;  // kept single as a scene draw, not a post: stage 2 may take it
     uint32_t slot = 0;
+    // The final pass: drawn again into our texture (its RTV ours), never into the game's target.
+    ID3D12Resource* ours = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE oursRtv{};
 };
 // What became of a draw or dispatch at stage 1.
 enum class PostOutcome {
@@ -2417,7 +2491,9 @@ enum class PostOutcome {
     kKeptSingle,  // post territory kept single (the log names why): never made again by stage 2
 };
 bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
-                  PostPlan& plan);
+                  PostPlan& plan, bool finalPass = false);
+void final_begin(List* l, const PostPlan& plan);
+void final_end(List* l, ListState& s, const PostPlan& plan);
 void post_begin(List* l, ListState& s, bool dispatch, const PostPlan& plan);
 void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan);
 void probe_before(List* l, ListState& s, const PostPlan& plan, std::shared_ptr<Probe>& probe);
@@ -2426,6 +2502,8 @@ void note_lineage(ID3D12Resource* made, ID3D12Resource* room, int how);
 void hand_back_from(List* l, ID3D12Resource* const* reads, uint32_t n, ID3D12Resource* room,
                     D3D12_RESOURCE_STATES roomState, bool afterPass);
 void hand_back_after(List* l, ListState& s);
+void final_from_copy(List* l, ID3D12Resource* dst, ID3D12Resource* src, D3D12_RESOURCE_STATES srcState,
+                     const char* what);
 thread_local int passing = 0;  // our focus pass in progress on this thread: a wrapping layer's hooks pass through
 struct Passing {
     Passing() { ++passing; }
@@ -2436,13 +2514,22 @@ template <typename Again>
 PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances,
                        const UINT (&groups)[3], Again again) {
     if (passing || ownCalls) return PostOutcome::kNotPost;
-    if (!dispatch && (s.stereo || !s.roomTargets || !full_screen_draw(vertices, instances)))
+    // The final pass: a full-screen draw into one plain display-format target (the swap chain image), no room bound.
+    const bool finalPass =
+        !dispatch && !s.stereo && !s.roomTargets && s.finalTarget.resource && full_screen_draw(vertices, instances);
+    if (!dispatch && !finalPass && (s.stereo || !s.roomTargets || !full_screen_draw(vertices, instances)))
         return PostOutcome::kNotPost;  // (a scene draw: per-eye territory; the cheap test first, every draw comes here)
     if (!(opts.stages & kStagePost)) return PostOutcome::kNotPost;
     Passing p;
     PostPlan plan;
-    if (!post_prepare(l, s, dispatch, vertices, instances, groups, plan))
-        return plan.perEyeMay ? PostOutcome::kNotPost : PostOutcome::kKeptSingle;
+    if (!post_prepare(l, s, dispatch, vertices, instances, groups, plan, finalPass))
+        return plan.perEyeMay && !finalPass ? PostOutcome::kNotPost : PostOutcome::kKeptSingle;
+    if (finalPass) {
+        final_begin(l, plan);
+        again(plan);
+        final_end(l, s, plan);
+        return PostOutcome::kDoubled;
+    }
     std::shared_ptr<Probe> probe;
     if (dispatch) probe_before(l, s, plan, probe);
     post_begin(l, s, dispatch, plan);
@@ -3001,6 +3088,11 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
         }
     }
     copyRegionOriginal(l, dst, x, y, z, src, box);
+    if (!ownCalls && !passing && dst && src && dst->pResource && src->pResource && !box && !x && !y && !z &&
+        dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+        src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && !dst->SubresourceIndex && !src->SubresourceIndex &&
+        room_of(src->pResource) && !room_of(dst->pResource))
+        final_from_copy(l, dst->pResource, src->pResource, D3D12_RESOURCE_STATE_COPY_SOURCE, "texture copy");
     // Stage 3: a copy out of a room texture into another texture (a per-view input of the upscaler) traces it to the
     // room texture; a copy of a pending hand-back's game output into a room texture takes ours along.
     if (!ownCalls && (opts.stages & kStageDlss) && dst && src && dst->pResource && src->pResource &&
@@ -3054,6 +3146,8 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
         resolveOriginal(l, dst, dstSub, src, srcSub, format);
     }
     Room rd{}, rs{};
+    if (srcSub == 0 && dstSub == 0 && !room_of(dst) && room_of(src))  // (into a submitted image: the final pass)
+        return final_from_copy(l, dst, src, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, "resolve");
     if (!(opts.stages & kStagePost) || !is_active() || !room_of(dst, &rd) || !room_of(src, &rs) || dstSub >= rd.mips ||
         srcSub >= rs.mips)
         return;
@@ -3343,6 +3437,7 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     s.rtN = 0;
     s.dsBound = s.dsRoom = false;
     s.rtFirst = nullptr;
+    s.finalTarget = {};
     s.otherRts = static_cast<uint8_t>(std::min<UINT>(n, 8) + (ds ? 1 : 0));  // (until the views are looked at)
     s.roomRts = 0;
     s.roomDepth = false;
@@ -3393,6 +3488,8 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
         s.roomDepth = depthRoom;
         s.otherRts = static_cast<uint8_t>(other);
     }
+    if (!room && n == 1 && !ds && (opts.stages & kStagePost) && plain_rtv(rts[0], s.finalTarget))
+        s.finalRtv = rts[0];  // (a final pass's candidate: one plain display-format target)
     if (!room) return omOriginal(l, n, rts, single, ds);
     if (other) {  // all or none: render targets of one array size (D3D12 takes the array index for all of them)
         if (say(kSayMixed, 8))
@@ -3549,6 +3646,7 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
         if (safe_copy(kSiteNarrowCopy, to, 0, 0, 0, from, nullptr)) l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
     }
     bump(kCopiesNarrowed);
+    if (b && !a) final_from_copy(l, dst, src, D3D12_RESOURCE_STATE_COPY_SOURCE, "CopyResource");
     if (say(kSayCopy, 4))
         logf("d3d12 multiview: CopyResource %p -> %p (one of them a room texture): copied slice 0 only (%u mip(s))",
              static_cast<void*>(src), static_cast<void*>(dst), mips);
@@ -3630,7 +3728,9 @@ DXGI_FORMAT readable(DXGI_FORMAT f) {
 }
 
 // The debug copy: slice 1's focus views (subresource of mip 0, slice 1), taken from `state` (slice 1's, as mirrored).
-void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURCE_STATES state, uint32_t slot) {
+// sub >= 0: that subresource of a texture of one slice (the final pass's texture of ours, its focus views at 0,0).
+void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURCE_STATES state, uint32_t slot,
+                int sub = -1) {
     Geometry g;
     AcquireSRWLockShared(&geometryLock);
     g = slotGeometry[slot % kFrames];  // (the pass's focus draws read this slot's constants)
@@ -3668,7 +3768,7 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
         debug.h = g.focusH;
         debug.rawGeometry = g;
     }
-    const UINT second = subresource(0, 1, 0, room.mips, 2);
+    const UINT second = sub >= 0 ? static_cast<UINT>(sub) : subresource(0, 1, 0, room.mips, 2);
     if (room.samples >
         1) {  // MSAA: slice 1 resolved whole into our single-sample copy (the focus views at its top left)
         D3D12_RESOURCE_BARRIER rb[2] = {};
@@ -3782,6 +3882,7 @@ enum { kSkipNotSource, kSkipMsaa, kSkipGeometry, kSkipOff };
 // A pass ends (its targets rebound, or its list closed): when it drew focus passes into the debug source, slice 1's focus
 // views are copied from the state the pass left it in (tracked: bound as a render target, then the game's barriers on
 // it). Independent of where or how the game moves the texture next.
+bool post_fallback();
 void finish_pass(List* l, ListState& s) {
     if (!s.debugTarget || !s.passFocusDraws) return;
     ID3D12Resource* target = s.debugTarget;
@@ -3790,7 +3891,7 @@ void finish_pass(List* l, ListState& s) {
     AcquireSRWLockExclusive(&tallyLock);
     tallies[target] += drawn;
     ReleaseSRWLockExclusive(&tallyLock);
-    if (!opts.debugImage || !is_active()) {
+    if (!(opts.debugImage || post_fallback()) || !is_active()) {
         debugSkipped[kSkipOff].fetch_add(1);
         return;
     }
@@ -3890,8 +3991,25 @@ struct Post {
     std::atomic<uint64_t> nextProbe{0};
     std::atomic<uint32_t> probesDone{0}, probesInconclusive{0};
     std::atomic<uint32_t> lastChanged{0}, lastDiffers{0};  // the last probe's counts (the tests)
+    // The final pass (the image submitted to OpenXR traced back): our texture (atlas-size, the target's format family,
+    // a render target at rest) and its RTV; this frame's final passes and the image they wrote; the focus image's
+    // source (FocusFrom) and the frames in a row without a post source (the debug fallback past kFallbackFrames).
+    std::mutex finalLock;
+    ComPtr<ID3D12Resource> finalTex;
+    ComPtr<ID3D12DescriptorHeap> finalRtvHeap;
+    D3D12_RESOURCE_DESC finalMade{};
+    DXGI_FORMAT finalView = DXGI_FORMAT_UNKNOWN, finalCopy = DXGI_FORMAT_UNKNOWN;
+    std::atomic<uint32_t> finalThis{0};
+    std::atomic<ID3D12Resource*> finalImage{nullptr}, finalImageSaid{nullptr};
+    std::atomic<uint64_t> finalPasses{0};
+    std::atomic<int> from{0};
+    uint32_t framesWithout = 0;  // (frame() only)
 };
 Post post;
+constexpr uint32_t kFallbackFrames = 30;
+bool post_fallback() {
+    return post.from.load(std::memory_order_relaxed) == static_cast<int>(FocusFrom::kDebugFallback);
+}
 constexpr uint64_t kProbeEvery = 900;  // frames between slice probes (one at the first doubled dispatch)
 
 // A resource of the game's released (its sentinel) or a room texture dropped: ours made for it retired.
@@ -4823,13 +4941,15 @@ void probe_frame() {
             counts2[1] ? "PASS" : "PASS for slice 0, slice 1 not told apart (a uniform image?)");
 }
 
+bool final_texture(const Geometry& g, const PlainRtv& target, PostPlan& plan, const char*& why);
+void note_final(ID3D12PipelineState* pso, uint32_t roomSrv, const PlainRtv& target, const char* why);
 bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
-                  PostPlan& plan) {
+                  PostPlan& plan, bool finalPass) {
     // (post_after checked `passing` and holds it now; plan.perEyeMay: where it stops before its verdict, a scene draw
     // goes on to stage 2 as before)
     plan.perEyeMay = true;
     if (!(opts.stages & kStagePost) || ownCalls || !is_active() || !device || !s.gamePso) return false;
-    if (!dispatch && (!s.roomTargets || s.otherRts || !full_screen_draw(vertices, instances)))
+    if (!dispatch && !finalPass && (!s.roomTargets || s.otherRts || !full_screen_draw(vertices, instances)))
         return false;  // (no room target, or a scene draw: per-eye territory)
     Geometry g;
     if (!geometry_now(g)) return false;
@@ -4846,9 +4966,9 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     PassTally t;
     t.rootUav = (dispatch ? s.computeUavSet : s.gfxUavSet) != 0;
     t.directHeap = shape->directHeap;
-    t.roomTarget = !dispatch && s.roomRts > 0;
+    t.roomTarget = finalPass || (!dispatch && s.roomRts > 0);  // (the final pass: its target ours in the focus pass)
     t.roomDepth = !dispatch && s.dsRoom;
-    t.otherTarget = !dispatch && s.otherRts > 0;
+    t.otherTarget = !finalPass && !dispatch && s.otherRts > 0;
     // The eye a draw's one viewport is over (a pending hand-back of that eye's is read as ours), else -1.
     int passEye = -1;
     if (!dispatch && s.vpN == 1) eye_of_viewport(g, s.vps[0], passEye);
@@ -4959,8 +5079,19 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     int transient = -1;  // (a Transient: the focus image held while it lasts)
     if (!why && l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
         why = "on a compute (or copy) list: async compute kept single";
-    if (!why && !dispatch && !(s.vpN == 1 && post_draw_area(g, s.vps[0], plan.vp, plan.sc)))
+    if (!why && finalPass) {  // (its viewport over the submitted image mapped to the atlas the room is laid out in)
+        SubmittedLayout lay;
+        D3D12_VIEWPORT atlasVp{};
+        why = final_target_why(s.finalTarget.samples, s.finalTarget.format);
+        if (!why && !submitted_layout(s.finalTarget.resource, lay))
+            why = "its target is a swap chain image not submitted as a projection view last frame";
+        if (!why && s.vpN != 1) why = "it sets more than one viewport";
+        if (!why) why = final_viewport(g, lay, s.vps[0], s.finalTarget.w, s.finalTarget.h, atlasVp);
+        if (!why && !post_draw_area(g, atlasVp, plan.vp, plan.sc)) why = "no focus views to draw into";
+        if (!why) final_texture(g, s.finalTarget, plan, why);
+    } else if (!why && !dispatch && !(s.vpN == 1 && post_draw_area(g, s.vps[0], plan.vp, plan.sc))) {
         why = "its viewport isn't the atlas or one eye (kept single)";
+    }
     if (!why && dispatch) {
         uint32_t n[3];
         DispatchCut cut;
@@ -5024,7 +5155,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         }
         plan.swaps[plan.nSwaps++] = {uses[u].param, heap.gpu + static_cast<UINT64>(heap.count + at) * heap.step};
     }
-    note_post(s.gamePso, dispatch, why ? why : post_verdict_name(PostVerdict::kDouble), t, groups);
+    if (finalPass)
+        note_final(s.gamePso, t.roomSrv, s.finalTarget, why);
+    else
+        note_post(s.gamePso, dispatch, why ? why : post_verdict_name(PostVerdict::kDouble), t, groups);
     s.handOut = output;
     s.handState = dispatch ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
     s.handNew = true;
@@ -5041,6 +5175,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         bump(kPostSingle);
         if (transient >= 0) post.transient[transient].fetch_add(1, std::memory_order_relaxed);
         if (output && (t.roomSrv || t.roomUav || nRoomRead)) note_single(s.gamePso, output, dispatch, why);
+        if (finalPass && t.roomSrv) note_single(s.gamePso, s.finalTarget.resource, false, why);
         return false;
     }
     for (const HandUse& h : hands) {  // (read by the doubled pass: nothing to write after it)
@@ -5058,6 +5193,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                   "doubled, but it reads an atlas-size texture outside the room (eye layout at focus coordinates): the "
                   "focus image held while it does",
                   t, groups);
+    }
+    if (finalPass) {  // (no room output: the focus image is our texture, copied after the draw)
+        plan.slot = frameSlot.load(std::memory_order_acquire);
+        return true;
     }
     post.doubled.fetch_add(1, std::memory_order_relaxed);
     plan.output = output;
@@ -5107,6 +5246,159 @@ void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
                    dispatch ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET, plan.slot);
         bump(kFinalCopies);
     }
+}
+
+// ---- the final pass: the draw that writes the image submitted to OpenXR, made again into a texture of ours ----
+
+void note_final(ID3D12PipelineState* pso, uint32_t roomSrv, const PlainRtv& target, const char* why) {
+    const uint64_t key = reinterpret_cast<uint64_t>(pso) * 1099511628211ull ^ reinterpret_cast<uint64_t>(why) ^ 0x5a5a;
+    AcquireSRWLockExclusive(&post.sayLock);
+    const bool first = post.said.size() < 256 && post.said.insert(key).second;
+    ReleaseSRWLockExclusive(&post.sayLock);
+    if (!first) return;
+    std::pair<uint64_t, uint64_t> h{};
+    AcquireSRWLockShared(&vsHashLock);
+    if (const auto it = vsHashes.find(pso); it != vsHashes.end()) h = it->second;
+    ReleaseSRWLockShared(&vsHashLock);
+    logf(
+        "d3d12 multiview: post: final pass %p %016llx %016llx reading %u room SRV(s) into a non-room target %p "
+        "%llux%u fmt %d (a submitted swap chain image): %s%s",
+        static_cast<void*>(pso), static_cast<unsigned long long>(h.first), static_cast<unsigned long long>(h.second),
+        roomSrv, static_cast<void*>(target.resource), static_cast<unsigned long long>(target.w), target.h,
+        static_cast<int>(target.format), why ? "kept single: " : "doubled into our focus image", why ? why : "");
+}
+
+// Our texture for the final pass (made again when the target's format family changes or the atlas does), its RTV in
+// the game's view format. False with why (the memory guard, a creation refused).
+bool final_texture(const Geometry& g, const PlainRtv& target, PostPlan& plan, const char*& why) {
+    DXGI_FORMAT oursFormat, copyFormat;
+    final_formats(target.format, oursFormat, copyFormat);
+    std::lock_guard<std::mutex> lock(post.finalLock);
+    const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                0,
+                                2ull * g.eyeW,
+                                g.eyeH,
+                                1,
+                                1,
+                                oursFormat,
+                                {1, 0},
+                                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    if (!post.finalTex || post.finalMade.Width != d.Width || post.finalMade.Height != d.Height ||
+        post.finalMade.Format != d.Format) {
+        Own own;
+        ComPtr<ID3D12Resource> made;
+        if (!post.finalRtvHeap) {
+            const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+            if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&post.finalRtvHeap)))) {
+                why = "our RTV heap not made";
+                return false;
+            }
+        }
+        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramFinal)) {
+            why = "our texture left out (the video memory guard)";
+            return false;
+        }
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                   nullptr, IID_PPV_ARGS(&made)))) {
+            why = "our texture not made (CreateCommittedResource failed)";
+            return false;
+        }
+        bury(std::move(post.finalTex));  // (lists recorded before may still draw into it)
+        post.finalTex = made;
+        post.finalMade = d;
+        post.finalView = DXGI_FORMAT_UNKNOWN;
+        logf("d3d12 multiview: post: final pass: our texture %llux%u fmt %d made (the game's target %p %llux%u fmt %d)",
+             static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format),
+             static_cast<void*>(target.resource), static_cast<unsigned long long>(target.w), target.h,
+             static_cast<int>(target.format));
+    }
+    if (post.finalView != target.format) {  // (an RTV is read when it's bound: rewriting it leaves recorded lists be)
+        D3D12_RENDER_TARGET_VIEW_DESC v{};
+        v.Format = target.format;
+        v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        rtvOriginal(device.Get(), post.finalTex.Get(), &v, post.finalRtvHeap->GetCPUDescriptorHandleForHeapStart());
+        post.finalView = target.format;
+        post.finalCopy = copyFormat;
+    }
+    if (plan.sc.right > static_cast<LONG>(d.Width) || plan.sc.bottom > static_cast<LONG>(d.Height)) {
+        why = "the focus views don't fit our texture";  // (safe validation: never a draw past ours)
+        return false;
+    }
+    plan.ours = post.finalTex.Get();
+    plan.oursRtv = post.finalRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    return true;
+}
+
+void final_begin(List* l, const PostPlan& plan) {
+    omOriginal(l, 1, &plan.oursRtv, FALSE, nullptr);
+    viewportsOriginal(l, 1, &plan.vp);
+    scissorsOriginal(l, 1, &plan.sc);
+    for (uint32_t i = 0; i < plan.nSwaps; ++i) gfxTableOriginal(l, plan.swaps[i].param, {plan.swaps[i].gpu});
+}
+
+// The game's tables, target, viewport and scissor back; our texture's focus views copied into the focus image.
+void final_end(List* l, ListState& s, const PostPlan& plan) {
+    for (uint32_t i = 0; i < plan.nSwaps; ++i)
+        gfxTableOriginal(l, plan.swaps[i].param, {s.gfxTables[plan.swaps[i].param]});
+    omOriginal(l, 1, &s.finalRtv, FALSE, nullptr);
+    if (s.vpN) viewportsOriginal(l, s.vpN, s.vps);
+    if (s.scN) {
+        scissorsOriginal(l, s.scN, s.scs);
+    } else {
+        const D3D12_RECT whole{static_cast<LONG>(s.vps[0].TopLeftX), static_cast<LONG>(s.vps[0].TopLeftY),
+                               static_cast<LONG>(s.vps[0].TopLeftX + s.vps[0].Width),
+                               static_cast<LONG>(s.vps[0].TopLeftY + s.vps[0].Height)};
+        scissorsOriginal(l, 1, &whole);
+    }
+    bump(kPostDraws);
+    post.finalPasses.fetch_add(1, std::memory_order_relaxed);
+    DXGI_FORMAT copyFormat;
+    {
+        std::lock_guard<std::mutex> lock(post.finalLock);
+        copyFormat = post.finalCopy;
+    }
+    if (opts.debugImage) return;  // (the debug source's copies make the image then)
+    if (post_fallback()) {        // (seen: the post source is back from the next frame on)
+        post.finalThis.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const Room ours{copyFormat, 1, 1, 0};
+    const uint64_t before = debug.copies.load();
+    debug_copy(l, plan.ours, ours, D3D12_RESOURCE_STATE_RENDER_TARGET, plan.slot, 0);
+    if (debug.copies.load() == before) return;  // (refused: logged by the validation)
+    bump(kFinalCopies);
+    post.finalThis.fetch_add(1, std::memory_order_relaxed);
+    post.finalImage.store(s.finalTarget.resource, std::memory_order_relaxed);
+}
+
+// A copy or resolve of a room texture into a submitted swap chain image (the game's last write a copy, e.g. after an
+// MSAA resolve or an upscaler's output): its slice 1's focus views are the focus image.
+void final_from_copy(List* l, ID3D12Resource* dst, ID3D12Resource* src, D3D12_RESOURCE_STATES srcState,
+                     const char* what) {
+    Room room;
+    SubmittedLayout lay;
+    if (!(opts.stages & kStagePost) || !is_active() || opts.debugImage || !room_of(src, &room) ||
+        !submitted_layout(dst, lay))
+        return;
+    Geometry g;
+    if (!geometry_now(g)) return;
+    if (post_fallback()) {  // (seen: the post source is back from the next frame on)
+        post.finalThis.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const uint64_t before = debug.copies.load();
+    debug_copy(l, src, room, srcState, frameSlot.load(std::memory_order_acquire));
+    if (debug.copies.load() == before) return;
+    bump(kFinalCopies);
+    post.finalThis.fetch_add(1, std::memory_order_relaxed);
+    post.finalImage.store(dst, std::memory_order_relaxed);
+    if (say(kSayFinal, 8))
+        logf(
+            "d3d12 multiview: post: final pass: a %s of room %p (fmt %d) into the submitted image %p: its slice 1 is "
+            "the focus image",
+            what, static_cast<void*>(src), static_cast<int>(room.format), static_cast<void*>(dst));
 }
 
 // Stage 3: each room texture's subresource states as the lists closed last left them (a list that doesn't move one
@@ -5836,7 +6128,8 @@ void post_frame() {
     for (int i = 0; i < kTransients; ++i) kept += tr[i] = post.transient[i].exchange(0);
     const uint32_t atlas = post.atlasOther.exchange(0), doubled = post.doubled.exchange(0);
     ID3D12Resource* last = post.lastOutput.exchange(nullptr);
-    const bool noDisplay = doubled && !last;
+    const uint32_t finals = post.finalThis.exchange(0);
+    const bool noDisplay = doubled && !last && !finals;
     const bool hold = kept || atlas || noDisplay;
     AcquireSRWLockExclusive(&post.singleLock);
     const Post::Single single = post.single;
@@ -5876,7 +6169,19 @@ void post_frame() {
             log_line("d3d12 multiview: post: focus image shown again: last frame's post whole");
         }
     }
-    if (last && !opts.debugImage && last != post.finalSource.exchange(last)) {
+    const auto before = static_cast<FocusFrom>(post.from.load());
+    const FocusFrom now = focus_from(finals > 0, last != nullptr, post.framesWithout, kFallbackFrames, before);
+    if (now != before) {
+        post.from.store(static_cast<int>(now));
+        if (say(kSayFrom, 64))  // (each change, up to 64: a source that comes and goes isn't logged every frame)
+            logf("d3d12 multiview: post: focus image source: %s (was %s)%s", focus_from_name(now),
+                 focus_from_name(before), now == FocusFrom::kDebugFallback ? ": 30 frames in a row without one" : "");
+    }
+    if (finals) {  // (the image submitted to OpenXR: later than any room output, which then isn't copied)
+        post.finalSource.store(nullptr);
+        if (ID3D12Resource* img = post.finalImage.exchange(nullptr); img && img != post.finalImageSaid.exchange(img))
+            logf("d3d12 multiview: post: the focus image from the final pass into the submitted image %p", img);
+    } else if (last && !opts.debugImage && last != post.finalSource.exchange(last)) {
         Room room;
         const bool known = room_of(last, &room);
         logf(
@@ -6154,9 +6459,11 @@ void frame(const Geometry& g) {
 }
 
 bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
+    const bool fallback = post_fallback();  // (no post source for 30 frames: the debug view, tonemapped by us)
     const bool fromFinal =
-        !opts.debugImage && (opts.stages & kStagePost);  // the game's final output, not the debug view
-    if ((!opts.debugImage && !fromFinal) || !device || !queue || !debug.copies.load() || !is_active()) return false;
+        !opts.debugImage && (opts.stages & kStagePost) && !fallback;  // the game's final output, not the debug view
+    if ((!opts.debugImage && !fromFinal && !fallback) || !device || !queue || !debug.copies.load() || !is_active())
+        return false;
     if (!focus_ready() || (fromFinal && (post.held.load() || post_blocked()))) {
         bump(
             kFramesHeld);  // (half the scene drawn into the focus views, or last frame's post not whole: the eyes alone)
@@ -6554,6 +6861,54 @@ int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput,
     return 2;
 }
 
+void swapchain_images(const void* chain, ID3D12Resource* const* images, uint32_t n) {
+    AcquireSRWLockExclusive(&chainLock);
+    for (auto it = chainOf.begin(); it != chainOf.end();) it = it->second == chain ? chainOf.erase(it) : std::next(it);
+    for (uint32_t i = 0; i < n; ++i)
+        if (images[i]) chainOf[images[i]] = chain;
+    ReleaseSRWLockExclusive(&chainLock);
+    logf(
+        "d3d12 multiview: post: swap chain %p's %u image(s) known (the final pass is the draw, copy or resolve that "
+        "writes one submitted as a projection view)",
+        chain, n);
+}
+void swapchain_gone(const void* chain) {
+    AcquireSRWLockExclusive(&chainLock);
+    for (auto it = chainOf.begin(); it != chainOf.end();) it = it->second == chain ? chainOf.erase(it) : std::next(it);
+    submittedNow.erase(chain);
+    ReleaseSRWLockExclusive(&chainLock);
+}
+void submitted(const SubmittedView* subs, uint32_t n) {
+    std::unordered_map<const void*, SubmittedLayout> now;
+    for (uint32_t v = 0; v < n && v < 2; ++v) {
+        SubmittedLayout& lay = now[subs[v].chain];
+        lay.on[v] = true;
+        lay.x[v] = subs[v].x;
+        lay.y[v] = subs[v].y;
+        lay.w[v] = subs[v].w;
+        lay.h[v] = subs[v].h;
+    }
+    AcquireSRWLockExclusive(&chainLock);
+    const bool changed =
+        now.size() != submittedNow.size() || std::any_of(now.begin(), now.end(), [](const auto& e) {
+            const auto it = submittedNow.find(e.first);
+            return it == submittedNow.end() || std::memcmp(&it->second, &e.second, sizeof(SubmittedLayout)) != 0;
+        });
+    submittedNow = std::move(now);
+    ReleaseSRWLockExclusive(&chainLock);
+    if (changed && n)
+        logf(
+            "d3d12 multiview: post: submitted projection views: view 0 on %p at %d,%d %dx%d, view 1 on %p at %d,%d "
+            "%dx%d",
+            subs[0].chain, subs[0].x, subs[0].y, subs[0].w, subs[0].h, n > 1 ? subs[1].chain : nullptr,
+            n > 1 ? subs[1].x : 0, n > 1 ? subs[1].y : 0, n > 1 ? subs[1].w : 0, n > 1 ? subs[1].h : 0);
+}
+int post_source() {
+    return post.from.load();
+}
+uint64_t final_passes() {
+    return post.finalPasses.load();
+}
 void set_stages(uint32_t stages, bool debugImage) {
     const uint32_t now = recording.load() ? stages : 0;
     if (opts.stages != now || opts.debugImage != debugImage)

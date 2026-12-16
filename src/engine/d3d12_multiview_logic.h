@@ -721,6 +721,101 @@ inline bool display_referred(DXGI_FORMAT f) {
     const int r = colour_rank(f);
     return r == 1 || r == 2;
 }
+// The final pass (F1b stage 1): the draw (or copy, or resolve) that writes the image the game submits to OpenXR (a
+// swap chain image named by a projection view at xrEndFrame), traced back from that image, whatever pass it is (the
+// tonemap, FXAA, an upscaler's output path, the menu's). A draw is made again into a texture of ours of the atlas's size.
+// The submitted views of one swap chain image: each view's rect on it (`on` false: that view is on another chain).
+struct SubmittedLayout {
+    bool on[2] = {};
+    int32_t x[2] = {}, y[2] = {}, w[2] = {}, h[2] = {};
+};
+// The game's viewport over the image (its pixels) to the atlas viewport the room's slice 1 is laid out in: over both
+// views side by side (left then right, equal sizes), the whole atlas; over one view (or the whole image when that view
+// is the only one on it), that eye. False with why: another viewport, or views laid out otherwise.
+inline const char* final_viewport(const Geometry& g, const SubmittedLayout& lay, const D3D12_VIEWPORT& vp,
+                                  uint64_t imageW, uint32_t imageH, D3D12_VIEWPORT& atlas) {
+    auto about = [](double a, double b) { return std::fabs(a - b) < 1.0; };
+    auto over = [&](double x, double y, double w, double h) {
+        return about(vp.TopLeftX, x) && about(vp.TopLeftY, y) && about(vp.Width, w) && about(vp.Height, h);
+    };
+    if (!g.eyeW || !g.eyeH) return "no eye size yet";
+    atlas = {0, 0, static_cast<float>(2 * g.eyeW), static_cast<float>(g.eyeH), vp.MinDepth, vp.MaxDepth};
+    if (lay.on[0] && lay.on[1]) {
+        const bool sideBySide =
+            lay.x[1] == lay.x[0] + lay.w[0] && lay.y[0] == lay.y[1] && lay.w[0] == lay.w[1] && lay.h[0] == lay.h[1];
+        if (sideBySide && over(lay.x[0], lay.y[0], 2.0 * lay.w[0], lay.h[0])) return nullptr;
+        for (int e = 0; e < 2; ++e)
+            if (over(lay.x[e], lay.y[e], lay.w[e], lay.h[e])) {
+                atlas.TopLeftX = static_cast<float>(e * g.eyeW);
+                atlas.Width = static_cast<float>(g.eyeW);
+                return sideBySide ? nullptr : "its views aren't side by side on the image (one eye drawn: kept single)";
+            }
+        return "its viewport isn't over the submitted views";
+    }
+    for (int e = 0; e < 2; ++e)
+        if (lay.on[e] && (over(lay.x[e], lay.y[e], lay.w[e], lay.h[e]) || over(0, 0, double(imageW), imageH))) {
+            atlas.TopLeftX = static_cast<float>(e * g.eyeW);
+            atlas.Width = static_cast<float>(g.eyeW);
+            return nullptr;
+        }
+    return lay.on[0] || lay.on[1] ? "its viewport isn't over the submitted view" : "not a submitted image";
+}
+inline const char* final_target_why(uint32_t samples, DXGI_FORMAT view) {
+    if (samples != 1) return "its target is multisampled (our texture is single-sample)";
+    if (!colour_rank(view)) return "its target isn't a colour format we copy";
+    return nullptr;
+}
+// Our final-pass texture's format (typeless where the family has one: the game's own view format, sRGB or not, made
+// on it) and the copy's (the same bytes, read as they are: never decoded from sRGB on the way to the focus image).
+inline void final_formats(DXGI_FORMAT view, DXGI_FORMAT& ours, DXGI_FORMAT& copy) {
+    switch (view) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            ours = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+            copy = DXGI_FORMAT_R8G8B8A8_UNORM;
+            return;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            ours = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+            copy = DXGI_FORMAT_B8G8R8A8_UNORM;
+            return;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            ours = DXGI_FORMAT_R10G10B10A2_TYPELESS;
+            copy = DXGI_FORMAT_R10G10B10A2_UNORM;
+            return;
+        default:
+            ours = copy = view;
+    }
+}
+// The post's focus image source after a frame (post_frame): the final pass's texture of ours when one was drawn (it
+// reads the room's last outputs: the latest display image), else the last doubled room output in a display format,
+// else, after `fallbackAfter` frames in a row with neither, the debug source (the scene colour's slice 1, tonemapped by
+// us) until a post source comes back.
+enum class FocusFrom { kNone, kRoomOutput, kFinalPass, kDebugFallback };
+inline FocusFrom focus_from(bool finalPass, bool roomOutput, uint32_t& framesWithout, uint32_t fallbackAfter,
+                            FocusFrom before) {
+    if (finalPass) return framesWithout = 0, FocusFrom::kFinalPass;
+    if (roomOutput) return framesWithout = 0, FocusFrom::kRoomOutput;
+    if (framesWithout < fallbackAfter) ++framesWithout;
+    return framesWithout >= fallbackAfter ? FocusFrom::kDebugFallback
+                                          : (before == FocusFrom::kDebugFallback ? before : FocusFrom::kNone);
+}
+inline const char* focus_from_name(FocusFrom f) {
+    switch (f) {
+        case FocusFrom::kNone:
+            return "none (held)";
+        case FocusFrom::kRoomOutput:
+            return "the last doubled room output in a display format (its slice 1)";
+        case FocusFrom::kFinalPass:
+            return "the final pass drawn again into our texture";
+        case FocusFrom::kDebugFallback:
+            return "the debug source (the scene colour's slice 1, tonemapped by us): no post source";
+    }
+    return "?";
+}
 
 // A full-screen draw's place in slice 1: over the whole atlas (one viewport), scissored to both focus views; over one
 // eye, its viewport moved over that eye's focus view (x = eye x focusW) and scissored to it, so a pass that reads by
