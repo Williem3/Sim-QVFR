@@ -438,7 +438,7 @@ default and when it's called. Any method you don't override answers "the core's 
 | **Focus area size and position** | The sharp box's size and offset, changed live | Apply `qvfr_set_live` (the focus box's share of the eye, width and height). |
 | **Eye tracking** | The focus box follows the player's eyes | Aim the focus views from `qvfr_set_gaze` and record each frame (the row above). The core reads the tracker, applies the dead-zone, and makes both eyes' boxes meet where the eyes converge (next row). `wants_gaze` 1 is only for a game without the core's QVFR (`has_qvfr` 0) that follows the gaze itself. |
 | **Convergence** (required for any game with near objects: a cockpit, a dashboard, hands) | Both eyes' focus boxes cover the same thing, near or far: the dash sits in both boxes, not in one eye's and beside the other's | Answer `qvfr_fixation_m` with how far away the player looks, in metres; the core turns both boxes to meet there (eye tracking or fixed). Don't measure it yourself: `sqvfr::Fixation` (`host->fixation_*`) reads your scene depth at the box's centre without stalling and smooths it (D3D11). Start it on the game's device, each frame `request` with your scene depth, the left eye's rectangle in it, the texel and tangents to read at (`qvfr_set_fixation_aim`'s) and your depth terms (`depth = a + b / z`, z in metres; a reversed infinite projection: `a = 0`, `b` = its near plane), then `frame_end`; answer `metres()`. 0 (or no answer) leaves the boxes parallel: correct only at infinity. Check it on rung 4: with the outline on, the dash sits inside both eyes' boxes. "Convergence: the details" below has the thread, the depth formats, `step`, the depth terms of other projections and the log lines to check. |
-| **Foveated DLAA / DLSS (and FSR)** | DLAA on the periphery, DLAA or upscaling on the focus views | Your views need what the upscaler needs: colour, depth and motion vectors per view, and sub-pixel jitter. Apply `qvfr_jitter_views` to the cameras you draw with, and `qvfr_set_dlss` for the settings. `qvfr_target_sizes` reports render and output sizes. |
+| **Foveated DLAA / DLSS (and FSR)** | DLAA on the periphery, DLAA or upscaling on the focus views, by NVIDIA DLSS or AMD FSR as the player's `[dlss]` settings say | The core runs the upscaler for you (appended to ABI 1 on 2026-12-16): hand `sqvfr::upscale_evaluate` each view's colour, depth, motion vectors and the jitter it was drawn with; the core picks DLSS or FSR from the player's `[dlss]` settings and the GPU, makes and remakes the features, and writes the result where you say. Each frame ask `sqvfr::upscale_state` (on, the render scale to draw a focus view at, the mip bias) and `sqvfr::upscale_jitter` (the jitter to draw with). No motion vectors of your own: `sqvfr::vectors_make` with `SQVFR_VECTORS_UPSCALER` makes them, and its `motionTexture` passes straight in. "The upscaler service: the details" below. (Older ways, kept: apply `qvfr_jitter_views` to the cameras you draw with and `qvfr_set_dlss` for the settings, and run your own upscaler; `qvfr_target_sizes` reports render and output sizes.) |
 | **Frame generation** (Sim-QVFR's own 2x: D3D11 games on the layer's D3D11 compositor, ACE's D3D12 replay composition through D3D11On12) | The game at half the headset's refresh, the frames between made by the core from the game's motion (Fixed 2x or Automatic) | Motion vectors and depth per view, full resolution, with every moving object in them (other cars, traffic) and the head's own motion taken out: `framegen_caps` (`vectors`, `depth`, `focusVectors`, `uiMask`) and, each xrEndFrame, `framegen_view` for views 0-1 (the eyes) and 2-3 (the focus views), plus `qvfr_ui_mask` for the HUD's coverage (with `qvfr_separate_views` only: one R8 texture laid out as your atlas, 1 minus the UI's coverage, asked right after the atlas). Draw the vectors only while `sqvfr::framegen_wanted(host)` says so. A D3D12 game hands its textures instead of D3D11 views (`api` 1, with `motionState` / `depthState`: the states they rest in on the game's queue); the core wraps them (D3D11On12) and warps on that queue. Vectors that still carry the head's motion: report `headRemoved` 0 and the core takes a head-only reprojection out of them. Particles, smoke and spray (transparent, no vectors of their own): hand a `reactive` mask (one channel 0-1 over the vectors' texels, such as your DLSS bias mask; `reactiveState` with `api` 1) and the core keeps the real frame's pixels there instead of dragging them with the surface behind; `reactiveBits` says how the core reads that mask where the player's ini doesn't (1-255: a texel is held where its byte has one of those bits; -1: by its value; 0: the mask stays off, the core's default). Glass: hand the view's colour before its translucent layers and after them (`glassOpaque`, `glassComposed`, over the vectors' texels; `glassState` with `api` 1) and the core takes where they differ as pixels that don't move with the vectors. The views you hand over are yours, on the game's device, valid until that view's next pass. A mod that reports no vectors leaves frame generation off in its game. Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"`. A game without motion vectors of its own can have the core make them (appended to ABI 1 on 2026-12-12): hand `sqvfr::vectors_make` each view's depth and its camera of this frame and the last, and `sqvfr::framegen_view_from` turns the result into this entry's answer ("The vector helper: the details" below). "Frame generation: is it running?" below has the log lines that say why it isn't. |
 | **Focus mask and corner radius** | The focus views skip pixels outside the focus shape (a rounded box, or a free-form outline) | Turn on `focusMask` (section 7). Apply `qvfr_set_focus_mask` (the focus area and a margin): keep the focus views from rendering outside the area, for example with a depth mask drawn before the scene so its draws skip those pixels (early depth). Stay a margin outside the shape, so nothing that is shown, or that DLSS, sharpening or ambient occlusion read next to it, is lost. The rounding and the feather come with `qvfr_set_look`. The mask's triangles are the core's (appended to ABI 1 on 2026-12-12): hand `sqvfr::focus_mask_mesh(host, area, margin, width, height, out, &share)` the area and margin `qvfr_set_focus_mask` gave you, with the four values of the last `qvfr_set_focus_visible` copied into `area.visible` (that area always says the whole box; the part the headset shows comes separately, and only differs where the runtime composes the views itself: leave it out and you mask less than the compositor leaves out), and your focus view's size in texels; you get a triangle list in the focus view's clip space (exactly what the compositor leaves out, the margin kept) and the share of its texels saved. Ask when the shape, the margin, the visible part or the focus view's size changes and keep the mesh, not every frame. Draw it into the focus viewport's depth at the nearest depth (a viewport whose MinDepth and MaxDepth are both the near value), depth only, before the pass's first depth-tested draw, and put the game's state back. The core clamps what you hand over as its own path does (a radius 0..1, an outline's points 0..1) and treats a value that isn't finite as nothing to mask. The log says `focus mask mesh (<modId>): asked for ...` for a set of inputs not among the last few asked (32 lines a process). An older core answers 0 (no mesh): go on without a mask. |
 | **View crop** | The game stops drawing the edges a helmet would hide | Turn on `fovCrop` (section 7). Nothing else when the game renders the field of view OpenXR gives it: the core narrows it. A game with fixed cameras has to apply the layout's `cropWidth` / `cropHeight`. |
@@ -660,6 +660,121 @@ over, when your depth is complete, any jitter you draw with. The core only does 
 jitter, the clip shift, the head options' state and the gaps and out-of-step calls counted (off by default). An older
 core has no entry: `sqvfr::vectors_offered` is false and `sqvfr::vectors_make` answers false without touching `out`.
 
+### The upscaler service: the details
+
+`sqvfr::upscale_*` (`host->upscale_start`, `_state`, `_jitter`, `_evaluate`, `_stop`, appended to ABI 1 on 2026-12-16)
+run your views through NVIDIA DLSS (DLAA, or super resolution on a focus view drawn smaller) or AMD FSR (its native AA,
+or upscaling). You find the views in your game and draw them with the jitter the core gives; the core does the
+upscaler. Every fix for your own game (glass, lights, a TAA chain of the game's own, anything about its cars) stays
+in your mod, around these calls: the service is the same for every game. On a core without the entries
+`sqvfr::upscale_offered` is false and every wrapper answers false and leaves your structs as they were: draw as
+without an upscaler.
+
+**One convention for everything** (`mod_api.h` above `SqvfrUpscaleStart` has it in full):
+
+- Views: 0-1 the eyes, 2-3 their focus views. One feature each.
+- **Jitter**: the projection's sub-pixel jitter in the view's render pixels, x right, y down: the image is moved by it.
+  Put it into your projection as the clip shift (2 jx / renderWidth, -2 jy / renderHeight), added to clip x and y
+  (times w) after the projection; `upscale_jitter` hands you that shift too. The same convention as
+  `SqvfrVectorsView::jitter`. The phase moves on once a frame, at the core's xrEndFrame.
+- **Motion vectors**: `R16G16_FLOAT`, render pixels, x right, y down, from where a pixel's point is now to where it
+  was in the frame before, both places **without** jitter (no jitter, and no jitter difference, in them). That is
+  exactly what `vectors_make` with `SQVFR_VECTORS_UPSCALER` makes: pass its `motionTexture` as `motion`, origin 0, 0,
+  and its `jitter` field is the jitter you gave it.
+- **Depth**: `depthTerms` as for convergence and the vector helper, depth = a + b / distance in metres (the table in
+  "Convergence: the details"). The core reads from them whether your depth is reversed (1 near) or ordinary, whether
+  the far plane is infinite, and the near and far planes FSR asks for. A change of convention makes the feature again.
+- **Frames**: the core's xrEndFrame is the frame boundary: live settings are taken there, the jitter's phase moves on,
+  and a view's history counts frames evaluated one after the other. Call `upscale_evaluate` before your xrEndFrame of
+  the frame the view belongs to, on the same thread. (A game whose xrEndFrame isn't on its drawing thread isn't served
+  in this version; an entry for its own frame boundary can be appended.)
+
+**What you hand over**
+
+- `upscale_start(host, device, start)` once a session, with the game's `ID3D11Device`: `api` 0 (D3D11), `views` (bit n
+  for view n: `0x3` the eyes, `0xF` the eyes and the focus views) and `colourRange`: `SQVFR_UPSCALE_COLOUR_HDR` (linear
+  HDR, the scene before tone mapping: the upscaler's own exposure) or `SQVFR_UPSCALE_COLOUR_LDR` (already in 0..1).
+  True: the service is yours for the session (on or off now, as the player's `[dlss] on` says). False: it isn't, the
+  log says why; draw as without.
+- `upscale_state(host, state)` each frame before you draw, `state.view` set: `on`, `upscaler`
+  (`SQVFR_UPSCALE_DLSS` / `_FSR`), `renderScale` (1 for the eyes and DLAA; a focus view the player's focus mode, such as
+  0.5 at Performance: draw it at `sqvfr::upscale_render_size(outputSize, renderScale)` each way), `mipBias` (the
+  player's texture sharpening: sample textures with it while the view is upscaled; 0 otherwise) and `jitterPhases`.
+  Any thread, cheap.
+- `upscale_jitter(host, j)` each frame before you draw the view, with the view and the sizes you will draw it at and
+  upscale it to. True: draw with `j.jitter` (or add `j.clipShift` to your projection). False: draw without (0, 0): the
+  view won't be evaluated this frame (off, a new size or mode settling, a refusal, an evaluation that failed, or not
+  evaluated the frame before), so a view left as drawn never shakes.
+- `upscale_evaluate(host, context, view)` once per view and frame, on the thread that draws with the game's immediate
+  context, after the view's colour, depth and vectors are complete: `colour` and `colourRect` (x, y, width, height at
+  the render size), `depth` and `motion` with the render rectangle's top-left in each (`depthOrigin`, `motionOrigin`),
+  `output` and `outputRect` (any size at or above the render size: equal is DLAA / FSR's native AA, larger is
+  upscaling), `depthTerms`, `jitter` as you drew it, `reset` 1 when the history must go (a camera cut, a teleport, back
+  from a pause; the core resets on its own after a frame without an evaluation and at a new feature), and `fovY`, the
+  view's vertical field of view in radians (FSR asks; 0: 90 degrees, said once). True: the output rectangle holds the
+  result. False: the output is untouched; show the view as drawn (or stretched, for a focus view drawn smaller).
+- `upscale_stop(host, context)` at your session's end (the core also stops on its own when the session ends).
+
+**The format contract** (anything else is refused with a line naming the texture's size, format, samples and bind
+flags): every input a single-sample `ID3D11Texture2D` on the context's device. The colour bound as a shader resource
+in a typed format other than sRGB (an sRGB colour isn't taken in this version); the depth bound as a shader resource,
+`R32_FLOAT` or a typeless depth format (`R32_TYPELESS`, `R24G8_TYPELESS`, `R32G8X24_TYPELESS`, `R16_TYPELESS`); the
+vectors `R16G16_FLOAT` (copied, so no binding is needed); the output single-sample, default usage, in the colour's
+format family (the same typeless group: an `R16G16B16A16_FLOAT` colour into an `R16G16B16A16_*` output), and it may be
+the colour texture itself (the result lands over the view in place). Every rectangle inside its texture. NGX and FSR
+take whole textures, so the core copies your depth (through a small draw: a depth-stencil texture can't be box-copied)
+and vectors (and, under FSR, the colour) into its own at the render size, and the result back into your output
+rectangle. Under DLSS the colour is read where it is.
+
+**What the core does**: picks the upscaler and logs why: DLSS where the player's `[dlss] upscaler` is `dlss` and the
+GPU is NVIDIA's; FSR where the player asks for it, or where DLSS can't run (not an NVIDIA GPU, NGX refusing to start,
+a build without NGX). It makes a feature per view at its sizes, mode, the player's preset (the eyes' `eye_preset`, the
+focus views' `focus_preset`; NGX's default for the mode where the DLL lacks one), the FSR version and the depth's
+convention, and makes it again when any of them changes: a change of size once it has held 500 ms (the view is left as
+drawn meanwhile, one view's feature made a frame), a change of the player's settings once they have held 500 ms
+(texture sharpening alone at once). A focus view whose super resolution can't be made goes to DLAA for the rest of the
+settings (`renderScale` 1, said). The player's `[dlss]` settings in `sim-qvfr.ini` drive it, live: `on`, `upscaler`,
+`focus_scale`, `focus_preset`, `eye_preset`, `texture_sharpening`, `fsr_version` and `folder` (another
+`nvngx_dlss.dll`, at the start). The launcher's DLSS pane and the headset menu's DLSS page write them; in this version
+they are offered only for games whose DLSS the core knows, not yet for a game a mod adds. It works with its D3D11 hooks bypassed (your observers see none of its calls), never waits on the
+GPU, keeps no reference on your textures after a call, and puts the context's state back: everything but the
+stream-output targets, which it doesn't touch (the input assembler, every shader stage with its constant buffers,
+resources and samplers, the compute UAVs, the output merger's targets, depth and UAVs, blend and depth-stencil state,
+the rasterizer state, viewports, scissors and the predicate). Everything is let go at `upscale_stop` or the session's
+end: the features released, NGX and FSR shut down.
+
+**What stays in your mod**: finding the views, their colour and depth in your game, and where the scene is complete;
+drawing with the jitter (your projection, your way); your game's vectors, or `vectors_make`'s; every fix for your
+game's artefacts and every tuning value, in your settings.
+
+**Not in this version** (each can be appended as an optional input whose default is today's behaviour): moving
+objects' own motion (object slots), half-size vectors, a bias / reactive mask, an exposure scale, D3D12 games,
+DLSS-NR, a frame-boundary entry for a game that ends frames on another thread.
+
+**The log lines** (in the game's session log):
+
+| The line | What it tells you |
+| --- | --- |
+| `upscale: <modId>: started: views <list>; colour <linear HDR\|already 0..1>; [dlss] on=<0\|1>, upscaler <dlss\|fsr>, ...; jitter <n> phases` | `upscale_start` took your declaration, with the player's settings. `off now (the player's [dlss] on=0): ...` follows when it is off. |
+| `upscale: <modId>: not started: <why>` | `upscale_start` false: api, no views, a second start, the core's own DLSS views already in the process, a build without NGX and FSR, or no upscaler could start (the line before says why). |
+| `upscale: <modId>: <NVIDIA DLSS\|AMD FSR> runs the views (<why>)` | Which upscaler, and why: `the player's [dlss] upscaler=dlss on an NVIDIA GPU`, `the player's [dlss] upscaler=fsr`, or `AMD FSR where DLSS can't run: <the GPU isn't NVIDIA's (vendor 0x....)\|NGX didn't start (...)\|this build has no NGX SDK>`. |
+| `upscale: <modId>: no upscaler runs: <why>: the views left as drawn until the settings change` | Neither could start under these settings. |
+| `upscale: <modId>: view <n>: feature made in <ms> ms: <w>x<h> to <ow>x<oh> (<mode>), <upscaler and preset>, depth <reversed\|ordinary>, colour format <n> (<range>)` | A feature made; `remade ... (<what> changed)` when made again (size, upscaler, preset, FSR version, colour format, depth convention). The milliseconds are the hitch. |
+| `upscale: <modId>: view <n>: its feature at ... couldn't be made (<NGX\|FSR> 0x<code>): the view left as drawn, ...` | NGX or FSR refused those sizes and settings; not tried again until they change. With a focus view upscaled: `super resolution on the focus views off until the settings change: their render scale is 1 (...)`. |
+| `upscale: <modId>: view <n>: a new size <w>x<h> to <ow>x<oh>: left as drawn until it holds 500 ms` | A live resolution change settling. |
+| `upscale: <modId>: view <n>: refused: <why> (<n> refused so far)` | `upscale_evaluate` false, the output untouched: logged when the reason changes and every 1000th. |
+| `upscale: <modId>: view <n>: the evaluation failed (<NGX\|FSR> 0x<code>; <n> failed so far): the output left as it was` | NGX or FSR failed the evaluation (the first five, then every 1000th). |
+| `upscale: <modId>: settings taken at the frame boundary: [dlss] ...` | The player changed the DLSS page; `off (the player's [dlss] on=0): ...` when turned off. |
+| `upscale: <modId>: view <n>: no fovY handed over: AMD FSR is told 90 degrees` | Once per view under FSR. |
+| `upscale: <modId>: view <n>: <e> evaluated, <f> failed, <r> remade, <x> refused, <s> left as drawn while a new size settled, <o> while off; its feature <...>` | Each view you declared, at `upscale_stop` or the session's end, then `stopped (<by the mod\|at the session's end>): features released, ...`. |
+
+`[experiment] upscale_service_log=1` in the launch's ini adds a line every 90 evaluations per view (its feature, the
+jitter, whether the history was kept, the near and far planes, fovY, the frame time and the counters); off by default.
+
+**With frame generation**: the same `vectors_make` serves both, one result per purpose: ask
+`SQVFR_VECTORS_UPSCALER` for `upscale_evaluate` and `SQVFR_VECTORS_FRAMEGEN` for `framegen_view`. Hand frame
+generation the jitter you drew with (its `jitter` field), as before.
+
 ### Frame generation: is it running?
 
 The game's session log says once, and again whenever it changes, whether Sim-QVFR's frame generation runs and why not.
@@ -728,6 +843,7 @@ covers it; `mod.hpp`'s helpers do that for the ones they wrap.
 | `texture_widen`, `texture_widened` | Appended after ABI 1 froze. The game's multisampled targets of one size made wider at their creation (section 2, "Room in the game's own targets"); a texture's asked and real sizes. Both false from an older core. |
 | `focus_mask_mesh` | Appended to ABI 1 (2026-12-12). The focus mask's triangles for your focus view's size, from the area and margin `qvfr_set_focus_mask` gave you with `qvfr_set_focus_visible`'s four values in `area.visible`, and the share of the view's texels they cover (`sqvfr::focus_mask_mesh`; section 5, "Focus mask and corner radius"). Ask when an input changes, not every frame (the core keeps the last few meshes, so the wrapper's count-then-fill builds one). Any thread; a brief lock. Logs `focus mask mesh (<modId>): asked for <shape>, margin <n> texels, a <w>x<h> focus view: <v> vertices (<t> triangles), <p>% of its texels saved` for a set of inputs not among the last few asked (32 lines a process). 0 and an empty mesh from an older core (`sqvfr::focus_mask_mesh_offered` false): draw no mask. |
 | `vectors_make` | Appended to ABI 1 (2026-12-12). The vector helper: one view's motion vectors made by the core from its depth and its camera of this frame and the frame before, into the core's own textures (`sqvfr::vectors_make`, `sqvfr::framegen_view_from`; section 5, "The vector helper: the details"). Once a frame per view and purpose, on the thread that draws with the game's immediate context. Logs `vectors: <modId>: view <n> (<purpose>): ...` at the first call and each change, `... refused: <why>` when it can't. 0 from an older core (`sqvfr::vectors_offered` false): make your own vectors or report none. |
+| `upscale_start`, `upscale_state`, `upscale_jitter`, `upscale_evaluate`, `upscale_stop` | Appended to ABI 1 (2026-12-16). The upscaler service: your views through DLSS or FSR by the player's `[dlss]` settings (`sqvfr::upscale_*`; section 5, "The upscaler service: the details"). `_state` and `_jitter` from any thread; `_evaluate` once per view and frame on the thread that draws with the game's immediate context. Logs `upscale: <modId>: ...`. False from an older core (`sqvfr::upscale_offered` false): draw without an upscaler. |
 | `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
 | `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |
 | `eye_off` | The player's one eye off (the `eyeOff` feature): -1 both on, 0 the left off, 1 the right. |

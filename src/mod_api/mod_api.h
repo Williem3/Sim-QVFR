@@ -772,6 +772,108 @@ typedef struct SqvfrVectorsOut {
     void* depthTexture;
 } SqvfrVectorsOut;
 
+/* The upscaler service (appended to ABI 1, 2026-12-16; SqvfrHost::upscale_*): a view's colour, depth, motion vectors and
+ * jitter handed to the core, which runs them through NVIDIA DLSS (DLAA or super resolution) or AMD FSR (native AA or
+ * upscaling) by the player's [dlss] settings, and writes the result where the mod says. One convention, for every
+ * struct below:
+ *
+ *  - Views: 0-1 the eyes, 2-3 their focus views; one feature each.
+ *  - Jitter: the projection's sub-pixel jitter in the view's render pixels, x right, y down: the image is moved by it.
+ *    The clip shift it means is (2 jx / renderWidth, -2 jy / renderHeight), added to clip x and y (times w) after the
+ *    projection. The same as SqvfrVectorsView::jitter. The phase advances once a frame, at the core's xrEndFrame.
+ *  - Motion vectors: R16G16_FLOAT, in render pixels, x right, y down, from where a pixel's point is now to where it was
+ *    in the frame before, both places without jitter (none in them). What vectors_make with SQVFR_VECTORS_UPSCALER
+ *    returns, so its `motionTexture` passes straight in.
+ *  - Depth: one convention with the vector helper and convergence: depth = depthTerms[0] + depthTerms[1] / distance
+ *    (metres). The core derives from it whether the depth is reversed (1 near) or ordinary, whether the far plane is
+ *    infinite, and the near and far planes AMD FSR asks for.
+ *  - Formats (the contract; anything else is refused with a log line): every input a single-sample ID3D11Texture2D a
+ *    shader can read (bound as a shader resource; the colour a typed format, the depth R32_FLOAT or a typeless depth
+ *    format: R32_TYPELESS, R24G8_TYPELESS, R32G8X24_TYPELESS, R16_TYPELESS), the vectors R16G16_FLOAT (they are copied,
+ *    so they need no binding); the output single-sample, default usage, in the colour's format family (the same
+ *    typeless group), and may be the colour texture itself. NGX and FSR take whole textures, so the core copies
+ *    depth, vectors (and for FSR the colour) into its own, and the result back into the output's rectangle.
+ *  - Frames: the core's xrEndFrame is the frame boundary (live settings are taken there, the jitter's phase moves on,
+ *    a view's history counts consecutive frames). A game whose xrEndFrame isn't on the thread that draws would need an
+ *    entry appended for its own boundary.
+ *
+ * Booleans as int32_t; 0 for every optional field is "off" / the default. */
+enum {
+    SQVFR_UPSCALE_NONE = 0, /* off now, or not started */
+    SQVFR_UPSCALE_DLSS = 1, /* NVIDIA DLSS through NGX on the game's D3D11 device */
+    SQVFR_UPSCALE_FSR = 2   /* AMD FSR (4 where the GPU has it, else 3.1) on the core's D3D12 device beside it */
+};
+enum {
+    SQVFR_UPSCALE_COLOUR_HDR = 0, /* linear HDR, the scene before tone mapping (the upscaler's own exposure) */
+    SQVFR_UPSCALE_COLOUR_LDR = 1  /* already in 0..1 (after tone mapping: no HDR flag, exposure 1) */
+};
+
+/* What a mod declares once a session (upscale_start). Anything here can't change within the session. */
+typedef struct SqvfrUpscaleStart {
+    uint32_t size;
+    int32_t api;         /* 0: D3D11 (`device` an ID3D11Device*); anything else is refused */
+    uint32_t views;      /* bit n: view n will be handed over (0x3 the eyes, 0xF the eyes and their focus views) */
+    int32_t colourRange; /* SQVFR_UPSCALE_COLOUR_* */
+} SqvfrUpscaleStart;
+
+/* One view's state now (upscale_state, an in/out struct: its `size` set by the mod, `view` in, the rest out). Cheap;
+ * ask each frame before the view is drawn. `on` 1: the view is upscaled now (the player's live settings, an upscaler
+ * running). `upscaler` SQVFR_UPSCALE_*. `renderScale`: the view's render size over its output size, each way, for
+ * the chosen mode (1: DLAA or FSR's native AA; the eyes always 1; a focus view the player's focus mode, 0.5-1): draw at
+ * sqvfr::upscale_render_size(output, renderScale). `mipBias`: the texture mip bias that goes with it (0: sample as
+ * the game does; [dlss] texture_sharpening), only while the view is being upscaled. `jitterPhases`: the sequence's
+ * length. All 0 (renderScale 1) while off. */
+typedef struct SqvfrUpscaleState {
+    uint32_t size;
+    int32_t view;
+    int32_t on;
+    int32_t upscaler;
+    double renderScale;
+    float mipBias;
+    uint32_t jitterPhases;
+} SqvfrUpscaleState;
+
+/* This frame's jitter for a view (upscale_jitter, an in/out struct: `size`, `view` and the four sizes in, the rest
+ * out). In: the size the view will be drawn at this frame and the size it is upscaled to. Out: `jitter` (render
+ * pixels, x right, y down), `clipShift` (2 jx / renderWidth, -2 jy / renderHeight), `phase` (this frame's place in the
+ * sequence) and `phases` (its length). 0, 0 whenever the view won't be evaluated this frame: off, not handed over or
+ * not evaluated the frame before (a new size, a new mode, a refusal, a failed evaluation), so a view left as drawn
+ * never shows the jitter as a shake. */
+typedef struct SqvfrUpscaleJitter {
+    uint32_t size;
+    int32_t view;
+    uint32_t renderWidth, renderHeight;
+    uint32_t outputWidth, outputHeight;
+    float jitter[2];
+    float clipShift[2];
+    uint32_t phase;
+    uint32_t phases;
+} SqvfrUpscaleJitter;
+
+/* One view through the upscaler (upscale_evaluate), the convention and the format contract above. `colour` and
+ * `colourRect` (x, y, width, height: the render size); `depth` and `motion` with the render rectangle's top-left in
+ * them (`depthOrigin`, `motionOrigin`); `output` and `outputRect` (any size at or above the render size: equal is DLAA
+ * or FSR's native AA); `depthTerms`; `jitter` as the view was drawn (upscale_jitter's, or 0, 0); `reset` 1 when the
+ * history must go (a cut, a teleport, the first frame after a pause); `fovY` the view's vertical field of view in
+ * radians (AMD FSR asks; 0: 90 degrees). D3D11 objects as ID3D11Texture2D*. */
+typedef struct SqvfrUpscaleView {
+    uint32_t size;
+    int32_t api; /* 0: D3D11 */
+    int32_t view;
+    void* colour;
+    int32_t colourRect[4];
+    void* depth;
+    int32_t depthOrigin[2];
+    void* motion;
+    int32_t motionOrigin[2];
+    void* output;
+    int32_t outputRect[4];
+    double depthTerms[2];
+    float jitter[2];
+    int32_t reset;
+    float fovY;
+} SqvfrUpscaleView;
+
 /* ---- core -> mod ---- */
 
 typedef struct SqvfrHost {
@@ -1048,6 +1150,39 @@ typedef struct SqvfrHost {
      * Everything is let go at the session's end. `host` is this table. sqvfr::vectors_make (mod.hpp) wraps it. */
     int32_t (*vectors_make)(const struct SqvfrHost* host, void* context, const SqvfrVectorsView* in,
                             SqvfrVectorsOut* out);
+
+    /* ---- Appended to ABI 1 (2026-12-16): the upscaler service ----
+     *
+     * A core older than these has a `size` that doesn't reach them (mod.hpp's wrappers answer "not offered": draw
+     * without an upscaler). The convention and the format contract are above SqvfrUpscaleStart. Every struct is read
+     * as far as its `size` (beyond it: 0, the default) and written as far as the mod's `size`. `host` is this table.
+     * sqvfr::upscale_* (mod.hpp) wrap them. Log lines: "upscale: <modId>: ...". */
+
+    /* Once a session, on the thread that draws with the game's immediate context: the views the mod will hand over and
+     * its colour's range (`start`). The core picks NVIDIA DLSS or AMD FSR by the player's [dlss] settings and the GPU
+     * (FSR where DLSS can't run: not an NVIDIA GPU, or NGX refuses to start) and starts it now if [dlss] on, else when
+     * the player turns it on. 1 started (on or off now); 0 not, the log saying why ("upscale: <modId>: not started:
+     * ..."): draw as without. */
+    int32_t (*upscale_start)(const struct SqvfrHost* host, void* device, const SqvfrUpscaleStart* start);
+    /* A view's state now (SqvfrUpscaleState). Any thread, never blocks on the GPU. 1 answered; 0 not (no session, a
+     * view outside 0-3, a struct too short): `state` untouched. */
+    int32_t (*upscale_state)(const struct SqvfrHost* host, SqvfrUpscaleState* state);
+    /* This frame's jitter for a view (SqvfrUpscaleJitter). Any thread. 1: the view will be evaluated this frame, draw
+     * it with this jitter; 0: draw it without (`jitter` 0, 0; the out fields still written). */
+    int32_t (*upscale_jitter)(const struct SqvfrHost* host, SqvfrUpscaleJitter* jitter);
+    /* One view through the upscaler (SqvfrUpscaleView), on the thread that draws with `context`, the game's immediate
+     * context, after the view's colour, depth and vectors are complete; at most once per view and frame. The core works
+     * with its D3D11 hooks bypassed, never waits on the GPU, keeps no reference on the mod's textures after it returns
+     * and puts the context's state back (everything but stream-output targets, which it doesn't touch). It makes or
+     * remakes the view's feature as sizes, mode, preset, upscaler or the depth's convention change (a size change once
+     * the size has held 500 ms; the view is left as drawn meanwhile). 1 done: the output rectangle holds the result; 0
+     * not, the output untouched (off now, settling, refused or failed; a refusal's reason logged:
+     * "upscale: <modId>: view <n>: refused: ..."). */
+    int32_t (*upscale_evaluate)(const struct SqvfrHost* host, void* context, const SqvfrUpscaleView* view);
+    /* The session's use ends (`context` the game's immediate context; null: the core takes its device's): features
+     * released, the upscaler shut down, nothing of the device held, the counters logged. The core does the same at the
+     * session's end on its own. upscale_start may be called again after. */
+    void (*upscale_stop)(const struct SqvfrHost* host, void* context);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

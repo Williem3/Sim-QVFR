@@ -26,6 +26,7 @@
 #include "../engine/nvapi_stereo.h"
 #include "../engine/multi_view_shaders.h"
 #include "../engine/texture_widen.h"
+#include "../engine/upscale_service.h"
 #include "../engine/vectors_service.h"
 #include "../games/game_notice.h"
 #include "../games/qvfr_off.h"
@@ -1076,6 +1077,39 @@ static int32_t host_vectors_make(const SqvfrHost* host, void* context, const Sqv
     }
 }
 
+// The upscaler service (engine/upscale_service.h, SqvfrHost::upscale_*). [experiment] upscale_service_log=1 (the
+// launch's ini, else the mods' ini) adds a line every 90 evaluations per view. Nothing thrown crosses the table.
+static const char* host_mod_id(const SqvfrHost* host) {
+    return host && host->modId ? host->modId : "";
+}
+static int32_t host_upscale_start(const SqvfrHost* host, void* device, const SqvfrUpscaleStart* start) {
+    static const bool verbose = [] {
+        const wchar_t* ini = host_ini_path();
+        const bool on = GetPrivateProfileIntW(L"experiment", L"upscale_service_log", 0,
+                                              ini && *ini ? ini : mods_ini().c_str()) != 0;
+        simqvfr::upscale::set_verbose(on);
+        return on;
+    }();
+    (void)verbose;
+    try {
+        return simqvfr::upscale::start(host_mod_id(host), host_ini_path(), device, start);
+    } catch (...) {
+        return 0;
+    }
+}
+static int32_t host_upscale_state(const SqvfrHost*, SqvfrUpscaleState* state) {
+    return simqvfr::upscale::state(state);
+}
+static int32_t host_upscale_jitter(const SqvfrHost*, SqvfrUpscaleJitter* jitter) {
+    return simqvfr::upscale::jitter(jitter);
+}
+static int32_t host_upscale_evaluate(const SqvfrHost* host, void* context, const SqvfrUpscaleView* view) {
+    return simqvfr::upscale::evaluate(host_mod_id(host), context, view);
+}
+static void host_upscale_stop(const SqvfrHost* host, void* context) {
+    simqvfr::upscale::stop(host_mod_id(host), context);
+}
+
 const SqvfrHost& host_table() {
     static const SqvfrHost host = [] {
         SqvfrHost h = {};
@@ -1128,6 +1162,11 @@ const SqvfrHost& host_table() {
         h.texture_widened = host_texture_widened;
         h.focus_mask_mesh = host_focus_mask_mesh;
         h.vectors_make = host_vectors_make;
+        h.upscale_start = host_upscale_start;
+        h.upscale_state = host_upscale_state;
+        h.upscale_jitter = host_upscale_jitter;
+        h.upscale_evaluate = host_upscale_evaluate;
+        h.upscale_stop = host_upscale_stop;
         return h;
     }();
     return host;

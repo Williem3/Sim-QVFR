@@ -29,6 +29,7 @@
 #include "quad/size_sweep.h"
 #include "xr.h"
 #include "dev_build.h"
+#include "engine/upscale_service.h"
 #include "layer/ini_diff.h"
 #include "layer/layer.h"
 #include "layer/config.h"
@@ -761,6 +762,7 @@ void live_reload() {
             sizeSweepSettingsChanged = true;
         }
     }
+    simqvfr::upscale::settings_changed(s->menu.dlss);  // the upscaler service's [dlss] (idle unless a mod started it)
     // (The SCS games run their QVFR in the D3D11 layer, views4 off: their own DLSS takes the settings too.)
     if ((experiment.views4 || game_features().layerMultiView) &&
         (game_features().sideLoadedDlss || game->qvfr_focus_dlss())) {

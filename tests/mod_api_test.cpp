@@ -44,6 +44,7 @@
 #include "mod_api/mod_multi_view.hpp"
 #include "engine/multi_view_shaders_abi.h"
 #include "engine/context_hooks.h"
+#include "engine/upscale_service.h"
 #include "engine/vectors_service.h"
 #include "mod_api/plugin_adapter.h"
 #include "quad/regulator_settings.h"
@@ -1019,16 +1020,16 @@ void host_table_filled() {
     const SqvfrHost& h = simqvfr::mod_api::host_table();
     check(h.size == sizeof(SqvfrHost) && h.abi == SQVFR_ABI_VERSION, "the host table's header");
     check(h.log && h.log_debug_on && h.ini_path && h.log_dir && h.captures_dir && h.core_dir && h.mod_setting &&
-              h.view_rect &&
-              h.d3d11_hooks_install && h.d3d11_hooks_retarget && h.d3d11_hooks_rescan && h.d3d11_hooks_uninstall &&
-              h.d3d11_hooks_installed && h.d3d11_hooks_bypass && h.multi_view_shaders_install &&
-              h.multi_view_shaders_device && h.multi_view_shaders_option && h.multi_view_shaders_frame_end &&
-              h.multi_view_shaders_backend && h.multi_view_shaders_count && h.nvapi_query && h.nvapi_set_two_views &&
-              h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension &&
-              h.qvfr_off && h.qvfr_off_test && h.fixation_create && h.fixation_destroy && h.fixation_request &&
-              h.fixation_frame_end && h.fixation_metres && h.framegen_wanted && h.multi_view_shaders_slots &&
-              h.view_rect_in_image && h.compare_regions && h.focus_mask_mesh &&
-              h.vectors_make,
+              h.view_rect && h.d3d11_hooks_install && h.d3d11_hooks_retarget && h.d3d11_hooks_rescan &&
+              h.d3d11_hooks_uninstall && h.d3d11_hooks_installed && h.d3d11_hooks_bypass &&
+              h.multi_view_shaders_install && h.multi_view_shaders_device && h.multi_view_shaders_option &&
+              h.multi_view_shaders_frame_end && h.multi_view_shaders_backend && h.multi_view_shaders_count &&
+              h.nvapi_query && h.nvapi_set_two_views && h.nvapi_status_name && h.gpu_load_latest &&
+              h.hang_watch_on_fire && h.eye_off && h.extension && h.qvfr_off && h.qvfr_off_test && h.fixation_create &&
+              h.fixation_destroy && h.fixation_request && h.fixation_frame_end && h.fixation_metres &&
+              h.framegen_wanted && h.multi_view_shaders_slots && h.view_rect_in_image && h.compare_regions &&
+              h.focus_mask_mesh && h.vectors_make && h.upscale_start && h.upscale_state && h.upscale_jitter &&
+              h.upscale_evaluate && h.upscale_stop,
           "every host entry is filled");
     // Convergence through the host (sqvfr::Fixation): on WARP, a depth texture with a near plane 1 m in front at the box's
     // centre (reversed infinite: depth = near / z, so 0.5 at 2 m), read without stalling a few frames later: the distance
@@ -3405,6 +3406,145 @@ void host_vectors_older_mod() {
     simqvfr::vectors::session_ended();
 }
 
+// The upscaler service's ABI (SqvfrHost::upscale_*, appended 2026-12-16), as older mods and older cores meet it: a
+// core cut before the entries (or part way through them) offers none and every wrapper answers "not offered" with the
+// mod's structs left as they were; a mod built before the entries (its table cut before them) sees every older entry
+// as before, and the service does nothing without a start (no line, nothing held, every answer "no session"); each
+// sized struct read and written only as far as its `size`, shorter (an older mod) or longer (a newer one). The
+// service's behaviour: tests/upscale_service_test.cpp.
+void host_upscale_older_mod() {
+    using Microsoft::WRL::ComPtr;
+    namespace up = simqvfr::upscale;
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    up::session_ended();
+
+    // A core older than the entries, and one whose table ends part way through them.
+    SqvfrHost oldCore = h;
+    oldCore.size = static_cast<uint32_t>(offsetof(SqvfrHost, upscale_start));
+    SqvfrHost partCore = h;
+    partCore.size = static_cast<uint32_t>(offsetof(SqvfrHost, upscale_evaluate));
+    SqvfrUpscaleStart start = sqvfr::sized<SqvfrUpscaleStart>();
+    start.views = 0x3;
+    SqvfrUpscaleState st = sqvfr::sized<SqvfrUpscaleState>();
+    st.view = 0, st.on = 77, st.renderScale = 7.0;
+    SqvfrUpscaleJitter j = sqvfr::sized<SqvfrUpscaleJitter>();
+    j.view = 0, j.renderWidth = j.outputWidth = 32, j.renderHeight = j.outputHeight = 16, j.jitter[0] = 5, j.phase = 9;
+    const SqvfrUpscaleView v = sqvfr::sized<SqvfrUpscaleView>();
+    bool none = true;
+    for (const SqvfrHost* core : {&oldCore, &partCore}) {
+        none = none && !sqvfr::upscale_offered(core) && !sqvfr::upscale_start(core, &start, start) &&
+               !sqvfr::upscale_state(core, st) && !sqvfr::upscale_jitter(core, j) &&
+               !sqvfr::upscale_evaluate(core, nullptr, v);
+        sqvfr::upscale_stop(core, nullptr);
+    }
+    check(
+        none && sqvfr::upscale_offered(&h) && st.on == 77 && st.renderScale == 7.0 && j.jitter[0] == 5 && j.phase == 9,
+        "upscale: a core older than the entries (or with part of them) offers none; every wrapper answers not "
+        "offered and leaves the mod's structs as they were");
+    // A mod built before the entries reads the table as far as it knew: everything before them is there as before.
+    SqvfrHost olderMod = h;
+    olderMod.size = static_cast<uint32_t>(offsetof(SqvfrHost, upscale_start));
+    check(sqvfr::vectors_offered(&olderMod) && sqvfr::focus_mask_mesh_offered(&olderMod) &&
+              !sqvfr::upscale_offered(&olderMod),
+          "upscale: a mod built before the entries sees every older entry as before");
+    // Without a start the service does nothing: the frame boundary, settings and the session's end change nothing.
+    simqvfr::DlssSettings on;
+    on.on = true;
+    up::settings_changed(on);
+    up::frame_ended();
+    up::session_ended();
+    SqvfrUpscaleState idle = sqvfr::sized<SqvfrUpscaleState>();
+    SqvfrUpscaleJitter idleJitter = sqvfr::sized<SqvfrUpscaleJitter>();
+    idleJitter.renderWidth = idleJitter.outputWidth = 32, idleJitter.renderHeight = idleJitter.outputHeight = 16;
+    check(
+        h.upscale_state(&h, &idle) == 0 && h.upscale_jitter(&h, &idleJitter) == 0 && idleJitter.jitter[0] == 0 &&
+            up::testing::held() == 0,
+        "upscale: no start, nothing runs: no state, no jitter, nothing held (a mod that never calls it is unchanged)");
+
+    // The sized structs, against a running session (NGX and FSR faked: no runtime on WARP).
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                                 nullptr, &context))) {
+        check(false, "upscale: a WARP device");
+        return;
+    }
+    up::testing::Fake fake;
+    up::testing::use_fake(&fake);
+    up::testing::settle_ms(0);
+    simqvfr::DlssSettings cfg;
+    cfg.on = true;
+    cfg.focusScale = 50;
+    // A start struct cut before colourRange: refused; a longer one (a newer mod) read as far as the core knows.
+    SqvfrUpscaleStart shortStart = start;
+    shortStart.size = static_cast<uint32_t>(offsetof(SqvfrUpscaleStart, colourRange));
+    struct LongStart {
+        SqvfrUpscaleStart s;
+        int32_t future[3];
+    } longStart{start, {7, 7, 7}};
+    longStart.s.size = sizeof(LongStart);
+    longStart.s.views = 0xF;
+    const bool shortRefused = h.upscale_start(&h, device.Get(), &shortStart) == 0;
+    const bool longTaken = h.upscale_start(&h, device.Get(), &longStart.s) == 1;
+    check(shortRefused && longTaken, "upscale_start: a struct cut before colourRange refused; a longer one taken");
+    up::settings_changed(cfg);  // (after the start: whatever the launch's ini said, these settings)
+    up::frame_ended();
+    // A state struct cut before mipBias, with a guard after it: written only that far.
+    struct PaddedState {
+        SqvfrUpscaleState s;
+        unsigned char guard[8];
+    } ps;
+    std::memset(&ps, 0xAB, sizeof(ps));
+    ps.s.size = static_cast<uint32_t>(offsetof(SqvfrUpscaleState, mipBias));
+    ps.s.view = 2;
+    const bool answered = h.upscale_state(&h, &ps.s) == 1;
+    bool untouched = true;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(&ps);
+    for (size_t i = offsetof(SqvfrUpscaleState, mipBias); i < sizeof(ps); ++i)
+        untouched = untouched && bytes[i] == 0xAB;
+    check(answered && ps.s.on == 1 && ps.s.renderScale == 0.5 && untouched &&
+              ps.s.size == offsetof(SqvfrUpscaleState, mipBias),
+          "upscale_state: an older, shorter struct written only as far as its size");
+    // A longer state struct (a newer mod): the core's fields written, the rest left.
+    struct LongState {
+        SqvfrUpscaleState s;
+        float future[2];
+    } ls;
+    std::memset(&ls, 0, sizeof(ls));
+    ls.s.size = sizeof(LongState);
+    ls.s.view = 0;
+    ls.future[0] = 3, ls.future[1] = 4;
+    check(h.upscale_state(&h, &ls.s) == 1 && ls.s.on == 1 && ls.s.renderScale == 1.0 && ls.s.jitterPhases == 32 &&
+              ls.future[0] == 3 && ls.future[1] == 4 && ls.s.size == sizeof(LongState),
+          "upscale_state: a newer, longer struct: the known fields written, the rest left, its size kept");
+    // A jitter struct cut before the clip shift: written only that far.
+    struct PaddedJitter {
+        SqvfrUpscaleJitter s;
+        unsigned char guard[8];
+    } pj;
+    std::memset(&pj, 0xCD, sizeof(pj));
+    pj.s.size = static_cast<uint32_t>(offsetof(SqvfrUpscaleJitter, clipShift));
+    pj.s.view = 0, pj.s.renderWidth = pj.s.outputWidth = 32, pj.s.renderHeight = pj.s.outputHeight = 16;
+    h.upscale_jitter(&h, &pj.s);
+    const auto* jb = reinterpret_cast<const unsigned char*>(&pj);
+    bool jitterUntouched = true;
+    for (size_t i = offsetof(SqvfrUpscaleJitter, clipShift); i < sizeof(pj); ++i)
+        jitterUntouched = jitterUntouched && jb[i] == 0xCD;
+    check(jitterUntouched && pj.s.jitter[0] == 0 && pj.s.jitter[1] == 0,
+          "upscale_jitter: an older, shorter struct written only as far as its size (no jitter before an evaluation)");
+    // Control: the whole struct's own fields are written (phases, the clip shift zeroed).
+    SqvfrUpscaleJitter whole = sqvfr::sized<SqvfrUpscaleJitter>();
+    whole.renderWidth = whole.outputWidth = 32, whole.renderHeight = whole.outputHeight = 16;
+    whole.clipShift[0] = 9;
+    h.upscale_jitter(&h, &whole);
+    check(whole.phases == 32 && whole.clipShift[0] == 0,
+          "upscale_jitter control: a struct whose size reaches them gets every field");
+    sqvfr::upscale_stop(&h, context.Get());
+    check(up::testing::held() == 0 && fake.created == fake.released, "upscale: stopped, nothing held");
+    up::testing::use_fake(nullptr);
+    up::testing::settle_ms(500);
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
@@ -3440,6 +3580,7 @@ int SIM_QVFR_TEST_MAIN() {
     framegen_through_the_tables();
     host_focus_mask_mesh();
     host_vectors_older_mod();
+    host_upscale_older_mod();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);
         return 1;

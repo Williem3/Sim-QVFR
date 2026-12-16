@@ -268,6 +268,50 @@ inline void framegen_view_from(const SqvfrVectorsOut& v, SqvfrFramegenView& fv, 
     fv.api = 0;
 }
 
+// The upscaler service (SqvfrHost::upscale_*, appended 2026-12-16; the convention above SqvfrUpscaleStart): whether
+// this core offers it, and one wrapper per entry. Each answers false ("not offered": draw without an upscaler, leave
+// the out struct as it was) on a core without the entries.
+inline bool upscale_offered(const SqvfrHost* host) {
+    return host && host->size >= offsetof(SqvfrHost, upscale_stop) + sizeof(host->upscale_stop) &&
+           host->upscale_start && host->upscale_state && host->upscale_jitter && host->upscale_evaluate &&
+           host->upscale_stop;
+}
+inline bool upscale_start(const SqvfrHost* host, void* d3d11Device, const SqvfrUpscaleStart& start) {
+    return upscale_offered(host) && host->upscale_start(host, d3d11Device, &start) != 0;
+}
+// `state.view` in; the rest out.
+inline bool upscale_state(const SqvfrHost* host, SqvfrUpscaleState& state) {
+    if (!upscale_offered(host)) return false;
+    SqvfrUpscaleState s = sized<SqvfrUpscaleState>();
+    s.view = state.view;
+    if (host->upscale_state(host, &s) == 0) return false;
+    state = s;
+    return true;
+}
+// `jitter.view` and the sizes in; the rest out. True: draw the view with jitter.jitter (it will be evaluated).
+inline bool upscale_jitter(const SqvfrHost* host, SqvfrUpscaleJitter& jitter) {
+    if (!upscale_offered(host)) return false;
+    SqvfrUpscaleJitter j = jitter;
+    j.size = sizeof(SqvfrUpscaleJitter);
+    const bool on = host->upscale_jitter(host, &j) != 0;
+    jitter = j;
+    return on;
+}
+inline bool upscale_evaluate(const SqvfrHost* host, void* context, const SqvfrUpscaleView& view) {
+    return upscale_offered(host) && host->upscale_evaluate(host, context, &view) != 0;
+}
+inline void upscale_stop(const SqvfrHost* host, void* context) {
+    if (upscale_offered(host)) host->upscale_stop(host, context);
+}
+// The size a side `output` texels long is drawn at for an upscale at `renderScale` (upscale_state): rounded, at least
+// 1, at most `output`; the core's own rounding.
+inline uint32_t upscale_render_size(uint32_t output, double renderScale) {
+    if (!(renderScale > 0) || renderScale >= 1) return output;
+    const double r = static_cast<double>(output) * renderScale + 0.5;
+    const uint32_t n = static_cast<uint32_t>(r);
+    return n < 1 ? 1u : n;
+}
+
 // Convergence (mod_api.h fixation_*): the core reads how far away the player looks from your game's scene depth; answer
 // qvfr_fixation_m with metres(). On a core without the service every call does nothing and metres() is 0 (the boxes stay
 // parallel).
