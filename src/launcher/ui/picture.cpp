@@ -19,6 +19,7 @@
 #include "../../engine/nr_settings.h"
 #include "../../engine/nvapi_gpus.h"
 #include "../../games/game.h"
+#include "../upscaler_card.h"
 #include "card.h"
 #include "controls.h"
 #include "form.h"
@@ -44,8 +45,7 @@ bool dlss_in_chain() { return games::dlss_in_game_chain(games::launcher_game().f
 // A game a mod brings that runs its views through the upscaler service (mod.json "features": {"upscaler": true}): the
 // service's controls only (no light glow, cars' motion or DLSS-NR: one game's own).
 bool service_game() {
-    const games::GameFeatures& f = games::launcher_game().features;
-    return f.upscalerService && !f.sideLoadedDlss;
+    return upscaler_service_game(games::launcher_game().features);
 }
 
 bool fsr_chosen() {
@@ -851,7 +851,7 @@ Card fsr_card() {
 
 // The Picture tab's cards by their ids (core_cards.h, today's order there), each where its game has the feature.
 bool picture_core_card(const std::string& id, Card& out) {
-    const bool dlss = game_has(&games::GameFeatures::sideLoadedDlss) || service_game();
+    const bool dlss = upscaler_card_game(games::launcher_game().features);
     if (id == "resolution")
         out = resolution_card();
     else if (id == "foveation")
@@ -873,8 +873,8 @@ bool picture_core_card(const std::string& id, Card& out) {
         out = fsr_card();
     else if (id == "dlss" && dlss && !fsr_pc())
         out = dlss_card();
-    else if (id == "dlss_nr" && dlss && !fsr_pc() && own_dlss_available() && app.s.dlss.on && !dlss_in_chain() &&
-             !service_game())  // DLSS-NR: not in the SCS games' chain, nor the upscaler service's
+    else if (id == "dlss_nr" && dlss && !fsr_pc() && own_dlss_available() && app.s.dlss.on &&
+             own_tuning_rows(games::launcher_game().features))  // DLSS-NR: not in a TAA chain, nor the service's
         out = nr_card();
     else if (id == "sim_qvfr_frame_generation" && own_fg_game_shown())  // Sim-QVFR's own (LMU, ACE): after the upscaler's
         out = own_fg_card();

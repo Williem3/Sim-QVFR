@@ -90,6 +90,17 @@ std::vector<ProfileKey> first_game_copy(std::vector<ProfileKey> keys, const std:
             if (!found)
                 keys.push_back({L"experiment", key, text});
         }
+        // A game whose mod runs it through the upscaler service starts with it off (DlssSettings' default), whatever
+        // another game left in use: the player turns it on for this game. Its first copy only; later ones keep theirs.
+        if (all[i]->features.upscalerService) {
+            bool found = false;
+            for (ProfileKey& k : keys)
+                if (_wcsicmp(k.section.c_str(), L"dlss") == 0 && _wcsicmp(k.key.c_str(), L"on") == 0) {
+                    k.value = L"0";
+                    found = true;
+                }
+            if (!found) keys.push_back({L"dlss", L"on", L"0"});
+        }
     }
     return keys;
 }

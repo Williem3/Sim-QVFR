@@ -667,6 +667,38 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                   "the upscaler service under FSR: FSR's version, focus mode, texture sharpening; no presets, no light "
                   "glow");
             check(has(own, MenuItem::DlssLightGlow), "control: Sim-QVFR's own DLSS page keeps its light glow");
+            // The flags as layer/menu.cpp computes them (layer/menu_features.h menu_dlss_flags), not set by hand.
+            layer::MenuDlssInputs in;
+            in.ngxBuilt = in.fsrBuilt = in.rtx = true;
+            in.views4Room = true;
+            MenuLaunch lmuL{}, atsL{}, acOff{}, acOn{}, acNone{}, lmuSvc{};
+            layer::menu_dlss_flags(lmuL, lmu::kGame.features, in);
+            games::GameFeatures scs{};
+            scs.sideLoadedDlss = scs.layerMultiView = true;  // the SCS games' DLSS in their TAA chain
+            layer::menu_dlss_flags(atsL, scs, in);
+            layer::menu_dlss_flags(acOff, ac::kGame.features, in);  // no mod's start yet
+            layer::MenuDlssInputs svcIn = in;
+            svcIn.servicePage = true;
+            layer::menu_dlss_flags(acOn, ac::kGame.features, svcIn);
+            layer::menu_dlss_flags(lmuSvc, lmu::kGame.features, svcIn);
+            layer::MenuDlssInputs bare = svcIn;
+            bare.ngxBuilt = bare.fsrBuilt = false;
+            layer::menu_dlss_flags(acNone, ac::kGame.features, bare);
+            check(lmuL.ownDlss && !lmuL.serviceDlss && lmuL.nrPage && !lmuL.fsr && !lmuL.fsrPc && atsL.ownDlss &&
+                      atsL.dlssInGameChain && atsL.fsr && !atsL.nrPage && !atsL.serviceDlss && lmuSvc.ownDlss &&
+                      !lmuSvc.serviceDlss && lmuSvc.nrPage,
+                  "menu_dlss_flags: LMU's own page with DLSS-NR, the SCS games' in their chain with FSR, as before (a "
+                  "mod's start in LMU's process changes nothing)");
+            check(!acOff.ownDlss && !acOff.serviceDlss && acOn.ownDlss && acOn.serviceDlss && acOn.fsr &&
+                      acOn.sharpeningReady && !acOn.nrPage && !acOn.dlssInGameChain && !acNone.ownDlss,
+                  "menu_dlss_flags: a mod's game gets the service's page only after a start (FSR's row, texture "
+                  "sharpening live, no DLSS-NR); none in a build without NGX and FSR");
+            SettingsMenu fromFlags = c;
+            layer::menu_dlss_flags(fromFlags.launch, ac::kGame.features, svcIn);
+            fromFlags.values.dlss.on = true;
+            check(go(fromFlags, MenuPage::Picture) && has(fromFlags, MenuItem::DlssOn) &&
+                      has(fromFlags, MenuItem::DlssUpscaler) && !has(fromFlags, MenuItem::DlssLightGlow),
+                  "the service's page from the computed flags: on, the Upscaler row, no light glow");
         }
         {
             // A game without the FOV crop, the helmet or live resolution (ACC): no View page, and a note

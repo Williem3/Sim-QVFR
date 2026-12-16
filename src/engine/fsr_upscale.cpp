@@ -19,6 +19,14 @@ using Microsoft::WRL::ComPtr;
 
 namespace simqvfr::fsr {
 
+namespace {
+std::atomic<unsigned> shutdownCalls{0};  // shutdown_calls(): counted in every build, nothing else changes
+}  // namespace
+
+unsigned shutdown_calls() {
+    return shutdownCalls.load();
+}
+
 unsigned adapter_vendor(ID3D11Device* device) {
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<IDXGIAdapter> adapter;
@@ -458,6 +466,7 @@ bool device_lost() { return bridge.device_lost(); }
 double take_gpu_ms(View* v) { return bridge.take_gpu_ms(v); }
 
 void shutdown(ID3D11DeviceContext* context) {
+    ++shutdownCalls;
     // AMD's DLLs stay loaded for the process (rt: a later session takes them again; unloading a runtime that may keep
     // threads or callbacks is not ours to risk).
     if (bridge.shutdown(context, "FSR", ""))
@@ -496,7 +505,9 @@ void collect() {}
 unsigned pending_releases() { return 0; }
 bool device_lost() { return false; }
 double take_gpu_ms(View*) { return 0; }
-void shutdown(ID3D11DeviceContext*) {}
+void shutdown(ID3D11DeviceContext*) {
+    ++shutdownCalls;
+}
 
 }  // namespace simqvfr::fsr
 

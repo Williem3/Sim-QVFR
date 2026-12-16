@@ -206,6 +206,14 @@ class Real final : public Backend {
     }
 };
 
+// The device a context belongs to (the pointer only: the fake records it).
+void* device_of(ID3D11DeviceContext* context) {
+    if (!context) return nullptr;
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    return device.Get();
+}
+
 // The tests' stand-in: no NGX or FSR; under FSR it makes the shared textures itself, on the game's device.
 class FakeBackend final : public Backend {
   public:
@@ -215,6 +223,7 @@ class FakeBackend final : public Backend {
     unsigned vendor(ID3D11Device*) override { return f_->vendor; }
     bool start(ID3D11Device*, int kind, const DlssSettings&, const std::wstring&, std::string& why) override {
         ++f_->starts;
+        if (f_->onStart) f_->onStart();
         const bool ok = kind == SQVFR_UPSCALE_DLSS ? f_->dlssStarts : f_->fsrStarts;
         if (!ok) why = kind == SQVFR_UPSCALE_DLSS ? "the fake NGX didn't start" : "the fake FSR didn't start";
         return ok;
@@ -250,10 +259,14 @@ class FakeBackend final : public Backend {
         if (ok) ++f_->evaluated;
         return ok;
     }
-    void release(ID3D11DeviceContext*, int, Feature&) override { ++f_->released; }
+    void release(ID3D11DeviceContext* context, int, Feature&) override {
+        ++f_->released;
+        f_->releaseDevice = device_of(context);
+    }
     void frame(bool) override { ++f_->frames; }
-    void shutdown(ID3D11Device*, ID3D11DeviceContext*, bool ngxTried, bool fsrTried) override {
+    void shutdown(ID3D11Device*, ID3D11DeviceContext* context, bool ngxTried, bool fsrTried) override {
         f_->shutdowns += (ngxTried ? 1 : 0) + (fsrTried ? 1 : 0);
+        f_->shutdownDevice = device_of(context);
     }
 
   private:
@@ -670,8 +683,17 @@ int ensure(State& s, ID3D11DeviceContext* context, int view, Slot& slot, const D
     if (slot.made && slot.desc == d) return 1;
     // Only the size changed since the last feature, or since the last evaluation asked (feature or not, a refusal
     // included): made once the new size has held, so a size that changes every frame is never made each frame.
-    const bool sizeOnly = (slot.made && slot.desc.same_but_size(d)) ||
-                          (!slot.made && askedBefore && !(lastAsked == d) && lastAsked.same_but_size(d));
+    // Exempt: a focus view drawn at its size again (scale 1) right after its super resolution was refused: that is the
+    // core's own answer (upscale_state's renderScale 1), not a live resize, so its DLAA follows at once.
+    bool srFallback = false;
+    if (view >= 2 && d.w == d.ow && d.h == d.oh && slot.refusedSet && lastAsked == slot.refused &&
+        (slot.refused.w < slot.refused.ow || slot.refused.h < slot.refused.oh)) {
+        std::lock_guard guard(s.data);
+        srFallback = s.focusSrOff;
+    }
+    const bool sizeOnly =
+        !srFallback && ((slot.made && slot.desc.same_but_size(d)) ||
+                        (!slot.made && askedBefore && !(lastAsked == d) && lastAsked.same_but_size(d)));
     if (sizeOnly) {
         const unsigned long long now = GetTickCount64();
         if (!slot.waitSet || !(slot.waiting == d)) {
@@ -791,6 +813,11 @@ int32_t start_locked(State& s, const char* mod, const wchar_t* ini, void* device
         return 0;
     }
     const SqvfrUpscaleStart in = sqvfr::read_sized(inPtr);
+    {   // a mod's start, done or not: the headset menu's DLSS page from now on this session (to turn it off, or pick
+        // the other upscaler, after a start that failed)
+        std::lock_guard guard(s.data);
+        s.offered = true;
+    }
     std::string why;
     {
         std::lock_guard guard(s.data);
@@ -855,14 +882,10 @@ int32_t start_locked(State& s, const char* mod, const wchar_t* ini, void* device
         s.focusSrOff = false;
         s.phases = phases_for(s);
         for (Ok& o : s.ok) o = Ok();
-        s.started = true;
     }
+    // `started` is published only after the upscaler's decision: no upscale_state answers on during a start that fails.
     std::string none;
     if (cfg.on && start_backend(s, cfg, true, &none) == SQVFR_UPSCALE_NONE) {
-        {
-            std::lock_guard guard(s.data);
-            s.started = false;  // nothing can run: the mod draws as without
-        }
         logf("upscale: %s: not started: no upscaler could start: %s", mod, none.c_str());
         ComPtr<ID3D11DeviceContext> context;
         s.device->GetImmediateContext(&context);
@@ -871,7 +894,7 @@ int32_t start_locked(State& s, const char* mod, const wchar_t* ini, void* device
     }
     {
         std::lock_guard guard(s.data);
-        s.offered = true;
+        s.started = true;
     }
     logf("upscale: %s: started: views %s; colour %s; %s; jitter %u phases%s", mod, views_text(s.views).c_str(),
          s.colourRange == SQVFR_UPSCALE_COLOUR_LDR ? "already 0..1" : "linear HDR",

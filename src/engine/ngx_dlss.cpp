@@ -3,6 +3,13 @@
 #include <windows.h>
 #include <d3d11.h>
 
+#include <atomic>
+
+namespace simqvfr::ngx::test_hooks {
+inline std::atomic<bool> refuseStart{false};
+inline std::atomic<unsigned> shutdownCalls{0};
+}  // namespace simqvfr::ngx::test_hooks
+
 #ifdef SIM_QVFR_NGX
 #include <cctype>
 #include <cstdio>
@@ -63,6 +70,10 @@ std::wstring own_folder() {
 bool built_in() { return true; }
 
 bool start(ID3D11Device* device, const wchar_t* dllFolder, const wchar_t* dataFolder, std::string& why) {
+    if (test_hooks::refuseStart.load()) {
+        why = "refused for a test";
+        return false;
+    }
     if (tried) {
         why = failure;
         return started;
@@ -195,6 +206,7 @@ bool evaluate(ID3D11DeviceContext* context, Feature* feature, const Evaluation& 
 }
 
 void shutdown(ID3D11Device* device) {
+    ++test_hooks::shutdownCalls;
     if (started)
         NVSDK_NGX_D3D11_Shutdown1(device);
     started = tried = false;  // a later session starts it again
@@ -229,7 +241,9 @@ bool evaluate(ID3D11DeviceContext*, Feature*, const Evaluation&, unsigned& resul
     result = 0;
     return false;
 }
-void shutdown(ID3D11Device*) {}
+void shutdown(ID3D11Device*) {
+    ++test_hooks::shutdownCalls;
+}
 void refuse_for_tests(unsigned, int) {}
 
 }  // namespace simqvfr::ngx
@@ -237,6 +251,13 @@ void refuse_for_tests(unsigned, int) {}
 #endif
 
 namespace simqvfr::ngx {
+
+void refuse_start_for_tests(bool refuse) {
+    test_hooks::refuseStart.store(refuse);
+}
+unsigned shutdown_calls() {
+    return test_hooks::shutdownCalls.load();
+}
 
 std::wstring loaded_dll() {
     const HMODULE dll = GetModuleHandleW(L"nvngx_dlss.dll");

@@ -688,10 +688,12 @@ without an upscaler.
   and a view's history counts frames evaluated one after the other. Call `upscale_evaluate` before your xrEndFrame of
   the frame the view belongs to, on the same thread. (A game whose xrEndFrame isn't on its drawing thread isn't served
   in this version; an entry for its own frame boundary can be appended.)
-- **Sizes**: a new render or output size is taken once it has held 500 ms; the view is left as drawn meanwhile, with
-  or without a feature made before (after a refusal too), and one view's feature is made a frame. A render size that
-  changes every frame (a game's own dynamic resolution) therefore stays as drawn: hold the size, or wait for the
-  appendable optional largest render size (a feature made once at that size; 0 keeps today's behaviour).
+- **Sizes**: a new render or output size is taken once it has held 500 ms; the view is left as drawn meanwhile, with or
+  without a feature made before (after a refusal too, and a return to an earlier size whose feature couldn't be made
+  again waits the same), and one view's feature is made a frame. One exception: a focus view drawn at its full size
+  right after its super resolution was refused (`renderScale` 1, the core's own answer) gets its DLAA at once. A render
+  size that changes every frame (a game's own dynamic resolution) therefore stays as drawn: hold the size, or wait for
+  the appendable optional largest render size (a feature made once at that size; 0 keeps today's behaviour).
 
 **Each frame, per view, in this order**
 
@@ -708,8 +710,8 @@ without an upscaler.
 - `upscale_start(host, device, start)` once a session, with the game's `ID3D11Device`: `api` 0 (D3D11), `views` (bit n
   for view n: `0x3` the eyes, `0xF` the eyes and the focus views) and `colourRange`: `SQVFR_UPSCALE_COLOUR_HDR` (linear
   HDR, the scene before tone mapping: the upscaler's own exposure) or `SQVFR_UPSCALE_COLOUR_LDR` (already in 0..1).
-  True: the service is yours for the session (on or off now, as the player's `[dlss] on` says), and the headset menu
-  offers its DLSS page for your game from then on. False: it isn't, one line says why; draw as without.
+  True: the service is yours for the session (on or off now, as the player's `[dlss] on` says). False: it isn't, one
+  line says why; draw as without. Either way the headset menu offers its DLSS page for your game this session.
 - `upscale_state(host, state)` each frame before you draw, `state.view` set: `on`, `upscaler`
   (`SQVFR_UPSCALE_DLSS` / `_FSR`), `renderScale` (1 for the eyes and DLAA; a focus view the player's focus mode, such
   as 0.5 at Performance: draw it at `sqvfr::upscale_render_size(outputSize, renderScale)` each way), `mipBias` (the
@@ -720,12 +722,12 @@ without an upscaler.
   context, after the view's colour, depth and vectors are complete: `colour` and `colourRect` (x, y, width, height at
   the render size), `depth` and `motion` with the render rectangle's top-left in each (`depthOrigin`, `motionOrigin`),
   `output` and `outputRect` (any size at or above the render size: equal is DLAA / FSR's native AA, larger is
-  upscaling), `depthTerms`, `jitter` as you drew it, `reset` 1 when the history must go (a camera cut, a teleport,
-  back from a pause; the core also resets on its own after a frame without an evaluation and at every feature it makes
-  or makes again), and `fovY`, the view's vertical field of view in radians (FSR asks; 0: 90 degrees, said once).
-  Your depth may still be bound as the depth-stencil view: the core takes it off the output merger for its read and
-  binds it back. True: the output rectangle holds the result. False: the output is untouched; show the view as drawn
-  (or stretched, for a focus view drawn smaller). (`SqvfrUpscaleView` has 4 bytes of padding after `view`: unused.)
+  upscaling), `depthTerms`, `jitter` as you drew it, `reset` 1 when the history must go (a camera cut, a teleport, back
+  from a pause; the core also resets on its own after a frame without an evaluation and at every feature it makes or
+  makes again), and `fovY`, the view's vertical field of view in radians (FSR asks; 0: 90 degrees, said once). Your
+  depth may still be bound as the depth-stencil view: the core takes it off the output merger for its read and binds it
+  back. True: the output rectangle holds the result. False: the output is untouched; show the view as drawn (or
+  stretched, for a focus view drawn smaller). (On x64 `SqvfrUpscaleView` has 4 bytes of padding after `view`: unused.)
 - `upscale_stop(host, context)` at your session's end, on the thread that draws with the game's immediate context.
   `context` is the start's `api`'s context (D3D11: the immediate context of the device you started with); null, or a
   context of another device (one line says so), and the core uses that device's own immediate context. A new device
@@ -758,24 +760,37 @@ until the focus mode, the upscaler or `on` changes (`renderScale` 1, said).
 
 The player's `[dlss]` settings drive it, live: `on`, `upscaler`, `focus_scale`, `focus_preset`, `eye_preset`,
 `texture_sharpening`, `fsr_version`, and `folder` (another `nvngx_dlss.dll`, read at the start). Its other keys (the
-light glow, the cars' motion) are other games' and change nothing here. They are each game's own (the launcher keeps
-a copy per game). The headset menu's DLSS page shows them for your game once your `upscale_start` has succeeded; the
-launcher's DLSS card (FSR's on a PC without an NVIDIA RTX card) shows them before the launch when your game's
-`features` say `"upscaler": true` (section 7). Both offer only these controls.
+light glow, the cars' motion) are other games' and change nothing here. They are each game's own (the launcher keeps a
+copy per game). Both places below offer only these controls.
 
-NGX and FSR have one user per process: the service, or Sim-QVFR's own DLSS for its own games. Whichever starts
-second is refused with a line naming the other, and neither shuts the other's down. It works with its D3D11 hooks
-bypassed (NGX's and FSR's starts, its per-frame work and its shutdown too: your observers see none of its calls),
-never waits on the GPU, keeps no reference on your textures after a call, and puts the context's state back after an
-evaluation. Put back: the input assembler (layout, topology, vertex and index buffers), the vertex, pixel and compute
-shaders with their class instances and, for those three stages, constant buffers 0-13, shader resources 0-31 and
-samplers 0-15, the compute UAVs 0-7, the geometry, hull and domain shaders (without class instances: only a game
-using class linkage on those stages would notice), the output merger's targets, depth view, UAVs, blend state with
-its factor and mask, depth-stencil state with its reference, the rasterizer state, viewports, scissors and the
-predicate (set off for its work). Not touched: stream-output targets; the geometry, hull and domain stages' constant
-buffers, resources and samplers; shader resource slots 32-127. Everything is let go at `upscale_stop` or the session's
-end: the features released, NGX and FSR shut down (also after a start of theirs that failed, so a later session in
-the same process tries again).
+**Declare the service in `mod.json`**: a game whose mod calls `upscale_start` sets `"upscaler": true` in its `features`
+(section 7). The launcher can't know otherwise, before the launch, that the game uses it: with the key it shows the DLSS
+card (FSR's on a PC without an NVIDIA RTX card) on the game's Picture tab, and the game's first settings copy starts
+with DLSS off (the default; players turn it on per game) instead of as another game left it. Without the key,
+`upscale_start` still works, and the log says once `upscale: <modId>: the game <id>'s mod.json doesn't declare
+"features": {"upscaler": true}: ...`. With a `layout.json` of your own, list the core cards `dlss` and `fsr` on a page
+as well (a layout shows only the cards it names; without a layout, the default list has both): the launcher shows
+whichever of the two fits the player's PC.
+
+**The headset menu's DLSS page** shows for your game once your mod has called `upscale_start` this session, whether the
+start was done or not: after a start that failed (`[dlss] on=1` but no upscaler could start) the player can still turn
+DLSS off or pick the other upscaler there. While no upscaler runs, its changes are only saved; your next `upscale_start`
+(a later session, or one you call again) takes them. It stays offered across an `upscale_stop` followed by a start in
+the same session (a device change), and goes at the session's end.
+
+Within the core, NGX and FSR have one user: the service, or Sim-QVFR's own DLSS for the games it runs itself (those
+games never run beside a mod's game in one process). Whichever starts second is refused with a line naming the other,
+and neither shuts the other's down. It works with its D3D11 hooks bypassed (NGX's and FSR's starts, its per-frame work
+and its shutdown too: your observers see none of its calls), never waits on the GPU, keeps no reference on your textures
+after a call, and puts the context's state back after an evaluation. Put back: the input assembler (layout, topology,
+vertex and index buffers), the vertex, pixel and compute shaders with their class instances and, for those three stages,
+constant buffers 0-13, shader resources 0-31 and samplers 0-15, the compute UAVs 0-7, the geometry, hull and domain
+shaders (without class instances: only a game using class linkage on those stages would notice), the output merger's
+targets, depth view, UAVs, blend state with its factor and mask, depth-stencil state with its reference, the rasterizer
+state, viewports, scissors and the predicate (set off for its work). Not touched: stream-output targets; the geometry,
+hull and domain stages' constant buffers, resources and samplers; shader resource slots 32-127. Everything is let go at
+`upscale_stop` or the session's end: the features released, NGX and FSR shut down (also after a start of theirs that
+failed, so a later session in the same process tries again).
 
 **What stays in your mod**: finding the views, their colour and depth in your game, and where the scene is complete;
 drawing with the jitter (your projection, your way); your game's vectors, or `vectors_make`'s; every fix for your
@@ -1008,7 +1023,7 @@ for your game. Turn one on only once your mod supports it:
 | `eyeOff` | one eye off, for a player who sees with one eye (`host->eye_off` says which) |
 | `multiView` | NVIDIA multi-view rendering |
 | `layerMultiView` | multi-view through the D3D11 layer alone (each eye's pass draws its focus view) |
-| `upscaler` | the launcher's DLSS (or FSR) card for the upscaler service (section 5; appended 2026-12-16) |
+| `upscaler` | your mod uses the upscaler service: the DLSS (or FSR) card, the game's first settings copy with DLSS off (section 5; 2026-12-16) |
 
 **`image`** says how the core offers the game its views. Answer the matching query in your mod as well: the core
 follows the queries, and the launcher uses `image` to show the right eye size. When they disagree, the launcher shows

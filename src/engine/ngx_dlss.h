@@ -62,5 +62,9 @@ void shutdown(ID3D11Device* device);
 // Tests: create() refuses a feature rendered `renderWidth` wide, with `preset` (-1: any), as a DLL without that preset
 // or NGX out of memory would (NGX itself refuses no preset number: it falls back to its default). 0 wide: none refused.
 void refuse_for_tests(unsigned renderWidth, int preset);
+// Tests: start() answers false at once ("refused for a test") without touching NGX, while set (false: as always); and
+// how many times shutdown() was called in this process (counted in every build; nothing else changes).
+void refuse_start_for_tests(bool refuse);
+unsigned shutdown_calls();
 
 }  // namespace simqvfr::ngx

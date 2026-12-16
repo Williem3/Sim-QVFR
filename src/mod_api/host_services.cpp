@@ -28,6 +28,7 @@
 #include "../engine/texture_widen.h"
 #include "../engine/upscale_service.h"
 #include "../engine/vectors_service.h"
+#include "../games/game.h"
 #include "../games/game_notice.h"
 #include "../games/qvfr_off.h"
 #include "../log.h"
@@ -1092,6 +1093,17 @@ static int32_t host_upscale_start(const SqvfrHost* host, void* device, const Sqv
     }();
     (void)verbose;
     try {
+        // The game's mod.json should declare the service ("features": {"upscaler": true}): only then does the launcher
+        // show its DLSS card and start the game's first settings copy with DLSS off. Said once a process.
+        static std::atomic<bool> said{false};
+        const char* gameId = host && host->gameId ? host->gameId : "";
+        const games::GameInfo* game = *gameId ? games::game_by_id(gameId) : nullptr;
+        if (game && !game->features.upscalerService && !game->features.sideLoadedDlss && !said.exchange(true))
+            logf(
+                "upscale: %s: the game %s's mod.json doesn't declare \"features\": {\"upscaler\": true}: the "
+                "launcher shows no DLSS card for it and its first settings copy keeps DLSS as another game left it "
+                "(declare the key)",
+                host_mod_id(host), gameId);
         return simqvfr::upscale::start(host_mod_id(host), host_ini_path(), device, start);
     } catch (...) {
         return 0;

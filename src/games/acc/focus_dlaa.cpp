@@ -15,6 +15,7 @@
 
 #include "../../engine/d3d11_state_guard.h"
 #include "../../engine/ngx_dlss.h"
+#include "../../engine/upscaler_owner.h"
 #include "../../log.h"
 
 namespace acc {
@@ -176,6 +177,10 @@ bool ensure_features(ID3D11Device* device, ID3D11DeviceContext* context, const F
         std::error_code ec;
         std::filesystem::create_directories(data, ec);
         std::string why;
+        if (!simqvfr::upscaler_owner::claim(simqvfr::upscaler_owner::kDlssViews)) {  // kept: NGX stays started
+            ngx_off("NGX is held by the upscaler service (a mod's) in this process");
+            return false;
+        }
         if (!ngx::start(device, L"", data.c_str(), why)) {
             ngx_off(why.c_str());
             return false;

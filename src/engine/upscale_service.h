@@ -36,8 +36,9 @@ void frame_ended();
 // The session's end (layer/session.cpp, on the thread that destroys the session, after the mod's session_destroyed, as
 // the DLSS views module's own shutdown runs there): everything let go as upscale_stop does, the counters logged.
 void session_ended();
-// A mod's upscale_start succeeded this session: the headset menu offers the DLSS page with the controls the service
-// honours (layer/menu.cpp). Any thread.
+// A mod called upscale_start this session (done or not: after a start that failed the player can still turn DLSS
+// off or pick the other upscaler, which a later start takes): the headset menu offers the DLSS page with the controls
+// the service honours (layer/menu.cpp). Cleared at the session's end. Any thread.
 bool page_offered();
 // [experiment] upscale_service_log=1: a line every 90 evaluations per view (off by default).
 void set_verbose(bool on);
@@ -73,12 +74,15 @@ struct Eval {
 struct Fake {
     unsigned vendor = 0x10de;  // the adapter's vendor as the choice sees it
     bool dlssStarts = true, fsrStarts = true;
+    std::function<void()> onStart;  // called inside each start of NGX or FSR (null: nothing)
     // Null: made / done. A create refused answers result 0xbad00001.
     std::function<bool(const Eval&)> create;
     std::function<bool(ID3D11DeviceContext*, const Eval&)> evaluate;
     // Counted by the service.
     int starts = 0, shutdowns = 0, created = 0, released = 0, evaluated = 0, frames = 0;
     Eval lastCreate;  // what the last create was asked for (its textures not set)
+    void* releaseDevice = nullptr;   // the device of the context the last release was given
+    void* shutdownDevice = nullptr;  // the device of the context the last shutdown was given
 };
 // Null: the real NGX and FSR layers. Set before upscale_start.
 void use_fake(Fake* fake);

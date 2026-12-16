@@ -25,6 +25,8 @@
 
 #include "engine/dlss_math.h"
 #include "engine/dlss_views.h"
+#include "engine/fsr_upscale.h"
+#include "engine/ngx_dlss.h"
 #include "engine/upscale_service.h"
 #include "engine/upscaler_owner.h"
 #include "mod_api/host_services.h"
@@ -920,9 +922,15 @@ int SIM_QVFR_TEST_MAIN() {
                   log_has("upscale: test-mod: super resolution on the focus views off until the settings change"),
               "a focus feature refused for super resolution: said, the focus view's render scale back to 1");
         fake.create = nullptr;
-        up::frame_ended();  // (one feature made a frame for a new size: the refused one was this frame's)
+        // The fallback to its size, the core's own answer, isn't a live resize: done at once, in the same frame, with
+        // the game's settle time (500 ms). Control: a live resize of it after that waits.
+        up::testing::settle_ms(500);
         const bool dlaa = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 2));
-        check(dlaa, "the focus view then at its size (DLAA) is done");
+        up::frame_ended();
+        const bool resized = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 2, 30, 22, 30, 22));
+        up::testing::settle_ms(0);
+        check(dlaa, "the focus view then at its size (DLAA) is done at once, the 500 ms settle notwithstanding");
+        check(!resized, "settle control: a live resize of it waits");
     }
     // AMD FSR, live: the colour copied into its own texture, the camera numbers, the DLSS features released.
     {
@@ -991,7 +999,15 @@ int SIM_QVFR_TEST_MAIN() {
         Rig other;
         D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &other.device,
                           nullptr, &other.context);
+        fake.releaseDevice = fake.shutdownDevice = nullptr;
         sqvfr::upscale_stop(&h, other.context.Get());  // a context of another device: the start's own is used
+        const bool startDevice = fake.releaseDevice == rig.device.Get() && fake.shutdownDevice == rig.device.Get();
+        check(startDevice && other.device.Get() != rig.device.Get(),
+              "stop with another device's context: the features released and the upscalers shut down on the start's "
+              "device's own context");
+        check(sqvfr::upscale_start(&h, rig.device.Get(), start) && up::page_offered(),
+              "a start after a stop in the same session: the page stays offered");
+        sqvfr::upscale_stop(&h, rig.context.Get());
         check(up::testing::held() == 0 && fake.released == fake.created && fake.shutdowns >= 1 &&
                   log_has("upscale: test-mod: stopped (by the mod): features released") &&
                   log_has("upscale: test-mod: upscale_stop's context isn't of upscale_start's device: the features "
@@ -1032,9 +1048,44 @@ int SIM_QVFR_TEST_MAIN() {
                   log_has("upscale: test-mod: not started: no upscaler could start: AMD FSR couldn't start (the fake "
                           "FSR didn't start)") &&
                   log_count("upscale: test-mod: started:") == startedLines && up::testing::held() == 0 &&
-                  simqvfr::upscaler_owner::holder() == simqvfr::upscaler_owner::kNone && !up::page_offered(),
+                  simqvfr::upscaler_owner::holder() == simqvfr::upscaler_owner::kNone,
               "no upscaler can start: upscale_start 0, one line saying why, nothing held, the claim let go");
+        check(up::page_offered(),
+              "the page offered after a start that failed (the player can turn DLSS off or pick the other upscaler)");
         up::session_ended();
+    }
+    // `started` is published after the upscaler's decision: during NGX's and FSR's starts upscale_state answers no
+    // session (not on). Control: after the start it answers.
+    {
+        static bool answeredDuring = true;
+        static SqvfrHost* host = nullptr;
+        host = &h;
+        answeredDuring = false;
+        fake.onStart = [] {
+            SqvfrUpscaleState st = sqvfr::sized<SqvfrUpscaleState>();
+            answeredDuring = answeredDuring || host->upscale_state(host, &st) == 1;
+        };
+        const bool started = sqvfr::upscale_start(&h, rig.device.Get(), start);
+        fake.onStart = nullptr;
+        check(started && !answeredDuring && state_of(h, 0).on == 1,
+              "no upscale_state answer during the start's upscaler decision; one after it");
+        up::session_ended();
+    }
+    // A mod whose game's mod.json lacks "features": {"upscaler": true}: one line (Assetto Corsa's own entry has none).
+    {
+        SqvfrHost acHost = h;
+        acHost.gameId = "ac";
+        const bool started = sqvfr::upscale_start(&acHost, rig.device.Get(), start);
+        up::session_ended();
+        SqvfrHost again = h;
+        again.gameId = "ac";
+        sqvfr::upscale_start(&again, rig.device.Get(), start);
+        up::session_ended();
+        check(started &&
+                  log_count("upscale: test-mod: the game ac's mod.json doesn't declare \"features\": {\"upscaler\": "
+                            "true}: the launcher shows no DLSS card for it and its first settings copy keeps DLSS as "
+                            "another game left it (declare the key)") == 1,
+              "a game without the key: said once a process");
     }
     // The colour range: LDR reaches the feature's creation (no HDR flag), and the evaluation.
     {
@@ -1049,12 +1100,11 @@ int SIM_QVFR_TEST_MAIN() {
         up::session_ended();
         check(!up::page_offered(), "page control: not offered once the session has ended");
     }
-    // One user of NGX and FSR in the core. The service first: the core's own DLSS views (a game Sim-QVFR runs itself)
-    // are refused at their start, said in their line, and their shutdown leaves the service's NGX and FSR alone.
+    // One user of NGX and FSR in the core, through the DLSS views module's real start and shutdown (dlss_views.cpp
+    // start_backend's claim, dlss_shutdown's guard and release), the NGX and FSR layers' shutdowns counted.
     {
         namespace own = simqvfr::upscaler_owner;
-        check(sqvfr::upscale_start(&h, rig.device.Get(), start) && own::holder() == own::kService,
-              "the service holds NGX and FSR once started");
+        const auto layer_shutdowns = [] { return simqvfr::ngx::shutdown_calls() + simqvfr::fsr::shutdown_calls(); };
         const ComPtr<ID3D11Texture2D> resolved =
             texture(rig, kTexW, kTexH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE);
         const ComPtr<ID3D11Texture2D> depth =
@@ -1063,36 +1113,56 @@ int SIM_QVFR_TEST_MAIN() {
         dsd.Format = DXGI_FORMAT_D32_FLOAT, dsd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
         ComPtr<ID3D11DepthStencilView> dsv;
         rig.device->CreateDepthStencilView(depth.Get(), &dsd, &dsv);
-        simqvfr::DlssRun run;
-        run.tag = "owner test dlss";
-        run.views = 1;
-        simqvfr::dlss_start(run);
         simqvfr::DlssPass pass;
         pass.eye = 0;
         pass.eyeWidth = kW, pass.eyeHeight = kH;
-        simqvfr::dlss_after_resolve(rig.context.Get(), resolved.Get(), dsv.Get(), pass);
-        const int shutdowns = fake.shutdowns;
+        const auto views_pass = [&](int views, bool vectorsOnly, const char* tag) {
+            simqvfr::DlssRun run;
+            run.tag = tag;
+            run.views = views;
+            run.framegenVectors = vectorsOnly;
+            simqvfr::dlss_start(run);
+            simqvfr::dlss_after_resolve(rig.context.Get(), resolved.Get(), dsv.Get(), pass);
+        };
+        // The service first. The views' pass made its resources (ready: start_backend comes after them, and its line
+        // below shows it ran) and was refused at its claim; its shutdown leaves the layers alone.
+        check(sqvfr::upscale_start(&h, rig.device.Get(), start) && own::holder() == own::kService,
+              "the service holds NGX and FSR once started");
+        views_pass(1, false, "owner test dlss");
+        const unsigned beforeGuarded = layer_shutdowns();
         simqvfr::dlss_shutdown();
+        const unsigned afterGuarded = layer_shutdowns();
         up::frame_ended();
         const bool stillRuns = sqvfr::upscale_evaluate(&h, rig.context.Get(), view_of(in, 0));
         check(log_has("owner test dlss: off for this session: NGX and AMD FSR are held by the upscaler service (a "
                       "mod's) in this process") &&
-                  !simqvfr::dlss_wanted() && own::holder() == own::kService && fake.shutdowns == shutdowns && stillRuns,
-              "the service first: the core's DLSS views refused at their start, said; their shutdown leaves the "
-              "service's NGX and FSR (still evaluating)");
+                  afterGuarded == beforeGuarded && own::holder() == own::kService && stillRuns,
+              "the service first: the core's DLSS views refused at their start, said; their shutdown (ready) calls "
+              "neither NGX's nor FSR's shutdown, and the service still evaluates");
         sqvfr::upscale_stop(&h, rig.context.Get());
-        // The core's DLSS views first (their claim at their start, as start_backend makes it: on WARP their NGX start
-        // itself can't run): the service refused, said; once their shutdown released it, the service starts.
-        const bool viewsHold = own::claim(own::kDlssViews);
+        // Control: the views ready (vectors only: no upscaler start) with the service not holding them: their shutdown
+        // shuts both layers down, as before the guard.
+        views_pass(0, true, "owner test vectors");
+        const unsigned beforeOpen = layer_shutdowns();
+        simqvfr::dlss_shutdown();
+        check(layer_shutdowns() == beforeOpen + 2,
+              "guard control: without the service holding them, the views' shutdown shuts NGX and FSR down");
+        // The views first, through start_backend's real claim (NGX's start refused by the layer's test switch, so no
+        // NGX runs on WARP): the service refused, said; once dlss_shutdown's real release ran, the service starts.
+        simqvfr::ngx::refuse_start_for_tests(true);
+        views_pass(1, false, "owner test views first");
+        simqvfr::ngx::refuse_start_for_tests(false);
+        const bool viewsHold = own::holder() == own::kDlssViews;
         const bool refused = !sqvfr::upscale_start(&h, rig.device.Get(), start);
         simqvfr::dlss_shutdown();
         const bool released = own::holder() == own::kNone;
         const bool after = sqvfr::upscale_start(&h, rig.device.Get(), start);
-        check(viewsHold && refused &&
+        check(viewsHold && log_has("owner test views first: off for this session: refused for a test") && refused &&
                   log_has("upscale: test-mod: not started: NGX and AMD FSR are held by the core's own DLSS views (a "
                           "game Sim-QVFR runs itself) in this process") &&
                   released && after,
-              "the core's DLSS views first: the service refused, said; started once the views' shutdown let go");
+              "the views first: their start claims (its NGX refused), the service refused, said; started once the "
+              "views' shutdown released them");
         up::session_ended();
         check(own::holder() == own::kNone, "owner control: no one holds them after both ended");
     }

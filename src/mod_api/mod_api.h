@@ -842,11 +842,13 @@ typedef struct SqvfrUpscaleState {
  * out). In: the size the view will be drawn at this frame and the size it is upscaled to. Out: `jitter` (render
  * pixels, x right, y down), `clipShift` (2 jx / renderWidth, -2 jy / renderHeight), `phase` (this frame's place in the
  * sequence) and `phases` (its length). 1 and the sequence's jitter only for a view the core evaluated the frame before
- * at these sizes and settings; 0 with 0, 0 otherwise: off, the view not handed over, its first frame, a frame after one
+ * at these render and output sizes, with the upscaler, preset and FSR version now in use; 0 with 0, 0 otherwise: off, the view not handed over, its first frame, a frame after one
  * without an evaluation, a new size, mode or upscaler, a refusal, a failed evaluation. 0 does NOT mean "don't
  * evaluate": draw the view without jitter and still call upscale_evaluate (with jitter 0, 0); the answer turns 1 the
  * frame after an evaluation that was done. A mod that skips upscale_evaluate while the answer is 0 never gets one.
- * This way a view left as drawn never shows the jitter as a shake. */
+ * This way a view left as drawn never shows the jitter as a shake. A change the core sees only at the evaluation (the
+ * colour's format, the depth's convention) can follow a frame drawn with jitter: that feature is made again and its
+ * first evaluation resets, as at any new feature. */
 typedef struct SqvfrUpscaleJitter {
     uint32_t size;
     int32_t view;
@@ -1170,9 +1172,10 @@ typedef struct SqvfrHost {
     /* Once a session, on the thread that draws with the game's immediate context: the views the mod will hand over and
      * its colour's range (`start`). The core picks NVIDIA DLSS or AMD FSR by the player's [dlss] settings and the GPU
      * (FSR where DLSS can't run: not an NVIDIA GPU, or NGX refuses to start) and starts it now if [dlss] on, else when
-     * the player turns it on. 1 started (on or off now; the headset menu then offers its DLSS page for the game); 0
-     * not, one log line saying why ("upscale: <modId>: not started: ..."): draw as without. NGX and FSR have one user
-     * per process: the core's own DLSS for its own games, or this service; whichever starts second is refused. */
+     * the player turns it on. 1 started (on or off now); 0 not, one log line saying why ("upscale: <modId>: not
+     * started: ..."): draw as without. Called at all, done or not, the headset menu offers its DLSS page for the game
+     * this session. Within the core, NGX and FSR have one user: Sim-QVFR's own DLSS for the games it runs itself, or
+     * this service; whichever starts second is refused (those games never run beside a mod's game in one process). */
     int32_t (*upscale_start)(const struct SqvfrHost* host, void* device, const SqvfrUpscaleStart* start);
     /* A view's state now (SqvfrUpscaleState). Any thread, never blocks on the GPU. 1 answered; 0 not (no session, a
      * view outside 0-3, a struct too short): `state` untouched. */

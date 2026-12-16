@@ -332,18 +332,19 @@ void menu_open(int64_t now) {
             }
         }
         const games::GameFeatures features = game_features();
-        // Sim-QVFR's own DLSS: a game with it, in QVFR on the multi-view path (the room beside each eye), in a build
-        // with the NGX SDK.
-        // The SCS games: their QVFR in the D3D11 layer (layerMultiView), the focus view beside the corner.
-        menu.model.launch.ownDlss = features.sideLoadedDlss &&
-                                    ((experiment.views4 && experiment.views4Layout.secondViewRoom) ||
-                                     features.layerMultiView) &&
-                                    ngx::built_in();
-        // A game a mod brings whose mod started the upscaler service: the same page, the service's controls only.
-        menu.model.launch.serviceDlss = !menu.model.launch.ownDlss && !features.sideLoadedDlss &&
-                                        simqvfr::upscale::page_offered() && (ngx::built_in() || fsr::built_in());
-        menu.model.launch.ownDlss = menu.model.launch.ownDlss || menu.model.launch.serviceDlss;
-        menu.model.launch.dlssInGameChain = menu.model.launch.ownDlss && games::dlss_in_game_chain(features);
+        // Sim-QVFR's own DLSS (a game with it, in QVFR on the multi-view path, a build with the NGX SDK; the SCS games
+        // in the D3D11 layer), or the upscaler service's for a game a mod brings: layer/menu_features.h.
+        {
+            MenuDlssInputs dl;
+            dl.views4Room = experiment.views4 && experiment.views4Layout.secondViewRoom;
+            dl.ngxBuilt = ngx::built_in();
+            dl.fsrBuilt = fsr::built_in();
+            dl.servicePage = simqvfr::upscale::page_offered();
+            dl.lmuFsr = !live.ini.empty() && GetPrivateProfileIntW(L"experiment", L"lmu_fsr", 0, live.ini.c_str()) != 0;
+            dl.rtx = nvapi::two_views_gpu() != nullptr;
+            dl.sharpeningAtLaunch = experiment.textureSharpeningAtLaunch;
+            menu_dlss_flags(menu.model.launch, features, dl);
+        }
         // Sim-QVFR's own frame generation (layer/framegen.h: LMU, ACE): its section on the Perf. Enhancers page while a
         // launch with it on runs, and the refresh to show the kick-in as fps.
         menu.model.launch.ownFg = experiment.framegen && game && game->info() &&
@@ -353,22 +354,9 @@ void menu_open(int64_t now) {
             const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;
             menu.model.dlssWaiting = waiting ? lang::tr(waiting) : std::wstring();
         }
-        menu.model.launch.sharpeningReady =  // (the service's mip bias is the mod's to apply, live)
-            menu.model.launch.ownDlss && (experiment.textureSharpeningAtLaunch || menu.model.launch.serviceDlss);
-        // AMD FSR in DLSS's place: the Upscaler row. The SCS games offer it to every player (their DLSS and FSR run in
-        // the game's TAA chain alike); LMU as an experiment ([experiment] lmu_fsr=1, games/lmu/adapter.cpp).
-        menu.model.launch.fsr =
-            menu.model.launch.ownDlss &&
-            (menu.model.launch.dlssInGameChain || (menu.model.launch.serviceDlss && fsr::built_in()) ||
-             (!live.ini.empty() && GetPrivateProfileIntW(L"experiment", L"lmu_fsr", 0, live.ini.c_str()) != 0));
-        // No NVIDIA RTX card: AMD FSR runs those views (games/lmu/adapter.cpp), the page is FSR's.
-        menu.model.launch.fsrPc = menu.model.launch.ownDlss && nvapi::two_views_gpu() == nullptr;
         // DLSS-NR on those views: with the player's nvngx_dlssnr.dll where [dlss_nr] folder says (Sim-QVFR has none).
-        {
+        {  // (sharpeningReady, fsr, fsrPc and nrPage: menu_dlss_flags above)
             const std::wstring folder = read_nr_settings(live.ini.c_str()).folder;
-            menu.model.launch.nrPage =  // the DLSS-NR page: its settings where the DLL is there, else what it needs
-                menu.model.launch.ownDlss && !menu.model.launch.dlssInGameChain && !menu.model.launch.fsrPc &&
-                !menu.model.launch.serviceDlss;
             menu.model.launch.ownNr = menu.model.launch.nrPage && !folder.empty() &&
                                       GetFileAttributesW((folder + L"\\nvngx_dlssnr.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
         }

@@ -10,6 +10,7 @@
 #include "launcher/mod_catalog.h"
 #include "launcher/report.h"
 #include "launcher/safe_mode.h"
+#include "launcher/upscaler_card.h"
 
 #include <dbghelp.h>
 
@@ -2531,6 +2532,66 @@ void signature_checks() {
 
 }  // namespace
 
+// The upscaler service for a game a mod brings (mod.json "features": {"upscaler": true}): the launcher's DLSS / FSR card
+// rows from its features (launcher/upscaler_card.h, as ui/picture.cpp reads them), and its first settings copy with
+// DLSS off whatever another game left in use; later copies keep the player's choice; nothing changes for Sim-QVFR's own
+// games or for a mod's game without the key.
+void upscaler_service_game_checks() {
+    using simqvfr::launcher::own_tuning_rows;
+    using simqvfr::launcher::upscaler_card_game;
+    using simqvfr::launcher::upscaler_service_game;
+    using simqvfr::launcher::upscaler_switch_game;
+    games::GameFeatures service{};
+    service.upscalerService = true;
+    games::GameFeatures plain{};
+    check(upscaler_card_game(service) && upscaler_service_game(service) && upscaler_switch_game(service) &&
+              !own_tuning_rows(service),
+          "service game: the DLSS / FSR card, under one switch with the Upscaler row, no light glow, cars' motion or "
+          "DLSS-NR");
+    check(upscaler_card_game(::lmu::kGame.features) && !upscaler_service_game(::lmu::kGame.features) &&
+              !upscaler_switch_game(::lmu::kGame.features) && own_tuning_rows(::lmu::kGame.features) &&
+              upscaler_card_game(::ats::kGame.features) && upscaler_switch_game(::ats::kGame.features) &&
+              !own_tuning_rows(::ats::kGame.features) && !upscaler_card_game(::ac::kGame.features) &&
+              !upscaler_card_game(plain),
+          "card control: LMU's card with its own rows, the SCS games' switch without them, Assetto Corsa and a game "
+          "without the key: no card (as before)");
+
+    const fs::path dir = fs::temp_directory_path() / L"sim-qvfr-upscaler-default-test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / L"mods" / L"svcmod");
+    {
+        std::ofstream m(dir / L"mods" / L"svcmod" / L"mod.json", std::ios::binary);
+        m << R"({"id":"svcmod","dll":"sim-qvfr-svcmod.dll","source":"https://github.com/someone/svc","license":"MIT",)"
+          << R"("games":[{"id":"svcgame","exe":"SvcGame.exe","features":{"upscaler":true}},)"
+          << R"({"id":"plaingame","exe":"PlainGame.exe"}]})";
+    }
+    games::add_mod_games_from((dir / L"mods").wstring());
+    const games::GameInfo* svc = games::game_by_id("svcgame");
+    check(svc && svc->features.upscalerService && games::game_by_id("plaingame") &&
+              !games::game_by_id("plaingame")->features.upscalerService,
+          "the mod's games: one declaring the upscaler service, one not");
+    const std::wstring ini = (dir / L"sim-qvfr.ini").wstring();
+    Settings inUse;
+    inUse.dlss.on = true;  // the player had DLSS on in the game last played
+    save_settings(ini, inUse);
+    WritePrivateProfileStringW(L"launcher", L"game", L"lmu", ini.c_str());
+    check(switch_game_settings(ini, L"lmu", L"svcgame") && !load_settings(ini).dlss.on,
+          "a service game's first copy: DLSS off, though the settings in use had it on");
+    Settings mine = load_settings(ini);
+    mine.dlss.on = true;  // the player turns it on for this game
+    save_settings(ini, mine);
+    check(switch_game_settings(ini, L"svcgame", L"lmu") && load_settings(ini).dlss.on &&
+              switch_game_settings(ini, L"lmu", L"svcgame") && load_settings(ini).dlss.on,
+          "its later launches keep the player's choice (on)");
+    check(switch_game_settings(ini, L"svcgame", L"plaingame") && load_settings(ini).dlss.on,
+          "control: a mod's game without the key starts from the settings in use (on), as before");
+    DeleteFileW(game_settings_file(ini, L"acc").c_str());
+    check(switch_game_settings(ini, L"plaingame", L"acc") && load_settings(ini).dlss.on,
+          "control: a first-party game's first copy is unchanged (the settings in use, on)");
+    fs::remove_all(dir, ec);
+}
+
 int SIM_QVFR_TEST_MAIN() {
     signature_checks();
     per_game_settings_checks();
@@ -2550,5 +2611,6 @@ int SIM_QVFR_TEST_MAIN() {
     implicit_layer_checks();
     implicit_release_checks();
     leftovers_checks();
+    upscaler_service_game_checks();  // last: it adds a mod's games to the process's list
     return test_result();
 }

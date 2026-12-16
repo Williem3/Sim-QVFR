@@ -99,5 +99,7 @@ double take_gpu_ms(View* view);
 // every view destroyed, the runtime's DLLs left loaded, the D3D12 device released. If they don't finish in time,
 // nothing is destroyed (left to the process's end, logged).
 void shutdown(ID3D11DeviceContext* context);
+// Tests: how many times shutdown() was called in this process (counted in every build; nothing else changes).
+unsigned shutdown_calls();
 
 }  // namespace simqvfr::fsr
