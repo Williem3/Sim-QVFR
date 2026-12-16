@@ -895,7 +895,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.heapTail = GetPrivateProfileIntW(L"experiment", L"ace_multiview_heap_tail", 1, ini) != 0;
         o.heapGetDesc = GetPrivateProfileIntW(L"experiment", L"ace_multiview_heap_getdesc", 1, ini) != 0;
         o.executeHook = GetPrivateProfileIntW(L"experiment", L"ace_multiview_execute_hook", 1, ini) != 0;
-        o.roomsExtra = GetPrivateProfileIntW(L"experiment", L"ace_multiview_rooms_extra", 1, ini) != 0;
+        o.roomsExtra = GetPrivateProfileIntW(L"experiment", L"ace_multiview_rooms_extra", 0, ini) != 0;
         o.sliceCopies = GetPrivateProfileIntW(L"experiment", L"ace_multiview_slice_copies", 1, ini) != 0;
         o.check = GetPrivateProfileIntW(L"experiment", L"ace_multiview_check", 0, ini) != 0;
         o.postChain = GetPrivateProfileIntW(L"experiment", L"ace_multiview_post_chain", 0, ini) != 0;

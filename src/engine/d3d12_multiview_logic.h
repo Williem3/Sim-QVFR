@@ -91,7 +91,7 @@ inline const char* room_flags_name(D3D12_RESOURCE_FLAGS f) {
     return (f & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? "UAV only" : "plain";
 }
 
-// ---- one draw, four views: D3D12 view instancing, else what the fallback would need ----
+// ---- one draw, four views: D3D12 view instancing (offline only), or instance doubling (the service's route) ----
 
 // The twin's view instancing: 2 view instances, view 0 where the game draws (its own viewport index, slice 0), view 1
 // at its viewport index + 2 (the focus viewports 2 and 3) and slice 1. D3D12 adds a location to the index the shader
@@ -120,13 +120,14 @@ inline FourViews four_views_route(D3D12_VIEW_INSTANCING_TIER tier, bool twinMade
     return FourViews::kViewInstancing;
 }
 
-// What the fallback needs (not built): the twin by kStereoToQuad (instances x2: the game's code sees its own id), a
-// direct draw's InstanceCount x2, and an ExecuteIndirect's argument buffer copied by a compute pass of ours with each
-// command's InstanceCount x2 (its count buffer as is), executed from our copy.
+// What instance doubling does (the service's route): the twin by kStereoToQuad (instances x2: the game's code sees its
+// own id), its per-instance step rates x2, a direct draw's InstanceCount x2 (StartInstanceLocation as given), and an
+// ExecuteIndirect's arguments copied by a compute pass of ours with each command's InstanceCount x2 (its count buffer
+// as is), executed from our copy.
 inline const char* instance_doubling_needs() {
-    return "a kStereoToQuad twin (instances x2), DrawInstanced/DrawIndexedInstanced with InstanceCount x2, and per "
-           "ExecuteIndirect a compute copy of its argument buffer with each command's InstanceCount x2 (count buffer "
-           "as is), executed from the copy";
+    return "a kStereoToQuad twin (instances x2, per-instance step rates x2), DrawInstanced/DrawIndexedInstanced with "
+           "InstanceCount x2 (StartInstanceLocation as given), and per ExecuteIndirect a compute copy of its arguments "
+           "with each command's InstanceCount x2 (count buffer as is), executed from the copy";
 }
 
 // A subresource's index, as D3D12 numbers them (d3dx12.h's D3D12CalcSubresource): mip, then array slice, then plane.
@@ -1653,6 +1654,129 @@ inline std::vector<uint8_t> stream_of_desc(const D3D12_GRAPHICS_PIPELINE_STATE_D
     SQ_PUT(FLAGS, d.Flags);
 #undef SQ_PUT
     return out;
+}
+
+// ---- instance doubling: one stereo draw fills all four views ----
+
+// The twin's input layout: each per-instance element's step rate doubled, so the twin's instance id' (2 x the game's id
+// + focus) fetches what the game's instance fetched: StartInstanceLocation + id' / (2 x rate) = Start + id / rate (D3D11.3
+// functional spec 8.4.1: per-instance fetch starts at StartInstanceLocation and steps once every rate instances; 8.18:
+// SV_InstanceID starts at 0, Start not in it). Rate 0 (never stepped) stays 0. False with `why`: a rate past UINT_MAX/2.
+inline bool double_instance_steps(StreamCopy& c, uint32_t& doubled, std::string& why) {
+    doubled = 0;
+    if (c.layoutAt == SIZE_MAX) return true;
+    D3D12_INPUT_LAYOUT_DESC l;
+    std::memcpy(&l, c.bytes.data() + c.layoutAt, sizeof(l));
+    if (!l.NumElements || !l.pInputElementDescs) return true;
+    std::vector<D3D12_INPUT_ELEMENT_DESC> e(l.pInputElementDescs, l.pInputElementDescs + l.NumElements);
+    for (D3D12_INPUT_ELEMENT_DESC& x : e) {
+        if (x.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA || !x.InstanceDataStepRate) continue;
+        if (x.InstanceDataStepRate > UINT_MAX / 2) {
+            why = "a per-instance element's step rate " + std::to_string(x.InstanceDataStepRate) + " can't be doubled";
+            return false;
+        }
+        x.InstanceDataStepRate *= 2;
+        ++doubled;
+    }
+    if (!doubled) return true;
+    // (the names stay where copy_layout kept them: only the element array is copied again)
+    l.pInputElementDescs = static_cast<const D3D12_INPUT_ELEMENT_DESC*>(keep(c, e.data(), e.size() * sizeof(e[0])));
+    std::memcpy(c.bytes.data() + c.layoutAt, &l, sizeof(l));
+    return true;
+}
+
+// A command signature's layout, as an ExecuteIndirect under a twin needs it: where each command's draw arguments are
+// (DRAW and DRAW_INDEXED both keep InstanceCount at +4; StartInstanceLocation stays the game's), the bytes the command's
+// arguments take and the stride between commands. kind 0: no draw argument (a dispatch, or a signature not seen).
+struct IndirectLayout {
+    int kind = 0;  // 0 none, 1 DRAW, 2 DRAW_INDEXED, 3 something else (a dispatch, mesh, rays): left alone
+    uint32_t stride = 0, commandBytes = 0, instanceOffset = 0;
+    uint32_t before = 0;  // root constants, views and buffer views set before the draw argument (logged)
+};
+inline IndirectLayout indirect_layout(const D3D12_COMMAND_SIGNATURE_DESC& d) {
+    IndirectLayout out;
+    out.stride = d.ByteStride;
+    uint32_t at = 0;
+    for (UINT i = 0; i < d.NumArgumentDescs && d.pArgumentDescs; ++i) {
+        const D3D12_INDIRECT_ARGUMENT_DESC& a = d.pArgumentDescs[i];
+        uint32_t size = 0;
+        switch (a.Type) {
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+                out.kind = 1;
+                out.instanceOffset = at + 4;
+                size = sizeof(D3D12_DRAW_ARGUMENTS);
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+                out.kind = 2;
+                out.instanceOffset = at + 4;
+                size = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+                out.kind = 3;
+                size = sizeof(D3D12_DISPATCH_ARGUMENTS);
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+                size = sizeof(D3D12_VERTEX_BUFFER_VIEW);
+                ++out.before;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
+                size = sizeof(D3D12_INDEX_BUFFER_VIEW);
+                ++out.before;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+                size = a.Constant.Num32BitValuesToSet * 4;
+                ++out.before;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+                size = sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
+                ++out.before;
+                break;
+            default:  // (rays, mesh, incremental constants: nothing the stereo twins draw)
+                out.kind = 3;
+                return out;
+        }
+        at += size;
+    }
+    out.commandBytes = at;
+    if (out.kind == 3 || out.commandBytes > out.stride || (out.stride & 3)) out.kind = out.kind ? 3 : 0;
+    return out;
+}
+
+// The bytes an ExecuteIndirect of `maxCommands` reads from its argument buffer (the last command's arguments only, not
+// its stride's padding); 0 for none, or past `limit`.
+inline uint64_t indirect_bytes(const IndirectLayout& l, uint32_t maxCommands, uint64_t limit = UINT64_MAX) {
+    if (!maxCommands || l.kind < 1 || l.kind > 2) return 0;
+    const uint64_t n = uint64_t(maxCommands - 1) * l.stride + l.commandBytes;
+    return n > limit ? 0 : n;
+}
+
+// The argument copy before a doubled ExecuteIndirect (our compute pass): each command's argument dwords copied from
+// the game's buffer (t0, at its ArgumentBufferOffset) into our ring (u0) at the same layout, its InstanceCount doubled
+// (capped below 2^32). One thread a dword. b0: commands, stride bytes, argument dwords, the InstanceCount's dword.
+inline constexpr char kArgDoubleCs[] = R"(
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+cbuffer K : register(b0) { uint commands; uint stride; uint dwords; uint instanceDword; };
+[numthreads(64, 1, 1)] void main(uint3 t : SV_DispatchThreadID) {
+    if (t.x >= commands * dwords) return;
+    const uint c = t.x / dwords, k = t.x % dwords;
+    const uint at = c * stride + k * 4;
+    uint v = src.Load(at);
+    if (k == instanceDword) v = min(v, 0x7fffffffu) * 2;
+    dst.Store(at, v);
+}
+)";
+inline constexpr uint32_t kArgDoubleGroup = 64;
+
+// Whether a draw in a stereo pass is doubled, else why it is left as the game made it.
+enum class DoubleVerdict { kDouble, kTargetsNotRooms, kSwitchOff, kTooManyInstances };
+inline DoubleVerdict double_verdict(bool roomTargets, bool secondDraw, uint32_t instances) {
+    if (!roomTargets) return DoubleVerdict::kTargetsNotRooms;
+    if (!secondDraw) return DoubleVerdict::kSwitchOff;
+    if (instances > UINT_MAX / 2) return DoubleVerdict::kTooManyInstances;
+    return DoubleVerdict::kDouble;
 }
 
 // ---- safe validation (ace_multiview_validate): our own copies, resolves and views checked against the real resource

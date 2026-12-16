@@ -854,14 +854,12 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                 right = b.emit("right", "icmp ne i32 " + eyeI + ", 0");
             }
         } else if (stereo) {
-            const std::string hi = b.emit("hi", "lshr i32 " + raw + ", 2");
-            const std::string hi2 = b.emit("hi", "shl i32 " + hi + ", 1");
-            const std::string eye = b.emit("eye", "and i32 " + raw + ", 1");
-            eyeI = eye;
-            id = b.emit("id", "or i32 " + hi2 + ", " + eye);
-            const std::string f = b.emit("f", "lshr i32 " + raw + ", 1");
-            focusI = b.emit("focusi", "and i32 " + f + ", 1");
-            right = b.emit("right", "icmp ne i32 " + eye + ", 0");
+            // Instance doubling: focus in bit 0, the game's own id above it, so a per-instance element whose step rate
+            // the twin's input layout doubles fetches what the game's instance fetched.
+            id = b.emit("id", "lshr i32 " + raw + ", 1");
+            focusI = b.emit("focusi", "and i32 " + raw + ", 1");
+            eyeI = b.emit("eye", "and i32 " + id + ", 1");
+            right = b.emit("right", "icmp ne i32 " + eyeI + ", 0");
         } else {
             id = b.emit("id", "lshr i32 " + raw + ", 1");
             focusI = b.emit("focusi", "and i32 " + raw + ", 1");

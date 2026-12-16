@@ -24,6 +24,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include "engine/d3d12_multiview.h"
 #include "engine/d3d12_multiview_logic.h"
 #include "engine/dxbc_patch.h"
 #include "engine/dxil_rewrite.h"
@@ -677,9 +678,11 @@ struct Atlas {
 // One stereo draw (2 instances of the square: eye = instance & 1) into a 2-slice colour + depth atlas with 4 viewports
 // (0, 1 the eyes; 2, 3 the focus views, each at its eye's place in slice 1): directly, or by ExecuteIndirect whose
 // arguments a compute shader writes on the GPU first. `mask` >= 0: SetViewInstanceMask(mask). `slices` 1: the targets'
-// views see slice 0 only (a target without a room).
+// views see slice 0 only (a target without a room). A direct draw: `instances` from StartInstanceLocation `start`,
+// `perInstance` (8 float2s) in slot 1.
 Atlas draw_atlas(Gpu& g, ID3D12RootSignature* root, ID3D12PipelineState* pso, Submit submit, int mask,
-                 const float* remapRows, UINT slices = 2, bool freshList = false) {
+                 const float* remapRows, UINT slices = 2, bool freshList = false, UINT instances = 2, UINT start = 0,
+                 ID3D12Resource* perInstance = nullptr) {
     Atlas out;
     ID3D12Device* dev = g.device.Get();
     D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD}, rb{D3D12_HEAP_TYPE_READBACK};
@@ -817,8 +820,12 @@ Atlas draw_atlas(Gpu& g, ID3D12RootSignature* root, ID3D12PipelineState* pso, Su
     g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8};
     g.list->IASetVertexBuffers(0, 1, &vbv);
+    if (perInstance) {
+        const D3D12_VERTEX_BUFFER_VIEW ivb{perInstance->GetGPUVirtualAddress(), 64, 8};
+        g.list->IASetVertexBuffers(1, 1, &ivb);
+    }
     if (submit == Submit::kDirect)
-        g.list->DrawInstanced(4, 2, 0, 0);
+        g.list->DrawInstanced(4, instances, 0, start);
     else
         g.list->ExecuteIndirect(signature.Get(), 4, args.Get(), 0, args.Get(), 16);
     D3D12_RESOURCE_BARRIER barriers[2] = {};
@@ -855,8 +862,14 @@ Atlas draw_atlas(Gpu& g, ID3D12RootSignature* root, ID3D12PipelineState* pso, Su
 
 // A slice against its copies: colour = each copy's mapped coordinates and depth 0.5 inside, cleared (-1, depth 1)
 // elsewhere. Wrong pixels counted (colour or depth).
-int count_wrong_slice(const std::vector<float>& c, const std::vector<float>& d, const std::vector<Copy>& copies) {
+// `excuse`: pixels that are exactly one of these copies (with depth 0.5) aren't counted, but in `excused`.
+int count_wrong_slice(const std::vector<float>& c, const std::vector<float>& d, const std::vector<Copy>& copies,
+                      const std::vector<Copy>* excuse = nullptr, int* excused = nullptr) {
     int wrong = 0;
+    auto exact = [&](const Copy& k, const float* px, int x, int y, float z) {
+        return close_to(px[0], k.ex + (x + 0.5f - k.fx) * k.inv, 1e-3) &&
+               close_to(px[1], k.ey + (y + 0.5f - k.fy) * k.inv, 1e-3) && z == 0.5f;
+    };
     for (int y = 0; y < kView; ++y)
         for (int x = 0; x < kAtlasW; ++x) {
             const float* px = &c[(y * kAtlasW + x) * 4];
@@ -864,10 +877,13 @@ int count_wrong_slice(const std::vector<float>& c, const std::vector<float>& d, 
             const Copy* in = nullptr;
             for (const Copy& k : copies)
                 if (x >= k.x0 && x < k.x1 && y >= k.y0 && y < k.y1) in = &k;
-            const bool ok = in ? close_to(px[0], in->ex + (x + 0.5f - in->fx) * in->inv, 1e-3) &&
-                                     close_to(px[1], in->ey + (y + 0.5f - in->fy) * in->inv, 1e-3) && z == 0.5f
-                               : px[0] == -1.0f && px[1] == -1.0f && z == 1.0f;
-            wrong += ok ? 0 : 1;
+            const bool ok = in ? exact(*in, px, x, y, z) : px[0] == -1.0f && px[1] == -1.0f && z == 1.0f;
+            bool spared = false;
+            if (!ok && !in && excuse)
+                for (const Copy& k : *excuse)
+                    spared = spared || (x >= k.x0 && x < k.x1 && y >= k.y0 && y < k.y1 && exact(k, px, x, y, z));
+            wrong += ok || spared ? 0 : 1;
+            if (spared && excused) ++*excused;
         }
     return wrong;
 }
@@ -1096,6 +1112,174 @@ float4 main(float4 pos : SV_Position, uint s : SV_SampleIndex) : SV_Target { ret
                   cA, cB);
     check(out.control, what);
     out.debugErrors += debug_errors(g.device.Get(), "controls");
+    return out;
+}
+
+// ---- F1 stage 2: one draw, four views by instance doubling (WARP, the debug layer on) ----
+
+// A stereo vertex shader with a per-instance element (OFFSET, slot 1), as ACE's instanced stereo draws have.
+constexpr char kStereoInstVs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+struct VOut {
+    float4 pos : SV_Position;
+    nointerpolation uint inst : INSTANCE_INDEX;
+    uint vp : SV_ViewportArrayIndex;
+};
+VOut main(float2 p : POSITION, float2 off : OFFSET, uint id : SV_InstanceID) {
+    VOut o;
+    o.pos = float4(p + off + shift.xy, 0.5, 1.0);
+    o.inst = id >> 1;
+    o.vp = id & 1;
+    return o;
+}
+)";
+
+struct DoublingOutcome {
+    bool ran = false, pso = false, direct = false, noDoubling = false, oneSlice = false, startDoubled = false,
+         stepKept = false, leak = false;
+    int debugErrors = 0, excused = 0;
+};
+
+// The doubled twin (kStereoToQuad with arrayIndex and the view output, as the service makes it; its input layout's step
+// rate doubled) drawn with InstanceCount x2 from the game's StartInstanceLocation 1. Per-instance data 1 and 2 hold the
+// eyes' offset 0; every other element moves the square, so a fetch of the wrong element shows.
+DoublingOutcome doubling_checks(Gpu& g, const wchar_t* sm) {
+    DoublingOutcome out;
+    const std::wstring vsP = std::wstring(L"vs_") + sm, psP = std::wstring(L"ps_") + sm;
+    const auto stereo = compile(kStereoInstVs, vsP.c_str(), true), pixel = compile(kPixel, psP.c_str(), true);
+    dxil::Options o;
+    o.transform = dxil::Transform::kStereoToQuad;
+    o.arrayIndex = true;
+    o.viewOutput = true;
+    int vsIn = 0, vsOut = 0, psIn = 0, psOut = 0;
+    dxil::signature_free_rows(stereo.data(), stereo.size(), vsIn, vsOut);
+    dxil::signature_free_rows(pixel.data(), pixel.size(), psIn, psOut);
+    o.viewRow = std::max(vsOut, psIn);
+    const dxil::Result vs = dxil::rewrite(stereo.data(), stereo.size(), o);
+    dxil::Options po = o;
+    po.transform = dxil::Transform::kPixelFocusToEye;
+    po.linkedVs = vs.container.data();
+    po.linkedVsSize = vs.container.size();
+    const dxil::Result ps = dxil::rewrite(pixel.data(), pixel.size(), po);
+    if (vs.container.empty() || ps.container.empty()) {
+        check(false, ("doubling: the twin's shaders exist (" + vs.error + ps.error + ")").c_str());
+        return out;
+    }
+    debug_errors(g.device.Get(), "before doubling");
+    ComPtr<ID3D12RootSignature> root = make_root(g.device.Get());
+    auto layout_of = [](UINT step, D3D12_INPUT_ELEMENT_DESC(&el)[2]) {
+        el[0] = {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+        el[1] = {"OFFSET", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, step};
+        return D3D12_INPUT_LAYOUT_DESC{el, 2};
+    };
+    D3D12_INPUT_ELEMENT_DESC e1[2], e2[2];
+    const D3D12_INPUT_LAYOUT_DESC step1 = layout_of(1, e1), step2 = layout_of(2, e2);
+    HRESULT h1 = E_FAIL, h2 = E_FAIL, h3 = E_FAIL;
+    ComPtr<ID3D12PipelineState> game =
+        make_vi_pso(g.device.Get(), root.Get(), stereo, &pixel, step1, 0, D3D12_VIEW_INSTANCING_FLAG_NONE, 1, &h1);
+    ComPtr<ID3D12PipelineState> twin = make_vi_pso(g.device.Get(), root.Get(), vs.container, &ps.container, step2, 0,
+                                                   D3D12_VIEW_INSTANCING_FLAG_NONE, 1, &h2);
+    ComPtr<ID3D12PipelineState> twinStep1 = make_vi_pso(g.device.Get(), root.Get(), vs.container, &ps.container, step1,
+                                                        0, D3D12_VIEW_INSTANCING_FLAG_NONE, 1, &h3);
+    out.ran = true;
+    out.pso = game && twin && twinStep1;
+    char what[240];
+    std::snprintf(what, sizeof(what),
+                  "doubling sm %ls: pipelines made (game 0x%08lx, twin 0x%08lx, twin step 1 0x%08lx)", sm,
+                  static_cast<unsigned long>(h1), static_cast<unsigned long>(h2), static_cast<unsigned long>(h3));
+    check(out.pso, what);
+    if (!out.pso) return out;
+    // The per-instance data (8 float2s, upload heap): elements 1 and 2 the eyes' (0, 0), the rest a shift.
+    float inst[16];
+    for (int i = 0; i < 8; ++i) inst[2 * i] = inst[2 * i + 1] = (i == 1 || i == 2) ? 0.0f : 0.25f;
+    ComPtr<ID3D12Resource> ivb;
+    {
+        const D3D12_HEAP_PROPERTIES up{D3D12_HEAP_TYPE_UPLOAD};
+        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                     0,
+                                     sizeof(inst),
+                                     1,
+                                     1,
+                                     1,
+                                     DXGI_FORMAT_UNKNOWN,
+                                     {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                     D3D12_RESOURCE_FLAG_NONE};
+        g.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                          IID_PPV_ARGS(&ivb));
+        void* p = nullptr;
+        ivb->Map(0, nullptr, &p);
+        std::memcpy(p, inst, sizeof(inst));
+        ivb->Unmap(0, nullptr);
+    }
+    float rows[dxil::kRemapRows * 4] = {kLeft.scale,  kLeft.scale,  kLeft.offset,  kLeft.offset,
+                                        kRight.scale, kRight.scale, kRight.offset, kRight.offset};
+    pixel_rows(rows + 8, kLeft, 0, 0);            // the left focus view at the left eye's place in slice 1
+    pixel_rows(rows + 16, kRight, kView, kView);  // the right one at the right eye's
+    const std::vector<Copy> eyes = {{4, 8, 8, 12, 0, 0, 0, 0, 1}, {kView + 4, kView + 8, 8, 12, 0, 0, 0, 0, 1}};
+    const std::vector<Copy> focus = {
+        {4, 12, 4, 12, rows[8], rows[9], rows[10], rows[11], 0.5f},
+        {kView + 8, kView + 16, 0, 8, rows[16], rows[17], rows[18], rows[19], 0.5f},
+    };
+    // WARP's defect (not ours): a per-instance SV_RenderTargetArrayIndex that goes back from 1 to 0 also draws that
+    // instance into slice 1. Probed with a plain DXC shader (no rewrite: rt = id & 1, 3 instances); where it shows, the
+    // doubled draw's right eye also lands in slice 1 at its own place, exactly its eye copy: those pixels are excused
+    // (counted) on such a device, never on one without it.
+    bool leak = false;
+    {
+        constexpr char kRtVs[] = R"(
+struct VOut { float4 pos : SV_Position; uint vp : SV_ViewportArrayIndex; uint rt : SV_RenderTargetArrayIndex; };
+VOut main(float2 p : POSITION, uint id : SV_InstanceID) {
+    VOut o; o.pos = float4(p, 0.5, 1); o.vp = (id >> 1) + 2 * (id & 1); o.rt = id & 1; return o; })";
+        const auto rv = compile(kRtVs, vsP.c_str(), true);
+        D3D12_INPUT_ELEMENT_DESC pe[1] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+        ComPtr<ID3D12PipelineState> rp =
+            make_vi_pso(g.device.Get(), root.Get(), rv, &pixel, {pe, 1}, 0, D3D12_VIEW_INSTANCING_FLAG_NONE, 1);
+        if (rp) {
+            const Atlas a = draw_atlas(g, root.Get(), rp.Get(), Submit::kDirect, -1, rows, 2, false, 3, 0, nullptr);
+            for (int y = 8; y < 12; ++y)
+                for (int x = kView + 4; x < kView + 8; ++x) leak = leak || a.colour[1][(y * kAtlasW + x) * 4] != -1.0f;
+        }
+        std::printf("doubling sm %ls: device probe, a plain DXC shader's per-instance slice index 0, 1, 0: %s\n", sm,
+                    leak ? "instance 2 drawn into slice 1 too (this device's defect: its leaked eye copies excused)"
+                         : "as written");
+    }
+    out.leak = leak;
+    auto run = [&](ID3D12PipelineState* pso, UINT instances, UINT start, UINT slices, int& w0, int& w1) {
+        const Atlas a =
+            draw_atlas(g, root.Get(), pso, Submit::kDirect, -1, rows, slices, false, instances, start, ivb.Get());
+        w0 = count_wrong_slice(a.colour[0], a.depth[0], eyes);
+        int excused = 0;
+        w1 = count_wrong_slice(a.colour[1], a.depth[1], focus, leak ? &eyes : nullptr, &excused);
+        return excused;
+    };
+    int w0 = 0, w1 = 0;
+    out.excused = run(twin.Get(), 4, 1, 2, w0, w1);  // the game's DrawInstanced(4, 2, 0, 1), doubled
+    const int errs = debug_errors(g.device.Get(), "doubled draw");
+    out.debugErrors += errs;
+    out.direct = w0 == 0 && w1 == 0 && errs == 0;
+    std::snprintf(what, sizeof(what),
+                  "doubling sm %ls: one DrawInstanced (2 -> 4 instances, StartInstanceLocation 1, per-instance step "
+                  "1 -> 2): eyes in slice 0 (%d wrong), both focus views in slice 1 (%d wrong, %d excused), colour and "
+                  "depth; debug layer errors %d",
+                  sm, w0, w1, out.excused, errs);
+    check(out.direct, what);
+    // Controls: each must fail the four-view check.
+    int a0 = 0, a1 = 0, b0 = 0, b1 = 0, c0 = 0, c1 = 0, d0 = 0, d1 = 0;
+    run(game.Get(), 2, 1, 2, a0, a1);       // no doubling: the game's draw, eyes only
+    run(twin.Get(), 4, 1, 1, b0, b1);       // a one-slice target: the focus views over the eyes
+    run(twin.Get(), 4, 2, 2, c0, c1);       // StartInstanceLocation doubled too: the wrong elements
+    run(twinStep1.Get(), 4, 1, 2, d0, d1);  // the step rate not doubled: the wrong elements
+    out.debugErrors += debug_errors(g.device.Get(), "doubling controls");
+    out.noDoubling = a0 == 0 && a1 > 0;
+    out.oneSlice = b0 > 0;
+    out.startDoubled = c0 + c1 > 0;
+    out.stepKept = d0 + d1 > 0;
+    std::printf(
+        "doubling sm %ls controls: no doubling eyes %d / focus %d wrong; one slice eyes %d wrong; start doubled %d; "
+        "step rate kept %d\n",
+        sm, a0, a1, b0, c0 + c1, d0 + d1);
     return out;
 }
 
@@ -1349,7 +1533,7 @@ int corpus(const std::filesystem::path& folder, bool lowerValver, Gpu* g) {
     int psoOriginal = 0, psoRewritten = 0, psoTried = 0;
     int viTried = 0, viOk = 0, viPsoTried = 0, viPso = 0, viPixelOk = 0, viPixelSame = 0;
     std::map<std::string, int> psoFailures;
-    std::vector<std::vector<uint8_t>> viTwins, stereoOriginals, pixels;
+    std::vector<std::vector<uint8_t>> viTwins, stereoOriginals, pixels, stereoAll;
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
         const std::string ext = entry.path().extension().string();
@@ -1378,6 +1562,7 @@ int corpus(const std::filesystem::path& folder, bool lowerValver, Gpu* g) {
             const bool stereo =
                 ir.find("SV_InstanceID") != std::string::npos && ir.find("SV_ViewportArrayIndex") != std::string::npos;
             stereoVs += stereo ? 1 : 0;
+            if (stereo) stereoAll.push_back(bytes);
             o.transform = stereo ? dxil::Transform::kStereoToQuad : dxil::Transform::kPerEyeToPair;
             const dxil::Result r = dxil::rewrite(bytes.data(), bytes.size(), o);
             if (r.error.empty())
@@ -1537,6 +1722,47 @@ int corpus(const std::filesystem::path& folder, bool lowerValver, Gpu* g) {
         if (const int errs = debug_errors(g->device.Get(), "pairs"))
             std::printf("  debug layer errors (pairs): %d\n", errs);
     }
+    // F1 stage 2: each stereo vertex shader with each pixel shader that links to it, as the service makes the twin
+    // (mv12::twin_shaders: kStereoToQuad doubled, slice index, view output; the pixel twin behind it), no view
+    // instancing: the game's pair against the twin pair.
+    int dPairs = 0, dGame = 0, dTwin = 0, dBoth = 0, dRefused = 0;
+    std::map<std::string, int> dFailures;
+    if (g) {
+        std::vector<VsBinding> pxB;
+        for (const auto& px : pixels) pxB.push_back(vs_binding(dxil::disassemble(px.data(), px.size()), false));
+        for (const auto& vsBytes : stereoAll) {
+            const VsBinding vo = vs_binding(dxil::disassemble(vsBytes.data(), vsBytes.size()));
+            if (!vo.ok) continue;
+            for (size_t j = 0; j < pixels.size(); ++j) {
+                if (!pxB[j].ok || !links(vo, pxB[j])) continue;
+                ++dPairs;
+                const bool a = SUCCEEDED(pair_pso(g->device.Get(), vsBytes, vo, pixels[j], pxB[j], 0));
+                const mv::TwinShaders t = mv::twin_shaders({vsBytes.data(), vsBytes.size()},
+                                                           {pixels[j].data(), pixels[j].size()}, 999, 0, L"");
+                if (!t.why.empty()) {
+                    ++dRefused;
+                    ++dFailures["twin refused: " + first_line(t.why)];
+                    dGame += a ? 1 : 0;
+                    continue;
+                }
+                const std::vector<uint8_t>& tps = t.ps.empty() ? pixels[j] : t.ps;
+                const VsBinding tv = vs_binding(dxil::disassemble(t.vs.data(), t.vs.size()));
+                const VsBinding tp = vs_binding(dxil::disassemble(tps.data(), tps.size()), false);
+                const HRESULT h = pair_pso(g->device.Get(), t.vs, tv, tps, tp, 0);
+                dGame += a ? 1 : 0;
+                dTwin += SUCCEEDED(h) ? 1 : 0;
+                dBoth += a && SUCCEEDED(h) ? 1 : 0;
+                if (a && FAILED(h)) {
+                    char k[96];
+                    std::snprintf(k, sizeof(k), "twin pair 0x%08lx", static_cast<unsigned long>(h));
+                    ++dFailures[k];
+                }
+            }
+        }
+        if (const int errs = debug_errors(g->device.Get(), "doubled pairs"))
+            std::printf("  debug layer errors (doubled pairs, expected only for refused ones): %d\n", errs);
+    }
+    for (const auto& [why, n] : dFailures) std::printf("  doubling pair %4d: %s\n", n, why.c_str());
     std::printf("corpus %s: %d DXIL containers:", folder.string().c_str(), files);
     for (const auto& [why, n] : pairFailures) std::printf("  pair refused %3d: %s\n", n, why.c_str());
     for (const auto& [shape, n] : pairShapes) std::printf("  twin pair %4d %s\n", n, shape.c_str());
@@ -1559,7 +1785,13 @@ int corpus(const std::filesystem::path& folder, bool lowerValver, Gpu* g) {
         "(unchanged %d) linked_pairs=%d pair_pso_game=%d pair_pso_twin_2_views=%d (both %d) -> %s\n",
         stereoVs, viOk, viTried, viPso, viPsoTried, viPixelOk + viPixelSame, pixels.size(), viPixelSame, pairs,
         pairOriginal, pairTwin, pairBoth, viPass ? "PASS" : "CHECK (see the refusals above)");
-    return pass && viPass ? 0 : 1;
+    const bool dPass = !g || (dPairs > 0 && dBoth == dGame && dRefused == 0);
+    std::printf(
+        "dxil gate F1 doubling corpus: stereo_vs=%zu linked_pairs=%d pair_pso_game=%d twins_refused=%d "
+        "pair_pso_twin=%d (both %d) -> %s\n",
+        stereoAll.size(), dPairs, dGame, dRefused, dTwin, dBoth,
+        dPass ? "PASS" : "CHECK (see the doubling pair lines)");
+    return pass && dPass ? 0 : 1;
 }
 
 }  // namespace
@@ -1682,8 +1914,34 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                   mv::four_views_route(D3D12_VIEW_INSTANCING_TIER_3, false, why) == mv::FourViews::kInstanceDoubling &&
                   mv::four_views_route(D3D12_VIEW_INSTANCING_TIER_1, true, why) == mv::FourViews::kViewInstancing,
               "four views route: tier 0 or a refused twin -> instance doubling, else view instancing");
-        std::printf("dxil gate F1 fallback (not built): tier 0 or a refused twin -> instance doubling, needs %s\n",
+        std::printf("dxil gate F1 route: tier 0 or a refused twin -> instance doubling (the service's route), %s\n",
                     mv::instance_doubling_needs());
+    }
+    DoublingOutcome d60, d66;
+    if (device && gpu.viewportFromVs) {
+        d60 = doubling_checks(gpu, L"6_0");
+        if (gpu.shaderModel >= D3D_SHADER_MODEL_6_6) d66 = doubling_checks(gpu, L"6_6");
+    }
+    {
+        const bool pass = d60.ran && d60.pso && d60.direct && (!d66.ran || (d66.pso && d66.direct)) && layer;
+        std::printf(
+            "dxil gate F1 instance doubling: device=%s pso=%s direct_draw=%s sm66=%s start_instance=1 "
+            "step_rate=1->2 device_slice_defect=%s excused=%d debug_layer=%s errors=%d -> %s\n",
+            hardware ? "hardware" : "WARP", d60.pso ? "made" : "no", d60.direct ? "ok" : "no",
+            d66.ran ? (d66.direct ? "ok" : "no") : "skipped", d60.leak ? "yes" : "no", d60.excused + d66.excused,
+            layer ? "on" : "missing", d60.debugErrors + d66.debugErrors,
+            !pass                       ? "CHECK (see the FAIL lines)"
+            : d60.excused + d66.excused ? "PASS (this device's slice leak excused: --hardware for the strict run)"
+                                        : "PASS");
+        const bool ctrl = d60.noDoubling && d60.oneSlice && d60.startDoubled && d60.stepKept;
+        std::printf(
+            "dxil gate F1 instance doubling control: no_doubling=%s one_slice_target=%s start_doubled=%s "
+            "step_rate_kept=%s -> %s\n",
+            d60.noDoubling ? "eyes only" : "?", d60.oneSlice ? "focus over the eyes" : "?",
+            d60.startDoubled ? "wrong elements" : "?", d60.stepKept ? "wrong elements" : "?",
+            ctrl ? "FAIL as it must" : "CHECK (a control passed: the check can't tell)");
+        check(pass, "the instance doubling gate passes");
+        check(ctrl, "the instance doubling controls fail");
     }
     const bool drawOk = g60.ran && g60.pso && g60.sps && g60.perEye && (!g66.ran || (g66.pso && g66.sps && g66.perEye));
     std::printf("dxil gate F0: offline=%d/%d pso=%s draw_quad=%s draw_pair=%s sm66_draw=%s -> %s\n", offline_ok,

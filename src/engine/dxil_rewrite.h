@@ -18,7 +18,7 @@
 //   3: the left focus view's inverse scale (invScale.x, invScale.y, unused, unused)
 //   4, 5: the right focus view's, as 2 and 3
 //   3.z: behind a view-instanced twin (kStereoToQuadViewId), the x where the right focus view starts in slice 1
-//   6: x the focus pass flag (Options::focusFromFlag: the draw is made twice, 0 then 1; else unused)
+//   6: x the focus pass flag (Options::focusFromFlag: a per-eye draw made again with 1; else unused)
 // A per-eye pipeline (kPerEyeToPair) reads rows 0, 2 and 3 only: the caller binds a view of the buffer whose rows hold
 // that draw's eye. A view-instanced twin (kStereoToQuadViewId) reads rows 0 and 1; its pixel shader 2-5.
 #pragma once
@@ -38,8 +38,10 @@ inline constexpr uint32_t kRemapBytes = kRemapRows * 16;
 enum class Transform {
     kNone,  // the round trip only: disassembled and assembled again unchanged
     // A stereo vertex shader (reads SV_InstanceID, writes SV_ViewportArrayIndex; eye = instance & 1) drawn with twice
-    // the instances: the original code sees (id >> 2) * 2 + (id & 1); focus = (id >> 1) & 1; a focus instance's
-    // SV_Position.xy is remapped with its eye's row and its viewport index gains 2 (viewports 2 and 3: the focus views).
+    // the instances (instance doubling): the original code sees id >> 1 (its eye and any object index as the game
+    // computed them); focus = id & 1; a focus instance's SV_Position.xy is remapped with its eye's row and its viewport
+    // index gains 2 (viewports 2 and 3: the focus views). The twin's input layout doubles each per-instance element's
+    // step rate (step rate 0 stays 0); StartInstanceLocation stays the game's (it offsets the fetch, not the id).
     kStereoToQuad,
     // A per-eye vertex shader (no SV_ViewportArrayIndex) drawn with twice the instances: the original code sees id >> 1;
     // focus = id & 1 is written to SV_ViewportArrayIndex (viewport 0: the eye, 1: its focus view), row 0's remap.

@@ -1266,6 +1266,81 @@ void vram_logic_checks() {
           "vram gate frame: the OS's budget under the usage fails safe; guard 0 never does");
 }
 
+// Instance doubling's pure parts: the twin layout's step rates, a command signature's layout, the bytes copied, which
+// draws are doubled.
+void doubling_logic_checks() {
+    D3D12_INPUT_ELEMENT_DESC el[4] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"A", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1},
+        {"B", 0, DXGI_FORMAT_R32G32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 2},
+        {"C", 0, DXGI_FORMAT_R32G32_FLOAT, 3, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 0}};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+    const uint8_t vs[4] = {1, 2, 3, 4};
+    d.VS = {vs, sizeof(vs)};
+    d.InputLayout = {el, 4};
+    const std::vector<uint8_t> stream = mv::stream_of_desc(d);
+    mv::StreamCopy c;
+    uint32_t doubled = 0;
+    std::string why;
+    const bool copied = mv::copy_stream(stream.data(), stream.size(), c);
+    const bool made = copied && mv::double_instance_steps(c, doubled, why);
+    D3D12_INPUT_LAYOUT_DESC l{};
+    if (made) std::memcpy(&l, c.bytes.data() + c.layoutAt, sizeof(l));
+    const bool steps =
+        made && doubled == 2 && l.NumElements == 4 && l.pInputElementDescs[0].InstanceDataStepRate == 0 &&
+        l.pInputElementDescs[1].InstanceDataStepRate == 2 && l.pInputElementDescs[2].InstanceDataStepRate == 4 &&
+        l.pInputElementDescs[3].InstanceDataStepRate == 0 && el[1].InstanceDataStepRate == 1 &&
+        std::strcmp(l.pInputElementDescs[2].SemanticName, "B") == 0;
+    check(steps,
+          "doubling: per-instance step rates 1, 2 -> 2, 4; rate 0 and per-vertex as given; the game's desc untouched");
+    el[1].InstanceDataStepRate = 0x80000001u;
+    mv::StreamCopy big;
+    const std::vector<uint8_t> bigStream = mv::stream_of_desc(d);
+    const bool bigRefused = mv::copy_stream(bigStream.data(), bigStream.size(), big) &&
+                            !mv::double_instance_steps(big, doubled, why) && !why.empty();
+    check(bigRefused, ("doubling: a step rate past UINT_MAX/2 refuses the twin: " + why).c_str());
+
+    D3D12_INDIRECT_ARGUMENT_DESC a[4] = {};
+    a[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    a[0].Constant = {0, 0, 3};
+    a[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+    a[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
+    a[3].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    const mv::IndirectLayout li = mv::indirect_layout({64, 4, a, 0});  // 12 + 8 + 16, then 20
+    const mv::IndirectLayout ld = mv::indirect_layout({16, 1, a + 3, 0});
+    D3D12_INDIRECT_ARGUMENT_DESC dispatch{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+    const mv::IndirectLayout lx = mv::indirect_layout({12, 1, &dispatch, 0});
+    D3D12_INDIRECT_ARGUMENT_DESC plain{D3D12_INDIRECT_ARGUMENT_TYPE_DRAW};
+    const mv::IndirectLayout lp = mv::indirect_layout({16, 1, &plain, 0});
+    const bool layouts = li.kind == 2 && li.instanceOffset == 40 && li.commandBytes == 56 && li.before == 3 &&
+                         ld.kind == 3 &&  // (DRAW_INDEXED's 20 bytes past a stride of 16)
+                         lx.kind == 3 && lp.kind == 1 && lp.instanceOffset == 4 && lp.commandBytes == 16 &&
+                         mv::indirect_bytes(li, 3) == 2 * 64 + 56 && mv::indirect_bytes(li, 3, 2 * 64 + 55) == 0 &&
+                         mv::indirect_bytes(lx, 3) == 0 && mv::indirect_bytes(lp, 0) == 0;
+    check(layouts,
+          "doubling: signature layouts (constants + CBV + VBV before DRAW_INDEXED: InstanceCount at +40 of 56 B; a "
+          "stride too short, a dispatch: left alone) and the bytes a copy reads");
+    const bool verdicts = mv::double_verdict(true, true, 2) == mv::DoubleVerdict::kDouble &&
+                          mv::double_verdict(false, true, 2) == mv::DoubleVerdict::kTargetsNotRooms &&
+                          mv::double_verdict(true, false, 2) == mv::DoubleVerdict::kSwitchOff &&
+                          mv::double_verdict(true, true, 0x80000000u) == mv::DoubleVerdict::kTooManyInstances &&
+                          !mv::Options{}.roomsExtra;
+    check(verdicts,
+          "doubling: doubled only into rooms with the second draw on; rooms for render targets and depth only "
+          "by default");
+    std::printf("d3d12 multiview gate F1 doubling logic: steps=%d big_refused=%d layouts=%d verdicts=%d -> %s\n", steps,
+                bigRefused, layouts, verdicts,
+                steps && bigRefused && layouts && verdicts ? "PASS" : "CHECK (see the FAIL lines)");
+    // Control: the game's layout as given (no doubling) fetches element Start + id for the twin's id' = 2 x id + focus:
+    // the right eye's focus copy reads element Start + 3, not Start + 1.
+    const uint32_t start = 1, gameRight = 1, twinRightFocus = 2 * gameRight + 1;
+    const uint32_t kept = start + twinRightFocus / 1, twice = start + twinRightFocus / 2;
+    std::printf(
+        "d3d12 multiview gate F1 doubling logic control: step rate kept fetches %u, doubled %u (the game's %u) -> %s\n",
+        kept, twice, start + gameRight,
+        kept != start + gameRight && twice == start + gameRight ? "FAIL as it must" : "CHECK");
+}
+
 bool service_checks() {
     // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
     // below is validated; the twins' cache a folder of this test's own, emptied first.
@@ -1290,6 +1365,7 @@ bool service_checks() {
     o.census = true;  // (the table census's hooks go in at early only; switched off just below, on where checked)
     o.stages = mv::kStagePost;  // (F1b stage 1's hooks too; its passes switched on where checked: set_stages)
     o.cacheDir = cache;
+    o.roomsExtra = true;  // (stage 1's checks below need the UAV and plain rooms; the default is off)
     const bool on = mv::early(o);
     check(on, "service: its hooks are on");
     if (!on) return false;
@@ -1630,7 +1706,7 @@ bool service_checks() {
         wrongFocus, static_cast<unsigned long long>(mv::count(mv::kDoubledDraws)));
     check(wrongFocus == 0 && mv::count(mv::kDoubledDraws) == 1 && mv::count(mv::kSliceClears) >= 2, what);
     check(mv::count(mv::kTwinBinds) == mv::count(mv::kDoubledDraws),
-          "service: the twin bound only for the focus pass (the eye pass draws with the game's own pipeline)");
+          "service: the twin bound once for each doubled draw (one draw: the eyes and the focus views)");
 
     // The coverage gate: no focus image until the stereo draws are covered for its frames in a row (here one).
     ID3D12Resource* image = nullptr;
@@ -2011,6 +2087,217 @@ RWTexture2D<float4> dst : register(u0);
         const uint64_t next = mv::debug_serial();
         check(first > 0 && same == first && next > first,
               "debug compose: the image's serial stays without a new pass, and moves with one");
+    }
+
+    // F1 stage 2, instance doubling through the service: a stereo pipeline with a per-instance element (step rate 1)
+    // drawn from StartInstanceLocation 1, directly and by an ExecuteIndirect whose signature sets the game's root
+    // constants before its draw, its arguments and count written by a compute pass on the GPU (2 commands at most, the
+    // count 1: the second, 7 instances, must not draw).
+    {
+        constexpr char kInstVs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+struct VOut { float4 pos : SV_Position; nointerpolation uint inst : INSTANCE_INDEX; uint vp : SV_ViewportArrayIndex; };
+VOut main(float2 p : POSITION, float2 off : OFFSET, uint id : SV_InstanceID) {
+    VOut o;
+    o.pos = float4(p + off + shift.xy, 0.5, 1.0);
+    o.inst = id >> 1;
+    o.vp = id & 1;
+    return o;
+})";
+        constexpr char kArgsCs[] = R"(
+RWByteAddressBuffer args : register(u0);
+RWByteAddressBuffer count : register(u1);
+[numthreads(1, 1, 1)] void main() {
+    args.Store4(0, uint4(0, 0, 0, 0));
+    args.Store4(16, uint4(4, 2, 0, 1));
+    args.Store4(48, uint4(0, 0, 0, 0));
+    args.Store4(64, uint4(4, 7, 0, 0));
+    count.Store(0, 1);
+})";
+        const auto ivs = dxil::compile_hlsl(kInstVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+        const auto acs = dxil::compile_hlsl(kArgsCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+        const D3D12_INPUT_ELEMENT_DESC il[2] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"OFFSET", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1}};
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC ipd = pd;
+        ipd.VS = {ivs.data(), ivs.size()};
+        ipd.InputLayout = {il, 2};
+        const uint64_t twins0 = mv::count(mv::kTwinsMade);
+        ComPtr<ID3D12PipelineState> ipso;
+        r.device->CreateGraphicsPipelineState(&ipd, IID_PPV_ARGS(&ipso));
+        const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (mv::count(mv::kTwinsMade) == twins0 && std::chrono::steady_clock::now() < by)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        // The per-instance data: elements 1 and 2 (the game's two instances from 1) the eyes' offset 0; every other
+        // element moves the square (a wrong fetch shows).
+        float inst[16];
+        for (int i = 0; i < 8; ++i) inst[2 * i] = inst[2 * i + 1] = (i == 1 || i == 2) ? 0.0f : 0.25f;
+        ComPtr<ID3D12Resource> ivb, args, cnt;
+        D3D12_RESOURCE_DESC ib = bd;
+        ib.Width = sizeof(inst);
+        r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &ib, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                          IID_PPV_ARGS(&ivb));
+        ivb->Map(0, nullptr, &p);
+        std::memcpy(p, inst, sizeof(inst));
+        ivb->Unmap(0, nullptr);
+        D3D12_RESOURCE_DESC ab = bd;
+        ab.Width = 256;
+        ab.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ab, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          nullptr, IID_PPV_ARGS(&args));
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ab, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          nullptr, IID_PPV_ARGS(&cnt));
+        D3D12_ROOT_PARAMETER up2[2] = {};
+        for (UINT i = 0; i < 2; ++i) {
+            up2[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+            up2[i].Descriptor = {i, 0};
+        }
+        const std::vector<uint8_t> csBlob = serialize({2, up2, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+        ComPtr<ID3D12RootSignature> csRoot;
+        r.device->CreateRootSignature(0, csBlob.data(), csBlob.size(), IID_PPV_ARGS(&csRoot));
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+        cpd.pRootSignature = csRoot.Get();
+        cpd.CS = {acs.data(), acs.size()};
+        ComPtr<ID3D12PipelineState> csPso;
+        r.device->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&csPso));
+        D3D12_INDIRECT_ARGUMENT_DESC ad[2] = {};
+        ad[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        ad[0].Constant = {0, 0, 4};
+        ad[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        const D3D12_COMMAND_SIGNATURE_DESC sd{48, 2, ad, 0};
+        ComPtr<ID3D12CommandSignature> sig;
+        r.device->CreateCommandSignature(&sd, root.Get(), IID_PPV_ARGS(&sig));
+        const mv::IndirectLayout lay = mv::indirect_layout(sd);
+        auto draw = [&](bool indirect) {
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), csPso.Get());
+            r.list->SetComputeRootSignature(csRoot.Get());
+            r.list->SetComputeRootUnorderedAccessView(0, args->GetGPUVirtualAddress());
+            r.list->SetComputeRootUnorderedAccessView(1, cnt->GetGPUVirtualAddress());
+            r.list->Dispatch(1, 1, 1);
+            D3D12_RESOURCE_BARRIER b[2] = {};
+            b[0].Transition = {args.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+            b[1].Transition = {cnt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+            r.list->ResourceBarrier(2, b);
+            r.list->SetPipelineState(ipso.Get());
+            const float clear[4] = {-1, -1, -1, -1};
+            r.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+            r.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+            r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+            r.list->SetGraphicsRootSignature(root.Get());
+            const float shift[4] = {0.5f, 0.5f, 0, 0}, zero[4] = {};  // (the signature's constants set 0 again)
+            r.list->SetGraphicsRoot32BitConstants(0, 4, indirect ? shift : zero, 0);
+            D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                   {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+            D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+            r.list->RSSetScissorRects(2, sc);
+            r.list->RSSetViewports(2, v);
+            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            const D3D12_VERTEX_BUFFER_VIEW vbvs[2] = {{vb->GetGPUVirtualAddress(), sizeof(verts), 8},
+                                                      {ivb->GetGPUVirtualAddress(), sizeof(inst), 8}};
+            r.list->IASetVertexBuffers(0, 2, vbvs);
+            if (indirect)
+                r.list->ExecuteIndirect(sig.Get(), 2, args.Get(), 0, cnt.Get(), 0);
+            else
+                r.list->DrawInstanced(4, 2, 0, 1);
+            std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
+            std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
+            r.list->ResourceBarrier(2, b);
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        };
+        // Depth against colour: 0.5 exactly where a copy of the square was drawn, 1 elsewhere (both slices).
+        auto depth_wrong = [&](UINT slice, const std::vector<float>& c) {
+            const D3D12_HEAP_PROPERTIES rbh{D3D12_HEAP_TYPE_READBACK};
+            const UINT pitch = kAtlasW * 4;  // (512: 256-aligned)
+            D3D12_RESOURCE_DESC rbd = bd;
+            rbd.Width = pitch * kEye;
+            ComPtr<ID3D12Resource> back;
+            r.device->CreateCommittedResource(&rbh, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(&back));
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {depth.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &b);
+            D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            dst.PlacedFootprint.Footprint = {DXGI_FORMAT_D32_FLOAT, kAtlasW, kEye, 1, pitch};
+            D3D12_TEXTURE_COPY_LOCATION src{depth.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            src.SubresourceIndex = slice;
+            r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &b);
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+            void* mapped = nullptr;
+            back->Map(0, nullptr, &mapped);
+            const float* z = static_cast<const float*>(mapped);
+            int wrong = 0;
+            for (UINT y = 0; y < kEye; ++y)
+                for (UINT x = 0; x < kAtlasW; ++x) {
+                    const float d = z[y * kAtlasW + x];
+                    wrong += (c[(y * kAtlasW + x) * 4] != -1.0f ? d == 0.5f : d == 1.0f) ? 0 : 1;
+                }
+            back->Unmap(0, nullptr);
+            return wrong;
+        };
+        struct Seen {
+            int eyes, focus, depth0, depth1;
+        };
+        auto look = [&]() {
+            const std::vector<float> s0 = read_slice(r, colour.Get(), 0), s1 = read_slice(r, colour.Get(), 1);
+            return Seen{wrong_eyes(), wrong_focus_pixels(s1, used), depth_wrong(0, s0), depth_wrong(1, s1)};
+        };
+        errors("before doubling");
+        const uint64_t d0 = mv::count(mv::kDoubledDraws), i0 = mv::count(mv::kDoubledIndirect);
+        draw(false);
+        const Seen direct = look();
+        const int directErrors = errors("doubled draw");
+        draw(true);
+        const Seen indirect = look();
+        const int indirectErrors = errors("doubled ExecuteIndirect");
+        const bool counted = mv::count(mv::kDoubledDraws) == d0 + 1 && mv::count(mv::kDoubledIndirect) == i0 + 1;
+        const bool ok = ipso && sig && mv::count(mv::kTwinsMade) > twins0 && lay.kind == 1 &&
+                        lay.instanceOffset == 20 && lay.commandBytes == 32 && direct.eyes == 0 && direct.focus == 0 &&
+                        direct.depth0 == 0 && direct.depth1 == 0 && indirect.eyes == 0 && indirect.focus == 0 &&
+                        indirect.depth0 == 0 && indirect.depth1 == 0 && directErrors == 0 && indirectErrors == 0 &&
+                        counted;
+        std::printf(
+            "d3d12 multiview gate F1 doubling: direct eyes=%d focus=%d depth=%d/%d errors=%d; indirect eyes=%d "
+            "focus=%d "
+            "depth=%d/%d errors=%d (signature: constants then DRAW at +%u, stride 48, GPU-written args and count); "
+            "doubled draws=%llu indirect=%llu -> %s\n",
+            direct.eyes, direct.focus, direct.depth0, direct.depth1, directErrors, indirect.eyes, indirect.focus,
+            indirect.depth0, indirect.depth1, indirectErrors, lay.instanceOffset - 4,
+            static_cast<unsigned long long>(mv::count(mv::kDoubledDraws) - d0),
+            static_cast<unsigned long long>(mv::count(mv::kDoubledIndirect) - i0),
+            ok ? "PASS" : "CHECK (see the FAIL lines)");
+        check(ok,
+              "doubling: a direct draw and an ExecuteIndirect (GPU-written arguments and count) each draw the eyes "
+              "in slice 0 and both focus views in slice 1, colour and depth, no debug layer error");
+        // Control: the second draw off (no doubling): the eyes only, the focus check fails.
+        mv::set_switches(false, true, false);
+        draw(false);
+        const Seen offDirect = look();
+        draw(true);
+        const Seen offIndirect = look();
+        mv::set_switches(true, true, false);
+        const bool ctrl = offDirect.eyes == 0 && offDirect.focus > 0 && offIndirect.eyes == 0 &&
+                          offIndirect.focus > 0 && errors("doubling control") == 0;
+        std::printf(
+            "d3d12 multiview gate F1 doubling control: no doubling, direct focus wrong=%d, indirect focus wrong=%d "
+            "(eyes "
+            "%d/%d) -> %s\n",
+            offDirect.focus, offIndirect.focus, offDirect.eyes, offIndirect.eyes,
+            ctrl ? "FAIL as it must" : "CHECK (the control passed: the check can't tell)");
+        check(ctrl, "doubling control: without doubling the focus views stay empty, the eyes right");
     }
 
     // MSAA: a multisampled atlas's slice 1 resolved for the debug image (F1b run 6 A2: skipped, the focus froze).
@@ -4227,6 +4514,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     dlss_logic_checks();
     validate_logic_checks();
     vram_logic_checks();
+    doubling_logic_checks();
     placement_checks();
     root_checks();
     if (!dxil::dxc_load().compiler) {

@@ -9,14 +9,16 @@
 //  - root signatures: every one the game makes gets one more parameter, a root CBV at b<reg> space<space> (all stages),
 //    when its 64-DWORD budget has room (else it stays as made and its pipelines get no twin).
 //  - twins: a graphics pipeline whose vertex shader is a stereo one gets a twin (VS: dxil_rewrite kStereoToQuad with
-//    focusFromFlag and arrayIndex; its PS: kPixelFocusToEye), made on our worker thread, cached on disk by the shaders'
-//    hashes. Until it is ready the game's own pipeline draws (stereo only). The game's pipelines and its pipeline
-//    library are left as they are (twins never go through the library).
-//  - command lists: the twin is bound in place of the game's pipeline; our CBV after each root signature; a stereo
-//    pass's two viewports and scissors become four; its render targets and depth are bound through views of both
-//    slices; a clear of one clears slice 1 too; a draw (or an ExecuteIndirect) under a twin in such a pass is made a
-//    second time with the focus flag set (the CBV's row 6), the game's arguments unchanged; a CopyResource between a
-//    room texture and another becomes a copy of slice 0.
+//    arrayIndex, instance doubling; its PS: kPixelFocusToEye; its input layout's per-instance step rates doubled), made
+//    on our worker thread, cached on disk by the shaders' hashes. Until it is ready the game's own pipeline draws
+//    (stereo only). The game's pipelines and its pipeline library are left as they are (twins never go through it).
+//  - command lists: our CBV after each root signature; a stereo pass's two viewports and scissors become four; its
+//    render targets and depth are bound through views of both slices; a clear of one clears slice 1 too; a draw under
+//    a twin in such a pass (every target a room) is one draw of the twin with InstanceCount x2 (focus = instance bit
+//    0: the eyes in slice 0, the focus views in slice 1), StartInstanceLocation as given; an ExecuteIndirect under a
+//    twin runs from our copy of its arguments (a compute pass of ours, each InstanceCount x2, the count buffer as is);
+//    a draw left as the game made it is counted by why; a CopyResource between a room texture and another becomes a
+//    copy of slice 0.
 //  - debug compose: the first render target of a twinned pass, slice 1's focus views, copied when the game moves it
 //    out of the render target state, tonemapped into an image of ours (the focus image a mod hands the compositor).
 //  - F1b stage 1, post (Options::stages kStagePost, a mod's opt-in): a full-screen draw outside a stereo pass or a
@@ -73,16 +75,18 @@ struct Options {
     // (kRingFrames after their submission) instead of a fence of ours signalled on the game's queues.
     bool validate = true;
     bool ringByFrames = false;
-    // Bisect switches for what F1b added ([experiment] ace_multiview_*, each on by default; 0 takes it out):
+    // Bisect switches for what F1b added ([experiment] ace_multiview_*, each on by default but roomsExtra; 0 takes it
+    // out):
     // heapTail (the game's shader-visible heap grown with our tail; off, post finds no tail and stays single),
     // heapGetDesc (that heap's GetDesc narrowed through a vtable copy; off, it answers the grown size), executeHook
-    // (ExecuteCommandLists hooked; off, slots stamped by frames as they are taken: ringByFrames implied), roomsExtra
-    // (rooms for UAV and plain atlas textures too; off, render targets and depth only), sliceCopies (the game's copies
+    // (ExecuteCommandLists hooked; off, slots stamped by frames as they are taken: ringByFrames implied; it frees the
+    // argument ring's blocks too), roomsExtra (1: rooms for UAV and plain atlas textures too; off by default, render
+    // targets and depth only), sliceCopies (the game's copies
     // between room textures made for slice 1 too).
     bool heapTail = true;
     bool heapGetDesc = true;
     bool executeHook = true;
-    bool roomsExtra = true;
+    bool roomsExtra = false;  // (instance doubling draws only into render targets and depth: those rooms suffice)
     bool sliceCopies = true;
     // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): a room's second slice or a
     // texture of ours (veils, probes, hand-backs, depth stages, the debug images, the heap tail) is made only while the
@@ -337,7 +341,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
                          const std::wstring& cacheDir, bool perEye = false);
 // The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
 // to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
-inline constexpr uint32_t kTwinRewriteVersion = 3;
+inline constexpr uint32_t kTwinRewriteVersion = 4;
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
                            uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false);
 bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs);  // reads SV_InstanceID, writes SV_ViewportArrayIndex

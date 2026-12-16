@@ -488,7 +488,9 @@ typedef struct SqvfrTextureWidenRule {
  * the game's eye-atlas render and depth textures with a second array slice (the game's views still address slice 0),
  * appends a root constant buffer (b0 space999) to its root signatures, makes a twin of each pipeline with a stereo
  * vertex shader (its shaders rewritten by their signatures: the focus pass remapped into slice 1, the pixel shader's
- * SV_Position mapped back to its eye's pixels) and, in a stereo pass, draws each draw a second time as the focus pass.
+ * SV_Position mapped back to its eye's pixels) and, in a stereo pass, draws each draw under a twin as one draw of twice
+ * the instances (instance bit 0: the focus views), an ExecuteIndirect from a copy of its arguments with each
+ * InstanceCount doubled.
  * All sized (append-only). Nothing of it runs for a mod that doesn't call `early`. */
 typedef struct SqvfrD3D12MultiViewStart {
     uint32_t size;
@@ -496,7 +498,8 @@ typedef struct SqvfrD3D12MultiViewStart {
                                      game (SqvfrMod::views_offered), read at each creation */
     int32_t debugImage; /* 1: debug_image answers (the focus views from the game's scene colour, before its post) */
     /* A/B switches for a test run (0, the default, keeps each on): */
-    int32_t noSecondDraw; /* 1: no focus pass (rooms, root signatures and twins as usual) */
+    int32_t noSecondDraw; /* 1: no focus views drawn: draws as the game made them (rooms, root signatures and twins as
+                             usual) */
     int32_t noBind;       /* 1: the room never bound (no both-slice views, no four viewports) */
     int32_t census;       /* 1: each second, the stereo passes' draws without a twin by pipeline, logged */
     /* Bisect switches (0, the default, keeps each on): */

@@ -235,28 +235,49 @@ pass and switches them in. What each side does:
   answers one layer to every caller but the D3D12 runtime's own modules, which need the real two); every root signature
   gets one root CBV appended (b0 space999, all stages; refused when the 64-DWORD budget is full or the space is used);
   each pipeline with a stereo vertex shader gets a **twin** made on a worker thread and cached on disk (`logs\dxil-cache`):
-  its VS rewritten by its signature (the focus pass's `SV_Position` remapped into its eye's focus box,
-  `SV_ViewportArrayIndex` + 2, `SV_RenderTargetArrayIndex` 1), its PS's `SV_Position` mapped back to its eye's pixels
-  (so screen-space reads stay the eye's). In a stereo pass the two viewports become four, the targets are bound
-  through views of both slices, a clear clears slice 1 too, and each draw (and each `ExecuteIndirect`) under a twin is
-  made a second time with the twin bound and the focus flag set (the eye pass always draws with the game's own
-  pipeline, so the eyes are exactly the game's): the game's arguments, instance counts and input layouts are unchanged.
+  its VS rewritten by its signature for **instance doubling** (the twin's instance id is 2 x the game's + focus: the
+  game's code sees `id >> 1`, so its eye and any object index are its own; a focus instance's `SV_Position` remapped
+  into its eye's focus box, `SV_ViewportArrayIndex` + 2, `SV_RenderTargetArrayIndex` 1), its PS's `SV_Position` mapped
+  back to its eye's pixels (so screen-space reads stay the eye's), and its input layout's per-instance step rates
+  doubled (rate 0 stays 0; a rate past 2^31 refuses the twin). In a stereo pass the two viewports become four, the
+  targets are bound through views of both slices, a clear clears slice 1 too, and a draw under a twin whose bound
+  targets are all room textures is **one draw of the twin with `InstanceCount` x2** (the eyes in slice 0, the focus
+  views in slice 1); `StartInstanceLocation` stays the game's (it offsets the per-instance fetch, not `SV_InstanceID`:
+  D3D11.3 functional spec 8.4.1 and 8.18). An `ExecuteIndirect` under a twin runs from the core's copy of its
+  arguments: a compute pass of the core's copies `MaxCommandCount` commands (laid out as the command signature says,
+  root constants, views and buffer views before the draw argument included) into a ring of its own (16 MB, its blocks
+  freed by a fence of the core's after the game's submission), each command's `InstanceCount` doubled; the count
+  buffer is used as the game wrote it. A signature without a draw argument, one made out of the hooks' sight, more than
+  2 MB of arguments, or the ring full leaves the `ExecuteIndirect` as the game made it (the eyes only). The eyes are
+  drawn by the twin, so a stereo pass's eyes are only as exact as the twin's compiled code; a draw whose twin isn't
+  ready draws as the game made it.
   Twins are made from the game's pipeline creations on, beside its load, on 3 threads of the core's below normal
   priority (`twinThreads`), those whose shaders are in the disk cache first; `twinsAfterFirstFrame` 1 makes them from the
   first frame on, on one thread (both appended 2026-12-15). **Coverage gate:** `debug_image` answers nothing (the eyes
   go out without focus views, `SQVFR_MV12_FRAMES_HELD` counts the frames) until 99.5% of the stereo passes' draws were
   drawn into the focus views for 30 frames in a row (draws that never get a twin don't count); it drops back when draws
-  wait for twins again. Lines: `d3d12 multiview: focus views on: coverage ...` and `... focus views held back: ...`. `SqvfrD3D12MultiViewStart`'s `noSecondDraw` and
-  `noBind` turn the focus pass or the room's binding off for an A/B run; `census` logs, each second, the stereo passes'
+  wait for twins again. Lines: `d3d12 multiview: focus views on: coverage ...` and `... focus views held back: ...`.
+  Instance doubling's lines: `d3d12 multiview: four views by instance doubling: ...` at `early` (the route and the
+  rooms), `first stereo draw doubled` / `first stereo indexed draw doubled` and `first stereo ExecuteIndirect doubled:
+  N command(s) of B B ...` once, `command signature P: DRAW|DRAW_INDEXED|no draw argument ...` for the first 16,
+  `doubling: a stereo ExecuteIndirect left as the game made it (eyes only): <why>` for the first 16, `doubling: our
+  ExecuteIndirect argument ring ...` when the ring is made, and each second `doubling: last second N draws + M
+  ExecuteIndirect doubled (B B of arguments copied); left as the game made them: ...` (by reason, with the twins refused
+  and those whose per-instance step rates were doubled). `SQVFR_MV12_DOUBLED_DRAWS` and `_DOUBLED_INDIRECT` count the
+  stereo draws and `ExecuteIndirect`s that drew the focus views (one doubled call each). `SqvfrD3D12MultiViewStart`'s
+  `noSecondDraw` and `noBind` turn the doubling (the draws as the game made them) or the room's binding off for an A/B
+  run; `census` logs, each second, the stereo passes'
   draws that got no focus pass, by pipeline and reason (`SQVFR_MV12_NO_TWIN_*` count them); with it, `d3d12 multiview: room census:` lists the draws into room targets outside a stereo pass (per-eye passes, whole-target post), by pipeline (its shaders' hashes), viewports and targets; `table census:` lists every draw outside a stereo pass and every dispatch that touches a room texture, with what its descriptor tables name (room or other SRVs and UAVs, unbounded tables) and whether its outputs are all room textures; `copy census:` lists region copies from or into room textures (the census hooks go in only when `census` is set at `early`; tables are read on one sample frame every 5 s, each pipeline and root signature once a session, within 0.5 ms of the core's time per sample frame, logged as `census: sample frame N took X ms`; tables past 64 descriptors count as bindless and aren't read) `noRooms` (no second slices) and `noRoot`
   (no root signature appended, no twins) are bisect switches; with both the service touches nothing of the game's.
   Needs `dxcompiler.dll` (and `dxil.dll` to validate and sign) of at least the version the game was compiled with:
   `SIM_QVFR_DXC_DIR`, the core's folder, else the Windows SDK's. **Never a stale focus:** `SqvfrFocusImage.serial` (appended 2026-12-15) changes with each new image; the core composes an
   image whose serial didn't change since the last composed frame as no image (the eyes alone; `replay compose: the focus
   image is unchanged ...`), and 0 (a mod built before it) keeps the old behaviour; the service's `debug_serial` (appended)
-  gives the debug image's. Under MSAA the debug image resolves slice 1. Rooms (appended behaviour, 2026-12-15): UAV and
-  plain atlas-size textures get the second slice too (a compute post's outputs, the game's copy destinations), and a
-  region copy between two room textures copies slice 1 as well (`SQVFR_MV12_SLICE_COPIES`). **Placing the box:** `frame`'s `centre` is in the
+  gives the debug image's. Under MSAA the debug image resolves slice 1. Rooms: only the atlas-size textures made with
+  `ALLOW_RENDER_TARGET` or `ALLOW_DEPTH_STENCIL` get the second slice by default (what a doubled draw draws into);
+  `[experiment] ace_multiview_rooms_extra=1` gives UAV and plain atlas-size textures one too (a compute post's outputs,
+  the game's copy destinations: the post chain's stage 1 needs it). A region copy between two room textures copies
+  slice 1 as well (`SQVFR_MV12_SLICE_COPIES`). **Placing the box:** `frame`'s `centre` is in the
   eye's NDC; set `centreOffAxis` 1 (appended 2026-12-15) to pass it as `SqvfrFocusImages::set_gaze` gives it (off the
   eye's forward axis, in half spans), and the core places it with the FOV it located the game's views with, exactly
   where the compositor places a focus image (an asymmetric, canted eye's axis is not NDC 0). With the debug image, fill
@@ -315,11 +336,11 @@ pass and switches them in. What each side does:
   (`d3d12 multiview: validate: <site> refused (<why>): ...` once per site; `validate: last second N call(s) of ours
   checked (T ms), M refused`). `[experiment] ace_multiview_validate=0` turns it off; `ace_multiview_ring_by_frames=1`
   frees the heap tail's slots by frames counted instead of a fence of the core's signalled on the game's queues.
-  Bisect switches (each 1 by default, `0` takes that part out; `bisect switches: ...` logs them):
+  Bisect switches (each 1 by default but `_rooms_extra`, `0` takes that part out; `bisect switches: ...` logs them):
   `ace_multiview_heap_tail` (the game's big shader-visible heap grown with the core's tail), `_heap_getdesc` (that
-  heap's GetDesc narrowed), `_execute_hook` (ExecuteCommandLists hooked; off implies frames counted), `_rooms_extra`
-  (rooms for UAV and plain atlas textures too; off: render targets and depth only), `_slice_copies` (the game's copies
-  between room textures made for slice 1 too). `memory: the process uses N of B MB of video memory ...` each second.
+  heap's GetDesc narrowed), `_execute_hook` (ExecuteCommandLists hooked; off implies frames counted, for the heap tail
+  and the argument ring alike), `_rooms_extra` (0 by default: render targets and depth only; 1: rooms for UAV and plain
+  atlas textures too), `_slice_copies` (the game's copies between room textures made for slice 1 too). `memory: the process uses N of B MB of video memory ...` each second.
   Memory guard (`[experiment] ace_multiview_vram_guard_percent`, 85 by default, 0 off): a room's second slice or a
   texture of the core's (veils, probes, hand-backs, depth stages, debug images, the heap tail) is made only while the
   process's video memory use plus it stays under that share of its OS budget (else the texture as the game asked, or
