@@ -418,6 +418,8 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
         jitter_draw(static_cast<ID3D11DeviceContext*>(c));  // (0.9.5: the jitter-follow probe, log only)
     if (w5Pending_.on)  // W5: the second view of a scene draw the backend couldn't double
         w5_redraw(static_cast<ID3D11DeviceContext*>(c), call);
+    if (uiHudDraw_)  // 0.9.8: the HUD's draw again into the UI mask's coverage
+        fgen_ui_redraw(static_cast<ID3D11DeviceContext*>(c), call);
     if (!w4Settings_.on || !w2Settings_.on || !device_ || !w4Live_.load(std::memory_order_relaxed))
         return;
     if (tracker_.phase() != Phase::Post)

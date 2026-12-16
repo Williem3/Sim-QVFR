@@ -1317,6 +1317,7 @@ bool W0::w2_take_frame(SqvfrViews4Frame& f, bool take) {
 }
 
 void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]) {
+    uiAtlasAt_ = UINT64_MAX;  // (0.9.8: the UI mask's layout: set below for a fresh frame)
     if (!w2Settings_.on || !device_ || gaveUp_.load())  // (0.9.0: given up: the eyes as drawn)
         return nullptr;
     const bool reuse = w2Reuse_;
@@ -1572,6 +1573,12 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
         ++w2Since_.reused;
     }
     std::memcpy(uv, layout.uv, sizeof(layout.uv));
+    if (!reuse) {  // (0.9.8: the UI mask laid out as this atlas)
+        uiAtlas_ = layout;
+        uiAtlasEyeOf_[0] = eyeOf[0];
+        uiAtlasEyeOf_[1] = eyeOf[1];
+        uiAtlasAt_ = current_;
+    }
     ++w2c_.composed;
     ++w2Since_.composed;
     if (w2c_.composed == 1)

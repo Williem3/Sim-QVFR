@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -75,45 +76,112 @@ struct JitterResult {
     double byLag[kJitterMaxLag + 1] = {};   // the share followed at each lag
     double even = 0, odd = 0;               // at the best lag, over the even and the odd frames
     double callsPerFrame = 0;               // stereo locates a frame and view, as seen
+    // 0.9.8: at the best lag, each eye's share followed, each phase's (-1: none judged), and the sign taken per eye and
+    // axis (+1 the located FOV's own, -1 flipped, 0: no sample matched under either).
+    double eye[2] = {};
+    double byPhase[kJitterPhases] = {};
+    int sign[2][2] = {};  // [eye][x, y]
 };
 inline constexpr double kJitterRebuilds = 0.9;  // under it (and over a tenth): it follows on some frames only
 
-// Each measured frame's shift from its own unjittered terms against each candidate lag's expected shift (the measured
-// terms' sign taken as the game's: the comparison is of magnitudes moved the same way). A frame follows when both axes
-// match within `tol` clip units.
-inline JitterResult jitter_judge(const std::vector<JitterSample>& s, double tol) {
-    JitterResult best;
+// One measured frame against the locate `lag` frames before it: its shift from its own unjittered terms (dm) and the
+// locate's jitter (de), both under the sign `s` per axis taken as the game's.
+struct JitterPair {
+    const JitterSample* m = nullptr;  // measured
+    const JitterSample* e = nullptr;  // the locate drawn with (lag frames before)
+    const JitterSample* u = nullptr;  // the measured frame's own locate (its unjittered terms)
+};
+inline void jitter_shift(const JitterPair& p, int axis, double s, double& dm, double& de) {
+    const double mv = axis ? p.m->mY : p.m->mX, un = axis ? p.u->unY : p.u->unX;
+    const double ej = axis ? p.e->jitY : p.e->jitX, eu = axis ? p.e->unY : p.e->unX;
+    dm = mv - s * un;
+    de = s * (ej - eu);
+}
+
+inline std::vector<JitterPair> jitter_pairs(const std::vector<JitterSample>& s, int lag) {
     const auto at = [&](uint64_t frame, int eye) -> const JitterSample* {
         for (const JitterSample& x : s)
             if (x.frame == frame && x.eye == eye && x.located)
                 return &x;
         return nullptr;
     };
+    std::vector<JitterPair> out;
+    for (const JitterSample& m : s) {
+        if (!m.measured || m.frame < static_cast<uint64_t>(lag) || m.eye < 0 || m.eye > 1)
+            continue;
+        JitterPair p;
+        p.m = &m;
+        p.e = at(m.frame - static_cast<uint64_t>(lag), m.eye);
+        p.u = at(m.frame, m.eye);
+        if (p.e && p.u)
+            out.push_back(p);
+    }
+    return out;
+}
+
+// The sign per eye and axis under which most of the window's samples match (one sign for the window, never one taken
+// from a value that can be 0: a symmetric FOV's off-axis term is exactly 0, and its measured term then carries the
+// jitter's own sign). Ties and no match at all: +1 (reported 0 when nothing matched).
+inline void jitter_signs(const std::vector<JitterPair>& pairs, double tol, int (&sign)[2][2]) {
+    for (int eye = 0; eye < 2; ++eye)
+        for (int axis = 0; axis < 2; ++axis) {
+            size_t plus = 0, minus = 0;
+            for (const JitterPair& p : pairs) {
+                if (p.m->eye != eye)
+                    continue;
+                double dm, de;
+                jitter_shift(p, axis, 1.0, dm, de);
+                plus += std::fabs(dm - de) <= tol ? 1 : 0;
+                jitter_shift(p, axis, -1.0, dm, de);
+                minus += std::fabs(dm - de) <= tol ? 1 : 0;
+            }
+            sign[eye][axis] = !plus && !minus ? 0 : minus > plus ? -1 : 1;
+        }
+}
+
+// The miss of one pair (clip units, the larger axis) under the signs taken.
+inline double jitter_error(const JitterPair& p, const int (&sign)[2][2]) {
+    double err = 0;
+    for (int axis = 0; axis < 2; ++axis) {
+        double dm, de;
+        jitter_shift(p, axis, sign[p.m->eye][axis] < 0 ? -1.0 : 1.0, dm, de);
+        err = std::max(err, std::fabs(dm - de));
+    }
+    return err;
+}
+
+// Each measured frame's shift from its own unjittered terms against each candidate lag's expected shift, the sign per
+// eye and axis settled over the window (jitter_signs). A frame follows when both axes match within `tol` clip units.
+inline JitterResult jitter_judge(const std::vector<JitterSample>& s, double tol) {
+    JitterResult best;
     for (int lag = 0; lag <= kJitterMaxLag; ++lag) {
+        const std::vector<JitterPair> pairs = jitter_pairs(s, lag);
+        int sign[2][2];
+        jitter_signs(pairs, tol, sign);
         size_t judged = 0, followed = 0, evenJ = 0, evenF = 0;
+        size_t eyeJ[2] = {}, eyeF[2] = {}, phaseJ[kJitterPhases] = {}, phaseF[kJitterPhases] = {};
         double maxErr = 0;
         bool phaseSeen[kJitterPhases] = {};
-        for (const JitterSample& m : s) {
-            if (!m.measured || m.frame < static_cast<uint64_t>(lag))
-                continue;
-            const JitterSample* e = at(m.frame - static_cast<uint64_t>(lag), m.eye);
-            const JitterSample* u = at(m.frame, m.eye);
-            if (!e || !u)
-                continue;
-            const double sx = (m.mX < 0) == (u->unX < 0) ? 1.0 : -1.0, sy = (m.mY < 0) == (u->unY < 0) ? 1.0 : -1.0;
-            const double dmX = m.mX - sx * u->unX, dmY = m.mY - sy * u->unY;
-            const double deX = sx * (e->jitX - e->unX), deY = sy * (e->jitY - e->unY);
-            const double err = std::max(std::fabs(dmX - deX), std::fabs(dmY - deY));
+        for (const JitterPair& p : pairs) {
+            const double err = jitter_error(p, sign);
+            const bool follows = err <= tol;
+            const bool even = p.m->frame % 2 == 0;
+            const int ph = p.e->phase;
+            const bool phased = ph >= 0 && ph < kJitterPhases;
             ++judged;
-            const bool even = m.frame % 2 == 0;
             evenJ += even ? 1 : 0;
-            if (err <= tol)
-                evenF += even ? 1 : 0;
-            if (err <= tol) {
+            ++eyeJ[p.m->eye];
+            if (phased)
+                ++phaseJ[ph];
+            if (follows) {
                 ++followed;
+                evenF += even ? 1 : 0;
+                ++eyeF[p.m->eye];
                 maxErr = std::max(maxErr, err);
-                if (e->phase >= 0 && e->phase < kJitterPhases)
-                    phaseSeen[e->phase] = true;
+                if (phased) {
+                    ++phaseF[ph];
+                    phaseSeen[ph] = true;
+                }
             }
         }
         const double follow = judged ? static_cast<double>(followed) / static_cast<double>(judged) : 0;
@@ -128,6 +196,11 @@ inline JitterResult jitter_judge(const std::vector<JitterSample>& s, double tol)
             best.phases = 0;
             for (bool b : phaseSeen)
                 best.phases += b ? 1 : 0;
+            for (int e = 0; e < 2; ++e)
+                best.eye[e] = eyeJ[e] ? static_cast<double>(eyeF[e]) / static_cast<double>(eyeJ[e]) : 0;
+            for (int p = 0; p < kJitterPhases; ++p)
+                best.byPhase[p] = phaseJ[p] ? static_cast<double>(phaseF[p]) / static_cast<double>(phaseJ[p]) : -1;
+            std::memcpy(best.sign, sign, sizeof(sign));
         }
     }
     best.rebuilds = best.judged && best.follow >= kJitterRebuilds;
@@ -142,16 +215,49 @@ inline JitterResult jitter_judge(const std::vector<JitterSample>& s, double tol)
 }
 
 inline std::string jitter_text(const JitterResult& r, uint64_t frames) {
+    std::string phases;
+    for (int p = 0; p < kJitterPhases; ++p)
+        phases += (p ? "/" : "") + (r.byPhase[p] < 0 ? std::string("-") : printf_string("%.1f", 100.0 * r.byPhase[p]));
     return printf_string(
         "ac probe: jitter: follow=%.1f lag_frames=%d phases=%d max_err=%.6f judged=%zu frames=%llu by_lag=%.1f/%.1f/%.1f/%.1f "
-        "even=%.1f odd=%.1f locates_per_frame=%.2f -> %s",
+        "even=%.1f odd=%.1f locates_per_frame=%.2f eye0=%.1f eye1=%.1f by_phase=%s sign_x=%+d/%+d sign_y=%+d/%+d -> %s",
         100.0 * r.follow, r.lag, r.phases, r.maxErr, r.judged, static_cast<unsigned long long>(frames), 100.0 * r.byLag[0],
         100.0 * r.byLag[1], 100.0 * r.byLag[2], 100.0 * r.byLag[3], 100.0 * r.even, 100.0 * r.odd, r.callsPerFrame,
+        100.0 * r.eye[0], 100.0 * r.eye[1], phases.c_str(), r.sign[0][0], r.sign[1][0], r.sign[0][1], r.sign[1][1],
         !r.judged         ? "not judged (no frame measured: ac_checks off, or the window not reached)"
         : r.rebuilds      ? "the game rebuilds its projection each frame"
         : r.follow > 0.1  ? "it follows on some frames only (by lag and even/odd frames above): jitter through the located FOV "
                             "would reach only those frames' pictures"
                           : "reads it once (jitter through the located FOV will not reach the picture)");
+}
+
+inline constexpr size_t kJitterDumpMax = 400;
+
+// 0.9.8: the window's judged samples at the judge's lag and signs, one compact line each (at most kJitterDumpMax),
+// whatever the summary says: frame, eye, phase, the expected and measured shifts in pixels of a `w` x `h` view (x right,
+// y down: the clip shift's -dx W / 2, dy H / 2), followed 0/1.
+inline std::vector<std::string> jitter_dump(const std::vector<JitterSample>& s, const JitterResult& r, double tol,
+                                            uint32_t w, uint32_t h) {
+    std::vector<std::string> out;
+    if (!r.judged)
+        return out;
+    for (const JitterPair& p : jitter_pairs(s, r.lag)) {
+        if (out.size() >= kJitterDumpMax)
+            break;
+        double px[2][2];  // [expected, measured][x, y]
+        for (int axis = 0; axis < 2; ++axis) {
+            double dm, de;
+            jitter_shift(p, axis, r.sign[p.m->eye][axis] < 0 ? -1.0 : 1.0, dm, de);
+            const double scale = axis ? h / 2.0 : -(w / 2.0);
+            px[0][axis] = de * scale;
+            px[1][axis] = dm * scale;
+        }
+        out.push_back(printf_string("ac probe: jitter sample: frame=%llu eye=%d phase=%d expected=%.4f,%.4f "
+                                    "measured=%.4f,%.4f followed=%d",
+                                    static_cast<unsigned long long>(p.m->frame), p.m->eye, p.e->phase, px[0][0], px[0][1],
+                                    px[1][0], px[1][1], jitter_error(p, r.sign) <= tol ? 1 : 0));
+    }
+    return out;
 }
 
 }  // namespace acmod

@@ -68,6 +68,19 @@ float PsDepth(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Depth {
 }
 float g(float2 q) { return 0.5 + 0.4 * sin(q.x * 0.7) * cos(q.y * 0.5); }
 cbuffer K : register(b0) { float4 shift; };
+// 0.9.8: a HUD-like draw over the eye (96 wide): alpha 1 over eye x < 40, 0.5 over 40..60, 0 beyond (by its texture
+// coordinate, so a viewport mapped elsewhere draws the same eye pixels).
+struct U { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+U VsUv(uint id : SV_VertexID) {
+    U o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+float4 PsHud(U u) : SV_Target {
+    float x = u.uv.x * 96;
+    return float4(1, 0.2, 0.8, x < 40 ? 1.0 : x < 60 ? 0.5 : 0.0);
+}
 float4 PsColour(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Target {
     float2 q = floor(p.xy) - shift.xy;
     float v = g(q) + s * 3.0;  // (only sample 0 is the pattern)
@@ -252,19 +265,23 @@ int SIM_QVFR_TEST_MAIN() {
         g.views = 4;
         g.refused = 12;
         g.fit.reads = 20;
-        for (int i = 0; i < 600; ++i)  // the world: the vectors predict 90%, zero vectors 20%
+        // The world: judged where the two fetches differ (0.9.8): 480 the vectors predict (zero vectors don't), 60 the
+        // other way round; the 60 where both fetch about the same aren't judged.
+        for (int i = 0; i < 600; ++i)
             fgen_fit_add(g.fit, geo, sample(40, 1.0f, i % 10 ? 1.02f : 1.5f, i % 5 ? 1.6f : 1.0f, 4.0f));
-        for (int i = 0; i < 100; ++i)  // the cockpit: the vectors predict 95%
-            fgen_fit_add(g.fit, geo, sample(0.7, 0.5f, i % 20 ? 0.51f : 0.9f, 0.5f, 0.2f));
+        for (int i = 0; i < 100; ++i)  // the cockpit: the vectors predict all 95 judged (5 fetch the same: not judged)
+            fgen_fit_add(g.fit, geo, sample(0.7, 0.5f, i % 20 ? 0.51f : 0.9f, 0.9f, 2.0f));
         bool pass = false, control = false;
         const std::string line = fgen_gate_vectors(g, pass), cline = fgen_gate_vectors_control(g, control);
         std::printf("    %s\n    %s\n", line.c_str(), cline.c_str());
         check(
             pass &&
-                line.find("ac gate fg-vectors: world_fit=90.0 cockpit_fit=95.0 fresh=99.0 views=4 refused=12 ") == 0 &&
-                line.find("-> PASS") != std::string::npos,
+                line.find("ac gate fg-vectors: world_fit=88.9 cockpit_fit=100.0 fresh=99.0 views=4 refused=12 "
+                          "world_judged=540 cockpit_judged=95 moving=100.0 ") == 0 &&
+                line.find(" contrasted=700 -> PASS") != std::string::npos,
             "fg-vectors: vectors that fit pass, with their numbers as name=value tokens");
-        check(control && cline.find("ac gate fg-vectors control: world_fit=20.0 ") == 0 &&
+        check(control && cline.find("ac gate fg-vectors control: world_fit=11.1 ") == 0 &&
+                  cline.find("fails as it must at 25 or below and 40 under the vectors'") != std::string::npos &&
                   cline.find("-> FAIL as it must") != std::string::npos,
               "its control: zero vectors fail as they must");
         // Zero vectors as good as the vectors: the control can't tell.
@@ -275,8 +292,37 @@ int SIM_QVFR_TEST_MAIN() {
             fgen_fit_add(same.fit, geo, sample(40, 1.0f, 1.0f, 1.0f, 3.0f));
         for (int i = 0; i < 60; ++i)
             fgen_fit_add(same.fit, geo, sample(0.7, 1.0f, 1.0f, 1.0f, 3.0f));
-        fgen_gate_vectors_control(same, control);
-        check(!control, "control: zero vectors as good: CHECK, not a failure as it must");
+        const std::string sameLine = fgen_gate_vectors(same, pass), sameControl = fgen_gate_vectors_control(same, control);
+        check(!control && !pass && same.fit.worldJudged == 0 && sameLine.find("CHECK (0 world texels judged") != std::string::npos,
+              ("fg-vectors gate flat motion: moving vectors where both fetches read the same (flat road, sky): not judged, "
+               "too few texels, not a pass; its control CHECK, not a failure as it must: " + sameLine + " / " + sameControl)
+                  .c_str());
+        // A flat picture (no contrast): too few texels, not a pass.
+        FgenGate flatGate = g;
+        flatGate.fit = FgenFitTally();
+        flatGate.fit.reads = 5;
+        for (int i = 0; i < 600; ++i) {
+            FgenSample fs = sample(40, 1.0f, 1.02f, 1.6f, 4.0f);
+            fs.contrast = 0.01f;
+            fgen_fit_add(flatGate.fit, geo, fs);
+        }
+        const std::string flatLine = fgen_gate_vectors(flatGate, pass);
+        check(!pass && flatLine.find("contrasted=0 -> CHECK (0 world texels judged") != std::string::npos,
+              ("fg-vectors gate flat picture: too few texels, not a pass: " + flatLine).c_str());
+        // The vector the best of its 1 pixel neighbours, or not.
+        {
+            FgenSample b = sample(40, 1.0f, 1.01f, 1.6f, 4.0f);
+            b.nearRead = true;
+            b.lNear[0] = 1.3f, b.lNear[1] = 0.7f, b.lNear[2] = 1.2f, b.lNear[3] = 0.8f;
+            FgenSample o = b;
+            o.lVec = 1.08f;
+            o.lNear[1] = 1.0f;  // a pixel to the left fits better: the vector a pixel off
+            FgenFitTally vb;
+            fgen_fit_add(vb, geo, b);
+            fgen_fit_add(vb, geo, o);
+            check(fgen_vector_best(b) && !fgen_vector_best(o) && vb.worldNear == 2 && vb.worldVecBest == 1,
+                  "vec_best: the vector's own fetch the best of it and its 1 pixel neighbours, or a neighbour better");
+        }
         // Standing still: both CHECK, the speed measure named.
         FgenGate still = g;
         still.fit = FgenFitTally();
@@ -317,13 +363,78 @@ int SIM_QVFR_TEST_MAIN() {
         a = FgenAsks();
         check(fgen_gate_on(a, true, pass).find("frame generation never asked") != std::string::npos && !pass,
               "fg-on: never asked: CHECK, naming the core's key");
-        const std::string m = fgen_gate_masks(false, "why", pass);
-        check(
-            pass &&
-                m.find(
-                    "ac gate fg-masks: ui=0 reactive=0 glass=0 (no UI mask: why; reactive and glass masks not built") ==
-                    0,
-            "fg-masks: ui=0, the masks not built said in the line");
+        // 0.9.8, the UI mask's states: the HUD's as the probe read them pass; a colour not blended by its alpha, a depth
+        // test, a UAV don't.
+        FgenUiState hud;
+        hud.blendSet = hud.blendEnable = true;
+        hud.src = 5;
+        hud.dst = 6;
+        hud.depthSet = true;
+        hud.depthEnable = false;
+        std::string why;
+        check(fgen_ui_state_ok(hud, why) && why.empty(), "UI mask: the HUD's states (SRC_ALPHA / INV_SRC_ALPHA, no depth)");
+        FgenUiState opaque = hud, tested = hud, uav = hud, noDepthState = hud;
+        opaque.blendEnable = false;
+        tested.depthEnable = true;
+        uav.uav = true;
+        noDepthState.depthSet = false;  // (the default state tests depth)
+        check(!fgen_ui_state_ok(opaque, why) && why.find("isn't blended by its own alpha") != std::string::npos &&
+                  !fgen_ui_state_ok(tested, why) && why.find("depth or stencil tested") != std::string::npos &&
+                  !fgen_ui_state_ok(uav, why) && why.find("UAV") != std::string::npos &&
+                  !fgen_ui_state_ok(noDepthState, why),
+              "UI mask: an opaque draw, a depth-tested one, one with a UAV, the default depth state: not redrawn, why said");
+        // The gate: off, no HUD, a mask that agrees, one that doesn't, frames missed; the control.
+        FgenUiGate off;
+        off.off = "ac_fg_ui_mask 0 (ini only)";
+        const std::string mo = fgen_gate_masks(off, pass);
+        check(pass && mo.find("ac gate fg-masks: ui=0 ui_frames=0 ui_missed=0 ") == 0 &&
+                  mo.find("reactive=0 glass=0 (no UI mask: ac_fg_ui_mask 0 (ini only); reactive and glass masks not "
+                          "built") != std::string::npos,
+              ("fg-masks: off, why said, PASS: " + mo).c_str());
+        FgenUiGate none;
+        none.on = true;
+        const std::string mn = fgen_gate_masks(none, pass);
+        bool control = true;
+        const std::string mnc = fgen_gate_masks_control(none, control);
+        check(pass && mn.find("no HUD drawn this session") != std::string::npos && !control &&
+                  mnc.find("CHECK (no UI mask this session") != std::string::npos,
+              ("fg-masks: a session without a HUD says so and passes; its control CHECK: " + mn + " / " + mnc).c_str());
+        FgenUiGate ui;
+        ui.on = ui.learned = true;
+        ui.frames = 1000;
+        ui.made = 990;
+        ui.missed = 10;
+        ui.t.reads = 10;
+        for (int i = 0; i < 15000; ++i) {  // 8% UI, all of it drawn over the picture; the focus view's alike
+            FgenUiSample x;
+            const bool in = i % 100 < 8;
+            x.cover = in ? 1.0f : 0.0f;
+            x.diff = in ? 0.3f : 0.0f;
+            x.mag = 0.6f;
+            x.coverFocus = x.coverEyeAt = in ? 1.0f : 0.0f;
+            fgen_ui_add(ui.t, x);
+        }
+        const std::string mu = fgen_gate_masks(ui, pass), muc = fgen_gate_masks_control(ui, control);
+        std::printf("    %s\n    %s\n", mu.c_str(), muc.c_str());
+        check(pass && mu.find("ac gate fg-masks: ui=1 ui_frames=990 ui_missed=10 ui_cover=8.00 ui_cover_focus=8.00 "
+                              "ui_agree=100.0 ui_focus_agree=100.0 ui_judged=1200 reactive=0 glass=0") == 0 &&
+                  control && muc.find("-> FAIL as it must") != std::string::npos,
+              "fg-masks: a mask that agrees with the picture passes, its control (taken as empty) fails as it must");
+        FgenUiGate bad = ui;
+        bad.t = FgenUiTally();
+        bad.t.reads = 10;
+        for (int i = 0; i < 15000; ++i) {  // the mask off by a block: half its UI where the picture didn't change
+            FgenUiSample x;
+            x.cover = i % 100 < 8 ? 1.0f : 0.0f;
+            x.diff = i % 100 >= 4 && i % 100 < 12 ? 0.3f : 0.0f;
+            x.mag = 0.6f;
+            fgen_ui_add(bad.t, x);
+        }
+        bad.missed = 100;
+        const std::string mb = fgen_gate_masks(bad, pass);
+        check(!pass && mb.find("ui_agree below 70") != std::string::npos &&
+                  mb.find("the HUD not recognised in 10.0% of frames") != std::string::npos,
+              ("fg-masks: a mask off the picture and frames missed: CHECK, both said: " + mb).c_str());
     }
 
     // ---- The draws on WARP ----
@@ -570,7 +681,7 @@ int SIM_QVFR_TEST_MAIN() {
              SUCCEEDED(device->CreateShaderResourceView(zero.Get(), nullptr, &zeroSrv)) &&
              SUCCEEDED(device->CreateShaderResourceView(depth.Get(), nullptr, &depthSrv2));
         check(ok, "the check's vectors and depth");
-        const uint32_t gx = 16, gy = 12, sx = W / gx, sy = H / gy;
+        const uint32_t gx = 48, gy = 32, sx = W / gx, sy = H / gy;
         const auto run = [&](ID3D11ShaderResourceView* vectors, FgenFitTally& t) {
             ID3D11Texture2D* staging = draw.fit(c.Get(), colourSrv.Get(), lumaSrv.Get(), vectors, depthSrv2.Get(), gx,
                                                 gy, sx / 2, sy / 2, sx, sy, W, H);
@@ -594,8 +705,166 @@ int SIM_QVFR_TEST_MAIN() {
                       fgen_pct(withVectors.worldZeroFit, withVectors.worldJudged),
                       fgen_pct(withZero.worldFit, withZero.worldJudged));
         check(r1 && r2 && withVectors.judged >= 100 && fgen_pct(withVectors.worldFit, withVectors.worldJudged) > 97 &&
-                  fgen_pct(withVectors.worldZeroFit, withVectors.worldJudged) < 50 &&
-                  fgen_pct(withVectors.moving, withVectors.judged) > 99 && withZero.moving == 0,
+                  fgen_pct(withVectors.worldZeroFit, withVectors.worldJudged) < 5 &&
+                  fgen_pct(withVectors.moving, withVectors.judged) > 99 && withZero.moving == 0 &&
+                  withZero.worldJudged == 0,
+              what);
+        // Through the gate: the known shift passes, its control (zero vectors) fails by a wide margin, the vector the best
+        // of its 1 pixel neighbours on nearly every judged texel.
+        FgenGate kg;
+        kg.live = true;
+        kg.frames = kg.framesAll = 10;
+        kg.views = 4;
+        kg.fit = withVectors;
+        kg.fit.reads = 1;
+        kg.fit.cockpitJudged = kg.fit.cockpitFit = kFgenCockpitMin;  // (no cockpit in this picture)
+        kg.fit.cockpitNear = kg.fit.cockpitVecBest = kFgenCockpitMin;
+        bool kpass = false, kcontrol = false;
+        const std::string kl = fgen_gate_vectors(kg, kpass), kc = fgen_gate_vectors_control(kg, kcontrol);
+        std::printf("    %s\n    %s\n", kl.c_str(), kc.c_str());
+        check(kpass && kcontrol && withVectors.worldJudged >= kFgenWorldMin &&
+                  fgen_pct(withVectors.worldVecBest, withVectors.worldNear) > 90,
+              ("fg-vectors gate known shift: PASS, control FAIL as it must: " + kl + " / " + kc).c_str());
+        // A flat picture: nothing to judge, too few texels.
+        {
+            const float grey[4] = {0.5f, 0.5f, 0.5f, 1};
+            c->ClearRenderTargetView(colourRtv.Get(), grey);
+            fill(0, 0);
+            c->ClearRenderTargetView(colourRtv.Get(), grey);
+            c->OMSetRenderTargets(0, nullptr, nullptr);
+            const int32_t eye2[4] = {0, 0, static_cast<int32_t>(W), static_cast<int32_t>(H)};
+            draw.luma_copy(c.Get(), colourSrv.Get(), lumaRtv.Get(), eye2);
+            c->OMSetRenderTargets(0, nullptr, nullptr);
+            FgenFitTally flat;
+            run(motionSrv.Get(), flat);
+            FgenGate fg = kg;
+            fg.fit = flat;
+            fg.fit.reads = 1;
+            bool fpass = true;
+            const std::string fl = fgen_gate_vectors(fg, fpass);
+            check(!fpass && flat.worldJudged == 0 && fl.find("CHECK (0 world texels judged") != std::string::npos,
+                  ("fg-vectors gate flat picture on WARP: too few texels, not a pass: " + fl).c_str());
+        }
+    }
+    // ---- 0.9.8: the UI mask's draws on WARP: the redraw into an A8 coverage (the eye's pass, then a focus pass mapped
+    // onto a viewport in the room), the compose into an R8 mask (1 - coverage), the caller's state put back ----
+    {
+        check(draw.ui_tools(device.Get()) && draw.ui_can_check(), "the UI mask's shaders");
+        const auto hp = compile(kFill, "PsHud", "ps_5_0"), hv = compile(kFill, "VsUv", "vs_5_0");
+        ComPtr<ID3D11PixelShader> hudPs;
+        ComPtr<ID3D11VertexShader> hudVs;
+        ComPtr<ID3D11Texture2D> cov, maskTex;
+        ComPtr<ID3D11RenderTargetView> covRtv, maskRtv;
+        ComPtr<ID3D11ShaderResourceView> covSrv;
+        ComPtr<ID3D11RasterizerState> scissorOn;
+        const DXGI_FORMAT cf = FgenDraw::ui_coverage_format(device.Get());
+        D3D11_TEXTURE2D_DESC td = {RW, H, 1, 1, cf, {1, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        D3D11_RASTERIZER_DESC rd = {};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.ScissorEnable = TRUE;
+        rd.DepthClipEnable = TRUE;
+        bool ok = !hp.empty() && SUCCEEDED(device->CreatePixelShader(hp.data(), hp.size(), nullptr, &hudPs)) &&
+                  !hv.empty() && SUCCEEDED(device->CreateVertexShader(hv.data(), hv.size(), nullptr, &hudVs)) &&
+                  SUCCEEDED(device->CreateTexture2D(&td, nullptr, &cov)) &&
+                  SUCCEEDED(device->CreateRenderTargetView(cov.Get(), nullptr, &covRtv)) &&
+                  SUCCEEDED(device->CreateShaderResourceView(cov.Get(), nullptr, &covSrv)) &&
+                  SUCCEEDED(device->CreateRasterizerState(&rd, &scissorOn));
+        td.Width = 200;
+        td.Height = 64;
+        td.Format = DXGI_FORMAT_R8_UNORM;
+        ok = ok && SUCCEEDED(device->CreateTexture2D(&td, nullptr, &maskTex)) &&
+             SUCCEEDED(device->CreateRenderTargetView(maskTex.Get(), nullptr, &maskRtv));
+        check(ok, "the UI mask test's targets");
+        // The game's pass: its target, its blend, its HUD shader; the focus pass: the eye's x 0..48 onto 104..200 of the
+        // room (twice the density), scissored there.
+        bind_game();
+        c->SetPredication(nullptr, FALSE);  // (an occlusion predicate never begun: its draws may be skipped)
+        c->PSSetShader(hudPs.Get(), nullptr, 0);
+        c->VSSetShader(hudVs.Get(), nullptr, 0);
+        c->RSSetState(nullptr);  // (the caller's culls front faces: the HUD's pass doesn't)
+        c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        const D3D11_VIEWPORT eyeVp = {0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+        c->RSSetViewports(1, &eyeVp);
+        SqvfrDrawCall call = {};
+        call.size = sizeof(call);
+        call.entry = SQVFR_D3D11_DRAW;
+        call.count = 3;
+        FgenDraw::UiFocus focus;
+        focus.viewport = {64, 0, 2.0f * W, 2.0f * H, 0, 1};  // (eye x 20..44 onto 104..152)
+        focus.scissor = {104, 0, 152, 64};
+        focus.raster = scissorOn.Get();
+        D3D11_VIEWPORT gameVps[2] = {};
+        UINT nGame = 2;
+        c->RSGetViewports(&nGame, gameVps);
+        const bool drew = draw.ui_redraw(c.Get(), call, covRtv.Get(), true, &focus);
+        D3D11_VIEWPORT afterVps[2] = {};
+        UINT nAfter = 2;
+        c->RSGetViewports(&nAfter, afterVps);
+        ID3D11PixelShader* psAfter = nullptr;
+        c->PSGetShader(&psAfter, nullptr, nullptr);
+        const bool sameState = nAfter == nGame && std::memcmp(afterVps, gameVps, sizeof(D3D11_VIEWPORT) * nGame) == 0 &&
+                               psAfter == hudPs.Get();
+        if (psAfter)
+            psAfter->Release();
+        ID3D11VertexShader* vsAfter = nullptr;
+        c->VSGetShader(&vsAfter, nullptr, nullptr);
+        const bool vsSame = vsAfter == hudVs.Get();
+        if (vsAfter)
+            vsAfter->Release();
+        c->PSSetShader(fillColour.Get(), nullptr, 0);
+        c->VSSetShader(fillVs.Get(), nullptr, 0);
+        c->RSSetState(raster.Get());
+        c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+        c->RSSetViewports(2, gameVp);
+        c->SetPredication(predicate.Get(), TRUE);
+        check(drew && sameState && vsSame && state_same(), "UI redraw: drew, the caller's state as it was");
+        c->SetPredication(nullptr, FALSE);
+        c->OMSetRenderTargets(0, nullptr, nullptr);
+        const std::vector<uint8_t> cp =
+            read_texture<uint8_t>(device.Get(), c.Get(), cov.Get(), cf == DXGI_FORMAT_A8_UNORM ? 1 : 4);
+        const auto covAt = [&](uint32_t x, uint32_t y) {
+            const size_t i = static_cast<size_t>(y) * RW + x;
+            return cf == DXGI_FORMAT_A8_UNORM ? cp[i] : cp[i * 4 + 3];
+        };
+        std::snprintf(what, sizeof(what),
+                      "UI redraw: coverage eye x=10 %u, x=50 %u, x=80 %u; focus x=110 "
+                      "(eye 23) %u, x=150 (eye 43) %u, x=156 (outside its scissor) %u",
+                      cp.empty() ? 999u : covAt(10, 5), cp.empty() ? 999u : covAt(50, 5), cp.empty() ? 999u : covAt(80, 5),
+                      cp.empty() ? 999u : covAt(110, 5), cp.empty() ? 999u : covAt(150, 5),
+                      cp.empty() ? 999u : covAt(156, 5));
+        check(!cp.empty() && covAt(10, 5) == 255 && covAt(50, 5) >= 127 && covAt(50, 5) <= 128 && covAt(80, 5) == 0 &&
+                  covAt(110, 5) == 255 && covAt(150, 5) >= 127 && covAt(150, 5) <= 128 && covAt(156, 5) == 0,
+              what);
+        // The mask: R8 200x64, the eye's coverage (0, 0, 96 x 64) into 0..96 and the focus view's (104, 0, 48 x 64)
+        // into 120..168; the rest 1 (no UI).
+        FgenDraw::UiRegion regions[2];
+        regions[0].coverage = regions[1].coverage = covSrv.Get();
+        const float d0[4] = {0, 0, static_cast<float>(W), static_cast<float>(H)}, s0[4] = {0, 0, static_cast<float>(W),
+                                                                                       static_cast<float>(H)};
+        const float d1[4] = {120, 0, 48, 64}, s1[4] = {104, 0, 48, 64};
+        std::memcpy(regions[0].dst, d0, sizeof(d0));
+        std::memcpy(regions[0].src, s0, sizeof(s0));
+        std::memcpy(regions[1].dst, d1, sizeof(d1));
+        std::memcpy(regions[1].src, s1, sizeof(s1));
+        bind_game();
+        const bool composed = draw.ui_compose(c.Get(), maskRtv.Get(), regions, 2);
+        check(composed && state_same(), "UI compose: drew, the caller's state as it was");
+        c->SetPredication(nullptr, FALSE);
+        c->OMSetRenderTargets(0, nullptr, nullptr);
+        const std::vector<uint8_t> mp = read_texture<uint8_t>(device.Get(), c.Get(), maskTex.Get(), 1);
+        const auto maskAt = [&](uint32_t x, uint32_t y) { return mp[static_cast<size_t>(y) * 200 + x]; };
+        std::snprintf(what, sizeof(what),
+                      "UI compose: 1 - coverage laid out as asked: eye x=10 %u, x=50 %u, x=80 %u, focus x=126 (eye 23) "
+                      "%u, x=166 %u, outside x=100 %u, x=190 %u",
+                      mp.empty() ? 999u : maskAt(10, 5), mp.empty() ? 999u : maskAt(50, 5),
+                      mp.empty() ? 999u : maskAt(80, 5), mp.empty() ? 999u : maskAt(126, 5),
+                      mp.empty() ? 999u : maskAt(166, 5), mp.empty() ? 999u : maskAt(100, 5),
+                      mp.empty() ? 999u : maskAt(190, 5));
+        check(!mp.empty() && maskAt(10, 5) == 0 && maskAt(50, 5) >= 127 && maskAt(50, 5) <= 128 &&
+                  maskAt(80, 5) == 255 && maskAt(126, 5) == 0 && maskAt(166, 5) >= 127 && maskAt(166, 5) <= 128 &&
+                  maskAt(100, 5) == 255 && maskAt(190, 5) == 255,
               what);
     }
     return test_result();

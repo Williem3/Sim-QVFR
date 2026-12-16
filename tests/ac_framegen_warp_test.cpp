@@ -17,6 +17,11 @@
 //  - a session with ac_framegen=0: nothing answered, no vectors made; the next session with it on again: fresh again.
 // SQVFR_FG_NOT_WANTED ([experiment] framegen=0): the core doesn't want vectors: no caps, nothing answered, the helper
 // never called (its first-call line never appears), the off line says why.
+// 0.9.8, the UI mask: the game's HUD as Assetto Corsa draws it (the eye's last scene draw: a quad reading a 1280x720
+// R8G8B8A8 UI target whose alpha is 1 over its left half, SRC_ALPHA / INV_SRC_ALPHA on colour, ONE / ONE MAX on alpha, no
+// depth test): qvfr_ui_mask's texels against the known coverage over an eye's region of the atlas and its focus view's;
+// the game's state after its HUD draw as it set it; a few frames without the HUD (that frame's mask holds no UI, the line
+// says so once); fg-masks PASS with its control FAIL as it must; a session without a HUD says so and passes.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -24,6 +29,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -73,6 +79,17 @@ float4 PsResolve(float4 p : SV_Position) : SV_Target {
         c += sceneMs.Load(q, s);
     return c * 0.25;
 }
+// The HUD: a quad in clip space (x -0.5..0.5, y -0.3..0.3) reading the UI target.
+struct H { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+H VsHud(uint id : SV_VertexID) {
+    const float2 c[6] = {float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 0), float2(1, 1), float2(0, 1)};
+    H o;
+    o.uv = c[id];
+    o.pos = float4(lerp(-0.5, 0.5, c[id].x), lerp(0.3, -0.3, c[id].y), 0.5, 1);
+    return o;
+}
+Texture2D<float4> uiTex : register(t0);
+float4 PsHud(H h) : SV_Target { return uiTex.Load(int3(h.uv * float2(1280, 720), 0)); }
 Texture2D<float4> res : register(t0);
 float4 PsFinal(float4 p : SV_Position) : SV_Target {
     float3 c = res.Load(int3(p.xy, 0)).rgb;
@@ -133,14 +150,44 @@ float half_to_float(uint16_t hv) {
 struct Gpu {
     ID3D11Device* d = nullptr;
     ID3D11DeviceContext* c = nullptr;
-    ComPtr<ID3D11VertexShader> planeVs, fullVs;
-    ComPtr<ID3D11PixelShader> planePs, resolvePs, finalPs;
+    ComPtr<ID3D11VertexShader> planeVs, fullVs, hudVs;
+    ComPtr<ID3D11PixelShader> planePs, resolvePs, finalPs, hudPs;
     ComPtr<ID3D11Buffer> camera, obj;
+    ComPtr<ID3D11Texture2D> ui;
+    ComPtr<ID3D11ShaderResourceView> uiSrv;
+    ComPtr<ID3D11BlendState> hudBlend;
+    ComPtr<ID3D11DepthStencilState> hudDepth;
     bool make() {
         const auto pv = compile("VsPlane", "vs_5_0"), fv = compile("VsFull", "vs_5_0"),
                    pp = compile("PsPlane", "ps_5_0"), rp = compile("PsResolve", "ps_5_0"),
-                   fp = compile("PsFinal", "ps_5_0");
-        if (pv.empty() || fv.empty() || pp.empty() || rp.empty() || fp.empty())
+                   fp = compile("PsFinal", "ps_5_0"), hv = compile("VsHud", "vs_5_0"), hp = compile("PsHud", "ps_5_0");
+        if (pv.empty() || fv.empty() || pp.empty() || rp.empty() || fp.empty() || hv.empty() || hp.empty())
+            return false;
+        // The UI target: alpha 1 over its left half (the HUD's coverage), 0 over its right.
+        std::vector<uint32_t> px(1280 * 720);
+        for (UINT y = 0; y < 720; ++y)
+            for (UINT x = 0; x < 1280; ++x)
+                px[y * 1280 + x] = x < 640 ? 0xffcc33ffu : 0x00ffffffu;  // (ABGR: alpha 255, or 0)
+        const D3D11_TEXTURE2D_DESC ud = {1280, 720, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA ui0 = {px.data(), 1280 * 4, 0};
+        D3D11_BLEND_DESC bd = {};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_MAX;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        D3D11_DEPTH_STENCIL_DESC dd = {};
+        dd.DepthEnable = FALSE;
+        dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+        dd.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+        if (FAILED(d->CreateVertexShader(hv.data(), hv.size(), nullptr, &hudVs)) ||
+            FAILED(d->CreatePixelShader(hp.data(), hp.size(), nullptr, &hudPs)) ||
+            FAILED(d->CreateTexture2D(&ud, &ui0, &ui)) || FAILED(d->CreateShaderResourceView(ui.Get(), nullptr, &uiSrv)) ||
+            FAILED(d->CreateBlendState(&bd, &hudBlend)) || FAILED(d->CreateDepthStencilState(&dd, &hudDepth)))
             return false;
         // cbCamera as the game makes it: dynamic, written by Map(WRITE_DISCARD) for each eye.
         D3D11_BUFFER_DESC cb = {320, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
@@ -213,6 +260,8 @@ struct Game {
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11ShaderResourceView> sceneSrv, resolveSrv;
     int frames = 0;
+    bool hud = false;          // the HUD drawn as each eye's last scene draw
+    uint64_t hudStateWrong = 0, hudDraws = 0;  // the game's state after its HUD draw not as it set it
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -255,6 +304,52 @@ struct Game {
             c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
             c->ClearRenderTargetView(sceneRtv.Get(), black);
             g->planes(cam);
+            if (hud) {
+                const float factor[4] = {0.25f, 0.5f, 0.75f, 1};
+                c->OMSetBlendState(g->hudBlend.Get(), factor, 0xffffffffu);
+                c->OMSetDepthStencilState(g->hudDepth.Get(), 0);
+                c->VSSetShader(g->hudVs.Get(), nullptr, 0);
+                c->PSSetShader(g->hudPs.Get(), nullptr, 0);
+                c->PSSetShaderResources(0, 1, g->uiSrv.GetAddressOf());
+                c->Draw(6, 0);
+                ++hudDraws;
+                // The game's state as it set it, whatever the mod drew after its call.
+                ID3D11RenderTargetView* rt = nullptr;
+                ID3D11DepthStencilView* ds = nullptr;
+                c->OMGetRenderTargets(1, &rt, &ds);
+                ID3D11BlendState* b = nullptr;
+                float fa[4] = {};
+                UINT mask = 0;
+                c->OMGetBlendState(&b, fa, &mask);
+                ID3D11DepthStencilState* dss = nullptr;
+                UINT ref = 0;
+                c->OMGetDepthStencilState(&dss, &ref);
+                ID3D11VertexShader* v = nullptr;
+                c->VSGetShader(&v, nullptr, nullptr);
+                ID3D11PixelShader* ps = nullptr;
+                c->PSGetShader(&ps, nullptr, nullptr);
+                ID3D11ShaderResourceView* sr = nullptr;
+                c->PSGetShaderResources(0, 1, &sr);
+                ID3D11Buffer* cb9 = nullptr;
+                c->PSGetConstantBuffers(9, 1, &cb9);
+                ID3D11RasterizerState* rs = nullptr;
+                c->RSGetState(&rs);
+                D3D11_VIEWPORT vps[4] = {};
+                UINT nv = 4;
+                c->RSGetViewports(&nv, vps);
+                const bool same = rt == sceneRtv.Get() && ds == dsv.Get() && b == g->hudBlend.Get() &&
+                                  std::memcmp(fa, factor, sizeof(fa)) == 0 && mask == 0xffffffffu &&
+                                  dss == g->hudDepth.Get() && v == g->hudVs.Get() && ps == g->hudPs.Get() &&
+                                  sr == g->uiSrv.Get() && cb9 == nullptr && rs == nullptr && nv == 1 &&
+                                  vps[0].Width == static_cast<float>(W) && vps[0].TopLeftX == 0;
+                hudStateWrong += same ? 0 : 1;
+                for (IUnknown* u : std::initializer_list<IUnknown*>{rt, ds, b, dss, v, ps, sr, cb9, rs})
+                    if (u)
+                        u->Release();
+                c->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+                c->OMSetDepthStencilState(nullptr, 0);
+                c->PSSetShaderResources(0, 2, none);
+            }
             r = resolveRtv.Get();
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
@@ -331,6 +426,46 @@ double vector_error(const Read& r, double sx, double sy, double dx, double dy, d
     return worst;
 }
 
+// The UI mask (R8, 1 - coverage, laid out as the atlas) against the HUD's known coverage: on view 0's eye (W x H) the
+// quad's left half, x 0.25..0.5 W, y 0.35..0.65 H; on its focus view (fw x fh) the same through the focus rect `f` on the
+// eye. Texels within `margin` of an edge aren't judged. Counts of texels judged and wrong, each region.
+struct MaskCheck {
+    size_t eyeJudged = 0, eyeWrong = 0, eyeUi = 0, focusJudged = 0, focusWrong = 0, focusUi = 0;
+};
+MaskCheck mask_check(const std::vector<uint8_t>& m, UINT mw, UINT mh, const float (&uv)[4][4], UINT W, UINT H,
+                     const double (&f)[4], bool hud) {
+    MaskCheck r;
+    const double x0 = 0.25 * W, x1 = 0.5 * W, y0 = 0.35 * H, y1 = 0.65 * H;
+    const auto covered = [&](double x, double y, double margin, bool& sure) {
+        sure = std::fabs(x - x0) > margin && std::fabs(x - x1) > margin && std::fabs(y - y0) > margin &&
+               std::fabs(y - y1) > margin;
+        return hud && x >= x0 && x < x1 && y >= y0 && y < y1;
+    };
+    for (int region = 0; region < 2; ++region) {
+        const float* u = uv[region * 2];  // view 0's eye, then its focus view (uv[2])
+        const UINT rx = static_cast<UINT>(u[0] * mw + 0.5f), ry = static_cast<UINT>(u[1] * mh + 0.5f),
+                   rw = static_cast<UINT>(u[2] * mw + 0.5f), rh = static_cast<UINT>(u[3] * mh + 0.5f);
+        for (UINT y = 0; y < rh; ++y)
+            for (UINT x = 0; x < rw; ++x) {
+                double ex = x + 0.5, ey = y + 0.5;
+                if (region) {
+                    ex = f[0] + ex * f[2] / rw;
+                    ey = f[1] + ey * f[3] / rh;
+                }
+                bool sure = false;
+                const bool ui = covered(ex, ey, 2.0, sure);
+                if (!sure || rx + x >= mw || ry + y >= mh)
+                    continue;
+                const uint8_t v = m[static_cast<size_t>(ry + y) * mw + rx + x];
+                const bool wrong = ui ? v > 8 : v < 247;
+                (region ? r.focusJudged : r.eyeJudged) += 1;
+                (region ? r.focusWrong : r.eyeWrong) += wrong ? 1 : 0;
+                (region ? r.focusUi : r.eyeUi) += ui ? 1 : 0;
+            }
+    }
+    return r;
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -391,6 +526,7 @@ int SIM_QVFR_TEST_MAIN() {
     game.g = &gpu;
     game.W = W;
     game.H = H;
+    game.hud = true;
     check(game.make(), "the game's targets (made after the rule was armed)");
 
     XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
@@ -403,6 +539,9 @@ int SIM_QVFR_TEST_MAIN() {
     float head[3] = {0, 0, 0};
     simqvfr::games::FramegenView last[4];
     bool fresh[4] = {};
+    ID3D11Texture2D* uiMask = nullptr;  // qvfr_ui_mask's answer this frame, with the atlas's places of the views
+    float uiUv[4][4] = {};
+    uint32_t atlasW = 0, atlasH = 0;
     uint64_t answered = 0, asked = 0, notAnswered = 0;
     // One frame as the layer plays it: the locate, the game's frame, xrEndFrame (the helper's frame boundary, the mod's
     // frame_end, the compose in a hook bypass, frame generation's asks).
@@ -416,7 +555,16 @@ int SIM_QVFR_TEST_MAIN() {
         a->qvfr_take_frame(r);
         ID3D11Texture2D* const eyes[2] = {gm.swap[0][(gm.frames - 1) % 3].Get(), gm.swap[1][(gm.frames - 1) % 3].Get()};
         float u[4][4] = {};
-        const bool composed = a->qvfr_views_atlas_rects(eyes, rects, u) != nullptr;
+        ID3D11Texture2D* atlas = a->qvfr_views_atlas_rects(eyes, rects, u);
+        const bool composed = atlas != nullptr;
+        uiMask = composed ? a->qvfr_ui_mask() : nullptr;  // (right after the atlas, as the layer asks)
+        std::memcpy(uiUv, u, sizeof(uiUv));
+        if (atlas) {
+            D3D11_TEXTURE2D_DESC ad = {};
+            atlas->GetDesc(&ad);
+            atlasW = ad.Width;
+            atlasH = ad.Height;
+        }
         for (int v = 0; v < 4; ++v) {
             fresh[v] = false;
             if (!composed)
@@ -540,12 +688,55 @@ int SIM_QVFR_TEST_MAIN() {
                       fworst);
         check(fresh[0] && fresh[2] && worst < 1e-3 && fworst < 1e-3, what);
     }
-    // Moving on for the checks (a pair every 36 frames), then the session's end: the gate's lines.
+    // The UI mask (0.9.8): the HUD's coverage over view 0's eye and its focus view, the focus rect on the eye the box
+    // 0.35 of the eye centred on its axis.
+    const double focusRect[4] = {W * (0 - kEye[0][0]) / (kEye[0][1] - kEye[0][0]) - boxW / 2,
+                                 H * kEye[0][2] / (kEye[0][2] - kEye[0][3]) - boxH / 2, boxW, boxH};
+    {
+        UINT mw = 0, mh = 0;
+        const std::vector<uint8_t> m = uiMask ? gpu.read<uint8_t>(uiMask, 1, mw, mh) : std::vector<uint8_t>();
+        const MaskCheck mc = mask_check(m, mw, mh, uiUv, W, H, focusRect, true);
+        std::snprintf(what, sizeof(what),
+                      "ac_framegen_warp gate ui-mask: mask=%ux%u (atlas %ux%u) eye_judged=%zu eye_ui=%zu eye_wrong=%zu "
+                      "focus_judged=%zu focus_ui=%zu focus_wrong=%zu caps_ui=%d -> %s",
+                      mw, mh, atlasW, atlasH, mc.eyeJudged, mc.eyeUi, mc.eyeWrong, mc.focusJudged, mc.focusUi,
+                      mc.focusWrong, a->framegen_caps().uiMask ? 1 : 0,
+                      uiMask && mw == atlasW && mh == atlasH && mc.eyeUi > 5000 && mc.eyeWrong == 0 &&
+                              mc.focusUi > 5000 && mc.focusWrong == 0 && a->framegen_caps().uiMask
+                          ? "PASS"
+                          : "CHECK");
+        check(std::string(what).find("-> PASS") != std::string::npos, what);
+        // The control: the same texels against no HUD at all must fail.
+        const MaskCheck none = mask_check(m, mw, mh, uiUv, W, H, focusRect, false);
+        std::snprintf(what, sizeof(what),
+                      "ac_framegen_warp gate ui-mask control: taken as no HUD: eye_wrong=%zu focus_wrong=%zu -> %s",
+                      none.eyeWrong, none.focusWrong, none.eyeWrong > 5000 ? "FAIL as it must" : "CHECK");
+        check(none.eyeWrong > 5000 && none.focusWrong > 5000, what);
+        std::snprintf(what, sizeof(what), "the game's state after each of its %llu HUD draws as it set it (%llu not)",
+                      static_cast<unsigned long long>(game.hudDraws), static_cast<unsigned long long>(game.hudStateWrong));
+        check(game.hudDraws > 0 && game.hudStateWrong == 0, what);
+    }
+    // Moving on for the checks (a pair every 36 frames), then the session's end: the gate's lines. Eight frames without
+    // the HUD among them: their masks hold no UI.
+    size_t hudOffJudged = 0, hudOffWrong = 0;
+    bool hudOffAnswered = false;
     for (int f = 0; f < 400; ++f) {  // (back and forth: the panel stays in view)
         head[0] += (f / 10) % 2 ? -0.05f : 0.05f;
         head[1] += (f / 25) % 2 ? 0.01f : -0.01f;
+        game.hud = f < 200 || f >= 208;
         frame(game);
+        if (f == 204 && uiMask) {
+            UINT mw = 0, mh = 0;
+            const std::vector<uint8_t> m = gpu.read<uint8_t>(uiMask, 1, mw, mh);
+            const MaskCheck mc = mask_check(m, mw, mh, uiUv, W, H, focusRect, false);
+            hudOffAnswered = true;
+            hudOffJudged = mc.eyeJudged + mc.focusJudged;
+            hudOffWrong = mc.eyeWrong + mc.focusWrong;
+        }
     }
+    std::snprintf(what, sizeof(what), "a frame without the HUD: its mask holds no UI (%s; %zu of %zu texels wrong)",
+                  hudOffAnswered ? "answered" : "none answered", hudOffWrong, hudOffJudged);
+    check(!hudOffAnswered || (hudOffJudged > 10000 && hudOffWrong == 0), what);
     std::snprintf(what, sizeof(what), "%llu asks answered, %llu not (the warm-up's)",
                   static_cast<unsigned long long>(answered), static_cast<unsigned long long>(notAnswered));
     check(answered > 1400, what);
@@ -578,6 +769,7 @@ int SIM_QVFR_TEST_MAIN() {
     g3.g = &gpu;
     g3.W = W;
     g3.H = H;
+    g3.hud = false;  // (0.9.8: a session without a HUD)
     check(g3.make(), "the restart: a fresh game");
     int again = 0;
     for (; again < 60; ++again) {
@@ -588,11 +780,15 @@ int SIM_QVFR_TEST_MAIN() {
     }
     std::snprintf(what, sizeof(what), "a session restarted: all four views fresh again after %d frames", again + 1);
     check(again < 60, what);
+    for (int f = 0; f < 10; ++f)
+        frame(g3);
+    check(!a->framegen_caps().uiMask && uiMask == nullptr, "a session without a HUD: no UI mask offered or handed over");
+    const size_t logOn = log_text().size();
     a->session_destroyed();
 
     const std::string all = log_text();
     const std::string log = all.substr(logStart, logMain - logStart), gate = all.substr(logMain, logGate - logMain),
-                      off = all.substr(logGate, logOff - logGate);
+                      off = all.substr(logGate, logOff - logGate), noHud = all.substr(logOn);
     const auto has = [](const std::string& s, const char* t) { return s.find(t) != std::string::npos; };
     for (const char* key : {"ac gate fg-", "ac framegen"})
         for (size_t p = all.find(key, logStart); p != std::string::npos; p = all.find(key, p + 1))
@@ -601,7 +797,7 @@ int SIM_QVFR_TEST_MAIN() {
               "ac framegen: on (ac_framegen 1): vectors through the core's helper (cameras on the GPU, cbCamera view "
               "+0 projection +64, column-major, forward -1") &&
               has(log, "head box left 0.90 right 0.90 down 1.00 up 0.50 front 1.50 back 0.60 m (default)") &&
-              has(log, "UI mask off: "),
+              has(log, "UI mask looked for (ac_fg_ui_mask 1)"),
           "the start line: what is on");
     check(
         has(log, "ac framegen: other cars move with the world's vectors (no per-object motion readable in this game)"),
@@ -633,7 +829,26 @@ int SIM_QVFR_TEST_MAIN() {
     check(has(gate, "ac gate fg-on: generated=") &&
               gate.find("-> PASS", gate.find("ac gate fg-on: ")) < gate.find('\n', gate.find("ac gate fg-on: ")),
           "fg-on PASS");
-    check(has(gate, "ac gate fg-masks: ui=0 reactive=0 glass=0 (no UI mask: "), "fg-masks: ui=0, why said");
+    check(has(log, "ac framegen: UI mask on: the HUD draw (the eye's last scene draw, reading the 1280x720 UI target, "
+                   "format 28) drawn again into the mod's coverage target (696x320 A8, the room's layout: the eye at "
+                   "0,0 400x320, its focus view at 408,0 280x224, by its own pixel shader)"),
+          "the UI mask's on line: what was recognised, where it is drawn");
+    check(has(log, "UI mask: the HUD draw not recognised in this frame (eye "), "the line when the HUD stops being recognised");
+    const auto line_of = [](const std::string& s, const char* t) {
+        const size_t at = s.find(t);
+        return at == std::string::npos ? std::string() : s.substr(at, s.find('\n', at) - at);
+    };
+    const std::string masks = line_of(gate, "ac gate fg-masks: "), masksControl = line_of(gate, "ac gate fg-masks control: ");
+    check(masks.find("ac gate fg-masks: ui=1 ui_frames=") == 0 && masks.find(" ui_missed=8 ") != std::string::npos &&
+              masks.find(" reactive=0 glass=0 ") != std::string::npos && masks.find("-> PASS") != std::string::npos,
+          ("fg-masks: the mask made, its frames without a HUD counted, PASS: " + masks).c_str());
+    check(masksControl.find("-> FAIL as it must") != std::string::npos,
+          ("fg-masks control (the mask taken as empty): FAIL as it must: " + masksControl).c_str());
+    const std::string noHudMasks = line_of(noHud, "ac gate fg-masks: ");
+    check(noHudMasks.find("ac gate fg-masks: ui=1 ui_frames=0 ") == 0 &&
+              noHudMasks.find("no HUD drawn this session") != std::string::npos &&
+              noHudMasks.find("-> PASS") != std::string::npos,
+          ("a session without a HUD says so and passes: " + noHudMasks).c_str());
     check(has(off, "ac framegen: off (session 3): ac_framegen 0") && !has(off, "first vectors made") &&
               !has(off, "ac gate fg-vectors"),
           "ac_framegen=0: the off line, nothing made, no gate line");

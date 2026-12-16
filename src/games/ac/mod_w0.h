@@ -254,6 +254,13 @@ public:
     bool fgen_caps() const { return fgenCaps_.load(); }
     // framegen_view (xrEndFrame, the game's thread): view `view`'s inputs made for the frame being submitted.
     bool fgen_view(int32_t view, SqvfrFramegenView& out);
+    // 0.9.8, the UI mask (mod_fgen.cpp; ac_fg_ui_mask, default 1 with ac_framegen). qvfr_ui_mask (xrEndFrame, right after
+    // the atlas, the game's thread): this frame's mask laid out as the atlas, or null.
+    void* fgen_ui_mask();
+    // framegen_caps' uiMask (any thread): the HUD's draw recognised this session, the mask being made.
+    bool fgen_ui_caps() const { return uiCaps_.load(); }
+    // The hooks take draw_call_after for it (the launch's settings).
+    bool fgen_ui_wanted() const { return fgenCaps_.load() && fgenSettings_.uiMask; }
 
 private:
     struct PsInfo {
@@ -1354,6 +1361,48 @@ private:
     std::vector<FgenFitRead> fgenFitReads_;
     bool fgenNoCameraSaid_ = false, fgenMadeSaid_ = false, fgenRefusedSaid_ = false, fgenNoDepthSaid_ = false;
     bool fgenReadFailSaid_ = false;
+
+    // ---- 0.9.8: the UI mask (mod_fgen.cpp) ----
+    void fgen_ui_session_start();
+    void fgen_ui_session_end();
+    void fgen_ui_draw(ID3D11DeviceContext* context);  // before a scene draw: is it the HUD's?
+    void fgen_ui_redraw(ID3D11DeviceContext* context, const SqvfrDrawCall* call);  // after it: drawn again
+    void fgen_ui_scene_end(int eye);
+    void fgen_ui_read(ID3D11DeviceContext* context);
+    bool fgen_ui_reads_target(ID3D11DeviceContext* context, ID3D11PixelShader* ps, bool learn);
+    bool fgen_ui_targets();
+    bool uiLive_ = false;
+    std::atomic<bool> uiCaps_{false};
+    ID3D11PixelShader* uiPs_ = nullptr;  // the HUD's pixel shader, once recognised (held)
+    ID3D11Resource* uiTex_ = nullptr;    // the UI target it reads (held)
+    uint32_t uiTexW_ = 0, uiTexH_ = 0, uiTexFormat_ = 0;
+    const void* uiCandidate_ = nullptr;  // until recognised: the last scene draw's pixel shader (compared only)
+    const void* uiLastPs_[2] = {};       // each eye's latest scene draw's pixel shader (compared only)
+    uint32_t uiScans_ = 0;               // the candidate's draws looked at this frame
+    uint64_t uiScansFrame_ = UINT64_MAX;
+    std::unordered_map<const void*, bool> uiTexSeen_;  // while learning: textures by address, a UI target or not
+    bool uiHudDraw_ = false, uiGridTaken_ = false;     // this draw is the HUD's; its cross-check's "before" taken
+    FgenDraw::UiGrid uiGrid_;
+    uint64_t uiDrawnFrame_[2] = {UINT64_MAX, UINT64_MAX}, uiClearedFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    ID3D11Texture2D* uiCov_[2] = {};  // each eye's coverage, the room's layout
+    ID3D11RenderTargetView* uiCovRtv_[2] = {};
+    ID3D11ShaderResourceView* uiCovSrv_[2] = {};
+    uint32_t uiCovW_ = 0, uiCovH_ = 0;
+    ID3D11Texture2D* uiMask_ = nullptr;  // R8, 1 - coverage, the atlas's layout (qvfr_ui_mask)
+    ID3D11RenderTargetView* uiMaskRtv_ = nullptr;
+    uint32_t uiMaskW_ = 0, uiMaskH_ = 0;
+    W2Atlas uiAtlas_;  // w2_atlas's layout this frame, its views' eyes, and the frame (UINT64_MAX: none fresh)
+    int uiAtlasEyeOf_[2] = {0, 1};
+    uint64_t uiAtlasAt_ = UINT64_MAX;
+    FgenUiGate uiGate_;
+    struct FgenUiRead {
+        ID3D11Texture2D* staging = nullptr;
+        uint64_t frame = 0;
+        uint32_t gx = 0, gy = 0;
+    };
+    std::vector<FgenUiRead> uiReads_;
+    uint64_t uiStreak_ = 0;  // frames in a row with both eyes' HUD drawn into the mask
+    bool uiOnSaid_ = false, uiLostSaid_ = false, uiStateSaid_ = false, uiFailSaid_ = false, uiReadFailSaid_ = false;
 };
 
 }  // namespace acmod

@@ -4,7 +4,9 @@
 // changed: the input assembler's layout and topology, the five draw stages' shaders (with their class instances), the
 // pixel shader's resource 0, the rasterizer state, viewports and scissors, the output merger's targets, depth and UAVs,
 // depth-stencil and blend state, the predicate; for the check's dispatch the compute shader, its constant buffer 0,
-// resources 0-3, UAV 0 and sampler 0.
+// resources 0-3, UAV 0 and sampler 0. 0.9.8, the UI mask: the HUD's draw again into the mod's coverage target (the
+// game's state but its target, its blend and, for the focus view, its viewport, scissor, rasterizer and pixel shader),
+// the coverage into the atlas's R8 mask, and the cross-check's grid.
 #pragma once
 
 #include <d3d11.h>
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "mod_api.h"
 #include "mod_fgen_logic.h"
 
 namespace acmod {
@@ -45,13 +48,15 @@ float PS(float4 p : SV_Position) : SV_Target { return msDepth.Load(int2(p.xy), 0
 Texture2DMS<float4> msColour : register(t0);
 float PS(float4 p : SV_Position) : SV_Target { return dot(msColour.Load(int2(p.xy), 0).rgb, float3(0.2126, 0.7152, 0.0722)); })";
         // The check: at each grid texel this frame's luminance and its 3x3 contrast, the frame before's fetched through
-        // the vector and at the texel itself, the raw depth, the vector, and whether it stays on the eye.
+        // the vector and at the texel itself, the raw depth, the vector, and whether it stays on the eye; 0.9.8: the frame
+        // before's 1 pixel off the vector (+x, -x, +y, -y), three texels a grid texel.
         static const char kFit[] = R"(
 cbuffer K : register(b0) { int4 grid; int4 step; };  // gx, gy, x0, y0; sx, sy, W, H
 Texture2DMS<float4> now : register(t0);
 Texture2D<float> before : register(t1);
 Texture2D<float2> motion : register(t2);
 Texture2D<float> depth : register(t3);
+Texture2D<float4> ui : register(t4);  // 0.9.8: the eye's UI coverage this frame (unbound: none)
 SamplerState lin : register(s0);
 RWTexture2D<float4> outTex : register(u0);
 float luma(int2 q) { return dot(now.Load(q, 0).rgb, float3(0.2126, 0.7152, 0.0722)); }
@@ -68,11 +73,15 @@ void CS(uint3 id : SV_DispatchThreadID) {
         }
     float2 v = motion.Load(int3(p, 0));
     float2 at = float2(p) + 0.5 + v;
-    bool inside = all(at >= 0.5) && all(at <= float2(step.zw) - 0.5);
+    bool inside = all(at >= 0.5) && all(at <= float2(step.zw) - 0.5) && ui.Load(int3(p, 0)).a < 0.02;
     float lv = before.SampleLevel(lin, at / float2(step.zw), 0);
     float lz = before.Load(int3(p, 0));
-    outTex[int2(id.x * 2, id.y)] = float4(l, lv, lz, hi - lo);
-    outTex[int2(id.x * 2 + 1, id.y)] = float4(depth.Load(int3(p, 0)), v, inside ? 1 : 0);
+    float2 px = 1 / float2(step.zw);
+    float4 near4 = float4(before.SampleLevel(lin, (at + float2(1, 0)) * px, 0), before.SampleLevel(lin, (at - float2(1, 0)) * px, 0),
+                          before.SampleLevel(lin, (at + float2(0, 1)) * px, 0), before.SampleLevel(lin, (at - float2(0, 1)) * px, 0));
+    outTex[int2(id.x * 3, id.y)] = float4(l, lv, lz, hi - lo);
+    outTex[int2(id.x * 3 + 1, id.y)] = float4(depth.Load(int3(p, 0)), v, inside ? 1 : 0);
+    outTex[int2(id.x * 3 + 2, id.y)] = near4;
 })";
         std::vector<uint8_t> vs, depthPs, lumaPs, fit;
         bool ok = compile(kVs, sizeof(kVs) - 1, "VS", "vs_5_0", vs) &&
@@ -123,14 +132,16 @@ void CS(uint3 id : SV_DispatchThreadID) {
     // The check's grid: `gx` x `gy` texels from (x0, y0) every (sx, sy) on an eye of w x h. `now` the eye's multisampled
     // scene colour, `before` the frame before's luminance (luma_copy), `motion` and `depth` the vectors made for this
     // frame (R16G16_FLOAT, R32_FLOAT at the eye's 0, 0). Copied into a staging texture of its own (returned, or null):
-    // two RGBA32F texels a grid texel (read()).
+    // three RGBA32F texels a grid texel (read()). `ui` (0.9.8, may be null): the eye's UI coverage; a texel under the
+    // HUD reads as off the eye (not judged: the HUD doesn't move with the vectors, the UI mask holds it).
     ID3D11Texture2D* fit(ID3D11DeviceContext* c, ID3D11ShaderResourceView* now, ID3D11ShaderResourceView* before,
                          ID3D11ShaderResourceView* motion, ID3D11ShaderResourceView* depth, uint32_t gx, uint32_t gy,
-                         uint32_t x0, uint32_t y0, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+                         uint32_t x0, uint32_t y0, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h,
+                         ID3D11ShaderResourceView* ui = nullptr) {
         if (!fitCs_ || !now || !before || !motion || !depth || !gx || !gy)
             return nullptr;
         D3D11_TEXTURE2D_DESC td = {
-            2 * gx, gy, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS,
+            3 * gx, gy, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS,
             0,      0};
         if (!out_ || outW_ != gx || outH_ != gy) {
             drop(outUav_);
@@ -159,8 +170,8 @@ void CS(uint3 id : SV_DispatchThreadID) {
         c->CSGetShader(&oldCs, oldInst, &nInst);
         ID3D11Buffer* oldCb = nullptr;
         c->CSGetConstantBuffers(0, 1, &oldCb);
-        ID3D11ShaderResourceView* oldSrv[4] = {};
-        c->CSGetShaderResources(0, 4, oldSrv);
+        ID3D11ShaderResourceView* oldSrv[5] = {};
+        c->CSGetShaderResources(0, 5, oldSrv);
         ID3D11UnorderedAccessView* oldUav = nullptr;
         c->CSGetUnorderedAccessViews(0, 1, &oldUav);
         ID3D11SamplerState* oldSampler = nullptr;
@@ -171,14 +182,14 @@ void CS(uint3 id : SV_DispatchThreadID) {
         c->UpdateSubresource(cb_, 0, nullptr, k, 0, 0);
         c->CSSetShader(fitCs_, nullptr, 0);
         c->CSSetConstantBuffers(0, 1, &cb_);
-        ID3D11ShaderResourceView* in[4] = {now, before, motion, depth};
-        c->CSSetShaderResources(0, 4, in);
+        ID3D11ShaderResourceView* in[5] = {now, before, motion, depth, ui};
+        c->CSSetShaderResources(0, 5, in);
         c->CSSetUnorderedAccessViews(0, 1, &outUav_, nullptr);
         c->CSSetSamplers(0, 1, &sampler_);
         c->Dispatch((gx + 7) / 8, (gy + 7) / 8, 1);
         const UINT keep = static_cast<UINT>(-1);
         c->CSSetUnorderedAccessViews(0, 1, &oldUav, &keep);
-        c->CSSetShaderResources(0, 4, oldSrv);
+        c->CSSetShaderResources(0, 5, oldSrv);
         c->CSSetConstantBuffers(0, 1, &oldCb);
         c->CSSetSamplers(0, 1, &oldSampler);
         c->CSSetShader(oldCs, oldInst, nInst);
@@ -213,7 +224,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
             for (uint32_t y = 0; y < gy; ++y) {
                 const auto* row = reinterpret_cast<const float*>(static_cast<const uint8_t*>(m.pData) + y * m.RowPitch);
                 for (uint32_t x = 0; x < gx; ++x) {
-                    const float* a = row + 8 * x;
+                    const float* a = row + 12 * x;
                     FgenSample s;
                     s.lNow = a[0];
                     s.lVec = a[1];
@@ -223,6 +234,8 @@ void CS(uint3 id : SV_DispatchThreadID) {
                     s.vx = a[5];
                     s.vy = a[6];
                     s.inside = a[7] > 0.5f;
+                    std::memcpy(s.lNear, a + 8, sizeof(s.lNear));
+                    s.nearRead = true;
                     s.px = x0 + x * sx;
                     s.py = y0 + y * sy;
                     out.push_back(s);
@@ -234,7 +247,318 @@ void CS(uint3 id : SV_DispatchThreadID) {
         return true;
     }
 
+    // ---- 0.9.8: the UI mask ----
+
+    // The format of the coverage target: A8 (one byte, blendable), else R8G8B8A8 where A8 can't be a blended target.
+    static DXGI_FORMAT ui_coverage_format(ID3D11Device* device) {
+        UINT support = 0;
+        const UINT need = D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_BLENDABLE |
+                          D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_TEXTURE2D;
+        if (device && SUCCEEDED(device->CheckFormatSupport(DXGI_FORMAT_A8_UNORM, &support)) && (support & need) == need)
+            return DXGI_FORMAT_A8_UNORM;
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+
+    // The UI mask's shaders and blend state, once per device. False: they couldn't be made (no UI mask).
+    bool ui_tools(ID3D11Device* device) {
+        if (uiBlend_)
+            return true;
+        if (uiFailed_ || !device)
+            return false;
+        static const char kVsSrc[] = R"(
+float4 VS(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+})";
+        // The coverage of a region (src, the coverage's texels) into the mask's (dst, the atlas's pixels): 1 - alpha.
+        static const char kCompose[] = R"(
+cbuffer U : register(b0) { float4 dst; float4 src; };
+Texture2D<float4> cov : register(t0);
+float PS(float4 p : SV_Position) : SV_Target {
+    float2 q = src.xy + (p.xy - dst.xy) * src.zw / dst.zw;
+    uint w, h;
+    cov.GetDimensions(w, h);
+    int2 t = clamp(int2(floor(q)), int2(0, 0), int2(w, h) - 1);
+    return 1 - cov.Load(int3(t, 0)).a;
+})";
+        // The cross-check's grid: before the HUD's draw the eye's scene colour (sample 0) at each grid texel; after it the
+        // same, with the coverage there, and over the focus view its coverage and the eye's at the same eye point.
+        static const char kGrid[] = R"(
+cbuffer G : register(b0) { int4 grid; float4 eye; float4 f; float4 fv; };
+Texture2DMS<float4> scene : register(t0);
+Texture2D<float4> cov : register(t1);
+Texture2D<float4> before : register(t2);
+RWTexture2D<float4> outTex : register(u0);
+float2 at(float4 r, uint2 id) { return r.xy + (float2(id) + 0.5) * r.zw / float2(grid.xy); }
+float covAt(float2 q) {
+    uint w, h;
+    cov.GetDimensions(w, h);
+    return cov.Load(int3(clamp(int2(floor(q)), int2(0, 0), int2(w, h) - 1), 0)).a;
+}
+[numthreads(8, 8, 1)]
+void Before(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)grid.x || id.y >= (uint)grid.y) return;
+    outTex[id.xy] = scene.Load(int2(at(eye, id.xy)), 0);
+}
+[numthreads(8, 8, 1)]
+void After(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)grid.x || id.y >= (uint)grid.y) return;
+    float2 p = at(eye, id.xy);
+    float3 a = scene.Load(int2(p), 0).rgb, b = before.Load(int3(id.xy, 0)).rgb;
+    float3 d = abs(a - b);
+    float3 m = max(abs(a), abs(b));
+    float2 q = at(fv, id.xy);
+    float2 e = f.xy + (q - fv.xy) * f.zw / fv.zw;
+    outTex[int2(id.x * 2, id.y)] = float4(covAt(p), max(d.x, max(d.y, d.z)), max(m.x, max(m.y, m.z)), 0);
+    outTex[int2(id.x * 2 + 1, id.y)] = float4(covAt(q), covAt(e), 0, 0);
+})";
+        std::vector<uint8_t> vs, ps, before, after;
+        bool ok = compile(kVsSrc, sizeof(kVsSrc) - 1, "VS", "vs_5_0", vs) &&
+                  compile(kCompose, sizeof(kCompose) - 1, "PS", "ps_5_0", ps);
+        const bool cs = device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0 &&
+                        compile(kGrid, sizeof(kGrid) - 1, "Before", "cs_5_0", before) &&
+                        compile(kGrid, sizeof(kGrid) - 1, "After", "cs_5_0", after);
+        D3D11_BLEND_DESC bd = {};
+        D3D11_RENDER_TARGET_BLEND_DESC& b = bd.RenderTarget[0];
+        b.BlendEnable = TRUE;  // max: the largest coverage of the HUD's fragments, from the target cleared to 0
+        b.SrcBlend = b.DestBlend = b.SrcBlendAlpha = b.DestBlendAlpha = D3D11_BLEND_ONE;
+        b.BlendOp = b.BlendOpAlpha = D3D11_BLEND_OP_MAX;
+        b.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALPHA;
+        D3D11_RASTERIZER_DESC rs{};
+        rs.FillMode = D3D11_FILL_SOLID;
+        rs.CullMode = D3D11_CULL_NONE;
+        rs.DepthClipEnable = TRUE;
+        const D3D11_BUFFER_DESC cb = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        ok = ok && SUCCEEDED(device->CreateVertexShader(vs.data(), vs.size(), nullptr, &uiVs_)) &&
+             SUCCEEDED(device->CreatePixelShader(ps.data(), ps.size(), nullptr, &uiComposePs_)) &&
+             SUCCEEDED(device->CreateRasterizerState(&rs, &uiRaster_)) &&
+             SUCCEEDED(device->CreateBuffer(&cb, nullptr, &uiCb_)) &&
+             SUCCEEDED(device->CreateBlendState(&bd, &uiBlend_));
+        if (ok && cs && (FAILED(device->CreateComputeShader(before.data(), before.size(), nullptr, &uiBeforeCs_)) ||
+                         FAILED(device->CreateComputeShader(after.data(), after.size(), nullptr, &uiAfterCs_)))) {
+            drop(uiBeforeCs_);
+            drop(uiAfterCs_);
+        }
+        if (!ok) {
+            ui_release();
+            uiFailed_ = true;
+            return false;
+        }
+        uiDevice_ = device;
+        return true;
+    }
+    bool ui_can_check() const { return uiAfterCs_ != nullptr; }
+
+    // The focus view's pass of the redraw: the game's viewport mapped onto the focus view, a scissor on it, a rasterizer
+    // with the scissor on (the game's otherwise alike), the pixel shader's pixel-position twin with its constants.
+    struct UiFocus {
+        D3D11_VIEWPORT viewport = {};
+        D3D11_RECT scissor = {};
+        ID3D11RasterizerState* raster = nullptr;  // null: the game's
+        ID3D11PixelShader* ps = nullptr;          // null: the game's (else with the game's class instances)
+        ID3D11Buffer* psCb = nullptr;             // with ps: bound at psCbSlot
+        UINT psCbSlot = 0;
+    };
+    // The game's draw `call` again with the game's state into `coverage` (single-sampled; no depth): the eye as the game
+    // drew it, then (`focus`) the focus view. `clear`: the target cleared to 0 first. The mod's blend (alpha MAX, alpha
+    // alone written). The context's state as it was afterwards.
+    bool ui_redraw(ID3D11DeviceContext* c, const SqvfrDrawCall& call, ID3D11RenderTargetView* coverage, bool clear,
+                   const UiFocus* focus) {
+        if (!uiBlend_ || !coverage)
+            return false;
+        Saved s;
+        save(c, s);
+        ID3D11Buffer* oldCb = nullptr;
+        const bool cbSwap = focus && focus->ps && focus->psCb;
+        if (cbSwap)
+            c->PSGetConstantBuffers(focus->psCbSlot, 1, &oldCb);
+        if (clear) {
+            const float zero[4] = {};
+            c->ClearRenderTargetView(coverage, zero);
+        }
+        c->OMSetRenderTargets(1, &coverage, nullptr);
+        const float factor[4] = {};
+        c->OMSetBlendState(uiBlend_, factor, 0xffffffffu);
+        bool ok = issue(c, call);
+        if (ok && focus) {
+            if (focus->raster)
+                c->RSSetState(focus->raster);
+            c->RSSetViewports(1, &focus->viewport);
+            c->RSSetScissorRects(1, &focus->scissor);
+            if (focus->ps) {
+                c->PSSetShader(focus->ps, s.inst[4], s.nInst[4]);
+                if (focus->psCb)
+                    c->PSSetConstantBuffers(focus->psCbSlot, 1, &focus->psCb);
+            }
+            ok = issue(c, call);
+        }
+        if (cbSwap) {
+            c->PSSetConstantBuffers(focus->psCbSlot, 1, &oldCb);
+            drop(oldCb);
+        }
+        restore(c, s);
+        return ok;
+    }
+    // A draw's call again, as it was made (false: a kind that can't be).
+    static bool issue(ID3D11DeviceContext* c, const SqvfrDrawCall& call) {
+        switch (call.entry) {
+            case SQVFR_D3D11_DRAW_INDEXED: c->DrawIndexed(call.count, call.start, call.baseVertex); return true;
+            case SQVFR_D3D11_DRAW: c->Draw(call.count, call.start); return true;
+            case SQVFR_D3D11_DRAW_INDEXED_INSTANCED:
+                c->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
+                return true;
+            case SQVFR_D3D11_DRAW_INSTANCED:
+                c->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
+                return true;
+            case SQVFR_D3D11_DRAW_INDEXED_INSTANCED_INDIRECT:
+                if (!call.indirect)
+                    return false;
+                c->DrawIndexedInstancedIndirect(static_cast<ID3D11Buffer*>(call.indirect), call.indirectOffset);
+                return true;
+            case SQVFR_D3D11_DRAW_INSTANCED_INDIRECT:
+                if (!call.indirect)
+                    return false;
+                c->DrawInstancedIndirect(static_cast<ID3D11Buffer*>(call.indirect), call.indirectOffset);
+                return true;
+            case SQVFR_D3D11_DRAW_AUTO: c->DrawAuto(); return true;
+            default: return false;
+        }
+    }
+
+    // One region of the mask: the atlas's pixels `dst` (x, y, w, h) from the coverage's texels `src`; a null coverage
+    // leaves the region as cleared (no UI).
+    struct UiRegion {
+        ID3D11ShaderResourceView* coverage = nullptr;
+        float dst[4] = {};
+        float src[4] = {};
+    };
+    // The mask (R8: 1 - coverage) cleared to 1, then each region drawn. The context's state as it was afterwards.
+    bool ui_compose(ID3D11DeviceContext* c, ID3D11RenderTargetView* mask, const UiRegion* regions, uint32_t n) {
+        if (!uiComposePs_ || !mask)
+            return false;
+        Saved s;
+        save(c, s);
+        const float one[4] = {1, 1, 1, 1};
+        c->ClearRenderTargetView(mask, one);
+        c->IASetInputLayout(nullptr);
+        c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        c->VSSetShader(uiVs_, nullptr, 0);
+        c->HSSetShader(nullptr, nullptr, 0);
+        c->DSSetShader(nullptr, nullptr, 0);
+        c->GSSetShader(nullptr, nullptr, 0);
+        c->PSSetShader(uiComposePs_, nullptr, 0);
+        c->RSSetState(uiRaster_);
+        c->SetPredication(nullptr, FALSE);
+        c->OMSetRenderTargets(1, &mask, nullptr);
+        c->OMSetDepthStencilState(nullptr, 0);
+        c->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+        c->PSSetConstantBuffers(0, 1, &uiCb_);
+        for (uint32_t i = 0; i < n; ++i) {
+            const UiRegion& r = regions[i];
+            if (!r.coverage || r.dst[2] <= 0 || r.dst[3] <= 0 || r.src[2] <= 0 || r.src[3] <= 0)
+                continue;
+            float k[16] = {r.dst[0], r.dst[1], r.dst[2], r.dst[3], r.src[0], r.src[1], r.src[2], r.src[3]};
+            c->UpdateSubresource(uiCb_, 0, nullptr, k, 0, 0);
+            c->PSSetShaderResources(0, 1, &r.coverage);
+            const D3D11_VIEWPORT vp = {r.dst[0], r.dst[1], r.dst[2], r.dst[3], 0, 1};
+            c->RSSetViewports(1, &vp);
+            c->Draw(3, 0);
+        }
+        ID3D11ShaderResourceView* none = nullptr;
+        c->PSSetShaderResources(0, 1, &none);
+        restore(c, s);
+        return true;
+    }
+
+    // The cross-check's grid: `gx` x `gy` texels over the eye's rect (`eye`: x, y, w, h in the scene target), and as many
+    // over the focus view (`fv`, in the room) with `f` its rect on the eye.
+    struct UiGrid {
+        uint32_t gx = 0, gy = 0;
+        float eye[4] = {}, f[4] = {}, fv[4] = {};
+    };
+    // Before the HUD's draw: the eye's scene colour (`msScene`, sample 0) at the grid, kept on the GPU.
+    bool ui_grid_before(ID3D11DeviceContext* c, ID3D11ShaderResourceView* msScene, const UiGrid& g) {
+        if (!uiBeforeCs_ || !msScene || !g.gx || !g.gy || !ui_grid_textures(g.gx, g.gy))
+            return false;
+        ui_grid_constants(c, g);
+        ID3D11ShaderResourceView* in[3] = {msScene, nullptr, nullptr};
+        run_cs(c, uiBeforeCs_, in, uiBeforeUav_, g.gx, g.gy);
+        return true;
+    }
+    // After it (and the redraw): the grid's texels (two RGBA32F each, ui_read) copied into a staging texture of its own
+    // (returned, or null).
+    ID3D11Texture2D* ui_grid_after(ID3D11DeviceContext* c, ID3D11ShaderResourceView* msScene,
+                                   ID3D11ShaderResourceView* coverage, const UiGrid& g) {
+        if (!uiAfterCs_ || !msScene || !coverage || !uiBeforeSrv_ || uiGridW_ != g.gx || uiGridH_ != g.gy)
+            return nullptr;
+        D3D11_TEXTURE2D_DESC td = {};
+        uiOut_->GetDesc(&td);
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ID3D11Texture2D* staging = nullptr;
+        if (FAILED(uiDevice_->CreateTexture2D(&td, nullptr, &staging)))
+            return nullptr;
+        ui_grid_constants(c, g);
+        ID3D11ShaderResourceView* in[3] = {msScene, coverage, uiBeforeSrv_};
+        run_cs(c, uiAfterCs_, in, uiOutUav_, g.gx, g.gy);
+        c->CopyResource(staging, uiOut_);
+        return staging;
+    }
+    // A grid's read back, never waiting (`wait` only in tests): true with `out` filled (staging released), false while
+    // the GPU isn't done.
+    static bool ui_read(ID3D11DeviceContext* c, ID3D11Texture2D*& staging, uint32_t gx, uint32_t gy,
+                        std::vector<FgenUiSample>& out, bool wait = false, HRESULT* result = nullptr) {
+        if (!staging)
+            return false;
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        const HRESULT hr = c->Map(staging, 0, D3D11_MAP_READ, wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (result)
+            *result = hr;
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+            return false;
+        out.clear();
+        if (SUCCEEDED(hr) && m.pData) {
+            out.reserve(static_cast<size_t>(gx) * gy);
+            for (uint32_t y = 0; y < gy; ++y) {
+                const auto* row = reinterpret_cast<const float*>(static_cast<const uint8_t*>(m.pData) + y * m.RowPitch);
+                for (uint32_t x = 0; x < gx; ++x) {
+                    const float* a = row + 8 * x;
+                    FgenUiSample s;
+                    s.cover = a[0];
+                    s.diff = a[1];
+                    s.mag = a[2];
+                    s.coverFocus = a[4];
+                    s.coverEyeAt = a[5];
+                    out.push_back(s);
+                }
+            }
+            c->Unmap(staging, 0);
+        }
+        drop(staging);
+        return true;
+    }
+
+    void ui_release() {
+        drop(uiVs_);
+        drop(uiComposePs_);
+        drop(uiRaster_);
+        drop(uiCb_);
+        drop(uiBlend_);
+        drop(uiBeforeCs_);
+        drop(uiAfterCs_);
+        drop(uiBeforeUav_);
+        drop(uiBeforeSrv_);
+        drop(uiBefore_);
+        drop(uiOutUav_);
+        drop(uiOut_);
+        uiGridW_ = uiGridH_ = 0;
+        uiDevice_ = nullptr;
+        uiFailed_ = false;
+    }
+
     void release() {
+        ui_release();
         drop(vs_);
         drop(depthPs_);
         drop(lumaPs_);
@@ -350,6 +674,85 @@ void CS(uint3 id : SV_DispatchThreadID) {
         return true;
     }
 
+    // 0.9.8: the grid's textures (the before kept on the GPU, the out copied to staging), made once per grid size.
+    bool ui_grid_textures(uint32_t gx, uint32_t gy) {
+        if (uiBefore_ && uiGridW_ == gx && uiGridH_ == gy)
+            return true;
+        drop(uiBeforeUav_);
+        drop(uiBeforeSrv_);
+        drop(uiBefore_);
+        drop(uiOutUav_);
+        drop(uiOut_);
+        uiGridW_ = uiGridH_ = 0;
+        D3D11_TEXTURE2D_DESC td = {gx, gy, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        bool ok = uiDevice_ && SUCCEEDED(uiDevice_->CreateTexture2D(&td, nullptr, &uiBefore_)) &&
+                  SUCCEEDED(uiDevice_->CreateUnorderedAccessView(uiBefore_, nullptr, &uiBeforeUav_)) &&
+                  SUCCEEDED(uiDevice_->CreateShaderResourceView(uiBefore_, nullptr, &uiBeforeSrv_));
+        td.Width = 2 * gx;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        ok = ok && SUCCEEDED(uiDevice_->CreateTexture2D(&td, nullptr, &uiOut_)) &&
+             SUCCEEDED(uiDevice_->CreateUnorderedAccessView(uiOut_, nullptr, &uiOutUav_));
+        if (!ok) {
+            drop(uiBeforeUav_);
+            drop(uiBeforeSrv_);
+            drop(uiBefore_);
+            drop(uiOutUav_);
+            drop(uiOut_);
+            return false;
+        }
+        uiGridW_ = gx;
+        uiGridH_ = gy;
+        return true;
+    }
+    void ui_grid_constants(ID3D11DeviceContext* c, const UiGrid& g) {
+        struct K {
+            int32_t grid[4];
+            float eye[4], f[4], fv[4];
+        } k = {{static_cast<int32_t>(g.gx), static_cast<int32_t>(g.gy), 0, 0}, {}, {}, {}};
+        std::memcpy(k.eye, g.eye, sizeof(k.eye));
+        std::memcpy(k.f, g.f, sizeof(k.f));
+        std::memcpy(k.fv, g.fv, sizeof(k.fv));
+        c->UpdateSubresource(uiCb_, 0, nullptr, &k, 0, 0);
+    }
+    // A dispatch of `cs` (`gx` x `gy` threads, groups of 8 x 8) with uiCb_ at b0, `in` at t0-t2 and `uav` at u0; the
+    // compute stage's state and the output merger's (unbound for it: a source bound as a target reads as nothing) put
+    // back after.
+    void run_cs(ID3D11DeviceContext* c, ID3D11ComputeShader* cs, ID3D11ShaderResourceView* const (&in)[3],
+                ID3D11UnorderedAccessView* uav, uint32_t gx, uint32_t gy) {
+        ID3D11ComputeShader* oldCs = nullptr;
+        ID3D11ClassInstance* oldInst[16] = {};
+        UINT nInst = 16;
+        c->CSGetShader(&oldCs, oldInst, &nInst);
+        ID3D11Buffer* oldCb = nullptr;
+        c->CSGetConstantBuffers(0, 1, &oldCb);
+        ID3D11ShaderResourceView* oldSrv[3] = {};
+        c->CSGetShaderResources(0, 3, oldSrv);
+        ID3D11UnorderedAccessView* oldUav = nullptr;
+        c->CSGetUnorderedAccessViews(0, 1, &oldUav);
+        Om om;
+        save_om(c, om);
+        c->OMSetRenderTargets(0, nullptr, nullptr);
+        c->CSSetShader(cs, nullptr, 0);
+        c->CSSetConstantBuffers(0, 1, &uiCb_);
+        c->CSSetShaderResources(0, 3, in);
+        c->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+        c->Dispatch((gx + 7) / 8, (gy + 7) / 8, 1);
+        const UINT keep = static_cast<UINT>(-1);
+        c->CSSetUnorderedAccessViews(0, 1, &oldUav, &keep);
+        c->CSSetShaderResources(0, 3, oldSrv);
+        c->CSSetConstantBuffers(0, 1, &oldCb);
+        c->CSSetShader(oldCs, oldInst, nInst);
+        restore_om(c, om);
+        drop(oldCs);
+        for (UINT i = 0; i < nInst && i < 16; ++i)
+            drop(oldInst[i]);
+        drop(oldCb);
+        for (ID3D11ShaderResourceView*& v : oldSrv)
+            drop(v);
+        drop(oldUav);
+    }
+
     struct Saved {
         ID3D11InputLayout* layout = nullptr;
         D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -361,6 +764,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
         ID3D11ClassInstance* inst[5][16] = {};
         UINT nInst[5] = {};
         ID3D11ShaderResourceView* psSrv = nullptr;
+        ID3D11Buffer* psCb = nullptr;  // (0.9.8: the pixel shader's constant buffer 0, the UI mask's compose)
         ID3D11RasterizerState* raster = nullptr;
         D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
         UINT nVps = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -386,6 +790,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
         c->GSGetShader(&s.gs, s.inst[3], &s.nInst[3]);
         c->PSGetShader(&s.ps, s.inst[4], &s.nInst[4]);
         c->PSGetShaderResources(0, 1, &s.psSrv);
+        c->PSGetConstantBuffers(0, 1, &s.psCb);
         c->RSGetState(&s.raster);
         c->RSGetViewports(&s.nVps, s.vps);
         c->RSGetScissorRects(&s.nRects, s.rects);
@@ -407,6 +812,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
         c->RSSetScissorRects(s.nRects, s.rects);
         restore_om(c, s.om);  // (before the resource: a view the game binds as both stays the game's way)
         c->PSSetShaderResources(0, 1, &s.psSrv);
+        c->PSSetConstantBuffers(0, 1, &s.psCb);
         c->OMSetDepthStencilState(s.depth, s.stencilRef);
         c->OMSetBlendState(s.blend, s.factor, s.sampleMask);
         c->SetPredication(s.predicate, s.predicateValue);
@@ -420,6 +826,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
             for (UINT i = 0; i < s.nInst[k] && i < 16; ++i)
                 drop(s.inst[k][i]);
         drop(s.psSrv);
+        drop(s.psCb);
         drop(s.raster);
         drop(s.depth);
         drop(s.blend);
@@ -439,6 +846,22 @@ void CS(uint3 id : SV_DispatchThreadID) {
     ID3D11UnorderedAccessView* outUav_ = nullptr;
     uint32_t outW_ = 0, outH_ = 0;
     bool failed_ = false;
+    // 0.9.8: the UI mask's.
+    ID3D11Device* uiDevice_ = nullptr;  // (not held)
+    ID3D11VertexShader* uiVs_ = nullptr;
+    ID3D11PixelShader* uiComposePs_ = nullptr;
+    ID3D11RasterizerState* uiRaster_ = nullptr;
+    ID3D11Buffer* uiCb_ = nullptr;
+    ID3D11BlendState* uiBlend_ = nullptr;
+    ID3D11ComputeShader* uiBeforeCs_ = nullptr;
+    ID3D11ComputeShader* uiAfterCs_ = nullptr;
+    ID3D11Texture2D* uiBefore_ = nullptr;
+    ID3D11UnorderedAccessView* uiBeforeUav_ = nullptr;
+    ID3D11ShaderResourceView* uiBeforeSrv_ = nullptr;
+    ID3D11Texture2D* uiOut_ = nullptr;
+    ID3D11UnorderedAccessView* uiOutUav_ = nullptr;
+    uint32_t uiGridW_ = 0, uiGridH_ = 0;
+    bool uiFailed_ = false;
 };
 
 }  // namespace acmod

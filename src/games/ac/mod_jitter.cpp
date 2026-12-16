@@ -161,10 +161,15 @@ void W0::jitter_frame_begin(ID3D11DeviceContext* context) {
             std::lock_guard<std::mutex> guard(jitterMutex_);
             copy = jitterSamples_;
         }
-        const uint32_t w = offeredW_.load();
+        const uint32_t w = offeredW_.load(), h = offeredH_.load();
         const double tol = w ? 0.1 / w : 1e-4;  // a twentieth of a pixel's clip shift
-        if (host_ && host_->log)
-            host_->log(SQVFR_LOG_INFO, jitter_text(jitter_judge(copy, tol), kJitterFrames).c_str());
+        const JitterResult r = jitter_judge(copy, tol);
+        if (host_ && host_->log) {
+            host_->log(SQVFR_LOG_INFO, jitter_text(r, kJitterFrames).c_str());
+            // 0.9.8: the window's samples, once, so the log answers the question whatever the summary says.
+            for (const std::string& line : jitter_dump(copy, r, tol, w, h))
+                host_->log(SQVFR_LOG_INFO, line.c_str());
+        }
     }
 }
 

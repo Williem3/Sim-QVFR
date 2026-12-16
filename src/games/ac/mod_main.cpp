@@ -69,7 +69,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.7";
+constexpr const char* kVersion = "0.9.8";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -84,7 +84,7 @@ constexpr const char* kDeveloperKeys[] = {
     "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
     "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
     "ac_without_csp", "ac_fg_probe", "ac_sweep_sizes", "ac_cost_window", "ac_jitter_probe",
-    "ac_stock_plain", "ac_framegen", "ac_fg_box"};
+    "ac_stock_plain", "ac_framegen", "ac_fg_box", "ac_fg_ui_mask"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -189,12 +189,23 @@ public:
     }
     int32_t qvfr_multi_view() override { return w0_.w2_multi_view(); }
     // 0.9.7: frame generation's inputs (ac_framegen; mod_fgen_logic.h): vectors and depth for the eyes and their focus
-    // views, made by the core's helper. No UI mask (mod_fgen.cpp says why).
+    // views, made by the core's helper. 0.9.8: the UI mask once the HUD's draw is being drawn into it (ac_fg_ui_mask).
     SqvfrFramegenCaps framegen_caps() override {
         SqvfrFramegenCaps c = sqvfr::sized<SqvfrFramegenCaps>();
         if (w0_.fgen_caps())
             c.vectors = c.depth = c.focusVectors = 1;
+        if (w0_.fgen_caps() && w0_.fgen_ui_caps())
+            c.uiMask = 1;
         return c;
+    }
+    // 0.9.8: the HUD's coverage for the atlas qvfr_views_atlas_rects just gave (R8, 1 - coverage), or null.
+    void* qvfr_ui_mask() override {
+        void* mask = nullptr;
+        safely(host_, "qvfr_ui_mask", [&] {
+            if (w0Attached_ && w0_.w2_settings().on)
+                mask = w0_.fgen_ui_mask();
+        });
+        return mask;
     }
     bool framegen_view(int32_t view, SqvfrFramegenView& out) override {
         bool ok = false;
@@ -514,8 +525,9 @@ private:
             std::string box;
             const bool boxSet = sqvfr::setting(host_, "ac_fg_box", box);
             bool boxOk = true;
-            w0_.configure_fgen(acmod::fgen_settings(toggle("ac_framegen"), boxSet ? &box : nullptr, &boxOk),
-                               sqvfr::framegen_wanted(host_), sqvfr::vectors_offered(host_));
+            acmod::FgenSettings fs = acmod::fgen_settings(toggle("ac_framegen"), boxSet ? &box : nullptr, &boxOk);
+            fs.uiMask = toggle("ac_fg_ui_mask") != 0;  // (0.9.8: default 1; 0 turns only the UI mask off)
+            w0_.configure_fgen(fs, sqvfr::framegen_wanted(host_), sqvfr::vectors_offered(host_));
             if (!boxOk)
                 log("ac framegen: ac_fg_box=" + box + " isn't six metres 0..10 (left,right,down,up,front,back): the "
                     "default box taken");

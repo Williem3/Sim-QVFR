@@ -170,8 +170,10 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     // 0.9.4, the frame generation probe (ac_fg_probe): its draws after they went on, the game's buffer writes seen.
     const bool fg = w0 && w0->fg_on();
     g_fg.store(fg, std::memory_order_release);
+    // 0.9.8: the UI mask's redraw of the HUD's draw (ac_framegen with ac_fg_ui_mask).
     const bool w4 = w0 && ((w0->w4_settings().on && w0->w2_settings().on) ||
-                           (w0->w5_settings().on && w0->w1_settings().on) || fg || w0->jitter_on());
+                           (w0->w5_settings().on && w0->w1_settings().on) || fg || w0->jitter_on() ||
+                           w0->fgen_ui_wanted());
     g_w4.store(w4, std::memory_order_release);
     o.draw_call_after = probe || w4 ? t_draw_call_after : nullptr;
     o.unmap = probe || fg ? t_unmap : nullptr;

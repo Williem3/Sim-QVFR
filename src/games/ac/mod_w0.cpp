@@ -1168,6 +1168,8 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
     }
     if ((selfCheckPending_ || dustPending_) && !midDone_ && check_ == Check::None)
         mid_check_before(context, entry, drawCount, instances);
+    if (uiLive_)
+        fgen_ui_draw(context);  // (0.9.8: the UI mask: is this the HUD's draw? Before W1 binds its twins)
     const double ms = (timed ? ms_since(start) : 0.0);
     counts_.checkMs += ms;
     sinceSummary_.checkMs += ms;

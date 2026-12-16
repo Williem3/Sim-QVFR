@@ -12,12 +12,21 @@
 // The check (ac_checks 1, the gate's fg-vectors): every kFgenCheckEvery frames outside the cost window, eye 0 asks the
 // helper for the same vectors with the head's motion left in (purpose UPSCALER: the true motion of each texel, what the
 // frame before's picture is fetched through) on two frames in a row; the first keeps the eye's luminance, the second
-// fetches it through the vectors at a grid of texels, read back frames later and judged per class.
+// fetches it through the vectors at a grid of texels, read back frames later and judged per class (0.9.8: only texels
+// moving a pixel or more onto a different luminance, where zero vectors can't fit as well).
+//
+// 0.9.8, the UI mask (ac_fg_ui_mask, default 1 with ac_framegen; mod_fgen_logic.h "the UI mask"): the HUD's draw is
+// recognised by its pixel shader (learned once: the eye's last scene draw whose shader reads a UI target) and drawn again
+// right after the game's own (draw_call_after) into the eye's coverage target of the mod's, for the eye and its focus
+// view; at qvfr_ui_mask the coverages go into one R8 mask laid out as the atlas. Per scene draw: one PSGetShader and a
+// pointer compare; the HUD's draw (one an eye) also has its shader resources and blend and depth states read.
 #include "mod_w0.h"
 
 #include <d3d11.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
 
 #include "mod.hpp"
@@ -47,12 +56,8 @@ uint32_t bits(uint32_t m) {
     return n;
 }
 
-// Why the HUD's coverage isn't handed over (fg-masks, the start line).
-constexpr const char* kFgenUiWhy =
-    "the HUD's coverage isn't read: it needs its draw recognised live among the eye's scene draws (by the UI target it "
-    "reads) and its blend inputs confirmed as coverage before a redraw into a mask (the probe's HUD line now names "
-    "them); "
-    "the HUD moves with the scene behind it";
+constexpr uint32_t kUiScansMax = 8;  // the candidate's draws looked at a frame while the HUD is being learned
+constexpr uint32_t kUiGridX = 48, kUiGridY = 32;
 
 }  // namespace
 
@@ -125,6 +130,7 @@ void W0::fgen_session_start() {
         drop(r.staging);
     fgenFitReads_.clear();
     fgenNoCameraSaid_ = fgenMadeSaid_ = fgenRefusedSaid_ = fgenNoDepthSaid_ = fgenReadFailSaid_ = false;
+    fgen_ui_session_start();
     if (!fgenLive_) {
         if (fgenSettings_.on || fgenWanted_)
             fgen_log(printf_string("ac framegen: off (session %u): %s", sessions_, fgen_off_why().c_str()));
@@ -135,8 +141,11 @@ void W0::fgen_session_start() {
         "cbCamera view +0 projection +64, column-major, forward -1: the census's, confirmed or replaced "
         "by the first read-back's own line), depth sample 0 of the eye's multisampled depth copied by "
         "the mod for each view (the eye's rect and its focus view's in the room, one R32_FLOAT texture of "
-        "the widened target's size), head box %s%s, UI mask off: %s [session %u]",
-        fgen_box_text(fgenSettings_.box).c_str(), fgenSettings_.boxGiven ? " (ac_fg_box)" : " (default)", kFgenUiWhy,
+        "the widened target's size), head box %s%s, %s [session %u]",
+        fgen_box_text(fgenSettings_.box).c_str(), fgenSettings_.boxGiven ? " (ac_fg_box)" : " (default)",
+        fgenSettings_.uiMask ? "UI mask looked for (ac_fg_ui_mask 1): the eye's last scene draw reading a UI target, "
+                               "drawn again into the mod's coverage target"
+                             : "UI mask off (ac_fg_ui_mask 0): the HUD warped with the world behind it",
         sessions_));
     static bool carsSaid = false;
     if (!carsSaid) {
@@ -161,6 +170,7 @@ void W0::fgen_session_end() {
     drop(fgenLumaRtv_);
     drop(fgenLumaSrv_);
     drop(fgenLuma_);
+    fgen_ui_session_end();
     for (int v = 0; v < 4; ++v) {
         fgenOut_[v] = SqvfrVectorsOut();  // (the core's textures: invalid from the session's end)
         fgenMade_[v] = UINT64_MAX;
@@ -181,6 +191,8 @@ void W0::fgen_frame_begin(ID3D11DeviceContext* context) {
         fgen_read_cameras(context);
     if (!fgenFitReads_.empty() && !quiet_)
         fgen_read_checks(context);
+    if (!uiReads_.empty() && !quiet_)
+        fgen_ui_read(context);
 }
 
 // At a scene draw of an eye's pass: its cbCamera (VS slot 0, 320 bytes) copied on the GPU once a frame, at the first.
@@ -374,6 +386,8 @@ bool W0::fgen_make(ID3D11DeviceContext* context, const SqvfrVectorsView& in) {
 
 // An eye's scene is over (its post's first draw): the depth copied, the eye's vectors and its focus view's made.
 void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
+    if (e == 0 || e == 1)
+        fgen_ui_scene_end(e);
     if (!fgenLive_ || e < 0 || e > 1 || !fgenSettled_ || gaveUp_.load())
         return;
     const W2Eye& g = w2Frame_[e];
@@ -466,7 +480,8 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
         std::memcpy(r.geo.box, fgenSettings_.box, sizeof(r.geo.box));
         r.staging = fgenDraw_.fit(
             context, colour, fgenLumaSrv_, static_cast<ID3D11ShaderResourceView*>(fgenCheckOut_.motion),
-            static_cast<ID3D11ShaderResourceView*>(fgenCheckOut_.depth), r.gx, r.gy, r.x0, r.y0, sx, sy, W, H);
+            static_cast<ID3D11ShaderResourceView*>(fgenCheckOut_.depth), r.gx, r.gy, r.x0, r.y0, sx, sy, W, H,
+            uiDrawnFrame_[e] == current_ ? uiCovSrv_[e] : nullptr);  // (0.9.8: texels under the HUD not judged)
         if (r.staging) {
             fgenFitReads_.push_back(r);
             ++fgenGate_.fit.checks;
@@ -550,7 +565,449 @@ void W0::fgen_gate_lines() {
     fgen_log(fgen_gate_vectors(g, pass) + printf_string(" [session %u]", sessions_));
     fgen_log(fgen_gate_vectors_control(g, pass));
     fgen_log(fgen_gate_on(fgenAsks_, g.live, pass));
-    fgen_log(fgen_gate_masks(false, kFgenUiWhy, pass));
+    FgenUiGate ui = uiGate_;
+    ui.on = g.live && fgenSettings_.uiMask;
+    ui.off = !g.live ? g.off : "ac_fg_ui_mask 0 (ini only)";
+    fgen_log(fgen_gate_masks(ui, pass) + printf_string(" [session %u]", sessions_));
+    fgen_log(fgen_gate_masks_control(ui, pass));
+}
+
+// ---- 0.9.8: the UI mask ----
+
+void W0::fgen_ui_session_start() {
+    fgen_ui_session_end();
+    uiLive_ = fgenLive_ && fgenSettings_.uiMask;
+    uiGate_ = FgenUiGate();
+    uiCandidate_ = nullptr;
+    uiLastPs_[0] = uiLastPs_[1] = nullptr;
+    uiScans_ = 0;
+    uiScansFrame_ = UINT64_MAX;
+    uiTexSeen_.clear();
+    uiHudDraw_ = uiGridTaken_ = false;
+    for (int e = 0; e < 2; ++e)
+        uiDrawnFrame_[e] = uiClearedFrame_[e] = UINT64_MAX;
+    uiAtlasAt_ = UINT64_MAX;
+    uiStreak_ = 0;
+    uiOnSaid_ = uiLostSaid_ = uiStateSaid_ = uiFailSaid_ = uiReadFailSaid_ = false;
+}
+
+void W0::fgen_ui_session_end() {
+    // (detach may run off the render thread: references let go, nothing drawn)
+    uiCaps_.store(false);
+    uiLive_ = false;
+    drop(uiPs_);
+    drop(uiTex_);
+    for (int e = 0; e < 2; ++e) {
+        drop(uiCovSrv_[e]);
+        drop(uiCovRtv_[e]);
+        drop(uiCov_[e]);
+    }
+    uiCovW_ = uiCovH_ = 0;
+    drop(uiMaskRtv_);
+    drop(uiMask_);
+    uiMaskW_ = uiMaskH_ = 0;
+    for (FgenUiRead& r : uiReads_)
+        drop(r.staging);
+    uiReads_.clear();
+    fgenDraw_.ui_release();
+}
+
+// Whether the bound pixel shader resources hold the UI target (once learned: that texture; learning: any texture of its
+// kind, fg_ui_target, which is then kept with `ps`).
+bool W0::fgen_ui_reads_target(ID3D11DeviceContext* context, ID3D11PixelShader* ps, bool learn) {
+    ID3D11ShaderResourceView* srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    context->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, srvs);
+    bool found = false;
+    for (ID3D11ShaderResourceView*& v : srvs) {
+        if (v && !found) {
+            ID3D11Resource* res = nullptr;
+            v->GetResource(&res);
+            if (res && uiTex_) {
+                found = res == uiTex_;
+            } else if (res && learn) {
+                if (uiTexSeen_.size() > 4096)
+                    uiTexSeen_.clear();
+                auto it = uiTexSeen_.find(res);
+                D3D11_TEXTURE2D_DESC d = {};
+                bool ui = false;
+                D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+                res->GetType(&dim);
+                if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+                    static_cast<ID3D11Texture2D*>(res)->GetDesc(&d);
+                    ui = it != uiTexSeen_.end()
+                             ? it->second
+                             : fg_ui_target(d.Format, d.SampleDesc.Count, (d.BindFlags & D3D11_BIND_RENDER_TARGET) != 0,
+                                            d.Width, d.Height, offeredW_.load(), offeredH_.load());
+                }
+                uiTexSeen_[res] = ui;
+                if (ui) {
+                    found = true;
+                    uiTex_ = res;
+                    uiTex_->AddRef();
+                    uiTexW_ = d.Width;
+                    uiTexH_ = d.Height;
+                    uiTexFormat_ = d.Format;
+                    uiPs_ = ps;
+                    uiPs_->AddRef();
+                    uiGate_.learned = true;
+                    uiTexSeen_.clear();
+                }
+            }
+            drop(res);
+        }
+        drop(v);
+    }
+    return found;
+}
+
+// At an eye's scene end: until the HUD is known, its last scene draw's pixel shader is the next frames' candidate.
+void W0::fgen_ui_scene_end(int e) {
+    if (uiLive_ && !uiPs_)
+        uiCandidate_ = uiLastPs_[e];
+}
+
+// Before a scene draw (on_draw, before W1 binds its twins): the HUD's draw marked for its redraw. One PSGetShader and a
+// compare per scene draw; the HUD's own draw (and, while learning, at most kUiScansMax of the candidate's a frame) has
+// its shader resources looked at.
+void W0::fgen_ui_draw(ID3D11DeviceContext* context) {
+    uiHudDraw_ = uiGridTaken_ = false;
+    if (!uiLive_ || boundKind_ != BindKind::Scene || tracker_.phase() != Phase::Scene || gaveUp_.load())
+        return;
+    const int e = tracker_.eye();
+    if (e < 0 || e > 1)
+        return;
+    ID3D11PixelShader* ps = nullptr;
+    context->PSGetShader(&ps, nullptr, nullptr);
+    uiLastPs_[e] = ps;
+    bool hud = false;
+    if (ps && uiPs_) {
+        hud = ps == uiPs_ && fgen_ui_reads_target(context, ps, false);
+    } else if (ps && ps == uiCandidate_) {
+        if (uiScansFrame_ != current_) {
+            uiScansFrame_ = current_;
+            uiScans_ = 0;
+        }
+        if (uiScans_ < kUiScansMax) {
+            ++uiScans_;
+            hud = fgen_ui_reads_target(context, ps, true);
+            if (hud && !fgenDraw_.ui_tools(device_)) {
+                uiLive_ = false;
+                hud = false;
+                fgen_log(printf_string("ac framegen (session %u): the UI mask's shaders couldn't be made: no UI mask "
+                                       "this session",
+                                       sessions_));
+            }
+        }
+    }
+    drop(ps);
+    if (!hud)
+        return;
+    // Its states: the alpha its coverage, no depth or stencil test, no UAV (fgen_ui_state_ok).
+    FgenUiState st;
+    {
+        ID3D11BlendState* blend = nullptr;
+        float factor[4] = {};
+        UINT mask = 0;
+        context->OMGetBlendState(&blend, factor, &mask);
+        if (blend) {
+            D3D11_BLEND_DESC bd = {};
+            blend->GetDesc(&bd);
+            st.blendSet = true;
+            st.blendEnable = bd.RenderTarget[0].BlendEnable != FALSE;
+            st.src = bd.RenderTarget[0].SrcBlend;
+            st.dst = bd.RenderTarget[0].DestBlend;
+        }
+        drop(blend);
+        ID3D11DepthStencilState* depth = nullptr;
+        UINT ref = 0;
+        context->OMGetDepthStencilState(&depth, &ref);
+        if (depth) {
+            D3D11_DEPTH_STENCIL_DESC dd = {};
+            depth->GetDesc(&dd);
+            st.depthSet = true;
+            st.depthEnable = dd.DepthEnable != FALSE;
+            st.stencilEnable = dd.StencilEnable != FALSE;
+        }
+        drop(depth);
+        ID3D11UnorderedAccessView* uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+        context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, D3D11_PS_CS_UAV_REGISTER_COUNT, uavs);
+        for (ID3D11UnorderedAccessView*& u : uavs) {
+            st.uav = st.uav || u;
+            drop(u);
+        }
+    }
+    std::string why;
+    if (!fgen_ui_state_ok(st, why)) {
+        if (!uiStateSaid_) {
+            uiStateSaid_ = true;
+            fgen_log(printf_string("ac framegen (session %u, frame %llu): UI mask: the HUD's draw (eye %d) recognised but "
+                                   "not drawn again: %s (said once; its frames count as ui_missed)",
+                                   sessions_, static_cast<unsigned long long>(current_), e, why.c_str()));
+        }
+        return;
+    }
+    uiHudDraw_ = true;
+    // The cross-check's "before": eye 0 on the check frames, outside the cost window, its reads never waited for.
+    if (e != 0 || !settings_.checks || quiet_ || current_ % kFgenCheckEvery != 0 || uiReads_.size() >= kFgenReadsMax ||
+        !fgenDraw_.ui_can_check() || !w2Frame_[e].valid)
+        return;
+    ID3D11ShaderResourceView* scene = w2_scene_view();
+    const W2Eye& g = w2Frame_[e];
+    uiGrid_ = FgenDraw::UiGrid();
+    uiGrid_.gx = kUiGridX;
+    uiGrid_.gy = kUiGridY;
+    const float eye[4] = {0, 0, static_cast<float>(offeredW_.load()), static_cast<float>(offeredH_.load())},
+                f[4] = {g.f.x, g.f.y, g.f.w, g.f.h}, fv[4] = {g.fv.x, g.fv.y, g.fv.w, g.fv.h};
+    std::memcpy(uiGrid_.eye, eye, sizeof(eye));
+    std::memcpy(uiGrid_.f, f, sizeof(f));
+    std::memcpy(uiGrid_.fv, fv, sizeof(fv));
+    uiGridTaken_ = scene && fgenDraw_.ui_grid_before(context, scene, uiGrid_);
+}
+
+bool W0::fgen_ui_targets() {
+    const uint32_t w = sceneWide_.w, h = sceneWide_.h;
+    if (uiCov_[0] && uiCov_[1] && uiCovW_ == w && uiCovH_ == h)
+        return true;
+    const DXGI_FORMAT format = FgenDraw::ui_coverage_format(device_);
+    for (int e = 0; e < 2; ++e) {
+        drop(uiCovSrv_[e]);
+        drop(uiCovRtv_[e]);
+        drop(uiCov_[e]);
+    }
+    uiCovW_ = uiCovH_ = 0;
+    const D3D11_TEXTURE2D_DESC td = {
+        w, h, 1, 1, format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    for (int e = 0; e < 2; ++e)
+        if (!w || !h || FAILED(device_->CreateTexture2D(&td, nullptr, &uiCov_[e])) ||
+            FAILED(device_->CreateRenderTargetView(uiCov_[e], nullptr, &uiCovRtv_[e])) ||
+            FAILED(device_->CreateShaderResourceView(uiCov_[e], nullptr, &uiCovSrv_[e]))) {
+            for (int k = 0; k < 2; ++k) {
+                drop(uiCovSrv_[k]);
+                drop(uiCovRtv_[k]);
+                drop(uiCov_[k]);
+            }
+            return false;
+        }
+    uiCovW_ = w;
+    uiCovH_ = h;
+    return true;
+}
+
+// After the HUD's draw went on (draw_call_after; W1's state already put back): the same call into the eye's coverage,
+// the eye's viewport as the game's, then the focus view's as W5 redraws a scene draw (the viewport mapped onto it, a
+// scissor on it, the pixel-position twin). No draw of the game's is changed or skipped.
+void W0::fgen_ui_redraw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
+    uiHudDraw_ = false;
+    const bool grid = uiGridTaken_;
+    uiGridTaken_ = false;
+    const int e = tracker_.eye();
+    const auto fail = [&](const char* why) {
+        if (!uiFailSaid_) {
+            uiFailSaid_ = true;
+            fgen_log(printf_string("ac framegen (session %u, frame %llu): UI mask: the HUD's draw (eye %d) couldn't be "
+                                   "drawn again: %s (said once; its frames count as ui_missed)",
+                                   sessions_, static_cast<unsigned long long>(current_), e, why));
+        }
+    };
+    if (e < 0 || e > 1)
+        return;
+    if (!call || call->size < offsetof(SqvfrDrawCall, indirectOffset) + sizeof(call->indirectOffset))
+        return fail("the draw's arguments weren't handed over");
+    if (!fgen_ui_targets())
+        return fail("the coverage targets couldn't be made");
+    FgenDraw::UiFocus focus;
+    bool haveFocus = false;
+    if (w2Frame_[e].valid && !w1OffFrame_) {
+        D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+        UINT nv = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        context->RSGetViewports(&nv, vps);
+        const W2Eye& g = w2Frame_[e];
+        const float vp[4] = {vps[0].TopLeftX, vps[0].TopLeftY, vps[0].Width, vps[0].Height};
+        const float from[4] = {g.f.x, g.f.y, g.f.w, g.f.h}, to[4] = {g.fv.x, g.fv.y, g.fv.w, g.fv.h};
+        float v1[4];
+        if (nv == 1 && w5_view1_viewport(vp, from, to, v1)) {
+            long clip[4] = {static_cast<long>(std::floor(g.fv.x)), static_cast<long>(std::floor(g.fv.y)),
+                            static_cast<long>(std::ceil(g.fv.x + g.fv.w)), static_cast<long>(std::ceil(g.fv.y + g.fv.h))};
+            ID3D11RasterizerState* game = nullptr;
+            context->RSGetState(&game);
+            D3D11_RASTERIZER_DESC rd = {};
+            if (game)
+                game->GetDesc(&rd);
+            D3D11_RECT sc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+            UINT ns = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            context->RSGetScissorRects(&ns, sc);
+            bool visible = true;
+            if (rd.ScissorEnable && ns >= 1) {
+                const long r0[4] = {sc[0].left, sc[0].top, sc[0].right, sc[0].bottom};
+                long r1[4] = {};
+                w2_scissor(r0, g.f, g.fv, r1);
+                visible = w5_clip_rect(r1, clip);
+                std::memcpy(clip, r1, sizeof(clip));
+            }
+            focus.raster = w5_scissor_state(game);
+            drop(game);
+            if (visible && focus.raster) {
+                focus.viewport = {v1[0], v1[1], v1[2], v1[3], vps[0].MinDepth, vps[0].MaxDepth};
+                focus.scissor = {clip[0], clip[1], clip[2], clip[3]};
+                ID3D11PixelShader* ps = nullptr;
+                context->PSGetShader(&ps, nullptr, nullptr);
+                if (ps) {
+                    const PsInfo& info = ps_info(ps);
+                    if (info.posTwin && w1Settings_.pixelTwins && w2_buffers()) {
+                        focus.ps = info.posTwin;  // (the focus view's pixels read as the eye pixels they show)
+                        focus.psCb = w2PixelCb_;
+                        focus.psCbSlot = 9;  // (mod_main.cpp's kPixelRemapSlot)
+                    }
+                    drop(ps);
+                }
+                haveFocus = true;
+            }
+        }
+    }
+    w1_views_off(context);  // (NVIDIA's two views may still be on from the doubled draw)
+    const bool clear = uiClearedFrame_[e] != current_;
+    if (!fgenDraw_.ui_redraw(context, *call, uiCovRtv_[e], clear, haveFocus ? &focus : nullptr))
+        return fail("a draw kind that can't be issued again");
+    uiClearedFrame_[e] = current_;
+    uiDrawnFrame_[e] = current_;
+    uiCaps_.store(true);
+    if (!uiOnSaid_) {
+        uiOnSaid_ = true;
+        fgen_log(printf_string(
+            "ac framegen: UI mask on: the HUD draw (the eye's last scene draw, reading the %ux%u UI target, format %u) "
+            "drawn again into the mod's coverage target (%ux%u %s, the room's layout: the eye at 0,0 %ux%u, its focus "
+            "view at %.0f,%.0f %.0fx%.0f%s), cleared to 0, alpha max; 1 - coverage handed over as an R8 mask laid out as "
+            "the atlas [session %u, frame %llu, eye %d]",
+            uiTexW_, uiTexH_, uiTexFormat_, uiCovW_, uiCovH_,
+            FgenDraw::ui_coverage_format(device_) == DXGI_FORMAT_A8_UNORM ? "A8" : "R8G8B8A8", offeredW_.load(),
+            offeredH_.load(), w2Frame_[e].fv.x, w2Frame_[e].fv.y, w2Frame_[e].fv.w, w2Frame_[e].fv.h,
+            haveFocus ? (focus.ps ? ", by its pixel-position twin" : ", by its own pixel shader") : ": NOT drawn this time",
+            sessions_, static_cast<unsigned long long>(current_), e));
+    }
+    if (!grid || e != 0)
+        return;
+    FgenUiRead r;
+    r.staging = fgenDraw_.ui_grid_after(context, w2_scene_view(), uiCovSrv_[e], uiGrid_);
+    r.frame = current_;
+    r.gx = uiGrid_.gx;
+    r.gy = uiGrid_.gy;
+    if (r.staging) {
+        uiReads_.push_back(r);
+        ++uiGate_.t.checks;
+    }
+}
+
+void W0::fgen_ui_read(ID3D11DeviceContext* context) {
+    for (auto it = uiReads_.begin(); it != uiReads_.end();) {
+        if (current_ < it->frame + 2) {
+            ++it;
+            continue;
+        }
+        std::vector<FgenUiSample> samples;
+        HRESULT hr = S_OK;
+        const bool done = FgenDraw::ui_read(context, it->staging, it->gx, it->gy, samples, false, &hr);
+        if (!done && current_ < it->frame + kFgenReadGiveUp) {
+            ++it;
+            continue;
+        }
+        drop(it->staging);
+        if ((!done || samples.empty()) && !uiReadFailSaid_) {
+            uiReadFailSaid_ = true;
+            fgen_log(printf_string("ac framegen (session %u, frame %llu): UI mask: a cross-check's read back of frame "
+                                   "%llu %s (Map 0x%08lx): not judged (said once)",
+                                   sessions_, static_cast<unsigned long long>(current_),
+                                   static_cast<unsigned long long>(it->frame),
+                                   done ? "failed" : "still not done after its frames", static_cast<unsigned long>(hr)));
+        }
+        if (done && !samples.empty()) {
+            ++uiGate_.t.reads;
+            for (const FgenUiSample& x : samples)
+                fgen_ui_add(uiGate_.t, x);
+        }
+        it = uiReads_.erase(it);
+    }
+}
+
+// qvfr_ui_mask, right after w2_atlas on the same thread: each eye's coverage of this frame into the mask's regions of its
+// views (its eye and its focus view), 1 - coverage; an eye whose HUD wasn't drawn this frame left at 1 (no UI), counted.
+void* W0::fgen_ui_mask() {
+    if (!uiLive_ || !uiPs_ || uiAtlasAt_ != current_ || !deferred_ || !w2_on_render_thread())
+        return nullptr;
+    bool have[2];
+    int missing = -1;
+    for (int v = 0; v < 2; ++v) {
+        const int e = uiAtlasEyeOf_[v];
+        have[v] = e >= 0 && e < 2 && uiCovSrv_[e] && uiDrawnFrame_[e] == w2Snap_[e].frame;
+        if (!have[v] && missing < 0)
+            missing = e;
+    }
+    if (have[0] && have[1]) {
+        ++uiGate_.frames;
+        ++uiGate_.made;
+        ++uiStreak_;
+    } else if (uiGate_.made) {  // (until a first whole frame: still learning, an eye may have it a frame early)
+        ++uiGate_.frames;
+        ++uiGate_.missed;
+        if (uiStreak_ && !uiLostSaid_) {
+            uiLostSaid_ = true;
+            fgen_log(printf_string("ac framegen (session %u, frame %llu): UI mask: the HUD draw not recognised in this "
+                                   "frame (eye %d) after %llu frames with it: the mask holds no UI for that eye's views "
+                                   "until it is again (said once; counted as ui_missed)",
+                                   sessions_, static_cast<unsigned long long>(current_), missing,
+                                   static_cast<unsigned long long>(uiStreak_)));
+        }
+        uiStreak_ = 0;
+    }
+    const uint32_t w = uiAtlas_.w, h = uiAtlas_.h;
+    if (!uiMask_ || uiMaskW_ != w || uiMaskH_ != h) {
+        drop(uiMaskRtv_);
+        drop(uiMask_);
+        uiMaskW_ = uiMaskH_ = 0;
+        const D3D11_TEXTURE2D_DESC td = {w,      h, 1, 1, DXGI_FORMAT_R8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        if (!w || !h || FAILED(device_->CreateTexture2D(&td, nullptr, &uiMask_)) ||
+            FAILED(device_->CreateRenderTargetView(uiMask_, nullptr, &uiMaskRtv_))) {
+            drop(uiMaskRtv_);
+            drop(uiMask_);
+            if (!uiFailSaid_) {
+                uiFailSaid_ = true;
+                fgen_log(printf_string("ac framegen (session %u): UI mask: its %ux%u R8 texture couldn't be made: none "
+                                       "handed over",
+                                       sessions_, w, h));
+            }
+            return nullptr;
+        }
+        uiMaskW_ = w;
+        uiMaskH_ = h;
+    }
+    FgenDraw::UiRegion regions[4];
+    const float aw = static_cast<float>(w), ah = static_cast<float>(h);
+    for (int v = 0; v < 2; ++v) {
+        const int e = uiAtlasEyeOf_[v];
+        if (!have[v])
+            continue;
+        const W2Rect& fv = w2Snap_[e].g.fv;
+        const float* ue = uiAtlas_.uv[v];
+        const float* uf = uiAtlas_.uv[v + 2];
+        FgenDraw::UiRegion& re = regions[v];
+        FgenDraw::UiRegion& rf = regions[v + 2];
+        re.coverage = rf.coverage = uiCovSrv_[e];
+        const float de[4] = {ue[0] * aw, ue[1] * ah, ue[2] * aw, ue[3] * ah},
+                    se[4] = {0, 0, static_cast<float>(offeredW_.load()), static_cast<float>(offeredH_.load())},
+                    df[4] = {uf[0] * aw, uf[1] * ah, uf[2] * aw, uf[3] * ah}, sf[4] = {fv.x, fv.y, fv.w, fv.h};
+        std::memcpy(re.dst, de, sizeof(de));
+        std::memcpy(re.src, se, sizeof(se));
+        std::memcpy(rf.dst, df, sizeof(df));
+        std::memcpy(rf.src, sf, sizeof(sf));
+    }
+    ID3D11DeviceContext* d = deferred_;
+    fgenDraw_.ui_compose(d, uiMaskRtv_, regions, 4);
+    ID3D11CommandList* list = nullptr;
+    if (FAILED(d->FinishCommandList(FALSE, &list)) || !list)
+        return nullptr;
+    context_->ExecuteCommandList(list, TRUE);
+    list->Release();
+    return uiMask_;
 }
 
 }  // namespace acmod

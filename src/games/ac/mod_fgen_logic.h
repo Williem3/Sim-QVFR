@@ -36,6 +36,7 @@ struct FgenSettings {
     float box[6] = {kFgenBoxDefault[0], kFgenBoxDefault[1], kFgenBoxDefault[2],
                     kFgenBoxDefault[3], kFgenBoxDefault[4], kFgenBoxDefault[5]};
     bool boxGiven = false;  // ac_fg_box set (and valid)
+    bool uiMask = true;     // 0.9.8: ac_fg_ui_mask (ini only; 0 turns only the UI mask off)
 };
 
 // "left,right,down,up,front,back": six numbers, each 0..10. False: not that (the default stays).
@@ -150,12 +151,15 @@ inline void fgen_post_projection(const float (&abcd)[4], double (&m)[16]) {
 // ---- The fit (the gate's fg-vectors check) ----
 
 // One grid texel's read: this frame's luminance, the frame before's fetched through the vector and at the same texel
-// (the control), the local contrast, the raw depth, the vector, and whether the vector stays on the eye.
+// (the control), the local contrast, the raw depth, the vector, and whether the vector stays on the eye. 0.9.8: the frame
+// before's also fetched 1 pixel off the vector (+x, -x, +y, -y): where the vector lands among its neighbours.
 struct FgenSample {
     float lNow = 0, lVec = 0, lZero = 0, contrast = 0;
     float depth = 0, vx = 0, vy = 0;
     bool inside = false;
     uint32_t px = 0, py = 0;  // the texel (eye pixels)
+    float lNear[4] = {};      // the vector +1 px x, -1 px x, +1 px y, -1 px y (finite only when read)
+    bool nearRead = false;
 };
 
 // What a read needs to class its texels: the eye's size, the projection, the depth terms, the head box.
@@ -201,15 +205,35 @@ inline bool fgen_matches(float now, float other) {
 }
 
 struct FgenFitTally {
-    uint64_t checks = 0, reads = 0, judged = 0, moving = 0;
+    uint64_t checks = 0, reads = 0, judged = 0, moving = 0;  // judged: the contrasted texels on the eye (candidates)
     uint64_t worldJudged = 0, worldFit = 0, worldZeroFit = 0;
     uint64_t cockpitJudged = 0, cockpitFit = 0, cockpitZeroFit = 0;
+    uint64_t worldVecBest = 0, cockpitVecBest = 0, worldNear = 0, cockpitNear = 0;  // 0.9.8: the vector the best fetch
 };
 
-// A texel judged: on the eye through its vector, with contrast enough that a wrong place shows.
+// A candidate: on the eye through its vector, with contrast enough that a wrong place shows.
 inline bool fgen_judged(const FgenSample& s) {
     return s.inside && std::isfinite(s.lNow) && std::isfinite(s.lVec) && std::isfinite(s.lZero) &&
            s.contrast >= kFgenContrastRel * std::max(s.lNow, kFgenTolAbs * 4);
+}
+
+// 0.9.8: the fetch through the vector and the one at the same texel (zero vectors) can't both match this frame: they
+// differ by more than both tolerances together. Flat road and sky moved a pixel fetch the same luminance either way, so
+// there zero vectors "fit" as well as true ones (0.9.7's fg-vectors control saw 87.7 against 90.1); judged only here,
+// exactly one of the two can be right, and the fit says which.
+inline bool fgen_distinct(const FgenSample& s) {
+    const float m = std::max({s.lNow, s.lVec, s.lZero});
+    return std::fabs(s.lVec - s.lZero) > 2 * (kFgenTolRel * m + kFgenTolAbs);
+}
+
+// The vector's own fetch the best (or equal best, within a quarter of the absolute tolerance) of it and the four 1 pixel
+// off it: the vector's error under a pixel.
+inline bool fgen_vector_best(const FgenSample& s) {
+    const float own = std::fabs(s.lVec - s.lNow);
+    for (float n : s.lNear)
+        if (std::isfinite(n) && std::fabs(n - s.lNow) + 0.25f * kFgenTolAbs < own)
+            return false;
+    return true;
 }
 
 inline void fgen_fit_add(FgenFitTally& t, const FgenGeometry& g, const FgenSample& s) {
@@ -219,17 +243,25 @@ inline void fgen_fit_add(FgenFitTally& t, const FgenGeometry& g, const FgenSampl
     if (c == FgenClass::Skip)
         return;
     ++t.judged;
-    if (std::hypot(s.vx, s.vy) >= kFgenMovingPx)
+    const bool moving = std::hypot(s.vx, s.vy) >= kFgenMovingPx;
+    if (moving)
         ++t.moving;
+    if (!moving || !fgen_distinct(s))
+        return;
     const bool fit = fgen_matches(s.lNow, s.lVec), zero = fgen_matches(s.lNow, s.lZero);
+    const bool best = s.nearRead && fgen_vector_best(s);
     if (c == FgenClass::World) {
         ++t.worldJudged;
         t.worldFit += fit;
         t.worldZeroFit += zero;
+        t.worldNear += s.nearRead;
+        t.worldVecBest += best;
     } else {
         ++t.cockpitJudged;
         t.cockpitFit += fit;
         t.cockpitZeroFit += zero;
+        t.cockpitNear += s.nearRead;
+        t.cockpitVecBest += best;
     }
 }
 
@@ -243,7 +275,8 @@ inline constexpr double kFgenFreshPass = 95.0;   // % of frames with all four vi
 inline constexpr double kFgenMovingMin = 10.0;   // % of judged texels moving: below it there's no motion to judge
 inline constexpr uint64_t kFgenWorldMin = 200;   // judged world texels the verdict needs
 inline constexpr uint64_t kFgenCockpitMin = 50;  // ... cockpit texels
-inline constexpr double kFgenControlGap = 15.0;  // the zero vectors' world fit this far below the vectors' at least
+inline constexpr double kFgenControlGap = 40.0;  // the zero vectors' world fit this far below the vectors' at least
+inline constexpr double kFgenControlMax = 25.0;  // ... and at most this (0.9.8: on texels where only one can match)
 inline constexpr double kFgenStaleMax = 5.0;     // % of asked frames answered 0 or not fresh
 
 struct FgenGate {
@@ -284,7 +317,9 @@ inline std::string fgen_gate_vectors(const FgenGate& g, bool& pass) {
                            fgen_moving_text(t).c_str(), kFgenMovingPx));
     else if (g.live) {
         if (t.worldJudged < kFgenWorldMin)
-            fail(printf_string("%llu world texels judged, %llu needed", static_cast<unsigned long long>(t.worldJudged),
+            fail(printf_string("%llu world texels judged (moving 1 pixel or more onto a different luminance), %llu "
+                               "needed",
+                               static_cast<unsigned long long>(t.worldJudged),
                                static_cast<unsigned long long>(kFgenWorldMin)));
         else if (world < kFgenFitPass)
             fail(printf_string("world_fit below %.0f", kFgenFitPass));
@@ -298,30 +333,41 @@ inline std::string fgen_gate_vectors(const FgenGate& g, bool& pass) {
     pass = failed.empty();
     return printf_string(
         "ac gate fg-vectors: world_fit=%.1f cockpit_fit=%.1f fresh=%.1f views=%u refused=%llu "
-        "world_judged=%llu cockpit_judged=%llu %s checks=%llu reads=%llu -> %s",
+        "world_judged=%llu cockpit_judged=%llu %s checks=%llu reads=%llu world_vec_best=%.1f cockpit_vec_best=%.1f "
+        "contrasted=%llu -> %s",
         world, cockpit, fresh, g.views, static_cast<unsigned long long>(g.refused),
         static_cast<unsigned long long>(t.worldJudged), static_cast<unsigned long long>(t.cockpitJudged),
         fgen_moving_text(t).c_str(), static_cast<unsigned long long>(t.checks),
-        static_cast<unsigned long long>(t.reads), pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
+        static_cast<unsigned long long>(t.reads), fgen_pct(t.worldVecBest, t.worldNear),
+        fgen_pct(t.cockpitVecBest, t.cockpitNear), static_cast<unsigned long long>(t.judged),
+        pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
 }
 
-// The control: the same texels with vectors of zero (the frame before's luminance at the same texel). Fails as it must
-// when the vectors clearly beat none on the static world.
+// The control: the same texels with vectors of zero (the frame before's luminance at the same texel). On the texels
+// judged only one of the two fetches can match (fgen_distinct), so zero vectors must come out far below: at most
+// kFgenControlMax and kFgenControlGap under the vectors' world fit.
 inline std::string fgen_gate_vectors_control(const FgenGate& g, bool& failedAsItMust) {
     const FgenFitTally& t = g.fit;
     const double world = fgen_pct(t.worldFit, t.worldJudged), zero = fgen_pct(t.worldZeroFit, t.worldJudged),
                  cockpit = fgen_pct(t.cockpitZeroFit, t.cockpitJudged);
     const bool noMotion = !t.reads || fgen_no_motion(t);
-    failedAsItMust = !noMotion && t.worldJudged >= kFgenWorldMin && zero <= world - kFgenControlGap;
+    failedAsItMust =
+        !noMotion && t.worldJudged >= kFgenWorldMin && zero <= kFgenControlMax && zero <= world - kFgenControlGap;
     return printf_string(
-        "ac gate fg-vectors control: world_fit=%.1f cockpit_fit=%.1f (zero vectors; the vectors' world_fit %.1f) "
-        "world_judged=%llu %s -> %s",
-        zero, cockpit, world, static_cast<unsigned long long>(t.worldJudged), fgen_moving_text(t).c_str(),
+        "ac gate fg-vectors control: world_fit=%.1f cockpit_fit=%.1f (zero vectors; the vectors' world_fit %.1f; fails "
+        "as it must at %.0f or below and %.0f under the vectors') world_judged=%llu %s -> %s",
+        zero, cockpit, world, kFgenControlMax, kFgenControlGap, static_cast<unsigned long long>(t.worldJudged),
+        fgen_moving_text(t).c_str(),
         failedAsItMust ? "FAIL as it must"
         : noMotion ? printf_string("CHECK (no motion to judge: %s%% of judged texels' vectors %.0f pixel or longer)",
                                    fgen_moving_text(t).c_str(), kFgenMovingPx)
                          .c_str()
-                   : "CHECK (zero vectors fit the world about as well: the check can't tell vectors from none)");
+        : t.worldJudged < kFgenWorldMin
+            ? printf_string("CHECK (%llu world texels judged, %llu needed)",
+                            static_cast<unsigned long long>(t.worldJudged),
+                            static_cast<unsigned long long>(kFgenWorldMin))
+                  .c_str()
+            : "CHECK (zero vectors fit the world about as well: the check can't tell vectors from none)");
 }
 
 // Frame generation's asks: frames the core asked for (view 0's asks), those answered fresh for both eyes, and the share
@@ -349,12 +395,153 @@ inline std::string fgen_gate_on(const FgenAsks& a, bool live, bool& pass) {
                          pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
 }
 
-inline std::string fgen_gate_masks(bool ui, const std::string& uiWhy, bool& pass) {
-    pass = true;
-    return printf_string(
-        "ac gate fg-masks: ui=%d reactive=0 glass=0 (%s; reactive and glass masks not built: smoke, "
-        "spray and glass move with the vectors of what is behind them) -> PASS",
-        ui ? 1 : 0, ui ? "the HUD's coverage handed over" : ("no UI mask: " + uiWhy).c_str());
+// ---- 0.9.8: the UI mask (ac_fg_ui_mask, default 1 with ac_framegen) ----
+//
+// The HUD is drawn into each eye by the eye's last scene draw: a quad reading the UI target (3840x2160 R8G8B8A8 in the
+// probe's run), blended SRC_ALPHA / INV_SRC_ALPHA on colour, ONE / ONE MAX on alpha, no depth test. Its pixel shader's
+// alpha is therefore its coverage. The mod draws the same call again with the game's state into a coverage target of its
+// own (A8, the room's layout: the eye at 0,0 and the focus view at its viewport), cleared to 0, alpha MAX, and hands the
+// core 1 - coverage laid out as the atlas (R8: what qvfr_ui_mask asks).
+
+// What a draw recognised as the HUD must be for its redraw to be its coverage: the colour blended by its own alpha (so
+// the alpha is the coverage), no depth or stencil test (the redraw binds no depth), no UAV (a second call would write it
+// twice). D3D11's enum values as numbers (D3D11_BLEND_SRC_ALPHA 5, D3D11_BLEND_INV_SRC_ALPHA 6).
+struct FgenUiState {
+    bool blendSet = false, blendEnable = false;
+    int src = 0, dst = 0;
+    bool depthSet = false, depthEnable = true, stencilEnable = false;
+    bool uav = false;
+};
+inline bool fgen_ui_state_ok(const FgenUiState& s, std::string& why) {
+    if (!s.blendSet || !s.blendEnable || s.src != 5 || s.dst != 6)
+        why = printf_string("its colour isn't blended by its own alpha (blend %s enable=%d src=%d dst=%d; SRC_ALPHA / "
+                            "INV_SRC_ALPHA wanted: its alpha is then its coverage)",
+                            s.blendSet ? "set" : "default", s.blendEnable ? 1 : 0, s.src, s.dst);
+    else if (!s.depthSet || s.depthEnable || s.stencilEnable)
+        why = printf_string("it is depth or stencil tested (depth %s enable=%d stencil=%d; the redraw has no depth)",
+                            s.depthSet ? "set" : "default", s.depthEnable ? 1 : 0, s.stencilEnable ? 1 : 0);
+    else if (s.uav)
+        why = "a UAV is bound to its pixel shader (a second call would write it twice)";
+    else
+        why.clear();
+    return why.empty();
+}
+
+// The cross-check's grid texel (eye 0, check frames): the coverage drawn there, how much the HUD's draw changed the eye's
+// scene colour (sample 0, before and after the game's own draw), and over the focus view: its coverage and the eye's at
+// the same point of the eye.
+struct FgenUiSample {
+    float cover = 0, diff = 0, mag = 0;
+    float coverFocus = 0, coverEyeAt = 0;
+};
+
+inline constexpr float kFgenUiCovered = 0.02f;    // a mask texel taken as UI (5 of 255)
+inline constexpr float kFgenUiChangedAbs = 2e-3f;  // a scene texel the HUD changed: by this much ...
+inline constexpr float kFgenUiChangedRel = 0.01f;  // ... plus this share of its brightness
+
+inline bool fgen_ui_changed(const FgenUiSample& s) {
+    return s.diff > kFgenUiChangedAbs + kFgenUiChangedRel * s.mag;
+}
+
+struct FgenUiTally {
+    uint64_t checks = 0, reads = 0, texels = 0;
+    uint64_t either = 0, both = 0, changed = 0;  // the mask's UI or the picture changed; both; the picture changed
+    uint64_t focusEither = 0, focusBoth = 0;      // the focus view's coverage against the eye's at the same point
+    double coverSum = 0, coverFocusSum = 0;
+};
+
+inline void fgen_ui_add(FgenUiTally& t, const FgenUiSample& s) {
+    if (!std::isfinite(s.cover) || !std::isfinite(s.diff) || !std::isfinite(s.coverFocus))
+        return;
+    ++t.texels;
+    t.coverSum += s.cover;
+    t.coverFocusSum += s.coverFocus;
+    const bool ui = s.cover >= kFgenUiCovered, changed = fgen_ui_changed(s);
+    t.changed += changed;
+    t.either += ui || changed;
+    t.both += ui && changed;
+    const bool f = s.coverFocus >= kFgenUiCovered, e = s.coverEyeAt >= kFgenUiCovered;
+    t.focusEither += f || e;
+    t.focusBoth += f && e;
+}
+
+struct FgenUiGate {
+    bool on = false;       // the mask looked for this session (ac_framegen live and ac_fg_ui_mask 1)
+    std::string off;       // why not
+    bool learned = false;  // the HUD's draw recognised at least once
+    uint64_t frames = 0;   // frames composed once it was (the atlas asked for)
+    uint64_t made = 0;     // ... with both eyes' HUD drawn into the mask
+    uint64_t missed = 0;   // ... with an eye's HUD not recognised (that frame's mask empty for it)
+    FgenUiTally t;
+};
+
+inline constexpr double kFgenUiMissedMax = 5.0;  // % of frames
+inline constexpr double kFgenUiAgreePass = 70.0;
+inline constexpr uint64_t kFgenUiEitherMin = 50;  // grid texels the cross-check needs
+
+inline std::string fgen_ui_numbers(const FgenUiGate& g) {
+    const FgenUiTally& t = g.t;
+    return printf_string("ui=%d ui_frames=%llu ui_missed=%llu ui_cover=%.2f ui_cover_focus=%.2f ui_agree=%.1f "
+                         "ui_focus_agree=%.1f ui_judged=%llu",
+                         g.on ? 1 : 0, static_cast<unsigned long long>(g.made), static_cast<unsigned long long>(g.missed),
+                         t.texels ? 100.0 * t.coverSum / static_cast<double>(t.texels) : 0.0,
+                         t.texels ? 100.0 * t.coverFocusSum / static_cast<double>(t.texels) : 0.0,
+                         fgen_pct(t.both, t.either), fgen_pct(t.focusBoth, t.focusEither),
+                         static_cast<unsigned long long>(t.either));
+}
+
+// ui_agree: of the grid texels where the mask says UI or the HUD's draw changed the eye's picture, the share where both
+// do. ui_focus_agree: of those where the focus view's mask or the eye's mask at the same eye point says UI, both.
+inline std::string fgen_gate_masks(const FgenUiGate& g, bool& pass) {
+    const char* notBuilt = "reactive and glass masks not built: smoke, spray and glass move with the vectors of what is "
+                           "behind them";
+    const FgenUiTally& t = g.t;
+    std::string failed, note;
+    if (!g.on) {
+        note = "no UI mask: " + g.off;
+    } else if (!g.learned) {
+        note = "no HUD drawn this session (none of the eyes' last scene draws read a UI target: the HUD turned off?)";
+    } else {
+        const auto fail = [&](const std::string& why) { failed += (failed.empty() ? "" : "; ") + why; };
+        if (fgen_pct(g.missed, g.frames) > kFgenUiMissedMax)
+            fail(printf_string("the HUD not recognised in %.1f%% of frames (turned off mid-session?)",
+                               fgen_pct(g.missed, g.frames)));
+        if (!t.reads)
+            fail("no cross-check read back");
+        else if (t.either < kFgenUiEitherMin)
+            fail(printf_string("%llu grid texels of UI to cross-check, %llu needed",
+                               static_cast<unsigned long long>(t.either),
+                               static_cast<unsigned long long>(kFgenUiEitherMin)));
+        else {
+            if (fgen_pct(t.both, t.either) < kFgenUiAgreePass)
+                fail(printf_string("ui_agree below %.0f", kFgenUiAgreePass));
+            if (fgen_pct(t.focusBoth, t.focusEither) < kFgenUiAgreePass)
+                fail(printf_string("ui_focus_agree below %.0f", kFgenUiAgreePass));
+        }
+    }
+    pass = failed.empty();
+    return printf_string("ac gate fg-masks: %s reactive=0 glass=0 (%s%s%s) -> %s", fgen_ui_numbers(g).c_str(),
+                         note.c_str(), note.empty() ? "" : "; ", notBuilt,
+                         pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
+}
+
+// The control: the mask taken as empty. Where the HUD changed the picture, an empty mask never agrees.
+inline std::string fgen_gate_masks_control(const FgenUiGate& g, bool& failedAsItMust) {
+    const FgenUiTally& t = g.t;
+    const double mask = fgen_pct(t.both, t.either);
+    failedAsItMust = g.on && g.learned && t.changed >= kFgenUiEitherMin && mask >= kFgenUiAgreePass;
+    return printf_string("ac gate fg-masks control: ui_agree=0.0 (the mask taken as empty; the mask's ui_agree %.1f) "
+                         "changed=%llu -> %s",
+                         mask, static_cast<unsigned long long>(t.changed),
+                         failedAsItMust ? "FAIL as it must"
+                         : !g.on || !g.learned
+                             ? "CHECK (no UI mask this session: nothing to tell an empty one from)"
+                         : t.changed < kFgenUiEitherMin
+                             ? printf_string("CHECK (%llu grid texels the HUD changed, %llu needed)",
+                                             static_cast<unsigned long long>(t.changed),
+                                             static_cast<unsigned long long>(kFgenUiEitherMin))
+                                   .c_str()
+                             : "CHECK (the mask itself doesn't agree with the picture)");
 }
 
 }  // namespace acmod
