@@ -888,6 +888,11 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     o.twinsEarly = st.twinsAfterFirstFrame == 0;
     o.twinThreads = st.twinThreads ? std::min<uint32_t>(st.twinThreads, 8) : 3;
     o.stages = st.stages & (SQVFR_MV12_STAGE_POST | SQVFR_MV12_STAGE_PER_EYE | SQVFR_MV12_STAGE_DLSS);
+    // Core switches, not the mod's (no ABI field): safe validation on unless 0, the fence-free ring on request.
+    if (const wchar_t* ini = host_ini_path(); *ini) {
+        o.validate = GetPrivateProfileIntW(L"experiment", L"ace_multiview_validate", 1, ini) != 0;
+        o.ringByFrames = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ring_by_frames", 0, ini) != 0;
+    }
     return o;
 }
 bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, double& scale, double& scaleY,

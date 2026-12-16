@@ -1120,4 +1120,156 @@ inline std::vector<uint8_t> stream_of_desc(const D3D12_GRAPHICS_PIPELINE_STATE_D
     return out;
 }
 
+// ---- safe validation (ace_multiview_validate): our own copies, resolves and views checked against the real resource
+// desc before they are issued. Without the debug layer an out-of-range copy or view reaches the driver as it is. Each
+// returns nullptr when the call is valid, else why not.
+
+// A texture's mip count as made (MipLevels 0 asks the whole chain).
+inline uint32_t mip_count(const D3D12_RESOURCE_DESC& d) {
+    if (d.MipLevels) return d.MipLevels;
+    uint64_t most = std::max<uint64_t>(d.Width, d.Height);
+    uint32_t n = 1;
+    while (most > 1) most >>= 1, ++n;
+    return n;
+}
+inline uint32_t subresource_count(const D3D12_RESOURCE_DESC& d) {
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 1;
+    const uint32_t layers = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : d.DepthOrArraySize;
+    return mip_count(d) * layers * (planar_format(d.Format) ? 2u : 1u);
+}
+// Subresource `sub`'s size (its mip's).
+inline void subresource_size(const D3D12_RESOURCE_DESC& d, uint32_t sub, uint64_t& w, uint32_t& h) {
+    const uint32_t mip = sub % mip_count(d);
+    w = std::max<uint64_t>(1, d.Width >> mip);
+    h = std::max<uint32_t>(1, d.Height >> mip);
+}
+
+// A texture-to-texture CopyTextureRegion (both SUBRESOURCE_INDEX).
+inline const char* copy_fault(const D3D12_RESOURCE_DESC& dst, uint32_t dstSub, uint32_t x, uint32_t y, uint32_t z,
+                              const D3D12_RESOURCE_DESC& src, uint32_t srcSub, const D3D12_BOX* box) {
+    if (dst.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+        return "not two 2D textures";
+    if (dstSub >= subresource_count(dst)) return "the destination subresource is past the texture's";
+    if (srcSub >= subresource_count(src)) return "the source subresource is past the texture's";
+    if (dst.SampleDesc.Count != src.SampleDesc.Count) return "sample counts differ";
+    if (!copy_compatible(dst.Format, src.Format)) return "formats that don't copy into each other";
+    uint64_t sw, dw;
+    uint32_t sh, dh;
+    subresource_size(src, srcSub, sw, sh);
+    subresource_size(dst, dstSub, dw, dh);
+    const uint64_t l = box ? box->left : 0, r = box ? box->right : sw;
+    const uint32_t t = box ? box->top : 0, b = box ? box->bottom : sh;
+    if (box && (box->front != 0 || box->back != 1)) return "a box that isn't one layer deep";
+    if (l >= r || t >= b) return "an empty box";
+    if (r > sw || b > sh) return "the box is past the source subresource";
+    if (z != 0) return "a destination z past 0";
+    if (x + (r - l) > dw || y + (b - t) > dh) return "the copy is past the destination subresource";
+    const bool whole = l == 0 && t == 0 && r == sw && b == sh && x == 0 && y == 0 && sw == dw && sh == dh;
+    const bool depth = ((dst.Flags | src.Flags) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+    if ((depth || src.SampleDesc.Count > 1) && !whole) return "part of a depth or multisampled subresource";
+    return nullptr;
+}
+// A texture subresource into a buffer's placed footprint (the slice probe's copies).
+inline const char* footprint_fault(const D3D12_RESOURCE_DESC& buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp,
+                                   uint32_t x, uint32_t y, const D3D12_RESOURCE_DESC& src, uint32_t srcSub,
+                                   const D3D12_BOX* box) {
+    if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return "a footprint in something not a buffer";
+    if (src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || src.SampleDesc.Count != 1)
+        return "a source that isn't a single-sample 2D texture";
+    if (srcSub >= subresource_count(src)) return "the source subresource is past the texture's";
+    if (!copy_compatible(fp.Footprint.Format, src.Format)) return "a footprint format the source doesn't copy into";
+    uint64_t sw;
+    uint32_t sh;
+    subresource_size(src, srcSub, sw, sh);
+    const uint64_t l = box ? box->left : 0, r = box ? box->right : sw;
+    const uint32_t t = box ? box->top : 0, b = box ? box->bottom : sh;
+    if (l >= r || t >= b) return "an empty box";
+    if (r > sw || b > sh) return "the box is past the source subresource";
+    if (x + (r - l) > fp.Footprint.Width || y + (b - t) > fp.Footprint.Height) return "the copy is past the footprint";
+    if (fp.Offset + static_cast<uint64_t>(fp.Footprint.RowPitch) * fp.Footprint.Height > buffer.Width)
+        return "the footprint is past the buffer";
+    return nullptr;
+}
+inline const char* resolve_fault(const D3D12_RESOURCE_DESC& dst, uint32_t dstSub, const D3D12_RESOURCE_DESC& src,
+                                 uint32_t srcSub, DXGI_FORMAT f) {
+    if (dst.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+        return "not two 2D textures";
+    if (dstSub >= subresource_count(dst)) return "the destination subresource is past the texture's";
+    if (srcSub >= subresource_count(src)) return "the source subresource is past the texture's";
+    if (dst.SampleDesc.Count != 1 || src.SampleDesc.Count < 2) return "not a multisampled source into a single one";
+    uint64_t sw, dw;
+    uint32_t sh, dh;
+    subresource_size(src, srcSub, sw, sh);
+    subresource_size(dst, dstSub, dw, dh);
+    if (sw != dw || sh != dh) return "subresources of different sizes";
+    if (!copy_compatible(f, src.Format) || !copy_compatible(f, dst.Format)) return "a format of another family";
+    return nullptr;
+}
+// A shader resource view of `res` (null: a null descriptor, always valid).
+inline const char* srv_fault(const D3D12_RESOURCE_DESC* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* v, bool typeless) {
+    if (!res) return nullptr;
+    if (res->Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) return "a texture made without shader reads";
+    if (!v) return typeless ? "a default view of a typeless texture" : nullptr;
+    const uint32_t mips = mip_count(*res), layers = res->DepthOrArraySize;
+    const bool tex2d = res->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    auto mipsFault = [&](UINT most, UINT n) -> const char* {
+        if (most >= mips) return "its first mip is past the texture's";
+        if (n != UINT(-1) && (n == 0 || most + n > mips)) return "its mips are past the texture's";
+        return nullptr;
+    };
+    switch (v->ViewDimension) {
+        case D3D12_SRV_DIMENSION_TEXTURE2D:
+            if (!tex2d || res->SampleDesc.Count != 1) return "a 2D view of a texture that isn't a single-sample 2D one";
+            return mipsFault(v->Texture2D.MostDetailedMip, v->Texture2D.MipLevels);
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+            if (!tex2d || res->SampleDesc.Count != 1) return "a 2D view of a texture that isn't a single-sample 2D one";
+            if (!v->Texture2DArray.ArraySize ||
+                v->Texture2DArray.FirstArraySlice + v->Texture2DArray.ArraySize > layers)
+                return "its slices are past the texture's";
+            return mipsFault(v->Texture2DArray.MostDetailedMip, v->Texture2DArray.MipLevels);
+        case D3D12_SRV_DIMENSION_TEXTURE2DMS:
+            if (!tex2d || res->SampleDesc.Count < 2) return "a multisampled view of a texture that isn't";
+            return nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
+            if (!tex2d || res->SampleDesc.Count < 2) return "a multisampled view of a texture that isn't";
+            if (!v->Texture2DMSArray.ArraySize ||
+                v->Texture2DMSArray.FirstArraySlice + v->Texture2DMSArray.ArraySize > layers)
+                return "its slices are past the texture's";
+            return nullptr;
+        case D3D12_SRV_DIMENSION_BUFFER:
+            return res->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? nullptr : "a buffer view of a texture";
+        default:
+            return nullptr;  // (other kinds: never made of the textures we touch)
+    }
+}
+inline const char* uav_fault(const D3D12_RESOURCE_DESC* res, const D3D12_UNORDERED_ACCESS_VIEW_DESC* v, bool typeless) {
+    if (!res) return nullptr;
+    if (!(res->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return "a texture made without UAV access";
+    if (!v) return typeless ? "a default view of a typeless texture" : nullptr;
+    const uint32_t mips = mip_count(*res), layers = res->DepthOrArraySize;
+    const bool tex2d = res->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && res->SampleDesc.Count == 1;
+    switch (v->ViewDimension) {
+        case D3D12_UAV_DIMENSION_TEXTURE2D:
+            if (!tex2d) return "a 2D view of a texture that isn't a single-sample 2D one";
+            return v->Texture2D.MipSlice < mips ? nullptr : "its mip is past the texture's";
+        case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+            if (!tex2d) return "a 2D view of a texture that isn't a single-sample 2D one";
+            if (v->Texture2DArray.MipSlice >= mips) return "its mip is past the texture's";
+            if (!v->Texture2DArray.ArraySize ||
+                v->Texture2DArray.FirstArraySlice + v->Texture2DArray.ArraySize > layers)
+                return "its slices are past the texture's";
+            return nullptr;
+        case D3D12_UAV_DIMENSION_BUFFER:
+            return res->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? nullptr : "a buffer view of a texture";
+        default:
+            return nullptr;
+    }
+}
+// A transition of one subresource (or all).
+inline const char* barrier_fault(const D3D12_RESOURCE_DESC& d, uint32_t sub) {
+    return sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || sub < subresource_count(d)
+               ? nullptr
+               : "a transition of a subresource past the texture's";
+}
+
 }  // namespace simqvfr::mv12

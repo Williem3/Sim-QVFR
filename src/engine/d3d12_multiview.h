@@ -66,6 +66,12 @@ struct Options {
     uint32_t twinThreads = 3;
     // F1b's stages (kStagePost, kStagePerEye, kStageDlss; d3d12_multiview_logic.h), each a mod's opt-in: none, F1a.
     uint32_t stages = 0;
+    // Safe validation ([experiment] ace_multiview_validate, on by default): each copy, resolve, view and barrier of
+    // ours checked against the resource's real desc first; one that is past it is refused (not issued), logged once a
+    // site. ringByFrames ([experiment] ace_multiview_ring_by_frames): our heap-tail slots freed by frames counted
+    // (kRingFrames after their submission) instead of a fence of ours signalled on the game's queues.
+    bool validate = true;
+    bool ringByFrames = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -131,6 +137,9 @@ int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput,
 // Stage 1 on any adapter (the tests on WARP; else NVIDIA only until its slice-1 views are proven elsewhere).
 void post_any_adapter(bool any);
 bool post_on();  // stage 1 not held off (the adapter, a failed slice probe)
+// Safe validation (Options::validate): our calls checked and refused so far; set_validate for the tests.
+void validate_counts(uint64_t& checked, uint64_t& refusedCalls);
+void set_validate(bool on);
 // The slice probes read so far and the last one's counts (words of slice 0 our dispatch changed, of slice 1 that differ
 // from slice 0); probe_now: the next doubled dispatch probed (the tests).
 void probe_last(uint32_t& done, uint32_t& slice0Changed, uint32_t& slice1Differs);

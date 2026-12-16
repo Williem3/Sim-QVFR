@@ -803,14 +803,93 @@ int wrong_focus_pixels(const std::vector<float>& px, const mv::Geometry& g) {
     return wrong;
 }
 
+// Safe validation's checks (d3d12_multiview_logic.h): run 7's hand-back into a room texture of ACE's size, with the
+// slice-1 index right and as a whole mip chain with the mips taken as 1 would make it.
+void validate_logic_checks() {
+    D3D12_RESOURCE_DESC room{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                             0,
+                             4152,
+                             1667,
+                             2,
+                             1,
+                             DXGI_FORMAT_R11G11B10_FLOAT,
+                             {1, 0},
+                             D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC ours = room;
+    ours.Width = 1312;
+    ours.Height = 916;
+    ours.DepthOrArraySize = 1;
+    ours.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const D3D12_BOX box{0, 0, 0, 1312, 916, 1};
+    const bool oneMip = !mv::copy_fault(room, mv::subresource(0, 1, 0, 1, 2), 1312, 0, 0, ours, 0, &box);
+    D3D12_RESOURCE_DESC chain = room;
+    chain.MipLevels = 0;
+    const uint32_t mips = mv::mip_count(chain);
+    const bool chainRight = !mv::copy_fault(chain, mv::subresource(0, 1, 0, mips, 2), 1312, 0, 0, ours, 0, &box);
+    const char* chainOld = mv::copy_fault(chain, 1, 1312, 0, 0, ours, 0, &box);
+    // Views: slice 1 of two; past it; a UAV of a texture without UAV access; a mip past the chain.
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = room.Format;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    sv.Texture2DArray = {0, 1, 1, 1, 0, 0.0f};
+    const bool srvRight = !mv::srv_fault(&room, &sv, false);
+    sv.Texture2DArray.FirstArraySlice = 2;
+    const bool srvPast = mv::srv_fault(&room, &sv, false) != nullptr;
+    sv.Texture2DArray = {1, 1, 1, 1, 0, 0.0f};
+    const bool srvMip = mv::srv_fault(&room, &sv, false) != nullptr;  // (one mip only)
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = room.Format;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    uv.Texture2DArray = {0, 1, 1, 0};
+    const bool uavRight = !mv::uav_fault(&room, &uv, false);
+    const bool uavNoFlag = mv::uav_fault(&ours, nullptr, false) != nullptr;
+    // A probe footprint one row short of its buffer; a resolve of different sizes; a transition past the texture.
+    D3D12_RESOURCE_DESC buffer{D3D12_RESOURCE_DIMENSION_BUFFER,
+                               0,
+                               2624u * 4 * 916,
+                               1,
+                               1,
+                               1,
+                               DXGI_FORMAT_UNKNOWN,
+                               {1, 0},
+                               D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                               D3D12_RESOURCE_FLAG_NONE};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{0, {DXGI_FORMAT_R11G11B10_FLOAT, 2624, 916, 1, 2624 * 4 + 256}};
+    const D3D12_BOX pbox{0, 0, 0, 2624, 916, 1};
+    const bool footShort = mv::footprint_fault(buffer, fp, 0, 0, room, 1, &pbox) != nullptr;
+    buffer.Width = static_cast<UINT64>(fp.Footprint.RowPitch) * 916;
+    const bool footRight = !mv::footprint_fault(buffer, fp, 0, 0, room, 1, &pbox);
+    D3D12_RESOURCE_DESC ms = room;
+    ms.SampleDesc.Count = 4;
+    const bool resolveRight = !mv::resolve_fault(room, 1, ms, 1, room.Format);
+    const bool resolveSize = mv::resolve_fault(ours, 0, ms, 1, room.Format) != nullptr;
+    const bool barrierPast = mv::barrier_fault(room, 2) != nullptr && !mv::barrier_fault(room, 1);
+    const bool ok = oneMip && chainRight && mips == 13 && srvRight && srvPast && srvMip && uavRight && uavNoFlag &&
+                    footShort && footRight && resolveRight && resolveSize && barrierPast;
+    std::printf(
+        "d3d12 multiview gate F1b validate logic: one_mip=%d chain_mips=%u chain_right=%d srv=%d/%d/%d uav=%d/%d "
+        "footprint=%d/%d resolve=%d/%d barrier=%d -> %s\n",
+        oneMip, mips, chainRight, srvRight, srvPast, srvMip, uavRight, uavNoFlag, footShort, footRight, resolveRight,
+        resolveSize, barrierPast, ok ? "PASS" : "CHECK (see the FAIL lines)");
+    check(ok, "validate: copies, views, footprints, resolves and transitions checked against the desc");
+    std::printf("d3d12 multiview gate F1b validate logic control: a whole chain at index 1 -> %s (%s)\n",
+                chainOld ? "FAIL as it must" : "CHECK (passed)", chainOld ? chainOld : "-");
+    check(chainOld != nullptr, "validate: control, a whole mip chain's slice 1 at index 1 is past mip 1");
+}
+
 bool service_checks() {
     // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
     // below is validated; the twins' cache a folder of this test's own, emptied first.
     ComPtr<ID3D12Debug> debugLayer;
     const bool layer = SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugLayer)));
-    if (layer)
+    if (layer) {
         debugLayer->EnableDebugLayer();
-    else
+        // GPU-based validation too (as d3d12_debug=2 does in a run): our copies and views checked on the GPU.
+        ComPtr<ID3D12Debug1> gbv;
+        if (SUCCEEDED(debugLayer.As(&gbv))) gbv->SetEnableGPUBasedValidation(TRUE);
+        std::printf("note GPU-based validation %s\n", gbv ? "on" : "not available");
+    } else
         std::puts("note no D3D12 debug layer (Graphics Tools): the error checks below see nothing");
     const std::wstring cache = temp_path(L"mv12-twin-cache");
     std::error_code ec;
@@ -2613,6 +2692,116 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             std::printf("d3d12 multiview gate F1b dlss control: stage off, source and hand-back refused=%d -> %s\n",
                         offRefused ? 1 : 0, offRefused ? "FAIL as it must" : "CHECK (the control was served)");
             check(offRefused, "dlss: control, the stage off serves no source and no hand-back");
+            // A room texture made with its whole mip chain (MipLevels 0): slice 1's mip 0 is subresource `mips`, not
+            // 1. A hand-back into it lands there whole (with the mips taken as 1 it went into mip 1 of slice 0, past
+            // that mip's size: an out-of-bounds copy the driver takes as it is without the debug layer).
+            {
+                mv::set_stages(mv::kStagePost | mv::kStageDlss, true);
+                D3D12_RESOURCE_DESC md = colour->GetDesc();
+                md.MipLevels = 0;
+                md.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                const uint64_t rooms0 = mv::count(mv::kRoomTextures), handsM0 = mv::count(mv::kHandBacks);
+                ComPtr<ID3D12Resource> mipped, outT;
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md,
+                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                  IID_PPV_ARGS(&mipped));
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                  nullptr, IID_PPV_ARGS(&outT));
+                const UINT mips = mv::mip_count(md), slice1 = mv::subresource(0, 1, 0, mips, 2);
+                uint64_t checked0 = 0, refused0 = 0, checked1 = 0, refused1 = 0;
+                mv::validate_counts(checked0, refused0);
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), nullptr);
+                const int handed = mv::focus_hand_back(r.list.Get(), mipped.Get(), 1, upscaled.Get(),
+                                                       D3D12_RESOURCE_STATE_COPY_SOURCE);
+                r.list->Close();
+                {
+                    ID3D12CommandList* lists[] = {r.list.Get()};
+                    r.queue->ExecuteCommandLists(1, lists);
+                    r.wait();
+                }
+                mv::validate_counts(checked1, refused1);
+                const std::vector<float> mipPx =
+                    read_slice(r, mipped.Get(), slice1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                const int mipWrong = rect_is(mipPx, 1, 0.75f);
+                const int mipErrors = errors("dlss hand-back into a mipped room");
+                const bool mipOk = mipped && mv::count(mv::kRoomTextures) == rooms0 + 1 && handed == 1 &&
+                                   mv::count(mv::kHandBacks) == handsM0 + 1 && mipWrong == 0 && mipErrors == 0 &&
+                                   refused1 == refused0 && checked1 > checked0;
+                std::printf(
+                    "d3d12 multiview gate F1b validate mips: room_mips=%u slice1_sub=%u handed=%d focus_wrong=%d "
+                    "debug_errors=%d checked=%llu refused=%llu -> %s\n",
+                    mips, slice1, handed, mipWrong, mipErrors, static_cast<unsigned long long>(checked1 - checked0),
+                    static_cast<unsigned long long>(refused1 - refused0),
+                    mipOk ? "PASS" : "CHECK (see the FAIL lines)");
+                check(mipOk,
+                      "validate: a hand-back into a room texture made with its whole mip chain lands in slice "
+                      "1's mip 0, no debug layer error, nothing refused");
+                // Control: the index the mips taken as 1 gave (a bare 1: mip 1 of slice 0, half the size) is past
+                // that mip for a focus view as large as the eye (the density cap) at eye 1's place.
+                D3D12_RESOURCE_DESC wide = md;
+                wide.DepthOrArraySize = 2;
+                const D3D12_RESOURCE_DESC ud = perView->GetDesc();
+                const D3D12_BOX ubox{0, 0, 0, kEye, kEye, 1};
+                const char* oldWhy = slice1 != 1 && !mv::copy_fault(wide, slice1, kEye, 0, 0, ud, 0, &ubox)
+                                         ? mv::copy_fault(wide, 1, kEye, 0, 0, ud, 0, &ubox)
+                                         : nullptr;
+                std::printf("d3d12 multiview gate F1b validate mips control: the old index 1 -> %s (%s)\n",
+                            oldWhy ? "FAIL as it must" : "CHECK (the old index passed)", oldWhy ? oldWhy : "-");
+                check(oldWhy != nullptr, "validate: control, the old slice-1 index of a mipped room is refused");
+                // A focus copy whose rect is past the room: refused by the validation (nothing reaches D3D12), and
+                // with it off the debug layer sees the same call (the control).
+                auto copyPast = [&](bool validateOn, int& got, int& layerErrors, uint64_t& refusedNow) {
+                    mv::set_validate(validateOn);
+                    uint64_t c0 = 0, f0 = 0, c1 = 0, f1 = 0;
+                    mv::validate_counts(c0, f0);
+                    // (a list of its own: unvalidated, the debug layer fails its Close, and it is never run)
+                    ComPtr<ID3D12CommandAllocator> a2;
+                    ComPtr<ID3D12GraphicsCommandList> l2;
+                    r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a2));
+                    r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a2.Get(), nullptr,
+                                                IID_PPV_ARGS(&l2));
+                    D3D12_RESOURCE_BARRIER mb{};
+                    mb.Transition = {mipped.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                     D3D12_RESOURCE_STATE_COPY_SOURCE};
+                    l2->ResourceBarrier(1, &mb);
+                    mv::FocusSource past;
+                    got = -1;
+                    if (mv::focus_source(l2.Get(), mipped.Get(), past) && past.stateFrom == 1) {
+                        past.rect[1][0] = kAtlasW;  // (past the room's width)
+                        got = mv::focus_copy(l2.Get(), past, 1, outT.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+                    }
+                    std::swap(mb.Transition.StateBefore, mb.Transition.StateAfter);
+                    l2->ResourceBarrier(1, &mb);
+                    if (SUCCEEDED(l2->Close()) && validateOn) {
+                        ID3D12CommandList* lists[] = {l2.Get()};
+                        r.queue->ExecuteCommandLists(1, lists);
+                        r.wait();
+                    }
+                    mv::validate_counts(c1, f1);
+                    refusedNow = f1 - f0;
+                    layerErrors =
+                        errors(validateOn ? "a focus copy past the room, validated" : "the same, unvalidated");
+                    mv::set_validate(true);
+                };
+                int gotOn = 0, gotOff = 0, errOn = 0, errOff = 0;
+                uint64_t refOn = 0, refOff = 0;
+                copyPast(true, gotOn, errOn, refOn);
+                if (iq) copyPast(false, gotOff, errOff, refOff);  // (never an invalid copy run without the layer)
+                const bool pastOk = gotOn == 0 && refOn == 1 && errOn == 0;
+                std::printf("d3d12 multiview gate F1b validate refuse: copied=%d refused=%llu debug_errors=%d -> %s\n",
+                            gotOn, static_cast<unsigned long long>(refOn), errOn,
+                            pastOk ? "PASS" : "CHECK (see the FAIL lines)");
+                check(pastOk, "validate: a focus copy past the room refused, nothing reaches D3D12");
+                const bool controlFails = !iq || (gotOff == 1 && refOff == 0 && errOff > 0);
+                std::printf(
+                    "d3d12 multiview gate F1b validate refuse control: validation off, copied=%d debug_errors=%d -> "
+                    "%s\n",
+                    gotOff, errOff, controlFails ? "FAIL as it must" : "CHECK (the control was served)");
+                check(controlFails,
+                      "validate: control, the same copy unvalidated reaches D3D12 (the debug layer errs)");
+                mv::set_stages(mv::kStagePost, true);
+            }
         }
         // A live resize of a veil: the game releases it and makes it again at a quarter (possibly at the same
         // address); ours for the old one retired with it, a new one made at the new size, the doubled draw still right.
@@ -2920,6 +3109,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     logic_checks();
     post_logic_checks();
     dlss_logic_checks();
+    validate_logic_checks();
     placement_checks();
     root_checks();
     if (!dxil::dxc_load().compiler) {
@@ -2928,5 +3118,9 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     }
     signature_checks();
     service_checks();
-    return test_result();
+    const int result = test_result();
+    // With GPU-based validation on, the process's static teardown faults after every check has passed (the service's
+    // device and queues released after the debug layer's own teardown); skipped, the result as it is.
+    std::fflush(stdout);
+    std::quick_exit(result);
 }

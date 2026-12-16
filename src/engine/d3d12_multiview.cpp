@@ -706,6 +706,121 @@ D3D12_RESOURCE_DESC real_desc(ID3D12Resource* r) {
     return d;
 }
 
+// ---- safe validation (Options::validate): each copy, resolve, view and barrier of ours checked against the real desc
+// before it is issued; one past the resource is refused and logged once per site (the debug layer isn't there in a
+// player's run, and the driver takes such a call as it is). ----
+
+enum Site {
+    kSiteSliceCopy,     // copyRegionHook: the game's copy between room textures made for slice 1
+    kSiteSliceResolve,  // resolveHook: ... its resolve
+    kSiteNarrowCopy,    // copyResourceHook: CopyResource between a room texture and another, per mip of slice 0
+    kSiteDebugCopy,     // debug_copy: slice 1's focus views into our raw copy (copy or resolve)
+    kSiteVeil,          // resample_veil: its SRV / UAV of the veil and ours, its barriers
+    kSiteRemake,        // remake_descriptor: a view of the game's remade in our heap tail
+    kSiteHandBack,      // write_focus: our upscaled focus view into slice 1
+    kSiteHandTexture,   // hand_texture: ours into the texture standing for the game's output
+    kSiteProbe,         // probe_before / probe_after: slice copies into our buffers
+    kSiteFocusCopy,     // focus_copy: a focus view out of slice 1 (through our depth stage)
+    kSiteMirror,        // barrierHook: a transition mirrored to slice 1
+    kSites
+};
+const char* const kSiteNames[kSites] = {
+    "slice copy", "slice resolve",     "narrowed CopyResource", "debug copy", "veil resample",   "remade view",
+    "hand-back",  "hand-back texture", "slice probe",           "focus copy", "mirrored barrier"};
+std::atomic<bool> siteSaid[kSites] = {};
+std::atomic<uint64_t> validateTicks{0}, validated{0}, validateRefused{0};  // (not mv12::Count: the ABI mirrors it)
+bool is_typeless(DXGI_FORMAT f);
+
+struct ValidateClock {  // (its cost, logged each second)
+    int64_t t0 = ticks();
+    ~ValidateClock() { validateTicks.fetch_add(static_cast<uint64_t>(ticks() - t0), std::memory_order_relaxed); }
+};
+bool refused(Site site, const char* why, const char* what) {
+    validated.fetch_add(1, std::memory_order_relaxed);
+    if (!why) return false;
+    validateRefused.fetch_add(1, std::memory_order_relaxed);
+    if (!siteSaid[site].exchange(true))
+        logf("d3d12 multiview: validate: %s refused (%s): %s; not issued (later refusals here counted, not logged)",
+             kSiteNames[site], why, what);
+    return true;
+}
+std::string desc_text(ID3D12Resource* r, const D3D12_RESOURCE_DESC& d, UINT sub) {
+    char t[192];
+    std::snprintf(t, sizeof(t), "%p %llux%u x%u fmt %d %u mip(s) %u sample(s) flags 0x%x sub %u", static_cast<void*>(r),
+                  static_cast<unsigned long long>(d.Width), d.Height, d.DepthOrArraySize, static_cast<int>(d.Format),
+                  d.MipLevels, d.SampleDesc.Count, static_cast<unsigned>(d.Flags), sub);
+    return t;
+}
+// True: the copy may be issued (or validation is off).
+bool safe_copy(Site site, const D3D12_TEXTURE_COPY_LOCATION& dst, UINT x, UINT y, UINT z,
+               const D3D12_TEXTURE_COPY_LOCATION& src, const D3D12_BOX* box) {
+    if (!opts.validate) return true;
+    ValidateClock clock;
+    if (!dst.pResource || !src.pResource || src.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+        return !refused(site, "a copy without both resources, or from a footprint", "-");
+    const D3D12_RESOURCE_DESC dd = real_desc(dst.pResource), sd = real_desc(src.pResource);
+    const char* why = dst.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+                          ? copy_fault(dd, dst.SubresourceIndex, x, y, z, sd, src.SubresourceIndex, box)
+                          : footprint_fault(dd, dst.PlacedFootprint, x, y, sd, src.SubresourceIndex, box);
+    if (!why) return !refused(site, nullptr, nullptr);
+    char what[640];
+    std::snprintf(
+        what, sizeof(what), "from %s box %s into %s at %u,%u",
+        desc_text(src.pResource, sd, src.SubresourceIndex).c_str(),
+        box ? (std::to_string(box->left) + "," + std::to_string(box->top) + "-" + std::to_string(box->right) + "," +
+               std::to_string(box->bottom))
+                  .c_str()
+            : "whole",
+        desc_text(dst.pResource, dd, dst.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? dst.SubresourceIndex : 0)
+            .c_str(),
+        x, y);
+    return !refused(site, why, what);
+}
+bool safe_resolve(Site site, ID3D12Resource* dst, UINT dstSub, ID3D12Resource* src, UINT srcSub, DXGI_FORMAT f) {
+    if (!opts.validate) return true;
+    ValidateClock clock;
+    const D3D12_RESOURCE_DESC dd = real_desc(dst), sd = real_desc(src);
+    const char* why = resolve_fault(dd, dstSub, sd, srcSub, f);
+    if (!why) return !refused(site, nullptr, nullptr);
+    const std::string what = "from " + desc_text(src, sd, srcSub) + " into " + desc_text(dst, dd, dstSub) + " fmt " +
+                             std::to_string(static_cast<int>(f));
+    return !refused(site, why, what.c_str());
+}
+bool safe_srv(Site site, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* v) {
+    if (!opts.validate || !r) return true;
+    ValidateClock clock;
+    const D3D12_RESOURCE_DESC d = real_desc(r);
+    const char* why = srv_fault(&d, v, is_typeless(d.Format));
+    if (!why) return !refused(site, nullptr, nullptr);
+    const std::string what = "an SRV (dimension " + std::to_string(v ? static_cast<int>(v->ViewDimension) : -1) +
+                             ", fmt " + std::to_string(v ? static_cast<int>(v->Format) : -1) + ") of " +
+                             desc_text(r, d, 0);
+    return !refused(site, why, what.c_str());
+}
+bool safe_uav(Site site, ID3D12Resource* r, const D3D12_UNORDERED_ACCESS_VIEW_DESC* v) {
+    if (!opts.validate || !r) return true;
+    ValidateClock clock;
+    const D3D12_RESOURCE_DESC d = real_desc(r);
+    const char* why = uav_fault(&d, v, is_typeless(d.Format));
+    if (!why) return !refused(site, nullptr, nullptr);
+    const std::string what = "a UAV (dimension " + std::to_string(v ? static_cast<int>(v->ViewDimension) : -1) +
+                             ", fmt " + std::to_string(v ? static_cast<int>(v->Format) : -1) + ") of " +
+                             desc_text(r, d, 0);
+    return !refused(site, why, what.c_str());
+}
+// Each transition's subresource within its resource (n barriers).
+bool safe_barriers(Site site, const D3D12_RESOURCE_BARRIER* b, size_t n) {
+    if (!opts.validate) return true;
+    ValidateClock clock;
+    for (size_t i = 0; i < n; ++i) {
+        if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !b[i].Transition.pResource) continue;
+        const D3D12_RESOURCE_DESC d = real_desc(b[i].Transition.pResource);
+        if (const char* why = barrier_fault(d, b[i].Transition.Subresource))
+            return !refused(site, why, desc_text(b[i].Transition.pResource, d, b[i].Transition.Subresource).c_str());
+    }
+    return !refused(site, nullptr, nullptr);
+}
+
 // ---- the room: creations ----
 
 // One eye of the atlas: the size the mod gave, else the size the core last offered the game.
@@ -749,8 +864,10 @@ void forget_address(void* out) {  // a resource made at an address a room textur
 void note_room(void* object, const D3D12_RESOURCE_DESC& d, const char* how) {
     auto* r = static_cast<ID3D12Resource*>(object);
     const uint64_t generation = roomGeneration.fetch_add(1) + 1;
+    // The mips as made: MipLevels 0 asks the whole chain, and every slice-1 subresource index counts them.
+    const uint32_t mips = mip_count(real_desc(r));
     AcquireSRWLockExclusive(&roomLock);
-    rooms[r] = {d.Format, d.MipLevels ? d.MipLevels : 1u, d.SampleDesc.Count, generation};
+    rooms[r] = {d.Format, mips, d.SampleDesc.Count, generation};
     ReleaseSRWLockExclusive(&roomLock);
     if (!attach_sentinel(r, kKindRoom, generation) && say(kSayDropped, 4))
         logf("d3d12 multiview: room texture %p: its lifetime can't be followed (private data refused)", object);
@@ -758,10 +875,10 @@ void note_room(void* object, const D3D12_RESOURCE_DESC& d, const char* how) {
     bump(kRoomTextures);
     if (say(kSayRoom, 32))
         logf(
-            "d3d12 multiview: room texture %p (%s) %llux%u fmt %d samples %u: made with a second array slice for the "
-            "focus views",
+            "d3d12 multiview: room texture %p (%s) %llux%u fmt %d samples %u mips %u (asked %u): made with a second "
+            "array slice for the focus views",
             object, how, static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format),
-            d.SampleDesc.Count);
+            d.SampleDesc.Count, mips, d.MipLevels);
 }
 
 template <typename Desc, typename Make>
@@ -2042,7 +2159,10 @@ struct QueueFence {
     std::atomic<ID3D12CommandQueue*> queue{nullptr};  // (identity only)
     ComPtr<ID3D12Fence> fence;
     std::atomic<uint64_t> value{0};
+    SRWLOCK signalLock = SRWLOCK_INIT;  // value taken and signalled as one: the fence only ever rises
 };
+// Options::ringByFrames: no fence of ours; a submission's slots free kRingFrames frames (xrEndFrame) after it.
+constexpr uint64_t kRingFrames = 8;
 QueueFence queueFences[DescriptorRing::kQueues];
 SRWLOCK queueFenceLock = SRWLOCK_INIT;
 std::atomic<bool> queuesFullSaid{false};
@@ -2074,6 +2194,11 @@ int queue_index(ID3D12CommandQueue* q) {
     return found;
 }
 void completed_values(uint64_t (&out)[DescriptorRing::kQueues]) {
+    if (opts.ringByFrames) {
+        const uint64_t now = frames.load(std::memory_order_relaxed);
+        for (uint64_t& v : out) v = now > kRingFrames ? now - kRingFrames : 0;
+        return;
+    }
     for (uint32_t i = 0; i < DescriptorRing::kQueues; ++i) {
         ID3D12Fence* f = queueFences[i].queue.load(std::memory_order_acquire) ? queueFences[i].fence.Get() : nullptr;
         out[i] = f ? f->GetCompletedValue() : 0;
@@ -2774,6 +2899,7 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
     D3D12_TEXTURE_COPY_LOCATION d1 = *dst, s1 = *src;
     d1.SubresourceIndex = subresource(dst->SubresourceIndex, 1, 0, rd.mips, 2);
     s1.SubresourceIndex = subresource(src->SubresourceIndex, 1, 0, rs.mips, 2);
+    if (!safe_copy(kSiteSliceCopy, d1, x, y, z, s1, box)) return;
     {
         Own own;
         copyRegionOriginal(l, &d1, x, y, z, &s1, box);
@@ -2807,10 +2933,11 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
     if (!(opts.stages & kStagePost) || !is_active() || !room_of(dst, &rd) || !room_of(src, &rs) || dstSub >= rd.mips ||
         srcSub >= rs.mips)
         return;
+    const UINT dst1 = subresource(dstSub, 1, 0, rd.mips, 2), src1 = subresource(srcSub, 1, 0, rs.mips, 2);
+    if (!safe_resolve(kSiteSliceResolve, dst, dst1, src, src1, format)) return;
     {
         Own own;
-        resolveOriginal(l, dst, subresource(dstSub, 1, 0, rd.mips, 2), src, subresource(srcSub, 1, 0, rs.mips, 2),
-                        format);
+        resolveOriginal(l, dst, dst1, src, src1, format);
     }
     bump(kSliceResolves);
     if (say(kSayResolve, 2))
@@ -3280,7 +3407,7 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
         D3D12_TEXTURE_COPY_LOCATION to{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
             from{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
         to.SubresourceIndex = from.SubresourceIndex = m;
-        l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        if (safe_copy(kSiteNarrowCopy, to, 0, 0, 0, from, nullptr)) l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
     }
     bump(kCopiesNarrowed);
     if (say(kSayCopy, 4))
@@ -3408,6 +3535,9 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
         rb[0].Transition = {target, second, state, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
         rb[1].Transition = {raw.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RESOLVE_DEST};
         const bool moveSource = state != D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+        if (!safe_barriers(kSiteDebugCopy, rb, 2) ||
+            !safe_resolve(kSiteDebugCopy, raw.Get(), 0, target, second, readable(room.format)))
+            return;
         barrierOriginal(l, 1, &rb[moveSource ? 0 : 1]);
         if (moveSource) barrierOriginal(l, 1, &rb[1]);
         l->ResolveSubresource(raw.Get(), 0, target, second, readable(room.format));
@@ -3427,11 +3557,12 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
     to.Transition = {target, second, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
     back.Transition = {target, second, D3D12_RESOURCE_STATE_COPY_SOURCE, state};
     const bool move = state != D3D12_RESOURCE_STATE_COPY_SOURCE;
-    if (move) barrierOriginal(l, 1, &to);
     const D3D12_TEXTURE_COPY_LOCATION dst{raw.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     D3D12_TEXTURE_COPY_LOCATION src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     src.SubresourceIndex = second;
     const D3D12_BOX box{0, 0, 0, 2 * g.focusW, g.focusH, 1};
+    if (!safe_barriers(kSiteDebugCopy, &to, 1) || !safe_copy(kSiteDebugCopy, dst, 0, 0, 0, src, &box)) return;
+    if (move) barrierOriginal(l, 1, &to);
     {
         Own own;
         l->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
@@ -3460,6 +3591,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
             continue;
         D3D12_RESOURCE_BARRIER m = x;
         m.Transition.Subresource = subresource(x.Transition.Subresource, 1, 0, room.mips, 2);
+        if (!safe_barriers(kSiteMirror, &m, 1)) continue;
         if (extra < 16)
             local[extra] = m;
         else
@@ -3886,24 +4018,32 @@ bool resample_veil(List* l, ListState& s, const ViewRec& rec, const Geometry& g,
     const UINT64 gpu0 = heap->gpu + static_cast<UINT64>(heap->count + at) * heap->step;
     float rows[kRows * 4];
     remap_rows(g, true, rows);
-    Own own;
+    std::vector<D3D12_SHADER_RESOURCE_VIEW_DESC> svs(n);
+    std::vector<D3D12_UNORDERED_ACCESS_VIEW_DESC> uvs(n);
     for (uint32_t i = 0; i < n; ++i) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        D3D12_SHADER_RESOURCE_VIEW_DESC& sv = svs[i];
         sv.Format = v->viewFormat;
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sv.Texture2D = {m0 + i, 1, 0, 0.0f};
-        srvOriginal(device.Get(), rec.resource, &sv, {cpu0 + static_cast<SIZE_T>(2 * i) * heap->step});
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC& uv = uvs[i];
         uv.Format = v->viewFormat;
         uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         uv.Texture2D.MipSlice = m0 + i;
-        uavOriginal(device.Get(), v->ours.Get(), nullptr, &uv, {cpu0 + static_cast<SIZE_T>(2 * i + 1) * heap->step});
+        if (!safe_srv(kSiteVeil, rec.resource, &sv) || !safe_uav(kSiteVeil, v->ours.Get(), &uv))
+            return why = "safe validation refused a veil view", false;
     }
     D3D12_RESOURCE_BARRIER mine{};
     mine.Transition = {v->ours.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, v->state,
                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
     to.push_back(mine);
+    if (!safe_barriers(kSiteVeil, to.data(), to.size())) return why = "safe validation refused a veil barrier", false;
+    Own own;
+    for (uint32_t i = 0; i < n; ++i) {
+        srvOriginal(device.Get(), rec.resource, &svs[i], {cpu0 + static_cast<SIZE_T>(2 * i) * heap->step});
+        uavOriginal(device.Get(), v->ours.Get(), nullptr, &uvs[i],
+                    {cpu0 + static_cast<SIZE_T>(2 * i + 1) * heap->step});
+    }
     barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
     psoOriginal(l, post.pso.Get());
     computeRootSigOriginal(l, post.root.Get());
@@ -3978,20 +4118,26 @@ bool remake_descriptor(const ViewRec& rec, uint32_t id, HeapRec& heap, UINT inde
     if (rec.kind == 1 && rec.resource && room_of(rec.resource, &room)) {
         D3D12_SHADER_RESOURCE_VIEW_DESC v = rec.srv;
         if (!rec.hasDesc || !slice_srv(v)) return why = "a room view that isn't a 2D one", false;
+        if (!safe_srv(kSiteRemake, rec.resource, &v)) return why = "safe validation refused a remade view", false;
         srvOriginal(device.Get(), rec.resource, &v, to);
         return true;
     }
     if (rec.kind == 2 && rec.resource && room_of(rec.resource, &room)) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC v = rec.uav;
         if (!rec.hasDesc || !slice_uav(v)) return why = "a room view that isn't a 2D one", false;
+        if (!safe_uav(kSiteRemake, rec.resource, &v)) return why = "safe validation refused a remade view", false;
         uavOriginal(device.Get(), rec.resource, rec.counter, &v, to);
         return true;
     }
     if (veil) {
+        if (!safe_srv(kSiteRemake, veil->ours.Get(), rec.hasDesc ? &rec.srv : nullptr))
+            return why = "safe validation refused a remade view", false;
         srvOriginal(device.Get(), veil->ours.Get(), rec.hasDesc ? &rec.srv : nullptr, to);
         return true;
     }
     if (hand) {
+        if (!safe_srv(kSiteRemake, hand, rec.hasDesc ? &rec.srv : nullptr))
+            return why = "safe validation refused a remade view", false;
         srvOriginal(device.Get(), hand, rec.hasDesc ? &rec.srv : nullptr, to);
         return true;
     }
@@ -4011,6 +4157,9 @@ bool remake_descriptor(const ViewRec& rec, uint32_t id, HeapRec& heap, UINT inde
     const bool alive = (!rec.resource || is_live(rec.resource)) && (!rec.counter || is_live(rec.counter));
     if (!alive) return why = "a view of a resource whose lifetime we don't follow (made in the visible heap)", false;
     if (!rec.resource && !rec.hasDesc) return why = "a null view without a desc", false;
+    if (rec.kind == 1 ? !safe_srv(kSiteRemake, rec.resource, rec.hasDesc ? &rec.srv : nullptr)
+                      : !safe_uav(kSiteRemake, rec.resource, rec.hasDesc ? &rec.uav : nullptr))
+        return why = "safe validation refused a remade view", false;
     if (rec.kind == 1)
         srvOriginal(device.Get(), rec.resource, rec.hasDesc ? &rec.srv : nullptr, to);
     else
@@ -4089,13 +4238,16 @@ bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState,
     };
     move(room, sub, roomState, D3D12_RESOURCE_STATE_COPY_DEST);
     move(ours, 0, oursState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    Own own;
-    if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
     D3D12_TEXTURE_COPY_LOCATION dst{room, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
         src{ours, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     dst.SubresourceIndex = sub;
     const D3D12_BOX box{
         0, 0, 0, std::min<UINT>(static_cast<UINT>(od.Width), rect[eye][2]), std::min<UINT>(od.Height, rect[eye][3]), 1};
+    if (!safe_barriers(kSiteHandBack, to.data(), to.size()) ||
+        !safe_copy(kSiteHandBack, dst, rect[eye][0], rect[eye][1], 0, src, &box))
+        return false;
+    Own own;
+    if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
     copyRegionOriginal(l, &dst, rect[eye][0], rect[eye][1], 0, &src, &box);
     if (!back.empty()) barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
     bump(kHandBacks);
@@ -4194,12 +4346,14 @@ ID3D12Resource* hand_texture(List* l, const HandBack& h, const char*& why) {
     }
     b.Transition = {t->ours.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, read};
     back.push_back(b);
-    Own own;
-    if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
     D3D12_TEXTURE_COPY_LOCATION dst{t->ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
         src{h.ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     const D3D12_BOX box{
         0, 0, 0, static_cast<UINT>(std::min<UINT64>(od.Width, game.Width)), std::min<UINT>(od.Height, game.Height), 1};
+    if (!safe_barriers(kSiteHandTexture, to.data(), to.size()) || !safe_copy(kSiteHandTexture, dst, 0, 0, 0, src, &box))
+        return why = "safe validation refused the hand-back texture's copy", nullptr;
+    Own own;
+    if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
     copyRegionOriginal(l, &dst, 0, 0, 0, &src, &box);
     barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
     t->state = read;
@@ -4304,6 +4458,22 @@ void probe_before(List* l, ListState& s, const PostPlan& plan, std::shared_ptr<P
                   std::addressof(k.readback)})
                 if (*old) bury(std::move(*old));  // (ComPtr's & is its own)
             k = std::move(fresh);
+        }
+        // (probe_after's copies, slice 0's and slice 1's, checked here too: a probe once begun is always read)
+        const D3D12_BOX whole{0, 0, 0, w, h, 1};
+        bool fine = true;
+        for (const UINT sub : {subresource(0, 0, 0, room.mips, 2), subresource(0, 1, 0, room.mips, 2)}) {
+            D3D12_TEXTURE_COPY_LOCATION into{k.before.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+                from{plan.output, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            into.PlacedFootprint = fp;
+            from.SubresourceIndex = sub;
+            D3D12_RESOURCE_BARRIER t{};
+            t.Transition = {plan.output, sub, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            fine = fine && safe_barriers(kSiteProbe, &t, 1) && safe_copy(kSiteProbe, into, 0, 0, 0, from, &whole);
+        }
+        if (!fine) {
+            post.nextProbe.store(frames.load() + kProbeEvery);
+            return;
         }
         post.probe = made;
     }
@@ -4783,6 +4953,7 @@ HRESULT STDMETHODCALLTYPE closeHook(List* l) {
 // queue, signalled right after them (their slots come free once the GPU is past it).
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 ExecuteFn executeOriginal;
+std::atomic<bool> ringByFramesSaid{false};
 void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
     executeOriginal(q, n, cmds);
     if (ownCalls || !n || !cmds || !recording.load(std::memory_order_relaxed)) return;
@@ -4796,13 +4967,25 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
     }
     ReleaseSRWLockShared(&listLock);
     if (ours.empty()) return;
-    const int qi = queue_index(q);
+    int qi = -1;
     uint64_t value = 0;
-    if (qi >= 0) {
+    if (opts.ringByFrames) {  // (stamped with the frame: free kRingFrames frames on, completed_values)
+        qi = 0;
+        value = frames.load(std::memory_order_relaxed) + 1;
+        if (!ringByFramesSaid.exchange(true))
+            logf(
+                "d3d12 multiview: post: heap-tail slots freed %llu frames after their submission (no fence of ours "
+                "on the game's queues: ace_multiview_ring_by_frames=1)",
+                static_cast<unsigned long long>(kRingFrames));
+    } else if ((qi = queue_index(q)) >= 0) {
         QueueFence& f = queueFences[qi];
+        AcquireSRWLockExclusive(&f.signalLock);  // (two threads submitting on one queue: signalled in value order)
         value = f.value.fetch_add(1) + 1;
-        Own own;
-        q->Signal(f.fence.Get(), value);
+        {
+            Own own;
+            q->Signal(f.fence.Get(), value);
+        }
+        ReleaseSRWLockExclusive(&f.signalLock);
     }
     for (ListState* s : ours) {
         s->submitted = true;  // (its slots are never given back at its reset: stamped, or held for good)
@@ -5102,6 +5285,11 @@ bool early(const Options& o) {
     if (hooked.load()) return true;
     opts = o;
     askedStages = o.stages;
+    logf("d3d12 multiview: safe validation %s (ace_multiview_validate); heap-tail slots freed by %s",
+         o.validate ? "on: each copy, resolve, view and barrier of ours checked against the real desc first, one past "
+                      "it refused"
+                    : "OFF",
+         o.ringByFrames ? "frames counted (ace_multiview_ring_by_frames=1)" : "a fence of ours on the game's queues");
     HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
     if (!d3d12) d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     using CreateFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -5635,6 +5823,15 @@ void frame(const Geometry& g) {
                 u(v - lastViews), ms(vt - lastViewTicks), u(b - lastBarriers), ms(bt - lastBarrierTicks));
             lastViews = v, lastViewTicks = vt, lastBarriers = b, lastBarrierTicks = bt;
         }
+        if (opts.validate) {
+            static uint64_t lastChecked = 0, lastRefused = 0, lastTicks = 0;
+            const uint64_t ch = validated.load(), rf = validateRefused.load(), vt = validateTicks.load();
+            logf(
+                "d3d12 multiview: validate: last second %llu call(s) of ours checked (%.3f ms), %llu refused (%llu in "
+                "all)",
+                u(ch - lastChecked), ms(vt - lastTicks), u(rf - lastRefused), u(rf));
+            lastChecked = ch, lastRefused = rf, lastTicks = vt;
+        }
         if (opts.stages & kStageDlss)
             logf(
                 "d3d12 multiview: dlss: last second %llu upscaler inputs traced to their room texture, %llu focus "
@@ -5989,12 +6186,20 @@ int focus_copy(ID3D12GraphicsCommandList* l, const FocusSource& src, int eye, ID
     };
     move(room, src.subresource, src.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     move(ours, 0, oursState, D3D12_RESOURCE_STATE_COPY_DEST);
-    Own own;
-    if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
     D3D12_TEXTURE_COPY_LOCATION dst{ours, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
         from{room, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     from.SubresourceIndex = src.subresource;
     const D3D12_BOX box{rect[0], rect[1], 0, rect[0] + w, rect[1] + h, 1};
+    {
+        const D3D12_TEXTURE_COPY_LOCATION staged{stage.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        if (!safe_barriers(kSiteFocusCopy, to.data(), to.size()) ||
+            !(depth ? safe_copy(kSiteFocusCopy, staged, 0, 0, 0, from, nullptr) &&
+                          safe_copy(kSiteFocusCopy, dst, 0, 0, 0, staged, &box)
+                    : safe_copy(kSiteFocusCopy, dst, 0, 0, 0, from, &box)))
+            return 0;
+    }
+    Own own;
+    if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
     if (!depth) {
         copyRegionOriginal(l, &dst, 0, 0, 0, &from, &box);
     } else {
@@ -6053,6 +6258,13 @@ void post_any_adapter(bool any) {
 }
 bool post_on() {
     return !post_blocked();
+}
+void validate_counts(uint64_t& checked, uint64_t& refusedCalls) {
+    checked = validated.load();
+    refusedCalls = validateRefused.load();
+}
+void set_validate(bool on) {
+    opts.validate = on;
 }
 void probe_last(uint32_t& done, uint32_t& slice0Changed, uint32_t& slice1Differs) {
     done = post.probesDone.load();

@@ -309,7 +309,12 @@ pass and switches them in. What each side does:
   (tables: ...)` once per pipeline and verdict, `post: veil ...`, `post: the focus image from ...`, `post: the game's
   shader-visible heap of N descriptors ...` and a summary each second (`post: last second ...`;
   `SQVFR_MV12_POST_*`, `_VEILS_RESAMPLED`, `_FINAL_COPIES` count it), and `post: last second heap tail slots in flight
-  N of T; ...` with `recording: last second ...` (what recording views and barriers cost on the game's threads). Assumes the post reads by pixel position or by
+  N of T; ...` with `recording: last second ...` (what recording views and barriers cost on the game's threads).
+  Every copy, resolve, view and barrier the core issues for these stages is first checked against the resource's
+  real desc (subresource, box, format, flags, mips and slices); one past the resource is refused, never issued
+  (`d3d12 multiview: validate: <site> refused (<why>): ...` once per site; `validate: last second N call(s) of ours
+  checked (T ms), M refused`). `[experiment] ace_multiview_validate=0` turns it off; `ace_multiview_ring_by_frames=1`
+  frees the heap tail's slots by frames counted instead of a fence of the core's signalled on the game's queues. Assumes the post reads by pixel position or by
   the atlas's UV (a pass that reads its own eye's constants by x sees the left eye's in the right focus view when that
   view sits left of the eye split). `SQVFR_MV12_STAGE_PER_EYE`: each draw (or `ExecuteIndirect`) outside a stereo pass
   into room targets with one viewport over exactly one eye (transparents, OIT, particles, mirrors: drawn once per eye)
