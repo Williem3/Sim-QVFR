@@ -65,7 +65,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.3";
+constexpr const char* kVersion = "0.9.4";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -264,15 +264,22 @@ public:
             const acmod::CspSetup csp = isGame ? read_csp(game, userFile) : acmod::CspSetup{};
             const bool multiView = mvsInstalled_ || !w0_.w1_settings().on;
             if (isGame) {
-                log(acmod::printf_string("ac: setup: Custom Shaders Patch %s; its VR tweaks %s, single-pass stereo %s (CSP's "
-                                         "defaults: VR tweaks %d, single-pass %d; the player's vr_tweaks.ini: %d, %d; -1 "
-                                         "unset)",
-                                         csp.installed ? "installed" : "NOT installed",
-                                         acmod::csp_effective(csp.basicUser, csp.basicDefaults, true) ? "on" : "off",
-                                         acmod::csp_single_pass(csp)       ? "ON"
-                                         : acmod::csp_sps_readable(csp) ? "off"
-                                                                          : "not read",
-                                         csp.basicDefaults, csp.spsDefaults, csp.basicUser, csp.spsUser));
+                log(acmod::printf_string(
+                    "ac: setup: Custom Shaders Patch %s; its VR tweaks %s, single-pass stereo %s (CSP's "
+                    "defaults: VR tweaks %d, single-pass %d; the player's vr_tweaks.ini: %d, %d; -1 "
+                    "unset); [SINGLE_PASS_STEREO_REAL] ENABLED: CSP's defaults %d, the player's %d; "
+                    "decided by %s",
+                    csp.installed ? "installed" : "NOT installed",
+                    acmod::csp_effective(csp.basicUser, csp.basicDefaults, true) ? "on" : "off",
+                    acmod::csp_single_pass(csp)    ? "ON"
+                    : acmod::csp_sps_readable(csp) ? "off"
+                                                   : "not read",
+                    csp.basicDefaults, csp.spsDefaults, csp.basicUser, csp.spsUser, csp.spsRealDefaults,
+                    csp.spsRealUser,
+                    !acmod::csp_sps_readable(csp) ? "neither key (CSP's defaults declare none)"
+                    : acmod::csp_sps_real(csp)
+                        ? "[SINGLE_PASS_STEREO_REAL] ENABLED ([BASIC] ENABLED does nothing in this CSP)"
+                        : "[BASIC] ENABLED and [SINGLE_PASS_STEREO] ENABLED"));
                 // Which files and which CSP: the line above alone couldn't tell a stale file from CSP's (issue 133).
                 log(acmod::printf_string(
                     "ac: setup: CSP version %s; CSP's defaults %s\\extension\\config\\vr_tweaks.ini; the player's %s%s",
@@ -280,8 +287,8 @@ public:
                     userFile.empty() ? "(no Documents folder)" : log_path(userFile).c_str(),
                     acmod::csp_sps_readable(csp) || !csp.installed
                         ? ""
-                        : "; CSP's defaults don't declare [SINGLE_PASS_STEREO] ENABLED: this CSP keeps that switch "
-                          "elsewhere, the player's file's value isn't used"));
+                        : "; CSP's defaults don't declare [SINGLE_PASS_STEREO] ENABLED or [SINGLE_PASS_STEREO_REAL] "
+                          "ENABLED: this CSP keeps that switch elsewhere, the player's file's value isn't used"));
             }
             const std::string refusal = acmod::ac_refusal(isGame, csp, toggle("ac_without_csp") == 1, multiView);
             if (!refusal.empty()) {

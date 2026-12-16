@@ -56,6 +56,33 @@ int SIM_QVFR_TEST_MAIN() {
               "CSP's defaults don't declare the switch: the player's leftover ENABLED=1 isn't read as on");
         newer.spsDefaults = 0;
         check(csp_sps_readable(newer) && csp_single_pass(newer), "CSP's defaults declare it (0.2.11): the player's 1 is on");
+        // The newer CSP: [SINGLE_PASS_STEREO_REAL] ENABLED decides; [BASIC] ENABLED does nothing there.
+        CspSetup real;
+        real.installed = true;
+        real.basicDefaults = 1;
+        real.spsRealDefaults = 1;
+        real.basicUser = 0;
+        check(csp_sps_real(real) && csp_sps_readable(real) && csp_single_pass(real) &&
+                  std::string(csp_sps_key(real)) == "[SINGLE_PASS_STEREO_REAL] ENABLED",
+              "newer CSP: defaults' [SINGLE_PASS_STEREO_REAL] ENABLED=1, the player's unset, [BASIC] 0: on");
+        real.spsRealUser = 0;
+        check(!csp_single_pass(real), "newer CSP: the player's [SINGLE_PASS_STEREO_REAL] ENABLED=0 over CSP's 1: off");
+        real.spsRealUser = 1;
+        real.spsRealDefaults = 0;
+        check(csp_single_pass(real), "newer CSP: the player's 1 over CSP's 0: on");
+        real.spsUser = 1;  // a leftover old key doesn't count once the new one decides
+        real.spsRealUser = -1;
+        check(!csp_single_pass(real), "newer CSP: the old [SINGLE_PASS_STEREO] ENABLED=1 left in Documents isn't read");
+        real.installed = false;
+        real.spsRealDefaults = 1;
+        check(!csp_single_pass(real), "newer CSP's keys, no CSP installed: off");
+        check(std::string(csp_sps_key(newer)) == "[SINGLE_PASS_STEREO] ENABLED",
+              "0.2.11: the key named is the old one");
+        CspSetup neither;
+        neither.installed = true;
+        neither.spsUser = neither.spsRealUser = 1;
+        check(!csp_sps_readable(neither) && !csp_single_pass(neither),
+              "neither key declared in CSP's defaults: not readable, the player's values not used");
     }
     // ---- CSP read from files (csp_setup.h, shared with the launcher's card) ----
     {
@@ -77,6 +104,37 @@ int SIM_QVFR_TEST_MAIN() {
                   userFile.find(L"Assetto Corsa\\cfg\\extension\\vr_tweaks.ini") != std::wstring::npos,
               "csp files: dwrite.dll + extension: installed; CSP's defaults read; the player's file named");
         check(c.version == "0.2.11", ("csp files: CSP's version from data_manifest.ini: " + c.version).c_str());
+        check(c.spsRealDefaults == -1 && !csp_sps_real(c),
+              "csp files: 0.2.11's defaults have no [SINGLE_PASS_STEREO_REAL]");
+        // The newer CSP's layout (0.3.0-preview622's defaults), with a player's file of our own (Documents is not touched).
+        std::ofstream(game / L"extension" / L"config" / L"vr_tweaks.ini")
+            << "[BASIC]\nENABLED=1 ; this option doesn\xE2\x80\x99t do anything, added just in case, for "
+               "compatibility; "
+               "hidden\n[SINGLE_PASS_STEREO_REAL]\n; Single Pass Stereo\nENABLED=1 ; Active; 1 or 0\n"
+               "USE_VS_INSTANCING=1\n[SINGLE_PASS_STEREO]\n; Variable Rate Shading\n; section is named weird to stay "
+               "compatible with old settings\nUSE_VRS=1\n";
+        std::ofstream(game / L"extension" / L"config" / L"data_manifest.ini")
+            << "[VERSION]\nSHADERS_PATCH=0.3.0-preview622\n";
+        const fs::path player = game / L"player_vr_tweaks.ini";
+        std::ofstream(player) << "[BASIC]\nENABLED=0\n";
+        const CspSetup n = read_csp_setup_at(game.wstring(), player.wstring());
+        check(
+            n.installed && n.basicDefaults == 1 && n.spsDefaults == -1 && n.spsRealDefaults == 1 && n.basicUser == 0 &&
+                n.spsRealUser == -1 && n.version == "0.3.0-preview622" && csp_sps_readable(n) && csp_single_pass(n),
+            "csp files: newer CSP's defaults read: [SINGLE_PASS_STEREO_REAL] ENABLED=1 decides, the player's [BASIC] 0 "
+            "ignored: on");
+        check(ac_refusal(true, n, false, true).find("[SINGLE_PASS_STEREO_REAL] ENABLED=1") != std::string::npos,
+              "csp files: the newer CSP's refusal names [SINGLE_PASS_STEREO_REAL] ENABLED=1");
+        std::ofstream(player) << "[SINGLE_PASS_STEREO_REAL]\nENABLED=0 ; Active; 1 or 0\n";
+        const CspSetup off = read_csp_setup_at(game.wstring(), player.wstring());
+        check(off.spsRealUser == 0 && !csp_single_pass(off) && ac_refusal(true, off, false, true).empty(),
+              "csp files: the player's [SINGLE_PASS_STEREO_REAL] ENABLED=0 over CSP's 1: off, QVFR starts");
+        std::ofstream(game / L"extension" / L"config" / L"vr_tweaks.ini")
+            << "[BASIC]\nENABLED=1\n[SINGLE_PASS_STEREO]\nUSE_VRS=1\n";
+        std::ofstream(player) << "[SINGLE_PASS_STEREO]\nENABLED=1\n[SINGLE_PASS_STEREO_REAL]\nENABLED=1\n";
+        const CspSetup none = read_csp_setup_at(game.wstring(), player.wstring());
+        check(none.spsUser == 1 && none.spsRealUser == 1 && !csp_sps_readable(none) && !csp_single_pass(none),
+              "csp files: neither key in CSP's defaults: not readable, the player's 1s not used");
         fs::remove_all(game, ec);
     }
     // ---- What ships: the mod's manifest and settings, nothing of the developer's keys ----
@@ -121,6 +179,15 @@ int SIM_QVFR_TEST_MAIN() {
         const std::string r = ac_refusal(true, sps, false, true);
         check(r.find("single-pass stereo is on") != std::string::npos && r.find("Content Manager") != std::string::npos,
               ("CSP's single-pass stereo on: refused, the player told where to turn it off: " + r).c_str());
+        check(r.find("(vr_tweaks.ini [SINGLE_PASS_STEREO] ENABLED=1)") != std::string::npos,
+              "0.2.11's refusal names [SINGLE_PASS_STEREO] ENABLED=1 as before");
+        CspSetup real;
+        real.installed = true;
+        real.spsRealDefaults = 1;
+        const std::string rr = ac_refusal(true, real, false, true);
+        check(rr.find("single-pass stereo is on (vr_tweaks.ini [SINGLE_PASS_STEREO_REAL] ENABLED=1)") !=
+                  std::string::npos,
+              ("newer CSP's single-pass stereo on: refused, naming its key: " + rr).c_str());
     }
     // ---- The session's give-up ----
     {
