@@ -487,13 +487,17 @@ pass and switches them in. What each side does:
   list's redraw stands, the frame's focus AA dropped): a list the core didn't follow, another queue's last move, a
   simultaneous-access texture, COMMON (a copy may have promoted it to a write state no barrier shows), a state never
   set, a room written again after its trigger, a hand-back target the final pass doesn't read, a texture the final
-  pass reads written again later in the submission, a descriptor it reads rewritten after recording, a root UAV, a
-  predicated draw, a shading-rate image, a capture frames old or of a list reset before it was submitted. On one
-  queue the core's book update, the game's call and its own list are one step (two threads submitting wait in turn).
-  Your upscaler is called with that list; `in->gameList` (appended 2026-12-17) is the game's list the final pass was
-  in. The per-second line adds `deferred lists N (focus views N, dropped N; final pass drawn again N, not N; X ms on
-  the submitting thread); state hooks N calls X ms` (the graphics-state hooks only run with focus_aa's triggers), and
-  once `focus aa: final pass root signature ...` names the final pass's root parameters.
+  pass reads written again later in the submission (by a copy, resolve, clear, UAV clear or draw), a descriptor it
+  reads rewritten after recording, a root UAV, a predicated draw, a shading-rate image, a capture frames old or of a
+  list reset before it was submitted. The reads are checked first: a refused frame runs none of its focus AA. Work
+  queued more than a frame before the final pass is dropped. On one queue the core's book update, the game's call and
+  its own list are one step (two threads submitting wait in turn). The capture's pipeline, root signature, heaps and
+  textures are held until our list's fence passed. Your upscaler is called with that list; `in->gameList` (appended
+  2026-12-17) is the game's list the trigger was seen on, submitted before the call: work you recorded on that list
+  (a copy of the game's exposure, say) has run by then; work on another list may not have. The per-second line adds
+  `deferred lists N (focus views N, dropped N; final pass drawn again N, not N; X ms on the submitting thread); state
+  hooks N calls X ms; focus images AA'd / plain: left N / N, right N / N` (the graphics-state hooks only run with
+  focus_aa's triggers), and once `focus aa: final pass root signature ...` names the final pass's root parameters.
   Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the
   game's output copy into a room N / N, the first draw after its inputs' copies N / N; armed but no draw before the
   list closed N[; NO trigger site seen ...]`.

@@ -336,7 +336,11 @@ struct StrictDlss {
         uint64_t retryAfter = 0, retryLife = 0;          // a refused creation: not again before (or a new lifetime)
         bool reset = true, said = false;
         ComPtr<ID3D12Resource> exposure;  // ours, 1x1: ACE's exposure copied after each of its evaluations
-        uint32_t exposureCopies = 0;      // ... copies recorded (one is enough: ours runs after ACE's submission)
+        uint32_t exposureCopies = 0;      // ... copies recorded (for the logs)
+        // The list the last copy was recorded on (null: the last evaluation's copy failed). The core runs our
+        // evaluation only after the trigger's list was submitted (FocusUpscale::gameList), so a copy on that very list
+        // has executed before it; any other list's copy may not have.
+        const void* exposureList = nullptr;
     } eyes[2];
     std::vector<simqvfr::focus_ngx::Feature*> old;  // replaced: released 64 of ACE's evaluations later
     std::vector<uint64_t> oldDue;
@@ -467,7 +471,9 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
         const char* why = "";
         if (strict_exposure(l, sd.eyes[eye], e.exposure, why)) {
             ++sd.eyes[eye].exposureCopies;
+            sd.eyes[eye].exposureList = l;
         } else {
+            sd.eyes[eye].exposureList = nullptr;
             static std::atomic<int> noCopy{0};
             if (noCopy.fetch_add(1) < 4)
                 simqvfr::logf("ace multiview: focus dlss: eye %d: ACE's exposure not copied: %s", eye, why);
@@ -569,11 +575,13 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     const char* why = "";
     ID3D12Resource* exposure = nullptr;
     if (e.exposure) {
-        // (copied after each of ACE's evaluations; the core's deferred list runs after ACE's submission that holds the
-        // copy: one copy recorded is one our evaluation can read)
-        if (!me.exposure || me.exposureCopies < 1)
-            return strict_decline("ACE's exposure not copied yet (no evaluation of ACE's copied into our 1x1)",
-                                  in->eye),
+        // (copied after each of ACE's evaluations, on its list: executed before ours only when that list is the
+        // trigger's, which the core submitted before calling us)
+        if (!me.exposure || !me.exposureList || me.exposureList != in->gameList)
+            return strict_decline(
+                       "ACE's exposure not copied on the trigger's list (its copy hasn't executed before "
+                       "ours)",
+                       in->eye),
                    0;
         exposure = me.exposure.Get();
     }

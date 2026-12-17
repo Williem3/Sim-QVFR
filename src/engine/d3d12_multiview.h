@@ -268,6 +268,10 @@ bool queue_focus_job_for_tests(ID3D12GraphicsCommandList* list, int eye, ID3D12R
                                ID3D12Resource* motion, ID3D12Resource* target);
 // (the tests) focus views done by the deferred list so far, and dropped.
 void deferred_views(uint64_t& done, uint64_t& dropped);
+// (the tests) `resource` also held by the capture `list` has not submitted yet (as a texture its final pass reads).
+bool hold_in_capture_for_tests(ID3D12GraphicsCommandList* list, ID3D12Resource* resource);
+// (the tests) debug_image calls that found this frame's deferred list, and those that waited for it on another queue.
+void deferred_image_counts(uint64_t& matched, uint64_t& waits);
 int hand_back_as(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
                  D3D12_RESOURCE_STATES oursState, int32_t known);
 // Stage 1 on any adapter (the tests on WARP; else NVIDIA only until its slice-1 views are proven elsewhere).

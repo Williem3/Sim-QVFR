@@ -118,6 +118,8 @@ size_t simqvfr_slot_SetPredication(void);
 size_t simqvfr_slot_SetViewInstanceMask(void);
 size_t simqvfr_slot_RSSetShadingRate(void);
 size_t simqvfr_slot_RSSetShadingRateImage(void);
+size_t simqvfr_slot_ClearUnorderedAccessViewUint(void);
+size_t simqvfr_slot_ClearUnorderedAccessViewFloat(void);
 }
 
 namespace simqvfr::mv12 {
@@ -233,6 +235,8 @@ enum Said {
     kSayFocusAaDeferred,
     kSayFocusAaWritesFull,
     kSayFocusAaTargetNotRead,
+    kSayFocusAaAllWritesFull,
+    kSayFocusAaFsrOff,
     kSayFocusAaPass,
     kSayFocusAaCut,
     kSayFocusAaNotRun
@@ -278,6 +282,8 @@ void graph_wrote(const void* out, const void* in) {
 }
 struct ListState;
 void note_room_write_in_list(ListState* list, ID3D12Resource* r);  // (focus_aa: `list` wrote it; below)
+void note_any_write(ListState& s, ID3D12Resource* r);              // (focus_aa: any texture it wrote; below)
+void note_plain_targets(ListState& s);
 // A write into a room texture by `list` (the one recording it): both slices, or slice 0 only (its writer and why, and
 // the room it came from if any).
 void note_write(ListState* list, ID3D12Resource* r, bool both, const void* writer = nullptr, const char* why = nullptr,
@@ -1626,6 +1632,17 @@ struct PlainRtv {
 };
 SRWLOCK plainLock = SRWLOCK_INIT;
 std::unordered_map<SIZE_T, PlainRtv> plainRtvs;  // under plainLock, by the view's CPU handle
+// (focus_aa's triggers) every RTV / DSV of a texture that isn't a room, by its CPU handle: draws and clears into them
+// are writes the deferred redraw's "written later" check sees. Under plainLock.
+std::unordered_map<SIZE_T, ID3D12Resource*> aaTargets;
+bool aa_auto();  // (focus_aa's triggers on: below)
+ID3D12Resource* aa_target_of(D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    AcquireSRWLockShared(&plainLock);
+    const auto it = aaTargets.find(h.ptr);
+    ID3D12Resource* r = it != aaTargets.end() ? it->second : nullptr;
+    ReleaseSRWLockShared(&plainLock);
+    return r;
+}
 // The game's OpenXR swap chain images (swapchain_images) and the projection views submitted last (submitted): the
 // image the headset gets, the final pass's target traced back from it.
 SRWLOCK chainLock = SRWLOCK_INIT;
@@ -1647,11 +1664,15 @@ bool submitted_layout(ID3D12Resource* r, SubmittedLayout& out) {
 }
 void forget_plain(SIZE_T start, SIZE_T end) {
     AcquireSRWLockExclusive(&plainLock);
-    if (end == start + 1)
+    if (end == start + 1) {
         plainRtvs.erase(start);
-    else
+        aaTargets.erase(start);
+    } else {
         for (auto it = plainRtvs.begin(); it != plainRtvs.end();)
             it = it->first >= start && it->first < end ? plainRtvs.erase(it) : std::next(it);
+        for (auto it = aaTargets.begin(); it != aaTargets.end();)
+            it = it->first >= start && it->first < end ? aaTargets.erase(it) : std::next(it);
+    }
     ReleaseSRWLockExclusive(&plainLock);
 }
 bool plain_rtv(D3D12_CPU_DESCRIPTOR_HANDLE h, PlainRtv& out) {
@@ -1693,6 +1714,11 @@ void STDMETHODCALLTYPE rtvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_R
     if (!room_of(r, &room)) {
         forget_view(h);
         rtvOriginal(d, r, desc, h);
+        if (r && aa_auto()) {
+            AcquireSRWLockExclusive(&plainLock);
+            aaTargets[h.ptr] = r;
+            ReleaseSRWLockExclusive(&plainLock);
+        }
         if (r && (opts.stages & kStagePost) &&
             (!desc || (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D && desc->Texture2D.MipSlice == 0) ||
              (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY && desc->Texture2DArray.MipSlice == 0 &&
@@ -1731,7 +1757,13 @@ void STDMETHODCALLTYPE dsvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_D
     if (ownCalls) return dsvOriginal(d, r, desc, h);
     if (!room_of(r, &room)) {
         forget_view(h);
-        return dsvOriginal(d, r, desc, h);
+        dsvOriginal(d, r, desc, h);
+        if (r && aa_auto()) {
+            AcquireSRWLockExclusive(&plainLock);
+            aaTargets[h.ptr] = r;
+            ReleaseSRWLockExclusive(&plainLock);
+        }
+        return;
     }
     D3D12_DEPTH_STENCIL_VIEW_DESC v{};
     if (desc) {
@@ -1923,7 +1955,7 @@ std::shared_ptr<const dxil::ProjectionPair> projection_of(const std::vector<uint
 bool aa_auto();
 void aa_count(const char* why);    // (focus_aa's per-second tally of why a focus view wasn't done: every exit counts)
 uint64_t aaDeferredTicksNow();     // (the deferred list's time so far, below)
-void purge_books();                // (focus_aa's books: entries of resources gone, below)
+
 void aa_drop_jobs(const void* list);    // (focus_aa's work of a list reset before it was submitted)
 void aa_drop_finals(const void* list);  // (... and its final pass's capture)
 std::atomic<uint64_t> recordGenNext{0};
@@ -2516,6 +2548,8 @@ struct ListState {
                                 rtSecond[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {}, dsBoth{}, dsSecond{};
     bool dsBound = false, dsRoom = false;
     ID3D12Resource* rtFirst = nullptr;  // the most colour-like room target bound (the pass's output)
+    ID3D12Resource* plainTargets[9] = {};  // (focus_aa's triggers) bound targets that aren't rooms
+    uint32_t plainTargetsN = 0;
     // The final pass's target: the one render target bound, not a room texture, in a display format, no depth (its
     // view as the game bound it, put back after our draw into our own texture).
     D3D12_CPU_DESCRIPTOR_HANDLE finalRtv{};
@@ -2550,6 +2584,7 @@ struct ListState {
     } lastDraw;
     std::vector<ID3D12Resource*> roomWrites;  // room textures this list wrote, in order (note_write)
     bool roomWritesFull = false;              // ... more than it holds: its focus work refused
+    bool allWritesFull = false;               // allWrites past what it holds: later writes not all seen
     std::vector<ID3D12Resource*> allWrites;  // textures it wrote by copies, resolves and draws (the final pass's reads)
     uint64_t recordGen = 0;                  // this recording (new_list): a capture of an older one is stale
     // focus_aa: the game's root CBVs (by parameter) and descriptor heaps as bound (put back after our dispatches), and
@@ -2617,12 +2652,22 @@ thread_local ListState* lastState = nullptr;
 // triggers run. Past 4096 writes the list is marked (its work refused, never a partial record) and that logged once.
 void note_any_write(ListState& s, ID3D12Resource* r) {  // (focus_aa: a texture this list wrote, as far as seen)
     if (!r || ownCalls || !aa_auto()) return;
-    if (s.allWrites.empty() || s.allWrites.back() != r) {
-        if (s.allWrites.size() < 4096)
-            s.allWrites.push_back(r);
-        else
-            s.roomWritesFull = true;
+    if (!s.allWrites.empty() && s.allWrites.back() == r) return;
+    if (s.allWrites.size() >= 4096) {
+        if (!s.allWritesFull) {
+            aa_count("a list wrote textures over 4096 times (its later writes can't be checked)");
+            if (say(kSayFocusAaAllWritesFull, 2))
+                log_line(
+                    "d3d12 multiview: focus aa: a list wrote textures over 4096 times: a final pass in it or "
+                    "before it in a submission isn't drawn again by our deferred list");
+        }
+        s.allWritesFull = true;
+        return;
     }
+    s.allWrites.push_back(r);
+}
+void note_plain_targets(ListState& s) {  // (a draw into the bound targets that aren't rooms)
+    for (uint32_t i = 0; i < s.plainTargetsN; ++i) note_any_write(s, s.plainTargets[i]);
 }
 void note_room_write_in_list(ListState* list, ID3D12Resource* r) {
     if (list) note_any_write(*list, r);
@@ -2703,8 +2748,10 @@ void note_draw(ListState& s, bool keptSingle) {
 void drop_probe(const std::shared_ptr<Probe>& p);
 // A list reset (or made): slots its last recording took and never submitted go back to the ring.
 void new_list(List* l, ID3D12PipelineState* initial) {
-    aa_drop_jobs(l);
-    aa_drop_finals(l);
+    if (aa_auto()) {
+        aa_drop_jobs(l);
+        aa_drop_finals(l);
+    }
     ListState& s = state_of(l);
     if (!s.submitted) {
         for (const ListState::RingUse& u : s.ringUses) {
@@ -3591,6 +3638,28 @@ void STDMETHODCALLTYPE shadingRateHook(ID3D12GraphicsCommandList5* l, D3D12_SHAD
     }
     shadingRateOriginal(l, rate, c);
 }
+using ClearUavFloatFn = void(STDMETHODCALLTYPE*)(List*, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+                                                 ID3D12Resource*, const FLOAT[4], UINT, const D3D12_RECT*);
+using ClearUavUintFn = void(STDMETHODCALLTYPE*)(List*, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+                                                ID3D12Resource*, const UINT[4], UINT, const D3D12_RECT*);
+ClearUavFloatFn clearUavFloatOriginal;
+ClearUavUintFn clearUavUintOriginal;
+void STDMETHODCALLTYPE clearUavFloatHook(List* l, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c,
+                                         ID3D12Resource* r, const FLOAT v[4], UINT n, const D3D12_RECT* rects) {
+    if (!ownCalls && r) {
+        const AaStateClock clock;
+        note_any_write(state_of(l), r);
+    }
+    clearUavFloatOriginal(l, g, c, r, v, n, rects);
+}
+void STDMETHODCALLTYPE clearUavUintHook(List* l, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c,
+                                        ID3D12Resource* r, const UINT v[4], UINT n, const D3D12_RECT* rects) {
+    if (!ownCalls && r) {
+        const AaStateClock clock;
+        note_any_write(state_of(l), r);
+    }
+    clearUavUintOriginal(l, g, c, r, v, n, rects);
+}
 void STDMETHODCALLTYPE shadingImageHook(ID3D12GraphicsCommandList5* l, ID3D12Resource* image) {
     if (!ownCalls) {
         const AaStateClock clock;
@@ -3634,6 +3703,10 @@ bool aa_state_hooks(bool on) {
                   reinterpret_cast<void**>(&stencilOriginal)) &&
               set(aaListVtable, simqvfr_slot_SetPredication(), reinterpret_cast<void*>(&predicationHook),
                   reinterpret_cast<void**>(&predicationOriginal)) &&
+              set(aaListVtable, simqvfr_slot_ClearUnorderedAccessViewFloat(),
+                  reinterpret_cast<void*>(&clearUavFloatHook), reinterpret_cast<void**>(&clearUavFloatOriginal)) &&
+              set(aaListVtable, simqvfr_slot_ClearUnorderedAccessViewUint(), reinterpret_cast<void*>(&clearUavUintHook),
+                  reinterpret_cast<void**>(&clearUavUintOriginal)) &&
               set(aaList1Vtable, simqvfr_slot_SetViewInstanceMask(), reinterpret_cast<void*>(&viewMaskHook),
                   reinterpret_cast<void**>(&viewMaskOriginal)) &&
               set(aaList5Vtable, simqvfr_slot_RSSetShadingRate(), reinterpret_cast<void*>(&shadingRateHook),
@@ -3673,7 +3746,7 @@ bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y
 void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
                                       const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
     HookClock clock(kHookLists);
-    if (!ownCalls && dst && dst->pResource) note_any_write(state_of(l), dst->pResource);
+    if (!ownCalls && dst && dst->pResource && aa_auto()) note_any_write(state_of(l), dst->pResource);
     if (!ownCalls && opts.census && dst && src && dst->pResource && src->pResource) {
         Room rs, rd;
         const bool fromRoom = room_of(src->pResource, &rs), intoRoom = room_of(dst->pResource, &rd);
@@ -3775,7 +3848,7 @@ ResolveFn resolveOriginal;
 void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID3D12Resource* src, UINT srcSub,
                                    DXGI_FORMAT format) {
     if (ownCalls || passing) return resolveOriginal(l, dst, dstSub, src, srcSub, format);
-    note_any_write(state_of(l), dst);
+    if (aa_auto()) note_any_write(state_of(l), dst);
     {
         Passing p;  // (a wrapping layer's own hook below ours passes it through)
         resolveOriginal(l, dst, dstSub, src, srcSub, format);
@@ -4084,6 +4157,16 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     s.dsBound = s.dsRoom = false;
     s.rtFirst = nullptr;
     s.finalTarget = {};
+    s.plainTargetsN = 0;
+    if (aa_auto() && (!n || rts) && n <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+        for (UINT i = 0; i < n; ++i) {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = single ? rts[0] : rts[i];
+            if (single) h.ptr += static_cast<SIZE_T>(i) * rtvStep;
+            if (ID3D12Resource* t = aa_target_of(h)) s.plainTargets[s.plainTargetsN++] = t;
+        }
+        if (ds)
+            if (ID3D12Resource* t = aa_target_of(*ds)) s.plainTargets[s.plainTargetsN++] = t;
+    }
     s.otherRts = static_cast<uint8_t>(std::min<UINT>(n, 8) + (ds ? 1 : 0));  // (until the views are looked at)
     s.roomRts = 0;
     s.roomDepth = false;
@@ -4164,6 +4247,8 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
                                     const D3D12_RECT* r) {
     HookClock clock(kHookLists);
     clearRtvOriginal(l, h, c, n, r);
+    if (!ownCalls && aa_auto())
+        if (ID3D12Resource* t = aa_target_of(h)) note_any_write(state_of(l), t);
     View v;
     if (!ownCalls && is_active() && view_of(h, v) && !v.depth) {
         clearRtvOriginal(l, v.second, c, 0, nullptr);
@@ -4176,6 +4261,8 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
                                     UINT8 stencil, UINT n, const D3D12_RECT* r) {
     HookClock clock(kHookLists);
     clearDsvOriginal(l, h, f, depth, stencil, n, r);
+    if (!ownCalls && aa_auto())
+        if (ID3D12Resource* t = aa_target_of(h)) note_any_write(state_of(l), t);
     View v;
     if (!ownCalls && is_active() && view_of(h, v) && v.depth) {
         clearDsvOriginal(l, v.second, f, depth, stencil, 0, nullptr);
@@ -4311,6 +4398,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's draw)
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
+    if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
     if (twin && s.doubling) {  // one draw, four views: instance id' = 2 x the game's + focus
         focus_pass(l, s, twin);
@@ -4336,6 +4424,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's draw)
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
+    if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
     if (twin && s.doubling) {
         focus_pass(l, s, twin);
@@ -4373,6 +4462,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                                     UINT64 argOffset, ID3D12Resource* count, UINT64 countOffset) {
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
+    if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX, true);
     // Under a twin: the commands run from our copy of their arguments, each InstanceCount doubled on the GPU (the
     // count buffer as the game wrote it; a signature's own root arguments set per command as before, ours a parameter
@@ -4411,7 +4501,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
 void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Resource* src) {
     HookClock clock(kHookLists);
     if (ownCalls) return copyResourceOriginal(l, dst, src);
-    note_any_write(state_of(l), dst);
+    if (aa_auto()) note_any_write(state_of(l), dst);
     Room ra, rb;
     const bool a = room_of(dst, &ra), b = room_of(src, &rb);
     if (a) flush_writes(state_of(l));
@@ -5739,6 +5829,11 @@ std::vector<AaJob> aaJobs;  // under aaJobLock
 std::atomic<uint32_t> aaJobCount{0};
 std::atomic<uint64_t> aaSpliced{0}, aaSpliceDropped{0};  // focus views done in the deferred list, dropped
 std::atomic<uint64_t> aaDeferredLists{0}, aaFinalsDone{0}, aaFinalsRefused{0};
+std::atomic<uint64_t> aaShownAa[2] = {}, aaShownPlain[2] = {};  // final passes whose focus view was AA'd / plain
+void aa_shown(bool left, bool right) {
+    (left ? aaShownAa : aaShownPlain)[0].fetch_add(1, std::memory_order_relaxed);
+    (right ? aaShownAa : aaShownPlain)[1].fetch_add(1, std::memory_order_relaxed);
+}
 void aa_queue(const AaJob& j) {
     std::lock_guard<std::mutex> lock(aaJobLock);
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
@@ -5979,7 +6074,6 @@ void aa_sites_log() {
     static uint64_t lastDeferredTicks = 0;
     const uint64_t deferredTicks = aaDeferredTicksNow() - lastDeferredTicks;
     lastDeferredTicks += deferredTicks;
-    purge_books();
     lastLists += deferredLists, lastFinals += finals, lastRefused += refused, lastCalls += calls,
         lastTicks += stateTicks;
     const uint64_t closed = aaClosedArmed.load(std::memory_order_relaxed) - lastClosed;
@@ -5987,15 +6081,23 @@ void aa_sites_log() {
     const uint64_t spliced = aaSpliced.load(std::memory_order_relaxed) - lastSpliced;
     const uint64_t dropped = aaSpliceDropped.load(std::memory_order_relaxed) - lastDropped;
     lastSpliced += spliced, lastDropped += dropped;
+    static uint64_t lastAa[2] = {}, lastPlain[2] = {};
+    uint64_t shownAa[2], shownPlain[2];
+    for (int e = 0; e < 2; ++e) {
+        shownAa[e] = aaShownAa[e].load(std::memory_order_relaxed) - lastAa[e];
+        shownPlain[e] = aaShownPlain[e].load(std::memory_order_relaxed) - lastPlain[e];
+        lastAa[e] += shownAa[e], lastPlain[e] += shownPlain[e];
+    }
     const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     logf(
         "d3d12 multiview: focus aa: last second trigger sites (seen / done): %s %llu / %llu, %s %llu / %llu, %s %llu / "
         "%llu, %s %llu / %llu; armed but no draw before the list closed %llu; deferred lists %llu (focus views %llu, "
         "dropped %llu; final pass drawn again %llu, not %llu; %.3f ms on the submitting thread); state hooks %llu "
-        "calls %.3f ms%s",
+        "calls %.3f ms; focus images AA'd / plain: left %llu / %llu, right %llu / %llu%s",
         kAaSiteNames[0], u(seen[0]), u(done[0]), kAaSiteNames[1], u(seen[1]), u(done[1]), kAaSiteNames[2], u(seen[2]),
         u(done[2]), kAaSiteNames[3], u(seen[3]), u(done[3]), u(closed), u(deferredLists), u(spliced), u(dropped),
-        u(finals), u(refused), ms(deferredTicks), u(calls), ms(stateTicks),
+        u(finals), u(refused), ms(deferredTicks), u(calls), ms(stateTicks), u(shownAa[0]), u(shownPlain[0]),
+        u(shownAa[1]), u(shownPlain[1]),
         any || closed ? "" : "; NO trigger site seen (the focus views keep the drawn scene)");
     std::vector<std::pair<std::string, uint64_t>> why;
     {
@@ -8170,7 +8272,7 @@ struct FinalCapture {
     uint64_t frame = 0;
     bool submitted = false;
     size_t writesMark = 0;            // the list's writes before the final pass (ListState::allWrites)
-    ComPtr<ID3D12PipelineState> pso;  // (held: a release before our list ran can't free them)
+    ComPtr<ID3D12PipelineState> pso;  // (held until our deferred list's fence passed: see DeferredRing::held)
     ComPtr<ID3D12RootSignature> root;
     std::shared_ptr<const RootShape> shape;
     ID3D12DescriptorHeap* heaps[2] = {};
@@ -8199,13 +8301,35 @@ struct FinalCapture {
 };
 std::vector<FinalCapture> aaFinals;  // under aaJobLock
 // A list reset before its capture was submitted: the capture goes (its ring slots go with the list's).
+// (captures are destroyed after aaJobLock is let go: their last reference may free a room texture, whose release
+// drops the jobs that use it under that lock)
 void aa_drop_finals(const void* list) {
+    std::vector<FinalCapture> gone;
+    {
+        std::lock_guard<std::mutex> lock(aaJobLock);
+        for (auto it = aaFinals.begin(); it != aaFinals.end();)
+            if (it->gameList == list && !it->submitted) {
+                aa_count("a final pass capture dropped: its list was reset before it was submitted");
+                gone.push_back(std::move(*it));
+                it = aaFinals.erase(it);
+            } else {
+                ++it;
+            }
+    }
+}
+// The work already submitted for the frame whose capture was refused: never redrawn, dropped now.
+void aa_drop_submitted_jobs() {
+    if (!aaJobCount.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lock(aaJobLock);
-    std::erase_if(aaFinals, [&](const FinalCapture& f) {
-        const bool drop = f.gameList == list && !f.submitted;
-        if (drop) aa_count("a final pass capture dropped: its list was reset before it was submitted");
-        return drop;
-    });
+    for (auto it = aaJobs.begin(); it != aaJobs.end();)
+        if (it->submitted) {
+            aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
+            aa_count("focus work dropped: the final pass capture it was for was refused");
+            it = aaJobs.erase(it);
+        } else {
+            ++it;
+        }
+    aaJobCount.store(static_cast<uint32_t>(aaJobs.size()), std::memory_order_relaxed);
 }
 std::mutex aaRootSaidLock;
 std::vector<const void*> aaRootSaid;  // root signatures whose shape was logged (once each)
@@ -8248,6 +8372,8 @@ bool aa_capture_final(List* l, ListState& s, const PostPlan& plan) {
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         aa_count(why);
         aa_drop_jobs(l);
+        aa_drop_submitted_jobs();
+        aa_shown(false, false);
         if (say(kSayFocusAaCapture, 8))
             logf(
                 "d3d12 multiview: focus aa: the final pass not deferred (%s): its redraw in the game's list stands, no "
@@ -8292,6 +8418,7 @@ bool aa_capture_final(List* l, ListState& s, const PostPlan& plan) {
     if (s.predicated) return refuse("it is predicated");
     if (s.shadingRateImage) return refuse("a shading rate image is bound");
     if (s.roomWritesFull) return refuse("its list's room writes overflowed");
+    if (s.allWritesFull) return refuse("its list's writes overflowed (later writes can't be checked)");
     c.gameList = l;
     c.gen = s.recordGen;
     c.frame = frames.load(std::memory_order_relaxed) + 1;
@@ -8323,10 +8450,15 @@ bool aa_capture_final(List* l, ListState& s, const PostPlan& plan) {
     c.draw = s.lastDraw;
     c.plan = plan;
     c.finalTarget = s.finalTarget.resource;
+    std::vector<FinalCapture> gone;  // (destroyed after the lock: see aa_drop_finals)
     std::lock_guard<std::mutex> lock(aaJobLock);
-    std::erase_if(aaFinals, [&](const FinalCapture& f) {  // (one per list; never submitted within 8 frames: gone)
-        return (f.gameList == l && !f.submitted) || f.frame + 8 < c.frame;
-    });
+    for (auto it = aaFinals.begin(); it != aaFinals.end();)  // (one per list; never submitted within 8 frames: gone)
+        if ((it->gameList == l && !it->submitted) || it->frame + 8 < c.frame) {
+            gone.push_back(std::move(*it));
+            it = aaFinals.erase(it);
+        } else {
+            ++it;
+        }
     aaFinals.push_back(std::move(c));
     return true;
 }
@@ -8406,22 +8538,6 @@ bool book_state(ID3D12Resource* r, uint32_t sub, D3D12_RESOURCE_STATES& out, con
 }
 thread_local const void* spliceGameList = nullptr;  // (aa_deferred: the game's list the final pass was in)
 void forget_stage(ID3D12Resource* room);
-// Once a second: the books' entries of resources no longer alive (destroyed; is_live follows every resource made).
-void purge_books() {
-    if (!aa_auto()) return;
-    AcquireSRWLockExclusive(&closedLock);
-    for (auto& [q, book] : queueBooks)
-        for (auto it = book.s.begin(); it != book.s.end();)
-            it = is_live(static_cast<ID3D12Resource*>(const_cast<void*>(it->first.first))) ? std::next(it)
-                                                                                           : book.s.erase(it);
-    for (auto it = roomLastQueue.begin(); it != roomLastQueue.end();)
-        it = is_live(static_cast<ID3D12Resource*>(const_cast<void*>(it->first))) ? std::next(it)
-                                                                                 : roomLastQueue.erase(it);
-    for (auto it = roomWriteSeq.begin(); it != roomWriteSeq.end();)
-        it = is_live(static_cast<ID3D12Resource*>(const_cast<void*>(it->first))) ? std::next(it)
-                                                                                 : roomWriteSeq.erase(it);
-    ReleaseSRWLockExclusive(&closedLock);
-}
 // A resource made: no state an older one at its address left in focus_aa's books (only while its triggers run).
 void forget_book_entry(const void* r) {
     if (!aa_auto()) return;
@@ -8585,6 +8701,9 @@ struct DeferredRing {
     ComPtr<ID3D12Fence> fence;
     uint64_t counter = 0, next = 0;
     bool failed = false;
+    // The captures each slot's list drew from (pipeline, root signature, heaps, textures): released when the slot is
+    // used again, its fence passed (outside the ring's lock: a release may free a room texture).
+    std::vector<FinalCapture> held[kSlots];
 };
 // By queue; another device behind the same address (a new session) gets a new ring, the old one freed once its fence
 // passed its last list. No fixed number of queues.
@@ -8621,12 +8740,36 @@ std::shared_ptr<DeferredRing> deferred_ring(ID3D12CommandQueue* q) {
     slot = r;
     return ok ? r : nullptr;
 }
+// The captures our deferred lists drew from, let go as soon as each list's fence passed (`wait`: the tests, after
+// waiting for the last one), so the game's textures are freed about when it releases them. Destroyed outside every
+// lock (a release may free a room texture, whose release takes the jobs' lock).
+void release_held(bool wait) {
+    std::vector<std::shared_ptr<DeferredRing>> rings;
+    {
+        std::lock_guard<std::mutex> lock(deferredRingsLock);
+        for (auto& [q, ring] : deferredRings) rings.push_back(ring);
+    }
+    std::vector<FinalCapture> gone;
+    for (const std::shared_ptr<DeferredRing>& ring : rings) {
+        if (!ring || !ring->fence) continue;
+        if (wait && ring->fence->GetCompletedValue() < ring->counter)
+            ring->fence->SetEventOnCompletion(ring->counter, nullptr);
+        std::lock_guard<std::mutex> lock(ring->lock);
+        const uint64_t done = ring->fence->GetCompletedValue();
+        for (uint32_t k = 0; k < DeferredRing::kSlots; ++k)
+            if (!ring->held[k].empty() && done >= ring->value[k]) {
+                for (FinalCapture& f : ring->held[k]) gone.push_back(std::move(f));
+                ring->held[k].clear();
+            }
+    }
+}
 // The deferred list's last submission: debug_image waits for it on the session's queue when it went on another.
 std::mutex deferredLastLock;
 ComPtr<ID3D12Fence> deferredLastFence;  // (under deferredLastLock)
 ID3D12CommandQueue* deferredLastQueue = nullptr;
 uint64_t deferredLastValue = 0;
-uint64_t deferredLastFrame = 0;              // the frame (+1) it was submitted in
+uint64_t deferredLastFrame = 0;  // frames when it was submitted (the frame frame() closes next)
+std::atomic<uint64_t> deferredImageMatched{0}, deferredImageWaits{0};  // (the tests) debug_image saw this frame's
 ID3D12Device* deferredLastDevice = nullptr;  // (identity: no wait across devices)
 
 // A texture our redraw reads: its state for every subresource the same in the book (book_state's rules), else why.
@@ -8680,6 +8823,10 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     for (size_t i = 0; i + 1 < finals.size(); ++i)
         aa_count("a final pass captured again before ours ran (the later one drawn)");
     const FinalCapture& f = finals.back();
+    struct Shown {  // (each final pass counted once: per eye, its focus view AA'd or plain)
+        bool aa[2] = {};
+        ~Shown() { aa_shown(aa[0], aa[1]); }
+    } shown;
     {  // A descriptor range the game rewrote between recording and submission (legal in a volatile range: read at
         // execution) would leave our barriers on the textures it used to name: its reads listed again now.
         std::vector<ID3D12Resource*> now;
@@ -8710,11 +8857,12 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     // a texture the final pass reads among them would be read as written later.
     std::vector<ID3D12Resource*> later;
     AcquireSRWLockShared(&listLock);
-    bool after = false;
+    bool after = false, laterFull = false;
     for (UINT i = 0; i < n; ++i) {
         const auto it = lists.find(reinterpret_cast<List*>(cmds[i]));
         if (it == lists.end() || !it->second) continue;
         const std::vector<ID3D12Resource*>& w = it->second->allWrites;
+        if ((cmds[i] == f.gameList || after) && it->second->allWritesFull) laterFull = true;
         if (cmds[i] == f.gameList) {
             after = true;
             if (f.writesMark < w.size())
@@ -8733,12 +8881,14 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         return dropJobs("deferred: no list of ours for that queue (the focus views keep the drawn scene)");
     }
+    std::vector<FinalCapture> released;  // (destroyed after the ring's lock below is let go)
     std::lock_guard<std::mutex> ringLock(r->lock);
     const uint32_t slot = static_cast<uint32_t>(r->next % DeferredRing::kSlots);
     if (r->fence->GetCompletedValue() < r->value[slot]) {
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         return dropJobs("deferred: our lists' ring is busy");
     }
+    released.swap(r->held[slot]);
     // The queue's book after the game's whole submission, which queue moved each resource last, and which
     // submission wrote each room last.
     StateBook book;
@@ -8749,18 +8899,61 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     lastQueue = roomLastQueue;
     seqOf = roomWriteSeq;
     ReleaseSRWLockShared(&closedLock);
-    Own own;
-    ID3D12GraphicsCommandList* l = r->list.Get();
-    if (FAILED(r->alloc[slot]->Reset()) || FAILED(l->Reset(r->alloc[slot].Get(), nullptr))) {
-        aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
-        return dropJobs("deferred: our list didn't reset");
-    }
     submitBook = &book;
     submitQueue = q;
     submitLastQueue = &lastQueue;
-    spliceGameList = f.gameList;
+    // The final pass's reads first: a frame whose redraw can't be exact runs none of its focus AA (the game list's
+    // redraw stands). Each read from the state the book holds (a read state as it is; any other moved there and back).
+    std::vector<D3D12_RESOURCE_BARRIER> to, back;
+    const char* why = laterFull ? "a list after it wrote more textures than are tracked" : nullptr;
+    for (ID3D12Resource* res : f.reads) {
+        if (why) break;
+        if (std::find(later.begin(), later.end(), res) != later.end()) {
+            why = "a texture it reads is written again later in the game's submission";
+            break;
+        }
+        D3D12_RESOURCE_STATES st{};
+        const char* w = "";
+        if (!deferred_read_state(res, st, w)) {
+            why = w;
+            break;
+        }
+        if (st & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) continue;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        to.push_back(b);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        back.push_back(b);
+    }
+    if (why) {
+        submitBook = nullptr;
+        submitQueue = nullptr;
+        submitLastQueue = nullptr;
+        aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
+        aa_count("deferred: the final pass not drawn again (a texture it reads)");
+        if (say(kSayFocusAaDeferred, 8))
+            logf(
+                "d3d12 multiview: focus aa: the final pass not drawn again in our deferred list: %s (its redraw in the "
+                "game's list stands, no focus AA this frame)",
+                why);
+        return dropJobs("deferred: its final pass can't be drawn again exactly (the line above)");
+    }
+    Own own;
+    ID3D12GraphicsCommandList* l = r->list.Get();
+    if (FAILED(r->alloc[slot]->Reset()) || FAILED(l->Reset(r->alloc[slot].Get(), nullptr))) {
+        submitBook = nullptr;
+        submitQueue = nullptr;
+        submitLastQueue = nullptr;
+        aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
+        return dropJobs("deferred: our list didn't reset");
+    }
     uint64_t done = 0;
     for (const AaJob& j : mine) {
+        if (j.frame + 1 < f.frame) {  // (queued more than a frame before this final pass: not this frame's)
+            aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
+            aa_count("deferred: queued more than a frame before the final pass");
+            continue;
+        }
         // (a room it reads or writes written again after its trigger, by its own list or a list submitted later:
         // what it would read isn't what the trigger saw)
         const ID3D12Resource* const used[4] = {j.in[0], j.in[1], j.in[2], j.target};
@@ -8794,8 +8987,12 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         a.motionScale[0] = j.motionScale[0], a.motionScale[1] = j.motionScale[1];
         a.flags = j.flags;
         a.exactOnly = true;
-        if (focus_aa(a) == 1) {
+        spliceGameList = j.gameList;  // (the mod's upscaler matches the trigger's list: FocusUpscale::gameList)
+        const int ran = focus_aa(a);
+        spliceGameList = nullptr;
+        if (ran == 1) {
             ++done;
+            shown.aa[j.eye & 1] = true;
             aaSiteDone[j.site].fetch_add(1, std::memory_order_relaxed);
             aaRanFrame[j.eye].store(j.frame, std::memory_order_relaxed);
         } else {
@@ -8803,42 +9000,11 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             aa_count("deferred: focus_aa refused (its line says why)");
         }
     }
-    // The final pass drawn again into our texture, as the game drew it: its reads from the states the book holds
-    // (a read state or COMMON as they are, promoted by the read; any other moved there and back), then the focus image.
-    std::vector<D3D12_RESOURCE_BARRIER> to, back;
-    const char* why = nullptr;
-    for (ID3D12Resource* res : f.reads) {
-        if (std::find(later.begin(), later.end(), res) != later.end()) {
-            why = "a texture it reads is written again later in the game's submission";
-            break;
-        }
-        D3D12_RESOURCE_STATES st{};
-        const char* w = "";
-        if (!deferred_read_state(res, st, w)) {
-            why = w;
-            break;
-        }
-        if (st == D3D12_RESOURCE_STATE_COMMON || (st & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) continue;
-        D3D12_RESOURCE_BARRIER b{};
-        b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
-        to.push_back(b);
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        back.push_back(b);
-    }
     submitBook = nullptr;
     submitQueue = nullptr;
     submitLastQueue = nullptr;
-    spliceGameList = nullptr;
     bool redrawn = false;
-    if (why) {
-        aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
-        aa_count("deferred: the final pass not drawn again (a texture it reads)");
-        if (say(kSayFocusAaDeferred, 8))
-            logf(
-                "d3d12 multiview: focus aa: the final pass not drawn again in our deferred list: %s (no focus image "
-                "this frame)",
-                why);
-    } else {
+    {
         if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
         l->SetDescriptorHeaps(f.heapN, f.heaps);
         l->SetGraphicsRootSignature(f.root.Get());
@@ -8901,6 +9067,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     if (FAILED(l->Close())) {
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         aa_count("deferred: our list didn't close");
+        shown.aa[0] = shown.aa[1] = false;
         return;
     }
     ID3D12CommandList* ours[] = {l};
@@ -8913,9 +9080,10 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         deferredLastFence = r->fence;
         deferredLastQueue = q;
         deferredLastValue = r->counter;
-        deferredLastFrame = frames.load(std::memory_order_relaxed) + 1;
+        deferredLastFrame = frames.load(std::memory_order_relaxed);  // (frame() closes this frame next)
         deferredLastDevice = r->device;
     }
+    r->held[slot].push_back(std::move(finals.back()));  // (until this slot's fence passed)
     aaDeferredLists.fetch_add(1, std::memory_order_relaxed);
     if (redrawn) aaFinalsDone.fetch_add(1, std::memory_order_relaxed);
     aaSpliced.fetch_add(done, std::memory_order_relaxed);
@@ -10024,6 +10192,7 @@ void vram_frame() {
 
 void frame(const Geometry& g) {
     if (opts.focusAa) proj_read(g);
+    if (aa_auto()) release_held(false);  // (the captures of our deferred lists that finished)
     const uint64_t n = frames.fetch_add(1) + 1;
     if (n == 1) {
         size_t queued;
@@ -10360,10 +10529,16 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     {  // focus_aa's deferred list wrote `raw`: on the session's queue it runs before this; on another, waited for
         std::lock_guard<std::mutex> lock(deferredLastLock);
         // (this frame's only; never across devices: a new session's queue can't wait on the old device's fence)
-        if (deferredLastFence && deferredLastQueue && deferredLastFrame == frames.load(std::memory_order_relaxed) + 1 &&
+        // (the layer calls frame() at xrEndFrame before it asks for the image: the frame just closed, or this one)
+        const uint64_t now = frames.load(std::memory_order_relaxed);
+        if (deferredLastFence && deferredLastQueue && (deferredLastFrame + 1 == now || deferredLastFrame == now) &&
             deferredLastDevice == device.Get()) {
             const bool other = deferredLastQueue != queue.Get();
-            if (other) queue->Wait(deferredLastFence.Get(), deferredLastValue);
+            deferredImageMatched.fetch_add(1, std::memory_order_relaxed);
+            if (other) {
+                queue->Wait(deferredLastFence.Get(), deferredLastValue);
+                deferredImageWaits.fetch_add(1, std::memory_order_relaxed);
+            }
             static std::atomic<int> queueSaid{-1};
             if (queueSaid.exchange(other ? 1 : 0) != (other ? 1 : 0))
                 logf("d3d12 multiview: focus aa: the deferred list runs on %s",
@@ -11120,6 +11295,11 @@ bool aa_setup(ID3D12Device* d) {
     aa.fsrOk = fsr::start12(d, folder.c_str(), fsr::Provider::Newest, aa.why);
     // (with the mod's upscaler asked for, FSR is only its fallback: the rest is set up without it)
     if (!aa.fsrOk && !(opts.focusAaFlags & kFocusAaModUpscaler)) return false;
+    if (!aa.fsrOk && say(kSayFocusAaFsrOff, 1))
+        logf(
+            "d3d12 multiview: focus aa: FSR didn't start (%s): the mod's upscaler alone (a focus view it declines "
+            "keeps the game's own output)",
+            aa.why.c_str());
     ComPtr<ID3DBlob> code, errors, blob;
     if (FAILED(D3DCompile(kFocusMvCs, sizeof(kFocusMvCs) - 1, "mv12_focus_mv", nullptr, nullptr, "main", "cs_5_0", 0, 0,
                           &code, &errors))) {
@@ -11224,6 +11404,7 @@ void set_focus_aa_for_tests(bool on, int32_t flags) {
     opts.focusAa = on;
     opts.focusAaFlags = flags;
     aa_state_hooks(on);  // (off: the shipping hook set again, as without focus_aa's triggers)
+    if (!on) release_held(true);
 }
 bool queue_focus_job_for_tests(ID3D12GraphicsCommandList* list, int eye, ID3D12Resource* colour, ID3D12Resource* depth,
                                ID3D12Resource* motion, ID3D12Resource* target) {
@@ -11242,6 +11423,19 @@ bool queue_focus_job_for_tests(ID3D12GraphicsCommandList* list, int eye, ID3D12R
     j.gen = s.recordGen;
     aa_queue(j);
     return true;
+}
+bool hold_in_capture_for_tests(ID3D12GraphicsCommandList* list, ID3D12Resource* resource) {
+    std::lock_guard<std::mutex> lock(aaJobLock);
+    for (FinalCapture& f : aaFinals)
+        if (f.gameList == list && !f.submitted) {
+            f.readRefs.emplace_back(resource);
+            return true;
+        }
+    return false;
+}
+void deferred_image_counts(uint64_t& matched, uint64_t& waits) {
+    matched = deferredImageMatched.load();
+    waits = deferredImageWaits.load();
 }
 void deferred_views(uint64_t& done, uint64_t& dropped) {
     done = aaSpliced.load();

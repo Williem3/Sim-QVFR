@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <string>
@@ -4319,6 +4320,7 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                 bList->Close();
                 ID3D12Resource* extra = nullptr;  // (a control's texture in slot 102, moved by B when `extraMove`)
                 bool extraMove = false;
+                ID3D12Resource* jobTarget[2] = {colour.Get(), colour.Get()};  // (the jobs' hand-back targets)
                 auto recordA = [&](bool queueJobs) {  // the scene colour room moved and back (a scene list's copy)
                     aAlloc->Reset();
                     aList->Reset(aAlloc.Get(), nullptr);
@@ -4330,12 +4332,27 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     aList->ResourceBarrier(1, &b);
                     for (int e = 0; queueJobs && e < 2; ++e)
                         mv::queue_focus_job_for_tests(aList.Get(), e, colour.Get(), colour.Get(), colour.Get(),
-                                                      colour.Get());
+                                                      jobTarget[e]);
                     aList->Close();
                 };
+                // The final pass's variants (the controls): its pipeline and root signature, a root UAV, predication,
+                // a blend factor; and a list C after B in the same call.
+                ID3D12PipelineState* bPso = tonemapPso.Get();
+                ID3D12RootSignature* bRoot = gRoot.Get();
+                D3D12_GPU_VIRTUAL_ADDRESS bRootUav = 0;
+                ID3D12Resource* bPredicate = nullptr;
+                bool bBlendSet = false;
+                const float bBlend[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+                std::function<void(ID3D12GraphicsCommandList*)> recordC;
+                ComPtr<ID3D12CommandAllocator> cAlloc;
+                ComPtr<ID3D12GraphicsCommandList> cList;
+                r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cAlloc));
+                r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cAlloc.Get(), nullptr,
+                                            IID_PPV_ARGS(&cList));
+                cList->Close();
                 auto recordB = [&](bool arm) {  // the final pass into the submitted image (as tonemap above)
                     bAlloc->Reset();
-                    bList->Reset(bAlloc.Get(), tonemapPso.Get());
+                    bList->Reset(bAlloc.Get(), bPso);
                     ID3D12GraphicsCommandList* bl = bList.Get();
                     ID3D12DescriptorHeap* hs[] = {big.Get()};
                     bl->SetDescriptorHeaps(1, hs);
@@ -4364,10 +4381,14 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
                     bl->RSSetViewports(1, &whole);
                     bl->RSSetScissorRects(1, &sc);
-                    bl->SetGraphicsRootSignature(gRoot.Get());
+                    bl->SetGraphicsRootSignature(bRoot);
                     bl->SetGraphicsRootDescriptorTable(0, gpuAt(100));
+                    if (bRootUav) bl->SetGraphicsRootUnorderedAccessView(1, bRootUav);
+                    if (bBlendSet) bl->OMSetBlendFactor(bBlend);
                     bl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    if (bPredicate) bl->SetPredication(bPredicate, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
                     bl->DrawInstanced(3, 1, 0, 0);
+                    if (bPredicate) bl->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
                     for (auto& x : b4) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
                     bl->ResourceBarrier(nb, b4);
                     bl->Close();
@@ -4377,8 +4398,14 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     std::thread tb([&] { recordB(arm); });
                     ta.join();
                     tb.join();
-                    ID3D12CommandList* lists[] = {aList.Get(), bList.Get()};
-                    r.queue->ExecuteCommandLists(2, lists);
+                    if (recordC) {
+                        cAlloc->Reset();
+                        cList->Reset(cAlloc.Get(), nullptr);
+                        recordC(cList.Get());
+                        cList->Close();
+                    }
+                    ID3D12CommandList* lists[] = {aList.Get(), bList.Get(), cList.Get()};
+                    r.queue->ExecuteCommandLists(recordC ? 3 : 2, lists);
                     r.wait();
                 };
                 auto focusImage = [&]() {  // the focus image's bytes (empty: none)
@@ -4497,6 +4524,11 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                 both(false);
                 mv::deferred_counts(l1, fin1, x1);
                 const bool unknownRefused = x1 == x0 + 1 && fin1 == fin0;
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred control: a texture no barrier ever set, redrawn=%llu "
+                    "-> %s\n",
+                    static_cast<unsigned long long>(fin1 - fin0),
+                    unknownRefused ? "FAIL as it must" : "CHECK (drawn again from a guessed state)");
                 // Control 3: slot 102 rewritten after B was recorded, before its submission (legal for a volatile
                 // range: the GPU reads it at execution): the capture's reads are stale.
                 r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 102), cpuAt(stage.Get(), 2),
@@ -4517,11 +4549,6 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     "recording, redrawn=%llu -> %s\n",
                     static_cast<unsigned long long>(fin1 - fin0),
                     rewriteRefused ? "FAIL as it must" : "CHECK (drawn again with stale barriers)");
-                std::printf(
-                    "d3d12 multiview gate focus aa deferred control: a texture no barrier ever set, redrawn=%llu "
-                    "-> %s\n",
-                    static_cast<unsigned long long>(fin1 - fin0),
-                    unknownRefused ? "FAIL as it must" : "CHECK (drawn again from a guessed state)");
                 // Control 2: slot 102 a simultaneous-access room texture (B moves it; its state still decays).
                 D3D12_RESOURCE_DESC simd = colour->GetDesc();
                 simd.DepthOrArraySize = 1;
@@ -4548,16 +4575,314 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     simRefused ? "FAIL as it must" : "CHECK (drawn again from a decaying state)");
                 r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 102), cpuAt(stage.Get(), 2),
                                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);  // (the exposure back)
+                // ---- the second review's checks (each: its counts before and after one frame) ----
+                uint64_t v0b = 0, d0b = 0, v1b = 0, d1b = 0;
+                const auto frameCounts = [&](auto&& run) {
+                    mv::deferred_counts(l0, fin0, x0);
+                    mv::deferred_views(v0b, d0b);
+                    run();
+                    mv::deferred_counts(l1, fin1, x1);
+                    mv::deferred_views(v1b, d1b);
+                };
+                fake.pattern = pat[0].Get();
+                // (a) the image found in the layer's order: frame() at xrEndFrame, then debug_image.
+                uint64_t m0 = 0, w0 = 0, m1 = 0, w1 = 0;
+                both(false);  // (a whole frame first: the controls above submitted frames without ending them)
+                (void)focusImage();
+                mv::deferred_image_counts(m0, w0);
+                both(false);
+                (void)focusImage();
+                mv::deferred_image_counts(m1, w1);
+                const bool matched = m1 == m0 + 1;
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred image: this frame's list found=%llu (waited on "
+                    "another queue %llu) -> %s\n",
+                    static_cast<unsigned long long>(m1 - m0), static_cast<unsigned long long>(w1 - w0),
+                    matched ? "PASS" : "CHECK");
+                // (b) a room heldByCapture only by a capture that is dropped (its list reset unsubmitted), a job using that
+                // room queued on another list: the release drops the job under the jobs' lock (no self-deadlock).
+                bool released = false;
+                {
+                    D3D12_RESOURCE_DESC roomDesc2 = colour->GetDesc();
+                    ComPtr<ID3D12Resource> room2;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &roomDesc2,
+                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                      IID_PPV_ARGS(&room2));
+                    aAlloc->Reset();
+                    aList->Reset(aAlloc.Get(), nullptr);
+                    mv::queue_focus_job_for_tests(aList.Get(), 0, colour.Get(), colour.Get(), colour.Get(),
+                                                  room2.Get());
+                    aList->Close();
+                    recordB(false);
+                    const bool heldByCapture = mv::hold_in_capture_for_tests(bList.Get(), room2.Get());
+                    room2.Reset();
+                    mv::deferred_views(v0b, d0b);
+                    bAlloc->Reset();
+                    bList->Reset(bAlloc.Get(), nullptr);  // (the capture dropped: room2's last reference)
+                    bList->Close();
+                    mv::deferred_views(v1b, d1b);
+                    released = heldByCapture && d1b == d0b + 1;
+                }
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred release: a room freed by a dropped capture, its "
+                    "queued job dropped=%d -> %s\n",
+                    released ? 1 : 0, released ? "PASS" : "CHECK");
+                // (c) one eye's hand-back target a room the final pass doesn't read: that eye dropped, the other done.
+                D3D12_RESOURCE_DESC rd4 = colour->GetDesc();
+                ComPtr<ID3D12Resource> otherRoom;
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &rd4, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                  nullptr, IID_PPV_ARGS(&otherRoom));
+                jobTarget[0] = otherRoom.Get();
+                frameCounts([&] {
+                    recordA(true);
+                    recordB(false);
+                    ID3D12CommandList* lists[] = {aList.Get(), bList.Get()};
+                    r.queue->ExecuteCommandLists(2, lists);
+                    r.wait();
+                });
+                jobTarget[0] = colour.Get();
+                const bool notRead = v1b == v0b + 1 && d1b == d0b + 1 && fin1 == fin0 + 1;
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred control: a hand-back target the final pass doesn't "
+                    "read, done=%llu dropped=%llu -> %s\n",
+                    static_cast<unsigned long long>(v1b - v0b), static_cast<unsigned long long>(d1b - d0b),
+                    notRead ? "FAIL as it must" : "CHECK (AA run where it's never seen)");
+                // A refused frame: no deferred redraw, its armed AA dropped (the fake upscaler would write pattern 2
+                // over pattern 1 in slice 1), the image the game list's redraw made (as the frame before it).
+                // (`inList` false: the core's own redraw in the game's list refuses that pass too, so no image is
+                // made and only "no deferred redraw, no AA" is checked)
+                const auto refusedPlain = [&](const char* what, bool inList = true) {
+                    const auto saveC = recordC;
+                    recordC = nullptr;
+                    both(false);
+                    const std::vector<uint8_t> before = focusImage();
+                    recordC = saveC;
+                    fake.pattern = pat[1].Get();
+                    frameCounts([&] { both(true); });
+                    fake.pattern = pat[0].Get();
+                    const int wrong = differ(before, focusImage());
+                    const bool ok = inList ? x1 == x0 + 1 && fin1 == fin0 && v1b == v0b && d1b >= d0b + 2 && wrong == 0
+                                           : fin1 == fin0 && v1b == v0b;
+                    std::printf(
+                        "d3d12 multiview gate focus aa deferred control: %s, redrawn=%llu aa_done=%llu "
+                        "image_wrong=%d -> %s\n",
+                        what, static_cast<unsigned long long>(fin1 - fin0), static_cast<unsigned long long>(v1b - v0b),
+                        wrong, ok ? "FAIL as it must" : "CHECK (drawn again, or the image isn't the plain one)");
+                    return ok;
+                };
+                // (d) written later in the same call: C copies the exposure's own value into it after B.
+                ComPtr<ID3D12Resource> expo2;
+                D3D12_RESOURCE_DESC ed = expo->GetDesc();
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ed, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                  nullptr, IID_PPV_ARGS(&expo2));
+                {
+                    r.allocator->Reset();
+                    r.list->Reset(r.allocator.Get(), nullptr);
+                    D3D12_RESOURCE_BARRIER b2[2] = {};
+                    b2[0].Transition = {expo.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE};
+                    r.list->ResourceBarrier(1, b2);
+                    r.list->CopyResource(expo2.Get(), expo.Get());
+                    std::swap(b2[0].Transition.StateBefore, b2[0].Transition.StateAfter);
+                    b2[1].Transition = {expo2.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE};
+                    r.list->ResourceBarrier(2, b2);
+                    r.list->Close();
+                    ID3D12CommandList* lists[] = {r.list.Get()};
+                    r.queue->ExecuteCommandLists(1, lists);
+                    r.wait();
+                }
+                recordC = [&](ID3D12GraphicsCommandList* c) { c->CopyResource(expo.Get(), expo2.Get()); };
+                const bool laterCopy = refusedPlain("a texture it reads copied into later in the call");
+                // (e) a root UAV in the final pass's root signature.
+                recordC = nullptr;
+                D3D12_ROOT_PARAMETER up2p[2] = {gp, {}};
+                up2p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+                up2p[1].Descriptor = {0, 9};
+                up2p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                const auto uBlob = serialize({2, up2p, 1, &smp, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+                ComPtr<ID3D12RootSignature> uRoot;
+                r.device->CreateRootSignature(0, uBlob.data(), uBlob.size(), IID_PPV_ARGS(&uRoot));
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC uPsoDesc = tp;
+                uPsoDesc.pRootSignature = uRoot.Get();
+                ComPtr<ID3D12PipelineState> uPso;
+                r.device->CreateGraphicsPipelineState(&uPsoDesc, IID_PPV_ARGS(&uPso));
+                bool rootUav = false;
+                if (uRoot && uPso) {
+                    bRoot = uRoot.Get();
+                    bPso = uPso.Get();
+                    bRootUav = hist->GetGPUVirtualAddress();
+                    rootUav =
+                        refusedPlain("a root UAV (its writes unknown: not redrawn in the game's list either)", false);
+                    bRoot = gRoot.Get();
+                    bPso = tonemapPso.Get();
+                    bRootUav = 0;
+                }
+                // (f) a predicated final pass (the predicate lets it draw).
+                D3D12_RESOURCE_DESC pb = expo->GetDesc();
+                pb = {D3D12_RESOURCE_DIMENSION_BUFFER,
+                      0,
+                      256,
+                      1,
+                      1,
+                      1,
+                      DXGI_FORMAT_UNKNOWN,
+                      {1, 0},
+                      D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                      D3D12_RESOURCE_FLAG_NONE};
+                ComPtr<ID3D12Resource> predBuf;  // (zeroed at creation: NOT_EQUAL_ZERO draws)
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pb, D3D12_RESOURCE_STATE_PREDICATION,
+                                                  nullptr, IID_PPV_ARGS(&predBuf));
+                bPredicate = predBuf.Get();
+                const bool predicated = refusedPlain("a predicated final pass");
+                bPredicate = nullptr;
+                // (g) a clear and a draw into a texture the final pass reads, later in the call (slot 102 a render
+                // target texture of the right size; its states set through the hooked queue first).
+                D3D12_RESOURCE_DESC rtDesc = expo->GetDesc();
+                rtDesc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+                rtDesc.Width = rtDesc.Height = 4;
+                rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                ComPtr<ID3D12Resource> rtTex;
+                ComPtr<ID3D12DescriptorHeap> rtHeap;
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &rtDesc,
+                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtTex));
+                const D3D12_DESCRIPTOR_HEAP_DESC rth{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                r.device->CreateDescriptorHeap(&rth, IID_PPV_ARGS(&rtHeap));
+                const D3D12_CPU_DESCRIPTOR_HANDLE rtTexRtv = rtHeap->GetCPUDescriptorHandleForHeapStart();
+                D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
+                rtvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                r.device->CreateRenderTargetView(rtTex.Get(), &rtvd, rtTexRtv);
+                D3D12_SHADER_RESOURCE_VIEW_DESC rsv = sv2;
+                rsv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                r.device->CreateShaderResourceView(rtTex.Get(), &rsv, cpuAt(big.Get(), 102));
+                r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 110), cpuAt(stage.Get(), 0),
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);  // (C's draw reads 110-112)
+                r.device->CreateShaderResourceView(veilTex.Get(), &sv2, cpuAt(big.Get(), 111));
+                r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 112), cpuAt(stage.Get(), 2),
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                {
+                    ComPtr<ID3D12CommandAllocator> sa;
+                    ComPtr<ID3D12GraphicsCommandList> sl;
+                    r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&sa));
+                    r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, sa.Get(), nullptr,
+                                                IID_PPV_ARGS(&sl));
+                    const float zero[4] = {};
+                    sl->ClearRenderTargetView(rtTexRtv, zero, 0, nullptr);
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Transition = {rtTex.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    sl->ResourceBarrier(1, &b);
+                    sl->Close();
+                    ID3D12CommandList* lists[] = {sl.Get()};
+                    r.queue->ExecuteCommandLists(1, lists);  // (through the hook: the book has its state)
+                    r.wait();
+                }
+                frameCounts([&] { both(false); });
+                const bool rtKnown = fin1 == fin0 + 1 && x1 == x0;  // (without C: drawn again)
+                const auto intoRt = [&](ID3D12GraphicsCommandList* c, bool draw) {
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Transition = {rtTex.Get(), 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET};
+                    c->ResourceBarrier(1, &b);
+                    D3D12_RESOURCE_BARRIER reads[3] = {};  // (C's draw reads the scene colour, veil and exposure)
+                    reads[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                           D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    reads[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    reads[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    if (draw) {
+                        c->ResourceBarrier(3, reads);
+                        ID3D12DescriptorHeap* hs[] = {big.Get()};
+                        c->SetDescriptorHeaps(1, hs);
+                        c->SetPipelineState(tonemapPso.Get());
+                        c->OMSetRenderTargets(1, &rtTexRtv, FALSE, nullptr);
+                        const D3D12_VIEWPORT vp{0, 0, 4, 4, 0, 1};
+                        const D3D12_RECT sc4{0, 0, 4, 4};
+                        c->RSSetViewports(1, &vp);
+                        c->RSSetScissorRects(1, &sc4);
+                        c->SetGraphicsRootSignature(gRoot.Get());
+                        c->SetGraphicsRootDescriptorTable(0, gpuAt(110));
+                        c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        c->DrawInstanced(3, 1, 0, 0);
+                        for (auto& x : reads) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                        c->ResourceBarrier(3, reads);
+                    } else {
+                        const float zero[4] = {};
+                        c->ClearRenderTargetView(rtTexRtv, zero, 0, nullptr);
+                    }
+                    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                    c->ResourceBarrier(1, &b);
+                };
+                recordC = [&](ID3D12GraphicsCommandList* c) { intoRt(c, false); };
+                frameCounts([&] { both(false); });
+                const bool laterClear = x1 == x0 + 1 && fin1 == fin0;
+                recordC = [&](ID3D12GraphicsCommandList* c) { intoRt(c, true); };
+                frameCounts([&] { both(false); });
+                const bool laterDraw = x1 == x0 + 1 && fin1 == fin0;
+                recordC = nullptr;
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred control: written later by a clear=%d, by a draw=%d "
+                    "(without them drawn again=%d) -> %s\n",
+                    laterClear ? 1 : 0, laterDraw ? 1 : 0, rtKnown ? 1 : 0,
+                    laterClear && laterDraw && rtKnown ? "FAIL as it must" : "CHECK");
+                r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 102), cpuAt(stage.Get(), 2),
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);  // (the exposure back)
+                // (h) the blend factor replayed: the deferred image equals the game list's (focus_aa off) one.
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC bp = tp;
+                D3D12_RENDER_TARGET_BLEND_DESC& rb0 = bp.BlendState.RenderTarget[0];
+                rb0.BlendEnable = TRUE;
+                rb0.SrcBlend = rb0.SrcBlendAlpha = D3D12_BLEND_BLEND_FACTOR;
+                rb0.DestBlend = rb0.DestBlendAlpha = D3D12_BLEND_ZERO;
+                rb0.BlendOp = rb0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                rb0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                ComPtr<ID3D12PipelineState> blendPso;
+                r.device->CreateGraphicsPipelineState(&bp, IID_PPV_ARGS(&blendPso));
+                bool blendOk = false;
+                int blendDiff = -1, blendVsPlain = -1;
+                if (blendPso) {
+                    bPso = blendPso.Get();
+                    bBlendSet = true;
+                    mv::set_focus_aa_for_tests(false, 0);
+                    both(false);
+                    const std::vector<uint8_t> inList = focusImage();
+                    mv::set_focus_aa_for_tests(true, mv::kFocusAaAuto | mv::kFocusAaModUpscaler);
+                    frameCounts([&] { both(false); });
+                    const std::vector<uint8_t> deferredImg = focusImage();
+                    blendDiff = differ(inList, deferredImg);
+                    blendVsPlain = wrongVsNoAa(inList);
+                    blendOk = fin1 == fin0 + 1 && blendDiff == 0 && blendVsPlain > total / 4;
+                    bPso = tonemapPso.Get();
+                    bBlendSet = false;
+                }
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred blend: deferred vs the game list's image differ=%d "
+                    "(blend factor 0.5 vs plain %d) -> %s\n",
+                    blendDiff, blendVsPlain, blendOk ? "PASS" : "CHECK");
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred control: written later by a copy=%d, a root "
+                    "UAV=%d, predicated=%d (refused with the plain image) -> %s\n",
+                    laterCopy ? 1 : 0, rootUav ? 1 : 0, predicated ? 1 : 0,
+                    laterCopy && rootUav && predicated ? "FAIL as it must" : "CHECK");
+                const bool moreOk = matched && released && notRead && laterCopy && rootUav && predicated && rtKnown &&
+                                    laterClear && laterDraw && blendOk;
+                fake.pattern = nullptr;
                 mv::set_focus_upscaler(nullptr, nullptr);
                 mv::set_focus_aa_for_tests(false, 0);  // (the shipping hook set again)
                 mv::set_stages(mv::kStagePost, false);
                 check(
-                    deferredOk && unknownRefused && rewriteRefused && simRefused && errors("deferred controls") == 0,
+                    deferredOk && unknownRefused && rewriteRefused && simRefused && moreOk &&
+                        errors("deferred controls") == 0,
                     "focus aa deferred: through the hooked queue, our list after the game's call draws the final pass "
                     "again with the queued AA in slice 1 (a fake upscaler's pattern reaches the focus image), work "
                     "queued in an earlier call too, a reset list's capture dropped, two threads submitting at once; "
                     "0 debug errors; a texture no barrier set, a descriptor rewritten after recording and a "
-                    "simultaneous-access room refused");
+                    "simultaneous-access room refused; the image matched in the layer's order; a room released by a "
+                    "dropped capture with a job queued (no self-deadlock); a target not read dropped; written later "
+                    "(a copy, a clear, a draw), a root UAV and predication refused with the plain image; the blend "
+                    "factor replayed");
             }
             // No debug fallback: no final pass (the image not submitted), only HDR intermediates doubled, for 31 frames
             // and with the scene drawn: the source is none, nothing composed (the periphery alone), never the debug
