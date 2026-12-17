@@ -2952,6 +2952,58 @@ void velocity_checks() {
           "the divide by w");
 }
 
+// focus_aa's camera motion: a packing pass that, where a pixel's motion texel is zero, rebuilds its position from
+// depth with an inverse and writes k x (current - previous) NDC of two projections in the texel's own convention.
+// Found by structure: its constant buffer, the three 4-register blocks, the factor, y negated, the pixel offset row.
+// Control: the same pass without the zero test (camera motion everywhere: not standing in for the texel) isn't taken.
+constexpr char kPackingCs[] = R"(
+cbuffer Pack : register(b0, space3) {
+    column_major float4x4 inverseViewProj; column_major float4x4 viewProj; column_major float4x4 prevViewProj;
+    float2 rcpRes; float2 jitter; int4 indices; float4 misc; float2 pixelOffset; float2 pad;
+};
+Texture2D<float> depthT : register(t0);
+Texture2D<float2> velT : register(t1);
+RWTexture2D<float2> outT : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    const uint2 px = uint2(pixelOffset + float2(id.xy));
+    const float d = depthT.Load(int3(px, 0));
+    const float2 v = velT.Load(int3(px, 0));
+    float2 o = 0;
+    if (v.x == 0 && v.y == 0) {
+        const float2 uv = (float2(id.xy) + 0.5) * rcpRes;
+        const float4 ndc = float4(uv.x * 2 - 1, -(uv.y * 2 - 1), d, 1);
+        const float4 p = mul(inverseViewProj, ndc);
+        const float4 w = float4(p.xyz / p.w, 1);
+        const float4 c = mul(viewProj, w), q = mul(prevViewProj, w);
+        o = (c.xy / c.w - q.xy / q.w) * float2(0.5, -0.5);
+    }
+    const float2 own = float2(v.x, -v.y);
+    outT[px] = (v.x != 0 || v.y != 0 ? own : o) * misc.z;
+})";
+void camera_motion_checks() {
+    const auto cs = compile(kPackingCs, L"cs_6_0", true, L"main");
+    const dxil::CameraMotionEncoding e = dxil::camera_motion_encoding(dxil::disassemble(cs.data(), cs.size()));
+    const bool ok = e.found && e.cbSpace == 3 && e.cbReg == 0 && e.inverse == 0 && e.current == 4 && e.previous == 8 &&
+                    e.factor[0] == 0.5f && e.factor[1] == 0.5f && e.yNegated && e.pixelOffsetRow == 15;
+    std::string all = kPackingCs;
+    all.replace(all.find("if (v.x == 0 && v.y == 0) {"), 27, "{");
+    all.replace(all.find("(v.x != 0 || v.y != 0 ? own : o)"), 32, "o");
+    const auto cs2 = compile(all.c_str(), L"cs_6_0", true, L"main");
+    const dxil::CameraMotionEncoding n = dxil::camera_motion_encoding(dxil::disassemble(cs2.data(), cs2.size()));
+    std::printf(
+        "dxil gate focus aa camera motion: found=%d cb space %u register %u, rows %d-%d inverse, %d-%d current, "
+        "%d-%d previous, factor %.2f,%.2f, y negated %d, pixel offset row %d (%s) -> %s\n",
+        e.found ? 1 : 0, e.cbSpace, e.cbReg, e.inverse, e.inverse + 3, e.current, e.current + 3, e.previous,
+        e.previous + 3, e.factor[0], e.factor[1], e.yNegated ? 1 : 0, e.pixelOffsetRow, e.why.c_str(),
+        ok ? "PASS" : "CHECK");
+    std::printf(
+        "dxil gate focus aa camera motion control: camera motion everywhere (no zero test), found=%d (%s) -> %s\n",
+        n.found ? 1 : 0, n.why.c_str(), n.found ? "CHECK (taken)" : "FAIL as it must");
+    check(ok && !n.found,
+          "focus aa: a packing pass's camera motion found by structure (its buffer, inverse, current and previous "
+          "blocks, factor, y, pixel offset row); not without the zero test");
+}
+
 void projection_checks() {
     const auto vs = compile(kProjVs, L"vs_6_5", true, L"main");
     const dxil::ProjectionPair p = dxil::projection_pair(dxil::disassemble(vs.data(), vs.size()));
@@ -3386,6 +3438,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
 
     projection_checks();
     velocity_checks();
+    camera_motion_checks();
     {  // an entry point not called main (games compile with their own names, e.g. VS)
         std::string source = kStereoVs;
         source.replace(source.find("VOut main("), 10, "VOut VS(");

@@ -5692,6 +5692,9 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                     mv::set_focus_upscaler(fakeUp, &seen);
                     const float told[2] = {0.25f, -0.125f};
                     ID3D12PipelineState* velPso = vPso.Get();
+                    bool staticScene = false;             // (the velocity pass: zero but for a small object)
+                    ComPtr<ID3D12Resource> quadSmall;     // (that object's quad)
+                    std::function<void()> afterVelocity;  // (the packing pass, when run)
                     auto velocityPass = [&]() {
                         begin(velPso);
                         r.list->OMSetRenderTargets(1, &velRtv, FALSE, nullptr);
@@ -5703,8 +5706,13 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                         r.list->SetGraphicsRootSignature(vRoot.Get());
                         r.list->SetGraphicsRootConstantBufferView(0, vConst->GetGPUVirtualAddress());
                         r.list->SetGraphicsRootConstantBufferView(1, vConst->GetGPUVirtualAddress() + 512);
+                        if (staticScene) {  // (no motion written for static geometry: zero there)
+                            const float none[4] = {};
+                            r.list->ClearRenderTargetView(velRtv, none, 0, nullptr);
+                        }
                         r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                        const D3D12_VERTEX_BUFFER_VIEW qv{vQuad->GetGPUVirtualAddress(), 48, 12};
+                        const D3D12_VERTEX_BUFFER_VIEW qv{(staticScene ? quadSmall : vQuad)->GetGPUVirtualAddress(), 48,
+                                                          12};
                         r.list->IASetVertexBuffers(0, 1, &qv);
                         r.list->DrawInstanced(4, 2, 0, 0);
                         run();
@@ -5770,6 +5778,7 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                     auto frameAce = [&](bool m) {
                         record(true);
                         velocityPass();
+                        if (afterVelocity) afterVelocity();
                         if (hiZPass) {  // (made by a single pass after the scene: its slice 1 never drawn)
                             begin(nullptr);
                             const float far0[4] = {0, 0, 0, 0};
@@ -5878,6 +5887,156 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                         std::memcpy(lastColour, ct, sizeof(ct));
                         lastExpo = et;
                     }
+                    // ACE's ground: static geometry writes no motion (its velocity room 0 there; only a small object
+                    // drawn), and a packing pass (a dispatch per eye, its constant buffer the inverse, current and
+                    // previous projections and the eye's pixel offset) makes the camera motion from depth. The focus
+                    // views' vectors at a static texel must be the camera move (the core's own camera motion, from
+                    // the packing pass's rows of this frame).
+                    static const char kPackCs[] = R"(
+cbuffer Pack : register(b0) {
+    column_major float4x4 inverseViewProj; column_major float4x4 viewProj; column_major float4x4 prevViewProj;
+    float2 rcpRes; float2 jitter; int4 indices; float4 misc; float2 pixelOffset; float2 pad;
+};
+Texture2D<float> depthT : register(t0);
+Texture2D<float2> velT : register(t1);
+RWTexture2D<float2> outT : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    const uint2 px = uint2(pixelOffset + float2(id.xy));
+    const float d = depthT.Load(int3(px, 0));
+    const float2 v = velT.Load(int3(px, 0));
+    float2 o = 0;
+    if (v.x == 0 && v.y == 0) {
+        const float2 uv = (float2(id.xy) + 0.5) * rcpRes;
+        const float4 ndc = float4(uv.x * 2 - 1, -(uv.y * 2 - 1), d, 1);
+        const float4 p = mul(inverseViewProj, ndc);
+        const float4 w = float4(p.xyz / p.w, 1);
+        const float4 c = mul(viewProj, w), q = mul(prevViewProj, w);
+        o = (c.xy / c.w - q.xy / q.w) * float2(0.5, -0.5);
+    }
+    const float2 own = float2(v.x, -v.y);
+    outT[px] = (v.x != 0 || v.y != 0 ? own : o) * misc.z;
+})";
+                    const auto packCs =
+                        dxil::compile_hlsl(kPackCs, {L"-T", L"cs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &verr);
+                    D3D12_DESCRIPTOR_RANGE pr[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0},
+                                                    {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0}};
+                    D3D12_ROOT_PARAMETER pp3[3] = {};
+                    pp3[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                    pp3[0].Descriptor = {0, 0};
+                    pp3[1].ParameterType = pp3[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                    pp3[1].DescriptorTable = {1, &pr[0]};
+                    pp3[2].DescriptorTable = {1, &pr[1]};
+                    const auto pBlob = serialize({3, pp3, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+                    ComPtr<ID3D12RootSignature> packRoot;
+                    r.device->CreateRootSignature(0, pBlob.data(), pBlob.size(), IID_PPV_ARGS(&packRoot));
+                    uint32_t pc0 = 0, pf0 = 0, pc1 = 0, pf1 = 0;
+#ifdef SIMQVFR_MV12_CAMERA_MOTION
+                    mv::camera_motion_counts(pc0, pf0);
+#endif
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC pkd{};
+                    pkd.pRootSignature = packRoot.Get();
+                    pkd.CS = {packCs.data(), packCs.size()};
+                    ComPtr<ID3D12PipelineState> packPso;
+                    r.device->CreateComputePipelineState(&pkd, IID_PPV_ARGS(&packPso));
+                    const auto pUntil = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                    do {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#ifdef SIMQVFR_MV12_CAMERA_MOTION
+                        mv::camera_motion_counts(pc1, pf1);
+#endif
+                    } while (pf1 == pf0 && std::chrono::steady_clock::now() < pUntil);
+                    // its constant buffers (identity inverse and current, the previous moved by t: camera motion
+                    // -t/2 in the vectors' convention), its output (not a room: UAV only), its views
+                    ComPtr<ID3D12Resource> packCb, packOut;
+                    D3D12_RESOURCE_DESC pcb = cbd;
+                    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &pcb,
+                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                      IID_PPV_ARGS(&packCb));
+                    {
+                        float* c = nullptr;
+                        packCb->Map(0, nullptr, reinterpret_cast<void**>(&c));
+                        std::memset(c, 0, 1024);
+                        for (int eye = 0; eye < 2; ++eye) {
+                            float* e = c + eye * 128;  // (512 bytes apart: two buffers)
+                            for (int m = 0; m < 3; ++m)
+                                for (int k = 0; k < 4; ++k) e[m * 16 + k * 4 + k] = 1.0f;
+                            e[32 + 12] = tMove[0];  // prevViewProj's column 3: the translation
+                            e[32 + 13] = tMove[1];
+                            e[48] = 1.0f / kEye, e[49] = 1.0f / kEye;  // rcpRes
+                            e[58] = -1.0f;                             // misc.z: the sign
+                            e[60] = eye ? float(kEye) : 0.0f;          // pixelOffset
+                        }
+                        packCb->Unmap(0, nullptr);
+                    }
+                    D3D12_RESOURCE_DESC pod = vd2;
+                    pod.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pod,
+                                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                      IID_PPV_ARGS(&packOut));
+                    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &cbd,
+                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                      IID_PPV_ARGS(&quadSmall));
+                    {
+                        float* q = nullptr;
+                        quadSmall->Map(0, nullptr, reinterpret_cast<void**>(&q));
+                        const float quad[12] = {0.6f, 0.6f, 0.5f, 0.6f, 1, 0.5f, 1, 0.6f, 0.5f, 1, 1, 0.5f};
+                        std::memcpy(q, quad, sizeof(quad));
+                        quadSmall->Unmap(0, nullptr);
+                    }
+                    D3D12_SHADER_RESOURCE_VIEW_DESC vsv{};
+                    vsv.Format = DXGI_FORMAT_R16G16_FLOAT;
+                    vsv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    vsv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    vsv.Texture2D.MipLevels = 1;
+                    r.device->CreateShaderResourceView(velRoom.Get(), &vsv, cpuAt(big.Get(), 1300));
+                    r.device->CreateShaderResourceView(velRoom.Get(), &vsv, cpuAt(big.Get(), 1301));
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC puv{};
+                    puv.Format = DXGI_FORMAT_R16G16_FLOAT;
+                    puv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    r.device->CreateUnorderedAccessView(packOut.Get(), nullptr, &puv, cpuAt(big.Get(), 1302));
+                    auto packingPass = [&]() {  // the game's packing pass: a dispatch per eye
+                        begin(nullptr);
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {velRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(1, &b);
+                        r.list->SetPipelineState(packPso.Get());
+                        r.list->SetComputeRootSignature(packRoot.Get());
+                        r.list->SetComputeRootDescriptorTable(1, gpuAt(1300));
+                        r.list->SetComputeRootDescriptorTable(2, gpuAt(1302));
+                        for (int eye = 0; eye < 2; ++eye) {
+                            r.list->SetComputeRootConstantBufferView(0, packCb->GetGPUVirtualAddress() + eye * 512);
+                            r.list->Dispatch(kEye / 8, kEye / 8, 1);
+                        }
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        r.list->ResourceBarrier(1, &b);
+                        run();
+                    };
+                    staticScene = true;
+                    afterVelocity = packingPass;
+                    float camMv[2] = {};
+                    int camFrames = 0;
+                    frameAce(true);  // (the rooms learned)
+                    for (int fr = 0; fr < 4; ++fr) {
+                        uint64_t ca0 = 0, cb0 = 0, ca1 = 0, cb1 = 0;
+                        mv::deferred_views(ca0, cb0);
+                        frameAce(true);
+                        mv::deferred_views(ca1, cb1);
+                        float ct[4] = {}, et = 0;
+                        readRb(ct, camMv, et);
+                        const bool mvOk = std::fabs(camMv[0] - wantMv[0]) < 0.02f * std::fabs(wantMv[0]) + 0.01f &&
+                                          std::fabs(camMv[1] - wantMv[1]) < 0.02f * std::fabs(wantMv[1]) + 0.01f;
+                        camFrames += ca1 == ca0 + 2 && cb1 == cb0 && mvOk ? 1 : 0;
+                    }
+                    staticScene = false;  // (the packing pass stays: once found, a frame without it gets no AA)
+                    const bool camOk = camFrames == 4 && pf1 > pf0;
+                    std::printf(
+                        "d3d12 multiview gate focus aa ace fixture camera motion: static geometry writes no "
+                        "motion, the packing pass found=%d, a static texel's vectors %.3f,%.3f (want %.3f,%.3f), "
+                        "frames ok %d of 4 -> %s\n",
+                        pf1 > pf0 ? 1 : 0, camMv[0], camMv[1], wantMv[0], wantMv[1], camFrames,
+                        camOk ? "PASS" : "CHECK");
                     // The box moving with the gaze: each frame both boxes 1/16 NDC right. A static texel's vectors gain
                     // the box's move (its origin's move in eye pixels x density), from the frame the move is drawn in.
                     float boxMv[2] = {};
@@ -5989,7 +6148,7 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                         static_cast<unsigned long long>(fx1 - fx0),
                         static_cast<unsigned long long>(mv::final_passes() - finals0), mv::post_source());
                     const bool fixtureOk = framesOk == kFixtureFrames && flipOk && oldWrong && variantsOk && boxOk &&
-                                           errors("ace fixture") == 0;
+                                           camOk && errors("ace fixture") == 0;
                     std::printf(
                         "d3d12 multiview gate focus aa ace fixture: frames_ok=%d of %d; image: mark_missing=%d "
                         "rest_changed=%d; inputs: colour_was_M=%d (last %.2f); vectors_wrong=%d (last %.3f,%.3f want "

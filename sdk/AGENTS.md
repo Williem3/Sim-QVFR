@@ -519,6 +519,15 @@ pass and switches them in. What each side does:
   `in->exposure` (appended 2026-12-17); null with `exposureWanted` 1 when that state isn't exact (`focus aa: deferred:
   the game's exposure not copied: ...`): decline rather than guess one. Once your upscaler has done a focus view, FSR
   isn't used in its place for that eye (no switching); a frame the work didn't run in resets the history.
+  Camera motion: a game whose vectors room holds object motion only (zero for static geometry) and makes the camera
+  motion in a packing pass from depth is found by that pass's compute shader structure (where a texel is zero: a
+  position rebuilt from depth with one 4-register block of its constant buffer, projected with two more, k x (current
+  - previous) NDC written in the texel's convention; its pixel offset row tells the eyes' dispatches apart). Each
+  frame the core takes the root CBV address of its two dispatches and, in its deferred list, fills our vectors copy
+  where it is zero from our depth copy with those rows (each focus texel's eye position from the drawn box). Lines:
+  `focus aa: pipeline P makes camera motion from depth (...)`, once `focus aa: camera motion from the game's packing
+  pass P (rows i-j inverse, k-l current, m-n previous): N focus texels/frame filled`; a frame without its dispatches
+  (or with a constant buffer that isn't a root CBV) gets no focus AA, and says why.
   Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the
   game's output copy into a room N / N, the first draw after its inputs' copies N / N; armed but no draw before the
   list closed N[; NO trigger site seen ...]`.

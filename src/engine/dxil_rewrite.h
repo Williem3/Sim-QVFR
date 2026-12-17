@@ -138,6 +138,22 @@ struct VelocityEncoding {
 };
 VelocityEncoding velocity_encoding(const std::string& psIr);
 
+// A compute shader that makes camera motion from depth where a pixel's motion texel is zero (a game's motion-vector
+// packing pass): its constant buffer's binding, the first register of its inverse, current and previous projection
+// blocks (4 registers each), the factor that turns (current - previous) NDC into the texel's own convention, whether
+// the rebuilt position's y input is negated (y up from top-down texels), and the row holding each dispatch's pixel
+// offset (x: which eye).
+struct CameraMotionEncoding {
+    bool found = false;
+    uint32_t cbSpace = 0, cbReg = 0;
+    int inverse = -1, current = -1, previous = -1;
+    float factor[2] = {};
+    bool yNegated = false;
+    int pixelOffsetRow = -1;
+    std::string why;
+};
+CameraMotionEncoding camera_motion_encoding(const std::string& csIr);
+
 // dxcompiler.dll (and dxil.dll beside it), loaded once: from `folder` when given, else SIM_QVFR_DXC_DIR, else the core's
 // own folder (a shipped copy), else the newest Windows SDK's bin\<version>\x64 (developer PCs).
 struct DxcStatus {

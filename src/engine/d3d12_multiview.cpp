@@ -241,6 +241,7 @@ enum Said {
     kSayFocusAaVelocity,
     kSayFocusAaExposure,
     kSayFocusAaOurs,
+    kSayFocusAaCamera,
     kSayFocusAaPass,
     kSayFocusAaCut,
     kSayFocusAaNotRun
@@ -2459,7 +2460,109 @@ void cached_blob(size_t bytes, HRESULT hr) {
 // A compute pipeline's thread group size (its CS's PSV0), for cutting its dispatches to the focus views (F1b).
 SRWLOCK threadsLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12PipelineState*, std::array<uint32_t, 3>> computeThreads;
+// focus_aa's camera motion: a game's motion-vector packing pass (dxil::camera_motion_encoding), found by structure in
+// each compute pipeline's shader on a worker thread (cached by the shader's hash), and the root CBV each of its
+// dispatches this frame read its constant buffer from (one per eye).
+struct PackingPass {
+    dxil::CameraMotionEncoding enc;
+};
+SRWLOCK packingLock = SRWLOCK_INIT;
+std::unordered_map<const void*, std::shared_ptr<const PackingPass>> packingOf;  // pso -> its encoding (found ones)
+std::atomic<uint32_t> packingChecked{0}, packingFound{0};
+struct PackingWork {
+    const void* pso;
+    std::vector<uint8_t> cs;
+};
+std::mutex packingQueueLock;
+std::condition_variable packingWake;
+std::deque<PackingWork> packingQueue;
+bool packingWorker = false;
+std::unordered_map<uint64_t, std::shared_ptr<const PackingPass>> packingCache;  // by hash (null: not one)
+void packing_check(const PackingWork& w) {
+    uint64_t h = 14695981039346656037ull;
+    for (uint8_t b : w.cs) h = (h ^ b) * 1099511628211ull;
+    std::shared_ptr<const PackingPass> found;
+    bool cached = false;
+    {
+        std::lock_guard<std::mutex> lock(packingQueueLock);
+        if (const auto it = packingCache.find(h); it != packingCache.end()) found = it->second, cached = true;
+    }
+    if (!cached) {
+        const std::string ir = dxil::disassemble(w.cs.data(), w.cs.size());
+        if (ir.find("textureStore") != std::string::npos) {
+            auto e = dxil::camera_motion_encoding(ir);
+            if (e.found) {
+                auto pp = std::make_shared<PackingPass>();
+                pp->enc = e;
+                found = pp;
+            }
+        }
+        std::lock_guard<std::mutex> lock(packingQueueLock);
+        packingCache[h] = found;
+    }
+    if (found) {
+        AcquireSRWLockExclusive(&packingLock);
+        packingOf[w.pso] = found;
+        ReleaseSRWLockExclusive(&packingLock);
+        if (packingFound.fetch_add(1) < 4)
+            logf(
+                "d3d12 multiview: focus aa: pipeline %p makes camera motion from depth (cb space %u register %u; "
+                "rows %d-%d inverse, %d-%d current, %d-%d previous; factor %.3g,%.3g; y %s; pixel offset row %d)",
+                w.pso, found->enc.cbSpace, found->enc.cbReg, found->enc.inverse, found->enc.inverse + 3,
+                found->enc.current, found->enc.current + 3, found->enc.previous, found->enc.previous + 3,
+                found->enc.factor[0], found->enc.factor[1], found->enc.yNegated ? "negated" : "as is",
+                found->enc.pixelOffsetRow);
+    }
+    packingChecked.fetch_add(1);
+}
+void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs) {
+    if (!cs.pShaderBytecode || !cs.BytecodeLength) return;
+    {
+        AcquireSRWLockExclusive(&packingLock);  // (a pipeline made again at an old address: not the old one)
+        packingOf.erase(pso);
+        ReleaseSRWLockExclusive(&packingLock);
+    }
+    std::lock_guard<std::mutex> lock(packingQueueLock);
+    const auto* b = static_cast<const uint8_t*>(cs.pShaderBytecode);
+    packingQueue.push_back({pso, std::vector<uint8_t>(b, b + cs.BytecodeLength)});
+    if (!packingWorker) {
+        packingWorker = true;
+        std::thread([] {
+            for (;;) {
+                PackingWork w;
+                {
+                    std::unique_lock<std::mutex> lock(packingQueueLock);
+                    packingWake.wait(lock, [] { return !packingQueue.empty(); });
+                    w = std::move(packingQueue.front());
+                    packingQueue.pop_front();
+                }
+                try {
+                    packing_check(w);
+                } catch (...) {
+                }
+            }
+        }).detach();
+    }
+    packingWake.notify_one();
+}
+std::shared_ptr<const PackingPass> packing_of(const void* pso) {
+    AcquireSRWLockShared(&packingLock);
+    const auto it = packingOf.find(pso);
+    std::shared_ptr<const PackingPass> p = it != packingOf.end() ? it->second : nullptr;
+    ReleaseSRWLockShared(&packingLock);
+    return p;
+}
+// This frame's dispatches of the packing pass: their constant buffers (root CBV addresses).
+struct PackingCapture {
+    std::mutex lock;
+    uint64_t frame = 0;
+    const void* pso = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS va[2] = {};
+    uint32_t n = 0;
+} packingCapture;
+bool aa_auto();
 void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
+    if (object && !ownCalls && aa_auto()) packing_queue(object, cs);
     if (!object || ownCalls || !(opts.stages & kStagePost)) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
     {  // (the logs name a compute pipeline by its CS, however it was made: a stream's or a library's too)
@@ -3554,6 +3657,43 @@ struct CopyEntry {
 SRWLOCK copyCensusLock = SRWLOCK_INIT;
 std::unordered_map<std::string, CopyEntry> copyCensus;
 
+std::shared_ptr<const RootShape> shape_of(ID3D12RootSignature* r);
+// A dispatch of the packing pass: its constant buffer's root CBV (by the shader's binding) taken for this frame; one
+// that isn't a root CBV, or not set, is refused (logged once).
+void packing_capture(const ListState& s) {
+    const std::shared_ptr<const PackingPass> pp = packing_of(s.gamePso);
+    if (!pp) return;
+    const char* why = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+    const std::shared_ptr<const RootShape> shape = s.computeRoot ? shape_of(s.computeRoot) : nullptr;
+    if (!shape) {
+        why = "its root signature's shape isn't known";
+    } else {
+        int param = -1;
+        for (size_t i = 0; i < shape->params.size() && i < 64; ++i)
+            if (shape->params[i].rootCbv && shape->params[i].cbvReg == pp->enc.cbReg &&
+                shape->params[i].cbvSpace == pp->enc.cbSpace)
+                param = static_cast<int>(i);
+        if (param < 0)
+            why = "its constant buffer isn't a root CBV of its root signature";
+        else if (s.computeKind[param] != 3 || !s.computeVa[param])
+            why = "its root CBV isn't set";
+        else
+            va = s.computeVa[param];
+    }
+    if (why) {
+        if (say(kSayFocusAaCamera, 4))
+            logf("d3d12 multiview: focus aa: the packing pass's dispatch (pipeline %p) not taken: %s", s.gamePso, why);
+        return;
+    }
+    const uint64_t now = frames.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(packingCapture.lock);
+    if (packingCapture.frame != now || packingCapture.pso != s.gamePso) packingCapture.n = 0;
+    packingCapture.frame = now;
+    packingCapture.pso = s.gamePso;
+    if (packingCapture.n < 2) packingCapture.va[packingCapture.n] = va;
+    ++packingCapture.n;
+}
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     HookClock clock(kHookLists);
     if (ownCalls || passing) return dispatchOriginal(l, x, y, z);
@@ -3578,6 +3718,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     }
     const UINT groups[3] = {x, y, z};
     ListState& s = state_of(l);
+    if (aa_auto() && packingFound.load(std::memory_order_relaxed)) packing_capture(s);
     s.writesKnown = false;
     post_after(l, s, true, 0, 0, groups,
                [&](const PostPlan& plan) { dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]); });
@@ -5429,16 +5570,18 @@ void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
                                     ? DXGI_FORMAT_R16_UNORM
                                     : DXGI_FORMAT_R32_FLOAT;
         if (!c.tex || c.made.Width != rd.Width || c.made.Height != rd.Height || c.made.Format != fmt) {
-            const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                                        0,
-                                        rd.Width,
-                                        rd.Height,
-                                        1,
-                                        1,
-                                        fmt,
-                                        {1, 0},
-                                        D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                                        D3D12_RESOURCE_FLAG_NONE};
+            const D3D12_RESOURCE_DESC d{
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                0,
+                rd.Width,
+                rd.Height,
+                1,
+                1,
+                fmt,
+                {1, 0},
+                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                // (the vectors: camera motion written into them, camera_motion)
+                role == 2 ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
             const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
             ComPtr<ID3D12Resource> made;
             Own own;
@@ -6437,8 +6580,10 @@ void aa_count(const char* why) {
 
 // Once a second while focus_aa triggers itself: which trigger sites were seen (and done), none included.
 void depth_check_log();
+void camera_log();
 void aa_sites_log() {
     if (log_debug()) depth_check_log();
+    camera_log();
     static uint64_t lastSeen[kAaSites] = {}, lastDone[kAaSites] = {};
     uint64_t seen[kAaSites], done[kAaSites], any = 0;
     for (int i = 0; i < kAaSites; ++i) {
@@ -9332,6 +9477,250 @@ void depth_check_compare(ID3D12Resource* gameDepth) {
     depthCheck.frame = frames.load();
     depthCheck.stage = 2;
 }
+// Camera motion for the focus views (the game's packing pass found): where our vectors copy is zero, the position
+// rebuilt from our depth copy with the packing pass's inverse rows of the eye's constant buffer (read by its GPU
+// address: this frame's, still valid right after the game's submission) and projected with its current and previous
+// rows; k x (current - previous) NDC written in the vectors' own convention. Each focus texel's eye NDC from the drawn
+// slot geometry's box. One dispatch for both eyes (the eye's buffer by its pixel offset row: the lower x the left).
+constexpr char kCameraMotionCs[] = R"(
+cbuffer K : register(b0) { float2 eyeSize; uint2 focusSize; uint4 rects; float4 origins; float2 density;
+                           float2 factor; uint4 rowsAt; uint yNeg; uint3 pad; };
+cbuffer PA : register(b1) { float4 ra[32]; };
+cbuffer PB : register(b2) { float4 rb[32]; };
+Texture2D<float> depthT : register(t0);
+RWTexture2D<float2> vec : register(u0);
+RWByteAddressBuffer count : register(u1);
+float4 row(bool a, uint i) { return a ? ra[i] : rb[i]; }
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= 2 * focusSize.x || id.y >= focusSize.y) return;
+    const uint eye = id.x >= focusSize.x ? 1 : 0;
+    const uint2 local = uint2(id.x - eye * focusSize.x, id.y);
+    const uint2 px = uint2((eye ? rects.z : rects.x) + local.x, (eye ? rects.w : rects.y) + local.y);
+    const float2 v = vec[px];
+    if (v.x != 0 || v.y != 0) return;
+    const float pa = ra[rowsAt.w].x, pb = rb[rowsAt.w].x;
+    if (pa == pb) return;  // (the two dispatches' eyes can't be told apart: nothing written)
+    const bool useA = (eye == 0) == (pa < pb);
+    const float2 ep = (eye ? origins.zw : origins.xy) + (float2(local) + 0.5) / density;
+    const float2 uv = ep / eyeSize;
+    const float4 n = float4(uv.x * 2 - 1, yNeg ? 1 - uv.y * 2 : uv.y * 2 - 1, depthT[px], 1);
+    float4 P = 0;
+    [unroll] for (uint k = 0; k < 4; ++k) P += row(useA, rowsAt.x + k) * n[k];
+    const float4 w = float4(P.xyz / P.w, 1);
+    float4 c = 0, q = 0;
+    [unroll] for (uint j = 0; j < 4; ++j) {
+        c += row(useA, rowsAt.y + j) * w[j];
+        q += row(useA, rowsAt.z + j) * w[j];
+    }
+    vec[px] = (c.xy / c.w - q.xy / q.w) * factor;
+    count.InterlockedAdd(0, 1);
+})";
+struct CameraGpu {
+    ID3D12Device* device = nullptr;
+    bool tried = false, ready = false;
+    std::string why;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12DescriptorHeap> heap;  // 8 slots x 3 (depth SRV, vectors UAV, counter UAV)
+    UINT step = 0, slot = 0;
+    ComPtr<ID3D12Resource> counter, zero, readback;  // (a count of the texels filled, read back once)
+    int counted = 0;  // 0 not yet, 1 copied to the readback (frame in countFrame), 2 logged
+    uint64_t countFrame = 0;
+    dxil::CameraMotionEncoding enc;
+    const void* pso0 = nullptr;
+} cam;
+std::mutex camLock;
+bool camera_setup(ID3D12Device* d) {
+    if (cam.device != d) cam = {}, cam.device = d;
+    if (cam.ready) return true;
+    if (cam.tried) return false;
+    cam.tried = true;
+    Own own;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{DXGI_FORMAT_R16G16_FLOAT};
+    if (FAILED(d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) ||
+        !(fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD))
+        return cam.why = "this GPU can't read RG16F through a UAV", false;
+    ComPtr<ID3DBlob> code, errors, blob;
+    if (FAILED(D3DCompile(kCameraMotionCs, sizeof(kCameraMotionCs) - 1, "mv12_camera_motion", nullptr, nullptr, "main",
+                          "cs_5_0", 0, 0, &code, &errors)))
+        return cam.why = "its shader didn't compile", false;
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+                                        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 0}};
+    D3D12_ROOT_PARAMETER p[5] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[0].Constants = {0, 0, 28};
+    p[1].ParameterType = p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p[1].Descriptor = {1, 0};
+    p[2].Descriptor = {2, 0};
+    p[3].ParameterType = p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[3].DescriptorTable = {1, &ranges[0]};
+    p[4].DescriptorTable = {1, &ranges[1]};
+    const D3D12_ROOT_SIGNATURE_DESC rd{5, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+        FAILED(rootOriginal(d, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&cam.root))))
+        return cam.why = "its root signature", false;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = cam.root.Get();
+    pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 24,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD}, rb{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                           0,
+                           256,
+                           1,
+                           1,
+                           1,
+                           DXGI_FORMAT_UNKNOWN,
+                           {1, 0},
+                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    if (FAILED(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&cam.pso))) ||
+        FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cam.heap))) ||
+        FAILED(d->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&cam.counter))))
+        return cam.why = "its pipeline, heap or counter", false;
+    bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (FAILED(d->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                          IID_PPV_ARGS(&cam.zero))) ||
+        FAILED(d->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&cam.readback))))
+        return cam.why = "its buffers", false;
+    void* z = nullptr;
+    if (SUCCEEDED(cam.zero->Map(0, nullptr, &z))) {
+        std::memset(z, 0, 256);
+        cam.zero->Unmap(0, nullptr);
+    }
+    cam.step = d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    cam.ready = true;
+    return true;
+}
+const char* camera_motion(ID3D12GraphicsCommandList* l, const FinalCapture& f,
+                          std::vector<ComPtr<ID3D12Resource>>& keep) {
+    PackingCapture pc;
+    {
+        std::lock_guard<std::mutex> lock(packingCapture.lock);
+        pc.frame = packingCapture.frame, pc.pso = packingCapture.pso, pc.n = packingCapture.n;
+        pc.va[0] = packingCapture.va[0], pc.va[1] = packingCapture.va[1];
+    }
+    const uint64_t now = frames.load(std::memory_order_relaxed);
+    if (!pc.n || pc.frame + 1 < now)
+        return "deferred: the packing pass's dispatches not seen this frame (no camera motion)";
+    if (pc.n != 2) return "deferred: the packing pass dispatched other than once per eye this frame (no camera motion)";
+    const std::shared_ptr<const PackingPass> pp = packing_of(pc.pso);
+    if (!pp) return "deferred: the packing pass's pipeline no longer known";
+    RoleCopy d, v;
+    {
+        std::lock_guard<std::mutex> lock(roleLock);
+        d = roleCopy[1];
+        v = roleCopy[2];
+    }
+    if (!d.tex || !v.tex) return "deferred: our depth or vectors copy not made";
+    ComPtr<ID3D12Device> dev;
+    if (FAILED(l->GetDevice(IID_PPV_ARGS(&dev)))) return "deferred: our list's device not answered";
+    std::lock_guard<std::mutex> lock(camLock);
+    if (!camera_setup(dev.Get())) {
+        if (say(kSayFocusAaCamera, 4)) logf("d3d12 multiview: focus aa: camera motion off: %s", cam.why.c_str());
+        return "deferred: camera motion off (its line says why)";
+    }
+    Geometry g;
+    AcquireSRWLockShared(&geometryLock);
+    g = slotGeometry[f.plan.slot % kFrames];
+    ReleaseSRWLockShared(&geometryLock);
+    if (!g.eyeW || !g.focusW) return "deferred: no geometry in the final pass's slot";
+    uint32_t rect[2][4];
+    float density[2];
+    focus_rects(g, rect, density);
+    const FocusPlace p0 = focus_place(g, 0), p1 = focus_place(g, 1);
+    const dxil::CameraMotionEncoding& e = pp->enc;
+    uint32_t k[28] = {};
+    auto fl = [](float x) {
+        uint32_t u;
+        std::memcpy(&u, &x, 4);
+        return u;
+    };
+    k[0] = fl(static_cast<float>(g.eyeW)), k[1] = fl(static_cast<float>(g.eyeH));
+    k[2] = g.focusW, k[3] = g.focusH;
+    k[4] = rect[0][0], k[5] = rect[0][1], k[6] = rect[1][0], k[7] = rect[1][1];
+    k[8] = fl(p0.origin[0]), k[9] = fl(p0.origin[1]), k[10] = fl(p1.origin[0]), k[11] = fl(p1.origin[1]);
+    k[12] = fl(density[0]), k[13] = fl(density[1]);
+    k[14] = fl(e.factor[0]), k[15] = fl(e.factor[1]);
+    k[16] = static_cast<uint32_t>(e.inverse), k[17] = static_cast<uint32_t>(e.current);
+    k[18] = static_cast<uint32_t>(e.previous), k[19] = static_cast<uint32_t>(e.pixelOffsetRow);
+    k[20] = e.yNegated ? 1 : 0;
+    const UINT base = (cam.slot++ % 8) * 3;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = cam.heap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = cam.heap->GetGPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<SIZE_T>(base) * cam.step;
+    gpu.ptr += static_cast<UINT64>(base) * cam.step;
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = aa_typed(d.tex->GetDesc().Format);
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    dev->CreateShaderResourceView(d.tex.Get(), &sv, cpu);
+    D3D12_CPU_DESCRIPTOR_HANDLE c1 = cpu, c2 = cpu;
+    c1.ptr += cam.step;
+    c2.ptr += 2ull * cam.step;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = v.tex->GetDesc().Format;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    dev->CreateUnorderedAccessView(v.tex.Get(), nullptr, &uv, c1);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC cv{};
+    cv.Format = DXGI_FORMAT_R32_TYPELESS;
+    cv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    cv.Buffer = {0, 64, 0, 0, D3D12_BUFFER_UAV_FLAG_RAW};
+    dev->CreateUnorderedAccessView(cam.counter.Get(), nullptr, &cv, c2);
+    D3D12_GPU_DESCRIPTOR_HANDLE g1 = gpu;
+    g1.ptr += cam.step;
+    Own own;
+    l->CopyBufferRegion(cam.counter.Get(), 0, cam.zero.Get(), 0, 4);
+    D3D12_RESOURCE_BARRIER b[2] = {};
+    b[0].Transition = {v.tex.Get(), 0, kSceneRest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    b[1].Transition = {cam.counter.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    barrierOriginal(l, 2, b);
+    ID3D12DescriptorHeap* heaps[] = {cam.heap.Get()};
+    l->SetDescriptorHeaps(1, heaps);
+    l->SetComputeRootSignature(cam.root.Get());
+    l->SetPipelineState(cam.pso.Get());
+    l->SetComputeRoot32BitConstants(0, 28, k, 0);
+    l->SetComputeRootConstantBufferView(1, pc.va[0]);
+    l->SetComputeRootConstantBufferView(2, pc.va[1]);
+    l->SetComputeRootDescriptorTable(3, gpu);
+    l->SetComputeRootDescriptorTable(4, g1);
+    l->Dispatch((2 * g.focusW + 7) / 8, (g.focusH + 7) / 8, 1);
+    b[0].Transition = {v.tex.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSceneRest};
+    b[1].Transition = {cam.counter.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    barrierOriginal(l, 2, b);
+    if (cam.counted == 0) {
+        l->CopyBufferRegion(cam.readback.Get(), 0, cam.counter.Get(), 0, 4);
+        cam.counted = 1;
+        cam.countFrame = now;
+        cam.enc = e;
+        cam.pso0 = pc.pso;
+    }
+    b[1].Transition = {cam.counter.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+    barrierOriginal(l, 1, &b[1]);
+    keep.push_back(d.tex);
+    keep.push_back(v.tex);
+    return nullptr;
+}
+void camera_log() {  // (once a second: the first count read back, a few frames after its copy)
+    std::lock_guard<std::mutex> lock(camLock);
+    if (cam.counted != 1 || frames.load() < cam.countFrame + 4 || !cam.readback) return;
+    uint32_t n = 0;
+    void* q = nullptr;
+    if (SUCCEEDED(cam.readback->Map(0, nullptr, &q))) {
+        std::memcpy(&n, q, 4);
+        cam.readback->Unmap(0, nullptr);
+    }
+    logf(
+        "d3d12 multiview: focus aa: camera motion from the game's packing pass %p (rows %d-%d inverse, %d-%d current, "
+        "%d-%d previous): %u focus texels/frame filled",
+        cam.pso0, cam.enc.inverse, cam.enc.inverse + 3, cam.enc.current, cam.enc.current + 3, cam.enc.previous,
+        cam.enc.previous + 3, n);
+    cam.counted = 2;
+}
 // "Ours in, ours out" for a deferred job (the chain off): colour our scene copy, depth and vectors our copies made at
 // the end of the stereo passes that drew them this frame, the result into our scene copy; the vectors' scale from the
 // encoding of the pipeline that drew them. Null, or why not.
@@ -9626,6 +10015,14 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         return dropJobs("deferred: our list didn't reset");
     }
     uint64_t done = 0;
+    if (f.plan.sceneTex && !mine.empty() && packingFound.load(std::memory_order_relaxed)) {
+        if (const char* no = camera_motion(l, f, finals.back().readRefs)) {  // (without it the ground would smear)
+            if (say(kSayFocusAaCamera, 8)) logf("d3d12 multiview: focus aa: %s: no focus AA this frame", no);
+            aaSpliceDropped.fetch_add(mine.size(), std::memory_order_relaxed);
+            for (size_t i = 0; i < mine.size(); ++i) aa_count(no);
+            mine.clear();
+        }
+    }
     for (const AaJob& j : mine) {
         if (j.frame + 1 < f.frame) {  // (queued more than a frame before this final pass: not this frame's)
             aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
@@ -12128,6 +12525,10 @@ bool hold_in_capture_for_tests(ID3D12GraphicsCommandList* list, ID3D12Resource* 
 void deferred_image_counts(uint64_t& matched, uint64_t& waits) {
     matched = deferredImageMatched.load();
     waits = deferredImageWaits.load();
+}
+void camera_motion_counts(uint32_t& checked, uint32_t& found) {
+    checked = packingChecked.load();
+    found = packingFound.load();
 }
 double deferred_cpu_ms(double* book) {
     if (book) *book = ms(aaBookTicks.load());

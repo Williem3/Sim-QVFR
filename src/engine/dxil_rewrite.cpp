@@ -17,7 +17,9 @@
 #include <iterator>
 #include <optional>
 #include <set>
+#include <cctype>
 #include <cstdlib>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -851,6 +853,316 @@ VelocityEncoding velocity_encoding(const std::string& ir) {
     out.minuend = inputName.count(sigA[0]) ? inputName[sigA[0]] : "";
     out.subtrahend = inputName.count(sigB[0]) ? inputName[sigB[0]] : "";
     return out;
+}
+
+// A compute shader that makes camera motion from depth (a game's motion-vector packing pass): for a pixel whose
+// motion texel is zero, its position rebuilt from the depth with one 4-register block of its constant buffer (the
+// inverse), projected with two more (the current and the previous projection), and k x (current - previous) NDC
+// written where the texel's own (signed) value would be. Found by structure in the disassembly.
+CameraMotionEncoding camera_motion_encoding(const std::string& ir) {
+    CameraMotionEncoding out;
+    std::map<std::string, std::string> defs;
+    std::istringstream in(ir);
+    std::string line;
+    std::vector<std::string> meta;
+    while (std::getline(in, line)) {
+        const size_t b = line.find_first_not_of(' ');
+        if (b == std::string::npos) continue;
+        std::string t = line.substr(b);
+        if (t[0] == '!') {
+            meta.push_back(t);
+            continue;
+        }
+        t = t.substr(0, t.find(';'));
+        while (!t.empty() && t.back() == ' ') t.pop_back();
+        if (t.empty() || t[0] != '%') continue;
+        const size_t eq = t.find(" = ");
+        if (eq != std::string::npos) defs[t.substr(0, eq)] = t.substr(eq + 3);
+    }
+    auto args_of = [](const std::string& d) {
+        const size_t o = d.find('('), c = d.rfind(')');
+        return o == std::string::npos || c == std::string::npos || c < o ? std::vector<std::string>{}
+                                                                         : split_top(d.substr(o + 1, c - o - 1));
+    };
+    auto last_word = [](const std::string& s) { return s.substr(s.rfind(' ') + 1); };
+    auto vars_of = [](const std::string& d) {
+        std::vector<std::string> v;
+        for (size_t i = 0; (i = d.find('%', i)) != std::string::npos;) {
+            size_t j = i + 1;
+            while (j < d.size() && (std::isalnum(static_cast<unsigned char>(d[j])) || d[j] == '.' || d[j] == '_')) ++j;
+            const std::string name = d.substr(i, j - i);
+            if (name.rfind("%dx.", 0) != 0 && name.rfind("%hostlayout", 0) != 0 && name.rfind("%class", 0) != 0)
+                v.push_back(name);
+            i = j;
+        }
+        return v;
+    };
+    // constant-buffer reads: value -> register * 4 + component (one buffer handle)
+    std::string cbHandle;
+    std::map<std::string, int> cbLoadReg;  // the CBufRet value -> register
+    for (const auto& [v, d] : defs)
+        if (d.find("@dx.op.cbufferLoadLegacy.f32(") != std::string::npos) {
+            const auto a = args_of(d);
+            if (a.size() != 3) continue;
+            const std::string reg = last_word(a[2]);
+            if (reg.empty() || reg[0] == '%') continue;
+            const std::string h = last_word(a[1]);
+            if (!cbHandle.empty() && h != cbHandle) return out.why = "more than one constant buffer", out;
+            cbHandle = h;
+            cbLoadReg[v] = std::atoi(reg.c_str());
+        }
+    if (cbHandle.empty()) return out.why = "no constant buffer read", out;
+    std::map<std::string, std::set<int>> memo;
+    std::function<const std::set<int>&(const std::string&)> rows = [&](const std::string& v) -> const std::set<int>& {
+        if (const auto it = memo.find(v); it != memo.end()) return it->second;
+        std::set<int>& r = memo[v];
+        const auto d = defs.find(v);
+        if (d == defs.end()) return r;
+        if (starts_with(d->second, "extractvalue ")) {
+            const auto a = split_top(d->second.substr(13));
+            if (a.size() == 2) {
+                const std::string base = last_word(a[0]);
+                if (const auto c = cbLoadReg.find(base); c != cbLoadReg.end()) {
+                    r.insert(c->second * 4 + std::atoi(a[1].c_str()));
+                    return r;
+                }
+            }
+        }
+        if (cbLoadReg.count(v)) return r;
+        for (const std::string& x : vars_of(d->second)) {
+            const std::set<int> sub = rows(x);  // (a copy: the map may grow)
+            r.insert(sub.begin(), sub.end());
+        }
+        return memo[v];
+    };
+    auto regs = [](const std::set<int>& s) {
+        std::set<int> r;
+        for (int x : s) r.insert(x / 4);
+        return r;
+    };
+    auto run4 = [](const std::set<int>& s) {  // the first of 4 consecutive registers in s (-1: none)
+        for (int x : s)
+            if (s.count(x + 1) && s.count(x + 2) && s.count(x + 3)) return x;
+        return -1;
+    };
+    auto comps_in = [&](const std::string& v, int b0) {  // components of a block's rows a value reads
+        std::set<int> c;
+        for (int x : rows(v))
+            if (x / 4 >= b0 && x / 4 <= b0 + 3) c.insert(x % 4);
+        return c;
+    };
+    auto fdiv_ops = [&](const std::string& v, std::string& n, std::string& d) {
+        const auto it = defs.find(v);
+        if (it == defs.end() || !starts_with(it->second, "fdiv ")) return false;
+        const auto a = split_top(it->second.substr(it->second.find("float ") + 6));
+        if (a.size() != 2) return false;
+        n = a[0], d = a[1];
+        return true;
+    };
+    // the differences of two projected NDC components, x (c 0) and y (c 1)
+    struct Diff {
+        std::string v;
+        int a0 = -1, b0 = -1, c0 = -1;
+    } diff[2];
+    for (const auto& [v, d] : defs) {
+        if (!starts_with(d, "fsub ")) continue;
+        const auto a = split_top(d.substr(d.find("float ") + 6));
+        if (a.size() != 2) continue;
+        std::string n1, d1, n2, d2;
+        if (!fdiv_ops(a[0], n1, d1) || !fdiv_ops(a[1], n2, d2)) continue;
+        const std::set<int> ra = regs(rows(a[0])), rb = regs(rows(a[1]));
+        std::set<int> shared, onlyA, onlyB;
+        for (int x : ra) (rb.count(x) ? shared : onlyA).insert(x);
+        for (int x : rb)
+            if (!ra.count(x)) onlyB.insert(x);
+        const int a0 = run4(shared), b0 = run4(onlyA), c0 = run4(onlyB);
+        if (a0 < 0 || b0 < 0 || c0 < 0 || onlyA.size() != 4 || onlyB.size() != 4) continue;
+        const std::set<int> cn = comps_in(n1, b0), cd = comps_in(d1, b0), cn2 = comps_in(n2, c0),
+                            cd2 = comps_in(d2, c0);
+        if (cn.size() != 1 || cn != cn2 || cd != std::set<int>{3} || cd2 != std::set<int>{3}) continue;
+        const int c = *cn.begin();
+        if (c > 1) continue;
+        diff[c] = {v, a0, b0, c0};
+    }
+    if (diff[0].v.empty() || diff[1].v.empty())
+        return out.why = "no difference of two projections of a rebuilt position", out;
+    if (diff[0].a0 != diff[1].a0 || diff[0].b0 != diff[1].b0 || diff[0].c0 != diff[1].c0)
+        return out.why = "x and y don't share their matrices", out;
+    // users, for the walk forward
+    std::map<std::string, std::vector<std::string>> users;
+    for (const auto& [v, d] : defs)
+        for (const std::string& x : vars_of(d)) users[x].push_back(v);
+    auto constant = [](const std::string& s, float& k) {
+        const std::string w = s.substr(s.rfind(' ') + 1);
+        char* end = nullptr;
+        k = std::strtof(w.c_str(), &end);
+        return end && *end == 0 && end != w.c_str() && w[0] != '%';
+    };
+    // the texel's own value: a select or phi merging the camera value with a (signed) texture component
+    auto texel_of = [&](std::string v, int& comp, float& sign) {
+        sign = 1;
+        for (int step = 0; step < 6; ++step) {
+            const auto it = defs.find(v);
+            if (it == defs.end()) return false;
+            const std::string& d = it->second;
+            if (starts_with(d, "fsub ") && d.find("-0.000000e+00,") != std::string::npos) {
+                sign = -sign;
+                v = last_word(d);
+            } else if (starts_with(d, "select ")) {
+                const auto a = split_top(d.substr(7));
+                if (a.size() != 3) return false;
+                float k = 0;
+                if (constant(a[1], k) && k == 0)
+                    v = last_word(a[2]);
+                else if (constant(a[2], k) && k == 0)
+                    v = last_word(a[1]);
+                else
+                    return false;
+            } else if (starts_with(d, "extractvalue ") && d.find("ResRet") != std::string::npos) {
+                const auto a = split_top(d.substr(13));
+                const auto base = defs.find(last_word(a[0]));
+                if (a.size() != 2 || base == defs.end() || base->second.find("@dx.op.textureLoad") == std::string::npos)
+                    return false;
+                comp = std::atoi(a[1].c_str());
+                return true;
+            } else {
+                return false;
+            }
+        }
+        return false;
+    };
+    for (int c = 0; c < 2; ++c) {
+        // forward to the constant factor (through clamps)
+        std::string v = diff[c].v, kv;
+        float k = 0;
+        for (int step = 0; step < 8 && kv.empty(); ++step) {
+            std::string next;
+            for (const std::string& u : users[v]) {
+                const std::string& d = defs[u];
+                if (starts_with(d, "fmul ")) {
+                    const auto a = split_top(d.substr(d.find("float ") + 6));
+                    if (a.size() == 2 &&
+                        ((last_word(a[0]) == v && constant(a[1], k)) || (last_word(a[1]) == v && constant(a[0], k)))) {
+                        kv = u;
+                        break;
+                    }
+                }
+                if (starts_with(d, "select ") || d.find("@dx.op.binary.f32(i32 35,") != std::string::npos ||
+                    d.find("@dx.op.binary.f32(i32 36,") != std::string::npos)
+                    next = u;
+            }
+            if (kv.empty()) {
+                if (next.empty()) break;
+                v = next;
+            }
+        }
+        if (kv.empty() || k == 0) return out.why = "no constant factor on the camera motion", out;
+        // forward to where it meets the texel's own value
+        v = kv;
+        bool met = false;
+        for (int step = 0; step < 6 && !met; ++step) {
+            std::string next;
+            for (const std::string& u : users[v]) {
+                const std::string& d = defs[u];
+                if (starts_with(d, "phi ")) next = u;
+                if (!starts_with(d, "select ")) continue;
+                const auto a = split_top(d.substr(7));
+                if (a.size() != 3) continue;
+                const std::string other = last_word(a[1]) == v ? last_word(a[2]) : last_word(a[1]);
+                int comp = -1;
+                float sign = 1;
+                if (texel_of(other, comp, sign) && comp == c) {
+                    out.factor[c] = k / sign;
+                    met = true;
+                    break;
+                }
+                next = u;
+            }
+            if (!met) {
+                if (next.empty()) break;
+                v = next;
+            }
+        }
+        if (!met) return out.why = "the camera motion doesn't stand in for the texel's own value", out;
+    }
+    out.inverse = diff[0].a0, out.current = diff[0].b0, out.previous = diff[0].c0;
+    // the rebuilt position's y input (the inverse's second register times it): negated NDC y (y up from a top-down
+    // texel) or not
+    const int a1 = out.inverse + 1;
+    bool yKnown = false;
+    for (const auto& [v, d] : defs) {
+        if (yKnown) break;
+        std::vector<std::string> ops;
+        if (d.find("@dx.op.tertiary.f32(i32 46,") != std::string::npos) {
+            const auto a = args_of(d);
+            if (a.size() == 4) ops = {last_word(a[1]), last_word(a[2])};
+        } else if (starts_with(d, "fmul ")) {
+            const auto a = split_top(d.substr(d.find("float ") + 6));
+            if (a.size() == 2) ops = {last_word(a[0]), last_word(a[1])};
+        }
+        if (ops.size() != 2) continue;
+        for (int i = 0; i < 2 && !yKnown; ++i) {
+            const auto ed = defs.find(ops[i]);
+            if (ed == defs.end() || !starts_with(ed->second, "extractvalue ")) continue;
+            const auto a = split_top(ed->second.substr(13));
+            const auto c = cbLoadReg.find(last_word(a[0]));
+            if (a.size() != 2 || c == cbLoadReg.end() || c->second != a1 || std::atoi(a[1].c_str()) != 0) continue;
+            const auto yd = defs.find(ops[1 - i]);
+            if (yd == defs.end()) continue;
+            out.yNegated = starts_with(yd->second, "fsub ") && yd->second.find("-0.000000e+00,") != std::string::npos;
+            yKnown = true;
+        }
+    }
+    if (!yKnown) return out.why = "the rebuilt position's y input not found", out;
+    // the texel each thread reads: its thread id plus a constant-buffer row (the eye's pixel offset)
+    for (const auto& [v, d] : defs) {
+        if (d.find("@dx.op.textureLoad.f32(") == std::string::npos) continue;
+        const auto a = args_of(d);
+        if (a.size() < 4) continue;
+        const auto x = defs.find(last_word(a[3]));
+        if (x == defs.end() || !starts_with(x->second, "fptoui ")) continue;
+        const auto xv = vars_of(x->second);
+        const auto f = xv.empty() ? defs.end() : defs.find(xv[0]);
+        if (f == defs.end() || !starts_with(f->second, "fadd ")) continue;
+        const auto fa = split_top(f->second.substr(f->second.find("float ") + 6));
+        for (const std::string& o : fa) {
+            const auto ed = defs.find(last_word(o));
+            if (ed == defs.end() || !starts_with(ed->second, "extractvalue ")) continue;
+            const auto ea = split_top(ed->second.substr(13));
+            const auto c = cbLoadReg.find(last_word(ea[0]));
+            if (ea.size() == 2 && c != cbLoadReg.end() && std::atoi(ea[1].c_str()) == 0) out.pixelOffsetRow = c->second;
+        }
+        if (out.pixelOffsetRow >= 0) break;
+    }
+    if (out.pixelOffsetRow < 0) return out.why = "no pixel offset row (each eye's dispatch can't be told apart)", out;
+    // its constant buffer's binding: the handle's range in the resources' CBV list
+    const auto hd = defs.find(cbHandle);
+    if (hd == defs.end() || hd->second.find("@dx.op.createHandle(i32 57, i8 2,") == std::string::npos)
+        return out.why = "its constant buffer isn't bound by a plain handle", out;
+    const int range = std::atoi(last_word(args_of(hd->second)[2]).c_str());
+    std::map<std::string, std::string> metaOf;
+    for (const std::string& m : meta) {
+        const size_t eq = m.find(" = ");
+        if (eq != std::string::npos) metaOf[m.substr(0, eq)] = m.substr(eq + 3);
+    }
+    std::string resources;
+    for (const std::string& m : meta)
+        if (starts_with(m, "!dx.resources = !{")) resources = m.substr(m.find('{') + 1, m.find('}') - m.find('{') - 1);
+    const std::string all = metaOf[resources];
+    const auto top = split_top(all.substr(all.find('{') + 1, all.rfind('}') - all.find('{') - 1));
+    if (top.size() < 3 || top[2] == "null") return out.why = "no constant buffer binding in its metadata", out;
+    const std::string cbList = metaOf[top[2]];
+    for (const std::string& e :
+         split_top(cbList.substr(cbList.find('{') + 1, cbList.rfind('}') - cbList.find('{') - 1))) {
+        const std::string ent = metaOf[e];
+        const auto f = split_top(ent.substr(ent.find('{') + 1, ent.rfind('}') - ent.find('{') - 1));
+        if (f.size() < 5 || std::atoi(last_word(f[0]).c_str()) != range) continue;
+        out.cbSpace = static_cast<uint32_t>(std::atoi(last_word(f[3]).c_str()));
+        out.cbReg = static_cast<uint32_t>(std::atoi(last_word(f[4]).c_str()));
+        out.found = true;
+        return out;
+    }
+    return out.why = "its constant buffer's binding not found", out;
 }
 
 ProjectionPair projection_pair(const std::string& ir) {
