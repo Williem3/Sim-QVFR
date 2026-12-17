@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "games/ac/game.h"
+#include "games/ac/mod_w2_logic.h"
 #include "layer/views4_internal.h"
 #include "log.h"
 #include "mod_api/host_services.h"
@@ -299,9 +300,120 @@ struct Game {
 
 std::string log_text() { return read_text(simqvfr::log_file()); }
 
+// ac_w2_monotone (recon: ac/pure-exposure): the shaders' Isotonic (mod_w2_logic.h kW2IsotonicHlsl, the code Curve and
+// CurveQ run) on WARP against the CPU's w2_isotonic, over curves with dips, flats and noise: the same within rounding.
+void isotonic_parity() {
+    const auto need = [](bool ok, const char* what) {
+        check(ok, what);
+        return ok;
+    };
+    ComPtr<ID3D11Device> d;
+    ComPtr<ID3D11DeviceContext> c;
+    if (!need(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d,
+                                          nullptr, &c)),
+              "the monotone curves' parity: a WARP device"))
+        return;
+    const std::string src = std::string(acmod::kW2IsotonicHlsl) + R"(
+Buffer<float> inCurve : register(t0);
+RWBuffer<float> outCurve : register(u0);
+[numthreads(BINS, 1, 1)]
+void Main(uint3 gid : SV_GroupID, uint b : SV_GroupIndex) {
+    gv[b] = inCurve[gid.x * BINS + b];
+    GroupMemoryBarrierWithGroupSync();
+    if (b == 0)
+        Isotonic();
+    GroupMemoryBarrierWithGroupSync();
+    outCurve[gid.x * BINS + b] = gv[b];
+}
+)";
+    ComPtr<ID3DBlob> code, errors;
+    const bool compiled = SUCCEEDED(
+        D3DCompile(src.data(), src.size(), "ac_w2_isotonic", nullptr, nullptr, "Main", "cs_5_0", 0, 0, &code, &errors));
+    if (!compiled && errors) std::printf("%s\n", static_cast<const char*>(errors->GetBufferPointer()));
+    ComPtr<ID3D11ComputeShader> cs;
+    if (!need(compiled &&
+                  SUCCEEDED(d->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &cs)),
+              "the monotone curves' parity: Isotonic compiles"))
+        return;
+    constexpr int kCurves = 16, n = kCurves * acmod::kW2Bins;
+    std::vector<float> in(n);
+    uint32_t seed = 7;
+    const auto rnd = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<float>(seed >> 8) / 16777216.0f;
+    };
+    for (int k = 0; k < kCurves; ++k)
+        for (int b = 0; b < acmod::kW2Bins; ++b) {
+            const float t = static_cast<float>(b) / (acmod::kW2Bins - 1);
+            float v = k == 0 ? t : k == 1 ? 1 - t : k == 2 ? 0.5f : t + (rnd() - 0.5f) * 0.02f * static_cast<float>(k);
+            if (k >= 8 && b >= 20 && b < 30) v -= 0.3f * rnd();  // (a channel bent down over a bright sky's bins)
+            in[k * acmod::kW2Bins + b] = std::clamp(v, 0.0f, 1.0f);
+        }
+    const D3D11_BUFFER_DESC bd = {
+        n * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA init = {in.data(), 0, 0};
+    ComPtr<ID3D11Buffer> bin, bout, staging;
+    D3D11_BUFFER_DESC sd = bd;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srd = {};
+    srd.Format = DXGI_FORMAT_R32_FLOAT;
+    srd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    srd.Buffer.NumElements = n;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC urd = {};
+    urd.Format = DXGI_FORMAT_R32_FLOAT;
+    urd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    urd.Buffer.NumElements = n;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    if (!need(SUCCEEDED(d->CreateBuffer(&bd, &init, &bin)) && SUCCEEDED(d->CreateBuffer(&bd, nullptr, &bout)) &&
+                  SUCCEEDED(d->CreateBuffer(&sd, nullptr, &staging)) &&
+                  SUCCEEDED(d->CreateShaderResourceView(bin.Get(), &srd, &srv)) &&
+                  SUCCEEDED(d->CreateUnorderedAccessView(bout.Get(), &urd, &uav)),
+              "the monotone curves' parity: its buffers"))
+        return;
+    c->CSSetShader(cs.Get(), nullptr, 0);
+    c->CSSetShaderResources(0, 1, srv.GetAddressOf());
+    c->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+    c->Dispatch(kCurves, 1, 1);
+    c->CopyResource(staging.Get(), bout.Get());
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (!need(SUCCEEDED(c->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)), "the monotone curves' parity: read back"))
+        return;
+    std::vector<float> gpu(static_cast<const float*>(m.pData), static_cast<const float*>(m.pData) + n);
+    c->Unmap(staging.Get(), 0);
+    double worst = 0;
+    int changed = 0;
+    bool up = true;
+    for (int k = 0; k < kCurves; ++k) {
+        float cpu[acmod::kW2Bins];
+        std::copy(in.begin() + k * acmod::kW2Bins, in.begin() + (k + 1) * acmod::kW2Bins, cpu);
+        acmod::w2_isotonic(cpu);
+        bool moved = false;
+        for (int b = 0; b < acmod::kW2Bins; ++b) {
+            worst = std::max(worst, static_cast<double>(std::fabs(gpu[k * acmod::kW2Bins + b] - cpu[b])));
+            up = up && (b == 0 || gpu[k * acmod::kW2Bins + b] >= gpu[k * acmod::kW2Bins + b - 1]);
+            moved = moved || cpu[b] != in[k * acmod::kW2Bins + b];
+        }
+        changed += moved ? 1 : 0;
+    }
+    char what[256];
+    std::snprintf(what, sizeof(what), "ac_w2 gate monotone: curves=%d changed=%d worst_gpu_cpu=%.2e non_decreasing=%s",
+                  kCurves, changed, worst, up ? "yes" : "NO");
+    check(worst < 1e-5 && up && changed >= 8 && changed < kCurves, what);
+    // The control: the input's own bent curves aren't non-decreasing (the check above can fail).
+    bool inUp = true;
+    for (int k = 8; k < kCurves; ++k)
+        for (int b = 1; b < acmod::kW2Bins; ++b)
+            inUp = inUp && in[k * acmod::kW2Bins + b] >= in[k * acmod::kW2Bins + b - 1];
+    check(!inUp, "ac_w2 gate monotone control: the bent input curves are not non-decreasing -> FAIL as it must");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    isotonic_parity();
     const std::wstring ini = temp_path(L"simqvfr-ac-w2-warp-test.ini");
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_w2", L"1", ini.c_str());
@@ -737,6 +849,9 @@ int SIM_QVFR_TEST_MAIN() {
               has(", ac_w2_fit 1") && has("the curve each bin's 25th percentile (ac_w2_fit 1: glow-robust)") &&
               log_text().find("the curve each bin's mean (ac_w2_fit 0)", logMain) != std::string::npos,
           "W2 on: its settings, the focus viewport beside the eye past the gap, the fit (ac_w2_fit 0 in its own run)");
+    check(has(", ac_w2_fit 1, ac_w2_monotone 1") && has("each channel's curve made non-decreasing (ac_w2_monotone 1: a "
+                                                        "brighter colour never comes out darker)"),
+          "ac_w2_monotone unset: 1, said in the settings line and W2's");
     check(has("W2 geometry (session ") && has("(2.000x the eye's density across, 2.000x down)"),
           "the geometry line: the focus view at twice the eye's density");
     check(has("W2 projection check (eye 0 = view 1): ") && has("-> MATCH (the record's eye edges are the frustum the game "

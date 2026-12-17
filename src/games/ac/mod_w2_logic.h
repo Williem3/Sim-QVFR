@@ -48,10 +48,13 @@ struct W2Settings {
     uint32_t compareEvery = 150;   // the session's scene frames between the self-checks (both eyes)
     bool lowQuantile = true;       // ac_w2_fit (ini only, a developer's A/B): 1 (unset) each bin's curve value a low
                                    // quantile of its final values (glow-robust); 0 the bin's mean, as 0.9.3
+    bool monotone = true;          // ac_w2_monotone (ini only, a developer's A/B): 1 (unset) each channel's curve made
+                                   // non-decreasing (w2_isotonic); 0 the curves as fitted, as 0.9.13
     static constexpr uint32_t kMaxResidualPercent = 200;
 };
 
-inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent = -1, int ab = -1, int fit = -1) {
+inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent = -1, int ab = -1, int fit = -1,
+                              int monotone = -1) {
     W2Settings s;
     if (on >= 0)
         s.on = on != 0;
@@ -63,6 +66,7 @@ inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent
         s.ab = ab != 0;
     if (fit >= 0)
         s.lowQuantile = fit != 0;
+    if (monotone >= 0) s.monotone = monotone != 0;
     return s;
 }
 
@@ -237,9 +241,64 @@ struct W2Curve {
     uint32_t used[3] = {};  // bins with at least kW2MinCount pixels
 };
 
+// One channel's curve made non-decreasing: the least-squares fit with equal weights a bin (pool adjacent violators: a
+// run that goes down takes its mean). A brighter scene colour must never come out darker: a channel bent down in a
+// bright sky turned it purple or black, and a fit flattened by bloom looked foggy. (recon: ac/pure-exposure)
+inline void w2_isotonic(float (&y)[kW2Bins]) {
+    float pv[kW2Bins];
+    uint32_t pw[kW2Bins];
+    uint32_t n = 0;
+    for (int i = 0; i < kW2Bins; ++i) {
+        float v = y[i];
+        uint32_t w = 1;
+        while (n > 0 && pv[n - 1] > v) {  // (the same steps as kW2IsotonicHlsl: the GPU's curve within rounding)
+            --n;
+            v = (pv[n] * static_cast<float>(pw[n]) + v * static_cast<float>(w)) / static_cast<float>(pw[n] + w);
+            w += pw[n];
+        }
+        pv[n] = v;
+        pw[n] = w;
+        ++n;
+    }
+    int at = 0;
+    for (uint32_t k = 0; k < n; ++k)
+        for (uint32_t j = 0; j < pw[k]; ++j) y[at++] = pv[k];
+}
+
+// w2_isotonic on the GPU (kW2Shaders' Curve and CurveQ, and the WARP parity test): over `gv`, one thread of the group.
+inline constexpr char kW2IsotonicHlsl[] = R"(
+#ifndef BINS
+#define BINS 64
+#endif
+groupshared float gv[BINS];
+void Isotonic() {
+    float pv[BINS];
+    uint pw[BINS];
+    uint n = 0;
+    for (uint i = 0; i < BINS; ++i) {
+        float v = gv[i];
+        uint w = 1;
+        while (n > 0 && pv[n - 1] > v) {
+            --n;
+            v = (pv[n] * (float)pw[n] + v * (float)w) / (float)(pw[n] + w);
+            w += pw[n];
+        }
+        pv[n] = v;
+        pw[n] = w;
+        ++n;
+    }
+    uint at = 0;
+    for (uint k = 0; k < n; ++k)
+        for (uint j = 0; j < pw[k]; ++j)
+            gv[at++] = pv[k];
+}
+)";
+
 // The bins' sums (fixed point) and counts to a curve: a bin with too few pixels takes the linear interpolation of its
 // nearest used neighbours (or the nearer one's value at the ends); a channel with none maps to its own value, clamped.
-inline W2Curve w2_curve(const uint32_t (&sums)[3][kW2Bins], const uint32_t (&counts)[3][kW2Bins]) {
+// `monotone` (ac_w2_monotone): each channel then made non-decreasing (w2_isotonic).
+inline W2Curve w2_curve(const uint32_t (&sums)[3][kW2Bins], const uint32_t (&counts)[3][kW2Bins],
+                        bool monotone = true) {
     W2Curve c;
     for (int ch = 0; ch < 3; ++ch) {
         float y[kW2Bins];
@@ -269,6 +328,7 @@ inline W2Curve w2_curve(const uint32_t (&sums)[3][kW2Bins], const uint32_t (&cou
                 c.y[ch][b] = std::clamp(
                     std::exp2(kW2LogMin + (b + 0.5f) * (kW2LogMax - kW2LogMin) / kW2Bins), 0.0f, 1.0f);
         }
+        if (monotone) w2_isotonic(c.y[ch]);
     }
     return c;
 }
@@ -323,9 +383,10 @@ inline float w2_in_level(int l, float meanOff, float f, bool spread) {
 // The quantile fit's words to a curve. Each bin with at least kW2MinCount pixels gives a point: x its "before" values'
 // kW2Quantile-th quantile (in bins, uniform within a sixteenth), y its final values' (w2_in_level within the level the
 // quantile falls in). The curve at each bin's centre: linear between the points either side of it, flat past the ends;
-// no point at all: the colour as it is (as w2_curve). Not clamped monotone: the mean fit isn't either, and a grade may
-// legitimately bend a channel; a stray bin is local and the residual sees it.
-inline W2Curve w2_curve_quantile(const uint32_t* acc) {
+// no point at all: the colour as it is (as w2_curve). `monotone` (ac_w2_monotone, the default): then made non-decreasing
+// as the mean fit's (w2_isotonic): a grade that bends a channel down is rare, a fit that does it by spatial post (bloom
+// over a bright sky, a weather script's exposure pass) turned colours negative. (recon: ac/pure-exposure)
+inline W2Curve w2_curve_quantile(const uint32_t* acc, bool monotone = true) {
     W2Curve c;
     for (int ch = 0; ch < 3; ++ch) {
         float px[kW2Bins], py[kW2Bins];
@@ -389,18 +450,20 @@ inline W2Curve w2_curve_quantile(const uint32_t* acc) {
             else
                 c.y[ch][b] = std::clamp(std::exp2(kW2LogMin + centre * (kW2LogMax - kW2LogMin) / kW2Bins), 0.0f, 1.0f);
         }
+        if (monotone) w2_isotonic(c.y[ch]);
     }
     return c;
 }
 
-// The fit on the CPU (tests): `pre` and `post` `n` RGB triples (post 0..1 as stored). `lowQuantile` as ac_w2_fit.
-inline W2Curve w2_fit(const float* pre, const float* post, size_t n, bool lowQuantile = true) {
+// The fit on the CPU (tests): `pre` and `post` `n` RGB triples (post 0..1 as stored). `lowQuantile` as ac_w2_fit,
+// `monotone` as ac_w2_monotone.
+inline W2Curve w2_fit(const float* pre, const float* post, size_t n, bool lowQuantile = true, bool monotone = true) {
     if (lowQuantile) {
         std::vector<uint32_t> acc(kW2QAccWords, 0);
         for (size_t i = 0; i < n; ++i)
             for (int ch = 0; ch < 3; ++ch)
                 w2_accumulate(acc.data(), ch, pre[i * 3 + ch], post[i * 3 + ch]);
-        return w2_curve_quantile(acc.data());
+        return w2_curve_quantile(acc.data(), monotone);
     }
     uint32_t sums[3][kW2Bins] = {}, counts[3][kW2Bins] = {};
     for (size_t i = 0; i < n; ++i)
@@ -409,7 +472,7 @@ inline W2Curve w2_fit(const float* pre, const float* post, size_t n, bool lowQua
             sums[ch][b] += static_cast<uint32_t>(std::clamp(post[i * 3 + ch], 0.0f, 1.0f) * kW2Fixed + 0.5f);
             ++counts[ch][b];
         }
-    return w2_curve(sums, counts);
+    return w2_curve(sums, counts, monotone);
 }
 
 // The curve at `v`: linear between the bins' centres (flat past the first and last).

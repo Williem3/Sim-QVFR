@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,8 @@ int SIM_QVFR_TEST_MAIN() {
               "set: as given, the residual clamped to 200%");
         check(!w2_settings(-1, -1, -1, -1, 0).lowQuantile && w2_settings(-1, -1, -1, -1, 1).lowQuantile,
               "ac_w2_fit 0: the mean fit (0.9.3's); 1: the low-quantile fit");
+        check(d.monotone && !w2_settings(-1, -1, -1, -1, -1, 0).monotone && w2_settings(-1, -1, -1, -1, -1, 1).monotone,
+              "ac_w2_monotone: unset 1 (the curves made non-decreasing), 0 the curves as fitted (0.9.13's)");
     }
     // ---- Geometry ----
     {
@@ -224,6 +227,87 @@ int SIM_QVFR_TEST_MAIN() {
                   close_to(qe.y[0][15], 0.4, 0.5 / 255) && close_to(qe.y[0][5], 0.2, 0.5 / 255) &&
                   close_to(qe.y[0][40], 0.6, 0.5 / 255) && qe.used[0] == 2 && qe.used[1] == 0 &&
                   close_to(qe.y[1][40], std::fmin(mid, 1.0f), 1e-5),
+              what);
+    }
+    // ---- The monotone curves (ac_w2_monotone 1, the default; recon: ac/pure-exposure) ----
+    {
+        // A curve with a violating run (a channel bent down in a bright sky): non-decreasing after, the run pooled at
+        // its mean, the rest and the total kept.
+        float y[kW2Bins];
+        for (int b = 0; b < kW2Bins; ++b) y[b] = static_cast<float>(b) / (kW2Bins - 1);
+        y[30] = 0.70f;
+        y[31] = 0.30f;
+        y[32] = 0.40f;  // (30..32 pooled: 0.4667, over bin 29's 0.4603 and under bin 33's 0.5238)
+        float before = 0;
+        for (float v : y) before += v;
+        float r[kW2Bins];
+        std::memcpy(r, y, sizeof(r));
+        w2_isotonic(r);
+        bool up = true, rest = true;
+        float after = 0;
+        for (int b = 0; b < kW2Bins; ++b) {
+            up = up && (b == 0 || r[b] >= r[b - 1]);
+            rest = rest && ((b >= 30 && b <= 32) || r[b] == y[b]);
+            after += r[b];
+        }
+        const float pooled = (0.70f + 0.30f + 0.40f) / 3;
+        std::snprintf(what, sizeof(what),
+                      "a violating run (bins 30-32: 0.70, 0.30, 0.40): non-decreasing after (%s), "
+                      "pooled at %.4f %.4f %.4f (its mean %.4f), the rest kept (%s), the total %.4f "
+                      "-> %.4f",
+                      up ? "yes" : "NO", r[30], r[31], r[32], pooled, rest ? "yes" : "NO", before, after);
+        check(up && rest && close_to(r[30], pooled, 1e-6) && close_to(r[31], pooled, 1e-6) &&
+                  close_to(r[32], pooled, 1e-6) && close_to(after, before, 1e-4),
+              what);
+        // A run whose mean falls under the bin before: the pool grows back over it (still the block's mean).
+        float z[kW2Bins];
+        for (int b = 0; b < kW2Bins; ++b) z[b] = 0.5f;
+        z[10] = 0.6f;
+        z[11] = 0.1f;  // 0.6, 0.1 pool to 0.35 < 0.5 before: pooled back to bin 0 at the block's mean
+        w2_isotonic(z);
+        bool zUp = true;
+        for (int b = 1; b < kW2Bins; ++b) zUp = zUp && z[b] >= z[b - 1];
+        const float zMean = (10 * 0.5f + 0.6f + 0.1f) / 12;
+        std::snprintf(what, sizeof(what),
+                      "a deep dip pooled back over the bins before it: bins 0..11 at %.4f (the "
+                      "block's mean %.4f), bin 12 %.4f, non-decreasing %s",
+                      z[0], zMean, z[12], zUp ? "yes" : "NO");
+        check(zUp && close_to(z[0], zMean, 1e-6) && close_to(z[11], zMean, 1e-6) && z[12] == 0.5f, what);
+        // An already non-decreasing curve (with flats): unchanged, bit for bit.
+        float m[kW2Bins], m0[kW2Bins];
+        for (int b = 0; b < kW2Bins; ++b) m[b] = m0[b] = std::fmin(1.0f, static_cast<float>(b / 4) * 0.07f);
+        w2_isotonic(m);
+        check(std::memcmp(m, m0, sizeof(m)) == 0, "an already non-decreasing curve: unchanged");
+        // The fits: ac_w2_monotone 0 keeps the bend, 1 (the default) removes it, on both fits (here the flat fill past
+        // the ends pools the whole channel at its mean).
+        uint32_t sums[3][kW2Bins] = {}, counts[3][kW2Bins] = {};
+        const float vals[3] = {0.8f, 0.2f, 0.6f};
+        for (int i = 0; i < 3; ++i) {
+            sums[0][20 + i] = static_cast<uint32_t>(vals[i] * kW2Fixed * 10);
+            counts[0][20 + i] = 10;
+        }
+        const W2Curve bent = w2_curve(sums, counts, false), fixed = w2_curve(sums, counts);
+        std::vector<uint32_t> acc(kW2QAccWords, 0);
+        for (int i = 0; i < 3; ++i) {
+            const float c = std::exp2(kW2LogMin + (20.5f + i) * (kW2LogMax - kW2LogMin) / kW2Bins);
+            for (int k = 0; k < 10; ++k) w2_accumulate(acc.data(), 0, c, vals[i]);
+        }
+        const W2Curve qBent = w2_curve_quantile(acc.data(), false), qFixed = w2_curve_quantile(acc.data());
+        const auto non_decreasing = [](const W2Curve& c) {
+            for (int ch = 0; ch < 3; ++ch)
+                for (int b = 1; b < kW2Bins; ++b)
+                    if (c.y[ch][b] < c.y[ch][b - 1]) return false;
+            return true;
+        };
+        std::snprintf(what, sizeof(what),
+                      "the fits: bins 20-22 at 0.8, 0.2, 0.6: as fitted (ac_w2_monotone 0) %.3f %.3f "
+                      "%.3f, made non-decreasing (1) %.3f %.3f %.3f; the quantile fit %.3f %.3f %.3f "
+                      "-> %.3f %.3f %.3f",
+                      bent.y[0][20], bent.y[0][21], bent.y[0][22], fixed.y[0][20], fixed.y[0][21], fixed.y[0][22],
+                      qBent.y[0][20], qBent.y[0][21], qBent.y[0][22], qFixed.y[0][20], qFixed.y[0][21],
+                      qFixed.y[0][22]);
+        check(!non_decreasing(bent) && non_decreasing(fixed) && !non_decreasing(qBent) && non_decreasing(qFixed) &&
+                  fixed.y[0][0] == fixed.y[0][63] && close_to(fixed.y[0][21], (21 * 0.8 + 0.2 + 41 * 0.6) / 63, 1e-3),
               what);
     }
     // ---- Glow: a strong additive green glow over 30% of a neutral scene (issue 126: Custom Shaders Patch's emissive

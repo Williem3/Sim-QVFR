@@ -71,7 +71,8 @@ cbuffer K : register(b0) {
     int4 src;     // Resolve: the source pixel offset; Fit/Residual: the eye's final's offset in the atlas
     int4 region;  // Fit/Residual: the focus rectangle's size on the eye (the "before" at 0,0); Apply: the focus size
     float4 grid;  // Apply: a focus pixel's grid coordinate = p * grid.xy + grid.zw (the residual's cells)
-    float4 misc;  // Apply: x the residual's strength; Upscale: the destination's x, y, width, height
+    float4 misc;  // Apply: x the residual's strength; Curve/CurveQ: y 1 the curves made non-decreasing (ac_w2_monotone);
+                  // Upscale: the destination's x, y, width, height
 };
 float4 VS(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -138,7 +139,12 @@ void Curve(uint3 gid : SV_GroupID, uint b : SV_GroupIndex) {
         else if (r < BINS) y = gy[r];
         else y = saturate(exp2(LMIN + (b + 0.5) * (LMAX - LMIN) / BINS));
     }
-    curveOut[ch * BINS + b] = y;
+    gv[b] = y;
+    GroupMemoryBarrierWithGroupSync();
+    if (b == 0 && misc.y > 0.5)
+        Isotonic();
+    GroupMemoryBarrierWithGroupSync();
+    curveOut[ch * BINS + b] = gv[b];
 }
 // The low-quantile fit (ac_w2_fit 1): per channel, bin and level of 4 8-bit steps a count and the sum of the values'
 // offsets in the level; per channel, bin and sixteenth of the bin a count. A group: 64 x 64 pixels (each thread 16,
@@ -259,7 +265,12 @@ void CurveQ(uint3 gid : SV_GroupID, uint b : SV_GroupIndex) {
     else if (lo >= 0) v = gy[lo];
     else if (hi >= 0) v = gy[hi];
     else v = saturate(exp2(LMIN + centre * (LMAX - LMIN) / BINS));
-    curveOut[ch * BINS + b] = v;
+    gv[b] = v;
+    GroupMemoryBarrierWithGroupSync();
+    if (b == 0 && misc.y > 0.5)
+        Isotonic();
+    GroupMemoryBarrierWithGroupSync();
+    curveOut[ch * BINS + b] = gv[b];
 }
 Buffer<float> curve : register(t2);
 float CurveAt(uint ch, float v) {
@@ -393,8 +404,9 @@ static_assert(sizeof(W2K) == 64, "four rows");
 
 bool w2_compile(const char* entry, const char* profile, ID3DBlob** out) {
     ID3DBlob* errors = nullptr;
-    const HRESULT hr = D3DCompile(kW2Shaders, sizeof(kW2Shaders) - 1, "ac_w2", nullptr, nullptr, entry, profile, 0, 0,
-                                  out, &errors);
+    static const std::string source = std::string(kW2IsotonicHlsl) + kW2Shaders;  // (Curve's and CurveQ's Isotonic)
+    const HRESULT hr =
+        D3DCompile(source.data(), source.size(), "ac_w2", nullptr, nullptr, entry, profile, 0, 0, out, &errors);
     drop(errors);
     return SUCCEEDED(hr) && *out;
 }
@@ -593,8 +605,12 @@ void W0::w2_session_start() {
         w2Settings_.follow ? "where the core puts it (ac_w2_follow 1: converged by the scene depth; on the gaze with eye "
                              "tracking)"
                            : "centred on each eye's view axis (fixed, parallel: ac_w2_follow 0)",
-        w2Settings_.lowQuantile ? "the curve each bin's 25th percentile (ac_w2_fit 1: glow-robust)"
-                                : "the curve each bin's mean (ac_w2_fit 0)",
+        (std::string(w2Settings_.lowQuantile ? "the curve each bin's 25th percentile (ac_w2_fit 1: glow-robust)"
+                                             : "the curve each bin's mean (ac_w2_fit 0)") +
+         (w2Settings_.monotone ? ", each channel's curve made non-decreasing (ac_w2_monotone 1: a brighter colour never "
+                                 "comes out darker)"
+                               : ", the curves as fitted (ac_w2_monotone 0)"))
+            .c_str(),
         w2Settings_.residualPercent,
         w2Capable_ ? "compute shaders available (feature level 11+)"
                    : "NO compute shaders (feature level under 11): nothing composed, the eyes as stock",
@@ -1621,6 +1637,7 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             k.grid[2] = (g.f.x - static_cast<float>(g.fit[0])) / static_cast<float>(g.fit[2]) * kW2Grid - 0.5f;
             k.grid[3] = (g.f.y - static_cast<float>(g.fit[1])) / static_cast<float>(g.fit[3]) * kW2Grid - 0.5f;
             k.misc[0] = strength;
+            k.misc[1] = w2Settings_.monotone ? 1.0f : 0.0f;
             // W4: the focus picture by the game's own post, replayed in the eye's post this frame (else the transfer).
             const bool replayed = w4_compose(d, v, e, g);
             ID3D11ShaderResourceView* none[4] = {};
