@@ -1328,6 +1328,68 @@ void focus_aa_pick_checks() {
     check(fresh && mv::slice1_stale(before), "focus aa: slice 1 fresh after the hand-back, stale without");
 }
 
+// The jitter from the drawn projections' offset terms, on ACE's own numbers (kit f1d2, DLAA 778x625 per eye, Pimax
+// fields of view mirrored): the x rows' col 2 per eye and the y rows' (both eyes the same), w row 0 0 -1 0; ACE told
+// NGX x, y for the same frames (Halton 2 and 3, 8 phases). ACE's single-pass stereo draws half its x: expected
+// x = NGX x x 0.5, y = NGX y.
+void focus_aa_offset_jitter_checks() {
+    static const float kOff[8][3] = {{-0.168891f, 0.168249f, -0.00124444f}, {-0.168088f, 0.169052f, -0.000177778f},
+                                     {-0.168731f, 0.168409f, 0.000888889f}, {-0.168409f, 0.168731f, -0.000888889f},
+                                     {-0.169052f, 0.168088f, 0.000177778f}, {-0.168008f, 0.169132f, 0.00124444f},
+                                     {-0.16857f, 0.16857f, -0.000533333f},  {-0.168249f, 0.168891f, 0.000533333f}};
+    static const float kNgx[8][2] = {{0.25f, -0.3889f}, {-0.375f, -0.0556f}, {0.125f, 0.2778f}, {-0.125f, -0.2778f},
+                                     {0.375f, 0.0556f}, {-0.4375f, 0.3889f}, {0.0f, -0.1667f},  {-0.25f, 0.1667f}};
+    const float eyeW = 778, eyeH = 625;
+    mv::OffsetJitter oj;
+    bool offsetsOk = true;
+    for (int f = 1; f <= 24; ++f) {  // three periods, from frame 1 (the log's numbering)
+        const float* o = kOff[(f - 1) % 8];
+        float drawn[2][3][4] = {};
+        for (int e = 0; e < 2; ++e) {
+            const float x[4] = {0.8159f, 0, o[e], 0}, y[4] = {0, 1.01596f, o[2], 0}, w[4] = {0, 0, -1, 0};
+            std::copy(x, x + 4, drawn[e][0]);
+            std::copy(y, y + 4, drawn[e][1]);
+            std::copy(w, w + 4, drawn[e][2]);
+        }
+        float l[2], r[2];
+        offsetsOk = mv::projection_offsets(drawn[0], l) && mv::projection_offsets(drawn[1], r) && offsetsOk;
+        oj.add(static_cast<uint64_t>(f), l[0], r[0], (l[1] + r[1]) * 0.5f);
+    }
+    float worst = 0, gapMax = 0;
+    bool all = true;
+    for (int f = 9; f <= 24; ++f) {
+        float j[2], px[2], gap = 0;
+        if (!oj.ndc(static_cast<uint64_t>(f), j, &gap)) {
+            all = false;
+            continue;
+        }
+        mv::ndc_to_eye_px(j, eyeW, eyeH, px);
+        const float* n = kNgx[(f - 1) % 8];
+        worst = std::max({worst, std::fabs(px[0] - n[0] * 0.5f), std::fabs(px[1] - n[1])});
+        gapMax = std::max(gapMax, std::fabs(gap * eyeW * 0.5f));
+    }
+    mv::OffsetJitter still;  // (a projection that doesn't change: no jitter, 0)
+    for (int f = 1; f <= 4; ++f) still.add(static_cast<uint64_t>(f), 0.168f, -0.170f, 0.001f);
+    float js[2] = {1, 1};
+    const bool stillZero = still.ndc(4, js) && js[0] == 0 && js[1] == 0;
+    mv::OffsetJitter early;  // (less than two periods: no jitter told yet)
+    for (int f = 1; f <= 8; ++f) early.add(static_cast<uint64_t>(f), kOff[f - 1][0] * -1, kOff[f - 1][1] * -1, 0);
+    float je[2];
+    const bool earlyNone = !early.ndc(8, je);
+    const bool pass = offsetsOk && all && oj.period() == 8 && worst < 0.002f && stillZero && earlyNone;
+    std::printf(
+        "d3d12 multiview gate focus aa offset jitter: period=%zu worst=%.5f px (x = NGX x 0.5, y = NGX y) "
+        "no_change_zero=%d early_none=%d -> %s\n",
+        oj.period(), worst, stillZero ? 1 : 0, earlyNone ? 1 : 0, pass ? "PASS" : "CHECK (see the FAIL line)");
+    std::printf(
+        "d3d12 multiview gate focus aa offset jitter control: a per-eye running mean for x, off by up to %.4f "
+        "px -> %s\n",
+        gapMax, gapMax > 0.02f ? "FAIL as it must" : "CHECK (no difference: the control proves nothing)");
+    check(pass && gapMax > 0.02f,
+          "focus aa jitter: from the drawn projections' offset terms alone, ACE's x is its NGX x x 0.5 (the eye pair) "
+          "and y its NGX y (less the period's mean), to 0.002 px; no change: 0; under two periods: none");
+}
+
 void focus_aa_jitter_checks() {
     // A projection (x, y, w rows; w = z_view), the drawn one with a jitter of 0.25, -0.375 eye px at 2000 x 1600.
     mv::JitterRows r{};
@@ -5585,6 +5647,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     focus_aa_mv_checks();
     focus_aa_strict_checks();
     focus_aa_jitter_checks();
+    focus_aa_offset_jitter_checks();
     focus_aa_pick_checks();
     fsr_smoke_checks();
     placement_checks();

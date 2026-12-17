@@ -250,6 +250,10 @@ struct FocusAaInputs {
     int32_t gameOutputState = -1;  // the game output's state now when the caller knows it (-1: this list's barriers)
 };
 int focus_aa(const FocusAaInputs& in);
+// The game's upscaler call for `in.eye` just recorded on `in.list` (a mod's observer, after it returned): focus_aa runs
+// at the next command of the game's on that list (outside that call), its result into the room texture `in.gameOutput`
+// when it is one, else into the scene colour's slice 1 (aa_run). 1 armed; 0 not (no automatic focus_aa, done already).
+int focus_aa_arm(const FocusAaInputs& in);
 int hand_back_as(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
                  D3D12_RESOURCE_STATES oursState, int32_t known);
 // Stage 1 on any adapter (the tests on WARP; else NVIDIA only until its slice-1 views are proven elsewhere).

@@ -1218,6 +1218,68 @@ inline bool view_jump(const float (&a)[4][4], const float (&b)[4][4], float rota
     return false;
 }
 
+// The eyes' projection jitter from the drawn projections alone (no second projection: a game may jitter both, as ACE
+// does). A jitter is the offset term of the x and y rows at the w row's largest column, over that w term (NDC); that
+// term also holds each eye's static off-axis asymmetry, removed as follows.
+// - x: by the eye pair, j = (left + right) / 2. Headsets' horizontal fields of view mirror between the eyes, so their
+//   static parts cancel exactly (ACE f1d2: the result is NGX's x x 0.5 to 1e-4 px). A running mean over the sequence's
+//   period would keep the sequence's own mean as a constant error (ACE's 8-phase Halton(2): -0.055 px as told, 0.027
+//   eye px drawn, 0.18 focus px at a density of 6.7).
+// - y: both eyes share their vertical asymmetry (the pair can't remove it): the mean over the period, the shortest
+//   (1-64 frames) the offsets repeat with (ACE's 8-phase Halton(3) is centred: mean 0, NGX's y to 1e-4 px).
+// A period of 1 (nothing changes from frame to frame): no jitter, 0. Pixels as jitter_of (FSR's: x right, y down):
+// x j x eyeW / 2, y -j x eyeH / 2.
+inline bool projection_offsets(const float (&drawn)[3][4], float (&o)[2]) {
+    int k = 0;
+    for (int i = 1; i < 4; ++i)
+        if (std::fabs(drawn[2][i]) > std::fabs(drawn[2][k])) k = i;
+    const float w = drawn[2][k];
+    if (!(std::fabs(w) > 1e-6f)) return false;
+    o[0] = drawn[0][k] / w;
+    o[1] = drawn[1][k] / w;
+    return std::isfinite(o[0]) && std::isfinite(o[1]);
+}
+struct OffsetJitter {
+    std::deque<std::pair<uint64_t, std::array<float, 3>>> v;  // (frame, left x, right x, y), consecutive frames
+    void add(uint64_t frame, float leftX, float rightX, float y) {
+        if (!v.empty() && frame != v.back().first + 1) v.clear();  // (a gap: the sequence starts again)
+        v.push_back({frame, {leftX, rightX, y}});
+        if (v.size() > 256) v.pop_front();
+    }
+    size_t period() const {
+        const size_t n = v.size();
+        for (size_t p = 1; p <= 64 && 2 * p <= n; ++p) {
+            bool same = true;
+            for (size_t i = n - p; i < n && same; ++i)
+                for (int c = 0; c < 3 && same; ++c) same = std::fabs(v[i].second[c] - v[i - p].second[c]) < 1e-6f;
+            if (same) return p;
+        }
+        return 0;
+    }
+    // Frame `frame`'s jitter in NDC (x, y); false: not held, or no period yet. `xMeanGap`: the per-eye running mean's x
+    // less the pair's over the period (the sequence's own x mean, or a headset whose fields of view don't mirror).
+    bool ndc(uint64_t frame, float (&j)[2], float* xMeanGap = nullptr) const {
+        j[0] = j[1] = 0;
+        if (v.empty() || frame < v.front().first || frame > v.back().first) return false;
+        const size_t p = period();
+        if (!p) return false;
+        const auto& e = v[static_cast<size_t>(frame - v.front().first)].second;
+        if (p == 1) return true;  // (no jitter)
+        double meanY = 0, meanL = 0, meanR = 0;
+        for (size_t i = v.size() - p; i < v.size(); ++i)
+            meanL += v[i].second[0], meanR += v[i].second[1], meanY += v[i].second[2];
+        meanL /= double(p), meanR /= double(p), meanY /= double(p);
+        j[0] = (e[0] + e[1]) * 0.5f;
+        j[1] = static_cast<float>(e[2] - meanY);
+        if (xMeanGap) *xMeanGap = static_cast<float>((e[0] - meanL) - j[0]);
+        return true;
+    }
+};
+inline void ndc_to_eye_px(const float (&j)[2], float eyeW, float eyeH, float (&px)[2]) {
+    px[0] = j[0] * eyeW * 0.5f;
+    px[1] = -j[1] * eyeH * 0.5f;
+}
+
 // The jitter of a frame not read back yet (the copy is read frames later): the sequence's period (the shortest, 1-64,
 // whose last two periods repeat over consecutive frames) carries a known frame's value forward.
 struct JitterSequence {

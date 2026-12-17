@@ -3361,11 +3361,27 @@ void d3d12_multiview_append() {
     const auto* preStateCore = &beforeState;
     int32_t st = -1;
     check(t->list_state &&
-              offsetof(SqvfrD3D12MultiView, list_state) + sizeof(t->list_state) == sizeof(SqvfrD3D12MultiView) &&
+              offsetof(SqvfrD3D12MultiView, list_state) + sizeof(t->list_state) ==
+                  offsetof(SqvfrD3D12MultiView, focus_aa_after_upscaler) &&
               offsetof(SqvfrD3D12MultiView, list_state) + sizeof(preStateCore->list_state) > preStateCore->size &&
               t->list_state(nullptr, nullptr, 0, &st) == 0 && st == -1,
           "d3d12_multiview: list_state appended after set_focus_upscaler (the table's end); a core's table before it "
           "doesn't reach it; refused with no list");
+    // focus_aa_after_upscaler (appended 2026-12-17) after list_state, the table's new end: a core's table before it
+    // doesn't reach it (a mod's observer then arms nothing: the copy site only, as before); refused with nothing
+    // started.
+    SqvfrD3D12MultiView beforeArm = *t;
+    beforeArm.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_aa_after_upscaler));
+    const auto* preArmCore = &beforeArm;
+    SqvfrFocusAaInputs armIn{sizeof(SqvfrFocusAaInputs)};
+    check(t->focus_aa_after_upscaler &&
+              offsetof(SqvfrD3D12MultiView, focus_aa_after_upscaler) + sizeof(t->focus_aa_after_upscaler) ==
+                  sizeof(SqvfrD3D12MultiView) &&
+              offsetof(SqvfrD3D12MultiView, focus_aa_after_upscaler) + sizeof(preArmCore->focus_aa_after_upscaler) >
+                  preArmCore->size &&
+              t->focus_aa_after_upscaler(&armIn) == 0 && t->focus_aa_after_upscaler(nullptr) == 0,
+          "d3d12_multiview: focus_aa_after_upscaler appended after list_state (the table's end); a core's table "
+          "before it doesn't reach it; refused with nothing started");
     check(SQVFR_MV12_FOCUS_AA == 53 && SQVFR_MV12_FOCUS_AA_RESETS == 54 && t->count(SQVFR_MV12_FOCUS_AA) == 0 &&
               t->count(SQVFR_MV12_FOCUS_AA_RESETS) == 0,
           "d3d12_multiview: the focus AA counters appended after FOCUS_COPIES (53, 54), 0 with nothing run");

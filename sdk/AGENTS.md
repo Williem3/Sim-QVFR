@@ -467,13 +467,25 @@ pass and switches them in. What each side does:
   `fsr: D3D12-direct on the game's device ...`.
   **Without a call of yours** (`SqvfrD3D12MultiViewStart.focusAa`, appended 2026-12-17): set it to
   `SQVFR_FOCUS_AA_AUTO` plus your game's `_HDR` / `_DEPTH_INVERTED` and the core calls `focus_aa` itself where the
-  game copies its upscaler's output for an eye back into a room texture (the colour, depth and vector textures that
-  list copied out of room textures for that eye, by format, are the inputs; the game's own state put back after).
-  The jitter: the core finds, in each stereo vertex shader, the projection SV_Position is drawn with and another
-  output that shares every matrix but the last (a game's unjittered position for its vectors); once a frame its
-  dispatch copies those rows out of the game's constant buffer (a root CBV, by GPU address) into a readback buffer of
-  its own, reads them three frames later and carries the jitter to the frame recorded by the sequence's period.
-  Nothing of the game's memory is mapped. No pair, a table-bound buffer, a difference of 0 or more than a pixel: jitter
+  game copies its upscaler's output for an eye back into a room texture, or, with no such copy, at the first draw after
+  that list copied the eye's colour, depth and vector textures out of room textures (an upscaler is compute: the post
+  after it draws); the inputs are those copies, by format, and the game's own state is put back after. With no room
+  texture to hand back into, the result goes into slice 1 of the room texture the colour input came from (the scene
+  colour, which the final pass reads with the post chain off). A mod that sees the game's upscaler call (an observer
+  on its upscaler) calls `focus_aa_after_upscaler(&in)` (appended 2026-12-17) after that call returned: the core
+  runs `focus_aa` at the next command the game records on that list, outside the call. Each eye runs once per list.
+  Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the
+  game's output copy into a room N / N, the first draw after its inputs' copies N / N[; NO trigger site seen ...]`.
+  The jitter: the core finds, in each stereo vertex shader, the projection SV_Position is drawn with (and, where the
+  shader has one, another output that shares every matrix but the last); once a frame its dispatch copies those rows
+  out of the game's constant buffer (a root CBV, by GPU address) into a readback buffer of its own and reads them three
+  frames later. The jitter comes from the drawn rows alone: the offset term of the x and y rows at the w row's largest
+  column, over that w term. Each eye's static off-axis asymmetry is removed for x by the eye pair ((left + right) / 2:
+  headsets' horizontal fields of view mirror), for y by the mean over the sequence's period (1-64 frames, found from
+  the offsets repeating); a period of 1 (nothing changes) is no jitter. It is carried to the frame recorded by that
+  period. A game whose eyes jitter differently, or a headset whose fields of view don't mirror, shows in the
+  `focus aa: jitter from the drawn projections' offset terms ...` line (the per-eye running mean's x against the
+  pair's). Nothing of the game's memory is mapped. No pair, a table-bound buffer, a difference of 0 or more than a pixel: jitter
   0 and a line. Lines: `focus aa: vertex shader H: projections found: ... / no projection pair: <why>` (once per
   shader), `focus aa: focus view E gets jitter 0: <why>`, `focus aa: the projections' constant buffer ... not read`;
   `[experiment] focus_aa_jitter_log=1` logs both projections' rows and the jitter derived for the first 300 frames.

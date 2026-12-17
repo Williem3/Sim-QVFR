@@ -664,6 +664,12 @@ typedef struct SqvfrD3D12MultiView {
      * in (an all-subresources barrier counts): 1 and *state set, 0 when none named it (never a state carried from
      * another list). Only while stage SQVFR_MV12_STAGE_POST runs (it follows the barriers); 0 otherwise. */
     int32_t (*list_state)(void* list, void* resource, uint32_t subresource, int32_t* state);
+    /* Appended to ABI 1 (2026-12-17), with SQVFR_FOCUS_AA_AUTO: the game's upscaler call for `in->eye` just recorded on
+     * `in->list` (call it from your observer after that call returned, on the thread recording the list): the core
+     * runs focus_aa at the next command the game records on that list (outside the upscaler's call), its result into
+     * slice 1 of `in->gameOutput` when that is a room texture, else of the room texture the colour input came from.
+     * Once per eye and list; the jitter is the core's own. 1 armed, 0 not. */
+    int32_t (*focus_aa_after_upscaler)(const SqvfrFocusAaInputs* in);
 } SqvfrD3D12MultiView;
 
 enum {

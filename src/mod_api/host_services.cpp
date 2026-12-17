@@ -1104,6 +1104,14 @@ static int32_t mv12_set_focus_upscaler(SqvfrFocusUpscaleFn fn, void* context) {
         return 0;
     }
 }
+static int32_t mv12_focus_aa_after_upscaler(const SqvfrFocusAaInputs* in) {
+    if (!in) return 0;
+    try {
+        return mv12::focus_aa_arm(mv12_focus_aa_args(in));
+    } catch (...) {
+        return 0;
+    }
+}
 static int32_t mv12_list_state(void* list, void* resource, uint32_t subresource, int32_t* state) {
     if (!list || !resource || !state) return 0;
     try {
@@ -1158,7 +1166,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_focus_copy,
                                               mv12_focus_aa,
                                               mv12_set_focus_upscaler,
-                                              mv12_list_state};
+                                              mv12_list_state,
+                                              mv12_focus_aa_after_upscaler};
     return &table;
 }
 

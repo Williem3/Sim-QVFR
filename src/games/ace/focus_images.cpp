@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -320,6 +321,7 @@ void multiview_after_dlss(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx
 // on ACE's queue and used only once that list has completed (checked on the CPU), never inside ACE's NGX call.
 struct StrictDlss {
     bool on = false;
+    float drawnX = 0.5f;  // the share of ACE's x jitter it draws (ace_multiview_dlss_jitter_x_percent): the cross-check
     std::mutex lock;                   // the callback (the core's lock held) against start()
     ComPtr<ID3D12CommandQueue> queue;  // ACE's presenting queue (start)
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -440,6 +442,29 @@ ID3D12Resource* strict_exposure(ID3D12GraphicsCommandList* l, StrictDlss::Eye& m
     return me.exposure.Get();
 }
 
+// The observer (after each of ACE's DLSS evaluations, NGX's call returned): the core's focus_aa armed for the next
+// command ACE records on that list, outside the call, whatever ACE then does with its output.
+void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::EyeEval& e, int eye) {
+    if (!sd.on || !mv.table || !l || eye < 0 || eye > 1 || !e.color || !e.depth || !e.motion ||
+        !reaches(mv.table, &SqvfrD3D12MultiView::focus_aa_after_upscaler))
+        return;
+    SqvfrFocusAaInputs in{sizeof(SqvfrFocusAaInputs)};
+    in.list = l;
+    in.eye = eye;
+    in.colour = e.color;
+    in.depth = e.depth;
+    in.motion = e.motion;
+    in.gameOutput = e.output;
+    in.flags = SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED;
+    in.motionScale[0] = e.motionScale[0];
+    in.motionScale[1] = e.motionScale[1];
+    const int32_t armed = mv.table->focus_aa_after_upscaler(&in);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 2)
+        simqvfr::logf("ace multiview: focus dlss: after ACE's DLSS evaluation of eye %d: the core's focus aa %s", eye,
+                      armed ? "armed for ACE's next command on that list" : "NOT armed (done already, or off)");
+}
+
 int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     if (!in || in->size < sizeof(SqvfrFocusUpscale) || in->eye < 0 || in->eye > 1 || !in->list) return 0;
     std::lock_guard<std::mutex> hold(sd.lock);
@@ -525,6 +550,19 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     const char* why = "";
     ID3D12Resource* exposure = nullptr;
     if (e.exposure && !(exposure = strict_exposure(l, me, e.exposure, why))) return strict_decline(why, in->eye), 0;
+    {  // The core's jitter (measured from ACE's projections) against what ACE told NGX for this frame: ACE draws
+        // drawnX of its x jitter (its single-pass stereo), all of y. A disagreement is logged, never corrected here.
+        const float ours[2] = {in->density[0] > 0 ? in->jitter[0] / in->density[0] : 0.0f,
+                               in->density[1] > 0 ? in->jitter[1] / in->density[1] : 0.0f};
+        const float aces[2] = {e.jitter[0] * sd.drawnX, e.jitter[1]};
+        static std::atomic<int> disagreeLogged{0};
+        if ((std::fabs(ours[0] - aces[0]) > 0.02f || std::fabs(ours[1] - aces[1]) > 0.02f) &&
+            disagreeLogged.fetch_add(1) < 12)
+            simqvfr::logf(
+                "ace multiview: focus dlss: eye %d jitter disagrees: the core's %.4f,%.4f eye px against "
+                "ACE's NGX %.4f,%.4f (x %.0f%% drawn): %.4f,%.4f",
+                in->eye, ours[0], ours[1], e.jitter[0], e.jitter[1], sd.drawnX * 100, aces[0], aces[1]);
+    }
     simqvfr::focus_ngx::Inputs inputs;
     inputs.color = static_cast<ID3D12Resource*>(in->colour);
     inputs.depth = static_cast<ID3D12Resource*>(in->depth);
@@ -718,6 +756,9 @@ public:
                 if (focusDlss && (start.focusAa & SQVFR_FOCUS_AA_MOD_UPSCALER) &&
                     t->set_focus_upscaler(&strict_upscale, nullptr)) {
                     sd.on = true;
+                    sd.drawnX =
+                        std::clamp(read_uint(ini, L"ace_multiview_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0f;
+                    simqvfr::focus_ngx::set_after_evaluation(&strict_after_eval);
                     simqvfr::focus_ngx::preload();  // NGX's exports detoured before ACE makes its DLSS (as the replay)
                     simqvfr::log_line(
                         "ace multiview: focus dlss: on (focus_aa_dlss=1): our DLSS (DLAA, ACE's flags, presets and "
@@ -731,7 +772,7 @@ public:
                 if (focusAa) {
                     simqvfr::logf(
                         "ace multiview: focus aa: on (focus_aa=1): the core anti-aliases each focus view (FSR) where "
-                        "ACE copies its DLSS output back into its room; %s%s",
+                        "its trigger sites are seen (the per-second line names them); %s%s",
                         sd.on ? "our DLSS as its upscaler (focus_aa_dlss=1, NGX's exports detoured as the replay has "
                                 "them; stage 3 off)"
                               : "our NGX stage off (no NGX hook of ours)",

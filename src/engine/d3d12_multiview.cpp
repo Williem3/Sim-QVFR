@@ -212,6 +212,8 @@ enum Said {
     kSayFocusAaProj,
     kSayFocusAaJitter,
     kSayFocusAaDecline,  // the mod's upscaler declined (FSR that frame): a budget apart from refusals
+    kSayFocusAaTarget,
+    kSayFocusAaBaseline,
     kSayFocusAaPass,
     kSayFocusAaCut,
     kSayFocusAaNotRun
@@ -1894,6 +1896,8 @@ bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps,
 
 std::shared_ptr<const dxil::ProjectionPair> projection_of(const std::vector<uint8_t>& vs);  // (focus_aa)
 bool aa_auto();
+void aa_fire(List* l, bool draw);  // (focus_aa's armed triggers, below)
+void aa_sites_log();
 void make_twin_now(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
     const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye);
@@ -2492,6 +2496,15 @@ struct ListState {
     ID3D12DescriptorHeap* heaps[2] = {};
     UINT heapN = 0;
     std::vector<AaCopy> aaCopies;  // copies out of room textures since the last upscaler output came back
+    // focus_aa's triggers in this list (aa_fire): an eye armed after the game's upscaler call (the mod's observer) or
+    // once its inputs' copies are complete (the first draw after them), run once per eye and list.
+    struct AaArm {
+        bool on = false;
+        int site = 0;  // AaSite
+        ID3D12Resource* in[3] = {};
+        ID3D12Resource* out = nullptr;  // the game's upscaler output (null: not known)
+    } aaArm[2];
+    bool aaRan[2] = {};
     uint64_t projFrame = 0;        // the frame (+1) this list's stereo draws were recorded in (focus_aa's jitter)
     bool renderPass = false;       // between BeginRenderPass and EndRenderPass (no dispatch or copy of ours there)
     uint8_t computeKind[64] = {};
@@ -2707,6 +2720,7 @@ HRESULT STDMETHODCALLTYPE resetHook(List* l, ID3D12CommandAllocator* a, ID3D12Pi
 }
 
 void STDMETHODCALLTYPE psoHook(List* l, ID3D12PipelineState* p) {
+    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (!ownCalls) {
         ListState& s = state_of(l);
@@ -2717,6 +2731,7 @@ void STDMETHODCALLTYPE psoHook(List* l, ID3D12PipelineState* p) {
 }
 
 void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
+    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     rootSigOriginal(l, r);
     if (ownCalls) return;
@@ -3240,6 +3255,7 @@ SRWLOCK copyCensusLock = SRWLOCK_INIT;
 std::unordered_map<std::string, CopyEntry> copyCensus;
 
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
+    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (ownCalls || passing) return dispatchOriginal(l, x, y, z);
     if (opts.census) {
@@ -3270,6 +3286,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     hand_back_after(l, s);
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
+    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (!ownCalls) {
         ListState& s = state_of(l);
@@ -3336,6 +3353,7 @@ void STDMETHODCALLTYPE gfxCbvHook(List* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS
     gfxCbvOriginal(l, index, va);
 }
 void STDMETHODCALLTYPE heapsHook(List* l, UINT n, ID3D12DescriptorHeap* const* h) {
+    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     if (!ownCalls && h) {
         ListState& s = state_of(l);
         s.heapN = std::min<UINT>(n, 2);
@@ -3367,6 +3385,7 @@ bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y
                  const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box);
 void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
                                       const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
+    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (!ownCalls && opts.census && dst && src && dst->pResource && src->pResource) {
         Room rs, rd;
@@ -4000,6 +4019,7 @@ void first_doubled(const char* what, UINT instances) {
             what, instances, 2 * instances);
 }
 void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
+    if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, i);
@@ -4023,6 +4043,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     return hand_back_after(l, s);
 }
 void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv, UINT sinst) {
+    if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, i);
@@ -4097,6 +4118,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
 }
 
 void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Resource* src) {
+    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (ownCalls) return copyResourceOriginal(l, dst, src);
     Room ra, rb;
@@ -4352,6 +4374,7 @@ void freshness_barriers(const D3D12_RESOURCE_BARRIER* b, UINT n) {
     }
 }
 void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
+    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (ownCalls || !b || !n) return barrierOriginal(l, n, b);
     flush_writes(state_of(l));  // (the draws before it wrote first: a write window it closes saw them)
@@ -5057,6 +5080,7 @@ struct ProjCap {
     uint64_t slotFrame[kProjSlots] = {};      // the frame each slot holds (+1), 0: none or read
     bool slotView[kProjSlots] = {};           // ... with its view rows
     JitterSequence seq[2];
+    OffsetJitter offsets;  // both eyes' drawn offset terms, frame by frame (the jitter's source)
     float lastView[2][4][4] = {};
     uint64_t lastViewFrame[2] = {};
     std::deque<uint64_t> cuts;  // frames (+1) a view jumped in (either eye)
@@ -5082,6 +5106,7 @@ void proj_reset_for(ID3D12Device* d) {
     std::lock_guard<std::mutex> seq(proj.seqLock);
     std::fill(std::begin(proj.slotFrame), std::end(proj.slotFrame), 0);
     proj.seq[0].v.clear(), proj.seq[1].v.clear();
+    proj.offsets.v.clear();
     proj.lastViewFrame[0] = proj.lastViewFrame[1] = 0;
     proj.cuts.clear();
     proj.cutTaken[0] = proj.cutTaken[1] = 0;
@@ -5228,23 +5253,47 @@ void proj_read(const Geometry& g) {
             continue;
         }
         proj.slotFrame[slot] = 0;
+        // The jitter from the drawn projections' offset terms (d3d12_multiview_logic.h OffsetJitter): x by the eye
+        // pair, y less the mean over the sequence's period; both eyes are told the same.
+        JitterRows rows[2];
+        float off[2][2] = {};
+        bool offOk = true;
         for (int eye = 0; eye < 2; ++eye) {
-            JitterRows r;
             for (int which = 0; which < 2; ++which)
                 for (int c = 0; c < 3; ++c)
-                    std::memcpy(which ? r.plain[c] : r.drawn[c], p + (eye * 10 + which * 3 + c) * 16, 16);
-            float px[2], residual = 0;
-            const bool ok = jitter_of(r, static_cast<float>(g.eyeW), static_cast<float>(g.eyeH), px, residual);
-            const bool subPixel = ok && residual < 1e-3f && std::fabs(px[0]) <= 1.0f && std::fabs(px[1]) <= 1.0f;
-            if (subPixel) {
-                proj.seq[eye].add(f, px[0], px[1]);
-                proj.nonZero = proj.nonZero || px[0] != 0 || px[1] != 0;
+                    std::memcpy(which ? rows[eye].plain[c] : rows[eye].drawn[c], p + (eye * 10 + which * 3 + c) * 16,
+                                16);
+            offOk = projection_offsets(rows[eye].drawn, off[eye]) && offOk;
+        }
+        float px[2] = {}, xGap = 0;
+        bool subPixel = false;
+        if (offOk) {
+            proj.offsets.add(f, off[0][0], off[1][0], (off[0][1] + off[1][1]) * 0.5f);
+            float j[2];
+            if (proj.offsets.ndc(f, j, &xGap)) {
+                ndc_to_eye_px(j, static_cast<float>(g.eyeW), static_cast<float>(g.eyeH), px);
+                subPixel = std::fabs(px[0]) <= 1.0f && std::fabs(px[1]) <= 1.0f;
+                proj.why = subPixel ? "" : "the offsets' change is more than a pixel";
             } else {
-                proj.seq[eye].v.clear();
-                proj.why = !ok                 ? "the projections' w rows hold no term"
-                           : residual >= 1e-3f ? "the projections differ by more than a jitter"
-                                               : "the difference is more than a pixel";
+                proj.why = "no period in the projections' offset terms yet";
             }
+        } else {
+            proj.why = "the projections' w rows hold no term";
+        }
+        if (subPixel) {
+            for (int eye = 0; eye < 2; ++eye) proj.seq[eye].add(f, px[0], px[1]);
+            proj.nonZero = proj.nonZero || px[0] != 0 || px[1] != 0;
+            if (say(kSayFocusAaBaseline, 1))
+                logf(
+                    "d3d12 multiview: focus aa: jitter from the drawn projections' offset terms: period %zu frames; x "
+                    "by the eye pair (a per-eye running mean would differ by %.4f eye px: the sequence's own mean, or "
+                    "fields of view that don't mirror), y less its mean over the period",
+                    proj.offsets.period(), xGap * g.eyeW * 0.5f);
+        } else if (offOk && proj.offsets.period()) {
+            proj.seq[0].v.clear(), proj.seq[1].v.clear();
+        }
+        for (int eye = 0; eye < 2; ++eye) {
+            const JitterRows& r = rows[eye];
             bool cut = false;
             if (proj.slotView[slot]) {
                 float view[4][4];
@@ -5265,12 +5314,14 @@ void proj_read(const Geometry& g) {
                 ++proj.logged;
                 logf(
                     "d3d12 multiview: focus aa: jitter frame %llu eye %d: drawn x %g %g %g %g y %g %g %g %g w %g %g %g "
-                    "%g; plain x %g %g %g %g y %g %g %g %g w %g %g %g %g -> %.4f, %.4f px (residual %.2g)%s%s",
+                    "%g; plain x %g %g %g %g y %g %g %g %g w %g %g %g %g -> %.4f, %.4f px (from the offsets; x pair "
+                    "less "
+                    "running mean %.4f px)%s%s",
                     static_cast<unsigned long long>(f - 1), eye, r.drawn[0][0], r.drawn[0][1], r.drawn[0][2],
                     r.drawn[0][3], r.drawn[1][0], r.drawn[1][1], r.drawn[1][2], r.drawn[1][3], r.drawn[2][0],
                     r.drawn[2][1], r.drawn[2][2], r.drawn[2][3], r.plain[0][0], r.plain[0][1], r.plain[0][2],
                     r.plain[0][3], r.plain[1][0], r.plain[1][1], r.plain[1][2], r.plain[1][3], r.plain[2][0],
-                    r.plain[2][1], r.plain[2][2], r.plain[2][3], px[0], px[1], residual,
+                    r.plain[2][1], r.plain[2][2], r.plain[2][3], px[0], px[1], xGap * g.eyeW * 0.5f,
                     subPixel ? "" : " (not a sub-pixel jitter: not used)", cut ? " (a cut)" : "");
             }
         }
@@ -5285,7 +5336,7 @@ bool proj_jitter(int eye, uint64_t frame, float (&out)[2], bool& cut, std::strin
     cut = !proj.cuts.empty() && proj.cuts.back() > proj.cutTaken[eye] && proj.cuts.back() <= frame;
     if (cut) proj.cutTaken[eye] = proj.cuts.back();  // (once per cut and eye: the history goes once)
     if (!proj.nonZero && proj.seq[eye].v.size() >= 16) {
-        why = "the two projections are the same (no jitter drawn)";
+        why = "the drawn projections' offset terms don't change from frame to frame (no jitter drawn)";
         return false;
     }
     if (proj.seq[eye].at(frame, out)) return true;
@@ -5338,6 +5389,108 @@ int aa_input_kind(DXGI_FORMAT f) {
 void aa_not_run(int eye, const char* why) {
     if (say(kSayFocusAaNotRun, 16)) logf("d3d12 multiview: focus aa: eye %d not run: %s", eye, why);
 }
+// focus_aa's trigger sites (the per-second line counts each): after the game's upscaler call (armed by the mod's
+// observer: the next command recorded on that list), the game's copy of its upscaler output into a room texture, and
+// the first draw after the upscaler inputs' copies (no hook of the mod's: an upscaler is compute, the post after it
+// draws).
+enum AaSite : int { kAaSiteAfterUpscaler = 0, kAaSiteOutputCopy, kAaSiteFirstDraw, kAaSites };
+constexpr const char* kAaSiteNames[kAaSites] = {"after the game's upscaler call", "the game's output copy into a room",
+                                                "the first draw after its inputs' copies"};
+std::atomic<uint64_t> aaSiteSeen[kAaSites] = {}, aaSiteDone[kAaSites] = {};
+
+// focus_aa for `eye` on `l`, its inputs `in` (traced to their room textures), the result into `out`'s slice 1 when it
+// is a room texture (`outState` its state now, -1: as this list's barriers left it), else into the room texture the
+// colour input came from (the final pass reads that slice 1 while the post chain is off), in the state this list's
+// barriers left it in (never another). Once per eye and list; the game's state put back after.
+int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D12Resource* out, int32_t outState,
+           int site) {
+    if (s.aaRan[eye]) return 0;
+    s.aaRan[eye] = true;
+    s.aaArm[eye].on = false;
+    aaSiteSeen[site].fetch_add(1, std::memory_order_relaxed);
+    FocusAaInputs a;
+    a.list = l;
+    a.eye = eye;
+    a.colour = in[0], a.depth = in[1], a.motion = in[2];
+    a.gameOutput = out;
+    a.gameOutputState = outState;
+    if (!out || !room_of(out)) {
+        FocusSource cs;
+        if (!focus_source(l, in[0], cs) || !cs.room) {
+            aa_not_run(eye, "the colour input traces to no room texture to hand the result back into");
+            return 0;
+        }
+        a.gameOutput = cs.room;
+        a.gameOutputState = -1;  // (this list's barriers, or refused)
+        if (say(kSayFocusAaTarget, 2))
+            logf(
+                "d3d12 multiview: focus aa: eye %d: the game's upscaler output %p isn't a room texture: the result "
+                "goes into the scene colour's slice 1 (room texture %p, which the final pass reads with the post "
+                "chain off) at %s",
+                eye, static_cast<void*>(out), static_cast<void*>(cs.room), kAaSiteNames[site]);
+    }
+    a.flags = opts.focusAaFlags & (kFocusAaHdr | kFocusAaDepthInverted);
+    a.motionScale[0] = opts.focusAaMotionScale[0], a.motionScale[1] = opts.focusAaMotionScale[1];
+    bool cut = false;
+    std::string jwhy;
+    const uint64_t frame = s.projFrame ? s.projFrame : frames.load(std::memory_order_relaxed) + 1;
+    if (!proj_jitter(eye, frame, a.jitter, cut, jwhy) && say(kSayFocusAaJitter, 4))
+        logf("d3d12 multiview: focus aa: focus view %d gets jitter 0: %s", eye, jwhy.c_str());
+    if (cut) a.flags |= kFocusAaReset;
+    const int handed = focus_aa(a);
+    restore_after_ours(l, s);
+    if (handed)
+        aaSiteDone[site].fetch_add(1, std::memory_order_relaxed);
+    else
+        aa_not_run(eye, "focus_aa refused (its line above says why)");
+    return handed;
+}
+
+// An armed eye run at this command of the game's (before it): `draw` a draw (the first-draw trigger waits for one).
+void aa_fire(List* l, bool draw) {
+    if (!aa_auto()) return;
+    ListState& s = state_of(l);
+    if (!(s.aaArm[0].on || s.aaArm[1].on) || s.renderPass || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+    for (int eye = 0; eye < 2; ++eye) {
+        ListState::AaArm& m = s.aaArm[eye];
+        if (!m.on || (m.site == kAaSiteFirstDraw && !draw)) continue;
+        const ListState::AaArm armed = m;
+        aa_run(l, s, eye, armed.in, armed.out, -1, armed.site);
+    }
+}
+
+// Once a second while focus_aa triggers itself: which trigger sites were seen (and done), none included.
+void aa_sites_log() {
+    static uint64_t lastSeen[kAaSites] = {}, lastDone[kAaSites] = {};
+    uint64_t seen[kAaSites], done[kAaSites], any = 0;
+    for (int i = 0; i < kAaSites; ++i) {
+        seen[i] = aaSiteSeen[i].load(std::memory_order_relaxed) - lastSeen[i];
+        done[i] = aaSiteDone[i].load(std::memory_order_relaxed) - lastDone[i];
+        lastSeen[i] += seen[i], lastDone[i] += done[i];
+        any += seen[i];
+    }
+    const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    logf(
+        "d3d12 multiview: focus aa: last second trigger sites (seen / done): %s %llu / %llu, %s %llu / %llu, %s %llu / "
+        "%llu%s",
+        kAaSiteNames[0], u(seen[0]), u(done[0]), kAaSiteNames[1], u(seen[1]), u(done[1]), kAaSiteNames[2], u(seen[2]),
+        u(done[2]), any ? "" : "; NO trigger site seen (the focus views keep the drawn scene)");
+}
+
+int aa_arm(const FocusAaInputs& in) {
+    if (!aa_auto() || !in.list || in.eye < 0 || in.eye > 1 || !in.colour || !in.depth || !in.motion || ownCalls ||
+        in.list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return 0;
+    ListState& s = state_of(in.list);
+    if (s.aaRan[in.eye]) return 0;
+    ListState::AaArm& m = s.aaArm[in.eye];
+    m.on = true;
+    m.site = kAaSiteAfterUpscaler;
+    m.in[0] = in.colour, m.in[1] = in.depth, m.in[2] = in.motion;
+    m.out = in.gameOutput;
+    return 1;
+}
+
 bool aa_note_copy(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, const D3D12_TEXTURE_COPY_LOCATION* src,
                   const D3D12_BOX* box, bool fromRoom, bool intoRoom) {
     if (!aa_auto() || fromRoom == intoRoom || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
@@ -5354,6 +5507,18 @@ bool aa_note_copy(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, const
         if (c.kind < 0) return false;
         if (s.aaCopies.size() >= 64) s.aaCopies.erase(s.aaCopies.begin());
         s.aaCopies.push_back(c);
+        // An eye's inputs complete: armed for the first draw after them (unless the mod's observer arms it first).
+        for (int eye = 0; eye < 2; ++eye) {
+            if (s.aaRan[eye] || s.aaArm[eye].on) continue;
+            const void* in[3];
+            std::string why;
+            if (!aa_pick(s.aaCopies, eye, nullptr, 0, 0, in, why)) continue;
+            ListState::AaArm& m = s.aaArm[eye];
+            m.on = true;
+            m.site = kAaSiteFirstDraw;
+            for (int i = 0; i < 3; ++i) m.in[i] = static_cast<ID3D12Resource*>(const_cast<void*>(in[i]));
+            m.out = nullptr;
+        }
         return false;
     }
     // The output back into a room texture: the eyes it covers (a whole double-wide copy: both).
@@ -5362,7 +5527,7 @@ bool aa_note_copy(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, const
     const uint8_t eyes = w >= 2 * g.eyeW ? 3 : x >= g.eyeW ? 2 : 1;
     bool wrote = false;
     for (int eye = 0; eye < 2; ++eye) {
-        if (!(eyes >> eye & 1)) continue;
+        if (!(eyes >> eye & 1) || s.aaRan[eye]) continue;
         const void* in[3];
         std::string why;
         if (!aa_pick(s.aaCopies, eye, src->pResource, static_cast<uint32_t>(od.Width), od.Height, in, why)) {
@@ -5373,26 +5538,12 @@ bool aa_note_copy(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, const
             aa_not_run(eye, "the game's output isn't at its render size (an upscaling mode: not yet)");
             continue;
         }
-        FocusAaInputs a;
-        a.list = l;
-        a.eye = eye;
-        a.colour = static_cast<ID3D12Resource*>(const_cast<void*>(in[0]));
-        a.depth = static_cast<ID3D12Resource*>(const_cast<void*>(in[1]));
-        a.motion = static_cast<ID3D12Resource*>(const_cast<void*>(in[2]));
-        a.gameOutput = dst->pResource;  // (a room texture: handed back into its slice 1 now)
-        a.gameOutputState = D3D12_RESOURCE_STATE_COPY_DEST;  // (the game's copy into it just now)
-        a.flags = opts.focusAaFlags & (kFocusAaHdr | kFocusAaDepthInverted);
-        a.motionScale[0] = opts.focusAaMotionScale[0], a.motionScale[1] = opts.focusAaMotionScale[1];
-        bool cut = false;
-        std::string jwhy;
-        const uint64_t frame = s.projFrame ? s.projFrame : frames.load(std::memory_order_relaxed) + 1;
-        if (!proj_jitter(eye, frame, a.jitter, cut, jwhy) && say(kSayFocusAaJitter, 4))
-            logf("d3d12 multiview: focus aa: focus view %d gets jitter 0: %s", eye, jwhy.c_str());
-        if (cut) a.flags |= kFocusAaReset;
-        const int handed = focus_aa(a);
-        restore_after_ours(l, s);
-        wrote = wrote || handed == 1;
-        if (!handed) aa_not_run(eye, "focus_aa refused (its line above says why)");
+        ID3D12Resource* const inputs[3] = {static_cast<ID3D12Resource*>(const_cast<void*>(in[0])),
+                                           static_cast<ID3D12Resource*>(const_cast<void*>(in[1])),
+                                           static_cast<ID3D12Resource*>(const_cast<void*>(in[2]))};
+        // (a room texture: handed back into its slice 1 now, in the state the game's copy into it just left)
+        wrote =
+            aa_run(l, s, eye, inputs, dst->pResource, D3D12_RESOURCE_STATE_COPY_DEST, kAaSiteOutputCopy) == 1 || wrote;
     }
     s.aaCopies.clear();
     return wrote;
@@ -7539,6 +7690,7 @@ bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out) {
 }
 
 HRESULT STDMETHODCALLTYPE closeHook(List* l) {
+    if (!ownCalls) aa_fire(l, true);  // (an eye still armed: run before the list closes)
     HookClock clock(kHookLists);
     if (!ownCalls) {
         ListState& s = state_of(l);
@@ -8929,6 +9081,7 @@ void frame(const Geometry& g) {
                 "views copied out, %llu focus outputs put into slice 1 (%llu read in place of the game's output by "
                 "the pass made again), %llu dropped",
                 u(c[kFocusSources]), u(c[kFocusCopies]), u(c[kHandBacks]), u(c[kHandsRead]), u(c[kHandBacksDropped]));
+        if (aa_auto()) aa_sites_log();
         if (opts.stages & kStagePerEye)
             logf(
                 "d3d12 multiview: per eye: last second %llu per-eye draws made again into their focus view, %llu "
@@ -9802,6 +9955,8 @@ bool list_state(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, uint3
     if (!list || !resource || !(opts.stages & kStagePost)) return false;
     return state_in_list(state_of(list), resource, subresource, out);
 }
+
+int focus_aa_arm(const FocusAaInputs& in) { return aa_arm(in); }
 
 void set_focus_upscaler(FocusUpscaleFn fn, void* context) {
     std::lock_guard<std::mutex> lock(aa.lock);
