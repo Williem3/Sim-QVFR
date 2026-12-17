@@ -7,6 +7,7 @@
 //
 //   sim_qvfr_tests ngx_focus_check <step> [--warp] [--frames N] [--log file] [--dlss-folder dir] [--no-gbv]
 //                                  [--no-ours] [--precreate] [--threads 1|2] [--inflight] [--control]
+//                                  [--pattern replay|stage3|strict] [--pending]
 //
 // Steps (each writes its log line and flushes it before it runs, so a machine that stops leaves the last step on disk):
 //   copies        D3D12 only (WARP or GPU): the rooms, the copy-outs and hand-backs, no NGX. --control: one barrier
@@ -14,6 +15,12 @@
 //   ngx-min       NGX started, one DLAA feature made, evaluated once, released, NGX shut down.
 //   ngx-ace       ACE's pattern: per frame and eye the game's evaluation, then ours (made on the same list the first
 //                 frame unless --precreate; --no-ours: the game's alone), --threads 2 records frames on two threads.
+//                 --pattern bisects the multi-view route's suspects against the replay route's pattern (proven on
+//                 driver 2101): replay (ours on a list of our own after the game's, plain textures, features made
+//                 ahead), stage3 (as built: inside the game's evaluation, slice-1 copy-outs and hand-backs; --pending:
+//                 each hand-back in the next frame's list), strict (the design: at the game's output copy into its
+//                 room, features made ahead, exact states, the hand-back in the same list). Not emulated: Streamline
+//                 around ACE's NGX calls, and the multi-view hooks our calls go through when not under the core's Own.
 //   ngx-shutdown  ngx-ace, then NGX shut down with our features alive (dropped, not released, as focus_ngx does), NGX
 //                 started again, every feature made again, more frames. --inflight: shut down with a frame on the GPU.
 //   ngx-detour    NGX's D3D12 exports detoured with MinHook (focus_ngx's set) while another thread evaluates.
@@ -70,6 +77,8 @@ void say(const char* format, ...) {
 struct Options {
     std::string step;
     bool warp = false, gbv = true, ours = true, precreate = false, inflight = false, control = false;
+    bool pending = false;  // stage3: each hand-back recorded in the next frame's list (the core's pending one)
+    std::string pattern = "stage3";  // replay | stage3 | strict (ngx-ace, ngx-shutdown)
     int frames = 120, threads = 1;
     std::wstring dlssFolder;
 } opt;
@@ -309,14 +318,14 @@ Scene scene;
 bool make_scene() {
     Scene& s = scene;
     const UINT aw = 2 * kEyeW;
-    D3D12_CLEAR_VALUE cc{kColour, {0, 0, 0, 0}};
+    D3D12_CLEAR_VALUE cc{kColour, {0.25f, 0.5f, 0.75f, 1.0f}};  // (the clears below use these: the fast path)
     s.colourRoom = texture(aw, kEyeH, 2, 1, kColour, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                            D3D12_RESOURCE_STATE_RENDER_TARGET, &cc);
-    D3D12_CLEAR_VALUE mc{kMotion, {0, 0, 0, 0}};
+    D3D12_CLEAR_VALUE mc{kMotion, {0.25f, -0.25f, 0, 0}};
     s.motionRoom = texture(aw, kEyeH, 2, 1, kMotion, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                            D3D12_RESOURCE_STATE_RENDER_TARGET, &mc);
     D3D12_CLEAR_VALUE dc{DXGI_FORMAT_D32_FLOAT, {}};
-    dc.DepthStencil = {0.0f, 0};
+    dc.DepthStencil = {0.5f, 0};
     s.depthRoom = texture(aw, kEyeH, 2, kDepthMips, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
                           D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc);
     s.outputRoom = texture(aw, kEyeH, 2, 1, kColour, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead, &cc);
@@ -368,13 +377,14 @@ bool make_scene() {
 // per-view DLSS inputs, as ACE 0.10 does.
 void game_draw(ID3D12GraphicsCommandList* l, int frame) {
     Scene& s = scene;
-    const float v = static_cast<float>(frame % 16) / 16.0f;
-    const float c[4] = {v, 0.5f, 1.0f - v, 1.0f}, m[4] = {0.25f, -0.25f, 0, 0};
+    (void)frame;
+    const float c[4] = {0.25f, 0.5f, 0.75f, 1.0f}, m[4] = {0.25f, -0.25f, 0, 0};
     D3D12_CPU_DESCRIPTOR_HANDLE h = s.rtvHeap->GetCPUDescriptorHandleForHeapStart();
     l->ClearRenderTargetView(h, c, 0, nullptr);
     h.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     l->ClearRenderTargetView(h, m, 0, nullptr);
-    l->ClearDepthStencilView(s.dsvHeap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, v, 0, 0, nullptr);
+    l->ClearDepthStencilView(s.dsvHeap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0,
+                             nullptr);
 }
 void game_copy_inputs(ID3D12GraphicsCommandList* l, int eye) {
     Scene& s = scene;
@@ -432,11 +442,14 @@ void game_output_to_room(ID3D12GraphicsCommandList* l, int eye) {
     transition(l, s.gameOutput[eye].Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(l, s.outputRoom.Get(), sub(0, 0, 1), D3D12_RESOURCE_STATE_COPY_DEST, kRead);
 }
-void focus_hand_back(ID3D12GraphicsCommandList* l, int eye, ID3D12Resource* from) {
+// (write_focus: ours moved from `fromState` to COPY_SOURCE and back, the room's slice 1 to COPY_DEST and back)
+void focus_hand_back(ID3D12GraphicsCommandList* l, int eye, ID3D12Resource* from, D3D12_RESOURCE_STATES fromState) {
     Scene& s = scene;
     transition(l, s.outputRoom.Get(), sub(0, 1, 1), kRead, D3D12_RESOURCE_STATE_COPY_DEST);
+    transition(l, from, 0, fromState, D3D12_RESOURCE_STATE_COPY_SOURCE);
     const D3D12_BOX box{0, 0, 0, kFocusW, kFocusH, 1};
     copy_box(l, s.outputRoom.Get(), sub(0, 1, 1), eye * kFocusW, 0, from, 0, &box);
+    transition(l, from, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, fromState);
     transition(l, s.outputRoom.Get(), sub(0, 1, 1), D3D12_RESOURCE_STATE_COPY_DEST, kRead);
 }
 
@@ -563,10 +576,41 @@ bool evaluate(ID3D12GraphicsCommandList* l, Feature& f, ID3D12Resource* c, ID3D1
 Feature game[2], ours[2];
 std::atomic<int> evaluations{0}, refusals{0};
 
-// One frame on one list, as ACE records it: its draws, then per eye its inputs copied, its evaluation, ours (made
-// first on this same list unless --precreate), its output into the room, ours handed back.
+// Our evaluation of focus view `eye` on `l` from our plain inputs (output ours: COPY_SOURCE before and after).
+bool our_evaluation(ID3D12GraphicsCommandList* l, int eye, int frame) {
+    if (!ours[eye].handle && !make_feature(l, kFocusW, kFocusH, ours[eye], "our focus")) return false;
+    transition(l, scene.output[eye].Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (!evaluate(l, ours[eye], scene.colour[eye].Get(), scene.depth[eye].Get(), scene.motion[eye].Get(),
+                  scene.output[eye].Get(), nullptr, kFocusW, kFocusH, frame))
+        ++refusals;
+    ++evaluations;
+    transition(l, scene.output[eye].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    return true;
+}
+
+// The replay route's pattern (proven on driver 2101): our evaluations on a list of our own, submitted after the game's,
+// from plain textures of ours (no rooms, no slices), features made ahead on a list of our own.
+bool record_ours_replay(ID3D12GraphicsCommandList* l, int frame) {
+    for (int eye = 0; eye < 2; ++eye)
+        if (!our_evaluation(l, eye, frame)) return false;
+    return true;
+}
+
+bool pendingHand[2] = {};  // --pending: a hand-back of the frame before, recorded in this frame's list
+
+// One frame on one list, as ACE records it: its draws, then per eye its inputs copied, its evaluation, its output into
+// the room. Ours: stage3 (the multi-view route's stage 3 as built: inside ACE's evaluation, the feature made on ACE's
+// list the first frame unless --precreate, copied out of slice 1, handed back; --pending: in the next frame's list);
+// strict (the design: at the game's copy of its output into the room, features made ahead on a list of our own, the
+// hand-back in the same list); replay (none here: record_ours_replay).
 bool record_frame(ID3D12GraphicsCommandList* l, int frame, bool ngx, bool control) {
     game_draw(l, frame);
+    const bool stage3 = opt.pattern == "stage3", strict = opt.pattern == "strict";
+    for (int eye = 0; eye < 2; ++eye)
+        if (pendingHand[eye]) {
+            focus_hand_back(l, eye, scene.output[eye].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+            pendingHand[eye] = false;
+        }
     for (int eye = 0; eye < 2; ++eye) {
         game_copy_inputs(l, eye);
         if (ngx) {
@@ -576,32 +620,34 @@ bool record_frame(ID3D12GraphicsCommandList* l, int frame, bool ngx, bool contro
                 ++refusals;
             ++evaluations;
         }
-        // (focus_images.cpp: everything below runs in focus_ngx's after-evaluation callback, on ACE's list)
-        if (opt.ours || !ngx) {
+        // stage3 (focus_images.cpp): everything here runs in focus_ngx's after-evaluation callback, on ACE's list
+        const bool mine = !ngx || (opt.ours && (stage3 || strict));
+        if (mine && (stage3 || !ngx)) {
             focus_copy(l, eye, control && frame == 0 && eye == 0);
-            if (ngx) {
-                if (!ours[eye].handle && !make_feature(l, kFocusW, kFocusH, ours[eye], "our focus")) return false;
-                transition(l, scene.output[eye].Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                if (!evaluate(l, ours[eye], scene.colour[eye].Get(), scene.depth[eye].Get(), scene.motion[eye].Get(),
-                              scene.output[eye].Get(), nullptr, kFocusW, kFocusH, frame))
-                    ++refusals;
-                ++evaluations;
-                transition(l, scene.output[eye].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                           D3D12_RESOURCE_STATE_COPY_SOURCE);
-            }
+            if (ngx && !our_evaluation(l, eye, frame)) return false;
         }
         game_output_to_room(l, eye);
-        if (opt.ours || !ngx) focus_hand_back(l, eye, ngx ? scene.output[eye].Get() : scene.colour[eye].Get());
+        if (mine && strict && ngx) {  // the core's focus_aa site: the room's state known, the hand-back now
+            focus_copy(l, eye, false);
+            if (!our_evaluation(l, eye, frame)) return false;
+        }
+        if (!mine) continue;
+        if (!ngx)  // (the copies step: our copy of the colour handed back, from its resting state)
+            focus_hand_back(l, eye, scene.colour[eye].Get(), kRead);
+        else if (stage3 && opt.pending)
+            pendingHand[eye] = true;
+        else
+            focus_hand_back(l, eye, scene.output[eye].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
     }
     return true;
 }
 
 // `frames` frames, two in flight; with --threads 2 frame N is recorded on thread N % 2 (ACE's render threads alternate).
 bool run_frames(int first, int frames, bool ngx, bool control, UINT64* lastSubmitted = nullptr) {
-    static Recorder rec[2];
+    static Recorder rec[2], own[2];  // (own: the replay pattern's lists of our own)
     static bool made = false;
-    if (!made) made = rec[0].make() && rec[1].make();
+    if (!made) made = rec[0].make() && rec[1].make() && own[0].make() && own[1].make();
+    const bool replay = ngx && opt.ours && opt.pattern == "replay";
     for (int i = 0; i < frames; ++i) {
         const int f = first + i;
         Recorder& r = rec[f % 2];
@@ -618,6 +664,14 @@ bool run_frames(int first, int frames, bool ngx, bool control, UINT64* lastSubmi
             return false;
         }
         r.last = submit(r.list.Get());
+        if (replay) {  // ours after the game's list, on our own list (the replay's executeOriginal after ACE's lists)
+            Recorder& o = own[f % 2];
+            if (!o.begin() || !record_ours_replay(o.list.Get(), f) || FAILED(o.list->Close())) {
+                say("ngx_focus_check: frame %d: our list not recorded", f);
+                return false;
+            }
+            r.last = o.last = submit(o.list.Get());
+        }
         if (lastSubmitted) *lastSubmitted = r.last;
         if (i == 0 || (f + 1) % 60 == 0)
             say("ngx_focus_check: frame %d submitted (%d evaluations so far, debug errors %d)", f, evaluations.load(),
@@ -755,6 +809,10 @@ int step_ngx_min() {
 
 int step_ngx_ace(bool shutdown) {
     const char* name = shutdown ? "ngx-shutdown" : "ngx-ace";
+    if (opt.pattern != "stage3" && opt.pattern != "strict" && opt.pattern != "replay")
+        return say("ngx_focus_check: unknown --pattern %s (replay, stage3, strict)", opt.pattern.c_str()), 2;
+    if (opt.pattern != "stage3") opt.precreate = true;  // (replay and strict make ours ahead, on a list of our own)
+    say("ngx_focus_check: pattern %s%s", opt.pattern.c_str(), opt.pending ? ", pending hand-backs" : "");
     say("ngx_focus_check: step %s: two game features + %s, %d frames, %d recording thread(s)%s", name,
         !opt.ours       ? "none of ours (--no-ours)"
         : opt.precreate ? "ours made ahead"
@@ -840,6 +898,10 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             opt.inflight = true;
         else if (a == "--control")
             opt.control = true;
+        else if (a == "--pending")
+            opt.pending = true;
+        else if (a == "--pattern" && i + 1 < argc)
+            opt.pattern = argv[++i];
         else if (a == "--frames" && i + 1 < argc)
             opt.frames = std::max(1, std::atoi(argv[++i]));
         else if (a == "--threads" && i + 1 < argc)

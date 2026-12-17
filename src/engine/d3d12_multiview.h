@@ -212,7 +212,29 @@ int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput,
                     D3D12_RESOURCE_STATES oursState);
 // The focus view `eye` of the game's temporal-AA inputs anti-aliased by FSR at 1x and handed back (as focus_hand_back:
 // 1 now, 2 pending, 0 not: logged). On `list` the core sets its own heaps, compute root signature and pipeline.
-enum : int32_t { kFocusAaHdr = 1, kFocusAaDepthInverted = 2, kFocusAaReset = 4, kFocusAaAuto = 8 };
+// kFocusAaModUpscaler (the mod's start flag): the mod's upscaler (set_focus_upscaler) in place of FSR, exact states
+// only: a room state carried from a closed list, or a hand-back that would wait for a later list, is refused.
+enum : int32_t {
+    kFocusAaHdr = 1,
+    kFocusAaDepthInverted = 2,
+    kFocusAaReset = 4,
+    kFocusAaAuto = 8,
+    kFocusAaModUpscaler = 16
+};
+// One focus view for the mod's upscaler, recorded on `list` under the core's own-calls scope and focus_aa's lock: inputs
+// ours in NON_PIXEL_SHADER_RESOURCE (vectors RG16F in focus pixels, the box's move in), output ours in
+// UNORDERED_ACCESS (left so). True: upscaled into `output`; false: FSR does it.
+struct FocusUpscale {
+    ID3D12GraphicsCommandList* list = nullptr;
+    int eye = 0;
+    ID3D12Resource *colour = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr;
+    uint32_t width = 0, height = 0;
+    float density[2] = {1, 1};  // focus pixels per eye pixel
+    float jitter[2] = {};       // the eye's projection jitter x density (focus pixels)
+    bool reset = false;
+};
+using FocusUpscaleFn = bool (*)(void* context, const FocusUpscale& in);
+void set_focus_upscaler(FocusUpscaleFn fn, void* context);
 struct FocusAaInputs {
     ID3D12GraphicsCommandList* list = nullptr;
     int eye = 0;

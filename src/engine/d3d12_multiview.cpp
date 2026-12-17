@@ -9655,6 +9655,9 @@ struct FocusAa {
 };
 FocusAa aa;
 constexpr UINT kAaRing = 32;
+// The mod's upscaler (set_focus_upscaler), called under aa.lock.
+FocusUpscaleFn upscaler = nullptr;
+void* upscalerContext = nullptr;
 
 // A new device (a new session): what was made on the old one let go (FSR's contexts retired, textures buried), made
 // again on the new one at its first use.
@@ -9789,6 +9792,14 @@ int aa_refuse(const char* why, int eye) {  // (under aa.lock)
 }
 }  // namespace
 
+void set_focus_upscaler(FocusUpscaleFn fn, void* context) {
+    std::lock_guard<std::mutex> lock(aa.lock);
+    upscaler = fn;
+    upscalerContext = context;
+    logf("d3d12 multiview: focus aa: the mod's upscaler %s",
+         fn ? "set (used with its start flag, FSR the fallback)" : "removed (FSR)");
+}
+
 int focus_aa(const FocusAaInputs& in) {
     if (!opts.focusAa || !in.list || in.eye < 0 || in.eye > 1 || !in.colour || !in.depth || !in.motion ||
         !in.gameOutput || !is_active() || post_blocked())
@@ -9801,6 +9812,8 @@ int focus_aa(const FocusAaInputs& in) {
     if (FAILED(in.list->GetDevice(IID_PPV_ARGS(&d)))) return 0;
     aa_reset_for(d.Get());  // (a device other than the one ours were made on)
     std::lock_guard<std::mutex> lock(aa.lock);
+    // The mod's upscaler asked for (its start flag): exact states only, whether or not it has set one yet.
+    const bool strict = (opts.focusAaFlags & kFocusAaModUpscaler) != 0;
     fsr::collect12(frames.load());
     if (!aa_setup(d.Get())) {
         if (say(kSayFocusAaSetup, 1))
@@ -9820,6 +9833,8 @@ int focus_aa(const FocusAaInputs& in) {
             return aa_refuse(t, in.eye);
         }
         if (!src[i].stateFrom) return aa_refuse("a room texture's state not known in this list", in.eye);
+        if (strict && src[i].stateFrom != 1)
+            return aa_refuse("a room texture's state only carried from a closed list (exact states only)", in.eye);
     }
     FocusAa::Eye& me = aa.eyes[in.eye];
     const uint32_t w = src[0].rect[in.eye][2], h = src[0].rect[in.eye][3];
@@ -9834,24 +9849,35 @@ int focus_aa(const FocusAaInputs& in) {
         !aa_texture(d.Get(), me.vectors, w, h, DXGI_FORMAT_R16G16_FLOAT, true, read) ||
         !aa_texture(d.Get(), me.output, w, h, formats[3], true, D3D12_RESOURCE_STATE_COPY_SOURCE))
         return aa_refuse("a texture of ours not made (the memory guard, or a format refused)", in.eye);
-    if (remade || !me.view) {
+    if (remade || (!me.view && !strict)) {
         if (me.view) fsr::release12(me.view, frames.load());
-        unsigned result = 0;
-        {
-            Own own;
-            me.view = fsr::create12(d.Get(), w, h, w, h, (in.flags & kFocusAaDepthInverted) != 0,
-                                    (in.flags & kFocusAaHdr) != 0, result);
-        }
+        me.view = nullptr;
         me.w = w, me.h = h;
         std::memcpy(me.formats, formats, sizeof(formats));
         me.history = {};
         me.said = false;
-        if (!me.view) {
-            char t[96];
-            std::snprintf(t, sizeof(t), "FSR refused a %ux%u context (result 0x%08x)", w, h, result);
-            return aa_refuse(t, in.eye);
-        }
     }
+    // FSR's context: made when FSR runs (with the mod's upscaler, only as its fallback).
+    unsigned fsrResult = 0;
+    const auto fsr_view = [&]() {
+        if (!me.view) {
+            Own own;
+            me.view = fsr::create12(d.Get(), w, h, w, h, (in.flags & kFocusAaDepthInverted) != 0,
+                                    (in.flags & kFocusAaHdr) != 0, fsrResult);
+        }
+        return me.view != nullptr;
+    };
+    if (!strict && !fsr_view()) {
+        char t[96];
+        std::snprintf(t, sizeof(t), "FSR refused a %ux%u context (result 0x%08x)", w, h, fsrResult);
+        return aa_refuse(t, in.eye);
+    }
+    // Exact states only: a hand-back must go into a room texture now, never wait for a later list.
+    if (strict && !room_of(in.gameOutput))
+        return aa_refuse(
+            "the game's output isn't a room texture (its hand-back would wait for a later list: exact "
+            "states only)",
+            in.eye);
     // The history: kept, reprojected by the box's move, or reset (and why).
     const FocusPlace place = focus_place(g, in.eye);
     float shift[2];
@@ -9869,6 +9895,7 @@ int focus_aa(const FocusAaInputs& in) {
     const float density[2] = {src[0].density[0], src[0].density[1]};
     const float scale[2] = {(in.motionScale[0] ? in.motionScale[0] : 1.0f) * density[0],
                             (in.motionScale[1] ? in.motionScale[1] : 1.0f) * density[1]};
+    bool upscaled = false;  // by the mod's upscaler (else FSR)
     {
         Own own;
         ID3D12GraphicsCommandList* l = in.list;
@@ -9920,18 +9947,38 @@ int focus_aa(const FocusAaInputs& in) {
         e.cameraNear = in.cameraNear > 0 ? in.cameraNear : 0.1f;
         e.cameraFar = in.cameraFar > 0 ? in.cameraFar : 10000.0f;
         e.fovY = in.fovY > 0 ? in.fovY : 1.5f;
-        fsr::Resources12 r;
-        r.colour = me.colour.Get();
-        r.depth = me.depth.Get();
-        r.vectors = me.vectors.Get();
-        r.output = me.output.Get();
+        // The mod's upscaler first (its start flag and one set), on our copies, under this scope and aa.lock.
+        if (strict && upscaler) {
+            FocusUpscale u;
+            u.list = l;
+            u.eye = in.eye;
+            u.colour = me.colour.Get();
+            u.depth = me.depth.Get();
+            u.motion = me.vectors.Get();
+            u.output = me.output.Get();
+            u.width = w, u.height = h;
+            u.density[0] = density[0], u.density[1] = density[1];
+            u.jitter[0] = e.jitterX, u.jitter[1] = e.jitterY;
+            u.reset = e.reset;
+            upscaled = upscaler(upscalerContext, u);
+        }
+        bool evaluated = upscaled;
         unsigned result = 0;
-        const bool evaluated = fsr::evaluate12(l, me.view, r, e, result);
+        if (!upscaled && fsr_view()) {
+            fsr::Resources12 r;
+            r.colour = me.colour.Get();
+            r.depth = me.depth.Get();
+            r.vectors = me.vectors.Get();
+            r.output = me.output.Get();
+            evaluated = fsr::evaluate12(l, me.view, r, e, result);
+        }
         b[1].Transition = {me.output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
         barrierOriginal(l, 1, &b[1]);
         if (!evaluated) {
-            char t[64];
-            std::snprintf(t, sizeof(t), "FSR's dispatch failed (result 0x%08x)", result);
+            char t[96];
+            std::snprintf(t, sizeof(t), "%s (result 0x%08x)",
+                          me.view ? "FSR's dispatch failed" : "the mod's upscaler declined and FSR has no context",
+                          me.view ? result : fsrResult);
             return aa_refuse(t, in.eye);
         }
     }
@@ -9947,18 +9994,23 @@ int focus_aa(const FocusAaInputs& in) {
     if (!me.said) {
         me.said = true;
         logf(
-            "d3d12 multiview: focus aa: focus view %d anti-aliased by FSR (%s) at %ux%u, native AA: colour fmt %d, "
+            "d3d12 multiview: focus aa: focus view %d anti-aliased by %s at %ux%u, native AA: colour fmt %d, "
             "depth "
             "fmt %d, vectors fmt %d -> RG16F x %.2f,%.2f (density %.2f x %.2f) plus the box's move; jitter told "
-            "%.3f,%.3f (the eye's %.3f,%.3f x density); %s; output fmt %d %s",
-            in.eye, fsr::provider_in_use().c_str(), w, h, static_cast<int>(formats[0]), static_cast<int>(formats[1]),
-            static_cast<int>(formats[2]), scale[0], scale[1], density[0], density[1], in.jitter[0] * density[0],
-            in.jitter[1] * density[1], in.jitter[0], in.jitter[1],
-            in.flags & kFocusAaHdr ? "HDR, FSR's own exposure" : "0..1 colour, exposure 1",
+            "%.3f,%.3f (the eye's %.3f,%.3f x density); %s; output fmt %d %s%s",
+            in.eye, upscaled ? "the mod's upscaler" : ("FSR (" + fsr::provider_in_use() + ")").c_str(), w, h,
+            static_cast<int>(formats[0]), static_cast<int>(formats[1]), static_cast<int>(formats[2]), scale[0],
+            scale[1], density[0], density[1], in.jitter[0] * density[0], in.jitter[1] * density[1], in.jitter[0],
+            in.jitter[1], in.flags & kFocusAaHdr ? "HDR, FSR's own exposure" : "0..1 colour, exposure 1",
             static_cast<int>(formats[3]),
             handed == 1 ? "put into slice 1 of the game's output's room texture"
-                        : "pending: read in place of the game's output by its next pass made again on slice 1");
+                        : "pending: read in place of the game's output by its next pass made again on slice 1",
+            strict ? "; exact states only (the mod's upscaler asked for)" : "");
     }
+    if (strict && upscaler && !upscaled && say(kSayFocusAa, 12))
+        logf(
+            "d3d12 multiview: focus aa: focus view %d: the mod's upscaler declined (its line says why): FSR this frame",
+            in.eye);
     if (reset != kAaKeep && reset != kAaFirst && say(kSayFocusAaReset, 16))
         logf(
             "d3d12 multiview: focus aa: focus view %d history reset: %s (box moved %.1f,%.1f focus px; jump limit "

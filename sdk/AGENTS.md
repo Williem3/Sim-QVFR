@@ -486,6 +486,21 @@ pass and switches them in. What each side does:
   `focus aa: the view jumped in frame F (eye E): a cut, history reset`, `focus aa: a stereo draw inside a render pass
   ...`. Only a mod that sets `SQVFR_FOCUS_AA_AUTO` (and the player's key) gets the extra hooks; with `focus_aa=1` the
   ACE mod installs no NGX hook of its own anywhere (its frame generation, which needs them, stays off).
+  **Your own upscaler in place of FSR** (`set_focus_upscaler`, `SQVFR_FOCUS_AA_MOD_UPSCALER`, appended 2026-12-17):
+  add the flag to `SqvfrD3D12MultiViewStart.focusAa` and, once `early` answered 1, call
+  `set_focus_upscaler(fn, context)`. Inside `focus_aa`, after the core's copies, `fn` gets a `SqvfrFocusUpscale`: the
+  list, the eye, the core's colour, depth and vectors (RG16F, focus pixels, towards the frame before, the box's move in:
+  scale 1) in `NON_PIXEL_SHADER_RESOURCE`, the core's output in `UNORDERED_ACCESS` (leave it so), the size, the density
+  and the eye's jitter x density. It runs under the core's own-calls scope (your D3D12 calls there pass the core's hooks
+  as they are) and its lock (one at a time, any render thread). Return 1 when `output` holds your result, 0 and FSR
+  does it. With the flag the core takes exact states only: a room texture's state only carried from a closed list, or
+  a game output that isn't a room texture (a hand-back that would wait for a later list), and the focus view isn't
+  done that frame. Make anything your upscaler needs (an NGX feature) on a list of your own, not on the list given.
+  Lines: `focus aa: the mod's upscaler set ...`, `focus aa: focus view E anti-aliased by the mod's upscaler ... exact
+  states only`, `focus aa: focus view E: the mod's upscaler declined ...: FSR this frame`, and `focus aa: focus view E
+  not anti-aliased: a room texture's state only carried from a closed list (exact states only)`. A core before it
+  doesn't reach `set_focus_upscaler` and drops the flag: FSR as before. ACE's mod: `[experiment] focus_aa_dlss=1` (with
+  `focus_aa=1`) makes its DLSS this upscaler (`ace multiview: focus dlss: ...` lines).
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel

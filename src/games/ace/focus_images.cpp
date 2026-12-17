@@ -312,6 +312,133 @@ void multiview_after_dlss(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx
     }
 }
 
+// [experiment] focus_aa_dlss=1 (with focus_aa=1): our DLSS as the core's focus_aa upscaler, FSR its fallback. The core
+// calls it where ACE copies its DLSS output into its room, under its own-calls scope and lock, with exact states only.
+// make() and evaluate() as the replay route uses them (ACE's exposure and settings from its latest evaluation, the
+// observer only reading them); our features made on a list of our own, never inside ACE's NGX call.
+struct StrictDlss {
+    bool on = false;
+    float drawnX = 0.5f;               // ace_multiview_dlss_jitter_x_percent (as stage 3)
+    ComPtr<ID3D12CommandQueue> queue;  // ACE's presenting queue (start)
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    uint64_t fenceValue = 0;
+    struct Eye {
+        simqvfr::focus_ngx::Feature* feature = nullptr;
+        unsigned w = 0, h = 0;
+        bool reset = true;
+        bool said = false;
+    } eyes[2];
+    std::vector<simqvfr::focus_ngx::Feature*> old;  // replaced: released 64 of ACE's evaluations later
+    std::vector<uint64_t> oldDue;
+};
+StrictDlss sd;
+
+void strict_once(int which, const char* line) {
+    static bool said[8] = {};
+    if (which >= 0 && which < 8 && !said[which]) {
+        said[which] = true;
+        simqvfr::log_line(line);
+    }
+}
+
+// Our feature for one focus view, made on our own list on ACE's queue (ahead of ACE's list, which is submitted later).
+simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h) {
+    if (!sd.queue) return nullptr;
+    if (!sd.allocator &&
+        (FAILED(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&sd.allocator))) ||
+         FAILED(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, sd.allocator.Get(), nullptr,
+                                     IID_PPV_ARGS(&sd.list))) ||
+         FAILED(sd.list->Close()) || FAILED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&sd.fence))))) {
+        sd.allocator.Reset();
+        return nullptr;
+    }
+    if (sd.fence->GetCompletedValue() < sd.fenceValue) return nullptr;  // (the last one still running: next frame)
+    if (FAILED(sd.allocator->Reset()) || FAILED(sd.list->Reset(sd.allocator.Get(), nullptr))) return nullptr;
+    simqvfr::focus_ngx::Feature* f = simqvfr::focus_ngx::make(sd.list.Get(), w, h);  // DLAA, ACE's flags, presets
+    sd.list->Close();
+    ID3D12CommandList* lists[] = {sd.list.Get()};
+    sd.queue->ExecuteCommandLists(1, lists);
+    sd.queue->Signal(sd.fence.Get(), ++sd.fenceValue);
+    return f;
+}
+
+int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
+    if (!in || in->eye < 0 || in->eye > 1 || !in->list) return 0;
+    auto* l = static_cast<ID3D12GraphicsCommandList*>(in->list);
+    simqvfr::focus_ngx::EyeEval e;
+    if (!simqvfr::focus_ngx::installed() || !simqvfr::focus_ngx::latest(in->eye, e)) {
+        strict_once(0, "ace multiview: focus dlss: no DLSS evaluation of ACE's seen yet: FSR meanwhile");
+        return 0;
+    }
+    const simqvfr::focus_ngx::CreateInfo ci = simqvfr::focus_ngx::create_info();
+    if (ci.seen && (ci.width != ci.outWidth || ci.height != ci.outHeight)) {
+        strict_once(1, "ace multiview: focus dlss: ACE upscales (render below output): DLAA only, FSR meanwhile");
+        return 0;
+    }
+    {  // replaced features released once ACE's lists that may still evaluate them have run
+        const uint64_t done = simqvfr::focus_ngx::game_evaluations();
+        for (size_t i = 0; i < sd.old.size();)
+            if (sd.oldDue[i] <= done || !simqvfr::focus_ngx::alive(sd.old[i])) {
+                simqvfr::focus_ngx::release(sd.old[i]);
+                sd.old.erase(sd.old.begin() + static_cast<std::ptrdiff_t>(i));
+                sd.oldDue.erase(sd.oldDue.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+    }
+    StrictDlss::Eye& me = sd.eyes[in->eye];
+    if (me.w != in->width || me.h != in->height || !simqvfr::focus_ngx::alive(me.feature)) {
+        ComPtr<ID3D12Device> d;
+        if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return 0;
+        simqvfr::focus_ngx::Feature* made = strict_make(d.Get(), in->width, in->height);
+        if (!made) {
+            strict_once(2,
+                        "ace multiview: focus dlss: our feature not made (NGX refused, or our list still running: "
+                        "the focus dlss line above says which): FSR meanwhile");
+            return 0;
+        }
+        if (me.feature) {  // (ACE's lists recorded with it may not have run yet)
+            sd.old.push_back(me.feature);
+            sd.oldDue.push_back(simqvfr::focus_ngx::game_evaluations() + kRetireEvaluations);
+        }
+        me.feature = made;
+        me.w = in->width;
+        me.h = in->height;
+        me.reset = true;
+    }
+    // ACE's jitter as NGX was told it, scaled into focus pixels (stage 3's mode 0); vectors already focus pixels.
+    const float eyeJ[2] = {e.jitter[0], e.jitter[1]}, zero[2] = {0, 0};
+    float told[2];
+    simqvfr::mv12::focus_told_jitter(0, eyeJ, zero, zero, sd.drawnX, in->density, told);
+    simqvfr::focus_ngx::Inputs inputs;
+    inputs.color = static_cast<ID3D12Resource*>(in->colour);
+    inputs.depth = static_cast<ID3D12Resource*>(in->depth);
+    inputs.motion = static_cast<ID3D12Resource*>(in->motion);
+    inputs.output = static_cast<ID3D12Resource*>(in->output);
+    inputs.exposure = e.exposure;  // ACE's own, as the replay gives it
+    inputs.width = in->width;
+    inputs.height = in->height;
+    inputs.jitter[0] = told[0];
+    inputs.jitter[1] = told[1];
+    inputs.motionScale[0] = inputs.motionScale[1] = 1.0f;
+    inputs.game = &e;
+    inputs.reset = me.reset || in->reset != 0 || e.reset != 0;
+    if (!simqvfr::focus_ngx::evaluate(l, me.feature, inputs)) return 0;
+    me.reset = false;
+    if (!me.said) {
+        me.said = true;
+        simqvfr::logf(
+            "ace multiview: focus dlss: eye %d's focus view by our DLAA feature %ux%u in the core's focus aa (exact "
+            "states, our own scope and lock); jitter told %.3f,%.3f for ACE's %.3f,%.3f (density %.2f x %.2f); "
+            "ACE's exposure %s, pre-exposure %s%.3g",
+            in->eye, in->width, in->height, told[0], told[1], e.jitter[0], e.jitter[1], in->density[0], in->density[1],
+            e.exposure ? e.exposureName.c_str() : "none", e.hasPreExposure ? "" : "(unset) ", e.preExposure);
+    }
+    return 1;
+}
+
 // Each frame (mode 1): our jitter for the frames recorded from now on and ACE's predicted one, as a focus shift.
 void dlss_frame_shift(float (&shift)[2][2]) {
     std::memset(shift, 0, sizeof(shift));
@@ -414,7 +541,10 @@ public:
         // [experiment] focus_aa=1: no NGX hook of ours anywhere in ACE for the process (the multi-view path, the
         // replay's DLSS and frame generation's alike): the core's FSR anti-aliases the focus views instead.
         const bool focusAa = read_uint(ini, L"focus_aa", 0) != 0;
-        if (focusAa) simqvfr::focus_ngx::forbid();
+        // [experiment] focus_aa_dlss=1 (with focus_aa=1): our DLSS as focus_aa's upscaler (StrictDlss), NGX's exports
+        // detoured as the replay route has them (ACE's exposure read from its evaluations); FSR its fallback.
+        const bool focusDlss = focusAa && read_uint(ini, L"focus_aa_dlss", 0) != 0;
+        if (focusAa && !focusDlss) simqvfr::focus_ngx::forbid();
         // ACE's fingerprints (fingerprint_gate.h): already started by `allowed` on the API path, here for the replay
         // probes on their own (a research mode); ACE's root signatures read as it makes them, from before its device.
         if (!s.apiPath)
@@ -456,6 +586,8 @@ public:
                 start.focusAa = SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED;
                 start.focusAaMotionScale[0] = start.focusAaMotionScale[1] = 1.0f;
             }
+            if (focusDlss && reaches(t, &SqvfrD3D12MultiView::set_focus_upscaler))
+                start.focusAa |= SQVFR_FOCUS_AA_MOD_UPSCALER;
             if (!t) {
                 simqvfr::log_line(
                     "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");
@@ -467,6 +599,21 @@ public:
                 mv.table = t;
                 mv.debug = start.debugImage != 0;
                 mv.post = (start.stages & SQVFR_MV12_STAGE_POST) != 0;
+                if (focusDlss && (start.focusAa & SQVFR_FOCUS_AA_MOD_UPSCALER) &&
+                    t->set_focus_upscaler(&strict_upscale, nullptr)) {
+                    sd.on = true;
+                    sd.drawnX =
+                        std::clamp(read_uint(ini, L"ace_multiview_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0f;
+                    simqvfr::focus_ngx::preload();  // NGX's exports detoured before ACE makes its DLSS (as the replay)
+                    simqvfr::log_line(
+                        "ace multiview: focus dlss: on (focus_aa_dlss=1): our DLSS (DLAA, ACE's flags, presets and "
+                        "exposure) on each focus view inside the core's focus aa, exact states only; FSR the fallback");
+                } else if (focusDlss) {
+                    simqvfr::log_line(
+                        "ace multiview: focus dlss: off: this core has no set_focus_upscaler (FSR only); no NGX hook "
+                        "of ours");
+                    simqvfr::focus_ngx::forbid();
+                }
                 if (focusAa) {
                     simqvfr::logf(
                         "ace multiview: focus aa: on (focus_aa=1): the core anti-aliases each focus view (FSR) where "
@@ -588,6 +735,14 @@ public:
     }
     bool start(const FocusImagesStart& s) override {
         if (mv.table) {
+            if (sd.on) {  // (a new session: our list and fence made again on its device; old features left to NGX)
+                sd.queue = s.queue;
+                sd.allocator.Reset();
+                sd.list.Reset();
+                sd.fence.Reset();
+                sd.fenceValue = 0;
+                for (StrictDlss::Eye& e : sd.eyes) e = StrictDlss::Eye{};
+            }
             const bool on = reaches(mv.table, &SqvfrD3D12MultiView::session) && mv.table->session(s.device, s.queue);
             simqvfr::logf("ace multiview: session %s", on ? "started" : "refused (the service's line above says why)");
             return on;

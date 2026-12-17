@@ -3256,7 +3256,9 @@ void d3d12_multiview_append() {
     SqvfrFocusAaInputs cutAa = aaIn;
     cutAa.size = static_cast<uint32_t>(offsetof(SqvfrFocusAaInputs, flags));
     const simqvfr::mv12::FocusAaInputs readCut = simqvfr::mod_api::mv12_focus_aa_args(&cutAa);
-    check(t->focus_aa && offsetof(SqvfrD3D12MultiView, focus_aa) + sizeof(t->focus_aa) == sizeof(SqvfrD3D12MultiView) &&
+    check(t->focus_aa &&
+              offsetof(SqvfrD3D12MultiView, focus_aa) + sizeof(t->focus_aa) ==
+                  offsetof(SqvfrD3D12MultiView, set_focus_upscaler) &&
               offsetof(SqvfrD3D12MultiView, focus_aa) + sizeof(oldCore->focus_aa) > oldCore->size &&
               t->focus_aa(&aaIn) == 0 && t->focus_aa(nullptr) == 0,
           "d3d12_multiview: focus_aa appended after focus_copy (the table's end); a core's table before it doesn't "
@@ -3290,6 +3292,28 @@ void d3d12_multiview_append() {
               offsetof(SqvfrD3D12MultiViewStart, focusAaMotionScale) ==
                   offsetof(SqvfrD3D12MultiViewStart, focusAa) + sizeof(scaled.focusAa),
           "d3d12_multiview: focusAaMotionScale appended after focusAa; cut before it, NaN or 0: 1");
+    // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
+    // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as
+    // before; SQVFR_FOCUS_AA_MOD_UPSCALER kept by this core, dropped from a start cut before focusAa. Set and removed
+    // with nothing started.
+    SqvfrD3D12MultiView beforeUpscaler = *t;
+    beforeUpscaler.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, set_focus_upscaler));
+    const auto* preUpscalerCore = &beforeUpscaler;
+    SqvfrD3D12MultiViewStart upStart{sizeof(SqvfrD3D12MultiViewStart)};
+    upStart.focusAa = SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_MOD_UPSCALER;
+    const simqvfr::mv12::Options withUp = simqvfr::mod_api::mv12_start_options(&upStart);
+    upStart.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, focusAa));
+    const simqvfr::mv12::Options upCut = simqvfr::mod_api::mv12_start_options(&upStart);
+    const auto upscale = [](void*, const SqvfrFocusUpscale*) -> int32_t { return 0; };
+    check(t->set_focus_upscaler &&
+              offsetof(SqvfrD3D12MultiView, set_focus_upscaler) + sizeof(t->set_focus_upscaler) ==
+                  sizeof(SqvfrD3D12MultiView) &&
+              offsetof(SqvfrD3D12MultiView, set_focus_upscaler) + sizeof(preUpscalerCore->set_focus_upscaler) >
+                  preUpscalerCore->size &&
+              withUp.focusAaFlags == (SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_MOD_UPSCALER) && upCut.focusAaFlags == 0 &&
+              t->set_focus_upscaler(upscale, nullptr) == 1 && t->set_focus_upscaler(nullptr, nullptr) == 1,
+          "d3d12_multiview: set_focus_upscaler appended after focus_aa (the table's end); a core's table before it "
+          "doesn't reach it (FSR as before); the start flag kept, none from a start cut before focusAa");
     check(SQVFR_MV12_FOCUS_AA == 53 && SQVFR_MV12_FOCUS_AA_RESETS == 54 && t->count(SQVFR_MV12_FOCUS_AA) == 0 &&
               t->count(SQVFR_MV12_FOCUS_AA_RESETS) == 0,
           "d3d12_multiview: the focus AA counters appended after FOCUS_COPIES (53, 54), 0 with nothing run");

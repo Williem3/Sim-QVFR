@@ -888,7 +888,8 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     o.twinsEarly = st.twinsAfterFirstFrame == 0;
     o.twinThreads = st.twinThreads ? std::min<uint32_t>(st.twinThreads, 8) : 3;
     o.stages = st.stages & (SQVFR_MV12_STAGE_POST | SQVFR_MV12_STAGE_PER_EYE | SQVFR_MV12_STAGE_DLSS);
-    o.focusAaFlags = st.focusAa & (SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED);
+    o.focusAaFlags = st.focusAa & (SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED |
+                                   SQVFR_FOCUS_AA_MOD_UPSCALER);
     for (int c = 0; c < 2; ++c)
         o.focusAaMotionScale[c] =
             std::isfinite(st.focusAaMotionScale[c]) && st.focusAaMotionScale[c] != 0 ? st.focusAaMotionScale[c] : 1.0f;
@@ -1072,7 +1073,42 @@ int32_t mv12_focus_aa(const SqvfrFocusAaInputs* in) {
         return 0;
     }
 }
+// The mod's upscaler: the core's FocusUpscale handed over as the ABI's struct.
+static std::atomic<SqvfrFocusUpscaleFn> modUpscaler{nullptr};  // (set at start, read on render threads)
+static bool mv12_upscale(void* context, const mv12::FocusUpscale& u) {
+    const SqvfrFocusUpscaleFn fn = modUpscaler.load();
+    if (!fn) return false;
+    SqvfrFocusUpscale in{sizeof(SqvfrFocusUpscale)};
+    in.list = u.list;
+    in.eye = u.eye;
+    in.colour = u.colour;
+    in.depth = u.depth;
+    in.motion = u.motion;
+    in.output = u.output;
+    in.width = u.width;
+    in.height = u.height;
+    for (int c = 0; c < 2; ++c) {
+        in.density[c] = u.density[c];
+        in.jitter[c] = u.jitter[c];
+    }
+    in.reset = u.reset ? 1 : 0;
+    try {
+        return fn(context, &in) == 1;
+    } catch (...) {
+        return false;
+    }
+}
+static int32_t mv12_set_focus_upscaler(SqvfrFocusUpscaleFn fn, void* context) {
+    try {
+        modUpscaler.store(fn);
+        mv12::set_focus_upscaler(fn ? &mv12_upscale : nullptr, context);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
 static_assert(int{SQVFR_FOCUS_AA_HDR} == int{mv12::kFocusAaHdr} &&
+                  int{SQVFR_FOCUS_AA_MOD_UPSCALER} == int{mv12::kFocusAaModUpscaler} &&
                   int{SQVFR_FOCUS_AA_DEPTH_INVERTED} == int{mv12::kFocusAaDepthInverted} &&
                   int{SQVFR_FOCUS_AA_RESET} == int{mv12::kFocusAaReset} &&
                   int{SQVFR_FOCUS_AA_AUTO} == int{mv12::kFocusAaAuto} &&
@@ -1110,7 +1146,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_focus_source,
                                               mv12_focus_hand_back,
                                               mv12_focus_copy,
-                                              mv12_focus_aa};
+                                              mv12_focus_aa,
+                                              mv12_set_focus_upscaler};
     return &table;
 }
 

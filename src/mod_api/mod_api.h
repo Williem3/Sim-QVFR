@@ -586,8 +586,33 @@ enum {
     SQVFR_FOCUS_AA_HDR = 1,            /* linear HDR colour (FSR's own exposure); else 0..1 */
     SQVFR_FOCUS_AA_DEPTH_INVERTED = 2, /* 1 near, 0 far */
     SQVFR_FOCUS_AA_RESET = 4,          /* the game dropped its own history this frame (a cut) */
-    SQVFR_FOCUS_AA_AUTO = 8            /* SqvfrD3D12MultiViewStart::focusAa: the core triggers it itself */
+    SQVFR_FOCUS_AA_AUTO = 8,           /* SqvfrD3D12MultiViewStart::focusAa: the core triggers it itself */
+    /* Appended to ABI 1 (2026-12-17), SqvfrD3D12MultiViewStart::focusAa: the mod's own upscaler (set_focus_upscaler)
+     * in place of FSR, FSR its fallback; exact states only: a room texture's state carried from a closed list, or a
+     * hand-back that would wait for a later list, is refused (the log says so). */
+    SQVFR_FOCUS_AA_MOD_UPSCALER = 16
 };
+
+/* Appended to ABI 1 (2026-12-17): one focus view for the mod's upscaler (SqvfrD3D12MultiView::set_focus_upscaler),
+ * recorded on `list` inside focus_aa: the core's own-calls scope (the mod's D3D12 calls there pass the core's hooks as
+ * they are) and its lock (one at a time). Inputs are the core's copies of the focus view in
+ * D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE (the vectors RG16F, in focus pixels, towards the frame before, the
+ * box's move in: a scale of 1); the output is the core's, in D3D12_RESOURCE_STATE_UNORDERED_ACCESS: leave it so. */
+typedef struct SqvfrFocusUpscale {
+    uint32_t size;
+    void* list;   /* ID3D12GraphicsCommandList* */
+    int32_t eye;  /* 0 left, 1 right */
+    void* colour; /* ID3D12Resource*s, width x height */
+    void* depth;
+    void* motion;
+    void* output;
+    uint32_t width, height;
+    float density[2]; /* focus pixels per eye pixel */
+    float jitter[2];  /* the eye's projection jitter x density (focus pixels) */
+    int32_t reset;    /* 1: no history this frame */
+} SqvfrFocusUpscale;
+/* 1: `output` upscaled; 0: FSR does this one. */
+typedef int32_t (*SqvfrFocusUpscaleFn)(void* context, const SqvfrFocusUpscale* in);
 
 typedef struct SqvfrD3D12MultiView {
     uint32_t size; /* sizeof as the core was built */
@@ -632,6 +657,9 @@ typedef struct SqvfrD3D12MultiView {
      * player's [experiment] focus_aa=1). The core sets its own descriptor heaps, compute root signature and pipeline
      * on the list (FSR's too): set yours again before your next draw or dispatch there, as after an NGX evaluation. */
     int32_t (*focus_aa)(const SqvfrFocusAaInputs* in);
+    /* Appended to ABI 1 (2026-12-17): the mod's upscaler for focus_aa (used only with SQVFR_FOCUS_AA_MOD_UPSCALER in
+     * its start; null removes it): 1 set. Called on the game's render threads, the core's lock held. */
+    int32_t (*set_focus_upscaler)(SqvfrFocusUpscaleFn fn, void* context);
 } SqvfrD3D12MultiView;
 
 enum {
