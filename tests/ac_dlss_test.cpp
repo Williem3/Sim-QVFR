@@ -759,7 +759,7 @@ void flicker_keys() {
     char what[300];
     std::snprintf(what, sizeof(what), "the cycle: phases in order %s, %d changes of input over %d switches",
                   order.c_str(), switches, kUpAbPhases + 1);
-    check(order == "ABCDEFGHIJKLMAB" && switches == kUpAbPhases + 1 && up_ab_phase(kUpAbFrames - 1) == 0 &&
+    check(order == "ABCDEFGHIJKLMNAB" && switches == kUpAbPhases + 1 && up_ab_phase(kUpAbFrames - 1) == 0 &&
               up_ab_phase(kUpAbFrames) == 1 && up_ab_phase(kUpAbFrames * kUpAbPhases) == 0,
           what);
     check(!A.maskInputs && A.maskDrawn && B.clamp == 16 && C.clamp == 64 && D.depth == 1 && E.depth == 2 &&
@@ -771,6 +771,33 @@ void flicker_keys() {
           "jitter, G off, H eyes only, I focus views only, J no mask, K the hole repaired, L depth the farthest, M "
           "half the "
           "jitter");
+    // 0.9.16: N bypasses the mod's path (as ac_upscale=0); the list and the frames from the keys, in the order given.
+    {
+        const UpVariant N = up_ab_variant(13);
+        UpscaleSettings l = ab;
+        const std::string phases = "gNa";
+        upscale_ab_keys(l, &phases, 100, 1, 30, 40);
+        std::string o2;
+        int places = 0;
+        for (uint64_t f = 0; f < 100 * 7; ++f)
+            if (up_ab_starts(f, &l)) {
+                o2 += up_variant(l, f).letter;
+                places = places * 10 + up_ab_slot(f, &l) + 1;
+            }
+        UpscaleSettings bad = ab;
+        const std::string none = "xyz";
+        upscale_ab_keys(bad, &none, 5, -1, 90, -1);
+        std::snprintf(what, sizeof(what),
+                      "ac_upscale_ab_phases gNa, frames 100: %s, places %d; the list %s; N bypass %d off %d; a list of "
+                      "no letter: %s (bad %d), frames %llu, marker x %.0f",
+                      o2.c_str(), places, up_ab_list_text(l).c_str(), N.bypass, N.off, up_ab_list_text(bad).c_str(),
+                      bad.abListBad, static_cast<unsigned long long>(up_ab_frames(&bad)), bad.markerX);
+        check(o2 == "GNAGNAG" && places == 1231231 && up_ab_list_text(l) == "GNA" && l.marker && l.markerX == 30 &&
+                  l.markerY == 40 && N.bypass && N.off && !N.eyes && !N.focus && !up_variant_same_input(N, G) &&
+                  bad.abListBad && up_ab_list_text(bad) == "ABCDEFGHIJKLMN" && up_ab_frames(&bad) == kUpAbFrames &&
+                  bad.markerX == 35 && !bad.marker,
+              what);
+    }
     // ac_jitter_always's own sequence: 16 phases within half a pixel, not all zero.
     float sx = 0, sy = 0, mx = 0;
     for (uint64_t f = 0; f < kUpOwnPhases; ++f) {
@@ -873,6 +900,14 @@ void measure_ref() {
     check(!pass && gl.find("ac gate dlss-edges: phase=A view=eye0 foreign_chroma=71.0 foreign_luma=0.0") == 0 &&
               gl.find("-> CHECK") != std::string::npos && zp && gz.find("PASS (the baseline") != std::string::npos,
           "the gate's line: the beige line a CHECK, the clean baseline phase G a PASS");
+    // 0.9.16: a phase G reading foreign pixels is a broken measure, not a phase to rank; rates per million judged
+    bool bp = true;
+    const std::string gb = um_gate_line('G', "eye0", t, true, bp);
+    std::printf("    %s\n", gb.substr(0, 260).c_str());
+    check(
+        gb.find("-> BROKEN MEASURE") != std::string::npos &&
+            gb.find(printf_string("per million judged pixels: chroma %.1f", 71.0 * 1e6 / (w * h))) != std::string::npos,
+        "control: phase G with foreign pixels -> BROKEN MEASURE; the figures per million judged pixels");
 }
 
 // 0.9.15, flips: a see-through fence (1-pixel beige wires over a dark background) that turns solid beige every 8th frame.
@@ -942,12 +977,111 @@ void flips() {
     const std::string line = um_flips_line('A', "eye0", t, pass);
     std::printf("    %s\n", line.c_str());
     check(!pass && line.find("ac gate dlss-flips: phase=A view=eye0 flips_in=0.00 flips_out=24.00") == 0 &&
-              line.find("-> CHECK") != std::string::npos,
+              line.find("-> CHECK (the output's flips above 0.02% of the still tiles)") != std::string::npos,
           "the flips line: the output's flips a CHECK, the jitter's phase kept");
+}
+
+// 0.9.16: see-through tiles from the samples' depths, episodes, the marker's place.
+void see_through_and_episodes() {
+    char what[900];
+    // a pixel's samples: a fence (wire 20 m, background 120 m, alternating) is mixed, a plain wall (20 m, a slope of 2%)
+    // isn't; the mask's 0 left out. depth = a + b / distance (a 1, b -0.1: the near plane 0.1 m).
+    const auto dev = [](double dist) { return static_cast<float>(1.0 - 0.1 / dist); };
+    const float fenceS[4] = {dev(20), dev(120), dev(20), dev(120)},
+                wall[4] = {dev(20), dev(20.2), dev(20.4), dev(20.1)}, masked[4] = {0, dev(20), 0, 0};
+    const bool mf = um_mixed_ref(fenceS, 4, 1.0f, -0.1f), mw = um_mixed_ref(wall, 4, 1.0f, -0.1f),
+               mm = um_mixed_ref(masked, 4, 1.0f, -0.1f);
+    // a 64 x 48 view: the left half a fence (every pixel mixed), the right a wall; tiles of 16
+    const int w = 64, h = 48, tx = w / kUmFlipTile, ty = h / kUmFlipTile;
+    UmGeometry g;
+    g.w = g.inW = w;
+    g.h = g.inH = h;
+    std::vector<uint8_t> mixed(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            mixed[static_cast<size_t>(y) * w + x] = um_mixed_ref(x < 32 ? fenceS : wall, 4, 1.0f, -0.1f);
+    const std::vector<float> see = fence(w, h, false), solid = fence(w, h, true);
+    const std::vector<UmTile> t0 = um_tiles_ref(see, see, g, 20.0f, nullptr, &mixed);
+    int seeTiles = 0;
+    for (const UmTile& t : t0) seeTiles += um_see_through(t.mixed) ? 1 : 0;
+    std::snprintf(
+        what, sizeof(what),
+        "ac_dlss gate see-through: a fence's pixel mixed %d, a wall's %d, the mask's %d; see-through tiles %d "
+        "of %d (the fence's half: %d) -> %s",
+        mf, mw, mm, seeTiles, tx * ty, tx * ty / 2, mf && !mw && !mm && seeTiles == tx * ty / 2 ? "PASS" : "CHECK");
+    std::printf("    %s\n", what);
+    check(std::string(what).find("-> PASS") != std::string::npos, what);
+    check(!um_mixed_ref(wall, 4, 1.0f, -0.1f), "ac_dlss gate see-through control: a plain wall -> FAIL as it must");
+    // episodes: 20 steady frames, 5 of the output (or the input and the output) solid, 10 steady again
+    const auto run = [&](bool inputToo, UmFrame& f) {
+        std::vector<UmEpiTile> st;
+        for (int k = 0; k < 35; ++k) {
+            const bool on = k >= 20 && k < 25;
+            const std::vector<UmTile> t =
+                um_tiles_ref(on ? solid : see, on && inputToo ? solid : see, g, 20.0f, nullptr, &mixed);
+            um_episodes_ref(st, t, f);
+        }
+    };
+    UmFrame outOnly, both;
+    const auto lum = [](const double (&c)[3]) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+    run(false, outOnly);
+    run(true, both);
+    const int all = tx * ty, half = all / 2;
+    std::snprintf(
+        what, sizeof(what),
+        "ac_dlss gate episodes: the output solid 5 frames: output %u+%u (see-through+other; lengths 4-8: "
+        "%u+%u) input %u+%u; the input solid too: output %u+%u input %u+%u; inside L %.3f outside L %.3f -> %s",
+        outOnly.epi[1][1].n, outOnly.epi[1][0].n, outOnly.epi[1][1].hist[2], outOnly.epi[1][0].hist[2],
+        outOnly.epi[0][1].n, outOnly.epi[0][0].n, both.epi[1][1].n, both.epi[1][0].n, both.epi[0][1].n,
+        both.epi[0][0].n, outOnly.epi[1][1].n ? lum(outOnly.epi[1][1].inside) / outOnly.epi[1][1].n : 0.0,
+        outOnly.epi[1][1].n ? lum(outOnly.epi[1][1].outside) / outOnly.epi[1][1].n : 0.0,
+        outOnly.epi[1][1].n == static_cast<uint32_t>(half) && outOnly.epi[1][0].n == static_cast<uint32_t>(half) &&
+                outOnly.epi[1][1].hist[2] == static_cast<uint32_t>(half) && outOnly.epi[0][1].n == 0 &&
+                outOnly.epi[0][0].n == 0 && both.epi[1][1].n + both.epi[1][0].n == static_cast<uint32_t>(all) &&
+                both.epi[0][1].n + both.epi[0][0].n == static_cast<uint32_t>(all)
+            ? "PASS"
+            : "CHECK");
+    std::printf("    %s\n", what);
+    check(std::string(what).find("-> PASS") != std::string::npos, what);
+    // the tally's line: rates and the share away at once (the output solid: every see-through tile at once)
+    UmTally tl;
+    {
+        std::vector<UmEpiTile> st;
+        for (int k = 0; k < 35; ++k) {
+            UmFrame f;
+            const bool on = k >= 20 && k < 25;
+            um_episodes_ref(st, um_tiles_ref(on ? solid : see, see, g, 20.0f, nullptr, &mixed), f);
+            tl.add(f, 0, 1.0 / 90);
+        }
+    }
+    bool ep = true;
+    const std::string el = um_episodes_line('A', "eye0", tl, ep);
+    std::printf("    %s\n", el.substr(0, 400).c_str());
+    check(
+        !ep && el.find("away at once largest 100.0%") != std::string::npos && el.find("-> CHECK") != std::string::npos,
+        "the episodes line: the output's episodes on see-through tiles a CHECK, all of them away at once");
+    // the marker: the 3rd phase of the list, eye 0 (left: its nasal side the right edge) and eye 1, 35% / 35%
+    const UmMarker m0 = um_marker(0, 2000, 2000, 3, 35, 35), m1 = um_marker(1, 2000, 2000, 3, 35, 35);
+    int squares0 = 0;
+    for (int x = 0; x < 2000; ++x)
+        if (um_marker_at(m0, x, static_cast<int>(m0.y0 + m0.size / 2)) == 2 &&
+            um_marker_at(m0, x - 1, static_cast<int>(m0.y0 + m0.size / 2)) != 2)
+            ++squares0;
+    const float row = 3 * m0.size + 2 * m0.gap;
+    std::snprintf(what, sizeof(what),
+                  "the marker: size %.0f px gap %.0f rim %.0f; eye 0's row centred at %.0f,%.0f, eye 1's at %.0f,%.0f "
+                  "(1300 / 700, 1300); %d squares across",
+                  m0.size, m0.gap, m0.rim, m0.x0 + row / 2, m0.y0 + m0.size / 2, m1.x0 + row / 2, m1.y0 + m1.size / 2,
+                  squares0);
+    check(m0.size == 24 && std::fabs(m0.x0 + row / 2 - 1300) <= 1 && std::fabs(m1.x0 + row / 2 - 700) <= 1 &&
+              std::fabs(m0.y0 + m0.size / 2 - 1300) <= 1 && squares0 == 3 &&
+              um_marker(0, 100, 100, 0, 35, 35).count == 0,
+          what);
 }
 
 int SIM_QVFR_TEST_MAIN() {
     flicker_keys();
+    see_through_and_episodes();
     measure_ref();
     flips();
     scene_shift();

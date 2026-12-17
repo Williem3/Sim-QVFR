@@ -163,6 +163,11 @@ void W0::up_session_start() {
     upEyeColourFrame_[0] = upEyeColourFrame_[1] = UINT64_MAX;
     upHoleFrame_[0] = upHoleFrame_[1] = UINT64_MAX;
     upPhaseLast_[0] = upPhaseLast_[1] = 0;
+    upUmLastQpc_[0] = upUmLastQpc_[1] = 0;
+    upUmLastPhase_[0] = upUmLastPhase_[1] = -1;
+    upBypass_ = false;
+    upMixedFrame_ = UINT64_MAX;
+    upMixedSaid_ = upMarkSaid_ = false;
     upMeasure_.restart();
     if (!upLive_) {
         if (upSettings_.on)
@@ -194,12 +199,26 @@ void W0::up_session_start() {
         "measure %s",
         sessions_,
         k.ab ? printf_string(
-                   "ac_upscale_ab 1: the phases A-M in turn, %llu frames each, then again (A today's with the "
+                   "ac_upscale_ab 1: the phases %s in turn (ac_upscale_ab_phases %s), %llu frames each "
+                   "(ac_upscale_ab_frames), then again (A today's with the "
                    "hole as drawn, B clamp 16, C clamp 64, D depth nearest of the samples, E depth nearest of "
                    "a 3x3, F no jitter, G the upscaler off, H the eyes only, I the focus views only, J the focus "
                    "mask not drawn, K the hole repaired, L depth the farthest of the samples, M the jitter at half "
-                   "its amplitude, drawn and handed alike); each switch resets the upscaler's history",
-                   static_cast<unsigned long long>(kUpAbFrames))
+                   "its amplitude, drawn and handed alike, N the mod's upscale path bypassed as ac_upscale=0 draws); "
+                   "each switch resets the upscaler's history; the marker %s",
+                   up_ab_list_text(k).c_str(),
+                   k.abListBad ? printf_string("'%s' holds no phase letter: all taken", k.abListText.c_str()).c_str()
+                   : k.abListText.empty() ? "unset: all"
+                                          : printf_string("'%s'", k.abListText.c_str()).c_str(),
+                   static_cast<unsigned long long>(up_ab_frames(&k)),
+                   k.marker ? printf_string("on (ac_upscale_ab_marker 1): k white squares in a row for the k-th phase "
+                                            "of the list, in both eyes' picture after the upscaler (before the post), "
+                                            "centred %.0f%% of the width in from the nasal side and %.0f%% of the "
+                                            "height up from the bottom (ac_upscale_ab_marker_x / _y); the measure "
+                                            "leaves its rectangle out",
+                                            k.markerX, k.markerY)
+                                  .c_str()
+                            : "off (ac_upscale_ab_marker 0)")
                    .c_str()
              : printf_string(
                    "jitter %s, colour clamp %s, depth %s, eyes %s, focus views %s",
@@ -231,17 +250,21 @@ void W0::up_variant_frame() {
     upVarLast_ = upVar_;
     const uint64_t f = upSessionFrames_ ? upSessionFrames_ - 1 : 0;
     upVar_ = up_variant(upSettings_, f);
-    if (upSettings_.ab && up_ab_starts(f)) {
+    upBypass_ = upVar_.bypass;
+    if (upSettings_.ab && up_ab_starts(f, &upSettings_)) {
         LARGE_INTEGER now, freq;
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&freq);
+        const int k = up_ab_slot(f, &upSettings_) + 1;
         up_log(printf_string(
             "ac upscale ab: phase %c (%s) from session frame %llu (frame %llu, %.1f s into the session, "
-            "session %u)",
+            "session %u); the marker %d square%s (place %d of the list %s)%s",
             upVar_.letter, upVar_.what, static_cast<unsigned long long>(f), static_cast<unsigned long long>(current_),
-            static_cast<double>(now.QuadPart - sessionQpc_) / static_cast<double>(freq.QuadPart), sessions_));
+            static_cast<double>(now.QuadPart - sessionQpc_) / static_cast<double>(freq.QuadPart), sessions_, k,
+            k == 1 ? "" : "s", k, up_ab_list_text(upSettings_).c_str(),
+            upSettings_.marker ? "" : " (not drawn: ac_upscale_ab_marker 0)"));
     }
-    if (!up_variant_same_input(upVar_, upVarLast_) || (upSettings_.ab && up_ab_starts(f) && f))
+    if (!up_variant_same_input(upVar_, upVarLast_) || (upSettings_.ab && up_ab_starts(f, &upSettings_) && f))
         for (bool& r : upVarReset_) r = true;
     upVarJitterEyes_.store(upVar_.jitterEyes && !upVar_.off, std::memory_order_release);
     upVarOff_.store(upVar_.off, std::memory_order_release);
@@ -265,6 +288,7 @@ ID3D11ShaderResourceView* W0::up_view_of(ID3D11Resource* r, DXGI_FORMAT f, int s
 
 // The measure's read-backs (never waited for, but at the session's end on the drawing thread): each into its phase's tally.
 void W0::up_measure_read(ID3D11DeviceContext* context, bool wait) {
+    const StallScope ss(stall_, "up_measure_read (the measure's maps)");
     for (auto it = upUmPending_.begin(); it != upUmPending_.end();) {
         if (!wait && current_ < it->frame + 2) {
             ++it;
@@ -275,7 +299,18 @@ void W0::up_measure_read(ID3D11DeviceContext* context, bool wait) {
             ++it;
             continue;
         }
-        if (f.c[kUmZRest][kUmPixels] || f.total(kUmPixels)) upUm_[it->phase][it->slot].add(f, it->jitterPhase);
+        if (f.c[kUmZRest][kUmPixels] || f.total(kUmPixels)) {
+            // (the time measured: between two measures of one view in one phase, a gap over 0.25 s not counted)
+            LARGE_INTEGER freq;
+            QueryPerformanceFrequency(&freq);
+            const int sl = it->slot;
+            const double dt = upUmLastPhase_[sl] == it->phase && upUmLastQpc_[sl] && it->qpc > upUmLastQpc_[sl]
+                                  ? static_cast<double>(it->qpc - upUmLastQpc_[sl]) / static_cast<double>(freq.QuadPart)
+                                  : 0.0;
+            upUmLastQpc_[sl] = it->qpc;
+            upUmLastPhase_[sl] = it->phase;
+            upUm_[it->phase][it->slot].add(f, it->jitterPhase, dt <= 0.25 ? dt : 0.0);
+        }
         drop(it->staging);
         it = upUmPending_.erase(it);
     }
@@ -291,7 +326,12 @@ void W0::up_measure_drop() {
         drop(upSrv_[i]);
         upSrvRes_[i] = nullptr;
     }
-    for (W4Img* set : {upClamp_, upClamp_ + 1, upClamp_ + 2, upFocusIn_, upFocusIn_ + 1, upHole_, upHole_ + 1}) {
+    for (int e = 0; e < 2; ++e) {
+        drop(upMarkRtv_[e]);
+        upMarkRes_[e] = nullptr;
+    }
+    for (W4Img* set :
+         {upClamp_, upClamp_ + 1, upClamp_ + 2, upFocusIn_, upFocusIn_ + 1, upHole_, upHole_ + 1, &upMixed_}) {
         for (ID3D11ShaderResourceView*& v : set->srv) drop(v);
         drop(set->rtv);
         drop(set->tex);
@@ -300,31 +340,52 @@ void W0::up_measure_drop() {
     upMeasure_.release();
 }
 
-// The session's end: a gate line per phase measured and view, and the phases ranked.
+// The session's end: a gate line per phase measured and view, and the phases ranked (0.9.16: by rates, and not at all
+// when phase G, whose output is its input, reads foreign pixels: a broken measure).
 void W0::up_measure_lines() {
     if (!upSettings_.measure) return;
     const char* views[2] = {"eye0", "eye0_focus"};
     for (int slot = 0; slot < 2; ++slot) {
-        std::vector<std::pair<double, char>> rank;
+        std::vector<std::pair<double, char>> rank, flipRank;
+        std::string broken;
         for (int ph = 0; ph <= kUpAbPhases; ++ph) {
             const UmTally& t = upUm_[ph][slot];
             if (!t.frames) continue;
             const char letter = ph < kUpAbPhases ? static_cast<char>('A' + ph) : '-';
             bool pass = false;
-            up_log(um_gate_line(letter, views[slot], t, ph == 6, pass) + printf_string(" [session %u]", sessions_));
-            bool flipPass = false;
+            const std::string edges = um_gate_line(letter, views[slot], t, ph == 6, pass);
+            up_log(edges + printf_string(" [session %u]", sessions_));
+            if (ph == 6 && edges.find("BROKEN MEASURE") != std::string::npos)
+                broken =
+                    printf_string("phase G reads %.1f strict foreign pixels a frame", t.mean(kUmFcS) + t.mean(kUmFlS));
+            bool flipPass = false, epiPass = false;
             up_log(um_flips_line(letter, views[slot], t, flipPass) + printf_string(" [session %u]", sessions_));
-            rank.emplace_back(t.mean(kUmFcS) + t.mean(kUmFlS) + 100.0 * (t.mean(kUmHTiles) + t.mean(kUmVTiles)),
-                              letter);
+            up_log(um_episodes_line(letter, views[slot], t, epiPass) + printf_string(" [session %u]", sessions_));
+            const double judged = t.mean(kUmPixels), ppm = judged > 0 ? 1e6 / judged : 0.0;
+            rank.emplace_back(
+                (t.mean(kUmFcS) + t.mean(kUmFlS)) * ppm + 100.0 * (t.mean(kUmHTiles) + t.mean(kUmVTiles)) * ppm,
+                letter);
+            flipRank.emplace_back(um_flip_share(t, 1), letter);
         }
         std::sort(rank.begin(), rank.end());
-        std::string text;
+        std::sort(flipRank.begin(), flipRank.end());
+        std::string text, flips;
         for (const auto& r : rank) text += printf_string("%s%c %.1f", text.empty() ? "" : ", ", r.second, r.first);
-        up_log(
-            printf_string("ac gate dlss-edges summary: view=%s phases ranked by strict foreign pixels a frame plus 100 "
-                          "x line tiles a frame (fewest first): %s; measured frames %llu [session %u]",
-                          views[slot], text.empty() ? "none measured" : text.c_str(),
-                          static_cast<unsigned long long>(upMeasured_[slot]), sessions_));
+        for (const auto& r : flipRank)
+            flips += printf_string("%s%c %.4f%%", flips.empty() ? "" : ", ", r.second, r.first);
+        up_log(printf_string(
+            "ac gate dlss-edges summary: view=%s phases ranked by strict foreign pixels plus 100 x line tiles, per "
+            "million judged pixels (fewest first): %s; by the output's flips over the still tiles: %s; measured frames "
+            "%llu [session %u]",
+            views[slot],
+            !broken.empty()
+                ? printf_string("BROKEN MEASURE (%s; its output is its input): not ranked", broken.c_str()).c_str()
+            : text.empty() ? "none measured"
+                           : text.c_str(),
+            !broken.empty() ? "not ranked"
+            : flips.empty() ? "none measured"
+                            : flips.c_str(),
+            static_cast<unsigned long long>(upMeasured_[slot]), sessions_));
     }
 }
 
@@ -501,7 +562,7 @@ void W0::up_frame_begin(ID3D11DeviceContext* context) {
     for (int e = 0; e < 2; ++e) {
         const int v = w2ViewOfEye_[e];
         const SqvfrUpscaleState& st = upView_[2 + (v & 1)].st;
-        upFocusScale_[e] = st.on && st.renderScale > 0 && st.renderScale < 1 ? st.renderScale : 1.0;
+        upFocusScale_[e] = !upBypass_ && st.on && st.renderScale > 0 && st.renderScale < 1 ? st.renderScale : 1.0;
     }
     if (settings_.checks && !quiet_ && current_ % kUpCheckEvery == 0 && upTimings_.size() < 4) {
         UpTiming t;
@@ -523,7 +584,7 @@ void W0::up_frame_begin(ID3D11DeviceContext* context) {
 // An eye's scene starts (w2_eye_start, before its remap goes up): its jitter as located, its focus view's from the service,
 // and the focus remap shifted so the focus view's drawn offset is the service's.
 void W0::up_eye_start(int e) {
-    if (!upStarted_ || e < 0 || e > 1) return;
+    if (!up_on() || e < 0 || e > 1) return;
     W2Eye& g = w2Frame_[e];
     const int v = g.view;
     if (v < 0 || v > 1) return;
@@ -570,7 +631,7 @@ void W0::up_eye_start(int e) {
 void W0::up_vectors_jitter(SqvfrVectorsView& in, int e, bool focus) {
     const W2Eye& g = w2Frame_[e];
     const int v = g.view & 1;
-    const bool live = upStarted_ && upView_[v].frame == current_;
+    const bool live = up_on() && upView_[v].frame == current_;
     const double cx = live ? upView_[v].clip[0] : 0, cy = live ? upView_[v].clip[1] : 0;
     const UpView& own = upView_[focus ? 2 + v : v];
     in.jitter[0] = live && own.frame == current_ ? own.j[0] : 0.0f;
@@ -587,7 +648,7 @@ void W0::up_vectors_jitter(SqvfrVectorsView& in, int e, bool focus) {
 void W0::up_vectors_done(const SqvfrVectorsView& in, int e, bool focus) {
     const W2Eye& g = w2Frame_[e];
     const int v = g.view & 1;
-    const bool live = upStarted_ && upView_[v].frame == current_;
+    const bool live = up_on() && upView_[v].frame == current_;
     UpCall& rec = upCall_[in.purpose == SQVFR_VECTORS_UPSCALER ? 1 : 0][in.view & 3];
     rec.frame = current_;
     rec.clip[0] = live ? upView_[v].clip[0] : 0;
@@ -598,7 +659,8 @@ void W0::up_vectors_done(const SqvfrVectorsView& in, int e, bool focus) {
 // The eye's scene is complete and the mod's depth copy made (mod_fgen.cpp): the helper's vectors for the eye and its focus
 // view, purpose UPSCALER (head box on, the head's motion left in, as the upscalers take them).
 void W0::up_scene_end(ID3D11DeviceContext* context, int e) {
-    if (!upStarted_) return;
+    const StallScope ss(stall_, "up_scene_end (the upscaler's vectors)");
+    if (!up_on()) return;
     const W2Eye& g = w2Frame_[e];
     const int v = g.view & 1;
     upDepthFrame_ = current_;
@@ -663,10 +725,13 @@ void W0::up_post_draw(ID3D11DeviceContext* context) {
     }
     if (target && readsScene) {
         upEyeFrame_[e] = current_;
-        up_eye_evaluate(context, e, res, rd.Format,
-                        "after the game's resolve draw (the post's draw reading the eye's "
-                        "multisampled scene colour), before the post's next draw");
-        up_focus_frame(context, e);
+        if (!upBypass_) {
+            up_eye_evaluate(context, e, res, rd.Format,
+                            "after the game's resolve draw (the post's draw reading the eye's "
+                            "multisampled scene colour), before the post's next draw");
+            up_focus_frame(context, e);
+        }
+        up_marker_eye(context, e, res, rd.Format);  // (0.9.16: after both views' inputs were taken)
     }
     drop(res);
 }
@@ -676,13 +741,67 @@ void W0::up_hw_resolve(ID3D11DeviceContext* context, int e) {
     if (!upStarted_ || e < 0 || e > 1 || upEyeFrame_[e] == current_ || upHwFrame_[e] != current_ || !upHwTarget_[e])
         return;
     upEyeFrame_[e] = current_;
-    up_eye_evaluate(context, e, static_cast<ID3D11Resource*>(upHwTarget_[e]), upHwFormat_[e],
-                    "after the game's ResolveSubresource of the eye's scene colour, at its post's first draw");
-    up_focus_frame(context, e);
+    if (!upBypass_) {
+        up_eye_evaluate(context, e, static_cast<ID3D11Resource*>(upHwTarget_[e]), upHwFormat_[e],
+                        "after the game's ResolveSubresource of the eye's scene colour, at its post's first draw");
+        up_focus_frame(context, e);
+    }
+    up_marker_eye(context, e, static_cast<ID3D11Resource*>(upHwTarget_[e]), upHwFormat_[e]);
+}
+
+// 0.9.16: the cycle's marker for tracker eye `e`'s view (its place in the eye's picture).
+UmMarker W0::up_marker_now(int view) const {
+    if (!upSettings_.ab || !upSettings_.marker || !upSessionFrames_) return UmMarker();
+    const int k = up_ab_slot(upSessionFrames_ - 1, &upSettings_) + 1;
+    return um_marker(view, static_cast<int>(offeredW_.load()), static_cast<int>(offeredH_.load()), k,
+                     upSettings_.markerX, upSettings_.markerY);
+}
+
+// 0.9.16: the marker into the eye's colour after its evaluation (and its focus view's input taken): the post reads it,
+// the upscaler never does (its next input is the next frame's resolve).
+void W0::up_marker_eye(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT format) {
+    if (e < 0 || e > 1 || !target) return;
+    const UmMarker m = up_marker_now(w2Frame_[e].view & 1);
+    if (m.count <= 0) return;
+    ID3D11Texture2D* tex = nullptr;
+    D3D11_TEXTURE2D_DESC td = {};
+    if (SUCCEEDED(target->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
+        tex->GetDesc(&td);
+        tex->Release();
+    }
+    const DXGI_FORMAT f = up_typeless(td.Format) ? format : td.Format;
+    const char* why = nullptr;
+    if (!(td.BindFlags & D3D11_BIND_RENDER_TARGET) || td.SampleDesc.Count != 1 || up_typeless(f))
+        why = "the eye's colour isn't a single-sample typed render target";
+    else if (!upMeasure_.tools(device_))
+        why = "the mod's shaders couldn't be made";
+    if (!why && (upMarkRes_[e] != target || upMarkFmt_[e] != f || !upMarkRtv_[e])) {
+        drop(upMarkRtv_[e]);
+        upMarkRes_[e] = target;
+        upMarkFmt_[e] = f;
+        D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+        rd.Format = f;
+        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        if (FAILED(device_->CreateRenderTargetView(target, &rd, &upMarkRtv_[e]))) upMarkRtv_[e] = nullptr;
+        if (!upMarkRtv_[e]) why = "no render target view of the eye's colour";
+    }
+    const PredicateOff np(context);
+    if (!why && !upMeasure_.marker(context, upMarkRtv_[e], td.Width, td.Height, m, 1.0f)) why = "the draw failed";
+    if (!upMarkSaid_) {
+        upMarkSaid_ = true;
+        up_log(printf_string(
+            "ac upscale ab: the marker (session %u, frame %llu, eye %d): %s; %d squares of %.0f px (rim %.0f px) at "
+            "%.0f,%.0f of the eye's %ux%u, white 1.0 linear (the post tone-maps it), in the focus view too where it "
+            "covers the place and its view was made by the mod this frame",
+            sessions_, static_cast<unsigned long long>(current_), e,
+            why ? printf_string("NOT drawn (%s)", why).c_str() : "drawn", m.count, m.size, m.rim, m.x0, m.y0, td.Width,
+            td.Height));
+    }
 }
 
 void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT rtvFormat,
                          const char* where) {
+    const StallScope ss(stall_, "up_eye_evaluate (the eye's upscaler call, copies, measure)");
     const W2Eye& g = w2Frame_[e];
     const int v = g.view & 1;
     UpView& u = upView_[v];
@@ -803,11 +922,19 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
             mg.focus[3] = g.f.h;
         }
         const int32_t org[2] = {0, 0};
-        ID3D11Buffer* st = upMeasure_.measure(context, 0, upEyeColour_[e], measIn, mg, org,
-                                              static_cast<ID3D11ShaderResourceView*>(u.out.motion), nullptr, org, 1.0f);
+        const UmMarker mk = up_marker_now(v);
+        if (mk.count > 0)
+            for (int q = 0; q < 4; ++q) mg.exclude[q] = mk.rect[q];
+        ID3D11ShaderResourceView* mixed = upMixedFrame_ == current_ ? w4_view(upMixed_, DXGI_FORMAT_R8_UNORM) : nullptr;
+        ID3D11Buffer* st =
+            upMeasure_.measure(context, 0, upEyeColour_[e], measIn, mg, org,
+                               static_cast<ID3D11ShaderResourceView*>(u.out.motion), nullptr, org, 1.0f, mixed, org);
         if (st) {
-            upUmPending_.push_back(
-                {st, current_, upSettings_.ab ? up_ab_phase(upSessionFrames_ - 1) : kUpAbPhases, 0, upPhaseLast_[0]});
+            LARGE_INTEGER q;
+            QueryPerformanceCounter(&q);
+            upUmPending_.push_back({st, current_,
+                                    upSettings_.ab ? up_ab_phase(upSessionFrames_ - 1, &upSettings_) : kUpAbPhases, 0,
+                                    upPhaseLast_[0], q.QuadPart});
             ++upMeasured_[0];
         }
         upPhaseLast_[0] = u.phase;
@@ -908,7 +1035,7 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
 
 void W0::up_scene_shift(int e, float (&uv)[2]) const {
     uv[0] = uv[1] = 0;
-    if (!upStarted_ || e < 0 || e > 1) return;
+    if (!up_on() || e < 0 || e > 1) return;
     const W2Eye& g = w2Frame_[e];
     const UpView& eye = upView_[g.view & 1];
     const UpView& foc = upView_[2 + (g.view & 1)];
@@ -919,7 +1046,7 @@ void W0::up_scene_shift(int e, float (&uv)[2]) const {
 }
 
 bool W0::up_focus_wanted(int e) const {
-    if (!upStarted_ || e < 0 || e > 1) return false;
+    if (!up_on() || e < 0 || e > 1) return false;
     const UpView& f = upView_[2 + (w2Frame_[e].view & 1)];
     return f.st.on && f.frame == current_;
 }
@@ -935,6 +1062,7 @@ bool W0::up_focus_ready(int e, uint64_t frame) const {
 // box average of the room's samples (its snapshot at the scene's end: exact for a ResolveSubresource, a plain average
 // where the game's resolve draw weights its samples otherwise).
 void W0::up_focus_frame(ID3D11DeviceContext* context, int e) {
+    const StallScope ss(stall_, "up_focus_frame (the focus view's resolve replay, upscaler call, measure)");
     if (!up_focus_wanted(e) || upFocusFrame_[e] == current_ || w1OffFrame_) return;
     const W2Eye& g = w2Frame_[e];
     if (!g.valid || !g.fw || !g.fh) return;
@@ -1080,6 +1208,28 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D*
             r.depth[0], r.depth[1], static_cast<int32_t>(g.fv.w), static_cast<int32_t>(g.fv.h), fw, fh, g.fv.x, g.fv.y,
             g.fv.w, g.fv.h, up_rects_agree(r).c_str()));
     }
+    // 0.9.16: the eye's marker mapped into the focus view (its output's pixels), drawn after the measure
+    const auto focus_marker = [&]() {
+        UmMarker m = up_marker_now(g.view & 1);
+        if (m.count <= 0 || g.f.w <= 0 || g.f.h <= 0) return UmMarker();
+        const float sx = static_cast<float>(fw) / g.f.w, sy = static_cast<float>(fh) / g.f.h;
+        m.x0 = (m.x0 - g.f.x) * sx;
+        m.y0 = (m.y0 - g.f.y) * sy;
+        m.size *= sx;
+        m.gap *= sx;
+        m.rim = (std::max)(1.0f, m.rim * sx);
+        const float row = m.count * m.size + (m.count - 1) * m.gap;
+        if (m.x0 + row < 0 || m.y0 + m.size < 0 || m.x0 >= fw || m.y0 >= fh) return UmMarker();
+        m.rect[0] = static_cast<int32_t>(std::floor(m.x0)) - 2;
+        m.rect[1] = static_cast<int32_t>(std::floor(m.y0)) - 2;
+        m.rect[2] = static_cast<int32_t>(row) + 4;
+        m.rect[3] = static_cast<int32_t>(m.size) + 4;
+        return m;
+    };
+    const auto marker_now = [&]() {
+        const UmMarker fm = focus_marker();
+        if (fm.count > 0 && out.rtv && upMeasure_.tools(device_)) upMeasure_.marker(context, out.rtv, fw, fh, fm, 1.0f);
+    };
     const auto measure_now = [&]() {
         if (!upSettings_.measure || e != 0 || quiet_ || !handedSrv || !upMeasure_.tools(device_)) return;
         ID3D11ShaderResourceView* outView = w4_view(out, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -1092,13 +1242,21 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D*
         mg.scaleX = static_cast<float>(u.rw) / static_cast<float>(fw);
         mg.scaleY = static_cast<float>(u.rh) / static_cast<float>(fh);
         const int32_t org[2] = {0, 0}, holeOrg[2] = {static_cast<int32_t>(g.fv.x), static_cast<int32_t>(g.fv.y)};
-        ID3D11Buffer* st = upMeasure_.measure(
-            context, 1, outView, handedSrv, mg, org,
-            vectorsOk ? static_cast<ID3D11ShaderResourceView*>(u.out.motion) : nullptr,
-            upHoleFrame_[e] == current_ ? w4_view(upHole_[e], DXGI_FORMAT_R8_UNORM) : nullptr, holeOrg, 1.0f);
+        const UmMarker fm = focus_marker();
+        if (fm.count > 0)
+            for (int q = 0; q < 4; ++q) mg.exclude[q] = fm.rect[q];
+        ID3D11ShaderResourceView* mixed = upMixedFrame_ == current_ ? w4_view(upMixed_, DXGI_FORMAT_R8_UNORM) : nullptr;
+        ID3D11Buffer* st =
+            upMeasure_.measure(context, 1, outView, handedSrv, mg, org,
+                               vectorsOk ? static_cast<ID3D11ShaderResourceView*>(u.out.motion) : nullptr,
+                               upHoleFrame_[e] == current_ ? w4_view(upHole_[e], DXGI_FORMAT_R8_UNORM) : nullptr,
+                               holeOrg, 1.0f, mixed, holeOrg);
         if (st) {
-            upUmPending_.push_back(
-                {st, current_, upSettings_.ab ? up_ab_phase(upSessionFrames_ - 1) : kUpAbPhases, 1, upPhaseLast_[1]});
+            LARGE_INTEGER q;
+            QueryPerformanceCounter(&q);
+            upUmPending_.push_back({st, current_,
+                                    upSettings_.ab ? up_ab_phase(upSessionFrames_ - 1, &upSettings_) : kUpAbPhases, 1,
+                                    upPhaseLast_[1], q.QuadPart});
             ++upMeasured_[1];
         }
         upPhaseLast_[1] = upView_[g.view & 1].phase;
@@ -1136,6 +1294,7 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D*
         u.lastEval = current_;
         up_switch_evaluated(upSw_[v]);
         measure_now();
+        marker_now();
         return true;
     }
     if (depthOk && vectorsOk && evaluate) {
@@ -1158,6 +1317,7 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D*
     context->ExecuteCommandList(list, TRUE);
     list->Release();
     measure_now();
+    marker_now();
     return true;
 }
 
@@ -1189,7 +1349,7 @@ void W0::up_stretch(ID3D11DeviceContext* d, ID3D11ShaderResourceView* src, W4Img
 // room read past its drawn rectangle); null: W2's snapshot as it is (the focus view drawn at its size).
 ID3D11ShaderResourceView* W0::up_focus_picture(ID3D11DeviceContext* d, int e, uint32_t fw, uint32_t fh,
                                                uint64_t frame) {
-    if (e < 0 || e > 1) return nullptr;
+    if (e < 0 || e > 1 || upBypass_) return nullptr;  // (0.9.16, phase N: W2's snapshot as with ac_upscale=0)
     W4Img& out = upFocusOut_[e];
     if (up_focus_ready(e, frame) && out.w == fw && out.h == fh) return w4_view(out, out.format);
     const W2Tex& snap = w2FocusPre_[e];

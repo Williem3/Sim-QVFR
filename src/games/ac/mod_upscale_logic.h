@@ -30,6 +30,9 @@
 
 namespace acmod {
 
+// The cycle's phases (0.9.16: N added) and a phase's frames by default: about 8 s at 72 a second.
+inline constexpr uint64_t kUpAbFrames = 600;
+inline constexpr int kUpAbPhases = 14;  // A..N
 struct UpscaleSettings {
     bool on = false;        // [mod_ac] ac_upscale (ini only, default 0)
     bool selftest = false;  // [mod_ac] ac_upscale_selftest (ini only, default 0): the steady gate's control window
@@ -44,7 +47,33 @@ struct UpscaleSettings {
     bool ab = false;            // ac_upscale_ab: 1 the variants in turn (kUpAbPhases), the measure on
     bool maskInputs = true;     // ac_upscale_mask_inputs: 0 the focus mask's hole handed as drawn (before 0.9.15)
     bool measure = false;       // ac_upscale_measure: 1 the foreign-pixel measure without the cycle
+    // 0.9.16 (ini only): the cycle's phases in order (ac_upscale_ab_phases, letters A-N, default all), a phase's frames
+    // (ac_upscale_ab_frames, default 600), the marker of the phase's place in the list in both eyes
+    // (ac_upscale_ab_marker, default 0) and its place (ac_upscale_ab_marker_x / _y: percent in from the nasal side and
+    // up from the bottom, default 35 / 35).
+    std::vector<int> abList;  // phase indices; empty: all in order
+    std::string abListText;   // as given ("" unset)
+    bool abListBad = false;   // given but holding no phase letter: all taken
+    uint64_t abFrames = kUpAbFrames;
+    bool marker = false;
+    double markerX = 35, markerY = 35;
 };
+// 0.9.16: the cycle's keys: `phases` null unset; -1 unset for the numbers.
+inline void upscale_ab_keys(UpscaleSettings& s, const std::string* phases, int64_t frames, int marker, int64_t x,
+                            int64_t y) {
+    s.abList.clear();
+    s.abListText = phases ? *phases : std::string();
+    if (phases)
+        for (char c : *phases) {
+            const char u = static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+            if (u >= 'A' && u < 'A' + kUpAbPhases) s.abList.push_back(u - 'A');
+        }
+    s.abListBad = phases && !phases->empty() && s.abList.empty();
+    s.abFrames = frames >= 30 && frames <= 100000 ? static_cast<uint64_t>(frames) : kUpAbFrames;
+    s.marker = marker == 1;
+    s.markerX = x >= 0 && x <= 50 ? static_cast<double>(x) : 35.0;
+    s.markerY = y >= 0 && y <= 100 ? static_cast<double>(y) : 35.0;
+}
 inline UpscaleSettings upscale_settings(int on, int selftest, int jitter = -1, int always = -1, int clamp = -1,
                                         int depth = -1, int eyes = -1, int focus = -1, int ab = -1, int maskInputs = -1,
                                         int measure = -1) {
@@ -75,10 +104,8 @@ struct UpVariant {
     bool maskDrawn = true;           // the mod's focus mask drawn into the focus views' depth
     bool maskInputs = false;         // the mask's hole repaired in the focus views' inputs
     float jitterScale = 1;           // the service's jitter scaled (drawn and handed alike)
+    bool bypass = false;             // 0.9.16, N: the mod's upscale path not entered at all (as ac_upscale=0 draws)
 };
-// A phase's frames: about 8 s at 72 a second; the 13 phases about 108 s, twice in a 4-minute drive (about 87 s at 90).
-inline constexpr uint64_t kUpAbFrames = 600;
-inline constexpr int kUpAbPhases = 13;  // A..M
 inline UpVariant up_ab_variant(int phase) {
     UpVariant v;
     v.letter = static_cast<char>('A' + phase);
@@ -120,6 +147,12 @@ inline UpVariant up_ab_variant(int phase) {
         case 12:
             v.jitterScale = 0.5f, v.what = "the jitter at half its amplitude (drawn and handed alike)";
             break;
+        case 13:
+            v.off = v.bypass = true, v.eyes = v.focus = false, v.jitterEyes = v.jitterFocus = false;
+            v.maskInputs = false;
+            v.what =
+                "the mod's upscale path bypassed (as ac_upscale=0 draws: no copy, replay, depth variant or vectors)";
+            break;
         default:
             v.what = "today's (the hole as drawn)";
             break;
@@ -140,21 +173,35 @@ inline UpVariant up_keys_variant(const UpscaleSettings& s) {
     v.maskInputs = s.maskInputs;
     return v;
 }
-// The cycle's phase at session frame `f` (counted from 0), and whether `f` starts one.
-inline int up_ab_phase(uint64_t f) {
-    return static_cast<int>((f / kUpAbFrames) % kUpAbPhases);
+// The cycle's place in its list at session frame `f` (counted from 0; 0-based), its phase, and whether `f` starts one.
+inline uint64_t up_ab_frames(const UpscaleSettings* s) {
+    return s && s->abFrames ? s->abFrames : kUpAbFrames;
 }
-inline bool up_ab_starts(uint64_t f) {
-    return f % kUpAbFrames == 0;
+inline int up_ab_slot(uint64_t f, const UpscaleSettings* s = nullptr) {
+    const size_t n = s && !s->abList.empty() ? s->abList.size() : static_cast<size_t>(kUpAbPhases);
+    return static_cast<int>((f / up_ab_frames(s)) % n);
+}
+inline int up_ab_phase(uint64_t f, const UpscaleSettings* s = nullptr) {
+    const int k = up_ab_slot(f, s);
+    return s && !s->abList.empty() ? s->abList[static_cast<size_t>(k)] : k;
+}
+inline bool up_ab_starts(uint64_t f, const UpscaleSettings* s = nullptr) {
+    return f % up_ab_frames(s) == 0;
+}
+inline std::string up_ab_list_text(const UpscaleSettings& s) {
+    std::string t;
+    const size_t n = s.abList.empty() ? static_cast<size_t>(kUpAbPhases) : s.abList.size();
+    for (size_t i = 0; i < n; ++i) t += static_cast<char>('A' + (s.abList.empty() ? static_cast<int>(i) : s.abList[i]));
+    return t;
 }
 inline UpVariant up_variant(const UpscaleSettings& s, uint64_t sessionFrame) {
-    return s.ab ? up_ab_variant(up_ab_phase(sessionFrame)) : up_keys_variant(s);
+    return s.ab ? up_ab_variant(up_ab_phase(sessionFrame, &s)) : up_keys_variant(s);
 }
 // The kind of input a variant hands (a change resets the upscaler's history).
 inline bool up_variant_same_input(const UpVariant& a, const UpVariant& b) {
     return a.clamp == b.clamp && a.depth == b.depth && a.jitterEyes == b.jitterEyes && a.jitterFocus == b.jitterFocus &&
            a.eyes == b.eyes && a.focus == b.focus && a.off == b.off && a.maskDrawn == b.maskDrawn &&
-           a.maskInputs == b.maskInputs && a.jitterScale == b.jitterScale;
+           a.maskInputs == b.maskInputs && a.jitterScale == b.jitterScale && a.bypass == b.bypass;
 }
 
 // The rectangles a view hands the service (x, y, w, h each): its colour in its texture, its depth in the mod's copy (the

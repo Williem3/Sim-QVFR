@@ -113,6 +113,25 @@ float PS(float4 p : SV_Position) : SV_Target {
 cbuffer K : register(b0) { int4 mode; float4 focus; float4 eye; float4 eyeRect; };
 Texture2DMS<float> ms : register(t0);
 float PS(float4 p : SV_Position) : SV_Target { return ms.Load(int2(focus.xy) + int2(p.xy), 0) == 0 ? 1 : 0; })";
+        // 0.9.16: the mixed-sample map (the upscaler's measure): 1 where the pixel's samples' distances (depth = a + b /
+        // distance; focus.xy a, b) differ by more than focus.z of the nearest (see-through geometry under MSAA).
+        static const char kMixed[] = R"(
+cbuffer K : register(b0) { int4 mode; float4 focus; float4 eye; float4 eyeRect; };
+Texture2DMS<float> ms : register(t0);
+float PS(float4 p : SV_Position) : SV_Target {
+    uint w, h, n;
+    ms.GetDimensions(w, h, n);
+    float lo = 1e30, hi = 0, k = 0;
+    for (uint i = 0; i < n; ++i) {
+        float d = ms.Load(int2(p.xy), i), e = d - focus.x;
+        if (d == 0 || abs(e) < 1e-12) continue;
+        float dist = abs(focus.y / e);
+        lo = min(lo, dist);
+        hi = max(hi, dist);
+        k += 1;
+    }
+    return k >= 2 && hi - lo > focus.z * lo ? 1 : 0;
+})";
         // Sample 0 of the eye's multisampled scene colour as luminance (the check's frame before).
         static const char kLuma[] = R"(
 Texture2DMS<float4> msColour : register(t0);
@@ -209,11 +228,12 @@ void CS(uint3 id : SV_DispatchThreadID) {
     outTex[int2(id.x * 5 + 3, id.y)] = alt;
     outTex[int2(id.x * 5 + 4, id.y)] = alt2;
 })";
-        std::vector<uint8_t> vs, depthPs, lumaPs, fit, depthEx, holeMap;
+        std::vector<uint8_t> vs, depthPs, lumaPs, fit, depthEx, holeMap, mixed;
         bool ok = compile(kVs, sizeof(kVs) - 1, "VS", "vs_5_0", vs) &&
                   compile(kDepth, sizeof(kDepth) - 1, "PS", "ps_5_0", depthPs) &&
                   compile(kDepthEx, sizeof(kDepthEx) - 1, "PS", "ps_5_0", depthEx) &&
                   compile(kHoleMap, sizeof(kHoleMap) - 1, "PS", "ps_5_0", holeMap) &&
+                  compile(kMixed, sizeof(kMixed) - 1, "PS", "ps_5_0", mixed) &&
                   compile(kLuma, sizeof(kLuma) - 1, "PS", "ps_5_0", lumaPs) &&
                   compile(kFit, sizeof(kFit) - 1, "CS", "cs_5_0", fit);
         D3D11_RASTERIZER_DESC rs{};
@@ -231,6 +251,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
              SUCCEEDED(device->CreatePixelShader(depthPs.data(), depthPs.size(), nullptr, &depthPs_)) &&
              SUCCEEDED(device->CreatePixelShader(depthEx.data(), depthEx.size(), nullptr, &depthExPs_)) &&
              SUCCEEDED(device->CreatePixelShader(holeMap.data(), holeMap.size(), nullptr, &holeMapPs_)) &&
+             SUCCEEDED(device->CreatePixelShader(mixed.data(), mixed.size(), nullptr, &mixedPs_)) &&
              SUCCEEDED(device->CreateBuffer(&exCb, nullptr, &exCb_)) &&
              SUCCEEDED(device->CreatePixelShader(lumaPs.data(), lumaPs.size(), nullptr, &lumaPs_)) &&
              SUCCEEDED(device->CreateRasterizerState(&rs, &raster_)) &&
@@ -286,6 +307,16 @@ void CS(uint3 id : SV_DispatchThreadID) {
         c->UpdateSubresource(exCb_, 0, nullptr, k, 0, 0);
         const int32_t rect[1][4] = {{0, 0, w, h}};
         return copy(c, holeMapPs_, msDepth, target, rect, 1, exCb_);
+    }
+    // 0.9.16: the mixed-sample map of `msDepth` (w x h from 0, 0) into `target` (R8: 1 mixed); `a`, `b` the depth's
+    // terms (depth = a + b / distance), `rel` the distances' spread over the nearest that makes a pixel mixed.
+    bool mixed_map(ID3D11DeviceContext* c, ID3D11ShaderResourceView* msDepth, ID3D11RenderTargetView* target, int32_t w,
+                   int32_t h, float a, float b, float rel) {
+        if (!mixedPs_ || !exCb_) return false;
+        const float k[16] = {0, 0, 0, 0, a, b, rel, 0};
+        c->UpdateSubresource(exCb_, 0, nullptr, k, 0, 0);
+        const int32_t rect[1][4] = {{0, 0, w, h}};
+        return copy(c, mixedPs_, msDepth, target, rect, 1, exCb_);
     }
     // Sample 0 of `msColour` as luminance into `target` (R16_FLOAT or R32_FLOAT) over `rect`.
     bool luma_copy(ID3D11DeviceContext* c, ID3D11ShaderResourceView* msColour, ID3D11RenderTargetView* target,
@@ -781,6 +812,7 @@ void After(uint3 id : SV_DispatchThreadID) {
         drop(depthPs_);
         drop(depthExPs_);
         drop(holeMapPs_);
+        drop(mixedPs_);
         drop(exCb_);
         drop(lumaPs_);
         drop(fitCs_);
@@ -1062,6 +1094,7 @@ void After(uint3 id : SV_DispatchThreadID) {
     ID3D11PixelShader* depthPs_ = nullptr;
     ID3D11PixelShader* depthExPs_ = nullptr;  // 0.9.15: the upscaler's depth variants and the mask hole
     ID3D11PixelShader* holeMapPs_ = nullptr;
+    ID3D11PixelShader* mixedPs_ = nullptr;  // 0.9.16
     ID3D11Buffer* exCb_ = nullptr;
     ID3D11PixelShader* lumaPs_ = nullptr;
     ID3D11ComputeShader* fitCs_ = nullptr;

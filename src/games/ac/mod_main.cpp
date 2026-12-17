@@ -99,7 +99,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.15";
+constexpr const char* kVersion = "0.9.16";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -165,6 +165,12 @@ constexpr const char* kDeveloperKeys[] = {"ac_checks",
                                           "ac_upscale_ab",
                                           "ac_upscale_mask_inputs",
                                           "ac_upscale_measure",
+                                          "ac_upscale_ab_phases",
+                                          "ac_upscale_ab_frames",
+                                          "ac_upscale_ab_marker",
+                                          "ac_upscale_ab_marker_x",
+                                          "ac_upscale_ab_marker_y",
+                                          "ac_stall_watch",
                                           "ac_w4_check_resolve",
                                           "ac_w4_side_whole",
                                           "ac_look_probe",
@@ -655,14 +661,23 @@ private:
         // 0.9.11: the upscaler service (ini only, off by default), after W2's and W4's settings.
         // 0.9.15: the developer keys to tell a flicker's causes apart (ini only; the defaults as before, but the focus
         // mask's hole repaired in the focus views' inputs: ac_upscale_mask_inputs 0 hands it as drawn).
-        w0_.configure_upscale(
-            acmod::upscale_settings(toggle("ac_upscale"), toggle("ac_upscale_selftest"), toggle("ac_upscale_jitter"),
-                                    toggle("ac_jitter_always"),
-                                    static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_clamp", -1)),
-                                    static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_depth", -1)),
-                                    toggle("ac_upscale_eyes"), toggle("ac_upscale_focus"), toggle("ac_upscale_ab"),
-                                    toggle("ac_upscale_mask_inputs"), toggle("ac_upscale_measure")),
-            sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
+        acmod::UpscaleSettings us = acmod::upscale_settings(
+            toggle("ac_upscale"), toggle("ac_upscale_selftest"), toggle("ac_upscale_jitter"),
+            toggle("ac_jitter_always"), static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_clamp", -1)),
+            static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_depth", -1)), toggle("ac_upscale_eyes"),
+            toggle("ac_upscale_focus"), toggle("ac_upscale_ab"), toggle("ac_upscale_mask_inputs"),
+            toggle("ac_upscale_measure"));
+        {  // 0.9.16: the cycle's phases, frames and marker (ini only)
+            std::string phases;
+            const bool phasesSet = sqvfr::setting(host_, "ac_upscale_ab_phases", phases);
+            acmod::upscale_ab_keys(us, phasesSet ? &phases : nullptr,
+                                   static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_frames", -1)),
+                                   toggle("ac_upscale_ab_marker"),
+                                   static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_x", -1)),
+                                   static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_y", -1)));
+        }
+        w0_.configure_upscale(us, sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
+        w0_.configure_stall_watch(toggle("ac_stall_watch") == 1);  // (0.9.16, ini only, off by default)
         // 0.9.13 (ini only, off by default): the W4 check's control (the game's resolve replayed whatever the upscaler
         // did) and the look probe.
         // 0.9.14: other cars' volumes (ini only): unset follows ac_framegen / ac_upscale, 0 turns only this off.
@@ -676,11 +691,20 @@ private:
             sqvfr::setting(host_, "ac_cost_window", text);
             const bool def = toggle("ac_checks") == 1 || w0_.stock();
             bool ok = true;
-            w0_.configure_cost_window(acmod::cost_window(
+            const acmod::CostWindow w = acmod::cost_window(
                 text, def ? acmod::CostWindow{acmod::kCostWindowFirst, acmod::kCostWindowFrames} : acmod::CostWindow{},
-                &ok));
+                &ok);
+            // 0.9.16: the upscaler's cycle measures every phase in full: no quiet window pauses it
+            const bool cycle = us.on && us.ab;
+            w0_.configure_cost_window(cycle ? acmod::CostWindow{} : w);
             if (!ok)
                 log("ac: ac_cost_window=" + text + " isn't <first scene frame>:<frames>: the default taken");
+            if (cycle)
+                log(std::string("ac upscale ab: no quiet window this launch (") +
+                    (w.set()
+                         ? "ac_cost_window " + std::to_string(w.first) + ":" + std::to_string(w.frames) + " set aside"
+                         : std::string("none was set")) +
+                    "): ac_upscale_ab 1 measures every phase in full, the cost line has no window of its own");
         }
         liveSizes_.store(w0_.w2_settings().on && w0_.w3_settings().on);
         // W2 rides on W1's doubling: ac_w2 1 turns it on whatever ac_w1 says.

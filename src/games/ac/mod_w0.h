@@ -105,6 +105,7 @@
 #include "mod_upscale_logic.h"
 #include "mod_cars_live_logic.h"
 #include "mod_upscale_measure.h"
+#include "mod_stall_logic.h"
 #include "mod_cars_logic.h"
 #include "mod_look_logic.h"
 #include "mod_draw_memo.h"
@@ -1290,7 +1291,11 @@ public:
     uint64_t costSizeMark_ = 0, costSizeChanges_ = 0;
 public:
     void configure_cost_window(const CostWindow& w) { costWindow_ = w; }
-private:
+    // 0.9.16: the stall watch (ac_stall_watch, ini only, off by default; mod_stall_logic.h)
+    void configure_stall_watch(bool on) { stall_.on = on; }
+    StallWatch stall_;
+
+  private:
     GateSweep gateSweep_;
     uint64_t sweepWanted_ = 1;  // [mod_ac] ac_sweep_sizes (8 with the core's [experiment] size_sweep on, else 1)
     std::string sweepWhy_;      // what set it (said in the gate's CHECK)
@@ -1587,7 +1592,21 @@ private:
         uint64_t frame = 0;
         int phase = 0, slot = 0;
         uint32_t jitterPhase = 0;  // the jitter's phase of the frame before (the frame a flip is counted at)
+        int64_t qpc = 0;           // 0.9.16: when it was measured (the episodes' rate a minute)
     };
+    int64_t upUmLastQpc_[2] = {};  // 0.9.16: the last measure read per view, and its phase
+    int upUmLastPhase_[2] = {-1, -1};
+    bool upBypass_ = false;  // 0.9.16, phase N: this frame the mod's upscale path isn't entered (as ac_upscale=0)
+    bool up_on() const { return upStarted_ && !upBypass_; }
+    W4Img upMixed_;  // 0.9.16: the mixed-sample map over the depth copy (the measure's see-through tiles)
+    uint64_t upMixedFrame_ = UINT64_MAX;
+    bool upMixedSaid_ = false;
+    ID3D11Resource* upMarkRes_[2] = {};  // the marker's render target views of the eyes' colour (cached)
+    ID3D11RenderTargetView* upMarkRtv_[2] = {};
+    DXGI_FORMAT upMarkFmt_[2] = {};
+    bool upMarkSaid_ = false;
+    void up_marker_eye(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT format);
+    UmMarker up_marker_now(int view) const;
     uint32_t upPhaseLast_[2] = {};
     std::vector<UmPending> upUmPending_;
     UmTally upUm_[kUpAbPhases + 1][2];     // by phase (the last: the keys' variant), eye 0 and its focus view
@@ -1912,6 +1931,7 @@ private:
     std::vector<CarsBoundsCandRec> carsBCands_;
     std::vector<CarsBoundsBatch> carsBBatches_;
     uint32_t carsNoVol_ = 0, carsBodies_ = 0;  // this frame's body draws of models without / with a volume
+    uint32_t carsModeSkips_ = 0;  // 0.9.16: this frame's wheel draws not copied (the wheel mode not measured yet)
     void cars_bounds_scene_end(ID3D11DeviceContext* context);
     void cars_bounds_read(ID3D11DeviceContext* context);
     void cars_bounds_drop();

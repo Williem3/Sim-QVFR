@@ -1104,7 +1104,7 @@ bool W0::w2_draw(ID3D11DeviceContext* context, const float (&vp)[6], D3D11_VIEWP
             return false;
         // 0.9.11: the upscaler's jitter: this remap's own scale takes the eye's clip shift (mod_upscale_logic.h).
         const int fv = 2 + (g.view & 1);
-        if (upStarted_ && upView_[fv].frame == current_) {
+        if (up_on() && upView_[fv].frame == current_) {
             const float plain[4] = {abcd[0], abcd[1], abcd[2], abcd[3]};
             up_focus_remap(plain, upView_[fv].clip[0], upView_[fv].clip[1], upView_[fv].j[0], upView_[fv].j[1],
                            upView_[fv].rw, upView_[fv].rh, abcd);

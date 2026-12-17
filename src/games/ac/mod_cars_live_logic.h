@@ -1,4 +1,4 @@
-// Assetto Corsa's mod, 0.9.14: other cars' own motion through the core's vector helper (moving volumes), the pure parts
+// Assetto Corsa's mod, 0.9.14 (0.9.16: see cars_spin_pick): other cars' own motion through the core's vector helper (moving volumes), the pure parts
 // (tests/ac_cars_test.cpp runs them alone). Built with the SDK alone: what a car is, is learned from late read-backs of
 // the game's per-object constant buffer (GPU copies made at the draws, never the game's memory), as the cars census
 // (mod_cars_logic.h) measured it:
@@ -175,6 +175,66 @@ inline double cars_len(const double (&v)[3]) {
     return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
 }
 
+// ---- 0.9.16: a spinning part's true spin a frame and its radius ----
+// The angle read from two frames' matrices lies in [0, pi]: a wheel turning more than that a frame (about 20 m/s at 30
+// frames a second for a 0.33 m wheel) reads aliased, and 0.9.14's rule (at most kCarsSpinMaxRad, travel over it within
+// the raw range) refused every wheel of a car at speed. Rolling fixes the sense of the spin: the axle points along up x
+// travel (body space), so the angle about that axis is theta or 2 pi - theta, plus whole turns; the turns are the ones
+// whose radius falls in the clamp's range (the one nearest kCarsRadiusTypical when several do). Unclear sense (the axle
+// along the travel) or no turn fitting: 0.9.14's rule as it was.
+inline constexpr double kCarsRollDirMin = 0.5;      // |cos| of the axle against up x travel for a sense
+inline constexpr double kCarsRadiusTypical = 0.33;  // a road wheel (only to choose between turns)
+inline constexpr int kCarsTurnsMax = 4;             // whole turns a frame tried
+enum class CarsSpinWhy : uint8_t { Ok = 0, Fast = 1, Radius = 2 };
+struct CarsSpinPick {
+    bool ok = false;
+    bool unwrapped = false;  // the angle from the rolling sense (else 0.9.14's rule)
+    double angle = 0, radius = 0;
+    int turns = 0, fits = 0;  // whole turns added; turns whose radius fitted
+    CarsSpinWhy why = CarsSpinWhy::Ok;
+};
+// `theta` the angle read (0..pi), `dirDot` the cosine of the read axis against up x travel (0: unknown), `travel` the
+// body's travel a frame (metres).
+inline CarsSpinPick cars_spin_pick(double theta, double dirDot, double travel) {
+    constexpr double kTwoPi = 6.283185307179586;
+    CarsSpinPick p;
+    if (std::fabs(dirDot) >= kCarsRollDirMin && travel > 0) {
+        const double base = dirDot > 0 ? theta : kTwoPi - theta;
+        double best = 0;
+        for (int n = 0; n <= kCarsTurnsMax; ++n) {
+            const double a = base + kTwoPi * n;
+            if (a <= 0) continue;
+            const double r = travel / a;
+            if (r < kCarsRadiusMin || r > kCarsRadiusMax) continue;
+            ++p.fits;
+            if (!p.unwrapped || std::fabs(r - kCarsRadiusTypical) < std::fabs(best - kCarsRadiusTypical)) {
+                p.unwrapped = true;
+                p.angle = a;
+                p.turns = n;
+                best = r;
+            }
+        }
+        if (p.unwrapped) {
+            p.ok = true;
+            p.radius = best;
+            return p;
+        }
+    }
+    // 0.9.14's rule
+    if (theta > kCarsSpinMaxRad) {
+        p.why = CarsSpinWhy::Fast;
+        return p;
+    }
+    p.angle = theta;
+    p.radius = theta > 0 ? travel / theta : 0;
+    if (p.radius < kCarsRadiusRawMin || p.radius > kCarsRadiusRawMax) {
+        p.why = CarsSpinWhy::Radius;
+        return p;
+    }
+    p.ok = true;
+    return p;
+}
+
 // ---- What is learned (kept for the session) ----
 enum class CarsMeshKind : uint8_t { None = 0, Static = 1, Own = 2, Part = 3, Body = 4, Wheel = 5, Unclassed = 6 };
 // 0.9.15: a mesh's bounds as the reader has them (mod_cars_live.cpp).
@@ -213,6 +273,7 @@ struct CarsPartNode {
     bool hasHub = false;                // its hub known (spin: the axle's point; shape: its bounds' centre)
     double hub[3] = {}, axisB[3] = {};  // body space
     double speedRadius = 0;             // metres (speed over spin)
+    bool unwrapped = false;             // 0.9.16: its spin's angle from the rolling sense (aliased at speed)
     bool wheel() const { return (spin || shape) && !dup; }
 };
 struct CarsModel {
@@ -278,6 +339,7 @@ struct CarsKnowledge {
     std::unordered_map<uint64_t, CarsBounds> bounds;  // 0.9.15: meshes' bounds in their node's space (read back)
     uint64_t ordAgree = 0, ordAll = 0;  // the k-th draw of a wheel mesh on the k-th body of its model (logged only)
     bool othersMoving = false;          // the last learning saw other moving draws
+    bool spinAsBefore = false;          // 0.9.16 (tests' control only): the spin read as 0.9.14 read it
     uint32_t objectSlot = 1;  // cbPerObject's vertex slot
     bool slotKnown = false;
     uint32_t nextGroup = 1;
@@ -333,6 +395,10 @@ struct CarsLearnOut {
     double camUpDeg = -1;     // the camera's up against world +y (-1 not read)
     double hubPlaneDeg = -1;  // the hubs' planes' normals against world +y (median over cars, -1 none)
     uint32_t modelsComplete = 0, withMeshes = 0, withHubs = 0, withoutVolume = 0, bySpin = 0, byShape = 0;
+    // 0.9.16: why spinning parts weren't taken (they sum to wheelsRejected), and how the taken ones' spin was read
+    uint32_t rejNoTravel = 0, rejFast = 0, rejNotLevel = 0, rejAxleUp = 0, rejCentre = 0, rejRadius = 0;
+    uint32_t wheelsDirect = 0, wheelsUnwrapped = 0;
+    uint32_t shapeWheelCars = 0;  // cars whose wheels the contiguity saw only by their known wheel meshes
 };
 
 inline uint64_t cars_mesh_key(const CarsDraw& d) {
@@ -664,12 +730,13 @@ inline std::string cars_model_text(const CarsKnowledge& k, const CarsModel& m) {
                              m.up < 0 ? "no up axis" : "no box from its hubs either: the world's vectors");
     std::string wheels;
     double r = 0, w = 0;
-    uint32_t n = 0, fromMeshes = 0;
+    uint32_t n = 0, fromMeshes = 0, unwrapped = 0;
     for (const CarsPartNode& p : m.parts) {
         if (!p.wheel()) continue;
         const auto it = k.meshes.find(p.rep);
         if (it == k.meshes.end()) continue;
         ++n;
+        unwrapped += p.spin && p.unwrapped ? 1 : 0;
         r += it->second.radius * m.scale();
         w +=
             2 * (it->second.halfWidth > 0 ? it->second.halfWidth : it->second.radius * kCarsWheelHalfWidth) * m.scale();
@@ -677,13 +744,15 @@ inline std::string cars_model_text(const CarsKnowledge& k, const CarsModel& m) {
     }
     if (n)
         wheels = printf_string(
-            "wheels %u: %.3f x %.3f m (radius x width) from %s (by spin %u, by shape %u; a second "
-            "node at a hub left out %u; not wheels by place %u; axle disagreed %u)",
+            "wheels %u: %.3f x %.3f m (radius x width) from %s (by spin %u: %u read directly, %u unwrapped from "
+            "the rolling sense; by shape %u; a second node at a hub left out %u; not wheels by place %u; axle "
+            "disagreed %u)",
             n, r / n, w / n,
             fromMeshes == n ? "meshes"
             : fromMeshes    ? "meshes and speed over spin"
                             : "speed over spin",
-            m.bySpin, m.byShape, m.dups, m.notByPlace, m.axleDisagree);
+            m.bySpin, m.bySpin >= unwrapped ? m.bySpin - unwrapped : 0, unwrapped, m.byShape, m.dups, m.notByPlace,
+            m.axleDisagree);
     else
         wheels = printf_string("wheels 0 (not wheels by place %u)", m.notByPlace);
     return printf_string("%s, up axis %c (%s), floor at %.3f (the ground from %s, scale %.3f); %s", body.c_str(),
@@ -986,10 +1055,22 @@ inline CarsLearnOut cars_learn(const CarsPairIn& in, CarsKnowledge& k) {
         const bool level = ul > 0 && std::fabs(ub[up]) / ul >= kCarsUpMin;
         const int upSign = ub[up] >= 0 ? 1 : -1;
         const double travel = std::sqrt(d2(body.A.t, body.B.t));
+        // 0.9.16: the rolling axle's direction in the body's space (up x travel), the spin's sense from it
+        double rollAx[3] = {};
+        {
+            double tw[3], tb[3];
+            for (int q = 0; q < 3; ++q) tw[q] = body.B.t[q] - body.A.t[q];
+            cars_rot_apply(bodyInvB.r, tw, tb);
+            const double c[3] = {ub[1] * tb[2] - ub[2] * tb[1], ub[2] * tb[0] - ub[0] * tb[2],
+                                 ub[0] * tb[1] - ub[1] * tb[0]};
+            const double l = cars_len(c);
+            for (int q = 0; q < 3; ++q) rollAx[q] = l > 1e-12 ? c[q] / l : 0;
+        }
         struct Wheel {
             double hub[3], axisW[3], centreW[3], axisB[3], radius, angle, offset;
             uint64_t mesh;
             size_t at, node;
+            bool unwrapped;
         };
         std::vector<Wheel> wheels;
         for (size_t n : car.nodes) {
@@ -1000,13 +1081,21 @@ inline CarsLearnOut cars_learn(const CarsPairIn& in, CarsKnowledge& k) {
             if (!cars_aff_inv(relA, relAInv)) continue;
             const CarsAff D = cars_aff_mul(relB, relAInv);  // the part's motion in the body's space between the frames
             double axB[3];
-            const double angle = cars_rot_angle_axis(D.r, axB);
-            if (!(angle >= kCarsSpinMinRad)) continue;
-            if (angle > kCarsSpinMaxRad || travel < kCarsTravelMinM) {
+            const double theta = cars_rot_angle_axis(D.r, axB);
+            if (!(theta >= kCarsSpinMinRad)) continue;
+            if (travel < kCarsTravelMinM) {
                 ++out.wheelsRejected;
+                ++out.rejNoTravel;
                 continue;
             }
-            const double radius = travel / angle;
+            const CarsSpinPick pick = cars_spin_pick(
+                theta, k.spinAsBefore ? 0.0 : axB[0] * rollAx[0] + axB[1] * rollAx[1] + axB[2] * rollAx[2], travel);
+            if (!pick.ok) {
+                ++out.wheelsRejected;
+                ++(pick.why == CarsSpinWhy::Fast ? out.rejFast : out.rejRadius);
+                continue;
+            }
+            const double angle = pick.angle, radius = pick.radius;
             // The axle in the part's own space, and the point of it nearest the part's origin: (RB - RA) x = tA - tB.
             double M[9], rhs[3], MtM[9], Mtb[3], inv[9], x[3];
             for (int q = 0; q < 9; ++q) M[q] = relB.r[q] - relA.r[q];
@@ -1030,6 +1119,10 @@ inline CarsLearnOut cars_learn(const CarsPairIn& in, CarsKnowledge& k) {
             if (!level || lat == up || std::fabs(hub[lat]) < kCarsHubSideMin || radius < kCarsRadiusRawMin ||
                 radius > kCarsRadiusRawMax) {
                 ++out.wheelsRejected;
+                ++(!level                                  ? out.rejNotLevel
+                   : lat == up                             ? out.rejAxleUp
+                   : std::fabs(hub[lat]) < kCarsHubSideMin ? out.rejCentre
+                                                           : out.rejRadius);
                 continue;
             }
             Wheel w;
@@ -1047,8 +1140,10 @@ inline CarsLearnOut cars_learn(const CarsPairIn& in, CarsKnowledge& k) {
             w.angle = angle;
             w.offset = cars_len(x);
             w.node = n;
+            w.unwrapped = pick.unwrapped;
             w.mesh = rep(p, w.at);
             if (w.at == SIZE_MAX) continue;
+            ++(pick.unwrapped ? out.wheelsUnwrapped : out.wheelsDirect);
             out.speedSum += in.dt > 0 ? travel / in.dt : 0;
             out.rateSum += in.dt > 0 ? angle / in.dt : 0;
             wheels.push_back(w);
@@ -1175,6 +1270,7 @@ inline CarsLearnOut cars_learn(const CarsPairIn& in, CarsKnowledge& k) {
                 for (CarsPartNode& pn : model.parts) {
                     if (&pn != found) continue;
                     pn.spin = true;
+                    pn.unwrapped = w.unwrapped;
                     pn.hasHub = true;
                     for (int q = 0; q < 3; ++q) {
                         pn.hub[q] = w.hub[q];
@@ -1198,6 +1294,22 @@ inline CarsLearnOut cars_learn(const CarsPairIn& in, CarsKnowledge& k) {
         }
         car.wheels = static_cast<uint32_t>(wheels.size());
         model.learnings += seenModel[mi] == 1 ? 1 : 0;
+        // 0.9.16: a car without a wheel by spin this learning (at rest, or its wheels' spin unreadable) still shows where
+        // its known wheel meshes (by shape, or by spin at an earlier learning) are drawn: the contiguity below measures
+        // it, so the wheel mode can open for wheels found by shape alone.
+        if (!car.wheels)
+            for (size_t n : car.nodes) {
+                if (n == car.body) continue;
+                size_t at = SIZE_MAX;
+                const uint64_t r = rep(nodes[n], at);
+                const auto wi = k.meshes.find(r);
+                if (at == SIZE_MAX || wi == k.meshes.end() || wi->second.kind != CarsMeshKind::Wheel ||
+                    wi->second.model != mi)
+                    continue;
+                car.wheelAt.push_back(at);
+                car.wheelMeshes.push_back(r);
+            }
+        out.shapeWheelCars += !car.wheels && !car.wheelAt.empty() ? 1 : 0;
         if (!car.wheels) {
             ++out.farCars;
             continue;
@@ -1256,7 +1368,7 @@ inline CarsLearnOut cars_learn(const CarsPairIn& in, CarsKnowledge& k) {
     }
     for (size_t c = 0; c < cars.size(); ++c) {
         CarsLearnCar& car = cars[c];
-        if (!car.wheels || !car.repBody) continue;
+        if (car.wheelAt.empty() || !car.repBody) continue;
         ++out.checkedCars;
         bool alone = true;
         for (const auto& r : reps) alone = alone && !(r.second != c && r.first > car.first && r.first < car.last);
@@ -1582,6 +1694,7 @@ struct CarsHist {  // a median over frames, counts 0..1023
 };
 struct CarsTally {
     CarsHist volumes, wheels, uncovered;
+    CarsHist wheelVolumes;  // 0.9.16: wheel volumes handed a frame (with a parent or not)
     uint64_t calls[2] = {}, callsWithVolumes[2] = {}, taken[2] = {}, skipped[2] = {};
     uint64_t lateCalls = 0, paired = 0, jumped = 0, unpaired = 0, noInverse = 0, throughParent = 0;
     uint64_t copies = 0, lookups = 0, ruleChecks = 0, framesOn = 0, framesLearning = 0;
@@ -1635,10 +1748,10 @@ inline std::string cars_gate_objects(const CarsKnowledge& k, const CarsTally& t,
     }
     pass = failed.empty();
     return printf_string(
-        "ac gate fg-objects: models=%zu cars_seen=%u volumes=%u paired=%.1f wheels=%u object_fit=%.1f "
+        "ac gate fg-objects: models=%zu cars_seen=%u volumes=%u paired=%.1f wheels=%u wheel_volumes=%u object_fit=%.1f "
         "world_fit_there=%.1f object_judged=%llu contiguous=%s uncovered=%u complete=%u/%zu no_volume=%u -> %s%s",
-        k.models.size(), t.lastCars, t.volumes.median(), t.pairedPct(), t.wheels.median(), obj, wld,
-        static_cast<unsigned long long>(f.objectJudged), cars_contiguous_text(k.contiguous), t.uncovered.median(),
+        k.models.size(), t.lastCars, t.volumes.median(), t.pairedPct(), t.wheels.median(), t.wheelVolumes.median(), obj,
+        wld, static_cast<unsigned long long>(f.objectJudged), cars_contiguous_text(k.contiguous), t.uncovered.median(),
         cars_complete_count(k), k.models.size(), without, pass ? "PASS" : ("CHECK (" + failed + ")").c_str(),
         pass ? note.c_str() : "");
 }

@@ -230,6 +230,14 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     context_ = context;
     context_->AddRef();
     current_ = UINT64_MAX;
+    stall_.reset();  // (0.9.16)
+    if (stall_.on)
+        log(printf_string(
+            "ac stall: watch on (ac_stall_watch 1, session %u): the wall clock inside the mod's own heavier "
+            "entry points (each frame's start and end work, the scene's end, the eyes' upscaler work, the "
+            "cars' learning and bounds reads, the checks' read-backs), a line for any frame over %.0f ms "
+            "from start to start (at most %u); not covered: the per-draw hooks and the core's own work",
+            sessions_ + 1, kStallOverMs, kStallLines));
     boundKind_ = BindKind::None;
     boundRtv_ = boundResource_ = nullptr;
     sceneResource_ = depthResource_ = nullptr;
@@ -331,6 +339,7 @@ void W0::detach() {
         return;
     if (counts_.sceneFrames && !stock_.load())
         settings_.checks ? summary() : log(health() + " [at the session's end]");
+    if (stall_.on) log(stall_.session_line(sessions_));  // (0.9.16)
     look_session_end();  // (0.9.13: the look probe's summary and gate lines, stock launches too)
     gate_lines();  // (0.9.5: before W5's tally goes with W1's end)
     cost_release();
@@ -484,8 +493,13 @@ void W0::tick(ID3D11DeviceContext* context) {
     if (frame == current_)
         return;
     if (current_ != UINT64_MAX) {
+        const StallScope ss(stall_, "the frame's end (finish_frame, look_eye_end)");
         look_eye_end(context, 1);  // (0.9.13: the second eye's post is over at the frame's end)
         finish_frame();
+    }
+    if (stall_.on) {  // (0.9.16: the frame before's own sections, when it stalled)
+        const std::string line = stall_.frame_start(counts_.sceneFrames + 1, stall_now_ms());
+        if (!line.empty()) log(line);
     }
     begin_frame(frame, context);
 }
@@ -512,19 +526,51 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     costOwnMark_[3] = w4c_.cpuMs;
     costSizeMark_ = w3c_.sizeChanges;
     if (!quiet_) {
+        const StallScope ss(stall_, "the checks' compares and read-backs (compare_regions_poll, collect_results)");
         sqvfr::compare_regions_poll(host_, context);
         collect_results(context);
     }
-    w1_frame_begin(context);
-    up_frame_begin(context);  // (0.9.11: before W2's box: a focus view drawn smaller is W2's viewport)
-    w2_frame_begin(context);
-    cost_begin_frame(context);
-    mask_collect(context);
-    fg_frame_begin(context);
-    fgen_frame_begin(context);
-    cars_frame_begin(context);
-    look_frame_begin(context);
-    jitter_frame_begin(context);
+    // (0.9.16: each frame-start step its own section of the stall watch)
+    {
+        const StallScope ss(stall_, "w1_frame_begin");
+        w1_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "up_frame_begin (the upscaler's state, the measure's read-backs)");
+        up_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "w2_frame_begin");
+        w2_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "cost_begin_frame (the cost window)");
+        cost_begin_frame(context);
+    }
+    {
+        const StallScope ss(stall_, "mask_collect");
+        mask_collect(context);
+    }
+    {
+        const StallScope ss(stall_, "fg_frame_begin");
+        fg_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "fgen_frame_begin (frame generation's inputs)");
+        fgen_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "cars_frame_begin (learning, census, the bounds reader)");
+        cars_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "look_frame_begin");
+        look_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "jitter_frame_begin");
+        jitter_frame_begin(context);
+    }
     // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
     marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
     // Each frame redraws the eyes: every copy stale (and the GPU timings that came back taken).

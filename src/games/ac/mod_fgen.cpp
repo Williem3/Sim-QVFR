@@ -400,16 +400,17 @@ bool W0::fgen_make(ID3D11DeviceContext* context, const SqvfrVectorsView& in) {
 
 // An eye's scene is over (its post's first draw): the depth copied, the eye's vectors and its focus view's made.
 void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
+    const StallScope ss(stall_, "fgen_scene_end (the depth copy, the cars' volumes, the helper's vectors)");
     if (e == 0 || e == 1)
         fgen_ui_scene_end(e);
     if (e == 0) cars_live_scene_end();  // (0.9.14: this frame's volumes, before any helper call)
-    if ((!fgenLive_ && !upStarted_) || e < 0 || e > 1 || !fgenSettled_ || gaveUp_.load()) return;
+    if ((!fgenLive_ && !up_on()) || e < 0 || e > 1 || !fgenSettled_ || gaveUp_.load()) return;
     const W2Eye& g = w2Frame_[e];
     if (!w2OrderSeen_ || !g.valid || !sceneWide_.widened || !depthWide_.widened || g.view < 0 || g.view > 1)
         return;  // (the eye order is learned at the first atlas: until then the views aren't known)
     fgenFrameSeen_ = fgenLive_;
     if (fgenCamFrame_[e] != current_ || !fgenCam_[e]) {
-        upIn_.cameraMissing += upStarted_ ? 1 : 0;
+        upIn_.cameraMissing += up_on() ? 1 : 0;
         if (!fgenNoCameraSaid_) {
             fgenNoCameraSaid_ = true;
             fgen_log(printf_string(
@@ -440,7 +441,7 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
     const bool focus = !w1OffFrame_ && rects[1][2] > 0 && rects[1][3] > 0 &&
                        rects[1][0] + rects[1][2] <= static_cast<int32_t>(depthWide_.w) &&
                        rects[1][1] + rects[1][3] <= static_cast<int32_t>(depthWide_.h);
-    if (upStarted_ && (upVar_.depth || upVar_.maskInputs)) {
+    if (up_on() && (upVar_.depth || upVar_.maskInputs)) {
         // 0.9.15: the upscaler's variant (the nearest sample, or of a 3x3) and the focus mask's hole given the eye's depth
         // at its place: the service and the helper (both purposes) read this same copy, so the vectors come from it.
         FgenDraw::DepthEx x;
@@ -460,12 +461,34 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
     }
     // 0.9.15: the focus mask's hole as a map, for the colour's repair and the measure's zones (the eye's depth read here,
     // where the depth copy reads it)
-    if (upStarted_ && focus && mask_active() && maskDrawnView_[v & 1] == current_) {
+    if (up_on() && focus && mask_active() && maskDrawnView_[v & 1] == current_) {
         if (upMeasure_.tools(device_) &&
             w4_image(upHole_[e], static_cast<uint32_t>(rects[1][2]), static_cast<uint32_t>(rects[1][3]),
                      DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM) &&
             fgenDraw_.hole_map(context, ms, upHole_[e].rtv, rects[1][0], rects[1][1], rects[1][2], rects[1][3]))
             upHoleFrame_[e] = current_;
+    }
+    // 0.9.16: the measure's see-through tiles: eye 0's mixed-sample map over the whole depth copy (the eye at 0, 0, its
+    // focus view at its place), from the same multisampled depth
+    if (up_on() && upSettings_.measure && e == 0 && !quiet_) {
+        const bool made = upMeasure_.tools(device_) &&
+                          w4_image(upMixed_, depthWide_.w, depthWide_.h, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM) &&
+                          fgenDraw_.mixed_map(context, ms, upMixed_.rtv, static_cast<int32_t>(depthWide_.w),
+                                              static_cast<int32_t>(depthWide_.h), static_cast<float>(fgenTerms_[0]),
+                                              static_cast<float>(fgenTerms_[1]), kUmMixedRel);
+        if (made) upMixedFrame_ = current_;
+        if (!upMixedSaid_) {
+            upMixedSaid_ = true;
+            fgen_log(printf_string(
+                "ac upscale: see-through tiles (session %u, frame %llu): %s; a pixel mixed when its samples' "
+                "distances (depth terms %.9g %.9g) differ by more than %.0f%% of the nearest, a tile of %d px "
+                "see-through when over %.0f%% of its pixels are",
+                sessions_, static_cast<unsigned long long>(current_),
+                made
+                    ? "the mixed-sample map made from the eye's multisampled depth"
+                    : "the mixed-sample map NOT made (the mod's texture or shader): every tile counted with the others",
+                fgenTerms_[0], fgenTerms_[1], 100.0 * kUmMixedRel, kUmFlipTile, 100.0 * kUmSeeShare));
+        }
     }
     bool eyeMade = false, focusMade = false;
     if (fgenLive_) {
@@ -504,14 +527,14 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
         !fgen_texture(fgenLuma_, fgenLumaRtv_, &fgenLumaSrv_, fgenLumaW_, fgenLumaH_, W, H, DXGI_FORMAT_R16_FLOAT))
         return;
     // (0.9.11: while upscaling, the upscaler's own vectors of this view and frame: a second call would replace them)
-    if (upStarted_ && upView_[v].vectorsFrame == current_) {
+    if (up_on() && upView_[v].vectorsFrame == current_) {
         fgenCheckOut_ = upView_[v].out;
     } else if (!fgen_make(context, fgen_in(e, v, rects[0], SQVFR_VECTORS_UPSCALER))) {
         fgenPrimed_ = UINT64_MAX;
         return;
     }
     // 0.9.12: the jitter eye 0 was drawn with this frame (the upscaler's; 0, 0 without it).
-    const bool jittered = upStarted_ && upView_[v].frame == current_;
+    const bool jittered = up_on() && upView_[v].frame == current_;
     const float jitterNow[2] = {jittered ? upView_[v].j[0] : 0.0f, jittered ? upView_[v].j[1] : 0.0f};
     if (measure) {
         fgenPrimed_ = UINT64_MAX;

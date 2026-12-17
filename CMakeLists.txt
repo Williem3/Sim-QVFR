@@ -1489,6 +1489,11 @@ target_link_libraries(ac_dlss_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler
 sim_qvfr_test(ac_cars_test tests/ac_cars_test.cpp)
 target_include_directories(ac_cars_test PRIVATE src src/mod_api)
 target_compile_options(ac_cars_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.16, the stall watch (tests/ac_stall_test.cpp): a section made to sleep 300 ms named in the stall line with its
+# time; nested sections counted once in the sum; with the key off nothing is timed.
+sim_qvfr_test(ac_stall_test tests/ac_stall_test.cpp)
+target_include_directories(ac_stall_test PRIVATE src src/mod_api)
+target_compile_options(ac_stall_test PRIVATE /W4 /permissive- /utf-8)
 # Mod 0.9.14 on WARP (tests/ac_cars_warp_test.cpp): two moving cars (0.9.15: one model y up, one z up, their meshes' bounds
 # read back by the mod) with four spinning wheels each and a static
 # world through the real mod DLL, the core's real hooks, vector helper and upscaler service (NGX faked): learned, handed as

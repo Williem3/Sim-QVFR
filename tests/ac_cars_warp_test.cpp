@@ -37,6 +37,7 @@
 #include "engine/upscale_service.h"
 #include "engine/vectors_service.h"
 #include "games/ac/game.h"
+#include "games/ac/mod_fgen_draw.h"
 #include "games/ac/mod_upscale_measure.h"
 #include "layer/views4_internal.h"
 #include "log.h"
@@ -800,6 +801,316 @@ void measure_parity(Gpu& gpu) {
     check(std::string(what).find("-> PASS") != std::string::npos, what);
 }
 
+// 0.9.16 on WARP: the eye view's measure with its output still bound as the render target (the eye's colour at its
+// resolve), the mixed-sample map from a multisampled depth, see-through tiles' flips, episodes, the cycle's marker.
+void measure_0916(Gpu& gpu) {
+    char what[900];
+    const int w = 96, h = 64;
+    const auto texture = [&](const std::vector<float>& px, UINT bind, ComPtr<ID3D11Texture2D>& t,
+                             ComPtr<ID3D11ShaderResourceView>& v) {
+        const D3D11_TEXTURE2D_DESC td = {static_cast<UINT>(w),
+                                         static_cast<UINT>(h),
+                                         1,
+                                         1,
+                                         DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                         {1, 0},
+                                         D3D11_USAGE_DEFAULT,
+                                         bind,
+                                         0,
+                                         0};
+        const D3D11_SUBRESOURCE_DATA init = {px.data(), static_cast<UINT>(w * 16), 0};
+        return SUCCEEDED(gpu.d->CreateTexture2D(&td, &init, &t)) &&
+               SUCCEEDED(gpu.d->CreateShaderResourceView(t.Get(), nullptr, &v));
+    };
+    std::vector<float> in(static_cast<size_t>(w) * h * 4);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float* q = &in[(static_cast<size_t>(y) * w + x) * 4];
+            q[0] = q[1] = q[2] = y < 40 ? 18.0f : 6.0f;
+            q[3] = 1;
+        }
+    std::vector<float> lined = in;
+    for (int x = 10; x <= 80; ++x) {
+        float* q = &lined[(static_cast<size_t>(30) * w + x) * 4];
+        const float k = 18.0f / (0.2126f * 1.2f + 0.7152f * 1.0f + 0.0722f * 0.55f);
+        q[0] = 1.2f * k, q[1] = 1.0f * k, q[2] = 0.55f * k;
+    }
+    acmod::UmGeometry eye;  // (the eye view: its focus rectangle inside it)
+    eye.w = eye.inW = w;
+    eye.h = eye.inH = h;
+    eye.focus[0] = 32, eye.focus[1] = 16, eye.focus[2] = 32, eye.focus[3] = 24;
+    ComPtr<ID3D11Texture2D> ti, tg, tl;
+    ComPtr<ID3D11ShaderResourceView> vi, vg, vl;
+    const UINT rt = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    bool ok = texture(in, D3D11_BIND_SHADER_RESOURCE, ti, vi) && texture(in, rt, tg, vg) && texture(lined, rt, tl, vl);
+    const int32_t org[2] = {0, 0}, rect[4] = {0, 0, w, h};
+    // the output bound as the render target while measured (as the eye's colour is at its resolve)
+    const auto measure_bound = [&](acmod::UpMeasureDraw& m, ID3D11Texture2D* outTex, ID3D11ShaderResourceView* outView,
+                                   acmod::UmFrame& f) {
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (FAILED(gpu.d->CreateRenderTargetView(outTex, nullptr, &rtv))) return false;
+        ID3D11RenderTargetView* r = rtv.Get();
+        gpu.c->OMSetRenderTargets(1, &r, nullptr);
+        ID3D11Buffer* st = m.measure(gpu.c, 0, outView, vi.Get(), eye, org, nullptr, nullptr, org, 1.0f);
+        ID3D11RenderTargetView* still = nullptr;
+        gpu.c->OMGetRenderTargets(1, &still, nullptr);
+        const bool kept = still == r;
+        if (still) still->Release();
+        gpu.c->OMSetRenderTargets(0, nullptr, nullptr);
+        const bool read = st && acmod::UpMeasureDraw::read(gpu.c, st, f, true);
+        if (st) st->Release();
+        return read && kept;
+    };
+    acmod::UpMeasureDraw m, before;
+    before.unbindOutputs = false;  // (0.9.15's dispatch: the control)
+    acmod::UmFrame g0, gl, gBefore;
+    if (ok && m.tools(gpu.d) && before.tools(gpu.d)) {
+        for (int i = 0; i < 40; ++i) {
+            m.level(gpu.c, vi.Get(), rect);
+            before.level(gpu.c, vi.Get(), rect);
+        }
+        ok = measure_bound(m, tg.Get(), vg.Get(), g0) && measure_bound(m, tl.Get(), vl.Get(), gl) &&
+             measure_bound(before, tg.Get(), vg.Get(), gBefore);
+    } else {
+        ok = false;
+    }
+    const acmod::UmFrame ref =
+        acmod::um_measure_ref(lined, in, eye, gl.level > 0 ? gl.level : 18.0f, nullptr, nullptr, nullptr, nullptr);
+    std::snprintf(what, sizeof(what),
+                  "ac_cars_warp gate measure-eye: the eye view with its output bound as the render target: phase G "
+                  "(output = input) foreign_chroma=%u foreign_luma=%u; a beige line %u (the reference %u), the edge "
+                  "zone's %u (%u), the target still bound after: %s -> %s",
+                  g0.total(acmod::kUmFcS), g0.total(acmod::kUmFlS), gl.total(acmod::kUmFcS), ref.total(acmod::kUmFcS),
+                  gl.c[acmod::kUmZEdge][acmod::kUmFcS], ref.c[acmod::kUmZEdge][acmod::kUmFcS], ok ? "yes" : "NO",
+                  ok && g0.total(acmod::kUmFcS) + g0.total(acmod::kUmFlS) == 0 &&
+                          gl.total(acmod::kUmFcS) == ref.total(acmod::kUmFcS) && ref.total(acmod::kUmFcS) == 71 &&
+                          gl.c[acmod::kUmZEdge][acmod::kUmFcS] == ref.c[acmod::kUmZEdge][acmod::kUmFcS]
+                      ? "PASS"
+                      : "CHECK");
+    std::printf("    %s\n", what);
+    check(std::string(what).find("-> PASS") != std::string::npos, what);
+    std::snprintf(what, sizeof(what),
+                  "ac_cars_warp gate measure-eye control: 0.9.15's dispatch (the target left bound): phase G reads "
+                  "foreign_luma=%u foreign_chroma=%u of %u judged -> %s",
+                  gBefore.total(acmod::kUmFlS), gBefore.total(acmod::kUmFcS), gBefore.total(acmod::kUmPixels),
+                  gBefore.total(acmod::kUmFlS) > 1000 ? "FAIL as it must" : "CHECK");
+    std::printf("    %s\n", what);
+    check(gBefore.total(acmod::kUmFlS) > 1000, what);
+
+    // The mixed-sample map from a 4x multisampled depth: the left half a fence (samples alternating 20 m and 120 m),
+    // the right half a wall (20 m); depth = a + b / distance (a 1, b -0.1).
+    static const char kFill[] = R"(
+float4 VS(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
+}
+float PS(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Target {
+    float dist = p.x < 48 ? (s % 2 ? 120.0 : 20.0) : 20.0 + 0.1 * s;
+    return 1.0 - 0.1 / dist;
+})";
+    ComPtr<ID3DBlob> fvs, fps;
+    ComPtr<ID3D11VertexShader> fv;
+    ComPtr<ID3D11PixelShader> fp;
+    ComPtr<ID3D11Texture2D> ms, mixedTex;
+    ComPtr<ID3D11RenderTargetView> msRtv, mixedRtv;
+    ComPtr<ID3D11ShaderResourceView> msSrv, mixedSrv;
+    acmod::FgenDraw fd;
+    bool mok = SUCCEEDED(D3DCompile(kFill, sizeof(kFill) - 1, "fill", nullptr, nullptr, "VS", "vs_5_0", 0, 0, &fvs,
+                                    nullptr)) &&
+               SUCCEEDED(D3DCompile(kFill, sizeof(kFill) - 1, "fill", nullptr, nullptr, "PS", "ps_5_0", 0, 0, &fps,
+                                    nullptr)) &&
+               SUCCEEDED(gpu.d->CreateVertexShader(fvs->GetBufferPointer(), fvs->GetBufferSize(), nullptr, &fv)) &&
+               SUCCEEDED(gpu.d->CreatePixelShader(fps->GetBufferPointer(), fps->GetBufferSize(), nullptr, &fp)) &&
+               gpu.texture(w, h, DXGI_FORMAT_R32_FLOAT, 4, rt, ms) &&
+               SUCCEEDED(gpu.d->CreateRenderTargetView(ms.Get(), nullptr, &msRtv)) &&
+               SUCCEEDED(gpu.d->CreateShaderResourceView(ms.Get(), nullptr, &msSrv)) &&
+               gpu.texture(w, h, DXGI_FORMAT_R8_UNORM, 1, rt, mixedTex) &&
+               SUCCEEDED(gpu.d->CreateRenderTargetView(mixedTex.Get(), nullptr, &mixedRtv)) &&
+               SUCCEEDED(gpu.d->CreateShaderResourceView(mixedTex.Get(), nullptr, &mixedSrv)) && fd.tools(gpu.d);
+    std::vector<uint8_t> mixedPx;
+    if (mok) {
+        ID3D11RenderTargetView* r = msRtv.Get();
+        gpu.c->OMSetRenderTargets(1, &r, nullptr);
+        const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
+        gpu.c->RSSetViewports(1, &vp);
+        gpu.c->IASetInputLayout(nullptr);
+        gpu.c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        gpu.c->VSSetShader(fv.Get(), nullptr, 0);
+        gpu.c->PSSetShader(fp.Get(), nullptr, 0);
+        gpu.c->Draw(3, 0);
+        gpu.c->OMSetRenderTargets(0, nullptr, nullptr);
+        mok = fd.mixed_map(gpu.c, msSrv.Get(), mixedRtv.Get(), w, h, 1.0f, -0.1f, acmod::kUmMixedRel);
+        UINT rw = 0, rh = 0;
+        mixedPx = gpu.read<uint8_t>(mixedTex.Get(), 1, rw, rh);
+    }
+    int fenceMixed = 0, wallMixed = 0, differ = 0;
+    for (int y = 0; y < h && mixedPx.size() == static_cast<size_t>(w) * h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const bool mx = mixedPx[static_cast<size_t>(y) * w + x] > 127;
+            float dd[4];
+            for (int k = 0; k < 4; ++k) {
+                const float dist = x < 48 ? (k % 2 ? 120.0f : 20.0f) : 20.0f + 0.1f * k;
+                dd[k] = 1.0f - 0.1f / dist;
+            }
+            differ += mx != acmod::um_mixed_ref(dd, 4, 1.0f, -0.1f) ? 1 : 0;
+            (x < 48 ? fenceMixed : wallMixed) += mx ? 1 : 0;
+        }
+    // the fence's tiles see-through: its output solid for a frame of three flips on see-through tiles alone
+    const auto fence = [&](bool solid) {
+        std::vector<float> px(static_cast<size_t>(w) * h * 4);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                float* q = &px[(static_cast<size_t>(y) * w + x) * 4];
+                const bool wire = solid || x % 3 == 0 || y % 3 == 0;
+                q[0] = wire ? 24.0f : 2.0f, q[1] = wire ? 20.0f : 2.5f, q[2] = wire ? 11.0f : 3.0f;
+                q[3] = 1;
+            }
+        return px;
+    };
+    ComPtr<ID3D11Texture2D> ts, tsd;
+    ComPtr<ID3D11ShaderResourceView> vs, vsd;
+    acmod::UmGeometry fg;
+    fg.w = fg.inW = w;
+    fg.h = fg.inH = h;
+    const int tiles = (w / acmod::kUmFlipTile) * (h / acmod::kUmFlipTile), seeTiles = tiles / 2;
+    acmod::UmFrame flips;
+    acmod::UmFrame epiOut, epiBoth;
+    acmod::UpMeasureDraw me;
+    if (mok && texture(fence(false), D3D11_BIND_SHADER_RESOURCE, ts, vs) &&
+        texture(fence(true), D3D11_BIND_SHADER_RESOURCE, tsd, vsd) && me.tools(gpu.d)) {
+        {
+            me.restart();
+            ID3D11ShaderResourceView* outs[3] = {vs.Get(), vsd.Get(), vs.Get()};
+            for (int i = 0; i < 3; ++i) {
+                ID3D11Buffer* st =
+                    me.measure(gpu.c, 1, outs[i], vs.Get(), fg, org, nullptr, nullptr, org, 1.0f, mixedSrv.Get(), org);
+                if (st && i == 2) acmod::UpMeasureDraw::read(gpu.c, st, flips, true);
+                if (st) st->Release();
+            }
+        }
+        // episodes: 20 steady frames, 5 solid (the output, or the input too), 10 steady
+        const auto episodes = [&](bool inputToo, acmod::UmFrame& sum) {
+            me.restart();
+            for (int k = 0; k < 35; ++k) {
+                const bool on = k >= 20 && k < 25;
+                ID3D11Buffer* st =
+                    me.measure(gpu.c, 1, on ? vsd.Get() : vs.Get(), on && inputToo ? vsd.Get() : vs.Get(), fg, org,
+                               nullptr, nullptr, org, 1.0f, mixedSrv.Get(), org);
+                acmod::UmFrame f;
+                if (st && acmod::UpMeasureDraw::read(gpu.c, st, f, true))
+                    for (int kind = 0; kind < 2; ++kind)
+                        for (int see = 0; see < 2; ++see) {
+                            sum.epi[kind][see].n += f.epi[kind][see].n;
+                            sum.epi[kind][see].hist[2] += f.epi[kind][see].hist[2];
+                        }
+                if (st) st->Release();
+            }
+        };
+        episodes(false, epiOut);
+        episodes(true, epiBoth);
+    }
+    std::snprintf(what, sizeof(what),
+                  "ac_cars_warp gate see-through: the mixed map's pixels: the fence %d of %d, the wall %d, against the "
+                  "reference %d differ; the output solid for a frame: still see-through tiles %u of %u, flips out on "
+                  "them %u, on the others %u -> %s",
+                  fenceMixed, 48 * h, wallMixed, differ, flips.stillSee, flips.still, flips.flipsSee[1],
+                  flips.flips[1] - flips.flipsSee[1],
+                  mok && differ == 0 && fenceMixed == 48 * h && wallMixed == 0 &&
+                          flips.stillSee == static_cast<uint32_t>(seeTiles) &&
+                          flips.flipsSee[1] == static_cast<uint32_t>(seeTiles) &&
+                          flips.flips[1] == static_cast<uint32_t>(tiles)
+                      ? "PASS"
+                      : "CHECK");
+    std::printf("    %s\n", what);
+    check(std::string(what).find("-> PASS") != std::string::npos, what);
+    std::snprintf(
+        what, sizeof(what),
+        "ac_cars_warp gate episodes: the output solid 5 frames: output %u+%u (see-through+other; 4-8 frames "
+        "%u+%u), input %u+%u; the input solid too: output %u+%u, input %u+%u -> %s",
+        epiOut.epi[1][1].n, epiOut.epi[1][0].n, epiOut.epi[1][1].hist[2], epiOut.epi[1][0].hist[2], epiOut.epi[0][1].n,
+        epiOut.epi[0][0].n, epiBoth.epi[1][1].n, epiBoth.epi[1][0].n, epiBoth.epi[0][1].n, epiBoth.epi[0][0].n,
+        epiOut.epi[1][1].n == static_cast<uint32_t>(seeTiles) &&
+                epiOut.epi[1][0].n == static_cast<uint32_t>(tiles - seeTiles) &&
+                epiOut.epi[1][1].hist[2] == static_cast<uint32_t>(seeTiles) && epiOut.epi[0][1].n == 0 &&
+                epiOut.epi[0][0].n == 0 && epiBoth.epi[0][1].n + epiBoth.epi[0][0].n == static_cast<uint32_t>(tiles) &&
+                epiBoth.epi[1][1].n + epiBoth.epi[1][0].n == static_cast<uint32_t>(tiles)
+            ? "PASS"
+            : "CHECK");
+    std::printf("    %s\n", what);
+    check(std::string(what).find("-> PASS") != std::string::npos, what);
+
+    // The marker: the 3rd phase of the list draws three squares where um_marker says, in each eye; count 0 (the key 0)
+    // draws nothing; the measure leaves its rectangle out.
+    const int mw = 400, mh = 300;
+    int wrong[2] = {}, squares[2] = {};
+    bool drawnNone = true;
+    acmod::UmMarker mk[2];
+    for (int e = 0; e < 2; ++e) {
+        mk[e] = acmod::um_marker(e, mw, mh, 3, 35, 35);
+        ComPtr<ID3D11Texture2D> t;
+        ComPtr<ID3D11RenderTargetView> r;
+        if (!gpu.texture(mw, mh, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, rt, t) ||
+            FAILED(gpu.d->CreateRenderTargetView(t.Get(), nullptr, &r)))
+            continue;
+        const FLOAT grey[4] = {0.5f, 0.5f, 0.5f, 1};
+        gpu.c->ClearRenderTargetView(r.Get(), grey);
+        const bool drew = me.marker(gpu.c, r.Get(), mw, mh, mk[e], 1.0f);
+        drawnNone = drawnNone && !me.marker(gpu.c, r.Get(), mw, mh, acmod::um_marker(e, mw, mh, 0, 35, 35), 1.0f);
+        UINT rw = 0, rh = 0;
+        const std::vector<float> px = gpu.read<float>(t.Get(), 4, rw, rh);
+        if (!drew || px.size() != static_cast<size_t>(mw) * mh * 4) {
+            wrong[e] = -1;
+            continue;
+        }
+        const int midY = static_cast<int>(mk[e].y0 + mk[e].size / 2);
+        for (int y = 0; y < mh; ++y)
+            for (int x = 0; x < mw; ++x) {
+                const int at = acmod::um_marker_at(mk[e], x, y);
+                const float v = px[(static_cast<size_t>(y) * mw + x) * 4];
+                wrong[e] += std::fabs(v - (at == 0 ? 0.5f : at == 1 ? 0.0f : 1.0f)) > 1e-4f ? 1 : 0;
+                if (y == midY && at == 2 && acmod::um_marker_at(mk[e], x - 1, y) != 2) ++squares[e];
+            }
+    }
+    // the measure on a marked picture: with the marker's rectangle left out nothing foreign; the control without it
+    std::vector<float> marked = in;
+    const acmod::UmMarker em = acmod::um_marker(0, w, h, 3, 35, 35);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const int at = acmod::um_marker_at(em, x, y);
+            if (!at) continue;
+            float* q = &marked[(static_cast<size_t>(y) * w + x) * 4];
+            q[0] = q[1] = q[2] = at == 2 ? 400.0f : 0.0f;
+        }
+    ComPtr<ID3D11Texture2D> tm;
+    ComPtr<ID3D11ShaderResourceView> vm;
+    acmod::UmFrame excl, noExcl;
+    if (texture(marked, D3D11_BIND_SHADER_RESOURCE, tm, vm)) {
+        acmod::UmGeometry ge = eye;
+        for (int q = 0; q < 4; ++q) ge.exclude[q] = em.rect[q];
+        for (int pass = 0; pass < 2; ++pass) {
+            ID3D11Buffer* st =
+                m.measure(gpu.c, 0, vm.Get(), vi.Get(), pass ? eye : ge, org, nullptr, nullptr, org, 1.0f);
+            if (st) acmod::UpMeasureDraw::read(gpu.c, st, pass ? noExcl : excl, true);
+            if (st) st->Release();
+        }
+    }
+    std::snprintf(what, sizeof(what),
+                  "ac_cars_warp gate marker: phase 3 of the list: eye 0 %d squares at %.0f,%.0f, eye 1 %d at %.0f,%.0f "
+                  "(%.0f px each), pixels unlike the rule %d / %d; the key 0 draws nothing: %s; the measure with its "
+                  "rectangle left out: foreign %u (without: %u) -> %s",
+                  squares[0], mk[0].x0, mk[0].y0, squares[1], mk[1].x0, mk[1].y0, mk[0].size, wrong[0], wrong[1],
+                  drawnNone ? "yes" : "NO", excl.total(acmod::kUmFcS) + excl.total(acmod::kUmFlS),
+                  noExcl.total(acmod::kUmFcS) + noExcl.total(acmod::kUmFlS),
+                  squares[0] == 3 && squares[1] == 3 && wrong[0] == 0 && wrong[1] == 0 && drawnNone &&
+                          mk[0].x0 > mw / 2 && mk[1].x0 < mw / 2 &&
+                          excl.total(acmod::kUmFcS) + excl.total(acmod::kUmFlS) == 0 &&
+                          noExcl.total(acmod::kUmFcS) + noExcl.total(acmod::kUmFlS) > 0
+                      ? "PASS"
+                      : "CHECK");
+    std::printf("    %s\n", what);
+    check(std::string(what).find("-> PASS") != std::string::npos, what);
+}
+
 std::string line_from(const std::string& s, const char* t) {
     const size_t at = s.find(t);
     return at == std::string::npos ? std::string() : s.substr(at, s.find('\n', at) - at);
@@ -810,6 +1121,7 @@ void part_b(Adapter* a, const SqvfrHost&, ID3D11Device* device, ID3D11DeviceCont
             int& sceneFrame, bool& viewsMoved, UINT W, UINT H, const std::wstring& ini) {
     char what[900];
     measure_parity(gpu);
+    measure_0916(gpu);
     const auto session = [&](const std::vector<std::pair<const wchar_t*, const wchar_t*>>& keys, int frames,
                              const std::function<void(Game&, int)>& each) {
         for (const auto& kv : keys) WritePrivateProfileStringW(L"mod_ac", kv.first, kv.second, ini.c_str());

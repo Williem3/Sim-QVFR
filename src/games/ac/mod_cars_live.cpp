@@ -182,7 +182,7 @@ void W0::on_cars_draw(void* c, const SqvfrDrawCall* call) {
         carsDrawNo_ = 0;
         carsUncovered_ = 0;
         carsPassMs_ = 0;
-        carsNoVol_ = carsBodies_ = 0;
+        carsNoVol_ = carsBodies_ = carsModeSkips_ = 0;
     }
     const uint32_t drawNo = carsDrawNo_++;
     CarsDraw d;
@@ -273,10 +273,11 @@ void W0::on_cars_draw(void* c, const SqvfrDrawCall* call) {
                carsSlots_ < kCarsMaxVolumes && call->instances <= 1) {
         const CarsMeshInfo& m = it->second;
         const CarsModel* model = m.model && m.model <= carsK_.models.size() ? &carsK_.models[m.model - 1] : nullptr;
-        const bool wanted = model && !model->sharedWithOwn &&
-                            (m.kind == CarsMeshKind::Wheel
-                                 ? carsK_.mode() == CarsWheelMode::Parented || carsK_.mode() == CarsWheelMode::OwnGroups
-                                 : model->extents[0] > 0);
+        const bool modeOk = m.kind != CarsMeshKind::Wheel || carsK_.mode() == CarsWheelMode::Parented ||
+                            carsK_.mode() == CarsWheelMode::OwnGroups;
+        const bool wanted =
+            model && !model->sharedWithOwn && modeOk && (m.kind == CarsMeshKind::Wheel || model->extents[0] > 0);
+        carsModeSkips_ += model && !model->sharedWithOwn && !modeOk ? 1 : 0;  // (0.9.16: the summary's wheel mode)
         if (wanted) {
             ID3D11Buffer* cb = nullptr;
             context->VSGetConstantBuffers(carsK_.objectSlot, 1, &cb);
@@ -320,11 +321,13 @@ void W0::cars_live_scene_end() {
     }
     carsVs_ = CarsVolStats();
     carsVols_ = cars_volumes(carsRecs_, carsK_, carsVs_);
+    carsVs_.droppedMode += carsModeSkips_;  // (wheel draws not copied while the wheel mode isn't measured)
     carsVolsFrame_ = current_;
     carsUncoveredLast_ = carsUncovered_;
     ++carsT_.framesOn;
     carsT_.volumes.add(static_cast<uint32_t>(carsVols_.size()));
     carsT_.wheels.add(carsVs_.parented);
+    carsT_.wheelVolumes.add(carsVs_.wheels);
     carsT_.uncovered.add(carsUncovered_);
     {  // 0.9.15: cars drawn without a volume, from kCarsNoVolumeAfterS after the first model was found
         LARGE_INTEGER q, f;
@@ -377,6 +380,7 @@ void W0::cars_live_out(const SqvfrVectorsView& in, const SqvfrVectorsOut& out) {
 
 // The learning pair's copies back (never waited for): analysed, said.
 void W0::cars_live_read(ID3D11DeviceContext* context) {
+    const StallScope ss(stall_, "cars_live_read (a learning's read-back and analysis)");
     for (CarsFrameCopy& c : carsLCopy_) {
         if (c.done || current_ < c.frame + 2) continue;
         if (!c.staging) {
@@ -444,11 +448,14 @@ void W0::cars_live_learned(const CarsLearnOut& o, double analysisMs) {
     fgen_log(printf_string(
         "ac cars: learning %u (session %u, scene frames %llu/%llu): %u cars, %u models known (%u new), bodies %u "
         "(representative draws), wheels %u (radius %.3f m from %.1f m/s / %.1f rad/s, track %.2f m, wheelbase %.2f m, "
-        "the hub at most %.3f m off a wheel node's origin; %u spinning parts not taken as wheels, %u off the other "
-        "hubs' "
-        "height), far models %u, near cars %u (%u with a box from their hubs), far cars %u, contiguous %s (%u of %u "
+        "the hub at most %.3f m off a wheel node's origin; %u spinning parts not taken as wheels (why: no travel %u, "
+        "spin past %.1f rad unresolved %u, the body not level %u, the axle up %u, the hub at the centre line %u, the "
+        "radius out of range %u), %u off the other hubs' height; taken %u with the spin read directly, %u unwrapped "
+        "from the rolling sense), far models %u, near cars %u (%u with a box from their hubs), far cars %u, contiguous "
+        "%s (%u of %u "
         "cars' draws together, wheels after the body %u, before %u, mixed %u; wheel meshes all different on %u of %u "
-        "cars); models complete %u of %u, bodies with mesh bounds %u, with hub boxes %u, without a volume %u; wheels "
+        "cars; cars whose wheels only their known wheel meshes showed %u); models complete %u of %u, bodies with mesh "
+        "bounds %u, with hub boxes %u, without a volume %u; wheels "
         "by "
         "spin %u, by shape %u; ordinal agreement %.1f%% (%llu of %llu wheel draws on the k-th body of their model; "
         "session %.1f%%, logged only); world up +y (the camera's up %s from it, the hubs' planes %s); models drawn by "
@@ -459,13 +466,15 @@ void W0::cars_live_learned(const CarsLearnOut& o, double analysisMs) {
         "(recording %.1f ms over its two frames, the analysis %.1f ms at frame %llu)%s%s",
         k.learnings, sessions_, u(carsLScene_[0]), u(carsLScene_[1]), o.cars, o.modelsKnown, o.modelsNew, o.bodies,
         o.wheels, o.radiusSum / rN, o.speedSum / rN, o.rateSum / rN, o.boxN ? o.trackSum / o.boxN : 0.0,
-        o.boxN ? o.baseSum / o.boxN : 0.0, o.hubOffsetMax, o.wheelsRejected, o.wheelsOffHeight, o.farModels, o.nearCars,
-        o.boxedCars, o.farCars,
+        o.boxN ? o.baseSum / o.boxN : 0.0, o.hubOffsetMax, o.wheelsRejected, o.rejNoTravel, kCarsSpinMaxRad, o.rejFast,
+        o.rejNotLevel, o.rejAxleUp, o.rejCentre, o.rejRadius, o.wheelsOffHeight, o.wheelsDirect, o.wheelsUnwrapped,
+        o.farModels, o.nearCars, o.boxedCars, o.farCars,
         o.checkedCars ? (o.interleaved == 0 && o.sideMixed == 0 ? "yes" : "no") : "not measured (no car with wheels)",
         o.contiguousCars, o.checkedCars, o.sideAfter, o.sideBefore, o.sideMixed, o.wheelCarsUnique, o.wheelCars,
-        o.modelsComplete, o.modelsKnown, o.withMeshes, o.withHubs, o.withoutVolume, o.bySpin, o.byShape,
-        o.ordAll ? 100.0 * static_cast<double>(o.ordAgree) / static_cast<double>(o.ordAll) : 0.0, u(o.ordAgree),
-        u(o.ordAll), k.ordAll ? 100.0 * static_cast<double>(k.ordAgree) / static_cast<double>(k.ordAll) : 0.0,
+        o.shapeWheelCars, o.modelsComplete, o.modelsKnown, o.withMeshes, o.withHubs, o.withoutVolume, o.bySpin,
+        o.byShape, o.ordAll ? 100.0 * static_cast<double>(o.ordAgree) / static_cast<double>(o.ordAll) : 0.0,
+        u(o.ordAgree), u(o.ordAll),
+        k.ordAll ? 100.0 * static_cast<double>(k.ordAgree) / static_cast<double>(k.ordAll) : 0.0,
         o.camUpDeg >= 0 ? printf_string("%.1f deg", o.camUpDeg).c_str() : "not read",
         o.hubPlaneDeg >= 0 ? printf_string("%.1f deg (median)", o.hubPlaneDeg).c_str() : "not measured",
         o.sharedWithOwn, u(o.ruleValues), u(o.ruleOther), u(o.otherDraws), u(o.ruleStatic), o.slot, u(o.cls[0]),
@@ -542,6 +551,7 @@ void W0::cars_models_said() {
 
 // 0.9.15: the pass is over: the chosen candidates' buffers copied to staging (read back later), the game's let go.
 void W0::cars_bounds_scene_end(ID3D11DeviceContext* context) {
+    const StallScope ss(stall_, "cars_bounds_scene_end (the bounds reader's copies)");
     if (carsBCands_.empty()) {
         if ((carsLearn_ == 1 || carsLearn_ == 2 || carsFrame_ || quiet_) && carsLive_) ++carsT_.boundsSkippedFrames;
         return;
@@ -634,6 +644,7 @@ void W0::cars_bounds_scene_end(ID3D11DeviceContext* context) {
 
 // The batches back (two frames on at the least, never waited for): each mesh's bounds, then the models again.
 void W0::cars_bounds_read(ID3D11DeviceContext* context) {
+    const StallScope ss(stall_, "cars_bounds_read (the bounds reader's maps)");
     bool any = false;
     const int64_t t0 = qpc_now();
     for (auto it = carsBBatches_.begin(); it != carsBBatches_.end();) {

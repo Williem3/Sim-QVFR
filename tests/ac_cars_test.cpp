@@ -507,6 +507,9 @@ M3 rot(int a, double ang) {
 }
 // A car of `m` at world x along world z by `travel`; `spins`: which wheels spin (bit i: wheel i; the others locked);
 // `disc`, `steer`: a brake disc node at wheel 0's hub (spinning with it), a steering wheel node in the cabin.
+// 0.9.16: the spin's sense and the pair's step and frame time (the fixtures above roll backwards: 0.9.14's rule reads
+// them; spinSign 0 picks the sense a rolling wheel has: about up x travel).
+double gSpinSign = -1, gStep = 0.3333, gDt = 1.0 / 90;
 void car2(Frame& f, const Model2& m, double x, double z, double travel, unsigned spins, bool disc = false,
           bool steer = false) {
     CarsAff body;
@@ -516,7 +519,15 @@ void car2(Frame& f, const Model2& m, double x, double z, double travel, unsigned
     draw(f, m.body + 1, 5000, body, true);
     draw(f, m.body + 2, 1200, body, true);
     for (int i = 0; i < 4; ++i) {
-        const double ang = (spins >> i) & 1 ? -travel / m.radius : 0.0;
+        // (rolling: the body's up x forward in its own space, the travel along world z = the body's fwd axis)
+        double roll = gSpinSign;
+        if (roll == 0) {
+            double u[3] = {}, v[3] = {};
+            u[m.up] = 1, v[m.fwd] = 1;
+            const double c[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+            roll = c[m.across];
+        }
+        const double ang = (spins >> i) & 1 ? roll * travel / m.radius : 0.0;
         const CarsAff hub = aff(rot(m.across, ang), m.hubs[i][0], m.hubs[i][1], m.hubs[i][2]);
         const CarsAff w = cars_aff_mul(body, hub);
         draw(f, m.rim[i], 3000, w, true);
@@ -539,7 +550,7 @@ CarsPairIn pair2(const std::vector<std::pair<Model2, unsigned>>& cars, bool disc
         draw(fr[t], 401, 9000, aff(ry(0.3), 0, 0, 0), false);
         draw(fr[t], 500, 40000, aff(ry(0), 0, 0.3, 0.5 + 0.2 * t), false);
         for (size_t c = 0; c < cars.size(); ++c)
-            car2(fr[t], cars[c].first, -6.0 + 6.0 * static_cast<double>(c), 12, 5 + 0.3333 * t, cars[c].second,
+            car2(fr[t], cars[c].first, -6.0 + 6.0 * static_cast<double>(c), 12, 5 + gStep * t, cars[c].second,
                  disc && c == 0, steer && c == 0);
     }
     CarsPairIn in;
@@ -552,7 +563,7 @@ CarsPairIn pair2(const std::vector<std::pair<Model2, unsigned>>& cars, bool disc
     in.camOk = true;
     in.camUpB[1] = 1;
     in.camUpOk = true;
-    in.dt = 1.0 / 90;
+    in.dt = gDt;
     return in;
 }
 uint64_t mesh_key(uintptr_t vb, uint32_t count) {
@@ -753,6 +764,106 @@ void wheels_merge_and_shape() {
     }
 }
 
+// 0.9.16: the race at speed. Cars at 45 m/s seen 30 frames a second: a 0.33 m wheel turns 4.55 rad a frame, read as
+// 1.74 rad the other way (aliased); its bounds not read yet. Every wheel is taken by spin at this first learning with the
+// speed-over-spin radius; the control (0.9.14's and 0.9.15's rule) takes none, each refused for its reason.
+void fast_spin() {
+    char what[900];
+    const Model2 y = model_y(9000), z = model_z(9500);
+    gSpinSign = 0, gStep = 1.5, gDt = 1.0 / 30;
+    const CarsPairIn in = pair2({{y, 15u}, {z, 15u}});
+    gSpinSign = -1, gStep = 0.3333, gDt = 1.0 / 90;
+    CarsKnowledge k, before;
+    before.spinAsBefore = true;
+    const CarsLearnOut o = cars_learn(in, k), c = cars_learn(in, before);
+    const CarsModel *my = model_of(k, y.body), *mz = model_of(k, z.body);
+    const CarsMeshInfo *wy = info(k, y.rim[0], 3000), *wz = info(k, z.rim[0], 3000);
+    bool noBounds = true;
+    for (int i = 0; i < 4; ++i)
+        noBounds = noBounds && info(k, y.rim[i], 3000) && info(k, y.rim[i], 3000)->bounds != CarsBoundsState::Ok;
+    std::snprintf(
+        what, sizeof(what),
+        "ac_cars gate wheels-at-speed: wheels=%u unwrapped=%u direct=%u not_taken=%u by_spin=%u/%u radius=%.3f "
+        "%.3f (0.33) bounds_read=%s mode_wheels=%s -> %s",
+        o.wheels, o.wheelsUnwrapped, o.wheelsDirect, o.wheelsRejected, my ? my->bySpin : 0, mz ? mz->bySpin : 0,
+        wy ? wy->radius : 0, wz ? wz->radius : 0, noBounds ? "none" : "SOME",
+        k.mode() == CarsWheelMode::Parented ? "parented" : "not open",
+        o.wheels == 8 && o.wheelsUnwrapped == 8 && o.wheelsRejected == 0 && my && mz && my->bySpin == 4 &&
+                mz->bySpin == 4 && wy && wz && close_to(wy->radius, 0.33, 2e-3) && close_to(wz->radius, 0.33, 2e-3) &&
+                noBounds && k.mode() == CarsWheelMode::Parented
+            ? "PASS"
+            : "CHECK");
+    std::printf("    %s\n", what);
+    check(std::string(what).find("-> PASS") != std::string::npos, what);
+    std::snprintf(what, sizeof(what),
+                  "ac_cars gate wheels-at-speed control: the spin read as before: wheels=%u not_taken=%u (spin past "
+                  "%.1f rad %u, radius out of range %u) -> %s",
+                  c.wheels, c.wheelsRejected, kCarsSpinMaxRad, c.rejFast, c.rejRadius,
+                  c.wheels == 0 && c.wheelsRejected == 8 && c.rejFast + c.rejRadius == 8 ? "FAIL as it must" : "CHECK");
+    std::printf("    %s\n", what);
+    check(c.wheels == 0 && c.wheelsRejected == 8 && c.rejFast + c.rejRadius == 8, what);
+    // the pure pick: aliased forward roll unwrapped; a sense against the roll read as 0.9.14 did; slow and unclear alike
+    const CarsSpinPick a = cars_spin_pick(2 * 3.141592653589793 - 4.5454, -1, 1.5),
+                       slow = cars_spin_pick(1.0101, 1, 0.3333), unclear = cars_spin_pick(1.0101, 0.1, 0.3333),
+                       fast = cars_spin_pick(2.5, 0.1, 1.5);
+    std::snprintf(
+        what, sizeof(what),
+        "cars_spin_pick: aliased %d %.3f rad r %.3f (turns %d); slow %d r %.3f unwrapped %d; unclear %d r %.3f "
+        "unwrapped %d; fast and unclear %d (why %d)",
+        a.ok, a.angle, a.radius, a.turns, slow.ok, slow.radius, slow.unwrapped, unclear.ok, unclear.radius,
+        unclear.unwrapped, fast.ok, static_cast<int>(fast.why));
+    check(a.ok && a.unwrapped && close_to(a.radius, 0.33, 1e-3) && slow.ok && slow.unwrapped &&
+              close_to(slow.radius, 0.33, 1e-3) && unclear.ok && !unclear.unwrapped &&
+              close_to(unclear.radius, 0.33, 1e-3) && !fast.ok && fast.why == CarsSpinWhy::Fast,
+          what);
+}
+
+// 0.9.16: wheels found by shape alone (no learning saw them spin) are handed: the next learning sees where the known wheel
+// meshes are drawn, the contiguity is measured and the wheel mode opens. The control: before it, none is handed.
+void shape_wheels_handed() {
+    char what[600];
+    const Model2 m = model_y(9800);
+    CarsKnowledge k;
+    cars_learn(pair2({{m, 0u}}), k);  // (every wheel locked: none by spin)
+    set_bounds(k, mesh_key(m.body, 30000), body_bounds(m, -2.4, 2.3, -0.31, 1.35));
+    set_bounds(k, mesh_key(m.body + 1, 5000), body_bounds(m, -2.4, 2.3, -0.31, 1.35));
+    for (int i = 0; i < 4; ++i) {
+        set_bounds(k, mesh_key(m.rim[i], 3000), tyre_bounds(m, 0.46, 0.2));
+        set_bounds(k, mesh_key(m.tyre[i], 2000), tyre_bounds(m, 0.66, 0.25));
+    }
+    for (CarsModel& cm : k.models) cars_model_refresh(k, cm);
+    std::vector<CarsRec> recs;
+    {
+        CarsRec r;
+        r.mesh = mesh_key(m.body, 30000);
+        recs.push_back(r);
+        for (int i = 0; i < 4; ++i) {
+            r.wheel = true;
+            r.mesh = mesh_key(m.rim[i], 3000);
+            r.slot = static_cast<uint32_t>(1 + i);
+            r.draw = static_cast<uint32_t>(3 + 2 * i);
+            recs.push_back(r);
+        }
+    }
+    CarsVolStats sb, sa;
+    const size_t volsBefore = cars_volumes(recs, k, sb).size();
+    const CarsModel* cm = model_of(k, m.body);
+    const uint32_t shape = cm ? cm->byShape : 0;
+    const CarsLearnOut o = cars_learn(pair2({{m, 0u}}), k);
+    const size_t volsAfter = cars_volumes(recs, k, sa).size();
+    std::snprintf(what, sizeof(what),
+                  "ac_cars gate shape-wheels: by_shape=%u learning_cars_by_known_meshes=%u checked=%u mode=%s "
+                  "wheel_volumes=%u parented=%u (before the learning: %u wheel volumes, mode %s) -> %s",
+                  shape, o.shapeWheelCars, o.checkedCars, cars_wheel_mode_name(k.mode()), sa.wheels, sa.parented,
+                  sb.wheels, sb.wheels ? "open" : "not measured",
+                  shape == 4 && o.shapeWheelCars == 1 && o.checkedCars == 1 && sa.wheels == 4 && sa.parented == 4 &&
+                          sb.wheels == 0 && volsAfter == 5 && volsBefore == 1
+                      ? "PASS"
+                      : "CHECK");
+    std::printf("    %s\n", what);
+    check(std::string(what).find("-> PASS") != std::string::npos, what);
+}
+
 void reader_budget() {
     std::vector<CarsBoundsCand> c;
     for (int i = 0; i < 12; ++i) {
@@ -811,6 +922,7 @@ void gate() {
     for (int f = 0; f < 10; ++f) {
         t.volumes.add(22);
         t.wheels.add(16);
+        t.wheelVolumes.add(16);
         t.uncovered.add(1);
     }
     t.lateCalls = 10;
@@ -824,7 +936,7 @@ void gate() {
     const std::string l = cars_gate_objects(k, t, f, pass), c = cars_gate_objects_control(k, t, f, control);
     std::printf("    %s\n    %s\n", l.c_str(), c.c_str());
     check(pass && control &&
-              l.find("ac gate fg-objects: models=3 cars_seen=6 volumes=22 paired=90.9 wheels=16 "
+              l.find("ac gate fg-objects: models=3 cars_seen=6 volumes=22 paired=90.9 wheels=16 wheel_volumes=16 "
                      "object_fit=85.0 world_fit_there=15.0 object_judged=400 contiguous=yes "
                      "uncovered=1 complete=0/3 no_volume=0 -> PASS") == 0,
           ("fg-objects: PASS, its control FAIL as it must: " + l).c_str());
@@ -888,6 +1000,8 @@ int SIM_QVFR_TEST_MAIN() {
     trigger();
     conventions();
     wheels_merge_and_shape();
+    fast_spin();
+    shape_wheels_handed();
     reader_budget();
     ordinal();
     gate();
