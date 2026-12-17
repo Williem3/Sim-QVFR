@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1074,30 +1075,52 @@ inline FocusPlace focus_place(const Geometry& g, int e) {
 // queue, exactly: an explicit barrier's state survives ExecuteCommandLists on a texture (rooms are; a promoted state
 // decays back to the COMMON it came from, so it leaves the book right).
 struct StateBook {
-    using Key = std::pair<const void*, uint32_t>;
-    std::map<Key, uint32_t> s;
-    // `end`: a list's end states as ListState::states holds them, already resolved in barrier order (an
-    // all-subresources barrier erases the per-subresource entries before it; a later per-subresource one overrides
-    // it). So its all-subresources entries go first (each replacing every entry of that resource), then the
-    // per-subresource ones (a map orders UINT32_MAX last, so key order would let the all-entry wipe them).
+    // By resource: the state an all-subresources barrier left (`hasAll`), then the per-subresource ones after it.
+    // Updated in place (no allocation once a resource is known): the game submits hundreds of barriers a frame.
+    struct Entry {
+        bool hasAll = false;
+        uint32_t all = 0;
+        std::vector<std::pair<uint32_t, uint32_t>> subs;  // (subresource, state)
+    };
+    std::unordered_map<const void*, Entry> s;
+    // `end`: a list's end states as ListState::states holds them (a map by resource, then subresource, the
+    // all-subresources key UINT32_MAX last), already resolved in barrier order: an all-subresources barrier erased the
+    // per-subresource entries before it, so it applies first (replacing every entry of that resource) and the
+    // per-subresource ones after it.
     template <typename Map>
     void apply(const Map& end) {
-        for (const auto& [key, state] : end)
-            if (key.second == UINT32_MAX) {
-                const void* r = key.first;
-                s.erase(s.lower_bound({r, 0}), s.upper_bound({r, UINT32_MAX}));
-                s[{r, UINT32_MAX}] = static_cast<uint32_t>(state);
+        for (auto it = end.begin(); it != end.end();) {
+            const void* r = it->first.first;
+            auto last = it;
+            while (last != end.end() && last->first.first == r) ++last;
+            Entry& e = s[r];
+            auto back = std::prev(last);
+            if (back->first.second == UINT32_MAX) {
+                e.hasAll = true;
+                e.all = static_cast<uint32_t>(back->second);
+                e.subs.clear();
             }
-        for (const auto& [key, state] : end)
-            if (key.second != UINT32_MAX)
-                s[{key.first, static_cast<uint32_t>(key.second)}] = static_cast<uint32_t>(state);
+            for (auto k = it; k != last; ++k) {
+                if (k->first.second == UINT32_MAX) continue;
+                const uint32_t sub = static_cast<uint32_t>(k->first.second), st = static_cast<uint32_t>(k->second);
+                auto f = std::find_if(e.subs.begin(), e.subs.end(), [&](const auto& x) { return x.first == sub; });
+                if (f != e.subs.end())
+                    f->second = st;
+                else
+                    e.subs.emplace_back(sub, st);
+            }
+            it = last;
+        }
     }
     bool get(const void* r, uint32_t sub, uint32_t& out) const {
-        if (const auto it = s.find({r, sub}); it != s.end()) return out = it->second, true;
-        if (const auto all = s.find({r, UINT32_MAX}); all != s.end()) return out = all->second, true;
+        const auto it = s.find(r);
+        if (it == s.end()) return false;
+        for (const auto& x : it->second.subs)
+            if (x.first == sub) return out = x.second, true;
+        if (it->second.hasAll) return out = it->second.all, true;
         return false;
     }
-    void forget(const void* r) { s.erase(s.lower_bound({r, 0}), s.upper_bound({r, UINT32_MAX})); }
+    void forget(const void* r) { s.erase(r); }
 };
 
 // A state taken from a queue's book is used only when it is still the resource's state where our work runs (focus_aa's

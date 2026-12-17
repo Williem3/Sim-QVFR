@@ -281,7 +281,8 @@ void graph_wrote(const void* out, const void* in) {
     ReleaseSRWLockExclusive(&graphLock);
 }
 struct ListState;
-void note_room_write_in_list(ListState* list, ID3D12Resource* r);  // (focus_aa: `list` wrote it; below)
+void note_room_write_in_list(ListState* list, ID3D12Resource* r, bool both, const void* writer,
+                             const char* why);                     // (focus_aa: `list` wrote it; below)
 void note_any_write(ListState& s, ID3D12Resource* r);              // (focus_aa: any texture it wrote; below)
 void note_plain_targets(ListState& s);
 // A write into a room texture by `list` (the one recording it): both slices, or slice 0 only (its writer and why, and
@@ -289,7 +290,7 @@ void note_plain_targets(ListState& s);
 void note_write(ListState* list, ID3D12Resource* r, bool both, const void* writer = nullptr, const char* why = nullptr,
                 ID3D12Resource* from = nullptr) {
     if (!r || !(opts.stages & kStagePost) || !room_of(r)) return;
-    note_room_write_in_list(list, r);
+    note_room_write_in_list(list, r, both, writer, why);
     if (from) graph_wrote(r, from);
     Room fr{};
     const bool fromRoom = from && room_of(from, &fr);
@@ -2632,6 +2633,13 @@ struct ListState {
         INT baseVertex = 0;
     } lastDraw;
     std::vector<ID3D12Resource*> roomWrites;  // room textures this list wrote, in order (note_write)
+    struct RoomWriteInfo {                    // ... each one's writer (a pipeline, or null), why, slices, repeats
+        const void* writer = nullptr;
+        const char* why = nullptr;
+        bool both = false;
+        uint32_t n = 1;
+    };
+    std::vector<RoomWriteInfo> roomWriteInfo;
     bool roomWritesFull = false;              // ... more than it holds: its focus work refused
     bool allWritesFull = false;               // allWrites past what it holds: later writes not all seen
     std::vector<ID3D12Resource*> allWrites;  // textures it wrote by copies, resolves and draws (the final pass's reads)
@@ -2718,11 +2726,16 @@ void note_any_write(ListState& s, ID3D12Resource* r) {  // (focus_aa: a texture 
 void note_plain_targets(ListState& s) {  // (a draw into the bound targets that aren't rooms)
     for (uint32_t i = 0; i < s.plainTargetsN; ++i) note_any_write(s, s.plainTargets[i]);
 }
-void note_room_write_in_list(ListState* list, ID3D12Resource* r) {
+void note_room_write_in_list(ListState* list, ID3D12Resource* r, bool both, const void* writer, const char* why) {
     if (list) note_any_write(*list, r);
     if (!list || ownCalls || !aa_auto()) return;
     std::vector<ID3D12Resource*>& w = list->roomWrites;
-    if (!w.empty() && w.back() == r) return;
+    if (!w.empty() && w.back() == r) {
+        ListState::RoomWriteInfo& i = list->roomWriteInfo.back();
+        ++i.n;
+        i.both = i.both || both;
+        return;
+    }
     if (w.size() >= 4096) {
         if (!list->roomWritesFull && say(kSayFocusAaWritesFull, 2))
             log_line("d3d12 multiview: focus aa: a list wrote room textures over 4096 times: its focus work refused");
@@ -2730,10 +2743,19 @@ void note_room_write_in_list(ListState* list, ID3D12Resource* r) {
         return;
     }
     w.push_back(r);
+    list->roomWriteInfo.push_back({writer, why, both, 1});
 }
 
+thread_local List* recentList[8] = {};
+thread_local ListState* recentState[8] = {};
 ListState& state_of(List* l) {
     if (l == lastList && lastState) return *lastState;
+    const size_t way = (reinterpret_cast<uintptr_t>(l) >> 6) & 7;  // (lists recorded in turn on one thread)
+    if (recentList[way] == l && recentState[way]) {
+        lastList = l;
+        lastState = recentState[way];
+        return *lastState;
+    }
     AcquireSRWLockShared(&listLock);
     auto it = lists.find(l);
     ListState* s = it != lists.end() ? it->second.get() : nullptr;
@@ -2747,6 +2769,8 @@ ListState& state_of(List* l) {
     }
     lastList = l;
     lastState = s;
+    recentList[way] = l;
+    recentState[way] = s;
     return *s;
 }
 // The draws into the bound room targets since the last flush: written on both slices (the focus views drawn with
@@ -3572,13 +3596,25 @@ void STDMETHODCALLTYPE gfxUavHook(List* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS
 std::atomic<uint64_t> aaStateCalls{0}, aaStateTicks{0};
 // One call in 64 timed and counted (x64): the clock itself costs more than the hooks it measures.
 thread_local uint32_t aaStateN = 0;
+int64_t clock_pair_cost() {  // (one pair of clock reads, measured once: taken out of each timed call)
+    static const int64_t cost = [] {
+        int64_t best = INT64_MAX;
+        for (int i = 0; i < 64; ++i) {
+            const int64_t a = ticks();
+            best = std::min(best, ticks() - a);
+        }
+        return best;
+    }();
+    return cost;
+}
 struct AaStateClock {
     bool timed = (++aaStateN & 63) == 0;
     int64_t t0 = timed ? ticks() : 0;
     ~AaStateClock() {
         if (!timed) return;
+        const int64_t t = std::max<int64_t>(0, ticks() - t0 - clock_pair_cost());
         aaStateCalls.fetch_add(64, std::memory_order_relaxed);
-        aaStateTicks.fetch_add(static_cast<uint64_t>(ticks() - t0) * 64, std::memory_order_relaxed);
+        aaStateTicks.fetch_add(static_cast<uint64_t>(t) * 64, std::memory_order_relaxed);
     }
 };
 Const1Fn gfxConst1Original;
@@ -5876,6 +5912,7 @@ struct AaJob {
     bool submitted = false;
     uint64_t submitSeq = 0;                     // the submission its list was in (aaSubmitSeq)
     std::vector<ID3D12Resource*> writtenAfter;  // rooms its list wrote after the trigger
+    std::vector<ListState::RoomWriteInfo> writtenAfterInfo;  // ... by what
 };
 std::mutex aaJobLock;
 std::vector<AaJob> aaJobs;  // under aaJobLock
@@ -8715,8 +8752,13 @@ void note_submitted_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const
                     j.submitted = true;
                     j.submitSeq = seqs[i];
                     const std::vector<ID3D12Resource*>& w = st[i]->roomWrites;
-                    if (j.writeMark < w.size())
+                    if (j.writeMark < w.size()) {
                         j.writtenAfter.assign(w.begin() + static_cast<std::ptrdiff_t>(j.writeMark), w.end());
+                        const auto& info = st[i]->roomWriteInfo;
+                        if (j.writeMark < info.size())
+                            j.writtenAfterInfo.assign(info.begin() + static_cast<std::ptrdiff_t>(j.writeMark),
+                                                      info.end());
+                    }
                 }
         for (FinalCapture& f : aaFinals)
             for (UINT i = 0; i < n; ++i)
@@ -8731,7 +8773,9 @@ void note_submitted_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const
             continue;
         }
         book.apply(st[i]->states);
-        for (const auto& e : st[i]->states) roomLastQueue[e.first.first] = q;
+        const void* prev = nullptr;
+        for (const auto& e : st[i]->states)
+            if (e.first.first != prev) roomLastQueue[prev = e.first.first] = q;
         for (ID3D12Resource* w : st[i]->roomWrites) roomWriteSeq[w] = seqs[i];
     }
     ReleaseSRWLockExclusive(&closedLock);
@@ -8902,6 +8946,62 @@ bool deferred_read_state(ID3D12Resource* r, D3D12_RESOURCE_STATES& out, const ch
     return true;
 }
 
+// Once per room (up to 8): what wrote a room focus_aa's work uses after its trigger, in the trigger's list and in
+// later submissions, so a run tells what the focus AA's input holds at the end of the submission.
+void say_written_after(const AaJob& j, const std::unordered_map<const void*, uint64_t>& seqOf) {
+    static std::mutex lock;
+    static std::vector<const void*> named;
+    const ID3D12Resource* const used[4] = {j.in[0], j.in[1], j.in[2], j.target};
+    const char* const role[4] = {"colour", "depth", "motion", "hand-back target"};
+    for (int u = 0; u < 4; ++u) {
+        if (!used[u]) continue;
+        uint32_t writes = 0, intoSlice1 = 0;
+        std::string writers;
+        int listed = 0;
+        for (size_t i = 0; i < j.writtenAfter.size(); ++i) {
+            if (j.writtenAfter[i] != used[u]) continue;
+            const ListState::RoomWriteInfo w =
+                i < j.writtenAfterInfo.size() ? j.writtenAfterInfo[i] : ListState::RoomWriteInfo{};
+            writes += w.n;
+            if (w.both) intoSlice1 += w.n;
+            if (listed < 4) {
+                char t[200];
+                if (w.writer) {
+                    std::pair<uint64_t, uint64_t> h{};
+                    AcquireSRWLockShared(&vsHashLock);
+                    if (const auto it = vsHashes.find(static_cast<ID3D12PipelineState*>(const_cast<void*>(w.writer)));
+                        it != vsHashes.end())
+                        h = it->second;
+                    ReleaseSRWLockShared(&vsHashLock);
+                    std::snprintf(t, sizeof(t), "%sa draw by pipeline %p (vs %016llx ps %016llx) x%u (%s)",
+                                  listed ? ", " : "", w.writer, static_cast<unsigned long long>(h.first),
+                                  static_cast<unsigned long long>(h.second), w.n,
+                                  w.both ? "both slices" : "slice 0 only");
+                } else
+                    std::snprintf(t, sizeof(t), "%s%s x%u (%s)", listed ? ", " : "", w.why ? w.why : "a copy or clear",
+                                  w.n, w.both ? "both slices" : "slice 0 only");
+                writers += t;
+                ++listed;
+            }
+        }
+        const auto seq = seqOf.find(used[u]);
+        const bool later = seq != seqOf.end() && seq->second > j.submitSeq;
+        if (!writes && !later) continue;
+        {
+            std::lock_guard<std::mutex> hold(lock);
+            if (named.size() >= 8 || std::find(named.begin(), named.end(), used[u]) != named.end()) continue;
+            named.push_back(used[u]);
+        }
+        const D3D12_RESOURCE_DESC d = real_desc(const_cast<ID3D12Resource*>(used[u]));
+        logf(
+            "d3d12 multiview: focus aa: deferred: eye %d's %s room %p (%llux%u fmt %d) written after its trigger: %u "
+            "write(s) in the trigger's list after it, %u into slice 1 (what the focus AA reads)%s%s; %s; the focus "
+            "AA takes its contents at the end of the submission",
+            j.eye, role[u], static_cast<const void*>(used[u]), static_cast<unsigned long long>(d.Width), d.Height,
+            static_cast<int>(d.Format), writes, intoSlice1, writes ? ": " : "", writers.c_str(),
+            later ? "a later submission wrote it too" : "no later submission wrote it");
+    }
+}
 std::atomic<uint64_t> aaDeferredTicks{0};  // our time on the submitting thread (the book, our list, NGX)
 std::atomic<uint64_t> aaBookTicks{0};      // ... of it, the book and the checks before anything is recorded
 uint64_t aaDeferredTicksNow() {
@@ -9030,9 +9130,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     for (const void* res : need) {
         if (!res) continue;
         if (bookIt != queueBooks.end())
-            for (auto e = bookIt->second.s.lower_bound({res, 0}); e != bookIt->second.s.end() && e->first.first == res;
-                 ++e)
-                book.s.insert(*e);
+            if (const auto e = bookIt->second.s.find(res); e != bookIt->second.s.end()) book.s[res] = e->second;
         if (const auto it = roomLastQueue.find(res); it != roomLastQueue.end()) lastQueue[res] = it->second;
         if (const auto it = roomWriteSeq.find(res); it != roomWriteSeq.end()) seqOf[res] = it->second;
     }
@@ -9100,19 +9198,10 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             aa_count("deferred: queued more than a frame before the final pass");
             continue;
         }
-        // (a room it reads or writes written again after its trigger, by its own list or a list submitted later:
-        // what it would read isn't what the trigger saw)
-        const ID3D12Resource* const used[4] = {j.in[0], j.in[1], j.in[2], j.target};
-        bool rewritten = false;
-        for (const ID3D12Resource* u : used) {
-            rewritten = rewritten || std::find(j.writtenAfter.begin(), j.writtenAfter.end(), u) != j.writtenAfter.end();
-            if (const auto it = seqOf.find(u); it != seqOf.end() && it->second > j.submitSeq) rewritten = true;
-        }
-        if (rewritten) {
-            aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
-            aa_count("deferred: a room it needs was written again after its trigger");
-            continue;
-        }
+        // Our list runs after the game's whole submission and the final pass we draw again reads its rooms as they
+        // are then: the focus AA takes the same end-of-submission contents. A room written after the trigger is
+        // named once (what wrote it, which slices), not refused.
+        say_written_after(j, seqOf);
         if (std::find(f.reads.begin(), f.reads.end(), j.target) == f.reads.end()) {
             aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
             aa_count("deferred: its hand-back target isn't read by the final pass (the AA would never be seen)");

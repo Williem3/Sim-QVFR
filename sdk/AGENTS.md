@@ -489,10 +489,13 @@ pass and switches them in. What each side does:
   the frame's focus AA dropped): a list the core didn't follow, another queue's last move, a simultaneous-access
   texture, COMMON (a copy may have promoted it to a write state no barrier shows), a state never known (the refusal
   line names the texture: pointer, root parameter and slot, size, format, debug name, the state it was made in), a
-  room written again after its trigger, a hand-back target the final pass doesn't read, a texture the final
+  room the focus AA needs whose end state isn't exact, a hand-back target the final pass doesn't read, a texture the final
   pass reads written again later in the submission (by a copy, resolve, clear, UAV clear or draw), a descriptor it
   reads rewritten after recording, a root UAV, a predicated draw, a shading-rate image, a capture frames old or of a
-  list reset before it was submitted. The reads are checked first: a refused frame runs none of its focus AA. Work
+  list reset before it was submitted. The reads are checked first: a refused frame runs none of its focus AA. The focus AA takes its rooms as they are at the end of the
+  submission (what the final pass drawn again reads); a room written after the trigger is named once (`focus aa:
+  deferred: eye E's <role> room ... written after its trigger: N write(s) in the trigger's list after it, M into slice
+  1 ...: <writers>; ...`), not refused. Work
   queued more than a frame before the final pass is dropped. On one queue the core's book update, the game's call and
   its own list are one step (two threads submitting wait in turn). The capture's pipeline, root signature, heaps and
   textures are held until our list's fence passed. Your upscaler is called with that list; `in->gameList` (appended

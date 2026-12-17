@@ -1080,6 +1080,20 @@ void state_book_checks() {
         "initial_state=%d -> %s\n",
         okAllThenSub ? 1 : 0, okSubThenAll ? 1 : 0, unknown ? 1 : 0, forgot ? 1 : 0, refusals ? 1 : 0, initial ? 1 : 0,
         pass ? "PASS" : "CHECK (see the FAIL line)");
+    {  // the book's cost: a list's end states for 300 textures (all-subresources barriers) applied to a warm book
+        static int fake[300];
+        std::map<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES> end;
+        for (int& x : fake)
+            end[{reinterpret_cast<ID3D12Resource*>(&x), UINT_MAX}] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        mv::StateBook warm;
+        warm.apply(end);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int k = 0; k < 2000; ++k) warm.apply(end);
+        const double us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 2000;
+        std::printf("d3d12 multiview gate state book cost: %.2f us to apply a list's 300 end states -> %s\n", us,
+                    us < 20 ? "PASS" : "CHECK");
+    }
     std::printf("d3d12 multiview gate state book control: a texture made in COMMON and never moved, refused=%d -> %s\n",
                 initialCommon ? 1 : 0, initialCommon ? "FAIL as it must" : "CHECK (COMMON taken as exact)");
     std::printf(
@@ -4332,6 +4346,9 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                 ID3D12Resource* extra = nullptr;  // (a control's texture in slot 102, moved by B when `extraMove`)
                 bool extraMove = false;
                 ID3D12Resource* jobTarget[2] = {colour.Get(), colour.Get()};  // (the jobs' hand-back targets)
+                ID3D12Resource* writeAfter = nullptr;  // (a texture A copies into `writeInto` after its jobs)
+                ID3D12Resource* writeInto = nullptr;   // (a room the jobs read as depth, which the final pass doesn't)
+                ID3D12Resource* jobDepth = colour.Get();
                 auto recordA = [&](bool queueJobs) {  // the scene colour room moved and back (a scene list's copy)
                     aAlloc->Reset();
                     aList->Reset(aAlloc.Get(), nullptr);
@@ -4342,8 +4359,20 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
                     aList->ResourceBarrier(1, &b);
                     for (int e = 0; queueJobs && e < 2; ++e)
-                        mv::queue_focus_job_for_tests(aList.Get(), e, colour.Get(), colour.Get(), colour.Get(),
+                        mv::queue_focus_job_for_tests(aList.Get(), e, colour.Get(), jobDepth, colour.Get(),
                                                       jobTarget[e]);
+                    if (writeAfter) {  // (an input room written after the trigger, slice 0, as ACE's composite)
+                        D3D12_RESOURCE_BARRIER w{};
+                        w.Transition = {writeInto, 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                        D3D12_RESOURCE_STATE_COPY_DEST};
+                        aList->ResourceBarrier(1, &w);
+                        D3D12_TEXTURE_COPY_LOCATION to{writeInto, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                            from{writeAfter, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                        const D3D12_BOX box{0, 0, 0, 8, 8, 1};
+                        aList->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+                        std::swap(w.Transition.StateBefore, w.Transition.StateAfter);
+                        aList->ResourceBarrier(1, &w);
+                    }
                     aList->Close();
                 };
                 // The final pass's variants (the controls): its pipeline and root signature, a root UAV, predication,
@@ -4666,10 +4695,33 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                 });
                 jobTarget[0] = colour.Get();
                 const bool notRead = v1b == v0b + 1 && d1b == d0b + 1 && fin1 == fin0 + 1;
+                const uint64_t notReadDone = v1b - v0b, notReadDropped = d1b - d0b;
+                // (c2) an input room written after the trigger (slice 0, as ACE's composite of its upscaled output
+                // into the scene colour; here a room the final pass doesn't read, so later checks keep their image):
+                // the focus AA runs on the end-of-submission contents, both eyes done.
+                writeAfter = pat[1].Get();
+                writeInto = otherRoom.Get();
+                jobDepth = otherRoom.Get();
+                frameCounts([&] {
+                    recordA(true);
+                    recordB(false);
+                    ID3D12CommandList* lists[] = {aList.Get(), bList.Get()};
+                    r.queue->ExecuteCommandLists(2, lists);
+                    r.wait();
+                });
+                writeAfter = nullptr;
+                writeInto = nullptr;
+                jobDepth = colour.Get();
+                const bool afterRuns = v1b == v0b + 2 && d1b == d0b && fin1 == fin0 + 1;
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred written after: an input room written after the "
+                    "trigger, done=%llu dropped=%llu -> %s\n",  // (its line in the log names the copy)
+                    static_cast<unsigned long long>(v1b - v0b), static_cast<unsigned long long>(d1b - d0b),
+                    afterRuns ? "PASS" : "CHECK");
                 std::printf(
                     "d3d12 multiview gate focus aa deferred control: a hand-back target the final pass doesn't "
                     "read, done=%llu dropped=%llu -> %s\n",
-                    static_cast<unsigned long long>(v1b - v0b), static_cast<unsigned long long>(d1b - d0b),
+                    static_cast<unsigned long long>(notReadDone), static_cast<unsigned long long>(notReadDropped),
                     notRead ? "FAIL as it must" : "CHECK (AA run where it's never seen)");
                 // A refused frame: no deferred redraw, its armed AA dropped (the fake upscaler would write pattern 2
                 // over pattern 1 in slice 1), the image the game list's redraw made (as the frame before it).
@@ -4931,8 +4983,8 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     "d3d12 multiview gate focus aa state hook cost: %.1f ns per call (%.1f with the hooks, %.1f "
                     "without; 95k calls/s = %.2f ms/s) -> %s\n",
                     perCall, withHooks, without, perCall * 95000 / 1e6, perCall < 40 ? "PASS" : "CHECK");
-                const bool moreOk = matched && released && notRead && laterCopy && rootUav && predicated && rtKnown &&
-                                    laterClear && laterDraw && blendOk;
+                const bool moreOk = matched && released && notRead && afterRuns && laterCopy && rootUav && predicated &&
+                                    rtKnown && laterClear && laterDraw && blendOk;
                 fake.pattern = nullptr;
                 mv::set_focus_upscaler(nullptr, nullptr);
                 mv::set_focus_aa_for_tests(false, 0);  // (the shipping hook set again)
