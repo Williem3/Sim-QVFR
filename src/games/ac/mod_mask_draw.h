@@ -177,7 +177,10 @@ void Count(uint3 id : SV_DispatchThreadID) {
             // targets off around the dispatch, put back after it.
             ID3D11RenderTargetView* oldRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
             ID3D11DepthStencilView* oldDsv = nullptr;
+            ID3D11UnorderedAccessView* oldOmUavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
             c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, &oldDsv);
+            c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, D3D11_PS_CS_UAV_REGISTER_COUNT,
+                                                         oldOmUavs);
             c->OMSetRenderTargets(0, nullptr, nullptr);
             c->UpdateSubresource(cb_, 0, nullptr, k, 0, 0);
             c->CSSetShader(cs_, nullptr, 0);
@@ -194,9 +197,10 @@ void Count(uint3 id : SV_DispatchThreadID) {
             for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
                 if (oldRtvs[i])
                     nRtv = i + 1;
-            c->OMSetRenderTargets(nRtv, oldRtvs, oldDsv);
+            put_targets(c, nRtv, oldRtvs, oldDsv, oldOmUavs);
             for (ID3D11RenderTargetView*& v : oldRtvs)
                 drop(v);
+            for (ID3D11UnorderedAccessView*& v : oldOmUavs) drop(v);
             drop(oldDsv);
             drop(oldCs);
             for (UINT i = 0; i < nInst && i < 16; ++i)
@@ -264,6 +268,24 @@ private:
             p->Release();
         p = nullptr;
     }
+    // The game's targets put back with the UAVs it had bound beside them (0.9.17: OMSetRenderTargets alone unbinds
+    // those, for the rest of the game's pass); their counters kept.
+    static void put_targets(ID3D11DeviceContext* c, UINT nRtv, ID3D11RenderTargetView* const* rtvs,
+                            ID3D11DepthStencilView* dsv, ID3D11UnorderedAccessView* const* uavs) {
+        UINT first = D3D11_PS_CS_UAV_REGISTER_COUNT, end = 0;
+        for (UINT i = 0; i < D3D11_PS_CS_UAV_REGISTER_COUNT; ++i)
+            if (uavs[i]) {
+                first = i < first ? i : first;
+                end = i + 1;
+            }
+        if (first == D3D11_PS_CS_UAV_REGISTER_COUNT) {
+            c->OMSetRenderTargets(nRtv, rtvs, dsv);
+            return;
+        }
+        UINT keep[D3D11_PS_CS_UAV_REGISTER_COUNT];
+        for (UINT& k : keep) k = static_cast<UINT>(-1);
+        c->OMSetRenderTargetsAndUnorderedAccessViews(nRtv, rtvs, dsv, first, end - first, uavs + first, keep);
+    }
     // Everything draw() sets, as the game had it.
     struct Saved {
         ID3D11InputLayout* layout = nullptr;
@@ -284,6 +306,7 @@ private:
         UINT nRects = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
         ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
         ID3D11DepthStencilView* dsv = nullptr;
+        ID3D11UnorderedAccessView* uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};  // (0.9.17: the output merger's UAVs)
         ID3D11DepthStencilState* depth = nullptr;
         UINT stencilRef = 0;
         ID3D11BlendState* blend = nullptr;
@@ -305,6 +328,7 @@ private:
         c->RSGetViewports(&s.nVps, s.vps);
         c->RSGetScissorRects(&s.nRects, s.rects);
         c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, s.rtvs, &s.dsv);
+        c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, D3D11_PS_CS_UAV_REGISTER_COUNT, s.uavs);
         c->OMGetDepthStencilState(&s.depth, &s.stencilRef);
         c->OMGetBlendState(&s.blend, s.factor, &s.sampleMask);
     }
@@ -324,7 +348,7 @@ private:
         for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
             if (s.rtvs[i])
                 nRtv = i + 1;
-        c->OMSetRenderTargets(nRtv, s.rtvs, s.dsv);
+        put_targets(c, nRtv, s.rtvs, s.dsv, s.uavs);
         c->OMSetDepthStencilState(s.depth, s.stencilRef);
         c->OMSetBlendState(s.blend, s.factor, s.sampleMask);
         drop(s.layout);
@@ -340,6 +364,7 @@ private:
         drop(s.raster);
         for (ID3D11RenderTargetView*& r : s.rtvs)
             drop(r);
+        for (ID3D11UnorderedAccessView*& u : s.uavs) drop(u);
         drop(s.dsv);
         drop(s.depth);
         drop(s.blend);

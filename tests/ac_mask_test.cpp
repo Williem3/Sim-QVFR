@@ -150,6 +150,90 @@ void restrict_cells() {
     check(mask_restrict_cells(g.data(), 10, 4, origin, 4, f, MaskMap()) == 0, "W3 without a mask: nothing left out");
 }
 
+// 0.9.17: a UAV the game bound to the output merger beside its targets (OMSetRenderTargetsAndUnorderedAccessViews) is
+// still bound after the mask's draw and its check's read (each puts the game's targets back): before 0.9.17 their
+// OMSetRenderTargets dropped it for the rest of the pass.
+void warp_uav_kept() {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> c;
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &device,
+                                 nullptr, &c))) {
+        check(false, "a WARP device (the UAV case)");
+        return;
+    }
+    const UINT W = 128, H = 64;
+    D3D11_TEXTURE2D_DESC td = {W,
+                               H,
+                               1,
+                               1,
+                               DXGI_FORMAT_R32_TYPELESS,
+                               {4, 0},
+                               D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE,
+                               0,
+                               0};
+    D3D11_TEXTURE2D_DESC cd = {
+        W, H, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {4, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    const D3D11_BUFFER_DESC ub = {
+        256, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16};
+    ComPtr<ID3D11Texture2D> depth, colour;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11Buffer> buf;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    const bool made = SUCCEEDED(device->CreateTexture2D(&td, nullptr, &depth)) &&
+                      SUCCEEDED(device->CreateDepthStencilView(depth.Get(), &dd, &dsv)) &&
+                      SUCCEEDED(device->CreateShaderResourceView(depth.Get(), &sd, &srv)) &&
+                      SUCCEEDED(device->CreateTexture2D(&cd, nullptr, &colour)) &&
+                      SUCCEEDED(device->CreateRenderTargetView(colour.Get(), nullptr, &rtv)) &&
+                      SUCCEEDED(device->CreateBuffer(&ub, nullptr, &buf)) &&
+                      SUCCEEDED(device->CreateUnorderedAccessView(buf.Get(), nullptr, &uav));
+    if (!made) {
+        check(false, "WARP: the UAV case's targets made");
+        return;
+    }
+    ID3D11UnorderedAccessView* u = uav.Get();
+    c->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), dsv.Get(), 1, 1, &u, nullptr);
+    simqvfr::FocusArea area;
+    area.radius = 0.5f;
+    area.aspect = 1.0f;
+    const std::vector<float> mesh = simqvfr::focus_mask_mesh(area, simqvfr::focus_mask_margin(0, 48, 48));
+    MaskDraw m;
+    const float fv[4] = {72, 0, 48, 48};
+    const long r[4] = {72, 0, 120, 48};
+    const bool drawn = m.tools(device.Get()) && m.upload(c.Get(), mesh) && m.draw(c.Get(), dsv.Get(), fv, r);
+    const auto bound = [&](ComPtr<ID3D11RenderTargetView>& rt, ComPtr<ID3D11UnorderedAccessView>& ua) {
+        rt.Reset();
+        ua.Reset();
+        ID3D11DepthStencilView* d = nullptr;
+        c->OMGetRenderTargetsAndUnorderedAccessViews(1, rt.GetAddressOf(), &d, 1, 1, ua.GetAddressOf());
+        if (d) d->Release();
+    };
+    ComPtr<ID3D11RenderTargetView> rt1, rt2;
+    ComPtr<ID3D11UnorderedAccessView> ua1, ua2;
+    bound(rt1, ua1);
+    MaskCells shape;
+    ID3D11Texture2D* st = drawn ? m.count(c.Get(), srv.Get(), fv, 8, shape) : nullptr;
+    bound(rt2, ua2);
+    if (st) st->Release();
+    char what[200];
+    std::snprintf(what, sizeof(what),
+                  "WARP: the game's output-merger UAV kept by the mask's draw (%s) and its check's read "
+                  "(%s), its target too",
+                  ua1.Get() == uav.Get() ? "kept" : "DROPPED", ua2.Get() == uav.Get() ? "kept" : "DROPPED");
+    check(drawn && st && ua1.Get() == uav.Get() && ua2.Get() == uav.Get() && rt1.Get() == rtv.Get() &&
+              rt2.Get() == rtv.Get(),
+          what);
+}
+
 // On WARP: the core's mesh for a rounded box into the room of a widened 4x depth, the game's state put back, the eye's
 // part untouched, read back by the check.
 void warp_draw() {
@@ -690,6 +774,7 @@ int SIM_QVFR_TEST_MAIN() {
     gate_mask();
     restrict_cells();
     warp_draw();
+    warp_uav_kept();
     warp_large(2594, 2084);
     warp_large(2595, 1668);
     warp_large(1298, 1042);
