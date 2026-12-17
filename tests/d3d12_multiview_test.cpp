@@ -1065,12 +1065,23 @@ void state_book_checks() {
                           mv::book_refusal(true, true, rt, false, true) != nullptr &&    // another queue moved it
                           mv::book_refusal(true, true, rt, true, false) != nullptr &&    // simultaneous access
                           mv::book_refusal(true, true, 0, false, false) != nullptr;      // COMMON: may be promoted
-    const bool pass = okAllThenSub && okSubThenAll && unknown && forgot && refusals;
+    // a texture no followed list moved: its initial state when made in a non-COMMON state, seen made, no
+    // simultaneous access, no enhanced barrier, no unfollowed list since
+    const uint32_t psr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    const bool initial = mv::initial_state_refusal(true, psr, false, false, false) == nullptr &&
+                         mv::initial_state_refusal(false, psr, false, false, false) != nullptr &&
+                         mv::initial_state_refusal(true, psr, true, false, false) != nullptr &&
+                         mv::initial_state_refusal(true, psr, false, true, false) != nullptr &&
+                         mv::initial_state_refusal(true, psr, false, false, true) != nullptr;
+    const bool initialCommon = mv::initial_state_refusal(true, 0, false, false, false) != nullptr;
+    const bool pass = okAllThenSub && okSubThenAll && unknown && forgot && refusals && initial && initialCommon;
     std::printf(
         "d3d12 multiview gate state book: all_then_sub=%d sub_then_all=%d unknown=%d forgot=%d refusals=%d "
-        "-> %s\n",
-        okAllThenSub ? 1 : 0, okSubThenAll ? 1 : 0, unknown ? 1 : 0, forgot ? 1 : 0, refusals ? 1 : 0,
+        "initial_state=%d -> %s\n",
+        okAllThenSub ? 1 : 0, okSubThenAll ? 1 : 0, unknown ? 1 : 0, forgot ? 1 : 0, refusals ? 1 : 0, initial ? 1 : 0,
         pass ? "PASS" : "CHECK (see the FAIL line)");
+    std::printf("d3d12 multiview gate state book control: a texture made in COMMON and never moved, refused=%d -> %s\n",
+                initialCommon ? 1 : 0, initialCommon ? "FAIL as it must" : "CHECK (COMMON taken as exact)");
     std::printf(
         "d3d12 multiview gate state book control: entries applied in key order lose sub 0's later barrier=%d "
         "-> %s\n",
@@ -4513,19 +4524,32 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     plainWrong, aa1, total, aa12, earlierOk ? 1 : 0, resetOk ? 1 : 0, threadsOk ? 1 : 0,
                     deferredOk ? "PASS" : "CHECK (see the FAIL lines)");
                 fake.pattern = nullptr;
-                // Control 1: slot 102 a texture made in PIXEL_SHADER_RESOURCE that no barrier ever moved.
+                // Slot 102 a texture made in PIXEL_SHADER_RESOURCE that no barrier ever moved: its initial state is
+                // its state (it can't be promoted out of it or decay): drawn again. Control 1: one made in COMMON.
                 D3D12_RESOURCE_DESC fd = expo->GetDesc();
-                ComPtr<ID3D12Resource> fresh;
+                ComPtr<ID3D12Resource> fresh, freshCommon;
                 r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &fd,
                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
                                                   IID_PPV_ARGS(&fresh));
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &fd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  IID_PPV_ARGS(&freshCommon));
                 r.device->CreateShaderResourceView(fresh.Get(), &sv2, cpuAt(big.Get(), 102));
                 mv::deferred_counts(l0, fin0, x0);
                 both(false);
                 mv::deferred_counts(l1, fin1, x1);
-                const bool unknownRefused = x1 == x0 + 1 && fin1 == fin0;
+                const bool initialTaken = x1 == x0 && fin1 == fin0 + 1;
                 std::printf(
-                    "d3d12 multiview gate focus aa deferred control: a texture no barrier ever set, redrawn=%llu "
+                    "d3d12 multiview gate focus aa deferred initial state: a texture made in "
+                    "PIXEL_SHADER_RESOURCE, never moved, drawn again=%d -> %s\n",
+                    initialTaken ? 1 : 0, initialTaken ? "PASS" : "CHECK");
+                r.device->CreateShaderResourceView(freshCommon.Get(), &sv2, cpuAt(big.Get(), 102));
+                mv::deferred_counts(l0, fin0, x0);
+                both(false);
+                mv::deferred_counts(l1, fin1, x1);
+                const bool unknownRefused = x1 == x0 + 1 && fin1 == fin0 && initialTaken;
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred control: a texture made in COMMON, never moved, "
+                    "redrawn=%llu "
                     "-> %s\n",
                     static_cast<unsigned long long>(fin1 - fin0),
                     unknownRefused ? "FAIL as it must" : "CHECK (drawn again from a guessed state)");
@@ -4866,6 +4890,47 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     "UAV=%d, predicated=%d (refused with the plain image) -> %s\n",
                     laterCopy ? 1 : 0, rootUav ? 1 : 0, predicated ? 1 : 0,
                     laterCopy && rootUav && predicated ? "FAIL as it must" : "CHECK");
+                // (i) the state hooks' cost per call: the same recording with them in and out.
+                const auto recordMany = [&]() {
+                    const UINT kCalls = 200000;
+                    aAlloc->Reset();
+                    aList->Reset(aAlloc.Get(), nullptr);
+                    aList->SetGraphicsRootSignature(gRoot.Get());
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (UINT i = 0; i < kCalls; ++i) {
+                        aList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        aList->OMSetStencilRef(i & 255);
+                    }
+                    const double ns =
+                        std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() /
+                        (2.0 * kCalls);
+                    aList->Close();
+                    return ns;
+                };
+                {  // (the submitting thread's time per frame in the book and our deferred list, these frames)
+                    uint64_t la = 0, fa = 0, xa = 0, lb = 0, fb = 0, xb = 0;
+                    mv::deferred_counts(la, fa, xa);
+                    double book0 = 0, book1 = 0;
+                    const double cost0 = mv::deferred_cpu_ms(&book0);
+                    for (int k = 0; k < 20; ++k) both(true);
+                    const double cost1 = mv::deferred_cpu_ms(&book1);
+                    mv::deferred_counts(lb, fb, xb);
+                    std::printf(
+                        "d3d12 multiview gate focus aa deferred cost: %.3f ms per frame on the submitting thread, "
+                        "%.3f of it the book and checks (%llu lists, 2 focus views each, WARP) -> %s\n",
+                        (cost1 - cost0) / 20, (book1 - book0) / 20, static_cast<unsigned long long>(lb - la),
+                        (book1 - book0) / 20 < 0.05 ? "PASS" : "CHECK");
+                }
+                double withHooks = 1e9, without = 1e9;
+                for (int k = 0; k < 3; ++k) withHooks = std::min(withHooks, recordMany());
+                mv::set_focus_aa_for_tests(false, 0);
+                for (int k = 0; k < 3; ++k) without = std::min(without, recordMany());
+                mv::set_focus_aa_for_tests(true, mv::kFocusAaAuto | mv::kFocusAaModUpscaler);
+                const double perCall = withHooks - without;
+                std::printf(
+                    "d3d12 multiview gate focus aa state hook cost: %.1f ns per call (%.1f with the hooks, %.1f "
+                    "without; 95k calls/s = %.2f ms/s) -> %s\n",
+                    perCall, withHooks, without, perCall * 95000 / 1e6, perCall < 40 ? "PASS" : "CHECK");
                 const bool moreOk = matched && released && notRead && laterCopy && rootUav && predicated && rtKnown &&
                                     laterClear && laterDraw && blendOk;
                 fake.pattern = nullptr;

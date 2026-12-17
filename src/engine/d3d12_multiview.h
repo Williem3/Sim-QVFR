@@ -268,6 +268,8 @@ bool queue_focus_job_for_tests(ID3D12GraphicsCommandList* list, int eye, ID3D12R
                                ID3D12Resource* motion, ID3D12Resource* target);
 // (the tests) focus views done by the deferred list so far, and dropped.
 void deferred_views(uint64_t& done, uint64_t& dropped);
+// (the tests) the submitting thread's time in focus_aa's book and deferred lists so far, ms.
+double deferred_cpu_ms(double* book = nullptr);  // (book: of it, the book and checks)
 // (the tests) `resource` also held by the capture `list` has not submitted yet (as a texture its final pass reads).
 bool hold_in_capture_for_tests(ID3D12GraphicsCommandList* list, ID3D12Resource* resource);
 // (the tests) debug_image calls that found this frame's deferred list, and those that waited for it on another queue.

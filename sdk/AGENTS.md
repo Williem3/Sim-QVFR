@@ -483,10 +483,13 @@ pass and switches them in. What each side does:
   blend factor, stencil reference, view-instance mask, shading rate, draw). Right after the game's whole
   ExecuteCommandLists that holds the final pass's list, the core records and submits one list of its own on that
   queue: the queued focus AA, the hand-back into slice 1, the final pass drawn again over our texture and the focus
-  image. Every state is the one the explicit barriers of the lists submitted on that queue left. Refused (the game
-  list's redraw stands, the frame's focus AA dropped): a list the core didn't follow, another queue's last move, a
-  simultaneous-access texture, COMMON (a copy may have promoted it to a write state no barrier shows), a state never
-  set, a room written again after its trigger, a hand-back target the final pass doesn't read, a texture the final
+  image. Every state is the one the explicit barriers of the lists submitted on that queue left; a texture no list
+  the core follows ever moved is in the state it was made in, when that isn't COMMON (seen made, no simultaneous
+  access, no enhanced barrier naming it, no unfollowed list submitted since). Refused (the game list's redraw stands,
+  the frame's focus AA dropped): a list the core didn't follow, another queue's last move, a simultaneous-access
+  texture, COMMON (a copy may have promoted it to a write state no barrier shows), a state never known (the refusal
+  line names the texture: pointer, root parameter and slot, size, format, debug name, the state it was made in), a
+  room written again after its trigger, a hand-back target the final pass doesn't read, a texture the final
   pass reads written again later in the submission (by a copy, resolve, clear, UAV clear or draw), a descriptor it
   reads rewritten after recording, a root UAV, a predicated draw, a shading-rate image, a capture frames old or of a
   list reset before it was submitted. The reads are checked first: a refused frame runs none of its focus AA. Work
@@ -495,7 +498,7 @@ pass and switches them in. What each side does:
   textures are held until our list's fence passed. Your upscaler is called with that list; `in->gameList` (appended
   2026-12-17) is the game's list the trigger was seen on, submitted before the call: work you recorded on that list
   (a copy of the game's exposure, say) has run by then; work on another list may not have. The per-second line adds
-  `deferred lists N (focus views N, dropped N; final pass drawn again N, not N; X ms on the submitting thread); state
+  `deferred lists N (focus views N, dropped N; final pass drawn again N, not N; X ms on the submitting thread, X of it the book and checks); state
   hooks N calls X ms; focus images AA'd / plain: left N / N, right N / N` (the graphics-state hooks only run with
   focus_aa's triggers), and once `focus aa: final pass root signature ...` names the final pass's root parameters.
   Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the

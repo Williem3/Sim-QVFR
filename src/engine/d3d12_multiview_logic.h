@@ -1115,6 +1115,20 @@ inline const char* book_refusal(bool tracking, bool found, uint32_t state, bool 
     return nullptr;
 }
 
+// A texture no list the core follows ever moved (on any queue): its state is the one it was made in, when that is
+// exact. A non-COMMON state can't be promoted out of and doesn't decay (no simultaneous access); a barrier the core
+// can't see could have moved it (an enhanced barrier naming it, or an unfollowed list submitted after it was made).
+// Null: its initial state is its state now; else why not.
+inline const char* initial_state_refusal(bool creationSeen, uint32_t initialState, bool simultaneous,
+                                         bool enhancedBarrier, bool unfollowedSince) {
+    if (!creationSeen) return "no list moved it and the core didn't see it made (its state isn't known)";
+    if (simultaneous) return "made for simultaneous access: its state decays to COMMON between submissions";
+    if (initialState == 0) return "made in COMMON and never moved: an implicit promotion (a copy into it) isn't seen";
+    if (enhancedBarrier) return "an enhanced barrier named it (its layout isn't followed)";
+    if (unfollowedSince) return "a list the core doesn't follow was submitted after it was made";
+    return nullptr;
+}
+
 // A room texture's state carried from a list closed before (not moved by the list we record into) is exact only when
 // D3D12 keeps it across ExecuteCommandLists and that list runs before ours: it was set by an explicit barrier (a
 // promoted state decays to COMMON at the end of its ExecuteCommandLists), the resource is a texture without
