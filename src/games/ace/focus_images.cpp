@@ -335,12 +335,6 @@ struct StrictDlss {
         unsigned w = 0, h = 0;                           // the size of `feature` (or `pending`)
         uint64_t retryAfter = 0, retryLife = 0;          // a refused creation: not again before (or a new lifetime)
         bool reset = true, said = false;
-        ComPtr<ID3D12Resource> exposure;  // ours, 1x1: ACE's exposure copied after each of its evaluations
-        uint32_t exposureCopies = 0;      // ... copies recorded (for the logs)
-        // The list the last copy was recorded on (null: the last evaluation's copy failed). The core runs our
-        // evaluation only after the trigger's list was submitted (FocusUpscale::gameList), so a copy on that very list
-        // has executed before it; any other list's copy may not have.
-        const void* exposureList = nullptr;
     } eyes[2];
     std::vector<simqvfr::focus_ngx::Feature*> old;  // replaced: released 64 of ACE's evaluations later
     std::vector<uint64_t> oldDue;
@@ -397,58 +391,6 @@ simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h
     return f;
 }
 
-// ACE's exposure: copied into our 1x1 on ACE's list right after its evaluation (the observer), where this list's
-// barriers say its state; null (none copied) when they don't name it (its state is never assumed). Our evaluation runs
-// in the core's deferred list after ACE's whole submission: the copy of the same frame has run by then.
-ID3D12Resource* strict_exposure(ID3D12GraphicsCommandList* l, StrictDlss::Eye& me, ID3D12Resource* ace_tex,
-                                const char*& why) {
-    int32_t st = 0;
-    if (!mv.table || !reaches(mv.table, &SqvfrD3D12MultiView::list_state) ||
-        !mv.table->list_state(l, ace_tex, 0, &st)) {
-        why = "ACE's exposure texture: no barrier of this list names it, so its state isn't known (never assumed)";
-        return nullptr;
-    }
-    const D3D12_RESOURCE_DESC ad = ace_tex->GetDesc();
-    if (!me.exposure || me.exposure->GetDesc().Format != ad.Format) {
-        ComPtr<ID3D12Device> d;
-        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-        const D3D12_RESOURCE_DESC od{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                                     0,
-                                     1,
-                                     1,
-                                     1,
-                                     1,
-                                     ad.Format,
-                                     {1, 0},
-                                     D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                                     D3D12_RESOURCE_FLAG_NONE};
-        if (ad.Width != 1 || ad.Height != 1 || FAILED(l->GetDevice(IID_PPV_ARGS(&d))) ||
-            (me.exposureCopies = 0,  // (a new 1x1: no copy in it yet)
-             FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &od,
-                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
-                                               IID_PPV_ARGS(&me.exposure))))) {
-            me.exposure.Reset();
-            why = "ACE's exposure texture isn't 1x1, or ours wasn't made";
-            return nullptr;
-        }
-    }
-    const auto was = static_cast<D3D12_RESOURCE_STATES>(st);
-    const bool readable = was == D3D12_RESOURCE_STATE_COPY_SOURCE ||
-                          (was & D3D12_RESOURCE_STATE_COPY_SOURCE && !(was & ~D3D12_RESOURCE_STATE_GENERIC_READ));
-    D3D12_RESOURCE_BARRIER b[2] = {};
-    b[0].Transition = {ace_tex, 0, was, D3D12_RESOURCE_STATE_COPY_SOURCE};
-    b[1].Transition = {me.exposure.Get(), 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_COPY_DEST};
-    l->ResourceBarrier(readable ? 1 : 2, readable ? &b[1] : b);
-    D3D12_TEXTURE_COPY_LOCATION to{me.exposure.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-        from{ace_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-    std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
-    std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
-    l->ResourceBarrier(readable ? 1 : 2, readable ? &b[1] : b);
-    return me.exposure.Get();
-}
-
 // The observer (after each of ACE's DLSS evaluations, NGX's call returned): the core's focus_aa armed for the next
 // command ACE records on that list, outside the call, whatever ACE then does with its output.
 void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::EyeEval& e, int eye) {
@@ -465,20 +407,13 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
     in.flags = SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED;
     in.motionScale[0] = e.motionScale[0];
     in.motionScale[1] = e.motionScale[1];
+    // ACE's own jitter as it draws it (eye render px: drawnX of what it tells NGX in x, all of y); the core's measured
+    // one is its cross-check. Its exposure texture: the core copies it in its deferred list where its state is exact
+    // (nothing of ours recorded on ACE's list).
+    in.jitter[0] = e.jitter[0] * sd.drawnX;
+    in.jitter[1] = e.jitter[1];
+    in.exposure = e.exposure;
     const int32_t armed = mv.table->focus_aa_after_upscaler(&in);
-    if (e.exposure) {  // (the copy our evaluation reads in the core's deferred list, after ACE's submission)
-        std::lock_guard<std::mutex> hold(sd.lock);
-        const char* why = "";
-        if (strict_exposure(l, sd.eyes[eye], e.exposure, why)) {
-            ++sd.eyes[eye].exposureCopies;
-            sd.eyes[eye].exposureList = l;
-        } else {
-            sd.eyes[eye].exposureList = nullptr;
-            static std::atomic<int> noCopy{0};
-            if (noCopy.fetch_add(1) < 4)
-                simqvfr::logf("ace multiview: focus dlss: eye %d: ACE's exposure not copied: %s", eye, why);
-        }
-    }
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 2)
         simqvfr::logf("ace multiview: focus dlss: after ACE's DLSS evaluation of eye %d: the core's focus aa %s", eye,
@@ -575,15 +510,15 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     const char* why = "";
     ID3D12Resource* exposure = nullptr;
     if (e.exposure) {
-        // (copied after each of ACE's evaluations, on its list: executed before ours only when that list is the
-        // trigger's, which the core submitted before calling us)
-        if (!me.exposure || !me.exposureList || me.exposureList != in->gameList)
-            return strict_decline(
-                       "ACE's exposure not copied on the trigger's list (its copy hasn't executed before "
-                       "ours)",
-                       in->eye),
+        // (the core's copy of ACE's exposure, made in its deferred list from the state the queue's book holds; none:
+        // its state wasn't exact there, and a guessed exposure would not match ACE's)
+        const bool has = in->size >= offsetof(SqvfrFocusUpscale, exposureWanted) + sizeof(int32_t);
+        if (!has || !in->exposure)
+            return strict_decline(has ? "the core couldn't copy ACE's exposure exactly (its exposure line says why)"
+                                      : "the core doesn't copy ACE's exposure (an older core)",
+                                  in->eye),
                    0;
-        exposure = me.exposure.Get();
+        exposure = static_cast<ID3D12Resource*>(in->exposure);
     }
     (void)why;
     {  // The core's jitter (measured from ACE's projections) against what ACE told NGX for this frame: ACE draws

@@ -127,6 +127,17 @@ struct ProjectionPair {
 };
 ProjectionPair projection_pair(const std::string& ir);
 
+// A pixel shader that writes motion vectors as k * (A.xy / A.w - B.xy / B.w) for two interpolated clip positions A and
+// B (SV_Target's x and y): their semantic names and k. The current one is the vertex shader's ProjectionPair::other
+// (the plain projection); the vectors then point from the previous frame to this one when it is the minuend.
+struct VelocityEncoding {
+    bool found = false;
+    float k = 0;
+    std::string minuend, subtrahend;
+    std::string why;
+};
+VelocityEncoding velocity_encoding(const std::string& psIr);
+
 // dxcompiler.dll (and dxil.dll beside it), loaded once: from `folder` when given, else SIM_QVFR_DXC_DIR, else the core's
 // own folder (a shipped copy), else the newest Windows SDK's bin\<version>\x64 (developer PCs).
 struct DxcStatus {

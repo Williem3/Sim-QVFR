@@ -2923,6 +2923,35 @@ VOut main(float3 p : POSITION, uint id : SV_InstanceID) {
     return o;
 })";
 
+// focus_aa's vectors encoding: a pixel shader writing k x (A.xy / A.w - B.xy / B.w) found by structure (k, which
+// input is the minuend); control: one without the divide by w (not clip positions' NDC) isn't taken.
+constexpr char kVelocityPs[] = R"(
+float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCREEN_POS_PREVIOUS) : SV_Target {
+    return 0.5 * (cur.xy / cur.w - old.xy / old.w);
+})";
+void velocity_checks() {
+    const auto ps = compile(kVelocityPs, L"ps_6_0", true, L"main");
+    const dxil::VelocityEncoding e = dxil::velocity_encoding(dxil::disassemble(ps.data(), ps.size()));
+    const bool ok = e.found && e.k == 0.5f && e.minuend == "SCREEN_POS" && e.subtrahend == "SCREEN_POS_PREVIOUS";
+    std::string flipped = kVelocityPs;
+    flipped.replace(flipped.find("cur.xy / cur.w - old.xy / old.w"), 31, "old.xy / old.w - cur.xy / cur.w");
+    const auto ps2 = compile(flipped.c_str(), L"ps_6_0", true, L"main");
+    const dxil::VelocityEncoding f = dxil::velocity_encoding(dxil::disassemble(ps2.data(), ps2.size()));
+    const bool flipOk = f.found && f.minuend == "SCREEN_POS_PREVIOUS" && f.subtrahend == "SCREEN_POS";
+    std::string noW = kVelocityPs;
+    noW.replace(noW.find("cur.xy / cur.w - old.xy / old.w"), 31, "cur.xy - old.xy");
+    const auto ps3 = compile(noW.c_str(), L"ps_6_0", true, L"main");
+    const dxil::VelocityEncoding n = dxil::velocity_encoding(dxil::disassemble(ps3.data(), ps3.size()));
+    std::printf("dxil gate focus aa velocity encoding: found=%d k=%.3g %s - %s; flipped %s - %s -> %s\n",
+                e.found ? 1 : 0, e.k, e.minuend.c_str(), e.subtrahend.c_str(), f.minuend.c_str(), f.subtrahend.c_str(),
+                ok && flipOk ? "PASS" : "CHECK");
+    std::printf("dxil gate focus aa velocity encoding control: no divide by w, found=%d (%s) -> %s\n", n.found ? 1 : 0,
+                n.why.c_str(), n.found ? "CHECK (taken)" : "FAIL as it must");
+    check(ok && flipOk && !n.found,
+          "focus aa: a vectors shader's k x (current - previous) of NDC found by structure, either order; not without "
+          "the divide by w");
+}
+
 void projection_checks() {
     const auto vs = compile(kProjVs, L"vs_6_5", true, L"main");
     const dxil::ProjectionPair p = dxil::projection_pair(dxil::disassemble(vs.data(), vs.size()));
@@ -3356,6 +3385,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         offline_variant(v);
 
     projection_checks();
+    velocity_checks();
     {  // an entry point not called main (games compile with their own names, e.g. VS)
         std::string source = kStereoVs;
         source.replace(source.find("VOut main("), 10, "VOut VS(");

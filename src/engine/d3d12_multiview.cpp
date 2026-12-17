@@ -237,6 +237,10 @@ enum Said {
     kSayFocusAaTargetNotRead,
     kSayFocusAaAllWritesFull,
     kSayFocusAaFsrOff,
+    kSayFocusAaRole,
+    kSayFocusAaVelocity,
+    kSayFocusAaExposure,
+    kSayFocusAaOurs,
     kSayFocusAaPass,
     kSayFocusAaCut,
     kSayFocusAaNotRun
@@ -361,6 +365,7 @@ struct View {
     ID3D12Resource* resource = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE both{}, second{};
     bool depth = false;
+    bool readOnlyDepth = false;  // a depth view made read-only (bound: the texture in a read state)
 };
 SRWLOCK viewLock = SRWLOCK_INIT;
 std::unordered_map<SIZE_T, View> views;  // the game's RTV / DSV handle -> ours
@@ -1668,7 +1673,7 @@ void make_views(ID3D12Device* d, ID3D12Resource* r, const Room& room, bool depth
         }
         rtvOriginal(d, r, &v, second);
     }
-    views[game.ptr] = {r, both, second, depth};
+    views[game.ptr] = {r, both, second, depth, depth && (dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) != 0};
     ReleaseSRWLockExclusive(&viewLock);
 }
 // F1b stage 1's final pass: the game's render target views of textures that aren't room textures, 2D, single-sample,
@@ -2014,6 +2019,71 @@ bool book_state(ID3D12Resource* r, uint32_t sub, D3D12_RESOURCE_STATES& out, con
 void aa_fire(List* l, bool draw);  // (focus_aa's armed triggers, below)
 void aa_close(List* l);
 void aa_sites_log();
+// focus_aa: a stereo pipeline whose pixel shader writes motion vectors as k * (current NDC - previous NDC) of two
+// clip positions (dxil::velocity_encoding), the current one known from its vertex shader's projection pair: how its
+// values become pixels towards the previous frame (the scale per eye pixel; sign by which one is the minuend).
+struct Velocity {
+    bool found = false;
+    float perNdc[2] = {};  // the stored value times perNdc[c] x eye size is eye pixels towards the previous frame
+    std::string why;
+};
+SRWLOCK velocityLock = SRWLOCK_INIT;
+std::unordered_map<const void*, Velocity> velocityOf;  // the game's pipeline -> its vectors' encoding
+std::mutex velocityCacheLock;
+std::unordered_map<uint64_t, dxil::VelocityEncoding> velocityCache;  // by the pixel shader's hash
+void note_velocity(const void* pso, const std::vector<uint8_t>& ps, const dxil::ProjectionPair* pair) {
+    if (ps.empty()) return;
+    uint64_t h = 14695981039346656037ull;
+    for (uint8_t b : ps) h = (h ^ b) * 1099511628211ull;
+    dxil::VelocityEncoding e;
+    {
+        std::lock_guard<std::mutex> lock(velocityCacheLock);
+        if (const auto it = velocityCache.find(h); it != velocityCache.end()) e = it->second;
+    }
+    if (!e.found && e.why.empty()) {
+        int inRows = 0, outRows = 0;
+        // (only a pixel shader with one output row: a vectors target; any other isn't disassembled)
+        if (!dxil::signature_free_rows(ps.data(), ps.size(), inRows, outRows) || outRows != 1) {
+            e.why = "not a one-target pixel shader";
+        } else {
+            e = dxil::velocity_encoding(dxil::disassemble(ps.data(), ps.size()));
+        }
+        std::lock_guard<std::mutex> lock(velocityCacheLock);
+        velocityCache[h] = e;
+    }
+    if (!e.found) return;
+    Velocity v;
+    // NDC x is 2 per eye width, y 2 per eye height up; pixels y down: a stored k * (cur - prev) is (cur - prev) px x
+    // (k * 2 / size): towards the previous frame is its negation in x, and in y twice negated.
+    const bool current = pair && pair->found && e.minuend == pair->otherName;
+    const bool previous = pair && pair->found && e.subtrahend == pair->otherName;
+    if (!current && !previous) {
+        v.why = "which of its two positions is the current one isn't known (no projection pair names one)";
+    } else {
+        const float sign = current ? 1.0f : -1.0f;
+        v.found = true;
+        v.perNdc[0] = -sign / (2.0f * e.k);
+        v.perNdc[1] = sign / (2.0f * e.k);
+    }
+    if (say(kSayFocusAaVelocity, 8))
+        logf("d3d12 multiview: focus aa: pipeline %p writes motion vectors as %.3g x (%s - %s) of NDC: %s", pso, e.k,
+             e.minuend.c_str(), e.subtrahend.c_str(),
+             v.found ? (std::string("eye pixels towards the previous frame = value x (") + std::to_string(v.perNdc[0]) +
+                        " x eye width, " + std::to_string(v.perNdc[1]) + " x eye height)")
+                           .c_str()
+                     : v.why.c_str());
+    AcquireSRWLockExclusive(&velocityLock);
+    velocityOf[pso] = v;
+    ReleaseSRWLockExclusive(&velocityLock);
+}
+bool velocity_of(const void* pso, Velocity& out) {
+    AcquireSRWLockShared(&velocityLock);
+    const auto it = velocityOf.find(pso);
+    const bool found = it != velocityOf.end();
+    if (found) out = it->second;
+    ReleaseSRWLockShared(&velocityLock);
+    return found && out.found;
+}
 void make_twin_now(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
     const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye);
@@ -2043,6 +2113,7 @@ void make_twin_now(Job& job) {
     if (stepsDoubled) stepRatesDoubled.fetch_add(1, std::memory_order_relaxed);
     if (aa_auto() && !job.perEye) {  // (the twin is in the map already: written under its lock, read under it)
         std::shared_ptr<const dxil::ProjectionPair> pair = projection_of(job.vs);
+        note_velocity(job.game, job.ps, pair.get());
         AcquireSRWLockExclusive(&twinLock);
         job.twin->proj = std::move(pair);
         ReleaseSRWLockExclusive(&twinLock);
@@ -2597,6 +2668,8 @@ struct ListState {
     D3D12_CPU_DESCRIPTOR_HANDLE rtBoth[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {},
                                 rtSecond[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {}, dsBoth{}, dsSecond{};
     bool dsBound = false, dsRoom = false;
+    ID3D12Resource* dsRoomResource = nullptr;  // (focus_aa's role copies) the bound depth room, and its view read-only
+    bool dsReadOnly = false;
     ID3D12Resource* rtFirst = nullptr;  // the most colour-like room target bound (the pass's output)
     ID3D12Resource* plainTargets[9] = {};  // (focus_aa's triggers) bound targets that aren't rooms
     uint32_t plainTargetsN = 0;
@@ -2657,6 +2730,9 @@ struct ListState {
         int site = 0;  // AaSite
         ID3D12Resource* in[3] = {};
         ID3D12Resource* out = nullptr;  // the game's upscaler output (null: not known)
+        float told[2] = {};             // the jitter the mod told (eye render px), when `hasTold`
+        bool hasTold = false;
+        ID3D12Resource* exposure = nullptr;  // the game's exposure texture (the mod's), if any
     } aaArm[2];
     bool aaRan[2] = {};
     uint64_t projFrame = 0;        // the frame (+1) this list's stereo draws were recorded in (focus_aa's jitter)
@@ -2986,6 +3062,7 @@ struct PostPlan {
     ID3D12Resource* ours = nullptr;
     ID3D12Resource* input = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE oursRtv{};
+    ID3D12Resource* sceneTex = nullptr;  // (the chain off) our scene copy, which it reads in place of the scene colour
 };
 // What became of a draw or dispatch at stage 1.
 enum class PostOutcome {
@@ -4244,6 +4321,8 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     s.passFocusDraws = 0;
     s.rtN = 0;
     s.dsBound = s.dsRoom = false;
+    s.dsRoomResource = nullptr;
+    s.dsReadOnly = false;
     s.rtFirst = nullptr;
     s.finalTarget = {};
     s.plainTargetsN = 0;
@@ -4294,6 +4373,8 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
         if (view_of(*ds, v) && v.depth) {
             oursDepth = v.both;
             secondDepth = v.second;
+            s.dsRoomResource = v.resource;
+            s.dsReadOnly = v.readOnlyDepth;
             s.targetRooms[s.targetRoomsN++] = v.resource;
             depthRoom = true;
             ++room;
@@ -4930,7 +5011,9 @@ enum { kSkipNotSource, kSkipMsaa, kSkipGeometry, kSkipOff };
 // it). Independent of where or how the game moves the texture next.
 bool post_fallback();
 void scene_copy(List* l, ListState& s, ID3D12Resource* target);
+void role_copies(List* l, ListState& s);  // (focus_aa's depth and vectors copies, below)
 void finish_pass(List* l, ListState& s) {
+    if (s.passFocusDraws) role_copies(l, s);
     if (!s.debugTarget || !s.passFocusDraws) return;
     ID3D12Resource* target = s.debugTarget;
     const uint32_t drawn = s.passFocusDraws;
@@ -5227,6 +5310,121 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
             "pass ended",
             static_cast<void*>(target), static_cast<int>(room.format), room.samples,
             ms ? "resolved whole" : "copied (the focus views)");
+}
+
+// focus_aa's deferred list reads its inputs from textures of ours, never from the game's rooms: the scene colour
+// copy above (sceneTex), and the depth and vectors rooms' slice 1 copied the same way at the end of the stereo pass
+// that drew them (on the game's list, from the state that pass left them in). Which rooms: the ones the last queued
+// work took (aaRoleRoom). The vectors' copy notes the pipeline that drew them (its velocity encoding).
+std::atomic<ID3D12Resource*> aaRoleRoom[3] = {};  // the rooms the last queued work took as colour, depth, vectors
+struct RoleCopy {
+    ComPtr<ID3D12Resource> tex;
+    D3D12_RESOURCE_DESC made{};
+    ID3D12Resource* room = nullptr;
+    uint64_t frame = 0;            // frames when copied
+    const void* writer = nullptr;  // the pipeline that last drew into it (the vectors': its velocity encoding)
+};
+std::mutex roleLock;
+RoleCopy roleCopy[3];  // [1] depth, [2] vectors (under roleLock)
+bool state_in_list(const ListState& s, ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out);  // (below)
+void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
+    Room info;
+    Geometry g;
+    if (!room_of(room, &info) || !geometry_now(g) || !device) return;
+    const D3D12_RESOURCE_DESC rd = real_desc(room);
+    const bool depth = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+    const auto refuse = [&](const char* why) {
+        if (say(kSayFocusAaRole, 8))
+            logf("d3d12 multiview: focus aa: the %s room %p (fmt %d) not copied at its pass's end: %s",
+                 role == 1 ? "depth" : "vectors", static_cast<void*>(room), static_cast<int>(info.format), why);
+    };
+    if (info.samples != 1) return refuse("multisampled");
+    if (depth && (info.format == DXGI_FORMAT_R24G8_TYPELESS || info.format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+                  info.format == DXGI_FORMAT_D24_UNORM_S8_UINT || info.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT))
+        return refuse("a depth format with stencil (its planes aren't copied)");
+    // Its state now: this list's barriers; else as bound (a render target, a writable depth view: the states D3D12
+    // asks for while bound).
+    D3D12_RESOURCE_STATES st{};
+    if (!state_in_list(s, room, 0, st)) {
+        if (room == s.dsRoomResource)
+            st = s.dsReadOnly ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        else
+            st = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (room == s.dsRoomResource && s.dsReadOnly) return refuse("a read-only depth view (its state isn't one)");
+    }
+    ComPtr<ID3D12Resource> ours;
+    {
+        std::lock_guard<std::mutex> lock(roleLock);
+        RoleCopy& c = roleCopy[role];
+        if (!c.tex || c.made.Width != rd.Width || c.made.Height != rd.Height || c.made.Format != info.format) {
+            const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                        0,
+                                        rd.Width,
+                                        rd.Height,
+                                        1,
+                                        1,
+                                        info.format,
+                                        {1, 0},
+                                        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                        D3D12_RESOURCE_FLAG_NONE};
+            const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            ComPtr<ID3D12Resource> made;
+            Own own;
+            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramFinal) ||
+                FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
+                                                       IID_PPV_ARGS(&made))))
+                return refuse("our texture not made (the memory guard, or refused)");
+            bury(std::move(c.tex));
+            c.tex = made;
+            c.made = d;
+            logf(
+                "d3d12 multiview: focus aa: our %s copy %llux%u fmt %d made for room %p (focus_aa's input in its "
+                "deferred list)",
+                role == 1 ? "depth" : "vectors", static_cast<unsigned long long>(d.Width), d.Height,
+                static_cast<int>(d.Format), static_cast<void*>(room));
+        }
+        ours = c.tex;
+    }
+    const UINT second = subresource(0, 1, 0, info.mips, 2);
+    D3D12_RESOURCE_BARRIER to[2] = {}, back[2] = {};
+    UINT nb = 0;
+    if (st != D3D12_RESOURCE_STATE_COPY_SOURCE)
+        to[nb++].Transition = {room, second, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    to[nb++].Transition = {ours.Get(), 0, kSceneRest, D3D12_RESOURCE_STATE_COPY_DEST};
+    for (UINT i = 0; i < nb; ++i) {
+        back[i] = to[i];
+        std::swap(back[i].Transition.StateBefore, back[i].Transition.StateAfter);
+    }
+    D3D12_TEXTURE_COPY_LOCATION dst{ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        src{room, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    src.SubresourceIndex = second;
+    // (a depth-stencil texture copies only whole; the vectors only their focus views)
+    const D3D12_BOX box{
+        0, 0, 0, static_cast<UINT>(std::min<uint64_t>(2ull * g.focusW, rd.Width)), std::min<UINT>(g.focusH, rd.Height),
+        1};
+    if (!safe_barriers(kSiteDebugCopy, to, nb) || !safe_copy(kSiteDebugCopy, dst, 0, 0, 0, src, depth ? nullptr : &box))
+        return refuse("refused by the copy's validation");
+    {
+        Own own;
+        barrierOriginal(l, nb, to);
+        copyRegionOriginal(l, &dst, 0, 0, 0, &src, depth ? nullptr : &box);
+        barrierOriginal(l, nb, back);
+    }
+    std::lock_guard<std::mutex> lock(roleLock);
+    RoleCopy& c = roleCopy[role];
+    c.room = room;
+    c.frame = frames.load(std::memory_order_relaxed);
+    c.writer = s.gamePso;
+}
+void role_copies(List* l, ListState& s) {
+    if (!aa_auto() || !(opts.stages & kStagePost) || opts.postChain || !is_active()) return;
+    ID3D12Resource* const depthRoom = aaRoleRoom[1].load(std::memory_order_relaxed);
+    ID3D12Resource* const vectorsRoom = aaRoleRoom[2].load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < s.targetRoomsN; ++i) {
+        ID3D12Resource* r = s.targetRooms[i];
+        if (r && r == depthRoom) role_copy(l, s, r, 1);
+        if (r && r == vectorsRoom && r != depthRoom) role_copy(l, s, r, 2);
+    }
 }
 
 // At the final pass (the chain off): its input chosen among every 2D texture it reads, rooms or not (the most
@@ -5906,6 +6104,7 @@ struct AaJob {
     int32_t flags = 0;
     bool exactOnly = false;
     int site = 0;
+    ID3D12Resource* exposure = nullptr;  // the game's exposure (the mod's trigger told it), copied in our list
     uint64_t frame = 0;
     size_t writeMark = 0;  // the trigger's list's room writes before the trigger
     uint64_t gen = 0;      // the list's recording it was queued in (ListState::recordGen)
@@ -5982,7 +6181,7 @@ void aa_drop_jobs(const void* list) {
 // colour input came from (the final pass reads that slice 1 while the post chain is off), in the state this list's
 // barriers left it in (never another). Once per eye and list; the game's state put back after.
 int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D12Resource* out, int32_t outState,
-           int site) {
+           int site, const ListState::AaArm* arm = nullptr) {
     if (s.aaRan[eye]) return aa_count("already run on this list"), 0;
     s.aaRan[eye] = true;
     s.aaArm[eye].on = false;
@@ -6040,8 +6239,18 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     bool cut = false;
     std::string jwhy;
     const uint64_t frame = s.projFrame ? s.projFrame : frames.load(std::memory_order_relaxed) + 1;
-    if (!proj_jitter(eye, frame, a.jitter, cut, jwhy) && say(kSayFocusAaJitter, 4))
+    const bool measured = proj_jitter(eye, frame, a.jitter, cut, jwhy);
+    if (arm && arm->hasTold) {  // the jitter the mod told (its game's own), the measured one its cross-check
+        static std::atomic<uint32_t> told{0};
+        if (told.fetch_add(1) % 600 == 0)
+            logf(
+                "d3d12 multiview: focus aa: focus view %d jitter: told %.4f,%.4f eye px, measured %s%.4f,%.4f (the "
+                "told one used)",
+                eye, arm->told[0], arm->told[1], measured ? "" : "(none: ", a.jitter[0], a.jitter[1]);
+        a.jitter[0] = arm->told[0], a.jitter[1] = arm->told[1];
+    } else if (!measured && say(kSayFocusAaJitter, 4)) {
         logf("d3d12 multiview: focus aa: focus view %d gets jitter 0: %s", eye, jwhy.c_str());
+    }
     if (cut) a.flags |= kFocusAaReset;
     // Queued: it runs in focus_aa's deferred list, recorded and submitted right after the game's whole
     // ExecuteCommandLists that holds this list and its final pass, every room's state then the explicit barriers of
@@ -6066,6 +6275,8 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     j.frame = frameNow;
     j.writeMark = s.roomWrites.size();
     j.gen = s.recordGen;
+    j.exposure = arm ? arm->exposure : nullptr;
+    for (int k = 0; k < 3; ++k) aaRoleRoom[k].store(j.in[k], std::memory_order_relaxed);
     if (s.roomWritesFull) {
         aa_not_run(eye, "its list's room writes overflowed (not followed exactly)");
         return 0;
@@ -6085,7 +6296,7 @@ void aa_fire(List* l, bool draw) {
         ListState::AaArm& m = s.aaArm[eye];
         if (!m.on) continue;
         const ListState::AaArm armed = m;
-        aa_run(l, s, eye, armed.in, armed.out, -1, armed.site);
+        aa_run(l, s, eye, armed.in, armed.out, -1, armed.site, &armed);
     }
 }
 // The list closes with an eye still armed (no draw after its trigger): declined that frame, nothing of ours runs.
@@ -6216,6 +6427,9 @@ int aa_arm(const FocusAaInputs& in) {
     m.site = kAaSiteAfterUpscaler;
     m.in[0] = in.colour, m.in[1] = in.depth, m.in[2] = in.motion;
     m.out = in.gameOutput;
+    m.hasTold = in.jitter[0] != 0 || in.jitter[1] != 0;
+    m.told[0] = in.jitter[0], m.told[1] = in.jitter[1];
+    m.exposure = in.exposure;
     return 1;
 }
 
@@ -7811,6 +8025,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             why = finalRoomsOnly.load(std::memory_order_relaxed)
                       ? final_scene(roomRead, roomReadFormat, nRoomRead, sceneTex, sceneRoom, sceneInput)
                       : final_scene(texRead, texReadFormat, nTexRead, sceneTex, sceneRoom, sceneInput);
+        if (!why) plan.sceneTex = sceneTex;
         if (!why && sceneInput && !room_of(sceneInput)) {
             // (fed from the scene copy: not a veil to resample, not an atlas-size read in the eye layout)
             veils.erase(std::remove_if(veils.begin(), veils.end(),
@@ -8393,6 +8608,7 @@ struct FinalCapture {
     std::vector<ID3D12Resource*> reads;  // the textures its tables read (rooms through slice-1 views)
     std::vector<ComPtr<ID3D12Resource>> readRefs;  // (held, as the pipeline)
     std::vector<uint32_t> readWhere;               // each read's root parameter << 16 | slot in its table
+    ComPtr<ID3D12Resource> sceneRef;               // our scene copy it reads (plan.sceneTex), held
 };
 // A texture the final pass reads, for a refusal line: where it is bound, what it is, how it was made.
 std::string describe_read(ID3D12Resource* r, uint32_t where) {
@@ -8575,6 +8791,7 @@ bool aa_capture_final(List* l, ListState& s, const PostPlan& plan) {
     c.hasIb = s.hasIb;
     c.draw = s.lastDraw;
     c.plan = plan;
+    c.sceneRef = plan.sceneTex;
     c.finalTarget = s.finalTarget.resource;
     std::vector<FinalCapture> gone;  // (destroyed after the lock: see aa_drop_finals)
     std::lock_guard<std::mutex> lock(aaJobLock);
@@ -9002,6 +9219,94 @@ void say_written_after(const AaJob& j, const std::unordered_map<const void*, uin
             later ? "a later submission wrote it too" : "no later submission wrote it");
     }
 }
+// "Ours in, ours out" for a deferred job (the chain off): colour our scene copy, depth and vectors our copies made at
+// the end of the stereo passes that drew them this frame, the result into our scene copy; the vectors' scale from the
+// encoding of the pipeline that drew them. Null, or why not.
+const char* deferred_ours(const AaJob& j, const FinalCapture& f, FocusAaInputs& a,
+                          std::vector<ComPtr<ID3D12Resource>>& keep) {
+    RoleCopy d, v;
+    {
+        std::lock_guard<std::mutex> lock(roleLock);
+        d = roleCopy[1];
+        v = roleCopy[2];
+    }
+    const uint64_t now = frames.load(std::memory_order_relaxed);
+    if (!d.tex || d.room != j.in[1] || d.frame + 1 < now)
+        return "deferred: our depth copy not made this frame (no stereo pass into its room ended since)";
+    if (!v.tex || v.room != j.in[2] || v.frame + 1 < now)
+        return "deferred: our vectors copy not made this frame (no stereo pass into its room ended since)";
+    Velocity enc;
+    if (!velocity_of(v.writer, enc))
+        return "deferred: the vectors' pipeline has no motion-vector encoding the core recognises (its line says why)";
+    Geometry g;
+    AcquireSRWLockShared(&geometryLock);
+    g = slotGeometry[f.plan.slot % kFrames];
+    ReleaseSRWLockShared(&geometryLock);
+    if (!g.eyeW || !g.eyeH) return "deferred: no geometry in the final pass's slot";
+    a.ours[0] = f.plan.sceneTex, a.ours[1] = d.tex.Get(), a.ours[2] = v.tex.Get();
+    a.oursOut = f.plan.sceneTex;
+    a.oursState = kSceneRest;
+    a.geometrySlot = static_cast<int>(f.plan.slot);
+    a.motionScale[0] = enc.perNdc[0] * static_cast<float>(g.eyeW);
+    a.motionScale[1] = enc.perNdc[1] * static_cast<float>(g.eyeH);
+    keep.push_back(d.tex);  // (held until our list's fence passed, as the capture)
+    keep.push_back(v.tex);
+    return nullptr;
+}
+// The game's exposure (the mod's trigger named it) copied into a 1x1 of ours in our deferred list, from the state the
+// queue's book holds (the never-moved rule too); not exact: none (the mod's upscaler then declines: no guessed one).
+ComPtr<ID3D12Resource> aaExposure[2];
+void deferred_exposure(ID3D12GraphicsCommandList* l, const AaJob& j, FocusAaInputs& a) {
+    a.exposureWanted = true;
+    a.exposure = nullptr;
+    D3D12_RESOURCE_STATES st{};
+    const char* why = "";
+    if (!book_state(j.exposure, 0, st, why)) {
+        if (say(kSayFocusAaExposure, 4))
+            logf("d3d12 multiview: focus aa: deferred: the game's exposure not copied: %s: %s", why,
+                 describe_read(j.exposure, UINT32_MAX).c_str());
+        return;
+    }
+    const D3D12_RESOURCE_DESC ed = real_desc(j.exposure);
+    ComPtr<ID3D12Resource>& ours = aaExposure[j.eye & 1];
+    if (!ours || ours->GetDesc().Format != ed.Format || ours->GetDesc().Width != ed.Width ||
+        ours->GetDesc().Height != ed.Height) {
+        D3D12_RESOURCE_DESC d = ed;
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        d.MipLevels = 1;
+        d.DepthOrArraySize = 1;
+        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        Own own;
+        ComPtr<ID3D12Resource> made;
+        if (ed.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
+                                                   IID_PPV_ARGS(&made))))
+            return;
+        bury(std::move(ours));
+        ours = made;
+    }
+    D3D12_RESOURCE_BARRIER b[2] = {};
+    UINT nb = 0;
+    if (st != D3D12_RESOURCE_STATE_COPY_SOURCE)
+        b[nb++].Transition = {j.exposure, 0, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    b[nb++].Transition = {ours.Get(), 0, kSceneRest, D3D12_RESOURCE_STATE_COPY_DEST};
+    D3D12_TEXTURE_COPY_LOCATION to{ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        from{j.exposure, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    {
+        Own own;
+        barrierOriginal(l, nb, b);
+        copyRegionOriginal(l, &to, 0, 0, 0, &from, nullptr);
+        for (UINT i = 0; i < nb; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
+        barrierOriginal(l, nb, b);
+    }
+    a.exposure = ours.Get();
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true))
+        logf(
+            "d3d12 multiview: focus aa: deferred: the game's exposure %p (state 0x%x, from the queue's book) copied "
+            "into ours for the mod's upscaler",
+            static_cast<void*>(j.exposure), static_cast<unsigned>(st));
+}
 std::atomic<uint64_t> aaDeferredTicks{0};  // our time on the submitting thread (the book, our list, NGX)
 std::atomic<uint64_t> aaBookTicks{0};      // ... of it, the book and the checks before anything is recorded
 uint64_t aaDeferredTicksNow() {
@@ -9124,7 +9429,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     std::unordered_map<const void*, const void*> lastQueue;
     std::unordered_map<const void*, uint64_t> seqOf;
     std::vector<const void*> need(f.reads.begin(), f.reads.end());
-    for (const AaJob& j : mine) need.insert(need.end(), {j.in[0], j.in[1], j.in[2], j.target});
+    for (const AaJob& j : mine) need.insert(need.end(), {j.in[0], j.in[1], j.in[2], j.target, j.exposure});
     AcquireSRWLockShared(&closedLock);
     const auto bookIt = queueBooks.find(q);
     for (const void* res : need) {
@@ -9202,7 +9507,9 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         // are then: the focus AA takes the same end-of-submission contents. A room written after the trigger is
         // named once (what wrote it, which slices), not refused.
         say_written_after(j, seqOf);
-        if (std::find(f.reads.begin(), f.reads.end(), j.target) == f.reads.end()) {
+        // The chain off: the final pass reads our scene copy, so the work is "ours in, ours out" (deferred_ours).
+        const bool oursPath = f.plan.sceneTex != nullptr;
+        if (!oursPath && std::find(f.reads.begin(), f.reads.end(), j.target) == f.reads.end()) {
             aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
             aa_count("deferred: its hand-back target isn't read by the final pass (the AA would never be seen)");
             if (say(kSayFocusAaTargetNotRead, 4))
@@ -9222,6 +9529,17 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         a.motionScale[0] = j.motionScale[0], a.motionScale[1] = j.motionScale[1];
         a.flags = j.flags;
         a.exactOnly = true;
+        if (oursPath) {
+            const char* no = deferred_ours(j, f, a, finals.back().readRefs);
+            if (no) {
+                aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
+                aa_count(no);
+                if (say(kSayFocusAaOurs, 8))
+                    logf("d3d12 multiview: focus aa: deferred: eye %d not done: %s", j.eye, no);
+                continue;
+            }
+        }
+        if (j.exposure) deferred_exposure(l, j, a);
         spliceGameList = j.gameList;  // (the mod's upscaler matches the trigger's list: FocusUpscale::gameList)
         const int ran = focus_aa(a);
         spliceGameList = nullptr;
@@ -11480,6 +11798,8 @@ struct FocusAa {
         FocusAaHistory history;
         bool said = false;
         bool saidMod = false;  // the first focus view done by the mod's upscaler logged (even after an FSR line)
+        bool modWorked = false;  // the mod's upscaler did one: no FSR after it this session (no switching pops)
+        uint64_t lastFrame = 0;  // frames when it last ran (a gap: the history reset)
     } eyes[2];
     uint64_t slot = 0;  // the ring's next pair
     // The last second's tally (one line a second while it runs).
@@ -11705,7 +12025,8 @@ void set_focus_upscaler(FocusUpscaleFn fn, void* context) {
 int focus_aa(const FocusAaInputs& in) {
     // (every exit says why: the per-second "not done, by reason" line counts it even when its own line is spent)
     if (!opts.focusAa) return aa_count("focus_aa off (the player's [experiment] focus_aa)"), 0;
-    if (!in.list || in.eye < 0 || in.eye > 1 || !in.colour || !in.depth || !in.motion || !in.gameOutput)
+    if (!in.list || in.eye < 0 || in.eye > 1 ||
+        (!(in.ours[0] && in.oursOut) && (!in.colour || !in.depth || !in.motion || !in.gameOutput)))
         return aa_count("an input, the list or the output missing"), 0;
     if (!is_active()) return aa_count("the focus views aren't drawn now (doubling off or the session not running)"), 0;
     if (post_blocked()) return aa_count("post blocked (the post line says why)"), 0;
@@ -11727,11 +12048,27 @@ int focus_aa(const FocusAaInputs& in) {
         return aa_count("off for the session (FSR or our shader didn't start: the line above)"), 0;
     }
     Geometry g;
-    if (!geometry_now(g)) return aa_refuse("no focus geometry yet", in.eye);
+    if (in.geometrySlot >= 0) {  // (the frame the final pass we draw again was recorded with)
+        AcquireSRWLockShared(&geometryLock);
+        g = slotGeometry[static_cast<uint32_t>(in.geometrySlot) % kFrames];
+        ReleaseSRWLockShared(&geometryLock);
+        if (!g.focusW || !g.focusH) return aa_refuse("no focus geometry in the final pass's slot", in.eye);
+    } else if (!geometry_now(g)) {
+        return aa_refuse("no focus geometry yet", in.eye);
+    }
+    const bool oursPath = in.ours[0] && in.ours[1] && in.ours[2] && in.oursOut;
     FocusSource src[3];
     ID3D12Resource* tex[3] = {in.colour, in.depth, in.motion};
     static const char* kInput[3] = {"its colour", "its depth", "its motion vectors"};
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 3 && oursPath; ++i) {  // (ours: laid out as slice 1, in a state we keep)
+        src[i].room = in.ours[i];
+        src[i].format = in.ours[i]->GetDesc().Format;
+        src[i].state = in.oursState;
+        src[i].stateFrom = 1;
+        src[i].how = 1;
+        focus_rects(g, src[i].rect, src[i].density);
+    }
+    for (int i = 0; i < 3 && !oursPath; ++i) {
         if (!focus_source(in.list, tex[i], src[i])) {
             char t[96];
             std::snprintf(t, sizeof(t), "%s has no focus views the core can find", kInput[i]);
@@ -11743,7 +12080,7 @@ int focus_aa(const FocusAaInputs& in) {
     const int stateFrom[3] = {src[0].stateFrom, src[1].stateFrom, src[2].stateFrom};
     // Exact states only with the mod's upscaler, and at the final pass (in.exactOnly): a carried state only when exact.
     const bool exact = strict || in.exactOnly;
-    if (const char* why = focus_aa_strict_refusal(exact, stateFrom, room_of(in.gameOutput))) {
+    if (const char* why = oursPath ? nullptr : focus_aa_strict_refusal(exact, stateFrom, room_of(in.gameOutput))) {
         for (int i = 0; i < 3; ++i)  // (which input: its room, the state carried and why not exact, to fix it)
             if (src[i].stateFrom != 1 && src[i].stateFrom != 3 && say(kSayFocusAaWhich, 8))
                 logf("d3d12 multiview: focus aa: focus view %d: %s's room texture %p (fmt %d) state 0x%x %s%s", in.eye,
@@ -11757,7 +12094,7 @@ int focus_aa(const FocusAaInputs& in) {
     if (!w || !h) return aa_refuse("an empty focus view", in.eye);
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const DXGI_FORMAT formats[4] = {aa_typed(src[0].format), aa_typed(src[1].format), aa_typed(src[2].format),
-                                    aa_typed(in.gameOutput->GetDesc().Format)};
+                                    aa_typed((oursPath ? in.oursOut : in.gameOutput)->GetDesc().Format)};
     const bool remade = me.w != w || me.h != h || std::memcmp(me.formats, formats, sizeof(formats)) != 0;
     if (!aa_texture(d.Get(), me.colour, w, h, formats[0], false, read) ||
         !aa_texture(d.Get(), me.depth, w, h, formats[1], false, read) ||
@@ -11792,7 +12129,10 @@ int focus_aa(const FocusAaInputs& in) {
     // The history: kept, reprojected by the box's move, or reset (and why).
     const FocusPlace place = focus_place(g, in.eye);
     float shift[2];
-    const int reset = focus_aa_reset(me.history, place, (in.flags & kFocusAaReset) != 0,
+    // (a frame it didn't run in: the history it holds isn't the frame before)
+    const uint64_t frameNow = frames.load(std::memory_order_relaxed);
+    const bool gap = me.lastFrame && frameNow > me.lastFrame + 1;
+    const int reset = focus_aa_reset(me.history, place, (in.flags & kFocusAaReset) != 0 || gap,
                                      std::clamp(opts.focusAaJumpPercent, 1u, 100u) / 100.0, shift);
     float moved[2] = {0, 0};  // (the box's move as the log tells it, before the history takes this frame's place)
     if (me.history.have)
@@ -11800,9 +12140,29 @@ int focus_aa(const FocusAaInputs& in) {
     if (reset == kAaSize || reset == kAaDensity || reset == kAaJump || reset == kAaFirst) shift[0] = shift[1] = 0;
     // The focus views out of slice 1 (the core moves slice 1 from its state and back).
     ID3D12Resource* ours[3] = {me.colour.Get(), me.depth.Get(), me.vectorsIn.Get()};
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 3 && !oursPath; ++i)
         if (!focus_copy(in.list, src[i], in.eye, ours[i], read))
             return aa_refuse("a focus view not copied out (the core's line above says why)", in.eye);
+    if (oursPath) {  // the eye's rect out of each texture of ours (from its rest state and back)
+        const uint32_t* rc = src[0].rect[in.eye];
+        const D3D12_BOX box{rc[0], rc[1], 0, rc[0] + rc[2], rc[1] + rc[3], 1};
+        D3D12_RESOURCE_BARRIER b[6] = {};
+        UINT nb = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (i && in.ours[i] == in.ours[0]) continue;
+            b[nb++].Transition = {in.ours[i], 0, in.oursState, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        }
+        for (int i = 0; i < 3; ++i) b[nb++].Transition = {ours[i], 0, read, D3D12_RESOURCE_STATE_COPY_DEST};
+        Own own;
+        barrierOriginal(in.list, nb, b);
+        for (int i = 0; i < 3; ++i) {
+            D3D12_TEXTURE_COPY_LOCATION to{ours[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                from{in.ours[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            copyRegionOriginal(in.list, &to, 0, 0, 0, &from, &box);
+        }
+        for (UINT i = 0; i < nb; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
+        barrierOriginal(in.list, nb, b);
+    }
     const float density[2] = {src[0].density[0], src[0].density[1]};
     const float scale[2] = {(in.motionScale[0] ? in.motionScale[0] : 1.0f) * density[0],
                             (in.motionScale[1] ? in.motionScale[1] : 1.0f) * density[1]};
@@ -11873,12 +12233,16 @@ int focus_aa(const FocusAaInputs& in) {
             u.jitter[0] = e.jitterX, u.jitter[1] = e.jitterY;
             u.reset = e.reset;
             u.gameList = spliceGameList ? spliceGameList : static_cast<const void*>(l);
+            u.exposure = in.exposure;
+            u.exposureWanted = in.exposureWanted;
             asked = true;
             upscaled = upscaler(upscalerContext, u);
+            if (upscaled) me.modWorked = true;
         }
         bool evaluated = upscaled;
         unsigned result = 0;
-        if (!upscaled && fsr_view()) {
+        // (once the mod's upscaler worked, never FSR in its place: switching between them pops)
+        if (!upscaled && !(asked && me.modWorked) && fsr_view()) {
             fsr::Resources12 r;
             r.colour = me.colour.Get();
             r.depth = me.depth.Get();
@@ -11898,10 +12262,27 @@ int focus_aa(const FocusAaInputs& in) {
     }
     me.history.have = true;
     me.history.last = place;
+    me.lastFrame = frameNow;
     ++aa.resets[reset];
     if (reset != kAaKeep) bump(kFocusAaResets);
-    const int handed = hand_back_as(in.list, in.gameOutput, in.eye, me.output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                    in.gameOutputState);
+    int handed = 0;
+    if (oursPath) {  // into our texture's eye rect (the one the final pass we draw again reads)
+        const uint32_t* rc = src[0].rect[in.eye];
+        const D3D12_BOX box{0, 0, 0, rc[2], rc[3], 1};
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {in.oursOut, 0, in.oursState, D3D12_RESOURCE_STATE_COPY_DEST};
+        D3D12_TEXTURE_COPY_LOCATION to{in.oursOut, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            from{me.output.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        Own own;
+        barrierOriginal(in.list, 1, &b);
+        copyRegionOriginal(in.list, &to, rc[0], rc[1], 0, &from, &box);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        barrierOriginal(in.list, 1, &b);
+        handed = 1;
+    } else {
+        handed = hand_back_as(in.list, in.gameOutput, in.eye, me.output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                              in.gameOutputState);
+    }
     if (!handed) return aa_refuse("not handed back (the core's line above says why)", in.eye);
     bump(kFocusAa);
     const FocusAaBy by = focus_aa_by(strict, asked, upscaled, !upscaled);
@@ -11925,8 +12306,9 @@ int focus_aa(const FocusAaInputs& in) {
             scale[1], density[0], density[1], in.jitter[0] * density[0], in.jitter[1] * density[1], in.jitter[0],
             in.jitter[1], in.flags & kFocusAaHdr ? "HDR, FSR's own exposure" : "0..1 colour, exposure 1",
             static_cast<int>(formats[3]),
-            handed == 1 ? "put into slice 1 of the game's output's room texture"
-                        : "pending: read in place of the game's output by its next pass made again on slice 1",
+            oursPath      ? "put into our scene copy (what the final pass drawn again reads)"
+            : handed == 1 ? "put into slice 1 of the game's output's room texture"
+                          : "pending: read in place of the game's output by its next pass made again on slice 1",
             strict ? "; exact states only (the mod's upscaler asked for)" : "");
     }
     if (asked && !upscaled && say(kSayFocusAaDecline, 12))

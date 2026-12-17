@@ -581,6 +581,9 @@ typedef struct SqvfrFocusAaInputs {
     int32_t flags;        /* SQVFR_FOCUS_AA_* */
     float frameMs;        /* since the last frame (0: 11.1) */
     float cameraNear, cameraFar, fovY; /* metres, radians (0: 0.1, 10000, 1.5) */
+    /* Appended to ABI 1 (2026-12-17): the game's exposure texture (1x1) its upscaler reads, or null. The core copies
+     * it for the mod's upscaler (SqvfrFocusUpscale::exposure) where its state is exact (focus_aa_after_upscaler). */
+    void* exposure;
 } SqvfrFocusAaInputs;
 enum {
     SQVFR_FOCUS_AA_HDR = 1,            /* linear HDR colour (FSR's own exposure); else 0..1 */
@@ -614,6 +617,11 @@ typedef struct SqvfrFocusUpscale {
      * the work on a list of its own submitted right before that one (`list` then differs): match the game's own
      * calls of that frame against this. */
     void* gameList;
+    /* Appended to ABI 1 (2026-12-17): the core's 1x1 copy of the game's exposure
+     * (SqvfrFocusAaInputs::exposure), a shader resource; null when the game gave none, or when its state wasn't exact
+     * where the copy was recorded (exposureWanted 1 then: decline rather than guess one). */
+    void* exposure;
+    int32_t exposureWanted;
 } SqvfrFocusUpscale;
 /* 1: `output` upscaled; 0: FSR does this one. */
 typedef int32_t (*SqvfrFocusUpscaleFn)(void* context, const SqvfrFocusUpscale* in);

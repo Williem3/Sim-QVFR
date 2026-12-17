@@ -1063,6 +1063,7 @@ mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in) {
     f.cameraNear = pos(a.cameraNear);
     f.cameraFar = pos(a.cameraFar);
     f.fovY = pos(a.fovY);
+    f.exposure = static_cast<ID3D12Resource*>(a.exposure);  // (null for a mod whose struct ends before it)
     return f;
 }
 int32_t mv12_focus_aa(const SqvfrFocusAaInputs* in) {
@@ -1093,6 +1094,8 @@ bool mv12_upscale(void* context, const mv12::FocusUpscale& u) {
     }
     in.reset = u.reset ? 1 : 0;
     in.gameList = const_cast<void*>(u.gameList);
+    in.exposure = u.exposure;
+    in.exposureWanted = u.exposureWanted ? 1 : 0;
     // (the mod's code, under its guard like every other callback: a fault there turns the mod off, FSR goes on)
     return mod_call("d3d12_multiview.focus_upscaler", fn, context, static_cast<const SqvfrFocusUpscale*>(&in)) == 1;
 }

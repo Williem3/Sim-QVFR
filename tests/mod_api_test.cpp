@@ -3269,6 +3269,19 @@ void d3d12_multiview_append() {
               readCut.frameMs == 0.0f,
           "focus aa inputs: read as far as their size (cut before flags: no flags, the defaults after); a NaN or "
           "negative value its default; flags the core doesn't know dropped");
+    {  // exposure (appended 2026-12-17): a mod's struct ending before it (every mod built before) gives none
+        SqvfrFocusAaInputs withExposure = aaIn;
+        withExposure.exposure = reinterpret_cast<void*>(0x70);
+        SqvfrFocusAaInputs olderMod = withExposure;
+        olderMod.size = static_cast<uint32_t>(offsetof(SqvfrFocusAaInputs, exposure));
+        const auto fullExp = simqvfr::mod_api::mv12_focus_aa_args(&withExposure);
+        const auto cutExp = simqvfr::mod_api::mv12_focus_aa_args(&olderMod);
+        check(fullExp.exposure == reinterpret_cast<ID3D12Resource*>(0x70) && cutExp.exposure == nullptr &&
+                  cutExp.eye == 1 && cutExp.flags == fullExp.flags,
+              "focus aa inputs: exposure appended at the end; an olderMod mod's struct (cutExp before it) gives none, "
+              "the "
+              "rest as before");
+    }
     // SqvfrD3D12MultiViewStart::focusAa (appended 2026-12-17) after stages: a start cut before it (every mod built
     // before it) asks for no automatic focus AA; with it, only the flags the core knows.
     SqvfrD3D12MultiViewStart aaStart{sizeof(SqvfrD3D12MultiViewStart)};
@@ -3339,14 +3352,17 @@ void d3d12_multiview_append() {
     u.jitter[0] = 0.25f, u.jitter[1] = -0.5f;
     u.reset = true;
     u.gameList = reinterpret_cast<const void*>(0x60);
+    u.exposure = reinterpret_cast<ID3D12Resource*>(0x70);
+    u.exposureWanted = true;
     t->set_focus_upscaler(fake, &seen);
     const bool done1 = simqvfr::mod_api::mv12_upscale(&seen, u);
-    const bool marshalled = seen.calls == 1 && seen.in.size == sizeof(SqvfrFocusUpscale) && seen.in.list == u.list &&
-                            seen.in.eye == 1 && seen.in.colour == u.colour && seen.in.depth == u.depth &&
-                            seen.in.motion == u.motion && seen.in.output == u.output && seen.in.width == 640 &&
-                            seen.in.height == 480 && seen.in.density[0] == 5.0f && seen.in.density[1] == 4.5f &&
-                            seen.in.jitter[0] == 0.25f && seen.in.jitter[1] == -0.5f && seen.in.reset == 1 &&
-                            seen.in.gameList == reinterpret_cast<void*>(0x60);
+    const bool marshalled =
+        seen.calls == 1 && seen.in.size == sizeof(SqvfrFocusUpscale) && seen.in.list == u.list && seen.in.eye == 1 &&
+        seen.in.colour == u.colour && seen.in.depth == u.depth && seen.in.motion == u.motion &&
+        seen.in.output == u.output && seen.in.width == 640 && seen.in.height == 480 && seen.in.density[0] == 5.0f &&
+        seen.in.density[1] == 4.5f && seen.in.jitter[0] == 0.25f && seen.in.jitter[1] == -0.5f && seen.in.reset == 1 &&
+        seen.in.gameList == reinterpret_cast<void*>(0x60) && seen.in.exposure == reinterpret_cast<void*>(0x70) &&
+        seen.in.exposureWanted == 1 && offsetof(SqvfrFocusUpscale, exposure) > offsetof(SqvfrFocusUpscale, gameList);
     seen.answer = 0;
     const bool done0 = simqvfr::mod_api::mv12_upscale(&seen, u);
     seen.answer = 2;

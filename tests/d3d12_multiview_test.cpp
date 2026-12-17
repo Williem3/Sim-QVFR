@@ -5453,6 +5453,471 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                           "the scene colour and read as its slice 1: the focus image is the tonemap of the scene's "
                           "slice 1; chosen among room reads only, none");
                 }
+                // ---- focus_aa as ACE drives it (the chain off): an offline fixture of ACE's frame, checked on PIXELS.
+                // Each frame: S the stereo scene (colour and depth rooms), V a stereo velocity pass (a vectors room,
+                // 0.5 x (current - previous) NDC by its pixel shader), M a later writer (the scene colour cleared,
+                // both slices, after S), B and C as above, F the final pass with the mod's trigger (its told jitter,
+                // its exposure: a 1x1 only a followed list ever moved) armed before its draw. The fake upscaler
+                // passes its colour through, marks a 4x4 corner, and reads back what it was given. Asserted: the
+                // focus image shows the mark (the AA reaches what the final pass reads), the colour it got is S's
+                // (not M's clear), its vectors are the expected focus pixels for the known camera move (sign and
+                // size), its jitter the told one x density, its exposure the test's value, both eyes every frame.
+                {
+                    mv::set_stages(mv::kStagePost | mv::kStageDlss, false);
+                    mv::set_focus_aa_for_tests(true, mv::kFocusAaAuto | mv::kFocusAaModUpscaler);
+                    std::string verr;
+                    static const char kVelVs[] = R"(
+cbuffer Pass : register(b1) { float4x4 view0, view1, proj0, proj1, plain0, plain1, prev0, prev1; };
+cbuffer Obj : register(b2) { float4x4 model; };
+struct VOut { float4 pos : SV_Position; float4 cur : SCREEN_POS; float4 old : SCREEN_POS_PREVIOUS;
+              uint vp : SV_ViewportArrayIndex; };
+VOut main(float3 p : POSITION, uint id : SV_InstanceID) {
+    const bool right = (id & 1) != 0;
+    const float4 w = mul(float4(p, 1), model);
+    const float4 v = mul(w, right ? view1 : view0);
+    VOut o;
+    o.pos = mul(v, right ? proj1 : proj0);
+    o.cur = mul(v, right ? plain1 : plain0);
+    o.old = mul(w, right ? prev1 : prev0);
+    o.vp = id & 1;
+    return o;
+})";
+                    static const char kVelPs[] = R"(
+float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCREEN_POS_PREVIOUS) : SV_Target {
+    return 0.5 * (cur.xy / cur.w - old.xy / old.w);
+})";
+                    const auto vvs =
+                        dxil::compile_hlsl(kVelVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &verr);
+                    const auto vps =
+                        dxil::compile_hlsl(kVelPs, {L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &verr);
+                    D3D12_ROOT_PARAMETER vp2[2] = {};
+                    vp2[0].ParameterType = vp2[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                    vp2[0].Descriptor = {1, 0};
+                    vp2[1].Descriptor = {2, 0};
+                    const auto vBlob =
+                        serialize({2, vp2, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+                    ComPtr<ID3D12RootSignature> vRoot;
+                    r.device->CreateRootSignature(0, vBlob.data(), vBlob.size(), IID_PPV_ARGS(&vRoot));
+                    D3D12_INPUT_ELEMENT_DESC vl[] = {{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
+                                                      D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC vpd{};
+                    vpd.pRootSignature = vRoot.Get();
+                    vpd.VS = {vvs.data(), vvs.size()};
+                    vpd.PS = {vps.data(), vps.size()};
+                    vpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                    vpd.SampleMask = UINT_MAX;
+                    vpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                    vpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                    vpd.InputLayout = {vl, 1};
+                    vpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                    vpd.NumRenderTargets = 1;
+                    vpd.RTVFormats[0] = DXGI_FORMAT_R16G16_FLOAT;
+                    vpd.SampleDesc.Count = 1;
+                    const uint64_t twins0 = mv::count(mv::kTwinsMade);
+                    ComPtr<ID3D12PipelineState> vPso;
+                    r.device->CreateGraphicsPipelineState(&vpd, IID_PPV_ARGS(&vPso));
+                    const auto vUntil = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                    while (mv::count(mv::kTwinsMade) == twins0 && std::chrono::steady_clock::now() < vUntil)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    // the vectors room (an atlas RG16F render target), its view; the constants (identity matrices,
+                    // the previous frame's moved by t in NDC: the vectors -t/2 everywhere)
+                    D3D12_RESOURCE_DESC vd2 = colour->GetDesc();
+                    vd2.Format = DXGI_FORMAT_R16G16_FLOAT;
+                    ComPtr<ID3D12Resource> velRoom, vConst, vQuad, expoIn, expoUp, mark, rb;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &vd2,
+                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                      IID_PPV_ARGS(&velRoom));
+                    ComPtr<ID3D12DescriptorHeap> vRtvHeap;
+                    const D3D12_DESCRIPTOR_HEAP_DESC vrh{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                    r.device->CreateDescriptorHeap(&vrh, IID_PPV_ARGS(&vRtvHeap));
+                    const D3D12_CPU_DESCRIPTOR_HANDLE velRtv = vRtvHeap->GetCPUDescriptorHandleForHeapStart();
+                    D3D12_RENDER_TARGET_VIEW_DESC vrv{};
+                    vrv.Format = DXGI_FORMAT_R16G16_FLOAT;
+                    vrv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                    r.device->CreateRenderTargetView(velRoom.Get(), &vrv, velRtv);
+                    const float tMove[2] = {0.1f, -0.2f};
+                    D3D12_RESOURCE_DESC cbd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                            0,
+                                            1024,
+                                            1,
+                                            1,
+                                            1,
+                                            DXGI_FORMAT_UNKNOWN,
+                                            {1, 0},
+                                            D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                            D3D12_RESOURCE_FLAG_NONE};
+                    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &cbd,
+                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                      IID_PPV_ARGS(&vConst));
+                    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &cbd,
+                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vQuad));
+                    {
+                        float* c = nullptr;
+                        vConst->Map(0, nullptr, reinterpret_cast<void**>(&c));
+                        std::memset(c, 0, 1024);
+                        for (int m = 0; m < 9; ++m)  // 8 Pass matrices, then (at 512) the model: identity
+                            for (int k = 0; k < 4; ++k) c[(m == 8 ? 128 : m * 16) + k * 4 + k] = 1.0f;
+                        for (int m = 6; m < 8; ++m) {  // prev0, prev1 (column-major: register k is column k)
+                            c[m * 16 + 0 * 4 + 3] = tMove[0];
+                            c[m * 16 + 1 * 4 + 3] = tMove[1];
+                        }
+                        vConst->Unmap(0, nullptr);
+                        float* q = nullptr;
+                        vQuad->Map(0, nullptr, reinterpret_cast<void**>(&q));
+                        const float quad[12] = {-1, -1, 0.5f, -1, 1, 0.5f, 1, -1, 0.5f, 1, 1, 0.5f};
+                        std::memcpy(q, quad, sizeof(quad));
+                        vQuad->Unmap(0, nullptr);
+                    }
+                    // the exposure: a 1x1 R32F the game's upscaler reads, 0.75, its state set by a followed list
+                    D3D12_RESOURCE_DESC exd = colour->GetDesc();
+                    exd.Width = exd.Height = 1;
+                    exd.Format = DXGI_FORMAT_R32_FLOAT;
+                    exd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &exd,
+                                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                      IID_PPV_ARGS(&expoIn));
+                    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &cbd,
+                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                      IID_PPV_ARGS(&expoUp));
+                    {
+                        float* e = nullptr;
+                        expoUp->Map(0, nullptr, reinterpret_cast<void**>(&e));
+                        e[0] = 0.75f;
+                        expoUp->Unmap(0, nullptr);
+                        begin(nullptr);
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {expoIn.Get(), 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_COPY_DEST};
+                        r.list->ResourceBarrier(1, &b);
+                        D3D12_TEXTURE_COPY_LOCATION to{expoIn.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                            from{expoUp.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                        from.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_FLOAT, 1, 1, 1, 256};
+                        r.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        r.list->ResourceBarrier(1, &b);
+                        run();
+                    }
+                    // the mark: 4x4 of 0.5 (where the scene is the clear's -1: black there without it)
+                    D3D12_RESOURCE_DESC md = colour->GetDesc();
+                    md.Width = md.Height = 4;
+                    md.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                    {
+                        const mv::OwnScope own;  // (ours: never a room)
+                        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md,
+                                                          D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+                                                          IID_PPV_ARGS(&mark));
+                    }
+                    D3D12_RESOURCE_DESC rbd = cbd;
+                    rbd.Width = 4096;
+                    const D3D12_HEAP_PROPERTIES rbp{D3D12_HEAP_TYPE_READBACK};
+                    r.device->CreateCommittedResource(&rbp, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                      nullptr, IID_PPV_ARGS(&rb));
+                    {  // (the mark's value: cleared through a view of ours)
+                        ComPtr<ID3D12DescriptorHeap> mh;
+                        const D3D12_DESCRIPTOR_HEAP_DESC mhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                        r.device->CreateDescriptorHeap(&mhd, IID_PPV_ARGS(&mh));
+                        const mv::OwnScope own;
+                        r.device->CreateRenderTargetView(mark.Get(), nullptr, mh->GetCPUDescriptorHandleForHeapStart());
+                        r.allocator->Reset();
+                        r.list->Reset(r.allocator.Get(), nullptr);
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {mark.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET};
+                        r.list->ResourceBarrier(1, &b);
+                        const float half[4] = {0.5f, 0.5f, 0.5f, 1};
+                        r.list->ClearRenderTargetView(mh->GetCPUDescriptorHandleForHeapStart(), half, 0, nullptr);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        r.list->ResourceBarrier(1, &b);
+                        r.list->Close();
+                        ID3D12CommandList* lists[] = {r.list.Get()};
+                        r.queue->ExecuteCommandLists(1, lists);
+                        r.wait();
+                    }
+                    struct Seen {
+                        ID3D12Resource* mark = nullptr;
+                        ID3D12Resource* rb = nullptr;
+                        int calls = 0, withExposure = 0;
+                        float jitter[2] = {}, density[2] = {};
+                        uint32_t w = 0, h = 0;
+                    } seen;
+                    seen.mark = mark.Get();
+                    seen.rb = rb.Get();
+                    const auto fakeUp = [](void* context, const mv::FocusUpscale& u) -> bool {
+                        auto* sn = static_cast<Seen*>(context);
+                        ID3D12GraphicsCommandList* l = u.list;
+                        if (!l || !u.output || !u.colour || !u.motion) return false;
+                        ++sn->calls;
+                        sn->jitter[0] = u.jitter[0], sn->jitter[1] = u.jitter[1];
+                        sn->density[0] = u.density[0], sn->density[1] = u.density[1];
+                        sn->w = u.width, sn->h = u.height;
+                        const D3D12_RESOURCE_STATES in = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                        ID3D12Resource* srcs[3] = {u.colour, u.motion, nullptr};
+#ifdef SIMQVFR_MV12_FOCUS_AA_OURS
+                        if (u.exposure) srcs[2] = u.exposure, ++sn->withExposure;
+#endif
+                        // what it was given, one texel each (the colour and vectors at 2,2; the exposure)
+                        const DXGI_FORMAT fmts[3] = {u.colour->GetDesc().Format, u.motion->GetDesc().Format,
+                                                     srcs[2] ? srcs[2]->GetDesc().Format : DXGI_FORMAT_UNKNOWN};
+                        D3D12_RESOURCE_BARRIER b[4] = {};
+                        UINT nb = 0;
+                        for (int i = 0; i < 3; ++i)
+                            if (srcs[i])
+                                b[nb++].Transition = {srcs[i], 0,
+                                                      i == 2 ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                                             : in,
+                                                      D3D12_RESOURCE_STATE_COPY_SOURCE};
+                        b[nb++].Transition = {u.output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                              D3D12_RESOURCE_STATE_COPY_DEST};
+                        l->ResourceBarrier(nb, b);
+                        for (int i = 0; i < 3; ++i) {
+                            if (!srcs[i]) continue;
+                            D3D12_TEXTURE_COPY_LOCATION to{sn->rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+                                from{srcs[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                            to.PlacedFootprint = {static_cast<UINT64>(i) * 1024, {fmts[i], 1, 1, 1, 256}};
+                            const D3D12_BOX one{i == 2 ? 0u : 2u, i == 2 ? 0u : 2u, 0,
+                                                i == 2 ? 1u : 3u, i == 2 ? 1u : 3u, 1};
+                            l->CopyTextureRegion(&to, 0, 0, 0, &from, &one);
+                        }
+                        D3D12_TEXTURE_COPY_LOCATION out{u.output, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                            col{u.colour, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                            mk{sn->mark, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                        l->CopyTextureRegion(&out, 0, 0, 0, &col, nullptr);  // (passed through)
+                        l->CopyTextureRegion(&out, 0, 0, 0, &mk, nullptr);   // (the corner marked)
+                        for (UINT i = 0; i < nb; ++i)
+                            std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
+                        l->ResourceBarrier(nb, b);
+                        return true;
+                    };
+                    mv::set_focus_upscaler(fakeUp, &seen);
+                    const float told[2] = {0.25f, -0.125f};
+                    ID3D12PipelineState* velPso = vPso.Get();
+                    auto velocityPass = [&]() {
+                        begin(velPso);
+                        r.list->OMSetRenderTargets(1, &velRtv, FALSE, nullptr);
+                        D3D12_VIEWPORT v2[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                                {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+                        D3D12_RECT s2[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+                        r.list->RSSetViewports(2, v2);
+                        r.list->RSSetScissorRects(2, s2);
+                        r.list->SetGraphicsRootSignature(vRoot.Get());
+                        r.list->SetGraphicsRootConstantBufferView(0, vConst->GetGPUVirtualAddress());
+                        r.list->SetGraphicsRootConstantBufferView(1, vConst->GetGPUVirtualAddress() + 512);
+                        r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                        const D3D12_VERTEX_BUFFER_VIEW qv{vQuad->GetGPUVirtualAddress(), 48, 12};
+                        r.list->IASetVertexBuffers(0, 1, &qv);
+                        r.list->DrawInstanced(4, 2, 0, 0);
+                        run();
+                    };
+                    auto laterWriter = [&]() {  // M: the scene colour cleared after S (both slices: the core's)
+                        begin(nullptr);
+                        const float seven[4] = {7, 7, 7, 7};
+                        r.list->ClearRenderTargetView(rtv, seven, 0, nullptr);
+                        run();
+                    };
+                    auto finalArmed = [&]() {  // F: the final pass, the mod's trigger armed before its draw
+                        begin(tonemapPso.Get());
+                        D3D12_RESOURCE_BARRIER b3[3] = {};
+                        b3[0].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b3[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b3[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(3, b3);
+                        for (int e = 0; e < 2; ++e) {
+                            mv::FocusAaInputs in;
+                            in.list = r.list.Get();
+                            in.eye = e;
+                            in.colour = colour.Get();
+                            in.depth = depth.Get();
+                            in.motion = velRoom.Get();
+                            in.gameOutput = colour.Get();
+                            in.jitter[0] = told[0], in.jitter[1] = told[1];
+#ifdef SIMQVFR_MV12_FOCUS_AA_OURS
+                            in.exposure = expoIn.Get();
+#endif
+                            mv::focus_aa_arm(in);
+                        }
+                        r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                        const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                        r.list->RSSetViewports(1, &whole);
+                        r.list->RSSetScissorRects(1, &sc);
+                        r.list->SetGraphicsRootSignature(gRoot.Get());
+                        r.list->SetGraphicsRootDescriptorTable(0, gpuAt(600));
+                        r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        r.list->DrawInstanced(3, 1, 0, 0);
+                        for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                        r.list->ResourceBarrier(3, b3);
+                        run();
+                    };
+                    auto frameAce = [&](bool m) {
+                        record(true);
+                        velocityPass();
+                        if (m) laterWriter();
+                        keptB(100);
+                        unseenC();
+                        finalArmed();
+                        mv::frame_from(g, 1.0, 0);
+                    };
+                    auto focusImg = [&]() {
+                        ID3D12Resource* img = nullptr;
+                        if (!mv::debug_image(img, fillState) || !img || img->GetDesc().Width != areaW)
+                            return std::vector<uint8_t>{};
+                        return bytes8(img, fillState, areaW, areaH, img->GetDesc().Format);
+                    };
+                    auto readRb = [&](float (&colourTexel)[4], float (&mvTexel)[2], float& expoTexel) {
+                        uint8_t* q = nullptr;
+                        rb->Map(0, nullptr, reinterpret_cast<void**>(&q));
+                        std::memcpy(colourTexel, q, 16);
+                        const uint16_t* h16 = reinterpret_cast<const uint16_t*>(q + 1024);
+                        auto half = [](uint16_t hv) {
+                            const uint32_t sgn = (hv >> 15) & 1, ex = (hv >> 10) & 31, man = hv & 1023;
+                            const float v = ex == 0
+                                                ? std::ldexp(static_cast<float>(man), -24)
+                                                : std::ldexp(static_cast<float>(man | 1024), static_cast<int>(ex) - 25);
+                            return sgn ? -v : v;
+                        };
+                        mvTexel[0] = half(h16[0]), mvTexel[1] = half(h16[1]);
+                        std::memcpy(&expoTexel, q + 2048, 4);
+                        rb->Unmap(0, nullptr);
+                    };
+                    // the plain image (no AA yet: the first frame learns which rooms are the inputs)
+                    frameAce(true);
+                    const std::vector<uint8_t> plainImg = focusImg();
+                    uint64_t v0f = 0, d0f = 0, v1f = 0, d1f = 0;
+                    int framesOk = 0, markBad = 0, restBad = 0, colourBad = 0, mvBad = 0, jitterBad = 0, expoBad = 0;
+                    float lastMv[2] = {}, lastColour[4] = {}, lastExpo = 0, wantMv[2] = {};
+                    const int kFixtureFrames = 20;
+                    uint64_t fl0 = 0, ff0 = 0, fx0 = 0, fl1 = 0, ff1 = 0, fx1 = 0;
+                    mv::deferred_counts(fl0, ff0, fx0);
+                    const uint64_t finals0 = mv::final_passes();
+                    for (int fr = 0; fr < kFixtureFrames; ++fr) {
+                        mv::deferred_views(v0f, d0f);
+                        const int calls0 = seen.calls;
+                        frameAce(true);
+                        mv::deferred_views(v1f, d1f);
+                        const std::vector<uint8_t> fimg = focusImg();
+                        float ct[4] = {}, mt[2] = {}, et = 0;
+                        readRb(ct, mt, et);
+                        // marked corner: 4x4 at each eye's focus view origin changed (red); the rest as the plain image
+                        int mb = fimg.empty() ? 1 : 0, rest = fimg.empty() || plainImg.empty() ? 1 : 0;
+                        for (UINT y = 0; y < areaH && !fimg.empty() && !plainImg.empty(); ++y)
+                            for (UINT x = 0; x < areaW; ++x) {
+                                const UINT lx = x % (areaW / 2);
+                                const bool corner = lx < 4 && y < 4;
+                                for (int c = 0; c < 3; ++c) {
+                                    const int got = fimg[y * 512 + x * 4 + c], was = plainImg[y * 512 + x * 4 + c];
+                                    if (corner)
+                                        mb += c == 0 && std::abs(got - was) <= 2 ? 1 : 0;
+                                    else
+                                        rest += std::abs(got - was) > 2 ? 1 : 0;
+                                }
+                            }
+                        // the expected vectors: v = 0.5 x (current - previous) = -t/2 NDC; towards the previous
+                        // frame in eye pixels (-v.x x eye width, +v.y x eye height), x density
+                        wantMv[0] = (tMove[0] / 2) * kEye * seen.density[0];
+                        wantMv[1] = (-tMove[1] / 2) * kEye * seen.density[1];
+                        const bool mvOk = std::fabs(mt[0] - wantMv[0]) < 0.02f * std::fabs(wantMv[0]) + 0.01f &&
+                                          std::fabs(mt[1] - wantMv[1]) < 0.02f * std::fabs(wantMv[1]) + 0.01f;
+                        const bool jitOk = std::fabs(seen.jitter[0] - told[0] * seen.density[0]) < 1e-4f &&
+                                           std::fabs(seen.jitter[1] - told[1] * seen.density[1]) < 1e-4f;
+                        const bool colOk = ct[0] != 7.0f;  // (S's scene, not M's clear)
+                        const bool expoOk = et == 0.75f;
+                        markBad += mb ? 1 : 0;
+                        restBad += rest ? 1 : 0;
+                        colourBad += colOk ? 0 : 1;
+                        mvBad += mvOk ? 0 : 1;
+                        jitterBad += jitOk ? 0 : 1;
+                        expoBad += expoOk ? 0 : 1;
+                        framesOk += v1f == v0f + 2 && d1f == d0f && seen.calls == calls0 + 2 && !mb && !rest && colOk &&
+                                            mvOk && jitOk && expoOk
+                                        ? 1
+                                        : 0;
+                        if (fr == kFixtureFrames - 1 && !fimg.empty() && !plainImg.empty())
+                            std::printf(
+                                "  (ace fixture: corner 0,0 got %d,%d,%d plain %d,%d,%d; 1,1 got %d plain %d)\n",
+                                fimg[0], fimg[1], fimg[2], plainImg[0], plainImg[1], plainImg[2], fimg[512 + 4],
+                                plainImg[512 + 4]);
+                        std::memcpy(lastMv, mt, sizeof(mt));
+                        std::memcpy(lastColour, ct, sizeof(ct));
+                        lastExpo = et;
+                    }
+                    // The sign pinned by structure: a vectors shader writing previous - current (the minuend the previous
+                    // position) gives the same focus vectors. Control (computed): the vectors at ACE's told scale (1 x
+                    // density, what the core used before) are wrong in size and x sign.
+                    static const char kVelPsFlipped[] = R"(
+float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCREEN_POS_PREVIOUS) : SV_Target {
+    return 0.5 * (old.xy / old.w - cur.xy / cur.w);
+})";
+                    const auto vps2 = dxil::compile_hlsl(kVelPsFlipped,
+                                                         {L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &verr);
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC vpd2 = vpd;
+                    vpd2.PS = {vps2.data(), vps2.size()};
+                    const uint64_t twins1 = mv::count(mv::kTwinsMade);
+                    ComPtr<ID3D12PipelineState> vPso2;
+                    r.device->CreateGraphicsPipelineState(&vpd2, IID_PPV_ARGS(&vPso2));
+                    const auto vUntil2 = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                    while (mv::count(mv::kTwinsMade) == twins1 && std::chrono::steady_clock::now() < vUntil2)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    {  // (the previous - current shader's room content is +t/2: its prev matrices are the same)
+                        float* c = nullptr;
+                        vConst->Map(0, nullptr, reinterpret_cast<void**>(&c));
+                        for (int m = 6; m < 8; ++m) {
+                            c[m * 16 + 0 * 4 + 3] = tMove[0];
+                            c[m * 16 + 1 * 4 + 3] = tMove[1];
+                        }
+                        vConst->Unmap(0, nullptr);
+                    }
+                    velPso = vPso2.Get();
+                    float flipMv[2] = {};
+                    for (int fr = 0; fr < 3; ++fr) {
+                        frameAce(true);
+                        float ct[4] = {}, et = 0;
+                        readRb(ct, flipMv, et);
+                    }
+                    velPso = vPso.Get();
+                    const bool flipOk = std::fabs(flipMv[0] - wantMv[0]) < 0.02f * std::fabs(wantMv[0]) + 0.01f &&
+                                        std::fabs(flipMv[1] - wantMv[1]) < 0.02f * std::fabs(wantMv[1]) + 0.01f;
+                    std::printf(
+                        "d3d12 multiview gate focus aa ace fixture vectors sign: a shader writing previous - "
+                        "current: %.3f,%.3f (want %.3f,%.3f) -> %s\n",
+                        flipMv[0], flipMv[1], wantMv[0], wantMv[1], flipOk ? "PASS" : "CHECK");
+                    const float oldRule[2] = {(-tMove[0] / 2) * seen.density[0], (-tMove[1] / 2) * seen.density[1]};
+                    const bool oldWrong = std::fabs(oldRule[0] - wantMv[0]) > 1.0f;
+                    std::printf(
+                        "d3d12 multiview gate focus aa ace fixture vectors control (computed): the raw values x "
+                        "ACE's told scale 1 x density give %.3f,%.3f (want %.3f,%.3f) -> %s\n",
+                        oldRule[0], oldRule[1], wantMv[0], wantMv[1],
+                        oldWrong ? "FAIL as it must" : "CHECK (can't tell)");
+                    mv::deferred_counts(fl1, ff1, fx1);
+                    std::printf(
+                        "  (ace fixture: deferred lists %llu, final pass drawn again %llu, refused %llu; in the "
+                        "game's list %llu; post source %d)\n",
+                        static_cast<unsigned long long>(fl1 - fl0), static_cast<unsigned long long>(ff1 - ff0),
+                        static_cast<unsigned long long>(fx1 - fx0),
+                        static_cast<unsigned long long>(mv::final_passes() - finals0), mv::post_source());
+                    const bool fixtureOk =
+                        framesOk == kFixtureFrames && flipOk && oldWrong && errors("ace fixture") == 0;
+                    std::printf(
+                        "d3d12 multiview gate focus aa ace fixture: frames_ok=%d of %d; image: mark_missing=%d "
+                        "rest_changed=%d; inputs: colour_was_M=%d (last %.2f); vectors_wrong=%d (last %.3f,%.3f want "
+                        "%.3f,%.3f focus px); jitter_wrong=%d (last %.4f,%.4f told %.4f,%.4f x density %.2f); "
+                        "exposure_wrong=%d (last %.3f, %d calls with it) -> %s\n",
+                        framesOk, kFixtureFrames, markBad, restBad, colourBad, lastColour[0], mvBad, lastMv[0],
+                        lastMv[1], wantMv[0], wantMv[1], jitterBad, seen.jitter[0], seen.jitter[1], told[0], told[1],
+                        seen.density[0], expoBad, lastExpo, seen.withExposure,
+                        fixtureOk ? "PASS" : "CHECK (see the counts)");
+                    mv::set_focus_upscaler(nullptr, nullptr);
+                    mv::set_focus_aa_for_tests(false, 0);
+                    mv::set_stages(mv::kStagePost, false);
+                    check(fixtureOk,
+                          "focus aa (ACE's frame, the chain off): the AA reaches the image the final pass reads, from "
+                          "S's colour (not a later writer's), its vectors the camera move in focus pixels (sign and "
+                          "size), its jitter the told one, its exposure the game's, both eyes every frame, 0 debug "
+                          "errors");
+                }
                 mv::set_post_chain(true);
                 tonemap();
                 mv::frame_from(g, 1.0, 0);

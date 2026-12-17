@@ -39,6 +39,9 @@
 // or refused with its reason, the first doubled draw, ...) and a summary each second while it runs.
 #pragma once
 
+// (the tests) focus_aa's "ours in, ours out" deferred path, its exposure copy and the told jitter are in this core.
+#define SIMQVFR_MV12_FOCUS_AA_OURS 1
+
 #include <d3d12.h>
 
 #include <cstdint>
@@ -236,6 +239,10 @@ struct FocusUpscale {
     float jitter[2] = {};       // the eye's projection jitter x density (focus pixels)
     bool reset = false;
     const void* gameList = nullptr;  // (identity only) the game's list the trigger was seen on (spliced: not `list`)
+    // The core's 1x1 copy of the game's exposure (a shader resource), null when the game gave none or its state
+    // wasn't exact where the copy was recorded (`exposureWanted` then says the game gave one).
+    ID3D12Resource* exposure = nullptr;
+    bool exposureWanted = false;
 };
 using FocusUpscaleFn = bool (*)(void* context, const FocusUpscale& in);
 void set_focus_upscaler(FocusUpscaleFn fn, void* context);
@@ -253,6 +260,17 @@ struct FocusAaInputs {
     float frameMs = 0, cameraNear = 0, cameraFar = 0, fovY = 0;  // (0: defaults)
     int32_t gameOutputState = -1;  // the game output's state now when the caller knows it (-1: this list's barriers)
     bool exactOnly = false;        // exact states only (as the strict flag) for this call: the final-pass site
+    // (focus_aa's deferred list) "ours in, ours out": the inputs are textures of ours laid out as slice 1 (the focus
+    // views at their rects; in `oursState`), the result goes into `oursOut`'s eye rect (also in `oursState`), no room
+    // texture of the game's read or written; `geometrySlot` the constants slot the final pass was drawn with (-1: now).
+    ID3D12Resource* ours[3] = {};
+    ID3D12Resource* oursOut = nullptr;
+    D3D12_RESOURCE_STATES oursState = D3D12_RESOURCE_STATE_COMMON;
+    int geometrySlot = -1;
+    // The game's exposure (1x1) for the mod's upscaler: at the trigger, the game's texture; in focus_aa, the core's
+    // copy of it (`exposureWanted`: the game gave one, null when its state wasn't exact).
+    ID3D12Resource* exposure = nullptr;
+    bool exposureWanted = false;
 };
 int focus_aa(const FocusAaInputs& in);
 // The game's upscaler call for `in.eye` just recorded on `in.list` (a mod's observer, after it returned): focus_aa runs

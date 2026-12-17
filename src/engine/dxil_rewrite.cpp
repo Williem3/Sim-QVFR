@@ -17,6 +17,9 @@
 #include <iterator>
 #include <optional>
 #include <set>
+#include <cstdlib>
+#include <sstream>
+#include <string>
 #include <tuple>
 
 #include "log.h"
@@ -742,6 +745,113 @@ bool check_valver(Module& m, const Options& o, std::string& notes, std::string& 
 // ---- the transforms on IR text ----
 
 // ---- the projection pair: where a stereo vertex shader keeps the projection it draws with and one it doesn't ----
+
+// A pixel shader writing motion vectors as the difference of two interpolated clip positions' NDC: SV_Target's x and y
+// each k * (A.c / A.w - B.c / B.w) for two inputs A and B (c the component). Found by structure in the disassembly.
+VelocityEncoding velocity_encoding(const std::string& ir) {
+    VelocityEncoding out;
+    std::map<std::string, std::string> defs;  // %name -> its instruction text
+    std::map<int, std::string> inputName;     // input signature id -> semantic name (the first list: the inputs)
+    int targetId = -1;
+    std::vector<std::pair<int, std::string>> stores;  // (component, value) stored to SV_Target
+    std::istringstream in(ir);
+    std::string line;
+    std::vector<std::string> storeLines;
+    while (std::getline(in, line)) {
+        const size_t b = line.find_first_not_of(' ');
+        if (b == std::string::npos) continue;
+        std::string t = line.substr(b);
+        if (t[0] != '!') t = t.substr(0, t.find(';'));  // (the disassembler's comments)
+        while (!t.empty() && t.back() == ' ') t.pop_back();
+        if (t.empty()) continue;
+        if (t[0] == '%') {
+            const size_t eq = t.find(" = ");
+            if (eq != std::string::npos) defs[t.substr(0, eq)] = t.substr(eq + 3);
+        } else if (starts_with(t, "call void @dx.op.storeOutput.f32(")) {
+            storeLines.push_back(t);
+        } else if (t[0] == '!') {
+            // !N = !{i32 ID, !"NAME", ...}
+            const size_t a = t.find("!{i32 ");
+            const size_t q = t.find("!\"");
+            if (a == std::string::npos || q == std::string::npos || q < a) continue;
+            const int id = std::atoi(t.c_str() + a + 6);
+            const size_t q2 = t.find('"', q + 2);
+            if (q2 == std::string::npos) continue;
+            const std::string name = t.substr(q + 2, q2 - q - 2);
+            if (name == "SV_Target") {
+                if (targetId < 0) targetId = id;
+            } else if (!inputName.count(id)) {
+                inputName[id] = name;
+            }
+        }
+    }
+    if (targetId < 0) return out.why = "no SV_Target", out;
+    for (const std::string& t : storeLines) {
+        const auto a = split_top(t.substr(t.find('(') + 1, t.rfind(')') - t.find('(') - 1));
+        if (a.size() != 5) continue;
+        auto num = [](const std::string& s) { return std::atoi(s.substr(s.rfind(' ') + 1).c_str()); };
+        if (num(a[1]) != targetId || num(a[2]) != 0) continue;
+        stores.emplace_back(num(a[4 - 1]), a[4].substr(a[4].rfind(' ') + 1));
+    }
+    // value -> {k, minuend input, subtrahend input} for component c
+    auto load_of = [&](const std::string& v, int& sig, int& comp) {
+        const auto it = defs.find(v);
+        if (it == defs.end() || it->second.find("@dx.op.loadInput.f32(i32 4, i32 ") == std::string::npos) return false;
+        const std::string& d = it->second;
+        const auto a = split_top(d.substr(d.find('(') + 1, d.rfind(')') - d.find('(') - 1));
+        if (a.size() != 5) return false;
+        auto num = [](const std::string& s) { return std::atoi(s.substr(s.rfind(' ') + 1).c_str()); };
+        sig = num(a[1]);
+        comp = num(a[3]);
+        return num(a[2]) == 0;
+    };
+    auto ndc = [&](const std::string& v, int c, int& sig) {  // v = load(sig, c) / load(sig, 3)
+        const auto it = defs.find(v);
+        if (it == defs.end() || !starts_with(it->second, "fdiv ")) return false;
+        const auto a = split_top(it->second.substr(it->second.find("float ") + 6));
+        if (a.size() != 2) return false;
+        int s0 = -1, c0 = -1, s1 = -1, c1 = -1;
+        if (!load_of(a[0], s0, c0) || !load_of(a[1], s1, c1)) return false;
+        sig = s0;
+        return s0 == s1 && c0 == c && c1 == 3;
+    };
+    auto constant = [](const std::string& s, float& k) {
+        char* end = nullptr;
+        k = std::strtof(s.c_str(), &end);
+        return end && *end == 0 && end != s.c_str();
+    };
+    int sigA[2] = {-1, -1}, sigB[2] = {-1, -1};
+    float ks[2] = {0, 0};
+    for (int c = 0; c < 2; ++c) {
+        const auto st = std::find_if(stores.begin(), stores.end(), [&](const auto& x) { return x.first == c; });
+        if (st == stores.end()) return out.why = "SV_Target's x or y not stored", out;
+        std::string v = st->second;
+        float k = 1;
+        if (const auto it = defs.find(v); it != defs.end() && starts_with(it->second, "fmul ")) {
+            const auto a = split_top(it->second.substr(it->second.find("float ") + 6));
+            if (a.size() != 2) return out.why = "a product that isn't two values", out;
+            if (constant(a[1], k))
+                v = a[0];
+            else if (constant(a[0], k))
+                v = a[1];
+            else
+                return out.why = "a product with no constant factor", out;
+        }
+        const auto it = defs.find(v);
+        if (it == defs.end() || !starts_with(it->second, "fsub ")) return out.why = "not a difference", out;
+        const auto a = split_top(it->second.substr(it->second.find("float ") + 6));
+        if (a.size() != 2 || !ndc(a[0], c, sigA[c]) || !ndc(a[1], c, sigB[c]))
+            return out.why = "a difference that isn't of two clip positions' x/w (y/w)", out;
+        ks[c] = k;
+    }
+    if (sigA[0] != sigA[1] || sigB[0] != sigB[1] || sigA[0] == sigB[0] || ks[0] != ks[1] || ks[0] == 0)
+        return out.why = "x and y don't share their inputs and factor", out;
+    out.found = true;
+    out.k = ks[0];
+    out.minuend = inputName.count(sigA[0]) ? inputName[sigA[0]] : "";
+    out.subtrahend = inputName.count(sigB[0]) ? inputName[sigB[0]] : "";
+    return out;
+}
 
 ProjectionPair projection_pair(const std::string& ir) {
     ProjectionPair out;
