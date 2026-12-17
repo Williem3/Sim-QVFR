@@ -196,6 +196,14 @@ Out ps(VOut i) {
 }
 // The late probe: the vertex shader's verdict into a 1x1 target, read back frames later without waiting.
 float4 probe(VOut i) : SV_Target0 { return i.info; }
+// The GPU cameras' precision self-test (vectors_volumes.h camera_self_test): this shader's own relative_view on two
+// views 10 km out (postNow the view now, postBefore the one before); the relative translation, and 1 if it inverted.
+float4 selftest(float4 pos : SV_Position) : SV_Target {
+    bool ok, general;
+    float det;
+    float4x4 rel = relative_view(postNow, postBefore, ok, det, general);
+    return float4(rel[3].xyz, ok && !general ? 1 : 0);
+}
 #else
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -229,8 +237,10 @@ constexpr unsigned kCameraBufferMax = 16384;
 //    before's clip following the object (R), with its validity, world volume, distance and speed against the camera;
 //    column 256 the view's head path (R2) and clip -> tracking (T) as the world's pass has them. The object in the
 //    camera is formed as world x view with the translation t_world x A_view + t_view in two-float arithmetic, so the
-//    kilometres of both translations cancel exactly before anything meets the projections; a view or world matrix that
-//    isn't affine takes the general inverse (less precise far from the origin, counted);
+//    kilometres of both translations cancel exactly before anything meets the projections; a view that isn't exactly
+//    affine takes the general inverse (less precise far from the origin, counted), as the world's pass does; a world
+//    matrix that isn't exactly affine is not paired (a rigid object's motion is affine; with kilometres of translation
+//    a last column off by a float's rounding would move the object by centimetres);
 //  - proxy (per call, one instanced draw): each valid volume's screen rectangle; the pixel shader takes the pixel's
 //    point from the depth into the volume's object space, discards it outside the shape (or inside the head box,
 //    unless the volume wins over it), writes the object's vector, and log2 of its world volume as the depth: the depth
@@ -307,8 +317,8 @@ float4x4 inverse4(float4x4 m, out bool ok, out float det) {
 float4x4 affine4(float3x3 a, float3 t) {
     return float4x4(float4(a[0], 0), float4(a[1], 0), float4(a[2], 0), float4(t, 1));
 }
-// A matrix as hi + lo floats (lo zero for floats from the GPU). Affine within a float's rounding of its last column
-// (0, 0, 0, 1): such a matrix takes the precise path with that column read as exact.
+// A matrix as hi + lo floats (lo zero for floats from the GPU). Affine: its last column exactly (0, 0, 0, 1), the
+// world pass's test (relative_view), so one view takes the same path in both passes.
 struct M {
     float3x3 a, aLo;
     float3 t, tLo;
@@ -320,7 +330,7 @@ M rows(float4x4 m, float4x4 lo) {
     r.a = (float3x3)m, r.t = m[3].xyz;
     r.aLo = (float3x3)lo, r.tLo = lo[3].xyz;
     r.full = m;
-    r.affine = max(max(abs(m[0][3]), abs(m[1][3])), max(abs(m[2][3]), abs(m[3][3] - 1))) <= 1e-6;
+    r.affine = m[0][3] == 0 && m[1][3] == 0 && m[2][3] == 0 && m[3][3] == 1;
     r.zero = !any(m[0]) && !any(m[1]) && !any(m[2]) && !any(m[3]);
     return r;
 }
@@ -674,8 +684,8 @@ PO proxy_ps(PV i) {
     return o;
 }
 
-// The precision self-test (vectors_volumes.h self_test): x 0 an error-free sum and product, 1 a point 10 km out
-// through affine_exact, 2 the GPU cameras' relative translation (kShader's relative_view, the same precise lines).
+// The volumes' precision self-test (vectors_volumes.h self_test): x 0 the shader's own two_sum and two_prod, 1 its
+// affine_exact on a point 10 km out.
 float4 selftest(float4 pos : SV_Position) : SV_Target {
     uint x = (uint)pos.x;
     if (x == 0) {
@@ -686,11 +696,6 @@ float4 selftest(float4 pos : SV_Position) : SV_Target {
     }
     if (x == 1)
         return float4(affine_exact(headInv[3].xyz, 0, (float3x3)headInv, (float3x3)0, post[0].xyz, post[1].xyz), 0);
-    if (x == 2) {
-        precise float3 dt = post[2].xyz - post[3].xyz;
-        precise float3 T = dt - mul(post[3].xyz, (float3x3)postBefore);
-        return float4(T, 0);
-    }
     return 0;
 }
 )";
@@ -875,7 +880,7 @@ struct Pose {
 
 // The GPU cameras' shader bytecode (device-independent), compiled once a process off the render thread.
 struct GpuBlobs {
-    ComPtr<ID3DBlob> vs, ps, probe;
+    ComPtr<ID3DBlob> vs, ps, probe, selftest;
     std::string errors;
     unsigned long long ms = 0;
 };
@@ -886,7 +891,12 @@ struct State {
     std::shared_future<GpuBlobs> gpuBlobs;  // valid once started
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11VertexShader> vs, vsGpu;
-    ComPtr<ID3D11PixelShader> ps, psGpu, psProbe;
+    ComPtr<ID3D11PixelShader> ps, psGpu, psProbe, psCamSelf;
+    // The GPU cameras' precision self-test (once per device): its 1x1 target, the read-back and its state (0 not run,
+    // 1 drawn, 2 said).
+    ComPtr<ID3D11Texture2D> camSelfTarget, camSelfRead;
+    ComPtr<ID3D11RenderTargetView> camSelfRtv;
+    int camSelfState = 0;
     ComPtr<ID3D11Buffer> constants, gpuConstants;
     ComPtr<ID3D11RasterizerState> raster;
     bool shadersFailed = false, gpuShadersFailed = false;
@@ -1055,6 +1065,7 @@ bool ensure_device(State& s, ID3D11Device* device) {
     for (auto& view : s.slots)
         for (Slot& slot : view) slot = Slot();
     for (EyeCall& e : s.eyes) e = EyeCall();
+    s.psCamSelf.Reset(), s.camSelfTarget.Reset(), s.camSelfRtv.Reset(), s.camSelfRead.Reset(), s.camSelfState = 0;
     s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.psProbe.Reset(), s.constants.Reset(),
         s.gpuConstants.Reset();
     s.raster.Reset();
@@ -1087,6 +1098,7 @@ bool ensure_device(State& s, ID3D11Device* device) {
         FAILED(device->CreateBuffer(&gd, nullptr, &s.gpuConstants)) ||
         FAILED(device->CreateRasterizerState(&rd, &s.raster))) {
         logf("vectors: the service's constant buffers or rasterizer state couldn't be made");
+        s.psCamSelf.Reset(), s.camSelfTarget.Reset(), s.camSelfRtv.Reset(), s.camSelfRead.Reset(), s.camSelfState = 0;
         s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.psProbe.Reset(), s.constants.Reset(),
             s.gpuConstants.Reset();
         s.raster.Reset();
@@ -1114,8 +1126,10 @@ std::shared_future<GpuBlobs> gpu_blobs(State& s) {
                              FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "vectors_service", gpu, nullptr, "ps",
                                                "ps_5_0", flags, 0, &b.ps, &errors)) ||
                              FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "vectors_service", gpu, nullptr, "probe",
-                                               "ps_5_0", flags, 0, &b.probe, &errors))) {
-                             b.vs.Reset(), b.ps.Reset(), b.probe.Reset();
+                                               "ps_5_0", flags, 0, &b.probe, &errors)) ||
+                             FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "vectors_service", gpu, nullptr,
+                                               "selftest", "ps_5_0", flags, 0, &b.selftest, &errors))) {
+                             b.vs.Reset(), b.ps.Reset(), b.probe.Reset(), b.selftest.Reset();
                              b.errors = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "";
                          }
                          b.ms = GetTickCount64() - start;
@@ -1126,7 +1140,7 @@ std::shared_future<GpuBlobs> gpu_blobs(State& s) {
 
 // The GPU cameras' shaders on this device: 1 made, 0 still being compiled, -1 can't be made (logged once).
 int ensure_gpu_shaders(State& s, ID3D11Device* device) {
-    if (s.vsGpu && s.psGpu && s.psProbe) return 1;
+    if (s.vsGpu && s.psGpu && s.psProbe && s.camSelfRead) return 1;
     if (s.gpuShadersFailed) return -1;
     if (device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
         s.gpuShadersFailed = true;
@@ -1138,12 +1152,23 @@ int ensure_gpu_shaders(State& s, ID3D11Device* device) {
     const std::shared_future<GpuBlobs> blobs = gpu_blobs(s);
     if (blobs.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 0;
     const GpuBlobs& b = blobs.get();
-    if (!b.vs || !b.ps || !b.probe ||
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = td.MipLevels = td.ArraySize = 1, td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT, td.Usage = D3D11_USAGE_DEFAULT, td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    D3D11_TEXTURE2D_DESC rd = td;
+    rd.Usage = D3D11_USAGE_STAGING, rd.BindFlags = 0, rd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (!b.vs || !b.ps || !b.probe || !b.selftest ||
         FAILED(device->CreateVertexShader(b.vs->GetBufferPointer(), b.vs->GetBufferSize(), nullptr, &s.vsGpu)) ||
         FAILED(device->CreatePixelShader(b.ps->GetBufferPointer(), b.ps->GetBufferSize(), nullptr, &s.psGpu)) ||
-        FAILED(device->CreatePixelShader(b.probe->GetBufferPointer(), b.probe->GetBufferSize(), nullptr, &s.psProbe))) {
+        FAILED(device->CreatePixelShader(b.probe->GetBufferPointer(), b.probe->GetBufferSize(), nullptr, &s.psProbe)) ||
+        FAILED(device->CreatePixelShader(b.selftest->GetBufferPointer(), b.selftest->GetBufferSize(), nullptr,
+                                         &s.psCamSelf)) ||
+        FAILED(device->CreateTexture2D(&td, nullptr, &s.camSelfTarget)) ||
+        FAILED(device->CreateRenderTargetView(s.camSelfTarget.Get(), nullptr, &s.camSelfRtv)) ||
+        FAILED(device->CreateTexture2D(&rd, nullptr, &s.camSelfRead))) {
         s.gpuShadersFailed = true;
-        s.vsGpu.Reset(), s.psGpu.Reset(), s.psProbe.Reset();
+        s.vsGpu.Reset(), s.psGpu.Reset(), s.psProbe.Reset(), s.psCamSelf.Reset();
+        s.camSelfTarget.Reset(), s.camSelfRtv.Reset(), s.camSelfRead.Reset();
         logf("vectors: the GPU cameras' shaders couldn't be made on this device%s%s", b.errors.empty() ? "" : ": ",
              b.errors.c_str());
         return -1;
@@ -1179,7 +1204,7 @@ bool ensure_slot(ID3D11Device* device, Slot& slot, unsigned w, unsigned h) {
 
 // A volume issue line: each reason (`key`: the reason without the numbers that change from call to call) once per view
 // and purpose, then every 1000th time; the line carries the numbers of the call it was said at.
-void volume_note(const char* mod, int view, int purpose, Slot& slot, const char* key, const std::string& text) {
+void volume_note(const char* mod, int view, int purpose, Slot& slot, const std::string& key, const std::string& text) {
     const unsigned long long n = ++slot.volSaid[key];
     if (n != 1 && n % 1000 != 0) return;
     logf("vectors: %s: view %d (%s): volumes: %s (%llu so far)", mod, view, purpose_text(purpose), text.c_str(), n);
@@ -1275,15 +1300,15 @@ struct VolumeInput {
     bool columnMajor = false;
     std::vector<float> now, before;  // numbers as the shader takes them (hi rows then lo rows, 8 float4 a matrix)
     uint64_t sig = 0;
-    std::vector<std::pair<const char*, std::string>> issues;  // (key, line)
+    std::vector<std::pair<std::string, std::string>> issues;  // (key, line)
 };
 
 // A volume buffer as the core takes it, or why not ("" when it can; `key` the reason without its numbers).
 std::string volume_buffer_problem(void* p, const char* which, const SqvfrVectorsView& in, unsigned count,
-                                  ID3D11Device* device, ComPtr<ID3D11Buffer>& out, unsigned& region, const char*& key) {
+                                  ID3D11Device* device, ComPtr<ID3D11Buffer>& out, unsigned& region, std::string& key) {
     char why[256];
     if (FAILED(static_cast<IUnknown*>(p)->QueryInterface(IID_PPV_ARGS(&out)))) {
-        key = "not a buffer";
+        key = std::string(which) + ": not a buffer";
         std::snprintf(why, sizeof(why), "the %s isn't an ID3D11Buffer", which);
         return why;
     }
@@ -1292,17 +1317,17 @@ std::string volume_buffer_problem(void* p, const char* which, const SqvfrVectors
     ComPtr<ID3D11Device> d;
     out->GetDevice(&d);
     if (d.Get() != device) {
-        key = "another device";
+        key = std::string(which) + ": another device";
         std::snprintf(why, sizeof(why), "the %s belongs to another device than the context's", which);
         return why;
     }
     if (desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) {
-        key = "structured";
+        key = std::string(which) + ": structured";
         std::snprintf(why, sizeof(why), "the %s is a structured buffer (the core copies from a plain one)", which);
         return why;
     }
     if (in.volumeOffset % 16 || in.volumeStride % 16 || in.volumeStride < 64) {
-        key = "offset or stride";
+        key = std::string(which) + ": offset or stride";
         std::snprintf(why, sizeof(why),
                       "the %s's offset %u or stride %u isn't usable (multiples of 16, the stride at least 64)", which,
                       in.volumeOffset, in.volumeStride);
@@ -1310,7 +1335,7 @@ std::string volume_buffer_problem(void* p, const char* which, const SqvfrVectors
     }
     const unsigned long long bytes = static_cast<unsigned long long>(count - 1) * in.volumeStride + 64;
     if (bytes > kVolumeBufferMax) {
-        key = "over the copy cap";
+        key = std::string(which) + ": over the copy cap";
         std::snprintf(why, sizeof(why),
                       "the %s's %u matrices every %u bytes span %llu bytes (the core copies at most %u: copy just the "
                       "matrices into a compact buffer of your own)",
@@ -1318,7 +1343,7 @@ std::string volume_buffer_problem(void* p, const char* which, const SqvfrVectors
         return why;
     }
     if (in.volumeOffset + bytes > desc.ByteWidth) {
-        key = "past the end";
+        key = std::string(which) + ": past the end";
         std::snprintf(why, sizeof(why), "the %s is %u bytes: %u matrices from byte %u every %u bytes don't fit", which,
                       desc.ByteWidth, count, in.volumeOffset, in.volumeStride);
         return why;
@@ -1338,8 +1363,13 @@ VolumeInput volume_input(const SqvfrVectorsView& in, ID3D11Device* device) {
     VolumeInput v;
     char why[320];
     v.handed = in.volumeCount;
+    if (in.volumeReserved) {  // (the core reads past it only when it means something; ignored)
+        char text[96];
+        std::snprintf(text, sizeof(text), "volumeReserved is %u, not 0: ignored", in.volumeReserved);
+        v.issues.emplace_back("reserved", text);
+    }
     if (!in.volumeCount) return v;
-    const auto none = [&](const char* key, const std::string& reason) {
+    const auto none = [&](const std::string& key, const std::string& reason) {
         v.issues.emplace_back(key, reason);
         v.skipped = v.handed, v.taken = 0, v.records.clear();
         return v;
@@ -1416,7 +1446,7 @@ VolumeInput volume_input(const SqvfrVectorsView& in, ID3D11Device* device) {
         }
     } else if (in.volumeBuffer) {
         if (in.volumeLayout & ~1u) return none("layout bit", "a volume layout bit the core doesn't know: none taken");
-        const char* key = "";
+        std::string key;
         std::string problem =
             volume_buffer_problem(in.volumeBuffer, "volume buffer", in, v.matrixCount, device, v.buffer, v.region, key);
         if (!problem.empty()) return none(key, problem + ": none taken");
@@ -1698,14 +1728,55 @@ void self_test_read(State& s, ID3D11DeviceContext* context) {
     if (self_test_holds(got, self_test(), worst))
         logf(
             "vectors: the volume shaders' precise arithmetic holds on this device (10 km from the origin: %.2g units "
-            "off, the GPU cameras' relative translation included)",
+            "off)",
             worst);
     else
         logf(
             "vectors: the volume shaders' precise arithmetic does not hold on this device: object vectors far from the "
-            "origin lose precision (about %.2f px at 10 km for an object 10 units away in a 2600-pixel eye; %.2g "
-            "units off; an error-free sum gave %g, wanted 1), and the GPU cameras' relative translation with them",
+            "origin lose precision (about %.2f px at 10 km for an object 10 units away in a 2600-pixel eye; %.2g units "
+            "off; an error-free sum's error gave %g, wanted 1)",
             worst / 10.0 * 1500.0, worst, got[1]);
+}
+
+// The GPU cameras' precision self-test: drawn once per device inside the caller's state guard, read back at a later
+// call (never waiting), one line.
+void camera_self_test_draw(State& s, ID3D11DeviceContext* context) {
+    GpuConstants k{};
+    const CameraSelfTest t = camera_self_test();
+    std::memcpy(k.post, t.in, sizeof(k.post));
+    std::memcpy(k.postBefore, t.in + 16, sizeof(k.postBefore));
+    context->UpdateSubresource(s.gpuConstants.Get(), 0, nullptr, &k, 0, 0);
+    ++s.cost.updates;
+    context->OMSetRenderTargets(1, s.camSelfRtv.GetAddressOf(), nullptr);
+    context->PSSetConstantBuffers(0, 1, s.gpuConstants.GetAddressOf());
+    context->VSSetShader(s.vs.Get(), nullptr, 0);
+    context->PSSetShader(s.psCamSelf.Get(), nullptr, 0);
+    const D3D11_VIEWPORT vp{0, 0, 1, 1, 0, 1};
+    context->RSSetViewports(1, &vp);
+    context->Draw(3, 0);
+    context->CopyResource(s.camSelfRead.Get(), s.camSelfTarget.Get());
+    ++s.cost.draws, ++s.cost.copies;
+    s.camSelfState = 1;
+}
+void camera_self_test_read(State& s, ID3D11DeviceContext* context) {
+    if (s.camSelfState != 1) return;
+    context_hooks::Bypass bypass;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(context->Map(s.camSelfRead.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) return;
+    float got[4];
+    std::memcpy(got, m.pData, sizeof(got));
+    context->Unmap(s.camSelfRead.Get(), 0);
+    s.camSelfState = 2;
+    double worst = 0;
+    if (camera_self_test_holds(got, camera_self_test(), worst))
+        logf(
+            "vectors: the GPU cameras' precise arithmetic holds on this device (10 km from the origin: %.2g units off)",
+            worst);
+    else
+        logf(
+            "vectors: the GPU cameras' precise arithmetic does not hold on this device: cameras far from the origin "
+            "lose precision (their relative translation %.2g units off at 10 km)",
+            worst);
 }
 
 // The volumes' late probe: what the GPU made of a call some calls ago (never waited for), into the slot's late counts;
@@ -1754,7 +1825,8 @@ void volume_read_late(State& s, ID3D11DeviceContext* context, const char* mod, i
             std::snprintf(one, sizeof(one), "; #%u skipped at the call", i);
         } else if (p[2] == 3 || f[0] < -0.5f) {
             std::snprintf(one, sizeof(one),
-                          "; #%u (group %u): a world matrix or the camera can't be inverted (world matrix scale %.3g: "
+                          "; #%u (group %u): its world matrix can't be inverted or isn't affine, or the camera can't "
+                          "be inverted (world matrix scale %.3g: "
                           "all zero? a wrong offset, stride or layout?)",
                           i, slot.volProbeGroups[i], scale);
         } else {
@@ -1764,7 +1836,7 @@ void volume_read_late(State& s, ID3D11DeviceContext* context, const char* mod, i
             if (f[3] >= 0) std::snprintf(camera, sizeof(camera), ", %.3f against the camera", f[3]);
             std::snprintf(one, sizeof(one), "; #%u (group %u): %.1f units away, %s%s, world matrix scale %.3f%s%s", i,
                           slot.volProbeGroups[i], f[2], world, camera, scale,
-                          f[0] > 1.5f ? ", not affine (inverted whole)" : "",
+                          f[0] > 1.5f ? ", through a view that isn't affine (inverted whole)" : "",
                           p[2] == 2   ? " (moved further than allowed: no frame before)"
                           : p[2] == 5 ? " (no one-to-one pair)"
                           : p[2] == 7 ? " (its parent has no pair)"
@@ -1949,8 +2021,8 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         volume_note(mod, view, purpose, slot, key, why);
         vi.skipped += vi.taken, vi.taken = 0, vi.active = false;
     };
-    // The volume shaders (and the precision self-test, which the GPU cameras' path shares): asked by either path.
-    const int volumeShaders = vi.active || gpu ? ensure_volume_shaders(s, device.Get()) : -1;
+    // The volume shaders (and their precision self-test): compiled and made at the first call that hands volumes.
+    const int volumeShaders = vi.active ? ensure_volume_shaders(s, device.Get()) : s.psProxy ? 1 : -1;
     ID3D11DepthStencilView* volumeDsv = nullptr;
     if (vi.active) {
         if (volumeShaders < 0)
@@ -1963,6 +2035,7 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
             setVolumesAside("textures", "the volumes' textures couldn't be made: none taken");
     }
     if (volumeShaders == 1) self_test_read(s, context);
+    if (gpu) camera_self_test_read(s, context);
     volume_read_late(s, context, mod, view, purpose, slot);
     // A probe asked before: its verdict, if the GPU has it (never waiting).
     if (slot.probePending) {
@@ -2135,12 +2208,15 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     int copyTo = 0;  // this call's copy goes where neither the copy it reads nor (next frame) the one kept is
     while (copyTo == beforeCopy || (next && copyTo == slot.cameraNow)) ++copyTo;
     // No camera for the frame before on the GPU: the world's vectors are zero this frame; the volumes would move
-    // against a camera taken as still, so they sit it out too.
-    if (vi.active && gpu && !camBefore && beforeCopy < 0)
-        setVolumesAside(
-            "no camera before",
-            "no camera for the frame before (cameras on the GPU: the first call, after a gap or out of step, "
-            "and no cameraBufferBefore): the world's vectors are zero this frame, the volumes skipped");
+    // against a camera taken as still, so they sit it out, but their set is still made: the next frame's frame before.
+    bool sitOut = false;
+    if (vi.active && gpu && !camBefore && beforeCopy < 0) {
+        volume_note(mod, view, purpose, slot, "no camera before",
+                    "no camera for the frame before (cameras on the GPU: the first call, after a gap or out of step, "
+                    "and no cameraBufferBefore): the world's vectors are zero this frame, the volumes sit it out (kept "
+                    "as the next frame's frame before)");
+        sitOut = true;
+    }
     // The volumes' frame before (the core's own copy), per view and purpose as the cameras': this view and purpose's
     // call in the frame before; a second call with the same input in the frame pairs as the first did; a different
     // input in the same frame, or a call out of step, has none.
@@ -2249,21 +2325,22 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
             ++s.cost.draws, ++s.cost.copies;
         }
         if (volumeShaders == 1 && s.selfState == 0) self_test_draw(s, context);
+        if (gpu && s.camSelfState == 0) camera_self_test_draw(s, context);
         Pairing* pairing = nullptr;
         if (vi.active) {
             volumeSet = volume_set(s, context, device.Get(), vi, frame, serial);
-            if (volumeSet)
+            if (volumeSet && !sitOut)
                 pairing = volume_pairing(s, context, device.Get(), *volumeSet, volumeBefore.get(),
                                          vi.beforeHanded ? 1
                                          : volumeBefore  ? 2
                                                          : 0,
                                          vi.nearest, vi.maxMove);
-            if (!volumeSet || !pairing) {
+            if (!volumeSet || (!sitOut && !pairing)) {
                 setVolumesAside("set", "the volume set or its pairing couldn't be made (32 sets in use?): none taken");
                 volumeSet.reset();
             }
         }
-        if (volumeSet) {
+        if (volumeSet && !sitOut) {
             // Had a frame before to pair with (the CPU's count; whether it paired is the GPU's, read back late).
             const VolumeSet* fb = vi.beforeHanded ? volumeSet.get() : volumeBefore.get();
             for (unsigned i = 0; fb && i < volumeSet->count; ++i) {
@@ -2352,7 +2429,8 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
                     slot.volProbeGroups[i] = i < volumeSet->records.size() ? volumeSet->records[i].group : 0;
                 slot.volProbeParent.assign(volumeSet->records.size(), 0);
                 for (size_t i = 0; i < volumeSet->records.size(); ++i)
-                    slot.volProbeParent[i] = vi.nearest && volumeSet->records[i].parent >= 0 ? 1 : 0;
+                    slot.volProbeParent[i] =
+                        vi.nearest && !vi.beforeHanded && volumeSet->records[i].parent >= 0 ? 1 : 0;
             }
         }
     }
@@ -2498,23 +2576,24 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     o.headBox = boxOption == kApplied || boxStill ? 1 : 0;
     o.motionTexture = slot.motion.Get();
     o.depthTexture = slot.depth.Get();
-    if (in.volumeCount && !volumeSet && vi.active) vi.skipped += vi.taken, vi.taken = 0;  // (the set couldn't be made)
-    o.volumesTaken = volumeSet ? static_cast<int32_t>(vi.taken) : 0;
+    if (in.volumeCount && (!volumeSet || sitOut) && vi.active) vi.skipped += vi.taken, vi.taken = 0;  // (none drawn)
+    o.volumesTaken = volumeSet && !sitOut ? static_cast<int32_t>(vi.taken) : 0;
     o.volumesSkipped = static_cast<int32_t>(vi.skipped);
-    o.volumesWithBefore = volumeSet ? withBefore : 0;
+    o.volumesWithBefore = volumeSet && !sitOut ? withBefore : 0;
     o.volumesPaired = slot.latePaired, o.volumesJumped = slot.lateJumped;
     o.volumesUnpaired = slot.lateUnpaired, o.volumesNoInverse = slot.lateNoInverse;
     o.volumesLateCalls = slot.latePaired < 0 ? -1 : static_cast<int32_t>(slot.calls - slot.lateAt);
     o.volumesGeneral = slot.lateGeneral;
     o.volumesThroughParent = slot.lateParent;
-    // The volumes' form, said at the first call that hands them and at each change.
+    // The volumes' form, said at the first call that hands them and at each change of how they are handed (the counts
+    // are in the line, not in what is compared: a count that changes every frame says nothing new).
     if (in.volumeCount) {
         char form[320];
         if (vi.numbers)
-            std::snprintf(form, sizeof(form), "%u matrices as numbers", vi.matrixCount);
+            std::snprintf(form, sizeof(form), "matrices as numbers");
         else if (vi.buffer)
-            std::snprintf(form, sizeof(form), "%u matrices in a GPU buffer (from byte %u, every %u bytes%s)",
-                          vi.matrixCount, vi.offset, vi.stride, vi.columnMajor ? ", column-major" : "");
+            std::snprintf(form, sizeof(form), "matrices in a GPU buffer (from byte %u, every %u bytes%s)", vi.offset,
+                          vi.stride, vi.columnMajor ? ", column-major" : "");
         else
             std::snprintf(form, sizeof(form), "no matrices taken");
         std::string key = form;
@@ -2530,8 +2609,8 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         slot.volProbeForm = key;
         if (key != slot.volForm) {
             slot.volForm = key;
-            logf("vectors: %s: view %d (%s): volumes: %u handed, %u taken, %u skipped; %s", mod, view,
-                 purpose_text(purpose), vi.handed, volumeSet ? vi.taken : 0u, vi.skipped, key.c_str());
+            logf("vectors: %s: view %d (%s): volumes: %u handed, %u taken, %u skipped (%u matrices); %s", mod, view,
+                 purpose_text(purpose), vi.handed, volumeSet ? vi.taken : 0u, vi.skipped, vi.matrixCount, key.c_str());
         }
     }
     sqvfr::write_sized(out, o);
@@ -2564,6 +2643,58 @@ void gpu_shaders_hold(bool hold) {
 
 bool gpu_shaders_wait(unsigned ms) {
     return gpu_blobs(st()).wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready;
+}
+
+bool self_test_compiled(void* contextPtr, bool withPrecise, float (&out)[16]) {
+    auto* context = static_cast<ID3D11DeviceContext*>(contextPtr);
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    // `precise` defined away: the same shader as the compiler alone would make it (it folds the error terms to 0).
+    const D3D_SHADER_MACRO none[] = {{"precise", ""}, {nullptr, nullptr}};
+    ComPtr<ID3DBlob> vsCode, psCode, errors;
+    if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "vectors_service", nullptr, nullptr, "vs", "vs_4_0", 0, 0,
+                          &vsCode, &errors)) ||
+        FAILED(D3DCompile(kVolumeShader, sizeof(kVolumeShader) - 1, "vectors_volumes", withPrecise ? nullptr : none,
+                          nullptr, "selftest", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psCode, &errors)))
+        return false;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11Buffer> cb;
+    ComPtr<ID3D11Texture2D> target, read;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = sizeof(VolConstants), bd.Usage = D3D11_USAGE_DEFAULT, bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    VolConstants k{};
+    const SelfTest t = self_test();
+    std::memcpy(&k, t.in, sizeof(t.in));
+    const D3D11_SUBRESOURCE_DATA init{&k, 0, 0};
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 4, td.Height = 1, td.MipLevels = td.ArraySize = 1, td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT, td.Usage = D3D11_USAGE_DEFAULT, td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    D3D11_TEXTURE2D_DESC rd = td;
+    rd.Usage = D3D11_USAGE_STAGING, rd.BindFlags = 0, rd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &vs)) ||
+        FAILED(device->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &ps)) ||
+        FAILED(device->CreateBuffer(&bd, &init, &cb)) || FAILED(device->CreateTexture2D(&td, nullptr, &target)) ||
+        FAILED(device->CreateRenderTargetView(target.Get(), nullptr, &rtv)) ||
+        FAILED(device->CreateTexture2D(&rd, nullptr, &read)))
+        return false;
+    context->ClearState();
+    context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    context->VSSetShader(vs.Get(), nullptr, 0);
+    context->PSSetShader(ps.Get(), nullptr, 0);
+    context->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const D3D11_VIEWPORT vp{0, 0, 4, 1, 0, 1};
+    context->RSSetViewports(1, &vp);
+    context->Draw(3, 0);
+    context->CopyResource(read.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(context->Map(read.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+    std::memcpy(out, m.pData, sizeof(out));
+    context->Unmap(read.Get(), 0);
+    context->ClearState();
+    return true;
 }
 
 bool volume_shaders_wait(unsigned ms) {
@@ -2613,6 +2744,7 @@ void session_ended() {
         for (auto& view : s.slots)
             for (Slot& slot : view) slot = Slot();
         for (EyeCall& e : s.eyes) e = EyeCall();
+        s.psCamSelf.Reset(), s.camSelfTarget.Reset(), s.camSelfRtv.Reset(), s.camSelfRead.Reset(), s.camSelfState = 0;
         s.vs.Reset(), s.ps.Reset(), s.vsGpu.Reset(), s.psGpu.Reset(), s.psProbe.Reset(), s.constants.Reset(),
             s.gpuConstants.Reset();
         s.raster.Reset();

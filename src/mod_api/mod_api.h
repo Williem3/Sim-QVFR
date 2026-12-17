@@ -707,9 +707,10 @@ enum {
  * volume unless the volume has SQVFR_VOLUME_OVER_HEAD_BOX; a volume without a frame before takes no part (its pixels
  * keep what they would have without it: a larger volume's motion, or the world's).
  * World matrices: 4x4, row-major, row vectors, the object's space into the world (world = [x y z 1] x world matrix),
- * the same world as viewMatrix's; affine (last column 0, 0, 0, 1; one that isn't is inverted whole, less precise far
- * from the origin). By default one per volume, by index; SqvfrVectorsVolume::matrix lets several volumes share one
- * (a car's body volumes the body's matrix; a wheel its own).
+ * the same world as viewMatrix's; affine: last column exactly 0, 0, 0, 1 (a rigid object's motion is; a volume whose
+ * matrix isn't is not paired, counted in volumesNoInverse; a view that isn't is inverted whole, as the world's vectors
+ * do it). By default one per volume, by index; SqvfrVectorsVolume::matrix lets several volumes share one (a car's body
+ * volumes the body's matrix; a wheel its own).
  * Units: the helper's unit is your world's unit (whatever viewMatrix maps; metres where the head's options are used).
  * Extents, volumeMaxMove and the log's distances are in it. */
 enum {
@@ -835,6 +836,9 @@ typedef struct SqvfrVectorsView {
     uint32_t volumeOffset;
     uint32_t volumeStride;
     uint32_t volumeMatrixCount;
+    /* Reserved: 0 (a value that isn't is ignored, logged once); it keeps the struct's size a multiple of 8, so the next
+     * appended field starts past this version's `size`. */
+    uint32_t volumeReserved;
 } SqvfrVectorsView;
 
 /* What vectors_make made (an out struct: its `size` set by the mod). `motion` an ID3D11ShaderResourceView* of the
@@ -866,9 +870,10 @@ typedef struct SqvfrVectorsOut {
      * says why); `volumesWithBefore` taken ones that had a frame before to pair with. Late (from a read-back a few
      * calls of this view and purpose old, never waited for; on this core -1 until the first): `volumesPaired` paired
      * within the move, `volumesJumped` paired but further than the move allows, `volumesUnpaired` no one-to-one pair or
-     * no frame before, `volumesNoInverse` a world matrix (or the camera) that can't be inverted, `volumesLateCalls` how
-     * many calls ago those were made, `volumesGeneral` paired ones whose matrices aren't affine (inverted whole: less
-     * precise far from the origin), `volumesThroughParent` paired ones paired through their parent. */
+     * no frame before, `volumesNoInverse` a world matrix that can't be inverted or isn't affine (or a camera that can't
+     * be inverted), `volumesLateCalls` how many calls ago those were made, `volumesGeneral` paired ones seen through a
+     * view that isn't affine (inverted whole: less precise far from the origin), `volumesThroughParent` paired ones
+     * paired through their parent. */
     int32_t volumesTaken;
     int32_t volumesSkipped;
     int32_t volumesWithBefore;

@@ -40,7 +40,8 @@ static_assert(offsetof(SqvfrVectorsView, volumeCount) == 904 && offsetof(SqvfrVe
                   offsetof(SqvfrVectorsView, volumeBuffer) == 936 &&
                   offsetof(SqvfrVectorsView, volumeBufferBefore) == 944 &&
                   offsetof(SqvfrVectorsView, volumeOffset) == 952 && offsetof(SqvfrVectorsView, volumeStride) == 956 &&
-                  offsetof(SqvfrVectorsView, volumeMatrixCount) == 960 && sizeof(SqvfrVectorsView) == 968,
+                  offsetof(SqvfrVectorsView, volumeMatrixCount) == 960 &&
+                  offsetof(SqvfrVectorsView, volumeReserved) == 964 && sizeof(SqvfrVectorsView) == 968,
               "SqvfrVectorsView's volume fields");
 static_assert(offsetof(SqvfrVectorsOut, depthTexture) == 88 && offsetof(SqvfrVectorsOut, volumesTaken) == 96 &&
                   offsetof(SqvfrVectorsOut, volumesSkipped) == 100 &&
@@ -1541,15 +1542,15 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
             said = log_line_has(log, "vectors: a mod: view 2 (frame generation): volumes (read back",
                                 "units a frame against the world, ");
         }
-        check(
-            said &&
-                log_line_has(log, "view 2 (frame generation): volumes (read back",
-                             "against the camera, world matrix scale 1.000") &&
-                log_has(log,
-                        "vectors: a mod: view 2 (frame generation): volumes: 4 handed, 4 taken, 0 skipped; 4 "
-                        "matrices as numbers; the frame before's the core's copy (this view and purpose's last call); "
-                        "paired by index; at most 10 times each volume's size a frame"),
-            "vectors: the volumes' form line and the late probe's line (distances, speeds, scale)");
+        check(said &&
+                  log_line_has(log, "view 2 (frame generation): volumes (read back",
+                               "against the camera, world matrix scale 1.000") &&
+                  log_has(
+                      log,
+                      "vectors: a mod: view 2 (frame generation): volumes: 4 handed, 4 taken, 0 skipped (4 matrices); "
+                      "matrices as numbers; the frame before's the core's copy (this view and purpose's last call); "
+                      "paired by index; at most 10 times each volume's size a frame"),
+              "vectors: the volumes' form line and the late probe's line (distances, speeds, scale)");
     }
 
     // Poses for the rungs that need the head's pose sample (a still head).
@@ -1732,10 +1733,12 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
         }
     }
 
-    // 17. The issue log doesn't flood: a volume count over the limit that changes every frame is said once (its key
-    // has no numbers), while every call skips the extra volumes.
+    // 17. The log doesn't flood when counts change: a volume count over the limit that changes every frame is said once
+    // (its key has no numbers) while every call skips the extra volumes; a count under the limit that changes every
+    // frame (objects entering and leaving) says its form line once and the late probe line only at its changes of kind.
     {
         simqvfr::vectors::session_ended();
+        const size_t start = read_text(log).size();
         const std::vector<float> depth = render_depth(t, {}, 1.0, bg);
         const ComPtr<ID3D11Texture2D> tex = depth_of(rig, L, depth);
         const std::vector<TVol> base = four();
@@ -1748,23 +1751,37 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
             SqvfrVectorsOut out{};
             run(rig, h, call, &out);
             everySkipped = everySkipped && out.volumesSkipped == static_cast<int32_t>(4 + frame);
+            std::vector<TVol> some(2 + (frame * 7) % 11, base[1]);
+            Call varying;
+            make_call(varying, tex.Get(), t, some, SQVFR_VECTORS_UPSCALER, 2, true);
+            run(rig, h, varying);
+            rig.context->Flush();
         }
-        const std::string text = read_text(log);
-        size_t lines = 0;
-        for (size_t at = text.find("view 3 (upscaler): volumes: volumeCount "); at != std::string::npos;
-             at = text.find("view 3 (upscaler): volumes: volumeCount ", at + 1))
-            ++lines;
-        char line[200];
+        const std::string text = read_text(log).substr(start);
+        const auto count = [&](const char* a, const char* b) {
+            size_t n = 0;
+            for (size_t at = text.find(a); at != std::string::npos; at = text.find(a, at + 1)) {
+                const size_t end = text.find('\n', at);
+                n += text.substr(at, end - at).find(b) != std::string::npos ? 1 : 0;
+            }
+            return n;
+        };
+        const size_t issues = count("view 3 (upscaler): volumes: volumeCount ", "");
+        const size_t forms3 = count("view 3 (upscaler): volumes: ", " handed, ");
+        const size_t forms2 = count("view 2 (upscaler): volumes: ", " handed, ");
+        const size_t probes2 = count("view 2 (upscaler): volumes (read back", "");
+        char line[300];
         std::snprintf(line, sizeof(line),
-                      "vectors: a count over the limit changing every frame (20 frames) is said %zu time(s), skipped "
-                      "every call: %s",
-                      lines, everySkipped ? "yes" : "no");
-        check(lines == 1 && everySkipped, line);
+                      "vectors: counts changing every frame (20 frames): the over-the-limit issue said %zu time(s) "
+                      "(skipped every call: %s), form lines %zu and %zu, probe lines %zu",
+                      issues, everySkipped ? "yes" : "no", forms3, forms2, probes2);
+        check(issues == 1 && everySkipped && forms3 == 1 && forms2 == 1 && probes2 <= 2, line);
     }
 
-    // 18. Cameras: a nearly affine view (its last column off by a float's rounding) takes the precise path; a view that
-    // isn't affine (the view x projection handed as the view, an identity projection) takes the general inverse,
-    // right at this scale, and the late count and the probe line say so. Control: the world's vectors on the objects.
+    // 18. Cameras: a view whose last column is off by a float's rounding, and one that isn't affine at all (the
+    // view x projection handed as the view, an identity projection): both take the general inverse, as the world's pass
+    // does (one view, one path in both passes), right at this scale; the late count and the probe line say so. Control:
+    // the world's vectors on the objects.
     {
         const std::vector<TVol> vols = four();
         const std::vector<float> depth = render_depth(t, vols, 0.97, bg);
@@ -1789,8 +1806,10 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
             char also[64];
             std::snprintf(also, sizeof(also), " late: paired=%d general=%d", out.volumesPaired, out.volumesGeneral);
             if (pass == 0) {
-                vgate("volumes: a nearly affine view takes the precise path", e.object, e.objectLargest,
-                      out.volumesPaired == 4 && out.volumesGeneral == 0, also);
+                vgate(
+                    "volumes: a view off affine by a float's rounding takes the general inverse, as the world's pass "
+                    "does",
+                    e.object, e.objectLargest, out.volumesPaired == 4 && out.volumesGeneral == 4, also);
             } else {
                 vgate("volumes: a view that isn't affine takes the general inverse", e.object, e.objectLargest,
                       out.volumesPaired == 4 && out.volumesGeneral == 4 &&
@@ -1803,8 +1822,10 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
         }
     }
 
-    // 19. The precision self-test: its line says the precise arithmetic holds on this device. Control: the check fed
-    // what naive float arithmetic gives (the error-free sum's error lost, the 10 km translation summed in floats).
+    // 19. The precision self-tests: their lines say the volumes' and the GPU cameras' precise arithmetic holds on this
+    // device. The same volume self-test shader compiled now with `precise` holds; compiled with it defined away (the
+    // compiler free to reassociate, as a driver ignoring it would be) it doesn't: the GPU test can fail. Control too:
+    // the check fed what naive float arithmetic gives.
     {
         const simqvfr::vectors::SelfTest st = simqvfr::vectors::self_test();
         float naive[16] = {};
@@ -1814,16 +1835,46 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
             float s = st.in[32 + j];
             for (int i = 0; i < 3; ++i) s += st.in[28 + i] * st.in[16 + i * 4 + j];
             naive[4 + j] = s;
-            naive[8 + j] = static_cast<float>(st.expected[8 + j]);
         }
         double worst = 0;
         const bool naiveHolds = simqvfr::vectors::self_test_holds(naive, st, worst);
-        check(log_has(log, "vectors: the volume shaders' precise arithmetic holds on this device"),
-              "vectors: the volume shaders' self-test says the precise arithmetic holds on this device");
-        char line[200];
+        check(log_has(log, "vectors: the volume shaders' precise arithmetic holds on this device") &&
+                  log_has(log, "vectors: the GPU cameras' precise arithmetic holds on this device"),
+              "vectors: the volume shaders' and the GPU cameras' self-tests say the precise arithmetic holds here");
+        char line[240];
         std::snprintf(line, sizeof(line), "vectors self-test control: naive float arithmetic is %.3g units off -> %s",
                       worst, naiveHolds ? "PASSED (the check can't tell)" : "FAIL as it must");
         check(!naiveHolds, line);
+        float with[16] = {}, without[16] = {};
+        double wWorst = 0, woWorst = 0;
+        const bool ranWith = simqvfr::vectors::self_test_compiled(rig.context.Get(), true, with);
+        const bool ranWithout = simqvfr::vectors::self_test_compiled(rig.context.Get(), false, without);
+        const bool holdsWith = ranWith && simqvfr::vectors::self_test_holds(with, st, wWorst);
+        const bool holdsWithout = ranWithout && simqvfr::vectors::self_test_holds(without, st, woWorst);
+        std::snprintf(line, sizeof(line),
+                      "vectors self-test on the GPU: with precise %s (%.3g units off, the sum's error %g); without it "
+                      "%s (%.3g units off, the sum's error %g) -> %s",
+                      holdsWith ? "holds" : "fails", wWorst, with[1], holdsWithout ? "holds" : "fails", woWorst,
+                      without[1], holdsWith && ranWithout && !holdsWithout ? "PASS" : "CHECK");
+        check(holdsWith && ranWithout && !holdsWithout, line);
+        // The cameras' check: the answer of a relative translation computed in floats the plain way fails it.
+        const simqvfr::vectors::CameraSelfTest ct = simqvfr::vectors::camera_self_test();
+        float plain[4] = {0, 0, 0, 1};
+        for (int j = 0; j < 3; ++j) {  // tb - t x (I + D) in floats: the kilometres meet first
+            float tId = 0;
+            for (int i = 0; i < 3; ++i) {
+                float m = 0;
+                for (int k = 0; k < 3; ++k)
+                    m += ct.in[k * 4 + i] * ct.in[16 + k * 4 + j];  // (A^T = A^-1 for a rotation)
+                tId += ct.in[12 + i] * m;
+            }
+            plain[j] = ct.in[28 + j] - tId;
+        }
+        double cWorst = 0;
+        const bool plainHolds = simqvfr::vectors::camera_self_test_holds(plain, ct, cWorst);
+        std::snprintf(line, sizeof(line), "vectors cameras' self-test control: plain floats are %.3g units off -> %s",
+                      cWorst, plainHolds ? "PASSED (the check can't tell)" : "FAIL as it must");
+        check(!plainHolds, line);
     }
 
     // 20. Pairing by nearest skips volumes it can't use in both directions: a singular volume of this frame nearer to
@@ -1866,26 +1917,37 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
     }
 
     // 21. Cameras on the GPU without a camera for the frame before (the first call, no cameraBufferBefore): the world's
-    // vectors are zero that frame and the volumes are skipped, said. Control: the next frame takes them.
+    // vectors are zero that frame and the volumes sit it out, said; their set is still kept, so the next frame (the
+    // camera's copy and the volumes' own) pairs them: right vectors. Control: the next frame against the world's.
     {
         simqvfr::vectors::session_ended();
         const std::vector<TVol> vols = four();
         const std::vector<float> depth = render_depth(t, vols, 0.97, bg);
         const ComPtr<ID3D11Texture2D> tex = depth_of(rig, L, depth);
+        std::vector<TVol> first = vols;
+        for (TVol& v : first) v.now = v.before;
         SqvfrVectorsOut out{}, next{};
+        std::vector<float> got;
         for (int frame = 0; frame < 2; ++frame) {
             simqvfr::vectors::frame_ended();
             Call call;
-            make_call(call, tex.Get(), t, vols, SQVFR_VECTORS_UPSCALER, 1, true);
+            TView cams = t;
+            if (frame == 0) cams.V = t.Vb;
+            make_call(call, tex.Get(), cams, frame ? vols : first, SQVFR_VECTORS_UPSCALER, 1, false);
             GpuCameras keep;
             keep.now = camera_buffer(rig, call.in.viewMatrix, call.in.projection, false);
             call.in.cameraBuffer = keep.now.Get(), call.in.viewOffset = 0, call.in.projectionOffset = 64;
-            run(rig, h, call, frame ? &next : &out);
+            got = run(rig, h, call, frame ? &next : &out);
         }
         check(out.volumesTaken == 0 && out.volumesSkipped == 4 &&
                   log_has(log, "volumes: no camera for the frame before (cameras on the GPU"),
-              "vectors: GPU cameras without a frame before's camera: the volumes skipped, said");
-        check(next.volumesTaken == 4, "vectors volumes control: the next frame (a camera copy kept) takes them");
+              "vectors: GPU cameras without a frame before's camera: the volumes sit it out, said");
+        const Errors e = compare(got, t, vols, depth);
+        vgate("volumes: the frame after the cameras' first pairs with the volumes kept then", e.object, e.objectLargest,
+              next.volumesTaken == 4 && next.volumesWithBefore == 4 && e.objectPixels > 500);
+        std::vector<TVol> none = vols;
+        for (TVol& v : none) v.hasBefore = false;
+        control("volumes: the frame after the cameras' first", compare(got, t, none, depth).all, e.objectLargest);
     }
 
     // 22. Element sizes: a 40-byte element (up to `extents`: a box taken, a cylinder skipped for its missing axis) and
@@ -2318,6 +2380,7 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
             (void)depth;
             return got;
         };
+        double pairedLargest = 0;  // (the wheels' largest vector when paired: the controls below measure against it)
         // One vehicle: wrong without a parent (the control), right with one.
         {
             const std::vector<Vehicle> one = {vehicle(0.5)};
@@ -2327,6 +2390,7 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
             SqvfrVectorsOut out{};
             const std::vector<float> withP = twoFrames(one, true, depth, tex.Get(), out);
             const Errors e = compare(withP, t, truth, depth);
+            pairedLargest = (std::max)(e.perLargest[1], e.perLargest[2]);
             char also[96];
             std::snprintf(also, sizeof(also), " wheel pixels=%d,%d late: paired=%d through a parent=%d", e.perCount[1],
                           e.perCount[2], out.volumesPaired, out.volumesThroughParent);
@@ -2390,7 +2454,7 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
                           kind == 0 ? "skipped" : "singular");
             std::snprintf(also, sizeof(also), " late: paired=%d unpaired=%d", out.volumesPaired, out.volumesUnpaired);
             vgate(rung, e.all, e.largest, out.volumesPaired == 0 && out.volumesUnpaired == 2, also);
-            control(rung, compare(got, t, list(one, false), depth).object, 1.0);
+            control(rung, compare(got, t, list(one, false), depth).object, pairedLargest);
         }
         // A parent index past the volumes and a loop: those volumes skipped, said, the rest taken.
         {
@@ -2411,6 +2475,109 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
                       log_has(log, "volumes: a volume skipped: a parent index past the volumes, or its own") &&
                       log_has(log, "volumes: a volume skipped: a parent chain that loops or runs deeper than 4"),
                   "vectors: a parent index past the volumes and a loop skip those volumes, said; the rest taken");
+        }
+        // A skipped volume's own parent index is range-checked too (an ok volume names the skipped one as its parent
+        // and the walk follows the skipped one's parent): a body with a shape out of range and parent 100, its wheels
+        // naming it; and a wheel naming parent 0x80000000. No access past the volumes: the call is made, the wheels
+        // without a pair, the bad parent's wheel skipped, said.
+        {
+            const std::vector<Vehicle> one = {vehicle(0.5)};
+            const std::vector<float> depth = render_depth(t, surfaces(one), 1.0, bg);
+            const ComPtr<ID3D11Texture2D> tex = depth_of(rig, L, depth);
+            SqvfrVectorsOut out{};
+            const std::vector<float> got = twoFrames(one, true, depth, tex.Get(), out, 0, [](Call& call) {
+                call.volumes[0].shape = 9, call.volumes[0].parent = 100;
+                call.in.volumes = call.volumes.data();
+            });
+            const std::vector<float> got2 = twoFrames(one, true, depth, tex.Get(), out, 0, [](Call& call) {
+                call.volumes[2].parent = 0x80000000u;
+                call.in.volumes = call.volumes.data();
+            });
+            check(!got.empty() && !got2.empty() && out.volumesTaken == 2 && out.volumesSkipped == 1 &&
+                      log_has(log, "volumes: a volume skipped: a parent index past the volumes, or its own"),
+                  "vectors: a skipped volume's parent 100 named through by its parts, and a parent 0x80000000: made, "
+                  "no access past the volumes, the bad one skipped and said");
+        }
+        // A chain exactly 4 deep is taken (five passes of pairing), one 5 deep refused, said.
+        {
+            const std::vector<Vehicle> one = {vehicle(0.5)};
+            const std::vector<float> depth = render_depth(t, surfaces(one), 1.0, bg);
+            const ComPtr<ID3D11Texture2D> tex = depth_of(rig, L, depth);
+            SqvfrVectorsOut out{};
+            twoFrames(one, false, depth, tex.Get(), out, 0, [](Call& call) {
+                call.volumes.resize(1), call.now.resize(16);  // (the body alone, then its chain)
+                SqvfrVectorsVolume part = call.volumes[0];
+                part.extents[0] = part.extents[1] = part.extents[2] = 0.1f;
+                std::vector<double> m(call.now.begin(), call.now.begin() + 16);
+                for (uint32_t level = 1; level <= 5; ++level) {
+                    part.group = 100 + level, part.parent = level == 1 ? 1 : static_cast<uint32_t>(call.volumes.size());
+                    call.volumes.push_back(part);
+                    call.now.insert(call.now.end(), m.begin(), m.end());
+                }
+                call.in.volumes = call.volumes.data(), call.in.volumeCount = static_cast<uint32_t>(call.volumes.size());
+                call.in.volumeMatrices = call.now.data();
+            });
+            char line[200];
+            std::snprintf(line, sizeof(line),
+                          "vectors: a parent chain 4 deep taken and paired, 5 deep refused: taken=%d skipped=%d late "
+                          "paired=%d through a parent=%d",
+                          out.volumesTaken, out.volumesSkipped, out.volumesPaired, out.volumesThroughParent);
+            check(out.volumesTaken == 5 && out.volumesSkipped == 1 && out.volumesPaired == 5 &&
+                      out.volumesThroughParent == 4 &&
+                      log_has(log, "volumes: a volume skipped: a parent chain that loops or runs deeper than 4"),
+                  line);
+        }
+        // Parents with the frame before handed over (pairs by index: none through a parent), and with pairing by
+        // nearest off (index pairing; parents ignored): right vectors, none counted through a parent.
+        for (int kind = 0; kind < 2; ++kind) {
+            const std::vector<Vehicle> one = {vehicle(0.5)};
+            const std::vector<float> depth = render_depth(t, surfaces(one), 1.0, bg);
+            const ComPtr<ID3D11Texture2D> tex = depth_of(rig, L, depth);
+            SqvfrVectorsOut out{};
+            const std::vector<float> got = twoFrames(one, true, depth, tex.Get(), out, 0, [&](Call& call) {
+                if (kind == 0)
+                    call.in.volumeMatricesBefore = call.before.data();
+                else
+                    call.in.volumeFlags = 0;
+            });
+            const Errors e = compare(got, t, list(one, false), depth);
+            char rung[160], also[64];
+            std::snprintf(rung, sizeof(rung), "volumes: parents with %s: by index, none through a parent",
+                          kind == 0 ? "the frame before handed over" : "pairing by nearest off");
+            std::snprintf(also, sizeof(also), " late: paired=%d through a parent=%d", out.volumesPaired,
+                          out.volumesThroughParent);
+            vgate(rung, e.object, e.objectLargest, out.volumesPaired == 3 && out.volumesThroughParent == 0, also);
+        }
+        // A body paired whose wheels aren't (the frame before had the body alone): the wheels' pixels inside the
+        // body's volume take the body's motion. Control: the wheels' own (wrongly assumed) motion.
+        {
+            simqvfr::vectors::session_ended();
+            std::vector<Vehicle> one = {vehicle(0.5)};
+            one[0].body.e[2] = 1.2f;  // (the body's volume reaches over the wheels' faces)
+            const std::vector<float> depth = render_depth(t, surfaces(one), 1.0, bg);
+            const ComPtr<ID3D11Texture2D> tex = depth_of(rig, L, depth);
+            SqvfrVectorsOut out{};
+            std::vector<float> got;
+            for (int frame = 0; frame < 2; ++frame) {
+                simqvfr::vectors::frame_ended();
+                Call call;
+                std::vector<TVol> vols = list(one, frame == 0);
+                if (frame == 0) vols.resize(1);
+                make_call(call, tex.Get(), t, vols, SQVFR_VECTORS_UPSCALER, 0, false);
+                call.in.volumeFlags = SQVFR_VECTORS_VOLUMES_PAIR_NEAREST;
+                if (frame) withParents(call, 1);
+                for (int i = 0; i < (frame ? 4 : 1); ++i) got = run(rig, h, call, &out), rig.context->Flush();
+            }
+            std::vector<TVol> truth = list(one, false);
+            truth[1].hasBefore = truth[2].hasBefore = false;
+            const Errors e = compare(got, t, truth, depth);
+            char also[64];
+            std::snprintf(also, sizeof(also), " late: paired=%d unpaired=%d", out.volumesPaired, out.volumesUnpaired);
+            vgate("volumes: parents: wheels without a pair under a paired body take the body's motion", e.all,
+                  e.largest, out.volumesPaired == 1 && out.volumesUnpaired == 2 && e.perCount[0] > 100, also);
+            std::vector<TVol> none = truth;
+            for (TVol& v : none) v.hasBefore = false;
+            control("volumes: wheels under a paired body", compare(got, t, none, depth).all, pairedLargest);
         }
     }
 
@@ -2482,6 +2649,197 @@ void volume_tests(Rig& rig, const SqvfrHost& h, const std::wstring& log) {
                   "vectors debug-layer control: a depth target of another size is reported -> FAIL as it must");
             dbg.context->ClearState();
             simqvfr::vectors::session_ended();
+        }
+    }
+    simqvfr::vectors::session_ended();
+
+    // 31. More of the review's cases. (a) A world matrix that isn't affine is not paired (the world's vectors on it,
+    // counted, said in the probe line); control: the object's motion expected there. (b) volumeReserved not 0: ignored,
+    // said, the volumes taken. (c) The volume buffer's and the frame before's buffer's issues have keys of their own:
+    // both said. (d) GPU cameras without volumes don't make the volume shaders; the cameras' own self-test runs.
+    // (e) More than 32 sets in use in one frame: the next one set aside, said; the next frame recovers. (f) Sets reused
+    // across 10 frames by 4 views and 2 purposes with per-view lists: every call right. (g) Five view sizes in a row
+    // and back under the debug layer: no error (the depth targets' cache of 4 lets one go and makes it again).
+    {
+        simqvfr::vectors::session_ended();
+        const std::vector<TVol> vols = four();
+        const std::vector<float> depth = render_depth(t, vols, 0.97, bg);
+        const ComPtr<ID3D11Texture2D> tex = depth_of(rig, L, depth);
+        {  // (a)
+            Call call;
+            make_call(call, tex.Get(), t, vols, SQVFR_VECTORS_UPSCALER, 0, true);
+            call.now[3] = 0.01;  // (volume 0's world matrix: a w term)
+            SqvfrVectorsOut out{};
+            std::vector<float> got;
+            for (int i = 0; i < 4; ++i) got = run(rig, h, call, &out), rig.context->Flush();
+            std::vector<TVol> truth = vols;
+            truth[0].hasBefore = false;
+            const Errors e = compare(got, t, truth, depth);
+            char also[64];
+            std::snprintf(also, sizeof(also), " late: paired=%d no inverse=%d", out.volumesPaired,
+                          out.volumesNoInverse);
+            vgate("volumes: a world matrix that isn't affine is not paired (the world's vectors on it)", e.all,
+                  e.largest,
+                  out.volumesPaired == 3 && out.volumesNoInverse == 1 &&
+                      log_has(log, "its world matrix can't be inverted or isn't affine"),
+                  also);
+            control("volumes: a world matrix that isn't affine", compare(got, t, vols, depth).per[0], e.objectLargest);
+        }
+        {  // (b)
+            Call call;
+            make_call(call, tex.Get(), t, vols, SQVFR_VECTORS_UPSCALER, 1, true);
+            call.in.volumeReserved = 7;
+            SqvfrVectorsOut out{};
+            run(rig, h, call, &out);
+            check(out.volumesTaken == 4 && log_has(log, "volumes: volumeReserved is 7, not 0: ignored"),
+                  "vectors: volumeReserved not 0: ignored and said, the volumes taken");
+        }
+        {  // (c)
+            Call call;
+            make_call(call, tex.Get(), t, vols, SQVFR_VECTORS_UPSCALER, 2, true);
+            const ComPtr<ID3D11Buffer> good = matrix_buffer(rig, call.now, 0, 64, false);
+            D3D11_BUFFER_DESC bd{};
+            bd.ByteWidth = 64 * 4, bd.Usage = D3D11_USAGE_DEFAULT, bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, bd.StructureByteStride = 64;
+            ComPtr<ID3D11Buffer> structured;
+            rig.device->CreateBuffer(&bd, nullptr, &structured);
+            call.in.volumeMatrices = call.in.volumeMatricesBefore = nullptr;
+            call.in.volumeBuffer = good.Get(), call.in.volumeBufferBefore = structured.Get(), call.in.volumeStride = 64;
+            run(rig, h, call);
+            call.in.volumeBuffer = structured.Get(), call.in.volumeBufferBefore = nullptr;
+            run(rig, h, call);
+            check(
+                log_line_has(log, "view 2 (upscaler): volumes: the frame before's volume buffer is a structured buffer",
+                             "the core's own copy used instead") &&
+                    log_line_has(log, "view 2 (upscaler): volumes: the volume buffer is a structured buffer",
+                                 "none taken"),
+                "vectors: the volume buffer's and the frame before's buffer's issues are each said (keys of their "
+                "own)");
+        }
+        {  // (d)
+            simqvfr::vectors::session_ended();
+            const size_t start = read_text(log).size();
+            for (int frame = 0; frame < 4; ++frame) {
+                simqvfr::vectors::frame_ended();
+                Call call;
+                make_call(call, tex.Get(), t, {}, SQVFR_VECTORS_UPSCALER, 1, false);
+                GpuCameras keep;
+                to_buffers(rig, call.in, kBuffers, keep);
+                run(rig, h, call);
+                rig.context->Flush();
+            }
+            const std::string text = read_text(log).substr(start);
+            check(
+                text.find("the volume shaders") == std::string::npos &&
+                    text.find("vectors: the GPU cameras' precise arithmetic holds on this device") != std::string::npos,
+                "vectors: GPU cameras without volumes: no volume shaders made, the cameras' self-test said");
+        }
+        {  // (e)
+            simqvfr::vectors::session_ended();
+            simqvfr::vectors::frame_ended();
+            SqvfrVectorsOut out{};
+            int made = 0;
+            for (int i = 0; i < 34; ++i) {
+                std::vector<TVol> v = vols;
+                v[0].now[12] += 0.001 * i;  // (another input each call)
+                Call call;
+                make_call(call, tex.Get(), t, v, SQVFR_VECTORS_UPSCALER, 0, true);
+                run(rig, h, call, &out);
+                made += out.volumesTaken == 4 ? 1 : 0;
+            }
+            const bool refused = out.volumesTaken == 0 && log_has(log,
+                                                                  "the volume set or its pairing couldn't be made "
+                                                                  "(32 sets in use?): none taken");
+            simqvfr::vectors::frame_ended();
+            Call call;
+            make_call(call, tex.Get(), t, vols, SQVFR_VECTORS_UPSCALER, 0, true);
+            run(rig, h, call, &out);
+            char line[200];
+            std::snprintf(line, sizeof(line),
+                          "vectors: 34 inputs in one frame: %d made before the pool's 32 ran out, the next set aside "
+                          "(%s); the next frame takes them: %s",
+                          made, refused ? "said" : "not said", out.volumesTaken == 4 ? "yes" : "no");
+            check(made == 32 && refused && out.volumesTaken == 4, line);
+        }
+        {  // (f)
+            simqvfr::vectors::session_ended();
+            const auto at = [&](int frame) {  // the objects moved on by `frame` steps
+                std::vector<TVol> v = vols;
+                for (TVol& x : v) {
+                    const double d[3] = {0.05 * frame, 0.0, -0.08 * frame};
+                    x.before = x.now;  // (the frame before's is what was handed then: one step back)
+                    for (int j = 0; j < 3; ++j)
+                        x.now[12 + j] += d[j], x.before[12 + j] += d[j] - (j == 0 ? 0.05 : j == 2 ? -0.08 : 0);
+                }
+                return v;
+            };
+            double worst = 0, largest = 0;
+            int checked = 0;
+            for (int frame = 0; frame < 10; ++frame) {
+                simqvfr::vectors::frame_ended();
+                const std::vector<TVol> now = at(frame);
+                const std::vector<float> d = render_depth(t, now, 0.97, bg);
+                const ComPtr<ID3D11Texture2D> ft = depth_of(rig, L, d);
+                for (int view = 0; view < 4; ++view)
+                    for (int purpose = 0; purpose < 2; ++purpose) {
+                        std::vector<TVol> list = now;
+                        list.erase(list.begin() + view);  // (each view its own list)
+                        Call call;
+                        make_call(call, ft.Get(), t, list, purpose, view, false);
+                        const std::vector<float> got = run(rig, h, call);
+                        if (frame == 0) continue;
+                        const Errors e = compare(got, t, list, d);
+                        worst = (std::max)(worst, e.object), largest = (std::max)(largest, e.objectLargest);
+                        ++checked;
+                    }
+            }
+            char also[48];
+            std::snprintf(also, sizeof(also), " calls=%d", checked);
+            vgate("volumes: sets reused over 10 frames by 4 views and 2 purposes, each view its own list", worst,
+                  largest, checked == 72 && largest > 1, also);
+        }
+        {  // (g)
+            Rig dbg;
+            if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG, nullptr,
+                                            0, D3D11_SDK_VERSION, &dbg.device, nullptr, &dbg.context))) {
+                simqvfr::vectors::session_ended();
+                ComPtr<ID3D11InfoQueue> q;
+                dbg.device.As(&q);
+                const unsigned sizes[6][2] = {{160, 120}, {144, 108}, {128, 96}, {112, 84}, {96, 72}, {160, 120}};
+                int taken = 0;
+                for (int i = 0; i < 6; ++i) {
+                    simqvfr::vectors::frame_ended();
+                    TView ts = t;
+                    ts.L.w = sizes[i][0], ts.L.h = sizes[i][1];
+                    const std::vector<float> d = render_depth(ts, vols, 0.97, bg);
+                    const ComPtr<ID3D11Texture2D> dt = depth_of(dbg, ts.L, d);
+                    Call call;
+                    make_call(call, dt.Get(), ts, vols, SQVFR_VECTORS_UPSCALER, 0, true);
+                    SqvfrVectorsOut out = sqvfr::sized<SqvfrVectorsOut>();
+                    h.vectors_make(&h, dbg.context.Get(), &call.in, &out);
+                    taken += out.volumesTaken == 4 ? 1 : 0;
+                }
+                UINT64 errors = 0;
+                for (UINT64 i = 0; q && i < q->GetNumStoredMessages(); ++i) {
+                    SIZE_T len = 0;
+                    q->GetMessage(i, nullptr, &len);
+                    std::vector<char> b(len);
+                    auto* m = reinterpret_cast<D3D11_MESSAGE*>(b.data());
+                    q->GetMessage(i, m, &len);
+                    errors += m->Severity <= D3D11_MESSAGE_SEVERITY_ERROR ? 1 : 0;
+                }
+                char line[160];
+                std::snprintf(
+                    line, sizeof(line),
+                    "vectors: six calls over five view sizes and back under the debug layer: %llu errors, %d of "
+                    "6 took their volumes",
+                    static_cast<unsigned long long>(errors), taken);
+                check(errors == 0 && taken == 6, line);
+                dbg.context->ClearState();
+                simqvfr::vectors::session_ended();
+            } else {
+                check(true, "vectors: five view sizes under the debug layer: skipped (no D3D11 debug layer here)");
+            }
         }
     }
     simqvfr::vectors::session_ended();

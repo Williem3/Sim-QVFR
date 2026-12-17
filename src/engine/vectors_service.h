@@ -43,5 +43,8 @@ CallCost last_call_cost();
 // The moving volumes' shader bytecode compiled (started now if it wasn't), waiting up to `ms`: true when it is ready.
 // In a game the first call that hands volumes starts it; until it is done volumes are skipped (the world's vectors).
 bool volume_shaders_wait(unsigned ms);
+// For the tests: the volumes' self-test shader compiled now, with or without `precise` (defined away), drawn on the
+// context's device and read back waiting into `out` (the context's state cleared). False: it couldn't be run.
+bool self_test_compiled(void* context, bool withPrecise, float (&out)[16]);
 
 }  // namespace simqvfr::vectors
