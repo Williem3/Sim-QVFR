@@ -1117,7 +1117,7 @@ public:
     bool w4_facts(ID3D11DeviceContext* context, const PsInfo& info, int eye, W4DrawFacts& d);
     void w4_chain_reset(int eye);
     void w4_draw_after(ID3D11DeviceContext* context, const SqvfrDrawCall* call);  // a post draw: W4's recognition
-    void w4_prove(uint64_t sig, bool known, bool ok, const W3Measure& m);
+    void w4_prove(uint64_t sig, bool known, bool ok, const W3Measure& m, uint64_t frame);
     bool w4_wants_check() const;
     // w2_atlas's part: view `v`'s focus picture from eye `e`'s replay into W2's focus final (true), or not this frame.
     bool w4_compose(ID3D11DeviceContext* d, int v, int e, const W2Eye& g);
@@ -1187,7 +1187,7 @@ public:
     bool w4DoneKnown_[2] = {true, true};
     bool w4DoneExtras_[2] = {};
     bool w4DoneHw_[2] = {};
-    std::vector<uint64_t> w4Proven_, w4Refused_;  // chains by structure a replay check proved / refused this session
+    W4Proof w4Proof_;  // chains by structure: proven, failing (checked again later) or refused this session
     W3Compares w4Judge_, w4Check_;
     uint64_t w4SavedFails_ = 0;
     // The split: the latest measures by frame, view (and the scene's by eye), joined into one line when all are in.

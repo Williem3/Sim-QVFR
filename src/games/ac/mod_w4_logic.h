@@ -396,8 +396,8 @@ inline bool w4_chain_ok(const W4ChainSeen& c, W4Role upTo, std::string* why = nu
 // snapshotted per draw), other shader builds with the same roles and order. What the rule can't know is a pass's input
 // layout (W4's vertex shaders give the brightness pass SV_Position then TEXCOORD0, YEBIS's passes TEXCOORD0..n then
 // SV_Position, as the game's vertex shaders do): a chain with a pass found by structure is shown only once a replay check
-// (the post replayed on the eye's own scene vs the eye's final) PASSED this session; a failing check refuses it for the
-// session (W3's transfer then), said.
+// (the post replayed on the eye's own scene vs the eye's final) PASSED this session; a failing check leaves it to W3's
+// transfer and checks it again later (W4Proof), refused for the session after kW4CheckTries failures, said.
 enum class W4Target : int { Other = 0, Float = 1, Unorm8 = 2 };
 
 struct W4DrawFacts {
@@ -623,6 +623,96 @@ inline bool w4_check_pass(const W3Measure& m, std::string* why = nullptr, bool e
     return w.empty();
 }
 
+// ---- A chain found by structure: proven or refused by its replay checks ----
+//
+// One failed check doesn't refuse a chain for the session: a pass that only appears in some light (a weather script's
+// HDR pass at dusk) can fail a check on one frame and pass a later one. A failed chain is checked again no sooner than
+// kW4RecheckFrames after (W3's transfer until then); any PASS proves it; kW4CheckTries failures refuse it for the
+// session. (recon: ac/pure-exposure)
+inline constexpr uint32_t kW4CheckTries = 5;
+inline constexpr uint64_t kW4RecheckFrames = 300;
+
+enum class W4ProofState : int { Unchecked = 0, Failing = 1, Proven = 2, Refused = 3 };
+
+struct W4ProofVerdict {
+    enum Kind : int { None = 0, Proven = 1, Failed = 2, Refused = 3 } kind = None;  // None: nothing new (not counted)
+    uint32_t recheck = 0;   // Proven: 0 by its first check, n by its n-th re-check
+    uint32_t failures = 0;  // Failed, Refused: the failed checks so far
+    uint64_t next = 0;      // Failed: the first frame it is checked again from
+};
+
+struct W4Proof {
+    struct Item {
+        uint64_t sig = 0;
+        uint32_t failures = 0;
+        uint64_t lastCheck = 0;  // the frame of its last failed check
+        W4ProofState state = W4ProofState::Unchecked;
+    };
+    std::vector<Item> items;
+    uint32_t rechecks = 0;  // checks after a failed one (the tally)
+
+    const Item* find(uint64_t sig) const {
+        for (const Item& i : items)
+            if (i.sig == sig) return &i;
+        return nullptr;
+    }
+    W4ProofState state(uint64_t sig) const {
+        const Item* i = find(sig);
+        return i ? i->state : W4ProofState::Unchecked;
+    }
+    // Whether a replay check of `sig` at `frame` would count: never checked, or failed and its wait over.
+    bool wants(uint64_t sig, uint64_t frame) const {
+        const Item* i = find(sig);
+        if (!i || i->state == W4ProofState::Unchecked) return true;
+        return i->state == W4ProofState::Failing && frame >= i->lastCheck + kW4RecheckFrames;
+    }
+    uint32_t count(W4ProofState s) const {
+        uint32_t n = 0;
+        for (const Item& i : items) n += i.state == s ? 1 : 0;
+        return n;
+    }
+    // A replay check of `sig` made at `frame` came back. Both eyes check on the same frame: a second FAIL of that frame
+    // isn't another failure, its PASS still proves; a check during the wait (a compare frame) isn't counted.
+    W4ProofVerdict add(uint64_t sig, bool ok, uint64_t frame) {
+        W4ProofVerdict v;
+        Item* it = nullptr;
+        for (Item& i : items)
+            if (i.sig == sig) it = &i;
+        if (!it) {
+            items.push_back(Item());
+            it = &items.back();
+            it->sig = sig;
+        }
+        if (it->state == W4ProofState::Proven || it->state == W4ProofState::Refused) return v;
+        if (it->state == W4ProofState::Failing) {
+            const bool sameRound = frame == it->lastCheck;
+            if (sameRound ? !ok : frame < it->lastCheck + kW4RecheckFrames) return v;
+            if (!sameRound) ++rechecks;
+        }
+        if (ok) {
+            v.kind = W4ProofVerdict::Proven;
+            // (the round of the check: 0 the first one; a same-frame PASS belongs to the round that just failed)
+            v.recheck = it->state != W4ProofState::Failing ? 0
+                        : frame == it->lastCheck           ? it->failures - 1
+                                                           : it->failures;
+            it->state = W4ProofState::Proven;
+            return v;
+        }
+        ++it->failures;
+        it->lastCheck = frame;
+        v.failures = it->failures;
+        if (it->failures >= kW4CheckTries) {
+            it->state = W4ProofState::Refused;
+            v.kind = W4ProofVerdict::Refused;
+            return v;
+        }
+        it->state = W4ProofState::Failing;
+        v.kind = W4ProofVerdict::Failed;
+        v.next = frame + kW4RecheckFrames;
+        return v;
+    }
+};
+
 // ---- The split: the judge's error by its parts ----
 
 // What a focus compare's error is made of with W4: the replay's own (the check on the eye's own scene: the post's
@@ -687,6 +777,7 @@ struct W4Tally {
     uint64_t hardwareResolves = 0;  // focus pictures replayed with the game's ResolveSubresource as the resolve
     uint64_t byStructure = 0;       // focus pictures replayed from a chain with a pass found by structure (proven)
     uint32_t proven = 0, refused = 0;  // chains found by structure proven / refused by a replay check this session
+    uint32_t failing = 0, rechecks = 0;  // 0.9.14: ... failed and waiting for a re-check; re-checks made (W4Proof)
 };
 
 inline constexpr double kW4MinReplayedShare = 0.99;
@@ -714,13 +805,14 @@ inline std::string w4_verdict(const W4Tally& t, bool& pass) {
     pass = failed.empty();
     return printf_string(
         "W4: the focus picture by the game's own post replayed on the focus view (%s): %llu of %llu focus pictures "
-        "(%llu by W3's transfer: %s; %llu with the game's ResolveSubresource as the resolve, %llu from a chain found by "
-        "structure; chains by structure proven %u, refused %u); %s; %s; GPU %s; CPU %.3f ms a frame; %llu failing "
-        "compares' pictures saved -> %s",
+        "(%llu by W3's transfer: %s; %llu with the game's ResolveSubresource as the resolve, %llu from a chain found "
+        "by "
+        "structure; chains by structure proven %u, refused %u, failed and checked again %u, re-checks %u); %s; %s; GPU "
+        "%s; CPU %.3f ms a frame; %llu failing compares' pictures saved -> %s",
         t.chain.empty() ? "no chain seen" : t.chain.c_str(), static_cast<unsigned long long>(t.replayed),
         static_cast<unsigned long long>(t.views), static_cast<unsigned long long>(t.fellBack), t.reasons.text().c_str(),
         static_cast<unsigned long long>(t.hardwareResolves), static_cast<unsigned long long>(t.byStructure), t.proven,
-        t.refused,
+        t.refused, t.failing, t.rechecks,
         t.check.text("the replay checks (the post replayed on the eye's own scene vs the eye's final)", false).c_str(),
         t.judge.text("W3 focus picture vs the eye's final (the judge)", true).c_str(),
         t.gpuFrames ? printf_string("%.3f ms a frame for W4's probes and replays (%llu timed)", t.gpuMs,

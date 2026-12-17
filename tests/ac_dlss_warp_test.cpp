@@ -1009,12 +1009,17 @@ int SIM_QVFR_TEST_MAIN() {
     // ---- 0.9.13: W4's replay check while the eye is upscaled in place (the fake 1.25 times as bright) ----
     // A chain with 1, 2 and 3 extra passes found by structure (blocks of frames), proven by a check that replays the post
     // on the eye's scene as the post read it (upscaled); the control (ac_w4_check_resolve=1, the 0.9.12 check: the
-    // game's resolve replayed) refuses it: unlike pictures.
+    // game's resolve replayed) fails it (0.9.14: refused after 5 failures; a failure counted here): unlike pictures.
     fakeMode = 3;
     const auto chains = [&](const std::string& s, const char* verdict) {
         size_t n = 0;
         for (size_t p = s.find("found by structure "); p != std::string::npos; p = s.find("found by structure ", p + 1))
             n += s.compare(p + 19, std::strlen(verdict), verdict) == 0;
+        // (0.9.14: a failed check is checked again before it refuses: "failed its replay check N of 5" counts too)
+        if (std::strcmp(verdict, "REFUSED") == 0)
+            for (size_t p = s.find("failed its replay check "); p != std::string::npos;
+                 p = s.find("failed its replay check ", p + 1))
+                ++n;
         return n;
     };
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3", L"1", ini.c_str());  // (W4's checks ride on W3's compares)
@@ -1049,7 +1054,7 @@ int SIM_QVFR_TEST_MAIN() {
     }
     // ---- 0.9.13: an extra pass sampling a second eye-size texture at its UV (W4's side-input crop) ----
     // Proven by its replay check with the side input over the part of the eye drawn; the control (ac_w4_side_whole=1,
-    // the 0.9.12 replay: the whole side texture squeezed into the focus picture) refuses it.
+    // the 0.9.12 replay: the whole side texture squeezed into the focus picture) fails it (0.9.14: counted as refused).
     fakeMode = 2;
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3", L"1", ini.c_str());
     const size_t logSide = log_text().size();

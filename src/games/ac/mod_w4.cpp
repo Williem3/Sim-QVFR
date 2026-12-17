@@ -200,8 +200,7 @@ void W0::w4_session_start() {
     w4ChainFrame_ = UINT64_MAX;
     w4Latest_ = -1;
     w4Reasons_ = W4Reasons();
-    w4Proven_.clear();
-    w4Refused_.clear();
+    w4Proof_ = W4Proof();
     for (int e = 0; e < 2; ++e) {
         w4ToneDone_[e] = false;
         w4Done_[e] = w4CheckDone_[e] = UINT64_MAX;
@@ -1272,36 +1271,56 @@ void W0::w4_after_final(ID3D11DeviceContext* context, int e, const SqvfrDrawCall
     }
 }
 
-// A chain found by structure ran and is neither proven nor refused yet: a check frame every 30 frames until it is.
+// A chain found by structure ran and is neither proven nor refused yet: a check frame every 30 frames until it is (one
+// that failed: once its wait is over, W4Proof).
 bool W0::w4_wants_check() const {
     if (!w4Settings_.on || !w2Settings_.on || !w3Settings_.on || current_ % 30 != 15)
         return false;
     for (int e = 0; e < 2; ++e) {
         if (w4DoneKnown_[e] || w4Done_[e] == UINT64_MAX || w4Done_[e] + 60 < current_)
             continue;
-        const uint64_t sig = w4DoneSig_[e];
-        if (std::find(w4Proven_.begin(), w4Proven_.end(), sig) == w4Proven_.end() &&
-            std::find(w4Refused_.begin(), w4Refused_.end(), sig) == w4Refused_.end())
-            return true;
+        if (w4Proof_.wants(w4DoneSig_[e], current_)) return true;
     }
     return false;
 }
 
-// A replay check came back for a chain (w3_read): one found by structure is proven by a PASS (shown from then on) or
-// refused by a FAIL before any PASS (W3's transfer for the session).
-void W0::w4_prove(uint64_t sig, bool known, bool ok, const W3Measure& m) {
+// A replay check (made at `frame`) came back for a chain (w3_read): one found by structure is proven by a PASS (shown
+// from then on); a FAIL leaves it to W3's transfer and checks it again kW4RecheckFrames later, refused for the session
+// after kW4CheckTries failures (W4Proof).
+void W0::w4_prove(uint64_t sig, bool known, bool ok, const W3Measure& m, uint64_t frame) {
     if (known || !sig)
         return;
-    const bool proven = std::find(w4Proven_.begin(), w4Proven_.end(), sig) != w4Proven_.end();
-    const bool refused = std::find(w4Refused_.begin(), w4Refused_.end(), sig) != w4Refused_.end();
-    if (proven || refused)
-        return;
-    (ok ? w4Proven_ : w4Refused_).push_back(sig);
-    log(printf_string("W4: the chain %016llx found by structure %s by its replay check (mean %.2f, 95th percentile %.2f): "
-                      "%s",
-                      static_cast<unsigned long long>(sig), ok ? "PROVEN" : "REFUSED", m.mean, m.p95,
-                      ok ? "its focus pictures shown from now on"
-                         : "W3's transfer for it this session (a pass's input layout or role not the one assumed)"));
+    const W4ProofVerdict v = w4Proof_.add(sig, ok, frame);
+    const auto s = static_cast<unsigned long long>(sig);
+    switch (v.kind) {
+        case W4ProofVerdict::Proven:
+            if (v.recheck == 0)
+                log(printf_string(
+                    "W4: the chain %016llx found by structure PROVEN by its replay check (mean %.2f, 95th "
+                    "percentile %.2f): its focus pictures shown from now on",
+                    s, m.mean, m.p95));
+            else
+                log(
+                    printf_string("W4: the chain %016llx found by structure PROVEN on its re-check %u (mean %.2f, 95th "
+                                  "percentile %.2f): its focus pictures shown from now on",
+                                  s, v.recheck, m.mean, m.p95));
+            break;
+        case W4ProofVerdict::Failed:
+            log(printf_string(
+                "W4: the chain %016llx failed its replay check %u of %u (mean %.2f, 95th percentile %.2f): "
+                "checked again from frame %llu, W3's transfer until then",
+                s, v.failures, kW4CheckTries, m.mean, m.p95, static_cast<unsigned long long>(v.next)));
+            break;
+        case W4ProofVerdict::Refused:
+            log(
+                printf_string("W4: the chain %016llx found by structure REFUSED by its replay check (mean %.2f, 95th "
+                              "percentile %.2f; %u of %u checks failed): W3's transfer for it this session (a pass's "
+                              "input layout or role not the one assumed)",
+                              s, m.mean, m.p95, v.failures, kW4CheckTries));
+            break;
+        default:
+            break;
+    }
 }
 
 // ---- xrEndFrame (w2_atlas) ----
@@ -1332,9 +1351,12 @@ bool W0::w4_compose(ID3D11DeviceContext* d, int v, int e, const W2Eye& g) {
     else if (!w4ToolsOk_)
         why = "W4's shaders or buffers couldn't be made";
     else if (!w4DoneKnown_[e]) {
-        if (std::find(w4Refused_.begin(), w4Refused_.end(), w4DoneSig_[e]) != w4Refused_.end())
+        const W4ProofState state = w4Proof_.state(w4DoneSig_[e]);
+        if (state == W4ProofState::Refused)
             why = "a chain found by structure that its replay check refused";
-        else if (std::find(w4Proven_.begin(), w4Proven_.end(), w4DoneSig_[e]) == w4Proven_.end())
+        else if (state == W4ProofState::Failing)
+            why = "a chain found by structure that failed its replay check, checked again later";
+        else if (state != W4ProofState::Proven)
             why = "a chain found by structure, not proven by a replay check yet";
     }
     ID3D11ShaderResourceView* src = why.empty() ? w4_view(w4Final_[e], w4_unorm(w4Final_[e].format)) : nullptr;
@@ -1480,7 +1502,8 @@ void W0::w4_summary(uint64_t frames) {
     log(printf_string("summary frame %llu: W4: %llu of %llu focus pictures by the game's own post replayed (%llu by W3's "
                       "transfer; %llu with the game's ResolveSubresource as the resolve, %llu from a chain found by "
                       "structure)%s; the transfer's reasons this session: %s; W4's GPU %s; its CPU %.3f ms a frame; replay "
-                      "checks so far: %s; the judge so far: %s",
+                      "checks so far: %s; chains by structure proven %u, refused %u, failed and checked again %u, "
+                      "re-checks %u; the judge so far: %s",
                       static_cast<unsigned long long>(current_), static_cast<unsigned long long>(s.replayed),
                       static_cast<unsigned long long>(s.views), static_cast<unsigned long long>(s.fellBack),
                       static_cast<unsigned long long>(s.hardwareResolves), static_cast<unsigned long long>(s.byStructure),
@@ -1490,6 +1513,8 @@ void W0::w4_summary(uint64_t frames) {
                                         .c_str()
                                   : "not timed yet",
                       s.cpuMs / f, w4Check_.text("W4 replay check", false).c_str(),
+                      w4Proof_.count(W4ProofState::Proven), w4Proof_.count(W4ProofState::Refused),
+                      w4Proof_.count(W4ProofState::Failing), w4Proof_.rechecks,
                       w4Judge_.text("W3 focus picture", true).c_str()));
     w4Since_ = W4Counts();
 }
@@ -1510,8 +1535,10 @@ W4Tally W0::w4_tally() const {
     t.reasons = w4Reasons_;
     t.hardwareResolves = w4c_.hardwareResolves;
     t.byStructure = w4c_.byStructure;
-    t.proven = static_cast<uint32_t>(w4Proven_.size());
-    t.refused = static_cast<uint32_t>(w4Refused_.size());
+    t.proven = w4Proof_.count(W4ProofState::Proven);
+    t.refused = w4Proof_.count(W4ProofState::Refused);
+    t.failing = w4Proof_.count(W4ProofState::Failing);
+    t.rechecks = w4Proof_.rechecks;
     return t;
 }
 

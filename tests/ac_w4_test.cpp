@@ -1,6 +1,7 @@
 // Assetto Corsa's mod, stage W4's pure parts (src/games/ac/mod_w4_logic.h): the shaders' names and the role table
 // (ac_w4_shaders), the chain's rule, the probe's affine maps, the replay check's rule, the split and the verdict.
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -181,5 +182,72 @@ int SIM_QVFR_TEST_MAIN() {
     }
     W4Settings w = w4_settings(-1);
     check(w.on && !w4_settings(0).on && w4_settings(1, "x").shaders == "x", "ac_w4 on by default (0.9.0), 0 turns it off");
+
+    // 0.9.14: a chain by structure isn't refused by one failed replay check (recon: ac/pure-exposure: the Pure HDR pass
+    // appeared at frame 3697, its first check failed, W3's transfer the whole session after).
+    {
+        char what[256];
+        W4Proof p;
+        const uint64_t sig = 0x6ef264be12345678ull;
+        check(p.wants(sig, 15) && p.state(sig) == W4ProofState::Unchecked, "a chain never checked: checked");
+        W4ProofVerdict pv = p.add(sig, false, 3705);
+        check(pv.kind == W4ProofVerdict::Failed && pv.failures == 1 && pv.next == 3705 + kW4RecheckFrames &&
+                  p.state(sig) == W4ProofState::Failing,
+              "its first check FAILS: failing (1 of 5), checked again 300 frames later");
+        check(p.add(sig, false, 3705).kind == W4ProofVerdict::None && p.find(sig)->failures == 1,
+              "the other eye's FAIL of the same frame: not another failure");
+        check(!p.wants(sig, 3735) && !p.wants(sig, 4004) && p.wants(sig, 4005),
+              "no check wanted during the wait, wanted from frame 4005");
+        check(p.add(sig, false, 3855).kind == W4ProofVerdict::None &&
+                  p.add(sig, true, 3855).kind == W4ProofVerdict::None && p.find(sig)->failures == 1 && p.rechecks == 0,
+              "a check during the wait (a compare frame): not counted, either way");
+        pv = p.add(sig, true, 4005);
+        std::snprintf(what, sizeof(what), "its re-check PASSES: proven on re-check %u (re-checks %u), not wanted again",
+                      pv.recheck, p.rechecks);
+        check(pv.kind == W4ProofVerdict::Proven && pv.recheck == 1 && p.rechecks == 1 &&
+                  p.state(sig) == W4ProofState::Proven && !p.wants(sig, 9000) &&
+                  p.add(sig, false, 9000).kind == W4ProofVerdict::None,
+              what);
+        // Five failures: refused for the session.
+        W4Proof q;
+        uint64_t frameAt = 45;
+        W4ProofVerdict last;
+        for (uint32_t i = 0; i < kW4CheckTries; ++i, frameAt += kW4RecheckFrames) {
+            check(q.wants(sig, frameAt), "a failing chain wanted once its wait is over");
+            last = q.add(sig, false, frameAt);
+        }
+        std::snprintf(what, sizeof(what), "ac_w4 gate recheck: failures=%u rechecks=%u state=%s wanted_after=%s",
+                      last.failures, q.rechecks, q.state(sig) == W4ProofState::Refused ? "refused" : "NOT refused",
+                      q.wants(sig, frameAt + 10000) ? "yes" : "no");
+        check(last.kind == W4ProofVerdict::Refused && last.failures == kW4CheckTries &&
+                  q.rechecks == kW4CheckTries - 1 && q.state(sig) == W4ProofState::Refused &&
+                  !q.wants(sig, frameAt + 10000) && q.count(W4ProofState::Refused) == 1,
+              what);
+        // The control: four failures are not five (the gate above can tell).
+        W4Proof r;
+        for (uint64_t k = 0; k + 1 < kW4CheckTries; ++k) r.add(sig, false, 45 + k * kW4RecheckFrames);
+        check(r.state(sig) == W4ProofState::Failing && r.wants(sig, 45 + 4 * kW4RecheckFrames),
+              "ac_w4 gate recheck control: after 4 failures state=failing, not refused -> FAIL as it must");
+        // Both eyes on one frame: a FAIL and a PASS of the same check frame: proven by the first check.
+        W4Proof both;
+        both.add(sig, false, 75);
+        pv = both.add(sig, true, 75);
+        check(pv.kind == W4ProofVerdict::Proven && pv.recheck == 0 && both.rechecks == 0,
+              "one eye FAILS and the other PASSES on the same frame: proven by its first check");
+        // The tally says it.
+        W4Tally tally;
+        tally.views = 1200;
+        tally.replayed = 1199;
+        tally.check.pass = 4;
+        tally.judge.pass = 8;
+        tally.proven = 1;
+        tally.failing = 1;
+        tally.rechecks = 3;
+        bool tallyPass = false;
+        const std::string tallyLine = w4_verdict(tally, tallyPass);
+        check(tallyLine.find("chains by structure proven 1, refused 0, failed and checked again 1, re-checks 3") !=
+                  std::string::npos,
+              ("the verdict counts the re-checks: " + tallyLine).c_str());
+    }
     return test_result();
 }

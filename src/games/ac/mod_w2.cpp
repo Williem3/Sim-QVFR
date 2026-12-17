@@ -2196,7 +2196,7 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
             if (r.kind == 2) {  // W4's replay check: its own rule
                 const bool ok = w4_check_pass(ms, &why, r.extras);
                 w4Check_.add(ms, ok);
-                w4_prove(r.sig, r.known, ok, ms);
+                w4_prove(r.sig, r.known, ok, ms, r.frame);
                 log(printf_string(
                     "W4 replay check (frame %llu, view %d = the game's eye %d, the post replayed on the eye's "
                     "own scene%s over the focus rectangle vs the eye's final): %s -> %s",

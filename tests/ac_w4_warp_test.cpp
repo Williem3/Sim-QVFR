@@ -1111,7 +1111,8 @@ int SIM_QVFR_TEST_MAIN() {
               "the extra effect: no near miss, no exception");
     }
     // 11. A vignette by its own UV in an extra pass (W4 replays extra passes with the focus picture's UV): the replay
-    // check REFUSES the chain; W3's transfer for the session, nothing composed wrongly.
+    // check FAILS the chain (0.9.14: checked again 300 frames later, refused after 5 failures: mod_w4_logic.h W4Proof);
+    // W3's transfer meanwhile, nothing composed wrongly.
     {
         WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
         const size_t logStartX = log_text().size();
@@ -1123,12 +1124,15 @@ int SIM_QVFR_TEST_MAIN() {
         a->session_destroyed();
         const std::string logx = log_text().substr(logStartX);
         const std::string chain = line_of(logx, "W4 chain (session");
-        const std::string verdict = line_of(logx, "found by structure REFUSED");
+        const std::string verdict = line_of(logx, "failed its replay check 1 of 5");
         std::printf("%s\n%s\n%s\n", chain.c_str(), verdict.c_str(), line_of(logx, "W4 replay check (frame").c_str());
         check(chain.find(" -> extra ") != std::string::npos && verdict != "(none)" &&
-                  !has(logx, "found by structure PROVEN") &&
-                  has(logx, "a chain found by structure that its replay check refused") && composed >= 195,
-              "a vignette in an extra pass: the replay check REFUSES the chain, W3's transfer composed");
+                  verdict.find("checked again from frame ") != std::string::npos &&
+                  !has(logx, "found by structure PROVEN") && !has(logx, "found by structure REFUSED") &&
+                  has(logx, "a chain found by structure that failed its replay check, checked again later") &&
+                  composed >= 195,
+              "a vignette in an extra pass: its replay check FAILS the chain (1 of 5, checked again later), W3's "
+              "transfer composed");
     }
     // 12. A side pass after the input (its output read by nothing in the chain), the known shaders named: the chain
     // exactly session 1's (known, shown at once, the same signature), no extra pass.
