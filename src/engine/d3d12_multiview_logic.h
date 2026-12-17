@@ -1134,6 +1134,70 @@ inline bool jitter_of(const JitterRows& r, float eyeW, float eyeH, float (&px)[2
     return true;
 }
 
+// The game's upscaler inputs for an eye, among the copies a list made out of room textures before it copied the
+// upscaler's output back: kind 0 colour, 1 depth, 2 vectors (by format); `eyes` a bit per eye the copy holds (both:
+// a whole double-wide texture). The upscaler's group: three copies of one size, the latest first, of the output's size
+// before any other (an upscaling game's render size is smaller). Decoys (a half-size bloom copy, a depth pyramid's
+// level) differ in size or leave a kind missing.
+struct AaCopy {
+    const void* dst = nullptr;
+    int kind = -1;
+    uint32_t w = 0, h = 0;
+    uint8_t eyes = 0;
+};
+inline bool aa_pick(const std::vector<AaCopy>& copies, int eye, const void* output, uint32_t outW, uint32_t outH,
+                    const void* (&in)[3], std::string& why) {
+    in[0] = in[1] = in[2] = nullptr;
+    for (int pass = 0; pass < 2; ++pass)  // (the output's size first, then any)
+        for (size_t i = copies.size(); i-- > 0;) {
+            const AaCopy& c = copies[i];
+            if (c.kind != 0 || !(c.eyes >> eye & 1) || c.dst == output || (pass == 0 && (c.w != outW || c.h != outH)))
+                continue;
+            const void* found[3] = {c.dst, nullptr, nullptr};
+            for (size_t j = copies.size(); j-- > 0;) {
+                const AaCopy& d = copies[j];
+                if (d.kind > 0 && !found[d.kind] && (d.eyes >> eye & 1) && d.w == c.w && d.h == c.h && d.dst != output)
+                    found[d.kind] = d.dst;
+            }
+            if (found[1] && found[2]) {
+                std::copy(std::begin(found), std::end(found), std::begin(in));
+                return true;
+            }
+        }
+    bool kinds[3] = {};
+    for (const AaCopy& c : copies)
+        if (c.kind >= 0 && (c.eyes >> eye & 1)) kinds[c.kind] = true;
+    why = !kinds[0]   ? "no colour copied out of a room texture for it in this list"
+          : !kinds[1] ? "no depth copied out of a room texture for it in this list"
+          : !kinds[2] ? "no vectors copied out of a room texture for it in this list"
+                      : "its colour, depth and vectors weren't copied at one size";
+    return false;
+}
+
+// Readback slots in the order their frames were recorded (the ring wraps: slot 0 may hold a later frame than slot 15):
+// those written `lag` frames before `now` (frame 0: an empty slot).
+template <size_t N>
+inline std::vector<uint32_t> slots_in_frame_order(const uint64_t (&slotFrame)[N], uint64_t now, uint64_t lag) {
+    std::vector<uint32_t> ready;
+    for (uint32_t i = 0; i < N; ++i)
+        if (slotFrame[i] && slotFrame[i] + lag <= now) ready.push_back(i);
+    std::sort(ready.begin(), ready.end(), [&](uint32_t a, uint32_t b) { return slotFrame[a] < slotFrame[b]; });
+    return ready;
+}
+
+// A camera cut between two frames' view matrices (4 rows of 4): its 3x3 rotation part (where a translation is in
+// neither convention) moved more than `rotation`, or a term outside it (the translation) more than `translation`.
+inline bool view_jump(const float (&a)[4][4], const float (&b)[4][4], float rotation = 0.5f,
+                      float translation = 20.0f) {
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            const float d = std::fabs(a[r][c] - b[r][c]);
+            if (!std::isfinite(d)) return true;
+            if (r < 3 && c < 3 ? d > rotation : d > translation) return true;
+        }
+    return false;
+}
+
 // The jitter of a frame not read back yet (the copy is read frames later): the sequence's period (the shortest, 1-64,
 // whose last two periods repeat over consecutive frames) carries a known frame's value forward.
 struct JitterSequence {

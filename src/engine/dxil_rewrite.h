@@ -119,6 +119,10 @@ struct ProjectionPair {
     int other = -1;               // the other output's signature id, and name
     std::string otherName;
     int candidates = 0;  // outputs that matched (the fewest differing rows taken)
+    int eyes = 0;        // 2: a projection per eye; 1: one for both
+    std::string eyeOrder;  // how rows were given their eye (traced from SV_InstanceID & 1, or assumed)
+    int view[2][4] = {};   // each eye's rows of that buffer SV_Position also reads (its view: a cut moves them)
+    int viewRows[2] = {};
     std::string why;     // not found
 };
 ProjectionPair projection_pair(const std::string& ir);

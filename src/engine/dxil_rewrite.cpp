@@ -777,8 +777,20 @@ ProjectionPair projection_pair(const std::string& ir) {
     std::map<std::string, std::pair<long long, long long>> cbOf;
     std::map<std::string, Row> loadOf;
     std::map<std::pair<int, int>, std::vector<std::string>> stores;  // (signature id, column) -> values stored
+    // Each block's conditional branch (the eye's arm of a phi): label -> (condition, true label, false label).
+    std::map<std::string, std::tuple<std::string, std::string, std::string>> branchOf;
+    std::string block = "0";
     for (const std::string& raw : m.lines) {
         const std::string l = trim(raw);
+        if (starts_with(l, "; <label>:")) {
+            block = l.substr(10, l.find_first_of(" \t", 10) - 10);
+            continue;
+        }
+        if (starts_with(l, "br i1 ")) {
+            const auto a = split_top(l.substr(3));
+            if (a.size() >= 3) branchOf[block] = {value_of(a[0]), value_of(a[1]).substr(1), value_of(a[2]).substr(1)};
+            continue;
+        }
         if (l.empty() || l[0] == ';' || l[0] == '!') continue;
         std::string lhs;
         if (l[0] == '%') {
@@ -911,11 +923,114 @@ ProjectionPair projection_pair(const std::string& ir) {
         out.reg = static_cast<uint32_t>(reg);
         out.other = o.id;
         out.otherName = o.name;
-        for (int c = 0; c < 3; ++c)  // (sorted: eye 0 the lower row; one row each: both eyes the same)
+        for (int c = 0; c < 3; ++c)  // (sorted: the lower row first; one row each: both eyes the same)
             for (int eye = 0; eye < 2; ++eye) {
                 out.rows[eye][0][c] = static_cast<int>(std::get<2>(dp[c][n == 2 ? eye : 0]));
                 out.rows[eye][1][c] = static_cast<int>(std::get<2>(dq[c][n == 2 ? eye : 0]));
             }
+        out.eyes = static_cast<int>(n);
+    }
+    if (out.found) {
+        // Which rows are which eye's: the phis and selects on SV_Position.x's chain whose arms read a row the other
+        // doesn't, their condition traced to SV_InstanceID & 1 (eye = instance & 1). The view: SV_Position's rows of
+        // that constant buffer the other output shares, by eye the same way.
+        const Element* inst = find_kind(e.in, kKindInstanceId);
+        const std::string instId = inst ? std::to_string(inst->id) : "-";
+        // 1: the condition is true for the right eye, 0: for the left, -1: not known.
+        auto right_when_true = [&](const std::string& c) -> int {
+            const auto dc = defs.find(c);
+            if (dc == defs.end()) return -1;
+            const std::string& t = dc->second;
+            bool eq;
+            if (starts_with(t, "icmp eq i32 "))
+                eq = true;
+            else if (starts_with(t, "icmp ne i32 "))
+                eq = false;
+            else
+                return -1;
+            const auto a = split_top(t.substr(12));
+            if (a.size() != 2) return -1;
+            std::string m = a[0], k = a[1];
+            if (m[0] != '%') std::swap(m, k);
+            const auto kv = int_of("i32 " + k);
+            const auto dm = defs.find(m);
+            if (!kv || (*kv != 0 && *kv != 1) || dm == defs.end() || !starts_with(dm->second, "and i32 ")) return -1;
+            const auto b = split_top(dm->second.substr(8));
+            if (b.size() != 2) return -1;
+            std::string v = b[0], one = b[1];
+            if (v[0] != '%') std::swap(v, one);
+            const auto dv = defs.find(v);
+            if (one != "1" || dv == defs.end() ||
+                dv->second.find("@dx.op.loadInput.i32(i32 4, i32 " + instId + ",") == std::string::npos)
+                return -1;
+            const bool trueIsOne = eq ? *kv == 1 : *kv == 0;
+            return trueIsOne ? 1 : 0;
+        };
+        std::map<long long, int> eyeOfRow;  // this buffer's rows -> eye (-2: both arms disagree)
+        auto note_arm = [&](const std::set<Row>& a, const std::set<Row>& b, int eyeA) {
+            for (const Row& r : a)
+                if (!b.count(r) && std::get<0>(r) == out.space && std::get<1>(r) == out.reg) {
+                    const auto it = eyeOfRow.find(std::get<2>(r));
+                    eyeOfRow[std::get<2>(r)] = it == eyeOfRow.end() || it->second == eyeA ? eyeA : -2;
+                }
+        };
+        for (const auto& [v, t] : defs) {
+            if (starts_with(t, "select i1 ")) {
+                const auto a = split_top(t.substr(7));
+                if (a.size() != 3) continue;
+                const int r = right_when_true(value_of(a[0]));
+                if (r < 0) continue;
+                const auto& sa = rows_of(value_of(a[1]));
+                const auto& sb = rows_of(value_of(a[2]));
+                note_arm(sa, sb, r);
+                note_arm(sb, sa, 1 - r);
+            } else if (starts_with(t, "phi ")) {
+                const auto a = split_top(t.substr(t.find('[')));
+                if (a.size() != 2) continue;
+                std::string val[2], lab[2];
+                for (int i = 0; i < 2; ++i) {
+                    const auto x = split_top(a[i].substr(1, a[i].size() - 2));
+                    if (x.size() != 2) break;
+                    val[i] = x[0], lab[i] = x[1].substr(1);
+                }
+                for (const auto& [b, br] : branchOf) {
+                    const auto& [cond, yes, no] = br;
+                    const int arm = (yes == lab[0] && no == lab[1]) ? 0 : (yes == lab[1] && no == lab[0]) ? 1 : -1;
+                    if (arm < 0) continue;
+                    const int r = right_when_true(cond);
+                    if (r < 0) continue;
+                    const auto& s0 = rows_of(val[arm]);  // the true arm's value
+                    const auto& s1 = rows_of(val[1 - arm]);
+                    note_arm(s0, s1, r);
+                    note_arm(s1, s0, 1 - r);
+                }
+            }
+        }
+        const int e0 = eyeOfRow.count(out.rows[0][0][0]) ? eyeOfRow[out.rows[0][0][0]] : -1;
+        const int e1 = eyeOfRow.count(out.rows[1][0][0]) ? eyeOfRow[out.rows[1][0][0]] : -1;
+        if (out.eyes == 2 && e0 >= 0 && e1 >= 0 && e0 != e1) {
+            out.eyeOrder = "from SV_InstanceID & 1";
+            if (e0 == 1) std::swap(out.rows[0], out.rows[1]);
+        } else if (out.eyes == 2) {
+            out.eyeOrder = "assumed (the lower rows the left eye: no instance-id branch traced)";
+        } else {
+            out.eyeOrder = "one projection for both eyes";
+        }
+        std::set<Row> px;
+        component_rows(pos->id, 0, px);
+        for (int eye = 0; eye < 2; ++eye) {
+            int k = 0;
+            for (const Row& r : px) {
+                if (std::get<0>(r) != out.space || std::get<1>(r) != out.reg || k >= 4) continue;
+                const long long row = std::get<2>(r);
+                bool proj = false;
+                for (int e2 = 0; e2 < 2; ++e2)
+                    for (int c = 0; c < 3; ++c) proj = proj || out.rows[e2][0][c] == row;
+                const auto it = eyeOfRow.find(row);
+                if (!proj && it != eyeOfRow.end() && it->second == eye) out.view[eye][k++] = static_cast<int>(row);
+            }
+            out.viewRows[eye] = k;
+        }
     }
     out.candidates = candidates;
     if (!out.found) out.why = "no output shares SV_Position's matrices but the last";

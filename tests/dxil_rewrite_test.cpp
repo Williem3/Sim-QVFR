@@ -2942,6 +2942,25 @@ void projection_checks() {
         std::printf("  (why: %s)\n", p.why.c_str());
     }
     check(rowsOk, "focus aa: the drawn and the plain projection found by structure (SCREEN_POS, not the previous one)");
+    // Eyes traced from SV_InstanceID & 1, the view rows by eye (view0 0-3 the left eye's, view1 4-7 the right's).
+    const bool viewOk = p.eyeOrder == "from SV_InstanceID & 1" && p.viewRows[0] == 4 && p.viewRows[1] == 4 &&
+                        p.view[0][0] == 0 && p.view[0][3] == 3 && p.view[1][0] == 4 && p.view[1][3] == 7;
+    std::printf("dxil gate focus aa projection eyes: eyes %s, view rows %d..%d (left) %d..%d (right) -> %s\n",
+                p.eyeOrder.c_str(), p.view[0][0], p.view[0][3], p.view[1][0], p.view[1][3], viewOk ? "PASS" : "CHECK");
+    check(viewOk, "focus aa: each eye's projection and view rows by SV_InstanceID & 1");
+    // The control: a shader whose right eye reads the lower rows (its matrices declared the other way round) must
+    // come out with the right eye on the lower rows, which "the lower rows are the left eye's" would get wrong.
+    std::string swapped = kProjVs;
+    swapped.replace(swapped.find("view0, view1, proj0, proj1, plain0, plain1"), 42,
+                    "view1, view0, proj1, proj0, plain1, plain0");
+    const auto sw = compile(swapped.c_str(), L"vs_6_5", true, L"main");
+    const dxil::ProjectionPair q = dxil::projection_pair(dxil::disassemble(sw.data(), sw.size()));
+    const bool swappedOk = q.found && q.rows[0][0][0] == 12 && q.rows[1][0][0] == 8;
+    std::printf(
+        "dxil gate focus aa projection eyes control: the right eye on the lower rows: left x row %d, right %d -> %s\n",
+        q.rows[0][0][0], q.rows[1][0][0],
+        swappedOk ? "FAIL as it must (\"the lower rows the left eye's\" would read 8 for the left)" : "CHECK");
+    check(swappedOk, "focus aa: the eye of each row traced, not assumed from the row order");
     // The control: the other output made with a view of its own (the previous frame's only): no pair.
     std::string source = kProjVs;
     source.replace(source.find("o.cur = mul(v, right ? plain1 : plain0);"), 40,

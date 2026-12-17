@@ -524,6 +524,10 @@ typedef struct SqvfrD3D12MultiViewStart {
      * the stereo vertex shader's two projections; only with the player's [experiment] focus_aa=1. 0 (and a mod built
      * before it): none. */
     int32_t focusAa;
+    /* Appended to ABI 1 (2026-12-17): the game's vectors (the upscaler's input focus_aa reads) times this are eye render
+     * pixels, to where the texel was (the scale the game hands its own upscaler; 0, NaN, and a mod built before it:
+     * 1). */
+    float focusAaMotionScale[2];
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 

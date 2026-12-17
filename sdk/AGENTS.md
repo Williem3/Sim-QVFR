@@ -477,6 +477,15 @@ pass and switches them in. What each side does:
   0 and a line. Lines: `focus aa: vertex shader H: projections found: ... / no projection pair: <why>` (once per
   shader), `focus aa: focus view E gets jitter 0: <why>`, `focus aa: the projections' constant buffer ... not read`;
   `[experiment] focus_aa_jitter_log=1` logs both projections' rows and the jitter derived for the first 300 frames.
+  `SqvfrD3D12MultiViewStart.focusAaMotionScale` (appended 2026-12-17): the scale your game hands its own upscaler for
+  its vectors (they times it are render pixels; 0 reads 1). The inputs are the latest colour, depth and vector copies
+  of one size (the output's size first) for that eye, so other copies the list makes (a bloom level, a depth pyramid)
+  are left out; a whole double-wide copy serves both eyes. Each eye's rows are traced from SV_InstanceID & 1 (a
+  branch or a select), the view's too: a jump of the view (a camera cut) resets FSR's history. Nothing of ours is
+  recorded inside a render pass or on a list that isn't a direct one. Lines: `focus aa: eye E not run: <why>`,
+  `focus aa: the view jumped in frame F (eye E): a cut, history reset`, `focus aa: a stereo draw inside a render pass
+  ...`. Only a mod that sets `SQVFR_FOCUS_AA_AUTO` (and the player's key) gets the extra hooks; with `focus_aa=1` the
+  ACE mod installs no NGX hook of its own anywhere (its frame generation, which needs them, stays off).
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel

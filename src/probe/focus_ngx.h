@@ -39,6 +39,10 @@ struct CreateInfo {
 
 // Hooks the exports once _nvngx.dll is loaded (cheap to call again; true once installed).
 bool install();
+// No NGX hook of ours for the rest of the process (focus_aa=1: the core's FSR instead): install and preload do nothing
+// (one line says so).
+void forbid();
+bool forbidden();
 // At instance creation: NVIDIA's NGX core (_nvngx.dll, from the folder the driver registers) loaded and detoured, so the
 // game's own load gets the same module and its feature creation is seen (its create flags, presets).
 void preload();

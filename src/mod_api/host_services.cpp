@@ -889,6 +889,9 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     o.twinThreads = st.twinThreads ? std::min<uint32_t>(st.twinThreads, 8) : 3;
     o.stages = st.stages & (SQVFR_MV12_STAGE_POST | SQVFR_MV12_STAGE_PER_EYE | SQVFR_MV12_STAGE_DLSS);
     o.focusAaFlags = st.focusAa & (SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED);
+    for (int c = 0; c < 2; ++c)
+        o.focusAaMotionScale[c] =
+            std::isfinite(st.focusAaMotionScale[c]) && st.focusAaMotionScale[c] != 0 ? st.focusAaMotionScale[c] : 1.0f;
     // Core switches, not the mod's (no ABI field): safe validation on unless 0, the fence-free ring on request.
     if (const wchar_t* ini = host_ini_path(); *ini) {
         o.validate = GetPrivateProfileIntW(L"experiment", L"ace_multiview_validate", 1, ini) != 0;
@@ -907,7 +910,8 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.focusAaJumpPercent =
             std::clamp<uint32_t>(GetPrivateProfileIntW(L"experiment", L"focus_aa_jump_percent", 25, ini), 1, 100);
         o.focusAaJitterLog = GetPrivateProfileIntW(L"experiment", L"focus_aa_jitter_log", 0, ini) != 0;
-        if (o.focusAa) o.stages |= SQVFR_MV12_STAGE_DLSS;
+        // (only for a mod that asked the core to trigger it: no other mod sees any change)
+        if (o.focusAa && (o.focusAaFlags & SQVFR_FOCUS_AA_AUTO)) o.stages |= SQVFR_MV12_STAGE_DLSS;
     }
     return o;
 }

@@ -1008,11 +1008,17 @@ void focus_aa_logic_checks() {
     check(pass,
           "focus aa: history kept and reprojected by the box's move; reset on a first frame, a jump, a size or "
           "density change, the game's reset");
-    // The control: the shift's sign turned (the box's move taken as the content's) must miss.
-    const bool control = !(std::fabs(-shift[0] - 20.0f) < 1e-3f && std::fabs(-shift[1] + 8.0f) < 1e-3f);
-    std::printf("d3d12 multiview gate focus aa history control: the box's move with its sign turned -> %s\n",
-                control ? "FAIL as it must" : "CHECK (the check can't tell the sign)");
-    check(control, "focus aa: the control (the shift's sign turned) fails");
+    // The control: the history kept from the other eye (a view whose box sits elsewhere) must not pass for the
+    // same view moved a little: its box is 300 eye px away, a jump, not a reprojection.
+    mv::Geometry g2 = g;
+    g2.centre[1][0] = -0.2f, g2.centre[1][1] = -0.2f;
+    const mv::FocusPlace other = mv::focus_place(g2, 1);
+    float s3[2];
+    const int crossed = mv::focus_aa_reset(h, other, false, 0.25, s3);
+    const bool control = crossed != mv::kAaKeep;
+    std::printf("d3d12 multiview gate focus aa history control: the other eye's place taken for this one -> %s (%s)\n",
+                control ? "FAIL as it must" : "CHECK (kept)", mv::kAaResetNames[crossed]);
+    check(control, "focus aa: the control (a history from another place) is reset, not kept");
 }
 
 // The vectors' pass on WARP: RG16F in, x scale + shift, RG16F out, every texel as the formula says.
@@ -1206,6 +1212,95 @@ void focus_aa_mv_checks() {
 
 // ---- focus_aa's jitter: from the two projections' rows, carried forward by the sequence's period ----
 
+// focus_aa's inputs among a list's copies out of room textures: the upscaler's group (one size, three kinds), decoys
+// of other sizes or kinds left out; whole double-wide copies serve both eyes.
+void focus_aa_pick_checks() {
+    int t[16];
+    auto at = [&](int i) { return static_cast<const void*>(&t[i]); };
+    std::vector<mv::AaCopy> c = {
+        {at(0), 0, 1038, 519, 1},   // decoy: a half-height colour copy (a bloom level)
+        {at(1), 1, 519, 416, 1},    // decoy: a depth pyramid level
+        {at(2), 0, 2076, 1667, 1},  // the left eye's colour
+        {at(3), 1, 2076, 1667, 1},  // ... depth
+        {at(4), 2, 2076, 1667, 1},  // ... vectors
+        {at(5), 0, 2076, 1667, 2},  // the right eye's colour
+        {at(6), 2, 1038, 833, 2},   // decoy: the right's vectors at half size
+        {at(7), 1, 2076, 1667, 2},  // the right eye's depth (no vectors at its size: not run)
+    };
+    const void* in[3];
+    std::string why;
+    const bool left =
+        mv::aa_pick(c, 0, at(9), 2076, 1667, in, why) && in[0] == at(2) && in[1] == at(3) && in[2] == at(4);
+    std::string whyRight;
+    const bool right = !mv::aa_pick(c, 1, at(9), 2076, 1667, in, whyRight);
+    // Whole double-wide copies (both eyes) for an output copied back whole.
+    std::vector<mv::AaCopy> whole = {
+        {at(10), 0, 4152, 1667, 3}, {at(11), 1, 4152, 1667, 3}, {at(12), 2, 4152, 1667, 3}};
+    const void* w0[3];
+    const void* w1[3];
+    const bool both = mv::aa_pick(whole, 0, at(13), 4152, 1667, w0, why) &&
+                      mv::aa_pick(whole, 1, at(13), 4152, 1667, w1, why) && w0[0] == at(10) && w1[2] == at(12);
+    const bool pass = left && right && both;
+    std::printf(
+        "d3d12 multiview gate focus aa inputs: left eye's group among decoys %s, right eye without vectors at "
+        "its size not run (%s), whole double-wide copies both eyes %s -> %s\n",
+        left ? "picked" : "missed", whyRight.c_str(), both ? "yes" : "no", pass ? "PASS" : "CHECK");
+    check(pass, "focus aa: the upscaler's inputs picked by size and kind, decoys left out");
+    // The control: "the first copy of each kind" (the earlier rule) takes the decoys.
+    const void* first[3] = {};
+    for (const mv::AaCopy& x : c)
+        if ((x.eyes & 1) && !first[x.kind]) first[x.kind] = x.dst;
+    const bool firstWrong = first[0] == at(0) && first[1] == at(1);
+    std::printf("d3d12 multiview gate focus aa inputs control: the first copy of each kind takes the decoys -> %s\n",
+                firstWrong ? "FAIL as it must" : "CHECK");
+    check(firstWrong, "focus aa: the control (the first of each kind) picks the decoys");
+    // Readback slots across the ring's wrap: frames 30..33 in slots 14, 15, 0, 1, read in frame order.
+    uint64_t slots[16] = {};
+    slots[14] = 31, slots[15] = 32, slots[0] = 33, slots[1] = 34;
+    const std::vector<uint32_t> order = mv::slots_in_frame_order(slots, 37, 3);
+    const bool wrapOk = order.size() == 4 && order[0] == 14 && order[1] == 15 && order[2] == 0 && order[3] == 1;
+    const std::vector<uint32_t> early = mv::slots_in_frame_order(slots, 35, 3);
+    std::printf(
+        "d3d12 multiview gate focus aa readback order: across the wrap %u %u %u %u, %zu ready 2 frames later "
+        "-> %s\n",
+        order.size() > 0 ? order[0] : 99, order.size() > 1 ? order[1] : 99, order.size() > 2 ? order[2] : 99,
+        order.size() > 3 ? order[3] : 99, early.size(), wrapOk && early.size() == 2 ? "PASS" : "CHECK");
+    check(wrapOk && early.size() == 2, "focus aa: readback slots read in frame order across the wrap, lag kept");
+    mv::JitterSequence seq;  // (the sequence fed in slot order would restart at the wrap: control)
+    seq.add(32, 0.1f, 0.1f);
+    seq.add(33, 0.2f, 0.2f);
+    seq.add(31, 0.3f, 0.3f);
+    std::printf(
+        "d3d12 multiview gate focus aa readback order control: fed by slot (31 after 33): the sequence "
+        "restarts (%zu kept) -> %s\n",
+        seq.v.size(), seq.v.size() == 1 ? "FAIL as it must" : "CHECK");
+    check(seq.v.size() == 1, "focus aa: the control (slot order) breaks the sequence");
+    // A cut: the view's rotation or translation jumps; driving speed doesn't.
+    float a[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {10, 2, 300, 1}};
+    float drive[4][4], turned[4][4];
+    std::memcpy(drive, a, sizeof(a));
+    std::memcpy(turned, a, sizeof(a));
+    drive[3][2] += 1.4f;                                                      // 300 km/h at 60 Hz
+    turned[0][0] = 0, turned[0][2] = -1, turned[2][0] = 1, turned[2][2] = 0;  // a 90 degree turn
+    const bool cut = !mv::view_jump(a, drive) && mv::view_jump(a, turned);
+    std::printf("d3d12 multiview gate focus aa cut: a frame at 300 km/h %s, a 90 degree turn %s -> %s\n",
+                mv::view_jump(a, drive) ? "cut" : "kept", mv::view_jump(a, turned) ? "cut" : "kept",
+                cut ? "PASS" : "CHECK");
+    check(cut, "focus aa: a camera cut told from driving");
+    // Slice 1's freshness after our hand-back into the room the game's copy writes (the copy itself writes slice 0).
+    mv::SliceWrites wr;
+    mv::slice_written(wr, 7, true);
+    const bool fresh = !mv::slice1_stale(wr);
+    mv::SliceWrites before;
+    mv::slice_written(before, 7, false, nullptr, "a copy from a texture outside the room (slice 1 not written)");
+    std::printf(
+        "d3d12 multiview gate focus aa freshness: the game's copy with our hand-back: slice 1 %s; without "
+        "it %s -> %s\n",
+        fresh ? "fresh" : "stale", mv::slice1_stale(before) ? "stale (FAIL as it must)" : "fresh",
+        fresh && mv::slice1_stale(before) ? "PASS" : "CHECK");
+    check(fresh && mv::slice1_stale(before), "focus aa: slice 1 fresh after the hand-back, stale without");
+}
+
 void focus_aa_jitter_checks() {
     // A projection (x, y, w rows; w = z_view), the drawn one with a jitter of 0.25, -0.375 eye px at 2000 x 1600.
     mv::JitterRows r{};
@@ -1256,6 +1351,164 @@ void focus_aa_jitter_checks() {
         seq.period() == 8 && !wrong && inside && reset ? "PASS" : "CHECK");
     check(seq.period() == 8 && !wrong && inside && reset,
           "focus aa: the jitter sequence carried forward by its period; a gap restarts it");
+}
+
+// FSR's jitter sign and units as focus_aa hands them over: a static pattern drawn with a sub-pixel jitter each frame
+// (a projection jitter of +j pixels moves the content +j: each pixel then shows the pattern at its centre - j), FSR
+// told j (eye pixels, x right, y down) must converge to the unjittered pattern; told -j it must not.
+float fsr_sign_run(ID3D12Device* dev, ID3D12CommandQueue* q, float sign) {
+    constexpr UINT W = 96, H = 96, kFrames = 32;
+    unsigned result = 0;
+    simqvfr::fsr::View12* v = simqvfr::fsr::create12(dev, W, H, W, H, false, false, result);
+    if (!v) return -1;
+    auto pattern = [](float x, float y) {
+        return 0.5f + 0.35f * std::sin(6.2831853f * x / 3.7f) * std::cos(6.2831853f * y / 4.3f);
+    };
+    auto half = [](float f) {
+        uint32_t b;
+        std::memcpy(&b, &f, 4);
+        const uint32_t sign = (b >> 16) & 0x8000u;
+        const int e = static_cast<int>((b >> 23) & 0xff) - 127 + 15;
+        if (e <= 0) return static_cast<uint16_t>(sign);
+        uint32_t m = (b >> 13) & 0x3ffu;
+        if (b & 0x1000u) ++m;  // (rounded)
+        return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(e) << 10) + m));
+    };
+    auto unhalf = [](uint16_t h) {
+        const uint32_t sign = (h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+        const uint32_t b = e == 0 ? sign : sign | ((e - 15 + 127) << 23) | (m << 13);
+        float f;
+        std::memcpy(&f, &b, 4);
+        return f;
+    };
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD}, rb{D3D12_HEAP_TYPE_READBACK};
+    auto tex = [&](DXGI_FORMAT f, bool uav, D3D12_RESOURCE_STATES st) {
+        const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                    0,
+                                    W,
+                                    H,
+                                    1,
+                                    1,
+                                    f,
+                                    {1, 0},
+                                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                    uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> r;
+        dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&r));
+        return r;
+    };
+    constexpr UINT kPitch = W * 8;  // (768: 256-aligned)
+    auto buf = [&](const D3D12_HEAP_PROPERTIES& hp, UINT64 n, D3D12_RESOURCE_STATES st) {
+        const D3D12_RESOURCE_DESC d{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0, n, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> r;
+        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&r));
+        return r;
+    };
+    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ComPtr<ID3D12Resource> colour = tex(DXGI_FORMAT_R16G16B16A16_FLOAT, false, read),
+                           depth = tex(DXGI_FORMAT_R32_FLOAT, false, read),
+                           vectors = tex(DXGI_FORMAT_R16G16_FLOAT, false, read),
+                           output = tex(DXGI_FORMAT_R16G16B16A16_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ComPtr<ID3D12Resource> upload = buf(up, uint64_t(kPitch) * H * 3, D3D12_RESOURCE_STATE_GENERIC_READ),
+                           back = buf(rb, uint64_t(kPitch) * H, D3D12_RESOURCE_STATE_COPY_DEST);
+    ComPtr<ID3D12CommandAllocator> al;
+    ComPtr<ID3D12GraphicsCommandList> l;
+    dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al));
+    dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al.Get(), nullptr, IID_PPV_ARGS(&l));
+    l->Close();
+    ComPtr<ID3D12Fence> fence;
+    dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    const HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    float rms = -1;
+    for (UINT frame = 0; frame < kFrames; ++frame) {
+        float j[2];
+        mv::own_jitter(frame + 1, j);  // (Halton 2, 3: sub-pixel, in [-0.5, 0.5))
+        uint8_t* p = nullptr;
+        upload->Map(0, nullptr, reinterpret_cast<void**>(&p));
+        for (UINT y = 0; y < H; ++y)
+            for (UINT x = 0; x < W; ++x) {
+                const uint16_t c = half(pattern(x + 0.5f - j[0], y + 0.5f - j[1]));
+                const uint16_t px[4] = {c, c, c, half(1.0f)};
+                std::memcpy(p + y * kPitch + x * 8, px, 8);
+                const float d = 0.5f;
+                std::memcpy(p + uint64_t(kPitch) * H + y * kPitch + x * 4, &d, 4);
+                std::memset(p + uint64_t(kPitch) * H * 2 + y * kPitch + x * 4, 0, 4);
+            }
+        upload->Unmap(0, nullptr);
+        al->Reset();
+        l->Reset(al.Get(), nullptr);
+        D3D12_RESOURCE_BARRIER b[3] = {};
+        ID3D12Resource* ins[3] = {colour.Get(), depth.Get(), vectors.Get()};
+        const DXGI_FORMAT fm[3] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT};
+        for (int i = 0; i < 3; ++i) b[i].Transition = {ins[i], 0, read, D3D12_RESOURCE_STATE_COPY_DEST};
+        l->ResourceBarrier(3, b);
+        for (int i = 0; i < 3; ++i) {
+            D3D12_TEXTURE_COPY_LOCATION dst{ins[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                src{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            src.PlacedFootprint = {uint64_t(kPitch) * H * i, {fm[i], W, H, 1, kPitch}};
+            l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        }
+        for (int i = 0; i < 3; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
+        l->ResourceBarrier(3, b);
+        simqvfr::fsr::Evaluation e;
+        e.width = W, e.height = H, e.reset = frame == 0;
+        e.jitterX = sign * j[0], e.jitterY = sign * j[1];
+        simqvfr::fsr::Resources12 r;
+        r.colour = colour.Get(), r.depth = depth.Get(), r.vectors = vectors.Get(), r.output = output.Get();
+        simqvfr::fsr::evaluate12(l.Get(), v, r, e, result);
+        if (frame + 1 == kFrames) {
+            b[0].Transition = {output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE};
+            l->ResourceBarrier(1, b);
+            D3D12_TEXTURE_COPY_LOCATION to{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+                from{output.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            to.PlacedFootprint = {0, {DXGI_FORMAT_R16G16B16A16_FLOAT, W, H, 1, kPitch}};
+            l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+        l->Close();
+        ID3D12CommandList* lists[] = {l.Get()};
+        q->ExecuteCommandLists(1, lists);
+        q->Signal(fence.Get(), frame + 1);
+        fence->SetEventOnCompletion(frame + 1, ev);
+        WaitForSingleObject(ev, 30000);
+    }
+    CloseHandle(ev);
+    if (dev->GetDeviceRemovedReason() == S_OK) {
+        uint8_t* p = nullptr;
+        back->Map(0, nullptr, reinterpret_cast<void**>(&p));
+        double sum = 0;
+        int n = 0;
+        for (UINT y = 8; y < H - 8; ++y)
+            for (UINT x = 8; x < W - 8; ++x) {
+                uint16_t h;
+                std::memcpy(&h, p + y * kPitch + x * 8, 2);
+                const double d = unhalf(h) - pattern(x + 0.5f, y + 0.5f);
+                sum += d * d, ++n;
+            }
+        back->Unmap(0, nullptr);
+        rms = static_cast<float>(std::sqrt(sum / n));
+    }
+    simqvfr::fsr::release12(v, 0);
+    simqvfr::fsr::collect12(simqvfr::fsr::kRetireFrames12);
+    return rms;
+}
+void fsr_sign_checks(ID3D12Device* dev) {
+    ComPtr<ID3D12CommandQueue> q;
+    const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    if (!dev || FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q)))) return;
+    const float right = fsr_sign_run(dev, q.Get(), 1.0f), wrong = fsr_sign_run(dev, q.Get(), -1.0f),
+                still = fsr_sign_run(dev, q.Get(), 0.0f);
+    const bool pass = right >= 0 && wrong >= 0 && right < 0.7f * wrong && right < 0.7f * still;
+    std::printf(
+        "d3d12 multiview gate fsr jitter sign: a jittered pattern's error to the unjittered one, FSR told +j "
+        "%.4f, told 0 %.4f -> %s\n",
+        right, still, pass ? "PASS" : "CHECK (our sign or units aren't FSR's)");
+    check(pass, "fsr: told the jitter as focus_aa tells it, FSR converges to the unjittered pattern");
+    std::printf("d3d12 multiview gate fsr jitter sign control: told -j %.4f -> %s\n", wrong,
+                wrong > right / 0.7f ? "FAIL as it must" : "CHECK (the sign makes no difference)");
+    check(wrong > right / 0.7f, "fsr: the control (the jitter's sign turned) converges worse");
 }
 
 // FSR's D3D12-direct entry once on synthetic inputs (a hardware adapter, else WARP): the output not all zero. Skipped
@@ -1397,6 +1650,7 @@ void fsr_smoke_checks() {
     check(pass, "fsr smoke: one D3D12-direct evaluation on synthetic inputs writes the output");
     simqvfr::fsr::release12(v, 0);
     simqvfr::fsr::collect12(simqvfr::fsr::kRetireFrames12);
+    fsr_sign_checks(dev.Get());
 }
 
 // ---- end to end on WARP ----
@@ -4793,8 +5047,20 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 mv::validate_counts(checked0, refused0);
                 r.allocator->Reset();
                 r.list->Reset(r.allocator.Get(), nullptr);
-                const int handed = mv::focus_hand_back(r.list.Get(), mipped.Get(), 1, upscaled.Get(),
-                                                       D3D12_RESOURCE_STATE_COPY_SOURCE);
+                // (no barrier of this list names it: the plain entry refuses, it never guesses a state; the caller
+                // who knows it, as focus_aa does after the game's copy, hands it over)
+                const uint64_t dropped0 = mv::count(mv::kHandBacksDropped);
+                const int unknown = mv::focus_hand_back(r.list.Get(), mipped.Get(), 1, upscaled.Get(),
+                                                        D3D12_RESOURCE_STATE_COPY_SOURCE);
+                const bool refusedUnknown = unknown == 0 && mv::count(mv::kHandBacksDropped) == dropped0 + 1;
+                std::printf(
+                    "d3d12 multiview gate F1b hand-back state: a room texture's state unknown in the list: "
+                    "handed=%d -> %s\n",
+                    unknown, refusedUnknown ? "refused (no guessed state): PASS" : "CHECK (a state guessed)");
+                check(refusedUnknown, "dlss: a hand-back into a room texture of unknown state is refused, not guessed");
+                const int handed =
+                    mv::hand_back_as(r.list.Get(), mipped.Get(), 1, upscaled.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 r.list->Close();
                 {
                     ID3D12CommandList* lists[] = {r.list.Get()};
@@ -5291,6 +5557,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     focus_aa_logic_checks();
     focus_aa_mv_checks();
     focus_aa_jitter_checks();
+    focus_aa_pick_checks();
     fsr_smoke_checks();
     placement_checks();
     root_checks();

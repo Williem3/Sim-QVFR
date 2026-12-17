@@ -3278,6 +3278,18 @@ void d3d12_multiview_append() {
               offsetof(SqvfrD3D12MultiViewStart, focusAa) ==
                   offsetof(SqvfrD3D12MultiViewStart, stages) + sizeof(aaStart.stages),
           "d3d12_multiview: focusAa appended after stages; a start cut before it asks for no automatic focus AA");
+    // focusAaMotionScale (appended 2026-12-17) after focusAa: a start cut before it reads 1, 1; NaN or 0 reads 1.
+    SqvfrD3D12MultiViewStart scaled{sizeof(SqvfrD3D12MultiViewStart)};
+    scaled.focusAaMotionScale[0] = 0.5f;
+    scaled.focusAaMotionScale[1] = std::nanf("");
+    const simqvfr::mv12::Options withScale = simqvfr::mod_api::mv12_start_options(&scaled);
+    scaled.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, focusAaMotionScale));
+    const simqvfr::mv12::Options noScale = simqvfr::mod_api::mv12_start_options(&scaled);
+    check(withScale.focusAaMotionScale[0] == 0.5f && withScale.focusAaMotionScale[1] == 1.0f &&
+              noScale.focusAaMotionScale[0] == 1.0f && noScale.focusAaMotionScale[1] == 1.0f &&
+              offsetof(SqvfrD3D12MultiViewStart, focusAaMotionScale) ==
+                  offsetof(SqvfrD3D12MultiViewStart, focusAa) + sizeof(scaled.focusAa),
+          "d3d12_multiview: focusAaMotionScale appended after focusAa; cut before it, NaN or 0: 1");
     check(SQVFR_MV12_FOCUS_AA == 53 && SQVFR_MV12_FOCUS_AA_RESETS == 54 && t->count(SQVFR_MV12_FOCUS_AA) == 0 &&
               t->count(SQVFR_MV12_FOCUS_AA_RESETS) == 0,
           "d3d12_multiview: the focus AA counters appended after FOCUS_COPIES (53, 54), 0 with nothing run");

@@ -27,6 +27,10 @@ namespace simqvfr::focus_ngx {
 #if !defined(SIM_QVFR_NGX)
 
 // Built without NVIDIA's NGX headers: no focus DLSS.
+void forbid() {}
+bool forbidden() {
+    return true;
+}
 bool install() { return false; }
 bool installed() { return false; }
 void preload() {}
@@ -1744,7 +1748,17 @@ struct Feature {
 
 bool installed() { return hooked.load(); }
 
+std::atomic<bool> noHooks{false};
+void forbid() {
+    if (!noHooks.exchange(true))
+        log_line("focus dlss: NGX hooks forbidden for this process (focus_aa=1): none of ours is installed");
+}
+bool forbidden() {
+    return noHooks.load();
+}
+
 bool install() {
+    if (noHooks.load()) return false;
     if (hooked.load())
         return true;
     HMODULE ngx = GetModuleHandleW(L"_nvngx.dll");
@@ -1812,6 +1826,7 @@ bool install() {
 }
 
 void preload() {
+    if (noHooks.load()) return;
     if (hooked.load() || GetModuleHandleW(L"_nvngx.dll")) {
         install();
         return;

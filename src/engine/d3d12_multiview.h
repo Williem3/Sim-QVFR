@@ -96,6 +96,7 @@ struct Options {
     // game copies its upscaler's output back into a room texture; focus_aa_jitter_log=1: the projections' rows and the
     // jitter derived logged for the first 300 frames.
     int32_t focusAaFlags = 0;
+    float focusAaMotionScale[2] = {1, 1};  // the mod's: the game's vectors times this are eye render pixels
     bool focusAaJitterLog = false;
     bool sliceCopies = true;
     // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): a room's second slice or a
@@ -220,8 +221,11 @@ struct FocusAaInputs {
     float motionScale[2] = {};  // the game's vectors to eye render pixels (0: 1)
     int32_t flags = 0;
     float frameMs = 0, cameraNear = 0, cameraFar = 0, fovY = 0;  // (0: defaults)
+    int32_t gameOutputState = -1;  // the game output's state now when the caller knows it (-1: this list's barriers)
 };
 int focus_aa(const FocusAaInputs& in);
+int hand_back_as(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
+                 D3D12_RESOURCE_STATES oursState, int32_t known);
 // Stage 1 on any adapter (the tests on WARP; else NVIDIA only until its slice-1 views are proven elsewhere).
 void post_any_adapter(bool any);
 bool post_on();  // stage 1 not held off (the adapter, a failed slice probe)

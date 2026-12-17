@@ -411,6 +411,10 @@ public:
     void early(const FocusImagesStart& s) override {
         const wchar_t* ini = s.ini ? s.ini : L"";
         const UINT api = s.apiPath ? 1u : 0u;
+        // [experiment] focus_aa=1: no NGX hook of ours anywhere in ACE for the process (the multi-view path, the
+        // replay's DLSS and frame generation's alike): the core's FSR anti-aliases the focus views instead.
+        const bool focusAa = read_uint(ini, L"focus_aa", 0) != 0;
+        if (focusAa) simqvfr::focus_ngx::forbid();
         // ACE's fingerprints (fingerprint_gate.h): already started by `allowed` on the API path, here for the replay
         // probes on their own (a research mode); ACE's root signatures read as it makes them, from before its device.
         if (!s.apiPath)
@@ -446,8 +450,12 @@ public:
             // The focus views' temporal AA by the core ([experiment] focus_aa=1): where ACE copies its DLSS output for
             // an eye back into its room, from the inputs it copied out (HDR, depth 1 near: ACE's DLSS flags), the jitter
             // read from its stereo shaders' two projections. No NGX hook of ours then (ACE's own NGX runs untouched).
-            const bool focusAa = read_uint(ini, L"focus_aa", 0) != 0;
-            if (focusAa) start.focusAa = SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED;
+            // ACE's DLSS inputs (its NGX calls as logged before: create flags 0xb, MV scale 1,1): HDR colour, depth 1 near,
+            // vectors in render pixels.
+            if (focusAa) {
+                start.focusAa = SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED;
+                start.focusAaMotionScale[0] = start.focusAaMotionScale[1] = 1.0f;
+            }
             if (!t) {
                 simqvfr::log_line(
                     "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");
@@ -500,6 +508,13 @@ public:
                     (start.stages & SQVFR_MV12_STAGE_DLSS) ? 1 : 0, s.boxFraction * 100, s.pixelScale);
             }
         }
+        if (focusAa && !mv.table)
+            simqvfr::log_line(
+                "ace multiview: focus aa: off: it needs ACE's multi-view path running (ace_multiview=1, the API path "
+                "composing, a core with the multi-view service: the lines above say which is missing); no NGX hook of "
+                "ours either (focus_aa=1)");
+        else if (focusAa && !reaches(mv.table, &SqvfrD3D12MultiView::focus_aa))
+            simqvfr::log_line("ace multiview: focus aa: off: this core has no focus_aa (no NGX hook of ours either)");
         simqvfr::ace_fingerprints_early_hooks();
         // ACE's API path draws its focus views from ACE's single-pass stereo lists: on before ACE makes its renderer.
         if (s.compose && !simqvfr::ace_fingerprints_closed())
@@ -558,9 +573,12 @@ public:
         // Frame generation (the core's): ACE's own DLSS vectors and depth copied after each of its evaluations
         // (focus_ngx set_framegen_copies), with or without the focus views' DLSS; NGX's exports detoured for it.
         if (s.mode == 3 && simqvfr::framegen_wanted(ini)) {
-            if (read_uint(ini, L"focus_aa", 0))
+            if (focusAa) {
                 simqvfr::log_line(
-                    "ace multiview: focus aa: frame generation is on too: its NGX hooks are in (focus_aa adds none)");
+                    "ace framegen: off: frame generation copies ACE's DLSS vectors through NGX hooks of ours, and "
+                    "focus_aa=1 allows none");
+                return;
+            }
             ace::set_framegen_ini(ini);
             simqvfr::focus_ngx::set_framegen_copies(true);
             simqvfr::log_line("ace framegen: frame generation asked for: ACE's DLSS vectors and depth copied after each of "
