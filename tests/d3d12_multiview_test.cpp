@@ -5878,6 +5878,28 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                         std::memcpy(lastColour, ct, sizeof(ct));
                         lastExpo = et;
                     }
+                    // The box moving with the gaze: each frame both boxes 1/16 NDC right. A static texel's vectors gain
+                    // the box's move (its origin's move in eye pixels x density), from the frame the move is drawn in.
+                    float boxMv[2] = {};
+                    const float boxStep = 0.0625f;
+                    for (int fr = 0; fr < 3; ++fr) {
+                        g.centre[0][0] += boxStep;
+                        g.centre[1][0] += boxStep;
+                        frameAce(true);
+                        float ct[4] = {}, et = 0;
+                        readRb(ct, boxMv, et);
+                    }
+                    const float boxWant = wantMv[0] + boxStep * 0.5f * kEye * seen.density[0];
+                    const bool boxOk = std::fabs(boxMv[0] - boxWant) < 0.02f * std::fabs(boxWant) + 0.01f &&
+                                       std::fabs(boxMv[1] - wantMv[1]) < 0.02f * std::fabs(wantMv[1]) + 0.01f;
+                    std::printf(
+                        "d3d12 multiview gate focus aa ace fixture box move: the boxes %.4f NDC right each frame: "
+                        "vectors %.3f,%.3f (want %.3f,%.3f: the camera move plus the box's) -> %s\n",
+                        boxStep, boxMv[0], boxMv[1], boxWant, wantMv[1], boxOk ? "PASS" : "CHECK");
+                    g.centre[0][0] -= 3 * boxStep;
+                    g.centre[1][0] -= 3 * boxStep;
+                    frameAce(true);
+                    frameAce(true);
                     // ACE's case: the trigger names a hi-Z room made from the scene depth by a single pass; and a
                     // slice-0-only writer after S: the depth is the scene's depth target's, both eyes done, the image
                     // marked as before.
@@ -5966,8 +5988,8 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                         static_cast<unsigned long long>(fl1 - fl0), static_cast<unsigned long long>(ff1 - ff0),
                         static_cast<unsigned long long>(fx1 - fx0),
                         static_cast<unsigned long long>(mv::final_passes() - finals0), mv::post_source());
-                    const bool fixtureOk =
-                        framesOk == kFixtureFrames && flipOk && oldWrong && variantsOk && errors("ace fixture") == 0;
+                    const bool fixtureOk = framesOk == kFixtureFrames && flipOk && oldWrong && variantsOk && boxOk &&
+                                           errors("ace fixture") == 0;
                     std::printf(
                         "d3d12 multiview gate focus aa ace fixture: frames_ok=%d of %d; image: mark_missing=%d "
                         "rest_changed=%d; inputs: colour_was_M=%d (last %.2f); vectors_wrong=%d (last %.3f,%.3f want "
