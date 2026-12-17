@@ -201,6 +201,7 @@ void W0::w4_session_start() {
     w4Latest_ = -1;
     w4Reasons_ = W4Reasons();
     w4Proof_ = W4Proof();
+    w4LayoutSaid_.clear();
     for (int e = 0; e < 2; ++e) {
         w4ToneDone_[e] = false;
         w4Done_[e] = w4CheckDone_[e] = UINT64_MAX;
@@ -527,9 +528,8 @@ void W0::w4_draw_after(ID3D11DeviceContext* c, const SqvfrDrawCall* call) {
         if (role == kW4Extra && w4Chain_.extras < kW4MaxExtra) {
             const int k = w4Chain_.extras, slot = kW4Roles + k;
             w4Chain_.extraParent[k] = from;
-            w4_record(context, slot, W4Role::Count, e, ps, info);
+            w4_record(context, slot, W4Role::Count, e, ps, info);  // (its layout: w4_pass_layout)
             w4Pass_[slot].by = W4By::Structure;
-            w4Pass_[slot].layout = w4_extra_layout(info.facts);
             w4Chain_.extraHash[k] = info.identified ? info.hash : reinterpret_cast<uintptr_t>(ps);
             w4Chain_.extraOrder[k] = static_cast<int>(order);
             w4Chain_.extraLayout[k] = w4Pass_[slot].layout;
@@ -723,7 +723,36 @@ void W0::w4_record(ID3D11DeviceContext* context, int slot, W4Role role, int eye,
     p.frame = current_;
     p.ps = ps;
     ps->AddRef();
-    p.layout = w4_extra_layout(info.facts);  // (used by an extra pass, and an input by structure with extras)
+    // Its layout (used by an extra pass, and an input by structure with extras): by the game's vertex shader where it is
+    // the resolve's or the brightness pass's, else by the pixel shader's facts.
+    ID3D11VertexShader* vs = nullptr;
+    context->VSGetShader(&vs, nullptr, nullptr);
+    if (vs) {
+        const VsInfo& vi = vs_info(vs);
+        p.vs = vi.identified ? vi.hash : reinterpret_cast<uintptr_t>(vs);
+        vs->Release();
+    }
+    const W4Pass& resolve = w4Pass_[static_cast<int>(W4Role::Resolve)];
+    const W4Pass& bright = w4Pass_[static_cast<int>(W4Role::Brightness)];
+    const bool later = r != static_cast<int>(W4Role::Resolve) && r != static_cast<int>(W4Role::Brightness);
+    bool byVs = false;
+    p.layout = w4_pass_layout(info.facts, p.vs, later && resolve.seen && !resolve.box ? resolve.vs : 0,
+                              later && bright.seen ? bright.vs : 0, &byVs);
+    const bool asked = extra >= 0 || role == W4Role::Input;
+    const std::string said =
+        printf_string("%p/%llx", static_cast<const void*>(ps), static_cast<unsigned long long>(p.vs));
+    if (asked && byVs && p.layout != w4_extra_layout(info.facts) &&
+        std::find(w4LayoutSaid_.begin(), w4LayoutSaid_.end(), said) == w4LayoutSaid_.end() &&
+        w4LayoutSaid_.size() < 16) {
+        w4LayoutSaid_.push_back(said);
+        log(printf_string(
+            "W4 layout (session %u, frame %llu): the pass of pixel shader %s (%s) replayed with %s: its "
+            "vertex shader %s is the chain's %s pass's (that layout fixed), not %s by its pixel shader's "
+            "facts",
+            sessions_, static_cast<unsigned long long>(current_), w4_name_of(info.hash).c_str(),
+            extra >= 0 ? "an extra pass" : "the input pass", w4_layout_name(p.layout), w4_name_of(p.vs).c_str(),
+            p.vs == resolve.vs ? "resolve" : "brightness", w4_layout_name(w4_extra_layout(info.facts))));
+    }
     if (role == W4Role::Resolve && info.posTwin) {
         p.twin = info.posTwin;
         p.twin->AddRef();
@@ -975,8 +1004,7 @@ bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* i
     W4RoleFacts f = role == W4Role::Count ? w4_extra_facts(p.layout) : w4_role_facts(role);
     // With extra passes the input slot may hold another setup's effect (one after the brightness pass): an input pass
     // found by structure takes its own layout too. Without them, as before.
-    if (role == W4Role::Input && p.by == W4By::Structure && w4Chain_.extras > 0)
-        f.layout = p.layout;
+    if (role == W4Role::Input) f.layout = w4_input_layout(p.by, w4Chain_.extras, p.layout);
     const bool box = role == W4Role::Resolve && p.box;
     // 0.9.11: the resolve's image in its typed format when the upscaler reads it (the service takes typed colour only).
     const DXGI_FORMAT texFormat =
@@ -1255,18 +1283,22 @@ void W0::w4_after_final(ID3D11DeviceContext* context, int e, const SqvfrDrawCall
             if (r == static_cast<int>(W4Role::Tone))  // the extra passes before the tone pass
                 for (int k = 0; k < w4Chain_.extras && k < kW4MaxExtra; ++k) {
                     const W4Pass& x = w4Pass_[kW4Roles + k];
-                    chain += printf_string(
-                        "%sextra %s %s (input t%d, %s layout)", chain.empty() ? "" : " -> ",
-                        w4_name_of(w4Chain_.extraHash[k]).c_str(), w4_by_name(x.by), x.inputSlot,
-                        x.layout == W4Layout::PosUv ? "SV_Position+TEXCOORD0" : "TEXCOORD0..+SV_Position");
+                    chain += printf_string("%sextra %s %s (input t%d, %s layout)", chain.empty() ? "" : " -> ",
+                                           w4_name_of(w4Chain_.extraHash[k]).c_str(), w4_by_name(x.by), x.inputSlot,
+                                           w4_layout_name(x.layout));
                 }
             const W4Pass& q = w4Pass_[r];
             if (!q.seen)
                 continue;
             const std::string name = q.box ? std::string("the game's ResolveSubresource")
                                            : w4_name_of(w4Chain_.hash[r]) + " " + w4_by_name(q.by);
-            chain += printf_string("%s%s %s (input t%d)", chain.empty() ? "" : " -> ", w4_role_name(static_cast<W4Role>(r)),
-                                   name.c_str(), q.inputSlot);
+            // (0.9.14: the input pass's layout too: another setup's effect may take its place)
+            const std::string layout =
+                r == static_cast<int>(W4Role::Input)
+                    ? printf_string(", %s layout", w4_layout_name(w4_input_layout(q.by, w4Chain_.extras, q.layout)))
+                    : std::string();
+            chain += printf_string("%s%s %s (input t%d%s)", chain.empty() ? "" : " -> ",
+                                   w4_role_name(static_cast<W4Role>(r)), name.c_str(), q.inputSlot, layout.c_str());
         }
         if (!w4ChainSaid_)
             w4ChainText_ = chain;

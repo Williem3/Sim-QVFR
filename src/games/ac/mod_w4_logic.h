@@ -435,6 +435,27 @@ inline W4Layout w4_extra_layout(uint32_t facts) {
     return (facts & kW4FactExamined) && (facts & kW4FactPosition) ? W4Layout::PosUv : W4Layout::Tex;
 }
 
+// 0.9.14: a pass found by structure whose game vertex shader is the chain's resolve's or brightness pass's takes their
+// layout (SV_Position then TEXCOORD0: fixed for those roles, and proven by every chain replayed): Custom Shaders Patch
+// and its weather scripts draw all their full-screen passes with one vertex shader, whether or not the pixel shader
+// reads SV_Position. Else as w4_extra_layout. `vs` 0: not known. `byVs` says which rule decided. (recon: ac/pure-exposure)
+inline W4Layout w4_pass_layout(uint32_t facts, uint64_t vs, uint64_t resolveVs, uint64_t brightnessVs,
+                               bool* byVs = nullptr) {
+    const bool same = vs && (vs == resolveVs || vs == brightnessVs);
+    if (byVs) *byVs = same;
+    return same ? W4Layout::PosUv : w4_extra_layout(facts);
+}
+
+// The layout the input pass is replayed with: an input pass found by structure in a chain with extra passes may be
+// another setup's effect (one before YEBIS's input copy): its own recorded layout; else the role's.
+inline W4Layout w4_input_layout(W4By by, int extras, W4Layout recorded) {
+    return by == W4By::Structure && extras > 0 ? recorded : w4_role_facts(W4Role::Input).layout;
+}
+
+inline const char* w4_layout_name(W4Layout l) {
+    return l == W4Layout::PosUv ? "SV_Position+TEXCOORD0" : "TEXCOORD0..+SV_Position";
+}
+
 // The role of one draw of the eye's post, given the chain so far (`c`; `latest` the last role seen, kW4Extra an extra
 // pass, -1 none). m.role kW4Extra: an extra pass.
 inline W4Match w4_match(const W4ChainSeen& c, int latest, const W4DrawFacts& d, const std::vector<W4Shader>& table,

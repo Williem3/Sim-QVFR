@@ -1147,6 +1147,13 @@ int SIM_QVFR_TEST_MAIN() {
         std::snprintf(what, sizeof(what), "%s: the replay check proves it (no FAIL), %d of 200 frames composed", name,
                       composed);
         check(!proven.empty() && proven != "(none)" && !has(logx, "-> FAIL (") && composed >= 195, what);
+        // 0.9.14: the input pass's layout in the chain line; variant 2's input is the effect, drawn with the resolve's
+        // and the brightness pass's vertex shader: their layout.
+        std::snprintf(what, sizeof(what), "%s: the input pass's layout said (%s)", name,
+                      variant == 2 ? "the effect's: the resolve's vertex shader" : "YEBIS's input copy's: the role's");
+        check(chain.find(variant == 2 ? ", SV_Position+TEXCOORD0 layout) -> extra "
+                                      : ", TEXCOORD0..+SV_Position layout) -> extra ") != std::string::npos,
+              what);
         // The pass check's control: on the check that proves the chain every pass matches the game's.
         const PassCheck pc = pass_checks(logx);
         std::snprintf(what, sizeof(what),

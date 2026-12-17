@@ -249,5 +249,37 @@ int SIM_QVFR_TEST_MAIN() {
                   std::string::npos,
               ("the verdict counts the re-checks: " + tallyLine).c_str());
     }
+    // 0.9.14: the layout by the game's vertex shader (recon: ac/pure-exposure). The Pure chain: every Custom Shaders
+    // Patch and Pure pass drawn with vertex shader 07c29287 (SV_POSITION at o0, TEXCOORD0 at o1); CSP's brightness pass
+    // f89c0f83, taken as the input pass with YEBIS's input copy as an extra, has no SV_Position fact.
+    {
+        char what[256];
+        const uint64_t cspVs = 0x07c2928700000001ull, yebisVs = 0x1234567800000002ull;
+        const uint32_t noPosition = kW4FactExamined;  // (examined, doesn't read SV_Position)
+        bool byVs = false;
+        const W4Layout input = w4_pass_layout(noPosition, cspVs, cspVs, cspVs, &byVs);
+        bool extraByVs = true;
+        const W4Layout extra = w4_pass_layout(noPosition, yebisVs, cspVs, cspVs, &extraByVs);
+        std::snprintf(what, sizeof(what), "ac_w4 gate layout: input=%s (by its vertex shader %s) extra=%s (by %s)",
+                      w4_layout_name(input), byVs ? "yes" : "no", w4_layout_name(extra),
+                      extraByVs ? "its vertex shader" : "its pixel shader's facts");
+        check(input == W4Layout::PosUv && byVs && extra == W4Layout::Tex && !extraByVs &&
+                  w4_input_layout(W4By::Structure, 1, input) == W4Layout::PosUv,
+              what);
+        // The control: without the vertex shader (as 0.9.13) CSP's brightness pass took YEBIS's layout.
+        const W4Layout old = w4_pass_layout(noPosition, 0, 0, 0, &byVs);
+        std::snprintf(what, sizeof(what),
+                      "ac_w4 gate layout control: no vertex shader known: input=%s -> FAIL as it must",
+                      w4_layout_name(old));
+        check(old == W4Layout::Tex && !byVs && w4_extra_layout(noPosition) == W4Layout::Tex, what);
+        // A pass reading SV_Position keeps its facts' layout; the resolve's vertex shader alone is enough; a chain
+        // without extra passes and an input by hash keep the role's layout (no change for the chains proven today).
+        check(w4_pass_layout(kW4FactExamined | kW4FactPosition, yebisVs, cspVs, 0) == W4Layout::PosUv &&
+                  w4_pass_layout(noPosition, cspVs, cspVs, 0) == W4Layout::PosUv &&
+                  w4_pass_layout(noPosition, cspVs, 0, 0) == W4Layout::Tex &&
+                  w4_input_layout(W4By::Structure, 0, W4Layout::PosUv) == W4Layout::Tex &&
+                  w4_input_layout(W4By::Hash, 2, W4Layout::PosUv) == W4Layout::Tex,
+              "the layout's other cases: facts, the resolve's vertex shader, no extras, a known input");
+    }
     return test_result();
 }

@@ -1074,7 +1074,8 @@ public:
         DXGI_FORMAT targetFormat = DXGI_FORMAT_UNKNOWN, rtvFormat = DXGI_FORMAT_UNKNOWN;
         bool box = false;  // 0.8.0: the resolve as the game's ResolveSubresource (W4's own box average of the samples)
         W4By by = W4By::None;
-        W4Layout layout = W4Layout::Tex;  // an extra pass's (w4_extra_layout); a role's from w4_role_facts
+        W4Layout layout = W4Layout::Tex;  // an extra pass's (w4_pass_layout); a role's from w4_role_facts
+        uint64_t vs = 0;                  // 0.9.14: the game's vertex shader at its draw (its hash, else its pointer)
     };
     // 0.8.0: a ResolveSubresource of the eye's widened scene colour this frame (before its post): the chain's resolve.
     struct W4HwResolve {
@@ -1177,6 +1178,7 @@ public:
     ID3D11PixelShader* w4CropPs_ = nullptr;  // 0.9.13: a side input over the part of the eye drawn
     std::map<std::pair<const void*, int>, W4Img> w4Crops_;
     std::vector<std::string> w4CropSaid_;
+    std::vector<std::string> w4LayoutSaid_;  // 0.9.14: passes whose layout their vertex shader decided, said once
     static constexpr uint32_t kW4CropMinW = 64;
     void w4_crop_sides(const W4Pass& p, const W4Geometry& geo, const void* key, ID3D11ShaderResourceView* (&crops)[16]);
     ID3D11PixelShader* w4BoxPs_ = nullptr;          // 0.8.0: the box resolve (the hardware resolve's replay)
