@@ -12302,9 +12302,9 @@ std::string vram_footprint() {
     return t + "; not counted: the mod's DLSS features, FSR's contexts";
 }
 
-// Each frame: the guard over time (VramGuard): paused after being past it for a while (or over the OS's budget itself),
-// on again under its lower mark for a while; one frame past it (the OS's budget dipping) changes nothing. Paused: the
-// focus views and stages off (is_active), nothing new of ours; what is made stays (the rooms can't be shrunk live).
+// Each frame: the guard over time (VramGuard): past the guard only blocks new things of ours (vram_room_for); over the
+// OS's budget itself for 0.5 s pauses, on again under its lower mark for 3 s; a dip of a frame changes nothing. Paused:
+// the focus views and stages off (is_active), nothing new of ours; what is made stays (the rooms can't be shrunk live).
 void vram_frame() {
     const uint32_t pct = opts.vramGuardPercent;
     if (!device) return;
@@ -12324,21 +12324,16 @@ void vram_frame() {
     if (step == VramGuard::kPause) {
         vramOver.store(true, std::memory_order_release);
         logf(
-            "d3d12 multiview: memory: %s for %.1f s (%llu of %llu MB, guard %u%% = %llu MB): focus views and stages "
+            "d3d12 multiview: memory: over the OS's budget for %.1f s (%llu of %llu MB): focus views and stages "
             "PAUSED, nothing new of ours; on again under %llu MB for %.1f s%s; %s",
-            vramGuard.byOs ? "over the OS's budget" : "past the guard",
-            vramGuard.byOs ? vramGuard.osMs / 1000 : vramGuard.overMs / 1000, u(m.CurrentUsage >> 20),
-            u(m.Budget >> 20), pct, u(vram_guard_bytes(m.Budget, pct) >> 20), u(vramGuard.lower(m.Budget) >> 20),
+            vramGuard.osMs / 1000, u(m.CurrentUsage >> 20), u(m.Budget >> 20), u(vramGuard.lower(m.Budget) >> 20),
             vramGuard.underMs / 1000,
             vramGuard.flapping ? " (FLAPPING: this pause makes 3 in a minute, held off 30 s more)" : "",
             vram_footprint().c_str());
     } else if (step == VramGuard::kResume) {
         vramOver.store(false, std::memory_order_release);
-        logf(
-            "d3d12 multiview: memory: under %llu MB for %.1f s (%llu of %llu MB, guard %u%%): focus views and stages "
-            "ON again",
-            u(vramGuard.lower(m.Budget) >> 20), vramGuard.underMs / 1000, u(m.CurrentUsage >> 20), u(m.Budget >> 20),
-            pct);
+        logf("d3d12 multiview: memory: under %llu MB for %.1f s (%llu of %llu MB): focus views and stages ON again",
+             u(vramGuard.lower(m.Budget) >> 20), vramGuard.underMs / 1000, u(m.CurrentUsage >> 20), u(m.Budget >> 20));
     }
 }
 

@@ -359,10 +359,10 @@ pass and switches them in. What each side does:
   Memory guard (`[experiment] ace_multiview_vram_guard_percent`, 85 by default, 0 off): a room's second slice or a
   texture of the core's (veils, probes, hand-backs, depth stages, debug images, the heap tail) is made only while the
   process's video memory use plus it stays under that share of its OS budget (else the texture as the game asked, or
-  the core's left out: `memory: <what> (N MB) not made: ...` once per kind). Past it for 2 s, or over the OS's budget
-  itself for 0.5 s, pauses the focus views and stages (`memory: past the guard for 2.0 s (U of B MB, guard G% = N MB):
-  focus views and stages PAUSED, nothing new of ours; on again under L MB for 3.0 s; ours: ...`); under the guard less
-  3% of the budget for 3 s turns them on again (`memory: under L MB for 3.0 s (...): focus views and stages ON
+  the core's left out: `memory: <what> (N MB) not made: ...` once per kind); past it alone never pauses anything (a game
+  may sit at 95% of its budget a whole race). Over the OS's budget itself for 0.5 s (the eviction risk) pauses the
+  focus views and stages (`memory: over the OS's budget for 0.5 s (U of B MB): focus views and stages PAUSED, nothing
+  new of ours; on again under L MB for 3.0 s; ours: ...`); under 97% of the budget for 3 s turns them on again (`memory: under L MB for 3.0 s (...): focus views and stages ON
   again`); a third pause within a minute holds the next resume 30 s more (`FLAPPING`). A frame or two past it (the
   OS's budget dipping as other processes take video memory) changes nothing. What is made stays (the rooms can't be
   shrunk live). Every 10 s `memory: ours: rooms' second slices N MB (R rooms, ...), <textures made through the guard>`.

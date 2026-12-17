@@ -2168,67 +2168,60 @@ void vram_logic_checks() {
           "vram gate frame: usage=10200MB stays, 10201MB fails safe (guard 10200MB)");
     check(mv::vram_over(100 * kMB, kBudget, 85, true) && !mv::vram_over(11999 * kMB, kBudget, 0, true),
           "vram gate frame: the OS's budget under the usage fails safe; guard 0 never does");
-    // The guard over time (VramGuard), on a trace like f1d12's race start: 90 fps frames, the OS's budget dipping for one
-    // frame (11316 of 11885 MB, past 95%), then a second at 90%; a sustained overload; a recovery; flapping.
+    // The guard over time (VramGuard), on traces like f1d12's race: 90 fps frames, ACE at 95-99% of a budget that dips
+    // for a frame; then over the budget itself; a recovery; flapping.
     {
         mv::VramGuard g;
         g.percent = 95;
-        const uint64_t budget = 11885 * kMB, dipBudget = 11843 * kMB;
+        const uint64_t budget = 11885 * kMB;
         int pauses = 0, resumes = 0;
-        double t = 0, pausedAt = -1, resumedAt = -1;
+        double t = 0, resumedAt = -1;
         auto run = [&](double ms, uint64_t usage, uint64_t b, bool os = false) {
             for (const double end = t + ms; t < end; t += 11) {
                 const mv::VramGuard::Step st = g.step(t, usage, b, os);
-                if (st == mv::VramGuard::kPause) ++pauses, pausedAt = t;
+                if (st == mv::VramGuard::kPause) ++pauses;
                 if (st == mv::VramGuard::kResume) ++resumes, resumedAt = t;
             }
         };
-        run(1000, 10700 * kMB, budget);   // 90%
-        run(11, 11316 * kMB, dipBudget);  // one frame past 95% of a dipped budget
-        const bool oldLatch = mv::vram_over(11316 * kMB, dipBudget, 95, false);
-        run(2000, 10700 * kMB, budget);
-        const bool dipKept = pauses == 0;
-        run(1900, 11400 * kMB, budget);  // past the guard for 1.9 s: still on
+        for (int s2 = 0; s2 < 60;
+             ++s2) {  // a minute at 95-99% of the budget, a one-frame dip under the usage each 10 s
+            run(989, (11290 + 40 * (s2 % 5)) * kMB, budget);
+            run(11, 11316 * kMB, s2 % 10 == 0 ? 11300 * kMB : budget);
+        }
+        const bool stayedOn = pauses == 0 && !g.paused;
+        const bool oldLatch = mv::vram_over(11316 * kMB, 11843 * kMB, 95, false);
+        run(400, 11900 * kMB, budget);  // over the budget for 0.4 s: still on
         const bool notYet = pauses == 0;
-        run(300, 11400 * kMB, budget);  // ... 2.2 s: paused
+        run(200, 11900 * kMB, budget);  // ... 0.6 s: paused
         const bool paused = pauses == 1 && g.paused;
-        run(5000, 11100 * kMB, budget);  // 93.4%: under the guard, not under its lower mark (92%): stays paused
+        run(5000, 11600 * kMB, budget);  // 97.6%: under the budget, not under its lower mark (97%): stays paused
         const bool between = resumes == 0;
         const double underStart = t;
-        run(3500, 10700 * kMB, budget);  // 90% for 3.5 s: on again after 3 s
+        run(3500, 11300 * kMB, budget);  // 95%: on again after 3 s
         const bool resumed = resumes == 1 && !g.paused;
         const double resumeAfter = resumedAt - underStart;
-        // Flapping: two more pauses within the minute: the third holds the resume 30 s more.
-        run(2100, 11400 * kMB, budget);
-        run(3100, 10700 * kMB, budget);
-        run(2100, 11400 * kMB, budget);
+        run(600, 11900 * kMB, budget);  // flapping: two more pauses within the minute: the third holds 30 s more
+        run(3100, 11300 * kMB, budget);
+        run(600, 11900 * kMB, budget);
         const bool flapping = pauses == 3 && g.flapping;
-        run(3100, 10700 * kMB, budget);
+        run(3100, 11300 * kMB, budget);
         const bool held = g.paused;
-        run(30000, 10700 * kMB, budget);
+        run(30000, 11300 * kMB, budget);
         const bool afterHold = !g.paused;
-        // Over the OS's budget itself: paused after half a second.
-        mv::VramGuard o;
-        o.percent = 95;
-        int oPauses = 0;
-        for (double tt = 0; tt < 600; tt += 11)
-            oPauses += o.step(tt, 11900 * kMB, budget, false) == mv::VramGuard::kPause ? 1 : 0;
-        const bool osPaused = oPauses == 1 && o.byOs;
-        const bool ok = dipKept && notYet && paused && between && resumed && resumeAfter >= 3000 &&
-                        resumeAfter < 3100 && flapping && held && afterHold && osPaused;
+        const bool ok = stayedOn && notYet && paused && between && resumed && resumeAfter >= 3000 &&
+                        resumeAfter < 3100 && flapping && held && afterHold;
         std::printf(
-            "d3d12 multiview gate vram guard: dip_kept=%d sustained_1.9s_on=%d paused_at_2s=%d between_marks_paused=%d "
-            "resumed=%d (after %.0f ms under the lower mark) flapping_held=%d/%d then_on=%d os_over_paused=%d -> %s\n",
-            dipKept, notYet, paused, between, resumed, resumeAfter, flapping, held, afterHold, osPaused,
-            ok ? "PASS" : "CHECK");
+            "d3d12 multiview gate vram guard: a minute at 95-99%% stayed_on=%d over_budget_0.4s_on=%d "
+            "paused_at_0.5s=%d "
+            "between_marks_paused=%d resumed=%d (after %.0f ms under 97%%) flapping_held=%d/%d then_on=%d -> %s\n",
+            stayedOn, notYet, paused, between, resumed, resumeAfter, flapping, held, afterHold, ok ? "PASS" : "CHECK");
         std::printf(
             "d3d12 multiview gate vram guard control: the old latch on the one-frame dip: over=%d (off for the "
             "session) -> %s\n",
             oldLatch, oldLatch ? "FAIL as it must" : "CHECK");
         check(ok && oldLatch,
-              "vram guard: a one-frame dip changes nothing; 2 s past the guard pauses; under the lower "
-              "mark for 3 s resumes; a third pause in a minute holds 30 s; over the OS's budget 0.5 s "
-              "pauses");
+              "vram guard: a minute at 95-99% of the budget stays on; over the budget 0.5 s pauses; "
+              "under 97% for 3 s resumes; a third pause in a minute holds 30 s");
     }
 }
 
@@ -3726,8 +3719,8 @@ RWTexture2D<float4> dst : register(u0);
         check(first > 0 && same == first && next > first,
               "debug compose: the image's serial stays without a new pass, and moves with one");
     }
-    // The guard's pause in the service: past it for 2 s, the focus views pause (the eyes as drawn); under its lower mark
-    // for 3 s they come back by themselves, slice 1 right again (never off for the session).
+    // The guard's pause in the service: at 99% of the budget (past the guard) the focus views stay on; over the budget
+    // itself they pause (the eyes as drawn); under 97% for 3 s they come back by themselves, slice 1 right again.
     {
         constexpr uint64_t kMB = 1ull << 20;
         auto frames = [&](double seconds) {
@@ -3738,14 +3731,15 @@ RWTexture2D<float4> dst : register(u0);
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
             }
         };
-        mv::vram_test(9000 * kMB, 10000 * kMB);  // 90%: past the 85% guard
-        frames(0.5);
+        mv::vram_test(9900 * kMB, 10000 * kMB);  // 99%: past the 85% guard (blocks new things only): stays on
+        frames(2.5);
         const bool notYet = mv::focus_ready();
-        frames(2.0);
+        mv::vram_test(10100 * kMB, 10000 * kMB);  // over the budget itself
+        frames(0.8);
         const uint64_t d0 = mv::count(mv::kDoubledDraws);
         frames(0.3);
         const bool paused = !mv::focus_ready() && mv::count(mv::kDoubledDraws) == d0 && wrong_eyes() == 0;
-        mv::vram_test(7000 * kMB, 10000 * kMB);  // 70%: under the lower mark (82%)
+        mv::vram_test(9500 * kMB, 10000 * kMB);  // 95%: under the lower mark (97%)
         frames(3.6);
         const uint64_t d1 = mv::count(mv::kDoubledDraws);
         frames(0.5);
@@ -3754,13 +3748,14 @@ RWTexture2D<float4> dst : register(u0);
             mv::focus_ready() && mv::count(mv::kDoubledDraws) > d1 && focusWrong == 0 && wrong_eyes() == 0;
         mv::vram_test(0, 0);
         std::printf(
-            "d3d12 multiview gate vram pause: on_after_0.5s=%d paused_after_2s=%d back_after_3s_under=%d "
+            "d3d12 multiview gate vram pause: on_at_99%%_for_2.5s=%d paused_over_budget=%d back_after_3s_under=%d "
             "focus_wrong=%d debug_errors=%d -> %s\n",
             notYet ? 1 : 0, paused ? 1 : 0, back ? 1 : 0, focusWrong, errors("vram pause"),
             notYet && paused && back ? "PASS" : "CHECK (see the FAIL lines)");
-        check(notYet && paused && back,
-              "vram guard: in the service, a sustained overload pauses the focus views (the "
-              "eyes right) and they come back by themselves under the lower mark");
+        check(
+            notYet && paused && back,
+            "vram guard: in the service, 99% of the budget stays on; over the budget pauses the focus views (the eyes "
+            "right); they come back by themselves under the lower mark");
     }
 
     // F1 stage 2, instance doubling through the service: a stereo pipeline with a per-instance element (step rate 1)
