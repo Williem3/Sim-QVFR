@@ -6,6 +6,8 @@
 #include <d3d12.h>
 
 #include <algorithm>
+#include <array>
+#include <deque>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -630,6 +632,8 @@ struct TableShape {
     uint32_t count = 0;
     uint64_t used = 0;  // a bit per descriptor its ranges name (count <= 64)
     uint64_t uav = 0;   // ... of them UAVs
+    bool rootCbv = false;  // a root CBV: its register and space (focus_aa's projection rows)
+    uint32_t cbvReg = 0, cbvSpace = 0;
 };
 struct RootShape {
     std::vector<TableShape> params;
@@ -643,6 +647,11 @@ inline RootShape root_shape(const D3D12_ROOT_SIGNATURE_DESC1& d) {
         const D3D12_ROOT_PARAMETER1& p = d.pParameters[i];
         TableShape& t = shape.params[i];
         if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) t.rootUav = true;
+        if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+            t.rootCbv = true;
+            t.cbvReg = p.Descriptor.ShaderRegister;
+            t.cbvSpace = p.Descriptor.RegisterSpace;
+        }
         if (p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
         t.table = true;
         uint32_t end = 0, at = 0;
@@ -1090,6 +1099,78 @@ RWTexture2D<float2> dst : register(u0);
 inline void focus_mv_value(const float (&in)[2], const float (&scale)[2], const float (&shift)[2], float (&out)[2]) {
     for (int c = 0; c < 2; ++c) out[c] = in[c] * scale[c] + shift[c];
 }
+
+// The eye's projection jitter from the two projections of its stereo vertex shader (dxil::ProjectionPair): the rows
+// SV_Position's x, y and w are made with (`drawn`) and the other output's (`plain`). A jitter adds j x the w row to the
+// x (or y) row: j (NDC) = (drawn - plain) / w at w's largest term; `residual` the largest disagreement of the other
+// terms (a pure jitter: ~0). In eye pixels, FSR's convention (x right, y down): x j x eyeW / 2, y -j x eyeH / 2.
+struct JitterRows {
+    float drawn[3][4];  // x, y, w rows
+    float plain[3][4];
+};
+inline bool jitter_of(const JitterRows& r, float eyeW, float eyeH, float (&px)[2], float& residual) {
+    px[0] = px[1] = 0;
+    residual = 0;
+    int k = 0;
+    for (int i = 1; i < 4; ++i)
+        if (std::fabs(r.drawn[2][i]) > std::fabs(r.drawn[2][k])) k = i;
+    const float w = r.drawn[2][k];
+    if (!(std::fabs(w) > 1e-6f)) return false;
+    float scale = 0;
+    for (int i = 0; i < 4; ++i) {
+        scale = std::max(scale, std::fabs(r.drawn[2][i]));
+        residual = std::max(residual, std::fabs(r.drawn[2][i] - r.plain[2][i]));  // (the w rows the same)
+    }
+    float j[2];
+    for (int c = 0; c < 2; ++c) {
+        j[c] = (r.drawn[c][k] - r.plain[c][k]) / w;
+        for (int i = 0; i < 4; ++i)
+            residual = std::max(residual, std::fabs((r.drawn[c][i] - r.plain[c][i]) - j[c] * r.drawn[2][i]));
+    }
+    residual /= std::max(scale, 1e-6f);
+    if (!std::isfinite(j[0]) || !std::isfinite(j[1])) return false;
+    px[0] = j[0] * eyeW * 0.5f;
+    px[1] = -j[1] * eyeH * 0.5f;
+    return true;
+}
+
+// The jitter of a frame not read back yet (the copy is read frames later): the sequence's period (the shortest, 1-64,
+// whose last two periods repeat over consecutive frames) carries a known frame's value forward.
+struct JitterSequence {
+    std::deque<std::pair<uint64_t, std::array<float, 2>>> v;  // (frame, x y), consecutive frames, the oldest first
+    void add(uint64_t frame, float x, float y) {
+        if (!v.empty() && frame != v.back().first + 1) v.clear();  // (a gap: the sequence starts again)
+        v.push_back({frame, {x, y}});
+        if (v.size() > 256) v.pop_front();
+    }
+    size_t period() const {
+        const size_t n = v.size();
+        for (size_t p = 1; p <= 64 && 2 * p <= n; ++p) {
+            bool same = true;
+            for (size_t i = n - p; i < n && same; ++i)
+                same = std::fabs(v[i].second[0] - v[i - p].second[0]) < 1e-4f &&
+                       std::fabs(v[i].second[1] - v[i - p].second[1]) < 1e-4f;
+            if (same) return p;
+        }
+        return 0;
+    }
+    bool at(uint64_t frame, float (&out)[2]) const {
+        if (v.empty()) return false;
+        if (frame <= v.back().first && frame >= v.front().first) {
+            const auto& e = v[static_cast<size_t>(frame - v.front().first)];
+            out[0] = e.second[0], out[1] = e.second[1];
+            return true;
+        }
+        const size_t p = period();
+        if (!p || frame < v.back().first) return false;
+        const uint64_t back = (frame - v.back().first + p - 1) / p * p;  // whole periods back to a known frame
+        const uint64_t known = frame - back;
+        if (known < v.front().first) return false;
+        const auto& e = v[static_cast<size_t>(known - v.front().first)];
+        out[0] = e.second[0], out[1] = e.second[1];
+        return true;
+    }
+};
 
 // Two formats a texture copy may join (the same, or one typeless family).
 inline DXGI_FORMAT format_family(DXGI_FORMAT f) {

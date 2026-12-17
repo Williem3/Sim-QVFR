@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -2901,6 +2902,96 @@ int eye_corpus(const std::filesystem::path& folder) {
     return pass && ctrl ? 0 : 1;
 }
 
+// ---- focus_aa's projection pair: the projection SV_Position is drawn with and the shader's other one ----
+
+constexpr char kProjVs[] = R"(
+cbuffer Pass : register(b1) {
+    float4x4 view0, view1, proj0, proj1, plain0, plain1, prev0, prev1;  // (each clip component one register)
+};
+cbuffer Obj : register(b2) { float4x4 model; };
+struct VOut { float4 pos : SV_Position; float4 cur : SCREEN_POS; float4 old : SCREEN_POS_PREVIOUS;
+              uint vp : SV_ViewportArrayIndex; };
+VOut main(float3 p : POSITION, uint id : SV_InstanceID) {
+    const bool right = (id & 1) != 0;
+    const float4 w = mul(float4(p, 1), model);
+    const float4 v = mul(w, right ? view1 : view0);
+    VOut o;
+    o.pos = mul(v, right ? proj1 : proj0);
+    o.cur = mul(v, right ? plain1 : plain0);
+    o.old = mul(w, right ? prev1 : prev0);
+    o.vp = id & 1;
+    return o;
+})";
+
+void projection_checks() {
+    const auto vs = compile(kProjVs, L"vs_6_5", true, L"main");
+    const dxil::ProjectionPair p = dxil::projection_pair(dxil::disassemble(vs.data(), vs.size()));
+    // Rows: view0 0-3, view1 4-7, proj0 8-11, proj1 12-15, plain0 16-19, plain1 20-23 (x, y, w: rows 0, 1, 3).
+    const bool rowsOk = p.found && p.space == 0 && p.reg == 1 && p.rows[0][0][0] == 8 && p.rows[0][0][1] == 9 &&
+                        p.rows[0][0][2] == 11 && p.rows[1][0][0] == 12 && p.rows[1][0][2] == 15 &&
+                        p.rows[0][1][0] == 16 && p.rows[0][1][1] == 17 && p.rows[0][1][2] == 19 &&
+                        p.rows[1][1][0] == 20 && p.rows[1][1][2] == 23 && p.otherName == "SCREEN_POS";
+    std::printf(
+        "dxil gate focus aa projections: found=%d cb space %u register %u, SV_Position's x,y,w rows %d,%d,%d / "
+        "%d,%d,%d, "
+        "%s's %d,%d,%d / %d,%d,%d (%d matched) -> %s\n",
+        p.found ? 1 : 0, p.space, p.reg, p.rows[0][0][0], p.rows[0][0][1], p.rows[0][0][2], p.rows[1][0][0],
+        p.rows[1][0][1], p.rows[1][0][2], p.otherName.c_str(), p.rows[0][1][0], p.rows[0][1][1], p.rows[0][1][2],
+        p.rows[1][1][0], p.rows[1][1][1], p.rows[1][1][2], p.candidates, rowsOk ? "PASS" : "CHECK");
+    if (!rowsOk) {
+        std::printf("  (why: %s)\n", p.why.c_str());
+    }
+    check(rowsOk, "focus aa: the drawn and the plain projection found by structure (SCREEN_POS, not the previous one)");
+    // The control: the other output made with a view of its own (the previous frame's only): no pair.
+    std::string source = kProjVs;
+    source.replace(source.find("o.cur = mul(v, right ? plain1 : plain0);"), 40,
+                   "o.cur = mul(mul(w, right ? prev1 : prev0), right ? plain1 : plain0);");
+    source.replace(source.find("o.old = mul(w, right ? prev1 : prev0);"), 38, "o.old = w;");
+    const auto other = compile(source.c_str(), L"vs_6_5", true, L"main");
+    const dxil::ProjectionPair c = dxil::projection_pair(dxil::disassemble(other.data(), other.size()));
+    std::printf("dxil gate focus aa projections control: no output shares SV_Position's view -> %s (%s)\n",
+                c.found ? "CHECK (a pair found)" : "FAIL as it must", c.why.c_str());
+    check(!c.found, "focus aa: no pair when no other output shares SV_Position's matrices but the last");
+}
+
+// --proj-corpus <folder>: each stereo vertex shader's projection pair, or why none. PASS: at least one found, and every
+// pair found names the same rows (one copy a frame reads them, from whichever pipeline draws first).
+int proj_corpus(const std::filesystem::path& folder) {
+    int stereo = 0, found = 0, disagree = 0;
+    std::optional<dxil::ProjectionPair> first;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+        if (entry.path().extension() != ".dxil" && entry.path().extension() != ".bin") continue;
+        const std::vector<uint8_t> b = read_bytes(entry.path());
+        if (!dxil::is_dxil_container(b.data(), b.size())) continue;
+        const std::string ir = dxil::disassemble(b.data(), b.size());
+        if (ir.find("!\"vs\", i32 6") == std::string::npos || ir.find("SV_InstanceID") == std::string::npos ||
+            ir.find("SV_ViewportArrayIndex") == std::string::npos)
+            continue;
+        ++stereo;
+        const dxil::ProjectionPair p = dxil::projection_pair(ir);
+        found += p.found ? 1 : 0;
+        if (p.found && !first) first = p;
+        if (p.found &&
+            (p.space != first->space || p.reg != first->reg || std::memcmp(p.rows, first->rows, sizeof(p.rows)) != 0))
+            ++disagree;
+        if (p.found)
+            std::printf("  %s: SV_Position %d,%d,%d / %d,%d,%d, %s %d,%d,%d / %d,%d,%d (space %u reg %u, %d matched)\n",
+                        entry.path().stem().string().c_str(), p.rows[0][0][0], p.rows[0][0][1], p.rows[0][0][2],
+                        p.rows[1][0][0], p.rows[1][0][1], p.rows[1][0][2], p.otherName.c_str(), p.rows[0][1][0],
+                        p.rows[0][1][1], p.rows[0][1][2], p.rows[1][1][0], p.rows[1][1][1], p.rows[1][1][2], p.space,
+                        p.reg, p.candidates);
+        else
+            std::printf("  %s: none (%s)\n", entry.path().stem().string().c_str(), p.why.c_str());
+    }
+    const bool pass = found > 0 && disagree == 0;
+    std::printf(
+        "dxil gate focus aa projections corpus: stereo_vs=%d with a pair=%d (the rest draw without one), "
+        "pairs naming other rows=%d -> %s\n",
+        stereo, found, disagree, pass ? "PASS" : "CHECK");
+    return pass ? 0 : 1;
+}
+
 int corpus(const std::filesystem::path& folder, bool lowerValver, Gpu* g) {
     std::map<std::string, int> stages, refusals;
     int files = 0, roundTrip = 0, vsTried = 0, vsOk = 0, stereoVs = 0, psTried = 0, psOk = 0, psSame = 0, other = 0;
@@ -3195,6 +3286,9 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             g_eyeData = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--eye-sample") == 0 && i + 1 < argc) {
             g_eyeSample = std::max(1, std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--proj-corpus") == 0 && i + 1 < argc) {
+            if (!dxil::dxc_load().compiler) return std::puts("proj corpus: no dxcompiler.dll"), 1;
+            return proj_corpus(argv[i + 1]);
         } else if (std::strcmp(argv[i], "--eye-corpus") == 0 && i + 1 < argc) {
             if (!dxil::dxc_load().compiler) return std::puts("eye corpus: no dxcompiler.dll"), 1;
             return eye_corpus(argv[i + 1]);
@@ -3242,6 +3336,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                             Variant{L"6_5", true}, Variant{L"6_6", false}, Variant{L"6_6", true}})
         offline_variant(v);
 
+    projection_checks();
     {  // an entry point not called main (games compile with their own names, e.g. VS)
         std::string source = kStereoVs;
         source.replace(source.find("VOut main("), 10, "VOut VS(");

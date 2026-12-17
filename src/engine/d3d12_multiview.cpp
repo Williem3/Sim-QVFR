@@ -97,6 +97,8 @@ size_t simqvfr_slot_SetComputeRootConstantBufferView(void);
 size_t simqvfr_slot_SetComputeRootShaderResourceView(void);
 size_t simqvfr_slot_SetComputeRootUnorderedAccessView(void);
 size_t simqvfr_slot_SetGraphicsRootUnorderedAccessView(void);
+size_t simqvfr_slot_SetGraphicsRootConstantBufferView(void);
+size_t simqvfr_slot_SetDescriptorHeaps(void);
 size_t simqvfr_slot_CreateConstantBufferView(void);
 size_t simqvfr_slot_ResolveSubresource(void);
 size_t simqvfr_slot_ExecuteCommandLists(void);
@@ -205,9 +207,11 @@ enum Said {
     kSayMode,
     kSayFocusAa,
     kSayFocusAaSetup,
-    kSayFocusAaReset
+    kSayFocusAaReset,
+    kSayFocusAaProj,
+    kSayFocusAaJitter
 };
-static_assert(kSayFocusAaReset < 64, "said[] holds every Said");
+static_assert(kSayFocusAaJitter < 64, "said[] holds every Said");
 
 struct Room {
     DXGI_FORMAT format;
@@ -282,6 +286,8 @@ struct Twin {
     uint64_t generation = 0;
     std::atomic<bool> refused{false};  // its rewrite or D3D12 refused it (the log says why)
     std::string why;                   // (written before `refused` is set)
+    // focus_aa: its vertex shader's projection pair (dxil::projection_pair), set before the twin is published.
+    std::shared_ptr<const dxil::ProjectionPair> proj;
 };
 SRWLOCK twinLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Twin>> twins;  // the game's pipeline -> its twin
@@ -1881,6 +1887,7 @@ bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps,
            GetFileAttributesW((stem + L".ps.dxil").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+std::shared_ptr<const dxil::ProjectionPair> projection_of(const std::vector<uint8_t>& vs);  // (focus_aa)
 void make_twin_now(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
     const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye);
@@ -1908,6 +1915,7 @@ void make_twin_now(Job& job) {
         return;
     }
     if (stepsDoubled) stepRatesDoubled.fetch_add(1, std::memory_order_relaxed);
+    if (opts.focusAa && !job.perEye) job.twin->proj = projection_of(job.vs);  // (before the twin is published)
     set_stream_shader(job.stream, job.stream.vsAt, s.vs);
     set_stream_shader(job.stream, job.stream.psAt, s.ps.empty() ? job.ps : s.ps);  // (the game's desc memory is gone)
     const D3D12_PIPELINE_STATE_STREAM_DESC desc{job.stream.bytes.size(), job.stream.bytes.data()};
@@ -2467,6 +2475,12 @@ struct ListState {
     // (put back after our own dispatch: the veil resample). Kinds: 0 none or a table (computeTables), 2 constants,
     // 3 CBV, 4 SRV, 5 UAV.
     uint64_t gfxUavSet = 0, computeUavSet = 0;
+    // focus_aa: the game's root CBVs (by parameter) and descriptor heaps as bound (put back after our dispatches), and
+    // the upscaler inputs this list copied out of room textures for each eye (colour, depth, vectors).
+    UINT64 gfxCbv[64] = {};
+    ID3D12DescriptorHeap* heaps[2] = {};
+    UINT heapN = 0;
+    ID3D12Resource* aaIn[2][3] = {};
     uint8_t computeKind[64] = {};
     UINT64 computeVa[64] = {};
     uint64_t constSet[64] = {};
@@ -2697,6 +2711,7 @@ void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
     s.gfxRoot = r;
     s.cbvSlot = UINT32_MAX;  // (our flag-0 constants bound below)
     std::memset(s.gfxTables, 0, sizeof(s.gfxTables));
+    std::memset(s.gfxCbv, 0, sizeof(s.gfxCbv));
     s.gfxUavSet = 0;
     s.rootIndex = UINT32_MAX;
     uint32_t index;
@@ -3299,6 +3314,24 @@ void STDMETHODCALLTYPE computeUavHook(List* l, UINT index, D3D12_GPU_VIRTUAL_ADD
     note_root_va(l, index, va, 5);
     computeUavOriginal(l, index, va);
 }
+// focus_aa: the game's graphics root CBVs and descriptor heaps, recorded (its projections read; put back after ours).
+using HeapsFn = void(STDMETHODCALLTYPE*)(List*, UINT, ID3D12DescriptorHeap* const*);
+HeapsFn heapsOriginal;
+RootVaFn gfxCbvOriginal;
+void STDMETHODCALLTYPE gfxCbvHook(List* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    if (!ownCalls && index < 64) state_of(l).gfxCbv[index] = va;
+    gfxCbvOriginal(l, index, va);
+}
+void STDMETHODCALLTYPE heapsHook(List* l, UINT n, ID3D12DescriptorHeap* const* h) {
+    if (!ownCalls && h) {
+        ListState& s = state_of(l);
+        s.heapN = std::min<UINT>(n, 2);
+        for (UINT i = 0; i < s.heapN; ++i) s.heaps[i] = h[i];
+    }
+    heapsOriginal(l, n, h);
+}
+void aa_note_copy(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, const D3D12_TEXTURE_COPY_LOCATION* src,
+                  const D3D12_BOX* box, bool fromRoom, bool intoRoom);
 void STDMETHODCALLTYPE gfxUavHook(List* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
     if (!ownCalls && index < 64) state_of(l).gfxUavSet |= 1ull << index;
     gfxUavOriginal(l, index, va);
@@ -3359,6 +3392,7 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
         if (fromRoom && !intoRoom) note_lineage(dst->pResource, src->pResource, 2);
         if (!fromRoom && intoRoom)
             hand_back_from(l, &src->pResource, 1, dst->pResource, D3D12_RESOURCE_STATE_COPY_DEST, false);
+        aa_note_copy(l, dst, x, src, box, fromRoom, intoRoom);
     }
     // Slice 1's freshness: a copy into a room texture's slice 0 (mip 0) writes slice 1 only when made for it below.
     const bool texToTex = !ownCalls && dst && src && dst->pResource && src->pResource &&
@@ -3858,8 +3892,10 @@ void refused_drawn(ID3D12PipelineState* pso, PipeKind k) {
 // Before a draw: the twin when the draw can be doubled (a stereo pass whose bound targets are all rooms, the second
 // draw on, its twin ready; in a doubling list a twin still pending is made or waited for now), else null. The caller
 // doubles it only in a doubling list. `indirect`: an ExecuteIndirect (its draw counted by the caller, after its plan).
-ID3D12PipelineState* before_draw(List*, ListState& s, uint32_t instances, bool indirect = false) {
+void proj_capture(List* l, ListState& s);
+ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool indirect = false) {
     if (ownCalls) return nullptr;
+    if (s.stereo && opts.focusAa) proj_capture(l, s);
     if (!s.stereo) {
         if (s.roomTargets) {
             bump(kPerEyeDraws);
@@ -4919,6 +4955,337 @@ void restore_compute(List* l, const ListState& s) {
             default:
                 break;
         }
+}
+
+// ---- focus_aa's jitter: the eye's projection jitter from the stereo vertex shader's two projections ----
+//
+// dxil::projection_pair finds, per vertex shader, the rows of the projection SV_Position is drawn with and of one the
+// shader doesn't draw with (the game's unjittered position for its vectors). Once a frame, at a stereo draw whose
+// pipeline has such a pair and binds that constant buffer as a root CBV, a dispatch of ours copies those 12 rows (two
+// eyes x two projections x x, y, w) out of the game's buffer by its GPU address into ours, then into our readback
+// buffer (never a Map of the game's upload memory: AMD's write-combined rule). Read frames later (the stamp says it
+// was written), the jitter carried to the frame being recorded by the sequence's period.
+std::mutex projLock;
+std::unordered_map<uint64_t, std::shared_ptr<const dxil::ProjectionPair>> projOfVs;  // by the VS container's hash
+
+uint64_t vs_hash(const std::vector<uint8_t>& b) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint8_t c : b) h = (h ^ c) * 1099511628211ull;
+    return h;
+}
+
+std::shared_ptr<const dxil::ProjectionPair> projection_of(const std::vector<uint8_t>& vs) {
+    const uint64_t key = vs_hash(vs);
+    {
+        std::lock_guard<std::mutex> lock(projLock);
+        if (const auto it = projOfVs.find(key); it != projOfVs.end()) return it->second;
+    }
+    auto p = std::make_shared<dxil::ProjectionPair>(dxil::projection_pair(dxil::disassemble(vs.data(), vs.size())));
+    std::lock_guard<std::mutex> lock(projLock);
+    const auto [it, made] = projOfVs.emplace(key, p);
+    if (made && projOfVs.size() <= 64) {
+        if (p->found)
+            logf(
+                "d3d12 multiview: focus aa: vertex shader %016llx: projections found: SV_Position's rows %d,%d,%d "
+                "(eye 0) %d,%d,%d (eye 1) and %s's %d,%d,%d / %d,%d,%d (x, y, w) in cb space %u register %u (%d "
+                "output(s) matched)",
+                static_cast<unsigned long long>(key), p->rows[0][0][0], p->rows[0][0][1], p->rows[0][0][2],
+                p->rows[1][0][0], p->rows[1][0][1], p->rows[1][0][2], p->otherName.c_str(), p->rows[0][1][0],
+                p->rows[0][1][1], p->rows[0][1][2], p->rows[1][1][0], p->rows[1][1][1], p->rows[1][1][2], p->space,
+                p->reg, p->candidates);
+        else
+            logf("d3d12 multiview: focus aa: vertex shader %016llx: no projection pair: %s",
+                 static_cast<unsigned long long>(key), p->why.c_str());
+    }
+    return it->second;
+}
+
+std::shared_ptr<const dxil::ProjectionPair> proj_of_pipeline(ID3D12PipelineState* p) {
+    if (!p) return nullptr;
+    AcquireSRWLockShared(&twinLock);
+    const auto it = twins.find(p);
+    std::shared_ptr<const dxil::ProjectionPair> r = it != twins.end() ? it->second->proj : nullptr;
+    ReleaseSRWLockShared(&twinLock);
+    return r;
+}
+
+constexpr char kProjCopyCs[] = R"(
+cbuffer G : register(b0) { float4 rows[4096]; };
+cbuffer I : register(b1) { uint4 idx[3]; uint4 stamp; };
+RWByteAddressBuffer o : register(u0);
+[numthreads(16, 1, 1)] void main(uint i : SV_GroupThreadID) {
+    if (i < 12) o.Store4(i * 16, asuint(rows[idx[i >> 2][i & 3]]));
+    else if (i == 12) o.Store4(192, stamp);
+}
+)";
+constexpr uint32_t kProjSlots = 16, kProjBytes = 256, kProjLag = 3;
+
+struct ProjCap {
+    std::mutex setupLock;
+    bool tried = false;
+    std::atomic<bool> ready{false};
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12Resource> buffer, readback;  // default (UAV) and readback, kProjSlots x kProjBytes
+    const uint8_t* mapped = nullptr;          // our readback buffer, mapped for the session (ours, not the game's)
+    std::atomic<uint64_t> lastFrame{0};       // the frame (+1) a copy was recorded for
+    std::atomic<uint64_t> triedFrame{0};      // the frame (+1) the draws below were looked at in
+    std::atomic<uint32_t> tries{0};           // ... draws looked at without a copy
+    uint64_t slotFrame[kProjSlots] = {};      // (under seqLock) the frame each slot holds (+1), 0: none or read
+    std::shared_ptr<const dxil::ProjectionPair> slotPair[kProjSlots];
+    std::mutex seqLock;
+    JitterSequence seq[2];
+    uint64_t logged = 0;  // diagnostic lines written (focus_aa_jitter_log)
+    bool nonZero = false;
+    std::string why = "no frame read yet";  // (under seqLock) why the jitter is 0, when it is
+} proj;
+
+bool proj_setup() {
+    if (proj.ready.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lock(proj.setupLock);
+    if (proj.tried) return proj.ready.load();
+    proj.tried = true;
+    if (!device) return false;
+    Own own;
+    ComPtr<ID3DBlob> code, errors, blob;
+    D3D12_ROOT_PARAMETER p[3] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p[0].Descriptor = {0, 0};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[1].Constants = {1, 0, 16};
+    p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p[2].Descriptor = {0, 0};
+    const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, rb{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                           0,
+                           uint64_t(kProjSlots) * kProjBytes,
+                           1,
+                           1,
+                           1,
+                           DXGI_FORMAT_UNKNOWN,
+                           {1, 0},
+                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    void* m = nullptr;
+    bool ok = SUCCEEDED(D3DCompile(kProjCopyCs, sizeof(kProjCopyCs) - 1, "mv12_proj", nullptr, nullptr, "main",
+                                   "cs_5_0", 0, 0, &code, &errors)) &&
+              SUCCEEDED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) &&
+              SUCCEEDED(rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                     IID_PPV_ARGS(&proj.root)));
+    if (ok) {
+        pd.pRootSignature = proj.root.Get();
+        pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        ok = SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&proj.pso))) &&
+             SUCCEEDED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd,
+                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                       IID_PPV_ARGS(&proj.buffer)));
+    }
+    if (ok) {
+        bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        ok = SUCCEEDED(device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                       nullptr, IID_PPV_ARGS(&proj.readback))) &&
+             SUCCEEDED(proj.readback->Map(0, nullptr, &m));
+    }
+    if (!ok) {
+        logf("d3d12 multiview: focus aa: the projections' copy not made (shader, root signature or buffers): jitter 0");
+        return false;
+    }
+    proj.mapped = static_cast<const uint8_t*>(m);
+    proj.ready.store(true, std::memory_order_release);
+    return true;
+}
+
+// At a stereo draw (once a frame): the projections' rows copied out of the game's constant buffer by address.
+void proj_capture(List* l, ListState& s) {
+    const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
+    uint64_t last = proj.lastFrame.load(std::memory_order_relaxed);
+    if (last == f) return;
+    if (proj.triedFrame.exchange(f, std::memory_order_relaxed) != f) proj.tries.store(0, std::memory_order_relaxed);
+    if (proj.tries.fetch_add(1, std::memory_order_relaxed) > 64) return;  // (a frame's budget of draws looked at)
+    const std::shared_ptr<const dxil::ProjectionPair> pair = proj_of_pipeline(s.gamePso);
+    if (!pair || !pair->found || !s.gfxRoot) return;
+    const std::shared_ptr<const RootShape> shape = shape_of(s.gfxRoot);
+    if (!shape) return;
+    int index = -1;
+    bool viaTable = true;
+    for (size_t i = 0; i < shape->params.size() && i < 64; ++i)
+        if (shape->params[i].rootCbv && shape->params[i].cbvReg == pair->reg &&
+            shape->params[i].cbvSpace == pair->space)
+            index = static_cast<int>(i), viaTable = false;
+    if (index < 0 || !s.gfxCbv[index]) {
+        if (say(kSayFocusAaProj, 2))
+            logf(
+                "d3d12 multiview: focus aa: the projections' constant buffer (space %u register %u) %s: not read "
+                "(jitter 0)",
+                pair->space, pair->reg, viaTable ? "bound through a table" : "not bound yet at this draw");
+        return;
+    }
+    if (!proj.lastFrame.compare_exchange_strong(last, f)) return;  // (another thread took this frame)
+    if (!proj_setup()) return;
+    const uint32_t slot = static_cast<uint32_t>(f % kProjSlots);
+    {
+        std::lock_guard<std::mutex> lock(proj.seqLock);
+        proj.slotFrame[slot] = f;
+        proj.slotPair[slot] = pair;
+    }
+    uint32_t k[16] = {};
+    for (int eye = 0; eye < 2; ++eye)
+        for (int which = 0; which < 2; ++which)
+            for (int c = 0; c < 3; ++c) k[eye * 6 + which * 3 + c] = static_cast<uint32_t>(pair->rows[eye][which][c]);
+    k[12] = static_cast<uint32_t>(f), k[13] = static_cast<uint32_t>(f >> 32), k[14] = 0x51564652u;
+    Own own;
+    l->SetPipelineState(proj.pso.Get());
+    l->SetComputeRootSignature(proj.root.Get());
+    l->SetComputeRootConstantBufferView(0, s.gfxCbv[index]);
+    l->SetComputeRoot32BitConstants(1, 16, k, 0);
+    l->SetComputeRootUnorderedAccessView(2, proj.buffer->GetGPUVirtualAddress() + uint64_t(slot) * kProjBytes);
+    l->Dispatch(1, 1, 1);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Transition = {proj.buffer.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    l->ResourceBarrier(1, &b);
+    l->CopyBufferRegion(proj.readback.Get(), uint64_t(slot) * kProjBytes, proj.buffer.Get(),
+                        uint64_t(slot) * kProjBytes, kProjBytes);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    l->ResourceBarrier(1, &b);
+    restore_compute(l, s);
+    s.boundTwin = nullptr;  // (restore_compute bound the game's pipeline)
+}
+
+// Each frame: the slots written at least kProjLag frames ago read (their stamp checked), the jitter derived per eye.
+void proj_read(const Geometry& g) {
+    if (!proj.ready.load(std::memory_order_acquire) || !proj.mapped || !g.eyeW || !g.eyeH) return;
+    const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
+    std::lock_guard<std::mutex> lock(proj.seqLock);
+    for (uint32_t slot = 0; slot < kProjSlots; ++slot) {
+        const uint64_t f = proj.slotFrame[slot];
+        if (!f || f + kProjLag > now) continue;
+        const uint8_t* p = proj.mapped + uint64_t(slot) * kProjBytes;
+        uint32_t stamp[4];
+        std::memcpy(stamp, p + 192, 16);
+        if ((uint64_t(stamp[1]) << 32 | stamp[0]) != f || stamp[2] != 0x51564652u) {
+            if (f + kProjSlots <= now) proj.slotFrame[slot] = 0;  // (never written: given up)
+            continue;
+        }
+        proj.slotFrame[slot] = 0;
+        proj.slotPair[slot].reset();
+        for (int eye = 0; eye < 2; ++eye) {
+            JitterRows r;
+            for (int which = 0; which < 2; ++which)
+                for (int c = 0; c < 3; ++c)
+                    std::memcpy(which ? r.plain[c] : r.drawn[c], p + (eye * 6 + which * 3 + c) * 16, 16);
+            float px[2], residual = 0;
+            const bool ok = jitter_of(r, static_cast<float>(g.eyeW), static_cast<float>(g.eyeH), px, residual);
+            const bool subPixel = ok && residual < 1e-3f && std::fabs(px[0]) <= 1.0f && std::fabs(px[1]) <= 1.0f;
+            if (subPixel) {
+                proj.seq[eye].add(f, px[0], px[1]);
+                proj.nonZero = proj.nonZero || px[0] != 0 || px[1] != 0;
+            } else {
+                proj.seq[eye].v.clear();
+                proj.why = !ok                 ? "the projections' w rows hold no term"
+                           : residual >= 1e-3f ? "the projections differ by more than a jitter"
+                                               : "the difference is more than a pixel";
+            }
+            if (opts.focusAaJitterLog && proj.logged < 600) {
+                ++proj.logged;
+                logf(
+                    "d3d12 multiview: focus aa: jitter frame %llu eye %d: drawn x %g %g %g %g y %g %g %g %g w %g %g %g "
+                    "%g; plain x %g %g %g %g y %g %g %g %g w %g %g %g %g -> %.4f, %.4f px (residual %.2g)%s",
+                    static_cast<unsigned long long>(f - 1), eye, r.drawn[0][0], r.drawn[0][1], r.drawn[0][2],
+                    r.drawn[0][3], r.drawn[1][0], r.drawn[1][1], r.drawn[1][2], r.drawn[1][3], r.drawn[2][0],
+                    r.drawn[2][1], r.drawn[2][2], r.drawn[2][3], r.plain[0][0], r.plain[0][1], r.plain[0][2],
+                    r.plain[0][3], r.plain[1][0], r.plain[1][1], r.plain[1][2], r.plain[1][3], r.plain[2][0],
+                    r.plain[2][1], r.plain[2][2], r.plain[2][3], px[0], px[1], residual,
+                    subPixel ? "" : " (not a sub-pixel jitter: not used)");
+            }
+        }
+    }
+}
+
+// The jitter (eye pixels) of the frame being recorded for `eye`; false (0, 0) with why.
+bool proj_jitter(int eye, float (&out)[2], std::string& why) {
+    out[0] = out[1] = 0;
+    std::lock_guard<std::mutex> lock(proj.seqLock);
+    if (!proj.nonZero && proj.seq[eye].v.size() >= 16) {
+        why = "the two projections are the same (no jitter drawn)";
+        return false;
+    }
+    if (proj.seq[eye].at(frames.load(std::memory_order_relaxed) + 1, out)) return true;  // (as proj_capture counts)
+    why = proj.seq[eye].v.empty() ? proj.why : "no period in the jitter sequence yet";
+    return false;
+}
+
+// After our own work in the game's list (focus_aa's dispatches): the game's heaps, compute arguments, pipeline and
+// graphics tables put back (D3D12 drops a list's tables when its heaps change).
+void restore_after_ours(List* l, ListState& s) {
+    Own own;
+    if (s.heapN) {
+        ID3D12DescriptorHeap* h[2] = {s.heaps[0], s.heaps[1]};
+        l->SetDescriptorHeaps(s.heapN, h);
+    }
+    restore_compute(l, s);
+    for (UINT i = 0; i < 64; ++i)
+        if (s.gfxTables[i]) l->SetGraphicsRootDescriptorTable(i, {s.gfxTables[i]});
+    s.boundTwin = nullptr;
+}
+
+// The upscaler inputs a list copies out of room textures for an eye (colour, depth, vectors by format), and the
+// copy of its output back into a room texture: focus_aa there (the mod's SqvfrD3D12MultiViewStart::focusAa).
+int aa_input_kind(DXGI_FORMAT f) {
+    switch (format_family(f)) {
+        case DXGI_FORMAT_R32_TYPELESS:
+            return 1;
+        case DXGI_FORMAT_R16G16_TYPELESS:
+            return 2;
+        default:
+            break;
+    }
+    switch (f) {
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_D32_FLOAT:
+            return 1;
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R32G32_FLOAT:
+            return 2;
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+            return 0;
+        default:
+            return -1;
+    }
+}
+void aa_note_copy(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, const D3D12_TEXTURE_COPY_LOCATION*,
+                  const D3D12_BOX* box, bool fromRoom, bool intoRoom) {
+    if (!opts.focusAa || !(opts.focusAaFlags & kFocusAaAuto)) return;
+    Geometry g;
+    if (!geometry_now(g) || !g.eyeW) return;
+    ListState& s = state_of(l);
+    if (fromRoom && !intoRoom) {
+        const int eye = box && box->left >= g.eyeW ? 1 : 0;
+        const int kind = aa_input_kind(real_desc(dst->pResource).Format);
+        if (kind >= 0 && !s.aaIn[eye][kind]) s.aaIn[eye][kind] = dst->pResource;
+        return;
+    }
+    if (!fromRoom && intoRoom) {
+        const int eye = x >= g.eyeW ? 1 : 0;
+        ID3D12Resource* const* in = s.aaIn[eye];
+        if (!in[0] || !in[1] || !in[2]) return;
+        FocusAaInputs a;
+        a.list = l;
+        a.eye = eye;
+        a.colour = in[0], a.depth = in[1], a.motion = in[2];
+        a.gameOutput = dst->pResource;  // (a room texture: handed back into its slice 1 now)
+        a.flags = opts.focusAaFlags & (kFocusAaHdr | kFocusAaDepthInverted);
+        std::string why;
+        if (!proj_jitter(eye, a.jitter, why) && say(kSayFocusAaJitter, 4))
+            logf("d3d12 multiview: focus aa: focus view %d gets jitter 0: %s", eye, why.c_str());
+        focus_aa(a);
+        restore_after_ours(l, s);
+        s.aaIn[eye][0] = s.aaIn[eye][1] = s.aaIn[eye][2] = nullptr;
+    }
 }
 
 // A state this list's barriers left a subresource in (UINT_MAX: all of it): false when they never named it.
@@ -7572,6 +7939,9 @@ bool early(const Options& o) {
             vtable_hook(list, simqvfr_slot_Dispatch(), &dispatchHook, &dispatchOriginal) &&
             vtable_hook(list, simqvfr_slot_SetGraphicsRootDescriptorTable(), &gfxTableHook, &gfxTableOriginal) &&
             vtable_hook(list, simqvfr_slot_SetGraphicsRootUnorderedAccessView(), &gfxUavHook, &gfxUavOriginal) &&
+            (!opts.focusAa ||
+             (vtable_hook(list, simqvfr_slot_SetGraphicsRootConstantBufferView(), &gfxCbvHook, &gfxCbvOriginal) &&
+              vtable_hook(list, simqvfr_slot_SetDescriptorHeaps(), &heapsHook, &heapsOriginal))) &&
             vtable_hook(dev, simqvfr_slot_CreateConstantBufferView(), &cbvHook, &cbvOriginal) &&
             vtable_hook(dev, simqvfr_slot_CreateDescriptorHeap(), &heapHook, &heapOriginal) &&
             (!(opts.stages & kStagePost) ||
@@ -8147,6 +8517,7 @@ void vram_frame() {
 }
 
 void frame(const Geometry& g) {
+    if (opts.focusAa) proj_read(g);
     const uint64_t n = frames.fetch_add(1) + 1;
     if (n == 1) {
         size_t queued;

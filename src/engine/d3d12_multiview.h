@@ -87,12 +87,16 @@ struct Options {
     bool heapTail = true;
     bool heapGetDesc = true;
     bool executeHook = true;
-    bool roomsExtra = false;
+    bool roomsExtra = false;  // (instance doubling draws only into render targets and depth: those rooms suffice)
     // The focus views' temporal AA (focus_aa, [experiment] focus_aa: off unless 1; it turns the upscaler inputs'
     // tracing of stage 3 on): a box move over focus_aa_jump_percent of the focus view's size resets FSR's history.
     bool focusAa = false;
-    uint32_t focusAaJumpPercent =
-        25;  // (instance doubling draws only into render targets and depth: those rooms suffice)
+    uint32_t focusAaJumpPercent = 25;
+    // The mod's SqvfrD3D12MultiViewStart::focusAa (kFocusAa*): kFocusAaAuto, the core calls focus_aa itself where the
+    // game copies its upscaler's output back into a room texture; focus_aa_jitter_log=1: the projections' rows and the
+    // jitter derived logged for the first 300 frames.
+    int32_t focusAaFlags = 0;
+    bool focusAaJitterLog = false;
     bool sliceCopies = true;
     // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): a room's second slice or a
     // texture of ours (veils, probes, hand-backs, depth stages, the debug images, the heap tail) is made only while the
@@ -207,7 +211,7 @@ int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput,
                     D3D12_RESOURCE_STATES oursState);
 // The focus view `eye` of the game's temporal-AA inputs anti-aliased by FSR at 1x and handed back (as focus_hand_back:
 // 1 now, 2 pending, 0 not: logged). On `list` the core sets its own heaps, compute root signature and pipeline.
-enum : int32_t { kFocusAaHdr = 1, kFocusAaDepthInverted = 2, kFocusAaReset = 4 };
+enum : int32_t { kFocusAaHdr = 1, kFocusAaDepthInverted = 2, kFocusAaReset = 4, kFocusAaAuto = 8 };
 struct FocusAaInputs {
     ID3D12GraphicsCommandList* list = nullptr;
     int eye = 0;

@@ -443,6 +443,11 @@ public:
             start.stages = (read_uint(ini, L"ace_multiview_post", 1) ? SQVFR_MV12_STAGE_POST : 0u) |
                            (read_uint(ini, L"ace_multiview_per_eye", 1) ? SQVFR_MV12_STAGE_PER_EYE : 0u) |
                            (read_uint(ini, L"ace_multiview_dlss", 1) ? SQVFR_MV12_STAGE_DLSS : 0u);
+            // The focus views' temporal AA by the core ([experiment] focus_aa=1): where ACE copies its DLSS output for
+            // an eye back into its room, from the inputs it copied out (HDR, depth 1 near: ACE's DLSS flags), the jitter
+            // read from its stereo shaders' two projections. No NGX hook of ours then (ACE's own NGX runs untouched).
+            const bool focusAa = read_uint(ini, L"focus_aa", 0) != 0;
+            if (focusAa) start.focusAa = SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED;
             if (!t) {
                 simqvfr::log_line(
                     "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");
@@ -454,8 +459,13 @@ public:
                 mv.table = t;
                 mv.debug = start.debugImage != 0;
                 mv.post = (start.stages & SQVFR_MV12_STAGE_POST) != 0;
-                if ((start.stages & SQVFR_MV12_STAGE_DLSS) && mv.post &&
-                    reaches(t, &SqvfrD3D12MultiView::focus_hand_back)) {
+                if (focusAa) {
+                    simqvfr::logf(
+                        "ace multiview: focus aa: on (focus_aa=1): the core anti-aliases each focus view (FSR) where "
+                        "ACE copies its DLSS output back into its room; our NGX stage off (no NGX hook of ours)%s",
+                        reaches(t, &SqvfrD3D12MultiView::focus_aa) ? "" : "; this core has no focus_aa: nothing done");
+                } else if ((start.stages & SQVFR_MV12_STAGE_DLSS) && mv.post &&
+                           reaches(t, &SqvfrD3D12MultiView::focus_hand_back)) {
                     fd.on = true;
                     fd.jitterMode = read_uint(ini, L"ace_multiview_dlss_jitter", 0) ? 1 : 0;
                     fd.drawnX =
@@ -548,6 +558,9 @@ public:
         // Frame generation (the core's): ACE's own DLSS vectors and depth copied after each of its evaluations
         // (focus_ngx set_framegen_copies), with or without the focus views' DLSS; NGX's exports detoured for it.
         if (s.mode == 3 && simqvfr::framegen_wanted(ini)) {
+            if (read_uint(ini, L"focus_aa", 0))
+                simqvfr::log_line(
+                    "ace multiview: focus aa: frame generation is on too: its NGX hooks are in (focus_aa adds none)");
             ace::set_framegen_ini(ini);
             simqvfr::focus_ngx::set_framegen_copies(true);
             simqvfr::log_line("ace framegen: frame generation asked for: ACE's DLSS vectors and depth copied after each of "

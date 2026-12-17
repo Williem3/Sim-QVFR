@@ -518,6 +518,12 @@ typedef struct SqvfrD3D12MultiViewStart {
      * eye) made again into that eye's focus view by per-eye twins. DLSS: the mod upscales the focus views itself
      * (focus_source, focus_hand_back, SqvfrD3D12MultiViewFrame::focusShift); needs POST. */
     uint32_t stages;
+    /* Appended to ABI 1 (2026-12-17): SQVFR_FOCUS_AA_AUTO, the core anti-aliases each focus view itself (focus_aa) where
+     * the game copies its upscaler's output for an eye back into a room texture, from the inputs that list copied out
+     * of room textures for that eye, with these flags (SQVFR_FOCUS_AA_HDR, _DEPTH_INVERTED) and the jitter read from
+     * the stereo vertex shader's two projections; only with the player's [experiment] focus_aa=1. 0 (and a mod built
+     * before it): none. */
+    int32_t focusAa;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 
@@ -575,7 +581,8 @@ typedef struct SqvfrFocusAaInputs {
 enum {
     SQVFR_FOCUS_AA_HDR = 1,            /* linear HDR colour (FSR's own exposure); else 0..1 */
     SQVFR_FOCUS_AA_DEPTH_INVERTED = 2, /* 1 near, 0 far */
-    SQVFR_FOCUS_AA_RESET = 4           /* the game dropped its own history this frame (a cut) */
+    SQVFR_FOCUS_AA_RESET = 4,          /* the game dropped its own history this frame (a cut) */
+    SQVFR_FOCUS_AA_AUTO = 8            /* SqvfrD3D12MultiViewStart::focusAa: the core triggers it itself */
 };
 
 typedef struct SqvfrD3D12MultiView {

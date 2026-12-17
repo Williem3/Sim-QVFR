@@ -108,6 +108,21 @@ struct IrEdit {
 };
 IrEdit transform_ir(const std::string& ir, const Options& options, const std::string& linkedVsIr = {});
 
+// Where a vertex shader keeps the projection it draws with (SV_Position's) and one it doesn't: another output that shares
+// every constant row of SV_Position but the last matrix's (a game's unjittered position for its motion vectors, beside
+// the jittered one it draws). Their difference is the projection's jitter. Found by structure (rows read from one
+// constant buffer, one row per eye and component), not by any game's offsets.
+struct ProjectionPair {
+    bool found = false;
+    uint32_t space = 0, reg = 0;  // the constant buffer both are in
+    int rows[2][2][3] = {};       // [eye][0: SV_Position's, 1: the other's][x, y, w]: rows (eye 0 the lower rows)
+    int other = -1;               // the other output's signature id, and name
+    std::string otherName;
+    int candidates = 0;  // outputs that matched (the fewest differing rows taken)
+    std::string why;     // not found
+};
+ProjectionPair projection_pair(const std::string& ir);
+
 // dxcompiler.dll (and dxil.dll beside it), loaded once: from `folder` when given, else SIM_QVFR_DXC_DIR, else the core's
 // own folder (a shipped copy), else the newest Windows SDK's bin\<version>\x64 (developer PCs).
 struct DxcStatus {

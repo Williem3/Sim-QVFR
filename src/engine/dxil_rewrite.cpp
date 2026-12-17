@@ -14,7 +14,10 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <iterator>
 #include <optional>
+#include <set>
+#include <tuple>
 
 #include "log.h"
 
@@ -376,8 +379,9 @@ bool add_remap_cbuffer(Module& m, Entry& e, const Options& o, int& rangeId, std:
         }
         for (const std::string& list : lists.ops) {  // our space must be free
             const int l = ref_of(list);
-            if (l < 0) continue;
-            for (const std::string& r : m.node(l)->ops) {
+            const auto node = l >= 0 ? m.node(l) : std::nullopt;  // (held: a temporary's ops would dangle)
+            if (!node) continue;
+            for (const std::string& r : node->ops) {
                 const auto t = m.node(ref_of(r));
                 if (t && t->ops.size() > 3 && int_of(t->ops[3]).value_or(-1) == o.space) {
                     error = "register space " + std::to_string(o.space) + " is already used";
@@ -736,6 +740,187 @@ bool check_valver(Module& m, const Options& o, std::string& notes, std::string& 
 }  // namespace
 
 // ---- the transforms on IR text ----
+
+// ---- the projection pair: where a stereo vertex shader keeps the projection it draws with and one it doesn't ----
+
+ProjectionPair projection_pair(const std::string& ir) {
+    ProjectionPair out;
+    Module m;
+    m.load(ir);
+    Entry e;
+    std::string error;
+    if (!read_entry(m, e, error)) {
+        out.why = error;
+        return out;
+    }
+    if (e.stage != "vs") {
+        out.why = "not a vertex shader";
+        return out;
+    }
+    const Element* pos = find_kind(e.out, kKindPosition);
+    if (!pos) {
+        out.why = "no SV_Position";
+        return out;
+    }
+    // Constant buffers by range id: (space, lower bound).
+    std::map<long long, std::pair<long long, long long>> cbRange;
+    if (const int res = ref_of(e.entry.ops[3]); res >= 0)
+        if (const auto lists = m.node(res); lists && lists->ops.size() == 4)
+            if (const auto cbs = m.node(ref_of(lists->ops[2])))  // (held: its ops are walked below)
+                for (const std::string& r : cbs->ops)
+                    if (const auto t = m.node(ref_of(r)); t && t->ops.size() > 4)
+                        cbRange[int_of(t->ops[0]).value_or(-1)] = {int_of(t->ops[3]).value_or(0),
+                                                                   int_of(t->ops[4]).value_or(0)};
+    // The body: each value's defining line; handles to their constant buffer (space, register); constant-row loads.
+    using Row = std::tuple<long long, long long, long long>;  // space, register, row
+    std::map<std::string, std::string> defs;
+    std::map<std::string, std::pair<long long, long long>> cbOf;
+    std::map<std::string, Row> loadOf;
+    std::map<std::pair<int, int>, std::vector<std::string>> stores;  // (signature id, column) -> values stored
+    for (const std::string& raw : m.lines) {
+        const std::string l = trim(raw);
+        if (l.empty() || l[0] == ';' || l[0] == '!') continue;
+        std::string lhs;
+        if (l[0] == '%') {
+            const size_t eq = l.find(" = ");
+            if (eq == std::string::npos) continue;
+            lhs = l.substr(0, eq);
+            defs[lhs] = l.substr(eq + 3);
+        }
+        if (const auto c = parse_call(l, "dx.op.createHandle(")) {
+            if (c->args.size() >= 4 && int_of(c->args[1]).value_or(-1) == 2) {
+                const auto it = cbRange.find(int_of(c->args[2]).value_or(-1));
+                if (it != cbRange.end()) cbOf[lhs] = {it->second.first, int_of(c->args[3]).value_or(it->second.second)};
+            }
+        } else if (const auto b = parse_call(l, "dx.op.createHandleFromBinding(")) {
+            if (b->args.size() >= 2) {
+                const size_t open = b->args[1].find('{'), close = b->args[1].rfind('}');
+                if (open != std::string::npos && close != std::string::npos) {
+                    const auto f = split_top(b->args[1].substr(open + 1, close - open - 1));
+                    if (f.size() == 4 && int_of(f[3]).value_or(-1) == 2)  // (the index: the register itself)
+                        cbOf[lhs] = {int_of(f[2]).value_or(0), int_of(b->args[2]).value_or(int_of(f[0]).value_or(0))};
+                }
+            }
+        } else if (const auto a = parse_call(l, "dx.op.annotateHandle(")) {
+            if (a->args.size() >= 2)
+                if (const auto it = cbOf.find(value_of(a->args[1])); it != cbOf.end()) cbOf[lhs] = it->second;
+        } else if (const auto ld = parse_call(l, "dx.op.cbufferLoadLegacy.f32(")) {
+            if (ld->args.size() >= 3) {
+                const auto it = cbOf.find(value_of(ld->args[1]));
+                const auto row = int_of(ld->args[2]);
+                if (it != cbOf.end() && row) loadOf[lhs] = {it->second.first, it->second.second, *row};
+            }
+        } else if (const auto st = parse_call(l, "dx.op.storeOutput.f32(")) {
+            if (st->args.size() >= 5)
+                stores[{static_cast<int>(int_of(st->args[1]).value_or(-1)),
+                        static_cast<int>(int_of(st->args[3]).value_or(-1))}]
+                    .push_back(value_of(st->args[4]));
+        }
+    }
+    // The constant rows each value is made from (memoised; iterative: a long chain of operations is common; a loop's
+    // phi meets a value still being walked: that edge is left out).
+    std::map<std::string, std::set<Row>> memo;
+    std::set<std::string> walking;
+    auto uses_of = [&](const std::string& v) {
+        std::vector<std::string> uses;
+        const auto d = defs.find(v);
+        if (d == defs.end()) return uses;
+        const std::string& rhs = d->second;
+        for (size_t i = 0; i < rhs.size(); ++i) {
+            if (rhs[i] != '%') continue;
+            size_t j = i + 1;
+            while (j < rhs.size() &&
+                   (std::isalnum(static_cast<unsigned char>(rhs[j])) || rhs[j] == '.' || rhs[j] == '_'))
+                ++j;
+            const std::string u = rhs.substr(i, j - i);
+            if (u != v && defs.count(u)) uses.push_back(u);
+            i = j - 1;
+        }
+        return uses;
+    };
+    auto rows_of = [&](const std::string& root) -> const std::set<Row>& {
+        std::vector<std::pair<std::string, bool>> stack{{root, false}};
+        while (!stack.empty()) {
+            const auto [v, expanded] = stack.back();
+            stack.pop_back();
+            if (!expanded) {
+                if (memo.count(v) || walking.count(v)) continue;
+                walking.insert(v);
+                stack.push_back({v, true});
+                for (const std::string& u : uses_of(v))
+                    if (!memo.count(u) && !walking.count(u)) stack.push_back({u, false});
+                continue;
+            }
+            std::set<Row> s;
+            if (const auto lo = loadOf.find(v); lo != loadOf.end()) s.insert(lo->second);
+            for (const std::string& u : uses_of(v))
+                if (const auto it = memo.find(u); it != memo.end()) s.insert(it->second.begin(), it->second.end());
+            walking.erase(v);
+            memo[v] = std::move(s);
+        }
+        return memo[root];
+    };
+    auto component_rows = [&](int id, int col, std::set<Row>& s) {
+        const auto it = stores.find({id, col});
+        if (it == stores.end()) return false;
+        for (const std::string& v : it->second) {
+            const auto& r = rows_of(v);
+            s.insert(r.begin(), r.end());
+        }
+        return true;
+    };
+    std::set<Row> p[3];
+    const int kCols[3] = {0, 1, 3};
+    for (int c = 0; c < 3; ++c)
+        if (!component_rows(pos->id, kCols[c], p[c])) {
+            out.why = "SV_Position's x, y or w isn't stored";
+            return out;
+        }
+    int candidates = 0;
+    size_t best = SIZE_MAX;
+    for (const Element& o : e.out) {
+        if (o.id == pos->id || o.cols < 4) continue;
+        std::set<Row> q[3];
+        bool ok = true;
+        for (int c = 0; c < 3 && ok; ++c) ok = component_rows(o.id, kCols[c], q[c]);
+        if (!ok) continue;
+        // Every matrix shared but the last: per component the rows only SV_Position reads and the rows only the
+        // other reads are one per eye (1 or 2 rows) in the same constant buffer, and they share others (the view).
+        size_t n = 0, diff = 0;
+        std::vector<Row> dp[3], dq[3];
+        for (int c = 0; c < 3 && ok; ++c) {
+            std::set_difference(p[c].begin(), p[c].end(), q[c].begin(), q[c].end(), std::back_inserter(dp[c]));
+            std::set_difference(q[c].begin(), q[c].end(), p[c].begin(), p[c].end(), std::back_inserter(dq[c]));
+            std::vector<Row> shared;
+            std::set_intersection(p[c].begin(), p[c].end(), q[c].begin(), q[c].end(), std::back_inserter(shared));
+            if (c == 0) n = dp[c].size();
+            ok = !shared.empty() && (n == 1 || n == 2) && dp[c].size() == n && dq[c].size() == n;
+            diff += dp[c].size() + dq[c].size();
+        }
+        if (!ok) continue;
+        const long long space = std::get<0>(dp[0][0]), reg = std::get<1>(dp[0][0]);
+        for (int c = 0; c < 3 && ok; ++c)
+            for (const std::vector<Row>* d : {&dp[c], &dq[c]})
+                for (const Row& r : *d) ok = ok && std::get<0>(r) == space && std::get<1>(r) == reg;
+        if (!ok) continue;
+        ++candidates;
+        if (diff >= best) continue;
+        best = diff;
+        out.found = true;
+        out.space = static_cast<uint32_t>(space);
+        out.reg = static_cast<uint32_t>(reg);
+        out.other = o.id;
+        out.otherName = o.name;
+        for (int c = 0; c < 3; ++c)  // (sorted: eye 0 the lower row; one row each: both eyes the same)
+            for (int eye = 0; eye < 2; ++eye) {
+                out.rows[eye][0][c] = static_cast<int>(std::get<2>(dp[c][n == 2 ? eye : 0]));
+                out.rows[eye][1][c] = static_cast<int>(std::get<2>(dq[c][n == 2 ? eye : 0]));
+            }
+    }
+    out.candidates = candidates;
+    if (!out.found) out.why = "no output shares SV_Position's matrices but the last";
+    return out;
+}
 
 IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& linkedVsIr) {
     IrEdit r;

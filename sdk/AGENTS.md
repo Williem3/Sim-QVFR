@@ -465,6 +465,18 @@ pass and switches them in. What each side does:
   E history reset: <why> (box moved X,Y focus px ...)`, `focus aa: focus view E not anti-aliased: <why>`, `focus aa:
   off for the session: <why>`, `focus aa: last second ...` (`SQVFR_MV12_FOCUS_AA`, `_FOCUS_AA_RESETS`), and
   `fsr: D3D12-direct on the game's device ...`.
+  **Without a call of yours** (`SqvfrD3D12MultiViewStart.focusAa`, appended 2026-12-17): set it to
+  `SQVFR_FOCUS_AA_AUTO` plus your game's `_HDR` / `_DEPTH_INVERTED` and the core calls `focus_aa` itself where the
+  game copies its upscaler's output for an eye back into a room texture (the colour, depth and vector textures that
+  list copied out of room textures for that eye, by format, are the inputs; the game's own state put back after).
+  The jitter: the core finds, in each stereo vertex shader, the projection SV_Position is drawn with and another
+  output that shares every matrix but the last (a game's unjittered position for its vectors); once a frame its
+  dispatch copies those rows out of the game's constant buffer (a root CBV, by GPU address) into a readback buffer of
+  its own, reads them three frames later and carries the jitter to the frame recorded by the sequence's period.
+  Nothing of the game's memory is mapped. No pair, a table-bound buffer, a difference of 0 or more than a pixel: jitter
+  0 and a line. Lines: `focus aa: vertex shader H: projections found: ... / no projection pair: <why>` (once per
+  shader), `focus aa: focus view E gets jitter 0: <why>`, `focus aa: the projections' constant buffer ... not read`;
+  `[experiment] focus_aa_jitter_log=1` logs both projections' rows and the jitter derived for the first 300 frames.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel

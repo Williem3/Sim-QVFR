@@ -29,6 +29,7 @@
 
 #include "engine/d3d12_multiview.h"
 #include "engine/dxil_rewrite.h"
+#include "engine/fsr_upscale.h"
 #include "log.h"
 #include "quad/focus_images.h"
 #include "quad/focus_turn.h"
@@ -1201,6 +1202,201 @@ void focus_aa_mv_checks() {
         "d3d12 multiview gate focus aa vectors control: the box's move left out, %d of %u values differ -> %s\n",
         wrongControl, 2 * W * H, wrongControl == static_cast<int>(2 * W * H) ? "FAIL as it must" : "CHECK");
     check(wrongControl == static_cast<int>(2 * W * H), "focus aa: the control (no box move) differs in every value");
+}
+
+// ---- focus_aa's jitter: from the two projections' rows, carried forward by the sequence's period ----
+
+void focus_aa_jitter_checks() {
+    // A projection (x, y, w rows; w = z_view), the drawn one with a jitter of 0.25, -0.375 eye px at 2000 x 1600.
+    mv::JitterRows r{};
+    const float px[2] = {0.25f, -0.375f}, eyeW = 2000, eyeH = 1600;
+    const float jx = px[0] * 2 / eyeW, jy = -px[1] * 2 / eyeH;  // NDC
+    const float plain[3][4] = {{1.2f, 0, 0.1f, 0}, {0, 1.5f, -0.05f, 0}, {0, 0, 1, 0}};
+    std::memcpy(r.plain, plain, sizeof(plain));
+    std::memcpy(r.drawn, plain, sizeof(plain));
+    for (int i = 0; i < 4; ++i) r.drawn[0][i] += jx * plain[2][i], r.drawn[1][i] += jy * plain[2][i];
+    float got[2], residual = 1;
+    const bool ok = mv::jitter_of(r, eyeW, eyeH, got, residual);
+    const bool pass = ok && std::fabs(got[0] - px[0]) < 1e-4f && std::fabs(got[1] - px[1]) < 1e-4f && residual < 1e-5f;
+    std::printf(
+        "d3d12 multiview gate focus aa jitter: drawn - plain rows -> %.4f, %.4f px (wanted 0.25, -0.375), "
+        "residual %.2g -> %s\n",
+        got[0], got[1], residual, pass ? "PASS" : "CHECK");
+    check(pass, "focus aa: the jitter from the projections' rows, in eye pixels (x right, y down)");
+    // The control: the rows differ by more than a jitter (a rotation): the residual says so.
+    mv::JitterRows bent = r;
+    bent.drawn[0][1] += 0.2f;
+    float g2[2], res2 = 0;
+    mv::jitter_of(bent, eyeW, eyeH, g2, res2);
+    std::printf(
+        "d3d12 multiview gate focus aa jitter control: projections that differ by more than a jitter, "
+        "residual %.2g -> %s\n",
+        res2, res2 > 1e-3f ? "FAIL as it must" : "CHECK (taken for a jitter)");
+    check(res2 > 1e-3f, "focus aa: projections that differ by more than a jitter aren't taken for one");
+    // The sequence: an 8-phase Halton read 3 frames late, carried to the frame being recorded.
+    mv::JitterSequence seq;
+    float h[8][2];
+    for (int i = 0; i < 8; ++i) mv::own_jitter(static_cast<uint64_t>(i + 1), h[i]);
+    for (uint64_t f = 100; f < 120; ++f) seq.add(f, h[f % 8][0], h[f % 8][1]);
+    int wrong = 0;
+    for (uint64_t f = 120; f < 124; ++f) {
+        float out[2];
+        wrong += !seq.at(f, out) || out[0] != h[f % 8][0] || out[1] != h[f % 8][1] ? 1 : 0;
+    }
+    float known[2];
+    const bool inside = seq.at(105, known) && known[0] == h[105 % 8][0];
+    mv::JitterSequence gap = seq;
+    gap.add(200, 0.1f, 0.1f);  // (a gap: the sequence starts again)
+    float none[2];
+    const bool reset = gap.v.size() == 1 && !gap.at(205, none);
+    std::printf(
+        "d3d12 multiview gate focus aa jitter sequence: period %zu, 4 frames ahead wrong=%d, a past frame %s, "
+        "a gap restarts it %s -> %s\n",
+        seq.period(), wrong, inside ? "read" : "missed", reset ? "yes" : "no",
+        seq.period() == 8 && !wrong && inside && reset ? "PASS" : "CHECK");
+    check(seq.period() == 8 && !wrong && inside && reset,
+          "focus aa: the jitter sequence carried forward by its period; a gap restarts it");
+}
+
+// FSR's D3D12-direct entry once on synthetic inputs (a hardware adapter, else WARP): the output not all zero. Skipped
+// (a note) when this build has no FSR SDK or AMD's DLLs aren't in SIM_QVFR_FFX_DLL_DIR (or beside the test).
+void fsr_smoke_checks() {
+    if (!simqvfr::fsr::built_in()) {
+        std::puts("note fsr smoke: this build has no FSR SDK (FFX_SDK_DIR unset): skipped");
+        return;
+    }
+    wchar_t dir[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"SIM_QVFR_FFX_DLL_DIR", dir, MAX_PATH);
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<ID3D12Device> dev;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return;
+    ComPtr<IDXGIAdapter1> a;
+    for (UINT i = 0; factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i, a.Reset()) {
+        DXGI_ADAPTER_DESC1 d{};
+        a->GetDesc1(&d);
+        if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+            SUCCEEDED(D3D12CreateDevice(a.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev))))
+            break;
+    }
+    if (!dev) {
+        ComPtr<IDXGIAdapter> warp;
+        factory->EnumWarpAdapter(IID_PPV_ARGS(&warp));
+        D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
+    }
+    std::string why;
+    if (!dev || !simqvfr::fsr::start12(dev.Get(), dir, simqvfr::fsr::Provider::Newest, why)) {
+        std::printf("note fsr smoke: FSR not started (%s): skipped\n", why.c_str());
+        return;
+    }
+    constexpr UINT W = 64, H = 64;
+    unsigned result = 0;
+    simqvfr::fsr::View12* v = simqvfr::fsr::create12(dev.Get(), W, H, W, H, true, true, result);
+    check(v != nullptr, "fsr smoke: a D3D12-direct context on our device");
+    if (!v) {
+        std::printf("note fsr smoke: create12 result 0x%08x\n", result);
+        return;
+    }
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD}, rb{D3D12_HEAP_TYPE_READBACK};
+    auto tex = [&](DXGI_FORMAT f, bool uav, D3D12_RESOURCE_STATES st) {
+        const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                    0,
+                                    W,
+                                    H,
+                                    1,
+                                    1,
+                                    f,
+                                    {1, 0},
+                                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                    uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> r;
+        dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&r));
+        return r;
+    };
+    auto buf = [&](const D3D12_HEAP_PROPERTIES& hp, UINT64 n, D3D12_RESOURCE_STATES st) {
+        const D3D12_RESOURCE_DESC d{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0, n, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> r;
+        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&r));
+        return r;
+    };
+    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ComPtr<ID3D12Resource> colour = tex(DXGI_FORMAT_R16G16B16A16_FLOAT, false, D3D12_RESOURCE_STATE_COPY_DEST),
+                           depth = tex(DXGI_FORMAT_R32_FLOAT, false, D3D12_RESOURCE_STATE_COPY_DEST),
+                           vectors = tex(DXGI_FORMAT_R16G16_FLOAT, false, D3D12_RESOURCE_STATE_COPY_DEST),
+                           output = tex(DXGI_FORMAT_R16G16B16A16_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    constexpr UINT kPitch = W * 8;  // (512: aligned)
+    ComPtr<ID3D12Resource> upload = buf(up, kPitch * H * 3, D3D12_RESOURCE_STATE_GENERIC_READ),
+                           back = buf(rb, kPitch * H, D3D12_RESOURCE_STATE_COPY_DEST);
+    uint8_t* p = nullptr;
+    upload->Map(0, nullptr, reinterpret_cast<void**>(&p));
+    const uint16_t halfHalf = 0x3800;                                           // 0.5
+    for (UINT i = 0; i < W * H * 4; ++i) std::memcpy(p + i * 2, &halfHalf, 2);  // colour 0.5
+    const float d5 = 0.5f;
+    for (UINT i = 0; i < W * H; ++i) std::memcpy(p + kPitch * H + i * 4, &d5, 4);  // depth 0.5
+    std::memset(p + 2 * kPitch * H, 0, kPitch * H);                                // vectors 0
+    upload->Unmap(0, nullptr);
+    ComPtr<ID3D12CommandQueue> q;
+    ComPtr<ID3D12CommandAllocator> al;
+    ComPtr<ID3D12GraphicsCommandList> l;
+    const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q));
+    dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al));
+    dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al.Get(), nullptr, IID_PPV_ARGS(&l));
+    auto put = [&](ID3D12Resource* t, DXGI_FORMAT f, UINT bpp, UINT64 at) {
+        D3D12_TEXTURE_COPY_LOCATION dst{t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            src{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        src.PlacedFootprint = {at, {f, W, H, 1, std::max<UINT>(W * bpp, 256)}};
+        l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    };
+    put(colour.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 0);
+    put(depth.Get(), DXGI_FORMAT_R32_FLOAT, 4, kPitch * H);
+    put(vectors.Get(), DXGI_FORMAT_R16G16_FLOAT, 4, 2 * kPitch * H);
+    D3D12_RESOURCE_BARRIER b[3] = {};
+    b[0].Transition = {colour.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, read};
+    b[1].Transition = {depth.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, read};
+    b[2].Transition = {vectors.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, read};
+    l->ResourceBarrier(3, b);
+    simqvfr::fsr::Evaluation e;
+    e.width = W, e.height = H, e.reset = true;
+    simqvfr::fsr::Resources12 r;
+    r.colour = colour.Get(), r.depth = depth.Get(), r.vectors = vectors.Get(), r.output = output.Get();
+    const bool evaluated = simqvfr::fsr::evaluate12(l.Get(), v, r, e, result);
+    b[0].Transition = {output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    l->ResourceBarrier(1, b);
+    D3D12_TEXTURE_COPY_LOCATION to{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+        from{output.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    to.PlacedFootprint = {0, {DXGI_FORMAT_R16G16B16A16_FLOAT, W, H, 1, kPitch}};
+    l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    l->Close();
+    ID3D12CommandList* lists[] = {l.Get()};
+    q->ExecuteCommandLists(1, lists);
+    ComPtr<ID3D12Fence> f;
+    dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f));
+    q->Signal(f.Get(), 1);
+    const HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    f->SetEventOnCompletion(1, ev);
+    const bool done = WaitForSingleObject(ev, 30000) == WAIT_OBJECT_0;
+    CloseHandle(ev);
+    int nonZero = 0;
+    if (done) {
+        back->Map(0, nullptr, reinterpret_cast<void**>(&p));
+        for (UINT i = 0; i < W * H * 4; ++i) {
+            uint16_t hv;
+            std::memcpy(&hv, p + i * 2, 2);
+            nonZero += (hv & 0x7fff) ? 1 : 0;
+        }
+        back->Unmap(0, nullptr);
+    }
+    const bool pass = evaluated && done && dev->GetDeviceRemovedReason() == S_OK && nonZero > 0;
+    std::printf(
+        "d3d12 multiview gate fsr smoke: FSR %s on %s, evaluate12 %s (0x%08x), output %d of %u values not "
+        "zero -> %s\n",
+        simqvfr::fsr::provider_in_use().c_str(), dir[0] ? "the DLLs of SIM_QVFR_FFX_DLL_DIR" : "the DLLs found",
+        evaluated ? "ok" : "failed", result, nonZero, W * H * 4, pass ? "PASS" : "CHECK");
+    check(pass, "fsr smoke: one D3D12-direct evaluation on synthetic inputs writes the output");
+    simqvfr::fsr::release12(v, 0);
+    simqvfr::fsr::collect12(simqvfr::fsr::kRetireFrames12);
 }
 
 // ---- end to end on WARP ----
@@ -5094,6 +5290,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     doubling_logic_checks();
     focus_aa_logic_checks();
     focus_aa_mv_checks();
+    focus_aa_jitter_checks();
+    fsr_smoke_checks();
     placement_checks();
     root_checks();
     if (!dxil::dxc_load().compiler) {

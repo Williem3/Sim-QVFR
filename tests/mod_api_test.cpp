@@ -3267,6 +3267,17 @@ void d3d12_multiview_append() {
               readCut.frameMs == 0.0f,
           "focus aa inputs: read as far as their size (cut before flags: no flags, the defaults after); a NaN or "
           "negative value its default; flags the core doesn't know dropped");
+    // SqvfrD3D12MultiViewStart::focusAa (appended 2026-12-17) after stages: a start cut before it (every mod built
+    // before it) asks for no automatic focus AA; with it, only the flags the core knows.
+    SqvfrD3D12MultiViewStart aaStart{sizeof(SqvfrD3D12MultiViewStart)};
+    aaStart.focusAa = SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | 256;
+    const simqvfr::mv12::Options withAa = simqvfr::mod_api::mv12_start_options(&aaStart);
+    aaStart.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, focusAa));
+    const simqvfr::mv12::Options startBeforeAa = simqvfr::mod_api::mv12_start_options(&aaStart);
+    check(withAa.focusAaFlags == (SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR) && startBeforeAa.focusAaFlags == 0 &&
+              offsetof(SqvfrD3D12MultiViewStart, focusAa) ==
+                  offsetof(SqvfrD3D12MultiViewStart, stages) + sizeof(aaStart.stages),
+          "d3d12_multiview: focusAa appended after stages; a start cut before it asks for no automatic focus AA");
     check(SQVFR_MV12_FOCUS_AA == 53 && SQVFR_MV12_FOCUS_AA_RESETS == 54 && t->count(SQVFR_MV12_FOCUS_AA) == 0 &&
               t->count(SQVFR_MV12_FOCUS_AA_RESETS) == 0,
           "d3d12_multiview: the focus AA counters appended after FOCUS_COPIES (53, 54), 0 with nothing run");

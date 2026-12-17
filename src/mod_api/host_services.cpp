@@ -888,6 +888,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     o.twinsEarly = st.twinsAfterFirstFrame == 0;
     o.twinThreads = st.twinThreads ? std::min<uint32_t>(st.twinThreads, 8) : 3;
     o.stages = st.stages & (SQVFR_MV12_STAGE_POST | SQVFR_MV12_STAGE_PER_EYE | SQVFR_MV12_STAGE_DLSS);
+    o.focusAaFlags = st.focusAa & (SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED);
     // Core switches, not the mod's (no ABI field): safe validation on unless 0, the fence-free ring on request.
     if (const wchar_t* ini = host_ini_path(); *ini) {
         o.validate = GetPrivateProfileIntW(L"experiment", L"ace_multiview_validate", 1, ini) != 0;
@@ -905,6 +906,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.focusAa = GetPrivateProfileIntW(L"experiment", L"focus_aa", 0, ini) != 0;
         o.focusAaJumpPercent =
             std::clamp<uint32_t>(GetPrivateProfileIntW(L"experiment", L"focus_aa_jump_percent", 25, ini), 1, 100);
+        o.focusAaJitterLog = GetPrivateProfileIntW(L"experiment", L"focus_aa_jitter_log", 0, ini) != 0;
         if (o.focusAa) o.stages |= SQVFR_MV12_STAGE_DLSS;
     }
     return o;
@@ -1069,6 +1071,7 @@ int32_t mv12_focus_aa(const SqvfrFocusAaInputs* in) {
 static_assert(int{SQVFR_FOCUS_AA_HDR} == int{mv12::kFocusAaHdr} &&
                   int{SQVFR_FOCUS_AA_DEPTH_INVERTED} == int{mv12::kFocusAaDepthInverted} &&
                   int{SQVFR_FOCUS_AA_RESET} == int{mv12::kFocusAaReset} &&
+                  int{SQVFR_FOCUS_AA_AUTO} == int{mv12::kFocusAaAuto} &&
                   int{SQVFR_MV12_FOCUS_AA} == int{mv12::kFocusAa} &&
                   int{SQVFR_MV12_FOCUS_AA_RESETS} == int{mv12::kFocusAaResets},
               "the ABI's focus AA flags and counters are mv12's");
