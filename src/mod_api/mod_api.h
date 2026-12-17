@@ -707,15 +707,18 @@ enum {
  * volume unless the volume has SQVFR_VOLUME_OVER_HEAD_BOX; a volume without a frame before takes no part (its pixels
  * keep what they would have without it: a larger volume's motion, or the world's).
  * World matrices: 4x4, row-major, row vectors, the object's space into the world (world = [x y z 1] x world matrix),
- * the same world as viewMatrix's; affine (last column 0, 0, 0, 1). One per volume, by index (a car's body volumes
- * each carry the body's matrix; a wheel its own). */
+ * the same world as viewMatrix's; affine (last column 0, 0, 0, 1; one that isn't is inverted whole, less precise far
+ * from the origin). By default one per volume, by index; SqvfrVectorsVolume::matrix lets several volumes share one
+ * (a car's body volumes the body's matrix; a wheel its own).
+ * Units: the helper's unit is your world's unit (whatever viewMatrix maps; metres where the head's options are used).
+ * Extents, volumeMaxMove and the log's distances are in it. */
 enum {
     SQVFR_VOLUME_BOX = 0,       /* centre +- extents along the object's x, y, z */
     SQVFR_VOLUME_ELLIPSOID = 1, /* semi-axes extents[0..2] along the object's x, y, z */
     SQVFR_VOLUME_CAPSULE = 2,   /* the points within extents[0] of the segment centre +- extents[1] x axis */
     SQVFR_VOLUME_CYLINDER = 3   /* radius extents[0] about `axis` through the centre, extents[1] each way along it */
 };
-/* SqvfrVectorsVolume::flags bits. */
+/* SqvfrVectorsVolume::flags bits (the others are reserved: set them 0; the core ignores them). */
 enum {
     SQVFR_VOLUME_OVER_HEAD_BOX = 1 /* this volume wins over the head box (by default the head box wins) */
 };
@@ -728,9 +731,10 @@ enum {
 /* The most volumes a call takes (more: the first ones taken, logged). */
 #define SQVFR_VECTORS_MAX_VOLUMES 256
 
-/* One volume (an array of these: the first one's `size` is the stride). Numbers in the object's own space, in the
- * world's units. Shapes the core doesn't know, extents not above 0 or not finite, or a capsule's or cylinder's axis
- * of length 0 skip that volume (counted in SqvfrVectorsOut, logged once). */
+/* One volume (an array of these: the first one's `size` is the stride, at least 40 (up to `extents`) and at most
+ * 4096). Numbers in the object's own space, in the world's units. Shapes the core doesn't know, extents not above 0
+ * or not finite, a capsule's or cylinder's axis of length 0, or a `matrix` past the matrices handed skip that volume
+ * (counted in SqvfrVectorsOut, logged once). */
 typedef struct SqvfrVectorsVolume {
     uint32_t size;
     int32_t shape;  /* SQVFR_VOLUME_* */
@@ -739,6 +743,17 @@ typedef struct SqvfrVectorsVolume {
     float centre[3];
     float extents[3];
     float axis[3]; /* capsule and cylinder: the axis direction (any length above 0); box, ellipsoid: unused */
+    /* Which world matrix: 0 (or a size that doesn't reach it) the one at this volume's own index; n the one at index
+     * n - 1 (several volumes of one body share the body's matrix). The frame before's by the same index. */
+    uint32_t matrix;
+    /* The volume this one is a part of: 0 (or a size that doesn't reach it) none; n the volume at index n - 1 of the
+     * same call (parts of one vehicle: give each its body as parent). Used by SQVFR_VECTORS_VOLUMES_PAIR_NEAREST: the
+     * parent is paired first, then this volume among the frame before's volumes of its group whose parent is the
+     * parent's pair, by nearest place in the parent's own space (a part keeps its place on its body, so repeated parts
+     * along the motion, such as a front and a rear wheel of one model, pair right at any speed); its move limit then
+     * applies to its movement in the parent's space. A parent without a pair leaves its parts without one. A parent
+     * index past the call's volumes, its own, or a chain that loops or runs deeper than 4 skips that volume. */
+    uint32_t parent;
 } SqvfrVectorsVolume;
 
 typedef struct SqvfrVectorsView {
@@ -789,22 +804,25 @@ typedef struct SqvfrVectorsView {
     double postProjection[16];
     double postProjectionBefore[16];
     /* Appended to ABI 1 (2026-12-16): moving volumes (all 0 or null: none, the vectors as before). `volumes` an array
-     * of `volumeCount` SqvfrVectorsVolume (at most SQVFR_VECTORS_MAX_VOLUMES). Their world matrices, one per volume
-     * by index, either as numbers or on the GPU:
-     *  - `volumeMatrices`: 16 doubles per volume, this frame's; `volumeMatricesBefore` the frame before's, by the same
-     *    index (null: the core's own copy of the matrices of the frame before's first call that handed volumes).
-     *    With `volumeMatrices` set the buffers aren't read.
-     *  - `volumeBuffer`: an ID3D11Buffer* (not structured) holding this frame's matrices as 4x4 floats, volume i's at
+     * of `volumeCount` SqvfrVectorsVolume (at most SQVFR_VECTORS_MAX_VOLUMES). Their world matrices (`volumeMatrixCount`
+     * of them; 0: volumeCount), either as numbers or on the GPU:
+     *  - `volumeMatrices`: 16 doubles per matrix, this frame's; `volumeMatricesBefore` the frame before's, by the same
+     *    index (null: the core's own copy, below). With `volumeMatrices` set the buffers aren't read.
+     *  - `volumeBuffer`: an ID3D11Buffer* (not structured) holding this frame's matrices as 4x4 floats, matrix i at
      *    byte volumeOffset + i x volumeStride (multiples of 16; the stride at least 64), `volumeLayout`
-     *    SQVFR_VECTORS_CAMERA_COLUMN_MAJOR when stored transposed. The core copies that range on the GPU (at most
-     *    1 MB) and never reads it back. `volumeBufferBefore` the frame before's, the same layout and index; null: the
-     *    core's own copy.
-     * A frame before handed by the mod pairs by index (a matrix of all zeros: that volume has none). With the core's
-     * copy, volume i pairs with the frame before's volume i, or with SQVFR_VECTORS_VOLUMES_PAIR_NEAREST in
-     * `volumeFlags` the nearest of its group (one to one). Either way a pair further apart than `volumeMaxMove`
-     * metres (world units) a frame (0: 3) counts as no frame before. The core takes the volumes once a frame (frames
-     * counted at its xrEndFrame): the first call that hands them; later calls in the frame with the same input share
-     * that work. Bad volume input skips the volumes (logged) and still makes the world's vectors. */
+     *    SQVFR_VECTORS_CAMERA_COLUMN_MAJOR when stored transposed (other bits: the buffer refused). The core copies
+     *    that range on the GPU (at most 1 MB: copy just the matrices into a compact buffer of your own when the
+     *    stride is large) and never reads it back. `volumeBufferBefore` the frame before's, the same layout and
+     *    index; null: the core's own copy.
+     * A frame before handed by the mod pairs by index (a matrix of all zeros: that volume has none). The core's own
+     * copy is kept per view and purpose: the volumes and matrices of this view and purpose's call in the frame before
+     * (none at its first call, after a frame without one, and for a call out of step: a newer eye pose with no
+     * xrEndFrame since its last call, or a second, different input for it in one frame). Volume i pairs with that
+     * call's volume i, or with SQVFR_VECTORS_VOLUMES_PAIR_NEAREST in `volumeFlags` the nearest of its group (one to
+     * one). A pair further apart than `volumeMaxMove` world units a frame counts as no frame before; 0: 10 times the
+     * volume's own size (its bounding radius in the world). Calls in a frame that hand the same input share the
+     * uploads (and the pairing, when their frames before are the same too). Bad volume input skips the volumes
+     * (logged) and still makes the world's vectors. */
     const SqvfrVectorsVolume* volumes;
     uint32_t volumeCount;
     uint32_t volumeFlags;
@@ -816,6 +834,7 @@ typedef struct SqvfrVectorsView {
     void* volumeBufferBefore;
     uint32_t volumeOffset;
     uint32_t volumeStride;
+    uint32_t volumeMatrixCount;
 } SqvfrVectorsView;
 
 /* What vectors_make made (an out struct: its `size` set by the mod). `motion` an ID3D11ShaderResourceView* of the
@@ -840,14 +859,16 @@ typedef struct SqvfrVectorsOut {
     int32_t headBox;
     void* motionTexture;
     void* depthTexture;
-    /* Appended to ABI 1 (2026-12-16): moving volumes (a core built before leaves them 0). At the call: `volumesTaken`
-     * the volumes drawn into the vectors' work (handed, well formed, within the limit); `volumesSkipped` those
-     * skipped at the call (shape out of range, extents, axis, numbers not finite, over the limit, or the whole input
-     * refused: the log says why); `volumesWithBefore` taken ones that had a frame before to pair with. Late (from a
-     * read-back a few calls old, never waited for; -1 until the first): `volumesPaired` paired and within the move,
-     * `volumesJumped` paired but further than volumeMaxMove, `volumesUnpaired` no one-to-one pair or no frame
-     * before, `volumesNoInverse` a world matrix (or the camera) that can't be inverted, `volumesLateCalls` how many
-     * calls of this view and purpose ago those were made. */
+    /* Appended to ABI 1 (2026-12-16): moving volumes. Check `volumesTaken` first: a core built before the volumes
+     * leaves every one of these 0 (none taken, nothing late). At the call: `volumesTaken` the volumes drawn into the
+     * vectors' work (handed, well formed, within the limit); `volumesSkipped` those skipped at the call (shape out of
+     * range, extents, axis, matrix index, numbers not finite, over the limit, or the whole input set aside: the log
+     * says why); `volumesWithBefore` taken ones that had a frame before to pair with. Late (from a read-back a few
+     * calls of this view and purpose old, never waited for; on this core -1 until the first): `volumesPaired` paired
+     * within the move, `volumesJumped` paired but further than the move allows, `volumesUnpaired` no one-to-one pair or
+     * no frame before, `volumesNoInverse` a world matrix (or the camera) that can't be inverted, `volumesLateCalls` how
+     * many calls ago those were made, `volumesGeneral` paired ones whose matrices aren't affine (inverted whole: less
+     * precise far from the origin), `volumesThroughParent` paired ones paired through their parent. */
     int32_t volumesTaken;
     int32_t volumesSkipped;
     int32_t volumesWithBefore;
@@ -856,6 +877,8 @@ typedef struct SqvfrVectorsOut {
     int32_t volumesUnpaired;
     int32_t volumesNoInverse;
     int32_t volumesLateCalls;
+    int32_t volumesGeneral;
+    int32_t volumesThroughParent;
 } SqvfrVectorsOut;
 
 /* The upscaler service (appended to ABI 1, 2026-12-16; SqvfrHost::upscale_*): a view's colour, depth, motion vectors and
