@@ -323,7 +323,7 @@ cbuffer M : register(b0) {
     int4 amap;     // A's texel = eye pixel + amap.xy; amap.z the cell's size; amap.w 1: tone map (HDR)
     int4 abounds;  // A valid over eye pixels x0, y0, x1, y1
     float4 f;      // the focus rectangle on the eye: x, y, width, height
-    float4 taps;   // x: B's taps a side
+    float4 taps;   // x: B's taps a side; yz: B's uv shift (0.9.13: the scene compare's jitter difference)
 };
 Texture2D<float4> A : register(t0);
 Texture2D<float4> B : register(t1);
@@ -363,7 +363,7 @@ void Measure(uint3 id : SV_DispatchThreadID) {
         for (int j = 0; j < n; ++j)
             for (int i = 0; i < n; ++i) {
                 float2 e = e0 + (float2(i, j) + 0.5) / n * L;
-                b += Dec(B.SampleLevel(lin, (e - f.xy) / f.zw, 0).rgb);
+                b += Dec(B.SampleLevel(lin, (e - f.xy) / f.zw + taps.yz, 0).rgb);
             }
         b = Enc(b / (n * n));
     }
@@ -1289,7 +1289,9 @@ void W0::w2_snapshot(ID3D11DeviceContext* context, int e) {
                                    static_cast<int32_t>(g.fit[0] + g.fit[2]), static_cast<int32_t>(g.fit[1] + g.fit[3])};
         const int32_t region[4] = {static_cast<int32_t>(g.fit[0]), static_cast<int32_t>(g.fit[1]),
                                    static_cast<int32_t>(g.fit[2]), static_cast<int32_t>(g.fit[3])};
-        w3_measure(d, false, e, w2EyePre_[e].srv, shift, bounds, w2FocusPre_[e].srv, g, region);
+        float jitterShift[2] = {};  // (0.9.13: the two views' jitters taken out of the comparison)
+        up_scene_shift(e, jitterShift);
+        w3_measure(d, false, e, w2EyePre_[e].srv, shift, bounds, w2FocusPre_[e].srv, g, region, -1, jitterShift);
     }
     ID3D11CommandList* list = nullptr;
     if (SUCCEEDED(d->FinishCommandList(FALSE, &list)) && list) {
@@ -2015,7 +2017,7 @@ bool W0::w3_tools() {
 
 W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a,
                            const int32_t (&aShift)[2], const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b,
-                           const W2Eye& g, const int32_t (&region)[4], int kind) {
+                           const W2Eye& g, const int32_t (&region)[4], int kind, const float* bShift) {
     if (!a || !b || !w3_tools() || w3Reads_.size() >= 8 || region[2] < 16 || region[3] < 16)
         return nullptr;
     const uint32_t gw = static_cast<uint32_t>(region[2]) / kW3Cell, gh = static_cast<uint32_t>(region[3]) / kW3Cell;
@@ -2073,6 +2075,10 @@ W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11S
     k.f[2] = g.f.w;
     k.f[3] = g.f.h;
     k.taps[0] = static_cast<float>(taps);
+    if (bShift) {
+        k.taps[1] = r.bShift[0] = bShift[0];
+        k.taps[2] = r.bShift[1] = bShift[1];
+    }
     d->UpdateSubresource(w3K_, 0, nullptr, &k, 0, 0);
     d->CSSetShader(w3MeasureCs_, nullptr, 0);
     d->CSSetConstantBuffers(0, 1, &w3K_);
@@ -2174,10 +2180,12 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
                 const bool ok = w4_check_pass(ms, &why, r.extras);
                 w4Check_.add(ms, ok);
                 w4_prove(r.sig, r.known, ok, ms);
-                log(printf_string("W4 replay check (frame %llu, view %d = the game's eye %d, the post replayed on the eye's "
-                                  "own scene over the focus rectangle vs the eye's final): %s -> %s",
-                                  static_cast<unsigned long long>(r.frame), r.view, r.eye, w3_measure_text(true, ms).c_str(),
-                                  ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
+                log(printf_string(
+                    "W4 replay check (frame %llu, view %d = the game's eye %d, the post replayed on the eye's "
+                    "own scene%s over the focus rectangle vs the eye's final): %s -> %s",
+                    static_cast<unsigned long long>(r.frame), r.view, r.eye,
+                    r.upEye ? " as its post read it (upscaled in place)" : "", w3_measure_text(true, ms).c_str(),
+                    ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
                 w4_result(r, ms, ok);
                 if (!ok)
                     w3_save_pair(context, r, "W4-replay-check");
@@ -2188,15 +2196,22 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
             gateSweep_.compare(r.fw, r.fh, ok);  // (0.9.5: per live size)
             if (r.maskOutside)
                 (ok ? maskT_.comparesPass : maskT_.comparesFail) += 1;
-            log(printf_string("W3 compare (frame %llu, %s %d, %s%s): %s -> %s", static_cast<unsigned long long>(r.frame),
-                              r.focus ? "view" : "eye", r.view,
+            log(printf_string("W3 compare (frame %llu, %s %d, %s%s%s): %s -> %s",
+                              static_cast<unsigned long long>(r.frame), r.focus ? "view" : "eye", r.view,
                               r.focus ? "the focus picture vs the eye's final, as displayed"
                                       : "the room vs the eye's scene colour, tone mapped",
-                              r.maskOutside ? printf_string(", masked: the shape's cells only, %llu outside it left out",
-                                                            static_cast<unsigned long long>(cut)).c_str()
-                                            : "",
-                              w3_measure_text(r.focus, ms).c_str(),
-                              ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
+                              !r.focus && (r.bShift[0] != 0 || r.bShift[1] != 0)
+                                  ? printf_string(", the views' jitter difference taken out (the room read %+.5f,%+.5f "
+                                                  "of the box)",
+                                                  r.bShift[0], r.bShift[1])
+                                        .c_str()
+                                  : "",
+                              r.maskOutside
+                                  ? printf_string(", masked: the shape's cells only, %llu outside it left out",
+                                                  static_cast<unsigned long long>(cut))
+                                        .c_str()
+                                  : "",
+                              w3_measure_text(r.focus, ms).c_str(), ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
             w4_result(r, ms, ok);
             if (!ok && r.focus)
                 w3_save_pair(context, r, "focus-picture");

@@ -290,6 +290,7 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     fgen_session_start();
     up_session_start();  // (0.9.11: after frame generation's: it shares its depth copy and cbCamera copies)
     cars_session_start();
+    look_session_start();  // (0.9.13: ac_look_probe)
     jitter_session_start();
     w1_session_start();
     w2_session_start();
@@ -330,6 +331,7 @@ void W0::detach() {
         return;
     if (counts_.sceneFrames && !stock_.load())
         settings_.checks ? summary() : log(health() + " [at the session's end]");
+    look_session_end();  // (0.9.13: the look probe's summary and gate lines, stock launches too)
     gate_lines();  // (0.9.5: before W5's tally goes with W1's end)
     cost_release();
     mask_session_end();
@@ -481,8 +483,10 @@ void W0::tick(ID3D11DeviceContext* context) {
     const uint64_t frame = frame_.load(std::memory_order_acquire);
     if (frame == current_)
         return;
-    if (current_ != UINT64_MAX)
+    if (current_ != UINT64_MAX) {
+        look_eye_end(context, 1);  // (0.9.13: the second eye's post is over at the frame's end)
         finish_frame();
+    }
     begin_frame(frame, context);
 }
 
@@ -519,6 +523,7 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     fg_frame_begin(context);
     fgen_frame_begin(context);
     cars_frame_begin(context);
+    look_frame_begin(context);
     jitter_frame_begin(context);
     // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
     marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
@@ -999,6 +1004,7 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     // W2: each eye's final (the last eye-size 8-bit target its post binds), to know it in OpenComposite's copies.
     if (tracker_.phase() == Phase::Post && kind == BindKind::Final8)
         w2_note_final(boundResource_);
+    look_targets(kind, static_cast<DXGI_FORMAT>(colour.format));
 }
 
 void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
@@ -1016,8 +1022,10 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
     const int before = tracker_.eye();
     if (!tracker_.depth_clear(cleared))
         return;
-    if (before == 0 && tracker_.eye() == 1)
+    if (before == 0 && tracker_.eye() == 1) {
         eye0_final_done(context);
+        look_eye_end(context, 0);
+    }
     w1_eye_start(context);
     w2_eye_start(context);
     cost_eye_start(context);
@@ -1109,6 +1117,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
             cost_scene_end(context);
             w1_scene_end(context);
             up_hw_resolve(context, tracker_.eye());  // (0.9.11: after a ResolveSubresource, the depth complete now)
+            look_scene_end(context, tracker_.eye());
         }
         w2_pass_start();
         // The eyes' scene passes keep the game's own viewport: the whole eye at 0,0.
@@ -1127,6 +1136,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
         }
     }
     w2_census_draw();
+    look_draw(context);
     if ((fgenLive_ || upLive_) && boundKind_ == BindKind::Scene)  // (0.9.8: cbCamera at each eye's first scene draw)
         fgen_scene_draw(context);
     if (cameraWanted_ && boundKind_ == BindKind::Scene && tracker_.eye() == 0) {  // cbCamera bound at eye 0's first draw
@@ -1189,6 +1199,7 @@ void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
     auto* context = static_cast<ID3D11DeviceContext*>(c);
     if (w1Draw_)
         w1_after(context);
+    look_draw_after(context);
     if (check_ == Check::None && !swapped_ && unseenSwaps_.empty() && measureCandidate_ < 0)
         return;
     if (check_ != Check::None)

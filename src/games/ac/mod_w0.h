@@ -103,6 +103,7 @@
 #include "mod_jitter_logic.h"
 #include "mod_upscale_logic.h"
 #include "mod_cars_logic.h"
+#include "mod_look_logic.h"
 #include "mod_draw_memo.h"
 
 struct ID3D11Device;
@@ -269,6 +270,15 @@ public:
     void configure_upscale(const UpscaleSettings& s, bool offered, bool vectors);
     // The hooks take draw_call_after for it (the launch's settings).
     bool upscale_wanted() const { return upWanted_; }
+
+    // ---- 0.9.13: the look probe (mod_look.cpp, mod_look_logic.h; ac_look_probe, ini only, off by default) ----
+    void configure_look(const LookSettings& s) { lookSettings_ = s; }
+    // ac_w4_check_resolve 1 (ini only, the control of 0.9.13's W4 check): the check replays the game's resolve even where
+    // the eye was upscaled in place (unlike pictures: the 0.9.12 check).
+    void configure_w4_check_resolve(bool on) { w4CheckResolve_ = on; }
+    bool look_on() const { return lookSettings_.on; }
+    // The dispatch observer (installed with the probe on only): a compute dispatch reading or writing a widened texture.
+    void on_dispatch(void* context);
 
   private:
     struct PsInfo {
@@ -997,6 +1007,8 @@ public:
         uint64_t sig = 0;  // W4's replay check: the chain's signature (w4_chain_signature) it proves or refuses
         bool known = true; // ... a chain of known shaders (else found by structure)
         bool extras = false;  // ... with extra passes (w4_check_pass's stricter rule)
+        bool upEye = false;   // ... replayed on the eye's scene upscaled in place, as its post read it (0.9.13)
+        float bShift[2] = {};  // B's uv shift (0.9.13: the scene compare's jitter difference, the views' own)
         ID3D11Texture2D* saveA = nullptr;
         ID3D11Texture2D* saveB = nullptr;
         int32_t saveARect[4] = {}, saveBRect[4] = {};
@@ -1013,9 +1025,11 @@ public:
     // inside aBounds x0, y0, x1, y1 in eye pixels), B `b` (the focus view's texture over g's focus rectangle), over
     // `region` (eye pixels x, y, width, height).
     // `kind` (W3Read's): 0 the scene, 1 the focus picture, 2 W4's replay check. Returns the read queued (null: none).
-    W3Read* w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
-                       const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b, const W2Eye& g, const int32_t (&region)[4],
-                       int kind = -1);
+    W3Read* w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a,
+                       const int32_t (&aShift)[2], const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b,
+                       const W2Eye& g, const int32_t (&region)[4], int kind = -1, const float* bShift = nullptr);
+    // 0.9.13: B's uv shift for W3's scene compare of tracker eye e this frame (the jitter difference; 0, 0 unjittered).
+    void up_scene_shift(int e, float (&uv)[2]) const;
     void w3_read(ID3D11DeviceContext* context, bool all);
     // ac_save with W4: a measure's pair copied (A over its region, B whole) on the deferred context, kept in its read.
     void w3_keep_pair(ID3D11DeviceContext* d, W3Read& r, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
@@ -1182,7 +1196,7 @@ public:
     void mask_before_draw(ID3D11DeviceContext* context);  // at a scene draw in an eye's pass (w1_before)
     void mask_scene_end(ID3D11DeviceContext* context, int eye);
     void mask_collect(ID3D11DeviceContext* context);
-    bool mask_mesh(ID3D11DeviceContext* context, uint32_t w, uint32_t h);
+    bool mask_mesh(ID3D11DeviceContext* context, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh);
     bool mask_active() const { return maskT_.on && maskMeshVertices_ > 0; }
     std::mutex maskMutex_;  // the core's threads' (mask_set) against the render thread's
     bool maskOn_ = false;
@@ -1529,6 +1543,95 @@ private:
     bool upInputsSaid_[4] = {};
     std::string upInputsKey_[4];
     W4Img upFocusOut_[2];                                  // per tracker eye (0.9.12: the transfer reads it too)
+    // 0.9.13: the eye's scene as its post read it (upscaled in place) over the fit's rectangle, on W4's check frames: the
+    // check replays the post on it (the game's post ran on the upscaled image, not on the resolve W4's twin would make).
+    W4Img upEyeChk_[2];
+    // ---- 0.9.13: the look probe (mod_look.cpp) ----
+    LookSettings lookSettings_;
+    bool look_tools();
+    void look_session_start();
+    void look_session_end();  // (its summary and gate lines; may run off the render thread: no D3D11 call but releases)
+    void look_frame_begin(ID3D11DeviceContext* context);
+    void look_targets(BindKind kind, DXGI_FORMAT rtvFormat);
+    void look_draw(ID3D11DeviceContext* context);        // a draw about to go on (its reads; cbCamera for stillness)
+    void look_draw_after(ID3D11DeviceContext* context);  // ... gone on (a small target or the brightness pass written)
+    void look_scene_end(ID3D11DeviceContext* context, int e);
+    void look_eye_end(ID3D11DeviceContext* context, int e);
+    // One grid read queued: `kind` LookKind's; `rect` x, y, w, h of `res` (its view `srv`, multisampled or not).
+    bool look_grid(ID3D11DeviceContext* context, ID3D11Resource* res, DXGI_FORMAT viewFormat, const uint32_t (&rect)[4],
+                   uint32_t gw, uint32_t gh, int kind, int eye, const std::string& what);
+    void look_collect(ID3D11DeviceContext* context, bool all);
+    struct LookSlot {
+        ID3D11Texture2D* out = nullptr;
+        ID3D11UnorderedAccessView* uav = nullptr;
+        ID3D11Texture2D* staging = nullptr;
+        uint32_t gw = 0, gh = 0;
+    };
+    struct LookRead {
+        LookSlot slot;
+        int kind = 0, eye = -1;
+        uint64_t frame = 0, sceneFrame = 0;
+        uint32_t texW = 0, texH = 0, rect[4] = {}, eyeRect[4] = {};
+        std::string what;
+    };
+    struct LookSample {  // one eye's numbers at one sample frame, filled as its reads come back
+        uint64_t sceneFrame = 0;
+        int eye = -1;
+        bool final = false, scene = false, whole = false, wantWhole = false;
+        LookPicture all, top, bottom;
+        LookScene sc, wholeEye, wholeRest;
+        uint32_t finalW = 0, finalH = 0, sceneW = 0, sceneH = 0, eyeW = 0, eyeH = 0;
+        std::string exposure;  // the exposure measures' means (eye 0)
+    };
+    std::vector<LookSlot> lookFree_;
+    std::vector<LookRead> lookReads_;
+    std::vector<LookSample> lookSamples_;
+    ID3D11ComputeShader* lookCsFlat_ = nullptr;
+    ID3D11ComputeShader* lookCsMs_ = nullptr;
+    ID3D11Buffer* lookCb_ = nullptr;
+    ID3D11DeviceContext* lookDeferred_ = nullptr;
+    bool lookTried_ = false, lookToolsOk_ = false;
+    ID3D11Texture2D* lookCopy_ = nullptr;  // a final without a shader-resource bind, copied whole first
+    D3D11_TEXTURE2D_DESC lookCopyDesc_ = {};
+    void* lookFinal_[2] = {};
+    DXGI_FORMAT lookFinalFormat_[2] = {};
+    uint32_t lookFinalW_[2] = {}, lookFinalH_[2] = {};
+    bool lookSampleFrame_ = false, lookFlickerFrame_ = false;
+    uint64_t lookSceneFrame_ = 0;  // this frame's scene frame (counts_.sceneFrames + 1 at its start)
+    uint32_t lookSmallThisFrame_ = 0;
+    bool lookSmallPending_ = false, lookBrightPending_ = false;
+    // the flicker window: eye 0's final and scene means a frame (NaN: not back)
+    uint64_t lookWindowStart_ = 0;
+    std::vector<double> lookWinFinal_, lookWinScene_;
+    uint64_t lookWindows_ = 0, lookWindowsIncomplete_ = 0;
+    LookSpread lookWinFinalSd_, lookWinSceneSd_, lookWinFinalAlt_, lookWinSceneAlt_, lookWinFinalStep_,
+        lookWinSceneStep_;
+    // the session's spreads
+    LookSpread lookS_[2][16];
+    LookTally lookT_;
+    // stillness and the saves
+    ID3D11Buffer* lookCamCopy_[2] = {};  // two staging copies of cbCamera, frame by frame in turn
+    uint64_t lookCamFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    float lookCamPrev_[52] = {};
+    uint64_t lookCamPrevFrame_ = UINT64_MAX;
+    bool lookCamTaken_ = false;
+    uint64_t lookSaveAt_ = 0;   // the scene frame the next save is due at the first still moment from (0: none)
+    bool lookSaveNow_ = false;  // a still moment seen (or given up waiting): save at eye 0's end
+    bool lookSaveStill_ = false;
+    int lookSaves_ = 0;
+    uint64_t lookFocusSaveFrame_ = UINT64_MAX;  // the focus picture saved at the next frame's start
+    // the widened texture's readers (B.2): per frame, textures read from a widened one; the counters
+    std::unordered_map<void*, bool> lookWidenedCache_;
+    std::vector<void*> lookDerived_;
+    uint64_t lookDispatches_ = 0, lookDispatchesWidened_ = 0, lookSmallWidened_ = 0;
+    std::vector<std::string> lookReaders_;  // the first 8 distinct (fingerprint, target, source), with their counts
+    std::vector<uint64_t> lookReaderCounts_;
+    void look_reader(const std::string& key);
+    bool look_widened(void* resource);
+
+    uint64_t upEyeChkFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    bool w4CheckUpEye_[2] = {};
+    bool w4CheckResolve_ = false;
     uint64_t upFocusFrame_[2] = {UINT64_MAX, UINT64_MAX};  // the frame upFocusOut_[e] was made in
     uint64_t upFocusStretched_ =
         0;                          // transfer frames whose drawn-smaller focus view was only stretched (not evaluated)

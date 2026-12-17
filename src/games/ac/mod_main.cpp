@@ -95,7 +95,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.12";
+constexpr const char* kVersion = "0.9.13";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -150,7 +150,9 @@ constexpr const char* kDeveloperKeys[] = {"ac_checks",
                                           "ac_fg_box",
                                           "ac_fg_ui_mask",
                                           "ac_upscale",
-                                          "ac_upscale_selftest"};
+                                          "ac_upscale_selftest",
+                                          "ac_w4_check_resolve",
+                                          "ac_look_probe"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -637,6 +639,10 @@ private:
         // 0.9.11: the upscaler service (ini only, off by default), after W2's and W4's settings.
         w0_.configure_upscale(acmod::upscale_settings(toggle("ac_upscale"), toggle("ac_upscale_selftest")),
                               sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
+        // 0.9.13 (ini only, off by default): the W4 check's control (the game's resolve replayed whatever the upscaler
+        // did) and the look probe.
+        w0_.configure_w4_check_resolve(toggle("ac_w4_check_resolve") == 1);
+        w0_.configure_look(acmod::look_settings(toggle("ac_look_probe")));
         {  // The cost's quiet window (ac_cost_window, ini only): 1200:1800 by default with ac_checks or in the off test.
             std::string text;
             sqvfr::setting(host_, "ac_cost_window", text);

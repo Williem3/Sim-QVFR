@@ -934,7 +934,8 @@ bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* i
     ID3D11ShaderResourceView* input = nullptr;
     if (role != W4Role::Resolve) {
         // (0.9.12: the upscaled focus colour is FP16 whatever the game's resolve target is: read in its own format)
-        const bool upscaled = in == &upFocusOut_[0] || in == &upFocusOut_[1];
+        const bool upscaled =
+            in == &upFocusOut_[0] || in == &upFocusOut_[1] || in == &upEyeChk_[0] || in == &upEyeChk_[1];
         input = in ? w4_view(*in, upscaled ? in->format : p.inputView) : nullptr;
         if (!input)
             return false;
@@ -1060,8 +1061,17 @@ void W0::w4_after_tone(ID3D11DeviceContext* context, int e, const SqvfrDrawCall*
         cg.msOffset[1] = static_cast<float>(g.fit[1]);
         w4CheckGeo_[e] = cg;
         in = nullptr;
+        // 0.9.13: with the eye upscaled in place this frame, the post read that image, not the game's resolve: the
+        // check starts from the same (like with like), the resolve's twin not replayed.
+        const bool upEye =
+            upEyeChkFrame_[e] == current_ && upEyeChk_[e].tex && upEyeChk_[e].w == cg.w && upEyeChk_[e].h == cg.h;
+        w4CheckUpEye_[e] = upEye;
         for (int i = 0; i < n && check; ++i) {
             const int r = slots[i];
+            if (upEye && r == static_cast<int>(W4Role::Resolve)) {
+                in = &upEyeChk_[e];
+                continue;
+            }
             check = w4_replay(role_of(r), w4Pass_[r], cg, in, w4ChkImg_[r], r == tone ? 0 : -1);
             in = &w4ChkImg_[r];
         }
@@ -1317,6 +1327,7 @@ void W0::w4_check_measure(ID3D11DeviceContext* d, int v, int e, const W2Eye& g, 
         r->sig = w4DoneSig_[e];
         r->known = w4DoneKnown_[e];
         r->extras = w4DoneExtras_[e];
+        r->upEye = w4CheckUpEye_[e];
     }
     ++w4c_.checks;
 }

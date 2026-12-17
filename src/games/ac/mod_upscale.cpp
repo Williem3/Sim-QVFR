@@ -214,6 +214,13 @@ void W0::up_session_end() {
         drop(img.tex);
         img = W4Img();
     }
+    for (W4Img& img : upEyeChk_) {
+        for (ID3D11ShaderResourceView*& v : img.srv) drop(v);
+        drop(img.rtv);
+        drop(img.tex);
+        img = W4Img();
+    }
+    upEyeChkFrame_[0] = upEyeChkFrame_[1] = UINT64_MAX;
     drop(upEyeCopy_);
     upEyeCopyW_ = upEyeCopyH_ = 0;
     drop(upGridPs_);
@@ -594,6 +601,13 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
     const bool ok = sqvfr::upscale_evaluate(host_, context, in);
     if (upTiming_ && upTiming_->frame == current_ && !upTiming_->busy && e == 0) context->End(upTiming_->ts[1]);
     if (ok && !inPlace) context->CopySubresourceRegion(tex, 0, 0, 0, 0, upEyeCopy_, 0, nullptr);
+    // 0.9.13: W4's replay check reads the eye's scene as the post read it: upscaled, over the fit's rectangle.
+    if (ok && w4Settings_.on && !w4CheckResolve_ && (g.compare || g.proof) && g.fitOk &&
+        w4_image(upEyeChk_[e], g.fit[2], g.fit[3], typed, typed)) {
+        const D3D11_BOX box = {g.fit[0], g.fit[1], 0, g.fit[0] + g.fit[2], g.fit[1] + g.fit[3], 1};
+        context->CopySubresourceRegion(upEyeChk_[e].tex, 0, 0, 0, 0, colour, 0, &box);
+        upEyeChkFrame_[e] = current_;
+    }
     UpEvalTally& t = upT_[v];
     if (ok) {
         ++t.evals;
@@ -645,6 +659,18 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
             upFollowReads_.push_back(r);
         }
     }
+}
+
+void W0::up_scene_shift(int e, float (&uv)[2]) const {
+    uv[0] = uv[1] = 0;
+    if (!upStarted_ || e < 0 || e > 1) return;
+    const W2Eye& g = w2Frame_[e];
+    const UpView& eye = upView_[g.view & 1];
+    const UpView& foc = upView_[2 + (g.view & 1)];
+    const float zero[2] = {0, 0};
+    const float f[4] = {g.f.x, g.f.y, g.f.w, g.f.h};
+    up_scene_compare_shift(eye.frame == current_ && eye.jitterOn ? eye.j : zero,
+                           foc.frame == current_ && foc.jitterOn ? foc.j : zero, f, g.fv.w, g.fv.h, uv);
 }
 
 bool W0::up_focus_wanted(int e) const {

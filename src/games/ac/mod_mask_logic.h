@@ -56,6 +56,14 @@ inline bool mask_scissor(const float (&fv)[4], uint32_t askedW, long (&r)[4]) {
     return r[0] >= static_cast<long>(askedW) && r[2] > r[0] && r[3] > r[1];
 }
 
+// The focus view's size as drawn: its viewport `fv` (smaller than the focus view's own size where the upscaler draws it at
+// a render scale). The mask's mesh and the check's cells are made at this size, the size MaskDraw::count reads (its
+// rounding); a mesh made at the focus view's own size and laid over a smaller viewport judges every cell on the wrong grid.
+inline void mask_drawn_size(const float (&fv)[4], uint32_t& w, uint32_t& h) {
+    w = fv[2] > 0 ? static_cast<uint32_t>(fv[2] + 0.5f) : 0;
+    h = fv[3] > 0 ? static_cast<uint32_t>(fv[3] + 0.5f) : 0;
+}
+
 // What the mask does at a draw in the eye's scene with the eye's depth bound: draw now, wait for a later draw (this one
 // doesn't test depth, or the depth view is read-only), or leave the pass unmasked (a compare the mask can't hold: it
 // writes the nearest depth, near 0, so only LESS and LESS_EQUAL skip it). D3D11_COMPARISON_*: LESS 2, LESS_EQUAL 4.

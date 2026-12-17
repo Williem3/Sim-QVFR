@@ -112,6 +112,10 @@ void t_clear_target(void* c, void* rtv, const float*) {
         to_w0("clear_target", [&](W0& x) { x.on_clear_target(c, rtv); });  // (W0's frame moves on there too)
     to_probe("clear_target", [&](Probe& p) { p.on_clear(c, rtv, false); });
 }
+// 0.9.13, the look probe (ac_look_probe): a compute dispatch reading or writing a widened texture.
+void t_dispatch(void* c, uint32_t, uint32_t, uint32_t) {
+    to_w0("dispatch", [&](W0& x) { x.on_dispatch(c); });
+}
 void t_clear_depth(void* c, void* dsv, uint32_t flags, float, uint32_t) {
     to_w0("clear_depth", [&](W0& x) { x.on_clear_depth(c, dsv, flags); });
     if (flags & D3D11_CLEAR_DEPTH)
@@ -122,8 +126,9 @@ constexpr uint32_t bit(int entry) { return 1u << entry; }
 
 }  // namespace
 
-uint32_t hooks_wanted(bool w0, bool probe, bool w1, bool fg) {
+uint32_t hooks_wanted(bool w0, bool probe, bool w1, bool fg, bool look) {
     uint32_t w = 0;
+    if (w0 && look) w |= bit(SQVFR_D3D11_DISPATCH) | bit(SQVFR_D3D11_DISPATCH_INDIRECT);
     if (w0 && fg)
         w |= bit(SQVFR_D3D11_UNMAP) | bit(SQVFR_D3D11_UPDATE_SUBRESOURCE);
     if (w0 && w1)
@@ -188,7 +193,9 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     const bool w1 = w0 && w0->w1_settings().on;
     o.draw_replace = w1 ? t_draw_replace : nullptr;
     o.execute = w1 ? t_execute : nullptr;
-    if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr, w1, fg), &o) != 1) {
+    const bool look = w0 && w0->look_on();  // (0.9.13: the dispatches only with the look probe)
+    o.dispatch = look ? t_dispatch : nullptr;
+    if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr, w1, fg, look), &o) != 1) {
         g_w0.store(nullptr);
         g_probe.store(nullptr);
         g_w4.store(false);

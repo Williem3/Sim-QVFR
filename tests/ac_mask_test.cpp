@@ -16,6 +16,7 @@
 #include "games/ac/mod_gate_logic.h"
 #include "games/ac/mod_mask_draw.h"
 #include "games/ac/mod_mask_logic.h"
+#include "games/ac/mod_upscale_logic.h"
 #include "quad/focus_mask.h"
 #include "test_util.h"
 
@@ -579,6 +580,108 @@ void gate_lines() {
 
 }  // namespace
 
+// 0.9.13, a focus view the upscaler draws smaller (its render size at `scale`, even, in its viewport of the room): the mesh
+// asked at the drawn size, drawn into that viewport, read back as the check reads it. The masked texels are exactly the
+// drawn mesh's (lost 0, misplaced 0 on the drawn size's grids), and never inside the composed shape: the output's margin-0
+// mesh (clip space, so the same place in the upscaled picture) laid over the drawn grid. The control, the mod before 0.9.13:
+// the mesh and the check's cells at the focus view's own size laid over the smaller viewport (the run's "0 of 0 cells
+// inside the shape", every masked cell misplaced).
+void warp_scaled(uint32_t fw, uint32_t fh, double scale, unsigned margin) {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> c;
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &device,
+                                 nullptr, &c))) {
+        check(false, "a WARP device");
+        return;
+    }
+    const uint32_t rw = up_render_size(fw, scale), rh = up_render_size(fh, scale);
+    const UINT eyeW = 64, W = eyeW + 8 + fw, H = fh;
+    D3D11_TEXTURE2D_DESC td = {W,
+                               H,
+                               1,
+                               1,
+                               DXGI_FORMAT_R32_TYPELESS,
+                               {4, 0},
+                               D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE,
+                               0,
+                               0};
+    ComPtr<ID3D11Texture2D> depth;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    if (FAILED(device->CreateTexture2D(&td, nullptr, &depth)) ||
+        FAILED(device->CreateDepthStencilView(depth.Get(), &dd, &dsv)) ||
+        FAILED(device->CreateShaderResourceView(depth.Get(), &sd, &srv))) {
+        check(false, "WARP: a widened depth");
+        return;
+    }
+    const auto mesh_at = [](uint32_t w, uint32_t h, unsigned margin) {
+        simqvfr::FocusArea area;
+        area.radius = 0.5f;
+        area.aspect = static_cast<float>(w) / static_cast<float>(h);
+        return simqvfr::focus_mask_mesh(area, simqvfr::focus_mask_margin(margin, w, h));
+    };
+    const float fv[4] = {static_cast<float>(eyeW + 8), 0, static_cast<float>(rw), static_cast<float>(rh)};
+    uint32_t dw = 0, dh = 0;
+    mask_drawn_size(fv, dw, dh);
+    // What the mod draws (0.9.13): the mesh at the drawn size; and the control's (0.9.12): at the focus view's own size.
+    const auto draw_read = [&](const std::vector<float>& mesh, MaskCells& cells) {
+        c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        MaskDraw m;
+        long r[4];
+        const bool drawn = m.tools(device.Get()) && m.upload(c.Get(), mesh) && mask_scissor(fv, eyeW, r) &&
+                           m.draw(c.Get(), dsv.Get(), fv, r);
+        ID3D11Texture2D* st = drawn ? m.count(c.Get(), srv.Get(), fv, 8, cells) : nullptr;
+        return st && MaskDraw::read(c.Get(), st, cells, true);
+    };
+    const std::vector<float> mesh = mesh_at(dw, dh, margin), shape = mesh_at(dw, dh, 0), composed = mesh_at(fw, fh, 0);
+    MaskCells cells;
+    const bool read = draw_read(mesh, cells);
+    // (as warp_large: a cell masked where no triangle covers a texel at sample 0's place nor at the centre)
+    const std::vector<uint32_t> cpu = cpu_cells(mesh, dw, dh, 8, -2.0 / 16, -6.0 / 16),
+                                anyPlace = cpu_cells(mesh, dw, dh, 8, 0.0, 0.0);
+    uint64_t outsideMesh = 0;
+    for (size_t i = 0; read && i < cells.masked.size() && i < anyPlace.size(); ++i)
+        outsideMesh += cells.masked[i] && !cpu[i] && !anyPlace[i] ? 1 : 0;
+    const MaskJudge j = mask_judge(cells, mask_cell_grid(shape, dw, dh, 8), mask_cell_grid(mesh, dw, dh, 8));
+    // Where the upscaled picture shows it: the composed (output) shape's clip-space mesh over the drawn grid.
+    const MaskJudge e = mask_judge(cells, mask_cell_grid(composed, dw, dh, 8), mask_cell_grid(mesh, dw, dh, 8));
+    char what[520];
+    std::snprintf(
+        what, sizeof(what),
+        "WARP %ux%u at scale %.2f (drawn %ux%u, read %ux%u): %.1f%% masked; the check on the drawn size's "
+        "grids: %llu of %llu inside cells lost, %llu misplaced, %llu masked cells no triangle reaches; against "
+        "the composed shape at the output size: %llu of %llu inside cells masked",
+        fw, fh, scale, rw, rh, cells.fw, cells.fh, 100.0 * j.saved(), static_cast<unsigned long long>(j.lost),
+        static_cast<unsigned long long>(j.inside), static_cast<unsigned long long>(j.misplaced),
+        static_cast<unsigned long long>(outsideMesh), static_cast<unsigned long long>(e.lost),
+        static_cast<unsigned long long>(e.inside));
+    std::printf("    %s\n", what);
+    check(read && dw == rw && dh == rh && cells.fw == rw && cells.fh == rh && j.lost == 0 && j.misplaced == 0 &&
+              j.inside > 0 && j.saved() > 0 && outsideMesh == 0 && e.lost == 0 && e.inside > 0,
+          what);
+    if (rw == fw && rh == fh) return;
+    // The control: the mesh and the cells at the focus view's own size over the drawn (smaller) viewport.
+    const std::vector<float> fullMesh = mesh_at(fw, fh, margin), fullShape = mesh_at(fw, fh, 0);
+    MaskCells old;
+    const bool readOld = draw_read(fullMesh, old);
+    const MaskJudge k = mask_judge(old, mask_cell_grid(fullShape, fw, fh, 8), mask_cell_grid(fullMesh, fw, fh, 8));
+    std::snprintf(what, sizeof(what),
+                  "control, WARP %ux%u at scale %.2f: the mesh and the check's cells at the focus view's own size over "
+                  "the %ux%u viewport: %llu of %llu inside cells, %llu misplaced -> FAIL as it must",
+                  fw, fh, scale, rw, rh, static_cast<unsigned long long>(k.lost),
+                  static_cast<unsigned long long>(k.inside), static_cast<unsigned long long>(k.misplaced));
+    std::printf("    %s\n", what);
+    check(readOld && k.inside == 0 && k.misplaced > 0, what);
+}
+
 int SIM_QVFR_TEST_MAIN() {
     placement();
     visible_fold();
@@ -590,6 +693,10 @@ int SIM_QVFR_TEST_MAIN() {
     warp_large(2594, 2084);
     warp_large(2595, 1668);
     warp_large(1298, 1042);
+    warp_scaled(1298, 1042, 1.0, 16);
+    warp_scaled(1298, 1042, 0.5, 16);
+    warp_scaled(1298, 1042, 0.67, 16);
+    warp_scaled(400, 320, 0.5, 2);
     gate_lines();
     return test_result();
 }

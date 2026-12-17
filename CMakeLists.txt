@@ -594,7 +594,7 @@ set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src
   src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
   src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp
   src/games/ac/mod_fg_probe.cpp src/games/ac/mod_jitter.cpp src/games/ac/mod_fgen.cpp src/games/ac/mod_upscale.cpp
-  src/games/ac/mod_cars.cpp)
+  src/games/ac/mod_cars.cpp src/games/ac/mod_look.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1408,6 +1408,14 @@ add_dependencies(ac_off_warp_test sim_qvfr_ac)
 target_include_directories(ac_off_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_off_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_off_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# 0.9.13, the look probe (ac_look_probe=1) in a stock launch: its numbers, a flicker window, its saves, its gate.
+sim_qvfr_test(ac_look_off_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_look_off_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_OFF_TEST=1
+  SQVFR_AC_OFF_TEST_CORE_SKIP=1 SQVFR_AC_LOOK=1 UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_look_off_warp_test sim_qvfr_ac)
+target_include_directories(ac_look_off_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_look_off_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_look_off_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # ... and as a real off-test launch goes: the core skips the mod's qvfr_start (xr_layer.cpp), the mod hears only
 # instance_created, views_offered and the sessions; the stock numbers must still be timed and written.
 sim_qvfr_test(ac_off_skip_warp_test tests/ac_w3_warp_test.cpp)
@@ -1482,6 +1490,11 @@ target_link_libraries(ac_dlss_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler
 sim_qvfr_test(ac_draw_path_test tests/ac_draw_path_test.cpp)
 target_include_directories(ac_draw_path_test PRIVATE src src/mod_api)
 target_compile_options(ac_draw_path_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.13, the look probe's pure parts (tests/ac_look_test.cpp): a final's and a scene's numbers on known pictures,
+# the flicker measure, the stillness rule, the gate's lines and their control.
+sim_qvfr_test(ac_look_test tests/ac_look_test.cpp)
+target_include_directories(ac_look_test PRIVATE src src/mod_api)
+target_compile_options(ac_look_test PRIVATE /W4 /permissive- /utf-8)
 # Mod 0.9.11, the upscaler's pure parts (tests/ac_dlss_test.cpp): the focus view's jitter through the shifted remap
 # against the jitter handed to the service, the vectors' postProjection, sizes, reset and switch rules, the gates with
 # their controls; the UI mask's HUD shaders; the cars census.
@@ -2172,7 +2185,7 @@ set(SIM_QVFR_GPU_TESTS
   ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test
   ac_layout_probe_warp_test ac_w3b_warp_test
   # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
-  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test ac_off_skip_warp_test
+  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test ac_off_skip_warp_test ac_look_off_warp_test
   ac_framegen_test ac_framegen_warp_test ac_framegen_off_warp_test ac_dlss_warp_test
   upscale_service_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)

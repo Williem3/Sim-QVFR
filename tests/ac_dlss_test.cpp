@@ -606,7 +606,29 @@ void cars_motion() {
 
 }  // namespace
 
+// 0.9.13: W3's scene compare reads the room at the unjittered place of the eye's pixel. A point at eye pixel 500 + 0.3
+// (unjittered) is drawn at 500.3 + jE in the eye and, the box at 400..600 on the eye drawn 280 wide, at
+// (100.3 / 200) x 280 + jF in the focus view; the shifted uv of the eye pixel where it shows must land there.
+void scene_shift() {
+    const float eyeJ[2] = {0.4f, -0.3f}, focusJ[2] = {-0.25f, 0.45f}, f[4] = {400, 300, 200, 160};
+    const float fvW = 280, fvH = 224;
+    float uv[2];
+    up_scene_compare_shift(eyeJ, focusJ, f, fvW, fvH, uv);
+    const double ux = 500.3, uy = 380.7;                // the point, unjittered eye pixels
+    const double ex = ux + eyeJ[0], ey = uy + eyeJ[1];  // where the eye shows it
+    const double bx = ((ex - f[0]) / f[2] + uv[0]) * fvW, by = ((ey - f[1]) / f[3] + uv[1]) * fvH;  // where B is read
+    const double wantX = (ux - f[0]) / f[2] * fvW + focusJ[0], wantY = (uy - f[1]) / f[3] * fvH + focusJ[1];
+    char what[200];
+    std::snprintf(what, sizeof(what), "scene compare shift: B read at %.4f,%.4f, the point drawn at %.4f,%.4f", bx, by,
+                  wantX, wantY);
+    check(std::fabs(bx - wantX) < 1e-3 && std::fabs(by - wantY) < 1e-3, what);
+    const float zero[2] = {0, 0};
+    up_scene_compare_shift(zero, zero, f, fvW, fvH, uv);
+    check(uv[0] == 0 && uv[1] == 0, "scene compare shift: none without jitter");
+}
+
 int SIM_QVFR_TEST_MAIN() {
+    scene_shift();
     focus_jitter();
     post_projection();
     sizes_and_rules();

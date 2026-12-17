@@ -123,10 +123,11 @@ PT VsFullTex(uint id : SV_VertexID) {
 }
 float4 PsExtra(float4 p : SV_Position, float4 uv : TEXCOORD0) : SV_Target { return res.Load(int3(p.xy, 0)); }
 // The fake upscaler's copy: the output pixel p reads the colour at its origin + p x scale + the handed jitter x k.
-cbuffer FK : register(b0) { float4 fk0; float4 fk1; };  // origin x, y, scale x, y; jitter x, y, 1 / width, 1 / height
+cbuffer FK : register(b0) { float4 fk0; float4 fk1; float4 fk2; };  // origin x, y, scale x, y; jitter x, y, 1 / w, 1 / h; gain
 float4 PsFake(float4 p : SV_Position) : SV_Target {
     float2 s = fk0.xy + p.xy * fk0.zw + fk1.xy;
-    return res.SampleLevel(linClamp, s * fk1.zw, 0);
+    float4 c = res.SampleLevel(linClamp, s * fk1.zw, 0);
+    return float4(c.rgb * fk2.x, c.a);
 }
 )";
 
@@ -198,6 +199,7 @@ struct Gpu {
         names[2] = shader_name(fp);
         D3D11_BUFFER_DESC cb = {320, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
         D3D11_BUFFER_DESC ob = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_BUFFER_DESC kb = {48, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         D3D11_SAMPLER_DESC sd = {};
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -217,7 +219,7 @@ struct Gpu {
                SUCCEEDED(d->CreatePixelShader(kp.data(), kp.size(), nullptr, &fakePs)) &&
                SUCCEEDED(d->CreateSamplerState(&sd, &pointClamp)) && SUCCEEDED(d->CreateSamplerState(&ld, &linClamp)) &&
                SUCCEEDED(d->CreateBuffer(&cb, nullptr, &camera)) && SUCCEEDED(d->CreateBuffer(&ob, nullptr, &obj)) &&
-               SUCCEEDED(d->CreateBuffer(&ob, nullptr, &fakeCb));
+               SUCCEEDED(d->CreateBuffer(&kb, nullptr, &fakeCb));
     }
     bool texture(UINT w, UINT h, DXGI_FORMAT f, UINT samples, UINT bind, ComPtr<ID3D11Texture2D>& t) {
         D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, f, {samples, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0};
@@ -411,7 +413,9 @@ int seenFrame = 0;
 bool fakeFails = false;
 
 // 0.9.12: what the fake writes: 0 kResult everywhere; 1 its colour copied (stretched to the output's size: an upscaler
-// that changes nothing); 2 its colour moved back by the jitter handed to it (an upscaler taking the jitter out by it).
+// that changes nothing); 2 its colour moved back by the jitter handed to it (an upscaler taking the jitter out by it);
+// 0.9.13: 3 its colour copied 1.25 times as bright (an upscaler whose image isn't the resolve's: what the post reads then
+// differs from what W4's twin of the resolve makes).
 int fakeMode = 0;
 Gpu* fakeGpu = nullptr;
 
@@ -445,14 +449,18 @@ bool fake_evaluate(ID3D11DeviceContext* context, const up::testing::Eval& e) {
         FAILED(device->CreateDeferredContext(0, &dc)))
         return false;
     dc->CopyResource(copy.Get(), src.Get());
-    const float k[8] = {static_cast<float>(e.colourX),
-                        static_cast<float>(e.colourY),
-                        static_cast<float>(e.width) / static_cast<float>(e.outWidth),
-                        static_cast<float>(e.height) / static_cast<float>(e.outHeight),
-                        fakeMode == 2 ? e.jitterX : 0.0f,
-                        fakeMode == 2 ? e.jitterY : 0.0f,
-                        1.0f / static_cast<float>(td.Width),
-                        1.0f / static_cast<float>(td.Height)};
+    const float k[12] = {static_cast<float>(e.colourX),
+                         static_cast<float>(e.colourY),
+                         static_cast<float>(e.width) / static_cast<float>(e.outWidth),
+                         static_cast<float>(e.height) / static_cast<float>(e.outHeight),
+                         fakeMode == 2 ? e.jitterX : 0.0f,
+                         fakeMode == 2 ? e.jitterY : 0.0f,
+                         1.0f / static_cast<float>(td.Width),
+                         1.0f / static_cast<float>(td.Height),
+                         fakeMode == 3 ? 1.25f : 1.0f,
+                         0.0f,
+                         0.0f,
+                         0.0f};
     dc->UpdateSubresource(fakeGpu->fakeCb.Get(), 0, nullptr, k, 0, 0);
     dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     dc->VSSetShader(fakeGpu->fullVs.Get(), nullptr, 0);
@@ -703,7 +711,7 @@ int SIM_QVFR_TEST_MAIN() {
     }
     // Performance on the focus views: drawn smaller (even), upscaled to their size.
     up::settings_changed(settings(true, 50));
-    size_t smaller = 0, smallFrames = 0;
+    size_t smaller = 0, smallFrames = 0, smallFresh = 0;
     for (int f = 0; f < 30; ++f) {
         head[0] += 0.002f;
         seen.clear();
@@ -711,13 +719,15 @@ int SIM_QVFR_TEST_MAIN() {
         for (const Seen& s : seen)
             if (s.view >= 2 && s.width == 140 && s.height == 112 && s.outWidth == 280 && s.outHeight == 224) ++smaller;
         smallFrames += seen.size() == 4;
+        smallFresh += f >= 8 && fresh[0] && fresh[1] && fresh[2] && fresh[3];  // (0.9.13: past the scale's settling)
     }
     std::snprintf(
         what, sizeof(what),
         "focus scale 50: the focus views drawn 140x112 and upscaled to 280x224 in %zu evaluations (%zu frames "
-        "with four)",
-        smaller, smallFrames);
-    check(smaller >= 20, what);
+        "with four); frame generation's four views fresh in %zu of the last 22 frames (ac_framegen=1 with a reduced "
+        "focus size)",
+        smaller, smallFrames, smallFresh);
+    check(smaller >= 20 && smallFresh == 22, what);
     up::settings_changed(settings(true, 100));
     for (int f = 0; f < 10; ++f) {
         head[0] -= 0.002f;
@@ -966,6 +976,82 @@ int SIM_QVFR_TEST_MAIN() {
             control.find("FAIL as it must") != std::string::npos,
             ("dlss-steady control FAIL as it must (an upscaler moving its colour back by a negated jitter): " + control)
                 .c_str());
+    }
+    // ---- 0.9.13: W4's replay check while the eye is upscaled in place (the fake 1.25 times as bright) ----
+    // A chain with 1, 2 and 3 extra passes found by structure (blocks of frames), proven by a check that replays the post
+    // on the eye's scene as the post read it (upscaled); the control (ac_w4_check_resolve=1, the 0.9.12 check: the
+    // game's resolve replayed) refuses it: unlike pictures.
+    fakeMode = 3;
+    const auto chains = [&](const std::string& s, const char* verdict) {
+        size_t n = 0;
+        for (size_t p = s.find("found by structure "); p != std::string::npos; p = s.find("found by structure ", p + 1))
+            n += s.compare(p + 19, std::strlen(verdict), verdict) == 0;
+        return n;
+    };
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w3", L"1", ini.c_str());  // (W4's checks ride on W3's compares)
+    const size_t logUp = log_text().size();
+    Game g8;
+    check(new_session(g8, 1), "W4's check while upscaling: a fresh game");
+    const auto oneTwoThree = [](int f) { return 1 + (f / 60) % 3; };
+    still_run(g8, 100, 180, oneTwoThree);
+    a->session_destroyed();
+    const size_t logCtl = log_text().size();
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4_check_resolve", L"1", ini.c_str());
+    Game g9;
+    check(new_session(g9, 2), "W4's check control: a fresh game");
+    still_run(g9, 100, 90, [](int) { return 2; });
+    a->session_destroyed();
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4_check_resolve", nullptr, ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w3", L"0", ini.c_str());
+    {
+        const std::string up = log_text().substr(logUp, logCtl - logUp), ctl = log_text().substr(logCtl);
+        const size_t proven = chains(up, "PROVEN"), refused = chains(up, "REFUSED"),
+                     ctlRefused = chains(ctl, "REFUSED"), ctlProven = chains(ctl, "PROVEN");
+        const bool upLine =
+            has_text(up, "the post replayed on the eye's own scene as its post read it (upscaled in place)");
+        std::snprintf(
+            what, sizeof(what),
+            "W4's check with the eye upscaled in place (1-3 extra passes by structure): %zu chains proven, %zu "
+            "refused, the check's line names the upscaled scene: %s; control (ac_w4_check_resolve=1, the "
+            "game's resolve replayed): %zu refused, %zu proven -> FAIL as it must",
+            proven, refused, upLine ? "yes" : "NO", ctlRefused, ctlProven);
+        std::printf("    %s\n", what);
+        check(proven >= 3 && refused == 0 && upLine && ctlRefused >= 1 && ctlProven == 0, what);
+    }
+    // ---- 0.9.13: the look probe in a QVFR session with the upscaler (ac_look_probe=1), a still view ----
+    fakeMode = 2;
+    WritePrivateProfileStringW(L"mod_ac", L"ac_look_probe", L"1", ini.c_str());
+    const size_t logLook = log_text().size();
+    Game g10;
+    check(new_session(g10, 0), "the look probe's QVFR session: a fresh game");
+    head[0] = head[1] = head[2] = 0;
+    for (int f = 0; f < 780; ++f) frame(g10);
+    a->session_destroyed();
+    WritePrivateProfileStringW(L"mod_ac", L"ac_look_probe", nullptr, ini.c_str());
+    {
+        const std::string look = log_text().substr(logLook);
+        const auto line = [&](const char* t) {
+            const size_t at = look.find(t);
+            return at == std::string::npos ? std::string() : look.substr(at, look.find('\n', at) - at);
+        };
+        const std::string on = line("ac look: on (ac_look_probe 1"), sample = line("ac look (session "),
+                          flicker = line("ac look flicker (session "), saved = line("ac look save 1 "),
+                          focus = line("ac look save (session "), gate = line("ac gate look: "),
+                          summary = line("ac look summary (session "), readers = line("ac look readers (session ");
+        std::printf("    %s\n    %s\n    %s\n    %s\n    %s\n    %s\n    %s\n", sample.c_str(), flicker.c_str(),
+                    saved.c_str(), focus.c_str(), readers.c_str(), summary.c_str(), gate.c_str());
+        check(!on.empty() && on.find("QVFR, the eye offered 400x320") != std::string::npos, ("look on: " + on).c_str());
+        check(sample.find("QVFR): the final 400x320") != std::string::npos &&
+                  sample.find("the whole widened target: mean ") != std::string::npos &&
+                  sample.find("of 400x320") == std::string::npos,
+              ("look sample, QVFR: the final read, the widened scene's whole and the eye's part: " + sample).c_str());
+        check(flicker.find("alternations") != std::string::npos, ("look flicker window: " + flicker).c_str());
+        check(saved.find("queued as ac-look-") != std::string::npos &&
+                  focus.find("the focus picture of view") != std::string::npos &&
+                  focus.find("NOT queued") == std::string::npos,
+              ("look saves: the final, the scene and the focus picture: " + saved + " / " + focus).c_str());
+        check(gate.find("launch=qvfr") != std::string::npos && gate.find("-> PASS") != std::string::npos,
+              ("look gate, QVFR: " + gate).c_str());
     }
     fakeMode = 0;
     WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", nullptr, ini.c_str());

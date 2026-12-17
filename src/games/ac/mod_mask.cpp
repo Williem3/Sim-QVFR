@@ -70,7 +70,8 @@ void W0::mask_session_end() {
 }
 
 // The mesh for a w x h focus view: made again when the core's shape, margin or switch changed, or the size did.
-bool W0::mask_mesh(ID3D11DeviceContext* context, uint32_t w, uint32_t h) {
+// `w` x `h` the focus view as drawn; `ow` x `oh` its own size (larger where the upscaler draws it smaller).
+bool W0::mask_mesh(ID3D11DeviceContext* context, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) {
     bool on;
     SqvfrFocusArea area;
     int32_t margin;
@@ -124,12 +125,20 @@ bool W0::mask_mesh(ID3D11DeviceContext* context, uint32_t w, uint32_t h) {
         maskOutsideCells_.reset();
     }
     if (maskMeshSaid_++ < kMaskMeshSaidMax)
-        log(printf_string("mask: %s, margin %d texels, the %ux%u focus view: %s", maskT_.shape.c_str(), margin, w, h,
-                          maskMeshVertices_ ? printf_string("%u triangles over %.1f%% of it, drawn into each eye's depth "
-                                                            "before its scene (the core's mesh)",
-                                                            n / 3, 100.0 * share).c_str()
-                          : n               ? "its shaders or buffer couldn't be made: the focus view drawn whole"
-                                            : "nothing to mask (the plain box, or a margin past the rounding)"));
+        log(printf_string("mask: %s, margin %d texels, the %ux%u focus view%s: %s", maskT_.shape.c_str(), margin, w, h,
+                          w != ow || h != oh ? printf_string(" (drawn at the upscaler's render size, its output %ux%u: "
+                                                             "the mesh, its margin and the check's cells at the drawn "
+                                                             "size)",
+                                                             ow, oh)
+                                                   .c_str()
+                                             : "",
+                          maskMeshVertices_
+                              ? printf_string("%u triangles over %.1f%% of it, drawn into each eye's depth "
+                                              "before its scene (the core's mesh)",
+                                              n / 3, 100.0 * share)
+                                    .c_str()
+                          : n ? "its shaders or buffer couldn't be made: the focus view drawn whole"
+                              : "nothing to mask (the plain box, or a margin past the rounding)"));
     return maskMeshVertices_ > 0;
 }
 
@@ -194,7 +203,10 @@ void W0::mask_before_draw(ID3D11DeviceContext* context) {
     }
     const float fv[4] = {g.fv.x, g.fv.y, g.fv.w, g.fv.h};
     long r[4] = {};
-    if (!mask_mesh(context, g.fw, g.fh) || !mask_scissor(fv, depthWide_.askedW, r)) {
+    uint32_t dw = 0,
+             dh = 0;  // (0.9.13: the drawn size, smaller for the upscaler: the mesh and the check's cells at it)
+    mask_drawn_size(fv, dw, dh);
+    if (!mask_mesh(context, dw, dh, g.fw, g.fh) || !mask_scissor(fv, depthWide_.askedW, r)) {
         dsv->Release();
         return;
     }

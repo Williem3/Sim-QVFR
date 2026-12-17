@@ -52,6 +52,17 @@ inline uint32_t up_render_size(uint32_t output, double scale) {
     return std::max<uint32_t>(std::min<uint32_t>(2, output), n);
 }
 
+// W3's scene compare while the views jitter (0.9.13): A the eye's scene drawn with the jitter `eyeJ` (eye pixels), B the
+// room's focus view drawn with `focusJ` (its render pixels, `fvW` x `fvH`) over the focus rectangle `f` (x, y, w, h on
+// the eye). An image drawn with a jitter j shows at pixel p what the unjittered one shows at p - j, so B is read at the
+// unjittered place of A's pixel: B's uv moved by -eyeJ / f.wh + focusJ / fv.wh. Without it the two sides of the compare
+// lie up to half a pixel of each view apart (unlike pictures at the edges).
+inline void up_scene_compare_shift(const float (&eyeJ)[2], const float (&focusJ)[2], const float (&f)[4], float fvW,
+                                   float fvH, float (&uv)[2]) {
+    uv[0] = (f[2] > 0 ? -eyeJ[0] / f[2] : 0.0f) + (fvW > 0 ? focusJ[0] / fvW : 0.0f);
+    uv[1] = (f[3] > 0 ? -eyeJ[1] / f[3] : 0.0f) + (fvH > 0 ? focusJ[1] / fvH : 0.0f);
+}
+
 // The service's convention: a jitter (render pixels, x right, y down) of a w x h view as its clip shift.
 inline void up_clip_shift(float jx, float jy, uint32_t w, uint32_t h, double& cx, double& cy) {
     cx = w ? 2.0 * jx / w : 0;

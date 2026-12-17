@@ -9,6 +9,9 @@
 //    (640x512 asked, 400x320 drawn, the box kept), each with the room's geometry against the reference;
 //  - the log: the room, the size change, the clamp, W3's compares PASS, the W3 verdict PASS.
 #include <windows.h>
+#include <wincodec.h>
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -29,6 +32,7 @@
 #include "mod_api/plugin_adapter.h"
 #include "quad/views4_layout.h"
 #include "games/ac/mod_gate_logic.h"
+#include "games/ac/mod_look_logic.h"
 #include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
@@ -278,6 +282,35 @@ struct Game {
 
 std::string log_text() { return read_text(simqvfr::log_file()); }
 
+// 0.9.13 (the look probe's saves): a PNG's mean luminance on its 8-bit codes (Rec. 709 weights), by WIC; -1 unread.
+double png_mean(const std::wstring& path, UINT& w, UINT& h) {
+    w = h = 0;
+    ComPtr<IWICImagingFactory> f;
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> fr;
+    ComPtr<IWICFormatConverter> conv;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) ||
+        FAILED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) ||
+        FAILED(dec->GetFrame(0, &fr)) || FAILED(f->CreateFormatConverter(&conv)) ||
+        FAILED(conv->Initialize(fr.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0,
+                                WICBitmapPaletteTypeCustom)) ||
+        FAILED(conv->GetSize(&w, &h)) || !w || !h)
+        return -1;
+    std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4);
+    if (FAILED(conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(px.size()), px.data()))) return -1;
+    double sum = 0;
+    for (size_t i = 0; i + 3 < px.size(); i += 4) sum += acmod::look_luma(px[i], px[i + 1], px[i + 2]);
+    return sum / (static_cast<double>(w) * h);
+}
+// The file a "save <tag>: written <path> (" line of the core names.
+std::wstring saved_path(const std::string& log, const std::string& tag) {
+    const size_t at = log.find("save " + tag + ": written ");
+    if (at == std::string::npos) return L"";
+    const size_t p0 = at + tag.size() + 15, p1 = log.find(" (", p0);
+    const std::string p = log.substr(p0, p1 - p0);
+    return std::wstring(p.begin(), p.end());
+}
 
 // The scene drawn with focus edges `fe` (the reference), `fw` x `fh`, the screen plane by the eye pixel each focus pixel
 // shows; RGB floats.
@@ -350,6 +383,9 @@ int SIM_QVFR_TEST_MAIN() {
 #ifdef SQVFR_AC_OFF_TEST
     WritePrivateProfileStringW(L"mod_ac", L"ac_cost_window", L"10:100", ini.c_str());  // (the quiet window in 120 frames)
 #endif
+#ifdef SQVFR_AC_LOOK
+    WritePrivateProfileStringW(L"mod_ac", L"ac_look_probe", L"1", ini.c_str());  // (0.9.13: the look probe, stock)
+#endif
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     const size_t logStart = log_text().size();
     std::wstring path = SQVFR_AC_DLL;
@@ -401,13 +437,85 @@ int SIM_QVFR_TEST_MAIN() {
         if (made)
             stockGame.scene->GetDesc(&sd);
         check(made && sd.Width == SW, "the off test: the game's targets as it asks them (nothing widened)");
-        for (int f = 0; made && f < 120; ++f) {
+#ifdef SQVFR_AC_LOOK
+        const int stockFrames = 960;  // (0.9.13: past the look probe's first samples, a flicker window and a save)
+#else
+        const int stockFrames = 120;
+#endif
+        for (int f = 0; made && f < stockFrames; ++f) {
             stockGame.frame();
             a->frame_end();
             c0->Flush();  // (the game's present does it)
+            if (f % 50 == 0) Sleep(1);
         }
+#ifdef SQVFR_AC_LOOK
+        UINT fw0 = 0, fh0 = 0;
+        const std::vector<uint8_t> final0 =
+            made ? g0.read(stockGame.finalTex[0].Get(), 4, fw0, fh0) : std::vector<uint8_t>();
+#endif
         a->session_destroyed();
         const std::string log0 = log_text().substr(logStart);
+#ifdef SQVFR_AC_LOOK
+        {
+            // The probe's final numbers against the eye's final read here on the same grid (still frames: the same).
+            std::vector<float> grid(static_cast<size_t>(acmod::kLookGridW) * acmod::kLookGridH * 4);
+            for (uint32_t y = 0; y < acmod::kLookGridH && !final0.empty(); ++y)
+                for (uint32_t x = 0; x < acmod::kLookGridW; ++x) {
+                    const uint32_t px = static_cast<uint32_t>((x + 0.5) * fw0 / acmod::kLookGridW),
+                                   py = static_cast<uint32_t>((y + 0.5) * fh0 / acmod::kLookGridH);
+                    for (int k = 0; k < 4; ++k)
+                        grid[(static_cast<size_t>(y) * acmod::kLookGridW + x) * 4 + k] =
+                            final0[(static_cast<size_t>(py) * fw0 + px) * 4 + k] / 255.0f;
+                }
+            const acmod::LookPicture want =
+                acmod::look_picture(grid.data(), acmod::kLookGridW, acmod::kLookGridH, 0, acmod::kLookGridH);
+            const auto line = [&](const char* t) {
+                const size_t at = log0.find(t);
+                return at == std::string::npos ? std::string() : log0.substr(at, log0.find('\n', at) - at);
+            };
+            const std::string sample = line("ac look (session 1, scene frame 300, eye 0, stock)"),
+                              flicker = line("ac look flicker (session 1, eye 0, scene frames 601..720, stock)"),
+                              saved = line("ac look save 1 (session 1"), gate = line("ac gate look: "),
+                              control = line("ac gate look control: "), readers = line("ac look readers (session 1)");
+            std::printf("    %s\n    %s\n    %s\n    %s\n    %s\n    %s\n", sample.c_str(), flicker.c_str(),
+                        saved.c_str(), readers.c_str(), gate.c_str(), control.c_str());
+            double mean = -1;
+            const size_t m = sample.find("(8-bit steps, as stored): mean ");
+            if (m != std::string::npos) mean = std::atof(sample.c_str() + m + 31);
+            char what[300];
+            std::snprintf(what, sizeof(what),
+                          "the look probe, stock: eye 0's final mean %.2f in its line, %.2f from the final read here",
+                          mean, want.mean);
+            check(!sample.empty() && std::fabs(mean - want.mean) < 0.15 &&
+                      sample.find("no widened target") != std::string::npos,
+                  what);
+            check(!flicker.empty() && flicker.find("alternations 0;") != std::string::npos,
+                  ("the look probe, stock: a still view's flicker window, no alternation: " + flicker).c_str());
+            check(saved.find("a still moment") != std::string::npos && saved.find("NOT queued") == std::string::npos,
+                  ("the look probe, stock: the first save at a still moment: " + saved).c_str());
+            check(gate.find("launch=stock") != std::string::npos && gate.find("-> PASS") != std::string::npos,
+                  ("the look probe, stock: " + gate).c_str());
+            check(control.find("FAIL as it must") != std::string::npos, control.c_str());
+            // The saved final: a PNG whose mean is the final's (box-filtered: the mean stays).
+            UINT pw = 0, ph = 0;
+            const std::wstring png = saved_path(log0, "ac-look-s1-1-final-eye0");
+            const double pm = png.empty() ? -1 : png_mean(png, pw, ph);
+            double full = 0;
+            for (size_t i = 0; i + 3 < final0.size(); i += 4)
+                full += acmod::look_luma(final0[i], final0[i + 1], final0[i + 2]);
+            full /= std::max<size_t>(1, final0.size() / 4);
+            std::snprintf(what, sizeof(what),
+                          "the look probe, stock: the saved final %ls %ux%u, mean %.2f (the final's %.2f)", png.c_str(),
+                          pw, ph, pm, full);
+            check(pm >= 0 && pw == fw0 && ph == fh0 && std::fabs(pm - full) < 2.0, what);
+            const std::wstring scenePng = saved_path(log0, "ac-look-s1-1-scene-eye0");
+            UINT sw = 0, sh = 0;
+            check(!scenePng.empty() && png_mean(scenePng, sw, sh) >= 0 && sw == fw0,
+                  "the look probe, stock: the scene colour saved as a PNG of the eye's size");
+            DeleteFileW(png.c_str());
+            DeleteFileW(scenePng.c_str());
+        }
+#endif
         const auto has0 = [&](const char* t) { return log0.find(t) != std::string::npos; };
         const size_t at = log0.find("stock cost (session 1, the off test");
         std::printf("%s\n", at == std::string::npos ? "(no stock line)" : log0.substr(at, log0.find('\n', at) - at).c_str());
