@@ -1756,6 +1756,26 @@ private:
     UpSwitchTally upSwT_;
     UpInputsGate upIn_;
     UpSteadyTally upSteady_, upSteadyCtl_;
+    // 0.9.20: the focus views' motion against their vectors (mod_upscale_logic.h up_motion_sample): one point a frame
+    // per focus view, its eye's vector and its own copied into a staging texture, read back frames later.
+    void up_motion_take(ID3D11DeviceContext* context, int e);
+    void up_motion_read(ID3D11DeviceContext* context);
+    void up_motion_end();
+    struct UpMotionPrev {
+        uint64_t frame = UINT64_MAX;
+        float f[4] = {};
+    } upMotionPrev_[2];  // per tracker eye: the box of its last scene
+    struct UpMotionRead {
+        ID3D11Texture2D* staging = nullptr;
+        uint64_t frame = 0;
+        int view = 0;  // 2 or 3
+        float now[4] = {}, before[4] = {};
+        float rw = 0, rh = 0;
+    };
+    std::vector<UpMotionRead> upMotionReads_;
+    std::vector<ID3D11Texture2D*> upMotionFree_;
+    UpMotionWindow upMotionWin_[2], upMotionAll_;  // per focus view's line; the session's, both views
+    bool upMotionSaid_ = false;
     struct UpFollowRead {
         ID3D11Buffer* staging = nullptr;
         uint64_t frame = 0;

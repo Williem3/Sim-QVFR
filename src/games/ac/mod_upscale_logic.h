@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -764,6 +765,116 @@ inline std::string up_gate_steady_control(const UpSteadyTally& t, bool selftest,
                             static_cast<unsigned long long>(t.texels), static_cast<unsigned long long>(kUpSteadyMin))
                   .c_str()
             : "CHECK (the negated jitter came out steady too: the measure can't see a wrong sign)");
+}
+
+// ---- 0.9.20: the focus views' motion (the box's move against the vectors handed) ----
+//
+// A focus view shows the part of its eye the box covers, and the box follows the gaze: with the head and the scene
+// still, its picture moves by the box's move. The helper is handed the frame before's box (postProjectionBefore), so a
+// point's vector in the focus view is its eye's vector scaled to the focus view plus the box's move: v_f = s v_e + d,
+// s the focus pixels per eye pixel, d = (box now - box before) s (x right, y down, focus pixels). The residual is
+// |v_f - (s v_e + d)| at one point a frame; the control the same without d (vectors that don't carry the box's move).
+inline constexpr uint64_t kUpMotionWindow = 600;       // samples a line, per focus view
+inline constexpr double kUpMotionResidualPass = 0.25;  // focus pixels (the residual's median)
+inline constexpr double kUpMotionMoveMin = 0.25;       // the box's median move the control needs (focus pixels)
+inline constexpr uint64_t kUpMotionMin = 100;          // samples the verdict needs
+inline constexpr size_t kUpMotionKeep = 200000;        // samples kept for the session's verdict, per view
+
+struct UpMotionSample {
+    double move = 0, residual = 0, control = 0;  // focus pixels
+};
+// One point: the box (x, y, w, h on the eye, its pixels) now and the frame before, the focus view's render size, the
+// eye's vector at the point and the focus view's there (each in its own pixels). False: the box's size changed, or a
+// number isn't finite.
+inline bool up_motion_sample(const float (&now)[4], const float (&before)[4], float rw, float rh,
+                             const float (&vEye)[2], const float (&vFocus)[2], UpMotionSample& out) {
+    if (!(now[2] > 0) || !(now[3] > 0) || !(rw > 0) || !(rh > 0)) return false;
+    if (std::fabs(now[2] - before[2]) > 1e-4f * now[2] || std::fabs(now[3] - before[3]) > 1e-4f * now[3]) return false;
+    const double sx = static_cast<double>(rw) / now[2], sy = static_cast<double>(rh) / now[3];
+    const double dx = (static_cast<double>(now[0]) - before[0]) * sx,
+                 dy = (static_cast<double>(now[1]) - before[1]) * sy;
+    const double ex = sx * vEye[0], ey = sy * vEye[1];
+    out.move = std::hypot(dx, dy);
+    out.residual = std::hypot(vFocus[0] - (ex + dx), vFocus[1] - (ey + dy));
+    out.control = std::hypot(vFocus[0] - ex, vFocus[1] - ey);
+    return std::isfinite(out.move) && std::isfinite(out.residual) && std::isfinite(out.control);
+}
+
+struct UpMotionWindow {
+    std::vector<double> moves, residuals, controls;
+    uint64_t resets = 0;
+    size_t size() const { return moves.size(); }
+    void add(const UpMotionSample& s) {
+        if (moves.size() >= kUpMotionKeep) return;
+        moves.push_back(s.move);
+        residuals.push_back(s.residual);
+        controls.push_back(s.control);
+    }
+    void clear() { *this = UpMotionWindow(); }
+};
+inline double up_median(std::vector<double> v) {
+    if (v.empty()) return 0;
+    const size_t m = v.size() / 2;
+    std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(m), v.end());
+    return v[m];
+}
+inline double up_largest(const std::vector<double>& v) {
+    return v.empty() ? 0.0 : *std::max_element(v.begin(), v.end());
+}
+inline std::string up_motion_line(unsigned session, int view, const UpMotionWindow& w) {
+    return printf_string(
+        "ac upscale: focus motion (session %u, view %d): box moves median %.3f px, largest %.3f px; vectors' residual "
+        "against the box's move median %.3f px (largest %.3f); without the box's move %.3f px; resets %llu; "
+        "%zu samples (one point a frame, focus pixels)",
+        session, view, up_median(w.moves), up_largest(w.moves), up_median(w.residuals), up_largest(w.residuals),
+        up_median(w.controls), static_cast<unsigned long long>(w.resets), w.size());
+}
+// The session's verdict over both focus views' samples.
+inline std::string up_gate_focus_motion(const UpMotionWindow& t, bool live, bool& pass) {
+    const double r = up_median(t.residuals);
+    std::string why;
+    if (!live)
+        why = "not live";
+    else if (t.size() < kUpMotionMin)
+        why = printf_string("%zu samples, %llu needed", t.size(), static_cast<unsigned long long>(kUpMotionMin));
+    else if (!(r <= kUpMotionResidualPass))
+        why = printf_string("the vectors miss the box's move by over %.2f px (median)", kUpMotionResidualPass);
+    pass = why.empty();
+    return printf_string(
+        "ac gate dlss-focus-motion: samples=%zu box_move_median=%.3f box_move_max=%.3f residual_median=%.3f "
+        "residual_max=%.3f resets=%llu -> %s",
+        t.size(), up_median(t.moves), up_largest(t.moves), r, up_largest(t.residuals),
+        static_cast<unsigned long long>(t.resets), pass ? "PASS" : ("CHECK (" + why + ")").c_str());
+}
+// Its control: the same samples judged without the box's move must miss, when the box moved enough to tell.
+inline std::string up_gate_focus_motion_control(const UpMotionWindow& t, bool live, bool& failedAsItMust) {
+    const double c = up_median(t.controls), m = up_median(t.moves);
+    failedAsItMust = live && t.size() >= kUpMotionMin && m >= kUpMotionMoveMin && c > kUpMotionResidualPass;
+    return printf_string(
+        "ac gate dlss-focus-motion control: residual without the box's move median %.3f px (box move median %.3f px, "
+        "%zu samples) -> %s",
+        c, m, t.size(),
+        failedAsItMust            ? "FAIL as it must"
+        : !live                   ? "CHECK (not live)"
+        : t.size() < kUpMotionMin ? "CHECK (too few samples)"
+        : m < kUpMotionMoveMin    ? printf_string("CHECK (the box moved under %.2f px a frame (median): the gaze too "
+                                                  "still to tell)",
+                                                  kUpMotionMoveMin)
+                                        .c_str()
+                                  : "CHECK (the vectors without the box's move match too: the measure can't tell)");
+}
+
+// An IEEE half (the vectors' R16G16_FLOAT) as a float.
+inline float up_half(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1fu, man = h & 0x3ffu;
+    float v;
+    if (exp == 0)
+        v = std::ldexp(static_cast<float>(man), -24);
+    else if (exp == 31)
+        v = man ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+    else
+        v = std::ldexp(static_cast<float>(man | 0x400u), static_cast<int>(exp) - 25);
+    return sign ? -v : v;
 }
 
 }  // namespace acmod

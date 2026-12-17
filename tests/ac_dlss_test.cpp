@@ -6,6 +6,9 @@
 //    (control) gives the eye's jitter times the focus density instead;
 //  - the vectors' postProjection: the eye's jitter taken out of a jittered projection, and a focus view's remap after
 //    it plus the service's own clip shift, reproduce the clip as drawn;
+//  - 0.9.20, the focus views' motion: the box moved 3.5 focus pixels gives the helper's vector +3.5 (the frame before's
+//    box handed as postProjectionBefore; the current box for both, the control, gives 0), the measure's sample and its
+//    gate with the control;
 //  - render sizes (even, at most the output, scale 1 the output), the reset rule, the switch rule;
 //  - the gates' logic with their controls (dlss-inputs and its flipped sign, dlss-steady and its negated jitter);
 //  - two HUD shaders alternating: both found every frame;
@@ -170,6 +173,109 @@ void post_projection() {
     for (int i = 0; i < 16; ++i) same = same && plain[i] == old[i];
     check(allZero && same,
           "without jitter the postProjection is today's: all zero for an eye, the remap for a focus view");
+}
+
+// 0.9.20: the focus views' motion. The box moved right by 3.5 focus pixels between two frames, the head and the world
+// still, the eye jittered differently in each: the vector the helper makes (its convention: the frame before's clip
+// through postProjectionBefore, less this frame's through postProjection, in focus pixels) is +3.5, 0; the current box
+// for both (the control) gives 0. Then the measure's sample, a moving point, the gate and its control, the half decode.
+void focus_vector(const float (&remapNow)[4], const float (&remapBefore)[4], double cxNow, double cxBefore,
+                  const double (&c0)[4], const double (&c0Before)[4], bool sameBox, double (&vFocus)[2],
+                  double (&vEye)[2]) {
+    const double cy = -2 * 0.13 / H;
+    const double drawnNow[4] = {c0[0] + cxNow * c0[3], c0[1] + cy * c0[3], c0[2], c0[3]};
+    const double drawnBefore[4] = {c0Before[0] + cxBefore * c0Before[3], c0Before[1] + cy * c0Before[3], c0Before[2],
+                                   c0Before[3]};
+    double post[16], postBefore[16], n[4], b[4];
+    up_post_projection(cxNow, cy, remapNow, post);
+    up_post_projection(cxBefore, cy, sameBox ? remapNow : remapBefore, postBefore);
+    apply(post, drawnNow, n);
+    apply(postBefore, drawnBefore, b);
+    vFocus[0] = (b[0] / b[3] - n[0] / n[3]) * FW / 2;
+    vFocus[1] = -(b[1] / b[3] - n[1] / n[3]) * FH / 2;
+    up_post_projection(cxNow, cy, nullptr, post);
+    up_post_projection(cxBefore, cy, nullptr, postBefore);
+    apply(post, drawnNow, n);
+    apply(postBefore, drawnBefore, b);
+    vEye[0] = (b[0] / b[3] - n[0] / n[3]) * W / 2;
+    vEye[1] = -(b[1] / b[3] - n[1] / n[3]) * H / 2;
+}
+
+void focus_motion() {
+    float focus[4];
+    w2_focus_tan(kEyeTan[0], -0.05f, 0.02f, 0.25, 0.25, focus);
+    const W2Rect fNow = w2_on_eye(kEyeTan[0], focus, static_cast<float>(W), static_cast<float>(H));
+    W2Rect fBefore = fNow;
+    fBefore.x -= 3.5f * fNow.w / FW;  // the box 3.5 focus pixels to the left the frame before
+    const W2Rect full = {0, 0, static_cast<float>(W), static_cast<float>(H)};
+    float rNow[4], rBefore[4];
+    w2_remap(full, fNow, rNow);
+    w2_remap(full, fBefore, rBefore);
+    const double w = 12.0, c0[4] = {-0.11 * w, 0.05 * w, 0.99 * w, w};  // a road point 12 m out, in the box
+    const double cxNow = 2 * 0.31 / W, cxBefore = 2 * -0.44 / W;
+    double v[2], ve[2], vc[2], vce[2];
+    focus_vector(rNow, rBefore, cxNow, cxBefore, c0, c0, false, v, ve);
+    focus_vector(rNow, rBefore, cxNow, cxBefore, c0, c0, true, vc, vce);
+    char what[400];
+    std::snprintf(what, sizeof(what),
+                  "focus motion: box at %.3f -> %.3f eye px (a %.5f, b %.6f -> %.6f): the helper's vector %.4f, %.4f "
+                  "focus px (expected +3.5, 0), the eye's %.4f, %.4f; control (the current box for both): %.4f, %.4f",
+                  fBefore.x, fNow.x, rNow[0], rBefore[1], rNow[1], v[0], v[1], ve[0], ve[1], vc[0], vc[1]);
+    check(std::fabs(v[0] - 3.5) < 2e-3 && std::fabs(v[1]) < 2e-3 && std::fabs(ve[0]) < 1e-6 &&
+              std::fabs(ve[1]) < 1e-6 && std::fabs(vc[0]) < 1e-3,
+          what);
+    // The measure's sample on it, and on a point that moved in the world (the eye's vector not zero).
+    const float now[4] = {fNow.x, fNow.y, fNow.w, fNow.h}, before[4] = {fBefore.x, fBefore.y, fBefore.w, fBefore.h};
+    UpMotionSample s, sm, sc;
+    const float vE[2] = {static_cast<float>(ve[0]), static_cast<float>(ve[1])},
+                vF[2] = {static_cast<float>(v[0]), static_cast<float>(v[1])},
+                vC[2] = {static_cast<float>(vc[0]), static_cast<float>(vc[1])};
+    const bool ok = up_motion_sample(now, before, FW, FH, vE, vF, s);
+    const double moved[4] = {c0[0] + 0.004 * w, c0[1] - 0.003 * w, c0[2], w};
+    focus_vector(rNow, rBefore, cxNow, cxBefore, c0, moved, false, v, ve);
+    const float vE2[2] = {static_cast<float>(ve[0]), static_cast<float>(ve[1])},
+                vF2[2] = {static_cast<float>(v[0]), static_cast<float>(v[1])};
+    const bool okm = up_motion_sample(now, before, FW, FH, vE2, vF2, sm);
+    const bool okc = up_motion_sample(now, before, FW, FH, vE, vC, sc);
+    std::snprintf(what, sizeof(what),
+                  "the measure's sample: move %.4f residual %.5f control %.4f; a moving point (eye %.3f,%.3f px) "
+                  "residual %.5f; the control's vectors residual %.4f",
+                  s.move, s.residual, s.control, ve[0], ve[1], sm.residual, sc.residual);
+    check(ok && okm && okc && std::fabs(s.move - 3.5) < 1e-3 && s.residual < 5e-3 &&
+              std::fabs(s.control - 3.5) < 5e-3 && sm.residual < 5e-3 && std::fabs(sc.residual - 3.5) < 5e-3,
+          what);
+    float bigger[4] = {before[0], before[1], before[2] * 1.01f, before[3]};
+    check(!up_motion_sample(now, bigger, FW, FH, vE, vF, s), "the measure's sample: a box of another size is skipped");
+    // The gate: 200 frames of a wandering box (0.2 to 4 px) with vectors carrying it, and without it (the control).
+    UpMotionWindow right, wrong, still;
+    for (int i = 0; i < 200; ++i) {
+        const double d = 0.2 + 3.8 * ((i * 37) % 100) / 100.0;
+        const float b2[4] = {now[0] - static_cast<float>(d * now[2] / FW), now[1], now[2], now[3]};
+        const float zero[2] = {0, 0}, carry[2] = {static_cast<float>(d), 0};
+        UpMotionSample a, c;
+        up_motion_sample(now, b2, FW, FH, zero, carry, a);
+        up_motion_sample(now, b2, FW, FH, zero, zero, c);
+        right.add(a);
+        wrong.add(c);
+        up_motion_sample(now, now, FW, FH, zero, zero, a);
+        still.add(a);
+    }
+    right.resets = 1;
+    bool pass = false, failed = false, wrongPass = true, stillFailed = true;
+    const std::string g = up_gate_focus_motion(right, true, pass),
+                      gc = up_gate_focus_motion_control(right, true, failed);
+    const std::string gw = up_gate_focus_motion(wrong, true, wrongPass),
+                      gs = up_gate_focus_motion_control(still, true, stillFailed);
+    std::printf("    %s\n    %s\n    %s\n    %s\n    %s\n", g.c_str(), gc.c_str(), gw.c_str(), gs.c_str(),
+                up_motion_line(3, 2, right).c_str());
+    check(pass && g.find("-> PASS") != std::string::npos, "dlss-focus-motion PASS: vectors that carry the box's move");
+    check(failed && gc.find("FAIL as it must") != std::string::npos,
+          "dlss-focus-motion control FAIL as it must: the same samples without the box's move miss");
+    check(!wrongPass, "dlss-focus-motion: vectors that don't carry the box's move are a CHECK");
+    check(!stillFailed && gs.find("too still to tell") != std::string::npos,
+          "dlss-focus-motion control: a still box can't tell (CHECK)");
+    check(up_half(0x3C00) == 1.0f && up_half(0xC100) == -2.5f && up_half(0x4300) == 3.5f && up_half(0) == 0.0f,
+          "the vectors' half floats decoded");
 }
 
 void sizes_and_rules() {
@@ -1088,6 +1194,7 @@ int SIM_QVFR_TEST_MAIN() {
     mesh_bounds();
     focus_jitter();
     post_projection();
+    focus_motion();
     sizes_and_rules();
     gates();
     hud_shaders();

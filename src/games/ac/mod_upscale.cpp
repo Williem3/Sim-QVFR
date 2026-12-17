@@ -414,6 +414,7 @@ void W0::up_session_end() {
             static_cast<unsigned long long>(upFocusStretched_),
             here ? "upscale_stop called" : "upscale_stop left to the core's session end (not the drawing thread)"));
     }
+    up_motion_end();  // (0.9.20)
     upStarted_ = false;
     for (UpFollowRead& r : upFollowReads_) drop(r.staging);
     upFollowReads_.clear();
@@ -682,6 +683,130 @@ void W0::up_scene_end(ID3D11DeviceContext* context, int e) {
             up_vectors_done(in, e, focus);
         }
     }
+    up_motion_take(context, e);  // (0.9.20)
+}
+
+// 0.9.20: one point of eye e's focus view a frame: its vector and its eye's at the same place copied (one texel each)
+// into a staging texture, with the box now and the frame before's; up_motion_read judges them (up_motion_sample).
+void W0::up_motion_take(ID3D11DeviceContext* context, int e) {
+    const W2Eye& g = w2Frame_[e];
+    const int v = g.view & 1;
+    UpMotionPrev& prev = upMotionPrev_[e];
+    const float now[4] = {g.f.x, g.f.y, g.f.w, g.f.h}, before[4] = {prev.f[0], prev.f[1], prev.f[2], prev.f[3]};
+    const bool havePrev = prev.frame != UINT64_MAX && prev.frame + 1 == current_;
+    const bool valid = g.valid && !w1OffFrame_;
+    prev.frame = valid ? current_ : UINT64_MAX;
+    std::memcpy(prev.f, now, sizeof(now));
+    const UpView &eye = upView_[v], &foc = upView_[2 + v];
+    if (!valid || !havePrev || quiet_ || eye.vectorsFrame != current_ || foc.vectorsFrame != current_ ||
+        upMotionReads_.size() >= 8)
+        return;
+    auto* em = static_cast<ID3D11Texture2D*>(eye.out.motionTexture);
+    auto* fm = static_cast<ID3D11Texture2D*>(foc.out.motionTexture);
+    D3D11_TEXTURE2D_DESC ed = {}, fd = {};
+    if (em) em->GetDesc(&ed);
+    if (fm) fm->GetDesc(&fd);
+    const uint32_t rw = static_cast<uint32_t>(g.fv.w), rh = static_cast<uint32_t>(g.fv.h);
+    const char* why = nullptr;
+    if (!em || !fm)
+        why = "no vectors texture from the helper";
+    else if (ed.Format != DXGI_FORMAT_R16G16_FLOAT || fd.Format != DXGI_FORMAT_R16G16_FLOAT)
+        why = "the vectors aren't R16G16_FLOAT";
+    else if (fd.Width < rw || fd.Height < rh || !rw || !rh || g.f.w <= 0 || g.f.h <= 0)
+        why = "the focus view's vectors are smaller than its render size";
+    if (!upMotionSaid_) {
+        upMotionSaid_ = true;
+        up_log(printf_string(
+            "ac upscale: focus motion measure (session %u, frame %llu): %s; one point a frame per focus view (five "
+            "places in turn), its vector against its eye's at the same place scaled to the focus view plus the box's "
+            "move since the frame before; a line per %llu samples a view, 'ac gate dlss-focus-motion' at the session's "
+            "end",
+            sessions_, static_cast<unsigned long long>(current_), why ? printf_string("OFF (%s)", why).c_str() : "on",
+            static_cast<unsigned long long>(kUpMotionWindow)));
+    }
+    if (why) return;
+    // The place: the focus view's centre, then four points halfway to its corners, in turn.
+    static constexpr float kAt[5][2] = {{0.5f, 0.5f}, {0.25f, 0.25f}, {0.75f, 0.25f}, {0.25f, 0.75f}, {0.75f, 0.75f}};
+    const float* at = kAt[current_ % 5];
+    const uint32_t qx = (std::min)(rw - 1, static_cast<uint32_t>(at[0] * rw)),
+                   qy = (std::min)(rh - 1, static_cast<uint32_t>(at[1] * rh));
+    const double px = g.f.x + (qx + 0.5) * g.f.w / rw, py = g.f.y + (qy + 0.5) * g.f.h / rh;
+    if (px < 0 || py < 0 || px >= ed.Width || py >= ed.Height) return;  // (the box past the eye's edge there)
+    const uint32_t ex = static_cast<uint32_t>(px), ey = static_cast<uint32_t>(py);
+    ID3D11Texture2D* st = nullptr;
+    if (!upMotionFree_.empty()) {
+        st = upMotionFree_.back();
+        upMotionFree_.pop_back();
+    } else {
+        const D3D11_TEXTURE2D_DESC sd = {
+            2, 1, 1, 1, DXGI_FORMAT_R16G16_FLOAT, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+        if (FAILED(device_->CreateTexture2D(&sd, nullptr, &st)) || !st) return;
+    }
+    const D3D11_BOX eb = {ex, ey, 0, ex + 1, ey + 1, 1}, fb = {qx, qy, 0, qx + 1, qy + 1, 1};
+    context->CopySubresourceRegion(st, 0, 0, 0, 0, em, 0, &eb);
+    context->CopySubresourceRegion(st, 0, 1, 0, 0, fm, 0, &fb);
+    UpMotionRead r;
+    r.staging = st;
+    r.frame = current_;
+    r.view = 2 + v;
+    std::memcpy(r.now, now, sizeof(now));
+    std::memcpy(r.before, before, sizeof(before));
+    r.rw = static_cast<float>(rw);
+    r.rh = static_cast<float>(rh);
+    upMotionReads_.push_back(r);
+}
+
+void W0::up_motion_read(ID3D11DeviceContext* context) {
+    for (auto it = upMotionReads_.begin(); it != upMotionReads_.end();) {
+        if (current_ < it->frame + 2) {
+            ++it;
+            continue;
+        }
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        const HRESULT hr = context->Map(it->staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING && current_ < it->frame + kUpReadGiveUp) {
+            ++it;
+            continue;
+        }
+        if (hr == S_OK && m.pData) {
+            uint16_t h[4];
+            std::memcpy(h, m.pData, sizeof(h));
+            context->Unmap(it->staging, 0);
+            const float vEye[2] = {up_half(h[0]), up_half(h[1])}, vFocus[2] = {up_half(h[2]), up_half(h[3])};
+            UpMotionSample s;
+            if (up_motion_sample(it->now, it->before, it->rw, it->rh, vEye, vFocus, s)) {
+                UpMotionWindow& w = upMotionWin_[it->view - 2];
+                w.add(s);
+                upMotionAll_.add(s);
+                if (w.size() >= kUpMotionWindow) {
+                    up_log(up_motion_line(sessions_, it->view, w));
+                    w.clear();
+                }
+            }
+        }
+        upMotionFree_.push_back(it->staging);
+        it = upMotionReads_.erase(it);
+    }
+}
+
+// The session's end: the views' last partial lines, the verdict and its control, the staging textures released.
+void W0::up_motion_end() {
+    if (upStarted_ && upMotionSaid_) {
+        for (int k = 0; k < 2; ++k)
+            if (upMotionWin_[k].size() >= kUpMotionWindow / 10)
+                up_log(up_motion_line(sessions_, 2 + k, upMotionWin_[k]));
+        bool pass = false;
+        up_log(up_gate_focus_motion(upMotionAll_, true, pass) + printf_string(" [session %u]", sessions_));
+        up_log(up_gate_focus_motion_control(upMotionAll_, true, pass) + printf_string(" [session %u]", sessions_));
+    }
+    for (UpMotionRead& r : upMotionReads_) drop(r.staging);
+    upMotionReads_.clear();
+    for (ID3D11Texture2D*& t : upMotionFree_) drop(t);
+    upMotionFree_.clear();
+    for (UpMotionWindow& w : upMotionWin_) w.clear();
+    upMotionAll_.clear();
+    for (UpMotionPrev& p : upMotionPrev_) p = UpMotionPrev();
+    upMotionSaid_ = false;
 }
 
 // After a draw of an eye's post (draw_call_after): the first one writing an eye-size single-sample float target while
@@ -1291,6 +1416,10 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D*
         in.jitter[1] = u.handed[1];
         in.reset = up_reset(u.lastEval, current_) || upVarReset_[v] ? 1 : 0;
         upVarReset_[v] = false;
+        if (in.reset) {  // (0.9.20: the focus motion's lines count them)
+            ++upMotionWin_[v - 2].resets;
+            ++upMotionAll_.resets;
+        }
         in.fovY = static_cast<float>(std::atan(g.focusTan[2]) - std::atan(g.focusTan[3]));
         ok = sqvfr::upscale_evaluate(host_, context, in);
     }
@@ -1548,6 +1677,7 @@ void W0::up_read(ID3D11DeviceContext* context) {
         drop(it->ts[1]);
         it = upTimings_.erase(it);
     }
+    up_motion_read(context);  // (0.9.20)
 }
 
 void W0::up_gate_lines() {
