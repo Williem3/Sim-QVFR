@@ -2168,6 +2168,68 @@ void vram_logic_checks() {
           "vram gate frame: usage=10200MB stays, 10201MB fails safe (guard 10200MB)");
     check(mv::vram_over(100 * kMB, kBudget, 85, true) && !mv::vram_over(11999 * kMB, kBudget, 0, true),
           "vram gate frame: the OS's budget under the usage fails safe; guard 0 never does");
+    // The guard over time (VramGuard), on a trace like f1d12's race start: 90 fps frames, the OS's budget dipping for one
+    // frame (11316 of 11885 MB, past 95%), then a second at 90%; a sustained overload; a recovery; flapping.
+    {
+        mv::VramGuard g;
+        g.percent = 95;
+        const uint64_t budget = 11885 * kMB, dipBudget = 11843 * kMB;
+        int pauses = 0, resumes = 0;
+        double t = 0, pausedAt = -1, resumedAt = -1;
+        auto run = [&](double ms, uint64_t usage, uint64_t b, bool os = false) {
+            for (const double end = t + ms; t < end; t += 11) {
+                const mv::VramGuard::Step st = g.step(t, usage, b, os);
+                if (st == mv::VramGuard::kPause) ++pauses, pausedAt = t;
+                if (st == mv::VramGuard::kResume) ++resumes, resumedAt = t;
+            }
+        };
+        run(1000, 10700 * kMB, budget);   // 90%
+        run(11, 11316 * kMB, dipBudget);  // one frame past 95% of a dipped budget
+        const bool oldLatch = mv::vram_over(11316 * kMB, dipBudget, 95, false);
+        run(2000, 10700 * kMB, budget);
+        const bool dipKept = pauses == 0;
+        run(1900, 11400 * kMB, budget);  // past the guard for 1.9 s: still on
+        const bool notYet = pauses == 0;
+        run(300, 11400 * kMB, budget);  // ... 2.2 s: paused
+        const bool paused = pauses == 1 && g.paused;
+        run(5000, 11100 * kMB, budget);  // 93.4%: under the guard, not under its lower mark (92%): stays paused
+        const bool between = resumes == 0;
+        const double underStart = t;
+        run(3500, 10700 * kMB, budget);  // 90% for 3.5 s: on again after 3 s
+        const bool resumed = resumes == 1 && !g.paused;
+        const double resumeAfter = resumedAt - underStart;
+        // Flapping: two more pauses within the minute: the third holds the resume 30 s more.
+        run(2100, 11400 * kMB, budget);
+        run(3100, 10700 * kMB, budget);
+        run(2100, 11400 * kMB, budget);
+        const bool flapping = pauses == 3 && g.flapping;
+        run(3100, 10700 * kMB, budget);
+        const bool held = g.paused;
+        run(30000, 10700 * kMB, budget);
+        const bool afterHold = !g.paused;
+        // Over the OS's budget itself: paused after half a second.
+        mv::VramGuard o;
+        o.percent = 95;
+        int oPauses = 0;
+        for (double tt = 0; tt < 600; tt += 11)
+            oPauses += o.step(tt, 11900 * kMB, budget, false) == mv::VramGuard::kPause ? 1 : 0;
+        const bool osPaused = oPauses == 1 && o.byOs;
+        const bool ok = dipKept && notYet && paused && between && resumed && resumeAfter >= 3000 &&
+                        resumeAfter < 3100 && flapping && held && afterHold && osPaused;
+        std::printf(
+            "d3d12 multiview gate vram guard: dip_kept=%d sustained_1.9s_on=%d paused_at_2s=%d between_marks_paused=%d "
+            "resumed=%d (after %.0f ms under the lower mark) flapping_held=%d/%d then_on=%d os_over_paused=%d -> %s\n",
+            dipKept, notYet, paused, between, resumed, resumeAfter, flapping, held, afterHold, osPaused,
+            ok ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate vram guard control: the old latch on the one-frame dip: over=%d (off for the "
+            "session) -> %s\n",
+            oldLatch, oldLatch ? "FAIL as it must" : "CHECK");
+        check(ok && oldLatch,
+              "vram guard: a one-frame dip changes nothing; 2 s past the guard pauses; under the lower "
+              "mark for 3 s resumes; a third pause in a minute holds 30 s; over the OS's budget 0.5 s "
+              "pauses");
+    }
 }
 
 // Instance doubling's pure parts: the twin layout's step rates, a command signature's layout, the bytes copied, which

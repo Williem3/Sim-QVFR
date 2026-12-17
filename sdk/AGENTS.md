@@ -359,9 +359,13 @@ pass and switches them in. What each side does:
   Memory guard (`[experiment] ace_multiview_vram_guard_percent`, 85 by default, 0 off): a room's second slice or a
   texture of the core's (veils, probes, hand-backs, depth stages, debug images, the heap tail) is made only while the
   process's video memory use plus it stays under that share of its OS budget (else the texture as the game asked, or
-  the core's left out: `memory: <what> (N MB) not made: ...` once per kind); a frame past it, or the OS lowering the
-  budget under the use, turns the focus views and stages off for the session (`memory: over the guard (U of B MB,
-  guard G%): focus views and stages off for the session`; rooms already made stay).
+  the core's left out: `memory: <what> (N MB) not made: ...` once per kind). Past it for 2 s, or over the OS's budget
+  itself for 0.5 s, pauses the focus views and stages (`memory: past the guard for 2.0 s (U of B MB, guard G% = N MB):
+  focus views and stages PAUSED, nothing new of ours; on again under L MB for 3.0 s; ours: ...`); under the guard less
+  3% of the budget for 3 s turns them on again (`memory: under L MB for 3.0 s (...): focus views and stages ON
+  again`); a third pause within a minute holds the next resume 30 s more (`FLAPPING`). A frame or two past it (the
+  OS's budget dipping as other processes take video memory) changes nothing. What is made stays (the rooms can't be
+  shrunk live). Every 10 s `memory: ours: rooms' second slices N MB (R rooms, ...), <textures made through the guard>`.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
   F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded

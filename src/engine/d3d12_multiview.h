@@ -107,7 +107,8 @@ struct Options {
     // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): a room's second slice or a
     // texture of ours (veils, probes, hand-backs, depth stages, the debug images, the heap tail) is made only while the
     // process's usage plus it stays under this share of its budget (else the texture as the game asked, or ours left
-    // out); a frame past it (or the OS lowering the budget under the usage) fails safe for the session.
+    // out); past it for 2 s (or over the OS's budget for 0.5 s) pauses the focus views and stages until the usage is
+    // under the guard less 3% of the budget for 3 s (VramGuard; a third pause in a minute holds 30 s more).
     uint32_t vramGuardPercent = 85;
     // The check ([experiment] ace_multiview_check, off by default): at each focus image phase change and every 5 s, a
     // small readback of the focus image and the eye over the box edge (and the tonemap input's slices), logged; the

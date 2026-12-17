@@ -138,8 +138,12 @@ std::atomic<uint64_t> counts[kCounts] = {};
 void bump(Count c, uint64_t n = 1) {
     counts[c].fetch_add(n, std::memory_order_relaxed);
 }
+// The memory guard's pause (vram_frame): while the process is past it the focus views and stages are off and nothing
+// new of ours is made; on again once it is under the lower mark for a while (never a fail-safe for the session).
+std::atomic<bool> vramOver{false};
 bool is_active() {
-    return sessionOk.load(std::memory_order_acquire) && !failed.load(std::memory_order_acquire);
+    return sessionOk.load(std::memory_order_acquire) && !failed.load(std::memory_order_acquire) &&
+           !vramOver.load(std::memory_order_acquire);
 }
 // Instance doubling's own counts (not mv12::Count: the ABI mirrors that list). Stereo draws under a ready twin left as
 // the game made them, by DoubleVerdict; stereo ExecuteIndirects left so, by EiLeft; argument bytes copied.
@@ -259,8 +263,10 @@ struct Room {
     uint32_t mips, samples;
     uint64_t generation;
     uint64_t bytes = 0;  // both slices, as the device sizes them
+    uint64_t slice = 0;  // ... of them the second slice's (ours: the game asked for one)
 };
-std::atomic<uint64_t> roomBytes{0};  // the rooms alive, both slices
+std::atomic<uint64_t> roomBytes{0}, roomSliceBytes{0};  // the rooms alive, both slices; of them the second slices
+std::atomic<uint32_t> roomsLive{0};
 SRWLOCK roomLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12Resource*, Room> rooms;  // under roomLock; no reference held (the sentinel drops it)
 std::atomic<uint64_t> roomGeneration{0};
@@ -718,6 +724,8 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     AcquireSRWLockExclusive(&roomLock);
     if (const auto it = rooms.find(r); it != rooms.end() && (!generation || it->second.generation == generation)) {
         roomBytes.fetch_sub(it->second.bytes);
+        roomSliceBytes.fetch_sub(it->second.slice);
+        roomsLive.fetch_sub(1);
         rooms.erase(it);
         erased = true;
     }
@@ -986,7 +994,8 @@ HANDLE budgetEvent = nullptr;         // the OS's budget-change notification on 
 std::atomic<uint64_t> vramTestUsage{0}, vramTestBudget{0};  // the tests' figures (budget 0: the adapter's)
 std::atomic<uint64_t> vramRefused{0};                       // things of ours the guard left out
 std::atomic<uint32_t> vramSaid{0};                          // one bit a VramWhat: logged once
-std::atomic<bool> vramOver{false};                          // past the guard in a frame: nothing more of ours
+std::atomic<uint64_t> vramMade[16] = {};                    // bytes of ours made through the guard, by VramWhat
+VramGuard vramGuard;                                        // (vram_frame's thread only)
 
 enum VramWhat : uint32_t {
     kVramRoom,
@@ -998,13 +1007,14 @@ enum VramWhat : uint32_t {
     kVramDepthStage,
     kVramTail,
     kVramFinal,
-    kVramArgRing
+    kVramArgRing,
+    kVramAa
 };
-constexpr const char* kVramNames[] = {"a room texture's second slice", "a veil texture",
-                                      "a hand-back texture",           "the slice probe's buffers",
-                                      "the debug copy texture",        "the debug image",
-                                      "a depth stage (DLSS copy)",     "the heap tail",
-                                      "the final pass's texture",      "the ExecuteIndirect argument ring"};
+constexpr const char* kVramNames[] = {
+    "a room texture's second slice",     "a veil texture",         "a hand-back texture",
+    "the slice probe's buffers",         "the debug copy texture", "the debug image",
+    "a depth stage (DLSS copy)",         "the heap tail",          "the final pass's texture",
+    "the ExecuteIndirect argument ring", "a focus AA texture"};
 constexpr const char* kVramThen[] = {"the texture made as the game asked (no room, its passes get no focus views)",
                                      "its pass kept single",
                                      "the focus view not handed back",
@@ -1014,7 +1024,8 @@ constexpr const char* kVramThen[] = {"the texture made as the game asked (no roo
                                      "the focus view not copied out",
                                      "the heap made as asked, its passes stay single",
                                      "the final pass kept single",
-                                     "stereo ExecuteIndirects left as the game made them (eyes only)"};
+                                     "stereo ExecuteIndirects left as the game made them (eyes only)",
+                                     "that focus view not anti-aliased"};
 
 // The process's local video memory (usage, budget) on `d`'s adapter. False: not known (the guard then allows).
 bool memory_info(ID3D12Device* d, DXGI_QUERY_VIDEO_MEMORY_INFO& local) {
@@ -1070,8 +1081,10 @@ bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what) {
     if (!pct) return true;
     DXGI_QUERY_VIDEO_MEMORY_INFO m{};
     const bool known = memory_info(d, m);
-    if (!vramOver.load(std::memory_order_relaxed) && (!known || vram_allows(m.CurrentUsage, m.Budget, extra, pct)))
+    if (!vramOver.load(std::memory_order_relaxed) && (!known || vram_allows(m.CurrentUsage, m.Budget, extra, pct))) {
+        vramMade[what].fetch_add(extra, std::memory_order_relaxed);
         return true;
+    }
     vramRefused.fetch_add(1);
     if (!(vramSaid.fetch_or(1u << what) & (1u << what)))
         logf(
@@ -1080,7 +1093,7 @@ bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what) {
             kVramNames[what], static_cast<unsigned long long>(extra >> 20),
             static_cast<unsigned long long>(m.CurrentUsage >> 20), static_cast<unsigned long long>(m.Budget >> 20), pct,
             static_cast<unsigned long long>(vram_guard_bytes(m.Budget, pct) >> 20),
-            vramOver.load() ? " (past it in a frame already)" : "", kVramThen[what]);
+            vramOver.load() ? " (paused: past it for a while)" : "", kVramThen[what]);
     return false;
 }
 
@@ -1171,16 +1184,27 @@ void note_room(void* object, const D3D12_RESOURCE_DESC& d, const char* how) {
     // The mips as made: MipLevels 0 asks the whole chain, and every slice-1 subresource index counts them.
     const D3D12_RESOURCE_DESC real = real_desc(r);
     const uint32_t mips = mip_count(real);
-    uint64_t bytes = 0;
+    uint64_t bytes = 0, one = 0;
     {
         ComPtr<ID3D12Device> dev;
-        if (SUCCEEDED(r->GetDevice(IID_PPV_ARGS(&dev))))
+        D3D12_RESOURCE_DESC asked = real;
+        asked.DepthOrArraySize = 1;
+        if (SUCCEEDED(r->GetDevice(IID_PPV_ARGS(&dev)))) {
             bytes = dev->GetResourceAllocationInfo(0, 1, &real).SizeInBytes;
+            one = dev->GetResourceAllocationInfo(0, 1, &asked).SizeInBytes;
+        }
     }
+    const uint64_t slice = bytes > one ? bytes - one : 0;
     AcquireSRWLockExclusive(&roomLock);
-    if (const auto old = rooms.find(r); old != rooms.end()) roomBytes.fetch_sub(old->second.bytes);
-    rooms[r] = {d.Format, mips, d.SampleDesc.Count, generation, bytes};
+    if (const auto old = rooms.find(r); old != rooms.end()) {
+        roomBytes.fetch_sub(old->second.bytes);
+        roomSliceBytes.fetch_sub(old->second.slice);
+        roomsLive.fetch_sub(1);
+    }
+    rooms[r] = {d.Format, mips, d.SampleDesc.Count, generation, bytes, slice};
     roomBytes.fetch_add(bytes);
+    roomSliceBytes.fetch_add(slice);
+    roomsLive.fetch_add(1);
     ReleaseSRWLockExclusive(&roomLock);
     if (!attach_sentinel(r, kKindRoom, generation) && say(kSayDropped, 4))
         logf("d3d12 multiview: room texture %p: its lifetime can't be followed (private data refused)", object);
@@ -12265,11 +12289,25 @@ void post_frame() {
     }
 }
 
-// Each frame: the process past the guard (or the OS lowered its budget below its usage): the focus views and the stages
-// off for the session (fail_safe; the rooms made stay, they can't be shrunk safely), no more rooms or textures of ours.
+// Our video memory by kind: the rooms' second slices (live), the textures and tail made through the guard (focus AA's
+// net of those let go; the others as made); the mod's DLSS features and FSR's contexts aren't the core's to see.
+std::string vram_footprint() {
+    auto mb = [](uint64_t v) { return std::to_string((v + (1 << 19)) >> 20); };
+    std::string t = "ours: rooms' second slices " + mb(roomSliceBytes.load()) + " MB (" +
+                    std::to_string(roomsLive.load()) + " rooms, " + mb(roomBytes.load()) + " MB both slices)";
+    for (uint32_t w = 0; w <= kVramAa; ++w) {
+        if (w == kVramRoom || !vramMade[w].load()) continue;
+        t += std::string(", ") + kVramNames[w] + (w == kVramAa ? " " : " (made) ") + mb(vramMade[w].load()) + " MB";
+    }
+    return t + "; not counted: the mod's DLSS features, FSR's contexts";
+}
+
+// Each frame: the guard over time (VramGuard): paused after being past it for a while (or over the OS's budget itself),
+// on again under its lower mark for a while; one frame past it (the OS's budget dipping) changes nothing. Paused: the
+// focus views and stages off (is_active), nothing new of ours; what is made stays (the rooms can't be shrunk live).
 void vram_frame() {
     const uint32_t pct = opts.vramGuardPercent;
-    if (!pct || vramOver.load(std::memory_order_relaxed) || !device) return;
+    if (!device) return;
     auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     DXGI_QUERY_VIDEO_MEMORY_INFO m{};
     if (!memory_info(device.Get(), m)) return;
@@ -12280,13 +12318,28 @@ void vram_frame() {
             logf("d3d12 multiview: memory: the OS changed the process's budget to %llu MB (it uses %llu MB)%s",
                  u(m.Budget >> 20), u(m.CurrentUsage >> 20), osOver ? ": over it" : "");
     }
-    if (!vram_over(m.CurrentUsage, m.Budget, pct, osOver)) return;
-    vramOver.store(true);
-    logf(
-        "d3d12 multiview: memory: over the guard (%llu of %llu MB, guard %u%%%s): focus views and stages off for the "
-        "session",
-        u(m.CurrentUsage >> 20), u(m.Budget >> 20), pct, osOver ? ", the OS's budget lowered under the usage" : "");
-    fail_safe("video memory over the guard (ace_multiview_vram_guard_percent)");
+    vramGuard.percent = pct;
+    const VramGuard::Step step =
+        vramGuard.step(static_cast<double>(GetTickCount64()), m.CurrentUsage, m.Budget, osOver);
+    if (step == VramGuard::kPause) {
+        vramOver.store(true, std::memory_order_release);
+        logf(
+            "d3d12 multiview: memory: %s for %.1f s (%llu of %llu MB, guard %u%% = %llu MB): focus views and stages "
+            "PAUSED, nothing new of ours; on again under %llu MB for %.1f s%s; %s",
+            vramGuard.byOs ? "over the OS's budget" : "past the guard",
+            vramGuard.byOs ? vramGuard.osMs / 1000 : vramGuard.overMs / 1000, u(m.CurrentUsage >> 20),
+            u(m.Budget >> 20), pct, u(vram_guard_bytes(m.Budget, pct) >> 20), u(vramGuard.lower(m.Budget) >> 20),
+            vramGuard.underMs / 1000,
+            vramGuard.flapping ? " (FLAPPING: this pause makes 3 in a minute, held off 30 s more)" : "",
+            vram_footprint().c_str());
+    } else if (step == VramGuard::kResume) {
+        vramOver.store(false, std::memory_order_release);
+        logf(
+            "d3d12 multiview: memory: under %llu MB for %.1f s (%llu of %llu MB, guard %u%%): focus views and stages "
+            "ON again",
+            u(vramGuard.lower(m.Budget) >> 20), vramGuard.underMs / 1000, u(m.CurrentUsage >> 20), u(m.Budget >> 20),
+            pct);
+    }
 }
 
 void frame(const Geometry& g) {
@@ -12561,9 +12614,12 @@ void frame(const Geometry& g) {
                         std::to_string((static_cast<int64_t>(vram_guard_bytes(local.Budget, pct)) -
                                         static_cast<int64_t>(local.CurrentUsage)) /
                                        (1 << 20)) +
-                        " MB" + (vramOver.load() ? " (past it: focus views and stages off)" : ""))
+                        " MB" +
+                        (vramOver.load() ? " (PAUSED: focus views and stages off until under the lower mark)" : ""))
                            .c_str(),
                 u(vramRefused.load()));
+            static uint32_t memorySeconds = 0;
+            if (memorySeconds++ % 10 == 0) logf("d3d12 multiview: memory: %s", vram_footprint().c_str());
         }
         if (opts.validate) {
             static uint64_t lastChecked = 0, lastRefused = 0, lastTicks = 0;
@@ -13447,6 +13503,7 @@ bool aa_texture(ID3D12Device* d, ComPtr<ID3D12Resource>& t, uint32_t w, uint32_t
     if (t) {
         const D3D12_RESOURCE_DESC od = t->GetDesc();
         if (od.Width == w && od.Height == h && od.Format == f) return true;
+        vramMade[kVramAa].fetch_sub(std::min(vramMade[kVramAa].load(), alloc_bytes(d, od)));  // (net: let go)
         bury(std::move(t));
     }
     const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
@@ -13461,7 +13518,7 @@ bool aa_texture(ID3D12Device* d, ComPtr<ID3D12Resource>& t, uint32_t w, uint32_t
                                  D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                  uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
     Own own;
-    if (!vram_room_for(d, alloc_bytes(d, rd), kVramFinal) ||
+    if (!vram_room_for(d, alloc_bytes(d, rd), kVramAa) ||
         FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&t)))) {
         t.Reset();
         return false;
