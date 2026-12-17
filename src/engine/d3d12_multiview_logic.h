@@ -1032,6 +1032,65 @@ inline void focus_rects(const Geometry& g, uint32_t (&rect)[2][4], float (&densi
     density[1] = g.eyeH && by > 0 ? static_cast<float>(g.focusH / (g.eyeH * by)) : 0.0f;
 }
 
+// ---- the focus views' temporal AA (focus_aa: FSR on each focus view) ----
+
+// Where eye `e`'s focus view sits in its eye, in eye pixels (its top-left; x right, y down), its density and size.
+struct FocusPlace {
+    float origin[2] = {};
+    float density[2] = {};
+    uint32_t w = 0, h = 0;
+};
+inline FocusPlace focus_place(const Geometry& g, int e) {
+    FocusPlace p;
+    uint32_t rect[2][4];
+    focus_rects(g, rect, p.density);
+    const double by = g.boxY > 0 ? g.boxY : g.box;
+    p.origin[0] = static_cast<float>((g.centre[e][0] - g.box + 1.0) * 0.5 * g.eyeW);
+    p.origin[1] = static_cast<float>((1.0 - (g.centre[e][1] + by)) * 0.5 * g.eyeH);
+    p.w = g.focusW;
+    p.h = g.focusH;
+    return p;
+}
+
+// Why a focus view's history goes (FSR's reset), or kAaKeep. The box's move since the last evaluation, in focus pixels
+// (`shift`: what a still point moved, added to every motion vector: (origin now - origin then) x density).
+enum FocusAaReset : int { kAaKeep = 0, kAaFirst, kAaSize, kAaDensity, kAaJump, kAaGame, kAaResets };
+inline constexpr const char* kAaResetNames[kAaResets] = {
+    "kept", "first frame", "size changed", "density changed", "the box jumped", "the game reset its history"};
+struct FocusAaHistory {
+    bool have = false;
+    FocusPlace last;
+};
+// `jumpShare`: a box move over this share of the focus view's width (or height) resets instead of reprojecting.
+inline int focus_aa_reset(const FocusAaHistory& h, const FocusPlace& now, bool gameReset, double jumpShare,
+                          float (&shift)[2]) {
+    shift[0] = shift[1] = 0;
+    if (!h.have) return kAaFirst;
+    if (h.last.w != now.w || h.last.h != now.h) return kAaSize;
+    for (int c = 0; c < 2; ++c)
+        if (std::fabs(h.last.density[c] - now.density[c]) > 1e-4f * std::max(1.0f, now.density[c])) return kAaDensity;
+    for (int c = 0; c < 2; ++c) shift[c] = (now.origin[c] - h.last.origin[c]) * now.density[c];
+    if (std::fabs(shift[0]) > jumpShare * now.w || std::fabs(shift[1]) > jumpShare * now.h) return kAaJump;
+    if (gameReset) return kAaGame;
+    return kAaKeep;
+}
+
+// The focus view's motion vectors for FSR: the game's (as copied out of slice 1, in eye pixels x the game's scale)
+// times the density, plus the box's move: focus pixels, to where the texel was. Root constants b0: scale.xy, shift.xy,
+// size.xy (uint); t0 the copy, u0 ours (RG16F).
+inline constexpr char kFocusMvCs[] = R"(
+cbuffer c : register(b0) { float2 scale; float2 shift; uint2 size; };
+Texture2D<float2> src : register(t0);
+RWTexture2D<float2> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= size.x || id.y >= size.y) return;
+    dst[id.xy] = src[id.xy] * scale + shift;
+}
+)";
+inline void focus_mv_value(const float (&in)[2], const float (&scale)[2], const float (&shift)[2], float (&out)[2]) {
+    for (int c = 0; c < 2; ++c) out[c] = in[c] * scale[c] + shift[c];
+}
+
 // Two formats a texture copy may join (the same, or one typeless family).
 inline DXGI_FORMAT format_family(DXGI_FORMAT f) {
     switch (f) {

@@ -901,6 +901,11 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.postChain = GetPrivateProfileIntW(L"experiment", L"ace_multiview_post_chain", 0, ini) != 0;
         o.vramGuardPercent =
             std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_percent", 85, ini), 100);
+        // The focus views' temporal AA (focus_aa): off unless 1; on, the upscaler inputs' tracing (stage 3's) runs.
+        o.focusAa = GetPrivateProfileIntW(L"experiment", L"focus_aa", 0, ini) != 0;
+        o.focusAaJumpPercent =
+            std::clamp<uint32_t>(GetPrivateProfileIntW(L"experiment", L"focus_aa_jump_percent", 25, ini), 1, 100);
+        if (o.focusAa) o.stages |= SQVFR_MV12_STAGE_DLSS;
     }
     return o;
 }
@@ -1031,10 +1036,46 @@ int32_t mv12_focus_hand_back(void* list, void* gameOutput, int32_t eye, void* ou
         return 0;
     }
 }
+// The focus views' temporal AA: a mod's struct read as far as its size (a field beyond it: its default).
+mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in) {
+    const SqvfrFocusAaInputs a = sqvfr::read_sized(in);
+    mv12::FocusAaInputs f;
+    f.list = static_cast<ID3D12GraphicsCommandList*>(a.list);
+    f.eye = a.eye;
+    f.colour = static_cast<ID3D12Resource*>(a.colour);
+    f.depth = static_cast<ID3D12Resource*>(a.depth);
+    f.motion = static_cast<ID3D12Resource*>(a.motion);
+    f.gameOutput = static_cast<ID3D12Resource*>(a.gameOutput);
+    for (int c = 0; c < 2; ++c) {
+        f.jitter[c] = std::isfinite(a.jitter[c]) ? a.jitter[c] : 0.0f;
+        f.motionScale[c] = std::isfinite(a.motionScale[c]) ? a.motionScale[c] : 0.0f;
+    }
+    f.flags = a.flags & (SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED | SQVFR_FOCUS_AA_RESET);
+    auto pos = [](float v) { return std::isfinite(v) && v > 0 ? v : 0.0f; };
+    f.frameMs = pos(a.frameMs);
+    f.cameraNear = pos(a.cameraNear);
+    f.cameraFar = pos(a.cameraFar);
+    f.fovY = pos(a.fovY);
+    return f;
+}
+int32_t mv12_focus_aa(const SqvfrFocusAaInputs* in) {
+    if (!in) return 0;
+    try {
+        return mv12::focus_aa(mv12_focus_aa_args(in));
+    } catch (...) {
+        return 0;
+    }
+}
+static_assert(int{SQVFR_FOCUS_AA_HDR} == int{mv12::kFocusAaHdr} &&
+                  int{SQVFR_FOCUS_AA_DEPTH_INVERTED} == int{mv12::kFocusAaDepthInverted} &&
+                  int{SQVFR_FOCUS_AA_RESET} == int{mv12::kFocusAaReset} &&
+                  int{SQVFR_MV12_FOCUS_AA} == int{mv12::kFocusAa} &&
+                  int{SQVFR_MV12_FOCUS_AA_RESETS} == int{mv12::kFocusAaResets},
+              "the ABI's focus AA flags and counters are mv12's");
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_FOCUS_COPIES} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FOCUS_AA_RESETS} + 1 == int{mv12::kCounts} &&
                   int{SQVFR_MV12_PER_EYE_UAV_KEPT} == int{mv12::kPerEyeUavKept} &&
                   int{SQVFR_MV12_POST_HELD} == int{mv12::kPostHeld} &&
                   int{SQVFR_MV12_FOCUS_SOURCES} == int{mv12::kFocusSources} &&
@@ -1061,7 +1102,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_debug_serial,
                                               mv12_focus_source,
                                               mv12_focus_hand_back,
-                                              mv12_focus_copy};
+                                              mv12_focus_copy,
+                                              mv12_focus_aa};
     return &table;
 }
 

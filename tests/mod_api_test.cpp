@@ -3224,7 +3224,8 @@ void d3d12_multiview_append() {
     check(t && t->focus_copy &&
               offsetof(SqvfrD3D12MultiView, focus_copy) ==
                   offsetof(SqvfrD3D12MultiView, focus_hand_back) + sizeof(t->focus_hand_back) &&
-              offsetof(SqvfrD3D12MultiView, focus_copy) + sizeof(t->focus_copy) == sizeof(SqvfrD3D12MultiView) &&
+              offsetof(SqvfrD3D12MultiView, focus_copy) + sizeof(t->focus_copy) ==
+                  offsetof(SqvfrD3D12MultiView, focus_aa) &&
               offsetof(SqvfrD3D12MultiViewSource, stateFrom) ==
                   offsetof(SqvfrD3D12MultiViewSource, format) + sizeof(oldSource.format) &&
               readOldSource.stateFrom == 0 && t->focus_copy(nullptr, &oldSource, 0, nullptr, 0) == 0 &&
@@ -3237,6 +3238,38 @@ void d3d12_multiview_append() {
     const auto* cutAt = &cutTable;
     check(offsetof(SqvfrD3D12MultiView, focus_copy) + sizeof(cutAt->focus_copy) > cutAt->size,
           "d3d12_multiview: a core's table cut before focus_copy doesn't reach it (ACE then runs no focus DLSS)");
+    // focus_aa (appended 2026-12-17) after focus_copy, the table's new end: a core's table before it (cut at
+    // focus_aa, as every core up to 2026-12-16 built it) doesn't reach it, so a mod keeps the game's own focus output;
+    // refused with nothing started; SqvfrFocusAaInputs read as far as its size (a mod's struct cut before `flags`:
+    // no flags, the defaults after it).
+    SqvfrD3D12MultiView beforeAa = *t;
+    beforeAa.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_aa));
+    const auto* oldCore = &beforeAa;
+    SqvfrFocusAaInputs aaIn{sizeof(SqvfrFocusAaInputs)};
+    aaIn.eye = 1;
+    aaIn.jitter[0] = 0.25f;
+    aaIn.motionScale[1] = std::nanf("");
+    aaIn.flags = SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_RESET | 64;
+    aaIn.frameMs = 11.0f;
+    aaIn.fovY = -1.0f;
+    const simqvfr::mv12::FocusAaInputs fullAa = simqvfr::mod_api::mv12_focus_aa_args(&aaIn);
+    SqvfrFocusAaInputs cutAa = aaIn;
+    cutAa.size = static_cast<uint32_t>(offsetof(SqvfrFocusAaInputs, flags));
+    const simqvfr::mv12::FocusAaInputs readCut = simqvfr::mod_api::mv12_focus_aa_args(&cutAa);
+    check(t->focus_aa && offsetof(SqvfrD3D12MultiView, focus_aa) + sizeof(t->focus_aa) == sizeof(SqvfrD3D12MultiView) &&
+              offsetof(SqvfrD3D12MultiView, focus_aa) + sizeof(oldCore->focus_aa) > oldCore->size &&
+              t->focus_aa(&aaIn) == 0 && t->focus_aa(nullptr) == 0,
+          "d3d12_multiview: focus_aa appended after focus_copy (the table's end); a core's table before it doesn't "
+          "reach it; refused with nothing started");
+    check(fullAa.eye == 1 && fullAa.jitter[0] == 0.25f && fullAa.motionScale[1] == 0.0f &&
+              fullAa.flags == (SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_RESET) && fullAa.frameMs == 11.0f &&
+              fullAa.fovY == 0.0f && readCut.eye == 1 && readCut.jitter[0] == 0.25f && readCut.flags == 0 &&
+              readCut.frameMs == 0.0f,
+          "focus aa inputs: read as far as their size (cut before flags: no flags, the defaults after); a NaN or "
+          "negative value its default; flags the core doesn't know dropped");
+    check(SQVFR_MV12_FOCUS_AA == 53 && SQVFR_MV12_FOCUS_AA_RESETS == 54 && t->count(SQVFR_MV12_FOCUS_AA) == 0 &&
+              t->count(SQVFR_MV12_FOCUS_AA_RESETS) == 0,
+          "d3d12_multiview: the focus AA counters appended after FOCUS_COPIES (53, 54), 0 with nothing run");
     // The counters appended after HAND_BACKS_DROPPED keep their numbers (a mod built before them never asks).
     check(SQVFR_MV12_PER_EYE_UAV_KEPT == SQVFR_MV12_HAND_BACKS_DROPPED + 1 && SQVFR_MV12_FOCUS_COPIES == 52 &&
               t->count(SQVFR_MV12_FOCUS_COPIES) == 0 && t->count(SQVFR_MV12_POST_HELD) == 0,

@@ -29,6 +29,7 @@ std::wstring mods_ini();
 // SqvfrHost::d3d12_multiview's sized structs as the core reads them: a struct cut short (a mod built before a field)
 // gives that field's default (the eye size offered, no debug image; a density of 1, the box's height as its width).
 mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start);
+mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in);  // (as far as its size)
 bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, double& scale, double& scaleY,
                      bool& offAxis);
 

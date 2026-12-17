@@ -87,7 +87,12 @@ struct Options {
     bool heapTail = true;
     bool heapGetDesc = true;
     bool executeHook = true;
-    bool roomsExtra = false;  // (instance doubling draws only into render targets and depth: those rooms suffice)
+    bool roomsExtra = false;
+    // The focus views' temporal AA (focus_aa, [experiment] focus_aa: off unless 1; it turns the upscaler inputs'
+    // tracing of stage 3 on): a box move over focus_aa_jump_percent of the focus view's size resets FSR's history.
+    bool focusAa = false;
+    uint32_t focusAaJumpPercent =
+        25;  // (instance doubling draws only into render targets and depth: those rooms suffice)
     bool sliceCopies = true;
     // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): a room's second slice or a
     // texture of ours (veils, probes, hand-backs, depth stages, the debug images, the heap tail) is made only while the
@@ -200,6 +205,19 @@ int focus_copy(ID3D12GraphicsCommandList* list, const FocusSource& source, int e
 // 0: refused (logged). The core holds `ours` while pending; the caller keeps it alive until `list` has run.
 int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
                     D3D12_RESOURCE_STATES oursState);
+// The focus view `eye` of the game's temporal-AA inputs anti-aliased by FSR at 1x and handed back (as focus_hand_back:
+// 1 now, 2 pending, 0 not: logged). On `list` the core sets its own heaps, compute root signature and pipeline.
+enum : int32_t { kFocusAaHdr = 1, kFocusAaDepthInverted = 2, kFocusAaReset = 4 };
+struct FocusAaInputs {
+    ID3D12GraphicsCommandList* list = nullptr;
+    int eye = 0;
+    ID3D12Resource *colour = nullptr, *depth = nullptr, *motion = nullptr, *gameOutput = nullptr;
+    float jitter[2] = {};       // eye render pixels
+    float motionScale[2] = {};  // the game's vectors to eye render pixels (0: 1)
+    int32_t flags = 0;
+    float frameMs = 0, cameraNear = 0, cameraFar = 0, fovY = 0;  // (0: defaults)
+};
+int focus_aa(const FocusAaInputs& in);
 // Stage 1 on any adapter (the tests on WARP; else NVIDIA only until its slice-1 views are proven elsewhere).
 void post_any_adapter(bool any);
 bool post_on();  // stage 1 not held off (the adapter, a failed slice probe)
@@ -323,6 +341,8 @@ enum Count : uint32_t {
     kSliceProbeFails,  // ... that found slice 0 changed (stage 1 then off for the session)
     kPostHeld,         // frames whose focus image was held: last frame's post wasn't whole (the log names why)
     kFocusCopies,      // F1b stage 3: focus views copied out of slice 1 for the mod's upscaler (focus_copy)
+    kFocusAa,          // focus views anti-aliased by FSR and handed back (focus_aa)
+    kFocusAaResets,    // ... their histories reset (a first frame, a size or density change, a box jump, the game's)
     kCounts
 };
 uint64_t count(Count which);

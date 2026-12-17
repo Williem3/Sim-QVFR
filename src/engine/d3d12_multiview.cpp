@@ -37,6 +37,7 @@
 
 #include "engine/code_patch.h"
 #include "engine/dxil_rewrite.h"
+#include "engine/fsr_upscale.h"
 #include "engine/object_vtable.h"
 #include "engine/texture_widen.h"
 #include "log.h"
@@ -201,9 +202,12 @@ enum Said {
     kSayStepRate,
     kSayTwinWait,
     kSayMixed2,
-    kSayMode
+    kSayMode,
+    kSayFocusAa,
+    kSayFocusAaSetup,
+    kSayFocusAaReset
 };
-static_assert(kSayMode < 64, "said[] holds every Said");
+static_assert(kSayFocusAaReset < 64, "said[] holds every Said");
 
 struct Room {
     DXGI_FORMAT format;
@@ -9104,6 +9108,323 @@ HookTime hook_time(HookKind kind) {
 }
 void hook_timing(bool always) {
     timingAlways.store(always);
+}
+
+// ---- the focus views' temporal AA (SqvfrD3D12MultiView::focus_aa): FSR at 1x on each focus view ----
+//
+// The focus views of the game's temporal-AA inputs (colour, depth, motion) copied out of slice 1 (focus_copy), the
+// vectors made focus pixels (x density, plus the box's move: kFocusMvCs), FSR on the list given, its output handed back
+// into slice 1 where the game's output for that eye goes (focus_hand_back). Off unless [experiment] focus_aa=1.
+namespace {
+struct FocusAa {
+    std::mutex lock;  // one recording at a time (the eyes may come from two threads)
+    bool tried = false, ready = false;
+    std::string why;  // not ready: why (logged once)
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12DescriptorHeap> heap;  // ours: kRing frames x 2 eyes x (SRV, UAV)
+    UINT step = 0;
+    struct Eye {
+        fsr::View12* view = nullptr;
+        ComPtr<ID3D12Resource> colour, depth, vectorsIn, vectors, output;
+        DXGI_FORMAT formats[4] = {};  // colour, depth, the game's vectors, output: as the textures were made
+        uint32_t w = 0, h = 0;
+        FocusAaHistory history;
+        bool said = false;
+    } eyes[2];
+    uint64_t slot = 0;  // the ring's next pair
+    // The last second's tally (one line a second while it runs).
+    ULONGLONG secondStart = 0;
+    uint64_t done[2] = {}, resets[kAaResets] = {}, notDone = 0;
+};
+FocusAa aa;
+constexpr UINT kAaRing = 32;
+
+DXGI_FORMAT aa_typed(DXGI_FORMAT f) {  // a typeless format's float (or unorm) reading: FSR makes views of ours
+    switch (format_family(f)) {
+        case DXGI_FORMAT_R32_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R16G16_TYPELESS:
+            return DXGI_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        default:
+            return f;
+    }
+}
+
+bool aa_setup(ID3D12Device* d) {
+    if (aa.ready) return true;
+    if (aa.tried) return false;
+    aa.tried = true;
+    Own own;
+    const std::wstring folder;  // (AMD's DLLs beside Sim-QVFR or the game)
+    if (!fsr::start12(d, folder.c_str(), fsr::Provider::Newest, aa.why)) return false;
+    ComPtr<ID3DBlob> code, errors, blob;
+    if (FAILED(D3DCompile(kFocusMvCs, sizeof(kFocusMvCs) - 1, "mv12_focus_mv", nullptr, nullptr, "main", "cs_5_0", 0, 0,
+                          &code, &errors))) {
+        aa.why = "the vectors' shader didn't compile";
+        return false;
+    }
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+                                        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0}};
+    D3D12_ROOT_PARAMETER p[3] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[0].Constants = {0, 0, 6};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[1].DescriptorTable = {1, &ranges[0]};
+    p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[2].DescriptorTable = {1, &ranges[1]};
+    const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+        FAILED(rootOriginal(d, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&aa.root)))) {
+        aa.why = "the vectors' root signature";
+        return false;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = aa.root.Get();
+    pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kAaRing * 4,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    if (FAILED(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&aa.pso))) ||
+        FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&aa.heap)))) {
+        aa.why = "the vectors' pipeline or heap";
+        return false;
+    }
+    aa.step = d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    aa.ready = true;
+    return true;
+}
+
+bool aa_texture(ID3D12Device* d, ComPtr<ID3D12Resource>& t, uint32_t w, uint32_t h, DXGI_FORMAT f, bool uav,
+                D3D12_RESOURCE_STATES state) {
+    if (t) {
+        const D3D12_RESOURCE_DESC od = t->GetDesc();
+        if (od.Width == w && od.Height == h && od.Format == f) return true;
+        bury(std::move(t));
+    }
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                 0,
+                                 w,
+                                 h,
+                                 1,
+                                 1,
+                                 f,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
+    Own own;
+    if (!vram_room_for(d, alloc_bytes(d, rd), kVramFinal) ||
+        FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&t)))) {
+        t.Reset();
+        return false;
+    }
+    return true;
+}
+
+void aa_tally_log() {  // (under aa.lock) one line a second while it runs
+    const ULONGLONG now = GetTickCount64();
+    if (!aa.secondStart) aa.secondStart = now;
+    if (now - aa.secondStart < 1000) return;
+    if (aa.done[0] + aa.done[1] + aa.notDone)
+        logf(
+            "d3d12 multiview: focus aa: last second %llu + %llu focus views anti-aliased (left, right), %llu not; "
+            "history resets: %llu first frame, %llu size, %llu density, %llu box jump, %llu the game's",
+            static_cast<unsigned long long>(aa.done[0]), static_cast<unsigned long long>(aa.done[1]),
+            static_cast<unsigned long long>(aa.notDone), static_cast<unsigned long long>(aa.resets[kAaFirst]),
+            static_cast<unsigned long long>(aa.resets[kAaSize]), static_cast<unsigned long long>(aa.resets[kAaDensity]),
+            static_cast<unsigned long long>(aa.resets[kAaJump]), static_cast<unsigned long long>(aa.resets[kAaGame]));
+    aa.secondStart = now;
+    aa.done[0] = aa.done[1] = aa.notDone = 0;
+    std::fill(std::begin(aa.resets), std::end(aa.resets), 0);
+}
+
+int aa_refuse(const char* why, int eye) {  // (under aa.lock)
+    ++aa.notDone;
+    if (say(kSayFocusAa, 12))
+        logf("d3d12 multiview: focus aa: focus view %d not anti-aliased: %s (the game's own output stays)", eye, why);
+    aa_tally_log();
+    return 0;
+}
+}  // namespace
+
+int focus_aa(const FocusAaInputs& in) {
+    if (!opts.focusAa || !in.list || in.eye < 0 || in.eye > 1 || !in.colour || !in.depth || !in.motion ||
+        !in.gameOutput || !is_active() || post_blocked())
+        return 0;
+    std::lock_guard<std::mutex> lock(aa.lock);
+    fsr::collect12(frames.load());
+    ComPtr<ID3D12Device> d;
+    if (FAILED(in.list->GetDevice(IID_PPV_ARGS(&d)))) return aa_refuse("the list's device unknown", in.eye);
+    if (!aa_setup(d.Get())) {
+        if (say(kSayFocusAaSetup, 1))
+            logf("d3d12 multiview: focus aa: off for the session: %s (the focus views keep the game's own output)",
+                 aa.why.c_str());
+        return 0;
+    }
+    Geometry g;
+    if (!geometry_now(g)) return aa_refuse("no focus geometry yet", in.eye);
+    FocusSource src[3];
+    ID3D12Resource* tex[3] = {in.colour, in.depth, in.motion};
+    static const char* kInput[3] = {"its colour", "its depth", "its motion vectors"};
+    for (int i = 0; i < 3; ++i) {
+        if (!focus_source(in.list, tex[i], src[i])) {
+            char t[96];
+            std::snprintf(t, sizeof(t), "%s has no focus views the core can find", kInput[i]);
+            return aa_refuse(t, in.eye);
+        }
+        if (!src[i].stateFrom) return aa_refuse("a room texture's state not known in this list", in.eye);
+    }
+    FocusAa::Eye& me = aa.eyes[in.eye];
+    const uint32_t w = src[0].rect[in.eye][2], h = src[0].rect[in.eye][3];
+    if (!w || !h) return aa_refuse("an empty focus view", in.eye);
+    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const DXGI_FORMAT formats[4] = {aa_typed(src[0].format), aa_typed(src[1].format), aa_typed(src[2].format),
+                                    aa_typed(in.gameOutput->GetDesc().Format)};
+    const bool remade = me.w != w || me.h != h || std::memcmp(me.formats, formats, sizeof(formats)) != 0;
+    if (!aa_texture(d.Get(), me.colour, w, h, formats[0], false, read) ||
+        !aa_texture(d.Get(), me.depth, w, h, formats[1], false, read) ||
+        !aa_texture(d.Get(), me.vectorsIn, w, h, formats[2], false, read) ||
+        !aa_texture(d.Get(), me.vectors, w, h, DXGI_FORMAT_R16G16_FLOAT, true, read) ||
+        !aa_texture(d.Get(), me.output, w, h, formats[3], true, D3D12_RESOURCE_STATE_COPY_SOURCE))
+        return aa_refuse("a texture of ours not made (the memory guard, or a format refused)", in.eye);
+    if (remade || !me.view) {
+        if (me.view) fsr::release12(me.view, frames.load());
+        unsigned result = 0;
+        {
+            Own own;
+            me.view = fsr::create12(d.Get(), w, h, w, h, (in.flags & kFocusAaDepthInverted) != 0,
+                                    (in.flags & kFocusAaHdr) != 0, result);
+        }
+        me.w = w, me.h = h;
+        std::memcpy(me.formats, formats, sizeof(formats));
+        me.history = {};
+        me.said = false;
+        if (!me.view) {
+            char t[96];
+            std::snprintf(t, sizeof(t), "FSR refused a %ux%u context (result 0x%08x)", w, h, result);
+            return aa_refuse(t, in.eye);
+        }
+    }
+    // The history: kept, reprojected by the box's move, or reset (and why).
+    const FocusPlace place = focus_place(g, in.eye);
+    float shift[2];
+    const int reset = focus_aa_reset(me.history, place, (in.flags & kFocusAaReset) != 0,
+                                     std::clamp(opts.focusAaJumpPercent, 1u, 100u) / 100.0, shift);
+    float moved[2] = {0, 0};  // (the box's move as the log tells it, before the history takes this frame's place)
+    if (me.history.have)
+        for (int c = 0; c < 2; ++c) moved[c] = (place.origin[c] - me.history.last.origin[c]) * place.density[c];
+    if (reset == kAaSize || reset == kAaDensity || reset == kAaJump || reset == kAaFirst) shift[0] = shift[1] = 0;
+    // The focus views out of slice 1 (the core moves slice 1 from its state and back).
+    ID3D12Resource* ours[3] = {me.colour.Get(), me.depth.Get(), me.vectorsIn.Get()};
+    for (int i = 0; i < 3; ++i)
+        if (!focus_copy(in.list, src[i], in.eye, ours[i], read))
+            return aa_refuse("a focus view not copied out (the core's line above says why)", in.eye);
+    const float density[2] = {src[0].density[0], src[0].density[1]};
+    const float scale[2] = {(in.motionScale[0] ? in.motionScale[0] : 1.0f) * density[0],
+                            (in.motionScale[1] ? in.motionScale[1] : 1.0f) * density[1]};
+    {
+        Own own;
+        ID3D12GraphicsCommandList* l = in.list;
+        // The vectors: ours, focus pixels (x density + the box's move), into RG16F.
+        const UINT base = static_cast<UINT>((aa.slot++ % kAaRing) * 4 + in.eye * 2);
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = aa.heap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = aa.heap->GetGPUDescriptorHandleForHeapStart();
+        cpu.ptr += static_cast<SIZE_T>(base) * aa.step;
+        gpu.ptr += static_cast<UINT64>(base) * aa.step;
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = formats[2];
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        d->CreateShaderResourceView(me.vectorsIn.Get(), &sv, cpu);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+        uv.Format = DXGI_FORMAT_R16G16_FLOAT;
+        uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu2 = cpu;
+        cpu2.ptr += aa.step;
+        d->CreateUnorderedAccessView(me.vectors.Get(), nullptr, &uv, cpu2);
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        b[0].Transition = {me.vectors.Get(), 0, read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        b[1].Transition = {me.output.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        barrierOriginal(l, 2, b);
+        ID3D12DescriptorHeap* heaps[] = {aa.heap.Get()};
+        l->SetDescriptorHeaps(1, heaps);
+        l->SetComputeRootSignature(aa.root.Get());
+        l->SetPipelineState(aa.pso.Get());
+        const float c[4] = {scale[0], scale[1], shift[0], shift[1]};
+        const uint32_t size[2] = {w, h};
+        l->SetComputeRoot32BitConstants(0, 4, c, 0);
+        l->SetComputeRoot32BitConstants(0, 2, size, 4);
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu2 = gpu;
+        gpu2.ptr += aa.step;
+        l->SetComputeRootDescriptorTable(1, gpu);
+        l->SetComputeRootDescriptorTable(2, gpu2);
+        l->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        b[0].Transition = {me.vectors.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read};
+        barrierOriginal(l, 1, b);
+        // FSR: the eye's jitter as the focus view drew it (x density), its vectors ours.
+        fsr::Evaluation e;
+        e.width = w;
+        e.height = h;
+        e.jitterX = in.jitter[0] * density[0];
+        e.jitterY = in.jitter[1] * density[1];
+        e.reset = reset != kAaKeep;
+        e.frameMs = in.frameMs > 0 ? in.frameMs : 11.1f;
+        e.cameraNear = in.cameraNear > 0 ? in.cameraNear : 0.1f;
+        e.cameraFar = in.cameraFar > 0 ? in.cameraFar : 10000.0f;
+        e.fovY = in.fovY > 0 ? in.fovY : 1.5f;
+        fsr::Resources12 r;
+        r.colour = me.colour.Get();
+        r.depth = me.depth.Get();
+        r.vectors = me.vectors.Get();
+        r.output = me.output.Get();
+        unsigned result = 0;
+        const bool evaluated = fsr::evaluate12(l, me.view, r, e, result);
+        b[1].Transition = {me.output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        barrierOriginal(l, 1, &b[1]);
+        if (!evaluated) {
+            char t[64];
+            std::snprintf(t, sizeof(t), "FSR's dispatch failed (result 0x%08x)", result);
+            return aa_refuse(t, in.eye);
+        }
+    }
+    me.history.have = true;
+    me.history.last = place;
+    ++aa.resets[reset];
+    if (reset != kAaKeep) bump(kFocusAaResets);
+    const int handed =
+        focus_hand_back(in.list, in.gameOutput, in.eye, me.output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (!handed) return aa_refuse("not handed back (the core's line above says why)", in.eye);
+    bump(kFocusAa);
+    ++aa.done[in.eye];
+    if (!me.said) {
+        me.said = true;
+        logf(
+            "d3d12 multiview: focus aa: focus view %d anti-aliased by FSR (%s) at %ux%u, native AA: colour fmt %d, "
+            "depth "
+            "fmt %d, vectors fmt %d -> RG16F x %.2f,%.2f (density %.2f x %.2f) plus the box's move; jitter told "
+            "%.3f,%.3f (the eye's %.3f,%.3f x density); %s; output fmt %d %s",
+            in.eye, fsr::provider_in_use().c_str(), w, h, static_cast<int>(formats[0]), static_cast<int>(formats[1]),
+            static_cast<int>(formats[2]), scale[0], scale[1], density[0], density[1], in.jitter[0] * density[0],
+            in.jitter[1] * density[1], in.jitter[0], in.jitter[1],
+            in.flags & kFocusAaHdr ? "HDR, FSR's own exposure" : "0..1 colour, exposure 1",
+            static_cast<int>(formats[3]),
+            handed == 1 ? "put into slice 1 of the game's output's room texture"
+                        : "pending: read in place of the game's output by its next pass made again on slice 1");
+    }
+    if (reset != kAaKeep && reset != kAaFirst && say(kSayFocusAaReset, 16))
+        logf(
+            "d3d12 multiview: focus aa: focus view %d history reset: %s (box moved %.1f,%.1f focus px; jump limit "
+            "%u%%)",
+            in.eye, kAaResetNames[reset], moved[0], moved[1], opts.focusAaJumpPercent);
+    aa_tally_log();
+    return handed;
 }
 
 }  // namespace simqvfr::mv12

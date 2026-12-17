@@ -23,6 +23,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
@@ -34,6 +35,7 @@
 #include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
+#pragma comment(lib, "d3dcompiler.lib")
 namespace mv = simqvfr::mv12;
 namespace dxil = simqvfr::dxil;
 
@@ -958,6 +960,247 @@ void root_checks() {
     const bool clashRefused = !mv::append_root_cbv(clash.data(), clash.size(), 0, 999, out, index, why);
     check(clashRefused && why.find("999") != std::string::npos,
           ("root append: space 999 in use refuses: " + why).c_str());
+}
+
+// ---- the focus views' temporal AA (focus_aa): the history rules and the vectors' pass ----
+
+void focus_aa_logic_checks() {
+    mv::Geometry g;
+    g.eyeW = 2000, g.eyeH = 1600, g.box = 0.25, g.boxY = 0.25, g.focusW = 1000, g.focusH = 800;
+    g.centre[0][0] = 0.1f, g.centre[0][1] = -0.2f;
+    const mv::FocusPlace p = mv::focus_place(g, 0);
+    // x: (0.1 - 0.25 + 1) / 2 x 2000 = 850; y: (1 - (-0.2 + 0.25)) / 2 x 1600 = 760; density 1000 / (2000 x 0.25) = 2.
+    check(std::fabs(p.origin[0] - 850.0f) < 1e-3f && std::fabs(p.origin[1] - 760.0f) < 1e-3f &&
+              std::fabs(p.density[0] - 2.0f) < 1e-6f && std::fabs(p.density[1] - 2.0f) < 1e-6f && p.w == 1000 &&
+              p.h == 800,
+          "focus aa: a focus view's place in its eye (top-left 850,760 eye px), density 2, size 1000x800");
+    mv::FocusAaHistory h;
+    float shift[2];
+    const int first = mv::focus_aa_reset(h, p, false, 0.25, shift);
+    h.have = true;
+    h.last = p;
+    mv::FocusPlace moved = p;
+    moved.origin[0] += 10.0f, moved.origin[1] -= 4.0f;  // the box 10 eye px right, 4 up: a still point's focus pixel
+    // moves -20, +8, so its vector (to where it was) gains +20, -8
+    const int kept = mv::focus_aa_reset(h, moved, false, 0.25, shift);
+    const bool shiftOk =
+        kept == mv::kAaKeep && std::fabs(shift[0] - 20.0f) < 1e-3f && std::fabs(shift[1] + 8.0f) < 1e-3f;
+    mv::FocusPlace jumped = p;
+    jumped.origin[0] += 130.0f;  // 260 focus px: over a quarter of 1000
+    float s2[2];
+    const int jump = mv::focus_aa_reset(h, jumped, false, 0.25, s2);
+    mv::FocusPlace resized = p;
+    resized.w = 1002;
+    const int size = mv::focus_aa_reset(h, resized, false, 0.25, s2);
+    mv::FocusPlace denser = p;
+    denser.density[0] = 2.1f;
+    const int density = mv::focus_aa_reset(h, denser, false, 0.25, s2);
+    const int game = mv::focus_aa_reset(h, p, true, 0.25, s2);
+    const bool pass = first == mv::kAaFirst && shiftOk && jump == mv::kAaJump && size == mv::kAaSize &&
+                      density == mv::kAaDensity && game == mv::kAaGame;
+    std::printf(
+        "d3d12 multiview gate focus aa history: first=%s move=%s (shift %.1f,%.1f focus px) jump=%s size=%s density=%s "
+        "game=%s -> %s\n",
+        mv::kAaResetNames[first], mv::kAaResetNames[kept], shift[0], shift[1], mv::kAaResetNames[jump],
+        mv::kAaResetNames[size], mv::kAaResetNames[density], mv::kAaResetNames[game],
+        pass ? "PASS" : "CHECK (a rule answered otherwise)");
+    check(pass,
+          "focus aa: history kept and reprojected by the box's move; reset on a first frame, a jump, a size or "
+          "density change, the game's reset");
+    // The control: the shift's sign turned (the box's move taken as the content's) must miss.
+    const bool control = !(std::fabs(-shift[0] - 20.0f) < 1e-3f && std::fabs(-shift[1] + 8.0f) < 1e-3f);
+    std::printf("d3d12 multiview gate focus aa history control: the box's move with its sign turned -> %s\n",
+                control ? "FAIL as it must" : "CHECK (the check can't tell the sign)");
+    check(control, "focus aa: the control (the shift's sign turned) fails");
+}
+
+// The vectors' pass on WARP: RG16F in, x scale + shift, RG16F out, every texel as the formula says.
+void focus_aa_mv_checks() {
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> dev;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
+        FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) {
+        check(false, "focus aa: a WARP device");
+        return;
+    }
+    ComPtr<ID3DBlob> code, errors, blob;
+    if (FAILED(D3DCompile(mv::kFocusMvCs, sizeof(mv::kFocusMvCs) - 1, "focus_mv", nullptr, nullptr, "main", "cs_5_0", 0,
+                          0, &code, &errors))) {
+        check(false, "focus aa: the vectors' shader compiles");
+        return;
+    }
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+                                        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0}};
+    D3D12_ROOT_PARAMETER rp[3] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rp[0].Constants = {0, 0, 6};
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[1].DescriptorTable = {1, &ranges[0]};
+    rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[2].DescriptorTable = {1, &ranges[1]};
+    const D3D12_ROOT_SIGNATURE_DESC rd{3, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors);
+    dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = root.Get();
+    pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+    if (!root || FAILED(dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso)))) {
+        check(false, "focus aa: the vectors' pipeline");
+        return;
+    }
+    constexpr UINT W = 37, H = 21;  // (not multiples of 8: the edge groups' bounds)
+    auto half = [](float f) {       // (exact for the values used: small multiples of 1/4)
+        uint32_t b;
+        std::memcpy(&b, &f, 4);
+        const uint32_t sign = (b >> 16) & 0x8000u;
+        const int e = static_cast<int>((b >> 23) & 0xff) - 127 + 15;
+        if ((b & 0x7fffffffu) == 0) return static_cast<uint16_t>(sign);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | ((b >> 13) & 0x3ffu));
+    };
+    auto unhalf = [](uint16_t h) {
+        const uint32_t sign = (h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+        uint32_t b = e == 0 ? sign : sign | ((e - 15 + 127) << 23) | (m << 13);
+        float f;
+        std::memcpy(&f, &b, 4);
+        return f;
+    };
+    auto value = [](UINT x, UINT y, int c) { return (static_cast<int>((x * 7 + y * 3 + c) % 17) - 8) * 0.25f; };
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD}, rb{D3D12_HEAP_TYPE_READBACK};
+    auto tex = [&](bool uav, D3D12_RESOURCE_STATES st) {
+        const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                    0,
+                                    W,
+                                    H,
+                                    1,
+                                    1,
+                                    DXGI_FORMAT_R16G16_FLOAT,
+                                    {1, 0},
+                                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                    uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> r;
+        dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&r));
+        return r;
+    };
+    auto buf = [&](const D3D12_HEAP_PROPERTIES& hp, UINT64 size, D3D12_RESOURCE_STATES st) {
+        const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                    0,
+                                    size,
+                                    1,
+                                    1,
+                                    1,
+                                    DXGI_FORMAT_UNKNOWN,
+                                    {1, 0},
+                                    D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                    D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> r;
+        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&r));
+        return r;
+    };
+    constexpr UINT kPitch = 256;  // (W x 4 bytes, 256-aligned)
+    ComPtr<ID3D12Resource> in = tex(false, D3D12_RESOURCE_STATE_COPY_DEST),
+                           out = tex(true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                           upload = buf(up, kPitch * H, D3D12_RESOURCE_STATE_GENERIC_READ),
+                           readback = buf(rb, kPitch * H, D3D12_RESOURCE_STATE_COPY_DEST);
+    uint8_t* p = nullptr;
+    upload->Map(0, nullptr, reinterpret_cast<void**>(&p));
+    for (UINT y = 0; y < H; ++y)
+        for (UINT x = 0; x < W; ++x)
+            for (int c = 0; c < 2; ++c) {
+                const uint16_t h = half(value(x, y, c));
+                std::memcpy(p + y * kPitch + x * 4 + c * 2, &h, 2);
+            }
+    upload->Unmap(0, nullptr);
+    ComPtr<ID3D12DescriptorHeap> heap;
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+    const UINT step = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = DXGI_FORMAT_R16G16_FLOAT;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
+    dev->CreateShaderResourceView(in.Get(), &sv, cpu);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = DXGI_FORMAT_R16G16_FLOAT;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    cpu.ptr += step;
+    dev->CreateUnorderedAccessView(out.Get(), nullptr, &uv, cpu);
+    ComPtr<ID3D12CommandQueue> q;
+    ComPtr<ID3D12CommandAllocator> a;
+    ComPtr<ID3D12GraphicsCommandList> l;
+    const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q));
+    dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
+    dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a.Get(), nullptr, IID_PPV_ARGS(&l));
+    D3D12_TEXTURE_COPY_LOCATION dst{in.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        src{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    src.PlacedFootprint = {0, {DXGI_FORMAT_R16G16_FLOAT, W, H, 1, kPitch}};
+    l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Transition = {in.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    l->ResourceBarrier(1, &b);
+    ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+    l->SetDescriptorHeaps(1, heaps);
+    l->SetComputeRootSignature(root.Get());
+    l->SetPipelineState(pso.Get());
+    const float scale[2] = {2.0f, 2.0f}, shift[2] = {-20.0f, 8.5f};
+    const float c[4] = {scale[0], scale[1], shift[0], shift[1]};
+    const uint32_t size[2] = {W, H};
+    l->SetComputeRoot32BitConstants(0, 4, c, 0);
+    l->SetComputeRoot32BitConstants(0, 2, size, 4);
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap->GetGPUDescriptorHandleForHeapStart();
+    l->SetComputeRootDescriptorTable(1, gpu);
+    gpu.ptr += step;
+    l->SetComputeRootDescriptorTable(2, gpu);
+    l->Dispatch((W + 7) / 8, (H + 7) / 8, 1);
+    b.Transition = {out.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    l->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION back{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+        from{out.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    back.PlacedFootprint = src.PlacedFootprint;
+    l->CopyTextureRegion(&back, 0, 0, 0, &from, nullptr);
+    l->Close();
+    ID3D12CommandList* lists[] = {l.Get()};
+    q->ExecuteCommandLists(1, lists);
+    ComPtr<ID3D12Fence> f;
+    dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f));
+    q->Signal(f.Get(), 1);
+    const HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    f->SetEventOnCompletion(1, ev);
+    WaitForSingleObject(ev, 20000);
+    CloseHandle(ev);
+    readback->Map(0, nullptr, reinterpret_cast<void**>(&p));
+    int wrong = 0, wrongControl = 0;
+    for (UINT y = 0; y < H; ++y)
+        for (UINT x = 0; x < W; ++x) {
+            const float v[2] = {value(x, y, 0), value(x, y, 1)};
+            float want[2], noShift[2];
+            mv::focus_mv_value(v, scale, shift, want);
+            const float zero[2] = {0, 0};
+            mv::focus_mv_value(v, scale, zero, noShift);
+            for (int ch = 0; ch < 2; ++ch) {
+                uint16_t h;
+                std::memcpy(&h, p + y * kPitch + x * 4 + ch * 2, 2);
+                const float got = unhalf(h);
+                wrong += got != want[ch] ? 1 : 0;
+                wrongControl += got != noShift[ch] ? 1 : 0;
+            }
+        }
+    readback->Unmap(0, nullptr);
+    const bool pass = wrong == 0;
+    std::printf(
+        "d3d12 multiview gate focus aa vectors: %ux%u texels on WARP, x %.1f,%.1f + %.1f,%.1f: wrong=%d -> %s\n", W, H,
+        scale[0], scale[1], shift[0], shift[1], wrong, pass ? "PASS" : "CHECK (texels differ)");
+    check(pass, "focus aa: the vectors' pass: every texel the game's vector x density + the box's move");
+    std::printf(
+        "d3d12 multiview gate focus aa vectors control: the box's move left out, %d of %u values differ -> %s\n",
+        wrongControl, 2 * W * H, wrongControl == static_cast<int>(2 * W * H) ? "FAIL as it must" : "CHECK");
+    check(wrongControl == static_cast<int>(2 * W * H), "focus aa: the control (no box move) differs in every value");
 }
 
 // ---- end to end on WARP ----
@@ -4849,6 +5092,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     validate_logic_checks();
     vram_logic_checks();
     doubling_logic_checks();
+    focus_aa_logic_checks();
+    focus_aa_mv_checks();
     placement_checks();
     root_checks();
     if (!dxil::dxc_load().compiler) {

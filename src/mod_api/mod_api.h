@@ -554,6 +554,30 @@ typedef struct SqvfrD3D12MultiViewSource {
     int32_t stateFrom;
 } SqvfrD3D12MultiViewSource;
 
+/* Appended to ABI 1 (2026-12-17): one focus view's temporal anti-aliasing by the core (SqvfrD3D12MultiView::focus_aa):
+ * FSR (AMD's FidelityFX upscaler at 1x, the game's own size) on the focus view `eye` of the textures the game hands its
+ * own temporal AA or upscaler for that eye, the result put into slice 1 of the room texture where the game's output for
+ * that eye goes (as focus_hand_back). A field beyond `size` takes its default. */
+typedef struct SqvfrFocusAaInputs {
+    uint32_t size;
+    void* list;       /* the ID3D12GraphicsCommandList* the work is recorded on */
+    int32_t eye;      /* 0 left, 1 right */
+    void* colour;     /* ID3D12Resource*s the game hands its temporal AA / upscaler for that eye: each traced to its */
+    void* depth;      /* focus views as focus_source traces them (the depth as a colour texture, R32F or alike) */
+    void* motion;     /* the game's motion vectors (two channels) */
+    void* gameOutput; /* where the game's AA output for that eye goes (focus_hand_back's gameOutput) */
+    float jitter[2];  /* the eye's projection jitter this frame, in eye render pixels (0, 0: none) */
+    float motionScale[2]; /* the game's vectors times this are eye render pixels to where the texel was (0: 1) */
+    int32_t flags;        /* SQVFR_FOCUS_AA_* */
+    float frameMs;        /* since the last frame (0: 11.1) */
+    float cameraNear, cameraFar, fovY; /* metres, radians (0: 0.1, 10000, 1.5) */
+} SqvfrFocusAaInputs;
+enum {
+    SQVFR_FOCUS_AA_HDR = 1,            /* linear HDR colour (FSR's own exposure); else 0..1 */
+    SQVFR_FOCUS_AA_DEPTH_INVERTED = 2, /* 1 near, 0 far */
+    SQVFR_FOCUS_AA_RESET = 4           /* the game dropped its own history this frame (a cut) */
+};
+
 typedef struct SqvfrD3D12MultiView {
     uint32_t size; /* sizeof as the core was built */
     /* xrCreateInstance, before the game makes its device (call it before other D3D12 hooks of the mod: the game's own
@@ -592,6 +616,11 @@ typedef struct SqvfrD3D12MultiView {
      * log says why: slice 1's state not known, a format that doesn't copy). */
     int32_t (*focus_copy)(void* list, const SqvfrD3D12MultiViewSource* source, int32_t eye, void* ours,
                           int32_t oursState);
+    /* Appended to ABI 1 (2026-12-17): the focus view `in->eye` anti-aliased by the core (SqvfrFocusAaInputs), recorded
+     * on `in->list`: 1 handed back now, 2 pending (as focus_hand_back), 0 not done (the log says why; off unless the
+     * player's [experiment] focus_aa=1). The core sets its own descriptor heaps, compute root signature and pipeline
+     * on the list (FSR's too): set yours again before your next draw or dispatch there, as after an NGX evaluation. */
+    int32_t (*focus_aa)(const SqvfrFocusAaInputs* in);
 } SqvfrD3D12MultiView;
 
 enum {
@@ -663,7 +692,10 @@ enum {
     SQVFR_MV12_SLICE_PROBES = 49,
     SQVFR_MV12_SLICE_PROBE_FAILS = 50,
     SQVFR_MV12_POST_HELD = 51,
-    SQVFR_MV12_FOCUS_COPIES = 52
+    SQVFR_MV12_FOCUS_COPIES = 52,
+    /* Appended to ABI 1 (2026-12-17): focus views anti-aliased by the core (focus_aa), and their histories reset. */
+    SQVFR_MV12_FOCUS_AA = 53,
+    SQVFR_MV12_FOCUS_AA_RESETS = 54
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */

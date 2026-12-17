@@ -445,6 +445,26 @@ pass and switches them in. What each side does:
   waits for ... / dropped`, `dlss: last second ...` (`SQVFR_MV12_FOCUS_SOURCES`, `_FOCUS_COPIES`, `_HAND_BACKS`,
   `_HANDS_READ`, `_HAND_BACKS_DROPPED`).
   Not yet: an upscaler below DLAA on the focus views, placed (heap) targets, multisampled final copies.
+  **The focus views' temporal AA by the core** (`focus_aa`, appended to ABI 1 2026-12-17; off unless the player's
+  `[experiment] focus_aa=1`, which also turns the upscaler inputs' tracing above on): a mod that knows where the game
+  hands its own temporal AA or upscaler its inputs for an eye calls `focus_aa(&in)` with a `SqvfrFocusAaInputs`
+  (sized; a field beyond `size` takes its default): `list`, `eye`, the game's `colour`, `depth` and `motion` textures
+  for that eye, `gameOutput` (where the game's AA output for that eye goes), the eye's projection `jitter` this frame
+  (eye render pixels; 0, 0 for none known), `motionScale` (the game's vectors times it are eye render pixels to where
+  the texel was; 0 reads 1), `flags` (`SQVFR_FOCUS_AA_HDR`, `_DEPTH_INVERTED`, `_RESET` when the game dropped its own
+  history this frame), and `frameMs`, `cameraNear`, `cameraFar`, `fovY` (0: defaults). The core traces the three inputs
+  (as `focus_source`), copies the focus view out (as `focus_copy`), turns the vectors into focus pixels (x the
+  density, plus the focus box's move since the last frame, into RG16F), runs AMD's FSR (FidelityFX upscaler at 1x,
+  native AA; HDR with FSR's own exposure) on the game's device and `list`, and hands the result back (as
+  `focus_hand_back`: 1 now, 2 pending, 0 not done and the game's own output stays). FSR's history resets on the first
+  frame, a focus size or density change, the box moving more than `[experiment] focus_aa_jump_percent` (25) of the
+  focus view in a frame, or `_RESET`. Like an NGX evaluation, it leaves its own descriptor heaps, compute root
+  signature and pipeline on `list`: set yours again before your next draw or dispatch there. AMD's
+  `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll` (signed by AMD) beside Sim-QVFR or the game.
+  Lines: `d3d12 multiview: focus aa: focus view E anti-aliased by FSR (...)` (once per context), `focus aa: focus view
+  E history reset: <why> (box moved X,Y focus px ...)`, `focus aa: focus view E not anti-aliased: <why>`, `focus aa:
+  off for the session: <why>`, `focus aa: last second ...` (`SQVFR_MV12_FOCUS_AA`, `_FOCUS_AA_RESETS`), and
+  `fsr: D3D12-direct on the game's device ...`.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel
