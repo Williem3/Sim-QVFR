@@ -19,6 +19,8 @@
 //   4, 5: the right focus view's, as 2 and 3
 //   3.z: behind a view-instanced twin (kStereoToQuadViewId), the x where the right focus view starts in slice 1
 //   6: x the focus pass flag (Options::focusFromFlag: a per-eye draw made again with 1; else unused)
+//   7: (focus screen masks only: Options::screenMasks or maskProducer) the atlas size (x, y), and the mask slots
+//      resolved this frame as two 32-bit words (z: slots 0-31, w: 32-63, their bits as floats' bit patterns)
 // A per-eye pipeline (kPerEyeToPair) reads rows 0, 2 and 3 only: the caller binds a view of the buffer whose rows hold
 // that draw's eye. A view-instanced twin (kStereoToQuadViewId) reads rows 0 and 1; its pixel shader 2-5.
 #pragma once
@@ -34,6 +36,10 @@ inline constexpr uint32_t kRemapSpace = 999;
 inline constexpr uint32_t kRemapRegister = 0;
 inline constexpr uint32_t kRemapRows = 7;
 inline constexpr uint32_t kRemapBytes = kRemapRows * 16;
+// Focus screen masks: row 7 declared too (kRemapBytes + 16), a table of kMaskSlots SRVs at t0 space maskSpace.
+inline constexpr int kMaskRow = 7;
+inline constexpr uint32_t kMaskSlots = 64;
+inline constexpr uint32_t kMaskSpace = 998;
 
 enum class Transform {
     kNone,  // the round trip only: disassembled and assembled again unchanged
@@ -86,7 +92,32 @@ struct Options {
     // The shader's dx.valver newer than dxil.dll's validator: lowered to the validator's (a test of an older DXC) instead
     // of refused.
     bool lowerValidatorVersion = false;
+    // kPixelFocusToEye, focus screen masks (reads of a screen-space mask): a texture read at SV_Position.xy / k (or
+    // x k) through a bindless handle whose index is a constant-buffer value, in a focus view whose slot row 7 says is
+    // resolved, reads our table instead (slot mask_slot(register, component) at t0 space maskSpace, a view of the same
+    // texture's slice 1) at the unmapped SV_Position with the shader's own k; elsewhere the game's read, untouched.
+    bool screenMasks = false;
+    // kPixelFocusToEye, the mask producer (producer_shape): in a focus view each read at TEXCOORD x k + c (eye-atlas UV)
+    // goes to the focus view's own UV in slice 1 (rows 2-5's pixel map, row 7.xy the atlas size); TEXCOORD itself, and
+    // with it the world position rebuilt from it, stays the eye's. The caller binds slice-1 views for those reads.
+    bool maskProducer = false;
+    uint32_t maskSpace = kMaskSpace;
 };
+
+// A read rewritten by Options::screenMasks: the constant buffer and the register.component its bindless index comes
+// from, the bindless range it indexes (its space and first register) and the table slot it reads in a focus view.
+struct MaskRead {
+    uint32_t cbSpace = 0, cbReg = 0;
+    int reg = 0, comp = 0;
+    uint32_t srvSpace = 0, srvLower = 0;
+    int slot = 0;
+};
+// The table slot of an index at constant-buffer register `reg`, component `comp`: a pure function of where the index
+// is, so every shader names the same slot for it (two indices 16 registers apart share one: the core then resolves
+// neither, logged).
+inline int mask_slot(int reg, int comp) {
+    return (reg * 4 + comp) & static_cast<int>(kMaskSlots - 1);
+}
 
 struct Result {
     std::vector<uint8_t> container;  // empty when refused or failed (`error` says why)
@@ -95,6 +126,11 @@ struct Result {
     bool changed = false;  // false with no error: the transform had nothing to do (a pixel shader without SV_Position)
     bool validated = false;  // dxil.dll's validator passed it (and signed it, with Hash::kValidator)
     std::string notes;       // what the transform did, for the log
+    std::vector<MaskRead> maskReads;  // Options::screenMasks: the reads it rewrote
+    bool producer = false;            // Options::maskProducer: a producer's reads mapped
+    // ... the fixed SRV bindings (space << 16 | register) it read at eye-atlas UV (mapped: the caller binds their slice
+    // 1) and at any other coordinate (not mapped: they must stay slice 0's)
+    std::vector<uint32_t> producerMapped, producerUnmapped;
 };
 
 // The pure text step: a disassembly (as Disassemble returns it) edited by `options.transform`. Empty `error` on success;
@@ -105,6 +141,9 @@ struct IrEdit {
     std::string error;
     std::string notes;
     bool changed = false;
+    std::vector<MaskRead> maskReads;
+    bool producer = false;
+    std::vector<uint32_t> producerMapped, producerUnmapped;
 };
 IrEdit transform_ir(const std::string& ir, const Options& options, const std::string& linkedVsIr = {});
 
@@ -153,6 +192,19 @@ struct CameraMotionEncoding {
     std::string why;
 };
 CameraMotionEncoding camera_motion_encoding(const std::string& csIr);
+
+// A screen-space mask's producer, found by structure: a pixel shader that reads a texture at TEXCOORD x k + c (the
+// eye-atlas UV of a per-eye full-screen pass), takes that read's x as depth, and rebuilds a position from it with a 4x4
+// block of one constant buffer (4 consecutive registers, one component each for w) applied to (2 TEXCOORD - 1, +-(2
+// TEXCOORD - 1), depth, 1), divided by its w (at least two divides by that w). `reads`: the reads at eye-atlas UV.
+struct ProducerShape {
+    bool found = false;
+    int reads = 0;
+    uint32_t cbSpace = 0, cbReg = 0;  // the buffer the block is in, and its first register
+    int block = -1;
+    std::string why;
+};
+ProducerShape producer_shape(const std::string& psIr);
 
 // dxcompiler.dll (and dxil.dll beside it), loaded once: from `folder` when given, else SIM_QVFR_DXC_DIR, else the core's
 // own folder (a shipped copy), else the newest Windows SDK's bin\<version>\x64 (developer PCs).

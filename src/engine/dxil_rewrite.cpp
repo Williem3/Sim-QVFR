@@ -372,6 +372,12 @@ void or_shader_flags(Module& m, Entry& e, uint64_t flags) {
     m.set_node(e.entryNode, e.entry);
 }
 
+// The remap rows a shader declares: row 7 too behind the focus screen masks' rules.
+uint32_t declared_rows(const Options& o) {
+    return o.transform == Transform::kPixelFocusToEye && (o.screenMasks || o.maskProducer) ? kRemapRows + 1
+                                                                                           : kRemapRows;
+}
+
 // Declares the remap constant buffer (b<reg> space<space>) in the module's resources; its range id for createHandle.
 bool add_remap_cbuffer(Module& m, Entry& e, const Options& o, int& rangeId, std::string& error) {
     int res = ref_of(e.entry.ops[3]);
@@ -403,7 +409,7 @@ bool add_remap_cbuffer(Module& m, Entry& e, const Options& o, int& rangeId, std:
     rangeId = static_cast<int>(cbvs.ops.size());
     const int cbv =
         m.add_node({"i32 " + std::to_string(rangeId), "%sq.QuadRemap* undef", "!\"\"", "i32 " + std::to_string(o.space),
-                    "i32 " + std::to_string(o.reg), "i32 1", "i32 " + std::to_string(kRemapBytes), "null"});
+                    "i32 " + std::to_string(o.reg), "i32 1", "i32 " + std::to_string(declared_rows(o) * 16), "null"});
     cbvs.ops.push_back("!" + std::to_string(cbv));
     if (cbvList >= 0) {
         m.set_node(cbvList, cbvs);
@@ -483,7 +489,7 @@ class Builder {
 
 // Loads the remap rows `rows` into named floats: rowN.{x,y,z,w}.
 struct Rows {
-    std::string v[kRemapRows][4];
+    std::string v[kRemapRows + 1][4];  // (row 7: the focus screen masks' only)
 };
 
 void emit_cbuffer(Builder& b, const Entry& e, const Options& o, int rangeId, const std::vector<int>& rows, Rows& out) {
@@ -493,9 +499,9 @@ void emit_cbuffer(Builder& b, const Entry& e, const Options& o, int rangeId, con
             b.emit("cbb", "call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 " +
                               std::to_string(o.reg) + ", i32 " + std::to_string(o.reg) + ", i32 " +
                               std::to_string(o.space) + ", i8 2 }, i32 " + std::to_string(o.reg) + ", i1 false)");
-        handle =
-            b.emit("cb", "call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle " + bind +
-                             ", %dx.types.ResourceProperties { i32 13, i32 " + std::to_string(kRemapBytes) + " })");
+        handle = b.emit("cb", "call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle " + bind +
+                                  ", %dx.types.ResourceProperties { i32 13, i32 " +
+                                  std::to_string(declared_rows(o) * 16) + " })");
     } else {
         handle = b.emit("cb", "call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 " + std::to_string(rangeId) +
                                   ", i32 " + std::to_string(o.reg) + ", i1 false)");
@@ -511,9 +517,10 @@ void emit_cbuffer(Builder& b, const Entry& e, const Options& o, int rangeId, con
 
 // The types and dx.op declarations the edits use, added when the module lacks them.
 void add_declarations(Module& m, const Entry& e, bool loadI32, bool loadF32, bool storeI32, bool storeF32,
-                      bool viewId = false) {
-    std::vector<std::string> types, decls;
-    types.push_back("%sq.QuadRemap = type { [" + std::to_string(kRemapRows) + " x <4 x float>] }");
+                      bool viewId = false, uint32_t remapRows = kRemapRows,
+                      const std::vector<std::string>& moreTypes = {}, const std::vector<std::string>& moreDecls = {}) {
+    std::vector<std::string> types = moreTypes, decls = moreDecls;
+    types.insert(types.begin(), "%sq.QuadRemap = type { [" + std::to_string(remapRows) + " x <4 x float>] }");
     if (!m.has("%dx.types.Handle = type")) types.push_back("%dx.types.Handle = type { i8* }");
     if (!m.has("%dx.types.CBufRet.f32 = type"))
         types.push_back("%dx.types.CBufRet.f32 = type { float, float, float, float }");
@@ -739,6 +746,662 @@ bool check_valver(Module& m, const Options& o, std::string& notes, std::string& 
     m.set_node(node, Tuple{t->prefix,
                            {"i32 " + std::to_string(dxc.validatorMajor), "i32 " + std::to_string(dxc.validatorMinor)}});
     notes += std::string(what) + ": lowered; ";
+    return true;
+}
+
+// ---- focus screen masks: the function's values, traced by structure ----
+
+// One instruction's right-hand side: its opcode (a call: "call" and its dx.op name) and its operands' values (the last
+// word of each: "%12", "0", "undef", "2.000000e+00").
+struct Inst {
+    std::string op, fn;
+    std::vector<std::string> args;
+};
+std::string last_word_of(const std::string& a) {
+    const std::string t = trim(a);
+    const size_t k = t.rfind(' ');
+    return k == std::string::npos ? t : t.substr(k + 1);
+}
+Inst parse_inst(const std::string& rhsIn) {
+    Inst in;
+    std::string rhs = trim(rhsIn.substr(0, rhsIn.find(';')));
+    const size_t sp = rhs.find(' ');
+    in.op = rhs.substr(0, sp);
+    std::string rest = sp == std::string::npos ? std::string() : rhs.substr(sp + 1);
+    if (in.op == "call") {
+        const size_t at = rest.find('@'), open = at == std::string::npos ? at : rest.find('(', at);
+        if (open == std::string::npos) return in;
+        in.fn = rest.substr(at + 1, open - at - 1);
+        int depth = 0;
+        size_t close = open;
+        for (; close < rest.size(); ++close) {
+            if (rest[close] == '(')
+                ++depth;
+            else if (rest[close] == ')' && --depth == 0)
+                break;
+        }
+        for (const std::string& a : split_top(rest.substr(open + 1, close - open - 1)))
+            in.args.push_back(last_word_of(a));
+        return in;
+    }
+    static const char* const kFlags[] = {"fast", "nnan",    "ninf", "nsz", "arcp", "contract",
+                                         "afn",  "reassoc", "nuw",  "nsw", "exact"};
+    for (bool again = true; again;) {
+        again = false;
+        for (const char* f : kFlags)
+            if (starts_with(rest, (std::string(f) + " ").c_str())) {
+                rest = rest.substr(std::strlen(f) + 1);
+                again = true;
+            }
+    }
+    if (const size_t md = rest.find(", !"); md != std::string::npos) rest = rest.substr(0, md);
+    for (const std::string& a : split_top(rest)) in.args.push_back(last_word_of(a));
+    return in;
+}
+bool is_literal(const std::string& v) {
+    return !v.empty() && v[0] != '%';
+}
+bool float_is(const std::string& v, double x) {
+    if (!is_literal(v)) return false;
+    char* end = nullptr;
+    const double d = v.rfind("0x", 0) == 0 ? std::nan("") : std::strtod(v.c_str(), &end);
+    return end && *end == 0 && d == x;
+}
+
+// The entry function's values: each one's defining line.
+struct Fn {
+    const Module& m;
+    std::map<std::string, size_t> def;
+    Fn(const Module& mm, const Body& b) : m(mm) {
+        for (size_t i = b.begin; i < b.end; ++i) {
+            const std::string t = trim(m.lines[i]);
+            if (t.size() < 2 || t[0] != '%') continue;
+            const size_t eq = t.find(" = ");
+            if (eq != std::string::npos) def[t.substr(0, eq)] = i;
+        }
+    }
+    std::optional<Inst> inst(const std::string& v) const {
+        const auto it = def.find(v);
+        if (it == def.end()) return std::nullopt;
+        const std::string t = trim(m.lines[it->second]);
+        return parse_inst(t.substr(t.find(" = ") + 3));
+    }
+};
+
+// A resource range's binding from the module's resources (class 0 SRV, 1 UAV, 2 CBV, 3 sampler; createHandle's ids).
+bool range_binding(const Module& m, const Entry& e, int cls, long long rangeId, uint32_t& space, uint32_t& lower,
+                   long long& count) {
+    const int res = ref_of(e.entry.ops[3]);
+    const auto lists = res >= 0 ? m.node(res) : std::nullopt;
+    if (!lists || lists->ops.size() != 4) return false;
+    const int l = ref_of(lists->ops[static_cast<size_t>(cls)]);
+    const auto list = l >= 0 ? m.node(l) : std::nullopt;
+    if (!list) return false;
+    for (const std::string& r : list->ops) {
+        const auto t = m.node(ref_of(r));
+        if (!t || t->ops.size() < 6 || int_of(t->ops[0]).value_or(-1) != rangeId) continue;
+        space = static_cast<uint32_t>(int_of(t->ops[3]).value_or(0));
+        lower = static_cast<uint32_t>(int_of(t->ops[4]).value_or(0));
+        count = int_of(t->ops[5]).value_or(0);
+        return true;
+    }
+    return false;
+}
+
+// A handle made by createHandle (SM 6.5 and older): class, range, index (a literal or a value).
+struct HandleOf {
+    long long cls = -1, range = -1;
+    std::string index;
+};
+std::optional<HandleOf> handle_of(const Fn& fn, const std::string& v) {
+    const auto h = fn.inst(v);
+    if (!h || h->fn != "dx.op.createHandle" || h->args.size() != 5) return std::nullopt;
+    HandleOf o;
+    o.cls = int_of("i " + h->args[1]).value_or(-1);
+    o.range = int_of("i " + h->args[2]).value_or(-1);
+    o.index = h->args[3];
+    return o;
+}
+
+bool is_sample_op(int op) {  // Sample, SampleBias, SampleLevel, SampleGrad, SampleCmp, SampleCmpLevelZero
+    return op >= 60 && op <= 65;
+}
+
+// The blocks' labels by body line ("%0" the unnamed entry block, "%N" a numbered one, "%name" a named one).
+std::vector<std::string> block_labels(const Module& m, const Body& body) {
+    std::vector<std::string> at(m.lines.size());
+    std::string cur = "%0";
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const std::string& l = m.lines[i];
+        if (starts_with(l, "; <label>:")) {
+            const std::string n = l.substr(10, l.find_first_not_of("0123456789", 10) - 10);
+            cur = "%" + n;
+        } else if (!l.empty() && l[0] != ' ' && l[0] != ';' && l.find(':') != std::string::npos &&
+                   l.find(" = ") == std::string::npos) {
+            cur = "%" + l.substr(0, l.find(':'));
+        }
+        at[i] = cur;
+    }
+    return at;
+}
+
+// A read whose index comes from a constant buffer (the bindless handle of a screen-space mask) at SV_Position / k.
+struct MaskSite {
+    size_t line = 0;
+    std::string result, overload;
+    int opcode = 0;
+    std::string sampler, compare;
+    std::string coordOp[2], k[2];
+    bool posFirst[2] = {true, true};
+    MaskRead read;
+    std::vector<std::pair<size_t, int>> users;  // its extractvalue lines (components 0-3)
+};
+
+// Every read of the shape; `skipped` says why a read of nearly that shape was left (the first few).
+void find_mask_sites(const Module& m, const Entry& e, const Body& body, const Fn& fn, int posId,
+                     std::vector<MaskSite>& out, std::string& skipped) {
+    std::map<std::string, int> posCol;
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.loadInput.");
+        if (c && c->args.size() == 5 && int_of(c->args[1]).value_or(-1) == posId && !c->lhs.empty())
+            posCol[c->lhs] = static_cast<int>(int_of(c->args[3]).value_or(-1));
+    }
+    auto skip = [&](const char* why) {
+        if (skipped.size() < 240) skipped += std::string(skipped.empty() ? "" : "; ") + why;
+    };
+    std::map<int, std::string> slotKey;  // slot -> its key in this shader (two keys on one slot: the later left)
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.sample");
+        if (!c || c->args.size() < 11 || c->lhs.empty()) continue;
+        const int op = static_cast<int>(int_of(c->args[0]).value_or(-1));
+        if (!is_sample_op(op)) continue;
+        MaskSite s;
+        s.line = i;
+        s.result = c->lhs;
+        s.opcode = op;
+        s.overload = c->fn.substr(c->fn.rfind('.') + 1);
+        s.sampler = last_word_of(c->args[2]);
+        if (op >= 64) s.compare = last_word_of(c->args[10]);
+        bool screen = true;
+        for (int k = 0; k < 2 && screen; ++k) {
+            const auto d = fn.inst(last_word_of(c->args[3 + static_cast<size_t>(k)]));
+            screen = d && (d->op == "fdiv" || d->op == "fmul") && d->args.size() == 2;
+            if (!screen) break;
+            const auto a = posCol.find(d->args[0]), b = posCol.find(d->args[1]);
+            if (a != posCol.end() && a->second == k) {
+                s.k[k] = d->args[1];
+                s.posFirst[k] = true;
+            } else if (d->op == "fmul" && b != posCol.end() && b->second == k) {
+                s.k[k] = d->args[0];
+                s.posFirst[k] = false;
+            } else {
+                screen = false;
+            }
+            s.coordOp[k] = d->op;
+        }
+        if (!screen) continue;  // (not at SV_Position / k: not a screen-space read)
+        if (last_word_of(c->args[5]) != "undef") {
+            skip("a screen-space read of a texture that isn't 2D");
+            continue;
+        }
+        if (s.overload != "f32") {
+            skip("a screen-space read with a 16-bit result");
+            continue;
+        }
+        const auto h = handle_of(fn, last_word_of(c->args[1]));
+        if (!h || h->cls != 0 || is_literal(h->index)) {
+            skip("a screen-space read through a fixed binding (not an index from a constant buffer)");
+            continue;
+        }
+        // The index: a constant-buffer value, through the range's base added and a clamp (select) of DXC's.
+        std::string v = h->index;
+        bool found = false;
+        for (int depth = 0; depth < 8 && !found; ++depth) {
+            const auto d = fn.inst(v);
+            if (!d) break;
+            if (d->op == "add" && d->args.size() == 2 && (is_literal(d->args[0]) || is_literal(d->args[1]))) {
+                v = is_literal(d->args[1]) ? d->args[0] : d->args[1];
+            } else if (d->op == "select" && d->args.size() == 3 && is_literal(d->args[1]) != is_literal(d->args[2])) {
+                v = is_literal(d->args[2]) ? d->args[1] : d->args[2];
+            } else if (d->op == "extractvalue" && d->args.size() == 2) {
+                const auto load = fn.inst(d->args[0]);
+                if (!load || load->fn != "dx.op.cbufferLoadLegacy.i32" || load->args.size() != 3 ||
+                    !is_literal(load->args[2]))
+                    break;
+                const auto cb = handle_of(fn, load->args[1]);
+                long long n = 0;
+                if (!cb || cb->cls != 2 || !range_binding(m, e, 2, cb->range, s.read.cbSpace, s.read.cbReg, n)) break;
+                s.read.reg = std::atoi(load->args[2].c_str());
+                s.read.comp = std::atoi(d->args[1].c_str());
+                found = true;
+            } else {
+                break;
+            }
+        }
+        if (!found) {
+            skip("a screen-space read whose index isn't a constant-buffer value");
+            continue;
+        }
+        long long count = 0;
+        if (!range_binding(m, e, 0, h->range, s.read.srvSpace, s.read.srvLower, count) || count == 1) {
+            skip("a screen-space read whose range isn't a bindless one");
+            continue;
+        }
+        s.read.slot = mask_slot(s.read.reg, s.read.comp);
+        char key[64];
+        std::snprintf(key, sizeof(key), "%u/%u/%d.%d", s.read.cbSpace, s.read.cbReg, s.read.reg, s.read.comp);
+        if (const auto it = slotKey.find(s.read.slot); it != slotKey.end() && it->second != key) {
+            skip("two indices on one table slot (16 registers apart)");
+            continue;
+        }
+        // Its result read by component only (the selects below replace those reads).
+        bool usersOk = true;
+        for (size_t j = body.begin; j < body.end && usersOk; ++j) {
+            if (j == i) continue;
+            const std::string& l = m.lines[j];
+            for (size_t at = l.find(s.result); at != std::string::npos; at = l.find(s.result, at + 1)) {
+                const size_t after = at + s.result.size();
+                if (after < l.size() && std::isdigit(static_cast<unsigned char>(l[after]))) continue;
+                const std::string t = trim(l);
+                const size_t eq = t.find(" = ");
+                const Inst u = parse_inst(eq == std::string::npos ? t : t.substr(eq + 3));
+                if (u.op != "extractvalue" || u.args.size() != 2 || u.args[0] != s.result) {
+                    usersOk = false;
+                    break;
+                }
+                const int comp = std::atoi(u.args[1].c_str());
+                if (comp < 4) s.users.push_back({j, comp});
+                break;
+            }
+        }
+        if (!usersOk) {
+            skip("a screen-space read whose result is used other than by component");
+            continue;
+        }
+        slotKey[s.read.slot] = key;
+        out.push_back(std::move(s));
+    }
+}
+
+// The mask producer's reads at eye-atlas UV: TEXCOORD x k + c (fmul then fadd, an FMad, or a plain fmul), x from one
+// input's component 0 and y from its component 1.
+struct TexcoordReads {
+    std::map<std::string, std::pair<int, int>> tc;  // TEXCOORD loads: value -> (element, component)
+    struct Read {
+        size_t line = 0;
+        std::string coord[2];
+        HandleOf handle;
+        std::string result;
+    };
+    std::vector<Read> reads;                 // at eye-atlas UV
+    std::vector<uint32_t> mapped, unmapped;  // fixed SRV bindings (space << 16 | register) read there, and elsewhere
+};
+bool tc_affine(const Fn& fn, const TexcoordReads& t, const std::string& v, std::pair<int, int>& at) {
+    const auto d = fn.inst(v);
+    if (!d) return false;
+    auto tcOf = [&](const std::string& x) {
+        const auto it = t.tc.find(x);
+        if (it == t.tc.end()) return false;
+        at = it->second;
+        return true;
+    };
+    auto notTc = [&](const std::string& x) { return !t.tc.count(x); };
+    if (d->op == "fmul" && d->args.size() == 2)
+        return (tcOf(d->args[0]) && notTc(d->args[1])) || (tcOf(d->args[1]) && notTc(d->args[0]));
+    if (d->fn == "dx.op.tertiary.f32" && d->args.size() == 4 && d->args[0] == "46")
+        return ((tcOf(d->args[1]) && notTc(d->args[2])) || (tcOf(d->args[2]) && notTc(d->args[1]))) &&
+               notTc(d->args[3]);
+    if (d->op == "fadd" && d->args.size() == 2) {
+        for (int s = 0; s < 2; ++s) {
+            const auto mul = fn.inst(d->args[static_cast<size_t>(s)]);
+            if (!mul || mul->op != "fmul" || mul->args.size() != 2 || !notTc(d->args[static_cast<size_t>(1 - s)]))
+                continue;
+            if ((tcOf(mul->args[0]) && notTc(mul->args[1])) || (tcOf(mul->args[1]) && notTc(mul->args[0]))) return true;
+        }
+    }
+    return false;
+}
+TexcoordReads texcoord_reads(const Module& m, const Entry& e, const Body& body, const Fn& fn) {
+    TexcoordReads t;
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.loadInput.");
+        if (!c || c->args.size() != 5 || c->lhs.empty()) continue;
+        const int id = static_cast<int>(int_of(c->args[1]).value_or(-1));
+        for (const Element& el : e.in)
+            if (el.id == id && el.kind == 0 && c->fn == "dx.op.loadInput.f32")
+                t.tc[c->lhs] = {id, static_cast<int>(int_of(c->args[3]).value_or(-1))};
+    }
+    auto bindingOf = [&](const HandleOf& h, uint32_t& out) {
+        uint32_t space = 0, lower = 0;
+        long long n = 0;
+        if (h.cls != 0 || !is_literal(h.index) || !range_binding(m, e, 0, h.range, space, lower, n)) return false;
+        out = space << 16 | static_cast<uint32_t>(std::atoll(h.index.c_str()));
+        return true;
+    };
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.");
+        if (!c || c->args.size() < 5) continue;
+        const int op = static_cast<int>(int_of(c->args[0]).value_or(-1));
+        const bool sample = is_sample_op(op);
+        const bool other = op == 66 || op == 67 || op == 73 || op == 74;  // TextureLoad/Store, TextureGather(Cmp)
+        if (!sample && !other) continue;
+        const auto h = handle_of(fn, last_word_of(c->args[1]));
+        if (!h) continue;
+        std::pair<int, int> a{-1, -1}, b{-1, -1};
+        const bool uv = sample && c->args.size() > 5 && tc_affine(fn, t, last_word_of(c->args[3]), a) &&
+                        tc_affine(fn, t, last_word_of(c->args[4]), b) && a.first == b.first && a.second == 0 &&
+                        b.second == 1;
+        uint32_t binding = 0;
+        const bool fixed = bindingOf(*h, binding);
+        if (uv) {
+            TexcoordReads::Read r;
+            r.line = i;
+            r.coord[0] = last_word_of(c->args[3]);
+            r.coord[1] = last_word_of(c->args[4]);
+            r.handle = *h;
+            r.result = c->lhs;
+            t.reads.push_back(r);
+            if (fixed && std::find(t.mapped.begin(), t.mapped.end(), binding) == t.mapped.end())
+                t.mapped.push_back(binding);
+        } else if (fixed && std::find(t.unmapped.begin(), t.unmapped.end(), binding) == t.unmapped.end()) {
+            t.unmapped.push_back(binding);
+        }
+    }
+    return t;
+}
+
+// What a value is computed from: the NDC made from TEXCOORD (2 tc - 1, x and y), the depth (component 0 of a read at
+// eye-atlas UV), and constant-buffer rows (handle, register x 4 + component).
+struct Dep {
+    bool ndc[2] = {false, false}, depth = false;
+    std::set<std::pair<std::string, int>> cb;
+};
+ProducerShape producer_shape_of(const Module& m, const Entry& e, const Fn& fn, const TexcoordReads& t) {
+    ProducerShape out;
+    out.reads = static_cast<int>(t.reads.size());
+    if (t.reads.empty()) return out.why = "no read at TEXCOORD x k + c", out;
+    std::set<std::string> depthValues;
+    for (const TexcoordReads::Read& r : t.reads)
+        for (const auto& [v, line] : fn.def) {
+            const auto d = fn.inst(v);
+            if (d && d->op == "extractvalue" && d->args.size() == 2 && d->args[0] == r.result && d->args[1] == "0")
+                depthValues.insert(v);
+        }
+    auto ndcOf = [&](const std::string& v) -> int {  // 0/1: 2 tc.c - 1; -1 not
+        const auto d = fn.inst(v);
+        if (!d) return -1;
+        auto tcCol = [&](const std::string& x) {
+            const auto it = t.tc.find(x);
+            return it == t.tc.end() ? -1 : it->second.second;
+        };
+        if (d->fn == "dx.op.tertiary.f32" && d->args.size() == 4 && d->args[0] == "46" && float_is(d->args[3], -1)) {
+            if (float_is(d->args[2], 2)) return tcCol(d->args[1]);
+            if (float_is(d->args[1], 2)) return tcCol(d->args[2]);
+        }
+        if (d->op == "fadd" && d->args.size() == 2 && (float_is(d->args[0], -1) || float_is(d->args[1], -1))) {
+            const auto mul = fn.inst(float_is(d->args[1], -1) ? d->args[0] : d->args[1]);
+            if (mul && mul->op == "fmul" && mul->args.size() == 2) {
+                if (float_is(mul->args[1], 2)) return tcCol(mul->args[0]);
+                if (float_is(mul->args[0], 2)) return tcCol(mul->args[1]);
+            }
+        }
+        return -1;
+    };
+    std::map<std::string, Dep> memo;
+    std::function<const Dep&(const std::string&)> dep = [&](const std::string& v) -> const Dep& {
+        if (const auto it = memo.find(v); it != memo.end()) return it->second;
+        memo[v];  // (a cycle through a phi stops here)
+        Dep r;
+        const int n = ndcOf(v);
+        const auto d = fn.inst(v);
+        if (n == 0 || n == 1) {
+            r.ndc[n] = true;
+        } else if (depthValues.count(v)) {
+            r.depth = true;
+        } else if (d && d->op == "extractvalue" && d->args.size() == 2) {
+            const auto load = fn.inst(d->args[0]);
+            if (load && load->fn == "dx.op.cbufferLoadLegacy.f32" && load->args.size() == 3 &&
+                is_literal(load->args[2]))
+                r.cb.insert({load->args[1], std::atoi(load->args[2].c_str()) * 4 + std::atoi(d->args[1].c_str())});
+        } else if (d) {
+            for (const std::string& a : d->args) {
+                if (a.empty() || a[0] != '%') continue;
+                const Dep sub = dep(a);  // (a copy: the map may grow)
+                r.ndc[0] = r.ndc[0] || sub.ndc[0];
+                r.ndc[1] = r.ndc[1] || sub.ndc[1];
+                r.depth = r.depth || sub.depth;
+                r.cb.insert(sub.cb.begin(), sub.cb.end());
+            }
+        }
+        return memo[v] = r;
+    };
+    std::map<std::string, int> divides;  // denominator -> divides by it
+    for (const auto& [v, line] : fn.def) {
+        const auto d = fn.inst(v);
+        if (d && d->op == "fdiv" && d->args.size() == 2 && !is_literal(d->args[1])) ++divides[d->args[1]];
+    }
+    for (const auto& [w, n] : divides) {
+        if (n < 2) continue;
+        const Dep& dw = dep(w);
+        if (!dw.ndc[0] || !dw.ndc[1] || !dw.depth) continue;
+        for (const auto& [h, row] : dw.cb) {
+            const int reg = row / 4, comp = row % 4;
+            bool block = true;
+            for (int k = 1; k < 4 && block; ++k) block = dw.cb.count({h, (reg + k) * 4 + comp}) != 0;
+            if (!block) continue;
+            const auto cb = handle_of(fn, h);
+            long long count = 0;
+            if (cb && cb->cls == 2) range_binding(m, e, 2, cb->range, out.cbSpace, out.cbReg, count);
+            out.block = reg;
+            out.found = true;
+            return out;
+        }
+    }
+    return out.why =
+               "no position rebuilt from the depth and 2 TEXCOORD - 1 by a 4x4 block of one buffer, divided by "
+               "its w",
+           out;
+}
+
+// The producer's reads at eye-atlas UV, in a focus view, at the focus view's own UV in slice 1: the coordinate x the
+// atlas size is the eye pixel; (it - eyeOrigin) / invScale + focusOrigin the focus pixel; / the atlas size its UV.
+bool map_producer_reads(const Module& m, const Fn& fn, const TexcoordReads& t, Builder& b, const Rows& rows,
+                        const std::string& focus, const std::string& right, Edit& edit, IrEdit& r) {
+    std::string fo[2], eo[2], inv[2];
+    for (int c = 0; c < 2; ++c) {
+        fo[c] = b.emit("ufo", "select i1 " + right + ", float " + rows.v[4][c] + ", float " + rows.v[2][c]);
+        eo[c] = b.emit("ueo", "select i1 " + right + ", float " + rows.v[4][2 + c] + ", float " + rows.v[2][2 + c]);
+        inv[c] = b.emit("uin", "select i1 " + right + ", float " + rows.v[5][c] + ", float " + rows.v[3][c]);
+    }
+    std::map<std::string, std::string> mapped[2];  // a coordinate (x, y) -> its value in a focus view
+    int n = 0;
+    for (const TexcoordReads::Read& read : t.reads) {
+        if (read.handle.cls != 0 || !is_literal(read.handle.index)) continue;  // (bindless: the caller can't remake it)
+        std::string to[2];
+        for (int c = 0; c < 2; ++c) {
+            const std::string& v = read.coord[c];
+            auto it = mapped[c].find(v);
+            if (it == mapped[c].end()) {
+                const auto def = fn.def.find(v);
+                if (def == fn.def.end() || m.lines[def->second].find(" = phi ") != std::string::npos) {
+                    r.error = "a producer's eye-atlas coordinate made by a phi";
+                    return false;
+                }
+                const std::string& as = rows.v[kMaskRow][c];
+                const std::string px = b.tmp("ua"), d = b.tmp("ub"), f = b.tmp("uc"), fp = b.tmp("ud"),
+                                  uv = b.tmp("ue"), sel = b.tmp("uf");
+                std::vector<std::string>& after = edit.after[def->second];
+                after.push_back("  " + px + " = fmul float " + v + ", " + as);
+                after.push_back("  " + d + " = fsub float " + px + ", " + eo[c]);
+                after.push_back("  " + f + " = fdiv float " + d + ", " + inv[c]);
+                after.push_back("  " + fp + " = fadd float " + fo[c] + ", " + f);
+                after.push_back("  " + uv + " = fdiv float " + fp + ", " + as);
+                after.push_back("  " + sel + " = select i1 " + focus + ", float " + uv + ", float " + v);
+                it = mapped[c].emplace(v, sel).first;
+            }
+            to[c] = it->second;
+        }
+        const auto was = edit.replace.find(read.line);
+        std::string line = was != edit.replace.end() && was->second ? *was->second : m.lines[read.line];
+        const std::string from = "float " + read.coord[0] + ", float " + read.coord[1];
+        const size_t at = line.find(from);
+        if (at == std::string::npos) {
+            r.error = "a producer's read not in the expected form";
+            return false;
+        }
+        line.replace(at, from.size(), "float " + to[0] + ", float " + to[1]);
+        edit.replace[read.line] = line;
+        ++n;
+    }
+    r.producer = n > 0;
+    r.producerMapped = t.mapped;
+    r.producerUnmapped = t.unmapped;
+    r.notes += "mask producer: " + std::to_string(n) + " read(s) at eye-atlas UV mapped to the focus view's UV; ";
+    return true;
+}
+
+// Our mask table in the module's resources: kMaskSlots 2D SRVs at t0 space maskSpace; its range id for createHandle.
+bool add_mask_table(Module& m, Entry& e, const Options& o, int& srvId, std::vector<std::string>& types,
+                    std::string& error) {
+    const int res = ref_of(e.entry.ops[3]);  // (add_remap_cbuffer made it when the shader had none)
+    if (res < 0) return error = "no resources node", false;
+    Tuple lists = *m.node(res);
+    for (const std::string& list : lists.ops) {
+        const int l = ref_of(list);
+        const auto node = l >= 0 ? m.node(l) : std::nullopt;
+        if (!node) continue;
+        for (const std::string& rr : node->ops) {
+            const auto t = m.node(ref_of(rr));
+            if (t && t->ops.size() > 3 && int_of(t->ops[3]).value_or(-1) == o.maskSpace)
+                return error = "register space " + std::to_string(o.maskSpace) + " is already used", false;
+        }
+    }
+    int srvList = ref_of(lists.ops[0]);
+    Tuple srvs;
+    if (srvList >= 0) srvs = *m.node(srvList);
+    srvId = static_cast<int>(srvs.ops.size());
+    const std::string tex = "%\"class.Texture2D<vector<float, 4> >\"";
+    const std::string mips = "%\"class.Texture2D<vector<float, 4> >::mips_type\"";
+    if (!m.has((tex + " = type").c_str())) types.push_back(tex + " = type { <4 x float>, " + mips + " }");
+    if (!m.has((mips + " = type").c_str())) types.push_back(mips + " = type { i32 }");
+    const int elem = m.add_node({"i32 0", "i32 9"});
+    const int srv =
+        m.add_node({"i32 " + std::to_string(srvId), "[" + std::to_string(kMaskSlots) + " x " + tex + "]* undef",
+                    "!\"\"", "i32 " + std::to_string(o.maskSpace), "i32 0", "i32 " + std::to_string(kMaskSlots),
+                    "i32 2", "i32 0", "!" + std::to_string(elem)});
+    srvs.ops.push_back("!" + std::to_string(srv));
+    if (srvList >= 0) {
+        m.set_node(srvList, srvs);
+    } else {
+        srvList = m.add_node(srvs.ops);
+        lists.ops[0] = "!" + std::to_string(srvList);
+        m.set_node(res, lists);
+    }
+    return true;
+}
+
+// Each mask read: where its slot is resolved in a focus view (a branch: the eyes pay nothing), our table's slot read at
+// the unmapped SV_Position with the shader's own k; its components picked by that flag after the game's read.
+bool rewrite_mask_reads(Module& m, Entry& e, const Options& o, const Body& body, const std::vector<MaskSite>& masks,
+                        Builder& b, const Rows& rows, const std::string& focus, const std::string (&raw)[2], Edit& edit,
+                        std::vector<std::string>& types, std::vector<std::string>& decls, IrEdit& r) {
+    int srvId = -1;
+    if (!add_mask_table(m, e, o, srvId, types, r.error)) return false;
+    const std::string w0 = b.emit("mw", "bitcast float " + rows.v[kMaskRow][2] + " to i32");
+    const std::string w1 = b.emit("mw", "bitcast float " + rows.v[kMaskRow][3] + " to i32");
+    std::map<int, std::string> flag;
+    for (const MaskSite& s : masks) {
+        const int j = s.read.slot;
+        if (flag.count(j)) continue;
+        const int32_t bit = static_cast<int32_t>(1u << (j & 31));
+        const std::string a = b.emit("mb", "and i32 " + (j < 32 ? w0 : w1) + ", " + std::to_string(bit));
+        const std::string k = b.emit("mk", "icmp ne i32 " + a + ", 0");
+        flag[j] = b.emit("mf", "and i1 " + focus + ", " + k);
+    }
+    const std::vector<std::string> labels = block_labels(m, body);
+    std::map<std::string, std::string> finalLabel;  // an original block -> the block its terminator ends up in
+    bool level = false, cmp = false;
+    int n = 0;
+    std::string slots;
+    for (const MaskSite& s : masks) {
+        const std::string orig = labels[s.line];
+        const std::string cur = finalLabel.count(orig) ? finalLabel[orig] : orig;
+        const std::string id = std::to_string(n++);
+        const std::string tBlock = "sq.mt" + id, jBlock = "sq.mj" + id, h = "%sq.mh" + id, res = "%sq.ms" + id;
+        const std::string& f = flag[s.read.slot];
+        std::vector<std::string>& before = edit.before[s.line];
+        before.push_back("  br i1 " + f + ", label %" + tBlock + ", label %" + jBlock);
+        before.push_back("");
+        before.push_back(tBlock + ":");
+        before.push_back("  " + h + " = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 " +
+                         std::to_string(srvId) + ", i32 " + std::to_string(s.read.slot) + ", i1 false)");
+        std::string xy[2];
+        for (int c = 0; c < 2; ++c) {
+            xy[c] = "%sq.mc" + id + "_" + std::to_string(c);
+            before.push_back("  " + xy[c] + " = " + s.coordOp[c] + " float " +
+                             (s.posFirst[c] ? raw[c] + ", " + s.k[c] : s.k[c] + ", " + raw[c]));
+        }
+        const std::string tail = ", %dx.types.Handle " + h + ", %dx.types.Handle " + s.sampler + ", float " + xy[0] +
+                                 ", float " + xy[1] + ", float undef, float undef, i32 0, i32 0, i32 undef, float ";
+        if (s.opcode >= 64) {
+            cmp = true;
+            before.push_back("  " + res + " = call %dx.types.ResRet.f32 @dx.op.sampleCmpLevelZero.f32(i32 65" + tail +
+                             s.compare + ")");
+        } else {
+            level = true;
+            before.push_back("  " + res + " = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62" + tail +
+                             "0.000000e+00)");
+        }
+        std::set<int> comps;
+        for (const auto& u : s.users) comps.insert(u.second);
+        for (const int c : comps)
+            before.push_back("  %sq.mo" + id + "_" + std::to_string(c) + " = extractvalue %dx.types.ResRet.f32 " + res +
+                             ", " + std::to_string(c));
+        before.push_back("  br label %" + jBlock);
+        before.push_back("");
+        before.push_back(jBlock + ":");
+        for (const int c : comps)
+            before.push_back("  %sq.mp" + id + "_" + std::to_string(c) + " = phi float [ %sq.mo" + id + "_" +
+                             std::to_string(c) + ", %" + tBlock + " ], [ undef, " + cur + " ]");
+        for (const auto& [line, c] : s.users) {
+            const std::string& l = m.lines[line];
+            const std::string indent = l.substr(0, l.find_first_not_of(' '));
+            const std::string t = trim(l);
+            const size_t eq = t.find(" = ");
+            const std::string g = "%sq.mg" + id + "_" + std::to_string(line);
+            edit.replace[line] = indent + g + " = " + t.substr(eq + 3) + "\n" + indent + t.substr(0, eq) +
+                                 " = select i1 " + f + ", float %sq.mp" + id + "_" + std::to_string(c) + ", float " + g;
+        }
+        finalLabel[orig] = "%" + jBlock;
+        r.maskReads.push_back(s.read);
+        char one[48];
+        std::snprintf(one, sizeof(one), "%s%d.%d slot %d", slots.empty() ? "" : ", ", s.read.reg, s.read.comp,
+                      s.read.slot);
+        slots += one;
+    }
+    // A block split above ends in its last part now: its successors' phis name that part.
+    for (size_t i = body.begin; i < body.end; ++i) {
+        if (m.lines[i].find(" = phi ") == std::string::npos) continue;
+        std::string l = m.lines[i];
+        bool changed = false;
+        for (const auto& [orig, last] : finalLabel)
+            for (size_t at = l.find(", " + orig + " ]"); at != std::string::npos;
+                 at = l.find(", " + orig + " ]", at + last.size())) {
+                l.replace(at + 2, orig.size(), last);
+                changed = true;
+            }
+        if (changed) edit.replace[i] = l;
+    }
+    if (level && !m.has("@dx.op.sampleLevel.f32("))
+        decls.push_back(
+            "declare %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32, %dx.types.Handle, %dx.types.Handle, float, "
+            "float, float, float, i32, i32, i32, float) nounwind readonly");
+    if (cmp && !m.has("@dx.op.sampleCmpLevelZero.f32("))
+        decls.push_back(
+            "declare %dx.types.ResRet.f32 @dx.op.sampleCmpLevelZero.f32(i32, %dx.types.Handle, %dx.types.Handle, "
+            "float, float, float, float, i32, i32, i32, float) nounwind readonly");
+    r.notes +=
+        "screen masks: " + std::to_string(n) + " read(s) of a mask by its bindless index rewritten (" + slots + "); ";
     return true;
 }
 
@@ -1459,6 +2122,19 @@ ProjectionPair projection_pair(const std::string& ir) {
     return out;
 }
 
+ProducerShape producer_shape(const std::string& ir) {
+    ProducerShape out;
+    Module m;
+    m.load(ir);
+    Entry e;
+    if (!read_entry(m, e, out.why)) return out;
+    if (e.stage != "ps") return out.why = "not a pixel shader", out;
+    Body body;
+    if (!find_body(m, e, body, out.why)) return out;
+    const Fn fn(m, body);
+    return producer_shape_of(m, e, fn, texcoord_reads(m, e, body, fn));
+}
+
 IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& linkedVsIr) {
     IrEdit r;
     Module m;
@@ -1683,16 +2359,37 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                       std::to_string(e.smMajor) + "." + std::to_string(e.smMinor) + ")";
             return r;
         }
-        if (!readsXy) {
+        // The focus screen masks' rules (handles made by createHandle from a range and an index: shader model 6.5 and
+        // older; 6.6's handles from bindings aren't traced yet).
+        const bool rangeHandles = e.smMajor < 6 || (e.smMajor == 6 && e.smMinor < 6);
+        const Fn fn(m, body);
+        std::vector<MaskSite> masks;
+        std::string maskSkipped;
+        if (o.screenMasks && readsXy && rangeHandles) find_mask_sites(m, e, body, fn, pos->id, masks, maskSkipped);
+        TexcoordReads tcr;
+        bool producer = false;
+        if (o.maskProducer && rangeHandles) {
+            tcr = texcoord_reads(m, e, body, fn);
+            producer = producer_shape_of(m, e, fn, tcr).found;
+        }
+        if ((o.screenMasks || o.maskProducer) && !rangeHandles)
+            r.notes += "screen masks: shader model 6.6 handles not traced: no mask rule; ";
+        if (!readsXy && !producer) {
             r.ir = ir;
-            r.notes = "no SV_Position.xy read: unchanged";
+            r.notes += "no SV_Position.xy read: unchanged";
             return r;
         }
-        if (uses_eval_of(m, body, pos->id)) {
+        if (readsXy && uses_eval_of(m, body, pos->id)) {
             r.error = "SV_Position read through an eval/attributeAtVertex op";
             return r;
         }
-        const int posId = pos->id;
+        const int posId = pos ? pos->id : -1;
+        if (viewIdVs && posId < 0) {
+            r.error = "behind a view-instanced twin a pixel shader without SV_Position";
+            return r;
+        }
+        std::vector<int> rowList = {2, 3, 4, 5};
+        if (!masks.empty() || producer) rowList.push_back(kMaskRow);
         const Element* vp = viewIdVs ? nullptr : find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
         bool viaView = false;
@@ -1750,7 +2447,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             // Behind a view-instanced twin: view 1 (SV_ViewID != 0) is the focus views, the right one from row 3.z's x
             // on (its left edge in slice 1). No signature element added: the pixel shader's inputs stay the game's
             // (D3D12 refused a view-instanced pipeline whose pixel shader read an added SQVFR_VIEW, on WARP).
-            emit_cbuffer(b, e, o, rangeId, {2, 3, 4, 5}, rows);
+            emit_cbuffer(b, e, o, rangeId, rowList, rows);
             const std::string vid = b.emit("vid", "call i32 @dx.op.viewID.i32(i32 138)");
             focus = b.emit("focus", "icmp ne i32 " + vid + ", 0");
             const std::string x = b.emit("px", "call float @dx.op.loadInput.f32(i32 4, i32 " + std::to_string(posId) +
@@ -1762,12 +2459,14 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             focus = b.emit("focus", "icmp uge i32 " + index + ", " + std::to_string(o.firstFocusViewport));
             const std::string eyeI = b.emit("eyei", "sub i32 " + index + ", " + std::to_string(o.firstFocusViewport));
             right = b.emit("right", "icmp eq i32 " + eyeI + ", 1");
-            emit_cbuffer(b, e, o, rangeId, {2, 3, 4, 5}, rows);
+            emit_cbuffer(b, e, o, rangeId, rowList, rows);
         }
         std::map<int, std::string> byCol;
-        for (int c = 0; c < 2; ++c) {
+        std::string raw[2];  // SV_Position.xy as the rasterizer gives it (the focus view's own pixels)
+        for (int c = 0; c < 2 && readsXy; ++c) {
             const std::string p = b.emit("p", "call float @dx.op.loadInput.f32(i32 4, i32 " + std::to_string(posId) +
                                                   ", i32 0, i8 " + std::to_string(c) + ", i32 undef)");
+            raw[c] = p;
             const std::string fo =
                 b.emit("fo", "select i1 " + right + ", float " + rows.v[4][c] + ", float " + rows.v[2][c]);
             const std::string eo =
@@ -1781,9 +2480,14 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             byCol[c] = "fadd float " + v + ", -0.000000e+00";
         }
         int loads = 0;
-        if (!replace_loads(m, body, posId, "dx.op.loadInput.f32", edit, byCol, loads, r.error)) return r;
+        if (readsXy && !replace_loads(m, body, posId, "dx.op.loadInput.f32", edit, byCol, loads, r.error)) return r;
+        std::vector<std::string> types, decls;
+        if (producer && !map_producer_reads(m, fn, tcr, b, rows, focus, right, edit, r)) return r;
+        if (!masks.empty() && !rewrite_mask_reads(m, e, o, body, masks, b, rows, focus, raw, edit, types, decls, r))
+            return r;
+        if (o.screenMasks && !maskSkipped.empty()) r.notes += "screen masks: left: " + maskSkipped + "; ";
         if (viewIdVs) or_shader_flags(m, e, kFlagViewId);
-        add_declarations(m, e, !viewIdVs, true, false, false, viewIdVs);
+        add_declarations(m, e, !viewIdVs, readsXy || viewIdVs, false, false, viewIdVs, declared_rows(o), types, decls);
         char notes[240];
         std::snprintf(notes, sizeof(notes), "pixel focus->eye: SV_Position.xy reads %d, view %s (element %d); ", loads,
                       viewIdVs  ? "from SV_ViewID, the eye from row 3.z"
@@ -2059,6 +2763,10 @@ Result rewrite(const uint8_t* data, size_t size, const Options& o) {
         if (read_entry(m, e, ignored)) r.stage = e.stage;
     }
     r.notes = edit.notes;
+    r.maskReads = edit.maskReads;
+    r.producer = edit.producer;
+    r.producerMapped = edit.producerMapped;
+    r.producerUnmapped = edit.producerUnmapped;
     if (!edit.error.empty()) {
         r.error = edit.error;
         logd("dxil rewrite: %s refused: %s", r.stage.c_str(), r.error.c_str());

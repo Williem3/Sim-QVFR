@@ -20,7 +20,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <string>
@@ -3054,6 +3056,158 @@ void projection_checks() {
     check(!c.found, "focus aa: no pair when no other output shares SV_Position's matrices but the last");
 }
 
+// ---- focus screen masks: the producer found by structure, its reads mapped; a mask's read through its index ----
+
+// A screen-space mask's producer as a deferred-shadows pass makes one: a per-eye full-screen pass whose TEXCOORD x k + c
+// (eye-atlas UV) reads depth, the position rebuilt from (2 tc - 1, -(2 tc - 1), depth, 1) by an inverse block; plus a
+// read at a world coordinate (a cloud map), which stays as it is.
+constexpr char kProducerPs[] = R"(
+cbuffer Params : register(b0) { float4x4 inverseViewProjection; float4 uvScaleAndOffset; float4 edge; };
+Texture2D<float> depthTex : register(t0);
+Texture2D<float4> cloud : register(t1);
+SamplerState samPoint : register(s0);
+float2 main(float4 pos : SV_Position, float2 tc : TEXCOORD0) : SV_Target {
+    const float2 uv = tc * uvScaleAndOffset.xy + uvScaleAndOffset.zw;
+    const float d = depthTex.SampleLevel(samPoint, uv, 0);
+    const float4 ndc = float4(tc.x * 2 - 1, -(tc.y * 2 - 1), d, 1);
+    const float4 w = mul(inverseViewProjection, ndc);
+    const float3 world = w.xyz / w.w;
+    const float c = cloud.SampleLevel(samPoint, world.xz * 0.01, 0).x;
+    return float2(world.x < edge.x ? 1 : 0, c);
+})";
+constexpr char kFullScreenVs[] = R"(
+struct O { float4 pos : SV_Position; float2 tc : TEXCOORD0; };
+O main(uint id : SV_VertexID) {
+    O o;
+    const float2 p = float2((id << 1) & 2, id & 2);
+    o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+    o.tc = p;
+    return o;
+})";
+// A material reading a screen-space mask at SV_Position / screen through a bindless index in its frame constants (the
+// index at register 5.y, the screen size at register 3: nothing of any game's layout).
+constexpr char kMaskReadPs[] = R"(
+cbuffer Frame : register(b0) { float4 pad0[3]; float4 screen; float4 pad1; uint4 idx; };
+Texture2D<float4> bindless[] : register(t0, space1);
+SamplerState s : register(s0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    const float m = bindless[NonUniformResourceIndex(idx.y)].SampleLevel(s, pos.xy / screen.xy, 0).x;
+    return float4(m, m * 0.5, pos.x * 0.001, 1);
+})";
+
+void screen_mask_checks() {
+    // The producer, found; the control without the rebuilt position (a depth compare at eye UV only) isn't.
+    const auto ps = compile(kProducerPs, L"ps_6_5", true, L"main");
+    const dxil::ProducerShape p = dxil::producer_shape(dxil::disassemble(ps.data(), ps.size()));
+    std::string flat = kProducerPs;
+    flat.replace(flat.find("mul(inverseViewProjection, ndc)"), 31, "ndc * edge.yzwx");  // (no 4x4 block)
+    const auto ps2 = compile(flat.c_str(), L"ps_6_5", true, L"main");
+    const dxil::ProducerShape n = dxil::producer_shape(dxil::disassemble(ps2.data(), ps2.size()));
+    const bool found = p.found && p.reads == 1 && p.block == 0 && p.cbSpace == 0 && p.cbReg == 0;
+    std::printf("dxil gate screen masks producer: found=%d reads=%d block=%d cb space %u register %u -> %s\n",
+                p.found ? 1 : 0, p.reads, p.block, p.cbSpace, p.cbReg, found ? "PASS" : "CHECK");
+    std::printf("dxil gate screen masks producer control: no 4x4 block on (ndc, depth, 1), found=%d (%s) -> %s\n",
+                n.found ? 1 : 0, n.why.c_str(), n.found ? "CHECK (taken)" : "FAIL as it must");
+    if (!found) std::printf("%s\n", dxil::disassemble(ps.data(), ps.size()).c_str());  // (what the detector saw)
+    check(found && !n.found,
+          "screen masks: a producer found by structure (a read at TEXCOORD x k + c, the position rebuilt from its "
+          "depth by an inverse block); not without that block");
+
+    // Its per-eye twin: the vertex shader kPerEyeToPair, the pixel shader's eye-atlas reads mapped (t0), the cloud
+    // read at a world coordinate not (t1). Control: the same shader without the producer rule is left unchanged.
+    const auto vs = compile(kFullScreenVs, L"vs_6_5", true, L"main");
+    dxil::Options o;
+    o.transform = dxil::Transform::kPerEyeToPair;
+    o.focusFromFlag = o.arrayIndex = o.viewOutput = true;
+    const dxil::Result v = dxil::rewrite(vs.data(), vs.size(), o);
+    dxil::Options po = o;
+    po.transform = dxil::Transform::kPixelFocusToEye;
+    po.firstFocusViewport = 1;
+    po.linkedVs = v.container.data();
+    po.linkedVsSize = v.container.size();
+    po.maskProducer = true;
+    const dxil::Result pr = dxil::rewrite(ps.data(), ps.size(), po);
+    po.maskProducer = false;
+    const dxil::Result pn = dxil::rewrite(ps.data(), ps.size(), po);
+    const bool mapped = pr.error.empty() && pr.changed && pr.validated && pr.producer &&
+                        pr.producerMapped.size() == 1 && pr.producerMapped[0] == 0u &&
+                        pr.producerUnmapped.size() == 1 && pr.producerUnmapped[0] == 1u;
+    std::printf(
+        "dxil gate screen masks producer rule: validated=%d producer=%d mapped=%zu (t%u) unmapped=%zu (t%u) (%s%s) -> "
+        "%s\n",
+        pr.validated ? 1 : 0, pr.producer ? 1 : 0, pr.producerMapped.size(),
+        pr.producerMapped.empty() ? 99u : pr.producerMapped[0] & 0xffff, pr.producerUnmapped.size(),
+        pr.producerUnmapped.empty() ? 99u : pr.producerUnmapped[0] & 0xffff, pr.error.c_str(), pr.notes.c_str(),
+        mapped ? "PASS" : "CHECK");
+    std::printf(
+        "dxil gate screen masks producer rule control: the rule off, changed=%d producer=%d; the world-coordinate "
+        "read mapped=%d -> FAIL as it must\n",
+        pn.changed ? 1 : 0, pn.producer ? 1 : 0,
+        std::find(pr.producerMapped.begin(), pr.producerMapped.end(), 1u) != pr.producerMapped.end() ? 1 : 0);
+    check(mapped && !pn.changed && !pn.producer,
+          "screen masks: the producer's per-eye twin maps its eye-atlas reads (validated), never a read at another "
+          "coordinate; the rule off leaves it unchanged");
+
+    // A mask's read through its bindless index: the stereo twin's pixel shader (behind kStereoToQuad's view output).
+    const auto mps = compile(kMaskReadPs, L"ps_6_5", true, L"main");
+    dxil::Options mo;
+    mo.transform = dxil::Transform::kPixelFocusToEye;
+    mo.firstFocusViewport = 2;
+    mo.screenMasks = true;
+    const dxil::Result mr = dxil::rewrite(mps.data(), mps.size(), mo);
+    const bool readOk = mr.error.empty() && mr.validated && mr.maskReads.size() == 1 && mr.maskReads[0].reg == 5 &&
+                        mr.maskReads[0].comp == 1 && mr.maskReads[0].slot == dxil::mask_slot(5, 1) &&
+                        mr.maskReads[0].srvSpace == 1 && mr.maskReads[0].srvLower == 0 &&
+                        mr.maskReads[0].cbSpace == 0 && mr.maskReads[0].cbReg == 0;
+    // Control: SV_Position / screen used, but not as a read's coordinate (the mask read at a constant one).
+    std::string other = kMaskReadPs;
+    other.replace(other.find("SampleLevel(s, pos.xy / screen.xy, 0)"), 37, "SampleLevel(s, float2(0.5, 0.5), 0)");
+    other.replace(other.find("pos.x * 0.001"), 13, "pos.x / screen.x");
+    const auto ops = compile(other.c_str(), L"ps_6_5", true, L"main");
+    const dxil::Result or2 = dxil::rewrite(ops.data(), ops.size(), mo);
+    std::printf(
+        "dxil gate screen masks read rule: validated=%d reads=%zu index at %d.%d slot %d bindless t%u space%u (%s%s) "
+        "-> %s\n",
+        mr.validated ? 1 : 0, mr.maskReads.size(), mr.maskReads.empty() ? -1 : mr.maskReads[0].reg,
+        mr.maskReads.empty() ? -1 : mr.maskReads[0].comp, mr.maskReads.empty() ? -1 : mr.maskReads[0].slot,
+        mr.maskReads.empty() ? 0u : mr.maskReads[0].srvLower, mr.maskReads.empty() ? 0u : mr.maskReads[0].srvSpace,
+        mr.error.c_str(), mr.notes.c_str(), readOk ? "PASS" : "CHECK");
+    std::printf(
+        "dxil gate screen masks read rule control: SV_Position / screen not a read's coordinate, reads=%zu -> FAIL as "
+        "it must\n",
+        or2.maskReads.size());
+    check(readOk && or2.error.empty() && or2.maskReads.empty(),
+          "screen masks: a read at SV_Position / k through a constant-buffer index rewritten (validated, its slot from "
+          "where the index is); not where SV_Position isn't the coordinate");
+}
+
+// --mask-ir <disassembly text> producer|material: the rules on a game's own disassembly (local only).
+int mask_ir(const char* path, const std::string& kind) {
+    std::ifstream f(path, std::ios::binary);
+    const std::string ir((std::istreambuf_iterator<char>(f)), {});
+    dxil::Options o;
+    o.transform = dxil::Transform::kPixelFocusToEye;
+    o.firstFocusViewport = kind == "producer" ? 1 : 2;
+    o.maskProducer = kind == "producer";
+    o.screenMasks = kind != "producer";
+    o.lowerValidatorVersion = true;  // (a game's newer DXC)
+    if (kind == "producer") {
+        const dxil::ProducerShape p = dxil::producer_shape(ir);
+        std::printf("producer shape: found=%d reads=%d block=%d cb space %u register %u (%s)\n", p.found ? 1 : 0,
+                    p.reads, p.block, p.cbSpace, p.cbReg, p.why.c_str());
+    }
+    const dxil::IrEdit e = dxil::transform_ir(ir, o);
+    std::printf("%s\n", e.error.empty() ? e.notes.c_str() : ("refused: " + e.error).c_str());
+    for (const dxil::MaskRead& m : e.maskReads)
+        std::printf("  mask read: cb space %u register %u, index at %d.%d, bindless t%u space%u, slot %d\n", m.cbSpace,
+                    m.cbReg, m.reg, m.comp, m.srvLower, m.srvSpace, m.slot);
+    for (const uint32_t b : e.producerMapped) std::printf("  producer mapped: t%u space%u\n", b & 0xffff, b >> 16);
+    for (const uint32_t b : e.producerUnmapped)
+        std::printf("  producer not mapped: t%u space%u\n", b & 0xffff, b >> 16);
+    if (GetEnvironmentVariableA("SQVFR_MASK_IR_DUMP", nullptr, 0)) std::printf("%s\n", e.ir.c_str());
+    return e.error.empty() ? 0 : 1;
+}
+
 // --proj-corpus <folder>: each stereo vertex shader's projection pair, or why none. PASS: at least one found, and every
 // pair found names the same rows (one copy a frame reads them, from whichever pipeline draws first).
 int proj_corpus(const std::filesystem::path& folder) {
@@ -3392,6 +3546,9 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--eye-corpus") == 0 && i + 1 < argc) {
             if (!dxil::dxc_load().compiler) return std::puts("eye corpus: no dxcompiler.dll"), 1;
             return eye_corpus(argv[i + 1]);
+        } else if (std::strcmp(argv[i], "--mask-ir") == 0 && i + 2 < argc) {
+            if (!dxil::dxc_load().compiler) return std::puts("mask ir: no dxcompiler.dll"), 1;
+            return mask_ir(argv[i + 1], argv[i + 2]);
         } else if (std::strcmp(argv[i], "--ir") == 0 && i + 2 < argc) {
             std::vector<uint8_t> bytes;
             if (FILE* f = nullptr; fopen_s(&f, argv[i + 1], "rb") == 0 && f) {
@@ -3438,6 +3595,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
 
     projection_checks();
     velocity_checks();
+    screen_mask_checks();
     camera_motion_checks();
     {  // an entry point not called main (games compile with their own names, e.g. VS)
         std::string source = kStereoVs;
