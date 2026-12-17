@@ -938,6 +938,48 @@ int SIM_QVFR_TEST_MAIN() {
         const size_t at = log.find(s);
         return at == std::string::npos ? std::string("(none)") : log.substr(at, log.find('\n', at) - at);
     };
+    // 0.9.14: the first pass check of a session (one eye's): each pass's name and mean, in the chain's order; the first
+    // one over 0.5 8-bit steps ("none": every pass the game's).
+    struct PassCheck {
+        std::string names, first = "none";
+        int count = 0;
+    };
+    const auto pass_checks = [&](const std::string& log) {
+        PassCheck pc;
+        const size_t q = log.find("W4 pass checks queued (session");
+        const size_t frameAt = q == std::string::npos ? q : log.find(", frame ", q);
+        const size_t eyeAt = q == std::string::npos ? q : log.find(", eye ", q);
+        if (frameAt == std::string::npos || eyeAt == std::string::npos) return pc;
+        // (that check's lines: its frame, its eye; read back in any order, put in the chain's)
+        const std::string frame = log.substr(frameAt, log.find(',', frameAt + 1) - frameAt + 1);
+        const std::string eye = ", the game's eye " + log.substr(eyeAt + 6, 1);
+        std::string role[9];
+        double mean[9] = {};
+        bool seen[9] = {};
+        for (size_t at = log.find("W4 pass check (session", q); at != std::string::npos;
+             at = log.find("W4 pass check (session", at + 1)) {
+            const std::string l = log.substr(at, log.find('\n', at) - at);
+            const size_t n0 = l.find("): "), n1 = l.find(" (pixel shader"), m0 = l.find(": mean "),
+                         p0 = l.find("; pass ");
+            if (l.find(eye) == std::string::npos || l.find(frame) == std::string::npos || n0 == std::string::npos ||
+                n1 == std::string::npos || m0 == std::string::npos || p0 == std::string::npos)
+                continue;
+            const int index = std::atoi(l.c_str() + p0 + 7);
+            if (index < 1 || index > 9) continue;
+            role[index - 1] = l.substr(n0 + 3, l.rfind(' ', n1 - 1) - (n0 + 3));  // ("extra 1": two words)
+            mean[index - 1] = std::atof(l.c_str() + m0 + 7);
+            seen[index - 1] = true;
+        }
+        for (int i = 0; i < 9; ++i) {
+            if (!seen[i]) continue;
+            char num[32];
+            std::snprintf(num, sizeof(num), "=%.2f", mean[i]);
+            pc.names += (pc.names.empty() ? "" : " ") + role[i] + num;
+            if (pc.first == "none" && mean[i] > 0.5) pc.first = role[i];
+            ++pc.count;
+        }
+        return pc;
+    };
 
     // 4. (0.8.0) No shader named: the real game's hashes (none of them WARP's): every pass by its structure; W3's transfer
     // until the first replay check (scene frame 75) proves the chain, then the replay.
@@ -1105,6 +1147,13 @@ int SIM_QVFR_TEST_MAIN() {
         std::snprintf(what, sizeof(what), "%s: the replay check proves it (no FAIL), %d of 200 frames composed", name,
                       composed);
         check(!proven.empty() && proven != "(none)" && !has(logx, "-> FAIL (") && composed >= 195, what);
+        // The pass check's control: on the check that proves the chain every pass matches the game's.
+        const PassCheck pc = pass_checks(logx);
+        std::snprintf(what, sizeof(what),
+                      "ac_w4 gate pass-check control (%s): passes=%d %s first_divergent=%s -> FAIL "
+                      "as it must",
+                      name, pc.count, pc.names.c_str(), pc.first.c_str());
+        check(pc.count >= 5 && pc.first == "none", what);
         const std::string health = line_of(logx, "ac mvr: health (session ");
         std::printf("%s\n", health.c_str());
         check(!has(logx, "a third per-pixel pass") && !has(logx, "an exception in"),
@@ -1133,6 +1182,13 @@ int SIM_QVFR_TEST_MAIN() {
                   composed >= 195,
               "a vignette in an extra pass: its replay check FAILS the chain (1 of 5, checked again later), W3's "
               "transfer composed");
+        // 0.9.14: the pass check names the pass that diverges first: the vignette's extra pass (the passes before it
+        // match the game's; the tone pass and the final inherit it).
+        const PassCheck pc = pass_checks(logx);
+        std::printf("%s\n", line_of(logx, "W4 pass checks queued (session").c_str());
+        std::snprintf(what, sizeof(what), "ac_w4 gate pass-check: passes=%d %s first_divergent=%s", pc.count,
+                      pc.names.c_str(), pc.first.c_str());
+        check(pc.count >= 5 && pc.first == "extra 1", what);
     }
     // 12. A side pass after the input (its output read by nothing in the chain), the known shaders named: the chain
     // exactly session 1's (known, shown at once, the same signature), no extra pass.

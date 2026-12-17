@@ -2035,7 +2035,12 @@ bool W0::w3_tools() {
 W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a,
                            const int32_t (&aShift)[2], const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b,
                            const W2Eye& g, const int32_t (&region)[4], int kind, const float* bShift) {
-    if (!a || !b || !w3_tools() || w3Reads_.size() >= 8 || region[2] < 16 || region[3] < 16)
+    // (0.9.14: W4's pass checks, kind 3, have their own room: two eyes' chains, so the compares keep theirs)
+    const bool passCheck = kind == 3;
+    const auto inFlight =
+        std::count_if(w3Reads_.begin(), w3Reads_.end(), [&](const W3Read& q) { return (q.kind == 3) == passCheck; });
+    if (!a || !b || !w3_tools() || inFlight >= (passCheck ? 2 * (kW4Roles + kW4MaxExtra) : 8) || region[2] < 16 ||
+        region[3] < 16)
         return nullptr;
     const uint32_t gw = static_cast<uint32_t>(region[2]) / kW3Cell, gh = static_cast<uint32_t>(region[3]) / kW3Cell;
     W3Read r;
@@ -2113,7 +2118,7 @@ W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11S
     drop(uav);
     // W4 with ac_save: the pair this measure compares (A over its region, B whole), kept until its result, saved if it
     // fails (kW4SaveFailMax a session).
-    if (w4Settings_.on && settings_.save && r.kind != 0 && w4SavedFails_ < 3)
+    if (w4Settings_.on && settings_.save && (r.kind == 1 || r.kind == 2) && w4SavedFails_ < 3)
         w3_keep_pair(d, r, a, aShift, aBounds, b, region);
     w3Reads_.push_back(r);
     return &w3Reads_.back();
@@ -2193,7 +2198,18 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
                                                : 0;
             const W3Measure ms = acmod::w3_measure(cells.data(), r.gw, r.gh, r.focus);
             std::string why;
-            if (r.kind == 2) {  // W4's replay check: its own rule
+            if (r.kind == 3) {  // 0.9.14: W4's pass check (log only)
+                const std::string pass = r.passSlot < kW4Roles
+                                             ? std::string(w4_role_name(static_cast<W4Role>(r.passSlot)))
+                                             : printf_string("extra %d", r.passSlot - kW4Roles + 1);
+                log(printf_string(
+                    "W4 pass check (session %u, frame %llu, view %d, chain %016llx): %s %s (pixel shader, "
+                    "%s): mean %.2f, 95th percentile %.2f, worst %.1f 8-bit steps (%s); pass %d of %d, the "
+                    "game's output at its draw vs the replay check's, %zu cells, the game's eye %d",
+                    sessions_, static_cast<unsigned long long>(r.frame), r.view, static_cast<unsigned long long>(r.sig),
+                    pass.c_str(), w4_name_of(r.passHash).c_str(), w4_by_name(r.passBy), ms.mean, ms.p95, ms.worst,
+                    r.passHdr ? "tone mapped" : "as stored", r.passIndex, r.passOf, ms.cells, r.eye));
+            } else if (r.kind == 2) {  // W4's replay check: its own rule
                 const bool ok = w4_check_pass(ms, &why, r.extras);
                 w4Check_.add(ms, ok);
                 w4_prove(r.sig, r.known, ok, ms, r.frame);
@@ -2240,7 +2256,11 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
         drop(r.out);
         drop(r.saveA);
         drop(r.saveB);
+        const bool passCheck = r.kind == 3;
         it = w3Reads_.erase(it);
+        // (the pass checks' copies kept only while a measure may still read them)
+        if (passCheck && std::none_of(w3Reads_.begin(), w3Reads_.end(), [](const W3Read& q) { return q.kind == 3; }))
+            w4_drop_snaps();
     }
 }
 

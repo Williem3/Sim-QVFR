@@ -1014,6 +1014,13 @@ public:
         bool extras = false;  // ... with extra passes (w4_check_pass's stricter rule)
         bool upEye = false;   // ... replayed on the eye's scene upscaled in place, as its post read it (0.9.13)
         float bShift[2] = {};  // B's uv shift (0.9.13: the scene compare's jitter difference, the views' own)
+        // 0.9.14, kind 3 (W4's pass check): the pass (its slot in w4Pass_, its pixel shader, how it was found), its place
+        // in the chain, and whether its output is HDR (tone mapped by the measure) or 8-bit.
+        int passSlot = -1;
+        uint64_t passHash = 0;
+        W4By passBy = W4By::None;
+        int passIndex = 0, passOf = 0;
+        bool passHdr = false;
         ID3D11Texture2D* saveA = nullptr;
         ID3D11Texture2D* saveB = nullptr;
         int32_t saveARect[4] = {}, saveBRect[4] = {};
@@ -1029,7 +1036,8 @@ public:
     // Records W3's measure on the deferred context `d` (executed with W2's list): A `a` (texel = eye pixel + aShift, valid
     // inside aBounds x0, y0, x1, y1 in eye pixels), B `b` (the focus view's texture over g's focus rectangle), over
     // `region` (eye pixels x, y, width, height).
-    // `kind` (W3Read's): 0 the scene, 1 the focus picture, 2 W4's replay check. Returns the read queued (null: none).
+    // `kind` (W3Read's): 0 the scene, 1 the focus picture, 2 W4's replay check, 3 W4's pass check (0.9.14). Returns the
+    // read queued (null: none).
     W3Read* w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a,
                        const int32_t (&aShift)[2], const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b,
                        const W2Eye& g, const int32_t (&region)[4], int kind = -1, const float* bShift = nullptr);
@@ -1110,6 +1118,12 @@ public:
     bool w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* in, W4Img& out, int probe);
     void w4_after_tone(ID3D11DeviceContext* context, int eye, const SqvfrDrawCall* call);
     void w4_after_final(ID3D11DeviceContext* context, int eye, const SqvfrDrawCall* call);
+    // 0.9.14, the pass check (a chain by structure not proven yet, on its replay check's frames): each pass's output over
+    // the check's rectangle copied right after its draw (w4_snap), measured against the check replay's (w4_pass_measures).
+    bool w4_pass_check_on(int eye) const;
+    void w4_snap(ID3D11DeviceContext* context, int eye, int slot);
+    void w4_pass_measures(int eye);
+    void w4_drop_snaps();
     void w4_fall_back(int eye, const std::string& why);
     // 0.8.0: the game's ResolveSubresource of the eye's scene colour (on_resolve_replace); a draw's facts for w4_match;
     // the chain reset for an eye's post (the hardware resolve seeded); a replay check's verdict on a chain by structure.
@@ -1149,6 +1163,8 @@ public:
     W4Img w4Final_[2];
     W4Img w4ChkImg_[kW4Roles + kW4MaxExtra];
     W4Img w4ChkFinal_[2];
+    W4Img w4Snap_[2][kW4Roles + kW4MaxExtra];  // 0.9.14: the pass check's copies of the game's outputs, by eye and slot
+    uint32_t w4SnapMask_[2] = {};              // ... the slots copied this frame
     ID3D11Texture2D* w4Probe_[2][3] = {};  // [0] the tone pass's, [1] the final's: 2x2 RGBA32F, TEXCOORD0..4
     ID3D11RenderTargetView* w4ProbeRtv_[2][3] = {};
     ID3D11ShaderResourceView* w4ProbeSrv_[2][3] = {};
