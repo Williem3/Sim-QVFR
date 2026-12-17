@@ -120,6 +120,9 @@ ProbeOut Probe4(linear float2 t0 : TEXCOORD0, noperspective float2 t1 : TEXCOORD
 }
 Texture2D<float4> src : register(t0);
 float4 Copy(float4 p : SV_Position) : SV_Target { return src.Load(int3(p.xy, 0)); }
+// 0.9.13: a replayed pass's screen-space side input over the part of the eye drawn (F), resampled to the replay's size.
+SamplerState cropLin : register(s0);
+float4 Crop(float4 p : SV_Position, float4 uv : TEXCOORD0) : SV_Target { return src.SampleLevel(cropLin, F.xy + uv.xy * F.zw, 0); }
 // 0.8.0: the resolve the game did with ResolveSubresource (a box average of the samples, as W0 does it for the eye's
 // part), over the focus view: the target's pixel p averages the samples of the eye's widened multisampled scene colour at
 // p + F.xy (the room's focus viewport; the eye's own pixels for the check).
@@ -313,6 +316,10 @@ void W0::w4_release() {
     drop(w4Probe4Ps_);
     drop(w4CopyPs_);
     drop(w4BoxPs_);
+    drop(w4CropPs_);
+    for (auto& c : w4Crops_) img(c.second);
+    w4Crops_.clear();
+    w4CropSaid_.clear();
     drop(w4MsSrv_);
     w4MsSrvFor_ = nullptr;
     w4MsSrvFormat_ = DXGI_FORMAT_UNKNOWN;
@@ -353,17 +360,22 @@ bool W0::w4_tools() {
     w4ToolsTried_ = true;
     if (!device_ || !make_check_tools() || !w2_tools())
         return false;
-    ID3DBlob *posUv = nullptr, *tex = nullptr, *p5 = nullptr, *p4 = nullptr, *copy = nullptr, *box = nullptr;
+    ID3DBlob *posUv = nullptr, *tex = nullptr, *p5 = nullptr, *p4 = nullptr, *copy = nullptr, *box = nullptr,
+             *crop = nullptr;
     bool ok = w4_compile("VsPosUv", "vs_5_0", &posUv) && w4_compile("VsTex", "vs_5_0", &tex) &&
               w4_compile("Probe5", "ps_5_0", &p5) && w4_compile("Probe4", "ps_5_0", &p4) &&
-              w4_compile("Copy", "ps_5_0", &copy) && w4_compile("BoxResolve", "ps_5_0", &box);
-    ok = ok && SUCCEEDED(device_->CreateVertexShader(posUv->GetBufferPointer(), posUv->GetBufferSize(), nullptr, &w4VsPosUv_)) &&
+              w4_compile("Copy", "ps_5_0", &copy) && w4_compile("BoxResolve", "ps_5_0", &box) &&
+              w4_compile("Crop", "ps_5_0", &crop);
+    ok = ok &&
+         SUCCEEDED(
+             device_->CreateVertexShader(posUv->GetBufferPointer(), posUv->GetBufferSize(), nullptr, &w4VsPosUv_)) &&
          SUCCEEDED(device_->CreateVertexShader(tex->GetBufferPointer(), tex->GetBufferSize(), nullptr, &w4VsTex_)) &&
          SUCCEEDED(device_->CreatePixelShader(p5->GetBufferPointer(), p5->GetBufferSize(), nullptr, &w4Probe5Ps_)) &&
          SUCCEEDED(device_->CreatePixelShader(p4->GetBufferPointer(), p4->GetBufferSize(), nullptr, &w4Probe4Ps_)) &&
          SUCCEEDED(device_->CreatePixelShader(copy->GetBufferPointer(), copy->GetBufferSize(), nullptr, &w4CopyPs_)) &&
-         SUCCEEDED(device_->CreatePixelShader(box->GetBufferPointer(), box->GetBufferSize(), nullptr, &w4BoxPs_));
-    for (ID3DBlob* b : {posUv, tex, p5, p4, copy, box})
+         SUCCEEDED(device_->CreatePixelShader(box->GetBufferPointer(), box->GetBufferSize(), nullptr, &w4BoxPs_)) &&
+         SUCCEEDED(device_->CreatePixelShader(crop->GetBufferPointer(), crop->GetBufferSize(), nullptr, &w4CropPs_));
+    for (ID3DBlob* b : {posUv, tex, p5, p4, copy, box, crop})
         if (b)
             b->Release();
     if (ok) {
@@ -879,6 +891,75 @@ bool W0::w4_probe(ID3D11DeviceContext* context, int which, const SqvfrDrawCall* 
     return drawn;
 }
 
+// 0.9.13: pass `p`'s screen-space side inputs (each bound texture but its input: single-sampled, 2D, at least kW4CropMinW
+// wide, of the eye's shape within 1%) drawn over the part of the eye `geo` replays, at its size, into crops of the mod's
+// (keyed by the replay's output and the slot); `crops[s]` their views, null where none. Said once per shader and slot.
+void W0::w4_crop_sides(const W4Pass& p, const W4Geometry& geo, const void* key,
+                       ID3D11ShaderResourceView* (&crops)[16]) {
+    const double W = offeredW_.load(), H = offeredH_.load();
+    if (!w4CropPs_ || !w2Sampler_ || !(W > 0) || !(H > 0)) return;
+    ID3D11DeviceContext* d = deferred_;
+    for (int s = 0; s < 16; ++s) {
+        ID3D11ShaderResourceView* v = p.srvs[s];
+        if (!v || s == p.inputSlot) continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        v->GetDesc(&sd);
+        if (sd.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) continue;
+        ID3D11Resource* r = nullptr;
+        v->GetResource(&r);
+        ID3D11Texture2D* t = nullptr;
+        D3D11_TEXTURE2D_DESC td = {};
+        if (r && SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t) {
+            t->GetDesc(&td);
+            t->Release();
+        }
+        // (a widened texture answers its asked size: the eye's part is that share of the real one)
+        const Widened wide = widened_of(r);
+        drop(r);
+        const float sx = wide.widened && wide.w ? static_cast<float>(wide.askedW) / wide.w : 1.0f,
+                    sy = wide.widened && wide.h ? static_cast<float>(wide.askedH) / wide.h : 1.0f;
+        if (td.SampleDesc.Count != 1 || td.Width < kW4CropMinW || !td.Height ||
+            std::fabs(static_cast<double>(td.Width) / td.Height - W / H) > 0.01 * (W / H))
+            continue;
+        W4Img& c = w4Crops_[std::make_pair(key, s)];
+        if (!w4_image(c, geo.w, geo.h, sd.Format, sd.Format)) continue;
+        const float vcb[8] = {geo.eyeUv[0] * sx, geo.eyeUv[1] * sy, geo.eyeUv[2] * sx, geo.eyeUv[3] * sy, 0, -1, 0, 0};
+        d->UpdateSubresource(w4VsCb_, 0, nullptr, vcb, 0, 0);
+        d->IASetInputLayout(nullptr);
+        d->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d->VSSetShader(w4VsPosUv_, nullptr, 0);
+        d->VSSetConstantBuffers(0, 1, &w4VsCb_);
+        d->RSSetState(w4Raster_);
+        const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(geo.w), static_cast<float>(geo.h), 0, 1};
+        d->RSSetViewports(1, &vp);
+        d->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        d->OMSetDepthStencilState(nullptr, 0);
+        d->PSSetShader(w4CropPs_, nullptr, 0);
+        d->PSSetConstantBuffers(0, 1, &w4VsCb_);
+        d->PSSetSamplers(0, 1, &w2Sampler_);
+        d->PSSetShaderResources(0, 1, &v);
+        d->OMSetRenderTargets(1, &c.rtv, nullptr);
+        d->Draw(3, 0);
+        ID3D11ShaderResourceView* none = nullptr;
+        d->PSSetShaderResources(0, 1, &none);
+        d->OMSetRenderTargets(0, nullptr, nullptr);
+        crops[s] = w4_view(c, sd.Format);
+        const std::string said = printf_string("%p/%d", static_cast<const void*>(p.ps), s);
+        if (crops[s] && std::find(w4CropSaid_.begin(), w4CropSaid_.end(), said) == w4CropSaid_.end() &&
+            w4CropSaid_.size() < 16) {
+            w4CropSaid_.push_back(said);
+            log(printf_string(
+                "W4 (session %u, frame %llu): the pass of pixel shader %s reads a screen-space side input "
+                "at t%d (%ux%u %s, the eye's shape): replayed with it over the part of the eye drawn "
+                "(cropped to %.4f,%.4f %.4fx%.4f of it, resampled to %ux%u), not the whole eye squeezed into "
+                "the focus picture",
+                sessions_, static_cast<unsigned long long>(current_), w4_name_of(p.ps ? ps_info(p.ps).hash : 0).c_str(),
+                s, td.Width, td.Height, format_name(sd.Format).c_str(), geo.eyeUv[0], geo.eyeUv[1], geo.eyeUv[2],
+                geo.eyeUv[3], geo.w, geo.h));
+        }
+    }
+}
+
 bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* in, W4Img& out, int probe) {
     // (an extra pass: role W4Role::Count, its layout from its pixel shader's facts)
     W4RoleFacts f = role == W4Role::Count ? w4_extra_facts(p.layout) : w4_role_facts(role);
@@ -941,6 +1022,11 @@ bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* i
             return false;
     }
     ID3D11DeviceContext* d = deferred_;
+    // 0.9.13: a pass before the tone pass (whose side inputs the probe maps) reading another screen-space texture of the
+    // eye's shape at its own UV or pixel: given that texture over the part of the eye drawn, not the whole eye squeezed.
+    ID3D11ShaderResourceView* crops[16] = {};
+    if ((role == W4Role::Brightness || role == W4Role::Input || role == W4Role::Count) && !w4SideWhole_)
+        w4_crop_sides(p, geo, &out, crops);
     const float vcb[8] = {geo.eyeUv[0], geo.eyeUv[1], geo.eyeUv[2], geo.eyeUv[3], probe >= 0 ? 1.0f : 0.0f,
                           static_cast<float>(f.sceneTexcoord), 0, 0};
     d->UpdateSubresource(w4VsCb_, 0, nullptr, vcb, 0, 0);
@@ -981,6 +1067,8 @@ bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* i
     std::memcpy(srvs, p.srvs, sizeof(srvs));
     if (role != W4Role::Resolve)
         srvs[p.inputSlot] = input;
+    for (int s = 0; s < 16; ++s)
+        if (crops[s]) srvs[s] = crops[s];
     d->PSSetShaderResources(0, 16, srvs);
     d->OMSetRenderTargets(1, &out.rtv, nullptr);
     d->Draw(3, 0);

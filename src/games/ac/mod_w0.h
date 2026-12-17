@@ -73,6 +73,7 @@
 #pragma once
 
 #include <atomic>
+#include <map>
 #include <chrono>
 #include <memory>
 #include <cstdint>
@@ -276,6 +277,9 @@ public:
     // ac_w4_check_resolve 1 (ini only, the control of 0.9.13's W4 check): the check replays the game's resolve even where
     // the eye was upscaled in place (unlike pictures: the 0.9.12 check).
     void configure_w4_check_resolve(bool on) { w4CheckResolve_ = on; }
+    // ac_w4_side_whole 1 (ini only, the control of 0.9.13's side-input crop): a replayed pass's screen-space side inputs
+    // bound whole, as 0.9.12 did.
+    void configure_w4_side_whole(bool on) { w4SideWhole_ = on; }
     bool look_on() const { return lookSettings_.on; }
     // The dispatch observer (installed with the probe on only): a compute dispatch reading or writing a widened texture.
     void on_dispatch(void* context);
@@ -1153,6 +1157,11 @@ public:
     ID3D11PixelShader* w4Probe5Ps_ = nullptr;
     ID3D11PixelShader* w4Probe4Ps_ = nullptr;
     ID3D11PixelShader* w4CopyPs_ = nullptr;
+    ID3D11PixelShader* w4CropPs_ = nullptr;  // 0.9.13: a side input over the part of the eye drawn
+    std::map<std::pair<const void*, int>, W4Img> w4Crops_;
+    std::vector<std::string> w4CropSaid_;
+    static constexpr uint32_t kW4CropMinW = 64;
+    void w4_crop_sides(const W4Pass& p, const W4Geometry& geo, const void* key, ID3D11ShaderResourceView* (&crops)[16]);
     ID3D11PixelShader* w4BoxPs_ = nullptr;          // 0.8.0: the box resolve (the hardware resolve's replay)
     ID3D11ShaderResourceView* w4MsSrv_ = nullptr;   // ... its view of the eye's widened multisampled scene colour
     void* w4MsSrvFor_ = nullptr;
@@ -1632,6 +1641,7 @@ private:
     uint64_t upEyeChkFrame_[2] = {UINT64_MAX, UINT64_MAX};
     bool w4CheckUpEye_[2] = {};
     bool w4CheckResolve_ = false;
+    bool w4SideWhole_ = false;
     uint64_t upFocusFrame_[2] = {UINT64_MAX, UINT64_MAX};  // the frame upFocusOut_[e] was made in
     uint64_t upFocusStretched_ =
         0;                          // transfer frames whose drawn-smaller focus view was only stretched (not evaluated)

@@ -122,6 +122,11 @@ PT VsFullTex(uint id : SV_VertexID) {
     return o;
 }
 float4 PsExtra(float4 p : SV_Position, float4 uv : TEXCOORD0) : SV_Target { return res.Load(int3(p.xy, 0)); }
+// 0.9.13: an extra pass that also samples a second eye-size texture at its UV (a screen-space map: a vignette, a mask).
+Texture2D<float4> side : register(t1);
+float4 PsExtraSide(float4 p : SV_Position, float4 uv : TEXCOORD0) : SV_Target {
+    return res.Load(int3(p.xy, 0)) * (0.25 + side.SampleLevel(linClamp, uv.xy, 0).r);
+}
 // The fake upscaler's copy: the output pixel p reads the colour at its origin + p x scale + the handed jitter x k.
 cbuffer FK : register(b0) { float4 fk0; float4 fk1; float4 fk2; };  // origin x, y, scale x, y; jitter x, y, 1 / w, 1 / h; gain
 float4 PsFake(float4 p : SV_Position) : SV_Target {
@@ -182,7 +187,7 @@ struct Gpu {
     ID3D11Device* d = nullptr;
     ID3D11DeviceContext* c = nullptr;
     ComPtr<ID3D11VertexShader> planeVs, fullVs, toneVs, finalVs, texVs;
-    ComPtr<ID3D11PixelShader> planePs, resolvePs, tonePs, finalPs, extraPs, fakePs;
+    ComPtr<ID3D11PixelShader> planePs, resolvePs, tonePs, finalPs, extraPs, fakePs, extraSidePs;
     ComPtr<ID3D11Buffer> camera, obj, fakeCb;
     ComPtr<ID3D11SamplerState> pointClamp, linClamp;
     std::string names[3];  // the service's names of the resolve, the tone pass, the final (ac_w4_shaders)
@@ -191,8 +196,9 @@ struct Gpu {
                    pp = compile("PsPlane", "ps_5_0"), rp = compile("PsResolve", "ps_5_0"),
                    tp = compile("PsTone", "ps_5_0"), fp = compile("PsCopy", "ps_5_0"), tv = compile("VsTone", "vs_5_0"),
                    fnv = compile("VsFinal", "vs_5_0"), xv = compile("VsFullTex", "vs_5_0"),
-                   xp = compile("PsExtra", "ps_5_0"), kp = compile("PsFake", "ps_5_0");
-        for (const auto* b : {&pv, &fv, &pp, &rp, &tp, &fp, &tv, &fnv, &xv, &xp, &kp})
+                   xp = compile("PsExtra", "ps_5_0"), kp = compile("PsFake", "ps_5_0"),
+                   sp = compile("PsExtraSide", "ps_5_0");
+        for (const auto* b : {&pv, &fv, &pp, &rp, &tp, &fp, &tv, &fnv, &xv, &xp, &kp, &sp})
             if (b->empty()) return false;
         names[0] = shader_name(rp);
         names[1] = shader_name(tp);
@@ -217,6 +223,7 @@ struct Gpu {
                SUCCEEDED(d->CreatePixelShader(fp.data(), fp.size(), nullptr, &finalPs)) &&
                SUCCEEDED(d->CreatePixelShader(xp.data(), xp.size(), nullptr, &extraPs)) &&
                SUCCEEDED(d->CreatePixelShader(kp.data(), kp.size(), nullptr, &fakePs)) &&
+               SUCCEEDED(d->CreatePixelShader(sp.data(), sp.size(), nullptr, &extraSidePs)) &&
                SUCCEEDED(d->CreateSamplerState(&sd, &pointClamp)) && SUCCEEDED(d->CreateSamplerState(&ld, &linClamp)) &&
                SUCCEEDED(d->CreateBuffer(&cb, nullptr, &camera)) && SUCCEEDED(d->CreateBuffer(&ob, nullptr, &obj)) &&
                SUCCEEDED(d->CreateBuffer(&kb, nullptr, &fakeCb));
@@ -257,6 +264,9 @@ struct Game {
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11ShaderResourceView> sceneSrv, resolveSrv, toneSrv, extraSrv[2];
     int extras = 0;  // 0.9.12: extra float passes between the resolve and the tone pass this frame (6: W4 can't replay)
+    bool sideRead = false;  // 0.9.13: the first extra pass also samples an eye-size side texture (a gradient) at its UV
+    ComPtr<ID3D11Texture2D> sideTex;
+    ComPtr<ID3D11ShaderResourceView> sideSrv;
     int frames = 0;
     uint64_t stateWrong = 0, resolves = 0;
     bool make() {
@@ -270,6 +280,19 @@ struct Game {
                   g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[1]) &&
                   g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, extra[0]) &&
                   g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, extra[1]);
+        if (ok) {  // the side texture: a strong gradient across, eye-size
+            std::vector<float> px(static_cast<size_t>(W) * H * 4, 1.0f);
+            for (UINT y = 0; y < H; ++y)
+                for (UINT x = 0; x < W; ++x)
+                    for (int c = 0; c < 3; ++c)
+                        px[(static_cast<size_t>(y) * W + x) * 4 + c] = static_cast<float>(x) / static_cast<float>(W);
+            D3D11_TEXTURE2D_DESC sd = {
+                W, H, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE,
+                0, 0};
+            const D3D11_SUBRESOURCE_DATA init = {px.data(), W * 16, 0};
+            ok = SUCCEEDED(g->d->CreateTexture2D(&sd, &init, &sideTex)) &&
+                 SUCCEEDED(g->d->CreateShaderResourceView(sideTex.Get(), nullptr, &sideSrv));
+        }
         for (int k = 0; k < 2 && ok; ++k)
             ok = SUCCEEDED(g->d->CreateRenderTargetView(extra[k].Get(), nullptr, &extraRtv[k])) &&
                  SUCCEEDED(g->d->CreateShaderResourceView(extra[k].Get(), nullptr, &extraSrv[k]));
@@ -362,8 +385,14 @@ struct Game {
                 c->OMSetRenderTargets(1, &r, nullptr);
                 viewport();
                 c->VSSetShader(g->texVs.Get(), nullptr, 0);
-                c->PSSetShader(g->extraPs.Get(), nullptr, 0);
-                c->PSSetShaderResources(0, 1, &latest);
+                const bool withSide = sideRead && k == 0;
+                c->PSSetShader(withSide ? g->extraSidePs.Get() : g->extraPs.Get(), nullptr, 0);
+                ID3D11ShaderResourceView* ins[2] = {latest, withSide ? sideSrv.Get() : nullptr};
+                c->PSSetShaderResources(0, 2, ins);
+                if (withSide) {
+                    ID3D11SamplerState* ss[2] = {g->pointClamp.Get(), g->linClamp.Get()};
+                    c->PSSetSamplers(0, 2, ss);
+                }
                 c->Draw(3, 0);
                 c->PSSetShaderResources(0, 2, none);
                 latest = extraSrv[k & 1].Get();
@@ -1017,6 +1046,38 @@ int SIM_QVFR_TEST_MAIN() {
             proven, refused, upLine ? "yes" : "NO", ctlRefused, ctlProven);
         std::printf("    %s\n", what);
         check(proven >= 3 && refused == 0 && upLine && ctlRefused >= 1 && ctlProven == 0, what);
+    }
+    // ---- 0.9.13: an extra pass sampling a second eye-size texture at its UV (W4's side-input crop) ----
+    // Proven by its replay check with the side input over the part of the eye drawn; the control (ac_w4_side_whole=1,
+    // the 0.9.12 replay: the whole side texture squeezed into the focus picture) refuses it.
+    fakeMode = 2;
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w3", L"1", ini.c_str());
+    const size_t logSide = log_text().size();
+    Game g11;
+    g11.sideRead = true;
+    check(new_session(g11, 2), "the side-input session: a fresh game");
+    still_run(g11, 100, 90, [](int) { return 2; });
+    a->session_destroyed();
+    const size_t logSideCtl = log_text().size();
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4_side_whole", L"1", ini.c_str());
+    Game g12;
+    g12.sideRead = true;
+    check(new_session(g12, 2), "the side-input control session: a fresh game");
+    still_run(g12, 100, 90, [](int) { return 2; });
+    a->session_destroyed();
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4_side_whole", nullptr, ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w3", L"0", ini.c_str());
+    {
+        const std::string side = log_text().substr(logSide, logSideCtl - logSide), ctl = log_text().substr(logSideCtl);
+        const size_t proven = chains(side, "PROVEN"), refused = chains(side, "REFUSED"),
+                     ctlRefused = chains(ctl, "REFUSED"), ctlProven = chains(ctl, "PROVEN");
+        const bool said = has_text(side, "reads a screen-space side input at t1");
+        std::snprintf(what, sizeof(what),
+                      "an extra pass sampling a second eye-size texture: %zu proven, %zu refused, the crop said: %s; "
+                      "control (ac_w4_side_whole=1): %zu refused, %zu proven -> FAIL as it must",
+                      proven, refused, said ? "yes" : "NO", ctlRefused, ctlProven);
+        std::printf("    %s\n", what);
+        check(proven >= 1 && refused == 0 && said && ctlRefused >= 1 && ctlProven == 0, what);
     }
     // ---- 0.9.13: the look probe in a QVFR session with the upscaler (ac_look_probe=1), a still view ----
     fakeMode = 2;

@@ -120,6 +120,65 @@ int SIM_QVFR_TEST_MAIN() {
     v.judge.fail = 1;
     line = w4_verdict(v, pass);
     check(!pass && line.find("W3 focus compares failed: 1") != std::string::npos, "a failed judge: CHECK");
+    // 0.9.13: the run's refused chain (session-20261216-154009, frame 3508): resolve -> a new pass (6ef264be) -> CSP's
+    // brightness (f89c0f83, not a known one) -> YEBIS's input copy (6835a665, known) -> the tone pass. W4 labels them
+    // resolve, brightness, input (by structure), extra (the known input copy, its role taken), tone. Labelled from the
+    // chain's end instead (the input the pass the tone pass reads), the first pass after the resolve is still the
+    // brightness pass and the others replay alike: an input pass by structure in a chain with extra passes takes its own
+    // layout as an extra pass does (mod_w4.cpp, w4_replay), and an extra pass's facts and the input role's give the same
+    // vertex shader output (every TEXCOORD the focus picture's UV: no probe for either). The labels don't change what is
+    // replayed, so they can't explain the refusal (W4's check under the upscaler, 0.9.13, does).
+    {
+        uint64_t yebisInput = 0;
+        w4_hash_of("6835a665526c1107", yebisInput);
+        const std::vector<W4Shader> table = w4_default_shaders();
+        W4ChainSeen ch;
+        int latest = -1;
+        const auto run = [&](uint64_t hash, bool known, bool msRead, W4Target target, uint32_t facts) {
+            W4DrawFacts d;
+            d.psKnown = known;
+            d.psHash = hash;
+            d.facts = facts;
+            d.targetEyeSize = d.targetSingle = d.fullScreen = true;
+            d.target = target;
+            d.sceneMsSlot = msRead ? 0 : -1;
+            d.chainSlot = msRead ? -1 : 0;
+            d.chainNode =
+                latest == static_cast<int>(W4Role::Input) || latest == kW4Extra ? (ch.extras ? ch.extras - 1 : -1) : -1;
+            const W4Match m = w4_match(ch, latest, d, table, true);
+            if (m.role == kW4Extra) {
+                ch.extraParent[ch.extras] = m.from;
+                ch.extraHash[ch.extras] = hash;
+                ch.extraLayout[ch.extras] = w4_extra_layout(facts);
+                ch.extraOrder[ch.extras] = 10 + ch.extras;
+                ch.extraLinked[ch.extras] = true;
+                ++ch.extras;
+                latest = kW4Extra;
+            } else if (m.role >= 0) {
+                ch.seen[m.role] = ch.linked[m.role] = true;
+                ch.by[m.role] = m.by;
+                ch.hash[m.role] = hash;
+                latest = m.role;
+            }
+            return m.role;
+        };
+        const uint32_t ld = kW4FactExamined | kW4FactLoadMs | kW4FactPosition, sampled = kW4FactExamined;
+        const int r0 = run(0x50accc1ad54af238ull, true, true, W4Target::Float, ld);
+        const int r1 = run(0x6ef264be2c4ccf68ull, true, false, W4Target::Float, sampled);
+        const int r2 = run(0xf89c0f839ed15d93ull, true, false, W4Target::Float, sampled);
+        const int r3 = run(yebisInput, true, false, W4Target::Float, sampled);
+        const int r4 = run(0xe7c964610466cf15ull, true, false, W4Target::Unorm8, sampled);
+        check(r0 == static_cast<int>(W4Role::Resolve) && r1 == static_cast<int>(W4Role::Brightness) &&
+                  r2 == static_cast<int>(W4Role::Input) && r3 == kW4Extra && r4 == static_cast<int>(W4Role::Tone),
+              "the run's chain: resolve, brightness (the new pass), input (CSP's brightness by structure), extra "
+              "(YEBIS's "
+              "input copy, known, its role taken), tone");
+        const W4RoleFacts asExtra = w4_extra_facts(w4_extra_layout(sampled)), asInput = w4_role_facts(W4Role::Input);
+        check(asExtra.layout == asInput.layout && asExtra.texcoords == asInput.texcoords && !asExtra.probe &&
+                  !asInput.probe,
+              "YEBIS's input copy replayed as an extra pass or as the input pass: the same layout and TEXCOORDs (the "
+              "labels from the chain's end change nothing replayed)");
+    }
     W4Settings w = w4_settings(-1);
     check(w.on && !w4_settings(0).on && w4_settings(1, "x").shaders == "x", "ac_w4 on by default (0.9.0), 0 turns it off");
     return test_result();

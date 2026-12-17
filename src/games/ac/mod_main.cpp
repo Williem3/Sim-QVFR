@@ -152,6 +152,7 @@ constexpr const char* kDeveloperKeys[] = {"ac_checks",
                                           "ac_upscale",
                                           "ac_upscale_selftest",
                                           "ac_w4_check_resolve",
+                                          "ac_w4_side_whole",
                                           "ac_look_probe"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
@@ -642,6 +643,7 @@ private:
         // 0.9.13 (ini only, off by default): the W4 check's control (the game's resolve replayed whatever the upscaler
         // did) and the look probe.
         w0_.configure_w4_check_resolve(toggle("ac_w4_check_resolve") == 1);
+        w0_.configure_w4_side_whole(toggle("ac_w4_side_whole") == 1);
         w0_.configure_look(acmod::look_settings(toggle("ac_look_probe")));
         {  // The cost's quiet window (ac_cost_window, ini only): 1200:1800 by default with ac_checks or in the off test.
             std::string text;
