@@ -1740,6 +1740,39 @@ private:
     CarsMotionTally carsMotion_;
     void cars_pair_lines(int no, const CarsPairIn& in, const CarsPairOut& o);
     void cars_copy_drop();
+    // 0.9.13: the meshes' bounds (mod_cars_logic.h "the meshes' bounds"): the pair's second frame's distinct meshes (the
+    // game's buffers held only during that frame), the car-like ones copied at its end, read back without waiting.
+    struct CarsMesh {
+        uint64_t key = 0;
+        ID3D11Buffer* vb = nullptr;  // the game's (references held during the census frame only)
+        ID3D11Buffer* ib = nullptr;
+        ID3D11Buffer* vbCopy = nullptr;  // staging
+        ID3D11Buffer* ibCopy = nullptr;
+        uint32_t stride = 0, vbOffset = 0, ibOffset = 0, start = 0, count = 0, vbBytes = 0, ibBytes = 0;
+        uint32_t usage = 0, bind = 0;
+        int32_t baseVertex = 0;
+        bool indexed = false, index32 = false, car = false, skinned = false, done = false;
+        uint64_t indices = 0, frame = 0;
+        CarsBounds bounds;
+    };
+    std::vector<CarsMesh> carsMeshes_;
+    std::unordered_map<uint64_t, size_t> carsMeshAt_;
+    std::unordered_map<uint64_t, CarsBounds> carsMeshBounds_;
+    struct CarsMeshTally {
+        uint64_t distinct = 0, car = 0, copied = 0, capSkipped = 0, byteSkipped = 0, refused = 0, notFloat3 = 0,
+                 skinned = 0, bytes = 0, largest = 0, read = 0, notBack = 0;
+        double cpuMs = 0;
+        std::string usages, strides;
+    } carsMeshT_;
+    bool carsBoundsPair_ = false;  // a pair classed, waiting for its meshes' bounds
+    int carsBoundsNo_ = 0;
+    CarsPairIn carsBoundsIn_;
+    CarsPairOut carsBoundsOut_;
+    void cars_mesh_note(ID3D11DeviceContext* context, const CarsDraw& d, const SqvfrDrawCall* call);
+    void cars_mesh_copies(ID3D11DeviceContext* context, int no);
+    void cars_mesh_read(ID3D11DeviceContext* context);
+    void cars_mesh_drop(bool all);
+    void cars_bounds_lines();
 };
 
 }  // namespace acmod

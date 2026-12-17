@@ -13,6 +13,7 @@
 //    frame (the mesh follows them, the order doesn't), the player's car told from another by distance and speed.
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -627,8 +628,101 @@ void scene_shift() {
     check(uv[0] == 0 && uv[1] == 0, "scene compare shift: none without jitter");
 }
 
+// 0.9.13, the meshes' bounds: a vertex buffer of 44-byte vertices (POSITION float3 at byte 0, the rest something else),
+// a 16-bit index range using a part of it with a base vertex; a car of a body and a wheel spinning about its axle.
+void mesh_bounds() {
+    const uint32_t stride = 44;
+    std::vector<uint8_t> vb(stride * 12, 0xcd);
+    const float pts[12][3] = {{-1, 0, -2},
+                              {1, 0.5f, 2},
+                              {0.2f, 1.2f, 0},
+                              {-0.5f, 0.1f, 1},  // vertices 0-3: unused
+                              {-0.9f, 0.1f, -2.2f},
+                              {0.9f, 1.3f, 2.3f},
+                              {0, 0.5f, 0},
+                              {0.1f, 0.2f, -1},  // 4-7: the range
+                              {9, 9, 9},
+                              {-9, -9, -9},
+                              {0, 0, 0},
+                              {0, 0, 0}};  // 8-11: unused
+    for (int i = 0; i < 12; ++i) std::memcpy(vb.data() + i * stride, pts[i], 12);
+    const uint16_t idx[6] = {0, 1, 2, 2, 3, 0};  // + base vertex 4: vertices 4-7
+    std::vector<uint8_t> ib(sizeof(idx));
+    std::memcpy(ib.data(), idx, sizeof(idx));
+    const CarsBounds b = cars_mesh_bounds(vb.data(), vb.size(), 0, stride, 0, ib.data(), ib.size(), false, 4, 0, 6);
+    check(b.ok && b.vertices == 6 && close_to(b.mn[0], -0.9, 1e-6) && close_to(b.mx[0], 0.9, 1e-6) &&
+              close_to(b.mn[1], 0.1, 1e-6) && close_to(b.mx[1], 1.3, 1e-6) && close_to(b.mn[2], -2.2, 1e-6) &&
+              close_to(b.mx[2], 2.3, 1e-6),
+          "mesh bounds: the index range's vertices only (base vertex added), POSITION at byte 0 of 44");
+    const CarsBounds whole = cars_mesh_bounds(vb.data(), vb.size(), 0, stride, 0, nullptr, 0, false, 0, 4, 4);
+    check(whole.ok && close_to(whole.mx[2], 2.3, 1e-6), "mesh bounds: a draw without indices, its vertex range");
+    std::vector<uint8_t> bad = vb;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(bad.data() + 5 * stride, &nan, 4);
+    check(!cars_mesh_bounds(bad.data(), bad.size(), 0, stride, 0, ib.data(), ib.size(), false, 4, 0, 6).ok,
+          "mesh bounds: a position that isn't a float3 refused");
+    check(!cars_mesh_bounds(vb.data(), vb.size(), 0, stride, 0, ib.data(), ib.size(), false, 9, 0, 6).ok,
+          "mesh bounds: an index past the vertex buffer refused");
+    // A car: the body (identity at 10, 0, 20) and a wheel (its own matrix: at the body's front left, turned 0.5 rad
+    // about its axle, x) whose mesh is 0.66 m across and 0.25 m wide; a second frame on, the car at 30 m/s, the
+    // wheel turned 30 / 0.33 rad/s for a frame at 90 Hz more (under half a turn: the angle between two frames is read
+    // without aliasing).
+    const auto world = [](double angle, double tx, double ty, double tz) {
+        CarsWorld w;
+        w.ok = true;
+        const double c = std::cos(angle), s = std::sin(angle);
+        const double r[9] = {1, 0, 0, 0, c, -s, 0, s, c};
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) w.m[4 * j + k] = static_cast<float>(r[3 * j + k]);
+        w.m[3] = static_cast<float>(tx), w.m[7] = static_cast<float>(ty), w.m[11] = static_cast<float>(tz);
+        w.m[15] = 1;
+        return w;
+    };
+    const double dt = 1.0 / 90, speed = 30, radius = 0.33, spin = speed / radius;
+    CarsPairIn in;
+    in.dt = dt;
+    in.wa = {world(0, 10, 0, 19.67), world(0.5, 10.8, 0.33, 21.17)};
+    in.wb = {world(0, 10, 0, 20), world(0.5 + spin * dt, 10.8, 0.33, 21.5)};
+    CarsDraw body, wheel;
+    body.vb = 1, body.count = 30000, body.world = 0;
+    wheel.vb = 2, wheel.count = 3000, wheel.world = 1;
+    in.b = {body, wheel};
+    CarsPairOut o;
+    for (size_t i = 0; i < 2; ++i) {
+        CarsMoved m;
+        m.b = i;
+        m.cls = CarsClass::Other;
+        cars_rotation(in.wa[i], m.rotA);
+        cars_rotation(in.wb[i], m.rotB);
+        o.moved.push_back(m);
+    }
+    std::unordered_map<uint64_t, CarsBounds> meshes;
+    CarsBounds bb, wb;
+    const double bmn[3] = {-0.95, 0, -2.3}, bmx[3] = {0.95, 1.2, 2.3}, wmn[3] = {-0.125, -0.33, -0.33},
+                 wmx[3] = {0.125, 0.33, 0.33};
+    bb.add(bmn);
+    bb.add(bmx);
+    wb.add(wmn);
+    wb.add(wmx);
+    meshes[cars_key(body, CarsId::Mesh, 0)] = bb;
+    meshes[cars_key(wheel, CarsId::Mesh, 0)] = wb;
+    const CarsCarBounds c = cars_car_bounds(in, o, {0, 1}, speed, meshes);
+    char what[300];
+    std::snprintf(what, sizeof(what),
+                  "car bounds: body %.2fx%.2fx%.2f from %u meshes, groups %u, wheels %u: diameter %.3f width %.3f, "
+                  "speed/spin radius %.3f",
+                  c.body.extent(0), c.body.extent(1), c.body.extent(2), c.meshes, c.groups, c.wheels, c.wheelD,
+                  c.wheelW, c.wheelR);
+    // (the wheel inside the body's box here: the body-space box the body's)
+    check(c.meshes == 2 && c.groups == 2 && c.wheels == 1 && close_to(c.wheelD, 0.66, 1e-6) &&
+              close_to(c.wheelW, 0.25, 1e-6) && close_to(c.wheelR, radius, 1e-3) &&
+              close_to(c.body.extent(0), 1.9, 1e-5) && close_to(c.body.mx[2], 2.3, 1e-5),
+          what);
+}
+
 int SIM_QVFR_TEST_MAIN() {
     scene_shift();
+    mesh_bounds();
     focus_jitter();
     post_projection();
     sizes_and_rules();

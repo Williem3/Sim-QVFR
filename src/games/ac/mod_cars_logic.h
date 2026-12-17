@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -720,5 +721,214 @@ struct CarsMotionTally {
                              static_cast<unsigned long long>(s.back()));
     }
 };
+
+// ---- 0.9.13: the meshes' bounds (log only, census pairs) ----
+//
+// Whether a mesh's bounds can be had with what the mod already has, for the per-part volumes the core's vector helper is
+// to get. What the mod sees of a draw's vertices: IAGetVertexBuffers (the buffer, its stride, its offset) and the bound
+// input layout as an object only (D3D11 can't describe a layout back; the core's multi-view service stamps a layout with
+// its kind, per-vertex or per-instance, nothing more; the public observers don't see CreateInputLayout). So POSITION's
+// place isn't known: these bounds take it as float3 at the vertex's byte 0 (Assetto Corsa's ksVertex), judged by
+// plausibility (finite, within kCarsMeshMaxM of the object's origin). On the census pair's second frame the car-like
+// draws' distinct meshes (largest index counts first, at most kCarsMeshesMax, at most kCarsMeshBytesMax copied) have
+// their vertex buffer (whole) and their index range copied to staging buffers through the D3D API and read back without
+// waiting; the bounds are over the vertices the draw's index range uses (or its vertex range for a draw without indices).
+inline constexpr uint32_t kCarsMeshesMax = 64;
+inline constexpr uint64_t kCarsMeshBytesMax = 16ull << 20;
+inline constexpr double kCarsMeshMaxM = 50.0;
+inline constexpr uint32_t kCarsBoundsCars = 6;
+
+struct CarsBounds {
+    bool ok = false;
+    double mn[3] = {}, mx[3] = {};
+    uint32_t vertices = 0;  // distinct-or-not vertices read (the index range's count)
+    std::string why;        // not ok: what failed
+    void add(const double (&p)[3]) {
+        for (int k = 0; k < 3; ++k) {
+            mn[k] = ok ? std::min(mn[k], p[k]) : p[k];
+            mx[k] = ok ? std::max(mx[k], p[k]) : p[k];
+        }
+        ok = true;
+    }
+    void add(const CarsBounds& b) {
+        if (!b.ok) return;
+        add(b.mn);
+        add(b.mx);
+    }
+    double extent(int k) const { return ok ? mx[k] - mn[k] : 0; }
+};
+
+// A mesh's bounds in its object's space: `vb` its vertex buffer's bytes from byte 0, `vbOffset` the draw's offset into it,
+// `stride` the vertex's bytes, POSITION float3 at the vertex's `posOffset`; `ib` the index range's bytes (null: a draw
+// without indices, `first` its first vertex) of `count` indices (`index32` 4 bytes each, else 2), `baseVertex` added.
+inline CarsBounds cars_mesh_bounds(const uint8_t* vb, size_t vbBytes, uint32_t vbOffset, uint32_t stride,
+                                   uint32_t posOffset, const uint8_t* ib, size_t ibBytes, bool index32,
+                                   int32_t baseVertex, uint32_t first, uint32_t count) {
+    CarsBounds b;
+    if (!vb || !stride || !count) {
+        b.why = "no vertex buffer, stride or count";
+        return b;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        int64_t v;
+        if (ib) {
+            const size_t at = static_cast<size_t>(i) * (index32 ? 4 : 2);
+            if (at + (index32 ? 4 : 2) > ibBytes) {
+                b.ok = false;
+                b.why = "the index range past its copy";
+                return b;
+            }
+            uint32_t x = 0;
+            std::memcpy(&x, ib + at, index32 ? 4 : 2);
+            v = static_cast<int64_t>(x) + baseVertex;
+        } else {
+            v = static_cast<int64_t>(first) + i;
+        }
+        const int64_t byte = static_cast<int64_t>(vbOffset) + v * stride + posOffset;
+        if (v < 0 || byte < 0 || static_cast<size_t>(byte) + 12 > vbBytes) {
+            b.ok = false;
+            b.why = "a vertex past the vertex buffer";
+            return b;
+        }
+        float f[3];
+        std::memcpy(f, vb + byte, sizeof(f));
+        double p[3] = {f[0], f[1], f[2]};
+        for (double c : p)
+            if (!std::isfinite(c) || std::fabs(c) > kCarsMeshMaxM) {
+                b.ok = false;
+                b.why = "POSITION not a float3 at the vertex's start (a value not finite or past 50 m)";
+                return b;
+            }
+        b.add(p);
+        ++b.vertices;
+    }
+    return b;
+}
+
+// A point through a world matrix (CarsWorld's rows) and back through another's inverse (the body's space).
+inline void cars_apply(const CarsWorld& w, const double (&p)[3], double (&out)[3]) {
+    for (int j = 0; j < 3; ++j)
+        out[j] = w.m[4 * j] * p[0] + w.m[4 * j + 1] * p[1] + w.m[4 * j + 2] * p[2] + w.m[4 * j + 3];
+}
+inline bool cars_apply_inverse(const CarsWorld& w, const double (&p)[3], double (&out)[3]) {
+    const double a = w.m[0], b = w.m[1], c = w.m[2], d = w.m[4], e = w.m[5], f = w.m[6], g = w.m[8], h = w.m[9],
+                 i = w.m[10];
+    const double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if (std::fabs(det) < 1e-12) return false;
+    const double q[3] = {p[0] - w.m[3], p[1] - w.m[7], p[2] - w.m[11]};
+    const double inv[9] = {(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det,
+                           (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det,
+                           (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det};
+    for (int j = 0; j < 3; ++j) out[j] = inv[3 * j] * q[0] + inv[3 * j + 1] * q[1] + inv[3 * j + 2] * q[2];
+    return true;
+}
+// Bounds `b` (part space) through the part's world and back through the body's: its 8 corners' bounds in the body's space.
+inline CarsBounds cars_in_body(const CarsBounds& b, const CarsWorld& part, const CarsWorld& body) {
+    CarsBounds out;
+    if (!b.ok) return out;
+    for (int c = 0; c < 8; ++c) {
+        const double p[3] = {c & 1 ? b.mx[0] : b.mn[0], c & 2 ? b.mx[1] : b.mn[1], c & 4 ? b.mx[2] : b.mn[2]};
+        double w[3], q[3];
+        cars_apply(part, p, w);
+        if (!cars_apply_inverse(body, w, q)) return CarsBounds();
+        out.add(q);
+    }
+    return out;
+}
+
+// A spinning part (a wheel): its diameter the larger of its two largest extents, its width the smallest.
+inline void cars_wheel_size(const CarsBounds& b, double& diameter, double& width) {
+    double e[3] = {b.extent(0), b.extent(1), b.extent(2)};
+    std::sort(e, e + 3);
+    width = e[0];
+    diameter = e[2];
+}
+
+// One car of a pair (a cluster's parts, CarsMoved indices) with its meshes' bounds (by mesh key, cars_key Mesh).
+struct CarsCarBounds {
+    CarsBounds body;                   // the whole car in the body's space
+    uint32_t meshes = 0, missing = 0;  // parts with bounds, parts without
+    uint32_t groups = 0;               // distinct world matrices
+    struct Group {
+        CarsBounds b;  // the union of its meshes' bounds, its own space
+        uint32_t parts = 0;
+        bool spinning = false;
+        double rate = 0;  // its rotation's rate against the body (rad/s)
+        double speedRadius = 0;
+    };
+    std::vector<Group> parts;  // the groups but the body's
+    uint32_t wheels = 0;
+    double wheelD = 0, wheelW = 0, wheelR = 0;  // means over the wheels
+};
+inline CarsCarBounds cars_car_bounds(const CarsPairIn& in, const CarsPairOut& o, const std::vector<size_t>& parts,
+                                     double speed, const std::unordered_map<uint64_t, CarsBounds>& meshes) {
+    CarsCarBounds r;
+    if (parts.empty()) return r;
+    size_t body = parts.front();
+    uint64_t most = 0;
+    for (size_t m : parts) {
+        const CarsDraw& d = in.b[o.moved[m].b];
+        const uint64_t n = static_cast<uint64_t>(d.count) * std::max<uint32_t>(1, d.instances);
+        if (n > most) {
+            most = n;
+            body = m;
+        }
+    }
+    const CarsMoved& bm = o.moved[body];
+    const CarsWorld& bw = in.wb[in.b[bm.b].world];
+    std::vector<std::vector<int64_t>> keys;
+    std::vector<CarsCarBounds::Group> groups;
+    for (size_t m : parts) {
+        const CarsMoved& p = o.moved[m];
+        const CarsDraw& d = in.b[p.b];
+        const CarsWorld& w = in.wb[d.world];
+        const auto it = meshes.find(cars_key(d, CarsId::Mesh, 0));
+        const bool have = it != meshes.end() && it->second.ok;
+        r.meshes += have ? 1 : 0;
+        r.missing += have ? 0 : 1;
+        if (have) r.body.add(cars_in_body(it->second, w, bw));
+        std::vector<int64_t> key;
+        for (int i = 0; i < 12; ++i) key.push_back(static_cast<int64_t>(std::llround(w.m[i] * 1000.0)));
+        size_t g = std::find(keys.begin(), keys.end(), key) - keys.begin();
+        if (g == keys.size()) {
+            keys.push_back(key);
+            groups.emplace_back();
+            CarsCarBounds::Group& ng = groups.back();
+            ng.spinning = cars_angle(p.rotB, bm.rotB) * 180.0 / 3.14159265358979 > kCarsPartDeg;
+            double ra[9], rb[9];
+            cars_relative(bm.rotA, p.rotA, ra);
+            cars_relative(bm.rotB, p.rotB, rb);
+            ng.rate = in.dt > 0 ? cars_angle(ra, rb) / in.dt : 0.0;
+            ng.speedRadius = ng.rate > 0 ? speed / ng.rate : 0;
+        }
+        ++groups[g].parts;
+        if (have) groups[g].b.add(it->second);
+    }
+    r.groups = static_cast<uint32_t>(groups.size());
+    std::vector<int64_t> bk;  // (the body's group: its own matrix)
+    for (int i = 0; i < 12; ++i) bk.push_back(static_cast<int64_t>(std::llround(bw.m[i] * 1000.0)));
+    double sd = 0, sw = 0, sr = 0;
+    for (size_t g = 0; g < groups.size(); ++g) {
+        if (keys[g] == bk) continue;
+        r.parts.push_back(groups[g]);
+        if (groups[g].spinning && groups[g].b.ok) {
+            double d, w;
+            cars_wheel_size(groups[g].b, d, w);
+            ++r.wheels;
+            sd += d;
+            sw += w;
+            sr += groups[g].speedRadius;
+        }
+    }
+    if (r.wheels) {
+        r.wheelD = sd / r.wheels;
+        r.wheelW = sw / r.wheels;
+        r.wheelR = sr / r.wheels;
+    }
+    std::sort(r.parts.begin(), r.parts.end(), [](const CarsCarBounds::Group& a, const CarsCarBounds::Group& b) {
+        return a.b.extent(0) * a.b.extent(1) * a.b.extent(2) > b.b.extent(0) * b.b.extent(1) * b.b.extent(2);
+    });
+    return r;
+}
 
 }  // namespace acmod

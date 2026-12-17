@@ -79,6 +79,7 @@ void W0::cars_session_end() {
         log(printf_string("ac probe: cars census motion (session %u, at its end): %s", sessions_,
                           carsMotion_.text().c_str()));
     cars_copy_drop();
+    cars_mesh_drop(true);
     carsDraws_[0].clear();
     carsDraws_[1].clear();
     carsFirst_.clear();
@@ -100,6 +101,7 @@ void W0::cars_frame_begin(ID3D11DeviceContext* context) {
         const bool second = carsFrameNo_ >= 100;
         const int no = carsFrameNo_ % 100;
         cars_lines(no, second);
+        if (second) cars_mesh_copies(context, no);  // (0.9.13: the census frame's end: its car meshes copied)
         if (!second) {
             carsFirst_ = carsDraws_[0];
         } else {
@@ -117,6 +119,7 @@ void W0::cars_frame_begin(ID3D11DeviceContext* context) {
     }
     carsFrame_ = false;
     cars_read(context);
+    cars_mesh_read(context);
     const uint64_t scene = counts_.sceneFrames + 1;
     bool second = false;
     int no = cars_census_frame(scene, second);
@@ -136,6 +139,10 @@ void W0::cars_frame_begin(ID3D11DeviceContext* context) {
         carsDraws_[1].clear();
         carsMaps_.clear();
         carsQpc_[second ? 1 : 0] = t0.QuadPart;
+        if (second) {  // (0.9.13: this frame's meshes noted afresh)
+            cars_mesh_drop(false);
+            carsMeshT_ = CarsMeshTally();
+        }
         if (!second) {
             cars_copy_drop();
             ++carsPairsTaken_;
@@ -279,6 +286,7 @@ void W0::cars_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
             drop(cbs[slot]);
         }
     }
+    if (e == 0 && carsFrameNo_ >= 100) cars_mesh_note(context, d, call);
     carsDraws_[e].push_back(std::move(d));
     cars_.cpuMs += cars_ms_since(t0.QuadPart);
 }
@@ -324,6 +332,11 @@ void W0::cars_read(ID3D11DeviceContext* context) {
     carsMotion_.extras += carsPairNo_ >= 4 ? 1 : 0;
     carsMotion_.otherDraws.push_back(o.cls[static_cast<int>(CarsClass::Other)]);
     cars_pair_lines(carsPairNo_, in, o);
+    carsBoundsIn_ = in;  // (0.9.13: its meshes' bounds said once they are back)
+    carsBoundsOut_ = o;
+    carsBoundsNo_ = carsPairNo_;
+    carsBoundsPair_ = true;
+    cars_bounds_lines();
     // The extra pair: the first time kCarsExtraCars other cars are within kCarsNearM after the first census.
     if (!carsMotion_.extraTaken && o.nearCars >= kCarsExtraCars && carsPairsTaken_ < kCarsPairsMax &&
         counts_.sceneFrames >= kCarsAt[0]) {
@@ -535,6 +548,243 @@ void W0::cars_lines(int no, bool second) {
         no + 1, carsDraws_[1].size(), static_cast<unsigned long long>(cars_same_order(d0, carsDraws_[1])),
         std::max(d0.size(), carsDraws_[1].size()), static_cast<unsigned long long>(doubled), cars_.cpuMs,
         static_cast<unsigned long long>(cars_.frames + 1), static_cast<unsigned long long>(cars_.otherFrameWork)));
+}
+
+// ---- 0.9.13: the meshes' bounds ----
+
+void W0::cars_mesh_drop(bool all) {
+    for (CarsMesh& m : carsMeshes_) {
+        drop(m.vb);
+        drop(m.ib);
+        drop(m.vbCopy);
+        drop(m.ibCopy);
+    }
+    carsMeshes_.clear();
+    carsMeshAt_.clear();
+    if (all) {
+        carsMeshBounds_.clear();
+        carsBoundsPair_ = false;
+    }
+}
+
+// A draw of the pair's second frame (eye 0): its mesh noted once, the game's buffers held until the frame's end.
+void W0::cars_mesh_note(ID3D11DeviceContext* context, const CarsDraw& d, const SqvfrDrawCall* call) {
+    const uint64_t key = cars_key(d, CarsId::Mesh, 0);
+    if (!d.vb || carsMeshAt_.count(key) || carsMeshes_.size() >= 8192) return;
+    CarsMesh m;
+    m.key = key;
+    UINT stride = 0, offset = 0;
+    context->IAGetVertexBuffers(0, 1, &m.vb, &stride, &offset);
+    m.stride = stride;
+    m.vbOffset = offset;
+    m.indexed = call->entry == SQVFR_D3D11_DRAW_INDEXED || call->entry == SQVFR_D3D11_DRAW_INDEXED_INSTANCED;
+    if (m.indexed) {
+        DXGI_FORMAT f = DXGI_FORMAT_UNKNOWN;
+        UINT o = 0;
+        context->IAGetIndexBuffer(&m.ib, &f, &o);
+        m.index32 = f == DXGI_FORMAT_R32_UINT;
+        m.ibOffset = o;
+    }
+    m.start = d.start;
+    m.count = d.count;
+    m.baseVertex = d.baseVertex;
+    m.indices = static_cast<uint64_t>(d.count) * std::max<uint32_t>(1, d.instances);
+    m.frame = current_;
+    carsMeshAt_[key] = carsMeshes_.size();
+    carsMeshes_.push_back(m);
+}
+
+// The census frame's end: the car-like draws' meshes, largest index counts first, copied (at most kCarsMeshesMax, at
+// most kCarsMeshBytesMax); the game's buffers let go.
+void W0::cars_mesh_copies(ID3D11DeviceContext* context, int no) {
+    LARGE_INTEGER t0;
+    QueryPerformanceCounter(&t0);
+    const std::vector<CarsDraw>& d0 = carsDraws_[0];
+    const std::vector<CarsSignature> sig = cars_signatures(d0);
+    for (const CarsDraw& d : d0) {
+        const auto it = carsMeshAt_.find(cars_key(d, CarsId::Mesh, 0));
+        if (it == carsMeshAt_.end()) continue;
+        CarsMesh& m = carsMeshes_[it->second];
+        m.car = m.car || cars_is_car(d, sig, d0.size());
+        for (const CarsCb& c : d.cbs)  // (a buffer with more than one matrix besides cbCamera: skinned or flexed)
+            m.skinned = m.skinned || (c.stage == 0 && c.bytes >= 128 && c.bytes != kCarsCameraBytes);
+    }
+    std::vector<size_t> order;
+    for (size_t i = 0; i < carsMeshes_.size(); ++i)
+        if (carsMeshes_[i].car) order.push_back(i);
+    std::sort(order.begin(), order.end(),
+              [&](size_t a, size_t b) { return carsMeshes_[a].indices > carsMeshes_[b].indices; });
+    CarsMeshTally& t = carsMeshT_;
+    t.distinct = carsMeshes_.size();
+    t.car = order.size();
+    std::vector<std::string> usages, strides;
+    for (size_t i : order) {
+        CarsMesh& m = carsMeshes_[i];
+        D3D11_BUFFER_DESC vd = {}, id = {};
+        m.vb->GetDesc(&vd);
+        if (m.ib) m.ib->GetDesc(&id);
+        m.vbBytes = vd.ByteWidth;
+        m.usage = vd.Usage;
+        m.bind = vd.BindFlags;
+        const uint32_t isz = m.index32 ? 4 : 2;
+        const uint64_t ibLeft = static_cast<uint64_t>(m.ibOffset) + static_cast<uint64_t>(m.start) * isz;
+        m.ibBytes = m.indexed ? m.count * isz : 0;
+        const std::string u = printf_string("%s/0x%x",
+                                            vd.Usage == D3D11_USAGE_IMMUTABLE ? "immutable"
+                                            : vd.Usage == D3D11_USAGE_DYNAMIC ? "dynamic"
+                                                                              : "default",
+                                            vd.BindFlags);
+        if (std::find(usages.begin(), usages.end(), u) == usages.end() && usages.size() < 6) usages.push_back(u);
+        const std::string st = printf_string("%u", m.stride);
+        if (std::find(strides.begin(), strides.end(), st) == strides.end() && strides.size() < 8) strides.push_back(st);
+        t.skinned += m.skinned ? 1 : 0;
+        if (t.copied >= kCarsMeshesMax) {
+            ++t.capSkipped;
+            continue;
+        }
+        const uint64_t bytes = static_cast<uint64_t>(m.vbBytes) + m.ibBytes;
+        if (t.bytes + bytes > kCarsMeshBytesMax || (m.indexed && (!m.ib || ibLeft + m.ibBytes > id.ByteWidth))) {
+            ++t.byteSkipped;
+            continue;
+        }
+        const D3D11_BUFFER_DESC vs = {m.vbBytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        const D3D11_BUFFER_DESC is = {
+            std::max<uint32_t>(m.ibBytes, 16), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        if (FAILED(device_->CreateBuffer(&vs, nullptr, &m.vbCopy)) ||
+            (m.indexed && FAILED(device_->CreateBuffer(&is, nullptr, &m.ibCopy)))) {
+            drop(m.vbCopy);
+            drop(m.ibCopy);
+            ++t.refused;
+            continue;
+        }
+        context->CopyResource(m.vbCopy, m.vb);
+        if (m.indexed) {
+            const D3D11_BOX box = {static_cast<UINT>(ibLeft), 0, 0, static_cast<UINT>(ibLeft + m.ibBytes), 1, 1};
+            context->CopySubresourceRegion(m.ibCopy, 0, 0, 0, 0, m.ib, 0, &box);
+        }
+        m.frame = current_;
+        ++t.copied;
+        t.bytes += bytes;
+        t.largest = std::max<uint64_t>(t.largest, bytes);
+    }
+    for (CarsMesh& m : carsMeshes_) {  // (the game's buffers let go: nothing of the game's held past the frame)
+        drop(m.vb);
+        drop(m.ib);
+        if (!m.vbCopy) m.done = true;
+    }
+    for (const std::string& u : usages) t.usages += (t.usages.empty() ? "" : ", ") + u;
+    for (const std::string& st : strides) t.strides += (t.strides.empty() ? "" : ", ") + st;
+    t.cpuMs = cars_ms_since(t0.QuadPart);
+    log(printf_string(
+        "ac probe: cars census %d meshes (session %u): eye 0's distinct meshes %llu, car-like %llu (largest index "
+        "counts first); copied %llu (their vertex buffer whole, their draw's index range), %llu bytes, the largest "
+        "%llu; skipped: %llu past %u meshes, %llu past %llu MB; staging refused %llu; skinned or flexed (a vertex "
+        "buffer of more than one matrix bound: positions not in object space) %llu; vertex buffers' usage/bind: %s; "
+        "strides: %s; POSITION taken as float3 at each vertex's byte 0 (the input layout can't be read back: D3D11 "
+        "keeps no description, the core stamps only its kind); CPU %.3f ms at the census frame's end, read back later "
+        "without waiting",
+        no + 1, sessions_, static_cast<unsigned long long>(t.distinct), static_cast<unsigned long long>(t.car),
+        static_cast<unsigned long long>(t.copied), static_cast<unsigned long long>(t.bytes),
+        static_cast<unsigned long long>(t.largest), static_cast<unsigned long long>(t.capSkipped), kCarsMeshesMax,
+        static_cast<unsigned long long>(t.byteSkipped), static_cast<unsigned long long>(kCarsMeshBytesMax >> 20),
+        static_cast<unsigned long long>(t.refused), static_cast<unsigned long long>(t.skinned),
+        t.usages.empty() ? "none" : t.usages.c_str(), t.strides.empty() ? "none" : t.strides.c_str(), t.cpuMs));
+}
+
+void W0::cars_mesh_read(ID3D11DeviceContext* context) {
+    bool any = false;
+    for (CarsMesh& m : carsMeshes_) {
+        if (m.done || current_ < m.frame + 2) continue;
+        any = true;
+        D3D11_MAPPED_SUBRESOURCE mv = {}, mi = {};
+        const HRESULT hv = context->Map(m.vbCopy, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mv);
+        if (hv == DXGI_ERROR_WAS_STILL_DRAWING && current_ < m.frame + kCarsReadGiveUp) continue;
+        HRESULT hi = S_OK;
+        if (hv == S_OK && m.ibCopy) {
+            hi = context->Map(m.ibCopy, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mi);
+            if (hi == DXGI_ERROR_WAS_STILL_DRAWING && current_ < m.frame + kCarsReadGiveUp) {
+                context->Unmap(m.vbCopy, 0);
+                continue;
+            }
+        }
+        if (hv == S_OK && hi == S_OK) {
+            m.bounds = cars_mesh_bounds(static_cast<const uint8_t*>(mv.pData), m.vbBytes, m.vbOffset, m.stride, 0,
+                                        m.ibCopy ? static_cast<const uint8_t*>(mi.pData) : nullptr, m.ibBytes,
+                                        m.index32, m.baseVertex, m.start, m.count);
+            ++carsMeshT_.read;
+            carsMeshT_.notFloat3 += m.bounds.ok ? 0 : 1;
+            if (m.bounds.ok && !m.skinned) carsMeshBounds_[m.key] = m.bounds;
+        } else {
+            ++carsMeshT_.notBack;
+        }
+        if (hv == S_OK) context->Unmap(m.vbCopy, 0);
+        if (m.ibCopy && hi == S_OK && hv == S_OK) context->Unmap(m.ibCopy, 0);
+        m.done = true;
+        drop(m.vbCopy);
+        drop(m.ibCopy);
+    }
+    if (any) cars_bounds_lines();
+}
+
+// A classed pair and its meshes' bounds all back: per car (the nearest kCarsBoundsCars, and the player's own) its
+// matrices' groups, its overall bounds in the body's space, its spinning parts' size beside the speed / spin radius.
+void W0::cars_bounds_lines() {
+    if (!carsBoundsPair_) return;
+    for (const CarsMesh& m : carsMeshes_)
+        if (!m.done) return;
+    carsBoundsPair_ = false;
+    const CarsPairIn& in = carsBoundsIn_;
+    const CarsPairOut& o = carsBoundsOut_;
+    const int n = carsBoundsNo_ + 1;
+    const auto one = [&](const char* name, const std::vector<size_t>& parts, double speed) {
+        const CarsCarBounds b = cars_car_bounds(in, o, parts, speed, carsMeshBounds_);
+        std::string largest = "none";
+        if (!b.parts.empty() && b.parts.front().b.ok)
+            largest = printf_string("%.2fx%.2fx%.2f m%s", b.parts.front().b.extent(0), b.parts.front().b.extent(1),
+                                    b.parts.front().b.extent(2), b.parts.front().spinning ? ", spinning" : "");
+        log(printf_string(
+            "ac probe: cars census %d bounds: car %s: body %.2fx%.2fx%.2f m from %u meshes (%u parts without bounds); "
+            "wheels: %u found, diameter %.3f m width %.3f m (speed/spin radius %.3f m); parts with their own matrix: "
+            "%zu "
+            "(largest: %s)",
+            n, name, b.body.extent(0), b.body.extent(1), b.body.extent(2), b.meshes, b.missing, b.wheels, b.wheelD,
+            b.wheelW, b.wheelR, b.parts.size(), largest.c_str()));
+        std::string groups;
+        for (size_t g = 0; g < b.parts.size() && g < 12; ++g) {
+            const CarsCarBounds::Group& p = b.parts[g];
+            groups += printf_string(
+                "%s%u parts%s: min %.3f %.3f %.3f max %.3f %.3f %.3f", groups.empty() ? "" : "; ", p.parts,
+                p.spinning
+                    ? printf_string(" spinning %.1f rad/s (speed/spin radius %.3f m)", p.rate, p.speedRadius).c_str()
+                    : "",
+                p.b.mn[0], p.b.mn[1], p.b.mn[2], p.b.mx[0], p.b.mx[1], p.b.mx[2]);
+        }
+        log(printf_string(
+            "ac probe: cars census %d bounds groups, car %s (each world matrix but the body's, the union of "
+            "its meshes' bounds in its own space, metres): %s",
+            n, name, groups.empty() ? "none" : groups.c_str()));
+    };
+    for (size_t i = 0; i < o.cars.size() && i < kCarsBoundsCars; ++i)
+        one(printf_string("#%zu (%.1f m, %.1f m/s)", i, o.cars[i].dist, o.cars[i].speed).c_str(), o.cars[i].parts,
+            o.cars[i].speed);
+    std::vector<size_t> own;
+    double v[3] = {};
+    for (size_t i = 0; i < o.moved.size(); ++i)
+        if (o.moved[i].cls == CarsClass::Own) {
+            own.push_back(i);
+            for (int k = 0; k < 3; ++k) v[k] += o.moved[i].v[k];
+        }
+    if (!own.empty())
+        one("own (the player's)", own,
+            std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) / static_cast<double>(own.size()));
+    const CarsMeshTally& t = carsMeshT_;
+    log(
+        printf_string("ac probe: cars census %d bounds read back: %llu meshes, %llu not a plausible float3 at byte 0, "
+                      "%llu skinned or flexed (left out), %llu not back in %llu frames",
+                      n, static_cast<unsigned long long>(t.read), static_cast<unsigned long long>(t.notFloat3),
+                      static_cast<unsigned long long>(t.skinned), static_cast<unsigned long long>(t.notBack),
+                      static_cast<unsigned long long>(kCarsReadGiveUp)));
+    cars_mesh_drop(false);
 }
 
 }  // namespace acmod
