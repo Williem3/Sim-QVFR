@@ -461,6 +461,14 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         v4d3d11.retiredFrames = 0;
         v4d3d11.growFailed = false;
         v4d3d11.failed = false;
+        if (v4d3d11.fixedUpscaled || v4d3d11.fixedResubmitted || v4d3d11.fixedGameChain)
+            logf("wmr fixed output: this session's D3D11 frames: %llu with the game's eyes enlarged (nothing composed), "
+                 "%llu with our chain's last image again, %llu on the game's own chain",
+                 static_cast<unsigned long long>(v4d3d11.fixedUpscaled),
+                 static_cast<unsigned long long>(v4d3d11.fixedResubmitted),
+                 static_cast<unsigned long long>(v4d3d11.fixedGameChain));
+        v4d3d11.fixedLastValid = false;  // our chain goes with the session
+        v4d3d11.fixedUpscaled = v4d3d11.fixedResubmitted = v4d3d11.fixedGameChain = 0;
         v4d3d11.focusChain = XR_NULL_HANDLE;  // also the session's
         v4d3d11.focusImages.clear();
         v4d3d11.focusW = v4d3d11.focusH = 0;
@@ -814,6 +822,10 @@ XrResult XRAPI_CALL layerCreateSwapchain(XrSession session, const XrSwapchainCre
         std::lock_guard guard(v4d3d11.mutex);
         v4d3d11.chains[*swapchain].format = info->format;
     }
+    // wmr fixed output: the compositor's shaders now (seconds before FOCUSED on WMR), not in the first frame the
+    // runtime shows (issue 32).
+    if (XR_SUCCEEDED(r) && v4d3d11_tracks_chains() && (info->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT))
+        v4d3d11_prepare(info->format);
     if (XR_SUCCEEDED(r) && (experiment.views4Compose || experiment.replayCompose) &&
         (info->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT))
         quad_adopt_chain(session, info, *swapchain);

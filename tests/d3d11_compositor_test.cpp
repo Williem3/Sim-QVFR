@@ -408,5 +408,80 @@ int SIM_QVFR_TEST_MAIN() {
     DeleteFileW(top.c_str());
     compositor.shutdown();
 
+    // wmr fixed output (draw_scaled): each eye's region enlarged into its half of the output, no colour from outside
+    // the region or from the other eye at the edges (both regions sit side by side in the compositor's own texture).
+    {
+        constexpr UINT kEyeW = 64, kEyeH = 48, kScaledW = 96, kScaledH = 96;
+        // Eye 0: red inside (8, 6) 32x24, blue around it; eye 1: green inside (16, 12) 40x30, yellow around it.
+        constexpr uint32_t kInside[2] = {0xff0000ff, 0xff00ff00}, kAround[2] = {0xffff0000, 0xff00ffff};
+        const int from[2][4] = {{8, 6, 32, 24}, {16, 12, 40, 30}};
+        ComPtr<ID3D11Texture2D> eyeImage[2];
+        for (int e = 0; e < 2; ++e) {
+            std::vector<uint32_t> eyePixels(kEyeW * kEyeH);
+            for (UINT y = 0; y < kEyeH; ++y)
+                for (UINT x = 0; x < kEyeW; ++x) {
+                    const int ix = static_cast<int>(x), iy = static_cast<int>(y);
+                    const bool inside = ix >= from[e][0] && ix < from[e][0] + from[e][2] && iy >= from[e][1] &&
+                                        iy < from[e][1] + from[e][3];
+                    eyePixels[y * kEyeW + x] = inside ? kInside[e] : kAround[e];
+                }
+            // As LMU's swapchain images: a render target, no shader-resource binding.
+            D3D11_TEXTURE2D_DESC eyeDesc{kEyeW, kEyeH, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                         D3D11_BIND_RENDER_TARGET};
+            D3D11_SUBRESOURCE_DATA eyeInit{eyePixels.data(), kEyeW * 4};
+            device->CreateTexture2D(&eyeDesc, &eyeInit, &eyeImage[e]);
+        }
+        ID3D11Texture2D* const sources[2] = {eyeImage[0].Get(), eyeImage[1].Get()};
+        D3D11_TEXTURE2D_DESC scaledDesc{2 * kScaledW, kScaledH, 1, 1, DXGI_FORMAT_R8G8B8A8_TYPELESS, {1, 0},
+                                        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET};
+        ComPtr<ID3D11Texture2D> scaled;
+        device->CreateTexture2D(&scaledDesc, nullptr, &scaled);
+        const int dst[2][4] = {{0, 0, kScaledW, kScaledH}, {kScaledW, 0, kScaledW, kScaledH}};
+
+        D3D11Compositor scaler;
+        bool remade = true;
+        check(scaler.ready_for(device.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, &remade) && !remade &&
+                  scaler.view_format() == DXGI_FORMAT_R8G8B8A8_UNORM,
+              "ready_for: made for its first format (not a remake)");
+        check(scaler.ready_for(device.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, &remade) && !remade,
+              "ready_for: the same format again leaves it as it is");
+        check(scaler.draw_scaled(sources, from, scaled.Get(), dst), "draw_scaled");
+        {
+            const Image sq = read_image(device.Get(), context.Get(), scaled.Get());
+            bool each = true;
+            for (int e = 0; e < 2; ++e)
+                for (UINT y = 0; y < kScaledH; ++y)
+                    for (UINT x = 0; x < kScaledW; ++x)
+                        each &= sq.at(e * kScaledW + x, y) == kInside[e];
+            check(each, "draw_scaled: each eye's half is its region alone, edges and corners included");
+        }
+        const int outside[2][4] = {{40, 30, 32, 24}, {16, 12, 40, 30}};  // eye 0's region past its image
+        check(!scaler.draw_scaled(sources, outside, scaled.Get(), dst),
+              "draw_scaled: a region past the image is refused");
+
+        // The view format: a grey of 0x80 read from a UNORM image and written to the typeless output, through UNORM
+        // (0x80) and, once remade for an sRGB eye chain, through sRGB (0x80 is 0.502 linear, encoded 0xbc).
+        std::vector<uint32_t> grey(kEyeW * kEyeH, 0xff808080);
+        D3D11_TEXTURE2D_DESC greyDesc{kEyeW, kEyeH, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                      D3D11_BIND_RENDER_TARGET};
+        D3D11_SUBRESOURCE_DATA greyInit{grey.data(), kEyeW * 4};
+        ComPtr<ID3D11Texture2D> greyImage;
+        device->CreateTexture2D(&greyDesc, &greyInit, &greyImage);
+        ID3D11Texture2D* const greys[2] = {greyImage.Get(), greyImage.Get()};
+        const int whole[2][4] = {{0, 0, kEyeW, kEyeH}, {0, 0, kEyeW, kEyeH}};
+        const auto red_at_centre = [&] {
+            const Image gq = read_image(device.Get(), context.Get(), scaled.Get());
+            return static_cast<int>(gq.channel(kScaledW / 2, kScaledH / 2, 0));
+        };
+        check(scaler.draw_scaled(greys, whole, scaled.Get(), dst) && std::abs(red_at_centre() - 0x80) <= 2,
+              "view format UNORM: the grey written as it is");
+        check(scaler.ready_for(device.Get(), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &remade) && remade &&
+                  scaler.view_format() == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+              "ready_for: another format remakes it (remade reported)");
+        check(scaler.draw_scaled(greys, whole, scaled.Get(), dst) && std::abs(red_at_centre() - 0xbc) <= 2,
+              "remade for sRGB: the grey written through sRGB");
+        scaler.shutdown();
+    }
+
     return test_result();
 }

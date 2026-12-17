@@ -325,6 +325,8 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
                      std::vector<XrCompositionLayerProjectionView>& copy,
                      XrCompositionLayerProjectionView (*focus)[2] = nullptr, bool* layered = nullptr,
                      XrTime displayTime = 0);
+// wmr fixed output: the D3D11 compositor made at the game's first colour swapchain (`format` its), before FOCUSED.
+void v4d3d11_prepare(int64_t format);
 
 // views.cpp
 XrResult XRAPI_CALL layerLocateViews(XrSession session, const XrViewLocateInfo* info, XrViewState* state,

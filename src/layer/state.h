@@ -710,6 +710,12 @@ struct V4D3D11 {
     // their chains were made with (UINT32_MAX: none since the chain was made).
     uint32_t outLast = UINT32_MAX, focusLast = UINT32_MAX;
     int64_t outFormat = 0, focusFormat = 0;
+    // wmr fixed output on this path (views4_d3d11.cpp v4d3d11_fixed_upscale; issue 32): the views last submitted on our
+    // chain (composed or the game's eyes enlarged), sent again when a frame has neither, so the runtime never gets the
+    // game's chain after ours; and the frames each way, for the log.
+    XrCompositionLayerProjectionView fixedLast[2] = {};
+    bool fixedLastValid = false;
+    uint64_t fixedUpscaled = 0, fixedResubmitted = 0, fixedGameChain = 0;
     // ... and the last composition's outer views' tangents (EyeComposition::outerTan) and its frame (endFrames): the
     // extrapolation's motion map takes the outer views' vectors through them.
     float fgOuterTan[2][4] = {};
