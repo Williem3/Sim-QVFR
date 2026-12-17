@@ -462,7 +462,7 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 2)
         simqvfr::logf("ace multiview: focus dlss: after ACE's DLSS evaluation of eye %d: the core's focus aa %s", eye,
-                      armed ? "armed for ACE's next command on that list" : "NOT armed (done already, or off)");
+                      armed ? "armed for ACE's next draw on that list" : "NOT armed (done already, or off)");
 }
 
 int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {

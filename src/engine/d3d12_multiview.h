@@ -251,7 +251,8 @@ struct FocusAaInputs {
 };
 int focus_aa(const FocusAaInputs& in);
 // The game's upscaler call for `in.eye` just recorded on `in.list` (a mod's observer, after it returned): focus_aa runs
-// at the next command of the game's on that list (outside that call), its result into the room texture `in.gameOutput`
+// before the game's next draw on that list (never at a barrier, heap, root signature, dispatch or copy: a wrapper's state
+// restore records those inside its call; no draw before the list closes: declined that frame), its result into the room texture `in.gameOutput`
 // when it is one, else into the scene colour's slice 1 (aa_run). 1 armed; 0 not (no automatic focus_aa, done already).
 int focus_aa_arm(const FocusAaInputs& in);
 int hand_back_as(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,

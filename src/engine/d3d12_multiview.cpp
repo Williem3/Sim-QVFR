@@ -214,6 +214,7 @@ enum Said {
     kSayFocusAaDecline,  // the mod's upscaler declined (FSR that frame): a budget apart from refusals
     kSayFocusAaTarget,
     kSayFocusAaBaseline,
+    kSayFocusAaNoDraw,
     kSayFocusAaPass,
     kSayFocusAaCut,
     kSayFocusAaNotRun
@@ -1897,6 +1898,7 @@ bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps,
 std::shared_ptr<const dxil::ProjectionPair> projection_of(const std::vector<uint8_t>& vs);  // (focus_aa)
 bool aa_auto();
 void aa_fire(List* l, bool draw);  // (focus_aa's armed triggers, below)
+void aa_close(List* l);
 void aa_sites_log();
 void make_twin_now(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
@@ -2720,7 +2722,6 @@ HRESULT STDMETHODCALLTYPE resetHook(List* l, ID3D12CommandAllocator* a, ID3D12Pi
 }
 
 void STDMETHODCALLTYPE psoHook(List* l, ID3D12PipelineState* p) {
-    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (!ownCalls) {
         ListState& s = state_of(l);
@@ -2731,7 +2732,6 @@ void STDMETHODCALLTYPE psoHook(List* l, ID3D12PipelineState* p) {
 }
 
 void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
-    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     rootSigOriginal(l, r);
     if (ownCalls) return;
@@ -3255,7 +3255,6 @@ SRWLOCK copyCensusLock = SRWLOCK_INIT;
 std::unordered_map<std::string, CopyEntry> copyCensus;
 
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
-    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (ownCalls || passing) return dispatchOriginal(l, x, y, z);
     if (opts.census) {
@@ -3286,7 +3285,6 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     hand_back_after(l, s);
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
-    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (!ownCalls) {
         ListState& s = state_of(l);
@@ -3353,7 +3351,6 @@ void STDMETHODCALLTYPE gfxCbvHook(List* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS
     gfxCbvOriginal(l, index, va);
 }
 void STDMETHODCALLTYPE heapsHook(List* l, UINT n, ID3D12DescriptorHeap* const* h) {
-    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     if (!ownCalls && h) {
         ListState& s = state_of(l);
         s.heapN = std::min<UINT>(n, 2);
@@ -3385,7 +3382,6 @@ bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y
                  const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box);
 void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
                                       const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
-    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (!ownCalls && opts.census && dst && src && dst->pResource && src->pResource) {
         Room rs, rd;
@@ -4019,7 +4015,7 @@ void first_doubled(const char* what, UINT instances) {
             what, instances, 2 * instances);
 }
 void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
-    if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's command)
+    if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's draw)
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, i);
@@ -4043,7 +4039,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     return hand_back_after(l, s);
 }
 void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv, UINT sinst) {
-    if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's command)
+    if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's draw)
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
     ID3D12PipelineState* twin = before_draw(l, s, i);
@@ -4118,7 +4114,6 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
 }
 
 void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Resource* src) {
-    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (ownCalls) return copyResourceOriginal(l, dst, src);
     Room ra, rb;
@@ -4374,7 +4369,6 @@ void freshness_barriers(const D3D12_RESOURCE_BARRIER* b, UINT n) {
     }
 }
 void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
-    if (!ownCalls) aa_fire(l, false);  // (focus_aa armed for this list: before the game's command)
     HookClock clock(kHookLists);
     if (ownCalls || !b || !n) return barrierOriginal(l, n, b);
     flush_writes(state_of(l));  // (the draws before it wrote first: a write window it closes saw them)
@@ -5446,16 +5440,35 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     return handed;
 }
 
-// An armed eye run at this command of the game's (before it): `draw` a draw (the first-draw trigger waits for one).
+// An armed eye run at the game's next draw (before it), on that list: never at its barriers, heaps, root signatures,
+// dispatches or copies, which Streamline's state restore records before its evaluate call returns. Other commands
+// pass (draw false).
 void aa_fire(List* l, bool draw) {
-    if (!aa_auto()) return;
+    if (!draw || !aa_auto()) return;
     ListState& s = state_of(l);
     if (!(s.aaArm[0].on || s.aaArm[1].on) || s.renderPass || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
     for (int eye = 0; eye < 2; ++eye) {
         ListState::AaArm& m = s.aaArm[eye];
-        if (!m.on || (m.site == kAaSiteFirstDraw && !draw)) continue;
+        if (!m.on) continue;
         const ListState::AaArm armed = m;
         aa_run(l, s, eye, armed.in, armed.out, -1, armed.site);
+    }
+}
+// The list closes with an eye still armed (no draw after its trigger): declined that frame, nothing of ours runs.
+std::atomic<uint64_t> aaClosedArmed{0};
+void aa_close(List* l) {
+    if (!aa_auto()) return;
+    ListState& s = state_of(l);
+    for (int eye = 0; eye < 2; ++eye) {
+        ListState::AaArm& m = s.aaArm[eye];
+        if (!m.on) continue;
+        m.on = false;
+        aaClosedArmed.fetch_add(1, std::memory_order_relaxed);
+        if (say(kSayFocusAaNoDraw, 8))
+            logf(
+                "d3d12 multiview: focus aa: eye %d declined this frame: armed (%s) but its list closed with no draw "
+                "after it (nothing of ours runs, FSR neither)",
+                eye, kAaSiteNames[m.site]);
     }
 }
 
@@ -5469,12 +5482,15 @@ void aa_sites_log() {
         lastSeen[i] += seen[i], lastDone[i] += done[i];
         any += seen[i];
     }
+    static uint64_t lastClosed = 0;
+    const uint64_t closed = aaClosedArmed.load(std::memory_order_relaxed) - lastClosed;
+    lastClosed += closed;
     const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     logf(
         "d3d12 multiview: focus aa: last second trigger sites (seen / done): %s %llu / %llu, %s %llu / %llu, %s %llu / "
-        "%llu%s",
+        "%llu; armed but no draw before the list closed %llu%s",
         kAaSiteNames[0], u(seen[0]), u(done[0]), kAaSiteNames[1], u(seen[1]), u(done[1]), kAaSiteNames[2], u(seen[2]),
-        u(done[2]), any ? "" : "; NO trigger site seen (the focus views keep the drawn scene)");
+        u(done[2]), u(closed), any || closed ? "" : "; NO trigger site seen (the focus views keep the drawn scene)");
 }
 
 int aa_arm(const FocusAaInputs& in) {
@@ -7690,7 +7706,7 @@ bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out) {
 }
 
 HRESULT STDMETHODCALLTYPE closeHook(List* l) {
-    if (!ownCalls) aa_fire(l, true);  // (an eye still armed: run before the list closes)
+    if (!ownCalls) aa_close(l);  // (an eye still armed with no draw after its trigger: declined, never run here)
     HookClock clock(kHookLists);
     if (!ownCalls) {
         ListState& s = state_of(l);

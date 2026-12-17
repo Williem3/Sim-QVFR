@@ -666,7 +666,9 @@ typedef struct SqvfrD3D12MultiView {
     int32_t (*list_state)(void* list, void* resource, uint32_t subresource, int32_t* state);
     /* Appended to ABI 1 (2026-12-17), with SQVFR_FOCUS_AA_AUTO: the game's upscaler call for `in->eye` just recorded on
      * `in->list` (call it from your observer after that call returned, on the thread recording the list): the core
-     * runs focus_aa at the next command the game records on that list (outside the upscaler's call), its result into
+     * runs focus_aa before the next draw the game records on that list (never at its barriers, heap or root signature
+     * changes, dispatches or copies, which a wrapper such as Streamline records before its own call returns; a list
+     * that closes with no draw after it: declined that frame, logged), its result into
      * slice 1 of `in->gameOutput` when that is a room texture, else of the room texture the colour input came from.
      * Once per eye and list; the jitter is the core's own. 1 armed, 0 not. */
     int32_t (*focus_aa_after_upscaler)(const SqvfrFocusAaInputs* in);

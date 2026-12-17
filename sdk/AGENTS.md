@@ -473,9 +473,14 @@ pass and switches them in. What each side does:
   texture to hand back into, the result goes into slice 1 of the room texture the colour input came from (the scene
   colour, which the final pass reads with the post chain off). A mod that sees the game's upscaler call (an observer
   on its upscaler) calls `focus_aa_after_upscaler(&in)` (appended 2026-12-17) after that call returned: the core
-  runs `focus_aa` at the next command the game records on that list, outside the call. Each eye runs once per list.
+  runs `focus_aa` before the next draw the game records on that list, never at a barrier, heap or root signature
+  change, dispatch or copy (a wrapper such as Streamline records those for its state restore before its own call
+  returns, and doesn't draw). A list that closes with no draw after the trigger: that eye is declined that frame
+  (`focus aa: eye E declined this frame: armed (...) but its list closed with no draw after it ...`), nothing of
+  ours runs. Each eye runs once per list.
   Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the
-  game's output copy into a room N / N, the first draw after its inputs' copies N / N[; NO trigger site seen ...]`.
+  game's output copy into a room N / N, the first draw after its inputs' copies N / N; armed but no draw before the
+  list closed N[; NO trigger site seen ...]`.
   The jitter: the core finds, in each stereo vertex shader, the projection SV_Position is drawn with (and, where the
   shader has one, another output that shares every matrix but the last); once a frame its dispatch copies those rows
   out of the game's constant buffer (a root CBV, by GPU address) into a readback buffer of its own and reads them three
