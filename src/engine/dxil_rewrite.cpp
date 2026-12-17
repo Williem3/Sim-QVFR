@@ -953,16 +953,29 @@ void find_mask_sites(const Module& m, const Entry& e, const Body& body, const Fn
             skip("a screen-space read through a fixed binding (not an index from a constant buffer)");
             continue;
         }
-        // The index: a constant-buffer value, through the range's base added and a clamp (select) of DXC's.
+        long long count = 0;
+        if (!range_binding(m, e, 0, h->range, s.read.srvSpace, s.read.srvLower, count) || count == 1) {
+            skip("a screen-space read whose range isn't a bindless one");
+            continue;
+        }
+        // The index: a constant-buffer value, with only the range's own first register added (once) and DXC's clamp
+        // (select of the value or 0 by a compare of it); any other arithmetic leaves the read the game's.
         std::string v = h->index;
-        bool found = false;
+        bool found = false, based = false;
         for (int depth = 0; depth < 8 && !found; ++depth) {
             const auto d = fn.inst(v);
             if (!d) break;
-            if (d->op == "add" && d->args.size() == 2 && (is_literal(d->args[0]) || is_literal(d->args[1]))) {
+            if (d->op == "add" && d->args.size() == 2 && !based &&
+                ((is_literal(d->args[1]) && std::atoll(d->args[1].c_str()) == s.read.srvLower) ||
+                 (is_literal(d->args[0]) && std::atoll(d->args[0].c_str()) == s.read.srvLower))) {
                 v = is_literal(d->args[1]) ? d->args[0] : d->args[1];
-            } else if (d->op == "select" && d->args.size() == 3 && is_literal(d->args[1]) != is_literal(d->args[2])) {
-                v = is_literal(d->args[2]) ? d->args[1] : d->args[2];
+                based = true;
+            } else if (d->op == "select" && d->args.size() == 3 && !is_literal(d->args[1]) && d->args[2] == "0") {
+                const auto cmp = fn.inst(d->args[0]);  // (DXC's clamp: a compare of the value itself)
+                if (!cmp || cmp->op != "icmp" ||
+                    std::find(cmp->args.begin(), cmp->args.end(), d->args[1]) == cmp->args.end())
+                    break;
+                v = d->args[1];
             } else if (d->op == "extractvalue" && d->args.size() == 2) {
                 const auto load = fn.inst(d->args[0]);
                 if (!load || load->fn != "dx.op.cbufferLoadLegacy.i32" || load->args.size() != 3 ||
@@ -979,13 +992,8 @@ void find_mask_sites(const Module& m, const Entry& e, const Body& body, const Fn
                 break;
             }
         }
-        if (!found) {
-            skip("a screen-space read whose index isn't a constant-buffer value");
-            continue;
-        }
-        long long count = 0;
-        if (!range_binding(m, e, 0, h->range, s.read.srvSpace, s.read.srvLower, count) || count == 1) {
-            skip("a screen-space read whose range isn't a bindless one");
+        if (!found || (!based && s.read.srvLower != 0)) {
+            skip("a screen-space read whose index isn't a constant-buffer value plus its range's first register");
             continue;
         }
         s.read.slot = mask_slot(s.read.reg, s.read.comp);
@@ -1029,6 +1037,18 @@ struct TexcoordReads {
     };
     std::vector<Read> reads;                 // at eye-atlas UV
     std::vector<uint32_t> mapped, unmapped;  // fixed SRV bindings (space << 16 | register) read there, and elsewhere
+    int bindlessUv = 0;                      // reads at eye-atlas UV through a bindless handle (never remade)
+    // Why the producer's reads can't all be mapped (empty: they can): a binding also read at another coordinate or
+    // with a texel offset (its slice 1 would be read at the eye's place), a bindless read at eye-atlas UV.
+    std::string conflict() const {
+        std::string why;
+        for (const uint32_t b : mapped)
+            if (std::find(unmapped.begin(), unmapped.end(), b) != unmapped.end())
+                why += (why.empty() ? "t" : ", t") + std::to_string(b & 0xffff) + " space" + std::to_string(b >> 16) +
+                       " read at the eye-atlas UV and also elsewhere (another coordinate, a Load, a texel offset)";
+        if (bindlessUv) why += std::string(why.empty() ? "" : "; ") + "a bindless read at the eye-atlas UV";
+        return why;
+    }
 };
 bool tc_affine(const Fn& fn, const TexcoordReads& t, const std::string& v, std::pair<int, int>& at) {
     const auto d = fn.inst(v);
@@ -1082,9 +1102,13 @@ TexcoordReads texcoord_reads(const Module& m, const Entry& e, const Body& body, 
         const auto h = handle_of(fn, last_word_of(c->args[1]));
         if (!h) continue;
         std::pair<int, int> a{-1, -1}, b{-1, -1};
-        const bool uv = sample && c->args.size() > 5 && tc_affine(fn, t, last_word_of(c->args[3]), a) &&
+        auto noOffset = [&](size_t k) {
+            const std::string w = c->args.size() > k ? last_word_of(c->args[k]) : "0";
+            return w == "0" || w == "undef";
+        };
+        const bool uv = sample && c->args.size() > 9 && tc_affine(fn, t, last_word_of(c->args[3]), a) &&
                         tc_affine(fn, t, last_word_of(c->args[4]), b) && a.first == b.first && a.second == 0 &&
-                        b.second == 1;
+                        b.second == 1 && noOffset(7) && noOffset(8);
         uint32_t binding = 0;
         const bool fixed = bindingOf(*h, binding);
         if (uv) {
@@ -1097,6 +1121,7 @@ TexcoordReads texcoord_reads(const Module& m, const Entry& e, const Body& body, 
             t.reads.push_back(r);
             if (fixed && std::find(t.mapped.begin(), t.mapped.end(), binding) == t.mapped.end())
                 t.mapped.push_back(binding);
+            if (!fixed) ++t.bindlessUv;
         } else if (fixed && std::find(t.unmapped.begin(), t.unmapped.end(), binding) == t.unmapped.end()) {
             t.unmapped.push_back(binding);
         }
@@ -2372,6 +2397,11 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (o.maskProducer && rangeHandles) {
             tcr = texcoord_reads(m, e, body, fn);
             producer = producer_shape_of(m, e, fn, tcr).found;
+            if (producer && !tcr.conflict().empty()) {  // (found, but not every read can go to slice 1: none mapped)
+                r.producerWhy = tcr.conflict();
+                r.notes += "a mask producer not mapped: " + r.producerWhy + "; ";
+                producer = false;
+            }
         }
         if ((o.screenMasks || o.maskProducer) && !rangeHandles)
             r.notes += "screen masks: shader model 6.6 handles not traced: no mask rule; ";
@@ -2771,6 +2801,7 @@ Result rewrite(const uint8_t* data, size_t size, const Options& o) {
     r.producer = edit.producer;
     r.producerMapped = edit.producerMapped;
     r.producerUnmapped = edit.producerUnmapped;
+    r.producerWhy = edit.producerWhy;
     if (!edit.error.empty()) {
         r.error = edit.error;
         logd("dxil rewrite: %s refused: %s", r.stage.c_str(), r.error.c_str());

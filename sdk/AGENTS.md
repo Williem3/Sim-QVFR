@@ -596,13 +596,20 @@ pass and switches them in. What each side does:
   - **resolves** each index: its value copied on the GPU at a draw that reads it (a root CBV; never a Map of the game's
     memory), read back 3 frames later, the heap slot it indexes looked up in the views recorded. A slot is resolved
     only when the index names a room texture the producer twin wrote in the last two frames, the same one two reads in
-    a row; otherwise that mask stays the eye's.
+    a row; otherwise that mask stays the eye's. Each read also compares its own index with the value its slot was
+    resolved for, so a second pass reading the same register with another index (a mirror, another view) keeps its
+    own mask, per draw; a draw in another heap than the one the value was looked up in reads none; a game write over
+    the descriptor a resolved index names (a texture made again at that index) turns the masks off at once until it
+    is read back again; every texture our tables name is held (a reference) until no table can name it.
   Log lines to search for: `screen masks: ON` / `OFF` (at start), `screen masks: root signature ...` (the table
   appended or not), `screen masks: heap of N descriptors: ...` (the tables in the tail), `screen masks: pipeline P's
   stereo|per-eye twin reads the index at cb spaceS bR register N.c -> slot K` and `... is a mask producer: its reads
   at eye-atlas UV mapped (...)`, `screen masks: pipeline P, a mask producer, made again into the left|right eye's
   focus view`, one `screen masks: the index at ... (slot K) <decision>` line each time an index's decision changes
   (resolved, not read back yet, not a room texture, not written by the producer, another texture than before, ...),
+  `screen masks: the descriptor slot K's index names was written again by the game: ...`, `screen masks:
+  pipeline P's per-eye twin: a mask producer kept eye only (<why>)` (its reads can't all go to slice 1: a binding also
+  read elsewhere, with a texel offset or by Load, or a bindless read at the eye-atlas UV; it is then doubled as before),
   and `screen masks: per second: producer draws N (eye only N), index copies N, reads back N, table descriptors
   written N, our CPU T ms; slots resolved R of K known`. ACE's mod sets it from `[experiment] focus_screen_masks=1`.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a

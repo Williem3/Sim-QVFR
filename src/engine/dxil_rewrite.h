@@ -136,6 +136,7 @@ struct Result {
     // ... the fixed SRV bindings (space << 16 | register) it read at eye-atlas UV (mapped: the caller binds their slice
     // 1) and at any other coordinate (not mapped: they must stay slice 0's)
     std::vector<uint32_t> producerMapped, producerUnmapped;
+    std::string producerWhy;  // a producer found but its reads not mapped: why (its twin stays a plain per-eye one)
 };
 
 // The pure text step: a disassembly (as Disassemble returns it) edited by `options.transform`. Empty `error` on success;
@@ -149,6 +150,7 @@ struct IrEdit {
     std::vector<MaskRead> maskReads;
     bool producer = false;
     std::vector<uint32_t> producerMapped, producerUnmapped;
+    std::string producerWhy;
 };
 IrEdit transform_ir(const std::string& ir, const Options& options, const std::string& linkedVsIr = {});
 

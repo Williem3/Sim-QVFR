@@ -3181,6 +3181,82 @@ void screen_mask_checks() {
           "where the index is); not where SV_Position isn't the coordinate");
 }
 
+// The rules' refusals and conversions: a producer whose depth is also read by Load, or at the eye-atlas UV with a texel
+// offset, is not mapped (its slice 1 would be read at the eye's place); a mask read by Sample and SampleCmp is rewritten
+// (as SampleLevel / SampleCmpLevelZero), validated; an index with another constant added is left the game's.
+void screen_mask_refusal_checks() {
+    const auto vs = compile(kFullScreenVs, L"vs_6_5", true, L"main");
+    dxil::Options o;
+    o.transform = dxil::Transform::kPerEyeToPair;
+    o.focusFromFlag = o.arrayIndex = o.viewOutput = true;
+    const dxil::Result v = dxil::rewrite(vs.data(), vs.size(), o);
+    dxil::Options po = o;
+    po.transform = dxil::Transform::kPixelFocusToEye;
+    po.firstFocusViewport = 1;
+    po.linkedVs = v.container.data();
+    po.linkedVsSize = v.container.size();
+    po.maskProducer = true;
+    auto producer = [&](const char* from, size_t n, const char* to) {
+        std::string src = kProducerPs;
+        src.replace(src.find(from), n, to);
+        const auto ps = compile(src.c_str(), L"ps_6_5", true, L"main");
+        return dxil::rewrite(ps.data(), ps.size(), po);
+    };
+    const dxil::Result load = producer("return float2(world.x < edge.x ? 1 : 0, c);", 43,
+                                       "return float2(world.x < edge.x ? 1 : 0, c + depthTex.Load(int3(3, 4, 0)));");
+    const dxil::Result offset =
+        producer("depthTex.SampleLevel(samPoint, uv, 0)", 37, "depthTex.SampleLevel(samPoint, uv, 0, int2(1, 0))");
+    // (the offset read isn't at the eye-atlas UV: no read is, so the pass isn't a producer at all, nothing mapped)
+    const bool refusedOk = load.error.empty() && !load.producer && !load.producerWhy.empty() && offset.error.empty() &&
+                           !offset.producer && offset.producerMapped.empty() && !offset.changed;
+    std::printf(
+        "dxil gate screen masks producer refusals: depth also by Load producer=%d (%s); at uv with a texel offset "
+        "producer=%d changed=%d (not a producer: no read at the plain eye-atlas UV) -> %s\n",
+        load.producer ? 1 : 0, load.producerWhy.c_str(), offset.producer ? 1 : 0, offset.changed ? 1 : 0,
+        refusedOk ? "PASS" : "CHECK");
+    check(refusedOk, "screen masks: a producer whose depth is also read by Load or with a texel offset is not mapped");
+    // Sample and SampleCmp reads of a mask: rewritten, validated.
+    dxil::Options mo;
+    mo.transform = dxil::Transform::kPixelFocusToEye;
+    mo.firstFocusViewport = 2;
+    mo.screenMasks = true;
+    auto material = [&](const char* from, size_t n, const char* to) {
+        std::string src = kMaskReadPs;
+        src.replace(src.find(from), n, to);
+        const auto ps = compile(src.c_str(), L"ps_6_5", true, L"main");
+        return dxil::rewrite(ps.data(), ps.size(), mo);
+    };
+    const dxil::Result sample = material("SampleLevel(s, pos.xy / screen.xy, 0)", 37, "Sample(s, pos.xy / screen.xy)");
+    std::string cmpSrc = kMaskReadPs;
+    cmpSrc.replace(cmpSrc.find("SamplerState s : register(s0);"), 30, "SamplerComparisonState s : register(s0);");
+    cmpSrc.replace(cmpSrc.find("SampleLevel(s, pos.xy / screen.xy, 0).x"), 39,
+                   "SampleCmpLevelZero(s, pos.xy / screen.xy, 0.5)");
+    const auto cps = compile(cmpSrc.c_str(), L"ps_6_5", true, L"main");
+    const dxil::Result cmp = dxil::rewrite(cps.data(), cps.size(), mo);
+    std::string cmp2Src = cmpSrc;
+    cmp2Src.replace(cmp2Src.find("SampleCmpLevelZero(s, pos.xy / screen.xy, 0.5)"), 46,
+                    "SampleCmp(s, pos.xy / screen.xy, 0.5)");
+    const auto c2 = compile(cmp2Src.c_str(), L"ps_6_5", true, L"main");
+    const dxil::Result cmp2 = dxil::rewrite(c2.data(), c2.size(), mo);
+    const dxil::Result added =
+        material("bindless[NonUniformResourceIndex(idx.y)]", 40, "bindless[NonUniformResourceIndex(idx.y + 3)]");
+    const bool convOk = sample.validated && sample.maskReads.size() == 1 && cmp.validated &&
+                        cmp.maskReads.size() == 1 && cmp2.validated && cmp2.maskReads.size() == 1;
+    std::printf(
+        "dxil gate screen masks conversions: Sample validated=%d reads=%zu, SampleCmpLevelZero validated=%d reads=%zu, "
+        "SampleCmp validated=%d reads=%zu (%s%s%s) -> %s\n",
+        sample.validated ? 1 : 0, sample.maskReads.size(), cmp.validated ? 1 : 0, cmp.maskReads.size(),
+        cmp2.validated ? 1 : 0, cmp2.maskReads.size(), sample.error.c_str(), cmp.error.c_str(), cmp2.error.c_str(),
+        convOk ? "PASS" : "CHECK");
+    std::printf(
+        "dxil gate screen masks index control: the index plus 3 (not its range's first register), reads=%zu -> FAIL as "
+        "it must\n",
+        added.maskReads.size());
+    check(convOk && added.error.empty() && added.maskReads.empty(),
+          "screen masks: Sample and SampleCmp mask reads rewritten and validated; an index with another constant added "
+          "is left the game's");
+}
+
 // --mask-ir <disassembly text> producer|material: the rules on a game's own disassembly (local only).
 int mask_ir(const char* path, const std::string& kind) {
     std::ifstream f(path, std::ios::binary);
@@ -3702,6 +3778,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     projection_checks();
     velocity_checks();
     screen_mask_checks();
+    screen_mask_refusal_checks();
     camera_motion_checks();
     {  // an entry point not called main (games compile with their own names, e.g. VS)
         std::string source = kStereoVs;

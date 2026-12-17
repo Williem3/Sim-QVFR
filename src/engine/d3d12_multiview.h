@@ -474,6 +474,7 @@ struct TwinShaders {
     std::vector<dxil::MaskRead> maskReads;
     bool producer = false;
     std::vector<uint32_t> producerMapped, producerUnmapped;
+    std::string producerWhy;  // a producer found but not mapped: why (its per-eye twin stays a plain one)
 };
 // perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).
 // screenMasks: the pixel shader's focus screen masks rules too (dxil screenMasks; a per-eye one maskProducer too), what
