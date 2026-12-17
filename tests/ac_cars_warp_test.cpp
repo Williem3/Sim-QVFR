@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,7 @@
 #include "engine/upscale_service.h"
 #include "engine/vectors_service.h"
 #include "games/ac/game.h"
+#include "games/ac/mod_upscale_measure.h"
 #include "layer/views4_internal.h"
 #include "log.h"
 #include "mod_api/host_services.h"
@@ -480,11 +482,29 @@ void keep(ID3D11DeviceContext* context, ID3D11Texture2D* src, ComPtr<ID3D11Textu
     }
     context->CopyResource(dst.Get(), src);
 }
+// 0.9.15: which view's inputs are kept (the eye drawn last: the game's depth then still holds its samples), the jitter
+// handed, the focus view 2's colour and depth (the mask hole's check).
+int keepView = 0;
+uint64_t eyeEvals = 0, eyeEvalsJittered = 0;
+bool keepFocus = false;
+ComPtr<ID3D11Texture2D> focusColour, focusDepth;
+unsigned focusW = 0, focusH = 0;
 bool fake_evaluate(ID3D11DeviceContext* context, const up::testing::Eval& e) {
     ++evaluations;
-    if (keepVectors && e.view == 0) {
+    if (e.view <= 1) {
+        ++eyeEvals;
+        eyeEvalsJittered += e.jitterX != 0 || e.jitterY != 0 ? 1 : 0;
+    }
+    if (keepVectors && e.view == keepView) {
         keep(context, e.vectors, upVectors);
         keep(context, e.depth, upDepth);
+    }
+    if (keepFocus && e.view == 2) {
+        ComPtr<ID3D11Texture2D> c;
+        if (e.colour && SUCCEEDED(e.colour->QueryInterface(IID_PPV_ARGS(&c)))) keep(context, c.Get(), focusColour);
+        keep(context, e.depth, focusDepth);
+        focusW = e.width;
+        focusH = e.height;
     }
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
@@ -610,6 +630,352 @@ simqvfr::DlssSettings settings(bool on, int focusScale) {
     return s;
 }
 
+// ---- 0.9.15: the flicker's keys on the real mod (Part B) ----
+
+// The game's multisampled depth (its four samples) read back: R32G32B32A32 at W x H.
+std::vector<float> read_samples(Gpu& gpu, ID3D11Texture2D* depth, UINT w, UINT h) {
+    static const char kPs[] = R"(
+Texture2DMS<float> d : register(t0);
+float4 VS(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
+}
+float4 PS(float4 p : SV_Position) : SV_Target {
+    int2 q = int2(p.xy);
+    return float4(d.Load(q, 0), d.Load(q, 1), d.Load(q, 2), d.Load(q, 3));
+})";
+    std::vector<float> out;
+    ComPtr<ID3DBlob> vs, ps;
+    if (FAILED(D3DCompile(kPs, sizeof(kPs) - 1, "samples", nullptr, nullptr, "VS", "vs_5_0", 0, 0, &vs, nullptr)) ||
+        FAILED(D3DCompile(kPs, sizeof(kPs) - 1, "samples", nullptr, nullptr, "PS", "ps_5_0", 0, 0, &ps, nullptr)))
+        return out;
+    ComPtr<ID3D11VertexShader> v;
+    ComPtr<ID3D11PixelShader> f;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11Texture2D> t;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    if (FAILED(gpu.d->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &v)) ||
+        FAILED(gpu.d->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &f)) ||
+        FAILED(gpu.d->CreateShaderResourceView(depth, &sd, &srv)) ||
+        !gpu.texture(w, h, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, D3D11_BIND_RENDER_TARGET, t) ||
+        FAILED(gpu.d->CreateRenderTargetView(t.Get(), nullptr, &rtv)))
+        return out;
+    ID3D11DeviceContext* c = gpu.c;
+    ID3D11RenderTargetView* r = rtv.Get();
+    c->OMSetRenderTargets(1, &r, nullptr);
+    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
+    c->RSSetViewports(1, &vp);
+    c->IASetInputLayout(nullptr);
+    c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c->VSSetShader(v.Get(), nullptr, 0);
+    c->PSSetShader(f.Get(), nullptr, 0);
+    ID3D11ShaderResourceView* s = srv.Get();
+    c->PSSetShaderResources(0, 1, &s);
+    c->Draw(3, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    c->PSSetShaderResources(0, 1, &none);
+    c->OMSetRenderTargets(0, nullptr, nullptr);
+    UINT rw = 0, rh = 0;
+    return gpu.read<float>(t.Get(), 4, rw, rh);
+}
+
+// The GPU measure against its CPU reference on the same synthetic pictures (a beige line the input doesn't have).
+void measure_parity(Gpu& gpu) {
+    const int w = 96, h = 64;
+    std::vector<float> in(static_cast<size_t>(w) * h * 4), out;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float* q = &in[(static_cast<size_t>(y) * w + x) * 4];
+            q[0] = q[1] = q[2] = y < 40 ? 18.0f : 6.0f;
+            q[3] = 1;
+        }
+    out = in;
+    for (int x = 10; x <= 80; ++x) {
+        float* q = &out[(static_cast<size_t>(30) * w + x) * 4];
+        const float k = 18.0f / (0.2126f * 1.2f + 0.7152f * 1.0f + 0.0722f * 0.55f);
+        q[0] = 1.2f * k, q[1] = 1.0f * k, q[2] = 0.55f * k;
+    }
+    acmod::UmGeometry g;
+    g.w = g.inW = w;
+    g.h = g.inH = h;
+    g.focus[0] = 32, g.focus[1] = 16, g.focus[2] = 32, g.focus[3] = 24;
+    const auto make = [&](const std::vector<float>& px, ComPtr<ID3D11Texture2D>& t,
+                          ComPtr<ID3D11ShaderResourceView>& v) {
+        const D3D11_TEXTURE2D_DESC td = {
+            static_cast<UINT>(w), static_cast<UINT>(h),       1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0},
+            D3D11_USAGE_DEFAULT,  D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA init = {px.data(), static_cast<UINT>(w * 16), 0};
+        return SUCCEEDED(gpu.d->CreateTexture2D(&td, &init, &t)) &&
+               SUCCEEDED(gpu.d->CreateShaderResourceView(t.Get(), nullptr, &v));
+    };
+    ComPtr<ID3D11Texture2D> ti, to, tv;
+    ComPtr<ID3D11ShaderResourceView> vi, vo, vv;
+    {  // still vectors (the flash's place the frame before: the same pixel)
+        const std::vector<float> zero(static_cast<size_t>(w) * h * 2, 0.0f);
+        const D3D11_TEXTURE2D_DESC td = {
+            static_cast<UINT>(w), static_cast<UINT>(h),       1, 1, DXGI_FORMAT_R32G32_FLOAT, {1, 0},
+            D3D11_USAGE_DEFAULT,  D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA init = {zero.data(), static_cast<UINT>(w * 8), 0};
+        gpu.d->CreateTexture2D(&td, &init, &tv);
+        if (tv) gpu.d->CreateShaderResourceView(tv.Get(), nullptr, &vv);
+    }
+    acmod::UpMeasureDraw m;
+    acmod::UmFrame gpuF, gpuClean;
+    bool ok = make(in, ti, vi) && make(out, to, vo) && m.tools(gpu.d);
+    const int32_t org[2] = {0, 0}, rect[4] = {0, 0, w, h};
+    if (ok) {
+        for (int i = 0; i < 40; ++i) m.level(gpu.c, vi.Get(), rect);  // (the level settles at the input's)
+        ID3D11Buffer* a = m.measure(gpu.c, 0, vi.Get(), vi.Get(), g, org, vv.Get(), nullptr, org, 1.0f);
+        ID3D11Buffer* b = m.measure(gpu.c, 0, vo.Get(), vi.Get(), g, org, vv.Get(), nullptr, org, 1.0f);
+        ok = a && b && acmod::UpMeasureDraw::read(gpu.c, a, gpuClean, true) &&
+             acmod::UpMeasureDraw::read(gpu.c, b, gpuF, true);
+        if (a) a->Release();
+        if (b) b->Release();
+    }
+    const acmod::UmFrame ref =
+        acmod::um_measure_ref(out, in, g, gpuF.level > 0 ? gpuF.level : 18.0f, nullptr, nullptr, nullptr, nullptr);
+    char what[600];
+    std::snprintf(what, sizeof(what),
+                  "ac_cars_warp gate measure: the GPU's foreign_chroma %u (the reference %u), foreign_luma %u (%u), "
+                  "overshoot15 %u (%u), lines_h %u (%u), the edge zone's %u (%u), flashes %u (the frame before clean: "
+                  "every one); the clean frame %u; the level %.2f -> %s",
+                  gpuF.total(acmod::kUmFcS), ref.total(acmod::kUmFcS), gpuF.total(acmod::kUmFlS),
+                  ref.total(acmod::kUmFlS), gpuF.total(acmod::kUmO1), ref.total(acmod::kUmO1),
+                  gpuF.total(acmod::kUmHTiles), ref.total(acmod::kUmHTiles), gpuF.c[acmod::kUmZEdge][acmod::kUmFcS],
+                  ref.c[acmod::kUmZEdge][acmod::kUmFcS], gpuF.total(acmod::kUmFlash), gpuClean.total(acmod::kUmFcS),
+                  gpuF.level,
+                  ok && gpuF.total(acmod::kUmFcS) == ref.total(acmod::kUmFcS) && ref.total(acmod::kUmFcS) == 71 &&
+                          gpuF.total(acmod::kUmFlS) == 0 && gpuF.total(acmod::kUmO1) == 0 &&
+                          gpuF.total(acmod::kUmHTiles) == ref.total(acmod::kUmHTiles) &&
+                          gpuF.c[acmod::kUmZEdge][acmod::kUmFcS] == ref.c[acmod::kUmZEdge][acmod::kUmFcS] &&
+                          gpuF.total(acmod::kUmFlash) == 71 && gpuClean.total(acmod::kUmFcS) == 0
+                      ? "PASS"
+                      : "CHECK");
+    check(std::string(what).find("-> PASS") != std::string::npos, what);
+}
+
+std::string line_from(const std::string& s, const char* t) {
+    const size_t at = s.find(t);
+    return at == std::string::npos ? std::string() : s.substr(at, s.find('\n', at) - at);
+}
+
+template <class Adapter, class FrameFn>
+void part_b(Adapter* a, const SqvfrHost&, ID3D11Device* device, ID3D11DeviceContext*, Gpu& gpu, FrameFn& frame,
+            int& sceneFrame, bool& viewsMoved, UINT W, UINT H, const std::wstring& ini) {
+    char what[900];
+    measure_parity(gpu);
+    const auto session = [&](const std::vector<std::pair<const wchar_t*, const wchar_t*>>& keys, int frames,
+                             const std::function<void(Game&, int)>& each) {
+        for (const auto& kv : keys) WritePrivateProfileStringW(L"mod_ac", kv.first, kv.second, ini.c_str());
+        a->views_offered(W, H);
+        a->d3d11_session(device);
+        Game gm;
+        gm.g = &gpu;
+        gm.W = W;
+        gm.H = H;
+        gm.make();
+        for (int f = 0; f < frames; ++f) {
+            frame(gm);
+            if (each) each(gm, f);
+        }
+        a->session_destroyed();
+        for (const auto& kv : keys)  // (the test's own keys put back: ac_upscale 1)
+            WritePrivateProfileStringW(L"mod_ac", kv.first, std::wstring(kv.first) == L"ac_upscale" ? L"1" : nullptr,
+                                       ini.c_str());
+    };
+    // ac_upscale_jitter=0: the located FOV untouched every frame while the eyes are still evaluated, with jitter 0, 0.
+    {
+        const size_t at = log_text().size();
+        uint64_t moved = 0, seen = 0;
+        const uint64_t e0 = eyeEvals, j0 = eyeEvalsJittered;
+        session({{L"ac_upscale_jitter", L"0"}}, 160, [&](Game&, int f) {
+            if (f < 20) return;
+            ++seen;
+            moved += viewsMoved ? 1 : 0;
+        });
+        const std::string log = log_text().substr(at);
+        std::snprintf(
+            what, sizeof(what),
+            "ac_upscale_jitter=0: the views moved in %llu of %llu frames; the eyes evaluated %llu times, %llu "
+            "with a jitter; its line: %s",
+            static_cast<unsigned long long>(moved), static_cast<unsigned long long>(seen),
+            static_cast<unsigned long long>(eyeEvals - e0), static_cast<unsigned long long>(eyeEvalsJittered - j0),
+            line_from(log, "ac upscale: variants").substr(0, 300).c_str());
+        check(moved == 0 && seen > 100 && eyeEvals - e0 > 100 && eyeEvalsJittered == j0 &&
+                  log.find("jitter OFF (ac_upscale_jitter 0") != std::string::npos,
+              what);
+    }
+    // ac_jitter_always=1 with the upscaler off: the views jittered, nothing evaluated.
+    {
+        const size_t at = log_text().size();
+        uint64_t moved = 0, seen = 0;
+        const uint64_t e0 = evaluations;
+        session({{L"ac_upscale", L"0"}, {L"ac_jitter_always", L"1"}}, 120, [&](Game&, int f) {
+            if (f < 10) return;
+            ++seen;
+            moved += viewsMoved ? 1 : 0;
+        });
+        const std::string log = log_text().substr(at);
+        std::snprintf(what, sizeof(what),
+                      "ac_jitter_always=1, ac_upscale=0: the views moved in %llu of %llu frames, %llu evaluations; its "
+                      "line: %s",
+                      static_cast<unsigned long long>(moved), static_cast<unsigned long long>(seen),
+                      static_cast<unsigned long long>(evaluations - e0),
+                      line_from(log, "ac jitter: always").substr(0, 200).c_str());
+        check(moved >= seen - seen / 16 && seen > 100 && evaluations == e0 &&
+                  log.find("ac jitter: always (ac_jitter_always 1") != std::string::npos,
+              what);
+    }
+    // ac_upscale_depth=2 (the measure on): the depth handed is the nearest of a 3x3 of each pixel's samples, and the
+    // vectors come from it: pixels of the 1-pixel ring around a car (sample 0 the wall, the dilated depth the car's) move
+    // with the car. The control: the default session (sample 0) leaves that ring at rest.
+    const auto ring = [&](Game& gm, uint64_t& ringN, uint64_t& ringMoving, uint64_t& equal, uint64_t& judged,
+                          int mode) {
+        const std::vector<float> smp = read_samples(gpu, gm.depth.Get(), W, H);
+        UINT vw = 0, vh = 0, dw = 0, dh = 0;
+        const std::vector<uint16_t> mv =
+            upVectors ? gpu.read<uint16_t>(upVectors.Get(), 2, vw, vh) : std::vector<uint16_t>();
+        const std::vector<float> dv = upDepth ? gpu.read<float>(upDepth.Get(), 1, dw, dh) : std::vector<float>();
+        if (smp.size() != static_cast<size_t>(W) * H * 4 || vw != W || vh != H || dw < W || dh < H) return;
+        const auto near4 = [&](int x, int y) {
+            const float* s4 = &smp[(static_cast<size_t>(y) * W + x) * 4];
+            return std::min(std::min(s4[0], s4[1]), std::min(s4[2], s4[3]));
+        };
+        for (UINT y = 1; y + 1 < H; ++y)
+            for (UINT x = 1; x + 1 < W; ++x) {
+                float d = near4(static_cast<int>(x), static_cast<int>(y));
+                for (int oy = -1; oy <= 1; ++oy)
+                    for (int ox = -1; ox <= 1; ++ox)
+                        d = std::min(d, near4(static_cast<int>(x) + ox, static_cast<int>(y) + oy));
+                const float s0 = smp[(static_cast<size_t>(y) * W + x) * 4];
+                const float handed = dv[static_cast<size_t>(y) * dw + x];
+                ++judged;
+                equal += (mode == 2 ? handed == d : handed == s0) ? 1 : 0;
+                // the ring: sample 0 far (the wall or the ground beyond 30 m), the dilated depth a car's (within 15 m)
+                const double a = kFar / (static_cast<double>(kFar) - kNear),
+                             b = -static_cast<double>(kNear) * kFar / (kFar - kNear);
+                const double distS0 = b / (s0 - a), distD = b / (d - a);
+                if (distS0 > 30 && distD < 15) {
+                    ++ringN;
+                    const size_t i = static_cast<size_t>(y) * W + x;
+                    ringMoving += std::hypot(half_to_float(mv[2 * i]), half_to_float(mv[2 * i + 1])) > 0.5 ? 1 : 0;
+                }
+            }
+    };
+    for (int mode : {0, 2}) {
+        const size_t at = log_text().size();
+        uint64_t ringN = 0, ringMoving = 0, equal = 0, judged = 0;
+        std::vector<std::pair<const wchar_t*, const wchar_t*>> keys = {{L"ac_upscale_measure", L"1"}};
+        if (mode == 2) keys.push_back({L"ac_upscale_depth", L"2"});
+        keepView = 1;  // (eye 1 is drawn last: the game's depth holds its samples after the frame)
+        bool armed = false;
+        session(keys, 230, [&](Game& gm, int f) {
+            if (armed && upVectors && upDepth && travel(sceneFrame - 1) != travel(sceneFrame - 2))
+                ring(gm, ringN, ringMoving, equal, judged, mode);
+            upVectors.Reset();
+            upDepth.Reset();
+            armed = f >= 150 && f % 10 == 9;  // (the next frame's inputs kept)
+            keepVectors = armed;
+        });
+        keepVectors = false;
+        keepView = 0;
+        const std::string log = log_text().substr(at);
+        const std::string eye = line_from(log, "ac gate dlss-edges: phase=- view=eye0 "),
+                          foc = line_from(log, "ac gate dlss-edges: phase=- view=eye0_focus ");
+        std::snprintf(
+            what, sizeof(what),
+            "ac_upscale_depth=%d: the depth handed equal to %s at %llu of %llu pixels; the ring around the cars "
+            "%llu pixels, %llu moving with the car (%.0f%%) -> %s; the measure's lines: %s / %s",
+            mode, mode == 2 ? "the nearest of a 3x3 of the samples" : "sample 0",
+            static_cast<unsigned long long>(equal), static_cast<unsigned long long>(judged),
+            static_cast<unsigned long long>(ringN), static_cast<unsigned long long>(ringMoving),
+            ringN ? 100.0 * static_cast<double>(ringMoving) / static_cast<double>(ringN) : 0.0,
+            mode == 2 ? (ringMoving * 5 >= ringN && ringN > 20 ? "PASS" : "CHECK")
+                      : (ringMoving == 0 && ringN > 20 ? "FAIL as it must (sample 0: the ring at rest)" : "CHECK"),
+            eye.substr(0, 160).c_str(), foc.substr(0, 120).c_str());
+        check(judged > 0 && equal == judged && !eye.empty() && eye.find("frames=0 ") == std::string::npos &&
+                  (mode == 2 ? ringMoving * 5 >= ringN && ringN > 20 : ringMoving == 0 && ringN > 20),
+              what);
+    }
+    // The focus mask's hole in the focus view's inputs: as drawn (ac_upscale_mask_inputs=0, the control) its depth is the
+    // mask's 0 and its colour unshaded; repaired (the default) neither is left.
+    a->qvfr_set_focus_mask(
+        true,
+        [] {
+            simqvfr::FocusArea r;
+            r.radius = 0.5f;
+            return r;
+        }(),
+        4);
+    std::vector<size_t> holeAt;
+    for (int repair : {0, 1}) {
+        const size_t at = log_text().size();
+        uint64_t zeros = 0, black = 0, checked = 0;
+        keepFocus = false;
+        focusColour.Reset();
+        focusDepth.Reset();
+        session({{L"ac_upscale_mask_inputs", repair ? L"1" : L"0"}}, 200, [&](Game&, int f) { keepFocus = f == 180; });
+        keepFocus = false;
+        const std::string log = log_text().substr(at);
+        const std::string rects = line_from(log, "view 2, eye 0's focus view");
+        const size_t focusLine = log.find("view 2, eye");
+        int x0 = -1, y0 = -1;
+        if (focusLine != std::string::npos) {
+            const size_t d = log.find("depth at ", focusLine);
+            if (d != std::string::npos) sscanf_s(log.c_str() + d, "depth at %d,%d", &x0, &y0);
+        }
+        UINT dw = 0, dh = 0, cw = 0, ch = 0;
+        const std::vector<float> dv = focusDepth ? gpu.read<float>(focusDepth.Get(), 1, dw, dh) : std::vector<float>();
+        D3D11_TEXTURE2D_DESC cd = {};
+        if (focusColour) focusColour->GetDesc(&cd);
+        const std::vector<uint16_t> cv = focusColour && cd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                                             ? gpu.read<uint16_t>(focusColour.Get(), 4, cw, ch)
+                                             : std::vector<uint16_t>();
+        if (dw == focusW && dh == focusH) x0 = y0 = 0;  // (the service hands the fake its own copy at the view's size)
+        if (x0 >= 0 && !dv.empty() && focusW && focusH)
+            for (unsigned y = 0; y < focusH; ++y)
+                for (unsigned x = 0; x < focusW; ++x) {
+                    const size_t i = static_cast<size_t>(y0 + y) * dw + x0 + x;
+                    if (i >= dv.size()) continue;
+                    const bool zero = dv[i] == 0.0f;
+                    if (!repair && zero) holeAt.push_back(static_cast<size_t>(y) * focusW + x);
+                    zeros += zero ? 1 : 0;
+                }
+        float firstHole[3] = {-1, -1, -1};
+        if (!cv.empty() && cw == focusW && !holeAt.empty())
+            for (int c = 0; c < 3; ++c) firstHole[c] = half_to_float(cv[holeAt.front() * 4 + c]);
+        if (!cv.empty() && cw == focusW)
+            for (size_t i : holeAt) {
+                ++checked;
+                // (the eye's colour there: the fake upscaler's output, its grey 0.25 0.5 0.75)
+                const uint16_t* q = &cv[i * 4];
+                black += std::fabs(half_to_float(q[0]) - 0.25f) < 0.01f &&
+                                 std::fabs(half_to_float(q[1]) - 0.5f) < 0.01f &&
+                                 std::fabs(half_to_float(q[2]) - 0.75f) < 0.01f
+                             ? 1
+                             : 0;
+            }
+        std::snprintf(
+            what, sizeof(what),
+            "the mask's hole %s: the focus view's depth handed holds the mask's 0 at %llu texels (the hole "
+            "seen as drawn: %zu), its colour the eye's at %llu of %llu of them (the first %.3f %.3f %.3f; the "
+            "colour handed %s, %ux%u); %s",
+            repair ? "repaired (the default)" : "as drawn (ac_upscale_mask_inputs=0, the control)",
+            static_cast<unsigned long long>(zeros), holeAt.size(), static_cast<unsigned long long>(black),
+            static_cast<unsigned long long>(checked), firstHole[0], firstHole[1], firstHole[2],
+            cd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "FP16" : "of another format: not read", cw, ch,
+            rects.substr(0, 200).c_str());
+        if (!repair)
+            check(zeros > 50 && !cv.empty() && black * 2 < checked, what);
+        else
+            check(zeros == 0 && !holeAt.empty() && !cv.empty() && black * 20 >= checked * 19, what);
+    }
+    a->qvfr_set_focus_mask(false, simqvfr::FocusArea(), 0);
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -671,6 +1037,7 @@ int SIM_QVFR_TEST_MAIN() {
     bool fresh[4] = {};
     float located[2][4] = {};
     int sceneFrame = 0;
+    bool viewsMoved = false;
     // One frame as the layer plays it (as ac_dlss_warp_test's).
     const auto frame = [&](Game& gm) {
         XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
@@ -679,7 +1046,10 @@ int SIM_QVFR_TEST_MAIN() {
             views[v].fov = {std::atan(kEye[v][0]), std::atan(kEye[v][1]), std::atan(kEye[v][2]), std::atan(kEye[v][3])};
         }
         a->qvfr_note_views(views, 2);
+        const XrFovf before[2] = {views[0].fov, views[1].fov};
         a->qvfr_jitter_views(views, 2);
+        viewsMoved = std::memcmp(&before[0], &views[0].fov, sizeof(XrFovf)) != 0 ||
+                     std::memcmp(&before[1], &views[1].fov, sizeof(XrFovf)) != 0;
         for (int v = 0; v < 2; ++v) {
             located[v][0] = std::tan(views[v].fov.angleLeft);
             located[v][1] = std::tan(views[v].fov.angleRight);
@@ -799,6 +1169,7 @@ int SIM_QVFR_TEST_MAIN() {
     a->session_destroyed();
     const size_t logOff = log_text().size();
     WritePrivateProfileStringW(L"mod_ac", L"ac_cars", nullptr, ini.c_str());
+    part_b(a.get(), host, device.Get(), context.Get(), gpu, frame, sceneFrame, viewsMoved, W, H, ini);
 
     const std::string all = log_text();
     const std::string log = all.substr(logStart, logMain - logStart), gate = all.substr(logMain, logGate - logMain),

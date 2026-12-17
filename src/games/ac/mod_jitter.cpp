@@ -38,6 +38,16 @@ void W0::jitter_session_start() {
         jitterSamples_.clear();
     }
     jitterFrom_ = costWindow_.set() ? costWindow_.first + costWindow_.frames + kJitterAfterCost : kJitterFromDefault;
+    if (upSettings_.jitterAlways)
+        log(printf_string(
+            "ac jitter: always (ac_jitter_always 1, session %u): the views are jittered every frame while nothing is "
+            "evaluated (%s): the service's sequence where it answers for a view, else the mod's own (Halton 2, 3 of %d "
+            "phases, less 0.5, at the eye's size); the game's picture with jitter and no upscaler (a sub-pixel shimmer "
+            "is "
+            "expected; flicker beyond it, in shadows or lighting, is the jitter's)%s",
+            sessions_,
+            upSettings_.on ? "ac_upscale 1: where the service answers off, as with [dlss] on=0" : "ac_upscale 0",
+            kUpOwnPhases, jitterOn_ ? "; the jitter-follow probe (ac_jitter_probe) doesn't run" : ""));
     if (jitterOn_)
         log(printf_string("ac probe: jitter: on (ac_jitter_probe 1, session %u): scene frames %llu..%llu, the located FOV "
                           "moved by %d sub-pixel phases (Halton 2, 3, less 0.5; the clip shift 2 jx / W, -2 jy / H) and the "
@@ -56,10 +66,14 @@ void W0::jitter_session_end() {
 void W0::jitter_views(SqvfrView* views, uint32_t count) {
     if (!views || count < 2) return;
     // 0.9.11: the upscaler's jitter (the service's for views 0 and 1 at the eye's size), the same for every locate of a
-    // frame (OpenComposite locates twice); the probe stays out of it while the upscaler jitters.
+    // frame (OpenComposite locates twice); the probe stays out of it while the upscaler jitters. 0.9.15: none while the
+    // variant says so (ac_upscale_jitter 0, the eyes not evaluated, the cycle's phases): the located FOV untouched and 0, 0
+    // handed; with ac_jitter_always 1 a view the service doesn't evaluate is jittered by the mod's own sequence.
+    const bool always = upSettings_.jitterAlways;
     if (upJitterLive_.load(std::memory_order_acquire)) {
         const uint64_t frame = frame_.load(std::memory_order_acquire);
         const uint32_t w = offeredW_.load(), h = offeredH_.load();
+        const bool jitterEyes = upVarJitterEyes_.load(std::memory_order_acquire);
         std::lock_guard<std::mutex> guard(upMutex_);
         if (upLocate_.frame != frame || upLocate_.w != w || upLocate_.h != h) {
             upLocate_.frame = frame;
@@ -71,16 +85,34 @@ void W0::jitter_views(SqvfrView* views, uint32_t count) {
                 j.renderWidth = j.outputWidth = w;
                 j.renderHeight = j.outputHeight = h;
                 upLocate_.on[v] = sqvfr::upscale_jitter(host_, j);
-                upLocate_.j[v][0] = upLocate_.on[v] ? j.jitter[0] : 0.0f;
-                upLocate_.j[v][1] = upLocate_.on[v] ? j.jitter[1] : 0.0f;
+                const bool use = upLocate_.on[v] && jitterEyes;
+                upLocate_.j[v][0] = use ? j.jitter[0] : 0.0f;
+                upLocate_.j[v][1] = use ? j.jitter[1] : 0.0f;
+                upLocate_.own[v] = always && !upLocate_.on[v];
+                if (upLocate_.own[v]) up_own_jitter(frame, upLocate_.j[v][0], upLocate_.j[v][1]);
             }
         }
         for (uint32_t v = 0; v < 2; ++v) {
-            if (!upLocate_.on[v] || !w || !h) continue;
+            if (!((upLocate_.on[v] && jitterEyes) || upLocate_.own[v]) || !w || !h) continue;
             const float t[4] = {std::tan(views[v].fov[0]), std::tan(views[v].fov[1]), std::tan(views[v].fov[2]),
                                 std::tan(views[v].fov[3])};
             double moved[4];
             up_tangents(t, upLocate_.j[v][0], upLocate_.j[v][1], w, h, moved);
+            for (int i = 0; i < 4; ++i) views[v].fov[i] = static_cast<float>(std::atan(moved[i]));
+        }
+        return;
+    }
+    if (always) {  // (the upscaler not running: the mod's own sequence at the eye's size, nothing evaluated)
+        const uint64_t frame = frame_.load(std::memory_order_acquire);
+        const uint32_t w = offeredW_.load(), h = offeredH_.load();
+        if (!w || !h) return;
+        float jx = 0, jy = 0;
+        up_own_jitter(frame, jx, jy);
+        for (uint32_t v = 0; v < 2; ++v) {
+            const float t[4] = {std::tan(views[v].fov[0]), std::tan(views[v].fov[1]), std::tan(views[v].fov[2]),
+                                std::tan(views[v].fov[3])};
+            double moved[4];
+            up_tangents(t, jx, jy, w, h, moved);
             for (int i = 0; i < 4; ++i) views[v].fov[i] = static_cast<float>(std::atan(moved[i]));
         }
         return;

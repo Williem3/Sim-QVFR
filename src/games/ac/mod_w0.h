@@ -104,6 +104,7 @@
 #include "mod_jitter_logic.h"
 #include "mod_upscale_logic.h"
 #include "mod_cars_live_logic.h"
+#include "mod_upscale_measure.h"
 #include "mod_cars_logic.h"
 #include "mod_look_logic.h"
 #include "mod_draw_memo.h"
@@ -1535,6 +1536,7 @@ private:
         bool on[2] = {};
         float j[2][2] = {};
         uint32_t w = 0, h = 0;
+        bool own[2] = {};  // 0.9.15, ac_jitter_always: jittered by the mod's own sequence (nothing evaluated)
     };
     std::mutex upMutex_;
     UpLocate upLocate_;
@@ -1570,6 +1572,41 @@ private:
     int upDepthEye_ = -1;
     bool upInputsSaid_[4] = {};
     std::string upInputsKey_[4];
+    // ---- 0.9.15: the variants (ac_upscale_* developer keys, the ac_upscale_ab cycle), the focus mask hole's repair, the
+    // foreign-pixel measure (mod_upscale_measure.h) ----
+    UpVariant upVar_, upVarLast_;  // this frame's, the frame before's
+    bool upVarReset_[4] = {};      // the variant's input changed: each view's next evaluation resets its history
+    std::atomic<bool> upVarJitterEyes_{true}, upVarOff_{false};  // (read at the locate)
+    UpMeasureDraw upMeasure_;
+    bool upMeasureFailSaid_ = false;
+    struct UmPending {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int phase = 0, slot = 0;
+    };
+    std::vector<UmPending> upUmPending_;
+    UmTally upUm_[kUpAbPhases + 1][2];     // by phase (the last: the keys' variant), eye 0 and its focus view
+    ID3D11Texture2D* upMeasIn_ = nullptr;  // eye 0's input kept before its evaluation (the measure's)
+    ID3D11ShaderResourceView* upMeasInSrv_ = nullptr;
+    uint32_t upMeasInW_ = 0, upMeasInH_ = 0;
+    DXGI_FORMAT upMeasInFmt_ = DXGI_FORMAT_UNKNOWN;
+    ID3D11Resource* upSrvRes_[3] = {};  // shader views of the eyes' colour targets and the mod's eye copy (cached)
+    ID3D11ShaderResourceView* upSrv_[3] = {};
+    DXGI_FORMAT upSrvFmt_[3] = {};
+    ID3D11ShaderResourceView* upEyeColour_[2] = {};  // this frame's eye colour after its evaluation (the hole's fill)
+    uint64_t upEyeColourFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    W4Img upClamp_[3];    // the clamped colour handed: [0] the eyes', [1 + e] eye e's focus view's
+    W4Img upFocusIn_[2];  // the focus view's input with its mask hole filled
+    W4Img upHole_[2];     // the focus view's mask hole (R8, 1 inside), made at its eye's scene end
+    uint64_t upHoleFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    bool upRectsSaid_[4] = {};
+    bool upHoleSaid_[2] = {}, upHoleFailed_[2] = {};
+    uint64_t upHoleFills_ = 0, upClamps_ = 0, upSkipped_[4] = {}, upMeasured_[2] = {};
+    void up_variant_frame();
+    ID3D11ShaderResourceView* up_view_of(ID3D11Resource* r, DXGI_FORMAT f, int slot);
+    void up_measure_read(ID3D11DeviceContext* context, bool wait);
+    void up_measure_lines();
+    void up_measure_drop();
     W4Img upFocusOut_[2];                                  // per tracker eye (0.9.12: the transfer reads it too)
     // 0.9.13: the eye's scene as its post read it (upscaled in place) over the fit's rectangle, on W4's check frames: the
     // check replays the post on it (the game's post ran on the upscaled image, not on the resolve W4's twin would make).

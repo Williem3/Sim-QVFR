@@ -10,7 +10,12 @@
 //  - the gates' logic with their controls (dlss-inputs and its flipped sign, dlss-steady and its negated jitter);
 //  - two HUD shaders alternating: both found every frame;
 //  - the cars census: two cars of one model sharing vertex buffers (ambiguous), parts drawn in another order the next
-//    frame (the mesh follows them, the order doesn't), the player's car told from another by distance and speed.
+//    frame (the mesh follows them, the order doesn't), the player's car told from another by distance and speed;
+//  - 0.9.15, the flicker's keys: their defaults (as before, but the focus mask's hole repaired), the cycle's order,
+//    lengths and resets, each phase's variant; the rectangles handed for a focus view at scale 1 and 0.5 (and a
+//    viewport off the pixel grid, the control); the foreign-pixel measure's reference: a clean frame counts nothing, a
+//    1-pixel beige line the input doesn't have counts as foreign_chroma and as a line (not as luma, not as overshoot),
+//    a flash counts, a bright thing in both doesn't.
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -22,6 +27,7 @@
 #include "games/ac/mod_fgen_logic.h"
 #include "games/ac/mod_jitter_logic.h"
 #include "games/ac/mod_upscale_logic.h"
+#include "games/ac/mod_upscale_measure.h"
 #include "games/ac/mod_w2_logic.h"
 #include "test_util.h"
 
@@ -720,7 +726,154 @@ void mesh_bounds() {
           what);
 }
 
+void flicker_keys() {
+    const UpscaleSettings d = upscale_settings(1, 0);
+    const UpVariant v = up_keys_variant(d);
+    check(d.jitter && !d.jitterAlways && d.clamp == 0 && d.depth == 0 && d.eyes && d.focus && !d.ab && d.maskInputs &&
+              !d.measure && v.jitterEyes && v.jitterFocus && v.eyes && v.focus && !v.off && v.maskDrawn && v.maskInputs,
+          "the keys' defaults: as before (jitter, sample 0, both evaluated, no clamp, no cycle, no measure) but the "
+          "mask's "
+          "hole repaired");
+    const UpscaleSettings k = upscale_settings(1, 0, 0, 1, 16, 2, 0, 1, 0, 0, 1);
+    const UpVariant kv = up_keys_variant(k);
+    check(!k.jitter && k.jitterAlways && k.clamp == 16 && k.depth == 2 && !k.eyes && k.focus && !k.maskInputs &&
+              k.measure && !kv.jitterEyes && !kv.jitterFocus && !kv.eyes && kv.focus && !kv.maskInputs,
+          "the keys read: jitter 0, always 1, clamp 16, depth 2, eyes 0, mask inputs 0, measure 1");
+    check(upscale_settings(1, 0, -1, -1, -1, 5).depth == 0 && upscale_settings(1, 0, -1, -1, -1, -1, -1, -1, 1).measure,
+          "an unknown depth mode is sample 0; the cycle turns the measure on");
+    // The cycle: A..K, 600 frames each, then again; every switch a change of input (a reset).
+    std::string order;
+    int switches = 0;
+    UpscaleSettings ab = upscale_settings(1, 0, -1, -1, -1, -1, -1, -1, 1);
+    UpVariant last = up_variant(ab, 0);
+    for (uint64_t f = 0; f < kUpAbFrames * (kUpAbPhases + 2); ++f) {
+        const UpVariant now = up_variant(ab, f);
+        if (up_ab_starts(f)) order += now.letter;
+        if (f && !up_variant_same_input(now, last)) ++switches;
+        last = now;
+    }
+    const UpVariant G = up_ab_variant(6), Hv = up_ab_variant(7), I = up_ab_variant(8), J = up_ab_variant(9),
+                    K = up_ab_variant(10), A = up_ab_variant(0), D = up_ab_variant(3), E = up_ab_variant(4),
+                    F = up_ab_variant(5), B = up_ab_variant(1), C = up_ab_variant(2);
+    char what[300];
+    std::snprintf(what, sizeof(what), "the cycle: phases in order %s, %d changes of input over %d switches",
+                  order.c_str(), switches, kUpAbPhases + 1);
+    check(order == "ABCDEFGHIJKAB" && switches == kUpAbPhases + 1 && up_ab_phase(kUpAbFrames - 1) == 0 &&
+              up_ab_phase(kUpAbFrames) == 1 && up_ab_phase(kUpAbFrames * kUpAbPhases) == 0,
+          what);
+    check(!A.maskInputs && A.maskDrawn && B.clamp == 16 && C.clamp == 64 && D.depth == 1 && E.depth == 2 &&
+              !F.jitterEyes && !F.jitterFocus && F.eyes && G.off && !G.eyes && !G.focus && !G.jitterEyes && Hv.eyes &&
+              !Hv.focus && !Hv.jitterFocus && Hv.jitterEyes && !I.eyes && I.focus && !I.jitterEyes && !J.maskDrawn &&
+              K.maskInputs && !B.maskInputs,
+          "each phase's variant: A today's (the hole as drawn), B/C clamp 16/64, D/E depth nearest of 4 / 3x3, F no "
+          "jitter, G off, H eyes only, I focus views only, J no mask, K the hole repaired");
+    // ac_jitter_always's own sequence: 16 phases within half a pixel, not all zero.
+    float sx = 0, sy = 0, mx = 0;
+    for (uint64_t f = 0; f < kUpOwnPhases; ++f) {
+        float jx, jy;
+        up_own_jitter(f, jx, jy);
+        sx += jx, sy += jy;
+        mx = std::max(mx, std::max(std::fabs(jx), std::fabs(jy)));
+    }
+    check(mx <= 0.5f && mx > 0.2f && std::fabs(sx) < 1.0f && std::fabs(sy) < 1.0f,
+          "ac_jitter_always's own sequence: Halton 2, 3 within half a pixel, centred");
+    // The rectangles a focus view hands: scale 1 and 0.5 the same pixels; a viewport off the pixel grid the control.
+    const float fv1[4] = {2603, 0, 1298, 1042}, fv05[4] = {2603, 0, 650, 522}, fvOff[4] = {2603.5f, 0, 1298, 1042};
+    const std::string r1 = up_rects_agree(up_focus_rects(fv1, 1298, 1042)),
+                      r05 = up_rects_agree(up_focus_rects(fv05, 1298, 1042)),
+                      rOff = up_rects_agree(up_focus_rects(fvOff, 1298, 1042));
+    check(r1.find("the same pixels") == 0 && r05.find("the same pixels (colour, depth and vectors 650x522") == 0 &&
+              rOff.find("MISMATCH") == 0,
+          ("the rectangles: scale 1 " + r1 + "; 0.5 " + r05 + "; control (a viewport at x 2603.5) " + rOff).c_str());
+}
+
+// The measure's reference on synthetic pictures (linear HDR, the level 20 as the game's means).
+void measure_ref() {
+    const int w = 96, h = 64;
+    const float level = 20.0f;
+    UmGeometry g;
+    g.w = g.inW = w;
+    g.h = g.inH = h;
+    g.focus[0] = 32, g.focus[1] = 16, g.focus[2] = 32, g.focus[3] = 24;
+    std::vector<float> in(static_cast<size_t>(w) * h * 4);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {  // a grey road with a darker barrier band (an edge at row 40)
+            float* p = &in[(static_cast<size_t>(y) * w + x) * 4];
+            const float v = y < 40 ? 18.0f : 6.0f;
+            p[0] = p[1] = p[2] = v;
+            p[3] = 1;
+        }
+    std::vector<uint8_t> mask0, mask1;
+    const UmFrame clean = um_measure_ref(in, in, g, level, nullptr, nullptr, nullptr, &mask0);
+    std::vector<float> out = in;
+    // A 1-pixel beige line along row 30 (inside the grey road, where the input has no edge), x 10..80: the grey's
+    // luminance, a beige hue.
+    for (int x = 10; x <= 80; ++x) {
+        float* p = &out[(static_cast<size_t>(30) * w + x) * 4];
+        const float k = 18.0f / (0.2126f * 1.2f + 0.7152f * 1.0f + 0.0722f * 0.55f);
+        p[0] = 1.2f * k, p[1] = 1.0f * k, p[2] = 0.55f * k;
+    }
+    // A bright light in both (a headlight: 40 x the level over 3x3 at 70, 50).
+    for (int y = 49; y <= 51; ++y)
+        for (int x = 69; x <= 71; ++x)
+            for (std::vector<float>* pic : {&in, &out}) {
+                float* p = &(*pic)[(static_cast<size_t>(y) * w + x) * 4];
+                p[0] = p[1] = p[2] = 800.0f;
+            }
+    std::vector<float> mv(static_cast<size_t>(w) * h * 2, 0.0f);
+    const UmFrame line = um_measure_ref(out, in, g, level, &mv, &mask0, nullptr, &mask1);
+    // The same output again: the line was there the frame before (no flash).
+    const UmFrame again = um_measure_ref(out, in, g, level, &mv, &mask1, nullptr, nullptr);
+    char what[700];
+    std::snprintf(
+        what, sizeof(what),
+        "the measure: a clean frame fc %u fl %u o15 %u lines %u; a beige line fc %u fl %u o15 %u o3 %u lines_h "
+        "%u lines_v %u flashes %u (longest horizontal %u px at row %u from %u, zone %s); the next frame's "
+        "flashes %u; the bright light in both: max out/in %.2f",
+        clean.total(kUmFcS), clean.total(kUmFlS), clean.total(kUmO1), clean.total(kUmHTiles), line.total(kUmFcS),
+        line.total(kUmFlS), line.total(kUmO1), line.total(kUmO2), line.total(kUmHTiles), line.total(kUmVTiles),
+        line.total(kUmFlash), line.hRun[kUmZRest] >> 24, (line.hRun[kUmZRest] >> 12) & 4095, line.hRun[kUmZRest] & 4095,
+        um_zone_name(kUmZRest), again.total(kUmFlash), line.maxRatio);
+    check(clean.total(kUmFcS) == 0 && clean.total(kUmFlS) == 0 && clean.total(kUmO1) == 0 &&
+              clean.total(kUmHTiles) == 0 && line.total(kUmFcS) == 71 && line.total(kUmFlS) == 0 &&
+              line.total(kUmO1) == 0 && line.total(kUmO2) == 0 && line.total(kUmHTiles) >= 2 &&
+              line.total(kUmVTiles) == 0 && line.total(kUmFlash) == 71 && again.total(kUmFlash) == 0 &&
+              line.maxRatio < 1.01f,
+          what);
+    // Zones: the line crosses the focus rectangle (x 32..64, rows 16..40): its pixels inside it (x 40..55), on its edge
+    // (x 24..39, 56..71: 8 px either side of x 32 and 64) and near it outside (x 10..23, 72..80).
+    std::snprintf(what, sizeof(what), "the zones: the line's pixels inside %u, on the focus edge %u, near %u, rest %u",
+                  line.c[kUmZInside][kUmFcS], line.c[kUmZEdge][kUmFcS], line.c[kUmZNear][kUmFcS],
+                  line.c[kUmZRest][kUmFcS]);
+    check(line.c[kUmZInside][kUmFcS] == 16 && line.c[kUmZEdge][kUmFcS] == 32 && line.c[kUmZNear][kUmFcS] == 23 &&
+              line.c[kUmZRest][kUmFcS] == 0,
+          what);
+    // The control: the output's line brighter (overshoot) is counted as overshoot too.
+    std::vector<float> bright = in;
+    for (int x = 10; x <= 80; ++x) {
+        float* p = &bright[(static_cast<size_t>(30) * w + x) * 4];
+        p[0] = p[1] = p[2] = 80.0f;
+    }
+    const UmFrame over = um_measure_ref(bright, in, g, level, nullptr, nullptr, nullptr, nullptr);
+    check(over.total(kUmO1) == 71 && over.total(kUmO2) == 71 && over.total(kUmFlS) == 71 && over.total(kUmFcS) == 0,
+          "control: a bright grey line is overshoot and foreign_luma, not foreign_chroma");
+    UmTally t;
+    t.add(line);
+    bool pass = true;
+    const std::string gl = um_gate_line('A', "eye0", t, false, pass);
+    UmTally z;
+    z.add(clean);
+    bool zp = false;
+    const std::string gz = um_gate_line('G', "eye0", z, true, zp);
+    std::printf("    %s\n    %s\n", gl.c_str(), gz.c_str());
+    check(!pass && gl.find("ac gate dlss-edges: phase=A view=eye0 foreign_chroma=71.0 foreign_luma=0.0") == 0 &&
+              gl.find("-> CHECK") != std::string::npos && zp && gz.find("PASS (the baseline") != std::string::npos,
+          "the gate's line: the beige line a CHECK, the clean baseline phase G a PASS");
+}
+
 int SIM_QVFR_TEST_MAIN() {
+    flicker_keys();
+    measure_ref();
     scene_shift();
     mesh_bounds();
     focus_jitter();

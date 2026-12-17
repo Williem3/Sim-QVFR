@@ -33,12 +33,175 @@ namespace acmod {
 struct UpscaleSettings {
     bool on = false;        // [mod_ac] ac_upscale (ini only, default 0)
     bool selftest = false;  // [mod_ac] ac_upscale_selftest (ini only, default 0): the steady gate's control window
+    // 0.9.15, developer keys (ini only) to tell a flicker's causes apart; every default is the behaviour before them
+    // but ac_upscale_mask_inputs (a fix, on).
+    bool jitter = true;         // ac_upscale_jitter: 0 the views not jittered (evaluated with jitter 0, 0)
+    bool jitterAlways = false;  // ac_jitter_always: 1 the views jittered while nothing is evaluated
+    double clamp = 0;           // ac_upscale_clamp: v > 0 the colour handed limited to v x the scene's level
+    int depth = 0;              // ac_upscale_depth: 0 sample 0, 1 the nearest of the pixel's samples, 2 of a 3x3
+    bool eyes = true;           // ac_upscale_eyes: 0 the eyes not evaluated (shown as drawn, not jittered)
+    bool focus = true;          // ac_upscale_focus: 0 the focus views not evaluated (shown as drawn, not jittered)
+    bool ab = false;            // ac_upscale_ab: 1 the variants in turn (kUpAbPhases), the measure on
+    bool maskInputs = true;     // ac_upscale_mask_inputs: 0 the focus mask's hole handed as drawn (before 0.9.15)
+    bool measure = false;       // ac_upscale_measure: 1 the foreign-pixel measure without the cycle
 };
-inline UpscaleSettings upscale_settings(int on, int selftest) {
+inline UpscaleSettings upscale_settings(int on, int selftest, int jitter = -1, int always = -1, int clamp = -1,
+                                        int depth = -1, int eyes = -1, int focus = -1, int ab = -1, int maskInputs = -1,
+                                        int measure = -1) {
     UpscaleSettings s;
     s.on = on == 1;
     s.selftest = selftest == 1;
+    s.jitter = jitter != 0;
+    s.jitterAlways = always == 1;
+    s.clamp = clamp > 0 ? static_cast<double>(clamp) : 0.0;
+    s.depth = depth == 1 || depth == 2 ? depth : 0;
+    s.eyes = eyes != 0;
+    s.focus = focus != 0;
+    s.ab = ab == 1;
+    s.maskInputs = maskInputs != 0;
+    s.measure = measure == 1 || s.ab;
     return s;
+}
+
+// ---- 0.9.15: what the views get this frame (the keys, or the cycle's phase) ----
+struct UpVariant {
+    char letter = 'A';
+    const char* what = "today's";
+    double clamp = 0;
+    int depth = 0;
+    bool jitterEyes = true, jitterFocus = true;
+    bool eyes = true, focus = true;  // evaluated
+    bool off = false;                // nothing evaluated, nothing jittered
+    bool maskDrawn = true;           // the mod's focus mask drawn into the focus views' depth
+    bool maskInputs = false;         // the mask's hole repaired in the focus views' inputs
+};
+inline constexpr uint64_t kUpAbFrames = 600;  // a phase's frames (about 8 s at 72 a second)
+inline constexpr int kUpAbPhases = 11;        // A..K
+inline UpVariant up_ab_variant(int phase) {
+    UpVariant v;
+    v.letter = static_cast<char>('A' + phase);
+    switch (phase) {
+        case 1:
+            v.clamp = 16, v.what = "the colour clamped to 16 x the scene's level";
+            break;
+        case 2:
+            v.clamp = 64, v.what = "the colour clamped to 64 x the scene's level";
+            break;
+        case 3:
+            v.depth = 1, v.what = "depth the nearest of the pixel's samples";
+            break;
+        case 4:
+            v.depth = 2, v.what = "depth the nearest of a 3x3 (dilated)";
+            break;
+        case 5:
+            v.jitterEyes = v.jitterFocus = false, v.what = "no jitter";
+            break;
+        case 6:
+            v.off = true, v.eyes = v.focus = false, v.jitterEyes = v.jitterFocus = false;
+            v.what = "the upscaler off (the views as drawn, no jitter)";
+            break;
+        case 7:
+            v.focus = false, v.jitterFocus = false, v.what = "the eyes only (the focus views as drawn)";
+            break;
+        case 8:
+            v.eyes = false, v.jitterEyes = false, v.what = "the focus views only (the eyes as drawn)";
+            break;
+        case 9:
+            v.maskDrawn = false, v.what = "the focus mask not drawn";
+            break;
+        case 10:
+            v.maskInputs = true, v.what = "the mask's hole repaired in the focus views' inputs";
+            break;
+        default:
+            v.what = "today's (the hole as drawn)";
+            break;
+    }
+    return v;
+}
+// The keys' variant (no cycle).
+inline UpVariant up_keys_variant(const UpscaleSettings& s) {
+    UpVariant v;
+    v.letter = '-';
+    v.what = "the keys";
+    v.clamp = s.clamp;
+    v.depth = s.depth;
+    v.jitterEyes = s.jitter && s.eyes;
+    v.jitterFocus = s.jitter && s.focus;
+    v.eyes = s.eyes;
+    v.focus = s.focus;
+    v.maskInputs = s.maskInputs;
+    return v;
+}
+// The cycle's phase at session frame `f` (counted from 0), and whether `f` starts one.
+inline int up_ab_phase(uint64_t f) {
+    return static_cast<int>((f / kUpAbFrames) % kUpAbPhases);
+}
+inline bool up_ab_starts(uint64_t f) {
+    return f % kUpAbFrames == 0;
+}
+inline UpVariant up_variant(const UpscaleSettings& s, uint64_t sessionFrame) {
+    return s.ab ? up_ab_variant(up_ab_phase(sessionFrame)) : up_keys_variant(s);
+}
+// The kind of input a variant hands (a change resets the upscaler's history).
+inline bool up_variant_same_input(const UpVariant& a, const UpVariant& b) {
+    return a.clamp == b.clamp && a.depth == b.depth && a.jitterEyes == b.jitterEyes && a.jitterFocus == b.jitterFocus &&
+           a.eyes == b.eyes && a.focus == b.focus && a.off == b.off && a.maskDrawn == b.maskDrawn &&
+           a.maskInputs == b.maskInputs;
+}
+
+// The rectangles a view hands the service (x, y, w, h each): its colour in its texture, its depth in the mod's copy (the
+// origin handed, the colour's size), its vectors in the depth they were made from (the rectangle handed to the helper),
+// its output. They describe the same pixels when the colour's, the depth's and the vectors' sizes are equal and the depth's
+// origin is the vectors'.
+struct UpRects {
+    int32_t colour[4], depth[4], vectors[4], output[4];
+    float drawnAt[2] = {
+        -1, -1};  // where the colour was drawn in the depth's space (a focus view: its viewport; -1 as depth)
+};
+inline std::string up_rects_agree(const UpRects& r) {
+    const bool sizes = r.colour[2] == r.depth[2] && r.colour[3] == r.depth[3] && r.colour[2] == r.vectors[2] &&
+                       r.colour[3] == r.vectors[3];
+    const bool origin = r.depth[0] == r.vectors[0] && r.depth[1] == r.vectors[1] &&
+                        (r.drawnAt[0] < 0 || (r.drawnAt[0] == static_cast<float>(r.depth[0]) &&
+                                              r.drawnAt[1] == static_cast<float>(r.depth[1])));
+    if (sizes && origin)
+        return printf_string(
+            "the same pixels (colour, depth and vectors %dx%d; the depth's and the vectors' origin %d,%d)", r.colour[2],
+            r.colour[3], r.depth[0], r.depth[1]);
+    return printf_string("MISMATCH: colour %dx%d drawn at %.2f,%.2f, depth %dx%d at %d,%d, vectors %dx%d at %d,%d",
+                         r.colour[2], r.colour[3], r.drawnAt[0], r.drawnAt[1], r.depth[2], r.depth[3], r.depth[0],
+                         r.depth[1], r.vectors[2], r.vectors[3], r.vectors[0], r.vectors[1]);
+}
+// A focus view's rectangles from its viewport in the room (`fv`: x, y, w, h as W2 keeps them, floats) and its output
+// size, as mod_upscale.cpp builds them: the colour at the drawn size (fv's w, h), the depth at fv's origin, the vectors
+// made for fv's rectangle.
+inline UpRects up_focus_rects(const float (&fv)[4], uint32_t fw, uint32_t fh) {
+    const int32_t x = static_cast<int32_t>(fv[0]), y = static_cast<int32_t>(fv[1]);
+    const int32_t w = static_cast<int32_t>(static_cast<uint32_t>(fv[2])),
+                  h = static_cast<int32_t>(static_cast<uint32_t>(fv[3]));
+    UpRects r{{0, 0, w, h},
+              {x, y, w, h},
+              {x, y, static_cast<int32_t>(fv[2]), static_cast<int32_t>(fv[3])},
+              {0, 0, static_cast<int32_t>(fw), static_cast<int32_t>(fh)}};
+    r.drawnAt[0] = fv[0];
+    r.drawnAt[1] = fv[1];
+    return r;
+}
+
+// ac_jitter_always: the mod's own sequence when the service answers none (Halton 2, 3 of 16 phases, less 0.5: pixels).
+inline constexpr int kUpOwnPhases = 16;
+inline void up_own_jitter(uint64_t frame, float& jx, float& jy) {
+    const auto halton = [](int i, int b) {
+        double f = 1, r = 0;
+        for (; i > 0; i /= b) {
+            f /= b;
+            r += f * (i % b);
+        }
+        return r;
+    };
+    const int i = static_cast<int>(frame % kUpOwnPhases) + 1;
+    jx = static_cast<float>(halton(i, 2) - 0.5);
+    jy = static_cast<float>(halton(i, 3) - 0.5);
 }
 
 // A focus view's render size for its output size at `scale` (the core's rounding, sqvfr::upscale_render_size), then made

@@ -64,6 +64,47 @@ float4 VS(uint id : SV_VertexID) : SV_Position {
         static const char kDepth[] = R"(
 Texture2DMS<float> msDepth : register(t0);
 float PS(float4 p : SV_Position) : SV_Target { return msDepth.Load(int2(p.xy), 0); })";
+        // 0.9.15, the upscaler's variants and the mask's hole: mode.x 0 sample 0, 1 the nearest of the pixel's samples,
+        // 2 the nearest of a 3x3 of those (within the view's rectangle); mode.y the depth reversed (nearer = larger);
+        // mode.z the focus view's mask hole (its sample 0 the mask's 0) given the eye's depth at its place (sample 0).
+        static const char kDepthEx[] = R"(
+cbuffer K : register(b0) { int4 mode; float4 focus; float4 eye; float4 eyeRect; };
+// focus: the focus view's rectangle (x, y, w, h) in the target; eye: its place in the eye (x, y, w, h); eyeRect: the eye's
+Texture2DMS<float> ms : register(t0);
+float nearer(float a, float b) { return mode.y ? max(a, b) : min(a, b); }
+bool inRect(float2 c, float4 r) { return all(c >= r.xy) && all(c < r.xy + r.zw); }
+bool hole(int2 q, bool inFocus) { return mode.z && inFocus && ms.Load(q, 0) == 0; }
+float nearest(int2 q) {
+    uint w, h, n;
+    ms.GetDimensions(w, h, n);
+    float d = ms.Load(q, 0);
+    for (uint i = 1; i < n; ++i) d = nearer(d, ms.Load(q, i));
+    return d;
+}
+float PS(float4 p : SV_Position) : SV_Target {
+    int2 q = int2(p.xy);
+    bool inFocus = focus.z > 0 && inRect(p.xy, focus);
+    if (hole(q, inFocus)) {  // (the mask's hole: the eye's depth at the same place)
+        float2 e = eye.xy + (p.xy - focus.xy) * eye.zw / focus.zw;
+        return ms.Load(clamp(int2(e), int2(eyeRect.xy), int2(eyeRect.xy + eyeRect.zw) - 1), 0);
+    }
+    if (mode.x == 0) return ms.Load(q, 0);
+    if (mode.x == 1) return nearest(q);
+    float4 r = inFocus ? focus : eyeRect;
+    int2 lo = int2(r.xy), hi = int2(r.xy + r.zw) - 1;
+    float d = nearest(q);
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+            int2 n = clamp(q + int2(dx, dy), lo, hi);
+            if (!hole(n, inFocus)) d = nearer(d, nearest(n));
+        }
+    return d;
+})";
+        // 0.9.15: the focus mask's hole as a map: 1 where sample 0 at the focus view's origin (mode's focus.xy) + p is 0.
+        static const char kHoleMap[] = R"(
+cbuffer K : register(b0) { int4 mode; float4 focus; float4 eye; float4 eyeRect; };
+Texture2DMS<float> ms : register(t0);
+float PS(float4 p : SV_Position) : SV_Target { return ms.Load(int2(focus.xy) + int2(p.xy), 0) == 0 ? 1 : 0; })";
         // Sample 0 of the eye's multisampled scene colour as luminance (the check's frame before).
         static const char kLuma[] = R"(
 Texture2DMS<float4> msColour : register(t0);
@@ -160,9 +201,11 @@ void CS(uint3 id : SV_DispatchThreadID) {
     outTex[int2(id.x * 5 + 3, id.y)] = alt;
     outTex[int2(id.x * 5 + 4, id.y)] = alt2;
 })";
-        std::vector<uint8_t> vs, depthPs, lumaPs, fit;
+        std::vector<uint8_t> vs, depthPs, lumaPs, fit, depthEx, holeMap;
         bool ok = compile(kVs, sizeof(kVs) - 1, "VS", "vs_5_0", vs) &&
                   compile(kDepth, sizeof(kDepth) - 1, "PS", "ps_5_0", depthPs) &&
+                  compile(kDepthEx, sizeof(kDepthEx) - 1, "PS", "ps_5_0", depthEx) &&
+                  compile(kHoleMap, sizeof(kHoleMap) - 1, "PS", "ps_5_0", holeMap) &&
                   compile(kLuma, sizeof(kLuma) - 1, "PS", "ps_5_0", lumaPs) &&
                   compile(kFit, sizeof(kFit) - 1, "CS", "cs_5_0", fit);
         D3D11_RASTERIZER_DESC rs{};
@@ -175,8 +218,12 @@ void CS(uint3 id : SV_DispatchThreadID) {
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
         const D3D11_BUFFER_DESC cb = {80, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_BUFFER_DESC exCb = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         ok = ok && SUCCEEDED(device->CreateVertexShader(vs.data(), vs.size(), nullptr, &vs_)) &&
              SUCCEEDED(device->CreatePixelShader(depthPs.data(), depthPs.size(), nullptr, &depthPs_)) &&
+             SUCCEEDED(device->CreatePixelShader(depthEx.data(), depthEx.size(), nullptr, &depthExPs_)) &&
+             SUCCEEDED(device->CreatePixelShader(holeMap.data(), holeMap.size(), nullptr, &holeMapPs_)) &&
+             SUCCEEDED(device->CreateBuffer(&exCb, nullptr, &exCb_)) &&
              SUCCEEDED(device->CreatePixelShader(lumaPs.data(), lumaPs.size(), nullptr, &lumaPs_)) &&
              SUCCEEDED(device->CreateRasterizerState(&rs, &raster_)) &&
              SUCCEEDED(device->CreateDepthStencilState(&ds, &depth_)) &&
@@ -199,6 +246,38 @@ void CS(uint3 id : SV_DispatchThreadID) {
     bool depth_copy(ID3D11DeviceContext* c, ID3D11ShaderResourceView* msDepth, ID3D11RenderTargetView* target,
                     const int32_t (*rects)[4], uint32_t n) {
         return copy(c, depthPs_, msDepth, target, rects, n);
+    }
+    // 0.9.15: the copy as the upscaler's variant asks (mode 0 without the hole repaired: depth_copy itself).
+    struct DepthEx {
+        int mode = 0;             // 0 sample 0, 1 the nearest of the pixel's samples, 2 of a 3x3 of those
+        bool reversed = false;    // nearer = larger
+        bool repairHole = false;  // the focus view's mask hole given the eye's depth at its place
+        float focus[4] = {};      // the focus view's rectangle in the target
+        float eye[4] = {};        // its place in the eye
+        float eyeRect[4] = {};    // the eye's rectangle in the target
+    };
+    bool depth_copy_ex(ID3D11DeviceContext* c, ID3D11ShaderResourceView* msDepth, ID3D11RenderTargetView* target,
+                       const int32_t (*rects)[4], uint32_t n, const DepthEx& x) {
+        if (x.mode == 0 && !x.repairHole) return depth_copy(c, msDepth, target, rects, n);
+        if (!depthExPs_ || !exCb_) return false;
+        struct {
+            int32_t mode[4];
+            float focus[4], eye[4], eyeRect[4];
+        } k = {{x.mode, x.reversed ? 1 : 0, x.repairHole ? 1 : 0, 0},
+               {x.focus[0], x.focus[1], x.focus[2], x.focus[3]},
+               {x.eye[0], x.eye[1], x.eye[2], x.eye[3]},
+               {x.eyeRect[0], x.eyeRect[1], x.eyeRect[2], x.eyeRect[3]}};
+        c->UpdateSubresource(exCb_, 0, nullptr, &k, 0, 0);
+        return copy(c, depthExPs_, msDepth, target, rects, n, exCb_);
+    }
+    // 0.9.15: the focus mask's hole of `msDepth` at (ox, oy) as a w x h map into `target` (R8: 1 inside).
+    bool hole_map(ID3D11DeviceContext* c, ID3D11ShaderResourceView* msDepth, ID3D11RenderTargetView* target, int32_t ox,
+                  int32_t oy, int32_t w, int32_t h) {
+        if (!holeMapPs_ || !exCb_) return false;
+        const float k[16] = {0, 0, 0, 0, static_cast<float>(ox), static_cast<float>(oy), 0, 0};
+        c->UpdateSubresource(exCb_, 0, nullptr, k, 0, 0);
+        const int32_t rect[1][4] = {{0, 0, w, h}};
+        return copy(c, holeMapPs_, msDepth, target, rect, 1, exCb_);
     }
     // Sample 0 of `msColour` as luminance into `target` (R16_FLOAT or R32_FLOAT) over `rect`.
     bool luma_copy(ID3D11DeviceContext* c, ID3D11ShaderResourceView* msColour, ID3D11RenderTargetView* target,
@@ -692,6 +771,9 @@ void After(uint3 id : SV_DispatchThreadID) {
         ui_release();
         drop(vs_);
         drop(depthPs_);
+        drop(depthExPs_);
+        drop(holeMapPs_);
+        drop(exCb_);
         drop(lumaPs_);
         drop(fitCs_);
         drop(raster_);
@@ -769,7 +851,7 @@ void After(uint3 id : SV_DispatchThreadID) {
 
     // A full-screen pixel shader `ps` reading `src` at t0 into `target` over each rect (its viewport: the same texels).
     bool copy(ID3D11DeviceContext* c, ID3D11PixelShader* ps, ID3D11ShaderResourceView* src,
-              ID3D11RenderTargetView* target, const int32_t (*rects)[4], uint32_t n) {
+              ID3D11RenderTargetView* target, const int32_t (*rects)[4], uint32_t n, ID3D11Buffer* cb = nullptr) {
         if (!vs_ || !ps || !src || !target || !rects || !n)
             return false;
         Saved s;
@@ -785,6 +867,7 @@ void After(uint3 id : SV_DispatchThreadID) {
         c->SetPredication(nullptr, FALSE);
         c->OMSetRenderTargets(1, &target, nullptr);  // (first: the source may have been bound as the game's target)
         c->PSSetShaderResources(0, 1, &src);
+        if (cb) c->PSSetConstantBuffers(0, 1, &cb);  // (the saved state puts the game's back)
         c->OMSetDepthStencilState(depth_, 0);
         const float factor[4] = {};
         c->OMSetBlendState(nullptr, factor, 0xffffffffu);
@@ -969,6 +1052,9 @@ void After(uint3 id : SV_DispatchThreadID) {
     ID3D11Device* device_ = nullptr;  // (not held: the session's, W0's reference)
     ID3D11VertexShader* vs_ = nullptr;
     ID3D11PixelShader* depthPs_ = nullptr;
+    ID3D11PixelShader* depthExPs_ = nullptr;  // 0.9.15: the upscaler's depth variants and the mask hole
+    ID3D11PixelShader* holeMapPs_ = nullptr;
+    ID3D11Buffer* exCb_ = nullptr;
     ID3D11PixelShader* lumaPs_ = nullptr;
     ID3D11ComputeShader* fitCs_ = nullptr;
     ID3D11RasterizerState* raster_ = nullptr;

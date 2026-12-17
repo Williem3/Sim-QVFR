@@ -156,6 +156,15 @@ constexpr const char* kDeveloperKeys[] = {"ac_checks",
                                           "ac_fg_ui_mask",
                                           "ac_upscale",
                                           "ac_upscale_selftest",
+                                          "ac_upscale_jitter",
+                                          "ac_jitter_always",
+                                          "ac_upscale_clamp",
+                                          "ac_upscale_depth",
+                                          "ac_upscale_eyes",
+                                          "ac_upscale_focus",
+                                          "ac_upscale_ab",
+                                          "ac_upscale_mask_inputs",
+                                          "ac_upscale_measure",
                                           "ac_w4_check_resolve",
                                           "ac_w4_side_whole",
                                           "ac_look_probe",
@@ -644,8 +653,16 @@ private:
                     "default box taken");
         }
         // 0.9.11: the upscaler service (ini only, off by default), after W2's and W4's settings.
-        w0_.configure_upscale(acmod::upscale_settings(toggle("ac_upscale"), toggle("ac_upscale_selftest")),
-                              sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
+        // 0.9.15: the developer keys to tell a flicker's causes apart (ini only; the defaults as before, but the focus
+        // mask's hole repaired in the focus views' inputs: ac_upscale_mask_inputs 0 hands it as drawn).
+        w0_.configure_upscale(
+            acmod::upscale_settings(toggle("ac_upscale"), toggle("ac_upscale_selftest"), toggle("ac_upscale_jitter"),
+                                    toggle("ac_jitter_always"),
+                                    static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_clamp", -1)),
+                                    static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_depth", -1)),
+                                    toggle("ac_upscale_eyes"), toggle("ac_upscale_focus"), toggle("ac_upscale_ab"),
+                                    toggle("ac_upscale_mask_inputs"), toggle("ac_upscale_measure")),
+            sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
         // 0.9.13 (ini only, off by default): the W4 check's control (the game's resolve replayed whatever the upscaler
         // did) and the look probe.
         // 0.9.14: other cars' volumes (ini only): unset follows ac_framegen / ac_upscale, 0 turns only this off.

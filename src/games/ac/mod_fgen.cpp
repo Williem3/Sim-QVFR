@@ -440,7 +440,33 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
     const bool focus = !w1OffFrame_ && rects[1][2] > 0 && rects[1][3] > 0 &&
                        rects[1][0] + rects[1][2] <= static_cast<int32_t>(depthWide_.w) &&
                        rects[1][1] + rects[1][3] <= static_cast<int32_t>(depthWide_.h);
-    fgenDraw_.depth_copy(context, ms, fgenDepthRtv_, rects, focus ? 2 : 1);
+    if (upStarted_ && (upVar_.depth || upVar_.maskInputs)) {
+        // 0.9.15: the upscaler's variant (the nearest sample, or of a 3x3) and the focus mask's hole given the eye's depth
+        // at its place: the service and the helper (both purposes) read this same copy, so the vectors come from it.
+        FgenDraw::DepthEx x;
+        x.mode = upVar_.depth;
+        x.reversed = fgenTerms_[1] > 0;  // (depth = a + b / distance: b > 0 when nearer is larger)
+        x.repairHole = upVar_.maskInputs && focus && mask_active() && maskDrawnView_[v & 1] == current_;
+        if (focus)
+            for (int q = 0; q < 4; ++q) x.focus[q] = static_cast<float>(rects[1][q]);
+        x.eye[0] = g.f.x;
+        x.eye[1] = g.f.y;
+        x.eye[2] = g.f.w;
+        x.eye[3] = g.f.h;
+        for (int q = 0; q < 4; ++q) x.eyeRect[q] = static_cast<float>(rects[0][q]);
+        fgenDraw_.depth_copy_ex(context, ms, fgenDepthRtv_, rects, focus ? 2 : 1, x);
+    } else {
+        fgenDraw_.depth_copy(context, ms, fgenDepthRtv_, rects, focus ? 2 : 1);
+    }
+    // 0.9.15: the focus mask's hole as a map, for the colour's repair and the measure's zones (the eye's depth read here,
+    // where the depth copy reads it)
+    if (upStarted_ && focus && mask_active() && maskDrawnView_[v & 1] == current_) {
+        if (upMeasure_.tools(device_) &&
+            w4_image(upHole_[e], static_cast<uint32_t>(rects[1][2]), static_cast<uint32_t>(rects[1][3]),
+                     DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM) &&
+            fgenDraw_.hole_map(context, ms, upHole_[e].rtv, rects[1][0], rects[1][1], rects[1][2], rects[1][3]))
+            upHoleFrame_[e] = current_;
+    }
     bool eyeMade = false, focusMade = false;
     if (fgenLive_) {
         // (0.9.11: the jitter the views were drawn with, if the upscaler jitters them, taken out of cbCamera and handed

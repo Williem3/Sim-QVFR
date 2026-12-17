@@ -147,7 +147,8 @@ void W0::mask_eye_start(int eye) {
         return;
     if (maskPending_[eye])
         ++maskT_.noDraw;  // (the eye before had no depth-tested scene draw into its depth)
-    maskPending_[eye] = w2Settings_.on && maskT_.offered;
+    // (0.9.15: the upscaler's cycle's phase J leaves it out, its sizes unchanged)
+    maskPending_[eye] = w2Settings_.on && maskT_.offered && (!upStarted_ || upVar_.maskDrawn);
 }
 
 void W0::mask_before_draw(ID3D11DeviceContext* context) {
