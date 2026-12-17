@@ -374,8 +374,8 @@ void or_shader_flags(Module& m, Entry& e, uint64_t flags) {
 
 // The remap rows a shader declares: row 7 too behind the focus screen masks' rules.
 uint32_t declared_rows(const Options& o) {
-    return o.transform == Transform::kPixelFocusToEye && (o.screenMasks || o.maskProducer) ? kRemapRows + 1
-                                                                                           : kRemapRows;
+    if (o.transform != Transform::kPixelFocusToEye) return kRemapRows;
+    return o.screenMasks ? kMaskRows : o.maskProducer ? kRemapRows + 1 : kRemapRows;
 }
 
 // Declares the remap constant buffer (b<reg> space<space>) in the module's resources; its range id for createHandle.
@@ -489,7 +489,7 @@ class Builder {
 
 // Loads the remap rows `rows` into named floats: rowN.{x,y,z,w}.
 struct Rows {
-    std::string v[kRemapRows + 1][4];  // (row 7: the focus screen masks' only)
+    std::string v[kMaskRows][4];  // (rows 7-15: the focus screen masks' only)
 };
 
 void emit_cbuffer(Builder& b, const Entry& e, const Options& o, int rangeId, const std::vector<int>& rows, Rows& out) {
@@ -893,6 +893,7 @@ struct MaskSite {
     std::string sampler, compare;
     std::string coordOp[2], k[2];
     bool posFirst[2] = {true, true};
+    std::string index;  // the index as the constant buffer holds it (before the range base and the clamp)
     MaskRead read;
     std::vector<std::pair<size_t, int>> users;  // its extractvalue lines (components 0-3)
 };
@@ -909,7 +910,6 @@ void find_mask_sites(const Module& m, const Entry& e, const Body& body, const Fn
     auto skip = [&](const char* why) {
         if (skipped.size() < 240) skipped += std::string(skipped.empty() ? "" : "; ") + why;
     };
-    std::map<int, std::string> slotKey;  // slot -> its key in this shader (two keys on one slot: the later left)
     for (size_t i = body.begin; i < body.end; ++i) {
         const auto c = parse_call(m.lines[i], "dx.op.sample");
         if (!c || c->args.size() < 11 || c->lhs.empty()) continue;
@@ -973,6 +973,7 @@ void find_mask_sites(const Module& m, const Entry& e, const Body& body, const Fn
                 if (!cb || cb->cls != 2 || !range_binding(m, e, 2, cb->range, s.read.cbSpace, s.read.cbReg, n)) break;
                 s.read.reg = std::atoi(load->args[2].c_str());
                 s.read.comp = std::atoi(d->args[1].c_str());
+                s.index = v;
                 found = true;
             } else {
                 break;
@@ -988,12 +989,6 @@ void find_mask_sites(const Module& m, const Entry& e, const Body& body, const Fn
             continue;
         }
         s.read.slot = mask_slot(s.read.reg, s.read.comp);
-        char key[64];
-        std::snprintf(key, sizeof(key), "%u/%u/%d.%d", s.read.cbSpace, s.read.cbReg, s.read.reg, s.read.comp);
-        if (const auto it = slotKey.find(s.read.slot); it != slotKey.end() && it->second != key) {
-            skip("two indices on one table slot (16 registers apart)");
-            continue;
-        }
         // Its result read by component only (the selects below replace those reads).
         bool usersOk = true;
         for (size_t j = body.begin; j < body.end && usersOk; ++j) {
@@ -1018,7 +1013,6 @@ void find_mask_sites(const Module& m, const Entry& e, const Body& body, const Fn
             skip("a screen-space read whose result is used other than by component");
             continue;
         }
-        slotKey[s.read.slot] = key;
         out.push_back(std::move(s));
     }
 }
@@ -1328,8 +1322,15 @@ bool rewrite_mask_reads(Module& m, Entry& e, const Options& o, const Body& body,
         const std::string cur = finalLabel.count(orig) ? finalLabel[orig] : orig;
         const std::string id = std::to_string(n++);
         const std::string tBlock = "sq.mt" + id, jBlock = "sq.mj" + id, h = "%sq.mh" + id, res = "%sq.ms" + id;
-        const std::string& f = flag[s.read.slot];
+        // In a focus view whose slot is resolved, and only for the index value it was resolved for (another pass that
+        // reads this register, a mirror, keeps its own mask).
+        const int vi = s.read.slot & 31;
+        const std::string& resolved = flag[s.read.slot];
+        const std::string f = "%sq.mx" + id;
         std::vector<std::string>& before = edit.before[s.line];
+        before.push_back("  %sq.mv" + id + " = bitcast float " + rows.v[kMaskValueRow + vi / 4][vi % 4] + " to i32");
+        before.push_back("  %sq.mq" + id + " = icmp eq i32 " + s.index + ", %sq.mv" + id);
+        before.push_back("  " + f + " = and i1 " + resolved + ", %sq.mq" + id);
         before.push_back("  br i1 " + f + ", label %" + tBlock + ", label %" + jBlock);
         before.push_back("");
         before.push_back(tBlock + ":");
@@ -2390,6 +2391,9 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         std::vector<int> rowList = {2, 3, 4, 5};
         if (!masks.empty() || producer) rowList.push_back(kMaskRow);
+        for (const MaskSite& ms : masks)  // (each read's value row)
+            if (std::find(rowList.begin(), rowList.end(), kMaskValueRow + (ms.read.slot & 31) / 4) == rowList.end())
+                rowList.push_back(kMaskValueRow + (ms.read.slot & 31) / 4);
         const Element* vp = viewIdVs ? nullptr : find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
         bool viaView = false;

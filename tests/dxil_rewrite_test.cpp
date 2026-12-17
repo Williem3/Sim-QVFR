@@ -3208,6 +3208,107 @@ int mask_ir(const char* path, const std::string& kind) {
     return e.error.empty() ? 0 : 1;
 }
 
+// --mask-corpus <folder> [...]: both screen-mask rules over a game's shaders (.dxil/.bin containers, or .txt
+// disassemblies), local only: the producers found and the reads rewritten, and why each near miss was left.
+int mask_corpus(const std::vector<std::filesystem::path>& folders) {
+    int ps = 0, producers = 0, producerOk = 0, producerValid = 0, tcOnly = 0, readers = 0, readerOk = 0,
+        readerValid = 0, refused = 0, containers = 0, readerContainers = 0, producerContainers = 0;
+    std::map<std::string, int> keys, left, errors, mappedSets;
+    std::vector<std::string> producerFiles, refusedFiles;
+    for (const auto& folder : folders) {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+            const std::string ext = entry.path().extension().string();
+            if (ext != ".dxil" && ext != ".bin" && ext != ".txt") continue;
+            std::ifstream f(entry.path(), std::ios::binary);
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+            const bool container = ext != ".txt";
+            if (container && !dxil::is_dxil_container(bytes.data(), bytes.size())) continue;
+            const std::string ir =
+                container ? dxil::disassemble(bytes.data(), bytes.size()) : std::string(bytes.begin(), bytes.end());
+            if (ir.find("!{!\"ps\"") == std::string::npos) continue;
+            ++ps;
+            containers += container ? 1 : 0;
+            const std::string name = entry.path().filename().string();
+            // The producer rule (a per-eye twin's pixel shader)
+            const dxil::ProducerShape shape = dxil::producer_shape(ir);
+            dxil::Options po;
+            po.transform = dxil::Transform::kPixelFocusToEye;
+            po.lowerValidatorVersion = true;
+            po.hash = dxil::Hash::kBypass;
+            if (shape.found) {
+                ++producers;
+                po.firstFocusViewport = 1;
+                po.maskProducer = true;
+                const dxil::IrEdit e = dxil::transform_ir(ir, po);
+                if (e.error.empty() && e.producer) {
+                    ++producerOk;
+                    std::string set;
+                    for (const uint32_t b : e.producerMapped) set += " t" + std::to_string(b & 0xffff);
+                    set += " | left";
+                    for (const uint32_t b : e.producerUnmapped) set += " t" + std::to_string(b & 0xffff);
+                    ++mappedSets[set];
+                    producerFiles.push_back(name + ": mapped" + set);
+                    if (container) {
+                        ++producerContainers;
+                        const dxil::Result rr = dxil::rewrite(bytes.data(), bytes.size(), po);
+                        producerValid += rr.error.empty() ? 1 : 0;
+                        if (!rr.error.empty()) ++errors["producer: " + rr.error.substr(0, 120)];
+                    }
+                } else {
+                    ++errors["producer: " + (e.error.empty() ? std::string("no read mapped") : e.error.substr(0, 120))];
+                    refusedFiles.push_back(name + ": producer refused: " + e.error);
+                }
+            } else if (shape.reads > 0) {
+                ++tcOnly;  // (reads at eye-atlas UV, no position rebuilt from depth: a post pass, not a producer)
+            }
+            // The mask read rule (a stereo twin's pixel shader)
+            po.firstFocusViewport = 2;
+            po.maskProducer = false;
+            po.screenMasks = true;
+            const dxil::IrEdit e = dxil::transform_ir(ir, po);
+            if (!e.error.empty()) {
+                ++refused;
+                ++errors["read rule: " + e.error.substr(0, 120)];
+                refusedFiles.push_back(name + ": " + e.error);
+                continue;
+            }
+            const size_t at = e.notes.find("screen masks: left: ");
+            if (at != std::string::npos) {
+                std::string why = e.notes.substr(at + 20);
+                why = why.substr(0, why.find(';'));
+                ++left[why];
+            }
+            if (e.maskReads.empty()) continue;
+            ++readers;
+            ++readerOk;
+            for (const dxil::MaskRead& m : e.maskReads)
+                ++keys["cb space" + std::to_string(m.cbSpace) + " b" + std::to_string(m.cbReg) + " register " +
+                       std::to_string(m.reg) + "." + "xyzw"[m.comp] + " (slot " + std::to_string(m.slot) + ")"];
+            if (container) {
+                ++readerContainers;
+                const dxil::Result rr = dxil::rewrite(bytes.data(), bytes.size(), po);
+                readerValid += rr.error.empty() ? 1 : 0;
+                if (!rr.error.empty()) ++errors["read rule assembled: " + rr.error.substr(0, 120)];
+            }
+        }
+    }
+    for (const std::string& p : producerFiles) std::printf("  producer %s\n", p.c_str());
+    for (const auto& [set, n] : mappedSets) std::printf("  producer bindings %4d:%s\n", n, set.c_str());
+    for (const auto& [k, n] : keys) std::printf("  mask index %4d shaders: %s\n", n, k.c_str());
+    for (const auto& [w, n] : left) std::printf("  read left %4d shaders: %s\n", n, w.c_str());
+    for (const auto& [w, n] : errors) std::printf("  refused %4d: %s\n", n, w.c_str());
+    for (size_t i = 0; i < refusedFiles.size() && i < 20; ++i)
+        std::printf("  refused file %s\n", refusedFiles[i].c_str());
+    std::printf(
+        "dxil gate screen masks corpus: pixel_shaders=%d (containers %d) producers=%d mapped=%d validated=%d of %d "
+        "containers, eye_uv_only=%d mask_readers=%d rewritten=%d validated=%d of %d containers, refused=%d -> %s\n",
+        ps, containers, producers, producerOk, producerValid, producerContainers, tcOnly, readers, readerOk,
+        readerValid, readerContainers, refused,
+        producers == producerOk && readers == readerOk && errors.empty() ? "PASS" : "CHECK (see the refusals)");
+    return errors.empty() ? 0 : 1;
+}
+
 // --proj-corpus <folder>: each stereo vertex shader's projection pair, or why none. PASS: at least one found, and every
 // pair found names the same rows (one copy a frame reads them, from whichever pipeline draws first).
 int proj_corpus(const std::filesystem::path& folder) {
@@ -3546,6 +3647,11 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--eye-corpus") == 0 && i + 1 < argc) {
             if (!dxil::dxc_load().compiler) return std::puts("eye corpus: no dxcompiler.dll"), 1;
             return eye_corpus(argv[i + 1]);
+        } else if (std::strcmp(argv[i], "--mask-corpus") == 0 && i + 1 < argc) {
+            if (!dxil::dxc_load().compiler) return std::puts("mask corpus: no dxcompiler.dll"), 1;
+            std::vector<std::filesystem::path> folders;
+            for (int k = i + 1; k < argc; ++k) folders.push_back(argv[k]);
+            return mask_corpus(folders);
         } else if (std::strcmp(argv[i], "--mask-ir") == 0 && i + 2 < argc) {
             if (!dxil::dxc_load().compiler) return std::puts("mask ir: no dxcompiler.dll"), 1;
             return mask_ir(argv[i + 1], argv[i + 2]);

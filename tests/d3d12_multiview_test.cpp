@@ -2272,6 +2272,8 @@ void doubling_logic_checks() {
 constexpr double kMaskEdgePx = 34.5;
 struct MaskRun {
     int focusWrong = -1, eyesWrong = -1;
+    int otherIndexWrong =
+        -1;  // (on) the material's index changed to another slot naming the same texture: the eye mask
     double edge[2] = {-1, -1};  // each eye's edge (world x) as its focus view shows it
     uint32_t pixels = 0;
     mv::ScreenMaskCounts counts;
@@ -2452,6 +2454,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     r.device->CreateShaderResourceView(depthRoom.Get(), &sv, cpuAt(kDepthSlot));
     sv.Format = DXGI_FORMAT_R32G32_FLOAT;
     r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex));
+    r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex + 1));  // (another pass's index)
     D3D12_CPU_DESCRIPTOR_HANDLE rt[3];
     ID3D12Resource* const targets[3] = {depthRoom.Get(), maskRoom.Get(), colourRoom.Get()};
     for (UINT i = 0; i < 3; ++i) {
@@ -2568,6 +2571,22 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 out.eyesWrong += s0[(y * kAtlasW + e * kEye + x) * 4] == want0 ? 0 : 1;
             }
     }
+    if (on) {  // a draw whose index isn't the value resolved (another pass, a mirror): its focus views read the eye mask
+        uint32_t* f = nullptr;
+        cb->Map(0, nullptr, reinterpret_cast<void**>(&f));
+        f[128 + 21] = kMaskIndex + 1;
+        cb->Unmap(0, nullptr);
+        record();
+        const std::vector<float> o1 = read_slice(r, colourRoom.Get(), 1);
+        out.otherIndexWrong = 0;
+        for (int e = 0; e < 2; ++e)
+            for (UINT y = 0; y < used.focusH; ++y)
+                for (UINT x = 0; x < used.focusW; ++x) {
+                    const UINT ax = e * used.focusW + x;
+                    const double eyePx = rr[8 + 8 * e + 2] + (ax + 0.5 - rr[8 + 8 * e]) * rr[8 + 8 * e + 4] - e * kEye;
+                    out.otherIndexWrong += o1[(y * kAtlasW + ax) * 4] == (eyePx < kMaskEdgePx ? 1.0f : 0.0f) ? 0 : 1;
+                }
+    }
     out.errors = errors(on ? "screen masks" : "screen masks off");
     mv::set_screen_masks(false);
     return out;
@@ -2599,6 +2618,14 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
           "eyes, from our producer twin's slice 1 through the index's table slot; the eyes untouched");
     check(off.focusWrong > 0 && off.eyesWrong == 0 && off.errors == 0,
           "screen masks: control, the masks off magnify the eye's mask in the focus views (the edge off)");
+    std::printf(
+        "d3d12 multiview gate screen masks other index control: the material's index changed to another (a second "
+        "pass, "
+        "a mirror), focus_wrong=%d (the eye mask, as off: %d) -> %s\n",
+        on.otherIndexWrong, off.focusWrong,
+        on.otherIndexWrong == off.focusWrong ? "FAIL as it must" : "CHECK (another index read our slice)");
+    check(on.otherIndexWrong == off.focusWrong,
+          "screen masks: a draw whose index differs from the value resolved reads the eye mask (the guard per draw)");
 }
 
 bool service_checks() {

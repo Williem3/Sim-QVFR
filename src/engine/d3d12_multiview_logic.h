@@ -21,8 +21,9 @@
 namespace simqvfr::mv12 {
 
 // The remap constants' rows (dxil_rewrite.h kRemapRows): 0-5 as there, row 6.x the focus flag (1 in the focus pass),
-// row 7 the focus screen masks' (the atlas size; the slots resolved: written by the service each frame).
-inline constexpr uint32_t kRows = 8;
+// row 7 the focus screen masks' (the atlas size; the slots resolved), rows 8-15 the index values they were resolved for
+// (written by the service each frame).
+inline constexpr uint32_t kRows = 16;
 inline constexpr uint32_t kCbvBytes = 256;  // one constant buffer view of them, aligned as D3D12 asks
 
 // ---- the room: an eye-atlas texture made with a second array slice ----
@@ -299,10 +300,12 @@ inline void remap_rows(const Geometry& g, bool focus, float (&rows)[kRows * 4]) 
 }
 
 // Row 7's resolved slots (z: 0-31, w: 32-63) as their bits (the pixel shader reads them as words).
-inline void mask_bits(float (&rows)[kRows * 4], uint64_t bits) {
+// Rows 8-15: each resolved slot's index value at uint (slot & 31).
+inline void mask_bits(float (&rows)[kRows * 4], uint64_t bits, const uint32_t (&values)[32]) {
     const uint32_t lo = static_cast<uint32_t>(bits), hi = static_cast<uint32_t>(bits >> 32);
     std::memcpy(rows + 30, &lo, 4);
     std::memcpy(rows + 31, &hi, 4);
+    std::memcpy(rows + 32, values, sizeof(values));
 }
 
 // ACE-style single-pass stereo: two viewports of one size side by side from the target's left (an eye each).

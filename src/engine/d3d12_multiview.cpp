@@ -7376,10 +7376,10 @@ bool remake_descriptor(const ViewRec& rec, uint32_t id, HeapRec& heap, UINT inde
 
 struct MaskKey {
     dxil::MaskRead read;
-    bool contested = false;           // two indices named this slot: neither resolved
     ID3D12Resource* named = nullptr;  // the texture the last value read named (no reference; null: none)
     ViewRec rec{};                    // ... its view as the game made it
     uint32_t stable = 0;              // reads in a row that named it
+    uint32_t value = 0;               // the index value last read back
     uint64_t copied = 0;              // the frame (+1) its value was last copied in
     uint64_t readOf = 0;              // the frame (+1) its last value read back is of
     bool resolved = false;
@@ -7397,25 +7397,16 @@ const char* mask_comp(int c) {
     return c >= 0 && c < 4 ? kNames[c] : "?";
 }
 
-// A twin made with the rules: its indices known (a slot two indices name is contested: neither resolved), one line.
+// A twin made with the rules: its indices known (by table slot), one line.
 void masks_register(const Job& job, const MaskInfo& m) {
     std::string text;
     {
         std::lock_guard<std::mutex> lock(maskLock);
         for (const dxil::MaskRead& r : m.reads) {
-            auto [it, made] = maskKeys.try_emplace(r.slot);
-            MaskKey& k = it->second;
-            if (made) {
-                k.read = r;
-            } else if (!k.contested &&
-                       (k.read.cbSpace != r.cbSpace || k.read.cbReg != r.cbReg || k.read.reg != r.reg ||
-                        k.read.comp != r.comp || k.read.srvSpace != r.srvSpace || k.read.srvLower != r.srvLower)) {
-                k.contested = true;
-                logf(
-                    "d3d12 multiview: screen masks: slot %d named by two indices (register %d.%s and %d.%s): both "
-                    "keep the eye mask",
-                    r.slot, k.read.reg, mask_comp(k.read.comp), r.reg, mask_comp(r.comp));
-            }
+            // (a slot two indices name, the same register in two buffers or 16 registers apart: one key; each read's
+            // own index is compared with the slot's value in the shader, so a read of another value keeps its mask)
+            const auto [it, made] = maskKeys.try_emplace(r.slot);
+            if (made) it->second.read = r;
             char one[160];
             std::snprintf(one, sizeof(one),
                           "%sthe index at cb space%u b%u register %d.%s -> slot %d (bindless t%u space%u)",
@@ -7582,7 +7573,7 @@ void mask_capture(List* l, ListState& s, const MaskInfo& m) {
         std::lock_guard<std::mutex> lock(maskLock);
         for (const dxil::MaskRead& r : m.reads) {
             const auto it = maskKeys.find(r.slot);
-            if (it == maskKeys.end() || it->second.contested || it->second.copied == f || n == kMaskCopyKeys) continue;
+            if (it == maskKeys.end() || it->second.copied == f || n == kMaskCopyKeys) continue;
             D3D12_GPU_VIRTUAL_ADDRESS at = 0;
             int table = -1;
             UINT desc = 0;
@@ -7793,7 +7784,7 @@ const char* mask_verdict_text(int v) {
         case kMaskResolved:
             return "names a room texture our producer twin wrote: the focus views read its slice 1";
         case kMaskContested:
-            return "shares its slot with another index: the eye mask kept";
+            return "shares its value row with another resolved slot (32 apart): the eye mask kept";
         case kMaskNoRead:
             return "not read back yet: the eye mask kept";
         case kMaskNoView:
@@ -7808,7 +7799,8 @@ const char* mask_verdict_text(int v) {
             return "not copied for a while (no draw that reads it): the eye mask kept";
     }
 }
-uint64_t masks_frame(uint32_t next) {
+uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
+    std::memset(values, 0, sizeof(values));
     if (!opts.screenMasks) return 0;
     const int64_t t0 = ticks();
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
@@ -7858,17 +7850,16 @@ uint64_t masks_frame(uint32_t next) {
             if (b.heap && b.start < b.heap->count && b.value < b.heap->count - b.start &&
                 rec_of(b.heap->ids[b.start + b.value].load(std::memory_order_relaxed), rec) && rec.kind == 1)
                 named = rec.resource;
-            k.stable = named && named == k.named ? k.stable + 1 : 1;
+            k.stable = named && named == k.named && b.value == k.value ? k.stable + 1 : 1;
             k.named = named;
+            k.value = b.value;
             k.rec = rec;
             k.readOf = b.frame;
             maskReadsDone.fetch_add(1, std::memory_order_relaxed);
         }
         for (auto& [slot, k] : maskKeys) {
             int v = kMaskResolved;
-            if (k.contested)
-                v = kMaskContested;
-            else if (!k.readOf)
+            if (!k.readOf)
                 v = kMaskNoRead;
             else if (k.readOf + kMaskLag + 30 < now)
                 v = kMaskStale;
@@ -7880,9 +7871,14 @@ uint64_t masks_frame(uint32_t next) {
                 v = kMaskNotProduced;
             else if (k.stable < 2)
                 v = kMaskUnstable;
+            // (two resolved slots whose value rows (slot & 31) are one: neither, the row can hold one value)
+            if (v == kMaskResolved)
+                for (const auto& [other, ok] : maskKeys)
+                    if (other != slot && (other & 31) == (slot & 31) && ok.resolved) v = kMaskContested;
             k.resolved = v == kMaskResolved;
             if (k.resolved) {
                 bits |= 1ull << slot;
+                values[slot & 31] = k.value;
                 writes.push_back({slot, k.named, k.rec});
             } else {
                 writes.push_back({slot, nullptr, {}});
@@ -12188,16 +12184,17 @@ void frame(const Geometry& g) {
     }
     if (!constantsMapped) return;
     const uint32_t next = (frameSlot.load() + 1) % kFrames;
-    const uint64_t maskBits = masks_frame(next);  // (focus screen masks: the slots resolved, their tables written)
+    uint32_t maskValues[32];
+    const uint64_t maskBits = masks_frame(next, maskValues);  // (focus screen masks: the slots resolved, their tables)
     float rows[kRows * 4];
     for (int focus = 0; focus < 2; ++focus) {
         remap_rows(g, focus != 0, rows);
-        if (focus) mask_bits(rows, maskBits);  // (the flag-0 constants: none, the eye masks)
+        if (focus) mask_bits(rows, maskBits, maskValues);  // (the flag-0 constants: none, the eye masks)
         std::memcpy(constantsMapped + (next * kViewsPerFrame + focus) * kCbvBytes, rows, sizeof(rows));
     }
     for (int e = 0; e < 2; ++e) {
         per_eye_rows(g, e, rows);
-        mask_bits(rows, maskBits);
+        mask_bits(rows, maskBits, maskValues);
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 2 + e) * kCbvBytes, rows, sizeof(rows));
     }
     AcquireSRWLockExclusive(&geometryLock);
