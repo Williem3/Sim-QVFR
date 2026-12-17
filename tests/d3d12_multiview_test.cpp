@@ -1024,40 +1024,60 @@ void focus_aa_logic_checks() {
 // The vectors' pass on WARP: RG16F in, x scale + shift, RG16F out, every texel as the formula says.
 // A carried state is exact only as D3D12 keeps it: set by an explicit barrier, a texture without simultaneous access,
 // its list submitted already, on the queue the list we record into runs on (d3d12_multiview_logic.h).
-// The submit-time state book (aa_splice): each submitted list's explicit end states applied in order give a
-// subresource's state at the next list's start; an all-subresources barrier replaces every earlier entry.
+// The submit-time state book (aa_splice). A list's end states as the barrier hook leaves them (ListState::states):
+// an all-subresources barrier erases the per-subresource entries before it, a later per-subresource one sits beside
+// it. Applied in submission order, they give each subresource's state at the next list's start.
 void state_book_checks() {
     int room = 0, other = 0;
-    mv::StateBook book;
-    std::map<std::pair<const void*, uint32_t>, uint32_t> a, b, c;
-    a[{&room, UINT32_MAX}] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;  // (list A: the whole room)
-    b[{&room, 1}] = D3D12_RESOURCE_STATE_COPY_SOURCE;                     // (list B: slice 1 only)
-    c[{&room, UINT32_MAX}] = D3D12_RESOURCE_STATE_RENDER_TARGET;          // (list C: the whole room again)
-    uint32_t st = 0;
-    book.apply(a);
-    const bool afterA = book.get(&room, 1, st) && st == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    book.apply(b);
-    uint32_t s0 = 0, s1 = 0;
-    const bool afterB = book.get(&room, 0, s0) && s0 == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
-                        book.get(&room, 1, s1) && s1 == D3D12_RESOURCE_STATE_COPY_SOURCE;
-    book.apply(c);
-    const bool afterC = book.get(&room, 1, st) && st == D3D12_RESOURCE_STATE_RENDER_TARGET;
-    const bool unknown = !book.get(&other, 0, st);
-    book.forget(&room);
-    const bool forgot = !book.get(&room, 0, st);
-    // the control: B's state taken without C applied (ours put before C) is not C's
-    mv::StateBook early;
-    early.apply(a), early.apply(b);
-    const bool controlDiffers = early.get(&room, 1, st) && st != D3D12_RESOURCE_STATE_RENDER_TARGET;
-    const bool pass = afterA && afterB && afterC && unknown && forgot;
-    std::printf("d3d12 multiview gate state book: after_a=%d after_b=%d after_c=%d unknown=%d forgot=%d -> %s\n",
-                afterA ? 1 : 0, afterB ? 1 : 0, afterC ? 1 : 0, unknown ? 1 : 0, forgot ? 1 : 0,
-                pass ? "PASS" : "CHECK (see the FAIL line)");
-    std::printf("d3d12 multiview gate state book control: the state before list C applied differs=%d -> %s\n",
-                controlDiffers ? 1 : 0, controlDiffers ? "FAIL as it must" : "CHECK (no difference)");
-    check(pass && controlDiffers,
-          "state book: end states applied in submission order, all-subresources barriers "
-          "replace per-subresource ones, a resource forgotten when its room goes");
+    using Map = std::map<std::pair<const void*, uint32_t>, uint32_t>;
+    const uint32_t srv = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, rt = D3D12_RESOURCE_STATE_RENDER_TARGET,
+                   cs = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // ALL -> RT, then sub 0 -> COPY_SOURCE (one list): sub 0 COPY_SOURCE, sub 1 RT
+    const Map allThenSub{{{&room, UINT32_MAX}, rt}, {{&room, 0}, cs}};
+    // sub 0 -> COPY_SOURCE, then ALL -> RT (one list; the hook erased sub 0): every subresource RT
+    const Map subThenAll{{{&room, UINT32_MAX}, rt}};
+    mv::StateBook a;
+    a.apply(Map{{{&room, UINT32_MAX}, srv}});
+    a.apply(allThenSub);
+    uint32_t s0 = 0, s1 = 0, st = 0;
+    const bool okAllThenSub = a.get(&room, 0, s0) && s0 == cs && a.get(&room, 1, s1) && s1 == rt;
+    mv::StateBook b;
+    b.apply(Map{{{&room, 0}, cs}});
+    b.apply(subThenAll);
+    const bool okSubThenAll = b.get(&room, 0, s0) && s0 == rt && b.get(&room, 1, s1) && s1 == rt;
+    const bool unknown = !a.get(&other, 0, st);
+    a.forget(&room);
+    const bool forgot = !a.get(&room, 0, st);
+    // the control: the same entries applied in key order (UINT32_MAX last) wipe sub 0's later barrier
+    std::map<std::pair<const void*, uint32_t>, uint32_t> naive{{{&room, UINT32_MAX}, srv}};
+    for (const auto& [key, state] : allThenSub) {
+        if (key.second == UINT32_MAX)
+            naive.erase(naive.lower_bound({key.first, 0}), naive.upper_bound({key.first, UINT32_MAX}));
+        naive[key] = state;
+    }
+    const auto n0 = naive.find({&room, 0});
+    const bool naiveWrong = n0 == naive.end() || n0->second != cs;
+    // the book's refusals
+    const bool refusals = mv::book_refusal(true, true, rt, false, false) == nullptr &&
+                          mv::book_refusal(false, true, rt, false, false) != nullptr &&  // barriers not followed
+                          mv::book_refusal(true, false, rt, false, false) != nullptr &&  // no barrier set it
+                          mv::book_refusal(true, true, rt, false, true) != nullptr &&    // another queue moved it
+                          mv::book_refusal(true, true, rt, true, false) != nullptr &&    // simultaneous access
+                          mv::book_refusal(true, true, 0, false, false) != nullptr;      // COMMON: may be promoted
+    const bool pass = okAllThenSub && okSubThenAll && unknown && forgot && refusals;
+    std::printf(
+        "d3d12 multiview gate state book: all_then_sub=%d sub_then_all=%d unknown=%d forgot=%d refusals=%d "
+        "-> %s\n",
+        okAllThenSub ? 1 : 0, okSubThenAll ? 1 : 0, unknown ? 1 : 0, forgot ? 1 : 0, refusals ? 1 : 0,
+        pass ? "PASS" : "CHECK (see the FAIL line)");
+    std::printf(
+        "d3d12 multiview gate state book control: entries applied in key order lose sub 0's later barrier=%d "
+        "-> %s\n",
+        naiveWrong ? 1 : 0, naiveWrong ? "FAIL as it must" : "CHECK (no difference: the order isn't tested)");
+    check(pass && naiveWrong,
+          "state book: all-subresources entries first, then per-subresource ones (both orders "
+          "of one list's barriers); refused: not followed, not set, another queue, simultaneous "
+          "access, COMMON");
 }
 
 void carried_state_checks() {

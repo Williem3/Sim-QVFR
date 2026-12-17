@@ -419,9 +419,10 @@ ID3D12Resource* strict_exposure(ID3D12GraphicsCommandList* l, StrictDlss::Eye& m
                                      D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                      D3D12_RESOURCE_FLAG_NONE};
         if (ad.Width != 1 || ad.Height != 1 || FAILED(l->GetDevice(IID_PPV_ARGS(&d))) ||
-            FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &od,
-                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
-                                              IID_PPV_ARGS(&me.exposure)))) {
+            (me.exposureCopies = 0,  // (a new 1x1: no copy in it yet)
+             FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &od,
+                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                               IID_PPV_ARGS(&me.exposure))))) {
             me.exposure.Reset();
             why = "ACE's exposure texture isn't 1x1, or ours wasn't made";
             return nullptr;
@@ -479,7 +480,8 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
 }
 
 int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
-    if (!in || in->size < sizeof(SqvfrFocusUpscale) || in->eye < 0 || in->eye > 1 || !in->list) return 0;
+    // (read as far as its size: gameList, appended later, only when the core's struct holds it)
+    if (!in || in->size < offsetof(SqvfrFocusUpscale, gameList) || in->eye < 0 || in->eye > 1 || !in->list) return 0;
     std::lock_guard<std::mutex> hold(sd.lock);
     auto* l = static_cast<ID3D12GraphicsCommandList*>(in->list);
     simqvfr::focus_ngx::EyeEval e;

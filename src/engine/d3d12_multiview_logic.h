@@ -1070,13 +1070,21 @@ inline FocusPlace focus_place(const Geometry& g, int e) {
 struct StateBook {
     using Key = std::pair<const void*, uint32_t>;
     std::map<Key, uint32_t> s;
+    // `end`: a list's end states as ListState::states holds them, already resolved in barrier order (an
+    // all-subresources barrier erases the per-subresource entries before it; a later per-subresource one overrides
+    // it). So its all-subresources entries go first (each replacing every entry of that resource), then the
+    // per-subresource ones (a map orders UINT32_MAX last, so key order would let the all-entry wipe them).
     template <typename Map>
-    void apply(const Map& end) {  // (end: key (resource, subresource) -> state, as ListState::states)
-        for (const auto& [key, state] : end) {
-            const void* r = key.first;
-            if (key.second == UINT32_MAX) s.erase(s.lower_bound({r, 0}), s.upper_bound({r, UINT32_MAX}));
-            s[{r, static_cast<uint32_t>(key.second)}] = static_cast<uint32_t>(state);
-        }
+    void apply(const Map& end) {
+        for (const auto& [key, state] : end)
+            if (key.second == UINT32_MAX) {
+                const void* r = key.first;
+                s.erase(s.lower_bound({r, 0}), s.upper_bound({r, UINT32_MAX}));
+                s[{r, UINT32_MAX}] = static_cast<uint32_t>(state);
+            }
+        for (const auto& [key, state] : end)
+            if (key.second != UINT32_MAX)
+                s[{key.first, static_cast<uint32_t>(key.second)}] = static_cast<uint32_t>(state);
     }
     bool get(const void* r, uint32_t sub, uint32_t& out) const {
         if (const auto it = s.find({r, sub}); it != s.end()) return out = it->second, true;
@@ -1085,6 +1093,20 @@ struct StateBook {
     }
     void forget(const void* r) { s.erase(s.lower_bound({r, 0}), s.upper_bound({r, UINT32_MAX})); }
 };
+
+// A state taken from a queue's book is used only when it is still the resource's state where our work runs: the core
+// follows the barriers (`tracking`: stage post on, every list in the submissions known), an earlier list on this
+// queue set it, no list on another queue moved it since, it doesn't decay (no simultaneous access), and it isn't
+// COMMON (a list ahead in the same ExecuteCommandLists may have promoted it, which only decays at the call's end).
+// Null: use it; else why not.
+inline const char* book_refusal(bool tracking, bool found, uint32_t state, bool simultaneous, bool otherQueueLast) {
+    if (!tracking) return "the core doesn't follow every list's barriers on this queue";
+    if (!found) return "no list submitted on this queue set its state with a barrier";
+    if (otherQueueLast) return "a list on another queue moved it last";
+    if (simultaneous) return "a simultaneous-access texture: its state decays to COMMON between submissions";
+    if (state == 0) return "COMMON: a list ahead in the same submission may have promoted it";
+    return nullptr;
+}
 
 // A room texture's state carried from a list closed before (not moved by the list we record into) is exact only when
 // D3D12 keeps it across ExecuteCommandLists and that list runs before ours: it was set by an explicit barrier (a
