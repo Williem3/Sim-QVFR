@@ -1,17 +1,23 @@
 // Assetto Corsa's mod, 0.9.5: phase 7's gate lines (mod_gate_logic.h), the cost's timers in both launches, the stock
-// numbers of the off-test launch, and the off test's pass-through. Built with the SDK alone.
+// numbers of the off-test launch, and the off test's pass-through. 0.9.17: the fence measure and plain QVFR's cycle
+// (ac_qvfr_ab; mod_fence_logic.h, mod_fence_draw.h), at the end of this file. Built with the SDK alone.
 #include "mod_w0.h"
 
 #include <windows.h>
 
 #include <d3d11.h>
+#include <d3dcompiler.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
 
 #include "mod.hpp"
+#include "mod_multi_view.hpp"
 
 namespace acmod {
 
@@ -293,6 +299,1003 @@ void W0::gate_lines() {
     const std::wstring path = stock_path(host_);
     const GateCost stock = stock_parse(read_file(path));
     line(gate_cost(cost_now(), stock, "read from " + narrow(path), pass));
+}
+
+// ---- 0.9.17: the fence measure and plain QVFR's cycle (ac_qvfr_ab, ini only, off by default) ----
+// The measure reads eye 0's scene colour at its scene's end (its samples averaged: the resolve the post takes) with its
+// multisampled depth, its focus view's scene in the room the same way, and its focus picture after W2's atlas; per tile
+// flips and solid events (mod_fence_logic.h), a phase's lines at its end. The cycle switches one thing a phase
+// (fence_variant) and the marker shows the phase's place in both eyes and focus pictures. Every GPU step on the fence
+// pass's own deferred context, executed restoring the game's state.
+
+namespace {
+
+constexpr uint64_t kFenceSummaryEvery = 600;  // W0's summary period (mod_w0.cpp kSummaryEvery): its sampled frame
+constexpr uint64_t kFenceCensusFrame = 600;   // the census's first line, session frames in
+constexpr uint32_t kFenceEventLines = 10;
+constexpr size_t kFencePendingMax = 24;  // read-backs waiting (8 frames of 3 views): more, the oldest waited for
+const char* const kFenceViewName[3] = {"eye0", "eye0_focus_scene", "eye0_focus_picture"};
+
+double fence_qpc_s(int64_t a, int64_t b) {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return static_cast<double>(b - a) / static_cast<double>(f.QuadPart);
+}
+
+DXGI_FORMAT fence_read_format(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+            return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return f;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+bool fence_float_format(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+           f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+           f == DXGI_FORMAT_R32G32B32A32_TYPELESS;
+}
+
+std::string fence_narrow(const std::wstring& w) {
+    std::string s;
+    for (wchar_t c : w) s += c < 128 ? static_cast<char>(c) : '?';
+    return s;
+}
+
+// The census's look at a dumped pixel shader (ac_dump_shaders writes <captures>\shaders\ps-<hash>.dxbc).
+std::string fence_asm_of(const SqvfrHost* host, bool identified, uint64_t hash) {
+    if (!identified) return "bytecode not known (no identity: made before the service saw the device)";
+    char name[17];
+    sqvfr::multi_view_shader_name(hash, name);
+    const wchar_t* dir = host && host->captures_dir ? host->captures_dir() : L"";
+    std::wstring path = std::wstring(dir) + L"\\shaders\\ps-";
+    for (const char* c = name; *c; ++c) path += static_cast<wchar_t>(*c);
+    path += L".dxbc";
+    std::ifstream in(path, std::ios::binary);
+    const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (code.size() < 20) return "bytecode not dumped (ac_dump_shaders=1 writes it)";
+    ID3DBlob* text = nullptr;
+    if (FAILED(D3DDisassemble(code.data(), code.size(), 0, nullptr, &text)) || !text)
+        return "bytecode dumped but not disassembled";
+    const std::string t(static_cast<const char*>(text->GetBufferPointer()), text->GetBufferSize());
+    text->Release();
+    return fence_asm_text(fence_scan_asm(t));
+}
+
+}  // namespace
+
+void W0::fence_session_start() {
+    fenceOn_ = fenceCycle_ = false;
+    fenceVar_ = FenceVariant();
+    fencePhase_ = -1;
+    fenceFrames_ = 0;
+    fenceA2c_ = fenceGuardRestore_ = false;
+    fencePending_.clear();
+    fenceDropped_ = fenceWaited_ = 0;
+    for (FenceTracker& t : fenceTrack_) t.reset();
+    for (auto& phase : fenceTally_)
+        for (FenceTally& t : phase) t = FenceTally();
+    for (int v = 0; v < 3; ++v) {
+        fenceLastQpc_[v] = 0;
+        fenceLastPhase_[v] = -1;
+    }
+    fenceFocusMixed_.clear();
+    fenceFocusMixedFrame_ = UINT64_MAX;
+    fenceFocusUnmatched_ = fenceOffThread_ = 0;
+    for (uint64_t& n : fenceResolves_) n = 0;
+    for (FenceRec& r : fenceRec_) r = FenceRec();
+    fenceFrameQpc_ = 0;
+    fenceBoxKnown_ = false;
+    fenceEventsSaid_ = 0;
+    fenceSizeMark_ = w3c_.sizeChanges;
+    fenceCensus_.clear();
+    fenceCensusAt_ = -1;
+    for (int e = 0; e < 2; ++e) {
+        fenceResolve_[e] = nullptr;
+        fenceResolveFrame_[e] = fenceMarked_[e] = UINT64_MAX;
+        fenceMarkRes_[e] = nullptr;
+        std::memset(fenceFocusMarkRect_[e], 0, sizeof(fenceFocusMarkRect_[e]));
+    }
+    fenceMarkSaid_ = fenceFocusMarkSaid_ = fenceMeasureSaid_ = false;
+    fenceCaptures_ = 0;
+    if (!fenceSettings_.ab) return;
+    if (upSettings_.on && upSettings_.ab) {
+        log(printf_string(
+            "ac fence: ac_qvfr_ab 1 set aside (session %u): ac_upscale_ab 1 runs its own cycle and marker "
+            "this launch",
+            sessions_));
+        return;
+    }
+    fenceOn_ = true;
+    fenceCycle_ = !stock_.load() && w2Settings_.on;
+    std::string phases;
+    for (size_t i = 0; i < fence_list_size(fenceSettings_); ++i) {
+        const int ph = fenceSettings_.list.empty() ? static_cast<int>(i) : fenceSettings_.list[i];
+        const FenceVariant v = fence_variant(ph);
+        phases += printf_string("%s%c %s", phases.empty() ? "" : "; ", v.letter, v.what);
+    }
+    const std::string marker =
+        fenceSettings_.marker
+            ? printf_string(
+                  "on (ac_qvfr_ab_marker 1): k white squares for the k-th phase of the list, %.0f%% of the width "
+                  "in from the nasal side, %.0f%% of the height up, in both eyes and both focus pictures",
+                  fenceSettings_.markerX, fenceSettings_.markerY)
+            : std::string("off (ac_qvfr_ab_marker 0)");
+    const std::string what =
+        stock_.load() ? std::string(
+                            "the off test: the game as without Sim-QVFR, measured as phase stock (no switch, no "
+                            "marker)")
+        : fenceCycle_ ? printf_string(
+                            "the cycle %s, %llu frames a phase (ac_qvfr_ab_phases, ac_qvfr_ab_frames): %s; the "
+                            "marker %s",
+                            fence_list_text(fenceSettings_).c_str(),
+                            static_cast<unsigned long long>(fenceSettings_.frames), phases.c_str(), marker.c_str())
+                      : std::string("no cycle (W2 off: no focus view): the measure alone, as phase a");
+    const std::string capture =
+        fenceSettings_.capture
+            ? printf_string(
+                  "on (ac_fence_capture 1): crops of eye 0 at the first %d large events and the frame before, "
+                  "written beside the log",
+                  kFenceCaptures)
+            : std::string("off (ac_fence_capture 0)");
+    log(printf_string(
+        "ac fence: on (ac_qvfr_ab 1, session %u): %s; eye 0's scene colour measured at its scene's end (its samples "
+        "averaged: the resolve the post takes)%s, in tiles of %d px: flips over the steady tiles and solid events (a "
+        "see-through tile's luma variance under %.0f%% of its slow reference's while its mean moves by over %.2f, for "
+        "1 "
+        "to %d frames, then back), see-through tiles apart (over %.0f%% of their pixels' depth samples %.0f%% apart); "
+        "capture %s",
+        sessions_, what.c_str(),
+        stock_.load() ? ""
+                      : ", its focus view's scene in the room the same way, and its focus picture after W2's atlas",
+        kFenceTile, 100.0 * kFenceVarFrac, kFenceMove, kFenceMaxLen, 100.0 * kFenceSeeShare, 100.0 * kFenceMixedRel,
+        capture.c_str()));
+    if (fenceSettings_.listBad)
+        log("ac fence: ac_qvfr_ab_phases=" + fenceSettings_.listText + " holds no phase letter a-i: every phase taken");
+    bool must = false;
+    log(fence_control_line(must) + printf_string(" [session %u]", sessions_));
+}
+
+void W0::fence_session_end() {
+    if (fenceOn_) {
+        const bool here = context_ && GetCurrentThreadId() == renderThread_.load();
+        if (here) {
+            fence_read(context_, true);
+            fence_capture_read(context_, true);
+        }
+        fence_phase_apply(-1);  // (phases b and g: the switch put back)
+        // Every phase measured, final, and the ranking.
+        for (int v = 0; v < 3; ++v) {
+            std::vector<std::pair<double, std::string>> flips, events;
+            for (int ph = 0; ph <= kFencePhases; ++ph) {
+                const FenceTally& t = fenceTally_[ph][v];
+                if (!t.frames) continue;
+                bool pass = false;
+                log(fence_flips_line(fence_phase_name(ph), ph == kFenceStock ? "Sim-QVFR off" : fence_variant(ph).what,
+                                     kFenceViewName[v], t, pass) +
+                    printf_string(" [session %u, final]", sessions_));
+                flips.emplace_back(fence_flip_share(t, 1), fence_phase_name(ph));
+                events.emplace_back(fence_event_rate(t, 0) + fence_event_rate(t, 1), fence_phase_name(ph));
+            }
+            if (flips.empty()) continue;
+            std::sort(flips.begin(), flips.end());
+            std::sort(events.begin(), events.end());
+            std::string a, b;
+            for (const auto& f : flips)
+                a += printf_string("%s%s %.4f%%", a.empty() ? "" : ", ", f.second.c_str(), f.first);
+            for (const auto& e : events)
+                b += printf_string("%s%s %.1f", b.empty() ? "" : ", ", e.second.c_str(), e.first);
+            const std::string unmatched =
+                v == 2 ? printf_string(
+                             ", focus pictures without their scene's mixed shares %llu, composed off the "
+                             "render thread (not measured) %llu",
+                             static_cast<unsigned long long>(fenceFocusUnmatched_),
+                             static_cast<unsigned long long>(fenceOffThread_))
+                       : std::string();
+            log(
+                printf_string("ac gate fence-flips summary: view=%s phases by see-through flips over the steady tiles "
+                              "(fewest first): %s; by solid events per 1000 see-through tiles a minute: %s; read-backs "
+                              "waited for %llu, dropped %llu%s [session %u]",
+                              kFenceViewName[v], a.c_str(), b.c_str(), static_cast<unsigned long long>(fenceWaited_),
+                              static_cast<unsigned long long>(fenceDropped_), unmatched.c_str(), sessions_));
+        }
+        fence_census_line(true);
+    }
+    for (FencePending& p : fencePending_) drop(p.staging);
+    fencePending_.clear();
+    if (fenceGuardRestore_) drop(fenceGuardBlend_);
+    fenceGuardRestore_ = false;
+    drop(fenceSceneSrv_);
+    fenceSceneSrvOf_ = nullptr;
+    for (int e = 0; e < 2; ++e) drop(fenceMarkRtv_[e]);
+    for (FenceRingSlot& r : fenceRing_) {
+        drop(r.colourUav);
+        drop(r.mixedUav);
+        drop(r.colour);
+        drop(r.mixed);
+        r = FenceRingSlot();
+    }
+    for (FenceCaptureRead& c : fenceCaptureReads_) {
+        drop(c.colour);
+        drop(c.mixed);
+    }
+    fenceCaptureReads_.clear();
+    fenceDraw_.release();
+    fenceOn_ = fenceCycle_ = false;
+    fenceVar_ = FenceVariant();
+    fencePhase_ = -1;
+}
+
+// Phases b and g: their live switches set at the phase's start and put back at its end (the value they had).
+void W0::fence_phase_apply(int phase) {
+    const FenceVariant was = fenceVar_;
+    const FenceVariant now = phase >= 0 && phase < kFencePhases && fenceCycle_ ? fence_variant(phase) : FenceVariant();
+    if (now.fixedBox && !was.fixedBox) {
+        std::lock_guard<std::mutex> guard(w2Mutex_);
+        fenceSavedFollow_ = w3Follow_;
+        w3Follow_ = false;
+    } else if (!now.fixedBox && was.fixedBox) {
+        std::lock_guard<std::mutex> guard(w2Mutex_);
+        w3Follow_ = fenceSavedFollow_;
+    }
+    if (now.noW4 && !was.noW4) {
+        fenceSavedW4_ = w4Live_.load();
+        w4Live_.store(false);
+    } else if (!now.noW4 && was.noW4) {
+        w4Live_.store(fenceSavedW4_);
+    }
+    fenceVar_ = now;
+}
+
+void W0::fence_frame_begin(ID3D11DeviceContext* context) {
+    if (!fenceOn_) {
+        fenceVar_ = FenceVariant();
+        return;
+    }
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    const double interval = fenceFrameQpc_ ? 1000.0 * fence_qpc_s(fenceFrameQpc_, q.QuadPart) : 0.0;
+    fenceFrameQpc_ = q.QuadPart;
+    const uint64_t f = fenceFrames_++;
+    const int phase = stock_.load() ? kFenceStock : fenceCycle_ ? fence_phase(f, fenceSettings_) : 0;
+    if (phase != fencePhase_) {
+        if (fencePhase_ >= 0) fence_lines(fencePhase_, false);  // (the phase's numbers so far, every view)
+        fence_phase_apply(phase);
+        const FenceVariant v = fence_variant(phase);
+        const int slot = fence_slot(f, fenceSettings_);
+        const std::string place =
+            fenceCycle_ ? printf_string("; place %d of the list %s; the marker %d square%s%s", slot + 1,
+                                        fence_list_text(fenceSettings_).c_str(), slot + 1, slot ? "s" : "",
+                                        fenceSettings_.marker ? "" : " (not drawn: ac_qvfr_ab_marker 0)")
+                        : std::string();
+        const std::string apply =
+            !fenceCycle_ ? std::string()
+            : v.fixedBox ? printf_string("; ac_w3_follow off live (was %d, put back at the phase's end)",
+                                         fenceSavedFollow_ ? 1 : 0)
+            : v.noW4 ? printf_string("; ac_w4 off live (was %d, put back at the phase's end)", fenceSavedW4_ ? 1 : 0)
+            : v.redrawAll && !w5Settings_.on ? std::string("; ac_w5 is 0 this launch: no redraw, the phase draws as a")
+                                             : std::string();
+        log(printf_string("ac fence ab: phase %s (%s) from session frame %llu (frame %llu, session %u)%s%s",
+                          fence_phase_name(phase).c_str(),
+                          phase == kFenceStock ? "Sim-QVFR off: the game as without us" : v.what,
+                          static_cast<unsigned long long>(f), static_cast<unsigned long long>(current_), sessions_,
+                          place.c_str(), apply.c_str()));
+        fencePhase_ = phase;
+    }
+    {  // the frame before's resolve of eye 0's scene, counted
+        const FenceRec& before = fenceRec_[(current_ + kFenceRec - 1) % kFenceRec];
+        if (before.frame + 1 == current_) ++fenceResolves_[before.resolve & 3];
+    }
+    FenceRec& r = fenceRec_[current_ % kFenceRec];
+    r = FenceRec();
+    r.frame = current_;
+    r.intervalMs = interval;
+    r.phase = phase;
+    if (w3c_.sizeChanges != fenceSizeMark_) {  // (a size change seen during the frame before)
+        fenceSizeMark_ = w3c_.sizeChanges;
+        FenceRec& before = fenceRec_[(current_ + kFenceRec - 1) % kFenceRec];
+        if (before.frame + 1 == current_)
+            before.work += before.work.empty() ? "focus size change" : ", focus size change";
+    }
+    fence_read(context, false);
+    fence_capture_read(context, false);
+    if (f == kFenceCensusFrame) fence_census_line(false);
+}
+
+// An eye's scene draw about to go on: alpha-to-coverage? Its census (eye 0), this frame's record.
+void W0::fence_draw_before(ID3D11DeviceContext* context) {
+    fenceA2c_ = false;
+    fenceCensusAt_ = -1;
+    const int e = tracker_.eye();
+    if (boundKind_ != BindKind::Scene || tracker_.phase() != Phase::Scene || e < 0 || e > 1) return;
+    ID3D11BlendState* bs = nullptr;
+    float factor[4];
+    UINT mask = 0;
+    context->OMGetBlendState(&bs, factor, &mask);
+    if (!bs) return;
+    D3D11_BLEND_DESC bd = {};
+    bs->GetDesc(&bd);
+    fenceA2c_ = bd.AlphaToCoverageEnable != FALSE;
+    if (fenceA2c_ && e == 0) {
+        FenceRec& r = fenceRec_[current_ % kFenceRec];
+        if (r.frame == current_) {
+            ++r.a2c;
+            if (std::find(r.masks, r.masks + r.nMasks, mask) == r.masks + r.nMasks && r.nMasks < 4)
+                r.masks[r.nMasks++] = mask;
+            if (std::find(r.blends, r.blends + r.nBlends, bs) == r.blends + r.nBlends && r.nBlends < 4)
+                r.blends[r.nBlends++] = bs;
+        }
+        ID3D11PixelShader* ps = nullptr;
+        context->PSGetShader(&ps, nullptr, nullptr);
+        auto it =
+            std::find_if(fenceCensus_.begin(), fenceCensus_.end(), [&](const FenceCensus& c) { return c.ps == ps; });
+        if (it == fenceCensus_.end() && fenceCensus_.size() < kFenceCensusMax) {
+            FenceCensus c;
+            c.ps = ps;
+            if (ps) {
+                const PsInfo& i = ps_info(ps);
+                c.identified = i.identified;
+                c.hash = i.hash;
+                c.facts = i.facts;
+                c.posTwin = i.posTwin != nullptr;
+                c.scaleTwin = i.scaleTwin != nullptr;
+                c.msDims = i.marked;
+                c.seen = i.seen;
+            }
+            ID3D11VertexShader* vs = nullptr;
+            context->VSGetShader(&vs, nullptr, nullptr);
+            if (vs) {
+                const VsInfo& i = vs_info(vs);
+                c.vsIdentified = i.identified;
+                c.vsHash = i.hash;
+                c.vsNvTwin = i.nvTwin != nullptr;
+                c.vsInstTwin = i.instTwin != nullptr;
+                vs->Release();
+            }
+            fenceCensus_.push_back(c);
+            it = fenceCensus_.end() - 1;
+        }
+        if (it != fenceCensus_.end()) {
+            ++it->draws;
+            it->masks |= mask;
+            fenceCensusAt_ = static_cast<int>(it - fenceCensus_.begin());
+        }
+        if (ps) ps->Release();
+    }
+    bs->Release();
+}
+
+// Right before the draw (W1's state bound): how the census's draw reaches the focus view; phase i's guard.
+void W0::fence_draw_after_w1(ID3D11DeviceContext* context) {
+    if (fenceCensusAt_ >= 0 && fenceCensusAt_ < static_cast<int>(fenceCensus_.size())) {
+        FenceCensus& c = fenceCensus_[static_cast<size_t>(fenceCensusAt_)];
+        (w1Draw_ ? c.doubled : w5Pending_.on ? c.redrawn : c.alone) += 1;
+    }
+    if (!fenceVar_.guard || !fenceA2c_) return;
+    ID3D11BlendState* bs = nullptr;
+    float factor[4];
+    UINT mask = 0;
+    context->OMGetBlendState(&bs, factor, &mask);
+    context->OMSetBlendState(bs, factor, 0xffffffffu);
+    if (mask != 0xffffffffu) {  // (put back after the draw: the game's next draws keep its own mask)
+        fenceGuardRestore_ = true;
+        fenceGuardBlend_ = bs;
+        std::memcpy(fenceGuardFactor_, factor, sizeof(factor));
+        fenceGuardMask_ = mask;
+    } else if (bs) {
+        bs->Release();
+    }
+}
+
+void W0::fence_draw_after(ID3D11DeviceContext* context) {
+    if (fenceGuardRestore_) {
+        context->OMSetBlendState(fenceGuardBlend_, fenceGuardFactor_, fenceGuardMask_);
+        drop(fenceGuardBlend_);
+        fenceGuardRestore_ = false;
+    }
+    fence_post_draw_after(context);
+}
+
+ID3D11ShaderResourceView* W0::fence_scene_view() {
+    if (fenceSceneSrvOf_ == sceneResource_ && fenceSceneSrv_) return fenceSceneSrv_;
+    drop(fenceSceneSrv_);
+    fenceSceneSrvOf_ = sceneResource_;
+    auto* res = static_cast<ID3D11Resource*>(sceneResource_);
+    ID3D11Texture2D* t = nullptr;
+    if (!res || FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) || !t)
+        return nullptr;
+    D3D11_TEXTURE2D_DESC d = {};
+    t->GetDesc(&d);
+    t->Release();
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = fence_read_format(d.Format);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    if (sd.Format == DXGI_FORMAT_UNKNOWN || d.SampleDesc.Count < 2 || !(d.BindFlags & D3D11_BIND_SHADER_RESOURCE) ||
+        FAILED(device_->CreateShaderResourceView(res, &sd, &fenceSceneSrv_)))
+        fenceSceneSrv_ = nullptr;
+    return fenceSceneSrv_;
+}
+
+// Eye 0's scene is complete (its post's first draw): the eye's and its focus view's scene measured.
+void W0::fence_scene_end(ID3D11DeviceContext* context, int e) {
+    if (!fenceOn_ || e != 0 || !sceneResource_) return;
+    FenceRec& r = fenceRec_[current_ % kFenceRec];
+    const W2Eye& g = w2Frame_[0];
+    if (r.frame == current_) {
+        if (!stock_.load() && g.valid) {
+            const double ax = std::atan(g.centre[0]) * 57.29577951, ay = std::atan(g.centre[1]) * 57.29577951;
+            r.boxDeg = fenceBoxKnown_ ? std::hypot(ax - fenceBoxLast_[0], ay - fenceBoxLast_[1]) : 0.0;
+            fenceBoxLast_[0] = static_cast<float>(ax);
+            fenceBoxLast_[1] = static_cast<float>(ay);
+            fenceBoxKnown_ = true;
+        }
+        std::string w = r.work;
+        const auto add = [&](const char* what) { w += (w.empty() ? "" : ", ") + std::string(what); };
+        if (current_ % kFenceSummaryEvery == kFenceSummaryEvery - 2) add("W0's twins census (summary)");
+        if (carsFrame_) add("cars census");
+        if (carsLearn_) add("cars learning");
+        if (w1OffFrame_) add("W1 A/B frame without the focus view");
+        if (w1CompareFrame_) add("W1 compare");
+        if (selfCheckPending_) add("self-check");
+        if (!stock_.load()) add("the fixation read (every frame)");
+        r.work = w;
+    }
+    if (!fenceDraw_.tools(device_)) {
+        if (!fenceMeasureSaid_) {
+            fenceMeasureSaid_ = true;
+            log(printf_string(
+                "ac fence: the measure's shaders or deferred context couldn't be made (session %u): nothing "
+                "measured",
+                sessions_));
+        }
+        return;
+    }
+    ID3D11ShaderResourceView* colour = fence_scene_view();
+    ID3D11ShaderResourceView* depth = own_depth_view();
+    ID3D11Texture2D* t = nullptr;
+    D3D11_TEXTURE2D_DESC d = {};
+    if (SUCCEEDED(static_cast<ID3D11Resource*>(sceneResource_)
+                      ->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) &&
+        t) {
+        t->GetDesc(&d);
+        t->Release();
+    }
+    const uint32_t eyeW = sceneWide_.widened ? sceneWide_.askedW : d.Width,
+                   eyeH = sceneWide_.widened ? sceneWide_.askedH : d.Height;
+    // The depth terms: the camera's once read (frame generation's or the upscaler's), else AC's own (near 0.05 m).
+    const bool termsKnown = fgenSettled_;
+    const float a = termsKnown ? static_cast<float>(fgenTerms_[0]) : 1.0f,
+                b = termsKnown ? static_cast<float>(fgenTerms_[1]) : -0.05f;
+    if (!fenceMeasureSaid_) {
+        fenceMeasureSaid_ = true;
+        const std::string focus = !stock_.load() && g.valid
+                                      ? printf_string("; its focus view's scene at %.0f,%.0f %.0fx%.0f in the room",
+                                                      g.fv.x, g.fv.y, g.fv.w, g.fv.h)
+                                      : std::string();
+        log(printf_string(
+            "ac fence: measure (session %u, frame %llu): eye 0's scene colour %s %ux%u of %ux%u x%u%s; its depth %s; "
+            "the "
+            "depth terms %.9g %.9g (%s)%s",
+            sessions_, static_cast<unsigned long long>(current_), colour ? "read" : "NOT readable (no view of it)",
+            eyeW, eyeH, sceneWide_.widened ? sceneWide_.w : d.Width, sceneWide_.widened ? sceneWide_.h : d.Height,
+            d.SampleDesc.Count, sceneWide_.widened ? " (the eye's part of the widened target)" : " (as stock)",
+            depth ? "read (the mixed shares)" : "NOT readable (no mixed shares: every tile counted with the others)", a,
+            b, termsKnown ? "the camera's" : "Assetto Corsa's near 0.05 m: the camera wasn't read this launch",
+            focus.c_str()));
+    }
+    if (!colour || !eyeW || !eyeH) return;
+    const int32_t rect[4] = {0, 0, static_cast<int32_t>(eyeW), static_cast<int32_t>(eyeH)};
+    int32_t excl[4] = {0, 0, 0, 0};
+    const UmMarker m = fence_marker_now(g.view & 1);
+    if (m.count > 0)
+        for (int k = 0; k < 4; ++k) excl[k] = m.rect[k];
+    // ac_fence_capture: this frame's tone-mapped pixels and mixed flags into the ring.
+    ID3D11UnorderedAccessView *capC = nullptr, *capM = nullptr;
+    if (fenceSettings_.capture && fenceCaptures_ < kFenceCaptures) {
+        FenceRingSlot& slot = fenceRing_[current_ % kFenceRing];
+        if (!slot.colour || slot.w != eyeW || slot.h != eyeH) {
+            drop(slot.colourUav);
+            drop(slot.mixedUav);
+            drop(slot.colour);
+            drop(slot.mixed);
+            D3D11_TEXTURE2D_DESC cd = {
+                eyeW, eyeH, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS,
+                0,    0};
+            bool ok = SUCCEEDED(device_->CreateTexture2D(&cd, nullptr, &slot.colour)) &&
+                      SUCCEEDED(device_->CreateUnorderedAccessView(slot.colour, nullptr, &slot.colourUav));
+            cd.Format = DXGI_FORMAT_R8_UNORM;
+            ok = ok && SUCCEEDED(device_->CreateTexture2D(&cd, nullptr, &slot.mixed)) &&
+                 SUCCEEDED(device_->CreateUnorderedAccessView(slot.mixed, nullptr, &slot.mixedUav));
+            slot.w = ok ? eyeW : 0;
+            slot.h = ok ? eyeH : 0;
+            slot.frame = UINT64_MAX;
+        }
+        if (slot.colourUav && slot.mixedUav && slot.w) {
+            slot.frame = current_;
+            capC = slot.colourUav;
+            capM = slot.mixedUav;
+        }
+    }
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    const auto queue = [&](ID3D11Buffer* st, int view, uint32_t tw, uint32_t th) {
+        if (!st) return;
+        if (fencePending_.size() >= 2 * kFencePendingMax) {  // (never with the frame's pacing: the oldest given up)
+            fenceDraw_.recycle(fencePending_.front().staging);
+            fencePending_.erase(fencePending_.begin());
+            ++fenceDropped_;
+        }
+        FencePending p;
+        p.staging = st;
+        p.frame = current_;
+        p.view = view;
+        p.phase = fencePhase_;
+        p.tw = tw;
+        p.th = th;
+        p.qpc = q.QuadPart;
+        fencePending_.push_back(p);
+    };
+    uint32_t tw = 0, th = 0;
+    ID3D11Buffer* st = fenceDraw_.tiles(context, colour, true, depth, rect, excl, a, b, true, tw, th, capC, capM);
+    queue(st, 0, tw, th);
+    if (!stock_.load() && g.valid && g.fv.w >= 1 && g.fv.h >= 1) {
+        const int32_t fr[4] = {static_cast<int32_t>(g.fv.x), static_cast<int32_t>(g.fv.y), static_cast<int32_t>(g.fv.w),
+                               static_cast<int32_t>(g.fv.h)};
+        const int32_t none[4] = {0, 0, 0, 0};
+        st = fenceDraw_.tiles(context, colour, true, depth, fr, none, a, b, true, tw, th);
+        queue(st, 1, tw, th);
+    }
+}
+
+void W0::fence_resolve_seen(int e, void* dst, uint32_t format) {
+    if (e == 0) {
+        FenceRec& r = fenceRec_[current_ % kFenceRec];
+        if (r.frame == current_) r.resolve |= 1;
+    }
+    if (!fenceCycle_ || e < 0 || e > 1) return;
+    fenceResolve_[e] = dst;
+    fenceResolveFmt_[e] = static_cast<DXGI_FORMAT>(format);
+    fenceResolveFrame_[e] = current_;
+}
+
+void W0::fence_post_start(ID3D11DeviceContext* context, int e) {
+    if (!fenceCycle_ || !fenceSettings_.marker || e < 0 || e > 1 || fenceMarked_[e] == current_ ||
+        fenceResolveFrame_[e] != current_ || !fenceResolve_[e])
+        return;
+    fenceMarked_[e] = current_;
+    fence_marker_into(context, e, static_cast<ID3D11Resource*>(fenceResolve_[e]), fenceResolveFmt_[e]);
+}
+
+// After a post draw: the first one writing an eye-size single-sampled float target while reading the eye's scene colour
+// is its resolve (0.9.16's rule): the marker into its target; eye 0's resolve kind recorded.
+void W0::fence_post_draw_after(ID3D11DeviceContext* context) {
+    if (tracker_.phase() != Phase::Post) return;
+    const int e = tracker_.eye();
+    if (e < 0 || e > 1 || fenceMarked_[e] == current_ || !sceneResource_) return;
+    const bool marker = fenceCycle_ && fenceSettings_.marker;
+    if (!marker && e != 0) return;
+    ID3D11RenderTargetView* rtv = nullptr;
+    context->OMGetRenderTargets(1, &rtv, nullptr);
+    if (!rtv) return;
+    D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+    rtv->GetDesc(&rd);
+    ID3D11Resource* res = nullptr;
+    rtv->GetResource(&res);
+    rtv->Release();
+    bool target = false;
+    if (res) {
+        ID3D11Texture2D* t = nullptr;
+        if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t) {
+            D3D11_TEXTURE2D_DESC td = {};
+            t->GetDesc(&td);
+            t->Release();
+            target = td.SampleDesc.Count == 1 && td.Width == offeredW_.load() && td.Height == offeredH_.load() &&
+                     fence_float_format(rd.Format != DXGI_FORMAT_UNKNOWN ? rd.Format : td.Format);
+        }
+    }
+    bool readsScene = false;
+    if (target) {
+        ID3D11ShaderResourceView* srvs[16] = {};
+        context->PSGetShaderResources(0, 16, srvs);
+        for (ID3D11ShaderResourceView*& v : srvs) {
+            if (v && !readsScene) {
+                ID3D11Resource* r = nullptr;
+                v->GetResource(&r);
+                readsScene = r == sceneResource_;
+                drop(r);
+            }
+            drop(v);
+        }
+    }
+    if (target && readsScene) {
+        fenceMarked_[e] = current_;
+        FenceRec& r = fenceRec_[current_ % kFenceRec];
+        if (e == 0 && r.frame == current_) r.resolve |= 2;
+        if (marker) fence_marker_into(context, e, res, rd.Format);
+    }
+    drop(res);
+}
+
+UmMarker W0::fence_marker_now(int view) const {
+    if (!fenceCycle_ || !fenceSettings_.marker || !fenceFrames_) return UmMarker();
+    const int k = fence_slot(fenceFrames_ - 1, fenceSettings_) + 1;
+    return um_marker(view, static_cast<int>(offeredW_.load()), static_cast<int>(offeredH_.load()), k,
+                     fenceSettings_.markerX, fenceSettings_.markerY);
+}
+
+// The marker into an eye's resolved scene colour (the post reads it next), on the fence pass's deferred context.
+bool W0::fence_marker_into(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT format) {
+    const UmMarker m = fence_marker_now(w2Frame_[e].view & 1);
+    if (m.count <= 0 || !target) return false;
+    ID3D11Texture2D* tex = nullptr;
+    D3D11_TEXTURE2D_DESC td = {};
+    if (SUCCEEDED(target->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
+        tex->GetDesc(&td);
+        tex->Release();
+    }
+    const DXGI_FORMAT f = fence_read_format(td.Format) != td.Format ? format : td.Format;
+    const char* why = nullptr;
+    if (!(td.BindFlags & D3D11_BIND_RENDER_TARGET) || td.SampleDesc.Count != 1 || fence_read_format(f) != f)
+        why = "the eye's colour isn't a single-sample typed render target";
+    else if (!upMeasure_.tools(device_) || !fenceDraw_.tools(device_))
+        why = "the mod's shaders couldn't be made";
+    if (!why && (fenceMarkRes_[e] != target || fenceMarkFmt_[e] != f || !fenceMarkRtv_[e])) {
+        drop(fenceMarkRtv_[e]);
+        fenceMarkRes_[e] = target;
+        fenceMarkFmt_[e] = f;
+        D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+        rd.Format = f;
+        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        if (FAILED(device_->CreateRenderTargetView(target, &rd, &fenceMarkRtv_[e]))) fenceMarkRtv_[e] = nullptr;
+        if (!fenceMarkRtv_[e]) why = "no render target view of the eye's colour";
+    }
+    bool drawn = false;
+    if (!why) {
+        ID3D11DeviceContext* dc = fenceDraw_.deferred();
+        drawn = upMeasure_.marker(dc, fenceMarkRtv_[e], td.Width, td.Height, m, 1.0f);
+        ID3D11CommandList* list = nullptr;
+        if (SUCCEEDED(dc->FinishCommandList(FALSE, &list)) && list) {
+            context->ExecuteCommandList(list, TRUE);  // the game's state as it was
+            list->Release();
+        } else {
+            drawn = false;
+        }
+        if (!drawn) why = "the draw failed";
+    }
+    if (!fenceMarkSaid_) {
+        fenceMarkSaid_ = true;
+        const std::string state = why ? printf_string("NOT drawn (%s)", why) : std::string("drawn");
+        log(printf_string(
+            "ac fence ab: the marker (session %u, frame %llu, eye %d): %s; %d squares of %.0f px (rim %.0f "
+            "px) at %.0f,%.0f of the eye's %ux%u, white 1.0 linear (the post tone-maps it); the eye's "
+            "measure leaves its rectangle out",
+            sessions_, static_cast<unsigned long long>(current_), e, state.c_str(), m.count, m.size, m.rim, m.x0, m.y0,
+            td.Width, td.Height));
+    }
+    return drawn;
+}
+
+// Inside W2's atlas list (`d` its deferred context): the marker mapped into focus picture `v` (tracker eye `e`).
+void W0::fence_focus_marker(ID3D11DeviceContext* d, int v, int e, uint32_t fw, uint32_t fh) {
+    if (v < 0 || v > 1) return;
+    std::memset(fenceFocusMarkRect_[v], 0, sizeof(fenceFocusMarkRect_[v]));
+    if (!fenceCycle_ || !fenceSettings_.marker || e < 0 || e > 1) return;
+    const W2Eye& g = w2Snap_[e].g;
+    UmMarker m = fence_marker_now(v);
+    if (m.count <= 0 || g.f.w <= 0 || g.f.h <= 0 || !fw || !fh) return;
+    const float sx = static_cast<float>(fw) / g.f.w, sy = static_cast<float>(fh) / g.f.h;
+    m.x0 = (m.x0 - g.f.x) * sx;
+    m.y0 = (m.y0 - g.f.y) * sy;
+    m.size *= sx;
+    m.gap *= sx;
+    m.rim = (std::max)(1.0f, m.rim * sx);
+    const float row = m.count * m.size + (m.count - 1) * m.gap;
+    if (m.x0 + row < 0 || m.y0 + m.size < 0 || m.x0 >= fw || m.y0 >= fh) return;  // (the box doesn't cover it)
+    if (!w2FocusFinal_[v].rtv || !upMeasure_.tools(device_)) return;
+    const bool drawn = upMeasure_.marker(d, w2FocusFinal_[v].rtv, fw, fh, m, 1.0f);
+    fenceFocusMarkRect_[v][0] = static_cast<int32_t>(std::floor(m.x0)) - 2;
+    fenceFocusMarkRect_[v][1] = static_cast<int32_t>(std::floor(m.y0)) - 2;
+    fenceFocusMarkRect_[v][2] = static_cast<int32_t>(row) + 4;
+    fenceFocusMarkRect_[v][3] = static_cast<int32_t>(m.size) + 4;
+    if (!fenceFocusMarkSaid_) {
+        fenceFocusMarkSaid_ = true;
+        log(printf_string(
+            "ac fence ab: the marker in focus picture %d (session %u, frame %llu): %s at %.0f,%.0f of its "
+            "%ux%u (the box covers the eye's marker there)",
+            v, sessions_, static_cast<unsigned long long>(current_), drawn ? "drawn" : "NOT drawn", m.x0, m.y0, fw,
+            fh));
+    }
+}
+
+// After W2's atlas list ran: eye 0's focus picture (view `v`, the scene of `frame`) measured.
+void W0::fence_focus_final(ID3D11DeviceContext* context, int v, uint64_t frame) {
+    if (!fenceOn_ || stock_.load() || v < 0 || v > 1 || !w2FocusFinal_[v].srv || !fenceDraw_.tools(device_)) return;
+    if (GetCurrentThreadId() != renderThread_.load()) {  // (the queue is the render thread's: not measured, counted)
+        ++fenceOffThread_;
+        return;
+    }
+    const int32_t rect[4] = {0, 0, static_cast<int32_t>(w2FocusFinal_[v].w), static_cast<int32_t>(w2FocusFinal_[v].h)};
+    uint32_t tw = 0, th = 0;
+    ID3D11Buffer* st = fenceDraw_.tiles(context, w2FocusFinal_[v].srv, false, nullptr, rect, fenceFocusMarkRect_[v], 0,
+                                        0, false, tw, th);
+    if (!st) return;
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    if (fencePending_.size() >= 2 * kFencePendingMax) {
+        fenceDraw_.recycle(fencePending_.front().staging);
+        fencePending_.erase(fencePending_.begin());
+        ++fenceDropped_;
+    }
+    FencePending p;
+    p.staging = st;
+    p.frame = frame;
+    p.view = 2;
+    p.phase = fencePhase_;
+    p.tw = tw;
+    p.th = th;
+    p.qpc = q.QuadPart;
+    fencePending_.push_back(p);
+}
+
+// The read-backs in the order they were made (never waited for but at the session's end): into their phase's tally.
+void W0::fence_read(ID3D11DeviceContext* context, bool wait) {
+    while (!fencePending_.empty()) {
+        FencePending& p = fencePending_.front();
+        // (the GPU more than the queue's frames behind, as a frame-unpaced test runs: the oldest waited for, counted)
+        const bool force = !wait && fencePending_.size() > kFencePendingMax;
+        if (!wait && !force && current_ < p.frame + 2) return;
+        std::vector<FenceTile> tiles;
+        if (force) ++fenceWaited_;
+        if (!FenceDraw::read(context, p.staging, p.tw, p.th, tiles, wait || force)) {
+            if (current_ < p.frame + 60) return;
+            ++fenceDropped_;
+            fenceDraw_.recycle(p.staging);
+            fencePending_.erase(fencePending_.begin());
+            continue;
+        }
+        const FencePending done = p;
+        fenceDraw_.recycle(p.staging);
+        fencePending_.erase(fencePending_.begin());
+        const int v = done.view;
+        if (v == 1) {
+            fenceFocusMixed_ = tiles;
+            fenceFocusMixedFrame_ = done.frame;
+        } else if (v == 2) {
+            // The focus picture's see-through tiles: its scene's mixed shares (the same pixels at the same size).
+            const bool match = fenceFocusMixedFrame_ == done.frame && fenceFocusMixed_.size() == tiles.size();
+            for (size_t k = 0; k < tiles.size(); ++k) tiles[k].mixed = match ? fenceFocusMixed_[k].mixed : 0.0f;
+            fenceFocusUnmatched_ += match ? 0 : 1;
+        }
+        if (done.phase < 0 || done.phase > kFencePhases) continue;
+        if (fenceLastPhase_[v] != done.phase) fenceTrack_[v].reset();  // (a phase's first frames build its references)
+        const double dt = fenceLastPhase_[v] == done.phase && fenceLastQpc_[v] && done.qpc > fenceLastQpc_[v]
+                              ? fence_qpc_s(fenceLastQpc_[v], done.qpc)
+                              : 0.0;
+        fenceLastQpc_[v] = done.qpc;
+        fenceLastPhase_[v] = done.phase;
+        FenceTally& t = fenceTally_[done.phase][v];
+        const FenceStep s = fenceTrack_[v].step(tiles, done.frame, t.flips, t.ev);
+        ++t.frames;
+        t.seconds += dt <= 0.25 ? dt : 0.0;
+        if (s.large && fenceEventsSaid_ < kFenceEventLines) fence_event_line(v, done.frame, s, done.tw);
+        if (s.large && v == 0 && fenceSettings_.capture && fenceCaptures_ < kFenceCaptures)
+            fence_capture_take(context, done.frame, s, done.tw);
+    }
+}
+
+void W0::fence_event_line(int view, uint64_t frame, const FenceStep& s, uint32_t tw) {
+    (void)tw;
+    ++fenceEventsSaid_;
+    const FenceRec& r = fenceRec_[frame % kFenceRec];
+    const FenceRec& b = fenceRec_[(frame + kFenceRec - 1) % kFenceRec];
+    const bool known = r.frame == frame, beforeKnown = b.frame + 1 == frame;
+    std::string masks, blends;
+    for (uint32_t i = 0; known && i < r.nMasks; ++i)
+        masks += printf_string("%s0x%08x", masks.empty() ? "" : " ", r.masks[i]);
+    for (uint32_t i = 0; known && i < r.nBlends; ++i)
+        blends += printf_string("%s%p", blends.empty() ? "" : " ", r.blends[i]);
+    const int ph = known ? r.phase : fencePhase_;
+    const std::string a2c = known ? std::to_string(r.a2c) : std::string("?"),
+                      a2cBefore = beforeKnown ? std::to_string(b.a2c) : std::string("?");
+    static const char* const kResolve[4] = {"not seen", "ResolveSubresource", "a draw", "both"};
+    const char* resolveNow = known ? kResolve[r.resolve & 3] : "?";
+    const char* resolveBefore = beforeKnown ? kResolve[b.resolve & 3] : "?";
+    log(printf_string(
+        "ac fence event: frame %llu, view %s, tiles %d of %d see-through went flat at once (%d with the depth still "
+        "see-through), colour in %.3f,%.3f,%.3f out %.3f,%.3f,%.3f, the box moved %.2f deg that frame, frame interval "
+        "%.1f ms, phase %s (%s), the mod's periodic work that frame: %s; eye 0's alpha-to-coverage draws that frame %s "
+        "(the frame before %s), sample masks seen %s, blend state objects seen %s; eye 0's scene resolved by %s (the "
+        "frame before by %s) [session %u, event %u of the first %u]",
+        static_cast<unsigned long long>(frame), kFenceViewName[view], s.started, s.see, s.startedKept, s.inMean[0],
+        s.inMean[1], s.inMean[2], s.outMean[0], s.outMean[1], s.outMean[2], known ? r.boxDeg : 0.0,
+        known ? r.intervalMs : 0.0, ph >= 0 ? fence_phase_name(ph).c_str() : "?",
+        ph == kFenceStock ? "Sim-QVFR off"
+        : ph >= 0         ? fence_variant(ph).what
+                          : "?",
+        !known           ? "not recorded (the frame's record was overwritten)"
+        : r.work.empty() ? "none"
+                         : r.work.c_str(),
+        a2c.c_str(), a2cBefore.c_str(), masks.empty() ? "none" : masks.c_str(),
+        blends.empty() ? "none" : blends.c_str(), resolveNow, resolveBefore, sessions_, fenceEventsSaid_,
+        kFenceEventLines));
+}
+
+// ac_fence_capture: the crops around the tiles that went flat, of the event's frame and the frame before, copied now
+// out of the ring into staging textures (written to files once read back).
+void W0::fence_capture_take(ID3D11DeviceContext* context, uint64_t frame, const FenceStep& s, uint32_t tw) {
+    const FenceRingSlot& now = fenceRing_[frame % kFenceRing];
+    const FenceRingSlot& before = fenceRing_[(frame + kFenceRing - 1) % kFenceRing];
+    const int index = ++fenceCaptures_;
+    if (now.frame != frame || before.frame + 1 != frame || !now.colour || !before.colour) {
+        log(printf_string(
+            "ac fence capture %d (frame %llu): NOT captured: the ring of %d frames no longer holds it and "
+            "the frame before (its read-back came %llu frames late)",
+            index, static_cast<unsigned long long>(frame), kFenceRing,
+            static_cast<unsigned long long>(current_ - frame)));
+        return;
+    }
+    int32_t rect[4];
+    fence_crop(s.tiles, static_cast<int>(tw), static_cast<int>(now.w), static_cast<int>(now.h), kFenceCropMax, rect);
+    for (const FenceRingSlot* slot : {&before, &now}) {
+        FenceCaptureRead c;
+        D3D11_TEXTURE2D_DESC sd = {static_cast<UINT>(rect[2]),
+                                   static_cast<UINT>(rect[3]),
+                                   1,
+                                   1,
+                                   DXGI_FORMAT_R8G8B8A8_UNORM,
+                                   {1, 0},
+                                   D3D11_USAGE_STAGING,
+                                   0,
+                                   D3D11_CPU_ACCESS_READ,
+                                   0};
+        bool ok = SUCCEEDED(device_->CreateTexture2D(&sd, nullptr, &c.colour));
+        sd.Format = DXGI_FORMAT_R8_UNORM;
+        ok = ok && SUCCEEDED(device_->CreateTexture2D(&sd, nullptr, &c.mixed));
+        if (!ok) {
+            drop(c.colour);
+            drop(c.mixed);
+            continue;
+        }
+        const D3D11_BOX box = {static_cast<UINT>(rect[0]),           static_cast<UINT>(rect[1]),           0,
+                               static_cast<UINT>(rect[0] + rect[2]), static_cast<UINT>(rect[1] + rect[3]), 1};
+        context->CopySubresourceRegion(c.colour, 0, 0, 0, 0, slot->colour, 0, &box);
+        context->CopySubresourceRegion(c.mixed, 0, 0, 0, 0, slot->mixed, 0, &box);
+        c.frame = slot->frame;
+        c.eventFrame = frame;
+        std::memcpy(c.rect, rect, sizeof(rect));
+        c.index = index;
+        fenceCaptureReads_.push_back(c);
+    }
+}
+
+void W0::fence_capture_read(ID3D11DeviceContext* context, bool wait) {
+    for (auto it = fenceCaptureReads_.begin(); it != fenceCaptureReads_.end();) {
+        D3D11_MAPPED_SUBRESOURCE mc = {}, mm = {};
+        const UINT flags = wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT;
+        const HRESULT hc = context->Map(it->colour, 0, D3D11_MAP_READ, flags, &mc);
+        if (hc == DXGI_ERROR_WAS_STILL_DRAWING) {
+            ++it;
+            continue;
+        }
+        const HRESULT hm = SUCCEEDED(hc) ? context->Map(it->mixed, 0, D3D11_MAP_READ, 0, &mm) : E_FAIL;
+        std::string said = "NOT written (the read-back failed)";
+        if (SUCCEEDED(hc) && SUCCEEDED(hm)) {
+            if (fenceCaptureDir_.empty()) {
+                SYSTEMTIME t;
+                GetLocalTime(&t);
+                wchar_t name[64];
+                std::swprintf(name, 64, L"\\ac-fence-capture-%04u%02u%02u-%02u%02u%02u", t.wYear, t.wMonth, t.wDay,
+                              t.wHour, t.wMinute, t.wSecond);
+                fenceCaptureDir_ = std::wstring(host_ && host_->log_dir ? host_->log_dir() : L".") + name;
+                CreateDirectoryW(fenceCaptureDir_.c_str(), nullptr);
+            }
+            const std::wstring stem = fenceCaptureDir_ + L"\\s" + std::to_wstring(sessions_) + L"-e" +
+                                      std::to_wstring(it->index) + L"-frame" + std::to_wstring(it->frame);
+            const uint32_t w = static_cast<uint32_t>(it->rect[2]), h = static_cast<uint32_t>(it->rect[3]);
+            std::ofstream pc(stem + L"-colour.ppm", std::ios::binary), pm(stem + L"-mixed.pgm", std::ios::binary);
+            pc << "P6\n" << w << " " << h << "\n255\n";
+            pm << "P5\n" << w << " " << h << "\n255\n";
+            for (uint32_t y = 0; y < h; ++y) {
+                const auto* rc = static_cast<const uint8_t*>(mc.pData) + static_cast<size_t>(y) * mc.RowPitch;
+                const auto* rm = static_cast<const uint8_t*>(mm.pData) + static_cast<size_t>(y) * mm.RowPitch;
+                for (uint32_t x = 0; x < w; ++x) pc.write(reinterpret_cast<const char*>(rc + x * 4), 3);
+                pm.write(reinterpret_cast<const char*>(rm), w);
+            }
+            said = pc.good() && pm.good() ? "written to " + fence_narrow(stem) + "-colour.ppm and -mixed.pgm"
+                                          : "NOT written (" + fence_narrow(stem) + ": the files couldn't be written)";
+        }
+        if (SUCCEEDED(hc)) context->Unmap(it->colour, 0);
+        if (SUCCEEDED(hm)) context->Unmap(it->mixed, 0);
+        log(
+            printf_string("ac fence capture %d (event frame %llu): %s frame %llu, eye 0 at %d,%d %dx%d (its colour "
+                          "tone-mapped x / (1 + Y), its mixed pixels white) %s",
+                          it->index, static_cast<unsigned long long>(it->eventFrame),
+                          it->frame == it->eventFrame ? "the event's" : "the frame before's",
+                          static_cast<unsigned long long>(it->frame), it->rect[0], it->rect[1], it->rect[2],
+                          it->rect[3], said.c_str()));
+        drop(it->colour);
+        drop(it->mixed);
+        it = fenceCaptureReads_.erase(it);
+    }
+}
+
+// A phase's lines (each view measured) at its end: the numbers so far (the session's end gives the final ones).
+void W0::fence_lines(int phase, bool final) {
+    if (phase < 0 || phase > kFencePhases) return;
+    for (int v = 0; v < 3; ++v) {
+        const FenceTally& t = fenceTally_[phase][v];
+        if (!t.frames) continue;
+        bool pass = false;
+        log(fence_flips_line(fence_phase_name(phase), phase == kFenceStock ? "Sim-QVFR off" : fence_variant(phase).what,
+                             kFenceViewName[v], t, pass) +
+            printf_string(" [session %u, %s]", sessions_, final ? "final" : "so far"));
+    }
+}
+
+void W0::fence_census_line(bool final) {
+    if (fenceCensus_.empty()) {
+        log(printf_string("ac fence census (session %u%s): no alpha-to-coverage draw seen in eye 0's scene", sessions_,
+                          final ? ", final" : ""));
+        return;
+    }
+    uint64_t draws = 0;
+    for (FenceCensus& c : fenceCensus_) {
+        draws += c.draws;
+        if (c.asmText.empty()) c.asmText = fence_asm_of(host_, c.identified, c.hash);
+        char ps[17] = "?", vs[17] = "?";
+        if (c.identified) sqvfr::multi_view_shader_name(c.hash, ps);
+        if (c.vsIdentified) sqvfr::multi_view_shader_name(c.vsHash, vs);
+        std::string facts = "facts not known";
+        if (c.identified && (c.facts & sqvfr::kMultiViewFactExamined)) {
+            facts.clear();
+            const auto add = [&](uint32_t bit, const char* name) {
+                if (c.facts & bit) facts += (facts.empty() ? "" : ", ") + std::string(name);
+            };
+            add(sqvfr::kMultiViewFactSample, "sample/gather");
+            add(sqvfr::kMultiViewFactPosition, "SV_Position");
+            add(sqvfr::kMultiViewFactLoad, "ld");
+            add(sqvfr::kMultiViewFactLoadMs, "ld2dms");
+            add(sqvfr::kMultiViewFactResinfo, "resinfo");
+            if (facts.empty()) facts = "none of note";
+        }
+        log(printf_string(
+            "ac fence census (session %u%s): alpha-to-coverage pixel shader %s [%s]: %llu draws (doubled %llu, redrawn "
+            "%llu, eye alone %llu), sample masks OR 0x%08x; its pixel-position twin %s, sample-scale twin %s (bound "
+            "only "
+            "to full-screen side passes: never on a scene draw), MS-dims mark %s, seen made %s; its vertex shader %s "
+            "(NVIDIA twin %s, instanced twin %s); bytecode: %s",
+            sessions_, final ? ", final" : "", ps, facts.c_str(), static_cast<unsigned long long>(c.draws),
+            static_cast<unsigned long long>(c.doubled), static_cast<unsigned long long>(c.redrawn),
+            static_cast<unsigned long long>(c.alone), c.masks,
+            c.posTwin ? "yes (bound for the focus view's pixels)" : "none", c.scaleTwin ? "exists" : "none",
+            c.msDims ? "yes" : "no", c.seen ? "yes" : "NO", vs, c.vsNvTwin ? "yes" : "no", c.vsInstTwin ? "yes" : "no",
+            c.asmText.c_str()));
+    }
+    log(printf_string(
+        "ac fence census (session %u%s): %zu alpha-to-coverage pixel shaders in eye 0's scene%s, %llu "
+        "draws since the session's start; eye 0's scene resolved by ResolveSubresource in %llu frames, "
+        "by a draw in %llu, both %llu, neither seen %llu",
+        sessions_, final ? ", final" : "", fenceCensus_.size(),
+        fenceCensus_.size() >= kFenceCensusMax ? " (the census full: more not listed)" : "",
+        static_cast<unsigned long long>(draws), static_cast<unsigned long long>(fenceResolves_[1]),
+        static_cast<unsigned long long>(fenceResolves_[2]), static_cast<unsigned long long>(fenceResolves_[3]),
+        static_cast<unsigned long long>(fenceResolves_[0])));
 }
 
 }  // namespace acmod

@@ -99,7 +99,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.16";
+constexpr const char* kVersion = "0.9.17";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -174,7 +174,12 @@ constexpr const char* kDeveloperKeys[] = {"ac_checks",
                                           "ac_w4_check_resolve",
                                           "ac_w4_side_whole",
                                           "ac_look_probe",
-                                          "ac_cars"};
+                                          "ac_cars",
+                                          "ac_qvfr_ab",
+                                          "ac_qvfr_ab_phases",
+                                          "ac_qvfr_ab_frames",
+                                          "ac_qvfr_ab_marker",
+                                          "ac_fence_capture"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -677,6 +682,16 @@ private:
                                    static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_y", -1)));
         }
         w0_.configure_upscale(us, sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
+        {  // 0.9.17: the fence measure and plain QVFR's cycle (ini only, off by default; the marker's place keys shared)
+            std::string phases;
+            const bool phasesSet = sqvfr::setting(host_, "ac_qvfr_ab_phases", phases);
+            w0_.configure_fence(acmod::fence_settings(
+                toggle("ac_qvfr_ab"), phasesSet ? &phases : nullptr,
+                static_cast<int64_t>(sqvfr::setting_int(host_, "ac_qvfr_ab_frames", -1)), toggle("ac_qvfr_ab_marker"),
+                static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_x", -1)),
+                static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_y", -1)),
+                toggle("ac_fence_capture")));
+        }
         w0_.configure_stall_watch(toggle("ac_stall_watch") == 1);  // (0.9.16, ini only, off by default)
         // 0.9.13 (ini only, off by default): the W4 check's control (the game's resolve replayed whatever the upscaler
         // did) and the look probe.

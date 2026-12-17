@@ -1494,6 +1494,14 @@ target_compile_options(ac_cars_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ac_stall_test tests/ac_stall_test.cpp)
 target_include_directories(ac_stall_test PRIVATE src src/mod_api)
 target_compile_options(ac_stall_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.17, the fence measure and plain QVFR's cycle (tests/ac_fence_test.cpp): the keys and phases, flips and solid
+# events on synthetic tiles with their control, the census's disassembly scan, the capture's crop; on WARP the tile pass
+# against the CPU reference with the game's state put back.
+sim_qvfr_test(ac_fence_test tests/ac_fence_test.cpp)
+target_include_directories(ac_fence_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_fence_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_fence_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_fence_test PRIVATE d3d11 d3dcompiler)
 # Mod 0.9.14 on WARP (tests/ac_cars_warp_test.cpp): two moving cars (0.9.15: one model y up, one z up, their meshes' bounds
 # read back by the mod) with four spinning wheels each and a static
 # world through the real mod DLL, the core's real hooks, vector helper and upscaler service (NGX faked): learned, handed as

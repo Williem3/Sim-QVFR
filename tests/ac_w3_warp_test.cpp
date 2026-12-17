@@ -385,6 +385,7 @@ int SIM_QVFR_TEST_MAIN() {
 #endif
 #ifdef SQVFR_AC_LOOK
     WritePrivateProfileStringW(L"mod_ac", L"ac_look_probe", L"1", ini.c_str());  // (0.9.13: the look probe, stock)
+    WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab", L"1", ini.c_str());     // (0.9.17: the fence measure, stock)
 #endif
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     const size_t logStart = log_text().size();
@@ -456,6 +457,17 @@ int SIM_QVFR_TEST_MAIN() {
         a->session_destroyed();
         const std::string log0 = log_text().substr(logStart);
 #ifdef SQVFR_AC_LOOK
+        {  // 0.9.17: the fence measure in the off test: eye 0 as stock, phase stock, no switch, no marker
+            const size_t at = log0.find("ac gate fence-flips: phase=stock (Sim-QVFR off) view=eye0 frames=");
+            const std::string fence =
+                at == std::string::npos ? std::string() : log0.substr(at, log0.find('\n', at) - at);
+            std::printf("    %s\n", fence.c_str());
+            check(log0.find("ac fence: on (ac_qvfr_ab 1, session 1): the off test") != std::string::npos &&
+                      !fence.empty() && fence.find("frames=0 ") == std::string::npos &&
+                      log0.find("ac fence ab: the marker") == std::string::npos &&
+                      log0.find("view=eye0_focus_scene") == std::string::npos,
+                  "the fence measure, stock: eye 0 measured as phase stock (no focus view, no marker)");
+        }
         {
             // The probe's final numbers against the eye's final read here on the same grid (still frames: the same).
             std::vector<float> grid(static_cast<size_t>(acmod::kLookGridW) * acmod::kLookGridH * 4);

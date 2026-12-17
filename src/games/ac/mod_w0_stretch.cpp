@@ -311,10 +311,15 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
         measureFrameCounted_ = current_;
         measuresThisFrame_ = 0;
     }
-    if ((c->state == StretchState::Undecided || c->state == StretchState::Stretched ||
+    // 0.9.17, the fence cycle's phase d: a rescaled candidate draws with its stretched copies instead of its twin (and
+    // isn't measured meanwhile: its verdict stays the twin's).
+    const bool scaleOff =
+        fenceVar_.noScaleTwin && (c->state == StretchState::Rescaled || c->state == StretchState::RescaleVerified);
+    if (!scaleOff &&
+        (c->state == StretchState::Undecided || c->state == StretchState::Stretched ||
          c->state == StretchState::Rescaled) &&
-        !c->inFlight &&
-        current_ >= c->nextFrame && measuresThisFrame_ < kMaxMeasuresAFrame && measures_.size() < kMaxMeasuresPending) {
+        !c->inFlight && current_ >= c->nextFrame && measuresThisFrame_ < kMaxMeasuresAFrame &&
+        measures_.size() < kMaxMeasuresPending) {
         measureCandidate_ = static_cast<int>(c - candidates_.data());
         let_go(measureSrv_);
         measureSrv_ = srvs[c->sources[0].slot];  // the game's view (the stretched copy goes in its slot below)
@@ -328,7 +333,7 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
         }
     }
     // Rescaled (0.3.7): its sample-scale twin bound for this draw, each source's row asked / real (no copy).
-    if ((c->state == StretchState::Rescaled || c->state == StretchState::RescaleVerified) &&
+    if (!scaleOff && (c->state == StretchState::Rescaled || c->state == StretchState::RescaleVerified) &&
         bind_scale_twin(context, psi.scaleTwin, *c)) {
         scaleDraw_ = true;
         ++c->scaledDraws;
@@ -336,7 +341,7 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
         ++sinceSummary_.scaleDraws;
     }
     // Stretched: each widened source's stretched copy (the eye's part over the whole real size) for this draw.
-    if (c->state == StretchState::Stretched || c->state == StretchState::Verified) {
+    if (scaleOff || c->state == StretchState::Stretched || c->state == StretchState::Verified) {
         const bool timed = settings_.checks && (current_ % kSampledEvery == kSampledEvery - 2 || c->stretchedDraws == 0);
         for (uint32_t i = 0; i < c->nSources; ++i) {
             const StretchSource& src = c->sources[i];

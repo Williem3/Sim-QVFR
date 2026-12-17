@@ -542,7 +542,8 @@ void W0::w1_pixel(ID3D11DeviceContext* context, W1Saved& s) {
         return;
     }
     const PsInfo& info = ps_info(ps);
-    if (!info.posTwin || !w1Settings_.pixelTwins) {  // (ac_w1_pixel_twins 0: the game's own, a check of the check)
+    // (0.9.17, the fence cycle's phase e: alpha-to-coverage draws without their twin)
+    if (!info.posTwin || !w1Settings_.pixelTwins || (fenceVar_.noPosTwinA2c && fenceA2c_)) {
         if (info.identified && (info.facts & sqvfr::kMultiViewFactPosition)) {
             ++w1c_.positionNoTwin;
             ++w1Since_.positionNoTwin;
@@ -651,6 +652,10 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         return skipped(W1Skip::PixelSwapped);
     if (w2Settings_.on && (tracker_.eye() > 1 || !w2Frame_[tracker_.eye()].valid))
         return skipped(W1Skip::NoFocus);
+    // 0.9.17, the fence cycle (ac_qvfr_ab): phase h leaves alpha-to-coverage draws to the eye; phase c redraws every
+    // draw by W5 (the eye's draw the game's own: no twin, no NVIDIA two views).
+    if (fenceVar_.a2cEyeOnly && fenceA2c_) return skipped(W1Skip::FenceEyeOnly);
+    if (fenceVar_.redrawAll && w5Settings_.on) return redraw(W1Skip::FenceRedraw);
     {
         ID3D11GeometryShader* gs = nullptr;
         ID3D11HullShader* hs = nullptr;

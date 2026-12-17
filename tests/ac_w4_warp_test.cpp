@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -413,6 +414,8 @@ struct Game {
     // issue 126: another setup's effect (PsEffect) 1 after the input pass, 2 before it; 3 PsVig after it; 4 PsEffect
     // after it as a side pass (its output read by nothing); 0 none
     int effectAt = 0;
+    bool a2c = false;  // 0.9.17: the scene's planes drawn with alpha-to-coverage (a fence's state)
+    ComPtr<ID3D11BlendState> a2cBlend;
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -503,7 +506,17 @@ struct Game {
         viewport(W, H);
         c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
         c->ClearRenderTargetView(sceneRtv.Get(), black);
+        if (a2c) {
+            if (!a2cBlend) {
+                D3D11_BLEND_DESC bd = {};
+                bd.AlphaToCoverageEnable = TRUE;
+                bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+                g->d->CreateBlendState(&bd, &a2cBlend);
+            }
+            c->OMSetBlendState(a2cBlend.Get(), nullptr, 0xffffffffu);
+        }
         g->planes(cam, indirect);
+        if (a2c) c->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
         // The resolve (its weight in cbData at b10, a dynamic buffer the game maps for each draw), or ResolveSubresource.
         const float k[4] = {0.065f, 0, 0, 0}, bright[4] = {1.6f, 0, 0, 0};
         g->put(g->cbData[0].Get(), k, sizeof(k));
@@ -1224,6 +1237,74 @@ int SIM_QVFR_TEST_MAIN() {
                   chain.find(" -> extra ") == std::string::npos && !sig_of(logx).empty() &&
                   sig_of(logx) == sig_of(log1) && !has(logx, "the post not replayed: the tone") && composed >= 155,
               what);
+    }
+    // 13. (0.9.17) The fence cycle (ac_qvfr_ab=1, 30 frames a phase, the marker, the capture) on a clean [mod_ac]: every
+    // phase a..i switched in turn, the measure's lines for the eye, its focus view's scene and its focus picture, the
+    // marker drawn in the eye and in the focus picture (the box covers its place here), the control, nothing broken.
+    {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_frames", L"30", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_marker", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_fence_capture", L"1", ini.c_str());
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.a2c = true;
+        composed = refused = 0;
+        check(session(gx), "the fence cycle's session: its targets");
+        run(gx, 300);
+        a->session_destroyed();
+        const std::string logx = log_text().substr(logStartX);
+        std::printf("%s\n%s\n%s\n%s\n%s\n", line_of(logx, "ac fence: on (").c_str(),
+                    line_of(logx, "ac gate fence-flips control").c_str(), line_of(logx, "ac fence: measure (").c_str(),
+                    line_of(logx, "ac gate fence-flips: phase=c").c_str(),
+                    line_of(logx, "ac fence ab: the marker").c_str());
+        bool phases = true;
+        for (char p = 'a'; p <= 'i'; ++p)
+            phases = phases && has(logx, (std::string("ac fence ab: phase ") + p + " (").c_str());
+        check(has(logx, "ac fence: on (ac_qvfr_ab 1, session ") && phases &&
+                  has(logx, "ac_w3_follow off live (was 1") && has(logx, "ac_w4 off live (was 1"),
+              "the fence cycle: on, every phase a..i switched in turn (b: the box fixed, g: W4 off, each put back)");
+        check(has(logx, "ac gate fence-flips control: ") && has(logx, "-> FAIL as it must"),
+              "the fence cycle: the measure's control line FAILS as it must");
+        check(has(logx, "ac gate fence-flips: phase=a (plain QVFR as it ships) view=eye0 frames=") &&
+                  has(logx, "view=eye0_focus_scene frames=") && has(logx, "view=eye0_focus_picture frames=") &&
+                  has(logx, "ac gate fence-flips summary: view=eye0 ") && has(logx, "[session ") &&
+                  has(logx, "ac fence census (session "),
+              "the fence cycle: the gate lines of the eye, its focus view's scene and its focus picture, the summary, "
+              "the "
+              "census");
+        bool every = true;
+        for (char p = 'a'; p <= 'i'; ++p)
+            every = every && has(logx, (std::string("ac gate fence-flips: phase=") + p + " (").c_str());
+        check(every && has(logx, ", dropped 0") && !has(logx, "view=eye0 frames=0 "),
+              "the fence cycle: every phase measured (its lines), no read-back dropped");
+        // The planes drawn with alpha-to-coverage: the census names their shader, doubled in most phases, redrawn in
+        // phase c, left to the eye in phase h; sample mask 0xffffffff.
+        const std::string census = line_of(logx, "ac fence census (session 13, final): alpha-to-coverage pixel shader");
+        std::printf("%s\n", census.c_str());
+        const auto count_of = [&](const char* what) {
+            const size_t at = census.find(what);
+            return at == std::string::npos ? -1L : std::strtol(census.c_str() + at + std::strlen(what), nullptr, 10);
+        };
+        check(census != "(none)" && count_of("(doubled ") > 0 && count_of(", redrawn ") > 0 &&
+                  count_of(", eye alone ") > 0 && census.find("sample masks OR 0xffffffff") != std::string::npos,
+              "the fence cycle: the alpha-to-coverage planes in the census, doubled, redrawn (phase c) and left to the "
+              "eye (phase h)");
+        // The WARP game resolves its scene by a draw (no ResolveSubresource): the census counts eye 0's frames so.
+        const std::string resolves = line_of(logx, "eye 0's scene resolved by ResolveSubresource in ");
+        std::printf("%s\n", resolves.c_str());
+        check(resolves.find("ResolveSubresource in 0 frames, by a draw in ") != std::string::npos &&
+                  resolves.find("by a draw in 0,") == std::string::npos,
+              "the fence cycle: eye 0's scene resolved by a draw, counted per frame");
+        check(has(logx, "ac fence ab: the marker (session ") &&
+                  line_of(logx, "ac fence ab: the marker (session ").find("NOT drawn") == std::string::npos &&
+                  has(logx, "ac fence ab: the marker in focus picture 0 (session ") &&
+                  line_of(logx, "the marker in focus picture 0").find(": drawn at") != std::string::npos,
+              "the fence cycle: the marker drawn in the eye's resolve and in the focus picture that covers its place");
+        std::snprintf(what, sizeof(what), "the fence cycle: %d of 300 frames composed, no exception, nothing given up",
+                      composed);
+        check(composed >= 290 && !has(logx, "an exception in") && !has(logx, "QVFR given up"), what);
     }
     DeleteFileW(ini.c_str());
     return test_result();

@@ -109,6 +109,8 @@
 #include "mod_cars_logic.h"
 #include "mod_look_logic.h"
 #include "mod_draw_memo.h"
+#include "mod_fence_draw.h"
+#include "mod_fence_logic.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -284,6 +286,8 @@ public:
     // bound whole, as 0.9.12 did.
     void configure_w4_side_whole(bool on) { w4SideWhole_ = on; }
     bool look_on() const { return lookSettings_.on; }
+    // ---- 0.9.17: the fence measure and plain QVFR's cycle (mod_gate.cpp, mod_fence_logic.h; ac_qvfr_ab, ini only) ----
+    void configure_fence(const FenceSettings& s) { fenceSettings_ = s; }
     // The dispatch observer (installed with the probe on only): a compute dispatch reading or writing a widened texture.
     void on_dispatch(void* context);
 
@@ -1936,6 +1940,131 @@ private:
     void cars_bounds_read(ID3D11DeviceContext* context);
     void cars_bounds_drop();
     void cars_models_said();  // a line per model whose volumes changed source
+
+    // ---- 0.9.17: the fence measure and plain QVFR's cycle (mod_gate.cpp, mod_fence_logic.h, mod_fence_draw.h) ----
+    void fence_session_start();
+    void fence_session_end();
+    void fence_frame_begin(ID3D11DeviceContext* context);
+    void fence_draw_before(ID3D11DeviceContext* context);    // an eye's scene draw: the census, the guard (phase i)
+    void fence_draw_after_w1(ID3D11DeviceContext* context);  // right before the draw: the census's path, the guard
+    void fence_draw_after(ID3D11DeviceContext* context);
+    void fence_scene_end(ID3D11DeviceContext* context, int e);   // the eye's and its focus view's scene measured
+    void fence_resolve_seen(int e, void* dst, uint32_t format);  // the game's ResolveSubresource of the scene colour
+    void fence_post_start(ID3D11DeviceContext* context, int e);  // the marker after a ResolveSubresource
+    void fence_post_draw_after(ID3D11DeviceContext* context);    // the marker after a resolve draw
+    void fence_focus_marker(ID3D11DeviceContext* d, int v, int e, uint32_t fw, uint32_t fh);  // in W2's atlas list
+    void fence_focus_final(ID3D11DeviceContext* context, int v, uint64_t frame);  // eye 0's focus picture measured
+    void fence_read(ID3D11DeviceContext* context, bool wait);
+    void fence_phase_apply(int phase);
+    void fence_lines(int phase, bool final);
+    void fence_census_line(bool final);
+    void fence_event_line(int view, uint64_t frame, const FenceStep& s, uint32_t tw);
+    void fence_capture_take(ID3D11DeviceContext* context, uint64_t frame, const FenceStep& s, uint32_t tw);
+    void fence_capture_read(ID3D11DeviceContext* context, bool wait);
+    UmMarker fence_marker_now(int view) const;
+    bool fence_marker_into(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT format);
+    ID3D11ShaderResourceView* fence_scene_view();
+    FenceSettings fenceSettings_;
+    bool fenceOn_ = false;            // the measure runs this session (ac_qvfr_ab, not set aside)
+    bool fenceCycle_ = false;         // ... and the phases switch (a QVFR session)
+    FenceVariant fenceVar_;           // this frame's switches (all off outside the cycle)
+    int fencePhase_ = -1;             // this frame's phase (kFenceStock in the off test)
+    uint64_t fenceFrames_ = 0;        // the session's frames the cycle counted
+    bool fenceA2c_ = false;           // the draw about to go on is an eye scene draw with alpha-to-coverage
+    bool fenceGuardRestore_ = false;  // phase i changed this draw's sample mask: put back after it
+    ID3D11BlendState* fenceGuardBlend_ = nullptr;
+    float fenceGuardFactor_[4] = {};
+    UINT fenceGuardMask_ = 0xffffffffu;
+    bool fenceSavedFollow_ = true, fenceSavedW4_ = true;  // phases b, g: the values put back
+    FenceDraw fenceDraw_;
+    struct FencePending {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int view = 0;  // 0 the eye, 1 its focus view's scene, 2 its focus picture
+        int phase = 0;
+        uint32_t tw = 0, th = 0;
+        int64_t qpc = 0;
+    };
+    std::vector<FencePending> fencePending_;
+    uint64_t fenceDropped_ = 0, fenceWaited_ = 0;
+    FenceTracker fenceTrack_[3];
+    FenceTally fenceTally_[kFencePhases + 1][3];
+    int64_t fenceLastQpc_[3] = {};
+    int fenceLastPhase_[3] = {-1, -1, -1};
+    std::vector<FenceTile> fenceFocusMixed_;  // the focus view's scene tiles' mixed shares (its picture's)
+    uint64_t fenceFocusMixedFrame_ = UINT64_MAX;
+    // A frame's record for the event lines (indexed by frame % kFenceRec).
+    static constexpr int kFenceRec = 64;
+    struct FenceRec {
+        uint64_t frame = UINT64_MAX;
+        double intervalMs = 0, boxDeg = 0;
+        int phase = -1;
+        uint32_t a2c = 0;        // eye 0's alpha-to-coverage scene draws
+        uint32_t masks[4] = {};  // sample masks seen on them (the first 4 distinct)
+        uint32_t nMasks = 0;
+        const void* blends[4] = {};  // blend state objects seen on them
+        uint32_t nBlends = 0;
+        std::string work;      // the mod's periodic work that frame
+        uint32_t resolve = 0;  // eye 0's scene resolved by: 1 ResolveSubresource, 2 a draw (both: 3)
+    };
+    FenceRec fenceRec_[kFenceRec];
+    int64_t fenceFrameQpc_ = 0;
+    float fenceBoxLast_[2] = {};
+    bool fenceBoxKnown_ = false;
+    uint32_t fenceEventsSaid_ = 0;
+    uint64_t fenceSizeMark_ = 0;
+    // The census: per alpha-to-coverage pixel shader of eye 0's scene (the first kFenceCensusMax).
+    static constexpr size_t kFenceCensusMax = 24;
+    struct FenceCensus {
+        const void* ps = nullptr;
+        uint64_t hash = 0;
+        bool identified = false;
+        uint32_t facts = 0;
+        bool posTwin = false, scaleTwin = false, msDims = false, seen = false;
+        uint64_t vsHash = 0;
+        bool vsIdentified = false, vsNvTwin = false, vsInstTwin = false;
+        uint64_t draws = 0, doubled = 0, redrawn = 0, alone = 0;
+        uint32_t masks = 0;  // OR of the sample masks seen
+        std::string asmText;
+    };
+    std::vector<FenceCensus> fenceCensus_;
+    int fenceCensusAt_ = -1;  // this draw's census entry
+    // The scene colour's view, the resolve targets the marker goes into, their views.
+    ID3D11ShaderResourceView* fenceSceneSrv_ = nullptr;
+    const void* fenceSceneSrvOf_ = nullptr;
+    void* fenceResolve_[2] = {};
+    DXGI_FORMAT fenceResolveFmt_[2] = {};
+    uint64_t fenceResolveFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    uint64_t fenceMarked_[2] = {UINT64_MAX, UINT64_MAX};
+    ID3D11RenderTargetView* fenceMarkRtv_[2] = {};
+    const void* fenceMarkRes_[2] = {};
+    DXGI_FORMAT fenceMarkFmt_[2] = {};
+    bool fenceMarkSaid_ = false, fenceFocusMarkSaid_ = false, fenceMeasureSaid_ = false;
+    int32_t fenceFocusMarkRect_[2][4] = {};  // the marker in each focus picture (w 0: none), left out of its measure
+    uint64_t fenceFocusUnmatched_ = 0;       // focus pictures measured without their scene's mixed shares
+    uint64_t fenceResolves_[4] = {};         // eye 0's frames by how its scene was resolved (none, RS, a draw, both)
+    uint64_t fenceOffThread_ = 0;            // focus pictures composed off the render thread (not measured)
+    // ac_fence_capture: a ring of eye 0's tone-mapped pixels and mixed flags, crops of the first large events.
+    static constexpr int kFenceRing = 6, kFenceCaptures = 3, kFenceCropMax = 512;
+    struct FenceRingSlot {
+        ID3D11Texture2D* colour = nullptr;
+        ID3D11Texture2D* mixed = nullptr;
+        ID3D11UnorderedAccessView* colourUav = nullptr;
+        ID3D11UnorderedAccessView* mixedUav = nullptr;
+        uint64_t frame = UINT64_MAX;
+        uint32_t w = 0, h = 0;
+    };
+    FenceRingSlot fenceRing_[kFenceRing];
+    struct FenceCaptureRead {
+        ID3D11Texture2D* colour = nullptr;
+        ID3D11Texture2D* mixed = nullptr;
+        uint64_t frame = 0, eventFrame = 0;
+        int32_t rect[4] = {};
+        int index = 0;
+    };
+    std::vector<FenceCaptureRead> fenceCaptureReads_;
+    int fenceCaptures_ = 0;
+    std::wstring fenceCaptureDir_;
 };
 
 }  // namespace acmod

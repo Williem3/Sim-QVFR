@@ -64,6 +64,8 @@ enum class W1Skip : uint32_t {
     NvapiFailed,  // NVIDIA's two views refused at this draw, and no instanced twin to fall back on
     NoFocus,      // W2: no focus view geometry for this eye this frame (the views' edges not known yet, or it doesn't fit)
     LayoutUnknown, // instancing (0.8.1): an input layout made before the device was seen, its kind not measured (yet)
+    FenceEyeOnly,  // 0.9.17, the fence cycle's phase h: an alpha-to-coverage draw left to the eye
+    FenceRedraw,   // 0.9.17, the fence cycle's phase c: redrawn by W5 instead of the multi-view backend
     Count
 };
 
@@ -82,6 +84,8 @@ inline const char* w1_skip_name(W1Skip s) {
         case W1Skip::NvapiFailed: return "NVIDIA's two views refused";
         case W1Skip::NoFocus: return "W2: no focus view geometry";
         case W1Skip::LayoutUnknown: return "an input layout made before the device was seen, not measured";
+        case W1Skip::FenceEyeOnly: return "the fence cycle's phase h (alpha-to-coverage to the eye alone)";
+        case W1Skip::FenceRedraw: return "the fence cycle's phase c (redrawn, no multi-view)";
         default: return "doubled";
     }
 }

@@ -299,6 +299,7 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     up_session_start();  // (0.9.11: after frame generation's: it shares its depth copy and cbCamera copies)
     cars_session_start();
     look_session_start();  // (0.9.13: ac_look_probe)
+    fence_session_start();  // (0.9.17: ac_qvfr_ab, stock launches too)
     jitter_session_start();
     w1_session_start();
     w2_session_start();
@@ -341,6 +342,7 @@ void W0::detach() {
         settings_.checks ? summary() : log(health() + " [at the session's end]");
     if (stall_.on) log(stall_.session_line(sessions_));  // (0.9.16)
     look_session_end();  // (0.9.13: the look probe's summary and gate lines, stock launches too)
+    fence_session_end();  // (0.9.17: the fence measure's last read-backs and its lines, stock launches too)
     gate_lines();  // (0.9.5: before W5's tally goes with W1's end)
     cost_release();
     mask_session_end();
@@ -570,6 +572,10 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     {
         const StallScope ss(stall_, "jitter_frame_begin");
         jitter_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "fence_frame_begin (the fence cycle's phase, the measure's read-backs)");
+        fence_frame_begin(context);
     }
     // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
     marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
@@ -1162,7 +1168,9 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
             w1_views_off(context);
             cost_scene_end(context);
             w1_scene_end(context);
+            fence_scene_end(context, tracker_.eye());  // (0.9.17: before the upscaler's evaluation changes it)
             up_hw_resolve(context, tracker_.eye());  // (0.9.11: after a ResolveSubresource, the depth complete now)
+            fence_post_start(context, tracker_.eye());  // (0.9.17: the cycle's marker after a ResolveSubresource)
             look_scene_end(context, tracker_.eye());
         }
         w2_pass_start();
@@ -1237,14 +1245,21 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
     const double ms = (timed ? ms_since(start) : 0.0);
     counts_.checkMs += ms;
     sinceSummary_.checkMs += ms;
+    if (fenceOn_)
+        fence_draw_before(context);  // (0.9.17: before W1 reads fenceA2c_)
+    else
+        fenceA2c_ = false;
     w1_before(context, entry);  // (timed on its own)
     carsDoubled_ = w1Draw_;     // (0.9.11: the cars census: this draw doubled into the focus view)
+    if (fenceOn_) fence_draw_after_w1(context);  // (0.9.17: the census's path, phase i's guard: right before the draw)
 }
 
 void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
     auto* context = static_cast<ID3D11DeviceContext*>(c);
     if (w1Draw_)
         w1_after(context);
+    if (fenceOn_)
+        fence_draw_after(context);  // (0.9.17: phase i's sample mask put back; the marker after a resolve draw)
     look_draw_after(context);
     if (check_ == Check::None && !swapped_ && unseenSwaps_.empty() && measureCandidate_ < 0)
         return;
@@ -2064,6 +2079,8 @@ bool W0::on_resolve_replace(void* c, void* dstRes, uint32_t dstSub, void* srcRes
     if (src.texture && dst.texture && (src.widened || dst.widened || eyeMs(src))) {
         const bool drawable = (src.bind & D3D11_BIND_SHADER_RESOURCE) && (dst.bind & D3D11_BIND_RENDER_TARGET);
         const CopyPlan plan = plan_resolve(src, dst, settings_.copyFix, drawable);
+        if (fenceOn_ && srcRes == sceneResource_ && dst.samples == 1)  // (0.9.17: the resolve's kind, the marker)
+            fence_resolve_seen(tracker_.eye(), dstRes, format);
         std::string note;
         if (plan == CopyPlan::ThroughStockFails)
             note = "the game's own sizes or sample counts differ";

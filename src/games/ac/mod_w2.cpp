@@ -1694,6 +1694,7 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             d->OMSetRenderTargets(0, nullptr, nullptr);
             d->PSSetShaderResources(0, 4, none);
             }
+            fence_focus_marker(d, v, e, fw, fh);  // (0.9.17: the fence cycle's marker, before the atlas takes it)
             d->CopySubresourceRegion(w2Atlas_, 0, v * layout.cw, layout.ch, 0, w2FocusFinal_[v].tex, 0, nullptr);
             // The eye's final over the focus rectangle, for the check and the pictures.
             if ((g.compare || g.save) && w2_texture(w2EyeCrop_[v], g.fit[2], g.fit[3], unorm, false)) {
@@ -1727,6 +1728,8 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
     context->ExecuteCommandList(list, TRUE);
     list->Release();
     w1_stamp(context, 9);
+    if (!reuse && fenceOn_)  // (0.9.17: eye 0's focus picture into the fence measure)
+        fence_focus_final(context, w2Snap_[0].g.view, w2Snap_[0].frame);
     if (!reuse) {
         w2ComposedFrame_ = w2Snap_[0].frame;
         for (int v = 0; v < 2 && compare; ++v) {
