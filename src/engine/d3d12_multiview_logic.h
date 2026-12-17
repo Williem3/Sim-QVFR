@@ -1104,13 +1104,14 @@ struct StateBook {
 // deferred list, right after the game's whole ExecuteCommandLists: every promotion there has decayed): the core
 // follows the barriers (`tracking`: stage post on, every list in the submissions known), an earlier list on this
 // queue set it, no list on another queue moved it since, and it doesn't decay (no simultaneous access). COMMON is
-// exact then (a texture in it is promoted to a read state by our read). Null: use it; else why not.
+// refused: a list after the barrier that set it may have promoted it implicitly (a copy into it: COPY_DEST, a write
+// state that doesn't decay), which no barrier shows; a depth texture can't be promoted at all. Null: use it.
 inline const char* book_refusal(bool tracking, bool found, uint32_t state, bool simultaneous, bool otherQueueLast) {
     if (!tracking) return "the core doesn't follow every list's barriers on this queue";
     if (!found) return "no list submitted on this queue set its state with a barrier";
     if (otherQueueLast) return "a list on another queue moved it last";
     if (simultaneous) return "a simultaneous-access texture: its state decays to COMMON between submissions";
-    (void)state;
+    if (state == 0) return "COMMON: a later implicit promotion (a copy into it) isn't seen and may not have decayed";
     return nullptr;
 }
 

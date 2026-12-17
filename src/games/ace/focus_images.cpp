@@ -336,7 +336,7 @@ struct StrictDlss {
         uint64_t retryAfter = 0, retryLife = 0;          // a refused creation: not again before (or a new lifetime)
         bool reset = true, said = false;
         ComPtr<ID3D12Resource> exposure;  // ours, 1x1: ACE's exposure copied after each of its evaluations
-        uint32_t exposureCopies = 0;      // ... copies recorded (the first frame's: our 1x1 written once before use)
+        uint32_t exposureCopies = 0;      // ... copies recorded (one is enough: ours runs after ACE's submission)
     } eyes[2];
     std::vector<simqvfr::focus_ngx::Feature*> old;  // replaced: released 64 of ACE's evaluations later
     std::vector<uint64_t> oldDue;
@@ -569,8 +569,10 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     const char* why = "";
     ID3D12Resource* exposure = nullptr;
     if (e.exposure) {
-        if (!me.exposure || me.exposureCopies < 2)
-            return strict_decline("ACE's exposure not copied in two frames yet (our 1x1 not yet written once)",
+        // (copied after each of ACE's evaluations; the core's deferred list runs after ACE's submission that holds the
+        // copy: one copy recorded is one our evaluation can read)
+        if (!me.exposure || me.exposureCopies < 1)
+            return strict_decline("ACE's exposure not copied yet (no evaluation of ACE's copied into our 1x1)",
                                   in->eye),
                    0;
         exposure = me.exposure.Get();

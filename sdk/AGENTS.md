@@ -478,16 +478,22 @@ pass and switches them in. What each side does:
   returns, and doesn't draw). A list that closes with no draw after the trigger: that eye is declined that frame
   (`focus aa: eye E declined this frame: armed (...) but its list closed with no draw after it ...`), nothing of
   ours runs. Each eye runs once per list. Nothing of the focus AA is recorded in the game's lists: each trigger
-  queues the work, and the final pass isn't drawn again in the game's list either but captured there (its pipeline,
-  root signature and every root argument, heaps, input assembler, draw). Right after the game's whole
+  queues the work. The final pass is drawn again in the game's list as without focus_aa (the focus image always
+  exists) and also captured there (its pipeline, root signature and every root argument, heaps, input assembler,
+  blend factor, stencil reference, view-instance mask, shading rate, draw). Right after the game's whole
   ExecuteCommandLists that holds the final pass's list, the core records and submits one list of its own on that
-  queue: the queued focus AA, the hand-back into slice 1, the final pass drawn again into our texture and the focus
-  image. Every state is the one the explicit barriers of the lists submitted on that queue left (refused: a list the
-  core didn't follow, another queue's last move, a simultaneous-access texture, a state never set; a room written
-  again after its trigger). Your upscaler is called with that list; `in->gameList` (appended 2026-12-17) is the
-  game's list the final pass was in. The per-second line adds `deferred lists N (focus views N, dropped N; final
-  pass drawn again N, not N); state hooks N calls X ms` (the graphics-state hooks only run with focus_aa's
-  triggers), and once `focus aa: final pass root signature ...` names the final pass's root parameters.
+  queue: the queued focus AA, the hand-back into slice 1, the final pass drawn again over our texture and the focus
+  image. Every state is the one the explicit barriers of the lists submitted on that queue left. Refused (the game
+  list's redraw stands, the frame's focus AA dropped): a list the core didn't follow, another queue's last move, a
+  simultaneous-access texture, COMMON (a copy may have promoted it to a write state no barrier shows), a state never
+  set, a room written again after its trigger, a hand-back target the final pass doesn't read, a texture the final
+  pass reads written again later in the submission, a descriptor it reads rewritten after recording, a root UAV, a
+  predicated draw, a shading-rate image, a capture frames old or of a list reset before it was submitted. On one
+  queue the core's book update, the game's call and its own list are one step (two threads submitting wait in turn).
+  Your upscaler is called with that list; `in->gameList` (appended 2026-12-17) is the game's list the final pass was
+  in. The per-second line adds `deferred lists N (focus views N, dropped N; final pass drawn again N, not N; X ms on
+  the submitting thread); state hooks N calls X ms` (the graphics-state hooks only run with focus_aa's triggers), and
+  once `focus aa: final pass root signature ...` names the final pass's root parameters.
   Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the
   game's output copy into a room N / N, the first draw after its inputs' copies N / N; armed but no draw before the
   list closed N[; NO trigger site seen ...]`.

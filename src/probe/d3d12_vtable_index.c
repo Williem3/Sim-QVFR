@@ -112,3 +112,16 @@ size_t simqvfr_slot_HeapGetDesc(void) {
 size_t simqvfr_slot_HeapSlots(void) {
     return sizeof(ID3D12DescriptorHeapVtbl) / sizeof(void*);
 }
+/* focus_aa's deferred redraw: the rest of the state a draw depends on (multi-view core, d3d12_multiview.cpp). */
+size_t simqvfr_slot_OMSetBlendFactor(void) {
+    return SLOT(ID3D12GraphicsCommandListVtbl, OMSetBlendFactor);
+}
+size_t simqvfr_slot_SetViewInstanceMask(void) {
+    return SLOT(ID3D12GraphicsCommandList1Vtbl, SetViewInstanceMask);
+}
+size_t simqvfr_slot_RSSetShadingRate(void) {
+    return SLOT(ID3D12GraphicsCommandList5Vtbl, RSSetShadingRate);
+}
+size_t simqvfr_slot_RSSetShadingRateImage(void) {
+    return SLOT(ID3D12GraphicsCommandList5Vtbl, RSSetShadingRateImage);
+}

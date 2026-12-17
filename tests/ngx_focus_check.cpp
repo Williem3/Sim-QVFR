@@ -28,7 +28,9 @@
 //                 started again, every feature made again, more frames. --inflight: shut down with a frame on the GPU.
 //   ngx-detour    NGX's D3D12 exports detoured with MinHook (focus_ngx's set) while another thread evaluates.
 //   deferred      D3D12 only: two game lists recorded in parallel and submitted in one call, ours recorded from the
-//                 queue's state book with both applied and submitted right after; --control records ours from the
+//                 queue's state book with both applied and submitted right after; --promote (a control): the output
+//                 room set to COMMON by a barrier, then written by B's copy with no barrier (promoted to COPY_DEST,
+//                 which doesn't decay), ours taking the book's COMMON; --control records ours from the
 //                 book with only the first applied (the state before B moved it: must fail).
 //
 // Every debug layer / GPU-based validation message is written to the log as it arrives. One verdict line per step:
@@ -87,6 +89,7 @@ struct Options {
     std::string step;
     bool warp = false, gbv = true, ours = true, precreate = false, inflight = false, control = false;
     bool pending = false;  // stage3: each hand-back recorded in the next frame's list (the core's pending one)
+    bool promote = false;  // deferred, control: a COMMON texture promoted by the game's copy, ours taking COMMON
     std::string pattern = "stage3";  // replay | stage3 | strict (ngx-ace, ngx-shutdown)
     int frames = 120, threads = 1;
     std::wstring dlssFolder;
@@ -816,16 +819,20 @@ int step_deferred() {
     if (!setup.make() || !setup.begin()) return verdict("deferred", false);
     transition(setup.list.Get(), sc.colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                D3D12_RESOURCE_STATE_RENDER_TARGET, srv);
+    if (opt.promote)  // (the barrier that sets COMMON: the last one the book sees for the output room)
+        transition(setup.list.Get(), sc.outputRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kRead,
+                   D3D12_RESOURCE_STATE_COMMON);
     setup.list->Close();
     if (!wait_for(submit(setup.list.Get()))) return verdict("deferred", false);
     {
         std::map<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES> end;
         end[{sc.colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES}] = srv;
-        end[{sc.outputRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES}] = kRead;  // (as made)
+        end[{sc.outputRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES}] =
+            opt.promote ? D3D12_RESOURCE_STATE_COMMON : kRead;  // (as made, or the control's COMMON)
         book.apply(end);
     }
     bool ok = true;
-    for (int round = 0; round < 3 && ok; ++round) {
+    for (int round = 0; round < (opt.promote ? 1 : 3) && ok; ++round) {
         Recorder a, b, mine;
         ok = a.make() && b.make() && mine.make() && a.begin() && b.begin() && mine.begin();
         if (!ok) break;
@@ -839,6 +846,12 @@ int step_deferred() {
         });
         std::thread tb([&] {  // B: the trigger's list (the game's copy out, then back to SHADER_RESOURCE for post)
             game_copy_inputs(b.list.Get(), 0);
+            if (opt.promote) {  // (a copy into the COMMON room: promoted to COPY_DEST, no barrier for the book)
+                const D3D12_BOX pbox{0, 0, 0, kFocusW, kFocusH, 1};
+                transition(b.list.Get(), sc.colour[1].Get(), 0, kRead, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                copy_box(b.list.Get(), sc.outputRoom.Get(), 1, 0, 0, sc.colour[1].Get(), 0, &pbox);
+                transition(b.list.Get(), sc.colour[1].Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, kRead);
+            }
             transition(b.list.Get(), sc.colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                        D3D12_RESOURCE_STATE_RENDER_TARGET, srv);
             b.list->Close();
@@ -882,6 +895,15 @@ int step_deferred() {
         book = atEnd;
         say("ngx_focus_check: deferred round %d submitted as [A, B] then ours%s (debug errors so far %d)", round,
             opt.control ? " (from the book before B)" : "", dbgError.load());
+    }
+    if (opt.promote) {
+        const bool caught = dbgError.load() > 0;
+        const char* core = simqvfr::mv12::book_refusal(true, true, 0, false, false);
+        say("ngx_focus_check gate deferred control: common_promoted_by_copy=1 debug_errors=%d (the core refuses it: "
+            "%s) -> %s",
+            dbgError.load(), core ? core : "NOT REFUSED",
+            caught && core ? "FAIL as it must" : "CHECK (the debug layer did not report it, or the core takes COMMON)");
+        return caught && core ? 0 : 1;
     }
     if (opt.control) {
         const bool caught = dbgError.load() > 0;
@@ -1035,6 +1057,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             opt.control = true;
         else if (a == "--pending")
             opt.pending = true;
+        else if (a == "--promote")
+            opt.promote = true;  // (its own control: ours from the whole call's book, as the core's)
         else if (a == "--pattern" && i + 1 < argc)
             opt.pattern = argv[++i];
         else if (a == "--frames" && i + 1 < argc)
