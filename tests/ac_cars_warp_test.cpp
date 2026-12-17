@@ -2,8 +2,9 @@
 // its real vector helper and its real upscaler service (NGX replaced by the service's fake): other cars' own motion as
 // moving volumes (ac_cars, on with ac_framegen and ac_upscale). A synthetic frame of the game's shape (as
 // ac_dlss_warp_test's: cbCamera written by Map(WRITE_DISCARD), the widened 4x MSAA scene and depth, a resolve, a tone pass
-// and a final) whose scene is a static world (a far wall, the ground) and two identical cars driving side-on to the camera
-// (one body mesh, four wheels of one mesh each spinning through its own world matrix as it rolls), every object's world
+// and a final) whose scene is a static world (a far wall, the ground) and two cars driving side-on to the camera (0.9.15:
+// two models, one y up and one z up, each a body mesh and four wheels of one mesh spinning through their own world matrices
+// as they roll; the meshes hold their real positions, which the mod reads back for each model's volumes), every object's world
 // matrix written by Map(WRITE_DISCARD) into one 80-byte cbPerObject (vertex slot 1, as the game's), the cars' draws
 // binding one buffer more (PS b6, 304 bytes: the census's draw-time rule), the two cars drawn in alternating order (as
 // identical cars swap in the game). The camera stays still: the world's vectors are zero, the cars' are their motion.
@@ -50,18 +51,19 @@ namespace {
 constexpr char kShaders[] = R"(
 cbuffer Camera : register(b0) { float4 cam[20]; };
 cbuffer Object : register(b1) { float4 wrow[3]; float4 pad[2]; };
-cbuffer Shape : register(b2) { float4 rect; float4 tone; };
+cbuffer Shape : register(b2) { float4 rect; float4 tone; float4 axes; };  // axes.x 1: the rect in the object's x-z
 struct V { float4 pos : SV_Position; float2 obj : TEXCOORD0; };
 V VsObject(uint id : SV_VertexID) {
     const float2 c[6] = {float2(0, 0), float2(0, 1), float2(1, 0), float2(1, 0), float2(0, 1), float2(1, 1)};
     float2 t = c[id % 6];
-    float4 p = float4(lerp(rect.x, rect.z, t.x), lerp(rect.y, rect.w, t.y), 0, 1);
+    float2 r = float2(lerp(rect.x, rect.z, t.x), lerp(rect.y, rect.w, t.y));
+    float4 p = axes.x > 0.5 ? float4(r.x, 0, r.y, 1) : float4(r, 0, 1);
     // cbPerObject as the game stores it: float4 j the coefficients of output j.
     float4 w = float4(dot(wrow[0], p), dot(wrow[1], p), dot(wrow[2], p), 1);
     float4 v = float4(dot(cam[0], w), dot(cam[1], w), dot(cam[2], w), dot(cam[3], w));
     V o;
     o.pos = float4(dot(cam[4], v), dot(cam[5], v), dot(cam[6], v), dot(cam[7], v));
-    o.obj = p.xy;
+    o.obj = r;
     return o;
 }
 float4 PsObject(V v) : SV_Target {
@@ -181,10 +183,22 @@ Aff rz(double angle, double x, double y, double z) {
     return a;
 }
 
-// The cars: body space x forward (world +x), y up (the origin on the ground), z across (towards the camera); the hubs at
-// (+-1.35, 0.30, +-0.80), the wheels' radius 0.30, each rolling: turned by -travel / radius about its axle (z).
+// The cars, two models of different axis conventions (0.9.15): car 0 body space x forward (world +x), y up (the origin on
+// the ground), z across (towards the camera), the hubs at (+-1.35, 0.30, +-0.80), each wheel turned by -travel / radius
+// about its axle (z); car 1 x forward, z up, y across (its body's y the world's -z: towards the camera is -y), the hubs at
+// (+-1.35, -+0.80, 0.30), each wheel turned by travel / radius about its axle (y). The wheels' radius 0.30. Each model's
+// meshes hold their real positions (float3 at byte 0): the mod reads their bounds.
 constexpr double kRadius = 0.30;
 constexpr double kHubs[4][3] = {{1.35, 0.30, 0.80}, {-1.35, 0.30, 0.80}, {1.35, 0.30, -0.80}, {-1.35, 0.30, -0.80}};
+constexpr double kHubsZ[4][3] = {{1.35, -0.80, 0.30}, {-1.35, -0.80, 0.30}, {1.35, 0.80, 0.30}, {-1.35, 0.80, 0.30}};
+Aff ry_at(double angle, double x, double y, double z) {
+    Aff a;
+    const double c = std::cos(angle), s = std::sin(angle);
+    const double r[9] = {c, 0, s, 0, 1, 0, -s, 0, c};
+    std::copy(r, r + 9, a.r);
+    a.t[0] = x, a.t[1] = y, a.t[2] = z;
+    return a;
+}
 constexpr double kCarZ[2] = {-8.0, -12.0}, kCarX0[2] = {-1.5, 1.0};
 constexpr double kStep = 0.12;  // metres a frame
 constexpr int kHalfPeriod = 25;
@@ -194,9 +208,15 @@ double travel(int f) {
     return kStep * (p < kHalfPeriod ? p : 2 * kHalfPeriod - p);
 }
 Aff body_at(int k, int f) {
-    return rz(0, kCarX0[k] + travel(f), 0, kCarZ[k]);
+    Aff a = rz(0, kCarX0[k] + travel(f), 0, kCarZ[k]);
+    if (k == 1) {  // z up: the body's z the world's y, its y the world's -z
+        const double r[9] = {1, 0, 0, 0, 0, 1, 0, -1, 0};
+        std::copy(r, r + 9, a.r);
+    }
+    return a;
 }
 Aff wheel_at(int k, int w, int f) {
+    if (k == 1) return mul(body_at(k, f), ry_at(travel(f) / kRadius, kHubsZ[w][0], kHubsZ[w][1], kHubsZ[w][2]));
     return mul(body_at(k, f), rz(-travel(f) / kRadius, kHubs[w][0], kHubs[w][1], kHubs[w][2]));
 }
 // The meshes' shapes in object space (x0, y0, x1, y1 in the object's z = 0 plane).
@@ -207,7 +227,7 @@ struct Gpu {
     ID3D11DeviceContext* c = nullptr;
     ComPtr<ID3D11VertexShader> objVs, fullVs, toneVs, finalVs;
     ComPtr<ID3D11PixelShader> objPs, resolvePs, tonePs, finalPs;
-    ComPtr<ID3D11Buffer> camera, object, shape, carFlex, vbWall, vbGround, vbBody, vbWheel;
+    ComPtr<ID3D11Buffer> camera, object, shape, carFlex, vbWall, vbGround, vbBody[2], vbWheel[2];
     ComPtr<ID3D11SamplerState> pointClamp;
     bool make() {
         const auto ov = compile("VsObject", "vs_5_0"), op = compile("PsObject", "ps_5_0"),
@@ -220,7 +240,7 @@ struct Gpu {
                                       0};
         const D3D11_BUFFER_DESC ob = {80, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0,
                                       0};
-        const D3D11_BUFFER_DESC sb = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_BUFFER_DESC sb = {48, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         const D3D11_BUFFER_DESC fb = {304, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         const D3D11_BUFFER_DESC vb = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
         D3D11_SAMPLER_DESC sd = {};
@@ -239,8 +259,24 @@ struct Gpu {
                SUCCEEDED(d->CreateBuffer(&cb, nullptr, &camera)) && SUCCEEDED(d->CreateBuffer(&ob, nullptr, &object)) &&
                SUCCEEDED(d->CreateBuffer(&sb, nullptr, &shape)) && SUCCEEDED(d->CreateBuffer(&fb, nullptr, &carFlex)) &&
                SUCCEEDED(d->CreateBuffer(&vb, nullptr, &vbWall)) &&
-               SUCCEEDED(d->CreateBuffer(&vb, nullptr, &vbGround)) &&
-               SUCCEEDED(d->CreateBuffer(&vb, nullptr, &vbBody)) && SUCCEEDED(d->CreateBuffer(&vb, nullptr, &vbWheel));
+               SUCCEEDED(d->CreateBuffer(&vb, nullptr, &vbGround)) && mesh(kBodyRect, 600, false, vbBody[0]) &&
+               mesh(kBodyRect, 600, true, vbBody[1]) && mesh(kWheelRect, 6, false, vbWheel[0]) &&
+               mesh(kWheelRect, 6, true, vbWheel[1]);
+    }
+    // A mesh's vertex buffer: `count` vertices (stride 16), POSITION float3 at byte 0, the corners the shader draws
+    // (vertex i the corner i % 6 of `rect`, in the object's x-y plane or with `xz` its x-z plane).
+    bool mesh(const float (&rect)[4], UINT count, bool xz, ComPtr<ID3D11Buffer>& out) {
+        const float corner[6][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 0}, {0, 1}, {1, 1}};
+        std::vector<float> v(static_cast<size_t>(count) * 4, 0.0f);
+        for (UINT i = 0; i < count; ++i) {
+            const float x = rect[0] + (rect[2] - rect[0]) * corner[i % 6][0],
+                        y = rect[1] + (rect[3] - rect[1]) * corner[i % 6][1];
+            v[4 * i] = x;
+            v[4 * i + (xz ? 2 : 1)] = y;
+        }
+        const D3D11_BUFFER_DESC bd = {count * 16, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+        const D3D11_SUBRESOURCE_DATA init = {v.data(), 0, 0};
+        return SUCCEEDED(d->CreateBuffer(&bd, &init, &out));
     }
     bool texture(UINT w, UINT h, DXGI_FORMAT f, UINT samples, UINT bind, ComPtr<ID3D11Texture2D>& t) {
         D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, f, {samples, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0};
@@ -274,7 +310,7 @@ struct Gpu {
     // One object's draw: its world matrix by Map(WRITE_DISCARD) into cbPerObject (float4 j output j's coefficients),
     // its shape, its mesh (a vertex buffer of its own: the mod's mesh identity), `count` vertices.
     void object_draw(const Aff& w, const float (&rect)[4], const float (&tone)[4], ID3D11Buffer* mesh, UINT count,
-                     bool car) {
+                     bool car, bool xz = false) {
         D3D11_MAPPED_SUBRESOURCE m = {};
         if (SUCCEEDED(c->Map(object.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
             float o[20] = {};
@@ -286,7 +322,8 @@ struct Gpu {
             std::memcpy(m.pData, o, sizeof(o));
             c->Unmap(object.Get(), 0);
         }
-        const float s[8] = {rect[0], rect[1], rect[2], rect[3], tone[0], tone[1], tone[2], tone[3]};
+        const float s[12] = {rect[0], rect[1], rect[2],          rect[3], tone[0], tone[1],
+                             tone[2], tone[3], xz ? 1.0f : 0.0f, 0,       0,       0};
         c->UpdateSubresource(shape.Get(), 0, nullptr, s, 0, 0);
         ID3D11Buffer* flex = car ? carFlex.Get() : nullptr;
         c->PSSetConstantBuffers(6, 1, &flex);
@@ -372,9 +409,9 @@ struct Game {
             const float bodyTone[4] = {9, 7, 0.7f, 1.2f}, wheelTone[4] = {31, 29, 1.9f, 1.0f};
             for (int n = 0; n < 2; ++n) {
                 const int k = (f / 7) % 2 ? 1 - n : n;
-                g->object_draw(body_at(k, f), kBodyRect, bodyTone, g->vbBody.Get(), 600, true);
+                g->object_draw(body_at(k, f), kBodyRect, bodyTone, g->vbBody[k].Get(), 600, true, k == 1);
                 for (int w = 0; w < 4; ++w)
-                    g->object_draw(wheel_at(k, w, f), kWheelRect, wheelTone, g->vbWheel.Get(), 6, true);
+                    g->object_draw(wheel_at(k, w, f), kWheelRect, wheelTone, g->vbWheel[k].Get(), 6, true, k == 1);
             }
             ID3D11Buffer* noVb = nullptr;
             const UINT zero = 0;
@@ -469,11 +506,13 @@ float half_to_float(uint16_t hv) {
 // `before` the frame before's.
 int object_of(const double (&p)[3], int f, Aff& obj, Aff& before) {
     for (int k = 0; k < 2; ++k) {
-        for (int w = 0; w < 2; ++w) {  // (the near wheels: z +0.8, before the body)
+        const int thin = k == 1 ? 1 : 2, tall = k == 1 ? 2 : 1;  // (the plane's normal, and the rect's second axis)
+        for (int w = 0; w < 2; ++w) {  // (the near wheels: towards the camera, before the body)
             const Aff now = wheel_at(k, w, f);
             double q[3];
             apply(inverse_rigid(now), p, q);
-            if (std::fabs(q[2]) < 0.02 && std::fabs(q[0]) <= 0.2 && std::fabs(q[1]) <= 0.2) {
+            // (a tyre is round: the square's corners past 0.2 aren't judged, the cylinder from its bounds is 0.2)
+            if (std::fabs(q[thin]) < 0.02 && std::hypot(q[0], q[tall]) <= 0.2) {
                 obj = now;
                 before = wheel_at(k, w, f - 1);
                 return 2 + 2 * k;
@@ -482,8 +521,8 @@ int object_of(const double (&p)[3], int f, Aff& obj, Aff& before) {
         const Aff now = body_at(k, f);
         double q[3];
         apply(inverse_rigid(now), p, q);
-        if (std::fabs(q[2]) < 0.02 && q[0] >= kBodyRect[0] && q[0] <= kBodyRect[2] && q[1] >= kBodyRect[1] &&
-            q[1] <= kBodyRect[3]) {
+        if (std::fabs(q[thin]) < 0.02 && q[0] >= kBodyRect[0] && q[0] <= kBodyRect[2] && q[tall] >= kBodyRect[1] &&
+            q[tall] <= kBodyRect[3]) {
             obj = now;
             before = body_at(k, f - 1);
             return 1 + 2 * k;
@@ -775,15 +814,36 @@ int SIM_QVFR_TEST_MAIN() {
         return at == std::string::npos ? std::string() : s.substr(at, s.find('\n', at) - at);
     };
     const std::string learned = line_of(log, "ac cars: learning 1 (session 2");
-    check(learned.find(": 2 cars, 1 models known (1 new), bodies 2 (representative draws), wheels 8 (radius 0.300 m") !=
+    check(learned.find(": 2 cars, 2 models known (2 new), bodies 2 (representative draws), wheels 8 (radius 0.300 m") !=
                   std::string::npos &&
               learned.find("track 1.60 m, wheelbase 2.70 m") != std::string::npos &&
               learned.find("contiguous yes (2 of 2 cars") != std::string::npos &&
               learned.find("cbPerObject at vertex slot 1") != std::string::npos,
-          ("the learning: two cars of one model, eight wheels of radius 0.30, the hubs' track and wheelbase, "
+          ("the learning: two cars of two models (y up and z up), eight wheels of radius 0.30, the hubs' track and "
+           "wheelbase, "
            "contiguous: " +
            learned)
               .c_str());
+    // 0.9.15: each model's box from its own meshes (read back by the mod), y up and z up, its wheels from their meshes.
+    {
+        const std::string m1 = line_of(log, "ac cars: model 1 (group"), m2 = line_of(log, "ac cars: model 2 (group");
+        const auto from_meshes = [](const std::string& l) {
+            return l.find("body box from its meshes") != std::string::npos &&
+                   l.find("from meshes (") != std::string::npos;
+        };
+        std::string last1, last2;  // (the last line said for each: the reader's results come after the learning)
+        for (size_t at = log.find("ac cars: model 1 (group"); at != std::string::npos;
+             at = log.find("ac cars: model 1 (group", at + 1))
+            last1 = log.substr(at, log.find('\n', at) - at);
+        for (size_t at = log.find("ac cars: model 2 (group"); at != std::string::npos;
+             at = log.find("ac cars: model 2 (group", at + 1))
+            last2 = log.substr(at, log.find('\n', at) - at);
+        const bool ups =
+            (last1.find("up axis y") != std::string::npos && last2.find("up axis z") != std::string::npos) ||
+            (last1.find("up axis z") != std::string::npos && last2.find("up axis y") != std::string::npos);
+        check(!m1.empty() && from_meshes(last1) && from_meshes(last2) && ups,
+              ("each model's volumes from its own meshes, one y up and one z up: " + last1 + " / " + last2).c_str());
+    }
     check(has(log, "ac cars: session verdict (session 2, after learning 1): contiguous yes") &&
               has(log, "wheels with their body as parent"),
           "the session's verdict: contiguous, wheels parented");
@@ -802,7 +862,7 @@ int SIM_QVFR_TEST_MAIN() {
               summary.find("calls with volumes: frame generation ") != std::string::npos,
           ("the summary at the session's end: " + summary).c_str());
     const std::string go = line_of(gate, "ac gate fg-objects: "), gc = line_of(gate, "ac gate fg-objects control: ");
-    check(go.find("ac gate fg-objects: models=1 cars_seen=2 volumes=10 ") == 0 &&
+    check(go.find("ac gate fg-objects: models=2 cars_seen=2 volumes=10 ") == 0 &&
               go.find("contiguous=yes") != std::string::npos && go.find("-> PASS") != std::string::npos,
           ("fg-objects PASS: " + go).c_str());
     check(gc.find("-> FAIL as it must") != std::string::npos, ("fg-objects control FAIL as it must: " + gc).c_str());

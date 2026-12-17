@@ -1750,6 +1750,7 @@ private:
         bool ok = false;      // read back
         std::vector<CarsWorld> worlds;
         float camPos[3] = {};
+        float camUp[3] = {};  // 0.9.15: cbCamera's view row 1 (the live learning's world-up check)
     } carsCopy_[2];
     CarsPairIn carsPair_;  // the pair waiting for its copies
     bool carsPairWaiting_ = false;
@@ -1842,6 +1843,37 @@ private:
     int carsContiguousSaid_ = -2;
     CarsWheelMode carsModeSaid_ = CarsWheelMode::Unknown;
     bool carsCopyFailSaid_ = false;
+    // 0.9.15: the bounds reader (mod_cars_live_logic.h "the bounds reader's budget").
+    struct CarsBoundsCandRec {
+        CarsBoundsCand c;
+        ID3D11Buffer* vb = nullptr;  // the game's (referenced until the pass's end)
+        ID3D11Buffer* ib = nullptr;
+        uint32_t stride = 0, vbOffset = 0, ibOffset = 0, start = 0, count = 0;
+        int32_t baseVertex = 0;
+        bool indexed = false, index32 = false;
+        uint32_t model = 0;
+    };
+    struct CarsBoundsJob {
+        uint64_t mesh = 0;
+        size_t vbCopy = 0;
+        ID3D11Buffer* ibCopy = nullptr;
+        uint32_t vbBytes = 0, ibBytes = 0, vbOffset = 0, stride = 0, start = 0, count = 0;
+        int32_t baseVertex = 0;
+        bool indexed = false, index32 = false;
+        double maxM = kCarsPartMaxM;
+    };
+    struct CarsBoundsBatch {
+        uint64_t frame = 0;
+        std::vector<ID3D11Buffer*> vbCopies;
+        std::vector<CarsBoundsJob> jobs;
+    };
+    std::vector<CarsBoundsCandRec> carsBCands_;
+    std::vector<CarsBoundsBatch> carsBBatches_;
+    uint32_t carsNoVol_ = 0, carsBodies_ = 0;  // this frame's body draws of models without / with a volume
+    void cars_bounds_scene_end(ID3D11DeviceContext* context);
+    void cars_bounds_read(ID3D11DeviceContext* context);
+    void cars_bounds_drop();
+    void cars_models_said();  // a line per model whose volumes changed source
 };
 
 }  // namespace acmod

@@ -12,7 +12,11 @@
 //    groups, matrix slots, the cap at 256; a wheel whose body wasn't drawn left out;
 //  - when to learn: not before the first scene frames, the retries while no model is known, never within 2 s, again on
 //    sustained unknown moving-candidate draws;
-//  - the fg-objects gate and its control, and a session without other cars.
+//  - the fg-objects gate and its control, and a session without other cars;
+//  - 0.9.15: models of their own axis conventions (y up z forward, z up y forward, one scaled 0.959): each body's box from
+//    its own meshes covers its length (the control: the old generic box by another model's convention leaves its ends
+//    out), the floor above the ground; wheels by spin merged over two learnings; a locked wheel by shape; a brake disc
+//    and a steering wheel not taken; no bounds and no hubs: no volume; the bounds reader's budget; ordinal agreement.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -279,20 +283,17 @@ void learning() {
     check(A.boxed && close_to(A.centre[0], 0, 1e-3) && close_to(A.extents[0], 1.1, 1e-3) &&
               close_to(A.centre[2], 0, 1e-3) && close_to(A.extents[2], 2.45, 1e-3) &&
               close_to(A.centre[1] - A.extents[1], -0.26, 1e-3) && close_to(A.centre[1] + A.extents[1], 1.2, 1e-3) &&
-              A.side() == 1 && A.span == 11 && A.learnings == 1,
+              A.side() == 1 && A.span == 11 && A.learnings == 1 && A.source == CarsVolSource::Hubs,
           what);
-    // The convention: the hubs' centre (0, 0.03 / 0.06, 0), the ground 0.30 below the origin, y up, z forward, x across.
-    const CarsConvention& cv = k.conv;
+    // 0.9.15: no convention carried between models: the far model (one matrix, no wheels, no bounds read) has no
+    // volume; A's up axis +y from its own world matrix.
     std::snprintf(
         what, sizeof(what),
-        "the convention: known %d, hubs' centre %.3f %.3f %.3f, ground %.3f, up %d (%d) fwd %d lat %d from %u; "
-        "the far model's generic box centre %.2f %.2f %.2f half %.2f %.2f %.2f (boxed %d)",
-        cv.known ? 1 : 0, cv.c[0], cv.c[1], cv.c[2], cv.ground, cv.up, cv.upSign, cv.fwd, cv.lat, cv.n, F.centre[0],
-        F.centre[1], F.centre[2], F.extents[0], F.extents[1], F.extents[2], F.boxed ? 1 : 0);
-    check(cv.known && cv.n == 4 && close_to(cv.ground, -0.30, 1e-3) && cv.up == 1 && cv.upSign == 1 && cv.fwd == 2 &&
-              cv.lat == 0 && !F.boxed && !F.wheels &&
-              close_to(F.extents[2], kCarsGenericBase / 2 + kCarsOverhangM, 1e-3) &&
-              close_to(F.centre[1] - F.extents[1], -0.26, 1e-3),
+        "the far model: source %s boxed %d extents %.2f %.2f %.2f; A's up axis %d (%d), source %s, complete %d",
+        cars_source_name(F.source), F.boxed ? 1 : 0, F.extents[0], F.extents[1], F.extents[2], A.up, A.upSign,
+        cars_source_name(A.source), A.complete ? 1 : 0);
+    check(F.source == CarsVolSource::None && !F.boxed && !F.wheels && F.extents[0] == 0 && A.up == 1 && A.upSign == 1 &&
+              A.source == CarsVolSource::Hubs && !A.complete,
           what);
     check(k.contiguous == 1 && k.wheelsUnique == 1 && k.mode() == CarsWheelMode::Parented && o.contiguousCars == 4 &&
               o.checkedCars == 4,
@@ -342,6 +343,16 @@ void contiguity() {
 void volumes() {
     CarsKnowledge k;
     cars_learn(pair(false, false, false), k);
+    {  // (0.9.15: the far model's meshes' bounds read: its box from them)
+        CarsBounds b;
+        b.add({-1.0, -0.3, -2.3});
+        b.add({1.0, 1.2, 2.3});
+        for (const uint64_t key : {key_of(300, 3000), key_of(301, 900)}) {
+            k.bounds[key] = b;
+            k.meshes[key].bounds = CarsBoundsState::Ok;
+        }
+        for (CarsModel& m : k.models) cars_model_refresh(k, m);
+    }
     std::vector<CarsRec> recs;
     uint32_t slot = 0, drawNo = 0;
     const auto rec = [&](bool wheel, uint64_t mesh) {
@@ -419,12 +430,377 @@ void trigger() {
     bool early = false, late = false;
     for (int f = 0; f < 40; ++f) early = early || cars_should_learn(t, 300 + f, t0 + 1.0, 12, k, false, why);
     for (int f = 0; f < 40; ++f) late = late || cars_should_learn(t, 400 + f, t0 + 2.5, 12, k, false, why);
-    check(!early && late && why.find("moving-candidate draws of meshes not known yet") != std::string::npos,
+    check(!early && late && why.find("moving-candidate draws of meshes not known yet") != std::string::npos &&
+              t.firstModelS == t0,
           "unknown moving-candidate draws for 30 frames: a learning, never within 2 s of the last");
+    // 0.9.15: models incomplete and other cars moving: a learning every 5 s (not sooner), free in the first minute after
+    // the first model, then at most 12; none while busy (a learning runs or the cost window is open).
+    const double t1 = t.lastS;
+    const bool at3 = cars_should_learn(t, 500, t1 + 3.0, 0, k, false, why);
+    const bool busy = cars_should_learn(t, 501, t1 + 5.5, 0, k, true, why);
+    const bool at5 = cars_should_learn(t, 502, t1 + 5.5, 0, k, false, why);
+    check(!at3 && !busy && at5 && why.find("models incomplete: 0 of 3 complete") != std::string::npos &&
+              why.find("the first minute's burst") != std::string::npos,
+          ("incomplete models: a learning every 5 s, none while busy: " + why).c_str());
+    uint32_t after = 0;
+    for (int n = 0; n < 40; ++n)
+        after += cars_should_learn(t, 600 + n, t0 + kCarsBurstS + 5.5 * (n + 1), 0, k, false, why) ? 1 : 0;
+    check(after == kCarsCompleteMax && t.completion == kCarsCompleteMax,
+          "after the first minute: at most 12 completion learnings a session");
+    for (CarsModel& m : k.models) m.complete = true;
+    CarsTrigger t2;
+    t2.lastS = 0;
     bool quiet = false;
-    for (int f = 0; f < 100; ++f) quiet = quiet || cars_should_learn(t, 500 + f, t0 + 10.0 + f, 3, k, false, why);
-    check(!quiet, "a few uncovered draws (under 8): no learning");
-    check(!cars_should_learn(t, 700, t0 + 100.0, 50, k, true, why), "busy: none while a learning runs");
+    k.othersMoving = true;
+    for (int f = 0; f < 100; ++f) quiet = quiet || cars_should_learn(t2, 500 + f, 10.0 + f, 3, k, false, why);
+    check(!quiet, "every model complete and a few uncovered draws (under 8): no learning");
+    check(!cars_should_learn(t2, 700, 1000.0, 50, k, true, why), "busy: none while a learning runs");
+}
+
+// ---- 0.9.15: models of their own conventions ----
+
+// A model of any axes: `r` maps its body space to the world (a rotation), `scale` its world matrix's scale; the hubs in
+// its body space, `across` the body axis its axles lie along; its wheels' radius in metres.
+struct Model2 {
+    uintptr_t body = 0, disc = 0, steer = 0;
+    uintptr_t rim[4] = {}, tyre[4] = {};
+    double r[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    double scale = 1;
+    double hubs[4][3] = {};
+    int across = 0, up = 1, fwd = 2;
+    double radius = 0.33;
+};
+// y up, z forward (x across), the hubs 0.03 above the origin: as model A.
+Model2 model_y(uintptr_t base) {
+    Model2 m;
+    m.body = base;
+    for (int i = 0; i < 4; ++i) m.rim[i] = base + 10 + i, m.tyre[i] = base + 20 + i;
+    const double h[4][3] = {{-0.8, 0.03, 1.35}, {0.8, 0.03, 1.35}, {-0.8, 0.03, -1.35}, {0.8, 0.03, -1.35}};
+    std::copy(&h[0][0], &h[0][0] + 12, &m.hubs[0][0]);
+    return m;
+}
+// z up, y forward (x across): the body's x to the world's -x, y to z, z to y (a rotation).
+Model2 model_z(uintptr_t base, double scale = 1) {
+    Model2 m;
+    m.body = base;
+    for (int i = 0; i < 4; ++i) m.rim[i] = base + 10 + i, m.tyre[i] = base + 20 + i;
+    const double h[4][3] = {{-0.8, 1.35, 0.03}, {0.8, 1.35, 0.03}, {-0.8, -1.35, 0.03}, {0.8, -1.35, 0.03}};
+    std::copy(&h[0][0], &h[0][0] + 12, &m.hubs[0][0]);
+    const double r[9] = {-1, 0, 0, 0, 0, 1, 0, 1, 0};
+    std::copy(r, r + 9, m.r);
+    m.up = 2;
+    m.fwd = 1;
+    m.scale = scale;
+    return m;
+}
+// A rotation about body axis `a` by `ang`.
+M3 rot(int a, double ang) {
+    return a == 0   ? rx(ang)
+           : a == 1 ? ry(ang)
+                    : [&] {
+                          M3 m;
+                          const double c = std::cos(ang), s = std::sin(ang);
+                          const double v[9] = {c, -s, 0, s, c, 0, 0, 0, 1};
+                          std::copy(v, v + 9, m.r);
+                          return m;
+                      }();
+}
+// A car of `m` at world x along world z by `travel`; `spins`: which wheels spin (bit i: wheel i; the others locked);
+// `disc`, `steer`: a brake disc node at wheel 0's hub (spinning with it), a steering wheel node in the cabin.
+void car2(Frame& f, const Model2& m, double x, double z, double travel, unsigned spins, bool disc = false,
+          bool steer = false) {
+    CarsAff body;
+    for (int q = 0; q < 9; ++q) body.r[q] = m.r[q] * m.scale;
+    body.t[0] = x, body.t[1] = 0.30, body.t[2] = z + travel;
+    draw(f, m.body, 30000, body, true);
+    draw(f, m.body + 1, 5000, body, true);
+    draw(f, m.body + 2, 1200, body, true);
+    for (int i = 0; i < 4; ++i) {
+        const double ang = (spins >> i) & 1 ? -travel / m.radius : 0.0;
+        const CarsAff hub = aff(rot(m.across, ang), m.hubs[i][0], m.hubs[i][1], m.hubs[i][2]);
+        const CarsAff w = cars_aff_mul(body, hub);
+        draw(f, m.rim[i], 3000, w, true);
+        draw(f, m.tyre[i], 2000, w, true);
+        if (disc && i == 0) {
+            double p[3] = {m.hubs[0][0], m.hubs[0][1], m.hubs[0][2]};
+            p[m.across] += 0.01;  // (its own node: the disc's matrix isn't the wheel's)
+            draw(f, m.disc, 4000, cars_aff_mul(body, aff(rot(m.across, ang), p[0], p[1], p[2])), true);
+        }
+    }
+    if (steer) {
+        double p[3] = {};
+        p[m.across] = -0.35, p[m.up] = 0.9, p[m.fwd] = 0.3;
+        draw(f, m.steer, 2500, cars_aff_mul(body, aff(M3(), p[0], p[1], p[2])), true);
+    }
+}
+CarsPairIn pair2(const std::vector<std::pair<Model2, unsigned>>& cars, bool disc = false, bool steer = false) {
+    Frame fr[2];
+    for (int t = 0; t < 2; ++t) {
+        draw(fr[t], 401, 9000, aff(ry(0.3), 0, 0, 0), false);
+        draw(fr[t], 500, 40000, aff(ry(0), 0, 0.3, 0.5 + 0.2 * t), false);
+        for (size_t c = 0; c < cars.size(); ++c)
+            car2(fr[t], cars[c].first, -6.0 + 6.0 * static_cast<double>(c), 12, 5 + 0.3333 * t, cars[c].second,
+                 disc && c == 0, steer && c == 0);
+    }
+    CarsPairIn in;
+    in.a = fr[0].d;
+    in.b = fr[1].d;
+    in.wa = fr[0].w;
+    in.wb = fr[1].w;
+    in.camA[1] = in.camB[1] = 1.2f;
+    in.camB[2] = 0.2f;
+    in.camOk = true;
+    in.camUpB[1] = 1;
+    in.camUpOk = true;
+    in.dt = 1.0 / 90;
+    return in;
+}
+uint64_t mesh_key(uintptr_t vb, uint32_t count) {
+    return key_of(vb, count);
+}
+// Bounds in the body's space for model `m`: across +-1, along `lo`..`hi`, up from `floor` to `top`.
+CarsBounds body_bounds(const Model2& m, double lo, double hi, double floor, double top) {
+    CarsBounds b;
+    double p[3], q[3];
+    p[m.across] = -1, p[m.fwd] = lo, p[m.up] = floor;
+    q[m.across] = 1, q[m.fwd] = hi, q[m.up] = top;
+    b.add(p);
+    b.add(q);
+    return b;
+}
+// A wheel's tyre in its node's space: a cylinder about `across`, diameter d, width w.
+CarsBounds tyre_bounds(const Model2& m, double d, double w) {
+    CarsBounds b;
+    double p[3] = {-d / 2, -d / 2, -d / 2}, q[3] = {d / 2, d / 2, d / 2};
+    p[m.across] = -w / 2, q[m.across] = w / 2;
+    b.add(p);
+    b.add(q);
+    return b;
+}
+void set_bounds(CarsKnowledge& k, uint64_t key, const CarsBounds& b) {
+    k.bounds[key] = b;
+    k.meshes[key].bounds = CarsBoundsState::Ok;
+}
+const CarsModel* model_of(const CarsKnowledge& k, uintptr_t body) {
+    const CarsMeshInfo* i = info(k, body, 30000);
+    return i && i->model ? &k.models[i->model - 1] : nullptr;
+}
+// Does a model's box cover its body's whole length (`lo`..`hi` along its forward axis, the middle across and up)?
+bool covers(const float (&c)[3], const float (&e)[3], const Model2& m, double lo, double hi) {
+    double p[3];
+    for (const double along : {lo, hi}) {
+        p[m.across] = 0, p[m.up] = 0.6, p[m.fwd] = along;
+        for (int q = 0; q < 3; ++q)
+            if (p[q] < c[q] - e[q] - 1e-6 || p[q] > c[q] + e[q] + 1e-6) return false;
+    }
+    return true;
+}
+
+void conventions() {
+    const Model2 y = model_y(1000), z = model_z(2000), zs = model_z(3000, 0.959);
+    CarsKnowledge k;
+    const CarsLearnOut o = cars_learn(pair2({{y, 15u}, {z, 15u}, {zs, 15u}}), k);
+    const CarsModel *my = model_of(k, y.body), *mz = model_of(k, z.body), *ms = model_of(k, zs.body);
+    char what[900];
+    std::snprintf(
+        what, sizeof(what),
+        "three models learned: up axes %d%+d, %d%+d, %d%+d (y, z, z); scales %.3f %.3f %.3f; wheels %u %u %u; "
+        "sources %s %s %s; camera up %.1f deg, hubs' planes %.1f deg",
+        my ? my->up : -9, my ? my->upSign : 0, mz ? mz->up : -9, mz ? mz->upSign : 0, ms ? ms->up : -9,
+        ms ? ms->upSign : 0, my ? my->scale() : 0, mz ? mz->scale() : 0, ms ? ms->scale() : 0,
+        my ? my->wheel_count() : 0, mz ? mz->wheel_count() : 0, ms ? ms->wheel_count() : 0,
+        my ? cars_source_name(my->source) : "?", mz ? cars_source_name(mz->source) : "?",
+        ms ? cars_source_name(ms->source) : "?", o.camUpDeg, o.hubPlaneDeg);
+    check(my && mz && ms && my->up == 1 && mz->up == 2 && ms->up == 2 && my->upSign == 1 && mz->upSign == 1 &&
+              close_to(ms->scale(), 0.959, 1e-3) && my->wheel_count() == 4 && mz->wheel_count() == 4 &&
+              ms->wheel_count() == 4 && close_to(o.camUpDeg, 0, 1e-3) && o.hubPlaneDeg < 0.5,
+          what);
+    if (!my || !mz || !ms) return;
+    // The control: the old generic box, A's convention (y up, z forward) taken for the z-up model, leaves its ends out.
+    {
+        const float oc[3] = {0, 0.47f, 0}, oe[3] = {1.1f, 0.73f, 2.45f};  // (y -0.26..1.2, z +-2.45)
+        const bool covered = covers(oc, oe, z, -2.4, 2.3);
+        std::snprintf(what, sizeof(what),
+                      "control: the convention's generic box (y up, z forward) on the z-up model covers its length: %s "
+                      "-> %s",
+                      covered ? "yes" : "no", covered ? "CHECK" : "FAIL as it must");
+        check(!covered, what);
+    }
+    // Each body's meshes' bounds read (96.7% of its indices: the body and its second mesh), a skirt to 1 cm below the
+    // ground: the box from its own meshes covers its whole length, the floor lifted above the ground.
+    for (const Model2* m : {&y, &z, &zs}) {
+        const CarsBounds b = body_bounds(*m, -2.4, 2.3, -0.31, 1.35);
+        set_bounds(k, mesh_key(m->body, 30000), b);
+        set_bounds(k, mesh_key(m->body + 1, 5000), b);
+    }
+    for (CarsModel& m : k.models) cars_model_refresh(k, m);
+    for (const auto& pr : std::vector<std::pair<const Model2*, const CarsModel*>>{{&y, my}, {&z, mz}, {&zs, ms}}) {
+        const Model2& m = *pr.first;
+        const CarsModel& cm = *pr.second;
+        const double floorLo = cm.centre[m.up] - cm.extents[m.up];
+        // the ground: the hubs (0.03) less the radius (0.33 m, in the model's units)
+        const double ground = 0.03 - 0.33 / m.scale;
+        std::snprintf(what, sizeof(what),
+                      "a %s model (scale %.3f): source %s, box %s; its lowest %.4f, the ground %.4f (+%.0f mm floor); "
+                      "%s",
+                      m.up == 1 ? "y-up" : "z-up", m.scale, cars_source_name(cm.source),
+                      covers(cm.centre, cm.extents, m, -2.4, 2.3) ? "covers its length" : "LEAVES ITS ENDS OUT",
+                      floorLo, ground, kCarsFloorM * 1000, cars_model_text(k, cm).c_str());
+        check(cm.source == CarsVolSource::Meshes && covers(cm.centre, cm.extents, m, -2.4, 2.3) &&
+                  close_to(floorLo, ground + kCarsFloorM / m.scale, 1e-3) && cm.groundFromWheels,
+              what);
+    }
+    // Without wheels the ground is the bounds' lowest point: a far model of z up.
+    {
+        CarsKnowledge kf;
+        Model2 far = model_z(4000);
+        cars_learn(pair2({{far, 0u}}), kf);
+        const CarsModel* fm = model_of(kf, far.body);
+        const CarsBounds b = body_bounds(far, -2.3, 2.3, -0.30, 1.2);
+        set_bounds(kf, mesh_key(far.body, 30000), b);
+        set_bounds(kf, mesh_key(far.body + 1, 5000), b);
+        for (CarsModel& m : kf.models) cars_model_refresh(kf, m);
+        check(fm && fm->source == CarsVolSource::Meshes && !fm->groundFromWheels &&
+                  close_to(fm->centre[2] - fm->extents[2], -0.30 + kCarsFloorM, 1e-3) &&
+                  covers(fm->centre, fm->extents, far, -2.3, 2.3),
+              "a model without wheels: its box from its meshes, the floor above the bounds' lowest point");
+    }
+    // A model with no bounds and no hubs: no volume (the world's vectors), never another model's box.
+    {
+        CarsKnowledge kn;
+        Model2 none = model_z(5000);
+        cars_learn(pair2({{none, 0u}}), kn);
+        const CarsModel* nm = model_of(kn, none.body);
+        check(nm && nm->source == CarsVolSource::None && !nm->boxed,
+              "a model with no bounds read and no hubs: no volume");
+    }
+}
+
+void wheels_merge_and_shape() {
+    char what[900];
+    // Wheels merged over learnings: 0 and 1 spin in the first, 2 and 3 in the second.
+    {
+        const Model2 m = model_z(6000);
+        CarsKnowledge k;
+        cars_learn(pair2({{m, 3u}}), k);
+        const CarsModel* cm = model_of(k, m.body);
+        const uint32_t first = cm ? cm->wheel_count() : 0;
+        cars_learn(pair2({{m, 12u}}), k);
+        cm = model_of(k, m.body);
+        std::snprintf(what, sizeof(what), "wheels merged: %u after the first learning, %u after the second (%s)", first,
+                      cm ? cm->wheel_count() : 0, cm ? cars_source_name(cm->source) : "?");
+        check(first == 2 && cm && cm->wheel_count() == 4 && cm->source == CarsVolSource::Hubs, what);
+    }
+    // By shape: wheel 3 locked (never spins); a brake disc spinning at wheel 0's hub; a steering wheel in the cabin.
+    {
+        Model2 m = model_y(7000);
+        m.disc = 7090;
+        m.steer = 7095;
+        CarsKnowledge k;
+        cars_learn(pair2({{m, 7u}}, true, true), k);
+        const CarsModel* cm = model_of(k, m.body);
+        const uint32_t spun = cm ? cm->wheel_count() : 0;
+        const CarsMeshInfo* disc = info(k, m.disc, 4000);
+        const bool discOut = disc && disc->kind != CarsMeshKind::Wheel;
+        // the bounds read: the body, each wheel's rim and tyre, the disc (0.36 m), the steering wheel (0.6 m: a wheel's
+        // size, but not at a corner)
+        const CarsBounds b = body_bounds(m, -2.4, 2.3, -0.31, 1.35);
+        set_bounds(k, mesh_key(m.body, 30000), b);
+        set_bounds(k, mesh_key(m.body + 1, 5000), b);
+        for (int i = 0; i < 4; ++i) {
+            set_bounds(k, mesh_key(m.rim[i], 3000), tyre_bounds(m, 0.46, 0.2));
+            set_bounds(k, mesh_key(m.tyre[i], 2000), tyre_bounds(m, 0.66, 0.25));
+        }
+        set_bounds(k, mesh_key(m.disc, 4000), tyre_bounds(m, 0.36, 0.03));
+        set_bounds(k, mesh_key(m.steer, 2500), tyre_bounds(m, 0.6, 0.2));
+        CarsModel& mm = k.models[info(k, m.body, 30000)->model - 1];
+        cars_model_refresh(k, mm);
+        const CarsMeshInfo *w3 = info(k, m.rim[3], 3000), *st = info(k, m.steer, 2500), *w0 = info(k, m.rim[0], 3000);
+        std::snprintf(
+            what, sizeof(what),
+            "by shape: %u wheels by spin before the bounds (the disc %s), then %u (by spin %u, by shape %u, a "
+            "second node at a hub left out %u, not wheels by place %u); the locked wheel %s, the steering "
+            "wheel %s, the disc %s; wheel 0's cylinder radius %.3f half width %.3f from %s; %s",
+            spun, discOut ? "left out" : "TAKEN", mm.wheel_count(), mm.bySpin, mm.byShape, mm.dups, mm.notByPlace,
+            w3 && w3->kind == CarsMeshKind::Wheel ? "a wheel" : "NOT a wheel",
+            st && st->kind == CarsMeshKind::Wheel ? "TAKEN" : "not taken",
+            disc && disc->kind == CarsMeshKind::Wheel ? "TAKEN" : "not taken", w0 ? w0->radius : 0,
+            w0 ? w0->halfWidth : 0, w0 && w0->fromMeshes ? "its meshes" : "speed over spin",
+            cars_model_text(k, mm).c_str());
+        check(spun == 3 && discOut && mm.wheel_count() == 4 && mm.byShape == 1 && mm.bySpin == 3 && mm.dups >= 1 &&
+                  mm.notByPlace >= 1 && w3 && w3->kind == CarsMeshKind::Wheel && st &&
+                  st->kind != CarsMeshKind::Wheel && disc && disc->kind != CarsMeshKind::Wheel && w0 &&
+                  w0->fromMeshes && close_to(w0->radius, 0.33, 1e-3) &&
+                  close_to(w0->halfWidth, 0.125 + kCarsWheelPadM, 1e-3) && mm.complete,
+              what);
+        // The control: without the mirror (wheels 1 and 3 both locked, wheel 1 the mirror of nothing found) the
+        // locked wheel 3 has no wheel of its size across from it ... a lone round part at a corner isn't taken.
+        CarsKnowledge k2;
+        cars_learn(pair2({{m, 5u}}), k2);  // (wheels 0 and 2 spin: 1 and 3 locked on one side)
+        for (const auto& kv : k.bounds) {
+            k2.bounds[kv.first] = kv.second;
+            k2.meshes[kv.first].bounds = CarsBoundsState::Ok;
+        }
+        k2.bounds.erase(mesh_key(m.rim[1], 3000));
+        k2.bounds.erase(mesh_key(m.tyre[1], 2000));
+        k2.meshes[mesh_key(m.rim[1], 3000)].bounds = CarsBoundsState::Failed;
+        k2.meshes[mesh_key(m.tyre[1], 2000)].bounds = CarsBoundsState::Failed;
+        CarsModel& m2 = k2.models[info(k2, m.body, 30000)->model - 1];
+        cars_model_refresh(k2, m2);
+        // wheel 3 (x +0.8, rear) has wheel 2 (x -0.8, rear, spinning) across: taken; wheel 1 has no bounds: not taken
+        check(m2.byShape == 1 && info(k2, m.rim[1], 3000)->kind != CarsMeshKind::Wheel,
+              "by shape needs the node's bounds: a locked wheel without them stays a part");
+    }
+}
+
+void reader_budget() {
+    std::vector<CarsBoundsCand> c;
+    for (int i = 0; i < 12; ++i) {
+        CarsBoundsCand x;
+        x.mesh = 100 + i;
+        x.vb = i < 6 ? 1 : 2 + i;  // (six meshes share one vertex buffer)
+        x.vbBytes = i < 6 ? 1200000 : 600000;
+        x.ibBytes = 30000;
+        x.modelDrawn = i % 3 == 0 ? 50 : 10;
+        x.indices = 1000 + 100 * i;
+        c.push_back(x);
+    }
+    uint64_t bytes = 0;
+    const std::vector<size_t> p = cars_bounds_pick(c, true, &bytes);
+    bool order = true;
+    for (size_t i = 1; i < p.size(); ++i)
+        order = order && (c[p[i - 1]].modelDrawn > c[p[i]].modelDrawn ||
+                          (c[p[i - 1]].modelDrawn == c[p[i]].modelDrawn && c[p[i - 1]].indices >= c[p[i]].indices));
+    char what[300];
+    std::snprintf(what, sizeof(what),
+                  "the reader's budget: %zu meshes chosen, %llu bytes (cap %u, %llu), most drawn "
+                  "models and largest meshes first: %s",
+                  p.size(), static_cast<unsigned long long>(bytes), kCarsBoundsMeshes,
+                  static_cast<unsigned long long>(kCarsBoundsBytes), order ? "yes" : "no");
+    check(p.size() <= kCarsBoundsMeshes && !p.empty() && bytes <= kCarsBoundsBytes && order &&
+              c[p.front()].modelDrawn == 50,
+          what);
+    check(cars_bounds_pick(c, false).empty(), "the reader: nothing on a learning or census frame (not allowed)");
+    CarsBoundsCand huge;
+    huge.vbBytes = kCarsBoundsBytes + 1;
+    check(cars_bounds_pick({huge}, true).empty(), "a mesh larger than a frame's budget: never chosen");
+    CarsBounds point;
+    const double z[3] = {0.5, 0.5, 0.5};
+    point.add(z);
+    check(!cars_bounds_plausible(point) && !cars_bounds_plausible(CarsBounds()),
+          "a mesh's bounds that are a point (or none): not plausible");
+}
+
+void ordinal() {
+    CarsKnowledge k;
+    const CarsLearnOut o = cars_learn(pair(false, false, false), k);
+    char what[200];
+    std::snprintf(what, sizeof(what), "ordinal agreement: %llu of %llu wheel draws on the k-th body of their model",
+                  static_cast<unsigned long long>(o.ordAgree), static_cast<unsigned long long>(o.ordAll));
+    check(o.ordAll == 16 && o.ordAgree == 16, what);
+    const CarsLearnOut s = cars_learn(pair(true, false, false), k);  // (the A cars in another order: still in step)
+    check(s.ordAll == 16 && s.ordAgree == 16 && k.ordAll == 32,
+          "ordinal agreement with the cars drawn in another order");
 }
 
 void gate() {
@@ -450,7 +826,7 @@ void gate() {
     check(pass && control &&
               l.find("ac gate fg-objects: models=3 cars_seen=6 volumes=22 paired=90.9 wheels=16 "
                      "object_fit=85.0 world_fit_there=15.0 object_judged=400 contiguous=yes "
-                     "uncovered=1 -> PASS") == 0,
+                     "uncovered=1 complete=0/3 no_volume=0 -> PASS") == 0,
           ("fg-objects: PASS, its control FAIL as it must: " + l).c_str());
     FgenFitTally same = f;
     same.objectWorldFit = 330;
@@ -510,6 +886,10 @@ int SIM_QVFR_TEST_MAIN() {
     contiguity();
     volumes();
     trigger();
+    conventions();
+    wheels_merge_and_shape();
+    reader_budget();
+    ordinal();
     gate();
     object_class();
     return test_result();

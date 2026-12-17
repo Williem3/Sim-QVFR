@@ -97,14 +97,20 @@ void W0::cars_live_session_start() {
         "in %u frames in a row; never two within %.0f s); per frame a hash lookup per eye 0 scene draw and a 64-byte "
         "GPU copy per representative body or wheel draw (at most %u), the same volumes for every view and purpose, "
         "paired by nearest within a group (the core's own frame before), the matrices column-major as cbCamera's; the "
-        "player's own car never handed",
+        "player's own car never handed; each model's volumes from its own meshes' bounds (read back by the mod: at "
+        "most "
+        "%u meshes and %llu MB a frame, never on a learning or census frame or in the cost window), else its own hubs, "
+        "else none (no axis convention shared between models); while a model seen is incomplete a learning every %.0f "
+        "s (free for %.0f s after the first model, then at most %u more); learnings never in the cost window",
         sessions_, carsSettings_.given ? "1" : "unset: on with ac_framegen or ac_upscale",
         static_cast<unsigned long long>(kCarsLearnFirst), kCarsRetryS, kCarsUncoveredMin, kCarsUncoveredFrames,
-        kCarsLearnGapS, kCarsMaxVolumes));
+        kCarsLearnGapS, kCarsMaxVolumes, kCarsBoundsMeshes, static_cast<unsigned long long>(kCarsBoundsBytes >> 20),
+        kCarsCompleteS, kCarsBurstS, kCarsCompleteMax));
 }
 
 void W0::cars_live_session_end() {
     // (detach may run off the render thread: references let go, nothing drawn)
+    cars_bounds_drop();
     drop(carsMatrices_);
     for (CarsFrameCopy& c : carsLCopy_) {
         drop(c.staging);
@@ -143,12 +149,15 @@ void W0::cars_live_frame_begin(ID3D11DeviceContext* context) {
     } else if (carsLearn_ == 3) {
         cars_live_read(context);
     }
+    cars_bounds_read(context);  // (0.9.15: the meshes' bounds back, never waited for)
     if (carsLearn_ == 0) {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
         const double nowS = static_cast<double>(now) / static_cast<double>(f.QuadPart);
         std::string why;
-        if (cars_should_learn(carsTrig_, scene, nowS, carsUncoveredLast_, carsK_, false, why)) {
+        // (0.9.15: never in the cost window: a learning's frames may hitch)
+        if (cars_should_learn(carsTrig_, scene, nowS, carsUncoveredLast_, carsK_, quiet_ || cost_window_within(3),
+                              why)) {
             carsLearn_ = 1;
             carsLWhy_ = why;
             carsLRecMs_ = 0;
@@ -173,6 +182,7 @@ void W0::on_cars_draw(void* c, const SqvfrDrawCall* call) {
         carsDrawNo_ = 0;
         carsUncovered_ = 0;
         carsPassMs_ = 0;
+        carsNoVol_ = carsBodies_ = 0;
     }
     const uint32_t drawNo = carsDrawNo_++;
     CarsDraw d;
@@ -186,8 +196,6 @@ void W0::on_cars_draw(void* c, const SqvfrDrawCall* call) {
     d.vb = reinterpret_cast<uintptr_t>(vb);
     d.ib = reinterpret_cast<uintptr_t>(ib);
     d.stride = stride;
-    drop(vb);
-    drop(ib);
     d.count = call->count;
     d.start = call->start;
     d.baseVertex = call->baseVertex;
@@ -201,6 +209,55 @@ void W0::on_cars_draw(void* c, const SqvfrDrawCall* call) {
     const uint64_t key = cars_mesh_key(d);
     ++carsT_.lookups;
     const auto it = carsK_.meshes.find(key);
+    if (it != carsK_.meshes.end()) {
+        CarsMeshInfo& m = it->second;
+        CarsModel* model = m.model && m.model <= carsK_.models.size() ? &carsK_.models[m.model - 1] : nullptr;
+        // 0.9.15: a wanted mesh drawn: a candidate for the bounds reader (never on a learning or census frame, never
+        // in the cost window; its buffers held until the pass's end)
+        if (m.bounds == CarsBoundsState::Wanted && model && vb && !learning && !carsFrame_ && !quiet_ &&
+            carsBCands_.size() < kCarsBoundsCandMax && call->instances <= 1 && stride) {
+            bool dupe = false;
+            for (const CarsBoundsCandRec& r : carsBCands_) dupe = dupe || r.c.mesh == key;
+            if (!dupe) {
+                CarsBoundsCandRec r;
+                r.c.mesh = key;
+                r.c.vb = d.vb;
+                D3D11_BUFFER_DESC vd = {};
+                vb->GetDesc(&vd);
+                r.c.vbBytes = vd.ByteWidth;
+                r.indexed =
+                    (call->entry == SQVFR_D3D11_DRAW_INDEXED || call->entry == SQVFR_D3D11_DRAW_INDEXED_INSTANCED) &&
+                    ib;
+                r.index32 = ibf == DXGI_FORMAT_R32_UINT;
+                r.c.ibBytes = r.indexed ? static_cast<uint64_t>(call->count) * (r.index32 ? 4 : 2) : 0;
+                r.c.modelDrawn = model->drawn;
+                r.c.indices = cars_indices(d);
+                r.stride = stride;
+                r.vbOffset = offset;
+                r.ibOffset = ibo;
+                r.start = call->start;
+                r.count = call->count;
+                r.baseVertex = call->baseVertex;
+                r.model = m.model;
+                r.vb = vb;
+                vb->AddRef();
+                if (r.indexed) {
+                    r.ib = ib;
+                    ib->AddRef();
+                }
+                carsBCands_.push_back(r);
+            }
+        }
+        if (model && m.kind == CarsMeshKind::Body) {
+            ++model->drawn;
+            if (model->source == CarsVolSource::None && !model->sharedWithOwn) ++carsNoVol_;
+        }
+        // an incomplete model's part counts as uncovered (asks for a learning), a few learnings long
+        if (model && m.kind == CarsMeshKind::Part && !model->complete && model->learnings < kCarsPartTriggerMax)
+            ++carsUncovered_;
+    }
+    drop(vb);
+    drop(ib);
     if (it == carsK_.meshes.end()) {
         if (!carsK_.cbSets.empty()) {  // (an unknown mesh: once, whether its bound-buffer set marks moving draws)
             auto cand = carsCandidate_.find(key);
@@ -226,6 +283,7 @@ void W0::on_cars_draw(void* c, const SqvfrDrawCall* call) {
             D3D11_BUFFER_DESC bd = {};
             if (cb) cb->GetDesc(&bd);
             if (cb && bd.ByteWidth == kCarsObjectBytes) {
+                carsBodies_ += m.kind == CarsMeshKind::Body ? 1 : 0;
                 const PredicateOff np(context);
                 const D3D11_BOX box = {0, 0, 0, kCarsMatrixBytes, 1, 1};
                 context->CopySubresourceRegion(carsMatrices_, 0, carsSlots_ * kCarsMatrixBytes, 0, 0, cb, 0, &box);
@@ -268,6 +326,17 @@ void W0::cars_live_scene_end() {
     carsT_.volumes.add(static_cast<uint32_t>(carsVols_.size()));
     carsT_.wheels.add(carsVs_.parented);
     carsT_.uncovered.add(carsUncovered_);
+    {  // 0.9.15: cars drawn without a volume, from kCarsNoVolumeAfterS after the first model was found
+        LARGE_INTEGER q, f;
+        QueryPerformanceCounter(&q);
+        QueryPerformanceFrequency(&f);
+        const double nowS = static_cast<double>(q.QuadPart) / static_cast<double>(f.QuadPart);
+        if (carsTrig_.firstModelS >= 0 && nowS >= carsTrig_.firstModelS + kCarsNoVolumeAfterS) {
+            carsT_.carsSeen.add(carsBodies_ + carsNoVol_);
+            carsT_.noVolume.add(carsNoVol_);
+        }
+    }
+    cars_bounds_scene_end(context_);
     carsT_.cpuMs += carsPassMs_;
     ++carsT_.cpuPasses;
 }
@@ -319,7 +388,10 @@ void W0::cars_live_read(ID3D11DeviceContext* context) {
         if (hr == DXGI_ERROR_WAS_STILL_DRAWING && current_ < c.frame + kCarsLearnGiveUp) continue;
         if (hr == S_OK && m.pData) {
             const auto* f = static_cast<const float*>(m.pData);
-            if (c.cam) std::memcpy(c.camPos, f + 48, sizeof(c.camPos));
+            if (c.cam) {
+                std::memcpy(c.camPos, f + 48, sizeof(c.camPos));
+                std::memcpy(c.camUp, f + 4, sizeof(c.camUp));  // (the view's row 1: the camera's up in the world)
+            }
             c.worlds.resize(c.n);
             for (uint32_t i = 0; i < c.n; ++i) {
                 c.worlds[i].ok = true;
@@ -341,6 +413,8 @@ void W0::cars_live_read(ID3D11DeviceContext* context) {
     std::memcpy(in.camA, carsLCopy_[0].camPos, sizeof(in.camA));
     std::memcpy(in.camB, carsLCopy_[1].camPos, sizeof(in.camB));
     in.camOk = carsLCopy_[0].ok && carsLCopy_[1].ok && carsLCopy_[0].cam && carsLCopy_[1].cam;
+    std::memcpy(in.camUpB, carsLCopy_[1].camUp, sizeof(in.camUpB));
+    in.camUpOk = in.camOk;
     in.capHit = carsLCopy_[0].capHit || carsLCopy_[1].capHit;
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
@@ -366,37 +440,38 @@ void W0::cars_live_read(ID3D11DeviceContext* context) {
 void W0::cars_live_learned(const CarsLearnOut& o, double analysisMs) {
     const CarsKnowledge& k = carsK_;
     const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
-    const char axes[3] = {'x', 'y', 'z'};
-    const CarsConvention& cv = k.conv;
-    const std::string conv =
-        cv.known ? printf_string(
-                       "the hubs' centre at %.2f %.2f %.2f in the body's space (up %c%c, forward %c, across "
-                       "%c), the ground %.2f m %s the origin on the up axis (from %u cars with a box)",
-                       cv.c[0], cv.c[1], cv.c[2], cv.upSign > 0 ? '+' : '-', axes[cv.up], axes[cv.fwd], axes[cv.lat],
-                       std::fabs(cv.ground), cv.ground <= 0 ? "below" : "above", cv.n)
-                 : std::string("not known yet (no near car with a box from its hubs: far models get no volume)");
     const double rN = o.radiusN ? static_cast<double>(o.radiusN) : 1.0;
     fgen_log(printf_string(
         "ac cars: learning %u (session %u, scene frames %llu/%llu): %u cars, %u models known (%u new), bodies %u "
-        "(representative draws), wheels %u (radius %.3f m from %.1f m/s / %.1f rad/s, hubs %.3f m above the ground, "
-        "track %.2f m, wheelbase %.2f m, the hub at most %.3f m off a wheel node's origin; %u spinning parts not taken "
-        "as wheels), far models %u, near cars %u (%u with a box from their hubs), far cars %u, contiguous %s (%u of %u "
+        "(representative draws), wheels %u (radius %.3f m from %.1f m/s / %.1f rad/s, track %.2f m, wheelbase %.2f m, "
+        "the hub at most %.3f m off a wheel node's origin; %u spinning parts not taken as wheels, %u off the other "
+        "hubs' "
+        "height), far models %u, near cars %u (%u with a box from their hubs), far cars %u, contiguous %s (%u of %u "
         "cars' draws together, wheels after the body %u, before %u, mixed %u; wheel meshes all different on %u of %u "
-        "cars), the origin's convention %s, models drawn by the player's car too (never handed) %u; the draw-time "
+        "cars); models complete %u of %u, bodies with mesh bounds %u, with hub boxes %u, without a volume %u; wheels "
+        "by "
+        "spin %u, by shape %u; ordinal agreement %.1f%% (%llu of %llu wheel draws on the k-th body of their model; "
+        "session %.1f%%, logged only); world up +y (the camera's up %s from it, the hubs' planes %s); models drawn by "
+        "the player's car too (never handed) %u; the draw-time "
         "rule: %llu bound-buffer sets mark %llu of %llu other moving draws (%llu static); cbPerObject at vertex slot "
         "%u; "
         "classes static=%llu own=%llu other=%llu unknown=%llu of %llu draws, %u nodes; asked by: %s; took %.1f ms "
         "(recording %.1f ms over its two frames, the analysis %.1f ms at frame %llu)%s%s",
         k.learnings, sessions_, u(carsLScene_[0]), u(carsLScene_[1]), o.cars, o.modelsKnown, o.modelsNew, o.bodies,
-        o.wheels, o.radiusSum / rN, o.speedSum / rN, o.rateSum / rN, o.boxN ? o.hubUpSum / o.boxN : 0.0,
-        o.boxN ? o.trackSum / o.boxN : 0.0, o.boxN ? o.baseSum / o.boxN : 0.0, o.hubOffsetMax, o.wheelsRejected,
-        o.farModels, o.nearCars, o.boxedCars, o.farCars,
+        o.wheels, o.radiusSum / rN, o.speedSum / rN, o.rateSum / rN, o.boxN ? o.trackSum / o.boxN : 0.0,
+        o.boxN ? o.baseSum / o.boxN : 0.0, o.hubOffsetMax, o.wheelsRejected, o.wheelsOffHeight, o.farModels, o.nearCars,
+        o.boxedCars, o.farCars,
         o.checkedCars ? (o.interleaved == 0 && o.sideMixed == 0 ? "yes" : "no") : "not measured (no car with wheels)",
         o.contiguousCars, o.checkedCars, o.sideAfter, o.sideBefore, o.sideMixed, o.wheelCarsUnique, o.wheelCars,
-        conv.c_str(), o.sharedWithOwn, u(o.ruleValues), u(o.ruleOther), u(o.otherDraws), u(o.ruleStatic), o.slot,
-        u(o.cls[0]), u(o.cls[1]), u(o.cls[2]), u(o.cls[3]), u(o.draws), o.nodes, carsLWhy_.c_str(),
-        carsLRecMs_ + analysisMs, carsLRecMs_, analysisMs, u(current_),
-        o.why.empty() ? "" : "; nothing learned: ", o.why.c_str()));
+        o.modelsComplete, o.modelsKnown, o.withMeshes, o.withHubs, o.withoutVolume, o.bySpin, o.byShape,
+        o.ordAll ? 100.0 * static_cast<double>(o.ordAgree) / static_cast<double>(o.ordAll) : 0.0, u(o.ordAgree),
+        u(o.ordAll), k.ordAll ? 100.0 * static_cast<double>(k.ordAgree) / static_cast<double>(k.ordAll) : 0.0,
+        o.camUpDeg >= 0 ? printf_string("%.1f deg", o.camUpDeg).c_str() : "not read",
+        o.hubPlaneDeg >= 0 ? printf_string("%.1f deg (median)", o.hubPlaneDeg).c_str() : "not measured",
+        o.sharedWithOwn, u(o.ruleValues), u(o.ruleOther), u(o.otherDraws), u(o.ruleStatic), o.slot, u(o.cls[0]),
+        u(o.cls[1]), u(o.cls[2]), u(o.cls[3]), u(o.draws), o.nodes, carsLWhy_.c_str(), carsLRecMs_ + analysisMs,
+        carsLRecMs_, analysisMs, u(current_), o.why.empty() ? "" : "; nothing learned: ", o.why.c_str()));
+    cars_models_said();
     if (k.contiguous != carsContiguousSaid_ || k.mode() != carsModeSaid_) {
         carsContiguousSaid_ = k.contiguous;
         carsModeSaid_ = k.mode();
@@ -422,14 +497,216 @@ void W0::cars_live_summary() {
         "calls with volumes: frame generation %llu of %llu, upscaler %llu of %llu; the helper took %llu, skipped %llu; "
         "paired %.1f%% (view 0's late counts: paired %llu, through a parent %llu, jumped %llu, unpaired %llu, no "
         "inverse %llu); eye 0's pass %.3f ms of the mod's CPU a frame (%llu lookups, %llu copies, %llu rule checks); "
-        "learning frames %llu",
+        "learning frames %llu; bounds reader: %llu meshes copied in %llu batches (%llu bytes, %.3f ms of CPU), %llu "
+        "read, "
+        "failed %llu past %.0f m of their node's origin (or not a float3 at byte 0), %llu a point, %llu too large for "
+        "a frame's %llu MB, %llu not back; frames without a copy for a learning, census or the cost window %llu; "
+        "cars a frame median %u, without a volume median %u (from %.0f s after the first model); models complete %u "
+        "of %zu (from meshes %u, from hubs %u, none %u)",
         sessions_, u(counts_.sceneFrames + 1), carsK_.learnings, carsK_.models.size(), t.lastCars, t.volumes.median(),
         t.wheels.median(), t.uncovered.median(), carsVols_.size(), carsVs_.bodies, carsVs_.wheels,
         carsVs_.droppedNoParent, carsVs_.droppedUnboxed, carsVs_.droppedCap, carsVs_.droppedOwn, carsVs_.droppedMode,
         u(t.callsWithVolumes[0]), u(t.calls[0]), u(t.callsWithVolumes[1]), u(t.calls[1]), u(t.taken[0] + t.taken[1]),
         u(t.skipped[0] + t.skipped[1]), t.pairedPct(), u(t.paired), u(t.throughParent), u(t.jumped), u(t.unpaired),
         u(t.noInverse), t.cpuPasses ? t.cpuMs / static_cast<double>(t.cpuPasses) : 0.0, u(t.lookups), u(t.copies),
-        u(t.ruleChecks), u(t.framesLearning)));
+        u(t.ruleChecks), u(t.framesLearning), u(t.boundsCopied), u(t.boundsBatches), u(t.boundsBytes), t.boundsMs,
+        u(t.boundsOk), u(t.boundsFailedRange), kCarsPartMaxM, u(t.boundsFailedPoint), u(t.boundsTooLarge),
+        u(kCarsBoundsBytes >> 20), u(t.boundsNotBack), u(t.boundsSkippedFrames), t.carsSeen.median(),
+        t.noVolume.median(), kCarsNoVolumeAfterS, cars_complete_count(carsK_), carsK_.models.size(),
+        static_cast<unsigned>(std::count_if(carsK_.models.begin(), carsK_.models.end(),
+                                            [](const CarsModel& m) { return m.source == CarsVolSource::Meshes; })),
+        static_cast<unsigned>(std::count_if(carsK_.models.begin(), carsK_.models.end(),
+                                            [](const CarsModel& m) { return m.source == CarsVolSource::Hubs; })),
+        static_cast<unsigned>(std::count_if(carsK_.models.begin(), carsK_.models.end(),
+                                            [](const CarsModel& m) { return m.source == CarsVolSource::None; }))));
+}
+
+// 0.9.15: a line per model whose volumes changed source or wheels since it was last said.
+void W0::cars_models_said() {
+    for (size_t i = 0; i < carsK_.models.size(); ++i) {
+        CarsModel& m = carsK_.models[i];
+        const std::string key =
+            printf_string("%d/%u/%u", static_cast<int>(m.source), m.wheel_count(), m.complete ? 1u : 0u);
+        if (key == m.said) continue;
+        const std::string was =
+            m.said.empty()
+                ? std::string("nothing (new)")
+                : printf_string("source %s, %s wheels", cars_source_name(static_cast<CarsVolSource>(m.said[0] - '0')),
+                                m.said.substr(2, m.said.find('/', 2) - 2).c_str());
+        m.said = key;
+        fgen_log(printf_string("ac cars: model %zu (group %u): %s; %s; was: %s", i + 1, m.group,
+                               cars_model_text(carsK_, m).c_str(), m.complete ? "complete" : "incomplete",
+                               was.c_str()));
+    }
+}
+
+// 0.9.15: the pass is over: the chosen candidates' buffers copied to staging (read back later), the game's let go.
+void W0::cars_bounds_scene_end(ID3D11DeviceContext* context) {
+    if (carsBCands_.empty()) {
+        if ((carsLearn_ == 1 || carsLearn_ == 2 || carsFrame_ || quiet_) && carsLive_) ++carsT_.boundsSkippedFrames;
+        return;
+    }
+    const int64_t t0 = qpc_now();
+    std::vector<CarsBoundsCand> cands;
+    for (const CarsBoundsCandRec& r : carsBCands_) cands.push_back(r.c);
+    const bool allowed = context && device_ && carsBBatches_.size() < kCarsBoundsBatches;
+    for (CarsBoundsCandRec& r : carsBCands_)
+        if (r.c.vbBytes + r.c.ibBytes > kCarsBoundsBytes) {  // (never fits a frame: failed)
+            CarsMeshInfo& m = carsK_.meshes[r.c.mesh];
+            m.bounds = CarsBoundsState::Failed;
+            ++carsT_.boundsTooLarge;
+        }
+    uint64_t bytes = 0;
+    const std::vector<size_t> pick = cars_bounds_pick(cands, allowed, &bytes);
+    if (!pick.empty()) {
+        CarsBoundsBatch batch;
+        batch.frame = current_;
+        std::vector<uintptr_t> vbs;
+        const PredicateOff np(context);
+        for (size_t i : pick) {
+            CarsBoundsCandRec& r = carsBCands_[i];
+            CarsMeshInfo& info = carsK_.meshes[r.c.mesh];
+            if (info.bounds != CarsBoundsState::Wanted) continue;
+            const double scale = r.model && r.model <= carsK_.models.size() ? carsK_.models[r.model - 1].scale() : 1.0;
+            CarsBoundsJob j;
+            j.mesh = r.c.mesh;
+            j.vbBytes = static_cast<uint32_t>(r.c.vbBytes);
+            j.ibBytes = static_cast<uint32_t>(r.c.ibBytes);
+            j.vbOffset = r.vbOffset;
+            j.stride = r.stride;
+            j.start = r.start;
+            j.count = r.count;
+            j.baseVertex = r.baseVertex;
+            j.indexed = r.indexed;
+            j.index32 = r.index32;
+            j.maxM = kCarsPartMaxM / (scale > 1e-6 ? scale : 1.0);
+            const auto at = std::find(vbs.begin(), vbs.end(), r.c.vb);
+            if (at == vbs.end()) {
+                const D3D11_BUFFER_DESC sd = {j.vbBytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+                ID3D11Buffer* st = nullptr;
+                if (FAILED(device_->CreateBuffer(&sd, nullptr, &st)) || !st) {
+                    info.bounds = CarsBoundsState::Failed;
+                    ++carsT_.boundsFailedCopy;
+                    continue;
+                }
+                context->CopyResource(st, r.vb);
+                vbs.push_back(r.c.vb);
+                batch.vbCopies.push_back(st);
+                j.vbCopy = batch.vbCopies.size() - 1;
+            } else {
+                j.vbCopy = static_cast<size_t>(at - vbs.begin());
+            }
+            if (j.indexed) {
+                D3D11_BUFFER_DESC id = {};
+                r.ib->GetDesc(&id);
+                const uint64_t left =
+                    static_cast<uint64_t>(r.ibOffset) + static_cast<uint64_t>(r.start) * (j.index32 ? 4 : 2);
+                const D3D11_BUFFER_DESC sd = {
+                    std::max<uint32_t>(j.ibBytes, 16), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+                if (left + j.ibBytes > id.ByteWidth || FAILED(device_->CreateBuffer(&sd, nullptr, &j.ibCopy))) {
+                    j.ibCopy = nullptr;
+                    info.bounds = CarsBoundsState::Failed;
+                    ++carsT_.boundsFailedCopy;
+                    continue;
+                }
+                const D3D11_BOX box = {static_cast<UINT>(left), 0, 0, static_cast<UINT>(left + j.ibBytes), 1, 1};
+                context->CopySubresourceRegion(j.ibCopy, 0, 0, 0, 0, r.ib, 0, &box);
+            }
+            info.bounds = CarsBoundsState::InFlight;
+            batch.jobs.push_back(j);
+            ++carsT_.boundsCopied;
+        }
+        if (!batch.jobs.empty()) {
+            carsT_.boundsBytes += bytes;
+            ++carsT_.boundsBatches;
+            carsBBatches_.push_back(std::move(batch));
+        } else {
+            for (ID3D11Buffer*& b : batch.vbCopies) drop(b);
+        }
+    }
+    for (CarsBoundsCandRec& r : carsBCands_) {  // (nothing of the game's held past the pass)
+        drop(r.vb);
+        drop(r.ib);
+    }
+    carsBCands_.clear();
+    carsT_.boundsMs += qpc_ms(t0, qpc_now());
+}
+
+// The batches back (two frames on at the least, never waited for): each mesh's bounds, then the models again.
+void W0::cars_bounds_read(ID3D11DeviceContext* context) {
+    bool any = false;
+    const int64_t t0 = qpc_now();
+    for (auto it = carsBBatches_.begin(); it != carsBBatches_.end();) {
+        CarsBoundsBatch& b = *it;
+        if (current_ < b.frame + 2) {
+            ++it;
+            continue;
+        }
+        std::vector<D3D11_MAPPED_SUBRESOURCE> maps(b.vbCopies.size());
+        std::vector<bool> mapped(b.vbCopies.size(), false);
+        bool waiting = false;
+        for (size_t i = 0; i < b.vbCopies.size() && !waiting; ++i) {
+            const HRESULT hr = context->Map(b.vbCopies[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &maps[i]);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING && current_ < b.frame + kCarsLearnGiveUp)
+                waiting = true;
+            else
+                mapped[i] = hr == S_OK && maps[i].pData;
+        }
+        if (waiting) {
+            for (size_t i = 0; i < b.vbCopies.size(); ++i)
+                if (mapped[i]) context->Unmap(b.vbCopies[i], 0);
+            ++it;
+            continue;
+        }
+        for (CarsBoundsJob& j : b.jobs) {
+            CarsMeshInfo& info = carsK_.meshes[j.mesh];
+            D3D11_MAPPED_SUBRESOURCE mi = {};
+            const bool ibOk = !j.ibCopy || context->Map(j.ibCopy, 0, D3D11_MAP_READ, 0, &mi) == S_OK;
+            if (!mapped[j.vbCopy] || !ibOk) {
+                info.bounds = CarsBoundsState::Failed;
+                ++carsT_.boundsNotBack;
+            } else {
+                const CarsBounds cb =
+                    cars_mesh_bounds(static_cast<const uint8_t*>(maps[j.vbCopy].pData), j.vbBytes, j.vbOffset, j.stride,
+                                     0, j.ibCopy ? static_cast<const uint8_t*>(mi.pData) : nullptr, j.ibBytes,
+                                     j.index32, j.baseVertex, j.start, j.count, j.maxM);
+                if (cars_bounds_plausible(cb)) {
+                    carsK_.bounds[j.mesh] = cb;
+                    info.bounds = CarsBoundsState::Ok;
+                    ++carsT_.boundsOk;
+                } else {
+                    info.bounds = CarsBoundsState::Failed;
+                    ++(cb.ok ? carsT_.boundsFailedPoint : carsT_.boundsFailedRange);
+                }
+            }
+            if (j.ibCopy && ibOk) context->Unmap(j.ibCopy, 0);
+            drop(j.ibCopy);
+        }
+        for (size_t i = 0; i < b.vbCopies.size(); ++i) {
+            if (mapped[i]) context->Unmap(b.vbCopies[i], 0);
+            drop(b.vbCopies[i]);
+        }
+        it = carsBBatches_.erase(it);
+        any = true;
+    }
+    if (any) {
+        for (CarsModel& m : carsK_.models) cars_model_refresh(carsK_, m);
+        cars_models_said();
+    }
+    carsT_.boundsMs += qpc_ms(t0, qpc_now());
+}
+
+void W0::cars_bounds_drop() {
+    for (CarsBoundsCandRec& r : carsBCands_) {
+        drop(r.vb);
+        drop(r.ib);
+    }
+    carsBCands_.clear();
+    for (CarsBoundsBatch& b : carsBBatches_) {
+        for (CarsBoundsJob& j : b.jobs) drop(j.ibCopy);
+        for (ID3D11Buffer*& v : b.vbCopies) drop(v);
+    }
+    carsBBatches_.clear();
 }
 
 // The session's end (ac_checks): fg-objects and its control, the object texels' map.

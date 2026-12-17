@@ -846,8 +846,11 @@ void W0::cars_bounds_lines() {
                                     body.mx[0], body.mx[1], body.mx[2])
                           .c_str()
                     : "(no bounds)",
-            m.boxed ? "from its hubs" : "the convention's generic box", m.centre[0], m.centre[1], m.centre[2],
-            m.extents[0], m.extents[1], m.extents[2], wheels.empty() ? "none" : wheels.c_str()));
+            m.source == CarsVolSource::Meshes ? "from its meshes"
+            : m.boxed                         ? "from its hubs"
+                                              : "none yet (the world's vectors; zeros)",
+            m.centre[0], m.centre[1], m.centre[2], m.extents[0], m.extents[1], m.extents[2],
+            wheels.empty() ? "none" : wheels.c_str()));
     }
     cars_mesh_drop(false);
 }

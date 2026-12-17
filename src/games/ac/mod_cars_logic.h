@@ -355,6 +355,8 @@ struct CarsPairIn {
     std::vector<CarsWorld> wa, wb;  // by CarsDraw::world
     float camA[3] = {}, camB[3] = {};
     bool camOk = false;
+    float camUpB[3] = {};  // 0.9.15: frame b's camera up in the world (cbCamera's view row 1), when camUpOk
+    bool camUpOk = false;
     double dt = 0;        // seconds between the two frames
     bool capHit = false;  // a frame had more scene draws with a per-object buffer than kCarsWorldMax
 };

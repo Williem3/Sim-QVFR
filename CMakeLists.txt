@@ -1483,11 +1483,14 @@ target_compile_options(ac_dlss_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_dlss_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # Mod 0.9.14, other cars' volumes, the pure parts (tests/ac_cars_test.cpp): learning from fake read-backs (cars of one
 # model in a line, a second model, far one-matrix cars, the player's car; wheels, radius from speed over spin, the box from
-# the hubs, the origin's convention), contiguity and its verdict, the frame's volumes, when to learn, the fg-objects gate.
+# the hubs), contiguity and its verdict, the frame's volumes, when to learn, the fg-objects gate; 0.9.15: models of their
+# own axis conventions and scale (y up, z up, 0.959) boxed from their own meshes' bounds, the floor, wheels merged over
+# learnings and found by shape, a brake disc and a steering wheel left out, the bounds reader's budget.
 sim_qvfr_test(ac_cars_test tests/ac_cars_test.cpp)
 target_include_directories(ac_cars_test PRIVATE src src/mod_api)
 target_compile_options(ac_cars_test PRIVATE /W4 /permissive- /utf-8)
-# Mod 0.9.14 on WARP (tests/ac_cars_warp_test.cpp): two identical moving cars with four spinning wheels each and a static
+# Mod 0.9.14 on WARP (tests/ac_cars_warp_test.cpp): two moving cars (0.9.15: one model y up, one z up, their meshes' bounds
+# read back by the mod) with four spinning wheels each and a static
 # world through the real mod DLL, the core's real hooks, vector helper and upscaler service (NGX faked): learned, handed as
 # volumes to frame generation's and the upscaler's calls, the vectors on the cars against the analytic answer; ac_cars=0
 # the control (the world's vectors there).
