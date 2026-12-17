@@ -736,6 +736,9 @@ struct CarsMotionTally {
 inline constexpr uint32_t kCarsMeshesMax = 64;
 inline constexpr uint64_t kCarsMeshBytesMax = 16ull << 20;
 inline constexpr double kCarsMeshMaxM = 50.0;
+// 0.9.14: a car part's mesh is plausible within this of its node's origin (the meshes chosen by motion class).
+inline constexpr double kCarsPartMaxM = 10.0;
+inline constexpr uint32_t kCarsMeshesOwnMax = 8;  // the player's car's meshes copied beside them (a comparison)
 inline constexpr uint32_t kCarsBoundsCars = 6;
 
 struct CarsBounds {
@@ -763,7 +766,7 @@ struct CarsBounds {
 // without indices, `first` its first vertex) of `count` indices (`index32` 4 bytes each, else 2), `baseVertex` added.
 inline CarsBounds cars_mesh_bounds(const uint8_t* vb, size_t vbBytes, uint32_t vbOffset, uint32_t stride,
                                    uint32_t posOffset, const uint8_t* ib, size_t ibBytes, bool index32,
-                                   int32_t baseVertex, uint32_t first, uint32_t count) {
+                                   int32_t baseVertex, uint32_t first, uint32_t count, double maxM = kCarsMeshMaxM) {
     CarsBounds b;
     if (!vb || !stride || !count) {
         b.why = "no vertex buffer, stride or count";
@@ -794,9 +797,10 @@ inline CarsBounds cars_mesh_bounds(const uint8_t* vb, size_t vbBytes, uint32_t v
         std::memcpy(f, vb + byte, sizeof(f));
         double p[3] = {f[0], f[1], f[2]};
         for (double c : p)
-            if (!std::isfinite(c) || std::fabs(c) > kCarsMeshMaxM) {
+            if (!std::isfinite(c) || std::fabs(c) > maxM) {
                 b.ok = false;
-                b.why = "POSITION not a float3 at the vertex's start (a value not finite or past 50 m)";
+                b.why = printf_string("POSITION not a float3 at the vertex's start (a value not finite or past %.0f m)",
+                                      maxM);
                 return b;
             }
         b.add(p);

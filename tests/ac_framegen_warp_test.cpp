@@ -830,9 +830,11 @@ int SIM_QVFR_TEST_MAIN() {
               has(log, "head box left 1.45 right 1.45 down 1.00 up 0.50 front 1.50 back 0.60 m (default") &&
               has(log, "UI mask looked for (ac_fg_ui_mask 1)"),
           "the start line: what is on");
-    check(
-        has(log, "ac framegen: other cars move with the world's vectors (no per-object motion readable in this game)"),
-        "the other cars' line");
+    check(has(log, "ac cars: on (session 2, ac_cars unset: on with ac_framegen or ac_upscale)") &&
+              has(log, "ac cars: learning 1 (session 2, scene frames ") &&
+              has(log, "nothing learned: no other moving draw"),
+          "the other cars' lines (0.9.14: ac_cars on with ac_framegen; this scene has no per-object buffer: nothing "
+          "learned, no volumes)");
     check(has(log, "ac framegen: cbCamera read back (session 2, frame ") &&
               has(log,
                   "-> column-major (stored transposed: SQVFR_VECTORS_CAMERA_COLUMN_MAJOR), forward -1 (w = -z), as the "

@@ -22,6 +22,26 @@
 
 namespace acmod {
 
+// 0.9.14: the context's predicate off for the mod's own clears, updates, dispatches and copies (D3D11 predication
+// covers those as well as draws: a caller's occlusion predicate could skip them), put back when it goes.
+struct PredicateOff {
+    ID3D11DeviceContext* c = nullptr;
+    ID3D11Predicate* p = nullptr;
+    BOOL v = FALSE;
+    explicit PredicateOff(ID3D11DeviceContext* ctx) : c(ctx) {
+        c->GetPredication(&p, &v);
+        if (p) c->SetPredication(nullptr, FALSE);
+    }
+    ~PredicateOff() {
+        if (p) {
+            c->SetPredication(p, v);
+            p->Release();
+        }
+    }
+    PredicateOff(const PredicateOff&) = delete;
+    PredicateOff& operator=(const PredicateOff&) = delete;
+};
+
 class FgenDraw {
   public:
     FgenDraw() = default;
@@ -246,6 +266,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
                {},
                {},
                {jitterShift ? jitterShift[0] : 0.0f, jitterShift ? jitterShift[1] : 0.0f, 0, 0}};
+        const PredicateOff np(c);
         ID3D11Buffer* cams[2] = {};
         if (alt) {
             k.terms[0] = static_cast<float>(alt->terms[0]);
@@ -477,9 +498,11 @@ void After(uint3 id : SV_DispatchThreadID) {
         const bool cbSwap = focus && focus->ps && focus->psCb;
         if (cbSwap)
             c->PSGetConstantBuffers(focus->psCbSlot, 1, &oldCb);
-        if (clear) {
+        if (clear) {  // (the clear outside the game's predicate; the redraw under it, as the game's own draw)
+            c->SetPredication(nullptr, FALSE);
             const float zero[4] = {};
             c->ClearRenderTargetView(coverage, zero);
+            c->SetPredication(s.predicate, s.predicateValue);
         }
         c->OMSetRenderTargets(1, &coverage, nullptr);
         const float factor[4] = {};
@@ -543,6 +566,8 @@ void After(uint3 id : SV_DispatchThreadID) {
             return false;
         Saved s;
         save(c, s);
+        // (predication covers clears too: the caller's predicate off first, or the mask may keep last frame's texels)
+        c->SetPredication(nullptr, FALSE);
         const float one[4] = {1, 1, 1, 1};
         c->ClearRenderTargetView(mask, one);
         c->IASetInputLayout(nullptr);
@@ -553,7 +578,6 @@ void After(uint3 id : SV_DispatchThreadID) {
         c->GSSetShader(nullptr, nullptr, 0);
         c->PSSetShader(uiComposePs_, nullptr, 0);
         c->RSSetState(uiRaster_);
-        c->SetPredication(nullptr, FALSE);
         c->OMSetRenderTargets(1, &mask, nullptr);
         c->OMSetDepthStencilState(nullptr, 0);
         c->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
@@ -585,6 +609,7 @@ void After(uint3 id : SV_DispatchThreadID) {
     bool ui_grid_before(ID3D11DeviceContext* c, ID3D11ShaderResourceView* msScene, const UiGrid& g) {
         if (!uiBeforeCs_ || !msScene || !g.gx || !g.gy || !ui_grid_textures(g.gx, g.gy))
             return false;
+        const PredicateOff np(c);
         ui_grid_constants(c, g);
         ID3D11ShaderResourceView* in[3] = {msScene, nullptr, nullptr};
         run_cs(c, uiBeforeCs_, in, uiBeforeUav_, g.gx, g.gy);
@@ -604,6 +629,7 @@ void After(uint3 id : SV_DispatchThreadID) {
         ID3D11Texture2D* staging = nullptr;
         if (FAILED(uiDevice_->CreateTexture2D(&td, nullptr, &staging)))
             return nullptr;
+        const PredicateOff np(c);
         ui_grid_constants(c, g);
         ID3D11ShaderResourceView* in[3] = {msScene, coverage, uiBeforeSrv_};
         run_cs(c, uiAfterCs_, in, uiOutUav_, g.gx, g.gy);

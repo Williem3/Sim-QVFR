@@ -594,7 +594,7 @@ set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src
   src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
   src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp
   src/games/ac/mod_fg_probe.cpp src/games/ac/mod_jitter.cpp src/games/ac/mod_fgen.cpp src/games/ac/mod_upscale.cpp
-  src/games/ac/mod_cars.cpp src/games/ac/mod_look.cpp)
+  src/games/ac/mod_cars.cpp src/games/ac/mod_cars_live.cpp src/games/ac/mod_look.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1481,6 +1481,23 @@ add_dependencies(ac_dlss_warp_test sim_qvfr_ac)
 target_include_directories(ac_dlss_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_dlss_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_dlss_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Mod 0.9.14, other cars' volumes, the pure parts (tests/ac_cars_test.cpp): learning from fake read-backs (cars of one
+# model in a line, a second model, far one-matrix cars, the player's car; wheels, radius from speed over spin, the box from
+# the hubs, the origin's convention), contiguity and its verdict, the frame's volumes, when to learn, the fg-objects gate.
+sim_qvfr_test(ac_cars_test tests/ac_cars_test.cpp)
+target_include_directories(ac_cars_test PRIVATE src src/mod_api)
+target_compile_options(ac_cars_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.14 on WARP (tests/ac_cars_warp_test.cpp): two identical moving cars with four spinning wheels each and a static
+# world through the real mod DLL, the core's real hooks, vector helper and upscaler service (NGX faked): learned, handed as
+# volumes to frame generation's and the upscaler's calls, the vectors on the cars against the analytic answer; ac_cars=0
+# the control (the world's vectors there).
+sim_qvfr_test(ac_cars_warp_test tests/ac_cars_warp_test.cpp)
+target_compile_definitions(ac_cars_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_cars_warp_test sim_qvfr_ac)
+target_include_directories(ac_cars_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_cars_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_cars_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # Mod 0.9.4, the frame generation probe's pure parts (tests/ac_fg_probe_test.cpp): the previous camera against the frame
 # before's in both orders of the product, the other eye's and the current; the draw keys' stability and motion; the UI
 # target's test.
@@ -2186,7 +2203,7 @@ set(SIM_QVFR_GPU_TESTS
   ac_layout_probe_warp_test ac_w3b_warp_test
   # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
   ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test ac_off_skip_warp_test ac_look_off_warp_test
-  ac_framegen_test ac_framegen_warp_test ac_framegen_off_warp_test ac_dlss_warp_test
+  ac_framegen_test ac_framegen_warp_test ac_framegen_off_warp_test ac_dlss_warp_test ac_cars_warp_test
   upscale_service_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})

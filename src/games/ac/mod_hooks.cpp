@@ -17,6 +17,7 @@ std::atomic<Probe*> g_probe{nullptr};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_w4{false};  // W4 (ac_w4 with ac_w2) or W5 (ac_w5 with ac_w1): W0 takes draw_call_after too
 std::atomic<bool> g_fg{false};  // 0.9.5: the frame generation probe (ac_fg_probe): W0 takes update and unmap too
+std::atomic<bool> g_cars{false};  // 0.9.14: other cars' volumes (ac_cars): W0 takes draw_call_after for them
 
 template <class F> void to_w0(const char* where, F&& f) {
     W0* w = g_w0.load(std::memory_order_acquire);
@@ -74,6 +75,8 @@ void t_draw_call_after(void* c, const SqvfrDrawCall* call) {
     to_probe("draw", [&](Probe& p) { p.on_draw(c, call); });
     if (g_w4.load(std::memory_order_acquire))
         to_w0("draw_call_after", [&](W0& x) { x.on_draw_call_after(c, call); });
+    if (g_cars.load(std::memory_order_acquire))  // (0.9.14: other cars' representative draws, ac_cars)
+        to_w0("cars", [&](W0& x) { x.on_cars_draw(c, call); });
 }
 // The probe reads W0's tracker (its pass notes, its frame's eyes): W0's frame moves on first, at any call.
 void w0_first(void* c) {
@@ -180,7 +183,9 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
         w0 && ((w0->w4_settings().on && w0->w2_settings().on) || (w0->w5_settings().on && w0->w1_settings().on) || fg ||
                w0->jitter_on() || w0->fgen_ui_wanted() || w0->upscale_wanted());  // (0.9.11: the eye's resolve)
     g_w4.store(w4, std::memory_order_release);
-    o.draw_call_after = probe || w4 ? t_draw_call_after : nullptr;
+    const bool cars = w0 && w0->cars_wanted();
+    g_cars.store(cars, std::memory_order_release);
+    o.draw_call_after = probe || w4 || cars ? t_draw_call_after : nullptr;
     o.unmap = probe || fg ? t_unmap : nullptr;
     o.update = probe || fg ? t_update : nullptr;
     o.resolve = t_resolve;
@@ -200,6 +205,7 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
         g_probe.store(nullptr);
         g_w4.store(false);
         g_fg.store(false);
+        g_cars.store(false);
         return false;
     }
     g_installed.store(true);
@@ -212,6 +218,7 @@ void hooks_uninstall(const SqvfrHost* host) {
     host->d3d11_hooks_uninstall();  // the observers waited out: the parts may be let go after this
     g_w4.store(false);
     g_fg.store(false);
+    g_cars.store(false);
     g_w0.store(nullptr);
     g_probe.store(nullptr);
 }

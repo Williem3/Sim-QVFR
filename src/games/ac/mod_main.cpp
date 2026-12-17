@@ -78,6 +78,10 @@
 // (W4's replay and W3's transfer read the same upscaled colour; a focus view drawn smaller works on both paths); the
 // fg-vectors check takes the jitter of both its frames out; the dlss-steady control's window starts at the session's
 // first still moment; the cars census copies every scene draw's world matrix on its pairs and classes what moves.
+//
+// 0.9.14: other cars' own motion (ac_cars, ini only; on with ac_framegen or ac_upscale; mod_cars_live_logic.h): what a car
+// is learned from late read-backs of learning pairs, each representative body or wheel draw's world matrix copied on the
+// GPU, handed to the helper as moving volumes (a box per body, a cylinder per wheel) for every view and purpose.
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -95,7 +99,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.13";
+constexpr const char* kVersion = "0.9.14";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -153,7 +157,8 @@ constexpr const char* kDeveloperKeys[] = {"ac_checks",
                                           "ac_upscale_selftest",
                                           "ac_w4_check_resolve",
                                           "ac_w4_side_whole",
-                                          "ac_look_probe"};
+                                          "ac_look_probe",
+                                          "ac_cars"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -642,6 +647,9 @@ private:
                               sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
         // 0.9.13 (ini only, off by default): the W4 check's control (the game's resolve replayed whatever the upscaler
         // did) and the look probe.
+        // 0.9.14: other cars' volumes (ini only): unset follows ac_framegen / ac_upscale, 0 turns only this off.
+        w0_.configure_cars(
+            acmod::cars_live_settings(toggle("ac_cars"), toggle("ac_framegen") == 1, toggle("ac_upscale") == 1));
         w0_.configure_w4_check_resolve(toggle("ac_w4_check_resolve") == 1);
         w0_.configure_w4_side_whole(toggle("ac_w4_side_whole") == 1);
         w0_.configure_look(acmod::look_settings(toggle("ac_look_probe")));

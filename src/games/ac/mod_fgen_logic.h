@@ -179,6 +179,9 @@ struct FgenGeometry {
     double terms[2] = {};
     float box[6] = {};
     uint32_t gx = 0, gy = 0;  // 0.9.10: the check's grid (0: the map places texels by their pixel instead)
+    // 0.9.14 (ac_cars): a world texel whose helper vector differs from the mod's world vector by more than kFgenAgreePx
+    // is an OBJECT texel (the helper moved it with a volume); false: no such class (the check as 0.9.13's).
+    bool objects = false;
 };
 
 inline constexpr float kFgenTolRel = 0.10f;       // a fetched luminance within 10% of this frame's
@@ -186,7 +189,7 @@ inline constexpr float kFgenTolAbs = 0.02f;       // ... or this close in absolu
 inline constexpr float kFgenContrastRel = 0.25f;  // a texel judged only with this much 3x3 contrast for its brightness
 inline constexpr float kFgenMovingPx = 1.0f;      // a texel whose vector is this long moves
 
-enum class FgenClass { Skip, World, Cockpit };
+enum class FgenClass { Skip, World, Cockpit, Object };
 
 // Where a texel's point lies about the eye (view axes: right, up, forward; metres) from its depth.
 inline bool fgen_point(const FgenGeometry& g, const FgenSample& s, double& x, double& y, double& d) {
@@ -220,7 +223,16 @@ struct FgenFitTally {
     uint64_t worldJudged = 0, worldFit = 0, worldZeroFit = 0;
     uint64_t cockpitJudged = 0, cockpitFit = 0, cockpitZeroFit = 0;
     uint64_t worldVecBest = 0, cockpitVecBest = 0, worldNear = 0, cockpitNear = 0;  // 0.9.9: the vector the best fetch
+    // 0.9.14 (FgenGeometry::objects): the object texels judged; the helper's vector fit there, the world's, zero's.
+    uint64_t objectJudged = 0, objectFit = 0, objectWorldFit = 0, objectZeroFit = 0;
 };
+
+inline constexpr float kFgenObjectPx = 0.5f;  // a texel's helper vector this far from the world's: an object texel
+
+// 0.9.14: a world texel moved by a volume (its helper vector not the world's), with the world's vector read.
+inline bool fgen_object(const FgenGeometry& g, const FgenSample& s) {
+    return g.objects && s.worldRead && std::hypot(s.vx - s.wx, s.vy - s.wy) > kFgenObjectPx;
+}
 
 // A candidate: on the eye through its vector, with contrast enough that a wrong place shows.
 inline bool fgen_judged(const FgenSample& s) {
@@ -261,6 +273,13 @@ inline void fgen_fit_add(FgenFitTally& t, const FgenGeometry& g, const FgenSampl
         return;
     const bool fit = fgen_matches(s.lNow, s.lVec), zero = fgen_matches(s.lNow, s.lZero);
     const bool best = s.nearRead && fgen_vector_best(s);
+    if (c == FgenClass::World && fgen_object(g, s)) {
+        ++t.objectJudged;
+        t.objectFit += fit;
+        t.objectWorldFit += fgen_matches(s.lNow, s.lWorld);
+        t.objectZeroFit += zero;
+        return;
+    }
     if (c == FgenClass::World) {
         ++t.worldJudged;
         t.worldFit += fit;
@@ -313,10 +332,10 @@ struct FgenMissTally {
 };
 
 struct FgenMap {
-    FgenCell cells[2][kFgenMapY][kFgenMapX];  // [0 world, 1 cockpit][row][column]
-    FgenCell depth[2][kFgenDepthBands];
-    FgenCell length[2][kFgenLengthBands];
-    FgenMissTally miss[2];
+    FgenCell cells[3][kFgenMapY][kFgenMapX];  // [0 world, 1 cockpit, 2 objects (0.9.14)][row][column]
+    FgenCell depth[3][kFgenDepthBands];
+    FgenCell length[3][kFgenLengthBands];
+    FgenMissTally miss[3];
     uint64_t reads = 0, headReads = 0, headRemovedReads = 0, worldReads = 0;  // reads; with each alternative bound
 };
 
@@ -336,9 +355,9 @@ inline int fgen_band(double x, const double* edges, int n) {
 inline void fgen_map_add(FgenMap& m, const FgenGeometry& g, const FgenSample& s) {
     FgenClass c = FgenClass::Skip;
     if (!fgen_strict(g, s, c) || !g.w || !g.h) return;
-    const int k = c == FgenClass::World ? 0 : 1;
+    const int k = c == FgenClass::World ? (fgen_object(g, s) ? 2 : 0) : 1;
     const bool fit = fgen_matches(s.lNow, s.lVec), zero = fgen_matches(s.lNow, s.lZero);
-    // The other class's vector: the head-only one for a world texel, the world's for a cockpit texel.
+    // The other class's vector: the head-only one for a world texel, the world's for a cockpit or an object texel.
     const bool altRead = k == 0 ? s.headRead : s.worldRead;
     const bool altFit = altRead && fgen_matches(s.lNow, k == 0 ? s.lHead : s.lWorld);
     double x = 0, y = 0, d = 0;
@@ -361,7 +380,7 @@ inline void fgen_map_add(FgenMap& m, const FgenGeometry& g, const FgenSample& s)
     // The alternative against the helper's own where they must agree: a world texel's world vector is the helper's
     // (it has no box); a cockpit texel's head-only vector is (the box moves it with the head alone).
     FgenMissTally& t = m.miss[k];
-    const bool own = k == 0 ? s.worldRead : s.headRead;
+    const bool own = k == 0 ? s.worldRead : k == 1 ? s.headRead : false;  // (objects: by definition they don't)
     if (own) {
         ++t.agreeRead;
         const float ax = k == 0 ? s.wx : s.hx, ay = k == 0 ? s.wy : s.hy;
@@ -443,6 +462,33 @@ inline std::vector<std::string> fgen_map_lines(const FgenMap& m, const float (&b
         fgen_pct(c.none, c.noneOf), fgen_pct(w.agree, w.agreeRead), fgen_pct(c.agree, c.agreeRead),
         static_cast<unsigned long long>(w.altRead), static_cast<unsigned long long>(c.altRead),
         static_cast<unsigned long long>(w.agreeRead), static_cast<unsigned long long>(c.agreeRead), kFgenAgreePx));
+    return out;
+}
+
+// 0.9.14 (ac_cars): the object texels' block (the helper's vector more than kFgenObjectPx from the world's: moved by a
+// volume): its rows, distance and length bands; a cell is fit%/zero%/world%/judged (world: of the texels the vectors
+// missed, the share the world's vector fits).
+inline std::vector<std::string> fgen_map_object_lines(const FgenMap& m) {
+    std::vector<std::string> out;
+    for (uint32_t r = 0; r < kFgenMapY; ++r) {
+        std::string row = printf_string("ac fg-vectors map objects row %u:", r);
+        for (uint32_t c = 0; c < kFgenMapX; ++c) row += " " + fgen_cell_text(m.cells[2][r][c]);
+        out.push_back(row);
+    }
+    std::string d = "ac fg-vectors depth objects (the texel's point, metres ahead; fit%/zero%/world%/judged):";
+    for (int b = 0; b < kFgenDepthBands; ++b)
+        d += printf_string(" %s=%s", kFgenDepthNames[b], fgen_cell_text(m.depth[2][b]).c_str());
+    out.push_back(d);
+    std::string l = "ac fg-vectors length objects (the vector's length, pixels; fit%/zero%/world%/judged):";
+    for (int b = 0; b < kFgenLengthBands; ++b)
+        l += printf_string(" %s=%s", kFgenLengthNames[b], fgen_cell_text(m.length[2][b]).c_str());
+    out.push_back(l);
+    const FgenMissTally& o = m.miss[2];
+    out.push_back(printf_string(
+        "ac fg-vectors misses objects: object_missed=%llu object_missed_fit_as_world=%.1f object_missed_zero_fit=%.1f "
+        "object_missed_near_fit=%.1f (fit_as_world: the world's vector fits where the object's missed, over %llu)",
+        static_cast<unsigned long long>(o.missed), fgen_pct(o.altFit, o.altRead), fgen_pct(o.zeroFit, o.missed),
+        fgen_pct(o.nearFit, o.nearRead), static_cast<unsigned long long>(o.altRead)));
     return out;
 }
 

@@ -157,9 +157,9 @@ void W0::fgen_session_start() {
                              : "UI mask off (ac_fg_ui_mask 0): the HUD warped with the world behind it",
         sessions_));
     static bool carsSaid = false;
-    if (!carsSaid) {
+    if (!carsSaid && !carsSettings_.on) {  // (0.9.14: with ac_cars on, its own "ac cars:" lines say what they move)
         carsSaid = true;
-        fgen_log("ac framegen: other cars move with the world's vectors (no per-object motion readable in this game)");
+        fgen_log("ac framegen: other cars move with the world's vectors (ac_cars 0: no volumes handed)");
     }
 }
 
@@ -223,6 +223,7 @@ void W0::fgen_scene_draw(ID3D11DeviceContext* context) {
                 fgenCam_[e] = nullptr;
         }
         if (fgenCam_[e]) {
+            const PredicateOff np(context);          // (0.9.14: a scene draw's predicate never skips the camera's copy)
             context->CopyResource(fgenCam_[e], cb);  // (never read on the CPU from the game's write-only memory)
             fgenCamFrame_[e] = current_;
             // Near, far and the projection's convention from a read-back of the copy: until settled, then now and then.
@@ -364,6 +365,8 @@ SqvfrVectorsView W0::fgen_in(int e, int view, const int32_t (&rect)[4], int32_t 
     in.projectionOffset = kProjectionOffset;
     in.cameraLayout = fgenConv_.columnMajor ? SQVFR_VECTORS_CAMERA_COLUMN_MAJOR : 0u;
     in.projectionForward = fgenConv_.forward;
+    // (0.9.14: other cars' volumes, the same for every view and purpose of the frame; none: as before)
+    cars_live_in(in);
     return in;
 }
 
@@ -383,6 +386,7 @@ bool W0::fgen_make(ID3D11DeviceContext* context, const SqvfrVectorsView& in) {
         }
         return false;
     }
+    cars_live_out(in, out);
     if (in.purpose == SQVFR_VECTORS_FRAMEGEN) {
         fgenOut_[in.view] = out;
         fgenMade_[in.view] = current_;
@@ -398,6 +402,7 @@ bool W0::fgen_make(ID3D11DeviceContext* context, const SqvfrVectorsView& in) {
 void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
     if (e == 0 || e == 1)
         fgen_ui_scene_end(e);
+    if (e == 0) cars_live_scene_end();  // (0.9.14: this frame's volumes, before any helper call)
     if ((!fgenLive_ && !upStarted_) || e < 0 || e > 1 || !fgenSettled_ || gaveUp_.load()) return;
     const W2Eye& g = w2Frame_[e];
     if (!w2OrderSeen_ || !g.valid || !sceneWide_.widened || !depthWide_.widened || g.view < 0 || g.view > 1)
@@ -508,6 +513,8 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
         r.geo.terms[0] = fgenTerms_[0];
         r.geo.terms[1] = fgenTerms_[1];
         std::memcpy(r.geo.box, fgenSettings_.box, sizeof(r.geo.box));
+        // (0.9.14: texels the helper moved with a volume, a class of their own; only when this frame handed volumes)
+        r.geo.objects = carsLive_ && carsVolsFrame_ == current_ && !carsVols_.empty();
         // 0.9.10, the misses' alternatives: the head-only vector from this frame's frame generation vectors of the same
         // view (made above, before this call), the world's from the two cameras. No call of the helper's more.
         FgenDraw::FitAlt alt;
@@ -542,6 +549,7 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
                 if (FAILED(device_->CreateBuffer(&bd, nullptr, &fgenCamBefore_))) fgenCamBefore_ = nullptr;
             }
             if (fgenCamBefore_) {
+                const PredicateOff np(context);
                 context->CopyResource(fgenCamBefore_, fgenCam_[e]);
                 fgenCamBeforeFrame_ = current_;
             }

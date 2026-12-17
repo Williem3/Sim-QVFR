@@ -103,6 +103,7 @@
 #include "mod_fgen_logic.h"
 #include "mod_jitter_logic.h"
 #include "mod_upscale_logic.h"
+#include "mod_cars_live_logic.h"
 #include "mod_cars_logic.h"
 #include "mod_look_logic.h"
 #include "mod_draw_memo.h"
@@ -1751,7 +1752,8 @@ private:
         uint32_t stride = 0, vbOffset = 0, ibOffset = 0, start = 0, count = 0, vbBytes = 0, ibBytes = 0;
         uint32_t usage = 0, bind = 0;
         int32_t baseVertex = 0;
-        bool indexed = false, index32 = false, car = false, skinned = false, done = false;
+        bool indexed = false, index32 = false, car = false, done = false;
+        uint8_t cls = 0;  // 0.9.14: its motion class (carsMotionMeshes_)
         uint64_t indices = 0, frame = 0;
         CarsBounds bounds;
     };
@@ -1759,8 +1761,8 @@ private:
     std::unordered_map<uint64_t, size_t> carsMeshAt_;
     std::unordered_map<uint64_t, CarsBounds> carsMeshBounds_;
     struct CarsMeshTally {
-        uint64_t distinct = 0, car = 0, copied = 0, capSkipped = 0, byteSkipped = 0, refused = 0, notFloat3 = 0,
-                 skinned = 0, bytes = 0, largest = 0, read = 0, notBack = 0;
+        uint64_t distinct = 0, car = 0, own = 0, copied = 0, capSkipped = 0, byteSkipped = 0, refused = 0,
+                 notFloat3 = 0, bytes = 0, largest = 0, read = 0, notBack = 0;
         double cpuMs = 0;
         std::string usages, strides;
     } carsMeshT_;
@@ -1773,6 +1775,55 @@ private:
     void cars_mesh_read(ID3D11DeviceContext* context);
     void cars_mesh_drop(bool all);
     void cars_bounds_lines();
+    // 0.9.14: a draw's constant buffers recorded (and, with a copy, cbCamera and its cbPerObject copied); the meshes'
+    // motion classes the bounds census chooses by (1 the player's car, 2 another moving object).
+    void cars_cbs(ID3D11DeviceContext* context, CarsDraw& d, CarsFrameCopy* copy);
+    void cars_motion_mesh(uint64_t key, CarsClass c);
+    std::unordered_map<uint64_t, uint8_t> carsMotionMeshes_;
+
+    // ---- 0.9.14: other cars' own motion (mod_cars_live.cpp, mod_cars_live_logic.h; ac_cars) ----
+  public:
+    void configure_cars(const CarsLiveSettings& s) { carsSettings_ = s; }
+    // The hooks take draw_call_after for it (the launch's settings).
+    bool cars_wanted() const { return carsSettings_.on && (fgenCaps_.load() || upWanted_); }
+    // draw_call_after (any draw): eye 0's scene draws looked up; a representative draw's world matrix copied.
+    void on_cars_draw(void* context, const SqvfrDrawCall* call);
+
+  private:
+    void cars_live_session_start();
+    void cars_live_session_end();
+    void cars_live_frame_begin(ID3D11DeviceContext* context);
+    void cars_live_scene_end();  // eye 0's scene is complete: this frame's volumes made
+    void cars_live_read(ID3D11DeviceContext* context);
+    void cars_live_learned(const CarsLearnOut& o, double analysisMs);
+    void cars_live_in(SqvfrVectorsView& in) const;  // the frame's volumes into a helper call (none: as before)
+    void cars_live_out(const SqvfrVectorsView& in, const SqvfrVectorsOut& out);  // the helper's counts tallied
+    void cars_live_summary();
+    void cars_gate_lines();
+    CarsLiveSettings carsSettings_;
+    bool carsLive_ = false;
+    CarsKnowledge carsK_;
+    CarsTrigger carsTrig_;
+    CarsTally carsT_;
+    ID3D11Buffer* carsMatrices_ = nullptr;  // the representative draws' world matrices, 64 bytes each (never read back)
+    uint32_t carsSlots_ = 0;                // used this frame
+    std::vector<CarsRec> carsRecs_;
+    std::vector<SqvfrVectorsVolume> carsVols_;
+    CarsVolStats carsVs_;
+    uint64_t carsPassFrame_ = UINT64_MAX, carsVolsFrame_ = UINT64_MAX;
+    uint32_t carsDrawNo_ = 0, carsUncovered_ = 0, carsUncoveredLast_ = 0;
+    double carsPassMs_ = 0;
+    std::unordered_map<uint64_t, bool> carsCandidate_;  // an unknown mesh: does its bound-buffer set mark it moving
+    int carsLearn_ = 0;  // 0 idle, 1 recording the pair's first frame, 2 its second, 3 waiting for the read-backs
+    CarsFrameCopy carsLCopy_[2];
+    std::vector<CarsDraw> carsLDraws_[2];
+    int64_t carsLQpc_[2] = {};
+    uint64_t carsLScene_[2] = {};
+    double carsLRecMs_ = 0;
+    std::string carsLWhy_;
+    int carsContiguousSaid_ = -2;
+    CarsWheelMode carsModeSaid_ = CarsWheelMode::Unknown;
+    bool carsCopyFailSaid_ = false;
 };
 
 }  // namespace acmod

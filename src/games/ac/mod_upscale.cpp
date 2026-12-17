@@ -450,6 +450,7 @@ void W0::up_scene_end(ID3D11DeviceContext* context, int e) {
         up_vectors_jitter(in, e, focus);
         SqvfrVectorsOut out = sqvfr::sized<SqvfrVectorsOut>();
         if (sqvfr::vectors_make(host_, context, in, out)) {
+            cars_live_out(in, out);  // (0.9.14: the volumes' counts)
             u.out = out;
             u.vectorsFrame = current_;
             up_vectors_done(in, e, focus);
@@ -559,6 +560,7 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
             colourOk && depthOk && vectorsOk ? "" : ": not evaluated, the eye shown as drawn"));
     }
     if (!colourOk || !depthOk || !vectorsOk) return;
+    const PredicateOff np(context);  // (0.9.14: the copies in and out never skipped by the game's predicate)
     ID3D11Texture2D* colour = tex;
     if (!inPlace) {
         if (!upEyeCopy_ || upEyeCopyW_ != W || upEyeCopyH_ != H || upEyeCopyFormat_ != typed) {
