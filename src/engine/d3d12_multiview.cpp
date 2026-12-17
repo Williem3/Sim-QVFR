@@ -1900,6 +1900,7 @@ bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps,
 std::shared_ptr<const dxil::ProjectionPair> projection_of(const std::vector<uint8_t>& vs);  // (focus_aa)
 bool aa_auto();
 void aa_count(const char* why);    // (focus_aa's per-second tally of why a focus view wasn't done: every exit counts)
+void aa_drop_jobs(const void* list);  // (focus_aa's spliced work of a list reset before it was submitted)
 void aa_fire(List* l, bool draw);  // (focus_aa's armed triggers, below)
 void aa_close(List* l);
 void aa_sites_log();
@@ -2620,6 +2621,7 @@ void note_draw(ListState& s, bool keptSingle) {
 void drop_probe(const std::shared_ptr<Probe>& p);
 // A list reset (or made): slots its last recording took and never submitted go back to the ring.
 void new_list(List* l, ID3D12PipelineState* initial) {
+    aa_drop_jobs(l);
     ListState& s = state_of(l);
     if (!s.submitted) {
         for (const ListState::RingUse& u : s.ringUses) {
@@ -5423,6 +5425,53 @@ ID3D12Resource* aa_room_pick(int kind, const char*& why) {
     return nullptr;
 }
 
+// focus_aa's work spliced at submit (aa_run, aa_splice): what the trigger saw, run in a list of ours recorded and
+// submitted on the queue right before the trigger's list, the rooms' states from that queue's book (StateBook).
+struct AaJob {
+    const void* gameList = nullptr;  // (identity only) the list the trigger was seen on
+    int eye = 0;
+    ID3D12Resource* in[3] = {};  // the room textures: colour, depth, vectors
+    ID3D12Resource* target = nullptr;
+    float jitter[2] = {}, motionScale[2] = {1, 1};
+    int32_t flags = 0;
+    bool exactOnly = false;
+    int site = 0;
+    uint64_t frame = 0;
+};
+std::mutex aaJobLock;
+std::vector<AaJob> aaJobs;  // under aaJobLock
+std::atomic<uint32_t> aaJobCount{0};
+std::atomic<uint64_t> aaSpliced{0}, aaSpliceDropped{0};
+void aa_queue(const AaJob& j) {
+    std::lock_guard<std::mutex> lock(aaJobLock);
+    const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
+    for (auto it = aaJobs.begin(); it != aaJobs.end();)  // (never submitted within 8 frames: dropped)
+        if (it->frame + 8 < now || (it->gameList == j.gameList && it->eye == j.eye)) {
+            aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
+            aa_count(it->frame + 8 < now ? "spliced work dropped: its list wasn't submitted within 8 frames"
+                                         : "spliced work dropped: its list recorded the trigger again");
+            it = aaJobs.erase(it);
+        } else {
+            ++it;
+        }
+    aaJobs.push_back(j);
+    aaJobCount.store(static_cast<uint32_t>(aaJobs.size()), std::memory_order_relaxed);
+}
+// A list reset before it was submitted: its jobs go (counted).
+void aa_drop_jobs(const void* list) {
+    if (!aaJobCount.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(aaJobLock);
+    for (auto it = aaJobs.begin(); it != aaJobs.end();)
+        if (it->gameList == list) {
+            aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
+            aa_count("spliced work dropped: its list was reset before it was submitted");
+            it = aaJobs.erase(it);
+        } else {
+            ++it;
+        }
+    aaJobCount.store(static_cast<uint32_t>(aaJobs.size()), std::memory_order_relaxed);
+}
+
 // focus_aa for `eye` on `l`, its inputs `in` (traced to their room textures), the result into `out`'s slice 1 when it
 // is a room texture (`outState` its state now, -1: as this list's barriers left it), else into the room texture the
 // colour input came from (the final pass reads that slice 1 while the post chain is off), in the state this list's
@@ -5466,24 +5515,12 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     a.gameOutputState = outState;
     if (!out || !room_of(out)) {
         FocusSource cs;
-        if (!focus_source(l, in[0], cs) || !cs.room) {
+        if (!focus_source(l, a.colour, cs) || !cs.room) {
             aa_not_run(eye, "the colour input traces to no room texture to hand the result back into");
             return 0;
         }
         a.gameOutput = cs.room;
-        a.gameOutputState = -1;  // (this list's barriers, or refused)
-        // Not moved by this list: the state a closed list left, when exact (carried_state_refusal), else refused
-        D3D12_RESOURCE_STATES st{};
-        const char* cwhy = "";
-        if (!state_in_list(s, a.gameOutput, 0, st)) {
-            if (closed_state_exact(a.gameOutput, 0, l, st, cwhy) && !cwhy)
-                a.gameOutputState = static_cast<int32_t>(st);
-            else if (say(kSayFocusAaWhich, 8))
-                logf(
-                    "d3d12 multiview: focus aa: eye %d: the scene colour room %p (the hand-back target) not moved by "
-                    "this list, its carried state refused: %s",
-                    eye, static_cast<void*>(a.gameOutput), cwhy ? cwhy : "");
-        }
+        a.gameOutputState = -1;
         if (say(kSayFocusAaTarget, 2))
             logf(
                 "d3d12 multiview: focus aa: eye %d: the game's upscaler output %p isn't a room texture: the result "
@@ -5493,13 +5530,51 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     }
     a.flags = opts.focusAaFlags & (kFocusAaHdr | kFocusAaDepthInverted);
     a.motionScale[0] = opts.focusAaMotionScale[0], a.motionScale[1] = opts.focusAaMotionScale[1];
-    a.exactOnly = site == kAaSiteFinalPass;  // (its inputs are moved by other lists: carried states, exact ones only)
+    a.exactOnly = site == kAaSiteFinalPass;  // (its inputs are moved by other lists: exact states only)
     bool cut = false;
     std::string jwhy;
     const uint64_t frame = s.projFrame ? s.projFrame : frames.load(std::memory_order_relaxed) + 1;
     if (!proj_jitter(eye, frame, a.jitter, cut, jwhy) && say(kSayFocusAaJitter, 4))
         logf("d3d12 multiview: focus aa: focus view %d gets jitter 0: %s", eye, jwhy.c_str());
     if (cut) a.flags |= kFocusAaReset;
+    // Where it runs exactly. This list's barriers name every room (the inputs' and the target): here, now. None of
+    // them: at submit, in a list of ours right before this one (aa_splice), their states those the lists submitted
+    // ahead of it on its queue left (this list doesn't touch them before the trigger). Some: neither is exact.
+    FocusSource rs[3];
+    int named = 0;
+    for (int k = 0; k < 3; ++k) {
+        if (!focus_source(l, *slots[k], rs[k]) || !rs[k].room) {
+            aa_not_run(eye, "an input lost its room texture");
+            return 0;
+        }
+        named += rs[k].stateFrom == 1 ? 1 : 0;
+    }
+    D3D12_RESOURCE_STATES targetState{};
+    const bool targetNamed = a.gameOutputState >= 0 || state_in_list(s, a.gameOutput, 0, targetState);
+    if (targetNamed && a.gameOutputState < 0) a.gameOutputState = static_cast<int32_t>(targetState);
+    named += targetNamed ? 1 : 0;
+    if (named == 0) {
+        AaJob j;
+        j.gameList = l;
+        j.eye = eye;
+        for (int k = 0; k < 3; ++k) j.in[k] = rs[k].room;
+        j.target = a.gameOutput;
+        j.jitter[0] = a.jitter[0], j.jitter[1] = a.jitter[1];
+        j.flags = a.flags;
+        j.motionScale[0] = a.motionScale[0], j.motionScale[1] = a.motionScale[1];
+        j.exactOnly = a.exactOnly;
+        j.site = site;
+        j.frame = frameNow;
+        aa_queue(j);
+        aaRanFrame[eye].store(frameNow, std::memory_order_relaxed);
+        return 2;
+    }
+    if (named != 4) {
+        aa_not_run(eye,
+                   "the trigger's list names some of its rooms before the trigger and not others (neither in "
+                   "it nor right before it is exact)");
+        return 0;
+    }
     const int handed = focus_aa(a);
     restore_after_ours(l, s);
     if (handed) aaRanFrame[eye].store(frameNow, std::memory_order_relaxed);
@@ -5590,15 +5665,19 @@ void aa_sites_log() {
         lastSeen[i] += seen[i], lastDone[i] += done[i];
         any += seen[i];
     }
-    static uint64_t lastClosed = 0;
+    static uint64_t lastClosed = 0, lastSpliced = 0, lastDropped = 0;
     const uint64_t closed = aaClosedArmed.load(std::memory_order_relaxed) - lastClosed;
     lastClosed += closed;
+    const uint64_t spliced = aaSpliced.load(std::memory_order_relaxed) - lastSpliced;
+    const uint64_t dropped = aaSpliceDropped.load(std::memory_order_relaxed) - lastDropped;
+    lastSpliced += spliced, lastDropped += dropped;
     const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     logf(
         "d3d12 multiview: focus aa: last second trigger sites (seen / done): %s %llu / %llu, %s %llu / %llu, %s %llu / "
-        "%llu, %s %llu / %llu; armed but no draw before the list closed %llu%s",
+        "%llu, %s %llu / %llu; armed but no draw before the list closed %llu; spliced before the game's list %llu, "
+        "dropped %llu%s",
         kAaSiteNames[0], u(seen[0]), u(done[0]), kAaSiteNames[1], u(seen[1]), u(done[1]), kAaSiteNames[2], u(seen[2]),
-        u(done[2]), kAaSiteNames[3], u(seen[3]), u(done[3]), u(closed),
+        u(done[2]), kAaSiteNames[3], u(seen[3]), u(done[3]), u(closed), u(spliced), u(dropped),
         any || closed ? "" : "; NO trigger site seen (the focus views keep the drawn scene)");
     std::vector<std::pair<std::string, uint64_t>> why;
     {
@@ -7801,10 +7880,16 @@ struct ClosedState {
 };
 std::map<std::pair<ID3D12Resource*, UINT>, ClosedState> closedStates;
 std::unordered_map<const void*, const void*> listQueue;  // a list -> the queue it was last submitted on (closedLock)
+// Each queue's book of the room textures' states its submitted lists left (StateBook; under closedLock), and the book
+// our spliced list is recorded against (aa_splice: focus_source and hand_back_as read it for that list).
+std::unordered_map<const void*, StateBook> queueBooks;
+thread_local const StateBook* submitBook = nullptr;
+thread_local const void* spliceGameList = nullptr;  // (aa_splice: the game's list our spliced list goes before)
 void forget_stage(ID3D12Resource* room);
 void forget_closed(ID3D12Resource* r) {
     AcquireSRWLockExclusive(&closedLock);
     closedStates.erase(closedStates.lower_bound({r, 0}), closedStates.upper_bound({r, UINT_MAX}));
+    for (auto& [q, book] : queueBooks) book.forget(r);
     ReleaseSRWLockExclusive(&closedLock);
     forget_stage(r);
 }
@@ -7827,12 +7912,21 @@ void note_closed(List* l, const ListState& s) {
 // last ran on (the one a list recorded again will most likely run on).
 void note_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
     if (!(opts.stages & (kStageDlss | kStagePost))) return;
+    std::vector<std::map<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES>> ends(n);
+    AcquireSRWLockShared(&listLock);
+    for (UINT i = 0; i < n; ++i)  // (each list's explicit end states of room textures, in submission order)
+        if (const auto it = lists.find(reinterpret_cast<List*>(cmds[i])); it != lists.end() && it->second)
+            for (const auto& e : it->second->states)
+                if (room_of(e.first.first)) ends[i].insert(e);
+    ReleaseSRWLockShared(&listLock);
     AcquireSRWLockExclusive(&closedLock);
+    StateBook& book = queueBooks[q];
     for (UINT i = 0; i < n; ++i) {
         const void* l = cmds[i];
         listQueue[l] = q;
         for (auto& [key, c] : closedStates)
             if (c.list == l && !c.submitted) c.submitted = true, c.queue = q;
+        book.apply(ends[i]);
     }
     ReleaseSRWLockExclusive(&closedLock);
 }
@@ -7904,8 +7998,130 @@ void stamp_lists(const std::vector<ListState*>& ours, int qi, uint64_t value) {
         }
     }
 }
+// focus_aa's spliced work (AaJob): a list of ours per queue, recorded at the game's submission and submitted right
+// before the game's list the trigger was seen on, the room textures' states from that queue's book as the lists
+// submitted ahead of it left them (exact: same queue, in order). A state the book doesn't hold: that view refused.
+struct SpliceRing {
+    static constexpr uint32_t kSlots = 8;
+    std::mutex lock;
+    ID3D12CommandQueue* queue = nullptr;  // (identity only)
+    ComPtr<ID3D12CommandAllocator> alloc[kSlots];
+    uint64_t value[kSlots] = {};
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    uint64_t counter = 0, next = 0;
+    bool failed = false;
+};
+SpliceRing spliceRings[4];
+std::mutex spliceRingsLock;
+SpliceRing* splice_ring(ID3D12CommandQueue* q) {
+    std::lock_guard<std::mutex> lock(spliceRingsLock);
+    for (SpliceRing& r : spliceRings)
+        if (r.queue == q) return r.failed ? nullptr : &r;
+    for (SpliceRing& r : spliceRings) {
+        if (r.queue) continue;
+        r.queue = q;
+        const D3D12_COMMAND_LIST_TYPE type = q->GetDesc().Type;
+        ComPtr<ID3D12Device> d;
+        Own own;
+        bool ok = SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&d))) && type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+                  SUCCEEDED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&r.fence)));
+        for (uint32_t i = 0; ok && i < SpliceRing::kSlots; ++i)
+            ok = SUCCEEDED(d->CreateCommandAllocator(type, IID_PPV_ARGS(&r.alloc[i])));
+        ok = ok && SUCCEEDED(d->CreateCommandList(0, type, r.alloc[0].Get(), nullptr, IID_PPV_ARGS(&r.list))) &&
+             SUCCEEDED(r.list->Close());
+        r.failed = !ok;
+        logf("d3d12 multiview: focus aa: our spliced lists on queue %p %s", static_cast<void*>(q),
+             ok ? "made (focus work recorded at the game's submission, right before its list)"
+                : "NOT made (not a direct queue, or refused): focus work spliced there is dropped");
+        return ok ? &r : nullptr;
+    }
+    return nullptr;
+}
+bool aa_has_job(const void* list) {
+    std::lock_guard<std::mutex> lock(aaJobLock);
+    for (const AaJob& j : aaJobs)
+        if (j.gameList == list) return true;
+    return false;
+}
+void aa_splice(ID3D12CommandQueue* q, const void* gameList) {
+    std::vector<AaJob> mine;
+    {
+        std::lock_guard<std::mutex> lock(aaJobLock);
+        for (auto it = aaJobs.begin(); it != aaJobs.end();)
+            if (it->gameList == gameList) {
+                mine.push_back(*it);
+                it = aaJobs.erase(it);
+            } else {
+                ++it;
+            }
+        aaJobCount.store(static_cast<uint32_t>(aaJobs.size()), std::memory_order_relaxed);
+    }
+    if (mine.empty()) return;
+    const auto drop = [&](const char* why) {
+        aaSpliceDropped.fetch_add(mine.size(), std::memory_order_relaxed);
+        for (size_t i = 0; i < mine.size(); ++i) aa_count(why);
+    };
+    SpliceRing* r = splice_ring(q);
+    if (!r) return drop("spliced work dropped: no list of ours for that queue");
+    std::lock_guard<std::mutex> ringLock(r->lock);
+    const uint32_t slot = static_cast<uint32_t>(r->next % SpliceRing::kSlots);
+    if (r->fence->GetCompletedValue() < r->value[slot]) return drop("spliced work dropped: our lists' ring is busy");
+    StateBook book;
+    AcquireSRWLockShared(&closedLock);
+    if (const auto it = queueBooks.find(q); it != queueBooks.end()) book = it->second;
+    ReleaseSRWLockShared(&closedLock);
+    Own own;
+    if (FAILED(r->alloc[slot]->Reset()) || FAILED(r->list->Reset(r->alloc[slot].Get(), nullptr)))
+        return drop("spliced work dropped: our list didn't reset");
+    submitBook = &book;
+    spliceGameList = gameList;
+    uint64_t done = 0;
+    for (const AaJob& j : mine) {
+        FocusAaInputs a;
+        a.list = r->list.Get();
+        a.eye = j.eye;
+        a.colour = j.in[0], a.depth = j.in[1], a.motion = j.in[2];
+        a.gameOutput = j.target;
+        a.gameOutputState = -1;  // (the book's)
+        a.jitter[0] = j.jitter[0], a.jitter[1] = j.jitter[1];
+        a.motionScale[0] = j.motionScale[0], a.motionScale[1] = j.motionScale[1];
+        a.flags = j.flags;
+        a.exactOnly = true;  // (the book's states are exact; anything else is refused)
+        if (focus_aa(a) == 1) {
+            ++done;
+            aaSiteDone[j.site].fetch_add(1, std::memory_order_relaxed);
+        } else {
+            aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
+            aa_count("spliced work: focus_aa refused at the submission (its line says why)");
+        }
+    }
+    submitBook = nullptr;
+    spliceGameList = nullptr;
+    if (FAILED(r->list->Close())) {
+        aaSpliceDropped.fetch_add(done, std::memory_order_relaxed);
+        aa_count("spliced work dropped: our list didn't close");
+        return;
+    }
+    ID3D12CommandList* ours[] = {r->list.Get()};
+    executeOriginal(q, 1, ours);  // (right before the game's list: the caller submits it next)
+    q->Signal(r->fence.Get(), ++r->counter);
+    r->value[slot] = r->counter;
+    ++r->next;
+    aaSpliced.fetch_add(done, std::memory_order_relaxed);
+}
+
 void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
     if (ownCalls || !n || !cmds) return executeOriginal(q, n, cmds);
+    // focus_aa's spliced work: the batch split at a list with work for it, ours submitted right before that list (the
+    // lists ahead of it submitted first: their end states in the book).
+    if (aaJobCount.load(std::memory_order_relaxed))
+        for (UINT i = 0; i < n; ++i)
+            if (aa_has_job(cmds[i])) {
+                if (i) executeHook(q, i, cmds);
+                aa_splice(q, cmds[i]);
+                return executeHook(q, n - i, cmds + i);
+            }
     note_submitted(q, n, cmds);  // (the carried states those lists left: submitted now, on q)
     std::vector<ListState*> ours;
     AcquireSRWLockShared(&listLock);
@@ -9596,8 +9812,12 @@ bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, Foc
     // Slice 1's state (it follows slice 0's: the barriers are mirrored): this list's barriers, else the state the list
     // closed last that moved it left it in; else not known (the caller copies nothing).
     D3D12_RESOURCE_STATES st{};
+    uint32_t booked = 0;
     if (state_in_list(state_of(list), room, 0, st)) {
         out.state = st;
+        out.stateFrom = 1;
+    } else if (submitBook && submitBook->get(room, 0, booked)) {  // (our spliced list: the queue's book, exact)
+        out.state = static_cast<D3D12_RESOURCE_STATES>(booked);
         out.stateFrom = 1;
     } else if (const char* why = ""; closed_state_exact(room, 0, list, st, why)) {
         out.state = st;
@@ -9756,6 +9976,9 @@ int hand_back_as(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, in
                  D3D12_RESOURCE_STATES oursState, int32_t known) {
     if (room_of(gameOutput)) {
         D3D12_RESOURCE_STATES st{};
+        uint32_t booked = 0;
+        if (!state_in_list(state_of(list), gameOutput, 0, st) && submitBook && submitBook->get(gameOutput, 0, booked))
+            st = static_cast<D3D12_RESOURCE_STATES>(booked), known = static_cast<int32_t>(booked);
         if (!state_in_list(state_of(list), gameOutput, 0, st)) {
             if (known < 0) {
                 if (say(kSayHandBack, 8))
@@ -10318,6 +10541,7 @@ int focus_aa(const FocusAaInputs& in) {
             u.density[0] = density[0], u.density[1] = density[1];
             u.jitter[0] = e.jitterX, u.jitter[1] = e.jitterY;
             u.reset = e.reset;
+            u.gameList = spliceGameList ? spliceGameList : static_cast<const void*>(l);
             asked = true;
             upscaled = upscaler(upscalerContext, u);
         }

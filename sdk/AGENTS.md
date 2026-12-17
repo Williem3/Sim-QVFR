@@ -477,7 +477,14 @@ pass and switches them in. What each side does:
   change, dispatch or copy (a wrapper such as Streamline records those for its state restore before its own call
   returns, and doesn't draw). A list that closes with no draw after the trigger: that eye is declined that frame
   (`focus aa: eye E declined this frame: armed (...) but its list closed with no draw after it ...`), nothing of
-  ours runs. Each eye runs once per list.
+  ours runs. Each eye runs once per list. Where the trigger's list names every room it needs (the inputs' and the
+  target's states set by its own barriers before the trigger), the work is recorded there and then; where it names
+  none of them (a game that records its lists in parallel and submits them together: the states were left by
+  lists not submitted yet), the core records it at the game's ExecuteCommandLists into a list of its own and submits
+  that right before the trigger's list, each room's state as the lists submitted ahead of it on that queue left it
+  (their explicit barriers, in order: exact). Your upscaler is then called with that list; `in->gameList`
+  (appended 2026-12-17) is the game's list the trigger was seen on. Some named and some not: not done (a line).
+  The per-second line adds `spliced before the game's list N, dropped M`.
   Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the
   game's output copy into a room N / N, the first draw after its inputs' copies N / N; armed but no draw before the
   list closed N[; NO trigger site seen ...]`.

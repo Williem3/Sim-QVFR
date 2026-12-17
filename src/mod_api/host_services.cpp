@@ -1092,6 +1092,7 @@ bool mv12_upscale(void* context, const mv12::FocusUpscale& u) {
         in.jitter[c] = u.jitter[c];
     }
     in.reset = u.reset ? 1 : 0;
+    in.gameList = const_cast<void*>(u.gameList);
     // (the mod's code, under its guard like every other callback: a fault there turns the mod off, FSR goes on)
     return mod_call("d3d12_multiview.focus_upscaler", fn, context, static_cast<const SqvfrFocusUpscale*>(&in)) == 1;
 }

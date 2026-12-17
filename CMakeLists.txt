@@ -786,7 +786,7 @@ endif()
 # (tests/ngx_focus_check.cpp): not in the suite, NGX SDK builds only; its NGX steps need an NVIDIA RTX.
 if(SIM_QVFR_NGX)
   sim_qvfr_test(ngx_focus_check tests/ngx_focus_check.cpp)
-  target_include_directories(ngx_focus_check PRIVATE "${NGX_SDK_DIR}/include")
+  target_include_directories(ngx_focus_check PRIVATE "${NGX_SDK_DIR}/include" src)
   target_compile_definitions(ngx_focus_check PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(ngx_focus_check PRIVATE /W4 /permissive- /utf-8)
   target_link_libraries(ngx_focus_check PRIVATE d3d12 dxgi minhook

@@ -3338,13 +3338,15 @@ void d3d12_multiview_append() {
     u.density[0] = 5.0f, u.density[1] = 4.5f;
     u.jitter[0] = 0.25f, u.jitter[1] = -0.5f;
     u.reset = true;
+    u.gameList = reinterpret_cast<const void*>(0x60);
     t->set_focus_upscaler(fake, &seen);
     const bool done1 = simqvfr::mod_api::mv12_upscale(&seen, u);
     const bool marshalled = seen.calls == 1 && seen.in.size == sizeof(SqvfrFocusUpscale) && seen.in.list == u.list &&
                             seen.in.eye == 1 && seen.in.colour == u.colour && seen.in.depth == u.depth &&
                             seen.in.motion == u.motion && seen.in.output == u.output && seen.in.width == 640 &&
                             seen.in.height == 480 && seen.in.density[0] == 5.0f && seen.in.density[1] == 4.5f &&
-                            seen.in.jitter[0] == 0.25f && seen.in.jitter[1] == -0.5f && seen.in.reset == 1;
+                            seen.in.jitter[0] == 0.25f && seen.in.jitter[1] == -0.5f && seen.in.reset == 1 &&
+                            seen.in.gameList == reinterpret_cast<void*>(0x60);
     seen.answer = 0;
     const bool done0 = simqvfr::mod_api::mv12_upscale(&seen, u);
     seen.answer = 2;

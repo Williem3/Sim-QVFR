@@ -235,6 +235,7 @@ struct FocusUpscale {
     float density[2] = {1, 1};  // focus pixels per eye pixel
     float jitter[2] = {};       // the eye's projection jitter x density (focus pixels)
     bool reset = false;
+    const void* gameList = nullptr;  // (identity only) the game's list the trigger was seen on (spliced: not `list`)
 };
 using FocusUpscaleFn = bool (*)(void* context, const FocusUpscale& in);
 void set_focus_upscaler(FocusUpscaleFn fn, void* context);

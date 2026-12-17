@@ -27,6 +27,8 @@
 //   ngx-shutdown  ngx-ace, then NGX shut down with our features alive (dropped, not released, as focus_ngx does), NGX
 //                 started again, every feature made again, more frames. --inflight: shut down with a frame on the GPU.
 //   ngx-detour    NGX's D3D12 exports detoured with MinHook (focus_ngx's set) while another thread evaluates.
+//   splice        D3D12 only: two game lists recorded in parallel, ours recorded at "submission" from the queue's
+//                 state book and submitted between them in one call; --control submits ours first (must fail).
 //
 // Every debug layer / GPU-based validation message is written to the log as it arrives. One verdict line per step:
 //   ngx_focus_check gate <step>: ... -> PASS   or   -> CHECK (<what failed>)
@@ -36,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -48,6 +51,8 @@
 
 #include <MinHook.h>
 #include <nvsdk_ngx.h>
+
+#include "engine/d3d12_multiview_logic.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -794,6 +799,95 @@ int verdict(const char* step, bool ran, const char* extra = "") {
     return clean ? 0 : 1;
 }
 
+// splice (no NGX; WARP or the GPU): the core's spliced focus work (d3d12_multiview.cpp aa_splice) as ACE's batches
+// need it. Two game lists recorded on two threads (A draws the scene colour room: SHADER_RESOURCE -> RENDER_TARGET;
+// B, the trigger's list, copies out of it as the game does) and closed; ours recorded at "submission" against the
+// queue's book (mv12::StateBook) with A's end states applied, then [A, ours, B] submitted in one call: 0 debug
+// errors. --control: ours submitted before A ([ours, A, B]), its barriers then name a state the room isn't in yet.
+int step_splice() {
+    say("ngx_focus_check: step splice: two game lists recorded in parallel, ours spliced between them at submission%s",
+        opt.control ? ", control: ours ahead of the list that leaves the state it assumes" : "");
+    if (!make_scene()) return verdict("splice", false);
+    Scene& sc = scene;
+    const D3D12_RESOURCE_STATES srv = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    simqvfr::mv12::StateBook book;  // (the queue's book: what each submitted list's barriers left)
+    Recorder setup;
+    if (!setup.make() || !setup.begin()) return verdict("splice", false);
+    transition(setup.list.Get(), sc.colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+               D3D12_RESOURCE_STATE_RENDER_TARGET, srv);
+    setup.list->Close();
+    if (!wait_for(submit(setup.list.Get()))) return verdict("splice", false);
+    {
+        std::map<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES> end;
+        end[{sc.colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES}] = srv;
+        end[{sc.outputRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES}] = kRead;  // (as made)
+        book.apply(end);
+    }
+    bool ok = true;
+    for (int round = 0; round < 3 && ok; ++round) {
+        Recorder a, b, mine;
+        ok = a.make() && b.make() && mine.make() && a.begin() && b.begin() && mine.begin();
+        if (!ok) break;
+        std::map<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES> endA;
+        std::thread ta([&] {  // A: the scene (SHADER_RESOURCE -> RENDER_TARGET, drawn, left there)
+            transition(a.list.Get(), sc.colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, srv,
+                       D3D12_RESOURCE_STATE_RENDER_TARGET);
+            game_draw(a.list.Get(), round);
+            endA[{sc.colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES}] = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            a.list->Close();
+        });
+        std::thread tb([&] {  // B: the trigger's list (the game's copy out, then back to SHADER_RESOURCE for post)
+            game_copy_inputs(b.list.Get(), 0);
+            transition(b.list.Get(), sc.colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                       D3D12_RESOURCE_STATE_RENDER_TARGET, srv);
+            b.list->Close();
+        });
+        ta.join();
+        tb.join();
+        // At "submission": the book with A applied gives the room's state at B's start; ours copies focus view 0 out
+        // of slice 1 and hands it back into the output room's slice 1, each from the book's state and back.
+        simqvfr::mv12::StateBook atB = book;
+        atB.apply(endA);
+        uint32_t colourState = 0, outputState = 0;
+        ok = atB.get(sc.colourRoom.Get(), 1, colourState) && atB.get(sc.outputRoom.Get(), 1, outputState);
+        if (!ok) break;
+        ID3D12GraphicsCommandList* l = mine.list.Get();
+        const D3D12_BOX box{0, 0, 0, kFocusW, kFocusH, 1};
+        transition(l, sc.colourRoom.Get(), 1, static_cast<D3D12_RESOURCE_STATES>(colourState),
+                   D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(l, sc.colour[0].Get(), 0, kRead, D3D12_RESOURCE_STATE_COPY_DEST);
+        copy_box(l, sc.colour[0].Get(), 0, 0, 0, sc.colourRoom.Get(), 1, &box);
+        transition(l, sc.colour[0].Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(l, sc.colourRoom.Get(), 1, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                   static_cast<D3D12_RESOURCE_STATES>(colourState));
+        transition(l, sc.outputRoom.Get(), 1, static_cast<D3D12_RESOURCE_STATES>(outputState),
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        copy_box(l, sc.outputRoom.Get(), 1, 0, 0, sc.colour[0].Get(), 0, &box);
+        transition(l, sc.outputRoom.Get(), 1, D3D12_RESOURCE_STATE_COPY_DEST,
+                   static_cast<D3D12_RESOURCE_STATES>(outputState));
+        transition(l, sc.colour[0].Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, kRead);
+        l->Close();
+        ID3D12CommandList* right[] = {a.list.Get(), mine.list.Get(), b.list.Get()};
+        ID3D12CommandList* wrong[] = {mine.list.Get(), a.list.Get(), b.list.Get()};
+        queue->ExecuteCommandLists(3, opt.control ? wrong : right);
+        const UINT64 v = ++fenceValue;
+        queue->Signal(fence.Get(), v);
+        ok = wait_for(v) && !removed_report("after the spliced batch");
+        book = atB;  // (B leaves the room as it found it: SHADER_RESOURCE)
+        book.apply(std::map<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES>{
+            {{sc.colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES}, srv}});
+        say("ngx_focus_check: splice round %d submitted as %s (debug errors so far %d)", round,
+            opt.control ? "[ours, A, B]" : "[A, ours, B]", dbgError.load());
+    }
+    if (opt.control) {
+        const bool caught = dbgError.load() > 0;
+        say("ngx_focus_check gate splice control: ours_before_A=1 debug_errors=%d -> %s", dbgError.load(),
+            caught ? "FAIL as it must" : "CHECK (the debug layer did not report the wrong order)");
+        return caught ? 0 : 1;
+    }
+    return verdict("splice", ok);
+}
+
 int step_copies() {
     say("ngx_focus_check: step copies: rooms, copy-outs, hand-backs (no NGX), pattern %s, %d frames%s",
         opt.pattern == "strict" ? "strict (at the game's output copy)" : "stage3 (after the game's evaluation)",
@@ -962,6 +1056,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     int r = 2;
     if (opt.step == "copies")
         r = step_copies();
+    else if (opt.step == "splice")
+        r = step_splice();
     else if (opt.step == "ngx-min")
         r = step_ngx_min();
     else if (opt.step == "ngx-ace")

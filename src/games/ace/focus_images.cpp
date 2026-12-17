@@ -335,7 +335,8 @@ struct StrictDlss {
         unsigned w = 0, h = 0;                           // the size of `feature` (or `pending`)
         uint64_t retryAfter = 0, retryLife = 0;          // a refused creation: not again before (or a new lifetime)
         bool reset = true, said = false;
-        ComPtr<ID3D12Resource> exposure;  // ours, 1x1: ACE's exposure copied each frame
+        ComPtr<ID3D12Resource> exposure;  // ours, 1x1: ACE's exposure copied after each of its evaluations
+        uint32_t exposureCopies = 0;      // ... copies recorded (ours reads the one a frame before: 2 needed)
     } eyes[2];
     std::vector<simqvfr::focus_ngx::Feature*> old;  // replaced: released 64 of ACE's evaluations later
     std::vector<uint64_t> oldDue;
@@ -392,8 +393,9 @@ simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h
     return f;
 }
 
-// ACE's exposure for our evaluation: copied into our 1x1 where this list's barriers say its state; null (decline) when
-// they don't name it (its state is never assumed).
+// ACE's exposure: copied into our 1x1 on ACE's list right after its evaluation (the observer), where this list's
+// barriers say its state; null (none copied) when they don't name it (its state is never assumed). Our evaluation runs
+// in a list of the core's submitted before ACE's: it reads the copy of the frame before (exposure adapts over seconds).
 ID3D12Resource* strict_exposure(ID3D12GraphicsCommandList* l, StrictDlss::Eye& me, ID3D12Resource* ace_tex,
                                 const char*& why) {
     int32_t st = 0;
@@ -459,6 +461,17 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
     in.motionScale[0] = e.motionScale[0];
     in.motionScale[1] = e.motionScale[1];
     const int32_t armed = mv.table->focus_aa_after_upscaler(&in);
+    if (e.exposure) {  // (the copy our evaluation reads a frame later)
+        std::lock_guard<std::mutex> hold(sd.lock);
+        const char* why = "";
+        if (strict_exposure(l, sd.eyes[eye], e.exposure, why)) {
+            ++sd.eyes[eye].exposureCopies;
+        } else {
+            static std::atomic<int> noCopy{0};
+            if (noCopy.fetch_add(1) < 4)
+                simqvfr::logf("ace multiview: focus dlss: eye %d: ACE's exposure not copied: %s", eye, why);
+        }
+    }
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 2)
         simqvfr::logf("ace multiview: focus dlss: after ACE's DLSS evaluation of eye %d: the core's focus aa %s", eye,
@@ -483,7 +496,11 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                    : "after ACE's NGX evaluation returned (Streamline's own wrapper not visible to us)");
     if (inside) return strict_decline("inside ACE's NGX evaluation", in->eye), 0;
     // ACE's settings only from its evaluation of this eye in this same list and NGX lifetime (this frame's)
-    if (e.list != in->list || e.lifetime != simqvfr::focus_ngx::lifetime())
+    // (the game's list the trigger was seen on: the core may record this on a list of its own before that one)
+    const void* gameList = in->size >= offsetof(SqvfrFocusUpscale, gameList) + sizeof(in->gameList) && in->gameList
+                               ? in->gameList
+                               : in->list;
+    if (e.list != gameList || e.lifetime != simqvfr::focus_ngx::lifetime())
         return strict_decline("ACE's evaluation of this eye isn't in this list (or before an NGX shutdown)", in->eye),
                0;
     if (std::fabs(e.motionScale[0] - 1.0f) > 1e-4f || std::fabs(e.motionScale[1] - 1.0f) > 1e-4f)
@@ -549,7 +566,14 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
         return strict_decline("our feature's creation hasn't completed yet", in->eye), 0;
     const char* why = "";
     ID3D12Resource* exposure = nullptr;
-    if (e.exposure && !(exposure = strict_exposure(l, me, e.exposure, why))) return strict_decline(why, in->eye), 0;
+    if (e.exposure) {
+        if (!me.exposure || me.exposureCopies < 2)
+            return strict_decline("ACE's exposure not copied in two frames yet (ours reads the frame before's copy)",
+                                  in->eye),
+                   0;
+        exposure = me.exposure.Get();
+    }
+    (void)why;
     {  // The core's jitter (measured from ACE's projections) against what ACE told NGX for this frame: ACE draws
         // drawnX of its x jitter (its single-pass stereo), all of y. A disagreement is logged, never corrected here.
         const float ours[2] = {in->density[0] > 0 ? in->jitter[0] / in->density[0] : 0.0f,

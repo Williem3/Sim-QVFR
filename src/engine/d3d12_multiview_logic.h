@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <map>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1060,6 +1061,30 @@ inline FocusPlace focus_place(const Geometry& g, int e) {
     p.h = g.focusH;
     return p;
 }
+
+// Submit-time states (focus_aa's spliced work, d3d12_multiview.cpp aa_splice): a queue's book of the states its
+// submitted lists' explicit barriers left, in submission order. A list's end states (its last barrier per subresource;
+// UINT32_MAX: all of them) applied in order give each subresource's state at the start of the next list on that
+// queue, exactly: an explicit barrier's state survives ExecuteCommandLists on a texture (rooms are; a promoted state
+// decays back to the COMMON it came from, so it leaves the book right).
+struct StateBook {
+    using Key = std::pair<const void*, uint32_t>;
+    std::map<Key, uint32_t> s;
+    template <typename Map>
+    void apply(const Map& end) {  // (end: key (resource, subresource) -> state, as ListState::states)
+        for (const auto& [key, state] : end) {
+            const void* r = key.first;
+            if (key.second == UINT32_MAX) s.erase(s.lower_bound({r, 0}), s.upper_bound({r, UINT32_MAX}));
+            s[{r, static_cast<uint32_t>(key.second)}] = static_cast<uint32_t>(state);
+        }
+    }
+    bool get(const void* r, uint32_t sub, uint32_t& out) const {
+        if (const auto it = s.find({r, sub}); it != s.end()) return out = it->second, true;
+        if (const auto all = s.find({r, UINT32_MAX}); all != s.end()) return out = all->second, true;
+        return false;
+    }
+    void forget(const void* r) { s.erase(s.lower_bound({r, 0}), s.upper_bound({r, UINT32_MAX})); }
+};
 
 // A room texture's state carried from a list closed before (not moved by the list we record into) is exact only when
 // D3D12 keeps it across ExecuteCommandLists and that list runs before ours: it was set by an explicit barrier (a

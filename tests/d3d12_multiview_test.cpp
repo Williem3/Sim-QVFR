@@ -1024,6 +1024,42 @@ void focus_aa_logic_checks() {
 // The vectors' pass on WARP: RG16F in, x scale + shift, RG16F out, every texel as the formula says.
 // A carried state is exact only as D3D12 keeps it: set by an explicit barrier, a texture without simultaneous access,
 // its list submitted already, on the queue the list we record into runs on (d3d12_multiview_logic.h).
+// The submit-time state book (aa_splice): each submitted list's explicit end states applied in order give a
+// subresource's state at the next list's start; an all-subresources barrier replaces every earlier entry.
+void state_book_checks() {
+    int room = 0, other = 0;
+    mv::StateBook book;
+    std::map<std::pair<const void*, uint32_t>, uint32_t> a, b, c;
+    a[{&room, UINT32_MAX}] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;  // (list A: the whole room)
+    b[{&room, 1}] = D3D12_RESOURCE_STATE_COPY_SOURCE;                     // (list B: slice 1 only)
+    c[{&room, UINT32_MAX}] = D3D12_RESOURCE_STATE_RENDER_TARGET;          // (list C: the whole room again)
+    uint32_t st = 0;
+    book.apply(a);
+    const bool afterA = book.get(&room, 1, st) && st == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    book.apply(b);
+    uint32_t s0 = 0, s1 = 0;
+    const bool afterB = book.get(&room, 0, s0) && s0 == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
+                        book.get(&room, 1, s1) && s1 == D3D12_RESOURCE_STATE_COPY_SOURCE;
+    book.apply(c);
+    const bool afterC = book.get(&room, 1, st) && st == D3D12_RESOURCE_STATE_RENDER_TARGET;
+    const bool unknown = !book.get(&other, 0, st);
+    book.forget(&room);
+    const bool forgot = !book.get(&room, 0, st);
+    // the control: B's state taken without C applied (ours put before C) is not C's
+    mv::StateBook early;
+    early.apply(a), early.apply(b);
+    const bool controlDiffers = early.get(&room, 1, st) && st != D3D12_RESOURCE_STATE_RENDER_TARGET;
+    const bool pass = afterA && afterB && afterC && unknown && forgot;
+    std::printf("d3d12 multiview gate state book: after_a=%d after_b=%d after_c=%d unknown=%d forgot=%d -> %s\n",
+                afterA ? 1 : 0, afterB ? 1 : 0, afterC ? 1 : 0, unknown ? 1 : 0, forgot ? 1 : 0,
+                pass ? "PASS" : "CHECK (see the FAIL line)");
+    std::printf("d3d12 multiview gate state book control: the state before list C applied differs=%d -> %s\n",
+                controlDiffers ? 1 : 0, controlDiffers ? "FAIL as it must" : "CHECK (no difference)");
+    check(pass && controlDiffers,
+          "state book: end states applied in submission order, all-subresources barriers "
+          "replace per-subresource ones, a resource forgotten when its room goes");
+}
+
 void carried_state_checks() {
     int q1 = 0, q2 = 0;
     mv::CarriedRecord exact;
@@ -5689,6 +5725,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     focus_aa_mv_checks();
     focus_aa_strict_checks();
     carried_state_checks();
+    state_book_checks();
     focus_aa_jitter_checks();
     focus_aa_offset_jitter_checks();
     focus_aa_pick_checks();

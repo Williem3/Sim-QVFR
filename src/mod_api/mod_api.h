@@ -610,6 +610,10 @@ typedef struct SqvfrFocusUpscale {
     float density[2]; /* focus pixels per eye pixel */
     float jitter[2];  /* the eye's projection jitter x density (focus pixels) */
     int32_t reset;    /* 1: no history this frame */
+    /* Appended to ABI 1 (2026-12-17): the game's list the trigger was seen on (identity only). The core may record
+     * the work on a list of its own submitted right before that one (`list` then differs): match the game's own
+     * calls of that frame against this. */
+    void* gameList;
 } SqvfrFocusUpscale;
 /* 1: `output` upscaled; 0: FSR does this one. */
 typedef int32_t (*SqvfrFocusUpscaleFn)(void* context, const SqvfrFocusUpscale* in);
