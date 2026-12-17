@@ -235,6 +235,10 @@ struct FocusUpscale {
 };
 using FocusUpscaleFn = bool (*)(void* context, const FocusUpscale& in);
 void set_focus_upscaler(FocusUpscaleFn fn, void* context);
+// The state `list`'s own barriers (as recorded so far) left `resource`'s subresource in (an all-subresources barrier's
+// too): false when none of them named it (never a state carried from another list). Needs stage post's tracking.
+bool list_state(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, uint32_t subresource,
+                D3D12_RESOURCE_STATES& out);
 struct FocusAaInputs {
     ID3D12GraphicsCommandList* list = nullptr;
     int eye = 0;

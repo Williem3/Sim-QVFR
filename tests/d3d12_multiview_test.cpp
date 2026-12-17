@@ -1022,6 +1022,33 @@ void focus_aa_logic_checks() {
 }
 
 // The vectors' pass on WARP: RG16F in, x scale + shift, RG16F out, every texel as the formula says.
+// focus_aa with the mod's upscaler asked for: the strict refusals and who anti-aliased (d3d12_multiview_logic.h).
+void focus_aa_strict_checks() {
+    const int fromList[3] = {1, 1, 1}, carried[3] = {1, 2, 1}, unknown[3] = {1, 1, 0};
+    const bool plainOk = !mv::focus_aa_strict_refusal(false, carried, false);
+    const bool unknownRefused = mv::focus_aa_strict_refusal(false, unknown, true) != nullptr &&
+                                mv::focus_aa_strict_refusal(true, unknown, true) != nullptr;
+    const bool carriedRefused = mv::focus_aa_strict_refusal(true, carried, true) != nullptr;
+    const bool pendingRefused = mv::focus_aa_strict_refusal(true, fromList, false) != nullptr;
+    const bool exactOk = !mv::focus_aa_strict_refusal(true, fromList, true);
+    const bool by = mv::focus_aa_by(true, true, true, false) == mv::kAaByMod &&
+                    mv::focus_aa_by(true, true, false, true) == mv::kAaByFsr &&    // declined: FSR
+                    mv::focus_aa_by(true, true, false, false) == mv::kAaByNone &&  // declined, FSR failed
+                    mv::focus_aa_by(false, true, true, true) == mv::kAaByFsr &&    // no flag: never the mod's
+                    mv::focus_aa_by(true, false, false, true) == mv::kAaByFsr;     // none set: FSR
+    const bool pass = plainOk && unknownRefused && carriedRefused && pendingRefused && exactOk && by;
+    std::printf(
+        "d3d12 multiview gate focus aa strict: carried_without_flag_ok=%d unknown_refused=%d "
+        "carried_refused=%d pending_refused=%d exact_ok=%d outcomes_ok=%d -> %s\n",
+        plainOk ? 1 : 0, unknownRefused ? 1 : 0, carriedRefused ? 1 : 0, pendingRefused ? 1 : 0, exactOk ? 1 : 0,
+        by ? 1 : 0, pass ? "PASS" : "CHECK (see the FAIL line)");
+    std::printf("d3d12 multiview gate focus aa strict control: a carried state with the flag, refused=%d -> %s\n",
+                carriedRefused ? 1 : 0, carriedRefused ? "FAIL as it must" : "CHECK (taken)");
+    check(pass,
+          "focus aa strict: with the mod's upscaler asked for, a carried state and a waiting hand-back refused, "
+          "a state never known always; declined: FSR, FSR failing too: none; no flag: FSR as before");
+}
+
 void focus_aa_mv_checks() {
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> warp;
@@ -5556,6 +5583,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     doubling_logic_checks();
     focus_aa_logic_checks();
     focus_aa_mv_checks();
+    focus_aa_strict_checks();
     focus_aa_jitter_checks();
     focus_aa_pick_checks();
     fsr_smoke_checks();

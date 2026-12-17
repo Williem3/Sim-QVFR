@@ -19,8 +19,11 @@
 //                 driver 2101): replay (ours on a list of our own after the game's, plain textures, features made
 //                 ahead), stage3 (as built: inside the game's evaluation, slice-1 copy-outs and hand-backs; --pending:
 //                 each hand-back in the next frame's list), strict (the design: at the game's output copy into its
-//                 room, features made ahead, exact states, the hand-back in the same list). Not emulated: Streamline
-//                 around ACE's NGX calls, and the multi-view hooks our calls go through when not under the core's Own.
+//                 room, exact states, the hand-back in the same list, our feature made mid-frame on a list of its own
+//                 and used only once that list completed, declined until then). `copies --pattern strict` runs the
+//                 strict site's copies without NGX; --control gives either pattern one wrong "before" state. Not
+//                 emulated: Streamline around ACE's NGX calls, and the multi-view hooks our calls go through when not
+//                 under the core's Own.
 //   ngx-shutdown  ngx-ace, then NGX shut down with our features alive (dropped, not released, as focus_ngx does), NGX
 //                 started again, every feature made again, more frames. --inflight: shut down with a frame on the GPU.
 //   ngx-detour    NGX's D3D12 exports detoured with MinHook (focus_ngx's set) while another thread evaluates.
@@ -598,6 +601,25 @@ bool record_ours_replay(ID3D12GraphicsCommandList* l, int frame) {
 
 bool pendingHand[2] = {};  // --pending: a hand-back of the frame before, recorded in this frame's list
 
+// strict: our feature made mid-frame on a list of our own (its own submission), used only once that list has completed
+// (the fence checked on the CPU, as focus_images.cpp's strict_make); until then that focus view is declined (FSR's).
+UINT64 readyAt[2] = {};
+bool strict_ready(int eye) {
+    if (ours[eye].handle) return fence->GetCompletedValue() >= readyAt[eye];
+    static Recorder mk[2];  // (lists of our own: the game's list given stays free of our creation)
+    static bool made[2] = {};
+    Recorder& r = mk[eye];
+    if (!made[eye]) made[eye] = r.make();
+    if (!made[eye] || !r.begin() || !make_feature(r.list.Get(), kFocusW, kFocusH, ours[eye], "our focus (strict)"))
+        return false;
+    if (FAILED(r.list->Close())) return false;
+    readyAt[eye] = r.last = submit(r.list.Get());
+    say("ngx_focus_check: strict: eye %d's feature submitted on its own list (fence %llu): declined until it completes",
+        eye, static_cast<unsigned long long>(readyAt[eye]));
+    return false;
+}
+std::atomic<int> declined{0};
+
 // One frame on one list, as ACE records it: its draws, then per eye its inputs copied, its evaluation, its output into
 // the room. Ours: stage3 (the multi-view route's stage 3 as built: inside ACE's evaluation, the feature made on ACE's
 // list the first frame unless --precreate, copied out of slice 1, handed back; --pending: in the next frame's list);
@@ -622,14 +644,19 @@ bool record_frame(ID3D12GraphicsCommandList* l, int frame, bool ngx, bool contro
         }
         // stage3 (focus_images.cpp): everything here runs in focus_ngx's after-evaluation callback, on ACE's list
         const bool mine = !ngx || (opt.ours && (stage3 || strict));
-        if (mine && (stage3 || !ngx)) {
-            focus_copy(l, eye, control && frame == 0 && eye == 0);
+        const bool wrong = control && frame == 0 && eye == 0;  // (the control: one wrong "before" state)
+        if (mine && !strict) {
+            focus_copy(l, eye, wrong);
             if (ngx && !our_evaluation(l, eye, frame)) return false;
         }
         game_output_to_room(l, eye);
-        if (mine && strict && ngx) {  // the core's focus_aa site: the room's state known, the hand-back now
-            focus_copy(l, eye, false);
-            if (!our_evaluation(l, eye, frame)) return false;
+        if (mine && strict) {  // the core's focus_aa site: the room's state known, the hand-back now
+            if (ngx && !strict_ready(eye)) {
+                ++declined;
+                continue;  // (FSR's that frame in the product)
+            }
+            focus_copy(l, eye, wrong);
+            if (ngx && !our_evaluation(l, eye, frame)) return false;
         }
         if (!mine) continue;
         if (!ngx)  // (the copies step: our copy of the colour handed back, from its resting state)
@@ -768,8 +795,9 @@ int verdict(const char* step, bool ran, const char* extra = "") {
 }
 
 int step_copies() {
-    say("ngx_focus_check: step copies: rooms, copy-outs, hand-backs (no NGX), %d frames%s", opt.frames,
-        opt.control ? ", control: one wrong 'before' state" : "");
+    say("ngx_focus_check: step copies: rooms, copy-outs, hand-backs (no NGX), pattern %s, %d frames%s",
+        opt.pattern == "strict" ? "strict (at the game's output copy)" : "stage3 (after the game's evaluation)",
+        opt.frames, opt.control ? ", control: one wrong 'before' state" : "");
     if (!make_scene()) return verdict("copies", false);
     const bool ran = run_frames(0, opt.frames, false, opt.control) && idle();
     if (opt.control) {
@@ -811,7 +839,7 @@ int step_ngx_ace(bool shutdown) {
     const char* name = shutdown ? "ngx-shutdown" : "ngx-ace";
     if (opt.pattern != "stage3" && opt.pattern != "strict" && opt.pattern != "replay")
         return say("ngx_focus_check: unknown --pattern %s (replay, stage3, strict)", opt.pattern.c_str()), 2;
-    if (opt.pattern != "stage3") opt.precreate = true;  // (replay and strict make ours ahead, on a list of our own)
+    if (opt.pattern == "replay") opt.precreate = true;  // (the replay makes ours ahead; strict mid-frame, its own list)
     say("ngx_focus_check: pattern %s%s", opt.pattern.c_str(), opt.pending ? ", pending hand-backs" : "");
     say("ngx_focus_check: step %s: two game features + %s, %d frames, %d recording thread(s)%s", name,
         !opt.ours       ? "none of ours (--no-ours)"
@@ -821,7 +849,7 @@ int step_ngx_ace(bool shutdown) {
         shutdown ? (opt.inflight ? ", shut down with a frame in flight" : ", shut down idle") : "");
     if (opt.warp) return say("ngx_focus_check: NGX needs the NVIDIA GPU (no --warp)"), 1;
     if (!make_scene() || !ngx_start() || !make_game_features(opt.ours && opt.precreate)) return verdict(name, false);
-    bool ok = run_frames(0, opt.frames, true, false);
+    bool ok = run_frames(0, opt.frames, true, opt.control);
     if (ok && shutdown) {
         UINT64 last = 0;
         ok = run_frames(opt.frames, 2, true, false, &last);
@@ -841,6 +869,15 @@ int step_ngx_ace(bool shutdown) {
     for (Feature& f : ours) release_feature(f);
     for (Feature& f : game) release_feature(f);
     NVSDK_NGX_D3D12_Shutdown1(device.Get());
+    if (opt.pattern == "strict")
+        say("ngx_focus_check: strict: %d focus view(s) declined while our creation ran", declined.load());
+    if (opt.control) {
+        const bool caught = dbgError.load() > 0;
+        say("ngx_focus_check gate %s control: pattern=%s wrong_state_barrier=1 debug_errors=%d -> %s", name,
+            opt.pattern.c_str(), dbgError.load(),
+            caught ? "FAIL as it must" : "CHECK (the debug layer did not report the wrong state)");
+        return caught ? 0 : 1;
+    }
     return verdict(name, ok);
 }
 

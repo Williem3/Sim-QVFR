@@ -16,6 +16,8 @@ namespace simqvfr::focus_ngx {
 // One of the game's DLSS evaluations, as its parameter bag held it.
 struct EyeEval {
     uint64_t sequence = 0;  // evaluations seen before this one (0: none kept)
+    const void* list = nullptr;  // (identity only) the command list it was recorded on
+    uint64_t lifetime = 0;       // NGX's lifetime it was recorded in (lifetime())
     ID3D12Resource *color = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr, *exposure = nullptr;
     ID3D12Resource *transparency = nullptr, *bias = nullptr;
     std::string colorName, depthName, motionName, outputName, exposureName, biasName;
@@ -47,6 +49,8 @@ bool forbidden();
 // game's own load gets the same module and its feature creation is seen (its create flags, presets).
 void preload();
 bool installed();
+// This thread is inside one of the game's NGX evaluations (between its call into NGX's export and its return).
+bool inside_evaluation();
 // NGX render presets by number (0: the game's own): `eye` for the game's own feature (its eyes, the periphery), set at its
 // creation in place of the game's; `focus` for our focus features. While running, the eyes' preset waits for the game's
 // next feature, unless set_options' remakeEyes: the eyes' feature is then replaced at its next evaluation by one of ours

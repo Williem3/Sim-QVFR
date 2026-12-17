@@ -211,6 +211,7 @@ enum Said {
     kSayFocusAaReset,
     kSayFocusAaProj,
     kSayFocusAaJitter,
+    kSayFocusAaDecline,  // the mod's upscaler declined (FSR that frame): a budget apart from refusals
     kSayFocusAaPass,
     kSayFocusAaCut,
     kSayFocusAaNotRun
@@ -9647,11 +9648,12 @@ struct FocusAa {
         uint32_t w = 0, h = 0;
         FocusAaHistory history;
         bool said = false;
+        bool saidMod = false;  // the first focus view done by the mod's upscaler logged (even after an FSR line)
     } eyes[2];
     uint64_t slot = 0;  // the ring's next pair
     // The last second's tally (one line a second while it runs).
     ULONGLONG secondStart = 0;
-    uint64_t done[2] = {}, resets[kAaResets] = {}, notDone = 0;
+    uint64_t byMod[2] = {}, byFsr[2] = {}, notDone[2] = {}, resets[kAaResets] = {};
 };
 FocusAa aa;
 constexpr UINT kAaRing = 32;
@@ -9770,27 +9772,36 @@ void aa_tally_log() {  // (under aa.lock) one line a second while it runs
     const ULONGLONG now = GetTickCount64();
     if (!aa.secondStart) aa.secondStart = now;
     if (now - aa.secondStart < 1000) return;
-    if (aa.done[0] + aa.done[1] + aa.notDone)
+    if (aa.byMod[0] + aa.byMod[1] + aa.byFsr[0] + aa.byFsr[1] + aa.notDone[0] + aa.notDone[1])
         logf(
-            "d3d12 multiview: focus aa: last second %llu + %llu focus views anti-aliased (left, right), %llu not; "
-            "history resets: %llu first frame, %llu size, %llu density, %llu box jump, %llu the game's",
-            static_cast<unsigned long long>(aa.done[0]), static_cast<unsigned long long>(aa.done[1]),
-            static_cast<unsigned long long>(aa.notDone), static_cast<unsigned long long>(aa.resets[kAaFirst]),
-            static_cast<unsigned long long>(aa.resets[kAaSize]), static_cast<unsigned long long>(aa.resets[kAaDensity]),
-            static_cast<unsigned long long>(aa.resets[kAaJump]), static_cast<unsigned long long>(aa.resets[kAaGame]));
+            "d3d12 multiview: focus aa: last second, left: by the mod's upscaler %llu / by FSR %llu / not %llu; right: "
+            "by the mod's upscaler %llu / by FSR %llu / not %llu; history resets: %llu first frame, %llu size, %llu "
+            "density, %llu box jump, %llu the game's",
+            static_cast<unsigned long long>(aa.byMod[0]), static_cast<unsigned long long>(aa.byFsr[0]),
+            static_cast<unsigned long long>(aa.notDone[0]), static_cast<unsigned long long>(aa.byMod[1]),
+            static_cast<unsigned long long>(aa.byFsr[1]), static_cast<unsigned long long>(aa.notDone[1]),
+            static_cast<unsigned long long>(aa.resets[kAaFirst]), static_cast<unsigned long long>(aa.resets[kAaSize]),
+            static_cast<unsigned long long>(aa.resets[kAaDensity]), static_cast<unsigned long long>(aa.resets[kAaJump]),
+            static_cast<unsigned long long>(aa.resets[kAaGame]));
     aa.secondStart = now;
-    aa.done[0] = aa.done[1] = aa.notDone = 0;
+    for (int e = 0; e < 2; ++e) aa.byMod[e] = aa.byFsr[e] = aa.notDone[e] = 0;
     std::fill(std::begin(aa.resets), std::end(aa.resets), 0);
 }
 
 int aa_refuse(const char* why, int eye) {  // (under aa.lock)
-    ++aa.notDone;
+    ++aa.notDone[eye & 1];
     if (say(kSayFocusAa, 12))
         logf("d3d12 multiview: focus aa: focus view %d not anti-aliased: %s (the game's own output stays)", eye, why);
     aa_tally_log();
     return 0;
 }
 }  // namespace
+
+bool list_state(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, uint32_t subresource,
+                D3D12_RESOURCE_STATES& out) {
+    if (!list || !resource || !(opts.stages & kStagePost)) return false;
+    return state_in_list(state_of(list), resource, subresource, out);
+}
 
 void set_focus_upscaler(FocusUpscaleFn fn, void* context) {
     std::lock_guard<std::mutex> lock(aa.lock);
@@ -9832,10 +9843,12 @@ int focus_aa(const FocusAaInputs& in) {
             std::snprintf(t, sizeof(t), "%s has no focus views the core can find", kInput[i]);
             return aa_refuse(t, in.eye);
         }
-        if (!src[i].stateFrom) return aa_refuse("a room texture's state not known in this list", in.eye);
-        if (strict && src[i].stateFrom != 1)
-            return aa_refuse("a room texture's state only carried from a closed list (exact states only)", in.eye);
     }
+    // (d3d12_multiview_logic.h: a state never known refused; with the strict flag, a carried one and a hand-back
+    // that would wait for a later list too)
+    const int stateFrom[3] = {src[0].stateFrom, src[1].stateFrom, src[2].stateFrom};
+    if (const char* why = focus_aa_strict_refusal(strict, stateFrom, room_of(in.gameOutput)))
+        return aa_refuse(why, in.eye);
     FocusAa::Eye& me = aa.eyes[in.eye];
     const uint32_t w = src[0].rect[in.eye][2], h = src[0].rect[in.eye][3];
     if (!w || !h) return aa_refuse("an empty focus view", in.eye);
@@ -9855,7 +9868,7 @@ int focus_aa(const FocusAaInputs& in) {
         me.w = w, me.h = h;
         std::memcpy(me.formats, formats, sizeof(formats));
         me.history = {};
-        me.said = false;
+        me.said = me.saidMod = false;
     }
     // FSR's context: made when FSR runs (with the mod's upscaler, only as its fallback).
     unsigned fsrResult = 0;
@@ -9872,12 +9885,6 @@ int focus_aa(const FocusAaInputs& in) {
         std::snprintf(t, sizeof(t), "FSR refused a %ux%u context (result 0x%08x)", w, h, fsrResult);
         return aa_refuse(t, in.eye);
     }
-    // Exact states only: a hand-back must go into a room texture now, never wait for a later list.
-    if (strict && !room_of(in.gameOutput))
-        return aa_refuse(
-            "the game's output isn't a room texture (its hand-back would wait for a later list: exact "
-            "states only)",
-            in.eye);
     // The history: kept, reprojected by the box's move, or reset (and why).
     const FocusPlace place = focus_place(g, in.eye);
     float shift[2];
@@ -9896,6 +9903,7 @@ int focus_aa(const FocusAaInputs& in) {
     const float scale[2] = {(in.motionScale[0] ? in.motionScale[0] : 1.0f) * density[0],
                             (in.motionScale[1] ? in.motionScale[1] : 1.0f) * density[1]};
     bool upscaled = false;  // by the mod's upscaler (else FSR)
+    bool asked = false;     // the mod's upscaler was asked
     {
         Own own;
         ID3D12GraphicsCommandList* l = in.list;
@@ -9960,6 +9968,7 @@ int focus_aa(const FocusAaInputs& in) {
             u.density[0] = density[0], u.density[1] = density[1];
             u.jitter[0] = e.jitterX, u.jitter[1] = e.jitterY;
             u.reset = e.reset;
+            asked = true;
             upscaled = upscaler(upscalerContext, u);
         }
         bool evaluated = upscaled;
@@ -9990,7 +9999,15 @@ int focus_aa(const FocusAaInputs& in) {
                                     in.gameOutputState);
     if (!handed) return aa_refuse("not handed back (the core's line above says why)", in.eye);
     bump(kFocusAa);
-    ++aa.done[in.eye];
+    const FocusAaBy by = focus_aa_by(strict, asked, upscaled, !upscaled);
+    ++(by == kAaByMod ? aa.byMod : aa.byFsr)[in.eye];
+    if (by == kAaByMod && !me.saidMod) {  // (also after an FSR line: the first frame the mod's upscaler did)
+        me.saidMod = true;
+        logf(
+            "d3d12 multiview: focus aa: focus view %d done by the mod's upscaler for the first time (%ux%u, density "
+            "%.2f x %.2f, exact states, handed back into slice 1 now)",
+            in.eye, w, h, density[0], density[1]);
+    }
     if (!me.said) {
         me.said = true;
         logf(
@@ -10007,7 +10024,7 @@ int focus_aa(const FocusAaInputs& in) {
                         : "pending: read in place of the game's output by its next pass made again on slice 1",
             strict ? "; exact states only (the mod's upscaler asked for)" : "");
     }
-    if (strict && upscaler && !upscaled && say(kSayFocusAa, 12))
+    if (asked && !upscaled && say(kSayFocusAaDecline, 12))
         logf(
             "d3d12 multiview: focus aa: focus view %d: the mod's upscaler declined (its line says why): FSR this frame",
             in.eye);

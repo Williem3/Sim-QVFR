@@ -3307,13 +3307,65 @@ void d3d12_multiview_append() {
     const auto upscale = [](void*, const SqvfrFocusUpscale*) -> int32_t { return 0; };
     check(t->set_focus_upscaler &&
               offsetof(SqvfrD3D12MultiView, set_focus_upscaler) + sizeof(t->set_focus_upscaler) ==
-                  sizeof(SqvfrD3D12MultiView) &&
+                  offsetof(SqvfrD3D12MultiView, list_state) &&
               offsetof(SqvfrD3D12MultiView, set_focus_upscaler) + sizeof(preUpscalerCore->set_focus_upscaler) >
                   preUpscalerCore->size &&
               withUp.focusAaFlags == (SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_MOD_UPSCALER) && upCut.focusAaFlags == 0 &&
               t->set_focus_upscaler(upscale, nullptr) == 1 && t->set_focus_upscaler(nullptr, nullptr) == 1,
-          "d3d12_multiview: set_focus_upscaler appended after focus_aa (the table's end); a core's table before it "
-          "doesn't reach it (FSR as before); the start flag kept, none from a start cut before focusAa");
+          "d3d12_multiview: set_focus_upscaler appended after focus_aa; a core's table before it doesn't reach it "
+          "(FSR as before); the start flag kept, none from a start cut before focusAa");
+    // The mod's upscaler as the core calls it (mv12_upscale): the core's FocusUpscale marshalled into the ABI's struct
+    // (its size set), 1 the only answer taken as done (0 and anything else: FSR), none set: FSR.
+    struct Seen {
+        SqvfrFocusUpscale in{};
+        int calls = 0;
+        int32_t answer = 1;
+    } seen;
+    const auto fake = [](void* context, const SqvfrFocusUpscale* in) -> int32_t {
+        auto* s = static_cast<Seen*>(context);
+        s->in = *in;
+        ++s->calls;
+        return s->answer;
+    };
+    simqvfr::mv12::FocusUpscale u;
+    u.list = reinterpret_cast<ID3D12GraphicsCommandList*>(0x10);
+    u.eye = 1;
+    u.colour = reinterpret_cast<ID3D12Resource*>(0x20);
+    u.depth = reinterpret_cast<ID3D12Resource*>(0x30);
+    u.motion = reinterpret_cast<ID3D12Resource*>(0x40);
+    u.output = reinterpret_cast<ID3D12Resource*>(0x50);
+    u.width = 640, u.height = 480;
+    u.density[0] = 5.0f, u.density[1] = 4.5f;
+    u.jitter[0] = 0.25f, u.jitter[1] = -0.5f;
+    u.reset = true;
+    t->set_focus_upscaler(fake, &seen);
+    const bool done1 = simqvfr::mod_api::mv12_upscale(&seen, u);
+    const bool marshalled = seen.calls == 1 && seen.in.size == sizeof(SqvfrFocusUpscale) && seen.in.list == u.list &&
+                            seen.in.eye == 1 && seen.in.colour == u.colour && seen.in.depth == u.depth &&
+                            seen.in.motion == u.motion && seen.in.output == u.output && seen.in.width == 640 &&
+                            seen.in.height == 480 && seen.in.density[0] == 5.0f && seen.in.density[1] == 4.5f &&
+                            seen.in.jitter[0] == 0.25f && seen.in.jitter[1] == -0.5f && seen.in.reset == 1;
+    seen.answer = 0;
+    const bool done0 = simqvfr::mod_api::mv12_upscale(&seen, u);
+    seen.answer = 2;
+    const bool done2 = simqvfr::mod_api::mv12_upscale(&seen, u);
+    t->set_focus_upscaler(nullptr, nullptr);
+    const bool doneNone = simqvfr::mod_api::mv12_upscale(&seen, u);
+    check(done1 && marshalled && !done0 && !done2 && !doneNone && seen.calls == 3,
+          "focus upscaler: the core's view marshalled into SqvfrFocusUpscale (size set); 1 done, 0 or 2 declined "
+          "(FSR), none set: FSR without a call");
+    // list_state (appended 2026-12-17) after set_focus_upscaler, the table's new end: a core's table before it
+    // doesn't reach it (a mod then declines what needs a state); refused with nothing started or no list.
+    SqvfrD3D12MultiView beforeState = *t;
+    beforeState.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, list_state));
+    const auto* preStateCore = &beforeState;
+    int32_t st = -1;
+    check(t->list_state &&
+              offsetof(SqvfrD3D12MultiView, list_state) + sizeof(t->list_state) == sizeof(SqvfrD3D12MultiView) &&
+              offsetof(SqvfrD3D12MultiView, list_state) + sizeof(preStateCore->list_state) > preStateCore->size &&
+              t->list_state(nullptr, nullptr, 0, &st) == 0 && st == -1,
+          "d3d12_multiview: list_state appended after set_focus_upscaler (the table's end); a core's table before it "
+          "doesn't reach it; refused with no list");
     check(SQVFR_MV12_FOCUS_AA == 53 && SQVFR_MV12_FOCUS_AA_RESETS == 54 && t->count(SQVFR_MV12_FOCUS_AA) == 0 &&
               t->count(SQVFR_MV12_FOCUS_AA_RESETS) == 0,
           "d3d12_multiview: the focus AA counters appended after FOCUS_COPIES (53, 54), 0 with nothing run");

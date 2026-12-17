@@ -660,6 +660,10 @@ typedef struct SqvfrD3D12MultiView {
     /* Appended to ABI 1 (2026-12-17): the mod's upscaler for focus_aa (used only with SQVFR_FOCUS_AA_MOD_UPSCALER in
      * its start; null removes it): 1 set. Called on the game's render threads, the core's lock held. */
     int32_t (*set_focus_upscaler)(SqvfrFocusUpscaleFn fn, void* context);
+    /* Appended to ABI 1 (2026-12-17): the state `list`'s own barriers recorded so far left `resource`'s `subresource`
+     * in (an all-subresources barrier counts): 1 and *state set, 0 when none named it (never a state carried from
+     * another list). Only while stage SQVFR_MV12_STAGE_POST runs (it follows the barriers); 0 otherwise. */
+    int32_t (*list_state)(void* list, void* resource, uint32_t subresource, int32_t* state);
 } SqvfrD3D12MultiView;
 
 enum {

@@ -1075,7 +1075,7 @@ int32_t mv12_focus_aa(const SqvfrFocusAaInputs* in) {
 }
 // The mod's upscaler: the core's FocusUpscale handed over as the ABI's struct.
 static std::atomic<SqvfrFocusUpscaleFn> modUpscaler{nullptr};  // (set at start, read on render threads)
-static bool mv12_upscale(void* context, const mv12::FocusUpscale& u) {
+bool mv12_upscale(void* context, const mv12::FocusUpscale& u) {
     const SqvfrFocusUpscaleFn fn = modUpscaler.load();
     if (!fn) return false;
     SqvfrFocusUpscale in{sizeof(SqvfrFocusUpscale)};
@@ -1092,16 +1092,26 @@ static bool mv12_upscale(void* context, const mv12::FocusUpscale& u) {
         in.jitter[c] = u.jitter[c];
     }
     in.reset = u.reset ? 1 : 0;
-    try {
-        return fn(context, &in) == 1;
-    } catch (...) {
-        return false;
-    }
+    // (the mod's code, under its guard like every other callback: a fault there turns the mod off, FSR goes on)
+    return mod_call("d3d12_multiview.focus_upscaler", fn, context, static_cast<const SqvfrFocusUpscale*>(&in)) == 1;
 }
 static int32_t mv12_set_focus_upscaler(SqvfrFocusUpscaleFn fn, void* context) {
     try {
         modUpscaler.store(fn);
         mv12::set_focus_upscaler(fn ? &mv12_upscale : nullptr, context);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+static int32_t mv12_list_state(void* list, void* resource, uint32_t subresource, int32_t* state) {
+    if (!list || !resource || !state) return 0;
+    try {
+        D3D12_RESOURCE_STATES s{};
+        if (!mv12::list_state(static_cast<ID3D12GraphicsCommandList*>(list), static_cast<ID3D12Resource*>(resource),
+                              subresource, s))
+            return 0;
+        *state = static_cast<int32_t>(s);
         return 1;
     } catch (...) {
         return 0;
@@ -1147,7 +1157,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_focus_hand_back,
                                               mv12_focus_copy,
                                               mv12_focus_aa,
-                                              mv12_set_focus_upscaler};
+                                              mv12_set_focus_upscaler,
+                                              mv12_list_state};
     return &table;
 }
 

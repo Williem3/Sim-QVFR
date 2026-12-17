@@ -491,16 +491,25 @@ pass and switches them in. What each side does:
   `set_focus_upscaler(fn, context)`. Inside `focus_aa`, after the core's copies, `fn` gets a `SqvfrFocusUpscale`: the
   list, the eye, the core's colour, depth and vectors (RG16F, focus pixels, towards the frame before, the box's move in:
   scale 1) in `NON_PIXEL_SHADER_RESOURCE`, the core's output in `UNORDERED_ACCESS` (leave it so), the size, the density
-  and the eye's jitter x density. It runs under the core's own-calls scope (your D3D12 calls there pass the core's hooks
-  as they are) and its lock (one at a time, any render thread). Return 1 when `output` holds your result, 0 and FSR
-  does it. With the flag the core takes exact states only: a room texture's state only carried from a closed list, or
-  a game output that isn't a room texture (a hand-back that would wait for a later list), and the focus view isn't
-  done that frame. Make anything your upscaler needs (an NGX feature) on a list of your own, not on the list given.
-  Lines: `focus aa: the mod's upscaler set ...`, `focus aa: focus view E anti-aliased by the mod's upscaler ... exact
-  states only`, `focus aa: focus view E: the mod's upscaler declined ...: FSR this frame`, and `focus aa: focus view E
-  not anti-aliased: a room texture's state only carried from a closed list (exact states only)`. A core before it
-  doesn't reach `set_focus_upscaler` and drops the flag: FSR as before. ACE's mod: `[experiment] focus_aa_dlss=1` (with
-  `focus_aa=1`) makes its DLSS this upscaler (`ace multiview: focus dlss: ...` lines).
+  and the eye's jitter x density (measured from the game's projections). Read the struct only up to `in->size` (a
+  newer core's is longer; an older one's shorter: decline what you can't read). It runs under the core's own-calls
+  scope (your D3D12 calls there pass the core's hooks as they are) and its lock (one at a time, any render thread):
+  never call `set_focus_upscaler` from inside it (the lock is held), and keep it short. Return 1 when `output` holds
+  your result; return 0 having recorded nothing, and FSR does that focus view. The call goes through your mod's crash
+  guard like every other callback. **Ordering:** anything your upscaler needs made first (an NGX feature) goes on a
+  list of your own; the game's list given to you is submitted later, possibly on another queue, so use it only once
+  your list has completed (your fence's completed value on the CPU), and decline until then. With the flag the core
+  takes exact states only: a room texture's state only carried from a closed list, or a game output that isn't a
+  room texture (a hand-back that would wait for a later list), and the focus view isn't done that frame.
+  `list_state(list, resource, subresource, &state)` (appended 2026-12-17) answers the state the list's own barriers
+  recorded so far left a resource in (0 when none named it: never a carried state; only while stage
+  `SQVFR_MV12_STAGE_POST` runs): use it before you copy or transition a game resource the core didn't hand you. Lines:
+  `focus aa: the mod's upscaler set ...`, `focus aa: focus view E done by the mod's upscaler for the first time ...`,
+  `focus aa: focus view E: the mod's upscaler declined ...: FSR this frame`, `focus aa: last second, left: by the
+  mod's upscaler N / by FSR M / not K; right: ...`, and `focus aa: focus view E not anti-aliased: a room texture's
+  state only carried from a closed list (exact states only)`. A core before it doesn't reach `set_focus_upscaler` and
+  drops the flag: FSR as before. ACE's mod: `[experiment] focus_aa_dlss=1` (with `focus_aa=1`) makes its DLSS this
+  upscaler (`ace multiview: focus dlss: ...` lines).
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel

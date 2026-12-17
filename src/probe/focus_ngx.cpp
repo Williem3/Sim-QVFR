@@ -33,6 +33,9 @@ bool forbidden() {
 }
 bool install() { return false; }
 bool installed() { return false; }
+bool inside_evaluation() {
+    return false;
+}
 void preload() {}
 void set_presets(int, int) {}
 int focus_preset() { return 0; }
@@ -1495,7 +1498,14 @@ NVSDK_NGX_Result evaluated(ID3D12GraphicsCommandList* l, const EyeEval& e, int e
     return r;
 }
 
+thread_local int evaluateDepth = 0;  // this thread inside the game's NGX evaluation (our observer's calls included)
+struct EvaluateScope {
+    EvaluateScope() { ++evaluateDepth; }
+    ~EvaluateScope() { --evaluateDepth; }
+};
+
 NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Handle* h, const Bag* bag, void* callback) {
+    const EvaluateScope inside;
     release_old_features();
     if (bag) {
         EyeEval e;
@@ -1541,6 +1551,8 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
             e.outputBase[1] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
             const uint64_t n = evaluations.fetch_add(1);
             e.sequence = n + 1;
+            e.list = l;
+            e.lifetime = generation.load();
             // The right eye: the colour subrect starts past x 0 (one double-wide target, ACE 0.9); with separate targets per
             // eye, both at 0 (ACE 0.10: dlss_color_view0 / _view1, its per-view textures), the textures' names decide.
             const bool perView = e.colorName.find("_view1") != std::string::npos || e.outputName.find("_view1") != std::string::npos;
@@ -1747,6 +1759,9 @@ struct Feature {
 };
 
 bool installed() { return hooked.load(); }
+bool inside_evaluation() {
+    return evaluateDepth > 0;
+}
 
 std::atomic<bool> noHooks{false};
 void forbid() {
@@ -1958,11 +1973,19 @@ Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, 
                 b->Set(kPresetKeys[i], c.presets[i]);
         }
         r = createOriginal(list, NVSDK_NGX_Feature_SuperSampling, b, &f->handle);
-        (ok(r) && f->handle ? logd : logf)("focus dlss: our feature %ux%u -> %ux%u (mode %d, flags 0x%x, preset %s%d, the game's creation %s): result 0x%08x",
-             width, height, outWidth, outHeight, mode, flags, ownPreset > 0 ? "ours " : "the game's ", ownPreset > 0 ? ownPreset : static_cast<int>(c.presets[0]),
-             c.seen ? "seen" : "not seen", static_cast<unsigned>(r));
+        static std::atomic<int> refusedLogged{0};  // (a caller retrying a refused creation: the first few logged)
+        const bool created = ok(r) && f->handle;
+        if (created || refusedLogged.fetch_add(1) < 8)
+            (created ? logd : logf)(
+                "focus dlss: our feature %ux%u -> %ux%u (mode %d, flags 0x%x, preset %s%d, the game's creation %s): "
+                "result 0x%08x",
+                width, height, outWidth, outHeight, mode, flags, ownPreset > 0 ? "ours " : "the game's ",
+                ownPreset > 0 ? ownPreset : static_cast<int>(c.presets[0]), c.seen ? "seen" : "not seen",
+                static_cast<unsigned>(r));
     } else {
-        logf("focus dlss: NGX parameters not allocated (0x%08x)", static_cast<unsigned>(r));
+        static std::atomic<int> bagLogged{0};
+        if (bagLogged.fetch_add(1) < 8)
+            logf("focus dlss: NGX parameters not allocated (0x%08x)", static_cast<unsigned>(r));
     }
     life_leave();
     if (!ok(r) || !f->handle) {

@@ -1061,6 +1061,26 @@ inline FocusPlace focus_place(const Geometry& g, int e) {
     return p;
 }
 
+// focus_aa with the mod's upscaler asked for (exact states only): why a focus view is refused before any work of ours
+// (null: go on). stateFrom per input as focus_source answered it (1 this list's barriers, 2 carried, 0 not known).
+inline const char* focus_aa_strict_refusal(bool strict, const int (&stateFrom)[3], bool outputIsRoom) {
+    for (const int from : stateFrom)
+        if (!from) return "a room texture's state not known in this list";
+    if (!strict) return nullptr;
+    for (const int from : stateFrom)
+        if (from != 1) return "a room texture's state only carried from a closed list (exact states only)";
+    if (!outputIsRoom)
+        return "the game's output isn't a room texture (its hand-back would wait for a later list: exact states only)";
+    return nullptr;
+}
+// Who anti-aliased a focus view: the mod's upscaler (only asked with the strict flag and one set), else FSR when its
+// context is there, else nobody (refused).
+enum FocusAaBy : int { kAaByMod = 0, kAaByFsr, kAaByNone };
+inline FocusAaBy focus_aa_by(bool strict, bool haveUpscaler, bool upscalerDone, bool fsrDone) {
+    if (strict && haveUpscaler && upscalerDone) return kAaByMod;
+    return fsrDone ? kAaByFsr : kAaByNone;
+}
+
 // Why a focus view's history goes (FSR's reset), or kAaKeep. The box's move since the last evaluation, in focus pixels
 // (`shift`: what a still point moved, added to every motion vector: (origin now - origin then) x density).
 enum FocusAaReset : int { kAaKeep = 0, kAaFirst, kAaSize, kAaDensity, kAaJump, kAaGame, kAaResets };
