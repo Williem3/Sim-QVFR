@@ -595,7 +595,7 @@ set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src
   src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp
   src/games/ac/mod_fg_probe.cpp src/games/ac/mod_jitter.cpp src/games/ac/mod_fgen.cpp src/games/ac/mod_upscale.cpp
   src/games/ac/mod_cars.cpp src/games/ac/mod_cars_live.cpp src/games/ac/mod_look.cpp
-  src/games/ac/mod_resolve_fix.cpp)
+  src/games/ac/mod_resolve_fix.cpp src/games/ac/mod_upscale_watch.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1495,6 +1495,18 @@ target_compile_options(ac_cars_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ac_stall_test tests/ac_stall_test.cpp)
 target_include_directories(ac_stall_test PRIVATE src src/mod_api)
 target_compile_options(ac_stall_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.21, the upscaler watch and the tone-map trial's numbers (tests/ac_upscale_watch_test.cpp): a synthetic drive at
+# 200 km/h judged right, against the camera two frames old judged wrong, a 500 m jump named, a standstill's changes
+# counted, the FP16 round trip within its bound; on WARP (tests/ac_upscale_tonemap_warp_test.cpp) the map's passes: the
+# round trip from 0.001 to 60, one L for the eye and its focus view, the control with a second level.
+sim_qvfr_test(ac_upscale_watch_test tests/ac_upscale_watch_test.cpp)
+target_include_directories(ac_upscale_watch_test PRIVATE src src/mod_api)
+target_compile_options(ac_upscale_watch_test PRIVATE /W4 /permissive- /utf-8)
+sim_qvfr_test(ac_upscale_tonemap_warp_test tests/ac_upscale_tonemap_warp_test.cpp)
+target_compile_definitions(ac_upscale_tonemap_warp_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(ac_upscale_tonemap_warp_test PRIVATE src src/mod_api)
+target_compile_options(ac_upscale_tonemap_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_upscale_tonemap_warp_test PRIVATE d3d11 d3dcompiler)
 # Mod 0.9.17, the fence measure and plain QVFR's cycle (tests/ac_fence_test.cpp): the keys and phases, flips and solid
 # events on synthetic tiles with their control, the census's disassembly scan, the capture's crop; on WARP the tile pass
 # against the CPU reference with the game's state put back.
@@ -2231,7 +2243,7 @@ set(SIM_QVFR_GPU_TESTS
   # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
   ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test ac_off_skip_warp_test ac_look_off_warp_test
   ac_framegen_test ac_framegen_warp_test ac_framegen_off_warp_test ac_dlss_warp_test ac_cars_warp_test
-  ac_resolve_test upscale_service_test)
+  ac_resolve_test upscale_service_test ac_upscale_tonemap_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

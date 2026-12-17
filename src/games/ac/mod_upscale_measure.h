@@ -1123,8 +1123,27 @@ float4 PS(float4 p : SV_Position) : SV_Target {
     bool rim = x < v.y || x >= m.z - v.y || q.y < v.y || q.y >= m.z - v.y;
     return rim ? float4(0, 0, 0, 1) : float4(v.z, v.z, v.z, 1);
 })";
-        std::vector<uint8_t> cs, lv, vs, cl, fi, ti, fl, ep, mk;
-        bool ok = compile(kCs, sizeof(kCs) - 1, "CS", "cs_5_0", cs) &&
+        // 0.9.21, the tone-map trial (mod_upscale_watch_logic.h): y = x / (x + L) per channel and back, L the trial's own
+        // level (its own buffer: the clamp's may be measured again for the other eye) x v.x; before any level, v.z.
+        static const char kTone[] = R"(
+cbuffer K : register(b0) { float4 v; };  // x: L's factor, y: y's ceiling, z: L before any level
+Texture2D<float4> src : register(t0);
+StructuredBuffer<float> level : register(t1);
+float L() { return (level[1] > 0 ? max(level[0], 1e-4) : v.z) * v.x; }
+float4 Fwd(float4 p : SV_Position) : SV_Target {
+    float4 c = src.Load(int3(p.xy, 0));
+    float3 x = max(c.rgb, 0);
+    return float4(min(x / (x + L()), v.y), c.a);
+}
+float4 Inv(float4 p : SV_Position) : SV_Target {
+    float4 c = src.Load(int3(p.xy, 0));
+    float3 t = clamp(c.rgb, 0, v.y);
+    return float4(L() * t / (1 - t), c.a);
+})";
+        std::vector<uint8_t> cs, lv, vs, cl, fi, ti, fl, ep, mk, tf, tv;
+        bool ok = compile(kTone, sizeof(kTone) - 1, "Fwd", "ps_5_0", tf) &&
+                  compile(kTone, sizeof(kTone) - 1, "Inv", "ps_5_0", tv) &&
+                  compile(kCs, sizeof(kCs) - 1, "CS", "cs_5_0", cs) &&
                   compile(kLevel, sizeof(kLevel) - 1, "CS", "cs_5_0", lv) &&
                   compile(kVs, sizeof(kVs) - 1, "VS", "vs_5_0", vs) &&
                   compile(kClamp, sizeof(kClamp) - 1, "PS", "ps_5_0", cl) &&
@@ -1173,6 +1192,11 @@ float4 PS(float4 p : SV_Position) : SV_Target {
              SUCCEEDED(device->CreateBuffer(&lb, nullptr, &level_)) &&
              SUCCEEDED(device->CreateUnorderedAccessView(level_, nullptr, &levelUav_)) &&
              SUCCEEDED(device->CreateShaderResourceView(level_, nullptr, &levelSrv_)) &&
+             SUCCEEDED(device->CreatePixelShader(tf.data(), tf.size(), nullptr, &toneFwdPs_)) &&
+             SUCCEEDED(device->CreatePixelShader(tv.data(), tv.size(), nullptr, &toneInvPs_)) &&
+             SUCCEEDED(device->CreateBuffer(&lb, nullptr, &tmLevel_)) &&
+             SUCCEEDED(device->CreateUnorderedAccessView(tmLevel_, nullptr, &tmLevelUav_)) &&
+             SUCCEEDED(device->CreateShaderResourceView(tmLevel_, nullptr, &tmLevelSrv_)) &&
              SUCCEEDED(device->CreateBuffer(&ab, nullptr, &acc_)) &&
              SUCCEEDED(device->CreateUnorderedAccessView(acc_, &ad, &accUav_)) &&
              SUCCEEDED(device->CreateSamplerState(&sd, &sampler_)) &&
@@ -1201,6 +1225,14 @@ float4 PS(float4 p : SV_Position) : SV_Target {
                 (*p)->Release();
                 *p = nullptr;
             }
+        for (ID3D11DeviceChild** p :  // (0.9.21: the tone-map trial's)
+             {reinterpret_cast<ID3D11DeviceChild**>(&toneFwdPs_), reinterpret_cast<ID3D11DeviceChild**>(&toneInvPs_),
+              reinterpret_cast<ID3D11DeviceChild**>(&tmLevel_), reinterpret_cast<ID3D11DeviceChild**>(&tmLevelUav_),
+              reinterpret_cast<ID3D11DeviceChild**>(&tmLevelSrv_)})
+            if (*p) {
+                (*p)->Release();
+                *p = nullptr;
+            }
         for (auto& slot : masks_)
             for (Mask& m : slot) m.drop();
         for (Ring& r : rings_) r.drop();
@@ -1214,6 +1246,22 @@ float4 PS(float4 p : SV_Position) : SV_Target {
         dispatch(c, levelCs_, {in}, {levelUav_}, 1, 1);
     }
     ID3D11ShaderResourceView* level_view() const { return levelSrv_; }
+    // 0.9.21, the tone-map trial: its level (as level(), into its own buffer), the forward map of `src` into `target`
+    // (w x h) and the inverse; `factor` L's factor, `ceiling` y's, `fallback` L before any level.
+    void tm_level(ID3D11DeviceContext* c, ID3D11ShaderResourceView* in, const int32_t (&rect)[4]) {
+        if (!levelCs_ || !in) return;
+        const int32_t k[4] = {rect[0], rect[1], rect[2], rect[3]};
+        c->UpdateSubresource(cb_, 0, nullptr, k, 0, 0);
+        dispatch(c, levelCs_, {in}, {tmLevelUav_}, 1, 1);
+    }
+    bool tm_map(ID3D11DeviceContext* c, bool inverse, ID3D11ShaderResourceView* src, ID3D11RenderTargetView* target,
+                uint32_t w, uint32_t h, float factor, float ceiling, float fallback) {
+        if (!toneFwdPs_ || !toneInvPs_ || !src || !target) return false;
+        const float k[4] = {factor, ceiling, fallback, 0};
+        c->UpdateSubresource(cb_, 0, nullptr, k, 0, 0);
+        return draw(c, inverse ? toneInvPs_ : toneFwdPs_, {src, tmLevelSrv_}, target, w, h);
+    }
+    ID3D11Buffer* tm_level_buffer() const { return tmLevel_; }
     // `src` limited to v x the level into `target` (`w` x `h`); the context's state put back.
     bool clamp(ID3D11DeviceContext* c, ID3D11ShaderResourceView* src, ID3D11RenderTargetView* target, uint32_t w,
                uint32_t h, float v) {
@@ -1654,6 +1702,10 @@ float4 PS(float4 p : SV_Position) : SV_Target {
     Ring rings_[2];
     ID3D11ComputeShader *tilesCs_ = nullptr, *flipsCs_ = nullptr, *epiCs_ = nullptr;
     ID3D11PixelShader* markerPs_ = nullptr;
+    ID3D11PixelShader *toneFwdPs_ = nullptr, *toneInvPs_ = nullptr;  // 0.9.21
+    ID3D11Buffer* tmLevel_ = nullptr;
+    ID3D11UnorderedAccessView* tmLevelUav_ = nullptr;
+    ID3D11ShaderResourceView* tmLevelSrv_ = nullptr;
     int cur_[2] = {};
 };
 

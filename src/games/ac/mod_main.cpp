@@ -170,6 +170,8 @@ constexpr const char* kDeveloperKeys[] = {"ac_checks",
                                           "ac_upscale_ab_marker",
                                           "ac_upscale_ab_marker_x",
                                           "ac_upscale_ab_marker_y",
+                                          "ac_upscale_watch",
+                                          "ac_upscale_tonemap",
                                           "ac_stall_watch",
                                           "ac_w4_check_resolve",
                                           "ac_w4_side_whole",
@@ -684,6 +686,8 @@ private:
                                    static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_x", -1)),
                                    static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_y", -1)));
         }
+        us.watch = toggle("ac_upscale_watch") == 1;      // (0.9.21, ini only, default 0)
+        us.tonemap = toggle("ac_upscale_tonemap") == 1;  // (0.9.21, ini only, default 0)
         w0_.configure_upscale(us, sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
         {  // 0.9.17: the fence measure and plain QVFR's cycle (ini only, off by default; the marker's place keys shared)
             std::string phases;

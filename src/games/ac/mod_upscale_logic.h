@@ -58,6 +58,10 @@ struct UpscaleSettings {
     uint64_t abFrames = kUpAbFrames;
     bool marker = false;
     double markerX = 35, markerY = 35;
+    // 0.9.21 (ini only, default 0): the watch of eye 0's and its focus view's inputs, frame by frame
+    // (ac_upscale_watch), and the tone-map trial (ac_upscale_tonemap: colour handed in 0..1, mod_upscale_watch_logic.h).
+    bool watch = false;
+    bool tonemap = false;
 };
 // 0.9.16: the cycle's keys: `phases` null unset; -1 unset for the numbers.
 inline void upscale_ab_keys(UpscaleSettings& s, const std::string* phases, int64_t frames, int marker, int64_t x,

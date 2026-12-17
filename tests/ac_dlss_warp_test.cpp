@@ -451,6 +451,42 @@ bool fakeFails = false;
 // differs from what W4's twin of the resolve makes).
 int fakeMode = 0;
 Gpu* fakeGpu = nullptr;
+// 0.9.21: the largest channel of the colour handed to the fake (FP16 colours only), while `fakeProbe`.
+bool fakeProbe = false;
+float fakeInMax = 0;
+
+float half_to_float(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1fu, man = h & 0x3ffu;
+    float v = exp == 0    ? std::ldexp(static_cast<float>(man), -24)
+              : exp == 31 ? 65504.0f
+                          : std::ldexp(static_cast<float>(man | 0x400u), static_cast<int>(exp) - 25);
+    return sign ? -v : v;
+}
+// An FP16 RGBA texture's colour, read back (waited for).
+std::vector<float> read_half(ID3D11Device* d, ID3D11DeviceContext* c, ID3D11Texture2D* t) {
+    D3D11_TEXTURE2D_DESC td = {};
+    t->GetDesc(&td);
+    std::vector<float> out;
+    if (td.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) return out;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    td.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> s;
+    if (FAILED(d->CreateTexture2D(&td, nullptr, &s))) return out;
+    c->CopyResource(s.Get(), t);
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (FAILED(c->Map(s.Get(), 0, D3D11_MAP_READ, 0, &m))) return out;
+    out.resize(static_cast<size_t>(td.Width) * td.Height * 3);
+    for (UINT y = 0; y < td.Height; ++y)
+        for (UINT x = 0; x < td.Width; ++x) {
+            uint16_t h[4];
+            std::memcpy(h, static_cast<const uint8_t*>(m.pData) + y * m.RowPitch + x * 8, 8);
+            for (int k = 0; k < 3; ++k) out[(static_cast<size_t>(y) * td.Width + x) * 3 + k] = half_to_float(h[k]);
+        }
+    c->Unmap(s.Get(), 0);
+    return out;
+}
 
 bool fake_evaluate(ID3D11DeviceContext* context, const up::testing::Eval& e) {
     seen.push_back({e.view, e.width, e.height, e.outWidth, e.outHeight, e.jitterX, e.jitterY, e.reset, seenFrame});
@@ -467,6 +503,8 @@ bool fake_evaluate(ID3D11DeviceContext* context, const up::testing::Eval& e) {
     // its colour copied first).
     ComPtr<ID3D11Texture2D> src;
     if (!e.colour || FAILED(e.colour->QueryInterface(IID_PPV_ARGS(&src)))) return false;
+    if (fakeProbe)
+        for (float v : read_half(device.Get(), context, src.Get())) fakeInMax = std::max(fakeInMax, v);
     D3D11_TEXTURE2D_DESC td = {};
     src->GetDesc(&td);
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -1190,6 +1228,120 @@ int SIM_QVFR_TEST_MAIN() {
                       fails ? "FAIL as it must" : "CHECK");
         std::printf("    %s\n", w);
         check(fails, w);
+    }
+    // ---- 0.9.21: the tone-map trial and the watch (ac_upscale_tonemap, ac_upscale_watch) ----
+    // The fake copying its colour (an upscaler changing nothing): with the trial on, the colour it gets is in 0..1 and the
+    // eye's resolve target afterwards (mapped back) is the scene's resolve within the stated bound; with it off, the
+    // colour it gets is the scene's own (over 1) and the target exactly the resolve. The watch's lines in both.
+    fakeMode = 1;
+    struct TmRun {
+        std::string log;
+        float inMax = 0;
+        double worst = -1, worstBound = -1, level = 0;
+        size_t frames4 = 0;
+        std::vector<float> want, got;
+    };
+    const auto tm_run = [&](bool tm) {
+        TmRun r;
+        WritePrivateProfileStringW(L"mod_ac", L"ac_upscale_tonemap", tm ? L"1" : nullptr, ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_upscale_watch", L"1", ini.c_str());
+        const size_t at = log_text().size();
+        Game gt;
+        check(new_session(gt, 0), "the tone-map trial: a fresh game");
+        fakeInMax = 0;
+        fakeProbe = true;
+        for (int f = 0; f < 40; ++f) {
+            head[2] -= 0.02f;
+            seen.clear();
+            frame(gt);
+            r.frames4 += seen.size() == 4;
+        }
+        fakeProbe = false;
+        r.inMax = fakeInMax;
+        // The scene (eye 1's, the frame's last) resolved again by the test against what the post read.
+        ComPtr<ID3D11Texture2D> ref;
+        ComPtr<ID3D11RenderTargetView> refRtv;
+        host.d3d11_hooks_bypass(1);
+        if (gpu.texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D11_BIND_RENDER_TARGET, ref) &&
+            SUCCEEDED(gpu.d->CreateRenderTargetView(ref.Get(), nullptr, &refRtv))) {
+            ID3D11RenderTargetView* rt = refRtv.Get();
+            gpu.c->OMSetRenderTargets(1, &rt, nullptr);
+            gt.viewport();
+            gpu.c->VSSetShader(gpu.fullVs.Get(), nullptr, 0);
+            gpu.c->PSSetShader(gpu.resolvePs.Get(), nullptr, 0);
+            ID3D11ShaderResourceView* s = gt.sceneSrv.Get();
+            gpu.c->PSSetShaderResources(0, 1, &s);
+            gpu.c->Draw(3, 0);
+            ID3D11ShaderResourceView* none = nullptr;
+            gpu.c->PSSetShaderResources(0, 1, &none);
+            gpu.c->OMSetRenderTargets(0, nullptr, nullptr);
+            r.want = read_half(gpu.d, gpu.c, ref.Get());
+            r.got = read_half(gpu.d, gpu.c, gt.resolve.Get());
+        }
+        host.d3d11_hooks_bypass(0);
+        a->session_destroyed();
+        WritePrivateProfileStringW(L"mod_ac", L"ac_upscale_tonemap", nullptr, ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_upscale_watch", nullptr, ini.c_str());
+        r.log = log_text().substr(at);
+        // L as the trial said it (its first frame; the level moves 5% a frame towards a like one here), 0.8 of it for
+        // the bound (the bound grows as L falls).
+        double L = 0;
+        const size_t lp = r.log.find("ac upscale tonemap: session ");
+        const size_t lv = lp == std::string::npos ? std::string::npos : r.log.find(": L ", lp);
+        if (lv != std::string::npos && lv < r.log.find('\n', lp)) L = std::strtod(r.log.c_str() + lv + 4, nullptr);
+        r.level = L;
+        if (!r.want.empty() && r.want.size() == r.got.size()) {
+            r.worst = r.worstBound = 0;
+            for (size_t i = 0; i < r.want.size(); ++i) {
+                const double x = r.want[i], err = std::fabs(r.got[i] - x);
+                r.worst = std::max(r.worst, err);
+                if (L > 0)
+                    r.worstBound =
+                        std::max(r.worstBound, err / (std::ldexp(1.0, -10) * (2 + x / (0.8 * L)) * x + 1e-6));
+            }
+        }
+        return r;
+    };
+    {
+        const TmRun on = tm_run(true), off = tm_run(false);
+        const auto line = [](const std::string& s, const char* t) {
+            const size_t at = s.find(t);
+            return at == std::string::npos ? std::string() : s.substr(at, s.find('\n', at) - at);
+        };
+        const std::string onLine = line(on.log, "ac upscale tonemap: on ("),
+                          endLine = line(on.log, "ends: views mapped "),
+                          started = line(on.log, "ac upscale: started (session "),
+                          watchOn = line(on.log, "ac upscale watch: on ("),
+                          gateOn = line(on.log, "ac gate dlss-road-motion: "),
+                          still = line(on.log, "ac upscale watch: standstill (session ");
+        std::printf("    %s\n    %s\n    %s\n    %s\n    %s\n    %s\n", onLine.c_str(), started.c_str(),
+                    endLine.c_str(), watchOn.c_str(), gateOn.c_str(), still.c_str());
+        const bool pass = on.frames4 >= 35 && on.inMax > 0 && on.inMax < 1.0f && on.worstBound >= 0 &&
+                          on.worstBound <= 1.0 && !onLine.empty() && has_text(started, "colour 0..1") &&
+                          has_text(endLine, "not mapped (shown as drawn) 0") && !watchOn.empty() && !gateOn.empty() &&
+                          !still.empty();
+        char w[700];
+        std::snprintf(
+            w, sizeof(w),
+            "ac_dlss_warp gate tonemap: four evaluations in %zu of 40 frames, the colour handed at most %.4f, "
+            "L %.4f, the eye mapped back against the scene's resolve worst %.5f (%.2f of the bound), the on, "
+            "started, end and watch lines %s -> %s",
+            on.frames4, on.inMax, on.level, on.worst, on.worstBound,
+            !onLine.empty() && !endLine.empty() && !watchOn.empty() && !gateOn.empty() ? "said" : "MISSING",
+            pass ? "PASS" : "CHECK");
+        std::printf("    %s\n", w);
+        check(pass, w);
+        const bool offFails = off.inMax > 1.0f && off.worst >= 0 && off.worst < 1e-6 &&
+                              !has_text(off.log, "ac upscale tonemap:") &&
+                              has_text(line(off.log, "ac upscale: started (session "), "colour HDR") &&
+                              has_text(off.log, "ac gate dlss-road-motion: ");
+        std::snprintf(w, sizeof(w),
+                      "ac_dlss_warp gate tonemap control: the key off: the colour handed at most %.4f (the scene's), "
+                      "the eye against the resolve worst %.6f, no tonemap line, the watch's gate said %s -> %s",
+                      off.inMax, off.worst, has_text(off.log, "ac gate dlss-road-motion: ") ? "yes" : "no",
+                      offFails ? "FAIL as it must" : "CHECK");
+        std::printf("    %s\n", w);
+        check(offFails, w);
     }
     fakeMode = 0;
     WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", nullptr, ini.c_str());

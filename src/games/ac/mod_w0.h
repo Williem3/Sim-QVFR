@@ -105,6 +105,7 @@
 #include "mod_upscale_logic.h"
 #include "mod_cars_live_logic.h"
 #include "mod_upscale_measure.h"
+#include "mod_upscale_watch_logic.h"
 #include "mod_stall_logic.h"
 #include "mod_cars_logic.h"
 #include "mod_look_logic.h"
@@ -1776,6 +1777,56 @@ private:
     std::vector<ID3D11Texture2D*> upMotionFree_;
     UpMotionWindow upMotionWin_[2], upMotionAll_;  // per focus view's line; the session's, both views
     bool upMotionSaid_ = false;
+    // 0.9.21: the watch (ac_upscale_watch; mod_upscale_watch.cpp, mod_upscale_watch_logic.h): eye 0's and its focus
+    // view's inputs a frame, copied into staging resources at the scene's end and the focus view's evaluation, read
+    // back frames later and judged in frame order.
+    struct UpWatchTake {
+        uint64_t frame = UINT64_MAX;
+        ID3D11Buffer* cam = nullptr;        // eye 0's cbCamera copy (320 bytes)
+        ID3D11Texture2D* vec = nullptr;     // 10 x 1 R16G16_FLOAT: the eye's vectors at the points, then the focus's
+        ID3D11Texture2D* depth = nullptr;   // 10 x 1 R32_FLOAT: the depth there (eye, then focus)
+        ID3D11Texture2D* colour = nullptr;  // (5 + 64) x 1: the focus colour at the points, then an 8 x 8 grid
+        DXGI_FORMAT colourFormat = DXGI_FORMAT_UNKNOWN;
+        bool camTaken = false, pointsTaken = false, colourTaken = false;
+        UwSample s;
+    };
+    void up_watch_mark(const char* token, int e);
+    void up_watch_take(ID3D11DeviceContext* context, int e);  // at the scene's end, after the vectors
+    void up_watch_eye(int e, bool reset, bool ok, bool hw);
+    void up_watch_focus(ID3D11DeviceContext* context, int e, ID3D11Texture2D* colour, DXGI_FORMAT format, bool reset,
+                        bool ok);
+    void up_watch_frame();  // at the frame's start: the frame before's take queued
+    void up_watch_read(ID3D11DeviceContext* context, bool wait);
+    void up_watch_end(ID3D11DeviceContext* context);
+    void up_watch_drop(UpWatchTake& t);
+    UpWatchTake upWatchNow_;
+    std::vector<UpWatchTake> upWatchReads_;
+    std::vector<UpWatchTake> upWatchFree_;  // resources kept for reuse
+    UwWatch upWatch_;
+    bool upWatchSaid_ = false;
+    uint64_t upWatchQuiet_ = 0, upWatchLost_ = 0;
+    std::string upWatchOrder_;
+    uint64_t upWatchOrderFrame_ = UINT64_MAX;
+    uint64_t upWatchPrevCall_ = UINT64_MAX;  // eye 0's focus view's UPSCALER call before this frame's
+    // 0.9.21: the tone-map trial (ac_upscale_tonemap): each view's colour mapped into upTmIn_ (FP16, the render size),
+    // the service's output into upTmOut_ (FP16), mapped back into the view's own output. [0] eyes, [1 + e] eye e's
+    // focus view.
+    bool up_tm_forward(ID3D11DeviceContext* context, ID3D11ShaderResourceView* src, uint32_t w, uint32_t h, W4Img& in);
+    bool up_tm_inverse(ID3D11DeviceContext* context, W4Img& out, ID3D11RenderTargetView* target, uint32_t w,
+                       uint32_t h);
+    void up_tm_read(ID3D11DeviceContext* context, bool wait);
+    W4Img upTmIn_[3], upTmOut_[3];
+    uint64_t upTmLevelFrame_ = UINT64_MAX;  // the frame the trial's level was last measured in
+    uint64_t upTmSame_ = 0, upTmOther_ = 0, upTmInverses_ = 0, upTmFailed_ = 0, upTmFrames_ = 0;
+    bool upTmFailSaid_ = false;
+    ID3D11Resource* upTmRes_[2] = {};  // render target views of the eyes' colour (cached)
+    ID3D11RenderTargetView* upTmRtv_[2] = {};
+    DXGI_FORMAT upTmFmt_[2] = {};
+    struct UpTmRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+    };
+    std::vector<UpTmRead> upTmReads_;
     struct UpFollowRead {
         ID3D11Buffer* staging = nullptr;
         uint64_t frame = 0;

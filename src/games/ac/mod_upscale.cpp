@@ -243,6 +243,21 @@ void W0::up_session_start() {
             ? "on (eye 0 and its focus view, every frame outside the cost window; 'ac gate dlss-edges' lines at the "
               "session's end)"
             : "off (ac_upscale_measure or ac_upscale_ab)"));
+    // 0.9.21: the tone-map trial, in plain words (ac_upscale_tonemap; mod_upscale_watch_logic.h).
+    if (k.tonemap)
+        up_log(printf_string(
+            "ac upscale tonemap: on (ac_upscale_tonemap 1, session %u): every view's colour handed as y = x / (x + L) "
+            "per channel (a negative channel 0; y at most %.5f, FP16's largest under 1: x up to %.0f L, %.1f stops "
+            "above L, clamped there), the service started for colour in 0..1 (no HDR flag, no auto exposure, "
+            "exposure 1), its output mapped back x = L y / (1 - y) before the game's post reads an eye and before "
+            "W4's replay and W3's transfer read a focus view; L the scene's slow log-average luminance x %.2f "
+            "(%.2f before the first measure), measured once a frame at the frame's first view and read on the GPU by "
+            "every view of that frame, both maps alike (the level maps to 0.2); the mod's in and out FP16: a round "
+            "trip's relative error at most 2^-10 x (2 + x / L) (%.2f%% at the scene's level, %.2f%% at 10 x it, "
+            "%.1f%% at 100 x; half that where the GPU rounds to nearest); L said every %d frames",
+            sessions_, kUtCeiling, kUtCeiling / (1 - kUtCeiling), std::log2(kUtCeiling / (1 - kUtCeiling)), kUtScale,
+            kUtFallback, 100 * ut_bound(1, kUtScale), 100 * ut_bound(10, kUtScale) / 10,
+            100 * ut_bound(100, kUtScale) / 100, 600));
 }
 
 // 0.9.15: this frame's variant (the keys', or the cycle's phase); a change of input resets each view's history.
@@ -415,6 +430,32 @@ void W0::up_session_end() {
             here ? "upscale_stop called" : "upscale_stop left to the core's session end (not the drawing thread)"));
     }
     up_motion_end();  // (0.9.20)
+    {                 // 0.9.21: the watch's lines and the trial's last L (read on the drawing thread only)
+        const bool here = context_ && GetCurrentThreadId() == renderThread_.load();
+        up_watch_end(here ? context_ : nullptr);
+        if (here) up_tm_read(context_, true);
+        for (UpTmRead& r : upTmReads_) drop(r.staging);
+        upTmReads_.clear();
+        for (W4Img* set : {upTmIn_, upTmIn_ + 1, upTmIn_ + 2, upTmOut_, upTmOut_ + 1, upTmOut_ + 2}) {
+            for (ID3D11ShaderResourceView*& v : set->srv) drop(v);
+            drop(set->rtv);
+            drop(set->tex);
+            *set = W4Img();
+        }
+        for (int e = 0; e < 2; ++e) {
+            drop(upTmRtv_[e]);
+            upTmRes_[e] = nullptr;
+        }
+        if (upStarted_ && upSettings_.tonemap)
+            up_log(printf_string(
+                "ac upscale tonemap: session %u ends: views mapped %llu, mapped back %llu, not mapped "
+                "(shown as drawn) %llu; the level measured once in each of %llu frames",
+                sessions_, static_cast<unsigned long long>(upTmSame_), static_cast<unsigned long long>(upTmInverses_),
+                static_cast<unsigned long long>(upTmFailed_), static_cast<unsigned long long>(upTmFrames_)));
+        upTmLevelFrame_ = UINT64_MAX;
+        upTmSame_ = upTmOther_ = upTmInverses_ = upTmFailed_ = upTmFrames_ = 0;
+        upTmFailSaid_ = false;
+    }
     upStarted_ = false;
     for (UpFollowRead& r : upFollowReads_) drop(r.staging);
     upFollowReads_.clear();
@@ -503,6 +544,7 @@ void W0::up_frame_begin(ID3D11DeviceContext* context) {
     if (!upLive_) return;
     ++upSessionFrames_;
     up_variant_frame();  // (0.9.15)
+    up_watch_frame();    // (0.9.21: the frame before's take queued, its order complete)
     up_measure_read(context, false);
     if (!quiet_) up_read(context);
     if (!upStarted_ && !upTried_ && sceneWide_.known && depthWide_.known) {
@@ -523,17 +565,21 @@ void W0::up_frame_begin(ID3D11DeviceContext* context) {
             SqvfrUpscaleStart s = sqvfr::sized<SqvfrUpscaleStart>();
             s.api = 0;
             s.views = 0xF;
-            s.colourRange = SQVFR_UPSCALE_COLOUR_HDR;
+            // (0.9.21, the tone-map trial: colour in 0..1, so the upscaler applies no exposure of its own)
+            s.colourRange = upSettings_.tonemap ? SQVFR_UPSCALE_COLOUR_LDR : SQVFR_UPSCALE_COLOUR_HDR;
             if (!sqvfr::upscale_start(host_, device_, s))
                 off("the core's upscale_start answered 0 (its 'upscale: ac: not started' line says why)");
             else {
                 upStarted_ = true;
                 upJitterLive_.store(true);
                 up_log(printf_string(
-                    "ac upscale: started (session %u, frame %llu): views 0-3, colour HDR (the scene before the game's "
-                    "tone mapping), the scene x%u multisampled, the eye %ux%u",
-                    sessions_, static_cast<unsigned long long>(current_), sceneWide_.samples, offeredW_.load(),
-                    offeredH_.load()));
+                    "ac upscale: started (session %u, frame %llu): views 0-3, colour %s, the scene x%u multisampled, "
+                    "the eye %ux%u",
+                    sessions_, static_cast<unsigned long long>(current_),
+                    upSettings_.tonemap ? "0..1 (the tone-map trial, ac_upscale_tonemap 1: no HDR flag, no auto "
+                                          "exposure)"
+                                        : "HDR (the scene before the game's tone mapping)",
+                    sceneWide_.samples, offeredW_.load(), offeredH_.load()));
             }
         }
     }
@@ -669,6 +715,7 @@ void W0::up_scene_end(ID3D11DeviceContext* context, int e) {
     const int32_t eye[4] = {0, 0, static_cast<int32_t>(depthWide_.askedW), static_cast<int32_t>(depthWide_.askedH)};
     const int32_t foc[4] = {static_cast<int32_t>(g.fv.x), static_cast<int32_t>(g.fv.y), static_cast<int32_t>(g.fv.w),
                             static_cast<int32_t>(g.fv.h)};
+    if (e == 0) upWatchPrevCall_ = upCall_[1][(2 + v) & 3].frame;  // (0.9.21: before this frame's call moves it on)
     for (int k = 0; k < 2; ++k) {
         const bool focus = k == 1;
         UpView& u = upView_[focus ? 2 + v : v];
@@ -683,6 +730,8 @@ void W0::up_scene_end(ID3D11DeviceContext* context, int e) {
             up_vectors_done(in, e, focus);
         }
     }
+    up_watch_mark("V", e);       // (0.9.21)
+    up_watch_take(context, e);   // (0.9.21: before up_motion_take moves the box before on)
     up_motion_take(context, e);  // (0.9.20)
 }
 
@@ -1075,16 +1124,64 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
     UpGridRead gr;
     if (steadyFrame && !up_grid(context, colour, static_cast<ID3D11ShaderResourceView*>(u.out.motion), gr.in, false))
         drop(gr.in);
+    const bool hw = upHwFrame_[e] == current_ && upHwTarget_[e] == static_cast<void*>(target);
+    up_watch_mark(hw ? "hE" : "E", e);  // (0.9.21)
+    // 0.9.21, the tone-map trial: the colour handed mapped into 0..1, the service's output into the mod's texture, then
+    // mapped back over the eye's colour (in place only: the inverse draws into it).
+    ID3D11Texture2D *evalColour = handed, *evalOut = colour;
+    ID3D11RenderTargetView* tmTarget = nullptr;
+    if (upSettings_.tonemap) {
+        const char* why = nullptr;
+        if (!inPlace) {
+            why = "the eye's colour isn't evaluated in place (a typeless target)";
+        } else {
+            if (upTmRes_[e] != tex || upTmFmt_[e] != typed || !upTmRtv_[e]) {
+                drop(upTmRtv_[e]);
+                upTmRes_[e] = tex;
+                upTmFmt_[e] = typed;
+                D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+                rd.Format = typed;
+                rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+                if ((td.BindFlags & D3D11_BIND_RENDER_TARGET) == 0 ||
+                    FAILED(device_->CreateRenderTargetView(tex, &rd, &upTmRtv_[e])))
+                    upTmRtv_[e] = nullptr;
+            }
+            tmTarget = upTmRtv_[e];
+            ID3D11ShaderResourceView* hs =
+                handed == upClamp_[0].tex ? w4_view(upClamp_[0], typed) : up_view_of(handed, typed, e);
+            if (!tmTarget)
+                why = "no render target view of the eye's colour";
+            else if (!up_tm_forward(context, hs, W, H, upTmIn_[0]) ||
+                     !w4_image(upTmOut_[0], W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT))
+                why = "the map's shaders or textures couldn't be made";
+        }
+        if (why) {
+            ++upTmFailed_;
+            if (!upTmFailSaid_) {
+                upTmFailSaid_ = true;
+                up_log(
+                    printf_string("ac upscale tonemap: eye %d (view %d, session %u, frame %llu) NOT mapped (%s): "
+                                  "not evaluated, shown as drawn (the service takes colour in 0..1 only)",
+                                  e, v, sessions_, static_cast<unsigned long long>(current_), why));
+            }
+            up_watch_eye(e, false, false, hw);
+            drop(gr.in);
+            measure_now(tex);
+            return;
+        }
+        evalColour = upTmIn_[0].tex;
+        evalOut = upTmOut_[0].tex;
+    }
     if (upTiming_ && upTiming_->frame == current_ && !upTiming_->busy && e == 0) context->End(upTiming_->ts[0]);
     SqvfrUpscaleView in = sqvfr::sized<SqvfrUpscaleView>();
     in.api = 0;
     in.view = v;
-    in.colour = handed;
+    in.colour = evalColour;
     in.colourRect[2] = static_cast<int32_t>(W);
     in.colourRect[3] = static_cast<int32_t>(H);
     in.depth = fgenDepth_;
     in.motion = u.out.motionTexture;
-    in.output = colour;
+    in.output = evalOut;
     in.outputRect[2] = static_cast<int32_t>(W);
     in.outputRect[3] = static_cast<int32_t>(H);
     in.depthTerms[0] = fgenTerms_[0];
@@ -1094,7 +1191,9 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
     in.reset = up_reset(u.lastEval, current_) || upVarReset_[v] ? 1 : 0;
     upVarReset_[v] = false;
     in.fovY = static_cast<float>(std::atan(g.eyeTan[2]) - std::atan(g.eyeTan[3]));
-    const bool ok = sqvfr::upscale_evaluate(host_, context, in);
+    bool ok = sqvfr::upscale_evaluate(host_, context, in);
+    if (ok && upSettings_.tonemap) ok = up_tm_inverse(context, upTmOut_[0], tmTarget, W, H);
+    up_watch_eye(e, in.reset != 0, ok, hw);
     if (upTiming_ && upTiming_->frame == current_ && !upTiming_->busy && e == 0) context->End(upTiming_->ts[1]);
     if (ok && !inPlace) context->CopySubresourceRegion(tex, 0, 0, 0, 0, upEyeCopy_, 0, nullptr);
     measure_now(ok && !inPlace ? static_cast<ID3D11Resource*>(upEyeCopy_) : static_cast<ID3D11Resource*>(tex));
@@ -1394,20 +1493,43 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D*
         }
         upPhaseLast_[1] = upView_[g.view & 1].phase;
     };
-    bool ok = false;
+    bool ok = false, resetHanded = false;
     if (!evaluate) ++upSkipped_[v];
-    if (depthOk && vectorsOk && evaluate) {
+    up_watch_mark("F", e);  // (0.9.21)
+    // 0.9.21, the tone-map trial: the colour mapped into 0..1, the output mapped back into `out` (W4's and W3's).
+    ID3D11Texture2D *evalColour = handed, *evalOut = out.tex;
+    bool mapped = true;
+    if (depthOk && vectorsOk && evaluate && upSettings_.tonemap) {
+        mapped = handedSrv && up_tm_forward(context, handedSrv, u.rw, u.rh, upTmIn_[1 + e]) &&
+                 w4_image(upTmOut_[1 + e], fw, fh, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+                 out.rtv;
+        if (mapped) {
+            evalColour = upTmIn_[1 + e].tex;
+            evalOut = upTmOut_[1 + e].tex;
+        } else {
+            ++upTmFailed_;
+            if (!upTmFailSaid_) {
+                upTmFailSaid_ = true;
+                up_log(
+                    printf_string("ac upscale tonemap: eye %d's focus view (view %d, session %u, frame %llu) NOT "
+                                  "mapped (no shader view of its colour, or the map's shaders or textures): not "
+                                  "evaluated, shown as drawn",
+                                  e, v, sessions_, static_cast<unsigned long long>(current_)));
+            }
+        }
+    }
+    if (depthOk && vectorsOk && evaluate && mapped) {
         SqvfrUpscaleView in = sqvfr::sized<SqvfrUpscaleView>();
         in.api = 0;
         in.view = v;
-        in.colour = handed;
+        in.colour = evalColour;
         in.colourRect[2] = static_cast<int32_t>(u.rw);
         in.colourRect[3] = static_cast<int32_t>(u.rh);
         in.depth = fgenDepth_;
         in.depthOrigin[0] = static_cast<int32_t>(g.fv.x);
         in.depthOrigin[1] = static_cast<int32_t>(g.fv.y);
         in.motion = u.out.motionTexture;
-        in.output = out.tex;
+        in.output = evalOut;
         in.outputRect[2] = static_cast<int32_t>(fw);
         in.outputRect[3] = static_cast<int32_t>(fh);
         in.depthTerms[0] = fgenTerms_[0];
@@ -1421,8 +1543,11 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D*
             ++upMotionAll_.resets;
         }
         in.fovY = static_cast<float>(std::atan(g.focusTan[2]) - std::atan(g.focusTan[3]));
+        resetHanded = in.reset != 0;
         ok = sqvfr::upscale_evaluate(host_, context, in);
+        if (ok && upSettings_.tonemap) ok = up_tm_inverse(context, upTmOut_[1 + e], out.rtv, fw, fh);
     }
+    up_watch_focus(context, e, handed, format, resetHanded, ok);  // (0.9.21: the colour handed, before any map)
     UpEvalTally& t = upT_[v];
     if (ok) {
         ++t.evals;
@@ -1677,7 +1802,9 @@ void W0::up_read(ID3D11DeviceContext* context) {
         drop(it->ts[1]);
         it = upTimings_.erase(it);
     }
-    up_motion_read(context);  // (0.9.20)
+    up_motion_read(context);        // (0.9.20)
+    up_watch_read(context, false);  // (0.9.21)
+    up_tm_read(context, false);
 }
 
 void W0::up_gate_lines() {
