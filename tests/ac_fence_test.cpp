@@ -54,11 +54,19 @@ void keys() {
     bool one = fence_variant(0).letter == 'a';
     for (int p = 0; p < kFencePhases; ++p) {
         const FenceVariant v = fence_variant(p);
-        const int n =
-            v.fixedBox + v.redrawAll + v.noScaleTwin + v.noPosTwinA2c + v.noMask + v.noW4 + v.a2cEyeOnly + v.guard;
+        const int n = v.fixedBox + v.redrawAll + v.noScaleTwin + v.noPosTwinA2c + v.noMask + v.noW4 + v.a2cEyeOnly +
+                      v.guard + v.resolveGame + v.resolveBox;
         one = one && n == (p == 0 ? 0 : 1) && v.letter == 'a' + p;
     }
-    check(one, "fence phases: a switches nothing, b..i exactly one thing each");
+    check(one && fence_variant(9).resolveGame && fence_variant(10).resolveBox,
+          "fence phases: a switches nothing, b..k exactly one thing each (0.9.18: j the game's resolve, k the box)");
+    {  // 0.9.18: j and k only when named; an empty list stays a..i
+        const std::string jk = "ajk";
+        const FenceSettings sjk = fence_settings(1, &jk, 30, -1, -1, -1, -1);
+        const FenceSettings none = fence_settings(1, nullptr, 30, -1, -1, -1, -1);
+        check(fence_list_text(sjk) == "ajk" && fence_phase(60, sjk) == 10 && fence_list_text(none) == "abcdefghi",
+              "fence phases: \"ajk\" takes j and k; an empty list a..i as 0.9.17");
+    }
     check(fence_phase_name(kFenceStock) == "stock" && fence_phase_name(3) == "d", "fence phases: names (stock, d)");
 }
 

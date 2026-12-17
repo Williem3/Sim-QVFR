@@ -18,6 +18,7 @@ std::atomic<bool> g_installed{false};
 std::atomic<bool> g_w4{false};  // W4 (ac_w4 with ac_w2) or W5 (ac_w5 with ac_w1): W0 takes draw_call_after too
 std::atomic<bool> g_fg{false};  // 0.9.5: the frame generation probe (ac_fg_probe): W0 takes update and unmap too
 std::atomic<bool> g_cars{false};  // 0.9.14: other cars' volumes (ac_cars): W0 takes draw_call_after for them
+std::atomic<bool> g_watch{false};  // 0.9.18: the resolve watch (ac_resolve_watch): W0 takes map and update too
 
 template <class F> void to_w0(const char* where, F&& f) {
     W0* w = g_w0.load(std::memory_order_acquire);
@@ -98,6 +99,11 @@ void t_update(void* c, void* resource, uint32_t, const void* box, const void* da
     to_probe("update", [&](Probe& p) { p.on_update(c, resource); });
     if (g_fg.load(std::memory_order_acquire))
         to_w0("update", [&](W0& x) { x.on_update(resource, box, data); });
+    if (g_watch.load(std::memory_order_acquire)) to_w0("update", [&](W0& x) { x.on_update_call(c, resource); });
+}
+// 0.9.18: the resolve watch's Map calls (before they go on).
+void t_map_before(void* c, void* resource, uint32_t, uint32_t type) {
+    to_w0("map", [&](W0& x) { x.on_map(c, resource, type); });
 }
 void t_resolve(void* c, void* dst, uint32_t, void* src, uint32_t, uint32_t) {
     to_w0("resolve", [&](W0& x) { x.on_resolve(c, dst, src); });
@@ -129,9 +135,10 @@ constexpr uint32_t bit(int entry) { return 1u << entry; }
 
 }  // namespace
 
-uint32_t hooks_wanted(bool w0, bool probe, bool w1, bool fg, bool look) {
+uint32_t hooks_wanted(bool w0, bool probe, bool w1, bool fg, bool look, bool watch) {
     uint32_t w = 0;
-    if (w0 && look) w |= bit(SQVFR_D3D11_DISPATCH) | bit(SQVFR_D3D11_DISPATCH_INDIRECT);
+    if (w0 && (look || watch)) w |= bit(SQVFR_D3D11_DISPATCH) | bit(SQVFR_D3D11_DISPATCH_INDIRECT);
+    if (w0 && watch) w |= bit(SQVFR_D3D11_MAP) | bit(SQVFR_D3D11_UPDATE_SUBRESOURCE);
     if (w0 && fg)
         w |= bit(SQVFR_D3D11_UNMAP) | bit(SQVFR_D3D11_UPDATE_SUBRESOURCE);
     if (w0 && w1)
@@ -186,8 +193,12 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     const bool cars = w0 && w0->cars_wanted();
     g_cars.store(cars, std::memory_order_release);
     o.draw_call_after = probe || w4 || cars ? t_draw_call_after : nullptr;
+    // 0.9.18, the resolve watch (ac_resolve_watch, ini only): Map, UpdateSubresource and Dispatch seen too.
+    const bool watch = w0 && w0->resolve_watch_on();
+    g_watch.store(watch, std::memory_order_release);
     o.unmap = probe || fg ? t_unmap : nullptr;
-    o.update = probe || fg ? t_update : nullptr;
+    o.update = probe || fg || watch ? t_update : nullptr;
+    o.map_before = watch ? t_map_before : nullptr;
     o.resolve = t_resolve;
     o.bind = t_bind;
     o.clear_target = t_clear_target;
@@ -199,13 +210,15 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     o.draw_replace = w1 ? t_draw_replace : nullptr;
     o.execute = w1 ? t_execute : nullptr;
     const bool look = w0 && w0->look_on();  // (0.9.13: the dispatches only with the look probe)
-    o.dispatch = look ? t_dispatch : nullptr;
-    if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr, w1, fg, look), &o) != 1) {
+    o.dispatch = look || watch ? t_dispatch : nullptr;
+    if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr, w1, fg, look, watch), &o) !=
+        1) {
         g_w0.store(nullptr);
         g_probe.store(nullptr);
         g_w4.store(false);
         g_fg.store(false);
         g_cars.store(false);
+        g_watch.store(false);
         return false;
     }
     g_installed.store(true);
@@ -219,6 +232,7 @@ void hooks_uninstall(const SqvfrHost* host) {
     g_w4.store(false);
     g_fg.store(false);
     g_cars.store(false);
+    g_watch.store(false);
     g_w0.store(nullptr);
     g_probe.store(nullptr);
 }

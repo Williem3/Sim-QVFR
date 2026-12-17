@@ -99,7 +99,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.17";
+constexpr const char* kVersion = "0.9.18";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -179,7 +179,9 @@ constexpr const char* kDeveloperKeys[] = {"ac_checks",
                                           "ac_qvfr_ab_phases",
                                           "ac_qvfr_ab_frames",
                                           "ac_qvfr_ab_marker",
-                                          "ac_fence_capture"};
+                                          "ac_fence_capture",
+                                          "ac_resolve_watch",
+                                          "ac_resolve_capture"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -692,6 +694,8 @@ private:
                 static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_y", -1)),
                 toggle("ac_fence_capture")));
         }
+        // 0.9.18: the resolve watch and its capture (ini only, off by default)
+        w0_.configure_resolve(acmod::resolve_settings(toggle("ac_resolve_watch"), toggle("ac_resolve_capture")));
         w0_.configure_stall_watch(toggle("ac_stall_watch") == 1);  // (0.9.16, ini only, off by default)
         // 0.9.13 (ini only, off by default): the W4 check's control (the game's resolve replayed whatever the upscaler
         // did) and the look probe.

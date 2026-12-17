@@ -111,6 +111,8 @@
 #include "mod_draw_memo.h"
 #include "mod_fence_draw.h"
 #include "mod_fence_logic.h"
+#include "mod_resolve_draw.h"
+#include "mod_resolve_logic.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -290,6 +292,12 @@ public:
     void configure_fence(const FenceSettings& s) { fenceSettings_ = s; }
     // The dispatch observer (installed with the probe on only): a compute dispatch reading or writing a widened texture.
     void on_dispatch(void* context);
+    // ---- 0.9.18: the resolve watch (mod_gate.cpp, mod_resolve_logic.h; ac_resolve_watch, ini only) ----
+    void configure_resolve(const ResolveSettings& s) { resolveSettings_ = s; }
+    bool resolve_watch_on() const { return resolveSettings_.watch; }
+    // The watch's device calls (the map and update observers, installed with ac_resolve_watch).
+    void on_map(void* context, void* resource, uint32_t type);
+    void on_update_call(void* context, void* resource);
 
   private:
     struct PsInfo {
@@ -2065,6 +2073,114 @@ private:
     std::vector<FenceCaptureRead> fenceCaptureReads_;
     int fenceCaptures_ = 0;
     std::wstring fenceCaptureDir_;
+
+    // ---- 0.9.18: the resolve watch, its diff measure and capture, its trial (mod_gate.cpp, mod_resolve_draw.h) ----
+    static constexpr int kResolveRec = 8;
+    struct ResolveFrame {
+        uint64_t frame = UINT64_MAX;
+        double intervalMs = 0;
+        int64_t qpc = 0;
+        int phase = -1;
+        uint32_t work = 0;
+        ResolveEyeRec eye[2];
+    };
+    struct ResolveSeed {  // phase j: the eye's ResolveSubresource done by the game's resolve draw this frame
+        uint64_t frame = UINT64_MAX;
+        void* dst = nullptr;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN, texFormat = DXGI_FORMAT_UNKNOWN;
+    };
+    struct ResolveLuma {
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        uint64_t frame = UINT64_MAX;
+        uint32_t w = 0, h = 0;
+    };
+    struct ResolvePending {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int eye = 0;
+        uint32_t n = 0, total = 0;
+    };
+    struct ResolveMeasured {
+        uint64_t frame = 0;
+        ResolveDiff d;
+    };
+    struct ResolveWaiting {
+        uint64_t frame = 0;
+        int eye = 0;
+        uint32_t by = 0;
+    };
+    struct ResolveCapture {
+        int index = 0, eye = -1;
+        uint64_t frame = UINT64_MAX, tilesFrame = 0;
+        ID3D11Texture2D* before = nullptr;  // the eye's copy of the frame before
+        ID3D11Texture2D* now = nullptr;     // ... of the frame
+        ID3D11Buffer* tiles = nullptr;      // the tile differences, read back for the crops
+        uint32_t tw = 0, th = 0, w = 0, h = 0;
+        bool beforeSaved = false, nowSaved = false, afterDone = false, afterSaved = false, tilesBack = false;
+        bool cropBefore = false, cropNow = false;  // the crops queued
+        std::vector<uint32_t> tileSums;
+        std::string tag;
+    };
+    void resolve_session_start();
+    void resolve_session_end();
+    void resolve_frame_begin(ID3D11DeviceContext* context);
+    ResolveEyeRec* resolve_eye(int e);  // this frame's record of eye `e` (null: off, or no eye)
+    void resolve_bind(BindKind kind);
+    void resolve_post_start(int e);
+    void resolve_draw(ID3D11DeviceContext* context);        // a draw about to go on: scene draws, the window's draws
+    void resolve_draw_after(ID3D11DeviceContext* context);  // the resolve draw found and recorded; phase k
+    bool resolve_rs(ID3D11DeviceContext* context, void* dst, void* src, uint32_t format);  // true: phase j did it
+    void resolve_call(ResolveCallKind kind, void* resource, uint32_t type);
+    void resolve_describe(void* resource, ResolveCall& c) const;
+    bool resolve_w4_seed(int e);  // in w4_chain_reset: phase j's resolve as W4's resolve pass
+    void resolve_eye_end(ID3D11DeviceContext* context, int e);
+    uint32_t resolve_work(int e) const;
+    std::string resolve_w4_text(int e) const;
+    void resolve_watch_line(int e, const ResolveEyeRec& r, const ResolveFrame& f, int64_t qpc);
+    void resolve_measure(ID3D11DeviceContext* context, int e, bool watched);
+    void resolve_capture_step(ID3D11DeviceContext* context, int e, bool watched, void* fin,
+                              const D3D11_TEXTURE2D_DESC& fd, const ResolveLuma& before);
+    void resolve_capture_crops(ID3D11DeviceContext* context, const std::vector<uint32_t>& tiles);
+    void resolve_cap_drop();
+    uint64_t resolve_cap_bytes() const;
+    void resolve_read(ID3D11DeviceContext* context, bool wait);
+    void resolve_diff_lines(bool final);
+    ResolveSettings resolveSettings_;
+    bool resolveOn_ = false;                              // the record runs this session (the watch or a trial phase)
+    bool resolveTrialJ_ = false, resolveTrialK_ = false;  // the cycle's list names phase j / k
+    ResolveDraw resolveDraw_;
+    ResolveFrame resolveRec_[kResolveRec];
+    ResolveSession resolveSession_;
+    uint64_t resolveLast_[2] = {UINT64_MAX, UINT64_MAX};
+    int64_t resolveLastQpc_[2] = {};
+    bool resolvePostStarted_[2] = {};
+    void* resolveFinal_[2] = {};       // each eye's final (compared and described only)
+    ResolveGameState resolveGame_[2];  // the eye's resolve draw as last seen (phase j)
+    uint64_t resolveGameVs_[2] = {};
+    ID3D11RenderTargetView* resolveDstRtv_[2] = {};
+    const void* resolveDstOf_[2] = {};
+    DXGI_FORMAT resolveDstFmt_[2] = {};
+    ResolveSeed resolveSeed_[2];
+    ResolveTrialCounts resolveTrial_[2];  // [0] phase j, [1] phase k
+    ResolveLuma resolveLuma_[2][3];
+    ID3D11ShaderResourceView* resolveFinalSrv_[2] = {};
+    const void* resolveFinalSrvOf_[2] = {};
+    ID3D11Texture2D* resolveFinalCopy_[2] = {};
+    std::vector<ResolvePending> resolvePending_;
+    std::vector<ResolveMeasured> resolveDiffs_[2];
+    std::vector<ResolveWaiting> resolveWaiting_;
+    size_t resolveMeasured_ = 0, resolveApart_ = 0, resolveControlJudged_ = 0, resolveControlApart_ = 0;
+    ResolveCapture resolveCap_;
+    ID3D11Texture2D* resolvePrev_[2] = {};  // the capture's copy of each eye's final, the frame before's
+    uint64_t resolvePrevFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    int resolveCaptures_ = 0;
+    bool resolveCapStopped_ = false, resolveLumaSaid_ = false;
+    std::string resolveCapStamp_;
+    int64_t resolveFrameQpc_ = 0, resolveSessionQpc_ = 0;
+    int resolvePhase_ = -1;
+    uint64_t resolvePhaseSwitch_ = UINT64_MAX, resolveCapWork_ = UINT64_MAX, resolveSizeMark_ = 0;
 };
 
 }  // namespace acmod

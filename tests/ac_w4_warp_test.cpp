@@ -1306,6 +1306,73 @@ int SIM_QVFR_TEST_MAIN() {
                       composed);
         check(composed >= 290 && !has(logx, "an exception in") && !has(logx, "QVFR given up"), what);
     }
+    // 14. (0.9.18) The resolve watch through the mod: the game resolves by ResolveSubresource in every 10th frame (both
+    // eyes); ac_resolve_watch and ac_resolve_capture on, the cycle a, j, k (60 frames each): the watch names those
+    // frames, measures them, captures the first; phase j resolves them with the game's resolve draw, phase k puts the box
+    // after every resolve draw; nothing broken.
+    {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", roles.c_str(), ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_frames", L"60", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_phases", L"ajk", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_resolve_watch", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_resolve_capture", L"1", ini.c_str());
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.a2c = true;
+        composed = refused = 0;
+        check(session(gx), "the resolve watch's session: its targets");
+        for (int f = 0; f < 200; ++f) {
+            gx.hwResolve = f % 10 == 9;
+            run(gx, 1);
+        }
+        a->session_destroyed();
+        const std::string logx = log_text().substr(logStartX);
+        std::printf("%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n", line_of(logx, "ac resolve: on (").c_str(),
+                    line_of(logx, "ac resolve: scene frame ").c_str(), line_of(logx, "ac resolve diff: ").c_str(),
+                    line_of(logx, "ac resolve capture 1 (").c_str(), line_of(logx, "ac resolve trial: phase j").c_str(),
+                    line_of(logx, "ac resolve trial: phase k").c_str(), line_of(logx, "ac resolve: session ").c_str(),
+                    line_of(logx, "ac gate resolve-diff: ").c_str());
+        size_t watched = 0, at = 0;
+        while ((at = logx.find("ac resolve: scene frame ", at)) != std::string::npos) {
+            watched += logx.compare(logx.find(": by ", at), 23, ": by ResolveSubresource") == 0 ? 1 : 0;
+            ++at;
+        }
+        const auto count_after = [&](const std::string& line, const char* what) {
+            const size_t p = line.find(what);
+            return p == std::string::npos ? -1L : std::strtol(line.c_str() + p + std::strlen(what), nullptr, 10);
+        };
+        const std::string tj = line_of(logx, "ac resolve trial: phase j"),
+                          tk = line_of(logx, "ac resolve trial: phase k");
+        // Phase j's frames: W4's resolve seeded with the game's resolve pass (its shader, not ResolveSubresource's box).
+        std::string inJ = "(none)";
+        for (size_t p = logx.find("; phase j [session "); p != std::string::npos && inJ == "(none)";
+             p = logx.find("; phase j [session ", p + 1)) {
+            const size_t s = logx.rfind('\n', p) + 1, w = logx.find("ac resolve: scene frame ", s);
+            if (w < p && has(logx.substr(w, p - w), "by ResolveSubresource"))
+                inJ = logx.substr(w, logx.find('\n', p) - w);
+        }
+        std::printf("%s\n", inJ.c_str());
+        std::snprintf(
+            what, sizeof(what),
+            "the resolve watch: %zu eye-frames named by ResolveSubresource (40 made), phase j resolved %ld by "
+            "the game's resolve draw (W4 seeded with it: %s), phase k replaced %ld resolve draws by the box; %d "
+            "of 200 composed",
+            watched, count_after(tj, "resolved by the game's resolve pixel shader "),
+            has(inJ, "resolve (known shader, linked)") && has(inJ, "its resolve the game's") ? "yes" : "NO",
+            count_after(tk, ", replaced by the box average "), composed);
+        check(has(logx, "ac resolve: on (session ") && watched >= 30 && has(logx, "ac resolve diff: scene frame ") &&
+                  has(logx, "ac gate resolve-diff: session=") && has(logx, "ac gate resolve-diff control: session=") &&
+                  has(logx, "ac resolve: session ") &&
+                  count_after(tj, "resolved by the game's resolve pixel shader ") >= 8 &&
+                  has(inJ, "resolve (known shader, linked)") && has(inJ, "its resolve the game's") &&
+                  count_after(tk, ", replaced by the box average ") >= 80 &&
+                  has(logx, "ac resolve capture 1 (scene frame ") &&
+                  line_of(logx, "ac resolve capture 1 (scene frame ").find("NOT queued") == std::string::npos &&
+                  composed >= 190 && !has(logx, "an exception in") && !has(logx, "QVFR given up"),
+              what);
+    }
     DeleteFileW(ini.c_str());
     return test_result();
 }

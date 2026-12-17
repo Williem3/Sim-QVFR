@@ -32,7 +32,8 @@ namespace acmod {
 
 // ---- The keys ----
 inline constexpr uint64_t kFenceAbFrames = 1200;  // a phase's frames by default: about 17 s at 72 a second
-inline constexpr int kFencePhases = 9;            // a..i
+inline constexpr int kFencePhases = 11;           // a..k (0.9.18: j and k, the resolve trial)
+inline constexpr int kFenceDefaultPhases = 9;     // an empty list's: a..i, as 0.9.17 (j and k only when named)
 inline constexpr int kFenceStock = kFencePhases;  // the off test's tally
 struct FenceSettings {
     bool ab = false;                    // ac_qvfr_ab
@@ -76,6 +77,8 @@ struct FenceVariant {
     bool noW4 = false;          // g: W4 off live (the focus picture by W3's transfer)
     bool a2cEyeOnly = false;    // h: alpha-to-coverage draws left to the eye (not into the focus view)
     bool guard = false;         // i: alpha-to-coverage draws' blend state re-applied with sample mask 0xffffffff
+    bool resolveGame = false;   // j: an eye's ResolveSubresource of its scene done with the game's resolve draw
+    bool resolveBox = false;    // k: every eye's scene resolve replaced by the box average (the control)
 };
 inline FenceVariant fence_variant(int phase) {
     FenceVariant v;
@@ -109,13 +112,21 @@ inline FenceVariant fence_variant(int phase) {
             v.guard = true;
             v.what = "alpha-to-coverage draws: their blend state re-applied with sample mask 0xffffffff before each";
             break;
+        case 9:
+            v.resolveGame = true;
+            v.what = "an eye's ResolveSubresource of its scene done with the game's own resolve draw as last seen";
+            break;
+        case 10:
+            v.resolveBox = true;
+            v.what = "every eye's scene resolve replaced by the box average (the control: fences go flat)";
+            break;
         default:
             break;
     }
     return v;
 }
 inline size_t fence_list_size(const FenceSettings& s) {
-    return s.list.empty() ? static_cast<size_t>(kFencePhases) : s.list.size();
+    return s.list.empty() ? static_cast<size_t>(kFenceDefaultPhases) : s.list.size();
 }
 // The place in the list at session frame `f` (0-based), its phase, and whether `f` starts one.
 inline int fence_slot(uint64_t f, const FenceSettings& s) {

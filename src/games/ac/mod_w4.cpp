@@ -570,6 +570,8 @@ void W0::w4_chain_reset(int e) {
     w4SnapMask_[e] = 0;
     w4Latest_ = -1;
     w4EyeChain_[e] = W4ChainSeen();
+    if (resolve_w4_seed(e))
+        return;  // (0.9.18, phase j: the game's resolve draw done in its ResolveSubresource's place)
     const W4HwResolve& h = w4Hw_[e];
     if (h.frame != current_ || !h.dst)
         return;

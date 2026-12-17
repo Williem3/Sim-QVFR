@@ -1502,6 +1502,16 @@ target_include_directories(ac_fence_test PRIVATE src src/mod_api)
 target_compile_definitions(ac_fence_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ac_fence_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_fence_test PRIVATE d3d11 d3dcompiler)
+# Mod 0.9.18, the resolve watch (tests/ac_resolve_test.cpp): the keys, the eye-frame's classification, the calls'
+# differences, gaps, periods and work shares, the diff measure's statistics and gate with its control; on WARP a 4x fence
+# against a sky of 40 resolved by a tone-weighted draw and by ResolveSubresource every 10th frame: the watch names those,
+# the diff measure (against the CPU reference) sets them apart, phase j and phase k (W0's own box: mod_asked_copy.cpp,
+# linked once into the runner by ac_asked_copy_test).
+sim_qvfr_test(ac_resolve_test tests/ac_resolve_test.cpp)
+target_include_directories(ac_resolve_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_resolve_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_resolve_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_resolve_test PRIVATE d3d11 d3dcompiler)
 # Mod 0.9.14 on WARP (tests/ac_cars_warp_test.cpp): two moving cars (0.9.15: one model y up, one z up, their meshes' bounds
 # read back by the mod) with four spinning wheels each and a static
 # world through the real mod DLL, the core's real hooks, vector helper and upscaler service (NGX faked): learned, handed as
@@ -2220,7 +2230,7 @@ set(SIM_QVFR_GPU_TESTS
   # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
   ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test ac_off_skip_warp_test ac_look_off_warp_test
   ac_framegen_test ac_framegen_warp_test ac_framegen_off_warp_test ac_dlss_warp_test ac_cars_warp_test
-  upscale_service_test)
+  ac_resolve_test upscale_service_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

@@ -830,6 +830,10 @@ void W0::look_collect(ID3D11DeviceContext* context, bool all) {
 }
 
 void W0::on_dispatch(void* c) {
+    if (resolveOn_) {  // (0.9.18: the resolve watch's window)
+        tick(static_cast<ID3D11DeviceContext*>(c));
+        resolve_call(ResolveCallKind::Dispatch, nullptr, 0);
+    }
     if (!lookSettings_.on) return;
     auto* context = static_cast<ID3D11DeviceContext*>(c);
     tick(context);

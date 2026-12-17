@@ -300,6 +300,7 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     cars_session_start();
     look_session_start();  // (0.9.13: ac_look_probe)
     fence_session_start();  // (0.9.17: ac_qvfr_ab, stock launches too)
+    resolve_session_start();  // (0.9.18: ac_resolve_watch, the cycle's j and k; after the fence's cycle is known)
     jitter_session_start();
     w1_session_start();
     w2_session_start();
@@ -343,6 +344,7 @@ void W0::detach() {
     if (stall_.on) log(stall_.session_line(sessions_));  // (0.9.16)
     look_session_end();  // (0.9.13: the look probe's summary and gate lines, stock launches too)
     fence_session_end();  // (0.9.17: the fence measure's last read-backs and its lines, stock launches too)
+    resolve_session_end();  // (0.9.18: the watch's session lines, stock launches too)
     gate_lines();  // (0.9.5: before W5's tally goes with W1's end)
     cost_release();
     mask_session_end();
@@ -497,6 +499,7 @@ void W0::tick(ID3D11DeviceContext* context) {
     if (current_ != UINT64_MAX) {
         const StallScope ss(stall_, "the frame's end (finish_frame, look_eye_end)");
         look_eye_end(context, 1);  // (0.9.13: the second eye's post is over at the frame's end)
+        resolve_eye_end(context, 1);  // (0.9.18)
         finish_frame();
     }
     if (stall_.on) {  // (0.9.16: the frame before's own sections, when it stalled)
@@ -576,6 +579,10 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     {
         const StallScope ss(stall_, "fence_frame_begin (the fence cycle's phase, the measure's read-backs)");
         fence_frame_begin(context);
+    }
+    if (resolveOn_) {
+        const StallScope ss(stall_, "resolve_frame_begin (the resolve watch's read-backs and lines)");
+        resolve_frame_begin(context);
     }
     // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
     marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
@@ -1057,6 +1064,7 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     if (tracker_.phase() == Phase::Post && kind == BindKind::Final8)
         w2_note_final(boundResource_);
     look_targets(kind, static_cast<DXGI_FORMAT>(colour.format));
+    if (resolveOn_) resolve_bind(kind);  // (0.9.18: the eye's binds counted, its final known)
 }
 
 void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
@@ -1066,6 +1074,7 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
     if (!(flags & D3D11_CLEAR_DEPTH) || !dsv)
         return;
     const Target cleared = describe(dsv, true);
+    if (resolveOn_) resolve_call(ResolveCallKind::ClearDepth, const_cast<void*>(cleared.resource), 0);
     copies_.written(cleared.resource);
     if (w1Settings_.on && widened_of(const_cast<void*>(cleared.resource)).widened) {
         ++w1c_.clearsDepth;
@@ -1077,6 +1086,7 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
     if (before == 0 && tracker_.eye() == 1) {
         eye0_final_done(context);
         look_eye_end(context, 0);
+        resolve_eye_end(context, 0);  // (0.9.18)
     }
     w1_eye_start(context);
     w2_eye_start(context);
@@ -1100,6 +1110,12 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
 void W0::on_clear_target(void* c, void* rtv) {
     tick(static_cast<ID3D11DeviceContext*>(c));
     w1_views_off(static_cast<ID3D11DeviceContext*>(c));
+    if (resolveOn_ && rtv) {  // (0.9.18: the watch's window)
+        ID3D11Resource* cleared = nullptr;
+        static_cast<ID3D11View*>(rtv)->GetResource(&cleared);
+        resolve_call(ResolveCallKind::ClearTarget, cleared, 0);
+        release(cleared);
+    }
     if (w1Settings_.on && rtv) {
         ID3D11Resource* cleared = nullptr;
         static_cast<ID3D11View*>(rtv)->GetResource(&cleared);
@@ -1172,6 +1188,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
             up_hw_resolve(context, tracker_.eye());  // (0.9.11: after a ResolveSubresource, the depth complete now)
             fence_post_start(context, tracker_.eye());  // (0.9.17: the cycle's marker after a ResolveSubresource)
             look_scene_end(context, tracker_.eye());
+            resolve_post_start(tracker_.eye());  // (0.9.18: a ResolveSubresource after this is said so)
         }
         w2_pass_start();
         // The eyes' scene passes keep the game's own viewport: the whole eye at 0,0.
@@ -1191,6 +1208,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
     }
     w2_census_draw();
     look_draw(context);
+    if (resolveOn_) resolve_draw(context);  // (0.9.18: scene draws counted, the resolve's window, the post's shaders)
     if ((fgenLive_ || upLive_) && boundKind_ == BindKind::Scene)  // (0.9.8: cbCamera at each eye's first scene draw)
         fgen_scene_draw(context);
     if (cameraWanted_ && boundKind_ == BindKind::Scene && tracker_.eye() == 0) {  // cbCamera bound at eye 0's first draw
@@ -1260,6 +1278,7 @@ void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
         w1_after(context);
     if (fenceOn_)
         fence_draw_after(context);  // (0.9.17: phase i's sample mask put back; the marker after a resolve draw)
+    if (resolveOn_) resolve_draw_after(context);  // (0.9.18: the resolve draw recorded; phase k's box after it)
     look_draw_after(context);
     if (check_ == Check::None && !swapped_ && unseenSwaps_.empty() && measureCandidate_ < 0)
         return;
@@ -1872,6 +1891,7 @@ void W0::on_clear_state(void* c) {
     tick(static_cast<ID3D11DeviceContext*>(c));
     w1_views_off(static_cast<ID3D11DeviceContext*>(c));
     finalPending_ = false;
+    if (resolveOn_) resolve_call(ResolveCallKind::ClearState, nullptr, 0);
     boundRtv_ = boundResource_ = nullptr;
     boundW_ = boundH_ = 0;
     boundKind_ = BindKind::None;
@@ -2023,6 +2043,7 @@ bool W0::on_copy(void* c, const SqvfrCopyCall* call) {
     if (!call || !call->dst || !call->src)
         return false;
     w2_note_copy(call->src, call->dst);  // (W2: an eye's final copied into OpenComposite's swapchain image)
+    if (resolveOn_) resolve_call(ResolveCallKind::Copy, call->dst, call->entry == SQVFR_D3D11_COPY_RESOURCE ? 0 : 1);
     copies_.written(call->dst);  // an asked-size copy of the destination is stale
     LARGE_INTEGER start;
     QueryPerformanceCounter(&start);
@@ -2075,7 +2096,9 @@ bool W0::on_resolve_replace(void* c, void* dstRes, uint32_t dstSub, void* srcRes
     const CopySide src = side_of(srcRes), dst = side_of(dstRes);
     const uint32_t W = offeredW_.load(), H = offeredH_.load();
     const auto eyeMs = [&](const CopySide& s) { return s.samples > 1 && s.askedW == W && s.askedH == H; };
-    bool replaced = false;
+    // 0.9.18: the resolve watch's note; phase j's resolve by the game's resolve draw in this call's place.
+    const bool trial = resolveOn_ && resolve_rs(context, dstRes, srcRes, format);
+    bool replaced = trial;
     if (src.texture && dst.texture && (src.widened || dst.widened || eyeMs(src))) {
         const bool drawable = (src.bind & D3D11_BIND_SHADER_RESOURCE) && (dst.bind & D3D11_BIND_RENDER_TARGET);
         const CopyPlan plan = plan_resolve(src, dst, settings_.copyFix, drawable);
@@ -2091,14 +2114,16 @@ bool W0::on_resolve_replace(void* c, void* dstRes, uint32_t dstSub, void* srcRes
         if (plan == CopyPlan::Replace) {
             const uint32_t w = std::min(src.askedW, dst.askedW), h = std::min(src.askedH, dst.askedH);
             std::string why;
-            replaced = copies_.resolve_part(context, static_cast<ID3D11Resource*>(dstRes), dstSub,
-                                            static_cast<ID3D11Resource*>(srcRes), srcSub, format, w, h, why);
-            note = replaced ? printf_string("W0 resolved the eye's part 0,0 %ux%u as %s, the samples averaged", w, h,
-                                            format_name(format).c_str())
-                            : why;
+            if (!trial)
+                replaced = copies_.resolve_part(context, static_cast<ID3D11Resource*>(dstRes), dstSub,
+                                                static_cast<ID3D11Resource*>(srcRes), srcSub, format, w, h, why);
+            note = trial      ? std::string("phase j: the game's resolve draw replayed over the eye's part")
+                   : replaced ? printf_string("W0 resolved the eye's part 0,0 %ux%u as %s, the samples averaged", w, h,
+                                              format_name(format).c_str())
+                              : why;
             // W4 (0.8.0): the eye's scene colour resolved by the game itself: its post's resolve this frame.
             if (replaced && srcRes == sceneResource_ && dst.samples == 1) {
-                w4_note_resolve(dstRes, format);
+                if (!trial) w4_note_resolve(dstRes, format);  // (phase j seeds W4 itself: resolve_w4_seed)
                 const int e = tracker_.eye();
                 if (upStarted_ && (e == 0 || e == 1)) {  // (0.9.11: evaluated at the post's first draw)
                     upHwTarget_[e] = dstRes;
