@@ -38,7 +38,7 @@ struct UpscaleSettings {
     bool jitter = true;         // ac_upscale_jitter: 0 the views not jittered (evaluated with jitter 0, 0)
     bool jitterAlways = false;  // ac_jitter_always: 1 the views jittered while nothing is evaluated
     double clamp = 0;           // ac_upscale_clamp: v > 0 the colour handed limited to v x the scene's level
-    int depth = 0;              // ac_upscale_depth: 0 sample 0, 1 the nearest of the pixel's samples, 2 of a 3x3
+    int depth = 0;  // ac_upscale_depth: 0 sample 0, 1 the nearest of the pixel's samples, 2 of a 3x3, 3 the farthest
     bool eyes = true;           // ac_upscale_eyes: 0 the eyes not evaluated (shown as drawn, not jittered)
     bool focus = true;          // ac_upscale_focus: 0 the focus views not evaluated (shown as drawn, not jittered)
     bool ab = false;            // ac_upscale_ab: 1 the variants in turn (kUpAbPhases), the measure on
@@ -54,7 +54,7 @@ inline UpscaleSettings upscale_settings(int on, int selftest, int jitter = -1, i
     s.jitter = jitter != 0;
     s.jitterAlways = always == 1;
     s.clamp = clamp > 0 ? static_cast<double>(clamp) : 0.0;
-    s.depth = depth == 1 || depth == 2 ? depth : 0;
+    s.depth = depth >= 1 && depth <= 3 ? depth : 0;
     s.eyes = eyes != 0;
     s.focus = focus != 0;
     s.ab = ab == 1;
@@ -74,9 +74,11 @@ struct UpVariant {
     bool off = false;                // nothing evaluated, nothing jittered
     bool maskDrawn = true;           // the mod's focus mask drawn into the focus views' depth
     bool maskInputs = false;         // the mask's hole repaired in the focus views' inputs
+    float jitterScale = 1;           // the service's jitter scaled (drawn and handed alike)
 };
-inline constexpr uint64_t kUpAbFrames = 600;  // a phase's frames (about 8 s at 72 a second)
-inline constexpr int kUpAbPhases = 11;        // A..K
+// A phase's frames: about 8 s at 72 a second; the 13 phases about 108 s, twice in a 4-minute drive (about 87 s at 90).
+inline constexpr uint64_t kUpAbFrames = 600;
+inline constexpr int kUpAbPhases = 13;  // A..M
 inline UpVariant up_ab_variant(int phase) {
     UpVariant v;
     v.letter = static_cast<char>('A' + phase);
@@ -112,6 +114,12 @@ inline UpVariant up_ab_variant(int phase) {
         case 10:
             v.maskInputs = true, v.what = "the mask's hole repaired in the focus views' inputs";
             break;
+        case 11:
+            v.depth = 3, v.what = "depth the farthest of the pixel's samples (the background through a fence)";
+            break;
+        case 12:
+            v.jitterScale = 0.5f, v.what = "the jitter at half its amplitude (drawn and handed alike)";
+            break;
         default:
             v.what = "today's (the hole as drawn)";
             break;
@@ -146,7 +154,7 @@ inline UpVariant up_variant(const UpscaleSettings& s, uint64_t sessionFrame) {
 inline bool up_variant_same_input(const UpVariant& a, const UpVariant& b) {
     return a.clamp == b.clamp && a.depth == b.depth && a.jitterEyes == b.jitterEyes && a.jitterFocus == b.jitterFocus &&
            a.eyes == b.eyes && a.focus == b.focus && a.off == b.off && a.maskDrawn == b.maskDrawn &&
-           a.maskInputs == b.maskInputs;
+           a.maskInputs == b.maskInputs && a.jitterScale == b.jitterScale;
 }
 
 // The rectangles a view hands the service (x, y, w, h each): its colour in its texture, its depth in the mod's copy (the

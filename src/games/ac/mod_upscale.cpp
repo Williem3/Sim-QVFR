@@ -162,6 +162,8 @@ void W0::up_session_start() {
     upMeasured_[0] = upMeasured_[1] = 0;
     upEyeColourFrame_[0] = upEyeColourFrame_[1] = UINT64_MAX;
     upHoleFrame_[0] = upHoleFrame_[1] = UINT64_MAX;
+    upPhaseLast_[0] = upPhaseLast_[1] = 0;
+    upMeasure_.restart();
     if (!upLive_) {
         if (upSettings_.on)
             up_log(printf_string("ac upscale: off (session %u): %s; the views drawn as today", sessions_,
@@ -192,10 +194,11 @@ void W0::up_session_start() {
         "measure %s",
         sessions_,
         k.ab ? printf_string(
-                   "ac_upscale_ab 1: the phases A-K in turn, %llu frames each, then again (A today's with the "
+                   "ac_upscale_ab 1: the phases A-M in turn, %llu frames each, then again (A today's with the "
                    "hole as drawn, B clamp 16, C clamp 64, D depth nearest of the samples, E depth nearest of "
                    "a 3x3, F no jitter, G the upscaler off, H the eyes only, I the focus views only, J the focus "
-                   "mask not drawn, K the hole repaired); each switch resets the upscaler's history",
+                   "mask not drawn, K the hole repaired, L depth the farthest of the samples, M the jitter at half "
+                   "its amplitude, drawn and handed alike); each switch resets the upscaler's history",
                    static_cast<unsigned long long>(kUpAbFrames))
                    .c_str()
              : printf_string(
@@ -208,6 +211,7 @@ void W0::up_session_start() {
                        : "off",
                    k.depth == 1   ? "the nearest of each pixel's samples (ac_upscale_depth 1)"
                    : k.depth == 2 ? "the nearest of a 3x3 of those (ac_upscale_depth 2)"
+                   : k.depth == 3 ? "the farthest of each pixel's samples (ac_upscale_depth 3)"
                                   : "sample 0 (as before)",
                    k.eyes ? "evaluated" : "NOT evaluated (ac_upscale_eyes 0: as drawn, not jittered)",
                    k.focus ? "evaluated" : "NOT evaluated (ac_upscale_focus 0: as drawn, not jittered)")
@@ -241,6 +245,7 @@ void W0::up_variant_frame() {
         for (bool& r : upVarReset_) r = true;
     upVarJitterEyes_.store(upVar_.jitterEyes && !upVar_.off, std::memory_order_release);
     upVarOff_.store(upVar_.off, std::memory_order_release);
+    upVarJitterScale_.store(upVar_.jitterScale, std::memory_order_release);
 }
 
 // A shader view of `r` as `f`, made once and kept while `r` stays the one at `slot`.
@@ -270,7 +275,7 @@ void W0::up_measure_read(ID3D11DeviceContext* context, bool wait) {
             ++it;
             continue;
         }
-        if (f.c[kUmZRest][kUmPixels] || f.total(kUmPixels)) upUm_[it->phase][it->slot].add(f);
+        if (f.c[kUmZRest][kUmPixels] || f.total(kUmPixels)) upUm_[it->phase][it->slot].add(f, it->jitterPhase);
         drop(it->staging);
         it = upUmPending_.erase(it);
     }
@@ -307,6 +312,8 @@ void W0::up_measure_lines() {
             const char letter = ph < kUpAbPhases ? static_cast<char>('A' + ph) : '-';
             bool pass = false;
             up_log(um_gate_line(letter, views[slot], t, ph == 6, pass) + printf_string(" [session %u]", sessions_));
+            bool flipPass = false;
+            up_log(um_flips_line(letter, views[slot], t, flipPass) + printf_string(" [session %u]", sessions_));
             rank.emplace_back(t.mean(kUmFcS) + t.mean(kUmFlS) + 100.0 * (t.mean(kUmHTiles) + t.mean(kUmVTiles)),
                               letter);
         }
@@ -525,6 +532,7 @@ void W0::up_eye_start(int e) {
     {
         std::lock_guard<std::mutex> guard(upMutex_);
         u.jitterOn = upLocate_.frame != UINT64_MAX && upLocate_.on[v];
+        u.phase = upLocate_.phase[v];
         u.j[0] = u.jitterOn ? upLocate_.j[v][0] : 0.0f;
         u.j[1] = u.jitterOn ? upLocate_.j[v][1] : 0.0f;
     }
@@ -551,8 +559,8 @@ void W0::up_eye_start(int e) {
     j.outputHeight = f.oh;
     f.jitterOn = g.valid && !w1OffFrame_ && sqvfr::upscale_jitter(host_, j);
     const bool focusJitter = f.jitterOn && upVar_.jitterFocus && !upVar_.off;  // (0.9.15: the variant's)
-    f.j[0] = focusJitter ? j.jitter[0] : 0.0f;
-    f.j[1] = focusJitter ? j.jitter[1] : 0.0f;
+    f.j[0] = focusJitter ? j.jitter[0] * upVar_.jitterScale : 0.0f;
+    f.j[1] = focusJitter ? j.jitter[1] * upVar_.jitterScale : 0.0f;
     f.handed[0] = selftest ? -f.j[0] : f.j[0];
     f.handed[1] = selftest ? -f.j[1] : f.j[1];
     if (g.valid) up_focus_remap(g.remap0, u.clip[0], u.clip[1], f.j[0], f.j[1], f.rw, f.rh, g.remap);
@@ -798,9 +806,11 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
         ID3D11Buffer* st = upMeasure_.measure(context, 0, upEyeColour_[e], measIn, mg, org,
                                               static_cast<ID3D11ShaderResourceView*>(u.out.motion), nullptr, org, 1.0f);
         if (st) {
-            upUmPending_.push_back({st, current_, upSettings_.ab ? up_ab_phase(upSessionFrames_ - 1) : kUpAbPhases, 0});
+            upUmPending_.push_back(
+                {st, current_, upSettings_.ab ? up_ab_phase(upSessionFrames_ - 1) : kUpAbPhases, 0, upPhaseLast_[0]});
             ++upMeasured_[0];
         }
+        upPhaseLast_[0] = u.phase;
     };
     if (!evaluate) {  // (0.9.15: not evaluated this frame: the eye shown as drawn)
         ++upSkipped_[v];
@@ -1087,9 +1097,11 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D*
             vectorsOk ? static_cast<ID3D11ShaderResourceView*>(u.out.motion) : nullptr,
             upHoleFrame_[e] == current_ ? w4_view(upHole_[e], DXGI_FORMAT_R8_UNORM) : nullptr, holeOrg, 1.0f);
         if (st) {
-            upUmPending_.push_back({st, current_, upSettings_.ab ? up_ab_phase(upSessionFrames_ - 1) : kUpAbPhases, 1});
+            upUmPending_.push_back(
+                {st, current_, upSettings_.ab ? up_ab_phase(upSessionFrames_ - 1) : kUpAbPhases, 1, upPhaseLast_[1]});
             ++upMeasured_[1];
         }
+        upPhaseLast_[1] = upView_[g.view & 1].phase;
     };
     bool ok = false;
     if (!evaluate) ++upSkipped_[v];

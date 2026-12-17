@@ -74,6 +74,7 @@ void W0::jitter_views(SqvfrView* views, uint32_t count) {
         const uint64_t frame = frame_.load(std::memory_order_acquire);
         const uint32_t w = offeredW_.load(), h = offeredH_.load();
         const bool jitterEyes = upVarJitterEyes_.load(std::memory_order_acquire);
+        const float scale = upVarJitterScale_.load(std::memory_order_acquire);  // (phase M: half the amplitude)
         std::lock_guard<std::mutex> guard(upMutex_);
         if (upLocate_.frame != frame || upLocate_.w != w || upLocate_.h != h) {
             upLocate_.frame = frame;
@@ -86,8 +87,9 @@ void W0::jitter_views(SqvfrView* views, uint32_t count) {
                 j.renderHeight = j.outputHeight = h;
                 upLocate_.on[v] = sqvfr::upscale_jitter(host_, j);
                 const bool use = upLocate_.on[v] && jitterEyes;
-                upLocate_.j[v][0] = use ? j.jitter[0] : 0.0f;
-                upLocate_.j[v][1] = use ? j.jitter[1] : 0.0f;
+                upLocate_.j[v][0] = use ? j.jitter[0] * scale : 0.0f;
+                upLocate_.j[v][1] = use ? j.jitter[1] * scale : 0.0f;
+                upLocate_.phase[v] = j.phase;
                 upLocate_.own[v] = always && !upLocate_.on[v];
                 if (upLocate_.own[v]) up_own_jitter(frame, upLocate_.j[v][0], upLocate_.j[v][1]);
             }

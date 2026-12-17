@@ -70,7 +70,8 @@ struct CarsDraw {
     uint32_t objectMaps = 0;
     // 0.9.12: what a draw-time rule could look at, and where its per-object buffer's copy sits in the frame's copy.
     uint32_t stride = 0;  // vertex buffer 0's stride (the input layout's own description isn't readable)
-    uint32_t om = 0;      // 1 blend on (target 0), 2 depth test on, 4 depth written
+    uint32_t om = 0;      // 1 blend on (target 0), 2 depth test on, 4 depth written, 8 alpha-to-coverage (0.9.15)
+    uint32_t sampleMask = 0xffffffffu;  // 0.9.15: the output merger's sample mask
     int32_t world = -1;   // the copy's index (cbPerObject at kCarsWorldBase + kCarsObjectBytes x index), -1 none
 };
 

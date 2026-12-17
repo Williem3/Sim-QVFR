@@ -81,6 +81,13 @@ float nearest(int2 q) {
     for (uint i = 1; i < n; ++i) d = nearer(d, ms.Load(q, i));
     return d;
 }
+float farthest(int2 q) {  // (mode 3: the background through a fence)
+    uint w, h, n;
+    ms.GetDimensions(w, h, n);
+    float d = ms.Load(q, 0);
+    for (uint i = 1; i < n; ++i) d = mode.y ? min(d, ms.Load(q, i)) : max(d, ms.Load(q, i));
+    return d;
+}
 float PS(float4 p : SV_Position) : SV_Target {
     int2 q = int2(p.xy);
     bool inFocus = focus.z > 0 && inRect(p.xy, focus);
@@ -90,6 +97,7 @@ float PS(float4 p : SV_Position) : SV_Target {
     }
     if (mode.x == 0) return ms.Load(q, 0);
     if (mode.x == 1) return nearest(q);
+    if (mode.x == 3) return farthest(q);
     float4 r = inFocus ? focus : eyeRect;
     int2 lo = int2(r.xy), hi = int2(r.xy + r.zw) - 1;
     float d = nearest(q);
@@ -249,7 +257,7 @@ void CS(uint3 id : SV_DispatchThreadID) {
     }
     // 0.9.15: the copy as the upscaler's variant asks (mode 0 without the hole repaired: depth_copy itself).
     struct DepthEx {
-        int mode = 0;             // 0 sample 0, 1 the nearest of the pixel's samples, 2 of a 3x3 of those
+        int mode = 0;  // 0 sample 0, 1 the nearest of the pixel's samples, 2 of a 3x3 of those, 3 the farthest
         bool reversed = false;    // nearer = larger
         bool repairHole = false;  // the focus view's mask hole given the eye's depth at its place
         float focus[4] = {};      // the focus view's rectangle in the target

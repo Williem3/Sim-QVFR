@@ -222,10 +222,12 @@ void W0::cars_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
         float factor[4];
         UINT mask = 0;
         context->OMGetBlendState(&bs, factor, &mask);
+        d.sampleMask = mask;
         if (bs) {
             D3D11_BLEND_DESC bd = {};
             bs->GetDesc(&bd);
             d.om |= bd.RenderTarget[0].BlendEnable ? 1u : 0u;
+            d.om |= bd.AlphaToCoverageEnable ? 8u : 0u;  // (0.9.15: how fences are drawn)
             drop(bs);
         }
         ID3D11DepthStencilState* ds = nullptr;
@@ -532,7 +534,45 @@ void W0::cars_lines(int no, bool second) {
         marks.empty() ? "none" : marks.c_str(), groups.size(), static_cast<unsigned long long>(carGroups),
         groups.empty() ? 0.0 : static_cast<double>(d0.size()) / static_cast<double>(groups.size()),
         static_cast<unsigned long long>(maxDraws), objects.size(), static_cast<unsigned long long>(objectMaps),
-        static_cast<unsigned long long>(doubled), d0.size()));
+        static_cast<unsigned long long>(doubled),
+        d0.size()));  // 0.9.15: how see-through geometry (catch fences) is drawn: the scene draws by their output-merger state.
+    {
+        uint64_t a2c = 0, a2cIdx = 0, blend = 0, blendIdx = 0, opaque = 0, opaqueIdx = 0, a2cBlend = 0;
+        std::vector<std::pair<uint32_t, uint64_t>> masks;
+        std::vector<uint64_t> a2cPs;
+        for (const CarsDraw& d : d0) {
+            const uint64_t idx = static_cast<uint64_t>(d.count) * std::max<uint32_t>(1, d.instances);
+            const bool ac = (d.om & 8u) != 0, bl = (d.om & 1u) != 0;
+            a2c += ac ? 1 : 0;
+            a2cIdx += ac ? idx : 0;
+            blend += bl ? 1 : 0;
+            blendIdx += bl ? idx : 0;
+            a2cBlend += ac && bl ? 1 : 0;
+            opaque += !ac && !bl ? 1 : 0;
+            opaqueIdx += !ac && !bl ? idx : 0;
+            if (ac && std::find(a2cPs.begin(), a2cPs.end(), d.ps) == a2cPs.end()) a2cPs.push_back(d.ps);
+            auto it = std::find_if(masks.begin(), masks.end(), [&](const auto& m) { return m.first == d.sampleMask; });
+            if (it == masks.end())
+                masks.emplace_back(d.sampleMask, 1);
+            else
+                ++it->second;
+        }
+        std::string maskText;
+        for (const auto& m : masks)
+            maskText += printf_string("%s0x%08x x%llu", maskText.empty() ? "" : ", ", m.first,
+                                      static_cast<unsigned long long>(m.second));
+        log(printf_string(
+            "ac probe: cars census %d%s output merger (eye 0's scene draws, how see-through geometry such as catch "
+            "fences is drawn): alpha-to-coverage %llu draws (%llu indices, %zu distinct pixel shaders; %llu of them "
+            "blended too), blended %llu (%llu indices), neither %llu (%llu indices: an alpha test by discard in a "
+            "pixel "
+            "shader isn't visible in the state); sample masks: %s; their share of the eye's pixels not measured (no "
+            "per-draw pixel count is kept)",
+            no + 1, second ? "b" : "a", static_cast<unsigned long long>(a2c), static_cast<unsigned long long>(a2cIdx),
+            a2cPs.size(), static_cast<unsigned long long>(a2cBlend), static_cast<unsigned long long>(blend),
+            static_cast<unsigned long long>(blendIdx), static_cast<unsigned long long>(opaque),
+            static_cast<unsigned long long>(opaqueIdx), maskText.empty() ? "none" : maskText.c_str()));
+    }
     // The buffers by stage, slot and size (16 most bound): markers and multi-matrix ones (wheels, drivers, flex).
     std::string bufs;
     for (size_t i = 0; i < sig.size() && i < 16; ++i) {

@@ -77,12 +77,19 @@ struct UmFrame {
     uint32_t map[kUmMapY][kUmMapX] = {};
     // the longest run of each orientation (packed: len << 24 | row-or-col << 12 | start), per zone
     uint32_t hRun[kUmZones] = {}, vRun[kUmZones] = {};
+    // 0.9.15, flips (tiles of kUmFlipTile, at the frame before this one): [0] the input, [1] the output; the tiles
+    // judged (still: their mean vector under kUmStillPx in all three frames); per kind the flipping tiles' sums of their
+    // two states' tone-mapped luma and chroma (A the frames around, B the frame that flipped) and B's colour; a map.
+    uint32_t flips[2] = {}, still = 0;
+    double state[2][7] = {};  // LA, LB, CA, CB, R, G, B (sums over the flipping tiles)
+    uint32_t flipMap[2][kUmMapY][kUmMapX] = {};
     uint32_t total(int counter) const {
         uint32_t n = 0;
         for (int z = 0; z < kUmZones; ++z) n += c[z][counter];
         return n;
     }
 };
+inline constexpr uint32_t kUmAccBytes = 4096;  // the GPU's counts (uints; flips from 256)
 inline constexpr uint32_t kUmBufferUints = kUmZones * kUmCounters + 4 + kUmMapX * kUmMapY + 2 * kUmZones;
 inline uint32_t um_pack_run(uint32_t len, uint32_t at, uint32_t start) {
     return ((std::min<uint32_t>)(len, 255) << 24) | ((std::min<uint32_t>)(at, 4095) << 12) |
@@ -99,6 +106,21 @@ inline void um_unpack(const uint32_t* u, UmFrame& f) {
     i += kUmMapX * kUmMapY;
     std::memcpy(f.hRun, &u[i], sizeof(f.hRun));
     std::memcpy(f.vRun, &u[i + kUmZones], sizeof(f.vRun));
+}
+
+// ---- 0.9.15: flips (a tile that went and came back: a see-through fence turning solid for a frame) ----
+// Tiles of kUmFlipTile output pixels, their mean tone-mapped colour in the input (at its place) and the output, and their
+// mean vector length (output pixels). A tile flips at frame t-1 when t-1 differs from t-2 and from t by more than
+// kUmFlipDiffer while t-2 and t agree within kUmFlipBack; only still tiles are judged (mean vector under kUmStillPx in all
+// three frames: plain motion doesn't count; not motion-compensated).
+inline constexpr int kUmFlipTile = 16;
+inline constexpr float kUmFlipDiffer = 0.05f, kUmFlipBack = 0.025f, kUmStillPx = 2.0f;
+struct UmTile {
+    float out[3] = {}, in[3] = {};
+    float vec = 0;
+};
+inline float um_dist3(const float* a, const float* b) {
+    return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
 }
 
 // The view's geometry for the zones (output pixels): its size; the focus rectangle inside it (w 0: none); the input's
@@ -254,6 +276,65 @@ inline UmFrame um_measure_ref(const std::vector<float>& out, const std::vector<f
     return f;
 }
 
+// The tiles' means of a frame (the CPU reference of the GPU's tile pass): `out`, `in` as um_measure_ref's, `mv` may be null.
+inline std::vector<UmTile> um_tiles_ref(const std::vector<float>& out, const std::vector<float>& in,
+                                        const UmGeometry& g, float level, const std::vector<float>* mv) {
+    const int tx = (g.w + kUmFlipTile - 1) / kUmFlipTile, ty = (g.h + kUmFlipTile - 1) / kUmFlipTile;
+    std::vector<UmTile> t(static_cast<size_t>(tx) * ty);
+    std::vector<int> n(t.size(), 0);
+    for (int y = 0; y < g.h; ++y)
+        for (int x = 0; x < g.w; ++x) {
+            const size_t k = static_cast<size_t>(y / kUmFlipTile) * tx + x / kUmFlipTile;
+            const int ix = (std::min)(g.inW - 1, static_cast<int>((x + 0.5f) * g.scaleX)),
+                      iy = (std::min)(g.inH - 1, static_cast<int>((y + 0.5f) * g.scaleY));
+            const float* o = &out[(static_cast<size_t>(y) * g.w + x) * 4];
+            const float* i = &in[(static_cast<size_t>(iy) * g.inW + ix) * 4];
+            const float ko = 1.0f / (level + (std::max)(0.0f, um_y(o))),
+                        ki = 1.0f / (level + (std::max)(0.0f, um_y(i)));
+            for (int c = 0; c < 3; ++c) {
+                t[k].out[c] += (std::max)(0.0f, o[c]) * ko;
+                t[k].in[c] += (std::max)(0.0f, i[c]) * ki;
+            }
+            if (mv) {
+                const float* v = &(*mv)[(static_cast<size_t>(iy) * g.inW + ix) * 2];
+                t[k].vec += std::sqrt(v[0] * v[0] / (g.scaleX * g.scaleX) + v[1] * v[1] / (g.scaleY * g.scaleY));
+            }
+            ++n[k];
+        }
+    for (size_t k = 0; k < t.size(); ++k)
+        if (n[k]) {
+            for (int c = 0; c < 3; ++c) {
+                t[k].out[c] /= n[k];
+                t[k].in[c] /= n[k];
+            }
+            t[k].vec /= n[k];
+        }
+    return t;
+}
+// Flips at the middle frame of three (the CPU reference of the GPU's flip pass), into `f` (flips, still, states, map).
+inline void um_flips_ref(const std::vector<UmTile>& a, const std::vector<UmTile>& b, const std::vector<UmTile>& c,
+                         int tx, int ty, UmFrame& f) {
+    for (size_t k = 0; k < b.size() && k < a.size() && k < c.size(); ++k) {
+        if ((std::max)((std::max)(a[k].vec, b[k].vec), c[k].vec) >= kUmStillPx) continue;
+        ++f.still;
+        for (int kind = 0; kind < 2; ++kind) {
+            const float* A = kind ? a[k].out : a[k].in;
+            const float* B = kind ? b[k].out : b[k].in;
+            const float* C = kind ? c[k].out : c[k].in;
+            if (!(um_dist3(A, B) > kUmFlipDiffer && um_dist3(C, B) > kUmFlipDiffer && um_dist3(A, C) < kUmFlipBack))
+                continue;
+            ++f.flips[kind];
+            const float la = um_y(A), lb = um_y(B);
+            const float ca[3] = {A[0] - la, A[1] - la, A[2] - la}, cb[3] = {B[0] - lb, B[1] - lb, B[2] - lb};
+            const float zero[3] = {0, 0, 0};
+            const double add[7] = {la, lb, um_dist3(ca, zero), um_dist3(cb, zero), B[0], B[1], B[2]};
+            for (int q = 0; q < 7; ++q) f.state[kind][q] += add[q];
+            const int x = static_cast<int>(k % tx), y = static_cast<int>(k / tx);
+            ++f.flipMap[kind][(std::min)(kUmMapY - 1, y * kUmMapY / ty)][(std::min)(kUmMapX - 1, x * kUmMapX / tx)];
+        }
+    }
+}
+
 // ---- A phase's tally (eye or focus view) and its gate line ----
 struct UmTally {
     uint64_t frames = 0, withAny = 0;
@@ -265,8 +346,20 @@ struct UmTally {
     std::vector<uint32_t> topH,
         topV;  // the longest runs seen (packed), with their zone in the low bits' place kept apart
     std::vector<int> topHZone, topVZone;
-    void add(const UmFrame& f) {
+    // 0.9.15, flips: sums a frame, frames with any in the output, by the jitter's phase (of the frame that flipped)
+    double flipSum[2] = {}, stillSum = 0, stateSum[2][7] = {};
+    uint64_t framesFlipOut = 0, byPhase[2][32] = {}, flipMap[2][kUmMapY][kUmMapX] = {};
+    void add(const UmFrame& f, uint32_t jitterPhase = 0) {
         ++frames;
+        for (int k = 0; k < 2; ++k) {
+            flipSum[k] += f.flips[k];
+            byPhase[k][jitterPhase % 32] += f.flips[k];
+            for (int q = 0; q < 7; ++q) stateSum[k][q] += f.state[k][q];
+            for (int y = 0; y < kUmMapY; ++y)
+                for (int x = 0; x < kUmMapX; ++x) flipMap[k][y][x] += f.flipMap[k][y][x];
+        }
+        stillSum += f.still;
+        framesFlipOut += f.flips[1] ? 1 : 0;
         bool any = false;
         for (int k = 0; k < kUmCounters; ++k) {
             const uint32_t t = f.total(k);
@@ -313,6 +406,45 @@ inline std::string um_runs_text(const std::vector<uint32_t>& top, const std::vec
                            horizontal ? "row" : "column", (top[i] >> 12) & 4095, top[i] & 4095, um_zone_name(zones[i]));
     return s.empty() ? "none" : s;
 }
+// A phase's flips line: PASS when the output's flips a frame stay under kUmPassFlips. The input's flips (the colour
+// handed: the game's own picture as the jitter moves it) beside them tell the jitter's part from the upscaler's.
+inline constexpr double kUmPassFlips = 0.5;
+inline std::string um_flips_line(char phase, const char* view, const UmTally& t, bool& pass) {
+    const double fr = t.frames ? static_cast<double>(t.frames) : 1.0;
+    pass = t.frames > 0 && t.flipSum[1] / fr <= kUmPassFlips;
+    const auto states = [&](int k) {
+        const double n = t.flipSum[k] > 0 ? t.flipSum[k] : 1.0;
+        return printf_string("around L %.3f C %.3f -> flipped L %.3f C %.3f colour %.3f %.3f %.3f",
+                             t.stateSum[k][0] / n, t.stateSum[k][2] / n, t.stateSum[k][1] / n, t.stateSum[k][3] / n,
+                             t.stateSum[k][4] / n, t.stateSum[k][5] / n, t.stateSum[k][6] / n);
+    };
+    const auto hist = [&](int k) {
+        std::string h;
+        for (int i = 0; i < 32; ++i)
+            h += printf_string("%s%llu", i ? " " : "", static_cast<unsigned long long>(t.byPhase[k][i]));
+        return h;
+    };
+    std::string map;
+    for (int y = 0; y < kUmMapY; ++y) {
+        map += y ? " | " : "";
+        for (int x = 0; x < kUmMapX; ++x)
+            map += printf_string("%s%llu", x ? " " : "", static_cast<unsigned long long>(t.flipMap[1][y][x]));
+    }
+    return printf_string(
+        "ac gate dlss-flips: phase=%c view=%s flips_in=%.2f flips_out=%.2f (tiles of %d px a frame) still_tiles=%.0f "
+        "(%.3f%% / %.3f%% of them flipping) frames_with_out_flips=%.1f%% frames=%llu; input states: %s; output states: "
+        "%s; output flips by the jitter's phase (0-31): %s; input's: %s; output flips' map (16x9, the session's "
+        "total): %s -> %s",
+        phase, view, t.flipSum[0] / fr, t.flipSum[1] / fr, kUmFlipTile, t.stillSum / fr,
+        t.stillSum > 0 ? 100.0 * t.flipSum[0] / t.stillSum : 0.0,
+        t.stillSum > 0 ? 100.0 * t.flipSum[1] / t.stillSum : 0.0, 100.0 * static_cast<double>(t.framesFlipOut) / fr,
+        static_cast<unsigned long long>(t.frames), states(0).c_str(), states(1).c_str(), hist(1).c_str(),
+        hist(0).c_str(), map.c_str(),
+        !t.frames ? "CHECK (no frame measured)"
+        : pass    ? "PASS"
+                  : "CHECK (the output's flips a frame above 0.5)");
+}
+
 // A phase's line: PASS when the strictly foreign pixels and line tiles a frame stay near nothing (`baseline`: phase G,
 // whose output is its input: anything there means the measure is wrong).
 inline constexpr double kUmPassForeign = 50.0;  // strictly foreign pixels a frame (mean), all zones
@@ -557,12 +689,91 @@ float4 PS(float4 p : SV_Position) : SV_Target {
     if (hole.Load(int3(q, 0)) < 0.5) return src.Load(int3(q, 0));
     return eye.SampleLevel(lin, map.xy + p.xy * map.zw, 0);
 })";
-        std::vector<uint8_t> cs, lv, vs, cl, fi;
+        // 0.9.15, flips: the tiles' means of a frame (output and input, tone-mapped; the mean vector), then the flips at
+        // the frame before (from three frames' tiles), into the counts' buffer from uint 256.
+        static const char kTiles[] = R"(
+cbuffer K : register(b0) { int4 size; int4 org; float4 scale; float4 focus; float4 th; float4 k; int4 flags; };
+// flags.z vectors bound, flags.w the tiles across
+Texture2D<float4> outTex : register(t0);
+Texture2D<float4> inTex : register(t1);
+Texture2D<float2> mv : register(t2);
+StructuredBuffer<float> levelBuf : register(t5);
+RWStructuredBuffer<float4> tileOut : register(u0);  // the output's mean, the mean vector length (output px)
+RWStructuredBuffer<float4> tileIn : register(u1);   // the input's mean
+groupshared float4 g_o[256], g_i[256];
+float Y(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+float3 tone(float3 c, float level) { return max(c, 0) / (level + max(Y(c), 0)); }
+[numthreads(16, 16, 1)]
+void CS(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    int2 p = int2(gid.xy) * 16 + int2(tid.xy);
+    float level = levelBuf[0] > 0 ? levelBuf[0] : k.w;
+    float4 o = 0, i = 0;
+    if (all(p < size.xy)) {
+        int2 ip = min(int2((float2(p) + 0.5) * scale.xy), size.zw - 1);
+        o = float4(tone(outTex.Load(int3(p, 0)).rgb, level), 1);
+        i.rgb = tone(inTex.Load(int3(org.xy + ip, 0)).rgb, level);
+        if (flags.z) i.a = length(mv.Load(int3(ip, 0)) / scale.xy);
+    }
+    g_o[gi] = o;
+    g_i[gi] = i;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (gi < s) {
+            g_o[gi] += g_o[gi + s];
+            g_i[gi] += g_i[gi + s];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0) {
+        float n = max(g_o[0].a, 1);
+        uint t = gid.y * flags.w + gid.x;
+        tileOut[t] = float4(g_o[0].rgb / n, g_i[0].a / n);
+        tileIn[t] = float4(g_i[0].rgb / n, 0);
+    }
+})";
+        static const char kFlips[] = R"(
+cbuffer K : register(b0) { int4 tiles; float4 th; };  // tiles across, down; th: differ, back, still px
+StructuredBuffer<float4> oA : register(t0);
+StructuredBuffer<float4> oB : register(t1);
+StructuredBuffer<float4> oC : register(t2);
+StructuredBuffer<float4> iA : register(t3);
+StructuredBuffer<float4> iB : register(t4);
+StructuredBuffer<float4> iC : register(t5);
+RWByteAddressBuffer acc : register(u0);
+float Y(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+void judge(uint kind, float3 a, float3 b, float3 c, uint t) {
+    if (!(length(a - b) > th.x && length(c - b) > th.x && length(a - c) < th.y)) return;
+    acc.InterlockedAdd((256 + kind) * 4, 1);
+    float la = Y(a), lb = Y(b);
+    uint base = (259 + 7 * kind) * 4;
+    acc.InterlockedAdd(base, uint(la * 1000));
+    acc.InterlockedAdd(base + 4, uint(lb * 1000));
+    acc.InterlockedAdd(base + 8, uint(length(a - la) * 1000));
+    acc.InterlockedAdd(base + 12, uint(length(b - lb) * 1000));
+    acc.InterlockedAdd(base + 16, uint(b.r * 1000));
+    acc.InterlockedAdd(base + 20, uint(b.g * 1000));
+    acc.InterlockedAdd(base + 24, uint(b.b * 1000));
+    uint x = t % tiles.x, y = t / tiles.x;
+    acc.InterlockedAdd((280 + 144 * kind + min(8u, y * 9 / tiles.y) * 16 + min(15u, x * 16 / tiles.x)) * 4, 1);
+}
+[numthreads(64, 1, 1)]
+void CS(uint3 id : SV_DispatchThreadID) {
+    uint t = id.x;
+    if (t >= uint(tiles.x * tiles.y)) return;
+    float4 a = oA[t], b = oB[t], c = oC[t];
+    if (max(max(a.w, b.w), c.w) >= th.z) return;
+    acc.InterlockedAdd(258 * 4, 1);
+    judge(0, iA[t].rgb, iB[t].rgb, iC[t].rgb, t);
+    judge(1, a.rgb, b.rgb, c.rgb, t);
+})";
+        std::vector<uint8_t> cs, lv, vs, cl, fi, ti, fl;
         bool ok = compile(kCs, sizeof(kCs) - 1, "CS", "cs_5_0", cs) &&
                   compile(kLevel, sizeof(kLevel) - 1, "CS", "cs_5_0", lv) &&
                   compile(kVs, sizeof(kVs) - 1, "VS", "vs_5_0", vs) &&
                   compile(kClamp, sizeof(kClamp) - 1, "PS", "ps_5_0", cl) &&
-                  compile(kFill, sizeof(kFill) - 1, "PS", "ps_5_0", fi);
+                  compile(kFill, sizeof(kFill) - 1, "PS", "ps_5_0", fi) &&
+                  compile(kTiles, sizeof(kTiles) - 1, "CS", "cs_5_0", ti) &&
+                  compile(kFlips, sizeof(kFlips) - 1, "CS", "cs_5_0", fl);
         const D3D11_BUFFER_DESC cb = {112, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         D3D11_BUFFER_DESC lb = {8,
                                 D3D11_USAGE_DEFAULT,
@@ -570,12 +781,16 @@ float4 PS(float4 p : SV_Position) : SV_Target {
                                 0,
                                 D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
                                 4};
-        D3D11_BUFFER_DESC ab = {
-            1024, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+        D3D11_BUFFER_DESC ab = {kUmAccBytes,
+                                D3D11_USAGE_DEFAULT,
+                                D3D11_BIND_UNORDERED_ACCESS,
+                                0,
+                                D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
+                                0};
         D3D11_UNORDERED_ACCESS_VIEW_DESC ad = {};
         ad.Format = DXGI_FORMAT_R32_TYPELESS;
         ad.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-        ad.Buffer.NumElements = 256;
+        ad.Buffer.NumElements = kUmAccBytes / 4;
         ad.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
         D3D11_SAMPLER_DESC sd = {};
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -591,6 +806,8 @@ float4 PS(float4 p : SV_Position) : SV_Target {
              SUCCEEDED(device->CreateVertexShader(vs.data(), vs.size(), nullptr, &vs_)) &&
              SUCCEEDED(device->CreatePixelShader(cl.data(), cl.size(), nullptr, &clampPs_)) &&
              SUCCEEDED(device->CreatePixelShader(fi.data(), fi.size(), nullptr, &fillPs_)) &&
+             SUCCEEDED(device->CreateComputeShader(ti.data(), ti.size(), nullptr, &tilesCs_)) &&
+             SUCCEEDED(device->CreateComputeShader(fl.data(), fl.size(), nullptr, &flipsCs_)) &&
              SUCCEEDED(device->CreateBuffer(&cb, nullptr, &cb_)) &&
              SUCCEEDED(device->CreateBuffer(&lb, nullptr, &level_)) &&
              SUCCEEDED(device->CreateUnorderedAccessView(level_, nullptr, &levelUav_)) &&
@@ -616,13 +833,15 @@ float4 PS(float4 p : SV_Position) : SV_Target {
               reinterpret_cast<ID3D11DeviceChild**>(&level_), reinterpret_cast<ID3D11DeviceChild**>(&levelUav_),
               reinterpret_cast<ID3D11DeviceChild**>(&levelSrv_), reinterpret_cast<ID3D11DeviceChild**>(&acc_),
               reinterpret_cast<ID3D11DeviceChild**>(&accUav_), reinterpret_cast<ID3D11DeviceChild**>(&sampler_),
-              reinterpret_cast<ID3D11DeviceChild**>(&raster_), reinterpret_cast<ID3D11DeviceChild**>(&noDepth_)})
+              reinterpret_cast<ID3D11DeviceChild**>(&raster_), reinterpret_cast<ID3D11DeviceChild**>(&noDepth_),
+              reinterpret_cast<ID3D11DeviceChild**>(&tilesCs_), reinterpret_cast<ID3D11DeviceChild**>(&flipsCs_)})
             if (*p) {
                 (*p)->Release();
                 *p = nullptr;
             }
         for (auto& slot : masks_)
             for (Mask& m : slot) m.drop();
+        for (Ring& r : rings_) r.drop();
         device_ = nullptr;
     }
     // A level the clamp and the measure read: the input's log-average luminance over `rect`, kept slowly.
@@ -686,7 +905,29 @@ float4 PS(float4 p : SV_Position) : SV_Target {
                  static_cast<UINT>((g.h + kUmTileY - 1) / kUmTileY));
         now.valid = true;
         cur_[slot] ^= 1;
-        const D3D11_BUFFER_DESC sd = {1024, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        // 0.9.15, flips: this frame's tiles, then (three frames kept) the flips at the frame before
+        Ring& r = rings_[slot];
+        const int tx = (g.w + kUmFlipTile - 1) / kUmFlipTile, ty = (g.h + kUmFlipTile - 1) / kUmFlipTile;
+        if (tilesCs_ && flipsCs_ && r.make(device_, tx, ty)) {
+            k.flags[3] = tx;
+            c->UpdateSubresource(cb_, 0, nullptr, &k, 0, 0);
+            const int at = r.next;
+            dispatch(c, tilesCs_, {out, in, mv, nullptr, nullptr, levelSrv_}, {r.uav[1][at], r.uav[0][at]},
+                     static_cast<UINT>(tx), static_cast<UINT>(ty));
+            r.next = (r.next + 1) % 3;
+            r.count = (std::min)(3, r.count + 1);
+            if (r.count == 3) {
+                const int a = r.next, b = (r.next + 1) % 3, cc = (r.next + 2) % 3;  // (oldest first: t-2, t-1, t)
+                struct {
+                    int32_t tiles[4];
+                    float th[4];
+                } kf = {{tx, ty, 0, 0}, {kUmFlipDiffer, kUmFlipBack, kUmStillPx, 0}};
+                c->UpdateSubresource(cb_, 0, nullptr, &kf, 0, 0);
+                dispatch(c, flipsCs_, {r.srv[1][a], r.srv[1][b], r.srv[1][cc], r.srv[0][a], r.srv[0][b], r.srv[0][cc]},
+                         {accUav_}, static_cast<UINT>((tx * ty + 63) / 64), 1);
+            }
+        }
+        const D3D11_BUFFER_DESC sd = {kUmAccBytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
         ID3D11Buffer* staging = nullptr;
         if (FAILED(device_->CreateBuffer(&sd, nullptr, &staging)) || !staging) return nullptr;
         c->CopyResource(staging, acc_);
@@ -710,12 +951,65 @@ float4 PS(float4 p : SV_Position) : SV_Target {
         std::memcpy(&buf[54], &u[56], kUmMapX * kUmMapY * 4);
         std::memcpy(&buf[54 + kUmMapX * kUmMapY], &u[200], kUmZones * 4);
         std::memcpy(&buf[54 + kUmMapX * kUmMapY + kUmZones], &u[205], kUmZones * 4);
-        c->Unmap(staging, 0);
         um_unpack(buf, f);
+        // 0.9.15, flips: from uint 256 (flips in, out, still tiles; 7 sums per kind x 1000; maps from 280 and 424)
+        f.flips[0] = u[256];
+        f.flips[1] = u[257];
+        f.still = u[258];
+        for (int kind = 0; kind < 2; ++kind) {
+            for (int q = 0; q < 7; ++q) f.state[kind][q] = u[259 + 7 * kind + q] / 1000.0;
+            std::memcpy(f.flipMap[kind], &u[280 + 144 * kind], sizeof(f.flipMap[kind]));
+        }
+        c->Unmap(staging, 0);
         return true;
+    }
+    // A new session of measures: the frames before forgotten (the flips need three in a row).
+    void restart() {
+        for (Ring& r : rings_) r.count = 0;
+        for (auto& slot : masks_)
+            for (Mask& m : slot) m.valid = false;
     }
 
   private:
+    struct Ring {  // three frames' tiles, output [1] and input [0]
+        ID3D11Buffer* buf[2][3] = {};
+        ID3D11UnorderedAccessView* uav[2][3] = {};
+        ID3D11ShaderResourceView* srv[2][3] = {};
+        int tx = 0, ty = 0, next = 0, count = 0;
+        bool make(ID3D11Device* d, int x, int y) {
+            if (buf[0][0] && tx == x && ty == y) return true;
+            drop();
+            const D3D11_BUFFER_DESC bd = {static_cast<UINT>(x * y * 16),
+                                          D3D11_USAGE_DEFAULT,
+                                          D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+                                          0,
+                                          D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
+                                          16};
+            for (int k = 0; k < 2; ++k)
+                for (int i = 0; i < 3; ++i)
+                    if (FAILED(d->CreateBuffer(&bd, nullptr, &buf[k][i])) ||
+                        FAILED(d->CreateUnorderedAccessView(buf[k][i], nullptr, &uav[k][i])) ||
+                        FAILED(d->CreateShaderResourceView(buf[k][i], nullptr, &srv[k][i]))) {
+                        drop();
+                        return false;
+                    }
+            tx = x;
+            ty = y;
+            return true;
+        }
+        void drop() {
+            for (int k = 0; k < 2; ++k)
+                for (int i = 0; i < 3; ++i) {
+                    if (srv[k][i]) srv[k][i]->Release();
+                    if (uav[k][i]) uav[k][i]->Release();
+                    if (buf[k][i]) buf[k][i]->Release();
+                    srv[k][i] = nullptr;
+                    uav[k][i] = nullptr;
+                    buf[k][i] = nullptr;
+                }
+            tx = ty = next = count = 0;
+        }
+    };
     struct Mask {
         ID3D11Texture2D* tex = nullptr;
         ID3D11UnorderedAccessView* uav = nullptr;
@@ -907,6 +1201,8 @@ float4 PS(float4 p : SV_Position) : SV_Target {
     ID3D11RasterizerState* raster_ = nullptr;
     ID3D11DepthStencilState* noDepth_ = nullptr;
     Mask masks_[2][2];
+    Ring rings_[2];
+    ID3D11ComputeShader *tilesCs_ = nullptr, *flipsCs_ = nullptr;
     int cur_[2] = {};
 };
 

@@ -739,7 +739,8 @@ void flicker_keys() {
     check(!k.jitter && k.jitterAlways && k.clamp == 16 && k.depth == 2 && !k.eyes && k.focus && !k.maskInputs &&
               k.measure && !kv.jitterEyes && !kv.jitterFocus && !kv.eyes && kv.focus && !kv.maskInputs,
           "the keys read: jitter 0, always 1, clamp 16, depth 2, eyes 0, mask inputs 0, measure 1");
-    check(upscale_settings(1, 0, -1, -1, -1, 5).depth == 0 && upscale_settings(1, 0, -1, -1, -1, -1, -1, -1, 1).measure,
+    check(upscale_settings(1, 0, -1, -1, -1, 3).depth == 3 && upscale_settings(1, 0, -1, -1, -1, 5).depth == 0 &&
+              upscale_settings(1, 0, -1, -1, -1, -1, -1, -1, 1).measure,
           "an unknown depth mode is sample 0; the cycle turns the measure on");
     // The cycle: A..K, 600 frames each, then again; every switch a change of input (a reset).
     std::string order;
@@ -758,15 +759,18 @@ void flicker_keys() {
     char what[300];
     std::snprintf(what, sizeof(what), "the cycle: phases in order %s, %d changes of input over %d switches",
                   order.c_str(), switches, kUpAbPhases + 1);
-    check(order == "ABCDEFGHIJKAB" && switches == kUpAbPhases + 1 && up_ab_phase(kUpAbFrames - 1) == 0 &&
+    check(order == "ABCDEFGHIJKLMAB" && switches == kUpAbPhases + 1 && up_ab_phase(kUpAbFrames - 1) == 0 &&
               up_ab_phase(kUpAbFrames) == 1 && up_ab_phase(kUpAbFrames * kUpAbPhases) == 0,
           what);
     check(!A.maskInputs && A.maskDrawn && B.clamp == 16 && C.clamp == 64 && D.depth == 1 && E.depth == 2 &&
               !F.jitterEyes && !F.jitterFocus && F.eyes && G.off && !G.eyes && !G.focus && !G.jitterEyes && Hv.eyes &&
               !Hv.focus && !Hv.jitterFocus && Hv.jitterEyes && !I.eyes && I.focus && !I.jitterEyes && !J.maskDrawn &&
-              K.maskInputs && !B.maskInputs,
+              K.maskInputs && !B.maskInputs && up_ab_variant(11).depth == 3 && up_ab_variant(12).jitterScale == 0.5f &&
+              up_ab_variant(12).jitterEyes && A.jitterScale == 1.0f,
           "each phase's variant: A today's (the hole as drawn), B/C clamp 16/64, D/E depth nearest of 4 / 3x3, F no "
-          "jitter, G off, H eyes only, I focus views only, J no mask, K the hole repaired");
+          "jitter, G off, H eyes only, I focus views only, J no mask, K the hole repaired, L depth the farthest, M "
+          "half the "
+          "jitter");
     // ac_jitter_always's own sequence: 16 phases within half a pixel, not all zero.
     float sx = 0, sy = 0, mx = 0;
     for (uint64_t f = 0; f < kUpOwnPhases; ++f) {
@@ -871,9 +875,81 @@ void measure_ref() {
           "the gate's line: the beige line a CHECK, the clean baseline phase G a PASS");
 }
 
+// 0.9.15, flips: a see-through fence (1-pixel beige wires over a dark background) that turns solid beige every 8th frame.
+std::vector<float> fence(int w, int h, bool solid) {
+    std::vector<float> px(static_cast<size_t>(w) * h * 4);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float* q = &px[(static_cast<size_t>(y) * w + x) * 4];
+            const bool wire = solid || x % 3 == 0 || y % 3 == 0;
+            q[0] = wire ? 24.0f : 2.0f, q[1] = wire ? 20.0f : 2.5f, q[2] = wire ? 11.0f : 3.0f;
+            q[3] = 1;
+        }
+    return px;
+}
+void flips() {
+    const int w = 64, h = 48, tx = w / kUmFlipTile, ty = h / kUmFlipTile;
+    UmGeometry g;
+    g.w = g.inW = w;
+    g.h = g.inH = h;
+    const float level = 20.0f;
+    const std::vector<float> see = fence(w, h, false), solid = fence(w, h, true);
+    // (a) the input turns solid every 8th frame, the output as the input: counted in both.
+    UmFrame fa, fb;
+    {
+        std::vector<std::vector<UmTile>> t;
+        for (int f = 0; f < 17; ++f) {
+            const std::vector<float>& px = f % 8 == 7 ? solid : see;
+            t.push_back(um_tiles_ref(px, px, g, level, nullptr));
+            if (t.size() >= 3) um_flips_ref(t[t.size() - 3], t[t.size() - 2], t[t.size() - 1], tx, ty, fa);
+        }
+    }
+    // (b) the input steady, the output solid every 8th frame: the output's alone.
+    {
+        std::vector<std::vector<UmTile>> t;
+        for (int f = 0; f < 17; ++f) {
+            t.push_back(um_tiles_ref(f % 8 == 7 ? solid : see, see, g, level, nullptr));
+            if (t.size() >= 3) um_flips_ref(t[t.size() - 3], t[t.size() - 2], t[t.size() - 1], tx, ty, fb);
+        }
+    }
+    // (c) the control: a steady fence moving by more than the still limit: not judged.
+    UmFrame fc;
+    {
+        std::vector<float> mv(static_cast<size_t>(w) * h * 2, 3.0f);
+        std::vector<std::vector<UmTile>> t;
+        for (int f = 0; f < 17; ++f) {
+            const std::vector<float>& px = f % 8 == 7 ? solid : see;
+            t.push_back(um_tiles_ref(px, px, g, level, &mv));
+            if (t.size() >= 3) um_flips_ref(t[t.size() - 3], t[t.size() - 2], t[t.size() - 1], tx, ty, fc);
+        }
+    }
+    const double n = fa.flips[1] ? fa.flips[1] : 1;
+    char what[600];
+    std::snprintf(what, sizeof(what),
+                  "flips: (a) the input solid every 8th frame: input %u output %u of %u still tile-frames (two solid "
+                  "frames x %d tiles); its states: around L %.3f C %.3f, flipped L %.3f C %.3f colour %.3f %.3f %.3f; "
+                  "(b) the output alone: input %u output %u; (c) moving tiles: %u judged, %u flips",
+                  fa.flips[0], fa.flips[1], fa.still, tx * ty, fa.state[1][0] / n, fa.state[1][2] / n,
+                  fa.state[1][1] / n, fa.state[1][3] / n, fa.state[1][4] / n, fa.state[1][5] / n, fa.state[1][6] / n,
+                  fb.flips[0], fb.flips[1], fc.still, fc.flips[0] + fc.flips[1]);
+    check(fa.flips[0] == static_cast<uint32_t>(2 * tx * ty) && fa.flips[1] == fa.flips[0] && fb.flips[0] == 0 &&
+              fb.flips[1] == static_cast<uint32_t>(2 * tx * ty) && fc.still == 0 && fc.flips[0] + fc.flips[1] == 0 &&
+              fa.state[1][1] > fa.state[1][0] && fa.state[1][3] > fa.state[1][2],
+          what);
+    UmTally t;
+    t.add(fb, 5);
+    bool pass = true;
+    const std::string line = um_flips_line('A', "eye0", t, pass);
+    std::printf("    %s\n", line.c_str());
+    check(!pass && line.find("ac gate dlss-flips: phase=A view=eye0 flips_in=0.00 flips_out=24.00") == 0 &&
+              line.find("-> CHECK") != std::string::npos,
+          "the flips line: the output's flips a CHECK, the jitter's phase kept");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     flicker_keys();
     measure_ref();
+    flips();
     scene_shift();
     mesh_bounds();
     focus_jitter();

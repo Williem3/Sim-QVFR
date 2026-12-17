@@ -755,6 +755,49 @@ void measure_parity(Gpu& gpu) {
                       ? "PASS"
                       : "CHECK");
     check(std::string(what).find("-> PASS") != std::string::npos, what);
+    // 0.9.15, flips on the GPU: a see-through fence steady in the input, solid in the output for one frame of three:
+    // the output's flips alone, every tile (the frame before's); the control: the input solid too counts in both.
+    const auto fence = [&](bool solid) {
+        std::vector<float> px(static_cast<size_t>(w) * h * 4);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                float* q = &px[(static_cast<size_t>(y) * w + x) * 4];
+                const bool wire = solid || x % 3 == 0 || y % 3 == 0;
+                q[0] = wire ? 24.0f : 2.0f, q[1] = wire ? 20.0f : 2.5f, q[2] = wire ? 11.0f : 3.0f;
+                q[3] = 1;
+            }
+        return px;
+    };
+    ComPtr<ID3D11Texture2D> ts, tl;
+    ComPtr<ID3D11ShaderResourceView> vs, vl;
+    acmod::UmGeometry fg;
+    fg.w = fg.inW = w;
+    fg.h = fg.inH = h;
+    const int tiles = (w / acmod::kUmFlipTile) * (h / acmod::kUmFlipTile);
+    acmod::UmFrame outOnly, both;
+    if (ok && make(fence(false), ts, vs) && make(fence(true), tl, vl)) {
+        const auto run = [&](ID3D11ShaderResourceView* in1, acmod::UmFrame& f) {
+            m.restart();
+            ID3D11ShaderResourceView* outs[3] = {vs.Get(), vl.Get(), vs.Get()};
+            ID3D11ShaderResourceView* ins[3] = {vs.Get(), in1, vs.Get()};
+            for (int i = 0; i < 3; ++i) {
+                ID3D11Buffer* st = m.measure(gpu.c, 1, outs[i], ins[i], fg, org, vv.Get(), nullptr, org, 1.0f);
+                if (st && i == 2) acmod::UpMeasureDraw::read(gpu.c, st, f, true);
+                if (st) st->Release();
+            }
+        };
+        run(vs.Get(), outOnly);
+        run(vl.Get(), both);
+    }
+    std::snprintf(what, sizeof(what),
+                  "ac_cars_warp gate flips: the output solid for a frame: flips in %u out %u of %d tiles (%u still); "
+                  "the input solid too (the control): in %u out %u -> %s",
+                  outOnly.flips[0], outOnly.flips[1], tiles, outOnly.still, both.flips[0], both.flips[1],
+                  outOnly.flips[0] == 0 && outOnly.flips[1] == static_cast<uint32_t>(tiles) &&
+                          both.flips[0] == static_cast<uint32_t>(tiles) && both.flips[1] == static_cast<uint32_t>(tiles)
+                      ? "PASS"
+                      : "CHECK");
+    check(std::string(what).find("-> PASS") != std::string::npos, what);
 }
 
 std::string line_from(const std::string& s, const char* t) {

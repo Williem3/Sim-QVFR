@@ -1537,6 +1537,7 @@ private:
         float j[2][2] = {};
         uint32_t w = 0, h = 0;
         bool own[2] = {};  // 0.9.15, ac_jitter_always: jittered by the mod's own sequence (nothing evaluated)
+        uint32_t phase[2] = {};  // the service's jitter phase (the measure's flips by phase)
     };
     std::mutex upMutex_;
     UpLocate upLocate_;
@@ -1547,6 +1548,7 @@ private:
         bool jitterOn = false;
         float j[2] = {};       // as drawn (pixels of the view's render size)
         float handed[2] = {};  // as handed to the service (the selftest's window negates it)
+        uint32_t phase = 0;    // 0.9.15: the service's jitter phase as located
         double clip[2] = {};   // the eye's clip shift as drawn (the eyes; a focus view: its eye's)
         uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
         uint64_t frame = UINT64_MAX;     // the frame these were set for
@@ -1576,14 +1578,17 @@ private:
     // foreign-pixel measure (mod_upscale_measure.h) ----
     UpVariant upVar_, upVarLast_;  // this frame's, the frame before's
     bool upVarReset_[4] = {};      // the variant's input changed: each view's next evaluation resets its history
-    std::atomic<bool> upVarJitterEyes_{true}, upVarOff_{false};  // (read at the locate)
+    std::atomic<bool> upVarJitterEyes_{true}, upVarOff_{false};
+    std::atomic<float> upVarJitterScale_{1.0f};  // (read at the locate)
     UpMeasureDraw upMeasure_;
     bool upMeasureFailSaid_ = false;
     struct UmPending {
         ID3D11Buffer* staging = nullptr;
         uint64_t frame = 0;
         int phase = 0, slot = 0;
+        uint32_t jitterPhase = 0;  // the jitter's phase of the frame before (the frame a flip is counted at)
     };
+    uint32_t upPhaseLast_[2] = {};
     std::vector<UmPending> upUmPending_;
     UmTally upUm_[kUpAbPhases + 1][2];     // by phase (the last: the keys' variant), eye 0 and its focus view
     ID3D11Texture2D* upMeasIn_ = nullptr;  // eye 0's input kept before its evaluation (the measure's)
