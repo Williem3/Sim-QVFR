@@ -1267,7 +1267,9 @@ int SIM_QVFR_TEST_MAIN() {
               "the fence cycle: on, every phase a..i switched in turn (b: the box fixed, g: W4 off, each put back)");
         check(has(logx, "ac gate fence-flips control: ") && has(logx, "-> FAIL as it must"),
               "the fence cycle: the measure's control line FAILS as it must");
-        check(has(logx, "ac gate fence-flips: phase=a (plain QVFR as it ships) view=eye0 frames=") &&
+        check(has(logx,
+                  "ac gate fence-flips: phase=a (plain QVFR as it ships, the resolve fix as ac_resolve_fix sets it) "
+                  "view=eye0 frames=") &&
                   has(logx, "view=eye0_focus_scene frames=") && has(logx, "view=eye0_focus_picture frames=") &&
                   has(logx, "ac gate fence-flips summary: view=eye0 ") && has(logx, "[session ") &&
                   has(logx, "ac fence census (session "),
@@ -1315,7 +1317,7 @@ int SIM_QVFR_TEST_MAIN() {
         WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", roles.c_str(), ini.c_str());
         WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab", L"1", ini.c_str());
         WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_frames", L"60", ini.c_str());
-        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_phases", L"ajk", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_phases", L"ajkl", ini.c_str());  // (0.9.19: l)
         WritePrivateProfileStringW(L"mod_ac", L"ac_resolve_watch", L"1", ini.c_str());
         WritePrivateProfileStringW(L"mod_ac", L"ac_resolve_capture", L"1", ini.c_str());
         const size_t logStartX = log_text().size();
@@ -1344,7 +1346,8 @@ int SIM_QVFR_TEST_MAIN() {
             return p == std::string::npos ? -1L : std::strtol(line.c_str() + p + std::strlen(what), nullptr, 10);
         };
         const std::string tj = line_of(logx, "ac resolve trial: phase j"),
-                          tk = line_of(logx, "ac resolve trial: phase k");
+                          tk = line_of(logx, "ac resolve trial: phase k"),
+                          tl = line_of(logx, "ac resolve trial: phase l");
         // Phase j's frames: W4's resolve seeded with the game's resolve pass (its shader, not ResolveSubresource's box).
         std::string inJ = "(none)";
         for (size_t p = logx.find("; phase j [session "); p != std::string::npos && inJ == "(none)";
@@ -1368,10 +1371,120 @@ int SIM_QVFR_TEST_MAIN() {
                   count_after(tj, "resolved by the game's resolve pixel shader ") >= 8 &&
                   has(inJ, "resolve (known shader, linked)") && has(inJ, "its resolve the game's") &&
                   count_after(tk, ", replaced by the box average ") >= 80 &&
+                  count_after(tl, ", left as the plain average ") >= 2 &&
                   has(logx, "ac resolve capture 1 (scene frame ") &&
                   line_of(logx, "ac resolve capture 1 (scene frame ").find("NOT queued") == std::string::npos &&
                   composed >= 190 && !has(logx, "an exception in") && !has(logx, "QVFR given up"),
               what);
+    }
+    // 15. (0.9.19) The resolve fix on the default path: a clean [mod_ac] (no key at all, no diagnostic), the fence game;
+    // the game resolves by ResolveSubresource in frame 0 (before any resolve draw: the plain average, counted) and in
+    // every 10th frame from 109 on (the chain proven by then). The eyes' finals and view 0's focus picture of frames 199
+    // and 289 against the frames before (a still scene): the same within a step; the control (ac_resolve_fix=0): they
+    // differ (W0's plain average, W4's box).
+    {
+        struct FixSession {
+            std::string log;
+            int eyeWorst = 0, focusWorst = 0;
+            bool read = true;
+        };
+        const auto fix_session = [&](const wchar_t* fix) {
+            FixSession out;
+            WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+            if (fix) WritePrivateProfileStringW(L"mod_ac", L"ac_resolve_fix", fix, ini.c_str());
+            const size_t logAt = log_text().size();
+            Game gx;
+            gx.a2c = true;
+            composed = refused = 0;
+            check(session(gx), "the resolve fix's session: its targets");
+            std::vector<uint8_t> eyes[2][2], focus[2];
+            for (int f = 0; f < 300; ++f) {
+                gx.hwResolve = f == 0 || (f >= 100 && f % 10 == 9);
+                run(gx, 1);
+                const int k = f == 198 || f == 288 ? 0 : f == 199 || f == 289 ? 1 : -1;
+                if (k < 0) continue;
+                host.d3d11_hooks_bypass(1);
+                UINT ew = 0, eh = 0;
+                const std::vector<uint8_t> e0 = gpu.read(gx.finalTex[0].Get(), 4, ew, eh),
+                                           e1 = gpu.read(gx.finalTex[1].Get(), 4, ew, eh);
+                const std::vector<uint8_t> atl = atlas ? gpu.read(atlas, 4, aw, ah) : std::vector<uint8_t>();
+                host.d3d11_hooks_bypass(0);
+                eyes[k][0] = e0;
+                eyes[k][1] = e1;
+                focus[k] = atl;
+                if (k == 1) {  // (the pair: the frame before against the ResolveSubresource frame)
+                    double m = 0, p = 0;
+                    int w0 = 255, w1 = 255, wf = 255;
+                    const bool ok = eyes[0][0].size() == static_cast<size_t>(W) * H * 4 &&
+                                    eyes[1][0].size() == eyes[0][0].size() && focus[0].size() == focus[1].size() &&
+                                    aw >= 2 * W && ah >= 2 * H && focus[1].size() == static_cast<size_t>(aw) * ah * 4;
+                    if (ok) {
+                        diff(eyes[0][0], W, 0, 0, eyes[1][0], W, 0, 0, W, H, m, p, w0);
+                        diff(eyes[0][1], W, 0, 0, eyes[1][1], W, 0, 0, W, H, m, p, w1);
+                        diff(focus[0], aw, 0, ah / 2, focus[1], aw, 0, ah / 2, FW, FH, m, p, wf);
+                    }
+                    out.read = out.read && ok;
+                    out.eyeWorst = (std::max)({out.eyeWorst, w0, w1});
+                    out.focusWorst = (std::max)(out.focusWorst, wf);
+                }
+            }
+            a->session_destroyed();
+            out.log = log_text().substr(logAt);
+            return out;
+        };
+        const FixSession on = fix_session(nullptr), off = fix_session(L"0");
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        // (the session's last line: the final one; the whole line around a part)
+        const auto last_of = [](const std::string& log, const char* s) {
+            const size_t at = log.rfind(s);
+            return at == std::string::npos ? std::string("(none)") : log.substr(at, log.find('\n', at) - at);
+        };
+        const auto whole_of = [](const std::string& log, const char* s) {
+            const size_t at = log.find(s);
+            if (at == std::string::npos) return std::string("(none)");
+            const size_t b = log.rfind('\n', at) + 1;
+            return log.substr(b, log.find('\n', at) - b);
+        };
+        const std::string fl = last_of(on.log, "ac resolve fix: session "),
+                          offLine = last_of(off.log, "ac resolve fix: session ");
+        std::printf("%s\n%s\n%s\n%s\n%s\n%s\n%s\n", whole_of(on.log, "ac resolve fix: on (").c_str(),
+                    whole_of(on.log, "ac resolve fix: the game's resolve draw recorded first").c_str(),
+                    whole_of(on.log, "(before a resolve draw was seen) (session").c_str(),
+                    whole_of(on.log, ": resolved the game's way (session").c_str(), fl.c_str(),
+                    whole_of(off.log, "ac resolve fix: off (ac_resolve_fix 0").c_str(), offLine.c_str());
+        check(fl.find("[final]") != std::string::npos && offLine.find("[final]") != std::string::npos,
+              "the resolve fix: the session's final lines");
+        const auto count_after = [&](const std::string& line, const char* what) {
+            const size_t p = line.find(what);
+            return p == std::string::npos ? -1L : std::strtol(line.c_str() + p + std::strlen(what), nullptr, 10);
+        };
+        const long fixedN = count_after(fl, "resolved the game's way "),
+                   before = count_after(fl,
+                                        "before a resolve draw "
+                                        "was seen "),
+                   followed = count_after(fl, "the focus picture followed in ");
+        const bool pass = on.read && fixedN == 40 && before == 2 && followed == 40 && on.eyeWorst <= 1 &&
+                          on.focusWorst <= 1 && has(on.log, "ac resolve fix: on (ac_resolve_fix 1, session ") &&
+                          !has(on.log, "ac resolve: on (") && !has(on.log, "ac fence: on (");
+        std::snprintf(what, sizeof(what),
+                      "ac_w4_warp gate resolve-fix: a clean [mod_ac]: resolved the game's way %ld of 40 eye-frames, "
+                      "before a resolve draw was seen %ld, the focus picture by W4's replay of it %ld; frames 199 and "
+                      "289 against the frames before: the eyes' finals worst %d, view 0's focus picture worst %d -> %s",
+                      fixedN, before, followed, on.eyeWorst, on.focusWorst, pass ? "PASS" : "CHECK");
+        std::printf("%s\n", what);
+        check(pass, what);
+        const bool fails = off.read && count_after(offLine, "resolved the game's way ") == 0 &&
+                           count_after(offLine, "the fix off ") == 42 && off.eyeWorst >= 4 && off.focusWorst >= 4;
+        std::snprintf(
+            what, sizeof(what),
+            "ac_w4_warp gate resolve-fix control: ac_resolve_fix=0: the fix off %ld; the eyes' finals worst %d, "
+            "the focus picture worst %d against the frames before -> %s",
+            count_after(offLine, "the fix off "), off.eyeWorst, off.focusWorst,
+            fails ? "FAIL as it must" : "CHECK (no difference: the measure can't tell)");
+        std::printf("%s\n", what);
+        check(fails, what);
+        check(!has(on.log, "an exception in") && !has(off.log, "an exception in") && !has(on.log, "QVFR given up"),
+              "the resolve fix: no exception, nothing given up");
     }
     DeleteFileW(ini.c_str());
     return test_result();

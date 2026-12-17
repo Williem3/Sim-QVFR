@@ -210,6 +210,7 @@ struct Game {
     int frames = 0;
     std::function<void()> between;  // called between the eyes (a late xrLocateViews)
     std::function<void()> early;    // called after the frame's first call, before eye 0's scene (0.8.1)
+    bool hwResolve = false;         // 0.9.19: the scene resolved by ResolveSubresource this frame (no resolve draw)
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -259,11 +260,15 @@ struct Game {
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
             c->VSSetShader(g->fullVs.Get(), nullptr, 0);
-            c->PSSetShader(g->resolvePs.Get(), nullptr, 0);
             ID3D11ShaderResourceView* s = sceneSrv.Get();
-            c->PSSetShaderResources(0, 1, &s);
-            c->Draw(3, 0);
-            c->PSSetShaderResources(0, 2, none);
+            if (hwResolve) {
+                c->ResolveSubresource(resolve.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            } else {
+                c->PSSetShader(g->resolvePs.Get(), nullptr, 0);
+                c->PSSetShaderResources(0, 1, &s);
+                c->Draw(3, 0);
+                c->PSSetShaderResources(0, 2, none);
+            }
             r = finalRtv[eye].Get();
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
@@ -444,6 +449,9 @@ int SIM_QVFR_TEST_MAIN() {
         const int stockFrames = 120;
 #endif
         for (int f = 0; made && f < stockFrames; ++f) {
+#ifndef SQVFR_AC_LOOK
+            stockGame.hwResolve = f % 10 == 9;  // (0.9.19: the game's ResolveSubresource goes through untouched)
+#endif
             stockGame.frame();
             a->frame_end();
             c0->Flush();  // (the game's present does it)
@@ -542,6 +550,22 @@ int SIM_QVFR_TEST_MAIN() {
                   stock.frames == 100,
               "the off test: the stock numbers' file read back (GPU frames timed, the eye drawn and offered)");
         check(has0("the eye drawn 800x640 (offered 800x640"), "the off test: the stock line names the eye drawn");
+#ifndef SQVFR_AC_LOOK
+        {  // 0.9.19: the resolve fix replaces nothing in the off test (the game's ResolveSubresource every 10th frame)
+            const bool offLine = has0("ac resolve fix: off (session ");
+            const bool replaced = has0("ac resolve fix: scene frame ") || has0("ac resolve fix: session ") ||
+                                  has0("the game's resolve draw replayed") ||
+                                  has0("REPLACED (");  // (W0's copy line: through, as stock)
+            char w0[300];
+            std::snprintf(w0, sizeof(w0),
+                          "ac_off_warp gate resolve-fix: the off test, ResolveSubresource in 12 frames: the fix's off "
+                          "line %s, anything replaced or counted %s -> %s",
+                          offLine ? "said" : "NOT said", replaced ? "YES" : "no",
+                          offLine && !replaced ? "PASS" : "CHECK");
+            std::printf("%s\n", w0);
+            check(offLine && !replaced, w0);
+        }
+#endif
         DeleteFileW(file.c_str());
         simqvfr::games::qvfr_off_test_set_for_tests(0);
         simqvfr::games::qvfr_off_reset_for_tests();

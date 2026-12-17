@@ -996,12 +996,16 @@ int SIM_QVFR_TEST_MAIN() {
                      "asked, bind 0x8), against W0's own read of the eye's multisampled depth (R32_TYPELESS x4 360x160 "
                      "(widened, bind 0x48)), its sample 0"),
           "ac_widen_any_bind=0: the mid-scene check, found by what it writes, FAILS (the stale copy)");
+    // (0.9.19: the resolve by the game's resolve draw as recorded where the resolve fix had one; a plain average here)
+    const bool resolveSaid =
+        oldHas(": REPLACED (W0 resolved the eye's part 0,0 200x160 as R16G16B16A16_FLOAT, the samples averaged)") ||
+        oldHas(": REPLACED (the game's resolve draw replayed over the eye's part 0,0 200x160)");
     check(oldHas("copy: CopyResource R32_TYPELESS x4 360x160 (widened, bind 0x48) -> R32_TYPELESS x4 200x160 (as asked, "
                  "bind 0x48) in ") &&
               oldHas(": REPLACED (W0 copied the eye's part 0,0 200x160, every sample)") &&
               oldHas("copy: ResolveSubresource R16G16B16A16_FLOAT x4 360x160 (widened, bind 0x28) -> R16G16B16A16_FLOAT x1 "
                      "200x160 (as asked, bind 0x28) in ") &&
-              oldHas(": REPLACED (W0 resolved the eye's part 0,0 200x160 as R16G16B16A16_FLOAT, the samples averaged)"),
+              resolveSaid,
           "the copy and the resolve into drawable textures of the asked size said as replaced");
     check(oldHas("ac_save (scene frame 1800, a dust frame): the eye's depth (W0's own read, sample 0) queued, the mid-scene "
                  "depth copy's output (reads t1 R32_FLOAT view of R32_TYPELESS x4 200x160 (as asked, bind 0x8)) queued") &&

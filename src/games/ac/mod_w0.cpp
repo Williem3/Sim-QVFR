@@ -599,6 +599,7 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
         read_measures(context);
     if (frame && frame % kSummaryEvery == 0 && !quiet_)
         settings_.checks ? summary() : log(health());  // (0.9.0: the summaries only with ac_checks)
+    resolve_fix_frame_begin();                         // (0.9.19: the fix's line so far with W0's summary)
     // The service's shaders made since the caches were filled: an address may hold a new shader now.
     const uint64_t psGen = count(host_, SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION),
                    vsGen = count(host_, SQVFR_MVS_COUNT_SHADER_GENERATION);
@@ -1278,7 +1279,8 @@ void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
         w1_after(context);
     if (fenceOn_)
         fence_draw_after(context);  // (0.9.17: phase i's sample mask put back; the marker after a resolve draw)
-    if (resolveOn_) resolve_draw_after(context);  // (0.9.18: the resolve draw recorded; phase k's box after it)
+    if (resolveOn_ || resolveRecord_)
+        resolve_draw_after(context);  // (0.9.18: the resolve draw recorded; phase k's box after it; 0.9.19: the fix)
     look_draw_after(context);
     if (check_ == Check::None && !swapped_ && unseenSwaps_.empty() && measureCandidate_ < 0)
         return;
@@ -2096,9 +2098,8 @@ bool W0::on_resolve_replace(void* c, void* dstRes, uint32_t dstSub, void* srcRes
     const CopySide src = side_of(srcRes), dst = side_of(dstRes);
     const uint32_t W = offeredW_.load(), H = offeredH_.load();
     const auto eyeMs = [&](const CopySide& s) { return s.samples > 1 && s.askedW == W && s.askedH == H; };
-    // 0.9.18: the resolve watch's note; phase j's resolve by the game's resolve draw in this call's place.
-    const bool trial = resolveOn_ && resolve_rs(context, dstRes, srcRes, format);
-    bool replaced = trial;
+    if (resolveOn_) resolve_rs(dstRes, srcRes);  // (0.9.18: the resolve watch's note)
+    bool replaced = false;
     if (src.texture && dst.texture && (src.widened || dst.widened || eyeMs(src))) {
         const bool drawable = (src.bind & D3D11_BIND_SHADER_RESOURCE) && (dst.bind & D3D11_BIND_RENDER_TARGET);
         const CopyPlan plan = plan_resolve(src, dst, settings_.copyFix, drawable);
@@ -2113,17 +2114,22 @@ bool W0::on_resolve_replace(void* c, void* dstRes, uint32_t dstSub, void* srcRes
                        : printf_string("destination has bind 0x%x (no render target)", dst.bind);
         if (plan == CopyPlan::Replace) {
             const uint32_t w = std::min(src.askedW, dst.askedW), h = std::min(src.askedH, dst.askedH);
+            const bool sceneEye = srcRes == sceneResource_ && dst.samples == 1;
+            // 0.9.19 (ac_resolve_fix): the eye's scene resolved with the game's own resolve draw instead of W0's plain
+            // average, which flashes alpha-to-coverage fences pale (recon: ac/fence-flicker-resolve).
+            const bool fixed = sceneEye && dstSub == 0 && srcSub == 0 &&
+                               resolve_fix_rs(context, tracker_.eye(), dstRes, srcRes, format, w, h);
             std::string why;
-            if (!trial)
-                replaced = copies_.resolve_part(context, static_cast<ID3D11Resource*>(dstRes), dstSub,
-                                                static_cast<ID3D11Resource*>(srcRes), srcSub, format, w, h, why);
-            note = trial      ? std::string("phase j: the game's resolve draw replayed over the eye's part")
+            replaced = fixed || copies_.resolve_part(context, static_cast<ID3D11Resource*>(dstRes), dstSub,
+                                                     static_cast<ID3D11Resource*>(srcRes), srcSub, format, w, h, why);
+            note = fixed      ? printf_string("the game's resolve draw replayed over the eye's part 0,0 %ux%u", w, h)
                    : replaced ? printf_string("W0 resolved the eye's part 0,0 %ux%u as %s, the samples averaged", w, h,
                                               format_name(format).c_str())
                               : why;
-            // W4 (0.8.0): the eye's scene colour resolved by the game itself: its post's resolve this frame.
-            if (replaced && srcRes == sceneResource_ && dst.samples == 1) {
-                if (!trial) w4_note_resolve(dstRes, format);  // (phase j seeds W4 itself: resolve_w4_seed)
+            // W4 (0.8.0): the eye's scene colour resolved by the game itself: its post's resolve this frame (the box; a
+            // fixed frame's seed, resolve_w4_seed, goes first at the chain's reset).
+            if (replaced && sceneEye) {
+                w4_note_resolve(dstRes, format);
                 const int e = tracker_.eye();
                 if (upStarted_ && (e == 0 || e == 1)) {  // (0.9.11: evaluated at the post's first draw)
                     upHwTarget_[e] = dstRes;

@@ -11,7 +11,9 @@
 //  - ac_resolve_capture 1 (with the watch): the first kResolveCaptures such frames' final eye pictures (the frame before,
 //    the frame, the frame after; a 512x512 crop of the first two where they differ most), at most 24 MB a session;
 //  - the trial in ac_qvfr_ab's cycle: phase j resolves such frames with the game's own resolve draw as last seen, phase k
-//    replaces every frame's resolve by the box average (the control: every fence should go flat).
+//    replaces every frame's resolve by the box average (the control: every fence should go flat), phase l (0.9.19)
+//    turns the fix off (those frames the plain average, as before 0.9.19).
+// 0.9.19, ac_resolve_fix (ini only, default 1): phase j's resolve is what every QVFR frame does (the fix below).
 #pragma once
 
 #include <algorithm>
@@ -29,11 +31,13 @@ namespace acmod {
 struct ResolveSettings {
     bool watch = false;    // ac_resolve_watch
     bool capture = false;  // ac_resolve_capture (it runs the watch too)
+    bool fix = true;       // ac_resolve_fix (0.9.19, ini only): such frames resolved the game's way
 };
-inline ResolveSettings resolve_settings(int watch, int capture) {
+inline ResolveSettings resolve_settings(int watch, int capture, int fix = -1) {
     ResolveSettings s;
     s.capture = capture == 1;
     s.watch = watch == 1 || s.capture;
+    s.fix = fix != 0;
     return s;
 }
 
@@ -406,23 +410,165 @@ inline std::string resolve_diff_line(uint64_t frame, int eye, uint32_t by, const
         100.0 * med(b), 100.0 * top(b), apart ? "STANDS APART" : "like the ordinary frames", session);
 }
 
-// ---- The trial's phases (ac_qvfr_ab's j and k) ----
+// ---- 0.9.19: the fix (ac_resolve_fix, ini only, default 1) ----
+// An eye's scene the game resolves with ResolveSubresource is resolved with the game's own resolve draw as last recorded
+// (recon: ac/fence-flicker-resolve). Whether a recording may stand in for this call:
+inline constexpr uint64_t kResolveFixMaxAge = 300;        // frames a recording stays trusted (about 4 s at 72 a second)
+inline constexpr uint32_t kResolveFixRecordLines = 16;    // "recorded anew" lines a session
+inline constexpr uint64_t kResolveFixSummaryEvery = 600;  // the session's line so far (W0's summary period)
+enum class ResolveFixWhy : int {
+    Done = 0,      // resolved the game's way
+    Off,           // the fix off this frame (ac_resolve_fix 0, or the cycle's phase k or l)
+    Before,        // no resolve draw recorded yet this session
+    Unreplayable,  // the last resolve draw can't be replayed (its reason recorded with it)
+    Samples,       // the scene's sample count isn't the recording's
+    Source,        // the scene's format isn't the recording's
+    Format,        // the call's format isn't the recorded target's
+    Size,          // the eye's part isn't the recorded viewport's size
+    Stale,         // the recording older than kResolveFixMaxAge frames
+    Target,        // the destination can't be drawn into
+    View,          // no render target view of the destination in the call's format
+    Tools,         // the replay's shader couldn't be made
+    Failed,        // the replay's command list failed
+    Count
+};
+inline const char* resolve_fix_why_text(ResolveFixWhy w) {
+    switch (w) {
+        case ResolveFixWhy::Done:
+            return "resolved the game's way";
+        case ResolveFixWhy::Off:
+            return "the fix off";
+        case ResolveFixWhy::Before:
+            return "before a resolve draw was seen";
+        case ResolveFixWhy::Unreplayable:
+            return "the last resolve draw can't be replayed";
+        case ResolveFixWhy::Samples:
+            return "the recording did not fit: the scene's sample count";
+        case ResolveFixWhy::Source:
+            return "the recording did not fit: the scene's format";
+        case ResolveFixWhy::Format:
+            return "the recording did not fit: the target's format";
+        case ResolveFixWhy::Size:
+            return "the recording did not fit: the eye's size";
+        case ResolveFixWhy::Stale:
+            return "the recording did not fit: older than 300 frames";
+        case ResolveFixWhy::Target:
+            return "the destination isn't a render target";
+        case ResolveFixWhy::View:
+            return "no render target view of the destination";
+        case ResolveFixWhy::Tools:
+            return "the replay's shader couldn't be made";
+        case ResolveFixWhy::Failed:
+            return "the replay's command list failed";
+        default:
+            return "?";
+    }
+}
+// What the recording was made for (formats as DXGI numbers: the pure parts know no Direct3D).
+struct ResolveFixRecord {
+    bool seen = false, valid = false;  // a resolve draw recorded this session; replayable
+    uint64_t frame = UINT64_MAX;
+    int eye = -1;
+    uint32_t samples = 0, sceneFormat = 0, targetFormat = 0, w = 0, h = 0;
+};
+// The game's ResolveSubresource of an eye's scene this frame.
+struct ResolveFixCall {
+    uint64_t frame = 0;
+    uint32_t samples = 0, sceneFormat = 0, format = 0, w = 0, h = 0;
+    bool target = true;  // the destination binds as a render target
+};
+inline ResolveFixWhy resolve_fix_plan(bool on, const ResolveFixRecord& r, const ResolveFixCall& c) {
+    if (!on) return ResolveFixWhy::Off;
+    if (!r.seen) return ResolveFixWhy::Before;
+    if (!r.valid) return ResolveFixWhy::Unreplayable;
+    if (r.samples != c.samples) return ResolveFixWhy::Samples;
+    if (r.sceneFormat != c.sceneFormat) return ResolveFixWhy::Source;
+    if (r.targetFormat != c.format) return ResolveFixWhy::Format;
+    if (r.w != c.w || r.h != c.h) return ResolveFixWhy::Size;
+    if (r.frame == UINT64_MAX || c.frame > r.frame + kResolveFixMaxAge) return ResolveFixWhy::Stale;
+    if (!c.target) return ResolveFixWhy::Target;
+    return ResolveFixWhy::Done;
+}
+
+// What a recording was made for: a change is said ("recorded anew").
+struct ResolveFixKey {
+    uint64_t ps = 0;  // its pixel shader's hash (else its address)
+    uint32_t samples = 0, sceneFormat = 0, targetFormat = 0, w = 0, h = 0;
+    int slot = -1;
+    bool valid = false;
+    bool operator==(const ResolveFixKey& o) const {
+        return ps == o.ps && samples == o.samples && sceneFormat == o.sceneFormat && targetFormat == o.targetFormat &&
+               w == o.w && h == o.h && slot == o.slot && valid == o.valid;
+    }
+    bool operator!=(const ResolveFixKey& o) const { return !(*this == o); }
+};
+
+// The session's counts (eye-frames: an eye whose post started that frame).
+struct ResolveFixCounts {
+    uint64_t eyeFrames = 0, rs = 0, both = 0;
+    uint64_t why[static_cast<int>(ResolveFixWhy::Count)] = {};  // [Done]: resolved the game's way
+    uint64_t focusFollowed = 0;                                 // W4 replayed the focus picture from the game's resolve
+    uint64_t focusBox = 0;  // ... from its box (the recorded shader has no pixel-position twin)
+    uint64_t focusW3 = 0;   // W4 off: W3's transfer
+    uint64_t focusNot = 0;  // W4 on but it didn't replay that eye-frame
+    uint64_t upFocus = 0;   // the upscaler's focus input replayed from the recording
+    uint64_t records = 0, recordsBad = 0;
+    std::string focusNotWhy;  // the first
+    uint64_t plain() const {
+        uint64_t n = 0;
+        for (int i = 1; i < static_cast<int>(ResolveFixWhy::Count); ++i) n += why[i];
+        return n;
+    }
+};
+inline std::string resolve_fix_line(const ResolveFixCounts& c, unsigned session, bool final) {
+    const auto n = [&](ResolveFixWhy w) { return static_cast<unsigned long long>(c.why[static_cast<int>(w)]); };
+    const unsigned long long fit = n(ResolveFixWhy::Samples) + n(ResolveFixWhy::Source) + n(ResolveFixWhy::Format) +
+                                   n(ResolveFixWhy::Size) + n(ResolveFixWhy::Stale);
+    const unsigned long long other =
+        n(ResolveFixWhy::Target) + n(ResolveFixWhy::View) + n(ResolveFixWhy::Tools) + n(ResolveFixWhy::Failed);
+    const unsigned long long notFollowed = static_cast<unsigned long long>(c.focusBox + c.focusW3 + c.focusNot);
+    return printf_string(
+        "ac resolve fix: session %u: eye-frames %llu; by ResolveSubresource %llu (both eyes %llu); resolved the game's "
+        "way %llu; left as the plain average %llu (before a resolve draw was seen %llu, the recording did not fit %llu "
+        "[samples %llu, scene format %llu, target format %llu, size %llu, older than %llu frames %llu], not replayable "
+        "%llu, the fix off %llu, the replay not made %llu); the focus picture followed in %llu of them (W4's replay) / "
+        "not in %llu (W4's box: the recorded shader has no pixel-position twin %llu; W3's transfer, W4's replay off "
+        "%llu; W4's replay missing %llu%s); the upscaler's focus input from the recording %llu; the resolve draw "
+        "recorded in %llu "
+        "eye-frames (not replayable %llu) [%s]",
+        session, static_cast<unsigned long long>(c.eyeFrames), static_cast<unsigned long long>(c.rs),
+        static_cast<unsigned long long>(c.both), n(ResolveFixWhy::Done), static_cast<unsigned long long>(c.plain()),
+        n(ResolveFixWhy::Before), fit, n(ResolveFixWhy::Samples), n(ResolveFixWhy::Source), n(ResolveFixWhy::Format),
+        n(ResolveFixWhy::Size), static_cast<unsigned long long>(kResolveFixMaxAge), n(ResolveFixWhy::Stale),
+        n(ResolveFixWhy::Unreplayable), n(ResolveFixWhy::Off), other, static_cast<unsigned long long>(c.focusFollowed),
+        notFollowed, static_cast<unsigned long long>(c.focusBox), static_cast<unsigned long long>(c.focusW3),
+        static_cast<unsigned long long>(c.focusNot),
+        c.focusNotWhy.empty() ? "" : (": the first " + c.focusNotWhy).c_str(),
+        static_cast<unsigned long long>(c.upFocus), static_cast<unsigned long long>(c.records),
+        static_cast<unsigned long long>(c.recordsBad), final ? "final" : "so far");
+}
+
+// ---- The trial's phases (ac_qvfr_ab's j, k and l) ----
 struct ResolveTrialCounts {
     uint64_t frames = 0;   // eye-frames in the phase with the eye's scene drawn
     uint64_t rs = 0;       // of them resolved by ResolveSubresource
-    uint64_t handled = 0;  // j: RS done with the game's resolve draw; k: resolve draws replaced by the box average
+    uint64_t handled = 0;  // j: RS done with the game's resolve draw; k: resolve draws replaced by the box average;
+                           // l: RS left as the plain average
     uint64_t failed = 0;   // ... couldn't be (the reason in the phase's line)
     uint64_t focusFollowed = 0;  // the focus picture by W4's replay that frame (j: the game's resolve; k: the box)
     std::string why;             // the first failure's reason
 };
 inline std::string resolve_trial_line(char phase, const ResolveTrialCounts& c, unsigned session, bool final) {
-    const char* what = phase == 'j' ? "the eye resolved the game's usual way in frames it called ResolveSubresource"
-                                    : "every frame's eye resolve replaced by the box average (the control)";
+    const char* what = phase == 'j'   ? "the eye resolved the game's usual way in frames it called ResolveSubresource"
+                       : phase == 'l' ? "the resolve fix off: those frames the plain average, as before 0.9.19"
+                                      : "every frame's eye resolve replaced by the box average (the control)";
     return printf_string(
         "ac resolve trial: phase %c (%s): eye-frames %llu, by ResolveSubresource %llu, %s %llu, not %llu%s, the focus "
         "picture by W4's replay in %llu [session %u, %s]",
         phase, what, static_cast<unsigned long long>(c.frames), static_cast<unsigned long long>(c.rs),
-        phase == 'j' ? "resolved by the game's resolve pixel shader" : "replaced by the box average",
+        phase == 'j'   ? "resolved by the game's resolve pixel shader"
+        : phase == 'l' ? "left as the plain average"
+                       : "replaced by the box average",
         static_cast<unsigned long long>(c.handled), static_cast<unsigned long long>(c.failed),
         c.why.empty() ? "" : (" (the first: " + c.why + ")").c_str(), static_cast<unsigned long long>(c.focusFollowed),
         session, final ? "final" : "so far");

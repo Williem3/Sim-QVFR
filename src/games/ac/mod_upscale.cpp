@@ -1068,13 +1068,18 @@ void W0::up_focus_frame(ID3D11DeviceContext* context, int e) {
     if (!g.valid || !g.fw || !g.fh) return;
     const uint32_t rw = static_cast<uint32_t>(g.fv.w), rh = static_cast<uint32_t>(g.fv.h);
     const int R = static_cast<int>(W4Role::Resolve);
-    const W4Pass& p = w4Pass_[R];
+    // 0.9.19: in a frame the fix resolved the eye the game's way (resolve_fix_rs), W4's pass isn't seeded yet here (the
+    // post's first draw): the recording as the resolve pass, else W2's box would flash the focus view alone.
+    W4Pass fixPass;
+    const bool fromFix = !(w4Pass_[R].seen && w4Pass_[R].eye == e && w4Pass_[R].frame == current_) && w4Settings_.on &&
+                         w4Live_.load() && resolve_fix_pass(e, fixPass);
+    const W4Pass& p = fromFix ? fixPass : w4Pass_[R];
     ID3D11Texture2D* colour = nullptr;
     ID3D11ShaderResourceView* src = nullptr;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     std::string source;
     const bool gameResolve = w4Settings_.on && w4Live_.load() && p.seen && p.eye == e && p.frame == current_ &&
-                             w4Chain_.linked[R] && (p.twin || p.box) && w4_tools();
+                             (fromFix || w4Chain_.linked[R]) && (p.twin || p.box) && w4_tools();
     if (gameResolve) {
         const float W = static_cast<float>(offeredW_.load()), H = static_cast<float>(offeredH_.load());
         W4Geometry rg;
@@ -1099,8 +1104,11 @@ void W0::up_focus_frame(ID3D11DeviceContext* context, int e) {
             colour = w4Img_[R].tex;
             format = w4Img_[R].format;
             src = w4_view(w4Img_[R], format);
-            source = p.box ? "the game's ResolveSubresource replayed by W4 (a box average)"
-                           : "the game's resolve draw replayed by W4 (its pixel-position twin)";
+            source = p.box     ? "the game's ResolveSubresource replayed by W4 (a box average)"
+                     : fromFix ? "the game's resolve draw as the resolve fix recorded it, replayed by W4 (its "
+                                 "pixel-position twin)"
+                               : "the game's resolve draw replayed by W4 (its pixel-position twin)";
+            if (fromFix) ++resolveFixC_.upFocus;
         }
     }
     const W2Tex& snap = w2FocusPre_[e];

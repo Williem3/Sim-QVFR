@@ -468,7 +468,7 @@ void W0::fence_session_start() {
         kFenceTile, 100.0 * kFenceVarFrac, kFenceMove, kFenceMaxLen, 100.0 * kFenceSeeShare, 100.0 * kFenceMixedRel,
         capture.c_str()));
     if (fenceSettings_.listBad)
-        log("ac fence: ac_qvfr_ab_phases=" + fenceSettings_.listText + " holds no phase letter a-k: phases a-i taken");
+        log("ac fence: ac_qvfr_ab_phases=" + fenceSettings_.listText + " holds no phase letter a-l: phases a-i taken");
     bool must = false;
     log(fence_control_line(must) + printf_string(" [session %u]", sessions_));
 }
@@ -1383,10 +1383,8 @@ void W0::resolve_session_start() {
         resolveFinal_[e] = nullptr;
         resolveSeed_[e] = ResolveSeed();
         resolveDiffs_[e].clear();
-        resolveGame_[e].drop_refs();
-        resolveGameVs_[e] = 0;
     }
-    resolveTrial_[0] = resolveTrial_[1] = ResolveTrialCounts();
+    for (ResolveTrialCounts& t : resolveTrial_) t = ResolveTrialCounts();
     resolveWaiting_.clear();
     resolveMeasured_ = resolveApart_ = resolveControlJudged_ = resolveControlApart_ = 0;
     resolveCaptures_ = 0;
@@ -1405,22 +1403,26 @@ void W0::resolve_session_start() {
     };
     resolveTrialJ_ = named(9);
     resolveTrialK_ = named(10);
-    resolveOn_ = resolveSettings_.watch || resolveTrialJ_ || resolveTrialK_;
+    resolveTrialL_ = named(11);
+    resolve_fix_session_start();  // (0.9.19: after the cycle's phases are known)
+    resolveOn_ = resolveSettings_.watch || resolveTrialJ_ || resolveTrialK_ || resolveTrialL_;
     if (!resolveOn_) return;
     LARGE_INTEGER q;
     QueryPerformanceCounter(&q);
     resolveSessionQpc_ = q.QuadPart;
+    std::string named3;
+    for (const auto& [on, letter] :
+         {std::pair<bool, char>{resolveTrialJ_, 'j'}, {resolveTrialK_, 'k'}, {resolveTrialL_, 'l'}})
+        if (on) named3 += (named3.empty() ? "" : ", ") + std::string(1, letter);
     const std::string trial =
-        resolveTrialJ_ || resolveTrialK_
+        !named3.empty()
             ? printf_string(
-                  "phase%s %s of ac_qvfr_ab's cycle (j: a ResolveSubresource of an eye's scene done with the "
-                  "game's own resolve draw as last seen, W4 seeded with it; k: every resolve replaced by the "
-                  "box average, W4 seeded with the box)",
-                  resolveTrialJ_ && resolveTrialK_ ? "s" : "",
-                  resolveTrialJ_ && resolveTrialK_ ? "j and k"
-                  : resolveTrialJ_                 ? "j"
-                                                   : "k")
-            : std::string("no trial phase in ac_qvfr_ab's cycle (name j or k in ac_qvfr_ab_phases)");
+                  "the phases %s of ac_qvfr_ab's cycle named (j: a ResolveSubresource of an eye's scene done with the "
+                  "game's own resolve draw as last seen, W4 seeded with it, whatever ac_resolve_fix says; k: every "
+                  "resolve replaced by the box average, W4 seeded with the box (the control); l: the resolve fix off, "
+                  "those frames the plain average as before 0.9.19)",
+                  named3.c_str())
+            : std::string("no trial phase in ac_qvfr_ab's cycle (name j, k or l in ac_qvfr_ab_phases)");
     log(printf_string(
         "ac resolve: on (session %u, %s): the watch %s; the capture %s; %s; device calls watched between an eye's last "
         "scene draw and its resolve: Map, UpdateSubresource, ClearState, the copies, the clears, Dispatch, other draws "
@@ -1482,6 +1484,7 @@ void W0::resolve_session_end() {
         }
         if (resolveTrialJ_) log(resolve_trial_line('j', resolveTrial_[0], s, true));
         if (resolveTrialK_) log(resolve_trial_line('k', resolveTrial_[1], s, true));
+        if (resolveTrialL_) log(resolve_trial_line('l', resolveTrial_[2], s, true));
         if (resolveCap_.eye >= 0)
             log(printf_string(
                 "ac resolve capture %d (scene frame %llu, eye %d): not finished at the session's end (its "
@@ -1503,10 +1506,8 @@ void W0::resolve_session_end() {
         resolveFinalSrvOf_[e] = nullptr;
         resolve_drop(resolvePrev_[e]);
         resolvePrevFrame_[e] = UINT64_MAX;
-        resolve_drop(resolveDstRtv_[e]);
-        resolveDstOf_[e] = nullptr;
-        resolveGame_[e].release();
     }
+    resolve_fix_session_end();  // (0.9.19: its session line; the recording let go)
     resolveDraw_.release();
     resolveOn_ = false;
 }
@@ -1523,6 +1524,7 @@ void W0::resolve_frame_begin(ID3D11DeviceContext* context) {
         // (the trial's counts so far as a phase ends; the switch flagged as the mod's own work)
         if (resolvePhase_ == 9 && resolveTrialJ_) log(resolve_trial_line('j', resolveTrial_[0], sessions_, false));
         if (resolvePhase_ == 10 && resolveTrialK_) log(resolve_trial_line('k', resolveTrial_[1], sessions_, false));
+        if (resolvePhase_ == 11 && resolveTrialL_) log(resolve_trial_line('l', resolveTrial_[2], sessions_, false));
         if (resolvePhase_ >= 0) resolvePhaseSwitch_ = current_;
         resolvePhase_ = fencePhase_;
     }
@@ -1555,7 +1557,9 @@ void W0::resolve_bind(BindKind kind) {
 }
 
 void W0::resolve_post_start(int e) {
-    if (e >= 0 && e <= 1) resolvePostStarted_[e] = true;
+    if (e < 0 || e > 1) return;
+    resolvePostStarted_[e] = true;
+    resolveFixPost_[e] = current_;  // (0.9.19: an eye-frame the fix counts)
 }
 
 void W0::resolve_draw(ID3D11DeviceContext* context) {
@@ -1636,12 +1640,12 @@ void W0::on_update_call(void* c, void* resource) {
 }
 
 // After a post draw: the first writing an eye-size single-sampled float target while reading the eye's scene colour is
-// its resolve draw (0.9.16's rule): recorded for phase j; phase k puts the box average in its place.
+// its resolve draw (0.9.16's rule): recorded for the fix and phase j (0.9.19: with the watch off too); phase k puts the
+// box average in its place.
 void W0::resolve_draw_after(ID3D11DeviceContext* context) {
     if (tracker_.phase() != Phase::Post || !sceneResource_) return;
     const int e = tracker_.eye();
-    ResolveEyeRec* r = resolve_eye(e);
-    if (!r || (r->by & kResolveByDraw)) return;
+    if (e < 0 || e > 1 || resolveDrawFrame_[e] == current_) return;  // (found already this eye-frame)
     ID3D11RenderTargetView* rtv = nullptr;
     context->OMGetRenderTargets(1, &rtv, nullptr);
     if (!rtv) return;
@@ -1672,20 +1676,14 @@ void W0::resolve_draw_after(ID3D11DeviceContext* context) {
         resolve_drop(res);
         return;
     }
-    r->by |= kResolveByDraw;
-    if (!r->frozen && !r->calls.empty() && r->calls.back().kind == ResolveCallKind::Draw)
-        r->calls.pop_back();  // (the resolve draw itself ends the window, it isn't in it)
-    r->frozen = true;
-    if (resolveTrialJ_ && device_) {  // the state phase j replays (kept fresh in every phase)
-        resolve_record(device_, context, sceneResource_, current_, resolveGame_[e]);
-        ID3D11VertexShader* vs = nullptr;
-        context->VSGetShader(&vs, nullptr, nullptr);
-        if (vs) {
-            const VsInfo& vi = vs_info(vs);
-            resolveGameVs_[e] = vi.identified ? vi.hash : reinterpret_cast<uintptr_t>(vs);
-            vs->Release();
-        }
+    resolveDrawFrame_[e] = current_;
+    if (ResolveEyeRec* r = resolve_eye(e)) {
+        r->by |= kResolveByDraw;
+        if (!r->frozen && !r->calls.empty() && r->calls.back().kind == ResolveCallKind::Draw)
+            r->calls.pop_back();  // (the resolve draw itself ends the window, it isn't in it)
+        r->frozen = true;
     }
+    if (resolveRecord_) resolve_fix_record(context, e);  // (kept fresh in every phase)
     if (fenceVar_.resolveBox) {
         ResolveTrialCounts& t = resolveTrial_[1];
         const uint32_t w = sceneWide_.widened ? sceneWide_.askedW : td.Width,
@@ -1703,15 +1701,15 @@ void W0::resolve_draw_after(ID3D11DeviceContext* context) {
     resolve_drop(res);
 }
 
-// The game's ResolveSubresource (before W0's own work on it): the watch's note; phase j's resolve with the game's
-// resolve draw in its place (true: done, the game's call not to go on).
-bool W0::resolve_rs(ID3D11DeviceContext* context, void* dst, void* src, uint32_t format) {
-    if (!resolveOn_ || !src || src != sceneResource_) return false;
+// The game's ResolveSubresource (before W0's own work on it): the watch's note (0.9.19: phase j's resolve moved to the
+// fix, resolve_fix_rs).
+void W0::resolve_rs(void* dst, void* src) {
+    if (!resolveOn_ || !src || src != sceneResource_) return;
     D3D11_TEXTURE2D_DESC dd = {};
-    if (!resolve_tex_desc(dst, dd) || dd.SampleDesc.Count != 1) return false;
+    if (!resolve_tex_desc(dst, dd) || dd.SampleDesc.Count != 1) return;
     const int e = tracker_.eye();
     ResolveEyeRec* r = resolve_eye(e);
-    if (!r) return false;
+    if (!r) return;
     if (!(r->by & kResolveByRs)) {
         r->rsPlace = place_text();
         r->rsSrc = side_text(side_of(src));
@@ -1720,54 +1718,20 @@ bool W0::resolve_rs(ID3D11DeviceContext* context, void* dst, void* src, uint32_t
     }
     r->by |= kResolveByRs;
     r->frozen = true;
-    if (!fenceVar_.resolveGame) return false;
-    ResolveTrialCounts& t = resolveTrial_[0];
-    const ResolveGameState& g = resolveGame_[e];
-    const char* why = nullptr;
-    if (!g.valid)
-        why = g.why.empty() ? "no resolve draw recorded for the eye yet" : "the last resolve draw can't be replayed";
-    else if (!(dd.BindFlags & D3D11_BIND_RENDER_TARGET))
-        why = "the destination isn't a render target";
-    else if (!resolveDraw_.tools(device_))
-        why = "the watch's shaders couldn't be made";
-    if (!why &&
-        (resolveDstOf_[e] != dst || resolveDstFmt_[e] != static_cast<DXGI_FORMAT>(format) || !resolveDstRtv_[e])) {
-        resolve_drop(resolveDstRtv_[e]);
-        resolveDstOf_[e] = dst;
-        resolveDstFmt_[e] = static_cast<DXGI_FORMAT>(format);
-        D3D11_RENDER_TARGET_VIEW_DESC rd = {};
-        rd.Format = static_cast<DXGI_FORMAT>(format);
-        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-        if (FAILED(device_->CreateRenderTargetView(static_cast<ID3D11Resource*>(dst), &rd, &resolveDstRtv_[e])))
-            resolveDstRtv_[e] = nullptr;
-        if (!resolveDstRtv_[e]) why = "no render target view of the destination in the call's format";
-    }
-    const uint32_t w = sceneWide_.widened ? sceneWide_.askedW : dd.Width,
-                   h = sceneWide_.widened ? sceneWide_.askedH : dd.Height;
-    if (!why && !resolveDraw_.replay(context, g, resolveDstRtv_[e], w, h)) why = "the replay's command list failed";
-    if (why) {
-        ++t.failed;
-        if (t.why.empty()) t.why = why;
-        return false;
-    }
-    ++t.handled;
-    ResolveSeed& s = resolveSeed_[e];
-    s.frame = current_;
-    s.dst = dst;
-    s.format = static_cast<DXGI_FORMAT>(format);
-    s.texFormat = dd.Format;
-    return true;
 }
 
-// Phase j, at the eye's post's first draw (w4_chain_reset): W4's resolve seeded with the game's resolve draw replayed in
-// the ResolveSubresource's place, so the focus picture is replayed from the same chain as in an ordinary frame.
+// At the eye's post's first draw (w4_chain_reset): W4's resolve seeded with the game's resolve draw replayed in the
+// ResolveSubresource's place (phase j, 0.9.19's fix), so the focus picture is replayed from the same chain as in an
+// ordinary frame. The scene colour bound at the input slot is this eye's (the recording may be the other eye's).
 bool W0::resolve_w4_seed(int e) {
     if (e < 0 || e > 1) return false;
     const ResolveSeed& s = resolveSeed_[e];
-    const ResolveGameState& g = resolveGame_[e];
-    if (s.frame != current_ || !s.dst || !g.valid || !g.ps) return false;
+    const ResolveGameState& g = resolveFix_.state();
+    if (s.frame != current_ || !s.dst || !g.valid || !g.ps || g.inputSlot < 0 || g.inputSlot > 15) return false;
     const PsInfo& info = ps_info(g.ps);
     if (!info.posTwin) return false;  // (W4 replays the resolve by its pixel-position twin)
+    ID3D11ShaderResourceView* input = resolveFix_.input(device_, sceneResource_);
+    if (sceneResource_ != g.inputRes && !input) return false;
     const int r = static_cast<int>(W4Role::Resolve);
     W4Pass& p = w4Pass_[r];
     p = W4Pass();
@@ -1782,21 +1746,17 @@ bool W0::resolve_w4_seed(int e) {
     for (int k = 0; k < 16; ++k) {
         p.samplers[k] = g.samplers[k];
         if (p.samplers[k]) p.samplers[k]->AddRef();
-        p.srvs[k] = g.srvs[k];
+        p.srvs[k] = k == g.inputSlot && input ? input : g.srvs[k];
         if (p.srvs[k]) p.srvs[k]->AddRef();
     }
     p.inputSlot = g.inputSlot;
-    if (p.srvs[p.inputSlot]) {
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-        p.srvs[p.inputSlot]->GetDesc(&sd);
-        p.inputView = sd.Format;
-    }
+    p.inputView = g.inputFormat;
     p.target = s.dst;
     p.targetFormat = s.texFormat;
     p.rtvFormat = s.format;
     p.by = info.identified && w4_role_of(w4Shaders_, info.hash) == r ? W4By::Hash : W4By::Structure;
     p.layout = W4Layout::PosUv;
-    p.vs = resolveGameVs_[e];
+    p.vs = resolveGameVs_;
     w4Chain_.seen[r] = true;
     w4Chain_.order[r] = -1;
     w4Chain_.linked[r] = true;
@@ -1860,6 +1820,7 @@ std::string W0::resolve_w4_text(int e) const {
 }
 
 void W0::resolve_eye_end(ID3D11DeviceContext* context, int e) {
+    resolve_fix_eye_end(e);  // (0.9.19: the fix's own counts, whatever the watch)
     ResolveEyeRec* rp = resolve_eye(e);
     if (!rp) return;
     ResolveEyeRec& r = *rp;
@@ -1872,7 +1833,7 @@ void W0::resolve_eye_end(ID3D11DeviceContext* context, int e) {
     if (scene) {
         ++ss.frames;
         for (int b = 0; b < kResolveWorks; ++b) ss.workFrames[b] += (work >> b) & 1u;
-        const int ph = fencePhase_ == 9 ? 0 : fencePhase_ == 10 ? 1 : -1;
+        const int ph = fencePhase_ == 9 ? 0 : fencePhase_ == 10 ? 1 : fencePhase_ == 11 ? 2 : -1;
         if (ph >= 0) {
             ResolveTrialCounts& t = resolveTrial_[ph];
             ++t.frames;

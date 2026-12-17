@@ -6,7 +6,8 @@
 //    the count brighter by over kResolveBright, into a staging buffer read back frames later without waiting;
 //  - tiles: per kResolveTile tile the sum of |a - b| of two lumas (where the capture's crop goes);
 //  - the game's resolve draw recorded (its pixel shader, its constant buffers copied, its samplers and shader resources)
-//    and replayed over the eye's part into another target: phase j's resolve in the game's ResolveSubresource's place.
+//    and replayed over the eye's part into another target: phase j's resolve in the game's ResolveSubresource's place,
+//    and 0.9.19's fix (ac_resolve_fix: replay_tools() makes only what the replay needs).
 #pragma once
 
 #include <d3d11_1.h>
@@ -38,6 +39,11 @@ struct ResolveGameState {
     int inputSlot = -1;  // where the scene colour sits
     DXGI_FORMAT rtvFormat = DXGI_FORMAT_UNKNOWN;
     uint32_t w = 0, h = 0;  // the game's viewport
+    // 0.9.19: the scene colour it read (compared only), its view's format, the scene's own format and samples.
+    const void* inputRes = nullptr;
+    DXGI_FORMAT inputFormat = DXGI_FORMAT_UNKNOWN, sceneFormat = DXGI_FORMAT_UNKNOWN;
+    uint32_t samples = 0;
+    int eye = -1;
     uint64_t frame = UINT64_MAX;
     bool valid = false;
     std::string why;  // not valid: why
@@ -103,15 +109,37 @@ inline bool resolve_record(ID3D11Device* device, ID3D11DeviceContext* c, const v
     }
     c->PSGetSamplers(0, 16, s.samplers);
     c->PSGetShaderResources(0, 16, s.srvs);
+    s.inputRes = nullptr;
+    s.inputFormat = DXGI_FORMAT_UNKNOWN;
     for (int k = 0; k < 16 && s.inputSlot < 0; ++k)
         if (s.srvs[k]) {
             ID3D11Resource* r = nullptr;
             s.srvs[k]->GetResource(&r);
-            if (r && r == scene) s.inputSlot = k;
+            if (r && r == scene) {
+                s.inputSlot = k;
+                s.inputRes = r;
+                D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+                s.srvs[k]->GetDesc(&sd);
+                s.inputFormat = sd.Format;
+            }
             resolve_drop(r);
         }
+    s.samples = 0;
+    s.sceneFormat = DXGI_FORMAT_UNKNOWN;
+    ID3D11Texture2D* st = nullptr;
+    if (scene &&
+        SUCCEEDED(static_cast<ID3D11Resource*>(const_cast<void*>(scene))
+                      ->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&st))) &&
+        st) {
+        D3D11_TEXTURE2D_DESC sd = {};
+        st->GetDesc(&sd);
+        s.samples = sd.SampleDesc.Count;
+        s.sceneFormat = sd.Format;
+        st->Release();
+    }
     ID3D11RenderTargetView* rtv = nullptr;
     c->OMGetRenderTargets(1, &rtv, nullptr);
+    s.rtvFormat = DXGI_FORMAT_UNKNOWN;
     if (rtv) {
         D3D11_RENDER_TARGET_VIEW_DESC rd = {};
         rtv->GetDesc(&rd);
@@ -138,10 +166,73 @@ class ResolveDraw {
     ResolveDraw& operator=(const ResolveDraw&) = delete;
     ~ResolveDraw() { release(); }
 
+    // 0.9.19: the replay's own parts alone (its vertex shader, rasterizer state, deferred context): the fix needs no more.
+    bool replay_tools(ID3D11Device* device) {
+        if (vs_ && raster_ && dc_) return true;
+        if (replayFailed_ || !device || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return false;
+        ID3DBlob *vs = nullptr, *errors = nullptr;
+        bool ok = SUCCEEDED(D3DCompile(kSource, sizeof(kSource) - 1, "ac_resolve", nullptr, nullptr, "VsPosUv",
+                                       "vs_5_0", 0, 0, &vs, &errors)) &&
+                  vs;
+        resolve_drop(errors);
+        D3D11_RASTERIZER_DESC rs = {};
+        rs.FillMode = D3D11_FILL_SOLID;
+        rs.CullMode = D3D11_CULL_NONE;
+        rs.DepthClipEnable = TRUE;
+        ok = ok && SUCCEEDED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vs_)) &&
+             SUCCEEDED(device->CreateRasterizerState(&rs, &raster_)) &&
+             SUCCEEDED(device->CreateDeferredContext(0, &dc_));
+        resolve_drop(vs);
+        if (!ok) {
+            resolve_drop(vs_);
+            resolve_drop(raster_);
+            resolve_drop(dc_);
+            replayFailed_ = true;
+            return false;
+        }
+        device_ = device;
+        return true;
+    }
     bool tools(ID3D11Device* device) {
         if (diffCs_) return true;
         if (failed_ || !device || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return false;
-        static const char kSource[] = R"(
+        if (!replay_tools(device)) {
+            failed_ = true;
+            return false;
+        }
+        ID3DBlob *luma = nullptr, *diff = nullptr, *tiles = nullptr;
+        const auto compile = [&](const char* entry, const char* profile, ID3DBlob** out) {
+            ID3DBlob* errors = nullptr;
+            const bool ok = SUCCEEDED(D3DCompile(kSource, sizeof(kSource) - 1, "ac_resolve", nullptr, nullptr, entry,
+                                                 profile, 0, 0, out, &errors));
+            resolve_drop(errors);
+            return ok && *out;
+        };
+        const D3D11_BUFFER_DESC cb = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const bool ok =
+            compile("Luma", "ps_5_0", &luma) && compile("Diff", "cs_5_0", &diff) &&
+            compile("Tiles", "cs_5_0", &tiles) &&
+            SUCCEEDED(device->CreatePixelShader(luma->GetBufferPointer(), luma->GetBufferSize(), nullptr, &lumaPs_)) &&
+            SUCCEEDED(
+                device->CreateComputeShader(diff->GetBufferPointer(), diff->GetBufferSize(), nullptr, &diffCs_)) &&
+            SUCCEEDED(
+                device->CreateComputeShader(tiles->GetBufferPointer(), tiles->GetBufferSize(), nullptr, &tilesCs_)) &&
+            SUCCEEDED(device->CreateBuffer(&cb, nullptr, &cb_));
+        for (ID3DBlob* b : {luma, diff, tiles}) resolve_drop(b);
+        if (!ok) {
+            resolve_drop(lumaPs_);
+            resolve_drop(diffCs_);
+            resolve_drop(tilesCs_);
+            resolve_drop(cb_);
+            failed_ = true;
+            return false;
+        }
+        return true;
+    }
+    bool failed() const { return failed_; }
+
+  private:
+    static constexpr char kSource[] = R"(
 #define BINS 1024
 #define BRIGHT 0.1
 static const float3 kY = float3(0.2126, 0.7152, 0.0722);
@@ -193,41 +284,8 @@ void Tiles(uint3 gid : SV_GroupID, uint3 lt : SV_GroupThreadID, uint gi : SV_Gro
     if (gi == 0) hist.Store((gid.y * size.z + gid.x) * 4, gt[0]);
 }
 )";
-        ID3DBlob *vs = nullptr, *luma = nullptr, *diff = nullptr, *tiles = nullptr;
-        const auto compile = [&](const char* entry, const char* profile, ID3DBlob** out) {
-            ID3DBlob* errors = nullptr;
-            const bool ok = SUCCEEDED(D3DCompile(kSource, sizeof(kSource) - 1, "ac_resolve", nullptr, nullptr, entry,
-                                                 profile, 0, 0, out, &errors));
-            resolve_drop(errors);
-            return ok && *out;
-        };
-        D3D11_RASTERIZER_DESC rs = {};
-        rs.FillMode = D3D11_FILL_SOLID;
-        rs.CullMode = D3D11_CULL_NONE;
-        rs.DepthClipEnable = TRUE;
-        const D3D11_BUFFER_DESC cb = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-        bool ok =
-            compile("VsPosUv", "vs_5_0", &vs) && compile("Luma", "ps_5_0", &luma) && compile("Diff", "cs_5_0", &diff) &&
-            compile("Tiles", "cs_5_0", &tiles) &&
-            SUCCEEDED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vs_)) &&
-            SUCCEEDED(device->CreatePixelShader(luma->GetBufferPointer(), luma->GetBufferSize(), nullptr, &lumaPs_)) &&
-            SUCCEEDED(
-                device->CreateComputeShader(diff->GetBufferPointer(), diff->GetBufferSize(), nullptr, &diffCs_)) &&
-            SUCCEEDED(
-                device->CreateComputeShader(tiles->GetBufferPointer(), tiles->GetBufferSize(), nullptr, &tilesCs_)) &&
-            SUCCEEDED(device->CreateRasterizerState(&rs, &raster_)) &&
-            SUCCEEDED(device->CreateBuffer(&cb, nullptr, &cb_)) && SUCCEEDED(device->CreateDeferredContext(0, &dc_));
-        for (ID3DBlob* b : {vs, luma, diff, tiles}) resolve_drop(b);
-        if (!ok) {
-            release();
-            failed_ = true;
-            return false;
-        }
-        device_ = device;
-        return true;
-    }
-    bool failed() const { return failed_; }
 
+  public:
     // `src` (an 8-bit picture's view, its stored values) to its luma in `out` (an R8 target), w x h from 0,0.
     bool luma(ID3D11DeviceContext* immediate, ID3D11ShaderResourceView* src, ID3D11RenderTargetView* out, uint32_t w,
               uint32_t h) {
@@ -304,17 +362,20 @@ void Tiles(uint3 gid : SV_GroupID, uint3 lt : SV_GroupThreadID, uint gi : SV_Gro
     }
 
     // The game's resolve draw replayed: its pixel shader with its recorded state over 0,0 w x h into `rtv`, the scene
-    // colour at its input slot.
+    // colour at its input slot (`input`: this call's scene colour where the recording's view is of another texture).
     bool replay(ID3D11DeviceContext* immediate, const ResolveGameState& s, ID3D11RenderTargetView* rtv, uint32_t w,
-                uint32_t h) {
-        if (!vs_ || !s.valid || !s.ps || !rtv || !w || !h) return false;
+                uint32_t h, ID3D11ShaderResourceView* input = nullptr) {
+        if (!vs_ || !s.valid || !s.ps || !rtv || !w || !h || s.inputSlot < 0 || s.inputSlot > 15) return false;
         begin_draw(w, h);
         dc_->PSSetShader(s.ps, nullptr, 0);
         ID3D11Buffer* cbs[14] = {};
         for (int k = 0; k < 14; ++k) cbs[k] = s.cbBound[k] ? s.cb[k] : nullptr;
         dc_->PSSetConstantBuffers(0, 14, cbs);
         dc_->PSSetSamplers(0, 16, s.samplers);
-        dc_->PSSetShaderResources(0, 16, s.srvs);
+        ID3D11ShaderResourceView* srvs[16];
+        std::memcpy(srvs, s.srvs, sizeof(srvs));
+        if (input) srvs[s.inputSlot] = input;
+        dc_->PSSetShaderResources(0, 16, srvs);
         dc_->OMSetRenderTargets(1, &rtv, nullptr);
         dc_->Draw(3, 0);
         ID3D11ShaderResourceView* none[16] = {};
@@ -337,7 +398,7 @@ void Tiles(uint3 gid : SV_GroupID, uint3 lt : SV_GroupThreadID, uint gi : SV_Gro
         for (ID3D11Buffer*& b : free_) resolve_drop(b);
         free_.clear();
         device_ = nullptr;
-        failed_ = false;
+        failed_ = replayFailed_ = false;
     }
 
   private:
@@ -418,7 +479,127 @@ void Tiles(uint3 gid : SV_GroupID, uint3 lt : SV_GroupThreadID, uint gi : SV_Gro
     ID3D11UnorderedAccessView* outUav_ = nullptr;
     uint32_t outBytes_ = 0;
     std::vector<ID3D11Buffer*> free_;
-    bool failed_ = false;
+    bool failed_ = false, replayFailed_ = false;
+};
+
+// 0.9.19, the fix's GPU side (W0 drives it, tests/ac_resolve_test.cpp alike): the game's resolve draw as last recorded
+// (from either eye: one shader and one constant buffer for both, the newest values the best this frame can have) and its
+// replay in place of the game's ResolveSubresource of an eye's scene when the recording fits the call.
+class ResolveFix {
+  public:
+    ResolveFix() = default;
+    ResolveFix(const ResolveFix&) = delete;
+    ResolveFix& operator=(const ResolveFix&) = delete;
+    ~ResolveFix() { release(); }
+
+    // Right after the game's resolve draw (its state still bound). `refuse`: a reason of the caller's not to replay it.
+    bool record(ID3D11Device* device, ID3D11DeviceContext* c, const void* scene, uint64_t frame, int eye,
+                const char* refuse = nullptr) {
+        seen_ = true;
+        resolve_record(device, c, scene, frame, s_);
+        s_.eye = eye;
+        if (s_.valid && refuse) {
+            s_.valid = false;
+            s_.why = refuse;
+        }
+        return s_.valid;
+    }
+    bool seen() const { return seen_; }
+    const ResolveGameState& state() const { return s_; }
+    ResolveFixRecord rec() const {
+        ResolveFixRecord r;
+        r.seen = seen_;
+        r.valid = s_.valid;
+        r.frame = s_.frame;
+        r.eye = s_.eye;
+        r.samples = s_.samples;
+        r.sceneFormat = static_cast<uint32_t>(s_.sceneFormat);
+        r.targetFormat = static_cast<uint32_t>(s_.rtvFormat);
+        r.w = s_.w;
+        r.h = s_.h;
+        return r;
+    }
+    // The call this frame as the plan sees it.
+    static ResolveFixCall call_of(void* dst, void* src, uint32_t format, uint32_t w, uint32_t h, uint64_t frame) {
+        ResolveFixCall c;
+        c.frame = frame;
+        c.format = format;
+        c.w = w;
+        c.h = h;
+        D3D11_TEXTURE2D_DESC sd = {}, dd = {};
+        if (desc(src, sd)) {
+            c.samples = sd.SampleDesc.Count;
+            c.sceneFormat = static_cast<uint32_t>(sd.Format);
+        }
+        c.target = desc(dst, dd) && (dd.BindFlags & D3D11_BIND_RENDER_TARGET) && dd.SampleDesc.Count == 1;
+        return c;
+    }
+    // The game's ResolveSubresource of the scene `src` into `dst` (the eye's part w x h, `format` the call's): done the
+    // game's way (Done) or why not (the caller then lets its plain average go on).
+    ResolveFixWhy resolve(ID3D11Device* device, ID3D11DeviceContext* c, ResolveDraw& draw, void* dst, void* src,
+                          uint32_t format, uint32_t w, uint32_t h, uint64_t frame, bool on) {
+        const ResolveFixWhy why = resolve_fix_plan(on, rec(), call_of(dst, src, format, w, h, frame));
+        if (why != ResolveFixWhy::Done) return why;
+        if (!draw.replay_tools(device)) return ResolveFixWhy::Tools;
+        if (dstOf_ != dst || dstFormat_ != format || !dstRtv_) {
+            resolve_drop(dstRtv_);
+            dstOf_ = dst;
+            dstFormat_ = format;
+            D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+            rd.Format = static_cast<DXGI_FORMAT>(format);
+            rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            if (FAILED(device->CreateRenderTargetView(static_cast<ID3D11Resource*>(dst), &rd, &dstRtv_)))
+                dstRtv_ = nullptr;
+        }
+        if (!dstRtv_) return ResolveFixWhy::View;
+        if (!draw.replay(c, s_, dstRtv_, w, h, input(device, src))) return ResolveFixWhy::Failed;
+        return ResolveFixWhy::Done;
+    }
+    // The scene colour `scene` at the recording's input slot: null where the recorded view is of it (else a view of the
+    // mod's in the recorded view's format; null too where it can't be made).
+    ID3D11ShaderResourceView* input(ID3D11Device* device, void* scene) {
+        if (!scene || scene == s_.inputRes) return nullptr;
+        if (inputOf_ != scene || inputFormat_ != s_.inputFormat || !input_) {
+            resolve_drop(input_);
+            inputOf_ = scene;
+            inputFormat_ = s_.inputFormat;
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+            sd.Format = s_.inputFormat;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+            if (FAILED(device->CreateShaderResourceView(static_cast<ID3D11Resource*>(scene), &sd, &input_)))
+                input_ = nullptr;
+        }
+        return input_;
+    }
+    void release() {
+        s_.release();
+        s_ = ResolveGameState();
+        resolve_drop(dstRtv_);
+        resolve_drop(input_);
+        dstOf_ = inputOf_ = nullptr;
+        dstFormat_ = 0;
+        inputFormat_ = DXGI_FORMAT_UNKNOWN;
+        seen_ = false;
+    }
+
+  private:
+    static bool desc(void* resource, D3D11_TEXTURE2D_DESC& d) {
+        auto* r = static_cast<ID3D11Resource*>(resource);
+        ID3D11Texture2D* t = nullptr;
+        if (!r || FAILED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) || !t)
+            return false;
+        t->GetDesc(&d);
+        t->Release();
+        return true;
+    }
+    ResolveGameState s_;
+    bool seen_ = false;
+    ID3D11RenderTargetView* dstRtv_ = nullptr;
+    void* dstOf_ = nullptr;  // (compared only)
+    uint32_t dstFormat_ = 0;
+    ID3D11ShaderResourceView* input_ = nullptr;
+    void* inputOf_ = nullptr;  // (compared only)
+    DXGI_FORMAT inputFormat_ = DXGI_FORMAT_UNKNOWN;
 };
 
 }  // namespace acmod

@@ -7,6 +7,10 @@
 // ordinary frames; phase j (the game's resolve draw recorded and replayed in the ResolveSubresource's place, its constant
 // buffer from the snapshot) makes their final equal the ordinary frames'; phase k (every resolve draw followed by W0's
 // own box average, mod_asked_copy.cpp) makes every frame's final the box's; the control (the trial off) leaves them apart.
+// 0.9.19, the fix (ac_resolve_fix, default 1): its plan for every case; on WARP the default path (ResolveFix as W0 drives
+// it, no diagnostic) makes the ResolveSubresource frames' final the ordinary frames', its control (the fix off) doesn't;
+// a ResolveSubresource before any resolve draw and one after a live size change fall back to the plain average,
+// counted, and the next resolve draw records the new size.
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -38,6 +42,8 @@ void keys() {
     const ResolveSettings off = resolve_settings(-1, -1), w = resolve_settings(1, -1), c = resolve_settings(0, 1);
     check(!off.watch && !off.capture && w.watch && !w.capture && c.watch && c.capture,
           "resolve keys: off by default; ac_resolve_watch 1 the watch; ac_resolve_capture 1 runs the watch too");
+    check(off.fix && resolve_settings(-1, -1, 1).fix && !resolve_settings(-1, -1, 0).fix,
+          "resolve keys (0.9.19): ac_resolve_fix on by default (unset or 1), 0 off");
     check(resolve_watched(kResolveByRs, 100) && resolve_watched(0, 100) && !resolve_watched(kResolveByDraw, 100) &&
               !resolve_watched(kResolveByRs | kResolveByDraw, 100) && !resolve_watched(0, 0),
           "resolve watch: an eye-frame watched when its scene was drawn and the resolve draw didn't run");
@@ -128,6 +134,66 @@ void stats() {
           "its control FAILS as it must");
 }
 
+// ---- 0.9.19: the fix's plan ----
+
+void fix_plan() {
+    ResolveFixRecord r;
+    r.seen = r.valid = true;
+    r.frame = 100;
+    r.eye = 1;
+    r.samples = 4;
+    r.sceneFormat = r.targetFormat = 10;  // (R16G16B16A16_FLOAT)
+    r.w = 2595;
+    r.h = 2084;
+    ResolveFixCall c;
+    c.frame = 101;
+    c.samples = 4;
+    c.sceneFormat = c.format = 10;
+    c.w = 2595;
+    c.h = 2084;
+    const auto with = [](auto x, auto f) {
+        f(x);
+        return x;
+    };
+    using W = ResolveFixWhy;
+    const bool ok =
+        resolve_fix_plan(true, r, c) == W::Done && resolve_fix_plan(false, r, c) == W::Off &&
+        resolve_fix_plan(true, ResolveFixRecord(), c) == W::Before &&
+        resolve_fix_plan(true, with(r, [](ResolveFixRecord& x) { x.valid = false; }), c) == W::Unreplayable &&
+        resolve_fix_plan(true, r, with(c, [](ResolveFixCall& x) { x.samples = 8; })) == W::Samples &&
+        resolve_fix_plan(true, r, with(c, [](ResolveFixCall& x) { x.sceneFormat = 2; })) == W::Source &&
+        resolve_fix_plan(true, r, with(c, [](ResolveFixCall& x) { x.format = 2; })) == W::Format &&
+        resolve_fix_plan(true, r, with(c, [](ResolveFixCall& x) { x.w = 2594; })) == W::Size &&
+        resolve_fix_plan(true, r, with(c, [](ResolveFixCall& x) { x.frame = 100 + kResolveFixMaxAge + 1; })) ==
+            W::Stale &&
+        resolve_fix_plan(true, r, with(c, [](ResolveFixCall& x) { x.frame = 100 + kResolveFixMaxAge; })) == W::Done &&
+        resolve_fix_plan(true, r, with(c, [](ResolveFixCall& x) { x.target = false; })) == W::Target;
+    check(ok,
+          "resolve fix plan: the game's way when the recording fits; the fix off, no recording, not replayable, "
+          "another sample count, scene format, target format, size, older than 300 frames or no render target: the "
+          "plain average");
+    ResolveFixCounts n;
+    n.eyeFrames = 13992;
+    n.rs = 85;
+    n.both = 1;
+    n.why[static_cast<int>(W::Done)] = 80;
+    n.why[static_cast<int>(W::Before)] = 2;
+    n.why[static_cast<int>(W::Size)] = 3;
+    n.focusFollowed = 79;
+    n.focusNot = 1;
+    n.focusNotWhy = "a reason";
+    const std::string line = resolve_fix_line(n, 7, true);
+    std::printf("%s\n", line.c_str());
+    check(has(line,
+              "ac resolve fix: session 7: eye-frames 13992; by ResolveSubresource 85 (both eyes 1); resolved the "
+              "game's way 80; left as the plain average 5 (before a resolve draw was seen 2, the recording did "
+              "not fit 3 [") &&
+              has(line, "size 3,") &&
+              has(line, "the focus picture followed in 79 of them (W4's replay) / not in 1 (") &&
+              has(line, ": the first a reason") && has(line, "[final]"),
+          "resolve fix: the session's line");
+}
+
 // ---- WARP: the synthetic game ----
 
 const char kGame[] = R"(
@@ -194,6 +260,7 @@ struct Game {
     ComPtr<ID3D11ShaderResourceView> sceneSrv, hdrSrv, finSrv;
     ComPtr<ID3D11Buffer> frameCb, weightCb;
     ComPtr<ID3D11RasterizerState> raster;
+    UINT vw = W, vh = H;  // 0.9.19: the eye's size drawn (a live size change draws a smaller part of the targets)
     bool make() {
         const auto vs = [&](const char* e, ComPtr<ID3D11VertexShader>& out) {
             const std::vector<uint8_t> b = compile(e, "vs_5_0");
@@ -225,7 +292,7 @@ struct Game {
                SUCCEEDED(d->CreateBuffer(&cb, nullptr, &weightCb)) && SUCCEEDED(d->CreateRasterizerState(&rs, &raster));
     }
     void pass(ID3D11RenderTargetView* rtv, ID3D11VertexShader* v, ID3D11PixelShader* p, ID3D11ShaderResourceView* in) {
-        const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+        const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(vw), static_cast<float>(vh), 0, 1};
         c->RSSetViewports(1, &vp);
         c->RSSetState(raster.Get());
         c->IASetInputLayout(nullptr);
@@ -421,6 +488,163 @@ void judge(const Run& r, const char* name, size_t& apart, size_t& controlApart, 
     }
 }
 
+// 0.9.19: the default path, as W0 drives it with every diagnostic off: each resolve draw recorded (ResolveFix::record);
+// each ResolveSubresource of the scene handed to ResolveFix::resolve, the plain average (W0's box) where it says no.
+// `rsAt` the frames resolved by ResolveSubresource; from `resizeAt` on the eye drawn at 160x96 (a live size change).
+struct FixRun {
+    std::vector<std::vector<uint8_t>> finals;
+    std::vector<ResolveFixWhy> why;  // per frame (Done for the ordinary ones)
+    ResolveFixCounts c;
+    std::vector<ResolveFixRecord> recs;  // the recording after each frame
+};
+FixRun run_fix(ID3D11Device* d, ID3D11DeviceContext* c, Game& g, int frames, bool on, const std::vector<int>& rsAt,
+               int resizeAt = -1) {
+    FixRun out;
+    ResolveDraw draw;
+    ResolveFix fix;
+    AskedCopies box;
+    box.set_device(d);
+    for (int f = 0; f < frames; ++f) {
+        g.vw = f >= resizeAt && resizeAt >= 0 ? 160u : Game::W;
+        g.vh = f >= resizeAt && resizeAt >= 0 ? 96u : Game::H;
+        g.scene_of(f);
+        ResolveFixWhy why = ResolveFixWhy::Done;
+        if (std::find(rsAt.begin(), rsAt.end(), f) != rsAt.end()) {
+            ++out.c.rs;
+            why = fix.resolve(d, c, draw, g.hdr.Get(), g.scene.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, g.vw, g.vh,
+                              static_cast<uint64_t>(f), on);
+            ++out.c.why[static_cast<int>(why)];
+            std::string no;
+            if (why != ResolveFixWhy::Done)
+                box.resolve_part(c, g.hdr.Get(), 0, g.scene.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT, g.vw, g.vh, no);
+        } else {
+            g.resolve_draw();
+            // (the record right after the draw, its state still bound, as resolve_draw_after)
+            const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(g.vw), static_cast<float>(g.vh), 0, 1};
+            c->RSSetViewports(1, &vp);
+            ID3D11RenderTargetView* rt = g.hdrRtv.Get();
+            c->OMSetRenderTargets(1, &rt, nullptr);
+            c->PSSetShader(g.resolvePs.Get(), nullptr, 0);
+            ID3D11ShaderResourceView* in = g.sceneSrv.Get();
+            c->PSSetShaderResources(0, 1, &in);
+            ID3D11Buffer* cbs[2] = {g.frameCb.Get(), g.weightCb.Get()};
+            c->PSSetConstantBuffers(0, 2, cbs);
+            fix.record(d, c, g.scene.Get(), static_cast<uint64_t>(f), 0);
+            ++out.c.records;
+            ID3D11ShaderResourceView* none = nullptr;
+            c->PSSetShaderResources(0, 1, &none);
+            c->OMSetRenderTargets(0, nullptr, nullptr);
+            const float k0[4] = {0, 0, 0,
+                                 0};  // (the live weight changed after the record: the snapshot's must be used)
+            c->UpdateSubresource(g.weightCb.Get(), 0, nullptr, k0, 0, 0);
+        }
+        g.post();
+        out.why.push_back(why);
+        out.recs.push_back(fix.rec());
+        out.finals.push_back(read_tex(d, c, g.fin.Get(), 4));
+    }
+    g.vw = Game::W;
+    g.vh = Game::H;
+    return out;
+}
+
+// The largest and mean channel difference over the top-left w x h of two RGBA8 pictures of Game's size.
+void part_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, UINT w, UINT h, int& worst, double& mean) {
+    worst = 255;
+    mean = 255;
+    if (a.size() != b.size() || a.size() < static_cast<size_t>(Game::W) * Game::H * 4) return;
+    worst = 0;
+    double sum = 0;
+    for (UINT y = 0; y < h; ++y)
+        for (UINT x = 0; x < w; ++x)
+            for (int ch = 0; ch < 3; ++ch) {
+                const size_t i = (static_cast<size_t>(y) * Game::W + x) * 4 + ch;
+                const int dd = std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i]));
+                worst = (std::max)(worst, dd);
+                sum += dd;
+            }
+    mean = sum / (static_cast<double>(w) * h * 3);
+}
+
+// The same frame drawn the game's usual way (its resolve draw), at the eye's size `w` x `h`.
+std::vector<uint8_t> drawn(ID3D11Device* d, ID3D11DeviceContext* c, Game& g, int frame, UINT w, UINT h) {
+    g.vw = w;
+    g.vh = h;
+    g.scene_of(frame);
+    g.resolve_draw();
+    g.post();
+    g.vw = Game::W;
+    g.vh = Game::H;
+    return read_tex(d, c, g.fin.Get(), 4);
+}
+
+void warp_fix(ID3D11Device* d, ID3D11DeviceContext* c, Game& g) {
+    const std::vector<int> rsAt = {0, 9, 19, 29, 39};  // (frame 0: before any resolve draw)
+    const FixRun on = run_fix(d, c, g, 40, true, rsAt);
+    const FixRun off = run_fix(d, c, g, 40, false, rsAt);
+    const auto n = [](const FixRun& r, ResolveFixWhy w) {
+        return static_cast<unsigned long long>(r.c.why[static_cast<int>(w)]);
+    };
+    int worst = 255, offWorst = 0;
+    double mean = 255, offMean = 0;
+    int frames = 0;
+    for (int f : {9, 19, 29, 39}) {
+        const std::vector<uint8_t> ref = drawn(d, c, g, f, Game::W, Game::H);
+        int w = 0, ow = 0;
+        double m = 0, om = 0;
+        part_diff(on.finals[static_cast<size_t>(f)], ref, Game::W, Game::H, w, m);
+        part_diff(off.finals[static_cast<size_t>(f)], ref, Game::W, Game::H, ow, om);
+        worst = frames ? (std::max)(worst, w) : w;
+        mean = frames ? (std::max)(mean, m) : m;
+        offWorst = (std::max)(offWorst, ow);
+        offMean = (std::max)(offMean, om);
+        ++frames;
+    }
+    char what[700];
+    const bool pass = n(on, ResolveFixWhy::Done) == 4 && n(on, ResolveFixWhy::Before) == 1 && on.c.plain() == 1 &&
+                      on.why[0] == ResolveFixWhy::Before && worst <= 1;
+    std::snprintf(
+        what, sizeof(what),
+        "ac_resolve gate offline-fix: the default path (ac_resolve_fix 1, no diagnostic key): "
+        "ResolveSubresource frames %llu, resolved the game's way %llu, left as the plain average %llu (before "
+        "a resolve draw was seen %llu: frame 0); frames 9, 19, 29, 39 against the same frames resolved by "
+        "the draw: worst %d, mean %.3f 8-bit steps -> %s",
+        static_cast<unsigned long long>(on.c.rs), n(on, ResolveFixWhy::Done),
+        static_cast<unsigned long long>(on.c.plain()), n(on, ResolveFixWhy::Before), worst, mean,
+        pass ? "PASS" : "CHECK");
+    std::printf("%s\n", what);
+    check(pass, what);
+    const bool fails = n(off, ResolveFixWhy::Off) == 5 && n(off, ResolveFixWhy::Done) == 0 && offWorst >= 32;
+    std::snprintf(what, sizeof(what),
+                  "ac_resolve gate offline-fix control: ac_resolve_fix 0: the fix off in %llu ResolveSubresource "
+                  "frames, those frames against the draw's: worst %d, mean %.3f -> %s",
+                  n(off, ResolveFixWhy::Off), offWorst, offMean,
+                  fails ? "FAIL as it must (the plain average flashes the fence)"
+                        : "CHECK (no flash: the measure "
+                          "can't tell)");
+    std::printf("%s\n", what);
+    check(fails, what);
+
+    // A live size change at frame 20: its ResolveSubresource left as the plain average (the recording at 192x128 does
+    // not fit 160x96), counted; frame 21's resolve draw records the new size; frame 29's resolved the game's way.
+    const FixRun sz = run_fix(d, c, g, 30, true, {9, 20, 29}, 20);
+    const std::vector<uint8_t> ref29 = drawn(d, c, g, 29, 160, 96);
+    int sw = 255;
+    double sm = 255;
+    part_diff(sz.finals[29], ref29, 160, 96, sw, sm);
+    const bool sizeOk = sz.why[9] == ResolveFixWhy::Done && sz.why[20] == ResolveFixWhy::Size &&
+                        sz.recs[20].w == Game::W && sz.recs[21].w == 160 && sz.recs[21].h == 96 &&
+                        sz.why[29] == ResolveFixWhy::Done && sw <= 1;
+    std::snprintf(what, sizeof(what),
+                  "ac_resolve gate offline-fix size: a live size change at frame 20 (192x128 -> 160x96): frame 20 %s, "
+                  "recorded %ux%u after frame 21's resolve draw, frame 29 %s, against the draw's: worst %d, mean %.3f "
+                  "-> %s",
+                  resolve_fix_why_text(sz.why[20]), sz.recs[21].w, sz.recs[21].h, resolve_fix_why_text(sz.why[29]), sw,
+                  sm, sizeOk ? "PASS" : "CHECK");
+    std::printf("%s\n", what);
+    check(sizeOk, what);
+}
+
 void warp() {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -534,6 +758,8 @@ void warp() {
     std::printf("a half-covered wire's final green: the game's resolve %u, the box %u (the sky %u)\n", a[px + 1],
                 b[px + 1], a[(static_cast<size_t>(5) * Game::W + 4) * 4 + 1]);
     check(b[px + 1] > a[px + 1] + 40, "the box average turns a half-covered wire near the sky's brightness");
+
+    warp_fix(device.Get(), context.Get(), g);  // (0.9.19)
 }
 
 }  // namespace
@@ -543,6 +769,7 @@ int SIM_QVFR_TEST_MAIN() {
     calls();
     session();
     stats();
+    fix_plan();
     warp();
     return test_result();
 }

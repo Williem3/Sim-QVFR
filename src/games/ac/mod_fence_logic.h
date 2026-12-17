@@ -32,8 +32,8 @@ namespace acmod {
 
 // ---- The keys ----
 inline constexpr uint64_t kFenceAbFrames = 1200;  // a phase's frames by default: about 17 s at 72 a second
-inline constexpr int kFencePhases = 11;           // a..k (0.9.18: j and k, the resolve trial)
-inline constexpr int kFenceDefaultPhases = 9;     // an empty list's: a..i, as 0.9.17 (j and k only when named)
+inline constexpr int kFencePhases = 12;           // a..l (0.9.18: j and k, the resolve trial; 0.9.19: l, the fix off)
+inline constexpr int kFenceDefaultPhases = 9;     // an empty list's: a..i, as 0.9.17 (j, k and l only when named)
 inline constexpr int kFenceStock = kFencePhases;  // the off test's tally
 struct FenceSettings {
     bool ab = false;                    // ac_qvfr_ab
@@ -68,7 +68,7 @@ inline FenceSettings fence_settings(int ab, const std::string* phases, int64_t f
 // ---- The phases: each switches one thing for its frames ----
 struct FenceVariant {
     char letter = 'a';
-    const char* what = "plain QVFR as it ships";
+    const char* what = "plain QVFR as it ships, the resolve fix as ac_resolve_fix sets it";  // (0.9.19: on by default)
     bool fixedBox = false;      // b: ac_w3_follow off live
     bool redrawAll = false;     // c: every doubled draw drawn by W5's redraw (the game's own state for the eye)
     bool noScaleTwin = false;   // d: the sample-scale twins not bound (their stretched copies instead)
@@ -79,6 +79,7 @@ struct FenceVariant {
     bool guard = false;         // i: alpha-to-coverage draws' blend state re-applied with sample mask 0xffffffff
     bool resolveGame = false;   // j: an eye's ResolveSubresource of its scene done with the game's resolve draw
     bool resolveBox = false;    // k: every eye's scene resolve replaced by the box average (the control)
+    bool resolveFixOff = false;  // l: the resolve fix off (ResolveSubresource frames the plain average, as 0.9.18)
 };
 inline FenceVariant fence_variant(int phase) {
     FenceVariant v;
@@ -119,6 +120,10 @@ inline FenceVariant fence_variant(int phase) {
         case 10:
             v.resolveBox = true;
             v.what = "every eye's scene resolve replaced by the box average (the control: fences go flat)";
+            break;
+        case 11:
+            v.resolveFixOff = true;
+            v.what = "the resolve fix off: an eye's ResolveSubresource frames the plain average, as before 0.9.19";
             break;
         default:
             break;

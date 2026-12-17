@@ -2131,7 +2131,7 @@ private:
     void resolve_post_start(int e);
     void resolve_draw(ID3D11DeviceContext* context);        // a draw about to go on: scene draws, the window's draws
     void resolve_draw_after(ID3D11DeviceContext* context);  // the resolve draw found and recorded; phase k
-    bool resolve_rs(ID3D11DeviceContext* context, void* dst, void* src, uint32_t format);  // true: phase j did it
+    void resolve_rs(void* dst, void* src);                  // the watch's note of the game's ResolveSubresource
     void resolve_call(ResolveCallKind kind, void* resource, uint32_t type);
     void resolve_describe(void* resource, ResolveCall& c) const;
     bool resolve_w4_seed(int e);  // in w4_chain_reset: phase j's resolve as W4's resolve pass
@@ -2147,9 +2147,36 @@ private:
     uint64_t resolve_cap_bytes() const;
     void resolve_read(ID3D11DeviceContext* context, bool wait);
     void resolve_diff_lines(bool final);
+
+    // ---- 0.9.19: the resolve fix (mod_resolve_fix.cpp; ac_resolve_fix, ini only, default 1) ----
+    void resolve_fix_session_start();
+    void resolve_fix_session_end();
+    void resolve_fix_frame_begin();
+    bool resolve_fix_now() const;  // this frame's: the setting, phase j forcing it on, phases k and l off
+    // After the eye's resolve draw (found by resolve_draw_after): recorded for the fix and phase j.
+    void resolve_fix_record(ID3D11DeviceContext* context, int e);
+    // The game's ResolveSubresource of eye `e`'s scene that W0 would replace by its plain average (w x h its part):
+    // true when it was resolved the game's way instead.
+    bool resolve_fix_rs(ID3D11DeviceContext* context, int e, void* dst, void* src, uint32_t format, uint32_t w,
+                        uint32_t h);
+    void resolve_fix_eye_end(int e);          // the eye's counts (the focus picture followed or not)
+    bool resolve_fix_pass(int e, W4Pass& p);  // the upscaler's focus input: the recording as W4's resolve pass
+    void resolve_fix_why_line(int e, ResolveFixWhy why, const ResolveFixCall& call);
+    bool resolveRecord_ = false;    // the game's resolve draw recorded this session (the fix or phase j)
+    bool resolveFixLines_ = false;  // a session where W0 replaces the eye's ResolveSubresource: the fix's lines
+    ResolveFix resolveFix_;
+    ResolveFixCounts resolveFixC_;
+    uint64_t resolveDrawFrame_[2] = {UINT64_MAX, UINT64_MAX};   // the eye's resolve draw found this frame
+    uint64_t resolveFixFrame_[2] = {UINT64_MAX, UINT64_MAX};    // the eye resolved the game's way this frame
+    uint64_t resolveFixRsFrame_[2] = {UINT64_MAX, UINT64_MAX};  // a ResolveSubresource of the eye's scene this frame
+    uint64_t resolveFixPost_[2] = {UINT64_MAX, UINT64_MAX};     // the eye's post started this frame
+    bool resolveFixSaid_[static_cast<int>(ResolveFixWhy::Count)] = {};
+    bool resolveFixNoneSaid_ = false, resolveFixFocusSaid_ = false;
+    uint32_t resolveFixRecordLines_ = 0;
+    ResolveFixKey resolveFixKey_;  // what the last recording was made for (a change said)
     ResolveSettings resolveSettings_;
     bool resolveOn_ = false;                              // the record runs this session (the watch or a trial phase)
-    bool resolveTrialJ_ = false, resolveTrialK_ = false;  // the cycle's list names phase j / k
+    bool resolveTrialJ_ = false, resolveTrialK_ = false, resolveTrialL_ = false;  // the cycle names phase j / k / l
     ResolveDraw resolveDraw_;
     ResolveFrame resolveRec_[kResolveRec];
     ResolveSession resolveSession_;
@@ -2157,13 +2184,9 @@ private:
     int64_t resolveLastQpc_[2] = {};
     bool resolvePostStarted_[2] = {};
     void* resolveFinal_[2] = {};       // each eye's final (compared and described only)
-    ResolveGameState resolveGame_[2];  // the eye's resolve draw as last seen (phase j)
-    uint64_t resolveGameVs_[2] = {};
-    ID3D11RenderTargetView* resolveDstRtv_[2] = {};
-    const void* resolveDstOf_[2] = {};
-    DXGI_FORMAT resolveDstFmt_[2] = {};
+    uint64_t resolveGameVs_ = 0;       // the recorded resolve draw's vertex shader (W4's pass record)
     ResolveSeed resolveSeed_[2];
-    ResolveTrialCounts resolveTrial_[2];  // [0] phase j, [1] phase k
+    ResolveTrialCounts resolveTrial_[3];  // [0] phase j, [1] phase k, [2] phase l
     ResolveLuma resolveLuma_[2][3];
     ID3D11ShaderResourceView* resolveFinalSrv_[2] = {};
     const void* resolveFinalSrvOf_[2] = {};

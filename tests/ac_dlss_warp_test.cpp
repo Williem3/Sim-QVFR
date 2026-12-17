@@ -269,6 +269,7 @@ struct Game {
     ComPtr<ID3D11ShaderResourceView> sideSrv;
     int frames = 0;
     uint64_t stateWrong = 0, resolves = 0;
+    bool hwResolve = false;  // 0.9.19: the scene resolved by ResolveSubresource this frame (no resolve draw)
     bool make() {
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         bool ok = g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 4, rs, scene) &&
@@ -346,16 +347,19 @@ struct Game {
                 c->UpdateSubresource(g->obj.Get(), 0, nullptr, o, 0, 0);
                 c->Draw(6, 0);
             }
+            ID3D11ShaderResourceView* s = sceneSrv.Get();
+            if (hwResolve) c->ResolveSubresource(resolve.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
             r = resolveRtv.Get();
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
             c->VSSetShader(g->fullVs.Get(), nullptr, 0);
             c->PSSetShader(g->resolvePs.Get(), nullptr, 0);
-            ID3D11ShaderResourceView* s = sceneSrv.Get();
             c->PSSetShaderResources(0, 1, &s);
-            c->Draw(3, 0);
-            ++resolves;
-            {  // The game's state after its resolve draw (the mod's evaluation ran inside it) as it set it.
+            if (!hwResolve) {
+                c->Draw(3, 0);
+                ++resolves;
+            }
+            if (!hwResolve) {  // The game's state after its resolve draw (the mod's evaluation ran inside it) as it set it.
                 ID3D11RenderTargetView* rt = nullptr;
                 c->OMGetRenderTargets(1, &rt, nullptr);
                 ID3D11PixelShader* ps = nullptr;
@@ -1118,6 +1122,74 @@ int SIM_QVFR_TEST_MAIN() {
               ("look saves: the final, the scene and the focus picture: " + saved + " / " + focus).c_str());
         check(gate.find("launch=qvfr") != std::string::npos && gate.find("-> PASS") != std::string::npos,
               ("look gate, QVFR: " + gate).c_str());
+    }
+    // ---- 0.9.19: the resolve fix with the upscaler and frame generation on (ac_upscale=1, ac_framegen=1) ----
+    // The game resolves by ResolveSubresource in every 10th frame: the eye evaluated from that call's destination (the
+    // fix's resolve), its focus view's colour the game's resolve replayed from the recording (W4's pass isn't seeded yet
+    // at the post's first draw), frame generation's four views fresh in those frames; the control (ac_resolve_fix=0):
+    // the focus view's colour W2's own box average in those frames.
+    fakeMode = 2;
+    struct FixRun {
+        std::string log;
+        size_t rsFrames = 0, four = 0, fresh4 = 0;
+    };
+    const auto fix_run = [&](const wchar_t* fix) {
+        FixRun out;
+        if (fix) WritePrivateProfileStringW(L"mod_ac", L"ac_resolve_fix", fix, ini.c_str());
+        Game gf;
+        check(new_session(gf, 0), "the resolve fix with the upscaler: a fresh game");
+        const size_t at = log_text().size();  // (past the warm-up: W4's chain seen)
+        head[0] = head[1] = head[2] = 0;
+        for (int f = 0; f < 60; ++f) {
+            gf.hwResolve = f % 10 == 9;
+            seen.clear();
+            frame(gf);
+            if (!gf.hwResolve) continue;
+            ++out.rsFrames;
+            out.four += seen.size() == 4;
+            out.fresh4 += fresh[0] && fresh[1] && fresh[2] && fresh[3];
+        }
+        a->session_destroyed();
+        WritePrivateProfileStringW(L"mod_ac", L"ac_resolve_fix", nullptr, ini.c_str());
+        out.log = log_text().substr(at);
+        return out;
+    };
+    {
+        const FixRun on = fix_run(nullptr), off = fix_run(L"0");
+        const auto line = [](const std::string& s, const char* t) {
+            const size_t at = s.find(t);
+            return at == std::string::npos ? std::string() : s.substr(at, s.find('\n', at) - at);
+        };
+        const auto count_after = [](const std::string& l, const char* what) {
+            const size_t p = l.find(what);
+            return p == std::string::npos ? -1L : std::strtol(l.c_str() + p + std::strlen(what), nullptr, 10);
+        };
+        const std::string fl = line(on.log, "ac resolve fix: session "), ol = line(off.log, "ac resolve fix: session ");
+        std::printf("    %s\n    %s\n", fl.c_str(), ol.c_str());
+        const long fixedN = count_after(fl, "resolved the game's way "),
+                   upFocus = count_after(fl, "the upscaler's focus input from the recording ");
+        const bool w2Box = has_text(on.log, "W2's own box average of the room's samples");
+        const bool pass = on.rsFrames == 6 && on.four == on.rsFrames && on.fresh4 == on.rsFrames && fixedN == 12 &&
+                          upFocus == 12 && !w2Box;
+        char w[600];
+        std::snprintf(
+            w, sizeof(w),
+            "ac_dlss_warp gate resolve-fix-upscaler: ResolveSubresource frames %zu: four evaluations in %zu, "
+            "frame generation's four views fresh in %zu; resolved the game's way %ld, the focus views' colour "
+            "from the recording %ld, W2's box named %s -> %s",
+            on.rsFrames, on.four, on.fresh4, fixedN, upFocus, w2Box ? "yes" : "no", pass ? "PASS" : "CHECK");
+        std::printf("    %s\n", w);
+        check(pass, w);
+        const bool fails = count_after(ol, "the upscaler's focus input from the recording ") == 0 &&
+                           has_text(off.log, "W2's own box average of the room's samples");
+        std::snprintf(w, sizeof(w),
+                      "ac_dlss_warp gate resolve-fix-upscaler control: ac_resolve_fix=0: the focus views' colour from "
+                      "the recording %ld, W2's box named %s -> %s",
+                      count_after(ol, "the upscaler's focus input from the recording "),
+                      has_text(off.log, "W2's own box average of the room's samples") ? "yes" : "no",
+                      fails ? "FAIL as it must" : "CHECK");
+        std::printf("    %s\n", w);
+        check(fails, w);
     }
     fakeMode = 0;
     WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", nullptr, ini.c_str());
