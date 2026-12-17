@@ -1809,10 +1809,12 @@ struct ShaderData {
     std::map<std::tuple<long long, long long, long long>, std::vector<uint32_t>> enums;
 };
 
+// The eye corpus's made-up data (--eye-data N): 0 random floats (the default: about 7x the covered pixels of the others
+// on ACE's corpus; pairs whose output that leaves undefined are told apart and still compared), 1 mode switches take one
+// of their compared values, 2 constant floats near identity matrices, 3 both. Every Nth pair with --eye-sample N.
+int g_eyeData = 0, g_eyeSample = 1;
+
 // An LLVM float literal (decimal, or 0x + a double's 16 hex digits) as float bits; false when not a literal.
-// The eye corpus's made-up data (--eye-data N): 1 mode switches take one of their compared values, 2 constant floats near
-// identity matrices; 3 both (the default), 0 the first corpus runs' random floats. Every Nth pair with --eye-sample N.
-int g_eyeData = 3, g_eyeSample = 1;
 
 bool float_literal(const std::string& t, uint32_t& bits) {
     float f = 0;
