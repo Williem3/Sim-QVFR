@@ -505,8 +505,9 @@ pass and switches them in. What each side does:
   hooks N calls X ms; focus images AA'd / plain: left N / N, right N / N` (the graphics-state hooks only run with
   focus_aa's triggers), and once `focus aa: final pass root signature ...` names the final pass's root parameters.
   With the post chain off (the default) the final pass reads the core's copy of the scene colour's slice 1, so the
-  deferred work is "ours in, ours out": colour from that copy, depth and vectors from the core's copies of their rooms'
-  slice 1 made on the game's list at the end of the stereo pass that drew them (from the state that pass left), the
+  deferred work is "ours in, ours out": colour from that copy, depth from the scene's own depth target and vectors from their room (the core's copies of their
+  slice 1 made on the game's list at the end of the stereo pass that drew them, from the state that pass left; not the
+  depth the game hands its upscaler, made by a pass kept single with the chain off), the
   result copied into the scene copy before the final pass is drawn again; nothing of the game's rooms is read or
   written there. The vectors' scale comes from the vectors pass's pixel shader, found by structure: k x (A.xy/A.w -
   B.xy/B.w) of two interpolated clip positions, the current one the vertex shader's plain projection (`focus aa:

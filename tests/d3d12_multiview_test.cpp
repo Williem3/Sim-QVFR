@@ -5715,6 +5715,21 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                         r.list->ClearRenderTargetView(rtv, seven, 0, nullptr);
                         run();
                     };
+                    // the depth the trigger names: the scene's depth target, or (ACE's case) a hi-Z room a single pass
+                    // makes from it (here a clear: no stereo pass ever draws it)
+                    ID3D12Resource* armDepth = depth.Get();
+                    D3D12_RESOURCE_DESC hzd = colour->GetDesc();
+                    hzd.Format = DXGI_FORMAT_R32_FLOAT;
+                    hzd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    ComPtr<ID3D12Resource> hiZ;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &hzd,
+                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&hiZ));
+                    ComPtr<ID3D12DescriptorHeap> hzHeap;
+                    const D3D12_DESCRIPTOR_HEAP_DESC hzh{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                    r.device->CreateDescriptorHeap(&hzh, IID_PPV_ARGS(&hzHeap));
+                    const D3D12_CPU_DESCRIPTOR_HANDLE hzRtv = hzHeap->GetCPUDescriptorHandleForHeapStart();
+                    r.device->CreateRenderTargetView(hiZ.Get(), nullptr, hzRtv);
+                    bool hiZPass = false, slice0Writer = false;
                     auto finalArmed = [&]() {  // F: the final pass, the mod's trigger armed before its draw
                         begin(tonemapPso.Get());
                         D3D12_RESOURCE_BARRIER b3[3] = {};
@@ -5731,7 +5746,7 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                             in.list = r.list.Get();
                             in.eye = e;
                             in.colour = colour.Get();
-                            in.depth = depth.Get();
+                            in.depth = armDepth;
                             in.motion = velRoom.Get();
                             in.gameOutput = colour.Get();
                             in.jitter[0] = told[0], in.jitter[1] = told[1];
@@ -5755,6 +5770,25 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                     auto frameAce = [&](bool m) {
                         record(true);
                         velocityPass();
+                        if (hiZPass) {  // (made by a single pass after the scene: its slice 1 never drawn)
+                            begin(nullptr);
+                            const float far0[4] = {0, 0, 0, 0};
+                            r.list->ClearRenderTargetView(hzRtv, far0, 0, nullptr);
+                            run();
+                        }
+                        if (slice0Writer) {  // M, slice 0 only: a copy into the scene colour from outside the rooms
+                            begin(nullptr);
+                            D3D12_RESOURCE_BARRIER w{};
+                            w.Transition = {colour.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                            D3D12_RESOURCE_STATE_COPY_DEST};
+                            r.list->ResourceBarrier(1, &w);
+                            D3D12_TEXTURE_COPY_LOCATION to{colour.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                                from{mark.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                            r.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                            std::swap(w.Transition.StateBefore, w.Transition.StateAfter);
+                            r.list->ResourceBarrier(1, &w);
+                            run();
+                        }
                         if (m) laterWriter();
                         keptB(100);
                         unseenC();
@@ -5844,6 +5878,40 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                         std::memcpy(lastColour, ct, sizeof(ct));
                         lastExpo = et;
                     }
+                    // ACE's case: the trigger names a hi-Z room made from the scene depth by a single pass; and a
+                    // slice-0-only writer after S: the depth is the scene's depth target's, both eyes done, the image
+                    // marked as before.
+                    auto variant = [&](bool hz, bool s0) {
+                        hiZPass = hz, slice0Writer = s0;
+                        armDepth = hz ? hiZ.Get() : depth.Get();
+                        int ok = 0;
+                        frameAce(true);  // (the trigger's rooms learned)
+                        for (int fr = 0; fr < 4; ++fr) {
+                            uint64_t a0 = 0, b0 = 0, a1 = 0, b1 = 0;
+                            mv::deferred_views(a0, b0);
+                            frameAce(true);
+                            mv::deferred_views(a1, b1);
+                            const std::vector<uint8_t> vimg = focusImg();
+                            bool marked = !vimg.empty() && !plainImg.empty();
+                            for (UINT y = 0; y < 4 && marked; ++y)
+                                for (UINT x = 0; x < 4; ++x)
+                                    marked = marked &&
+                                             std::abs(int(vimg[y * 512 + x * 4]) - int(plainImg[y * 512 + x * 4])) > 2;
+                            float ct[4] = {}, mt[2] = {}, et = 0;
+                            readRb(ct, mt, et);
+                            ok += a1 == a0 + 2 && b1 == b0 && marked && ct[0] != 7.0f && ct[0] != 0.5f ? 1 : 0;
+                        }
+                        hiZPass = slice0Writer = false;
+                        armDepth = depth.Get();
+                        return ok;
+                    };
+                    const int hzOk = variant(true, false), s0Ok = variant(false, true);
+                    const bool variantsOk = hzOk == 4 && s0Ok == 4;
+                    std::printf(
+                        "d3d12 multiview gate focus aa ace fixture variants: the trigger's depth a hi-Z room made "
+                        "by a single pass, frames ok %d of 4; a slice-0-only writer after the scene, frames ok "
+                        "%d of 4 -> %s\n",
+                        hzOk, s0Ok, variantsOk ? "PASS" : "CHECK");
                     // The sign pinned by structure: a vectors shader writing previous - current (the minuend the previous
                     // position) gives the same focus vectors. Control (computed): the vectors at ACE's told scale (1 x
                     // density, what the core used before) are wrong in size and x sign.
@@ -5899,7 +5967,7 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                         static_cast<unsigned long long>(fx1 - fx0),
                         static_cast<unsigned long long>(mv::final_passes() - finals0), mv::post_source());
                     const bool fixtureOk =
-                        framesOk == kFixtureFrames && flipOk && oldWrong && errors("ace fixture") == 0;
+                        framesOk == kFixtureFrames && flipOk && oldWrong && variantsOk && errors("ace fixture") == 0;
                     std::printf(
                         "d3d12 multiview gate focus aa ace fixture: frames_ok=%d of %d; image: mark_missing=%d "
                         "rest_changed=%d; inputs: colour_was_M=%d (last %.2f); vectors_wrong=%d (last %.3f,%.3f want "

@@ -5327,6 +5327,73 @@ struct RoleCopy {
 std::mutex roleLock;
 RoleCopy roleCopy[3];  // [1] depth, [2] vectors (under roleLock)
 bool state_in_list(const ListState& s, ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out);  // (below)
+// Detailed logs (SIM_QVFR_LOG_LEVEL=debug) only, once: whether the depth texture the game hands its upscaler holds the
+// scene depth's values (a copy, the same Z convention): the left eye's centre texel of each (slice 0, mip 0), read
+// back and logged ("focus aa: depth check: ...").
+DXGI_FORMAT aa_typed(DXGI_FORMAT f);                                  // (below)
+thread_local ID3D12GraphicsCommandList* deferredRecording = nullptr;  // our deferred list while it's recorded
+struct DepthCheck {
+    std::mutex lock;
+    ComPtr<ID3D12Resource> eye, readback;
+    int stage = 0;  // 0 not started, 1 the scene depth's slice 0 copied, 2 both texels copied, 3 logged
+    uint64_t frame = 0;
+    ID3D12Resource* gameDepth = nullptr;
+} depthCheck;
+void depth_check_copy(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES st, const Room& info) {
+    std::lock_guard<std::mutex> lock(depthCheck.lock);
+    if (depthCheck.stage != 0 || !device) return;
+    const D3D12_RESOURCE_DESC rd = real_desc(room);
+    const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                0,
+                                rd.Width,
+                                rd.Height,
+                                1,
+                                1,
+                                DXGI_FORMAT_R32_FLOAT,
+                                {1, 0},
+                                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                D3D12_RESOURCE_FLAG_NONE};
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT}, rp{D3D12_HEAP_TYPE_READBACK};
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 1024, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    Own own;
+    if (info.format != DXGI_FORMAT_R32_TYPELESS && info.format != DXGI_FORMAT_D32_FLOAT) return;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&depthCheck.eye))) ||
+        FAILED(device->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&depthCheck.readback))))
+        return;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Transition = {room, subresource(0, 0, 0, info.mips, 2), st, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    D3D12_TEXTURE_COPY_LOCATION to{depthCheck.eye.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        from{room, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    from.SubresourceIndex = b.Transition.Subresource;
+    if (st != D3D12_RESOURCE_STATE_COPY_SOURCE) barrierOriginal(l, 1, &b);
+    copyRegionOriginal(l, &to, 0, 0, 0, &from, nullptr);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    if (st != D3D12_RESOURCE_STATE_COPY_SOURCE) barrierOriginal(l, 1, &b);
+    depthCheck.stage = 1;
+}
+void depth_check_compare(ID3D12Resource* gameDepth);  // (in our deferred list, below)
+void depth_check_log() {                              // (once a second: the readback, a few frames after its copies)
+    std::lock_guard<std::mutex> lock(depthCheck.lock);
+    if (depthCheck.stage != 2 || frames.load() < depthCheck.frame + 4) return;
+    float v[2] = {};
+    uint8_t* q = nullptr;
+    if (SUCCEEDED(depthCheck.readback->Map(0, nullptr, reinterpret_cast<void**>(&q)))) {
+        std::memcpy(&v[0], q, 4);
+        std::memcpy(&v[1], q + 512, 4);
+        depthCheck.readback->Unmap(0, nullptr);
+    }
+    logf(
+        "d3d12 multiview: focus aa: depth check: the left eye's centre: the scene depth %.6f, the depth the game hands "
+        "its upscaler (room %p) %.6f: %s",
+        v[0], static_cast<void*>(depthCheck.gameDepth), v[1],
+        std::fabs(v[0] - v[1]) < 1e-6f ? "the same (a copy, the same Z)" : "DIFFERENT (not a plain copy)");
+    depthCheck.stage = 3;
+    depthCheck.eye.Reset();
+}
 void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
     Room info;
     Geometry g;
@@ -5356,14 +5423,19 @@ void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
     {
         std::lock_guard<std::mutex> lock(roleLock);
         RoleCopy& c = roleCopy[role];
-        if (!c.tex || c.made.Width != rd.Width || c.made.Height != rd.Height || c.made.Format != info.format) {
+        // (a depth texture's copy in the colour format of its family: R32F for D32 / R32_TYPELESS)
+        const DXGI_FORMAT fmt = !depth ? info.format
+                                : info.format == DXGI_FORMAT_D16_UNORM || info.format == DXGI_FORMAT_R16_TYPELESS
+                                    ? DXGI_FORMAT_R16_UNORM
+                                    : DXGI_FORMAT_R32_FLOAT;
+        if (!c.tex || c.made.Width != rd.Width || c.made.Height != rd.Height || c.made.Format != fmt) {
             const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                         0,
                                         rd.Width,
                                         rd.Height,
                                         1,
                                         1,
-                                        info.format,
+                                        fmt,
                                         {1, 0},
                                         D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                         D3D12_RESOURCE_FLAG_NONE};
@@ -5410,21 +5482,29 @@ void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
         copyRegionOriginal(l, &dst, 0, 0, 0, &src, depth ? nullptr : &box);
         barrierOriginal(l, nb, back);
     }
+    if (role == 1 && log_debug()) depth_check_copy(l, room, st, info);
     std::lock_guard<std::mutex> lock(roleLock);
     RoleCopy& c = roleCopy[role];
     c.room = room;
     c.frame = frames.load(std::memory_order_relaxed);
     c.writer = s.gamePso;
 }
+// The depth: the scene's own depth target (the writable depth room a stereo pass into the scene colour binds), at the
+// end of each such pass (the last one in the frame is the depth the scene ends with). Never the depth room the game
+// hands its upscaler: that one is made from it by a pass (a copy or a hi-Z build) which, with the post chain off, is
+// kept single, so its slice 1 holds no focus views at all. The vectors: their room, at the end of the stereo pass that
+// drew it.
 void role_copies(List* l, ListState& s) {
     if (!aa_auto() || !(opts.stages & kStagePost) || opts.postChain || !is_active()) return;
-    ID3D12Resource* const depthRoom = aaRoleRoom[1].load(std::memory_order_relaxed);
     ID3D12Resource* const vectorsRoom = aaRoleRoom[2].load(std::memory_order_relaxed);
+    ID3D12Resource* const scene = post.sceneRoom.load(std::memory_order_relaxed);
+    bool sceneBound = !scene;
     for (uint32_t i = 0; i < s.targetRoomsN; ++i) {
         ID3D12Resource* r = s.targetRooms[i];
-        if (r && r == depthRoom) role_copy(l, s, r, 1);
-        if (r && r == vectorsRoom && r != depthRoom) role_copy(l, s, r, 2);
+        sceneBound = sceneBound || r == scene;
+        if (r && r == vectorsRoom && r != s.dsRoomResource) role_copy(l, s, r, 2);
     }
+    if (s.dsRoomResource && !s.dsReadOnly && sceneBound) role_copy(l, s, s.dsRoomResource, 1);
 }
 
 // At the final pass (the chain off): its input chosen among every 2D texture it reads, rooms or not (the most
@@ -6356,7 +6436,9 @@ void aa_count(const char* why) {
 }
 
 // Once a second while focus_aa triggers itself: which trigger sites were seen (and done), none included.
+void depth_check_log();
 void aa_sites_log() {
+    if (log_debug()) depth_check_log();
     static uint64_t lastSeen[kAaSites] = {}, lastDone[kAaSites] = {};
     uint64_t seen[kAaSites], done[kAaSites], any = 0;
     for (int i = 0; i < kAaSites; ++i) {
@@ -9219,6 +9301,37 @@ void say_written_after(const AaJob& j, const std::unordered_map<const void*, uin
             later ? "a later submission wrote it too" : "no later submission wrote it");
     }
 }
+// (the check's second half, in our deferred list: both centre texels to the readback, the game's from the book's state)
+void depth_check_compare(ID3D12Resource* gameDepth) {
+    std::lock_guard<std::mutex> lock(depthCheck.lock);
+    if (depthCheck.stage != 1 || !deferredRecording) return;
+    Geometry g;
+    if (!geometry_now(g) || !g.eyeW) return;
+    D3D12_RESOURCE_STATES st{};
+    const char* why = "";
+    if (!book_state(gameDepth, 0, st, why)) return;
+    ID3D12GraphicsCommandList* l = deferredRecording;
+    const D3D12_BOX centre{g.eyeW / 2, g.eyeH / 2, 0, g.eyeW / 2 + 1, g.eyeH / 2 + 1, 1};
+    ID3D12Resource* src[2] = {depthCheck.eye.Get(), gameDepth};
+    D3D12_RESOURCE_BARRIER b[2] = {};
+    b[0].Transition = {src[0], 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    b[1].Transition = {gameDepth, 0, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    const UINT nb = st == D3D12_RESOURCE_STATE_COPY_SOURCE ? 1 : 2;
+    Own own;
+    barrierOriginal(l, nb, b);
+    for (int i = 0; i < 2; ++i) {
+        D3D12_TEXTURE_COPY_LOCATION to{depthCheck.readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+            from{src[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        to.PlacedFootprint = {static_cast<UINT64>(i) * 512, {real_desc(src[i]).Format, 1, 1, 1, 256}};
+        if (i == 1) to.PlacedFootprint.Footprint.Format = aa_typed(real_desc(gameDepth).Format);
+        copyRegionOriginal(l, &to, 0, 0, 0, &from, &centre);
+    }
+    for (UINT i = 0; i < nb; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
+    barrierOriginal(l, nb, b);
+    depthCheck.gameDepth = gameDepth;
+    depthCheck.frame = frames.load();
+    depthCheck.stage = 2;
+}
 // "Ours in, ours out" for a deferred job (the chain off): colour our scene copy, depth and vectors our copies made at
 // the end of the stereo passes that drew them this frame, the result into our scene copy; the vectors' scale from the
 // encoding of the pipeline that drew them. Null, or why not.
@@ -9231,8 +9344,20 @@ const char* deferred_ours(const AaJob& j, const FinalCapture& f, FocusAaInputs& 
         v = roleCopy[2];
     }
     const uint64_t now = frames.load(std::memory_order_relaxed);
-    if (!d.tex || d.room != j.in[1] || d.frame + 1 < now)
-        return "deferred: our depth copy not made this frame (no stereo pass into its room ended since)";
+    if (!d.tex || d.frame + 1 < now)
+        return "deferred: our depth copy not made this frame (no stereo pass into the scene colour with a depth target "
+               "ended since)";
+    if (d.room != j.in[1]) {
+        static std::atomic<const void*> saidDepth{nullptr};
+        if (saidDepth.exchange(j.in[1]) != j.in[1])
+            logf(
+                "d3d12 multiview: focus aa: depth from the scene's depth target %p (fmt %d), not the depth texture the "
+                "game hands its upscaler (room %p, fmt %d, %u mips: made from it by a pass kept single, its slice 1 "
+                "not drawn)",
+                static_cast<void*>(d.room), static_cast<int>(real_desc(d.room).Format), static_cast<void*>(j.in[1]),
+                static_cast<int>(real_desc(j.in[1]).Format), real_desc(j.in[1]).MipLevels);
+        if (log_debug()) depth_check_compare(j.in[1]);
+    }
     if (!v.tex || v.room != j.in[2] || v.frame + 1 < now)
         return "deferred: our vectors copy not made this frame (no stereo pass into its room ended since)";
     Velocity enc;
@@ -9489,6 +9614,10 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     aa_book_done();  // (from here: our list's recording, the focus AA, the submission)
     Own own;
     ID3D12GraphicsCommandList* l = r->list.Get();
+    deferredRecording = l;
+    struct NotRecording {
+        ~NotRecording() { deferredRecording = nullptr; }
+    } notRecording;
     if (FAILED(r->alloc[slot]->Reset()) || FAILED(l->Reset(r->alloc[slot].Get(), nullptr))) {
         submitBook = nullptr;
         submitQueue = nullptr;
