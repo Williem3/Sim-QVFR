@@ -13323,8 +13323,8 @@ void own_end() {
 bool running() {
     return hooked.load();
 }
-bool focus_ready() {
-    return focusOn.load(std::memory_order_acquire);
+bool focus_ready() {  // (the memory guard's pause: none)
+    return focusOn.load(std::memory_order_acquire) && !vramOver.load(std::memory_order_acquire);
 }
 void twin_queue(uint64_t& cachedHits, uint64_t& misses) {
     cachedHits = queuedHits.load();

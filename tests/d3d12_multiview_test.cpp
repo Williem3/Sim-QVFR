@@ -3726,6 +3726,42 @@ RWTexture2D<float4> dst : register(u0);
         check(first > 0 && same == first && next > first,
               "debug compose: the image's serial stays without a new pass, and moves with one");
     }
+    // The guard's pause in the service: past it for 2 s, the focus views pause (the eyes as drawn); under its lower mark
+    // for 3 s they come back by themselves, slice 1 right again (never off for the session).
+    {
+        constexpr uint64_t kMB = 1ull << 20;
+        auto frames = [&](double seconds) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(int(seconds * 1000));
+            while (std::chrono::steady_clock::now() < until) {
+                mv::frame_from(g, 1.0, 0);
+                record(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+        };
+        mv::vram_test(9000 * kMB, 10000 * kMB);  // 90%: past the 85% guard
+        frames(0.5);
+        const bool notYet = mv::focus_ready();
+        frames(2.0);
+        const uint64_t d0 = mv::count(mv::kDoubledDraws);
+        frames(0.3);
+        const bool paused = !mv::focus_ready() && mv::count(mv::kDoubledDraws) == d0 && wrong_eyes() == 0;
+        mv::vram_test(7000 * kMB, 10000 * kMB);  // 70%: under the lower mark (82%)
+        frames(3.6);
+        const uint64_t d1 = mv::count(mv::kDoubledDraws);
+        frames(0.5);
+        const int focusWrong = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
+        const bool back =
+            mv::focus_ready() && mv::count(mv::kDoubledDraws) > d1 && focusWrong == 0 && wrong_eyes() == 0;
+        mv::vram_test(0, 0);
+        std::printf(
+            "d3d12 multiview gate vram pause: on_after_0.5s=%d paused_after_2s=%d back_after_3s_under=%d "
+            "focus_wrong=%d debug_errors=%d -> %s\n",
+            notYet ? 1 : 0, paused ? 1 : 0, back ? 1 : 0, focusWrong, errors("vram pause"),
+            notYet && paused && back ? "PASS" : "CHECK (see the FAIL lines)");
+        check(notYet && paused && back,
+              "vram guard: in the service, a sustained overload pauses the focus views (the "
+              "eyes right) and they come back by themselves under the lower mark");
+    }
 
     // F1 stage 2, instance doubling through the service: a stereo pipeline with a per-instance element (step rate 1)
     // drawn from StartInstanceLocation 1, directly and by an ExecuteIndirect whose signature sets the game's root
