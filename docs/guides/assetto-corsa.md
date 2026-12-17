@@ -75,7 +75,7 @@ Both are **off until you turn them on**, and each is Assetto Corsa's own setting
 
 **What the game needs:** Custom Shaders Patch with single-pass stereo off (as for Sim-QVFR itself), **anti-aliasing
 (MSAA) on** in the game's video settings (2x, 4x or 8x; we have tested 4x), and **post-processing on**. We have run
-them with CSP 0.2.11 and 0.3.0.
+them with Custom Shaders Patch 0.3.0 (preview 622) and Pure 3.59.
 
 ### DLSS (or FSR)
 
