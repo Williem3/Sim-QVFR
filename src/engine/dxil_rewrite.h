@@ -20,8 +20,8 @@
 //   3.z: behind a view-instanced twin (kStereoToQuadViewId), the x where the right focus view starts in slice 1
 //   6: x the focus pass flag (Options::focusFromFlag: a per-eye draw made again with 1; else unused)
 //   7: (focus screen masks only: Options::screenMasks or maskProducer) the atlas size (x, y), and the mask slots
-//      resolved this frame as two 32-bit words (z: slots 0-31, w: 32-63, their bits as floats' bit patterns)
-//   8-15: (screenMasks) the index value each resolved slot was resolved for, at uint (slot & 31): a draw whose own
+//      resolved this frame (z: their bits, as a float's bit pattern; w unused)
+//   8-15: (screenMasks) the index value each resolved slot was resolved for, at uint `slot`: a draw whose own
 //      index differs (another pass, a mirror) reads the game's mask
 // A per-eye pipeline (kPerEyeToPair) reads rows 0, 2 and 3 only: the caller binds a view of the buffer whose rows hold
 // that draw's eye. A view-instanced twin (kStereoToQuadViewId) reads rows 0 and 1; its pixel shader 2-5.
@@ -42,7 +42,9 @@ inline constexpr uint32_t kRemapBytes = kRemapRows * 16;
 inline constexpr int kMaskRow = 7;
 inline constexpr int kMaskValueRow = 8;  // rows 8-15: 32 index values
 inline constexpr uint32_t kMaskRows = 16;
-inline constexpr uint32_t kMaskSlots = 64;
+// (8: a few masks a game reads by index, each frame slot's table small enough to share a heap tail with the post
+// stage's remade tables: a game's heap near the device's limit leaves a tail of a few hundred slots)
+inline constexpr uint32_t kMaskSlots = 8;
 inline constexpr uint32_t kMaskSpace = 998;
 
 enum class Transform {
@@ -117,9 +119,9 @@ struct MaskRead {
     int slot = 0;
 };
 // The table slot of an index at constant-buffer register `reg`, component `comp`: a pure function of where the index
-// is, so every shader names the same slot for it. Two indices may share a slot (16 registers apart, or the same register
+// is, so every shader names the same slot for it. Two indices may share a slot (2 registers apart, or the same register
 // in two buffers): each read also compares its own index with the slot's resolved value (rows 8-15), so a read whose
-// index isn't that value keeps the game's mask.
+// index isn't that value keeps the game's mask (two such indices resolved at once: one is, the other waits).
 inline int mask_slot(int reg, int comp) {
     return (reg * 4 + comp) & static_cast<int>(kMaskSlots - 1);
 }

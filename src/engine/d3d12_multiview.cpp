@@ -1366,7 +1366,7 @@ struct HeapRec {
     UINT count = 0, step = 0;  // the slots the game asked for
     bool visible = false;
     uint32_t tail = 0;  // our slots after the game's (a grown shader-visible heap: F1b's remade tables)
-    uint32_t maskAt = UINT32_MAX;  // focus screen masks: our tables' first slot (the tail's last kFrames x 64), or none
+    uint32_t maskAt = UINT32_MAX;  // focus screen masks: our tables' first slot (the tail's last kFrames x 8), or none
     uint64_t generation = 0;
     std::unique_ptr<std::atomic<uint32_t>[]> ids;
     std::unique_ptr<std::atomic<SIZE_T>[]> origin;
@@ -1979,7 +1979,7 @@ HRESULT root_made(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REF
     if (opts.screenMasks && say(kSayMaskTable, 6))
         logf("d3d12 multiview: screen masks: root signature %p: %s", out ? *out : nullptr,
              maskIndex != UINT32_MAX
-                 ? ("our mask table appended as parameter " + std::to_string(maskIndex) + " (t0-t63 space" +
+                 ? ("our mask table appended as parameter " + std::to_string(maskIndex) + " (t0-t7 space" +
                     std::to_string(dxil::kMaskSpace) + ", pixel stage)")
                        .c_str()
                  : "no mask table (its space taken or its 64-DWORD budget full): its twins read the eye masks");
@@ -4304,7 +4304,9 @@ bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y
 // The game's CBV/SRV/UAV heaps followed (the census, F1b); its main shader-visible heap (65536 descriptors or more) made
 // with a tail of ours (F1b stage 1's remade tables live there: a table must be in the heap the list binds), up to the
 // device's heap limit. Refused with the tail: made as asked, logged (its passes then stay single).
-constexpr UINT kGrowFrom = 65536, kTailWanted = 4096, kTailLeast = 64;
+constexpr UINT kGrowFrom = 65536, kTailLeast = 64;
+std::atomic<UINT> tailWanted{4096};  // (the tests: a game's heap near the device's limit)
+constexpr UINT kPostKeep = 448;      // the post stage's share of a tail before focus screen masks take any
 UINT heap_limit(ID3D12Device* d) {
     UINT most = 1000000;  // (resource binding tiers 1 and 2; tier 3 may say more)
     D3D12_FEATURE_DATA_D3D12_OPTIONS19 o19{};
@@ -4436,7 +4438,8 @@ HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_
             desc->NumDescriptors);
     if (follow && visible && (opts.stages & kStagePost) && desc->NumDescriptors >= kGrowFrom && opts.heapTail) {
         const UINT most = heap_limit(d);
-        tail = most > desc->NumDescriptors ? std::min(kTailWanted, most - desc->NumDescriptors) : 0;
+        const UINT wanted = tailWanted.load(std::memory_order_relaxed);
+        tail = most > desc->NumDescriptors ? std::min(wanted, most - desc->NumDescriptors) : 0;
         if (tail >= kTailLeast &&
             !vram_room_for(d, uint64_t{tail} * d->GetDescriptorHandleIncrementSize(desc->Type), kVramTail)) {
             tail = 0;  // (logged by the guard)
@@ -4449,8 +4452,8 @@ HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_
                  SUCCEEDED(hr) ? ("made with " + std::to_string(tail) + " more of ours at its end").c_str()
                                : "refused with our tail: made as asked, its passes stay single",
                  most,
-                 SUCCEEDED(hr) && tail < kTailWanted
-                     ? (": a tail of " + std::to_string(tail) + " (we'd want " + std::to_string(kTailWanted) +
+                 SUCCEEDED(hr) && tail < wanted
+                     ? (": a tail of " + std::to_string(tail) + " (we'd want " + std::to_string(wanted) +
                         "); the passes doubled in the frames in flight share it, the rest kept single (the per-second "
                         "post line counts them)")
                            .c_str()
@@ -4474,15 +4477,19 @@ HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_
     rec->step = d->GetDescriptorHandleIncrementSize(desc->Type);
     rec->visible = visible;
     rec->tail = tail;
-    // Focus screen masks: the tail's last kFrames x 64 slots our tables (one a frame slot), the rest the ring.
+    // Focus screen masks: the tail is the post stage's first (its remade tables, a ring); our tables (kFrames x 8) only
+    // from what is left past kPostKeep slots for it, never from its share.
     constexpr UINT kMaskReserve = kFrames * dxil::kMaskSlots;
-    if (tail && opts.screenMasks && tail >= kTailLeast + kMaskReserve)
+    if (tail && opts.screenMasks && tail >= kPostKeep + kMaskReserve)
         rec->maskAt = desc->NumDescriptors + tail - kMaskReserve;
     if (tail && opts.screenMasks)
-        logf("d3d12 multiview: screen masks: heap of %u descriptors: %s", desc->NumDescriptors,
-             rec->maskAt != UINT32_MAX
-                 ? ("our tables at its tail's last " + std::to_string(kMaskReserve) + " slots").c_str()
-                 : "its tail too small for our tables: its draws' focus views read the eye masks");
+        logf("d3d12 multiview: screen masks: heap of %u descriptors, a tail of %u: %s", desc->NumDescriptors, tail,
+             rec->maskAt != UINT32_MAX ? ("our tables in its last " + std::to_string(kMaskReserve) + " slots, " +
+                                          std::to_string(tail - kMaskReserve) + " left to the post stage")
+                                             .c_str()
+                                       : ("too small for our tables beside the post stage's " +
+                                          std::to_string(kPostKeep) + ": its draws' focus views read the eye masks")
+                                             .c_str());
     rec->generation = heapGeneration.fetch_add(1) + 1;
     rec->ids.reset(new std::atomic<uint32_t>[rec->count]());
     if (visible) rec->origin.reset(new std::atomic<SIZE_T>[rec->count]());
@@ -6539,8 +6546,9 @@ void aa_queue(const AaJob& j) {
     for (auto it = aaJobs.begin(); it != aaJobs.end();)  // (never submitted within 8 frames: dropped)
         if (it->frame + 8 < now || (it->gameList == j.gameList && it->eye == j.eye)) {
             aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
-            aa_count(it->frame + 8 < now ? "spliced work dropped: its list wasn't submitted within 8 frames"
-                                         : "spliced work dropped: its list recorded the trigger again");
+            aa_count(it->frame + 8 < now ? "queued focus AA work dropped: its list wasn't submitted within 8 frames"
+                                         : "queued focus AA work dropped: its list recorded the trigger again before a "
+                                           "final pass drawn again ran it");
             it = aaJobs.erase(it);
         } else {
             ++it;
@@ -6555,7 +6563,7 @@ void aa_forget_jobs(const void* resource) {
     for (auto it = aaJobs.begin(); it != aaJobs.end();)
         if (it->target == resource || it->in[0] == resource || it->in[1] == resource || it->in[2] == resource) {
             aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
-            aa_count("spliced work dropped: a room texture it needs was let go");
+            aa_count("queued focus AA work dropped: a room texture it needs was let go");
             it = aaJobs.erase(it);
         } else {
             ++it;
@@ -11328,7 +11336,7 @@ bool append_root_params(const void* blob, size_t size, uint32_t reg, uint32_t sp
     ours.Descriptor = {reg, space, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
     ours.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     params.push_back(ours);
-    // Focus screen masks: our table of slice-1 views (64 SRVs, pixel stage), after our CBV; the game's root signature
+    // Focus screen masks: our table of slice-1 views (8 SRVs, pixel stage), after our CBV; the game's root signature
     // keeps its own parameters as they were.
     const D3D12_DESCRIPTOR_RANGE1 maskRange{
         D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -11379,7 +11387,7 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
         perEye ? "per-eye-pair flag array view first1 s%u r%u" : "stereo-quad doubled array view first2 s%u r%u", space,
         reg);
     if (screenMasks)  // (the focus screen masks' rules: their own files; without them the names stay as they were)
-        std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " masks%u-r2%s",
+        std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " masks%u-r3%s",
                       dxil::kMaskSpace, perEye ? " producer" : "");  // (r2: each read checks its own index)
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
@@ -11534,7 +11542,7 @@ bool early(const Options& o) {
     } else if (opts.screenMasks) {
         log_line(
             "d3d12 multiview: screen masks: ON (focus_screen_masks=1): mask producers made again per eye into the "
-            "focus views, the focus twins' mask reads through our table (t0-t63 space998); each index's decision "
+            "focus views, the focus twins' mask reads through our table (t0-t7 space998); each index's decision "
             "logged once, a per-second line");
     }
     logf(
@@ -13498,6 +13506,9 @@ bool list_state(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, uint3
 }
 
 int focus_aa_arm(const FocusAaInputs& in) { return aa_arm(in); }
+void set_tail_wanted(uint32_t n) {
+    tailWanted.store(n ? n : 4096);
+}
 void set_screen_masks(bool on) {
     opts.screenMasks = on;
     aa_state_hooks(on || aa_auto());  // (the root CBVs and heaps the lists set)
@@ -13794,10 +13805,11 @@ int focus_aa(const FocusAaInputs& in) {
             upscaled = upscaler(upscalerContext, u);
             if (upscaled) me.modWorked = true;
         }
-        bool evaluated = upscaled;
+        bool evaluated = upscaled, fsrRan = false;
         unsigned result = 0;
         // (once the mod's upscaler worked, never FSR in its place: switching between them pops)
         if (!upscaled && !(asked && me.modWorked) && fsr_view()) {
+            fsrRan = true;
             fsr::Resources12 r;
             r.colour = me.colour.Get();
             r.depth = me.depth.Get();
@@ -13809,6 +13821,9 @@ int focus_aa(const FocusAaInputs& in) {
         barrierOriginal(l, 1, &b[1]);
         if (!evaluated) {
             char t[96];
+            // (FSR not run: the mod's upscaler, which worked before, declined this view; FSR isn't swapped in for it)
+            if (!fsrRan && asked && me.modWorked)
+                return aa_refuse("the mod's upscaler declined this view (no FSR in its place once it worked)", in.eye);
             std::snprintf(t, sizeof(t), "%s (result 0x%08x)",
                           me.view ? "FSR's dispatch failed" : "the mod's upscaler declined and FSR has no context",
                           me.view ? result : fsrResult);

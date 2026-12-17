@@ -590,9 +590,10 @@ pass and switches them in. What each side does:
     room texture at any other coordinate is kept eye only (`per eye: ... a mask producer reading a room texture at a
     coordinate other than the eye-atlas UV`).
   - rewrites each focus twin's **mask read**: in a focus view, where its slot is resolved, it reads a table the core
-    appends to every root signature (64 SRVs at t0 space998, pixel stage; root signatures without room for it keep
+    appends to every root signature (8 SRVs at t0 space998, pixel stage; root signatures without room for it keep
     the eye masks) at the unmapped `SV_Position / k`; elsewhere the game's read, untouched (a branch: the eyes pay
-    nothing). The slot is a pure function of where the index is (`register x 4 + component`, mod 64).
+    nothing). The slot is a pure function of where the index is (`register x 4 + component`, mod 8). Our tables take 8 x 8 slots of a heap's tail only past the 448 the post stage
+    keeps (`screen masks: heap of N descriptors, a tail of T: ...` says which).
   - **resolves** each index: its value copied on the GPU at a draw that reads it (a root CBV; never a Map of the game's
     memory), read back 3 frames later, the heap slot it indexes looked up in the views recorded. A slot is resolved
     only when the index names a room texture the producer twin wrote in the last two frames, the same one two reads in

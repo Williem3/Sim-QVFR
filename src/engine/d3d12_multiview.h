@@ -122,7 +122,8 @@ struct Options {
     // focus_screen_masks=1; off by default): a screen-space mask's producer (a per-eye full-screen pass rebuilding positions
     // from depth, dxil::producer_shape) made again per eye into its focus view with its eye-atlas reads in slice 1, and
     // the focus twins' reads of a mask through its bindless index (dxil screenMasks) pointed at that slice 1 through a
-    // table of ours (a root table appended to every root signature, kFrames x 64 slots at the end of each heap tail).
+    // table of ours (a root table appended to every root signature, kFrames x 8 slots at the end of a heap tail, only past
+    // the post stage's share of it).
     // Needs stages post (the heap tail) and per eye (the producer's draw).
     bool screenMasks = false;
 };
@@ -176,6 +177,8 @@ const void* scene_room();
 // Focus screen masks (Options::screenMasks) for the creations and lists from now on (the tests: root signatures,
 // heaps and pipelines made after it carry its parts), and its tallies so far.
 void set_screen_masks(bool on);
+// The heap tail a grown heap asks for (4096 unless set: the tests, as a game's heap near the device's limit leaves).
+void set_tail_wanted(uint32_t n);
 struct ScreenMaskCounts {
     uint64_t producerDraws = 0, producerRefused = 0, copies = 0, reads = 0, tableWrites = 0;
     uint64_t resolvedBits = 0;  // the slots resolved in the last frame
@@ -459,7 +462,7 @@ void hook_timing(bool always);  // timed after the first frame too (the tests)
 // readable, over 64 DWORDs with it, or the space already used.
 bool append_root_cbv(const void* blob, size_t size, uint32_t reg, uint32_t space, std::vector<uint8_t>& out,
                      uint32_t& index, std::string& why);
-// The same, and when `maskSpace` (focus screen masks) a descriptor table after it: 64 SRVs at t0 space `maskSpace`, pixel
+// The same, and when `maskSpace` (focus screen masks) a descriptor table after it: 8 SRVs at t0 space `maskSpace`, pixel
 // stage, volatile; `maskIndex` its parameter, UINT32_MAX when it didn't fit (the space used, or the budget: logged by
 // the caller, that root signature's twins then read no masks).
 bool append_root_params(const void* blob, size_t size, uint32_t reg, uint32_t space, uint32_t maskSpace,

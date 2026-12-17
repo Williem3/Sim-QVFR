@@ -2327,6 +2327,8 @@ constexpr double kMaskEdgePx = 34.5;
 // a texture that isn't a room (its redraw must be refused).
 struct MaskCase {
     bool on = true, stereo = false, linear = false, inFlight = false, churn = false, nonRoomDepth = false;
+    uint32_t tail = 0;   // the heap tail a grown heap gets (0: as without the tests' limit), as ACE's near the limit
+    int postPasses = 0;  // then frames in flight with this many post passes each (doubled on slice 1, the chain on)
 };
 struct MaskRun {
     int focusWrong = -1, eyesWrong = -1;
@@ -2340,6 +2342,9 @@ struct MaskRun {
     bool held = false;     // (churn) the let-go texture still referenced by us when the game released it
     bool removed = false;  // the device removed
     int churnWrong = -1;   // (churn) focus pixels wrong at the end, after the new texture and the later heap
+    uint64_t postDoubled = 0, postRingFull = 0, postHeld = 0;  // (postPasses) over the loaded frames
+    int postFrames = 0;
+    bool tables = false;  // the heap got our mask tables
 };
 MaskRun screen_mask_run(Run& r, const std::function<int(const char*)>& errors, const MaskCase& mc) {
     MaskRun out;
@@ -2347,6 +2352,7 @@ MaskRun screen_mask_run(Run& r, const std::function<int(const char*)>& errors, c
     mv::set_focus_aa_for_tests(false, 0);
     mv::set_stages(mv::kStagePost | mv::kStagePerEye, false);
     mv::set_screen_masks(mc.on);
+    mv::set_tail_wanted(mc.tail);
     const uint64_t refused0 = mv::screen_mask_counts().producerRefused;
     std::string err;
     constexpr char kQuadVs[] = R"(
@@ -2520,8 +2526,33 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     D3D12_DESCRIPTOR_HEAP_DESC bigDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 70000,
                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     r.device->CreateDescriptorHeap(&bigDesc, IID_PPV_ARGS(&big));
-    D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3};
+    D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4};
     r.device->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&rtvs));
+    // The post load (postPasses): a post room read through a table of 4 views of the colour room, doubled on slice 1.
+    ComPtr<ID3D12Resource> postRoom;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      IID_PPV_ARGS(&postRoom));
+    D3D12_CPU_DESCRIPTOR_HANDLE postRtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+    postRtv.ptr += SIZE_T{3} * r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    r.device->CreateRenderTargetView(postRoom.Get(), nullptr, postRtv);
+    constexpr char kPostPs[] = R"(
+Texture2D<float4> a : register(t0); Texture2D<float4> b : register(t1);
+Texture2D<float4> c : register(t2); Texture2D<float4> d : register(t3);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    const int3 p = int3(pos.xy, 0);
+    return a.Load(p) + b.Load(p) * 0.5 + c.Load(p) * 0.25 + d.Load(p) * 0.125;
+})";
+    const auto postPs = dxil::compile_hlsl(kPostPs, psArgs, &err);
+    const D3D12_DESCRIPTOR_RANGE postRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0};
+    D3D12_ROOT_PARAMETER pr{};
+    pr.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    pr.DescriptorTable = {1, &postRange};
+    pr.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    const auto prBlob = serialize({1, &pr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> postRoot;
+    r.device->CreateRootSignature(0, prBlob.data(), prBlob.size(), IID_PPV_ARGS(&postRoot));
+    const ComPtr<ID3D12PipelineState> postPso = pso(postRoot.Get(), triVs, postPs, DXGI_FORMAT_R32G32B32A32_FLOAT);
+    bool postOn = false;
     const UINT inc = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                rinc = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     D3D12_CPU_DESCRIPTOR_HANDLE rt[3];
@@ -2541,6 +2572,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         sv.Format = DXGI_FORMAT_R32G32_FLOAT;
         r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex));
         r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex + 1));  // (another pass's index)
+        sv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        for (UINT i = 0; i < 4; ++i) r.device->CreateShaderResourceView(colourRoom.Get(), &sv, cpuAt(3000 + i));
         ID3D12Resource* const targets[3] = {depthRoom.Get(), maskRoom.Get(), colourRoom.Get()};
         for (UINT i = 0; i < 3; ++i) {
             rt[i] = rtvs->GetCPUDescriptorHandleForHeapStart();
@@ -2549,6 +2582,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         }
     };
     views(big.Get());
+    out.tables = mc.on && mv::heap_tail(big.Get()) > 0;
     ID3D12DescriptorHeap* heapNow = big.Get();
     // Frames in flight: three allocators and lists, each waited for only when used again.
     ComPtr<ID3D12CommandAllocator> alloc[3];
@@ -2626,6 +2660,23 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             l->DrawInstanced(12, 2, 0, 0);
         } else {
             eyes([&](int) { l->DrawInstanced(12, 1, 0, 0); });
+        }
+        if (postOn) {  // (ACE's post: many full-screen passes a frame, each table remade in the heap tail)
+            D3D12_RESOURCE_BARRIER cb2{};
+            cb2.Transition = {colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            l->ResourceBarrier(1, &cb2);
+            l->SetPipelineState(postPso.Get());
+            l->SetGraphicsRootSignature(postRoot.Get());
+            l->SetGraphicsRootDescriptorTable(0, gpuAt(3000));
+            l->OMSetRenderTargets(1, &postRtv, FALSE, nullptr);
+            const D3D12_VIEWPORT whole{0, 0, float(kAtlasW), float(kEye), 0, 1};
+            const D3D12_RECT wholeRect{0, 0, LONG(kAtlasW), LONG(kEye)};
+            l->RSSetViewports(1, &whole);
+            l->RSSetScissorRects(1, &wholeRect);
+            for (int p = 0; p < mc.postPasses; ++p) l->DrawInstanced(3, 1, 0, 0);
+            std::swap(cb2.Transition.StateBefore, cb2.Transition.StateAfter);
+            l->ResourceBarrier(1, &cb2);
         }
         D3D12_RESOURCE_BARRIER back[2] = {b, b};
         back[0].Transition.pResource = depthRoom.Get();
@@ -2707,6 +2758,28 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         measure(out.otherIndexWrong, magnified, edge);
         cbWords[128 + 21] = kMaskIndex;
     }
+    if (mc.postPasses) {  // frames in flight with the post load: every pass doubled, none left for want of slots
+        mv::post_any_adapter(true);
+        mv::set_post_chain(true);
+        postOn = true;
+        frames(4, false);  // (settle)
+        const uint64_t d0 = mv::count(mv::kPostDraws), f0 = mv::count(mv::kPostRingFull), h0 = mv::count(mv::kPostHeld);
+        out.postFrames = 30;
+        for (int f = 0; f < out.postFrames; ++f) {
+            mv::frame_from(g, 4.0, 0);
+            record();
+        }
+        r.wait();
+        out.postDoubled = mv::count(mv::kPostDraws) - d0;
+        out.postRingFull = mv::count(mv::kPostRingFull) - f0;
+        out.postHeld = mv::count(mv::kPostHeld) - h0;
+        postOn = false;
+        mv::set_post_chain(false);
+        int magnified = 0;
+        double edge[2];
+        frames(2, false);
+        measure(out.focusWrong, magnified, edge);  // (the masks still right beside the post load)
+    }
     if (mc.churn) {
         // The game lets its mask texture go (the GPU idle, as a game must before) and makes another at the same index:
         // our tables' reference keeps the old one alive for the frames that may still read it.
@@ -2740,6 +2813,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                   mc.churn ? " churn" : "");
     out.errors = errors(when);
     mv::set_screen_masks(false);
+    mv::set_tail_wanted(0);
     return out;
 }
 
@@ -2755,6 +2829,14 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     MaskCase nr;
     nr.nonRoomDepth = true;
     const MaskRun nonRoom = screen_mask_run(r, errors, nr);
+    MaskCase at;  // ACE's tail: its heap near the device's limit leaves 576; the post load in flight beside the masks
+    at.tail = 576;
+    at.inFlight = true;
+    at.postPasses = 40;
+    const MaskRun aceTail = screen_mask_run(r, errors, at);
+    MaskCase tight = at;  // the control: a tail of 128, no room for our tables beside post's share
+    tight.tail = 128;
+    const MaskRun smallTail = screen_mask_run(r, errors, tight);
     const double analytic = kMaskEdgePx / kEye, halfFocusPx = 0.5 / 4.0 / kEye;  // (density 4)
     auto good = [&](const MaskRun& m) {
         return m.focusWrong == 0 && m.eyesWrong == 0 && m.errors == 0 && !m.removed &&
@@ -2812,6 +2894,26 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     check(nrPass,
           "screen masks: a producer reading a non-room texture at the eye-atlas UV is refused; the focus views "
           "keep the eye mask, no slot resolved");
+    const uint64_t wantPost = static_cast<uint64_t>(at.postPasses) * aceTail.postFrames;
+    // (this fixture has no final pass, so its image source is held whatever the tail: the hold for want of tail slots
+    // is what ring_full counts, the reason the log names in the control)
+    const bool tailPass = aceTail.tables && aceTail.postDoubled >= wantPost && aceTail.postRingFull == 0 &&
+                          aceTail.focusWrong == 0 && aceTail.errors == 0 && aceTail.counts.resolvedBits != 0;
+    std::printf(
+        "d3d12 multiview gate screen masks ace tail: tail=576 tables=%d post_doubled=%llu of %llu ring_full=%llu "
+        "held_no_final_pass=%llu focus_wrong=%d debug_errors=%d -> %s\n",
+        aceTail.tables ? 1 : 0, static_cast<unsigned long long>(aceTail.postDoubled),
+        static_cast<unsigned long long>(wantPost), static_cast<unsigned long long>(aceTail.postRingFull),
+        static_cast<unsigned long long>(aceTail.postHeld), aceTail.focusWrong, aceTail.errors,
+        tailPass ? "PASS" : "CHECK (see the FAIL lines)");
+    std::printf("d3d12 multiview gate screen masks ace tail control: tail=128, ring_full=%llu -> %s\n",
+                static_cast<unsigned long long>(smallTail.postRingFull),
+                smallTail.postRingFull > 0 ? "FAIL as it must (the load needs the tail's share)" : "CHECK");
+    check(tailPass,
+          "screen masks: with ACE's 576-slot tail our tables leave the post stage its share: 40 post passes a "
+          "frame in flight all doubled, none left for want of tail slots, the masks right");
+    check(smallTail.postRingFull > 0 && smallTail.errors == 0,
+          "screen masks: control, a 128-slot tail can't carry the post load (so the share above is what carries it)");
 }
 
 bool service_checks() {
