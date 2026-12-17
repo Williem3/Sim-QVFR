@@ -1022,6 +1022,46 @@ void focus_aa_logic_checks() {
 }
 
 // The vectors' pass on WARP: RG16F in, x scale + shift, RG16F out, every texel as the formula says.
+// A carried state is exact only as D3D12 keeps it: set by an explicit barrier, a texture without simultaneous access,
+// its list submitted already, on the queue the list we record into runs on (d3d12_multiview_logic.h).
+void carried_state_checks() {
+    int q1 = 0, q2 = 0;
+    mv::CarriedRecord exact;
+    exact.explicitBarrier = true, exact.submitted = true, exact.queue = &q1;
+    mv::CarriedRecord notSubmitted = exact, otherQueue = exact, promoted = exact, buffer = exact, simultaneous = exact;
+    notSubmitted.submitted = false, notSubmitted.queue = nullptr;
+    otherQueue.queue = &q2;
+    promoted.explicitBarrier = false;
+    buffer.buffer = true;
+    simultaneous.simultaneous = true;
+    const bool okExact = !mv::carried_state_refusal(exact, &q1);
+    const bool okNotSubmitted = mv::carried_state_refusal(notSubmitted, &q1) != nullptr;
+    const bool okOtherQueue = mv::carried_state_refusal(otherQueue, &q1) != nullptr;
+    const bool okUnknownQueue = mv::carried_state_refusal(exact, nullptr) != nullptr;
+    const bool okPromoted = mv::carried_state_refusal(promoted, &q1) != nullptr;
+    const bool okBuffer = mv::carried_state_refusal(buffer, &q1) != nullptr;
+    const bool okSimultaneous = mv::carried_state_refusal(simultaneous, &q1) != nullptr;
+    // stateFrom 3 (exact carried) passes the strict rule; 2 (carried, not exact) doesn't
+    const int exactFrom[3] = {1, 3, 3}, carriedFrom[3] = {1, 2, 3};
+    const bool strictTakes3 = !mv::focus_aa_strict_refusal(true, exactFrom, true) &&
+                              mv::focus_aa_strict_refusal(true, carriedFrom, true) != nullptr;
+    const bool pass = okExact && okNotSubmitted && okOtherQueue && okUnknownQueue && okPromoted && okBuffer &&
+                      okSimultaneous && strictTakes3;
+    std::printf(
+        "d3d12 multiview gate carried state: exact=%d not_submitted_refused=%d other_queue_refused=%d "
+        "unknown_queue_refused=%d promoted_refused=%d buffer_refused=%d simultaneous_refused=%d "
+        "strict_takes_exact=%d -> %s\n",
+        okExact ? 1 : 0, okNotSubmitted ? 1 : 0, okOtherQueue ? 1 : 0, okUnknownQueue ? 1 : 0, okPromoted ? 1 : 0,
+        okBuffer ? 1 : 0, okSimultaneous ? 1 : 0, strictTakes3 ? 1 : 0, pass ? "PASS" : "CHECK (see the FAIL line)");
+    std::printf(
+        "d3d12 multiview gate carried state control: the same state from a list not submitted yet, taken=%d "
+        "-> %s\n",
+        okNotSubmitted ? 0 : 1, okNotSubmitted ? "FAIL as it must" : "CHECK (taken)");
+    check(pass,
+          "carried state: exact only when set by a barrier, on a texture without simultaneous access, its list "
+          "already submitted on the queue ours runs on; the strict rule takes those (stateFrom 3)");
+}
+
 // focus_aa with the mod's upscaler asked for: the strict refusals and who anti-aliased (d3d12_multiview_logic.h).
 void focus_aa_strict_checks() {
     const int fromList[3] = {1, 1, 1}, carried[3] = {1, 2, 1}, unknown[3] = {1, 1, 0};
@@ -5050,7 +5090,9 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 r.list->Reset(r.allocator.Get(), nullptr);
                 mv::FocusSource carried, unknown;
                 const bool carriedOk =
-                    mv::focus_source(r.list.Get(), depth.Get(), carried) && carried.stateFrom == 2 &&
+                    // (2 carried; 3 when exact: the list that left it already submitted on this list's queue)
+                    mv::focus_source(r.list.Get(), depth.Get(), carried) &&
+                    (carried.stateFrom == 2 || carried.stateFrom == 3) &&
                     carried.state == D3D12_RESOURCE_STATE_DEPTH_WRITE &&
                     mv::focus_copy(r.list.Get(), carried, 0, oursD.Get(), D3D12_RESOURCE_STATE_COPY_DEST) == 2;
                 const bool unknownRefused =
@@ -5646,6 +5688,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     focus_aa_logic_checks();
     focus_aa_mv_checks();
     focus_aa_strict_checks();
+    carried_state_checks();
     focus_aa_jitter_checks();
     focus_aa_offset_jitter_checks();
     focus_aa_pick_checks();

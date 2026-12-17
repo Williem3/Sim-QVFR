@@ -1061,6 +1061,30 @@ inline FocusPlace focus_place(const Geometry& g, int e) {
     return p;
 }
 
+// A room texture's state carried from a list closed before (not moved by the list we record into) is exact only when
+// D3D12 keeps it across ExecuteCommandLists and that list runs before ours: it was set by an explicit barrier (a
+// promoted state decays to COMMON at the end of its ExecuteCommandLists), the resource is a texture without
+// simultaneous access (buffers and simultaneous-access textures decay too), and the list that left it was already
+// submitted, on the queue the list we record into runs on (its last submission's; none yet: not known). Null: exact;
+// else why not.
+struct CarriedRecord {
+    bool explicitBarrier = false;  // set by a barrier of that list (not an implicit promotion)
+    bool buffer = false;
+    bool simultaneous = false;    // D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+    bool submitted = false;       // the list that left it seen in ExecuteCommandLists after it closed
+    const void* queue = nullptr;  // ... on this queue
+};
+inline const char* carried_state_refusal(const CarriedRecord& r, const void* ourQueue) {
+    if (r.buffer) return "a buffer: its state decays to COMMON after its ExecuteCommandLists";
+    if (r.simultaneous)
+        return "a simultaneous-access texture: its state decays to COMMON after its ExecuteCommandLists";
+    if (!r.explicitBarrier) return "its state was promoted, not set by a barrier: it decays to COMMON";
+    if (!r.submitted) return "the list that left it isn't submitted yet (it may run after ours)";
+    if (!ourQueue) return "the list we record into was never submitted before: its queue isn't known";
+    if (r.queue != ourQueue) return "the list that left it was submitted on another queue";
+    return nullptr;
+}
+
 // focus_aa with the mod's upscaler asked for (exact states only): why a focus view is refused before any work of ours
 // (null: go on). stateFrom per input as focus_source answered it (1 this list's barriers, 2 carried, 0 not known).
 inline const char* focus_aa_strict_refusal(bool strict, const int (&stateFrom)[3], bool outputIsRoom) {
@@ -1068,7 +1092,8 @@ inline const char* focus_aa_strict_refusal(bool strict, const int (&stateFrom)[3
         if (!from) return "a room texture's state not known in this list";
     if (!strict) return nullptr;
     for (const int from : stateFrom)
-        if (from != 1) return "a room texture's state only carried from a closed list (exact states only)";
+        if (from != 1 && from != 3)
+            return "a room texture's state carried from a closed list that isn't exact (exact states only)";
     if (!outputIsRoom)
         return "the game's output isn't a room texture (its hand-back would wait for a later list: exact states only)";
     return nullptr;

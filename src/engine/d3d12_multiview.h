@@ -185,7 +185,9 @@ bool focus_ready();
 // F1b stage 3 (kStageDlss): a texture the game hands its upscaler, traced to the room texture whose slice 1 holds its
 // focus views: itself, the room texture it was copied from, the one a pass that made it read, else the only
 // single-sample room texture of its format. `state`: that slice-1 subresource's state (stateFrom 1: as `list`'s
-// barriers left it; 2: as the list closed last that moved it left it, `list` not moving it; 0: not known, `state` 0).
+// barriers left it; 2: as the list closed last that moved it left it, `list` not moving it; 3: as 2, and that state is
+// exact (carried_state_refusal: set by an explicit barrier, its list already submitted on the queue `list` runs on, a
+// texture that doesn't decay); 0: not known, `state` 0). `carriedWhy`: why a stateFrom 2 isn't exact.
 // `rect`, `density`: focus_rects of the frame being recorded.
 struct FocusSource {
     ID3D12Resource* room = nullptr;
@@ -196,6 +198,7 @@ struct FocusSource {
     float density[2] = {};
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     int stateFrom = 0;
+    const char* carriedWhy = "";
 };
 bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, FocusSource& out);
 // Focus view `eye` of `source` copied out of slice 1 into `ours` at 0,0 (in `oursState`, put back after), on `list`:
@@ -248,6 +251,7 @@ struct FocusAaInputs {
     int32_t flags = 0;
     float frameMs = 0, cameraNear = 0, cameraFar = 0, fovY = 0;  // (0: defaults)
     int32_t gameOutputState = -1;  // the game output's state now when the caller knows it (-1: this list's barriers)
+    bool exactOnly = false;        // exact states only (as the strict flag) for this call: the final-pass site
 };
 int focus_aa(const FocusAaInputs& in);
 // The game's upscaler call for `in.eye` just recorded on `in.list` (a mod's observer, after it returned): focus_aa runs

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <cwctype>
 #include <algorithm>
 #include <utility>
@@ -1565,21 +1566,25 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
             static std::atomic<int> told[2] = {0, 0};
             if (!told[eye].exchange(1)) {
                 const CreateInfo created = create_info();
-                logf("focus dlss: the game's evaluation, eye %d (once): motion %s base %u,%u, MV scale %g,%g (%s); jitter "
-                     "%.4f,%.4f (NGX's render px; told x%.2f of x); render subrect %ux%u; colour %s base %u,%u; depth %s "
-                     "base %u,%u; reset %d; frame time %s%.3g ms; create flags 0x%x (MVJittered %d, MVLowRes %d, "
-                     "DepthInverted %d)",
-                     eye, describe(e.motion).c_str(), e.motionBase[0], e.motionBase[1], e.motionScale[0],
-                     e.motionScale[1],
-                     e.motionScale[0] == 1.0f && e.motionScale[1] == 1.0f
-                         ? "render px, towards the frame before, as DLSS reads them"
-                         : "NOT 1,1: the vectors are scaled by it into render px",
-                     e.jitter[0], e.jitter[1], jitterX.load(), e.renderW, e.renderH, describe(e.color).c_str(),
-                     e.colorBase[0], e.colorBase[1], describe(e.depth).c_str(), e.depthBase[0], e.depthBase[1], e.reset,
-                     e.hasFrameTime ? "" : "(unset) ", e.frameTime, static_cast<unsigned>(created.flags),
-                     (created.flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) ? 1 : 0,
-                     (created.flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) ? 1 : 0,
-                     (created.flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) ? 1 : 0);
+                logf(
+                    "focus dlss: the game's evaluation, eye %d (once): motion %s base %u,%u, MV scale %.9g,%.9g (%s); "
+                    "jitter "
+                    "%.4f,%.4f (NGX's render px; told x%.2f of x); render subrect %ux%u; colour %s base %u,%u; depth "
+                    "%s "
+                    "base %u,%u; reset %d; frame time %s%.3g ms; create flags 0x%x (MVJittered %d, MVLowRes %d, "
+                    "DepthInverted %d)",
+                    eye, describe(e.motion).c_str(), e.motionBase[0], e.motionBase[1], e.motionScale[0],
+                    e.motionScale[1],
+                    // (within 1e-4: ACE 0.10.2 hands a scale a rounding off 1, printed "1" by %g)
+                    std::fabs(e.motionScale[0] - 1.0f) < 1e-4f && std::fabs(e.motionScale[1] - 1.0f) < 1e-4f
+                        ? "render px, towards the frame before, as DLSS reads them"
+                        : "NOT 1,1: the vectors are scaled by it into render px",
+                    e.jitter[0], e.jitter[1], jitterX.load(), e.renderW, e.renderH, describe(e.color).c_str(),
+                    e.colorBase[0], e.colorBase[1], describe(e.depth).c_str(), e.depthBase[0], e.depthBase[1], e.reset,
+                    e.hasFrameTime ? "" : "(unset) ", e.frameTime, static_cast<unsigned>(created.flags),
+                    (created.flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) ? 1 : 0,
+                    (created.flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) ? 1 : 0,
+                    (created.flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) ? 1 : 0);
             }
             const bool traceIt = trace_due(h);
             if (traceIt) {

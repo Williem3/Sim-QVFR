@@ -1010,7 +1010,7 @@ int32_t mv12_focus_source(void* list, void* resource, SqvfrD3D12MultiViewSource*
     std::memcpy(o.rect, f.rect, sizeof(o.rect));
     std::memcpy(o.density, f.density, sizeof(o.density));
     o.format = static_cast<int32_t>(f.format);
-    o.stateFrom = f.stateFrom;
+    o.stateFrom = f.stateFrom == 3 ? 2 : f.stateFrom;  // (the ABI keeps 0, 1, 2: an exact carried state is carried)
     sqvfr::write_sized(out, o);
     return 1;
 }

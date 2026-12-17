@@ -215,6 +215,8 @@ enum Said {
     kSayFocusAaTarget,
     kSayFocusAaBaseline,
     kSayFocusAaNoDraw,
+    kSayFocusAaRoomPick,
+    kSayFocusAaWhich,
     kSayFocusAaPass,
     kSayFocusAaCut,
     kSayFocusAaNotRun
@@ -1897,6 +1899,7 @@ bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps,
 
 std::shared_ptr<const dxil::ProjectionPair> projection_of(const std::vector<uint8_t>& vs);  // (focus_aa)
 bool aa_auto();
+void aa_count(const char* why);    // (focus_aa's per-second tally of why a focus view wasn't done: every exit counts)
 void aa_fire(List* l, bool draw);  // (focus_aa's armed triggers, below)
 void aa_close(List* l);
 void aa_sites_log();
@@ -2799,6 +2802,7 @@ struct Passing {
     ~Passing() { --passing; }
 };
 // After the game's own call: its focus pass on slice 1 when post_prepare plans one (`again` repeats the call).
+void aa_final_site(List* l, ListState& s, ID3D12Resource* colour);  // (focus_aa's final-pass trigger, below)
 template <typename Again>
 PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances,
                        const UINT (&groups)[3], Again again) {
@@ -2817,6 +2821,7 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
     if (!post_prepare(l, s, dispatch, vertices, instances, groups, plan, finalPass))
         return plan.perEyeMay && !finalPass ? PostOutcome::kNotPost : PostOutcome::kKeptSingle;
     if (finalPass) {
+        aa_final_site(l, s, plan.input);  // (FSR mode: the focus views anti-aliased into slice 1 before it is read)
         final_begin(l, plan);
         again(plan);
         final_end(l, s, plan);
@@ -5381,16 +5386,42 @@ int aa_input_kind(DXGI_FORMAT f) {
     }
 }
 void aa_not_run(int eye, const char* why) {
+    aa_count(why);
     if (say(kSayFocusAaNotRun, 16)) logf("d3d12 multiview: focus aa: eye %d not run: %s", eye, why);
 }
 // focus_aa's trigger sites (the per-second line counts each): after the game's upscaler call (armed by the mod's
 // observer: the next command recorded on that list), the game's copy of its upscaler output into a room texture, and
 // the first draw after the upscaler inputs' copies (no hook of the mod's: an upscaler is compute, the post after it
 // draws).
-enum AaSite : int { kAaSiteAfterUpscaler = 0, kAaSiteOutputCopy, kAaSiteFirstDraw, kAaSites };
+enum AaSite : int { kAaSiteAfterUpscaler = 0, kAaSiteOutputCopy, kAaSiteFirstDraw, kAaSiteFinalPass, kAaSites };
 constexpr const char* kAaSiteNames[kAaSites] = {"after the game's upscaler call", "the game's output copy into a room",
-                                                "the first draw after its inputs' copies"};
+                                                "the first draw after its inputs' copies",
+                                                "the final pass (on the rooms themselves)"};
 std::atomic<uint64_t> aaSiteSeen[kAaSites] = {}, aaSiteDone[kAaSites] = {};
+// The room texture each kind of upscaler input (colour, depth, vectors) was last copied out of (aa_note_copy), for the
+// inputs taken from the rooms themselves (aa_room_pick). Identity only; checked with room_of at each use.
+std::atomic<ID3D12Resource*> aaKindRoom[3] = {};
+std::atomic<uint64_t> aaRanFrame[2] = {};  // the frame (+1) each eye's focus view last ran in (once a frame, any list)
+bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out);
+bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RESOURCE_STATES& out, const char*& why);
+bool state_in_list(const ListState& s, ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out);
+
+// The room texture of an input kind (0 colour, 1 depth, 2 vectors) when no copy of the game's names one: the room the
+// game last copied that kind out of, else the only single-sample room of that kind's formats (aa_input_kind). Null
+// (`why`) when neither: never a guess among several.
+ID3D12Resource* aa_room_pick(int kind, const char*& why) {
+    if (ID3D12Resource* r = aaKindRoom[kind].load(std::memory_order_relaxed); r && room_of(r)) return why = "", r;
+    ID3D12Resource* found = nullptr;
+    int n = 0;
+    AcquireSRWLockShared(&roomLock);
+    for (const auto& [r, info] : rooms)
+        if (info.samples == 1 && aa_input_kind(info.format) == kind && ++n == 1) found = r;
+    ReleaseSRWLockShared(&roomLock);
+    if (n == 1) return why = "", found;
+    why = n ? "several room textures of that kind's formats, none named by a copy of the game's"
+            : "no room texture of that kind's formats";
+    return nullptr;
+}
 
 // focus_aa for `eye` on `l`, its inputs `in` (traced to their room textures), the result into `out`'s slice 1 when it
 // is a room texture (`outState` its state now, -1: as this list's barriers left it), else into the room texture the
@@ -5398,14 +5429,39 @@ std::atomic<uint64_t> aaSiteSeen[kAaSites] = {}, aaSiteDone[kAaSites] = {};
 // barriers left it in (never another). Once per eye and list; the game's state put back after.
 int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D12Resource* out, int32_t outState,
            int site) {
-    if (s.aaRan[eye]) return 0;
+    if (s.aaRan[eye]) return aa_count("already run on this list"), 0;
     s.aaRan[eye] = true;
     s.aaArm[eye].on = false;
     aaSiteSeen[site].fetch_add(1, std::memory_order_relaxed);
+    const uint64_t frameNow = frames.load(std::memory_order_relaxed) + 1;
+    if (aaRanFrame[eye].load(std::memory_order_relaxed) == frameNow)
+        return aa_count("already run this frame (another list)"), 0;
     FocusAaInputs a;
     a.list = l;
     a.eye = eye;
     a.colour = in[0], a.depth = in[1], a.motion = in[2];
+    // An input that traces to no room texture (the game made it by a pass, as ACE's vectors): the room of its kind.
+    ID3D12Resource** slots[3] = {&a.colour, &a.depth, &a.motion};
+    for (int k = 0; k < 3; ++k) {
+        FocusSource t;
+        if (*slots[k] && focus_source(l, *slots[k], t)) continue;
+        const char* why = "";
+        ID3D12Resource* r = aa_room_pick(k, why);
+        if (!r) {
+            static const char* kKind[3] = {"colour", "depth", "vectors"};
+            char t2[200];
+            std::snprintf(t2, sizeof(t2), "its %s traces to no room texture and none was picked: %s", kKind[k], why);
+            aa_not_run(eye, t2);
+            return 0;
+        }
+        if (say(kSayFocusAaRoomPick, 6))
+            logf("d3d12 multiview: focus aa: eye %d's %s taken from room texture %p itself (fmt %d) at %s", eye,
+                 k == 0   ? "colour"
+                 : k == 1 ? "depth"
+                          : "vectors",
+                 static_cast<void*>(r), static_cast<int>(real_desc(r).Format), kAaSiteNames[site]);
+        *slots[k] = r;
+    }
     a.gameOutput = out;
     a.gameOutputState = outState;
     if (!out || !room_of(out)) {
@@ -5416,6 +5472,18 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
         }
         a.gameOutput = cs.room;
         a.gameOutputState = -1;  // (this list's barriers, or refused)
+        // Not moved by this list: the state a closed list left, when exact (carried_state_refusal), else refused
+        D3D12_RESOURCE_STATES st{};
+        const char* cwhy = "";
+        if (!state_in_list(s, a.gameOutput, 0, st)) {
+            if (closed_state_exact(a.gameOutput, 0, l, st, cwhy) && !cwhy)
+                a.gameOutputState = static_cast<int32_t>(st);
+            else if (say(kSayFocusAaWhich, 8))
+                logf(
+                    "d3d12 multiview: focus aa: eye %d: the scene colour room %p (the hand-back target) not moved by "
+                    "this list, its carried state refused: %s",
+                    eye, static_cast<void*>(a.gameOutput), cwhy ? cwhy : "");
+        }
         if (say(kSayFocusAaTarget, 2))
             logf(
                 "d3d12 multiview: focus aa: eye %d: the game's upscaler output %p isn't a room texture: the result "
@@ -5425,6 +5493,7 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     }
     a.flags = opts.focusAaFlags & (kFocusAaHdr | kFocusAaDepthInverted);
     a.motionScale[0] = opts.focusAaMotionScale[0], a.motionScale[1] = opts.focusAaMotionScale[1];
+    a.exactOnly = site == kAaSiteFinalPass;  // (its inputs are moved by other lists: carried states, exact ones only)
     bool cut = false;
     std::string jwhy;
     const uint64_t frame = s.projFrame ? s.projFrame : frames.load(std::memory_order_relaxed) + 1;
@@ -5433,6 +5502,7 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     if (cut) a.flags |= kFocusAaReset;
     const int handed = focus_aa(a);
     restore_after_ours(l, s);
+    if (handed) aaRanFrame[eye].store(frameNow, std::memory_order_relaxed);
     if (handed)
         aaSiteDone[site].fetch_add(1, std::memory_order_relaxed);
     else
@@ -5472,6 +5542,44 @@ void aa_close(List* l) {
     }
 }
 
+// The final pass (found every frame; its colour input is the scene colour room): FSR mode (no upscaler of the mod's)
+// runs each eye not run yet this frame on the rooms themselves, before our redraw of the final pass reads slice 1.
+// It needs no copy of the game's: ACE's vectors are made by a pass, so the first-draw trigger never armed.
+void aa_final_site(List* l, ListState& s, ID3D12Resource* colour) {
+    if (!aa_auto() || (opts.focusAaFlags & kFocusAaModUpscaler)) return;
+    if (!colour || !room_of(colour) || s.renderPass || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        aaSiteSeen[kAaSiteFinalPass].fetch_add(1, std::memory_order_relaxed);
+        aa_count(!colour || !room_of(colour) ? "the final pass's colour input isn't a room texture"
+                 : s.renderPass              ? "the final pass is inside a render pass"
+                                             : "the final pass is on a list that isn't a direct one");
+        return;
+    }
+    for (int eye = 0; eye < 2; ++eye) {
+        const char* why = "";
+        ID3D12Resource* const in[3] = {colour, aa_room_pick(1, why), aa_room_pick(2, why)};
+        if (!in[1] || !in[2]) {
+            aaSiteSeen[kAaSiteFinalPass].fetch_add(1, std::memory_order_relaxed);
+            char t[200];
+            std::snprintf(t, sizeof(t), "at the final pass: no room texture for its %s (%s)",
+                          in[1] ? "vectors" : "depth", why);
+            aa_not_run(eye, t);
+            continue;
+        }
+        aa_run(l, s, eye, in, colour, -1, kAaSiteFinalPass);
+    }
+}
+
+// Why focus views weren't done, by reason (every exit of the triggers and of focus_aa counts here: the say-limited
+// lines stop after a few, this doesn't); printed and cleared once a second with the trigger sites.
+std::mutex aaWhyLock;
+std::vector<std::pair<std::string, uint64_t>> aaWhy;  // under aaWhyLock (a handful of reasons)
+void aa_count(const char* why) {
+    std::lock_guard<std::mutex> lock(aaWhyLock);
+    for (auto& [w, n] : aaWhy)
+        if (w == why) return void(++n);
+    if (aaWhy.size() < 32) aaWhy.emplace_back(why, 1);
+}
+
 // Once a second while focus_aa triggers itself: which trigger sites were seen (and done), none included.
 void aa_sites_log() {
     static uint64_t lastSeen[kAaSites] = {}, lastDone[kAaSites] = {};
@@ -5488,9 +5596,20 @@ void aa_sites_log() {
     const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     logf(
         "d3d12 multiview: focus aa: last second trigger sites (seen / done): %s %llu / %llu, %s %llu / %llu, %s %llu / "
-        "%llu; armed but no draw before the list closed %llu%s",
+        "%llu, %s %llu / %llu; armed but no draw before the list closed %llu%s",
         kAaSiteNames[0], u(seen[0]), u(done[0]), kAaSiteNames[1], u(seen[1]), u(done[1]), kAaSiteNames[2], u(seen[2]),
-        u(done[2]), u(closed), any || closed ? "" : "; NO trigger site seen (the focus views keep the drawn scene)");
+        u(done[2]), kAaSiteNames[3], u(seen[3]), u(done[3]), u(closed),
+        any || closed ? "" : "; NO trigger site seen (the focus views keep the drawn scene)");
+    std::vector<std::pair<std::string, uint64_t>> why;
+    {
+        std::lock_guard<std::mutex> lock(aaWhyLock);
+        why.swap(aaWhy);
+    }
+    if (!why.empty()) {
+        std::string t;
+        for (const auto& [w, n] : why) t += (t.empty() ? "" : "; ") + w + " " + std::to_string(n);
+        logf("d3d12 multiview: focus aa: last second not done, by reason: %s", t.c_str());
+    }
 }
 
 int aa_arm(const FocusAaInputs& in) {
@@ -5521,6 +5640,7 @@ bool aa_note_copy(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, const
         c.w = static_cast<uint32_t>(dd.Width), c.h = dd.Height;
         c.eyes = !box ? 3 : box->left >= g.eyeW ? 2 : box->right <= g.eyeW ? 1 : 3;
         if (c.kind < 0) return false;
+        aaKindRoom[c.kind].store(src->pResource, std::memory_order_relaxed);
         if (s.aaCopies.size() >= 64) s.aaCopies.erase(s.aaCopies.begin());
         s.aaCopies.push_back(c);
         // An eye's inputs complete: armed for the first draw after them (unless the mod's observer arms it first).
@@ -7671,7 +7791,16 @@ void final_from_copy(List* l, ID3D12Resource* dst, ID3D12Resource* src, D3D12_RE
 // Stage 3: each room texture's subresource states as the lists closed last left them (a list that doesn't move one
 // itself starts it in the state an earlier one left: focus_source's carried state).
 SRWLOCK closedLock = SRWLOCK_INIT;
-std::map<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES> closedStates;
+// Each entry: the state an explicit barrier of `list` left (this list's barriers are all we record: a promotion isn't
+// one), and whether that list has been submitted since it closed, on which queue (executeHook: note_submitted).
+struct ClosedState {
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    const void* list = nullptr;  // (identity only)
+    bool submitted = false;
+    const void* queue = nullptr;
+};
+std::map<std::pair<ID3D12Resource*, UINT>, ClosedState> closedStates;
+std::unordered_map<const void*, const void*> listQueue;  // a list -> the queue it was last submitted on (closedLock)
 void forget_stage(ID3D12Resource* room);
 void forget_closed(ID3D12Resource* r) {
     AcquireSRWLockExclusive(&closedLock);
@@ -7679,7 +7808,7 @@ void forget_closed(ID3D12Resource* r) {
     ReleaseSRWLockExclusive(&closedLock);
     forget_stage(r);
 }
-void note_closed(const ListState& s) {
+void note_closed(List* l, const ListState& s) {
     if (s.states.empty()) return;
     std::vector<std::pair<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES>> rooms1;
     for (const auto& e : s.states)
@@ -7690,7 +7819,20 @@ void note_closed(const ListState& s) {
         if (key.second == UINT_MAX)
             closedStates.erase(closedStates.lower_bound({key.first, 0}),
                                closedStates.upper_bound({key.first, UINT_MAX}));
-        closedStates[key] = state;
+        closedStates[key] = {state, l, false, nullptr};
+    }
+    ReleaseSRWLockExclusive(&closedLock);
+}
+// ExecuteCommandLists of the game's (before it runs): each list's closed states submitted, on `q`; the queue each list
+// last ran on (the one a list recorded again will most likely run on).
+void note_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
+    if (!(opts.stages & (kStageDlss | kStagePost))) return;
+    AcquireSRWLockExclusive(&closedLock);
+    for (UINT i = 0; i < n; ++i) {
+        const void* l = cmds[i];
+        listQueue[l] = q;
+        for (auto& [key, c] : closedStates)
+            if (c.list == l && !c.submitted) c.submitted = true, c.queue = q;
     }
     ReleaseSRWLockExclusive(&closedLock);
 }
@@ -7698,11 +7840,32 @@ bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out) {
     AcquireSRWLockShared(&closedLock);
     bool found = false;
     if (const auto it = closedStates.find({r, sub}); it != closedStates.end())
-        out = it->second, found = true;
+        out = it->second.state, found = true;
     else if (const auto all = closedStates.find({r, UINT_MAX}); all != closedStates.end())
-        out = all->second, found = true;
+        out = all->second.state, found = true;
     ReleaseSRWLockShared(&closedLock);
     return found;
+}
+// As closed_state, and whether that state is exact for `ours` (the list we record into): `why` null when it is
+// (d3d12_multiview_logic.h carried_state_refusal), else why not.
+bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RESOURCE_STATES& out, const char*& why) {
+    CarriedRecord rec;
+    rec.explicitBarrier = true;  // (only barriers are recorded)
+    const D3D12_RESOURCE_DESC d = real_desc(r);
+    rec.buffer = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    rec.simultaneous = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
+    const void* ourQueue = nullptr;
+    AcquireSRWLockShared(&closedLock);
+    const ClosedState* c = nullptr;
+    if (const auto it = closedStates.find({r, sub}); it != closedStates.end())
+        c = &it->second;
+    else if (const auto all = closedStates.find({r, UINT_MAX}); all != closedStates.end())
+        c = &all->second;
+    if (c) out = c->state, rec.submitted = c->submitted, rec.queue = c->queue;
+    if (const auto q = listQueue.find(ours); q != listQueue.end()) ourQueue = q->second;
+    ReleaseSRWLockShared(&closedLock);
+    why = c ? carried_state_refusal(rec, ourQueue) : "no closed list left it a state";
+    return c != nullptr;
 }
 
 HRESULT STDMETHODCALLTYPE closeHook(List* l) {
@@ -7712,7 +7875,7 @@ HRESULT STDMETHODCALLTYPE closeHook(List* l) {
         ListState& s = state_of(l);
         finish_pass(l, s);
         flush_writes(s);
-        if (opts.stages & (kStageDlss | kStagePost)) note_closed(s);  // (stage 1: a slice fill's source state)
+        if (opts.stages & (kStageDlss | kStagePost)) note_closed(l, s);  // (stage 1: a slice fill's source state)
         arg_ring_close(l, s);
     }
     return closeOriginal(l);
@@ -7743,6 +7906,7 @@ void stamp_lists(const std::vector<ListState*>& ours, int qi, uint64_t value) {
 }
 void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
     if (ownCalls || !n || !cmds) return executeOriginal(q, n, cmds);
+    note_submitted(q, n, cmds);  // (the carried states those lists left: submitted now, on q)
     std::vector<ListState*> ours;
     AcquireSRWLockShared(&listLock);
     for (UINT i = 0; i < n; ++i) {
@@ -9435,9 +9599,10 @@ bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, Foc
     if (state_in_list(state_of(list), room, 0, st)) {
         out.state = st;
         out.stateFrom = 1;
-    } else if (closed_state(room, 0, st)) {
+    } else if (const char* why = ""; closed_state_exact(room, 0, list, st, why)) {
         out.state = st;
-        out.stateFrom = 2;
+        out.stateFrom = why ? 2 : 3;  // (3: exact, carried_state_refusal)
+        out.carriedWhy = why ? why : "";
     }
     bump(kFocusSources);
     if (say(kSaySource, 8))
@@ -9449,7 +9614,8 @@ bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, Foc
                         : "the only room texture of its format",
              static_cast<int>(r.format), static_cast<unsigned>(out.state),
              out.stateFrom == 1   ? "in the list"
-             : out.stateFrom == 2 ? "carried from the list closed last that moved it"
+             : out.stateFrom == 3 ? "carried, exact (set by a barrier of a list already submitted on this list's queue)"
+             : out.stateFrom == 2 ? "carried from the list closed last that moved it, not exact"
                                   : "NOT known (no barrier in this list or a closed one)");
     return true;
 }
@@ -9959,6 +10125,7 @@ void aa_tally_log() {  // (under aa.lock) one line a second while it runs
 
 int aa_refuse(const char* why, int eye) {  // (under aa.lock)
     ++aa.notDone[eye & 1];
+    aa_count(why);
     if (say(kSayFocusAa, 12))
         logf("d3d12 multiview: focus aa: focus view %d not anti-aliased: %s (the game's own output stays)", eye, why);
     aa_tally_log();
@@ -9983,15 +10150,18 @@ void set_focus_upscaler(FocusUpscaleFn fn, void* context) {
 }
 
 int focus_aa(const FocusAaInputs& in) {
-    if (!opts.focusAa || !in.list || in.eye < 0 || in.eye > 1 || !in.colour || !in.depth || !in.motion ||
-        !in.gameOutput || !is_active() || post_blocked())
-        return 0;
+    // (every exit says why: the per-second "not done, by reason" line counts it even when its own line is spent)
+    if (!opts.focusAa) return aa_count("focus_aa off (the player's [experiment] focus_aa)"), 0;
+    if (!in.list || in.eye < 0 || in.eye > 1 || !in.colour || !in.depth || !in.motion || !in.gameOutput)
+        return aa_count("an input, the list or the output missing"), 0;
+    if (!is_active()) return aa_count("the focus views aren't drawn now (doubling off or the session not running)"), 0;
+    if (post_blocked()) return aa_count("post blocked (the post line says why)"), 0;
     if (in.list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         std::lock_guard<std::mutex> lock(aa.lock);
         return aa_refuse("a list that isn't a direct one", in.eye);
     }
     ComPtr<ID3D12Device> d;
-    if (FAILED(in.list->GetDevice(IID_PPV_ARGS(&d)))) return 0;
+    if (FAILED(in.list->GetDevice(IID_PPV_ARGS(&d)))) return aa_count("the list's device not answered"), 0;
     aa_reset_for(d.Get());  // (a device other than the one ours were made on)
     std::lock_guard<std::mutex> lock(aa.lock);
     // The mod's upscaler asked for (its start flag): exact states only, whether or not it has set one yet.
@@ -10001,7 +10171,7 @@ int focus_aa(const FocusAaInputs& in) {
         if (say(kSayFocusAaSetup, 1))
             logf("d3d12 multiview: focus aa: off for the session: %s (the focus views keep the game's own output)",
                  aa.why.c_str());
-        return 0;
+        return aa_count("off for the session (FSR or our shader didn't start: the line above)"), 0;
     }
     Geometry g;
     if (!geometry_now(g)) return aa_refuse("no focus geometry yet", in.eye);
@@ -10018,8 +10188,17 @@ int focus_aa(const FocusAaInputs& in) {
     // (d3d12_multiview_logic.h: a state never known refused; with the strict flag, a carried one and a hand-back
     // that would wait for a later list too)
     const int stateFrom[3] = {src[0].stateFrom, src[1].stateFrom, src[2].stateFrom};
-    if (const char* why = focus_aa_strict_refusal(strict, stateFrom, room_of(in.gameOutput)))
+    // Exact states only with the mod's upscaler, and at the final pass (in.exactOnly): a carried state only when exact.
+    const bool exact = strict || in.exactOnly;
+    if (const char* why = focus_aa_strict_refusal(exact, stateFrom, room_of(in.gameOutput))) {
+        for (int i = 0; i < 3; ++i)  // (which input: its room, the state carried and why not exact, to fix it)
+            if (src[i].stateFrom != 1 && src[i].stateFrom != 3 && say(kSayFocusAaWhich, 8))
+                logf("d3d12 multiview: focus aa: focus view %d: %s's room texture %p (fmt %d) state 0x%x %s%s", in.eye,
+                     kInput[i], static_cast<void*>(src[i].room), static_cast<int>(src[i].format), src[i].state,
+                     src[i].stateFrom == 2 ? "carried from a closed list, not exact: " : "not known in this list",
+                     src[i].stateFrom == 2 ? src[i].carriedWhy : "");
         return aa_refuse(why, in.eye);
+    }
     FocusAa::Eye& me = aa.eyes[in.eye];
     const uint32_t w = src[0].rect[in.eye][2], h = src[0].rect[in.eye][3];
     if (!w || !h) return aa_refuse("an empty focus view", in.eye);

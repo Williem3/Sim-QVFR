@@ -486,7 +486,7 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     if (e.list != in->list || e.lifetime != simqvfr::focus_ngx::lifetime())
         return strict_decline("ACE's evaluation of this eye isn't in this list (or before an NGX shutdown)", in->eye),
                0;
-    if (e.motionScale[0] != 1.0f || e.motionScale[1] != 1.0f)
+    if (std::fabs(e.motionScale[0] - 1.0f) > 1e-4f || std::fabs(e.motionScale[1] - 1.0f) > 1e-4f)
         return strict_decline("ACE's motion vector scale isn't 1,1 (the core's vectors assume ACE's are render px)",
                               in->eye),
                0;
