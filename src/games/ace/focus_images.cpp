@@ -54,6 +54,7 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     // it off (transparents then wait for ACE's own per-eye OIT list to come back after a settings change).
     f.oitOwnTwins = read_uint(ini, L"replay_oit_own_twins", 1) != 0;
     f.shadows = static_cast<int>(read_uint(ini, L"replay_shadows", api));
+    f.shadowJitter = read_uint(ini, L"replay_shadow_jitter", 1) != 0;
     f.screenShadow = simqvfr::replay_detail::screen_shadow_mode(read_uint(ini, L"replay_screen_shadow", 1));
     f.transparents = static_cast<int>(read_uint(ini, L"replay_transparents", api));
     f.costAb = read_uint(ini, L"replay_cost_ab", 0) != 0;

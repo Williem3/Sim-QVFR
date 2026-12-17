@@ -1066,7 +1066,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     for (int k = 0; k < 3; ++k) {
         uint32_t p[12] = {};
         std::memcpy(&p[0], &box, 4);
-        p[1] = k == 0 ? 0u : 1u;
+        p[1] = k == 0 ? 0u : focus.settings.shadowJitter ? 1u : 2u;  // (kShadowShader: 2 keeps ACE's eye jitter)
         p[2] = k == 0 ? 0u : static_cast<uint32_t>(k - 1);
         std::memcpy(&p[3], &ffw, 4);
         std::memcpy(&p[4], &ffh, 4);

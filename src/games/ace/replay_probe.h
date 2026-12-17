@@ -71,6 +71,8 @@ struct ReplayFocusSettings {
                                   // each focus box (its values, far scatter included, at the focus positions)
     int shadows = 0;              // R2c: the focus views' own deferred sun shadow (needs `tiles`: its depth view); 2: A/B,
                                   // the lighting uses it at samples 1, 3, ... and not at 2, 4, ... (replayed either way)
+    bool shadowJitter = true;     // replay_shadow_jitter: the focus shadow's matrix given the focus views' jitter; 0
+                                  // ACE's eye jitter kept, as before (focus shadows flicker with DLSS)
     int screenShadow = 1;         // replay_screen_shadow: ACE's screen-space shadow map resampled through each box for
                                   // the focus views (needs `tiles`); 0 ACE's map as before, 2 A/B (ours at samples 1,
                                   // 3, ...; screen_shadow.h)

@@ -835,6 +835,13 @@ target_include_directories(ace_screen_shadow_test PRIVATE src)
 target_compile_definitions(ace_screen_shadow_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ace_screen_shadow_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ace_screen_shadow_test PRIVATE d3dcompiler dxguid)
+# Offline check of the focus shadow's jitter: kShadowShader's mode 1 gives the matrix the focus views' jitter, mode 2
+# keeps ACE's, on a WARP device with both normals layouts (tests/ace_shadow_jitter_test.cpp).
+sim_qvfr_test(ace_shadow_jitter_test tests/ace_shadow_jitter_test.cpp)
+target_include_directories(ace_shadow_jitter_test PRIVATE src)
+target_compile_definitions(ace_shadow_jitter_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_shadow_jitter_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ace_shadow_jitter_test PRIVATE d3d12 dxgi d3dcompiler dxguid)
 # Offline check of which command signatures the focus replays leave out: compute, not draws (tests/ace_indirect_kind_test.cpp).
 sim_qvfr_test(ace_indirect_kind_test tests/ace_indirect_kind_test.cpp)
 target_include_directories(ace_indirect_kind_test PRIVATE src)
@@ -2028,7 +2035,8 @@ set(SIM_QVFR_GPU_TESTS
   ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test
   ac_layout_probe_warp_test ac_w3b_warp_test
   # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
-  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test)
+  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test
+  ace_shadow_jitter_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

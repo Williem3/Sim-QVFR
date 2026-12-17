@@ -280,7 +280,8 @@ RWByteAddressBuffer dst : register(u0);
 // inverse projections (left 4-7, right 12-15; columns in the registers) remapped like the fog's (columns 0/1 x box,
 // column 3 - ox c0 - oy c1; ox = P02 = c3.x / c0.x, oy = c3.y / c1.y), bufferSize = both focus views, eyeSplitX and
 // rcpEyeWidth the focus width. Mode 1: deferredShadows' (560 B) for eye `eye`: inverseViewProjection (0-3) the same
-// way, with that eye's centre from the normals constants (b0).
+// way, with that eye's centre from the normals constants (b0), and the focus views' jitter in place of ACE's eye jitter.
+// Mode 2: mode 1 with ACE's eye jitter kept (replay_shadow_jitter=0, the old way, for A/B).
 constexpr char kShadowShader[] = R"(
 // ACE_010 (pass_rows_macros): ACE 0.10's layouts. normalReconstructionViewSpace (root 2): four inverse projections in
 // column registers, left 16-19, right 20-23, and (the previous frame's) 24-27 / 28-31; bufferSize 32; 33 (0, eyeSplitX,
@@ -339,6 +340,25 @@ uint inv_block(uint i, out bool right) {
     if (i == 0) v *= box;
     if (i == 1) v *= boxY;
     if (i == 3) v = v - ox * shd[0] - oy * shd[1];
+    // ACE's inverseViewProjection is jittered (column 3 = unjittered - J.x c0 - J.y c1, J the eye's NDC jitter; the
+    // normals' inverse projections carry none). The focus depth is drawn with the same pixels' worth of jitter, which is
+    // box x eye size / focus size of J in the eye's NDC: mode 1 moves the matrix to that, or the shadow's positions
+    // slide against the depth each frame and focus shadows flicker with DLSS (2026-12-12 dumps: J recovered to 0.3%).
+    // J from c3's view x / y (the camera-relative translation c2.xyz / c2.w taken out) against the normals' centre.
+    if (i == 3 && mode == 1 && shd[2].w != 0) {
+        const float3 c0 = shd[0].xyz, c1 = shd[1].xyz;
+        const float3 c3 = shd[3].xyz - shd[2].xyz / shd[2].w * shd[3].w;
+        const float jitterX = nrm[b + 3].x / nrm[b].x - dot(c3, c0) / dot(c0, c0);
+        const float jitterY = nrm[b + 3].y / nrm[b + 1].y - dot(c3, c1) / dot(c1, c1);
+#if ACE_010
+        const float eyeWidth = nrm[33].y, eyeHeight = nrm[32].y;  // eyeSplitX, bufferSize.y
+#else
+        const float eyeWidth = nrm[17].z, eyeHeight = nrm[16].y;
+#endif
+        const float keepX = eyeWidth > 0 && fw > 0 ? 1 - box * eyeWidth / fw : 0;
+        const float keepY = eyeHeight > 0 && fh > 0 ? 1 - boxY * eyeHeight / fh : 0;
+        v = v + keepX * jitterX * shd[0] + keepY * jitterY * shd[1];
+    }
     dst.Store4(i * 16, asuint(v));
 }
 )";
