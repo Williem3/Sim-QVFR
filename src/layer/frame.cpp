@@ -16,6 +16,7 @@
 #include "probe/pix_capture.h"
 #include "probe/probe.h"
 #include "xr.h"
+#include "layer/eye_join_d3d12.h"
 #include "layer/layer.h"
 
 namespace simqvfr::layer {
@@ -71,6 +72,9 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
         info = menu_frame(session, frameInfo, withMenu, menuLayers);
     }
     hang_watch_stage("overlay and menu: done");
+    // Separate eyes (eye_join_d3d12.h): the projection layer pointed at the joined chain, each eye its half, so the
+    // pipeline below sees a double-wide game's frame. Nothing changes for a game that doesn't ask.
+    info = eye_join_frame_end(info);
     ++endFrames;
     // The API path's gaze: ACE attaches its action sets (and the layer's gaze with them) at start-up, but not on every
     // launch (the 18:38 run: none in over two minutes); five seconds in, the layer attaches its own.

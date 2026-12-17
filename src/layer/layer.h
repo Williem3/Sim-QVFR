@@ -173,6 +173,9 @@ void views4_output_chain(OutputDensity& d, bool slicesAllowed = false);
 // focus_layer's deferred output chain (Quad::outDeferred), made now (under quad.mutex). False: it failed (logged); the
 // frame then goes out as ACE drew it.
 bool quad_output_chain();
+// session.cpp: the separate eyes' join chain (eye_join_d3d12.h), adopted as a double-wide game's eye chain (takes
+// quad.mutex; logs why when it is not).
+void quad_adopt_joined_chain(XrSession session, const XrSwapchainCreateInfo* info, XrSwapchain chain);
 // After a composition: the next one's scale from what its eyes wanted (views4_helmet_eye); `who` names the path in the log.
 void views4_output_density(OutputDensity& d, const char* who);
 

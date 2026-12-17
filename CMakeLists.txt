@@ -351,7 +351,7 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
   src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp src/layer/fixed_output.cpp
-  src/layer/implicit_start.cpp)
+  src/layer/implicit_start.cpp src/layer/eye_join_d3d12.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
@@ -1122,6 +1122,14 @@ target_include_directories(output_density_test PRIVATE src ${THIRD_PARTY}/openxr
 target_compile_definitions(output_density_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(output_density_test PRIVATE /utf-8)
 target_link_libraries(output_density_test PRIVATE sim_qvfr_core)
+
+# Separate eyes (quad/eye_join.h): which chains are eyes, each eye's half, the release order, the ABI entry
+# (tests/eye_join_test.cpp).
+sim_qvfr_test(eye_join_test tests/eye_join_test.cpp)
+target_include_directories(eye_join_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(eye_join_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(eye_join_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(eye_join_test PRIVATE sim_qvfr_core)
 
 # One eye off: the frame's layers as the runtime gets them, and the headset menu's line (tests/eye_off_test.cpp).
 sim_qvfr_test(eye_off_test tests/eye_off_test.cpp)

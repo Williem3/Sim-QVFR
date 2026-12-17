@@ -101,6 +101,9 @@ public:
     }
     // True once after the path turned itself off while running (a fingerprint failed): the layer's notice.
     virtual bool take_off_notice() { return false; }
+    // The game submits each eye in a swapchain of its own (OpenComposite): the layer joins them into one double-wide
+    // image before composing (layer/eye_join_d3d12.h). False: one double-wide image, each eye its half (ACE).
+    virtual bool separate_eyes() { return false; }
 };
 
 }  // namespace simqvfr

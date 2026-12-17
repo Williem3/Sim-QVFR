@@ -377,6 +377,9 @@ public:
     // Whether the mod's path may run on this game build (`why`: a short UTF-8 reason when not); and its notice.
     virtual bool allowed(const wchar_t*, char* /*why*/, uint32_t /*whyBytes*/) { return true; }
     virtual bool take_off_notice() { return false; }
+    // The game submits each eye in a swapchain of its own (OpenComposite): the core joins them (mod_api.h
+    // SqvfrFocusImages::separate_eyes). Appended after ABI 1 froze: set "minSimQvfr" in mod.json.
+    virtual bool separate_eyes() { return false; }
 };
 
 namespace detail {
@@ -605,6 +608,7 @@ inline SqvfrFocusImages focus_images_table(FocusImages& images) {
         return b(as_images(s).allowed(ini ? ini : L"", why, why ? whyBytes : 0));
     };
     t.take_off_notice = [](void* s) { return b(as_images(s).take_off_notice()); };
+    t.separate_eyes = [](void* s) { return b(as_images(s).separate_eyes()); };
     return t;
 }
 

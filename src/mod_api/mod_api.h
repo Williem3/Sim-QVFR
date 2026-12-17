@@ -590,6 +590,15 @@ typedef struct SqvfrFocusImages {
     /* Optional. Each xrEndFrame: 1 once after the mod's path turned itself off while running (the core shows its
      * notice). Not offered: never. */
     int32_t (*take_off_notice)(void* self);
+    /* ---- Appended to ABI 1 (2026-12-12): separate eyes ----
+     * Optional (query). 1: the game submits each eye in a swapchain of its own, whole (an OpenVR game through
+     * OpenComposite: two single-sample, non-array colour swapchains at the size the core offered). The core then joins
+     * the two eye images, as each frame releases them, into one double-wide image of its own and composes that as it
+     * composes a double-wide game's; the projection layer goes out with the composed output as before. Not offered, or
+     * 0: the game's eyes are one double-wide image (each eye its half), as before. Read once, at the session's start.
+     * A mod using it sets "minSimQvfr" to the first release that has it: an older core never asks, and adopts no eye
+     * image ("not ACE's double-wide eye target" in its log). */
+    int32_t (*separate_eyes)(void* self);
 } SqvfrFocusImages;
 
 /* Frame generation (appended to ABI 1, 2026-12-02): what a game's mod can hand Sim-QVFR's own frame generation, and

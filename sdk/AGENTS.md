@@ -307,7 +307,10 @@ forward rendering.
   launch must be in QVFR mode (the launcher's default). The core then runs the game's eyes as without its own views4
   (`qvfr_start` isn't called, and `instance_created`'s `mode` reads "off") and calls the table instead. The eye size
   the game is offered comes to `views_offered` before `start`. What the game must submit: one double-wide D3D12
-  swapchain image, each eye its half (single-sample, not an array). D3D12 only: a D3D11 mod returns no table (one that
+  swapchain image, each eye its half (single-sample, not an array), or, when your table's `separate_eyes` answers 1,
+  each eye in a D3D12 swapchain of its own (an OpenVR game through OpenComposite, for example): the core then joins the
+  two eye images into one double-wide image of its own as each frame releases them, and composes that. Your
+  `focus_image` is the same either way (both eyes side by side). D3D12 only: a D3D11 mod returns no table (one that
   does gets no QVFR, and the log says `...'s mod offers focus images, a D3D12 path, but the game is D3D11`).
 - **Four views in the game's image**: the D3D12 compositor composes a double-wide eye image holding all four views
   (`qvfr_composable` at its default, `"image": "doubleWide"`, frame records as on D3D11). No game uses this today, so
@@ -320,8 +323,11 @@ section above allows. Convergence (`fixation_*`) reads D3D11 depth only.
 of its own for each. Check before you start:
 
 - **The core composes it** only when the game reaches OpenXR and submits its eyes as one double-wide swapchain image,
-  each eye its half, single-sample, not an array. Each eye in a swapchain of its own, or the eyes as slices of a
-  texture array: not composed today.
+  each eye its half, single-sample, not an array; or each eye in a single-sample, non-array swapchain of its own, both
+  the same size and format, when your mod answers `separate_eyes` 1 (an older core never asks: set `minSimQvfr`). The
+  eyes as slices of a texture array, or MSAA eye images: not composed today. The log says which: `eye join: eye chains
+  ... -> join chain ...` when the eyes are joined, `eye join: eye chain <w>x<h> has array=<n> samples=<n>, which the
+  compositor cannot read` when they can't be.
 - **Drawing the focus views again is easier** when the game draws both eyes in one pass (single-pass stereo: one
   replay covers both focus views) and keeps its camera in constant buffers you can find and change.
 - **It gets harder** with each eye in a pass of its own, GPU-driven drawing (ExecuteIndirect with arguments the GPU
@@ -348,6 +354,7 @@ The focus-image table's entries (`mod_api.h` `SqvfrFocusImages` has each in full
 | `set_eye_scale`, `eye_region` | optional, for the live periphery | The game's eyes drawn smaller in their image; you say which share was drawn. |
 | `eye_allow`, `gpu_scope` | optional | Whether the core has composed (0: the eyes may go out whole); around the compositor's GPU work on the game's queue. |
 | `take_off_notice` | optional | Each xrEndFrame: 1 once when your path turned itself off while running. |
+| `separate_eyes` | optional, for games with one swapchain per eye | Once a session, as the game makes its swapchains: 1 when the game submits each eye in a swapchain of its own; the core joins them into one double-wide image before composing. Appended after ABI 1 froze: set `minSimQvfr` to the first release that has it. |
 | `set_dlss_presets`, `dlss_state` | optional, for DLSS of your own | The player's presets; what runs, for the headset menu. |
 | `set_stock` | optional | The showcase's Stock: no focus views. |
 | `set_eye_texture_match`, `census`, `set_live_diag` | first-party | Leave them null. |
@@ -699,6 +706,10 @@ the wrong size.
 | `separateViews` | each view an image of its own; the mod builds an atlas of the four | `qvfr_separate_views` 1, `qvfr_views_atlas` |
 
 `host->view_rect(view, width, height)` gives each view's pixel rect for whichever you chose.
+
+`image` is about the four views a game draws itself. A D3D12 focus-image mod (section 2) leaves it at `doubleWide`
+whether the game's eyes come in one double-wide swapchain or one swapchain each: the latter is the table's
+`separate_eyes`, not an `image` value.
 
 **`launchExe`** (optional) is the file the launcher starts, in `exeFolder`, when it isn't your `exe`: a game whose
 Steam entry starts a small program that starts the real process (Automobilista 2's `AMS2.exe` starts `AMS2AVX.exe`).

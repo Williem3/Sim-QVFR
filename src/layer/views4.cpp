@@ -27,6 +27,7 @@
 #include "quad/report_images.h"
 #include "xr.h"
 #include "dev_build.h"
+#include "layer/eye_join_d3d12.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
 #include "layer/views4_internal.h"
@@ -687,14 +688,19 @@ XrResult XRAPI_CALL layerReleaseSwapchainImage(XrSwapchain swapchain, const XrSw
     v4d3d11_hold_released(swapchain);  // copy_at_release: the game's image copied before the runtime gets it back
     if (!experiment.views4 && swapchain == measuredEyeChain.load(std::memory_order_relaxed))
         gpu_frame_timer_mark(GpuMark::kRendered);  // baseline with gpu_frame_timing: the game's own frame
+    // Separate eyes (eye_join_d3d12.h): the frame's first eye waits for the second; at the second both are joined into
+    // the adopted chain's acquired image, composed below as a double-wide game's image is.
+    const EyeJoinStep joinStep = eye_join_release(swapchain);
+    if (joinStep == EyeJoinStep::Held) return XR_SUCCESS;
+    const bool joined = joinStep == EyeJoinStep::Joined;
     if (experiment.replayCompose) {
         std::lock_guard guard(quad.mutex);
-        if (swapchain == quad.appChain)
+        if (swapchain == quad.appChain || joined)
             replay_compose();  // reads ACE's image on its queue before the runtime gets it back
     }
     if (experiment.views4Compose) {
         std::lock_guard guard(quad.mutex);
-        if (swapchain == quad.appChain) {
+        if (swapchain == quad.appChain || joined) {
             gpu_frame_timer_mark(GpuMark::kRendered);
             const int64_t t0 = qpc_now();
             views4_compose();  // reads the image on ACE's queue before the runtime gets it back
@@ -702,6 +708,8 @@ XrResult XRAPI_CALL layerReleaseSwapchainImage(XrSwapchain swapchain, const XrSw
             gpu_frame_timer_mark(GpuMark::kComposed);
         }
     }
+    if (joinStep != EyeJoinStep::NotEye)
+        return eye_join_finish(swapchain, info);  // the join image and both eyes back to the runtime
     return next.ReleaseSwapchainImage(swapchain, info);
 }
 

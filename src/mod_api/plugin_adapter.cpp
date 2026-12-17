@@ -721,6 +721,10 @@ public:
         auto fn = entry(&SqvfrFocusImages::take_off_notice, "focus_images.take_off_notice");
         return fn && fn(t_->self) != 0;
     }
+    bool separate_eyes() override {
+        auto fn = entry(&SqvfrFocusImages::separate_eyes, "focus_images.separate_eyes");
+        return fn && fn(t_->self) != 0;  // (a mod built before the entry: one double-wide image)
+    }
 
 private:
     template <class Fn> GuardedEntry<Fn> entry(Fn SqvfrFocusImages::* field, const char* name) const {
