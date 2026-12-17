@@ -336,7 +336,7 @@ struct StrictDlss {
         uint64_t retryAfter = 0, retryLife = 0;          // a refused creation: not again before (or a new lifetime)
         bool reset = true, said = false;
         ComPtr<ID3D12Resource> exposure;  // ours, 1x1: ACE's exposure copied after each of its evaluations
-        uint32_t exposureCopies = 0;      // ... copies recorded (ours reads the one a frame before: 2 needed)
+        uint32_t exposureCopies = 0;      // ... copies recorded (the first frame's: our 1x1 written once before use)
     } eyes[2];
     std::vector<simqvfr::focus_ngx::Feature*> old;  // replaced: released 64 of ACE's evaluations later
     std::vector<uint64_t> oldDue;
@@ -395,7 +395,7 @@ simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h
 
 // ACE's exposure: copied into our 1x1 on ACE's list right after its evaluation (the observer), where this list's
 // barriers say its state; null (none copied) when they don't name it (its state is never assumed). Our evaluation runs
-// in a list of the core's submitted before ACE's: it reads the copy of the frame before (exposure adapts over seconds).
+// in the core's deferred list after ACE's whole submission: the copy of the same frame has run by then.
 ID3D12Resource* strict_exposure(ID3D12GraphicsCommandList* l, StrictDlss::Eye& me, ID3D12Resource* ace_tex,
                                 const char*& why) {
     int32_t st = 0;
@@ -462,7 +462,7 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
     in.motionScale[0] = e.motionScale[0];
     in.motionScale[1] = e.motionScale[1];
     const int32_t armed = mv.table->focus_aa_after_upscaler(&in);
-    if (e.exposure) {  // (the copy our evaluation reads a frame later)
+    if (e.exposure) {  // (the copy our evaluation reads in the core's deferred list, after ACE's submission)
         std::lock_guard<std::mutex> hold(sd.lock);
         const char* why = "";
         if (strict_exposure(l, sd.eyes[eye], e.exposure, why)) {
@@ -570,7 +570,7 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     ID3D12Resource* exposure = nullptr;
     if (e.exposure) {
         if (!me.exposure || me.exposureCopies < 2)
-            return strict_decline("ACE's exposure not copied in two frames yet (ours reads the frame before's copy)",
+            return strict_decline("ACE's exposure not copied in two frames yet (our 1x1 not yet written once)",
                                   in->eye),
                    0;
         exposure = me.exposure.Get();

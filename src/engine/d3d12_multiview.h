@@ -98,6 +98,7 @@ struct Options {
     int32_t focusAaFlags = 0;
     float focusAaMotionScale[2] = {1, 1};  // the mod's: the game's vectors times this are eye render pixels
     bool focusAaJitterLog = false;
+    bool aaStateHooks = false;  // (the tests) the deferred redraw's graphics-state hooks without focus_aa's triggers
     bool sliceCopies = true;
     // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): a room's second slice or a
     // texture of ours (veils, probes, hand-backs, depth stages, the debug images, the heap tail) is made only while the
@@ -260,6 +261,9 @@ int focus_aa(const FocusAaInputs& in);
 // restore records those inside its call; no draw before the list closes: declined that frame), its result into the room texture `in.gameOutput`
 // when it is one, else into the scene colour's slice 1 (aa_run). 1 armed; 0 not (no automatic focus_aa, done already).
 int focus_aa_arm(const FocusAaInputs& in);
+// (the tests) focus_aa's switches as a mod and the player would set them; the deferred list's tallies so far.
+void set_focus_aa_for_tests(bool on, int32_t flags);
+void deferred_counts(uint64_t& deferredLists, uint64_t& finals, uint64_t& refused);
 int hand_back_as(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
                  D3D12_RESOURCE_STATES oursState, int32_t known);
 // Stage 1 on any adapter (the tests on WARP; else NVIDIA only until its slice-1 views are proven elsewhere).

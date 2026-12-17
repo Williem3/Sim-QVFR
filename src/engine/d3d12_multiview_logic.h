@@ -635,6 +635,10 @@ struct TableShape {
     uint64_t uav = 0;   // ... of them UAVs
     bool rootCbv = false;  // a root CBV: its register and space (focus_aa's projection rows)
     uint32_t cbvReg = 0, cbvSpace = 0;
+    // The parameter's type (D3D12_ROOT_PARAMETER_TYPE: 0 table, 1 constants, 2 CBV, 3 SRV, 4 UAV) and, for
+    // constants, how many (focus_aa's deferred redraw sets each parameter as the game did).
+    uint8_t type = 0;
+    uint32_t constants = 0;
 };
 struct RootShape {
     std::vector<TableShape> params;
@@ -647,6 +651,8 @@ inline RootShape root_shape(const D3D12_ROOT_SIGNATURE_DESC1& d) {
     for (UINT i = 0; i < d.NumParameters; ++i) {
         const D3D12_ROOT_PARAMETER1& p = d.pParameters[i];
         TableShape& t = shape.params[i];
+        t.type = static_cast<uint8_t>(p.ParameterType);
+        if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) t.constants = p.Constants.Num32BitValues;
         if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) t.rootUav = true;
         if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
             t.rootCbv = true;
@@ -1094,17 +1100,17 @@ struct StateBook {
     void forget(const void* r) { s.erase(s.lower_bound({r, 0}), s.upper_bound({r, UINT32_MAX})); }
 };
 
-// A state taken from a queue's book is used only when it is still the resource's state where our work runs: the core
+// A state taken from a queue's book is used only when it is still the resource's state where our work runs (focus_aa's
+// deferred list, right after the game's whole ExecuteCommandLists: every promotion there has decayed): the core
 // follows the barriers (`tracking`: stage post on, every list in the submissions known), an earlier list on this
-// queue set it, no list on another queue moved it since, it doesn't decay (no simultaneous access), and it isn't
-// COMMON (a list ahead in the same ExecuteCommandLists may have promoted it, which only decays at the call's end).
-// Null: use it; else why not.
+// queue set it, no list on another queue moved it since, and it doesn't decay (no simultaneous access). COMMON is
+// exact then (a texture in it is promoted to a read state by our read). Null: use it; else why not.
 inline const char* book_refusal(bool tracking, bool found, uint32_t state, bool simultaneous, bool otherQueueLast) {
     if (!tracking) return "the core doesn't follow every list's barriers on this queue";
     if (!found) return "no list submitted on this queue set its state with a barrier";
     if (otherQueueLast) return "a list on another queue moved it last";
     if (simultaneous) return "a simultaneous-access texture: its state decays to COMMON between submissions";
-    if (state == 0) return "COMMON: a list ahead in the same submission may have promoted it";
+    (void)state;
     return nullptr;
 }
 

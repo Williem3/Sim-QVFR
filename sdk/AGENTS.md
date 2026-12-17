@@ -477,14 +477,17 @@ pass and switches them in. What each side does:
   change, dispatch or copy (a wrapper such as Streamline records those for its state restore before its own call
   returns, and doesn't draw). A list that closes with no draw after the trigger: that eye is declined that frame
   (`focus aa: eye E declined this frame: armed (...) but its list closed with no draw after it ...`), nothing of
-  ours runs. Each eye runs once per list. Where the trigger's list names every room it needs (the inputs' and the
-  target's states set by its own barriers before the trigger), the work is recorded there and then; where it names
-  none of them (a game that records its lists in parallel and submits them together: the states were left by
-  lists not submitted yet), the core records it at the game's ExecuteCommandLists into a list of its own and submits
-  that right before the trigger's list, each room's state as the lists submitted ahead of it on that queue left it
-  (their explicit barriers, in order: exact). Your upscaler is then called with that list; `in->gameList`
-  (appended 2026-12-17) is the game's list the trigger was seen on. Some named and some not: not done (a line).
-  The per-second line adds `spliced before the game's list N, dropped M`.
+  ours runs. Each eye runs once per list. Nothing of the focus AA is recorded in the game's lists: each trigger
+  queues the work, and the final pass isn't drawn again in the game's list either but captured there (its pipeline,
+  root signature and every root argument, heaps, input assembler, draw). Right after the game's whole
+  ExecuteCommandLists that holds the final pass's list, the core records and submits one list of its own on that
+  queue: the queued focus AA, the hand-back into slice 1, the final pass drawn again into our texture and the focus
+  image. Every state is the one the explicit barriers of the lists submitted on that queue left (refused: a list the
+  core didn't follow, another queue's last move, a simultaneous-access texture, a state never set; a room written
+  again after its trigger). Your upscaler is called with that list; `in->gameList` (appended 2026-12-17) is the
+  game's list the final pass was in. The per-second line adds `deferred lists N (focus views N, dropped N; final
+  pass drawn again N, not N); state hooks N calls X ms` (the graphics-state hooks only run with focus_aa's
+  triggers), and once `focus aa: final pass root signature ...` names the final pass's root parameters.
   Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the
   game's output copy into a room N / N, the first draw after its inputs' copies N / N; armed but no draw before the
   list closed N[; NO trigger site seen ...]`.

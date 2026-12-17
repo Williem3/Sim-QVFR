@@ -1063,7 +1063,7 @@ void state_book_checks() {
                           mv::book_refusal(true, false, rt, false, false) != nullptr &&  // no barrier set it
                           mv::book_refusal(true, true, rt, false, true) != nullptr &&    // another queue moved it
                           mv::book_refusal(true, true, rt, true, false) != nullptr &&    // simultaneous access
-                          mv::book_refusal(true, true, 0, false, false) != nullptr;      // COMMON: may be promoted
+                          mv::book_refusal(true, true, 0, false, false) == nullptr;      // COMMON: exact after a call
     const bool pass = okAllThenSub && okSubThenAll && unknown && forgot && refusals;
     std::printf(
         "d3d12 multiview gate state book: all_then_sub=%d sub_then_all=%d unknown=%d forgot=%d refusals=%d "
@@ -1077,7 +1077,7 @@ void state_book_checks() {
     check(pass && naiveWrong,
           "state book: all-subresources entries first, then per-subresource ones (both orders "
           "of one list's barriers); refused: not followed, not set, another queue, simultaneous "
-          "access, COMMON");
+          "access; COMMON taken (exact after the game's whole call)");
 }
 
 void carried_state_checks() {
@@ -2259,6 +2259,7 @@ bool service_checks() {
     o.stages = mv::kStagePost;  // (F1b stage 1's hooks too; its passes switched on where checked: set_stages)
     o.cacheDir = cache;
     o.roomsExtra = true;  // (stage 1's checks below need the UAV and plain rooms; the default is off)
+    o.aaStateHooks = true;  // (focus_aa's deferred redraw below: the graphics-state hooks it reads)
     const bool on = mv::early(o);
     check(on, "service: its hooks are on");
     if (!on) return false;
@@ -4244,6 +4245,151 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                             read ? 1 : 0, cf, ce, ratio, checkHeld ? 1 : 0, checkOk ? "PASS" : "CHECK (see above)");
                 check(checkOk, "check: the focus image's box edge read back and matched against the eye's");
                 mv::set_check(false);
+            }
+            // ---- focus_aa's deferred redraw through the shipped hooks: two lists recorded on two threads (A moves the
+            // scene colour room as a scene list would; B is the final pass) and submitted in one ExecuteCommandLists
+            // through the hooked queue. With focus_aa's triggers on, nothing of ours goes into B: our deferred list
+            // runs right after the call (the final pass drawn again into our texture, the focus image copied), 0
+            // debug errors, the focus image as the in-list redraw made it. Controls: a texture the final pass reads
+            // that no barrier ever set (its state never known) and a simultaneous-access room: not drawn again.
+            {
+                mv::set_focus_aa_for_tests(true, mv::kFocusAaAuto | mv::kFocusAaModUpscaler);  // (no FSR jobs here)
+                ComPtr<ID3D12CommandAllocator> aAlloc, bAlloc;
+                ComPtr<ID3D12GraphicsCommandList> aList, bList;
+                r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&aAlloc));
+                r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&bAlloc));
+                r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, aAlloc.Get(), nullptr,
+                                            IID_PPV_ARGS(&aList));
+                r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, bAlloc.Get(), nullptr,
+                                            IID_PPV_ARGS(&bList));
+                aList->Close();
+                bList->Close();
+                ID3D12Resource* extra = nullptr;  // (a control's texture in slot 102, moved by B when `extraMove`)
+                bool extraMove = false;
+                auto both = [&]() {
+                    aAlloc->Reset();
+                    bAlloc->Reset();
+                    aList->Reset(aAlloc.Get(), nullptr);
+                    bList->Reset(bAlloc.Get(), tonemapPso.Get());
+                    std::thread ta([&] {  // A: the scene colour room moved and back, as a scene list's copy would
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                        aList->ResourceBarrier(1, &b);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        aList->ResourceBarrier(1, &b);
+                        aList->Close();
+                    });
+                    std::thread tb([&] {  // B: the final pass into the submitted image (as tonemap above)
+                        ID3D12GraphicsCommandList* bl = bList.Get();
+                        ID3D12DescriptorHeap* hs[] = {big.Get()};
+                        bl->SetDescriptorHeaps(1, hs);
+                        D3D12_RESOURCE_BARRIER b4[4] = {};
+                        b4[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b4[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b4[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b4[3].Transition = {extra, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
+                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        const UINT nb = extraMove ? 4 : 3;
+                        bl->ResourceBarrier(nb, b4);
+                        const float grey[4] = {0.5f, 0.5f, 0.5f, 1};
+                        bl->ClearRenderTargetView(swRtv, grey, 0, nullptr);
+                        bl->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                        const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                        bl->RSSetViewports(1, &whole);
+                        bl->RSSetScissorRects(1, &sc);
+                        bl->SetGraphicsRootSignature(gRoot.Get());
+                        bl->SetGraphicsRootDescriptorTable(0, gpuAt(100));
+                        bl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        bl->DrawInstanced(3, 1, 0, 0);
+                        for (auto& x : b4) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                        bl->ResourceBarrier(nb, b4);
+                        bl->Close();
+                    });
+                    ta.join();
+                    tb.join();
+                    ID3D12CommandList* lists[] = {aList.Get(), bList.Get()};
+                    r.queue->ExecuteCommandLists(2, lists);
+                    r.wait();
+                };
+                uint64_t dl0 = 0, df0 = 0, dx0 = 0, dl1 = 0, df1 = 0, dx1 = 0;
+                mv::deferred_counts(dl0, df0, dx0);
+                both();
+                mv::deferred_counts(dl1, df1, dx1);
+                mv::frame_from(g, 1.0, 0);
+                int deferredWrong = -1;
+                ID3D12Resource* dimg = nullptr;
+                D3D12_RESOURCE_STATES dState{};
+                if (mv::debug_image(dimg, dState) && dimg && dimg->GetDesc().Width == areaW) {
+                    const std::vector<uint8_t> q = bytes8(dimg, dState, areaW, areaH, dimg->GetDesc().Format);
+                    deferredWrong = 0;
+                    for (UINT y = 0; y < areaH; ++y)
+                        for (UINT x = 0; x < areaW; ++x)
+                            for (int c = 0; c < 3; ++c)
+                                deferredWrong += close_to(q[y * 512 + x * 4 + c] / 255.0,
+                                                          srgb(fb1[(y * kAtlasW + x) * 4 + c]), 1.5 / 255)
+                                                     ? 0
+                                                     : 1;
+                }
+                const bool deferredOk =
+                    dl1 == dl0 + 1 && df1 == df0 + 1 && dx1 == dx0 && deferredWrong == 0 && errors("deferred redraw") == 0;
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred: lists=%llu redrawn=%llu refused=%llu "
+                    "image_wrong=%d -> %s\n",
+                    static_cast<unsigned long long>(dl1 - dl0), static_cast<unsigned long long>(df1 - df0),
+                    static_cast<unsigned long long>(dx1 - dx0), deferredWrong,
+                    deferredOk ? "PASS" : "CHECK (see the FAIL lines)");
+                // Control 1: slot 102 a texture made in PIXEL_SHADER_RESOURCE that no barrier ever moved.
+                D3D12_RESOURCE_DESC fd = expo->GetDesc();
+                ComPtr<ID3D12Resource> fresh;
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &fd,
+                                                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                  IID_PPV_ARGS(&fresh));
+                r.device->CreateShaderResourceView(fresh.Get(), &sv2, cpuAt(big.Get(), 102));
+                mv::deferred_counts(dl0, df0, dx0);
+                both();
+                mv::deferred_counts(dl1, df1, dx1);
+                const bool unknownRefused = dx1 == dx0 + 1 && df1 == df0;
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred control: a texture no barrier ever set, redrawn=%llu "
+                    "-> %s\n",
+                    static_cast<unsigned long long>(df1 - df0),
+                    unknownRefused ? "FAIL as it must" : "CHECK (drawn again from a guessed state)");
+                // Control 2: slot 102 a simultaneous-access room texture (B moves it; its state still decays).
+                D3D12_RESOURCE_DESC simd = colour->GetDesc();
+                simd.DepthOrArraySize = 1;
+                simd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+                ComPtr<ID3D12Resource> sim;
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &simd, D3D12_RESOURCE_STATE_COMMON,
+                                                  nullptr, IID_PPV_ARGS(&sim));
+                bool simRefused = false;
+                if (sim) {
+                    r.device->CreateShaderResourceView(sim.Get(), &sv2, cpuAt(big.Get(), 102));
+                    extra = sim.Get();
+                    extraMove = true;
+                    mv::deferred_counts(dl0, df0, dx0);
+                    both();
+                    mv::deferred_counts(dl1, df1, dx1);
+                    simRefused = dx1 == dx0 + 1 && df1 == df0;
+                    extra = nullptr;
+                    extraMove = false;
+                }
+                std::printf(
+                    "d3d12 multiview gate focus aa deferred control: a simultaneous-access room, redrawn=%llu "
+                    "-> %s\n",
+                    static_cast<unsigned long long>(df1 - df0),
+                    simRefused ? "FAIL as it must" : "CHECK (drawn again from a decaying state)");
+                r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 102), cpuAt(stage.Get(), 2),
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);  // (the exposure back)
+                mv::set_focus_aa_for_tests(false, 0);
+                check(deferredOk && unknownRefused && simRefused && errors("deferred controls") == 0,
+                      "focus aa deferred: two lists on two threads in one call through the hooked queue, our list "
+                      "after it draws the final pass again (the focus image as before, 0 debug errors); a texture "
+                      "no barrier set and a simultaneous-access room refused");
             }
             // No debug fallback: no final pass (the image not submitted), only HDR intermediates doubled, for 31 frames
             // and with the scene drawn: the source is none, nothing composed (the periphery alone), never the debug
