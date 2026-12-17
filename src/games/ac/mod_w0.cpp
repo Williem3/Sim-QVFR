@@ -304,6 +304,7 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     jitter_session_start();
     w1_session_start();
     w2_session_start();
+    player_session_start();  // (0.9.22: what this session runs of the player's features, and why)
     if (stock_.load())
         log(printf_string("stock cost (session %u): the off test ([experiment] qvfr_off_test): QVFR refused at the start, "
                           "the game drawn as stock at %ux%u; W0 only times its eyes' scene parts and its render thread "
@@ -345,6 +346,7 @@ void W0::detach() {
     look_session_end();  // (0.9.13: the look probe's summary and gate lines, stock launches too)
     fence_session_end();  // (0.9.17: the fence measure's last read-backs and its lines, stock launches too)
     resolve_session_end();  // (0.9.18: the watch's session lines, stock launches too)
+    player_surface();       // (0.9.22: a session shorter than the verdict's frames says it here)
     gate_lines();  // (0.9.5: before W5's tally goes with W1's end)
     cost_release();
     mask_session_end();
@@ -568,6 +570,7 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
         const StallScope ss(stall_, "cars_frame_begin (learning, census, the bounds reader)");
         cars_frame_begin(context);
     }
+    player_frame_begin(context);  // (0.9.22: the scene's sample count, the verdict, the surface gate)
     {
         const StallScope ss(stall_, "look_frame_begin");
         look_frame_begin(context);

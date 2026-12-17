@@ -950,7 +950,14 @@ failed, so a later session in the same process tries again).
 
 **What stays in your mod**: finding the views, their colour and depth in your game, and where the scene is complete;
 drawing with the jitter (your projection, your way); your game's vectors, or `vectors_make`'s; every fix for your
-game's artefacts and every tuning value, in your settings.
+game's artefacts and every tuning value, in your settings. Section 11 has the upscaler's own pitfalls a mod meets: a
+game that resolves its scene two ways, a focus mask's hole in the inputs, a target still bound when you read it.
+
+**Driven by the player's switch**: the service is the player's `[dlss] on` at your `upscale_start` and live after it.
+A mod that starts it only when the launch's `[dlss] on` is 1 (reading the launch's ini, `host->ini_path`) costs nothing
+in a game played without it; one that starts it always lets the player turn it on live from the headset. Either way,
+when your game can't feed the service on a setup (its anti-aliasing off, a resolve you don't recognise), stop it with
+`upscale_stop`, say so in one log line, and draw as without it: never a picture half upscaled.
 
 **Not in this version** (each can be appended as an optional input whose default is today's behaviour): moving
 objects' own motion (object slots), half-size vectors, a bias / reactive mask, an exposure scale, a largest render size
@@ -1753,6 +1760,87 @@ Most early bugs are a wrong convention. Check each of these in your own log line
 - **Fix:** in the core (confirmed in the headset in LMU): a colour check that allows the neighbours' range, a
   colour-guided edge blend, and a still cutoff of 0.01 px. Nothing for your mod. A very low periphery makes doubling
   more likely: its vectors are coarse.
+
+### See-through geometry flashes now and then: two ways to resolve the multisampled scene
+
+- **See it:** fences, foliage or other alpha-to-coverage geometry turn pale or solid for a single frame, every few
+  seconds, in both eyes; with frame generation or an upscaler the flash is dragged or smeared into the next frames.
+- **Log:** count, per eye and frame, how the scene was resolved: a draw of the game's own, or `ResolveSubresource`.
+  The flashing frames are the ones resolved the other way.
+- **Cause:** a game may resolve its multisampled scene with its own draw in most frames (a weighted, tone-aware
+  average) and with `ResolveSubresource` (a plain average) in a few. A mod that replaces or redoes the resolve for its
+  own views (a focus view, an upscaler's input) followed only one of the two, so those frames came out different.
+- **Fix:** give both frames the same result: replay the game's own resolve (its shader and state, recorded at its last
+  draw) in the frames it used `ResolveSubresource`, and take the upscaler's input from wherever the resolved colour
+  lands in either case.
+- **Field:** what you hand `upscale_evaluate` (`colour`) and the vectors' depth; nothing in the core.
+
+### Some vehicles get the wrong motion: one axis convention assumed for every model
+
+- **See it:** with moving volumes, most vehicles are clean but some models smear or tear, as if their volume sat
+  rotated or beside them.
+- **Log:** the late probe line (`vectors: ... volumes (read back ...)`): those models' volumes are paired, but their
+  objects' texels don't move with them.
+- **Cause:** a mod built every volume in one assumed body space (y up, z forward). Models come from different tools:
+  one is z up, another y up, another scaled, and a box in the wrong axes misses the body.
+- **Fix:** never assume a convention: take each model's box from its own meshes (their vertex bounds, in that model's
+  own space), and its up and forward from those bounds and its wheels' hubs, per model.
+- **Field:** `SqvfrVectorsView::volumes` (`centre`, `axis`, `extents` in the object's own space).
+
+### Wheels spin the wrong way, or too slowly, at speed
+
+- **See it:** wheels look right when slow, but at speed they turn backwards or barely at all in generated frames.
+- **Log:** the spin you measured between two frames, against the vehicle's speed over the wheel's radius.
+- **Cause:** a wheel's turn read from two frames' matrices is known only up to whole turns, and a turn of more than
+  about half a revolution a frame reads as a smaller one the other way (aliasing).
+- **Fix:** unwrap the measured angle from the rolling direction: the vehicle's travel this frame over the wheel's radius
+  says how many whole turns (and which way) to add; above what the frame rate can show, give the wheel no volume of its
+  own (it follows its body).
+- **Field:** the wheel's world matrices you hand (`volumeMatrices` or `volumeBuffer`).
+
+### The focus area shimmers or darkens at its edge under an upscaler: the mask's hole in its inputs
+
+- **See it:** with a focus mask and DLSS or FSR on the focus views, a flicker or a dark seam just inside the rounded
+  corners or along the mask's edge.
+- **Log:** the upscaler's inputs around the mask: depth 0 and unshaded colour where the mask kept the scene from
+  drawing.
+- **Cause:** the focus mask skips pixels outside the shape by writing the nearest depth there. The upscaler reads that
+  hole as real pixels: a surface at depth 0 with an unshaded colour, and its history and vectors go wrong around it.
+- **Fix:** before the evaluation, fill the hole in the upscaler's inputs: its depth from the eye's depth at the same
+  place, its colour from the eye's colour there (or keep the margin wide enough that the upscaler never reads it).
+- **Field:** what you hand `upscale_evaluate` (`colour`, `depth`) and `vectors_make` (the depth texture).
+
+### A pass of yours reads black: the texture is still bound as a render target
+
+- **See it:** a copy, a replay or a check of yours reads all zeros from a texture the game (or you) just drew.
+- **Log:** the D3D11 debug layer says the shader resource was unbound because it is also bound for output.
+- **Cause:** D3D11 never lets one texture be a render target and a shader input at once: binding it as an input while
+  it is still an output (or as an output while it is an input) silently unbinds the other side, and the read gives
+  zeros.
+- **Fix:** unbind it from the output merger (or bind your own target) before you read it, and put the game's targets
+  back after; read the copy you made, not the live target.
+- **Field:** none: your own draws.
+
+### The HUD still smears with a UI mask: it has several shaders
+
+- **See it:** with `uiMask` handed, part of the HUD is held (yellow with `framegen_debug=1`), but some gauges or text
+  still smear.
+- **Log:** your UI mask's coverage misses whole HUD elements.
+- **Cause:** the mod recognised the HUD by one pixel shader, but the game draws its HUD with several (text, gauges,
+  icons), each reading the same UI texture or target.
+- **Fix:** recognise every shader that reads the HUD's UI texture (or draws into the HUD's target), not just the first
+  one found, and draw each into your coverage.
+- **Field:** `qvfr_ui_mask`.
+
+### Your clears are skipped now and then: the game's occlusion predicate
+
+- **See it:** a target of yours keeps old content in some frames: stale vectors, a mask from the frame before.
+- **Log:** the frames where it happens have the game's predicate set (`ID3D11DeviceContext::GetPredication`).
+- **Cause:** a game may leave an occlusion predicate set while it draws. Your own clears and draws inside its pass run
+  under that predicate and are skipped when it says so.
+- **Fix:** set the predicate off (`SetPredication(nullptr, FALSE)`) around your own clears, copies and draws, and put
+  the game's back after (the core's own services already do this for their work).
+- **Field:** none: your own draws.
 
 ## 12. When working on this as an agent
 

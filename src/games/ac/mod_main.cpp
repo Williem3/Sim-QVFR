@@ -82,6 +82,11 @@
 // 0.9.14: other cars' own motion (ac_cars, ini only; on with ac_framegen or ac_upscale; mod_cars_live_logic.h): what a car
 // is learned from late read-backs of learning pairs, each representative body or wheel draw's world matrix copied on the
 // GPU, handed to the helper as moving volumes (a box per body, a cylinder per wheel) for every view and purpose.
+//
+// 0.9.22: DLSS / FSR and frame generation are the player's features (mod_player_logic.h): the launch's [dlss] on and
+// the core's frame generation switch drive them, ac_upscale and ac_framegen are developer overrides (unset: the
+// player's; 0 never; 1 the developer path), the other cars' motion on with either; a setup either can't run on is
+// refused with the headset's notice and one line; the surface gate proves a run on shipped defaults from its log.
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -99,7 +104,9 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.20";
+constexpr const char* kVersion = "0.9.22";
+// 0.9.22: the player's own settings (settings.json), counted by the surface gate.
+constexpr const char* kPlayerKeys[] = {"ac_w3_follow"};
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -657,13 +664,20 @@ private:
         w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
         w0_.configure_fg(toggle("ac_fg_probe") == 1);  // (0.9.5: the frame generation probe, ini only, off by default)
         w0_.configure_jitter(toggle("ac_jitter_probe") == 1);  // (0.9.6: the jitter-follow probe, ini only, off)
-        {  // 0.9.8: frame generation's inputs (ini only, off by default), after W2's settings
+        // 0.9.22: the player's switches (mod_player_logic.h): frame generation when the core wants vectors (its
+        // [experiment] framegen at the launch), DLSS / FSR when the launch's [dlss] on is 1; ac_framegen and ac_upscale
+        // override them (unset: the player's, 0 never, 1 on).
+        const int fgKey = toggle("ac_framegen"), upKey = toggle("ac_upscale");
+        const bool fgWanted = sqvfr::framegen_wanted(host_);
+        const bool fgOn = acmod::player_feature_on(fgKey, fgWanted), upOn = acmod::player_feature_on(upKey, dlss_on());
+        {  // 0.9.8: frame generation's inputs, after W2's settings
             std::string box;
             const bool boxSet = sqvfr::setting(host_, "ac_fg_box", box);
             bool boxOk = true;
-            acmod::FgenSettings fs = acmod::fgen_settings(toggle("ac_framegen"), boxSet ? &box : nullptr, &boxOk);
+            acmod::FgenSettings fs = acmod::fgen_settings(fgOn ? 1 : 0, boxSet ? &box : nullptr, &boxOk);
+            fs.key = fgKey;
             fs.uiMask = toggle("ac_fg_ui_mask") != 0;  // (0.9.9: default 1; 0 turns only the UI mask off)
-            w0_.configure_fgen(fs, sqvfr::framegen_wanted(host_), sqvfr::vectors_offered(host_));
+            w0_.configure_fgen(fs, fgWanted, sqvfr::vectors_offered(host_));
             if (!boxOk)
                 log("ac framegen: ac_fg_box=" + box + " isn't six metres 0..10 (left,right,down,up,front,back): the "
                     "default box taken");
@@ -672,8 +686,8 @@ private:
         // 0.9.15: the developer keys to tell a flicker's causes apart (ini only; the defaults as before, but the focus
         // mask's hole repaired in the focus views' inputs: ac_upscale_mask_inputs 0 hands it as drawn).
         acmod::UpscaleSettings us = acmod::upscale_settings(
-            toggle("ac_upscale"), toggle("ac_upscale_selftest"), toggle("ac_upscale_jitter"),
-            toggle("ac_jitter_always"), static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_clamp", -1)),
+            upOn ? 1 : 0, toggle("ac_upscale_selftest"), toggle("ac_upscale_jitter"), toggle("ac_jitter_always"),
+            static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_clamp", -1)),
             static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_depth", -1)), toggle("ac_upscale_eyes"),
             toggle("ac_upscale_focus"), toggle("ac_upscale_ab"), toggle("ac_upscale_mask_inputs"),
             toggle("ac_upscale_measure"));
@@ -686,7 +700,9 @@ private:
                                    static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_x", -1)),
                                    static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_y", -1)));
         }
-        us.watch = toggle("ac_upscale_watch") == 1;      // (0.9.21, ini only, default 0)
+        us.key = upKey;  // (0.9.22)
+        us.player = dlss_on();
+        us.watch = toggle("ac_upscale_watch") == 1;  // (0.9.21, ini only, default 0; 0.9.22: the motion measure too)
         us.tonemap = toggle("ac_upscale_tonemap") == 1;  // (0.9.21, ini only, default 0)
         w0_.configure_upscale(us, sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
         {  // 0.9.17: the fence measure and plain QVFR's cycle (ini only, off by default; the marker's place keys shared)
@@ -706,9 +722,22 @@ private:
         w0_.configure_stall_watch(toggle("ac_stall_watch") == 1);  // (0.9.16, ini only, off by default)
         // 0.9.13 (ini only, off by default): the W4 check's control (the game's resolve replayed whatever the upscaler
         // did) and the look probe.
-        // 0.9.14: other cars' volumes (ini only): unset follows ac_framegen / ac_upscale, 0 turns only this off.
-        w0_.configure_cars(
-            acmod::cars_live_settings(toggle("ac_cars"), toggle("ac_framegen") == 1, toggle("ac_upscale") == 1));
+        // 0.9.14: other cars' volumes (ini only): unset follows frame generation / the upscaler (0.9.22: as the player's
+        // switches or their developer keys decide), 0 turns only this off.
+        w0_.configure_cars(acmod::cars_live_settings(toggle("ac_cars"), fgOn, upOn));
+        {  // 0.9.22: the surface gate's developer keys and the player's own settings set in [mod_ac]
+            std::vector<std::string> dev;
+            for (const char* key : kDeveloperKeys) {
+                std::string v;
+                if (sqvfr::setting(host_, key, v)) dev.push_back(std::string(key) + "=" + v);
+            }
+            int own = 0;
+            for (const char* key : kPlayerKeys) {
+                std::string v;
+                own += sqvfr::setting(host_, key, v) ? 1 : 0;
+            }
+            w0_.configure_surface(dev, own);
+        }
         w0_.configure_w4_check_resolve(toggle("ac_w4_check_resolve") == 1);
         w0_.configure_w4_side_whole(toggle("ac_w4_side_whole") == 1);
         w0_.configure_look(acmod::look_settings(toggle("ac_look_probe")));
@@ -753,6 +782,14 @@ private:
         if (sqvfr::setting(host_, key, v) && (v == "1" || v == "0"))
             return v == "1";
         return -1;
+    }
+    // 0.9.22: the player's DLSS switch, the launch's [dlss] on (the launcher's DLSS / FSR card, the headset menu's DLSS
+    // page; per game), read from the launch's ini as the core's upscaler service reads it.
+    bool dlss_on() const {
+        if (!host_ || host_->size < offsetof(SqvfrHost, ini_path) + sizeof(host_->ini_path) || !host_->ini_path)
+            return false;
+        const wchar_t* ini = host_->ini_path();
+        return ini && *ini && GetPrivateProfileIntW(L"dlss", L"on", 0, ini) != 0;
     }
     // The multi-view shader service, once per process, before the game uses its device again: the game's device was
     // made before the layer loaded (its device and swap chain first, then OpenVR -> OpenComposite -> OpenXR), so it is

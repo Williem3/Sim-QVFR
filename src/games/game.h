@@ -77,6 +77,10 @@ struct GameFeatures {
     // the upscaler, the focus views' mode, the presets, the FSR version, texture sharpening); the headset menu's page
     // follows from the mod's own start (upscale::page_offered). Appended 2026-12-16: false for every other game.
     bool upscalerService = false;
+    // Sim-QVFR's own frame generation ([experiment] framegen at launch, layer/framegen.h) offered for the game: the
+    // launcher's Picture card and the headset menu's section (LMU, ACE, Assetto Corsa). Before 2026-12-17 the launcher
+    // and the menu named LMU and ACE by id; this flag replaces those checks.
+    bool frameGen = false;
 };
 
 // Sim-QVFR's own DLSS inside the game's anti-aliasing chain (the SCS games: sideLoadedDlss with layerMultiView;

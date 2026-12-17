@@ -1,8 +1,9 @@
 // Assetto Corsa's mod, 0.9.11: its four views through the core's upscaler service (SqvfrHost::upscale_*), the pure parts
 // (tests/ac_dlss_test.cpp runs them alone). Built with the SDK alone.
 //
-// [mod_ac] ac_upscale (ini only, a developer's key, default 0): 1 hands the views to the service when the core offers it
-// and the player's [dlss] on=1. What the mod does, per frame:
+// 0.9.22: the player's [dlss] on at the launch hands the views to the service when the core offers it
+// (mod_player_logic.h); [mod_ac] ac_upscale is a developer override (0 never, 1 the service started whatever [dlss]
+// on says). Per frame:
 //  - the eyes' jitter from upscale_jitter (views 0, 1 at the eye's size), put into the located FOV at xrLocateViews
 //    (qvfr_jitter_views; the same for both of OpenComposite's locates of a frame): the game rebuilds its projection from
 //    it each frame (the jitter probe's run), so cbCamera's projection carries it;
@@ -35,7 +36,9 @@ namespace acmod {
 inline constexpr uint64_t kUpAbFrames = 600;
 inline constexpr int kUpAbPhases = 14;  // A..N
 struct UpscaleSettings {
-    bool on = false;        // [mod_ac] ac_upscale (ini only, default 0)
+    bool on = false;        // 0.9.22: the player's [dlss] on at the launch, or ac_upscale 1 (mod_player_logic.h)
+    int key = -1;           // 0.9.22: [mod_ac] ac_upscale (a developer override): -1 unset, 0 never, 1 on
+    bool player = false;    // 0.9.22: the launch's [dlss] on
     bool selftest = false;  // [mod_ac] ac_upscale_selftest (ini only, default 0): the steady gate's control window
     // 0.9.15, developer keys (ini only) to tell a flicker's causes apart; every default is the behaviour before them
     // but ac_upscale_mask_inputs (a fix, on).

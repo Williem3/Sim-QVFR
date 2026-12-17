@@ -455,6 +455,26 @@ void trigger() {
     for (int f = 0; f < 100; ++f) quiet = quiet || cars_should_learn(t2, 500 + f, 10.0 + f, 3, k, false, why);
     check(!quiet, "every model complete and a few uncovered draws (under 8): no learning");
     check(!cars_should_learn(t2, 700, 1000.0, 50, k, true, why), "busy: none while a learning runs");
+    // 0.9.22, the budget's other ends: alone on track (no model ever found) kCarsRetryMax retries, then none; unknown
+    // moving draws outside the first minute (a car the mod can't measure stays unknown) at most kCarsUncoveredMax.
+    CarsKnowledge alone;
+    alone.learnings = 1;
+    CarsTrigger t3;
+    t3.lastS = 0;
+    uint32_t retries = 0;
+    for (int n = 1; n <= 40; ++n) retries += cars_should_learn(t3, 200 + n, 8.5 * n, 0, alone, false, why) ? 1 : 0;
+    check(retries == kCarsRetryMax && t3.retries == kCarsRetryMax,
+          "no model ever found: a retry every 8 s, kCarsRetryMax of them, then none");
+    uint32_t unknown = 0;
+    double now = 400;
+    for (int n = 0; n < 40; ++n, now += 3) {
+        bool learnt = false;
+        for (int f = 0; f < 30 && !learnt; ++f)
+            learnt = cars_should_learn(t3, 1000 + 40 * n + f, now, 12, alone, false, why);
+        unknown += learnt ? 1 : 0;
+    }
+    check(unknown == kCarsUncoveredMax && why.find("(12 of 12 outside the first minute)") != std::string::npos,
+          ("unknown moving draws outside the burst: at most kCarsUncoveredMax learnings, then none: " + why).c_str());
 }
 
 // ---- 0.9.15: models of their own conventions ----

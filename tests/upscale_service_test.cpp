@@ -1071,18 +1071,25 @@ int SIM_QVFR_TEST_MAIN() {
               "no upscale_state answer during the start's upscaler decision; one after it");
         up::session_ended();
     }
-    // A mod whose game's mod.json lacks "features": {"upscaler": true}: one line (Assetto Corsa's own entry has none).
+    // A mod whose game's mod.json lacks "features": {"upscaler": true}: one line (X-Plane's entry has none; Assetto
+    // Corsa's declares it since its mod 0.9.22: no line for it).
     {
         SqvfrHost acHost = h;
         acHost.gameId = "ac";
-        const bool started = sqvfr::upscale_start(&acHost, rig.device.Get(), start);
+        const bool acStarted = sqvfr::upscale_start(&acHost, rig.device.Get(), start);
+        up::session_ended();
+        check(acStarted && log_count("the game ac's mod.json doesn't declare") == 0,
+              "Assetto Corsa declares the service (GameFeatures::upscalerService): no line");
+        SqvfrHost xpHost = h;
+        xpHost.gameId = "xplane";
+        const bool started = sqvfr::upscale_start(&xpHost, rig.device.Get(), start);
         up::session_ended();
         SqvfrHost again = h;
-        again.gameId = "ac";
+        again.gameId = "xplane";
         sqvfr::upscale_start(&again, rig.device.Get(), start);
         up::session_ended();
         check(started &&
-                  log_count("upscale: test-mod: the game ac's mod.json doesn't declare \"features\": {\"upscaler\": "
+                  log_count("upscale: test-mod: the game xplane's mod.json doesn't declare \"features\": {\"upscaler\": "
                             "true}: the launcher shows no DLSS card for it and its first settings copy keeps DLSS as "
                             "another game left it (declare the key)") == 1,
               "a game without the key: said once a process");

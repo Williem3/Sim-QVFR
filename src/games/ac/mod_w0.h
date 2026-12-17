@@ -102,6 +102,7 @@
 #include "mod_fgen_draw.h"
 #include "mod_fgen_logic.h"
 #include "mod_jitter_logic.h"
+#include "mod_player_logic.h"
 #include "mod_upscale_logic.h"
 #include "mod_cars_live_logic.h"
 #include "mod_upscale_measure.h"
@@ -279,6 +280,13 @@ public:
     void configure_upscale(const UpscaleSettings& s, bool offered, bool vectors);
     // The hooks take draw_call_after for it (the launch's settings).
     bool upscale_wanted() const { return upWanted_; }
+
+    // ---- 0.9.22: the player's features (mod_player.cpp, mod_player_logic.h) ----
+    // The developer keys [mod_ac] sets ("key=value") and how many of the player's own settings it sets: the surface gate.
+    void configure_surface(const std::vector<std::string>& devKeys, int settings) {
+        surface_.devKeys = devKeys;
+        surface_.settings = settings;
+    }
 
     // ---- 0.9.13: the look probe (mod_look.cpp, mod_look_logic.h; ac_look_probe, ini only, off by default) ----
     void configure_look(const LookSettings& s) { lookSettings_ = s; }
@@ -1610,7 +1618,26 @@ private:
     int64_t upUmLastQpc_[2] = {};  // 0.9.16: the last measure read per view, and its phase
     int upUmLastPhase_[2] = {-1, -1};
     bool upBypass_ = false;  // 0.9.16, phase N: this frame the mod's upscale path isn't entered (as ac_upscale=0)
-    bool up_on() const { return upStarted_ && !upBypass_; }
+    // 0.9.22: the scene seen and its sample count taken (the service starts at the session's first frame, before it)
+    bool upSceneOk_ = false;
+    bool up_on() const { return upStarted_ && upSceneOk_ && !upBypass_; }
+    // ---- 0.9.22: the player's features (mod_player.cpp) ----
+    void player_session_start();
+    void player_frame_begin(ID3D11DeviceContext* context);  // the scene check, the verdict, the surface gate
+    void player_notice(const PlayerNotice& n);
+    void player_surface();  // the surface gate line and its control (once a session)
+    void up_refuse(ID3D11DeviceContext* context, UpRefusal r, const std::string& why);
+    void fg_refuse(FgRefusal r, const std::string& why);
+    void player_cars_check();  // the cars' learning stopped once neither feature runs
+    UpRefusal upRefusal_ = UpRefusal::None;
+    FgRefusal fgRefusal_ = FgRefusal::None;
+    UpWatchdog upWd_;
+    bool upAllOff_ = false;         // every view off (the player's switch off live): the path not entered
+    bool playerSceneSeen_ = false;  // the scene's sample count judged this session
+    bool playerVerdict_ = false;    // the verdict taken this session
+    bool surfaceSaid_ = false;
+    uint64_t fgenMadeFrames_ = 0;  // frames with an eye's frame generation vectors made
+    SurfaceGate surface_;
     W4Img upMixed_;  // 0.9.16: the mixed-sample map over the depth copy (the measure's see-through tiles)
     uint64_t upMixedFrame_ = UINT64_MAX;
     bool upMixedSaid_ = false;

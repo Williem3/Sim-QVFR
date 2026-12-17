@@ -270,12 +270,19 @@ struct Game {
     int frames = 0;
     uint64_t stateWrong = 0, resolves = 0;
     bool hwResolve = false;  // 0.9.19: the scene resolved by ResolveSubresource this frame (no resolve draw)
+    // 0.9.22 (the player's path, ac_player_warp_test): the scene's MSAA count; the resolve target made typeless (its
+    // views typed: not evaluable in place); the resolve drawn straight into the 8-bit target (no float resolve: what the
+    // mod can't recognise); cbCamera a buffer of another size (the mod's cameras unreadable).
+    UINT samples = 4;
+    bool typelessResolve = false, resolveTo8 = false;
+    ID3D11Buffer* cameraOverride = nullptr;
     bool make() {
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        bool ok = g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 4, rs, scene) &&
-                  g->texture(W, H, DXGI_FORMAT_R32_TYPELESS, 4, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE,
-                             depth) &&
-                  g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, resolve) &&
+        bool ok = g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, samples, rs, scene) &&
+                  g->texture(W, H, DXGI_FORMAT_R32_TYPELESS, samples,
+                             D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, depth) &&
+                  g->texture(W, H, typelessResolve ? DXGI_FORMAT_R16G16B16A16_TYPELESS : DXGI_FORMAT_R16G16B16A16_FLOAT,
+                             1, rs, resolve) &&
                   g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, tone) &&
                   g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[0]) &&
                   g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[1]) &&
@@ -303,11 +310,18 @@ struct Game {
         dd.Format = DXGI_FORMAT_D32_FLOAT;
         dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
         ID3D11Device* d = g->d;
+        D3D11_RENDER_TARGET_VIEW_DESC rrd = {};
+        rrd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        rrd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        D3D11_SHADER_RESOURCE_VIEW_DESC rsd = {};
+        rsd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        rsd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        rsd.Texture2D.MipLevels = 1;
         return ok && SUCCEEDED(d->CreateRenderTargetView(scene.Get(), nullptr, &sceneRtv)) &&
                SUCCEEDED(d->CreateDepthStencilView(depth.Get(), &dd, &dsv)) &&
                SUCCEEDED(d->CreateShaderResourceView(scene.Get(), nullptr, &sceneSrv)) &&
-               SUCCEEDED(d->CreateRenderTargetView(resolve.Get(), nullptr, &resolveRtv)) &&
-               SUCCEEDED(d->CreateShaderResourceView(resolve.Get(), nullptr, &resolveSrv)) &&
+               SUCCEEDED(d->CreateRenderTargetView(resolve.Get(), typelessResolve ? &rrd : nullptr, &resolveRtv)) &&
+               SUCCEEDED(d->CreateShaderResourceView(resolve.Get(), typelessResolve ? &rsd : nullptr, &resolveSrv)) &&
                SUCCEEDED(d->CreateRenderTargetView(tone.Get(), nullptr, &toneRtv)) &&
                SUCCEEDED(d->CreateShaderResourceView(tone.Get(), nullptr, &toneSrv)) &&
                SUCCEEDED(d->CreateRenderTargetView(finalTex[0].Get(), nullptr, &finalRtv[0])) &&
@@ -326,17 +340,18 @@ struct Game {
             const float pos[3] = {head[0] + (eye ? kIpd / 2 : -kIpd / 2), head[1], head[2]};
             float cam[80];
             camera_for(located[eye], pos, static_cast<float>(W), static_cast<float>(H), cam);
+            ID3D11Buffer* camera = cameraOverride ? cameraOverride : g->camera.Get();
             D3D11_MAPPED_SUBRESOURCE m = {};
-            if (SUCCEEDED(c->Map(g->camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            if (SUCCEEDED(c->Map(camera, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
                 std::memcpy(m.pData, cam, sizeof(cam));
-                c->Unmap(g->camera.Get(), 0);
+                c->Unmap(camera, 0);
             }
             ID3D11RenderTargetView* r = sceneRtv.Get();
             c->OMSetRenderTargets(1, &r, dsv.Get());
             viewport();
             c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
             c->ClearRenderTargetView(sceneRtv.Get(), black);
-            ID3D11Buffer* cbs[2] = {g->camera.Get(), g->obj.Get()};
+            ID3D11Buffer* cbs[2] = {camera, g->obj.Get()};
             c->VSSetConstantBuffers(0, 2, cbs);
             c->PSSetConstantBuffers(0, 2, cbs);
             c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -349,7 +364,7 @@ struct Game {
             }
             ID3D11ShaderResourceView* s = sceneSrv.Get();
             if (hwResolve) c->ResolveSubresource(resolve.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            r = resolveRtv.Get();
+            r = resolveTo8 ? toneRtv.Get() : resolveRtv.Get();
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
             c->VSSetShader(g->fullVs.Get(), nullptr, 0);
@@ -403,14 +418,16 @@ struct Game {
             }
             ID3D11SamplerState* smp = g->pointClamp.Get();
             c->PSSetSamplers(0, 1, &smp);
-            r = toneRtv.Get();  // the tone pass (into 8 bits)
-            c->OMSetRenderTargets(1, &r, nullptr);
-            viewport();
-            c->VSSetShader(g->toneVs.Get(), nullptr, 0);
-            c->PSSetShader(g->tonePs.Get(), nullptr, 0);
-            c->PSSetShaderResources(0, 1, &latest);
-            c->Draw(3, 0);
-            c->PSSetShaderResources(0, 2, none);
+            if (!resolveTo8) {
+                r = toneRtv.Get();  // the tone pass (into 8 bits)
+                c->OMSetRenderTargets(1, &r, nullptr);
+                viewport();
+                c->VSSetShader(g->toneVs.Get(), nullptr, 0);
+                c->PSSetShader(g->tonePs.Get(), nullptr, 0);
+                c->PSSetShaderResources(0, 1, &latest);
+                c->Draw(3, 0);
+                c->PSSetShaderResources(0, 2, none);
+            }
             r = finalRtv[eye].Get();  // the final (into the eye's final)
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
@@ -561,7 +578,16 @@ simqvfr::DlssSettings settings(bool on, int focusScale) {
 
 }  // namespace
 
+// 0.9.22: the player's features (ac_player_warp_test) and the mod on an older core (ac_old_core_warp_test), on this
+// file's game.
+#if defined(SQVFR_AC_PLAYER) || defined(SQVFR_AC_OLD_CORE)
+#include "ac_player_warp.inl"
+#endif
+
 int SIM_QVFR_TEST_MAIN() {
+#if defined(SQVFR_AC_PLAYER) || defined(SQVFR_AC_OLD_CORE)
+    return player_tests();
+#else
     const std::wstring ini = temp_path(L"simqvfr-ac-dlss-warp-test.ini");
     DeleteFileW(ini.c_str());
     for (const auto& kv : std::vector<std::pair<const wchar_t*, const wchar_t*>>{{L"ac_w2", L"1"},
@@ -1381,4 +1407,5 @@ int SIM_QVFR_TEST_MAIN() {
     up::testing::use_fake(nullptr);
     DeleteFileW(ini.c_str());
     return test_result();
+#endif
 }

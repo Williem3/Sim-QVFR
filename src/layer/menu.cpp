@@ -345,10 +345,9 @@ void menu_open(int64_t now) {
             dl.sharpeningAtLaunch = experiment.textureSharpeningAtLaunch;
             menu_dlss_flags(menu.model.launch, features, dl);
         }
-        // Sim-QVFR's own frame generation (layer/framegen.h: LMU, ACE): its section on the Perf. Enhancers page while a
-        // launch with it on runs, and the refresh to show the kick-in as fps.
-        menu.model.launch.ownFg = experiment.framegen && game && game->info() &&
-                                  (std::strcmp(game->info()->id, "lmu") == 0 || std::strcmp(game->info()->id, "ace") == 0);
+        // Sim-QVFR's own frame generation (layer/framegen.h; GameFeatures::frameGen: LMU, ACE, Assetto Corsa): its section
+        // on the Perf. Enhancers page while a launch with it on runs, and the refresh to show the kick-in as fps.
+        menu.model.launch.ownFg = experiment.framegen && game && game->info() && game->info()->features.frameGen;
         menu.model.launch.refreshHz = framegen_refresh_hz();
         {  // why it waits (the SCS games: the game's TAA missing), in the player's language
             const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;

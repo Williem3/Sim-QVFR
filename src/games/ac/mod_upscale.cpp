@@ -99,7 +99,9 @@ void W0::configure_upscale(const UpscaleSettings& s, bool offered, bool vectors)
 }
 
 std::string W0::up_off_why() const {
-    if (!upSettings_.on) return "ac_upscale 0 (ini only, off by default)";
+    if (!upSettings_.on)
+        return upSettings_.key == 0 ? "ac_upscale 0 (a developer key: never)"
+                                    : "the player's [dlss] on=0 at the race's start (off by default)";
     if (stock_.load()) return "the off test: QVFR off this launch";
     if (!upOffered_)
         return "this core has no upscaler service (SqvfrHost::upscale_*): a Sim-QVFR older than 2026-12-16";
@@ -166,23 +168,31 @@ void W0::up_session_start() {
     upUmLastQpc_[0] = upUmLastQpc_[1] = 0;
     upUmLastPhase_[0] = upUmLastPhase_[1] = -1;
     upBypass_ = false;
+    upSceneOk_ = upAllOff_ = false;  // (0.9.22)
+    upRefusal_ = UpRefusal::None;
+    upWd_ = UpWatchdog();
     upMixedFrame_ = UINT64_MAX;
     upMixedSaid_ = upMarkSaid_ = false;
     upMeasure_.restart();
     if (!upLive_) {
-        if (upSettings_.on)
+        if (upSettings_.on) {
+            // (0.9.22: a core without the service is an older Sim-QVFR: no DLSS card or page there, so no notice)
+            if (!upOffered_) upRefusal_ = UpRefusal::NoService;
             up_log(printf_string("ac upscale: off (session %u): %s; the views drawn as today", sessions_,
                                  up_off_why().c_str()));
+        }
         return;
     }
     up_log(printf_string(
-        "ac upscale: on (ac_upscale 1, session %u): the four views handed to the core's upscaler service once the "
-        "eyes' scene is seen (MSAA wanted): the eyes' resolved scene (DLAA), the focus views' colour at each eye's "
+        "ac upscale: on (%s, session %u): the service started at the session's first frame, the four views handed to "
+        "it once the eyes' scene is seen (MSAA 2x, 4x or 8x): the eyes' resolved scene (DLAA), the focus views' colour "
+        "at each eye's "
         "resolve every frame (the game's resolve replayed over the room, else the mod's box resolve; DLAA, or super "
         "resolution drawn smaller), read by W4's replay and W3's transfer alike; jitter through the located FOV, "
         "vectors by the helper (UPSCALER, head box "
         "%s, the head's motion left in); mip bias not applied (the mod hooks no sampler state)%s",
-        sessions_, fgen_box_text(fgenSettings_.box).c_str(),
+        upSettings_.key == 1 ? "ac_upscale 1" : "the player's [dlss] on=1", sessions_,
+        fgen_box_text(fgenSettings_.box).c_str(),
         upSettings_.selftest
             ? printf_string("; ac_upscale_selftest 1: the jitter handed to the service negated over %llu frames, once, "
                             "from the first still moment after session frame %llu (a steady pair with %llu still "
@@ -547,43 +557,53 @@ void W0::up_frame_begin(ID3D11DeviceContext* context) {
     up_watch_frame();    // (0.9.21: the frame before's take queued, its order complete)
     up_measure_read(context, false);
     if (!quiet_) up_read(context);
-    if (!upStarted_ && !upTried_ && sceneWide_.known && depthWide_.known) {
+    // 0.9.22: the service started at the session's first frame, so the headset's DLSS page is there from the race's
+    // start; nothing is handed to it until the scene is seen and its sample count taken (up_on: upSceneOk_).
+    if (!upStarted_ && !upTried_) {
         upTried_ = true;
-        const auto off = [&](const std::string& why) {
-            upOff_ = why;
-            up_log(printf_string("ac upscale: off (session %u, frame %llu): %s; the views drawn as today", sessions_,
-                                 static_cast<unsigned long long>(current_), why.c_str()));
-        };
-        if (!sceneWide_.widened || !depthWide_.widened)
-            off("the eye's scene targets aren't widened (W0 doesn't run this session)");
-        else if (sceneWide_.samples < 2)
-            off(
-                printf_string("the eye's scene colour isn't multisampled (x%u: MSAA off in the game's settings; the "
-                              "single-sample path is a later step)",
-                              sceneWide_.samples));
-        else {
-            SqvfrUpscaleStart s = sqvfr::sized<SqvfrUpscaleStart>();
-            s.api = 0;
-            s.views = 0xF;
-            // (0.9.21, the tone-map trial: colour in 0..1, so the upscaler applies no exposure of its own)
-            s.colourRange = upSettings_.tonemap ? SQVFR_UPSCALE_COLOUR_LDR : SQVFR_UPSCALE_COLOUR_HDR;
-            if (!sqvfr::upscale_start(host_, device_, s))
-                off("the core's upscale_start answered 0 (its 'upscale: ac: not started' line says why)");
-            else {
-                upStarted_ = true;
-                upJitterLive_.store(true);
-                up_log(printf_string(
-                    "ac upscale: started (session %u, frame %llu): views 0-3, colour %s, the scene x%u multisampled, "
-                    "the eye %ux%u",
-                    sessions_, static_cast<unsigned long long>(current_),
-                    upSettings_.tonemap ? "0..1 (the tone-map trial, ac_upscale_tonemap 1: no HDR flag, no auto "
-                                          "exposure)"
-                                        : "HDR (the scene before the game's tone mapping)",
-                    sceneWide_.samples, offeredW_.load(), offeredH_.load()));
-            }
+        SqvfrUpscaleStart s = sqvfr::sized<SqvfrUpscaleStart>();
+        s.api = 0;
+        s.views = 0xF;
+        // (0.9.21, the tone-map trial: colour in 0..1, so the upscaler applies no exposure of its own)
+        s.colourRange = upSettings_.tonemap ? SQVFR_UPSCALE_COLOUR_LDR : SQVFR_UPSCALE_COLOUR_HDR;
+        if (!sqvfr::upscale_start(host_, device_, s)) {
+            up_refuse(context, UpRefusal::Service,
+                      "the core's upscale_start answered 0 (its 'upscale: ac: not started' line says why: NVIDIA DLSS "
+                      "and AMD FSR can't run here)");
+            return;
         }
+        upStarted_ = true;
+        upJitterLive_.store(true);
+        up_log(printf_string(
+            "ac upscale: started (session %u, frame %llu): views 0-3, colour %s, the eye %ux%u; the views handed over "
+            "once the scene is seen",
+            sessions_, static_cast<unsigned long long>(current_),
+            upSettings_.tonemap ? "0..1 (the tone-map trial, ac_upscale_tonemap 1: no HDR flag, no auto exposure)"
+                                : "HDR (the scene before the game's tone mapping)",
+            offeredW_.load(), offeredH_.load()));
     }
     if (!upStarted_) return;
+    if (!upSceneOk_ && sceneWide_.known && depthWide_.known) {
+        if (!sceneWide_.widened || !depthWide_.widened) {
+            up_refuse(context, UpRefusal::NotWidened,
+                      "the eye's scene targets aren't widened (W0 doesn't run this session: Sim-QVFR's own notice "
+                      "says so)");
+            return;
+        }
+        if (!msaa_supported(sceneWide_.samples)) {
+            up_refuse(
+                context, UpRefusal::Msaa,
+                printf_string("the eye's scene colour is x%u multisampled: MSAA off in the game's video settings, "
+                              "or a count the mod doesn't take (2x, 4x and 8x)",
+                              sceneWide_.samples));
+            return;
+        }
+        upSceneOk_ = true;
+        up_log(
+            printf_string("ac upscale: the scene seen (session %u, frame %llu): x%u multisampled (2x, 4x and 8x "
+                          "taken: every sample read by its count), its views handed to the service from now on",
+                          sessions_, static_cast<unsigned long long>(current_), sceneWide_.samples));
+    }
     for (int v = 0; v < 4; ++v) {
         UpView& u = upView_[v];
         SqvfrUpscaleState st = sqvfr::sized<SqvfrUpscaleState>();
@@ -604,12 +624,24 @@ void W0::up_frame_begin(ID3D11DeviceContext* context) {
         }
         if (v >= 2 && st.on) upModes_.add(st.upscaler, st.renderScale);
     }
+    // 0.9.22: every view off (the player's switch off live, the headset's DLSS page): the mod's path not entered this
+    // frame, as without the upscaler (no copies, depth variants or vectors of its own).
+    const bool allOff = !upView_[0].st.on && !upView_[1].st.on && !upView_[2].st.on && !upView_[3].st.on;
+    if (allOff != upAllOff_) {
+        upAllOff_ = allOff;
+        up_log(printf_string("ac upscale: player switch (session %u, frame %llu): %s", sessions_,
+                             static_cast<unsigned long long>(current_),
+                             allOff ? "every view off (the player's [dlss] on=0, live): the mod's upscale path not "
+                                      "entered until one is on again"
+                                    : "a view on: the mod's upscale path entered"));
+    }
+    if (allOff) upBypass_ = true;
     // A focus view drawn smaller whenever the service asks it (0.9.12: W4's replay and W3's transfer both read the
     // focus colour upscaled at the eye's resolve, or stretched where it wasn't).
     for (int e = 0; e < 2; ++e) {
         const int v = w2ViewOfEye_[e];
         const SqvfrUpscaleState& st = upView_[2 + (v & 1)].st;
-        upFocusScale_[e] = !upBypass_ && st.on && st.renderScale > 0 && st.renderScale < 1 ? st.renderScale : 1.0;
+        upFocusScale_[e] = up_on() && st.on && st.renderScale > 0 && st.renderScale < 1 ? st.renderScale : 1.0;
     }
     if (settings_.checks && !quiet_ && current_ % kUpCheckEvery == 0 && upTimings_.size() < 4) {
         UpTiming t;
@@ -651,6 +683,7 @@ void W0::up_eye_start(int e) {
     u.rw = u.ow = W;
     u.rh = u.oh = H;
     u.frame = current_;
+    if (u.st.on) ++upWd_.eyeScenes;  // (0.9.22: the watch until the first evaluation)
     UpView& f = upView_[2 + v];
     f.rw = static_cast<uint32_t>(g.fv.w);
     f.rh = static_cast<uint32_t>(g.fv.h);
@@ -738,6 +771,7 @@ void W0::up_scene_end(ID3D11DeviceContext* context, int e) {
 // 0.9.20: one point of eye e's focus view a frame: its vector and its eye's at the same place copied (one texel each)
 // into a staging texture, with the box now and the frame before's; up_motion_read judges them (up_motion_sample).
 void W0::up_motion_take(ID3D11DeviceContext* context, int e) {
+    if (!upSettings_.watch) return;  // (0.9.22: a diagnostic, with ac_upscale_watch only: free in a player's frame)
     const W2Eye& g = w2Frame_[e];
     const int v = g.view & 1;
     UpMotionPrev& prev = upMotionPrev_[e];
@@ -899,7 +933,7 @@ void W0::up_post_draw(ID3D11DeviceContext* context) {
     }
     if (target && readsScene) {
         upEyeFrame_[e] = current_;
-        if (!upBypass_) {
+        if (up_on()) {
             up_eye_evaluate(context, e, res, rd.Format,
                             "after the game's resolve draw (the post's draw reading the eye's "
                             "multisampled scene colour), before the post's next draw");
@@ -915,7 +949,7 @@ void W0::up_hw_resolve(ID3D11DeviceContext* context, int e) {
     if (!upStarted_ || e < 0 || e > 1 || upEyeFrame_[e] == current_ || upHwFrame_[e] != current_ || !upHwTarget_[e])
         return;
     upEyeFrame_[e] = current_;
-    if (!upBypass_) {
+    if (up_on()) {
         up_eye_evaluate(context, e, static_cast<ID3D11Resource*>(upHwTarget_[e]), upHwFormat_[e],
                         "after the game's ResolveSubresource of the eye's scene colour, at its post's first draw");
         up_focus_frame(context, e);
@@ -982,6 +1016,7 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
     upEyeColour_[e] = nullptr;
     if (!u.st.on || u.frame != current_) return;
     ++upT_[v].asked;
+    ++upWd_.resolves;  // (0.9.22)
     ++upIn_.frames;
     const uint32_t W = offeredW_.load(), H = offeredH_.load();
     ID3D11Texture2D* tex = nullptr;
@@ -1017,7 +1052,20 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
             vectorsOk ? "made this frame" : "NOT made this frame", fgenTerms_[0], fgenTerms_[1], u.j[0], u.j[1],
             colourOk && depthOk && vectorsOk ? "" : ": not evaluated, the eye shown as drawn"));
     }
-    if (!colourOk || !depthOk || !vectorsOk) return;
+    // 0.9.22: on the player's path the eye is evaluated in place only (the copy path, ac_upscale 1's, was never run in
+    // the headset): any other colour counts for the refusal at the verdict and is shown as drawn.
+    const bool takeable = colourOk && (inPlace || upSettings_.key == 1);
+    if (!takeable) {
+        ++upWd_.colourBad;
+        upWd_.colourWhy = printf_string("the eye's colour %ux%u format %u x%u bind 0x%x%s", td.Width, td.Height,
+                                        static_cast<unsigned>(td.Format), td.SampleDesc.Count, td.BindFlags,
+                                        colourOk ? ", not evaluable in place" : "");
+        return;
+    }
+    if (!depthOk || !vectorsOk) {
+        ++upWd_.inputsMissing;
+        return;
+    }
     const PredicateOff np(context);  // (0.9.14: the copies in and out never skipped by the game's predicate)
     if (!upRectsSaid_[v]) {          // 0.9.15: the rectangles handed, once a session per view
         upRectsSaid_[v] = true;
@@ -1205,6 +1253,7 @@ void W0::up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* ta
         upEyeChkFrame_[e] = current_;
     }
     UpEvalTally& t = upT_[v];
+    ++(ok ? upWd_.evals : upWd_.serviceZero);  // (0.9.22)
     if (ok) {
         ++t.evals;
         t.dlss += u.st.upscaler == SQVFR_UPSCALE_DLSS;

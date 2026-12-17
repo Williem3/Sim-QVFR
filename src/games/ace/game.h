@@ -22,7 +22,7 @@ inline constexpr simqvfr::games::GameInfo kGame = {
         // Periphery texture match (replay_eye_live.cpp: the eyes' pass constants with a mip bias).
         // Quad views offered (0.10 renders them itself when the runtime has XR_VARJO_quad_views; layer/offered_quad.cpp).
     {true, true, true, false, false, false, true, false, false, false, true, false, false, true, true, false, false,
-     true},  // ..., the showcase, no regulator, no MVR switch, quad views offered
+     true, false, false, true},  // ..., the showcase, no regulator, no MVR switch, quad views offered, frame generation
     kBuilds, std::size(kBuilds),
     false,    // earlyLoad
     nullptr,  // crashReports

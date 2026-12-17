@@ -595,7 +595,7 @@ set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src
   src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp
   src/games/ac/mod_fg_probe.cpp src/games/ac/mod_jitter.cpp src/games/ac/mod_fgen.cpp src/games/ac/mod_upscale.cpp
   src/games/ac/mod_cars.cpp src/games/ac/mod_cars_live.cpp src/games/ac/mod_look.cpp
-  src/games/ac/mod_resolve_fix.cpp src/games/ac/mod_upscale_watch.cpp)
+  src/games/ac/mod_resolve_fix.cpp src/games/ac/mod_upscale_watch.cpp src/games/ac/mod_player.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1482,6 +1482,21 @@ add_dependencies(ac_dlss_warp_test sim_qvfr_ac)
 target_include_directories(ac_dlss_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_dlss_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_dlss_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Mod 0.9.22, DLSS / FSR and frame generation as the player's features (tests/ac_player_warp.inl, on that file's game):
+# an empty [mod_ac] with the player's switches on, both together in ordinary and ResolveSubresource frames, each switched
+# off live, the surface gate and its CHECK, the player's DLSS off, MSAA 2x and 8x, every refusal with its line and
+# notice and its control. ac_old_core_warp_test: the mod on Sim-QVFR 2.0.4's host table (plain QVFR, neither feature).
+foreach(_pl ac_player_warp_test ac_old_core_warp_test)
+  sim_qvfr_test(${_pl} tests/ac_dlss_warp_test.cpp)
+  target_compile_definitions(${_pl} PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  add_dependencies(${_pl} sim_qvfr_ac)
+  target_include_directories(${_pl} PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+  target_compile_options(${_pl} PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(${_pl} PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+endforeach()
+target_compile_definitions(ac_player_warp_test PRIVATE SQVFR_AC_PLAYER=1)
+target_compile_definitions(ac_old_core_warp_test PRIVATE SQVFR_AC_OLD_CORE=1)
 # Mod 0.9.14, other cars' volumes, the pure parts (tests/ac_cars_test.cpp): learning from fake read-backs (cars of one
 # model in a line, a second model, far one-matrix cars, the player's car; wheels, radius from speed over spin, the box from
 # the hubs), contiguity and its verdict, the frame's volumes, when to learn, the fg-objects gate; 0.9.15: models of their
@@ -1555,6 +1570,12 @@ target_compile_options(ac_look_test PRIVATE /W4 /permissive- /utf-8)
 # against the jitter handed to the service, the vectors' postProjection, sizes, reset and switch rules, the gates with
 # their controls; the UI mask's HUD shaders; the cars census.
 sim_qvfr_test(ac_dlss_test tests/ac_dlss_test.cpp)
+# Mod 0.9.22, the player's features' pure parts (tests/ac_player_test.cpp, src/games/ac/mod_player_logic.h): the
+# developer keys over the player's switches, the sample counts taken, the upscaler's verdicts, each refusal's notice, the
+# surface gate with its control.
+sim_qvfr_test(ac_player_test tests/ac_player_test.cpp)
+target_include_directories(ac_player_test PRIVATE src src/mod_api)
+target_compile_options(ac_player_test PRIVATE /W4 /permissive- /utf-8)
 target_include_directories(ac_dlss_test PRIVATE src src/mod_api)
 target_compile_options(ac_dlss_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ac_jitter_test tests/ac_jitter_test.cpp)
@@ -2243,7 +2264,7 @@ set(SIM_QVFR_GPU_TESTS
   # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
   ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test ac_off_skip_warp_test ac_look_off_warp_test
   ac_framegen_test ac_framegen_warp_test ac_framegen_off_warp_test ac_dlss_warp_test ac_cars_warp_test
-  ac_resolve_test upscale_service_test ac_upscale_tonemap_warp_test)
+  ac_resolve_test upscale_service_test ac_upscale_tonemap_warp_test ac_player_warp_test ac_old_core_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)
@@ -2251,6 +2272,9 @@ foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
 endforeach()
 # ACC's settings variants run ten WARP frames' worth of processes one after another (about a minute alone).
 set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
+# Assetto Corsa's player features: 15 sessions, eight of them past the verdict's 600 scene frames (about two minutes
+# alone).
+set_tests_properties(ac_player_warp_test PROPERTIES TIMEOUT 900)
 add_test(NAME mod_api_shim_test COMMAND mod_api_shim_test)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)

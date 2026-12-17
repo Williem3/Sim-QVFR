@@ -455,9 +455,10 @@ Card composer_card() {
     return c;
 }
 
-// Sim-QVFR's frame generation (LMU and ACE, layer/framegen.h), on the Picture tab (picture.cpp, after the upscaler's
-// cards): on (the next launch), Automatic or Fixed 2x and Automatic's two settings (live; the headset menu's Game page
-// has them too). The things that keep it off said, as the layer's FramegenBlock has them.
+// Sim-QVFR's frame generation (GameFeatures::frameGen: LMU, ACE, Assetto Corsa; layer/framegen.h), on the Picture tab
+// (picture.cpp, after the upscaler's cards): on (the next launch), Automatic or Fixed 2x and Automatic's two settings
+// (live; the headset menu's Game page has them too). The things that keep it off said, as the layer's FramegenBlock
+// has them.
 Card own_fg_card() {
     // No card tag: its switch applies at the next game start, Automatic and its sliders at once; each row says its own,
     // so the card never says "Changes now" over a row that says "Next game start".
@@ -498,10 +499,15 @@ Card own_fg_card() {
         else if (lmu_game_shown())
             b.note(tr(L"Le Mans Ultimate on Sim-QVFR’s own composition (not native quad views). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
-        else  // ACE: its D3D12 replay composition
+        else if (games::wide_id(games::launcher_game()) == L"ace")  // its D3D12 replay composition
             b.note(tr(L"Assetto Corsa EVO on Sim-QVFR’s replay composition, with DLSS on in the game (its motion vectors "
                       L"make the frames between). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
+        else  // Assetto Corsa: its mod's vectors (the game's camera and the other cars' learned motion)
+            b.note(
+                tr(L"Assetto Corsa with anti-aliasing (MSAA) on in the game. Other cars can smear for the first "
+                   L"seconds of a race, until Sim-QVFR has learned them. Don’t use another frame generation "
+                   L"(VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
     };
     c.reset = [](Settings& s) {
         s.ownFg = Settings{}.ownFg;

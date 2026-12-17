@@ -101,8 +101,51 @@ std::vector<ProfileKey> first_game_copy(std::vector<ProfileKey> keys, const std:
                 }
             if (!found) keys.push_back({L"dlss", L"on", L"0"});
         }
+        // Such a game with Sim-QVFR's frame generation too (Assetto Corsa) starts with that off as well. LMU's and ACE's
+        // first copies keep the settings in use, as before.
+        if (all[i]->features.upscalerService && all[i]->features.frameGen) {
+            bool found = false;
+            for (ProfileKey& k : keys)
+                if (_wcsicmp(k.section.c_str(), L"experiment") == 0 && _wcsicmp(k.key.c_str(), L"framegen") == 0) {
+                    k.value = L"0";
+                    found = true;
+                }
+            if (!found) keys.push_back({L"experiment", L"framegen", L"0"});
+        }
     }
     return keys;
+}
+
+namespace {
+
+// A game whose DLSS and frame generation switches became its own in a release (Assetto Corsa's in its mod 0.9.22): its
+// copy was made from another game's settings before (seed_game_settings), so either switch may hold that game's choice.
+// Both are put off in its copy once, and in the ini when it is the game in use; [launcher] <marker> says it was done,
+// so the player's own choice after it is kept.
+struct NewSwitches {
+    const wchar_t* game;
+    const wchar_t* marker;
+};
+constexpr NewSwitches kNewSwitches[] = {{L"ac", L"switches_reset_ac"}};
+
+}  // namespace
+
+int reset_new_switches(const std::wstring& ini) {
+    int reset = 0;
+    for (const NewSwitches& n : kNewSwitches) {
+        if (ini_value(ini, L"launcher", n.marker) == L"1") continue;
+        const std::wstring copy = game_settings_file(ini, n.game);
+        std::vector<std::wstring> files;
+        if (GetFileAttributesW(copy.c_str()) != INVALID_FILE_ATTRIBUTES) files.push_back(copy);
+        if (_wcsicmp(launcher_game_id(ini.c_str()).c_str(), n.game) == 0) files.push_back(ini);
+        for (const std::wstring& f : files) {
+            WritePrivateProfileStringW(L"dlss", L"on", L"0", f.c_str());
+            WritePrivateProfileStringW(L"experiment", L"framegen", L"0", f.c_str());
+        }
+        WritePrivateProfileStringW(L"launcher", n.marker, L"1", ini.c_str());
+        ++reset;
+    }
+    return reset;
 }
 
 bool store_game_settings(const std::wstring& ini, const std::wstring& gameId) {

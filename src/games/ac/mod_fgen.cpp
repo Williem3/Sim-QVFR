@@ -81,7 +81,8 @@ void W0::configure_fgen(const FgenSettings& s, bool wanted, bool offered) {
 
 std::string W0::fgen_off_why() const {
     if (!fgenSettings_.on)
-        return "ac_framegen 0 (ini only, off by default)";
+        return fgenSettings_.key == 0 ? "ac_framegen 0 (a developer key: never)"
+                                      : "the player's frame generation off ([experiment] framegen 0 at the launch)";
     if (stock_.load())
         return "the off test: QVFR off this launch";
     if (!fgenWanted_)
@@ -140,17 +141,22 @@ void W0::fgen_session_start() {
     fgenCamBeforeFrame_ = UINT64_MAX;
     fgenNoCameraSaid_ = fgenMadeSaid_ = fgenRefusedSaid_ = fgenNoDepthSaid_ = fgenReadFailSaid_ = false;
     fgen_ui_session_start();
+    fgRefusal_ = FgRefusal::None;  // (0.9.22)
+    fgenMadeFrames_ = 0;
     if (!fgenLive_) {
+        // (0.9.22: a core without the vector helper is an older Sim-QVFR: no Frame generation card there, no notice)
+        if (fgenSettings_.on && fgenWanted_ && !fgenOffered_) fgRefusal_ = FgRefusal::NoHelper;
         if (fgenSettings_.on || fgenWanted_)
             fgen_log(printf_string("ac framegen: off (session %u): %s", sessions_, fgen_off_why().c_str()));
         return;
     }
     fgen_log(printf_string(
-        "ac framegen: on (ac_framegen 1): vectors through the core's helper (cameras on the GPU, "
+        "ac framegen: on (%s): vectors through the core's helper (cameras on the GPU, "
         "cbCamera view +0 projection +64, column-major, forward -1: the census's, confirmed or replaced "
         "by the first read-back's own line), depth sample 0 of the eye's multisampled depth copied by "
         "the mod for each view (the eye's rect and its focus view's in the room, one R32_FLOAT texture of "
         "the widened target's size), head box %s%s, %s [session %u]",
+        fgenSettings_.key == 1 ? "ac_framegen 1" : "the player's frame generation on",
         fgen_box_text(fgenSettings_.box).c_str(), fgenSettings_.boxGiven ? " (ac_fg_box)" : " (default)",
         fgenSettings_.uiMask ? "UI mask looked for (ac_fg_ui_mask 1): the eye's last scene draw reading a UI target, "
                                "drawn again into the mod's coverage target"
@@ -497,6 +503,7 @@ void W0::fgen_scene_end(ID3D11DeviceContext* context, int e) {
         SqvfrVectorsView eyeIn = fgen_in(e, v, rects[0], SQVFR_VECTORS_FRAMEGEN);
         up_vectors_jitter(eyeIn, e, false);
         eyeMade = fgen_make(context, eyeIn);
+        fgenMadeFrames_ += eyeMade ? 1 : 0;  // (0.9.22: the verdict's)
         up_vectors_done(eyeIn, e, false);
         if (focus) {
             SqvfrVectorsView in = fgen_in(e, 2 + v, rects[1], SQVFR_VECTORS_FRAMEGEN);

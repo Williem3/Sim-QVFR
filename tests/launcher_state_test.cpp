@@ -2551,10 +2551,19 @@ void upscaler_service_game_checks() {
     check(upscaler_card_game(::lmu::kGame.features) && !upscaler_service_game(::lmu::kGame.features) &&
               !upscaler_switch_game(::lmu::kGame.features) && own_tuning_rows(::lmu::kGame.features) &&
               upscaler_card_game(::ats::kGame.features) && upscaler_switch_game(::ats::kGame.features) &&
-              !own_tuning_rows(::ats::kGame.features) && !upscaler_card_game(::ac::kGame.features) &&
-              !upscaler_card_game(plain),
-          "card control: LMU's card with its own rows, the SCS games' switch without them, Assetto Corsa and a game "
-          "without the key: no card (as before)");
+              !own_tuning_rows(::ats::kGame.features) && !upscaler_card_game(plain),
+          "card control: LMU's card with its own rows, the SCS games' switch without them, a game without the key: no "
+          "card (as before)");
+    // Assetto Corsa (mod 0.9.22): the service's card, as a mod's service game gets it; frame generation offered, as for
+    // LMU and ACE (GameFeatures::frameGen), and for no other game of Sim-QVFR's own.
+    check(
+        upscaler_card_game(::ac::kGame.features) && upscaler_service_game(::ac::kGame.features) &&
+            upscaler_switch_game(::ac::kGame.features) && !own_tuning_rows(::ac::kGame.features),
+        "Assetto Corsa: the DLSS / FSR card of the upscaler service, one switch with the Upscaler row, no light glow, "
+        "cars' motion or DLSS-NR");
+    check(::ac::kGame.features.frameGen && ::lmu::kGame.features.frameGen && ::ace::kGame.features.frameGen &&
+              !::acc::kGame.features.frameGen && !::ats::kGame.features.frameGen && !plain.frameGen,
+          "frame generation offered: Assetto Corsa, LMU and ACE; not ACC, the SCS games or a mod's game");
 
     const fs::path dir = fs::temp_directory_path() / L"sim-qvfr-upscaler-default-test";
     std::error_code ec;
@@ -2589,6 +2598,41 @@ void upscaler_service_game_checks() {
     DeleteFileW(game_settings_file(ini, L"acc").c_str());
     check(switch_game_settings(ini, L"plaingame", L"acc") && load_settings(ini).dlss.on,
           "control: a first-party game's first copy is unchanged (the settings in use, on)");
+    // Assetto Corsa (mod 0.9.22): its first copy with DLSS and frame generation off, whatever the settings in use hold.
+    {
+        Settings fgOn = load_settings(ini);
+        fgOn.dlss.on = fgOn.ownFg = true;
+        save_settings(ini, fgOn);
+        DeleteFileW(game_settings_file(ini, L"ac").c_str());
+        const bool first = switch_game_settings(ini, L"acc", L"ac");
+        const Settings acFirst = load_settings(ini);
+        check(first && !acFirst.dlss.on && !acFirst.ownFg,
+              "Assetto Corsa's first copy: DLSS and frame generation off, though the settings in use had both on");
+        check(switch_game_settings(ini, L"ac", L"acc") && load_settings(ini).dlss.on && load_settings(ini).ownFg,
+              "control: ACC's copy keeps both on (the settings in use)");
+    }
+    // A copy of Assetto Corsa's made before 0.9.22 (another game's DLSS and frame generation in it): both off once, in the
+    // copy and in the ini while it is the game in use; the player's own choice after that is kept.
+    {
+        const std::wstring acCopy = game_settings_file(ini, L"ac");
+        WritePrivateProfileStringW(L"dlss", L"on", L"1", acCopy.c_str());
+        WritePrivateProfileStringW(L"experiment", L"framegen", L"1", acCopy.c_str());
+        WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", nullptr, ini.c_str());
+        check(switch_game_settings(ini, L"acc", L"ac") && load_settings(ini).dlss.on && load_settings(ini).ownFg,
+              "an older Assetto Corsa copy: both on (another game's) before the reset");
+        WritePrivateProfileStringW(L"launcher", L"game", L"ac", ini.c_str());  // (the game in use)
+        const int reset = reset_new_switches(ini);
+        const bool copyOff = ini_get(acCopy.c_str(), L"dlss", L"on", L"?") == L"0" &&
+                             ini_get(acCopy.c_str(), L"experiment", L"framegen", L"?") == L"0";
+        check(reset == 1 && copyOff && !load_settings(ini).dlss.on && !load_settings(ini).ownFg &&
+                  ini_get(ini.c_str(), L"launcher", L"switches_reset_ac", L"") == L"1",
+              "the reset: both off in the copy and in the ini (Assetto Corsa in use), [launcher] switches_reset_ac=1");
+        Settings mine2 = load_settings(ini);
+        mine2.dlss.on = mine2.ownFg = true;  // the player turns both on for Assetto Corsa
+        save_settings(ini, mine2);
+        check(reset_new_switches(ini) == 0 && load_settings(ini).dlss.on && load_settings(ini).ownFg,
+              "control: once done, the player's own choice (both on) is kept");
+    }
     fs::remove_all(dir, ec);
 }
 

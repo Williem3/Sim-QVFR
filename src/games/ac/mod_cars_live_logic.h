@@ -69,6 +69,11 @@ inline constexpr uint64_t kCarsLiveEvery = 600;       // the summary line, scene
 inline constexpr double kCarsCompleteS = 5.0;         // while a model seen is incomplete: a learning this often ...
 inline constexpr double kCarsBurstS = 60.0;           // ... freely for this long after the first model was found,
 inline constexpr uint32_t kCarsCompleteMax = 12;      // ... then at most this many more a session
+// 0.9.22, the budget's other two ends: with no model known (a session alone on track) a retry every kCarsRetryS at most
+// kCarsRetryMax times, then only on unknown moving draws; those (a car the mod can't measure stays unknown) at most
+// kCarsUncoveredMax times outside the first minute's burst. After that a session learns nothing more.
+inline constexpr uint32_t kCarsRetryMax = 8;
+inline constexpr uint32_t kCarsUncoveredMax = 12;
 inline constexpr uint32_t kCarsSettle = 3;            // learnings giving a model the same wheels: settled
 inline constexpr uint32_t kCarsPartTriggerMax = 6;    // an incomplete model's parts count as uncovered until then
 inline constexpr double kCarsNoVolumeAfterS = 20.0;   // the gate's no_volume counts from this long after a model
@@ -1592,6 +1597,8 @@ struct CarsTrigger {
     uint32_t streak = 0;  // frames in a row with kCarsUncoveredMin uncovered draws or more
     double firstModelS = -1;  // 0.9.15: when the learning that found the first model started (-1 not yet)
     uint32_t completion = 0;  // completion learnings after the first minute's burst
+    uint32_t retries = 0;     // 0.9.22: learnings with no model known yet (at most kCarsRetryMax)
+    uint32_t uncovered = 0;  // 0.9.22: learnings for unknown moving draws outside the burst (at most kCarsUncoveredMax)
 };
 // A learning now? `why` says what asked for it. `busy`: a learning runs, or the cost window is open (none in it).
 // `uncovered`: this frame's moving-candidate draws of meshes not known, and (0.9.15) of parts of incomplete models.
@@ -1600,19 +1607,27 @@ inline bool cars_should_learn(CarsTrigger& t, uint64_t sceneFrame, double nowS, 
     t.streak = uncovered >= kCarsUncoveredMin ? t.streak + 1 : 0;
     if (!k.models.empty() && t.firstModelS < 0) t.firstModelS = t.lastS;
     if (busy || sceneFrame < kCarsLearnFirst || nowS - t.lastS < kCarsLearnGapS) return false;
+    const bool burst = t.firstModelS >= 0 && nowS < t.firstModelS + kCarsBurstS;
+    const auto uncovered_why = [&] {
+        return printf_string(
+            "%u moving-candidate draws of meshes not known yet (or parts of incomplete models) in each "
+            "of %u frames%s",
+            uncovered, t.streak,
+            burst ? "" : printf_string(" (%u of %u outside the first minute)", t.uncovered, kCarsUncoveredMax).c_str());
+    };
     if (!k.learnings) {
         why = "the session's first";
-    } else if (k.models.empty()) {
+    } else if (k.models.empty() && t.retries < kCarsRetryMax) {
         if (nowS - t.lastS < kCarsRetryS) return false;
-        why = printf_string("no car model known yet (every %.0f s until one is)", kCarsRetryS);
-    } else if (t.streak >= kCarsUncoveredFrames) {
-        why = printf_string(
-            "%u moving-candidate draws of meshes not known yet (or parts of incomplete models) in each "
-            "of %u frames",
-            uncovered, t.streak);
+        ++t.retries;
+        why = printf_string("no car model known yet (every %.0f s, %u of %u)", kCarsRetryS, t.retries, kCarsRetryMax);
+    } else if (t.streak >= kCarsUncoveredFrames && (burst || t.uncovered < kCarsUncoveredMax)) {
+        if (!burst) ++t.uncovered;
+        why = uncovered_why();
+    } else if (k.models.empty()) {
+        return false;  // (0.9.22: the retries spent, nothing unknown moving: none)
     } else if (!cars_all_complete(k) && k.othersMoving && nowS - t.lastS >= kCarsCompleteS &&
-               (nowS < t.firstModelS + kCarsBurstS || t.completion < kCarsCompleteMax)) {
-        const bool burst = nowS < t.firstModelS + kCarsBurstS;
+               (burst || t.completion < kCarsCompleteMax)) {
         if (!burst) ++t.completion;
         why = printf_string(
             "models incomplete: %u of %zu complete (every %.0f s; %s)", cars_complete_count(k), k.models.size(),

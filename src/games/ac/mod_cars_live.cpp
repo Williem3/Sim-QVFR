@@ -1,6 +1,7 @@
 // Assetto Corsa's mod, 0.9.14: other cars' own motion through the core's vector helper, as moving volumes
 // (mod_cars_live_logic.h says what is learned and how). Built with the SDK alone. On with [mod_ac] ac_cars (ini only;
-// unset: on with ac_framegen=1 or ac_upscale=1; 0 turns only this off).
+// unset: on with frame generation or the upscaler, as the player's switches or their developer keys decide; 0 turns
+// only this off).
 //
 // The render thread, eye 0's scene draws only (draw_call_after):
 //  - every draw: its mesh (IAGetVertexBuffers, IAGetIndexBuffer, the call's arguments) looked up in what was learned: one
@@ -93,8 +94,9 @@ void W0::cars_live_session_start() {
         "ac cars: on (session %u, ac_cars %s): other cars' own motion through the helper's moving volumes; learned "
         "from "
         "late read-backs of eye 0's per-object buffers on learning pairs (the first at scene frame %llu, then every "
-        "%.0f s until a car model is known, and again when %u or more moving-candidate draws of unknown meshes show "
-        "in %u frames in a row; never two within %.0f s); per frame a hash lookup per eye 0 scene draw and a 64-byte "
+        "%.0f s until a car model is known, at most %u times, and again when %u or more moving-candidate draws of "
+        "unknown meshes show in %u frames in a row, at most %u times outside the first minute after a model; never two "
+        "within %.0f s); per frame a hash lookup per eye 0 scene draw and a 64-byte "
         "GPU copy per representative body or wheel draw (at most %u), the same volumes for every view and purpose, "
         "paired by nearest within a group (the core's own frame before), the matrices column-major as cbCamera's; the "
         "player's own car never handed; each model's volumes from its own meshes' bounds (read back by the mod: at "
@@ -103,9 +105,9 @@ void W0::cars_live_session_start() {
         "else none (no axis convention shared between models); while a model seen is incomplete a learning every %.0f "
         "s (free for %.0f s after the first model, then at most %u more); learnings never in the cost window",
         sessions_, carsSettings_.given ? "1" : "unset: on with ac_framegen or ac_upscale",
-        static_cast<unsigned long long>(kCarsLearnFirst), kCarsRetryS, kCarsUncoveredMin, kCarsUncoveredFrames,
-        kCarsLearnGapS, kCarsMaxVolumes, kCarsBoundsMeshes, static_cast<unsigned long long>(kCarsBoundsBytes >> 20),
-        kCarsCompleteS, kCarsBurstS, kCarsCompleteMax));
+        static_cast<unsigned long long>(kCarsLearnFirst), kCarsRetryS, kCarsRetryMax, kCarsUncoveredMin,
+        kCarsUncoveredFrames, kCarsUncoveredMax, kCarsLearnGapS, kCarsMaxVolumes, kCarsBoundsMeshes,
+        static_cast<unsigned long long>(kCarsBoundsBytes >> 20), kCarsCompleteS, kCarsBurstS, kCarsCompleteMax));
 }
 
 void W0::cars_live_session_end() {

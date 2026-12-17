@@ -221,6 +221,10 @@ bool restore_game_settings(const std::wstring& ini, const std::wstring& gameId);
 // Every game without a copy gets one of the ini's settings: after an update, each game starts from the settings the
 // user had, and only changes made for a game from then on are its own. Returns how many were made.
 int seed_game_settings(const std::wstring& ini);
+// Once per game whose DLSS and frame generation switches became its own in a release (Assetto Corsa): both off in its
+// copy (made before from another game's settings) and in the ini when it is the game in use; [launcher]
+// switches_reset_<id>=1 marks it done. Returns how many games it reset now.
+int reset_new_switches(const std::wstring& ini);
 // Leaving `fromId` for `toId`: the ini stored as `fromId`'s copy, then `toId`'s loaded (a copy of the ini first if
 // it has none). False if a step failed.
 bool switch_game_settings(const std::wstring& ini, const std::wstring& fromId, const std::wstring& toId);
