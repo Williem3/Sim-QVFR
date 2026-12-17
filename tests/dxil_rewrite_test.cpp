@@ -29,6 +29,8 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <ole2.h>
+#include <dxcapi.h>
 #include <wrl/client.h>
 
 #include "engine/d3d12_multiview.h"
@@ -1802,7 +1804,31 @@ struct ShaderData {
     std::map<std::pair<long long, long long>, std::vector<int>>
         intRows;                  // (space, lb) -> rows loaded as ints (-1: all)
     std::vector<int> targetComp;  // per SV_Target index: component type (0 none)
+    // (space, lb, dword) -> the float constants a constant-buffer dword is compared with (fcmp oeq/une/ueq/one): a
+    // mode switch, given one of its own values instead of a random float that takes none of its branches.
+    std::map<std::tuple<long long, long long, long long>, std::vector<uint32_t>> enums;
 };
+
+// An LLVM float literal (decimal, or 0x + a double's 16 hex digits) as float bits; false when not a literal.
+// The eye corpus's made-up data (--eye-data N): 1 mode switches take one of their compared values, 2 constant floats near
+// identity matrices; 3 both (the default), 0 the first corpus runs' random floats. Every Nth pair with --eye-sample N.
+int g_eyeData = 3, g_eyeSample = 1;
+
+bool float_literal(const std::string& t, uint32_t& bits) {
+    float f = 0;
+    if (t.rfind("0x", 0) == 0 && t.size() == 18) {
+        const uint64_t u = std::strtoull(t.c_str() + 2, nullptr, 16);
+        double d;
+        std::memcpy(&d, &u, 8);
+        f = static_cast<float>(d);
+    } else if (!t.empty() && (std::isdigit(static_cast<unsigned char>(t[0])) || t[0] == '-' || t[0] == '+')) {
+        f = static_cast<float>(std::strtod(t.c_str(), nullptr));
+    } else {
+        return false;
+    }
+    std::memcpy(&bits, &f, 4);
+    return true;
+}
 
 ShaderData shader_data(const std::string& ir) {
     ShaderData d;
@@ -1871,6 +1897,7 @@ ShaderData shader_data(const std::string& ir) {
     }
     // Constant buffer loads as integers: by handle (createHandle's range id, or createHandleFromBinding's binding).
     std::map<std::string, std::pair<long long, long long>> cbOf;  // handle value -> (space, lb)
+    std::map<std::string, std::tuple<long long, long long, long long>> rowOf, dwordOf;  // load -> row, value -> dword
     auto cb_by_range = [&](long long rangeId) -> std::pair<long long, long long> {
         for (const ResInfo& r : d.res)
             if (r.cls == 2 && r.rangeId == rangeId) return {r.space, r.lb};
@@ -1905,6 +1932,33 @@ ShaderData shader_data(const std::string& ir) {
             if (it == cbOf.end()) continue;
             const std::string row = a[2].substr(a[2].rfind(' ') + 1);
             d.intRows[it->second].push_back(!row.empty() && row[0] == '%' ? -1 : std::atoi(row.c_str()));
+        } else if ((at = l.find("@dx.op.cbufferLoadLegacy.f32(")) != std::string::npos) {
+            const auto a = split_args(l.substr(at));
+            if (a.size() < 3) continue;
+            const auto it = cbOf.find(a[1].substr(a[1].rfind(' ') + 1));
+            const std::string row = a[2].substr(a[2].rfind(' ') + 1);
+            if (it != cbOf.end() && !row.empty() && row[0] != '%')
+                rowOf[lhs] = {it->second.first, it->second.second, std::atoll(row.c_str())};
+        } else if ((at = l.find(" = extractvalue %dx.types.CBufRet.f32 ")) != std::string::npos) {
+            const auto a = split_args("(" + l.substr(at + 38) + ")");
+            if (a.size() != 2) continue;
+            const auto it = rowOf.find(a[0]);
+            if (it != rowOf.end())
+                dwordOf[lhs] = {std::get<0>(it->second), std::get<1>(it->second),
+                                std::get<2>(it->second) * 4 + std::atoll(a[1].c_str())};
+        } else if ((at = l.find(" = fcmp ")) != std::string::npos) {
+            const size_t ty = l.find(" float ", at);
+            if (ty == std::string::npos) continue;
+            const std::string pred = l.substr(at + 8, ty - at - 8);
+            const std::string kind = pred.substr(pred.rfind(' ') + 1);
+            if (kind != "oeq" && kind != "une" && kind != "ueq" && kind != "one") continue;
+            const auto a = split_args("(" + l.substr(ty + 7) + ")");
+            if (a.size() != 2) continue;
+            for (int k = 0; k < 2; ++k) {
+                const auto it = dwordOf.find(a[k]);
+                uint32_t bits = 0;
+                if (it != dwordOf.end() && float_literal(a[1 - k], bits)) d.enums[it->second].push_back(bits);
+            }
         }
     }
     return d;
@@ -1957,6 +2011,8 @@ EyeRun eye_draw(ID3D12Device* dev, ID3D12CommandQueue* queue, const std::vector<
     std::vector<ResInfo> res;
     std::map<std::pair<long long, long long>, std::vector<int>> intRows = dv.intRows;
     for (const auto& [k, v] : dp.intRows) intRows[k].insert(intRows[k].end(), v.begin(), v.end());
+    std::map<std::tuple<long long, long long, long long>, std::vector<uint32_t>> enums = dv.enums;
+    for (const auto& [k, v] : dp.enums) enums[k].insert(enums[k].end(), v.begin(), v.end());
     for (const ShaderData* sd : {&dv, &dp})
         for (const ResInfo& r : sd->res)
             if (std::none_of(res.begin(), res.end(),
@@ -2157,7 +2213,8 @@ EyeRun eye_draw(ID3D12Device* dev, ID3D12CommandQueue* queue, const std::vector<
             }
             D3D12_CPU_DESCRIPTOR_HANDLE h = views->GetCPUDescriptorHandleForHeapStart();
             h.ptr += static_cast<SIZE_T>(slotOf[i] + k) * vStep;
-            if (r.cls == 2) {  // a constant buffer: 64 KB, its integer rows small, the rest floats
+            if (r.cls == 2) {  // a constant buffer: 64 KB, its integer rows small, mode switches one of their
+                               // values, the rest floats near an identity matrix (draws land on screen)
                 const auto rowsIt = intRows.find({r.space, r.lb});
                 const bool allInt = rowsIt != intRows.end() &&
                                     std::find(rowsIt->second.begin(), rowsIt->second.end(), -1) != rowsIt->second.end();
@@ -2168,8 +2225,14 @@ EyeRun eye_draw(ID3D12Device* dev, ID3D12CommandQueue* queue, const std::vector<
                     const bool asInt =
                         allInt || (rowsIt != intRows.end() && std::find(rowsIt->second.begin(), rowsIt->second.end(),
                                                                         row) != rowsIt->second.end());
+                    if (const auto e = enums.find({r.space, r.lb, w}); (g_eyeData & 1) && e != enums.end())
+                        return e->second[mix32(base + w) % e->second.size()];
                     if (asInt) return mix32(base + w) & 15u;
-                    const float f = rnd_float(base + w, -1.2f, 1.2f);
+                    // Each 16 dwords a 4x4 near the identity (row or column major alike): positions keep their
+                    // place through the game's matrices instead of being thrown off screen.
+                    const float f = (g_eyeData & 2)
+                                        ? ((w % 16) % 5 == 0 ? 1.0f : 0.0f) + rnd_float(base + w, -0.1f, 0.1f)
+                                        : rnd_float(base + w, -1.2f, 1.2f);
                     uint32_t b;
                     std::memcpy(&b, &f, 4);
                     return b;
@@ -2487,6 +2550,72 @@ std::vector<uint8_t> read_bytes(const std::filesystem::path& path) {
     return b;
 }
 
+// A disassembly assembled again and signed by dxil.dll's validator (both from dxc_load's folder). Empty: refused.
+std::vector<uint8_t> assemble_signed(const std::string& ir, std::string& why) {
+    const std::wstring folder = dxil::dxc_load().folder;
+    const HMODULE c = LoadLibraryW((folder + L"\\dxcompiler.dll").c_str()),
+                  v = LoadLibraryW((folder + L"\\dxil.dll").c_str());
+    const auto cc = c ? reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(c, "DxcCreateInstance")) : nullptr;
+    const auto vc = v ? reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(v, "DxcCreateInstance")) : nullptr;
+    ComPtr<IDxcLibrary> lib;
+    ComPtr<IDxcAssembler> as;
+    ComPtr<IDxcValidator> val;
+    ComPtr<IDxcBlobEncoding> text;
+    ComPtr<IDxcOperationResult> res, checked;
+    ComPtr<IDxcBlob> out;
+    HRESULT status = E_FAIL;
+    if (!cc || !vc || FAILED(cc(CLSID_DxcLibrary, IID_PPV_ARGS(&lib))) ||
+        FAILED(cc(CLSID_DxcAssembler, IID_PPV_ARGS(&as))) || FAILED(vc(CLSID_DxcValidator, IID_PPV_ARGS(&val))) ||
+        FAILED(lib->CreateBlobWithEncodingFromPinned(ir.data(), static_cast<UINT32>(ir.size()), DXC_CP_UTF8, &text)) ||
+        FAILED(as->AssembleToContainer(text.Get(), &res)) || FAILED(res->GetStatus(&status)) || FAILED(status) ||
+        FAILED(res->GetResult(&out)) || !out) {
+        why = "assembling";
+        return {};
+    }
+    std::vector<uint8_t> b(static_cast<const uint8_t*>(out->GetBufferPointer()),
+                           static_cast<const uint8_t*>(out->GetBufferPointer()) + out->GetBufferSize());
+    ComPtr<IDxcBlobEncoding> blob;
+    lib->CreateBlobWithEncodingFromPinned(b.data(), static_cast<UINT32>(b.size()), 0, &blob);
+    if (FAILED(val->Validate(blob.Get(), DxcValidatorFlags_InPlaceEdit, &checked)) ||
+        FAILED(checked->GetStatus(&status)) || FAILED(status)) {
+        why = "validation";
+        return {};
+    }
+    return b;  // (signed in place)
+}
+
+// The shader with every phi's undef incoming value made a constant: a legal choice for undef, so where the original's
+// output doesn't depend on an undefined value the two draw the same; where it does, they don't (register allocation
+// decides the original's). `had`: the shader has such phis (else the shader itself is returned).
+std::vector<uint8_t> undef_defined(const std::vector<uint8_t>& shader, bool& had, std::string& why) {
+    const std::string ir = dxil::disassemble(shader.data(), shader.size());
+    std::string out;
+    had = false;
+    size_t from = 0;
+    while (from < ir.size()) {
+        size_t to = ir.find('\n', from);
+        if (to == std::string::npos) to = ir.size();
+        std::string l = ir.substr(from, to - from);
+        from = to + 1;
+        const size_t phi = l.find(" = phi ");
+        if (phi != std::string::npos && l.find("undef") != std::string::npos) {
+            const std::string ty = l.substr(phi + 7, l.find(' ', phi + 7) - phi - 7);
+            const char* k = ty == "float" || ty == "double"             ? "-7.777000e+03"
+                            : ty == "i32" || ty == "i16" || ty == "i64" ? "7777"
+                            : ty == "i1"                                ? "true"
+                                                                        : nullptr;
+            if (k) {
+                for (size_t at; (at = l.find("[ undef,")) != std::string::npos;) l.replace(at + 2, 5, k);
+                had = true;
+            }
+        }
+        out += l;
+        out += '\n';
+    }
+    if (!had) return shader;
+    return assemble_signed(out, why);
+}
+
 // One pair (a child process): its game draw (2 instances), its twin's (4) and the control (the twin, 2), compared.
 // Prints one EYEPAIR line.
 int eye_pair(const char* vsPath, const char* psPath) {
@@ -2505,7 +2634,21 @@ int eye_pair(const char* vsPath, const char* psPath) {
     const EyeRun twin = eye_draw(g.device.Get(), g.queue.Get(), t.vs, tps, 4, seed);
     const EyeRun ctrl = eye_draw(g.device.Get(), g.queue.Get(), t.vs, tps, 2, seed);  // not doubled
     if (!game.ok || !again.ok || !again2.ok || !twin.ok || !ctrl.ok)
-        return std::printf("EYEPAIR err=%s\n", (game.why + "|" + twin.why + "|" + ctrl.why).c_str()), 1;
+        return std::printf("EYEPAIR err=game %s|again %s|again2 %s|twin %s|control %s\n", game.why.c_str(),
+                           again.why.c_str(), again2.why.c_str(), twin.why.c_str(), ctrl.why.c_str()),
+               1;
+    // The game's output under undefined values: the pair drawn again with its phis' undef made constants. Where that
+    // moves the game's picture (made-up data took a path the game leaves undefined, e.g. a mode switch none of whose
+    // cases matched), the twin is compared with its own undef made the same constants instead.
+    bool hv = false, hp = false, htv = false, htp = false;
+    std::string why;
+    const std::vector<uint8_t> dvs = undef_defined(vs, hv, why), dps = undef_defined(ps, hp, why),
+                               dtvs = undef_defined(t.vs, htv, why), dtps = undef_defined(tps, htp, why);
+    if (dvs.empty() || dps.empty() || dtvs.empty() || dtps.empty())
+        return std::printf("EYEPAIR err=undef-defined %s\n", why.c_str()), 1;
+    int undefPx = 0;
+    std::optional<EyeRun> defGame, defTwin;
+    if (hv || hp) defGame = eye_draw(g.device.Get(), g.queue.Get(), dvs, dps, 2, seed);
     int covered[2] = {}, diff[2] = {}, ctrlDiff[2] = {}, repeatDiff = 0;
     double maxRel = 0;  // (the largest relative difference of a float colour channel or depth, game against twin)
     auto rel = [](float a, float b) {
@@ -2519,15 +2662,24 @@ int eye_pair(const char* vsPath, const char* psPath) {
             d = d || std::memcmp(&a.colour[r][i * 4], &b.colour[r][i * 4], 16) != 0;
         return d;
     };
+    if (defGame && !defGame->ok) return std::printf("EYEPAIR err=%s\n", defGame->why.c_str()), 1;
+    if (defGame)
+        for (size_t i = 0; i < size_t(kEyeW) * kEyeH; ++i) undefPx += differs(game, *defGame, i) ? 1 : 0;
+    if (undefPx) {
+        defTwin = eye_draw(g.device.Get(), g.queue.Get(), dtvs, dtps, 4, seed);
+        if (!defTwin->ok) return std::printf("EYEPAIR err=%s\n", defTwin->why.c_str()), 1;
+    }
+    const EyeRun& refGame = undefPx ? *defGame : game;
+    const EyeRun& refTwin = undefPx ? *defTwin : twin;
     for (UINT y = 0; y < kEyeH; ++y)
         for (UINT x = 0; x < kEyeW; ++x) {
             const int eye = x < kEyeW / 2 ? 0 : 1;
             const size_t i = y * kEyeW + x;
             covered[eye] += game.depth[i] != 1.0f ? 1 : 0;
-            diff[eye] += differs(game, twin, i) ? 1 : 0;
+            diff[eye] += differs(refGame, refTwin, i) ? 1 : 0;
             for (size_t r = 0; r < game.colour.size(); ++r)
                 for (int c = 0; c < 4; ++c)
-                    maxRel = std::max(maxRel, rel(game.colour[r][i * 4 + c], twin.colour[r][i * 4 + c]));
+                    maxRel = std::max(maxRel, rel(refGame.colour[r][i * 4 + c], refTwin.colour[r][i * 4 + c]));
             ctrlDiff[eye] += differs(game, ctrl, i) ? 1 : 0;
             repeatDiff += differs(game, again, i) || differs(game, again2, i) ? 1 : 0;
         }
@@ -2535,20 +2687,19 @@ int eye_pair(const char* vsPath, const char* psPath) {
     const bool psUav = std::any_of(psd.res.begin(), psd.res.end(), [](const ResInfo& r) { return r.cls == 1; });
     const bool sky = simqvfr::ace_names::dxil_declares_name(ps.data(), ps.size(), "cbSky") ||
                      simqvfr::ace_names::dxil_declares_name(vs.data(), vs.size(), "cbSky");
-    std::printf("EYEPAIR covered=%d,%d diff=%d,%d ctrl=%d,%d sky=%d targets=%zu repeat=%d uav=%d maxrel=%g\n",
+    std::printf("EYEPAIR covered=%d,%d diff=%d,%d ctrl=%d,%d sky=%d targets=%zu repeat=%d uav=%d maxrel=%g undef=%d\n",
                 covered[0], covered[1], diff[0], diff[1], ctrlDiff[0], ctrlDiff[1], sky ? 1 : 0, game.colour.size(),
-                repeatDiff, psUav ? 1 : 0, maxRel);
+                repeatDiff, psUav ? 1 : 0, maxRel, undefPx);
     return 0;
 }
 
 // The corpus's pairs, each in a child process (4 at a time, 120 s each at most). First on WARP; a pair WARP draws
-// differently from the twin, or that the game's own pipeline doesn't draw the same twice there (WARP's linkage of a
-// rasterizer value in a register the VS writes: SV_IsFrontFace beside SV_ViewportArrayIndex gave garbage), is drawn
-// again on the hardware device, whose answer is the pair's verdict.
+// differently from the twin, or that the game's own pipeline doesn't draw the same twice there (WARP isn't
+// repeatable on some of ACE's pixel shaders), is drawn again on the hardware device, whose answer is the pair's verdict.
 struct EyeResult {
     bool drawn = false;
     std::string err;
-    int cl = 0, cr = 0, dl = 0, dr = 0, xl = 0, xr = 0, sky = 0, repeat = 0, uav = 0;
+    int cl = 0, cr = 0, dl = 0, dr = 0, xl = 0, xr = 0, sky = 0, repeat = 0, uav = 0, undef = 0;
     double maxRel = 0;
 };
 
@@ -2568,7 +2719,8 @@ EyeResult eye_child(const std::pair<std::filesystem::path, std::filesystem::path
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = si.hStdError = wr;
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\" dxil_rewrite_test " + std::wstring(hw ? L"--hardware " : L"") +
-                       L"--eye-pair \"" + job.first.wstring() + L"\" \"" + job.second.wstring() + L"\"";
+                       L"--eye-data " + std::to_wstring(g_eyeData) + L" " + L"--eye-pair \"" + job.first.wstring() +
+                       L"\" \"" + job.second.wstring() + L"\"";
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         CloseHandle(rd);
@@ -2607,8 +2759,9 @@ EyeResult eye_child(const std::pair<std::filesystem::path, std::filesystem::path
         return r;
     }
     size_t targets = 0;
-    sscanf_s(line.c_str(), "covered=%d,%d diff=%d,%d ctrl=%d,%d sky=%d targets=%zu repeat=%d uav=%d maxrel=%lf", &r.cl,
-             &r.cr, &r.dl, &r.dr, &r.xl, &r.xr, &r.sky, &targets, &r.repeat, &r.uav, &r.maxRel);
+    sscanf_s(line.c_str(),
+             "covered=%d,%d diff=%d,%d ctrl=%d,%d sky=%d targets=%zu repeat=%d uav=%d maxrel=%lf undef=%d", &r.cl,
+             &r.cr, &r.dl, &r.dr, &r.xl, &r.xr, &r.sky, &targets, &r.repeat, &r.uav, &r.maxRel, &r.undef);
     r.drawn = true;
     return r;
 }
@@ -2659,6 +2812,11 @@ int eye_corpus(const std::filesystem::path& folder) {
     for (size_t i = 0; i < stereo.size(); ++i)
         for (size_t j = 0; j < pixel.size(); ++j)
             if (stereoB[i].ok && pixelB[j].ok && links(stereoB[i], pixelB[j])) jobs.push_back({stereo[i], pixel[j]});
+    if (g_eyeSample > 1) {
+        std::vector<std::pair<std::filesystem::path, std::filesystem::path>> every;
+        for (size_t k = 0; k < jobs.size(); k += static_cast<size_t>(g_eyeSample)) every.push_back(jobs[k]);
+        jobs.swap(every);
+    }
     std::vector<EyeResult> res = eye_children(jobs, hardware);
     // WARP's doubtful pairs (differing, or the game's pipeline not repeatable) drawn again on the hardware device.
     int warpDiff = 0, warpUnrepeatable = 0;
@@ -2676,7 +2834,7 @@ int eye_corpus(const std::filesystem::path& folder) {
         for (size_t n = 0; n < again.size(); ++n) res[again[n]] = hw[n];
     }
     int compared = 0, coveredPairs = 0, differing = 0, failed = 0, unrepeatable = 0, ctrlChecked = 0, ctrlFailed = 0,
-        skyPairs = 0, skyCovered = 0, skyDiff = 0;
+        skyPairs = 0, skyCovered = 0, skyDiff = 0, undefinedOut = 0;
     long long coveredPixels = 0, diffPixels = 0;
     std::map<std::string, int> errs;
     for (size_t k = 0; k < res.size(); ++k) {
@@ -2685,6 +2843,7 @@ int eye_corpus(const std::filesystem::path& folder) {
         if (!r.drawn) {
             ++failed;
             ++errs[r.err];
+            std::printf("  eye pair not drawn (%s): %s\n", r.err.c_str(), name.c_str());
             continue;
         }
         if (r.repeat) {
@@ -2692,6 +2851,13 @@ int eye_corpus(const std::filesystem::path& folder) {
             std::printf("  eye pair not repeatable (the game's own pipeline, %d px): %s%s\n", r.repeat, name.c_str(),
                         r.sky ? " (sky)" : "");
             continue;
+        }
+        if (r.undef) {  // (compared all the same: game and twin with their undef made the same constants)
+            ++undefinedOut;
+            std::printf(
+                "  eye pair game output undefined (made-up data, %d px): %s; twin with undef defined: left %d "
+                "right %d of covered %d / %d%s\n",
+                r.undef, name.c_str(), r.dl, r.dr, r.cl, r.cr, r.sky ? " (sky)" : "");
         }
         ++compared;
         skyPairs += r.sky;
@@ -2715,13 +2881,16 @@ int eye_corpus(const std::filesystem::path& folder) {
     for (const auto& [why, n] : errs) std::printf("  eye pair not drawn %4d: %s\n", n, why.c_str());
     const bool pass = compared > 0 && differing == 0 && unrepeatable == 0 && coveredPairs > 0;
     std::printf(
-        "dxil gate F1 eye equivalence corpus: device=%s stereo_vs=%zu ps=%zu linked_pairs=%zu compared=%d covered=%d "
-        "(%lld eye pixels) differing=%d (%lld pixels) not_repeatable=%d not_drawn=%d sky_pairs=%d (covered %d, "
+        "dxil gate F1 eye equivalence corpus: device=%s data=%d sample=1/%d stereo_vs=%zu ps=%zu linked_pairs=%zu "
+        "compared=%d covered=%d "
+        "(%lld eye pixels) differing=%d (%lld pixels) game_output_undefined=%d not_repeatable=%d not_drawn=%d "
+        "sky_pairs=%d (covered %d, "
         "differing %d); WARP's doubtful pairs drawn again on the hardware: %zu (WARP: %d differing, %d not "
         "repeatable) -> %s\n",
-        hardware ? "hardware" : "WARP, doubtful pairs hardware", stereo.size(), pixel.size(), jobs.size(), compared,
-        coveredPairs, coveredPixels, differing, diffPixels, unrepeatable, failed, skyPairs, skyCovered, skyDiff,
-        again.size(), warpDiff, warpUnrepeatable, pass ? "PASS" : "CHECK (see the lines above)");
+        hardware ? "hardware" : "WARP, doubtful pairs hardware", g_eyeData, g_eyeSample, stereo.size(), pixel.size(),
+        jobs.size(), compared, coveredPairs, coveredPixels, differing, diffPixels, undefinedOut, unrepeatable, failed,
+        skyPairs, skyCovered, skyDiff, again.size(), warpDiff, warpUnrepeatable,
+        pass ? "PASS" : "CHECK (see the lines above)");
     const bool ctrl = ctrlChecked > 0 && ctrlFailed == ctrlChecked;
     std::printf(
         "dxil gate F1 eye equivalence corpus control: the twin drawn without doubling (2 instances), right eye "
@@ -3020,6 +3189,10 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             std::fflush(stdout);
             TerminateProcess(GetCurrentProcess(), static_cast<UINT>(rc));
             return rc;
+        } else if (std::strcmp(argv[i], "--eye-data") == 0 && i + 1 < argc) {
+            g_eyeData = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--eye-sample") == 0 && i + 1 < argc) {
+            g_eyeSample = std::max(1, std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--eye-corpus") == 0 && i + 1 < argc) {
             if (!dxil::dxc_load().compiler) return std::puts("eye corpus: no dxcompiler.dll"), 1;
             return eye_corpus(argv[i + 1]);
