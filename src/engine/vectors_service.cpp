@@ -15,12 +15,14 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "../log.h"
 #include "../mod_api/mod.hpp"
 #include "context_hooks.h"
 #include "d3d11_state.h"
 #include "vectors_math.h"
+#include "vectors_volumes.h"
 
 namespace simqvfr::vectors {
 
@@ -215,6 +217,377 @@ struct GpuConstants {
 static_assert(sizeof(GpuConstants) % 16 == 0, "a constant buffer is whole float4s");
 // The most of a camera buffer the core copies a call (up to 8 views and purposes a frame: 128 KB at most).
 constexpr unsigned kCameraBufferMax = 16384;
+
+// Moving volumes (SqvfrVectorsView::volumes), three passes after the world's vectors:
+//  - pair (once a frame, 256 x 1): each volume's partner in the frame before (by index, or the nearest of its group,
+//    one to one: mutual nearest), the distance it moved in the world and why not;
+//  - prep (per call, 257 x 14): per volume its object -> clip as drawn (K), clip -> object (C) and clip -> the frame
+//    before's clip following the object (R), with its validity, world volume, distance and speed against the camera;
+//    column 256 the view's head path (R2) and clip -> tracking (T) as the world's pass has them. The object in the
+//    camera is formed as world x view with the translation t_world x A_view + t_view in two-float arithmetic, so the
+//    kilometres of both translations cancel exactly before anything meets the projections;
+//  - proxy (per call, one instanced draw): each valid volume's screen rectangle; the pixel shader takes the pixel's
+//    point from the depth into the volume's object space, discards it outside the shape (or inside the head box,
+//    unless the volume wins over it), writes the object's vector, and its world volume as the depth: the depth test
+//    keeps the smallest volume.
+// Registers: t0 depth, t1 prep, t2 shapes now, t3 shapes before, t4 matrices now, t5 matrices before, t6 pairing.
+constexpr char kVolumeShader[] = R"(
+cbuffer V : register(b0) {
+    row_major float4x4 headRel;     // inverse(head view now) x head view before
+    row_major float4x4 headInv;     // inverse(head view now)
+    row_major float4x4 post;        // clip' = clip x post (GPU cameras; identity for numbers: folded into pNow)
+    row_major float4x4 postBefore;
+    row_major float4x4 vHi, vLo, vbHi, vbLo;  // numbers: this frame's and the frame before's view, as two floats
+    row_major float4x4 pNow, pBefore;         // numbers: the projections (post folded in)
+    float4 js;           // this frame's clip shift x, y; the view's width, height
+    float4 origin;       // the view's top-left in the depth; z: the head's box on; w: the head's motion taken out
+    float4 head;         // the eye's position in the tracking space
+    float4 boxMin;
+    float4 boxMax;
+    float4 cam;          // GPU cameras: float4 indices of the view, projection, the frame before's view, projection
+    float4 camFlags;     // x: 1 column-major
+    float4 counts;       // x: volumes now, y: volumes before, z: 1 pair by nearest, w: the most metres a frame
+    float4 nowLayout;    // x: float4s between two matrices, y: 1 a low float4x4 follows each (numbers), z: 1 column-major
+    float4 beforeLayout;
+};
+Texture2D<float> depthIn : register(t0);
+Texture2D<float4> prepIn : register(t1);
+Buffer<float4> shapesNow : register(t2);     // per volume: (shape, group low 16, group high 16, ok),
+Buffer<float4> shapesBefore : register(t3);  // (centre, object volume), (extents, wins over the head box), (axis, 0)
+Buffer<float4> nowM : register(t4);
+Buffer<float4> beforeM : register(t5);
+Texture2D<float4> pairingIn : register(t6);
+
+float3x3 inverse3(float3x3 m, out bool ok, out float det) {
+    float3x3 c;
+    c[0] = float3(m[1][1] * m[2][2] - m[1][2] * m[2][1], m[0][2] * m[2][1] - m[0][1] * m[2][2],
+                  m[0][1] * m[1][2] - m[0][2] * m[1][1]);
+    c[1] = float3(m[1][2] * m[2][0] - m[1][0] * m[2][2], m[0][0] * m[2][2] - m[0][2] * m[2][0],
+                  m[0][2] * m[1][0] - m[0][0] * m[1][2]);
+    c[2] = float3(m[1][0] * m[2][1] - m[1][1] * m[2][0], m[0][1] * m[2][0] - m[0][0] * m[2][1],
+                  m[0][0] * m[1][1] - m[0][1] * m[1][0]);
+    det = m[0][0] * c[0][0] + m[0][1] * c[1][0] + m[0][2] * c[2][0];
+    ok = abs(det) > 1e-30 && det == det;
+    return c * (ok ? 1 / det : 0);
+}
+float4x4 inverse4(float4x4 m, out bool ok, out float det) {
+    float a00 = m[0][0], a01 = m[0][1], a02 = m[0][2], a03 = m[0][3];
+    float a10 = m[1][0], a11 = m[1][1], a12 = m[1][2], a13 = m[1][3];
+    float a20 = m[2][0], a21 = m[2][1], a22 = m[2][2], a23 = m[2][3];
+    float a30 = m[3][0], a31 = m[3][1], a32 = m[3][2], a33 = m[3][3];
+    float b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10, b02 = a00 * a13 - a03 * a10;
+    float b03 = a01 * a12 - a02 * a11, b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12;
+    float b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30, b08 = a20 * a33 - a23 * a30;
+    float b09 = a21 * a32 - a22 * a31, b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
+    det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    ok = abs(det) > 1e-30 && det == det;
+    float k = ok ? 1 / det : 0;
+    float4x4 r;
+    r[0] = float4(a11 * b11 - a12 * b10 + a13 * b09, a02 * b10 - a01 * b11 - a03 * b09,
+                  a31 * b05 - a32 * b04 + a33 * b03, a22 * b04 - a21 * b05 - a23 * b03);
+    r[1] = float4(a12 * b08 - a10 * b11 - a13 * b07, a00 * b11 - a02 * b08 + a03 * b07,
+                  a32 * b02 - a30 * b05 - a33 * b01, a20 * b05 - a22 * b02 + a23 * b01);
+    r[2] = float4(a10 * b10 - a11 * b08 + a13 * b06, a01 * b08 - a00 * b10 - a03 * b06,
+                  a30 * b04 - a31 * b02 + a33 * b00, a21 * b02 - a20 * b04 - a23 * b00);
+    r[3] = float4(a11 * b07 - a10 * b09 - a12 * b06, a00 * b09 - a01 * b07 + a02 * b06,
+                  a31 * b01 - a30 * b03 - a32 * b00, a20 * b03 - a21 * b01 + a22 * b00);
+    return r * k;
+}
+float4x4 affine4(float3x3 a, float3 t) {
+    return float4x4(float4(a[0], 0), float4(a[1], 0), float4(a[2], 0), float4(t, 1));
+}
+// An affine matrix as hi + lo floats (lo zero for floats from the GPU).
+struct M {
+    float3x3 a, aLo;
+    float3 t, tLo;
+    bool affine, zero;
+};
+M rows(float4x4 m, float4x4 lo) {
+    M r;
+    r.a = (float3x3)m, r.t = m[3].xyz;
+    r.aLo = (float3x3)lo, r.tLo = lo[3].xyz;
+    r.affine = m[0][3] == 0 && m[1][3] == 0 && m[2][3] == 0 && m[3][3] == 1;
+    r.zero = !any(m[0]) && !any(m[1]) && !any(m[2]) && !any(m[3]);
+    return r;
+}
+M load_m(Buffer<float4> b, uint i, float4 lay) {
+    uint base = i * (uint)lay.x;
+    float4x4 m = float4x4(b.Load(base), b.Load(base + 1), b.Load(base + 2), b.Load(base + 3));
+    if (lay.z > 0) m = transpose(m);
+    float4x4 lo = 0;
+    if (lay.y > 0) lo = float4x4(b.Load(base + 4), b.Load(base + 5), b.Load(base + 6), b.Load(base + 7));
+    return rows(m, lo);
+}
+// Error-free sum and product (Knuth, Dekker; `precise`: no reassociation, no fused multiply-add).
+void two_sum(float a, float b, out float s, out float e) {
+    precise float ss = a + b;
+    precise float bb = ss - a;
+    precise float ee = (a - (ss - bb)) + (b - bb);
+    s = ss, e = ee;
+}
+void two_prod(float a, float b, out float p, out float e) {
+    precise float pp = a * b;
+    precise float ca = 4097.0 * a;
+    precise float ah = ca - (ca - a);
+    precise float al = a - ah;
+    precise float cb = 4097.0 * b;
+    precise float bh = cb - (cb - b);
+    precise float bl = b - bh;
+    precise float ee = ((ah * bh - pp) + ah * bl + al * bh) + al * bl;
+    p = pp, e = ee;
+}
+// p x A + u, each as hi + lo: the large terms (kilometres from the origin) cancel exactly, the result keeps about a
+// float of its own (small) size.
+float3 affine_exact(float3 p, float3 pLo, float3x3 A, float3x3 ALo, float3 u, float3 uLo) {
+    float3 r;
+    [unroll] for (int j = 0; j < 3; ++j) {
+        float s = u[j], e = uLo[j];
+        [unroll] for (int k = 0; k < 3; ++k) {
+            float pr, pe, se;
+            two_prod(p[k], A[k][j], pr, pe);
+            two_sum(s, pr, s, se);
+            precise float c = (pe + se) + (pLo[k] * A[k][j] + p[k] * ALo[k][j]);
+            precise float ee = e + c;
+            e = ee;
+        }
+        precise float rr = s + e;
+        r[j] = rr;
+    }
+    return r;
+}
+// Where a's centre ca is in the world minus where b's centre cb is (the translations subtracted first: exact for
+// nearby objects however far out).
+float3 apart(M a, float3 ca, M b, float3 cb) {
+    return (mul(ca, a.a) - mul(cb, b.a)) + ((a.t - b.t) + (a.tLo - b.tLo));
+}
+bool same_group(float4 s, float4 o) { return s.y == o.y && s.z == o.z; }
+bool invertible(float3x3 a) {
+    bool ok;
+    float det;
+    inverse3(a, ok, det);
+    return ok;
+}
+
+// Pairing: one texel per volume: (the frame before's index or -1, metres moved, why: 0 paired, 1 no frame before,
+// 2 moved further than the most a frame, 3 a matrix without an inverse or not affine, 4 skipped at the call,
+// 5 no one-to-one pair, 6 beyond the count; 0).
+float4 pair(float4 pos : SV_Position) : SV_Target {
+    uint i = (uint)pos.x, n = (uint)counts.x, nb = (uint)counts.y;
+    if (i >= n) return float4(-1, 0, 6, 0);
+    float4 s0 = shapesNow.Load(i * 4);
+    if (s0.w < 0.5) return float4(-1, 0, 4, 0);
+    M a = load_m(nowM, i, nowLayout);
+    float3 ca = shapesNow.Load(i * 4 + 1).xyz;
+    if (!a.affine || !invertible(a.a)) return float4(-1, 0, 3, 0);
+    int j = -1;
+    float best = 3.0e38;
+    if (counts.z < 0.5) {
+        if (i < nb && shapesBefore.Load(i * 4).w > 0.5) {
+            j = (int)i;
+            best = length(apart(a, ca, load_m(beforeM, i, beforeLayout), shapesBefore.Load(i * 4 + 1).xyz));
+        }
+    } else {
+        [loop] for (uint k = 0; k < nb; ++k) {
+            float4 o = shapesBefore.Load(k * 4);
+            if (o.w < 0.5 || !same_group(s0, o)) continue;
+            M b = load_m(beforeM, k, beforeLayout);
+            if (b.zero) continue;
+            float d = length(apart(a, ca, b, shapesBefore.Load(k * 4 + 1).xyz));
+            if (d < best) best = d, j = (int)k;
+        }
+        if (j >= 0) {  // one to one: this volume must be its partner's nearest of this frame in the group too
+            M b = load_m(beforeM, (uint)j, beforeLayout);
+            float3 cb = shapesBefore.Load((uint)j * 4 + 1).xyz;
+            [loop] for (uint k = 0; k < n; ++k) {
+                float4 o = shapesNow.Load(k * 4);
+                if (k == i || o.w < 0.5 || !same_group(s0, o)) continue;
+                float d = length(apart(load_m(nowM, k, nowLayout), shapesNow.Load(k * 4 + 1).xyz, b, cb));
+                if (d < best || (d == best && k < i)) return float4(-1, best, 5, 0);
+            }
+        }
+    }
+    if (j < 0) return float4(-1, 0, 1, 0);
+    M b = load_m(beforeM, (uint)j, beforeLayout);
+    if (b.zero) return float4(-1, 0, 1, 0);
+    if (!b.affine || !invertible(b.a)) return float4(-1, 0, 3, 0);
+    if (!(best <= counts.w)) return float4(-1, best, 2, 0);
+    return float4(j, best, 0, 0);
+}
+)"
+                                 R"(
+#ifdef GPU_CAMERA
+cbuffer Now : register(b1) { float4 camNow[1024]; };
+cbuffer Before : register(b2) { float4 camBefore[1024]; };
+float4x4 stored(float4 a, float4 b, float4 c, float4 d) {
+    float4x4 m = float4x4(a, b, c, d);
+    return camFlags.x > 0 ? transpose(m) : m;
+}
+float4x4 now_at(uint i) { return stored(camNow[i], camNow[i + 1], camNow[i + 2], camNow[i + 3]); }
+float4x4 before_at(uint i) { return stored(camBefore[i], camBefore[i + 1], camBefore[i + 2], camBefore[i + 3]); }
+#endif
+// Prep: rows 0-3 K (object -> clip as drawn), 4-7 C (clip -> object), 8-11 R (clip with its depth re-based at dc ->
+// the frame before's clip through the object), 12 (1 valid, 0 no partner, -1 a matrix or camera that can't be used;
+// the world volume; metres from the camera; metres a frame against the camera, -1 without a partner), 13 (dc: the
+// volume centre's depth). Column 256: rows 0-3 R2, 4-7 T, 8 (1 the projection inverts).
+float4 prep(float4 pos : SV_Position) : SV_Target {
+    uint col = (uint)pos.x, row = (uint)pos.y;
+#ifdef GPU_CAMERA
+    M V = rows(now_at((uint)cam.x), 0), Vb = rows(before_at((uint)cam.z), 0);
+    float4x4 P = now_at((uint)cam.y), Pb = before_at((uint)cam.w);
+#else
+    M V = rows(vHi, vLo), Vb = rows(vbHi, vbLo);
+    float4x4 P = pNow, Pb = pBefore;
+#endif
+    float4x4 S = float4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, js.x, js.y, 0, 1);
+    bool okP;
+    float detP;
+    float4x4 drawn = mul(mul(P, post), S);
+    float4x4 invP = inverse4(drawn, okP, detP);
+    float4x4 before = mul(Pb, postBefore);
+    if (col >= 256) {
+        if (row >= 8) return float4(okP ? 1 : 0, detP, 0, 0);
+        float4x4 m = row < 4 ? mul(mul(invP, headRel), before) : mul(invP, headInv);
+        return m[row & 3];
+    }
+    if (col >= (uint)counts.x) return 0;
+    float4 pr = pairingIn.Load(int3(col, 0, 0));
+    int j = (int)pr.x;
+    M mn = load_m(nowM, col, nowLayout), mb = load_m(beforeM, j >= 0 ? (uint)j : 0, beforeLayout);
+    float3x3 Rn = mul(mn.a, V.a), Rb = mul(mb.a, Vb.a);
+    float3 tn = affine_exact(mn.t, mn.tLo, V.a, V.aLo, V.t, V.tLo);
+    float3 tb = affine_exact(mb.t, mb.tLo, Vb.a, Vb.aLo, Vb.t, Vb.tLo);
+    bool okR;
+    float detR;
+    float3x3 Rni = inverse3(Rn, okR, detR);
+    bool usable = okP && okR && V.affine && Vb.affine && mn.affine;
+    bool valid = usable && pr.z == 0 && j >= 0;
+    float4 s1 = shapesNow.Load(col * 4 + 1);
+    if (row == 12) {
+        bool okM;
+        float detM;
+        inverse3(mn.a, okM, detM);
+        float3 cn = mul(s1.xyz, Rn) + tn, cb = mul(s1.xyz, Rb) + tb;
+        return float4(valid ? 1 : usable ? 0 : -1, s1.w * abs(detM), length(cn), j >= 0 ? length(cb - cn) : -1);
+    }
+    // R takes the pixel's clip with its depth re-based at the volume's centre (z - dc w): under ordinary depth near 1
+    // a pixel's d x row 2 + row 3 cancels to a fraction of either, and a spinning object turns that error into pixels;
+    // d - dc is exact (Sterbenz) and the re-based inverse has no such cancellation.
+    float4 qc = mul(float4(s1.xyz, 1), mul(affine4(Rn, tn), drawn));
+    float dc = qc.w > 1e-6 ? qc.z / qc.w : 0;
+    if (row >= 13) return float4(dc, 0, 0, 0);
+    float4x4 m;
+    if (row < 4) {
+        m = mul(affine4(Rn, tn), drawn);
+    } else if (row < 8) {
+        m = mul(invP, affine4(Rni, -mul(tn, Rni)));
+    } else {
+        float4x4 D = float4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -dc, 1);
+        bool okD;
+        float detD;
+        float4x4 invPD = inverse4(mul(drawn, D), okD, detD);
+        float3x3 Wr = mul(Rni, Rb);
+        m = mul(mul(invPD, affine4(Wr, tb - mul(tn, Wr))), before);
+    }
+    return m[row & 3];
+}
+
+float2 to_before(float4 b, float2 ndc) {
+    return b.w > 1e-6 ? (b.xy / b.w - (ndc - js.xy)) * float2(0.5 * js.z, -0.5 * js.w) : float2(0, 0);
+}
+float4x4 prep_at(uint col, uint row) {
+    return float4x4(prepIn.Load(int3(col, row, 0)), prepIn.Load(int3(col, row + 1, 0)),
+                    prepIn.Load(int3(col, row + 2, 0)), prepIn.Load(int3(col, row + 3, 0)));
+}
+struct PV {
+    float4 pos : SV_Position;
+    nointerpolation uint id : ID;
+};
+// A volume's screen rectangle (its shape's bounds in its own space through K, 2 pixels wider each way; the whole view
+// when a corner is behind the camera, nothing when all are); nothing for a volume that isn't valid.
+PV proxy_vs(uint v : SV_VertexID, uint i : SV_InstanceID) {
+    PV o;
+    o.id = i;
+    o.pos = float4(2, 2, 0.5, 1);
+    if (i >= (uint)counts.x || prepIn.Load(int3(i, 12, 0)).x < 0.5) return o;
+    float4x4 K = prep_at(i, 0);
+    float4 s0 = shapesNow.Load(i * 4);
+    float3 c = shapesNow.Load(i * 4 + 1).xyz, e = shapesNow.Load(i * 4 + 2).xyz, ax = shapesNow.Load(i * 4 + 3).xyz;
+    float3 hb = s0.x >= 1.5 ? abs(ax) * e.y + e.x : e;
+    float2 lo = 1e30, hi = -1e30;
+    uint behind = 0;
+    [unroll] for (uint k = 0; k < 8; ++k) {
+        float3 sgn = float3((k & 1) ? 1 : -1, (k & 2) ? 1 : -1, (k & 4) ? 1 : -1);
+        float4 q = mul(float4(c + sgn * hb, 1), K);
+        if (q.w <= 1e-6) {
+            ++behind;
+        } else {
+            lo = min(lo, q.xy / q.w), hi = max(hi, q.xy / q.w);
+        }
+    }
+    if (behind == 8) return o;
+    if (behind > 0) {
+        lo = -1, hi = 1;
+    } else {
+        lo -= 4.0 / js.zw, hi += 4.0 / js.zw;
+    }
+    lo = max(lo, -1), hi = min(hi, 1);
+    if (any(lo >= hi)) return o;
+    o.pos = float4((v & 1) ? hi.x : lo.x, (v & 2) ? lo.y : hi.y, 0.5, 1);
+    return o;
+}
+struct PO {
+    float2 motion : SV_Target0;
+    float depth : SV_Depth;
+};
+PO proxy_ps(PV i) {
+    int2 p = int2(i.pos.xy) + int2(origin.xy);
+    float d = depthIn.Load(int3(p, 0));
+    float2 ndc = float2(i.pos.x / js.z * 2 - 1, 1 - i.pos.y / js.w * 2);
+    float4 c = float4(ndc, d, 1);
+    float4 q = mul(c, prep_at(i.id, 4));
+    if (!(abs(q.w) > 1e-20)) discard;
+    float4 s0 = shapesNow.Load(i.id * 4), s2 = shapesNow.Load(i.id * 4 + 2);
+    float3 x = q.xyz / q.w - shapesNow.Load(i.id * 4 + 1).xyz, e = s2.xyz, ax = shapesNow.Load(i.id * 4 + 3).xyz;
+    bool inside;
+    if (s0.x < 0.5) {
+        inside = all(abs(x) <= e);
+    } else if (s0.x < 1.5) {
+        float3 u = x / e;
+        inside = dot(u, u) <= 1;
+    } else {
+        float t = dot(x, ax);
+        float3 r = x - (s0.x < 2.5 ? clamp(t, -e.y, e.y) : t) * ax;
+        inside = dot(r, r) <= e.x * e.x && (s0.x < 2.5 || abs(t) <= e.y);
+    }
+    if (!inside) discard;
+    if (origin.z > 0 && s2.w < 0.5) {  // the head box wins over this volume
+        float4 h = mul(c, prep_at(256, 4));
+        if (abs(h.w) > 1e-9) {
+            float3 rel = h.xyz / h.w - head.xyz;
+            if (all(rel > boxMin.xyz) && all(rel < boxMax.xyz)) discard;
+        }
+    }
+    float dc = prepIn.Load(int3(i.id, 13, 0)).x;
+    float2 v = to_before(mul(float4(ndc, d - dc, 1), prep_at(i.id, 8)), ndc);
+    if (origin.w > 0) v -= to_before(mul(c, prep_at(256, 0)), ndc);
+    float m = prepIn.Load(int3(i.id, 12, 0)).y;
+    PO o;
+    o.motion = v;
+    o.depth = clamp(m / (m + 1), 0, 0.99999);
+    return o;
+}
+)";
+
+struct VolConstants {
+    float headRel[16], headInv[16], post[16], postBefore[16];
+    float vHi[16], vLo[16], vbHi[16], vbLo[16], pNow[16], pBefore[16];
+    float js[4], origin[4], head[4], boxMin[4], boxMax[4];
+    float cam[4], camFlags[4];
+    float counts[4], nowLayout[4], beforeLayout[4];
+};
+static_assert(sizeof(VolConstants) == 800, "the volume shader's constants as HLSL packs them");
+constexpr unsigned kMaxVolumes = SQVFR_VECTORS_MAX_VOLUMES;
+constexpr unsigned kPrepWidth = kMaxVolumes + 1, kPrepHeight = 14;
 // The tests hold the GPU shaders' compile back to see a call refused before it is done (gpu_shaders_hold).
 std::atomic<bool> holdCompile{false};
 
@@ -299,6 +672,49 @@ struct Slot {
     dlss::M4 headAtLast = dlss::identity(), beforeAtLast = dlss::identity();
     bool headAtLastValid = false, beforeAtLastValid = false;
     double headZSign = 0;
+    // Moving volumes: this view's prep (kPrepWidth x kPrepHeight); the late probe's read-back (256 x 2: the frame's
+    // pairing row, this view's validity row) with what it was copied from; what the lines last said.
+    ComPtr<ID3D11Texture2D> prep, volRead;
+    ComPtr<ID3D11RenderTargetView> prepRtv;
+    ComPtr<ID3D11ShaderResourceView> prepSrv;
+    bool volPending = false;
+    unsigned long long volCopiedAt = 0, volIssues = 0, volProbes = 0;
+    unsigned volProbeCount = 0;
+    float volProbeMaxMove = 0;
+    uint32_t volProbeGroups[8] = {};
+    std::vector<std::string> volSaid;  // the volume issues said (each once, then every 1000th issue)
+    std::string volForm, volProbeKey, volProbeForm;
+    int latePaired = -1, lateJumped = -1, lateUnpaired = -1, lateNoInverse = -1;
+    unsigned long long lateAt = 0, volLoggedAt = 0;
+};
+
+// One frame's volumes as the shaders take them (vectors_volumes.h has the CPU side).
+struct VolumeSet {
+    bool valid = false;
+    unsigned long long frame = 0;
+    uint64_t sig = 0;
+    unsigned count = 0;
+    std::vector<VolumeRecord> records;
+    float layout[4] = {};                           // float4s between two matrices, 1 hi + lo, 1 column-major
+    ComPtr<ID3D11Buffer> matrices, handed, shapes;  // handed: the mod's frame before's (copied or uploaded)
+    ComPtr<ID3D11ShaderResourceView> matricesSrv, handedSrv, shapesSrv;
+    unsigned matricesBytes = 0, handedBytes = 0;
+    ComPtr<ID3D11Texture2D> pairing;
+    ComPtr<ID3D11RenderTargetView> pairingRtv;
+    ComPtr<ID3D11ShaderResourceView> pairingSrv;
+    // What the pairing took as the frame before's.
+    ComPtr<ID3D11ShaderResourceView> beforeMatrices, beforeShapes;
+    float beforeLayout[4] = {};
+    unsigned beforeCount = 0;
+    bool beforeHanded = false, nearest = false;
+    int withBefore = 0;
+};
+
+// The volumes' bytecode (device-independent), compiled once a process off the render thread.
+struct VolBlobs {
+    ComPtr<ID3DBlob> pair, prep, prepGpu, proxyVs, proxyPs;
+    std::string errors;
+    unsigned long long ms = 0;
 };
 
 // An eye's head view and view matrix at its last call in this pose sample (a focus view of the same frame follows it).
@@ -340,6 +756,23 @@ struct State {
     unsigned long long sceneTick = 0;  // GetTickCount64 at the last pose in a scene space (0: none)
     std::atomic<unsigned long long> frames{0};
     std::atomic<bool> verbose{false};
+    // Moving volumes: the shaders (compiled like the GPU cameras', on a thread of their own), their constants, the
+    // depth test that keeps the smallest volume (a scratch depth the size of the largest view, shared by the calls),
+    // and the sets: `cur` this frame's (shared by the frame's calls that hand the same input), `prev` the frame
+    // before's, the third for a call in the frame that hands another input.
+    std::shared_future<VolBlobs> volBlobs;
+    ComPtr<ID3D11VertexShader> vsProxy;
+    ComPtr<ID3D11PixelShader> psPair, psPrep, psPrepGpu, psProxy;
+    bool volShadersFailed = false;
+    ComPtr<ID3D11Buffer> volConstants;
+    ComPtr<ID3D11DepthStencilState> volDepthState;
+    ComPtr<ID3D11Texture2D> volDepth;
+    ComPtr<ID3D11DepthStencilView> volDsv;
+    unsigned volDepthW = 0, volDepthH = 0;
+    VolumeSet sets[3];
+    int cur = -1, prev = -1;
+    bool secondSaid = false;
+    CallCost cost;
 };
 
 State& st() {
@@ -462,9 +895,21 @@ void refuse(const char* mod, int view, int purpose, Slot* slot, const std::strin
         logf("vectors: %s: view %d (%s): refused: %s", mod, view, purpose_text(purpose), why.c_str());
 }
 
+// The volumes' device objects let go (another device, the session's end); the compiled bytecode stays.
+void reset_volumes(State& s) {
+    s.vsProxy.Reset(), s.psPair.Reset(), s.psPrep.Reset(), s.psPrepGpu.Reset(), s.psProxy.Reset();
+    s.volShadersFailed = false;
+    s.volConstants.Reset(), s.volDepthState.Reset(), s.volDepth.Reset(), s.volDsv.Reset();
+    s.volDepthW = s.volDepthH = 0;
+    for (VolumeSet& set : s.sets) set = VolumeSet();
+    s.cur = s.prev = -1;
+    s.secondSaid = false;
+}
+
 bool ensure_device(State& s, ID3D11Device* device) {
     if (s.device.Get() == device) return s.vs && s.ps && s.constants && s.gpuConstants && s.raster;
     // Another device (a game that made its device again): everything of the old one let go.
+    reset_volumes(s);
     for (auto& view : s.slots)
         for (Slot& slot : view) slot = Slot();
     for (EyeCall& e : s.eyes) e = EyeCall();
@@ -578,6 +1023,501 @@ bool ensure_slot(ID3D11Device* device, Slot& slot, unsigned w, unsigned h) {
     slot.motionSrv = made.motionSrv, slot.depthSrv = made.depthSrv;
     slot.w = w, slot.h = h;
     return true;
+}
+
+// ---- Moving volumes ----
+
+// A volume issue line, once per view and purpose for each new reason (and every 1000th of the same).
+void volume_note(const char* mod, int view, int purpose, Slot& slot, const std::string& why) {
+    ++slot.volIssues;
+    const bool said = std::find(slot.volSaid.begin(), slot.volSaid.end(), why) != slot.volSaid.end();
+    if (said && slot.volIssues % 1000 != 0) return;
+    if (!said && slot.volSaid.size() < 64) slot.volSaid.push_back(why);
+    logf("vectors: %s: view %d (%s): volumes: %s (%llu so far)", mod, view, purpose_text(purpose), why.c_str(),
+         slot.volIssues);
+}
+
+std::shared_future<VolBlobs> vol_blobs(State& s) {
+    std::lock_guard guard(s.compileMutex);
+    if (!s.volBlobs.valid())
+        s.volBlobs =
+            std::async(std::launch::async, [] {
+                while (holdCompile.load()) Sleep(1);  // (the tests' hold)
+                VolBlobs b;
+                const unsigned long long start = GetTickCount64();
+                ComPtr<ID3DBlob> errors;
+                const D3D_SHADER_MACRO gpu[] = {{"GPU_CAMERA", "1"}, {nullptr, nullptr}};
+                const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+                const auto compile = [&](const D3D_SHADER_MACRO* defines, const char* entry, const char* target,
+                                         ComPtr<ID3DBlob>& out) {
+                    return SUCCEEDED(D3DCompile(kVolumeShader, sizeof(kVolumeShader) - 1, "vectors_volumes", defines,
+                                                nullptr, entry, target, flags, 0, &out, &errors));
+                };
+                if (!compile(nullptr, "pair", "ps_4_0", b.pair) || !compile(nullptr, "prep", "ps_4_0", b.prep) ||
+                    !compile(gpu, "prep", "ps_4_0", b.prepGpu) || !compile(nullptr, "proxy_vs", "vs_4_0", b.proxyVs) ||
+                    !compile(nullptr, "proxy_ps", "ps_4_0", b.proxyPs)) {
+                    b.pair.Reset(), b.prep.Reset(), b.prepGpu.Reset(), b.proxyVs.Reset(), b.proxyPs.Reset();
+                    b.errors = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "";
+                }
+                b.ms = GetTickCount64() - start;
+                return b;
+            }).share();
+    return s.volBlobs;
+}
+
+// The volumes' shaders and fixed objects on this device: 1 made, 0 still being compiled, -1 can't be made (said once).
+int ensure_volume_shaders(State& s, ID3D11Device* device) {
+    if (s.psProxy && s.volConstants && s.volDepthState) return 1;
+    if (s.volShadersFailed) return -1;
+    const std::shared_future<VolBlobs> blobs = vol_blobs(s);
+    if (blobs.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 0;
+    const VolBlobs& b = blobs.get();
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = sizeof(VolConstants), bd.Usage = D3D11_USAGE_DEFAULT, bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_DEPTH_STENCIL_DESC dd{};
+    dd.DepthEnable = TRUE, dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL, dd.DepthFunc = D3D11_COMPARISON_LESS;
+    if (!b.pair || !b.prep || !b.prepGpu || !b.proxyVs || !b.proxyPs ||
+        FAILED(device->CreatePixelShader(b.pair->GetBufferPointer(), b.pair->GetBufferSize(), nullptr, &s.psPair)) ||
+        FAILED(device->CreatePixelShader(b.prep->GetBufferPointer(), b.prep->GetBufferSize(), nullptr, &s.psPrep)) ||
+        FAILED(device->CreatePixelShader(b.prepGpu->GetBufferPointer(), b.prepGpu->GetBufferSize(), nullptr,
+                                         &s.psPrepGpu)) ||
+        FAILED(device->CreateVertexShader(b.proxyVs->GetBufferPointer(), b.proxyVs->GetBufferSize(), nullptr,
+                                          &s.vsProxy)) ||
+        FAILED(device->CreatePixelShader(b.proxyPs->GetBufferPointer(), b.proxyPs->GetBufferSize(), nullptr,
+                                         &s.psProxy)) ||
+        FAILED(device->CreateBuffer(&bd, nullptr, &s.volConstants)) ||
+        FAILED(device->CreateDepthStencilState(&dd, &s.volDepthState))) {
+        s.vsProxy.Reset(), s.psPair.Reset(), s.psPrep.Reset(), s.psPrepGpu.Reset(), s.psProxy.Reset();
+        s.volConstants.Reset(), s.volDepthState.Reset();
+        s.volShadersFailed = true;
+        logf("vectors: the volume shaders couldn't be made on this device%s%s", b.errors.empty() ? "" : ": ",
+             b.errors.c_str());
+        return -1;
+    }
+    logf("vectors: the volume shaders made on this device (compiled in %llu ms on a thread of their own)", b.ms);
+    return 1;
+}
+
+// A call's volume input as the CPU checks it. Nothing here fails the call: what is wrong skips volumes (said).
+struct VolumeInput {
+    bool active = false;
+    unsigned handed = 0, skipped = 0, taken = 0;
+    std::vector<VolumeRecord> records;  // the first min(handed, 256), ok or not (the index is the pairing's)
+    bool numbers = false, beforeHanded = false, nearest = false;
+    float maxMove = kDefaultMaxMove;
+    ComPtr<ID3D11Buffer> buffer, bufferBefore;
+    unsigned region = 0, offset = 0, stride = 0;  // bytes of the buffers copied, from `offset`
+    bool columnMajor = false;
+    std::vector<float> now, before;  // numbers as the shader takes them (hi rows then lo rows, 8 float4 a volume)
+    uint64_t sig = 0;
+    std::vector<std::string> issues;
+};
+
+// A volume buffer as the core takes it, or why not ("" when it can).
+std::string volume_buffer_problem(void* p, const char* which, const SqvfrVectorsView& in, unsigned count,
+                                  ID3D11Device* device, ComPtr<ID3D11Buffer>& out, unsigned& region) {
+    char why[256];
+    if (FAILED(static_cast<IUnknown*>(p)->QueryInterface(IID_PPV_ARGS(&out)))) {
+        std::snprintf(why, sizeof(why), "the %s isn't an ID3D11Buffer", which);
+        return why;
+    }
+    D3D11_BUFFER_DESC desc;
+    out->GetDesc(&desc);
+    ComPtr<ID3D11Device> d;
+    out->GetDevice(&d);
+    if (d.Get() != device) {
+        std::snprintf(why, sizeof(why), "the %s belongs to another device than the context's", which);
+        return why;
+    }
+    if (desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) {
+        std::snprintf(why, sizeof(why), "the %s is a structured buffer (the core copies from a plain one)", which);
+        return why;
+    }
+    if (in.volumeOffset % 16 || in.volumeStride % 16 || in.volumeStride < 64) {
+        std::snprintf(why, sizeof(why),
+                      "the %s's offset %u or stride %u isn't usable (multiples of 16, the stride at least 64)", which,
+                      in.volumeOffset, in.volumeStride);
+        return why;
+    }
+    const unsigned long long bytes = static_cast<unsigned long long>(count - 1) * in.volumeStride + 64;
+    if (bytes > kVolumeBufferMax) {
+        std::snprintf(why, sizeof(why),
+                      "the %s's %u matrices every %u bytes span %llu bytes (the core copies at most %u)", which, count,
+                      in.volumeStride, bytes, kVolumeBufferMax);
+        return why;
+    }
+    if (in.volumeOffset + bytes > desc.ByteWidth) {
+        std::snprintf(why, sizeof(why), "the %s is %u bytes: %u matrices from byte %u every %u bytes don't fit", which,
+                      desc.ByteWidth, count, in.volumeOffset, in.volumeStride);
+        return why;
+    }
+    region = static_cast<unsigned>(bytes);
+    return "";
+}
+
+void matrix_floats(const double* m, float* out) {  // 4x4 as 8 float4: hi rows, then lo rows
+    for (int i = 0; i < 16; ++i) split(m[i], out[i], out[16 + i]);
+}
+
+VolumeInput volume_input(const SqvfrVectorsView& in, ID3D11Device* device) {
+    VolumeInput v;
+    char why[256];
+    v.handed = in.volumeCount;
+    if (!in.volumeCount) return v;
+    const auto none = [&](const std::string& reason) {
+        v.issues.push_back(reason);
+        v.skipped = v.handed, v.taken = 0, v.records.clear();
+        return v;
+    };
+    if (!in.volumes) {
+        std::snprintf(why, sizeof(why), "volumeCount %u but no volumes array: none taken", in.volumeCount);
+        return none(why);
+    }
+    if (in.volumes->size < offsetof(SqvfrVectorsVolume, extents) + sizeof(float[3])) {
+        std::snprintf(why, sizeof(why),
+                      "the first volume's size %u doesn't reach its extents (each volume's size is the array's "
+                      "stride): none taken",
+                      in.volumes->size);
+        return none(why);
+    }
+    const unsigned n = (std::min)(in.volumeCount, kMaxVolumes);
+    if (in.volumeCount > kMaxVolumes) {
+        std::snprintf(why, sizeof(why), "volumeCount %u is over the %u the core takes: the first %u taken",
+                      in.volumeCount, kMaxVolumes, kMaxVolumes);
+        v.issues.push_back(why);
+        v.skipped += in.volumeCount - kMaxVolumes;
+    }
+    if (in.volumeLayout & ~1u) return none("a volume layout bit the core doesn't know: none taken");
+    if (in.volumeFlags & ~1u) v.issues.push_back("a volume flag the core doesn't know (ignored)");
+    v.nearest = (in.volumeFlags & SQVFR_VECTORS_VOLUMES_PAIR_NEAREST) != 0;
+    if (in.volumeMaxMove > 0 && std::isfinite(in.volumeMaxMove))
+        v.maxMove = in.volumeMaxMove;
+    else if (in.volumeMaxMove != 0)
+        v.issues.push_back("volumeMaxMove below 0 or not finite: the default 3 taken");
+    v.records.resize(n);
+    for (unsigned i = 0; i < n; ++i) {
+        v.records[i] = volume_record(sqvfr::read_sized(sqvfr::sized_at(in.volumes, i)));
+        if (!v.records[i].ok) {
+            std::snprintf(why, sizeof(why), "a volume skipped: %s", v.records[i].why);
+            v.issues.push_back(why);
+        }
+    }
+    if (in.volumeMatrices) {
+        v.numbers = true;
+        v.beforeHanded = in.volumeMatricesBefore != nullptr;
+        v.now.assign(static_cast<size_t>(n) * 32, 0.0f);
+        if (v.beforeHanded) v.before.assign(static_cast<size_t>(n) * 32, 0.0f);
+        for (unsigned i = 0; i < n; ++i) {
+            const double* m = in.volumeMatrices + static_cast<size_t>(i) * 16;
+            if (!finite_matrix(m)) {
+                if (v.records[i].ok) v.issues.push_back("a volume skipped: a world matrix that isn't finite");
+                v.records[i].ok = false;
+            } else {
+                matrix_floats(m, &v.now[static_cast<size_t>(i) * 32]);
+            }
+            if (v.beforeHanded) {  // one not finite: no frame before for it (left zero)
+                const double* b = in.volumeMatricesBefore + static_cast<size_t>(i) * 16;
+                if (finite_matrix(b)) matrix_floats(b, &v.before[static_cast<size_t>(i) * 32]);
+            }
+        }
+    } else if (in.volumeBuffer) {
+        std::string problem =
+            volume_buffer_problem(in.volumeBuffer, "volume buffer", in, n, device, v.buffer, v.region);
+        if (!problem.empty()) return none(problem + ": none taken");
+        v.offset = in.volumeOffset, v.stride = in.volumeStride;
+        v.columnMajor = (in.volumeLayout & SQVFR_VECTORS_CAMERA_COLUMN_MAJOR) != 0;
+        if (in.volumeBufferBefore) {
+            unsigned regionBefore = 0;
+            problem = volume_buffer_problem(in.volumeBufferBefore, "frame before's volume buffer", in, n, device,
+                                            v.bufferBefore, regionBefore);
+            if (problem.empty())
+                v.beforeHanded = true;
+            else
+                v.issues.push_back(problem + ": the core's own copy used instead"), v.bufferBefore.Reset();
+        }
+    } else {
+        return none("volumes without world matrices (neither volumeMatrices nor volumeBuffer): none taken");
+    }
+    for (const VolumeRecord& r : v.records) r.ok ? ++v.taken : ++v.skipped;
+    v.active = v.taken > 0;
+    // What decides whether a later call in the frame hands the same input.
+    uint64_t h = fnv(&in.volumeCount, sizeof(in.volumeCount));
+    h = fnv(&in.volumeFlags, sizeof(in.volumeFlags), h);
+    h = fnv(&v.maxMove, sizeof(v.maxMove), h);
+    h = fnv(&in.volumeLayout, sizeof(in.volumeLayout), h);
+    h = fnv(&in.volumeOffset, sizeof(in.volumeOffset), h);
+    h = fnv(&in.volumeStride, sizeof(in.volumeStride), h);
+    void* pointers[2] = {v.buffer.Get(), v.bufferBefore.Get()};
+    h = fnv(pointers, sizeof(pointers), h);
+    for (const VolumeRecord& r : v.records) {
+        h = fnv(&r.ok, sizeof(r.ok), h);
+        h = fnv(&r.shape, sizeof(r.shape), h), h = fnv(&r.group, sizeof(r.group), h),
+        h = fnv(&r.flags, sizeof(r.flags), h);
+        h = fnv(r.centre, sizeof(r.centre), h), h = fnv(r.extents, sizeof(r.extents), h),
+        h = fnv(r.axis, sizeof(r.axis), h);
+    }
+    if (!v.now.empty()) h = fnv(v.now.data(), v.now.size() * sizeof(float), h);
+    if (!v.before.empty()) h = fnv(v.before.data(), v.before.size() * sizeof(float), h) ^ 1;
+    v.sig = h;
+    return v;
+}
+
+// A default-usage buffer read as float4s (Buffer<float4>), at least `bytes`.
+bool ensure_float4_buffer(ID3D11Device* device, ComPtr<ID3D11Buffer>& b, ComPtr<ID3D11ShaderResourceView>& srv,
+                          unsigned& have, unsigned bytes) {
+    if (b && have >= bytes) return true;
+    const unsigned size = (std::max)(bytes, 16384u);
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = size, bd.Usage = D3D11_USAGE_DEFAULT, bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT, sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sd.Buffer.FirstElement = 0, sd.Buffer.NumElements = size / 16;
+    ComPtr<ID3D11Buffer> nb;
+    ComPtr<ID3D11ShaderResourceView> ns;
+    if (FAILED(device->CreateBuffer(&bd, nullptr, &nb)) || FAILED(device->CreateShaderResourceView(nb.Get(), &sd, &ns)))
+        return false;
+    b = nb, srv = ns, have = size;
+    return true;
+}
+
+bool ensure_set(ID3D11Device* device, VolumeSet& set) {
+    if (set.pairing && set.shapes) return true;
+    unsigned shapesBytes = 0;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kMaxVolumes, td.Height = 1, td.MipLevels = td.ArraySize = 1, td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT, td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    return ensure_float4_buffer(device, set.shapes, set.shapesSrv, shapesBytes, kMaxVolumes * 64) &&
+           SUCCEEDED(device->CreateTexture2D(&td, nullptr, &set.pairing)) &&
+           SUCCEEDED(device->CreateRenderTargetView(set.pairing.Get(), nullptr, &set.pairingRtv)) &&
+           SUCCEEDED(device->CreateShaderResourceView(set.pairing.Get(), nullptr, &set.pairingSrv));
+}
+
+bool ensure_volume_slot(ID3D11Device* device, Slot& slot) {
+    if (slot.prep && slot.volRead) return true;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kPrepWidth, td.Height = kPrepHeight, td.MipLevels = td.ArraySize = 1, td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT, td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    D3D11_TEXTURE2D_DESC rd = td;
+    rd.Width = kMaxVolumes, rd.Height = 2, rd.Usage = D3D11_USAGE_STAGING, rd.BindFlags = 0;
+    rd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    return SUCCEEDED(device->CreateTexture2D(&td, nullptr, &slot.prep)) &&
+           SUCCEEDED(device->CreateRenderTargetView(slot.prep.Get(), nullptr, &slot.prepRtv)) &&
+           SUCCEEDED(device->CreateShaderResourceView(slot.prep.Get(), nullptr, &slot.prepSrv)) &&
+           SUCCEEDED(device->CreateTexture2D(&rd, nullptr, &slot.volRead));
+}
+
+bool ensure_volume_depth(State& s, ID3D11Device* device, unsigned w, unsigned h) {
+    if (s.volDsv && s.volDepthW >= w && s.volDepthH >= h) return true;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = (std::max)(w, s.volDepthW), td.Height = (std::max)(h, s.volDepthH);
+    td.MipLevels = td.ArraySize = 1, td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_D32_FLOAT, td.Usage = D3D11_USAGE_DEFAULT, td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    ComPtr<ID3D11Texture2D> t;
+    ComPtr<ID3D11DepthStencilView> v;
+    if (FAILED(device->CreateTexture2D(&td, nullptr, &t)) ||
+        FAILED(device->CreateDepthStencilView(t.Get(), nullptr, &v)))
+        return false;
+    s.volDepth = t, s.volDsv = v, s.volDepthW = td.Width, s.volDepthH = td.Height;
+    return true;
+}
+
+// The shapes as the shaders take them: per volume (shape, group low 16, group high 16, ok), (centre, object volume),
+// (extents, 1 wins over the head box), (axis, 0).
+void shape_floats(const std::vector<VolumeRecord>& records, std::vector<float>& out) {
+    out.assign(records.size() * 16, 0.0f);
+    for (size_t i = 0; i < records.size(); ++i) {
+        const VolumeRecord& r = records[i];
+        float* f = &out[i * 16];
+        f[0] = static_cast<float>(r.shape), f[1] = static_cast<float>(r.group & 0xffffu);
+        f[2] = static_cast<float>(r.group >> 16), f[3] = r.ok ? 1.0f : 0.0f;
+        f[4] = r.centre[0], f[5] = r.centre[1], f[6] = r.centre[2], f[7] = static_cast<float>(r.objectVolume);
+        f[8] = r.extents[0], f[9] = r.extents[1], f[10] = r.extents[2];
+        f[11] = (r.flags & SQVFR_VOLUME_OVER_HEAD_BOX) ? 1.0f : 0.0f;
+        f[12] = r.axis[0], f[13] = r.axis[1], f[14] = r.axis[2];
+    }
+}
+
+// (A constant buffer takes only whole updates: `whole`.)
+void update_buffer(ID3D11DeviceContext* context, ID3D11Buffer* b, const void* data, unsigned bytes, CallCost& cost,
+                   bool whole = false) {
+    if (!bytes) return;
+    const D3D11_BOX box{0, 0, 0, bytes, 1, 1};
+    context->UpdateSubresource(b, 0, whole ? nullptr : &box, data, 0, 0);
+    ++cost.updates;
+}
+
+// This frame's volume set for the call: the frame's shared one when this call hands the same input, else made now
+// (copies, uploads and the pairing draw). Null: it couldn't be made (said).
+VolumeSet* volume_set(State& s, ID3D11DeviceContext* context, ID3D11Device* device, VolumeInput& vi, const char* mod,
+                      int view, int purpose, Slot& slot) {
+    const unsigned long long frame = s.frames.load(std::memory_order_relaxed);
+    if (s.cur >= 0 && s.sets[s.cur].valid && s.sets[s.cur].frame == frame && s.sets[s.cur].sig == vi.sig)
+        return &s.sets[s.cur];
+    int target;
+    if (s.cur >= 0 && s.sets[s.cur].valid && s.sets[s.cur].frame == frame) {
+        target = 0;  // another input in this frame: the third set, for this call alone
+        while (target == s.cur || target == s.prev) ++target;
+        if (!s.secondSaid) {
+            s.secondSaid = true;
+            logf(
+                "vectors: %s: view %d (%s): volumes: a second, different volume input in one frame: made for this call "
+                "alone; the frame's first input stays the next frame's frame before (said once)",
+                mod, view, purpose_text(purpose));
+        }
+    } else {
+        const bool consecutive = s.cur >= 0 && s.sets[s.cur].valid && s.sets[s.cur].frame + 1 == frame;
+        s.prev = consecutive ? s.cur : -1;
+        target = 0;
+        while (target == s.prev) ++target;
+        s.cur = target;
+    }
+    VolumeSet& set = s.sets[target];
+    set.valid = false;
+    if (!ensure_set(device, set)) {
+        volume_note(mod, view, purpose, slot, "the volume set's textures couldn't be made: none taken");
+        return nullptr;
+    }
+    CallCost& cost = s.cost;
+    const unsigned n = static_cast<unsigned>(vi.records.size());
+    set.count = n, set.records = vi.records, set.sig = vi.sig, set.frame = frame, set.nearest = vi.nearest;
+    std::vector<float> shapes;
+    shape_floats(vi.records, shapes);
+    update_buffer(context, set.shapes.Get(), shapes.data(), static_cast<unsigned>(shapes.size() * sizeof(float)), cost);
+    // This frame's matrices: numbers uploaded as hi + lo floats; a buffer's range copied on the GPU.
+    const unsigned bytes = vi.numbers ? n * 128 : vi.region;
+    if (!ensure_float4_buffer(device, set.matrices, set.matricesSrv, set.matricesBytes, bytes) ||
+        (vi.beforeHanded && !ensure_float4_buffer(device, set.handed, set.handedSrv, set.handedBytes, bytes))) {
+        volume_note(mod, view, purpose, slot, "the core's copies of the volume matrices couldn't be made: none taken");
+        return nullptr;
+    }
+    if (vi.numbers) {
+        update_buffer(context, set.matrices.Get(), vi.now.data(), bytes, cost);
+        if (vi.beforeHanded) update_buffer(context, set.handed.Get(), vi.before.data(), bytes, cost);
+        set.layout[0] = 8, set.layout[1] = 1, set.layout[2] = 0;
+    } else {  // the range from the first matrix on: volume i's at i x stride in the copy
+        const D3D11_BOX range{vi.offset, 0, 0, vi.offset + vi.region, 1, 1};
+        context->CopySubresourceRegion(set.matrices.Get(), 0, 0, 0, 0, vi.buffer.Get(), 0, &range);
+        ++cost.copies;
+        if (vi.beforeHanded) {
+            context->CopySubresourceRegion(set.handed.Get(), 0, 0, 0, 0, vi.bufferBefore.Get(), 0, &range);
+            ++cost.copies;
+        }
+        set.layout[0] = static_cast<float>(vi.stride / 16), set.layout[1] = 0;
+        set.layout[2] = vi.columnMajor ? 1.0f : 0.0f;
+    }
+    set.layout[3] = 0;
+    set.beforeHanded = vi.beforeHanded;
+    // The frame before's: the mod's (index pairing), the core's copy of the frame before's set, or none.
+    const VolumeSet* prev = s.prev >= 0 && s.prev != target ? &s.sets[s.prev] : nullptr;
+    if (vi.beforeHanded) {
+        set.beforeMatrices = set.handedSrv, set.beforeShapes = set.shapesSrv, set.beforeCount = n;
+        std::memcpy(set.beforeLayout, set.layout, sizeof(set.layout));
+    } else if (prev) {
+        set.beforeMatrices = prev->matricesSrv, set.beforeShapes = prev->shapesSrv, set.beforeCount = prev->count;
+        std::memcpy(set.beforeLayout, prev->layout, sizeof(set.layout));
+    } else {
+        set.beforeMatrices = set.matricesSrv, set.beforeShapes = set.shapesSrv, set.beforeCount = 0;
+        std::memcpy(set.beforeLayout, set.layout, sizeof(set.layout));
+    }
+    const bool nearest = vi.nearest && !vi.beforeHanded;
+    // Had a frame before to pair with (the CPU's count; whether it paired is the GPU's, read back late).
+    set.withBefore = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        if (!vi.records[i].ok) continue;
+        bool has = vi.beforeHanded;
+        if (!has && prev && !nearest) has = i < prev->count && prev->records[i].ok;
+        if (!has && prev && nearest)
+            for (const VolumeRecord& r : prev->records) has = has || (r.ok && r.group == vi.records[i].group);
+        set.withBefore += has ? 1 : 0;
+    }
+    // The pairing draw: one texel per volume.
+    VolConstants k{};
+    k.counts[0] = static_cast<float>(n), k.counts[1] = static_cast<float>(set.beforeCount);
+    k.counts[2] = nearest ? 1.0f : 0.0f, k.counts[3] = vi.maxMove;
+    std::memcpy(k.nowLayout, set.layout, sizeof(k.nowLayout));
+    std::memcpy(k.beforeLayout, set.beforeLayout, sizeof(k.beforeLayout));
+    update_buffer(context, s.volConstants.Get(), &k, sizeof(k), cost, true);
+    context->OMSetRenderTargets(1, set.pairingRtv.GetAddressOf(), nullptr);
+    ID3D11ShaderResourceView* srvs[4] = {set.shapesSrv.Get(), set.beforeShapes.Get(), set.matricesSrv.Get(),
+                                         set.beforeMatrices.Get()};
+    context->PSSetShaderResources(2, 4, srvs);
+    context->PSSetConstantBuffers(0, 1, s.volConstants.GetAddressOf());
+    context->VSSetShader(s.vs.Get(), nullptr, 0);
+    context->PSSetShader(s.psPair.Get(), nullptr, 0);
+    context->OMSetDepthStencilState(nullptr, 0);
+    const D3D11_VIEWPORT vp{0, 0, static_cast<float>(kMaxVolumes), 1, 0, 1};
+    context->RSSetViewports(1, &vp);
+    context->Draw(3, 0);
+    ++cost.draws;
+    set.valid = target == s.cur;  // (the third set is never a frame before)
+    return &set;
+}
+
+// The volumes' late probe: what the GPU made of a call some calls ago (never waited for), into the slot's late counts;
+// a line at the first read-back, when the input's form changes or a matrix can't be used, and every 90 calls with
+// vectors_service_log.
+void volume_read_late(State& s, ID3D11DeviceContext* context, const char* mod, int view, int purpose, Slot& slot) {
+    if (!slot.volPending) return;
+    context_hooks::Bypass bypass;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(context->Map(slot.volRead.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) return;
+    std::vector<float> pairing(kMaxVolumes * 4), info(kMaxVolumes * 4);
+    std::memcpy(pairing.data(), m.pData, pairing.size() * sizeof(float));
+    std::memcpy(info.data(), static_cast<const char*>(m.pData) + m.RowPitch, info.size() * sizeof(float));
+    context->Unmap(slot.volRead.Get(), 0);
+    slot.volPending = false;
+    ++slot.volProbes;
+    int paired = 0, jumped = 0, unpaired = 0, noInverse = 0;
+    for (unsigned i = 0; i < slot.volProbeCount; ++i) {
+        const float why = pairing[i * 4 + 2], valid = info[i * 4];
+        if (why == 3 || (why == 0 && valid < -0.5f))
+            ++noInverse;
+        else if (why == 0 && valid > 0.5f)
+            ++paired;
+        else if (why == 2)
+            ++jumped;
+        else if (why == 1 || why == 5)
+            ++unpaired;
+    }
+    slot.latePaired = paired, slot.lateJumped = jumped, slot.lateUnpaired = unpaired, slot.lateNoInverse = noInverse;
+    slot.lateAt = slot.volCopiedAt;
+    const std::string key = slot.volProbeForm + (noInverse ? "; some can't be used" : "") + (paired ? "; paired" : "");
+    const bool verboseDue = s.verbose.load(std::memory_order_relaxed) && slot.calls >= slot.volLoggedAt + 90;
+    if (key == slot.volProbeKey && !verboseDue) return;
+    slot.volProbeKey = key;
+    slot.volLoggedAt = slot.calls;
+    std::string each;
+    for (unsigned i = 0; i < slot.volProbeCount && i < 8; ++i) {
+        const float* p = &pairing[i * 4];
+        const float* f = &info[i * 4];
+        char one[200];
+        if (p[2] == 4) {
+            std::snprintf(one, sizeof(one), "; #%u skipped at the call", i);
+        } else if (p[2] == 3 || f[0] < -0.5f) {
+            std::snprintf(one, sizeof(one),
+                          "; #%u (group %u): a world matrix or the camera can't be inverted or isn't affine (all "
+                          "zero? a wrong offset, stride or layout?)",
+                          i, slot.volProbeGroups[i]);
+        } else {
+            char world[48] = "no frame before", camera[48] = "";
+            if (p[2] != 1 && p[2] != 5) std::snprintf(world, sizeof(world), "%.3f m a frame against the world", p[1]);
+            if (f[3] >= 0) std::snprintf(camera, sizeof(camera), ", %.3f against the camera", f[3]);
+            std::snprintf(one, sizeof(one), "; #%u (group %u): %.1f m away, %s%s, inverts%s", i, slot.volProbeGroups[i],
+                          f[2], world, camera,
+                          p[2] == 2   ? " (further than the most a frame: no frame before)"
+                          : p[2] == 5 ? " (no one-to-one pair)"
+                                      : "");
+        }
+        each += one;
+    }
+    logf(
+        "vectors: %s: view %d (%s): volumes (read back %llu calls late): %u in the set, %d paired, %d further than "
+        "%.2f m a "
+        "frame, %d without a pair, %d with a matrix that can't be used%s",
+        mod, view, purpose_text(purpose), slot.calls - slot.volCopiedAt, slot.volProbeCount, paired, jumped,
+        slot.volProbeMaxMove, unpaired, noInverse, each.c_str());
 }
 
 int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVectorsView* inPtr, SqvfrVectorsOut* out) {
@@ -736,6 +1676,25 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
             return 0;
         }
     }
+    s.cost = CallCost();
+    // Moving volumes: checked on the CPU; whatever is wrong skips volumes (said) and the world's vectors are made.
+    VolumeInput vi = volume_input(in, device.Get());
+    for (const std::string& issue : vi.issues) volume_note(mod, view, purpose, slot, issue);
+    if (vi.active) {
+        const int made = ensure_volume_shaders(s, device.Get());
+        const char* no = made < 0 ? "the volume shaders couldn't be made on this device: none taken"
+                         : made == 0
+                             ? "the volume shaders are being made (on a thread of their own, at the first call that "
+                               "hands volumes): none taken this frame"
+                             : nullptr;
+        if (!no && (!ensure_volume_slot(device.Get(), slot) || !ensure_volume_depth(s, device.Get(), w, h)))
+            no = "the volumes' textures couldn't be made: none taken";
+        if (no) {
+            volume_note(mod, view, purpose, slot, no);
+            vi.skipped += vi.taken, vi.taken = 0, vi.active = false;
+        }
+    }
+    volume_read_late(s, context, mod, view, purpose, slot);
     // A probe asked before: its verdict, if the GPU has it (never waiting).
     if (slot.probePending) {
         context_hooks::Bypass bypass;
@@ -852,6 +1811,11 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         boxOption = in.headBoxOn ? kShape : kNotAsked;
         removeOption = in.removeHead ? kShape : kNotAsked;
     }
+    // The volumes' head path, as the GPU cameras' (either way of handing the cameras).
+    dlss::M4 volHeadRel = dlss::identity(), volHeadInv = dlss::identity();
+    if ((before || boxStill) && dlss::invert(headNow, volHeadInv))
+        volHeadRel = dlss::mul(volHeadInv, before ? headBefore : headNow);
+    VolumeSet* volumeSet = nullptr;
 
     Constants c{};
     to_floats(mats.world, c.r);
@@ -930,9 +1894,15 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         spec.vsCb = {0, 3};
         spec.psCb = {0, 1};
         spec.psSrv = {0, 1};
+        if (vi.active) {  // the volumes' passes bind more (only then: a call without them puts back what it did)
+            spec.psCb = {0, 3};
+            spec.vsSrv = {0, 3};
+            spec.psSrv = {0, 7};
+        }
         spec.unbindFirst = true;
         d3d11_state::Guard<> guard(context, spec);
         ID3D11Buffer* constants = gpu ? s.gpuConstants.Get() : s.constants.Get();
+        ID3D11Buffer* cams[3] = {};
         if (gpu) {
             context->UpdateSubresource(constants, 0, nullptr, &g, 0, 0);
             // The game's buffer copied on the GPU into the core's own (never mapped or read back): the camera as it
@@ -944,10 +1914,10 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
                 const D3D11_BOX beforeBox{0, 0, 0, camBeforeDesc.ByteWidth, 1, 1};
                 context->CopySubresourceRegion(slot.cameras[3].Get(), 0, 0, 0, 0, camBefore.Get(), 0, &beforeBox);
             }
-            ID3D11Buffer* cams[3] = {constants, slot.cameras[copyTo].Get(),
-                                     camBefore         ? slot.cameras[3].Get()
-                                     : beforeCopy >= 0 ? slot.cameras[beforeCopy].Get()
-                                                       : slot.cameras[copyTo].Get()};
+            cams[0] = constants, cams[1] = slot.cameras[copyTo].Get();
+            cams[2] = camBefore         ? slot.cameras[3].Get()
+                      : beforeCopy >= 0 ? slot.cameras[beforeCopy].Get()
+                                        : slot.cameras[copyTo].Get();
             context->VSSetConstantBuffers(0, 3, cams);
         } else {
             context->UpdateSubresource(constants, 0, nullptr, &c, 0, 0);
@@ -971,6 +1941,7 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
         const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
         context->RSSetViewports(1, &vp);
         context->Draw(3, 0);
+        ++s.cost.draws;
         if (probe) {  // the same vertex shader's verdict into the probe's 1x1 target, copied for a later read
             context->OMSetRenderTargets(1, slot.probeRtv.GetAddressOf(), nullptr);
             const D3D11_VIEWPORT one{0, 0, 1, 1, 0, 1};
@@ -978,6 +1949,85 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
             context->PSSetShader(s.psProbe.Get(), nullptr, 0);
             context->Draw(3, 0);
             context->CopyResource(slot.probeRead.Get(), slot.probeTarget.Get());
+            ++s.cost.draws, ++s.cost.copies;
+        }
+        if (vi.active) volumeSet = volume_set(s, context, device.Get(), vi, mod, view, purpose, slot);
+        if (volumeSet) {
+            // This view's prep: per volume K, C, R and its validity; column 256 the view's head path.
+            VolConstants k{};
+            to_floats(volHeadRel, k.headRel);
+            to_floats(volHeadInv, k.headInv);
+            if (gpu) {
+                to_floats(postNow, k.post);
+                to_floats(postBefore, k.postBefore);
+                std::memcpy(k.cam, g.cam, sizeof(k.cam));
+                std::memcpy(k.camFlags, g.camFlags, sizeof(k.camFlags));
+            } else {
+                to_floats(dlss::identity(), k.post);
+                to_floats(dlss::identity(), k.postBefore);
+                for (int i = 0; i < 16; ++i) {
+                    split(viewNow[i], k.vHi[i], k.vLo[i]);
+                    split(viewBefore[i], k.vbHi[i], k.vbLo[i]);
+                }
+                to_floats(projNow, k.pNow);
+                to_floats(projBefore, k.pBefore);
+            }
+            std::memcpy(k.js, c.js, sizeof(k.js));
+            std::memcpy(k.origin, c.origin, sizeof(k.origin));
+            std::memcpy(k.head, c.head, sizeof(k.head));
+            std::memcpy(k.boxMin, c.boxMin, sizeof(k.boxMin));
+            std::memcpy(k.boxMax, c.boxMax, sizeof(k.boxMax));
+            k.counts[0] = static_cast<float>(volumeSet->count);
+            k.counts[1] = static_cast<float>(volumeSet->beforeCount);
+            k.counts[3] = vi.maxMove;
+            std::memcpy(k.nowLayout, volumeSet->layout, sizeof(k.nowLayout));
+            std::memcpy(k.beforeLayout, volumeSet->beforeLayout, sizeof(k.beforeLayout));
+            ID3D11Buffer* volConstants = s.volConstants.Get();
+            update_buffer(context, volConstants, &k, sizeof(k), s.cost, true);
+            context->OMSetRenderTargets(1, slot.prepRtv.GetAddressOf(), nullptr);
+            ID3D11ShaderResourceView* prepIn[5] = {volumeSet->shapesSrv.Get(), volumeSet->beforeShapes.Get(),
+                                                   volumeSet->matricesSrv.Get(), volumeSet->beforeMatrices.Get(),
+                                                   volumeSet->pairingSrv.Get()};
+            context->PSSetShaderResources(2, 5, prepIn);
+            ID3D11Buffer* prepCb[3] = {volConstants, cams[1], cams[2]};
+            context->PSSetConstantBuffers(0, gpu ? 3 : 1, prepCb);
+            context->VSSetShader(s.vs.Get(), nullptr, 0);
+            context->PSSetShader(gpu ? s.psPrepGpu.Get() : s.psPrep.Get(), nullptr, 0);
+            context->OMSetDepthStencilState(nullptr, 0);
+            const D3D11_VIEWPORT pv{0, 0, static_cast<float>(kPrepWidth), static_cast<float>(kPrepHeight), 0, 1};
+            context->RSSetViewports(1, &pv);
+            context->Draw(3, 0);
+            ++s.cost.draws;
+            // The proxies: each volume's rectangle, the smallest volume kept by the depth test.
+            context->ClearDepthStencilView(s.volDsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+            ++s.cost.clears;
+            context->OMSetRenderTargets(1, slot.motionRtv.GetAddressOf(), s.volDsv.Get());
+            context->OMSetDepthStencilState(s.volDepthState.Get(), 0);
+            ID3D11ShaderResourceView* vsIn[2] = {slot.prepSrv.Get(), volumeSet->shapesSrv.Get()};
+            context->VSSetShaderResources(1, 2, vsIn);
+            ID3D11ShaderResourceView* psIn[3] = {depthSrv.Get(), slot.prepSrv.Get(), volumeSet->shapesSrv.Get()};
+            context->PSSetShaderResources(0, 3, psIn);
+            context->VSSetConstantBuffers(0, 1, &volConstants);
+            context->PSSetConstantBuffers(0, 1, &volConstants);
+            context->VSSetShader(s.vsProxy.Get(), nullptr, 0);
+            context->PSSetShader(s.psProxy.Get(), nullptr, 0);
+            context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            context->RSSetViewports(1, &vp);
+            context->DrawInstanced(4, volumeSet->count, 0, 0);
+            ++s.cost.draws;
+            s.cost.instances += volumeSet->count;
+            if (!slot.volPending) {  // the late probe: the frame's pairing row and this view's validity row
+                const D3D11_BOX pairRow{0, 0, 0, kMaxVolumes, 1, 1}, infoRow{0, 12, 0, kMaxVolumes, 13, 1};
+                context->CopySubresourceRegion(slot.volRead.Get(), 0, 0, 0, 0, volumeSet->pairing.Get(), 0, &pairRow);
+                context->CopySubresourceRegion(slot.volRead.Get(), 0, 0, 1, 0, slot.prep.Get(), 0, &infoRow);
+                s.cost.copies += 2;
+                slot.volPending = true;
+                slot.volCopiedAt = slot.calls;
+                slot.volProbeCount = volumeSet->count;
+                slot.volProbeMaxMove = vi.maxMove;
+                for (unsigned i = 0; i < 8; ++i)
+                    slot.volProbeGroups[i] = i < volumeSet->records.size() ? volumeSet->records[i].group : 0;
+            }
         }
     }
     if (probe) {
@@ -1113,6 +2163,37 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     o.headBox = boxOption == kApplied || boxStill ? 1 : 0;
     o.motionTexture = slot.motion.Get();
     o.depthTexture = slot.depth.Get();
+    if (in.volumeCount && !volumeSet && vi.active) vi.skipped += vi.taken, vi.taken = 0;  // (the set couldn't be made)
+    o.volumesTaken = volumeSet ? static_cast<int32_t>(vi.taken) : 0;
+    o.volumesSkipped = static_cast<int32_t>(vi.skipped);
+    o.volumesWithBefore = volumeSet ? volumeSet->withBefore : 0;
+    o.volumesPaired = slot.latePaired, o.volumesJumped = slot.lateJumped;
+    o.volumesUnpaired = slot.lateUnpaired, o.volumesNoInverse = slot.lateNoInverse;
+    o.volumesLateCalls = slot.latePaired < 0 ? -1 : static_cast<int32_t>(slot.calls - slot.lateAt);
+    // The volumes' form, said at the first call that hands them and at each change.
+    if (in.volumeCount) {
+        char form[320];
+        if (vi.numbers)
+            std::snprintf(form, sizeof(form), "matrices as numbers");
+        else if (vi.buffer)
+            std::snprintf(form, sizeof(form), "matrices in a GPU buffer (from byte %u, every %u bytes%s)", vi.offset,
+                          vi.stride, vi.columnMajor ? ", column-major" : "");
+        else
+            std::snprintf(form, sizeof(form), "no matrices taken");
+        std::string key = form;
+        char rest[200];
+        std::snprintf(rest, sizeof(rest), "; the frame before's %s; paired %s; at most %.2f m a frame",
+                      vi.beforeHanded ? "handed over" : "the core's copy",
+                      vi.nearest && !vi.beforeHanded ? "by nearest within a group (one to one)" : "by index",
+                      vi.maxMove);
+        key += rest;
+        slot.volProbeForm = key;
+        if (key != slot.volForm) {
+            slot.volForm = key;
+            logf("vectors: %s: view %d (%s): volumes: %u handed, %u taken, %u skipped; %s", mod, view,
+                 purpose_text(purpose), vi.handed, volumeSet ? vi.taken : 0u, vi.skipped, key.c_str());
+        }
+    }
     sqvfr::write_sized(out, o);
     return 1;
 }
@@ -1145,6 +2226,16 @@ bool gpu_shaders_wait(unsigned ms) {
     return gpu_blobs(st()).wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready;
 }
 
+bool volume_shaders_wait(unsigned ms) {
+    return vol_blobs(st()).wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready;
+}
+
+CallCost last_call_cost() {
+    State& s = st();
+    std::lock_guard guard(s.mutex);
+    return s.cost;
+}
+
 void frame_ended() {
     st().frames.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1167,14 +2258,18 @@ void session_ended() {
     State& s = st();
     {  // the compile task finished before the layer could be unloaded (never at a frame: at the session's end)
         std::shared_future<GpuBlobs> blobs;
+        std::shared_future<VolBlobs> volBlobs;
         {
             std::lock_guard guard(s.compileMutex);
             blobs = s.gpuBlobs;
+            volBlobs = s.volBlobs;
         }
         if (blobs.valid()) blobs.wait();
+        if (volBlobs.valid()) volBlobs.wait();
     }
     {
         std::lock_guard guard(s.mutex);
+        reset_volumes(s);
         for (auto& view : s.slots)
             for (Slot& slot : view) slot = Slot();
         for (EyeCall& e : s.eyes) e = EyeCall();

@@ -699,6 +699,48 @@ enum {
     SQVFR_VECTORS_CAMERA_COLUMN_MAJOR = 1 /* the buffer's matrices are stored column-major (transposed) */
 };
 
+/* Moving volumes (appended to ABI 1, 2026-12-16; SqvfrVectorsView::volumes): other objects that move rigidly (other
+ * cars, their wheels, people) as volumes in each object's own space. A pixel whose point (from the depth and this
+ * frame's camera) lies inside a volume, in that object's space this frame, takes the object's rigid motion: where that
+ * point of the object was in the frame before (through the frame before's world matrix and camera), in the vectors'
+ * convention above. Where volumes overlap the smallest (by its volume in the world) wins; the head box wins over every
+ * volume unless the volume has SQVFR_VOLUME_OVER_HEAD_BOX; a volume without a frame before takes no part (its pixels
+ * keep what they would have without it: a larger volume's motion, or the world's).
+ * World matrices: 4x4, row-major, row vectors, the object's space into the world (world = [x y z 1] x world matrix),
+ * the same world as viewMatrix's; affine (last column 0, 0, 0, 1). One per volume, by index (a car's body volumes
+ * each carry the body's matrix; a wheel its own). */
+enum {
+    SQVFR_VOLUME_BOX = 0,       /* centre +- extents along the object's x, y, z */
+    SQVFR_VOLUME_ELLIPSOID = 1, /* semi-axes extents[0..2] along the object's x, y, z */
+    SQVFR_VOLUME_CAPSULE = 2,   /* the points within extents[0] of the segment centre +- extents[1] x axis */
+    SQVFR_VOLUME_CYLINDER = 3   /* radius extents[0] about `axis` through the centre, extents[1] each way along it */
+};
+/* SqvfrVectorsVolume::flags bits. */
+enum {
+    SQVFR_VOLUME_OVER_HEAD_BOX = 1 /* this volume wins over the head box (by default the head box wins) */
+};
+/* SqvfrVectorsView::volumeFlags bits. */
+enum {
+    /* pair this frame's volumes with the frame before's by nearest position within a group (on the GPU, one to one),
+     * not by index; only with the core's own copy of the frame before's matrices */
+    SQVFR_VECTORS_VOLUMES_PAIR_NEAREST = 1
+};
+/* The most volumes a call takes (more: the first ones taken, logged). */
+#define SQVFR_VECTORS_MAX_VOLUMES 256
+
+/* One volume (an array of these: the first one's `size` is the stride). Numbers in the object's own space, in the
+ * world's units. Shapes the core doesn't know, extents not above 0 or not finite, or a capsule's or cylinder's axis
+ * of length 0 skip that volume (counted in SqvfrVectorsOut, logged once). */
+typedef struct SqvfrVectorsVolume {
+    uint32_t size;
+    int32_t shape;  /* SQVFR_VOLUME_* */
+    uint32_t group; /* volumes of one object model and part (pairing by nearest stays within a group) */
+    uint32_t flags; /* SQVFR_VOLUME_* bits */
+    float centre[3];
+    float extents[3];
+    float axis[3]; /* capsule and cylinder: the axis direction (any length above 0); box, ellipsoid: unused */
+} SqvfrVectorsVolume;
+
 typedef struct SqvfrVectorsView {
     uint32_t size;
     /* 0: D3D11 (`context` an ID3D11DeviceContext*, `depth` an ID3D11Texture2D*); anything else is refused */
@@ -746,6 +788,34 @@ typedef struct SqvfrVectorsView {
     int32_t projectionForward;
     double postProjection[16];
     double postProjectionBefore[16];
+    /* Appended to ABI 1 (2026-12-16): moving volumes (all 0 or null: none, the vectors as before). `volumes` an array
+     * of `volumeCount` SqvfrVectorsVolume (at most SQVFR_VECTORS_MAX_VOLUMES). Their world matrices, one per volume
+     * by index, either as numbers or on the GPU:
+     *  - `volumeMatrices`: 16 doubles per volume, this frame's; `volumeMatricesBefore` the frame before's, by the same
+     *    index (null: the core's own copy of the matrices of the frame before's first call that handed volumes).
+     *    With `volumeMatrices` set the buffers aren't read.
+     *  - `volumeBuffer`: an ID3D11Buffer* (not structured) holding this frame's matrices as 4x4 floats, volume i's at
+     *    byte volumeOffset + i x volumeStride (multiples of 16; the stride at least 64), `volumeLayout`
+     *    SQVFR_VECTORS_CAMERA_COLUMN_MAJOR when stored transposed. The core copies that range on the GPU (at most
+     *    1 MB) and never reads it back. `volumeBufferBefore` the frame before's, the same layout and index; null: the
+     *    core's own copy.
+     * A frame before handed by the mod pairs by index (a matrix of all zeros: that volume has none). With the core's
+     * copy, volume i pairs with the frame before's volume i, or with SQVFR_VECTORS_VOLUMES_PAIR_NEAREST in
+     * `volumeFlags` the nearest of its group (one to one). Either way a pair further apart than `volumeMaxMove`
+     * metres (world units) a frame (0: 3) counts as no frame before. The core takes the volumes once a frame (frames
+     * counted at its xrEndFrame): the first call that hands them; later calls in the frame with the same input share
+     * that work. Bad volume input skips the volumes (logged) and still makes the world's vectors. */
+    const SqvfrVectorsVolume* volumes;
+    uint32_t volumeCount;
+    uint32_t volumeFlags;
+    float volumeMaxMove;
+    uint32_t volumeLayout;
+    const double* volumeMatrices;
+    const double* volumeMatricesBefore;
+    void* volumeBuffer;
+    void* volumeBufferBefore;
+    uint32_t volumeOffset;
+    uint32_t volumeStride;
 } SqvfrVectorsView;
 
 /* What vectors_make made (an out struct: its `size` set by the mod). `motion` an ID3D11ShaderResourceView* of the
@@ -770,6 +840,22 @@ typedef struct SqvfrVectorsOut {
     int32_t headBox;
     void* motionTexture;
     void* depthTexture;
+    /* Appended to ABI 1 (2026-12-16): moving volumes (a core built before leaves them 0). At the call: `volumesTaken`
+     * the volumes drawn into the vectors' work (handed, well formed, within the limit); `volumesSkipped` those
+     * skipped at the call (shape out of range, extents, axis, numbers not finite, over the limit, or the whole input
+     * refused: the log says why); `volumesWithBefore` taken ones that had a frame before to pair with. Late (from a
+     * read-back a few calls old, never waited for; -1 until the first): `volumesPaired` paired and within the move,
+     * `volumesJumped` paired but further than volumeMaxMove, `volumesUnpaired` no one-to-one pair or no frame
+     * before, `volumesNoInverse` a world matrix (or the camera) that can't be inverted, `volumesLateCalls` how many
+     * calls of this view and purpose ago those were made. */
+    int32_t volumesTaken;
+    int32_t volumesSkipped;
+    int32_t volumesWithBefore;
+    int32_t volumesPaired;
+    int32_t volumesJumped;
+    int32_t volumesUnpaired;
+    int32_t volumesNoInverse;
+    int32_t volumesLateCalls;
 } SqvfrVectorsOut;
 
 /* The upscaler service (appended to ABI 1, 2026-12-16; SqvfrHost::upscale_*): a view's colour, depth, motion vectors and

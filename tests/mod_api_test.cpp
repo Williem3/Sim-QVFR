@@ -6,6 +6,7 @@
 #include <d3d11_1.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -3412,6 +3413,148 @@ void host_vectors_older_mod() {
     simqvfr::vectors::session_ended();
 }
 
+// An older core's vectors_make as a newer mod meets it: the real entry answered into an out struct cut where the
+// volumes' fields begin, as a core built before them writes only its own fields.
+int32_t vectors_make_before_volumes(const SqvfrHost* host, void* context, const SqvfrVectorsView* in,
+                                    SqvfrVectorsOut* out) {
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    (void)host;
+    SqvfrVectorsOut old = sqvfr::sized<SqvfrVectorsOut>();
+    old.size = static_cast<uint32_t>(offsetof(SqvfrVectorsOut, volumesTaken));
+    SqvfrVectorsView seen = *in;  // (an older core reads only as far as its own struct)
+    seen.size = (std::min)(in->size, static_cast<uint32_t>(offsetof(SqvfrVectorsView, volumes)));
+    const int32_t made = h.vectors_make(&h, context, &seen, &old);
+    if (made) {  // (its own fields only; the mod's size kept)
+        const uint32_t size = out->size;
+        std::memcpy(out, &old, (std::min)(size, old.size));
+        out->size = size;
+    }
+    return made;
+}
+
+// The moving volumes' ABI (SqvfrVectorsView::volumes, SqvfrVectorsOut::volumes*, appended 2026-12-16): a view struct
+// cut before them (garbage past its size, pointers that would crash if read) makes byte for byte the vectors of the
+// whole struct with them zero; control: the whole struct with a moving volume over the view makes other vectors (the
+// size is what decided). An out struct cut before the counts is written only as far as its size. A newer mod on a core
+// built before the volumes gets its vectors and the counts 0 (none taken). The numbers: tests/vectors_service_test.cpp.
+void host_vectors_volumes_older_mod() {
+    using Microsoft::WRL::ComPtr;
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    simqvfr::vectors::session_ended();
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                                 nullptr, &context))) {
+        check(false, "vectors volumes: a WARP device");
+        return;
+    }
+    simqvfr::vectors::volume_shaders_wait(30000);
+    constexpr unsigned W = 32, H = 16;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W, td.Height = H, td.MipLevels = td.ArraySize = 1, td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R32_TYPELESS, td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    std::vector<float> texels(W * H, 0.05f);  // 2 m everywhere (reversed: 0.1 / 2)
+    const D3D11_SUBRESOURCE_DATA init{texels.data(), W * sizeof(float), 0};
+    ComPtr<ID3D11Texture2D> depth;
+    device->CreateTexture2D(&td, &init, &depth);
+    const auto motion_bytes = [&](void* texture) {
+        auto* src = static_cast<ID3D11Texture2D*>(texture);
+        D3D11_TEXTURE2D_DESC d;
+        src->GetDesc(&d);
+        d.Usage = D3D11_USAGE_STAGING, d.BindFlags = 0, d.CPUAccessFlags = D3D11_CPU_ACCESS_READ, d.MiscFlags = 0;
+        ComPtr<ID3D11Texture2D> staging;
+        std::vector<unsigned char> bytes;
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (!src || FAILED(device->CreateTexture2D(&d, nullptr, &staging))) return bytes;
+        context->CopyResource(staging.Get(), src);
+        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return bytes;
+        for (unsigned row = 0; row < d.Height; ++row)
+            bytes.insert(bytes.end(), static_cast<unsigned char*>(m.pData) + row * m.RowPitch,
+                         static_cast<unsigned char*>(m.pData) + row * m.RowPitch + d.Width * 4);
+        context->Unmap(staging.Get(), 0);
+        return bytes;
+    };
+    SqvfrVectorsView in = sqvfr::sized<SqvfrVectorsView>();
+    in.purpose = SQVFR_VECTORS_UPSCALER;
+    in.depth = depth.Get();
+    in.rect[2] = W, in.rect[3] = H;
+    in.depthTerms[1] = 0.1;
+    const double ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const double proj[16] = {1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0.1, 0};  // w = z, depth = 0.1 / z
+    std::memcpy(in.viewMatrix, ident, sizeof(ident));
+    std::memcpy(in.viewMatrixBefore, ident, sizeof(ident));
+    std::memcpy(in.projection, proj, sizeof(proj));
+    std::memcpy(in.projectionBefore, proj, sizeof(proj));
+    in.viewMatrix[12] = 0.05;  // the camera 5 cm along x since the frame before
+
+    // Cut before the volumes, garbage past the size.
+    SqvfrVectorsView cut = in;
+    cut.size = static_cast<uint32_t>(offsetof(SqvfrVectorsView, volumes));
+    cut.volumes = reinterpret_cast<const SqvfrVectorsVolume*>(&cut);  // (not volumes: reading it would be garbage)
+    cut.volumeCount = 7;
+    cut.volumeMatrices = reinterpret_cast<const double*>(16);  // (reading it would crash)
+    cut.volumeBuffer = &cut;
+    SqvfrVectorsOut out = sqvfr::sized<SqvfrVectorsOut>();
+    const bool cutMade = h.vectors_make(&h, context.Get(), &cut, &out) == 1;
+    const std::vector<unsigned char> cutBytes =
+        cutMade ? motion_bytes(out.motionTexture) : std::vector<unsigned char>();
+    const int cutTaken = out.volumesTaken, cutSkipped = out.volumesSkipped;
+    out = sqvfr::sized<SqvfrVectorsOut>();
+    const bool wholeMade = h.vectors_make(&h, context.Get(), &in, &out) == 1;
+    const std::vector<unsigned char> wholeBytes =
+        wholeMade ? motion_bytes(out.motionTexture) : std::vector<unsigned char>();
+    bool moved = false;
+    for (unsigned char b : wholeBytes) moved = moved || b != 0;
+    check(cutMade && wholeMade && moved && cutBytes == wholeBytes && cutTaken == 0 && cutSkipped == 0,
+          "vectors volumes: a view struct cut before the volumes (garbage past its size) makes byte for byte the "
+          "vectors of the whole struct with them zero, none taken or skipped");
+    // Control: within the size, a box about the view's points moving 10 cm takes them (other vectors).
+    SqvfrVectorsVolume box = sqvfr::sized<SqvfrVectorsVolume>();
+    box.shape = SQVFR_VOLUME_BOX;
+    box.extents[0] = box.extents[1] = 5, box.extents[2] = 1;
+    box.centre[2] = 2;
+    double now[16], before[16];
+    std::memcpy(now, ident, sizeof(ident));
+    std::memcpy(before, ident, sizeof(ident));
+    before[13] = 0.1;
+    SqvfrVectorsView withBox = in;
+    withBox.volumes = &box, withBox.volumeCount = 1;
+    withBox.volumeMatrices = now, withBox.volumeMatricesBefore = before;
+    out = sqvfr::sized<SqvfrVectorsOut>();
+    const bool boxMade = h.vectors_make(&h, context.Get(), &withBox, &out) == 1;
+    check(boxMade && out.volumesTaken == 1 && motion_bytes(out.motionTexture) != wholeBytes,
+          "vectors volumes control: the whole struct with a moving box over the view makes other vectors -> FAIL as "
+          "it must");
+
+    // An out struct cut before the counts: written only as far as its size.
+    struct Padded {
+        SqvfrVectorsOut out;
+        unsigned char guard[8];
+    } padded;
+    std::memset(&padded, 0xAB, sizeof(padded));
+    padded.out.size = static_cast<uint32_t>(offsetof(SqvfrVectorsOut, volumesTaken));
+    const int32_t made = h.vectors_make(&h, context.Get(), &withBox, &padded.out);
+    const auto* bytes = reinterpret_cast<const unsigned char*>(&padded.out);
+    bool untouched = true;
+    for (size_t i = offsetof(SqvfrVectorsOut, volumesTaken); i < sizeof(padded); ++i)
+        untouched = untouched && bytes[i] == 0xAB;
+    check(made == 1 && padded.out.size == offsetof(SqvfrVectorsOut, volumesTaken) && padded.out.fresh == 1 && untouched,
+          "vectors volumes: an out struct cut before the counts is written only as far as its size");
+
+    // A newer mod (volumes handed, whole structs) on a core built before the volumes: its vectors, the counts 0.
+    SqvfrHost oldCore = h;
+    oldCore.vectors_make = vectors_make_before_volumes;
+    SqvfrVectorsOut older = sqvfr::sized<SqvfrVectorsOut>();
+    const bool olderMade = sqvfr::vectors_make(&oldCore, context.Get(), withBox, older);
+    check(olderMade && older.width == W && older.motion && older.volumesTaken == 0 && older.volumesSkipped == 0 &&
+              older.volumesWithBefore == 0 && older.volumesPaired == 0 && older.volumesLateCalls == 0 &&
+              motion_bytes(older.motionTexture) == wholeBytes,
+          "vectors volumes: a newer mod on a core built before the volumes gets the world's vectors and the counts 0 "
+          "(none taken)");
+    simqvfr::vectors::session_ended();
+}
+
 // The upscaler service's ABI (SqvfrHost::upscale_*, appended 2026-12-16), as older mods and older cores meet it: a
 // core cut before the entries (or part way through them) offers none and every wrapper answers "not offered" with the
 // mod's structs left as they were; a mod built before the entries (its table cut before them) sees every older entry
@@ -3621,6 +3764,7 @@ int SIM_QVFR_TEST_MAIN() {
     framegen_through_the_tables();
     host_focus_mask_mesh();
     host_vectors_older_mod();
+    host_vectors_volumes_older_mod();
     host_upscale_older_mod();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);

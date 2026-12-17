@@ -34,4 +34,14 @@ void gpu_shaders_hold(bool hold);
 // The session's end: every texture, shader and pose let go (results handed out are invalid from here on).
 void session_ended();
 
+// What the last call put on the context (the tests' cost counters): draws and their instances, GPU copies, buffer and
+// constant uploads, depth clears.
+struct CallCost {
+    unsigned draws = 0, instances = 0, copies = 0, updates = 0, clears = 0;
+};
+CallCost last_call_cost();
+// The moving volumes' shader bytecode compiled (started now if it wasn't), waiting up to `ms`: true when it is ready.
+// In a game the first call that hands volumes starts it; until it is done volumes are skipped (the world's vectors).
+bool volume_shaders_wait(unsigned ms);
+
 }  // namespace simqvfr::vectors

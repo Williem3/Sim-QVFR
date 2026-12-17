@@ -509,7 +509,8 @@ What the Convergence row leaves out, for `sqvfr::Fixation` (`host->fixation_*`):
 
 `sqvfr::vectors_make(host, context, in, out)` (`host->vectors_make`, appended to ABI 1 on 2026-12-12) makes one view's
 motion vectors for you, from what any renderer has: the view's depth and its camera. It is the static world's motion
-(the camera's and the head's); anything that moves in the world on its own (other cars) isn't in it in this version.
+(the camera's and the head's); anything that moves in the world on its own (other cars, their wheels, people) gets
+its own motion only where you hand it as **moving volumes** (below; appended 2026-12-16).
 
 **What you hand over** (`SqvfrVectorsView`, sized; `mod_api.h` has the convention in full above the struct):
 
@@ -614,6 +615,102 @@ buffer, one larger than 16384 bytes, an offset past the buffer or not a multiple
 doesn't know, a buffer or depth texture of another device than the context's. The state line ends `; cameras on the GPU (a <n>-byte buffer, view at byte <v>, projection at <p>[,
 column-major]; the frame before's handed over|the core's copy)`.
 
+**Moving volumes** (the struct's last fields, appended to ABI 1 on 2026-12-16; all 0 or null: none, the vectors exactly
+as before). Other vehicles, their wheels and people move on their own; without help they get the world's vectors and
+smear or double under frame generation and an upscaler. Hand them as volumes: shapes in each object's own space,
+with the object's world matrix this frame and the frame before. A pixel whose point (from the depth and this frame's
+camera) lies inside a volume, in that object's space this frame, takes the object's rigid motion: where that point of
+the object was in the frame before, through the frame before's world matrix and camera, in the vectors' own convention
+(render pixels, to where it was, no jitter) and for both purposes (frame generation's with the head's motion taken out
+as for the world, the upscaler's with it in).
+
+- **A volume** (`SqvfrVectorsVolume`, an array of `volumeCount`, at most `SQVFR_VECTORS_MAX_VOLUMES` = 256; the first
+  one's `size` is the array's stride, as every sized array): `shape`, `centre`, `extents` and `axis` in the object's
+  own space and units, numbers on the CPU; `group`; `flags`.
+  - `SQVFR_VOLUME_BOX`: centre +- extents along the object's x, y, z. `SQVFR_VOLUME_ELLIPSOID`: semi-axes
+    `extents[0..2]` along x, y, z. `SQVFR_VOLUME_CAPSULE`: the points within `extents[0]` of the segment centre +-
+    `extents[1]` x `axis` (a length of 0 is a sphere). `SQVFR_VOLUME_CYLINDER`: radius `extents[0]` about `axis`
+    through the centre, `extents[1]` each way along it. `axis` any length above 0 (the core normalises it).
+  - A shape the core doesn't know, an extent not above 0, a value that isn't finite or an axis of length 0 skips that
+    volume (counted, said once); the others are taken. More than 256: the first 256 taken.
+  - `group`: one number per object model and part ("model 12's body", "model 12's front left wheel"). Pairing by
+    nearest (below) stays within a group.
+  - `SQVFR_VOLUME_OVER_HEAD_BOX` in `flags`: this volume wins over the head box (by default the head box wins).
+- **The world matrices**, one per volume by index (a body made of three volumes hands the body's matrix three times; a
+  wheel its own matrix): 4x4, row-major, row vectors, the object's space into the same world as `viewMatrix`, affine.
+  Either as numbers or on the GPU:
+  - `volumeMatrices`: 16 doubles per volume, this frame's; `volumeMatricesBefore` the frame before's by the same index,
+    or null: the core's own copy (below). With `volumeMatrices` set the buffers aren't read. Doubles are kept as two
+    floats each on the GPU, so a game with double-precision positions keeps them.
+  - `volumeBuffer`: an `ID3D11Buffer` (any plain buffer: a constant buffer, a vertex buffer, a shader resource buffer;
+    not a structured one) with this frame's matrices as 4x4 floats, volume i's at byte `volumeOffset + i x
+    volumeStride` (multiples of 16, the stride at least 64: a game's per-object constant buffer copied whole for each
+    object works, with the matrix at its start), `volumeLayout` `SQVFR_VECTORS_CAMERA_COLUMN_MAJOR` when stored
+    transposed. For a game that writes its object matrices through write-only mapped memory (as the GPU cameras
+    above), copy each object's buffer on the GPU at its draw (`CopySubresourceRegion`) into your own buffer. The core
+    copies the range on the GPU (at most 1 MB) and never reads it back. `volumeBufferBefore` the frame before's in the
+    same layout, or null: the core's own copy. The same caveat as the cameras: a partial copy out of a constant buffer
+    needs a D3D11 device that allows it.
+- **The frame before.** Handed by you (numbers or buffer): pairs by index, volume i with matrix i before; a matrix of all
+  zeros there means "none for this one". Null: the core keeps its own copy of the matrices of the frame before's first
+  call that handed volumes (frames counted at its xrEndFrame), with that call's shapes and groups. Volume i then pairs
+  with the frame before's volume i, or, with `SQVFR_VECTORS_VOLUMES_PAIR_NEAREST` in `volumeFlags`, with the frame
+  before's volume of its group whose centre (in the world) is nearest, one to one (below). Either way a pair further
+  apart than `volumeMaxMove` world units a frame (0: 3 m; 3 m a frame is 216 m/s at 72 frames a second) counts as no
+  frame before. The first call, a call after a frame with no volumes, and a volume with no partner have no frame
+  before.
+- **Pairing by nearest, as built.** On the GPU, with no read-back: for each volume the nearest of the frame before's
+  volumes in its group (by the distance between their centres in the world), kept only if that one's nearest of this
+  frame's volumes in the group is this volume again (mutual nearest; ties to the lower index). Mutual nearest never
+  uses one frame before's volume twice. What it gets wrong: where nearest isn't mutual (three or more of one group in
+  a tight bunch, moving more than about half their spacing a frame) a volume can be left without a pair (the world's
+  vectors, or its enclosing volume's, for that frame) rather than paired wrongly; and two of one group that move more
+  than half their spacing a frame towards each other's places can swap (the same ambiguity a human would have from two
+  pictures). Give each distinct part its own group (each wheel position its own), so a wheel never pairs with its
+  neighbour. Cost, once a frame: volumes x (volumes before + volumes) distances, each a matrix and a centre loaded:
+  about 131,000 for 256 volumes, in one draw of 256 pixels.
+- **Which motion a pixel takes.** The head box (when on) first, unless the volume holding the point has
+  `SQVFR_VOLUME_OVER_HEAD_BOX` (your own vehicle stays with the head box); then the smallest volume (by its volume in the
+  world: shape volume x the matrix's scale) that holds the point and has a frame before; then the world's. A volume
+  without a frame before takes no part: its pixels keep what they would have without it (an enclosing volume's motion,
+  or the world's). Membership is by the pixel's own depth: the background seen past an object's silhouette lies far
+  behind it, outside its volumes, and keeps the world's motion. Only what is physically inside a volume moves with it
+  (the road under a body volume that reaches too low, a second car touching it): fit volumes close.
+- **Precision.** The object's place in the camera is formed as world matrix x view with its translation (t_world x
+  A_view + t_view) in two-float arithmetic, so kilometres from the origin cancel exactly before anything meets the
+  projection, and each volume's depth is re-based at its own centre so ordinary depth near 1 keeps its precision. In
+  the tests (a 2048-pixel narrow view, ordinary depth to 15 km, 10 km from the origin, the camera at 60 m/s turning,
+  a car 12 m ahead at 60 m/s with its wheel at 80 rad/s, every matrix a float) the vectors are within 0.0001 pixels of
+  the answer worked out in doubles beyond the half floats' own rounding, from numbers and from a buffer alike.
+- **Cost, per view.** The first call of a frame that hands volumes: the world's draw, one pairing draw (256 x 1 pixels),
+  one prep draw (257 x 14 pixels: each volume's matrices for this view), one instanced draw of a rectangle per volume
+  (4 vertices each; volumes without a frame before draw nothing) with a depth clear, and the uploads (the shapes; the
+  matrices as numbers, or one GPU copy of your buffer's range). Every later call in the frame with the same input
+  (another view, the other purpose) shares the pairing and the copies: three draws, a clear and one constant upload.
+  The rectangle's pixels test the pixel's point against the shape (about 15 loads each, the same addresses across a
+  volume's pixels); overlapping volumes each run, and the depth test keeps the smallest. So the cost follows how much
+  of the view the volumes' rectangles cover, not their count: 64 far cars are a few thousand pixels; a near car of 20
+  volumes is several passes over its own rectangle. Two small read-backs per call (never waited for) feed the late
+  counts and the probe line.
+- **What the call says.** `SqvfrVectorsOut` (appended): `volumesTaken`, `volumesSkipped`, `volumesWithBefore` at the
+  call; `volumesPaired`, `volumesJumped` (further than `volumeMaxMove`), `volumesUnpaired`, `volumesNoInverse` (a world
+  matrix or the camera that can't be inverted or isn't affine) from a read-back `volumesLateCalls` calls old (-1 until
+  the first). A core built before the volumes leaves them all 0: `volumesTaken` 0 tells you none were taken.
+- **Bad input never fails the call.** A count with no array, a stride below 64 or not a multiple of 16, a buffer too
+  small for the count, a structured buffer, one of another device, an unknown layout bit: none taken, the world's vectors
+  made, one line. A bad `volumeBufferBefore`: the core's own copy used instead, one line. The volumes' shaders are
+  compiled once a process on a thread of their own (one to two seconds), started by the first call that hands
+  volumes; until then volumes are skipped (`the volume shaders are being made ...`), the world's vectors made.
+
+An example, in general terms. A vehicle: one box for the body (its floor a little above the road, so the road under
+it isn't taken), and one cylinder per wheel with the wheel's own world matrix (its spin is in that matrix): centre the
+hub, `axis` the axle, `extents[0]` the tyre's radius, `extents[1]` half its width. The wheel is smaller than the body,
+so where they overlap the wheel wins and the spokes get the wheel's rotation. Your own vehicle: no volumes, the head
+box (or volumes with `SQVFR_VOLUME_OVER_HEAD_BOX` if you want them to win). Far vehicles: the body alone. A person: a
+capsule per limb, or one for the whole body far away. Known limit: spokes that turn more than half their spacing
+between two real frames (the wagon-wheel effect) can't be made right by any vector; giving fast wheels no volume of
+their own (they follow the body) is the honest fallback, and that choice stays in your mod.
+
 **What you get** (`SqvfrVectorsOut`): `motion` and `depth` as shader views (`R16G16_FLOAT` vectors, `R32_FLOAT` depth
 copied from your rect), their textures (`motionTexture`, `depthTexture`), `width` and `height` (the view's render size,
 also `viewWidth`, `viewHeight`), the `depthTerms` and `jitter` you gave, `fresh` 1, `headRemoved` 1 when the head's
@@ -632,12 +729,14 @@ its calls), sets your predicate off for its draw (it can't skip the draw and lea
 context's state back before it returns and never waits on the GPU. Put back: the input assembler, the vertex and pixel
 shaders, the pixel shader's constant buffer and resource in slot 0, the output merger's targets and depth (your depth
 bound as a depth target again included) with its UAVs, blend, depth-stencil and rasterizer state, the viewports and
-the predicate. Not touched: stream-output targets (no geometry shader in its draw). The geometry, hull and domain
+the predicate; with volumes also the vertex shader's resources 0-2, the pixel shader's constant buffers 0-2 and
+resources 0-6. Not touched: stream-output targets (no geometry shader in its draw). The geometry, hull and domain
 shaders are set off for its draw and come back without class instances (only a game using class linkage on those
 stages would notice). It holds no reference on your depth after the call. Everything is let go at the session's end.
 
 **What stays in your mod.** Your game's tuning: the box's size (how far the cockpit reaches), which views you hand
-over, when your depth is complete, any jitter you draw with. The core only does the maths every game shares.
+over, when your depth is complete, any jitter you draw with, which draws are other objects, how their volumes are
+fitted and grouped, and how far away they get detail. The core only does the maths every game shares.
 
 **The log lines** (in the game's session log):
 
@@ -655,6 +754,11 @@ over, when your depth is complete, any jitter you draw with. The core only does 
 | `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: the focus camera is taken to look where its eye (view <e>) looks (...)` | Once per focus view and purpose with a head option on and cameras on the GPU: right for a focus view drawn as a remap of its eye's clip (`postProjection`); a focus camera turned against its eye needs its matrices as numbers. |
 | `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: no camera for the frame before (...)` | Once per view and purpose: a call with buffers and no frame before's camera (its first, after a gap or out of step); the world's vectors are zero that frame. |
 | `vectors: <modId>: view <n> (<purpose>): refused: <why> (<n> refused so far)` | Not made (`vectors_make` false, `out` untouched). Logged when the reason changes, and every 1000th time. A head box side below 0 has its own reason (`a head box side below 0 ...`). |
+| `vectors: <modId>: view <n> (<purpose>): volumes: <h> handed, <t> taken, <s> skipped; matrices as numbers\|matrices in a GPU buffer (from byte <o>, every <s> bytes[, column-major]); the frame before's handed over\|the core's copy; paired by index\|by nearest within a group (one to one); at most <m> m a frame` | At the first call that hands volumes and whenever the way they're handed changes: what the core took and how it pairs them. |
+| `vectors: <modId>: view <n> (<purpose>): volumes: <why> (<n> so far)` | Something about the volumes was wrong; the vectors were still made. Each reason once per view and purpose, then every 1000th issue: `a volume skipped: <why>` (a shape the core doesn't know, an extent not above 0, an axis of length 0, a value or matrix that isn't finite), `volumeCount <n> is over the 256 the core takes ...`, `volumeCount <n> but no volumes array: none taken`, `the volume buffer's offset <o> or stride <s> isn't usable ...: none taken`, `the volume buffer is <n> bytes: ... don't fit: none taken`, `... belongs to another device than the context's: none taken`, `... is a structured buffer ...`, `... the core's own copy used instead` (a bad frame before's buffer), `the volume shaders are being made ...: none taken this frame`. |
+| `vectors: <modId>: view <n> (<purpose>): volumes (read back <k> calls late): <n> in the set, <p> paired, <j> further than <m> m a frame, <u> without a pair, <x> with a matrix that can't be used; #0 (group <g>): <d> m away, <w> m a frame against the world, <c> against the camera, inverts; ...` | The late probe, never waited for: at its first read-back, when the form above changes, when matrices that can't be used appear or the first pairs do, and every 90 calls with `vectors_service_log`. Up to 8 volumes: their distance from the camera and speeds. A wrong offset, stride or layout shows as `a world matrix or the camera can't be inverted or isn't affine (all zero? a wrong offset, stride or layout?)`, or as speeds of kilometres a frame. |
+| `vectors: <modId>: view <n> (<purpose>): volumes: a second, different volume input in one frame: made for this call alone; ...` | Once: two calls in one frame handed different volumes (each call is right, but nothing is shared between them, and the first one's is the next frame's frame before). Hand the same input to every view and purpose of a frame. |
+| `vectors: the volume shaders made on this device (compiled in <n> ms on a thread of their own)` / `... couldn't be made on this device: <errors>` | Once per device and session. |
 
 `[experiment] vectors_service_log=1` in the launch's ini adds a line every 90 calls per view and purpose with the
 jitter, the clip shift, the head options' state and the gaps and out-of-step calls counted (off by default). An older
@@ -906,7 +1010,7 @@ covers it; `mod.hpp`'s helpers do that for the ones they wrap.
 | `compare_result`, `save_region` | Appended after ABI 1 froze. `compare_result`: a compare's numbers back to the mod (`sqvfr::compare_result`, a sized `SqvfrCompareResult`: alignment, brightness, cell median, differing share, and each region's luminance mean and 10th/50th/90th percentiles), the oldest per tag, so the mod can log its own verdict. `save_region`: a developer's diagnostic, never on by default: a region of a game texture as a PNG in the captures folder, at most 1024 pixels, without stalling (`sqvfr::save_region`; written at a later poll, the log names the file). Both false from an older core. |
 | `texture_widen`, `texture_widened` | Appended after ABI 1 froze. The game's multisampled targets of one size made wider at their creation (section 2, "Room in the game's own targets"); a texture's asked and real sizes. Both false from an older core. |
 | `focus_mask_mesh` | Appended to ABI 1 (2026-12-12). The focus mask's triangles for your focus view's size, from the area and margin `qvfr_set_focus_mask` gave you with `qvfr_set_focus_visible`'s four values in `area.visible`, and the share of the view's texels they cover (`sqvfr::focus_mask_mesh`; section 5, "Focus mask and corner radius"). Ask when an input changes, not every frame (the core keeps the last few meshes, so the wrapper's count-then-fill builds one). Any thread; a brief lock. Logs `focus mask mesh (<modId>): asked for <shape>, margin <n> texels, a <w>x<h> focus view: <v> vertices (<t> triangles), <p>% of its texels saved` for a set of inputs not among the last few asked (32 lines a process). 0 and an empty mesh from an older core (`sqvfr::focus_mask_mesh_offered` false): draw no mask. |
-| `vectors_make` | Appended to ABI 1 (2026-12-12). The vector helper: one view's motion vectors made by the core from its depth and its camera of this frame and the frame before, into the core's own textures (`sqvfr::vectors_make`, `sqvfr::framegen_view_from`; section 5, "The vector helper: the details"). Once a frame per view and purpose, on the thread that draws with the game's immediate context. Logs `vectors: <modId>: view <n> (<purpose>): ...` at the first call and each change, `... refused: <why>` when it can't. 0 from an older core (`sqvfr::vectors_offered` false): make your own vectors or report none. |
+| `vectors_make` | Appended to ABI 1 (2026-12-12). The vector helper: one view's motion vectors made by the core from its depth and its camera of this frame and the frame before, into the core's own textures (`sqvfr::vectors_make`, `sqvfr::framegen_view_from`; section 5, "The vector helper: the details"). Once a frame per view and purpose, on the thread that draws with the game's immediate context. Logs `vectors: <modId>: view <n> (<purpose>): ...` at the first call and each change, `... refused: <why>` when it can't. 0 from an older core (`sqvfr::vectors_offered` false): make your own vectors or report none. Appended to its structs (2026-12-16): moving volumes (`SqvfrVectorsView::volumes` to `volumeStride`, `SqvfrVectorsVolume`, `SqvfrVectorsOut::volumesTaken` to `volumesLateCalls`); a core built before them ignores them and leaves the counts 0. |
 | `upscale_start`, `upscale_state`, `upscale_jitter`, `upscale_evaluate`, `upscale_stop` | Appended to ABI 1 (2026-12-16). The upscaler service: your views through DLSS or FSR by the player's `[dlss]` settings (`sqvfr::upscale_*`; section 5, "The upscaler service: the details"). `_state` and `_jitter` from any thread; `_evaluate` once per view and frame on the thread that draws with the game's immediate context. Logs `upscale: <modId>: ...`. False from an older core (`sqvfr::upscale_offered` false): draw without an upscaler. |
 | `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
 | `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |
@@ -1531,6 +1635,23 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   matches draws from one frame to the next, and draws the moving ones again into a vector target with this frame's
   and the last frame's matrices. Optical flow is no substitute here: too coarse, and it smears.
 - **Field:** `SqvfrFramegenView::motion` (what goes into it).
+
+### Other vehicles or characters smear: they get the world's vectors: hand volumes
+
+- **See it:** with the vector helper's vectors (`vectors_make`), the road and scenery are clean, but other vehicles,
+  their wheels, or people smear or double under frame generation, and blur or ghost under DLSS or FSR (worst at a lower
+  render size and far away); with `framegen_debug=1` they show cyan.
+- **Log:** no `vectors: <modId>: view <n> (<purpose>): volumes: ...` line at all (no volumes handed), or the late
+  probe line says `0 paired`, many `without a pair`, `further than <m> m a frame`, or `can't be used`.
+- **Cause:** the helper's vectors are the static world's (the camera's and the head's). Anything that moves on its own
+  takes the world's motion there.
+- **Fix:** hand the movers as moving volumes (`SqvfrVectorsView::volumes`, "Moving volumes" in the vector helper's
+  section): per object a box or capsule for the body, a cylinder per wheel with the wheel's own matrix, the matrices
+  as numbers or a GPU buffer of copies made at the objects' draws. Read the late probe line: speeds against the world
+  of tens of metres a frame or matrices that can't be inverted mean a wrong offset, stride or layout; `without a pair`
+  for objects of one model whose draw order swaps means `SQVFR_VECTORS_VOLUMES_PAIR_NEAREST` with a group per model
+  and part.
+- **Field:** `SqvfrVectorsView::volumes` and the fields after it; `SqvfrVectorsOut::volumes*`.
 
 ### The frame rate halves and frame generation looks off: heavy work on the render thread
 
