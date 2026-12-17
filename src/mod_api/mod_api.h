@@ -528,6 +528,12 @@ typedef struct SqvfrD3D12MultiViewStart {
      * pixels, to where the texel was (the scale the game hands its own upscaler; 0, NaN, and a mod built before it:
      * 1). */
     float focusAaMotionScale[2];
+    /* Appended to ABI 1 (2026-12-17): 1, focus screen masks: the core finds a screen-space mask's producer by structure
+     * (a per-eye full-screen pass that rebuilds positions from depth read at TEXCOORD x k + c), makes it again per eye
+     * into the focus view, and points the focus views' reads of that mask (at SV_Position / k through a bindless index
+     * held in a constant buffer) at it; needs stages POST and PER_EYE. Only with the player's [experiment]
+     * focus_screen_masks=1. 0 (and a mod built before it): none, the focus views read the eye's masks. */
+    int32_t screenMasks;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 

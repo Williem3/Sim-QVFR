@@ -31,6 +31,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -244,9 +245,14 @@ enum Said {
     kSayFocusAaCamera,
     kSayFocusAaPass,
     kSayFocusAaCut,
-    kSayFocusAaNotRun
+    kSayFocusAaNotRun,
+    kSayMaskTwin,  // (focus screen masks: below)
+    kSayMaskCopy,
+    kSayMaskProducer,
+    kSayMaskTable,
+    kSayMaskSetup
 };
-static_assert(kSayFocusAaNotRun < 96, "said[] holds every Said");
+static_assert(kSayMaskSetup < 96, "said[] holds every Said");
 
 struct Room {
     DXGI_FORMAT format;
@@ -322,7 +328,15 @@ void forget_freshness(ID3D12Resource* r) {
 
 SRWLOCK rootLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12RootSignature*, uint32_t> roots;  // our parameter's index
+std::unordered_map<ID3D12RootSignature*, uint32_t> rootMasks;  // focus screen masks: our table's index (under rootLock)
 
+// Focus screen masks (opts.screenMasks): what a twin's pixel shader was rewritten to read (dxil MaskRead) or map (the
+// producer's eye-atlas reads: their SRV bindings, space << 16 | register).
+struct MaskInfo {
+    std::vector<dxil::MaskRead> reads;
+    bool producer = false;
+    std::vector<uint32_t> mapped, unmapped;
+};
 struct Twin {
     std::atomic<ID3D12PipelineState*> pso{nullptr};  // ours (one reference)
     uint64_t generation = 0;
@@ -330,6 +344,7 @@ struct Twin {
     std::string why;                   // (written before `refused` is set)
     // focus_aa: its vertex shader's projection pair (dxil::projection_pair), set before the twin is published.
     std::shared_ptr<const dxil::ProjectionPair> proj;
+    std::shared_ptr<const MaskInfo> masks;  // (focus screen masks: set before it is published; null: none)
 };
 SRWLOCK twinLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Twin>> twins;  // the game's pipeline -> its twin
@@ -1350,6 +1365,7 @@ struct HeapRec {
     UINT count = 0, step = 0;  // the slots the game asked for
     bool visible = false;
     uint32_t tail = 0;  // our slots after the game's (a grown shader-visible heap: F1b's remade tables)
+    uint32_t maskAt = UINT32_MAX;  // focus screen masks: our tables' first slot (the tail's last kFrames x 64), or none
     uint64_t generation = 0;
     std::unique_ptr<std::atomic<uint32_t>[]> ids;
     std::unique_ptr<std::atomic<SIZE_T>[]> origin;
@@ -1892,15 +1908,18 @@ HRESULT root_made(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REF
             *out) {  // (an address a root signature of ours had: not ours any more)
             AcquireSRWLockExclusive(&rootLock);
             roots.erase(static_cast<ID3D12RootSignature*>(*out));
+            rootMasks.erase(static_cast<ID3D12RootSignature*>(*out));
             ReleaseSRWLockExclusive(&rootLock);
         }
         return hr;
     }
     std::vector<uint8_t> appended;
-    uint32_t index = 0;
+    uint32_t index = 0, maskIndex = UINT32_MAX;
     std::string why;
     HRESULT hr = E_FAIL;
-    const bool ok = append_root_cbv(blob, size, opts.reg, opts.space, appended, index, why) && ensure_constants(d);
+    const bool ok = append_root_params(blob, size, opts.reg, opts.space, opts.screenMasks ? dxil::kMaskSpace : 0,
+                                       appended, index, maskIndex, why) &&
+                    ensure_constants(d);
     if (ok) hr = clock.d3d12([&] { return rootOriginal(d, node, appended.data(), appended.size(), riid, out); });
     if (!ok || FAILED(hr)) {
         bump(kRootsRefused);
@@ -1911,6 +1930,7 @@ HRESULT root_made(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REF
         if (SUCCEEDED(hr) && out && *out) {
             AcquireSRWLockExclusive(&rootLock);
             roots.erase(static_cast<ID3D12RootSignature*>(*out));
+            rootMasks.erase(static_cast<ID3D12RootSignature*>(*out));
             ReleaseSRWLockExclusive(&rootLock);
         }
         return hr;
@@ -1918,13 +1938,33 @@ HRESULT root_made(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REF
     if (out && *out) {
         AcquireSRWLockExclusive(&rootLock);
         roots[static_cast<ID3D12RootSignature*>(*out)] = index;
+        if (maskIndex != UINT32_MAX)
+            rootMasks[static_cast<ID3D12RootSignature*>(*out)] = maskIndex;
+        else
+            rootMasks.erase(static_cast<ID3D12RootSignature*>(*out));
         ReleaseSRWLockExclusive(&rootLock);
     }
     bump(kRootsAppended);
+    if (opts.screenMasks && say(kSayMaskTable, 6))
+        logf("d3d12 multiview: screen masks: root signature %p: %s", out ? *out : nullptr,
+             maskIndex != UINT32_MAX
+                 ? ("our mask table appended as parameter " + std::to_string(maskIndex) + " (t0-t63 space" +
+                    std::to_string(dxil::kMaskSpace) + ", pixel stage)")
+                       .c_str()
+                 : "no mask table (its space taken or its 64-DWORD budget full): its twins read the eye masks");
     if (say(kSayRoot, 4))
         logf("d3d12 multiview: root signature %p: our constants appended as parameter %u (b%u space%u)",
              out ? *out : nullptr, index, opts.reg, opts.space);
     return hr;
+}
+bool root_mask_index(ID3D12RootSignature* r, uint32_t& index) {
+    if (!r) return false;
+    AcquireSRWLockShared(&rootLock);
+    const auto it = rootMasks.find(r);
+    const bool found = it != rootMasks.end();
+    if (found) index = it->second;
+    ReleaseSRWLockShared(&rootLock);
+    return found;
 }
 bool root_index(ID3D12RootSignature* r, uint32_t& index) {
     if (!r) return false;
@@ -1946,6 +1986,7 @@ struct Job {
     ComPtr<ID3D12Device2> device;
     std::vector<uint8_t> vs, ps;  // the game's containers (copied)
     bool perEye = false;          // a per-eye pipeline's twin (F1b stage 2)
+    bool masks = false;           // focus screen masks: its root signature has our mask table (the rules run)
 };
 // F1b stage 2: a pipeline whose vertex shader isn't a stereo one, its twin job kept until the game first draws it into
 // one eye of the room targets (most never are: shadows, UI). The job's copies count against kPerEyeMostBytes.
@@ -1996,12 +2037,13 @@ std::wstring cache_dir() {
 }
 
 // Whether a twin's two shaders are in the disk cache already (twin_shaders reads them there: no rewrite).
-bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps, bool perEye = false) {
+bool twin_cached(const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps, bool perEye = false,
+                 bool masks = false) {
     if (vs.empty()) return false;
     const D3D12_SHADER_BYTECODE v{vs.data(), vs.size()}, p{ps.data(), ps.size()};
     const std::wstring stem =
         cache_dir() + L"\\" +
-        std::filesystem::path(twin_cache_key(v, p, opts.space, opts.reg, kTwinRewriteVersion, perEye)).wstring();
+        std::filesystem::path(twin_cache_key(v, p, opts.space, opts.reg, kTwinRewriteVersion, perEye, masks)).wstring();
     return GetFileAttributesW((stem + L".vs.dxil").c_str()) != INVALID_FILE_ATTRIBUTES &&
            GetFileAttributesW((stem + L".ps.dxil").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
@@ -2085,9 +2127,10 @@ bool velocity_of(const void* pso, Velocity& out) {
     ReleaseSRWLockShared(&velocityLock);
     return found && out.found;
 }
+void masks_register(const Job& job, const MaskInfo& m);  // (focus screen masks: below)
 void make_twin_now(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
-    const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye);
+    const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye, job.masks);
     if (!s.why.empty()) {
         if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
         job.twin->why = s.why;
@@ -2118,6 +2161,15 @@ void make_twin_now(Job& job) {
         AcquireSRWLockExclusive(&twinLock);
         job.twin->proj = std::move(pair);
         ReleaseSRWLockExclusive(&twinLock);
+    }
+    if (job.masks && (!s.maskReads.empty() || s.producer)) {  // (set before the twin is published, as `proj`)
+        auto m = std::make_shared<MaskInfo>();
+        m->reads = s.maskReads;
+        m->producer = s.producer;
+        m->mapped = s.producerMapped;
+        m->unmapped = s.producerUnmapped;
+        masks_register(job, *m);
+        job.twin->masks = std::move(m);
     }
     set_stream_shader(job.stream, job.stream.vsAt, s.vs);
     set_stream_shader(job.stream, job.stream.psAt, s.ps.empty() ? job.ps : s.ps);  // (the game's desc memory is gone)
@@ -2272,6 +2324,8 @@ void keep_per_eye(ID3D12Device* device, ID3D12PipelineState* pso, Job&& job) {
     job.game = pso;
     job.twin = keep->twin;
     job.perEye = true;
+    uint32_t maskAt = 0;
+    job.masks = opts.screenMasks && root_mask_index(root, maskAt);
     keep->job = std::move(job);
     AcquireSRWLockExclusive(&perEyeLock);
     perEyes[pso] = std::move(keep);
@@ -2398,6 +2452,8 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
     job.ps = copy_shader(stream_shader(job.stream, job.stream.psAt));
     job.game = pso;
     job.twin = twin;
+    uint32_t maskAt = 0;
+    job.masks = opts.screenMasks && root_mask_index(root, maskAt);
     AcquireSRWLockExclusive(&twinLock);
     twins[pso] = twin;
     ReleaseSRWLockExclusive(&twinLock);
@@ -2409,7 +2465,7 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
 // A twin job on our threads (started with the first): shaders already in the disk cache first (no rewrite, one driver
 // compile each).
 void queue_job(Job&& job) {
-    const bool cached = twin_cached(job.vs, job.ps, job.perEye);
+    const bool cached = twin_cached(job.vs, job.ps, job.perEye, job.masks);
     (cached ? queuedHits : queuedMisses).fetch_add(1);
     {
         std::lock_guard<std::mutex> lock(jobMutex);
@@ -2878,6 +2934,18 @@ struct ListState {
     bool doubling = false;
     ID3D12PipelineState* boundTwin = nullptr;
     uint32_t cbvSlot = UINT32_MAX;
+    bool cbvMasksOff = false;  // (focus screen masks: the focus constants bound are the flag-0 ones, no slot resolved)
+    // Focus screen masks: our table's parameter in the bound root signature (UINT32_MAX: none), and the table set there.
+    uint32_t maskIndex = UINT32_MAX;
+    UINT64 maskTable = 0;
+    // ... per list, so a doubled draw costs no lookup: the heap set's table base (maskHeapGpu 0: not looked up yet;
+    // maskHeapAt UINT32_MAX: no table there), the game pipeline whose twin's mask reads are cached, the frame (+1) a
+    // copy of the indices was last tried in.
+    UINT64 maskHeapGpu = 0;
+    uint32_t maskHeapAt = UINT32_MAX, maskHeapStep = 0;
+    ID3D12PipelineState* maskFor = nullptr;
+    std::shared_ptr<const MaskInfo> maskInfo;
+    uint64_t maskCopyFrame = 0;
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -3135,7 +3203,12 @@ void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
     std::memset(s.gfxTables, 0, sizeof(s.gfxTables));
     s.gfxUavSet = 0;
     s.rootIndex = UINT32_MAX;
+    s.maskIndex = UINT32_MAX;
+    s.maskTable = 0;
+    s.maskFor = nullptr;
+    s.maskInfo.reset();
     uint32_t index;
+    if (opts.screenMasks && root_mask_index(r, index)) s.maskIndex = index;
     // Our CBV bound with every root signature that has it (zero constants until a frame: flag 0), so a twin bound
     // later always reads valid memory.
     const D3D12_GPU_VIRTUAL_ADDRESS va = cbv(false);
@@ -3144,6 +3217,21 @@ void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
         s.rootIndex = index;
     }
 }
+
+// Focus screen masks (below).
+bool root_mask_index(ID3D12RootSignature* r, uint32_t& index);
+bool mask_producer_divert(ListState& s);
+std::shared_ptr<const MaskInfo> per_eye_masks(ID3D12PipelineState* game);
+std::shared_ptr<const MaskInfo> twin_masks(ID3D12PipelineState* game);
+struct MaskSwaps {  // a mask producer's tables remade for its focus draw
+    UINT param[8] = {};
+    UINT64 gpu[8] = {};
+    uint32_t n = 0;
+};
+bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw, const char*& why);
+void mask_producer_end(List* l, ListState& s, const MaskSwaps& sw);
+int mask_bind(List* l, ListState& s, const MaskInfo& m, uint32_t slot);
+void mask_refused();
 
 // F1b stage 1 (post): a pass's focus pass, planned (post_prepare) after the game's own call, made between post_begin and
 // post_end (the game's targets, viewports, scissors and tables put back).
@@ -3207,6 +3295,13 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
     // The final pass: a full-screen draw into one plain display-format target (the swap chain image), no room bound.
     const bool finalPass =
         !dispatch && !s.stereo && !s.roomTargets && s.finalTarget.resource && full_screen_draw(vertices, instances);
+    // Focus screen masks: a mask producer over one eye goes to stage 2 (its per-eye twin draws its focus view); noted
+    // as slice 0's write unless that draws it.
+    if (!dispatch && !finalPass && !s.stereo && s.roomTargets && full_screen_draw(vertices, instances) &&
+        mask_producer_divert(s)) {
+        s.postWhy = "a mask producer, left to its per-eye twin";
+        return PostOutcome::kNotPost;
+    }
     if (!dispatch && !finalPass && (s.stereo || !s.roomTargets || !full_screen_draw(vertices, instances)))
         return PostOutcome::kNotPost;  // (a scene draw: per-eye territory; the cheap test first, every draw comes here)
     if (!(opts.stages & kStagePost)) return PostOutcome::kNotPost;
@@ -3279,6 +3374,26 @@ void per_eye_after(List* l, ListState& s, Again again) {
     }
     Passing p;
     const uint32_t slot = frameSlot.load(std::memory_order_acquire);
+    // Focus screen masks: a mask producer's tables with slice-1 views (put back after); a twin reading masks with our
+    // table (its indices copied first: a dispatch, before the twin is bound).
+    const std::shared_ptr<const MaskInfo> masks = opts.screenMasks ? per_eye_masks(s.gamePso) : nullptr;
+    MaskSwaps swapsAt;
+    MaskSwaps* swaps = nullptr;
+    if (masks && !masks->reads.empty() && mask_bind(l, s, *masks, slot) != 2)
+        return per_eye_said(s.gamePso, eye, "it reads masks and the bound heap has no table of ours: eye only");
+    if (masks && masks->producer) {
+        swaps = &swapsAt;
+        const char* why = nullptr;
+        if (!mask_producer_begin(l, s, *masks, *swaps, why)) {
+            mask_refused();
+            return per_eye_said(s.gamePso, eye, why);
+        }
+        if (say(kSayMaskProducer, 4))
+            logf(
+                "d3d12 multiview: screen masks: pipeline %p, a mask producer, made again into the %s eye's focus view "
+                "(its eye-atlas reads from slice 1 at the focus view's UV)",
+                static_cast<void*>(s.gamePso), eye ? "right" : "left");
+    }
     const D3D12_VIEWPORT v[2] = {s.vps[0], focus_viewport(g, eye, s.vps[0].MinDepth, s.vps[0].MaxDepth)};
     const D3D12_RECT eyeRect =
         s.scN ? s.scs[0]
@@ -3292,6 +3407,7 @@ void per_eye_after(List* l, ListState& s, Again again) {
     scissorsOriginal(l, 2, r);
     l->SetGraphicsRootConstantBufferView(s.rootIndex, per_eye_cbv(slot, eye));
     again();
+    if (swaps) mask_producer_end(l, s, *swaps);
     l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
     s.cbvSlot = UINT32_MAX;
     psoOriginal(l, s.gamePso);
@@ -3796,6 +3912,8 @@ void STDMETHODCALLTYPE heapsHook(List* l, UINT n, ID3D12DescriptorHeap* const* h
         ListState& s = state_of(l);
         s.heapN = std::min<UINT>(n, 2);
         for (UINT i = 0; i < s.heapN; ++i) s.heaps[i] = h[i];
+        s.maskTable = 0;  // (focus screen masks: our table set again in the heap now set)
+        s.maskHeapGpu = 0;
     }
     heapsOriginal(l, n, h);
 }
@@ -4308,10 +4426,19 @@ HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_
     rec->step = d->GetDescriptorHandleIncrementSize(desc->Type);
     rec->visible = visible;
     rec->tail = tail;
+    // Focus screen masks: the tail's last kFrames x 64 slots our tables (one a frame slot), the rest the ring.
+    constexpr UINT kMaskReserve = kFrames * dxil::kMaskSlots;
+    if (tail && opts.screenMasks && tail >= kTailLeast + kMaskReserve)
+        rec->maskAt = desc->NumDescriptors + tail - kMaskReserve;
+    if (tail && opts.screenMasks)
+        logf("d3d12 multiview: screen masks: heap of %u descriptors: %s", desc->NumDescriptors,
+             rec->maskAt != UINT32_MAX
+                 ? ("our tables at its tail's last " + std::to_string(kMaskReserve) + " slots").c_str()
+                 : "its tail too small for our tables: its draws' focus views read the eye masks");
     rec->generation = heapGeneration.fetch_add(1) + 1;
     rec->ids.reset(new std::atomic<uint32_t>[rec->count]());
     if (visible) rec->origin.reset(new std::atomic<SIZE_T>[rec->count]());
-    if (tail) rec->ring.reset(tail);
+    if (tail) rec->ring.reset(rec->maskAt != UINT32_MAX ? rec->maskAt - desc->NumDescriptors : tail);
     viewStep.store(rec->step, std::memory_order_relaxed);
     forget_heap(heap, 0);  // (one made at an address a released heap had)
     AcquireSRWLockExclusive(&descRecordLock);
@@ -4677,15 +4804,26 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
 // each only when not bound already: the twin stays bound for the list's next doubled draw (the game's pipeline is bound
 // again before any draw that isn't doubled: game_pipeline).
 void focus_pass(List* l, ListState& s, ID3D12PipelineState* twin) {
+    s.focusSlot = frameSlot.load(std::memory_order_acquire);
+    // Focus screen masks: a twin reading masks gets our table (its indices copied first: a dispatch of ours, before
+    // the twin is bound). In a heap without our table the flag-0 constants (no slot resolved: the eye masks).
+    bool masksOff = false;
+    if (opts.screenMasks && s.maskIndex != UINT32_MAX) {
+        if (s.maskFor != s.gamePso) {
+            s.maskInfo = twin_masks(s.gamePso);
+            s.maskFor = s.gamePso;
+        }
+        if (s.maskInfo && !s.maskInfo->reads.empty()) masksOff = mask_bind(l, s, *s.maskInfo, s.focusSlot) != 2;
+    }
     if (s.boundTwin != twin) {
         psoOriginal(l, twin);
         s.boundTwin = twin;
         bump(kTwinBinds);
     }
-    s.focusSlot = frameSlot.load(std::memory_order_acquire);
-    if (s.cbvSlot != s.focusSlot) {
-        l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, true));
+    if (s.cbvSlot != s.focusSlot || s.cbvMasksOff != masksOff) {
+        l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, !masksOff));
         s.cbvSlot = s.focusSlot;
+        s.cbvMasksOff = masksOff;
     }
     ++s.passFocusDraws;
 }
@@ -7214,6 +7352,599 @@ bool room_slice_view(const ViewRec& rec, D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
             fault ? ": " : "", fault ? fault : "", static_cast<int>(v.ViewDimension), static_cast<int>(v.Format),
             made ? "" : " (none: no typed format; kept single)");
     return made;
+}
+
+// ---- focus screen masks (opts.screenMasks): a mask's producer drawn for the focus views, its reads pointed there ----
+//
+// A material's pixel shader reads a screen-space mask (shadows, ambient occlusion) at SV_Position / k through a bindless
+// index in a constant buffer. Its focus twin then read the eye's mask at the eye position: the eye's resolution,
+// magnified. Here, by structure only:
+//  - the producer (dxil::producer_shape: a per-eye full-screen pass rebuilding positions from depth) is made again per
+//    eye into its focus view by its per-eye twin (TEXCOORD the eye UV of each focus pixel; its eye-atlas reads mapped to
+//    the focus view's own UV, their tables remade with slice-1 views), so the mask's slice 1 holds it at focus
+//    resolution;
+//  - the material twins' reads (dxil screenMasks) read, in a focus view whose slot is resolved, our table's slot for
+//    that index: a slice-1 view of the texture the index names. Which texture: the index's value copied on the GPU at a
+//    draw that reads it (never a Map of the game's memory), read back kMaskLag frames later, the heap slot it indexes
+//    looked up in the views recorded. Resolved only when it names a room texture our producer twin wrote in the last
+//    two frames, the same one two reads in a row; else that slot keeps the eye mask, the line says why.
+constexpr uint32_t kMaskTableSlots = kFrames * dxil::kMaskSlots;  // a heap tail's last slots: a table per frame slot
+constexpr uint32_t kMaskCopySlots = 16, kMaskCopyKeys = 8, kMaskCopyBytes = 256, kMaskStampAt = 64, kMaskLag = 3;
+
+bool remake_descriptor(const ViewRec& rec, uint32_t id, HeapRec& heap, UINT index, SIZE_T dst, PostVeil* veil,
+                       ID3D12Resource* hand, const char*& why, ID3D12Resource* scene, ID3D12Resource* sceneInput);
+
+struct MaskKey {
+    dxil::MaskRead read;
+    bool contested = false;           // two indices named this slot: neither resolved
+    ID3D12Resource* named = nullptr;  // the texture the last value read named (no reference; null: none)
+    ViewRec rec{};                    // ... its view as the game made it
+    uint32_t stable = 0;              // reads in a row that named it
+    uint64_t copied = 0;              // the frame (+1) its value was last copied in
+    uint64_t readOf = 0;              // the frame (+1) its last value read back is of
+    bool resolved = false;
+    int said = -1;  // the last decision logged (MaskVerdict)
+};
+std::mutex maskLock;
+std::map<int, MaskKey> maskKeys;                             // by table slot (maskLock)
+std::unordered_map<ID3D12Resource*, uint64_t> maskProduced;  // room -> frame (+1) our producer wrote slice 1 (maskLock)
+std::atomic<uint64_t> maskBitsNow{0};
+std::atomic<uint64_t> maskProducerDraws{0}, maskProducerRefused{0}, maskCopiesMade{0}, maskReadsDone{0},
+    maskTableWrites{0}, maskTicks{0};
+
+const char* mask_comp(int c) {
+    static const char* const kNames[] = {"x", "y", "z", "w"};
+    return c >= 0 && c < 4 ? kNames[c] : "?";
+}
+
+// A twin made with the rules: its indices known (a slot two indices name is contested: neither resolved), one line.
+void masks_register(const Job& job, const MaskInfo& m) {
+    std::string text;
+    {
+        std::lock_guard<std::mutex> lock(maskLock);
+        for (const dxil::MaskRead& r : m.reads) {
+            auto [it, made] = maskKeys.try_emplace(r.slot);
+            MaskKey& k = it->second;
+            if (made) {
+                k.read = r;
+            } else if (!k.contested &&
+                       (k.read.cbSpace != r.cbSpace || k.read.cbReg != r.cbReg || k.read.reg != r.reg ||
+                        k.read.comp != r.comp || k.read.srvSpace != r.srvSpace || k.read.srvLower != r.srvLower)) {
+                k.contested = true;
+                logf(
+                    "d3d12 multiview: screen masks: slot %d named by two indices (register %d.%s and %d.%s): both "
+                    "keep the eye mask",
+                    r.slot, k.read.reg, mask_comp(k.read.comp), r.reg, mask_comp(r.comp));
+            }
+            char one[160];
+            std::snprintf(one, sizeof(one),
+                          "%sthe index at cb space%u b%u register %d.%s -> slot %d (bindless t%u space%u)",
+                          text.empty() ? "reads " : ", ", r.cbSpace, r.cbReg, r.reg, mask_comp(r.comp), r.slot,
+                          r.srvLower, r.srvSpace);
+            text += one;
+        }
+    }
+    if (m.producer) {
+        auto list = [](const std::vector<uint32_t>& b) {
+            std::string t;
+            for (size_t i = 0; i < b.size(); ++i)
+                t += (i ? ", t" : "t") + std::to_string(b[i] & 0xffff) + " space" + std::to_string(b[i] >> 16);
+            return t.empty() ? std::string("none") : t;
+        };
+        text += (text.empty() ? "" : "; ") + std::string("is a mask producer: its reads at eye-atlas UV mapped (") +
+                list(m.mapped) + "), its other fixed reads left (" + list(m.unmapped) + ")";
+    }
+    if (say(kSayMaskTwin, 64))
+        logf("d3d12 multiview: screen masks: pipeline %p's %s twin %s", static_cast<void*>(job.game),
+             job.perEye ? "per-eye" : "stereo", text.c_str());
+}
+
+std::shared_ptr<const MaskInfo> twin_masks(ID3D12PipelineState* game) {
+    std::shared_ptr<const MaskInfo> m;
+    AcquireSRWLockShared(&twinLock);
+    if (const auto it = twins.find(game);
+        it != twins.end() && it->second && it->second->pso.load(std::memory_order_acquire))
+        m = it->second->masks;
+    ReleaseSRWLockShared(&twinLock);
+    return m;
+}
+std::shared_ptr<const MaskInfo> per_eye_masks(ID3D12PipelineState* game) {
+    std::shared_ptr<const MaskInfo> m;
+    AcquireSRWLockShared(&perEyeLock);
+    if (const auto it = perEyes.find(game);
+        it != perEyes.end() && it->second->twin && it->second->twin->pso.load(std::memory_order_acquire))
+        m = it->second->twin->masks;
+    ReleaseSRWLockShared(&perEyeLock);
+    return m;
+}
+
+// The copy of the indices: a dispatch of ours reads them out of the game's buffer by its address (a root CBV).
+constexpr char kMaskCopyCs[] = R"(
+cbuffer G : register(b0) { uint4 rows[4096]; };
+cbuffer I : register(b1) { uint4 code[2]; uint4 stamp; };
+RWByteAddressBuffer o : register(u0);
+[numthreads(16, 1, 1)] void main(uint i : SV_GroupThreadID) {
+    if (i < 8) { const uint c = code[i >> 2][i & 3]; o.Store(i * 4, rows[c >> 2][c & 3]); }
+    else if (i == 8) o.Store4(64, stamp);
+}
+)";
+struct MaskCopy {
+    uint64_t frame = 0;  // (+1) 0: free
+    uint32_t n = 0;
+    int slot[kMaskCopyKeys] = {};
+    std::shared_ptr<HeapRec> heap[kMaskCopyKeys];
+    UINT start[kMaskCopyKeys] = {};
+};
+struct MaskCap {
+    std::mutex lock;  // all below
+    ID3D12Device* device = nullptr;
+    bool tried = false, ready = false;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12Resource> buffer, readback;
+    const uint8_t* mapped = nullptr;
+    MaskCopy copies[kMaskCopySlots];
+    uint32_t next = 0;
+} mcap;
+
+void masks_reset_for(ID3D12Device* d) {
+    std::lock_guard<std::mutex> lock(mcap.lock);
+    if (mcap.device == d) return;
+    if (mcap.readback && mcap.mapped) mcap.readback->Unmap(0, nullptr);
+    if (mcap.buffer) bury(std::move(mcap.buffer));
+    if (mcap.readback) bury(std::move(mcap.readback));
+    mcap.mapped = nullptr;
+    mcap.root.Reset();
+    mcap.pso.Reset();
+    mcap.tried = mcap.ready = false;
+    mcap.device = d;
+    for (MaskCopy& c : mcap.copies) c = MaskCopy{};
+}
+
+bool mask_setup() {  // (under mcap.lock)
+    if (mcap.ready || mcap.tried) return mcap.ready;
+    mcap.tried = true;
+    if (!device) return false;
+    Own own;
+    ComPtr<ID3DBlob> code, errors, blob;
+    D3D12_ROOT_PARAMETER p[3] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p[0].Descriptor = {0, 0};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[1].Constants = {1, 0, 12};
+    p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p[2].Descriptor = {0, 0};
+    const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, rb{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                           0,
+                           uint64_t(kMaskCopySlots) * kMaskCopyBytes,
+                           1,
+                           1,
+                           1,
+                           DXGI_FORMAT_UNKNOWN,
+                           {1, 0},
+                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    void* m = nullptr;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    bool ok = SUCCEEDED(D3DCompile(kMaskCopyCs, sizeof(kMaskCopyCs) - 1, "mv12_masks", nullptr, nullptr, "main",
+                                   "cs_5_0", 0, 0, &code, &errors)) &&
+              SUCCEEDED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) &&
+              SUCCEEDED(rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                     IID_PPV_ARGS(&mcap.root)));
+    if (ok) {
+        pd.pRootSignature = mcap.root.Get();
+        pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        ok = SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&mcap.pso))) &&
+             SUCCEEDED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd,
+                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                       IID_PPV_ARGS(&mcap.buffer)));
+    }
+    if (ok) {
+        bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        ok = SUCCEEDED(device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                       nullptr, IID_PPV_ARGS(&mcap.readback))) &&
+             SUCCEEDED(mcap.readback->Map(0, nullptr, &m));
+    }
+    if (!ok) {
+        log_line(
+            "d3d12 multiview: screen masks: the indices' copy not made (shader, root signature or buffers): every "
+            "slot keeps the eye mask");
+        return false;
+    }
+    mcap.mapped = static_cast<const uint8_t*>(m);
+    mcap.ready = true;
+    return true;
+}
+
+// Before a draw of a twin that reads masks (once a frame each): the indices it reads copied out of the game's buffer.
+// Never inside a render pass or on a list that isn't a direct one (a later draw this frame takes them).
+void mask_capture(List* l, ListState& s, const MaskInfo& m) {
+    if (m.reads.empty() || s.renderPass || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !s.gfxRoot) return;
+    const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
+    if (s.maskCopyFrame == f)
+        return;  // (tried in this list this frame: another list, or the next frame, takes the rest)
+    s.maskCopyFrame = f;
+    const int64_t t0 = ticks();
+    const std::shared_ptr<const RootShape> shape = shape_of(s.gfxRoot);
+    const UINT step = viewStep.load(std::memory_order_relaxed);
+    if (!shape || !step) return;
+    struct Want {
+        int slot = 0;
+        uint32_t code = 0;
+        std::shared_ptr<HeapRec> heap;
+        UINT start = 0;
+    } want[kMaskCopyKeys];
+    uint32_t n = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+    {
+        std::lock_guard<std::mutex> lock(maskLock);
+        for (const dxil::MaskRead& r : m.reads) {
+            const auto it = maskKeys.find(r.slot);
+            if (it == maskKeys.end() || it->second.contested || it->second.copied == f || n == kMaskCopyKeys) continue;
+            D3D12_GPU_VIRTUAL_ADDRESS at = 0;
+            int table = -1;
+            UINT desc = 0;
+            for (size_t i = 0; i < shape->params.size() && i < 64; ++i) {
+                const TableShape& t = shape->params[i];
+                if (t.rootCbv && t.cbvReg == r.cbReg && t.cbvSpace == r.cbSpace) at = s.gfxCbv[i];
+                if (t.table && table < 0 && srv_descriptor(t, r.srvSpace, r.srvLower, desc))
+                    table = static_cast<int>(i);
+            }
+            const char* why = !at ? "its constant buffer isn't a root CBV bound at the draw"
+                              : table < 0 || !s.gfxTables[table] ? "its bindless table isn't bound at the draw"
+                                                                 : nullptr;
+            UINT base = 0;
+            std::shared_ptr<HeapRec> heap;
+            if (!why && !(heap = heap_at_gpu(s.gfxTables[table] + UINT64{desc} * step, base)))
+                why = "its bindless table isn't in a heap we follow";
+            if (why) {
+                if (say(kSayMaskCopy, 8))
+                    logf(
+                        "d3d12 multiview: screen masks: the index at register %d.%s (slot %d) not copied at a draw: %s",
+                        r.reg, mask_comp(r.comp), r.slot, why);
+                continue;
+            }
+            if (va && at != va) continue;  // (one buffer a copy: another draw takes the rest)
+            va = at;
+            want[n++] = {r.slot, static_cast<uint32_t>(r.reg * 4 + r.comp), heap, base};
+            it->second.copied = f;
+        }
+    }
+    if (!n) return maskTicks.fetch_add(static_cast<uint64_t>(ticks() - t0)), void();
+    uint32_t slot = 0;
+    {
+        std::lock_guard<std::mutex> lock(mcap.lock);
+        if (!mask_setup()) return;
+        slot = mcap.next++ % kMaskCopySlots;
+        MaskCopy& c = mcap.copies[slot];
+        c = MaskCopy{};
+        c.frame = f;
+        c.n = n;
+        for (uint32_t i = 0; i < n; ++i) {
+            c.slot[i] = want[i].slot;
+            c.heap[i] = want[i].heap;
+            c.start[i] = want[i].start;
+        }
+    }
+    uint32_t k[12] = {};
+    for (uint32_t i = 0; i < 8; ++i) k[i] = want[i < n ? i : 0].code;
+    k[8] = static_cast<uint32_t>(f), k[9] = static_cast<uint32_t>(f >> 32), k[10] = 0x4b53414du;
+    {
+        Own own;
+        l->SetPipelineState(mcap.pso.Get());
+        l->SetComputeRootSignature(mcap.root.Get());
+        l->SetComputeRootConstantBufferView(0, va);
+        l->SetComputeRoot32BitConstants(1, 12, k, 0);
+        l->SetComputeRootUnorderedAccessView(2, mcap.buffer->GetGPUVirtualAddress() + uint64_t(slot) * kMaskCopyBytes);
+        l->Dispatch(1, 1, 1);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {mcap.buffer.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        l->ResourceBarrier(1, &b);
+        l->CopyBufferRegion(mcap.readback.Get(), uint64_t(slot) * kMaskCopyBytes, mcap.buffer.Get(),
+                            uint64_t(slot) * kMaskCopyBytes, kMaskCopyBytes);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        l->ResourceBarrier(1, &b);
+        restore_compute(l, s);
+    }
+    s.boundTwin = nullptr;  // (restore_compute bound the game's pipeline)
+    maskCopiesMade.fetch_add(1, std::memory_order_relaxed);
+    maskTicks.fetch_add(static_cast<uint64_t>(ticks() - t0));
+}
+
+// Our table of frame slot `slot` in the heap the list has set, bound at our parameter: 2 bound (the twin reads masks),
+// 1 a stand-in bound (a heap without our table: the caller makes its focus views read the eye masks), 0 none.
+int mask_bind(List* l, ListState& s, const MaskInfo& m, uint32_t slot) {
+    if (m.reads.empty() || s.maskIndex == UINT32_MAX) return 0;
+    mask_capture(l, s, m);
+    if (!s.maskHeapGpu) {  // (once per heaps set: the visible heap we follow, its table)
+        std::shared_ptr<HeapRec> heap;
+        AcquireSRWLockShared(&descRecordLock);
+        for (const auto& h : recHeaps)
+            for (UINT i = 0; i < s.heapN; ++i)
+                if (h->visible && h->heap == s.heaps[i]) heap = h;
+        ReleaseSRWLockShared(&descRecordLock);
+        if (!heap) {
+            if (say(kSayMaskTable, 12))
+                log_line(
+                    "d3d12 multiview: screen masks: a draw with no heap of ours set: its focus views read the eye "
+                    "masks (no table bound)");
+            return 0;
+        }
+        if (heap->maskAt == UINT32_MAX && say(kSayMaskTable, 12))
+            logf(
+                "d3d12 multiview: screen masks: heap %p has no table of ours (no tail, or one too small): its draws' "
+                "focus views read the eye masks",
+                static_cast<void*>(heap->heap));
+        s.maskHeapGpu = heap->gpu;
+        s.maskHeapAt = heap->maskAt;
+        s.maskHeapStep = heap->step;
+    }
+    const bool ours = s.maskHeapAt != UINT32_MAX;
+    const UINT64 gpu =
+        s.maskHeapGpu + (ours ? UINT64{s.maskHeapAt} + UINT64{slot} * dxil::kMaskSlots : 0) * s.maskHeapStep;
+    if (s.maskTable != gpu) {
+        gfxTableOriginal(l, s.maskIndex, {gpu});
+        s.maskTable = gpu;
+    }
+    return ours ? 2 : 1;
+}
+
+// post_after: a full-screen draw over one eye whose per-eye twin is a mask producer goes to stage 2 (the post chain
+// off keeps it single). Its per-eye twin is queued at first sight: from its next frames on it is known.
+bool mask_producer_divert(ListState& s) {
+    if (!opts.screenMasks || !(opts.stages & kStagePerEye) || s.vpN != 1 || !s.gamePso) return false;
+    Geometry g;
+    int eye = 0;
+    if (!geometry_now(g) || !eye_of_viewport(g, s.vps[0], eye)) return false;
+    ID3D12PipelineState* twin = nullptr;
+    bool refused = false;
+    int uav = -1;
+    if (per_eye_twin(s.gamePso, twin, refused, uav) != 2) return false;
+    const std::shared_ptr<const MaskInfo> m = per_eye_masks(s.gamePso);
+    return m && m->producer;
+}
+
+// The producer's tables remade in our heap tail with slice-1 views of its room reads (each one at a binding its twin
+// maps; a room read anywhere else refuses it: it would read slice 1 at the eye's coordinate), set for its focus draw.
+bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw, const char*& why) {
+    const int64_t t0 = ticks();
+    struct Done {
+        int64_t t0;
+        ~Done() { maskTicks.fetch_add(static_cast<uint64_t>(ticks() - t0)); }
+    } done{t0};
+    const std::shared_ptr<const RootShape> shape = s.gfxRoot ? shape_of(s.gfxRoot) : nullptr;
+    if (!shape) return why = "a mask producer whose root signature wasn't seen made: eye only", false;
+    for (UINT i = 0; i < shape->params.size() && i < 64; ++i) {
+        const TableShape& ts = shape->params[i];
+        if (!ts.table || ts.sampler || ts.unbounded || !s.gfxTables[i] || !ts.count) continue;
+        UINT base = 0;
+        const std::shared_ptr<HeapRec> heap = heap_at_gpu(s.gfxTables[i], base);
+        bool roomReads = false;
+        for (uint32_t k = 0; k < ts.count; ++k) {
+            if (!(ts.used >> k & 1)) continue;
+            ViewRec rec;
+            if (!heap || base + k >= heap->count || !rec_of(heap->ids[base + k].load(std::memory_order_relaxed), rec))
+                return why = "a mask producer with a descriptor of its tables not recorded: eye only", false;
+            if (rec.kind != 1 || !rec.resource || !room_of(rec.resource)) continue;
+            uint32_t binding = UINT32_MAX;
+            for (const TableShape::SrvRange& r : ts.srvRanges)
+                if (k >= r.offset && k - r.offset < r.count) binding = r.space << 16 | (r.base + k - r.offset);
+            if (std::find(m.mapped.begin(), m.mapped.end(), binding) == m.mapped.end())
+                return why =
+                           "a mask producer reading a room texture at a coordinate other than the eye-atlas UV "
+                           "(its slice 1 would be read at the eye's place): eye only",
+                       false;
+            roomReads = true;
+        }
+        if (!roomReads) continue;
+        uint32_t at = 0;
+        if (sw.n == 8 || !heap->tail)
+            return why = "a mask producer whose tables have no heap tail of ours: eye only", false;
+        if (!ring_take(s, heap, ts.count, at)) return why = "our heap tail is full (slots in flight): eye only", false;
+        Own own;
+        for (uint32_t k = 0; k < ts.count; ++k) {
+            if (!(ts.used >> k & 1)) continue;
+            const uint32_t id = heap->ids[base + k].load(std::memory_order_relaxed);
+            ViewRec rec;
+            rec_of(id, rec);
+            const char* slotWhy = nullptr;
+            if (!remake_descriptor(rec, id, *heap, base + k,
+                                   heap->cpu + static_cast<SIZE_T>(heap->count + at + k) * heap->step, nullptr, nullptr,
+                                   slotWhy, nullptr, nullptr))
+                return why = slotWhy, false;
+        }
+        sw.param[sw.n] = i;
+        sw.gpu[sw.n++] = heap->gpu + static_cast<UINT64>(heap->count + at) * heap->step;
+    }
+    if (!sw.n) return why = "a mask producer that reads no room texture (nothing for slice 1): eye only", false;
+    for (uint32_t j = 0; j < sw.n; ++j) gfxTableOriginal(l, sw.param[j], {sw.gpu[j]});
+    return true;
+}
+void mask_refused() {
+    maskProducerRefused.fetch_add(1, std::memory_order_relaxed);
+}
+void mask_producer_end(List* l, ListState& s, const MaskSwaps& sw) {
+    for (uint32_t j = 0; j < sw.n; ++j) gfxTableOriginal(l, sw.param[j], {s.gfxTables[sw.param[j]]});
+    const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(maskLock);
+        for (uint32_t i = 0; i < s.targetRoomsN; ++i) maskProduced[s.targetRooms[i]] = f;
+        if (maskProduced.size() > 256) maskProduced.clear();  // (a bound: textures let go leave their entries)
+    }
+    maskProducerDraws.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Each frame (frame(), the slot `next` its constants go to): the copies back, each index's texture decided, the tables
+// of `next` written in every heap with ours; the slots resolved (row 7's bits).
+enum MaskVerdict {
+    kMaskResolved,
+    kMaskContested,
+    kMaskNoRead,
+    kMaskNoView,
+    kMaskNotRoom,
+    kMaskNotProduced,
+    kMaskUnstable,
+    kMaskStale
+};
+const char* mask_verdict_text(int v) {
+    switch (v) {
+        case kMaskResolved:
+            return "names a room texture our producer twin wrote: the focus views read its slice 1";
+        case kMaskContested:
+            return "shares its slot with another index: the eye mask kept";
+        case kMaskNoRead:
+            return "not read back yet: the eye mask kept";
+        case kMaskNoView:
+            return "names no view we recorded (past the heap, or not an SRV): the eye mask kept";
+        case kMaskNotRoom:
+            return "names a texture that isn't a room texture (no slice 1): the eye mask kept";
+        case kMaskNotProduced:
+            return "names a room texture our producer twin didn't write in the last two frames: the eye mask kept";
+        case kMaskUnstable:
+            return "named another texture than in the read before (an index change: waits a read): the eye mask kept";
+        default:
+            return "not copied for a while (no draw that reads it): the eye mask kept";
+    }
+}
+uint64_t masks_frame(uint32_t next) {
+    if (!opts.screenMasks) return 0;
+    const int64_t t0 = ticks();
+    const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
+    struct Back {
+        int slot;
+        uint32_t value;
+        std::shared_ptr<HeapRec> heap;
+        UINT start;
+        uint64_t frame;
+    };
+    std::vector<Back> back;
+    {
+        std::lock_guard<std::mutex> lock(mcap.lock);
+        for (uint32_t i = 0; i < kMaskCopySlots && mcap.mapped; ++i) {
+            MaskCopy& c = mcap.copies[i];
+            if (!c.frame || c.frame + kMaskLag > now) continue;
+            const uint8_t* p = mcap.mapped + uint64_t(i) * kMaskCopyBytes;
+            uint32_t stamp[3];
+            std::memcpy(stamp, p + kMaskStampAt, sizeof(stamp));
+            if ((uint64_t(stamp[1]) << 32 | stamp[0]) != c.frame || stamp[2] != 0x4b53414du) {
+                if (c.frame + kMaskCopySlots <= now) c = MaskCopy{};  // (never written: given up)
+                continue;
+            }
+            for (uint32_t k = 0; k < c.n; ++k) {
+                uint32_t v;
+                std::memcpy(&v, p + k * 4, 4);
+                back.push_back({c.slot[k], v, c.heap[k], c.start[k], c.frame});
+            }
+            c = MaskCopy{};
+        }
+    }
+    uint64_t bits = 0;
+    struct Write {
+        int slot;
+        ID3D12Resource* room;
+        ViewRec rec;
+    };
+    std::vector<Write> writes;
+    {
+        std::lock_guard<std::mutex> lock(maskLock);
+        for (const Back& b : back) {
+            const auto it = maskKeys.find(b.slot);
+            if (it == maskKeys.end() || b.frame < it->second.readOf) continue;
+            MaskKey& k = it->second;
+            ViewRec rec{};
+            ID3D12Resource* named = nullptr;
+            if (b.heap && b.start < b.heap->count && b.value < b.heap->count - b.start &&
+                rec_of(b.heap->ids[b.start + b.value].load(std::memory_order_relaxed), rec) && rec.kind == 1)
+                named = rec.resource;
+            k.stable = named && named == k.named ? k.stable + 1 : 1;
+            k.named = named;
+            k.rec = rec;
+            k.readOf = b.frame;
+            maskReadsDone.fetch_add(1, std::memory_order_relaxed);
+        }
+        for (auto& [slot, k] : maskKeys) {
+            int v = kMaskResolved;
+            if (k.contested)
+                v = kMaskContested;
+            else if (!k.readOf)
+                v = kMaskNoRead;
+            else if (k.readOf + kMaskLag + 30 < now)
+                v = kMaskStale;
+            else if (!k.named)
+                v = kMaskNoView;
+            else if (!room_of(k.named))
+                v = kMaskNotRoom;
+            else if (const auto p = maskProduced.find(k.named); p == maskProduced.end() || p->second + 2 < now)
+                v = kMaskNotProduced;
+            else if (k.stable < 2)
+                v = kMaskUnstable;
+            k.resolved = v == kMaskResolved;
+            if (k.resolved) {
+                bits |= 1ull << slot;
+                writes.push_back({slot, k.named, k.rec});
+            } else {
+                writes.push_back({slot, nullptr, {}});
+            }
+            if (v != k.said) {
+                k.said = v;
+                char tex[48] = "";
+                if (v == kMaskResolved || v == kMaskNotRoom || v == kMaskNotProduced)
+                    std::snprintf(tex, sizeof(tex), " (texture %p)", static_cast<void*>(k.named));
+                logf("d3d12 multiview: screen masks: the index at cb space%u b%u register %d.%s (slot %d) %s%s",
+                     k.read.cbSpace, k.read.cbReg, k.read.reg, mask_comp(k.read.comp), slot, mask_verdict_text(v), tex);
+            }
+        }
+    }
+    // The tables of frame slot `next`: a resolved slot's slice-1 view, any other a null view (never read: its bit 0).
+    if (!writes.empty() && device) {
+        std::vector<std::shared_ptr<HeapRec>> heaps;
+        AcquireSRWLockShared(&descRecordLock);
+        for (const auto& h : recHeaps)
+            if (h->visible && h->maskAt != UINT32_MAX) heaps.push_back(h);
+        ReleaseSRWLockShared(&descRecordLock);
+        D3D12_SHADER_RESOURCE_VIEW_DESC none{};
+        none.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        none.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        none.Texture2D.MipLevels = 1;
+        Own own;
+        for (Write& w : writes) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+            const bool view = w.room && room_slice_view(w.rec, v) && safe_srv(kSiteRemake, w.room, &v);
+            if (w.room && !view) bits &= ~(1ull << w.slot);  // (no view of its slice 1: the eye mask)
+            for (const auto& h : heaps) {
+                const D3D12_CPU_DESCRIPTOR_HANDLE dst{
+                    h->cpu + (static_cast<SIZE_T>(h->maskAt) + SIZE_T{next} * dxil::kMaskSlots + w.slot) * h->step};
+                srvOriginal(device.Get(), view ? w.room : nullptr, view ? &v : &none, dst);
+                maskTableWrites.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    maskBitsNow.store(bits, std::memory_order_relaxed);
+    maskTicks.fetch_add(static_cast<uint64_t>(ticks() - t0));
+    static ULONGLONG lastTick = 0;
+    static uint64_t last[6] = {};
+    const ULONGLONG nowTick = GetTickCount64();
+    if (nowTick - lastTick >= 1000) {
+        const uint64_t c[6] = {maskProducerDraws.load(), maskProducerRefused.load(), maskCopiesMade.load(),
+                               maskReadsDone.load(),     maskTableWrites.load(),     maskTicks.load()};
+        size_t known = 0;
+        {
+            std::lock_guard<std::mutex> lock(maskLock);
+            known = maskKeys.size();
+        }
+        logf(
+            "d3d12 multiview: screen masks: per second: producer draws %llu (eye only %llu), index copies %llu, reads "
+            "back %llu, table descriptors written %llu, our CPU %.3f ms; slots resolved %d of %zu known",
+            static_cast<unsigned long long>(c[0] - last[0]), static_cast<unsigned long long>(c[1] - last[1]),
+            static_cast<unsigned long long>(c[2] - last[2]), static_cast<unsigned long long>(c[3] - last[3]),
+            static_cast<unsigned long long>(c[4] - last[4]), ms(c[5] - last[5]), __popcnt64(bits), known);
+        std::memcpy(last, c, sizeof(last));
+        lastTick = nowTick;
+    }
+    return bits;
 }
 
 // ---- slice 1's freshness at a reading pass (post_prepare): the chain lines, and a stale slice 1 filled ----
@@ -10361,6 +11092,13 @@ bool write_file(const std::filesystem::path& f, const std::vector<uint8_t>& data
 
 bool append_root_cbv(const void* blob, size_t size, uint32_t reg, uint32_t space, std::vector<uint8_t>& out,
                      uint32_t& index, std::string& why) {
+    uint32_t none = 0;
+    return append_root_params(blob, size, reg, space, 0, out, index, none, why);
+}
+
+bool append_root_params(const void* blob, size_t size, uint32_t reg, uint32_t space, uint32_t maskSpace,
+                        std::vector<uint8_t>& out, uint32_t& index, uint32_t& maskIndex, std::string& why) {
+    maskIndex = UINT32_MAX;
     ComPtr<ID3D12VersionedRootSignatureDeserializer> des;
     if (!blob || !size || FAILED(D3D12CreateVersionedRootSignatureDeserializer(blob, size, IID_PPV_ARGS(&des)))) {
         why = "not a root signature D3D12 reads";
@@ -10377,11 +11115,14 @@ bool append_root_cbv(const void* blob, size_t size, uint32_t reg, uint32_t space
         return false;
     }
     uint32_t dwords = 0;
+    bool maskSpaceUsed = false;  // (the mask table's space taken by the game: no table, its twins read no masks)
     for (UINT i = 0; i < d.NumParameters; ++i) {
         const D3D12_ROOT_PARAMETER1& p = d.pParameters[i];
         switch (p.ParameterType) {
             case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
                 dwords += 1;
+                for (UINT r = 0; r < p.DescriptorTable.NumDescriptorRanges; ++r)
+                    maskSpaceUsed = maskSpaceUsed || p.DescriptorTable.pDescriptorRanges[r].RegisterSpace == maskSpace;
                 for (UINT r = 0; r < p.DescriptorTable.NumDescriptorRanges; ++r)
                     if (p.DescriptorTable.pDescriptorRanges[r].RegisterSpace == space) {
                         why = "register space " + std::to_string(space) + " already used";
@@ -10419,6 +11160,27 @@ bool append_root_cbv(const void* blob, size_t size, uint32_t reg, uint32_t space
     ours.Descriptor = {reg, space, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
     ours.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     params.push_back(ours);
+    // Focus screen masks: our table of slice-1 views (64 SRVs, pixel stage), after our CBV; the game's root signature
+    // keeps its own parameters as they were.
+    const D3D12_DESCRIPTOR_RANGE1 maskRange{
+        D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        dxil::kMaskSlots,
+        0,
+        maskSpace,
+        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+        0};
+    if (maskSpace && !maskSpaceUsed && dwords + 3 <= 64) {
+        for (UINT i = 0; i < d.NumStaticSamplers; ++i)
+            maskSpaceUsed = maskSpaceUsed || d.pStaticSamplers[i].RegisterSpace == maskSpace;
+        if (!maskSpaceUsed) {
+            D3D12_ROOT_PARAMETER1 table{};
+            table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            table.DescriptorTable = {1, &maskRange};
+            table.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            params.push_back(table);
+            maskIndex = d.NumParameters + 1;
+        }
+    }
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC copy{};
     copy.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
     copy.Desc_1_1 = d;
@@ -10441,26 +11203,64 @@ bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs) {
 }
 
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
-                           uint32_t reg, uint32_t version, bool perEye) {
+                           uint32_t reg, uint32_t version, bool perEye, bool screenMasks) {
     // The options the twin rewrite runs with (twin_shaders), hashed: a change to them names new files too.
-    char options[96];
+    char options[128];
     std::snprintf(
         options, sizeof(options),
         perEye ? "per-eye-pair flag array view first1 s%u r%u" : "stereo-quad doubled array view first2 s%u r%u", space,
         reg);
+    if (screenMasks)  // (the focus screen masks' rules: their own files; without them the names stay as they were)
+        std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " masks%u%s",
+                      dxil::kMaskSpace, perEye ? " producer" : "");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
 
+// Focus screen masks: what a twin's rules did, beside its shaders in the cache (a text file: the reads, the producer's
+// bindings), so a cache hit knows it without a rewrite.
+std::string masks_text(const TwinShaders& t) {
+    std::string out = "reads " + std::to_string(t.maskReads.size()) + "\n";
+    for (const dxil::MaskRead& r : t.maskReads)
+        out += std::to_string(r.cbSpace) + " " + std::to_string(r.cbReg) + " " + std::to_string(r.reg) + " " +
+               std::to_string(r.comp) + " " + std::to_string(r.srvSpace) + " " + std::to_string(r.srvLower) + " " +
+               std::to_string(r.slot) + "\n";
+    out += "producer " + std::to_string(t.producer ? 1 : 0) + "\nmapped " + std::to_string(t.producerMapped.size());
+    for (const uint32_t b : t.producerMapped) out += " " + std::to_string(b);
+    out += "\nunmapped " + std::to_string(t.producerUnmapped.size());
+    for (const uint32_t b : t.producerUnmapped) out += " " + std::to_string(b);
+    return out + "\n";
+}
+bool masks_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
+    std::istringstream in(std::string(bytes.begin(), bytes.end()));
+    std::string word;
+    size_t n = 0;
+    if (!(in >> word >> n) || word != "reads" || n > 64) return false;
+    t.maskReads.resize(n);
+    for (dxil::MaskRead& r : t.maskReads)
+        if (!(in >> r.cbSpace >> r.cbReg >> r.reg >> r.comp >> r.srvSpace >> r.srvLower >> r.slot)) return false;
+    int producer = 0;
+    if (!(in >> word >> producer) || word != "producer") return false;
+    t.producer = producer != 0;
+    for (auto* list : {&t.producerMapped, &t.producerUnmapped}) {
+        if (!(in >> word >> n) || n > 64) return false;
+        list->resize(n);
+        for (uint32_t& b : *list)
+            if (!(in >> b)) return false;
+    }
+    return true;
+}
+
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
-                         const std::wstring& cacheDir, bool perEye) {
+                         const std::wstring& cacheDir, bool perEye, bool screenMasks) {
     TwinShaders t;
-    const std::string key = twin_cache_key(vs, ps, space, reg, kTwinRewriteVersion, perEye);
+    const std::string key = twin_cache_key(vs, ps, space, reg, kTwinRewriteVersion, perEye, screenMasks);
     const std::filesystem::path dir(cacheDir);
     if (!cacheDir.empty()) {
-        std::vector<uint8_t> v, p;
+        std::vector<uint8_t> v, p, mk;
         if (read_file(dir / (key + ".vs.dxil"), v) && read_file(dir / (key + ".ps.dxil"), p) &&
-            dxil::is_dxil_container(v.data(), v.size()) && (p.empty() || dxil::is_dxil_container(p.data(), p.size()))) {
+            dxil::is_dxil_container(v.data(), v.size()) && (p.empty() || dxil::is_dxil_container(p.data(), p.size())) &&
+            (!screenMasks || (read_file(dir / (key + ".masks.txt"), mk) && masks_parse(mk, t)))) {
             t.vs = std::move(v);
             t.ps = std::move(p);
             t.fromCache = true;
@@ -10485,6 +11285,9 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
     o.space = space;
     o.reg = reg;
     o.hash = dxc.validator ? dxil::Hash::kValidator : dxil::Hash::kBypass;
+    t.maskReads.clear();
+    t.producerMapped.clear();
+    t.producerUnmapped.clear();
     const dxil::Result v = dxil::rewrite(static_cast<const uint8_t*>(vs.pShaderBytecode), vs.BytecodeLength, o);
     if (!v.error.empty()) {
         t.why = "vertex shader: " + v.error;
@@ -10497,6 +11300,8 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         po.firstFocusViewport = perEye ? 1 : 2;
         po.linkedVs = t.vs.data();
         po.linkedVsSize = t.vs.size();
+        po.screenMasks = screenMasks;
+        po.maskProducer = screenMasks && perEye;  // (the producer is a per-eye pass)
         const dxil::Result p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, po);
         if (!p.error.empty()) {
             t.why = "pixel shader: " + p.error;
@@ -10504,12 +11309,18 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
             return t;
         }
         if (p.changed) t.ps = p.container;
+        t.maskReads = p.maskReads;
+        t.producer = p.producer;
+        t.producerMapped = p.producerMapped;
+        t.producerUnmapped = p.producerUnmapped;
     }
     if (!cacheDir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         // The pixel shader first: the vertex shader's file is what says the pair is whole.
-        if (!write_file(dir / (key + ".ps.dxil"), t.ps) || !write_file(dir / (key + ".vs.dxil"), t.vs))
+        const std::string mk = screenMasks ? masks_text(t) : std::string();
+        if ((screenMasks && !write_file(dir / (key + ".masks.txt"), std::vector<uint8_t>(mk.begin(), mk.end()))) ||
+            !write_file(dir / (key + ".ps.dxil"), t.ps) || !write_file(dir / (key + ".vs.dxil"), t.vs))
             logf("d3d12 multiview: the twin cache %ls isn't writable: twins are rewritten each launch",
                  cacheDir.c_str());
     }
@@ -10539,6 +11350,19 @@ bool early(const Options& o) {
             "(ace_multiview_post_chain=1 turns ace_multiview_rooms_extra on)");
     }
     askedStages = o.stages;
+    // Focus screen masks need the heap tail (stage post: our tables live there) and stage per eye (the producer's draw).
+    const uint32_t maskStages = kStagePost | kStagePerEye;
+    if (opts.screenMasks && ((opts.stages & maskStages) != maskStages || !opts.heapTail)) {
+        opts.screenMasks = false;
+        log_line(
+            "d3d12 multiview: screen masks: OFF: they need stages post and per eye and the heap tail (the focus "
+            "views read the eye masks)");
+    } else if (opts.screenMasks) {
+        log_line(
+            "d3d12 multiview: screen masks: ON (focus_screen_masks=1): mask producers made again per eye into the "
+            "focus views, the focus twins' mask reads through our table (t0-t63 space998); each index's decision "
+            "logged once, a per-second line");
+    }
     logf(
         "d3d12 multiview: bisect switches: heap tail %s, heap GetDesc narrowed %s, ExecuteCommandLists hook %s, "
         "rooms for UAV and plain textures %s, slice-1 copies %s",
@@ -10695,7 +11519,8 @@ bool early(const Options& o) {
             vtable_hook(list, simqvfr_slot_Dispatch(), &dispatchHook, &dispatchOriginal) &&
             vtable_hook(list, simqvfr_slot_SetGraphicsRootDescriptorTable(), &gfxTableHook, &gfxTableOriginal) &&
             vtable_hook(list, simqvfr_slot_SetGraphicsRootUnorderedAccessView(), &gfxUavHook, &gfxUavOriginal) &&
-            (!aa_auto() || aa_state_hooks(true)) &&  // (focus_aa's triggers: the deferred redraw's state)
+            // (focus_aa's triggers: the deferred redraw's state; focus screen masks: the root CBVs and heaps set)
+            (!(aa_auto() || opts.screenMasks) || aa_state_hooks(true)) &&
             vtable_hook(dev, simqvfr_slot_CreateConstantBufferView(), &cbvHook, &cbvOriginal) &&
             vtable_hook(dev, simqvfr_slot_CreateDescriptorHeap(), &heapHook, &heapOriginal) &&
             (!(opts.stages & kStagePost) ||
@@ -10757,6 +11582,7 @@ bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
         proj_reset_for(d);
         aa_reset_for(d);
     }
+    if (opts.screenMasks) masks_reset_for(d);
     if (!hooked.load() || !d) return false;
     device = d;
     queue = q;
@@ -11362,13 +12188,16 @@ void frame(const Geometry& g) {
     }
     if (!constantsMapped) return;
     const uint32_t next = (frameSlot.load() + 1) % kFrames;
+    const uint64_t maskBits = masks_frame(next);  // (focus screen masks: the slots resolved, their tables written)
     float rows[kRows * 4];
     for (int focus = 0; focus < 2; ++focus) {
         remap_rows(g, focus != 0, rows);
+        if (focus) mask_bits(rows, maskBits);  // (the flag-0 constants: none, the eye masks)
         std::memcpy(constantsMapped + (next * kViewsPerFrame + focus) * kCbvBytes, rows, sizeof(rows));
     }
     for (int e = 0; e < 2; ++e) {
         per_eye_rows(g, e, rows);
+        mask_bits(rows, maskBits);
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 2 + e) * kCbvBytes, rows, sizeof(rows));
     }
     AcquireSRWLockExclusive(&geometryLock);
@@ -12489,10 +13318,26 @@ bool list_state(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, uint3
 }
 
 int focus_aa_arm(const FocusAaInputs& in) { return aa_arm(in); }
+void set_screen_masks(bool on) {
+    opts.screenMasks = on;
+    aa_state_hooks(on || aa_auto());  // (the root CBVs and heaps the lists set)
+}
+ScreenMaskCounts screen_mask_counts() {
+    ScreenMaskCounts c;
+    c.producerDraws = maskProducerDraws.load();
+    c.producerRefused = maskProducerRefused.load();
+    c.copies = maskCopiesMade.load();
+    c.reads = maskReadsDone.load();
+    c.tableWrites = maskTableWrites.load();
+    c.resolvedBits = maskBitsNow.load();
+    std::lock_guard<std::mutex> lock(maskLock);
+    c.keys = static_cast<uint32_t>(maskKeys.size());
+    return c;
+}
 void set_focus_aa_for_tests(bool on, int32_t flags) {
     opts.focusAa = on;
     opts.focusAaFlags = flags;
-    aa_state_hooks(on);  // (off: the shipping hook set again, as without focus_aa's triggers)
+    aa_state_hooks(on || opts.screenMasks);  // (off: the shipping hook set again, as without focus_aa's triggers)
     if (!on) release_held(true);
 }
 bool queue_focus_job_for_tests(ID3D12GraphicsCommandList* list, int eye, ID3D12Resource* colour, ID3D12Resource* depth,

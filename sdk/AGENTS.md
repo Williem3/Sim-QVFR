@@ -577,6 +577,34 @@ pass and switches them in. What each side does:
   state only carried from a closed list (exact states only)`. A core before it doesn't reach `set_focus_upscaler` and
   drops the flag: FSR as before. ACE's mod: `[experiment] focus_aa_dlss=1` (with `focus_aa=1`) makes its DLSS this
   upscaler (`ace multiview: focus dlss: ...` lines).
+  **Focus screen masks** (`SqvfrD3D12MultiViewStart.screenMasks`, appended to ABI 1 2026-12-17; off unless the mod
+  sets 1 and the player's `[experiment] focus_screen_masks=1`; needs stages POST and PER_EYE). Many deferred renderers
+  light their materials with screen-space masks (shadows, ambient occlusion) read at `SV_Position / k` through a
+  bindless index in a constant buffer; a focus twin then reads the eye's mask at the eye position, so shadows in the
+  focus area come out at eye resolution, magnified, and differ per eye. With it the core, by structure only (no
+  offsets, no game constants):
+  - finds a mask's **producer**: a per-eye full-screen pass that reads depth at `TEXCOORD x k + c` (the eye-atlas UV)
+    and rebuilds a position with a 4x4 block of one constant buffer applied to `(2 tc - 1, +-(2 tc - 1), depth, 1)`.
+    Stage 2 makes it again into each eye's focus view (its TEXCOORD stays the eye UV of each focus pixel; its eye-atlas
+    reads go to the focus view's own UV in slice 1, their tables remade with slice-1 views). A producer that reads a
+    room texture at any other coordinate is kept eye only (`per eye: ... a mask producer reading a room texture at a
+    coordinate other than the eye-atlas UV`).
+  - rewrites each focus twin's **mask read**: in a focus view, where its slot is resolved, it reads a table the core
+    appends to every root signature (64 SRVs at t0 space998, pixel stage; root signatures without room for it keep
+    the eye masks) at the unmapped `SV_Position / k`; elsewhere the game's read, untouched (a branch: the eyes pay
+    nothing). The slot is a pure function of where the index is (`register x 4 + component`, mod 64).
+  - **resolves** each index: its value copied on the GPU at a draw that reads it (a root CBV; never a Map of the game's
+    memory), read back 3 frames later, the heap slot it indexes looked up in the views recorded. A slot is resolved
+    only when the index names a room texture the producer twin wrote in the last two frames, the same one two reads in
+    a row; otherwise that mask stays the eye's.
+  Log lines to search for: `screen masks: ON` / `OFF` (at start), `screen masks: root signature ...` (the table
+  appended or not), `screen masks: heap of N descriptors: ...` (the tables in the tail), `screen masks: pipeline P's
+  stereo|per-eye twin reads the index at cb spaceS bR register N.c -> slot K` and `... is a mask producer: its reads
+  at eye-atlas UV mapped (...)`, `screen masks: pipeline P, a mask producer, made again into the left|right eye's
+  focus view`, one `screen masks: the index at ... (slot K) <decision>` line each time an index's decision changes
+  (resolved, not read back yet, not a room texture, not written by the producer, another texture than before, ...),
+  and `screen masks: per second: producer draws N (eye only N), index copies N, reads back N, table descriptors
+  written N, our CPU T ms; slots resolved R of K known`. ACE's mod sets it from `[experiment] focus_screen_masks=1`.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel

@@ -3305,6 +3305,18 @@ void d3d12_multiview_append() {
               offsetof(SqvfrD3D12MultiViewStart, focusAaMotionScale) ==
                   offsetof(SqvfrD3D12MultiViewStart, focusAa) + sizeof(scaled.focusAa),
           "d3d12_multiview: focusAaMotionScale appended after focusAa; cut before it, NaN or 0: 1");
+    // screenMasks (appended 2026-12-17) after focusAaMotionScale: a start cut before it (every mod built before it)
+    // asks for none, whatever the player's key says: the focus views read the eye masks, as that core did.
+    SqvfrD3D12MultiViewStart masked{sizeof(SqvfrD3D12MultiViewStart)};
+    masked.screenMasks = 1;
+    masked.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, screenMasks));
+    const simqvfr::mv12::Options beforeMasks = simqvfr::mod_api::mv12_start_options(&masked);
+    SqvfrD3D12MultiViewStart unmasked{sizeof(SqvfrD3D12MultiViewStart)};
+    const simqvfr::mv12::Options notAsked = simqvfr::mod_api::mv12_start_options(&unmasked);
+    check(!beforeMasks.screenMasks && !notAsked.screenMasks &&
+              offsetof(SqvfrD3D12MultiViewStart, screenMasks) ==
+                  offsetof(SqvfrD3D12MultiViewStart, focusAaMotionScale) + sizeof(masked.focusAaMotionScale),
+          "d3d12_multiview: screenMasks appended after focusAaMotionScale; cut before it, or 0: no screen masks");
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as
     // before; SQVFR_FOCUS_AA_MOD_UPSCALER kept by this core, dropped from a start cut before focusAa. Set and removed

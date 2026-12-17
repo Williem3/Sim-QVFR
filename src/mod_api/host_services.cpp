@@ -913,6 +913,10 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.focusAaJitterLog = GetPrivateProfileIntW(L"experiment", L"focus_aa_jitter_log", 0, ini) != 0;
         // (only for a mod that asked the core to trigger it: no other mod sees any change)
         if (o.focusAa && (o.focusAaFlags & SQVFR_FOCUS_AA_AUTO)) o.stages |= SQVFR_MV12_STAGE_DLSS;
+        // Focus screen masks: the mod's opt-in and the player's key (off unless 1).
+        o.screenMasks = st.screenMasks != 0 && GetPrivateProfileIntW(L"experiment", L"focus_screen_masks", 0, ini) != 0;
+    } else {
+        o.screenMasks = st.screenMasks != 0;  // (no ini: the mod's own choice, from its player's key)
     }
     return o;
 }

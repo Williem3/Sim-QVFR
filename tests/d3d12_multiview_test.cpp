@@ -2260,6 +2260,347 @@ void doubling_logic_checks() {
         kept != start + gameRight && twice == start + gameRight ? "FAIL as it must" : "CHECK");
 }
 
+// ---- focus screen masks on ACE's chain-off frame (WARP, real hooks, the debug layer) ----
+// Each frame: a per-eye depth pass (a scene draw: 12 vertices) writing 0.5 + 0.5 x the eye's NDC x; a deferred-shadows
+// shaped producer (a per-eye full-screen pass: TEXCOORD x k + c reads that depth, the world position rebuilt with an
+// inverse block from (2 tc - 1, -(2 tc - 1), depth, 1); its mask 1 where world x < kMaskEdge); a per-eye material
+// reading the mask at SV_Position / screen through a bindless index in its frame constants (at register 5.y, the
+// screen at 3: nothing of ACE's layout). World x is the eye-local pixel / 64, so the edge sits at eye pixel 34.5: the
+// middle of an eye texel, where the eye's mask (point-sampled) puts it at 34.0, two focus pixels off at density 4.
+// Asserted on pixels: every focus pixel's mask is the analytic one at its own eye position, both eyes; the eyes as the
+// eye pass draws them. `on` false: the same frame with the masks off (the paths of 817bda78): the control.
+constexpr double kMaskEdgePx = 34.5;
+struct MaskRun {
+    int focusWrong = -1, eyesWrong = -1;
+    double edge[2] = {-1, -1};  // each eye's edge (world x) as its focus view shows it
+    uint32_t pixels = 0;
+    mv::ScreenMaskCounts counts;
+    int errors = -1;
+};
+MaskRun screen_mask_run(Run& r, const std::function<int(const char*)>& errors, bool on) {
+    MaskRun out;
+    mv::set_post_chain(false);
+    mv::set_focus_aa_for_tests(false, 0);
+    mv::set_stages(mv::kStagePost | mv::kStagePerEye, false);
+    mv::set_screen_masks(on);
+    std::string err;
+    constexpr char kQuadVs[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position {
+    const uint v = id % 6;
+    const float2 p = float2(v == 1 || v == 4 || v == 5 ? 1 : 0, v == 2 || v == 3 || v == 5 ? 1 : 0);
+    return float4(p.x * 2 - 1, 1 - p.y * 2, 0.5, 1);
+})";
+    constexpr char kDepthPs[] = R"(
+cbuffer E : register(b0) { float4 eye; };
+float main(float4 pos : SV_Position) : SV_Target {
+    const float x = pos.x >= eye.x ? pos.x - eye.x : pos.x;
+    return 0.5 + 0.5 * (x / eye.x * 2 - 1);
+})";
+    constexpr char kTriVs[] = R"(
+struct O { float4 pos : SV_Position; float2 tc : TEXCOORD0; };
+O main(uint id : SV_VertexID) {
+    O o;
+    const float2 p = float2((id << 1) & 2, id & 2);
+    o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+    o.tc = p;
+    return o;
+})";
+    constexpr char kShadowPs[] = R"(
+cbuffer Params : register(b0) { float4x4 inverseViewProjection; float4 uvScaleAndOffset; float4 edge; };
+Texture2D<float> depthTex : register(t0);
+SamplerState samPoint : register(s0);
+float2 main(float4 pos : SV_Position, float2 tc : TEXCOORD0) : SV_Target {
+    const float2 uv = tc * uvScaleAndOffset.xy + uvScaleAndOffset.zw;
+    const float d = depthTex.SampleLevel(samPoint, uv, 0);
+    const float4 ndc = float4(tc.x * 2 - 1, -(tc.y * 2 - 1), d, 1);
+    const float4 w = mul(inverseViewProjection, ndc);
+    const float3 world = w.xyz / w.w;
+    return float2(world.x < edge.x ? 1 : 0, world.y);
+})";
+    constexpr char kMaterialPs[] = R"(
+cbuffer Frame : register(b0) { float4 pad0[3]; float4 screen; float4 pad1; uint4 idx; };
+Texture2D<float4> bindless[] : register(t0, space1);
+SamplerState s : register(s0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    const float m = bindless[NonUniformResourceIndex(idx.y)].SampleLevel(s, pos.xy / screen.xy, 0).x;
+    return float4(m, 0, 0, 1);
+})";
+    const std::vector<std::wstring> vsArgs{L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"},
+        psArgs{L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"};
+    const auto quadVs = dxil::compile_hlsl(kQuadVs, vsArgs, &err), depthPs = dxil::compile_hlsl(kDepthPs, psArgs, &err),
+               triVs = dxil::compile_hlsl(kTriVs, vsArgs, &err), shadowPs = dxil::compile_hlsl(kShadowPs, psArgs, &err),
+               matPs = dxil::compile_hlsl(kMaterialPs, psArgs, &err);
+    // Root signatures (made with the masks as switched: ours appended to each)
+    D3D12_STATIC_SAMPLER_DESC point{};
+    point.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    point.AddressU = point.AddressV = point.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    point.MaxLOD = D3D12_FLOAT32_MAX;
+    point.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_PARAMETER dp{};
+    dp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    dp.Constants = {0, 0, 4};
+    const auto dBlob = serialize({1, &dp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    const D3D12_DESCRIPTOR_RANGE depthRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    const D3D12_DESCRIPTOR_RANGE bindlessRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0};
+    D3D12_ROOT_PARAMETER pp[2] = {};
+    pp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    pp[0].Descriptor = {0, 0};
+    pp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    pp[1].DescriptorTable = {1, &depthRange};
+    pp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    const auto pBlob = serialize({2, pp, 1, &point, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_ROOT_PARAMETER mp[2] = {pp[0], pp[1]};
+    mp[1].DescriptorTable = {1, &bindlessRange};
+    const auto mBlob = serialize({2, mp, 1, &point, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> depthRoot, prodRoot, matRoot;
+    r.device->CreateRootSignature(0, dBlob.data(), dBlob.size(), IID_PPV_ARGS(&depthRoot));
+    r.device->CreateRootSignature(0, pBlob.data(), pBlob.size(), IID_PPV_ARGS(&prodRoot));
+    r.device->CreateRootSignature(0, mBlob.data(), mBlob.size(), IID_PPV_ARGS(&matRoot));
+    auto pso = [&](ID3D12RootSignature* root, const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps,
+                   DXGI_FORMAT f) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = root;
+        d.VS = {vs.data(), vs.size()};
+        d.PS = {ps.data(), ps.size()};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = f;
+        d.SampleDesc.Count = 1;
+        ComPtr<ID3D12PipelineState> p;
+        r.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p));
+        return p;
+    };
+    const ComPtr<ID3D12PipelineState> depthPso = pso(depthRoot.Get(), quadVs, depthPs, DXGI_FORMAT_R32_FLOAT),
+                                      prodPso = pso(prodRoot.Get(), triVs, shadowPs, DXGI_FORMAT_R32G32_FLOAT),
+                                      matPso = pso(matRoot.Get(), quadVs, matPs, DXGI_FORMAT_R32G32B32A32_FLOAT);
+    // The rooms (atlas render targets: depth-like, the mask, the colour), the game's main heap (grown with our tail).
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                           0,
+                           kAtlasW,
+                           kEye,
+                           1,
+                           1,
+                           DXGI_FORMAT_R32_FLOAT,
+                           {1, 0},
+                           D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                           D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    ComPtr<ID3D12Resource> depthRoom, maskRoom, colourRoom, cb;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      IID_PPV_ARGS(&depthRoom));
+    td.Format = DXGI_FORMAT_R32G32_FLOAT;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      IID_PPV_ARGS(&maskRoom));
+    td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      IID_PPV_ARGS(&colourRoom));
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 1024, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      IID_PPV_ARGS(&cb));
+    constexpr UINT kMaskIndex = 2000, kDepthSlot = 100;
+    {
+        float* c = nullptr;
+        cb->Map(0, nullptr, reinterpret_cast<void**>(&c));
+        // the producer's params per eye (column-major: register r + j holds column j): world.x = depth, world.y = ndc
+        // y, w = 1; uvScaleAndOffset maps the eye's TEXCOORD to its half of the atlas
+        for (int e = 0; e < 2; ++e) {
+            float* p = c + e * 64;
+            std::memset(p, 0, 256);
+            p[2 * 4 + 0] = 1;  // M[0][2]
+            p[1 * 4 + 1] = 1;  // M[1][1]
+            p[3 * 4 + 3] = 1;  // M[3][3]
+            p[16] = 0.5f, p[17] = 1, p[18] = 0.5f * e, p[19] = 0;
+            p[20] = static_cast<float>(kMaskEdgePx / kEye);
+        }
+        float* f = c + 128;  // the material's frame constants: screen at register 3, the index at 5.y
+        std::memset(f, 0, 256);
+        f[12] = float(kAtlasW), f[13] = float(kEye);
+        const uint32_t idx[4] = {7, kMaskIndex, 9, 11};
+        std::memcpy(f + 20, idx, sizeof(idx));
+        cb->Unmap(0, nullptr);
+    }
+    ComPtr<ID3D12DescriptorHeap> big, rtvs;
+    D3D12_DESCRIPTOR_HEAP_DESC bigDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 70000,
+                                       D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    r.device->CreateDescriptorHeap(&bigDesc, IID_PPV_ARGS(&big));
+    D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3};
+    r.device->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&rtvs));
+    const UINT inc = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+               rinc = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    auto cpuAt = [&](UINT i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = big->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += SIZE_T{i} * inc;
+        return h;
+    };
+    auto gpuAt = [&](UINT i) {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = big->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += UINT64{i} * inc;
+        return h;
+    };
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = DXGI_FORMAT_R32_FLOAT;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    r.device->CreateShaderResourceView(depthRoom.Get(), &sv, cpuAt(kDepthSlot));
+    sv.Format = DXGI_FORMAT_R32G32_FLOAT;
+    r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex));
+    D3D12_CPU_DESCRIPTOR_HANDLE rt[3];
+    ID3D12Resource* const targets[3] = {depthRoom.Get(), maskRoom.Get(), colourRoom.Get()};
+    for (UINT i = 0; i < 3; ++i) {
+        rt[i] = rtvs->GetCPUDescriptorHandleForHeapStart();
+        rt[i].ptr += SIZE_T{i} * rinc;
+        r.device->CreateRenderTargetView(targets[i], nullptr, rt[i]);
+    }
+    auto record = [&]() {
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), nullptr);
+        ID3D12DescriptorHeap* hs[] = {big.Get()};
+        r.list->SetDescriptorHeaps(1, hs);
+        const float clear[4] = {-1, -1, -1, -1};
+        for (const auto& h : rt) r.list->ClearRenderTargetView(h, clear, 0, nullptr);
+        r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        auto eyes = [&](auto draw) {
+            for (int e = 0; e < 2; ++e) {
+                const D3D12_VIEWPORT v{float(e * kEye), 0, float(kEye), float(kEye), 0, 1};
+                const D3D12_RECT sc{LONG(e * kEye), 0, LONG((e + 1) * kEye), LONG(kEye)};
+                r.list->RSSetViewports(1, &v);
+                r.list->RSSetScissorRects(1, &sc);
+                draw(e);
+            }
+        };
+        r.list->SetPipelineState(depthPso.Get());
+        r.list->SetGraphicsRootSignature(depthRoot.Get());
+        const float eyeW[4] = {float(kEye), 0, 0, 0};
+        r.list->SetGraphicsRoot32BitConstants(0, 4, eyeW, 0);
+        r.list->OMSetRenderTargets(1, &rt[0], FALSE, nullptr);
+        eyes([&](int) { r.list->DrawInstanced(12, 1, 0, 0); });  // (12 vertices: a scene draw)
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {depthRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        r.list->ResourceBarrier(1, &b);
+        r.list->SetPipelineState(prodPso.Get());
+        r.list->SetGraphicsRootSignature(prodRoot.Get());
+        r.list->SetGraphicsRootDescriptorTable(1, gpuAt(kDepthSlot));
+        r.list->OMSetRenderTargets(1, &rt[1], FALSE, nullptr);
+        eyes([&](int e) {
+            r.list->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 256 * e);
+            r.list->DrawInstanced(3, 1, 0, 0);  // (the producer: full screen over one eye)
+        });
+        b.Transition.pResource = maskRoom.Get();
+        r.list->ResourceBarrier(1, &b);
+        r.list->SetPipelineState(matPso.Get());
+        r.list->SetGraphicsRootSignature(matRoot.Get());
+        r.list->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 512);
+        r.list->SetGraphicsRootDescriptorTable(1, gpuAt(0));
+        r.list->OMSetRenderTargets(1, &rt[2], FALSE, nullptr);
+        eyes([&](int) { r.list->DrawInstanced(12, 1, 0, 0); });
+        D3D12_RESOURCE_BARRIER back[2] = {b, b};
+        back[0].Transition.pResource = depthRoom.Get();
+        for (auto& x : back) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+        r.list->ResourceBarrier(2, back);
+        r.list->Close();
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+    };
+    mv::Geometry g;
+    g.box = 0.25;
+    g.centre[1][0] = 0.05f;
+    mv::Geometry used = g;
+    used.eyeW = used.eyeH = kEye;
+    mv::focus_size(used, 4.0, 0);
+    const uint64_t perEyeTwins0 = mv::count(mv::kPerEyeTwins);
+    const uint64_t want = on ? 3 : 2;  // (the depth pass, the material; with the masks the producer too)
+    const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    for (int f = 0; f < 400 && std::chrono::steady_clock::now() < by; ++f) {
+        mv::frame_from(g, 4.0, 0);
+        record();
+        const mv::ScreenMaskCounts c = mv::screen_mask_counts();
+        const bool twins = mv::count(mv::kPerEyeTwins) - perEyeTwins0 >= want;
+        if (twins && (!on || c.resolvedBits) && f > 12) {
+            // (one frame more with the slot resolved for its draws)
+            mv::frame_from(g, 4.0, 0);
+            record();
+            break;
+        }
+        if (!twins) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    out.counts = mv::screen_mask_counts();
+    float rr[mv::kRows * 4];
+    mv::remap_rows(used, true, rr);
+    const std::vector<float> s1 = read_slice(r, colourRoom.Get(), 1), s0 = read_slice(r, colourRoom.Get(), 0);
+    out.focusWrong = 0;
+    out.eyesWrong = 0;
+    for (int e = 0; e < 2; ++e) {
+        const float* m = rr + 8 + 8 * e;
+        int edges = 0;
+        double sum = 0;
+        for (UINT y = 0; y < used.focusH; ++y) {
+            int firstZero = -1;
+            for (UINT x = 0; x < used.focusW; ++x) {
+                const UINT ax = e * used.focusW + x;
+                const double eyePx = m[2] + (ax + 0.5 - m[0]) * m[4] - e * kEye;
+                const float want1 = eyePx < kMaskEdgePx ? 1.0f : 0.0f;
+                const float got = s1[(y * kAtlasW + ax) * 4];
+                out.focusWrong += got == want1 ? 0 : 1;
+                ++out.pixels;
+                if (firstZero < 0 && got == 0.0f && x > 0 && s1[(y * kAtlasW + ax - 1) * 4] == 1.0f)
+                    firstZero = static_cast<int>(x);
+            }
+            if (firstZero > 0) {
+                const UINT ax = e * used.focusW + firstZero;
+                sum += (m[2] + (ax - m[0]) * m[4] - e * kEye) / kEye;  // (the boundary between the two pixels)
+                ++edges;
+            }
+        }
+        out.edge[e] = edges ? sum / edges : -1;
+        for (UINT y = 0; y < kEye; ++y)
+            for (UINT x = 0; x < kEye; ++x) {  // the eyes: the eye pass's own mask (texel centre x + 0.5)
+                const float want0 = x + 0.5 < kMaskEdgePx ? 1.0f : 0.0f;
+                out.eyesWrong += s0[(y * kAtlasW + e * kEye + x) * 4] == want0 ? 0 : 1;
+            }
+    }
+    out.errors = errors(on ? "screen masks" : "screen masks off");
+    mv::set_screen_masks(false);
+    return out;
+}
+
+void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
+    const MaskRun off = screen_mask_run(r, errors, false);
+    const MaskRun on = screen_mask_run(r, errors, true);
+    const double analytic = kMaskEdgePx / kEye, halfFocusPx = 0.5 / 4.0 / kEye;  // (density 4)
+    const bool pass = on.focusWrong == 0 && on.eyesWrong == 0 && on.errors == 0 &&
+                      std::fabs(on.edge[0] - analytic) <= halfFocusPx &&
+                      std::fabs(on.edge[1] - analytic) <= halfFocusPx && on.counts.producerDraws > 0 &&
+                      on.counts.copies > 0 && on.counts.resolvedBits != 0;
+    std::printf(
+        "d3d12 multiview gate screen masks: producer_draws=%llu copies=%llu reads=%llu resolved_slots=%016llx "
+        "focus_wrong=%d of %u eyes_wrong=%d edge_world=%.5f,%.5f (analytic %.5f, a focus pixel %.5f) debug_errors=%d "
+        "-> %s\n",
+        static_cast<unsigned long long>(on.counts.producerDraws), static_cast<unsigned long long>(on.counts.copies),
+        static_cast<unsigned long long>(on.counts.reads), static_cast<unsigned long long>(on.counts.resolvedBits),
+        on.focusWrong, on.pixels, on.eyesWrong, on.edge[0], on.edge[1], analytic, 2 * halfFocusPx, on.errors,
+        pass ? "PASS" : "CHECK (see the FAIL lines)");
+    std::printf(
+        "d3d12 multiview gate screen masks control: masks off (the paths of 817bda78), focus_wrong=%d of %u "
+        "edge_world=%.5f,%.5f eyes_wrong=%d -> %s\n",
+        off.focusWrong, off.pixels, off.edge[0], off.edge[1], off.eyesWrong,
+        off.focusWrong > 0 ? "FAIL as it must" : "CHECK (the control passed: the check can't tell)");
+    check(pass,
+          "screen masks: the focus views' mask edge at its analytic world position to the focus pixel, both "
+          "eyes, from our producer twin's slice 1 through the index's table slot; the eyes untouched");
+    check(off.focusWrong > 0 && off.eyesWrong == 0 && off.errors == 0,
+          "screen masks: control, the masks off magnify the eye's mask in the focus views (the edge off)");
+}
+
 bool service_checks() {
     // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
     // below is validated; the twins' cache a folder of this test's own, emptied first.
@@ -7143,6 +7484,7 @@ VOut main(float2 p : POSITION, uint id : SV_InstanceID) {
               "all or none: a refused twin drawn into the room targets turns doubling off for the "
               "session, every stereo draw then the game's");
     }
+    screen_mask_checks(r, errors);
     std::printf(
         "d3d12 multiview gate F1a: roots=%llu rooms=%llu twins=%llu doubled=%llu eyes_wrong=%d focus_wrong=%d cache=%s "
         "-> %s\n",

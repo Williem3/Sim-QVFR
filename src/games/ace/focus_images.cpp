@@ -713,6 +713,14 @@ public:
             }
             if (focusDlss && reaches(t, &SqvfrD3D12MultiView::set_focus_upscaler))
                 start.focusAa |= SQVFR_FOCUS_AA_MOD_UPSCALER;
+            // Focus screen masks ([experiment] focus_screen_masks=1, off by default): ACE's deferred shadows drawn for
+            // the focus views and its materials' shadow reads pointed there (the core finds both by structure).
+            start.screenMasks = read_uint(ini, L"focus_screen_masks", 0) != 0 ? 1 : 0;
+            if (start.screenMasks)
+                simqvfr::log_line(
+                    "ace multiview: focus screen masks: asked (focus_screen_masks=1): the core's screen masks line "
+                    "says "
+                    "whether they run");
             if (!t) {
                 simqvfr::log_line(
                     "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");

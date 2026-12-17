@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "d3d12_multiview_logic.h"
+#include "dxil_rewrite.h"
 
 namespace simqvfr::mv12 {
 
@@ -117,6 +118,13 @@ struct Options {
     // room inputs read from a copy of the stereo-drawn scene colour's slice 1 (resolved when multisampled), taken as the
     // stereo passes into it end; the passes between are skipped for the focus views.
     bool postChain = false;
+    // Focus screen masks (a mod's opt-in, SqvfrD3D12MultiViewStart::screenMasks, with the player's [experiment]
+    // focus_screen_masks=1; off by default): a screen-space mask's producer (a per-eye full-screen pass rebuilding positions
+    // from depth, dxil::producer_shape) made again per eye into its focus view with its eye-atlas reads in slice 1, and
+    // the focus twins' reads of a mask through its bindless index (dxil screenMasks) pointed at that slice 1 through a
+    // table of ours (a root table appended to every root signature, kFrames x 64 slots at the end of each heap tail).
+    // Needs stages post (the heap tail) and per eye (the producer's draw).
+    bool screenMasks = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -165,6 +173,15 @@ void set_post_chain(bool on);
 // its 2D texture reads.
 void final_input_rooms_only(bool on);
 const void* scene_room();
+// Focus screen masks (Options::screenMasks) for the creations and lists from now on (the tests: root signatures,
+// heaps and pipelines made after it carry its parts), and its tallies so far.
+void set_screen_masks(bool on);
+struct ScreenMaskCounts {
+    uint64_t producerDraws = 0, producerRefused = 0, copies = 0, reads = 0, tableWrites = 0;
+    uint64_t resolvedBits = 0;  // the slots resolved in the last frame
+    uint32_t keys = 0;          // indices known (from the twins' reads)
+};
+ScreenMaskCounts screen_mask_counts();
 // The A/B switches and the census (Options), changed while running (the tests; a mod's live settings).
 void set_switches(bool secondDraw, bool bind, bool census);
 // The bisect switches (Options::rooms, root), for the creations from now on (the tests).
@@ -442,21 +459,33 @@ void hook_timing(bool always);  // timed after the first frame too (the tests)
 // readable, over 64 DWORDs with it, or the space already used.
 bool append_root_cbv(const void* blob, size_t size, uint32_t reg, uint32_t space, std::vector<uint8_t>& out,
                      uint32_t& index, std::string& why);
+// The same, and when `maskSpace` (focus screen masks) a descriptor table after it: 64 SRVs at t0 space `maskSpace`, pixel
+// stage, volatile; `maskIndex` its parameter, UINT32_MAX when it didn't fit (the space used, or the budget: logged by
+// the caller, that root signature's twins then read no masks).
+bool append_root_params(const void* blob, size_t size, uint32_t reg, uint32_t space, uint32_t maskSpace,
+                        std::vector<uint8_t>& out, uint32_t& index, uint32_t& maskIndex, std::string& why);
 
 // The twin's two shaders (dxil_rewrite), from the disk cache when there.
 struct TwinShaders {
     std::vector<uint8_t> vs, ps;  // ps empty: the game's PS stays (none, or one that doesn't read SV_Position)
     bool fromCache = false;
     std::string why;  // refused: the reason
+    // Focus screen masks: the reads rewritten, a producer's reads mapped (its SRV bindings, space << 16 | register)
+    std::vector<dxil::MaskRead> maskReads;
+    bool producer = false;
+    std::vector<uint32_t> producerMapped, producerUnmapped;
 };
 // perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).
+// screenMasks: the pixel shader's focus screen masks rules too (dxil screenMasks; a per-eye one maskProducer too), what
+// they did in its mask fields (also from the cache: a sidecar file beside the shaders).
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
-                         const std::wstring& cacheDir, bool perEye = false);
+                         const std::wstring& cacheDir, bool perEye = false, bool screenMasks = false);
 // The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
 // to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
 inline constexpr uint32_t kTwinRewriteVersion = 4;
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
-                           uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false);
+                           uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false,
+                           bool screenMasks = false);
 bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs);  // reads SV_InstanceID, writes SV_ViewportArrayIndex
 
 }  // namespace simqvfr::mv12

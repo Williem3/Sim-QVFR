@@ -20,8 +20,9 @@
 
 namespace simqvfr::mv12 {
 
-// The remap constants' rows (dxil_rewrite.h kRemapRows): 0-5 as there, row 6.x the focus flag (1 in the focus pass).
-inline constexpr uint32_t kRows = 7;
+// The remap constants' rows (dxil_rewrite.h kRemapRows): 0-5 as there, row 6.x the focus flag (1 in the focus pass),
+// row 7 the focus screen masks' (the atlas size; the slots resolved: written by the service each frame).
+inline constexpr uint32_t kRows = 8;
 inline constexpr uint32_t kCbvBytes = 256;  // one constant buffer view of them, aligned as D3D12 asks
 
 // ---- the room: an eye-atlas texture made with a second array slice ----
@@ -293,6 +294,15 @@ inline void remap_rows(const Geometry& g, bool focus, float (&rows)[kRows * 4]) 
         map[5] = static_cast<float>(g.eyeH * by / v.Height);
     }
     rows[24] = focus ? 1.0f : 0.0f;
+    rows[28] = static_cast<float>(2 * g.eyeW);
+    rows[29] = static_cast<float>(g.eyeH);
+}
+
+// Row 7's resolved slots (z: 0-31, w: 32-63) as their bits (the pixel shader reads them as words).
+inline void mask_bits(float (&rows)[kRows * 4], uint64_t bits) {
+    const uint32_t lo = static_cast<uint32_t>(bits), hi = static_cast<uint32_t>(bits >> 32);
+    std::memcpy(rows + 30, &lo, 4);
+    std::memcpy(rows + 31, &hi, 4);
 }
 
 // ACE-style single-pass stereo: two viewports of one size side by side from the target's left (an eye each).
@@ -640,7 +650,21 @@ struct TableShape {
     // constants, how many (focus_aa's deferred redraw sets each parameter as the game did).
     uint8_t type = 0;
     uint32_t constants = 0;
+    // A table's SRV ranges (focus screen masks: a shader register's descriptor in the table, bindless ones too).
+    struct SrvRange {
+        uint32_t space = 0, base = 0, count = 0, offset = 0;
+    };
+    std::vector<SrvRange> srvRanges;
 };
+// The descriptor (from the table's start) a table gives SRV register `reg` of `space`; false: not in the table.
+inline bool srv_descriptor(const TableShape& t, uint32_t space, uint32_t reg, uint32_t& at) {
+    for (const TableShape::SrvRange& r : t.srvRanges)
+        if (r.space == space && reg >= r.base && (r.count == UINT_MAX || reg - r.base < r.count)) {
+            at = r.offset + (reg - r.base);
+            return true;
+        }
+    return false;
+}
 struct RootShape {
     std::vector<TableShape> params;
     bool directHeap = false;  // D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
@@ -663,13 +687,19 @@ inline RootShape root_shape(const D3D12_ROOT_SIGNATURE_DESC1& d) {
         if (p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
         t.table = true;
         uint32_t end = 0, at = 0;
-        for (UINT k = 0; k < p.DescriptorTable.NumDescriptorRanges; ++k) {
+        for (UINT k = 0, from = 0; k < p.DescriptorTable.NumDescriptorRanges; ++k) {
             const D3D12_DESCRIPTOR_RANGE1& range = p.DescriptorTable.pDescriptorRanges[k];
             const bool isUav = range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
             if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
                 t.sampler = true;
                 continue;
             }
+            // (every range's place, past 64 too: where a register's descriptor is)
+            if (range.OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
+                from = range.OffsetInDescriptorsFromTableStart;
+            if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
+                t.srvRanges.push_back({range.RegisterSpace, range.BaseShaderRegister, range.NumDescriptors, from});
+            from = range.NumDescriptors == UINT_MAX ? from : from + range.NumDescriptors;
             if (range.NumDescriptors == UINT_MAX) {
                 t.unbounded = true;
                 t.unboundedUav = t.unboundedUav || isUav;
@@ -1030,6 +1060,8 @@ inline void per_eye_rows(const Geometry& g, int eye, float (&rows)[kRows * 4]) {
     std::memcpy(rows, all + 4 * eye, 4 * sizeof(float));
     std::memcpy(rows + 8, all + 8 + 8 * eye, 8 * sizeof(float));
     rows[24] = 1.0f;
+    rows[28] = all[28];
+    rows[29] = all[29];
 }
 
 // ---- F1b stage 3 (DLSS per focus view): the focus views' places and scale, for a caller's upscaler ----
