@@ -39,6 +39,7 @@ struct UpscaleSettings {
     bool on = false;        // 0.9.22: the player's [dlss] on at the launch, or ac_upscale 1 (mod_player_logic.h)
     int key = -1;           // 0.9.22: [mod_ac] ac_upscale (a developer override): -1 unset, 0 never, 1 on
     bool player = false;    // 0.9.22: the launch's [dlss] on
+    bool uncounted = false;  // 0.9.23: [dlss] on=1 not counted: the launch's settings not reset (mod_player_logic.h)
     bool selftest = false;  // [mod_ac] ac_upscale_selftest (ini only, default 0): the steady gate's control window
     // 0.9.15, developer keys (ini only) to tell a flicker's causes apart; every default is the behaviour before them
     // but ac_upscale_mask_inputs (a fix, on).

@@ -21,6 +21,11 @@ inline bool upscaler_switch_game(const games::GameFeatures& f) {
     return games::dlss_in_game_chain(f) || upscaler_service_game(f);
 }
 
+// The Texture sharpening row: not in a game's TAA chain, nor for a game whose mod applies no mip bias (Assetto Corsa).
+inline bool texture_sharpening_row(const games::GameFeatures& f) {
+    return !games::dlss_in_game_chain(f) && !f.noTextureSharpening;
+}
+
 // One game's own tuning rows (light glow, the cars' motion) and the DLSS-NR card: neither in a game's TAA chain nor
 // for the service.
 inline bool own_tuning_rows(const games::GameFeatures& f) {

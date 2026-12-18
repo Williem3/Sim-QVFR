@@ -9,6 +9,9 @@
 //
 // Where a feature can't run it is refused for the session with one log line and the headset's notice (the core's
 // notice card, host extension sqvfr.notice: Sim-QVFR's own mods), never a broken picture; refusal_* below.
+//
+// 0.9.23: the player's switches count only in settings the launcher has reset once ([launcher] switches_reset_ac=1 in
+// the launch's copy of the ini): a copy from before 0.9.22 may hold another game's DLSS and frame generation choice.
 #pragma once
 
 #include <cstdint>
@@ -28,6 +31,23 @@ namespace acmod {
 // A developer key over a player's switch: -1 unset (the player's), 0 never, 1 on (the developer path).
 inline bool player_feature_on(int key, bool player) {
     return key == 1 || (key < 0 && player);
+}
+// 0.9.23: a player's switch as the mod counts it: only once the launcher has reset this game's switches (`reset`: the
+// launch's [launcher] switches_reset_ac is 1), so a switch another game left in an older copy turns nothing on.
+inline bool player_switch_counted(bool player, bool reset) {
+    return player && reset;
+}
+// The line saying a switch the player's settings hold was not counted (empty: nothing held back).
+inline std::string player_uncounted_line(unsigned session, bool dlss, bool framegen) {
+    if (!dlss && !framegen) return std::string();
+    return printf_string(
+        "ac player: session %u: the player's %s not counted: the launch's settings lack [launcher] switches_reset_ac=1 "
+        "(settings from before this update: Sim-QVFR's launcher, opened once, turns Assetto Corsa's DLSS and frame "
+        "generation off there and counts the player's own choice from then on); left off, no headset notice",
+        session,
+        dlss && framegen ? "[dlss] on=1 and frame generation"
+        : dlss           ? "[dlss] on=1"
+                         : "frame generation");
 }
 inline const char* player_feature_why(int key, bool player, const char* keyName, const char* playerOn,
                                       const char* playerOff, std::string& out) {
@@ -133,6 +153,29 @@ inline PlayerNotice fg_refusal_notice(FgRefusal r) {
     }
 }
 
+// 0.9.23: the card shows only the latest notice, so both refusals while the first's still shows are one card.
+inline constexpr const wchar_t* kNoticeBothTitle = I18N(L"DLSS, FSR and frame generation are off for this race");
+inline constexpr uint32_t kPlayerNoticeMs = 30000;  // the mod's notices shown this long (the card's usual time)
+struct PlayerCard {
+    std::wstring title;  // empty: nothing to show
+    std::wstring lines;  // split at '\n' by the core, each translated alone
+};
+// The card for the refusals' notices still showing: `up` the upscaler's, `fg` frame generation's (null title: none).
+inline PlayerCard player_card(const PlayerNotice& up, const PlayerNotice& fg) {
+    PlayerCard c;
+    if (up.title && fg.title) {
+        c.title = kNoticeBothTitle;
+        c.lines = up.line ? up.line : L"";
+        if (fg.line && (!up.line || std::wstring(fg.line) != up.line))
+            c.lines += (c.lines.empty() ? L"" : L"\n") + std::wstring(fg.line);
+    } else if (up.title || fg.title) {
+        const PlayerNotice& n = up.title ? up : fg;
+        c.title = n.title;
+        c.lines = n.line ? n.line : L"";
+    }
+    return c;
+}
+
 // The scene's sample count: the upscaler and frame generation read every sample through GetDimensions (the depth copy
 // sample 0, the box resolve and the depth variants over all of them) and the resolve fix replays the game's own draw
 // at its own count, so 2x, 4x and 8x work by construction (4x is the count measured in the headset). 1x: no
@@ -171,6 +214,8 @@ inline std::string up_watchdog_text(const UpWatchdog& w) {
 }
 
 // ---- The surface gate: a run on the shipped defaults, proven from its log ----
+// It judges the developer keys alone: PASS says no developer key steered the run, not that the picture is right (it
+// passes with upscaler=refused:... too); the features' own lines say whether they ran.
 struct SurfaceGate {
     std::vector<std::string> devKeys;  // "key=value" of every developer key [mod_ac] sets
     int settings = 0;                  // the player's own settings (settings.json) [mod_ac] sets
@@ -183,7 +228,8 @@ inline std::string surface_gate_line(const SurfaceGate& g, bool& pass) {
     for (const std::string& k : g.devKeys) keys += (keys.empty() ? "" : ", ") + k;
     return printf_string("ac gate surface: defaults=%d dev_keys=%zu settings=%d upscaler=%s framegen=%s -> %s",
                          pass ? 1 : 0, g.devKeys.size(), g.settings, g.upscaler.c_str(), g.framegen.c_str(),
-                         pass ? "PASS" : ("CHECK (developer keys set: " + keys + ")").c_str());
+                         pass ? "PASS (no developer key set; the features' own lines say whether they run)"
+                              : ("CHECK (developer keys set: " + keys + ")").c_str());
 }
 // Its control: the same judged with a developer key named must fail.
 inline std::string surface_gate_control(SurfaceGate g, bool& failed) {

@@ -104,7 +104,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.22";
+constexpr const char* kVersion = "0.9.23";
 // 0.9.22: the player's own settings (settings.json), counted by the surface gate.
 constexpr const char* kPlayerKeys[] = {"ac_w3_follow"};
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
@@ -667,15 +667,20 @@ private:
         // 0.9.22: the player's switches (mod_player_logic.h): frame generation when the core wants vectors (its
         // [experiment] framegen at the launch), DLSS / FSR when the launch's [dlss] on is 1; ac_framegen and ac_upscale
         // override them (unset: the player's, 0 never, 1 on).
+        // 0.9.23: the player's switches count once the launcher has reset them in this game's settings
+        // ([launcher] switches_reset_ac=1 in the launch's copy): an older copy may hold another game's choice.
         const int fgKey = toggle("ac_framegen"), upKey = toggle("ac_upscale");
-        const bool fgWanted = sqvfr::framegen_wanted(host_);
-        const bool fgOn = acmod::player_feature_on(fgKey, fgWanted), upOn = acmod::player_feature_on(upKey, dlss_on());
+        const bool fgWanted = sqvfr::framegen_wanted(host_), reset = switches_reset();
+        const bool fgPlayer = acmod::player_switch_counted(fgWanted, reset),
+                   upPlayer = acmod::player_switch_counted(dlss_on(), reset);
+        const bool fgOn = acmod::player_feature_on(fgKey, fgPlayer), upOn = acmod::player_feature_on(upKey, upPlayer);
         {  // 0.9.8: frame generation's inputs, after W2's settings
             std::string box;
             const bool boxSet = sqvfr::setting(host_, "ac_fg_box", box);
             bool boxOk = true;
             acmod::FgenSettings fs = acmod::fgen_settings(fgOn ? 1 : 0, boxSet ? &box : nullptr, &boxOk);
             fs.key = fgKey;
+            fs.uncounted = fgKey < 0 && fgWanted && !reset;
             fs.uiMask = toggle("ac_fg_ui_mask") != 0;  // (0.9.9: default 1; 0 turns only the UI mask off)
             w0_.configure_fgen(fs, fgWanted, sqvfr::vectors_offered(host_));
             if (!boxOk)
@@ -701,7 +706,8 @@ private:
                                    static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_y", -1)));
         }
         us.key = upKey;  // (0.9.22)
-        us.player = dlss_on();
+        us.player = upPlayer;
+        us.uncounted = upKey < 0 && dlss_on() && !reset;
         us.watch = toggle("ac_upscale_watch") == 1;  // (0.9.21, ini only, default 0; 0.9.22: the motion measure too)
         us.tonemap = toggle("ac_upscale_tonemap") == 1;  // (0.9.21, ini only, default 0)
         w0_.configure_upscale(us, sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
@@ -790,6 +796,15 @@ private:
             return false;
         const wchar_t* ini = host_->ini_path();
         return ini && *ini && GetPrivateProfileIntW(L"dlss", L"on", 0, ini) != 0;
+    }
+    // 0.9.23: the launcher has reset Assetto Corsa's DLSS and frame generation switches in these settings once
+    // ([launcher] switches_reset_ac=1: settings_per_game.cpp reset_new_switches; every launch's copy carries the ini's
+    // [launcher] section, and a new install's ini has it).
+    bool switches_reset() const {
+        if (!host_ || host_->size < offsetof(SqvfrHost, ini_path) + sizeof(host_->ini_path) || !host_->ini_path)
+            return false;
+        const wchar_t* ini = host_->ini_path();
+        return ini && *ini && GetPrivateProfileIntW(L"launcher", L"switches_reset_ac", 0, ini) == 1;
     }
     // The multi-view shader service, once per process, before the game uses its device again: the game's device was
     // made before the layer loaded (its device and swap chain first, then OpenVR -> OpenComposite -> OpenXR), so it is

@@ -552,6 +552,17 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
         for (const std::wstring& line : upgrade_lines(upgrade_settings(ini.wstring())))
             importLines.push_back(line);
     }
+    // Assetto Corsa's DLSS and frame generation off once (settings.h reset_new_switches), here too: a launch from a
+    // shortcut never opens the window. Its lines, and those of a reset the window made, said in launch.txt.
+    if (dryRun) {
+        if (new_switches_due(ini.wstring()))
+            importLines.push_back(
+                L"settings upgrade: Assetto Corsa's DLSS and frame generation reset due (a real launch "
+                L"would turn both off once)");
+    } else {
+        reset_new_switches(ini.wstring());
+        for (const std::wstring& line : take_new_switches_lines()) importLines.push_back(line);
+    }
     {
         const games::GameInfo& game = games::launcher_game();
         const std::wstring gameId = games::wide_id(game);

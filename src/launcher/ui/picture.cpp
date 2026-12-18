@@ -620,7 +620,9 @@ void dlss_rows(Body& b) {
             b.note(tr(L"A change rebuilds DLSS in a running game: a short stutter."));
             return;
         }
-        b.popup(kDlssSharpening, tr(L"Texture sharpening"),
+        if (texture_sharpening_row(games::launcher_game().features))  // (none where the mod applies no mip bias)
+            b.popup(
+                kDlssSharpening, tr(L"Texture sharpening"),
                 tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
                 names_of(kDlssTextureSharpening));
         if (service_game()) {  // the upscaler service: no light glow or cars' motion
@@ -681,10 +683,10 @@ Card dlss_card() {
                      !on   ? std::wstring(tr(L"Off"))
                      : fsr ? std::wstring(tr(L"Native AA on the periphery, native AA or an upscale on the focus."))
                            : std::wstring(tr(L"DLAA on the periphery, DLAA or an upscale on the focus.")));
-            b.reveal(kDlssOn, on, label,
-                     {tr(L"Upscaler"), tr(L"FSR version"), L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"),
-                      tr(L"Periphery preset"), tr(L"Texture sharpening")},
-                     chain_upscaler_rows);
+            std::vector<std::wstring> rows = {tr(L"Upscaler"),    tr(L"FSR version"),  L"nvngx_dlss.dll",
+                                              tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset")};
+            if (texture_sharpening_row(games::launcher_game().features)) rows.push_back(tr(L"Texture sharpening"));
+            b.reveal(kDlssOn, on, label, rows, chain_upscaler_rows);
             return;
         }
         b.toggle(kDlssOn, tr(L"Use DLSS"), on,
@@ -796,9 +798,10 @@ void fsr_rows(Body& b) {
         b.note(tr(L"A change rebuilds FSR in a running game: a short stutter."));
         return;
     }
-    b.popup(kDlssSharpening, tr(L"Texture sharpening"),
-            tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
-            names_of(kDlssTextureSharpening));
+    if (texture_sharpening_row(games::launcher_game().features))  // (none where the mod applies no mip bias)
+        b.popup(kDlssSharpening, tr(L"Texture sharpening"),
+                tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
+                names_of(kDlssTextureSharpening));
     if (service_game()) {  // the upscaler service: no light glow or cars' motion
         b.note(tr(L"A change rebuilds FSR in a running game: a short stutter."));
         return;
@@ -828,6 +831,8 @@ Card fsr_card() {
         b.toggle(kDlssOn, tr(L"Use FSR"), on,
                  on ? tr(L"Native AA on the periphery, native AA or an upscale on the focus.") : tr(L"Off"));
         if (dlss_in_chain())
+            b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"FSR version"), tr(L"Focus views")}, fsr_rows);
+        else if (service_game() && !texture_sharpening_row(games::launcher_game().features))
             b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"FSR version"), tr(L"Focus views")}, fsr_rows);
         else if (service_game())
             b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"FSR version"), tr(L"Focus views"), tr(L"Texture sharpening")},
@@ -876,7 +881,8 @@ bool picture_core_card(const std::string& id, Card& out) {
     else if (id == "dlss_nr" && dlss && !fsr_pc() && own_dlss_available() && app.s.dlss.on &&
              own_tuning_rows(games::launcher_game().features))  // DLSS-NR: not in a TAA chain, nor the service's
         out = nr_card();
-    else if (id == "sim_qvfr_frame_generation" && own_fg_game_shown())  // Sim-QVFR's own (LMU, ACE): after the upscaler's
+    // Sim-QVFR's own frame generation (GameFeatures::frameGen): after the upscaler's
+    else if (id == "sim_qvfr_frame_generation" && own_fg_game_shown())
         out = own_fg_card();
     // "foveated_dlss" and "frame_generation" (Cheeky's, gone in 2.0.1): known ids a layout may still name, no card.
     else

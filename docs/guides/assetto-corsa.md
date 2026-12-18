@@ -72,6 +72,8 @@ Updates and **Go back** keep it working (the folder stays the same).
 ## DLSS / FSR and frame generation
 
 Both are **off until you turn them on**, and each is Assetto Corsa's own setting (your other games keep theirs).
+After updating Sim-QVFR, **open the launcher once** before your next race: it switches both off for Assetto Corsa once
+(settings from before this update may hold another game's choice), and until then a race runs without them.
 
 **What the game needs:** Custom Shaders Patch with single-pass stereo off (as for Sim-QVFR itself), **anti-aliasing
 (MSAA) on** in the game's video settings (2x, 4x or 8x; we have tested 4x), and **post-processing on**. We have run
@@ -115,6 +117,7 @@ it (never a broken picture). The notices:
   - *"Sim-QVFR couldn't read the game's camera or depth. The race runs without it."*
   - *"NVIDIA DLSS and AMD FSR couldn't run on this PC. Sim-QVFR's log says why."*
 - **"Frame generation is off for this race"**, with *"Sim-QVFR couldn't read the game's camera or depth."*
+- **"DLSS, FSR and frame generation are off for this race"**: both stopped at once, with the reason for each.
 - With **anti-aliasing (MSAA) off**, Sim-QVFR itself stays off for the race ("Sim-QVFR is off", below), and both with
   it.
 

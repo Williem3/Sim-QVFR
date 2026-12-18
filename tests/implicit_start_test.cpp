@@ -304,6 +304,20 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               "implicit: the launcher showing the game: its ini copied as it is");
         check(!implicit::copy_settings((dir / L"copy" / L"none.ini").wstring(), L"ac", (dir / L"copy" / L"none-run.ini").wstring()),
               "implicit: no launcher settings, no copy");
+        // 2026-12-17 (Assetto Corsa's mod 0.9.23): Content Manager's start carries the ini's [launcher]
+        // switches_reset_ac, the game's own copy laid over it or not; without it the mod counts neither DLSS nor frame
+        // generation (an older copy's [dlss] on=1 turns nothing on).
+        put_file(settings, "[launcher]\r\ngame=lmu\r\nswitches_reset_ac=1\r\n[dlss]\r\non=1\r\n");
+        put_file(dir / L"copy" / L"games" / L"ac" / L"sim-qvfr-ac.ini", "[dlss]\r\non=0\r\n[experiment]\r\nframegen=0\r\n");
+        const bool reset = implicit::copy_settings(settings.wstring(), L"ac", into.wstring()) &&
+                           ini_value(into, L"launcher", L"switches_reset_ac") == L"1" && ini_value(into, L"dlss", L"on") == L"0";
+        put_file(settings, "[launcher]\r\ngame=lmu\r\n[dlss]\r\non=1\r\n");
+        put_file(dir / L"copy" / L"games" / L"ac" / L"sim-qvfr-ac.ini", "[dlss]\r\non=1\r\n");
+        const bool older = implicit::copy_settings(settings.wstring(), L"ac", into.wstring()) &&
+                           ini_value(into, L"launcher", L"switches_reset_ac") == L"<none>" && ini_value(into, L"dlss", L"on") == L"1";
+        check(reset && older,
+              "implicit: the run copy carries [launcher] switches_reset_ac=1 after the launcher's reset (its DLSS off), "
+              "and none from an older launcher (its DLSS on=1 then not counted by the mod)");
     }
 
     // The logs folder kept as a launch from the launcher keeps it (log_prune.h), at most kImplicitPruneMax removals a

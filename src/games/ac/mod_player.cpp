@@ -1,7 +1,8 @@
 // Assetto Corsa's mod, 0.9.22: DLSS / FSR and frame generation as the player's features (mod_player_logic.h): the
 // session's decision line, the scene's sample count for frame generation, the verdict at kPlayerVerdictFrames (a
 // feature that started but never worked is refused), the refusals with the headset's notice, the surface gate. Built
-// with the SDK alone (the notice through the host extension sqvfr.notice, Sim-QVFR's own mods').
+// with the SDK alone (the notice through the host extension sqvfr.notice, Sim-QVFR's own mods'). 0.9.23: both refusals
+// in one card while the first still shows; a refused upscaler leaves the focus views at their full size.
 #include "mod_w0.h"
 
 #include <windows.h>
@@ -28,6 +29,8 @@ std::string utf8(const wchar_t* w) {
 
 void W0::player_session_start() {
     playerSceneSeen_ = playerVerdict_ = surfaceSaid_ = false;
+    noticeUp_ = noticeFg_ = PlayerNotice();
+    noticeUpMs_ = noticeFgMs_ = 0;
     if (stock_.load()) return;
     std::string up, fg;
     if (upLive_)
@@ -43,6 +46,8 @@ void W0::player_session_start() {
     fgen_log(printf_string("ac player: session %u: DLSS/FSR %s (%s); frame generation %s (%s); developer keys set: %s",
                            sessions_, upLive_ ? "ON" : "off", up.c_str(), fgenLive_ ? "ON" : "off", fg.c_str(),
                            keys.empty() ? "none (the shipped behaviour)" : keys.c_str()));
+    const std::string uncounted = player_uncounted_line(sessions_, upSettings_.uncounted, fgenSettings_.uncounted);
+    if (!uncounted.empty()) fgen_log(uncounted);
 }
 
 void W0::player_frame_begin(ID3D11DeviceContext* context) {
@@ -92,18 +97,30 @@ void W0::player_frame_begin(ID3D11DeviceContext* context) {
     player_surface();
 }
 
-void W0::player_notice(const PlayerNotice& n) {
+void W0::player_notice(const PlayerNotice& n, bool upscaler) {
     if (!n.title || !host_) return;
+    // (the other feature's notice joins this one's card while it still shows: the card keeps only the latest)
+    const uint64_t now = GetTickCount64();
+    (upscaler ? noticeUp_ : noticeFg_) = n;
+    (upscaler ? noticeUpMs_ : noticeFgMs_) = now;
+    const bool otherShows = upscaler ? noticeFg_.title && now - noticeFgMs_ < kPlayerNoticeMs
+                                     : noticeUp_.title && now - noticeUpMs_ < kPlayerNoticeMs;
+    const PlayerCard card = player_card(upscaler || otherShows ? noticeUp_ : PlayerNotice(),
+                                        !upscaler || otherShows ? noticeFg_ : PlayerNotice());
     const SqvfrExtNotice* t = nullptr;
     if (host_->size >= offsetof(SqvfrHost, extension) + sizeof(host_->extension) && host_->extension)
         t = static_cast<const SqvfrExtNotice*>(host_->extension(host_, SQVFR_EXT_NOTICE, SQVFR_EXT_NOTICE_VERSION));
     if (!t || t->size < offsetof(SqvfrExtNotice, show) + sizeof(t->show) || !t->show) {
-        fgen_log("ac player: the headset's notice isn't available in this core: '" + utf8(n.title) +
+        fgen_log("ac player: the headset's notice isn't available in this core: '" + utf8(card.title.c_str()) +
                  "' said here only");
         return;
     }
-    t->show(utf8(n.title).c_str(), utf8(n.line).c_str(), 0);
-    fgen_log("ac player: the headset's notice shown: " + utf8(n.title) + " / " + utf8(n.line));
+    t->show(utf8(card.title.c_str()).c_str(), utf8(card.lines.c_str()).c_str(), kPlayerNoticeMs);
+    std::string lines = utf8(card.lines.c_str());
+    for (char& c : lines)
+        if (c == '\n') c = '|';
+    fgen_log("ac player: the headset's notice shown: " + utf8(card.title.c_str()) + " / " + lines +
+             (otherShows ? " (both features' refusals in one card: the other's notice was still showing)" : ""));
 }
 
 void W0::player_surface() {
@@ -131,14 +148,20 @@ void W0::up_refuse(ID3D11DeviceContext* context, UpRefusal r, const std::string&
     const PlayerNotice n = up_refusal_notice(r);
     fgen_log(
         printf_string("ac upscale: refused (session %u, frame %llu): %s: %s; the views drawn as without the "
-                      "upscaler for the rest of the session%s",
+                      "upscaler for the rest of the session (the focus views at their full size from the next frame "
+                      "on)%s",
                       sessions_, static_cast<unsigned long long>(current_), up_refusal_id(r), why.c_str(),
                       n.title ? "; the headset's notice shown" : " (no notice of its own)"));
     if (upStarted_ && context) sqvfr::upscale_stop(host_, context);  // (the drawing thread: up_frame_begin's)
     upStarted_ = upSceneOk_ = false;
     upJitterLive_.store(false);
     upLive_ = false;
-    player_notice(n);
+    if (upFocusScale_[0] < 1 || upFocusScale_[1] < 1)  // (0.9.23: nothing upscales a focus view drawn smaller now)
+        up_log(printf_string("ac upscale: focus views at their full size (session %u, frame %llu): the upscaler refused "
+                             "for the session (from the next frame on)",
+                             sessions_, static_cast<unsigned long long>(current_)));
+    upFocusScale_[0] = upFocusScale_[1] = 1.0;
+    player_notice(n, true);
     player_cars_check();
 }
 
@@ -155,7 +178,7 @@ void W0::fg_refuse(FgRefusal r, const std::string& why) {
                       "from now (the core shows every frame as the game's, at the full rate)%s",
                       sessions_, static_cast<unsigned long long>(current_), fg_refusal_id(r), why.c_str(),
                       n.title ? "; the headset's notice shown" : ""));
-    player_notice(n);
+    player_notice(n, false);
     player_cars_check();
 }
 

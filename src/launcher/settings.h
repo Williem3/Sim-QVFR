@@ -92,8 +92,8 @@ struct Settings {
     // [cpu] turbo (layer/turbo.h): the game's xrWaitFrame returns at once, the runtime's wait beside its CPU work (live).
     bool turbo = kTurbo.def != 0;
     bool focusLayer = kFocusLayer.def != 0;  // [quad] focus_layer_on (Game tab, Composer card; per game)
-    // Sim-QVFR's frame generation (LMU, layer/framegen.h): on (at launch), Automatic (else Fixed 2x), Automatic's kick-in
-    // (percent of the refresh) and headroom (percent); the last three live.
+    // Sim-QVFR's frame generation (a game with GameFeatures::frameGen, layer/framegen.h): on (at launch), Automatic (else
+    // Fixed 2x), Automatic's kick-in (percent of the refresh) and headroom (percent); the last three live.
     bool ownFg = kFramegenOn.def != 0;
     bool ownFgAuto = kFramegenAutomatic.def != 0;
     int ownFgBelow = kFramegenAutoBelow.def, ownFgHeadroom = kFramegenAutoHeadroom.def;
@@ -223,8 +223,18 @@ bool restore_game_settings(const std::wstring& ini, const std::wstring& gameId);
 int seed_game_settings(const std::wstring& ini);
 // Once per game whose DLSS and frame generation switches became its own in a release (Assetto Corsa): both off in its
 // copy (made before from another game's settings) and in the ini when it is the game in use; [launcher]
-// switches_reset_<id>=1 marks it done. Returns how many games it reset now.
-int reset_new_switches(const std::wstring& ini);
+// switches_reset_<id>=1 marks it done, written only once every change was written (else tried again at the next start).
+// A new install's ini has the marker (manifest/sim-qvfr.ini). Assetto Corsa's mod counts the player's switches only in
+// settings with the marker, so no start path (the window, -<game id>, Content Manager's) turns either on before it.
+struct SwitchesReset {
+    int games = 0;                    // games marked done now (every change written, or nothing to change)
+    std::vector<std::wstring> lines;  // "settings upgrade: ..." lines: one per file changed or failed, one per game
+};
+SwitchesReset reset_new_switches(const std::wstring& ini);
+// Whether a game's reset is still due (a dry run says so).
+bool new_switches_due(const std::wstring& ini);
+// The lines of this process's resets not yet said (the next launch's launch.txt says them), taken once.
+std::vector<std::wstring> take_new_switches_lines();
 // Leaving `fromId` for `toId`: the ini stored as `fromId`'s copy, then `toId`'s loaded (a copy of the ini first if
 // it has none). False if a step failed.
 bool switch_game_settings(const std::wstring& ini, const std::wstring& fromId, const std::wstring& toId);

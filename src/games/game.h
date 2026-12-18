@@ -81,6 +81,10 @@ struct GameFeatures {
     // launcher's Picture card and the headset menu's section (LMU, ACE, Assetto Corsa). Before 2026-12-17 the launcher
     // and the menu named LMU and ACE by id; this flag replaces those checks.
     bool frameGen = false;
+    // With upscalerService: the game's mod applies no mip bias (the service hands one back; Assetto Corsa's hooks no
+    // sampler state), so the DLSS / FSR card and the headset's DLSS page leave Texture sharpening out. Appended
+    // 2026-12-17: false for every other game (a mod's game keeps the row: its mod may apply the bias).
+    bool noTextureSharpening = false;
 };
 
 // Sim-QVFR's own DLSS inside the game's anti-aliasing chain (the SCS games: sideLoadedDlss with layerMultiView;

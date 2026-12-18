@@ -14,6 +14,10 @@
 //    keeps the path running) that shows the state the refusal ends: the service can't start; the resolve not
 //    recognised; the eye's colour not evaluable in place; the service failing every evaluation; the camera unreadable
 //    (frame generation's and the upscaler's).
+// 0.9.23: the upscaler refused, and switched off live, with the focus views drawn at 50%: the focus picture afterwards
+// plain QVFR's (nothing left drawn smaller that no one upscales), its control the 50% picture nothing upscales; settings
+// never reset by the launcher ([launcher] switches_reset_ac unset): the player's switches not counted, both off, no
+// notice; both refused in one frame: one card naming both.
 // ac_old_core_warp_test (SQVFR_AC_OLD_CORE): the mod given Sim-QVFR 2.0.4's host table (no vector helper, no upscaler
 // service): it loads, plain QVFR composed, nothing of either feature, no DLSS page, the gate's tokens say why.
 #include "engine/texture_widen.h"
@@ -35,6 +39,8 @@ struct Player {
     bool jittered = false;  // a located FOV moved this frame
     std::wstring ini;
     unsigned noticeSeen = 0;
+    ComPtr<ID3D11Texture2D> atlas;  // 0.9.23: the last frame's atlas and its views' rectangles (the focus picture read)
+    float atlasUv[4][4] = {};
 
     // One frame as the layer plays it (ac_dlss_warp_test's).
     void frame(Game& gm, bool hw = false) {
@@ -68,7 +74,10 @@ struct Player {
         const XrRect2Di rects[2] = {{{0, 0}, {static_cast<int32_t>(W), static_cast<int32_t>(H)}},
                                     {{0, 0}, {static_cast<int32_t>(W), static_cast<int32_t>(H)}}};
         float u[4][4] = {};
-        composed = a->qvfr_views_atlas_rects(eyes, rects, u) != nullptr;
+        ID3D11Texture2D* at = a->qvfr_views_atlas_rects(eyes, rects, u);
+        composed = at != nullptr;
+        atlas = at;
+        std::memcpy(atlasUv, u, sizeof(u));
         for (int v = 0; v < 4; ++v) {
             simqvfr::games::FramegenView fv;
             fresh[v] = askFramegen && composed && a->framegen_view(v, fv) && fv.fresh;
@@ -115,12 +124,53 @@ struct Player {
     }
 };
 
+// 0.9.23: eye 0's focus picture (the atlas's view 2), 8 bits, as ac_dlss_warp_test reads it.
+struct FocusPic {
+    std::vector<uint8_t> px;
+    int w = 0, h = 0;
+};
+FocusPic focus_pic(Player& p) {
+    FocusPic f;
+    if (!p.atlas) return f;
+    UINT aw = 0, ah = 0;
+    const std::vector<uint8_t> all = p.gpu.read8(p.atlas.Get(), aw, ah);
+    const int x0 = static_cast<int>(std::lround(p.atlasUv[2][0] * aw)),
+              y0 = static_cast<int>(std::lround(p.atlasUv[2][1] * ah));
+    f.w = static_cast<int>(std::lround(p.atlasUv[2][2] * aw));
+    f.h = static_cast<int>(std::lround(p.atlasUv[2][3] * ah));
+    if (all.empty() || f.w <= 0 || f.h <= 0 || x0 + f.w > static_cast<int>(aw) || y0 + f.h > static_cast<int>(ah))
+        return FocusPic();
+    f.px.resize(static_cast<size_t>(f.w) * f.h * 4);
+    for (int y = 0; y < f.h; ++y)
+        std::memcpy(f.px.data() + static_cast<size_t>(y) * f.w * 4, all.data() + (static_cast<size_t>(y0 + y) * aw + x0) * 4,
+                    static_cast<size_t>(f.w) * 4);
+    return f;
+}
+// The mean 8-bit difference of two pictures (255: not comparable).
+double pic_differ(const FocusPic& a, const FocusPic& b) {
+    if (a.px.empty() || a.w != b.w || a.h != b.h) return 255.0;
+    double sum = 0;
+    size_t n = 0;
+    for (int y = 2; y < a.h - 2; ++y)
+        for (int x = 2; x < a.w - 2; ++x)
+            for (int c = 0; c < 3; ++c) {
+                const size_t i = (static_cast<size_t>(y) * a.w + x) * 4 + c;
+                sum += std::abs(static_cast<int>(a.px[i]) - static_cast<int>(b.px[i]));
+                ++n;
+            }
+    return n ? sum / static_cast<double>(n) : 255.0;
+}
+
 std::string line_in(const std::string& s, const char* t) {
     const size_t at = s.find(t);
     return at == std::string::npos ? std::string() : s.substr(at, s.find('\n', at) - at);
 }
 bool notice_is(const simqvfr::games::GameNotice& n, const wchar_t* title, const wchar_t* line) {
     return n.title == title && n.lines.size() == 1 && n.lines[0] == line;
+}
+// 0.9.23: both features refused for the camera in one frame: one card naming both, its line once.
+bool notice_both(const simqvfr::games::GameNotice& n) {
+    return notice_is(n, acmod::kNoticeBothTitle, acmod::kNoticeInputs);
 }
 
 // The ini of a player's launch: the switches on, [mod_ac] empty.
@@ -129,6 +179,8 @@ std::wstring player_ini() {
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"experiment", L"framegen", L"1", ini.c_str());
     WritePrivateProfileStringW(L"dlss", L"on", L"1", ini.c_str());
+    // (0.9.23: the launcher's reset done, as in every launch's settings since: the player's switches count)
+    WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", L"1", ini.c_str());
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     return ini;
 }
@@ -536,8 +588,9 @@ int player_tests() {
         std::printf("    %s\n    %s\n    %s\n", fg.c_str(), upl.c_str(), surface.c_str());
         check(fg.find(": camera: no vectors made") != std::string::npos && !r.capsAfter && r.afterFresh == 0 &&
                   upl.find(": inputs: ") != std::string::npos &&
-                  r.log.find("ac player: the headset's notice shown: Frame generation is off for this race") !=
-                      std::string::npos &&
+                  notice_both(r.notice) &&
+                  r.log.find("ac player: the headset's notice shown: DLSS, FSR and frame generation are off for this "
+                             "race") != std::string::npos &&
                   surface.find("upscaler=refused:inputs framegen=refused:camera -> PASS") != std::string::npos,
               "refused: the camera unreadable: frame generation's line, its caps say no vectors, its notice; the "
               "upscaler's (inputs); the surface gate's tokens");
@@ -547,6 +600,142 @@ int player_tests() {
             "no fresh view in the last 20 frames -> %s\n",
             c.capsAfter ? 1 : 0, fails ? "FAIL as it must" : "CHECK");
         check(fails, "refusal-camera control: vectors promised, none made (FAIL as it must)");
+    }
+    // ---- 0.9.23: the focus views back at their full size once nothing upscales them (the focus mode at 50%) ----
+    {
+        // `frames` moving, then 16 still (the head at the origin): the last still frame's focus picture.
+        const auto still_pic = [&](Game& gm, int frames) {
+            p.run(gm, frames, [](int) {});
+            p.head[0] = p.head[1] = p.head[2] = 0;
+            for (int f = 0; f < 16; ++f) {
+                seen.clear();
+                p.frame(gm);
+            }
+            return focus_pic(p);
+        };
+        // The focus views' mode at 50% (the service takes the launch's [dlss] at its start). Plain QVFR (the player's
+        // [dlss] on=0): the reference.
+        WritePrivateProfileStringW(L"dlss", L"focus_scale", L"50", p.ini.c_str());
+        WritePrivateProfileStringW(L"dlss", L"on", L"0", p.ini.c_str());
+        up::settings_changed(settings(false, 50));
+        up::frame_ended();
+        FocusPic plain;
+        {
+            Game gm;
+            check(p.begin(gm), "plain QVFR at 50%: a fresh game");
+            plain = still_pic(gm, 60);
+            p.end();
+        }
+        WritePrivateProfileStringW(L"dlss", L"on", L"1", p.ini.c_str());
+        up::settings_changed(settings(true, 50));
+        up::frame_ended();
+        // Refused at the verdict (the service failing every evaluation) with the focus views drawn at 50%.
+        size_t at = log_text().size();
+        FocusPic refused;
+        size_t smallBefore = 0;
+        {
+            fakeFails = true;
+            Game gm;
+            check(p.begin(gm), "refused at 50%: a fresh game");
+            p.run(gm, 200, [&](int) {
+                for (const Seen& x : seen) smallBefore += x.view >= 2 && x.width * 2 == x.outWidth;
+            });
+            refused = still_pic(gm, static_cast<int>(acmod::kPlayerVerdictFrames));
+            p.end();
+            fakeFails = false;
+        }
+        const std::string refusedLog = log_text().substr(at);
+        // Switched off live (the headset's DLSS page) at 50%.
+        at = log_text().size();
+        FocusPic off;
+        size_t smallOn = 0;
+        {
+            Game gm;
+            check(p.begin(gm), "switched off live at 50%: a fresh game");
+            p.run(gm, 120, [&](int) {
+                for (const Seen& x : seen) smallOn += x.view >= 2 && x.width * 2 == x.outWidth;
+            });
+            up::settings_changed(settings(false, 50));
+            off = still_pic(gm, 20);
+            p.end();
+            up::settings_changed(settings(true, 50));
+        }
+        const std::string offLog = log_text().substr(at);
+        // Control: the focus views drawn at 50% with nothing upscaling them and no jitter (ac_upscale=1 keeps the failing
+        // service asked: no refusal; ac_upscale_jitter=0), what a refusal left before 0.9.23.
+        FocusPic shrunk;
+        size_t smallCtl = 0;
+        {
+            fakeFails = true;
+            WritePrivateProfileStringW(L"mod_ac", L"ac_upscale", L"1", p.ini.c_str());
+            WritePrivateProfileStringW(L"mod_ac", L"ac_upscale_jitter", L"0", p.ini.c_str());
+            Game gm;
+            check(p.begin(gm), "the control at 50%: a fresh game");
+            p.run(gm, 60, [&](int) {
+                for (const Seen& x : seen) smallCtl += x.view >= 2 && x.width * 2 == x.outWidth;
+            });
+            shrunk = still_pic(gm, 0);
+            p.end();
+            WritePrivateProfileStringW(L"mod_ac", L"ac_upscale", nullptr, p.ini.c_str());
+            WritePrivateProfileStringW(L"mod_ac", L"ac_upscale_jitter", nullptr, p.ini.c_str());
+            fakeFails = false;
+        }
+        WritePrivateProfileStringW(L"dlss", L"focus_scale", nullptr, p.ini.c_str());
+        up::settings_changed(settings(true, 100));
+        up::frame_ended();
+        const double dRefused = pic_differ(refused, plain), dOff = pic_differ(off, plain),
+                     dSmall = pic_differ(shrunk, plain);
+        constexpr double kBound = 0.5;  // (the same still frame, nothing jittered or upscaled: the same picture)
+        const std::string full = line_in(refusedLog, "ac upscale: focus views at their full size (session "),
+                          fullOff = line_in(offLog, "ac upscale: focus views at their full size (session ");
+        std::printf("    %s\n    %s\n", full.c_str(), fullOff.c_str());
+        std::snprintf(what, sizeof(what),
+                      "ac_player_warp gate focus-full: the focus picture (%dx%d) against plain QVFR's at 50%%: after a "
+                      "refusal %.3f, after the switch off live %.3f (bound %.1f; drawn at 50%% before: %zu and %zu "
+                      "focus evaluations) -> %s",
+                      plain.w, plain.h, dRefused, dOff, kBound, smallBefore, smallOn,
+                      dRefused < kBound && dOff < kBound && smallBefore > 0 && smallOn > 0 ? "PASS" : "CHECK");
+        std::printf("    %s\n", what);
+        check(dRefused < kBound && dOff < kBound && smallBefore > 0 && smallOn > 0 &&
+                  refusedLog.find("ac upscale: refused (session ") != std::string::npos &&
+                  full.find("the upscaler refused for the session") != std::string::npos &&
+                  fullOff.find("every view off (the player's switch, live)") != std::string::npos,
+              what);
+        const bool fails = dSmall >= kBound && smallCtl > 0;
+        std::printf("    ac_player_warp gate focus-full control: the focus views drawn at 50%% (%zu focus evaluations "
+                    "asked at it) with nothing upscaling them: %.3f against plain QVFR's -> %s\n",
+                    smallCtl, dSmall, fails ? "FAIL as it must" : "CHECK");
+        check(fails, "focus-full control: a focus view drawn smaller, not upscaled, isn't plain QVFR's (FAIL as it must)");
+    }
+    // ---- 0.9.23: settings the launcher never reset: the player's switches not counted ----
+    {
+        WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", nullptr, p.ini.c_str());
+        p.notice();
+        const size_t at = log_text().size();
+        Game gm;
+        check(p.begin(gm), "settings never reset: a fresh game");
+        size_t evals = 0, fresh = 0;
+        p.run(gm, 120, [&](int) {
+            evals += seen.size();
+            fresh += p.fresh4();
+        });
+        const bool page = up::page_offered(), caps = p.a->framegen_caps().vectors != 0;
+        const simqvfr::games::GameNotice n = p.notice();
+        p.end();
+        WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", L"1", p.ini.c_str());
+        const std::string log = log_text().substr(at);
+        const std::string decision = line_in(log, "the player's [dlss] on=1 and frame generation not counted");
+        std::printf("    %s\n", decision.c_str());
+        std::snprintf(what, sizeof(what),
+                      "settings never reset ([dlss] on=1, frame generation on): %zu evaluations, %zu fresh views, the "
+                      "DLSS page %s, framegen_caps vectors %d, a notice %s",
+                      evals, fresh, page ? "OFFERED" : "not offered", caps ? 1 : 0, n.sequence ? "SHOWN" : "none");
+        std::printf("    %s\n", what);
+        check(evals == 0 && fresh == 0 && !page && !caps && !n.sequence &&
+                  !decision.empty() &&
+                  log.find("ac upscale: started") == std::string::npos &&
+                  log.find("DLSS/FSR off (the player's [dlss] on=1 not counted yet") != std::string::npos,
+              what);
     }
     check(log_text().substr(logStart).find("an exception in") == std::string::npos, "no exception in any observer");
     up::testing::use_fake(nullptr);

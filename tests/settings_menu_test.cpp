@@ -699,6 +699,27 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             check(go(fromFlags, MenuPage::Picture) && has(fromFlags, MenuItem::DlssOn) &&
                       has(fromFlags, MenuItem::DlssUpscaler) && !has(fromFlags, MenuItem::DlssLightGlow),
                   "the service's page from the computed flags: on, the Upscaler row, no light glow");
+            // 2026-12-17: Assetto Corsa's mod applies no mip bias: no Texture sharpening row, and the rebuild note
+            // doesn't except it. Control: a service game whose mod may apply it (svc above) keeps the row.
+            const auto names_sharpening = [](SettingsMenu m) {  // the DLSS section's notes
+                bool named = false;
+                if (pick(m, MenuItem::DlssOn))
+                    for (const std::wstring& n : menu_notes(m))
+                        named |= n.find(L"texture sharpening") != std::wstring::npos;
+                return named;
+            };
+            bool sharpeningNoted = names_sharpening(fromFlags);
+            fromFlags.values.dlss.upscaler = 1;
+            const bool fsrRow = has(fromFlags, MenuItem::DlssSharpening);
+            sharpeningNoted |= names_sharpening(fromFlags);
+            fromFlags.values.dlss.upscaler = 0;
+            SettingsMenu withRow = fromFlags;
+            withRow.launch.noTextureSharpening = false;
+            check(acOn.noTextureSharpening && !lmuL.noTextureSharpening && !has(fromFlags, MenuItem::DlssSharpening) &&
+                      !fsrRow && !sharpeningNoted && has(svc, MenuItem::DlssSharpening) &&
+                      has(withRow, MenuItem::DlssSharpening) && names_sharpening(withRow),
+                  "Assetto Corsa's DLSS page: no Texture sharpening under DLSS or FSR, no note naming it; a service "
+                  "game's page without the flag keeps it");
         }
         {
             // A game without the FOV crop, the helmet or live resolution (ACC): no View page, and a note

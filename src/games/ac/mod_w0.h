@@ -1528,6 +1528,7 @@ private:
     void up_session_start();
     void up_session_end();
     void up_frame_begin(ID3D11DeviceContext* context);
+    void up_frame_state(ID3D11DeviceContext* context);        // 0.9.23: up_frame_begin's work, the focus scales from 1
     void up_eye_start(int e);                                 // w2_eye_start: the eye's jitter, its focus's remap
     void up_scene_end(ID3D11DeviceContext* context, int e);   // the vectors (UPSCALER), after the depth copy
     void up_post_draw(ID3D11DeviceContext* context);          // draw_call_after in a post: the eye's resolve
@@ -1624,7 +1625,7 @@ private:
     // ---- 0.9.22: the player's features (mod_player.cpp) ----
     void player_session_start();
     void player_frame_begin(ID3D11DeviceContext* context);  // the scene check, the verdict, the surface gate
-    void player_notice(const PlayerNotice& n);
+    void player_notice(const PlayerNotice& n, bool upscaler);  // 0.9.23: one card for both refusals while it shows
     void player_surface();  // the surface gate line and its control (once a session)
     void up_refuse(ID3D11DeviceContext* context, UpRefusal r, const std::string& why);
     void fg_refuse(FgRefusal r, const std::string& why);
@@ -1633,6 +1634,8 @@ private:
     FgRefusal fgRefusal_ = FgRefusal::None;
     UpWatchdog upWd_;
     bool upAllOff_ = false;         // every view off (the player's switch off live): the path not entered
+    PlayerNotice noticeUp_, noticeFg_;          // 0.9.23: each feature's refusal notice, and when it was shown
+    uint64_t noticeUpMs_ = 0, noticeFgMs_ = 0;  // (GetTickCount64)
     bool playerSceneSeen_ = false;  // the scene's sample count judged this session
     bool playerVerdict_ = false;    // the verdict taken this session
     bool surfaceSaid_ = false;

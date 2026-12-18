@@ -503,7 +503,7 @@ Card own_fg_card() {
             b.note(tr(L"Assetto Corsa EVO on Sim-QVFR’s replay composition, with DLSS on in the game (its motion vectors "
                       L"make the frames between). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
-        else  // Assetto Corsa: its mod's vectors (the game's camera and the other cars' learned motion)
+        else if (games::wide_id(games::launcher_game()) == L"ac")  // its mod's vectors (camera, cars' learned motion)
             b.note(
                 tr(L"Assetto Corsa with anti-aliasing (MSAA) on in the game. Other cars can smear for the first "
                    L"seconds of a race, until Sim-QVFR has learned them. Don’t use another frame generation "

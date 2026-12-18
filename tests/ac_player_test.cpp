@@ -1,6 +1,8 @@
 // Assetto Corsa's mod 0.9.22, the player's features' pure parts (src/games/ac/mod_player_logic.h): the developer keys over
 // the player's switches, the sample counts taken, the upscaler's verdict for each way it can fail to start working, the
 // notices each refusal shows, and the surface gate with its control. The live path: ac_player_warp_test.
+// 0.9.23: the player's switches counted only in reset settings; both refusals' notices in one card; the surface gate's
+// PASS saying what it doesn't judge.
 #include <cstdio>
 #include <string>
 
@@ -21,6 +23,20 @@ void switches() {
               std::string(player_feature_why(0, true, "ac_upscale", "the player's", "off", why)) ==
                   "ac_upscale=0 (a developer key: never)",
           "the reasons said");
+    // 0.9.23: a switch counts only once the launcher has reset this game's switches ([launcher] switches_reset_ac=1).
+    check(
+        player_switch_counted(true, true) && !player_switch_counted(true, false) && !player_switch_counted(false, true),
+        "the player's switch counted only in reset settings");
+    check(player_feature_on(-1, player_switch_counted(true, false)) == false &&
+              player_feature_on(1, player_switch_counted(false, false)),
+          "un-reset settings: the player's switch off; a developer key (1) still on");
+    const std::string both = player_uncounted_line(3, true, true), none = player_uncounted_line(3, false, false);
+    std::printf("    %s\n", both.c_str());
+    check(both.find("ac player: session 3: the player's [dlss] on=1 and frame generation not counted: the launch's "
+                    "settings lack [launcher] switches_reset_ac=1") != std::string::npos &&
+              both.find("no headset notice") != std::string::npos && none.empty() &&
+              player_uncounted_line(3, false, true).find("player's frame generation not counted") != std::string::npos,
+          "the uncounted line names the switches held back, none when nothing is");
 }
 
 void samples() {
@@ -59,6 +75,25 @@ void verdicts() {
     check(fg_refusal_notice(FgRefusal::Msaa).title == kNoticeFgTitle &&
               fg_refusal_notice(FgRefusal::Camera).line == kNoticeInputs,
           "frame generation's refusals: their notices");
+    // 0.9.23: the card keeps only the latest notice: both refusals still showing are one card, each line once.
+    const PlayerCard both = player_card(up_refusal_notice(UpRefusal::Inputs), fg_refusal_notice(FgRefusal::Camera)),
+                     two = player_card(up_refusal_notice(UpRefusal::Service), fg_refusal_notice(FgRefusal::Msaa)),
+                     upOnly = player_card(up_refusal_notice(UpRefusal::Resolve), PlayerNotice()),
+                     fgOnly = player_card(PlayerNotice(), fg_refusal_notice(FgRefusal::Msaa));
+    check(both.title == kNoticeBothTitle && both.lines == kNoticeInputs,
+          "both refused for the same cause: one card under the combined title, its line once");
+    check(two.title == kNoticeBothTitle && two.lines == std::wstring(kNoticeService) + L"\n" + kNoticeMsaa,
+          "both refused for different causes: one card, the upscaler's line then frame generation's");
+    check(upOnly.title == kNoticeUpTitle && upOnly.lines == kNoticeResolve && fgOnly.title == kNoticeFgTitle &&
+              fgOnly.lines == kNoticeMsaa && player_card(PlayerNotice(), PlayerNotice()).title.empty(),
+          "one refusal alone: its own card; none: nothing");
+    // Control: the card the core showed before 0.9.23 for the same two refusals (the latest alone) names only frame
+    // generation, so DLSS reads as still on.
+    const PlayerCard latest = player_card(PlayerNotice(), fg_refusal_notice(FgRefusal::Camera));
+    const bool hides = latest.title == kNoticeFgTitle && latest.title.find(L"DLSS") == std::wstring::npos;
+    std::printf("    ac_player gate notice-both control: the latest notice alone, titled '%ls' -> %s\n",
+                latest.title.c_str(), hides ? "FAIL as it must" : "CHECK");
+    check(hides, "the control: the latest card alone doesn't say DLSS is off (FAIL as it must)");
 }
 
 void surface() {
@@ -68,9 +103,10 @@ void surface() {
     bool pass = false;
     const std::string line = surface_gate_line(g, pass);
     std::printf("    %s\n", line.c_str());
-    check(
-        pass && line == "ac gate surface: defaults=1 dev_keys=0 settings=0 upscaler=on framegen=refused:camera -> PASS",
-        "an empty [mod_ac]: PASS, the features' states said");
+    check(pass && line ==
+                      "ac gate surface: defaults=1 dev_keys=0 settings=0 upscaler=on framegen=refused:camera -> PASS "
+                      "(no developer key set; the features' own lines say whether they run)",
+          "an empty [mod_ac]: PASS, the features' states said, and what PASS doesn't judge");
     bool failed = false;
     const std::string control = surface_gate_control(g, failed);
     std::printf("    %s\n", control.c_str());

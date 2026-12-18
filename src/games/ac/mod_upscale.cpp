@@ -101,7 +101,10 @@ void W0::configure_upscale(const UpscaleSettings& s, bool offered, bool vectors)
 std::string W0::up_off_why() const {
     if (!upSettings_.on)
         return upSettings_.key == 0 ? "ac_upscale 0 (a developer key: never)"
-                                    : "the player's [dlss] on=0 at the race's start (off by default)";
+               : upSettings_.uncounted
+                   ? "the player's [dlss] on=1 not counted yet (the launch's settings lack [launcher] "
+                     "switches_reset_ac=1: open Sim-QVFR's launcher once)"
+                   : "the player's [dlss] on=0 at the race's start (off by default)";
     if (stock_.load()) return "the off test: QVFR off this launch";
     if (!upOffered_)
         return "this core has no upscaler service (SqvfrHost::upscale_*): a Sim-QVFR older than 2026-12-16";
@@ -550,7 +553,24 @@ bool W0::up_tools() {
 
 // The session's frame: the service started once the eyes' scene is seen (MSAA wanted), each view's state, the focus
 // views' render scale for this frame, the switches counted.
+// 0.9.23: a focus view is drawn smaller only in a frame the service upscales it: refused, stopped, not started or
+// switched off, the frame's scales stay 1 (W2 draws the focus views at their full size, as without the upscaler).
 void W0::up_frame_begin(ID3D11DeviceContext* context) {
+    const bool wasSmaller = upFocusScale_[0] < 1 || upFocusScale_[1] < 1;
+    upFocusScale_[0] = upFocusScale_[1] = 1.0;
+    up_frame_state(context);
+    if (!wasSmaller || upFocusScale_[0] < 1 || upFocusScale_[1] < 1) return;
+    const char* why = !upLive_      ? (upRefusal_ != UpRefusal::None ? "the upscaler refused for the session"
+                                                                     : "the upscaler off for the session")
+                      : !upStarted_ ? "the service not started"
+                      : upAllOff_   ? "every view off (the player's switch, live)"
+                      : upBypass_   ? "the mod's upscale path bypassed this frame (ac_upscale_ab phase N)"
+                                    : "the service asks the focus views' full size (DLAA)";
+    up_log(printf_string("ac upscale: focus views at their full size (session %u, frame %llu): %s", sessions_,
+                         static_cast<unsigned long long>(current_), why));
+}
+
+void W0::up_frame_state(ID3D11DeviceContext* context) {
     if (!upLive_) return;
     ++upSessionFrames_;
     up_variant_frame();  // (0.9.15)

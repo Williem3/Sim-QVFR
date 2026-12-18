@@ -256,6 +256,8 @@ struct MenuLaunch {
     // That DLSS is the upscaler service's, run for a game a mod brings (engine/upscale_service.h page_offered): only the
     // controls the service honours (no light glow, no DLSS-NR).
     bool serviceDlss = false;
+    // The game's mod applies no mip bias (GameFeatures::noTextureSharpening: Assetto Corsa): no Texture sharpening row.
+    bool noTextureSharpening = false;
     // AMD FSR may run those views instead: the page's Upscaler. The SCS games always (dlssInGameChain); LMU with its
     // experiment key ([experiment] lmu_fsr=1).
     bool fsr = false;

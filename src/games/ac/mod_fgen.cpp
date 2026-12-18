@@ -81,8 +81,10 @@ void W0::configure_fgen(const FgenSettings& s, bool wanted, bool offered) {
 
 std::string W0::fgen_off_why() const {
     if (!fgenSettings_.on)
-        return fgenSettings_.key == 0 ? "ac_framegen 0 (a developer key: never)"
-                                      : "the player's frame generation off ([experiment] framegen 0 at the launch)";
+        return fgenSettings_.key == 0    ? "ac_framegen 0 (a developer key: never)"
+               : fgenSettings_.uncounted ? "the player's frame generation not counted yet (the launch's settings lack "
+                                           "[launcher] switches_reset_ac=1: open Sim-QVFR's launcher once)"
+                                         : "the player's frame generation off ([experiment] framegen 0 at the launch)";
     if (stock_.load())
         return "the off test: QVFR off this launch";
     if (!fgenWanted_)

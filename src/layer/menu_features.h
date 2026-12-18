@@ -43,6 +43,7 @@ inline void menu_dlss_flags(MenuLaunch& m, const games::GameFeatures& f, const M
     m.ownDlss = f.sideLoadedDlss && (in.views4Room || f.layerMultiView) && in.ngxBuilt;
     m.serviceDlss = !m.ownDlss && !f.sideLoadedDlss && in.servicePage && (in.ngxBuilt || in.fsrBuilt);
     m.ownDlss = m.ownDlss || m.serviceDlss;
+    m.noTextureSharpening = m.ownDlss && f.noTextureSharpening;  // (the mod applies no mip bias)
     m.dlssInGameChain = m.ownDlss && games::dlss_in_game_chain(f);
     // (the service's mip bias is the mod's to apply, live)
     m.sharpeningReady = m.ownDlss && (in.sharpeningAtLaunch || m.serviceDlss);

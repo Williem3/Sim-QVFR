@@ -26,7 +26,9 @@
 //  - upscalerService (mod 0.9.22): the mod's views through the core's upscaler service, driven by the player's [dlss]
 //    on: the launcher's DLSS (or FSR) card, the game's first settings copy with DLSS off;
 //  - frameGen (mod 0.9.22): Sim-QVFR's frame generation from the mod's vectors, driven by [experiment] framegen: the
-//    launcher's Frame generation card and the headset menu's section, as for LMU and ACE.
+//    launcher's Frame generation card and the headset menu's section, as for LMU and ACE;
+//  - noTextureSharpening (mod 0.9.23): the mod applies no mip bias (it hooks no sampler state), so no Texture sharpening
+//    row is offered for it.
 // Not multiView (the layer's room beside each eye, LMU's layout: the mod's own room replaces it), nativeQuadViews (the
 // runtime's composition, untried with this mod), eyeOff, focusMask, showcase or gpuRegulator (each needs the mod's
 // passes to change), nor the features tied to another game's code.
@@ -49,7 +51,8 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     // features (above): the helmet, live resolution (the focus; the periphery at the next race), the FOV crop (at the
     // next race), sharpening (with colour correction), the Rendering card's multi-view, DLSS / FSR, frame generation.
     {.helmet = true, .liveResolution = true, .fovCrop = true, .objectDetail = false, .sharpening = true,
-     .multiViewSwitch = true, .peripheryNextStart = true, .upscalerService = true, .frameGen = true},
+     .multiViewSwitch = true, .peripheryNextStart = true, .upscalerService = true, .frameGen = true,
+     .noTextureSharpening = true},
     nullptr,  // builds: none pinned (anyBuild)
     0,
     false,    // earlyLoad

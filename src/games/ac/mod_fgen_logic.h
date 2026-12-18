@@ -38,6 +38,7 @@ inline constexpr float kFgenBoxBefore[6] = {0.9f, 0.9f, 1.0f, 0.5f, 1.5f, 0.6f};
 struct FgenSettings {
     bool on = false;  // 0.9.22: the core wants vectors (the player's switch) unless ac_framegen 0 (mod_player_logic.h)
     int key = -1;     // 0.9.22: [mod_ac] ac_framegen (a developer override): -1 unset, 0 never, 1 on
+    bool uncounted = false;  // 0.9.23: the player's frame generation not counted: the launch's settings not reset yet
     float box[6] = {kFgenBoxDefault[0], kFgenBoxDefault[1], kFgenBoxDefault[2],
                     kFgenBoxDefault[3], kFgenBoxDefault[4], kFgenBoxDefault[5]};
     bool boxGiven = false;  // ac_fg_box set (and valid)

@@ -2612,27 +2612,103 @@ void upscaler_service_game_checks() {
               "control: ACC's copy keeps both on (the settings in use)");
     }
     // A copy of Assetto Corsa's made before 0.9.22 (another game's DLSS and frame generation in it): both off once, in the
-    // copy and in the ini while it is the game in use; the player's own choice after that is kept.
+    // copy and in the ini while it is the game in use; the player's own choice after that is kept. 0.9.23: a line per
+    // file changed naming each switch's old value, the marker only after every write, a game counted only then.
     {
         const std::wstring acCopy = game_settings_file(ini, L"ac");
-        WritePrivateProfileStringW(L"dlss", L"on", L"1", acCopy.c_str());
-        WritePrivateProfileStringW(L"experiment", L"framegen", L"1", acCopy.c_str());
-        WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", nullptr, ini.c_str());
-        check(switch_game_settings(ini, L"acc", L"ac") && load_settings(ini).dlss.on && load_settings(ini).ownFg,
-              "an older Assetto Corsa copy: both on (another game's) before the reset");
-        WritePrivateProfileStringW(L"launcher", L"game", L"ac", ini.c_str());  // (the game in use)
-        const int reset = reset_new_switches(ini);
-        const bool copyOff = ini_get(acCopy.c_str(), L"dlss", L"on", L"?") == L"0" &&
-                             ini_get(acCopy.c_str(), L"experiment", L"framegen", L"?") == L"0";
-        check(reset == 1 && copyOff && !load_settings(ini).dlss.on && !load_settings(ini).ownFg &&
-                  ini_get(ini.c_str(), L"launcher", L"switches_reset_ac", L"") == L"1",
-              "the reset: both off in the copy and in the ini (Assetto Corsa in use), [launcher] switches_reset_ac=1");
+        const auto line_has = [](const SwitchesReset& r, const wchar_t* text) {
+            return std::any_of(r.lines.begin(), r.lines.end(),
+                               [&](const std::wstring& l) { return l.find(text) != std::wstring::npos; });
+        };
+        const auto older_copy = [&]() {  // Assetto Corsa's copy as an older launcher left it, the marker gone
+            WritePrivateProfileStringW(L"dlss", L"on", L"1", acCopy.c_str());
+            WritePrivateProfileStringW(L"experiment", L"framegen", L"1", acCopy.c_str());
+            WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", nullptr, ini.c_str());
+        };
+        older_copy();
+        check(new_switches_due(ini) && switch_game_settings(ini, L"acc", L"ac") && load_settings(ini).dlss.on &&
+                  load_settings(ini).ownFg,
+              "an older Assetto Corsa copy: both on (another game's) before the reset, the reset due");
+        // Another game in use (ACC, both on in the ini): its switches are left alone, only Assetto Corsa's copy reset.
+        check(switch_game_settings(ini, L"ac", L"acc"), "ACC in use");
+        WritePrivateProfileStringW(L"launcher", L"game", L"acc", ini.c_str());
+        older_copy();
+        Settings accOn = load_settings(ini);
+        accOn.dlss.on = accOn.ownFg = true;
+        save_settings(ini, accOn);
+        const SwitchesReset other = reset_new_switches(ini);
+        for (const std::wstring& l : other.lines) std::printf("    %ls\n", l.c_str());
+        check(other.games == 1 && ini_get(acCopy.c_str(), L"dlss", L"on", L"?") == L"0" &&
+                  ini_get(acCopy.c_str(), L"experiment", L"framegen", L"?") == L"0" && load_settings(ini).dlss.on &&
+                  load_settings(ini).ownFg && ini_get(ini.c_str(), L"launcher", L"switches_reset_ac", L"") == L"1",
+              "another game in use: its [dlss] on and [experiment] framegen in the ini left alone, only Assetto "
+              "Corsa's copy reset, the marker written");
+        check(other.lines.size() == 2 &&
+                  line_has(other, L"settings upgrade: Assetto Corsa's DLSS and frame generation, once") &&
+                  line_has(other, L": its copy sim-qvfr-ac.ini: [dlss] on 1 -> 0, [experiment] framegen 1 -> 0") &&
+                  line_has(other, L"done; [launcher] switches_reset_ac=1 written") &&
+                  !line_has(other, L"sim-qvfr.ini (") && take_new_switches_lines().size() >= 2 &&
+                  take_new_switches_lines().empty(),
+              "its lines: one for the copy naming each old value, one for the marker; none for the ini; taken once "
+              "for launch.txt");
+        // Never twice; a switch the player turns on after the reset kept.
+        check(switch_game_settings(ini, L"acc", L"ac"), "Assetto Corsa in use");
+        WritePrivateProfileStringW(L"launcher", L"game", L"ac", ini.c_str());
         Settings mine2 = load_settings(ini);
         mine2.dlss.on = mine2.ownFg = true;  // the player turns both on for Assetto Corsa
         save_settings(ini, mine2);
-        check(reset_new_switches(ini) == 0 && load_settings(ini).dlss.on && load_settings(ini).ownFg,
-              "control: once done, the player's own choice (both on) is kept");
+        const SwitchesReset again = reset_new_switches(ini);
+        check(again.games == 0 && again.lines.empty() && !new_switches_due(ini) && load_settings(ini).dlss.on &&
+                  load_settings(ini).ownFg,
+              "once done it never runs again: the player's own choice after it (both on) kept, no line");
+        // Assetto Corsa in use: both off in its copy and in the ini, a line for each.
+        older_copy();
+        save_settings(ini, mine2);  // (both on in the ini, Assetto Corsa's game in use)
+        const SwitchesReset acInUse = reset_new_switches(ini);
+        check(acInUse.games == 1 && !load_settings(ini).dlss.on && !load_settings(ini).ownFg &&
+                  line_has(acInUse, L": sim-qvfr.ini (Assetto Corsa the game in use): [dlss] on 1 -> 0") &&
+                  ini_get(ini.c_str(), L"launcher", L"switches_reset_ac", L"") == L"1",
+              "Assetto Corsa in use: both off in its copy and in the ini, each file's line, the marker");
+        // A failed write (the copy read-only): the marker unset, said, tried again at the next start.
+        check(switch_game_settings(ini, L"ac", L"acc"), "ACC in use again");
+        WritePrivateProfileStringW(L"launcher", L"game", L"acc", ini.c_str());
+        older_copy();
+        SetFileAttributesW(acCopy.c_str(), FILE_ATTRIBUTE_READONLY);
+        const SwitchesReset failed = reset_new_switches(ini);
+        for (const std::wstring& l : failed.lines) std::printf("    %ls\n", l.c_str());
+        check(failed.games == 0 && ini_get(ini.c_str(), L"launcher", L"switches_reset_ac", L"") != L"1" &&
+                  new_switches_due(ini) && line_has(failed, L"FAILED") &&
+                  line_has(failed, L"not marked done, tried again at the next start"),
+              "a failed write: the marker left unset, the line says FAILED and that it is tried again");
+        SetFileAttributesW(acCopy.c_str(), FILE_ATTRIBUTE_NORMAL);
+        const SwitchesReset retried = reset_new_switches(ini);
+        check(retried.games == 1 && ini_get(acCopy.c_str(), L"dlss", L"on", L"?") == L"0" && !new_switches_due(ini),
+              "the next start: the copy writable again, reset and marked");
+        // Assetto Corsa without a copy (never played), another game in use: nothing to change, the marker written.
+        older_copy();
+        DeleteFileW(acCopy.c_str());
+        const SwitchesReset noCopy = reset_new_switches(ini);
+        check(noCopy.games == 1 && GetFileAttributesW(acCopy.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                  load_settings(ini).dlss.on && line_has(noCopy, L"nothing on to turn off") && !new_switches_due(ini),
+              "Assetto Corsa without a copy: nothing written but the marker, counted as reset");
+        // The start paths: a launch's settings (-ac, and Content Manager's copy of the ini) carry the ini's marker.
+        const std::wstring launchIni = (dir / L"launch-ac.ini").wstring();
+        check(launch_game_settings(ini, L"ac", launchIni) &&
+                  ini_get(launchIni.c_str(), L"launcher", L"switches_reset_ac", L"") == L"1" &&
+                  ini_get(launchIni.c_str(), L"dlss", L"on", L"?") == L"0",
+              "a -ac launch after the reset: its settings carry [launcher] switches_reset_ac=1, DLSS off (the first "
+              "copy's)");
+        WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", nullptr, ini.c_str());
+        check(launch_game_settings(ini, L"ac", launchIni) &&
+                  ini_get(launchIni.c_str(), L"launcher", L"switches_reset_ac", L"") != L"1",
+              "control: settings never reset carry no marker (Assetto Corsa's mod then counts neither switch)");
+        DeleteFileW(launchIni.c_str());
     }
+    // The Texture sharpening row (picture.cpp, the headset's page): not for Assetto Corsa, whose mod applies no mip bias;
+    // kept for a mod's game declaring the service (its mod may apply it) and LMU.
+    check(!texture_sharpening_row(::ac::kGame.features) && texture_sharpening_row(svc->features) &&
+              texture_sharpening_row(::lmu::kGame.features),
+          "Texture sharpening: hidden for Assetto Corsa, shown for a mod's service game and LMU");
     fs::remove_all(dir, ec);
 }
 

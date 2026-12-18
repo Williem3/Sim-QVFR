@@ -561,6 +561,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
         }
         if (l.serviceDlss)  // the upscaler service honours no light glow (one game's own tuning)
             items.erase(std::remove(items.begin(), items.end(), MenuItem::DlssLightGlow), items.end());
+        if (l.noTextureSharpening)  // a mod that applies no mip bias (Assetto Corsa): the row would do nothing
+            items.erase(std::remove(items.begin(), items.end(), MenuItem::DlssSharpening), items.end());
         if (l.eyeOff)  // a game with it (LMU): the Vision card
             add({MenuItem::HeadVision, MenuItem::EyeOff});
     }
@@ -1211,7 +1213,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     if (section == MenuItem::HeadDlss && menu.launch.ownDlss && fsr_runs(menu)) {
         if (menu.values.dlss.on && menu.values.dlss.textureSharpening != 0 && !menu.launch.sharpeningReady)
             notes.push_back(lang::tr(L"Texture sharpening was off at launch: it starts at the next launch"));
-        notes.push_back(lang::tr(L"Each change rebuilds FSR: a short stutter (not texture sharpening)"));
+        notes.push_back(lang::tr(menu.launch.noTextureSharpening  // (no such row to except)
+                                     ? I18N(L"Each change rebuilds FSR: a short stutter")
+                                     : I18N(L"Each change rebuilds FSR: a short stutter (not texture sharpening)")));
         return notes;
     }
     if (section == MenuItem::HeadDlss && menu.launch.ownDlss) {
@@ -1221,7 +1225,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
                                          : I18N(L"Periphery K: steadier; F is cheaper and suits eye tracking")));
         if (menu.values.dlss.on && menu.values.dlss.textureSharpening != 0 && !menu.launch.sharpeningReady)
             notes.push_back(lang::tr(L"Texture sharpening was off at launch: it starts at the next launch"));
-        notes.push_back(lang::tr(L"Each change rebuilds DLSS: a short stutter (not texture sharpening)"));
+        notes.push_back(lang::tr(menu.launch.noTextureSharpening
+                                     ? I18N(L"Each change rebuilds DLSS: a short stutter")
+                                     : I18N(L"Each change rebuilds DLSS: a short stutter (not texture sharpening)")));
         return notes;
     }
     if (section == MenuItem::HeadNr) {

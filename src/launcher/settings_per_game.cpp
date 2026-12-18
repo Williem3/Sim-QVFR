@@ -1,8 +1,10 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cwchar>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -101,9 +103,9 @@ std::vector<ProfileKey> first_game_copy(std::vector<ProfileKey> keys, const std:
                 }
             if (!found) keys.push_back({L"dlss", L"on", L"0"});
         }
-        // Such a game with Sim-QVFR's frame generation too (Assetto Corsa) starts with that off as well. LMU's and ACE's
-        // first copies keep the settings in use, as before.
-        if (all[i]->features.upscalerService && all[i]->features.frameGen) {
+        // A game with Sim-QVFR's frame generation starts with it off too, never another game's choice (LMU's and
+        // ACE's copies exist since 2.0; a 1.2 ini had no frame generation to carry over).
+        if (all[i]->features.frameGen) {
             bool found = false;
             for (ProfileKey& k : keys)
                 if (_wcsicmp(k.section.c_str(), L"experiment") == 0 && _wcsicmp(k.key.c_str(), L"framegen") == 0) {
@@ -128,24 +130,84 @@ struct NewSwitches {
 };
 constexpr NewSwitches kNewSwitches[] = {{L"ac", L"switches_reset_ac"}};
 
+// The resets' lines this process hasn't said yet (run() says them in launch.txt).
+std::vector<std::wstring>& new_switches_lines() {
+    static std::vector<std::wstring> lines;
+    return lines;
+}
+
 }  // namespace
 
-int reset_new_switches(const std::wstring& ini) {
-    int reset = 0;
+bool new_switches_due(const std::wstring& ini) {
+    return std::any_of(std::begin(kNewSwitches), std::end(kNewSwitches),
+                       [&](const NewSwitches& n) { return ini_value(ini, L"launcher", n.marker) != L"1"; });
+}
+
+SwitchesReset reset_new_switches(const std::wstring& ini) {
+    SwitchesReset out;
+    if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) return out;
+    static constexpr const wchar_t* kSwitches[][2] = {{L"dlss", L"on"}, {L"experiment", L"framegen"}};
     for (const NewSwitches& n : kNewSwitches) {
         if (ini_value(ini, L"launcher", n.marker) == L"1") continue;
+        std::string id;
+        for (const wchar_t* c = n.game; *c; ++c) id += static_cast<char>(*c);
+        const games::GameInfo* game = games::game_by_id(id.c_str());
+        const std::wstring name = game ? std::wstring(game->name) : std::wstring(n.game),
+                           head = L"settings upgrade: " + name +
+                                  L"'s DLSS and frame generation, once (another game's "
+                                  L"choice its settings may hold from before they were its own): ";
+        // Its copy, and the ini while it is the game in use (another game's switches in the ini are that game's).
+        struct File {
+            std::wstring path, label;
+        };
+        std::vector<File> files;
         const std::wstring copy = game_settings_file(ini, n.game);
-        std::vector<std::wstring> files;
-        if (GetFileAttributesW(copy.c_str()) != INVALID_FILE_ATTRIBUTES) files.push_back(copy);
-        if (_wcsicmp(launcher_game_id(ini.c_str()).c_str(), n.game) == 0) files.push_back(ini);
-        for (const std::wstring& f : files) {
-            WritePrivateProfileStringW(L"dlss", L"on", L"0", f.c_str());
-            WritePrivateProfileStringW(L"experiment", L"framegen", L"0", f.c_str());
+        if (GetFileAttributesW(copy.c_str()) != INVALID_FILE_ATTRIBUTES)
+            files.push_back({copy, L"its copy " + std::filesystem::path(copy).filename().wstring()});
+        if (_wcsicmp(launcher_game_id(ini.c_str()).c_str(), n.game) == 0)
+            files.push_back({ini, L"sim-qvfr.ini (" + name + L" the game in use)"});
+        bool ok = true;
+        int changed = 0;
+        for (const File& f : files) {
+            std::wstring what;
+            bool fileOk = true;
+            for (const auto& sw : kSwitches) {
+                const std::wstring was = ini_value(f.path, sw[0], sw[1]);
+                if (was == kIniAbsent || _wtoi(was.c_str()) == 0) continue;  // (absent: off by default)
+                const bool written = WritePrivateProfileStringW(sw[0], sw[1], L"0", f.path.c_str()) != 0 &&
+                                     ini_value(f.path, sw[0], sw[1]) == L"0";
+                fileOk &= written;
+                what += (what.empty() ? L"" : L", ") + std::wstring(L"[") + sw[0] + L"] " + sw[1] + L" " + was +
+                        (written ? L" -> 0" : L" -> 0 FAILED");
+            }
+            if (what.empty()) continue;
+            ++changed;
+            ok &= fileOk;
+            out.lines.push_back(head + f.label + L": " + what +
+                                (fileOk ? L""
+                                        : L" (the file read-only or locked: not marked done, tried again at the "
+                                          L"next start)"));
         }
-        WritePrivateProfileStringW(L"launcher", n.marker, L"1", ini.c_str());
-        ++reset;
+        if (ok && WritePrivateProfileStringW(L"launcher", n.marker, L"1", ini.c_str()) != 0) {
+            ++out.games;
+            out.lines.push_back(head +
+                                (changed ? L"done" : L"nothing on to turn off (its copy and the ini as they were)") +
+                                L"; [launcher] " + n.marker + L"=1 written: the player's own choice from now on kept");
+        } else if (ok) {
+            out.lines.push_back(head + L"[launcher] " + n.marker +
+                                L"=1 couldn't be written (sim-qvfr.ini read-only or locked): tried again at the next "
+                                L"start; " +
+                                name + L"'s mod leaves both off until then");
+        }
     }
-    return reset;
+    for (const std::wstring& line : out.lines) new_switches_lines().push_back(line);
+    return out;
+}
+
+std::vector<std::wstring> take_new_switches_lines() {
+    std::vector<std::wstring> lines;
+    lines.swap(new_switches_lines());
+    return lines;
 }
 
 bool store_game_settings(const std::wstring& ini, const std::wstring& gameId) {
