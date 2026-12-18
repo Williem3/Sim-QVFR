@@ -259,7 +259,18 @@ pass and switches them in. What each side does:
   copy or dispatch; an `ExecuteIndirect` not doubled; other buffers; 255 calls. `[experiment]
   ace_multiview_ei_batch=0` copies each call alone (one dispatch and its barriers each, as before). Lines: `a run of
   batched ExecuteIndirects opened: ...` (the first two), and each second `ExecuteIndirect copies: last second N
-  doubled, B batch(es), D dispatch(es) and K barrier(s) of ours (...); runs ended by ...` (by reason). **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
+  doubled, B batch(es), D dispatch(es) and K barrier(s) of ours (...); runs ended by ...` (by reason). **Focus
+  culling** (an experiment, off by default; 2026-12-18, stage 1: compute only, nothing draws from it yet):
+  `[experiment] ace_multiview_focus_cull=1` finds a game's GPU instance culling by its compute shader's reflection
+  (a cbuffer with `viewProjectionTransform`, `mainViewProjectionTransform`, `dualFrustumCull`; UAVs `instanceOutputs`,
+  `perActorLodInstanceCount`, `stats`; its finalize by an SRV `perActorLodInstanceCount` and a UAV `outputCommands`
+  with `instanceCount`) and runs each dispatch again in the game's list into buffers of the core's, a dual-frustum
+  dispatch's frustums remapped to the focus boxes (`ace_multiview_focus_cull_margin_percent`, 115); the game's
+  barriers and copies on its culling buffers are recorded on the core's too. A shader that reads `hiZTexture` in a
+  dual-frustum dispatch turns it off. `ace_multiview_focus_cull_proof=1` keeps the game's frustums (the core's commands
+  must equal the game's), `=2` checks the core's never hold more instances. Lines: `focus cull: pipeline P is an
+  instance culling (...)`, `... is the culling's finalize (...)`, `focus cull proof identity|focus: ... -> PASS|CHECK`,
+  each second `focus cull on: last second ...`, and `focus cull: OFF for the session (why)`. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
   into the room targets or none (the game's pipelines draw every eye): a depth prepass is never tested `EQUAL` by the
   other set. The mode is decided at each `xrEndFrame` for the lists reset from then on: on after 30 frames in a row in
   which every stereo draw could be doubled and no stereo twin was pending; off at once when one couldn't (a twin not

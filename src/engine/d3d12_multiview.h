@@ -136,6 +136,13 @@ struct Options {
     // off, one dispatch and its barriers before each (as before).
     bool eiBatch = true;
     uint32_t gpuProfileStartS = 60, gpuProfilePhaseS = 20, gpuProfileCycles = 2;
+    // Focus culling ([experiment] ace_multiview_focus_cull, 0 off by default; d3d12_focus_cull_logic.h): 1, the game's
+    // GPU instance culling found by its shader's reflection is run again after each of its dispatches with its
+    // frustums remapped to the focus boxes (a margin wider: ace_multiview_focus_cull_margin_percent, 115), into
+    // buffers of ours (compute only: the draws don't read them yet). ace_multiview_focus_cull_proof: 1 the frustums
+    // left as the game's (our commands must equal the game's byte for byte), 2 a check that ours never hold more
+    // instances; each a sampled readback with its line.
+    uint32_t focusCull = 0, focusCullProof = 0, focusCullMarginPercent = 115;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -399,6 +406,28 @@ EiCounts ei_counts();
 // Batched argument copies (Options::eiBatch) for the ExecuteIndirects recorded from now on; cuts false (the tests'
 // control): a run never ends at a write to its buffers.
 void set_ei_batch(bool on, bool cuts = true);
+// Focus culling (Options::focusCull) for the lists recorded from now on, and the tests' controls: the n-th mirrored
+// barrier (counted from this call, 0 the first; -1 none) left out, the template copies into the commands buffers not
+// mirrored, only the first `constants` of the game's constants given to ours (the rest 0; 0: all), a margin of ours,
+// a readback at every finalize.
+struct FocusCullTest {
+    int skipBarrier = -1;
+    bool skipCommandCopies = false;
+    uint32_t constants = 0;
+    float margin = 0;  // 0: the option's
+    bool sampleEach = false;
+};
+void set_focus_cull(uint32_t mode, uint32_t proof, const FocusCullTest& test = {});
+// What it did so far, and the last sample read (the tests read the samples pending now, after the GPU is idle).
+struct FocusCullCounts {
+    uint64_t cullPipes = 0, finalizePipes = 0, dispatches = 0, dual = 0, finalizes = 0, barriers = 0, copies = 0,
+             skipped = 0, samples = 0, proofPass = 0, proofCheck = 0;
+    bool off = false;
+    uint32_t commands = 0, equal = 0, greater = 0, culled = 0;
+    uint64_t gameInstances = 0, ourInstances = 0;
+    std::vector<uint32_t> gameCounts, ourCounts;  // each command's instanceCount, the last sample's
+};
+FocusCullCounts focus_cull_counts(bool readNow = false);
 // Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room
 // slices stay, the game's views addressing slice 0).
 void fail_safe(const char* why);

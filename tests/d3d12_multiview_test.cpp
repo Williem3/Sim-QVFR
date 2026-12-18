@@ -29,6 +29,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include "engine/d3d12_focus_cull_logic.h"
 #include "engine/d3d12_gpu_profile.h"
 #include "engine/d3d12_multiview.h"
 #include "engine/dxil_rewrite.h"
@@ -54,6 +55,16 @@ int log_count(const char* needle) {
     int n = 0;
     for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++n;
     return n;
+}
+// The last line of the log that holds `needle` (empty: none), shown under a gate line.
+std::string log_last(const char* needle) {
+    std::ifstream f(simqvfr::log_file(), std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const size_t at = text.rfind(needle);
+    if (at == std::string::npos) return {};
+    const size_t from = text.rfind('\n', at), to = text.find('\n', at);
+    const size_t start = from == std::string::npos ? 0 : from + 1;
+    return text.substr(start, (to == std::string::npos ? text.size() : to) - start);
 }
 
 // ---- pure parts ----
@@ -4476,6 +4487,392 @@ RWByteAddressBuffer count : register(u1);
             check(ctrlEi.first == 1, "gpu profile control: without P4 the ExecuteIndirect is doubled");
         }
         mv::frame_from(g, 1.0, 0);  // (the frame that drew them ends: the next one starts whole)
+        // Focus culling, stage 1 (compute only): an ACE-shaped visibility list. Its culling shader (the names ACE's
+        // reflection holds: visibilityGlobals at 54 root constants, instanceOutputs, perActorLodInstanceCount, stats)
+        // keeps an entry in either frustum (or one of the last carProximityCount); a dual-frustum dispatch for the eyes
+        // (entries 0-3: inside both focus boxes, straddling the left one's edge, in the eye outside both boxes, out of
+        // the eye but kept by car proximity) and a single one (entries 4-7, a "shadow" view); the finalize writes
+        // instanceCount = count x 2 into 32-byte commands copied each frame from an upload template, as ACE's.
+        {
+            constexpr char kCullCs[] = R"(
+cbuffer visibilityGlobals : register(b0) {
+    column_major float4x4 viewProjectionTransform;
+    float3 cameraPosition; float lodDistanceScale;
+    uint2 outputInstancesBufferAddress; uint tupleBase; uint statsSlot;
+    uint ignoreNearPlaneCulling; float additionalFrustumExtent; uint2 hiZBufferSize;
+    column_major float4x4 mainViewProjectionTransform;
+    float3 negatedCameraLocation; uint receiverBoundsEnable;
+    float currentTimeSec; uint dualFrustumCull; float receiverBoundsMargin; uint receiverBoundsSlot;
+    uint carProximityCount; float hiZScreenMarginPixels;
+};
+struct InstanceVisibilityEntry { float3 meshBoundsMin; float ditheredLodOut; float3 meshBoundsMax; float lodOut; };
+StructuredBuffer<InstanceVisibilityEntry> visibilityEntries : register(t0);
+RWByteAddressBuffer instanceOutputs : register(u0);
+RWStructuredBuffer<uint> perActorLodInstanceCount : register(u1);
+RWStructuredBuffer<uint> stats : register(u2);
+bool inside(float4x4 m, float3 lo, float3 hi) {
+    bool l = true, r = true, b = true, t = true, behind = true;
+    for (uint c = 0; c < 8; ++c) {
+        float3 p = float3((c & 1) ? hi.x : lo.x, (c & 2) ? hi.y : lo.y, (c & 4) ? hi.z : lo.z);
+        float4 q = mul(m, float4(p, 1));
+        l = l && q.x < -q.w; r = r && q.x > q.w; b = b && q.y < -q.w; t = t && q.y > q.w; behind = behind && q.w <= 0;
+    }
+    return !(l || r || b || t || behind);
+}
+[numthreads(4, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    uint i = tupleBase + id.x;
+    InstanceVisibilityEntry e = visibilityEntries[i];
+    bool keep = id.x >= 4 - min(carProximityCount, 4u);
+    keep = keep || inside(viewProjectionTransform, e.meshBoundsMin, e.meshBoundsMax);
+    keep = keep || (dualFrustumCull != 0 && inside(mainViewProjectionTransform, e.meshBoundsMin, e.meshBoundsMax));
+    if (hiZScreenMarginPixels > 1e30 || lodDistanceScale > 1e30) keep = false;
+    if (!keep) return;
+    uint k;
+    InterlockedAdd(perActorLodInstanceCount[i], 1, k);
+    instanceOutputs.Store2((i * 4 + k) * 8, asuint((e.meshBoundsMin.xy + e.meshBoundsMax.xy) * 0.5));
+    InterlockedAdd(stats[statsSlot], 1);
+})";
+            constexpr char kFinalizeCs[] = R"(
+struct InstanceVisibilityEntry { float3 meshBoundsMin; float ditheredLodOut; float3 meshBoundsMax; float lodOut; };
+StructuredBuffer<InstanceVisibilityEntry> visibilityEntries : register(t0);
+StructuredBuffer<uint> perActorLodInstanceCount : register(t1);
+StructuredBuffer<uint> commandRemap : register(t2);
+struct IndirectDrawIndexed { uint indexCountPerInstance; uint instanceCount; uint startIndexLocation;
+                             int baseVertexLocation; uint startInstanceLocation; };
+struct IndirectObjectDrawIndexed { uint2 objectDataAddress; IndirectDrawIndexed args; uint __padCommand; };
+RWStructuredBuffer<IndirectObjectDrawIndexed> outputCommands : register(u0);
+[numthreads(8, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    uint c = id.x;
+    outputCommands[c].args.instanceCount = perActorLodInstanceCount[commandRemap[c]] * 2 +
+                                           (visibilityEntries[0].lodOut > 1e30 ? 1 : 0);
+})";
+            const auto cullCs = dxil::compile_hlsl(kCullCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+            const auto finCs = dxil::compile_hlsl(kFinalizeCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+            const std::string cullIr = dxil::disassemble(cullCs.data(), cullCs.size());
+            const mv::cull::CullShape shape = mv::cull::cull_shape(cullIr);
+            const mv::cull::FinalizeShape fshape =
+                mv::cull::finalize_shape(dxil::disassemble(finCs.data(), finCs.size()));
+            const mv::cull::CullShape noShape = mv::cull::cull_shape(dxil::disassemble(finCs.data(), finCs.size()));
+            const bool shapes = shape.found && !shape.hiZ && shape.cbBytes == 216 && shape.viewProj == 0 &&
+                                shape.mainViewProj == 112 && shape.dual == 196 && shape.instances.reg == 0 &&
+                                shape.counts.reg == 1 && shape.stats.reg == 2 && fshape.found && fshape.stride == 32 &&
+                                fshape.instanceCount == 12 && fshape.counts.reg == 1 && !noShape.found;
+            std::printf(
+                "d3d12 multiview gate FC1 shapes: cull found=%d cb=%u B frustums +%d/+%d dual +%d u%u/u%u/u%u; "
+                "finalize "
+                "found=%d stride=%u instanceCount +%d; the finalize as a culling found=%d -> %s\n",
+                shape.found, shape.cbBytes, shape.viewProj, shape.mainViewProj, shape.dual, shape.instances.reg,
+                shape.counts.reg, shape.stats.reg, fshape.found, fshape.stride, fshape.instanceCount, noShape.found,
+                shapes ? "PASS" : "CHECK (the reflection's names or offsets)");
+            check(shapes, "focus cull: the culling and finalize shaders found by their reflection, offsets from it");
+            // The remap's maths: a box at (0.25, -0.25) half 0.5: its corners map to clip -+w (margin 1).
+            {
+                uint32_t m[16] = {};
+                const float one = 1.0f;
+                for (int k = 0; k < 4; ++k) std::memcpy(&m[5 * k], &one, 4);  // identity
+                const float rmp[4] = {2.0f, 2.0f, -0.5f, 0.5f};
+                mv::cull::remap_matrix(m, rmp, 1.0f);
+                float v[16];
+                std::memcpy(v, m, sizeof(v));
+                // clip(x=0.75, y=0.25, w=1) = (2*0.75 - 0.5, 2*0.25 + 0.5) = (1, 1): the box's corner
+                const float cx = v[0] * 0.75f + v[4] * 0.25f + v[12], cy = v[1] * 0.75f + v[5] * 0.25f + v[13];
+                const bool maths = close_to(cx, 1.0, 1e-6) && close_to(cy, 1.0, 1e-6);
+                std::printf("d3d12 multiview gate FC1 remap: corner -> %.3f,%.3f -> %s\n", cx, cy,
+                            maths ? "PASS" : "CHECK (the box's corner isn't at the clip edge)");
+                check(maths, "focus cull: a frustum remapped to a box puts its corner on the clip edge");
+            }
+
+            // The game's objects: root signatures, pipelines (made with focus culling on: their reflection read),
+            // a shader-visible heap big enough for our tail.
+            mv::set_focus_cull(1, 1, {-1, false, 0, 0, true});
+            auto table = [](D3D12_DESCRIPTOR_RANGE& range, D3D12_DESCRIPTOR_RANGE_TYPE t, UINT reg) {
+                range = {t, 1, reg, 0, 0};
+                D3D12_ROOT_PARAMETER p{};
+                p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                p.DescriptorTable = {1, &range};
+                return p;
+            };
+            D3D12_DESCRIPTOR_RANGE cr[4], fr[4];
+            D3D12_ROOT_PARAMETER cp[5] = {};
+            cp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            cp[0].Constants = {0, 0, 54};
+            cp[1] = table(cr[0], D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0);
+            cp[2] = table(cr[1], D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0);
+            cp[3] = table(cr[2], D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1);
+            cp[4] = table(cr[3], D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2);
+            D3D12_ROOT_PARAMETER fp[4] = {
+                table(fr[0], D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), table(fr[1], D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1),
+                table(fr[2], D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2), table(fr[3], D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0)};
+            const std::vector<uint8_t> cullBlob = serialize({5, cp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE}),
+                                       finBlob = serialize({4, fp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+            ComPtr<ID3D12RootSignature> cullRoot, finRoot;
+            r.device->CreateRootSignature(0, cullBlob.data(), cullBlob.size(), IID_PPV_ARGS(&cullRoot));
+            r.device->CreateRootSignature(0, finBlob.data(), finBlob.size(), IID_PPV_ARGS(&finRoot));
+            const mv::FocusCullCounts c0 = mv::focus_cull_counts();
+            D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+            cd.pRootSignature = cullRoot.Get();
+            cd.CS = {cullCs.data(), cullCs.size()};
+            ComPtr<ID3D12PipelineState> cullPso, finPso;
+            r.device->CreateComputePipelineState(&cd, IID_PPV_ARGS(&cullPso));
+            cd.pRootSignature = finRoot.Get();
+            cd.CS = {finCs.data(), finCs.size()};
+            r.device->CreateComputePipelineState(&cd, IID_PPV_ARGS(&finPso));
+            const auto cullBy = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while ((mv::focus_cull_counts().cullPipes == c0.cullPipes ||
+                    mv::focus_cull_counts().finalizePipes == c0.finalizePipes) &&
+                   std::chrono::steady_clock::now() < cullBy)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            mv::set_stages(mv::kStagePost, true);  // (the heap's tail of ours: made with the post stage on)
+            ComPtr<ID3D12DescriptorHeap> heap;
+            D3D12_DESCRIPTOR_HEAP_DESC vhd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 65536,
+                                           D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+            r.device->CreateDescriptorHeap(&vhd, IID_PPV_ARGS(&heap));
+            mv::set_stages(0, true);
+            const UINT step = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            auto cpuAt = [&](UINT i) {
+                return D3D12_CPU_DESCRIPTOR_HANDLE{heap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(i) * step};
+            };
+            auto gpuAt = [&](UINT i) {
+                return D3D12_GPU_DESCRIPTOR_HANDLE{heap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(i) * step};
+            };
+            // The game's buffers: entries and the templates (upload), instances, counts, commands, stats (default).
+            struct Entry {
+                float lo[3], lod0, hi[3], lod1;
+            };
+            const Entry entries[8] = {
+                {{-0.1f, -0.1f, 0.4f}, 0, {0.1f, 0.1f, 0.6f}, 0},    // A: inside both focus boxes
+                {{-0.7f, -0.1f, 0.4f}, 0, {-0.4f, 0.1f, 0.6f}, 0},   // B: across the left box's edge
+                {{-0.95f, 0.8f, 0.4f}, 0, {-0.85f, 0.9f, 0.6f}, 0},  // C: in the eye, outside both boxes
+                {{1.5f, 1.5f, 0.4f}, 0, {1.6f, 1.6f, 0.6f}, 0},      // D: out of the eye (car proximity keeps it)
+                {{-0.9f, -0.9f, 0.4f}, 0, {0.9f, 0.9f, 0.6f}, 0},    // 4-7: the single-frustum dispatch's
+                {{0.2f, 0.2f, 0.4f}, 0, {0.3f, 0.3f, 0.6f}, 0},     {{-0.3f, 0.6f, 0.4f}, 0, {-0.2f, 0.7f, 0.6f}, 0},
+                {{0.6f, -0.3f, 0.4f}, 0, {0.7f, -0.2f, 0.6f}, 0}};
+            auto buffer = [&](const D3D12_HEAP_PROPERTIES& hp, UINT64 bytes, D3D12_RESOURCE_STATES st, bool uav) {
+                D3D12_RESOURCE_DESC d = bd;
+                d.Width = bytes;
+                d.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+                ComPtr<ID3D12Resource> out;
+                r.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&out));
+                return out;
+            };
+            ComPtr<ID3D12Resource> entryBuf = buffer(up, sizeof(entries), D3D12_RESOURCE_STATE_GENERIC_READ, false),
+                                   remapBuf = buffer(up, 32, D3D12_RESOURCE_STATE_GENERIC_READ, false),
+                                   templates = buffer(up, 512, D3D12_RESOURCE_STATE_GENERIC_READ, false),
+                                   instances = buffer(def, 1024, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true),
+                                   countsBuf = buffer(def, 256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true),
+                                   commands = buffer(def, 256, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true),
+                                   statsBuf = buffer(def, 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+            {
+                void* q = nullptr;
+                entryBuf->Map(0, nullptr, &q);
+                std::memcpy(q, entries, sizeof(entries));
+                entryBuf->Unmap(0, nullptr);
+                remapBuf->Map(0, nullptr, &q);
+                for (uint32_t i = 0; i < 8; ++i) static_cast<uint32_t*>(q)[i] = i;
+                remapBuf->Unmap(0, nullptr);
+            }
+            uint32_t templateSerial = 0;
+            auto fill_templates = [&]() {  // counts 0 (bytes 0-31), commands at 256 (a serial in their pad)
+                void* q = nullptr;
+                templates->Map(0, nullptr, &q);
+                auto* t = static_cast<uint8_t*>(q);
+                std::memset(t, 0, 512);
+                ++templateSerial;
+                for (uint32_t c = 0; c < 8; ++c) {
+                    const uint64_t va = instances->GetGPUVirtualAddress() + c * 32;
+                    const uint32_t args[5] = {6, 0, 0, 0, 0};
+                    std::memcpy(t + 256 + c * 32, &va, 8);
+                    std::memcpy(t + 256 + c * 32 + 8, args, 20);
+                    std::memcpy(t + 256 + c * 32 + 28, &templateSerial, 4);
+                }
+                templates->Unmap(0, nullptr);
+            };
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+                sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sv.Buffer = {0, 8, 32, D3D12_BUFFER_SRV_FLAG_NONE};
+                r.device->CreateShaderResourceView(entryBuf.Get(), &sv, cpuAt(0));
+                sv.Buffer = {0, 8, 4, D3D12_BUFFER_SRV_FLAG_NONE};
+                r.device->CreateShaderResourceView(countsBuf.Get(), &sv, cpuAt(4));
+                r.device->CreateShaderResourceView(remapBuf.Get(), &sv, cpuAt(5));
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+                uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                uv.Format = DXGI_FORMAT_R32_TYPELESS;
+                uv.Buffer.NumElements = 1024 / 4;
+                uv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                r.device->CreateUnorderedAccessView(instances.Get(), nullptr, &uv, cpuAt(1));
+                uv.Format = DXGI_FORMAT_UNKNOWN;
+                uv.Buffer = {0, 8, 4, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+                r.device->CreateUnorderedAccessView(countsBuf.Get(), nullptr, &uv, cpuAt(2));
+                uv.Buffer = {0, 16, 4, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+                r.device->CreateUnorderedAccessView(statsBuf.Get(), nullptr, &uv, cpuAt(3));
+                uv.Buffer = {0, 8, 32, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+                r.device->CreateUnorderedAccessView(commands.Get(), nullptr, &uv, cpuAt(6));
+            }
+            // ACE's visibility list, one frame of it.
+            auto visibility = [&]() {
+                fill_templates();
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), nullptr);
+                auto move = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+                    r.list->ResourceBarrier(1, &b);
+                };
+                move(countsBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                r.list->CopyBufferRegion(countsBuf.Get(), 0, templates.Get(), 0, 32);
+                move(countsBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                move(commands.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                r.list->CopyBufferRegion(commands.Get(), 0, templates.Get(), 256, 256);
+                move(commands.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                move(instances.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+                r.list->SetDescriptorHeaps(1, heaps);
+                r.list->SetComputeRootSignature(cullRoot.Get());
+                r.list->SetPipelineState(cullPso.Get());
+                for (UINT t = 0; t < 4; ++t) r.list->SetComputeRootDescriptorTable(t + 1, gpuAt(t));
+                uint32_t k[54] = {};
+                const float one = 1.0f;
+                for (int i = 0; i < 4; ++i) {
+                    std::memcpy(&k[5 * i], &one, 4);       // viewProjectionTransform: identity (the left eye)
+                    std::memcpy(&k[28 + 5 * i], &one, 4);  // mainViewProjectionTransform (the right eye)
+                }
+                k[22] = 0;  // tupleBase
+                k[23] = 1;  // statsSlot
+                k[49] = 1;  // dualFrustumCull
+                k[52] = 1;  // carProximityCount
+                r.list->SetComputeRoot32BitConstants(0, 54, k, 0);
+                r.list->Dispatch(1, 1, 1);
+                k[22] = 4, k[23] = 2, k[49] = 0, k[52] = 0;  // the single-frustum view: entries 4-7
+                r.list->SetComputeRoot32BitConstants(0, 54, k, 0);
+                r.list->Dispatch(1, 1, 1);
+                D3D12_RESOURCE_BARRIER ub{};
+                ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                ub.UAV.pResource = countsBuf.Get();
+                r.list->ResourceBarrier(1, &ub);
+                move(countsBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                r.list->SetComputeRootSignature(finRoot.Get());
+                r.list->SetPipelineState(finPso.Get());
+                r.list->SetComputeRootDescriptorTable(0, gpuAt(0));
+                r.list->SetComputeRootDescriptorTable(1, gpuAt(4));
+                r.list->SetComputeRootDescriptorTable(2, gpuAt(5));
+                r.list->SetComputeRootDescriptorTable(3, gpuAt(6));
+                r.list->Dispatch(1, 1, 1);
+                move(commands.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                move(instances.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                move(countsBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+                mv::frame_from(g, 1.0, 0);
+            };
+            struct Seen {
+                mv::FocusCullCounts c;
+                int errors;
+            };
+            auto run = [&](uint32_t proof, const mv::FocusCullTest& t, int frames, const char* what) {
+                mv::set_focus_cull(1, proof, t);
+                for (int f = 0; f < frames; ++f) visibility();
+                return Seen{mv::focus_cull_counts(true), errors(what)};
+            };
+            errors("before focus cull");
+            const mv::FocusCullTest plain{-1, false, 0, 0, true};
+            // Two frames to learn the buffers (ours made at the game's barriers), then the identity proof.
+            const Seen learn = run(1, plain, 2, "focus cull: learning its buffers");
+            const uint64_t pass0 = learn.c.proofPass, check0 = learn.c.proofCheck;
+            const Seen ident = run(1, plain, 3, "focus cull: proof 1");
+            const bool identOk = ident.c.proofPass > pass0 && ident.c.proofCheck == check0 && ident.c.commands == 8 &&
+                                 ident.c.equal == 8 && ident.c.dual > learn.c.dual && ident.c.finalizes > 0 &&
+                                 ident.c.barriers > 0 && ident.c.copies > 0 && ident.errors == 0 && !ident.c.off;
+            std::printf(
+                "d3d12 multiview gate FC1 identity: commands=%u equal=%u proofs pass=%llu check=%llu dual=%llu "
+                "finalizes=%llu barriers=%llu copies=%llu skipped=%llu errors=%d -> %s\n",
+                ident.c.commands, ident.c.equal, static_cast<unsigned long long>(ident.c.proofPass - pass0),
+                static_cast<unsigned long long>(ident.c.proofCheck - check0),
+                static_cast<unsigned long long>(ident.c.dual), static_cast<unsigned long long>(ident.c.finalizes),
+                static_cast<unsigned long long>(ident.c.barriers), static_cast<unsigned long long>(ident.c.copies),
+                static_cast<unsigned long long>(ident.c.skipped), ident.errors,
+                identOk ? "PASS" : "CHECK (with the game's frustums our commands differ, or the debug layer)");
+            check(identOk, "focus cull: with the game's frustums our culled commands equal the game's byte for byte");
+            // The focus boxes (margin 1.15): A and B as the game's, C 0, D (car proximity) as the game's, 4-7 too.
+            const Seen focusRun = run(2, plain, 2, "focus cull: proof 2");
+            auto counts_text = [](const mv::FocusCullCounts& c) {
+                std::string t;
+                for (size_t i = 0; i < c.ourCounts.size(); ++i)
+                    t += (i ? " " : "") + std::to_string(c.ourCounts[i]) + "/" + std::to_string(c.gameCounts[i]);
+                return t;
+            };
+            auto at = [](const std::vector<uint32_t>& v, size_t i) { return i < v.size() ? v[i] : 0xFFFFFFFFu; };
+            const bool focusOk =
+                focusRun.c.commands == 8 && focusRun.c.greater == 0 && at(focusRun.c.gameCounts, 2) == 2 &&
+                at(focusRun.c.ourCounts, 2) == 0 && at(focusRun.c.ourCounts, 0) == 2 &&
+                at(focusRun.c.ourCounts, 1) == at(focusRun.c.gameCounts, 1) && at(focusRun.c.gameCounts, 1) == 2 &&
+                at(focusRun.c.ourCounts, 3) == 2 && at(focusRun.c.ourCounts, 4) == 2 && focusRun.errors == 0;
+            std::printf(
+                "d3d12 multiview gate FC1 focus: instanceCount ours/game %s; outside the box %u -> 0, straddling %u "
+                "(game %u), greater=%u errors=%d -> %s\n",
+                counts_text(focusRun.c).c_str(), at(focusRun.c.gameCounts, 2), at(focusRun.c.ourCounts, 1),
+                at(focusRun.c.gameCounts, 1), focusRun.c.greater, focusRun.errors,
+                focusOk ? "PASS" : "CHECK (an object outside the box kept, or the straddler lost)");
+            check(focusOk,
+                  "focus cull: an object outside the focus boxes culled, a straddler kept at the game's count");
+            // No picture change: the eyes and the focus views as without focus culling.
+            mv::set_focus_cull(0, 0);
+            visibility();
+            record(true);
+            const std::vector<float> off0 = read_slice(r, colour.Get(), 0), off1 = read_slice(r, colour.Get(), 1);
+            mv::set_focus_cull(1, 2, plain);
+            visibility();
+            record(true);
+            const std::vector<float> on0 = read_slice(r, colour.Get(), 0), on1 = read_slice(r, colour.Get(), 1);
+            const bool same = off0 == on0 && off1 == on1 && errors("focus cull: the picture") == 0;
+            std::printf("d3d12 multiview gate FC1 picture: slice 0 same=%d slice 1 same=%d -> %s\n", off0 == on0,
+                        off1 == on1, same ? "PASS" : "CHECK (stage 1 changed a pixel)");
+            check(same, "focus cull stage 1: the eyes and the focus views byte for byte as without it");
+
+            // Controls, each must fail its check.
+            const Seen narrow = run(2, {-1, false, 0, 0.5f, true}, 2, "focus cull control: margin 0.5");
+            const bool narrowFails = at(narrow.c.ourCounts, 1) == 0 && at(narrow.c.gameCounts, 1) == 2;
+            std::printf("d3d12 multiview gate FC1 control margin 0.5: straddling %u (game %u) -> %s\n",
+                        at(narrow.c.ourCounts, 1), at(narrow.c.gameCounts, 1),
+                        narrowFails ? "FAIL as it must" : "CHECK (the straddler survived half a box)");
+            check(narrowFails, "focus cull control: a margin of 0.5 loses the straddling object");
+            run(1, plain, 1, "focus cull: back to proof 1");
+            const Seen noCopy = run(1, {-1, true, 0, 0, true}, 2, "focus cull control: template copy skipped");
+            const bool noCopyFails = noCopy.c.equal < noCopy.c.commands && noCopy.errors == 0;
+            std::printf("d3d12 multiview gate FC1 control template copy skipped: equal=%u of %u -> %s\n",
+                        noCopy.c.equal, noCopy.c.commands,
+                        noCopyFails ? "FAIL as it must" : "CHECK (the commands matched without their template)");
+            check(noCopyFails, "focus cull control: without the template copy our commands differ");
+            const Seen few = run(1, {-1, false, 52, 0, true}, 2, "focus cull control: 52 of 54 constants");
+            const bool fewFails = few.c.equal < few.c.commands && at(few.c.ourCounts, 3) == 0;
+            std::printf("d3d12 multiview gate FC1 control 52 of 54 constants: equal=%u of %u, car proximity %u -> %s\n",
+                        few.c.equal, few.c.commands, at(few.c.ourCounts, 3),
+                        fewFails ? "FAIL as it must" : "CHECK (the last two constants made no difference)");
+            check(fewFails, "focus cull control: only 52 of the 54 constants changes the commands");
+            run(1, plain, 1, "focus cull: back to proof 1");
+            errors("focus cull: before the barrier control");
+            const Seen gap = run(1, {1, false, 0, 0, true}, 1, "focus cull control: a mirrored barrier left out");
+            std::printf("d3d12 multiview gate FC1 control a mirrored barrier left out: debug errors=%d -> %s\n",
+                        gap.errors, gap.errors > 0 ? "FAIL as it must" : "CHECK (the debug layer saw nothing)");
+            check(gap.errors > 0, "focus cull control: one mirrored barrier left out is a debug layer error");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));  // (the per-second line)
+            mv::frame_from(g, 1.0, 0);
+            const bool secondLine = !log_last("d3d12 multiview: focus cull on: last second").empty();
+            check(secondLine, "focus cull: its per-second line is written");
+            for (const char* needle : {"is an instance culling", "is the culling's finalize", "buffer made (",
+                                       "the first dual-frustum", "focus cull proof identity", "focus cull proof focus",
+                                       "not made again (", "d3d12 multiview: focus cull on"})
+                std::printf("     log: %s\n", log_last(needle).c_str());
+            mv::set_focus_cull(0, 0);
+            mv::frame_from(g, 1.0, 0);
+        }
 
         // The arguments written by another list (this one never moves them: COMMON, read by promotion), and a compute
         // root signature set twice with its root UAV bound between: the bindings D3D12 keeps are put back after our

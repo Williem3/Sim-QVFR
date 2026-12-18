@@ -29,6 +29,7 @@
 #include <map>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -37,6 +38,7 @@
 #include <unordered_set>
 
 #include "engine/code_patch.h"
+#include "engine/d3d12_focus_cull_logic.h"
 #include "engine/d3d12_gpu_profile.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/fsr_upscale.h"
@@ -82,6 +84,7 @@ size_t simqvfr_slot_DrawInstanced(void);
 size_t simqvfr_slot_DrawIndexedInstanced(void);
 size_t simqvfr_slot_ExecuteIndirect(void);
 size_t simqvfr_slot_CopyResource(void);
+size_t simqvfr_slot_CopyBufferRegion(void);
 size_t simqvfr_slot_Dispatch(void);
 size_t simqvfr_slot_SetComputeRootSignature(void);
 size_t simqvfr_slot_SetGraphicsRootDescriptorTable(void);
@@ -157,6 +160,8 @@ std::atomic<uint64_t> argBytes{0}, argBarriers{0};
 // and why runs of batched ExecuteIndirects ended (EiCut).
 std::atomic<uint64_t> argDispatches{0}, argBatches{0}, argCuts[kEiCuts] = {};
 bool eiBatchCuts = true;  // (the tests' control: false, a run never ends at a write)
+// Focus culling (Options::focusCull, focusCullProof): the modes the hooks read (set at start, or by the tests).
+std::atomic<uint32_t> focusCullMode{0}, focusCullProofMode{0};
 // All or none (DoublingMode): the mode each list latches at its reset, decided at xrEndFrame; the frame's stereo draws
 // into the room targets (pipelines with a stereo vertex shader), those doubled, the blockers (couldn't be doubled),
 // those of them drawn by the game's pipeline in a doubling list (the eyes mixed), the stereo twins still pending.
@@ -1038,7 +1043,8 @@ enum VramWhat : uint32_t {
     kVramArgRing,
     kVramAa,
     kVramMask,
-    kVramDisplayTail
+    kVramDisplayTail,
+    kVramCull
 };
 constexpr const char* kVramNames[] = {"a room texture's second slice",
                                       "a veil texture",
@@ -1052,7 +1058,8 @@ constexpr const char* kVramNames[] = {"a room texture's second slice",
                                       "the ExecuteIndirect argument ring",
                                       "a focus AA texture",
                                       "a focus screen mask texture",
-                                      "a display tail texture"};
+                                      "a display tail texture",
+                                      "focus culling's buffers"};
 constexpr const char* kVramThen[] = {"the texture made as the game asked (no room, its passes get no focus views)",
                                      "its pass kept single",
                                      "the focus view not handed back",
@@ -1065,7 +1072,8 @@ constexpr const char* kVramThen[] = {"the texture made as the game asked (no roo
                                      "stereo ExecuteIndirects left as the game made them (eyes only)",
                                      "that focus view not anti-aliased",
                                      "the mask's focus views read the eye mask",
-                                     "the display tail not drawn (the final pass kept single)"};
+                                     "the display tail not drawn (the final pass kept single)",
+                                     "focus culling not run (the focus views drawn from the eyes' culling)"};
 
 // The process's local video memory (usage, budget) on `d`'s adapter. False: not known (the guard then allows).
 bool memory_info(ID3D12Device* d, DXGI_QUERY_VIDEO_MEMORY_INFO& local) {
@@ -2694,7 +2702,9 @@ std::atomic<uint32_t> packingChecked{0}, packingFound{0};
 struct PackingWork {
     const void* pso;
     std::vector<uint8_t> cs;
+    bool aa = true, cull = false;  // (the same worker: focus_aa's packing pass, focus culling's shapes)
 };
+void cull_check(const void* pso, uint64_t hash, const std::function<const std::string&()>& ir);  // (focus culling)
 std::mutex packingQueueLock;
 std::condition_variable packingWake;
 std::deque<PackingWork> packingQueue;
@@ -2703,6 +2713,14 @@ std::unordered_map<uint64_t, std::shared_ptr<const PackingPass>> packingCache;  
 void packing_check(const PackingWork& w) {
     uint64_t h = 14695981039346656037ull;
     for (uint8_t b : w.cs) h = (h ^ b) * 1099511628211ull;
+    std::string disassembly;
+    bool disassembled = false;
+    const auto ir_of = [&]() -> const std::string& {
+        if (!disassembled) disassembly = dxil::disassemble(w.cs.data(), w.cs.size()), disassembled = true;
+        return disassembly;
+    };
+    if (w.cull) cull_check(w.pso, h, ir_of);
+    if (!w.aa) return;
     std::shared_ptr<const PackingPass> found;
     bool cached = false;
     {
@@ -2710,7 +2728,7 @@ void packing_check(const PackingWork& w) {
         if (const auto it = packingCache.find(h); it != packingCache.end()) found = it->second, cached = true;
     }
     if (!cached) {
-        const std::string ir = dxil::disassemble(w.cs.data(), w.cs.size());
+        const std::string& ir = ir_of();
         if (ir.find("textureStore") != std::string::npos) {
             auto e = dxil::camera_motion_encoding(ir);
             if (e.found) {
@@ -2737,16 +2755,18 @@ void packing_check(const PackingWork& w) {
     }
     packingChecked.fetch_add(1);
 }
-void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs) {
+void cull_forget(const void* pso);  // (focus culling)
+void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs, bool aa, bool cull) {
     if (!cs.pShaderBytecode || !cs.BytecodeLength) return;
     {
         AcquireSRWLockExclusive(&packingLock);  // (a pipeline made again at an old address: not the old one)
         packingOf.erase(pso);
         ReleaseSRWLockExclusive(&packingLock);
     }
+    cull_forget(pso);
     std::lock_guard<std::mutex> lock(packingQueueLock);
     const auto* b = static_cast<const uint8_t*>(cs.pShaderBytecode);
-    packingQueue.push_back({pso, std::vector<uint8_t>(b, b + cs.BytecodeLength)});
+    packingQueue.push_back({pso, std::vector<uint8_t>(b, b + cs.BytecodeLength), aa, cull});
     if (!packingWorker) {
         packingWorker = true;
         std::thread([] {
@@ -2785,7 +2805,9 @@ struct PackingCapture {
 bool aa_auto();
 void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     if (object && !ownCalls && shader_dump_on()) shader_dump_note("cs", cs.pShaderBytecode, cs.BytecodeLength);
-    if (object && !ownCalls && aa_auto()) packing_queue(object, cs);
+    // (focus culling: every compute pipeline's reflection read on the worker while it is on, ace_multiview_focus_cull=1)
+    const bool cullOn = focusCullMode.load(std::memory_order_relaxed) == 1;
+    if (object && !ownCalls && (aa_auto() || cullOn)) packing_queue(object, cs, aa_auto(), cullOn);
     if (!object || ownCalls || !(opts.stages & kStagePost)) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
     {  // (the logs name a compute pipeline by its CS, however it was made: a stream's or a library's too)
@@ -3144,6 +3166,9 @@ struct ListState {
     // latched at its reset (prof::Phase).
     uint64_t profList = 0, profStats = 0;
     uint8_t profPhase = 0;
+    // Focus culling: the states this list's barriers left the game's culling buffers in (ours mirror them), by its
+    // buffer index; -1: not moved in this list.
+    int32_t cullState[4] = {-1, -1, -1, -1};
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -4095,6 +4120,10 @@ void packing_capture(const ListState& s) {
     if (packingCapture.n < 2) packingCapture.va[packingCapture.n] = va;
     ++packingCapture.n;
 }
+void cull_after_dispatch(List* l, ListState& s, UINT x, UINT y, UINT z);  // (focus culling, below)
+void cull_barriers(List* l, ListState& s, UINT n, const D3D12_RESOURCE_BARRIER* b);
+void cull_copy(List* l, ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* src, UINT64 srcOffset, UINT64 bytes,
+               bool whole);
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     HookClock clock(kHookLists);
     if (ownCalls || passing) return dispatchOriginal(l, x, y, z);
@@ -4126,6 +4155,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
                [&](const PostPlan& plan) { dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]); });
     if (!s.writesKnown) unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (it may write a room unseen)
     hand_back_after(l, s);
+    cull_after_dispatch(l, s, x, y, z);  // (focus culling: the game's culling again into ours)
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
     HookClock clock(kHookLists);
@@ -5286,6 +5316,7 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
     if (a == b) {  // (both rooms: every subresource, slice 1's too)
         copyResourceOriginal(l, dst, src);
         if (a) note_write(&state_of(l), dst, true, nullptr, nullptr, src);
+        if (!a) cull_copy(l, dst, 0, src, 0, 0, true);  // (focus culling: a copy into a culling buffer, into ours too)
         return;
     }
     if (a)
@@ -5570,6 +5601,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
     }
     // The pass's debug target: its slice 1's state follows the game's barriers on it (whole, or subresource 0 mirrored).
     ListState& s = state_of(l);
+    cull_barriers(l, s, n, b);  // (focus culling: the game's barriers on its culling buffers, on ours too)
     if (s.eiBatch.open)  // (a write to the run's buffers that a later ExecuteIndirect reads: a barrier ends the run)
         for (UINT i = 0; i < n; ++i)
             if (ei_batch_cut(b[i], s.eiBatch.args, s.eiBatch.count)) {
@@ -5609,6 +5641,548 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
             (x.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || x.Transition.Subresource == 0))
             s.debugState = x.Transition.StateAfter;
     }
+}
+
+// ---- focus culling (Options::focusCull; d3d12_focus_cull_logic.h) ----
+//
+// The game's GPU instance culling, found by its shader's reflection (cull::cull_shape, cull::finalize_shape), is run
+// again right after each of its dispatches in the game's own list: the same pipeline, root signature and tables, all of
+// the game's constants with the two frustums of a dual-frustum dispatch remapped to the focus boxes, the outputs into
+// buffers of ours (visible instances, counts, stats). Its finalize runs again into our commands. Every barrier and copy
+// the game records on its culling buffers is recorded on ours too, one for one, so ours are always in the game's state.
+// Stage 1: compute only, nothing draws from ours.
+
+enum CullBuf : uint32_t { kCullInstances, kCullCounts, kCullCommands0, kCullCommands1, kCullBufs };
+const char* const kCullBufNames[kCullBufs] = {"visible instances", "counts", "commands", "commands (second)"};
+
+struct CullPipe {
+    bool finalize = false;
+    cull::CullShape cull;
+    cull::FinalizeShape fin;
+};
+struct CullBuffer {
+    std::atomic<ID3D12Resource*> game{nullptr};  // (identity only: the game's, learned at its dispatches)
+    ComPtr<ID3D12Resource> ours;                 // made at the game's first barrier or copy on it after that
+    std::atomic<ID3D12Resource*> oursRaw{nullptr};
+    uint64_t bytes = 0;
+};
+struct CullSample {
+    ComPtr<ID3D12Resource> readback;  // the game's commands, then ours (kCullSampleBytes each)
+    uint64_t frame = 0, bytes = 0;
+    uint32_t stride = 0;
+    int at = -1;
+    bool pending = false, identity = false;
+};
+constexpr uint64_t kCullSampleBytes = 64 * 1024;
+constexpr uint32_t kCullSamples = 4;
+struct FocusCull {
+    SRWLOCK lock = SRWLOCK_INIT;  // pipes, buffers' ours, samples, stats
+    std::unordered_map<const void*, std::shared_ptr<const CullPipe>> pipes;
+    std::unordered_map<uint64_t, std::shared_ptr<const CullPipe>> byHash;  // (null: not one)
+    CullBuffer bufs[kCullBufs];
+    ComPtr<ID3D12Resource> stats;  // ours, always UNORDERED_ACCESS
+    uint64_t statsBytes = 0;
+    std::atomic<bool> off{false};
+    std::atomic<uint64_t> cullPipes{0}, finalizePipes{0}, dispatches{0}, dual{0}, finalizes{0}, barriers{0}, copies{0},
+        skipped{0}, samples{0}, proofPass{0}, proofCheck{0};
+    std::mutex whyLock;
+    std::string lastWhy;  // the last skip's reason (the per-second line)
+    CullSample sample[kCullSamples];
+    uint32_t sampleNext = 0;
+    uint64_t lastSampleTick = 0;
+    cull::Compare last;
+    std::vector<uint32_t> lastGame, lastOurs;
+    FocusCullTest test;
+    std::atomic<int> barrierIndex{0};  // mirrored barriers counted since set_focus_cull (the test's control)
+} fc;
+
+bool cull_on() {
+    return focusCullMode.load(std::memory_order_relaxed) == 1 && !fc.off.load(std::memory_order_relaxed);
+}
+void cull_off(const char* why) {
+    if (fc.off.exchange(true)) return;
+    logf("d3d12 multiview: focus cull: OFF for the session (%s); the focus views draw from the eyes' culling", why);
+}
+void cull_skip(const char* why) {
+    fc.skipped.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(fc.whyLock);
+    if (fc.lastWhy != why) {
+        static std::atomic<int> skipSaid{0};
+        if (skipSaid.fetch_add(1) < 12)
+            logf("d3d12 multiview: focus cull: a culling or finalize dispatch not made again (%s)", why);
+        fc.lastWhy = why;
+    }
+}
+
+std::shared_ptr<const CullPipe> cull_pipe(const void* pso) {
+    AcquireSRWLockShared(&fc.lock);
+    std::shared_ptr<const CullPipe> p;
+    if (const auto it = fc.pipes.find(pso); it != fc.pipes.end()) p = it->second;
+    ReleaseSRWLockShared(&fc.lock);
+    return p;
+}
+void cull_forget(const void* pso) {
+    AcquireSRWLockExclusive(&fc.lock);
+    fc.pipes.erase(pso);
+    ReleaseSRWLockExclusive(&fc.lock);
+}
+// (the worker) a compute pipeline's reflection: the culling, its finalize, or neither.
+void cull_check(const void* pso, uint64_t hash, const std::function<const std::string&()>& ir) {
+    std::shared_ptr<const CullPipe> found;
+    bool cached = false;
+    AcquireSRWLockShared(&fc.lock);
+    if (const auto it = fc.byHash.find(hash); it != fc.byHash.end()) found = it->second, cached = true;
+    ReleaseSRWLockShared(&fc.lock);
+    if (!cached) {
+        const std::string& text = ir();
+        auto p = std::make_shared<CullPipe>();
+        p->cull = cull::cull_shape(text);
+        if (!p->cull.found) {
+            p->fin = cull::finalize_shape(text);
+            p->finalize = p->fin.found;
+        }
+        if (p->cull.found || p->finalize) found = p;
+        AcquireSRWLockExclusive(&fc.lock);
+        fc.byHash[hash] = found;
+        ReleaseSRWLockExclusive(&fc.lock);
+        if (p->cull.found)
+            logf(
+                "d3d12 multiview: focus cull: pipeline %p is an instance culling (visibilityGlobals %u B at b%u "
+                "space%u; "
+                "frustums at +%d and +%d, dualFrustumCull at +%d; instanceOutputs u%u, perActorLodInstanceCount u%u, "
+                "stats u%u)%s",
+                pso, p->cull.cbBytes, p->cull.cb.reg, p->cull.cb.space, p->cull.viewProj, p->cull.mainViewProj,
+                p->cull.dual, p->cull.instances.reg, p->cull.counts.reg, p->cull.stats.reg,
+                p->cull.hiZ ? "; it reads hiZTexture: a dual-frustum dispatch of it turns focus culling off" : "");
+        else if (p->finalize)
+            logf(
+                "d3d12 multiview: focus cull: pipeline %p is the culling's finalize (perActorLodInstanceCount t%u, "
+                "outputCommands u%u: %u B commands, instanceCount at +%d)",
+                pso, p->fin.counts.reg, p->fin.commands.reg, p->fin.stride, p->fin.instanceCount);
+    }
+    if (!found) return;
+    (found->finalize ? fc.finalizePipes : fc.cullPipes).fetch_add(1);
+    AcquireSRWLockExclusive(&fc.lock);
+    fc.pipes[pso] = found;
+    ReleaseSRWLockExclusive(&fc.lock);
+}
+
+int cull_buf_of(ID3D12Resource* r) {
+    if (!r) return -1;
+    for (uint32_t i = 0; i < kCullBufs; ++i)
+        if (fc.bufs[i].game.load(std::memory_order_relaxed) == r) return static_cast<int>(i);
+    return -1;
+}
+// The game's buffer seen at its dispatch: followed from here (a new one in its place: ours let go, made again).
+void cull_learn(uint32_t i, ID3D12Resource* r) {
+    if (fc.bufs[i].game.load(std::memory_order_relaxed) == r) return;
+    AcquireSRWLockExclusive(&fc.lock);
+    CullBuffer& b = fc.bufs[i];
+    if (b.game.load() != r) {
+        bury(std::move(b.ours));
+        b.oursRaw.store(nullptr);
+        b.game.store(r);
+        D3D12_RESOURCE_DESC d{};
+        {
+            Own own;
+            d = r->GetDesc();
+        }
+        b.bytes = d.Width;
+        logf(
+            "d3d12 multiview: focus cull: the game's %s buffer %p (%llu B) followed; ours made at its next barrier or "
+            "copy, in the state the game's is in there",
+            kCullBufNames[i], static_cast<void*>(r), static_cast<unsigned long long>(b.bytes));
+    }
+    ReleaseSRWLockExclusive(&fc.lock);
+}
+// Ours for buffer `i`, made now in `state` (the game's buffer's state at this point of the list). Null: refused.
+ID3D12Resource* cull_make(uint32_t i, D3D12_RESOURCE_STATES state) {
+    if (ID3D12Resource* r = fc.bufs[i].oursRaw.load(std::memory_order_acquire)) return r;
+    AcquireSRWLockExclusive(&fc.lock);
+    CullBuffer& b = fc.bufs[i];
+    ID3D12Resource* made = b.oursRaw.load();
+    if (!made && device && b.bytes) {
+        if (vram_room_for(device.Get(), b.bytes, kVramCull)) {
+            const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                        0,
+                                        b.bytes,
+                                        1,
+                                        1,
+                                        1,
+                                        DXGI_FORMAT_UNKNOWN,
+                                        {1, 0},
+                                        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+            Own own;
+            if (SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr,
+                                                          IID_PPV_ARGS(&b.ours)))) {
+                made = b.ours.Get();
+                b.oursRaw.store(made, std::memory_order_release);
+                logf("d3d12 multiview: focus cull: our %s buffer made (%llu B, state 0x%x as the game's there)",
+                     kCullBufNames[i], static_cast<unsigned long long>(b.bytes), static_cast<unsigned>(state));
+            } else {
+                vramMade[kVramCull].fetch_sub(b.bytes, std::memory_order_relaxed);
+            }
+        }
+        if (!made) {
+            ReleaseSRWLockExclusive(&fc.lock);
+            cull_off("our buffers could not be made");
+            return nullptr;
+        }
+    }
+    ReleaseSRWLockExclusive(&fc.lock);
+    return made;
+}
+
+// The game's barriers on its culling buffers, recorded on ours right after (one for one; ours made at the first).
+void cull_barriers(List* l, ListState& s, UINT n, const D3D12_RESOURCE_BARRIER* b) {
+    if (!cull_on()) return;
+    D3D12_RESOURCE_BARRIER local[8];
+    UINT k = 0;
+    for (UINT i = 0; i < n; ++i) {
+        const D3D12_RESOURCE_BARRIER& x = b[i];
+        ID3D12Resource* r = x.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? x.Transition.pResource
+                            : x.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? x.UAV.pResource
+                                                                             : nullptr;
+        const int at = cull_buf_of(r);
+        if (at < 0) continue;
+        if (x.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) s.cullState[at] = x.Transition.StateAfter;
+        ID3D12Resource* ours = cull_make(static_cast<uint32_t>(at), x.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+                                                                        ? x.Transition.StateBefore
+                                                                        : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (!ours) continue;
+        if (fc.barrierIndex.fetch_add(1, std::memory_order_relaxed) == fc.test.skipBarrier) continue;  // (control)
+        D3D12_RESOURCE_BARRIER m = x;
+        if (x.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+            m.Transition.pResource = ours;
+        else
+            m.UAV.pResource = ours;
+        local[k++] = m;
+        if (k == 8) barrierOriginal(l, k, local), fc.barriers.fetch_add(k), k = 0;
+    }
+    if (k) barrierOriginal(l, k, local), fc.barriers.fetch_add(k);
+}
+// A copy into a culling buffer of the game's (its counts' and commands' templates from its upload ring), made into
+// ours too (ours made in COMMON at a first copy: a buffer promotes to the copy's state).
+using CopyBufferFn = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
+CopyBufferFn copyBufferOriginal;
+void cull_copy(List* l, ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* src, UINT64 srcOffset, UINT64 bytes,
+               bool whole) {
+    if (!cull_on()) return;
+    const int at = cull_buf_of(dst);
+    if (at < 0) return;
+    if (fc.test.skipCommandCopies && at >= kCullCommands0) return;  // (the tests' control)
+    ID3D12Resource* ours = cull_make(static_cast<uint32_t>(at), D3D12_RESOURCE_STATE_COMMON);
+    if (!ours) return;
+    if (whole)
+        copyResourceOriginal(l, ours, src);
+    else
+        copyBufferOriginal(l, ours, dstOffset, src, srcOffset, bytes);
+    fc.copies.fetch_add(1, std::memory_order_relaxed);
+}
+void STDMETHODCALLTYPE copyBufferHook(List* l, ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* src,
+                                      UINT64 srcOffset, UINT64 bytes) {
+    copyBufferOriginal(l, dst, dstOffset, src, srcOffset, bytes);
+    if (!ownCalls) cull_copy(l, dst, dstOffset, src, srcOffset, bytes, false);
+}
+
+// The parameter of a root signature that holds `b` (a table of one descriptor, or root constants for the cbuffer).
+int cull_param(const RootShape& shape, const cull::Bind& b, bool rootConstants, uint32_t dwords) {
+    for (uint32_t p = 0; p < shape.params.size(); ++p) {
+        const TableShape& t = shape.params[p];
+        if (rootConstants) {
+            if (t.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && t.reg == b.reg && t.space == b.space &&
+                t.constants >= dwords)
+                return static_cast<int>(p);
+            continue;
+        }
+        if (!t.table || t.count != 1) continue;
+        for (const TableShape::SrvRange& r : b.uav ? t.uavRanges : t.srvRanges)
+            if (r.space == b.space && r.base == b.reg && r.offset == 0) return static_cast<int>(p);
+    }
+    return -1;
+}
+// The view a table of one descriptor holds (the game's, as recorded).
+bool cull_view(const ListState& s, int param, uint8_t kind, ViewRec& rec) {
+    return param >= 0 && s.computeTables[param] && census_descriptor(s.computeTables[param], rec) && rec.kind == kind &&
+           rec.resource && !rec.counter;
+}
+
+// The focus boxes' remap for the culling: each eye's rows 0/1 of the frame's geometry (no sub-pixel shift).
+bool cull_remap(float (&left)[4], float (&right)[4]) {
+    if (!geometryKnown.load(std::memory_order_acquire)) return false;
+    Geometry g;
+    AcquireSRWLockShared(&geometryLock);
+    g = slotGeometry[frameSlot.load(std::memory_order_acquire) % kFrames];
+    ReleaseSRWLockShared(&geometryLock);
+    if (!(g.box > 0)) return false;
+    float rows[kRows * 4];
+    remap_rows(g, false, rows);
+    std::memcpy(left, rows, sizeof(left));
+    std::memcpy(right, rows + 4, sizeof(right));
+    return true;
+}
+
+void cull_sample(List* l, ListState& s, const CullPipe& p, ID3D12Resource* game, ID3D12Resource* ours, int at);
+
+// After the game's dispatch: the culling or its finalize again into ours.
+void cull_after_dispatch(List* l, ListState& s, UINT x, UINT y, UINT z) {
+    if (!cull_on() || !s.gamePso || !s.computeRoot || s.renderPass) return;
+    const std::shared_ptr<const CullPipe> p = cull_pipe(s.gamePso);
+    if (!p) return;
+    const std::shared_ptr<const RootShape> shape = shape_of(s.computeRoot);
+    if (!shape) return cull_skip("its root signature's shape not recorded");
+    const std::shared_ptr<HeapRec> heap = [&] {
+        UINT index = 0;
+        for (uint32_t i = 0; i < shape->params.size(); ++i)
+            if (shape->params[i].table && s.computeTables[i]) return heap_at_gpu(s.computeTables[i], index);
+        return std::shared_ptr<HeapRec>();
+    }();
+    if (!heap || !heap->tail) return cull_skip("its tables aren't in a heap with our tail");
+    if (!p->finalize) {
+        const cull::CullShape& c = p->cull;
+        const uint32_t n = c.cbBytes / 4;
+        const int pc = cull_param(*shape, c.cb, true, n);
+        const int pi = cull_param(*shape, c.instances, false, 0), pn = cull_param(*shape, c.counts, false, 0),
+                  ps = cull_param(*shape, c.stats, false, 0);
+        if (pc < 0 || pi < 0 || pn < 0 || ps < 0)
+            return cull_skip("its constants or UAVs aren't root constants and tables of one descriptor");
+        const uint64_t all = n >= 64 ? ~0ull : (1ull << n) - 1;
+        if (!s.consts || (s.constSet[pc] & all) != all) return cull_skip("not all of its constants set in this list");
+        const uint32_t* game = &s.consts[pc * 64];
+        const bool dual = cull::dual_of(game, c);
+        if (dual && c.hiZ)
+            return cull_off("a dual-frustum culling reads hiZTexture (a focus frustum would read it wrong)");
+        ViewRec ri, rn, rs;
+        if (!cull_view(s, pi, 2, ri) || !cull_view(s, pn, 2, rn) || !cull_view(s, ps, 2, rs))
+            return cull_skip("a UAV of it not recorded (or with a counter)");
+        cull_learn(kCullInstances, ri.resource);
+        cull_learn(kCullCounts, rn.resource);
+        ID3D12Resource* oi = fc.bufs[kCullInstances].oursRaw.load(std::memory_order_acquire);
+        ID3D12Resource* on = fc.bufs[kCullCounts].oursRaw.load(std::memory_order_acquire);
+        if (!oi || !on)
+            return cull_skip("our buffers not made yet (the game's next barrier or copy on them makes them)");
+        // Our stats (the game's size; always UNORDERED_ACCESS: no barrier of the game's moves it).
+        ID3D12Resource* os = nullptr;
+        {
+            D3D12_RESOURCE_DESC d{};
+            {
+                Own own;
+                d = rs.resource->GetDesc();
+            }
+            AcquireSRWLockExclusive(&fc.lock);
+            if (!fc.stats || fc.statsBytes < d.Width) {
+                bury(std::move(fc.stats));
+                const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+                D3D12_RESOURCE_DESC bd = d;
+                bd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                Own own;
+                if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                           IID_PPV_ARGS(&fc.stats))))
+                    fc.stats.Reset();
+                fc.statsBytes = fc.stats ? d.Width : 0;
+            }
+            os = fc.stats.Get();
+            ReleaseSRWLockExclusive(&fc.lock);
+        }
+        if (!os) return cull_off("our stats buffer could not be made");
+        float left[4], right[4];
+        if (dual && !cull_remap(left, right)) return cull_skip("no focus geometry yet");
+        uint32_t at = 0;
+        if (!ring_take(s, heap, 3, at)) return cull_skip("our heap tail is full (slots in flight)");
+        const SIZE_T cpu0 = heap->cpu + static_cast<SIZE_T>(heap->count + at) * heap->step;
+        const UINT64 gpu0 = heap->gpu + static_cast<UINT64>(heap->count + at) * heap->step;
+        uint32_t mine[64] = {};
+        const float margin = fc.test.margin > 0 ? fc.test.margin : opts.focusCullMarginPercent / 100.0f;
+        const bool identity = focusCullProofMode.load(std::memory_order_relaxed) == 1;
+        if (dual)
+            cull::cull_constants(game, n, c, left, right, margin, identity, mine);
+        else
+            std::memcpy(mine, game, n * 4);
+        if (fc.test.constants && fc.test.constants < n)  // (the tests' control: the rest left 0, the replay's bug)
+            std::memset(mine + fc.test.constants, 0, (n - fc.test.constants) * 4);
+        Own own;
+        uavOriginal(device.Get(), oi, nullptr, ri.hasDesc ? &ri.uav : nullptr, {cpu0});
+        uavOriginal(device.Get(), on, nullptr, rn.hasDesc ? &rn.uav : nullptr, {cpu0 + heap->step});
+        uavOriginal(device.Get(), os, nullptr, rs.hasDesc ? &rs.uav : nullptr, {cpu0 + 2 * heap->step});
+        computeConstsOriginal(l, static_cast<UINT>(pc), n, mine, 0);
+        computeTableOriginal(l, static_cast<UINT>(pi), {gpu0});
+        computeTableOriginal(l, static_cast<UINT>(pn), {gpu0 + heap->step});
+        computeTableOriginal(l, static_cast<UINT>(ps), {gpu0 + 2 * heap->step});
+        dispatchOriginal(l, x, y, z);
+        computeConstsOriginal(l, static_cast<UINT>(pc), n, game, 0);  // (the game's bindings back)
+        computeTableOriginal(l, static_cast<UINT>(pi), {s.computeTables[pi]});
+        computeTableOriginal(l, static_cast<UINT>(pn), {s.computeTables[pn]});
+        computeTableOriginal(l, static_cast<UINT>(ps), {s.computeTables[ps]});
+        fc.dispatches.fetch_add(1, std::memory_order_relaxed);
+        if (dual) fc.dual.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<bool> firstSaid{false};
+        if (dual && !firstSaid.exchange(true))
+            logf(
+                "d3d12 multiview: focus cull: the first dual-frustum culling made again (%ux%ux%u groups; %s, margin "
+                "x%.2f; left remap %.3f %.3f %.3f %.3f, right %.3f %.3f %.3f %.3f)",
+                x, y, z, identity ? "frustums as the game's (proof 1)" : "frustums remapped to the focus boxes", margin,
+                left[0], left[1], left[2], left[3], right[0], right[1], right[2], right[3]);
+        return;
+    }
+    const cull::FinalizeShape& f = p->fin;
+    const int pn = cull_param(*shape, f.counts, false, 0), pm = cull_param(*shape, f.commands, false, 0);
+    if (pn < 0 || pm < 0) return cull_skip("the finalize's counts or commands aren't tables of one descriptor");
+    ViewRec rn, rm;
+    if (!cull_view(s, pn, 1, rn) || !cull_view(s, pm, 2, rm)) return cull_skip("a view of the finalize not recorded");
+    if (rn.resource != fc.bufs[kCullCounts].game.load()) return cull_skip("a finalize reading other counts");
+    uint32_t which = kCullCommands0;
+    if (fc.bufs[kCullCommands0].game.load() && fc.bufs[kCullCommands0].game.load() != rm.resource) {
+        which = kCullCommands1;
+        if (fc.bufs[kCullCommands1].game.load() && fc.bufs[kCullCommands1].game.load() != rm.resource)
+            return cull_skip("a third commands buffer (two are followed)");
+    }
+    cull_learn(which, rm.resource);
+    ID3D12Resource* on = fc.bufs[kCullCounts].oursRaw.load(std::memory_order_acquire);
+    ID3D12Resource* om = fc.bufs[which].oursRaw.load(std::memory_order_acquire);
+    if (!on || !om) return cull_skip("our buffers not made yet (the game's next barrier or copy on them makes them)");
+    uint32_t at = 0;
+    if (!ring_take(s, heap, 2, at)) return cull_skip("our heap tail is full (slots in flight)");
+    const SIZE_T cpu0 = heap->cpu + static_cast<SIZE_T>(heap->count + at) * heap->step;
+    const UINT64 gpu0 = heap->gpu + static_cast<UINT64>(heap->count + at) * heap->step;
+    {
+        Own own;
+        srvOriginal(device.Get(), on, rn.hasDesc ? &rn.srv : nullptr, {cpu0});
+        uavOriginal(device.Get(), om, nullptr, rm.hasDesc ? &rm.uav : nullptr, {cpu0 + heap->step});
+        computeTableOriginal(l, static_cast<UINT>(pn), {gpu0});
+        computeTableOriginal(l, static_cast<UINT>(pm), {gpu0 + heap->step});
+        dispatchOriginal(l, x, y, z);
+        computeTableOriginal(l, static_cast<UINT>(pn), {s.computeTables[pn]});
+        computeTableOriginal(l, static_cast<UINT>(pm), {s.computeTables[pm]});
+    }
+    fc.finalizes.fetch_add(1, std::memory_order_relaxed);
+    cull_sample(l, s, *p, rm.resource, om, static_cast<int>(which));
+}
+
+// A sampled readback of the game's commands and ours (the proofs and the per-second line): both from
+// UNORDERED_ACCESS (the state their finalize wrote them in, as this list's barriers say) and back.
+void cull_sample(List* l, ListState& s, const CullPipe& p, ID3D12Resource* game, ID3D12Resource* ours, int at) {
+    const uint64_t now = GetTickCount64();
+    if (!fc.test.sampleEach && now - fc.lastSampleTick < 1000) return;
+    if (s.cullState[at] != static_cast<int32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+        return cull_skip("the commands' state in this list isn't known as UNORDERED_ACCESS (no sample)");
+    AcquireSRWLockExclusive(&fc.lock);
+    CullSample* slot = nullptr;
+    for (uint32_t k = 0; k < kCullSamples && !slot; ++k) {
+        CullSample& c = fc.sample[(fc.sampleNext + k) % kCullSamples];
+        if (!c.pending) slot = &c, fc.sampleNext = (fc.sampleNext + k + 1) % kCullSamples;
+    }
+    if (slot && !slot->readback) {
+        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+        const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                    0,
+                                    2 * kCullSampleBytes,
+                                    1,
+                                    1,
+                                    1,
+                                    DXGI_FORMAT_UNKNOWN,
+                                    {1, 0},
+                                    D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                    D3D12_RESOURCE_FLAG_NONE};
+        Own own;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   nullptr, IID_PPV_ARGS(&slot->readback))))
+            slot = nullptr;
+    }
+    if (!slot) {
+        ReleaseSRWLockExclusive(&fc.lock);
+        return;
+    }
+    const uint64_t bytes = std::min<uint64_t>(fc.bufs[at].bytes, kCullSampleBytes);
+    slot->pending = true;
+    slot->frame = frames.load();
+    slot->bytes = bytes;
+    slot->stride = p.fin.stride;
+    slot->at = p.fin.instanceCount;
+    slot->identity = focusCullProofMode.load() == 1;
+    ID3D12Resource* rb = slot->readback.Get();
+    fc.lastSampleTick = now;
+    ReleaseSRWLockExclusive(&fc.lock);
+    D3D12_RESOURCE_BARRIER b[2] = {};
+    b[0].Transition = {game, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    b[1].Transition = {ours, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    Own own;
+    barrierOriginal(l, 2, b);
+    copyBufferOriginal(l, rb, 0, game, 0, bytes);
+    copyBufferOriginal(l, rb, kCullSampleBytes, ours, 0, bytes);
+    for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+    barrierOriginal(l, 2, b);
+}
+// The samples whose lists have run (`all`: every pending one, the tests after the GPU is idle): compared, logged.
+void cull_read(bool all) {
+    const uint64_t now = frames.load();
+    AcquireSRWLockExclusive(&fc.lock);
+    for (CullSample& c : fc.sample) {
+        if (!c.pending || (!all && c.frame + kRingFrames > now)) continue;
+        c.pending = false;
+        void* p = nullptr;
+        const D3D12_RANGE range{0, static_cast<SIZE_T>(2 * kCullSampleBytes)};
+        if (FAILED(c.readback->Map(0, &range, &p)) || !p) continue;
+        const auto* bytes = static_cast<const uint8_t*>(p);
+        const cull::Compare cmp = cull::compare(bytes, bytes + kCullSampleBytes, c.bytes, c.stride, c.at);
+        fc.lastGame.clear();
+        fc.lastOurs.clear();
+        for (uint64_t o = 0; c.stride && o + c.stride <= c.bytes; o += c.stride) {
+            uint32_t g = 0, m = 0;
+            std::memcpy(&g, bytes + o + c.at, 4);
+            std::memcpy(&m, bytes + kCullSampleBytes + o + c.at, 4);
+            fc.lastGame.push_back(g);
+            fc.lastOurs.push_back(m);
+        }
+        const D3D12_RANGE none{0, 0};
+        c.readback->Unmap(0, &none);
+        fc.last = cmp;
+        const uint64_t k = fc.samples.fetch_add(1);
+        const uint32_t proof = focusCullProofMode.load();
+        if (!proof) continue;
+        const bool pass = c.identity ? cull::identity_pass(cmp) : cull::focus_pass(cmp);
+        (pass ? fc.proofPass : fc.proofCheck).fetch_add(1);
+        if (k < 8 || k % 10 == 0 || !pass)
+            logf(
+                "d3d12 multiview: focus cull proof %s: commands=%u equal=%u greater=%u culled=%u instances ours=%llu "
+                "game=%llu first_differ=%d -> %s",
+                c.identity ? "identity" : "focus", cmp.commands, cmp.equal, cmp.greater, cmp.culled,
+                static_cast<unsigned long long>(cmp.ourInstances), static_cast<unsigned long long>(cmp.gameInstances),
+                cmp.firstDiffer,
+                pass         ? "PASS"
+                : c.identity ? "CHECK (with the game's frustums our commands must equal the game's byte for byte)"
+                             : "CHECK (a focus command holds more instances than the eyes')");
+    }
+    ReleaseSRWLockExclusive(&fc.lock);
+}
+// Each second: what focus culling did, and its last sample.
+void cull_second() {
+    if (focusCullMode.load() != 1) return;
+    static uint64_t last[6] = {};
+    const uint64_t now[6] = {fc.dispatches.load(), fc.dual.load(),   fc.finalizes.load(),
+                             fc.barriers.load(),   fc.copies.load(), fc.skipped.load()};
+    uint64_t d[6];
+    for (int i = 0; i < 6; ++i) d[i] = now[i] - last[i], last[i] = now[i];
+    std::string why;
+    {
+        std::lock_guard<std::mutex> lock(fc.whyLock);
+        why = fc.lastWhy.empty() ? "none" : fc.lastWhy;
+    }
+    AcquireSRWLockShared(&fc.lock);
+    const cull::Compare c = fc.last;
+    ReleaseSRWLockShared(&fc.lock);
+    auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    logf(
+        "d3d12 multiview: focus cull %s: last second %llu culling dispatches made again (%llu with two frustums), %llu "
+        "finalize(s), %llu barriers and %llu copies mirrored, %llu skipped (last why: %s); pipelines %llu culling, "
+        "%llu "
+        "finalize; last sample: focus instances %llu of the eyes' %llu (%.1f%% culled), %u of %u commands at 0 where "
+        "the eyes' aren't",
+        fc.off.load() ? "OFF" : "on", u(d[0]), u(d[1]), u(d[2]), u(d[3]), u(d[4]), u(d[5]), why.c_str(),
+        u(fc.cullPipes.load()), u(fc.finalizePipes.load()), u(c.ourInstances), u(c.gameInstances),
+        c.gameInstances ? 100.0 * (1.0 - double(c.ourInstances) / double(c.gameInstances)) : 0.0, c.culled, c.commands);
 }
 
 // The debug source: the room texture that got the most focus passes as a first render target last frame (the scene
@@ -13088,6 +13662,18 @@ bool early(const Options& o) {
          o.eiBatch ? "batched (ace_multiview_ei_batch=1): one dispatch of ours a run of doubled ExecuteIndirects that "
                      "read the same buffers with no write to them between"
                    : "one dispatch of ours before each doubled ExecuteIndirect (ace_multiview_ei_batch=0)");
+    focusCullMode.store(o.focusCull);
+    focusCullProofMode.store(o.focusCullProof);
+    if (o.focusCull)
+        logf("d3d12 multiview: focus cull %u (ace_multiview_focus_cull): %s; margin x%.2f; proof %u (%s)", o.focusCull,
+             o.focusCull == 1
+                 ? "the game's instance culling run again for the focus boxes into buffers of ours (compute "
+                   "only: the draws don't read them yet)"
+                 : "split draws only, no culling (not built yet: as 0)",
+             o.focusCullMarginPercent / 100.0, o.focusCullProof,
+             o.focusCullProof == 1   ? "the game's frustums kept: our commands must equal the game's"
+             : o.focusCullProof == 2 ? "ours must never hold more instances than the game's"
+                                     : "off");
     HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
     if (!d3d12) d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     using CreateFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -13215,6 +13801,8 @@ bool early(const Options& o) {
             (!(aa_auto() || opts.screenMasks) || aa_state_hooks(true)) &&
             vtable_hook(dev, simqvfr_slot_CreateConstantBufferView(), &cbvHook, &cbvOriginal) &&
             vtable_hook(dev, simqvfr_slot_CreateDescriptorHeap(), &heapHook, &heapOriginal) &&
+            // (focus culling: copies into the game's culling buffers made into ours; a pass-through while it is off)
+            vtable_hook(list, simqvfr_slot_CopyBufferRegion(), &copyBufferHook, &copyBufferOriginal) &&
             (!(opts.stages & kStagePost) ||
              vtable_hook(list, simqvfr_slot_ResolveSubresource(), &resolveHook, &resolveOriginal));
         recording.store(tablesOk);
@@ -13796,7 +14384,7 @@ std::string vram_footprint() {
     auto mb = [](uint64_t v) { return std::to_string((v + (1 << 19)) >> 20); };
     std::string t = "ours: rooms' second slices " + mb(roomSliceBytes.load()) + " MB (" +
                     std::to_string(roomsLive.load()) + " rooms, " + mb(roomBytes.load()) + " MB both slices)";
-    for (uint32_t w = 0; w <= kVramDisplayTail; ++w) {
+    for (uint32_t w = 0; w <= kVramCull; ++w) {
         if (w == kVramRoom || !vramMade[w].load()) continue;
         t += std::string(", ") + kVramNames[w] + (w == kVramAa ? " " : " (made) ") + mb(vramMade[w].load()) + " MB";
     }
@@ -13878,6 +14466,7 @@ void frame(const Geometry& g) {
         prof::frame(e, GetTickCount64());
     }
     vram_frame();
+    if (focusCullMode.load(std::memory_order_relaxed) == 1) cull_read(false);  // (focus culling's samples that ran)
     if (opts.census) census_frame(n);
     if (pendingCount.load(std::memory_order_relaxed)) {  // (stage 3: a hand-back the game never moved: dropped)
         std::lock_guard<std::mutex> lock(handLock);
@@ -13974,6 +14563,7 @@ void frame(const Geometry& g) {
     if (now - lastTick >= 1000) {
         lastTick = now;
         log_rects();
+        cull_second();
         uint64_t c[kCounts];
         for (uint32_t i = 0; i < kCounts; ++i) {
             const uint64_t v = count(static_cast<Count>(i));
@@ -14907,6 +15497,40 @@ EiCounts ei_counts() {
 void set_ei_batch(bool on, bool cuts) {
     opts.eiBatch = on;
     eiBatchCuts = cuts;
+}
+void set_focus_cull(uint32_t cullMode, uint32_t proof, const FocusCullTest& test) {
+    focusCullMode.store(cullMode);
+    focusCullProofMode.store(proof);
+    fc.test = test;
+    fc.barrierIndex.store(0);
+    fc.lastSampleTick = 0;
+}
+FocusCullCounts focus_cull_counts(bool readNow) {
+    if (readNow) cull_read(true);
+    FocusCullCounts c;
+    c.cullPipes = fc.cullPipes.load();
+    c.finalizePipes = fc.finalizePipes.load();
+    c.dispatches = fc.dispatches.load();
+    c.dual = fc.dual.load();
+    c.finalizes = fc.finalizes.load();
+    c.barriers = fc.barriers.load();
+    c.copies = fc.copies.load();
+    c.skipped = fc.skipped.load();
+    c.samples = fc.samples.load();
+    c.proofPass = fc.proofPass.load();
+    c.proofCheck = fc.proofCheck.load();
+    c.off = fc.off.load();
+    AcquireSRWLockShared(&fc.lock);
+    c.commands = fc.last.commands;
+    c.equal = fc.last.equal;
+    c.greater = fc.last.greater;
+    c.culled = fc.last.culled;
+    c.gameInstances = fc.last.gameInstances;
+    c.ourInstances = fc.last.ourInstances;
+    c.gameCounts = fc.lastGame;
+    c.ourCounts = fc.lastOurs;
+    ReleaseSRWLockShared(&fc.lock);
+    return c;
 }
 uint64_t count(Count which) {
     return which < kCounts ? counts[which].load(std::memory_order_relaxed) : 0;

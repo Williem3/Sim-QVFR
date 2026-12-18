@@ -658,6 +658,9 @@ struct TableShape {
         uint32_t space = 0, base = 0, count = 0, offset = 0;
     };
     std::vector<SrvRange> srvRanges;
+    // (focus culling) a table's UAV ranges, and the register and space of root constants or a root SRV/UAV
+    std::vector<SrvRange> uavRanges;
+    uint32_t reg = 0, space = 0;
 };
 // The descriptor (from the table's start) a table gives SRV register `reg` of `space`; false: not in the table.
 inline bool srv_descriptor(const TableShape& t, uint32_t space, uint32_t reg, uint32_t& at) {
@@ -680,7 +683,15 @@ inline RootShape root_shape(const D3D12_ROOT_SIGNATURE_DESC1& d) {
         const D3D12_ROOT_PARAMETER1& p = d.pParameters[i];
         TableShape& t = shape.params[i];
         t.type = static_cast<uint8_t>(p.ParameterType);
-        if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) t.constants = p.Constants.Num32BitValues;
+        if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+            t.constants = p.Constants.Num32BitValues;
+            t.reg = p.Constants.ShaderRegister;
+            t.space = p.Constants.RegisterSpace;
+        }
+        if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV || p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+            t.reg = p.Descriptor.ShaderRegister;
+            t.space = p.Descriptor.RegisterSpace;
+        }
         if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) t.rootUav = true;
         if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
             t.rootCbv = true;
@@ -702,6 +713,8 @@ inline RootShape root_shape(const D3D12_ROOT_SIGNATURE_DESC1& d) {
                 from = range.OffsetInDescriptorsFromTableStart;
             if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
                 t.srvRanges.push_back({range.RegisterSpace, range.BaseShaderRegister, range.NumDescriptors, from});
+            if (isUav)
+                t.uavRanges.push_back({range.RegisterSpace, range.BaseShaderRegister, range.NumDescriptors, from});
             from = range.NumDescriptors == UINT_MAX ? from : from + range.NumDescriptors;
             if (range.NumDescriptors == UINT_MAX) {
                 t.unbounded = true;

@@ -922,6 +922,12 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.gpuProfilePhaseS = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_phase_s", 20, ini);
         o.gpuProfileCycles = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_cycles", 2, ini);
         o.eiBatch = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ei_batch", 1, ini) != 0;
+        // Focus culling (off unless 1 or 2) and its proofs (off unless 1 or 2): diagnostics of an experiment.
+        o.focusCull = std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull", 0, ini), 2);
+        o.focusCullProof =
+            std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_proof", 0, ini), 2);
+        o.focusCullMarginPercent = std::clamp<uint32_t>(
+            GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_margin_percent", 115, ini), 100, 200);
     } else {
         o.screenMasks = st.screenMasks != 0;  // (no ini: the mod's own choice, from its player's key)
     }
