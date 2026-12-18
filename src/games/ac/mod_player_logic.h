@@ -228,7 +228,7 @@ inline std::string surface_gate_line(const SurfaceGate& g, bool& pass) {
     for (const std::string& k : g.devKeys) keys += (keys.empty() ? "" : ", ") + k;
     return printf_string("ac gate surface: defaults=%d dev_keys=%zu settings=%d upscaler=%s framegen=%s -> %s",
                          pass ? 1 : 0, g.devKeys.size(), g.settings, g.upscaler.c_str(), g.framegen.c_str(),
-                         pass ? "PASS (no developer key set; the features' own lines say whether they run)"
+                         pass ? "PASS: no developer key set (the features' own lines say whether they run)"
                               : ("CHECK (developer keys set: " + keys + ")").c_str());
 }
 // Its control: the same judged with a developer key named must fail.

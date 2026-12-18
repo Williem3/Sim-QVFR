@@ -104,8 +104,8 @@ void surface() {
     const std::string line = surface_gate_line(g, pass);
     std::printf("    %s\n", line.c_str());
     check(pass && line ==
-                      "ac gate surface: defaults=1 dev_keys=0 settings=0 upscaler=on framegen=refused:camera -> PASS "
-                      "(no developer key set; the features' own lines say whether they run)",
+                      "ac gate surface: defaults=1 dev_keys=0 settings=0 upscaler=on framegen=refused:camera -> PASS: "
+                      "no developer key set (the features' own lines say whether they run)",
           "an empty [mod_ac]: PASS, the features' states said, and what PASS doesn't judge");
     bool failed = false;
     const std::string control = surface_gate_control(g, failed);
