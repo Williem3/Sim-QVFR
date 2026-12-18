@@ -260,7 +260,7 @@ pass and switches them in. What each side does:
   ace_multiview_ei_batch=0` copies each call alone (one dispatch and its barriers each, as before). Lines: `a run of
   batched ExecuteIndirects opened: ...` (the first two), and each second `ExecuteIndirect copies: last second N
   doubled, B batch(es), D dispatch(es) and K barrier(s) of ours (...); runs ended by ...` (by reason). **Focus
-  culling** (an experiment, off by default; 2026-12-18, stage 1: compute only, nothing draws from it yet):
+  culling** (an experiment, off by default; 2026-12-18):
   `[experiment] ace_multiview_focus_cull=1` finds a game's GPU instance culling by its compute shader's reflection
   (a cbuffer with `viewProjectionTransform`, `mainViewProjectionTransform`, `dualFrustumCull`; UAVs `instanceOutputs`,
   `perActorLodInstanceCount`, `stats`; its finalize by an SRV `perActorLodInstanceCount` and a UAV `outputCommands`
@@ -272,7 +272,12 @@ pass and switches them in. What each side does:
   list **splits** every stereo draw instead of doubling it (all or none still holds: the eyes all by the game's
   pipelines, the focus views all by twins): the game's call as it made it for the eyes, then the same call under the
   pipeline's focus-flag twin (made beside its twin: focus from row 6.x, the game's instances and step rates) for the
-  focus views; no argument copy. A stereo pipeline whose flag twin isn't ready is drawn for the eyes alone (a blocker,
+  focus views; no argument copy. With `=1` a split ExecuteIndirect that draws from the culling's commands buffer runs
+  its focus call from the core's culled commands (same offset), the vertex buffers bound at the game's visible
+  instances moved to the core's for it and put back; the game's commands instead when the core's are missing or stale
+  that frame (a culling or finalize dispatch not made again) or no vertex buffer points at the instances (counted in
+  the split line; the first: `focus cull: the first focus ExecuteIndirect drawn from our culled commands ...`). A
+  stereo pipeline whose flag twin isn't ready is drawn for the eyes alone (a blocker,
   as a pending twin); one refused turns the split off for the session (`focus cull: split OFF for the session`).
   Each second: `focus cull split on: last second N stereo draws + M ExecuteIndirects split ...`. Lines:
   `focus cull: pipeline P is an

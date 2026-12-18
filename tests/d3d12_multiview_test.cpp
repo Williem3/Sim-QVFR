@@ -4973,6 +4973,39 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
             std::printf("d3d12 multiview gate FC2 split control: the focus call left out, slice 1 differs %d -> %s\n",
                         dh, dh > 0 ? "FAIL as it must" : "CHECK (slice 1 matched without its focus draws)");
             check(dh > 0, "focus cull stage 2 control: without the flag twin's call the focus views stay empty");
+            // Stage 3: the split's focus ExecuteIndirects from our culled commands, the visible instances' vertex buffer
+            // moved to ours. C (outside both focus boxes) is culled for them and never shows there: both slices as the
+            // doubled route's. Control: a margin of 0.5 loses the straddling B from the focus views.
+            const mv::FocusCullCounts cc0 = mv::focus_cull_counts();
+            const Picture culled = picture(1, 2, plain, "stage 3: the focus views from our culled commands");
+            const mv::FocusCullCounts cc1 = mv::focus_cull_counts(true);
+            const int cd0 = differ(doubledRoute.s0, culled.s0), cd1 = differ(doubledRoute.s1, culled.s1);
+            auto at3 = [](const std::vector<uint32_t>& v, size_t i) { return i < v.size() ? v[i] : 0xFFFFFFFFu; };
+            const bool culledOk = cd0 == 0 && cd1 == 0 && drawn(culled.s1) > 0 &&
+                                  cc1.splitCulled - cc0.splitCulled == 8 && at3(cc1.ourCounts, 2) == 0 &&
+                                  at3(cc1.gameCounts, 2) == 2 && cc1.greater == 0 && culled.errors == 0;
+            std::printf(
+                "d3d12 multiview gate FC3 culled: slice 0 differs %d, slice 1 differs %d from the doubled route (drawn "
+                "%d px in slice 1); focus ExecuteIndirects from our commands=%llu; outside the box ours/game %u/%u; "
+                "errors=%d -> %s\n",
+                cd0, cd1, drawn(culled.s1), static_cast<unsigned long long>(cc1.splitCulled - cc0.splitCulled),
+                at3(cc1.ourCounts, 2), at3(cc1.gameCounts, 2), culled.errors,
+                culledOk ? "PASS" : "CHECK (the culled focus views differ, or the culling didn't feed them)");
+            check(culledOk,
+                  "focus cull stage 3: the focus ExecuteIndirects drawn from our culled commands give both slices as "
+                  "the doubled route, the object outside the boxes culled for them");
+            mv::FocusCullTest narrowTest = plain;
+            narrowTest.margin = 0.5f;
+            const Picture lost = picture(1, 2, narrowTest, "stage 3 control: margin 0.5");
+            const int ld1 = differ(doubledRoute.s1, lost.s1), ld0 = differ(doubledRoute.s0, lost.s0);
+            std::printf("d3d12 multiview gate FC3 culled control margin 0.5: slice 1 differs %d (slice 0 %d) -> %s\n",
+                        ld1, ld0,
+                        ld1 > 0 && ld0 == 0 ? "FAIL as it must" : "CHECK (the straddler survived half a box)");
+            check(ld1 > 0 && ld0 == 0,
+                  "focus cull stage 3 control: half a box loses the straddler from the focus views");
+            for (const char* needle : {"focus-flag twin", "the first focus ExecuteIndirect drawn from our culled",
+                                       "focus cull split on: last second"})
+                std::printf("     log: %s\n", log_last(needle).c_str());
 
             // Controls, each must fail its check.
             const Seen narrow = run(2, {-1, false, 0, 0.5f, true}, 2, "focus cull control: margin 0.5");
