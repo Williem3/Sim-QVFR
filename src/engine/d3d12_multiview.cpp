@@ -218,6 +218,7 @@ enum Said {
     kSayScene,
     kSaySceneRoom,
     kSayTail,
+    kSayTailDeferred,
     kSayPath,
     kSaySceneKeep,
     kSayCheckDrop,
@@ -1019,13 +1020,22 @@ enum VramWhat : uint32_t {
     kVramFinal,
     kVramArgRing,
     kVramAa,
-    kVramMask
+    kVramMask,
+    kVramDisplayTail
 };
-constexpr const char* kVramNames[] = {
-    "a room texture's second slice",     "a veil texture",         "a hand-back texture",
-    "the slice probe's buffers",         "the debug copy texture", "the debug image",
-    "a depth stage (DLSS copy)",         "the heap tail",          "the final pass's texture",
-    "the ExecuteIndirect argument ring", "a focus AA texture",     "a focus screen mask texture"};
+constexpr const char* kVramNames[] = {"a room texture's second slice",
+                                      "a veil texture",
+                                      "a hand-back texture",
+                                      "the slice probe's buffers",
+                                      "the debug copy texture",
+                                      "the debug image",
+                                      "a depth stage (DLSS copy)",
+                                      "the heap tail",
+                                      "the final pass's texture",
+                                      "the ExecuteIndirect argument ring",
+                                      "a focus AA texture",
+                                      "a focus screen mask texture",
+                                      "a display tail texture"};
 constexpr const char* kVramThen[] = {"the texture made as the game asked (no room, its passes get no focus views)",
                                      "its pass kept single",
                                      "the focus view not handed back",
@@ -1037,7 +1047,8 @@ constexpr const char* kVramThen[] = {"the texture made as the game asked (no roo
                                      "the final pass kept single",
                                      "stereo ExecuteIndirects left as the game made them (eyes only)",
                                      "that focus view not anti-aliased",
-                                     "the mask's focus views read the eye mask"};
+                                     "the mask's focus views read the eye mask",
+                                     "the display tail not drawn (the final pass kept single)"};
 
 // The process's local video memory (usage, budget) on `d`'s adapter. False: not known (the guard then allows).
 bool memory_info(ID3D12Device* d, DXGI_QUERY_VIDEO_MEMORY_INFO& local) {
@@ -1765,6 +1776,17 @@ std::unordered_map<SIZE_T, ID3D12Resource*> aaTargets;
 // (focus screen masks) every RTV of a texture that isn't a room (2D, one slice, one sample, mip 0), by its CPU handle: a
 // mask its producer draws at its own scale of the atlas (a half-resolution one). Under plainLock.
 std::unordered_map<SIZE_T, PlainRtv> maskRtvs;
+// (the chain off's display tail) every RTV of a texture that isn't a room (2D, one slice, mip 0), by its CPU handle: an
+// atlas-size LDR target after the tonemap a texture of ours stands in for. Under plainLock.
+std::unordered_map<SIZE_T, PlainRtv> anyRtvs;
+bool any_rtv(D3D12_CPU_DESCRIPTOR_HANDLE h, PlainRtv& out) {
+    AcquireSRWLockShared(&plainLock);
+    const auto it = anyRtvs.find(h.ptr);
+    const bool found = it != anyRtvs.end();
+    if (found) out = it->second;
+    ReleaseSRWLockShared(&plainLock);
+    return found;
+}
 bool mask_rtv(D3D12_CPU_DESCRIPTOR_HANDLE h, PlainRtv& out) {
     AcquireSRWLockShared(&plainLock);
     const auto it = maskRtvs.find(h.ptr);
@@ -1806,7 +1828,10 @@ void forget_plain(SIZE_T start, SIZE_T end) {
         plainRtvs.erase(start);
         aaTargets.erase(start);
         maskRtvs.erase(start);
+        anyRtvs.erase(start);
     } else {
+        for (auto it = anyRtvs.begin(); it != anyRtvs.end();)
+            it = it->first >= start && it->first < end ? anyRtvs.erase(it) : std::next(it);
         for (auto it = plainRtvs.begin(); it != plainRtvs.end();)
             it = it->first >= start && it->first < end ? plainRtvs.erase(it) : std::next(it);
         for (auto it = maskRtvs.begin(); it != maskRtvs.end();)
@@ -1870,6 +1895,19 @@ void STDMETHODCALLTYPE rtvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_R
                 rd.SampleDesc.Count == 1) {
                 AcquireSRWLockExclusive(&plainLock);
                 maskRtvs[h.ptr] = {r, f, rd.Width, rd.Height, rd.SampleDesc.Count};
+                ReleaseSRWLockExclusive(&plainLock);
+            }
+        }
+        if (r && (opts.stages & kStagePost) &&
+            (!desc || (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D && desc->Texture2D.MipSlice == 0) ||
+             (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY && desc->Texture2DArray.MipSlice == 0 &&
+              desc->Texture2DArray.FirstArraySlice == 0 && desc->Texture2DArray.ArraySize == 1))) {
+            const D3D12_RESOURCE_DESC rd = r->GetDesc();  // (not a room texture: its own desc)
+            const DXGI_FORMAT f = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : rd.Format;
+            if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.DepthOrArraySize == 1 &&
+                rd.SampleDesc.Count == 1) {
+                AcquireSRWLockExclusive(&plainLock);
+                anyRtvs[h.ptr] = {r, f, rd.Width, rd.Height, rd.SampleDesc.Count};
                 ReleaseSRWLockExclusive(&plainLock);
             }
         }
@@ -3072,6 +3110,10 @@ struct ListState {
     PlainRtv maskRt{};
     D3D12_CPU_DESCRIPTOR_HANDLE maskRtv{};
     bool maskRtDepth = false;
+    // (the chain off) the one render target bound when it isn't a room and no depth is (a display tail's candidate), its
+    // view.
+    PlainRtv plainRt{};
+    D3D12_CPU_DESCRIPTOR_HANDLE plainRtv{};
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -3382,6 +3424,12 @@ struct PostPlan {
     ID3D12Resource* sceneTex = nullptr;  // (the chain off) our scene copy, which it reads in place of the scene colour
     bool tail = false;      // a display tail's pass made again (final_tail): focus_aa's deferred list draws it again
     bool tailLive = false;  // the final pass reads its display tail's slice 1 (not the scene copy)
+    // A display tail's pass into a texture that isn't a room (`tailNode`): made again into ours (`tailOurs`), through
+    // our RTV (a draw) or our UAV (a dispatch, `tailOursUav`).
+    ID3D12Resource* tailNode = nullptr;
+    ID3D12Resource* tailOurs = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE tailOursRtv{};
+    bool tailOursUav = false;
 };
 // What became of a draw or dispatch at stage 1.
 enum class PostOutcome {
@@ -3446,13 +3494,18 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
             again(none);
         }))
         return PostOutcome::kNotPost;  // (the game's target isn't a room: nothing more to note)
-    if (!dispatch && !finalPass && (s.stereo || !s.roomTargets || !full_screen_draw(vertices, instances)))
+    // (the chain off: a full-screen draw into one target that isn't a room, no depth: a display tail's candidate, its
+    // reads and write recorded in the pass graph)
+    const bool plainTarget = !dispatch && !finalPass && !s.stereo && !s.roomTargets && s.plainRt.resource &&
+                             !opts.postChain && full_screen_draw(vertices, instances);
+    if (!dispatch && !finalPass && !plainTarget &&
+        (s.stereo || !s.roomTargets || !full_screen_draw(vertices, instances)))
         return PostOutcome::kNotPost;  // (a scene draw: per-eye territory; the cheap test first, every draw comes here)
     if (!(opts.stages & kStagePost)) return PostOutcome::kNotPost;
     Passing p;
     PostPlan plan;
     if (!post_prepare(l, s, dispatch, vertices, instances, groups, plan, finalPass))
-        return plan.perEyeMay && !finalPass ? PostOutcome::kNotPost : PostOutcome::kKeptSingle;
+        return (plan.perEyeMay && !finalPass) || plainTarget ? PostOutcome::kNotPost : PostOutcome::kKeptSingle;
     if (finalPass) {
         // (FSR mode: the focus views anti-aliased into slice 1 before it is read; not into a display tail's room)
         if (!plan.tailLive) aa_final_site(l, s, plan.input);
@@ -3467,7 +3520,7 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
     }
     std::shared_ptr<Probe> probe;
     if (dispatch) probe_before(l, s, plan, probe);
-    if (plan.tail && aa_auto()) aa_capture_tail(l, s, plan);
+    if (plan.tail && !dispatch && aa_auto()) aa_capture_tail(l, s, plan);
     post_begin(l, s, dispatch, plan);
     again(plan);
     post_end(l, s, dispatch, plan);
@@ -4762,6 +4815,8 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     s.finalTarget = {};
     s.plainTargetsN = 0;
     s.maskRt = {};
+    s.plainRt = {};
+    if (!opts.postChain && n == 1 && rts && !ds && any_rtv(rts[0], s.plainRt)) s.plainRtv = rts[0];
     if (opts.screenMasks && n == 1 && rts && mask_rtv(rts[0], s.maskRt)) {
         s.maskRtv = rts[0];
         s.maskRtDepth = ds != nullptr;
@@ -6055,6 +6110,146 @@ const char* final_scene(ID3D12Resource* const* reads, const DXGI_FORMAT* formats
     return nullptr;
 }
 
+std::string describe_read(ID3D12Resource* r, uint32_t where);  // (below)
+// ---- the display tail's textures of ours: an atlas-size LDR texture after the tonemap that isn't a room ----
+//
+// One texture of ours per such game texture: the atlas's size, one slice, the game's format and its render target /
+// UAV flags, its focus views at their places (as slice 1 of a room holds them). The tail pass that writes the game's
+// texture is made again into ours (a draw: our RTV over the focus area; a dispatch: our UAV over the focus groups);
+// the passes after it read ours (a 2D view of its top mip) where they read the game's. At rest in kTailOursRest; our
+// own barriers around each use. Made again with its own RTV heap when the game's texture, the atlas or the view
+// format changes; let go when it leaves the tail (the pair buried).
+struct TailOurs {
+    ComPtr<ID3D12Resource> tex;
+    ComPtr<ID3D12DescriptorHeap> rtvHeap;  // (written once when made: a list recording elsewhere may bind it)
+    D3D12_RESOURCE_DESC made{};
+    DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;  // the RTV's format
+    uint64_t bytes = 0;
+};
+std::mutex tailOursLock;
+std::unordered_map<const void*, TailOurs> tailOurs;                            // by the game's texture (tailOursLock)
+std::vector<std::pair<uint64_t, ComPtr<ID3D12DescriptorHeap>>> tailHeapGrave;  // (tailOursLock)
+constexpr D3D12_RESOURCE_STATES kTailOursRest =
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+void tail_ours_bury(TailOurs& m) {  // (tailOursLock)
+    if (m.bytes) vramMade[kVramDisplayTail].fetch_sub(m.bytes, std::memory_order_relaxed);
+    m.bytes = 0;
+    bury(std::move(m.tex));
+    if (m.rtvHeap) tailHeapGrave.emplace_back(frames.load() + kGraveFrames, std::move(m.rtvHeap));
+}
+// Whether ours can stand in for `d` (an atlas-size 2D texture of one slice and one sample, no depth).
+bool tail_ours_can(const D3D12_RESOURCE_DESC& d) {
+    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1 &&
+           !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !planar_format(d.Format);
+}
+// Ours for the game's texture `game` (its RTV in `rtvFormat` when one is asked: DXGI_FORMAT_UNKNOWN for none), made or
+// made again as needed. Null with why.
+ID3D12Resource* tail_ours_for(const Geometry& g, ID3D12Resource* game, DXGI_FORMAT rtvFormat,
+                              D3D12_CPU_DESCRIPTOR_HANDLE* rtv, const char*& why) {
+    if (!device) return why = "no device yet", nullptr;
+    const D3D12_RESOURCE_DESC gd = real_desc(game);
+    if (gd.Width != 2ull * g.eyeW || gd.Height != g.eyeH || !tail_ours_can(gd))
+        return why = "the display tail's texture isn't one ours can stand in for", nullptr;
+    const D3D12_RESOURCE_DESC d{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        0,
+        gd.Width,
+        gd.Height,
+        1,
+        1,
+        gd.Format,
+        {1, 0},
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        gd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)};
+    std::lock_guard<std::mutex> lock(tailOursLock);
+    TailOurs& m = tailOurs[game];
+    const bool viewChanged = rtvFormat != DXGI_FORMAT_UNKNOWN && m.view != rtvFormat;
+    if (!m.tex || m.made.Width != d.Width || m.made.Height != d.Height || m.made.Format != d.Format ||
+        m.made.Flags != d.Flags || viewChanged) {
+        Own own;
+        ComPtr<ID3D12DescriptorHeap> rh;
+        const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+        if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+            FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rh))))
+            return why = "our RTV heap for the display tail's texture not made", nullptr;
+        const uint64_t bytes = alloc_bytes(device.Get(), d);
+        if (!vram_room_for(device.Get(), bytes, kVramDisplayTail))
+            return why = "our texture for the display tail left out (the video memory guard)", nullptr;
+        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        ComPtr<ID3D12Resource> made;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kTailOursRest, nullptr,
+                                                   IID_PPV_ARGS(&made)))) {
+            vramMade[kVramDisplayTail].fetch_sub(bytes, std::memory_order_relaxed);
+            return why = "our texture for the display tail not made (CreateCommittedResource failed)", nullptr;
+        }
+        const DXGI_FORMAT view = rtvFormat != DXGI_FORMAT_UNKNOWN ? rtvFormat : m.view;
+        if (rh && view != DXGI_FORMAT_UNKNOWN) {
+            D3D12_RENDER_TARGET_VIEW_DESC v{};
+            v.Format = view;
+            v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            rtvOriginal(device.Get(), made.Get(), &v, rh->GetCPUDescriptorHandleForHeapStart());
+        }
+        tail_ours_bury(m);
+        m.tex = made;
+        m.rtvHeap = rh;
+        m.made = d;
+        m.view = view;
+        m.bytes = bytes;
+        if (say(kSayTail, 96))
+            logf(
+                "d3d12 multiview: post: chain off: display tail texture %p %llux%u fmt %d flags 0x%x isn't a room: our "
+                "texture %p made for its focus views (at their places in the atlas)",
+                static_cast<void*>(game), static_cast<unsigned long long>(gd.Width), gd.Height,
+                static_cast<int>(gd.Format), static_cast<unsigned>(gd.Flags), static_cast<void*>(made.Get()));
+    }
+    if (rtv) {
+        if (!m.rtvHeap || m.view == DXGI_FORMAT_UNKNOWN) return why = "our texture has no render target view", nullptr;
+        *rtv = m.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    }
+    return m.tex.Get();
+}
+// Ours for the game's texture `game` when one was made (a reader's swap), else null.
+ID3D12Resource* tail_ours_of(const void* game) {
+    std::lock_guard<std::mutex> lock(tailOursLock);
+    const auto it = tailOurs.find(game);
+    return it != tailOurs.end() ? it->second.tex.Get() : nullptr;
+}
+// Whether `r` is one of ours (its state is kTailOursRest outside our own passes).
+bool tail_ours_is(const void* r) {
+    std::lock_guard<std::mutex> lock(tailOursLock);
+    for (const auto& [game, m] : tailOurs)
+        if (m.tex.Get() == r) return true;
+    return false;
+}
+// The game's textures still in the tail keep theirs; the others are let go; graves past their frames released.
+void tail_ours_keep(const std::vector<const void*>& keep) {
+    std::lock_guard<std::mutex> lock(tailOursLock);
+    for (auto it = tailOurs.begin(); it != tailOurs.end();)
+        if (std::find(keep.begin(), keep.end(), it->first) == keep.end()) {
+            tail_ours_bury(it->second);
+            it = tailOurs.erase(it);
+        } else {
+            ++it;
+        }
+    const uint64_t f = frames.load();
+    tailHeapGrave.erase(
+        std::remove_if(tailHeapGrave.begin(), tailHeapGrave.end(), [&](const auto& e) { return e.first <= f; }),
+        tailHeapGrave.end());
+}
+std::atomic<bool> tailOursOff{false};  // (the tests' control: no texture of ours, as before)
+// A display-referred texture's place in the display tail (display_tail's TailNode).
+TailNode tail_node_of(const void* x, const Geometry& g) {
+    auto* res = static_cast<ID3D12Resource*>(const_cast<void*>(x));
+    if (room_of(res)) return TailNode::kRoom;
+    if (!is_live(res)) return TailNode::kNo;
+    const D3D12_RESOURCE_DESC d = real_desc(res);
+    if (d.Width == 2ull * g.eyeW && d.Height == g.eyeH)
+        return tail_ours_can(d) && !tailOursOff.load(std::memory_order_relaxed) ? TailNode::kOurs : TailNode::kNo;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && veil_level(d.Width, d.Height, 2 * g.eyeW, g.eyeH))
+        return TailNode::kScaled;
+    return TailNode::kSide;
+}
+
 // The chain off, at the final pass: whether its input is display-referred (an LDR pass after the tonemap reads the
 // tonemap's output: the scene copy can't feed it). If so, its display tail (display_tail) kept for the passes of the
 // next frame, which make it again on slice 1 (the first fed from the scene copy); `live`: every tail room's slice 1
@@ -6074,10 +6269,11 @@ const char* final_tail(ID3D12Resource* const* reads, const DXGI_FORMAT* formats,
     std::vector<const void*> found;
     DisplayTail t;
     const bool mismatch = input && scene_feed_mismatch(inputFormat, sceneFormat);
-    if (mismatch) {
+    Geometry g;
+    if (mismatch && geometry_now(g)) {
         AcquireSRWLockShared(&graphLock);
         t = display_tail(
-            graph, input, [](const void* x) { return room_of(static_cast<ID3D12Resource*>(const_cast<void*>(x))); },
+            graph, input, [&](const void* x) { return tail_node_of(x, g); },
             [](const void* x) {
                 Room r{};
                 auto* res = static_cast<ID3D12Resource*>(const_cast<void*>(x));
@@ -6085,7 +6281,10 @@ const char* final_tail(ID3D12Resource* const* reads, const DXGI_FORMAT* formats,
             });
         ReleaseSRWLockShared(&graphLock);
         if (!t.why) found = t.rooms;
+    } else if (mismatch) {
+        t.why = "its input is display-referred while the scene copy is HDR, and no geometry yet";
     }
+    tail_ours_keep(found);
     const uint64_t now = frames.load(std::memory_order_relaxed);
     bool changed = false, fresh = !found.empty();
     {
@@ -6104,19 +6303,35 @@ const char* final_tail(ID3D12Resource* const* reads, const DXGI_FORMAT* formats,
     // (each change of what the final pass reads, the first one too: a run without a tail says so once)
     static std::atomic<int> saidMismatch{-1};
     if (!changed && found.empty() && saidMismatch.exchange(mismatch ? 1 : 0) != (mismatch ? 1 : 0)) changed = true;
-    if (changed && say(kSayTail, 32)) {
+    // (a texture's description for these lines: pointer, size, format, flags, debug name, how it was made)
+    const auto named = [&](const void* x) {
+        auto* res = static_cast<ID3D12Resource*>(const_cast<void*>(x));
+        if (!is_live(res)) return std::string("a texture no longer alive");
+        std::string d = describe_read(res, UINT32_MAX);
+        const D3D12_RESOURCE_DESC rd = real_desc(res);
+        d += std::string(" (") + (room_of(res) ? "a room" : room_verdict_name(room_verdict(rd, 2 * g.eyeW, g.eyeH))) +
+             ")";
+        return d;
+    };
+    if (changed && say(kSayTail, 96)) {
         if (found.empty()) {
-            logf("d3d12 multiview: post: chain off: no display tail now (the final pass reads %s): %s",
+            logf("d3d12 multiview: post: chain off: no display tail now (the final pass reads %s): %s%s%s",
                  mismatch ? "a display-referred input" : "an HDR input, fed from the scene copy",
-                 mismatch ? t.why : "as before");
+                 mismatch ? t.why : "as before", t.blocker ? "; it stops at " : "",
+                 t.blocker ? (named(t.blocker) + ": " + tail_node_name(tail_node_of(t.blocker, g))).c_str() : "");
         } else {
             std::string route;
-            for (const void* r : found) {
-                char one[64];
-                std::snprintf(one, sizeof(one), "%sroom %p (fmt %d)", route.empty() ? "" : " <- ", r,
-                              static_cast<int>(real_desc(static_cast<ID3D12Resource*>(const_cast<void*>(r))).Format));
+            for (size_t i = 0; i < found.size(); ++i) {
+                char one[96];
+                std::snprintf(
+                    one, sizeof(one), "%s%s %p (fmt %d)", route.empty() ? "" : " <- ",
+                    t.kinds[i] == TailNode::kRoom ? "room" : "ours for", found[i],
+                    static_cast<int>(real_desc(static_cast<ID3D12Resource*>(const_cast<void*>(found[i]))).Format));
                 route += one;
             }
+            for (const void* sd : t.sides)
+                logf("d3d12 multiview: post: chain off: display tail: side input %s read as it is, not followed",
+                     named(sd).c_str());
             logf(
                 "d3d12 multiview: post: chain off: the final pass's input %p is display-referred (fmt %d) while the "
                 "scene copy is HDR (fmt %d): its display tail %s, first fed from %zu HDR read(s) (%p): its passes made "
@@ -6160,6 +6375,11 @@ bool tail_pass(ID3D12Resource* const* targets, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i)
         if (std::find(post.tailRooms.begin(), post.tailRooms.end(), targets[i]) != post.tailRooms.end()) return true;
     return false;
+}
+// Whether the display tail holds anything now (a dispatch is then looked at for a write of one).
+bool tail_any() {
+    std::lock_guard<std::mutex> lock(post.tailLock);
+    return !post.tailRooms.empty() && post.tailFrame + 2 >= frames.load(std::memory_order_relaxed);
 }
 void tail_drawn(ID3D12Resource* const* targets, uint32_t n) {
     std::lock_guard<std::mutex> lock(post.tailLock);
@@ -8998,6 +9218,34 @@ bool remake_descriptor(const ViewRec& rec, uint32_t id, HeapRec& heap, UINT inde
                        ID3D12Resource* sceneInput = nullptr) {
     Room room;
     const D3D12_CPU_DESCRIPTOR_HANDLE to{dst};
+    // A display tail texture outside the room (the chain off): ours in its place, read through a 2D view of its top mip
+    // or written through a 2D UAV of mip 0 (ours has one mip); any other view refused (the eyes would show).
+    if (rec.resource && (rec.kind == 1 || rec.kind == 2) && !room_of(rec.resource))
+        if (ID3D12Resource* ours = tail_ours_of(rec.resource)) {
+            if (rec.kind == 1) {
+                if (!rec.hasDesc || rec.srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+                    rec.srv.Texture2D.MostDetailedMip != 0)
+                    return why = "a display tail texture read through other than a 2D view of its top mip", false;
+                D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                v.Format = rec.srv.Format;
+                v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                v.Shader4ComponentMapping = rec.srv.Shader4ComponentMapping;
+                v.Texture2D = {0, 1, 0, 0.0f};
+                if (!safe_srv(kSiteRemake, ours, &v))
+                    return why = "safe validation refused our tail texture's view", false;
+                srvOriginal(device.Get(), ours, &v, to);
+                return true;
+            }
+            if (!rec.hasDesc || rec.uav.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D || rec.uav.Texture2D.MipSlice ||
+                rec.counter)
+                return why = "a display tail texture written through other than a 2D UAV of mip 0", false;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
+            v.Format = rec.uav.Format;
+            v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            if (!safe_uav(kSiteRemake, ours, &v)) return why = "safe validation refused our tail texture's UAV", false;
+            uavOriginal(device.Get(), ours, nullptr, &v, to);
+            return true;
+        }
     // The final pass's chosen input outside the room (a compute pass's output): read as our scene copy through a 2D
     // view of its top mip; any other view of it keeps the eyes (refused: the focus image would show them).
     if (scene && sceneInput && rec.kind == 1 && rec.resource == sceneInput && !room_of(rec.resource)) {
@@ -9587,10 +9835,19 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     // goes on to stage 2 as before)
     plan.perEyeMay = true;
     if (!(opts.stages & kStagePost) || ownCalls || !is_active() || !device || !s.gamePso) return false;
-    if (!dispatch && !finalPass && (!s.roomTargets || s.otherRts || !full_screen_draw(vertices, instances)))
+    // (the chain off: a full-screen draw into one target that isn't a room: the pass graph's, a display tail's)
+    const bool plainTarget = !dispatch && !finalPass && !s.roomTargets && s.plainRt.resource && !opts.postChain &&
+                             full_screen_draw(vertices, instances);
+    if (!dispatch && !finalPass && !plainTarget &&
+        (!s.roomTargets || s.otherRts || !full_screen_draw(vertices, instances)))
         return false;  // (no room target, or a scene draw: per-eye territory)
-    // (the chain off: a pass into a room of the final pass's display tail is made again, final_tail)
-    const bool tailPass = !opts.postChain && !finalPass && !dispatch && tail_pass(s.targetRooms, s.targetRoomsN);
+    // (the chain off: a pass into a room or a texture of the final pass's display tail is made again, final_tail; a
+    // dispatch's, by the UAV it writes, below)
+    bool tailPass = !opts.postChain && !finalPass && !dispatch &&
+                    (plainTarget ? tail_pass(&s.plainRt.resource, 1) : tail_pass(s.targetRooms, s.targetRoomsN));
+    const bool tailMaybe = !opts.postChain && dispatch && tail_any();
+    ID3D12Resource* tailUav = nullptr;  // (a dispatch's UAV write of a display tail texture outside the room)
+    bool tailRoomUav = false;           // (... of a display tail room)
     Geometry g;
     if (!geometry_now(g)) return false;
     ID3D12RootSignature* root = dispatch ? s.computeRoot : s.gfxRoot;
@@ -9608,9 +9865,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     PassTally t;
     t.rootUav = (dispatch ? s.computeUavSet : s.gfxUavSet) != 0;
     t.directHeap = shape->directHeap;
-    t.roomTarget = finalPass || (!dispatch && s.roomRts > 0);  // (the final pass: its target ours in the focus pass)
+    // (the final pass, a display tail pass into a texture outside the room: their target ours in the focus pass)
+    t.roomTarget = finalPass || (!dispatch && s.roomRts > 0) || (plainTarget && tailPass);
     t.roomDepth = !dispatch && s.dsRoom;
-    t.otherTarget = !finalPass && !dispatch && s.otherRts > 0;
+    t.otherTarget = !finalPass && !dispatch && s.otherRts > 0 && !(plainTarget && tailPass);
     // The eye a draw's one viewport is over (a pending hand-back of that eye's is read as ours), else -1.
     int passEye = -1;
     if (!dispatch && s.vpN == 1) eye_of_viewport(g, s.vps[0], passEye);
@@ -9686,7 +9944,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             if (rec.kind == 2 && rec.resource && nWrites < 6 &&
                 std::find(writes, writes + nWrites, rec.resource) == writes + nWrites)
                 writes[nWrites++] = rec.resource;
-            if ((finalPass || tailPass) && rec.kind == 1 && rec.resource &&
+            if ((finalPass || tailPass || tailMaybe) && rec.kind == 1 && rec.resource &&
                 rec.dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D && nTexRead < 8 &&
                 std::find(texRead, texRead + nTexRead, rec.resource) == texRead + nTexRead) {
                 texReadFormat[nTexRead] =
@@ -9709,6 +9967,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             if (rec.kind == 1 && isRoom) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC v = rec.srv;
                 ++(rec.hasDesc && slice_srv(v) ? t.roomSrv : t.badView);
+                swap = true;
+            } else if (rec.kind == 1 && rec.resource && (finalPass || tailPass || tailMaybe) &&
+                       tail_ours_of(rec.resource)) {
+                ++t.roomSrv;  // (a display tail texture outside the room: read as ours, remake_descriptor)
                 swap = true;
             } else if (rec.kind == 1 && rec.resource && passEye >= 0 && (opts.stages & kStageDlss) &&
                        hand_pending(rec.resource, passEye, hand)) {
@@ -9734,6 +9996,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             } else if (rec.kind == 2 && isRoom) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC v = rec.uav;
                 ++(rec.hasDesc && slice_uav(v) ? t.roomUav : t.badView);
+                if (tailMaybe && tail_pass(&rec.resource, 1)) tailRoomUav = true;
                 const UINT mip = rec.hasDesc && rec.uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D
                                      ? rec.uav.Texture2D.MipSlice
                                      : 0;
@@ -9747,6 +10010,11 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                                     ? rec.uav.Texture2D.MipSlice
                                     : 0;
                 }
+            } else if (rec.kind == 2 && rec.resource && tailMaybe && rec.dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                       tail_pass(&rec.resource, 1)) {
+                ++t.roomUav;  // (a display tail texture outside the room: written as ours, remake_descriptor)
+                swap = true;
+                tailUav = rec.resource;
             } else if (rec.kind == 2) {
                 ++t.otherUav;
                 if (!rec.resource || (rec.w <= 1 && rec.h <= 1)) ++t.dummyUav;
@@ -9766,6 +10034,16 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         }
     }
     s.writesKnown = !t.unrecorded && !t.unboundedUav && !t.directHeap && !t.rootUav;
+    if (tailMaybe && (tailUav || tailRoomUav)) tailPass = true;
+    // (the chain off: a final pass whose only image is a display-referred atlas-size texture outside the room is a
+    // display tail's candidate: final_tail decides, not "reads no room texture")
+    if (finalPass && !opts.postChain && !t.roomSrv && !t.veils && !t.hands)
+        for (uint32_t i = 0; i < nTexRead; ++i)
+            if (!room_of(texRead[i]) && display_referred(texReadFormat[i]) && is_live(texRead[i]) &&
+                real_desc(texRead[i]).Width == 2ull * g.eyeW && real_desc(texRead[i]).Height == g.eyeH) {
+                ++t.roomSrv;
+                break;
+            }
     // The pass graph: what it writes from what it reads (the final pass: the root; a draw: its targets).
     if (finalPass) {
         nWrites = 0;
@@ -9776,6 +10054,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                 writes[nWrites++] = s.targetRooms[i];
         if (s.rtFirst && nWrites < 6 && std::find(writes, writes + nWrites, s.rtFirst) == writes + nWrites)
             writes[nWrites++] = s.rtFirst;
+        if (plainTarget && nWrites < 6) writes[nWrites++] = s.plainRt.resource;
     }
     if (nReads) {
         AcquireSRWLockExclusive(&graphLock);
@@ -9854,6 +10133,21 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                 for (uint32_t i = 0; i < nAtlasOther; ++i) left += atlasOtherRes[i] != sceneInput ? 1 : 0;
                 t.atlasOther = left;
             }
+        }
+    }
+    // A display tail pass into a texture outside the room: made again into ours (its RTV, or its UAV for a dispatch).
+    if (!why && tailPass && (plainTarget || tailUav)) {
+        ID3D12Resource* node = plainTarget ? s.plainRt.resource : tailUav;
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+        const char* oursWhy = nullptr;
+        if (ID3D12Resource* ours = tail_ours_for(g, node, plainTarget ? s.plainRt.format : DXGI_FORMAT_UNKNOWN,
+                                                 plainTarget ? &rtv : nullptr, oursWhy)) {
+            plan.tailNode = node;
+            plan.tailOurs = ours;
+            plan.tailOursRtv = rtv;
+            plan.tailOursUav = !plainTarget;
+        } else {
+            why = oursWhy;
         }
     }
     if (!why && dispatch) {
@@ -9987,7 +10281,12 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         return true;
     }
     post.doubled.fetch_add(1, std::memory_order_relaxed);
-    if (tailPass) tail_drawn(s.targetRooms, s.targetRoomsN), plan.tail = true;
+    if (tailPass && plan.tailNode)
+        tail_drawn(&plan.tailNode, 1), plan.tail = true;
+    else if (tailPass && dispatch)
+        tail_drawn(roomUavs, nRoomUav), plan.tail = true;
+    else if (tailPass)
+        tail_drawn(s.targetRooms, s.targetRoomsN), plan.tail = true;
     for (uint32_t i = 0; i < nRoomUav && dispatch; ++i) note_write(&s, roomUavs[i], true);
     plan.output = output;
     plan.outputMip = outputMip;
@@ -9995,25 +10294,43 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     return true;
 }
 
+// Ours for a display tail texture outside the room: to the state its doubled pass writes it in, or back.
+void tail_ours_barrier(List* l, const PostPlan& plan, bool to) {
+    if (!plan.tailOurs) return;
+    D3D12_RESOURCE_BARRIER b{};
+    const D3D12_RESOURCE_STATES use =
+        plan.tailOursUav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b.Transition = {plan.tailOurs, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, to ? kTailOursRest : use,
+                    to ? use : kTailOursRest};
+    barrierOriginal(l, 1, &b);
+}
 void post_begin(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
+    tail_ours_barrier(l, plan, true);
     if (dispatch) {
         for (uint32_t i = 0; i < plan.nSwaps; ++i) computeTableOriginal(l, plan.swaps[i].param, {plan.swaps[i].gpu});
         return;
     }
-    omOriginal(l, s.rtN, s.rtSecond, FALSE, nullptr);
+    if (plan.tailOurs)
+        omOriginal(l, 1, &plan.tailOursRtv, FALSE, nullptr);
+    else
+        omOriginal(l, s.rtN, s.rtSecond, FALSE, nullptr);
     viewportsOriginal(l, 1, &plan.vp);
     scissorsOriginal(l, 1, &plan.sc);
     for (uint32_t i = 0; i < plan.nSwaps; ++i) gfxTableOriginal(l, plan.swaps[i].param, {plan.swaps[i].gpu});
 }
 
 void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
+    tail_ours_barrier(l, plan, false);
     if (dispatch) {
         for (uint32_t i = 0; i < plan.nSwaps; ++i)
             computeTableOriginal(l, plan.swaps[i].param, {s.computeTables[plan.swaps[i].param]});
     } else {
         for (uint32_t i = 0; i < plan.nSwaps; ++i)
             gfxTableOriginal(l, plan.swaps[i].param, {s.gfxTables[plan.swaps[i].param]});
-        omOriginal(l, s.rtN, s.rtBoth, FALSE, s.dsBound ? &s.dsBoth : nullptr);
+        if (plan.tailOurs)
+            omOriginal(l, 1, &s.plainRtv, FALSE, nullptr);  // (the game's own target back: it bound no depth)
+        else
+            omOriginal(l, s.rtN, s.rtBoth, FALSE, s.dsBound ? &s.dsBoth : nullptr);
         if (s.vpN) viewportsOriginal(l, s.vpN, s.vps);
         if (s.scN) {
             scissorsOriginal(l, s.scN, s.scs);
@@ -10436,6 +10753,7 @@ struct FinalCapture {
     UINT tailRtN = 0;
     std::vector<ID3D12Resource*> tailTargets;
     std::vector<ComPtr<ID3D12Resource>> tailTargetRefs;
+    ComPtr<ID3D12Resource> tailOurs;  // (a tail pass into a texture outside the room: ours, drawn into at rest state)
     std::vector<FinalCapture> tail;
 };
 // A texture the final pass reads, for a refusal line: where it is bound, what it is, how it was made.
@@ -10646,11 +10964,19 @@ void aa_capture_tail(List* l, ListState& s, const PostPlan& plan) {
     FinalCapture c;
     if (!shape || !s.gamePso || s.renderPass) return aa_count("a display tail pass not captured (no state to draw it)");
     if (const char* why = aa_fill_capture(l, s, shape, plan, c)) return aa_count(why);
-    c.tailRtN = s.rtN;
-    std::memcpy(c.tailRtvs, s.rtSecond, sizeof(c.tailRtvs[0]) * s.rtN);
-    for (uint32_t i = 0; i < s.targetRoomsN; ++i) {
-        c.tailTargets.push_back(s.targetRooms[i]);
-        c.tailTargetRefs.emplace_back(s.targetRooms[i]);
+    if (plan.tailOurs) {  // (its target the game's texture outside the room: ours drawn into)
+        c.tailRtN = 1;
+        c.tailRtvs[0] = plan.tailOursRtv;
+        c.tailTargets.push_back(plan.tailNode);
+        c.tailTargetRefs.emplace_back(plan.tailNode);
+        c.tailOurs = plan.tailOurs;
+    } else {
+        c.tailRtN = s.rtN;
+        std::memcpy(c.tailRtvs, s.rtSecond, sizeof(c.tailRtvs[0]) * s.rtN);
+        for (uint32_t i = 0; i < s.targetRoomsN; ++i) {
+            c.tailTargets.push_back(s.targetRooms[i]);
+            c.tailTargetRefs.emplace_back(s.targetRooms[i]);
+        }
     }
     std::vector<FinalCapture> gone;
     std::lock_guard<std::mutex> lock(aaJobLock);
@@ -11860,6 +12186,16 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         // the focus AA just wrote; then the final pass reads them.
         for (const FinalCapture& t : f.tail) {
             std::vector<D3D12_RESOURCE_BARRIER> rt, unrt;
+            if (t.tailOurs) {  // (ours, at rest: drawn into, back to rest)
+                D3D12_RESOURCE_BARRIER b{};
+                b.Transition = {t.tailOurs.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kTailOursRest,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET};
+                barrierOriginal(l, 1, &b);
+                redraw(t, t.tailRtvs, t.tailRtN);
+                std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                barrierOriginal(l, 1, &b);
+                continue;
+            }
             for (ID3D12Resource* x : t.tailTargets) {
                 D3D12_RESOURCE_STATES now = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;  // (as `to` left it)
                 for (const D3D12_RESOURCE_BARRIER& b : back)
@@ -11879,7 +12215,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             redraw(t, t.tailRtvs, t.tailRtN);
             if (!unrt.empty()) barrierOriginal(l, static_cast<UINT>(unrt.size()), unrt.data());
         }
-        if (!f.tail.empty() && say(kSayTail, 32))
+        if (!f.tail.empty() && say(kSayTailDeferred, 8))
             logf(
                 "d3d12 multiview: post: focus aa: the display tail's %zu pass(es) drawn again in our deferred list "
                 "before the final pass (the first from the scene copy with the focus AA in it)",
@@ -13123,7 +13459,7 @@ std::string vram_footprint() {
     auto mb = [](uint64_t v) { return std::to_string((v + (1 << 19)) >> 20); };
     std::string t = "ours: rooms' second slices " + mb(roomSliceBytes.load()) + " MB (" +
                     std::to_string(roomsLive.load()) + " rooms, " + mb(roomBytes.load()) + " MB both slices)";
-    for (uint32_t w = 0; w <= kVramMask; ++w) {
+    for (uint32_t w = 0; w <= kVramDisplayTail; ++w) {
         if (w == kVramRoom || !vramMade[w].load()) continue;
         t += std::string(", ") + kVramNames[w] + (w == kVramAa ? " " : " (made) ") + mb(vramMade[w].load()) + " MB";
     }
@@ -14159,6 +14495,9 @@ void coverage_gate(double share, uint32_t inARow) {
 }
 void final_input_rooms_only(bool on) {
     finalRoomsOnly.store(on);
+}
+void tail_ours_off(bool on) {
+    tailOursOff.store(on);
 }
 void deferred_tail_off(bool on) {
     deferredTailOff.store(on);

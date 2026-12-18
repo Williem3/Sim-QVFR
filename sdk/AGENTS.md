@@ -420,10 +420,16 @@ pass and switches them in. What each side does:
   is HDR (fmt G): its display tail room P (fmt F) <- ..., first fed from N HDR read(s) (Q): ...`), makes those passes
   (full-screen draws) again on slice 1 from the next frame, the first one fed from the scene copy (`post: the display
   tail's first pass input ...`), and the final pass then reads their slice 1. Until each tail room's slice 1 is drawn
-  this frame or last, or when the lineage can't be followed (a display-referred texture outside the room, a pass not
-  seen, more than 8 passes, no HDR image above them, a tail pass that is a dispatch), the final pass stays single with
-  the reason (`post: final pass ... kept single: its input is display-referred ...`): the periphery alone, never a
-  wrong image. With focus_aa's deferred list, the tail's passes are drawn again there before the final pass, so the
+  this frame or last, or when the lineage can't be followed (the eyes at another scale of the atlas, an atlas-size
+  texture no texture of ours can stand in for, a pass not seen, more than 8 passes, no HDR image above them), the final
+  pass stays single with the reason (`post: final pass ... kept single: its input is display-referred ...`; the
+  `no display tail now` line names the texture it stops at: pointer, size, format, flags, name, room verdict): the
+  periphery alone, never a wrong image. Only the image's lineage is followed: a display-referred input of another size
+  (a colour LUT, a noise or vignette texture) is a side input, read as it is (`display tail: side input ... read as it
+  is, not followed`). A tail pass may be a draw or a dispatch; an atlas-size tail texture outside the room (a plain
+  target, a UAV-only texture) gets a texture of ours holding its focus views (`display tail texture P ... isn't a room:
+  our texture T made for its focus views`): its pass is made again into ours (our RTV, or our UAV over the focus
+  groups), the passes after it read ours (a 2D view of its top mip). With focus_aa's deferred list, the tail's passes are drawn again there before the final pass, so the
   focus AA reaches them (`post: focus aa: the display tail's N pass(es) drawn again in our deferred list ...`). Each
   change of the game's AA or post path as the final pass sees it is one line (`post: the game's AA or post path
   changed: the scene colour P at N sample(s) (was M), the final pass pipeline ... (was ...)`). On (`=1`), every post

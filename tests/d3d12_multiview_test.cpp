@@ -977,39 +977,58 @@ void post_logic_checks() {
         check(onceOk && oldImageLines == 30 && oldVerdictLines == 30,
               "log once: values that come back in turn are named once, not every frame");
     }
-    // The display tail: the final pass reads L2 <- L1 <- N (two display-referred rooms after an HDR image): both rooms,
-    // N the head. Control: a display-referred texture outside the room between them: refused, named.
+    // The display tail: the final pass reads L2 <- L1 <- N (two display-referred textures after an HDR image): both
+    // followed, N the head; L1 outside the room is ours. The tonemap (L1's pass) also reads a 256x16 RGBA8 colour LUT:
+    // a side input, read as it is and not followed (before this it refused the tail: a display-referred texture outside
+    // the room). Controls: a half-atlas RGBA8 input (the eyes at another scale) and an unseen writer still refuse, named.
     {
-        int n = 0, l1 = 0, l2 = 0, d = 0;
-        auto isRoom = [&](const void* x) { return x == &l1 || x == &l2; };
+        int n = 0, l1 = 0, l2 = 0, lut = 0, half = 0;
+        auto kindOf = [&](const void* x) {
+            return x == &l2    ? mv::TailNode::kRoom
+                   : x == &l1  ? mv::TailNode::kOurs
+                   : x == &lut ? mv::TailNode::kSide
+                               : mv::TailNode::kScaled;
+        };
         auto fmt = [&](const void* x) { return x == &n ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM; };
         mv::PassGraph pg;
         pg.wrote(&l1, &n);
+        pg.wrote(&l1, &lut);
         pg.wrote(&l2, &l1);
         pg.wrote(mv::final_root(), &l2);
-        const mv::DisplayTail dt = mv::display_tail(pg, &l2, isRoom, fmt);
+        const mv::DisplayTail dt = mv::display_tail(pg, &l2, kindOf, fmt);
         const bool chainOk = !dt.why && dt.rooms.size() == 2 && dt.rooms[0] == &l2 && dt.rooms[1] == &l1 &&
-                             dt.heads.size() == 1 && dt.heads[0] == &n;
+                             dt.kinds[1] == mv::TailNode::kOurs && dt.heads.size() == 1 && dt.heads[0] == &n &&
+                             dt.sides.size() == 1 && dt.sides[0] == &lut;
+        // (the old rule: a display-referred input outside the room refuses: the LUT as one ours can't stand in for)
+        auto oldKind = [&](const void* x) {
+            return x == &l2 ? mv::TailNode::kRoom : x == &lut || x == &l1 ? mv::TailNode::kNo : mv::TailNode::kScaled;
+        };
+        const mv::DisplayTail old = mv::display_tail(pg, &l2, oldKind, fmt);
         const bool mismatch = mv::scene_feed_mismatch(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT) &&
                               !mv::scene_feed_mismatch(DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) &&
                               !mv::scene_feed_mismatch(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM);
-        mv::PassGraph pc;
-        pc.wrote(&d, &n);
-        pc.wrote(&l1, &d);
+        mv::PassGraph pc;  // (L1's pass reads a half-atlas RGBA8 image)
+        pc.wrote(&l1, &n);
+        pc.wrote(&l1, &half);
         pc.wrote(&l2, &l1);
-        const mv::DisplayTail c = mv::display_tail(pc, &l2, isRoom, fmt);
+        const mv::DisplayTail c = mv::display_tail(pc, &l2, kindOf, fmt);
         mv::PassGraph pu;  // (L1's writer never seen)
         pu.wrote(&l2, &l1);
-        const mv::DisplayTail u = mv::display_tail(pu, &l2, isRoom, fmt);
-        std::printf("d3d12 multiview gate F1 display tail logic: chain=%d mismatch=%d unseen_refused=%d -> %s\n",
-                    chainOk, mismatch, u.why != nullptr, chainOk && mismatch && u.why ? "PASS" : "CHECK (see above)");
+        const mv::DisplayTail u = mv::display_tail(pu, &l2, kindOf, fmt);
         std::printf(
-            "d3d12 multiview gate F1 display tail logic control: a display texture outside the room on it, "
-            "refused=%d -> %s\n",
-            c.why != nullptr, c.why ? "FAIL as it must" : "CHECK (followed)");
-        check(chainOk && mismatch && u.why && c.why,
-              "display tail: every display-referred room between the final pass and the HDR image, the HDR read its "
-              "head; a texture outside the room or an unseen writer on it refuses");
+            "d3d12 multiview gate F1 display tail logic: chain=%d (ours=%d side_skipped=%zu) mismatch=%d "
+            "unseen_refused=%d (named %d) -> %s\n",
+            chainOk, chainOk && dt.kinds[1] == mv::TailNode::kOurs, dt.sides.size(), mismatch, u.why != nullptr,
+            u.blocker == &l1, chainOk && mismatch && u.why && u.blocker == &l1 ? "PASS" : "CHECK (see above)");
+        std::printf(
+            "d3d12 multiview gate F1 display tail logic control: the old rule on the LUT refused=%d; a half-atlas "
+            "input "
+            "refused=%d (named %d) -> %s\n",
+            old.why != nullptr, c.why != nullptr, c.blocker == &half,
+            old.why && c.why && c.blocker == &half ? "FAIL as it must" : "CHECK (followed)");
+        check(chainOk && mismatch && u.why && u.blocker == &l1 && old.why && c.why && c.blocker == &half,
+              "display tail: the image's lineage followed through rooms and textures of ours, side inputs (a LUT) "
+              "read as they are; the eyes at another scale or an unseen writer refuse, the texture named");
     }
 }
 
@@ -6590,9 +6609,6 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     // into the submitted image. The tonemap is made again on slice 1 fed from the scene copy, the
                     // final pass reads L's slice 1: the focus image is the tonemap of the scene's slice 1. Control:
                     // no tail (the old way): the copy fed the HDR scene copy, the tonemap skipped, a wrong image.
-                    // Then L3 (a room) written by a dispatch: its tail pass isn't a draw made again, so its slice 1
-                    // is never drawn: the final pass stays single (no image); its control: the old way shows the HDR
-                    // scene copy as the image.
                     constexpr char kCopyPs[] = R"(
 Texture2D<float4> A : register(t0);
 float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0)); })";
@@ -6750,24 +6766,193 @@ float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0
                           "chain off, a display-referred final input: its display tail (the tonemap into a room) made "
                           "again on slice 1 from the scene copy, the final pass on its slice 1: the focus image is "
                           "the tonemap of the scene's slice 1; without the tail, a wrong image");
-                    // L3 by a dispatch: refused (single, the periphery alone); the old way shows a wrong image.
+                    // The display tail's other shapes. Each image compared with its expected one (sRGB-encoded, as
+                    // the swap chain image holds it); an 8-bit UNORM image in between holds linear values, so those
+                    // compare within 4/255 (its quantization near black, sRGB-encoded).
+                    auto wrongAgainst = [&](const std::vector<float>& want, double tol, float scale) {
+                        ID3D12Resource* img = nullptr;
+                        if (!mv::debug_image(img, fillState) || !img || img->GetDesc().Width != areaW) return -1;
+                        const std::vector<uint8_t> q = bytes8(img, fillState, areaW, areaH, img->GetDesc().Format);
+                        int wrong = 0;
+                        for (UINT y = 0; y < areaH; ++y)
+                            for (UINT x = 0; x < areaW; ++x)
+                                for (int c = 0; c < 3; ++c)
+                                    wrong += close_to(q[y * 512 + x * 4 + c] / 255.0,
+                                                      srgb(want[(y * kAtlasW + x) * 4 + c] * scale), tol)
+                                                 ? 0
+                                                 : 1;
+                        return wrong;
+                    };
+                    // (1) L3, a room, written by a dispatch from the scene colour (x 0.001): a dispatch tail pass (the
+                    // head) made again on slice 1 from the scene copy. Control: no tail: the copy fed the HDR scene
+                    // copy, a wrong image.
+                    r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 960), cpuAt(stage.Get(), 0),
+                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);  // the scene colour
+                    r.device->CreateUnorderedAccessView(l3Tex.Get(), nullptr, &l3u, cpuAt(big.Get(), 961));  // L3
+                    auto l3Scaled = [&]() {
+                        begin(nullptr);
+                        D3D12_RESOURCE_BARRIER b2[2] = {};
+                        b2[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        b2[1].Transition = {l3Tex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                        r.list->ResourceBarrier(2, b2);
+                        r.list->SetPipelineState(csPso2.Get());
+                        r.list->SetComputeRootSignature(cRoot.Get());
+                        r.list->SetComputeRootDescriptorTable(0, gpuAt(960));
+                        r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+                        for (auto& x : b2) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                        r.list->ResourceBarrier(2, b2);
+                        run();
+                    };
+                    auto roomDispatchFrame = [&]() {
+                        record(true);
+                        l3Scaled();
+                        copyFinal(l3Tex.Get(), 910);
+                        mv::frame_from(g, 1.0, 0);
+                    };
+                    record(true);
+                    const std::vector<float> scene1 = read_slice(r, colour.Get(), 1);
+                    mv::frame_from(g, 1.0, 0);
                     mv::display_tail_off(true);
-                    const uint64_t oldL2Passes = mv::final_passes();
-                    for (int i = 0; i < 3; ++i) tailFrame(false);
-                    const bool oldL2Doubled = mv::final_passes() > oldL2Passes;
+                    for (int i = 0; i < 3; ++i) roomDispatchFrame();
+                    const int r3Old = wrongAgainst(scene1, 4.0 / 255, 0.001f);
                     mv::display_tail_off(false);
-                    tailFrame(false);
-                    const uint64_t l2Passes0 = mv::final_passes();
-                    for (int i = 0; i < 3; ++i) tailFrame(false);
-                    const bool l2Single = mv::final_passes() == l2Passes0;
-                    const bool l2Ok = l2Single && mv::post_source() == 0 && errors("display tail refused") == 0;
-                    std::printf("d3d12 multiview gate F1 display tail refused: single=%d source=%d -> %s\n",
-                                l2Single ? 1 : 0, mv::post_source(), l2Ok ? "PASS" : "CHECK (drawn)");
-                    std::printf("d3d12 multiview gate F1 display tail refused control: no tail, doubled=%d -> %s\n",
-                                oldL2Doubled ? 1 : 0, oldL2Doubled ? "FAIL as it must" : "CHECK (kept single anyway)");
-                    check(l2Ok && oldL2Doubled,
-                          "chain off: a display tail that can't be drawn (its pass a dispatch, not a draw made "
-                          "again) keeps the final pass single (no wrong image); the old way drew it from the scene");
+                    for (int i = 0; i < 3; ++i) roomDispatchFrame();
+                    const uint64_t r3Passes0 = mv::final_passes();
+                    roomDispatchFrame();
+                    const bool r3Doubled = mv::final_passes() > r3Passes0;
+                    const int r3Wrong = wrongAgainst(scene1, 4.0 / 255, 0.001f);
+                    const bool r3Ok = r3Doubled && r3Wrong == 0 && errors("display tail dispatch room") == 0;
+                    std::printf(
+                        "d3d12 multiview gate F1 display tail dispatch into a room: doubled=%d image_wrong=%d of %u -> "
+                        "%s\n",
+                        r3Doubled ? 1 : 0, r3Wrong, areaW * areaH * 3, r3Ok ? "PASS" : "CHECK (see the FAIL lines)");
+                    std::printf(
+                        "d3d12 multiview gate F1 display tail dispatch into a room control: no tail, image_wrong=%d -> "
+                        "%s\n",
+                        r3Old, r3Old != 0 ? "FAIL as it must" : "CHECK (right anyway)");
+                    check(r3Ok && r3Old != 0,
+                          "chain off: a display tail pass that is a dispatch into a room (the tonemap's place) made "
+                          "again on slice 1 from the scene copy; without the tail, a wrong image");
+                    // (2) The tonemap into X2, an sRGB render target outside the room, the copy reads X2: the tonemap
+                    // made again into ours, the copy reads ours. Control: no texture of ours (the tail refused, as
+                    // before this change): the final pass single, no image.
+                    // (3) The tonemap into L (a room), a dispatch copies L into X, a UAV-only UNORM texture outside the
+                    // room, the copy reads X: the dispatch made again into ours. Control: no texture of ours, refused.
+                    // (the game's, made while rooms are off: live textures outside the room)
+                    ComPtr<ID3D12Resource> x2Tex, xTex;
+                    mv::set_touch(false, true);
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ld,
+                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                      IID_PPV_ARGS(&x2Tex));
+                    D3D12_RESOURCE_DESC xd = ld;
+                    xd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    xd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &xd,
+                                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                      IID_PPV_ARGS(&xTex));
+                    mv::set_touch(true, true);
+                    ComPtr<ID3D12DescriptorHeap> xHeap;
+                    r.device->CreateDescriptorHeap(&lhd, IID_PPV_ARGS(&xHeap));
+                    const D3D12_CPU_DESCRIPTOR_HANDLE x2Rtv = xHeap->GetCPUDescriptorHandleForHeapStart();
+                    r.device->CreateRenderTargetView(x2Tex.Get(), &lv, x2Rtv);
+                    // (views made in the CPU heap and copied, as a game does: a texture outside the room)
+                    r.device->CreateShaderResourceView(x2Tex.Get(), &ls, cpuAt(stage.Get(), 13));
+                    r.device->CreateShaderResourceView(xTex.Get(), &l3s, cpuAt(stage.Get(), 14));
+                    r.device->CreateUnorderedAccessView(xTex.Get(), nullptr, &l3u, cpuAt(stage.Get(), 15));
+                    for (UINT k = 0; k < 3; ++k) {
+                        r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 930 + k), cpuAt(stage.Get(), 13),
+                                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 950 + k), cpuAt(stage.Get(), 14),
+                                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    }
+                    r.device->CreateShaderResourceView(lTex.Get(), &ls, cpuAt(big.Get(), 940));  // L (a room)
+                    r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 941), cpuAt(stage.Get(), 15),
+                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    auto copyFrom = [&](ID3D12Resource* from, UINT at, D3D12_RESOURCE_STATES st) {
+                        begin(copyPso.Get());
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {from, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, st,
+                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(1, &b);
+                        r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                        const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                        r.list->RSSetViewports(1, &whole);
+                        r.list->RSSetScissorRects(1, &sc);
+                        r.list->SetGraphicsRootSignature(gRoot.Get());
+                        r.list->SetGraphicsRootDescriptorTable(0, gpuAt(at));
+                        r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        r.list->DrawInstanced(3, 1, 0, 0);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        r.list->ResourceBarrier(1, &b);
+                        run();
+                    };
+                    auto lIntoX = [&]() {  // the dispatch: L copied into X
+                        begin(nullptr);
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {lTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(1, &b);
+                        r.list->SetPipelineState(finalPso.Get());
+                        r.list->SetComputeRootSignature(cRoot.Get());
+                        r.list->SetComputeRootDescriptorTable(0, gpuAt(940));
+                        r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        r.list->ResourceBarrier(1, &b);
+                        run();
+                    };
+                    auto plainDrawFrame = [&]() {
+                        record(true);
+                        writeN();
+                        tonemapInto(x2Tex.Get(), x2Rtv);
+                        copyFrom(x2Tex.Get(), 930, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        mv::frame_from(g, 1.0, 0);
+                    };
+                    auto plainDispatchFrame = [&]() {
+                        record(true);
+                        writeN();
+                        tonemapInto(lTex.Get(), lRtv);
+                        lIntoX();
+                        copyFrom(xTex.Get(), 950, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        mv::frame_from(g, 1.0, 0);
+                    };
+                    const bool xOutside = !mv::is_room(x2Tex.Get()) && !mv::is_room(xTex.Get());
+                    auto runCase = [&](auto frame, double tol, int& wrong, bool& doubled, bool& ctlSingle) {
+                        mv::tail_ours_off(true);  // (control first: no texture of ours)
+                        for (int i = 0; i < 3; ++i) frame();
+                        const uint64_t c0 = mv::final_passes();
+                        for (int i = 0; i < 2; ++i) frame();
+                        ctlSingle = mv::final_passes() == c0;
+                        mv::tail_ours_off(false);
+                        for (int i = 0; i < 3; ++i) frame();  // (the tail found, ours made, drawn)
+                        const uint64_t p0 = mv::final_passes();
+                        frame();
+                        doubled = mv::final_passes() > p0;
+                        wrong = wrongAgainst(want1, tol, 1.0f);
+                    };
+                    int x2Wrong = -1, xWrong = -1;
+                    bool x2Doubled = false, xDoubled = false, x2Ctl = false, xCtl = false;
+                    runCase(plainDrawFrame, 1.5 / 255, x2Wrong, x2Doubled, x2Ctl);
+                    runCase(plainDispatchFrame, 4.0 / 255, xWrong, xDoubled, xCtl);
+                    const int oursErrors = errors("display tail ours");
+                    const bool oursOk =
+                        xOutside && x2Doubled && x2Wrong == 0 && xDoubled && xWrong == 0 && oursErrors == 0;
+                    std::printf(
+                        "d3d12 multiview gate F1 display tail ours: outside_the_room=%d; a draw into one: doubled=%d "
+                        "image_wrong=%d; a dispatch into one: doubled=%d image_wrong=%d (of %u) -> %s\n",
+                        xOutside ? 1 : 0, x2Doubled ? 1 : 0, x2Wrong, xDoubled ? 1 : 0, xWrong, areaW * areaH * 3,
+                        oursOk ? "PASS" : "CHECK (see the FAIL lines)");
+                    std::printf(
+                        "d3d12 multiview gate F1 display tail ours control: no texture of ours, the final pass single "
+                        "(draw %d, dispatch %d) -> %s\n",
+                        x2Ctl ? 1 : 0, xCtl ? 1 : 0, x2Ctl && xCtl ? "FAIL as it must" : "CHECK (drawn)");
+                    check(oursOk && x2Ctl && xCtl,
+                          "chain off: a display tail texture outside the room (a draw's target, a dispatch's UAV): "
+                          "its pass made again into a texture of ours, the next pass reads ours: the focus image the "
+                          "tonemap of the scene's slice 1; without ours, refused");
                 }
                 // ---- focus_aa as ACE drives it (the chain off): an offline fixture of ACE's frame, checked on PIXELS.
                 // Each frame: S the stereo scene (colour and depth rooms), V a stereo velocity pass (a vectors room,
@@ -7463,6 +7648,8 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                     // the final pass, so the mark reaches the focus image. Control: the tail not drawn again there
                     // (its passes once, in the game's list, before the AA): no mark.
                     int tailMarked = 0, tailCtlMarked = 0, tailRest = 0;
+                    int oursMarked = 0, oursCtlMarked = 0, oursRest = 0;
+                    bool oursOutside = false;
                     {
                         static const char kCopyPs2[] = R"(
 Texture2D<float4> A : register(t0);
@@ -7497,6 +7684,10 @@ float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0
                         ls2.Texture2D.MipLevels = 1;
                         for (UINT k = 0; k < 3; ++k)
                             r.device->CreateShaderResourceView(lAce.Get(), &ls2, cpuAt(big.Get(), 1400 + k));
+                        // (the tail's texture: L, a room; then LX, one outside the room: a texture of ours for it)
+                        ID3D12Resource* tailTex = lAce.Get();
+                        D3D12_CPU_DESCRIPTOR_HANDLE tailRtv = lAceRtv;
+                        UINT tailTable = 1400;
                         auto tailArmed = [&]() {  // the trigger, the tonemap into L, the copy: one list
                             begin(tonemapPso.Get());
                             D3D12_RESOURCE_BARRIER b3[3] = {};
@@ -7525,7 +7716,7 @@ float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0
                                 mv::focus_aa_arm(in);
                             }
                             const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
-                            r.list->OMSetRenderTargets(1, &lAceRtv, FALSE, nullptr);
+                            r.list->OMSetRenderTargets(1, &tailRtv, FALSE, nullptr);
                             r.list->RSSetViewports(1, &whole);
                             r.list->RSSetScissorRects(1, &sc);
                             r.list->SetGraphicsRootSignature(gRoot.Get());
@@ -7533,13 +7724,13 @@ float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0
                             r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                             r.list->DrawInstanced(3, 1, 0, 0);
                             D3D12_RESOURCE_BARRIER lb{};
-                            lb.Transition = {lAce.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            lb.Transition = {tailTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                              D3D12_RESOURCE_STATE_RENDER_TARGET,
                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
                             r.list->ResourceBarrier(1, &lb);
                             r.list->SetPipelineState(copyPso2.Get());
                             r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
-                            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(1400));
+                            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(tailTable));
                             r.list->DrawInstanced(3, 1, 0, 0);
                             std::swap(lb.Transition.StateBefore, lb.Transition.StateAfter);
                             r.list->ResourceBarrier(1, &lb);
@@ -7582,7 +7773,51 @@ float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0
                             tailMarked += !tailImg.empty() && !tailCtlImg.empty() && d.first >= 4 * 4 * 2 ? 1 : 0;
                             tailRest = std::max(tailRest, d.second);
                         }
+                        // LX outside the room: the tonemap made again into ours, drawn again in our deferred list.
+                        ComPtr<ID3D12Resource> lAceX;
+                        mv::set_touch(false, true);  // (the game's, made while rooms are off: outside the room)
+                        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ld2,
+                                                          D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                          IID_PPV_ARGS(&lAceX));
+                        mv::set_touch(true, true);
+                        ComPtr<ID3D12DescriptorHeap> lxh;
+                        r.device->CreateDescriptorHeap(&lhd2, IID_PPV_ARGS(&lxh));
+                        r.device->CreateRenderTargetView(lAceX.Get(), &lv2, lxh->GetCPUDescriptorHandleForHeapStart());
+                        for (UINT k = 0; k < 3; ++k)
+                            r.device->CreateShaderResourceView(lAceX.Get(), &ls2, cpuAt(big.Get(), 1410 + k));
+                        tailTex = lAceX.Get();
+                        tailRtv = lxh->GetCPUDescriptorHandleForHeapStart();
+                        tailTable = 1410;
+                        oursOutside = !mv::is_room(lAceX.Get());
+                        mv::deferred_tail_off(true);  // (control first)
+                        for (int fr = 0; fr < 4; ++fr) frameTail();
+                        const std::vector<uint8_t> oursCtlImg = focusImg();
+                        oursCtlMarked = oursCtlImg.empty() ? -1 : cornerDiff(oursCtlImg, plainImg).first;
+                        mv::deferred_tail_off(false);
+                        for (int fr = 0; fr < 2; ++fr) frameTail();
+                        for (int fr = 0; fr < 4; ++fr) {
+                            frameTail();
+                            const std::vector<uint8_t> img2 = focusImg();
+                            const auto d = cornerDiff(img2, oursCtlImg);
+                            oursMarked += !img2.empty() && !oursCtlImg.empty() && d.first >= 4 * 4 * 2 ? 1 : 0;
+                            oursRest = std::max(oursRest, d.second);
+                        }
                     }
+                    const bool oursAaOk =
+                        oursOutside && oursMarked == 4 && oursRest == 0 && errors("ace fixture tail ours") == 0;
+                    std::printf(
+                        "d3d12 multiview gate focus aa ace fixture display tail ours: the tonemap's target outside the "
+                        "room=%d, the AA's mark through ours drawn again in our deferred list, frames marked %d of 4, "
+                        "other texels changed %d -> %s\n",
+                        oursOutside ? 1 : 0, oursMarked, oursRest, oursAaOk ? "PASS" : "CHECK");
+                    std::printf(
+                        "d3d12 multiview gate focus aa ace fixture display tail ours control: the tail not drawn again "
+                        "there, marked texels %d -> %s\n",
+                        oursCtlMarked, oursCtlMarked == 0 ? "FAIL as it must" : "CHECK (marked anyway)");
+                    check(
+                        oursAaOk && oursCtlMarked == 0,
+                        "focus aa with a display tail outside the room: ours drawn again after the AA in our deferred "
+                        "list carries the AA into the focus image; drawn once (before it), it can't");
                     const bool tailAaOk = tailMarked == 4 && tailRest == 0 && errors("ace fixture tail") == 0;
                     std::printf(
                         "d3d12 multiview gate focus aa ace fixture display tail: the AA's mark through the tail drawn "

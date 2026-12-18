@@ -1890,28 +1890,67 @@ struct SeenOnce {
 // the HDR scene copy. Its display tail: the display-referred rooms on its input's lineage (`rooms`, the input first),
 // each made again on slice 1, and the HDR textures the first of them reads (`heads`: the tonemap's input, fed from the
 // scene copy). `why` (a full refusal text) when the lineage can't be followed.
+// What a display-referred texture on the final pass's lineage is to its display tail: a room (its slice 1 drawn), an
+// atlas-size texture outside the room (a texture of ours holds its focus views), a side input of another size (a
+// colour LUT, a noise or vignette texture: the same for both eyes, read as it is and not followed), the eyes at another
+// scale of the atlas (refused: read in the eye layout at focus coordinates), or one ours can't stand in for (an array,
+// multisampled, depth: refused).
+enum class TailNode { kRoom, kOurs, kSide, kScaled, kNo };
+inline const char* tail_node_name(TailNode k) {
+    switch (k) {
+        case TailNode::kRoom:
+            return "a room";
+        case TailNode::kOurs:
+            return "atlas-size, not a room: a texture of ours holds its focus views";
+        case TailNode::kSide:
+            return "a side input of another size (read as it is)";
+        case TailNode::kScaled:
+            return "the eyes at another scale of the atlas";
+        default:
+            return "atlas-size but no texture of ours can stand in (an array, multisampled or depth)";
+    }
+}
 struct DisplayTail {
-    std::vector<const void*> rooms;
+    std::vector<const void*> rooms;  // the nodes followed (rooms and ours), the input first
+    std::vector<TailNode> kinds;     // each one's kind (kRoom or kOurs)
+    std::vector<const void*> sides;  // side inputs skipped
     std::vector<const void*> heads;
+    const void* blocker = nullptr;  // the node that refused it (`why`), if one did
     const char* why = nullptr;
 };
 inline bool scene_feed_mismatch(DXGI_FORMAT input, DXGI_FORMAT scene) {
     return display_referred(input) && colour_rank(scene) > 0 && !display_referred(scene);
 }
-template <class IsRoom, class FormatOf>
-DisplayTail display_tail(const PassGraph& g, const void* input, IsRoom&& isRoom, FormatOf&& formatOf, size_t most = 8) {
+// `kindOf(x)`: the TailNode of a display-referred texture x (the caller's sizes and rooms).
+template <class KindOf, class FormatOf>
+DisplayTail display_tail(const PassGraph& g, const void* input, KindOf&& kindOf, FormatOf&& formatOf, size_t most = 8) {
     DisplayTail t;
     std::vector<const void*> todo{input};
     for (size_t i = 0; i < todo.size(); ++i) {
         const void* x = todo[i];
-        if (!isRoom(x)) {
+        const TailNode k = kindOf(x);
+        if (k == TailNode::kSide && i) {  // (a side input of a tail pass: not the image's lineage)
+            t.sides.push_back(x);
+            continue;
+        }
+        if (k != TailNode::kRoom && k != TailNode::kOurs) {
+            t.blocker = x;
             t.why =
-                "its input is display-referred (a pass after the tonemap) while the scene copy is HDR, and a "
-                "display-referred texture on its lineage isn't a room texture (no slice 1 to draw it into)";
+                k == TailNode::kScaled
+                    ? "its input is display-referred (a pass after the tonemap) while the scene copy is HDR, and a "
+                      "display-referred texture on its lineage holds the eyes at another scale of the atlas"
+                : k == TailNode::kSide
+                    ? "its input is display-referred (a pass after the tonemap) while the scene copy is HDR, and isn't "
+                      "the atlas's size"
+                    : "its input is display-referred (a pass after the tonemap) while the scene copy is HDR, and an "
+                      "atlas-size display-referred texture on its lineage can't be stood in for (an array, "
+                      "multisampled or depth)";
             return t;
         }
         t.rooms.push_back(x);
+        t.kinds.push_back(k);
         if (t.rooms.size() > most) {
+            t.blocker = x;
             t.why =
                 "its input is display-referred (a pass after the tonemap) while the scene copy is HDR, and more than 8 "
                 "display-referred passes stand between it and the HDR image";
@@ -1930,9 +1969,10 @@ DisplayTail display_tail(const PassGraph& g, const void* input, IsRoom&& isRoom,
                 }
             }
         if (!written) {
+            t.blocker = x;
             t.why =
                 "its input is display-referred (a pass after the tonemap) while the scene copy is HDR, and a pass on "
-                "its lineage wasn't seen (no draw into it this frame or last)";
+                "its lineage wasn't seen (no draw or dispatch into it this frame or last)";
             return t;
         }
     }

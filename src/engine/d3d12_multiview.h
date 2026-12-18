@@ -180,6 +180,8 @@ void display_tail_off(bool on);
 bool is_room(const void* texture);
 // The tests' control: focus_aa's deferred list without the display tail (its passes drawn once, in the game's list).
 void deferred_tail_off(bool on);
+// The tests' control: no texture of ours for a display tail texture outside the room (the tail refused, as before).
+void tail_ours_off(bool on);
 const void* scene_room();
 // Focus screen masks (Options::screenMasks) for the creations and lists from now on (the tests: root signatures,
 // heaps and pipelines made after it carry its parts), and its tallies so far.
