@@ -18,7 +18,8 @@
 //   3: the left focus view's inverse scale (invScale.x, invScale.y, unused, unused)
 //   4, 5: the right focus view's, as 2 and 3
 //   3.z: behind a view-instanced twin (kStereoToQuadViewId), the x where the right focus view starts in slice 1
-//   6: x the focus pass flag (Options::focusFromFlag: a per-eye draw made again with 1; else unused)
+//   6: x the focus pass flag (Options::focusFromFlag: a per-eye draw made again with 1; else unused); y, z (Options::
+//      mipBias) the mip levels added to the eyes' (y) and the focus views' (z) implicit-LOD texture samples
 //   7: (focus screen masks only: Options::screenMasks or maskProducer) the atlas size (x, y), and the mask slots
 //      resolved this frame (z: their bits, as a float's bit pattern; w: a mask producer's bindings, by their place in
 //      producerMapped, the caller found aren't room textures at its draw: read at the eye-atlas UV, as a bit pattern)
@@ -109,6 +110,11 @@ struct Options {
     // with it the world position rebuilt from it, stays the eye's. The caller binds slice-1 views for those reads.
     bool maskProducer = false;
     uint32_t maskSpace = kMaskSpace;
+    // kPixelFocusToEye, texture detail per view: every implicit-LOD sample (Sample made SampleBias, SampleBias's own bias,
+    // SampleGrad's gradients scaled by 2^bias) gets row 6.y's mip levels in an eye, row 6.z's in a focus view. Explicit
+    // LODs (SampleLevel: depth pyramids, LUTs, chosen mips), comparisons (shadow maps), loads and gathers stay the
+    // game's. A pixel shader without SV_Position reads is rewritten for it too (the view read from the twin).
+    bool mipBias = false;
 };
 
 // A read rewritten by Options::screenMasks: the constant buffer and the register.component its bindless index comes
@@ -140,6 +146,7 @@ struct Result {
     // 1) and at any other coordinate (not mapped: they must stay slice 0's)
     std::vector<uint32_t> producerMapped, producerUnmapped;
     std::string producerWhy;  // a producer found but its reads not mapped: why (its twin stays a plain per-eye one)
+    int mipBiased = 0;        // Options::mipBias: the samples given the per-view bias
 };
 
 // The pure text step: a disassembly (as Disassemble returns it) edited by `options.transform`. Empty `error` on success;
@@ -154,6 +161,7 @@ struct IrEdit {
     bool producer = false;
     std::vector<uint32_t> producerMapped, producerUnmapped;
     std::string producerWhy;
+    int mipBiased = 0;
 };
 IrEdit transform_ir(const std::string& ir, const Options& options, const std::string& linkedVsIr = {});
 

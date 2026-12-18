@@ -299,6 +299,17 @@ inline void remap_rows(const Geometry& g, bool focus, float (&rows)[kRows * 4]) 
     rows[29] = static_cast<float>(g.eyeH);
 }
 
+// Texture detail per view: the mip levels the twins' pixel shaders add to their implicit-LOD samples, row 6.y in an eye
+// and 6.z in a focus view (dxil Options::mipBias). Clamped to 0-4 (a NaN: 0): never sharper than the game, and past
+// 4 levels nothing a player would want.
+inline float periphery_mip_clamp(float levels) {
+    return std::isfinite(levels) ? std::clamp(levels, 0.0f, 4.0f) : 0.0f;
+}
+inline void periphery_mip_rows(float (&rows)[kRows * 4], float eyes, float focus) {
+    rows[25] = periphery_mip_clamp(eyes);
+    rows[26] = periphery_mip_clamp(focus);
+}
+
 // Row 7's resolved slots (z: 0-31, w: 32-63) as their bits (the pixel shader reads them as words).
 // Rows 8-15: each resolved slot's index value at uint (slot & 31).
 inline void mask_bits(float (&rows)[kRows * 4], uint64_t bits, const uint32_t (&values)[32]) {

@@ -93,6 +93,8 @@ enum Ctl {
     kSharpen,
     // Periphery texture match ([quad] periphery_texture_match, Resolution pane; ACE).
     kTextureMatch,
+    // Lower periphery texture detail ([quad] periphery_detail_lower, periphery_detail_mips; Resolution pane, ACE).
+    kDetailLower, kDetailMips,
     // The GPU regulator ([regulator], Foveation card; a game with GameFeatures::gpuRegulator): the two switches (Focus
     // density, Periphery), the GPU time over which it lowers them and under which it raises them, the frames before a 1% step down and before a 1% step up.
     kRegFocus, kRegPeriphery, kRegRequireGpuBusy, kRegDecrease, kRegIncrease, kRegLowerFrames, kRegRaiseFrames,

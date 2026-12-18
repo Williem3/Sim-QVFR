@@ -3317,6 +3317,24 @@ void d3d12_multiview_append() {
               offsetof(SqvfrD3D12MultiViewStart, screenMasks) ==
                   offsetof(SqvfrD3D12MultiViewStart, focusAaMotionScale) + sizeof(masked.focusAaMotionScale),
           "d3d12_multiview: screenMasks appended after focusAaMotionScale; cut before it, or 0: no screen masks");
+    // peripheryMip (appended 2026-12-18) after screenMasks: a start cut before it (every mod built before it) asks for
+    // none: the twins sample as the game's shaders and split lists draw the eyes by the game's pipelines, as that core
+    // did. Control: the same start at full size asks for it.
+    SqvfrD3D12MultiViewStart mipped{sizeof(SqvfrD3D12MultiViewStart)};
+    mipped.peripheryMip = 1;
+    const simqvfr::mv12::Options withMip = simqvfr::mod_api::mv12_start_options(&mipped);
+    mipped.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, peripheryMip));
+    const simqvfr::mv12::Options beforeMip = simqvfr::mod_api::mv12_start_options(&mipped);
+    SqvfrD3D12MultiViewStart unmipped{sizeof(SqvfrD3D12MultiViewStart)};
+    const simqvfr::mv12::Options mipNotAsked = simqvfr::mod_api::mv12_start_options(&unmipped);
+    std::printf("mod_api gate periphery-mip: full=%d cut=%d unasked=%d offset=%zu -> %s\n",
+                withMip.peripheryMip ? 1 : 0, beforeMip.peripheryMip ? 1 : 0, mipNotAsked.peripheryMip ? 1 : 0,
+                offsetof(SqvfrD3D12MultiViewStart, peripheryMip),
+                withMip.peripheryMip && !beforeMip.peripheryMip && !mipNotAsked.peripheryMip ? "PASS" : "CHECK");
+    check(withMip.peripheryMip && !beforeMip.peripheryMip && !mipNotAsked.peripheryMip &&
+              offsetof(SqvfrD3D12MultiViewStart, peripheryMip) ==
+                  offsetof(SqvfrD3D12MultiViewStart, screenMasks) + sizeof(mipped.screenMasks),
+          "d3d12_multiview: peripheryMip appended after screenMasks; cut before it, or 0: no per-view mip bias");
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as
     // before; SQVFR_FOCUS_AA_MOD_UPSCALER kept by this core, dropped from a start cut before focusAa. Set and removed

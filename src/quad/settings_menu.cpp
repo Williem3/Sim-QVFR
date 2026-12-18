@@ -44,6 +44,8 @@ constexpr Spec kSpecs[] = {
     spec_of(MenuItem::ObjectDetail, I18N(L"Object detail"), kObjectDetail),
     spec_of(MenuItem::Sharpening, I18N(L"Sharpening"), kSharpenPercent),
     spec_of(MenuItem::TextureMatch, I18N(L"Periphery texture match"), kPeripheryTextureMatch),
+    spec_of(MenuItem::TextureDetailOn, I18N(L"Lower periphery texture detail"), kPeripheryDetailLower),
+    spec_of(MenuItem::TextureDetailMips, I18N(L"Periphery texture detail drop"), kPeripheryDetailMips),
     // The Colour page (color_grade.h): the switch, exposure in tenths of a stop, the rest in percent.
     spec_of(MenuItem::ColorOn, I18N(L"Colour correction"), kColorCorrection),
     spec_of(MenuItem::ColorExposure, I18N(L"Exposure"), kColorExposure),
@@ -226,6 +228,7 @@ int* value_of(MenuValues& v, MenuItem item) {
     case MenuItem::ObjectDetail: return &v.objectDetail;
     case MenuItem::Sharpening: return &v.sharpen;
     case MenuItem::TextureMatch: return &v.textureMatch;
+    case MenuItem::TextureDetailMips: return &v.textureDetailMips;
     case MenuItem::ColorExposure: return &v.color.exposure;
     case MenuItem::ColorBrightness: return &v.color.brightness;
     case MenuItem::ColorContrast: return &v.color.contrast;
@@ -536,6 +539,11 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             items.push_back(MenuItem::Sharpening);
         if (l.textureMatch)
             items.push_back(MenuItem::TextureMatch);
+        if (l.textureDetail) {
+            items.push_back(MenuItem::TextureDetailOn);
+            if (v.textureDetailOn)
+                items.push_back(MenuItem::TextureDetailMips);
+        }
         if (l.optimize)
             items.push_back(MenuItem::Optimize);
         if (l.apiDlss)  // ACC's DLSS (four views; its API route): the focus views' mode and the two presets, live
@@ -821,12 +829,14 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         item == MenuItem::CarLightDetail || item == MenuItem::CarLightReflections ||
         item == MenuItem::CarLightHeadlights || item == MenuItem::CarLightGround || item == MenuItem::CarLightNightVision ||
         item == MenuItem::FocusCorridorShow || item == MenuItem::ShowcaseStock || item == MenuItem::AbTable ||
+        item == MenuItem::TextureDetailOn ||
         item == MenuItem::OverlayStyle || item == MenuItem::LookToShow || item == MenuItem::ClockLookToShow) {
         bool& flag = item == MenuItem::Outline       ? menu.values.outline
                      : item == MenuItem::OverlayStyle ? menu.values.overlay.compact
                      : item == MenuItem::LookToShow  ? menu.values.overlay.lookToShow
                      : item == MenuItem::ClockLookToShow ? menu.values.clock.lookToShow
                      : item == MenuItem::FocusCorridorShow ? menu.values.focusCorridorShow
+                     : item == MenuItem::TextureDetailOn ? menu.values.textureDetailOn
                      : item == MenuItem::ShowcaseStock ? menu.values.stock
                      : item == MenuItem::AbTable     ? menu.values.overlay.abTable
                      : item == MenuItem::ColorOn     ? menu.values.color.on
@@ -906,6 +916,8 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.objectDetail = ini_int(ini, kObjectDetail);
     v.sharpen = ini_int(ini, kSharpenPercent);
     v.textureMatch = ini_int(ini, kPeripheryTextureMatch);
+    v.textureDetailOn = ini_flag(ini, kPeripheryDetailLower);
+    v.textureDetailMips = ini_int(ini, kPeripheryDetailMips);
     v.color = read_color_grade(ini);
     v.carLight = read_car_lighting(ini);
     v.eyeOff = ini_int(ini, kEyeOff);
@@ -916,6 +928,11 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.dlss = read_dlss_settings(ini);
     v.nr = read_nr_settings(ini);
     return v;
+}
+
+bool write_texture_detail(const wchar_t* ini, const MenuValues& v) {
+    return write(ini, kPeripheryDetailLower, v.textureDetailOn ? 1 : 0) &&
+           write(ini, kPeripheryDetailMips, kPeripheryDetailMips.clamp(v.textureDetailMips));
 }
 
 bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetail, bool focusQuads,
@@ -1469,6 +1486,13 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
                          L" m";
         else if (items[i] == MenuItem::FocusCorridorShow)
             line.value = on_off(v.focusCorridorShow);
+        else if (items[i] == MenuItem::TextureDetailOn)
+            line.value = on_off(v.textureDetailOn);
+        else if (items[i] == MenuItem::TextureDetailMips) {
+            wchar_t levels[16];
+            std::swprintf(levels, 16, L"%.2f", v.textureDetailMips / 100.0);
+            line.value = w.f(I18N(L"{levels} mip levels"), {{L"levels", levels}});
+        }
         else if (items[i] == MenuItem::FocusCorridorHeight)
             line.value = std::to_wstring(v.focusCorridorHeight / 10) + L"." + std::to_wstring(v.focusCorridorHeight % 10) +
                          L" m";

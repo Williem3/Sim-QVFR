@@ -10,6 +10,7 @@
 #include "probe/cpu_isolation.h"
 #include "engine/dlss_settings.h"
 #include "engine/flow_cars.h"
+#include "engine/periphery_mip.h"
 #include "engine/shader_dump.h"
 #include "games/game.h"
 #include "games/qvfr_off.h"
@@ -81,6 +82,9 @@ LiveSettings read_live(const wchar_t* ini) {
         l.sharpen = ini_int(ini, kSharpenPercent);
     if (features.peripheryTextureMatch)
         l.textureMatch = ini_int(ini, kPeripheryTextureMatch);
+    if (features.peripheryTextureDetail)
+        l.peripheryDetail =
+            periphery_detail_levels(ini_flag(ini, kPeripheryDetailLower), ini_int(ini, kPeripheryDetailMips));
     if (features.sharpening)  // every game whose compositor runs (as sharpening)
         l.color = read_color_grade(ini);
     if (features.carLighting) {  // night car lighting (the game reads it each frame: quad/car_lighting.h)
@@ -592,6 +596,7 @@ void load_experiment() {
     experiment.focusQuadDistance = settings.focusQuadDistance;
     experiment.sharpen = settings.sharpen;
     experiment.textureMatch = settings.textureMatch;
+    mv12::set_periphery_mip(settings.peripheryDetail);  // (stored for the multi-view service; live from here on)
     experiment.colorGrade = color_grade_bits(settings.color);
     set_car_lighting(settings.carLight);
     experiment.outputDensityMax = settings.outputDensityMax;
@@ -780,6 +785,9 @@ void load_experiment() {
     }
     if (game_features().peripheryTextureMatch)
         logf("experiment: periphery texture match %d%%%s", settings.textureMatch, settings.textureMatch ? "" : " (off)");
+    if (game_features().peripheryTextureDetail)
+        logf("experiment: lower periphery texture detail %s (%.2f mip levels; the D3D12 multi-view path only)",
+             settings.peripheryDetail > 0 ? "on" : "off", settings.peripheryDetail);
     if (game_features().sharpening)
         logf("experiment: sharpening %d%%%s", settings.sharpen, settings.sharpen ? " (CAS on the focus views as they are composed)" : " (off)");
     if (game_features().sharpening)

@@ -398,6 +398,12 @@ void activate(Ctl id, int option) {
             changed();
         }
         return;
+    case kDetailLower:
+        if (game_has(&games::GameFeatures::peripheryTextureDetail)) {
+            app.s.detailLower = !app.s.detailLower;
+            changed();
+        }
+        return;
     case kCorridorOn:
         if (game_has(&games::GameFeatures::focusCorridor)) {
             // On: the cockpit's shape and size (the player's kept); off: the player's back (road_focus_shape.h).
@@ -554,6 +560,7 @@ bool space_control(Ctl id) {
     case kCorridorOn:
     case kCorridorPreset:
     case kCorridorShow:
+    case kDetailLower:
     case kRegFocus:
     case kRegPeriphery:
     case kRegRequireGpuBusy:

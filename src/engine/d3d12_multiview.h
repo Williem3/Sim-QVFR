@@ -148,6 +148,12 @@ struct Options {
     // logged in submission order (each list's barriers, copies, dispatches and first focus draws on the followed
     // buffers).
     uint32_t focusCullTrace = 0;
+    // Texture detail per view (a mod's opt-in, SqvfrD3D12MultiViewStart::peripheryMip; [experiment]
+    // ace_multiview_periphery_mip=0 takes it out): every stereo twin's pixel shader adds a per-view mip bias to its
+    // implicit-LOD samples (dxil Options::mipBias; row 6.y the eyes', 6.z the focus views'), and a split list draws its
+    // eyes by the focus-flag twin too (flag 0), so the eyes get the bias in either mode. The bias itself is live
+    // (set_periphery_mip, through the constants): 0 draws as the game.
+    bool peripheryMip = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -435,6 +441,20 @@ struct FocusCullTest {
     bool noGeometry = false;          // the focus geometry taken as not known yet (a session's first frames)
 };
 void set_focus_cull(uint32_t mode, uint32_t proof, const FocusCullTest& test = {});
+// Texture detail per view (Options::peripheryMip): the mip levels added to the eyes' implicit-LOD samples from the next
+// frame's constants on (0: the game's detail; clamped to 0-4), live. set_periphery_mip_twins: the opt-in for the twins
+// made and the lists recorded from now on (the tests).
+void set_periphery_mip(float eyeLevels);
+void set_periphery_mip_twins(bool on);
+struct PeripheryMipCounts {
+    bool on = false;        // the twins carry the bias (the mod's opt-in, not taken out)
+    float levels = 0;       // the eyes' bias now
+    uint64_t twins = 0;     // twin pixel shaders made with the bias (rewritten or from the cache)
+    uint64_t samples = 0;   // samples biased in the rewritten ones
+    uint64_t without = 0;   // twins whose pixel shader refused the bias (made without it: the log says why)
+    uint64_t eyeDraws = 0;  // split draws whose eyes the focus-flag twin drew
+};
+PeripheryMipCounts periphery_mip_counts();
 // What it did so far, and the last sample read (the tests read the samples pending now, after the GPU is idle).
 struct FocusCullCounts {
     uint64_t cullPipes = 0, finalizePipes = 0, dispatches = 0, dual = 0, finalizes = 0, barriers = 0, copies = 0,
@@ -576,19 +596,25 @@ struct TwinShaders {
     bool producer = false;
     std::vector<uint32_t> producerMapped, producerUnmapped;
     std::string producerWhy;  // a producer found but not mapped: why (its per-eye twin stays a plain one)
+    // Texture detail per view (mipBias): its pixel shader carries the bias (false: refused, `biasWhy` says why, and
+    // the twin made without it), and the samples it biased (0 from the cache).
+    bool biased = false;
+    int biasedSamples = 0;
+    std::string biasWhy;
 };
 // perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).
 // screenMasks: the pixel shader's focus screen masks rules too (dxil screenMasks; a per-eye one maskProducer too), what
 // they did in its mask fields (also from the cache: a sidecar file beside the shaders).
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
                          const std::wstring& cacheDir, bool perEye = false, bool screenMasks = false,
-                         bool focusFlag = false);
+                         bool focusFlag = false, bool mipBias = false);
 // The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
 // to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
 inline constexpr uint32_t kTwinRewriteVersion = 5;  // (5: a producer's reads mapped per binding)
+// mipBias: the pixel shader's per-view mip bias (its own files; without it the names stay as they were).
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
                            uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false,
-                           bool screenMasks = false, bool focusFlag = false);
+                           bool screenMasks = false, bool focusFlag = false, bool mipBias = false);
 bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs);  // reads SV_InstanceID, writes SV_ViewportArrayIndex
 
 }  // namespace simqvfr::mv12

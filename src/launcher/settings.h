@@ -43,6 +43,10 @@ struct Settings {
     // [quad] periphery_texture_match (QVFR, a game with GameFeatures::peripheryTextureMatch: ACE): the periphery's
     // textures as sharp as the focus views', percent of the way; 0 off (live).
     int textureMatch = kPeripheryTextureMatch.def;
+    // [quad] periphery_detail_lower and periphery_detail_mips (a game with GameFeatures::peripheryTextureDetail: ACE's
+    // multi-view path): the eyes' textures this many hundredths of a mip level coarser; off by default (live).
+    bool detailLower = kPeripheryDetailLower.def != 0;
+    int detailMips = kPeripheryDetailMips.def;
     // [quad] color_correction and its values (QVFR, a game with GameFeatures::sharpening; quad/color_grade.h): the
     // headset image's exposure, brightness, contrast and saturation, off (the default) or on (live).
     ColorGrade grade;
@@ -167,7 +171,7 @@ constexpr Range range_of(const IniInt& k) { return {k.min, k.max}; }
 inline constexpr Range kOuterRange = range_of(kPeripheryScale), kInnerRange = range_of(kFocusDensity),
     kSizeRange = range_of(kFocusPercent), kFeatherRange = range_of(kFeatherPercent), kCornerRange = range_of(kCornerRadiusPercent),
     kCropRange = range_of(kCropTop), kObjectDetailRange = range_of(kObjectDetail), kSharpenRange = range_of(kSharpenPercent),
-    kTextureMatchRange = range_of(kPeripheryTextureMatch),
+    kTextureMatchRange = range_of(kPeripheryTextureMatch), kDetailMipsRange = range_of(kPeripheryDetailMips),
     kColorExposureRange = range_of(kColorExposure), kColorBrightnessRange = range_of(kColorBrightness),
     kColorContrastRange = range_of(kColorContrast), kColorSaturationRange = range_of(kColorSaturation),
     kCarFillRange = range_of(kCarLightFill), kCarOcclusionRange = range_of(kCarLightOcclusion),

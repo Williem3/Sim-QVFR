@@ -734,6 +734,22 @@ pass and switches them in. What each side does:
   read elsewhere, with a texel offset or by Load, or a bindless read at the eye-atlas UV; it is then doubled as before),
   and `screen masks: per second: producer draws N (eye only N), index copies N, reads back N, table descriptors
   written N, our CPU T ms; slots resolved R of K known`. ACE's mod sets it from `[experiment] focus_screen_masks=1`.
+  **Lower periphery texture detail** (`SqvfrD3D12MultiViewStart.peripheryMip`, appended to ABI 1 2026-12-18; 0 and
+  a mod built before it: none). The mod sets 1 and the core does the rest: every stereo twin's pixel shader adds a
+  per-view mip bias to its implicit-LOD samples (Sample becomes SampleBias, a SampleBias adds it to its own bias, a
+  SampleGrad's gradients are scaled by 2^bias), read from the core's constants (row 6.y the eyes', 6.z the focus
+  views'), so the eyes sample coarser mips while the focus views keep the game's. SampleLevel (depth pyramids, LUTs,
+  chosen mips), comparisons (shadow maps), loads and gathers are never touched, and only stereo scene draws have
+  twins (no UI, no post pass); a render target read as a texture has one mip, so a bias leaves it as it is. With
+  focus culling's split lists the eyes are drawn by the focus-flag twin too (flag 0), every stereo draw of a list
+  alike. Per-eye draws (stage PER_EYE) keep the game's pipeline for the eyes, unbiased. The amount is the player's
+  (`[quad] periphery_detail_lower`, `periphery_detail_mips` in hundredths of a mip level; live, through the
+  constants: no pipeline is made again); the core's `[experiment] ace_multiview_periphery_mip=0` takes it out. A
+  pixel shader the bias can't be added to is made without it (its eyes at the game's detail). Log lines to search
+  for: `d3d12 multiview: periphery texture detail: ON|off` (at start), `... pipeline P's doubled|focus-flag twin's
+  pixel shader carries the per-view mip bias (N sample(s) biased)` and `... twin made WITHOUT the mip bias (<why>)`,
+  and `d3d12 multiview: periphery texture detail: eyes +L mip level(s), focus views +0 ...; twins so far N with the
+  bias (S samples), M without` at each change. ACE's mod sets it.
   **GPU profile** (a core diagnostic, no ABI field: `[experiment] mv12_gpu_profile=1`, off by default). GPU timestamps
   around each piece of the service's work (the deferred list and its upscale, final and tail redraws; in the game's
   lists the final redraw, post passes, per-eye redraws, mask producers, ExecuteIndirect argument copies, slice copies

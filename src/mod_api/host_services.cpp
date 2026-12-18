@@ -930,8 +930,12 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.focusCullMarginPercent = std::clamp<uint32_t>(
             GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_margin_percent", 115, ini), 100, 200);
         o.focusCullTrace = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_trace", 0, ini);
+        // Lower periphery texture detail: the mod's opt-in, unless the core's bisect switch takes it out (on unless 0).
+        o.peripheryMip =
+            st.peripheryMip != 0 && GetPrivateProfileIntW(L"experiment", L"ace_multiview_periphery_mip", 1, ini) != 0;
     } else {
         o.screenMasks = st.screenMasks != 0;  // (no ini: the mod's own choice, from its player's key)
+        o.peripheryMip = st.peripheryMip != 0;
     }
     return o;
 }

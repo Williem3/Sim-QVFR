@@ -534,6 +534,13 @@ typedef struct SqvfrD3D12MultiViewStart {
      * held in a constant buffer) at it; needs stages POST and PER_EYE. Only with the player's [experiment]
      * focus_screen_masks=1. 0 (and a mod built before it): none, the focus views read the eye's masks. */
     int32_t screenMasks;
+    /* Appended to ABI 1 (2026-12-18): 1, lower periphery texture detail: the core's twins' pixel shaders add a per-view
+     * mip bias to their implicit-LOD texture samples (Sample, SampleBias, SampleGrad; never SampleLevel, comparisons,
+     * loads or gathers) and split lists draw the eyes by the focus-flag twin, so the eyes can sample coarser mips than
+     * the focus views. The bias is the player's ([quad] periphery_detail_lower, periphery_detail_mips; live), 0 until
+     * set: drawn as the game. The core's [experiment] ace_multiview_periphery_mip=0 takes it out. 0 (and a mod built
+     * before it): none, the twins sample as the game's shaders. */
+    int32_t peripheryMip;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 

@@ -28,6 +28,7 @@
 #include "quad/showcase.h"
 #include "xr.h"
 #include "dev_build.h"
+#include "engine/periphery_mip.h"
 #include "layer/ini_diff.h"
 #include "layer/layer.h"
 #include "layer/config.h"
@@ -206,6 +207,7 @@ void live_apply(const LiveSettings& l) {
     experiment.gazeDeadzone = l.gazeDeadzone;
     if (experiment.textureMatch.exchange(l.textureMatch) != l.textureMatch)
         logf("live: periphery texture match %d%%%s", l.textureMatch, l.textureMatch ? "" : " (off)");
+    mv12::set_periphery_mip(l.peripheryDetail);  // (logs a change itself: "d3d12 multiview: periphery texture detail")
     if (experiment.sharpen.exchange(l.sharpen) != l.sharpen)
         logf("live: sharpening %d%%%s", l.sharpen, l.sharpen ? " (CAS)" : " (off)");
     if (const uint64_t bits = color_grade_bits(l.color); experiment.colorGrade.exchange(bits) != bits)

@@ -2303,12 +2303,40 @@ bool velocity_of(const void* pso, Velocity& out) {
     return found && out.found;
 }
 void masks_register(const Job& job, const MaskInfo& m);  // (focus screen masks: below)
+// ---- texture detail per view (Options::peripheryMip): the stereo twins' pixel shaders add row 6.y's mip levels to the
+// eyes' implicit-LOD samples (6.z the focus views', 0) ----
+std::atomic<bool> mipTwins{false};  // the twins made and the lists recorded from now on carry it
+std::atomic<float> mipEyes{0.0f};   // the eyes' bias, written into each frame's constants
+std::atomic<uint64_t> mipTwinsMade{0}, mipSamples{0}, mipWithout{0}, mipEyeDraws{0};
+void note_bias(const TwinShaders& t, const void* game, const char* which) {
+    if (t.biased) {
+        mipTwinsMade.fetch_add(1, std::memory_order_relaxed);
+        mipSamples.fetch_add(static_cast<uint64_t>(t.biasedSamples), std::memory_order_relaxed);
+        static std::atomic<int> biasSaid{0};
+        if (biasSaid.fetch_add(1) < 2)
+            logf(
+                "d3d12 multiview: periphery texture detail: pipeline %p's %s twin's pixel shader carries the per-view "
+                "mip bias (%d sample(s) biased%s)",
+                game, which, t.biasedSamples, t.fromCache ? ", from the disk cache" : "");
+        return;
+    }
+    mipWithout.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<int> withoutSaid{0};
+    if (withoutSaid.fetch_add(1) < 16)
+        logf(
+            "d3d12 multiview: periphery texture detail: pipeline %p's %s twin made WITHOUT the mip bias (%s): its eyes "
+            "draw at the game's texture detail",
+            game, which, t.biasWhy.c_str());
+}
+
 // Focus culling's split: a stereo pipeline's focus-flag twin (its focus views where row 6.x is 1, the game's instances
 // and layout as they are), made from the job's stream before the doubled twin rewrites its shaders and step rates.
 std::atomic<uint64_t> flagTwinsMade{0}, flagTwinsRefused{0};
 void make_flag_twin(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
-    const TwinShaders f = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), false, job.masks, true);
+    const bool bias = mipTwins.load(std::memory_order_relaxed);
+    const TwinShaders f = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), false, job.masks, true, bias);
+    if (bias && f.why.empty()) note_bias(f, job.game, "focus-flag");
     ID3D12PipelineState* pso = nullptr;
     HRESULT hr = E_FAIL;
     if (f.why.empty()) {
@@ -2349,7 +2377,10 @@ void make_flag_twin(Job& job) {
 void make_twin_now(Job& job) {
     if (!job.perEye && focusCullMode.load(std::memory_order_relaxed)) make_flag_twin(job);
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
-    const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye, job.masks);
+    // (per-eye twins draw the focus views only: the eyes stay the game's pipeline, unbiased)
+    const bool bias = !job.perEye && mipTwins.load(std::memory_order_relaxed);
+    const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye, job.masks, false, bias);
+    if (bias && s.why.empty()) note_bias(s, job.game, "doubled");
     if (!s.why.empty()) {
         if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
         job.twin->why = s.why;
@@ -3245,6 +3276,8 @@ struct ListState {
     // by the game's pipeline for the eyes, then by its focus-flag twin for the focus views; the last draw's flag twin.
     bool split = false;
     ID3D12PipelineState* splitTwin = nullptr;
+    // (texture detail per view, latched with split) the eyes drawn by the focus-flag twin too, its flag-0 constants
+    bool splitEyesTwin = false;
     std::shared_ptr<CullSetup> cullSetup;  // (stage 3) the setup whose counts' template this list copied last
     // (stage 3) what this list did to a setup's commands, in its order, checked at its submission: our finalize into
     // them, whole or not; a write by another pipeline (ours then differ); a focus draw from ours.
@@ -3404,6 +3437,7 @@ void new_list(List* l, ID3D12PipelineState* initial) {
     s.profPhase = prof::phase();  // (P2: no stereo draw doubled in this list, the all-or-none switch's off)
     s.doubling = doublingOn.load(std::memory_order_acquire) && !prof::phase_eyes_only(s.profPhase);
     s.split = s.doubling && focusCullMode.load(std::memory_order_relaxed) && !splitOff.load(std::memory_order_relaxed);
+    s.splitEyesTwin = s.split && mipTwins.load(std::memory_order_relaxed);
     s.recordGen = recordGenNext.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 // The list's run of batched ExecuteIndirects ends: the next doubled one opens a new run (its own dispatch, recorded
@@ -5344,13 +5378,32 @@ void first_doubled(const char* what, UINT instances) {
 }
 // A split list's stereo draw (focus culling): the game's pipeline draws the eyes, its focus-flag twin the focus views
 // with the same arguments (row 6.x 1 in the focus constants). `focusDraw` may draw from other arguments (stage 3).
+// Texture detail per view (splitEyesTwin): the flag twin draws the eyes too, with the flag-0 constants (its eyes' mip
+// bias; positions and targets as the game's), every stereo draw of the list alike, then the focus constants again.
 template <class Eyes, class Focus>
 bool split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {  // (false: the focus call not made)
+    bool focus = false;
+    if (s.splitEyesTwin) {
+        const bool ok = focus_pass(l, s, s.splitTwin);  // (the twin, its mask table when it reads one)
+        l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, false));
+        eyes();
+        mipEyeDraws.fetch_add(1, std::memory_order_relaxed);
+        l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, ok));
+        if (!ok) {
+            splitBlocked.fetch_add(1, std::memory_order_relaxed);
+            not_doubled(s, "a split draw without its focus constants (the mask table not bound)", true);
+        } else if (!splitNoFocus.load(std::memory_order_relaxed)) {
+            focusDraw();
+            focus = true;
+        }
+        note_draw(s, false);
+        doubled(s);
+        return focus;
+    }
     game_pipeline(l, s);
     eyes();
     // (the flag-0 constants, focus screen masks with no table bound here: the flag twin would draw the eyes again;
     // the focus views left out, a blocker as a pending twin)
-    bool focus = false;
     if (!focus_pass(l, s, s.splitTwin)) {
         splitBlocked.fetch_add(1, std::memory_order_relaxed);
         not_doubled(s, "a split draw without its focus constants (the mask table not bound)", true);
@@ -14583,7 +14636,8 @@ bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs) {
 }
 
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
-                           uint32_t reg, uint32_t version, bool perEye, bool screenMasks, bool focusFlag) {
+                           uint32_t reg, uint32_t version, bool perEye, bool screenMasks, bool focusFlag,
+                           bool mipBias) {
     // The options the twin rewrite runs with (twin_shaders), hashed: a change to them names new files too.
     char options[128];
     std::snprintf(options, sizeof(options),
@@ -14594,6 +14648,8 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
     if (screenMasks)  // (the focus screen masks' rules: their own files; without them the names stay as they were)
         std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " masks%u-r3%s",
                       dxil::kMaskSpace, perEye ? " producer" : "");  // (r2: each read checks its own index)
+    if (mipBias)  // (the per-view mip bias: their own files)
+        std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " mipbias-r1");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
@@ -14637,21 +14693,37 @@ bool masks_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
     return !(t.producer && t.producerMapped.empty());
 }
 
+// Texture detail per view: whether a cached twin's pixel shader carries the bias ("biased <samples>", or "without
+// <why>"), beside its shaders.
+bool bias_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
+    std::istringstream in(std::string(bytes.begin(), bytes.end()));
+    std::string word;
+    if (!(in >> word)) return false;
+    if (word == "biased") return static_cast<bool>(in >> t.biasedSamples) && (t.biased = true);
+    if (word != "without") return false;
+    std::getline(in, t.biasWhy);
+    if (!t.biasWhy.empty() && t.biasWhy[0] == ' ') t.biasWhy.erase(0, 1);
+    return !t.biasWhy.empty();
+}
+
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
-                         const std::wstring& cacheDir, bool perEye, bool screenMasks, bool focusFlag) {
+                         const std::wstring& cacheDir, bool perEye, bool screenMasks, bool focusFlag, bool mipBias) {
     TwinShaders t;
-    const std::string key = twin_cache_key(vs, ps, space, reg, kTwinRewriteVersion, perEye, screenMasks, focusFlag);
+    const std::string key =
+        twin_cache_key(vs, ps, space, reg, kTwinRewriteVersion, perEye, screenMasks, focusFlag, mipBias);
     const std::filesystem::path dir(cacheDir);
     if (!cacheDir.empty()) {
-        std::vector<uint8_t> v, p, mk;
+        std::vector<uint8_t> v, p, mk, bk;
         if (read_file(dir / (key + ".vs.dxil"), v) && read_file(dir / (key + ".ps.dxil"), p) &&
             dxil::is_dxil_container(v.data(), v.size()) && (p.empty() || dxil::is_dxil_container(p.data(), p.size())) &&
-            (!screenMasks || (read_file(dir / (key + ".masks.txt"), mk) && masks_parse(mk, t)))) {
+            (!screenMasks || (read_file(dir / (key + ".masks.txt"), mk) && masks_parse(mk, t))) &&
+            (!mipBias || (read_file(dir / (key + ".bias.txt"), bk) && bias_parse(bk, t)))) {
             t.vs = std::move(v);
             t.ps = std::move(p);
             t.fromCache = true;
             return t;
         }
+        t = TwinShaders{};  // (a sidecar half read: a rewrite)
     }
     const dxil::DxcStatus& dxc = dxil::dxc_load();
     if (!dxc.compiler) {
@@ -14689,7 +14761,13 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         po.linkedVsSize = t.vs.size();
         po.screenMasks = screenMasks;
         po.maskProducer = screenMasks && perEye;  // (the producer is a per-eye pass)
-        const dxil::Result p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, po);
+        po.mipBias = mipBias;
+        dxil::Result p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, po);
+        if (!p.error.empty() && mipBias) {  // (the bias refused: the twin as before, without it)
+            t.biasWhy = p.error;
+            po.mipBias = false;
+            p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, po);
+        }
         if (!p.error.empty()) {
             t.why = "pixel shader: " + p.error;
             t.vs.clear();
@@ -14701,13 +14779,20 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         t.producerMapped = p.producerMapped;
         t.producerUnmapped = p.producerUnmapped;
         t.producerWhy = p.producerWhy;
+        t.biasedSamples = p.mipBiased;
+    } else if (mipBias) {
+        t.biasWhy = "no pixel shader";
     }
+    t.biased = mipBias && t.biasWhy.empty();
     if (!cacheDir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         // The pixel shader first: the vertex shader's file is what says the pair is whole.
         const std::string mk = screenMasks ? masks_text(t) : std::string();
+        const std::string bk =
+            t.biased ? "biased " + std::to_string(t.biasedSamples) + "\n" : "without " + t.biasWhy + "\n";
         if ((screenMasks && !write_file(dir / (key + ".masks.txt"), std::vector<uint8_t>(mk.begin(), mk.end()))) ||
+            (mipBias && !write_file(dir / (key + ".bias.txt"), std::vector<uint8_t>(bk.begin(), bk.end()))) ||
             !write_file(dir / (key + ".ps.dxil"), t.ps) || !write_file(dir / (key + ".vs.dxil"), t.vs))
             logf("d3d12 multiview: the twin cache %ls isn't writable: twins are rewritten each launch",
                  cacheDir.c_str());
@@ -14738,6 +14823,13 @@ bool early(const Options& o) {
             "(ace_multiview_post_chain=1 turns ace_multiview_rooms_extra on)");
     }
     askedStages = o.stages;
+    mipTwins.store(opts.peripheryMip);
+    log_line(opts.peripheryMip
+                 ? "d3d12 multiview: periphery texture detail: ON (the mod's opt-in): every stereo twin's pixel shader "
+                   "adds a per-view mip bias to its implicit-LOD samples (the eyes' live, the focus views' 0); split "
+                   "lists draw their eyes by the focus-flag twin; per-eye draws stay the game's"
+                 : "d3d12 multiview: periphery texture detail: off (no mod opt-in, or ace_multiview_periphery_mip=0): "
+                   "the twins sample as the game");
     // Focus screen masks need the heap tail (stage post: our tables live there) and stage per eye (the producer's draw).
     const uint32_t maskStages = kStagePost | kStagePerEye;
     if (opts.screenMasks && ((opts.stages & maskStages) != maskStages || !opts.heapTail)) {
@@ -15658,8 +15750,10 @@ void frame(const Geometry& g) {
     uint32_t maskValues[32];
     const uint64_t maskBits = masks_frame(next, maskValues);  // (focus screen masks: the slots resolved, their tables)
     float rows[kRows * 4];
+    const float eyeMips = mipEyes.load(std::memory_order_relaxed);
     for (int focus = 0; focus < 2; ++focus) {
         remap_rows(g, focus != 0, rows);
+        periphery_mip_rows(rows, eyeMips, 0.0f);           // (row 6.y, z: the twins' per-view mip bias)
         if (focus) mask_bits(rows, maskBits, maskValues);  // (the flag-0 constants: none, the eye masks)
         std::memcpy(constantsMapped + (next * kViewsPerFrame + focus) * kCbvBytes, rows, sizeof(rows));
     }
@@ -16651,6 +16745,34 @@ void set_focus_cull(uint32_t cullMode, uint32_t proof, const FocusCullTest& test
             static_cast<unsigned long long>(frames.load() + test.traceIn), test.traceIn);
     }
 }
+void set_periphery_mip(float eyeLevels) {
+    const float v = periphery_mip_clamp(eyeLevels);
+    const float was = mipEyes.exchange(v, std::memory_order_relaxed);
+    if (was == v) return;
+    logf(
+        "d3d12 multiview: periphery texture detail: eyes %+.2f mip level(s), focus views +0 (from the next frame's "
+        "constants)%s; twins so far %llu with the bias (%llu samples), %llu without",
+        v,
+        !mipTwins.load() ? " - NOT applied: the twins carry no bias (no mod opt-in)"
+        : v == 0         ? " - off: the game's detail"
+                         : "",
+        static_cast<unsigned long long>(mipTwinsMade.load()), static_cast<unsigned long long>(mipSamples.load()),
+        static_cast<unsigned long long>(mipWithout.load()));
+}
+void set_periphery_mip_twins(bool on) {
+    mipTwins.store(on);
+}
+PeripheryMipCounts periphery_mip_counts() {
+    PeripheryMipCounts c;
+    c.on = mipTwins.load();
+    c.levels = mipEyes.load();
+    c.twins = mipTwinsMade.load();
+    c.samples = mipSamples.load();
+    c.without = mipWithout.load();
+    c.eyeDraws = mipEyeDraws.load();
+    return c;
+}
+
 FocusCullCounts focus_cull_counts(bool readNow) {
     if (readNow) cull_read(true);
     FocusCullCounts c;

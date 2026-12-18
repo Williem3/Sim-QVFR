@@ -4169,6 +4169,27 @@ RWTexture2D<float4> dst : register(u0);
               key != mv::twin_cache_key(pd.VS, pd.PS, 999, 0, mv::kTwinRewriteVersion + 1) &&
               key != mv::twin_cache_key(pd.VS, D3D12_SHADER_BYTECODE{}, 999, 0),
           "twin cache: the key changes with the options, the rewrite's version and the shaders");
+    {   // Texture detail per view: its own cache files (a sidecar says whether the PS carries the bias), the old names
+        // unchanged without it; the bias clamped to 0-4 into row 6.y / 6.z.
+        const std::string biasKey =
+            mv::twin_cache_key(pd.VS, pd.PS, 999, 0, mv::kTwinRewriteVersion, false, false, false, true);
+        const mv::TwinShaders b1 = mv::twin_shaders(pd.VS, pd.PS, 999, 0, cache, false, false, false, true);
+        const mv::TwinShaders b2 = mv::twin_shaders(pd.VS, pd.PS, 999, 0, cache, false, false, false, true);
+        float rows[mv::kRows * 4] = {};
+        mv::periphery_mip_rows(rows, 9.0f, std::nanf(""));
+        const float neg = mv::periphery_mip_clamp(-1.0f);
+        const bool ok = biasKey != key && key == mv::twin_cache_key(pd.VS, pd.PS, 999, 0) && b1.why.empty() &&
+                        !b1.fromCache && b2.fromCache && b1.biased == b2.biased &&
+                        b1.biasedSamples == b2.biasedSamples && b1.biasWhy == b2.biasWhy && rows[25] == 4.0f &&
+                        rows[26] == 0.0f && neg == 0.0f;
+        std::printf(
+            "d3d12 multiview gate periphery-mip cache: key own=%d old kept=%d; made biased=%d samples=%d why=\"%s\"; "
+            "cache hit=%d same=%d; rows clamp 9->%.0f NaN->%.0f -1->%.0f -> %s\n",
+            biasKey != key, key == mv::twin_cache_key(pd.VS, pd.PS, 999, 0), b1.biased, b1.biasedSamples,
+            b1.biasWhy.c_str(), b2.fromCache, b1.biased == b2.biased && b1.biasedSamples == b2.biasedSamples, rows[25],
+            rows[26], neg, ok ? "PASS" : "CHECK");
+        check(ok, "periphery mip: its own cache files with the bias state beside them; the bias clamped to 0-4");
+    }
     int leftovers = 0;
     for (const auto& f : std::filesystem::directory_iterator(cache, ec))
         leftovers += f.path().wstring().find(L".tmp") != std::wstring::npos ? 1 : 0;
@@ -4979,6 +5000,37 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
             std::printf("d3d12 multiview gate FC2 split control: the focus call left out, slice 1 differs %d -> %s\n",
                         dh, dh > 0 ? "FAIL as it must" : "CHECK (slice 1 matched without its focus draws)");
             check(dh > 0, "focus cull stage 2 control: without the flag twin's call the focus views stay empty");
+            // Texture detail per view in a split list: the eyes drawn by the focus-flag twin with its flag-0 constants
+            // (every stereo draw alike) must give the game's eyes exactly (positions, targets), and the focus views
+            // as before; the eye calls counted. (This pipeline's twins carry no bias: the picture is the game's.)
+            {
+                mv::set_periphery_mip_twins(true);
+                mv::set_periphery_mip(1.0f);
+                const mv::PeripheryMipCounts m0 = mv::periphery_mip_counts();
+                const Picture eyesByTwin = picture(2, 0, plain, "split: the eyes by the flag twin");
+                const mv::PeripheryMipCounts m1 = mv::periphery_mip_counts();
+                mv::set_periphery_mip_twins(false);
+                mv::set_periphery_mip(0.0f);
+                const int ed0 = differ(doubledRoute.s0, eyesByTwin.s0), ed1 = differ(doubledRoute.s1, eyesByTwin.s1);
+                const uint64_t eyeCalls = m1.eyeDraws - m0.eyeDraws;
+                const bool eyesOk =
+                    ed0 == 0 && ed1 == 0 && drawn(eyesByTwin.s0) > 0 && eyeCalls == 10 && eyesByTwin.errors == 0;
+                std::printf(
+                    "d3d12 multiview gate periphery-mip split: eyes by the flag twin calls=%llu; slice 0 differs %d, "
+                    "slice 1 differs %d from the doubled route (drawn %d px); errors=%d -> %s\n",
+                    static_cast<unsigned long long>(eyeCalls), ed0, ed1, drawn(eyesByTwin.s0), eyesByTwin.errors,
+                    eyesOk ? "PASS" : "CHECK (the flag twin's eyes differ from the game's)");
+                check(eyesOk, "periphery mip: a split list's eyes drawn by the focus-flag twin match the game's eyes");
+                const mv::PeripheryMipCounts m2 = mv::periphery_mip_counts();
+                const Picture gameEyes = picture(2, 0, plain, "split: the eyes by the game's pipeline (opt-in off)");
+                const uint64_t offCalls = mv::periphery_mip_counts().eyeDraws - m2.eyeDraws;
+                std::printf(
+                    "d3d12 multiview gate periphery-mip split control: opt-in off, eyes by the flag twin calls=%llu "
+                    "-> %s\n",
+                    static_cast<unsigned long long>(offCalls),
+                    offCalls == 0 && gameEyes.errors == 0 ? "FAIL as it must" : "CHECK (the twin drew eyes while off)");
+                check(offCalls == 0, "periphery mip control: without the opt-in the game's pipeline draws the eyes");
+            }
             // Stage 3: the split's focus ExecuteIndirects from our culled commands, the visible instances' vertex buffer
             // moved to ours. C (outside both focus boxes) is culled for them and never shows there: both slices as the
             // doubled route's. Control: a margin of 0.5 loses the straddling B from the focus views.

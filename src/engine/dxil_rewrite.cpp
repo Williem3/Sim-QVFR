@@ -1456,6 +1456,88 @@ bool rewrite_mask_reads(Module& m, Entry& e, const Options& o, const Body& body,
     return true;
 }
 
+bool declares(const Module& m, const std::string& fn) {  // fn: "@dx.op.sampleBias.f32("
+    for (const std::string& l : m.lines)
+        if (starts_with(l, "declare ") && l.find(fn) != std::string::npos) return true;
+    return false;
+}
+
+// Texture detail per view (Options::mipBias): each implicit-LOD sample at `lines` gets row 6.y's mip levels in an eye,
+// 6.z's in a focus view: Sample becomes SampleBias, SampleBias adds them to its own, SampleGrad scales its gradients by
+// 2^bias (one LOD level per doubling). A Sample whose declaration is then unused loses it (the validator refuses
+// unused dx.op declarations).
+bool bias_samples(Module& m, const std::vector<size_t>& lines, Builder& b, const Rows& rows, const std::string& focus,
+                  Edit& edit, std::vector<std::string>& decls, IrEdit& r) {
+    const std::string bias =
+        b.emit("mipb", "select i1 " + focus + ", float " + rows.v[kFlagRow][2] + ", float " + rows.v[kFlagRow][1]);
+    std::string scale;                           // 2^bias, for SampleGrad
+    std::map<std::string, std::string> biasFns;  // sampleBias.<type> -> its return type, to declare
+    std::map<std::string, int> made;             // a Sample overload -> its calls made SampleBias
+    int n[3] = {};
+    for (const size_t i : lines) {
+        const auto c = parse_call(m.lines[i], "dx.op.sample");
+        const long long op = int_of(c->args[0]).value_or(-1);
+        const size_t call = m.lines[i].find("call "), at = m.lines[i].find(" @", call);
+        if (edit.replace.count(i) || c->lhs.empty() || call == std::string::npos || at == std::string::npos)
+            continue;  // (a line another rule rewrote: a screen mask's read, at one mip)
+        const std::string ret = m.lines[i].substr(call + 5, at - call - 5);
+        std::vector<std::string> args = c->args;
+        std::string fn = c->fn;
+        std::vector<std::string>& pre = edit.before[i];
+        if (op == 60) {
+            fn = "dx.op.sampleBias." + c->fn.substr(std::strlen("dx.op.sample."));
+            args[0] = "i32 61";
+            args.insert(args.begin() + 10, "float " + bias);
+            biasFns[fn] = ret;
+            ++made[c->fn];
+            ++n[0];
+        } else if (op == 61) {
+            const std::string sum = b.tmp("mipa");
+            pre.push_back("  " + sum + " = fadd float " + value_of(args[10]) + ", " + bias);
+            args[10] = "float " + sum;
+            ++n[1];
+        } else {
+            if (scale.empty()) scale = b.emit("mips", "call float @dx.op.unary.f32(i32 21, float " + bias + ")");
+            for (int g = 10; g < 16; ++g) {
+                if (value_of(args[g]) == "undef") continue;
+                const std::string s = b.tmp("mipg");
+                pre.push_back("  " + s + " = fmul float " + value_of(args[g]) + ", " + scale);
+                args[g] = "float " + s;
+            }
+            ++n[2];
+        }
+        std::string joined;
+        for (size_t a = 0; a < args.size(); ++a) joined += (a ? ", " : "") + args[a];
+        const size_t comment = c->tail.find(';');
+        const std::string tail = comment == std::string::npos ? c->tail : trim(c->tail.substr(0, comment));
+        edit.replace[i] = c->indent + c->lhs + " = call " + ret + " @" + fn + "(" + joined + ")" + tail;
+    }
+    for (const auto& [fn, ret] : biasFns)
+        if (!declares(m, "@" + fn + "("))
+            decls.push_back("declare " + ret + " @" + fn +
+                            "(i32, %dx.types.Handle, %dx.types.Handle, float, float, float, float, i32, i32, i32, "
+                            "float, float) nounwind readonly");
+    if (!scale.empty() && !declares(m, "@dx.op.unary.f32("))
+        decls.push_back("declare float @dx.op.unary.f32(i32, float) nounwind readnone");
+    // A Sample overload every call of which became SampleBias: its declaration goes.
+    for (const auto& [fn, count] : made) {
+        int calls = 0;
+        size_t decl = SIZE_MAX;
+        for (size_t i = 0; i < m.lines.size(); ++i) {
+            if (m.lines[i].find("@" + fn + "(") == std::string::npos) continue;
+            if (starts_with(m.lines[i], "declare "))
+                decl = i;
+            else
+                ++calls;
+        }
+        if (calls == count && decl != SIZE_MAX) m.lines[decl].clear();
+    }
+    r.mipBiased = n[0] + n[1] + n[2];
+    r.notes += "mip bias per view: " + std::to_string(n[0]) + " Sample, " + std::to_string(n[1]) + " SampleBias, " +
+               std::to_string(n[2]) + " SampleGrad; ";
+    return true;
+}
+
 }  // namespace
 
 // ---- the transforms on IR text ----
@@ -2437,7 +2519,21 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         if ((o.screenMasks || o.maskProducer) && !rangeHandles)
             r.notes += "screen masks: shader model 6.6 handles not traced: no mask rule; ";
-        if (!readsXy && !producer) {
+        // Texture detail per view (Options::mipBias): the implicit-LOD samples, by their opcodes (60 Sample, 61
+        // SampleBias, 63 SampleGrad); SampleLevel, the comparisons, loads and gathers are left as the game wrote them.
+        std::vector<size_t> biasLines;
+        if (o.mipBias) {
+            for (size_t i = body.begin; i < body.end; ++i) {
+                const auto c = parse_call(m.lines[i], "dx.op.sample");
+                if (!c || c->args.empty()) continue;
+                const long long op = int_of(c->args[0]).value_or(-1);
+                if ((op == 60 && c->args.size() == 11 && starts_with(c->fn, "dx.op.sample.")) ||
+                    (op == 61 && c->args.size() == 12 && starts_with(c->fn, "dx.op.sampleBias.")) ||
+                    (op == 63 && c->args.size() == 17 && starts_with(c->fn, "dx.op.sampleGrad.")))
+                    biasLines.push_back(i);
+            }
+        }
+        if (!readsXy && !producer && biasLines.empty()) {
             r.ir = ir;
             r.notes += "no SV_Position.xy read: unchanged";
             return r;
@@ -2456,6 +2552,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         for (const MaskSite& ms : masks)  // (each read's value row)
             if (std::find(rowList.begin(), rowList.end(), kMaskValueRow + (ms.read.slot & 31) / 4) == rowList.end())
                 rowList.push_back(kMaskValueRow + (ms.read.slot & 31) / 4);
+        if (!biasLines.empty()) rowList.push_back(kFlagRow);
         const Element* vp = viewIdVs ? nullptr : find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
         bool viaView = false;
@@ -2552,6 +2649,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (!masks.empty() && !rewrite_mask_reads(m, e, o, body, masks, b, rows, focus, raw, edit, types, decls, r))
             return r;
         if (o.screenMasks && !maskSkipped.empty()) r.notes += "screen masks: left: " + maskSkipped + "; ";
+        if (!biasLines.empty() && !bias_samples(m, biasLines, b, rows, focus, edit, decls, r)) return r;
         if (viewIdVs) or_shader_flags(m, e, kFlagViewId);
         add_declarations(m, e, !viewIdVs, readsXy || viewIdVs, false, false, viewIdVs, declared_rows(o), types, decls);
         char notes[240];
@@ -2834,6 +2932,7 @@ Result rewrite(const uint8_t* data, size_t size, const Options& o) {
     r.producerMapped = edit.producerMapped;
     r.producerUnmapped = edit.producerUnmapped;
     r.producerWhy = edit.producerWhy;
+    r.mipBiased = edit.mipBiased;
     if (!edit.error.empty()) {
         r.error = edit.error;
         logd("dxil rewrite: %s refused: %s", r.stage.c_str(), r.error.c_str());
