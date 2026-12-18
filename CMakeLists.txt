@@ -1139,6 +1139,14 @@ if(Python3_Interpreter_FOUND)
   if(_sqvfr_jsonschema EQUAL 0)
     add_test(NAME mod_schema_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_mod_schema.py)
   endif()
+  # tools/triage_exe.py's own string rules (which strings count as an OpenXR extension, an engine's name, a game's own
+  # integrity or anti-cheat code), with their controls: only where Python has pefile, which the tool imports.
+  execute_process(COMMAND ${Python3_EXECUTABLE} -c "import pefile" RESULT_VARIABLE _sqvfr_pefile
+                  OUTPUT_QUIET ERROR_QUIET)
+  if(_sqvfr_pefile EQUAL 0)
+    add_test(NAME triage_exe_test
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/triage_exe.py --self-test)
+  endif()
 endif()
 
 # The upscaler service (engine/upscale_service.h, SqvfrHost::upscale_*) on a WARP device with NGX and FSR faked: the

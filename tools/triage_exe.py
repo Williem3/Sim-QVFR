@@ -1,13 +1,15 @@
 """First look at a game for QVFR: what it renders with, how it reaches VR, what stands in the way.
 
 Usage: python triage_exe.py <game exe> [--steam <Steam folder>] [--strings]
+       python triage_exe.py --self-test
 Prints a Markdown report for the game's recon notes (docs/recon-<id>.md, "## Triage"):
 - the build: size, SHA-256 (GameInfo::builds), PE timestamp, file version;
 - the code: sections with entropy (a packed or encrypted .text shows no code to static analysis), .pdata function
   count, RTTI names;
 - graphics and VR APIs, from imports and from DLL names the exe loads by string (d3d11/d3d12/vulkan, openvr_api,
   a statically linked OpenXR loader, LibOVR), and the OpenXR extensions it names (quad views, eye gaze, ...);
-- anti-cheat (EasyAntiCheat / EOS anti-cheat, BattlEye) and Steam DRM;
+- anti-cheat (EasyAntiCheat / EOS anti-cheat, BattlEye, other products by name) and Steam DRM, and the integrity or
+  anti-cheat code the exe names as its own (a game's own check has no product folder: only its strings show it);
 - the engine, from source paths and well-known strings;
 - upscalers shipped in the game folder (DLSS, FSR, XeSS) with their versions;
 - Steam's launch options for the app (appinfo.vdf), which name the VR switches;
@@ -52,7 +54,31 @@ ENGINES = [
     (rb"(?i)\bstingray\b", "Stingray"),
     (rb"(?i)Frostbite", "Frostbite"),
     (rb"(?i)\bGodot\b", "Godot"),
+    (rb"(?i)GIANTS ?Engine|GIANTS Software|\\giants\\", "GIANTS Engine"),
+    (rb"(?i)\bprism3d\b", "SCS Prism3D"),
+    (rb"(?i)\bunigine\b", "Unigine"),
+    (rb"(?i)\bid ?Tech\b", "id Tech"),
+    (rb"(?i)\bREDengine\b", "REDengine"),
+    (rb"(?i)\bEGO ?Engine\b", "EGO Engine"),
 ]
+# Anti-cheat and protection products a string or a DLL name gives away (EasyAntiCheat and BattlEye are found by their
+# folders and imports below).
+AC_PRODUCTS = [
+    (rb"(?i)vgk\.sys|vgc\.exe|riot ?vanguard", "Riot Vanguard"),
+    (rb"(?i)\bnprotect\b|gameguard", "nProtect GameGuard"),
+    (rb"(?i)xigncode", "XIGNCODE"),
+    (rb"(?i)punkbuster|\bpbcl\.dll", "PunkBuster"),
+    (rb"(?i)\bfaceit\b", "FACEIT"),
+    (rb"(?i)denuvo", "Denuvo"),
+    (rb"(?i)\bVAC ?ban|valve anti.?cheat", "Valve Anti-Cheat"),
+]
+# The game's own integrity or anti-cheat code, by what it calls itself. Narrow on purpose: "crc" alone is in every
+# zip library, so it counts only beside a word that says what it is for.
+OWN_INTEGRITY = re.compile(
+    rb"(?i)(anti.?cheat|cheat(er|ers|ing)?.?(detect|report|check|manager|kick|ban)|integrity.?(check|fail|violation)|"
+    rb"tamper|(upload|compute|verify).?crcs?\b|crcs?.?(upload|verif)|"
+    rb"file.?(verif|integrity)|hack.?detect|memory.?scan|modified.?(game|client))")
+
 # Rendering features worth a QVFR check: anything that works in screen space, on whole targets, or picks detail by
 # the view's pixel density (the artefact catalogue in the integration playbook).
 FEATURES = re.compile(
@@ -94,6 +120,48 @@ def file_version(pe):
 
 def ascii_strings(blob, minimum=5):
     return (m.group() for m in re.finditer(rb"[\x20-\x7e]{%d,}" % minimum, blob))
+
+
+def xr_extensions(strings):
+    """The OpenXR extension names among `strings`: XR_<vendor>_<name with a lowercase letter>. Enum values (XR_ERROR_*,
+    XR_TYPE_*, XR_SESSION_STATE_*) are all upper case and the loader's environment variables are left out."""
+    loader_env = {"XR_API_LAYER_PATH", "XR_ENABLE_API_LAYERS", "XR_LOADER_DEBUG", "XR_RUNTIME_JSON"}
+    names = {s.decode() for s in strings if re.fullmatch(rb"XR_[A-Z0-9]+_(?=[A-Za-z0-9_]*[a-z])[A-Za-z0-9_]+", s)}
+    return sorted(names - loader_env)
+
+
+def own_integrity_strings(strings, limit=20):
+    """Strings that may name integrity or anti-cheat code of the game's own, in the order found, without repeats."""
+    seen = collections.OrderedDict()
+    for s in strings:
+        if len(s) <= 120 and OWN_INTEGRITY.search(s):
+            seen.setdefault(s.decode(errors="replace"), None)
+            if len(seen) >= limit:
+                break
+    return list(seen)
+
+
+def engines_in(blob):
+    return [name for pat, name in ENGINES if re.search(pat, blob)]
+
+
+def self_test():
+    """The pure parts, on made-up strings (no exe needed). Exit code 0 when all hold."""
+    xr = [b"XR_KHR_D3D12_enable", b"XR_EXT_eye_gaze_interaction", b"XR_VARJO_quad_views", b"XR_KHR_vulkan_enable2",
+          b"XR_ERROR_VALIDATION_FAILURE", b"XR_TYPE_INSTANCE_CREATE_INFO", b"XR_SESSION_STATE_READY",
+          b"XR_API_LAYER_PATH", b"XR_RUNTIME_JSON"]
+    assert xr_extensions(xr) == ["XR_EXT_eye_gaze_interaction", "XR_KHR_D3D12_enable", "XR_KHR_vulkan_enable2",
+                                 "XR_VARJO_quad_views"], xr_extensions(xr)
+    own = [b"GameAntiCheat::computeCrc", b"uploadCrcs failed", b"crc32 table", b"inflate: invalid crc",
+           b"Integrity check failed for %s", b"GameAntiCheat::computeCrc"]
+    assert own_integrity_strings(own) == ["GameAntiCheat::computeCrc", "uploadCrcs failed",
+                                          "Integrity check failed for %s"], own_integrity_strings(own)
+    assert own_integrity_strings([b"zlib crc32", b"png CRC error", b"cheatsheet.pdf"]) == []  # the control
+    assert engines_in(b"C:\\build\\giants\\src\\lib\\x.cpp") == ["GIANTS Engine"]
+    assert engines_in(b"UnityPlayer.dll") == ["Unity"] and engines_in(b"nothing here") == []
+    assert [n for p, n in AC_PRODUCTS if re.search(p, b"Denuvo Anti-Tamper")] == ["Denuvo"]
+    assert not [n for p, n in AC_PRODUCTS if re.search(p, b"k?0,k?vGk? unprotectedAttrs")]  # the control
+    print("triage_exe self-test: ok")
 
 
 def dll_names_in(strings):
@@ -209,10 +277,16 @@ def game_root(exe):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("exe")
+    ap.add_argument("exe", nargs="?")
     ap.add_argument("--steam", default=r"C:\Program Files (x86)\Steam")
     ap.add_argument("--strings", action="store_true", help="list the rendering features the exe names")
+    ap.add_argument("--self-test", action="store_true", help="check the tool's own string rules and exit")
     args = ap.parse_args()
+    if args.self_test:
+        self_test()
+        return
+    if not args.exe:
+        ap.error("give the game's exe (or --self-test)")
     exe = args.exe
     root = game_root(exe)
     pe = pefile.PE(exe, fast_load=True)
@@ -272,8 +346,7 @@ def main():
               "XR_ENABLE_API_LAYERS / XR_API_LAYER_PATH as with the DLL loader; elevated, it reads HKLM only.")
     if xr_api:
         print(f"- OpenXR functions named: {len(set(xr_api))}")
-    loader_env = {"XR_API_LAYER_PATH", "XR_ENABLE_API_LAYERS", "XR_LOADER_DEBUG", "XR_RUNTIME_JSON"}
-    exts = sorted({s.decode() for s in strings if re.fullmatch(rb"XR_[A-Z0-9]+_[A-Za-z0-9_]+", s)} - loader_env)
+    exts = xr_extensions(strings)
     if exts:
         print("- OpenXR extensions named:")
         for e in exts:
@@ -302,12 +375,24 @@ def main():
         print("- **" + "; ".join(ac) + "**. Sim-QVFR patches game code, so it must only run in a launch where the "
               "anti-cheat isn't running (the game exe started directly, offline sessions). Never in a protected "
               "launch; never work around the anti-cheat.")
-    else:
-        print("- No anti-cheat found.")
+    blob_all = b"\n".join(strings)
+    products = [name for pat, name in AC_PRODUCTS if re.search(pat, blob_all)]
+    if products:
+        print("- **Named in the exe: " + ", ".join(products) + "** (a string, not proof it runs: check the launch).")
+    own = own_integrity_strings(strings)
+    if own:
+        print(f"- **The exe may name integrity or anti-cheat code of its own** ({len(own)} strings below, at most 20). "
+              "No product folder shows this kind, and a plain file check reads the same: read the strings, and what "
+              "the game's pages say about ranked or online play, before the launch path is decided. Never work "
+              "around it.")
+        for s in own:
+            print(f"  - `{s}`")
+    if not ac and not products and not own:
+        print("- No anti-cheat product found, and the exe names no integrity or anti-cheat code of its own "
+              "(EasyAntiCheat and BattlEye by folder and import; other products and the game's own by string).")
 
     print("\n### Engine\n")
-    blob_all = b"\n".join(strings)
-    found = [name for pat, name in ENGINES if re.search(pat, blob_all)]
+    found = engines_in(blob_all)
     print(f"- Fingerprint: {', '.join(found) if found else 'unknown'}")
     paths = collections.Counter()
     for s in strings:
@@ -336,7 +421,10 @@ def main():
     print("\n### Steam launch options\n")
     app_id = find_steam_app_id(root)
     appinfo = os.path.join(args.steam, "appcache", "appinfo.vdf")
-    if app_id and os.path.isfile(appinfo):
+    if app_id and not os.path.isfile(appinfo):
+        print(f"- App id {app_id} (its appmanifest in the library). Launch options not read: no `{appinfo}` "
+              "(give --steam <the Steam folder>, or start Steam once so it writes the file).")
+    elif app_id:
         try:
             kv = read_appinfo(appinfo, app_id)
         except Exception as e:  # format change: say so rather than guess

@@ -41,6 +41,7 @@ The core owns everything that isn't game-specific. A mod supplies only what only
 
 | Game | Game id | Exe | Mod id |
 | --- | --- | --- | --- |
+| Assetto Corsa | `ac` | `acs.exe` | `ac` |
 | Assetto Corsa Competizione | `acc` | `AC2-Win64-Shipping.exe` | `acc` |
 | Assetto Corsa EVO | `ace` | `AssettoCorsaEVO.exe` | `ace` |
 | American Truck Simulator | `ats` | `amtrucks.exe` | `scs` |
@@ -1467,6 +1468,13 @@ The workflow:
   session (`mod: <id> faulted in <entry>` in the log). After a crash in your DLL the launcher sends players to your
   `source` link, and after two in a row it offers them a launch without your mod (README.md, "When it crashes").
 - Keep a mod's own tests runnable without the game: pure maths in headers, tested on their own.
+- **"Any resolution works" without clicking through sizes: the scripted size sweep.** In a development build,
+  `[experiment] size_sweep=<seconds per step>` walks the focus box and the focus density through a fixed table once
+  a session composes (the headset menu's smallest and largest box, densities from the least to 400%, your launch's
+  own values last), each step applied exactly as a headset-menu change is, then puts your values back. One line per
+  step: `size sweep: step N of M: focus W% x H%, density D%: applied` (or `clamped`, with what landed). It runs
+  for a game composed through the layer's four views and says `not run` otherwise; a release build ignores the key.
+  The periphery's size is not walked: where your game takes it at its start, that is one launch per size.
 - **Measure before you change anything.** Capture a frame with RenderDoc and go pass by pass: which pass draws the
   eyes, at what size, into which target, with which cameras. Write down what you found before you write code.
 - **Short headset runs, one question each.** "Is the box in the middle, sharp, and does it stay put when you turn
