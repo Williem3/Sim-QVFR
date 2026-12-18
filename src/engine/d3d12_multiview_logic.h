@@ -1630,13 +1630,15 @@ inline uint32_t texel_rgb(DXGI_FORMAT f, const uint8_t* p, float (&rgb)[3]) {
 inline float luma(const float (&rgb)[3]) {
     return 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
 }
-// The check's verdict on the focus against the eye at the box edge: their mean luma's ratio within 0.9-1.1 (both near
-// black, under 0.02: no verdict, in range). `bad` counts checks out of range in a row; past `most` the focus image is
-// held (true).
+// The check's verdict on the focus against the eye at the box edge: their mean luma's ratio within 0.9-1.1, or within
+// kCheckFloor of each other (a ratio alone over-reads a dim scene: 0.030 against 0.036 is 0.83); both near black,
+// under 0.02: no verdict, in range. `bad` counts checks out of range in a row; past `most` the focus image is held.
+constexpr double kCheckFloor = 0.02;
 inline bool check_ratio(double focus, double eye, double& ratio, uint32_t& bad, uint32_t most) {
     ratio = eye > 1e-6 ? focus / eye : (focus > 1e-6 ? 99.0 : 1.0);
     const bool dark = focus < 0.02 && eye < 0.02;
-    bad = dark || (ratio >= 0.9 && ratio <= 1.1) ? 0 : bad + 1;
+    const bool close = std::fabs(focus - eye) <= kCheckFloor;
+    bad = dark || close || (ratio >= 0.9 && ratio <= 1.1) ? 0 : bad + 1;
     return bad >= most;
 }
 
@@ -1804,6 +1806,78 @@ struct PassGraph {
         full = false;
     }
 };
+
+// A value logged once (the last N kept): values that come back in turn (a swap chain's images, two textures an index
+// names in turn) aren't logged every frame.
+template <class T, size_t N>
+struct SeenOnce {
+    std::array<T, N> items{};
+    size_t next = 0, n = 0;
+    bool first(const T& x) {
+        for (size_t i = 0; i < n; ++i)
+            if (items[i] == x) return false;
+        items[next++ % N] = x;
+        n = std::min(n + 1, N);
+        return true;
+    }
+};
+
+// The chain off: a final pass whose input is display-referred (an LDR pass after the tonemap, such as FXAA) can't be fed
+// the HDR scene copy. Its display tail: the display-referred rooms on its input's lineage (`rooms`, the input first),
+// each made again on slice 1, and the HDR textures the first of them reads (`heads`: the tonemap's input, fed from the
+// scene copy). `why` (a full refusal text) when the lineage can't be followed.
+struct DisplayTail {
+    std::vector<const void*> rooms;
+    std::vector<const void*> heads;
+    const char* why = nullptr;
+};
+inline bool scene_feed_mismatch(DXGI_FORMAT input, DXGI_FORMAT scene) {
+    return display_referred(input) && colour_rank(scene) > 0 && !display_referred(scene);
+}
+template <class IsRoom, class FormatOf>
+DisplayTail display_tail(const PassGraph& g, const void* input, IsRoom&& isRoom, FormatOf&& formatOf, size_t most = 8) {
+    DisplayTail t;
+    std::vector<const void*> todo{input};
+    for (size_t i = 0; i < todo.size(); ++i) {
+        const void* x = todo[i];
+        if (!isRoom(x)) {
+            t.why =
+                "its input is display-referred (a pass after the tonemap) while the scene copy is HDR, and a "
+                "display-referred texture on its lineage isn't a room texture (no slice 1 to draw it into)";
+            return t;
+        }
+        t.rooms.push_back(x);
+        if (t.rooms.size() > most) {
+            t.why =
+                "its input is display-referred (a pass after the tonemap) while the scene copy is HDR, and more than 8 "
+                "display-referred passes stand between it and the HDR image";
+            return t;
+        }
+        bool written = false;
+        for (const std::vector<PassGraph::Edge>* v : {&g.now, &g.last})
+            for (const PassGraph::Edge& e : *v) {
+                if (e.out != x || e.in == final_root()) continue;
+                written = true;
+                const DXGI_FORMAT f = formatOf(e.in);
+                if (display_referred(f)) {
+                    if (std::find(todo.begin(), todo.end(), e.in) == todo.end()) todo.push_back(e.in);
+                } else if (colour_rank(f) > 0 && std::find(t.heads.begin(), t.heads.end(), e.in) == t.heads.end()) {
+                    t.heads.push_back(e.in);
+                }
+            }
+        if (!written) {
+            t.why =
+                "its input is display-referred (a pass after the tonemap) while the scene copy is HDR, and a pass on "
+                "its lineage wasn't seen (no draw into it this frame or last)";
+            return t;
+        }
+    }
+    if (t.heads.empty())
+        t.why =
+            "its input is display-referred (a pass after the tonemap) while the scene copy is HDR, and no HDR image is "
+            "read on its lineage (the tonemap not seen)";
+    return t;
+}
 
 // The focus views' jitter for their upscaler. An eye's jitter (as the game tells its upscaler, in eye pixels; `drawnX`
 // the share of x the game really draws: ACE's single-pass stereo draws half) reaches the focus views scaled by the

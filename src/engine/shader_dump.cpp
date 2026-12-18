@@ -53,7 +53,7 @@ std::string name_of(const std::string& bytes) {
 
 }  // namespace
 
-void shader_dump_start(const wchar_t* ini) {
+void shader_dump_start(const wchar_t* ini, const char* who) {
     const bool asked = ini && GetPrivateProfileIntW(L"experiment", L"shader_dump", 0, ini) != 0;
     if (!asked) return;
     if (!log_debug()) {
@@ -61,13 +61,17 @@ void shader_dump_start(const wchar_t* ini) {
         return;
     }
     on.store(true);
-    log_line(
-        "shader dump: on (shader_dump=1, Detailed logs): each pipeline's vertex and pixel shaders saved once to "
-        "logs\\shaders");
+    logf(
+        "shader dump: on (shader_dump=1, Detailed logs) in %s: each pipeline's vertex and pixel shaders saved once to "
+        "logs\\shaders",
+        who ? who : "this module");
 }
 
 bool shader_dump_on() {
     return on.load(std::memory_order_relaxed);
+}
+void shader_dump_for_tests(bool dump) {
+    on.store(dump);
 }
 
 std::string shader_dump_note(const char* stage, const void* bytecode, size_t size) {

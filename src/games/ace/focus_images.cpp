@@ -807,7 +807,7 @@ public:
         if (s.compose && !simqvfr::ace_fingerprints_closed())
             simqvfr::ace_single_pass_stereo_on();
         if (s.mode == 3)  // [experiment] shader_dump: the core's dump of each pipeline's VS/PS (before ACE makes them)
-            simqvfr::shader_dump_start(ini);
+            simqvfr::shader_dump_start(ini, "ACE's mod (the replay's pipelines)");
         if (mv.table)  // (the replay's early hooks, DLSS and frame generation below are the replay's: not installed)
             return;
         if (s.mode == 3 && read_uint(ini, L"replay_shader_capture", 0) != 0)

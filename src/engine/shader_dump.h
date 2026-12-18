@@ -20,8 +20,11 @@
 namespace simqvfr {
 
 // Reads [experiment] shader_dump from `ini`; on only when debug logs are on. Logs its decision once.
-void shader_dump_start(const wchar_t* ini);
+// `who`: which binary's copy (the core and a mod each compile this file: each switches its own on).
+void shader_dump_start(const wchar_t* ini, const char* who = nullptr);
 bool shader_dump_on();
+// The tests: this module's copy on or off, whatever the log level.
+void shader_dump_for_tests(bool dump);
 // stage: "vs" or "ps". Saves the container the first time its hash is seen (one log line per file). Returns its file
 // name (empty when off or unreadable).
 std::string shader_dump_note(const char* stage, const void* bytecode, size_t size);

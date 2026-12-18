@@ -10,6 +10,7 @@
 #include "probe/cpu_isolation.h"
 #include "engine/dlss_settings.h"
 #include "engine/flow_cars.h"
+#include "engine/shader_dump.h"
 #include "games/game.h"
 #include "games/qvfr_off.h"
 #include "games/multi_view.h"
@@ -649,6 +650,8 @@ void load_experiment() {
                      "run only in a Detailed logs launch (the launcher's Diagnostics pane)");
     }
     experiment.probes = logOnly || adapterQvfr || GetPrivateProfileIntW(L"experiment", L"probes", 0, ini.c_str()) != 0;
+    // (the core's own copy: the multi-view service's pipeline hooks dump through it, before the game makes them)
+    shader_dump_start(ini.c_str(), "the core (the multi-view path's pipelines)");
     experiment.hangWatchSeconds = GetPrivateProfileIntW(L"experiment", L"hang_watch_s", game->hang_watch_s(), ini.c_str());
     // At most 100 (the shared table's range). Only the modes that render through it scale what ACE is offered: with
     // mode=off (baseline=1 too) ACE gets the runtime's own size, the resolution the user set before launch (the launcher

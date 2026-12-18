@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <string>
@@ -30,6 +31,7 @@
 
 #include "engine/d3d12_multiview.h"
 #include "engine/dxil_rewrite.h"
+#include "engine/shader_dump.h"
 #include "engine/fsr_upscale.h"
 #include "log.h"
 #include "quad/focus_images.h"
@@ -42,6 +44,15 @@ namespace mv = simqvfr::mv12;
 namespace dxil = simqvfr::dxil;
 
 namespace {
+
+// The lines of this run's log that hold `needle` (the log is written at once in a test).
+int log_count(const char* needle) {
+    std::ifstream f(simqvfr::log_file(), std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    int n = 0;
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++n;
+    return n;
+}
 
 // ---- pure parts ----
 
@@ -920,6 +931,85 @@ void post_logic_checks() {
             "d3d12 multiview gate F1b check logic control: a focus at 0.6 of the eye three times, held=%d -> %s\n",
             third, third ? "FAIL as it must" : "CHECK (not held)");
         check(two && third && clears && darkOk, "check: the focus held after 3 mismatched checks in a row, not before");
+        // A dim scene (night): 0.030 against 0.036 is a ratio of 0.83 but within the floor: never held. The race's
+        // tonemap-less focus (0.215 against 0.286) still is. Control: the ratio alone holds the dim one.
+        uint32_t dimBad = 0, raceBad = 0, ratioOnlyBad = 0;
+        bool dimHeld = false, raceHeld = false;
+        for (int i = 0; i < 3; ++i) {
+            dimHeld = mv::check_ratio(0.030, 0.036, ratio, dimBad, 3) || dimHeld;
+            raceHeld = mv::check_ratio(0.215, 0.286, ratio, raceBad, 3);
+            const double r0 = 0.030 / 0.036;
+            ratioOnlyBad = r0 >= 0.9 && r0 <= 1.1 ? 0 : ratioOnlyBad + 1;
+        }
+        const bool floorOk = !dimHeld && dimBad == 0 && raceHeld;
+        std::printf("d3d12 multiview gate F1b check floor: dim_held=%d race_held=%d -> %s\n", dimHeld, raceHeld,
+                    floorOk ? "PASS" : "CHECK (see above)");
+        std::printf("d3d12 multiview gate F1b check floor control: the ratio alone, a dim 0.83 held=%d -> %s\n",
+                    ratioOnlyBad >= 3, ratioOnlyBad >= 3 ? "FAIL as it must" : "CHECK (not held)");
+        check(floorOk && ratioOnlyBad >= 3,
+              "check: a dim scene within the absolute floor of the eye is never held; a darker focus image still is");
+    }
+    // Log once: a swap chain's three images in turn (30 frames) named 3 times; a mask index naming two textures in turn,
+    // twice. Control: the last one only remembered (the old lines): every frame.
+    {
+        mv::SeenOnce<const void*, 8> images;
+        mv::SeenOnce<uint64_t, 256> verdicts;
+        int imageLines = 0, verdictLines = 0, oldImageLines = 0, oldVerdictLines = 0;
+        int img[3] = {};
+        const void* last = nullptr;
+        int lastVerdict = -1;
+        for (int f = 0; f < 30; ++f) {
+            const void* x = &img[f % 3];
+            imageLines += images.first(x) ? 1 : 0;
+            oldImageLines += x != last ? 1 : 0;
+            last = x;
+            const int v = f % 2;  // (not a room / not produced, in turn)
+            verdictLines += v != lastVerdict && verdicts.first(uint64_t(v) << 48 | uint64_t(v + 1)) ? 1 : 0;
+            oldVerdictLines += v != lastVerdict ? 1 : 0;
+            lastVerdict = v;
+        }
+        const bool onceOk = imageLines == 3 && verdictLines == 2;
+        std::printf("d3d12 multiview gate log once: image lines %d of 30 frames, mask verdict lines %d -> %s\n",
+                    imageLines, verdictLines, onceOk ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate log once control: the last one remembered, %d and %d lines -> %s\n",
+                    oldImageLines, oldVerdictLines,
+                    oldImageLines == 30 && oldVerdictLines == 30 ? "FAIL as it must" : "CHECK");
+        check(onceOk && oldImageLines == 30 && oldVerdictLines == 30,
+              "log once: values that come back in turn are named once, not every frame");
+    }
+    // The display tail: the final pass reads L2 <- L1 <- N (two display-referred rooms after an HDR image): both rooms,
+    // N the head. Control: a display-referred texture outside the room between them: refused, named.
+    {
+        int n = 0, l1 = 0, l2 = 0, d = 0;
+        auto isRoom = [&](const void* x) { return x == &l1 || x == &l2; };
+        auto fmt = [&](const void* x) { return x == &n ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM; };
+        mv::PassGraph pg;
+        pg.wrote(&l1, &n);
+        pg.wrote(&l2, &l1);
+        pg.wrote(mv::final_root(), &l2);
+        const mv::DisplayTail dt = mv::display_tail(pg, &l2, isRoom, fmt);
+        const bool chainOk = !dt.why && dt.rooms.size() == 2 && dt.rooms[0] == &l2 && dt.rooms[1] == &l1 &&
+                             dt.heads.size() == 1 && dt.heads[0] == &n;
+        const bool mismatch = mv::scene_feed_mismatch(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT) &&
+                              !mv::scene_feed_mismatch(DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) &&
+                              !mv::scene_feed_mismatch(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM);
+        mv::PassGraph pc;
+        pc.wrote(&d, &n);
+        pc.wrote(&l1, &d);
+        pc.wrote(&l2, &l1);
+        const mv::DisplayTail c = mv::display_tail(pc, &l2, isRoom, fmt);
+        mv::PassGraph pu;  // (L1's writer never seen)
+        pu.wrote(&l2, &l1);
+        const mv::DisplayTail u = mv::display_tail(pu, &l2, isRoom, fmt);
+        std::printf("d3d12 multiview gate F1 display tail logic: chain=%d mismatch=%d unseen_refused=%d -> %s\n",
+                    chainOk, mismatch, u.why != nullptr, chainOk && mismatch && u.why ? "PASS" : "CHECK (see above)");
+        std::printf(
+            "d3d12 multiview gate F1 display tail logic control: a display texture outside the room on it, "
+            "refused=%d -> %s\n",
+            c.why != nullptr, c.why ? "FAIL as it must" : "CHECK (followed)");
+        check(chainOk && mismatch && u.why && c.why,
+              "display tail: every display-referred room between the final pass and the HDR image, the HDR read its "
+              "head; a texture outside the room or an unseen writer on it refuses");
     }
 }
 
@@ -4891,6 +4981,14 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
         ID3D12Resource* heldImage = nullptr;
         D3D12_RESOURCE_STATES heldState{};
         const bool hdrHeld = !mv::debug_image(heldImage, heldState) && mv::count(mv::kPostHeld) > 0;
+        {  // (the held line says apart what the luma check holds and what a stale read does)
+            const int split = log_count("the luma check doesn't hold it"),
+                      merged = log_count("the luma check holds it");
+            std::printf("d3d12 multiview gate F1b held line: the check's verdict named apart, lines %d -> %s\n", split,
+                        split > 0 && merged == 0 ? "PASS" : "CHECK");
+            check(split > 0 && merged == 0,
+                  "post: the held line names the luma check's verdict apart from stale reads");
+        }
         postRecord(whole, false, true);
         mv::frame_from(g, 1.0, 0);  // (the final source: last frame's last doubled output in a display format)
         postRecord(whole, false, true);
@@ -6299,6 +6397,189 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                           "chain off: the final pass's input outside the room (a compute pass's output) traced to "
                           "the scene colour and read as its slice 1: the focus image is the tonemap of the scene's "
                           "slice 1; chosen among room reads only, none");
+                    // ---- The chain off with a display tail (ACE on track: FXAA after the tonemap): N from the scene
+                    // by a dispatch, the tonemap over N into L (a display-referred room), the final pass a copy of L
+                    // into the submitted image. The tonemap is made again on slice 1 fed from the scene copy, the
+                    // final pass reads L's slice 1: the focus image is the tonemap of the scene's slice 1. Control:
+                    // no tail (the old way): the copy fed the HDR scene copy, the tonemap skipped, a wrong image.
+                    // Then L3 (a room) written by a dispatch: its tail pass isn't a draw made again, so its slice 1
+                    // is never drawn: the final pass stays single (no image); its control: the old way shows the HDR
+                    // scene copy as the image.
+                    constexpr char kCopyPs[] = R"(
+Texture2D<float4> A : register(t0);
+float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0)); })";
+                    const auto cps = dxil::compile_hlsl(kCopyPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC cpp = fp;
+                    cpp.PS = {cps.data(), cps.size()};
+                    cpp.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                    ComPtr<ID3D12PipelineState> copyPso;
+                    r.device->CreateGraphicsPipelineState(&cpp, IID_PPV_ARGS(&copyPso));
+                    D3D12_RESOURCE_DESC ld = colour->GetDesc();
+                    ld.DepthOrArraySize = 1;
+                    ld.MipLevels = 1;
+                    ld.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                    ld.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                    ComPtr<ID3D12Resource> lTex, l3Tex;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ld,
+                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&lTex));
+                    D3D12_RESOURCE_DESC l3d = ld;
+                    l3d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    l3d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &l3d,
+                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                      IID_PPV_ARGS(&l3Tex));
+                    ComPtr<ID3D12DescriptorHeap> lHeap;
+                    const D3D12_DESCRIPTOR_HEAP_DESC lhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                    r.device->CreateDescriptorHeap(&lhd, IID_PPV_ARGS(&lHeap));
+                    const D3D12_CPU_DESCRIPTOR_HANDLE lRtv = lHeap->GetCPUDescriptorHandleForHeapStart();
+                    D3D12_RENDER_TARGET_VIEW_DESC lv{};
+                    lv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                    lv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                    r.device->CreateRenderTargetView(lTex.Get(), &lv, lRtv);
+                    D3D12_SHADER_RESOURCE_VIEW_DESC ls = sv2;
+                    ls.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                    D3D12_SHADER_RESOURCE_VIEW_DESC l3s = sv2;
+                    l3s.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    for (UINT k = 0; k < 3; ++k) {  // (the copy reads L only: its table L three times)
+                        r.device->CreateShaderResourceView(lTex.Get(), &ls, cpuAt(big.Get(), 900 + k));
+                        r.device->CreateShaderResourceView(l3Tex.Get(), &l3s, cpuAt(big.Get(), 910 + k));
+                    }
+                    r.device->CreateShaderResourceView(nTex.Get(), &sv2, cpuAt(big.Get(), 920));  // L3 = N
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC l3u = uv2;
+                    l3u.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    r.device->CreateUnorderedAccessView(l3Tex.Get(), nullptr, &l3u, cpuAt(big.Get(), 921));
+                    const bool lRoom = mv::is_room(lTex.Get()) && mv::is_room(l3Tex.Get());
+                    // The tonemap over N (table 810) into `into`.
+                    auto tonemapInto = [&](ID3D12Resource* into, D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
+                        begin(tonemapPso.Get());
+                        D3D12_RESOURCE_BARRIER b3[3] = {};
+                        b3[0].Transition = {nTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b3[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b3[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(3, b3);
+                        (void)into;
+                        r.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                        const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                        r.list->RSSetViewports(1, &whole);
+                        r.list->RSSetScissorRects(1, &sc);
+                        r.list->SetGraphicsRootSignature(gRoot.Get());
+                        r.list->SetGraphicsRootDescriptorTable(0, gpuAt(810));
+                        r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        r.list->DrawInstanced(3, 1, 0, 0);
+                        for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                        r.list->ResourceBarrier(3, b3);
+                        run();
+                    };
+                    // The final pass: `from` (table `at`) copied into the submitted image.
+                    auto copyFinal = [&](ID3D12Resource* from, UINT at) {
+                        begin(copyPso.Get());
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {from, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(1, &b);
+                        r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                        const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                        r.list->RSSetViewports(1, &whole);
+                        r.list->RSSetScissorRects(1, &sc);
+                        r.list->SetGraphicsRootSignature(gRoot.Get());
+                        r.list->SetGraphicsRootDescriptorTable(0, gpuAt(at));
+                        r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        r.list->DrawInstanced(3, 1, 0, 0);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        r.list->ResourceBarrier(1, &b);
+                        run();
+                    };
+                    auto l3FromN = [&]() {  // L3 written by a dispatch from N (no draw: no tail pass)
+                        begin(nullptr);
+                        D3D12_RESOURCE_BARRIER b2[2] = {};
+                        b2[0].Transition = {nTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        b2[1].Transition = {l3Tex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                        r.list->ResourceBarrier(2, b2);
+                        r.list->SetPipelineState(finalPso.Get());
+                        r.list->SetComputeRootSignature(cRoot.Get());
+                        r.list->SetComputeRootDescriptorTable(0, gpuAt(920));
+                        r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+                        for (auto& x : b2) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                        r.list->ResourceBarrier(2, b2);
+                        run();
+                    };
+                    auto tailFrame = [&](bool roomL) {
+                        record(true);
+                        writeN();
+                        if (roomL)
+                            tonemapInto(lTex.Get(), lRtv);
+                        else
+                            l3FromN();
+                        copyFinal(roomL ? lTex.Get() : l3Tex.Get(), roomL ? 900 : 910);
+                        mv::frame_from(g, 1.0, 0);
+                    };
+                    // Control first: no tail (the old way). (D5: the final pass's pipeline changes here: one line.)
+                    const int path0 = log_count("the game's AA or post path changed");
+                    mv::display_tail_off(true);
+                    tailFrame(true);
+                    const int path1 = log_count("the game's AA or post path changed");
+                    for (int i = 0; i < 2; ++i) tailFrame(true);
+                    const int path2 = log_count("the game's AA or post path changed");
+                    std::printf("d3d12 multiview gate F1 post path line: the final pipeline changed, lines %d -> %s\n",
+                                path1 - path0, path1 > path0 ? "PASS" : "CHECK");
+                    std::printf(
+                        "d3d12 multiview gate F1 post path line control: unchanged for 2 frames, lines %d -> %s\n",
+                        path2 - path1, path2 == path1 ? "FAIL as it must" : "CHECK (said again)");
+                    check(path1 > path0 && path2 == path1,
+                          "post: one line when the final pass's pipeline (the game's AA or post path) changes, none "
+                          "while it doesn't");
+                    const uint64_t oldTailPasses = mv::final_passes();
+                    tailFrame(true);
+                    const bool oldTailDoubled = mv::final_passes() > oldTailPasses;
+                    const int oldTailWrong = image_wrong();
+                    mv::display_tail_off(false);
+                    for (int i = 0; i < 3; ++i) tailFrame(true);  // (the tail found, then made again)
+                    const uint64_t tailPasses0 = mv::final_passes();
+                    tailFrame(true);
+                    const bool tailDoubled = mv::final_passes() > tailPasses0;
+                    const int tailSource = mv::post_source(), tailWrong = image_wrong();
+                    const bool tailOk =
+                        lRoom && tailDoubled && tailSource == 2 && tailWrong == 0 && errors("display tail") == 0;
+                    std::printf(
+                        "d3d12 multiview gate F1 display tail: l_room=%d doubled=%d source=%d image_wrong=%d of %u "
+                        "-> %s\n",
+                        lRoom ? 1 : 0, tailDoubled ? 1 : 0, tailSource, tailWrong, areaW * areaH * 3,
+                        tailOk ? "PASS" : "CHECK (see the FAIL lines)");
+                    const bool oldTailFails = oldTailDoubled && oldTailWrong > 0;
+                    std::printf(
+                        "d3d12 multiview gate F1 display tail control: no tail, the copy fed the HDR scene copy, "
+                        "doubled=%d image_wrong=%d -> %s\n",
+                        oldTailDoubled ? 1 : 0, oldTailWrong,
+                        oldTailFails ? "FAIL as it must" : "CHECK (the old way right: the check can't tell)");
+                    check(tailOk && oldTailFails,
+                          "chain off, a display-referred final input: its display tail (the tonemap into a room) made "
+                          "again on slice 1 from the scene copy, the final pass on its slice 1: the focus image is "
+                          "the tonemap of the scene's slice 1; without the tail, a wrong image");
+                    // L3 by a dispatch: refused (single, the periphery alone); the old way shows a wrong image.
+                    mv::display_tail_off(true);
+                    const uint64_t oldL2Passes = mv::final_passes();
+                    for (int i = 0; i < 3; ++i) tailFrame(false);
+                    const bool oldL2Doubled = mv::final_passes() > oldL2Passes;
+                    mv::display_tail_off(false);
+                    tailFrame(false);
+                    const uint64_t l2Passes0 = mv::final_passes();
+                    for (int i = 0; i < 3; ++i) tailFrame(false);
+                    const bool l2Single = mv::final_passes() == l2Passes0;
+                    const bool l2Ok = l2Single && mv::post_source() == 0 && errors("display tail refused") == 0;
+                    std::printf("d3d12 multiview gate F1 display tail refused: single=%d source=%d -> %s\n",
+                                l2Single ? 1 : 0, mv::post_source(), l2Ok ? "PASS" : "CHECK (drawn)");
+                    std::printf("d3d12 multiview gate F1 display tail refused control: no tail, doubled=%d -> %s\n",
+                                oldL2Doubled ? 1 : 0, oldL2Doubled ? "FAIL as it must" : "CHECK (kept single anyway)");
+                    check(l2Ok && oldL2Doubled,
+                          "chain off: a display tail that can't be drawn (its pass a dispatch, not a draw made "
+                          "again) keeps the final pass single (no wrong image); the old way drew it from the scene");
                 }
                 // ---- focus_aa as ACE drives it (the chain off): an offline fixture of ACE's frame, checked on PIXELS.
                 // Each frame: S the stereo scene (colour and depth rooms), V a stereo velocity pass (a vectors room,
@@ -6987,6 +7268,144 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                         "ACE's told scale 1 x density give %.3f,%.3f (want %.3f,%.3f) -> %s\n",
                         oldRule[0], oldRule[1], wantMv[0], wantMv[1],
                         oldWrong ? "FAIL as it must" : "CHECK (can't tell)");
+                    // ACE on track: FXAA after the tonemap. In one list: the trigger armed, the tonemap over C into
+                    // L (a display-referred room), the final pass a copy of L. The focus AA goes into the scene copy,
+                    // which only the display tail's first pass reads: our deferred list draws the tail again before
+                    // the final pass, so the mark reaches the focus image. Control: the tail not drawn again there
+                    // (its passes once, in the game's list, before the AA): no mark.
+                    int tailMarked = 0, tailCtlMarked = 0, tailRest = 0;
+                    {
+                        static const char kCopyPs2[] = R"(
+Texture2D<float4> A : register(t0);
+float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0)); })";
+                        const auto cps2 = dxil::compile_hlsl(kCopyPs2, {L"-T", L"ps_6_0", L"-E", L"main"}, &verr);
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC cpd2 = fp;
+                        cpd2.PS = {cps2.data(), cps2.size()};
+                        cpd2.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                        ComPtr<ID3D12PipelineState> copyPso2;
+                        r.device->CreateGraphicsPipelineState(&cpd2, IID_PPV_ARGS(&copyPso2));
+                        D3D12_RESOURCE_DESC ld2 = colour->GetDesc();
+                        ld2.DepthOrArraySize = 1;
+                        ld2.MipLevels = 1;
+                        ld2.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                        ld2.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                        ComPtr<ID3D12Resource> lAce;
+                        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ld2,
+                                                          D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                          IID_PPV_ARGS(&lAce));
+                        ComPtr<ID3D12DescriptorHeap> lh;
+                        const D3D12_DESCRIPTOR_HEAP_DESC lhd2{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                        r.device->CreateDescriptorHeap(&lhd2, IID_PPV_ARGS(&lh));
+                        const D3D12_CPU_DESCRIPTOR_HANDLE lAceRtv = lh->GetCPUDescriptorHandleForHeapStart();
+                        D3D12_RENDER_TARGET_VIEW_DESC lv2{};
+                        lv2.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                        lv2.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                        r.device->CreateRenderTargetView(lAce.Get(), &lv2, lAceRtv);
+                        D3D12_SHADER_RESOURCE_VIEW_DESC ls2{};
+                        ls2.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                        ls2.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        ls2.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        ls2.Texture2D.MipLevels = 1;
+                        for (UINT k = 0; k < 3; ++k)
+                            r.device->CreateShaderResourceView(lAce.Get(), &ls2, cpuAt(big.Get(), 1400 + k));
+                        auto tailArmed = [&]() {  // the trigger, the tonemap into L, the copy: one list
+                            begin(tonemapPso.Get());
+                            D3D12_RESOURCE_BARRIER b3[3] = {};
+                            b3[0].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            b3[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            b3[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            r.list->ResourceBarrier(3, b3);
+                            for (int e = 0; e < 2; ++e) {
+                                mv::FocusAaInputs in;
+                                in.list = r.list.Get();
+                                in.eye = e;
+                                in.colour = colour.Get();
+                                in.depth = armDepth;
+                                in.motion = velRoom.Get();
+                                in.gameOutput = colour.Get();
+                                in.jitter[0] = told[0], in.jitter[1] = told[1];
+#ifdef SIMQVFR_MV12_FOCUS_AA_OURS
+                                in.exposure = expoIn.Get();
+#endif
+                                mv::focus_aa_arm(in);
+                            }
+                            const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                            r.list->OMSetRenderTargets(1, &lAceRtv, FALSE, nullptr);
+                            r.list->RSSetViewports(1, &whole);
+                            r.list->RSSetScissorRects(1, &sc);
+                            r.list->SetGraphicsRootSignature(gRoot.Get());
+                            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(600));
+                            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            r.list->DrawInstanced(3, 1, 0, 0);
+                            D3D12_RESOURCE_BARRIER lb{};
+                            lb.Transition = {lAce.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                             D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            r.list->ResourceBarrier(1, &lb);
+                            r.list->SetPipelineState(copyPso2.Get());
+                            r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(1400));
+                            r.list->DrawInstanced(3, 1, 0, 0);
+                            std::swap(lb.Transition.StateBefore, lb.Transition.StateAfter);
+                            r.list->ResourceBarrier(1, &lb);
+                            for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                            r.list->ResourceBarrier(3, b3);
+                            run();
+                        };
+                        auto frameTail = [&]() {
+                            record(true);
+                            velocityPass();
+                            if (afterVelocity) afterVelocity();
+                            keptB(100);
+                            unseenC();
+                            tailArmed();
+                            mv::frame_from(g, 1.0, 0);
+                        };
+                        auto cornerDiff = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+                            int corner = 0, rest = 0;
+                            for (UINT y = 0; y < areaH && !a.empty() && !b.empty(); ++y)
+                                for (UINT x = 0; x < areaW; ++x) {
+                                    const bool c4 = x % (areaW / 2) < 4 && y < 4;
+                                    for (int c = 0; c < 3; ++c) {
+                                        const bool differs =
+                                            std::abs(int(a[y * 512 + x * 4 + c]) - int(b[y * 512 + x * 4 + c])) > 2;
+                                        (c4 ? corner : rest) += differs ? 1 : 0;
+                                    }
+                                }
+                            return std::make_pair(corner, rest);
+                        };
+                        mv::deferred_tail_off(true);  // (control first: the AA's mark never reaches the image)
+                        for (int fr = 0; fr < 4; ++fr) frameTail();
+                        const std::vector<uint8_t> tailCtlImg = focusImg();
+                        tailCtlMarked = tailCtlImg.empty() ? -1 : cornerDiff(tailCtlImg, plainImg).first;
+                        mv::deferred_tail_off(false);
+                        for (int fr = 0; fr < 2; ++fr) frameTail();  // (the tail captured from the next frame)
+                        for (int fr = 0; fr < 4; ++fr) {
+                            frameTail();
+                            const std::vector<uint8_t> tailImg = focusImg();
+                            const auto d = cornerDiff(tailImg, tailCtlImg);
+                            tailMarked += !tailImg.empty() && !tailCtlImg.empty() && d.first >= 4 * 4 * 2 ? 1 : 0;
+                            tailRest = std::max(tailRest, d.second);
+                        }
+                    }
+                    const bool tailAaOk = tailMarked == 4 && tailRest == 0 && errors("ace fixture tail") == 0;
+                    std::printf(
+                        "d3d12 multiview gate focus aa ace fixture display tail: the AA's mark through the tail drawn "
+                        "again in our deferred list, frames marked %d of 4, other texels changed %d -> %s\n",
+                        tailMarked, tailRest, tailAaOk ? "PASS" : "CHECK");
+                    std::printf(
+                        "d3d12 multiview gate focus aa ace fixture display tail control: the tail not drawn again "
+                        "there, marked texels %d -> %s\n",
+                        tailCtlMarked, tailCtlMarked == 0 ? "FAIL as it must" : "CHECK (marked anyway)");
+                    check(tailAaOk && tailCtlMarked == 0,
+                          "focus aa with a display tail: the tail's passes drawn again after the AA in our deferred "
+                          "list carry the AA into the focus image; drawn once (before it), they can't");
                     mv::deferred_counts(fl1, ff1, fx1);
                     std::printf(
                         "  (ace fixture: deferred lists %llu, final pass drawn again %llu, refused %llu; in the "
@@ -7894,6 +8313,45 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.InterlockedAdd(0, 1); retu
             static_cast<unsigned long long>(lateTimed),
             lateTimed == static_cast<uint64_t>(late) ? "PASS (the control didn't fail: CHECK)" : "FAIL as it must");
         check(lateTimed == 0, "launch cost: nothing timed after the first frame");
+    }
+    // shader_dump on the multi-view path: the core's own copy switched on (the layer's config read does it), each
+    // pipeline's shaders saved as the service sees them, also one it gives no twin (the root signature bisect off).
+    // Control: the core's copy off (as when only the mod's copy was switched on): nothing saved.
+    {
+        static const char kDumpPs[] = R"(
+float4 main(float4 pos : SV_Position) : SV_Target { return float4(0.271828, 0.314159, 0.141421, 1); })";
+        const auto dps = dxil::compile_hlsl(kDumpPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC dd = pd;
+        dd.PS = {dps.data(), dps.size()};
+        char hex[40] = {};
+        for (int i = 4; i < 20 && dps.size() >= 20; ++i)
+            std::snprintf(hex + (i - 4) * 2, 3, "%02x", static_cast<uint8_t>(dps[i]));
+        const std::filesystem::path file =
+            std::filesystem::path(simqvfr::log_directory()) / L"shaders" / (std::string(hex) + ".dxil");
+        std::error_code fileError;
+        std::filesystem::remove(file, fileError);
+        mv::set_touch(true, false);
+        simqvfr::shader_dump_for_tests(false);
+        {
+            ComPtr<ID3D12PipelineState> p0;
+            r.device->CreateGraphicsPipelineState(&dd, IID_PPV_ARGS(&p0));
+        }
+        const bool ctlSaved = std::filesystem::exists(file, fileError);
+        simqvfr::shader_dump_for_tests(true);
+        {
+            ComPtr<ID3D12PipelineState> p1;
+            r.device->CreateGraphicsPipelineState(&dd, IID_PPV_ARGS(&p1));
+        }
+        const bool saved = std::filesystem::exists(file, fileError);
+        simqvfr::shader_dump_for_tests(false);
+        mv::set_touch(true, true);
+        std::printf(
+            "d3d12 multiview gate shader dump: a pipeline left without a twin, its pixel shader saved=%d -> %s\n",
+            saved, saved ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate shader dump control: the core's copy off, saved=%d -> %s\n", ctlSaved,
+                    ctlSaved ? "CHECK (saved)" : "FAIL as it must");
+        check(saved && !ctlSaved,
+              "shader dump: the core's copy on saves the shaders the multi-view path sees, before any early return");
     }
     screen_mask_checks(r, errors);  // (before the refused twin below turns doubling off for the session)
     mv::set_stages(0, true);        // (as the checks above left them)

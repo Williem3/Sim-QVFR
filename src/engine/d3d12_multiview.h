@@ -174,6 +174,12 @@ void set_post_chain(bool on);
 // The tests' control: the final pass's input chosen among its room reads only (the old behaviour) instead of among all
 // its 2D texture reads.
 void final_input_rooms_only(bool on);
+// The tests' control: no display tail (the old behaviour): a display-referred final input fed from the scene copy too.
+void display_tail_off(bool on);
+// Whether a texture is a room texture (has our second slice).
+bool is_room(const void* texture);
+// The tests' control: focus_aa's deferred list without the display tail (its passes drawn once, in the game's list).
+void deferred_tail_off(bool on);
 const void* scene_room();
 // Focus screen masks (Options::screenMasks) for the creations and lists from now on (the tests: root signatures,
 // heaps and pipelines made after it carry its parts), and its tallies so far.

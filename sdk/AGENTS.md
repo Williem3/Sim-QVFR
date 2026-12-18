@@ -392,8 +392,10 @@ pass and switches them in. What each side does:
   (right) at its box edge: luma focus A eye B (ratio R, ...); left vs right focus ..., eye ...` (each eye judged on its
   own) and `check: tonemap input slice 1: mean ...`; `check: not recorded: <why>` once per reason; a readback not back
   in 120 frames, or whose list was reset unsubmitted, is dropped and the next one recorded (`check: the readback
-  recorded at frame N ... dropped ...`). 3 checks in a row outside 0.9-1.1 (either eye) hold the
-  focus image (`check: THE FOCUS IMAGE DOESN'T MATCH THE EYE: ...`) until one matches.
+  recorded at frame N ... dropped ...`). 3 checks in a row outside 0.9-1.1 (either eye) and more than 0.02 of luma
+  apart (a dim scene's small differences never count) hold the focus image (`check: THE FOCUS IMAGE DOESN'T MATCH THE
+  EYE: ...`) until one matches; the held line names it apart (`post: focus image held: ..., the luma check holds
+  it|doesn't hold it, ...; the display output's pass: [the writer of the final pass's input: ]...`).
   **The post chain and the scene colour** (`[experiment] ace_multiview_post_chain`, 0 by default; `post chain on|off`
   at start): off, only the final pass is made again; every other pass that would be doubled stays single (`... the
   post chain off ...`, its reads and writes still recorded in the pass graph). The final pass's input is chosen among
@@ -410,7 +412,22 @@ pass and switches them in. What each side does:
   their own slice 1 (`post: final pass reads room P ... through its own slice 1: <why>`). What the focus then lacks
   next to the eyes: every pass between the scene and the final pass (AA/upscaling such as TAA, DLSS, FXAA and the MSAA
   resolve's own filter beyond a box resolve, sharpening, compute AO or effects applied after lighting); the final
-  pass's own work (exposure, LUT, bloom veil resampled per box, grain) stays. On (`=1`), every post pass is made again
+  pass's own work (exposure, LUT, bloom veil resampled per box, grain) stays. **The display tail** (appended
+  2026-12-17): a final pass whose chosen input is display-referred (8- or 10-bit UNORM: an LDR pass after the tonemap,
+  such as FXAA) while the scene colour is HDR can't be fed the scene copy (it would skip the tonemap: a darker, wrong
+  focus image). The core follows that input up the pass graph through every display-referred room to the HDR image
+  the first of them reads (`post: chain off: the final pass's input P is display-referred (fmt F) while the scene copy
+  is HDR (fmt G): its display tail room P (fmt F) <- ..., first fed from N HDR read(s) (Q): ...`), makes those passes
+  (full-screen draws) again on slice 1 from the next frame, the first one fed from the scene copy (`post: the display
+  tail's first pass input ...`), and the final pass then reads their slice 1. Until each tail room's slice 1 is drawn
+  this frame or last, or when the lineage can't be followed (a display-referred texture outside the room, a pass not
+  seen, more than 8 passes, no HDR image above them, a tail pass that is a dispatch), the final pass stays single with
+  the reason (`post: final pass ... kept single: its input is display-referred ...`): the periphery alone, never a
+  wrong image. With focus_aa's deferred list, the tail's passes are drawn again there before the final pass, so the
+  focus AA reaches them (`post: focus aa: the display tail's N pass(es) drawn again in our deferred list ...`). Each
+  change of the game's AA or post path as the final pass sees it is one line (`post: the game's AA or post path
+  changed: the scene colour P at N sample(s) (was M), the final pass pipeline ... (was ...)`). On (`=1`), every post
+  pass is made again
   on slice 1 and the final pass reads that chain, as before. **The shown source** changes only after its condition has
   held 2 s (a frame between two final passes, or a phase that comes and goes, never flips it; no final pass for 2 s
   shows the periphery alone; the debug source is the debug mode's only): `post: focus image source: S (was T): its
