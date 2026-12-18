@@ -168,7 +168,15 @@ std::atomic<bool> splitNoFocus{false};  // (the tests' control: a split draw's f
 std::atomic<uint64_t> splitDraws{0}, splitIndirect{0}, splitCulled{0}, splitBlocked{0};
 // (stage 3) a focus ExecuteIndirect of a culling's commands drawn from the game's, by why (CullLeft); lists that drew
 // from ours submitted when the last finalize submitted for those commands wasn't whole
-enum CullLeft { kLeftMissing, kLeftNoFinalize, kLeftIncomplete, kLeftNoVb, kLeftNotCulled, kLefts };
+enum CullLeft {
+    kLeftMissing,
+    kLeftNoFinalize,  // no whole finalize of ours submitted for those commands yet
+    kLeftIncomplete,
+    kLeftNoVb,
+    kLeftNotCulled,
+    kLeftSuspended,  // the setup suspended after an order violation, until whole finalizes again
+    kLefts
+};
 std::atomic<uint64_t> cullDrawsLeft[kLefts] = {}, cullOrderViolations{0};
 // All or none (DoublingMode): the mode each list latches at its reset, decided at xrEndFrame; the frame's stereo draws
 // into the room targets (pipelines with a stereo vertex shader), those doubled, the blockers (couldn't be doubled),
@@ -3239,6 +3247,11 @@ struct ListState {
         std::shared_ptr<CullSetup> setup;
         uint8_t slot = 0;
         uint8_t kind = 0;  // CullEventKind
+        // (not whole: why, the skipped dispatch's own why, the pipeline that wrote them; the frame it was recorded in)
+        const char* what = nullptr;
+        const char* detail = nullptr;
+        const void* by = nullptr;
+        uint64_t frame = 0;
     };
     std::vector<CullEvent> cullEvents;
 };
@@ -5825,7 +5838,15 @@ struct CullSetup {
     // submitted (the same, in submission order: a list drawing from ours submitted on anything but 1 is a violation).
     // Ours are written right after the game's in its own list, so on the GPU they hold the same finalize's commands.
     std::atomic<int> recordedWhole[2] = {-1, -1};
-    int submittedWhole[2] = {-1, -1};  // (under fc.lock)
+    std::atomic<int> submittedWhole[2] = {-1, -1};  // (written under fc.lock)
+    // After an order violation: suspended until kCullResumeAfter whole finalizes in a row are submitted, then resumed;
+    // past kCullMostResumes resumes a minute, not culled for the session. (under fc.lock)
+    std::atomic<bool> suspended{false};
+    uint32_t wholeRun = 0, resumes = 0;
+    uint64_t resumeWindow = 0;
+    const char* notWholeWhy = nullptr;  // (the culling dispatch skipped since the counts' copy: its why)
+    ListState::CullEvent lastNotWhole;  // (the last not-whole finalize or write submitted)
+    bool violationSaid = false;
     std::atomic<bool> dualSeen{false};
 };
 struct CullSample {
@@ -5874,24 +5895,29 @@ struct FocusCull {
 // A list's event on a setup's commands (CullEvent), in its order; the same as the last one not again. At the cap a
 // list draws from the game's commands (cull_focus_ei), so no event it needs is ever left out.
 constexpr size_t kCullMostEvents = 16384;
-void cull_event(ListState& s, const std::shared_ptr<CullSetup>& set, uint8_t slot, uint8_t kind) {
+constexpr uint32_t kCullResumeAfter = 8, kCullMostResumes = 3;
+void cull_event(ListState& s, const std::shared_ptr<CullSetup>& set, uint8_t slot, uint8_t kind,
+                const char* what = nullptr, const char* detail = nullptr, const void* by = nullptr) {
     if (!s.cullEvents.empty()) {
         const ListState::CullEvent& b = s.cullEvents.back();
         if (b.setup == set && b.slot == slot && b.kind == kind) return;
     }
-    s.cullEvents.push_back({set, slot, kind});
+    s.cullEvents.push_back({set, slot, kind, what, detail, by, frames.load(std::memory_order_relaxed)});
 }
 bool cull_on() {
     return focusCullMode.load(std::memory_order_relaxed) == 1 && !fc.off.load(std::memory_order_relaxed);
 }
 thread_local bool cullSkipped = false;  // (a culling or finalize dispatch of this call not made again)
+thread_local const char* cullSkipWhy = nullptr;  // (... and why)
 void cull_off(const char* why) {
     cullSkipped = true;
+    cullSkipWhy = why;
     if (fc.off.exchange(true)) return;
     logf("d3d12 multiview: focus cull: OFF for the session (%s); the focus views draw from the eyes' culling", why);
 }
 void cull_skip(const char* why) {
     cullSkipped = true;
+    cullSkipWhy = why;
     fc.skipped.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(fc.whyLock);
     if (fc.lastWhy != why) {
@@ -6015,7 +6041,10 @@ bool cull_follow(const std::shared_ptr<CullSetup>& s, uint32_t at, ID3D12Resourc
     fc.followed[r] = {s, at};
     fc.followedN.fetch_add(1);
     if (again) fc.refollows.fetch_add(1);
-    if (at >= kCullCommands0) s->recordedWhole[at - kCullCommands0].store(-1);  // (a new buffer: no finalize of ours)
+    if (at >= kCullCommands0) {  // (a new buffer: no finalize of ours)
+        s->recordedWhole[at - kCullCommands0].store(-1);
+        s->submittedWhole[at - kCullCommands0].store(-1);
+    }
     if (again || at >= kCullCommands0)
         logf("d3d12 multiview: focus cull: setup %u's %s buffer %p (%llu B) followed%s", s->id, kCullBufNames[at],
              static_cast<void*>(r), static_cast<unsigned long long>(width),
@@ -6297,29 +6326,68 @@ void cull_unclassified(ListState& s, const RootShape& shape);
 // for them whole. One that doesn't (the culling's list after it, or not whole) is a violation: that setup isn't culled
 // from here, said (the draw it recorded may show one frame's wrong culling).
 void cull_submitted(UINT n, ID3D12CommandList* const* cmds) {
-    std::vector<std::shared_ptr<CullSetup>> bad;
+    std::vector<std::string> lines;
+    const uint64_t tick = GetTickCount64();
     AcquireSRWLockShared(&listLock);
     AcquireSRWLockExclusive(&fc.lock);
     for (UINT i = 0; i < n; ++i) {
         const auto it = lists.find(reinterpret_cast<List*>(cmds[i]));
         if (it == lists.end() || !it->second) continue;
         for (const ListState::CullEvent& e : it->second->cullEvents) {
-            int& whole = e.setup->submittedWhole[e.slot];
-            if (e.kind == kEvWhole) whole = 1;
-            if (e.kind == kEvNotWhole) whole = 0;
-            if (e.kind == kEvUse && whole != 1) {
+            CullSetup& set = *e.setup;
+            if (e.kind == kEvWhole) {
+                set.submittedWhole[e.slot].store(1);
+                // (suspended: back once whole finalizes were submitted kCullResumeAfter times in a row)
+                if (set.suspended.load() && ++set.wholeRun >= kCullResumeAfter) {
+                    if (tick - set.resumeWindow > 60000) set.resumeWindow = tick, set.resumes = 0;
+                    if (++set.resumes > kCullMostResumes) {
+                        if (!set.refused.exchange(true)) fc.setupsRefused.fetch_add(1);
+                        lines.push_back("setup " + std::to_string(set.id) + " NOT culled for the session (" +
+                                        std::to_string(kCullMostResumes) +
+                                        " resumes in a minute: its order violations keep coming)");
+                    } else {
+                        lines.push_back(
+                            "setup " + std::to_string(set.id) + " culled again (" + std::to_string(kCullResumeAfter) +
+                            " whole finalizes of ours submitted in a row; resume " + std::to_string(set.resumes) +
+                            " of " + std::to_string(kCullMostResumes) + " this minute)");
+                    }
+                    set.suspended.store(false);
+                }
+            }
+            if (e.kind == kEvNotWhole) {
+                set.submittedWhole[e.slot].store(0);
+                set.lastNotWhole = e;
+                set.lastNotWhole.setup.reset();  // (no cycle: the setup holding itself)
+                set.wholeRun = 0;
+            }
+            if (e.kind == kEvUse && set.submittedWhole[e.slot].load() != 1) {
                 cullOrderViolations.fetch_add(1);
-                if (!e.setup->refused.exchange(true)) bad.push_back(e.setup), fc.setupsRefused.fetch_add(1);
+                if (set.suspended.exchange(true)) continue;  // (draws recorded before the suspension: counted)
+                set.wholeRun = 0;
+                const ListState::CullEvent& w = set.lastNotWhole;
+                char line[600];
+                std::snprintf(line, sizeof(line),
+                              "setup %u suspended: list %p (submitted %u of %u in this call) drew from our %s at frame "
+                              "%llu, while the last finalize submitted for them %s",
+                              set.id, static_cast<void*>(cmds[i]), i + 1, n, e.slot ? "second commands" : "commands",
+                              static_cast<unsigned long long>(e.frame),
+                              set.submittedWhole[e.slot].load() < 0 ? "was none yet" : "wasn't whole");
+                std::string text = line;
+                if (set.submittedWhole[e.slot].load() == 0 && !set.violationSaid) {
+                    std::snprintf(line, sizeof(line), " (recorded at frame %llu: %s%s%s; pipeline %p)",
+                                  static_cast<unsigned long long>(w.frame), w.what ? w.what : "?", w.detail ? ": " : "",
+                                  w.detail ? w.detail : "", w.by);
+                    text += line;
+                }
+                set.violationSaid = true;
+                lines.push_back(text + "; its focus draws read the game's commands until " +
+                                std::to_string(kCullResumeAfter) + " whole finalizes of ours are submitted in a row");
             }
         }
     }
     ReleaseSRWLockExclusive(&fc.lock);
     ReleaseSRWLockShared(&listLock);
-    for (const auto& s : bad)
-        logf(
-            "d3d12 multiview: focus cull: setup %u NOT culled from here (a list drew from our commands while the last "
-            "finalize submitted for them %s); its focus draws read the game's commands",
-            s->id, s->submittedWhole[0] < 0 && s->submittedWhole[1] < 0 ? "was none yet" : "wasn't whole");
+    for (const std::string& line : lines) logf("d3d12 multiview: focus cull: %s", line.c_str());
 }
 
 // Our stats (the largest game stats buffer's size; always UNORDERED_ACCESS: no barrier of the game's moves it).
@@ -6375,11 +6443,11 @@ void cull_after_dispatch(List* l, ListState& s, UINT x, UINT y, UINT z) {
             if (!cullSkipped) return;
             const std::shared_ptr<CullSetup>& of = setup ? setup : s.cullSetup;
             if (!of) return;
-            if (!finalize) of->cullOk.store(false);
+            if (!finalize) of->cullOk.store(false), of->notWholeWhy = cullSkipWhy;
             if (finalize)  // (the game's finalize ran into commands of this setup that ours now differ from)
                 for (uint8_t k = 0; k < 2; ++k) {
                     of->recordedWhole[k].store(0);
-                    cull_event(s, of, k, kEvNotWhole);
+                    cull_event(s, of, k, kEvNotWhole, "its finalize not made again", cullSkipWhy, s.gamePso);
                 }
         }
     } outcome{s, setup, p->finalize};
@@ -6505,7 +6573,9 @@ void cull_after_dispatch(List* l, ListState& s, UINT x, UINT y, UINT z) {
     const bool whole = setup->cullOk.load();
     const uint8_t slot = static_cast<uint8_t>(which - kCullCommands0);
     setup->recordedWhole[slot].store(whole ? 1 : 0);
-    cull_event(s, setup, slot, whole ? kEvWhole : kEvNotWhole);
+    cull_event(s, setup, slot, whole ? kEvWhole : kEvNotWhole,
+               whole ? nullptr : "a culling dispatch of it since its counts' copy not made again (or none copied)",
+               whole ? nullptr : setup->notWholeWhy);
     cull_sample(l, s, *p, *setup, rm.resource, om, which);
     cullSkipped = false;  // (a sample not taken isn't a dispatch left out)
 }
@@ -6518,14 +6588,20 @@ void cull_unclassified(ListState& s, const RootShape& shape) {
         uint32_t at = 0;
         if (!cull_find(r, set, at) || at < kCullCommands0) return;
         const uint8_t slot = static_cast<uint8_t>(at - kCullCommands0);
-        cull_event(s, set, slot, kEvNotWhole);
+        cull_event(s, set, slot, kEvNotWhole, "another pipeline (not the culling's) wrote them", nullptr, s.gamePso);
         if (set->recordedWhole[slot].exchange(0) == 1) {
             static std::atomic<int> staleSaid{0};
-            if (staleSaid.fetch_add(1) < 4)
+            if (staleSaid.fetch_add(1) < 8) {
+                std::pair<uint64_t, uint64_t> h{};
+                AcquireSRWLockShared(&vsHashLock);
+                if (const auto it = vsHashes.find(s.gamePso); it != vsHashes.end()) h = it->second;
+                ReleaseSRWLockShared(&vsHashLock);
                 logf(
-                    "d3d12 multiview: focus cull: pipeline %p (not the culling's) writes setup %u's %s buffer: the "
-                    "focus draws read the game's commands this frame",
-                    static_cast<void*>(s.gamePso), set->id, kCullBufNames[at]);
+                    "d3d12 multiview: focus cull: pipeline %p (CS %016llx; not the culling's) writes setup %u's %s "
+                    "buffer after our finalize: the focus draws read the game's commands until our next whole one",
+                    static_cast<void*>(s.gamePso), static_cast<unsigned long long>(h.first), set->id,
+                    kCullBufNames[at]);
+            }
         }
     };
     for (uint32_t p = 0; p < shape.params.size() && p < 64; ++p) {
@@ -6584,8 +6660,17 @@ bool cull_focus_ei(List* l, ListState& s, ID3D12CommandSignature* sig, UINT max,
         cullDrawsLeft[kLeftMissing].fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    if (set->suspended.load(std::memory_order_relaxed)) {
+        cullDrawsLeft[kLeftSuspended].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     if (const int whole = set->recordedWhole[slot].load(std::memory_order_acquire); whole != 1) {
         cullDrawsLeft[whole < 0 ? kLeftNoFinalize : kLeftIncomplete].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    // (never before a whole finalize of ours was submitted for them: a list recorded now may go first)
+    if (!fc.test.recordedOnly && set->submittedWhole[slot].load(std::memory_order_acquire) != 1) {
+        cullDrawsLeft[kLeftNoFinalize].fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     uint32_t moved = 0;
@@ -6735,15 +6820,15 @@ void cull_second() {
             "by the game's pipeline, focus views by its flag twin), %llu of those from our culled commands, %llu left "
             "to the eyes (no flag twin); flag twins %llu made, %llu refused; of the culling's ExecuteIndirects drawn "
             "from the game's commands: %llu ours missing, %llu no finalize of ours yet, %llu our last finalize not "
-            "whole, %llu no vertex buffer at its visible instances, %llu setup not culled; %llu order violation(s) at "
-            "submission",
+            "whole, %llu no vertex buffer at its visible instances, %llu setup not culled, %llu setup suspended; %llu "
+            "order violation(s) at submission",
             splitOff.load() ? "OFF" : "on", static_cast<unsigned long long>(ds[0]),
             static_cast<unsigned long long>(ds[1]), static_cast<unsigned long long>(ds[2]),
             static_cast<unsigned long long>(ds[3]), static_cast<unsigned long long>(flagTwinsMade.load()),
             static_cast<unsigned long long>(flagTwinsRefused.load()), static_cast<unsigned long long>(dl[0]),
             static_cast<unsigned long long>(dl[1]), static_cast<unsigned long long>(dl[2]),
             static_cast<unsigned long long>(dl[3]), static_cast<unsigned long long>(dl[4]),
-            static_cast<unsigned long long>(dv));
+            static_cast<unsigned long long>(dl[5]), static_cast<unsigned long long>(dv));
     }
     if (focusCullMode.load() != 1) return;
     static uint64_t last[6] = {};
@@ -16153,6 +16238,9 @@ FocusCullCounts focus_cull_counts(bool readNow) {
     c.notCulled = fc.notCulled.load();
     for (int i = 0; i < kLefts; ++i) c.left[i] = cullDrawsLeft[i].load();
     c.orderViolations = cullOrderViolations.load();
+    AcquireSRWLockShared(&fc.lock);
+    for (const auto& [r, set] : fc.setups) c.suspendedNow += set->suspended.load() ? 1 : 0;
+    ReleaseSRWLockShared(&fc.lock);
     ReleaseSRWLockShared(&fc.lock);
     return c;
 }

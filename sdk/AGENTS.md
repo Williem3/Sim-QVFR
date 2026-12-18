@@ -279,9 +279,13 @@ pass and switches them in. What each side does:
   writing them) or none was recorded yet, or no vertex buffer points at the instances (each counted in the split line).
   The core's finalize runs in the game's list right after the game's, so on the GPU the core's commands always hold the
   same finalize's as the game's: a draw list recorded before its frame's culling (another thread) reads them as the
-  game's draws read the game's. Each submission checks, in its order, that a list drawing from the core's commands comes
-  after a whole finalize of theirs; one that doesn't leaves its setup unculled from there (setup N NOT culled from here
-  (...); order violation(s) at submission in the split line; the first: `focus cull: the first focus ExecuteIndirect drawn from our culled commands ...`). A
+  game's draws read the game's. A focus draw reads them only once a whole finalize of the core's into them has been
+  submitted. Each submission checks, in its order, that a list drawing from the core's commands comes after a whole
+  finalize of theirs; one that doesn't suspends its setup (`setup N suspended: list P ... drew from our commands at
+  frame F, while the last finalize submitted for them wasn't whole (recorded at frame F': why ...)`) until 8 whole
+  finalizes are submitted in a row (`setup N culled again (...)`); a fourth resume in a minute leaves it unculled for
+  the session. The split line counts `order violation(s) at submission` and draws left while `setup suspended`; the
+  first culled draw: `focus cull: the first focus ExecuteIndirect drawn from our culled commands ...`. A
   stereo pipeline whose flag twin isn't ready is drawn for the eyes alone (a blocker,
   as a pending twin); one refused turns the split off for the session (`focus cull: split OFF for the session`).
   Each second: `focus cull split on: last second N stereo draws + M ExecuteIndirects split ...`. Lines:

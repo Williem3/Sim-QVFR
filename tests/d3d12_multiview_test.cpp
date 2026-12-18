@@ -5360,16 +5360,123 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                 mv::set_focus_cull(1, 2, noCull);
                 ace_frame();
                 const mv::FocusCullCounts o2 = mv::focus_cull_counts(true);
-                const bool caught = o2.orderViolations > o1.orderViolations && o2.setupsRefused > o1.setupsRefused;
+                const bool caught = o2.orderViolations > o1.orderViolations && o2.suspendedNow > o1.suspendedNow;
                 std::printf(
                     "d3d12 multiview gate FC6 ACE order control: the culling not made again that frame, "
                     "violations=%llu "
-                    "not culled=%llu -> %s\n",
+                    "suspended=%llu -> %s\n",
                     static_cast<unsigned long long>(o2.orderViolations - o1.orderViolations),
-                    static_cast<unsigned long long>(o2.setupsRefused - o1.setupsRefused),
+                    static_cast<unsigned long long>(o2.suspendedNow - o1.suspendedNow),
                     caught ? "FAIL as it must" : "CHECK (a draw read an unwhole culling unseen)");
                 check(caught, "focus cull control: draws submitted after an unwhole culling are caught at submission");
                 errors("focus cull: ACE order control");
+            }
+            // A setup's startup in ACE's order: new culling buffers (a new setup: its first culling before ours exist,
+            // its finalize not whole), then pipelined frames (the culling's list recorded, the draws recorded and
+            // submitted before it in frame 2, then in order). The draws never read ours before a whole finalize of
+            // ours was submitted: the setup ends culled, no violation, both slices as the doubled route. Control: ours
+            // read once a whole finalize is recorded (the rule before): frame 2's draws are a violation.
+            {
+                auto fresh_buffers = [&]() {
+                    instances = buffer(def, 1024, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+                    countsBuf = buffer(def, 256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+                    commands = buffer(def, 256, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+                    uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    uv.Format = DXGI_FORMAT_R32_TYPELESS;
+                    uv.Buffer.NumElements = 1024 / 4;
+                    uv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                    r.device->CreateUnorderedAccessView(instances.Get(), nullptr, &uv, cpuAt(1));
+                    uv.Format = DXGI_FORMAT_UNKNOWN;
+                    uv.Buffer = {0, 8, 4, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+                    r.device->CreateUnorderedAccessView(countsBuf.Get(), nullptr, &uv, cpuAt(2));
+                    uv.Buffer = {0, 8, 32, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+                    r.device->CreateUnorderedAccessView(commands.Get(), nullptr, &uv, cpuAt(6));
+                    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+                    sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    sv.Buffer = {0, 8, 4, D3D12_BUFFER_SRV_FLAG_NONE};
+                    r.device->CreateShaderResourceView(countsBuf.Get(), &sv, cpuAt(4));
+                };
+                ComPtr<ID3D12CommandAllocator> alloc3;
+                ComPtr<ID3D12GraphicsCommandList> list3;
+                r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc3));
+                r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc3.Get(), nullptr,
+                                            IID_PPV_ARGS(&list3));
+                list3->Close();
+                auto submit = [&](bool drawsFirst) {
+                    ID3D12CommandList* order[] = {
+                        drawsFirst ? static_cast<ID3D12CommandList*>(list3.Get()) : r.list.Get(),
+                        drawsFirst ? static_cast<ID3D12CommandList*>(r.list.Get()) : list3.Get()};
+                    r.queue->ExecuteCommandLists(2, order);
+                    r.wait();
+                    mv::frame_from(g, 1.0, 0);
+                };
+                auto startup = [&](const mv::FocusCullTest& t) {
+                    mv::set_focus_cull(1, 2, t);
+                    fresh_buffers();
+                    visibility(true);          // frame 1: the new setup's first culling, before ours exist
+                    visibility(false, false);  // frame 2: the culling recorded, the draws recorded and submitted first
+                    drawsInto(alloc3.Get(), list3.Get(), false);
+                    submit(true);
+                    for (int i = 0; i < 4; ++i) {  // frames 3-6: the culling's list recorded and submitted first
+                        visibility(false, false);
+                        drawsInto(alloc3.Get(), list3.Get(), false);
+                        submit(false);
+                    }
+                    return mv::focus_cull_counts(true);
+                };
+                const mv::FocusCullCounts b0 = mv::focus_cull_counts(true);
+                const mv::FocusCullCounts b1 = startup(plain);
+                const std::vector<float> u0 = read_slice(r, colour.Get(), 0), u1 = read_slice(r, colour.Get(), 1);
+                const int startErrors = errors("focus cull: a setup's startup in ACE's order");
+                const uint64_t fromOursNow = b1.splitCulled - b0.splitCulled;
+                const bool startOk = b1.orderViolations == b0.orderViolations && b1.suspendedNow == b0.suspendedNow &&
+                                     fromOursNow >= 12 && differ(doubledRoute.s0, u0) == 0 &&
+                                     differ(doubledRoute.s1, u1) == 0 && startErrors == 0 && !b1.off;
+                std::printf(
+                    "d3d12 multiview gate FC7 startup: violations=%llu suspended=%llu focus ExecuteIndirects from "
+                    "ours=%llu (no whole finalize submitted yet: %llu), slices differ %d/%d, errors=%d -> %s\n",
+                    static_cast<unsigned long long>(b1.orderViolations - b0.orderViolations),
+                    static_cast<unsigned long long>(b1.suspendedNow - b0.suspendedNow),
+                    static_cast<unsigned long long>(fromOursNow),
+                    static_cast<unsigned long long>(b1.left[1] - b0.left[1]), differ(doubledRoute.s0, u0),
+                    differ(doubledRoute.s1, u1), startErrors,
+                    startOk ? "PASS" : "CHECK (a startup violation, or the setup not culled after it)");
+                check(startOk,
+                      "focus cull: a setup's startup in ACE's order ends culled with no violation (ours read only "
+                      "after a whole finalize of ours was submitted)");
+                mv::FocusCullTest old = plain;
+                old.recordedOnly = true;
+                const mv::FocusCullCounts b2 = startup(old);
+                errors("focus cull: startup control");
+                const bool oldFails = b2.orderViolations > b1.orderViolations && b2.suspendedNow > b1.suspendedNow;
+                std::printf(
+                    "d3d12 multiview gate FC7 startup control: ours read once a whole finalize is recorded, "
+                    "violations=%llu suspended=%llu -> %s\n",
+                    static_cast<unsigned long long>(b2.orderViolations - b1.orderViolations),
+                    static_cast<unsigned long long>(b2.suspendedNow - b1.suspendedNow),
+                    oldFails ? "FAIL as it must" : "CHECK (the startup didn't violate the old rule)");
+                check(oldFails, "focus cull control: the old rule violates in the same startup");
+                // The suspension ends: whole finalizes submitted in a row, then that setup is culled again.
+                mv::set_focus_cull(1, 2, plain);
+                for (int i = 0; i < 10; ++i) {
+                    visibility(false, false);
+                    drawsInto(alloc3.Get(), list3.Get(), false);
+                    submit(false);
+                }
+                const mv::FocusCullCounts b3 = mv::focus_cull_counts(true);
+                const bool resumed = b3.suspendedNow < b2.suspendedNow && b3.splitCulled > b2.splitCulled &&
+                                     b3.orderViolations == b2.orderViolations;
+                std::printf(
+                    "d3d12 multiview gate FC7 resume: suspended %llu -> %llu after 10 whole frames, ExecuteIndirects "
+                    "from ours=%llu -> %s\n",
+                    static_cast<unsigned long long>(b2.suspendedNow), static_cast<unsigned long long>(b3.suspendedNow),
+                    static_cast<unsigned long long>(b3.splitCulled - b2.splitCulled),
+                    resumed ? "PASS" : "CHECK (the suspended setup never came back)");
+                check(resumed, "focus cull: a suspended setup is culled again after whole finalizes in a row");
+                for (const char* needle : {"suspended: list", "culled again ("})
+                    std::printf("     log: %s\n", log_last(needle).c_str());
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1100));  // (the per-second line)
             mv::frame_from(g, 1.0, 0);
