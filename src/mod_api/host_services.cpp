@@ -929,6 +929,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
             std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_proof", 0, ini), 2);
         o.focusCullMarginPercent = std::clamp<uint32_t>(
             GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_margin_percent", 115, ini), 100, 200);
+        o.focusCullTrace = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_trace", 0, ini);
     } else {
         o.screenMasks = st.screenMasks != 0;  // (no ini: the mod's own choice, from its player's key)
     }

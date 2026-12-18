@@ -285,7 +285,27 @@ pass and switches them in. What each side does:
   frame F, while the last finalize submitted for them wasn't whole (recorded at frame F': why ...)`) until 8 whole
   finalizes are submitted in a row (`setup N culled again (...)`); a fourth resume in a minute leaves it unculled for
   the session. The split line counts `order violation(s) at submission` and draws left while `setup suspended`; the
-  first culled draw: `focus cull: the first focus ExecuteIndirect drawn from our culled commands ...`. A
+  first culled draw: `focus cull: the first focus ExecuteIndirect drawn from our culled commands ...`. Another
+  pipeline's dispatch makes the core's not whole only through a **buffer** UAV it declares (its reflection's Resource
+  Bindings; a bindless pass of texture UAVs never does) or a root UAV; a pipeline dispatched before the reflection
+  worker read it is read then (`focus cull: pipeline P (CS H) dispatched before the worker read its reflection: read
+  now ...`). A UAV clear or a `WriteBufferImmediate` into a followed buffer makes them not whole too (`focus cull: a
+  UAV clear (...) writes setup N's counts buffer: ...`). A setup isn't culled (`focus cull: setup N NOT culled (why)`)
+  when a pipeline with the culling chain's UAV names that isn't the culling or its finalize (a GPU actor culling)
+  writes its buffers, when its culling or finalize is dispatched by `ExecuteIndirect`, or when a Hi-Z culling runs it
+  with two frustums. A dual-frustum culling before any focus geometry runs with the eyes' frustums (whole: a superset;
+  `a dual-frustum culling before any focus geometry ...`). The core's views of its buffers go in 32 fixed slots at the
+  end of the heap's tail (written once each; `focus cull: heap of N descriptors: 32 fixed slots ...`), ring slots past
+  those. The split line names why each split `ExecuteIndirect` was drawn from the game's commands (ours missing, no
+  finalize of ours recorded, the last recorded not whole, no vertex buffer, setup not culled, suspended, no finalize
+  of ours submitted yet, the last submitted not whole, not a culling's commands, focus culling off, the focus call not
+  made) and `N unaccounted` (0 when every one is counted), and the focus draws whose focus geometry wasn't their
+  culling's frame slot. Each setup's first whole finalize, first not-whole one and first focus draw from the core's,
+  as submitted: `focus cull: setup N: its first ... submitted: list P (i of n in submission S), recorded at frame F`.
+  `[experiment] ace_multiview_focus_cull_trace=N` (a diagnostic, off by default) logs one frame, N frames after the
+  first setup: each list's barriers, copies, culling and finalize dispatches (CS hash, groups, made again or why not)
+  and first focus draws on the followed buffers, in its order, at its submission (`focus cull: trace: list P
+  submitted i of n in submission S ...`, then `... #k: <event>`). A
   stereo pipeline whose flag twin isn't ready is drawn for the eyes alone (a blocker,
   as a pending twin); one refused turns the split off for the session (`focus cull: split OFF for the session`).
   Each second: `focus cull split on: last second N stereo draws + M ExecuteIndirects split ...`. Lines:

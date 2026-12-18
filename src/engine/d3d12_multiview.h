@@ -144,6 +144,10 @@ struct Options {
     // left as the game's (our commands must equal the game's byte for byte), 2 a check that ours never hold more
     // instances; each a sampled readback with its line.
     uint32_t focusCull = 0, focusCullProof = 0, focusCullMarginPercent = 115;
+    // ace_multiview_focus_cull_trace (a diagnostic, 0 off): one frame, this many frames after the first culling setup,
+    // logged in submission order (each list's barriers, copies, dispatches and first focus draws on the followed
+    // buffers).
+    uint32_t focusCullTrace = 0;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -422,6 +426,13 @@ struct FocusCullTest {
     uint64_t mostBytes = 0;    // ours in all at most (0: 1 GB)
     bool skipCulling = false;  // (control) the cullings not made again: their finalizes not whole
     bool recordedOnly = false;  // (control) ours read once a whole finalize is recorded, not yet submitted
+    bool allUavs = false;  // (control) every UAV of another pipeline taken as a possible buffer write (no reflection)
+    bool deferReflection = false;     // compute pipelines made from now on: their reflection left pending (no worker)
+    bool noInlineReflection = false;  // (control) a pending reflection not read at the dispatch: a possible write
+    bool ringSlots = false;           // (control) our views in heap-tail ring slots each dispatch, no fixed slots
+    bool noGeometryFallback = false;  // (control) a dual culling with no focus geometry skipped (not whole)
+    uint32_t traceIn = 0;             // the trace (ace_multiview_focus_cull_trace) armed for that many frames on
+    bool noGeometry = false;          // the focus geometry taken as not known yet (a session's first frames)
 };
 void set_focus_cull(uint32_t mode, uint32_t proof, const FocusCullTest& test = {});
 // What it did so far, and the last sample read (the tests read the samples pending now, after the GPU is idle).
@@ -435,9 +446,29 @@ struct FocusCullCounts {
     uint64_t splitDraws = 0, splitIndirect = 0, splitCulled = 0, splitBlocked = 0, flagTwins = 0;
     uint64_t dropped = 0, refollows = 0, setups = 0, setupsRefused = 0, setupsLetGo = 0,
              notCulled = 0;  // copies not made into ours (they didn't fit), followed buffers replaced
-    // focus ExecuteIndirects from the game's: missing, no finalize, not whole, no VB, not culled, suspended
-    uint64_t left[6] = {};
+    // split focus ExecuteIndirects drawn from the game's, by why (CullLeft)
+    uint64_t left[12] = {};
     uint64_t orderViolations = 0, suspendedNow = 0;  // (setups suspended now)
+    uint64_t uavsKnown = 0;                          // compute pipelines whose UAV bindings were read
+    uint64_t reflectedInline = 0, fixedViews = 0, ringViews = 0, eyesFrustums = 0, geometryMismatches = 0;
+};
+// Why a split focus ExecuteIndirect was drawn from the game's commands (FocusCullCounts::left): ours missing (or the
+// list's events full), no finalize of ours recorded, our last recorded not whole, no vertex buffer at the instances,
+// the setup not culled, suspended, no finalize of ours submitted yet, the last submitted not whole, not a culling's
+// commands, focus culling off, the focus call not made (no focus constants, or the tests' control).
+enum CullLeft : int {
+    kLeftMissing,
+    kLeftNoFinalize,
+    kLeftIncomplete,
+    kLeftNoVb,
+    kLeftNotCulled,
+    kLeftSuspended,
+    kLeftNotSubmitted,
+    kLeftSubmittedNotWhole,
+    kLeftNotCulling,
+    kLeftOff,
+    kLeftNoFocusCall,
+    kLefts
 };
 FocusCullCounts focus_cull_counts(bool readNow = false);
 // Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room

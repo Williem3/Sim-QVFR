@@ -116,6 +116,9 @@ size_t simqvfr_slot_HeapSlots(void) {
 size_t simqvfr_slot_OMSetBlendFactor(void) {
     return SLOT(ID3D12GraphicsCommandListVtbl, OMSetBlendFactor);
 }
+size_t simqvfr_slot_WriteBufferImmediate(void) {
+    return SLOT(ID3D12GraphicsCommandList2Vtbl, WriteBufferImmediate);
+}
 size_t simqvfr_slot_SetViewInstanceMask(void) {
     return SLOT(ID3D12GraphicsCommandList1Vtbl, SetViewInstanceMask);
 }

@@ -8,6 +8,7 @@
 // The finalize shader: an SRV perActorLodInstanceCount and a UAV outputCommands whose element holds instanceCount.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -136,6 +137,63 @@ inline std::string other_uav(const std::string& ir, std::initializer_list<const 
     return {};
 }
 }  // namespace detail
+
+// A shader's UAV bindings (the "Resource Bindings" rows of type UAV): which are buffers (Dim r/w: raw or structured;
+// buf: typed) and which textures; `count` UINT32_MAX for an unbounded (bindless) one.
+struct UavBinding {
+    uint32_t space = 0, reg = 0, count = 1;
+    bool buffer = false;
+};
+inline std::vector<UavBinding> uav_bindings(const std::string& ir) {
+    std::vector<UavBinding> out;
+    const size_t table = ir.find("; Resource Bindings:");
+    if (table == std::string::npos) return out;
+    for (size_t line = ir.find('\n', table); line != std::string::npos && line + 1 < ir.size();
+         line = ir.find('\n', line + 1)) {
+        if (ir[line + 1] != ';') break;
+        const size_t eol = ir.find('\n', line + 1);
+        const std::string row = ir.substr(line + 2, (eol == std::string::npos ? ir.size() : eol) - line - 2);
+        std::vector<std::string> t;
+        for (size_t p = 0; p < row.size();) {
+            while (p < row.size() && (row[p] == ' ' || row[p] == '\r')) ++p;
+            size_t q = p;
+            while (q < row.size() && row[q] != ' ' && row[q] != '\r') ++q;
+            if (q > p) t.push_back(row.substr(p, q - p));
+            p = q;
+        }
+        // name, UAV, format, dim, ID, bind, count ("unbounded" for a bindless one; run into the bind when it's long)
+        if (t.size() < 6 || t[1] != "UAV" || t[5].empty() || t[5][0] != 'u') continue;
+        UavBinding b;
+        b.buffer = t[3].rfind("r/w", 0) == 0 || t[3] == "buf";  // (r/w, r/w+cnt: raw or structured; buf: typed)
+        b.reg = static_cast<uint32_t>(std::atoi(t[5].c_str() + 1));
+        if (const size_t s = t[5].find(",space"); s != std::string::npos)
+            b.space = static_cast<uint32_t>(std::atoi(t[5].c_str() + s + 6));
+        if (t[5].find("unbounded") != std::string::npos || (t.size() >= 7 && t[6] == "unbounded"))
+            b.count = UINT32_MAX;
+        else if (t.size() >= 7)
+            b.count = static_cast<uint32_t>(std::max(1, std::atoi(t[6].c_str())));
+        out.push_back(b);
+    }
+    return out;
+}
+// Whether register `reg` of `space` is a buffer UAV of the shader (a texture UAV can't write a buffer's descriptor).
+inline bool buffer_uav_at(const std::vector<UavBinding>& bindings, uint32_t space, uint32_t reg) {
+    for (const UavBinding& b : bindings)
+        if (b.buffer && b.space == space && reg >= b.reg && (b.count == UINT32_MAX || reg - b.reg < b.count))
+            return true;
+    return false;
+}
+// The UAVs of a shader named as the culling chain's buffers ("outputCommands perActorLodInstanceCount ..."), empty:
+// none. A pipeline with them that isn't the culling or its finalize (ACE's GPU actor culling) writes those buffers in a
+// way ours can't follow: a setup it writes isn't culled.
+inline std::string chain_uavs(const std::string& ir) {
+    std::string out;
+    for (const std::string& n : detail::uav_names(ir))
+        for (const char* k : {"outputCommands", "clusterTuples", "dispatchArgs", "perActorLodInstanceBase",
+                              "perActorLodInstanceCount", "instanceOutputs"})
+            if (n == k) out += (out.empty() ? "" : " ") + n;
+    return out;
+}
 
 // A compute shader's disassembly: ACE-style instance culling, or not (why).
 inline CullShape cull_shape(const std::string& ir) {
