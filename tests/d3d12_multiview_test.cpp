@@ -4672,6 +4672,7 @@ RWStructuredBuffer<IndirectObjectDrawIndexed> outputCommands : register(u0);
                 remapBuf->Unmap(0, nullptr);
             }
             uint32_t templateSerial = 0;
+            uint64_t objectDataVa = 0;     // (the split's object data: set below; 0 before)
             auto fill_templates = [&]() {  // counts 0 (bytes 0-31), commands at 256 (a serial in their pad)
                 void* q = nullptr;
                 templates->Map(0, nullptr, &q);
@@ -4679,8 +4680,8 @@ RWStructuredBuffer<IndirectObjectDrawIndexed> outputCommands : register(u0);
                 std::memset(t, 0, 512);
                 ++templateSerial;
                 for (uint32_t c = 0; c < 8; ++c) {
-                    const uint64_t va = instances->GetGPUVirtualAddress() + c * 32;
-                    const uint32_t args[5] = {6, 0, 0, 0, 0};
+                    const uint64_t va = objectDataVa ? objectDataVa : instances->GetGPUVirtualAddress() + c * 32;
+                    const uint32_t args[5] = {6, 0, 0, 0, c * 4};  // (startInstanceLocation: entry c's first)
                     std::memcpy(t + 256 + c * 32, &va, 8);
                     std::memcpy(t + 256 + c * 32 + 8, args, 20);
                     std::memcpy(t + 256 + c * 32 + 28, &templateSerial, 4);
@@ -4822,19 +4823,156 @@ RWStructuredBuffer<IndirectObjectDrawIndexed> outputCommands : register(u0);
                 focusOk ? "PASS" : "CHECK (an object outside the box kept, or the straddler lost)");
             check(focusOk,
                   "focus cull: an object outside the focus boxes culled, a straddler kept at the game's count");
-            // No picture change: the eyes and the focus views as without focus culling.
-            mv::set_focus_cull(0, 0);
-            visibility();
-            record(true);
-            const std::vector<float> off0 = read_slice(r, colour.Get(), 0), off1 = read_slice(r, colour.Get(), 1);
-            mv::set_focus_cull(1, 2, plain);
-            visibility();
-            record(true);
-            const std::vector<float> on0 = read_slice(r, colour.Get(), 0), on1 = read_slice(r, colour.Get(), 1);
-            const bool same = off0 == on0 && off1 == on1 && errors("focus cull: the picture") == 0;
-            std::printf("d3d12 multiview gate FC1 picture: slice 0 same=%d slice 1 same=%d -> %s\n", off0 == on0,
-                        off1 == on1, same ? "PASS" : "CHECK (stage 1 changed a pixel)");
-            check(same, "focus cull stage 1: the eyes and the focus views byte for byte as without it");
+            // Stage 2, the split: ACE's draws of the culled objects. A stereo pipeline whose per-instance element (the
+            // visible instances' centres, a vertex buffer at the culling's output) steps every 2 instances (the eyes),
+            // a root SRV of object data; one ExecuteIndirect a command (32-byte stride: the root SRV's address, then
+            // DRAW_INDEXED, then 4 bytes of pad), and one direct indexed draw of entry 5's instance.
+            constexpr char kObjVs[] = R"(
+ByteAddressBuffer objectData : register(t0);
+struct VOut { float4 pos : SV_Position; nointerpolation uint inst : INSTANCE_INDEX; uint vp : SV_ViewportArrayIndex; };
+VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) {
+    VOut o;
+    o.pos = float4(p * asfloat(objectData.Load(0)) + centre, 0.5, 1.0);
+    o.inst = id >> 1;
+    o.vp = id & 1;
+    return o;
+})";
+            const auto ovs = dxil::compile_hlsl(kObjVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+            D3D12_ROOT_PARAMETER op{};
+            op.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+            op.Descriptor = {0, 0};
+            const std::vector<uint8_t> objBlob =
+                serialize({1, &op, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+            ComPtr<ID3D12RootSignature> objRoot;
+            r.device->CreateRootSignature(0, objBlob.data(), objBlob.size(), IID_PPV_ARGS(&objRoot));
+            const D3D12_INPUT_ELEMENT_DESC oil[2] = {
+                {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                {"CENTRE", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 2}};
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC opd = pd;
+            opd.pRootSignature = objRoot.Get();
+            opd.VS = {ovs.data(), ovs.size()};
+            opd.InputLayout = {oil, 2};
+            opd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            mv::set_focus_cull(2, 0, plain);  // (its focus-flag twin made with its twin: focus culling on)
+            const uint64_t twinsBefore = mv::count(mv::kTwinsMade), flagBefore = mv::focus_cull_counts().flagTwins;
+            ComPtr<ID3D12PipelineState> objPso;
+            r.device->CreateGraphicsPipelineState(&opd, IID_PPV_ARGS(&objPso));
+            const auto twinBy = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (mv::count(mv::kTwinsMade) == twinsBefore && std::chrono::steady_clock::now() < twinBy)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const bool flagMade = mv::focus_cull_counts().flagTwins > flagBefore;
+            D3D12_INDIRECT_ARGUMENT_DESC oad[2] = {};
+            oad[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
+            oad[0].ShaderResourceView.RootParameterIndex = 0;
+            oad[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+            const D3D12_COMMAND_SIGNATURE_DESC osd{32, 2, oad, 0};
+            ComPtr<ID3D12CommandSignature> osig;
+            r.device->CreateCommandSignature(&osd, objRoot.Get(), IID_PPV_ARGS(&osig));
+            const float quad[8] = {-0.05f, -0.05f, -0.05f, 0.05f, 0.05f, -0.05f, 0.05f, 0.05f};
+            const uint16_t idx[6] = {0, 1, 2, 2, 1, 3};
+            const float scale[4] = {3.0f, 0, 0, 0};  // (the squares: the culling's bounds, 0.3 wide)
+            ComPtr<ID3D12Resource> quadVb = buffer(up, sizeof(quad), D3D12_RESOURCE_STATE_GENERIC_READ, false),
+                                   quadIb = buffer(up, sizeof(idx), D3D12_RESOURCE_STATE_GENERIC_READ, false),
+                                   objData = buffer(up, 256, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+            {
+                void* q = nullptr;
+                quadVb->Map(0, nullptr, &q);
+                std::memcpy(q, quad, sizeof(quad));
+                quadVb->Unmap(0, nullptr);
+                quadIb->Map(0, nullptr, &q);
+                std::memcpy(q, idx, sizeof(idx));
+                quadIb->Unmap(0, nullptr);
+                objData->Map(0, nullptr, &q);
+                std::memcpy(q, scale, sizeof(scale));
+                objData->Unmap(0, nullptr);
+            }
+            // The template's objectDataAddress (the object data) and startInstanceLocation (entry c's first instance).
+            objectDataVa = objData->GetGPUVirtualAddress();
+            auto draws = [&]() {
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), objPso.Get());
+                D3D12_RESOURCE_BARRIER b{};
+                b.Transition = {instances.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
+                r.list->ResourceBarrier(1, &b);
+                const float clear[4] = {-1, -1, -1, -1};
+                r.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+                r.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+                r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                r.list->SetGraphicsRootSignature(objRoot.Get());
+                r.list->SetGraphicsRootShaderResourceView(0, objData->GetGPUVirtualAddress());
+                D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                       {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+                D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+                r.list->RSSetScissorRects(2, sc);
+                r.list->RSSetViewports(2, v);
+                r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                const D3D12_VERTEX_BUFFER_VIEW vbvs[2] = {{quadVb->GetGPUVirtualAddress(), sizeof(quad), 8},
+                                                          {instances->GetGPUVirtualAddress(), 1024, 8}};
+                r.list->IASetVertexBuffers(0, 2, vbvs);
+                const D3D12_INDEX_BUFFER_VIEW ibv{quadIb->GetGPUVirtualAddress(), sizeof(idx), DXGI_FORMAT_R16_UINT};
+                r.list->IASetIndexBuffer(&ibv);
+                for (UINT c = 0; c < 4; ++c) r.list->ExecuteIndirect(osig.Get(), 1, commands.Get(), c * 32, nullptr, 0);
+                // (root arguments an ExecuteIndirect set are undefined after it: set again, as a game must)
+                r.list->SetGraphicsRootShaderResourceView(0, objData->GetGPUVirtualAddress());
+                r.list->DrawIndexedInstanced(6, 2, 0, 0, 20);  // (entry 5's instance, a direct stereo draw)
+                std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                r.list->ResourceBarrier(1, &b);
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            };
+            struct Picture {
+                std::vector<float> s0, s1;
+                int errors;
+            };
+            auto picture = [&](uint32_t mode, uint32_t proof, const mv::FocusCullTest& t, const char* what) {
+                mv::set_focus_cull(mode, proof, t);
+                visibility();
+                draws();
+                visibility();  // (a second frame: the first may still learn)
+                draws();
+                return Picture{read_slice(r, colour.Get(), 0), read_slice(r, colour.Get(), 1), errors(what)};
+            };
+            auto differ = [](const std::vector<float>& a, const std::vector<float>& b) {
+                int n = 0;
+                for (size_t i = 0; i < a.size() && i < b.size(); ++i) n += a[i] != b[i] ? 1 : 0;
+                return n + static_cast<int>(a.size() != b.size());
+            };
+            auto drawn = [](const std::vector<float>& a) {
+                int n = 0;
+                for (size_t i = 0; i < a.size(); i += 4) n += a[i] != -1.0f ? 1 : 0;
+                return n;
+            };
+            picture(0, 0, plain, "split: warm-up");  // (doubling on, its twins bound once)
+            const Picture doubledRoute = picture(0, 0, plain, "split: the doubled route");
+            const mv::FocusCullCounts sc0 = mv::focus_cull_counts();
+            const Picture split = picture(2, 0, plain, "split: every stereo draw split");
+            const mv::FocusCullCounts sc1 = mv::focus_cull_counts();
+            const int sd0 = differ(doubledRoute.s0, split.s0), sd1 = differ(doubledRoute.s1, split.s1);
+            const bool splitOk = flagMade && sd0 == 0 && sd1 == 0 && drawn(split.s1) > 0 && drawn(split.s0) > 0 &&
+                                 sc1.splitIndirect - sc0.splitIndirect == 8 && sc1.splitDraws - sc0.splitDraws == 2 &&
+                                 sc1.splitBlocked == sc0.splitBlocked && doubledRoute.errors == 0 && split.errors == 0;
+            std::printf(
+                "d3d12 multiview gate FC2 split: flag twin=%d; slice 0 differs %d, slice 1 differs %d from the doubled "
+                "route (drawn %d/%d px); split ExecuteIndirects=%llu draws=%llu left=%llu; errors=%d/%d -> %s\n",
+                flagMade, sd0, sd1, drawn(split.s0), drawn(split.s1),
+                static_cast<unsigned long long>(sc1.splitIndirect - sc0.splitIndirect),
+                static_cast<unsigned long long>(sc1.splitDraws - sc0.splitDraws),
+                static_cast<unsigned long long>(sc1.splitBlocked - sc0.splitBlocked), doubledRoute.errors, split.errors,
+                splitOk ? "PASS" : "CHECK (the split's picture differs from the doubled route's)");
+            check(splitOk,
+                  "focus cull stage 2: every stereo draw split (eyes by the game's pipeline, focus views by its flag "
+                  "twin) draws both slices as the doubled route");
+            mv::FocusCullTest noFocus = plain;
+            noFocus.noFocusDraw = true;
+            const Picture holes = picture(2, 0, noFocus, "split control: no focus call");
+            const int dh = differ(doubledRoute.s1, holes.s1);
+            std::printf("d3d12 multiview gate FC2 split control: the focus call left out, slice 1 differs %d -> %s\n",
+                        dh, dh > 0 ? "FAIL as it must" : "CHECK (slice 1 matched without its focus draws)");
+            check(dh > 0, "focus cull stage 2 control: without the flag twin's call the focus views stay empty");
 
             // Controls, each must fail its check.
             const Seen narrow = run(2, {-1, false, 0, 0.5f, true}, 2, "focus cull control: margin 0.5");

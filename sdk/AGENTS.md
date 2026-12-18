@@ -268,7 +268,14 @@ pass and switches them in. What each side does:
   dispatch's frustums remapped to the focus boxes (`ace_multiview_focus_cull_margin_percent`, 115); the game's
   barriers and copies on its culling buffers are recorded on the core's too. A shader that reads `hiZTexture` in a
   dual-frustum dispatch turns it off. `ace_multiview_focus_cull_proof=1` keeps the game's frustums (the core's commands
-  must equal the game's), `=2` checks the core's never hold more instances. Lines: `focus cull: pipeline P is an
+  must equal the game's), `=2` checks the core's never hold more instances. With focus culling on (1 or 2), a doubling
+  list **splits** every stereo draw instead of doubling it (all or none still holds: the eyes all by the game's
+  pipelines, the focus views all by twins): the game's call as it made it for the eyes, then the same call under the
+  pipeline's focus-flag twin (made beside its twin: focus from row 6.x, the game's instances and step rates) for the
+  focus views; no argument copy. A stereo pipeline whose flag twin isn't ready is drawn for the eyes alone (a blocker,
+  as a pending twin); one refused turns the split off for the session (`focus cull: split OFF for the session`).
+  Each second: `focus cull split on: last second N stereo draws + M ExecuteIndirects split ...`. Lines:
+  `focus cull: pipeline P is an
   instance culling (...)`, `... is the culling's finalize (...)`, `focus cull proof identity|focus: ... -> PASS|CHECK`,
   each second `focus cull on: last second ...`, and `focus cull: OFF for the session (why)`. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
   into the room targets or none (the game's pipelines draw every eye): a depth prepass is never tested `EQUAL` by the

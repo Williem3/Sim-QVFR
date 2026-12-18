@@ -162,6 +162,10 @@ std::atomic<uint64_t> argDispatches{0}, argBatches{0}, argCuts[kEiCuts] = {};
 bool eiBatchCuts = true;  // (the tests' control: false, a run never ends at a write)
 // Focus culling (Options::focusCull, focusCullProof): the modes the hooks read (set at start, or by the tests).
 std::atomic<uint32_t> focusCullMode{0}, focusCullProofMode{0};
+// ... its split off for the session (a stereo pipeline drawn with its focus-flag twin refused), and its counts.
+std::atomic<bool> splitOff{false};
+std::atomic<bool> splitNoFocus{false};  // (the tests' control: a split draw's focus call left out)
+std::atomic<uint64_t> splitDraws{0}, splitIndirect{0}, splitCulled{0}, splitBlocked{0};
 // All or none (DoublingMode): the mode each list latches at its reset, decided at xrEndFrame; the frame's stereo draws
 // into the room targets (pipelines with a stereo vertex shader), those doubled, the blockers (couldn't be doubled),
 // those of them drawn by the game's pipeline in a doubling list (the eyes mixed), the stereo twins still pending.
@@ -374,6 +378,10 @@ struct Twin {
     // focus_aa: its vertex shader's projection pair (dxil::projection_pair), set before the twin is published.
     std::shared_ptr<const dxil::ProjectionPair> proj;
     std::shared_ptr<const MaskInfo> masks;  // (focus screen masks: set before it is published; null: none)
+    // Focus culling's split (ace_multiview_focus_cull): its focus-flag twin (row 6.x picks the focus views; the game's
+    // instances and step rates as they are), made in the same job before the doubled one. Refused: the split off.
+    std::atomic<ID3D12PipelineState*> flagPso{nullptr};
+    std::atomic<bool> flagRefused{false};
 };
 SRWLOCK twinLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Twin>> twins;  // the game's pipeline -> its twin
@@ -743,11 +751,13 @@ void erase_twin(ID3D12PipelineState* pso, uint64_t generation /* 0: any */) {
         twins.erase(it);
     }
     ReleaseSRWLockExclusive(&twinLock);
-    if (gone)
+    if (gone) {
         if (ID3D12PipelineState* t = gone->pso.exchange(nullptr)) {
             t->Release();  // (the game released its own: the lists that used both are done with them)
             bump(kTwinsDropped);
         }
+        if (ID3D12PipelineState* t = gone->flagPso.exchange(nullptr)) t->Release();
+    }
 }
 
 void forget_closed(ID3D12Resource* r);
@@ -2286,7 +2296,48 @@ bool velocity_of(const void* pso, Velocity& out) {
     return found && out.found;
 }
 void masks_register(const Job& job, const MaskInfo& m);  // (focus screen masks: below)
+// Focus culling's split: a stereo pipeline's focus-flag twin (its focus views where row 6.x is 1, the game's instances
+// and layout as they are), made from the job's stream before the doubled twin rewrites its shaders and step rates.
+std::atomic<uint64_t> flagTwinsMade{0}, flagTwinsRefused{0};
+void make_flag_twin(Job& job) {
+    const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
+    const TwinShaders f = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), false, job.masks, true);
+    ID3D12PipelineState* pso = nullptr;
+    HRESULT hr = E_FAIL;
+    if (f.why.empty()) {
+        set_stream_shader(job.stream, job.stream.vsAt, f.vs);
+        set_stream_shader(job.stream, job.stream.psAt, f.ps.empty() ? job.ps : f.ps);
+        const D3D12_PIPELINE_STATE_STREAM_DESC desc{job.stream.bytes.size(), job.stream.bytes.data()};
+        Own own;
+        hr = streamPsoOriginal(job.device.Get(), &desc, IID_PPV_ARGS(&pso));
+    }
+    if (!pso) {
+        job.twin->flagRefused.store(true);
+        flagTwinsRefused.fetch_add(1);
+        static std::atomic<int> refusedSaid{0};
+        if (refusedSaid.fetch_add(1) < 24)
+            logf("d3d12 multiview: pipeline %p: no focus-flag twin (%s): split lists leave its draws to the eyes",
+                 static_cast<void*>(job.game), f.why.empty() ? "D3D12 refused its pipeline" : f.why.c_str());
+        return;
+    }
+    bool published = false;
+    AcquireSRWLockExclusive(&twinLock);
+    if (const auto it = twins.find(job.game); it != twins.end() && it->second == job.twin) {
+        job.twin->flagPso.store(pso, std::memory_order_release);
+        published = true;
+    }
+    ReleaseSRWLockExclusive(&twinLock);
+    if (!published) {
+        pso->Release();
+        return;
+    }
+    static std::atomic<int> madeSaid{0};
+    if (flagTwinsMade.fetch_add(1) < 1 || madeSaid.fetch_add(1) < 8)
+        logf("d3d12 multiview: pipeline %p: focus-flag twin %p ready (%s)", static_cast<void*>(job.game),
+             static_cast<void*>(pso), f.fromCache ? "from the disk cache" : "rewritten");
+}
 void make_twin_now(Job& job) {
+    if (!job.perEye && focusCullMode.load(std::memory_order_relaxed)) make_flag_twin(job);
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
     const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye, job.masks);
     if (!s.why.empty()) {
@@ -3169,6 +3220,11 @@ struct ListState {
     // Focus culling: the states this list's barriers left the game's culling buffers in (ours mirror them), by its
     // buffer index; -1: not moved in this list.
     int32_t cullState[4] = {-1, -1, -1, -1};
+    // Focus culling's split (latched at the reset: a doubling list while focus culling is on): every stereo draw drawn
+    // by the game's pipeline for the eyes, then by its focus-flag twin for the focus views; the last draw's flag twin.
+    bool split = false;
+    ID3D12PipelineState* splitTwin = nullptr;
+    bool cullOk = false;  // (stage 3) this list's culling since the counts' template copy all made again
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -3307,6 +3363,7 @@ void new_list(List* l, ID3D12PipelineState* initial) {
     s.gamePso = initial;
     s.profPhase = prof::phase();  // (P2: no stereo draw doubled in this list, the all-or-none switch's off)
     s.doubling = doublingOn.load(std::memory_order_acquire) && !prof::phase_eyes_only(s.profPhase);
+    s.split = s.doubling && focusCullMode.load(std::memory_order_relaxed) && !splitOff.load(std::memory_order_relaxed);
     s.recordGen = recordGenNext.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 // The list's run of batched ExecuteIndirects ends: the next doubled one opens a new run (its own dispatch, recorded
@@ -5144,6 +5201,24 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
         not_doubled(s, "more than 2^31 instances");
         return nullptr;
     }
+    if (s.split) {  // (focus culling's split: the focus-flag twin, or the eyes alone by the game's pipeline)
+        std::shared_ptr<Twin> t;
+        AcquireSRWLockShared(&twinLock);
+        if (const auto it = twins.find(s.gamePso); it != twins.end()) t = it->second;
+        ReleaseSRWLockShared(&twinLock);
+        s.splitTwin = t ? t->flagPso.load(std::memory_order_acquire) : nullptr;
+        if (!s.splitTwin) {
+            if (t && t->flagRefused.load() && !splitOff.exchange(true))
+                logf(
+                    "d3d12 multiview: focus cull: split OFF for the session (pipeline %p's focus-flag twin refused); "
+                    "the "
+                    "lists reset from now on double as before",
+                    static_cast<void*>(s.gamePso));
+            splitBlocked.fetch_add(1, std::memory_order_relaxed);
+            not_doubled(s, "its focus-flag twin not ready (a split list)", indirect);
+            return nullptr;
+        }
+    }
     if (!indirect) stereoRoomDraws.fetch_add(1, std::memory_order_relaxed);
     return twin;
 }
@@ -5190,6 +5265,17 @@ void first_doubled(const char* what, UINT instances) {
             "0, focus views in slice 1); StartInstanceLocation as the game gave it",
             what, instances, 2 * instances);
 }
+// A split list's stereo draw (focus culling): the game's pipeline draws the eyes, its focus-flag twin the focus views
+// with the same arguments (row 6.x 1 in the focus constants). `focusDraw` may draw from other arguments (stage 3).
+template <class Eyes, class Focus>
+void split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {
+    game_pipeline(l, s);
+    eyes();
+    focus_pass(l, s, s.splitTwin);
+    if (!splitNoFocus.load(std::memory_order_relaxed)) focusDraw();
+    note_draw(s, false);
+    doubled(s);
+}
 void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's draw)
     HookClock clock(kHookLists);
@@ -5198,6 +5284,12 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     ID3D12PipelineState* twin = before_draw(l, s, i);
     // (the GPU profile's P5: stereo direct draws for the eyes only, as P2 draws them)
     if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // one draw, four views: 2 x id + focus
+        if (s.split) {  // (focus culling's split: the eyes by the game's pipeline, the focus views by its flag twin)
+            const auto again = [&] { drawOriginal(l, v, i, sv, si); };
+            split_draw(l, s, again, again);
+            splitDraws.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         focus_pass(l, s, twin);
         drawOriginal(l, v, 2 * i, sv, si);
         note_draw(s, false);
@@ -5224,6 +5316,12 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
     if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // (P5: as drawHook)
+        if (s.split) {                                                      // (as drawHook)
+            const auto again = [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); };
+            split_draw(l, s, again, again);
+            splitDraws.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         focus_pass(l, s, twin);
         drawIndexedOriginal(l, c, 2 * i, si, bv, sinst);
         note_draw(s, false);
@@ -5272,6 +5370,17 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
             twin = nullptr;  // (it draws nothing: as the game made it in either mode)
         } else {
             stereoRoomDraws.fetch_add(1, std::memory_order_relaxed);
+            if (s.split && s.doubling && !prof::phase_ei_eyes_only(s.profPhase)) {
+                // Focus culling's split: no argument copy, no doubled instances: the game's call for the eyes, the
+                // same call under the flag twin for the focus views.
+                ei_cut(s, kEiCutOtherEi);
+                split_draw(
+                    l, s, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); },
+                    [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); });
+                unknownWrites.fetch_add(1, std::memory_order_relaxed);
+                splitIndirect.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             ID3D12Resource* copy = nullptr;
             UINT64 copyOffset = 0;
             if (why != kEiLefts) {
@@ -6159,6 +6268,22 @@ void cull_read(bool all) {
 }
 // Each second: what focus culling did, and its last sample.
 void cull_second() {
+    if (!focusCullMode.load()) return;
+    {  // the split (both modes): stereo draws and ExecuteIndirects split, culled (stage 3), left to the eyes
+        static uint64_t lastSplit[4] = {};
+        const uint64_t nowSplit[4] = {splitDraws.load(), splitIndirect.load(), splitCulled.load(), splitBlocked.load()};
+        uint64_t ds[4];
+        for (int i = 0; i < 4; ++i) ds[i] = nowSplit[i] - lastSplit[i], lastSplit[i] = nowSplit[i];
+        logf(
+            "d3d12 multiview: focus cull split %s: last second %llu stereo draws + %llu ExecuteIndirects split (eyes "
+            "by "
+            "the game's pipeline, focus views by its flag twin), %llu of those from our culled commands, %llu left to "
+            "the eyes (no flag twin); flag twins %llu made, %llu refused",
+            splitOff.load() ? "OFF" : "on", static_cast<unsigned long long>(ds[0]),
+            static_cast<unsigned long long>(ds[1]), static_cast<unsigned long long>(ds[2]),
+            static_cast<unsigned long long>(ds[3]), static_cast<unsigned long long>(flagTwinsMade.load()),
+            static_cast<unsigned long long>(flagTwinsRefused.load()));
+    }
     if (focusCullMode.load() != 1) return;
     static uint64_t last[6] = {};
     const uint64_t now[6] = {fc.dispatches.load(), fc.dual.load(),   fc.finalizes.load(),
@@ -13459,13 +13584,14 @@ bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs) {
 }
 
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
-                           uint32_t reg, uint32_t version, bool perEye, bool screenMasks) {
+                           uint32_t reg, uint32_t version, bool perEye, bool screenMasks, bool focusFlag) {
     // The options the twin rewrite runs with (twin_shaders), hashed: a change to them names new files too.
     char options[128];
-    std::snprintf(
-        options, sizeof(options),
-        perEye ? "per-eye-pair flag array view first1 s%u r%u" : "stereo-quad doubled array view first2 s%u r%u", space,
-        reg);
+    std::snprintf(options, sizeof(options),
+                  perEye      ? "per-eye-pair flag array view first1 s%u r%u"
+                  : focusFlag ? "stereo-quad flag array view first2 s%u r%u"
+                              : "stereo-quad doubled array view first2 s%u r%u",
+                  space, reg);
     if (screenMasks)  // (the focus screen masks' rules: their own files; without them the names stay as they were)
         std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " masks%u-r3%s",
                       dxil::kMaskSpace, perEye ? " producer" : "");  // (r2: each read checks its own index)
@@ -13513,9 +13639,9 @@ bool masks_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
 }
 
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
-                         const std::wstring& cacheDir, bool perEye, bool screenMasks) {
+                         const std::wstring& cacheDir, bool perEye, bool screenMasks, bool focusFlag) {
     TwinShaders t;
-    const std::string key = twin_cache_key(vs, ps, space, reg, kTwinRewriteVersion, perEye, screenMasks);
+    const std::string key = twin_cache_key(vs, ps, space, reg, kTwinRewriteVersion, perEye, screenMasks, focusFlag);
     const std::filesystem::path dir(cacheDir);
     if (!cacheDir.empty()) {
         std::vector<uint8_t> v, p, mk;
@@ -13535,7 +13661,8 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
     }
     dxil::Options o;
     o.transform = perEye ? dxil::Transform::kPerEyeToPair : dxil::Transform::kStereoToQuad;
-    o.focusFromFlag = perEye;  // (a stereo twin is drawn with doubled instances: its focus is the instance's bit 0)
+    // (a stereo twin is drawn with doubled instances: its focus is the instance's bit 0; a focus-flag one, row 6.x)
+    o.focusFromFlag = perEye || focusFlag;
     o.arrayIndex = true;
     o.viewOutput = true;  // the view on a row free in both the VS's outputs and the PS's inputs
     int vsIn = 0, vsOut = 0, psIn = 0, psOut = 0;
@@ -13667,9 +13794,11 @@ bool early(const Options& o) {
     if (o.focusCull)
         logf("d3d12 multiview: focus cull %u (ace_multiview_focus_cull): %s; margin x%.2f; proof %u (%s)", o.focusCull,
              o.focusCull == 1
-                 ? "the game's instance culling run again for the focus boxes into buffers of ours (compute "
-                   "only: the draws don't read them yet)"
-                 : "split draws only, no culling (not built yet: as 0)",
+                 ? "the game's instance culling run again for the focus boxes into buffers of ours, and every "
+                   "stereo draw of a doubling list split (the eyes by the game's pipeline, the focus views by its "
+                   "focus-flag twin)"
+                 : "every stereo draw of a doubling list split (the eyes by the game's pipeline, the focus views "
+                   "by its focus-flag twin), no culling",
              o.focusCullMarginPercent / 100.0, o.focusCullProof,
              o.focusCullProof == 1   ? "the game's frustums kept: our commands must equal the game's"
              : o.focusCullProof == 2 ? "ours must never hold more instances than the game's"
@@ -15502,6 +15631,7 @@ void set_focus_cull(uint32_t cullMode, uint32_t proof, const FocusCullTest& test
     focusCullMode.store(cullMode);
     focusCullProofMode.store(proof);
     fc.test = test;
+    splitNoFocus.store(test.noFocusDraw);
     fc.barrierIndex.store(0);
     fc.lastSampleTick = 0;
 }
@@ -15520,6 +15650,11 @@ FocusCullCounts focus_cull_counts(bool readNow) {
     c.proofPass = fc.proofPass.load();
     c.proofCheck = fc.proofCheck.load();
     c.off = fc.off.load();
+    c.splitDraws = splitDraws.load();
+    c.splitIndirect = splitIndirect.load();
+    c.splitCulled = splitCulled.load();
+    c.splitBlocked = splitBlocked.load();
+    c.flagTwins = flagTwinsMade.load();
     AcquireSRWLockShared(&fc.lock);
     c.commands = fc.last.commands;
     c.equal = fc.last.equal;

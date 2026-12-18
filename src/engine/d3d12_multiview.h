@@ -416,6 +416,7 @@ struct FocusCullTest {
     uint32_t constants = 0;
     float margin = 0;  // 0: the option's
     bool sampleEach = false;
+    bool noFocusDraw = false;  // (a split draw's focus call left out)
 };
 void set_focus_cull(uint32_t mode, uint32_t proof, const FocusCullTest& test = {});
 // What it did so far, and the last sample read (the tests read the samples pending now, after the GPU is idle).
@@ -426,6 +427,7 @@ struct FocusCullCounts {
     uint32_t commands = 0, equal = 0, greater = 0, culled = 0;
     uint64_t gameInstances = 0, ourInstances = 0;
     std::vector<uint32_t> gameCounts, ourCounts;  // each command's instanceCount, the last sample's
+    uint64_t splitDraws = 0, splitIndirect = 0, splitCulled = 0, splitBlocked = 0, flagTwins = 0;
 };
 FocusCullCounts focus_cull_counts(bool readNow = false);
 // Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room
@@ -538,13 +540,14 @@ struct TwinShaders {
 // screenMasks: the pixel shader's focus screen masks rules too (dxil screenMasks; a per-eye one maskProducer too), what
 // they did in its mask fields (also from the cache: a sidecar file beside the shaders).
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
-                         const std::wstring& cacheDir, bool perEye = false, bool screenMasks = false);
+                         const std::wstring& cacheDir, bool perEye = false, bool screenMasks = false,
+                         bool focusFlag = false);
 // The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
 // to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
 inline constexpr uint32_t kTwinRewriteVersion = 5;  // (5: a producer's reads mapped per binding)
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
                            uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false,
-                           bool screenMasks = false);
+                           bool screenMasks = false, bool focusFlag = false);
 bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs);  // reads SV_InstanceID, writes SV_ViewportArrayIndex
 
 }  // namespace simqvfr::mv12
