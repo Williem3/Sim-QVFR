@@ -250,7 +250,16 @@ pass and switches them in. What each side does:
   after the game's submission), each command's `InstanceCount` doubled; the count buffer is used as the game wrote it.
   An argument or count buffer the list's own barriers put in a read state gets `NON_PIXEL_SHADER_RESOURCE` beside it
   for the copy and its state back; one the list never moved is read from `COMMON` (implicit promotion, no barrier); one
-  in a write state is left alone. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
+  in a write state is left alone. The copies are **batched** (core behaviour, nothing for a mod to do; 2026-12-18): the
+  first doubled `ExecuteIndirect` of a run records one dispatch of the core's that copies the arguments of every
+  doubled `ExecuteIndirect` of that run (one argument buffer and one count buffer; its table grows in upload memory as
+  the run's calls are recorded and the dispatch reads its size there when it runs, so both are final at submission).
+  A run ends where a later call could read arguments written after the dispatch: a game barrier that names the run's
+  buffers, moves any resource into a state with `INDIRECT_ARGUMENT`, or is a UAV, aliasing or enhanced barrier; a game
+  copy or dispatch; an `ExecuteIndirect` not doubled; other buffers; 255 calls. `[experiment]
+  ace_multiview_ei_batch=0` copies each call alone (one dispatch and its barriers each, as before). Lines: `a run of
+  batched ExecuteIndirects opened: ...` (the first two), and each second `ExecuteIndirect copies: last second N
+  doubled, B batch(es), D dispatch(es) and K barrier(s) of ours (...); runs ended by ...` (by reason). **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
   into the room targets or none (the game's pipelines draw every eye): a depth prepass is never tested `EQUAL` by the
   other set. The mode is decided at each `xrEndFrame` for the lists reset from then on: on after 30 frames in a row in
   which every stereo draw could be doubled and no stereo twin was pending; off at once when one couldn't (a twin not

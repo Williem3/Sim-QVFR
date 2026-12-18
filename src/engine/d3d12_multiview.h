@@ -131,6 +131,10 @@ struct Options {
     // and the game's lists, the A/B phases (each list latches one at its reset), pipeline statistics on request.
     bool gpuProfile = false;
     bool gpuProfileStats = false;
+    // Batched ExecuteIndirect argument copies ([experiment] ace_multiview_ei_batch, on unless 0): one dispatch of ours
+    // copies the arguments of a run of doubled ExecuteIndirects (the same buffers, nothing written to them between);
+    // off, one dispatch and its barriers before each (as before).
+    bool eiBatch = true;
     uint32_t gpuProfileStartS = 60, gpuProfilePhaseS = 20, gpuProfileCycles = 2;
 };
 
@@ -387,6 +391,14 @@ struct DoublingCounts {
     bool sessionOff = false;
 };
 DoublingCounts doubling_counts();
+// The argument copy's work so far (the tests): ExecuteIndirects doubled, batches, dispatches and barriers of ours.
+struct EiCounts {
+    uint64_t doubled = 0, batches = 0, dispatches = 0, barriers = 0;
+};
+EiCounts ei_counts();
+// Batched argument copies (Options::eiBatch) for the ExecuteIndirects recorded from now on; cuts false (the tests'
+// control): a run never ends at a write to its buffers.
+void set_ei_batch(bool on, bool cuts = true);
 // Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room
 // slices stay, the game's views addressing slice 0).
 void fail_safe(const char* why);

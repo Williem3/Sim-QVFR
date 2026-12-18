@@ -153,6 +153,10 @@ std::atomic<uint64_t> leftAlone[4] = {};
 enum EiLeft { kEiNoSignature, kEiNotDraw, kEiTooBig, kEiRingFull, kEiNoRing, kEiState, kEiLefts };
 std::atomic<uint64_t> eiLeft[kEiLefts] = {};
 std::atomic<uint64_t> argBytes{0}, argBarriers{0};
+// The argument copy's own GPU work: dispatches of ours, the batches they copy (ace_multiview_ei_batch; one dispatch each)
+// and why runs of batched ExecuteIndirects ended (EiCut).
+std::atomic<uint64_t> argDispatches{0}, argBatches{0}, argCuts[kEiCuts] = {};
+bool eiBatchCuts = true;  // (the tests' control: false, a run never ends at a write)
 // All or none (DoublingMode): the mode each list latches at its reset, decided at xrEndFrame; the frame's stereo draws
 // into the room targets (pipelines with a stereo vertex shader), those doubled, the blockers (couldn't be doubled),
 // those of them drawn by the game's pipeline in a doubling list (the eyes mixed), the stereo twins still pending.
@@ -225,6 +229,7 @@ enum Said {
     kSayCheckDrop,
     kSaySignature,
     kSayArgCopy,
+    kSayArgBatch,
     kSayLeftAlone,
     kSayStepRate,
     kSayTwinWait,
@@ -3091,6 +3096,15 @@ struct ListState {
     // the states the game's barriers left buffers in that it moved into or out of INDIRECT_ARGUMENT.
     D3D12_RESOURCE_STATES argRingState = D3D12_RESOURCE_STATE_COMMON;
     std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> argStates;
+    // The open run of batched ExecuteIndirects (arg_batch): the buffers its dispatch reads, its table (mapped), the
+    // entries and commands so far. Closed by ei_cut (a write to them may follow) and at the list's close.
+    struct EiBatch {
+        bool open = false;
+        ID3D12Resource *args = nullptr, *count = nullptr;
+        uint8_t* table = nullptr;
+        uint32_t entries = 0;
+        uint64_t threads = 0;
+    } eiBatch;
     // All or none: the mode this list latched at its reset; the twin our last doubled draw left bound (the game's
     // pipeline bound again before any draw that isn't doubled) and the ring slot of the focus constants bound.
     bool doubling = false;
@@ -3269,6 +3283,14 @@ void new_list(List* l, ID3D12PipelineState* initial) {
     s.profPhase = prof::phase();  // (P2: no stereo draw doubled in this list, the all-or-none switch's off)
     s.doubling = doublingOn.load(std::memory_order_acquire) && !prof::phase_eyes_only(s.profPhase);
     s.recordGen = recordGenNext.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+// The list's run of batched ExecuteIndirects ends: the next doubled one opens a new run (its own dispatch, recorded
+// after whatever the game does here). `why` counted (EiCut).
+void ei_cut(ListState& s, int why) {
+    if (!s.eiBatch.open) return;
+    if (!eiBatchCuts && why != kEiCutBuffers && why != kEiCutFull) return;
+    s.eiBatch.open = false;
+    argCuts[why].fetch_add(1, std::memory_order_relaxed);
 }
 
 // ---- our fence on each queue the game submits our work on: the heap tail's slots and the probes freed by it ----
@@ -4076,6 +4098,7 @@ void packing_capture(const ListState& s) {
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     HookClock clock(kHookLists);
     if (ownCalls || passing) return dispatchOriginal(l, x, y, z);
+    ei_cut(state_of(l), kEiCutWrite);
     if (opts.census) {
         const ListState& s = state_of(l);
         const UINT groups[3] = {x, y, z};
@@ -4434,6 +4457,7 @@ bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y
 void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
                                       const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
     HookClock clock(kHookLists);
+    if (!ownCalls) ei_cut(state_of(l), kEiCutWrite);
     if (!ownCalls && dst && dst->pResource && aa_auto()) note_any_write(state_of(l), dst->pResource);
     if (!ownCalls && opts.census && dst && src && dst->pResource && src->pResource) {
         Room rs, rd;
@@ -5193,6 +5217,7 @@ struct ArgPlan;
 int arg_plan(const ListState& s, ID3D12CommandSignature* sig, UINT max, ID3D12Resource* args, UINT64 argOffset,
              ID3D12Resource* count, UINT64 countOffset, ArgPlan& plan);
 bool arg_copy(List* l, ListState& s, const ArgPlan& plan, ID3D12Resource*& copy, UINT64& copyOffset);
+int arg_batch(List* l, ListState& s, const ArgPlan& plan, ID3D12Resource*& copy, UINT64& copyOffset);
 void ei_left(const ListState& s, int why, bool counted);
 struct ArgPlan {
     IndirectLayout lay;
@@ -5221,9 +5246,14 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
             if (why != kEiLefts) {
                 ei_left(s, why, true);
             } else if (s.doubling) {
-                const uint64_t timed = prof_begin(l, s);
-                const bool copied = arg_copy(l, s, plan, copy, copyOffset);
-                if (copied) prof::end(l, timed, prof::kArgCopy);
+                // (batched: joins the list's run, or opens one; -1: this one copied alone, as with batching off)
+                const int batched = opts.eiBatch ? arg_batch(l, s, plan, copy, copyOffset) : -1;
+                bool copied = batched == 1;
+                if (batched < 0) {
+                    const uint64_t timed = prof_begin(l, s);
+                    copied = arg_copy(l, s, plan, copy, copyOffset);
+                    if (copied) prof::end(l, timed, prof::kArgCopy);
+                }
                 if (copied) {
                     focus_pass(l, s, twin);
                     indirectOriginal(l, sig, max, copy, copyOffset, count, countOffset);
@@ -5236,6 +5266,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
             }
         }
     }
+    ei_cut(s, kEiCutOtherEi);  // (its commands may write what a later ExecuteIndirect of the run reads)
     game_pipeline(l, s);
     indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
     note_draw(s, false);
@@ -5246,6 +5277,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
 void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Resource* src) {
     HookClock clock(kHookLists);
     if (ownCalls) return copyResourceOriginal(l, dst, src);
+    ei_cut(state_of(l), kEiCutWrite);
     if (aa_auto()) note_any_write(state_of(l), dst);
     Room ra, rb;
     const bool a = room_of(dst, &ra), b = room_of(src, &rb);
@@ -5537,6 +5569,12 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
     }
     // The pass's debug target: its slice 1's state follows the game's barriers on it (whole, or subresource 0 mirrored).
     ListState& s = state_of(l);
+    if (s.eiBatch.open)  // (a write to the run's buffers that a later ExecuteIndirect reads: a barrier ends the run)
+        for (UINT i = 0; i < n; ++i)
+            if (ei_batch_cut(b[i], s.eiBatch.args, s.eiBatch.count)) {
+                ei_cut(s, kEiCutBarrier);
+                break;
+            }
     // Indirect argument buffers' states (the argument copy reads them): a transition into or out of INDIRECT_ARGUMENT.
     for (UINT i = 0; i < n; ++i) {
         const D3D12_RESOURCE_BARRIER& x = b[i];
@@ -7679,6 +7717,7 @@ bool arg_copy(List* l, ListState& s, const ArgPlan& plan, ID3D12Resource*& copy,
                        plan.count ? 1u : 0u};
     l->SetComputeRoot32BitConstants(3, 5, k, 0);
     l->Dispatch(static_cast<UINT>(plan.groups), 1, 1);
+    argDispatches.fetch_add(1, std::memory_order_relaxed);
     n = 0;
     for (int i = 0; i < 2; ++i)
         if (moved[i])
@@ -7712,6 +7751,193 @@ void arg_ring_close(List* l, ListState& s) {
                     D3D12_RESOURCE_STATE_COMMON};
     barrierOriginal(l, 1, &b);
     s.argRingState = D3D12_RESOURCE_STATE_COMMON;
+}
+
+// The batched copy (Options::eiBatch): its table ring (an upload buffer of ours, mapped, in 256-byte blocks freed as
+// the argument ring's are), its pass (kArgBatchCs) and the command signature of its indirect dispatch.
+struct ArgBatchPass {
+    std::mutex setupLock;
+    std::atomic<bool> ready{false};
+    bool tried = false;
+    ComPtr<ID3D12Resource> table;
+    uint8_t* mapped = nullptr;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12CommandSignature> dispatch;
+    std::shared_ptr<HeapRec> ring;
+};
+ArgBatchPass argBatch;
+constexpr uint32_t kTableBlock = 256;
+constexpr uint32_t kTableBlocks = 16384;  // 4 MB: ~500 runs' tables in flight
+constexpr uint32_t kBatchBlocks = (kArgBatchBytes + kTableBlock - 1) / kTableBlock;
+
+bool arg_batch_setup() {
+    if (argBatch.ready.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lock(argBatch.setupLock);
+    if (argBatch.ready.load(std::memory_order_acquire)) return true;
+    if (argBatch.tried || !device) return false;
+    argBatch.tried = true;
+    Own own;
+    auto fail = [](const char* why) {
+        logf(
+            "d3d12 multiview: doubling: our batched ExecuteIndirect argument copy not made (%s): one copy before each "
+            "ExecuteIndirect (as ace_multiview_ei_batch=0)",
+            why);
+        return false;
+    };
+    ComPtr<ID3DBlob> code, errors, blob;
+    if (FAILED(D3DCompile(kArgBatchCs, sizeof(kArgBatchCs) - 1, "mv12_arg_batch", nullptr, nullptr, "main", "cs_5_0", 0,
+                          0, &code, &errors)))
+        return fail("its shader didn't compile");
+    D3D12_ROOT_PARAMETER p[4] = {};
+    for (UINT i = 0; i < 3; ++i) {
+        p[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p[i].Descriptor = {i, 0};
+    }
+    p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p[3].Descriptor = {0, 0};
+    const D3D12_ROOT_SIGNATURE_DESC rd{4, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+        FAILED(rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                            IID_PPV_ARGS(&argBatch.root))))
+        return fail("its root signature");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = argBatch.root.Get();
+    pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+    if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&argBatch.pso)))) return fail("its pipeline");
+    D3D12_INDIRECT_ARGUMENT_DESC a{};
+    a.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    const D3D12_COMMAND_SIGNATURE_DESC sd{kArgBatchHeader, 1, &a, 0};
+    if (FAILED(device->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&argBatch.dispatch))))
+        return fail("its dispatch's command signature");
+    const D3D12_HEAP_PROPERTIES upload{D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                 0,
+                                 uint64_t(kTableBlocks) * kTableBlock,
+                                 1,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_UNKNOWN,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                 D3D12_RESOURCE_FLAG_NONE};
+    void* mapped = nullptr;
+    const D3D12_RANGE none{0, 0};  // (never read back: written only)
+    if (FAILED(device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                               nullptr, IID_PPV_ARGS(&argBatch.table))) ||
+        FAILED(argBatch.table->Map(0, &none, &mapped)) || !mapped)
+        return fail("its table buffer");
+    argBatch.table->SetName(L"sim-qvfr multiview argument batch tables");
+    argBatch.mapped = static_cast<uint8_t*>(mapped);
+    argBatch.ring = std::make_shared<HeapRec>();
+    argBatch.ring->ring.reset(kTableBlocks);
+    logf(
+        "d3d12 multiview: doubling: ExecuteIndirect argument copies batched (ace_multiview_ei_batch=1): one "
+        "dispatch of ours copies a run of doubled ExecuteIndirects reading the same argument and count buffers (at "
+        "most %u a run; "
+        "a run ends at a game barrier that may make written arguments readable, a game copy or dispatch, an "
+        "ExecuteIndirect not doubled, other buffers), tables in %u MB of upload memory",
+        kArgBatchMost, uint32_t(bd.Width >> 20));
+    argBatch.ready.store(true, std::memory_order_release);
+    return true;
+}
+
+// Before a doubled ExecuteIndirect, batched: it joins the list's open run when it reads the same buffers and the run's
+// table has room (its arguments copied by the run's dispatch, recorded before the run's first ExecuteIndirect: no
+// write to them since, ei_cut); else a run opens here: the buffers made readable as arg_copy makes them, our ring in
+// UAV, our dispatch (its groups and entries read from the table when it runs), all put back. 1: copied (the caller
+// draws from `copy`); 0: a blocker (ei_left); -1: not for a batch (the caller copies it alone).
+int arg_batch(List* l, ListState& s, const ArgPlan& plan, ID3D12Resource*& copy, UINT64& copyOffset) {
+    if (!arg_ring_setup()) {
+        ei_left(s, kEiNoRing, true);
+        return 0;
+    }
+    if (!arg_batch_setup()) return -1;
+    if (plan.argOffset + plan.bytes > UINT32_MAX || (plan.count && plan.countOffset > UINT32_MAX - 4))
+        return -1;  // (the table's offsets are 32-bit)
+    ListState::EiBatch& run = s.eiBatch;
+    if (run.open && (plan.args != run.args || (plan.count && plan.count != run.count))) ei_cut(s, kEiCutBuffers);
+    if (run.open && (run.entries >= kArgBatchMost || run.threads + plan.max > kArgBatchThreads)) ei_cut(s, kEiCutFull);
+    if (!run.open) {
+        uint32_t t = 0;
+        if (!ring_take(s, argBatch.ring, kBatchBlocks, t)) return -1;  // (the tables in flight: copied alone)
+        const uint64_t timed = prof_begin(l, s);
+        ID3D12Resource* ring = argRing.buffer.Get();
+        Own own;  // (our calls: the hooks pass them through)
+        D3D12_RESOURCE_BARRIER b[3] = {};
+        UINT n = 0;
+        ID3D12Resource* reads[2] = {plan.args, plan.count != plan.args ? plan.count : nullptr};
+        D3D12_RESOURCE_STATES was[2] = {};
+        bool moved[2] = {};
+        for (int i = 0; i < 2; ++i) {
+            if (!reads[i]) continue;
+            was[i] = arg_state(s, reads[i]);
+            moved[i] =
+                was[i] != D3D12_RESOURCE_STATE_COMMON && !(was[i] & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (moved[i])
+                b[n++].Transition = {reads[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, was[i],
+                                     was[i] | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        }
+        if (s.argRingState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            b[n++].Transition = {ring, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, s.argRingState,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        if (n) l->ResourceBarrier(n, b);
+        const UINT barriersBefore = n;
+        const UINT64 tableOffset = uint64_t(t) * kTableBlock;
+        run = {true, plan.args, plan.count, argBatch.mapped + tableOffset, 0, 0};
+        const uint32_t head[4] = {0, 1, 1, 0};  // (no entry yet: grown as the run's ExecuteIndirects come)
+        std::memcpy(run.table, head, sizeof(head));
+        l->SetPipelineState(argBatch.pso.Get());
+        l->SetComputeRootSignature(argBatch.root.Get());
+        l->SetComputeRootShaderResourceView(0, plan.args->GetGPUVirtualAddress());
+        l->SetComputeRootShaderResourceView(1, (plan.count ? plan.count : plan.args)->GetGPUVirtualAddress());
+        l->SetComputeRootShaderResourceView(2, argBatch.table->GetGPUVirtualAddress() + tableOffset);
+        l->SetComputeRootUnorderedAccessView(3, ring->GetGPUVirtualAddress());
+        indirectOriginal(l, argBatch.dispatch.Get(), 1, argBatch.table.Get(), tableOffset, nullptr, 0);
+        n = 0;
+        for (int i = 0; i < 2; ++i)
+            if (moved[i])
+                b[n++].Transition = {reads[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                     was[i] | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, was[i]};
+        b[n++].Transition = {ring, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+        l->ResourceBarrier(n, b);
+        argBarriers.fetch_add(barriersBefore + n, std::memory_order_relaxed);
+        argDispatches.fetch_add(1, std::memory_order_relaxed);
+        argBatches.fetch_add(1, std::memory_order_relaxed);
+        s.argRingState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        restore_compute(l, s);
+        s.boundTwin = nullptr;  // (restore_compute bound the game's pipeline)
+        prof::end(l, timed, prof::kArgCopy);
+        if (say(kSayArgBatch, 2))
+            logf(
+                "d3d12 multiview: a run of batched ExecuteIndirects opened: arguments %p (state 0x%x%s), count %p; "
+                "one dispatch of ours before it copies each one's commands into our ring, InstanceCount x2",
+                static_cast<void*>(plan.args), static_cast<unsigned>(was[0]),
+                moved[0] ? ", made readable and put back" : ", read as it is", static_cast<void*>(plan.count));
+    }
+    uint32_t at = 0;
+    if (!ring_take(s, argRing.ring, static_cast<uint32_t>(plan.blocks), at)) {
+        ei_left(s, kEiRingFull, true);
+        return 0;
+    }
+    const ArgBatchEntry e{static_cast<uint32_t>(run.threads),
+                          plan.max,
+                          plan.lay.stride,
+                          plan.lay.commandBytes / 4,
+                          plan.lay.instanceOffset / 4,
+                          static_cast<uint32_t>(plan.argOffset),
+                          at * kArgBlock,
+                          plan.count ? static_cast<uint32_t>(plan.countOffset) : 0xffffffffu};
+    std::memcpy(run.table + kArgBatchHeader + run.entries * kArgBatchEntry, &e, sizeof(e));
+    ++run.entries;
+    run.threads += plan.max;
+    const uint32_t head[4] = {ei_batch_groups(run.threads), 1, 1, run.entries};
+    std::memcpy(run.table, head, sizeof(head));
+    copy = argRing.buffer.Get();
+    copyOffset = uint64_t(at) * kArgBlock;
+    argBytes.fetch_add(plan.bytes, std::memory_order_relaxed);
+    return 1;
 }
 
 // The veil resampled per focus box into our texture of its size (each mip the game's view reads), on the game's list
@@ -11350,6 +11576,7 @@ HRESULT STDMETHODCALLTYPE closeHook(List* l) {
         finish_pass(l, s);
         flush_writes(s);
         if (opts.stages & (kStageDlss | kStagePost)) note_closed(l, s);  // (stage 1: a slice fill's source state)
+        s.eiBatch.open = false;
         arg_ring_close(l, s);
         prof_list_close(l, s);
     }
@@ -12419,6 +12646,7 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
 // subresource ranges and layouts). On a room texture: off for the session, as the game asks from here on.
 void STDMETHODCALLTYPE enhancedBarrierHook(ID3D12GraphicsCommandList7* l, UINT32 n, const D3D12_BARRIER_GROUP* groups) {
     HookClock clock(kHookLists);
+    if (!ownCalls) ei_cut(state_of(l), kEiCutBarrier);  // (its buffer barriers' states aren't followed)
     if (!ownCalls && groups && aa_auto()) {  // (a texture an enhanced barrier names: its state isn't followed)
         AcquireSRWLockExclusive(&createdLock);
         for (UINT32 g = 0; g < n; ++g)
@@ -12855,6 +13083,10 @@ bool early(const Options& o) {
         "rooms: %s",
         doublingFrames.load(),
         opts.roomsExtra ? "render targets, depth, UAV and plain atlas textures" : "render targets and depth only");
+    logf("d3d12 multiview: ExecuteIndirect argument copies %s",
+         o.eiBatch ? "batched (ace_multiview_ei_batch=1): one dispatch of ours a run of doubled ExecuteIndirects that "
+                     "read the same buffers with no write to them between"
+                   : "one dispatch of ours before each doubled ExecuteIndirect (ace_multiview_ei_batch=0)");
     HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
     if (!d3d12) d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     using CreateFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -13807,6 +14039,23 @@ void frame(const Geometry& g) {
                 u(left[static_cast<int>(DoubleVerdict::kTooManyInstances)]), u(ei[kEiNoSignature]), u(ei[kEiNotDraw]),
                 u(ei[kEiTooBig]), u(ei[kEiRingFull]), u(ei[kEiNoRing]), u(ei[kEiState]), u(count(kTwinsRefused)),
                 static_cast<long long>(stereoPending.load()), u(stepRatesDoubled.load()));
+            // The argument copy's own GPU work: how many dispatches and barriers of ours the doubled ExecuteIndirects
+            // cost (batched: one dispatch a run), and why runs ended.
+            static uint64_t lastDispatches = 0, lastBatches = 0, lastCuts[kEiCuts] = {}, lastEis = 0;
+            const uint64_t eis = c[kDoubledIndirect], dispatches = delta(argDispatches, lastDispatches),
+                           batches = delta(argBatches, lastBatches);
+            uint64_t cuts[kEiCuts];
+            for (int i = 0; i < kEiCuts; ++i) cuts[i] = delta(argCuts[i], lastCuts[i]);
+            if (eis || dispatches || lastEis)
+                logf(
+                    "d3d12 multiview: ExecuteIndirect copies: last second %llu doubled, %llu batch(es), %llu "
+                    "dispatch(es) and %llu barrier(s) of ours (%s); runs ended by %llu barrier, %llu copy or "
+                    "dispatch, %llu ExecuteIndirect not doubled, %llu other buffers, %llu full",
+                    u(eis), u(batches), u(dispatches), u(bars),
+                    opts.eiBatch ? "batched, ace_multiview_ei_batch=1" : "one copy each, ace_multiview_ei_batch=0",
+                    u(cuts[kEiCutBarrier]), u(cuts[kEiCutWrite]), u(cuts[kEiCutOtherEi]), u(cuts[kEiCutBuffers]),
+                    u(cuts[kEiCutFull]));
+            lastEis = eis;
         }
         if (opts.debugImage) {
             uint64_t skip[4];
@@ -14645,6 +14894,18 @@ DoublingCounts doubling_counts() {
     c.pending = stereoPending.load();
     c.sessionOff = refusedDrawn.load();
     return c;
+}
+EiCounts ei_counts() {
+    EiCounts c;
+    c.doubled = counts[kDoubledIndirect].load();
+    c.batches = argBatches.load();
+    c.dispatches = argDispatches.load();
+    c.barriers = argBarriers.load();
+    return c;
+}
+void set_ei_batch(bool on, bool cuts) {
+    opts.eiBatch = on;
+    eiBatchCuts = cuts;
 }
 uint64_t count(Count which) {
     return which < kCounts ? counts[which].load(std::memory_order_relaxed) : 0;

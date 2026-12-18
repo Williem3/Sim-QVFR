@@ -2520,6 +2520,48 @@ void doubling_logic_checks() {
         "d3d12 multiview gate F1 doubling logic control: step rate kept fetches %u, doubled %u (the game's %u) -> %s\n",
         kept, twice, start + gameRight,
         kept != start + gameRight && twice == start + gameRight ? "FAIL as it must" : "CHECK");
+
+    // Batched argument copies: which game barriers end a run reading args/count (a write a later ExecuteIndirect reads
+    // needs a transition into a read state after it, or names the buffers); the groups of a run.
+    {
+        int argsBuf = 0, countBuf = 0, other = 0;
+        auto tr = [](void* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {static_cast<ID3D12Resource*>(r), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+            return b;
+        };
+        D3D12_RESOURCE_BARRIER uav{D3D12_RESOURCE_BARRIER_TYPE_UAV}, alias{D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+        const D3D12_RESOURCE_STATES ia = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                    rt = D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                    cd = D3D12_RESOURCE_STATE_COPY_DEST;
+        const bool cuts =
+            mv::ei_batch_cut(tr(&argsBuf, ia, cd), &argsBuf, &countBuf) &&
+            mv::ei_batch_cut(tr(&countBuf, ia, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), &argsBuf, &countBuf) &&
+            mv::ei_batch_cut(tr(&other, cd, ia), &argsBuf, &countBuf) &&
+            mv::ei_batch_cut(tr(&other, cd, D3D12_RESOURCE_STATE_GENERIC_READ), &argsBuf, nullptr) &&
+            mv::ei_batch_cut(uav, &argsBuf, nullptr) && mv::ei_batch_cut(alias, &argsBuf, nullptr);
+        const bool keeps = !mv::ei_batch_cut(tr(&other, rt, ps), &argsBuf, &countBuf) &&
+                           !mv::ei_batch_cut(tr(&other, ps, rt), &argsBuf, nullptr) &&
+                           !mv::ei_batch_cut(tr(nullptr, ps, rt), &argsBuf, nullptr);
+        const bool groups = mv::ei_batch_groups(0) == 0 && mv::ei_batch_groups(1) == 1 &&
+                            mv::ei_batch_groups(256) == 1 && mv::ei_batch_groups(257) == 2 &&
+                            mv::ei_batch_groups(mv::kArgBatchThreads) == 65535 &&
+                            mv::kArgBatchHeader + mv::kArgBatchMost * mv::kArgBatchEntry <= 8192;
+        std::printf("d3d12 multiview gate F1 ei batch logic: cuts=%d keeps=%d groups=%d -> %s\n", cuts, keeps, groups,
+                    cuts && keeps && groups ? "PASS" : "CHECK (see the FAIL lines)");
+        check(cuts && keeps && groups,
+              "ei batch: a run ends at a barrier naming its buffers, one into INDIRECT_ARGUMENT, a UAV or aliasing "
+              "barrier; render target barriers of other textures keep it; groups of 256 commands");
+        // Control: a rule that only looks at the run's own buffers misses a COPY_DEST -> INDIRECT_ARGUMENT of another
+        // buffer (one the run's next ExecuteIndirect may read with no barrier naming the old ones).
+        const D3D12_RESOURCE_BARRIER x = tr(&other, cd, ia);
+        const bool namesOnly = x.Transition.pResource == static_cast<void*>(&argsBuf) ||
+                               x.Transition.pResource == static_cast<void*>(&countBuf);
+        std::printf(
+            "d3d12 multiview gate F1 ei batch logic control: names only, another buffer made readable cut=%d -> %s\n",
+            namesOnly ? 1 : 0, !namesOnly ? "FAIL as it must" : "CHECK");
+    }
 }
 
 // A mask the game draws at its own scale: a producer's eye found over a half-resolution target (an odd width's half
@@ -4506,6 +4548,182 @@ RWByteAddressBuffer b : register(u1);
         check(otherOk,
               "doubling: arguments written by another list (COMMON) doubled with no barrier of ours on them; "
               "a compute binding kept across a repeated root signature is put back after our copy pass");
+
+        // Batched argument copies (ace_multiview_ei_batch): 24 ExecuteIndirects in one list from one argument and
+        // count buffer (2 commands at most each, counts 1 or 2, each command its own shift), the second half's
+        // arguments copied over between the 12th and the 13th (a copy the hooks don't see, its barriers they do), an
+        // unrelated barrier after the 6th. Batched and one copy each must draw the same images, bit for bit.
+        {
+            constexpr UINT kEis = 24, kEiBytes = 96, kHalf = kEis / 2;
+            constexpr UINT kArgBytes = kEis * kEiBytes, kCountAt = kArgBytes;
+            std::vector<uint8_t> first(kArgBytes + kEis * 4), second(kHalf * kEiBytes);
+            auto put = [](uint8_t* at, float dx, float dy) {
+                const float shift[4] = {dx, dy, 0, 0};
+                const uint32_t drawArgs[4] = {4, 2, 0, 1};
+                std::memcpy(at, shift, 16);
+                std::memcpy(at + 16, drawArgs, 16);
+            };
+            for (UINT i = 0; i < kEis; ++i)
+                for (UINT c = 0; c < 2; ++c) {
+                    const float dx = (float((i * 7 + c * 3) % 5) - 2) * 0.2f, dy = (float((i * 3 + c) % 5) - 2) * 0.2f;
+                    put(&first[i * kEiBytes + c * 48], dx, dy);
+                    if (i >= kHalf) put(&second[(i - kHalf) * kEiBytes + c * 48], -dy + 0.1f, dx - 0.1f);
+                }
+            for (UINT i = 0; i < kEis; ++i) {
+                const uint32_t n = i % 3 == 0 ? 1 : 2;
+                std::memcpy(&first[kCountAt + i * 4], &n, 4);
+            }
+            ComPtr<ID3D12Resource> upFirst, upSecond, margs, mcnt;
+            auto upload = [&](const std::vector<uint8_t>& bytes, ComPtr<ID3D12Resource>& out) {
+                D3D12_RESOURCE_DESC d = bd;
+                d.Width = bytes.size();
+                r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                  nullptr, IID_PPV_ARGS(&out));
+                void* q = nullptr;
+                out->Map(0, nullptr, &q);
+                std::memcpy(q, bytes.data(), bytes.size());
+                out->Unmap(0, nullptr);
+            };
+            upload(first, upFirst);
+            upload(second, upSecond);
+            D3D12_RESOURCE_DESC md = bd;
+            md.Width = 4096;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                              IID_PPV_ARGS(&margs));
+            md.Width = 256;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                              IID_PPV_ARGS(&mcnt));
+            auto many = [&]() {
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), ipso.Get());
+                auto move = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+                    r.list->ResourceBarrier(1, &b);
+                };
+                move(margs.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                move(mcnt.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                r.list->CopyBufferRegion(margs.Get(), 0, upFirst.Get(), 0, kArgBytes);
+                r.list->CopyBufferRegion(mcnt.Get(), 0, upFirst.Get(), kCountAt, kEis * 4);
+                move(margs.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                move(mcnt.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                const float clear[4] = {-1, -1, -1, -1}, zero[4] = {};
+                r.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+                r.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+                r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                r.list->SetGraphicsRootSignature(root.Get());
+                r.list->SetGraphicsRoot32BitConstants(0, 4, zero, 0);
+                D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                       {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+                D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+                r.list->RSSetScissorRects(2, sc);
+                r.list->RSSetViewports(2, v);
+                r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                const D3D12_VERTEX_BUFFER_VIEW vbvs[2] = {{vb->GetGPUVirtualAddress(), sizeof(verts), 8},
+                                                          {ivb->GetGPUVirtualAddress(), sizeof(inst), 8}};
+                r.list->IASetVertexBuffers(0, 2, vbvs);
+                for (UINT i = 0; i < kEis; ++i) {
+                    if (i == 6) {  // (a barrier of another buffer, nothing made readable as arguments: the run goes on)
+                        move(scratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        move(scratch.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    }
+                    if (i == kHalf) {  // the game writes the next ExecuteIndirects' arguments mid-list
+                        move(margs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                        r.list->CopyBufferRegion(margs.Get(), kHalf * kEiBytes, upSecond.Get(), 0, kHalf * kEiBytes);
+                        move(margs.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                    }
+                    r.list->ExecuteIndirect(sig.Get(), 2, margs.Get(), i * kEiBytes, mcnt.Get(), i * 4);
+                }
+                move(margs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+                move(mcnt.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            };
+            struct Shot {
+                std::vector<float> s0, s1;
+                mv::EiCounts used;
+                int errors = 0;
+                int drawn = 0;
+            };
+            auto shoot = [&](bool batch, bool cuts, const char* when) {
+                mv::set_ei_batch(batch, cuts);
+                const mv::EiCounts c0 = mv::ei_counts();
+                many();
+                const mv::EiCounts c1 = mv::ei_counts();
+                Shot out;
+                out.used = {c1.doubled - c0.doubled, c1.batches - c0.batches, c1.dispatches - c0.dispatches,
+                            c1.barriers - c0.barriers};
+                out.s0 = read_slice(r, colour.Get(), 0);
+                out.s1 = read_slice(r, colour.Get(), 1);
+                for (size_t i = 0; i < out.s0.size(); i += 4)
+                    out.drawn += (out.s0[i] != -1.0f ? 1 : 0) + (out.s1[i] != -1.0f ? 1 : 0);
+                out.errors = errors(when);
+                return out;
+            };
+            const Shot single = shoot(false, true, "ei batch off");
+            const Shot batched = shoot(true, true, "ei batch on");
+            const Shot uncut = shoot(true, false, "ei batch without cuts");
+            mv::set_ei_batch(true, true);
+            auto same = [](const Shot& a, const Shot& b) {
+                return a.s0.size() == b.s0.size() && a.s1.size() == b.s1.size() &&
+                       std::memcmp(a.s0.data(), b.s0.data(), a.s0.size() * 4) == 0 &&
+                       std::memcmp(a.s1.data(), b.s1.data(), a.s1.size() * 4) == 0;
+            };
+            auto differ = [](const Shot& a, const Shot& b) {
+                int n = 0;
+                for (size_t i = 0; i < a.s0.size() && i < b.s0.size(); ++i) n += a.s0[i] != b.s0[i] ? 1 : 0;
+                for (size_t i = 0; i < a.s1.size() && i < b.s1.size(); ++i) n += a.s1[i] != b.s1[i] ? 1 : 0;
+                return n;
+            };
+            const bool identical = same(batched, single);
+            const bool okImages = identical && single.drawn > 0 && batched.used.doubled == kEis &&
+                                  single.used.doubled == kEis && batched.errors == 0 && single.errors == 0 &&
+                                  batched.used.batches == 2;
+            std::printf(
+                "d3d12 multiview gate F1 ei batch images: %u ExecuteIndirects, a write mid-list: batched vs one copy "
+                "each identical=%d (%d values differ), pixels drawn=%d, doubled=%llu/%llu, batches=%llu, "
+                "errors=%d/%d -> %s\n",
+                kEis, identical ? 1 : 0, differ(batched, single), single.drawn,
+                static_cast<unsigned long long>(batched.used.doubled),
+                static_cast<unsigned long long>(single.used.doubled),
+                static_cast<unsigned long long>(batched.used.batches), batched.errors, single.errors,
+                okImages ? "PASS" : "CHECK (see the FAIL lines)");
+            check(okImages,
+                  "ei batch: 24 ExecuteIndirects with their arguments rewritten mid-list draw the same images batched "
+                  "(2 runs: cut at the write) as copied one at a time, no debug layer error");
+            const int uncutDiffer = differ(uncut, single);
+            std::printf(
+                "d3d12 multiview gate F1 ei batch images control: a run not cut at the write, %d values differ "
+                "(batches=%llu) -> %s\n",
+                uncutDiffer, static_cast<unsigned long long>(uncut.used.batches),
+                uncutDiffer > 0 ? "FAIL as it must" : "CHECK (the control passed: the check can't tell)");
+            check(uncutDiffer > 0, "ei batch control: a run carried past the write draws the stale arguments");
+            // Our GPU work per ExecuteIndirect: batched, one dispatch and its barriers a run; one copy each: a dispatch
+            // and its barrier pairs each.
+            auto per = [](uint64_t n, uint64_t eis) { return eis ? double(n) / double(eis) : 0.0; };
+            const double onDispatch = per(batched.used.dispatches, batched.used.doubled),
+                         onBarriers = per(batched.used.barriers, batched.used.doubled),
+                         offDispatch = per(single.used.dispatches, single.used.doubled),
+                         offBarriers = per(single.used.barriers, single.used.doubled);
+            const bool cheap = batched.used.doubled == kEis && onDispatch <= 0.1 && onBarriers <= 0.5;
+            std::printf(
+                "d3d12 multiview gate F1 ei batch cost: per ExecuteIndirect %.3f dispatches, %.3f barriers of ours "
+                "(%llu and %llu for %llu) -> %s\n",
+                onDispatch, onBarriers, static_cast<unsigned long long>(batched.used.dispatches),
+                static_cast<unsigned long long>(batched.used.barriers),
+                static_cast<unsigned long long>(batched.used.doubled), cheap ? "PASS" : "CHECK (see the FAIL lines)");
+            check(cheap, "ei batch: at most 0.1 dispatches and 0.5 barriers of ours per doubled ExecuteIndirect");
+            const bool oldDear = single.used.doubled == kEis && !(offDispatch <= 0.1 && offBarriers <= 0.5);
+            std::printf(
+                "d3d12 multiview gate F1 ei batch cost control: one copy each, per ExecuteIndirect %.3f dispatches, "
+                "%.3f barriers -> %s\n",
+                offDispatch, offBarriers,
+                oldDear ? "FAIL as it must" : "CHECK (the control passed: the check can't tell)");
+            check(oldDear,
+                  "ei batch cost control: the old path's dispatch and barriers per ExecuteIndirect fail the bar");
+        }
         mv::frame_from(g, 1.0, 0);
     }
 

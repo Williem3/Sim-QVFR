@@ -2389,6 +2389,71 @@ cbuffer K : register(b0) { uint commands; uint stride; uint dwords; uint instanc
 )";
 inline constexpr uint32_t kArgDoubleGroup = 64;
 
+// The batched argument copy (ace_multiview_ei_batch, on by default): one dispatch of ours, recorded at the first doubled
+// ExecuteIndirect of a run, copies the arguments of every ExecuteIndirect of that run (the same argument and count
+// buffers, nothing written to them between: ei_batch_cut). Its table (an upload buffer of ours) grows as the run's
+// ExecuteIndirects are recorded, and the dispatch's group count is read from it (an indirect dispatch), so both are final
+// when the list is submitted. Table: a header (uint4: groups, 1, 1, entries; also the indirect dispatch's arguments),
+// then one 32-byte entry per ExecuteIndirect: its first thread, commands at most, stride, argument dwords, the
+// InstanceCount's dword, its argument offset in t0, its copy's offset in u0, its count's offset in t1 (~0: no count).
+// One thread a command (wide groups); an entry's commands past the game's count aren't copied.
+inline constexpr char kArgBatchCs[] = R"(
+ByteAddressBuffer src : register(t0);
+ByteAddressBuffer cnt : register(t1);
+ByteAddressBuffer tab : register(t2);
+RWByteAddressBuffer dst : register(u0);
+[numthreads(256, 1, 1)] void main(uint3 t : SV_DispatchThreadID) {
+    const uint n = tab.Load(12);
+    if (n == 0) return;
+    uint lo = 0, hi = n;
+    while (hi - lo > 1) {
+        const uint mid = (lo + hi) / 2;
+        if (tab.Load(16 + mid * 32) <= t.x) lo = mid; else hi = mid;
+    }
+    const uint4 a = tab.Load4(16 + lo * 32), b = tab.Load4(32 + lo * 32);
+    const uint c = t.x - a.x;
+    if (c >= a.y) return;
+    if (b.w != 0xffffffffu && c >= cnt.Load(b.w)) return;
+    const uint from = b.y + c * a.z, to = b.z + c * a.z;
+    for (uint k = 0; k < a.w; ++k) {
+        uint v = src.Load(from + k * 4);
+        if (k == b.x) v = min(v, 0x7fffffffu) * 2;
+        dst.Store(to + k * 4, v);
+    }
+}
+)";
+inline constexpr uint32_t kArgBatchGroup = 256;
+inline constexpr uint32_t kArgBatchHeader = 16, kArgBatchEntry = 32;
+inline constexpr uint32_t kArgBatchMost = 255;  // entries a batch at most (its table: 8 KB)
+inline constexpr uint32_t kArgBatchBytes = kArgBatchHeader + kArgBatchMost * kArgBatchEntry;
+inline constexpr uint64_t kArgBatchThreads = uint64_t(65535) * kArgBatchGroup;  // (one dimension of groups)
+struct ArgBatchEntry {
+    uint32_t firstThread, commands, stride, dwords, instanceDword, argOffset, copyOffset, countOffset;
+};
+static_assert(sizeof(ArgBatchEntry) == kArgBatchEntry, "the shader's entry layout");
+
+// Why a run of batched ExecuteIndirects ends (the per-second line counts them).
+enum EiCut : int {
+    kEiCutBarrier,  // a game barrier that may make written arguments readable (or a UAV, aliasing or enhanced one)
+    kEiCutWrite,    // a game dispatch or copy (it may write them)
+    kEiCutOtherEi,  // a game ExecuteIndirect we didn't batch (it may write UAVs)
+    kEiCutBuffers,  // another argument or count buffer
+    kEiCutFull,     // the table's entries or the dispatch's threads full
+    kEiCuts
+};
+// Whether a game barrier ends the run reading `args` and `count`: a write to them that a later ExecuteIndirect reads
+// needs a transition into a read state after it (INDIRECT_ARGUMENT in it), or names them; a UAV or aliasing barrier
+// (a write's sync, or memory taking another resource's) ends it too.
+inline bool ei_batch_cut(const D3D12_RESOURCE_BARRIER& b, const void* args, const void* count) {
+    if (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) return true;
+    const void* r = b.Transition.pResource;
+    return r == args || (count && r == count) || (b.Transition.StateAfter & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+}
+// The groups of a batch of `threads` commands.
+inline uint32_t ei_batch_groups(uint64_t threads) {
+    return static_cast<uint32_t>((threads + kArgBatchGroup - 1) / kArgBatchGroup);
+}
+
 // A state an argument buffer may be read in by our copy pass: read-only (a write state stays as it is: never a
 // UAV | NON_PIXEL_SHADER_RESOURCE).
 inline bool read_only_state(D3D12_RESOURCE_STATES s) {

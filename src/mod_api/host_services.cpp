@@ -921,6 +921,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.gpuProfileStartS = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_start_s", 60, ini);
         o.gpuProfilePhaseS = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_phase_s", 20, ini);
         o.gpuProfileCycles = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_cycles", 2, ini);
+        o.eiBatch = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ei_batch", 1, ini) != 0;
     } else {
         o.screenMasks = st.screenMasks != 0;  // (no ini: the mod's own choice, from its player's key)
     }
