@@ -300,10 +300,11 @@ void phase_log(const PhaseCycle::Step& s, int32_t was) {  // (under st.lock)
     logf(
         "d3d12 multiview: gpu profile: summary over %u cycle(s): GPU busy ms a frame P0 %.2f (%.1f fps), P1 %.2f "
         "(%.1f fps), P2 %.2f (%.1f fps), P3 %.2f (%.1f fps); focus AA (P0-P1) %.2f, post and final redraw (P1-P3) "
-        "%.2f, doubling and per-eye (P3-P2) %.2f, all of ours (P0-P2) %.2f ms%s",
+        "%.2f, doubling and per-eye (P3-P2) %.2f, all of ours (P0-P2) %.2f ms; P4 %.2f (%.1f fps), P5 %.2f "
+        "(%.1f fps): of the doubling, stereo ExecuteIndirects (P3-P4) %.2f, stereo direct draws (P3-P5) %.2f ms%s",
         st.cfg.cycles, v.busy[kP0], p[kP0].fps(), v.busy[kP1], p[kP1].fps(), v.busy[kP2], p[kP2].fps(), v.busy[kP3],
-        p[kP3].fps(), v.aa, v.post, v.doubling, v.all,
-        v.whole ? "" : " (a phase without GPU data: its differences left at 0)");
+        p[kP3].fps(), v.aa, v.post, v.doubling, v.all, v.busy[kP4], p[kP4].fps(), v.busy[kP5], p[kP5].fps(),
+        v.eiDoubling, v.drawDoubling, v.whole ? "" : " (a phase without GPU data: its differences left at 0)");
     for (uint32_t k = 0; k < kPhases; ++k)
         logf("d3d12 multiview: gpu profile: summary %s: %.1f s, %.1f fps, ms a frame: %s", phase_name(k),
              p[k].ms / 1000.0, p[k].fps(), sections_text(p[k].gpu).c_str());
@@ -407,7 +408,7 @@ bool start(ID3D12Device* d, ID3D12CommandQueue* q, const Config& config) {
     logf(
         "d3d12 multiview: gpu profile: on (mv12_gpu_profile=1): timestamps around our work and each game direct list "
         "(%u frames of %u queries, resolved %u frames late on the session's queue, read %u frames late when our fence "
-        "passed: never a wait), %.3f MHz; pipeline statistics %s; A/B phases: %u cycle(s) of P0-P3, %u s each (the "
+        "passed: never a wait), %.3f MHz; pipeline statistics %s; A/B phases: %u cycle(s) of P0-P5, %u s each (the "
         "first %llu s not measured), from %u s after the focus views are on",
         kSlots, kPerSlot, kResolveLag, kReadLag, static_cast<double>(hz) / 1e6,
         one_of(st.st != nullptr, "on (mv12_gpu_profile_stats=1)", "off"), st.cfg.cycles,
@@ -527,8 +528,13 @@ Phase frame(const Extras& e, uint64_t now) {
     return static_cast<Phase>(ph);
 }
 
+std::atomic<int> testPhase{-1};
 Phase phase() {
+    if (const int t = testPhase.load(std::memory_order_acquire); t >= 0) return static_cast<Phase>(t);
     return running.load(std::memory_order_acquire) ? static_cast<Phase>(curPhase.load(std::memory_order_acquire)) : kP0;
+}
+void test_phase(int p) {
+    testPhase.store(p >= 0 && p < kPhases ? p : -1, std::memory_order_release);
 }
 
 Counts counts() {

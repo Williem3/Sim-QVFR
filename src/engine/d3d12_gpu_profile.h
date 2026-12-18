@@ -4,7 +4,7 @@
 //    deferred list, and around each game direct list (reset to close): summed per frame, logged once a second.
 //    Resolved by a small list of ours on the session's queue three frames later, read three frames after that when our
 //    fence has passed: never a wait. A pair resolved before its list ran (submitted late) is left out as stale.
-//  - The A/B phases (d3d12_gpu_profile_logic.h): an automatic cycle of four phases, latched by each list at its reset,
+//  - The A/B phases (d3d12_gpu_profile_logic.h): an automatic cycle of six phases, latched by each list at its reset,
 //    logged at each switch with the last phase's GPU time and fps, and a summary at the end.
 //  - Pipeline statistics ([experiment] mv12_gpu_profile_stats=1, off by default): one query a game direct list (VS
 //    invocations, primitives in and out of the clipper, PS invocations): the doubled draws' geometry against the
@@ -46,6 +46,7 @@ struct Extras {
 };
 Phase frame(const Extras& extras, uint64_t nowMs);
 Phase phase();
+void test_phase(int p);  // (the tests: the phase lists latch, profile on or off; -1: the profile's own)
 
 // (the tests) what was read so far.
 struct Counts {

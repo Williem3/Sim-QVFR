@@ -29,6 +29,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include "engine/d3d12_gpu_profile.h"
 #include "engine/d3d12_multiview.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/shader_dump.h"
@@ -42,6 +43,7 @@ using Microsoft::WRL::ComPtr;
 #pragma comment(lib, "d3dcompiler.lib")
 namespace mv = simqvfr::mv12;
 namespace dxil = simqvfr::dxil;
+namespace prof = simqvfr::mv12::prof;
 
 namespace {
 
@@ -4440,6 +4442,39 @@ RWByteAddressBuffer count : register(u1);
             offDirect.focus, offIndirect.focus, offDirect.eyes, offIndirect.eyes,
             ctrl ? "FAIL as it must" : "CHECK (the control passed: the check can't tell)");
         check(ctrl, "doubling control: without doubling the focus views stay empty, the eyes right");
+        // The GPU profile's P4 and P5 (each list latches its phase at reset): P4 draws the stereo ExecuteIndirect for
+        // the eyes only and still doubles the direct draw; P5 the other way round. The eyes stay right in both.
+        {
+            auto phase_run = [&](int phase, bool indirect) {
+                prof::test_phase(phase);
+                const uint64_t dd = mv::count(mv::kDoubledDraws), di = mv::count(mv::kDoubledIndirect);
+                draw(indirect);
+                prof::test_phase(-1);
+                const bool eyesOk = wrong_eyes() == 0;
+                return std::pair<uint64_t, bool>{
+                    (mv::count(mv::kDoubledDraws) - dd) + (mv::count(mv::kDoubledIndirect) - di), eyesOk};
+            };
+            const auto p4Ei = phase_run(prof::kP4, true), p4Draw = phase_run(prof::kP4, false);
+            const auto p5Ei = phase_run(prof::kP5, true), p5Draw = phase_run(prof::kP5, false);
+            const int phaseErrors = errors("GPU profile phases P4/P5");
+            const bool phasesOk = p4Ei.first == 0 && p4Draw.first == 1 && p5Ei.first == 1 && p5Draw.first == 0 &&
+                                  p4Ei.second && p4Draw.second && p5Ei.second && p5Draw.second && phaseErrors == 0;
+            std::printf(
+                "d3d12 multiview gate GP phases: P4 doubled ei=%llu draw=%llu, P5 doubled ei=%llu draw=%llu, eyes "
+                "right=%d/%d/%d/%d errors=%d -> %s\n",
+                static_cast<unsigned long long>(p4Ei.first), static_cast<unsigned long long>(p4Draw.first),
+                static_cast<unsigned long long>(p5Ei.first), static_cast<unsigned long long>(p5Draw.first), p4Ei.second,
+                p4Draw.second, p5Ei.second, p5Draw.second, phaseErrors,
+                phasesOk ? "PASS" : "CHECK (a phase doubled what it must leave to the eyes, or the reverse)");
+            check(phasesOk, "gpu profile P4: stereo ExecuteIndirects eyes only, P5: stereo direct draws eyes only");
+            // Control: P3 (no split) must double the ExecuteIndirect: P4's "eyes only" fails there.
+            const auto ctrlEi = phase_run(prof::kP3, true);
+            std::printf(
+                "d3d12 multiview gate GP phases control: P3's ExecuteIndirect doubled=%llu (eyes only: %d) -> %s\n",
+                static_cast<unsigned long long>(ctrlEi.first), ctrlEi.first == 0,
+                ctrlEi.first == 1 ? "FAIL as it must" : "CHECK (P3 left the ExecuteIndirect alone)");
+            check(ctrlEi.first == 1, "gpu profile control: without P4 the ExecuteIndirect is doubled");
+        }
         mv::frame_from(g, 1.0, 0);  // (the frame that drew them ends: the next one starts whole)
 
         // The arguments written by another list (this one never moves them: COMMON, read by promotion), and a compute

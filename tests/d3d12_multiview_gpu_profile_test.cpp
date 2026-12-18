@@ -1,5 +1,5 @@
 // Offline check of the D3D12 multi-view service's GPU profile (engine/d3d12_gpu_profile.h):
-//  - GP1, its pure parts: the A/B phase cycle (armed by the focus views, four phases a cycle, then as configured), a
+//  - GP1, its pure parts: the A/B phase cycle (armed by the focus views, six phases a cycle, then as configured), a
 //    timestamp pair's filters (stale, backwards, too long) and the phases' verdict. Control: a cycle never armed stays
 //    before its first phase.
 //  - GP2, on WARP (debug layer on): game-like direct lists timed whole with a piece of "our work" inside, frames
@@ -52,17 +52,17 @@ void gp1_logic() {
     std::vector<int> seen;
     bool settledOk = true, changesOk = true;
     int changes = 0;
-    for (uint64_t t = 0; t <= 12000; t += 100) {
+    for (uint64_t t = 0; t <= 16000; t += 100) {
         const prof::PhaseCycle::Step s = c.step(t, t >= 500);
         changes += s.changed ? 1 : 0;
-        if (s.changed && !s.done) seen.push_back(static_cast<int>(s.phase) + 4 * static_cast<int>(s.cycle));
+        if (s.changed && !s.done) seen.push_back(static_cast<int>(s.phase) + 6 * static_cast<int>(s.cycle));
         // armed at 500: the first phase at 1500, P1 at 2500, ...; settled from 200 ms into each
-        if (t >= 1500 && t < 9500) settledOk = settledOk && s.settled == ((t - 1500) % 1000 >= 200);
+        if (t >= 1500 && t < 13500) settledOk = settledOk && s.settled == ((t - 1500) % 1000 >= 200);
         if (t == 1400) changesOk = changesOk && s.index == -1;
-        if (t == 9500) changesOk = changesOk && s.done && s.changed;
-        if (t == 12000) changesOk = changesOk && s.done && !s.changed;
+        if (t == 13500) changesOk = changesOk && s.done && s.changed;
+        if (t == 16000) changesOk = changesOk && s.done && !s.changed;
     }
-    const bool order = seen == std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7};
+    const bool order = seen == std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
     prof::PhaseCycle never;
     never.startAfterMs = 0;
     int neverIndex = 0;
@@ -75,7 +75,7 @@ void gp1_logic() {
     const bool unwritten = !prof::pair_ms(0, 7000, tick, 0, 100, ms);
     const bool tooLong = !prof::pair_ms(1, 300001, tick, 0, 100, ms);
     prof::PhaseAgg p[prof::kPhases];
-    const double busy[prof::kPhases] = {18.0, 16.5, 13.0, 15.5};
+    const double busy[prof::kPhases] = {18.0, 16.5, 13.0, 15.5, 14.0, 14.5};
     for (uint32_t i = 0; i < prof::kPhases; ++i) {
         p[i].gpu.slots = 10;
         p[i].gpu.ms[prof::kGameLists] = busy[i] * 10 - (i == 0 ? 12.0 : 0.0);
@@ -85,17 +85,19 @@ void gp1_logic() {
     const prof::Verdict v = prof::verdict(p);
     const bool verdictOk = v.whole && close_to(v.aa, 1.5, 1e-9) && close_to(v.post, 1.0, 1e-9) &&
                            close_to(v.doubling, 2.5, 1e-9) && close_to(v.all, 5.0, 1e-9) &&
+                           close_to(v.eiDoubling, 1.5, 1e-9) && close_to(v.drawDoubling, 1.0, 1e-9) &&
                            close_to(p[0].fps(), 100.0, 1e-9);
     p[2].gpu.slots = 0;
     const prof::Verdict part = prof::verdict(p);
     const bool partOk = !part.whole && part.all == 0;
-    const bool pass = order && settledOk && changesOk && changes == 9 && goodPair && stale && backwards && unwritten &&
+    const bool pass = order && settledOk && changesOk && changes == 13 && goodPair && stale && backwards && unwritten &&
                       tooLong && verdictOk && partOk;
     std::printf(
         "d3d12_multiview_gpu_profile gate GP1: phases=%zu order=%d settled=%d changes=%d pair=%.3f filters=%d/%d/%d/%d "
-        "verdict=%.2f/%.2f/%.2f/%.2f partial=%d -> %s\n",
+        "verdict=%.2f/%.2f/%.2f/%.2f split=%.2f/%.2f partial=%d -> %s\n",
         seen.size(), order, settledOk, changes, goodMs, stale, backwards, unwritten, tooLong, v.aa, v.post, v.doubling,
-        v.all, partOk, pass ? "PASS" : "CHECK (the phase cycle, a pair's filters or the verdict)");
+        v.all, v.eiDoubling, v.drawDoubling, partOk,
+        pass ? "PASS" : "CHECK (the phase cycle, a pair's filters or the verdict)");
     check(pass, "gp1: the phase cycle, a timestamp pair's filters and the phases' verdict");
     std::printf("d3d12_multiview_gpu_profile gate GP1 control: cycle never armed: index=%d -> %s\n", neverIndex,
                 neverIndex == -1 ? "FAIL as it must" : "CHECK (a cycle started without the focus views)");
@@ -214,7 +216,7 @@ void gp2_warp() {
         check(false, "gp2: the profile starts on WARP");
         return;
     }
-    constexpr int kFrames = 100;  // 100 ms a frame on the test clock: 4 phases of 2 s = 80 frames, then as configured
+    constexpr int kFrames = 140;  // 100 ms a frame on the test clock: 6 phases of 2 s = 120 frames, then as configured
     ComPtr<ID3D12CommandAllocator> alloc[kFrames];
     ComPtr<ID3D12GraphicsCommandList> list[kFrames];
     std::vector<int> phases;
@@ -251,11 +253,11 @@ void gp2_warp() {
     }
     g.wait();
     const prof::Counts n = prof::counts();
-    // The phases in order (the frame's own phase: P0 from 0 s, P1 from 2 s, P2 from 4 s, P3 from 6 s, as configured
-    // from 8 s)
+    // The phases in order (the frame's own phase: P0 from 0 s, P1 from 2 s, ... P5 from 10 s, as configured from
+    // 12 s)
     bool order = true;
     for (int f = 0; f < kFrames; ++f) {
-        const int want = f < 80 ? f / 20 : 0;
+        const int want = f < 120 ? f / 20 : 0;
         order = order && phases[f] == want;
     }
     const int secondLines = log_count("ms a frame: GPU busy") - base[1];
@@ -267,8 +269,8 @@ void gp2_warp() {
     const bool read = n.slotsRead >= kFrames - 8 && n.pairsRead >= 2 * (kFrames - 8) &&
                       n.sectionN[prof::kPerEye] >= kFrames - 8 && n.sectionN[prof::kGameLists] >= kFrames - 8 &&
                       n.sectionMs[prof::kGameLists] > 0 && n.sectionMs[prof::kGameLists] >= n.sectionMs[prof::kPerEye];
-    const bool lines = startLines == 1 && secondLines >= 8 && phaseLines == 4 && summaryLines == 1 && statsLines >= 8 &&
-                       n.lines >= 8 && n.switches == 5 && n.summary;
+    const bool lines = startLines == 1 && secondLines >= 8 && phaseLines == 6 && summaryLines == 1 && statsLines >= 8 &&
+                       n.lines >= 8 && n.switches == 7 && n.summary;
     const bool pass = read && lines && order && n.statsRead > 0 && !errors && n.full == 0;
     std::printf(
         "d3d12_multiview_gpu_profile gate GP2: frames=%llu slots_read=%llu pairs=%llu game_lists_ms=%.3f "
@@ -280,7 +282,7 @@ void gp2_warp() {
         pass ? "PASS" : "CHECK (the pairs read, the lines, the phases' order or the debug layer)");
     check(read, "gp2: the timestamps resolve and are read a few frames late, by section");
     check(lines, "gp2: the start, per-second, phase and summary lines appear");
-    check(order, "gp2: the phase cycle advances P0, P1, P2, P3, then as configured");
+    check(order, "gp2: the phase cycle advances P0 to P5, then as configured");
     check(n.statsRead > 0 && statsLines >= 8, "gp2: the pipeline statistics are read and logged");
     check(!errors, "gp2: the debug layer reports no error");
     const bool lateStale = n.stale > staleBefore && n.sectionN[prof::kMaskProducer] == 0;

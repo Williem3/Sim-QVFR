@@ -5166,7 +5166,8 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     ListState& s = state_of(l);
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
-    if (twin && s.doubling) {  // one draw, four views: instance id' = 2 x the game's + focus
+    // (the GPU profile's P5: stereo direct draws for the eyes only, as P2 draws them)
+    if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // one draw, four views: 2 x id + focus
         focus_pass(l, s, twin);
         drawOriginal(l, v, 2 * i, sv, si);
         note_draw(s, false);
@@ -5192,7 +5193,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     ListState& s = state_of(l);
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
-    if (twin && s.doubling) {
+    if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // (P5: as drawHook)
         focus_pass(l, s, twin);
         drawIndexedOriginal(l, c, 2 * i, si, bv, sinst);
         note_draw(s, false);
@@ -5245,7 +5246,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
             UINT64 copyOffset = 0;
             if (why != kEiLefts) {
                 ei_left(s, why, true);
-            } else if (s.doubling) {
+            } else if (s.doubling && !prof::phase_ei_eyes_only(s.profPhase)) {  // (the GPU profile's P4: eyes only)
                 // (batched: joins the list's run, or opens one; -1: this one copied alone, as with batching off)
                 const int batched = opts.eiBatch ? arg_batch(l, s, plan, copy, copyOffset) : -1;
                 bool copied = batched == 1;

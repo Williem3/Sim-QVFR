@@ -33,6 +33,8 @@ enum Phase : uint8_t {
     kP1,  // focus AA off: no deferred list (the final pass's in-list redraw only)
     kP2,  // no focus views: no doubling, per-eye, post, slice copies (the eyes alone, as stock)
     kP3,  // doubling and per-eye on, post and final redraw off
+    kP4,  // as P3, stereo ExecuteIndirects drawn for the eyes only (their doubling's share: P3 - P4)
+    kP5,  // as P3, stereo direct draws drawn for the eyes only (their doubling's share: P3 - P5)
     kPhases
 };
 inline const char* phase_name(uint32_t p) {
@@ -45,6 +47,10 @@ inline const char* phase_name(uint32_t p) {
             return "P2 (no focus views: the eyes alone)";
         case kP3:
             return "P3 (doubling on, post and final redraw off)";
+        case kP4:
+            return "P4 (as P3, stereo ExecuteIndirects eyes only)";
+        case kP5:
+            return "P5 (as P3, stereo direct draws eyes only)";
         default:
             return "?";
     }
@@ -53,10 +59,16 @@ inline bool phase_no_deferred(uint32_t p) {
     return p != kP0;
 }
 inline bool phase_no_post(uint32_t p) {
-    return p == kP2 || p == kP3;
+    return p >= kP2;
 }
 inline bool phase_eyes_only(uint32_t p) {
     return p == kP2;
+}
+inline bool phase_ei_eyes_only(uint32_t p) {
+    return p == kP4;
+}
+inline bool phase_draws_eyes_only(uint32_t p) {
+    return p == kP5;
 }
 
 // The cycle: `startAfterMs` after the focus views are first on, `cycles` rounds of the four phases, `phaseMs` each; a
@@ -132,10 +144,11 @@ struct PhaseAgg {
 };
 
 // What each part of ours costs, from the phases (ms a frame of GPU busy time; 0 where a phase has no data):
-// focus AA = P0 - P1, post and final redraw = P1 - P3, doubling and per-eye = P3 - P2, all of ours = P0 - P2.
+// focus AA = P0 - P1, post and final redraw = P1 - P3, doubling and per-eye = P3 - P2, all of ours = P0 - P2;
+// of the doubling, the ExecuteIndirects' share = P3 - P4, the direct draws' = P3 - P5.
 struct Verdict {
     double busy[kPhases] = {};
-    double aa = 0, post = 0, doubling = 0, all = 0;
+    double aa = 0, post = 0, doubling = 0, all = 0, eiDoubling = 0, drawDoubling = 0;
     bool whole = false;  // every phase measured
 };
 inline Verdict verdict(const PhaseAgg (&p)[kPhases]) {
@@ -150,6 +163,8 @@ inline Verdict verdict(const PhaseAgg (&p)[kPhases]) {
     v.post = v.busy[kP1] - v.busy[kP3];
     v.doubling = v.busy[kP3] - v.busy[kP2];
     v.all = v.busy[kP0] - v.busy[kP2];
+    v.eiDoubling = v.busy[kP3] - v.busy[kP4];
+    v.drawDoubling = v.busy[kP3] - v.busy[kP5];
     return v;
 }
 
