@@ -21,6 +21,7 @@ namespace simqvfr::mv12::prof {
 
 struct Config {
     bool stats = false;
+    bool splitPhases = false;  // P4 and P5 in the cycle (mv12_gpu_profile_split_phases=1: they mix the eyes)
     uint32_t startAfterS = 60, phaseS = 20, cycles = 2, settleS = 3;
 };
 

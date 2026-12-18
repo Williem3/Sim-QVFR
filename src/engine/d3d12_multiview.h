@@ -131,6 +131,7 @@ struct Options {
     // and the game's lists, the A/B phases (each list latches one at its reset), pipeline statistics on request.
     bool gpuProfile = false;
     bool gpuProfileStats = false;
+    bool gpuProfileSplitPhases = false;  // (mv12_gpu_profile_split_phases=1: P4, P5 in the cycle)
     // Batched ExecuteIndirect argument copies ([experiment] ace_multiview_ei_batch, on unless 0): one dispatch of ours
     // copies the arguments of a run of doubled ExecuteIndirects (the same buffers, nothing written to them between);
     // off, one dispatch and its barriers before each (as before).
@@ -428,6 +429,7 @@ struct FocusCullCounts {
     uint64_t gameInstances = 0, ourInstances = 0;
     std::vector<uint32_t> gameCounts, ourCounts;  // each command's instanceCount, the last sample's
     uint64_t splitDraws = 0, splitIndirect = 0, splitCulled = 0, splitBlocked = 0, flagTwins = 0;
+    uint64_t dropped = 0, refollows = 0;  // copies not made into ours (they didn't fit), followed buffers replaced
 };
 FocusCullCounts focus_cull_counts(bool readNow = false);
 // Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room

@@ -4712,7 +4712,7 @@ RWStructuredBuffer<IndirectObjectDrawIndexed> outputCommands : register(u0);
                 r.device->CreateUnorderedAccessView(commands.Get(), nullptr, &uv, cpuAt(6));
             }
             // ACE's visibility list, one frame of it.
-            auto visibility = [&]() {
+            auto visibility = [&](bool advance = true) {  // (advance: the frame ends after it)
                 fill_templates();
                 r.allocator->Reset();
                 r.list->Reset(r.allocator.Get(), nullptr);
@@ -4771,7 +4771,7 @@ RWStructuredBuffer<IndirectObjectDrawIndexed> outputCommands : register(u0);
                 ID3D12CommandList* lists[] = {r.list.Get()};
                 r.queue->ExecuteCommandLists(1, lists);
                 r.wait();
-                mv::frame_from(g, 1.0, 0);
+                if (advance) mv::frame_from(g, 1.0, 0);
             };
             struct Seen {
                 mv::FocusCullCounts c;
@@ -4930,10 +4930,11 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
             };
             auto picture = [&](uint32_t mode, uint32_t proof, const mv::FocusCullTest& t, const char* what) {
                 mv::set_focus_cull(mode, proof, t);
-                visibility();
-                draws();
-                visibility();  // (a second frame: the first may still learn)
-                draws();
+                for (int frame = 0; frame < 2; ++frame) {  // (a second frame: the first may still learn)
+                    visibility(false);                     // (one frame: its culling, then its draws)
+                    draws();
+                    mv::frame_from(g, 1.0, 0);
+                }
                 return Picture{read_slice(r, colour.Get(), 0), read_slice(r, colour.Get(), 1), errors(what)};
             };
             auto differ = [](const std::vector<float>& a, const std::vector<float>& b) {
@@ -5033,6 +5034,114 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
             std::printf("d3d12 multiview gate FC1 control a mirrored barrier left out: debug errors=%d -> %s\n",
                         gap.errors, gap.errors > 0 ? "FAIL as it must" : "CHECK (the debug layer saw nothing)");
             check(gap.errors > 0, "focus cull control: one mirrored barrier left out is a debug layer error");
+            // A followed buffer let go by the game and replaced by a bigger one (a track load): ours holds the old one
+            // (its address can't come back as another buffer while we compare against it), a copy into the new one
+            // before its culling isn't made into ours, and the next frames follow the new one, the proof whole again.
+            {
+                run(1, plain, 1, "focus cull: before the replacement");
+                ID3D12Resource* oldRaw = countsBuf.Get();
+                oldRaw->AddRef();
+                const ULONG refs = oldRaw->Release();  // (the test's and ours)
+                countsBuf = buffer(def, 4096, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+                uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                uv.Buffer = {0, 8, 4, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+                r.device->CreateUnorderedAccessView(countsBuf.Get(), nullptr, &uv, cpuAt(2));
+                D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+                sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sv.Buffer = {0, 8, 4, D3D12_BUFFER_SRV_FLAG_NONE};
+                r.device->CreateShaderResourceView(countsBuf.Get(), &sv, cpuAt(4));
+                const uint64_t copies0 = mv::focus_cull_counts().copies;
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), nullptr);
+                D3D12_RESOURCE_BARRIER b{};
+                b.Transition = {countsBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
+                r.list->ResourceBarrier(1, &b);
+                r.list->CopyBufferRegion(countsBuf.Get(), 1024, templates.Get(), 0, 256);  // (past the old 256 B)
+                std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                r.list->ResourceBarrier(1, &b);
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+                const uint64_t copiesBig = mv::focus_cull_counts().copies - copies0;
+                const int bigErrors = errors("focus cull: a copy into the replacement");
+                const mv::FocusCullCounts before = mv::focus_cull_counts();
+                const Seen again = run(1, plain, 3, "focus cull: the replacement followed");
+                const bool replaced = refs >= 2 && copiesBig == 0 && bigErrors == 0 && again.errors == 0 &&
+                                      again.c.refollows > before.refollows && again.c.proofPass > before.proofPass &&
+                                      again.c.equal == again.c.commands && again.c.commands == 8 && !again.c.off;
+                std::printf(
+                    "d3d12 multiview gate FC4 replaced buffer: held refs=%lu, copy into the new one made into "
+                    "ours=%llu "
+                    "errors=%d; followed again (refollows %llu), identity equal=%u of %u, errors=%d -> %s\n",
+                    refs, static_cast<unsigned long long>(copiesBig), bigErrors,
+                    static_cast<unsigned long long>(again.c.refollows), again.c.equal, again.c.commands, again.errors,
+                    replaced ? "PASS" : "CHECK (the old buffer not held, a copy made, or the new one not followed)");
+                check(
+                    replaced,
+                    "focus cull: a followed buffer the game replaces is held until followed again; nothing of the new "
+                    "one is copied into ours before");
+            }
+            // A culling shader with a UAV beyond its three: refused (our dispatch would write the game's buffer).
+            {
+                std::string extra = kCullCs;
+                extra.replace(
+                    extra.find("RWStructuredBuffer<uint> stats : register(u2);"),
+                    std::strlen("RWStructuredBuffer<uint> stats : register(u2);"),
+                    "RWStructuredBuffer<uint> stats : register(u2);\nRWByteAddressBuffer debugOut : register(u3);");
+                extra.replace(extra.find("    InterlockedAdd(stats[statsSlot], 1);"),
+                              std::strlen("    InterlockedAdd(stats[statsSlot], 1);"),
+                              "    InterlockedAdd(stats[statsSlot], 1);\n    debugOut.Store(i * 4, 1);");
+                const auto ecs = dxil::compile_hlsl(extra, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+                const mv::cull::CullShape es = mv::cull::cull_shape(dxil::disassemble(ecs.data(), ecs.size()));
+                const bool refused = !ecs.empty() && !es.found && es.why.find("debugOut") != std::string::npos;
+                std::printf("d3d12 multiview gate FC4 extra UAV: found=%d why=\"%s\" -> %s\n", es.found, es.why.c_str(),
+                            refused ? "PASS" : "CHECK (a culling with another UAV taken)");
+                check(refused, "focus cull: a culling shader with a UAV beyond its three is refused");
+            }
+            // An enhanced barrier on a followed buffer: focus culling off (ours can't follow it). Control: the legacy
+            // barriers of a frame leave it on.
+            {
+                D3D12_FEATURE_DATA_D3D12_OPTIONS12 o12{};
+                ComPtr<ID3D12GraphicsCommandList7> l7;
+                const bool enhanced =
+                    SUCCEEDED(r.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o12, sizeof(o12))) &&
+                    o12.EnhancedBarriersSupported && SUCCEEDED(r.list.As(&l7));
+                const Seen legacy = run(1, plain, 1, "focus cull: legacy barriers");
+                if (!enhanced) {
+                    std::printf("d3d12 multiview gate FC4 enhanced barrier: not supported on this device -> SKIP\n");
+                } else {
+                    r.allocator->Reset();
+                    r.list->Reset(r.allocator.Get(), nullptr);
+                    D3D12_BUFFER_BARRIER bb{D3D12_BARRIER_SYNC_NONE,
+                                            D3D12_BARRIER_SYNC_NONE,
+                                            D3D12_BARRIER_ACCESS_NO_ACCESS,
+                                            D3D12_BARRIER_ACCESS_NO_ACCESS,
+                                            countsBuf.Get(),
+                                            0,
+                                            UINT64_MAX};
+                    D3D12_BARRIER_GROUP group{};
+                    group.Type = D3D12_BARRIER_TYPE_BUFFER;
+                    group.NumBarriers = 1;
+                    group.pBufferBarriers = &bb;
+                    l7->Barrier(1, &group);
+                    r.list->Close();
+                    ID3D12CommandList* lists[] = {r.list.Get()};
+                    r.queue->ExecuteCommandLists(1, lists);
+                    r.wait();
+                    errors("focus cull: an enhanced barrier");
+                    const bool off = mv::focus_cull_counts().off;
+                    std::printf("d3d12 multiview gate FC4 enhanced barrier: off=%d -> %s\n", off,
+                                off ? "PASS" : "CHECK (ours left to follow a barrier it can't)");
+                    check(off, "focus cull: an enhanced barrier on a followed buffer turns it off");
+                }
+                std::printf("d3d12 multiview gate FC4 enhanced barrier control: legacy barriers only, off=%d -> %s\n",
+                            legacy.c.off, !legacy.c.off ? "FAIL as it must" : "CHECK (off without one)");
+                check(!legacy.c.off, "focus cull control: legacy barriers leave it on");
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1100));  // (the per-second line)
             mv::frame_from(g, 1.0, 0);
             const bool secondLine = !log_last("d3d12 multiview: focus cull on: last second").empty();

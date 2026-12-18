@@ -282,7 +282,11 @@ pass and switches them in. What each side does:
   Each second: `focus cull split on: last second N stereo draws + M ExecuteIndirects split ...`. Lines:
   `focus cull: pipeline P is an
   instance culling (...)`, `... is the culling's finalize (...)`, `focus cull proof identity|focus: ... -> PASS|CHECK`,
-  each second `focus cull on: last second ...`, and `focus cull: OFF for the session (why)`. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
+  each second `focus cull on: last second ...`, and `focus cull: OFF for the session (why)`. The game's culling
+  buffers are held (a reference of the core's) while followed; a copy that doesn't fit the core's is dropped; a buffer
+  replaced more than 8 times, an enhanced barrier on one, a culling or finalize shader with a UAV beyond its named ones
+  (refused at its reflection), or a list drawing from the core's commands submitted before the list that culls them
+  turn it off. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
   into the room targets or none (the game's pipelines draw every eye): a depth prepass is never tested `EQUAL` by the
   other set. The mode is decided at each `xrEndFrame` for the lists reset from then on: on after 30 frames in a row in
   which every stereo draw could be doubled and no stereo twin was pending; off at once when one couldn't (a twin not
@@ -706,7 +710,10 @@ pass and switches them in. What each side does:
   `mv12_gpu_profile_phase_s`, 20; `mv12_gpu_profile_cycles`, 2): P0 as configured, P1 no focus AA, P2 no focus views
   (the eyes alone), P3 no post or final redraw, each latched by a list at its reset, logged as `gpu profile: phase
   <P> begins ...; <the last phase> measured ...` and closed by `gpu profile: summary over N cycle(s): ...` (the parts
-  as differences of the phases). The focus image goes away in P2 and P3. `mv12_gpu_profile_stats=1` adds one pipeline
+  as differences of the phases). The focus image goes away in P2 and P3. `mv12_gpu_profile_split_phases=1` (off by
+  default) adds P4 (as P3, stereo ExecuteIndirects for the eyes only) and P5 (as P3, stereo direct draws for the eyes
+  only): the doubling's share of each; they mix the game's pipelines and the twins for the eyes in one list, which all
+  or none otherwise never does. `mv12_gpu_profile_stats=1` adds one pipeline
   statistics query per game direct list (VS invocations, primitives into and out of the clipper, PS invocations).
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.

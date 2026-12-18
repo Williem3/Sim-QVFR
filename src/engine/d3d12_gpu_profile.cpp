@@ -275,8 +275,8 @@ void phase_log(const PhaseCycle::Step& s, int32_t was) {  // (under st.lock)
         const PhaseAgg& a = st.byIndex[was];
         char t[900];
         std::snprintf(t, sizeof(t), "%s, cycle %d, measured %.1f s: %.1f fps, ms a frame: %s",
-                      phase_name(static_cast<uint32_t>(was % kPhases)), was / kPhases + 1, a.ms / 1000.0, a.fps(),
-                      sections_text(a.gpu).c_str());
+                      phase_name(static_cast<uint32_t>(was % st.cycle.phases)), was / st.cycle.phases + 1,
+                      a.ms / 1000.0, a.fps(), sections_text(a.gpu).c_str());
         measured = t;
     }
     ++st.counts.switches;
@@ -291,7 +291,7 @@ void phase_log(const PhaseCycle::Step& s, int32_t was) {  // (under st.lock)
     // (the slots of its last phase still in flight are left out of the summary: a few frames of many)
     PhaseAgg p[kPhases];
     for (int32_t i = 0; i < total; ++i) {
-        PhaseAgg& a = p[i % kPhases];
+        PhaseAgg& a = p[i % st.cycle.phases];
         a.gpu.add(st.byIndex[i].gpu);
         a.frames += st.byIndex[i].frames;
         a.ms += st.byIndex[i].ms;
@@ -301,11 +301,12 @@ void phase_log(const PhaseCycle::Step& s, int32_t was) {  // (under st.lock)
         "d3d12 multiview: gpu profile: summary over %u cycle(s): GPU busy ms a frame P0 %.2f (%.1f fps), P1 %.2f "
         "(%.1f fps), P2 %.2f (%.1f fps), P3 %.2f (%.1f fps); focus AA (P0-P1) %.2f, post and final redraw (P1-P3) "
         "%.2f, doubling and per-eye (P3-P2) %.2f, all of ours (P0-P2) %.2f ms; P4 %.2f (%.1f fps), P5 %.2f "
-        "(%.1f fps): of the doubling, stereo ExecuteIndirects (P3-P4) %.2f, stereo direct draws (P3-P5) %.2f ms%s",
+        "(%.1f fps): of the doubling, stereo ExecuteIndirects (P3-P4) %.2f, stereo direct draws (P3-P5) %.2f ms%s%s",
         st.cfg.cycles, v.busy[kP0], p[kP0].fps(), v.busy[kP1], p[kP1].fps(), v.busy[kP2], p[kP2].fps(), v.busy[kP3],
         p[kP3].fps(), v.aa, v.post, v.doubling, v.all, v.busy[kP4], p[kP4].fps(), v.busy[kP5], p[kP5].fps(),
-        v.eiDoubling, v.drawDoubling, v.whole ? "" : " (a phase without GPU data: its differences left at 0)");
-    for (uint32_t k = 0; k < kPhases; ++k)
+        v.eiDoubling, v.drawDoubling, v.whole ? "" : " (a phase without GPU data: its differences left at 0)",
+        v.split ? "" : " (P4, P5 not run: mv12_gpu_profile_split_phases=0)");
+    for (uint32_t k = 0; k < st.cycle.phases; ++k)
         logf("d3d12 multiview: gpu profile: summary %s: %.1f s, %.1f fps, ms a frame: %s", phase_name(k),
              p[k].ms / 1000.0, p[k].fps(), sections_text(p[k].gpu).c_str());
     st.counts.summary = true;
@@ -381,7 +382,8 @@ bool start(ID3D12Device* d, ID3D12CommandQueue* q, const Config& config) {
     st.cycle.phaseMs = uint64_t(std::max<uint32_t>(config.phaseS, 2)) * 1000;
     st.cycle.settleMs = std::min<uint64_t>(uint64_t(config.settleS) * 1000, st.cycle.phaseMs / 2);
     st.cycle.cycles = st.cfg.cycles;
-    st.byIndex.assign(st.cfg.cycles * kPhases, PhaseAgg{});
+    st.cycle.phases = config.splitPhases ? kPhases : kBasePhases;  // (P4, P5 only on request: they mix the eyes)
+    st.byIndex.assign(st.cfg.cycles * st.cycle.phases, PhaseAgg{});
     for (uint32_t s = 0; s < kSlots; ++s) {
         st.allocValue[s] = s == 0 ? st.fenceNext : 0;  // (the start's list used slot 0's allocator)
         st.resolvedValue[s] = st.prevMarker[s] = 0;
@@ -408,10 +410,10 @@ bool start(ID3D12Device* d, ID3D12CommandQueue* q, const Config& config) {
     logf(
         "d3d12 multiview: gpu profile: on (mv12_gpu_profile=1): timestamps around our work and each game direct list "
         "(%u frames of %u queries, resolved %u frames late on the session's queue, read %u frames late when our fence "
-        "passed: never a wait), %.3f MHz; pipeline statistics %s; A/B phases: %u cycle(s) of P0-P5, %u s each (the "
+        "passed: never a wait), %.3f MHz; pipeline statistics %s; A/B phases: %u cycle(s) of P0-P%u, %u s each (the "
         "first %llu s not measured), from %u s after the focus views are on",
         kSlots, kPerSlot, kResolveLag, kReadLag, static_cast<double>(hz) / 1e6,
-        one_of(st.st != nullptr, "on (mv12_gpu_profile_stats=1)", "off"), st.cfg.cycles,
+        one_of(st.st != nullptr, "on (mv12_gpu_profile_stats=1)", "off"), st.cfg.cycles, st.cycle.phases - 1,
         static_cast<unsigned>(st.cycle.phaseMs / 1000), static_cast<unsigned long long>(st.cycle.settleMs / 1000),
         config.startAfterS);
     return true;

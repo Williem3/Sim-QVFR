@@ -33,10 +33,13 @@ enum Phase : uint8_t {
     kP1,  // focus AA off: no deferred list (the final pass's in-list redraw only)
     kP2,  // no focus views: no doubling, per-eye, post, slice copies (the eyes alone, as stock)
     kP3,  // doubling and per-eye on, post and final redraw off
+    // Opt-in (mv12_gpu_profile_split_phases=1): each mixes the game's pipelines and the twins for the eyes in one list,
+    // which all or none otherwise never does (an EQUAL depth test across the two sets may fail in them).
     kP4,  // as P3, stereo ExecuteIndirects drawn for the eyes only (their doubling's share: P3 - P4)
     kP5,  // as P3, stereo direct draws drawn for the eyes only (their doubling's share: P3 - P5)
     kPhases
 };
+inline constexpr uint32_t kBasePhases = 4;  // P0-P3: the cycle without the split phases
 inline const char* phase_name(uint32_t p) {
     switch (p) {
         case kP0:
@@ -78,7 +81,8 @@ struct PhaseCycle {
     uint32_t cycles = 2;
     uint64_t begin = 0;  // when phase 0 of cycle 0 begins (once armed)
     bool armed = false;
-    int32_t index = -1;  // the phase slot now (-1: before; cycles x kPhases: done)
+    uint32_t phases = kBasePhases;  // phases a cycle: kBasePhases, or kPhases with the split phases
+    int32_t index = -1;             // the phase slot now (-1: before; cycles x phases: done)
     struct Step {
         bool changed = false;  // a new phase slot began at this step
         bool done = false;     // the cycle has ended (at this step or before)
@@ -93,18 +97,18 @@ struct PhaseCycle {
         uint64_t into = 0;
         if (armed && nowMs >= begin && phaseMs) {
             const uint64_t k = (nowMs - begin) / phaseMs;
-            const uint64_t last = static_cast<uint64_t>(cycles) * kPhases;
+            const uint64_t last = static_cast<uint64_t>(cycles) * phases;
             now = static_cast<int32_t>(std::min<uint64_t>(k, last));
             into = (nowMs - begin) % phaseMs;
         }
         s.changed = now != index;
         index = now;
         s.index = now;
-        const int32_t total = static_cast<int32_t>(cycles * kPhases);
+        const int32_t total = static_cast<int32_t>(cycles * phases);
         s.done = now >= total;
         if (now >= 0 && now < total) {
-            s.phase = static_cast<uint32_t>(now % kPhases);
-            s.cycle = static_cast<uint32_t>(now / kPhases);
+            s.phase = static_cast<uint32_t>(now % phases);
+            s.cycle = static_cast<uint32_t>(now / phases);
             s.settled = into >= settleMs;
         }
         return s;
@@ -149,12 +153,14 @@ struct PhaseAgg {
 struct Verdict {
     double busy[kPhases] = {};
     double aa = 0, post = 0, doubling = 0, all = 0, eiDoubling = 0, drawDoubling = 0;
-    bool whole = false;  // every phase measured
+    bool whole = false;  // every phase of P0-P3 measured
+    bool split = false;  // ... and P4, P5 (the split phases)
 };
 inline Verdict verdict(const PhaseAgg (&p)[kPhases]) {
     Verdict v;
     v.whole = true;
-    for (uint32_t i = 0; i < kPhases; ++i) {
+    for (uint32_t i = 0; i < kPhases; ++i) v.busy[i] = p[i].gpu.busy();
+    for (uint32_t i = 0; i < kBasePhases; ++i) {
         v.busy[i] = p[i].gpu.busy();
         v.whole = v.whole && p[i].gpu.slots > 0;
     }
@@ -163,6 +169,8 @@ inline Verdict verdict(const PhaseAgg (&p)[kPhases]) {
     v.post = v.busy[kP1] - v.busy[kP3];
     v.doubling = v.busy[kP3] - v.busy[kP2];
     v.all = v.busy[kP0] - v.busy[kP2];
+    v.split = p[kP4].gpu.slots > 0 && p[kP5].gpu.slots > 0;
+    if (!v.split) return v;
     v.eiDoubling = v.busy[kP3] - v.busy[kP4];
     v.drawDoubling = v.busy[kP3] - v.busy[kP5];
     return v;

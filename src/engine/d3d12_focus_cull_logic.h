@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -103,6 +104,37 @@ inline Bind binding(const std::string& ir, const std::string& name, std::string*
     }
     return b;
 }
+// The names of every UAV in the "Resource Bindings" table.
+inline std::vector<std::string> uav_names(const std::string& ir) {
+    std::vector<std::string> out;
+    const size_t table = ir.find("; Resource Bindings:");
+    if (table == std::string::npos) return out;
+    for (size_t line = ir.find('\n', table); line != std::string::npos && line + 1 < ir.size();
+         line = ir.find('\n', line + 1)) {
+        if (ir[line + 1] != ';') break;
+        const size_t eol = ir.find('\n', line + 1);
+        std::string row = ir.substr(line + 2, (eol == std::string::npos ? ir.size() : eol) - line - 2);
+        std::vector<std::string> t;
+        for (size_t p = 0; p < row.size();) {
+            while (p < row.size() && (row[p] == ' ' || row[p] == '\r')) ++p;
+            size_t q = p;
+            while (q < row.size() && row[q] != ' ' && row[q] != '\r') ++q;
+            if (q > p) t.push_back(row.substr(p, q - p));
+            p = q;
+        }
+        if (t.size() >= 7 && t[1] == "UAV") out.push_back(t[0]);
+    }
+    return out;
+}
+// The first UAV not among `known` (empty: none).
+inline std::string other_uav(const std::string& ir, std::initializer_list<const char*> known) {
+    for (const std::string& n : uav_names(ir)) {
+        bool listed = false;
+        for (const char* k : known) listed = listed || n == k;
+        if (!listed) return n;
+    }
+    return {};
+}
 }  // namespace detail
 
 // A compute shader's disassembly: ACE-style instance culling, or not (why).
@@ -129,6 +161,10 @@ inline CullShape cull_shape(const std::string& ir) {
     c.stats = detail::binding(ir, "stats");
     if (!c.instances.uav || !c.counts.uav || !c.stats.uav)
         return c.why = "no UAV instanceOutputs, perActorLodInstanceCount or stats", c;
+    // (any other UAV: a write our dispatch would make into the game's buffer)
+    if (const std::string o = detail::other_uav(ir, {"instanceOutputs", "perActorLodInstanceCount", "stats"});
+        !o.empty())
+        return c.why = "a UAV beyond instanceOutputs, perActorLodInstanceCount and stats: " + o, c;
     c.hiZ = detail::binding(ir, "hiZTexture").found;
     c.found = true;
     return c;
@@ -141,6 +177,8 @@ inline FinalizeShape finalize_shape(const std::string& ir) {
     f.commands = detail::binding(ir, "outputCommands");
     if (!f.counts.found || f.counts.uav || !f.commands.uav)
         return f.why = "no SRV perActorLodInstanceCount and UAV outputCommands", f;
+    if (const std::string o = detail::other_uav(ir, {"outputCommands"}); !o.empty())
+        return f.why = "a UAV beyond outputCommands: " + o, f;
     const std::string b = detail::block(ir, "; Resource bind info for outputCommands");
     f.instanceCount = detail::field(b, "instanceCount");
     f.stride = detail::size_of(b);

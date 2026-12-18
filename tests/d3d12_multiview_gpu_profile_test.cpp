@@ -49,6 +49,7 @@ int log_count(const char* needle) {
 void gp1_logic() {
     prof::PhaseCycle c;
     c.startAfterMs = 1000, c.phaseMs = 1000, c.settleMs = 200, c.cycles = 2;
+    c.phases = prof::kPhases;  // (the split phases on: six a cycle)
     std::vector<int> seen;
     bool settledOk = true, changesOk = true;
     int changes = 0;
@@ -63,6 +64,15 @@ void gp1_logic() {
         if (t == 16000) changesOk = changesOk && s.done && !s.changed;
     }
     const bool order = seen == std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    // The default cycle (mv12_gpu_profile_split_phases=0): P0-P3 only, never P4 or P5.
+    prof::PhaseCycle base;
+    base.startAfterMs = 0, base.phaseMs = 1000, base.settleMs = 0, base.cycles = 2;
+    std::vector<int> baseSeen;
+    for (uint64_t t = 0; t <= 9000; t += 100) {
+        const prof::PhaseCycle::Step s = base.step(t, true);
+        if (s.changed && !s.done) baseSeen.push_back(static_cast<int>(s.phase) + 4 * static_cast<int>(s.cycle));
+    }
+    const bool baseOrder = baseSeen == std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7};
     prof::PhaseCycle never;
     never.startAfterMs = 0;
     int neverIndex = 0;
@@ -87,16 +97,20 @@ void gp1_logic() {
                            close_to(v.doubling, 2.5, 1e-9) && close_to(v.all, 5.0, 1e-9) &&
                            close_to(v.eiDoubling, 1.5, 1e-9) && close_to(v.drawDoubling, 1.0, 1e-9) &&
                            close_to(p[0].fps(), 100.0, 1e-9);
+    p[4].gpu.slots = 0;  // (the split phases not run: the rest stands, their split left at 0)
+    const prof::Verdict noSplit = prof::verdict(p);
+    const bool noSplitOk = noSplit.whole && !noSplit.split && close_to(noSplit.doubling, 2.5, 1e-9) &&
+                           noSplit.eiDoubling == 0 && noSplit.drawDoubling == 0;
     p[2].gpu.slots = 0;
     const prof::Verdict part = prof::verdict(p);
     const bool partOk = !part.whole && part.all == 0;
-    const bool pass = order && settledOk && changesOk && changes == 13 && goodPair && stale && backwards && unwritten &&
-                      tooLong && verdictOk && partOk;
+    const bool pass = order && baseOrder && noSplitOk && settledOk && changesOk && changes == 13 && goodPair && stale &&
+                      backwards && unwritten && tooLong && verdictOk && partOk;
     std::printf(
         "d3d12_multiview_gpu_profile gate GP1: phases=%zu order=%d settled=%d changes=%d pair=%.3f filters=%d/%d/%d/%d "
-        "verdict=%.2f/%.2f/%.2f/%.2f split=%.2f/%.2f partial=%d -> %s\n",
+        "verdict=%.2f/%.2f/%.2f/%.2f split=%.2f/%.2f no_split=%d base_order=%d partial=%d -> %s\n",
         seen.size(), order, settledOk, changes, goodMs, stale, backwards, unwritten, tooLong, v.aa, v.post, v.doubling,
-        v.all, v.eiDoubling, v.drawDoubling, partOk,
+        v.all, v.eiDoubling, v.drawDoubling, noSplitOk, baseOrder, partOk,
         pass ? "PASS" : "CHECK (the phase cycle, a pair's filters or the verdict)");
     check(pass, "gp1: the phase cycle, a timestamp pair's filters and the phases' verdict");
     std::printf("d3d12_multiview_gpu_profile gate GP1 control: cycle never armed: index=%d -> %s\n", neverIndex,
@@ -211,6 +225,7 @@ void gp2_warp() {
 
     prof::Config c;
     c.stats = true;
+    c.splitPhases = true;  // (all six phases: the order checked below)
     c.startAfterS = 0, c.phaseS = 2, c.cycles = 1, c.settleS = 0;
     if (!prof::start(g.device.Get(), g.queue.Get(), c)) {
         check(false, "gp2: the profile starts on WARP");
