@@ -685,13 +685,13 @@ int player_tests() {
         up::frame_ended();
         const double dRefused = pic_differ(refused, plain), dOff = pic_differ(off, plain),
                      dSmall = pic_differ(shrunk, plain);
-        constexpr double kBound = 0.5;  // (the same still frame, nothing jittered or upscaled: the same picture)
+        constexpr double kBound = 0.25;  // (the same still frame, nothing jittered or upscaled: the same picture)
         const std::string full = line_in(refusedLog, "ac upscale: focus views at their full size (session "),
                           fullOff = line_in(offLog, "ac upscale: focus views at their full size (session ");
         std::printf("    %s\n    %s\n", full.c_str(), fullOff.c_str());
         std::snprintf(what, sizeof(what),
                       "ac_player_warp gate focus-full: the focus picture (%dx%d) against plain QVFR's at 50%%: after a "
-                      "refusal %.3f, after the switch off live %.3f (bound %.1f; drawn at 50%% before: %zu and %zu "
+                      "refusal %.3f, after the switch off live %.3f (bound %.2f; drawn at 50%% before: %zu and %zu "
                       "focus evaluations) -> %s",
                       plain.w, plain.h, dRefused, dOff, kBound, smallBefore, smallOn,
                       dRefused < kBound && dOff < kBound && smallBefore > 0 && smallOn > 0 ? "PASS" : "CHECK");
