@@ -351,6 +351,7 @@ struct MaskInfo {
     std::vector<dxil::MaskRead> reads;
     bool producer = false;
     std::vector<uint32_t> mapped, unmapped;
+    int readsPos = -1;  // (a producer) its pixel shader reads SV_Position.xy: 1, 0, or -1 not known
 };
 struct Twin {
     std::atomic<ID3D12PipelineState*> pso{nullptr};  // ours (one reference)
@@ -2265,6 +2266,10 @@ void make_twin_now(Job& job) {
         m->producer = s.producer;
         m->mapped = s.producerMapped;
         m->unmapped = s.producerUnmapped;
+        if (s.producer) {  // (whether it can be drawn at another scale than the atlas's: see mask_plain_producer)
+            const std::string ir = dxil::disassemble(job.ps.data(), job.ps.size());
+            m->readsPos = ir.empty() ? -1 : dxil::producer_shape(ir).readsPosition ? 1 : 0;
+        }
         masks_register(job, *m);
         job.twin->masks = std::move(m);
     }
@@ -3052,8 +3057,16 @@ struct ListState {
     uint32_t maskHeapAt = UINT32_MAX, maskHeapStep = 0;
     ID3D12PipelineState* maskFor = nullptr;
     std::shared_ptr<const MaskInfo> maskInfo;
-    uint64_t maskCopyFrame = 0, maskCopied = 0;  // (... and the slots tried in it)
-    ID3D12RootSignature* maskCopyRoot = nullptr;  // (... with this root signature)
+    uint64_t maskCopyFrame = 0;
+    // ... the (slot, buffer) pairs it took or tried (a draw reading only those costs nothing more: one register in
+    // another buffer, as another pipeline reads it, is copied again), and the bound root signature's shape
+    struct MaskKnown {
+        int slot;
+        D3D12_GPU_VIRTUAL_ADDRESS va;
+    } maskKnown[32];
+    uint32_t maskKnownN = 0;
+    ID3D12RootSignature* maskShapeRoot = nullptr;
+    std::shared_ptr<const RootShape> maskShape;
     // ... the one render target bound when it isn't a room (a mask drawn at its own scale of the atlas), its view, and
     // whether a depth target was bound with it.
     PlainRtv maskRt{};
@@ -7881,20 +7894,31 @@ void mask_capture(List* l, ListState& s, const MaskInfo& m) {
     const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
     if (s.maskCopyFrame != f) {
         s.maskCopyFrame = f;
-        s.maskCopied = 0;
-        s.maskCopyRoot = nullptr;
+        s.maskKnownN = 0;
     }
-    uint64_t wanted = 0;  // (each slot tried once a frame in this list and root signature: a draw reading only those
-                          // costs nothing more; another root signature may read the register from another buffer)
-    for (const dxil::MaskRead& r : m.reads) wanted |= 1ull << r.slot;
-    if (!(wanted & ~s.maskCopied) && s.maskCopyRoot == s.gfxRoot) return;
-    if (s.maskCopyRoot != s.gfxRoot) s.maskCopied = 0;
-    s.maskCopyRoot = s.gfxRoot;
-    s.maskCopied |= wanted;
-    const int64_t t0 = ticks();
-    const std::shared_ptr<const RootShape> shape = shape_of(s.gfxRoot);
+    if (s.maskShapeRoot != s.gfxRoot) {  // (looked up once per root signature bound)
+        s.maskShapeRoot = s.gfxRoot;
+        s.maskShape = shape_of(s.gfxRoot);
+    }
+    const std::shared_ptr<const RootShape> shape = s.maskShape;
     const UINT step = viewStep.load(std::memory_order_relaxed);
     if (!shape || !step) return;
+    auto bufferOf = [&](const dxil::MaskRead& r) {  // (the root CBV the index is read from, at this draw)
+        for (size_t i = 0; i < shape->params.size() && i < 64; ++i) {
+            const TableShape& t = shape->params[i];
+            if (t.rootCbv && t.cbvReg == r.cbReg && t.cbvSpace == r.cbSpace) return s.gfxCbv[i];
+        }
+        return D3D12_GPU_VIRTUAL_ADDRESS{0};
+    };
+    auto known = [&](int slot, D3D12_GPU_VIRTUAL_ADDRESS va) {
+        for (uint32_t i = 0; i < s.maskKnownN; ++i)
+            if (s.maskKnown[i].slot == slot && s.maskKnown[i].va == va) return true;
+        return false;
+    };
+    bool all = true;  // (every (slot, buffer) it reads taken or tried in this list this frame: nothing to do)
+    for (const dxil::MaskRead& r : m.reads) all = all && known(r.slot, bufferOf(r));
+    if (all) return;
+    const int64_t t0 = ticks();
     struct Want {
         int slot = 0;
         uint32_t code = 0;
@@ -7913,7 +7937,10 @@ void mask_capture(List* l, ListState& s, const MaskInfo& m) {
                 key.copiedFrame = f;
                 key.copiedN = 0;
             }
-            if (key.copiedN == std::size(key.copiedFrom)) continue;
+            if (key.copiedN == std::size(key.copiedFrom)) {  // (enough buffers this frame: the rest wait)
+                if (s.maskKnownN < std::size(s.maskKnown)) s.maskKnown[s.maskKnownN++] = {r.slot, bufferOf(r)};
+                continue;
+            }
             D3D12_GPU_VIRTUAL_ADDRESS at = 0;
             int table = -1;
             UINT desc = 0;
@@ -7930,18 +7957,25 @@ void mask_capture(List* l, ListState& s, const MaskInfo& m) {
             std::shared_ptr<HeapRec> heap;
             if (!why && !(heap = heap_at_gpu(s.gfxTables[table] + UINT64{desc} * step, base)))
                 why = "its bindless table isn't in a heap we follow";
+            auto note = [&] {
+                if (!known(r.slot, at) && s.maskKnownN < std::size(s.maskKnown))
+                    s.maskKnown[s.maskKnownN++] = {r.slot, at};
+            };
             if (why) {
                 if (say(kSayMaskCopy, 8))
                     logf(
                         "d3d12 multiview: screen masks: the index at register %d.%s (slot %d) not copied at a draw: %s",
                         r.reg, mask_comp(r.comp), r.slot, why);
+                note();
                 continue;
             }
-            // (a buffer copied from this frame already: its value is known; one buffer a copy: another draw takes
-            // the rest)
-            if (std::find(key.copiedFrom, key.copiedFrom + key.copiedN, at) != key.copiedFrom + key.copiedN ||
-                (va && at != va))
+            // (a buffer copied from this frame already, by any list: its value is known)
+            if (std::find(key.copiedFrom, key.copiedFrom + key.copiedN, at) != key.copiedFrom + key.copiedN) {
+                note();
                 continue;
+            }
+            if (va && at != va) continue;  // (one buffer a copy: the next draw takes the rest)
+            note();
             va = at;
             want[n++] = {r.slot, static_cast<uint32_t>(r.reg * 4 + r.comp), heap, base};
             key.copied = f;
@@ -8137,16 +8171,22 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
     for (uint32_t j = 0; j < sw.n; ++j) gfxTableOriginal(l, sw.param[j], {sw.gpu[j]});
     return true;
 }
-// A producer's redraw refused: its rooms' slice 1 is stale, so no slot is resolved for the rest of this frame (the draws
-// recorded after it read the eye masks) nor from the next tables on until it is drawn again.
+// A producer's redraw refused: its targets' focus versions are stale. Only when one of them is a texture a resolved
+// slot names are the masks suspended for the rest of this frame (the draws recorded after it read the eye masks) and
+// until it is drawn again; a producer whose target no slot names (another pass of the same shape) changes nothing.
 void mask_refused(ListState& s) {
     maskProducerRefused.fetch_add(1, std::memory_order_relaxed);
-    maskSuspend.store(frames.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    ID3D12Resource* targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2] = {};
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < s.targetRoomsN && n < std::size(targets); ++i) targets[n++] = s.targetRooms[i];
+    if (s.maskRt.resource && !s.roomTargets && n < std::size(targets)) targets[n++] = s.maskRt.resource;
+    bool named = false;
     std::lock_guard<std::mutex> lock(maskLock);
-    for (uint32_t i = 0; i < s.targetRoomsN; ++i)
-        if (const auto it = maskProduced.find(s.targetRooms[i]); it != maskProduced.end()) it->second.frame = 0;
-    if (s.maskRt.resource && !s.roomTargets)
-        if (const auto it = maskProduced.find(s.maskRt.resource); it != maskProduced.end()) it->second.frame = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (const auto it = maskProduced.find(targets[i]); it != maskProduced.end()) it->second.frame = 0;
+        for (const auto& [slot, k] : maskKeys) named = named || (k.resolved && k.named == targets[i]);
+    }
+    if (named) maskSuspend.store(frames.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 void mask_producer_end(List* l, ListState& s, const MaskSwaps& sw) {
     for (uint32_t j = 0; j < sw.n; ++j) gfxTableOriginal(l, sw.param[j], {s.gfxTables[sw.param[j]]});
@@ -8173,19 +8213,32 @@ void mask_producer_end(List* l, ListState& s, const MaskSwaps& sw) {
 // name ours in place of the game's mask; every other draw keeps the game's.
 struct MaskOurs {
     ComPtr<ID3D12Resource> tex;
+    // (its own RTV heap, written once when the texture is made, never again: a list recording elsewhere may be
+    // binding it; buried with it)
     ComPtr<ID3D12DescriptorHeap> rtvHeap;
     D3D12_RESOURCE_DESC made{};
-    DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;  // the RTV's format as last written
+    DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;  // the RTV's format
+    uint64_t bytes = 0;                      // (the memory guard's count of ours, taken back when buried)
 };
 std::mutex maskOursLock;
 std::unordered_map<ID3D12Resource*, MaskOurs> maskOurs;  // by the game's mask texture (maskOursLock)
+std::vector<std::pair<uint64_t, ComPtr<ID3D12DescriptorHeap>>> maskHeapGrave;  // (maskOursLock) released then
+std::unordered_set<ID3D12Resource*> maskNamed;  // textures a read index named lately (maskLock): the masks in use
 constexpr D3D12_RESOURCE_STATES kMaskOursRest =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-// Our texture for the game's mask `t` (made again when the atlas or its format changes; the old one buried), its RTV
-// of both slices in the game's view format. False with why.
-bool mask_ours_for(const Geometry& g, const PlainRtv& t, ID3D12Resource*& tex, D3D12_CPU_DESCRIPTOR_HANDLE& rtv,
-                   const char*& why) {
+void mask_ours_bury(MaskOurs& m) {  // (maskOursLock)
+    if (m.bytes) vramMade[kVramMask].fetch_sub(m.bytes, std::memory_order_relaxed);
+    m.bytes = 0;
+    bury(std::move(m.tex));  // (lists recorded lately may still draw into it or read it)
+    if (m.rtvHeap) maskHeapGrave.emplace_back(frames.load() + kGraveFrames, std::move(m.rtvHeap));
+}
+
+// Our texture for the game's mask `t`: the atlas's size, two slices (the per-eye twin writes slice 1), the game's
+// format; made again with its own RTV heap when the atlas, the format or the view format changes (the old pair
+// buried). The caller holds both while it records. False with why.
+bool mask_ours_for(const Geometry& g, const PlainRtv& t, ComPtr<ID3D12Resource>& tex,
+                   ComPtr<ID3D12DescriptorHeap>& heap, const char*& why) {
     if (!device) return why = "no device yet", false;
     const D3D12_RESOURCE_DESC gd = t.resource->GetDesc();
     const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -8200,24 +8253,34 @@ bool mask_ours_for(const Geometry& g, const PlainRtv& t, ID3D12Resource*& tex, D
                                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
     std::lock_guard<std::mutex> lock(maskOursLock);
     MaskOurs& m = maskOurs[t.resource];
-    if (!m.tex || m.made.Width != d.Width || m.made.Height != d.Height || m.made.Format != d.Format) {
+    if (!m.tex || m.made.Width != d.Width || m.made.Height != d.Height || m.made.Format != d.Format ||
+        m.view != t.format) {
         Own own;
-        if (!m.rtvHeap) {
-            const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
-            if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m.rtvHeap))))
-                return why = "our RTV heap for it not made", false;
-        }
-        if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramMask))
+        ComPtr<ID3D12DescriptorHeap> rh;
+        const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+        if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rh))))
+            return why = "our RTV heap for it not made", false;
+        const uint64_t bytes = alloc_bytes(device.Get(), d);
+        if (!vram_room_for(device.Get(), bytes, kVramMask))
             return why = "our texture for it left out (the video memory guard)", false;
         const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
         ComPtr<ID3D12Resource> made;
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kMaskOursRest, nullptr,
-                                                   IID_PPV_ARGS(&made))))
+                                                   IID_PPV_ARGS(&made)))) {
+            vramMade[kVramMask].fetch_sub(bytes, std::memory_order_relaxed);
             return why = "our texture for it not made (CreateCommittedResource failed)", false;
-        bury(std::move(m.tex));  // (lists recorded before may still draw into or read it)
+        }
+        D3D12_RENDER_TARGET_VIEW_DESC v{};
+        v.Format = t.format;
+        v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+        v.Texture2DArray = {0, 0, 2, 0};
+        rtvOriginal(device.Get(), made.Get(), &v, rh->GetCPUDescriptorHandleForHeapStart());
+        mask_ours_bury(m);
         m.tex = made;
+        m.rtvHeap = rh;
         m.made = d;
-        m.view = DXGI_FORMAT_UNKNOWN;
+        m.view = t.format;
+        m.bytes = bytes;
         if (say(kSayMaskOurs, 16))
             logf(
                 "d3d12 multiview: screen masks: the game's mask %p %llux%u fmt %d isn't a room (%.3f x %.3f of the "
@@ -8226,16 +8289,8 @@ bool mask_ours_for(const Geometry& g, const PlainRtv& t, ID3D12Resource*& tex, D
                 t.w / (2.0 * g.eyeW), static_cast<double>(t.h) / g.eyeH, static_cast<void*>(made.Get()),
                 static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format));
     }
-    if (m.view != t.format) {  // (an RTV is read when it's bound: rewriting it leaves recorded lists be)
-        D3D12_RENDER_TARGET_VIEW_DESC v{};
-        v.Format = t.format;
-        v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-        v.Texture2DArray = {0, 0, 2, 0};
-        rtvOriginal(device.Get(), m.tex.Get(), &v, m.rtvHeap->GetCPUDescriptorHandleForHeapStart());
-        m.view = t.format;
-    }
-    tex = m.tex.Get();
-    rtv = m.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    tex = m.tex;
+    heap = m.rtvHeap;
     return true;
 }
 
@@ -8252,9 +8307,10 @@ void mask_plain_said(ListState& s, const char* why) {
 }
 
 // post_after: a full-screen draw over one eye of a target that isn't a room but holds both eyes at some scale of the
-// atlas. A mask producer's per-eye twin (queued at first sight) then draws that eye's focus view into our texture for
-// the mask, with the producer's room reads remade from slice 1; the game's target, pipeline, tables, viewports,
-// scissors and constants put back. False: not one (or refused: the log says why), the game's draw alone.
+// atlas, once a read index has named that target (a mask in use: nothing is queued or drawn for any other pass). A
+// mask producer's per-eye twin (queued at first sight) then draws that eye's focus view into our texture for the
+// mask, with the producer's room reads remade from slice 1; the game's target, pipeline, tables, viewports, scissors
+// and constants put back. False: not one (or refused: the log says why), the game's draw alone.
 template <typename Again>
 bool mask_plain_producer(List* l, ListState& s, Again again) {
     if (passing || ownCalls || !opts.screenMasks || !(opts.stages & kStagePerEye) || s.vpN != 1 || !s.gamePso ||
@@ -8264,23 +8320,37 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
     int eye = 0;
     double scale[2];
     if (!geometry_now(g) || !eye_of_scaled_viewport(g, s.vps[0], s.maskRt.w, s.maskRt.h, eye, scale)) return false;
+    {
+        std::lock_guard<std::mutex> lock(maskLock);
+        if (!maskNamed.count(s.maskRt.resource)) return false;  // (no reader has named it: not a mask in use)
+    }
     ID3D12PipelineState* twin = nullptr;
     bool refused = false;
     int writesUav = -1;
     if (per_eye_twin(s.gamePso, twin, refused, writesUav) != 2) return false;  // (queued: from a later frame on)
     const std::shared_ptr<const MaskInfo> masks = per_eye_masks(s.gamePso);
     if (!masks || !masks->producer) return false;
+    const bool scaled = std::fabs(scale[0] - 1.0) > 1e-6 || std::fabs(scale[1] - 1.0) > 1e-6;
     const char* why = s.maskRtDepth                                    ? "a depth target bound with it: eye only"
                       : s.renderPass                                   ? "inside a render pass: eye only"
                       : writesUav == 1                                 ? "its shaders declare a UAV: eye only"
                       : l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ? "not a direct list: eye only"
-                                                                       : nullptr;
-    ID3D12Resource* ours = nullptr;
-    D3D12_CPU_DESCRIPTOR_HANDLE oursRtv{};
+                      : scaled && masks->readsPos != 0
+                          ? "it reads SV_Position, which its twin maps at the atlas's scale, and draws at another: eye "
+                            "only"
+                          : nullptr;
+    if (!why && writesUav < 0) {  // (not known from its shaders: its root signature and what is bound)
+        const std::shared_ptr<const RootShape> shape = s.gfxRoot ? shape_of(s.gfxRoot) : nullptr;
+        if (!shape || draw_may_write_uav(*shape, s.gfxTables, s.gfxUavSet))
+            why = shape ? "its root signature binds a UAV (or the heap) and its shaders don't say: eye only"
+                        : "its root signature wasn't seen made: eye only";
+    }
+    ComPtr<ID3D12Resource> ours;
+    ComPtr<ID3D12DescriptorHeap> oursHeap;  // (held while recorded: another thread may make them again)
     Passing p;
     MaskSwaps swaps;
     // (its reads first: a producer refused there never gets a texture of ours; false: `why` says)
-    if (!why && mask_producer_begin(l, s, *masks, swaps, why) && !mask_ours_for(g, s.maskRt, ours, oursRtv, why))
+    if (!why && mask_producer_begin(l, s, *masks, swaps, why) && !mask_ours_for(g, s.maskRt, ours, oursHeap, why))
         for (uint32_t j = 0; j < swaps.n; ++j) gfxTableOriginal(l, swaps.param[j], {s.gfxTables[swaps.param[j]]});
     if (why) {
         mask_refused(s);
@@ -8293,22 +8363,21 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
             "%.3f of the atlas, the %s eye's viewport), made again into the %s eye's focus view in our texture %p",
             static_cast<void*>(s.gamePso), static_cast<void*>(s.maskRt.resource),
             static_cast<unsigned long long>(s.maskRt.w), s.maskRt.h, scale[0], scale[1], eye ? "right" : "left",
-            eye ? "right" : "left", static_cast<void*>(ours));
+            eye ? "right" : "left", static_cast<void*>(ours.Get()));
     const uint32_t slot = frameSlot.load(std::memory_order_acquire);
     D3D12_RESOURCE_BARRIER b{};
-    b.Transition = {ours, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kMaskOursRest, D3D12_RESOURCE_STATE_RENDER_TARGET};
+    b.Transition = {ours.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kMaskOursRest,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET};
     {
         Own own;
         l->ResourceBarrier(1, &b);
     }
+    // (view 0, the eye's, culled: an empty scissor; the twin draws its focus view only, slice 0 of ours is never read)
     const D3D12_VIEWPORT v[2] = {s.vps[0], focus_viewport(g, eye, s.vps[0].MinDepth, s.vps[0].MaxDepth)};
-    const D3D12_RECT eyeRect = s.scN ? s.scs[0]
-                                     : D3D12_RECT{static_cast<LONG>(v[0].TopLeftX), static_cast<LONG>(v[0].TopLeftY),
-                                                  static_cast<LONG>(v[0].TopLeftX + v[0].Width),
-                                                  static_cast<LONG>(v[0].TopLeftY + v[0].Height)};
-    const D3D12_RECT r[2] = {eyeRect,
+    const D3D12_RECT r[2] = {{0, 0, 0, 0},
                              {static_cast<LONG>(v[1].TopLeftX), 0, static_cast<LONG>(v[1].TopLeftX + v[1].Width),
                               static_cast<LONG>(v[1].Height)}};
+    const D3D12_CPU_DESCRIPTOR_HANDLE oursRtv = oursHeap->GetCPUDescriptorHandleForHeapStart();
     omOriginal(l, 1, &oursRtv, FALSE, nullptr);
     psoOriginal(l, twin);
     viewportsOriginal(l, 2, v);
@@ -8320,7 +8389,14 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
     s.cbvSlot = UINT32_MAX;
     psoOriginal(l, s.gamePso);
     viewportsOriginal(l, s.vpN, s.vps);
-    scissorsOriginal(l, s.scN ? s.scN : 1, s.scN ? s.scs : &eyeRect);
+    if (s.scN) {
+        scissorsOriginal(l, s.scN, s.scs);
+    } else {  // (none set by the game: its viewport's rectangle, as D3D12's default-less state needs one)
+        const D3D12_RECT eyeRect{static_cast<LONG>(v[0].TopLeftX), static_cast<LONG>(v[0].TopLeftY),
+                                 static_cast<LONG>(v[0].TopLeftX + v[0].Width),
+                                 static_cast<LONG>(v[0].TopLeftY + v[0].Height)};
+        scissorsOriginal(l, 1, &eyeRect);
+    }
     omOriginal(l, 1, &s.maskRtv, FALSE, nullptr);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     {
@@ -8510,6 +8586,7 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
             return p != maskProduced.end() && p->second.frame && p->second.frame + 2 >= now &&
                    (p->second.ours || room_of(t));
         };
+        maskNamed.clear();
         for (auto& [slot, k] : maskKeys) {
             if (hits >> slot & 1) {  // (its descriptor written again: a fresh read of it first)
                 for (auto& [value, val] : k.values) val.stable = 0;
@@ -8526,6 +8603,8 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
                 k.values.erase(std::min_element(k.values.begin(), k.values.end(), [](const auto& x, const auto& y) {
                     return x.second.readOf < y.second.readOf;
                 }));
+            for (const auto& [value, val] : k.values)  // (the masks in use: a plain target's producer drawn for them)
+                if (val.named) maskNamed.insert(val.named);
             // The value it resolves for: the one whose texture our producer drew (the same register may name the
             // hi-Z at another pipeline's draws: those keep the game's texture through each read's own index check).
             MaskValueSeen seen[kMaskValues + 1];
@@ -8645,9 +8724,16 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
         std::lock_guard<std::mutex> lock(maskOursLock);
         for (ID3D12Resource* r : gone)
             if (const auto it = maskOurs.find(r); it != maskOurs.end()) {
-                bury(std::move(it->second.tex));  // (lists recorded lately may still name it)
+                mask_ours_bury(it->second);  // (lists recorded lately may still name it)
                 maskOurs.erase(it);
             }
+    }
+    {
+        std::lock_guard<std::mutex> lock(maskOursLock);
+        const uint64_t f = frames.load();
+        maskHeapGrave.erase(
+            std::remove_if(maskHeapGrave.begin(), maskHeapGrave.end(), [&](const auto& e) { return e.first <= f; }),
+            maskHeapGrave.end());
     }
     {  // (every resolved value looked up in one heap; values of two heaps: none resolved)
         UINT64 heapGpu = 0;

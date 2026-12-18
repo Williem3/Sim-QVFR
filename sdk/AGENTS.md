@@ -620,8 +620,10 @@ pass and switches them in. What each side does:
   - a mask drawn at its **own scale** of the atlas (a half-resolution one, which is never a room): a producer drawing
     one eye of a target that isn't a room, at any scale of the atlas (the factor read from the target's size and the
     viewport, never assumed), is made again too, into a texture of the core's (the atlas's size, two slices, the focus
-    views in slice 1 at full focus density). The tables name that texture in place of the game's mask; the readers'
-    coordinate (`SV_Position / k`, a UV over the atlas) needs no change.
+    views in slice 1 at full focus density), only once a read index has named that target (a mask in use; other
+    passes of the same shape are left alone). The tables name that texture in place of the game's mask; the readers'
+    coordinate (`SV_Position / k`, a UV over the atlas) needs no change. A producer that reads `SV_Position` is drawn
+    again only at the atlas's own scale.
   - rewrites each focus twin's **mask read**: in a focus view, where its slot is resolved, it reads a table the core
     appends to every root signature (8 SRVs at t0 space998, pixel stage; root signatures without room for it keep
     the eye masks) at the unmapped `SV_Position / k`; elsewhere the game's read, untouched (a branch: the eyes pay
@@ -633,7 +635,9 @@ pass and switches them in. What each side does:
     views it drew into the core's texture), the same one two reads in a row; otherwise that mask stays the eye's. One
     register may name different textures at different pipelines' draws (the mask at the materials', the hi-Z at
     another's): each value is followed on its own, the slot resolves for the one the producer drew, and the other
-    values' draws keep the game's texture. Each read also compares its own index with the value its slot was
+    values' draws keep the game's texture. A register is copied once per buffer it is read from in a frame (up to
+    4), so the pipeline that draws first never hides another's value. A producer's redraw refused suspends the masks
+    only when its target is one a resolved slot names. Each read also compares its own index with the value its slot was
     resolved for, so a second pass reading the same register with another index (a mirror, another view) keeps its
     own mask, per draw; a draw in another heap than the one the value was looked up in reads none; a game write over
     the descriptor a resolved index names (a texture made again at that index) turns the masks off at once until it

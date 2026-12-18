@@ -212,6 +212,9 @@ struct ProducerShape {
     uint32_t cbSpace = 0, cbReg = 0;  // the buffer the block is in, and its first register
     int block = -1;
     std::string why;
+    // (producer_shape only) it reads SV_Position.xy: its twin's focus pixel is mapped at the atlas's scale, so a
+    // producer drawn at another scale can't be made again
+    bool readsPosition = false;
 };
 ProducerShape producer_shape(const std::string& psIr);
 

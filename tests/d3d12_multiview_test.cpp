@@ -2611,6 +2611,8 @@ struct MaskCase {
     // ACE's: the mask drawn at half resolution (half the atlas each way: never a room), and another pipeline reading
     // the depth room (the hi-Z) through the same register in turn with the materials.
     bool halfRes = false;
+    bool hizFirst = false;  // (halfRes) the hi-Z reader always before the materials, one root signature for both
+    bool decoy = false;     // (halfRes) a pass of the producer's shape into another plain target, a depth bound
     uint32_t tail = 0;   // the heap tail a grown heap gets (0: as without the tests' limit), as ACE's near the limit
     int postPasses = 0;  // then frames in flight with this many post passes each (doubled on slice 1, the chain on)
 };
@@ -2727,7 +2729,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     r.device->CreateRootSignature(0, pBlob.data(), pBlob.size(), IID_PPV_ARGS(&prodRoot));
     r.device->CreateRootSignature(0, mBlob.data(), mBlob.size(), IID_PPV_ARGS(&matRoot));
     auto pso = [&](ID3D12RootSignature* root, const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps,
-                   DXGI_FORMAT f) {
+                   DXGI_FORMAT f, DXGI_FORMAT depth = DXGI_FORMAT_UNKNOWN) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = root;
         d.VS = {vs.data(), vs.size()};
@@ -2740,6 +2742,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.NumRenderTargets = 1;
         d.RTVFormats[0] = f;
+        d.DSVFormat = depth;  // (depth test off: bound only)
         d.SampleDesc.Count = 1;
         ComPtr<ID3D12PipelineState> p;
         r.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p));
@@ -2750,7 +2753,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                                       prodPso = pso(prodRoot.Get(), triVs, shadowPs, DXGI_FORMAT_R32G32_FLOAT),
                                       matPso = pso(matRoot.Get(), mc.stereo ? stereoVs : quadVs, matPs,
                                                    DXGI_FORMAT_R32G32B32A32_FLOAT),
-                                      hizPso = pso(matRoot.Get(), quadVs, matPs, DXGI_FORMAT_R32G32B32A32_FLOAT);
+                                      hizPso = pso(matRoot.Get(), quadVs, matPs, DXGI_FORMAT_R32G32B32A32_FLOAT),
+                                      decoyPso = pso(prodRoot.Get(), triVs, shadowPs, DXGI_FORMAT_R32G32_FLOAT,
+                                                     DXGI_FORMAT_D32_FLOAT);
     if (mc.stereo) {  // (the stereo twin made from its creation on)
         const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) == twins0 &&
@@ -2782,7 +2787,16 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                                       IID_PPV_ARGS(&colourRoom));
-    ComPtr<ID3D12Resource> hizOut;  // (halfRes: the hi-Z reader's output)
+    ComPtr<ID3D12Resource> hizOut, decoyOut, decoyDepth;  // (halfRes: the hi-Z reader's output; the decoy's targets)
+    {
+        D3D12_RESOURCE_DESC dd = maskDesc;  // (the mask's size and format: a plain target, never named by a reader)
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                          IID_PPV_ARGS(&decoyOut));
+        dd.Format = DXGI_FORMAT_D32_FLOAT;
+        dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr,
+                                          IID_PPV_ARGS(&decoyDepth));
+    }
     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                                       IID_PPV_ARGS(&hizOut));
     D3D12_RESOURCE_DESC pd2 = td;  // (not the atlas size: never a room)
@@ -2824,8 +2838,13 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     D3D12_DESCRIPTOR_HEAP_DESC bigDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 70000,
                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     r.device->CreateDescriptorHeap(&bigDesc, IID_PPV_ARGS(&big));
-    D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 5};
+    D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 6};
     r.device->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&rtvs));
+    ComPtr<ID3D12DescriptorHeap> dsvs;
+    const D3D12_DESCRIPTOR_HEAP_DESC dsd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+    r.device->CreateDescriptorHeap(&dsd, IID_PPV_ARGS(&dsvs));
+    const D3D12_CPU_DESCRIPTOR_HANDLE decoyDsv = dsvs->GetCPUDescriptorHandleForHeapStart();
+    r.device->CreateDepthStencilView(decoyDepth.Get(), nullptr, decoyDsv);
     // The post load (postPasses): a post room read through a table of 4 views of the colour room, doubled on slice 1.
     ComPtr<ID3D12Resource> postRoom;
     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
@@ -2853,7 +2872,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     bool postOn = false;
     const UINT inc = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                rinc = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    D3D12_CPU_DESCRIPTOR_HANDLE rt[3], hizRtv{};
+    D3D12_CPU_DESCRIPTOR_HANDLE rt[3], hizRtv{}, decoyRtv{};
     auto views = [&](ID3D12DescriptorHeap* h) {  // the game's views (in `h`) and render targets
         auto cpuAt = [&](UINT i) {
             D3D12_CPU_DESCRIPTOR_HANDLE c = h->GetCPUDescriptorHandleForHeapStart();
@@ -2882,6 +2901,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         hizRtv = rtvs->GetCPUDescriptorHandleForHeapStart();
         hizRtv.ptr += SIZE_T{4} * rinc;
         r.device->CreateRenderTargetView(hizOut.Get(), nullptr, hizRtv);
+        decoyRtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+        decoyRtv.ptr += SIZE_T{5} * rinc;
+        r.device->CreateRenderTargetView(decoyOut.Get(), nullptr, decoyRtv);
     };
     views(big.Get());
     out.tables = mc.on && mv::heap_tail(big.Get()) > 0;
@@ -2954,6 +2976,18 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         }
         b.Transition.pResource = maskRoom.Get();
         l->ResourceBarrier(1, &b);
+        if (mc.decoy) {  // (the producer's shape into a target no reader names, a depth target bound with it)
+            l->SetPipelineState(decoyPso.Get());
+            l->OMSetRenderTargets(1, &decoyRtv, FALSE, &decoyDsv);
+            for (int e = 0; e < 2; ++e) {
+                const D3D12_VIEWPORT v{e * kEye * 0.5f, 0, kEye * 0.5f, kEye * 0.5f, 0, 1};
+                const D3D12_RECT sc{LONG(e * kEye / 2), 0, LONG((e + 1) * kEye / 2), LONG(kEye / 2)};
+                l->RSSetViewports(1, &v);
+                l->RSSetScissorRects(1, &sc);
+                l->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 256 * e);
+                l->DrawInstanced(3, 1, 0, 0);
+            }
+        }
         // (halfRes: the hi-Z reader, the same register naming the depth room; first every other frame, so both values
         // are read back)
         auto hiz = [&] {
@@ -2964,7 +2998,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             l->OMSetRenderTargets(1, &hizRtv, FALSE, nullptr);
             eyes([&](int) { l->DrawInstanced(12, 1, 0, 0); });
         };
-        if (mc.halfRes && frameNo % 2) hiz();
+        if (mc.halfRes && (mc.hizFirst || frameNo % 2)) hiz();
         l->SetPipelineState(matPso.Get());
         l->SetGraphicsRootSignature(matRoot.Get());
         l->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 512);
@@ -2980,7 +3014,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         } else {
             eyes([&](int) { l->DrawInstanced(12, 1, 0, 0); });
         }
-        if (mc.halfRes && !(frameNo % 2)) hiz();
+        if (mc.halfRes && !mc.hizFirst && !(frameNo % 2)) hiz();
         if (postOn) {  // (ACE's post: many full-screen passes a frame, each table remade in the heap tail)
             D3D12_RESOURCE_BARRIER cb2{};
             cb2.Transition = {colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -3148,8 +3182,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     out.refused = mv::screen_mask_counts().producerRefused - refused0;
     out.removed = r.device->GetDeviceRemovedReason() != S_OK;
     char when[64];
-    std::snprintf(when, sizeof(when), "screen masks %s%s%s%s", mc.on ? "on" : "off", mc.stereo ? " stereo" : "",
-                  mc.churn ? " churn" : "", mc.halfRes ? " half" : "");
+    std::snprintf(when, sizeof(when), "screen masks %s%s%s%s%s%s", mc.on ? "on" : "off", mc.stereo ? " stereo" : "",
+                  mc.churn ? " churn" : "", mc.halfRes ? " half" : "", mc.hizFirst ? " hiz first" : "",
+                  mc.decoy ? " decoy" : "");
     out.errors = errors(when);
     mv::set_screen_masks(false);
     mv::set_tail_wanted(0);
@@ -3260,6 +3295,35 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
           "through the same register keeps the game's texture");
     check(halfOff.focusWrong > 0 && halfOff.eyesWrong == 0 && halfOff.errors == 0,
           "screen masks: control, the half-resolution mask off magnifies the eye's mask in the focus views");
+    // The hi-Z reader always first, one root signature for both: each buffer's index is copied, so the materials'
+    // value is read back too (the copy taken once per list and root signature never read it).
+    MaskCase first;
+    first.halfRes = first.hizFirst = true;
+    const MaskRun hizFirst = screen_mask_run(r, errors, first);
+    const bool firstPass = good(hizFirst) && hizFirst.hizWrong == 0;
+    std::printf(
+        "d3d12 multiview gate screen masks hi-Z first: one root signature, the hi-Z reader before the materials every "
+        "frame, resolved_slots=%016llx focus_wrong=%d of %u hiz_reader_wrong=%d copies=%llu debug_errors=%d -> %s\n",
+        static_cast<unsigned long long>(hizFirst.counts.resolvedBits), hizFirst.focusWrong, hizFirst.pixels,
+        hizFirst.hizWrong, static_cast<unsigned long long>(hizFirst.counts.copies), hizFirst.errors,
+        firstPass ? "PASS" : "CHECK (see the FAIL lines)");
+    check(firstPass,
+          "screen masks: the materials' index is read back though another pipeline reading the same register "
+          "through the same root signature draws first in every list");
+    // A pass of the producer's shape into another plain target with a depth bound: never named by a reader, so never
+    // drawn for, refused or able to suspend the real mask.
+    MaskCase dec;
+    dec.halfRes = dec.decoy = true;
+    const MaskRun decoy = screen_mask_run(r, errors, dec);
+    const bool decoyPass = good(decoy) && decoy.refused == 0;
+    std::printf(
+        "d3d12 multiview gate screen masks decoy: a producer-shaped pass into an unread target with a depth bound, "
+        "refused=%llu resolved_slots=%016llx focus_wrong=%d of %u debug_errors=%d -> %s\n",
+        static_cast<unsigned long long>(decoy.refused), static_cast<unsigned long long>(decoy.counts.resolvedBits),
+        decoy.focusWrong, decoy.pixels, decoy.errors, decoyPass ? "PASS" : "CHECK (see the FAIL lines)");
+    check(decoyPass,
+          "screen masks: a producer-shaped pass into a target no reader names is left alone; the real mask still "
+          "resolves");
     const uint64_t wantPost = static_cast<uint64_t>(at.postPasses) * aceTail.postFrames;
     // (this fixture has no final pass, so its image source is held whatever the tail: the hold for want of tail slots
     // is what ring_full counts, the reason the log names in the control)

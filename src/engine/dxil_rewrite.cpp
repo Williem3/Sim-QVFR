@@ -2158,7 +2158,14 @@ ProducerShape producer_shape(const std::string& ir) {
     Body body;
     if (!find_body(m, e, body, out.why)) return out;
     const Fn fn(m, body);
-    return producer_shape_of(m, e, fn, texcoord_reads(m, e, body, fn));
+    ProducerShape shape = producer_shape_of(m, e, fn, texcoord_reads(m, e, body, fn));
+    if (const Element* pos = find_kind(e.in, kKindPosition))
+        for (size_t i = body.begin; i < body.end && !shape.readsPosition; ++i) {
+            const auto c = parse_call(m.lines[i], "dx.op.loadInput.");
+            shape.readsPosition = c && c->args.size() == 5 && int_of(c->args[1]).value_or(-1) == pos->id &&
+                                  int_of(c->args[3]).value_or(9) < 2;
+        }
+    return shape;
 }
 
 IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& linkedVsIr) {
