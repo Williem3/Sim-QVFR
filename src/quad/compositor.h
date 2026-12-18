@@ -64,6 +64,9 @@ struct EyeComposition {
     float sharpness = 0;
     // Colour correction of the whole eye, periphery and focus alike (color_grade.h color_grade_constants): all 0 off.
     float color[3] = {};
+    // The focus views' weight over the outer view (0..1; focus_images.h FocusHold's fade of a stale focus image). 1: as
+    // before. The shader's params.w carries it beside the eye (compose_constants).
+    float focusOpacity = 1;
 };
 
 // The helmet as its own layer (helmet.h): the pieces, lit by the frame, drawn into a head-locked quad that

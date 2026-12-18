@@ -283,9 +283,12 @@ pass and switches them in. What each side does:
   draws that got no focus pass, by pipeline and reason (`SQVFR_MV12_NO_TWIN_*` count them); with it, `d3d12 multiview: room census:` lists the draws into room targets outside a stereo pass (per-eye passes, whole-target post), by pipeline (its shaders' hashes), viewports and targets; `table census:` lists every draw outside a stereo pass and every dispatch that touches a room texture, with what its descriptor tables name (room or other SRVs and UAVs, unbounded tables) and whether its outputs are all room textures; `copy census:` lists region copies from or into room textures (the census hooks go in only when `census` is set at `early`; tables are read on one sample frame every 5 s, each pipeline and root signature once a session, within 0.5 ms of the core's time per sample frame, logged as `census: sample frame N took X ms`; tables past 64 descriptors count as bindless and aren't read) `noRooms` (no second slices) and `noRoot`
   (no root signature appended, no twins) are bisect switches; with both the service touches nothing of the game's.
   Needs `dxcompiler.dll` (and `dxil.dll` to validate and sign) of at least the version the game was compiled with:
-  `SIM_QVFR_DXC_DIR`, the core's folder, else the Windows SDK's. **Never a stale focus:** `SqvfrFocusImage.serial` (appended 2026-12-15) changes with each new image; the core composes an
-  image whose serial didn't change since the last composed frame as no image (the eyes alone; `replay compose: the focus
-  image is unchanged ...`), and 0 (a mod built before it) keeps the old behaviour; the service's `debug_serial` (appended)
+  `SIM_QVFR_DXC_DIR`, the core's folder, else the Windows SDK's. **Never a stale focus:** `SqvfrFocusImage.serial` (appended 2026-12-15) changes with each new image; an
+  image whose serial didn't change since the last composed frame is held for 2 frames, then faded out over 4 (the eyes
+  alone underneath), and a new one fades back in over 4 (`replay compose: the focus image is unchanged ...`, `... the
+  focus fades out ...`, `... the focus faded out ...`, `... a new focus image again ...`; `[experiment] focus_stale_hold`
+  / `focus_stale_fade`, 0 / 0 the eyes alone at once), so a game that hitches never shows a box that vanishes at once;
+  0 (a mod built before it) keeps the old behaviour; the service's `debug_serial` (appended)
   gives the debug image's. Under MSAA the debug image resolves slice 1. Rooms: only the atlas-size textures made with
   `ALLOW_RENDER_TARGET` or `ALLOW_DEPTH_STENCIL` get the second slice by default (what a doubled draw draws into);
   `[experiment] ace_multiview_rooms_extra=1` gives UAV and plain atlas-size textures one too (a compute post's outputs,

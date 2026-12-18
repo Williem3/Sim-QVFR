@@ -243,6 +243,104 @@ void logic_checks() {
                     shown ? "composed" : "held", shown ? "FAIL as it must" : "CHECK (the control didn't fail)");
     }
 
+    // The stale focus image held, faded out and in (f1d13: ACE's settings apply hitched about 1 s with a frame or two
+    // without a new focus image, and the runtime showed that eyes-alone frame the whole second). Stale runs of 1, 2, 5
+    // and 30 frames, each followed by new images until opaque again.
+    {
+        using S = simqvfr::FocusHold::Step;
+        struct Run {
+            int stale;
+            std::vector<float> staleOpacity, backOpacity;  // expected per stale frame, then per new frame
+        };
+        const Run runs[] = {
+            {1, {1}, {1}},
+            {2, {1, 1}, {1}},
+            {5, {1, 1, 0.75f, 0.5f, 0.25f}, {0.5f, 0.75f, 1}},
+            {30, {}, {0.25f, 0.5f, 0.75f, 1}},
+        };
+        // A run through a hold of `hold` and fade of `fade`: whether every frame matched, and the frames that went out
+        // with no focus at all (kGone, or an opacity that jumped by more than one fade step).
+        auto play = [&](int hold, int fade, const Run& r, int& gone, int& jumps) {
+            simqvfr::FocusHold h;
+            h.hold = hold;
+            h.fade = fade;
+            uint64_t serial = 1;
+            bool ok = h.step(serial).step == S::kCompose && h.step(++serial).step == S::kCompose;
+            float prev = 1;
+            const float stepSize = 0.25f;  // a fade over about four frames, whatever the rule under test
+            auto see = [&](const simqvfr::FocusHold::Out& o) {
+                if (o.step == S::kGone) ++gone;
+                if (std::fabs(o.opacity - prev) > stepSize + 1e-4f) ++jumps;
+                prev = o.opacity;
+            };
+            for (int i = 0; i < r.stale; ++i) {
+                const simqvfr::FocusHold::Out o = h.step(serial);
+                see(o);
+                if (r.stale == 30) {  // a long run: held 2, faded over 4, then gone
+                    const float want = i < 2 ? 1.0f : i < 6 ? 1.0f - 0.25f * static_cast<float>(i - 1) : 0.0f;
+                    ok = ok && close_to(o.opacity, want, 1e-4) && (o.step == S::kGone) == (want == 0.0f);
+                } else if (static_cast<size_t>(i) < r.staleOpacity.size()) {
+                    ok = ok && close_to(o.opacity, r.staleOpacity[i], 1e-4) && o.step != S::kGone;
+                }
+            }
+            for (size_t i = 0; i < 6; ++i) {
+                const simqvfr::FocusHold::Out o = h.step(++serial);
+                see(o);
+                const float want = i < r.backOpacity.size() ? r.backOpacity[i] : 1.0f;
+                ok = ok && close_to(o.opacity, want, 1e-4) && o.step != S::kGone;
+                if (i == 0) ok = ok && o.event == simqvfr::FocusHold::Event::kFreshAgain;
+            }
+            return ok && h.opacity() == 1.0f && h.run == 0 && h.lastRun == static_cast<uint64_t>(r.stale);
+        };
+        bool all = true;
+        int goneShort = 0, jumpsAll = 0;
+        for (const Run& r : runs) {
+            int gone = 0, jumps = 0;
+            const bool runOk = play(2, 4, r, gone, jumps);
+            check(runOk, ("focus hold: a stale run of " + std::to_string(r.stale) +
+                          " frame(s) held, faded and back to opaque as expected")
+                             .c_str());
+            all = all && runOk;
+            if (r.stale <= 2) goneShort += gone;
+            jumpsAll += jumps;
+        }
+        // Serial 0 (a provider without serials): always composed, opaque.
+        simqvfr::FocusHold none;
+        const simqvfr::FocusHold::Out z0 = none.step(0), z1 = none.step(0);
+        const bool noSerial = z0.step == S::kCompose && z1.step == S::kCompose && z1.opacity == 1.0f;
+        check(noSerial, "focus hold: serial 0 always composed, opaque");
+        // 0/0: the old rule exactly (FreshFocus): the eyes alone from the first stale frame, the focus back at once.
+        simqvfr::FocusHold legacy;
+        legacy.hold = 0;
+        legacy.fade = 0;
+        simqvfr::FreshFocus fresh;
+        bool same = true;
+        const uint64_t serials[] = {5, 5, 5, 6, 7, 7, 8};
+        for (uint64_t s : serials) {
+            const simqvfr::FocusHold::Out o = legacy.step(s);
+            const simqvfr::FreshFocus::Step f = fresh.step(s);
+            const bool freshStale =
+                f == simqvfr::FreshFocus::Step::kStale || f == simqvfr::FreshFocus::Step::kWentStale;
+            same = same && (o.step == S::kGone) == freshStale && o.opacity == (freshStale ? 0.0f : 1.0f);
+        }
+        check(same, "focus hold: hold 0 / fade 0 is the old stale rule frame for frame");
+        const bool pass = all && noSerial && same && goneShort == 0 && jumpsAll == 0;
+        std::printf(
+            "d3d12 multiview gate F1d hold: runs=1,2,5,30 short_runs_gone=%d opacity_jumps=%d serial0=%d "
+            "legacy=%d -> %s\n",
+            goneShort, jumpsAll, noSerial ? 1 : 0, same ? 1 : 0, pass ? "PASS" : "CHECK (see the FAIL lines)");
+        // Control: the old rule (0/0) through the same short runs: the focus vanishes at once (an eyes-alone frame that
+        // the runtime then shows while the game hitches), and comes back in one jump.
+        int gone = 0, jumps = 0;
+        for (const Run& r : runs)
+            if (r.stale <= 2) play(0, 0, r, gone, jumps);
+        const bool vanished = gone > 0 && jumps > 0;
+        std::printf(
+            "d3d12 multiview gate F1d hold control: hold 0 / fade 0, stale runs of 1 and 2: %d eyes-alone "
+            "frame(s), %d jump(s) -> %s\n",
+            gone, jumps, vanished ? "FAIL as it must" : "CHECK (the control didn't fail)");
+    }
+
     // The launch verdict (F1a run 3's D launch: 32 s to the first frame, 1084 pipelines).
     check(mv::launch_verdict(5000, 1000, 32000) == mv::LaunchVerdict::kOurs, "launch: ours past a tenth: ours");
     check(mv::launch_verdict(50, 25000, 32000) == mv::LaunchVerdict::kPipelinesCompiled,

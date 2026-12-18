@@ -805,9 +805,9 @@ typedef struct SqvfrFocusImage {
     int32_t state;
     double box, boxY;     /* the focus box's half extent in each eye's NDC */
     float offset[2][2];   /* each eye's box centre off its forward axis (the gaze this frame used) */
-    /* Appended to ABI 1 (2026-12-15): a number that changes with each new focus image (0: not given). The core composes
-     * an image whose serial didn't change since the last composed frame as no image (the eyes alone), never a stale
-     * focus. */
+    /* Appended to ABI 1 (2026-12-15): a number that changes with each new focus image (0: not given). An image whose
+     * serial didn't change since the last composed frame is held a few frames, then faded out (the eyes alone), never
+     * a stale focus for long (sdk/AGENTS.md). */
     uint64_t serial;
 } SqvfrFocusImage;
 
