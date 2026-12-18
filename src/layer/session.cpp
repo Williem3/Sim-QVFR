@@ -250,30 +250,30 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
             views[i].recommendedImageRectHeight = std::clamp(wantedH, 64u, maxH);
             if (i < 2) offerMax[i] = {maxW, maxH};
         }
-    // Both eyes one size (quad/output_density.h offer_common_size): every game path takes one view size from view 0.
-    // Without resizing (eye_scale 100%, no QVFR) the runtime's own sizes are left as they are.
-    if (resized && twoEyes) {
-        const OfferSize both = offer_common_size(
-            {views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight},
-            {views[1].recommendedImageRectWidth, views[1].recommendedImageRectHeight}, offerMax[0], offerMax[1]);
+    // Both stereo eyes one size on every path (quad/output_density.h offer_common_size): the game paths take one view
+    // size from view 0, and LMU refuses unequal views itself. Not resized (eye_scale 100%, QVFR off): the runtime's own
+    // sizes, the larger of each axis within the smaller of the views' largest image rects. FOVs stay per eye.
+    if (twoEyes) {
+        const OfferSize max0 =
+            resized ? offerMax[0] : offer_rect_limit(views[0].maxImageRectWidth, views[0].maxImageRectHeight);
+        const OfferSize max1 =
+            resized ? offerMax[1] : offer_rect_limit(views[1].maxImageRectWidth, views[1].maxImageRectHeight);
+        const OfferSize both =
+            offer_common_size({views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight},
+                              {views[1].recommendedImageRectWidth, views[1].recommendedImageRectHeight}, max0, max1);
         for (uint32_t i = 0; i < 2; ++i) {
             views[i].recommendedImageRectWidth = both.w;
             views[i].recommendedImageRectHeight = both.h;
         }
-    }
-    static std::atomic<bool> unevenLogged[2] = {};  // once each: resized, as the runtime gives them
-    if (twoEyes && unevenEyes && !unevenLogged[resized ? 1 : 0].exchange(true)) {
-        if (resized)
+        static std::atomic<bool> commonLogged[2] = {};  // once each: not resized, resized
+        if (!commonLogged[resized ? 1 : 0].exchange(true))
             logf(
-                "views: the eyes differ in size (uneven IPD?): view 0 %ux%u, view 1 %ux%u natively; both offered %ux%u "
-                "(the larger of each axis, within the smaller maximum), the FOVs per eye",
-                native0.w, native0.h, native1.w, native1.h, views[0].recommendedImageRectWidth,
-                views[0].recommendedImageRectHeight);
-        else
-            logf(
-                "views: the eyes differ in size (uneven IPD?): view 0 %ux%u, view 1 %ux%u natively; offered as the "
-                "runtime gives them (nothing resized: eye_scale 100%%, no QVFR)",
-                native0.w, native0.h, native1.w, native1.h);
+                "views: both eyes offered one size (%s): view 0 %ux%u, view 1 %ux%u natively%s; offered view 0 %ux%u, "
+                "view 1 %ux%u (the larger of each axis, within the smaller maximum), the FOVs per eye",
+                resized ? "resized" : "not resized: eye_scale 100% or QVFR off", native0.w, native0.h, native1.w,
+                native1.h, unevenEyes ? " (they differ: uneven IPD?)" : "", views[0].recommendedImageRectWidth,
+                views[0].recommendedImageRectHeight, views[1].recommendedImageRectWidth,
+                views[1].recommendedImageRectHeight);
     }
     if (offNative && stereo)
         logf(

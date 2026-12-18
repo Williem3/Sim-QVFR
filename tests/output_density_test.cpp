@@ -291,6 +291,18 @@ int SIM_QVFR_TEST_MAIN() {
         // Heights differing too: the larger of each axis.
         const OfferSize tall = offer_common_size({3000, 2300}, {3200, 2200}, maxView, maxView);
         check(tall.w == 3200 && tall.h == 2300, "uneven eyes: the larger of each axis");
+        // Not resized (eye_scale 100%, QVFR off): the runtime's own sizes, made one, within the smaller maximum.
+        const OfferSize n0{4312, 5102}, n1{4588, 5102};
+        const OfferSize native =
+            offer_common_size(n0, n1, offer_rect_limit(16384, 16384), offer_rect_limit(16384, 16384));
+        check(native.w == 4588 && native.h == 5102, "not resized: both eyes at the larger native 4588x5102");
+        const OfferSize nativeClamped =
+            offer_common_size(n0, n1, offer_rect_limit(16384, 16384), offer_rect_limit(4400, 5000));
+        check(nativeClamped.w == 4400 && nativeClamped.h == 5000, "not resized: both at the smaller maximum");
+        const OfferSize noLimit = offer_common_size(n0, n1, offer_rect_limit(0, 0), offer_rect_limit(0, 0));
+        check(noLimit.w == 4588 && noLimit.h == 5102, "not resized: a maximum of 0 is no limit");
+        // Control: without the common size the eyes stay unequal (what LMU refuses).
+        check(n0.w != n1.w, "not resized control: the runtime's eyes differ");
     }
     return test_result();
 }

@@ -99,6 +99,11 @@ inline OfferSize offer_common_size(OfferSize a, OfferSize b, OfferSize maxA, Off
             std::min(std::max(a.h, b.h), std::min(maxA.h, maxB.h))};
 }
 
+// A view's largest image rect as an offer_common_size limit: 0 (the runtime names none) is no limit.
+inline OfferSize offer_rect_limit(uint32_t maxRectW, uint32_t maxRectH) {
+    return {maxRectW ? maxRectW : UINT32_MAX, maxRectH ? maxRectH : UINT32_MAX};
+}
+
 // The offered quad views composer's eye (offered_quad.cpp): the native eye, both side by side in its chain, so each at
 // most half the runtime's largest image rect (0: no limit); with `perView` (wmr fixed output) output_view_eye_max_*.
 inline uint32_t output_composer_eye_width(uint32_t nativeW, uint32_t maxRectW, uint32_t maxSwapW, bool perView) {

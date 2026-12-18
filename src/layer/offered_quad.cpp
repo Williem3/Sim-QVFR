@@ -341,16 +341,20 @@ XrResult XRAPI_CALL quadEnumerateViewConfigurationViews(XrInstance instance, XrS
             foveatedActive |= f->foveatedRenderingActive != XR_FALSE;
         }
     const Sizes s = sizes();
+    // The eyes come equal from the stereo offer; scaled within the smaller of their maxima so each pair stays equal.
+    const OfferSize max0 = offer_rect_limit(eyes[0].maxImageRectWidth, eyes[0].maxImageRectHeight);
+    const OfferSize max1 = offer_rect_limit(eyes[1].maxImageRectWidth, eyes[1].maxImageRectHeight);
+    const uint32_t pairMaxW = std::min(max0.w, max1.w), pairMaxH = std::min(max0.h, max1.h);
     for (uint32_t i = 0; i < 4; ++i) {
         const XrViewConfigurationView& eye = eyes[i % 2];
         void* chain = views[i].next;  // the game's chain stays its own
         const bool focus = i >= 2;
         views[i] = eye;
         views[i].next = chain;
-        views[i].recommendedImageRectWidth = scaled(eye.recommendedImageRectWidth, focus ? s.focusW : s.outer,
-                                                    eye.maxImageRectWidth);
-        views[i].recommendedImageRectHeight = scaled(eye.recommendedImageRectHeight, focus ? s.focusH : s.outer,
-                                                     eye.maxImageRectHeight);
+        views[i].recommendedImageRectWidth =
+            scaled(eye.recommendedImageRectWidth, focus ? s.focusW : s.outer, pairMaxW);
+        views[i].recommendedImageRectHeight =
+            scaled(eye.recommendedImageRectHeight, focus ? s.focusH : s.outer, pairMaxH);
     }
     offeredQuad.eyeW = views[0].recommendedImageRectWidth;
     offeredQuad.eyeH = views[0].recommendedImageRectHeight;
