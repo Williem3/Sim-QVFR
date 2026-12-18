@@ -765,9 +765,12 @@ pass and switches them in. What each side does:
   and `d3d12 multiview: periphery texture detail: eyes +L mip level(s), focus views +0 ...; twins so far N with the
   bias (S samples), M without` at each change. ACE's mod sets it.
   **GPU profile** (a core diagnostic, no ABI field: `[experiment] mv12_gpu_profile=1`, off by default). GPU timestamps
-  around each piece of the service's work (the deferred list and its upscale, final and tail redraws; in the game's
-  lists the final redraw, post passes, per-eye redraws, mask producers, ExecuteIndirect argument copies, slice copies
-  and resolves, the scene and focus AA copies) and around each game direct list, read a few frames late with no wait:
+  around each piece of the service's work (the deferred list: its prep (camera motion, the exposure copy, the read
+  barriers), its upscale and in it the copy in, vectors, evaluate and hand back, the tail and final redraws and the
+  publish copy; in the game's lists the final redraw, post passes, per-eye redraws, mask producers (a room's: eye and
+  focus in one draw) and plain mask producers (focus only), ExecuteIndirect argument copies, slice copies and
+  resolves, the scene copies and the focus AA copies) and around each game direct list, read a few frames late with no
+  wait:
   `gpu profile: <phase>, F fps, ...: ms a frame: GPU busy B (game lists G + deferred list D; ...); ...` once a
   second. Then an A/B cycle (`mv12_gpu_profile_start_s`, 60 s after the focus views are on;
   `mv12_gpu_profile_phase_s`, 20; `mv12_gpu_profile_cycles`, 2): P0 as configured, P1 no focus AA, P2 no focus views
@@ -776,7 +779,10 @@ pass and switches them in. What each side does:
   as differences of the phases). The focus image goes away in P2 and P3. `mv12_gpu_profile_split_phases=1` (off by
   default) adds P4 (as P3, stereo ExecuteIndirects for the eyes only) and P5 (as P3, stereo direct draws for the eyes
   only): the doubling's share of each; they mix the game's pipelines and the twins for the eyes in one list, which all
-  or none otherwise never does. `mv12_gpu_profile_stats=1` adds one pipeline
+  or none otherwise never does. `mv12_gpu_profile_mask_phase=1` (off by default; only with focus screen masks on) adds
+  P6, as P0 with the masks off as a refused producer leaves them (producers not made again, readers read the eye
+  masks): the masks' cost is P0 - P6 in the summary; its first skip says `gpu profile: P6: mask producer ... not made
+  again`. `mv12_gpu_profile_settle_s` (3) is each phase's unmeasured start. `mv12_gpu_profile_stats=1` adds one pipeline
   statistics query per game direct list (VS invocations, primitives into and out of the clipper, PS invocations).
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.

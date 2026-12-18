@@ -3706,7 +3706,8 @@ struct MaskSwaps {  // a mask producer's tables remade for its focus draw
 bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw, const char*& why);
 void mask_producer_end(List* l, ListState& s, const MaskSwaps& sw);
 int mask_bind(List* l, ListState& s, const MaskInfo& m, uint32_t slot);
-void mask_refused(ListState& s);
+void mask_refused(ListState& s, bool counted = true);
+void mask_phase_skip(ListState& s);  // (the GPU profile's P6: a producer not made again, as refused)
 
 // F1b stage 1 (post): a pass's focus pass, planned (post_prepare) after the game's own call, made between post_begin and
 // post_end (the game's targets, viewports, scissors and tables put back).
@@ -3891,6 +3892,9 @@ bool per_eye_after(List* l, ListState& s, Again again) {
                                : "its per-eye twin queued: eye only until it lands");
         return false;
     }
+    if (opts.screenMasks && prof::phase_no_masks(s.profPhase))  // (the GPU profile's P6: no producer made again)
+        if (const std::shared_ptr<const MaskInfo> m = per_eye_masks(s.gamePso); m && m->producer)
+            return mask_phase_skip(s), false;
     Passing p;
     const uint64_t timed = prof_begin(l, s);
     const uint32_t slot = frameSlot.load(std::memory_order_acquire);
@@ -7475,7 +7479,7 @@ void finish_pass(List* l, ListState& s) {
     if (!prof::phase_no_post(s.profPhase)) {  // (the GPU profile's P2/P3: no final pass made again to read it)
         const uint64_t timed = prof_begin(l, s);
         scene_copy(l, s, target);  // (the post chain off: the scene colour's slice 1 kept for the final pass)
-        prof::end(l, timed, prof::kAaInputs);
+        prof::end(l, timed, prof::kSceneCopy);
     }
     if (!(opts.debugImage || post_fallback()) || !is_active()) {
         debugSkipped[kSkipOff].fetch_add(1);
@@ -11011,7 +11015,9 @@ int mask_bind(List* l, ListState& s, const MaskInfo& m, uint32_t slot) {
         s.maskTable = gpu;
     }
     // (a producer redraw refused this frame: its slice 1 stale, no slot resolved for the draws recorded after it)
-    const bool suspended = maskSuspend.load(std::memory_order_relaxed) == frames.load(std::memory_order_relaxed) + 1;
+    // (... or the GPU profile's P6: the masks off for its span, the eye masks read)
+    const bool suspended = maskSuspend.load(std::memory_order_relaxed) == frames.load(std::memory_order_relaxed) + 1 ||
+                           prof::phase_no_masks(s.profPhase);
     // (a heap other than the one the values were looked up in: its descriptors may name other textures)
     const bool sameHeap = maskHeapGpuNow.load(std::memory_order_relaxed) == s.maskHeapGpu;
     return ours && !suspended && sameHeap ? 2 : 1;
@@ -11117,8 +11123,8 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
 // A producer's redraw refused: its targets' focus versions are stale. Only when one of them is a texture a resolved
 // slot names are the masks suspended for the rest of this frame (the draws recorded after it read the eye masks) and
 // until it is drawn again; a producer whose target no slot names (another pass of the same shape) changes nothing.
-void mask_refused(ListState& s) {
-    maskProducerRefused.fetch_add(1, std::memory_order_relaxed);
+void mask_refused(ListState& s, bool counted) {
+    if (counted) maskProducerRefused.fetch_add(1, std::memory_order_relaxed);
     ID3D12Resource* targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2] = {};
     uint32_t n = 0;
     for (uint32_t i = 0; i < s.targetRoomsN && n < std::size(targets); ++i) targets[n++] = s.targetRooms[i];
@@ -11130,6 +11136,17 @@ void mask_refused(ListState& s) {
         for (const auto& [slot, k] : maskKeys) named = named || (k.resolved && k.named == targets[i]);
     }
     if (named) maskSuspend.store(frames.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+// The GPU profile's P6 (mv12_gpu_profile_mask_phase=1): a producer left to the eye as a refused one is (its readers
+// suspended this frame and until it is drawn again), not counted as refused; said once a run.
+void mask_phase_skip(ListState& s) {
+    mask_refused(s, false);
+    static std::atomic<bool> skipSaid{false};
+    if (!skipSaid.exchange(true))
+        logf(
+            "d3d12 multiview: gpu profile: P6: mask producer %p not made again into its focus view (the phase without "
+            "focus screen masks: its readers read the eye masks until it is drawn again)",
+            static_cast<void*>(s.gamePso));
 }
 void mask_producer_end(List* l, ListState& s, const MaskSwaps& sw) {
     for (uint32_t j = 0; j < sw.n; ++j) gfxTableOriginal(l, sw.param[j], {s.gfxTables[sw.param[j]]});
@@ -11274,6 +11291,7 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
     if (per_eye_twin(s.gamePso, twin, refused, writesUav) != 2) return false;  // (queued: from a later frame on)
     const std::shared_ptr<const MaskInfo> masks = per_eye_masks(s.gamePso);
     if (!masks || !masks->producer) return false;
+    if (prof::phase_no_masks(s.profPhase)) return mask_phase_skip(s), false;  // (the GPU profile's P6)
     const bool scaled = std::fabs(scale[0] - 1.0) > 1e-6 || std::fabs(scale[1] - 1.0) > 1e-6;
     const char* why = s.maskRtDepth                                    ? "a depth target bound with it: eye only"
                       : s.renderPass                                   ? "inside a render pass: eye only"
@@ -11348,7 +11366,7 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
         Own own;
         l->ResourceBarrier(1, &b);
     }
-    prof::end(l, timed, prof::kMaskProducer);
+    prof::end(l, timed, prof::kMaskPlain);
     const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
     {
         std::lock_guard<std::mutex> lock(maskLock);
@@ -14819,7 +14837,10 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     const uint64_t timedList = prof::begin(l);  // (the GPU profile: our list whole, and its parts below)
     uint64_t done = 0;
     if (f.plan.sceneTex && !mine.empty() && packingFound.load(std::memory_order_relaxed)) {
-        if (const char* no = camera_motion(l, f, finals.back().readRefs)) {  // (without it the ground would smear)
+        const uint64_t timedCam = prof::begin(l);
+        const char* no = camera_motion(l, f, finals.back().readRefs);
+        prof::end(l, timedCam, prof::kDeferredPrep);
+        if (no) {  // (without it the ground would smear)
             if (say(kSayFocusAaCamera, 8)) logf("d3d12 multiview: focus aa: %s: no focus AA this frame", no);
             aaSpliceDropped.fetch_add(mine.size(), std::memory_order_relaxed);
             for (size_t i = 0; i < mine.size(); ++i) aa_count(no);
@@ -14868,7 +14889,11 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
                 continue;
             }
         }
-        if (j.exposure) deferred_exposure(l, j, a);
+        if (j.exposure) {
+            const uint64_t timedExposure = prof::begin(l);
+            deferred_exposure(l, j, a);
+            prof::end(l, timedExposure, prof::kDeferredPrep);
+        }
         spliceGameList = j.gameList;  // (the mod's upscaler matches the trigger's list: FocusUpscale::gameList)
         const uint64_t timed = prof::begin(l);
         const int ran = focus_aa(a);
@@ -14940,7 +14965,11 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             l->DrawInstanced(c.draw.count, c.draw.instances, c.draw.start, c.draw.startInstance);
     };
     {
-        if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
+        if (!to.empty()) {
+            const uint64_t timedTo = prof::begin(l);
+            barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
+            prof::end(l, timedTo, prof::kDeferredPrep);
+        }
         // The display tail first (the chain off): each pass into its rooms' slice 1, the first reading the scene copy
         // the focus AA just wrote; then the final pass reads them.
         const uint64_t timedTail = f.tail.empty() ? 0 : prof::begin(l);
@@ -14991,7 +15020,9 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             std::lock_guard<std::mutex> lock(post.finalLock);
             copyFormat = post.finalCopy;
         }
+        const uint64_t timedPublish = prof::begin(l);
         final_publish(l, f.plan, f.finalTarget, copyFormat, true);
+        prof::end(l, timedPublish, prof::kFinalPublish);
         redrawn = true;
     }
     prof::end(l, timedList, prof::kDeferredList);
@@ -15811,6 +15842,8 @@ bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
         prof::Config c;
         c.stats = opts.gpuProfileStats;
         c.splitPhases = opts.gpuProfileSplitPhases;
+        c.maskPhase = opts.gpuProfileMaskPhase && opts.screenMasks;  // (no masks: no phase without them)
+        c.settleS = opts.gpuProfileSettleS;
         c.startAfterS = opts.gpuProfileStartS;
         c.phaseS = opts.gpuProfilePhaseS;
         c.cycles = opts.gpuProfileCycles;
@@ -17933,6 +17966,9 @@ int focus_aa(const FocusAaInputs& in) {
     if (me.history.have)
         for (int c = 0; c < 2; ++c) moved[c] = (place.origin[c] - me.history.last.origin[c]) * place.density[c];
     if (reset == kAaSize || reset == kAaDensity || reset == kAaJump || reset == kAaFirst) shift[0] = shift[1] = 0;
+    // The GPU profile: its pieces timed in our deferred list only (never inside a game's render pass).
+    const bool timedHere = prof::on() && in.list == deferredRecording;
+    const uint64_t timedIn = timedHere ? prof::begin(in.list) : 0;
     // The focus views out of slice 1 (the core moves slice 1 from its state and back).
     ID3D12Resource* ours[3] = {me.colour.Get(), me.depth.Get(), me.vectorsIn.Get()};
     for (int i = 0; i < 3 && !oursPath; ++i)
@@ -17958,6 +17994,7 @@ int focus_aa(const FocusAaInputs& in) {
         for (UINT i = 0; i < nb; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
         barrierOriginal(in.list, nb, b);
     }
+    prof::end(in.list, timedIn, prof::kAaCopyIn);
     const float density[2] = {src[0].density[0], src[0].density[1]};
     const float scale[2] = {(in.motionScale[0] ? in.motionScale[0] : 1.0f) * density[0],
                             (in.motionScale[1] ? in.motionScale[1] : 1.0f) * density[1]};
@@ -17987,6 +18024,7 @@ int focus_aa(const FocusAaInputs& in) {
         D3D12_RESOURCE_BARRIER b[2] = {};
         b[0].Transition = {me.vectors.Get(), 0, read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
         b[1].Transition = {me.output.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        const uint64_t timedVectors = timedHere ? prof::begin(l) : 0;
         barrierOriginal(l, 2, b);
         ID3D12DescriptorHeap* heaps[] = {aa.heap.Get()};
         l->SetDescriptorHeaps(1, heaps);
@@ -18003,6 +18041,8 @@ int focus_aa(const FocusAaInputs& in) {
         l->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         b[0].Transition = {me.vectors.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read};
         barrierOriginal(l, 1, b);
+        prof::end(l, timedVectors, prof::kAaVectors);
+        const uint64_t timedEvaluate = timedHere ? prof::begin(l) : 0;
         // FSR: the eye's jitter as the focus view drew it (x density), its vectors ours.
         fsr::Evaluation e;
         e.width = w;
@@ -18048,6 +18088,7 @@ int focus_aa(const FocusAaInputs& in) {
         }
         b[1].Transition = {me.output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
         barrierOriginal(l, 1, &b[1]);
+        prof::end(l, timedEvaluate, prof::kAaEvaluate);
         if (!evaluated) {
             char t[96];
             // (FSR not run: the mod's upscaler, which worked before, declined this view; FSR isn't swapped in for it)
@@ -18073,10 +18114,12 @@ int focus_aa(const FocusAaInputs& in) {
         D3D12_TEXTURE_COPY_LOCATION to{in.oursOut, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
             from{me.output.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
         Own own;
+        const uint64_t timedBack = timedHere ? prof::begin(in.list) : 0;
         barrierOriginal(in.list, 1, &b);
         copyRegionOriginal(in.list, &to, rc[0], rc[1], 0, &from, &box);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         barrierOriginal(in.list, 1, &b);
+        prof::end(in.list, timedBack, prof::kAaHandBack);
         handed = 1;
     } else {
         handed = hand_back_as(in.list, in.gameOutput, in.eye, me.output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,

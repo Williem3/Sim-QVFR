@@ -132,6 +132,8 @@ struct Options {
     bool gpuProfile = false;
     bool gpuProfileStats = false;
     bool gpuProfileSplitPhases = false;  // (mv12_gpu_profile_split_phases=1: P4, P5 in the cycle)
+    bool gpuProfileMaskPhase = false;  // (mv12_gpu_profile_mask_phase=1: P6, the focus screen masks off, in the cycle)
+    uint32_t gpuProfileSettleS = 3;    // (mv12_gpu_profile_settle_s: a phase's first seconds not measured)
     // Batched ExecuteIndirect argument copies ([experiment] ace_multiview_ei_batch, on unless 0): one dispatch of ours
     // copies the arguments of a run of doubled ExecuteIndirects (the same buffers, nothing written to them between);
     // off, one dispatch and its barriers before each (as before).

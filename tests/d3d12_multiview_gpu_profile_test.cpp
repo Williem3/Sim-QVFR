@@ -7,6 +7,9 @@
 //    the phases come in order and the summary closes the cycle, the debug layer reports nothing. Control: a list
 //    submitted after its frame's resolve is read as stale, never as a time.
 //  - GP3, off: no token, no line (the profile not started).
+//  - GP4, the masks' phase (mv12_gpu_profile_mask_phase=1): P6 after the others, as P0 but the masks off, its verdict
+//    P0 - P6; and the sections of each piece (focus AA's evaluate) read and named in the per-second line. Control: a
+//    cycle without it never reaches P6.
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -49,7 +52,7 @@ int log_count(const char* needle) {
 void gp1_logic() {
     prof::PhaseCycle c;
     c.startAfterMs = 1000, c.phaseMs = 1000, c.settleMs = 200, c.cycles = 2;
-    c.phases = prof::kPhases;  // (the split phases on: six a cycle)
+    c.phases = prof::phase_order(true, false, c.order);  // (the split phases on: six a cycle)
     std::vector<int> seen;
     bool settledOk = true, changesOk = true;
     int changes = 0;
@@ -85,7 +88,7 @@ void gp1_logic() {
     const bool unwritten = !prof::pair_ms(0, 7000, tick, 0, 100, ms);
     const bool tooLong = !prof::pair_ms(1, 300001, tick, 0, 100, ms);
     prof::PhaseAgg p[prof::kPhases];
-    const double busy[prof::kPhases] = {18.0, 16.5, 13.0, 15.5, 14.0, 14.5};
+    const double busy[prof::kPhases] = {18.0, 16.5, 13.0, 15.5, 14.0, 14.5, 17.25};
     for (uint32_t i = 0; i < prof::kPhases; ++i) {
         p[i].gpu.slots = 10;
         p[i].gpu.ms[prof::kGameLists] = busy[i] * 10 - (i == 0 ? 12.0 : 0.0);
@@ -95,8 +98,8 @@ void gp1_logic() {
     const prof::Verdict v = prof::verdict(p);
     const bool verdictOk = v.whole && close_to(v.aa, 1.5, 1e-9) && close_to(v.post, 1.0, 1e-9) &&
                            close_to(v.doubling, 2.5, 1e-9) && close_to(v.all, 5.0, 1e-9) &&
-                           close_to(v.eiDoubling, 1.5, 1e-9) && close_to(v.drawDoubling, 1.0, 1e-9) &&
-                           close_to(p[0].fps(), 100.0, 1e-9);
+                           close_to(v.eiDoubling, 1.5, 1e-9) && close_to(v.drawDoubling, 1.0, 1e-9) && v.maskRun &&
+                           close_to(v.masks, 0.75, 1e-9) && close_to(p[0].fps(), 100.0, 1e-9);
     p[4].gpu.slots = 0;  // (the split phases not run: the rest stands, their split left at 0)
     const prof::Verdict noSplit = prof::verdict(p);
     const bool noSplitOk = noSplit.whole && !noSplit.split && close_to(noSplit.doubling, 2.5, 1e-9) &&
@@ -116,6 +119,43 @@ void gp1_logic() {
     std::printf("d3d12_multiview_gpu_profile gate GP1 control: cycle never armed: index=%d -> %s\n", neverIndex,
                 neverIndex == -1 ? "FAIL as it must" : "CHECK (a cycle started without the focus views)");
     check(neverIndex == -1, "gp1 control: a cycle never armed never starts");
+}
+
+void gp4_mask_phase() {
+    // The order with the masks' phase alone: P0-P3, then P6; with the split phases too: P0-P5, then P6.
+    uint8_t order[prof::kPhases];
+    const uint32_t n = prof::phase_order(false, true, order);
+    const bool orderOk = n == 5 && order[0] == prof::kP0 && order[3] == prof::kP3 && order[4] == prof::kP6;
+    const uint32_t both = prof::phase_order(true, true, order);
+    const bool bothOk =
+        both == prof::kPhases && order[4] == prof::kP4 && order[5] == prof::kP5 && order[6] == prof::kP6;
+    // P6 is P0 but the masks: focus AA, post and the focus views stay; only P6 turns the masks off.
+    bool switches = !prof::phase_no_deferred(prof::kP6) && !prof::phase_no_post(prof::kP6) &&
+                    !prof::phase_eyes_only(prof::kP6) && !prof::phase_ei_eyes_only(prof::kP6) &&
+                    !prof::phase_draws_eyes_only(prof::kP6) && prof::phase_no_masks(prof::kP6);
+    for (uint32_t p = prof::kP0; p <= prof::kP5; ++p) switches = switches && !prof::phase_no_masks(p);
+    prof::PhaseCycle c;
+    c.startAfterMs = 0, c.phaseMs = 1000, c.settleMs = 0, c.cycles = 1;
+    c.phases = prof::phase_order(false, true, c.order);
+    std::vector<int> seen;
+    for (uint64_t t = 0; t <= 6000; t += 100) {
+        const prof::PhaseCycle::Step s = c.step(t, true);
+        if (s.changed && !s.done) seen.push_back(static_cast<int>(s.phase));
+    }
+    const bool cycleOk = seen == std::vector<int>{0, 1, 2, 3, 6};
+    const bool pass = orderOk && bothOk && switches && cycleOk;
+    std::printf("d3d12_multiview_gpu_profile gate GP4: order=%u/%u switches=%d cycle=%zu phases (last P%d) -> %s\n", n,
+                both, switches, seen.size(), seen.empty() ? -1 : seen.back(),
+                pass ? "PASS" : "CHECK (the masks' phase order, its switches or its cycle)");
+    check(pass, "gp4: the masks' phase comes last, as P0 with the masks off");
+    prof::PhaseCycle without;
+    without.startAfterMs = 0, without.phaseMs = 1000, without.settleMs = 0, without.cycles = 2;
+    without.phases = prof::phase_order(true, false, without.order);
+    bool sawP6 = false;
+    for (uint64_t t = 0; t <= 13000; t += 100) sawP6 = sawP6 || without.step(t, true).phase == prof::kP6;
+    std::printf("d3d12_multiview_gpu_profile gate GP4 control: a cycle without the masks' phase: P6 seen=%d -> %s\n",
+                sawP6, !sawP6 ? "FAIL as it must" : "CHECK (P6 reached without mv12_gpu_profile_mask_phase)");
+    check(!sawP6, "gp4 control: no masks' phase unless asked for");
 }
 
 struct Gpu {
@@ -181,14 +221,18 @@ bool make_gpu(Gpu& g) {
     return true;
 }
 
-// One "game" list: timed whole, a clear of the game's, then a piece of ours (`section`) of a few clears.
-void record(Gpu& g, ID3D12GraphicsCommandList* l, prof::Section section) {
+// One "game" list: timed whole, a clear of the game's, then a piece of ours (`section`) of a few clears, a part of it
+// timed on its own as `part` (none: kSections).
+void record(Gpu& g, ID3D12GraphicsCommandList* l, prof::Section section, prof::Section part = prof::kSections) {
     const uint64_t whole = prof::begin(l), whole2 = prof::stats_begin(l);
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = g.rtvHeap->GetCPUDescriptorHandleForHeapStart();
     const float colour[4] = {0.1f, 0.2f, 0.3f, 1.0f};
     l->ClearRenderTargetView(rtv, colour, 0, nullptr);
     const uint64_t ours = prof::begin(l);
-    for (int i = 0; i < 8; ++i) l->ClearRenderTargetView(rtv, colour, 0, nullptr);
+    for (int i = 0; i < 4; ++i) l->ClearRenderTargetView(rtv, colour, 0, nullptr);
+    const uint64_t inner = part < prof::kSections ? prof::begin(l) : 0;
+    for (int i = 0; i < 4; ++i) l->ClearRenderTargetView(rtv, colour, 0, nullptr);
+    prof::end(l, inner, part);
     prof::end(l, ours, section);
     prof::stats_end(l, whole2);
     prof::end(l, whole, prof::kGameLists);
@@ -225,13 +269,14 @@ void gp2_warp() {
 
     prof::Config c;
     c.stats = true;
-    c.splitPhases = true;  // (all six phases: the order checked below)
+    c.splitPhases = true;  // (all seven phases: the order checked below)
+    c.maskPhase = true;
     c.startAfterS = 0, c.phaseS = 2, c.cycles = 1, c.settleS = 0;
     if (!prof::start(g.device.Get(), g.queue.Get(), c)) {
         check(false, "gp2: the profile starts on WARP");
         return;
     }
-    constexpr int kFrames = 140;  // 100 ms a frame on the test clock: 6 phases of 2 s = 120 frames, then as configured
+    constexpr int kFrames = 160;  // 100 ms a frame on the test clock: 7 phases of 2 s = 140 frames, then as configured
     ComPtr<ID3D12CommandAllocator> alloc[kFrames];
     ComPtr<ID3D12GraphicsCommandList> list[kFrames];
     std::vector<int> phases;
@@ -246,7 +291,7 @@ void gp2_warp() {
     for (int f = 0; f < kFrames; ++f) {
         g.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc[f]));
         g.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[f].Get(), nullptr, IID_PPV_ARGS(&list[f]));
-        record(g, list[f].Get(), prof::kPerEye);
+        record(g, list[f].Get(), prof::kPerEye, prof::kAaEvaluate);
         list[f]->Close();
         ID3D12CommandList* run[] = {list[f].Get()};
         g.queue->ExecuteCommandLists(1, run);
@@ -268,11 +313,11 @@ void gp2_warp() {
     }
     g.wait();
     const prof::Counts n = prof::counts();
-    // The phases in order (the frame's own phase: P0 from 0 s, P1 from 2 s, ... P5 from 10 s, as configured from
-    // 12 s)
+    // The phases in order (the frame's own phase: P0 from 0 s, P1 from 2 s, ... P5 from 10 s, P6 from 12 s, as
+    // configured from 14 s)
     bool order = true;
     for (int f = 0; f < kFrames; ++f) {
-        const int want = f < 120 ? f / 20 : 0;
+        const int want = f < 140 ? f / 20 : 0;
         order = order && phases[f] == want;
     }
     const int secondLines = log_count("ms a frame: GPU busy") - base[1];
@@ -284,20 +329,27 @@ void gp2_warp() {
     const bool read = n.slotsRead >= kFrames - 8 && n.pairsRead >= 2 * (kFrames - 8) &&
                       n.sectionN[prof::kPerEye] >= kFrames - 8 && n.sectionN[prof::kGameLists] >= kFrames - 8 &&
                       n.sectionMs[prof::kGameLists] > 0 && n.sectionMs[prof::kGameLists] >= n.sectionMs[prof::kPerEye];
-    const bool lines = startLines == 1 && secondLines >= 8 && phaseLines == 6 && summaryLines == 1 && statsLines >= 8 &&
-                       n.lines >= 8 && n.switches == 7 && n.summary;
-    const bool pass = read && lines && order && n.statsRead > 0 && !errors && n.full == 0;
+    const bool lines = startLines == 1 && secondLines >= 8 && phaseLines == 7 && summaryLines == 1 && statsLines >= 8 &&
+                       n.lines >= 8 && n.switches == 8 && n.summary;
+    // (each piece named in the per-second line, the part timed on its own read)
+    const std::string second = log_last("ms a frame: GPU busy");
+    const bool pieces =
+        n.sectionN[prof::kAaEvaluate] >= kFrames - 8 && n.sectionMs[prof::kAaEvaluate] > 0 &&
+        n.sectionMs[prof::kAaEvaluate] <= n.sectionMs[prof::kPerEye] && second.find("evaluate") != std::string::npos &&
+        second.find("scene copies") != std::string::npos && second.find("mask plain") != std::string::npos;
+    const bool pass = read && lines && order && pieces && n.statsRead > 0 && !errors && n.full == 0;
     std::printf(
         "d3d12_multiview_gpu_profile gate GP2: frames=%llu slots_read=%llu pairs=%llu game_lists_ms=%.3f "
-        "per_eye_ms=%.3f stats=%llu late=%llu lines=%d/%d/%d/%d order=%d errors=%d -> %s\n",
+        "per_eye_ms=%.3f evaluate_ms=%.3f pieces=%d stats=%llu late=%llu lines=%d/%d/%d/%d order=%d errors=%d -> %s\n",
         static_cast<unsigned long long>(n.frames), static_cast<unsigned long long>(n.slotsRead),
         static_cast<unsigned long long>(n.pairsRead), n.sectionMs[prof::kGameLists], n.sectionMs[prof::kPerEye],
-        static_cast<unsigned long long>(n.statsRead), static_cast<unsigned long long>(n.late), startLines, secondLines,
-        phaseLines, summaryLines, order, errors,
+        n.sectionMs[prof::kAaEvaluate], pieces, static_cast<unsigned long long>(n.statsRead),
+        static_cast<unsigned long long>(n.late), startLines, secondLines, phaseLines, summaryLines, order, errors,
         pass ? "PASS" : "CHECK (the pairs read, the lines, the phases' order or the debug layer)");
     check(read, "gp2: the timestamps resolve and are read a few frames late, by section");
     check(lines, "gp2: the start, per-second, phase and summary lines appear");
-    check(order, "gp2: the phase cycle advances P0 to P5, then as configured");
+    check(order, "gp2: the phase cycle advances P0 to P6, then as configured");
+    check(pieces, "gp2: a piece timed inside ours is read on its own and named in the per-second line");
     check(n.statsRead > 0 && statsLines >= 8, "gp2: the pipeline statistics are read and logged");
     check(!errors, "gp2: the debug layer reports no error");
     const bool lateStale = n.stale > staleBefore && n.sectionN[prof::kMaskProducer] == 0;
@@ -308,7 +360,7 @@ void gp2_warp() {
         static_cast<unsigned long long>(n.sectionN[prof::kMaskProducer]),
         lateStale ? "FAIL as it must" : "CHECK (a pair resolved before its list ran was read as a time)");
     check(lateStale, "gp2 control: a pair resolved before its list ran is stale, never a time");
-    for (const char* needle : {"ms a frame: GPU busy", "gpu profile: phase P3", "summary over 1 cycle(s)"})
+    for (const char* needle : {"ms a frame: GPU busy", "gpu profile: phase P6", "summary over 1 cycle(s)"})
         std::printf("     log: %s\n", log_last(needle).c_str());
     prof::stop();
 }
@@ -317,6 +369,7 @@ void gp2_warp() {
 
 int SIM_QVFR_TEST_MAIN() {
     gp1_logic();
+    gp4_mask_phase();
     gp2_warp();
     return test_result();
 }

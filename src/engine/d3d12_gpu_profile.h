@@ -22,6 +22,7 @@ namespace simqvfr::mv12::prof {
 struct Config {
     bool stats = false;
     bool splitPhases = false;  // P4 and P5 in the cycle (mv12_gpu_profile_split_phases=1: they mix the eyes)
+    bool maskPhase = false;    // P6 in the cycle (mv12_gpu_profile_mask_phase=1: the focus screen masks off)
     uint32_t startAfterS = 60, phaseS = 20, cycles = 2, settleS = 3;
 };
 

@@ -214,17 +214,21 @@ bool read(uint32_t gen) {  // (under st.lock)
 }
 
 std::string sections_text(const Sums& g) {
-    char t[640];
+    char t[1400];
     auto c = [&](Section s) { return static_cast<unsigned long long>(g.slots ? g.n[s] / g.slots : 0); };
+    // (deferred: upscale = copy in + vectors + evaluate + hand back, and the barriers between them)
     std::snprintf(t, sizeof(t),
-                  "GPU busy %.2f (game lists %.2f + deferred list %.2f; game lists' span %.2f); deferred: upscale "
-                  "%.2f, final %.2f, tail %.2f; in the game's lists: final %.2f, post %.2f (%llu), per eye %.2f "
-                  "(%llu), mask producers %.2f (%llu), EI copies %.2f (%llu), slice copies %.2f (%llu), scene "
-                  "and AA copies %.2f (%llu)",
-                  g.busy(), g.per(kGameLists), g.per(kDeferredList), g.span(), g.per(kUpscale), g.per(kFinalDeferred),
-                  g.per(kTailDeferred), g.per(kFinalInList), g.per(kPost), c(kPost), g.per(kPerEye), c(kPerEye),
-                  g.per(kMaskProducer), c(kMaskProducer), g.per(kArgCopy), c(kArgCopy), g.per(kSliceCopy),
-                  c(kSliceCopy), g.per(kAaInputs), c(kAaInputs));
+                  "GPU busy %.2f (game lists %.2f + deferred list %.2f; game lists' span %.2f); deferred: prep %.2f, "
+                  "upscale %.2f (copy in %.2f, vectors %.2f, evaluate %.2f (%llu), hand back %.2f), tail %.2f, final "
+                  "%.2f, publish %.2f; in the game's lists: final %.2f, post %.2f (%llu), per eye %.2f (%llu), mask "
+                  "producers %.2f (%llu, eye and focus in one draw), mask plain %.2f (%llu, focus only), EI copies "
+                  "%.2f (%llu), slice copies %.2f (%llu), scene copies %.2f (%llu), AA copies %.2f (%llu)",
+                  g.busy(), g.per(kGameLists), g.per(kDeferredList), g.span(), g.per(kDeferredPrep), g.per(kUpscale),
+                  g.per(kAaCopyIn), g.per(kAaVectors), g.per(kAaEvaluate), c(kAaEvaluate), g.per(kAaHandBack),
+                  g.per(kTailDeferred), g.per(kFinalDeferred), g.per(kFinalPublish), g.per(kFinalInList), g.per(kPost),
+                  c(kPost), g.per(kPerEye), c(kPerEye), g.per(kMaskProducer), c(kMaskProducer), g.per(kMaskPlain),
+                  c(kMaskPlain), g.per(kArgCopy), c(kArgCopy), g.per(kSliceCopy), c(kSliceCopy), g.per(kSceneCopy),
+                  c(kSceneCopy), g.per(kAaInputs), c(kAaInputs));
     return t;
 }
 
@@ -273,10 +277,10 @@ void phase_log(const PhaseCycle::Step& s, int32_t was) {  // (under st.lock)
     std::string measured = "nothing measured before";
     if (was >= 0 && was < total) {
         const PhaseAgg& a = st.byIndex[was];
-        char t[900];
+        char t[1700];
         std::snprintf(t, sizeof(t), "%s, cycle %d, measured %.1f s: %.1f fps, ms a frame: %s",
-                      phase_name(static_cast<uint32_t>(was % st.cycle.phases)), was / st.cycle.phases + 1,
-                      a.ms / 1000.0, a.fps(), sections_text(a.gpu).c_str());
+                      phase_name(st.cycle.order[was % st.cycle.phases]), was / st.cycle.phases + 1, a.ms / 1000.0,
+                      a.fps(), sections_text(a.gpu).c_str());
         measured = t;
     }
     ++st.counts.switches;
@@ -291,7 +295,7 @@ void phase_log(const PhaseCycle::Step& s, int32_t was) {  // (under st.lock)
     // (the slots of its last phase still in flight are left out of the summary: a few frames of many)
     PhaseAgg p[kPhases];
     for (int32_t i = 0; i < total; ++i) {
-        PhaseAgg& a = p[i % st.cycle.phases];
+        PhaseAgg& a = p[st.cycle.order[i % st.cycle.phases]];
         a.gpu.add(st.byIndex[i].gpu);
         a.frames += st.byIndex[i].frames;
         a.ms += st.byIndex[i].ms;
@@ -301,14 +305,19 @@ void phase_log(const PhaseCycle::Step& s, int32_t was) {  // (under st.lock)
         "d3d12 multiview: gpu profile: summary over %u cycle(s): GPU busy ms a frame P0 %.2f (%.1f fps), P1 %.2f "
         "(%.1f fps), P2 %.2f (%.1f fps), P3 %.2f (%.1f fps); focus AA (P0-P1) %.2f, post and final redraw (P1-P3) "
         "%.2f, doubling and per-eye (P3-P2) %.2f, all of ours (P0-P2) %.2f ms; P4 %.2f (%.1f fps), P5 %.2f "
-        "(%.1f fps): of the doubling, stereo ExecuteIndirects (P3-P4) %.2f, stereo direct draws (P3-P5) %.2f ms%s%s",
+        "(%.1f fps): of the doubling, stereo ExecuteIndirects (P3-P4) %.2f, stereo direct draws (P3-P5) %.2f ms; P6 "
+        "%.2f (%.1f fps): focus screen masks (P0-P6) %.2f ms%s%s%s",
         st.cfg.cycles, v.busy[kP0], p[kP0].fps(), v.busy[kP1], p[kP1].fps(), v.busy[kP2], p[kP2].fps(), v.busy[kP3],
         p[kP3].fps(), v.aa, v.post, v.doubling, v.all, v.busy[kP4], p[kP4].fps(), v.busy[kP5], p[kP5].fps(),
-        v.eiDoubling, v.drawDoubling, v.whole ? "" : " (a phase without GPU data: its differences left at 0)",
-        v.split ? "" : " (P4, P5 not run: mv12_gpu_profile_split_phases=0)");
-    for (uint32_t k = 0; k < st.cycle.phases; ++k)
-        logf("d3d12 multiview: gpu profile: summary %s: %.1f s, %.1f fps, ms a frame: %s", phase_name(k),
-             p[k].ms / 1000.0, p[k].fps(), sections_text(p[k].gpu).c_str());
+        v.eiDoubling, v.drawDoubling, v.busy[kP6], p[kP6].fps(), v.masks,
+        v.whole ? "" : " (a phase without GPU data: its differences left at 0)",
+        v.split ? "" : " (P4, P5 not run: mv12_gpu_profile_split_phases=0)",
+        v.maskRun ? "" : " (P6 not run: mv12_gpu_profile_mask_phase=0, or no data)");
+    for (uint32_t k = 0; k < st.cycle.phases; ++k) {
+        const uint8_t ph = st.cycle.order[k];
+        logf("d3d12 multiview: gpu profile: summary %s: %.1f s, %.1f fps, ms a frame: %s", phase_name(ph),
+             p[ph].ms / 1000.0, p[ph].fps(), sections_text(p[ph].gpu).c_str());
+    }
     st.counts.summary = true;
 }
 
@@ -382,7 +391,8 @@ bool start(ID3D12Device* d, ID3D12CommandQueue* q, const Config& config) {
     st.cycle.phaseMs = uint64_t(std::max<uint32_t>(config.phaseS, 2)) * 1000;
     st.cycle.settleMs = std::min<uint64_t>(uint64_t(config.settleS) * 1000, st.cycle.phaseMs / 2);
     st.cycle.cycles = st.cfg.cycles;
-    st.cycle.phases = config.splitPhases ? kPhases : kBasePhases;  // (P4, P5 only on request: they mix the eyes)
+    // (P4, P5 only on request: they mix the eyes; P6 only on request: the masks off for its span)
+    st.cycle.phases = phase_order(config.splitPhases, config.maskPhase, st.cycle.order);
     st.byIndex.assign(st.cfg.cycles * st.cycle.phases, PhaseAgg{});
     for (uint32_t s = 0; s < kSlots; ++s) {
         st.allocValue[s] = s == 0 ? st.fenceNext : 0;  // (the start's list used slot 0's allocator)
@@ -411,11 +421,12 @@ bool start(ID3D12Device* d, ID3D12CommandQueue* q, const Config& config) {
         "d3d12 multiview: gpu profile: on (mv12_gpu_profile=1): timestamps around our work and each game direct list "
         "(%u frames of %u queries, resolved %u frames late on the session's queue, read %u frames late when our fence "
         "passed: never a wait), %.3f MHz; pipeline statistics %s; A/B phases: %u cycle(s) of P0-P%u, %u s each (the "
-        "first %llu s not measured), from %u s after the focus views are on",
+        "first %llu s not measured), from %u s after the focus views are on%s%s",
         kSlots, kPerSlot, kResolveLag, kReadLag, static_cast<double>(hz) / 1e6,
-        one_of(st.st != nullptr, "on (mv12_gpu_profile_stats=1)", "off"), st.cfg.cycles, st.cycle.phases - 1,
+        one_of(st.st != nullptr, "on (mv12_gpu_profile_stats=1)", "off"), st.cfg.cycles, kBasePhases - 1,
         static_cast<unsigned>(st.cycle.phaseMs / 1000), static_cast<unsigned long long>(st.cycle.settleMs / 1000),
-        config.startAfterS);
+        config.startAfterS, one_of(config.splitPhases, ", then P4, P5 (mv12_gpu_profile_split_phases=1)", ""),
+        one_of(config.maskPhase, ", then P6 (mv12_gpu_profile_mask_phase=1: the focus screen masks off)", ""));
     return true;
 }
 

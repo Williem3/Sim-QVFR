@@ -2692,6 +2692,7 @@ struct MaskCase {
     bool normals = false;
     uint32_t tail = 0;   // the heap tail a grown heap gets (0: as without the tests' limit), as ACE's near the limit
     int postPasses = 0;  // then frames in flight with this many post passes each (doubled on slice 1, the chain on)
+    bool p6 = false;     // then a few frames in the GPU profile's P6 (the masks off), then back to P0
 };
 struct MaskRun {
     int focusWrong = -1, eyesWrong = -1;
@@ -2710,6 +2711,10 @@ struct MaskRun {
     uint64_t postDoubled = 0, postRingFull = 0, postHeld = 0;  // (postPasses) over the loaded frames
     int postFrames = 0;
     bool tables = false;  // the heap got our mask tables
+    // (p6) in P6: focus pixels against the analytic mask and the eye mask magnified, producer refusals counted; then
+    // back in P0: focus pixels against the analytic mask
+    int p6Wrong = -1, p6Magnified = -1, p6BackWrong = -1;
+    uint64_t p6Refused = 0;
 };
 MaskRun screen_mask_run(Run& r, const std::function<int(const char*)>& errors, const MaskCase& mc) {
     MaskRun out;
@@ -3214,6 +3219,18 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 }
         }
     }
+    if (mc.p6) {  // the GPU profile's P6: as a refused producer leaves it (not counted), then the masks again in P0
+        const uint64_t refusedP6 = mv::screen_mask_counts().producerRefused;
+        prof::test_phase(prof::kP6);
+        frames(6, false);
+        double edge[2];
+        measure(out.p6Wrong, out.p6Magnified, edge);
+        out.p6Refused = mv::screen_mask_counts().producerRefused - refusedP6;
+        prof::test_phase(-1);
+        frames(6, false);
+        int magnified = 0;
+        measure(out.p6BackWrong, magnified, edge);
+    }
     if (mc.on && !mc.nonRoomDepth && !mc.halfRes) {  // a draw whose index isn't the value resolved: the eye mask
         cbWords[128 + 21] = kMaskIndex + 1;
         record();
@@ -3550,7 +3567,9 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     c.on = false;
     const MaskRun off = screen_mask_run(r, errors, c);
     c.on = true;
+    c.p6 = true;
     const MaskRun on = screen_mask_run(r, errors, c);
+    c.p6 = false;
     const int changed0 = log_count("screen masks: mask texture changed") - changedStart;  // (one texture: none)
     MaskCase st;
     st.stereo = st.linear = st.inFlight = st.churn = true;
@@ -3610,6 +3629,21 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
         on.otherIndexWrong == off.focusWrong ? "FAIL as it must" : "CHECK (another index read our slice)");
     check(on.otherIndexWrong == off.focusWrong,
           "screen masks: a draw whose index differs from the value resolved reads the eye mask (the guard per draw)");
+    // The GPU profile's P6 (mv12_gpu_profile_mask_phase): the masks off as a refused producer leaves them (the eye
+    // mask magnified, as the masks off at the session), not counted as refused; back in P0 the masks right again.
+    const bool p6Pass = on.p6Magnified == 0 && on.p6Wrong == off.focusWrong && on.p6Refused == 0 &&
+                        on.p6BackWrong == 0 && on.errors == 0;
+    std::printf(
+        "d3d12 multiview gate screen masks profile P6: focus_wrong=%d (masks off: %d) magnified_wrong=%d refused=%llu; "
+        "back in P0 focus_wrong=%d -> %s\n",
+        on.p6Wrong, off.focusWrong, on.p6Magnified, static_cast<unsigned long long>(on.p6Refused), on.p6BackWrong,
+        p6Pass ? "PASS" : "CHECK (P6 not as the masks off, counted as refused, or P0 not right after it)");
+    std::printf(
+        "d3d12 multiview gate screen masks profile P6 control: P0's focus views against the eye mask magnified, "
+        "magnified_wrong=%d -> %s\n",
+        on.magnifiedWrong, on.magnifiedWrong > 0 ? "FAIL as it must" : "CHECK (P0 can't be told from P6)");
+    check(p6Pass, "screen masks: the GPU profile's P6 turns the masks off as a refused producer would, P0 after it");
+    check(on.magnifiedWrong > 0, "screen masks: control, P0's focus views aren't the eye mask magnified");
     // ACE's path: a stereo material doubled by its twin (focus_pass), a bilinear sampler, frames in flight; then the
     // mask texture let go and made again at the same index, and the lists moved to a heap made later.
     const bool acePass = good(ace) && ace.held && ace.churnWrong == 0;
@@ -3638,8 +3672,10 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     // pipeline in turn. Its focus views from our texture at full focus density; the hi-Z reader untouched.
     MaskCase half;
     half.halfRes = true;
+    half.p6 = true;
     const MaskRun halfOn = screen_mask_run(r, errors, half);
     half.on = false;
+    half.p6 = false;
     const MaskRun halfOff = screen_mask_run(r, errors, half);
     const bool halfPass = good(halfOn) && halfOn.hizWrong == 0 && halfOn.hizPixels > 0;
     std::printf(
@@ -3661,6 +3697,14 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
           "through the same register keeps the game's texture");
     check(halfOff.focusWrong > 0 && halfOff.eyesWrong == 0 && halfOff.errors == 0,
           "screen masks: control, the half-resolution mask off magnifies the eye's mask in the focus views");
+    // ... and P6 on the half-resolution mask (our texture's producer not drawn): its focus views as the masks off.
+    const bool halfP6 = halfOn.p6Wrong == halfOff.focusWrong && halfOn.p6Refused == 0 && halfOn.p6BackWrong == 0;
+    std::printf(
+        "d3d12 multiview gate screen masks half resolution profile P6: focus_wrong=%d (masks off: %d) "
+        "magnified_wrong=%d refused=%llu; back in P0 focus_wrong=%d -> %s\n",
+        halfOn.p6Wrong, halfOff.focusWrong, halfOn.p6Magnified, static_cast<unsigned long long>(halfOn.p6Refused),
+        halfOn.p6BackWrong, halfP6 ? "PASS" : "CHECK (P6 not as the masks off, or P0 not right after it)");
+    check(halfP6, "screen masks: P6 on a mask that isn't a room as the masks off, P0 right after it");
     // The hi-Z reader always first, one root signature for both: each buffer's index is copied, so the materials'
     // value is read back too (the copy taken once per list and root signature never read it).
     MaskCase first;

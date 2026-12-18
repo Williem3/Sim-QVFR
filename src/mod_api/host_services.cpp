@@ -919,6 +919,8 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.gpuProfile = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile", 0, ini) != 0;
         o.gpuProfileStats = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_stats", 0, ini) != 0;
         o.gpuProfileSplitPhases = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_split_phases", 0, ini) != 0;
+        o.gpuProfileMaskPhase = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_mask_phase", 0, ini) != 0;
+        o.gpuProfileSettleS = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_settle_s", 3, ini);
         o.gpuProfileStartS = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_start_s", 60, ini);
         o.gpuProfilePhaseS = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_phase_s", 20, ini);
         o.gpuProfileCycles = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_cycles", 2, ini);
