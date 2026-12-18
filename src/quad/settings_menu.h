@@ -377,6 +377,9 @@ struct MenuFit {
     bool peripheryCapped = false, focusCapped = false;
     bool peripheryByRoom = false;  // the periphery is held because the focus views use the width
     bool peripheryRaised = false;  // asked below the path's least periphery (cornerFit): raised to it
+    // Asked other than the launch's in a game whose periphery waits for its next start (MenuLaunch::peripheryNextStart:
+    // Assetto Corsa): the launch's in effect until then (smaller asks too; a larger one is capped by the fit already).
+    bool peripheryHeld = false;
     double periphery = 0, focusWidth = 0, focusHeight = 0;  // in effect
     double densityX = 0, densityY = 0;                      // in effect, percent of native
     double wantFocusWidth = 0, wantFocusHeight = 0;         // density x box

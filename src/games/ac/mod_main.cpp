@@ -104,7 +104,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.24";
+constexpr const char* kVersion = "0.9.25";
 // 0.9.22: the player's own settings (settings.json), counted by the surface gate.
 constexpr const char* kPlayerKeys[] = {"ac_w3_follow"};
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;

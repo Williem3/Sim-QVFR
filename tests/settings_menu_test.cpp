@@ -752,6 +752,27 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             g.launch.liveResolution = false;
             check(!noted(g, kNote) && noted(g, L"Resolution changes apply at the next launch in this game"),
                   "no live resolution: the old note, not the periphery's");
+            // 2026-12-17 (Assetto Corsa 0.9.25): the periphery at the next start: any value other than the launch's
+            // (50%) says what is drawn now, smaller too; the launch's itself says nothing more. Control: a game whose
+            // periphery is live only says it above the launch size (as before).
+            g.launch.liveResolution = true;
+            const auto value = [](SettingsMenu m, int periphery) {
+                m.values.periphery = periphery;
+                return go(m, MenuPage::Picture) ? line_of(m, MenuItem::Periphery).value : std::wstring(L"?");
+            };
+            const std::wstring smaller = value(g, 30), larger = value(g, 70), same = value(g, 50);
+            SettingsMenu live = g;
+            live.launch.peripheryNextStart = false;
+            const std::wstring liveSmaller = value(live, 30), liveLarger = value(live, 70);
+            std::printf("    next start: %ls | %ls | %ls; live: %ls | %ls\n", smaller.c_str(), larger.c_str(),
+                        same.c_str(), liveSmaller.c_str(), liveLarger.c_str());
+            SettingsMenu low = g;
+            low.values.periphery = 30;
+            check(smaller == L"30%  (50% now)" && larger.find(L"(50% now)") != std::wstring::npos && same == L"50%" &&
+                      noted(low, kNote) && !noted(low, L"does not fit this launch") && menu_fit(low).periphery == 50,
+                  "the periphery at the next start: 30% shows (50% now), 70% too, 50% plain; its note, no fit note");
+            check(liveSmaller == L"30%" && liveLarger.find(L"(50% now)") != std::wstring::npos,
+                  "control: a game with a live periphery: 30% plain, 70% capped (as before)");
         }
         {
             // Assetto Corsa (2026-12-09), its menu from its GameFeatures as the layer takes them (menu_features.h), its

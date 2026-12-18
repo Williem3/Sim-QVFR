@@ -2,6 +2,7 @@
 // writing the menu's changes back.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -131,14 +132,25 @@ void live_resolution(const LiveSettings& l) {
     lastFit.set = true;
     lastFit.wanted = wanted;
     lastFit.fit = fit;
-    logf("live: periphery %.0f%% of native, focus density %.0f%% x %.0f%% (focus views %.0f%% x %.0f%% of the native "
-         "eye; launch %.0f%%, %.0f%% x %.0f%%)%s%s",
-         fit.outer * 100, fit.focus / l.focusFraction * 100, fit.focusHeight / experiment.focus_y() * 100,
-         fit.focus * 100, fit.focusHeight * 100, launch.outer * 100, launch.focus * 100, launch.focusHeight * 100,
-         fit.focusCapped ? " (focus capped: larger than the launch target allows)" : "",
-         fit.outerCapped ? (fit.outerByRoom ? " (periphery capped: the focus views use the width)"
-                                            : " (periphery capped: larger than the launch target allows)")
-                         : "");
+    // A game whose periphery waits for its next start (Assetto Corsa): it still draws the launch's; the asked value is
+    // saved for its next start (said here only: nothing handed or composed changes).
+    const bool held = !fit.outerCapped && game->qvfr_periphery_next_start() &&
+                      std::lround(wanted.outer * 100) != std::lround(launch.outer * 100);
+    char heldText[96] = "";
+    if (held)
+        std::snprintf(heldText, sizeof(heldText),
+                      " (periphery %.0f%% asked: the game draws the launch's until its next start)", wanted.outer * 100);
+    logf(
+        "live: periphery %.0f%% of native, focus density %.0f%% x %.0f%% (focus views %.0f%% x %.0f%% of the native "
+        "eye; launch %.0f%%, %.0f%% x %.0f%%)%s%s",
+        (held ? launch.outer : fit.outer) * 100, fit.focus / l.focusFraction * 100,
+        fit.focusHeight / experiment.focus_y() * 100, fit.focus * 100, fit.focusHeight * 100, launch.outer * 100,
+        launch.focus * 100, launch.focusHeight * 100,
+        fit.focusCapped ? " (focus capped: larger than the launch target allows)" : "",
+        held              ? heldText
+        : fit.outerCapped ? (fit.outerByRoom ? " (periphery capped: the focus views use the width)"
+                                             : " (periphery capped: larger than the launch target allows)")
+                          : "");
 }
 
 // Frame generation's live keys (framegen_live_*: each logs its own change). Alone when nothing else changed

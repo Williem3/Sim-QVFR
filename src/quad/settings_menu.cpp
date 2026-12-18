@@ -1041,6 +1041,13 @@ MenuFit menu_fit(const SettingsMenu& menu) {
     f.focusCapped = fit.focusCapped;
     f.densityX = f.focusWidth * 100 / v.width;
     f.densityY = f.focusHeight * 100 / v.height;
+    // The game draws the launch's periphery until its next start, whatever is asked (display only: what is saved and
+    // handed stays the asked value).
+    if (menu.launch.peripheryNextStart && !f.peripheryCapped &&
+        std::lround(v.periphery) != std::lround(menu.launch.outer)) {
+        f.periphery = menu.launch.outer;
+        f.peripheryCapped = f.peripheryHeld = true;
+    }
     return f;
 }
 
@@ -1339,7 +1346,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     const auto periphery = [&](double density) {
         return pixels(l, density * menu.values.crop_width() / 100, density * menu.values.crop_height() / 100);
     };
-    if (f.peripheryCapped && f.peripheryByRoom)
+    if (f.peripheryHeld) {
+        // (the Resolution section's note above says it applies at the next launch)
+    } else if (f.peripheryCapped && f.peripheryByRoom)
         notes.push_back(
             known ? lang::trf(L"Periphery needs {needed} px, the focus area leaves {left}: lower Focus density or "
                               L"size to make room",
