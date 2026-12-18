@@ -283,8 +283,13 @@ pass and switches them in. What each side does:
   `focus cull: pipeline P is an
   instance culling (...)`, `... is the culling's finalize (...)`, `focus cull proof identity|focus: ... -> PASS|CHECK`,
   each second `focus cull on: last second ...`, and `focus cull: OFF for the session (why)`. The game's culling
-  buffers are held (a reference of the core's) while followed; a copy that doesn't fit the core's is dropped; a buffer
-  replaced more than 8 times, an enhanced barrier on one, a culling or finalize shader with a UAV beyond its named ones
+  buffers are held (a reference of the core's) while followed; a copy that doesn't fit the core's is dropped. A game may
+  run several cullings with buffers of their own (ACE: two sets in turn): each is a **setup**, keyed by its visible-
+  instances buffer, with its own buffers of the core's at the game's sizes (made again only when one's size changes),
+  let go after 300 frames unused; past 8 setups or 1 GB of the core's buffers (or the memory guard) a setup isn't
+  culled (ocus cull: setup N NOT culled (...): its focus draws read the game's commands). Lines: ocus cull:
+  setup N: visible instances P (B), counts P (B); its first dispatch with two frustums|one frustum. An enhanced
+  barrier on a followed buffer, a culling or finalize shader with a UAV beyond its named ones
   (refused at its reflection), or a list drawing from the core's commands submitted before the list that culls them
   turn it off. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
   into the room targets or none (the game's pipelines draw every eye): a depth prepass is never tested `EQUAL` by the

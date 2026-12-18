@@ -5142,6 +5142,167 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                             legacy.c.off, !legacy.c.off ? "FAIL as it must" : "CHECK (off without one)");
                 check(!legacy.c.off, "focus cull control: legacy barriers leave it on");
             }
+            // Two culling setups in one frame, interleaved (ACE: two buffer sets, frames in flight, and more views): a
+            // second set of visible instances, counts and commands, its culling and finalize between the first's. Each
+            // is followed as its own setup with its own buffers of ours, neither replaces the other, both proofs pass.
+            // Then the second unused for a few frames is let go; made again past the bytes cap it isn't culled (said),
+            // the first still is, and focus culling stays on.
+            {
+                ComPtr<ID3D12Resource> instancesB =
+                                           buffer(def, 1024, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true),
+                                       countsB = buffer(def, 256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true),
+                                       commandsB = buffer(def, 256, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
+                {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+                    uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    uv.Format = DXGI_FORMAT_R32_TYPELESS;
+                    uv.Buffer.NumElements = 1024 / 4;
+                    uv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                    r.device->CreateUnorderedAccessView(instancesB.Get(), nullptr, &uv, cpuAt(9));
+                    uv.Format = DXGI_FORMAT_UNKNOWN;
+                    uv.Buffer = {0, 8, 4, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+                    r.device->CreateUnorderedAccessView(countsB.Get(), nullptr, &uv, cpuAt(10));
+                    uv.Buffer = {0, 8, 32, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+                    r.device->CreateUnorderedAccessView(commandsB.Get(), nullptr, &uv, cpuAt(14));
+                    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+                    sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    sv.Buffer = {0, 8, 4, D3D12_BUFFER_SRV_FLAG_NONE};
+                    r.device->CreateShaderResourceView(countsB.Get(), &sv, cpuAt(12));
+                }
+                struct Set {
+                    ID3D12Resource *instances, *counts, *commands;
+                    UINT inst, cnt, cntSrv, cmd;
+                };
+                const Set sets[2] = {{instances.Get(), countsBuf.Get(), commands.Get(), 1, 2, 4, 6},
+                                     {instancesB.Get(), countsB.Get(), commandsB.Get(), 9, 10, 12, 14}};
+                auto both = [&](bool withB) {
+                    fill_templates();
+                    r.allocator->Reset();
+                    r.list->Reset(r.allocator.Get(), nullptr);
+                    auto move = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+                        r.list->ResourceBarrier(1, &b);
+                    };
+                    const UINT n = withB ? 2 : 1;
+                    for (UINT k = 0; k < n; ++k) {
+                        const Set& st = sets[k];
+                        move(st.counts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                        r.list->CopyBufferRegion(st.counts, 0, templates.Get(), 0, 32);
+                        move(st.counts, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        move(st.commands, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                        r.list->CopyBufferRegion(st.commands, 0, templates.Get(), 256, 256);
+                        move(st.commands, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        move(st.instances, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    }
+                    ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+                    r.list->SetDescriptorHeaps(1, heaps);
+                    r.list->SetComputeRootSignature(cullRoot.Get());
+                    r.list->SetPipelineState(cullPso.Get());
+                    uint32_t k54[54] = {};
+                    const float one = 1.0f;
+                    for (int i = 0; i < 4; ++i) {
+                        std::memcpy(&k54[5 * i], &one, 4);
+                        std::memcpy(&k54[28 + 5 * i], &one, 4);
+                    }
+                    k54[23] = 1, k54[49] = 1, k54[52] = 1;
+                    for (UINT k = 0; k < n; ++k) {  // (the cullings one after the other: A's, then B's)
+                        r.list->SetComputeRootDescriptorTable(1, gpuAt(0));
+                        r.list->SetComputeRootDescriptorTable(2, gpuAt(sets[k].inst));
+                        r.list->SetComputeRootDescriptorTable(3, gpuAt(sets[k].cnt));
+                        r.list->SetComputeRootDescriptorTable(4, gpuAt(3));
+                        r.list->SetComputeRoot32BitConstants(0, 54, k54, 0);
+                        r.list->Dispatch(1, 1, 1);
+                    }
+                    for (UINT k = 0; k < n; ++k) {
+                        D3D12_RESOURCE_BARRIER ub{};
+                        ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        ub.UAV.pResource = sets[k].counts;
+                        r.list->ResourceBarrier(1, &ub);
+                        move(sets[k].counts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    }
+                    r.list->SetComputeRootSignature(finRoot.Get());
+                    r.list->SetPipelineState(finPso.Get());
+                    for (UINT k = 0; k < n; ++k) {  // (the finalizes, B's first: interleaved)
+                        const Set& st = sets[n - 1 - k];
+                        r.list->SetComputeRootDescriptorTable(0, gpuAt(0));
+                        r.list->SetComputeRootDescriptorTable(1, gpuAt(st.cntSrv));
+                        r.list->SetComputeRootDescriptorTable(2, gpuAt(5));
+                        r.list->SetComputeRootDescriptorTable(3, gpuAt(st.cmd));
+                        r.list->Dispatch(1, 1, 1);
+                    }
+                    for (UINT k = 0; k < n; ++k) {
+                        const Set& st = sets[k];
+                        move(st.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                        move(st.instances, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        move(st.counts, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    }
+                    r.list->Close();
+                    ID3D12CommandList* lists[] = {r.list.Get()};
+                    r.queue->ExecuteCommandLists(1, lists);
+                    r.wait();
+                    mv::frame_from(g, 1.0, 0);
+                };
+                auto frames_of = [&](bool withB, int nFrames, const mv::FocusCullTest& t, const char* what) {
+                    mv::set_focus_cull(1, 1, t);
+                    for (int i = 0; i < nFrames; ++i) both(withB);
+                    return Seen{mv::focus_cull_counts(true), errors(what)};
+                };
+                const mv::FocusCullCounts s0 = mv::focus_cull_counts(true);
+                const Seen two = frames_of(true, 4, plain, "focus cull: two setups in one frame");
+                const bool twoOk = two.c.setups == 2 && two.c.proofPass >= s0.proofPass + 4 &&
+                                   two.c.proofCheck == s0.proofCheck && two.c.refollows == s0.refollows &&
+                                   two.errors == 0 && !two.c.off && two.c.setupsRefused == s0.setupsRefused;
+                std::printf(
+                    "d3d12 multiview gate FC5 two setups: followed=%llu not_culled=%llu proofs pass=%llu check=%llu "
+                    "refollows=%llu errors=%d off=%d -> %s\n",
+                    static_cast<unsigned long long>(two.c.setups),
+                    static_cast<unsigned long long>(two.c.setupsRefused - s0.setupsRefused),
+                    static_cast<unsigned long long>(two.c.proofPass - s0.proofPass),
+                    static_cast<unsigned long long>(two.c.proofCheck - s0.proofCheck),
+                    static_cast<unsigned long long>(two.c.refollows - s0.refollows), two.errors, two.c.off,
+                    twoOk ? "PASS" : "CHECK (a setup replaced the other, a proof failed, or it went off)");
+                check(twoOk,
+                      "focus cull: two culling setups in one frame are each followed with buffers of their own, both "
+                      "proofs equal, nothing replaced");
+                mv::FocusCullTest idle = plain;
+                idle.idleFrames = 3;
+                const Seen alone = frames_of(false, 6, idle, "focus cull: the second setup unused");
+                const bool letGo = alone.c.setups == 1 && alone.c.setupsLetGo > two.c.setupsLetGo && alone.errors == 0;
+                std::printf("d3d12 multiview gate FC5 idle: setups=%llu let go=%llu errors=%d -> %s\n",
+                            static_cast<unsigned long long>(alone.c.setups),
+                            static_cast<unsigned long long>(alone.c.setupsLetGo - two.c.setupsLetGo), alone.errors,
+                            letGo ? "PASS" : "CHECK (an unused setup kept)");
+                check(letGo, "focus cull: a setup unused for its frames is let go");
+                mv::FocusCullTest capped = plain;
+                capped.mostBytes = 2048;  // (the first's buffers of ours fit; a second set's visible instances don't)
+                const Seen cap = frames_of(true, 3, capped, "focus cull: the second setup past the cap");
+                const bool capOk = cap.c.setups == 2 && cap.c.setupsRefused == alone.c.setupsRefused + 1 &&
+                                   cap.c.proofPass > alone.c.proofPass && cap.c.proofCheck == alone.c.proofCheck &&
+                                   !cap.c.off && cap.errors == 0;
+                std::printf(
+                    "d3d12 multiview gate FC5 cap: setups=%llu not culled=%llu first's proofs pass=%llu check=%llu "
+                    "off=%d errors=%d -> %s\n",
+                    static_cast<unsigned long long>(cap.c.setups),
+                    static_cast<unsigned long long>(cap.c.setupsRefused - alone.c.setupsRefused),
+                    static_cast<unsigned long long>(cap.c.proofPass - alone.c.proofPass),
+                    static_cast<unsigned long long>(cap.c.proofCheck - alone.c.proofCheck), cap.c.off, cap.errors,
+                    capOk ? "PASS" : "CHECK (past the cap: off, or the first not culled)");
+                check(capOk, "focus cull: a setup past the bytes cap isn't culled; the others are, and it stays on");
+                std::printf(
+                    "d3d12 multiview gate FC5 cap control: the same frames under no cap, not culled=%llu -> %s\n",
+                    static_cast<unsigned long long>(two.c.setupsRefused - s0.setupsRefused),
+                    two.c.setupsRefused == s0.setupsRefused ? "FAIL as it must" : "CHECK (refused without a cap)");
+                check(two.c.setupsRefused == s0.setupsRefused, "focus cull control: without the cap both are culled");
+                for (const char* needle : {"focus cull: setup 2:", "NOT culled (our", "let go ("})
+                    std::printf("     log: %s\n", log_last(needle).c_str());
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1100));  // (the per-second line)
             mv::frame_from(g, 1.0, 0);
             const bool secondLine = !log_last("d3d12 multiview: focus cull on: last second").empty();
