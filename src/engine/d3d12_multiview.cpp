@@ -6035,6 +6035,9 @@ const char* final_tail(ID3D12Resource* const* reads, const DXGI_FORMAT* formats,
             for (auto it = post.tailDrawn.begin(); it != post.tailDrawn.end();)
                 it = std::find(found.begin(), found.end(), it->first) == found.end() ? post.tailDrawn.erase(it) : ++it;
     }
+    // (each change of what the final pass reads, the first one too: a run without a tail says so once)
+    static std::atomic<int> saidMismatch{-1};
+    if (!changed && found.empty() && saidMismatch.exchange(mismatch ? 1 : 0) != (mismatch ? 1 : 0)) changed = true;
     if (changed && say(kSayTail, 32)) {
         if (found.empty()) {
             logf("d3d12 multiview: post: chain off: no display tail now (the final pass reads %s): %s",
@@ -11138,11 +11141,17 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     // What the game wrote after the final pass in this submission (its own list after it, the lists after that one):
     // a texture the final pass reads among them would be read as written later.
     std::vector<ID3D12Resource*> later;
+    // (the submission's lists, for a read-only texture read as it is: read_as_is_refusal; the submitting thread owns
+    // them for this call)
+    std::vector<const ListState*> submission;
+    bool allFollowed = true;
     AcquireSRWLockShared(&listLock);
     bool after = false, laterFull = false;
     for (UINT i = 0; i < n; ++i) {
         const auto it = lists.find(reinterpret_cast<List*>(cmds[i]));
+        allFollowed = allFollowed && it != lists.end() && it->second;
         if (it == lists.end() || !it->second) continue;
+        submission.push_back(it->second.get());
         const std::vector<ID3D12Resource*>& w = it->second->allWrites;
         if ((cmds[i] == f.gameList || after) && it->second->allWritesFull) laterFull = true;
         if (cmds[i] == f.gameList) {
@@ -11216,8 +11225,34 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         D3D12_RESOURCE_STATES st{};
         const char* w = "";
         if (!deferred_read_state(res, st, w)) {
-            why = w;
-            break;
+            // (a read-only texture the game's pass read here with no barrier: read as it is, no barrier of ours)
+            bool barrier = false, written = false;
+            for (const ListState* ls : submission) {
+                const auto b = ls->states.lower_bound({res, 0});
+                barrier = barrier || (b != ls->states.end() && b->first.first == res);
+                written = written || ls->allWritesFull ||
+                          std::find(ls->allWrites.begin(), ls->allWrites.end(), res) != ls->allWrites.end();
+            }
+            const char* asIs =
+                read_as_is_refusal(static_cast<uint32_t>(real_desc(res).Flags), allFollowed, barrier, written);
+            if (asIs) {
+                why = w;
+                break;
+            }
+            static SeenOnce<const void*, 32> asIsSaid;
+            static std::mutex asIsLock;
+            bool tell = false;
+            {
+                std::lock_guard<std::mutex> lock(asIsLock);
+                tell = asIsSaid.first(res);
+            }
+            if (tell)
+                logf(
+                    "d3d12 multiview: focus aa: deferred: %s read as it is (made read-only, no barrier on it or write "
+                    "to it in the game's submission, which read it there: COMMON promoted implicitly, or a read "
+                    "state; no barrier of ours), not refused for: %s",
+                    describe_read(res, whyAt < readWhere.size() ? readWhere[whyAt] : UINT32_MAX).c_str(), w);
+            continue;
         }
         if (st & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) continue;
         D3D12_RESOURCE_BARRIER b{};

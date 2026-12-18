@@ -5499,12 +5499,13 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     deferredOk ? "PASS" : "CHECK (see the FAIL lines)");
                 fake.pattern = nullptr;
                 // Slot 102 a texture made in PIXEL_SHADER_RESOURCE that no barrier ever moved: its initial state is
-                // its state (it can't be promoted out of it or decay): drawn again. Control 1: one made in COMMON.
+                // its state (it can't be promoted out of it or decay): drawn again. Control 1: a writable one made in COMMON.
                 D3D12_RESOURCE_DESC fd = expo->GetDesc();
                 ComPtr<ID3D12Resource> fresh, freshCommon;
                 r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &fd,
                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
                                                   IID_PPV_ARGS(&fresh));
+                fd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;  // (writable: no read as it is)
                 r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &fd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                   IID_PPV_ARGS(&freshCommon));
                 r.device->CreateShaderResourceView(fresh.Get(), &sv2, cpuAt(big.Get(), 102));
@@ -5522,7 +5523,7 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                 mv::deferred_counts(l1, fin1, x1);
                 const bool unknownRefused = x1 == x0 + 1 && fin1 == fin0 && initialTaken;
                 std::printf(
-                    "d3d12 multiview gate focus aa deferred control: a texture made in COMMON, never moved, "
+                    "d3d12 multiview gate focus aa deferred control: a writable texture made in COMMON, never moved, "
                     "redrawn=%llu "
                     "-> %s\n",
                     static_cast<unsigned long long>(fin1 - fin0),
@@ -6866,6 +6867,7 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                     const D3D12_CPU_DESCRIPTOR_HANDLE hzRtv = hzHeap->GetCPUDescriptorHandleForHeapStart();
                     r.device->CreateRenderTargetView(hiZ.Get(), nullptr, hzRtv);
                     bool hiZPass = false, slice0Writer = false;
+                    UINT finalTable = 600;     // (C, the veil, the exposure; the read-only variants swap the veil)
                     auto finalArmed = [&]() {  // F: the final pass, the mod's trigger armed before its draw
                         begin(tonemapPso.Get());
                         D3D12_RESOURCE_BARRIER b3[3] = {};
@@ -6896,7 +6898,7 @@ float2 main(float4 pos : SV_Position, float4 cur : SCREEN_POS, float4 old : SCRE
                         r.list->RSSetViewports(1, &whole);
                         r.list->RSSetScissorRects(1, &sc);
                         r.list->SetGraphicsRootSignature(gRoot.Get());
-                        r.list->SetGraphicsRootDescriptorTable(0, gpuAt(600));
+                        r.list->SetGraphicsRootDescriptorTable(0, gpuAt(finalTable));
                         r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         r.list->DrawInstanced(3, 1, 0, 0);
                         for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
@@ -7406,6 +7408,75 @@ float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0
                     check(tailAaOk && tailCtlMarked == 0,
                           "focus aa with a display tail: the tail's passes drawn again after the AA in our deferred "
                           "list carry the AA into the focus image; drawn once (before it), they can't");
+                    // ACE's lensDirt: the final pass also reads a read-only texture made where the core didn't see it
+                    // and never moved by a barrier (made in COMMON: promoted implicitly; or made in a read state).
+                    // Our deferred list reads it as it is (no barrier), as the game's pass did: the final pass drawn
+                    // again there, no debug error. Control: the same with ALLOW_RENDER_TARGET (a state the core can't
+                    // know): refused, as before.
+                    int asIsDone[2] = {}, rtDone = 0;
+                    {
+                        D3D12_RESOURCE_DESC dd = colour->GetDesc();
+                        dd.Width = 7, dd.Height = 5;  // (no veil level: read as it is by the redraw in the game's list)
+                        dd.MipLevels = 1;
+                        dd.DepthOrArraySize = 1;
+                        dd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                        ComPtr<ID3D12Resource> dirt[3];
+                        {
+                            const mv::OwnScope own;  // (made where the core doesn't see it, as ACE's lensDirt)
+                            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd,
+                                                              D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                              IID_PPV_ARGS(&dirt[0]));
+                            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd,
+                                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                              IID_PPV_ARGS(&dirt[1]));
+                            dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd,
+                                                              D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                              IID_PPV_ARGS(&dirt[2]));
+                        }
+                        for (UINT k = 0; k < 3; ++k) {  // tables 1500, 1510, 1520: C, dirt k, the exposure
+                            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 1500 + 10 * k), cpuAt(stage.Get(), 7),
+                                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                            r.device->CreateShaderResourceView(dirt[k].Get(), &sv2, cpuAt(stage.Get(), 10 + k));
+                            r.device->CopyDescriptorsSimple(
+                                1, cpuAt(big.Get(), 1501 + 10 * k), cpuAt(stage.Get(), 10 + k),
+                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);  // (as a game does)
+                            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 1502 + 10 * k), cpuAt(stage.Get(), 2),
+                                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        }
+                        auto doneWith = [&](UINT k) {
+                            finalTable = 1500 + 10 * k;
+                            frameAce(true);  // (its reads learned)
+                            uint64_t a0 = 0, d0 = 0, x0 = 0, a1 = 0, d1 = 0, x1 = 0;
+                            mv::deferred_counts(a0, d0, x0);
+                            for (int fr = 0; fr < 4; ++fr) frameAce(true);
+                            mv::deferred_counts(a1, d1, x1);
+                            finalTable = 600;
+                            std::printf(
+                                "  (read-only variant %u: deferred lists %llu, drawn again %llu, refused %llu; "
+                                "read as it is lines %d)\n",
+                                k, static_cast<unsigned long long>(a1 - a0), static_cast<unsigned long long>(d1 - d0),
+                                static_cast<unsigned long long>(x1 - x0), log_count("read as it is (made"));
+                            return static_cast<int>(d1 - d0);
+                        };
+                        asIsDone[0] = doneWith(0);
+                        asIsDone[1] = doneWith(1);
+                        rtDone = doneWith(2);
+                        frameAce(true);
+                    }
+                    const bool asIsOk = asIsDone[0] == 4 && asIsDone[1] == 4 && errors("read as it is") == 0;
+                    std::printf(
+                        "d3d12 multiview gate focus aa read-only texture: made unseen and never barriered, read by "
+                        "the final pass: drawn again in our deferred list %d of 4 (made in COMMON), %d of 4 (made in "
+                        "PIXEL_SHADER_RESOURCE), debug errors 0 -> %s\n",
+                        asIsDone[0], asIsDone[1], asIsOk ? "PASS" : "CHECK");
+                    std::printf(
+                        "d3d12 multiview gate focus aa read-only texture control: the same with ALLOW_RENDER_TARGET, "
+                        "drawn again %d of 4 -> %s\n",
+                        rtDone, rtDone == 0 ? "FAIL as it must" : "CHECK (read as it is)");
+                    check(asIsOk && rtDone == 0,
+                          "focus aa: a read-only texture the game's final pass reads with no barrier in the submission "
+                          "is read as it is by our deferred redraw; a writable one stays refused");
                     mv::deferred_counts(fl1, ff1, fx1);
                     std::printf(
                         "  (ace fixture: deferred lists %llu, final pass drawn again %llu, refused %llu; in the "

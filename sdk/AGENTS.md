@@ -516,7 +516,11 @@ pass and switches them in. What each side does:
   room the focus AA needs whose end state isn't exact, a hand-back target the final pass doesn't read, a texture the final
   pass reads written again later in the submission (by a copy, resolve, clear, UAV clear or draw), a descriptor it
   reads rewritten after recording, a root UAV, a predicated draw, a shading-rate image, a capture frames old or of a
-  list reset before it was submitted. The reads are checked first: a refused frame runs none of its focus AA. The focus AA takes its rooms as they are at the end of the
+  list reset before it was submitted. A texture the game made read-only (no render target, depth, UAV or simultaneous
+  access) with no barrier on it and no write to it in the submission, which the game's own pass reads there, is read
+  as it is with no barrier of ours (COMMON promoted implicitly, or a read state; appended 2026-12-17: `focus aa:
+  deferred: texture ... read as it is ...`, once per texture). The reads are checked first: a refused frame runs none
+  of its focus AA. The focus AA takes its rooms as they are at the end of the
   submission (what the final pass drawn again reads); a room written after the trigger is named once (`focus aa:
   deferred: eye E's <role> room ... written after its trigger: N write(s) in the trigger's list after it, M into slice
   1 ...: <writers>; ...`), not refused. Work

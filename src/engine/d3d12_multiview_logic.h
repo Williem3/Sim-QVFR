@@ -1173,6 +1173,25 @@ inline const char* book_refusal(bool tracking, bool found, uint32_t state, bool 
     return nullptr;
 }
 
+// A texture the game's own pass reads as a shader resource in the submission our deferred list follows, made read-only
+// (no render target, depth, UAV or simultaneous access: only a copy or a barrier can change its state), with no
+// barrier on it and nothing written to it in that submission (every list of it followed): the game read it legally in
+// the state it has now, which is COMMON (a non-simultaneous texture is promoted implicitly to a shader-resource state
+// and decays back at the end of ExecuteCommandLists) or a read state it was made in or moved to before. Our list reads
+// it as it is, with no barrier of ours (its exact state isn't known, so it is never transitioned). Null: read as it
+// is; else why not.
+inline const char* read_as_is_refusal(uint32_t flags, bool allFollowed, bool barrierInSubmission,
+                                      bool writtenInSubmission) {
+    constexpr uint32_t kWritable = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+                                   D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+    if (flags & kWritable) return "made writable (render target, depth, UAV or simultaneous access)";
+    if (!allFollowed) return "a list of the submission isn't followed";
+    if (barrierInSubmission) return "a barrier in the submission moved it";
+    if (writtenInSubmission) return "written in the submission";
+    return nullptr;
+}
+
 // A texture no list the core follows ever moved (on any queue): its state is the one it was made in, when that is
 // exact. A non-COMMON state can't be promoted out of and doesn't decay (no simultaneous access); a barrier the core
 // can't see could have moved it (an enhanced barrier naming it, or an unfollowed list submitted after it was made).
