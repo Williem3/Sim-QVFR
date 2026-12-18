@@ -495,7 +495,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
                          const std::wstring& cacheDir, bool perEye = false, bool screenMasks = false);
 // The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
 // to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
-inline constexpr uint32_t kTwinRewriteVersion = 4;
+inline constexpr uint32_t kTwinRewriteVersion = 5;  // (5: a producer's reads mapped per binding)
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
                            uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false,
                            bool screenMasks = false);

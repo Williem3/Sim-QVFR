@@ -622,7 +622,10 @@ pass and switches them in. What each side does:
     Stage 2 makes it again into each eye's focus view (its TEXCOORD stays the eye UV of each focus pixel; its eye-atlas
     reads go to the focus view's own UV in slice 1, their tables remade with slice-1 views). A producer that reads a
     room texture at any other coordinate is kept eye only (`per eye: ... a mask producer reading a room texture at a
-    coordinate other than the eye-atlas UV`).
+    coordinate other than the eye-atlas UV`). An input it reads at the eye-atlas UV that isn't a room texture (a
+    texture of the eye's size only, such as normals) keeps its eye-atlas UV, per binding: read at the eye's resolution
+    (`screen masks: pipeline P, a mask producer's read at the eye-atlas UV of tN spaceS isn't a room texture we
+    remake: read at the eye's resolution (its coordinate unmapped)`); only its room inputs (the depth) come from slice 1.
   - a mask drawn at its **own scale** of the atlas (a half-resolution one, which is never a room): a producer drawing
     one eye of a target that isn't a room, at any scale of the atlas (the factor read from the target's size and the
     viewport, never assumed), is made again too, into a texture of the core's (the atlas's size, two slices, the focus

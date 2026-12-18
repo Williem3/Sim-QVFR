@@ -20,7 +20,8 @@
 //   3.z: behind a view-instanced twin (kStereoToQuadViewId), the x where the right focus view starts in slice 1
 //   6: x the focus pass flag (Options::focusFromFlag: a per-eye draw made again with 1; else unused)
 //   7: (focus screen masks only: Options::screenMasks or maskProducer) the atlas size (x, y), and the mask slots
-//      resolved this frame (z: their bits, as a float's bit pattern; w unused)
+//      resolved this frame (z: their bits, as a float's bit pattern; w: a mask producer's bindings, by their place in
+//      producerMapped, the caller found aren't room textures at its draw: read at the eye-atlas UV, as a bit pattern)
 //   8-15: (screenMasks) the index value each resolved slot was resolved for, at uint `slot`: a draw whose own
 //      index differs (another pass, a mirror) reads the game's mask
 // A per-eye pipeline (kPerEyeToPair) reads rows 0, 2 and 3 only: the caller binds a view of the buffer whose rows hold

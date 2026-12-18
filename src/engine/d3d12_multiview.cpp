@@ -262,11 +262,12 @@ enum Said {
     kSayMaskRefused,
     kSayMaskProducerTwin,
     kSayMaskValue,
-    kSayMaskOurs,       // (a mask drawn at its own scale: our focus texture for it)
-    kSayMaskPlain,      // (... a producer into such a target refused)
-    kSayMaskOtherValue  // (a slot's other values: left on the eye texture)
+    kSayMaskOurs,        // (a mask drawn at its own scale: our focus texture for it)
+    kSayMaskPlain,       // (... a producer into such a target refused)
+    kSayMaskOtherValue,  // (a slot's other values: left on the eye texture)
+    kSayMaskUnmapped     // (a producer's input that isn't a room: read at the eye's resolution)
 };
-static_assert(kSayMaskOtherValue < 96, "said[] holds every Said");
+static_assert(kSayMaskUnmapped < 96, "said[] holds every Said");
 
 struct Room {
     DXGI_FORMAT format;
@@ -410,7 +411,10 @@ std::unordered_map<SIZE_T, uint32_t> rtvSlotOf, dsvSlotOf;
 
 // ---- the constants: an upload ring, four views a frame (flag 0, flag 1, then each eye's own for its per-eye
 // twins: F1b stage 2), zero (flag 0) until the first frame ----
-constexpr uint32_t kViewsPerFrame = 6;  // (4, 5: each eye's per-eye rows with no mask slot resolved)
+// (4, 5: each eye's per-eye rows with no mask slot resolved; then, for a mask producer's twin, each eye's rows with
+// row 7.w each pattern of kMaskUnmappedPlaces bits: its mapped bindings read at the eye's resolution)
+constexpr uint32_t kMaskUnmappedPlaces = 4;
+constexpr uint32_t kViewsPerFrame = 6 + 2 * (1u << kMaskUnmappedPlaces);
 
 constexpr uint32_t kFrames = 8;
 SRWLOCK constantsLock = SRWLOCK_INIT;
@@ -540,6 +544,13 @@ D3D12_GPU_VIRTUAL_ADDRESS cbv_at(uint32_t slot, bool focus) {
 D3D12_GPU_VIRTUAL_ADDRESS per_eye_cbv(uint32_t slot, int eye, bool masks = true) {
     const D3D12_GPU_VIRTUAL_ADDRESS va = constantsVa.load(std::memory_order_acquire);
     return va ? va + (slot * kViewsPerFrame + (masks ? 2 : 4) + eye) * kCbvBytes : 0;
+}
+// A mask producer's twin's rows for `eye`: no mask slot resolved, row 7.w `unmapped` (its eye-resolution bindings).
+D3D12_GPU_VIRTUAL_ADDRESS per_eye_producer_cbv(uint32_t slot, int eye, uint32_t unmapped) {
+    const D3D12_GPU_VIRTUAL_ADDRESS va = constantsVa.load(std::memory_order_acquire);
+    const uint32_t at =
+        6 + static_cast<uint32_t>(eye) * (1u << kMaskUnmappedPlaces) + (unmapped & ((1u << kMaskUnmappedPlaces) - 1));
+    return va ? va + (slot * kViewsPerFrame + at) * kCbvBytes : 0;
 }
 D3D12_GPU_VIRTUAL_ADDRESS cbv(bool focus) {
     return cbv_at(frameSlot.load(std::memory_order_acquire), focus);
@@ -3395,6 +3406,7 @@ struct MaskSwaps {  // a mask producer's tables remade for its focus draw
     UINT param[8] = {};
     UINT64 gpu[8] = {};
     uint32_t n = 0;
+    uint32_t unmapped = 0;  // its mapped bindings (by place) read at the eye-atlas UV: not room textures we remake
 };
 bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw, const char*& why);
 void mask_producer_end(List* l, ListState& s, const MaskSwaps& sw);
@@ -3615,7 +3627,8 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     psoOriginal(l, twin);
     viewportsOriginal(l, 2, v);
     scissorsOriginal(l, 2, r);
-    l->SetGraphicsRootConstantBufferView(s.rootIndex, per_eye_cbv(slot, eye, masksOn));
+    l->SetGraphicsRootConstantBufferView(
+        s.rootIndex, swaps ? per_eye_producer_cbv(slot, eye, swaps->unmapped) : per_eye_cbv(slot, eye, masksOn));
     again();
     if (swaps) mask_producer_end(l, s, *swaps);
     l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
@@ -8324,17 +8337,7 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
     std::vector<uint32_t> remade;  // the mapped bindings found as room reads in a table remade below
     for (UINT i = 0; i < shape->params.size() && i < 64; ++i) {
         const TableShape& ts = shape->params[i];
-        if (ts.table && ts.unbounded)  // (a bindless table: never remade; a mapped read in it can't reach slice 1)
-            for (const uint32_t b : m.mapped) {
-                uint32_t at = 0;
-                if (!srv_descriptor(ts, b >> 16, b & 0xffff, at)) continue;
-                thread_local char text[220];
-                std::snprintf(text, sizeof(text),
-                              "a mask producer whose read at the eye-atlas UV of t%u space%u is in a table with a "
-                              "bindless (unbounded or over 64) range, parameter %u: we can't remake it: eye only",
-                              b & 0xffff, b >> 16, i);
-                return why = text, false;
-            }
+        // (a table with a bindless range is never remade: a mapped read in it stays at the eye's resolution, below)
         if (!ts.table || ts.sampler || ts.unbounded || !s.gfxTables[i] || !ts.count) continue;
         UINT base = 0;
         const std::shared_ptr<HeapRec> heap = heap_at_gpu(s.gfxTables[i], base);
@@ -8377,17 +8380,29 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
         sw.gpu[sw.n++] = heap->gpu + static_cast<UINT64>(heap->count + at) * heap->step;
     }
     if (!sw.n) return why = "a mask producer that reads no room texture (nothing for slice 1): eye only", false;
-    // Every binding its twin maps must be a room read in a table remade here: one that isn't (another texture, or in a
-    // table too large to remake) would be read at the focus view's coordinate in its slice 0.
-    for (const uint32_t b : m.mapped)
-        if (std::find(remade.begin(), remade.end(), b) == remade.end()) {
+    // A binding its twin maps that isn't a room read in a table remade here (a texture of the eye's size only, as ACE's
+    // normals, or one in a table we can't remake) keeps its eye-atlas UV: read at the eye's resolution through its bit
+    // in row 7.w; only the rooms (the depth) come from slice 1.
+    for (size_t k = 0; k < m.mapped.size(); ++k) {
+        const uint32_t b = m.mapped[k];
+        if (std::find(remade.begin(), remade.end(), b) != remade.end()) continue;
+        if (k >= kMaskUnmappedPlaces) {
             thread_local char text[200];
             std::snprintf(text, sizeof(text),
-                          "a mask producer whose read at the eye-atlas UV of t%u space%u isn't a room texture in a "
-                          "table we remake: eye only",
-                          b & 0xffff, b >> 16);
+                          "a mask producer whose read at the eye-atlas UV of t%u space%u (its mapped binding %zu, past "
+                          "the %u we can leave unmapped) isn't a room texture in a table we remake: eye only",
+                          b & 0xffff, b >> 16, k + 1, kMaskUnmappedPlaces);
             return why = text, false;
         }
+        sw.unmapped |= 1u << k;
+        static SeenOnce<uint64_t, 64> unmappedSaid;
+        if (unmappedSaid.first(reinterpret_cast<uint64_t>(s.gamePso) * 1099511628211ull ^ b) &&
+            say(kSayMaskUnmapped, 32))
+            logf(
+                "d3d12 multiview: screen masks: pipeline %p, a mask producer's read at the eye-atlas UV of t%u space%u "
+                "isn't a room texture we remake: read at the eye's resolution (its coordinate unmapped)",
+                static_cast<void*>(s.gamePso), b & 0xffff, b >> 16);
+    }
     for (uint32_t j = 0; j < sw.n; ++j) gfxTableOriginal(l, sw.param[j], {sw.gpu[j]});
     return true;
 }
@@ -8602,7 +8617,7 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
     psoOriginal(l, twin);
     viewportsOriginal(l, 2, v);
     scissorsOriginal(l, 2, r);
-    l->SetGraphicsRootConstantBufferView(s.rootIndex, per_eye_cbv(slot, eye, false));
+    l->SetGraphicsRootConstantBufferView(s.rootIndex, per_eye_producer_cbv(slot, eye, swaps.unmapped));
     again();
     for (uint32_t j = 0; j < swaps.n; ++j) gfxTableOriginal(l, swaps.param[j], {s.gfxTables[swaps.param[j]]});
     l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
@@ -13597,6 +13612,12 @@ void frame(const Geometry& g) {
     for (int e = 0; e < 2; ++e) {
         per_eye_rows(g, e, rows);  // (4, 5: as these, no slot resolved: the eye masks)
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 4 + e) * kCbvBytes, rows, sizeof(rows));
+        for (uint32_t u = 0; u < (1u << kMaskUnmappedPlaces); ++u) {  // (a producer's eye-resolution bindings)
+            std::memcpy(&rows[31], &u, sizeof(u));
+            std::memcpy(constantsMapped + (next * kViewsPerFrame + 6 + e * (1u << kMaskUnmappedPlaces) + u) * kCbvBytes,
+                        rows, sizeof(rows));
+        }
+        rows[31] = 0;
         mask_bits(rows, maskBits, maskValues);
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 2 + e) * kCbvBytes, rows, sizeof(rows));
     }

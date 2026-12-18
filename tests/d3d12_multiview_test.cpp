@@ -2632,6 +2632,9 @@ struct MaskCase {
     bool halfRes = false;
     bool hizFirst = false;  // (halfRes) the hi-Z reader always before the materials, one root signature for both
     bool decoy = false;     // (halfRes) a pass of the producer's shape into another plain target, a depth bound
+    // ACE's: the producer also reads normals at the eye-atlas UV from a texture that isn't a room (the eye's size
+    // only): read at the eye's resolution, the depth (a room) from slice 1
+    bool normals = false;
     uint32_t tail = 0;   // the heap tail a grown heap gets (0: as without the tests' limit), as ACE's near the limit
     int postPasses = 0;  // then frames in flight with this many post passes each (doubled on slice 1, the chain on)
 };
@@ -2705,6 +2708,20 @@ float2 main(float4 pos : SV_Position, float2 tc : TEXCOORD0) : SV_Target {
     const float3 world = w.xyz / w.w;
     return float2(world.x < edge.x ? 1 : 0, world.y);
 })";
+    constexpr char kShadowNormalsPs[] = R"(
+cbuffer Params : register(b0) { float4x4 inverseViewProjection; float4 uvScaleAndOffset; float4 edge; };
+Texture2D<float> depthTex : register(t0);
+Texture2D<float> normalTex : register(t1);
+SamplerState samPoint : register(s0);
+float2 main(float4 pos : SV_Position, float2 tc : TEXCOORD0) : SV_Target {
+    const float2 uv = tc * uvScaleAndOffset.xy + uvScaleAndOffset.zw;
+    const float d = depthTex.SampleLevel(samPoint, uv, 0);
+    const float n = normalTex.SampleLevel(samPoint, uv, 0);
+    const float4 ndc = float4(tc.x * 2 - 1, -(tc.y * 2 - 1), d, 1);
+    const float4 w = mul(inverseViewProjection, ndc);
+    const float3 world = w.xyz / w.w;
+    return float2(world.x < edge.x ? 1 : 0, world.y + n);
+})";
     constexpr char kMaterialPs[] = R"(
 cbuffer Frame : register(b0) { float4 pad0[3]; float4 screen; float4 pad1; uint4 idx; };
 Texture2D<float4> bindless[] : register(t0, space1);
@@ -2718,7 +2735,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     const auto quadVs = dxil::compile_hlsl(kQuadVs, vsArgs, &err),
                stereoVs = dxil::compile_hlsl(kStereoQuadVs, vsArgs, &err),
                depthPs = dxil::compile_hlsl(kDepthPs, psArgs, &err), triVs = dxil::compile_hlsl(kTriVs, vsArgs, &err),
-               shadowPs = dxil::compile_hlsl(kShadowPs, psArgs, &err),
+               shadowPs = dxil::compile_hlsl(mc.normals ? kShadowNormalsPs : kShadowPs, psArgs, &err),
                matPs = dxil::compile_hlsl(kMaterialPs, psArgs, &err);
     D3D12_STATIC_SAMPLER_DESC point{};
     point.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
@@ -2731,7 +2748,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     dp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     dp.Constants = {0, 0, 4};
     const auto dBlob = serialize({1, &dp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
-    const D3D12_DESCRIPTOR_RANGE depthRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    const D3D12_DESCRIPTOR_RANGE depthRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, mc.normals ? 2u : 1u, 0, 0, 0};
     const D3D12_DESCRIPTOR_RANGE bindlessRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0};
     D3D12_ROOT_PARAMETER pp[2] = {};
     pp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -2906,6 +2923,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         r.device->CreateShaderResourceView(mc.nonRoomDepth ? plainDepth.Get() : depthRoom.Get(), &sv,
                                            cpuAt(kDepthSlot));
         r.device->CreateShaderResourceView(depthRoom.Get(), &sv, cpuAt(kHizIndex));
+        r.device->CreateShaderResourceView(plainDepth.Get(), &sv, cpuAt(kDepthSlot + 1));  // (normals: not a room)
         sv.Format = DXGI_FORMAT_R32G32_FLOAT;
         r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex));
         r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex + 1));  // (another pass's index)
@@ -3201,9 +3219,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     out.refused = mv::screen_mask_counts().producerRefused - refused0;
     out.removed = r.device->GetDeviceRemovedReason() != S_OK;
     char when[64];
-    std::snprintf(when, sizeof(when), "screen masks %s%s%s%s%s%s", mc.on ? "on" : "off", mc.stereo ? " stereo" : "",
+    std::snprintf(when, sizeof(when), "screen masks %s%s%s%s%s%s%s", mc.on ? "on" : "off", mc.stereo ? " stereo" : "",
                   mc.churn ? " churn" : "", mc.halfRes ? " half" : "", mc.hizFirst ? " hiz first" : "",
-                  mc.decoy ? " decoy" : "");
+                  mc.decoy ? " decoy" : "", mc.normals ? " normals" : "");
     out.errors = errors(when);
     mv::set_screen_masks(false);
     mv::set_tail_wanted(0);
@@ -3329,6 +3347,25 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     check(firstPass,
           "screen masks: the materials' index is read back though another pipeline reading the same register "
           "through the same root signature draws first in every list");
+    // ACE's producer also reads normals that aren't a room: they're read at the eye's resolution, the depth (a room)
+    // from slice 1; the mask at half resolution (a texture of ours) and at the atlas's (a room, its slice 1).
+    for (const bool halfRes : {true, false}) {
+        MaskCase nc;
+        nc.normals = true;
+        nc.halfRes = halfRes;
+        const MaskRun nm = screen_mask_run(r, errors, nc);
+        const bool nPass = good(nm) && nm.refused == 0;
+        std::printf(
+            "d3d12 multiview gate screen masks normals not a room (%s mask): refused=%llu resolved_slots=%016llx "
+            "focus_wrong=%d of %u eyes_wrong=%d edge_world=%.5f,%.5f debug_errors=%d -> %s\n",
+            halfRes ? "half-resolution" : "room", static_cast<unsigned long long>(nm.refused),
+            static_cast<unsigned long long>(nm.counts.resolvedBits), nm.focusWrong, nm.pixels, nm.eyesWrong, nm.edge[0],
+            nm.edge[1], nm.errors, nPass ? "PASS" : "CHECK (see the FAIL lines)");
+        check(nPass, halfRes ? "screen masks: a producer reading a non-room input at the eye-atlas UV draws the "
+                               "half-resolution mask's focus views (that input at the eye's resolution)"
+                             : "screen masks: a producer reading a non-room input at the eye-atlas UV draws the room "
+                               "mask's slice 1 (that input at the eye's resolution)");
+    }
     // A pass of the producer's shape into another plain target with a depth bound: never named by a reader, so never
     // drawn for, refused or able to suspend the real mask.
     MaskCase dec;

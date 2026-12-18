@@ -1224,22 +1224,47 @@ ProducerShape producer_shape_of(const Module& m, const Entry& e, const Fn& fn, c
 
 // The producer's reads at eye-atlas UV, in a focus view, at the focus view's own UV in slice 1: the coordinate x the
 // atlas size is the eye pixel; (it - eyeOrigin) / invScale + focusOrigin the focus pixel; / the atlas size its UV.
-bool map_producer_reads(const Module& m, const Fn& fn, const TexcoordReads& t, Builder& b, const Rows& rows,
-                        const std::string& focus, const std::string& right, Edit& edit, IrEdit& r) {
+// Per binding: row 7.w's bits (a uint's bit pattern) name the mapped bindings (by their place in `producerMapped`) the
+// caller found aren't room textures at a draw: those keep the eye-atlas UV (slice 0, the eye's resolution). 0: all
+// mapped.
+bool map_producer_reads(const Module& m, const Entry& e, const Fn& fn, const TexcoordReads& t, Builder& b,
+                        const Rows& rows, const std::string& focus, const std::string& right, Edit& edit, IrEdit& r) {
     std::string fo[2], eo[2], inv[2];
     for (int c = 0; c < 2; ++c) {
         fo[c] = b.emit("ufo", "select i1 " + right + ", float " + rows.v[4][c] + ", float " + rows.v[2][c]);
         eo[c] = b.emit("ueo", "select i1 " + right + ", float " + rows.v[4][2 + c] + ", float " + rows.v[2][2 + c]);
         inv[c] = b.emit("uin", "select i1 " + right + ", float " + rows.v[5][c] + ", float " + rows.v[3][c]);
     }
-    std::map<std::string, std::string> mapped[2];  // a coordinate (x, y) -> its value in a focus view
+    // (a coordinate (x, y) and a binding's place -> its value in a focus view)
+    std::map<std::pair<std::string, int>, std::string> mapped[2];
+    const std::string bits = b.emit("ubits", "bitcast float " + rows.v[kMaskRow][3] + " to i32");
+    std::map<int, std::string> focusOf;  // a binding's place -> "a focus view and this binding mapped"
     int n = 0;
     for (const TexcoordReads::Read& read : t.reads) {
         if (read.handle.cls != 0 || !is_literal(read.handle.index)) continue;  // (bindless: the caller can't remake it)
+        uint32_t space = 0, lower = 0;
+        long long count = 0;
+        if (!range_binding(m, e, 0, read.handle.range, space, lower, count)) {
+            r.error = "a producer's read whose binding isn't in the module's resources";
+            return false;
+        }
+        const uint32_t binding = space << 16 | static_cast<uint32_t>(std::atoll(read.handle.index.c_str()));
+        const auto place = std::find(t.mapped.begin(), t.mapped.end(), binding);
+        const int bit = static_cast<int>(place - t.mapped.begin());
+        if (place == t.mapped.end() || bit >= 32) {
+            r.error = "a producer's read at the eye-atlas UV whose binding isn't among the mapped ones";
+            return false;
+        }
+        auto fm = focusOf.find(bit);
+        if (fm == focusOf.end()) {
+            const std::string one = b.emit("ubit", "and i32 " + bits + ", " + std::to_string(1u << bit));
+            const std::string keep = b.emit("umap", "icmp eq i32 " + one + ", 0");
+            fm = focusOf.emplace(bit, b.emit("ufm", "and i1 " + focus + ", " + keep)).first;
+        }
         std::string to[2];
         for (int c = 0; c < 2; ++c) {
             const std::string& v = read.coord[c];
-            auto it = mapped[c].find(v);
+            auto it = mapped[c].find({v, bit});
             if (it == mapped[c].end()) {
                 const auto def = fn.def.find(v);
                 if (def == fn.def.end() || m.lines[def->second].find(" = phi ") != std::string::npos) {
@@ -1255,8 +1280,8 @@ bool map_producer_reads(const Module& m, const Fn& fn, const TexcoordReads& t, B
                 after.push_back("  " + f + " = fdiv float " + d + ", " + inv[c]);
                 after.push_back("  " + fp + " = fadd float " + fo[c] + ", " + f);
                 after.push_back("  " + uv + " = fdiv float " + fp + ", " + as);
-                after.push_back("  " + sel + " = select i1 " + focus + ", float " + uv + ", float " + v);
-                it = mapped[c].emplace(v, sel).first;
+                after.push_back("  " + sel + " = select i1 " + fm->second + ", float " + uv + ", float " + v);
+                it = mapped[c].emplace(std::make_pair(v, bit), sel).first;
             }
             to[c] = it->second;
         }
@@ -2523,7 +2548,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         int loads = 0;
         if (readsXy && !replace_loads(m, body, posId, "dx.op.loadInput.f32", edit, byCol, loads, r.error)) return r;
         std::vector<std::string> types, decls;
-        if (producer && !map_producer_reads(m, fn, tcr, b, rows, focus, right, edit, r)) return r;
+        if (producer && !map_producer_reads(m, e, fn, tcr, b, rows, focus, right, edit, r)) return r;
         if (!masks.empty() && !rewrite_mask_reads(m, e, o, body, masks, b, rows, focus, raw, edit, types, decls, r))
             return r;
         if (o.screenMasks && !maskSkipped.empty()) r.notes += "screen masks: left: " + maskSkipped + "; ";
