@@ -665,6 +665,17 @@ pass and switches them in. What each side does:
   read elsewhere, with a texel offset or by Load, or a bindless read at the eye-atlas UV; it is then doubled as before),
   and `screen masks: per second: producer draws N (eye only N), index copies N, reads back N, table descriptors
   written N, our CPU T ms; slots resolved R of K known`. ACE's mod sets it from `[experiment] focus_screen_masks=1`.
+  **GPU profile** (a core diagnostic, no ABI field: `[experiment] mv12_gpu_profile=1`, off by default). GPU timestamps
+  around each piece of the service's work (the deferred list and its upscale, final and tail redraws; in the game's
+  lists the final redraw, post passes, per-eye redraws, mask producers, ExecuteIndirect argument copies, slice copies
+  and resolves, the scene and focus AA copies) and around each game direct list, read a few frames late with no wait:
+  `gpu profile: <phase>, F fps, ...: ms a frame: GPU busy B (game lists G + deferred list D; ...); ...` once a
+  second. Then an A/B cycle (`mv12_gpu_profile_start_s`, 60 s after the focus views are on;
+  `mv12_gpu_profile_phase_s`, 20; `mv12_gpu_profile_cycles`, 2): P0 as configured, P1 no focus AA, P2 no focus views
+  (the eyes alone), P3 no post or final redraw, each latched by a list at its reset, logged as `gpu profile: phase
+  <P> begins ...; <the last phase> measured ...` and closed by `gpu profile: summary over N cycle(s): ...` (the parts
+  as differences of the phases). The focus image goes away in P2 and P3. `mv12_gpu_profile_stats=1` adds one pipeline
+  statistics query per game direct list (VS invocations, primitives into and out of the clipper, PS invocations).
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel

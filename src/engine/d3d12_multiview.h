@@ -127,6 +127,11 @@ struct Options {
     // the post stage's share of it).
     // Needs stages post (the heap tail) and per eye (the producer's draw).
     bool screenMasks = false;
+    // The GPU profile ([experiment] mv12_gpu_profile=1, off by default; d3d12_gpu_profile.h): timestamps around our work
+    // and the game's lists, the A/B phases (each list latches one at its reset), pipeline statistics on request.
+    bool gpuProfile = false;
+    bool gpuProfileStats = false;
+    uint32_t gpuProfileStartS = 60, gpuProfilePhaseS = 20, gpuProfileCycles = 2;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the

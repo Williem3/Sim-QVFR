@@ -37,6 +37,7 @@
 #include <unordered_set>
 
 #include "engine/code_patch.h"
+#include "engine/d3d12_gpu_profile.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/fsr_upscale.h"
 #include "engine/object_vtable.h"
@@ -3125,6 +3126,10 @@ struct ListState {
     // view.
     PlainRtv plainRt{};
     D3D12_CPU_DESCRIPTOR_HANDLE plainRtv{};
+    // The GPU profile (mv12_gpu_profile): the list's own timestamp pair and statistics query, and the A/B phase it
+    // latched at its reset (prof::Phase).
+    uint64_t profList = 0, profStats = 0;
+    uint8_t profPhase = 0;
 };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -3261,7 +3266,8 @@ void new_list(List* l, ID3D12PipelineState* initial) {
     }
     s = ListState{};
     s.gamePso = initial;
-    s.doubling = doublingOn.load(std::memory_order_acquire);
+    s.profPhase = prof::phase();  // (P2: no stereo draw doubled in this list, the all-or-none switch's off)
+    s.doubling = doublingOn.load(std::memory_order_acquire) && !prof::phase_eyes_only(s.profPhase);
     s.recordGen = recordGenNext.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
@@ -3330,13 +3336,34 @@ bool ring_take(ListState& s, const std::shared_ptr<HeapRec>& heap, uint32_t n, u
     return true;
 }
 
+// The GPU profile: a game's direct list timed (and its statistics begun) from its reset to its close.
+void prof_list_open(List* l) {
+    if (!prof::on()) return;
+    ListState& s = state_of(l);
+    s.profList = prof::begin(l);
+    s.profStats = prof::stats_begin(l);
+}
+void prof_list_close(List* l, ListState& s) {
+    if (!s.profList && !s.profStats) return;
+    prof::stats_end(l, s.profStats);
+    prof::end(l, s.profList, prof::kGameLists);
+    s.profList = s.profStats = 0;
+}
+// A pair around a piece of our work on a game's list: none inside a render pass (the caller's state).
+uint64_t prof_begin(List* l, const ListState& s) {
+    return prof::on() && !s.renderPass ? prof::begin(l) : 0;
+}
+
 HRESULT STDMETHODCALLTYPE createListHook(ID3D12Device* d, UINT mask, D3D12_COMMAND_LIST_TYPE type,
                                          ID3D12CommandAllocator* a, ID3D12PipelineState* p, REFIID riid, void** out) {
     HookClock clock(kHookLists);
     const HRESULT hr = createListOriginal(d, mask, type, a, p, riid, out);
     if (SUCCEEDED(hr) && out && *out && !ownCalls) {
         ComPtr<List> l;  // (the state is keyed by the graphics list interface the hooks see)
-        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&l)))) new_list(l.Get(), p);
+        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&l)))) {
+            new_list(l.Get(), p);
+            prof_list_open(l.Get());  // (made open: timed from here)
+        }
     }
     return hr;
 }
@@ -3353,7 +3380,9 @@ HRESULT STDMETHODCALLTYPE createList1Hook(ID3D12Device4* d, UINT mask, D3D12_COM
 HRESULT STDMETHODCALLTYPE resetHook(List* l, ID3D12CommandAllocator* a, ID3D12PipelineState* p) {
     HookClock clock(kHookLists);
     if (!ownCalls) new_list(l, p);  // (the game's own pipeline: a twin is chosen at a draw)
-    return resetOriginal(l, a, p);
+    const HRESULT hr = resetOriginal(l, a, p);
+    if (SUCCEEDED(hr) && !ownCalls) prof_list_open(l);
+    return hr;
 }
 
 void STDMETHODCALLTYPE psoHook(List* l, ID3D12PipelineState* p) {
@@ -3514,8 +3543,13 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
         (s.stereo || !s.roomTargets || !full_screen_draw(vertices, instances)))
         return PostOutcome::kNotPost;  // (a scene draw: per-eye territory; the cheap test first, every draw comes here)
     if (!(opts.stages & kStagePost)) return PostOutcome::kNotPost;
+    if (prof::phase_no_post(s.profPhase)) {  // (the GPU profile's P2/P3: post and the final pass not made again)
+        s.postWhy = "the GPU profile's phase without post (mv12_gpu_profile)";
+        return plainTarget ? PostOutcome::kNotPost : PostOutcome::kKeptSingle;
+    }
     Passing p;
     PostPlan plan;
+    const uint64_t timed = prof_begin(l, s);  // (post_prepare's own GPU work, veils and slice fills, counted in)
     if (!post_prepare(l, s, dispatch, vertices, instances, groups, plan, finalPass))
         return (plan.perEyeMay && !finalPass) || plainTarget ? PostOutcome::kNotPost : PostOutcome::kKeptSingle;
     if (finalPass) {
@@ -3528,6 +3562,7 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
         final_begin(l, plan);
         again(plan);
         final_end(l, s, plan);
+        prof::end(l, timed, prof::kFinalInList);
         return PostOutcome::kDoubled;
     }
     std::shared_ptr<Probe> probe;
@@ -3537,6 +3572,7 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
     again(plan);
     post_end(l, s, dispatch, plan);
     if (probe) probe_after(l, s, plan, probe);
+    prof::end(l, timed, prof::kPost);
     return PostOutcome::kDoubled;
 }
 
@@ -3551,7 +3587,8 @@ std::shared_ptr<const RootShape> shape_of(ID3D12RootSignature* r);
 template <typename Again>
 bool per_eye_after(List* l, ListState& s, Again again) {
     if (passing || ownCalls || !(opts.stages & kStagePerEye) || s.stereo || !s.roomTargets || s.vpN != 1 ||
-        !s.gamePso || s.rootIndex == UINT32_MAX || !is_active() || !opts.secondDraw)
+        !s.gamePso || s.rootIndex == UINT32_MAX || !is_active() || !opts.secondDraw ||
+        prof::phase_eyes_only(s.profPhase))
         return false;
     Geometry g;
     int eye = 0;
@@ -3589,6 +3626,7 @@ bool per_eye_after(List* l, ListState& s, Again again) {
         return false;
     }
     Passing p;
+    const uint64_t timed = prof_begin(l, s);
     const uint32_t slot = frameSlot.load(std::memory_order_acquire);
     // Focus screen masks: a mask producer's tables with slice-1 views (put back after); a twin reading masks with our
     // table (its indices copied first: a dispatch, before the twin is bound).
@@ -3631,6 +3669,7 @@ bool per_eye_after(List* l, ListState& s, Again again) {
         s.rootIndex, swaps ? per_eye_producer_cbv(slot, eye, swaps->unmapped) : per_eye_cbv(slot, eye, masksOn));
     again();
     if (swaps) mask_producer_end(l, s, *swaps);
+    prof::end(l, timed, swaps ? prof::kMaskProducer : prof::kPerEye);
     l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
     s.cbvSlot = UINT32_MAX;
     psoOriginal(l, s.gamePso);
@@ -4470,11 +4509,14 @@ bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y
     D3D12_TEXTURE_COPY_LOCATION d1 = *dst, s1 = *src;
     d1.SubresourceIndex = subresource(dst->SubresourceIndex, 1, 0, rd.mips, 2);
     s1.SubresourceIndex = subresource(src->SubresourceIndex, 1, 0, rs.mips, 2);
+    if (prof::phase_eyes_only(state_of(l).profPhase)) return false;  // (the GPU profile's P2: slice 1 not kept)
     if (!safe_copy(kSiteSliceCopy, d1, x, y, z, s1, box)) return false;
+    const uint64_t timed = prof_begin(l, state_of(l));
     {
         Own own;
         copyRegionOriginal(l, &d1, x, y, z, &s1, box);
     }
+    prof::end(l, timed, prof::kSliceCopy);
     bump(kSliceCopies);
     return true;
 }
@@ -4516,13 +4558,16 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
     if (!(opts.stages & kStagePost) || !is_active() || !room_of(dst, &rd) || !room_of(src, &rs) || dstSub >= rd.mips ||
         srcSub >= rs.mips)
         return single("a resolve from a texture outside the room (slice 1 not written)");
+    if (prof::phase_eyes_only(state_of(l).profPhase)) return single("the GPU profile's P2 (slice 1 not kept)");
     const UINT dst1 = subresource(dstSub, 1, 0, rd.mips, 2), src1 = subresource(srcSub, 1, 0, rs.mips, 2);
     if (!safe_resolve(kSiteSliceResolve, dst, dst1, src, src1, format))
         return single("a resolve from a room texture not made for slice 1 (refused by the validation)");
+    const uint64_t timed = prof_begin(l, state_of(l));
     {
         Own own;
         resolveOriginal(l, dst, dst1, src, src1, format);
     }
+    prof::end(l, timed, prof::kSliceCopy);
     bump(kSliceResolves);
     if (intoSlice0)
         note_write(&state_of(l), dst, true, nullptr, nullptr, src);  // (its edge: the scene colour's lineage)
@@ -4929,6 +4974,10 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
         if (ID3D12Resource* t = aa_target_of(h)) note_any_write(state_of(l), t);
     View v;
     if (!ownCalls && is_active() && view_of(h, v) && !v.depth) {
+        if (prof::phase_eyes_only(state_of(l).profPhase)) {  // (the GPU profile's P2: slice 1 not kept)
+            flush_writes(state_of(l));
+            return note_write(&state_of(l), v.resource, false, nullptr, "the GPU profile's P2 (slice 1 not cleared)");
+        }
         clearRtvOriginal(l, v.second, c, 0, nullptr);
         bump(kSliceClears);
         flush_writes(state_of(l));
@@ -4943,6 +4992,10 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
         if (ID3D12Resource* t = aa_target_of(h)) note_any_write(state_of(l), t);
     View v;
     if (!ownCalls && is_active() && view_of(h, v) && v.depth) {
+        if (prof::phase_eyes_only(state_of(l).profPhase)) {  // (the GPU profile's P2: slice 1 not kept)
+            flush_writes(state_of(l));
+            return note_write(&state_of(l), v.resource, false, nullptr, "the GPU profile's P2 (slice 1 not cleared)");
+        }
         clearDsvOriginal(l, v.second, f, depth, stencil, 0, nullptr);
         bump(kSliceClears);
         flush_writes(state_of(l));
@@ -5168,7 +5221,10 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
             if (why != kEiLefts) {
                 ei_left(s, why, true);
             } else if (s.doubling) {
-                if (arg_copy(l, s, plan, copy, copyOffset)) {
+                const uint64_t timed = prof_begin(l, s);
+                const bool copied = arg_copy(l, s, plan, copy, copyOffset);
+                if (copied) prof::end(l, timed, prof::kArgCopy);
+                if (copied) {
                     focus_pass(l, s, twin);
                     indirectOriginal(l, sig, max, copy, copyOffset, count, countOffset);
                     note_draw(s, false);
@@ -5532,7 +5588,11 @@ bool post_fallback();
 void scene_copy(List* l, ListState& s, ID3D12Resource* target);
 void role_copies(List* l, ListState& s);  // (focus_aa's depth and vectors copies, below)
 void finish_pass(List* l, ListState& s) {
-    if (s.passFocusDraws) role_copies(l, s);
+    if (s.passFocusDraws && !prof::phase_no_deferred(s.profPhase)) {  // (the GPU profile's P1-P3: no focus AA)
+        const uint64_t timed = prof_begin(l, s);
+        role_copies(l, s);
+        prof::end(l, timed, prof::kAaInputs);
+    }
     if (!s.debugTarget || !s.passFocusDraws) return;
     ID3D12Resource* target = s.debugTarget;
     const uint32_t drawn = s.passFocusDraws;
@@ -5540,7 +5600,11 @@ void finish_pass(List* l, ListState& s) {
     AcquireSRWLockExclusive(&tallyLock);
     tallies[target] += drawn;
     ReleaseSRWLockExclusive(&tallyLock);
-    scene_copy(l, s, target);  // (the post chain off: the scene colour's slice 1 kept for the final pass)
+    if (!prof::phase_no_post(s.profPhase)) {  // (the GPU profile's P2/P3: no final pass made again to read it)
+        const uint64_t timed = prof_begin(l, s);
+        scene_copy(l, s, target);  // (the post chain off: the scene colour's slice 1 kept for the final pass)
+        prof::end(l, timed, prof::kAaInputs);
+    }
     if (!(opts.debugImage || post_fallback()) || !is_active()) {
         debugSkipped[kSkipOff].fetch_add(1);
         return;
@@ -7189,7 +7253,9 @@ void aa_fire(List* l, bool draw) {
         ListState::AaArm& m = s.aaArm[eye];
         if (!m.on) continue;
         const ListState::AaArm armed = m;
+        const uint64_t timed = prof_begin(l, s);
         aa_run(l, s, eye, armed.in, armed.out, -1, armed.site, &armed);
+        prof::end(l, timed, prof::kAaInputs);
     }
 }
 // The list closes with an eye still armed (no draw after its trigger): declined that frame, nothing of ours runs.
@@ -8549,7 +8615,8 @@ void mask_plain_said(ListState& s, const char* why) {
 template <typename Again>
 bool mask_plain_producer(List* l, ListState& s, Again again) {
     if (passing || ownCalls || !opts.screenMasks || !(opts.stages & kStagePerEye) || s.vpN != 1 || !s.gamePso ||
-        !s.maskRt.resource || s.rootIndex == UINT32_MAX || !is_active() || !opts.secondDraw)
+        prof::phase_eyes_only(s.profPhase) || !s.maskRt.resource || s.rootIndex == UINT32_MAX || !is_active() ||
+        !opts.secondDraw)
         return false;
     Geometry g;
     int eye = 0;
@@ -8600,6 +8667,7 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
             static_cast<unsigned long long>(s.maskRt.w), s.maskRt.h, scale[0], scale[1], eye ? "right" : "left",
             eye ? "right" : "left", static_cast<void*>(ours.Get()));
     const uint32_t slot = frameSlot.load(std::memory_order_acquire);
+    const uint64_t timed = prof_begin(l, s);
     D3D12_RESOURCE_BARRIER b{};
     b.Transition = {ours.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kMaskOursRest,
                     D3D12_RESOURCE_STATE_RENDER_TARGET};
@@ -8638,6 +8706,7 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
         Own own;
         l->ResourceBarrier(1, &b);
     }
+    prof::end(l, timed, prof::kMaskProducer);
     const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
     {
         std::lock_guard<std::mutex> lock(maskLock);
@@ -10887,6 +10956,7 @@ bool aa_capture_final(List* l, ListState& s, const PostPlan& plan) {
                 why);
         return false;
     };
+    if (prof::phase_no_deferred(s.profPhase)) return refuse("the GPU profile's phase without focus AA");
     if (s.renderPass) return refuse("inside a render pass");
     if (!s.gfxRoot || !s.gamePso || !plan.ours) return refuse("its pipeline or root signature not known");
     const std::shared_ptr<const RootShape> shape = shape_of(s.gfxRoot);
@@ -10977,6 +11047,8 @@ void aa_capture_tail(List* l, ListState& s, const PostPlan& plan) {
     if (deferredTailOff.load(std::memory_order_relaxed)) return;
     const std::shared_ptr<const RootShape> shape = s.gfxRoot ? shape_of(s.gfxRoot) : nullptr;
     FinalCapture c;
+    if (prof::phase_no_deferred(s.profPhase))
+        return aa_count("a display tail pass not captured (the GPU profile's phase)");
     if (!shape || !s.gamePso || s.renderPass) return aa_count("a display tail pass not captured (no state to draw it)");
     if (const char* why = aa_fill_capture(l, s, shape, plan, c)) return aa_count(why);
     if (plan.tailOurs) {  // (its target the game's texture outside the room: ours drawn into)
@@ -11279,6 +11351,7 @@ HRESULT STDMETHODCALLTYPE closeHook(List* l) {
         flush_writes(s);
         if (opts.stages & (kStageDlss | kStagePost)) note_closed(l, s);  // (stage 1: a slice fill's source state)
         arg_ring_close(l, s);
+        prof_list_close(l, s);
     }
     return closeOriginal(l);
 }
@@ -12075,6 +12148,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         return dropJobs("deferred: our list didn't reset");
     }
+    const uint64_t timedList = prof::begin(l);  // (the GPU profile: our list whole, and its parts below)
     uint64_t done = 0;
     if (f.plan.sceneTex && !mine.empty() && packingFound.load(std::memory_order_relaxed)) {
         if (const char* no = camera_motion(l, f, finals.back().readRefs)) {  // (without it the ground would smear)
@@ -12128,7 +12202,9 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         }
         if (j.exposure) deferred_exposure(l, j, a);
         spliceGameList = j.gameList;  // (the mod's upscaler matches the trigger's list: FocusUpscale::gameList)
+        const uint64_t timed = prof::begin(l);
         const int ran = focus_aa(a);
+        prof::end(l, timed, prof::kUpscale);
         spliceGameList = nullptr;
         if (ran == 1) {
             ++done;
@@ -12199,6 +12275,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
         // The display tail first (the chain off): each pass into its rooms' slice 1, the first reading the scene copy
         // the focus AA just wrote; then the final pass reads them.
+        const uint64_t timedTail = f.tail.empty() ? 0 : prof::begin(l);
         for (const FinalCapture& t : f.tail) {
             std::vector<D3D12_RESOURCE_BARRIER> rt, unrt;
             if (t.tailOurs) {  // (ours, at rest: drawn into, back to rest)
@@ -12235,7 +12312,10 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
                 "d3d12 multiview: post: focus aa: the display tail's %zu pass(es) drawn again in our deferred list "
                 "before the final pass (the first from the scene copy with the focus AA in it)",
                 f.tail.size());
+        prof::end(l, timedTail, prof::kTailDeferred);
+        const uint64_t timedFinal = prof::begin(l);
         redraw(f, &f.plan.oursRtv, 1);
+        prof::end(l, timedFinal, prof::kFinalDeferred);
         if (!back.empty()) barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
         // (no post-draw or final-pass counts: the game list's redraw of this pass counted them)
         DXGI_FORMAT copyFormat;
@@ -12246,6 +12326,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         final_publish(l, f.plan, f.finalTarget, copyFormat, true);
         redrawn = true;
     }
+    prof::end(l, timedList, prof::kDeferredList);
     if (FAILED(l->Close())) {
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         aa_count("deferred: our list didn't close");
@@ -12984,6 +13065,14 @@ bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
     }
     if (askedStages & kStagePost) post_adapter(d);
     sessionTick.store(GetTickCount64());
+    if (opts.gpuProfile) {  // (a diagnostic: off unless mv12_gpu_profile=1; its line says what it does or why not)
+        prof::Config c;
+        c.stats = opts.gpuProfileStats;
+        c.startAfterS = opts.gpuProfileStartS;
+        c.phaseS = opts.gpuProfilePhaseS;
+        c.cycles = opts.gpuProfileCycles;
+        prof::start(d, q, c);
+    }
     sessionOk.store(true, std::memory_order_release);
     logf(
         "d3d12 multiview: session: %llu room texture(s), %llu root signature(s) with our constants, %llu twin(s) so "
@@ -13547,6 +13636,14 @@ void frame(const Geometry& g) {
     }
     doubling_frame();
     gate_frame();
+    if (prof::on()) {
+        prof::Extras e;
+        e.doubled = count(kDoubledDraws);
+        e.doubledIndirect = count(kDoubledIndirect);
+        e.perEye = count(kPerEyeDoubled);
+        e.focusOn = focusOn.load(std::memory_order_acquire);
+        prof::frame(e, GetTickCount64());
+    }
     vram_frame();
     if (opts.census) census_frame(n);
     if (pendingCount.load(std::memory_order_relaxed)) {  // (stage 3: a hand-back the game never moved: dropped)
