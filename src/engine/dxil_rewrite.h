@@ -227,6 +227,22 @@ struct ProducerShape {
 };
 ProducerShape producer_shape(const std::string& psIr);
 
+// A screen-space mask's compute producer (an ambient-occlusion pass), found by structure as producer_shape finds a
+// pixel one, the thread id standing in for TEXCOORD: a texture sampled at a UV made from the thread id alone (plus
+// constant-buffer values: a dispatch offset, a reciprocal size), its x taken as depth, a position rebuilt from it with
+// a 4x4 block of one constant buffer applied to (2 uv - 1, +-(2 uv - 1), depth, 1) and divided by its w, and a texture
+// stored at the thread's own pixel. Recognised only: no compute twin draws it for the focus views (yet).
+struct ComputeProducerShape {
+    bool found = false;
+    int reads = 0;                    // samples at the thread's UV
+    uint32_t cbSpace = 0, cbReg = 0;  // the buffer the block is in, and its first register
+    int block = -1;
+    std::vector<int> uvRows;            // the registers of that buffer the thread's UV and pixel are made with
+    uint32_t uavSpace = 0, uavReg = 0;  // the texture stored at the thread's pixel
+    std::string why;
+};
+ComputeProducerShape compute_producer_shape(const std::string& csIr);
+
 // dxcompiler.dll (and dxil.dll beside it), loaded once: from `folder` when given, else SIM_QVFR_DXC_DIR, else the core's
 // own folder (a shipped copy), else the newest Windows SDK's bin\<version>\x64 (developer PCs).
 struct DxcStatus {

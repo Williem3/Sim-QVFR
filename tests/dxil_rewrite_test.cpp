@@ -3546,6 +3546,74 @@ void screen_mask_refusal_checks() {
           "is left the game's");
 }
 
+// A screen-space ambient occlusion pass in compute (nothing of any game's layout): each thread one texel of a
+// half-resolution mask, its pixel the thread id plus a dispatch offset, the depth sampled at that pixel's UV in the
+// full-resolution depth, a position rebuilt by the inverse projection, and a few neighbours compared with it.
+constexpr char kAoCs[] = R"(
+cbuffer Data : register(b0) {
+    float4x4 projection; float4x4 inverseProjection; float2 rcpSize; float radius; float pad0;
+    float2 dispatchOffset; float2 pad1;
+};
+Texture2D<float> depth : register(t0);
+SamplerState s : register(s0);
+RWTexture2D<float> ao : register(u0);
+float3 position_at(float2 uv, float z) {
+    const float4 p = mul(inverseProjection, float4(uv.x * 2 - 1, -(uv.y * 2 - 1), z, 1));
+    return p.xyz / p.w;
+}
+[numthreads(16, 16, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    const uint2 px = uint2(float2(id.xy) + dispatchOffset);
+    const float2 uv = (float2(px * 2) + 0.5) * rcpSize;
+    const float z = depth.SampleLevel(s, uv, 0);
+    const float3 c = position_at(uv, z);
+    float occ = 0;
+    for (int i = 0; i < 4; ++i) {
+        const float2 o = float2(i & 1 ? radius : -radius, i & 2 ? radius : -radius) * rcpSize;
+        const float3 q = position_at(uv + o, depth.SampleLevel(s, uv + o, 0));
+        occ += saturate(dot(normalize(q - c), float3(0, 0, -1)));
+    }
+    ao[px] = 1 - occ * 0.25;
+})";
+
+void compute_producer_checks() {
+    const auto cs = compile(kAoCs, L"cs_6_5", true, L"main");
+    const dxil::ComputeProducerShape p = dxil::compute_producer_shape(dxil::disassemble(cs.data(), cs.size()));
+    std::string rows;
+    for (const int r : p.uvRows) rows += (rows.empty() ? "" : ",") + std::to_string(r);
+    // (rows 8: rcpSize, 9: dispatchOffset; the block at 4: inverseProjection)
+    const bool found = p.found && p.block == 4 && p.cbSpace == 0 && p.cbReg == 0 && p.uavReg == 0 && rows == "8,9";
+    std::printf(
+        "dxil gate screen masks compute producer: found=%d reads=%d block=%d cb space %u register %u uv_rows=%s "
+        "store u%u space%u -> %s\n",
+        p.found ? 1 : 0, p.reads, p.block, p.cbSpace, p.cbReg, rows.c_str(), p.uavReg, p.uavSpace,
+        found ? "PASS" : "CHECK");
+    if (!found) std::printf("why: %s\n%s\n", p.why.c_str(), dxil::disassemble(cs.data(), cs.size()).c_str());
+    // Controls: the position made without the 4x4 block (a blur of the mask by depth); the depth read at a UV that
+    // isn't the thread's (a constant one); the same producer as a pixel shader (producer_shape's, not this rule's).
+    auto swapped = [](std::string text, const std::string& from, const char* to) {
+        return text.replace(text.find(from), from.size(), to);
+    };
+    const std::string flat = swapped(kAoCs, "mul(inverseProjection, float4(uv.x * 2 - 1, -(uv.y * 2 - 1), z, 1))",
+                                     "float4(uv * 2 - 1, z, 1) * inverseProjection[1]");
+    const auto cs2 = compile(flat.c_str(), L"cs_6_5", true, L"main");
+    const dxil::ComputeProducerShape n = dxil::compute_producer_shape(dxil::disassemble(cs2.data(), cs2.size()));
+    const std::string fixedUv = swapped(kAoCs, "const float2 uv = (float2(px * 2) + 0.5) * rcpSize;",
+                                        "const float2 uv = dispatchOffset * rcpSize;");
+    const auto cs3 = compile(fixedUv.c_str(), L"cs_6_5", true, L"main");
+    const dxil::ComputeProducerShape n2 = dxil::compute_producer_shape(dxil::disassemble(cs3.data(), cs3.size()));
+    const auto ps = compile(kProducerPs, L"ps_6_5", true, L"main");
+    const dxil::ComputeProducerShape n3 = dxil::compute_producer_shape(dxil::disassemble(ps.data(), ps.size()));
+    std::printf(
+        "dxil gate screen masks compute producer control: no 4x4 block found=%d (%s); depth at a UV not the thread's "
+        "found=%d (%s); a pixel shader found=%d (%s) -> %s\n",
+        n.found ? 1 : 0, n.why.c_str(), n2.found ? 1 : 0, n2.why.c_str(), n3.found ? 1 : 0, n3.why.c_str(),
+        n.found || n2.found || n3.found ? "CHECK (taken)" : "FAIL as it must");
+    check(found && !n.found && !n2.found && !n3.found,
+          "screen masks: a compute producer found by structure (a sample at a UV made from the thread id, the position "
+          "rebuilt from its depth by an inverse block, a store at the thread's pixel); not without the block, not at "
+          "another UV, not a pixel shader");
+}
+
 // --mask-ir <disassembly text> producer|material: the rules on a game's own disassembly (local only).
 int mask_ir(const char* path, const std::string& kind) {
     std::ifstream f(path, std::ios::binary);
@@ -3579,7 +3647,9 @@ int mask_corpus(const std::vector<std::filesystem::path>& folders) {
     int ps = 0, producers = 0, producerOk = 0, producerValid = 0, tcOnly = 0, readers = 0, readerOk = 0,
         readerValid = 0, refused = 0, containers = 0, readerContainers = 0, producerContainers = 0;
     std::map<std::string, int> keys, left, errors, mappedSets;
-    std::vector<std::string> producerFiles, refusedFiles;
+    std::vector<std::string> producerFiles, refusedFiles, computeFiles;
+    int cs = 0;
+    std::map<std::string, int> computeNear;  // compute shaders sampling at the thread's UV, not producers: why
     for (const auto& folder : folders) {
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
@@ -3591,6 +3661,19 @@ int mask_corpus(const std::vector<std::filesystem::path>& folders) {
             if (container && !dxil::is_dxil_container(bytes.data(), bytes.size())) continue;
             const std::string ir =
                 container ? dxil::disassemble(bytes.data(), bytes.size()) : std::string(bytes.begin(), bytes.end());
+            if (ir.find("!{!\"cs\"") != std::string::npos) {  // (the compute producers: recognised, counted)
+                ++cs;
+                const dxil::ComputeProducerShape c = dxil::compute_producer_shape(ir);
+                if (c.found) {
+                    std::string rows;
+                    for (const int r : c.uvRows) rows += " " + std::to_string(r);
+                    computeFiles.push_back(entry.path().filename().string() + ": block " + std::to_string(c.block) +
+                                           ", uv rows" + rows + ", store u" + std::to_string(c.uavReg));
+                } else if (c.reads > 0) {
+                    ++computeNear[c.why];
+                }
+                continue;
+            }
             if (ir.find("!{!\"ps\"") == std::string::npos) continue;
             ++ps;
             containers += container ? 1 : 0;
@@ -3659,6 +3742,14 @@ int mask_corpus(const std::vector<std::filesystem::path>& folders) {
         }
     }
     for (const std::string& p : producerFiles) std::printf("  producer %s\n", p.c_str());
+    for (const std::string& p : computeFiles) std::printf("  compute producer %s\n", p.c_str());
+    for (const auto& [w, n] : computeNear) std::printf("  compute near %4d: %s\n", n, w.c_str());
+    std::printf("dxil gate screen masks compute corpus: compute_shaders=%d producers=%zu near=%d (recognised only)\n",
+                cs, computeFiles.size(), [&] {
+                    int n = 0;
+                    for (const auto& [w, k] : computeNear) n += k;
+                    return n;
+                }());
     for (const auto& [set, n] : mappedSets) std::printf("  producer bindings %4d:%s\n", n, set.c_str());
     for (const auto& [k, n] : keys) std::printf("  mask index %4d shaders: %s\n", n, k.c_str());
     for (const auto& [w, n] : left) std::printf("  read left %4d shaders: %s\n", n, w.c_str());
@@ -4081,6 +4172,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     projection_checks();
     velocity_checks();
     screen_mask_checks();
+    compute_producer_checks();
     screen_mask_refusal_checks();
     camera_motion_checks();
     mip_bias_offline();

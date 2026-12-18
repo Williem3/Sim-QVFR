@@ -2275,6 +2275,130 @@ ProducerShape producer_shape(const std::string& ir) {
     return shape;
 }
 
+ComputeProducerShape compute_producer_shape(const std::string& ir) {
+    ComputeProducerShape out;
+    Module m;
+    m.load(ir);
+    Entry e;
+    if (!read_entry(m, e, out.why)) return out;
+    if (e.stage != "cs") return out.why = "not a compute shader", out;
+    Body body;
+    if (!find_body(m, e, body, out.why)) return out;
+    const Fn fn(m, body);
+    std::map<std::string, int> tid;  // dx.op.threadId values -> component
+    for (size_t i = body.begin; i < body.end; ++i)
+        if (const auto c = parse_call(m.lines[i], "dx.op.threadId.");
+            c && c->args.size() == 2 && !c->lhs.empty() && int_of(c->args[0]).value_or(-1) == 93)
+            tid[c->lhs] = static_cast<int>(int_of(c->args[1]).value_or(-1));
+    if (tid.empty()) return out.why = "no thread id read", out;
+    // A value made from one thread id component, literals and constant-buffer values only (any arithmetic or cast):
+    // that component, else -1. The constant-buffer registers it used are collected.
+    struct Th {
+        int comp = -1;
+        std::set<std::pair<std::string, int>> cb;
+    };
+    std::map<std::string, Th> memo;
+    std::function<Th(const std::string&)> thread = [&](const std::string& v) -> Th {
+        if (const auto it = memo.find(v); it != memo.end()) return it->second;
+        memo[v];  // (a cycle through a phi stops here)
+        Th r;
+        if (const auto it = tid.find(v); it != tid.end()) return memo[v] = Th{it->second, {}};
+        const auto def = fn.def.find(v);
+        if (def == fn.def.end()) return r;
+        const std::string t = trim(m.lines[def->second]);
+        const std::string rhs = t.substr(t.find(" = ") + 3);
+        const auto d = parse_inst(rhs);
+        static const std::set<std::string> kCasts = {"uitofp", "sitofp", "fptoui", "fptosi", "zext", "sext", "trunc"};
+        static const std::set<std::string> kMath = {"fadd", "fsub", "fmul", "add", "sub", "mul", "shl", "lshr", "or"};
+        std::vector<std::string> args;
+        if (kCasts.count(d.op)) {
+            const size_t to = rhs.find(" to ");
+            if (to == std::string::npos) return r;
+            args.push_back(last_word_of(rhs.substr(0, to)));
+        } else if (kMath.count(d.op) || (d.fn == "dx.op.tertiary.f32" && d.args.size() == 4 && d.args[0] == "46")) {
+            args.assign(d.args.begin() + (d.fn.empty() ? 0 : 1), d.args.end());
+        } else if (d.op == "extractvalue" && d.args.size() == 2) {
+            const auto load = fn.inst(d.args[0]);
+            if (load && load->fn.rfind("dx.op.cbufferLoadLegacy.", 0) == 0 && load->args.size() == 3 &&
+                is_literal(load->args[2]))
+                r.cb.insert({load->args[1], std::atoi(load->args[2].c_str())});
+            return memo[v] = r;  // (comp -1: a constant, not the thread's)
+        } else {
+            return r;
+        }
+        bool any = false;
+        for (const std::string& a : args) {
+            if (is_literal(a)) continue;
+            const Th sub = thread(a);
+            // (comp -1 with no constant: made from something other than the thread or constants)
+            if (sub.comp < 0 && sub.cb.empty()) return r;
+            if (sub.comp >= 0) {
+                if (any && sub.comp != r.comp) return Th{};
+                r.comp = sub.comp;
+                any = true;
+            }
+            r.cb.insert(sub.cb.begin(), sub.cb.end());
+        }
+        if (!any) r.comp = -1;
+        return memo[v] = r;
+    };
+    TexcoordReads t;  // (the thread's UV standing in for TEXCOORD: producer_shape_of reads only tc and reads)
+    std::set<std::pair<std::string, int>> rows;
+    bool stored = false;
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.");
+        if (!c || c->args.size() < 5) continue;
+        const int op = static_cast<int>(int_of(c->args[0]).value_or(-1));
+        const auto h = handle_of(fn, last_word_of(c->args[1]));
+        if (!h) continue;
+        if (op == 67 && h->cls == 1 && !stored) {  // TextureStore at the thread's own pixel
+            const Th x = thread(last_word_of(c->args[2])), y = thread(last_word_of(c->args[3]));
+            long long n = 0;
+            if (x.comp == 0 && y.comp == 1 && is_literal(h->index) &&
+                range_binding(m, e, 1, h->range, out.uavSpace, out.uavReg, n)) {
+                out.uavReg = static_cast<uint32_t>(std::atoll(h->index.c_str()));  // (the index is the register)
+                stored = true;
+                rows.insert(x.cb.begin(), x.cb.end());
+                rows.insert(y.cb.begin(), y.cb.end());
+            }
+            continue;
+        }
+        if (!is_sample_op(op) || c->args.size() < 5 || h->cls != 0) continue;
+        const std::string u = last_word_of(c->args[3]), v = last_word_of(c->args[4]);
+        const Th x = thread(u), y = thread(v);
+        // (a UV: made with at least one constant-buffer value, a size, besides the thread id)
+        if (x.comp != 0 || y.comp != 1 || x.cb.empty() || y.cb.empty()) continue;
+        t.tc[u] = {0, 0};
+        t.tc[v] = {0, 1};
+        TexcoordReads::Read r;
+        r.line = i;
+        r.coord[0] = u;
+        r.coord[1] = v;
+        r.handle = *h;
+        r.result = c->lhs;
+        t.reads.push_back(r);
+        rows.insert(x.cb.begin(), x.cb.end());
+        rows.insert(y.cb.begin(), y.cb.end());
+    }
+    out.reads = static_cast<int>(t.reads.size());
+    if (t.reads.empty()) return out.why = "no texture sampled at a UV made from the thread id", out;
+    const ProducerShape s = producer_shape_of(m, e, fn, t);
+    if (!s.found)
+        return out.why =
+                   "no position rebuilt from the depth at the thread's UV and 2 uv - 1 by a 4x4 block of one "
+                   "buffer, divided by its w",
+               out;
+    if (!stored) return out.why = "nothing stored at the thread's own pixel", out;
+    out.cbSpace = s.cbSpace;
+    out.cbReg = s.cbReg;
+    out.block = s.block;
+    for (const auto& [h, reg] : rows)
+        if (std::find(out.uvRows.begin(), out.uvRows.end(), reg) == out.uvRows.end()) out.uvRows.push_back(reg);
+    std::sort(out.uvRows.begin(), out.uvRows.end());
+    out.found = true;
+    return out;
+}
+
 IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& linkedVsIr) {
     IrEdit r;
     Module m;

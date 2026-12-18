@@ -286,9 +286,10 @@ enum Said {
     kSayMaskOurs,        // (a mask drawn at its own scale: our focus texture for it)
     kSayMaskPlain,       // (... a producer into such a target refused)
     kSayMaskOtherValue,  // (a slot's other values: left on the eye texture)
-    kSayMaskUnmapped     // (a producer's input that isn't a room: read at the eye's resolution)
+    kSayMaskUnmapped,    // (a producer's input that isn't a room: read at the eye's resolution)
+    kSayMaskCompute      // (a compute producer recognised: its mask stays the eye's)
 };
-static_assert(kSayMaskUnmapped < 96, "said[] holds every Said");
+static_assert(kSayMaskCompute < 96, "said[] holds every Said");
 
 struct Room {
     DXGI_FORMAT format;
@@ -2795,6 +2796,7 @@ struct PackingWork {
     const void* pso;
     std::shared_ptr<const std::vector<uint8_t>> cs;
     bool aa = true, cull = false;  // (the same worker: focus_aa's packing pass, focus culling's shapes)
+    bool masks = false;            // (focus screen masks: a compute producer recognised, logged)
     uint64_t cullSeq = 0;          // (focus culling: its pending reflection, read here unless a dispatch read it first)
 };
 void cull_check(const void* pso, uint64_t hash, const std::function<const std::string&()>& ir);  // (focus culling)
@@ -2806,6 +2808,37 @@ std::condition_variable packingWake;
 std::deque<PackingWork> packingQueue;
 bool packingWorker = false;
 std::unordered_map<uint64_t, std::shared_ptr<const PackingPass>> packingCache;  // by hash (null: not one)
+// Focus screen masks: a compute pass that makes a screen-space mask from depth (an ambient-occlusion pass,
+// dxil::compute_producer_shape) has no twin for the focus views: its mask stays the eye's. One line per shader says it
+// was recognised and how (the rows its UV is made with tell a per-eye dispatch's offset from a whole-atlas one).
+std::unordered_map<uint64_t, bool> maskComputeSeen;  // by the shader's hash: found (packingQueueLock)
+void mask_compute_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& code,
+                        const std::function<const std::string&()>& ir) {
+    {
+        std::lock_guard<std::mutex> lock(packingQueueLock);
+        if (maskComputeSeen.count(hash)) return;
+    }
+    const std::string& text = ir();
+    const dxil::ComputeProducerShape c = text.find("textureStore") != std::string::npos
+                                             ? dxil::compute_producer_shape(text)
+                                             : dxil::ComputeProducerShape{};
+    {
+        std::lock_guard<std::mutex> lock(packingQueueLock);
+        maskComputeSeen[hash] = c.found;
+    }
+    if (!c.found || !say(kSayMaskCompute, 16)) return;
+    std::string rows;
+    for (const int r : c.uvRows) rows += (rows.empty() ? "" : ", ") + std::to_string(r);
+    uint32_t n[3] = {};
+    const bool threads = psv_numthreads(code.data(), code.size(), n);
+    logf(
+        "d3d12 multiview: screen masks: compute pipeline %p (cs %016llx, %ux%ux%u threads) makes a screen-space mask "
+        "from depth (a sample at its thread's UV, cb space%u b%u registers %s; the position rebuilt by the block at "
+        "register %d; stored at u%u space%u): no compute producer is made again for the focus views, its mask stays "
+        "the eye's",
+        pso, static_cast<unsigned long long>(hash), threads ? n[0] : 0, threads ? n[1] : 0, threads ? n[2] : 0,
+        c.cbSpace, c.cbReg, rows.c_str(), c.block, c.uavReg, c.uavSpace);
+}
 void packing_check(const PackingWork& w) {
     uint64_t h = 14695981039346656037ull;
     for (uint8_t b : *w.cs) h = (h ^ b) * 1099511628211ull;
@@ -2816,6 +2849,7 @@ void packing_check(const PackingWork& w) {
         return disassembly;
     };
     if (w.cull && cull_claim(w.pso, w.cullSeq)) cull_check(w.pso, h, ir_of);
+    if (w.masks) mask_compute_check(w.pso, h, *w.cs, ir_of);
     if (!w.aa) return;
     std::shared_ptr<const PackingPass> found;
     bool cached = false;
@@ -2852,7 +2886,7 @@ void packing_check(const PackingWork& w) {
     packingChecked.fetch_add(1);
 }
 void cull_forget(const void* pso);  // (focus culling)
-void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs, bool aa, bool cull) {
+void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs, bool aa, bool cull, bool masks = false) {
     if (!cs.pShaderBytecode || !cs.BytecodeLength) return;
     {
         AcquireSRWLockExclusive(&packingLock);  // (a pipeline made again at an old address: not the old one)
@@ -2866,9 +2900,9 @@ void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs, bool aa, bo
     // the dispatch)
     const uint64_t seq = cull ? cull_pend(pso, bytes) : 0;
     const bool deferred = cull && cull_deferred();
-    if (deferred && !aa) return;
+    if (deferred && !aa && !masks) return;
     std::lock_guard<std::mutex> lock(packingQueueLock);
-    packingQueue.push_back({pso, std::move(bytes), aa, cull && !deferred, seq});
+    packingQueue.push_back({pso, std::move(bytes), aa, cull && !deferred, masks, seq});
     if (!packingWorker) {
         packingWorker = true;
         std::thread([] {
@@ -2909,7 +2943,9 @@ void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     if (object && !ownCalls && shader_dump_on()) shader_dump_note("cs", cs.pShaderBytecode, cs.BytecodeLength);
     // (focus culling: every compute pipeline's reflection read on the worker while it is on, ace_multiview_focus_cull=1)
     const bool cullOn = focusCullMode.load(std::memory_order_relaxed) == 1;
-    if (object && !ownCalls && (aa_auto() || cullOn)) packing_queue(object, cs, aa_auto(), cullOn);
+    // (focus screen masks: a compute mask producer recognised and logged, nothing more)
+    if (object && !ownCalls && (aa_auto() || cullOn || opts.screenMasks))
+        packing_queue(object, cs, aa_auto(), cullOn, opts.screenMasks);
     if (!object || ownCalls || !(opts.stages & kStagePost)) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
     {  // (the logs name a compute pipeline by its CS, however it was made: a stream's or a library's too)

@@ -733,7 +733,12 @@ pass and switches them in. What each side does:
   pipeline P's per-eye twin: a mask producer kept eye only (<why>)` (its reads can't all go to slice 1: a binding also
   read elsewhere, with a texel offset or by Load, or a bindless read at the eye-atlas UV; it is then doubled as before),
   and `screen masks: per second: producer draws N (eye only N), index copies N, reads back N, table descriptors
-  written N, our CPU T ms; slots resolved R of K known`. ACE's mod sets it from `[experiment] focus_screen_masks=1`.
+  written N, our CPU T ms; slots resolved R of K known`. A mask made by a **compute** pass (an ambient-occlusion
+  pass: a sample at a UV made from the thread id, a position rebuilt from its depth by a 4x4 block, a store at the
+  thread's pixel) is recognised by structure and named, not made again: its mask stays the eye's (`screen masks:
+  compute pipeline P (cs H, X x Y x Z threads) makes a screen-space mask from depth (... registers R ...): no compute
+  producer is made again for the focus views, its mask stays the eye's`, once per shader; the registers its UV is
+  made with say whether a dispatch offset moves it per eye). ACE's mod sets it from `[experiment] focus_screen_masks=1`.
   **Lower periphery texture detail** (`SqvfrD3D12MultiViewStart.peripheryMip`, appended to ABI 1 2026-12-18; 0 and
   a mod built before it: none). The mod sets 1 and the core does the rest: every stereo twin's pixel shader adds a
   per-view mip bias to its implicit-LOD samples (Sample becomes SampleBias, a SampleBias adds it to its own bias, a
