@@ -2426,7 +2426,9 @@ RWByteAddressBuffer dst : register(u0);
     const uint4 a = tab.Load4(16 + lo * 32), b = tab.Load4(32 + lo * 32);
     const uint c = t.x - a.x;
     if (c >= a.y) return;
-    if (b.w != 0xffffffffu && c >= cnt.Load(b.w)) return;
+    // (HLSL's && doesn't short-circuit: with no count buffer t1 is the argument buffer, read at 0, never at ~0)
+    const bool counted = b.w != 0xffffffffu;
+    if (counted && c >= cnt.Load(counted ? b.w : 0)) return;
     const uint from = b.y + c * a.z, to = b.z + c * a.z;
     for (uint k = 0; k < a.w; ++k) {
         uint v = src.Load(from + k * 4);
