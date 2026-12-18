@@ -2275,6 +2275,41 @@ ProducerShape producer_shape(const std::string& ir) {
     return shape;
 }
 
+// Where a sample's texture comes from: its register (a literal index is the register), else the constant-buffer value
+// its index is (directly, or plus the range's first register).
+static ComputeProducerShape::Read compute_read_of(const Module& m, const Entry& e, const Fn& fn, const HandleOf& h) {
+    ComputeProducerShape::Read r;
+    long long n = 0;
+    range_binding(m, e, 0, h.range, r.space, r.reg, n);
+    if (is_literal(h.index)) {
+        r.reg = static_cast<uint32_t>(std::atoll(h.index.c_str()));
+        return r;
+    }
+    r.bindless = true;
+    std::string v = h.index;
+    for (int hop = 0; hop < 2; ++hop) {
+        const auto d = fn.inst(v);
+        if (!d) break;
+        if (d->op == "add" && d->args.size() == 2 && is_literal(d->args[0]) != is_literal(d->args[1])) {
+            v = is_literal(d->args[0]) ? d->args[1] : d->args[0];
+            continue;
+        }
+        if (d->op != "extractvalue" || d->args.size() != 2 || !is_literal(d->args[1])) break;
+        const auto load = fn.inst(d->args[0]);
+        if (!load || load->fn.rfind("dx.op.cbufferLoadLegacy.", 0) != 0 || load->args.size() != 3 ||
+            !is_literal(load->args[2]))
+            break;
+        const auto cb = handle_of(fn, load->args[1]);
+        long long k = 0;
+        if (!cb || !range_binding(m, e, 2, cb->range, r.cbSpace, r.cbReg, k)) break;
+        if (is_literal(cb->index)) r.cbReg = static_cast<uint32_t>(std::atoll(cb->index.c_str()));
+        r.cbRow = std::atoi(load->args[2].c_str());
+        r.cbComp = std::atoi(d->args[1].c_str());
+        break;
+    }
+    return r;
+}
+
 ComputeProducerShape compute_producer_shape(const std::string& ir) {
     ComputeProducerShape out;
     Module m;
@@ -2379,6 +2414,12 @@ ComputeProducerShape compute_producer_shape(const std::string& ir) {
         t.reads.push_back(r);
         rows.insert(x.cb.begin(), x.cb.end());
         rows.insert(y.cb.begin(), y.cb.end());
+        const ComputeProducerShape::Read at = compute_read_of(m, e, fn, *h);
+        if (std::none_of(out.uvReads.begin(), out.uvReads.end(), [&](const ComputeProducerShape::Read& o) {
+                return o.space == at.space && o.reg == at.reg && o.bindless == at.bindless && o.cbRow == at.cbRow &&
+                       o.cbComp == at.cbComp && o.cbReg == at.cbReg && o.cbSpace == at.cbSpace;
+            }))
+            out.uvReads.push_back(at);
     }
     out.reads = static_cast<int>(t.reads.size());
     if (t.reads.empty()) return out.why = "no texture sampled at a UV made from the thread id", out;

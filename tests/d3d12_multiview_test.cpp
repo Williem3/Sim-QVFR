@@ -3283,15 +3283,289 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     return out;
 }
 
+// ---- focus screen masks: a compute mask producer's dispatches named (WARP, real hooks, the debug layer) ----
+// A screen-space AO pass in compute (dxil_rewrite_test's, nothing of any game's layout) dispatched once per eye into a
+// half-resolution mask (not a room), reading an atlas-size depth that is a room and was bound as the depth target,
+// through a root CBV and a table (t0, u0); a blur after it on the same list. Asserted on the lines the core logs: the
+// producer's (its threads, groups, dispatch index, list, root CBV address, u0 not a room and stored, t0 the depth room
+// sampled), the one after it, its constant-buffer row 8 read back (rcpSize), and two dispatches a frame. Control: the
+// same frames with the masks off: no line.
+void ao_dispatch_checks(Run& r, const std::function<int(const char*)>& errors) {
+    constexpr char kAoCs[] = R"(
+cbuffer Data : register(b0) {
+    float4x4 projection; float4x4 inverseProjection; float2 rcpSize; float radius; float pad0;
+    float2 dispatchOffset; float2 pad1;
+};
+Texture2D<float> depth : register(t0);
+SamplerState s : register(s0);
+RWTexture2D<float> ao : register(u0);
+float3 position_at(float2 uv, float z) {
+    const float4 p = mul(inverseProjection, float4(uv.x * 2 - 1, -(uv.y * 2 - 1), z, 1));
+    return p.xyz / p.w;
+}
+[numthreads(16, 16, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    const uint2 px = uint2(float2(id.xy) + dispatchOffset);
+    const float2 uv = (float2(px * 2) + 0.5) * rcpSize;
+    const float z = depth.SampleLevel(s, uv, 0);
+    const float3 c = position_at(uv, z);
+    float occ = 0;
+    for (int i = 0; i < 4; ++i) {
+        const float2 o = float2(i & 1 ? radius : -radius, i & 2 ? radius : -radius) * rcpSize;
+        const float3 q = position_at(uv + o, depth.SampleLevel(s, uv + o, 0));
+        occ += saturate(dot(normalize(q - c), float3(0, 0, -1)));
+    }
+    ao[px] = 1 - occ * 0.25;
+})";
+    constexpr char kBlurCs[] = R"(
+Texture2D<float> src : register(t0);
+RWTexture2D<float> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    dst[id.xy] = (src[id.xy] + src[id.xy + uint2(1, 0)]) * 0.5;
+})";
+    std::string err;
+    const std::vector<std::wstring> csArgs{L"-T", L"cs_6_0", L"-E", L"main", L"-Qstrip_reflect"};
+    const auto aoCs = dxil::compile_hlsl(kAoCs, csArgs, &err), blurCs = dxil::compile_hlsl(kBlurCs, csArgs, &err);
+    if (aoCs.empty() || blurCs.empty()) {
+        std::printf("d3d12 multiview gate screen masks ao dispatch: shaders not compiled (%s) -> CHECK\n", err.c_str());
+        check(false, "screen masks ao dispatch: the test's shaders compile");
+        return;
+    }
+    D3D12_STATIC_SAMPLER_DESC point{};
+    point.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    point.AddressU = point.AddressV = point.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    point.MaxLOD = D3D12_FLOAT32_MAX;
+    const D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+                                              {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+    D3D12_ROOT_PARAMETER p[2] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p[0].Descriptor = {0, 0};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[1].DescriptorTable = {2, ranges};
+    const auto blob = serialize({2, p, 1, &point, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> root;
+    r.device->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&root));
+    // Depth (atlas size: a room), bound as the depth target; the mask at half resolution (never a room); constants.
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC dd{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                           0,
+                           kAtlasW,
+                           kEye,
+                           1,
+                           1,
+                           DXGI_FORMAT_R32_TYPELESS,
+                           {1, 0},
+                           D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+    D3D12_CLEAR_VALUE dc{};
+    dc.Format = DXGI_FORMAT_D32_FLOAT;
+    dc.DepthStencil.Depth = 1;
+    ComPtr<ID3D12Resource> depthTex, mask, blurred, cb;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
+                                      IID_PPV_ARGS(&depthTex));
+    D3D12_RESOURCE_DESC md = dd;
+    md.Width = kAtlasW / 2;
+    md.Height = kEye / 2;
+    md.Format = DXGI_FORMAT_R32_FLOAT;
+    md.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                      IID_PPV_ARGS(&mask));
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                      IID_PPV_ARGS(&blurred));
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 512, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      IID_PPV_ARGS(&cb));
+    const float rcp[2] = {1.0f / kAtlasW, 1.0f / kEye};
+    {
+        float* c = nullptr;
+        cb->Map(0, nullptr, reinterpret_cast<void**>(&c));
+        for (int e = 0; e < 2; ++e) {  // per eye: the inverse projection identity, rcpSize, the eye's dispatch offset
+            float* q = c + e * 64;
+            std::memset(q, 0, 256);
+            for (int i = 0; i < 4; ++i) q[(4 + i) * 4 + i] = 1;
+            q[32] = rcp[0], q[33] = rcp[1], q[34] = 1, q[35] = 0;
+            q[36] = static_cast<float>(e * kEye / 2), q[37] = 0;
+        }
+        cb->Unmap(0, nullptr);
+    }
+    ComPtr<ID3D12DescriptorHeap> heap, dsvs;
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+    const D3D12_DESCRIPTOR_HEAP_DESC dsd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+    r.device->CreateDescriptorHeap(&dsd, IID_PPV_ARGS(&dsvs));
+    const UINT inc = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto cpuAt = [&](UINT i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += SIZE_T{i} * inc;
+        return h;
+    };
+    auto gpuAt = [&](UINT i) {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = heap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += UINT64{i} * inc;
+        return h;
+    };
+    D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
+    dv.Format = DXGI_FORMAT_D32_FLOAT;
+    dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvs->GetCPUDescriptorHandleForHeapStart();
+    r.device->CreateDepthStencilView(depthTex.Get(), &dv, dsv);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = DXGI_FORMAT_R32_FLOAT;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    r.device->CreateShaderResourceView(depthTex.Get(), &sv, cpuAt(0));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = DXGI_FORMAT_R32_FLOAT;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    r.device->CreateUnorderedAccessView(mask.Get(), nullptr, &uv, cpuAt(1));
+    r.device->CreateShaderResourceView(mask.Get(), &sv, cpuAt(2));  // (the blur: the mask in, ours out)
+    r.device->CreateUnorderedAccessView(blurred.Get(), nullptr, &uv, cpuAt(3));
+    mv::Geometry g;
+    g.box = 0.25;
+    struct AoRun {
+        std::vector<std::string> lines;
+        int errors = 0;
+    };
+    auto run = [&](bool on) {
+        AoRun out;
+        mv::set_post_chain(false);
+        mv::set_stages(mv::kStagePost | mv::kStagePerEye, false);
+        mv::set_screen_masks(on);
+        mv::screen_mask_ao_lines();  // (an earlier run's let go)
+        // The pipelines made with the masks on (their compute shaders recognised on the worker from then on).
+        auto make = [&](const std::vector<uint8_t>& code) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+            d.pRootSignature = root.Get();
+            d.CS = {code.data(), code.size()};
+            ComPtr<ID3D12PipelineState> pso;
+            r.device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
+            return pso;
+        };
+        const ComPtr<ID3D12PipelineState> aoPso = make(aoCs), blurPso = make(blurCs);
+        const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        bool values = false;
+        for (int f = 0; f < 400 && std::chrono::steady_clock::now() < by; ++f) {
+            mv::frame_from(g, 4.0, 0);
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            ID3D12GraphicsCommandList* l = r.list.Get();
+            ID3D12DescriptorHeap* hs[] = {heap.Get()};
+            l->SetDescriptorHeaps(1, hs);
+            l->OMSetRenderTargets(0, nullptr, FALSE, &dsv);  // (the depth target: the room the AO's depth is)
+            l->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {depthTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            l->ResourceBarrier(1, &b);
+            l->SetComputeRootSignature(root.Get());
+            l->SetPipelineState(aoPso.Get());
+            l->SetComputeRootDescriptorTable(1, gpuAt(0));
+            for (int e = 0; e < 2; ++e) {  // (one per eye: its half of the mask)
+                l->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 256 * e);
+                l->Dispatch(kEye / 2 / 16, kEye / 2 / 16, 1);
+            }
+            D3D12_RESOURCE_BARRIER m{};
+            m.Transition = {mask.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            l->ResourceBarrier(1, &m);
+            l->SetPipelineState(blurPso.Get());
+            l->SetComputeRootDescriptorTable(1, gpuAt(2));
+            l->Dispatch(kAtlasW / 2 / 8, kEye / 2 / 8, 1);
+            std::swap(m.Transition.StateBefore, m.Transition.StateAfter);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            const D3D12_RESOURCE_BARRIER back[2] = {m, b};
+            l->ResourceBarrier(2, back);
+            l->Close();
+            ID3D12CommandList* ls[] = {l};
+            r.queue->ExecuteCommandLists(1, ls);
+            r.wait();
+            for (std::string& x : mv::screen_mask_ao_lines()) {
+                values = values || x.find("ao cb values") != std::string::npos;
+                out.lines.push_back(std::move(x));
+            }
+            if (!on && f >= 12) break;
+            // (a second over: the per-frame line; the values read back)
+            if (on && values && f > 12 && std::any_of(out.lines.begin(), out.lines.end(), [](const std::string& x) {
+                    return x.find("per frame") != std::string::npos;
+                }))
+                break;
+            if (on) std::this_thread::sleep_for(std::chrono::milliseconds(values ? 50 : 10));
+        }
+        out.errors = errors(on ? "screen masks ao dispatch on" : "screen masks ao dispatch off");
+        mv::set_screen_masks(false);
+        return out;
+    };
+    const AoRun on = run(true), off = run(false);
+    auto find = [](const std::vector<std::string>& lines, const char* what) -> std::string {
+        for (const std::string& x : lines)
+            if (x.find(what) != std::string::npos) return x;
+        return {};
+    };
+    auto has = [](const std::string& x, const std::string& what) { return x.find(what) != std::string::npos; };
+    char cbText[64];
+    std::snprintf(cbText, sizeof(cbText), "root CBV b0 space0 va 0x%llx",
+                  static_cast<unsigned long long>(cb->GetGPUVirtualAddress()));
+    const std::string producer = find(on.lines, "ao dispatch: producer"), after = find(on.lines, "1 after producer"),
+                      values = find(on.lines, "ao cb values"), perFrame = find(on.lines, "per frame");
+    const bool producerOk =
+        has(producer, "16x16x1 threads") && has(producer, "groups 2x2x1 (32x32 threads)") &&
+        has(producer, "dispatch #1 of a direct list") && has(producer, cbText) && has(producer, "u0 space0: ") &&
+        has(producer, "(not a room) [stored at the thread's pixel]") &&
+        has(producer, "the depth room last bound as a depth target) [sampled at the thread's UV]") &&
+        has(producer, "cb values copied");
+    const bool afterOk =
+        has(after, "8x8x1 threads") && has(after, "dispatch #3 of a direct list") && has(after, "groups 8x4x1");
+    float r8[4] = {-1, -1, -1, -1};
+    const size_t at = values.find(" r8 = (");
+    if (at != std::string::npos) sscanf_s(values.c_str() + at, " r8 = (%f, %f, %f, %f", &r8[0], &r8[1], &r8[2], &r8[3]);
+    const bool valuesOk = r8[0] == rcp[0] && r8[1] == rcp[1] && r8[2] == 1.0f && !has(values, " r12 ") &&
+                          !has(values, " r13 ");  // (rows 12, 13 past what it reads: never copied)
+    const bool perFrameOk = has(perFrame, ": 2 to 2 a frame");
+    const bool pass = producerOk && afterOk && valuesOk && perFrameOk && on.errors == 0;
+    std::printf(
+        "d3d12 multiview gate screen masks ao dispatch: lines=%zu producer=%d after=%d r8=%g,%g,%g (rcpSize %g,%g, "
+        "radius 1) per_frame=%d debug_errors=%d -> %s\n",
+        on.lines.size(), producerOk, afterOk, r8[0], r8[1], r8[2], rcp[0], rcp[1], perFrameOk, on.errors,
+        pass ? "PASS" : "CHECK (see the lines below)");
+    if (!pass)
+        for (const std::string& x : on.lines) std::printf("  %s\n", x.c_str());
+    else
+        for (const std::string* x : {&producer, &after, &values, &perFrame}) std::printf("  line: %s\n", x->c_str());
+    std::printf(
+        "d3d12 multiview gate screen masks ao dispatch control: the masks off, lines=%zu debug_errors=%d -> %s\n",
+        off.lines.size(), off.errors, off.lines.empty() ? "FAIL as it must" : "CHECK (lines with the masks off)");
+    check(
+        pass && off.lines.empty() && off.errors == 0,
+        "screen masks: a compute mask producer's dispatch named with its threads, groups, list, root CBV, UAV (not a "
+        "room, stored) and depth room (sampled); the dispatch after it; its rows read back; two a frame; nothing with "
+        "the masks off");
+}
+
 void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
+    const int changedStart = log_count("screen masks: mask texture changed");  // (the log holds earlier runs too)
     MaskCase c;
     c.on = false;
     const MaskRun off = screen_mask_run(r, errors, c);
     c.on = true;
     const MaskRun on = screen_mask_run(r, errors, c);
+    const int changed0 = log_count("screen masks: mask texture changed") - changedStart;  // (one texture: none)
     MaskCase st;
     st.stereo = st.linear = st.inFlight = st.churn = true;
     const MaskRun ace = screen_mask_run(r, errors, st);
+    const int changed1 = log_count("screen masks: mask texture changed") - changedStart;  // (made again: named)
+    const bool changedOk = changed1 > changed0;
+    std::printf("d3d12 multiview gate screen masks texture changed: the mask made again at its index, lines=%d -> %s\n",
+                changed1 - changed0, changedOk ? "PASS" : "CHECK");
+    if (changedOk) std::printf("     log: %s\n", log_last("screen masks: mask texture changed").c_str());
+    std::printf(
+        "d3d12 multiview gate screen masks texture changed control: one texture at the index throughout, lines=%d -> "
+        "%s\n",
+        changed0, changed0 == 0 ? "FAIL as it must" : "CHECK (named without a change)");
+    check(changedOk && changed0 == 0,
+          "screen masks: the texture behind a mask index named again when it changes, never while it stays");
     MaskCase nr;
     nr.nonRoomDepth = true;
     const MaskRun nonRoom = screen_mask_run(r, errors, nr);
@@ -10882,6 +11156,7 @@ float4 main(float4 pos : SV_Position) : SV_Target { return float4(0.271828, 0.31
               "shader dump: the core's copy on saves the shaders the multi-view path sees, before any early return");
     }
     screen_mask_checks(r, errors);  // (before the refused twin below turns doubling off for the session)
+    ao_dispatch_checks(r, errors);
     mv::set_stages(0, true);        // (as the checks above left them)
     mv::set_post_chain(true);
     // All or none, in the service: (1) doubling on, a stereo pipeline made just now and drawn at once: its twin is made

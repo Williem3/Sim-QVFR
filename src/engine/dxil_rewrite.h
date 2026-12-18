@@ -240,6 +240,15 @@ struct ComputeProducerShape {
     std::vector<int> uvRows;            // the registers of that buffer the thread's UV and pixel are made with
     uint32_t uavSpace = 0, uavReg = 0;  // the texture stored at the thread's pixel
     std::string why;
+    // The textures sampled at the thread's UV (each once): a register, or a bindless read whose index is a constant-
+    // buffer value (cbRow.cbComp of the buffer at cbSpace/cbReg; -1: not traced to one). The diagnostics name them.
+    struct Read {
+        uint32_t space = 0, reg = 0;  // the register (bindless: the range's first)
+        bool bindless = false;
+        uint32_t cbSpace = 0, cbReg = 0;
+        int cbRow = -1, cbComp = -1;
+    };
+    std::vector<Read> uvReads;
 };
 ComputeProducerShape compute_producer_shape(const std::string& csIr);
 

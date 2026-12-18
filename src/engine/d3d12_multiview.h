@@ -221,6 +221,8 @@ struct ScreenMaskCounts {
     uint32_t keys = 0;          // indices known (from the twins' reads)
 };
 ScreenMaskCounts screen_mask_counts();
+// The compute mask producers' diagnostic lines logged since the last call, the last 64 (the tests).
+std::vector<std::string> screen_mask_ao_lines();
 // The A/B switches and the census (Options), changed while running (the tests; a mod's live settings).
 void set_switches(bool secondDraw, bool bind, bool census);
 // The bisect switches (Options::rooms, root), for the creations from now on (the tests).

@@ -3612,6 +3612,42 @@ void compute_producer_checks() {
           "screen masks: a compute producer found by structure (a sample at a UV made from the thread id, the position "
           "rebuilt from its depth by an inverse block, a store at the thread's pixel); not without the block, not at "
           "another UV, not a pixel shader");
+    // The diagnostics' reads: the depth by its register (t0, one read for the five samples); a bindless depth whose
+    // index is a constant (row 9.z) traced to it. Control: an index from the thread id: bindless, not traced.
+    auto all = [](std::string text, const std::string& from, const std::string& to) {
+        for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size()))
+            text.replace(at, from.size(), to);
+        return text;
+    };
+    std::string bindless =
+        all(kAoCs, "Texture2D<float> depth : register(t0);", "Texture2D<float> depths[] : register(t0, space1);");
+    bindless =
+        all(bindless, "float2 dispatchOffset; float2 pad1;", "float2 dispatchOffset; uint depthIndex; uint pad1;");
+    const std::string fromThread = all(bindless, "depth.SampleLevel", "depths[id.x & 1].SampleLevel");
+    bindless = all(bindless, "depth.SampleLevel", "depths[depthIndex].SampleLevel");
+    const auto cs4 = compile(bindless.c_str(), L"cs_6_5", true, L"main"),
+               cs5 = compile(fromThread.c_str(), L"cs_6_5", true, L"main");
+    const dxil::ComputeProducerShape b = dxil::compute_producer_shape(dxil::disassemble(cs4.data(), cs4.size())),
+                                     bt = dxil::compute_producer_shape(dxil::disassemble(cs5.data(), cs5.size()));
+    auto reads = [](const dxil::ComputeProducerShape& s) {
+        std::string t;
+        for (const auto& r : s.uvReads)
+            t += (t.empty() ? "" : ",") + std::string(r.bindless ? "bindless " : "") + "t" + std::to_string(r.reg) +
+                 " space" + std::to_string(r.space) + " cb" + std::to_string(r.cbReg) + " " + std::to_string(r.cbRow) +
+                 "." + std::to_string(r.cbComp);
+        return t;
+    };
+    const bool readsOk = p.uvReads.size() == 1 && !p.uvReads[0].bindless && p.uvReads[0].reg == 0 && b.found &&
+                         b.uvReads.size() == 1 && b.uvReads[0].bindless && b.uvReads[0].space == 1 &&
+                         b.uvReads[0].cbRow == 9 && b.uvReads[0].cbComp == 2 && b.uvReads[0].cbReg == 0;
+    const bool threadLeft = bt.uvReads.size() == 1 && bt.uvReads[0].bindless && bt.uvReads[0].cbRow < 0;
+    std::printf("dxil gate screen masks compute reads: register [%s] bindless [%s] -> %s\n", reads(p).c_str(),
+                reads(b).c_str(), readsOk ? "PASS" : "CHECK");
+    std::printf("dxil gate screen masks compute reads control: an index from the thread id [%s] -> %s\n",
+                reads(bt).c_str(), threadLeft ? "FAIL as it must" : "CHECK (traced to a constant, or not read)");
+    check(readsOk && threadLeft,
+          "screen masks: a compute producer's reads named (a register, or the constant a bindless index is); an index "
+          "from the thread id isn't traced to a constant");
 }
 
 // --mask-ir <disassembly text> producer|material: the rules on a game's own disassembly (local only).

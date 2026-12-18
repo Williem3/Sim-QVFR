@@ -191,7 +191,7 @@ struct Own {
 };
 thread_local bool wantRealDesc = false;  // our own GetDesc calls on a room texture: its real two layers
 
-std::atomic<int> said[96] = {};  // (by Said, below)
+std::atomic<int> said[128] = {};  // (by Said, below)
 bool say(int kind, int most = 16) {
     return said[kind].fetch_add(1, std::memory_order_relaxed) < most;
 }
@@ -287,9 +287,13 @@ enum Said {
     kSayMaskPlain,       // (... a producer into such a target refused)
     kSayMaskOtherValue,  // (a slot's other values: left on the eye texture)
     kSayMaskUnmapped,    // (a producer's input that isn't a room: read at the eye's resolution)
-    kSayMaskCompute      // (a compute producer recognised: its mask stays the eye's)
+    kSayMaskCompute,     // (a compute producer recognised: its mask stays the eye's)
+    kSayMaskTexChange,   // (a mask index's texture changed: resource, size or room)
+    kSayAoDispatch,      // (a compute producer's dispatch and the ones after it, their bindings)
+    kSayAoValues,        // (... its constant-buffer rows, read back)
+    kSayAoPerFrame       // (... its dispatches per frame)
 };
-static_assert(kSayMaskCompute < 96, "said[] holds every Said");
+static_assert(kSayAoPerFrame < 128, "said[] holds every Said");
 
 struct Room {
     DXGI_FORMAT format;
@@ -303,6 +307,7 @@ std::atomic<uint32_t> roomsLive{0};
 SRWLOCK roomLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12Resource*, Room> rooms;  // under roomLock; no reference held (the sentinel drops it)
 std::atomic<uint64_t> roomGeneration{0};
+std::atomic<ID3D12Resource*> lastDepthRoom{nullptr};  // the room last bound as a depth target (no reference)
 
 bool room_of(ID3D12Resource* r, Room* out = nullptr) {
     if (!r) return false;
@@ -2811,21 +2816,61 @@ std::unordered_map<uint64_t, std::shared_ptr<const PackingPass>> packingCache;  
 // Focus screen masks: a compute pass that makes a screen-space mask from depth (an ambient-occlusion pass,
 // dxil::compute_producer_shape) has no twin for the focus views: its mask stays the eye's. One line per shader says it
 // was recognised and how (the rows its UV is made with tell a per-eye dispatch's offset from a whole-atlas one).
-std::unordered_map<uint64_t, bool> maskComputeSeen;  // by the shader's hash: found (packingQueueLock)
+// The producers found, by pipeline (the diagnostics at their dispatches, ao_dispatch): the shape the line names.
+struct AoPipe {
+    uint64_t hash = 0;
+    dxil::ComputeProducerShape shape;
+    uint32_t threads[3] = {};
+};
+SRWLOCK aoPipeLock = SRWLOCK_INIT;
+std::unordered_map<const void*, std::shared_ptr<const AoPipe>> aoPipes;  // under aoPipeLock
+std::atomic<uint32_t> aoPipesN{0};
+void ao_pipe_set(const void* pso, std::shared_ptr<const AoPipe> p) {
+    AcquireSRWLockExclusive(&aoPipeLock);
+    if (p)
+        aoPipes[pso] = std::move(p);
+    else
+        aoPipes.erase(pso);
+    aoPipesN.store(static_cast<uint32_t>(aoPipes.size()), std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&aoPipeLock);
+}
+std::shared_ptr<const AoPipe> ao_pipe(const void* pso) {
+    if (!aoPipesN.load(std::memory_order_relaxed)) return nullptr;
+    AcquireSRWLockShared(&aoPipeLock);
+    std::shared_ptr<const AoPipe> p;
+    if (const auto it = aoPipes.find(pso); it != aoPipes.end()) p = it->second;
+    ReleaseSRWLockShared(&aoPipeLock);
+    return p;
+}
+std::unordered_map<uint64_t, std::shared_ptr<const AoPipe>> maskComputeSeen;  // by the shader's hash (null: not one)
 void mask_compute_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& code,
                         const std::function<const std::string&()>& ir) {
     {
-        std::lock_guard<std::mutex> lock(packingQueueLock);
-        if (maskComputeSeen.count(hash)) return;
+        std::unique_lock<std::mutex> lock(packingQueueLock);
+        if (const auto it = maskComputeSeen.find(hash); it != maskComputeSeen.end()) {
+            std::shared_ptr<const AoPipe> p = it->second;  // (another pipeline of the same shader: named the same)
+            lock.unlock();
+            if (p) ao_pipe_set(pso, std::move(p));
+            return;
+        }
     }
     const std::string& text = ir();
     const dxil::ComputeProducerShape c = text.find("textureStore") != std::string::npos
                                              ? dxil::compute_producer_shape(text)
                                              : dxil::ComputeProducerShape{};
+    std::shared_ptr<const AoPipe> pipe;
+    if (c.found) {
+        auto made = std::make_shared<AoPipe>();
+        made->hash = hash;
+        made->shape = c;
+        psv_numthreads(code.data(), code.size(), made->threads);
+        pipe = std::move(made);
+    }
     {
         std::lock_guard<std::mutex> lock(packingQueueLock);
-        maskComputeSeen[hash] = c.found;
+        maskComputeSeen[hash] = pipe;
     }
+    if (pipe) ao_pipe_set(pso, pipe);
     if (!c.found || !say(kSayMaskCompute, 16)) return;
     std::string rows;
     for (const int r : c.uvRows) rows += (rows.empty() ? "" : ", ") + std::to_string(r);
@@ -2943,7 +2988,9 @@ void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     if (object && !ownCalls && shader_dump_on()) shader_dump_note("cs", cs.pShaderBytecode, cs.BytecodeLength);
     // (focus culling: every compute pipeline's reflection read on the worker while it is on, ace_multiview_focus_cull=1)
     const bool cullOn = focusCullMode.load(std::memory_order_relaxed) == 1;
-    // (focus screen masks: a compute mask producer recognised and logged, nothing more)
+    // (focus screen masks: a compute mask producer recognised and logged, nothing more; a pipeline made again at an old
+    // address isn't the old one until the worker says so)
+    if (object && !ownCalls && opts.screenMasks) ao_pipe_set(object, nullptr);
     if (object && !ownCalls && (aa_auto() || cullOn || opts.screenMasks))
         packing_queue(object, cs, aa_auto(), cullOn, opts.screenMasks);
     if (!object || ownCalls || !(opts.stages & kStagePost)) return;
@@ -3226,6 +3273,11 @@ struct ListState {
     bool renderPass = false;       // between BeginRenderPass and EndRenderPass (no dispatch or copy of ours there)
     uint8_t computeKind[64] = {};
     UINT64 computeVa[64] = {};
+    // Focus screen masks' diagnostics: the list's dispatches so far, and the ones still to name after a compute mask
+    // producer's dispatch (the blur after it isn't recognised).
+    uint32_t dispatchN = 0;
+    uint32_t aoFollow = 0;
+    const void* aoAfter = nullptr;
     uint64_t constSet[64] = {};
     std::unique_ptr<uint32_t[]> consts;  // 64 x 64 (made at the first constants)
     // Each resource's state as this list's barriers left it ((resource, subresource), UINT_MAX: all of it).
@@ -4296,6 +4348,7 @@ void cull_clear(ListState& s, ID3D12Resource* r, const char* what);
 void cull_immediate(ListState& s, D3D12_GPU_VIRTUAL_ADDRESS va);
 void cull_copy(List* l, ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* src, UINT64 srcOffset, UINT64 bytes,
                bool whole);
+void ao_dispatch(List* l, ListState& s, UINT x, UINT y, UINT z);  // (focus screen masks' diagnostics)
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     HookClock clock(kHookLists);
     if (ownCalls || passing) return dispatchOriginal(l, x, y, z);
@@ -4328,6 +4381,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     if (!s.writesKnown) unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (it may write a room unseen)
     hand_back_after(l, s);
     cull_after_dispatch(l, s, x, y, z);  // (focus culling: the game's culling again into ours)
+    if (opts.screenMasks) ao_dispatch(l, s, x, y, z);  // (focus screen masks: a compute producer's dispatch named)
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
     HookClock clock(kHookLists);
@@ -5184,6 +5238,7 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
             oursDepth = v.both;
             secondDepth = v.second;
             s.dsRoomResource = v.resource;
+            lastDepthRoom.store(v.resource, std::memory_order_relaxed);  // (the AO diagnostics name it)
             s.dsReadOnly = v.readOnlyDepth;
             s.targetRooms[s.targetRoomsN++] = v.resource;
             depthRoom = true;
@@ -10328,6 +10383,588 @@ void mask_capture(List* l, ListState& s, const MaskInfo& m) {
     maskTicks.fetch_add(static_cast<uint64_t>(ticks() - t0));
 }
 
+// ---- focus screen masks: a compute mask producer's dispatches named (diagnostics for focus-resolution AO) ----
+//
+// At each dispatch of a recognised compute producer (mask_compute_check) in the first kAoFrames frames it runs, and
+// again when its UAVs change (an AO setting: another texture or size), one line with what it binds, and one for each of
+// the kAoFollow compute dispatches after it on its list (its blur isn't recognised). The producer's constant-buffer rows
+// (its UV's, and 8, 12, 13 as far as it reads) and its bindless reads' indices are copied on the GPU by a dispatch of
+// ours (never a Map of the game's memory: AMD's write-combined upload heaps) and named kMaskLag frames later. Its
+// dispatches per frame: a line each second they change.
+constexpr uint32_t kAoFollow = 4, kAoFrames = 8, kAoCopySlots = 32, kAoCopyBytes = 256, kAoStampAt = 128, kAoCodes = 32,
+                   kAoIndices = 4, kAoCounts = 16;
+
+std::mutex aoLinesLock;
+std::deque<std::string> aoLines;  // the last lines (the tests read them)
+void ao_log(const std::string& line) {
+    log_line(line.c_str());
+    std::lock_guard<std::mutex> lock(aoLinesLock);
+    aoLines.push_back(line);
+    if (aoLines.size() > 64) aoLines.pop_front();
+}
+
+const char* list_type_name(D3D12_COMMAND_LIST_TYPE t) {
+    return t == D3D12_COMMAND_LIST_TYPE_DIRECT    ? "direct"
+           : t == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "compute"
+           : t == D3D12_COMMAND_LIST_TYPE_BUNDLE  ? "bundle"
+                                                  : "other";
+}
+
+// A view as recorded: its resource, size, slices, mips and format, and whether it is a room (slice 1 exists; a depth
+// room said against the one last bound as a depth target).
+std::string ao_texture_text(const ViewRec& rec) {
+    if (!rec.resource) return "a null view";
+    Room room{};
+    const bool isRoom = room_of(rec.resource, &room);
+    uint32_t slices = 1;
+    int viewDim = -1;
+    if (rec.hasDesc && rec.kind == 1) {
+        viewDim = static_cast<int>(rec.srv.ViewDimension);
+        if (rec.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) slices = rec.srv.Texture2DArray.ArraySize;
+    } else if (rec.hasDesc && rec.kind == 2) {
+        viewDim = static_cast<int>(rec.uav.ViewDimension);
+        if (rec.uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) slices = rec.uav.Texture2DArray.ArraySize;
+    }
+    ID3D12Resource* const depth = lastDepthRoom.load(std::memory_order_relaxed);
+    char t[320];
+    std::snprintf(t, sizeof(t), "%p dim %d %ux%ux%u mips %u fmt %d view dim %d (%s", static_cast<void*>(rec.resource),
+                  static_cast<int>(rec.dim), rec.w, rec.h, isRoom ? 2u : slices, static_cast<unsigned>(rec.mips),
+                  static_cast<int>(rec.format), viewDim, isRoom ? "a room: slice 1 exists" : "not a room");
+    std::string out = t;
+    if (isRoom) {
+        std::snprintf(t, sizeof(t), ", its slices %u mips, %s", room.mips,
+                      rec.resource == depth ? "the depth room last bound as a depth target"
+                                            : "not the depth room last bound as a depth target");
+        out += t;
+    }
+    return out + ")";
+}
+
+// What a dispatch binds through its root signature: root descriptors (their addresses), root constants, and each table's
+// descriptors as recorded (a bindless range named by where it starts). uavSig: its UAVs (resource and size), each
+// dispatch's (text false: the signature only).
+struct AoBinds {
+    std::string text;
+    uint64_t uavSig = 14695981039346656037ull;
+};
+AoBinds ao_binds(const ListState& s, const AoPipe* pipe, bool text) {
+    AoBinds out;
+    const std::shared_ptr<const RootShape> shape = s.computeRoot ? shape_of(s.computeRoot) : nullptr;
+    const UINT step = viewStep.load(std::memory_order_relaxed);
+    if (!shape) {
+        if (text) out.text = "its root signature's shape isn't known";
+        return out;
+    }
+    auto add = [&](const char* t) {
+        if (!out.text.empty()) out.text += "; ";
+        out.text += t;
+    };
+    auto sig = [&](uint64_t v) { out.uavSig = (out.uavSig ^ v) * 1099511628211ull; };
+    char b[512];
+    for (size_t i = 0; i < shape->params.size() && i < 64; ++i) {
+        const TableShape& t = shape->params[i];
+        if (t.type == D3D12_ROOT_PARAMETER_TYPE_CBV || t.type == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+            t.type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+            const D3D12_GPU_VIRTUAL_ADDRESS va = s.computeKind[i] >= 3 ? s.computeVa[i] : 0;
+            if (t.type == D3D12_ROOT_PARAMETER_TYPE_UAV) sig(va);
+            if (!text) continue;
+            const bool cbv = t.type == D3D12_ROOT_PARAMETER_TYPE_CBV;
+            std::snprintf(b, sizeof(b), "root %s %c%u space%u va 0x%llx",
+                          cbv                                       ? "CBV"
+                          : t.type == D3D12_ROOT_PARAMETER_TYPE_SRV ? "SRV"
+                                                                    : "UAV",
+                          cbv                                       ? 'b'
+                          : t.type == D3D12_ROOT_PARAMETER_TYPE_SRV ? 't'
+                                                                    : 'u',
+                          cbv ? t.cbvReg : t.reg, cbv ? t.cbvSpace : t.space, static_cast<unsigned long long>(va));
+            add(b);
+            continue;
+        }
+        if (t.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+            if (!text) continue;
+            std::string v;
+            for (uint32_t k = 0; k < t.constants && k < 16; ++k) {
+                char one[16];
+                if (s.consts && (s.constSet[i] >> k & 1))
+                    std::snprintf(one, sizeof(one), " 0x%x", s.consts[i * 64 + k]);
+                else
+                    std::snprintf(one, sizeof(one), " -");
+                v += one;
+            }
+            std::snprintf(b, sizeof(b), "root constants b%u space%u:%s", t.reg, t.space, v.c_str());
+            add(b);
+            continue;
+        }
+        if (!t.table || t.sampler) continue;
+        if (!s.computeTables[i]) {
+            if (text) {
+                std::snprintf(b, sizeof(b), "table (parameter %zu) not set", i);
+                add(b);
+            }
+            continue;
+        }
+        UINT base = 0;
+        const std::shared_ptr<HeapRec> heap = text ? heap_at_gpu(s.computeTables[i], base) : nullptr;
+        auto ranges = [&](const std::vector<TableShape::SrvRange>& rs, bool uav) {
+            for (const TableShape::SrvRange& r : rs) {
+                if (r.count == UINT_MAX || r.count > 16) {  // (bindless: named where it starts, its reads by index)
+                    if (!text) continue;
+                    std::snprintf(b, sizeof(b),
+                                  "%c%u.. space%u: a bindless range of %s descriptors from heap index %u%s",
+                                  uav ? 'u' : 't', r.base, r.space,
+                                  r.count == UINT_MAX ? "unbounded" : std::to_string(r.count).c_str(),
+                                  heap ? base + r.offset : 0u, heap ? "" : " (in a heap we don't follow)");
+                    add(b);
+                    continue;
+                }
+                for (uint32_t k = 0; k < r.count; ++k) {
+                    DescRecord d{};
+                    const bool known = step && census_descriptor(s.computeTables[i] + UINT64{r.offset + k} * step, d);
+                    if (uav) {
+                        sig(known ? reinterpret_cast<uintptr_t>(d.resource) : 0);
+                        sig(known ? uint64_t{d.w} << 32 | d.h : 0);
+                    }
+                    if (!text) continue;
+                    bool sampled = false;
+                    if (pipe && !uav)
+                        for (const auto& u : pipe->shape.uvReads)
+                            sampled = sampled || (!u.bindless && u.space == r.space && u.reg == r.base + k);
+                    const bool stored =
+                        pipe && uav && pipe->shape.uavSpace == r.space && pipe->shape.uavReg == r.base + k;
+                    std::snprintf(b, sizeof(b), "%c%u space%u: %s%s", uav ? 'u' : 't', r.base + k, r.space,
+                                  known ? ao_texture_text(d).c_str() : "not recorded",
+                                  sampled  ? " [sampled at the thread's UV]"
+                                  : stored ? " [stored at the thread's pixel]"
+                                           : "");
+                    add(b);
+                }
+            }
+        };
+        ranges(t.uavRanges, true);
+        ranges(t.srvRanges, false);
+    }
+    if (text && shape->directHeap) add("the heap indexed directly (SM 6.6): its reads aren't in the tables");
+    if (text && out.text.empty()) out.text = "nothing bound";
+    return out;
+}
+
+// The copy of a producer's constant-buffer values: a dispatch of ours reads them out of the game's buffer by its root
+// CBV address (each queue type its own buffers: never one resource's state in two queues at once).
+constexpr char kAoCopyCs[] = R"(
+cbuffer G : register(b0) { uint4 rows[4096]; };
+cbuffer I : register(b1) { uint4 code[8]; uint4 stamp; };
+RWByteAddressBuffer o : register(u0);
+[numthreads(64, 1, 1)] void main(uint i : SV_GroupThreadID) {
+    if (i < 32) { const uint c = code[i >> 2][i & 3]; o.Store(i * 4, rows[c >> 2][c & 3]); }
+    else if (i == 32) o.Store4(128, stamp);
+}
+)";
+struct AoCopy {
+    uint64_t frame = 0;  // (+1) 0: free
+    const void* pso = nullptr;
+    uint64_t hash = 0;
+    uint32_t dispatch = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+    uint32_t cbSpace = 0, cbReg = 0;
+    uint32_t rows = 0, n = 0;  // codes [0, rows x 4) are whole registers, the rest bindless indices
+    uint32_t code[kAoCodes] = {};
+    struct Index {
+        uint32_t at = 0, space = 0, reg = 0;
+        int row = 0, comp = 0;
+        std::shared_ptr<HeapRec> heap;  // the heap and index of the range's first descriptor (null: not resolved)
+        UINT base = 0;
+    } index[kAoIndices];
+    uint32_t indexN = 0;
+};
+struct AoCap {
+    ID3D12Device* device = nullptr;
+    bool tried = false, ready = false;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12Resource> buffer, readback;
+    const uint8_t* mapped = nullptr;
+    AoCopy copies[kAoCopySlots];
+    uint32_t next = 0;
+};
+std::mutex aoCapLock;  // the two below
+AoCap aoCaps[2];       // a direct list's, a compute list's
+
+bool ao_setup(AoCap& c) {  // (under aoCapLock)
+    if (c.device != device.Get()) {
+        if (c.readback && c.mapped) c.readback->Unmap(0, nullptr);
+        if (c.buffer) bury(std::move(c.buffer));
+        if (c.readback) bury(std::move(c.readback));
+        c.mapped = nullptr;
+        c.root.Reset();
+        c.pso.Reset();
+        c.tried = c.ready = false;
+        c.device = device.Get();
+        for (AoCopy& k : c.copies) k = AoCopy{};
+    }
+    if (c.ready || c.tried) return c.ready;
+    c.tried = true;
+    if (!device) return false;
+    Own own;
+    ComPtr<ID3DBlob> code, errors, blob;
+    D3D12_ROOT_PARAMETER p[3] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p[0].Descriptor = {0, 0};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[1].Constants = {1, 0, kAoCodes + 4};
+    p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p[2].Descriptor = {0, 0};
+    const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, rb{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                           0,
+                           uint64_t(kAoCopySlots) * kAoCopyBytes,
+                           1,
+                           1,
+                           1,
+                           DXGI_FORMAT_UNKNOWN,
+                           {1, 0},
+                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    void* m = nullptr;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    bool ok = SUCCEEDED(D3DCompile(kAoCopyCs, sizeof(kAoCopyCs) - 1, "mv12_ao", nullptr, nullptr, "main", "cs_5_0", 0,
+                                   0, &code, &errors)) &&
+              SUCCEEDED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) &&
+              SUCCEEDED(rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                     IID_PPV_ARGS(&c.root)));
+    if (ok) {
+        pd.pRootSignature = c.root.Get();
+        pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        ok = SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&c.pso))) &&
+             SUCCEEDED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd,
+                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                       IID_PPV_ARGS(&c.buffer)));
+    }
+    if (ok) {
+        bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        ok = SUCCEEDED(device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                       nullptr, IID_PPV_ARGS(&c.readback))) &&
+             SUCCEEDED(c.readback->Map(0, nullptr, &m));
+    }
+    if (!ok) {
+        log_line(
+            "d3d12 multiview: screen masks: ao cb values: the copy not made (shader, root signature or buffers): the "
+            "producers' constants aren't named");
+        return false;
+    }
+    c.mapped = static_cast<const uint8_t*>(m);
+    c.ready = true;
+    return true;
+}
+
+// After a producer's dispatch that is named: its rows and bindless indices copied (one buffer each copy, at most two).
+// Null: copied; else why not.
+const char* ao_copy(List* l, ListState& s, const AoPipe& pipe) {
+    const D3D12_COMMAND_LIST_TYPE type = l->GetType();
+    const int capAt = type == D3D12_COMMAND_LIST_TYPE_DIRECT ? 0 : type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 : -1;
+    if (capAt < 0) return "not a direct or compute list";
+    if (s.renderPass) return "inside a render pass";
+    const std::shared_ptr<const RootShape> shape = s.computeRoot ? shape_of(s.computeRoot) : nullptr;
+    const UINT step = viewStep.load(std::memory_order_relaxed);
+    if (!shape) return "its root signature's shape isn't known";
+    auto rootCbv = [&](uint32_t space, uint32_t reg) {
+        for (size_t i = 0; i < shape->params.size() && i < 64; ++i)
+            if (shape->params[i].rootCbv && shape->params[i].cbvReg == reg && shape->params[i].cbvSpace == space &&
+                s.computeKind[i] == 3)
+                return s.computeVa[i];
+        return D3D12_GPU_VIRTUAL_ADDRESS{0};
+    };
+    // (the rows its shader reads: its UV's, and 8, 12, 13 up to the last register it reads; never past its buffer)
+    const dxil::ComputeProducerShape& c = pipe.shape;
+    int last = c.block + 3;
+    for (const int r : c.uvRows) last = std::max(last, r);
+    std::vector<int> rows(c.uvRows.begin(), c.uvRows.end());
+    for (const int r : {8, 12, 13})
+        if (r <= last && std::find(rows.begin(), rows.end(), r) == rows.end()) rows.push_back(r);
+    std::sort(rows.begin(), rows.end());
+    if (rows.size() > 6) rows.resize(6);
+    struct Want {
+        uint32_t space, reg;
+        AoCopy copy;
+    };
+    Want want[2];
+    uint32_t wantN = 0;
+    auto wantOf = [&](uint32_t space, uint32_t reg) -> AoCopy* {
+        for (uint32_t i = 0; i < wantN; ++i)
+            if (want[i].space == space && want[i].reg == reg) return &want[i].copy;
+        if (wantN == 2) return nullptr;
+        want[wantN] = {space, reg, AoCopy{}};
+        return &want[wantN++].copy;
+    };
+    if (AoCopy* k = wantOf(c.cbSpace, c.cbReg)) {
+        for (const int r : rows)
+            for (uint32_t j = 0; j < 4; ++j) k->code[k->n++] = static_cast<uint32_t>(r) * 4 + j;
+        k->rows = k->n / 4;
+    }
+    for (const auto& u : c.uvReads) {
+        if (!u.bindless || u.cbRow < 0) continue;
+        AoCopy* k = wantOf(u.cbSpace, u.cbReg);
+        if (!k || k->n == kAoCodes || k->indexN == kAoIndices) continue;
+        AoCopy::Index& x = k->index[k->indexN++];
+        x.at = k->n;
+        x.space = u.space;
+        x.reg = u.reg;
+        x.row = u.cbRow;
+        x.comp = u.cbComp;
+        k->code[k->n++] = static_cast<uint32_t>(u.cbRow) * 4 + static_cast<uint32_t>(u.cbComp);
+        for (size_t i = 0; i < shape->params.size() && i < 64 && step; ++i) {  // (the range's first descriptor)
+            uint32_t at = 0;
+            if (shape->params[i].table && s.computeTables[i] && srv_descriptor(shape->params[i], u.space, u.reg, at)) {
+                x.heap = heap_at_gpu(s.computeTables[i] + UINT64{at} * step, x.base);
+                break;
+            }
+        }
+    }
+    const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
+    uint32_t made = 0;
+    for (uint32_t w = 0; w < wantN; ++w) {
+        AoCopy& k = want[w].copy;
+        k.va = rootCbv(want[w].space, want[w].reg);
+        if (!k.va || !k.n) continue;
+        k.frame = f;
+        k.pso = s.gamePso;
+        k.hash = pipe.hash;
+        k.dispatch = s.dispatchN;
+        k.cbSpace = want[w].space;
+        k.cbReg = want[w].reg;
+        uint32_t slot = 0;
+        ID3D12PipelineState* ourPso = nullptr;
+        ID3D12RootSignature* ourRoot = nullptr;
+        ID3D12Resource *buffer = nullptr, *readback = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(aoCapLock);
+            AoCap& cap = aoCaps[capAt];
+            if (!ao_setup(cap)) return "the copy isn't made (see its line)";
+            slot = cap.next++ % kAoCopySlots;
+            cap.copies[slot] = k;
+            ourPso = cap.pso.Get();
+            ourRoot = cap.root.Get();
+            buffer = cap.buffer.Get();
+            readback = cap.readback.Get();
+        }
+        uint32_t consts[kAoCodes + 4] = {};
+        for (uint32_t i = 0; i < kAoCodes; ++i) consts[i] = k.code[i < k.n ? i : 0];
+        consts[kAoCodes] = static_cast<uint32_t>(f);
+        consts[kAoCodes + 1] = static_cast<uint32_t>(f >> 32);
+        consts[kAoCodes + 2] = 0x4f415153u;
+        {
+            Own own;
+            l->SetPipelineState(ourPso);
+            l->SetComputeRootSignature(ourRoot);
+            l->SetComputeRootConstantBufferView(0, k.va);
+            l->SetComputeRoot32BitConstants(1, kAoCodes + 4, consts, 0);
+            l->SetComputeRootUnorderedAccessView(2, buffer->GetGPUVirtualAddress() + uint64_t(slot) * kAoCopyBytes);
+            l->Dispatch(1, 1, 1);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {buffer, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            l->ResourceBarrier(1, &b);
+            l->CopyBufferRegion(readback, uint64_t(slot) * kAoCopyBytes, buffer, uint64_t(slot) * kAoCopyBytes,
+                                kAoCopyBytes);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            l->ResourceBarrier(1, &b);
+            restore_compute(l, s);
+        }
+        s.boundTwin = nullptr;  // (restore_compute bound the game's pipeline)
+        ++made;
+    }
+    return made ? nullptr : "its constant buffer isn't a root CBV set at the dispatch";
+}
+
+// Each producer's dispatches per frame (by the frame they were recorded in), and its own log state.
+struct AoCount {
+    const void* pso = nullptr;
+    uint64_t hash = 0, frame = 0;
+    uint32_t cur = 0, least = 0, most = 0, framesSeen = 0;
+    uint64_t logFrame = 0;  // the frame its dispatches are named in (one of its first kAoFrames)
+    uint32_t framesLogged = 0;
+    SeenOnce<uint64_t, 4> uavs;  // its UAV signatures named lately
+};
+std::mutex aoLock;
+std::vector<AoCount> aoCounts;  // (aoLock) at most kAoCounts
+void ao_fold(AoCount& e) {
+    if (!e.cur) return;
+    e.least = e.framesSeen ? std::min(e.least, e.cur) : e.cur;
+    e.most = std::max(e.most, e.cur);
+    ++e.framesSeen;
+    e.cur = 0;
+}
+
+// At the end of each game dispatch (focus screen masks on): a producer's, or one of the kAoFollow after it, named.
+void ao_dispatch(List* l, ListState& s, UINT x, UINT y, UINT z) {
+    ++s.dispatchN;
+    if (!aoPipesN.load(std::memory_order_relaxed)) return;
+    const std::shared_ptr<const AoPipe> pipe = ao_pipe(s.gamePso);
+    const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
+    char head[400];
+    if (pipe) {
+        const uint64_t sig = ao_binds(s, pipe.get(), false).uavSig;
+        const char* why = nullptr;
+        uint32_t nth = 0;
+        {
+            std::lock_guard<std::mutex> lock(aoLock);
+            AoCount* e = nullptr;
+            for (AoCount& c : aoCounts)
+                if (c.pso == s.gamePso) e = &c;
+            if (!e && aoCounts.size() < kAoCounts) {
+                aoCounts.push_back({});
+                e = &aoCounts.back();
+                e->pso = s.gamePso;
+                e->hash = pipe->hash;
+            }
+            if (e) {
+                if (e->frame != now) {
+                    ao_fold(*e);
+                    e->frame = now;
+                }
+                ++e->cur;
+                if (e->logFrame != now && e->framesLogged < kAoFrames) {
+                    e->logFrame = now;
+                    ++e->framesLogged;
+                }
+                const bool fresh = e->uavs.first(sig);
+                if (e->logFrame == now) {
+                    why = "one of its first frames";
+                    nth = e->framesLogged;
+                } else if (fresh) {
+                    why = "its UAVs changed";
+                }
+            }
+        }
+        s.aoFollow = why ? kAoFollow : 0;
+        s.aoAfter = s.gamePso;
+        if (!why || !say(kSayAoDispatch, 480)) return;
+        const char* copied = ao_copy(l, s, *pipe);
+        const uint32_t* n = pipe->threads;
+        const std::string nthText = nth ? " " + std::to_string(nth) + " of " + std::to_string(kAoFrames) : "",
+                          copyText = copied ? std::string("; cb values not copied: ") + copied : "; cb values copied";
+        std::snprintf(
+            head, sizeof(head),
+            "d3d12 multiview: screen masks: ao dispatch: producer pipeline %p (cs %016llx, %ux%ux%u threads), "
+            "groups %ux%ux%u (%llux%llu threads), dispatch #%u of a %s list %p, frame %llu (%s%s%s): ",
+            static_cast<const void*>(s.gamePso), static_cast<unsigned long long>(pipe->hash), n[0], n[1], n[2], x, y, z,
+            static_cast<unsigned long long>(x) * n[0], static_cast<unsigned long long>(y) * n[1], s.dispatchN,
+            list_type_name(l->GetType()), static_cast<void*>(l), static_cast<unsigned long long>(now), why,
+            nthText.c_str(), copyText.c_str());
+        ao_log(head + ao_binds(s, pipe.get(), true).text);
+        return;
+    }
+    if (!s.aoFollow) return;
+    const uint32_t k = kAoFollow - --s.aoFollow;
+    if (!say(kSayAoDispatch, 480)) return;
+    std::pair<uint64_t, uint64_t> h{};
+    AcquireSRWLockShared(&vsHashLock);
+    if (const auto it = vsHashes.find(s.gamePso); it != vsHashes.end()) h = it->second;
+    ReleaseSRWLockShared(&vsHashLock);
+    uint32_t n[3] = {};
+    threads_of(s.gamePso, n);
+    std::snprintf(head, sizeof(head),
+                  "d3d12 multiview: screen masks: ao dispatch: %u after producer %p: pipeline %p (cs %016llx, %ux%ux%u "
+                  "threads), groups %ux%ux%u (%llux%llu threads), dispatch #%u of a %s list %p, frame %llu: ",
+                  k, s.aoAfter, static_cast<void*>(s.gamePso), static_cast<unsigned long long>(h.first), n[0], n[1],
+                  n[2], x, y, z, static_cast<unsigned long long>(x) * n[0], static_cast<unsigned long long>(y) * n[1],
+                  s.dispatchN, list_type_name(l->GetType()), static_cast<void*>(l),
+                  static_cast<unsigned long long>(now));
+    ao_log(head + ao_binds(s, nullptr, true).text);
+}
+
+// Each frame (masks_frame): the copies back, named; each second, the producers' dispatches per frame when they change.
+void ao_frame() {
+    const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
+    struct Done {
+        AoCopy copy;
+        uint32_t v[kAoCodes];
+    };
+    std::vector<Done> done;
+    {
+        std::lock_guard<std::mutex> lock(aoCapLock);
+        for (AoCap& cap : aoCaps)
+            for (uint32_t i = 0; i < kAoCopySlots && cap.mapped; ++i) {
+                AoCopy& c = cap.copies[i];
+                if (!c.frame || c.frame + kMaskLag > now) continue;
+                const uint8_t* p = cap.mapped + uint64_t(i) * kAoCopyBytes;
+                uint32_t stamp[3];
+                std::memcpy(stamp, p + kAoStampAt, sizeof(stamp));
+                if ((uint64_t(stamp[1]) << 32 | stamp[0]) != c.frame || stamp[2] != 0x4f415153u) {
+                    if (c.frame + kAoCopySlots <= now) c = AoCopy{};  // (never written: given up)
+                    continue;
+                }
+                done.push_back({c, {}});
+                std::memcpy(done.back().v, p, sizeof(done.back().v));
+                c = AoCopy{};
+            }
+    }
+    for (const Done& d : done) {
+        if (!say(kSayAoValues, 160)) break;
+        const AoCopy& c = d.copy;
+        char t[512];
+        std::snprintf(t, sizeof(t),
+                      "d3d12 multiview: screen masks: ao cb values: pipeline %p (cs %016llx) dispatch #%u, frame %llu, "
+                      "cb space%u b%u va 0x%llx:",
+                      c.pso, static_cast<unsigned long long>(c.hash), c.dispatch,
+                      static_cast<unsigned long long>(c.frame), c.cbSpace, c.cbReg,
+                      static_cast<unsigned long long>(c.va));
+        std::string line = t;
+        for (uint32_t r = 0; r < c.rows; ++r) {
+            const uint32_t* v = d.v + r * 4;
+            float f[4];
+            std::memcpy(f, v, sizeof(f));
+            std::snprintf(t, sizeof(t), "%s r%u = (%g, %g, %g, %g | 0x%x, 0x%x, 0x%x, 0x%x)", r ? "," : "",
+                          c.code[r * 4] / 4, f[0], f[1], f[2], f[3], v[0], v[1], v[2], v[3]);
+            line += t;
+        }
+        for (uint32_t i = 0; i < c.indexN; ++i) {
+            const AoCopy::Index& x = c.index[i];
+            const uint32_t value = d.v[x.at];
+            ViewRec rec{};
+            const bool named = x.heap && x.base + uint64_t{value} < x.heap->count &&
+                               rec_of(x.heap->ids[x.base + value].load(std::memory_order_relaxed), rec);
+            std::snprintf(t, sizeof(t), "; bindless t%u space%u sampled at the thread's UV, its index r%d.%s = %u -> ",
+                          x.reg, x.space, x.row, mask_comp(x.comp), value);
+            line += t;
+            if (!x.heap) {
+                line += "its range isn't in a table we follow";
+            } else {
+                std::snprintf(t, sizeof(t), "heap index %llu: ", static_cast<unsigned long long>(x.base) + value);
+                line += t;
+                line += named ? ao_texture_text(rec) : std::string("no view recorded there");
+            }
+        }
+        ao_log(line);
+    }
+    static ULONGLONG lastTick = 0;
+    static std::string lastKey;
+    const ULONGLONG tick = GetTickCount64();
+    if (tick - lastTick < 1000) return;
+    lastTick = tick;
+    std::string text, key;
+    {
+        std::lock_guard<std::mutex> lock(aoLock);
+        for (AoCount& e : aoCounts) {
+            if (e.frame + 1 < now) ao_fold(e);  // (its last frame done)
+            if (!e.framesSeen) continue;
+            char t[200];
+            std::snprintf(t, sizeof(t), "%scs %016llx (pipeline %p): %u to %u a frame", key.empty() ? "" : "; ",
+                          static_cast<unsigned long long>(e.hash), e.pso, e.least, e.most);
+            key += t;
+            text += t;
+            std::snprintf(t, sizeof(t), " (%u frames)", e.framesSeen);
+            text += t;
+            e.least = e.most = e.framesSeen = 0;
+        }
+    }
+    if (key == lastKey) return;  // (only when they change)
+    lastKey = key;
+    if (!say(kSayAoPerFrame, 64)) return;
+    ao_log("d3d12 multiview: screen masks: ao dispatches per frame: " +
+           (key.empty() ? std::string("none in the last second") : text) +
+           " (2 a frame: one per eye; 1: one over both eyes)");
+}
+
 // Our table of frame slot `slot` in the heap the list has set, bound at our parameter: 2 bound (the twin reads masks),
 // 1 a stand-in bound (a heap without our table: the caller makes its focus views read the eye masks), 0 none.
 int mask_bind(List* l, ListState& s, const MaskInfo& m, uint32_t slot) {
@@ -10808,6 +11445,7 @@ const char* mask_verdict_text(int v) {
 uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
     std::memset(values, 0, sizeof(values));
     if (!opts.screenMasks) return 0;
+    ao_frame();  // (the compute producers' diagnostics)
     const int64_t t0 = ticks();
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
     struct Back {
@@ -10875,6 +11513,30 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
                         static_cast<int>(d.Format), static_cast<unsigned>(d.MipLevels), static_cast<unsigned>(d.Flags),
                         named && room_of(named) ? "a room" : "not a room");
                 }
+            }
+            {  // (the texture behind a (slot, value) changed since its last read: when AO comes on, what it reads)
+                struct Seen {
+                    ID3D12Resource* named;
+                    uint32_t w, h;
+                    bool room;
+                };
+                static std::unordered_map<uint64_t, Seen> lastSeen;
+                const Seen seen{named, named ? rec.w : 0, named ? rec.h : 0, named && room_of(named)};
+                const uint64_t key = uint64_t(uint32_t(b.slot)) << 32 | b.value;
+                const auto was = lastSeen.find(key);
+                if (was != lastSeen.end() &&
+                    (was->second.named != seen.named || was->second.w != seen.w || was->second.h != seen.h ||
+                     was->second.room != seen.room) &&
+                    say(kSayMaskTexChange, 32))
+                    logf(
+                        "d3d12 multiview: screen masks: mask texture changed: the index at register %d.%s (slot %d) "
+                        "value %u at a draw of pipeline %p: was %p %ux%u (%s), now %p %ux%u fmt %d mips %u (%s)",
+                        k.read.reg, mask_comp(k.read.comp), b.slot, b.value, b.pso,
+                        static_cast<void*>(was->second.named), was->second.w, was->second.h,
+                        was->second.room ? "a room" : "not a room", static_cast<void*>(named), seen.w, seen.h,
+                        named ? static_cast<int>(rec.format) : 0, named ? static_cast<unsigned>(rec.mips) : 0u,
+                        seen.room ? "a room" : "not a room");
+                if (was != lastSeen.end() || lastSeen.size() < 256) lastSeen[key] = seen;
             }
             val.stable = named && named == val.named ? val.stable + 1 : 1;
             val.named = named;
@@ -17085,6 +17747,12 @@ ScreenMaskCounts screen_mask_counts() {
     std::lock_guard<std::mutex> lock(maskLock);
     c.keys = static_cast<uint32_t>(maskKeys.size());
     return c;
+}
+std::vector<std::string> screen_mask_ao_lines() {
+    std::lock_guard<std::mutex> lock(aoLinesLock);
+    std::vector<std::string> out(aoLines.begin(), aoLines.end());
+    aoLines.clear();
+    return out;
 }
 void set_focus_aa_for_tests(bool on, int32_t flags) {
     opts.focusAa = on;

@@ -738,7 +738,16 @@ pass and switches them in. What each side does:
   thread's pixel) is recognised by structure and named, not made again: its mask stays the eye's (`screen masks:
   compute pipeline P (cs H, X x Y x Z threads) makes a screen-space mask from depth (... registers R ...): no compute
   producer is made again for the focus views, its mask stays the eye's`, once per shader; the registers its UV is
-  made with say whether a dispatch offset moves it per eye). ACE's mod sets it from `[experiment] focus_screen_masks=1`.
+  made with say whether a dispatch offset moves it per eye). While the masks are on, diagnostics name what such a
+  producer does, for focus-resolution compute producers to come: `screen masks: ao dispatch: producer pipeline P (cs
+  H, X x Y x Z threads), groups ... dispatch #N of a direct|compute list ...: <bindings>` at its dispatches in its first
+  8 frames and again when its UAVs change, `ao dispatch: K after producer P: ...` for the 4 compute dispatches after it
+  on its list (a blur), each binding with its resource, size, slices, mips, format and whether it is a room (and the
+  depth room last bound as a depth target); `screen masks: ao cb values: ...` its constant-buffer rows (its UV's, and
+  8, 12, 13 as far as it reads) and a bindless read's index and texture, copied on the GPU, never a Map; `screen
+  masks: ao dispatches per frame: ...` when they change (2: one per eye, 1: one over both eyes); and `screen masks:
+  mask texture changed: ...` when the texture behind a material's mask index changes (resource, size or room).
+  ACE's mod sets it from `[experiment] focus_screen_masks=1`.
   **Lower periphery texture detail** (`SqvfrD3D12MultiViewStart.peripheryMip`, appended to ABI 1 2026-12-18; 0 and
   a mod built before it: none). The mod sets 1 and the core does the rest: every stereo twin's pixel shader adds a
   per-view mip bias to its implicit-LOD samples (Sample becomes SampleBias, a SampleBias adds it to its own bias, a
