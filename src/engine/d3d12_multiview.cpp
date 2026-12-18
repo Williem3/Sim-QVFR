@@ -40,6 +40,7 @@
 #include "engine/dxil_rewrite.h"
 #include "engine/fsr_upscale.h"
 #include "engine/object_vtable.h"
+#include "engine/shader_dump.h"
 #include "engine/texture_widen.h"
 #include "log.h"
 #include "quad/focus_turn.h"
@@ -254,9 +255,12 @@ enum Said {
     kSayMaskCopy,
     kSayMaskProducer,
     kSayMaskTable,
-    kSayMaskSetup
+    kSayMaskSetup,
+    kSayMaskRefused,
+    kSayMaskProducerTwin,
+    kSayMaskValue
 };
-static_assert(kSayMaskSetup < 96, "said[] holds every Said");
+static_assert(kSayMaskValue < 96, "said[] holds every Said");
 
 struct Room {
     DXGI_FORMAT format;
@@ -2217,7 +2221,7 @@ void make_twin_now(Job& job) {
         job.twin->proj = std::move(pair);
         ReleaseSRWLockExclusive(&twinLock);
     }
-    if (job.masks && !s.producerWhy.empty() && say(kSayMaskTwin, 64))
+    if (job.masks && !s.producerWhy.empty() && say(kSayMaskProducerTwin, 32))
         logf("d3d12 multiview: screen masks: pipeline %p's per-eye twin: a mask producer kept eye only (%s)",
              static_cast<void*>(job.game), s.producerWhy.c_str());
     if (job.masks && (!s.maskReads.empty() || s.producer)) {  // (set before the twin is published, as `proj`)
@@ -2461,6 +2465,11 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
         return;
     }
     const D3D12_SHADER_BYTECODE vs = stream_shader(job.stream, job.stream.vsAt);
+    if (shader_dump_on()) {  // ([experiment] shader_dump: the game's shaders as this path sees them, not the replay's)
+        const D3D12_SHADER_BYTECODE ps = stream_shader(job.stream, job.stream.psAt);
+        shader_dump_pso(object, shader_dump_note("vs", vs.pShaderBytecode, vs.BytecodeLength),
+                        shader_dump_note("ps", ps.pShaderBytecode, ps.BytecodeLength), nullptr);
+    }
     // (the censuses and F1b's lines name pipelines by their shaders: ACE's are unnamed)
     if (opts.census || opts.stages) {
         auto fnv = [](const D3D12_SHADER_BYTECODE& b) {
@@ -2676,6 +2685,7 @@ struct PackingCapture {
 } packingCapture;
 bool aa_auto();
 void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
+    if (object && !ownCalls && shader_dump_on()) shader_dump_note("cs", cs.pShaderBytecode, cs.BytecodeLength);
     if (object && !ownCalls && aa_auto()) packing_queue(object, cs);
     if (!object || ownCalls || !(opts.stages & kStagePost)) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
@@ -3456,6 +3466,11 @@ bool per_eye_after(List* l, ListState& s, Again again) {
         if (!mask_producer_begin(l, s, *masks, *swaps, why)) {
             mask_refused(s);
             per_eye_said(s.gamePso, eye, why);
+            if (say(kSayMaskRefused, 32))
+                logf(
+                    "d3d12 multiview: screen masks: pipeline %p, a mask producer, not made again into the %s eye's "
+                    "focus view: %s",
+                    static_cast<void*>(s.gamePso), eye ? "right" : "left", why);
             return false;
         }
         if (say(kSayMaskProducer, 4))
@@ -7523,7 +7538,7 @@ void masks_register(const Job& job, const MaskInfo& m) {
         text += (text.empty() ? "" : "; ") + std::string("is a mask producer: its reads at eye-atlas UV mapped (") +
                 list(m.mapped) + "), its other fixed reads left (" + list(m.unmapped) + ")";
     }
-    if (say(kSayMaskTwin, 64))
+    if (m.producer ? say(kSayMaskProducerTwin, 32) : say(kSayMaskTwin, 64))
         logf("d3d12 multiview: screen masks: pipeline %p's %s twin %s", static_cast<void*>(job.game),
              job.perEye ? "per-eye" : "stereo", text.c_str());
 }
@@ -7560,6 +7575,7 @@ RWByteAddressBuffer o : register(u0);
 struct MaskCopy {
     uint64_t frame = 0;  // (+1) 0: free
     uint32_t n = 0;
+    const void* pso = nullptr;  // (the game's pipeline of the draw it was copied at: the log names it)
     int slot[kMaskCopyKeys] = {};
     std::shared_ptr<HeapRec> heap[kMaskCopyKeys];
     UINT start[kMaskCopyKeys] = {};
@@ -7716,6 +7732,7 @@ void mask_capture(List* l, ListState& s, const MaskInfo& m) {
         c = MaskCopy{};
         c.frame = f;
         c.n = n;
+        c.pso = s.gamePso;
         for (uint32_t i = 0; i < n; ++i) {
             c.slot[i] = want[i].slot;
             c.heap[i] = want[i].heap;
@@ -7827,6 +7844,17 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
     std::vector<uint32_t> remade;  // the mapped bindings found as room reads in a table remade below
     for (UINT i = 0; i < shape->params.size() && i < 64; ++i) {
         const TableShape& ts = shape->params[i];
+        if (ts.table && ts.unbounded)  // (a bindless table: never remade; a mapped read in it can't reach slice 1)
+            for (const uint32_t b : m.mapped) {
+                uint32_t at = 0;
+                if (!srv_descriptor(ts, b >> 16, b & 0xffff, at)) continue;
+                thread_local char text[220];
+                std::snprintf(text, sizeof(text),
+                              "a mask producer whose read at the eye-atlas UV of t%u space%u is in a table with a "
+                              "bindless (unbounded or over 64) range, parameter %u: we can't remake it: eye only",
+                              b & 0xffff, b >> 16, i);
+                return why = text, false;
+            }
         if (!ts.table || ts.sampler || ts.unbounded || !s.gfxTables[i] || !ts.count) continue;
         UINT base = 0;
         const std::shared_ptr<HeapRec> heap = heap_at_gpu(s.gfxTables[i], base);
@@ -7981,6 +8009,7 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
         std::shared_ptr<HeapRec> heap;
         UINT start;
         uint64_t frame;
+        const void* pso;
     };
     std::vector<Back> back;
     {
@@ -7998,7 +8027,7 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
             for (uint32_t k = 0; k < c.n; ++k) {
                 uint32_t v;
                 std::memcpy(&v, p + k * 4, 4);
-                back.push_back({c.slot[k], v, c.heap[k], c.start[k], c.frame});
+                back.push_back({c.slot[k], v, c.heap[k], c.start[k], c.frame, c.pso});
             }
             c = MaskCopy{};
         }
@@ -8021,6 +8050,21 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
             if (b.heap && b.start < b.heap->count && b.value < b.heap->count - b.start &&
                 rec_of(b.heap->ids[b.start + b.value].load(std::memory_order_relaxed), rec) && rec.kind == 1)
                 named = rec.resource;
+            {  // (each distinct value an index reads, at which pipeline's draw, what it names: once each, the first 48)
+                static std::unordered_set<uint64_t> seenValues;
+                const uint64_t key = (uint64_t(b.slot) << 56) ^ (uint64_t(b.value) << 24) ^
+                                     (reinterpret_cast<uintptr_t>(named) & 0xffffff);
+                if (seenValues.size() < 48 && seenValues.insert(key).second && say(kSayMaskValue, 48)) {
+                    const D3D12_RESOURCE_DESC d = named && is_live(named) ? real_desc(named) : D3D12_RESOURCE_DESC{};
+                    logf(
+                        "d3d12 multiview: screen masks: the index at register %d.%s (slot %d) read %u at a draw of "
+                        "pipeline %p: %s %p %llux%u fmt %d mips %u flags 0x%x (%s)",
+                        k.read.reg, mask_comp(k.read.comp), b.slot, b.value, b.pso, named ? "texture" : "no view",
+                        static_cast<void*>(named), static_cast<unsigned long long>(d.Width), d.Height,
+                        static_cast<int>(d.Format), static_cast<unsigned>(d.MipLevels), static_cast<unsigned>(d.Flags),
+                        named && room_of(named) ? "a room" : "not a room");
+                }
+            }
             k.stable = named && named == k.named && b.value == k.value ? k.stable + 1 : 1;
             k.named = named;
             k.value = b.value;
