@@ -43,7 +43,7 @@ inline std::string player_uncounted_line(unsigned session, bool dlss, bool frame
     return printf_string(
         "ac player: session %u: the player's %s not counted: the launch's settings lack [launcher] switches_reset_ac=1 "
         "(settings from before this update: Sim-QVFR's launcher, opened once, turns Assetto Corsa's DLSS and frame "
-        "generation off there and counts the player's own choice from then on); left off, no headset notice",
+        "generation off there and counts the player's own choice from then on); left off, the headset's notice says so",
         session,
         dlss && framegen ? "[dlss] on=1 and frame generation"
         : dlss           ? "[dlss] on=1"
@@ -153,14 +153,17 @@ inline PlayerNotice fg_refusal_notice(FgRefusal r) {
     }
 }
 
-// 0.9.23: the card shows only the latest notice, so both refusals while the first's still shows are one card.
+// 0.9.23: the card shows only the latest notice, so it lists every feature refused this session (0.9.24: whatever time
+// passed between them).
 inline constexpr const wchar_t* kNoticeBothTitle = I18N(L"DLSS, FSR and frame generation are off for this race");
-inline constexpr uint32_t kPlayerNoticeMs = 30000;  // the mod's notices shown this long (the card's usual time)
+// 0.9.24: a switch the player turned on, not counted (settings the launcher hasn't reset: mod_main.cpp switches_reset).
+inline constexpr const wchar_t* kNoticeUncounted =
+    I18N(L"Open Sim-QVFR’s launcher once, then turn on what you want for Assetto Corsa.");
 struct PlayerCard {
     std::wstring title;  // empty: nothing to show
     std::wstring lines;  // split at '\n' by the core, each translated alone
 };
-// The card for the refusals' notices still showing: `up` the upscaler's, `fg` frame generation's (null title: none).
+// The card for the refusals this session: `up` the upscaler's, `fg` frame generation's (null title: none).
 inline PlayerCard player_card(const PlayerNotice& up, const PlayerNotice& fg) {
     PlayerCard c;
     if (up.title && fg.title) {
@@ -173,6 +176,14 @@ inline PlayerCard player_card(const PlayerNotice& up, const PlayerNotice& fg) {
         c.title = n.title;
         c.lines = n.line ? n.line : L"";
     }
+    return c;
+}
+// 0.9.24: the card for switches on but not counted: the title of what they turn on, the launcher's step.
+inline PlayerCard player_uncounted_card(bool dlss, bool framegen) {
+    PlayerCard c;
+    if (!dlss && !framegen) return c;
+    c.title = dlss && framegen ? kNoticeBothTitle : dlss ? kNoticeUpTitle : kNoticeFgTitle;
+    c.lines = kNoticeUncounted;
     return c;
 }
 

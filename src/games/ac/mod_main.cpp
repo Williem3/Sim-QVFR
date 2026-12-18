@@ -104,7 +104,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.23";
+constexpr const char* kVersion = "0.9.24";
 // 0.9.22: the player's own settings (settings.json), counted by the surface gate.
 constexpr const char* kPlayerKeys[] = {"ac_w3_follow"};
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
@@ -743,6 +743,7 @@ private:
                 own += sqvfr::setting(host_, key, v) ? 1 : 0;
             }
             w0_.configure_surface(dev, own);
+            w0_.configure_reset_did(launch_string(L"launcher", L"switches_reset_ac_did"));
         }
         w0_.configure_w4_check_resolve(toggle("ac_w4_check_resolve") == 1);
         w0_.configure_w4_side_whole(toggle("ac_w4_side_whole") == 1);
@@ -800,6 +801,17 @@ private:
     // 0.9.23: the launcher has reset Assetto Corsa's DLSS and frame generation switches in these settings once
     // ([launcher] switches_reset_ac=1: settings_per_game.cpp reset_new_switches; every launch's copy carries the ini's
     // [launcher] section, and a new install's ini has it).
+    // A [section] key of the launch's ini as ASCII ("": absent).
+    std::string launch_string(const wchar_t* section, const wchar_t* key) const {
+        if (!host_ || host_->size < offsetof(SqvfrHost, ini_path) + sizeof(host_->ini_path) || !host_->ini_path)
+            return std::string();
+        const wchar_t* ini = host_->ini_path();
+        wchar_t v[256] = {};
+        if (ini && *ini) GetPrivateProfileStringW(section, key, L"", v, 256, ini);
+        std::string out;
+        for (const wchar_t* c = v; *c; ++c) out += *c > 0 && *c < 0x80 ? static_cast<char>(*c) : '?';
+        return out;
+    }
     bool switches_reset() const {
         if (!host_ || host_->size < offsetof(SqvfrHost, ini_path) + sizeof(host_->ini_path) || !host_->ini_path)
             return false;

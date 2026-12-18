@@ -287,6 +287,8 @@ public:
         surface_.devKeys = devKeys;
         surface_.settings = settings;
     }
+    // 0.9.24: what the launcher's one-time reset turned off ([launcher] switches_reset_ac_did; empty: not said).
+    void configure_reset_did(const std::string& did) { resetDid_ = did; }
 
     // ---- 0.9.13: the look probe (mod_look.cpp, mod_look_logic.h; ac_look_probe, ini only, off by default) ----
     void configure_look(const LookSettings& s) { lookSettings_ = s; }
@@ -1625,7 +1627,8 @@ private:
     // ---- 0.9.22: the player's features (mod_player.cpp) ----
     void player_session_start();
     void player_frame_begin(ID3D11DeviceContext* context);  // the scene check, the verdict, the surface gate
-    void player_notice(const PlayerNotice& n, bool upscaler);  // 0.9.23: one card for both refusals while it shows
+    void player_notice(const PlayerNotice& n, bool upscaler);  // 0.9.24: one card for every refusal this session
+    bool player_show(const std::wstring& title, const std::wstring& lines, const char* why);  // the notice card
     void player_surface();  // the surface gate line and its control (once a session)
     void up_refuse(ID3D11DeviceContext* context, UpRefusal r, const std::string& why);
     void fg_refuse(FgRefusal r, const std::string& why);
@@ -1634,8 +1637,9 @@ private:
     FgRefusal fgRefusal_ = FgRefusal::None;
     UpWatchdog upWd_;
     bool upAllOff_ = false;         // every view off (the player's switch off live): the path not entered
-    PlayerNotice noticeUp_, noticeFg_;          // 0.9.23: each feature's refusal notice, and when it was shown
-    uint64_t noticeUpMs_ = 0, noticeFgMs_ = 0;  // (GetTickCount64)
+    PlayerNotice noticeUp_, noticeFg_;  // 0.9.23: each feature's refusal notice this session (0.9.24: one card for all)
+    std::string resetDid_;              // 0.9.24: [launcher] switches_reset_ac_did of the launch's settings
+    bool uncountedNoticed_ = false;     // 0.9.24: the "not counted" notice shown (once a process)
     bool playerSceneSeen_ = false;  // the scene's sample count judged this session
     bool playerVerdict_ = false;    // the verdict taken this session
     bool surfaceSaid_ = false;

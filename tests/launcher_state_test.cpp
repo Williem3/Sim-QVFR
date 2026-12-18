@@ -2610,6 +2610,13 @@ void upscaler_service_game_checks() {
               "Assetto Corsa's first copy: DLSS and frame generation off, though the settings in use had both on");
         check(switch_game_settings(ini, L"ac", L"acc") && load_settings(ini).dlss.on && load_settings(ini).ownFg,
               "control: ACC's copy keeps both on (the settings in use)");
+        // 0.9.24: LMU's first copy keeps the settings in use, as in 0.9.22 (the frame generation rule is Assetto
+        // Corsa's own, profiles.h own_switches_game, not every frame generation game's).
+        DeleteFileW(game_settings_file(ini, L"lmu").c_str());
+        const bool lmuFirst = switch_game_settings(ini, L"acc", L"lmu");
+        check(lmuFirst && load_settings(ini).ownFg && switch_game_settings(ini, L"lmu", L"acc"),
+              "LMU's first copy, ACC shown with frame generation on: frame generation kept on (control: Assetto "
+              "Corsa's first copy above, off)");
     }
     // A copy of Assetto Corsa's made before 0.9.22 (another game's DLSS and frame generation in it): both off once, in the
     // copy and in the ini while it is the game in use; the player's own choice after that is kept. 0.9.23: a line per
@@ -2647,10 +2654,12 @@ void upscaler_service_game_checks() {
                   line_has(other, L"settings upgrade: Assetto Corsa's DLSS and frame generation, once") &&
                   line_has(other, L": its copy sim-qvfr-ac.ini: [dlss] on 1 -> 0, [experiment] framegen 1 -> 0") &&
                   line_has(other, L"done; [launcher] switches_reset_ac=1 written") &&
-                  !line_has(other, L"sim-qvfr.ini (") && take_new_switches_lines().size() >= 2 &&
-                  take_new_switches_lines().empty(),
+                  !line_has(other, L"sim-qvfr.ini (") &&
+                  ini_get(ini.c_str(), L"launcher", L"switches_reset_ac_did", L"") ==
+                      L"copy: dlss on 1, framegen 1; ini: another game's, left alone" &&
+                  take_new_switches_lines().size() >= 2 && take_new_switches_lines().empty(),
               "its lines: one for the copy naming each old value, one for the marker; none for the ini; taken once "
-              "for launch.txt");
+              "for launch.txt; [launcher] switches_reset_ac_did says what it turned off");
         // Never twice; a switch the player turns on after the reset kept.
         check(switch_game_settings(ini, L"acc", L"ac"), "Assetto Corsa in use");
         WritePrivateProfileStringW(L"launcher", L"game", L"ac", ini.c_str());
@@ -2689,7 +2698,8 @@ void upscaler_service_game_checks() {
         DeleteFileW(acCopy.c_str());
         const SwitchesReset noCopy = reset_new_switches(ini);
         check(noCopy.games == 1 && GetFileAttributesW(acCopy.c_str()) == INVALID_FILE_ATTRIBUTES &&
-                  load_settings(ini).dlss.on && line_has(noCopy, L"nothing on to turn off") && !new_switches_due(ini),
+                  load_settings(ini).dlss.on && line_has(noCopy, L"nothing on to turn off") && !new_switches_due(ini) &&
+                  ini_get(ini.c_str(), L"launcher", L"switches_reset_ac_did", L"") == L"nothing on",
               "Assetto Corsa without a copy: nothing written but the marker, counted as reset");
         // The start paths: a launch's settings (-ac, and Content Manager's copy of the ini) carry the ini's marker.
         const std::wstring launchIni = (dir / L"launch-ac.ini").wstring();
@@ -2698,6 +2708,14 @@ void upscaler_service_game_checks() {
                   ini_get(launchIni.c_str(), L"dlss", L"on", L"?") == L"0",
               "a -ac launch after the reset: its settings carry [launcher] switches_reset_ac=1, DLSS off (the first "
               "copy's)");
+        // 0.9.24: a partial copy of Assetto Corsa's (the headset menu writes only what it changes): the switches it
+        // lacks are off in the -ac launch's settings, never the shown game's (ACC's, both on).
+        WritePrivateProfileStringW(L"quad", L"sharpen_percent", L"30", acCopy.c_str());
+        check(load_settings(ini).dlss.on && load_settings(ini).ownFg && launch_game_settings(ini, L"ac", launchIni) &&
+                  ini_get(launchIni.c_str(), L"dlss", L"on", L"?") == L"0" &&
+                  ini_get(launchIni.c_str(), L"experiment", L"framegen", L"?") == L"0",
+              "a -ac launch from a partial copy, ACC shown with both on: both off in its settings");
+        DeleteFileW(acCopy.c_str());
         WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", nullptr, ini.c_str());
         check(launch_game_settings(ini, L"ac", launchIni) &&
                   ini_get(launchIni.c_str(), L"launcher", L"switches_reset_ac", L"") != L"1",

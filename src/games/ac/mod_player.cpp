@@ -30,7 +30,6 @@ std::string utf8(const wchar_t* w) {
 void W0::player_session_start() {
     playerSceneSeen_ = playerVerdict_ = surfaceSaid_ = false;
     noticeUp_ = noticeFg_ = PlayerNotice();
-    noticeUpMs_ = noticeFgMs_ = 0;
     if (stock_.load()) return;
     std::string up, fg;
     if (upLive_)
@@ -43,11 +42,19 @@ void W0::player_session_start() {
         fg = fgen_off_why();
     std::string keys;
     for (const std::string& k : surface_.devKeys) keys += (keys.empty() ? "" : ", ") + k;
-    fgen_log(printf_string("ac player: session %u: DLSS/FSR %s (%s); frame generation %s (%s); developer keys set: %s",
-                           sessions_, upLive_ ? "ON" : "off", up.c_str(), fgenLive_ ? "ON" : "off", fg.c_str(),
-                           keys.empty() ? "none (the shipped behaviour)" : keys.c_str()));
+    fgen_log(
+        printf_string("ac player: session %u: DLSS/FSR %s (%s); frame generation %s (%s); developer keys set: %s%s",
+                      sessions_, upLive_ ? "ON" : "off", up.c_str(), fgenLive_ ? "ON" : "off", fg.c_str(),
+                      keys.empty() ? "none (the shipped behaviour)" : keys.c_str(),
+                      resetDid_.empty() ? "" : ("; the launcher's one-time reset: " + resetDid_).c_str()));
     const std::string uncounted = player_uncounted_line(sessions_, upSettings_.uncounted, fgenSettings_.uncounted);
-    if (!uncounted.empty()) fgen_log(uncounted);
+    if (uncounted.empty()) return;
+    fgen_log(uncounted);
+    // 0.9.24: the player switched it on: the headset says why it isn't there (once a launch).
+    if (uncountedNoticed_) return;
+    uncountedNoticed_ = true;
+    const PlayerCard c = player_uncounted_card(upSettings_.uncounted, fgenSettings_.uncounted);
+    player_show(c.title, c.lines, "");
 }
 
 void W0::player_frame_begin(ID3D11DeviceContext* context) {
@@ -99,28 +106,29 @@ void W0::player_frame_begin(ID3D11DeviceContext* context) {
 
 void W0::player_notice(const PlayerNotice& n, bool upscaler) {
     if (!n.title || !host_) return;
-    // (the other feature's notice joins this one's card while it still shows: the card keeps only the latest)
-    const uint64_t now = GetTickCount64();
+    // (the card keeps only the latest notice: it lists every feature refused this session)
     (upscaler ? noticeUp_ : noticeFg_) = n;
-    (upscaler ? noticeUpMs_ : noticeFgMs_) = now;
-    const bool otherShows = upscaler ? noticeFg_.title && now - noticeFgMs_ < kPlayerNoticeMs
-                                     : noticeUp_.title && now - noticeUpMs_ < kPlayerNoticeMs;
-    const PlayerCard card = player_card(upscaler || otherShows ? noticeUp_ : PlayerNotice(),
-                                        !upscaler || otherShows ? noticeFg_ : PlayerNotice());
+    const bool both = noticeUp_.title && noticeFg_.title;
+    const PlayerCard card = player_card(noticeUp_, noticeFg_);
+    player_show(card.title, card.lines, both ? " (both features refused this session: one card)" : "");
+}
+
+bool W0::player_show(const std::wstring& title, const std::wstring& lines, const char* why) {
+    if (title.empty() || !host_) return false;
     const SqvfrExtNotice* t = nullptr;
     if (host_->size >= offsetof(SqvfrHost, extension) + sizeof(host_->extension) && host_->extension)
         t = static_cast<const SqvfrExtNotice*>(host_->extension(host_, SQVFR_EXT_NOTICE, SQVFR_EXT_NOTICE_VERSION));
     if (!t || t->size < offsetof(SqvfrExtNotice, show) + sizeof(t->show) || !t->show) {
-        fgen_log("ac player: the headset's notice isn't available in this core: '" + utf8(card.title.c_str()) +
+        fgen_log("ac player: the headset's notice isn't available in this core: '" + utf8(title.c_str()) +
                  "' said here only");
-        return;
+        return false;
     }
-    t->show(utf8(card.title.c_str()).c_str(), utf8(card.lines.c_str()).c_str(), kPlayerNoticeMs);
-    std::string lines = utf8(card.lines.c_str());
-    for (char& c : lines)
+    t->show(utf8(title.c_str()).c_str(), utf8(lines.c_str()).c_str(), 0);
+    std::string text = utf8(lines.c_str());
+    for (char& c : text)
         if (c == '\n') c = '|';
-    fgen_log("ac player: the headset's notice shown: " + utf8(card.title.c_str()) + " / " + lines +
-             (otherShows ? " (both features' refusals in one card: the other's notice was still showing)" : ""));
+    fgen_log("ac player: the headset's notice shown: " + utf8(title.c_str()) + " / " + text + why);
+    return true;
 }
 
 void W0::player_surface() {

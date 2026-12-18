@@ -223,9 +223,11 @@ bool restore_game_settings(const std::wstring& ini, const std::wstring& gameId);
 int seed_game_settings(const std::wstring& ini);
 // Once per game whose DLSS and frame generation switches became its own in a release (Assetto Corsa): both off in its
 // copy (made before from another game's settings) and in the ini when it is the game in use; [launcher]
-// switches_reset_<id>=1 marks it done, written only once every change was written (else tried again at the next start).
-// A new install's ini has the marker (manifest/sim-qvfr.ini). Assetto Corsa's mod counts the player's switches only in
-// settings with the marker, so no start path (the window, -<game id>, Content Manager's) turns either on before it.
+// switches_reset_<id>=1 marks it done, written only once every change was written (else tried again at the next start),
+// with switches_reset_<id>_did=<what it turned off> beside it (Assetto Corsa's mod logs it). A new install's ini has the
+// marker (manifest/sim-qvfr.ini). Assetto Corsa's mod counts the player's switches only in settings with the marker, and
+// every run copy holds the game's own switches: its copy's, or off where its copy has none (the launcher's per-game
+// defaults; Content Manager's start: profiles.h own_switches_off_where_missing), never the shown game's.
 struct SwitchesReset {
     int games = 0;                    // games marked done now (every change written, or nothing to change)
     std::vector<std::wstring> lines;  // "settings upgrade: ..." lines: one per file changed or failed, one per game

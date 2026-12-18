@@ -87,4 +87,18 @@ bool set_current_profile(const wchar_t* ini, const std::wstring& name);
 std::string export_profile(const Profile& profile);
 bool import_profile(const std::string& text, Profile& profile);
 
+// Games whose DLSS and frame generation switches ([dlss] on, [experiment] framegen) became their own in a release
+// (Assetto Corsa's, mod 0.9.22): `marker` the [launcher] key the launcher's one-time reset writes
+// (launcher/settings.h reset_new_switches). Null: not such a game.
+struct OwnSwitchesGame {
+    const wchar_t* game;
+    const wchar_t* marker;
+};
+const std::vector<OwnSwitchesGame>& own_switches_games();
+const OwnSwitchesGame* own_switches_game(const std::wstring& gameId);
+inline constexpr const wchar_t* kOwnSwitches[2][2] = {{L"dlss", L"on"}, {L"experiment", L"framegen"}};
+// For such a game, each switch its copy `copy` doesn't hold (no copy at all, or a partial one) written 0 into `into`:
+// a run copy made over the shown game's ini never carries that game's choice. Any other game: nothing written.
+void own_switches_off_where_missing(const std::wstring& gameId, const std::wstring& copy, const std::wstring& into);
+
 }  // namespace simqvfr

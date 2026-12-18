@@ -129,21 +129,26 @@ struct FocusPic {
     std::vector<uint8_t> px;
     int w = 0, h = 0;
 };
+// 0.9.24: both focus views (the atlas's views 2 and 3), one above the other.
 FocusPic focus_pic(Player& p) {
     FocusPic f;
     if (!p.atlas) return f;
     UINT aw = 0, ah = 0;
     const std::vector<uint8_t> all = p.gpu.read8(p.atlas.Get(), aw, ah);
-    const int x0 = static_cast<int>(std::lround(p.atlasUv[2][0] * aw)),
-              y0 = static_cast<int>(std::lround(p.atlasUv[2][1] * ah));
-    f.w = static_cast<int>(std::lround(p.atlasUv[2][2] * aw));
-    f.h = static_cast<int>(std::lround(p.atlasUv[2][3] * ah));
-    if (all.empty() || f.w <= 0 || f.h <= 0 || x0 + f.w > static_cast<int>(aw) || y0 + f.h > static_cast<int>(ah))
-        return FocusPic();
-    f.px.resize(static_cast<size_t>(f.w) * f.h * 4);
-    for (int y = 0; y < f.h; ++y)
-        std::memcpy(f.px.data() + static_cast<size_t>(y) * f.w * 4, all.data() + (static_cast<size_t>(y0 + y) * aw + x0) * 4,
-                    static_cast<size_t>(f.w) * 4);
+    for (int v = 2; v <= 3; ++v) {
+        const int x0 = static_cast<int>(std::lround(p.atlasUv[v][0] * aw)),
+                  y0 = static_cast<int>(std::lround(p.atlasUv[v][1] * ah)),
+                  w = static_cast<int>(std::lround(p.atlasUv[v][2] * aw)),
+                  h = static_cast<int>(std::lround(p.atlasUv[v][3] * ah));
+        if (all.empty() || w <= 0 || h <= 0 || (f.w && w != f.w) || x0 + w > static_cast<int>(aw) ||
+            y0 + h > static_cast<int>(ah))
+            return FocusPic();
+        f.w = w;
+        for (int y = 0; y < h; ++y)
+            f.px.insert(f.px.end(), all.begin() + (static_cast<size_t>(y0 + y) * aw + x0) * 4,
+                        all.begin() + (static_cast<size_t>(y0 + y) * aw + x0 + w) * 4);
+        f.h += h;
+    }
     return f;
 }
 // The mean 8-bit difference of two pictures (255: not comparable).
@@ -173,14 +178,22 @@ bool notice_both(const simqvfr::games::GameNotice& n) {
     return notice_is(n, acmod::kNoticeBothTitle, acmod::kNoticeInputs);
 }
 
-// The ini of a player's launch: the switches on, [mod_ac] empty.
+// The ini of a player's launch: the switches on, [mod_ac] empty (0.9.24: each test its own, never shared under -j).
+#ifdef SQVFR_AC_OLD_CORE
+constexpr const wchar_t* kPlayerIni = L"simqvfr-ac-old-core-warp-test.ini";
+#else
+constexpr const wchar_t* kPlayerIni = L"simqvfr-ac-player-warp-test.ini";
+#endif
 std::wstring player_ini() {
-    const std::wstring ini = temp_path(L"simqvfr-ac-player-warp-test.ini");
+    const std::wstring ini = temp_path(kPlayerIni);
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"experiment", L"framegen", L"1", ini.c_str());
     WritePrivateProfileStringW(L"dlss", L"on", L"1", ini.c_str());
     // (0.9.23: the launcher's reset done, as in every launch's settings since: the player's switches count)
     WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", L"1", ini.c_str());
+    // (0.9.24: what that reset turned off, said by the mod's session line)
+    WritePrivateProfileStringW(L"launcher", L"switches_reset_ac_did", L"copy: dlss on 1, framegen 1; ini: none",
+                               ini.c_str());
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     return ini;
 }
@@ -368,7 +381,8 @@ int player_tests() {
                           control = line_in(log, "ac gate surface control: ");
         std::printf("    %s\n    %s\n    %s\n", decision.c_str(), surface.c_str(), control.c_str());
         check(decision.find("DLSS/FSR ON (the player's [dlss] on=1); frame generation ON (the player's frame "
-                            "generation on); developer keys set: none (the shipped behaviour)") != std::string::npos,
+                            "generation on); developer keys set: none (the shipped behaviour); the launcher's one-time "
+                            "reset: copy: dlss on 1, framegen 1; ini: none") != std::string::npos,
               ("the session's decision line: " + decision).c_str());
         check(log.find("ac upscale: on (the player's [dlss] on=1, session 2)") != std::string::npos &&
                   log.find("ac framegen: on (the player's frame generation on)") != std::string::npos &&
@@ -685,12 +699,13 @@ int player_tests() {
         up::frame_ended();
         const double dRefused = pic_differ(refused, plain), dOff = pic_differ(off, plain),
                      dSmall = pic_differ(shrunk, plain);
-        constexpr double kBound = 0.25;  // (the same still frame, nothing jittered or upscaled: the same picture)
+        // (the same still frame, nothing jittered or upscaled: the same picture; measured 0.000 in every run)
+        constexpr double kBound = 0.02;
         const std::string full = line_in(refusedLog, "ac upscale: focus views at their full size (session "),
                           fullOff = line_in(offLog, "ac upscale: focus views at their full size (session ");
         std::printf("    %s\n    %s\n", full.c_str(), fullOff.c_str());
         std::snprintf(what, sizeof(what),
-                      "ac_player_warp gate focus-full: the focus picture (%dx%d) against plain QVFR's at 50%%: after a "
+                      "ac_player_warp gate focus-full: both focus pictures (%dx%d) against plain QVFR's at 50%%: after a "
                       "refusal %.3f, after the switch off live %.3f (bound %.2f; drawn at 50%% before: %zu and %zu "
                       "focus evaluations) -> %s",
                       plain.w, plain.h, dRefused, dOff, kBound, smallBefore, smallOn,
@@ -710,6 +725,7 @@ int player_tests() {
     // ---- 0.9.23: settings the launcher never reset: the player's switches not counted ----
     {
         WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", nullptr, p.ini.c_str());
+        WritePrivateProfileStringW(L"launcher", L"switches_reset_ac_did", nullptr, p.ini.c_str());
         p.notice();
         const size_t at = log_text().size();
         Game gm;
@@ -723,19 +739,26 @@ int player_tests() {
         const simqvfr::games::GameNotice n = p.notice();
         p.end();
         WritePrivateProfileStringW(L"launcher", L"switches_reset_ac", L"1", p.ini.c_str());
-        const std::string log = log_text().substr(at);
+        const std::string log = log_text().substr(at), before = log_text().substr(logStart, at - logStart);
         const std::string decision = line_in(log, "the player's [dlss] on=1 and frame generation not counted");
         std::printf("    %s\n", decision.c_str());
         std::snprintf(what, sizeof(what),
                       "settings never reset ([dlss] on=1, frame generation on): %zu evaluations, %zu fresh views, the "
-                      "DLSS page %s, framegen_caps vectors %d, a notice %s",
-                      evals, fresh, page ? "OFFERED" : "not offered", caps ? 1 : 0, n.sequence ? "SHOWN" : "none");
+                      "DLSS page %s, framegen_caps vectors %d, the notice %s (0.9.24: the launcher's step)",
+                      evals, fresh, page ? "OFFERED" : "not offered", caps ? 1 : 0,
+                      notice_is(n, acmod::kNoticeBothTitle, acmod::kNoticeUncounted) ? "shown" : "MISSING");
         std::printf("    %s\n", what);
-        check(evals == 0 && fresh == 0 && !page && !caps && !n.sequence &&
+        check(evals == 0 && fresh == 0 && !page && !caps && notice_is(n, acmod::kNoticeBothTitle, acmod::kNoticeUncounted) &&
                   !decision.empty() &&
                   log.find("ac upscale: started") == std::string::npos &&
                   log.find("DLSS/FSR off (the player's [dlss] on=1 not counted yet") != std::string::npos,
               what);
+        // Control: every session before, the marker present, showed no such notice.
+        const bool none = before.find("Open Sim-QVFR") == std::string::npos;
+        std::printf("    ac_player_warp gate uncounted-notice control: the sessions with [launcher] switches_reset_ac=1: "
+                    "the launcher's step %s -> %s\n",
+                    none ? "never shown" : "SHOWN", none ? "FAIL as it must" : "CHECK");
+        check(none, "uncounted-notice control: settings the launcher reset show no such notice (FAIL as it must)");
     }
     check(log_text().substr(logStart).find("an exception in") == std::string::npos, "no exception in any observer");
     up::testing::use_fake(nullptr);

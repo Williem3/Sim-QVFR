@@ -43,7 +43,9 @@ PruneResult prune_logs(const std::wstring& logsFolder);
 
 // The run copy of the settings, as a launch from the launcher makes it: the launcher's ini whole, with the game's own
 // copy's keys over it when the launcher shows another game (profile/profiles.h game_settings_target); without a copy
-// yet, the launcher's settings as they are (a game's first copy: the settings in use). False if nothing was copied.
+// yet, the launcher's settings as they are (a game's first copy: the settings in use), but for a game whose DLSS and
+// frame generation switches are its own (Assetto Corsa: profiles.h own_switches_off_where_missing) each switch its copy
+// doesn't hold is off. False if nothing was copied.
 bool copy_settings(const std::wstring& settings, const std::wstring& gameId, const std::wstring& into);
 
 // Once per process, from the negotiation: sets this process up when start_game names its game. True when it did (now

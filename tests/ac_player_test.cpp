@@ -34,9 +34,18 @@ void switches() {
     std::printf("    %s\n", both.c_str());
     check(both.find("ac player: session 3: the player's [dlss] on=1 and frame generation not counted: the launch's "
                     "settings lack [launcher] switches_reset_ac=1") != std::string::npos &&
-              both.find("no headset notice") != std::string::npos && none.empty() &&
+              both.find("the headset's notice says so") != std::string::npos && none.empty() &&
               player_uncounted_line(3, false, true).find("player's frame generation not counted") != std::string::npos,
           "the uncounted line names the switches held back, none when nothing is");
+    // 0.9.24: its notice: the title of what was held back, the launcher's step; nothing held back: no card.
+    const PlayerCard all = player_uncounted_card(true, true), dlss = player_uncounted_card(true, false),
+                     fg = player_uncounted_card(false, true), held = player_uncounted_card(false, false);
+    check(all.title == kNoticeBothTitle && all.lines == kNoticeUncounted && dlss.title == kNoticeUpTitle &&
+              fg.title == kNoticeFgTitle && fg.lines == kNoticeUncounted,
+          "the uncounted notice: the combined title for both, each feature's own for one, the launcher's step");
+    std::printf("    ac_player gate uncounted-notice control: nothing held back: %s -> %s\n",
+                held.title.empty() ? "no card" : "A CARD", held.title.empty() ? "FAIL as it must" : "CHECK");
+    check(held.title.empty(), "its control: switches counted (or off): no card (FAIL as it must)");
 }
 
 void samples() {
