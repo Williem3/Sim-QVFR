@@ -1067,6 +1067,51 @@ inline void per_eye_rows(const Geometry& g, int eye, float (&rows)[kRows * 4]) {
     rows[29] = all[29];
 }
 
+// ---- focus screen masks: a mask the game draws at its own scale of the atlas (a half-resolution one) ----
+
+// The eye a per-eye pass draws into a target that holds both eyes side by side at some scale of the atlas (w x h of
+// 2 eyeW x eyeH: a half-resolution mask is 1/2 each way, never assumed): one viewport over exactly one eye of it, to a
+// target pixel. `scale` its size over the atlas's (x, y). False: another pass, or a target larger than the atlas.
+inline bool eye_of_scaled_viewport(const Geometry& g, const D3D12_VIEWPORT& vp, uint64_t w, uint32_t h, int& eye,
+                                   double (&scale)[2]) {
+    if (!g.eyeW || !g.eyeH || !w || !h) return false;
+    scale[0] = static_cast<double>(w) / (2.0 * g.eyeW);
+    scale[1] = static_cast<double>(h) / g.eyeH;
+    if (scale[0] > 1.0 + 1e-6 || scale[1] > 1.0 + 1e-6) return false;
+    const double ew = g.eyeW * scale[0], eh = g.eyeH * scale[1];
+    auto about = [](float a, double b) { return std::fabs(a - b) <= 1.0; };  // (an odd width: half an eye at .5)
+    if (!about(vp.TopLeftY, 0) || !about(vp.Height, eh) || !about(vp.Width, ew)) return false;
+    for (int e = 0; e < 2; ++e)
+        if (about(vp.TopLeftX, e * ew)) {
+            eye = e;
+            return true;
+        }
+    return false;
+}
+
+// The value a mask slot resolves for when one register names different textures at different draws (a shadow mask at
+// the materials', the hi-Z at another pipeline's): among the values read back in the last `fresh` frames, those whose
+// texture our producer twin drew a focus version of and that named it twice in a row; the one resolved before while
+// it still qualifies, else the one read last (then the lowest). The others keep the eye texture through each read's
+// own index check. -1: none.
+struct MaskValueSeen {
+    uint32_t value = 0;
+    uint64_t readOf = 0;  // the frame (+1) it was last read back of (0: never)
+    uint32_t stable = 0;  // reads in a row that named the same texture
+    bool produced = false;
+};
+inline int mask_pick_value(const MaskValueSeen* v, size_t n, uint64_t now, uint64_t fresh, int64_t current) {
+    int best = -1;
+    for (size_t i = 0; i < n; ++i) {
+        const MaskValueSeen& s = v[i];
+        if (!s.readOf || s.readOf + fresh < now || !s.produced || s.stable < 2) continue;
+        if (static_cast<int64_t>(s.value) == current) return static_cast<int>(i);
+        if (best < 0 || s.readOf > v[best].readOf || (s.readOf == v[best].readOf && s.value < v[best].value))
+            best = static_cast<int>(i);
+    }
+    return best;
+}
+
 // ---- F1b stage 3 (DLSS per focus view): the focus views' places and scale, for a caller's upscaler ----
 
 // Each focus view's rectangle in slice 1 (x, y, w, h) and its density (focus pixels per eye pixel, x and y): the factor

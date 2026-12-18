@@ -617,6 +617,11 @@ pass and switches them in. What each side does:
     reads go to the focus view's own UV in slice 1, their tables remade with slice-1 views). A producer that reads a
     room texture at any other coordinate is kept eye only (`per eye: ... a mask producer reading a room texture at a
     coordinate other than the eye-atlas UV`).
+  - a mask drawn at its **own scale** of the atlas (a half-resolution one, which is never a room): a producer drawing
+    one eye of a target that isn't a room, at any scale of the atlas (the factor read from the target's size and the
+    viewport, never assumed), is made again too, into a texture of the core's (the atlas's size, two slices, the focus
+    views in slice 1 at full focus density). The tables name that texture in place of the game's mask; the readers'
+    coordinate (`SV_Position / k`, a UV over the atlas) needs no change.
   - rewrites each focus twin's **mask read**: in a focus view, where its slot is resolved, it reads a table the core
     appends to every root signature (8 SRVs at t0 space998, pixel stage; root signatures without room for it keep
     the eye masks) at the unmapped `SV_Position / k`; elsewhere the game's read, untouched (a branch: the eyes pay
@@ -624,8 +629,11 @@ pass and switches them in. What each side does:
     keeps (`screen masks: heap of N descriptors, a tail of T: ...` says which).
   - **resolves** each index: its value copied on the GPU at a draw that reads it (a root CBV; never a Map of the game's
     memory), read back 3 frames later, the heap slot it indexes looked up in the views recorded. A slot is resolved
-    only when the index names a room texture the producer twin wrote in the last two frames, the same one two reads in
-    a row; otherwise that mask stays the eye's. Each read also compares its own index with the value its slot was
+    only when the index names a room texture the producer twin wrote in the last two frames (or a mask whose focus
+    views it drew into the core's texture), the same one two reads in a row; otherwise that mask stays the eye's. One
+    register may name different textures at different pipelines' draws (the mask at the materials', the hi-Z at
+    another's): each value is followed on its own, the slot resolves for the one the producer drew, and the other
+    values' draws keep the game's texture. Each read also compares its own index with the value its slot was
     resolved for, so a second pass reading the same register with another index (a mirror, another view) keeps its
     own mask, per draw; a draw in another heap than the one the value was looked up in reads none; a game write over
     the descriptor a resolved index names (a texture made again at that index) turns the masks off at once until it
@@ -634,7 +642,10 @@ pass and switches them in. What each side does:
   appended or not), `screen masks: heap of N descriptors: ...` (the tables in the tail), `screen masks: pipeline P's
   stereo|per-eye twin reads the index at cb spaceS bR register N.c -> slot K` and `... is a mask producer: its reads
   at eye-atlas UV mapped (...)`, `screen masks: pipeline P, a mask producer, made again into the left|right eye's
-  focus view`, one `screen masks: the index at ... (slot K) <decision>` line each time an index's decision changes
+  focus view`, `screen masks: the game's mask M ... isn't a room (...): our texture T ... made for it` and
+  `screen masks: pipeline P, a mask producer drawing the game's mask M ... made again into the left|right eye's focus
+  view in our texture T` (or `..., not made again into its focus view: <why>`), `screen masks: the index at ... also
+  reads V at other draws (...): those draws keep the game's texture`, one `screen masks: the index at ... (slot K) <decision>` line each time an index's decision changes
   (resolved, not read back yet, not a room texture, not written by the producer, another texture than before, ...),
   `screen masks: the descriptor slot K's index names was written again by the game: ...`, `screen masks:
   pipeline P's per-eye twin: a mask producer kept eye only (<why>)` (its reads can't all go to slice 1: a binding also

@@ -2503,6 +2503,44 @@ void doubling_logic_checks() {
         kept != start + gameRight && twice == start + gameRight ? "FAIL as it must" : "CHECK");
 }
 
+// A mask the game draws at its own scale: a producer's eye found over a half-resolution target (an odd width's half
+// eye at .5 too), never over a target larger than the atlas; one register's values in turn resolve for the one our
+// producer drew, the one resolved before kept while it qualifies.
+void mask_logic_checks() {
+    mv::Geometry g;
+    g.eyeW = 1089;
+    g.eyeH = 875;
+    int eye = -1;
+    double sc[2] = {};
+    const bool right = mv::eye_of_scaled_viewport(g, {544.5f, 0, 544.5f, 437, 0, 1}, 1089, 437, eye, sc) && eye == 1;
+    const bool left = mv::eye_of_scaled_viewport(g, {0, 0, 544, 437, 0, 1}, 1089, 437, eye, sc) && eye == 0 &&
+                      std::fabs(sc[0] - 0.5) < 1e-9 && std::fabs(sc[1] - 437.0 / 875) < 1e-9;
+    const bool whole = mv::eye_of_scaled_viewport(g, {0, 0, 1089, 437, 0, 1}, 1089, 437, eye, sc);  // (both eyes)
+    const bool bigger = mv::eye_of_scaled_viewport(g, {0, 0, 1089, 875, 0, 1}, 4356, 875, eye, sc);
+    const bool atlas = mv::eye_of_scaled_viewport(g, {1089, 0, 1089, 875, 0, 1}, 2178, 875, eye, sc) && eye == 1;
+    mv::MaskValueSeen v[3] = {{40, 100, 5, false}, {134, 99, 4, true}, {200, 100, 1, true}};
+    const int pick = mv::mask_pick_value(v, 3, 101, 33, -1);  // 134: the hi-Z (40) not ours, 200 unstable
+    v[2].stable = 3;                                          // 200 qualifies too and was read later
+    const int later = mv::mask_pick_value(v, 3, 101, 33, -1);
+    const int kept = mv::mask_pick_value(v, 3, 101, 33, 134);   // ... the one resolved before kept
+    const int stale = mv::mask_pick_value(v, 3, 200, 33, 134);  // none read lately
+    const bool ok = right && left && !whole && !bigger && atlas && pick == 1 && later == 2 && kept == 1 && stale == -1;
+    std::printf(
+        "d3d12 multiview gate screen masks logic: half-res eyes left=%d right=%d, both-eye viewport refused=%d, a "
+        "target over the atlas refused=%d, atlas=%d; value picked %d (want 1), later %d (2), kept %d (1), stale %d "
+        "(-1) -> %s\n",
+        left, right, !whole, !bigger, atlas, pick, later, kept, stale, ok ? "PASS" : "CHECK");
+    int oldEye = -1;  // (the control: the atlas-only rule)
+    const bool oldHalf = mv::eye_of_viewport(g, {544.5f, 0, 544.5f, 437, 0, 1}, oldEye);
+    std::printf(
+        "d3d12 multiview gate screen masks logic control: the atlas-only eye rule on the half-res producer "
+        "found=%d -> %s\n",
+        oldHalf, !oldHalf ? "FAIL as it must" : "CHECK");
+    check(ok && !oldHalf,
+          "screen masks: a half-resolution producer's eye found at any scale; the value our producer "
+          "drew picked among a register's values");
+}
+
 // A twin's screen-mask record beside its shaders in the cache: a hit keeps what the rules did; a damaged record (a slot
 // that isn't its index's, a reg past 4096, a cut file) is no hit: the twin is made again.
 void mask_cache_checks() {
@@ -2570,6 +2608,9 @@ constexpr double kMaskEdgePx = 34.5;
 // a texture that isn't a room (its redraw must be refused).
 struct MaskCase {
     bool on = true, stereo = false, linear = false, inFlight = false, churn = false, nonRoomDepth = false;
+    // ACE's: the mask drawn at half resolution (half the atlas each way: never a room), and another pipeline reading
+    // the depth room (the hi-Z) through the same register in turn with the materials.
+    bool halfRes = false;
     uint32_t tail = 0;   // the heap tail a grown heap gets (0: as without the tests' limit), as ACE's near the limit
     int postPasses = 0;  // then frames in flight with this many post passes each (doubled on slice 1, the chain on)
 };
@@ -2585,6 +2626,8 @@ struct MaskRun {
     bool held = false;     // (churn) the let-go texture still referenced by us when the game released it
     bool removed = false;  // the device removed
     int churnWrong = -1;   // (churn) focus pixels wrong at the end, after the new texture and the later heap
+    int hizWrong = -1;     // (halfRes) the hi-Z reader's focus pixels that aren't its eye's texture at their eye pixel
+    uint32_t hizPixels = 0;
     uint64_t postDoubled = 0, postRingFull = 0, postHeld = 0;  // (postPasses) over the loaded frames
     int postFrames = 0;
     bool tables = false;  // the heap got our mask tables
@@ -2706,7 +2749,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     const ComPtr<ID3D12PipelineState> depthPso = pso(depthRoot.Get(), quadVs, depthPs, DXGI_FORMAT_R32_FLOAT),
                                       prodPso = pso(prodRoot.Get(), triVs, shadowPs, DXGI_FORMAT_R32G32_FLOAT),
                                       matPso = pso(matRoot.Get(), mc.stereo ? stereoVs : quadVs, matPs,
-                                                   DXGI_FORMAT_R32G32B32A32_FLOAT);
+                                                   DXGI_FORMAT_R32G32B32A32_FLOAT),
+                                      hizPso = pso(matRoot.Get(), quadVs, matPs, DXGI_FORMAT_R32G32B32A32_FLOAT);
     if (mc.stereo) {  // (the stereo twin made from its creation on)
         const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) == twins0 &&
@@ -2729,11 +2773,18 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                                       IID_PPV_ARGS(&depthRoom));
     D3D12_RESOURCE_DESC maskDesc = td;
     maskDesc.Format = DXGI_FORMAT_R32G32_FLOAT;
+    if (mc.halfRes) {  // (half the atlas each way: not a room)
+        maskDesc.Width = kAtlasW / 2;
+        maskDesc.Height = kEye / 2;
+    }
     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &maskDesc, D3D12_RESOURCE_STATE_RENDER_TARGET,
                                       nullptr, IID_PPV_ARGS(&maskRoom));
     td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                                       IID_PPV_ARGS(&colourRoom));
+    ComPtr<ID3D12Resource> hizOut;  // (halfRes: the hi-Z reader's output)
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      IID_PPV_ARGS(&hizOut));
     D3D12_RESOURCE_DESC pd2 = td;  // (not the atlas size: never a room)
     pd2.Format = DXGI_FORMAT_R32_FLOAT;
     pd2.Width = kAtlasW + 2;
@@ -2745,7 +2796,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         D3D12_RESOURCE_FLAG_NONE};
     r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                       IID_PPV_ARGS(&cb));
-    constexpr UINT kMaskIndex = 2000, kDepthSlot = 100;
+    constexpr UINT kMaskIndex = 2000, kDepthSlot = 100, kHizIndex = 2500;
     uint32_t* cbWords = nullptr;
     cb->Map(0, nullptr, reinterpret_cast<void**>(&cbWords));
     {
@@ -2764,12 +2815,16 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         f[12] = float(kAtlasW), f[13] = float(kEye);
         const uint32_t idx[4] = {7, kMaskIndex, 9, 11};
         std::memcpy(f + 20, idx, sizeof(idx));
+        float* hz = c + 192;  // the hi-Z reader's: the same layout, its index naming the depth room
+        std::memcpy(hz, f, 256);
+        const uint32_t hidx[4] = {7, kHizIndex, 9, 11};
+        std::memcpy(hz + 20, hidx, sizeof(hidx));
     }
     ComPtr<ID3D12DescriptorHeap> big, rtvs;
     D3D12_DESCRIPTOR_HEAP_DESC bigDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 70000,
                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     r.device->CreateDescriptorHeap(&bigDesc, IID_PPV_ARGS(&big));
-    D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4};
+    D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 5};
     r.device->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&rtvs));
     // The post load (postPasses): a post room read through a table of 4 views of the colour room, doubled on slice 1.
     ComPtr<ID3D12Resource> postRoom;
@@ -2798,7 +2853,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     bool postOn = false;
     const UINT inc = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                rinc = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    D3D12_CPU_DESCRIPTOR_HANDLE rt[3];
+    D3D12_CPU_DESCRIPTOR_HANDLE rt[3], hizRtv{};
     auto views = [&](ID3D12DescriptorHeap* h) {  // the game's views (in `h`) and render targets
         auto cpuAt = [&](UINT i) {
             D3D12_CPU_DESCRIPTOR_HANDLE c = h->GetCPUDescriptorHandleForHeapStart();
@@ -2812,6 +2867,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         sv.Texture2D.MipLevels = 1;
         r.device->CreateShaderResourceView(mc.nonRoomDepth ? plainDepth.Get() : depthRoom.Get(), &sv,
                                            cpuAt(kDepthSlot));
+        r.device->CreateShaderResourceView(depthRoom.Get(), &sv, cpuAt(kHizIndex));
         sv.Format = DXGI_FORMAT_R32G32_FLOAT;
         r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex));
         r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex + 1));  // (another pass's index)
@@ -2823,6 +2879,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             rt[i].ptr += SIZE_T{i} * rinc;
             r.device->CreateRenderTargetView(targets[i], nullptr, rt[i]);
         }
+        hizRtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+        hizRtv.ptr += SIZE_T{4} * rinc;
+        r.device->CreateRenderTargetView(hizOut.Get(), nullptr, hizRtv);
     };
     views(big.Get());
     out.tables = mc.on && mv::heap_tail(big.Get()) > 0;
@@ -2859,6 +2918,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         };
         const float clear[4] = {-1, -1, -1, -1};
         for (const auto& h : rt) l->ClearRenderTargetView(h, clear, 0, nullptr);
+        if (mc.halfRes) l->ClearRenderTargetView(hizRtv, clear, 0, nullptr);
         l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         auto eyes = [&](auto draw) {
             for (int e = 0; e < 2; ++e) {
@@ -2883,12 +2943,28 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         l->SetGraphicsRootSignature(prodRoot.Get());
         l->SetGraphicsRootDescriptorTable(1, gpuAt(kDepthSlot));
         l->OMSetRenderTargets(1, &rt[1], FALSE, nullptr);
-        eyes([&](int e) {
+        for (int e = 0; e < 2; ++e) {  // (the producer: full screen over one eye of its target, at its scale)
+            const float at = mc.halfRes ? 0.5f : 1.0f;
+            const D3D12_VIEWPORT v{e * kEye * at, 0, kEye * at, kEye * at, 0, 1};
+            const D3D12_RECT sc{LONG(e * kEye * at), 0, LONG((e + 1) * kEye * at), LONG(kEye * at)};
+            l->RSSetViewports(1, &v);
+            l->RSSetScissorRects(1, &sc);
             l->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 256 * e);
-            l->DrawInstanced(3, 1, 0, 0);  // (the producer: full screen over one eye)
-        });
+            l->DrawInstanced(3, 1, 0, 0);
+        }
         b.Transition.pResource = maskRoom.Get();
         l->ResourceBarrier(1, &b);
+        // (halfRes: the hi-Z reader, the same register naming the depth room; first every other frame, so both values
+        // are read back)
+        auto hiz = [&] {
+            l->SetPipelineState(hizPso.Get());
+            l->SetGraphicsRootSignature(matRoot.Get());
+            l->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 768);
+            l->SetGraphicsRootDescriptorTable(1, gpuAt(0));
+            l->OMSetRenderTargets(1, &hizRtv, FALSE, nullptr);
+            eyes([&](int) { l->DrawInstanced(12, 1, 0, 0); });
+        };
+        if (mc.halfRes && frameNo % 2) hiz();
         l->SetPipelineState(matPso.Get());
         l->SetGraphicsRootSignature(matRoot.Get());
         l->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 512);
@@ -2904,6 +2980,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         } else {
             eyes([&](int) { l->DrawInstanced(12, 1, 0, 0); });
         }
+        if (mc.halfRes && !(frameNo % 2)) hiz();
         if (postOn) {  // (ACE's post: many full-screen passes a frame, each table remade in the heap tail)
             D3D12_RESOURCE_BARRIER cb2{};
             cb2.Transition = {colourRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -2990,9 +3067,28 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         return eyes;
     };
     frames(400, true);
+    if (mc.halfRes) frames(16, false);  // (both values read back a few times over: the alternation settled)
     out.counts = mv::screen_mask_counts();
     out.eyesWrong = measure(out.focusWrong, out.magnifiedWrong, out.edge);
-    if (mc.on && !mc.nonRoomDepth) {  // a draw whose index isn't the value resolved: the eye mask, per draw
+    if (mc.halfRes) {  // the hi-Z reader's focus views: its eye texture at their eye pixel (untouched)
+        const std::vector<float> s1 = read_slice(r, hizOut.Get(), 1), s0 = read_slice(r, hizOut.Get(), 0);
+        out.hizWrong = 0;
+        out.hizPixels = 0;
+        for (int e = 0; e < 2; ++e) {
+            const float* m = rr + 8 + 8 * e;
+            for (UINT y = 0; y < used.focusH; ++y)
+                for (UINT x = 0; x < used.focusW; ++x) {
+                    const UINT ax = e * used.focusW + x;
+                    const double eyeAx = m[2] + (ax + 0.5 - m[0]) * m[4], eyeAy = m[3] + (y + 0.5 - m[1]) * m[5];
+                    out.hizWrong += s1[(y * kAtlasW + ax) * 4] ==
+                                            s0[(static_cast<UINT>(eyeAy) * kAtlasW + static_cast<UINT>(eyeAx)) * 4]
+                                        ? 0
+                                        : 1;
+                    ++out.hizPixels;
+                }
+        }
+    }
+    if (mc.on && !mc.nonRoomDepth && !mc.halfRes) {  // a draw whose index isn't the value resolved: the eye mask
         cbWords[128 + 21] = kMaskIndex + 1;
         record();
         r.wait();
@@ -3052,8 +3148,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     out.refused = mv::screen_mask_counts().producerRefused - refused0;
     out.removed = r.device->GetDeviceRemovedReason() != S_OK;
     char when[64];
-    std::snprintf(when, sizeof(when), "screen masks %s%s%s", mc.on ? "on" : "off", mc.stereo ? " stereo" : "",
-                  mc.churn ? " churn" : "");
+    std::snprintf(when, sizeof(when), "screen masks %s%s%s%s", mc.on ? "on" : "off", mc.stereo ? " stereo" : "",
+                  mc.churn ? " churn" : "", mc.halfRes ? " half" : "");
     out.errors = errors(when);
     mv::set_screen_masks(false);
     mv::set_tail_wanted(0);
@@ -3137,6 +3233,33 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     check(nrPass,
           "screen masks: a producer reading a non-room texture at the eye-atlas UV is refused; the focus views "
           "keep the eye mask, no slot resolved");
+    // ACE's shadow mask: drawn at half resolution (never a room), the hi-Z read through the same register by another
+    // pipeline in turn. Its focus views from our texture at full focus density; the hi-Z reader untouched.
+    MaskCase half;
+    half.halfRes = true;
+    const MaskRun halfOn = screen_mask_run(r, errors, half);
+    half.on = false;
+    const MaskRun halfOff = screen_mask_run(r, errors, half);
+    const bool halfPass = good(halfOn) && halfOn.hizWrong == 0 && halfOn.hizPixels > 0;
+    std::printf(
+        "d3d12 multiview gate screen masks half resolution: mask %ux%u (not a room), producer_draws=%llu "
+        "resolved_slots=%016llx focus_wrong=%d of %u eyes_wrong=%d edge_world=%.5f,%.5f (analytic %.5f, a focus "
+        "pixel %.5f) hiz_reader_wrong=%d of %u debug_errors=%d -> %s\n",
+        kAtlasW / 2, kEye / 2, static_cast<unsigned long long>(halfOn.counts.producerDraws),
+        static_cast<unsigned long long>(halfOn.counts.resolvedBits), halfOn.focusWrong, halfOn.pixels, halfOn.eyesWrong,
+        halfOn.edge[0], halfOn.edge[1], analytic, 2 * halfFocusPx, halfOn.hizWrong, halfOn.hizPixels, halfOn.errors,
+        halfPass ? "PASS" : "CHECK (see the FAIL lines)");
+    std::printf(
+        "d3d12 multiview gate screen masks half resolution control: masks off, focus_wrong=%d of %u "
+        "edge_world=%.5f,%.5f eyes_wrong=%d -> %s\n",
+        halfOff.focusWrong, halfOff.pixels, halfOff.edge[0], halfOff.edge[1], halfOff.eyesWrong,
+        halfOff.focusWrong > 0 ? "FAIL as it must" : "CHECK (the control passed: the check can't tell)");
+    check(halfPass,
+          "screen masks: a half-resolution mask (not a room): its focus views drawn into our texture at focus "
+          "resolution, the edge at its analytic world position in both eyes; another pipeline reading the hi-Z "
+          "through the same register keeps the game's texture");
+    check(halfOff.focusWrong > 0 && halfOff.eyesWrong == 0 && halfOff.errors == 0,
+          "screen masks: control, the half-resolution mask off magnifies the eye's mask in the focus views");
     const uint64_t wantPost = static_cast<uint64_t>(at.postPasses) * aceTail.postFrames;
     // (this fixture has no final pass, so its image source is held whatever the tail: the hold for want of tail slots
     // is what ring_full counts, the reason the log names in the control)
@@ -8607,6 +8730,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     }
     signature_checks();
     mask_cache_checks();
+    mask_logic_checks();
     service_checks();
     const int result = test_result();
     // With GPU-based validation on, the process's static teardown faults after every check has passed (the service's
