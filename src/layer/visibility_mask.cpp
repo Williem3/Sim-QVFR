@@ -25,6 +25,15 @@ namespace simqvfr::layer {
 // each side long, and a small triangle straight ahead (inside the focus box when the eyes look at it).
 namespace {
 std::atomic<bool> runtimeMaskLogged[3];  // per XrVisibilityMaskTypeKHR (1-3), the runtime's answer logged once
+// Per view (0-1), type (1-3) and call (size query, fill): the game's ask logged once before the call goes down, so a
+// crash in a lower layer or the runtime shows as an ask without an answer.
+std::atomic<bool> maskAskLogged[2][3][2];
+const char* mask_type_name(XrVisibilityMaskTypeKHR t) {
+    return t == XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR    ? "hidden triangles"
+           : t == XR_VISIBILITY_MASK_TYPE_VISIBLE_TRIANGLE_MESH_KHR ? "visible triangles"
+           : t == XR_VISIBILITY_MASK_TYPE_LINE_LOOP_KHR             ? "line loop"
+                                                                    : "unknown";
+}
 XrResult test_visible_mask(XrVisibilityMaskKHR* mask) {
     mask->vertexCountOutput = 4;
     mask->indexCountOutput = 6;
@@ -138,6 +147,14 @@ XrResult XRAPI_CALL layerGetVisibilityMaskKHR(XrSession session, XrViewConfigura
     if (experiment.views4TestVisibleMask && maskType == XR_VISIBILITY_MASK_TYPE_VISIBLE_TRIANGLE_MESH_KHR && mask)
         return test_visible_mask(mask);
     if (!experiment.views4NoMask || maskType != XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR || !mask) {
+        const int askType = static_cast<int>(maskType) - 1;
+        if (mask && viewIndex < 2 && askType >= 0 && askType < 3) {
+            const bool fill = mask->vertexCapacityInput > 0 || mask->indexCapacityInput > 0;
+            if (!maskAskLogged[viewIndex][askType][fill ? 1 : 0].exchange(true))
+                logf("visibility mask: the game asks view %u type %d (%s), capacity %u/%u", viewIndex,
+                     static_cast<int>(maskType), mask_type_name(maskType), mask->vertexCapacityInput,
+                     mask->indexCapacityInput);
+        }
         const XrResult r = next.GetVisibilityMaskKHR(session, type, viewIndex, maskType, mask);
         // What the runtime offers, once per type (the size query already has the counts; a game builds its mesh from it).
         const int t = static_cast<int>(maskType) - 1;

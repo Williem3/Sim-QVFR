@@ -553,6 +553,7 @@ unsigned long long finalsNoBlit = 0, finalsNoBox = 0, finalsOutside = 0, finalsN
 bool frameFinalsOk = false;          // this frame's focus finals both made (after_two_passes)
 unsigned finalAt[2][2] = {};  // each focus final's top-left in its eye's texture
 bool finalsMissingLogged = false;
+bool eyeOneMismatchLogged = false;  // eye 1's image not the views' size or format (after_two_passes)
 unsigned long long twoPassFrames = 0;
 
 // MVR's context hooks on `device` (at the first pass, or with the pass tracker at the session's first frame end, so menus
@@ -963,7 +964,19 @@ void after_two_passes() {
                       "(passes 0 and 1)",
                       frames, same ? "are" : "are NOT");
     }
-    if (e0 && e1 && ensure_atlas(e0) && is_view(e1)) {
+    const bool atlasMade = e0 && e1 && ensure_atlas(e0);
+    if (atlasMade && !is_view(e1) && !eyeOneMismatchLogged) {
+        // Eyes of different sizes (an uneven IPD offered per eye) leave eye 1 out of the atlas made for eye 0's views.
+        eyeOneMismatchLogged = true;
+        D3D11_TEXTURE2D_DESC d1;
+        e1->GetDesc(&d1);
+        simqvfr::logf(
+            "lmu qvfr: frame %llu: eye 1's image %ux%u format %d (%u samples) isn't the views' %ux%u format %d "
+            "(eye 0's): no atlas, not composed",
+            frames, d1.Width, d1.Height, static_cast<int>(typeless_of(d1.Format)), d1.SampleDesc.Count, viewW, viewH,
+            static_cast<int>(atlasFormat));
+    }
+    if (atlasMade && is_view(e1)) {
         for (int q = 0; q < 2; ++q)  // the first frame's sizes were taken before the atlas knew the views
             set_final_size(q);
         bool ok = true;
