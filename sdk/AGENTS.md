@@ -274,9 +274,14 @@ pass and switches them in. What each side does:
   pipeline's focus-flag twin (made beside its twin: focus from row 6.x, the game's instances and step rates) for the
   focus views; no argument copy. With `=1` a split ExecuteIndirect that draws from the culling's commands buffer runs
   its focus call from the core's culled commands (same offset), the vertex buffers bound at the game's visible
-  instances moved to the core's for it and put back; the game's commands instead when the core's are missing or stale
-  that frame (a culling or finalize dispatch not made again) or no vertex buffer points at the instances (counted in
-  the split line; the first: `focus cull: the first focus ExecuteIndirect drawn from our culled commands ...`). A
+  instances moved to the core's for it and put back; the game's commands instead when the core's are missing, when the
+  core's last finalize into them (as recorded) wasn't whole (a culling or finalize not made again, another pipeline
+  writing them) or none was recorded yet, or no vertex buffer points at the instances (each counted in the split line).
+  The core's finalize runs in the game's list right after the game's, so on the GPU the core's commands always hold the
+  same finalize's as the game's: a draw list recorded before its frame's culling (another thread) reads them as the
+  game's draws read the game's. Each submission checks, in its order, that a list drawing from the core's commands comes
+  after a whole finalize of theirs; one that doesn't leaves its setup unculled from there (setup N NOT culled from here
+  (...); order violation(s) at submission in the split line; the first: `focus cull: the first focus ExecuteIndirect drawn from our culled commands ...`). A
   stereo pipeline whose flag twin isn't ready is drawn for the eyes alone (a blocker,
   as a pending twin); one refused turns the split off for the session (`focus cull: split OFF for the session`).
   Each second: `focus cull split on: last second N stereo draws + M ExecuteIndirects split ...`. Lines:
@@ -289,9 +294,8 @@ pass and switches them in. What each side does:
   let go after 300 frames unused; past 8 setups or 1 GB of the core's buffers (or the memory guard) a setup isn't
   culled (ocus cull: setup N NOT culled (...): its focus draws read the game's commands). Lines: ocus cull:
   setup N: visible instances P (B), counts P (B); its first dispatch with two frustums|one frustum. An enhanced
-  barrier on a followed buffer, a culling or finalize shader with a UAV beyond its named ones
-  (refused at its reflection), or a list drawing from the core's commands submitted before the list that culls them
-  turn it off. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
+  barrier on a followed buffer, or a culling or finalize shader with a UAV beyond its named ones
+  (refused at its reflection) turn it off. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
   into the room targets or none (the game's pipelines draw every eye): a depth prepass is never tested `EQUAL` by the
   other set. The mode is decided at each `xrEndFrame` for the lists reset from then on: on after 30 frames in a row in
   which every stereo draw could be doubled and no stereo twin was pending; off at once when one couldn't (a twin not

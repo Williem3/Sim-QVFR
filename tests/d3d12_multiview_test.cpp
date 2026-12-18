@@ -4712,7 +4712,8 @@ RWStructuredBuffer<IndirectObjectDrawIndexed> outputCommands : register(u0);
                 r.device->CreateUnorderedAccessView(commands.Get(), nullptr, &uv, cpuAt(6));
             }
             // ACE's visibility list, one frame of it.
-            auto visibility = [&](bool advance = true) {  // (advance: the frame ends after it)
+            // (advance: the frame ends after it; submit false: left closed for the caller to submit)
+            auto visibility = [&](bool advance = true, bool submit = true) {
                 fill_templates();
                 r.allocator->Reset();
                 r.list->Reset(r.allocator.Get(), nullptr);
@@ -4768,6 +4769,7 @@ RWStructuredBuffer<IndirectObjectDrawIndexed> outputCommands : register(u0);
                 move(countsBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 r.list->Close();
+                if (!submit) return;
                 ID3D12CommandList* lists[] = {r.list.Get()};
                 r.queue->ExecuteCommandLists(1, lists);
                 r.wait();
@@ -4888,42 +4890,45 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
             }
             // The template's objectDataAddress (the object data) and startInstanceLocation (entry c's first instance).
             objectDataVa = objData->GetGPUVirtualAddress();
-            auto draws = [&]() {
-                r.allocator->Reset();
-                r.list->Reset(r.allocator.Get(), objPso.Get());
+            // (lst: the list it records into; submit false: left closed for the caller to submit)
+            auto drawsInto = [&](ID3D12CommandAllocator* alloc, ID3D12GraphicsCommandList* lst, bool submit) {
+                alloc->Reset();
+                lst->Reset(alloc, objPso.Get());
                 D3D12_RESOURCE_BARRIER b{};
                 b.Transition = {instances.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                 D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
-                r.list->ResourceBarrier(1, &b);
+                lst->ResourceBarrier(1, &b);
                 const float clear[4] = {-1, -1, -1, -1};
-                r.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
-                r.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
-                r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
-                r.list->SetGraphicsRootSignature(objRoot.Get());
-                r.list->SetGraphicsRootShaderResourceView(0, objData->GetGPUVirtualAddress());
+                lst->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+                lst->ClearRenderTargetView(rtv, clear, 0, nullptr);
+                lst->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                lst->SetGraphicsRootSignature(objRoot.Get());
+                lst->SetGraphicsRootShaderResourceView(0, objData->GetGPUVirtualAddress());
                 D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
                                        {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
                 D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
-                r.list->RSSetScissorRects(2, sc);
-                r.list->RSSetViewports(2, v);
-                r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                lst->RSSetScissorRects(2, sc);
+                lst->RSSetViewports(2, v);
+                lst->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 const D3D12_VERTEX_BUFFER_VIEW vbvs[2] = {{quadVb->GetGPUVirtualAddress(), sizeof(quad), 8},
                                                           {instances->GetGPUVirtualAddress(), 1024, 8}};
-                r.list->IASetVertexBuffers(0, 2, vbvs);
+                lst->IASetVertexBuffers(0, 2, vbvs);
                 const D3D12_INDEX_BUFFER_VIEW ibv{quadIb->GetGPUVirtualAddress(), sizeof(idx), DXGI_FORMAT_R16_UINT};
-                r.list->IASetIndexBuffer(&ibv);
-                for (UINT c = 0; c < 4; ++c) r.list->ExecuteIndirect(osig.Get(), 1, commands.Get(), c * 32, nullptr, 0);
+                lst->IASetIndexBuffer(&ibv);
+                for (UINT c = 0; c < 4; ++c) lst->ExecuteIndirect(osig.Get(), 1, commands.Get(), c * 32, nullptr, 0);
                 // (root arguments an ExecuteIndirect set are undefined after it: set again, as a game must)
-                r.list->SetGraphicsRootShaderResourceView(0, objData->GetGPUVirtualAddress());
-                r.list->DrawIndexedInstanced(6, 2, 0, 0, 20);  // (entry 5's instance, a direct stereo draw)
+                lst->SetGraphicsRootShaderResourceView(0, objData->GetGPUVirtualAddress());
+                lst->DrawIndexedInstanced(6, 2, 0, 0, 20);  // (entry 5's instance, a direct stereo draw)
                 std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-                r.list->ResourceBarrier(1, &b);
-                r.list->Close();
-                ID3D12CommandList* lists[] = {r.list.Get()};
+                lst->ResourceBarrier(1, &b);
+                lst->Close();
+                if (!submit) return;
+                ID3D12CommandList* lists[] = {lst};
                 r.queue->ExecuteCommandLists(1, lists);
                 r.wait();
             };
+            auto draws = [&]() { drawsInto(r.allocator.Get(), r.list.Get(), true); };
             struct Picture {
                 std::vector<float> s0, s1;
                 int errors;
@@ -5302,6 +5307,69 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                 check(two.c.setupsRefused == s0.setupsRefused, "focus cull control: without the cap both are culled");
                 for (const char* needle : {"focus cull: setup 2:", "NOT culled (our", "let go ("})
                     std::printf("     log: %s\n", log_last(needle).c_str());
+            }
+            // ACE's order: a frame's draw list recorded before its culling list (another thread), both submitted in
+            // one call, the culling's first. At the draws' recording our last finalize is the last frame's; on the GPU
+            // the culling runs first, ours right after the game's: the focus draws read this frame's culling from ours,
+            // as the game's draws read the game's. Every focus ExecuteIndirect of the culling's commands from ours, no
+            // violation, both slices as the doubled route. Control: the culling not made again in that frame (our
+            // finalize not whole): the submission finds the draws' read a violation, the setup not culled from there.
+            {
+                ComPtr<ID3D12CommandAllocator> alloc2;
+                ComPtr<ID3D12GraphicsCommandList> list2;
+                r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc2));
+                r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc2.Get(), nullptr,
+                                            IID_PPV_ARGS(&list2));
+                list2->Close();
+                auto ace_frame = [&]() {
+                    drawsInto(alloc2.Get(), list2.Get(), false);  // (recorded first)
+                    visibility(false, false);
+                    ID3D12CommandList* both[] = {r.list.Get(), list2.Get()};  // (the culling's list first)
+                    r.queue->ExecuteCommandLists(2, both);
+                    r.wait();
+                    mv::frame_from(g, 1.0, 0);
+                };
+                mv::set_focus_cull(1, 2, plain);
+                visibility(false);  // (a whole finalize of ours to start from, as the frame before)
+                draws();
+                mv::frame_from(g, 1.0, 0);
+                const mv::FocusCullCounts o0 = mv::focus_cull_counts(true);
+                for (int i = 0; i < 3; ++i) ace_frame();
+                const mv::FocusCullCounts o1 = mv::focus_cull_counts(true);
+                const std::vector<float> a0 = read_slice(r, colour.Get(), 0), a1 = read_slice(r, colour.Get(), 1);
+                const int orderErrors = errors("focus cull: ACE's recording order");
+                const uint64_t fromOurs = o1.splitCulled - o0.splitCulled;
+                uint64_t leftN = 0;
+                for (int i = 0; i < 4; ++i) leftN += o1.left[i] - o0.left[i];
+                const bool orderOk = fromOurs == 12 && leftN == 0 && o1.orderViolations == o0.orderViolations &&
+                                     differ(doubledRoute.s0, a0) == 0 && differ(doubledRoute.s1, a1) == 0 &&
+                                     orderErrors == 0 && !o1.off;
+                std::printf(
+                    "d3d12 multiview gate FC6 ACE order: draws recorded before the culling, submitted after it in one "
+                    "call: focus ExecuteIndirects from ours=%llu, from the game's=%llu, violations=%llu, slices differ "
+                    "%d/%d, errors=%d -> %s\n",
+                    static_cast<unsigned long long>(fromOurs), static_cast<unsigned long long>(leftN),
+                    static_cast<unsigned long long>(o1.orderViolations - o0.orderViolations),
+                    differ(doubledRoute.s0, a0), differ(doubledRoute.s1, a1), orderErrors,
+                    orderOk ? "PASS" : "CHECK (draws recorded before their culling not fed from ours, or wrong)");
+                check(orderOk,
+                      "focus cull: draws recorded before their frame's culling (submitted after it) read our culled "
+                      "commands, exactly as the game's read its own");
+                mv::FocusCullTest noCull = plain;
+                noCull.skipCulling = true;
+                mv::set_focus_cull(1, 2, noCull);
+                ace_frame();
+                const mv::FocusCullCounts o2 = mv::focus_cull_counts(true);
+                const bool caught = o2.orderViolations > o1.orderViolations && o2.setupsRefused > o1.setupsRefused;
+                std::printf(
+                    "d3d12 multiview gate FC6 ACE order control: the culling not made again that frame, "
+                    "violations=%llu "
+                    "not culled=%llu -> %s\n",
+                    static_cast<unsigned long long>(o2.orderViolations - o1.orderViolations),
+                    static_cast<unsigned long long>(o2.setupsRefused - o1.setupsRefused),
+                    caught ? "FAIL as it must" : "CHECK (a draw read an unwhole culling unseen)");
+                check(caught, "focus cull control: draws submitted after an unwhole culling are caught at submission");
+                errors("focus cull: ACE order control");
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1100));  // (the per-second line)
             mv::frame_from(g, 1.0, 0);

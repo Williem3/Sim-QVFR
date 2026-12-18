@@ -420,6 +420,7 @@ struct FocusCullTest {
     bool noFocusDraw = false;  // (a split draw's focus call left out)
     uint32_t idleFrames = 0;   // frames a setup may go unused before it's let go (0: 300)
     uint64_t mostBytes = 0;    // ours in all at most (0: 1 GB)
+    bool skipCulling = false;  // (control) the cullings not made again: their finalizes not whole
 };
 void set_focus_cull(uint32_t mode, uint32_t proof, const FocusCullTest& test = {});
 // What it did so far, and the last sample read (the tests read the samples pending now, after the GPU is idle).
@@ -433,6 +434,9 @@ struct FocusCullCounts {
     uint64_t splitDraws = 0, splitIndirect = 0, splitCulled = 0, splitBlocked = 0, flagTwins = 0;
     uint64_t dropped = 0, refollows = 0, setups = 0, setupsRefused = 0, setupsLetGo = 0,
              notCulled = 0;  // copies not made into ours (they didn't fit), followed buffers replaced
+    uint64_t left[5] =
+        {};  // focus ExecuteIndirects from the game's: missing, no finalize, not whole, no VB, not culled
+    uint64_t orderViolations = 0;
 };
 FocusCullCounts focus_cull_counts(bool readNow = false);
 // Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room
