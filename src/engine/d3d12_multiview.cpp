@@ -172,6 +172,21 @@ std::atomic<uint64_t> splitDraws{0}, splitIndirect{0}, splitCulled{0}, splitBloc
 // a blocker, its focus views left out (the way before)
 std::atomic<uint64_t> splitEyeMasks{0};
 std::atomic<bool> splitMasksBlock{false};
+// Why a twin reading masks had no slot of ours to read at a draw (mask_bind): a heap without our table (or one we
+// don't follow), the masks suspended (a producer redraw refused, the GPU profile's P6), no slot resolved this frame, the
+// values looked up in another heap; no shader-visible heap set at all (no table bound: a split draw then blocks).
+enum MaskOff : uint8_t {
+    kMaskOffNoTable,
+    kMaskOffSuspended,
+    kMaskOffNoSlot,
+    kMaskOffOtherHeap,
+    kMaskOffNoHeap,
+    kMaskOffs
+};
+constexpr const char* kMaskOffNames[kMaskOffs] = {"heap without our table", "masks suspended", "no slot resolved",
+                                                  "another heap", "no shader-visible heap"};
+// The split's draws by cause: with the eye masks (MaskOff), left to the eyes (focus-flag twin not ready, or no table)
+std::atomic<uint64_t> splitEyeMasksBy[kMaskOffs] = {}, splitBlockedFlag{0}, splitBlockedNoTable{0};
 // (stage 3) a split focus ExecuteIndirect drawn from the game's, by why (CullLeft, d3d12_multiview.h); lists that drew
 // from ours submitted when the last finalize submitted for those commands wasn't whole; focus draws from ours whose
 // culling's geometry slot isn't their focus constants' (at submission)
@@ -182,6 +197,30 @@ std::atomic<uint64_t> cullDrawsLeft[kLefts] = {}, cullOrderViolations{0}, cullGe
 std::atomic<bool> doublingOn{false};
 std::atomic<uint32_t> doublingFrames{30};
 std::atomic<uint64_t> stereoRoomDraws{0}, doubledAll{0}, blockers{0}, mixedDraws{0};
+// The blockers by cause (not_doubled); each reason's mixed line said up to kMixedSaidEach times (ExecuteIndirects by
+// their own EiLeft after the causes).
+enum BlockCause : int {
+    kBlockTargets,
+    kBlockTwinNotReady,
+    kBlockNeverSeen,
+    kBlockTwinRefused,
+    kBlockInstances,
+    kBlockFlagTwin,
+    kBlockNoTable,
+    kBlockEi,
+    kBlockCauses
+};
+constexpr const char* kBlockNames[kBlockCauses] = {"targets not all rooms",
+                                                   "twin not ready",
+                                                   "pipeline never seen made",
+                                                   "twin refused",
+                                                   "too many instances",
+                                                   "split: focus-flag twin not ready",
+                                                   "split: no mask table bound (no shader-visible heap)",
+                                                   "ExecuteIndirect left as the game made it"};
+std::atomic<uint64_t> blockedBy[kBlockCauses] = {};
+constexpr int kMixedSaidEach = 8;
+std::atomic<int> mixedSaid[static_cast<int>(kBlockCauses) + static_cast<int>(kEiLefts)] = {};
 std::atomic<int64_t> stereoPending{0};
 std::atomic<uint64_t> twinWaits{0}, twinWaitTicks{0};
 std::atomic<bool> refusedDrawn{false};
@@ -296,7 +335,6 @@ enum Said {
     kSayAoDispatch,      // (a compute producer's dispatch and the ones after it, their bindings)
     kSayAoValues,        // (... its constant-buffer rows, read back)
     kSayAoPerFrame,      // (... its dispatches per frame)
-    kSaySplitEyeMasks,   // (a split draw's focus views drawn with no mask slot resolved: the eye masks)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -3338,8 +3376,9 @@ struct ListState {
     uint32_t cbvSlot = UINT32_MAX;
     bool cbvMasksOff = false;  // (focus screen masks: the focus constants bound are the flag-0 ones, no slot resolved)
     // (focus screen masks) the last focus_pass's mask_bind: 2 our table read (or no masks), 1 a table bound but none of
-    // ours to read, 0 none bound
+    // ours to read, 0 none bound (maskOff says why: MaskOff)
     int maskBound = 2;
+    uint8_t maskOff = 0;
     // Focus screen masks: our table's parameter in the bound root signature (UINT32_MAX: none), and the table set there.
     uint32_t maskIndex = UINT32_MAX;
     UINT64 maskTable = 0;
@@ -5337,12 +5376,15 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
 
 // A stereo draw into the room targets that couldn't be doubled: a blocker (no doubling from the next frame until the
 // frames are clean again); in a doubling list it is drawn by the game's pipeline among twin-drawn eyes (mixed).
-void not_doubled(const ListState& s, const char* why, bool counted = false) {
+// Counted by cause (BlockCause) for the per-second doubling line; its line said up to kMixedSaidEach times per reason
+// (`key`: the cause, or an ExecuteIndirect's own reason), so a later reason is never hidden by an earlier one's lines.
+void not_doubled(const ListState& s, BlockCause cause, const char* why, bool counted = false, int key = -1) {
     if (!counted) stereoRoomDraws.fetch_add(1, std::memory_order_relaxed);
     blockers.fetch_add(1, std::memory_order_relaxed);
+    blockedBy[cause].fetch_add(1, std::memory_order_relaxed);
     if (!s.doubling) return;
     mixedDraws.fetch_add(1, std::memory_order_relaxed);
-    if (say(kSayMixed2, 16))
+    if (mixedSaid[key < 0 ? cause : key].fetch_add(1, std::memory_order_relaxed) < kMixedSaidEach)
         logf(
             "d3d12 multiview: doubling: a stereo draw in a doubling list drawn by the game's pipeline (%s): this "
             "frame's eyes mix the two pipeline sets (its focus image held); doubling off from the next frame",
@@ -5398,7 +5440,7 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
         if (!twin) note_no_twin(s.gamePso, pk, instances);
         if (s.targetsSingle) {  // (a room bound beside other targets: drawn as bound, never doubled)
             leftAlone[static_cast<int>(DoubleVerdict::kTargetsNotRooms)].fetch_add(1, std::memory_order_relaxed);
-            not_doubled(s, "a pass binding room and other targets");
+            not_doubled(s, kBlockTargets, "a pass binding room and other targets");
         }
         return nullptr;
     }
@@ -5406,9 +5448,13 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
     if (!twin) {
         note_no_twin(s.gamePso, pk, instances);
         if (pk == kPipeTwinRefused || pk == kPipeRootRefused) refused_drawn(s.gamePso, pk);
-        not_doubled(s, pk == kPipeTwin        ? "its twin not ready"
-                       : pk == kPipeNeverSeen ? "a pipeline never seen made"
-                                              : "its twin refused");
+        const BlockCause cause = pk == kPipeTwin        ? kBlockTwinNotReady
+                                 : pk == kPipeNeverSeen ? kBlockNeverSeen
+                                                        : kBlockTwinRefused;
+        not_doubled(s, cause,
+                    pk == kPipeTwin        ? "its twin not ready"
+                    : pk == kPipeNeverSeen ? "a pipeline never seen made"
+                                           : "its twin refused");
         return nullptr;
     }
     const DoubleVerdict v = double_verdict(true, opts.secondDraw, instances == UINT32_MAX ? 0 : instances);
@@ -5419,7 +5465,7 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
     }
     if (v != DoubleVerdict::kDouble) {
         leftAlone[static_cast<int>(v)].fetch_add(1, std::memory_order_relaxed);
-        not_doubled(s, "more than 2^31 instances");
+        not_doubled(s, kBlockInstances, "more than 2^31 instances");
         return nullptr;
     }
     if (s.split) {  // (focus culling's split: the focus-flag twin, or the eyes alone by the game's pipeline)
@@ -5436,7 +5482,8 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
                     "lists reset from now on double as before",
                     static_cast<void*>(s.gamePso));
             splitBlocked.fetch_add(1, std::memory_order_relaxed);
-            not_doubled(s, "its focus-flag twin not ready (a split list)", indirect);
+            splitBlockedFlag.fetch_add(1, std::memory_order_relaxed);
+            not_doubled(s, kBlockFlagTwin, "its focus-flag twin not ready (a split list)", indirect);
             return nullptr;
         }
     }
@@ -5516,17 +5563,21 @@ bool split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {  // (false:
         l->SetGraphicsRootConstantBufferView(s.rootIndex, focus_no_masks_cbv(s.focusSlot));
         s.cbvSlot = UINT32_MAX;  // (not focus_pass's constants: bound again at the list's next doubled draw)
         splitEyeMasks.fetch_add(1, std::memory_order_relaxed);
-        if (say(kSaySplitEyeMasks, 4))
-            log_line(
+        const uint8_t why = s.maskOff < kMaskOffs ? s.maskOff : kMaskOffNoTable;
+        static std::atomic<int> saidBy[kMaskOffs] = {};
+        if (splitEyeMasksBy[why].fetch_add(1, std::memory_order_relaxed), saidBy[why].fetch_add(1) < 2)
+            logf(
                 "d3d12 multiview: focus cull: a split draw whose twin reads masks, with no mask slot of ours to read "
-                "here: its focus views drawn with the focus constants and no slot resolved (the eye masks), not a "
-                "blocker");
+                "here (%s): its focus views drawn with the focus constants and no slot resolved (the eye masks), not "
+                "a blocker",
+                kMaskOffNames[why]);
         ok = true;
     }
     bool focus = false;
     if (!ok) {
         splitBlocked.fetch_add(1, std::memory_order_relaxed);
-        not_doubled(s, "a split draw without its focus constants (the mask table not bound)", true);
+        splitBlockedNoTable.fetch_add(1, std::memory_order_relaxed);
+        not_doubled(s, kBlockNoTable, "a split draw without its focus constants (the mask table not bound)", true);
     } else if (!splitNoFocus.load(std::memory_order_relaxed)) {
         focusDraw();
         focus = true;
@@ -7427,15 +7478,34 @@ void cull_second() {
             sum += dl[i];
             why += (i ? ", " : "") + std::to_string(dl[i]) + " " + kLeftNames[i];
         }
+        // (left to the eyes, and drawn with the eye masks, each by cause)
+        static uint64_t lastFlag = 0, lastNoTable = 0, lastBy[kMaskOffs] = {};
+        const uint64_t flag = splitBlockedFlag.load(), noTable = splitBlockedNoTable.load();
+        std::string masks;
+        uint64_t masksAll = 0;
+        for (int i = 0; i < kMaskOffs; ++i) {
+            const uint64_t v = splitEyeMasksBy[i].load(), d = v - lastBy[i];
+            lastBy[i] = v;
+            masksAll += d;
+            masks += (i ? ", " : "") + std::to_string(d) + " " + kMaskOffNames[i];
+        }
+        char left[160];
+        std::snprintf(left, sizeof(left), "%llu focus-flag twin not ready, %llu no mask table bound",
+                      static_cast<unsigned long long>(flag - lastFlag),
+                      static_cast<unsigned long long>(noTable - lastNoTable));
+        lastFlag = flag;
+        lastNoTable = noTable;
         logf(
             "d3d12 multiview: focus cull split %s: last second %llu stereo draws + %llu ExecuteIndirects split (eyes "
             "by the game's pipeline, focus views by its flag twin), %llu of those from our culled commands, %llu left "
-            "to the eyes (no flag twin); flag twins %llu made, %llu refused; of the split ExecuteIndirects drawn from "
+            "to the eyes (%s), %llu with the focus views reading the eye masks (%s); flag twins %llu made, %llu "
+            "refused; of the split ExecuteIndirects drawn from "
             "the game's commands: %s; %llu unaccounted; %llu order violation(s) at submission; %llu focus draw(s) "
             "from ours with another frame's focus geometry than their culling's",
             splitOff.load() ? "OFF" : "on", static_cast<unsigned long long>(ds[0]),
             static_cast<unsigned long long>(ds[1]), static_cast<unsigned long long>(ds[2]),
-            static_cast<unsigned long long>(ds[3]), static_cast<unsigned long long>(flagTwinsMade.load()),
+            static_cast<unsigned long long>(ds[3]), left, static_cast<unsigned long long>(masksAll), masks.c_str(),
+            static_cast<unsigned long long>(flagTwinsMade.load()),
             static_cast<unsigned long long>(flagTwinsRefused.load()), why.c_str(),
             static_cast<unsigned long long>(ds[1] > sum ? ds[1] - sum : 0), static_cast<unsigned long long>(dv),
             static_cast<unsigned long long>(dm));
@@ -9493,7 +9563,7 @@ void ei_left(const ListState& s, int why, bool counted) {
     if (say(kSayLeftAlone, 16))
         logf("d3d12 multiview: doubling: a stereo ExecuteIndirect left as the game made it (eyes only): %s",
              kEiLeftWhy[why]);
-    not_doubled(s, kEiLeftWhy[why], counted);
+    not_doubled(s, kBlockEi, kEiLeftWhy[why], counted, kBlockCauses + why);
 }
 
 // A buffer's state for our copy pass: from this list's barriers (an upload heap's GENERIC_READ always), else COMMON
@@ -11027,7 +11097,7 @@ int mask_bind(List* l, ListState& s, const MaskInfo& m, uint32_t slot) {
                 log_line(
                     "d3d12 multiview: screen masks: a draw with a heap we don't follow set: its focus views read the "
                     "eye masks (a stand-in table bound)");
-            if (!s.maskHeapGpu) return 0;
+            if (!s.maskHeapGpu) return s.maskOff = kMaskOffNoHeap, 0;
             s.maskHeapAt = UINT32_MAX;
             s.maskHeapStep = 0;
         }
@@ -11044,7 +11114,9 @@ int mask_bind(List* l, ListState& s, const MaskInfo& m, uint32_t slot) {
     const bool suspended = maskSuspend.load(std::memory_order_relaxed) == frames.load(std::memory_order_relaxed) + 1 ||
                            prof::phase_no_masks(s.profPhase);
     // (a heap other than the one the values were looked up in: its descriptors may name other textures)
-    const bool sameHeap = maskHeapGpuNow.load(std::memory_order_relaxed) == s.maskHeapGpu;
+    const UINT64 heapNow = maskHeapGpuNow.load(std::memory_order_relaxed);
+    const bool sameHeap = heapNow == s.maskHeapGpu;
+    s.maskOff = !ours ? kMaskOffNoTable : suspended ? kMaskOffSuspended : !heapNow ? kMaskOffNoSlot : kMaskOffOtherHeap;
     return ours && !suspended && sameHeap ? 2 : 1;
 }
 
@@ -16601,6 +16673,12 @@ void frame(const Geometry& g) {
                 std::lock_guard<std::mutex> lock(argRing.ring->ringLock);
                 ringBusy = argRing.ring->ring.busy(done);
             }
+            static uint64_t lastBy[kBlockCauses] = {};
+            std::string byCause;
+            for (int i = 0; i < kBlockCauses; ++i) {
+                const uint64_t d = delta(blockedBy[i], lastBy[i]);
+                if (d) byCause += (byCause.empty() ? "" : ", ") + std::to_string(d) + " " + kBlockNames[i];
+            }
             logf(
                 "d3d12 multiview: doubling %s: last second %llu draws + %llu ExecuteIndirect doubled (%llu B of "
                 "arguments copied, %llu barriers of ours; ring %u of %u blocks in flight); %llu blocker(s), %llu "
@@ -16608,7 +16686,7 @@ void frame(const Geometry& g) {
                 "targets not all rooms, %llu second draw off, %llu too many instances, ExecuteIndirect %llu signature "
                 "not seen, %llu no draw argument, %llu past our limits, %llu ring full, %llu no ring, %llu write "
                 "state; in all: twins refused %llu, pending %lld, twins whose per-instance step rates were doubled "
-                "%llu",
+                "%llu; blockers by cause: %s",
                 mode.sessionOff     ? "OFF for the session"
                 : doublingOn.load() ? "on"
                                     : "off",
@@ -16617,7 +16695,8 @@ void frame(const Geometry& g) {
                 u(left[static_cast<int>(DoubleVerdict::kSwitchOff)]),
                 u(left[static_cast<int>(DoubleVerdict::kTooManyInstances)]), u(ei[kEiNoSignature]), u(ei[kEiNotDraw]),
                 u(ei[kEiTooBig]), u(ei[kEiRingFull]), u(ei[kEiNoRing]), u(ei[kEiState]), u(count(kTwinsRefused)),
-                static_cast<long long>(stereoPending.load()), u(stepRatesDoubled.load()));
+                static_cast<long long>(stereoPending.load()), u(stepRatesDoubled.load()),
+                byCause.empty() ? "none" : byCause.c_str());
             // The argument copy's own GPU work: how many dispatches and barriers of ours the doubled ExecuteIndirects
             // cost (batched: one dispatch a run), and why runs ended.
             static uint64_t lastDispatches = 0, lastBatches = 0, lastCuts[kEiCuts] = {}, lastEis = 0;

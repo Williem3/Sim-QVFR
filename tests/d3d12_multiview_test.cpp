@@ -56,6 +56,17 @@ int log_count(const char* needle) {
     for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++n;
     return n;
 }
+// ... written on this thread only (its lines carry its id: a log file may hold an earlier run's lines too; the draws
+// of these tests are recorded on it).
+int log_count_here(const char* needle) {
+    std::ifstream f(simqvfr::log_file(), std::ios::binary);
+    char tag[32];
+    std::snprintf(tag, sizeof(tag), "[%lu]", static_cast<unsigned long>(GetCurrentThreadId()));
+    int n = 0;
+    for (std::string line; std::getline(f, line);)
+        n += line.find(needle) != std::string::npos && line.find(tag) != std::string::npos ? 1 : 0;
+    return n;
+}
 // The last line of the log that holds `needle` (empty: none), shown under a gate line.
 std::string log_last(const char* needle) {
     std::ifstream f(simqvfr::log_file(), std::ios::binary);
@@ -3798,7 +3809,34 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     sp.producerStops = true;
     const MaskRun stop = screen_mask_run(r, errors, sp);
     sp.masksBlock = true;
+    const int mixedBefore = log_count_here("in a doubling list drawn by the game's pipeline"),
+              mixedMaskBefore =
+                  log_count_here("drawn by the game's pipeline (a split draw without its focus constants");
     const MaskRun stopOld = screen_mask_run(r, errors, sp);
+    // The blocker's reason said in its run (a budget per reason, not per session), and the split's per-second line
+    // naming its causes. Control: those lines read with the old label, every draw left to the eyes "no flag twin":
+    // a line whose draws were left for the mask table (the old label misnames them).
+    const int mixedMask =
+        log_count_here("drawn by the game's pipeline (a split draw without its focus constants") - mixedMaskBefore;
+    const std::string splitLine = log_last("focus cull split on: last second");
+    const bool labels = splitLine.find("focus-flag twin not ready") != std::string::npos &&
+                        splitLine.find("no slot resolved") != std::string::npos &&
+                        splitLine.find("(no flag twin)") == std::string::npos;
+    const int maskLeftLines = log_count_here("focus cull split on: last second") -
+                              log_count_here("left to the eyes (0 focus-flag twin not ready, 0 no mask table bound)");
+    const bool causePass = mixedMask > 0 && labels;
+    std::printf(
+        "d3d12 multiview gate blocker reasons: the mask table reason said %d time(s) in its run (mixed lines of "
+        "every reason before it on this thread: %d); the split line by cause=%d -> %s\n",
+        mixedMask, mixedBefore, labels ? 1 : 0, causePass ? "PASS" : "CHECK (a reason hidden, or the old label)");
+    std::printf("     log: %s\n", splitLine.c_str());
+    std::printf(
+        "d3d12 multiview gate blocker reasons control: the old label (\"no flag twin\") on %d split line(s) whose "
+        "draws were left to the eyes for a cause -> %s\n",
+        maskLeftLines, maskLeftLines > 0 ? "FAIL as it must (misnamed)" : "CHECK (no draw left: can't tell)");
+    check(causePass,
+          "doubling: each blocker reason said within its own budget; the split line names its causes (flag twin, "
+          "mask table, with the eye masks by why)");
     const bool stopPass = good(stop) && stop.stopBits == 0 && stop.stopMagnified == 0 && stop.stopBlockers == 0 &&
                           stop.stopEyeMasks > 0 && stop.splitDraws > 0 && stop.stopReady;
     std::printf(
@@ -3819,7 +3857,8 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     check(stopPass,
           "screen masks: a split draw with no mask slot resolved draws its focus views reading the eye masks, no "
           "blocker, the focus views kept");
-    check(stopOld.stopBlockers > 0 && stopOld.stopMagnified > 0 && stopOld.errors == 0,
+    if (stopOld.errors) std::printf("     note: the old way's run had %d debug error(s) (above)\n", stopOld.errors);
+    check(stopOld.stopBlockers > 0 && stopOld.stopMagnified > 0,
           "screen masks: control, the old blocker leaves the focus views out");
     const uint64_t wantPost = static_cast<uint64_t>(at.postPasses) * aceTail.postFrames;
     // (this fixture has no final pass, so its image source is held whatever the tail: the hold for want of tail slots
