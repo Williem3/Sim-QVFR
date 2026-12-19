@@ -3609,7 +3609,10 @@ void new_list(List* l, ID3D12PipelineState* initial) {
     s.profPhase = prof::phase();  // (P2: no stereo draw doubled in this list, the all-or-none switch's off)
     s.doubling = doublingOn.load(std::memory_order_acquire) && !prof::phase_eyes_only(s.profPhase);
     s.split = s.doubling && focusCullMode.load(std::memory_order_relaxed) && !splitOff.load(std::memory_order_relaxed);
-    s.splitEyesTwin = s.split && mipTwins.load(std::memory_order_relaxed);
+    // (the eyes by the flag twin only while the player's periphery texture detail is on: else the game's pipeline,
+    // its own mask reads and positions, as before the texture-detail opt-in)
+    s.splitEyesTwin = s.split && mipTwins.load(std::memory_order_relaxed) &&
+                      periphery_mip_clamp(mipEyes.load(std::memory_order_relaxed)) > 0;
     s.recordGen = recordGenNext.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 // The list's run of batched ExecuteIndirects ends: the next doubled one opens a new run (its own dispatch, recorded
@@ -5666,6 +5669,25 @@ void first_doubled(const char* what, UINT instances) {
 // Focus screen masks with no slot of ours to read here (mask_bind 1: no slot resolved, masks suspended, a heap without
 // our table or another heap): the focus views drawn with flag 1 and no slot resolved, reading the eye masks. Only with
 // no table bound at all (0) is the draw a blocker.
+// (debug level) the first eye draw by a flag twin that reads mask slot 0: its flag-0 constants' row 7 (6.x the flag,
+// 7.z/w the resolved bits) and its remap rows, as the frame slot holds them now: an eye must read the game's masks.
+std::atomic<bool> eyesTwinMaskSaid{false};
+void eyes_twin_mask_rows(const ListState& s) {
+    if (!log_debug() || !s.maskInfo || !constantsMapped) return;
+    bool slot0 = false;
+    for (const dxil::MaskRead& m : s.maskInfo->reads) slot0 = slot0 || m.slot == 0;
+    if (!slot0 || eyesTwinMaskSaid.exchange(true)) return;
+    float r[kRows * 4];
+    std::memcpy(r, constantsMapped + (s.focusSlot * kViewsPerFrame + 0) * kCbvBytes, sizeof(r));
+    uint32_t bits[2];
+    std::memcpy(bits, r + 30, sizeof(bits));
+    logd(
+        "d3d12 multiview: periphery texture detail: the first eye draw by a flag twin reading mask slot 0 (pipeline "
+        "%p): flag-0 row 6 %g %g %g %g, row 7 %g %g bits %08x %08x; clip rows %g %g %g %g / %g %g %g %g; pixel map "
+        "rows %g %g %g %g %g %g / %g %g %g %g %g %g",
+        static_cast<void*>(s.gamePso), r[24], r[25], r[26], r[27], r[28], r[29], bits[0], bits[1], r[0], r[1], r[2],
+        r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[16], r[17], r[18], r[19], r[20], r[21]);
+}
 template <class Eyes, class Focus>
 bool split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {  // (false: the focus call not made)
     bool ok;
@@ -5674,6 +5696,7 @@ bool split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {  // (false:
         l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, false));
         eyes();
         mipEyeDraws.fetch_add(1, std::memory_order_relaxed);
+        if (!eyesTwinMaskSaid.load(std::memory_order_relaxed)) eyes_twin_mask_rows(s);
         l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, ok));
     } else {
         game_pipeline(l, s);

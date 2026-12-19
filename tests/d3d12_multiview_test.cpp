@@ -5480,6 +5480,34 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                     static_cast<unsigned long long>(offCalls),
                     offCalls == 0 && gameEyes.errors == 0 ? "FAIL as it must" : "CHECK (the twin drew eyes while off)");
                 check(offCalls == 0, "periphery mip control: without the opt-in the game's pipeline draws the eyes");
+                // The opt-in with the player's detail at 0 (the game's): the eyes by the game's pipeline, as before
+                // the opt-in (the flag twin's mask reads and position remap never run in the eyes for nothing).
+                // Control: the bias at 1, the eyes by the flag twin.
+                mv::set_periphery_mip_twins(true);
+                mv::set_periphery_mip(0.0f);
+                const mv::PeripheryMipCounts z0 = mv::periphery_mip_counts();
+                const Picture zeroBias = picture(2, 0, plain, "split: the opt-in, the bias 0");
+                const uint64_t zeroCalls = mv::periphery_mip_counts().eyeDraws - z0.eyeDraws;
+                mv::set_periphery_mip(1.0f);
+                const mv::PeripheryMipCounts z1 = mv::periphery_mip_counts();
+                const Picture oneBias = picture(2, 0, plain, "split: the opt-in, the bias 1");
+                const uint64_t oneCalls = mv::periphery_mip_counts().eyeDraws - z1.eyeDraws;
+                mv::set_periphery_mip_twins(false);
+                mv::set_periphery_mip(0.0f);
+                const int zd0 = differ(doubledRoute.s0, zeroBias.s0), zd1 = differ(doubledRoute.s1, zeroBias.s1);
+                const bool zeroOk = zeroCalls == 0 && zd0 == 0 && zd1 == 0 && zeroBias.errors == 0;
+                std::printf(
+                    "d3d12 multiview gate periphery-mip bias 0: the opt-in on, eyes by the flag twin calls=%llu; slice "
+                    "0 differs %d, slice 1 differs %d -> %s\n",
+                    static_cast<unsigned long long>(zeroCalls), zd0, zd1,
+                    zeroOk ? "PASS" : "CHECK (the flag twin drew the eyes with no bias)");
+                std::printf(
+                    "d3d12 multiview gate periphery-mip bias 0 control: the bias 1, eyes by the flag twin calls=%llu "
+                    "-> %s\n",
+                    static_cast<unsigned long long>(oneCalls),
+                    oneCalls > 0 && oneBias.errors == 0 ? "FAIL as it must" : "CHECK (no eye drawn by the twin)");
+                check(zeroOk && oneCalls > 0,
+                      "periphery mip: the eyes of a split list by the game's pipeline unless the bias isn't 0");
             }
             // Stage 3: the split's focus ExecuteIndirects from our culled commands, the visible instances' vertex buffer
             // moved to ours. C (outside both focus boxes) is culled for them and never shows there: both slices as the
