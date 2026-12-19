@@ -49,6 +49,7 @@ void focus_oit_record(List* gameList, const Stream& s) {
     std::vector<std::pair<UINT64, UINT64>> tables;
     std::vector<ID3D12Resource*> reads;  // our twins the composite reads (render targets otherwise)
     UINT fw = 0, fh = 0;
+    focus.oitDrawn.fetch_add(1, std::memory_order_relaxed);
     AcquireSRWLockExclusive(&focus.lock);
     static int missLogged = 0;
     if (focus.gameHeap && focus.slotFirst && !focus.tilesBroken && focus_prepare(s)) {
@@ -90,6 +91,13 @@ void focus_oit_record(List* gameList, const Stream& s) {
         else if (static int epoch = 0; focus.twins.size() > 8 && miss_allowed(epoch, missLogged, 3)) {  // not before the scene's twins exist
             logd("replay focus: OIT composite: not replayed (%s)", why.empty() ? "no target" : why.c_str());
         }
+        if (!r) {
+            focus.oitMissWhy = !ok ? why : !fw ? "no target" : "no free replay list";
+            focus.oitMissed.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        focus.oitMissWhy = "the focus views not ready";
+        focus.oitMissed.fetch_add(1, std::memory_order_relaxed);
     }
     ReleaseSRWLockExclusive(&focus.lock);
     if (!r)
@@ -114,10 +122,13 @@ void focus_oit_record(List* gameList, const Stream& s) {
     l->Close();
     inReplay = false;
     AcquireSRWLockExclusive(&focus.lock);
-    if (draws < 0)
+    if (draws < 0) {
         r->busy = false;
-    else
+        focus.oitMissWhy = "its replay failed";
+        focus.oitMissed.fetch_add(1, std::memory_order_relaxed);
+    } else {
         add_pending(gameList, r);
+    }
     ReleaseSRWLockExclusive(&focus.lock);
     if (draws >= 0)
         focus.oitReplays.fetch_add(1, std::memory_order_relaxed);

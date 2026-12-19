@@ -4211,6 +4211,15 @@ void replay_probe_frame_end() {
                  static_cast<unsigned long long>(focus.srvRefused.exchange(0)), known3d,
                  static_cast<unsigned long long>(focus.views3dEvicted.exchange(0)));
         }
+        const uint64_t oitDrawn = focus.oitDrawn.exchange(0);
+        if (const uint64_t missed = focus.oitMissed.exchange(0)) {
+            AcquireSRWLockShared(&focus.lock);
+            const std::string why = focus.oitMissWhy;
+            ReleaseSRWLockShared(&focus.lock);
+            logf("replay focus: OIT composites this window: ACE drew %llu, replayed %llu, not replayed %llu (last: %s)",
+                 static_cast<unsigned long long>(oitDrawn), static_cast<unsigned long long>(s.oitReplays),
+                 static_cast<unsigned long long>(missed), why.c_str());
+        }
         if (recordTiming.on) {
             RecordTiming& t = recordTiming;
             const double lists = static_cast<double>(std::max<uint64_t>(1, t.lists.load()));

@@ -878,6 +878,38 @@ size_t view_records_off_heap() {
     return focus.srvOffNumber.size();
 }
 
+// ACE writes some views into its shader-visible heap while loading, before its first tile pass tells us where the heap
+// is: the OIT composite's tables among them, written once. Recorded then as off the heap, they were the oldest in the
+// eviction order and went once the off-heap cap filled, and the composite (the cars' spray) was gone from the focus area.
+size_t adopt_heap_records() {
+    size_t n = 0;
+    for (auto it = focus.srvOffNumber.begin(); it != focus.srvOffNumber.end();)
+        if (in_game_heap(it->first)) {
+            it = focus.srvOffNumber.erase(it);  // its srvOffOrder entry goes stale: eviction skips it
+            ++n;
+        } else {
+            ++it;
+        }
+    // A resource whose newest record was one of those: its newest record still off the heap is kept from eviction
+    // instead, as if the heap had been known when they were made.
+    std::unordered_map<ID3D12Resource*, std::pair<uint64_t, SIZE_T>> unprotected;  // (record number, handle)
+    for (auto it = focus.srvNewest.begin(); it != focus.srvNewest.end();)
+        if (in_game_heap(it->second)) {
+            unprotected.emplace(it->first, std::pair<uint64_t, SIZE_T>{0, 0});
+            it = focus.srvNewest.erase(it);
+        } else {
+            ++it;
+        }
+    for (const auto& [handle, number] : focus.srvOffNumber)
+        if (const auto rec = focus.srvInfo.find(handle); rec != focus.srvInfo.end())
+            if (const auto u = unprotected.find(rec->second.first.Get());
+                u != unprotected.end() && number > u->second.first)
+                u->second = {number, handle};
+    for (const auto& [resource, newest] : unprotected)
+        if (newest.second) focus.srvNewest[resource] = newest.second;
+    return n;
+}
+
 bool put_view_record(SIZE_T handle, const std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>& info) {
     const bool inHeap = in_game_heap(handle);
     if (!inHeap) {

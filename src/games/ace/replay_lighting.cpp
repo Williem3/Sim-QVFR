@@ -171,6 +171,11 @@ const Twin* focus_tiles_prepare(const Stream::TileDispatch& frustums) {
         focus.heapCpuLo.store(0, std::memory_order_relaxed);
         focus.heapCpuHi.store(cpu + SIZE_T{focus.heapSize} * focus.increment, std::memory_order_relaxed);
         focus.heapCpuLo.store(cpu, std::memory_order_relaxed);
+        if (const size_t adopted = adopt_heap_records())
+            logf(
+                "replay focus: %zu of our view records were made in the game's shader-visible heap before we knew it "
+                "(the OIT composite's tables among them): kept there now, no longer evicted as off-heap ones",
+                adopted);
         focus.baseIndex = static_cast<UINT>((focus.bindlessBase.ptr - focus.gameHeap->GetGPUDescriptorHandleForHeapStart().ptr) /
                                             focus.increment);
         focus.slotFirst = focus.baseIndex + kBindlessRange - kTileSlots;

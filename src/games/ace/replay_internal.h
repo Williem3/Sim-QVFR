@@ -490,6 +490,10 @@ struct Focus {
     std::atomic<uint64_t> srvMadeInHeap{0}, srvEvicted{0};
     std::atomic<uint64_t> views3dEvicted{0};  // per window: 3D textures let go of to make room (views3d full)
     std::atomic<uint64_t> monoReplays{0}, oitReplays{0};
+    // per window: OIT composites ACE drew, those not replayed, and (under the lock) why the last of those wasn't. Logged
+    // always when some weren't: the per-miss line is debug-only and capped, and a lost composite took the cars' spray.
+    std::atomic<uint64_t> oitDrawn{0}, oitMissed{0};
+    std::string oitMissWhy;
     // per frame (logged at sample frames): per-eye lists taken by eye, replayed by eye, unfit, broken (draws < 0)
     std::atomic<uint32_t> monoTaken[2]{}, monoDone[2]{}, monoUnfit{0}, monoBroken{0}, monoOit{0}, monoMixed{0}, monoInStereo[2]{},
         monoNoConst{0}, monoNoTarget{0};
@@ -936,6 +940,9 @@ void forget_view_records(SIZE_T dest, UINT count);
 // refused (full).
 bool put_view_record(SIZE_T handle, const std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>& info);
 size_t view_records_off_heap();
+// Under focus.lock, once the game's shader-visible heap is known: records already in it leave the off-heap eviction
+// order (ACE makes the OIT composite's views there while loading, before its first tile pass). Returns how many.
+size_t adopt_heap_records();
 // Under focus.lock: the OIT composite's input without a twin: its target views watched ("OIT target list").
 void watch_oit_target(ID3D12Resource* r);
 // Under focus.lock: twins of a game target the OIT composite reads, from a target view of it seen (false: none / failed).
