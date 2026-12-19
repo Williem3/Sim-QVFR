@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace simqvfr::games {
 
@@ -244,6 +245,9 @@ struct ModGame {
     // openvr_api.dll under the game's folder (also GameInfo::openComposite, so the launch treats it as ACC's), and what
     // goes there: OpenComposite (`openvrProvide` empty) or the mod's own file (its full path). Empty dll: none.
     std::wstring openvrDll, openvrProvide;
+    // "accept": [{ "contains": "<text>" }]: files the mod accepts there in place of its own (a text each has, ASCII,
+    // 8 to 64 characters; up to 4): the launch check counts them as ready; the Fix and the mod's removal leave them.
+    std::vector<std::string> openvrAccept;
 };
 // The mod that adds `game`; null for one of Sim-QVFR's own.
 const ModGame* mod_game(const GameInfo* game);

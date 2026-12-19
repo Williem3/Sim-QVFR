@@ -217,6 +217,15 @@ int SIM_QVFR_TEST_MAIN() {
             checks = preflight_checks(in);
             vr = find(checks, "openvr");
             check(vr && vr->tone == CheckTone::Ok, "preflight: the mod's own file in place: all clear");
+            in.openvr.found = OpenVrDll::Accepted;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            const bool acceptedProvides = vr && vr->tone == CheckTone::Ok && vr->fix == CheckFix::None;
+            in.openvr.modProvides = false;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(acceptedProvides && vr && vr->tone == CheckTone::Ok && vr->fix == CheckFix::None,
+                  "preflight: a file the mod accepts: all clear, no Fix (its own file or OpenComposite wanted)");
             in.openvr = {};
         }
         // openvr_dll.h on files: what is there, the Fix, and the mod's removal.
@@ -267,6 +276,32 @@ int SIM_QVFR_TEST_MAIN() {
             check(!restore_openvr_dll(dll, {}, restored).empty() && !restored && read_text(dll) == "MZ...someone else's proxy" &&
                       fs::exists(backup),
                   "openvr_dll: removal leaves someone else's file, and SteamVR's beside it");
+            // The mod's "accept": a standalone release's proxy that loads OpenComposite (so names it), by its text.
+            const auto utf16 = [](std::string_view text) {
+                std::string w;
+                for (char c : text)
+                    w += std::string{c, '\0'};
+                return w;
+            };
+            const std::vector<std::string> accept = {"ams2_qvfr_proxy_mode"};
+            const std::string proxy = "MZ...OpenComposite...ams2_qvfr_proxy_mode...";
+            const std::string proxyWide = "MZ..." + utf16("OpenComposite") + "..." + utf16("ams2_qvfr_proxy_mode");
+            write_file(dll, proxy);
+            write_file((vr / "proxy-wide.dll").wstring(), proxyWide);
+            check(classify_openvr_dll(dll, mods, accept) == OpenVrDll::Accepted &&
+                      classify_openvr_dll((vr / "proxy-wide.dll").wstring(), mods, accept) == OpenVrDll::Accepted &&
+                      classify_openvr_dll(dll, mods) == OpenVrDll::OpenComposite &&
+                      classify_openvr_dll(mods, mods, {"MZ...OpenComposite"}) == OpenVrDll::Expected &&
+                      openvr_dll_ready(OpenVrDll::Accepted, true) && openvr_dll_ready(OpenVrDll::Accepted, false),
+                  "openvr_dll: an accepted file (ASCII or UTF-16) before OpenComposite's name, after the mod's own");
+            check(!install_openvr_dll(dll, mods, mods, accept).empty() && read_text(dll) == proxy &&
+                      read_text(backup) == valve,
+                  "openvr_dll: a file the mod accepts is never installed over");
+            check(restore_openvr_dll(dll, mods, restored, accept).empty() && !restored && read_text(dll) == proxy &&
+                      read_text(backup) == valve,
+                  "openvr_dll: removal leaves a file the mod accepts, SteamVR's beside it");
+            check(restore_openvr_dll(dll, mods, restored).empty() && restored && read_text(dll) == valve,
+                  "openvr_dll: without accept the proxy counts as OpenComposite: SteamVR's put back (as before)");
             std::error_code e;
             fs::remove_all(vr, e);
         }

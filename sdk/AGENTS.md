@@ -1223,6 +1223,21 @@ is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named i
 can't take a list of layers: Sim-QVFR chains the ones below it). A DLL you ship counts for the online rule like any other in your folder
 (section 9: signed with your certificate).
 
+`accept` (optional, in `openvr`) names files you accept there in place of what `provide` names, for a game whose
+standalone release of your mod puts its own proxy `openvr_api.dll` there (one that, started by the launcher, passes
+through to OpenComposite):
+
+```json
+"openvr": { "dll": "x64\\openvr_api.dll", "provide": "openvr_api.dll",
+            "accept": [{ "contains": "ams2_qvfr_proxy_mode" }] }
+```
+
+Each entry is a text the file has (ASCII, 8 to 64 characters, found as ASCII or as UTF-16; up to 4 entries): pick one
+only those files have, such as an export name of your proxy. Such a file is checked before OpenComposite's name (a
+proxy that loads OpenComposite may name it): the launch check says it is one your mod accepts and offers no Fix, the
+Fix never copies over it, and removing your mod leaves it, SteamVR's backup beside it. Without `accept`, a proxy that
+names OpenComposite counts as another OpenComposite build: the check warns, and its Fix replaces the proxy.
+
 **`antiCheat`** lists up to 4 of the game's anti-cheat process names (`"EasyAntiCheat_EOS.exe"`): while one runs,
 Sim-QVFR stays off in that launch and only logs, unless the game was started through its anti-cheat.
 **`antiCheatStart`** (with `antiCheat`) names the anti-cheat's bootstrapper beside the exe

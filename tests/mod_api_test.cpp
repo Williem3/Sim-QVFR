@@ -1605,7 +1605,10 @@ void mod_adds_a_game() {
         {"id":"evil","exe":"..\\x.exe"},
         {"id":"eac","exe":"EasyAntiCheat_EOS.exe"},
         {"id":"selfstart","exe":"Self.exe","antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"self.EXE","launchExe":"SELF.exe",
-         "openvr":{"dll":"bin\\openvr_api.dll","provide":"openvr_api.dll"}},
+         "openvr":{"dll":"bin\\openvr_api.dll","provide":"openvr_api.dll","accept":[{"contains":"self_proxy_mode"},
+                   {"contains":"short"},"self_proxy_text",{"contains":"tab\there_text"},{"sha256":"00"},
+                   {"contains":"second_one"},
+                   {"contains":"third_one"},{"contains":"fourth_one"},{"contains":"fifth_one"}]}},
         {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab","features":{"upscaler":true},
          "openvr":{"dll":"..\\openvr_api.dll","provide":"..\\x.dll"},"accent":"green","icon":"..\\x.png",
          "antiCheatStart":"start_protected_game.exe"}]})";
@@ -1663,6 +1666,9 @@ void mod_adds_a_game() {
     const games::ModGame* sm = games::mod_game(self);
     check(sm && sm->openvrDll == L"bin\\openvr_api.dll" && sm->openvrProvide == folder + L"\\openvr_api.dll",
           "openvr: the mod's own file to go there, in its folder");
+    const std::vector<std::string> accepted = {"self_proxy_mode", "second_one", "third_one", "fourth_one"};
+    check(sm && sm->openvrAccept == accepted && m && m->openvrAccept.empty(),
+          "openvr: accept's texts (8 to 64 printable characters, up to 4); a short, non-object or other entry dropped");
     check(farm && !farm->openComposite && fm && fm->openvrDll.empty(), "openvr: a path out of the folders is dropped");
 
     DeleteFileW((folder + L"\\mod.json").c_str());

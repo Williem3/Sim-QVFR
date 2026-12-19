@@ -61,12 +61,16 @@ bool known_valve_openvr(unsigned long long size, const std::string& sha256) {
     return false;
 }
 
-OpenVrDll classify_openvr_dll(const std::wstring& path, const std::wstring& expected) {
+OpenVrDll classify_openvr_dll(const std::wstring& path, const std::wstring& expected,
+                              const std::vector<std::string>& accept) {
     std::string bytes;
     if (path.empty() || !read_file(path, bytes, 0))  // a DLL: no text-file cap
         return OpenVrDll::Missing;
     if (same_bytes(bytes, expected))
         return OpenVrDll::Expected;
+    for (const std::string& text : accept)
+        if (!text.empty() && names(bytes, text))
+            return OpenVrDll::Accepted;
     if (names(bytes, "OpenComposite"))
         return OpenVrDll::OpenComposite;
     if (names(bytes, "Valve"))
@@ -76,14 +80,17 @@ OpenVrDll classify_openvr_dll(const std::wstring& path, const std::wstring& expe
     return OpenVrDll::Other;
 }
 
-std::wstring install_openvr_dll(const std::wstring& path, const std::wstring& source, const std::wstring& expected) {
+std::wstring install_openvr_dll(const std::wstring& path, const std::wstring& source, const std::wstring& expected,
+                                const std::vector<std::string>& accept) {
     if (path.empty() || source.empty() || expected.empty())
         return L"no file of the mod's to put in place";
     if (classify_openvr_dll(source, expected) != OpenVrDll::Expected)
         return source + L" isn't the mod's own openvr_api.dll";
-    const OpenVrDll there = classify_openvr_dll(path, expected);
+    const OpenVrDll there = classify_openvr_dll(path, expected, accept);
     if (there == OpenVrDll::Other)
         return path + L" is neither SteamVR's, OpenComposite's nor the mod's: it is left as it is";
+    if (there == OpenVrDll::Accepted)
+        return path + L" is a file the mod accepts in place of its own: it is left as it is";
     if (there == OpenVrDll::Expected)
         return {};  // already in place
     std::error_code ec;
@@ -104,13 +111,16 @@ std::wstring install_openvr_dll(const std::wstring& path, const std::wstring& so
     return {};
 }
 
-std::wstring restore_openvr_dll(const std::wstring& path, const std::wstring& expected, bool& restored) {
+std::wstring restore_openvr_dll(const std::wstring& path, const std::wstring& expected, bool& restored,
+                                const std::vector<std::string>& accept) {
     restored = false;
     if (path.empty() || !exists(backup_of(path)))
         return {};  // nothing of SteamVR's kept: nothing to put back
-    const OpenVrDll there = classify_openvr_dll(path, expected);
+    const OpenVrDll there = classify_openvr_dll(path, expected, accept);
     if (there == OpenVrDll::Valve)
         return {};  // SteamVR's is there again already (Steam verified the game's files)
+    if (there == OpenVrDll::Accepted)
+        return {};  // put there after the mod's own (a standalone release's proxy, say): it stays, the backup beside it
     if (there == OpenVrDll::Other)
         return path + L" was changed since (it isn't OpenComposite's or the mod's): it is left, SteamVR's beside it as " +
                backup_of(path);
