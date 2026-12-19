@@ -3542,6 +3542,8 @@ struct ListState {
     std::unique_ptr<uint32_t[]> consts;  // 64 x 64 (made at the first constants)
     // Each resource's state as this list's barriers left it ((resource, subresource), UINT_MAX: all of it).
     std::map<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES> states;
+    // ... and the subresources in a split barrier begun and not ended (no known state: record_transition)
+    std::set<std::pair<ID3D12Resource*, UINT>> splitOpen;
     // F1b stage 3: the last analysed pass's non-room reads and room output (a pending hand-back's trigger).
     ID3D12Resource* handReads[4] = {};
     ID3D12Resource* handOut = nullptr;
@@ -6554,6 +6556,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
     // mip: slice 1 follows slice 0's states. ALL_SUBRESOURCES covers both already.
     D3D12_RESOURCE_BARRIER local[16];
     std::vector<D3D12_RESOURCE_BARRIER> more;
+    std::vector<std::pair<UINT, UINT>> mirrored;  // (the game's barrier, the slice-1 subresource it was mirrored to)
     UINT extra = 0;
     for (UINT i = 0; i < n; ++i) {
         const D3D12_RESOURCE_BARRIER& x = b[i];
@@ -6565,6 +6568,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
         D3D12_RESOURCE_BARRIER m = x;
         m.Transition.Subresource = subresource(x.Transition.Subresource, 1, 0, room.mips, 2);
         if (!safe_barriers(kSiteMirror, &m, 1)) continue;
+        if (mirrored.size() < 256) mirrored.emplace_back(i, m.Transition.Subresource);
         if (extra < 16)
             local[extra] = m;
         else
@@ -6608,9 +6612,11 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
             const D3D12_RESOURCE_BARRIER& x = b[i];
             if (x.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !x.Transition.pResource) continue;
             ID3D12Resource* r = x.Transition.pResource;
-            if (x.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
-                s.states.erase(s.states.lower_bound({r, 0}), s.states.upper_bound({r, UINT_MAX}));
-            s.states[{r, x.Transition.Subresource}] = x.Transition.StateAfter;
+            UINT mirror = UINT_MAX;  // (its slice-1 twin booked as well: a slice-1 lookup is exact)
+            for (const auto& [at, sub] : mirrored)
+                if (at == i) mirror = sub;
+            record_transition(s.states, s.splitOpen, r, x.Transition.Subresource, x.Transition.StateAfter, x.Flags,
+                              mirror);
         }
         recBarriers.fetch_add(n, std::memory_order_relaxed);
         recBarrierTicks.fetch_add(static_cast<uint64_t>(ticks() - t0), std::memory_order_relaxed);
@@ -10255,9 +10261,12 @@ bool aa_note_copy(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, const
 
 // A state this list's barriers left a subresource in (UINT_MAX: all of it): false when they never named it.
 bool state_in_list(const ListState& s, ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out) {
-    if (const auto it = s.states.find({r, sub}); it != s.states.end()) return out = it->second, true;
-    if (const auto it = s.states.find({r, UINT_MAX}); it != s.states.end()) return out = it->second, true;
-    return false;
+    return list_state(s.states, s.splitOpen, r, sub, out) == ListStateIs::kKnown;
+}
+// A split barrier begun on it in this list and not ended: no state of it is known (our work refuses).
+bool state_in_flight(const ListState& s, ID3D12Resource* r, UINT sub) {
+    D3D12_RESOURCE_STATES unused{};
+    return list_state(s.states, s.splitOpen, r, sub, unused) == ListStateIs::kInFlight;
 }
 
 // ---- instance doubling: command signatures, and the argument copy before a doubled ExecuteIndirect ----
@@ -12042,6 +12051,13 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
                      const Room& dr, const std::shared_ptr<HeapRec>& heap, const char*& why) {
     Geometry g;
     if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return why = "its list isn't a direct one", false;
+    // (no barrier, dispatch or copy of ours inside a render pass; nor on a texture the draw has bound as a target)
+    if (s.renderPass) return why = "inside a render pass", false;
+    if (s.dsRoomResource == msDepth || s.dsRoomResource == r)
+        return why = "the multisampled depth or the room bound as the draw's depth target", false;
+    for (uint32_t i = 0; i < s.targetRoomsN; ++i)
+        if (s.targetRooms[i] == r || s.targetRooms[i] == msDepth)
+            return why = "the room bound as one of the draw's render targets", false;
     if (!geometry_now(g) || !g.focusW || !g.focusH) return why = "no focus geometry yet", false;
     if (!heap || !heap->tail) return why = "its table's heap has no tail of ours", false;
     if (!msaa_setup()) return why = "our depth copy's pipeline isn't there", false;
@@ -12057,6 +12073,7 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
     const UINT msSub = subresource(0, 1, 0, dr.mips, 2), toSub = subresource(0, 1, 0, info.mips, 2);
     // Each subresource's state, exact (this list's barriers, or carried exactly from the list that closed last).
     const auto exact = [&](ID3D12Resource* res, UINT sub, D3D12_RESOURCE_STATES& st) -> const char* {
+        if (state_in_flight(s, res, sub)) return "a split barrier on it begun and not ended in this list";
         if (state_in_list(s, res, sub, st)) return nullptr;
         const char* carried = nullptr;
         if (!closed_state_exact(res, sub, l, st, carried)) return "its state isn't known in this list";
@@ -14092,6 +14109,39 @@ bool msaa_ours(const D3D12_RESOURCE_DESC& gd, const char*& why) {
         static_cast<unsigned long long>(gd.Width), gd.Height, static_cast<int>(gd.Format));
     return true;
 }
+// A UAV of the game's in the resolve's tables other than its output (ACE's 1x1 exposure texture, also read as an SRV):
+// a 1x1 texture of ours of its format stands in, made in the UAV state and never moved, so our focus dispatches never
+// write the game's. One per format, kept for the session. False with why: not a 2D texture's UAV, or no typed format.
+std::mutex scratchLock;
+std::map<DXGI_FORMAT, ComPtr<ID3D12Resource>> scratchUavs;  // (scratchLock)
+bool msaa_scratch_uav(const ViewRec& rec, ID3D12Resource*& out, D3D12_UNORDERED_ACCESS_VIEW_DESC& v, const char*& why) {
+    if (!rec.hasDesc || rec.uav.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D || rec.counter)
+        return why = "a UAV of the game's besides its output that isn't a 2D texture's (no stand-in of ours)", false;
+    const DXGI_FORMAT f = rec.uav.Format != DXGI_FORMAT_UNKNOWN ? rec.uav.Format : real_desc(rec.resource).Format;
+    if (f == DXGI_FORMAT_UNKNOWN || is_typeless(f))
+        return why = "a UAV of the game's besides its output with no typed format (no stand-in of ours)", false;
+    std::lock_guard<std::mutex> lock(scratchLock);
+    ComPtr<ID3D12Resource>& t = scratchUavs[f];
+    if (!t) {
+        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC d{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,        0, 1, 1, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        Own own;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                   nullptr, IID_PPV_ARGS(&t))))
+            return why = "our scratch UAV texture refused (CreateCommittedResource)", false;
+        logf(
+            "d3d12 multiview: post: msaa: a UAV of the game's resolve besides its output (%p, fmt %d) written by our "
+            "focus dispatches into a 1x1 texture of ours, never the game's",
+            static_cast<void*>(rec.resource), static_cast<int>(f));
+    }
+    out = t.Get();
+    v = D3D12_UNORDERED_ACCESS_VIEW_DESC{};
+    v.Format = f;
+    v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    return true;
+}
 void msaa_again(List* l, ListState& s) {
     if (opts.msaaFocus < 2 || !(opts.stages & kStagePost) || opts.postChain || opts.debugImage || !is_active() ||
         !device || !s.gamePso || !s.computeRoot)
@@ -14113,6 +14163,7 @@ void msaa_again(List* l, ListState& s) {
     };
     Geometry g;
     if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return refuse("on a list that isn't a direct one");
+    if (s.renderPass) return refuse("inside a render pass");
     if (!geometry_now(g) || !g.focusW || !g.focusH) return refuse("no focus geometry yet");
     if (!msaa_setup()) return refuse("our pipelines aren't there");
     const std::shared_ptr<const RootShape> shape = shape_of(s.computeRoot);
@@ -14192,6 +14243,8 @@ void msaa_again(List* l, ListState& s) {
     for (const auto& [res, info] : {std::pair<ID3D12Resource*, Room>{rec[0].resource, ms}, {depthRoom, dr}}) {
         const UINT sub = subresource(0, 1, 0, info.mips, 2);
         D3D12_RESOURCE_STATES st{};
+        if (state_in_flight(s, res, sub))
+            return refuse("a multisampled room's slice 1 in a split barrier begun and not ended in this list");
         if (!state_in_list(s, res, sub, st)) {
             // (no barrier of this list: the state the list closed last left, when that is exact for this list)
             const char* carried = nullptr;
@@ -14307,9 +14360,20 @@ void msaa_again(List* l, ListState& s) {
                 if (!safe_uav(kSiteRemake, out.Get(), &v)) return refuse("safe validation refused our output's UAV");
                 uavOriginal(device.Get(), out.Get(), nullptr, &v, dst);
             } else {
+                if (base + k >= heap->count) return refuse("a table runs past its heap");
                 ViewRec other;
                 const uint32_t id = heap->ids[base + k].load(std::memory_order_relaxed);
                 const char* why = nullptr;
+                // (a UAV of the game's other than the output, its 1x1 exposure among them: ours stands in, so our
+                // focus dispatch never writes the game's)
+                if (rec_of(id, other) && other.kind == 2) {
+                    ID3D12Resource* scratch = nullptr;
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
+                    if (!msaa_scratch_uav(other, scratch, v, why)) return refuse(why);
+                    if (!safe_uav(kSiteRemake, scratch, &v)) return refuse("safe validation refused our scratch UAV");
+                    uavOriginal(device.Get(), scratch, nullptr, &v, dst);
+                    continue;
+                }
                 if (!rec_of(id, other) ||
                     !remake_descriptor(other, id, *heap, base + k, cpu(first[j] + k), nullptr, nullptr, why))
                     return refuse(why ? why : "a binding's view wasn't seen made");
@@ -15833,18 +15897,15 @@ void forget_closed(ID3D12Resource* r) {
     forget_stage(r);
 }
 void note_closed(List* l, const ListState& s) {
-    if (s.states.empty()) return;
+    if (s.states.empty() && s.splitOpen.empty()) return;
     std::vector<std::pair<std::pair<ID3D12Resource*, UINT>, D3D12_RESOURCE_STATES>> rooms1;
     for (const auto& e : s.states)
         if (room_of(e.first.first)) rooms1.push_back(e);
-    if (rooms1.empty()) return;
+    if (rooms1.empty() && s.splitOpen.empty()) return;
     AcquireSRWLockExclusive(&closedLock);
-    for (const auto& [key, state] : rooms1) {
-        if (key.second == UINT_MAX)
-            closedStates.erase(closedStates.lower_bound({key.first, 0}),
-                               closedStates.upper_bound({key.first, UINT_MAX}));
-        closedStates[key] = {state, l, false, nullptr};
-    }
+    // (all-subresources states first, then the per-subresource ones after them; a split barrier left open: dropped)
+    closed_apply(closedStates, rooms1, s.splitOpen,
+                 [&](D3D12_RESOURCE_STATES st) { return ClosedState{st, l, false, nullptr}; });
     ReleaseSRWLockExclusive(&closedLock);
 }
 // ExecuteCommandLists of the game's (before it runs): each list's closed states submitted, on `q`; the queue each list
@@ -15906,6 +15967,7 @@ void note_submitted_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const
             continue;
         }
         book.apply(st[i]->states);
+        for (const auto& open : st[i]->splitOpen) book.forget(open.first);  // (a split barrier left open: unknown)
         const void* prev = nullptr;
         for (const auto& e : st[i]->states)
             if (e.first.first != prev) roomLastQueue[prev = e.first.first] = q;

@@ -19,6 +19,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1372,6 +1373,76 @@ void post_logic_checks() {
             "d3d12 multiview gate msaa resolve tables control: the rule before on the split layout, found=%d -> %s\n",
             oldOne(split) ? 1 : 0, oldOne(split) ? "CHECK" : "FAIL as it must");
         check(ok && oldOne(one) && !oldOne(split), "msaa (b): the resolve's bindings found across tables");
+    }
+    // Slice 1's state for our work on a room (the MSAA depth fill, MSAA (b)): the game moves the whole room (all
+    // subresources -> NON_PIXEL_SHADER_RESOURCE), then its subresource 0 (mip 0) -> UNORDERED_ACCESS, which the core
+    // mirrors to slice 1's mip 0 (subresource 12 of a 12-mip room). Slice 1's state is UNORDERED_ACCESS in the list
+    // and in the closed book; a split barrier begun on it leaves it unknown until it ends. Control: the bookkeeping
+    // before (only the game's own index booked, the closed book's all-subresources entry applied last) said
+    // NON_PIXEL_SHADER_RESOURCE both ways: a guessed state.
+    {
+        using Key = std::pair<ID3D12Resource*, UINT>;
+        auto* r = reinterpret_cast<ID3D12Resource*>(0x1000);
+        const UINT mirror = mv::subresource(0, 1, 0, 12, 2);
+        std::map<Key, D3D12_RESOURCE_STATES> states, oldStates;
+        std::set<Key> open, noOpen;
+        mv::record_transition(states, open, r, UINT_MAX, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                              D3D12_RESOURCE_BARRIER_FLAG_NONE);
+        mv::record_transition(states, open, r, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                              D3D12_RESOURCE_BARRIER_FLAG_NONE, mirror);
+        // (the rule before: the game's index only)
+        oldStates.erase(oldStates.lower_bound({r, 0}), oldStates.upper_bound({r, UINT_MAX}));
+        oldStates[{r, UINT_MAX}] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        oldStates[{r, 0}] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        D3D12_RESOURCE_STATES inList{}, oldInList{};
+        const bool known = mv::list_state(states, open, r, mirror, inList) == mv::ListStateIs::kKnown;
+        mv::list_state(oldStates, noOpen, r, mirror, oldInList);
+        // The closed book: ours (all-subresources first), and the rule before (in key order: the all-subresources key
+        // last, erasing the per-subresource ones before it).
+        std::map<Key, D3D12_RESOURCE_STATES> closed, oldClosed;
+        mv::closed_apply(closed, states, open, [](D3D12_RESOURCE_STATES st) { return st; });
+        for (const auto& [key, st] : states) {
+            if (key.second == UINT_MAX)
+                oldClosed.erase(oldClosed.lower_bound({key.first, 0}), oldClosed.upper_bound({key.first, UINT_MAX}));
+            oldClosed[key] = st;
+        }
+        const auto closedGet = [&](const std::map<Key, D3D12_RESOURCE_STATES>& c) {
+            if (const auto it = c.find({r, mirror}); it != c.end()) return it->second;
+            return c.at({r, UINT_MAX});
+        };
+        const D3D12_RESOURCE_STATES closedNow = closedGet(closed), closedOld = closedGet(oldClosed);
+        // A split barrier: begun (unknown, and dropped from the closed book), then ended (known again).
+        std::map<Key, D3D12_RESOURCE_STATES> splitStates = states;
+        std::set<Key> splitOpen;
+        mv::record_transition(splitStates, splitOpen, r, 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                              D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, mirror);
+        D3D12_RESOURCE_STATES mid{};
+        const bool splitInFlight =
+            mv::list_state(splitStates, splitOpen, r, mirror, mid) == mv::ListStateIs::kInFlight &&
+            mv::list_state(splitStates, splitOpen, r, UINT_MAX, mid) == mv::ListStateIs::kInFlight;
+        std::map<Key, D3D12_RESOURCE_STATES> splitClosed;
+        mv::closed_apply(splitClosed, splitStates, splitOpen, [](D3D12_RESOURCE_STATES st) { return st; });
+        const bool dropped = splitClosed.empty();
+        mv::record_transition(splitStates, splitOpen, r, 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                              D3D12_RESOURCE_BARRIER_FLAG_END_ONLY, mirror);
+        D3D12_RESOURCE_STATES after{};
+        const bool ended = mv::list_state(splitStates, splitOpen, r, mirror, after) == mv::ListStateIs::kKnown &&
+                           after == D3D12_RESOURCE_STATE_COPY_DEST;
+        const bool ok = known && inList == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+                        closedNow == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && splitInFlight && dropped && ended;
+        std::printf(
+            "d3d12 multiview gate slice-1 state: ALL->NPSR then sub0->UAV mirrored to sub %u: in the list 0x%x, "
+            "closed 0x%x; split begun: in flight=%d, closed book dropped=%d; ended: 0x%x -> %s\n",
+            mirror, static_cast<unsigned>(inList), static_cast<unsigned>(closedNow), splitInFlight ? 1 : 0,
+            dropped ? 1 : 0, static_cast<unsigned>(after), ok ? "PASS" : "CHECK (see above)");
+        const bool oldGuessed = oldInList == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE &&
+                                closedOld == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        std::printf(
+            "d3d12 multiview gate slice-1 state control: the bookkeeping before, in the list 0x%x, closed 0x%x (the "
+            "real state 0x%x) -> %s\n",
+            static_cast<unsigned>(oldInList), static_cast<unsigned>(closedOld),
+            static_cast<unsigned>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS), oldGuessed ? "FAIL as it must" : "CHECK");
+        check(ok && oldGuessed, "states: slice 1's state booked as the core mirrors it; a split barrier unknown");
     }
     // Widened flags passes across rooms the game makes again (f1d32: the flags room made at 14:31:15, again at
     // 14:31:59 with MSAA x4 and at 14:32:28 back to DLAA, each old one released): the list follows them, a texture

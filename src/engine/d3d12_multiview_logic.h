@@ -400,6 +400,58 @@ inline ProducerRead producer_room_read(uint32_t samples, DXGI_FORMAT format, uin
            ProducerRead::kFillFromMsDepth;
 }
 
+// A list's resource states as its barriers leave them ((resource, subresource), UINT_MAX: all of it), and the
+// split barriers begun and not ended yet (their subresources in no known state). `mirror`: a room texture's slice-1
+// subresource the core moved with the game's barrier (barrierHook mirrors a per-subresource one), UINT_MAX: none; it
+// is booked as the game's own is, so a slice-1 lookup never falls back to an all-subresources state a later
+// per-subresource barrier moved on.
+template <class States, class Open, class Res>
+inline void record_transition(States& states, Open& open, Res* r, uint32_t sub, D3D12_RESOURCE_STATES after,
+                              D3D12_RESOURCE_BARRIER_FLAGS flags, uint32_t mirror = UINT32_MAX) {
+    const auto set = [&](uint32_t at) {
+        if (at == UINT32_MAX) states.erase(states.lower_bound({r, 0}), states.upper_bound({r, UINT32_MAX}));
+        states[{r, at}] = after;
+    };
+    if (flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) {
+        open.insert({r, sub});
+        if (mirror != UINT32_MAX) open.insert({r, mirror});
+        return;
+    }
+    if (flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) {
+        open.erase({r, sub});
+        if (mirror != UINT32_MAX) open.erase({r, mirror});
+    }
+    set(sub);
+    if (mirror != UINT32_MAX && sub != UINT32_MAX) set(mirror);
+}
+enum class ListStateIs : uint8_t { kKnown, kNotInList, kInFlight };
+// A subresource's state in the list: known, not set by its barriers, or in a split barrier's flight (no state).
+template <class States, class Open, class Res>
+inline ListStateIs list_state(const States& states, const Open& open, Res* r, uint32_t sub,
+                              D3D12_RESOURCE_STATES& out) {
+    if (open.count({r, sub}) || open.count({r, UINT32_MAX})) return ListStateIs::kInFlight;
+    if (const auto it = open.lower_bound({r, 0}); sub == UINT32_MAX && it != open.end() && it->first == r)
+        return ListStateIs::kInFlight;  // (the whole resource asked: any subresource in flight)
+    if (const auto it = states.find({r, sub}); it != states.end()) return out = it->second, ListStateIs::kKnown;
+    if (const auto it = states.find({r, UINT32_MAX}); it != states.end()) return out = it->second, ListStateIs::kKnown;
+    return ListStateIs::kNotInList;
+}
+// A closed list's end states into the book of closed states: per resource its all-subresources state first (it came
+// before the per-subresource ones left in `end`), then those; a resource with a split barrier still open is dropped
+// (no state of it is exact). `make(state)`: the book's entry.
+template <class Closed, class End, class Open, class Make>
+inline void closed_apply(Closed& closed, const End& end, const Open& open, Make&& make) {
+    for (const auto& [key, st] : end)
+        if (key.second == UINT32_MAX) {
+            closed.erase(closed.lower_bound({key.first, 0}), closed.upper_bound({key.first, UINT32_MAX}));
+            closed[key] = make(st);
+        }
+    for (const auto& [key, st] : end)
+        if (key.second != UINT32_MAX) closed[key] = make(st);
+    for (const auto& key : open)
+        closed.erase(closed.lower_bound({key.first, 0}), closed.upper_bound({key.first, UINT32_MAX}));
+}
+
 // Widened flags passes (ace_multiview_flags_eyes_game): why a stereo draw in one wasn't split (the eyes by the game's
 // pipeline, the focus views by its focus-flag twin), for the per-second line. kFlagsSplit: it was.
 enum FlagsSplitWhy : uint8_t {

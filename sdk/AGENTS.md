@@ -545,7 +545,12 @@ pass and switches them in. What each side does:
   table with a bindless range or past 64 descriptors refuses it, named once with the root signature's parameters
   (`post: msaa: the game's resolve (cs H): <why>; its root signature's parameters: ...`), and the first run across
   several tables says which (`post: msaa: the game's resolve (cs H) binds its four bindings in N tables (parameters:
-  ...)`). **(a)** our box resolve of slice 1 (the scene copy), when
+  ...)`). Any other UAV in those tables (ACE's 1x1 exposure texture) is a 1x1 texture of the core's for the focus
+  dispatches, never the game's (`post: msaa: a UAV of the game's resolve besides its output (T, fmt F) written by our
+  focus dispatches into a 1x1 texture of ours, never the game's`, once per format). Neither this nor a producer's depth
+  fill runs inside a render pass or while a split barrier on a room it touches is begun and not ended; a room's slice-1
+  state is booked as the core mirrors the game's per-subresource barriers onto it. **(a)** our box resolve of slice 1
+  (the scene copy), when
   the resolve isn't one by structure or can't be made again this frame (the reason is logged: among them a typed
   `D32_FLOAT` depth room, which takes no `R32_FLOAT` view, and a room's state not known in the list nor exactly carried
   from the list closed last; a read-only depth's `DEPTH_READ` counts as a read state); **off** only with
