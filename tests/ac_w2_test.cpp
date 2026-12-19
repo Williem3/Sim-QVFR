@@ -408,5 +408,83 @@ int SIM_QVFR_TEST_MAIN() {
         u.projection = 2;
         check(fails(u, "the game's projection isn't the recorded eye edges"), "CHECK: the projection mismatch");
     }
+    // ---- The eyes' source (0.9.26): the game's own eye images, not the released swapchain images ----
+    {
+        check(w2_settings(-1).eyeSource == 0 && w2_settings(-1, -1, -1, -1, -1, -1, 1).eyeSource == 1 &&
+                  w2_settings(-1, -1, -1, -1, -1, -1, 2).eyeSource == 2 &&
+                  w2_settings(-1, -1, -1, -1, -1, -1, 7).eyeSource == 0,
+              "ac_w2_eye_source: unset 0 (the game's own images), 1 the swapchain images, 2 the held copy, others 0");
+        const int32_t eye[4] = {0, 0, 2595, 2084};
+        uint32_t b[4] = {};
+        // CopyResource (and CopySubresourceRegion without a box): the submitted rectangle at the same place.
+        W2EyeCopy whole;
+        check(w2_eye_copy_box(whole, 2595, 2084, eye, b) && b[0] == 0 && b[1] == 0 && b[2] == 2595 && b[3] == 2084,
+              "a whole copy: the eye read at the same place");
+        // A box copied to an offset: the submitted rectangle mapped back onto the source.
+        W2EyeCopy boxed;
+        boxed.whole = false;
+        boxed.box[0] = 10;
+        boxed.box[1] = 20;
+        boxed.box[2] = 10 + 2595;
+        boxed.box[3] = 20 + 2084;
+        boxed.dstX = 4;
+        boxed.dstY = 6;
+        const int32_t inner[4] = {4, 6, 2595, 2084};
+        check(w2_eye_copy_box(boxed, 3000, 2200, inner, b) && b[0] == 10 && b[1] == 20 && b[2] == 2605 && b[3] == 2104,
+              "a box copied to 4,6: the submitted 4,6 2595x2084 is the source's 10,20 2595x2084");
+        check(!w2_eye_copy_box(boxed, 3000, 2200, eye, b), "a rectangle starting before the copy's offset: not mapped");
+        const int32_t wider[4] = {4, 6, 2596, 2084};
+        check(!w2_eye_copy_box(boxed, 3000, 2200, wider, b), "a rectangle past the copied box: not mapped");
+        check(!w2_eye_copy_box(boxed, 2600, 2200, inner, b),
+              "a box past the source's edge (D3D11 drops it): not mapped");
+        W2EyeCopy sub;
+        sub.srcSub = 1;
+        check(!w2_eye_copy_box(sub, 2595, 2084, eye, b), "another subresource: not mapped");
+
+        W2EyeSourceFacts f;
+        f.copySeen = f.mapped = f.formatOk = true;
+        const W2EyeSourceChoice direct = w2_eye_source(f);
+        W2EyeSourceFacts g = f;
+        g.rewritten = true;
+        const W2EyeSourceChoice rewritten = w2_eye_source(g);
+        g.heldMode = true;
+        g.heldReady = true;
+        const W2EyeSourceChoice held = w2_eye_source(g);
+        g.heldReady = false;
+        const W2EyeSourceChoice heldMissing = w2_eye_source(g);
+        W2EyeSourceFacts forced = f;
+        forced.setting = 1;
+        W2EyeSourceFacts unknown;
+        W2EyeSourceFacts badFormat = f;
+        badFormat.formatOk = false;
+        W2EyeSourceFacts unmapped = f;
+        unmapped.mapped = false;
+        W2EyeSourceFacts forcedHeld = f;
+        forcedHeld.setting = 2;
+        forcedHeld.heldMode = forcedHeld.heldReady = true;
+        const bool ok = direct.source == W2EyeSource::Direct && rewritten.source == W2EyeSource::Swapchain &&
+                        held.source == W2EyeSource::Held && heldMissing.source == W2EyeSource::Swapchain &&
+                        w2_eye_source(forced).source == W2EyeSource::Swapchain &&
+                        w2_eye_source(unknown).source == W2EyeSource::Swapchain &&
+                        w2_eye_source(badFormat).source == W2EyeSource::Swapchain &&
+                        w2_eye_source(unmapped).source == W2EyeSource::Swapchain &&
+                        w2_eye_source(forcedHeld).source == W2EyeSource::Held;
+        std::snprintf(
+            what, sizeof(what),
+            "ac_w2 gate eye-source: known=%s rewritten=%s held=%s held_missing=%s forced=%s unknown=%s "
+            "format=%s unmapped=%s forced_held=%s -> %s",
+            w2_eye_source_name(direct.source), w2_eye_source_name(rewritten.source), w2_eye_source_name(held.source),
+            w2_eye_source_name(heldMissing.source), w2_eye_source_name(w2_eye_source(forced).source),
+            w2_eye_source_name(w2_eye_source(unknown).source), w2_eye_source_name(w2_eye_source(badFormat).source),
+            w2_eye_source_name(w2_eye_source(unmapped).source), w2_eye_source_name(w2_eye_source(forcedHeld).source),
+            ok ? "PASS" : "CHECK (a read misplaced)");
+        std::printf("%s\n", what);
+        check(ok, what);
+        // The control: the old read (ac_w2_eye_source 1) never reads the game's own image.
+        const bool controlOwn = w2_eye_source(forced).source != W2EyeSource::Swapchain;
+        std::printf("ac_w2 gate eye-source control: ac_w2_eye_source=1 reads the game's own image=%s -> %s\n",
+                    controlOwn ? "yes" : "no", controlOwn ? "PASS (wrong)" : "FAIL as it must");
+        check(!controlOwn, "ac_w2 gate eye-source control: the forced swapchain read -> FAIL as it must");
+    }
     return test_result();
 }

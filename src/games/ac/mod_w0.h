@@ -859,8 +859,21 @@ public:
         int eye = -1;
         uint64_t frame = 0;
     };
+    // OpenComposite's copy of an eye's final into a submitted image: the atlas reads the final (or a copy held at that
+    // moment), not the swapchain image the core hands over already released.
+    struct W2Source {
+        void* dst = nullptr;
+        ID3D11Texture2D* src = nullptr;  // (a reference held: the game may let it go before xrEndFrame)
+        int eye = -1;
+        int32_t entry = 0;  // SQVFR_D3D11_COPY_*
+        W2EyeCopy copy;
+        uint32_t srcW = 0, srcH = 0, srcFormat = 0, srcSamples = 0;
+        uint64_t epoch = 0, frame = 0;  // w2Epoch_ and current_ at the copy
+        bool rewritten = false, held = false;
+    };
     struct W2Counts {
         uint64_t frames = 0, composed = 0, notComposed = 0, reused = 0, otherViewportDraws = 0;
+        uint64_t eyeReads[3] = {};  // the atlas's eye reads by W2EyeSource
         double cpuMs = 0;
         double gpuTransfer = 0;
         uint64_t gpuTransferFrames = 0;
@@ -894,7 +907,15 @@ public:
     ID3D11ShaderResourceView* w2_scene_view();
     void w2_snapshot(ID3D11DeviceContext* context, int eye);
     void w2_note_final(void* resource);
-    void w2_note_copy(void* src, void* dst);
+    void w2_note_copy(ID3D11DeviceContext* context, const SqvfrCopyCall& call);
+    void w2_note_written(void* resource);
+    void w2_note_targets(uint32_t count, void* const* rtvs);
+    bool w2_sources_open() const;
+    void w2_sources_clear();
+    bool w2_hold(ID3D11DeviceContext* context, W2Source& s, const D3D11_BOX* box);
+    // The atlas's read of view `v`'s eye: the resource, its subresource and box (w2_eye_source).
+    W2EyeSource w2_eye_read(int v, void* image, const int32_t (&rect)[4], uint64_t epoch, DXGI_FORMAT typeless,
+                            ID3D11Resource*& resource, UINT& sub, D3D11_BOX& box);
     int w2_eye_of(void* image) const;
     bool w2_on_render_thread();
     void w2_refuse(const char* why);
@@ -928,6 +949,11 @@ public:
     bool w2OrderSeen_ = false;
     void* w2FinalOf_[2] = {};
     std::vector<W2Known> w2Known_;
+    std::vector<W2Source> w2Sources_;  // by submitted image (at most kW2Sources)
+    uint64_t w2Epoch_ = 0;             // the xrEndFrames W2 has seen (a source is this frame's when it matches)
+    bool w2HeldMode_ = false;          // the atlas reads held copies (ac_w2_eye_source 2, or a rewrite seen)
+    ID3D11Texture2D* w2Held_[2] = {};  // per game eye: its final copied at OpenComposite's copy
+    uint32_t w2EyeSourceSaid_ = 0;     // the W2EyeSource lines said this session (bits)
     bool w2Pending_ = false, w2Reuse_ = false, w2HaveRecord_ = false;
     SqvfrViews4Frame w2Record_ = {};
     uint64_t w2ComposedFrame_ = UINT64_MAX;

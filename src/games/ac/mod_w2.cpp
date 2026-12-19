@@ -42,6 +42,8 @@ template <class T> void drop(T*& p) {
     p = nullptr;
 }
 
+constexpr size_t kW2Sources = 8;  // the submitted images whose source W2 keeps (a swapchain of 3 or 4 per eye)
+
 double w2_ms_since(const LARGE_INTEGER& from) {
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now);
@@ -554,6 +556,9 @@ void W0::w2_session_start() {
     w2OrderSeen_ = false;
     w2Known_.clear();
     w2FinalOf_[0] = w2FinalOf_[1] = nullptr;
+    w2_sources_clear();
+    w2HeldMode_ = w2Settings_.eyeSource == 2;
+    w2EyeSourceSaid_ = 0;
     for (W2Snap& s : w2Snap_)
         s = W2Snap();
     for (W2Eye& g : w2Frame_)
@@ -686,6 +691,7 @@ void W0::w2_release() {
     }
     drop(w2AtlasPostSrv_);
     drop(w2Atlas_);
+    w2_sources_clear();
     w2AtlasDesc_ = W2Atlas();
     w2AtlasCell_[0] = w2AtlasCell_[1] = 0;
     w2AtlasFormat_ = 0;
@@ -1371,7 +1377,8 @@ void W0::w2_note_final(void* resource) {
         w2FinalOf_[e] = resource;
 }
 
-void W0::w2_note_copy(void* src, void* dst) {
+void W0::w2_note_copy(ID3D11DeviceContext* context, const SqvfrCopyCall& call) {
+    void *src = call.src, *dst = call.dst;
     if (!w2Settings_.on || !src || !dst || src == dst)
         return;
     int e = -1;
@@ -1385,6 +1392,54 @@ void W0::w2_note_copy(void* src, void* dst) {
                 e = k.eye;
     if (e < 0)
         return;
+    if (src == w2FinalOf_[e]) {
+        // The game's own eye image and where it went: the atlas reads it there at xrEndFrame (w2_eye_read).
+        W2Source* s = nullptr;
+        for (W2Source& x : w2Sources_)
+            if (x.dst == dst) s = &x;
+        if (!s) {
+            if (w2Sources_.size() >= kW2Sources) {
+                drop(w2Sources_.front().src);
+                w2Sources_.erase(w2Sources_.begin());
+            }
+            w2Sources_.push_back(W2Source());
+            s = &w2Sources_.back();
+            s->dst = dst;
+        }
+        ID3D11Texture2D* t = nullptr;
+        if (FAILED(static_cast<ID3D11Resource*>(src)->QueryInterface(__uuidof(ID3D11Texture2D),
+                                                                     reinterpret_cast<void**>(&t))))
+            t = nullptr;
+        drop(s->src);
+        s->src = t;  // (the reference QueryInterface took)
+        D3D11_TEXTURE2D_DESC td = {};
+        if (t) t->GetDesc(&td);
+        s->eye = e;
+        s->entry = call.entry;
+        s->srcW = td.Width;
+        s->srcH = td.Height;
+        s->srcFormat = static_cast<uint32_t>(td.Format);
+        s->srcSamples = td.SampleDesc.Count;
+        const auto* box = call.entry == SQVFR_D3D11_COPY_RESOURCE ? nullptr : static_cast<const D3D11_BOX*>(call.box);
+        s->copy = W2EyeCopy();
+        s->copy.whole = box == nullptr;
+        if (box) {
+            s->copy.box[0] = box->left;
+            s->copy.box[1] = box->top;
+            s->copy.box[2] = box->right;
+            s->copy.box[3] = box->bottom;
+        }
+        if (call.entry != SQVFR_D3D11_COPY_RESOURCE) {
+            s->copy.dstX = call.dstX;
+            s->copy.dstY = call.dstY;
+            s->copy.srcSub = call.srcSub;
+            s->copy.dstSub = call.dstSub;
+        }
+        s->epoch = w2Epoch_;
+        s->frame = current_;
+        s->rewritten = false;
+        s->held = w2HeldMode_ && w2Settings_.eyeSource != 1 && w2_hold(context, *s, box);
+    }
     for (W2Known& k : w2Known_)
         if (k.texture == dst) {
             k.eye = e;
@@ -1401,6 +1456,125 @@ int W0::w2_eye_of(void* image) const {
         if (k.texture == image && k.frame + 4 >= current_)
             return k.eye;
     return -1;
+}
+
+// ---- The eyes' source: the game's own eye images (mod_w2_logic.h w2_eye_source) ----
+
+// A game eye image copied since the last xrEndFrame and not yet written again.
+bool W0::w2_sources_open() const {
+    for (const W2Source& s : w2Sources_)
+        if (s.src && s.epoch == w2Epoch_ && !s.rewritten) return true;
+    return false;
+}
+
+void W0::w2_sources_clear() {
+    for (W2Source& s : w2Sources_) drop(s.src);
+    w2Sources_.clear();
+    for (ID3D11Texture2D*& t : w2Held_) drop(t);
+}
+
+// The game wrote `resource` (drawn, cleared, copied or resolved into): a copy of it into a submitted image no longer
+// matches it.
+void W0::w2_note_written(void* resource) {
+    if (!resource) return;
+    for (W2Source& s : w2Sources_)
+        if (s.src == resource && s.epoch == w2Epoch_) s.rewritten = true;
+}
+
+void W0::w2_note_targets(uint32_t count, void* const* rtvs) {
+    if (!rtvs || !w2_sources_open()) return;
+    for (uint32_t i = 0; i < count && i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (!rtvs[i]) continue;
+        ID3D11Resource* r = nullptr;
+        static_cast<ID3D11View*>(rtvs[i])->GetResource(&r);
+        w2_note_written(r);
+        drop(r);
+    }
+}
+
+// The final copied into a texture of the mod's at OpenComposite's copy, at the same place (inside an observer: our copy
+// goes straight to D3D11, the final as OpenComposite copies it).
+bool W0::w2_hold(ID3D11DeviceContext* context, W2Source& s, const D3D11_BOX* box) {
+    if (!device_ || !context || !s.src || s.eye < 0 || s.eye > 1 || s.copy.srcSub || s.srcSamples != 1) return false;
+    ID3D11Texture2D*& held = w2Held_[s.eye];
+    D3D11_TEXTURE2D_DESC hd = {};
+    if (held) held->GetDesc(&hd);
+    if (!held || hd.Width != s.srcW || hd.Height != s.srcH || static_cast<uint32_t>(hd.Format) != s.srcFormat) {
+        drop(held);
+        const D3D11_TEXTURE2D_DESC td = {
+            s.srcW, s.srcH, 1, 1, static_cast<DXGI_FORMAT>(s.srcFormat), {1, 0}, D3D11_USAGE_DEFAULT, 0, 0, 0};
+        if (FAILED(device_->CreateTexture2D(&td, nullptr, &held))) {
+            held = nullptr;
+            return false;
+        }
+    }
+    context->CopySubresourceRegion(held, 0, box ? box->left : 0, box ? box->top : 0, 0, s.src, 0, box);
+    return true;
+}
+
+// Where the atlas reads view `v`'s eye this frame, and the one line a session for each kind of read.
+W2EyeSource W0::w2_eye_read(int v, void* image, const int32_t (&rect)[4], uint64_t epoch, DXGI_FORMAT typeless,
+                            ID3D11Resource*& resource, UINT& sub, D3D11_BOX& box) {
+    W2EyeSourceFacts f;
+    f.setting = w2Settings_.eyeSource;
+    f.heldMode = w2HeldMode_;
+    const W2Source* s = nullptr;
+    for (const W2Source& x : w2Sources_)
+        if (x.dst == image && x.src && x.epoch == epoch && x.frame + 2 >= current_) s = &x;
+    uint32_t b[4] = {};
+    if (s) {
+        f.copySeen = true;
+        f.mapped = w2_eye_copy_box(s->copy, s->srcW, s->srcH, rect, b);
+        DXGI_FORMAT t = DXGI_FORMAT_UNKNOWN, u = DXGI_FORMAT_UNKNOWN;
+        eye_family(static_cast<DXGI_FORMAT>(s->srcFormat), t, u);
+        f.formatOk = s->srcSamples == 1 && t != DXGI_FORMAT_UNKNOWN && t == typeless;
+        f.rewritten = s->rewritten;
+        f.heldReady = s->held && w2Held_[s->eye];
+    }
+    const W2EyeSourceChoice c = w2_eye_source(f);
+    if (s && f.rewritten && f.setting == 0 && !w2HeldMode_) {
+        w2HeldMode_ = true;
+        log(
+            printf_string("W2 (session %u, frame %llu): the game's eye %d image was written after OpenComposite copied "
+                          "it, before xrEndFrame: from the next frame the atlas reads a copy of it held at "
+                          "OpenComposite's copy (this frame the swapchain image)",
+                          sessions_, static_cast<unsigned long long>(current_), s->eye));
+    }
+    resource = static_cast<ID3D11Resource*>(image);
+    sub = 0;
+    box = {static_cast<UINT>(rect[0]),           static_cast<UINT>(rect[1]),           0,
+           static_cast<UINT>(rect[0] + rect[2]), static_cast<UINT>(rect[1] + rect[3]), 1};
+    if (c.source != W2EyeSource::Swapchain) {
+        resource = c.source == W2EyeSource::Held ? w2Held_[s->eye] : s->src;
+        box = {b[0], b[1], 0, b[2], b[3], 1};
+    }
+    ++w2c_.eyeReads[static_cast<int>(c.source)];
+    ++w2Since_.eyeReads[static_cast<int>(c.source)];
+    const uint32_t bit = 1u << static_cast<int>(c.source);
+    if (!(w2EyeSourceSaid_ & bit)) {
+        w2EyeSourceSaid_ |= bit;
+        if (c.source == W2EyeSource::Swapchain)
+            log(printf_string("W2: the atlas copied from the swapchain images (%s%s); session %u, frame %llu, view %d",
+                              f.setting == 1 ? "" : "the game's eye images not known: ", c.why, sessions_,
+                              static_cast<unsigned long long>(current_), v));
+        else
+            log(printf_string(
+                "W2: the atlas copied from the game's own eye images (not the released swapchain images): %s (%s; "
+                "OpenComposite's copy: %s of the game's %ux%u format %u%s into %u,%u; read %u,%u %ux%u); session %u, "
+                "frame %llu, view %d = the game's eye %d",
+                w2_eye_source_name(c.source), c.why,
+                s->entry == SQVFR_D3D11_COPY_RESOURCE             ? "CopyResource"
+                : s->entry == SQVFR_D3D11_COPY_SUBRESOURCE_REGION ? "CopySubresourceRegion"
+                                                                  : "CopySubresourceRegion1",
+                s->srcW, s->srcH, s->srcFormat,
+                s->copy.whole ? " (whole)"
+                              : printf_string(" (box %u,%u-%u,%u)", s->copy.box[0], s->copy.box[1], s->copy.box[2],
+                                              s->copy.box[3])
+                                    .c_str(),
+                s->copy.dstX, s->copy.dstY, b[0], b[1], b[2] - b[0], b[3] - b[1], sessions_,
+                static_cast<unsigned long long>(current_), v, s->eye));
+    }
+    return c.source;
 }
 
 // ---- xrEndFrame: the record and the atlas ----
@@ -1492,6 +1666,7 @@ bool W0::w2_take_frame(SqvfrViews4Frame& f, bool take) {
 
 void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]) {
     uiAtlasAt_ = UINT64_MAX;  // (0.9.9: the UI mask's layout: set below for a fresh frame)
+    const uint64_t epoch = w2Epoch_++;                  // (the eyes' copies since the last xrEndFrame are this frame's)
     if (!w2Settings_.on || !device_ || gaveUp_.load())  // (0.9.0: given up: the eyes as drawn)
         return nullptr;
     const bool reuse = w2Reuse_;
@@ -1606,10 +1781,12 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
     w1_stamp(context, 8);
     ID3D11DeviceContext* d = deferred_;
     for (int v = 0; v < 2; ++v) {
-        const D3D11_BOX box = {static_cast<UINT>(rects[v][0]), static_cast<UINT>(rects[v][1]), 0,
-                               static_cast<UINT>(rects[v][0] + rects[v][2]), static_cast<UINT>(rects[v][1] + rects[v][3]),
-                               1};
-        d->CopySubresourceRegion(w2Atlas_, 0, v * layout.cw, 0, 0, static_cast<ID3D11Resource*>(eyes[v]), 0, &box);
+        // Each eye from the game's own image: the submitted one is already released (Varjo's reads back black).
+        ID3D11Resource* from = nullptr;
+        UINT sub = 0;
+        D3D11_BOX box = {};
+        w2_eye_read(v, eyes[v], rects[v], epoch, typeless, from, sub, box);
+        d->CopySubresourceRegion(w2Atlas_, 0, v * layout.cw, 0, 0, from, sub, &box);
     }
     bool compare = false, save = false;
     if (!reuse) {
@@ -1977,6 +2154,12 @@ void W0::w2_summary(uint64_t frames) {
                                 .c_str()
                           : "not timed yet",
                       w2Focus_.text("focus picture").c_str(), w2Scene_.text("room vs eye").c_str()));
+    log(printf_string(
+        "summary frame %llu: W2: the atlas's eyes read from the game's own images %llu times (direct %llu, "
+        "held copy %llu), from the swapchain images %llu (ac_w2_eye_source %u)",
+        static_cast<unsigned long long>(current_), static_cast<unsigned long long>(s.eyeReads[1] + s.eyeReads[2]),
+        static_cast<unsigned long long>(s.eyeReads[1]), static_cast<unsigned long long>(s.eyeReads[2]),
+        static_cast<unsigned long long>(s.eyeReads[0]), w2Settings_.eyeSource));
     log(w2_census_text(w2CensusSince_, frames, "since the last summary"));
     w4_summary(frames);
     if (w3Settings_.on)

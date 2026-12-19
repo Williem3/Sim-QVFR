@@ -50,11 +50,14 @@ struct W2Settings {
                                    // quantile of its final values (glow-robust); 0 the bin's mean, as 0.9.3
     bool monotone = true;          // ac_w2_monotone (ini only, a developer's A/B): 1 (unset) each channel's curve made
                                    // non-decreasing (w2_isotonic); 0 the curves as fitted, as 0.9.13
+    uint32_t eyeSource = 0;        // ac_w2_eye_source (ini only, a diagnostic A/B): where the atlas reads each eye
+                                   // (w2_eye_source): 0 (unset) the game's own eye image, 1 the submitted swapchain
+                                   // image (0.9.25's read), 2 always a copy held at OpenComposite's copy
     static constexpr uint32_t kMaxResidualPercent = 200;
 };
 
 inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent = -1, int ab = -1, int fit = -1,
-                              int monotone = -1) {
+                              int monotone = -1, int eyeSource = -1) {
     W2Settings s;
     if (on >= 0)
         s.on = on != 0;
@@ -67,6 +70,7 @@ inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent
     if (fit >= 0)
         s.lowQuantile = fit != 0;
     if (monotone >= 0) s.monotone = monotone != 0;
+    if (eyeSource >= 0 && eyeSource <= 2) s.eyeSource = static_cast<uint32_t>(eyeSource);
     return s;
 }
 
@@ -659,6 +663,88 @@ inline std::string w2_crop_check_text(const W2CropCheck& c, double keptW, double
                          c.fullH,
                          c.pass ? "PASS (the game drew the cropped view the layer composes)"
                                 : "FAIL (the game's frustum isn't the located one: the picture would be placed off)");
+}
+
+// ---- The eyes' source: the game's own eye images, not the released swapchain images ----
+//
+// The core hands the atlas the swapchain images after xrReleaseSwapchainImage; a runtime may already share them with
+// its compositor (Varjo's read back black). The atlas reads each eye from the image OpenComposite copied into it.
+
+enum class W2EyeSource : uint8_t { Swapchain = 0, Direct = 1, Held = 2 };
+
+inline const char* w2_eye_source_name(W2EyeSource s) {
+    return s == W2EyeSource::Direct ? "direct" : s == W2EyeSource::Held ? "held copy" : "swapchain";
+}
+
+// One copy of an eye's final into a submitted image (SqvfrCopyCall's numbers).
+struct W2EyeCopy {
+    bool whole = true;     // CopyResource, or CopySubresourceRegion without a box: the source's whole subresource
+    uint32_t box[4] = {};  // else the source's box: left, top, right, bottom
+    uint32_t dstX = 0, dstY = 0;
+    uint32_t srcSub = 0, dstSub = 0;
+};
+
+// The submitted rectangle `rect` (x, y, width, height on the submitted image) as a box (left, top, right, bottom) on the
+// copy's source of `srcW` x `srcH`. False when any of it wasn't copied there (or another subresource was).
+inline bool w2_eye_copy_box(const W2EyeCopy& c, uint32_t srcW, uint32_t srcH, const int32_t (&rect)[4],
+                            uint32_t (&out)[4]) {
+    if (c.srcSub || c.dstSub || rect[0] < 0 || rect[1] < 0 || rect[2] <= 0 || rect[3] <= 0) return false;
+    uint32_t l = 0, t = 0, r = srcW, b = srcH;
+    if (!c.whole) {
+        l = c.box[0];
+        t = c.box[1];
+        r = c.box[2];
+        b = c.box[3];
+        if (r <= l || b <= t || r > srcW || b > srcH) return false;
+    }
+    const int64_t x0 = static_cast<int64_t>(rect[0]) - c.dstX, y0 = static_cast<int64_t>(rect[1]) - c.dstY;
+    if (x0 < 0 || y0 < 0 || x0 + rect[2] > static_cast<int64_t>(r - l) || y0 + rect[3] > static_cast<int64_t>(b - t))
+        return false;
+    out[0] = l + static_cast<uint32_t>(x0);
+    out[1] = t + static_cast<uint32_t>(y0);
+    out[2] = out[0] + static_cast<uint32_t>(rect[2]);
+    out[3] = out[1] + static_cast<uint32_t>(rect[3]);
+    return true;
+}
+
+// What is known about one submitted image at xrEndFrame.
+struct W2EyeSourceFacts {
+    uint32_t setting = 0;    // ac_w2_eye_source
+    bool copySeen = false;   // a copy of the game's eye final into this image since the last xrEndFrame
+    bool mapped = false;     // the submitted rectangle inside that copy (w2_eye_copy_box)
+    bool formatOk = false;   // the final single-sampled, in the submitted images' format family
+    bool rewritten = false;  // the final drawn, cleared or copied into after that copy
+    bool heldMode = false;   // the session reads held copies (ac_w2_eye_source 2, or a rewrite seen before)
+    bool heldReady = false;  // the held copy made at that copy
+};
+
+struct W2EyeSourceChoice {
+    W2EyeSource source = W2EyeSource::Swapchain;
+    const char* why = "";
+};
+
+// Where the atlas reads an eye: the game's final itself (direct: no GPU cost), a copy of it held at OpenComposite's
+// copy (the final can't be trusted at xrEndFrame), or the swapchain image when the source isn't known.
+inline W2EyeSourceChoice w2_eye_source(const W2EyeSourceFacts& f) {
+    if (f.setting == 1)
+        return {W2EyeSource::Swapchain, "ac_w2_eye_source 1: the swapchain images forced (the 0.9.25 read, an A/B)"};
+    if (!f.copySeen)
+        return {W2EyeSource::Swapchain, "no copy of the game's eye image into it seen since the last xrEndFrame"};
+    if (!f.mapped) return {W2EyeSource::Swapchain, "the submitted rectangle isn't inside OpenComposite's copy"};
+    if (!f.formatOk)
+        return {W2EyeSource::Swapchain,
+                "the game's eye image isn't single-sampled in the submitted images' format family"};
+    if (f.heldMode)
+        return f.heldReady
+                   ? W2EyeSourceChoice{W2EyeSource::Held, f.setting == 2 ? "ac_w2_eye_source 2: the held copy forced"
+                                                                         : "the game's eye image was written after "
+                                                                           "OpenComposite's copy in an earlier frame"}
+                   : W2EyeSourceChoice{W2EyeSource::Swapchain, "the held copy wasn't made at that copy"};
+    if (f.rewritten)
+        return {W2EyeSource::Swapchain,
+                "the game's eye image was written after OpenComposite's copy (a held copy from "
+                "the next frame on)"};
+    return {W2EyeSource::Direct, "the game's eye image intact since OpenComposite's copy"};
 }
 
 }  // namespace acmod
