@@ -170,6 +170,7 @@ std::atomic<bool> splitOff{false};
 std::atomic<bool> splitNoFocus{false};  // (the tests' control: a split draw's focus call left out)
 std::atomic<uint64_t> splitDraws{0}, splitIndirect{0}, splitCulled{0}, splitBlocked{0};
 std::atomic<uint64_t> flagsSplitDraws{0}, flagsRectClears{0};  // (widened flags passes: split, rect clears widened)
+std::atomic<uint64_t> flagsWhyCount[kFlagsWhys] = {};          // (... each stereo draw in one: split, or why not)
 // ... split draws whose focus views read the eye masks (no mask slot of ours to read); the tests' control: such a draw
 // a blocker, its focus views left out (the way before)
 std::atomic<uint64_t> splitEyeMasks{0};
@@ -329,6 +330,7 @@ enum Said {
     kSayMaskSetup,
     kSayMaskRefused,
     kSayMaskProducerTwin,
+    kSayMaskDepthFill,  // (a producer's depth read under MSAA: read, filled or refused)
     kSayMaskValue,
     kSayMaskOurs,        // (a mask drawn at its own scale: our focus texture for it)
     kSayMaskPlain,       // (... a producer into such a target refused)
@@ -834,6 +836,7 @@ void erase_twin(ID3D12PipelineState* pso, uint64_t generation /* 0: any */) {
 void forget_closed(ID3D12Resource* r);
 void forget_stereo_write(ID3D12Resource* r);
 void forget_records(ID3D12Resource* r, const char* why);  // (below: records naming it without a reference)
+void forget_flags_room(const void* r);                    // (below: a widened flags pass's room no longer one)
 void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     bool erased = false;
     AcquireSRWLockExclusive(&roomLock);
@@ -852,6 +855,7 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     forget_closed(r);
     forget_freshness(r);
     forget_stereo_write(r);
+    forget_flags_room(r);
     forget_records(r, "released (a room texture)");
     bump(kRoomsDropped);
 }
@@ -3630,6 +3634,7 @@ struct ListState {
     // A widened flags pass bound now (its quarter-width pair widened), and this draw split for it outside a split list
     // (ace_multiview_flags_eyes_game: the eyes by the game's pipeline, the focus views by the flag twin).
     bool flagsPass = false, flagsSplit = false;
+    bool flagsTwinRecord = false, flagsFlagRefused = false;  // (before_draw's look at its twin: flags_tally)
     std::shared_ptr<CullSetup> cullSetup;  // (stage 3) the setup whose counts' template this list copied last
     // (stage 3) what this list did to a setup's commands, in its order, checked at its submission: our finalize into
     // them, whole or not; a write by another pipeline (ours then differ); a focus draw from ours.
@@ -5512,8 +5517,16 @@ void set_four(List* l, ListState& s) {
 // named once, flags_reader_note).
 std::atomic<bool> flagsWidthOn{true}, oitCompositeOn{true};
 SRWLOCK flagsLock = SRWLOCK_INIT;
-std::vector<const void*> flagsRooms;  // under flagsLock
+FlagsRoomList flagsRooms;  // under flagsLock (a released room forgotten: forget_flags_room)
 std::atomic<uint32_t> flagsRoomsN{0};
+void forget_flags_room(const void* r) {
+    if (!flagsRoomsN.load(std::memory_order_relaxed)) return;
+    AcquireSRWLockExclusive(&flagsLock);
+    const bool was = flagsRooms.forget(r);
+    flagsRoomsN.store(static_cast<uint32_t>(flagsRooms.rooms.size()), std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&flagsLock);
+    if (was) logf("d3d12 multiview: flags: room %p released: no longer a flags room (%u left)", r, flagsRoomsN.load());
+}
 // The width of the room this list draws into (its first room target), 0: none bound.
 uint64_t quarter_target_width(const ListState& s) {
     if (!opts.widenQuarterStereo || !flagsWidthOn.load(std::memory_order_relaxed) || !s.targetRoomsN ||
@@ -5524,11 +5537,8 @@ uint64_t quarter_target_width(const ListState& s) {
 void quarter_widened(const ListState& s, const D3D12_VIEWPORT& was, uint64_t width) {
     AcquireSRWLockExclusive(&flagsLock);
     bool added = false;
-    for (uint32_t i = 0; i < s.targetRoomsN; ++i)
-        if (std::find(flagsRooms.begin(), flagsRooms.end(), s.targetRooms[i]) == flagsRooms.end() &&
-            flagsRooms.size() < 8)
-            flagsRooms.push_back(s.targetRooms[i]), added = true;
-    flagsRoomsN.store(static_cast<uint32_t>(flagsRooms.size()), std::memory_order_relaxed);
+    for (uint32_t i = 0; i < s.targetRoomsN; ++i) added = flagsRooms.add(s.targetRooms[i]) || added;
+    flagsRoomsN.store(static_cast<uint32_t>(flagsRooms.rooms.size()), std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&flagsLock);
     if (added)
         logf(
@@ -5546,8 +5556,7 @@ void flags_rect_clear(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, const FLOAT c[4], 
     View v;
     if (!view_of(h, v) || v.depth) return;
     AcquireSRWLockShared(&flagsLock);
-    const bool flags = flagsTestAll.load(std::memory_order_relaxed) ||
-                       std::find(flagsRooms.begin(), flagsRooms.end(), v.resource) != flagsRooms.end();
+    const bool flags = flagsTestAll.load(std::memory_order_relaxed) || flagsRooms.has(v.resource);
     ReleaseSRWLockShared(&flagsLock);
     if (!flags) return;
     clearRtvOriginal(l, h, c, 0, nullptr);
@@ -5730,6 +5739,12 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     s.dsSecond = secondDepth;
     s.rtFirst = first ? first : anyRoom;
     omOriginal(l, n, ours, FALSE, ds ? (depthRoom ? &oursDepth : ds) : nullptr);
+    // A flags pass ends when another target is bound with the viewports kept (its next draws aren't split for it).
+    if (s.flagsPass && !flagsTestAll.load(std::memory_order_relaxed)) {
+        AcquireSRWLockShared(&flagsLock);
+        s.flagsPass = s.targetRoomsN && flagsRooms.has(s.targetRooms[0]);
+        ReleaseSRWLockShared(&flagsLock);
+    }
     // A quarter-width pair set before its target was bound: widened now (its scissors too).
     if (const uint64_t w = quarter_target_width(s); w && s.vpN == 2) {
         const D3D12_VIEWPORT was[2] = {s.vps[0], s.vps[1]};
@@ -5837,7 +5852,7 @@ void flags_reader_note(const ListState& s) {
     if (!shape) return;
     std::vector<const void*> flagged;
     AcquireSRWLockShared(&flagsLock);
-    flagged = flagsRooms;
+    flagged = flagsRooms.rooms;
     ReleaseSRWLockShared(&flagsLock);
     for (size_t i = 0; i < shape->params.size() && i < 64; ++i) {
         const TableShape& ts = shape->params[i];
@@ -5943,6 +5958,8 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
         s.splitTwin = t ? t->flagPso.load(std::memory_order_acquire) : nullptr;
         if (flagsOnly) {
             s.flagsSplit = s.splitTwin != nullptr;
+            s.flagsTwinRecord = t != nullptr;
+            s.flagsFlagRefused = t && t->flagRefused.load();
             static std::atomic<bool> flagsSaid{false};
             if (s.flagsSplit && !flagsSaid.exchange(true))
                 logf(
@@ -6082,12 +6099,44 @@ bool split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {  // (false:
     doubled(s);
     return focus;
 }
+// A stereo draw in a widened flags pass outside a split list: split, or why not (flags_split_why), for the per-second
+// line (flags_second).
+void flags_tally(const ListState& s, ID3D12PipelineState* twin, bool eyesOnlyPhase) {
+    if (!s.flagsPass || s.split || ownCalls || !flagsEyesGame.load(std::memory_order_relaxed)) return;
+    const FlagsSplitWhy why = flags_split_why(twin != nullptr, s.doubling && !eyesOnlyPhase, s.flagsTwinRecord,
+                                              s.flagsSplit, s.flagsFlagRefused);
+    flagsWhyCount[why].fetch_add(1, std::memory_order_relaxed);
+}
+// Each second with a widened flags pass drawn: how many of its stereo draws were split, and why the others weren't.
+void flags_second() {
+    static uint64_t last[kFlagsWhys] = {}, lastSplit = 0, lastRect = 0;
+    uint64_t d[kFlagsWhys], notSplit = 0;
+    for (int i = 0; i < kFlagsWhys; ++i) {
+        const uint64_t v = flagsWhyCount[i].load(std::memory_order_relaxed);
+        d[i] = v - last[i], last[i] = v;
+        if (i != kFlagsSplit) notSplit += d[i];
+    }
+    const uint64_t split = flagsSplitDraws.load(), rect = flagsRectClears.load();
+    const uint64_t dSplit = split - lastSplit, dRect = rect - lastRect;
+    lastSplit = split, lastRect = rect;
+    if (!d[kFlagsSplit] && !notSplit && !dSplit && !dRect) return;
+    std::string why;
+    for (int i = 1; i < kFlagsWhys; ++i)
+        if (d[i]) why += (why.empty() ? "" : ", ") + std::to_string(d[i]) + " " + kFlagsSplitNames[i];
+    logf(
+        "d3d12 multiview: flags: last second %llu widened flags draws split (eyes by the game's pipeline, focus views "
+        "by the flag twin; %llu split calls made), %llu not split (%s); %llu rect clears made whole; %u flags room(s)",
+        static_cast<unsigned long long>(d[kFlagsSplit]), static_cast<unsigned long long>(dSplit),
+        static_cast<unsigned long long>(notSplit), why.empty() ? "none" : why.c_str(),
+        static_cast<unsigned long long>(dRect), flagsRoomsN.load());
+}
 void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's draw)
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
+    flags_tally(s, twin, prof::phase_draws_eyes_only(s.profPhase));
     // (the GPU profile's P5: stereo direct draws for the eyes only, as P2 draws them)
     if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // one draw, four views: 2 x id + focus
         if (s.split || s.flagsSplit) {  // (focus culling's split, or a widened flags pass's: the eyes by the game's
@@ -6122,6 +6171,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     ListState& s = state_of(l);
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
+    flags_tally(s, twin, prof::phase_draws_eyes_only(s.profPhase));
     if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // (P5: as drawHook)
         if (s.split || s.flagsSplit) {                                      // (as drawHook)
             const auto again = [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); };
@@ -6168,6 +6218,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     if (!ownCalls) cull_indirect(s);  // (focus culling: an indirect dispatch on its buffers)
     ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX, true);
+    flags_tally(s, twin, prof::phase_ei_eyes_only(s.profPhase));
     // Under a twin: the commands run from our copy of their arguments, each InstanceCount doubled on the GPU (the
     // count buffer as the game wrote it; a signature's own root arguments set per command as before, ours a parameter
     // no signature names). One that can't be copied is a blocker (counted, the reason logged).
@@ -11971,6 +12022,207 @@ bool mask_producer_divert(ListState& s) {
     return true;
 }
 
+// ---- a mask producer's depth under MSAA: its slice 1 filled from the multisampled depth's (producer_room_read) ----
+//
+// Under MSAA the game makes the single-sample depth a deferred shadow producer reads with a compute pass from the
+// multisampled depth, kept single with the chain off: its slice 1 holds no focus depth, and the producer's focus draw
+// found no geometry there (the focus views fully lit, the luma check then holding them). Before that draw, our depth
+// copy (sample 0 of the multisampled depth's slice 1, msaa_setup's) writes our texture, copied into the room's slice 1
+// mip 0 over both focus views. Exact states only: each subresource's state from this list's barriers, or exactly
+// carried from the list that closed last; any other refuses the producer (its readers read the eye masks).
+bool msaa_setup();
+struct MaskMsDepth {
+    std::mutex lock;
+    ComPtr<ID3D12Resource> tex;  // R32_FLOAT, both focus views wide, at rest in kSceneRest
+    UINT w = 0, h = 0;
+} maskMs;
+std::atomic<uint64_t> maskDepthFills{0}, maskDepthRefused{0};
+std::atomic<bool> maskDepthFillOn{true};  // (the tests' control: off reads the stale slice 1 as before)
+bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info, ID3D12Resource* msDepth,
+                     const Room& dr, const std::shared_ptr<HeapRec>& heap, const char*& why) {
+    Geometry g;
+    if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return why = "its list isn't a direct one", false;
+    if (!geometry_now(g) || !g.focusW || !g.focusH) return why = "no focus geometry yet", false;
+    if (!heap || !heap->tail) return why = "its table's heap has no tail of ours", false;
+    if (!msaa_setup()) return why = "our depth copy's pipeline isn't there", false;
+    {  // (the multisampled depth's own slice 1 must hold this frame's focus depth)
+        SliceWrites w;
+        AcquireSRWLockShared(&freshLock);
+        if (const auto it = freshness.find(msDepth); it != freshness.end()) w = it->second;
+        ReleaseSRWLockShared(&freshLock);
+        if (slice1_stale(w)) return why = "the multisampled depth's own slice 1 is stale", false;
+    }
+    const D3D12_RESOURCE_DESC rd = real_desc(r);
+    const UINT w = std::min<UINT>(2 * g.focusW, static_cast<UINT>(rd.Width)), h = std::min<UINT>(g.focusH, rd.Height);
+    const UINT msSub = subresource(0, 1, 0, dr.mips, 2), toSub = subresource(0, 1, 0, info.mips, 2);
+    // Each subresource's state, exact (this list's barriers, or carried exactly from the list that closed last).
+    const auto exact = [&](ID3D12Resource* res, UINT sub, D3D12_RESOURCE_STATES& st) -> const char* {
+        if (state_in_list(s, res, sub, st)) return nullptr;
+        const char* carried = nullptr;
+        if (!closed_state_exact(res, sub, l, st, carried)) return "its state isn't known in this list";
+        return carried ? "its state isn't exactly carried into this list" : nullptr;
+    };
+    D3D12_RESOURCE_STATES msSt{}, toSt{};
+    if (const char* e = exact(msDepth, msSub, msSt)) return why = e, false;
+    if (const char* e = exact(r, toSub, toSt)) return why = e, false;
+    if (!(msSt & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) && !msaa_read_state(msSt))
+        return why = "the multisampled depth's slice 1 is in a write state", false;
+    if (toSt != D3D12_RESOURCE_STATE_COPY_DEST && (toSt & ~D3D12_RESOURCE_STATE_GENERIC_READ))
+        return why = "the room's slice 1 is in a write state", false;
+    ComPtr<ID3D12Resource> ours;
+    {
+        std::lock_guard<std::mutex> lock(maskMs.lock);
+        if (!maskMs.tex || maskMs.w != w || maskMs.h != h) {
+            const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                        0,
+                                        w,
+                                        h,
+                                        1,
+                                        1,
+                                        DXGI_FORMAT_R32_FLOAT,
+                                        {1, 0},
+                                        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramFinal))
+                return why = "our depth texture left out (the memory guard)", false;
+            ComPtr<ID3D12Resource> t;
+            Own own;
+            if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
+                                                       IID_PPV_ARGS(&t))))
+                return why = "our depth texture refused (CreateCommittedResource)", false;
+            bury(std::move(maskMs.tex));  // (lists recorded before may still use it)
+            maskMs.tex = t, maskMs.w = w, maskMs.h = h;
+            logf("d3d12 multiview: screen masks: our depth texture for a producer under MSAA made (%ux%u, R32_FLOAT)",
+                 w, h);
+        }
+        ours = maskMs.tex;
+    }
+    uint32_t at = 0;
+    if (!ring_take(s, heap, 2, at)) return why = "our heap tail is full (slots in flight)", false;
+    const auto cpu = [&](uint32_t k) { return heap->cpu + static_cast<SIZE_T>(heap->count + at + k) * heap->step; };
+    const UINT64 gpu = heap->gpu + static_cast<UINT64>(heap->count + at) * heap->step;
+    D3D12_SHADER_RESOURCE_VIEW_DESC dv{};
+    dv.Format = DXGI_FORMAT_R32_FLOAT;
+    dv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+    dv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    dv.Texture2DMSArray = {1, 1};
+    D3D12_UNORDERED_ACCESS_VIEW_DESC du{};
+    du.Format = DXGI_FORMAT_R32_FLOAT;
+    du.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    if (!safe_srv(kSiteRemake, msDepth, &dv) || !safe_uav(kSiteRemake, ours.Get(), &du))
+        return why = "safe validation refused our depth copy's views", false;
+    D3D12_TEXTURE_COPY_LOCATION dst{r, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        src{ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    dst.SubresourceIndex = toSub;
+    const D3D12_BOX box{0, 0, 0, w, h, 1};
+    if (!safe_copy(kSiteSliceFill, dst, 0, 0, 0, src, &box)) return why = "safe validation refused our copy", false;
+    D3D12_RESOURCE_BARRIER to[2] = {}, mid[2] = {}, back[3] = {};
+    UINT nTo = 0, nBack = 0;
+    to[nTo++].Transition = {ours.Get(), 0, kSceneRest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    if (!(msSt & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) {
+        to[nTo++].Transition = {msDepth, msSub, msSt, msSt | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        back[nBack++].Transition = {msDepth, msSub, msSt | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, msSt};
+    }
+    UINT nMid = 0;
+    mid[nMid++].Transition = {ours.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    if (toSt != D3D12_RESOURCE_STATE_COPY_DEST) {
+        mid[nMid++].Transition = {r, toSub, toSt, D3D12_RESOURCE_STATE_COPY_DEST};
+        back[nBack++].Transition = {r, toSub, D3D12_RESOURCE_STATE_COPY_DEST, toSt};
+    }
+    back[nBack++].Transition = {ours.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, kSceneRest};
+    if (!safe_barriers(kSiteSliceFill, to, nTo) || !safe_barriers(kSiteSliceFill, mid, nMid) ||
+        !safe_barriers(kSiteSliceFill, back, nBack))
+        return why = "safe validation refused a barrier", false;
+    uint32_t k[kMsaaConsts] = {};
+    const float k2[4] = {static_cast<float>(g.focusW), static_cast<float>(g.focusH), g.eyeW * 0.5f, 0};
+    std::memcpy(&k[8], k2, sizeof(k2));
+    {
+        Own own;
+        srvOriginal(device.Get(), msDepth, &dv, {cpu(0)});
+        uavOriginal(device.Get(), ours.Get(), nullptr, &du, {cpu(1)});
+        barrierOriginal(l, nTo, to);
+        psoOriginal(l, msaaF.depthCopy.Get());
+        computeRootSigOriginal(l, msaaF.root.Get());
+        computeConstsOriginal(l, 1, kMsaaConsts, k, 0);
+        computeTableOriginal(l, 3, {gpu});
+        dispatchOriginal(l, (w + 7) / 8, (h + 7) / 8, 1);
+        barrierOriginal(l, nMid, mid);
+        copyRegionOriginal(l, &dst, 0, 0, 0, &src, &box);
+        barrierOriginal(l, nBack, back);
+        restore_compute(l, s);  // (the game's pipeline and compute bindings back; the producer's twin is bound next)
+    }
+    maskDepthFills.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+// Each room read of a producer about to draw its focus view (producer_room_read): read as before, its slice 1 filled
+// first, or the producer refused. One line per pipeline, room and verdict.
+bool mask_producer_room(List* l, ListState& s, ID3D12Resource* r, uint32_t binding,
+                        const std::shared_ptr<HeapRec>& heap, const char*& why) {
+    Room info{}, dr{};
+    if (!room_of(r, &info)) return true;
+    ID3D12Resource* msDepth = msaaDepthRoom.load(std::memory_order_relaxed);
+    const bool depthKnown = msDepth && msDepth != r && room_of(msDepth, &dr);
+    uint32_t passesUp = 0;
+    if (depthKnown && dr.samples > 1) {
+        std::vector<const void*> path;
+        AcquireSRWLockShared(&graphLock);
+        const void* up = graph.ancestor(r, [&](const void* x) { return x == msDepth; }, &path, 16);
+        ReleaseSRWLockShared(&graphLock);
+        passesUp = up ? static_cast<uint32_t>(path.size() - 1) : 0;
+    }
+    const D3D12_RESOURCE_DESC a = real_desc(r), b = depthKnown ? real_desc(msDepth) : D3D12_RESOURCE_DESC{};
+    const char* verdict = nullptr;
+    ProducerRead read = producer_room_read(
+        info.samples, info.format, depthKnown ? dr.samples : 0, depthKnown ? dr.format : DXGI_FORMAT_UNKNOWN,
+        a.Width == b.Width && a.Height == b.Height, passesUp, opts.postChain, verdict);
+    if (read == ProducerRead::kFillFromMsDepth && !maskDepthFillOn.load(std::memory_order_relaxed))
+        read = ProducerRead::kSlice1, verdict = "the fill off (the tests' control): its stale slice 1 read";
+    const char* fillWhy = nullptr;
+    const bool filled =
+        read == ProducerRead::kFillFromMsDepth && mask_depth_fill(l, s, r, info, msDepth, dr, heap, fillWhy);
+    if (read == ProducerRead::kRefuse || (read == ProducerRead::kFillFromMsDepth && !filled))
+        maskDepthRefused.fetch_add(1, std::memory_order_relaxed);
+    {
+        static std::mutex saidLock;
+        static SeenOnce<uint64_t, 64> depthSaid;
+        const uint64_t key =
+            (reinterpret_cast<uint64_t>(s.gamePso) * 1099511628211ull ^ reinterpret_cast<uint64_t>(r)) * 31 +
+            (filled                          ? 1
+             : read == ProducerRead::kSlice1 ? 2
+                                             : 3);
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lock(saidLock);
+            first = depthSaid.first(key);
+        }
+        if (first && say(kSayMaskDepthFill, 32))
+            logf(
+                "d3d12 multiview: screen masks: pipeline %p, a mask producer's read of room %p (%llux%u fmt %d, %u "
+                "sample(s), %u mips) at t%u space%u: %s%s%s (the multisampled depth %p, %u sample(s), %u pass(es) up)",
+                static_cast<void*>(s.gamePso), static_cast<void*>(r), static_cast<unsigned long long>(a.Width),
+                a.Height, static_cast<int>(info.format), info.samples, static_cast<unsigned>(info.mips),
+                binding & 0xffff, binding >> 16, verdict,
+                read == ProducerRead::kFillFromMsDepth
+                    ? (filled ? " -> filled (sample 0, our compute)" : " -> NOT filled, the producer refused: ")
+                : read == ProducerRead::kRefuse ? " -> the producer refused"
+                                                : "",
+                read == ProducerRead::kFillFromMsDepth && !filled && fillWhy ? fillWhy : "",
+                static_cast<void*>(depthKnown ? msDepth : nullptr), depthKnown ? dr.samples : 0u, passesUp);
+    }
+    if (read == ProducerRead::kRefuse)
+        return why =
+                   "a mask producer reading a depth made from the multisampled depth "
+                   "whose slice 1 we can't fill: eye only",
+               false;
+    if (read == ProducerRead::kFillFromMsDepth && !filled)
+        return why =
+                   "a mask producer reading a depth made from the multisampled depth, its slice 1 not filled: eye "
+                   "only",
+               false;
+    return true;
+}
+
 // The producer's tables remade in our heap tail with slice-1 views of its room reads (each one at a binding its twin
 // maps; a room read anywhere else refuses it: it would read slice 1 at the eye's coordinate), set for its focus draw.
 bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw, const char*& why) {
@@ -12003,6 +12255,8 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
                            "a mask producer reading a room texture at a coordinate other than the eye-atlas UV "
                            "(its slice 1 would be read at the eye's place): eye only",
                        false;
+            // (under MSAA a depth made from the multisampled one: its slice 1 filled first, or the producer refused)
+            if (!mask_producer_room(l, s, rec.resource, binding, heap, why)) return false;
             roomReads = true;
             remade.push_back(binding);
         }
@@ -12832,11 +13086,12 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
     maskBitsNow.store(bits, std::memory_order_relaxed);
     maskTicks.fetch_add(static_cast<uint64_t>(ticks() - t0));
     static ULONGLONG lastTick = 0;
-    static uint64_t last[6] = {};
+    static uint64_t last[8] = {};
     const ULONGLONG nowTick = GetTickCount64();
     if (nowTick - lastTick >= 1000) {
-        const uint64_t c[6] = {maskProducerDraws.load(), maskProducerRefused.load(), maskCopiesMade.load(),
-                               maskReadsDone.load(),     maskTableWrites.load(),     maskTicks.load()};
+        const uint64_t c[8] = {maskProducerDraws.load(), maskProducerRefused.load(), maskCopiesMade.load(),
+                               maskReadsDone.load(),     maskTableWrites.load(),     maskTicks.load(),
+                               maskDepthFills.load(),    maskDepthRefused.load()};
         size_t known = 0;
         {
             std::lock_guard<std::mutex> lock(maskLock);
@@ -12844,11 +13099,13 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
         }
         logf(
             "d3d12 multiview: screen masks: per second: producer draws %llu (eye only %llu), index copies %llu, reads "
-            "back %llu, table descriptors written %llu, our CPU %.3f ms; slots resolved %llu of %zu known",
+            "back %llu, table descriptors written %llu, our CPU %.3f ms; slots resolved %llu of %zu known; MSAA depth "
+            "fills %llu (refused %llu)",
             static_cast<unsigned long long>(c[0] - last[0]), static_cast<unsigned long long>(c[1] - last[1]),
             static_cast<unsigned long long>(c[2] - last[2]), static_cast<unsigned long long>(c[3] - last[3]),
             static_cast<unsigned long long>(c[4] - last[4]), ms(c[5] - last[5]),
-            static_cast<unsigned long long>(__popcnt64(bits)), known);
+            static_cast<unsigned long long>(__popcnt64(bits)), known, static_cast<unsigned long long>(c[6] - last[6]),
+            static_cast<unsigned long long>(c[7] - last[7]));
         std::memcpy(last, c, sizeof(last));
         lastTick = nowTick;
     }
@@ -13860,32 +14117,59 @@ void msaa_again(List* l, ListState& s) {
     if (!msaa_setup()) return refuse("our pipelines aren't there");
     const std::shared_ptr<const RootShape> shape = shape_of(s.computeRoot);
     if (!shape) return refuse("its root signature isn't known");
-    int cbParam = -1, table = -1;
-    uint32_t at[4] = {};  // the multisampled scene, the depth, the history, the output: their descriptors in the table
+    int cbParam = -1;
     for (size_t i = 0; i < shape->params.size() && i < 64; ++i) {
         const TableShape& ts = shape->params[i];
         if (ts.rootCbv && ts.cbvReg == r.cbReg && ts.cbvSpace == r.cbSpace && s.computeKind[i] == 3)
             cbParam = static_cast<int>(i);
-        if (!ts.table || ts.sampler || ts.unbounded) continue;
-        uint32_t a[4];
-        bool all = srv_descriptor(ts, 0, r.msReg, a[0]) && srv_descriptor(ts, 0, r.depthReg, a[1]) &&
-                   srv_descriptor(ts, 0, r.historyReg, a[2]);
-        bool uav = false;
-        for (const TableShape::SrvRange& u : ts.uavRanges)
-            if (u.space == 0 && r.uavReg >= u.base && (u.count == UINT_MAX || r.uavReg - u.base < u.count))
-                a[3] = u.offset + (r.uavReg - u.base), uav = true;
-        if (all && uav && ts.count <= 64) table = static_cast<int>(i), std::memcpy(at, a, sizeof(at));
     }
     if (cbParam < 0) return refuse("its constant buffer isn't a root CBV set on this list");
-    if (table < 0 || !s.computeTables[table]) return refuse("its four bindings aren't in one bound table");
-    const TableShape& ts = shape->params[static_cast<size_t>(table)];
-    UINT base = 0;
-    const std::shared_ptr<HeapRec> heap = heap_at_gpu(s.computeTables[table], base);
-    if (!heap || !heap->tail) return refuse("its table's heap has no tail of ours");
+    // The four bindings (the multisampled scene, the depth, the history, the output): in one table or several, each
+    // table remade whole below (ACE's resolve isn't in one table: its SRVs and UAVs apart, or a table each).
+    MsaaPlaces places;
+    if (const char* placeWhy = msaa_places(*shape, r.msReg, r.depthReg, r.historyReg, r.uavReg, places)) {
+        static std::atomic<bool> layoutSaid{false};
+        if (!layoutSaid.exchange(true))
+            logf(
+                "d3d12 multiview: post: msaa: the game's resolve (cs %016llx): %s; its root signature's parameters: %s",
+                static_cast<unsigned long long>(pipe->hash), placeWhy, root_tables_text(*shape).c_str());
+        return refuse(placeWhy);
+    }
+    int tables[4] = {};
+    const uint32_t tableN = msaa_tables(places, tables);
+    struct Table {
+        int param = -1;
+        UINT base = 0;
+        std::shared_ptr<HeapRec> heap;
+    } tab[4];
+    for (uint32_t j = 0; j < tableN; ++j) {
+        tab[j].param = tables[j];
+        if (!s.computeTables[tables[j]]) return refuse("a table holding one of its four bindings isn't set");
+        tab[j].heap = heap_at_gpu(s.computeTables[tables[j]], tab[j].base);
+        if (!tab[j].heap || !tab[j].heap->tail) return refuse("its table's heap has no tail of ours");
+        if (tab[j].heap != tab[0].heap) return refuse("its tables are in more than one heap");
+    }
+    const auto tableOf = [&](int k) -> const Table& {
+        for (uint32_t j = 0; j < tableN; ++j)
+            if (tab[j].param == places.param[k]) return tab[j];
+        return tab[0];
+    };
+    const std::shared_ptr<HeapRec> heap = tab[0].heap;
     ViewRec rec[4];
-    for (int k = 0; k < 4; ++k)
-        if (base + at[k] >= heap->count || !rec_of(heap->ids[base + at[k]].load(std::memory_order_relaxed), rec[k]))
+    for (int k = 0; k < 4; ++k) {
+        const UINT at = tableOf(k).base + places.at[k];
+        if (at >= heap->count || !rec_of(heap->ids[at].load(std::memory_order_relaxed), rec[k]))
             return refuse("a binding's view wasn't seen made");
+    }
+    {
+        static std::atomic<bool> placesSaid{false};
+        if (tableN > 1 && !placesSaid.exchange(true))
+            logf(
+                "d3d12 multiview: post: msaa: the game's resolve (cs %016llx) binds its four bindings in %u tables "
+                "(parameters: scene %d, depth %d, history %d, output %d): each remade in our heap tail",
+                static_cast<unsigned long long>(pipe->hash), tableN, places.param[0], places.param[1], places.param[2],
+                places.param[3]);
+    }
     Room ms{}, dr{};
     ID3D12Resource* depthRoom = msaaDepthRoom.load(std::memory_order_relaxed);
     if (rec[0].kind != 1 || !room_of(rec[0].resource, &ms) || ms.samples < 2)
@@ -13978,8 +14262,11 @@ void msaa_again(List* l, ListState& s) {
         std::memcpy(cur, msaaF.cur, sizeof(cur));
         std::memcpy(was, msaaF.was, sizeof(was));
     }
-    // Our descriptors: the game's table remade (its four bindings ours or slice 1), then our depth copy's two.
-    const uint32_t n = ts.count + 2;
+    // Our descriptors: the game's tables remade (its four bindings ours or slice 1), then our depth copy's two.
+    uint32_t first[4] = {}, n = 0;  // each table's first descriptor in our span
+    for (uint32_t j = 0; j < tableN; ++j) first[j] = n, n += shape->params[static_cast<size_t>(tab[j].param)].count;
+    const uint32_t depthAt = n;
+    n += 2;
     uint32_t ring = 0;
     if (!ring_take(s, heap, n, ring)) {
         bump(kPostRingFull);
@@ -13987,28 +14274,33 @@ void msaa_again(List* l, ListState& s) {
     }
     const auto cpu = [&](uint32_t k) { return heap->cpu + static_cast<SIZE_T>(heap->count + ring + k) * heap->step; };
     const UINT64 gpu0 = heap->gpu + static_cast<UINT64>(heap->count + ring) * heap->step;
-    {
+    for (uint32_t j = 0; j < tableN; ++j) {
+        const TableShape& ts = shape->params[static_cast<size_t>(tab[j].param)];
+        const UINT base = tab[j].base;
+        // (this table's place of binding `b`, or none)
+        const auto bindingAt = [&](int b, uint32_t k) { return places.param[b] == tab[j].param && places.at[b] == k; };
         Own own;
         for (uint32_t k = 0; k < ts.count; ++k) {
             if (!(ts.used >> k & 1)) continue;
-            const D3D12_CPU_DESCRIPTOR_HANDLE dst{cpu(k)};
-            if (k == at[0]) {
+            const D3D12_CPU_DESCRIPTOR_HANDLE dst{cpu(first[j] + k)};
+            if (bindingAt(0, k)) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC v;
                 if (!room_slice_view(rec[0], v) || !safe_srv(kSiteRemake, rec[0].resource, &v))
                     return refuse("no slice-1 view of the multisampled scene colour");
                 srvOriginal(device.Get(), rec[0].resource, &v, dst);
-            } else if (k == at[1] || k == at[2]) {
+            } else if (bindingAt(1, k) || bindingAt(2, k)) {
+                const bool isDepth = bindingAt(1, k);
                 D3D12_SHADER_RESOURCE_VIEW_DESC v{};
-                v.Format = k == at[1] ? DXGI_FORMAT_R32_FLOAT
-                                      : (rec[2].srv.Format != DXGI_FORMAT_UNKNOWN ? rec[2].srv.Format : od.Format);
+                v.Format = isDepth ? DXGI_FORMAT_R32_FLOAT
+                                   : (rec[2].srv.Format != DXGI_FORMAT_UNKNOWN ? rec[2].srv.Format : od.Format);
                 v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 v.Shader4ComponentMapping =
-                    k == at[2] ? rec[2].srv.Shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    isDepth ? D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING : rec[2].srv.Shader4ComponentMapping;
                 v.Texture2D = {0, 1, 0, 0.0f};
-                ID3D12Resource* t = k == at[1] ? depth.Get() : hist.Get();
+                ID3D12Resource* t = isDepth ? depth.Get() : hist.Get();
                 if (!safe_srv(kSiteRemake, t, &v)) return refuse("safe validation refused our view");
                 srvOriginal(device.Get(), t, &v, dst);
-            } else if (k == at[3]) {
+            } else if (bindingAt(3, k)) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
                 v.Format = rec[3].uav.Format;
                 v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -14018,10 +14310,14 @@ void msaa_again(List* l, ListState& s) {
                 ViewRec other;
                 const uint32_t id = heap->ids[base + k].load(std::memory_order_relaxed);
                 const char* why = nullptr;
-                if (!rec_of(id, other) || !remake_descriptor(other, id, *heap, base + k, cpu(k), nullptr, nullptr, why))
+                if (!rec_of(id, other) ||
+                    !remake_descriptor(other, id, *heap, base + k, cpu(first[j] + k), nullptr, nullptr, why))
                     return refuse(why ? why : "a binding's view wasn't seen made");
             }
         }
+    }
+    {
+        Own own;
         D3D12_SHADER_RESOURCE_VIEW_DESC dv{};
         dv.Format = DXGI_FORMAT_R32_FLOAT;
         dv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
@@ -14032,8 +14328,8 @@ void msaa_again(List* l, ListState& s) {
         du.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         if (!safe_srv(kSiteRemake, depthRoom, &dv) || !safe_uav(kSiteRemake, depth.Get(), &du))
             return refuse("safe validation refused our depth copy's views");
-        srvOriginal(device.Get(), depthRoom, &dv, {cpu(ts.count)});
-        uavOriginal(device.Get(), depth.Get(), nullptr, &du, {cpu(ts.count + 1)});
+        srvOriginal(device.Get(), depthRoom, &dv, {cpu(depthAt)});
+        uavOriginal(device.Get(), depth.Get(), nullptr, &du, {cpu(depthAt + 1)});
     }
     // Our constants: k0 rows, k1 y up / resets / slot, k2 focus size and the eye split, each eye's boxes.
     uint32_t k[kMsaaConsts] = {};
@@ -14067,7 +14363,7 @@ void msaa_again(List* l, ListState& s) {
         computeUavOriginal(l, 2, cbVa);
         dispatchOriginal(l, 1, 1, 1);
         psoOriginal(l, msaaF.depthCopy.Get());
-        computeTableOriginal(l, 3, {gpu0 + static_cast<UINT64>(ts.count) * heap->step});
+        computeTableOriginal(l, 3, {gpu0 + static_cast<UINT64>(depthAt) * heap->step});
         dispatchOriginal(l, (2 * g.focusW + 7) / 8, (g.focusH + 7) / 8, 1);
         D3D12_RESOURCE_BARRIER mid[2] = {};
         mid[0].Transition = {cb.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -14076,7 +14372,9 @@ void msaa_again(List* l, ListState& s) {
         barrierOriginal(l, 2, mid);
         // The game's pipeline and arguments, its table ours and its constants ours: one focus view.
         restore_compute(l, s);
-        computeTableOriginal(l, static_cast<UINT>(table), {gpu0});
+        for (uint32_t j = 0; j < tableN; ++j)
+            computeTableOriginal(l, static_cast<UINT>(tab[j].param),
+                                 {gpu0 + static_cast<UINT64>(first[j]) * heap->step});
         computeCbvOriginal(l, static_cast<UINT>(cbParam), cbVa + static_cast<UINT64>(slot) * kMsaaSlotBytes);
         const uint32_t tx = pipe->threads[0] ? pipe->threads[0] : 8, ty = pipe->threads[1] ? pipe->threads[1] : 8;
         dispatchOriginal(l, (g.focusW + tx - 1) / tx, (g.focusH + ty - 1) / ty, 1);
@@ -14116,8 +14414,7 @@ void composite_not_said(const ListState& s, const char* why, const PassTally& t,
     bool readsFlags = false;
     if (flagsRoomsN.load(std::memory_order_relaxed)) {
         AcquireSRWLockShared(&flagsLock);
-        for (uint32_t i = 0; i < nRoomRead; ++i)
-            readsFlags = readsFlags || std::find(flagsRooms.begin(), flagsRooms.end(), roomRead[i]) != flagsRooms.end();
+        for (uint32_t i = 0; i < nRoomRead; ++i) readsFlags = readsFlags || flagsRooms.has(roomRead[i]);
         ReleaseSRWLockShared(&flagsLock);
     }
     if (!writesScene && !readsFlags) return;
@@ -18166,6 +18463,7 @@ void frame(const Geometry& g) {
         lastTick = now;
         log_rects();
         cull_second();
+        flags_second();
         uint64_t c[kCounts];
         for (uint32_t i = 0; i < kCounts; ++i) {
             const uint64_t v = count(static_cast<Count>(i));

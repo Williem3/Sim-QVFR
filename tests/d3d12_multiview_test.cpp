@@ -1245,6 +1245,178 @@ void post_logic_checks() {
             "must\n");
         check(ok, "msaa: (b) when the game's resolve was made again, (a) otherwise, off only on request");
     }
+    // MSAA x4 in the garage (f1d32's log, 14:31:58-14:32:28): the rooms made again at 4 samples (the depth D 4152x1667
+    // fmt 39 x4, the single-sample depth E fmt 41 12 mips); the game's depth resolve (cs af10a15a) reads D, writes E,
+    // kept single (the post chain off); its mip build (cs b2c420b3) kept single; the deferred shadow producer (vs
+    // 0a9f87a6 ps 0c302662) drawn per eye reads E at t0. Its focus draw read E's slice 1 as it was: never written, so
+    // no geometry and no shadows (the luma check: focus 1.5-2.5x the eye, then held). Now: E's slice 1 is filled from
+    // D's slice 1 first. Control: the rule before (every producer room read is slice 1 as it is).
+    {
+        const int dTag = 0, eTag = 0;
+        const void* D = &dTag;
+        const void* E = &eTag;
+        mv::SliceWrites w;
+        mv::slice_written(w, 1, true);  // (a clear of both slices at the room's creation)
+        mv::slice_written(w, 2, false, reinterpret_cast<const void*>(0xaf10), "the post chain off", D, 4);
+        mv::slice_written(w, 3, false, reinterpret_cast<const void*>(0xb2c4), "the post chain off");
+        mv::PassGraph graph;
+        graph.wrote(E, D);
+        std::vector<const void*> path;
+        const void* up = graph.ancestor(E, [&](const void* x) { return x == D; }, &path, 16);
+        const uint32_t passesUp = up ? static_cast<uint32_t>(path.size() - 1) : 0;
+        const char* why = nullptr;
+        const mv::ProducerRead msaa =
+            mv::producer_room_read(1, DXGI_FORMAT_R32_FLOAT, 4, DXGI_FORMAT_R32_TYPELESS, true, passesUp, false, why);
+        const char* whyDlaa = nullptr;
+        const mv::ProducerRead dlaa = mv::producer_room_read(1, DXGI_FORMAT_R32_FLOAT, 1, DXGI_FORMAT_R32_TYPELESS,
+                                                             true, passesUp, false, whyDlaa);
+        const char* w2 = nullptr;
+        const mv::ProducerRead chain =
+            mv::producer_room_read(1, DXGI_FORMAT_R32_FLOAT, 4, DXGI_FORMAT_R32_TYPELESS, true, 1, true, w2);
+        const mv::ProducerRead noLineage =
+            mv::producer_room_read(1, DXGI_FORMAT_R32_FLOAT, 4, DXGI_FORMAT_R32_TYPELESS, true, 0, false, w2);
+        const mv::ProducerRead half =
+            mv::producer_room_read(1, DXGI_FORMAT_R16_FLOAT, 4, DXGI_FORMAT_R32_TYPELESS, true, 1, false, w2);
+        const mv::ProducerRead otherSize =
+            mv::producer_room_read(1, DXGI_FORMAT_R32_FLOAT, 4, DXGI_FORMAT_R32_TYPELESS, false, 1, false, w2);
+        const mv::ProducerRead typedDepth =
+            mv::producer_room_read(1, DXGI_FORMAT_R32_FLOAT, 4, DXGI_FORMAT_D32_FLOAT, true, 1, false, w2);
+        const bool stale = mv::slice1_stale(w);
+        const bool ok = stale && passesUp == 1 && msaa == mv::ProducerRead::kFillFromMsDepth &&
+                        dlaa == mv::ProducerRead::kSlice1 && chain == mv::ProducerRead::kSlice1 &&
+                        noLineage == mv::ProducerRead::kSlice1 && half == mv::ProducerRead::kRefuse &&
+                        otherSize == mv::ProducerRead::kRefuse && typedDepth == mv::ProducerRead::kRefuse;
+        std::printf(
+            "d3d12 multiview gate msaa shadow producer: E slice1_stale=%d passes_up=%u msaa=%d (\"%s\") dlaa=%d "
+            "chain_on=%d no_lineage=%d r16=%d other_size=%d d32=%d -> %s\n",
+            stale, passesUp, static_cast<int>(msaa), why ? why : "-", static_cast<int>(dlaa), static_cast<int>(chain),
+            static_cast<int>(noLineage), static_cast<int>(half), static_cast<int>(otherSize),
+            static_cast<int>(typedDepth), ok ? "PASS" : "CHECK (see above)");
+        // (the rule before: the producer's focus draw read E's slice 1 whatever its freshness)
+        const bool oldFills = false;
+        std::printf(
+            "d3d12 multiview gate msaa shadow producer control: the rule before, E's stale slice 1 read as it is "
+            "(filled=%d) -> %s\n",
+            oldFills ? 1 : 0, oldFills || !stale ? "CHECK" : "FAIL as it must");
+        check(ok, "masks: under MSAA a producer's depth made from the multisampled depth gets its slice 1 filled");
+    }
+    // MSAA (b): the game's resolve (cs 363036f8, f1d32 14:32:00) binds t0 (the 4-sample scene), t2 (the depth), t3 (the
+    // history) and u0 (the output) with a root CBV b0, and was refused "its four bindings aren't in one bound table".
+    // Its tables found in every layout that can be remade: SRVs and UAVs in tables of their own (the order the bindings
+    // line printed them: t0-t3, u0-u1, the CBV), a table each, and one table. A table with a bindless range names why.
+    // Control: the rule before (all four in one table) on the split layout.
+    {
+        D3D12_DESCRIPTOR_RANGE1 srv4{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0};
+        D3D12_DESCRIPTOR_RANGE1 uav2{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0};
+        D3D12_DESCRIPTOR_RANGE1 both[2] = {srv4, uav2};
+        both[1].OffsetInDescriptorsFromTableStart = 4;
+        D3D12_DESCRIPTOR_RANGE1 unboundedSrv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,  UINT_MAX, 0, 1,
+                                             D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0};
+        D3D12_DESCRIPTOR_RANGE1 withBindless[2] = {srv4, unboundedSrv};
+        withBindless[1].OffsetInDescriptorsFromTableStart = 4;
+        const auto shapeOf = [](std::vector<D3D12_ROOT_PARAMETER1> p) {
+            D3D12_ROOT_SIGNATURE_DESC1 d{static_cast<UINT>(p.size()), p.data(), 0, nullptr,
+                                         D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            return mv::root_shape(d);
+        };
+        const auto table = [](UINT n, const D3D12_DESCRIPTOR_RANGE1* r) {
+            D3D12_ROOT_PARAMETER1 p{};
+            p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            p.DescriptorTable = {n, r};
+            return p;
+        };
+        D3D12_ROOT_PARAMETER1 cbv{};
+        cbv.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        const mv::RootShape split = shapeOf({table(1, &srv4), table(1, &uav2), cbv});
+        const mv::RootShape one = shapeOf({table(2, both), cbv});
+        D3D12_DESCRIPTOR_RANGE1 t0{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0},
+            t2 = t0, t3 = t0, u0{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0};
+        t2.BaseShaderRegister = 2;
+        t3.BaseShaderRegister = 3;
+        const mv::RootShape each = shapeOf({table(1, &t0), table(1, &t2), table(1, &t3), table(1, &u0), cbv});
+        const mv::RootShape bl = shapeOf({table(2, withBindless), table(1, &uav2), cbv});
+        mv::MsaaPlaces ps, po, pe, pb;
+        const char* ws = mv::msaa_places(split, 0, 2, 3, 0, ps);
+        const char* wo = mv::msaa_places(one, 0, 2, 3, 0, po);
+        const char* we = mv::msaa_places(each, 0, 2, 3, 0, pe);
+        const char* wb = mv::msaa_places(bl, 0, 2, 3, 0, pb);
+        int tabs[4] = {};
+        const uint32_t nSplit = mv::msaa_tables(ps, tabs);
+        int tabsE[4] = {};
+        const uint32_t nEach = mv::msaa_tables(pe, tabsE);
+        int tabsO[4] = {};
+        const uint32_t nOne = mv::msaa_tables(po, tabsO);
+        const bool ok = !ws && ps.param[0] == 0 && ps.param[1] == 0 && ps.param[2] == 0 && ps.param[3] == 1 &&
+                        ps.at[0] == 0 && ps.at[1] == 2 && ps.at[2] == 3 && ps.at[3] == 0 && nSplit == 2 && !wo &&
+                        nOne == 1 && po.at[3] == 4 && !we && nEach == 4 && pe.param[3] == 3 && wb &&
+                        std::strstr(wb, "bindless");
+        std::printf(
+            "d3d12 multiview gate msaa resolve tables: split %u table(s) (scene %d.%u depth %d.%u history %d.%u output "
+            "%d.%u), one %u, each %u, bindless \"%s\"; layout text \"%s\" -> %s\n",
+            nSplit, ps.param[0], ps.at[0], ps.param[1], ps.at[1], ps.param[2], ps.at[2], ps.param[3], ps.at[3], nOne,
+            nEach, wb ? wb : "-", mv::root_tables_text(split).c_str(), ok ? "PASS" : "CHECK (see above)");
+        // (the rule before: one table holding all four, or refused)
+        const auto oldOne = [](const mv::RootShape& shape) {
+            for (const mv::TableShape& ts : shape.params) {
+                if (!ts.table || ts.sampler || ts.unbounded) continue;
+                uint32_t a = 0;
+                bool all = mv::srv_descriptor(ts, 0, 0, a) && mv::srv_descriptor(ts, 0, 2, a) &&
+                           mv::srv_descriptor(ts, 0, 3, a),
+                     uav = false;
+                for (const mv::TableShape::SrvRange& u : ts.uavRanges) uav = uav || (u.space == 0 && u.base == 0);
+                if (all && uav && ts.count <= 64) return true;
+            }
+            return false;
+        };
+        std::printf(
+            "d3d12 multiview gate msaa resolve tables control: the rule before on the split layout, found=%d -> %s\n",
+            oldOne(split) ? 1 : 0, oldOne(split) ? "CHECK" : "FAIL as it must");
+        check(ok && oldOne(one) && !oldOne(split), "msaa (b): the resolve's bindings found across tables");
+    }
+    // Widened flags passes across rooms the game makes again (f1d32: the flags room made at 14:31:15, again at
+    // 14:31:59 with MSAA x4 and at 14:32:28 back to DLAA, each old one released): the list follows them, a texture
+    // later made at a released room's address isn't a flags room, and a ninth re-creation is still added. Each stereo
+    // draw in such a pass split or counted by why not. Control: the list before (never forgot, 8 at most).
+    {
+        const int roomA = 0, roomB = 0, roomC = 0;
+        mv::FlagsRoomList list;
+        std::vector<const void*> old;  // (the rule before)
+        const auto oldAdd = [&](const void* r) {
+            if (std::find(old.begin(), old.end(), r) == old.end() && old.size() < 8) old.push_back(r);
+        };
+        list.add(&roomA), oldAdd(&roomA);  // 14:31:15
+        list.add(&roomB), oldAdd(&roomB);  // 14:31:59 (MSAA x4)
+        list.forget(&roomA);               // (the DLAA room released)
+        list.add(&roomC), oldAdd(&roomC);  // 14:32:28 (DLAA again)
+        list.forget(&roomB);
+        const bool follows = list.has(&roomC) && !list.has(&roomA) && !list.has(&roomB);
+        mv::FlagsRoomList many;
+        int rooms[9] = {};
+        for (int& r : rooms) {
+            many.add(&r);
+            oldAdd(&r);
+        }
+        const bool ninth = many.has(&rooms[8]) && !many.has(&rooms[0]);
+        const bool oldNinth = std::find(old.begin(), old.end(), &rooms[8]) != old.end();
+        const bool oldStale = std::find(old.begin(), old.end(), &roomA) != old.end();
+        const bool split = mv::flags_split_why(true, true, true, true, false) == mv::kFlagsSplit;
+        const bool reasons = mv::flags_split_why(false, true, true, true, false) == mv::kFlagsNotDoubled &&
+                             mv::flags_split_why(true, true, false, false, false) == mv::kFlagsNoTwinRecord &&
+                             mv::flags_split_why(true, true, true, false, false) == mv::kFlagsFlagPending &&
+                             mv::flags_split_why(true, true, true, false, true) == mv::kFlagsFlagRefused &&
+                             mv::flags_split_why(true, false, true, true, false) == mv::kFlagsEyesOnlyPhase;
+        const bool ok = follows && ninth && split && reasons;
+        std::printf(
+            "d3d12 multiview gate flags rooms: re-created followed=%d, a released address flagged=%d, ninth added=%d; "
+            "split=%d, reasons named=%d -> %s\n",
+            follows ? 1 : 0, list.has(&roomA) ? 1 : 0, ninth ? 1 : 0, split ? 1 : 0, reasons ? 1 : 0,
+            ok ? "PASS" : "CHECK (see above)");
+        std::printf(
+            "d3d12 multiview gate flags rooms control: the list before, a released address flagged=%d, ninth "
+            "added=%d -> %s\n",
+            oldStale ? 1 : 0, oldNinth ? 1 : 0, oldStale && !oldNinth ? "FAIL as it must" : "CHECK");
+        check(ok && oldStale && !oldNinth, "flags: the rooms follow re-creation; every flags draw split or counted");
+    }
     // The resolve's constants for a focus view: a focus pixel's position rebuilt with the patched inverse is the point
     // the eye shows at the box's place; projected by the patched previous block it lands where last frame's box (moved)
     // shows that point. Control: the game's constants as they are (the eye's) put the history elsewhere.

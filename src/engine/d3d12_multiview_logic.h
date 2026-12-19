@@ -11,6 +11,7 @@
 #include <map>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -370,6 +371,78 @@ inline bool msaa_read_state(D3D12_RESOURCE_STATES st) {
 inline bool msaa_depth_viewable(DXGI_FORMAT f) {
     return f == DXGI_FORMAT_R32_TYPELESS;
 }
+
+// A mask producer's room read (focus screen masks): what its focus draw reads for it. Under MSAA the game makes its
+// single-sample depth (a 32-bit float room) from the multisampled depth with a compute pass the chain off keeps
+// single, so that room's slice 1 holds no focus depth: read as it is, a deferred shadow producer finds no geometry and
+// the focus views come out fully lit. Such a read gets its slice 1 filled first from the multisampled depth's slice 1
+// (sample 0, our compute); one made from that depth that can't be filled refuses the producer (its readers read the eye
+// masks). Every other read (single-sample depth, the chain on, no lineage to the multisampled depth) reads slice 1 as
+// before. `passesUp`: passes from the multisampled depth in the pass graph (0: no lineage).
+enum class ProducerRead : uint8_t { kSlice1, kFillFromMsDepth, kRefuse };
+inline ProducerRead producer_room_read(uint32_t samples, DXGI_FORMAT format, uint32_t depthSamples,
+                                       DXGI_FORMAT depthFormat, bool sameSize, uint32_t passesUp, bool chainOn,
+                                       const char*& why) {
+    if (depthSamples < 2)
+        return why = "the scene depth single-sample: its slice 1 read as before", ProducerRead::kSlice1;
+    if (chainOn) return why = "the post chain on: its writer made again on slice 1", ProducerRead::kSlice1;
+    if (!passesUp)
+        return why = "not made from the multisampled depth (no lineage): its slice 1 read as before",
+               ProducerRead::kSlice1;
+    if (passesUp > 2) return why = "three or more passes from the multisampled depth", ProducerRead::kRefuse;
+    if (samples != 1 || (format != DXGI_FORMAT_R32_FLOAT && format != DXGI_FORMAT_R32_TYPELESS))
+        return why = "made from the multisampled depth but not a single-sample 32-bit float texture",
+               ProducerRead::kRefuse;
+    if (!sameSize) return why = "not the multisampled depth's size", ProducerRead::kRefuse;
+    if (!msaa_depth_viewable(depthFormat))
+        return why = "the multisampled depth isn't R32_TYPELESS (no R32_FLOAT view of it)", ProducerRead::kRefuse;
+    return why = "made from the multisampled depth by a pass kept single: its slice 1 filled from the depth's slice 1",
+           ProducerRead::kFillFromMsDepth;
+}
+
+// Widened flags passes (ace_multiview_flags_eyes_game): why a stereo draw in one wasn't split (the eyes by the game's
+// pipeline, the focus views by its focus-flag twin), for the per-second line. kFlagsSplit: it was.
+enum FlagsSplitWhy : uint8_t {
+    kFlagsSplit,
+    kFlagsNotDoubled,     // the draw wasn't doubled at all (its twin not ready or refused, left to the eyes)
+    kFlagsNoTwinRecord,   // no twin record for its pipeline
+    kFlagsFlagPending,    // its focus-flag twin not made yet
+    kFlagsFlagRefused,    // its focus-flag twin refused
+    kFlagsEyesOnlyPhase,  // doubling off for the list, or the GPU profile's eyes-only phase
+    kFlagsWhys
+};
+inline constexpr const char* kFlagsSplitNames[kFlagsWhys] = {"split",
+                                                             "not doubled (its twin not ready or refused)",
+                                                             "no twin record",
+                                                             "its focus-flag twin not made yet",
+                                                             "its focus-flag twin refused",
+                                                             "doubling off or the GPU profile's eyes-only phase"};
+inline FlagsSplitWhy flags_split_why(bool doubled, bool doubling, bool twinRecord, bool flagTwin, bool flagRefused) {
+    if (!doubled) return kFlagsNotDoubled;
+    if (!twinRecord) return kFlagsNoTwinRecord;
+    if (!flagTwin) return flagRefused ? kFlagsFlagRefused : kFlagsFlagPending;
+    if (!doubling) return kFlagsEyesOnlyPhase;
+    return kFlagsSplit;
+}
+// The rooms widened flags passes drew into (their rect clears made whole). A room the game re-creates is added; one it
+// releases is forgotten (a texture made later at its address isn't a flags room); full, the oldest gives way.
+struct FlagsRoomList {
+    static constexpr size_t kMost = 8;
+    std::vector<const void*> rooms;
+    bool add(const void* r) {
+        if (!r || std::find(rooms.begin(), rooms.end(), r) != rooms.end()) return false;
+        if (rooms.size() >= kMost) rooms.erase(rooms.begin());
+        rooms.push_back(r);
+        return true;
+    }
+    bool forget(const void* r) {
+        const auto it = std::find(rooms.begin(), rooms.end(), r);
+        if (it == rooms.end()) return false;
+        rooms.erase(it);
+        return true;
+    }
+    bool has(const void* r) const { return std::find(rooms.begin(), rooms.end(), r) != rooms.end(); }
+};
 
 // Why scene_composite said no (null: it says yes), for its log line.
 inline const char* scene_composite_why(bool on, bool writesScene, uint32_t roomReads, uint32_t roomReadsDrawn,
@@ -849,6 +922,87 @@ inline RootShape root_shape(const D3D12_ROOT_SIGNATURE_DESC1& d) {
     }
     return shape;
 }
+// Where MSAA (b)'s four bindings sit (the multisampled scene, the depth, the history: SRVs of space 0; the output: a
+// UAV of space 0): each one's table parameter and descriptor in it, in one table or in several (SRVs in one table and
+// UAVs in another, or a table each). Each table must be bounded (64 descriptors or fewer, no bindless range): it is
+// remade whole in our heap tail. Null: all four found; else why not.
+struct MsaaPlaces {
+    int param[4] = {-1, -1, -1, -1};
+    uint32_t at[4] = {};
+};
+inline const char* msaa_places(const RootShape& shape, uint32_t msReg, uint32_t depthReg, uint32_t historyReg,
+                               uint32_t uavReg, MsaaPlaces& p) {
+    p = MsaaPlaces{};
+    const uint32_t srvRegs[3] = {msReg, depthReg, historyReg};
+    bool unboundedHas[4] = {};
+    for (size_t i = 0; i < shape.params.size() && i < 64; ++i) {
+        const TableShape& ts = shape.params[i];
+        if (!ts.table || ts.sampler) continue;
+        for (int k = 0; k < 4; ++k) {
+            uint32_t at = 0;
+            bool found = false;
+            if (k < 3) {
+                found = srv_descriptor(ts, 0, srvRegs[k], at);
+            } else {
+                for (const TableShape::SrvRange& u : ts.uavRanges)
+                    if (u.space == 0 && uavReg >= u.base && (u.count == UINT_MAX || uavReg - u.base < u.count))
+                        at = u.offset + (uavReg - u.base), found = true;
+            }
+            if (!found || p.param[k] >= 0) continue;
+            if (ts.unbounded || !ts.count || ts.count > 64 || at >= ts.count) {
+                unboundedHas[k] = true;
+                continue;
+            }
+            p.param[k] = static_cast<int>(i);
+            p.at[k] = at;
+        }
+    }
+    static constexpr const char* kNames[4] = {"the multisampled scene's SRV", "the depth's SRV", "the history's SRV",
+                                              "the output's UAV"};
+    for (int k = 0; k < 4; ++k)
+        if (p.param[k] < 0) {
+            static thread_local char text[160];
+            std::snprintf(text, sizeof(text), "%s is %s", kNames[k],
+                          unboundedHas[k] ? "in a table past 64 descriptors or with a bindless range (not remade)"
+                                          : "in no table of its root signature");
+            return text;
+        }
+    return nullptr;
+}
+// The parameters msaa_places found, each once, in order (1 to 4).
+inline uint32_t msaa_tables(const MsaaPlaces& p, int (&out)[4]) {
+    uint32_t n = 0;
+    for (int k = 0; k < 4; ++k)
+        if (p.param[k] >= 0 && std::find(out, out + n, p.param[k]) == out + n) out[n++] = p.param[k];
+    return n;
+}
+// A root signature's tables as text (their parameter, ranges and size): what an MSAA (b) refusal names.
+inline std::string root_tables_text(const RootShape& shape) {
+    std::string t;
+    char b[96];
+    for (size_t i = 0; i < shape.params.size() && i < 64; ++i) {
+        const TableShape& ts = shape.params[i];
+        if (!ts.table) {
+            std::snprintf(b, sizeof(b), "%s%zu: type %u", t.empty() ? "" : "; ", i, static_cast<unsigned>(ts.type));
+            t += b;
+            continue;
+        }
+        std::snprintf(b, sizeof(b), "%s%zu: table of %u%s%s", t.empty() ? "" : "; ", i, ts.count,
+                      ts.unbounded ? " (bindless or past 64)" : "", ts.sampler ? " (samplers)" : "");
+        t += b;
+        for (int uav = 0; uav < 2; ++uav)
+            for (const TableShape::SrvRange& r : uav ? ts.uavRanges : ts.srvRanges) {
+                if (r.count == UINT_MAX)
+                    std::snprintf(b, sizeof(b), " %c%u.. space%u at %u", uav ? 'u' : 't', r.base, r.space, r.offset);
+                else
+                    std::snprintf(b, sizeof(b), " %c%u-%u space%u at %u", uav ? 'u' : 't', r.base, r.base + r.count - 1,
+                                  r.space, r.offset);
+                t += b;
+            }
+    }
+    return t;
+}
+
 // Whether a draw under `shape` may write a UAV (its pixel shader: an OIT list, a counter): a UAV range in a bound table
 // (bounded or not), a root UAV set, or a heap its shaders index themselves. Such a draw is never made again.
 inline bool draw_may_write_uav(const RootShape& shape, const uint64_t* tables /* 64, 0: unbound */,

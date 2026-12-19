@@ -540,7 +540,12 @@ pass and switches them in. What each side does:
   sample 0 of the multisampled depth room's slice 1 into a depth of its own, and dispatches the game's pipeline over the
   focus view with its table pointing at the scene colour's slice 1, that depth, a history and an output of its own; the
   output becomes the next frame's history and the final pass reads it in place of the scene copy (the game's own filter
-  and history, as the eyes have them). **(a)** our box resolve of slice 1 (the scene copy), when
+  and history, as the eyes have them). Its four bindings may sit in one table or in several (its SRVs and UAVs in
+  tables of their own, or a table each): each table holding one is remade in the heap tail and set; a binding in a
+  table with a bindless range or past 64 descriptors refuses it, named once with the root signature's parameters
+  (`post: msaa: the game's resolve (cs H): <why>; its root signature's parameters: ...`), and the first run across
+  several tables says which (`post: msaa: the game's resolve (cs H) binds its four bindings in N tables (parameters:
+  ...)`). **(a)** our box resolve of slice 1 (the scene copy), when
   the resolve isn't one by structure or can't be made again this frame (the reason is logged: among them a typed
   `D32_FLOAT` depth room, which takes no `R32_FLOAT` view, and a room's state not known in the list nor exactly carried
   from the list closed last; a read-only depth's `DEPTH_READ` counts as a read state); **off** only with
@@ -798,7 +803,16 @@ pass and switches them in. What each side does:
   pipeline P's per-eye twin: a mask producer kept eye only (<why>)` (its reads can't all go to slice 1: a binding also
   read elsewhere, with a texel offset or by Load, or a bindless read at the eye-atlas UV; it is then doubled as before),
   and `screen masks: per second: producer draws N (eye only N), index copies N, reads back N, table descriptors
-  written N, our CPU T ms; slots resolved R of K known`. A mask made by a **compute** pass (an ambient-occlusion
+  written N, our CPU T ms; slots resolved R of K known; MSAA depth fills N (refused N)`. Under MSAA a producer's room
+  read made from the multisampled depth (the pass graph, two passes up at most) by a pass kept single (a single-sample
+  32-bit float depth of its size, as ACE's deferred shadows read) has no focus depth in its slice 1: before the
+  producer's focus draw the core fills that slice (mip 0, over both focus views) with sample 0 of the multisampled
+  depth's slice 1 (its compute, exact states only); one it can't fill refuses the producer, so its readers read the eye
+  masks, never a slice 1 that was never written. Each pipeline, room and verdict once: `screen masks: pipeline P, a
+  mask producer's read of room R (WxH fmt F, N sample(s), N mips) at tN spaceS: <verdict>[ -> filled (sample 0, our
+  compute)| -> NOT filled, the producer refused: <why>| -> the producer refused] (the multisampled depth D, N
+  sample(s), N pass(es) up)`; the texture it fills from, once per size: `screen masks: our depth texture for a producer
+  under MSAA made (WxH, R32_FLOAT)`. A mask made by a **compute** pass (an ambient-occlusion
   pass: a sample at a UV made from the thread id, a position rebuilt from its depth by a 4x4 block, a store at the
   thread's pixel) is recognised by structure and named, not made again: its mask stays the eye's (`screen masks:
   compute pipeline P (cs H, X x Y x Z threads) makes a screen-space mask from depth (... registers R ...): no compute
@@ -852,7 +866,10 @@ pass and switches them in. What each side does:
   change of the dev keys. A widened pass's stereo draws are split (`[experiment] ace_multiview_flags_eyes_game`, live,
   1 by default; 0 doubled by the twin as before): the eyes drawn by the game's own pipeline, the focus views by the
   pipeline's focus-flag twin (made for every stereo pipeline while it is on), as focus culling's split (`flags: a
-  widened flags pass's stereo draws split ...`, once; `flags eyes: ...` at each change). A rect clear of a widened
+  widened flags pass's stereo draws split ...`, once; `flags eyes: ...` at each change; each second with one drawn:
+  `flags: last second N widened flags draws split (...; N split calls made), M not split (<count> <why>, ...); N rect
+  clears made whole; N flags room(s)`). The flags rooms follow the game's re-created ones (a released room is
+  forgotten: `flags: room R released: no longer a flags room (N left)`), and a pass ends when another target is bound. A rect clear of a widened
   flags target is made whole too, so the halves never keep an older frame's flags (`flags: the game clears its flags
   room R with N rect(s) ...: cleared whole as well`, once). ACE's mod sets it.
   **The scene colour's composite** (no ABI field: `[experiment] ace_multiview_oit_composite`, live, 1 by default; 0 the
