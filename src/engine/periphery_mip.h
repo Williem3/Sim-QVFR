@@ -9,5 +9,7 @@ namespace simqvfr::mv12 {
 void set_periphery_mip(float eyeLevels);
 // The rain switches ([experiment] ace_multiview_flags_width, ace_multiview_oit_composite; live): d3d12_multiview.h's.
 void set_rain_switches(bool flagsWidth, bool oitComposite);
+// [experiment] ace_multiview_flags_eyes_game (live): d3d12_multiview.h's.
+void set_flags_eyes_game(bool on);
 
 }  // namespace simqvfr::mv12

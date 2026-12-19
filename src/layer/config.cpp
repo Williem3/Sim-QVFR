@@ -95,6 +95,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.outputDensityMax = ini_int(ini, kOutputDensityMax);
     l.mvFlagsWidth = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_width", 1, ini) != 0;
     l.mvOitComposite = GetPrivateProfileIntW(L"experiment", L"ace_multiview_oit_composite", 1, ini) != 0;
+    l.mvFlagsEyesGame = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_eyes_game", 1, ini) != 0;
     if (features.eyeOff)
         l.eyeOff = eye_off_from_ini(ini_int(ini, kEyeOff));
     if (features.showcase)
@@ -600,6 +601,7 @@ void load_experiment() {
     experiment.textureMatch = settings.textureMatch;
     mv12::set_periphery_mip(settings.peripheryDetail);  // (stored for the multi-view service; live from here on)
     mv12::set_rain_switches(settings.mvFlagsWidth, settings.mvOitComposite);
+    mv12::set_flags_eyes_game(settings.mvFlagsEyesGame);
     experiment.colorGrade = color_grade_bits(settings.color);
     set_car_lighting(settings.carLight);
     experiment.outputDensityMax = settings.outputDensityMax;

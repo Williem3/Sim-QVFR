@@ -358,6 +358,7 @@ struct LiveSettings {
     // [experiment] ace_multiview_flags_width and ace_multiview_oit_composite (dev A/B keys, live, 1 by default): the
     // multi-view service's rain switches (mv12::set_rain_switches); 0 restores the behaviour before them.
     bool mvFlagsWidth = true, mvOitComposite = true;
+    bool mvFlagsEyesGame = true;  // [experiment] ace_multiview_flags_eyes_game (mv12::set_flags_eyes_game)
     ColorGrade color;        // [quad] color_correction and its values (a game with GameFeatures::sharpening)
     CarLighting carLight;    // [quad] car_light and its values (a game with GameFeatures::carLighting)
     int outputDensityMax = 400;  // [quad] output_density_max, percent of the native eye (100: composed at native size)

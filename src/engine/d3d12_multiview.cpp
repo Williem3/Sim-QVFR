@@ -169,6 +169,7 @@ std::atomic<uint32_t> focusCullMode{0}, focusCullProofMode{0};
 std::atomic<bool> splitOff{false};
 std::atomic<bool> splitNoFocus{false};  // (the tests' control: a split draw's focus call left out)
 std::atomic<uint64_t> splitDraws{0}, splitIndirect{0}, splitCulled{0}, splitBlocked{0};
+std::atomic<uint64_t> flagsSplitDraws{0}, flagsRectClears{0};  // (widened flags passes: split, rect clears widened)
 // ... split draws whose focus views read the eye masks (no mask slot of ours to read); the tests' control: such a draw
 // a blocker, its focus views left out (the way before)
 std::atomic<uint64_t> splitEyeMasks{0};
@@ -2506,6 +2507,8 @@ void note_bias(const TwinShaders& t, const void* game, const char* which) {
 // Focus culling's split: a stereo pipeline's focus-flag twin (its focus views where row 6.x is 1, the game's instances
 // and layout as they are), made from the job's stream before the doubled twin rewrites its shaders and step rates.
 std::atomic<uint64_t> flagTwinsMade{0}, flagTwinsRefused{0};
+// ([experiment] ace_multiview_flags_eyes_game) widened flags passes split as focus culling's: flag twins made for them
+std::atomic<bool> flagsEyesGame{true};
 void make_flag_twin(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
     const bool bias = mipTwins.load(std::memory_order_relaxed);
@@ -2549,7 +2552,8 @@ void make_flag_twin(Job& job) {
              static_cast<void*>(pso), f.fromCache ? "from the disk cache" : "rewritten");
 }
 void make_twin_now(Job& job) {
-    if (!job.perEye && focusCullMode.load(std::memory_order_relaxed)) make_flag_twin(job);
+    if (!job.perEye && (focusCullMode.load(std::memory_order_relaxed) || flagsEyesGame.load(std::memory_order_relaxed)))
+        make_flag_twin(job);
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
     // (per-eye twins draw the focus views only: the eyes stay the game's pipeline, unbiased)
     const bool bias = !job.perEye && mipTwins.load(std::memory_order_relaxed);
@@ -3623,6 +3627,9 @@ struct ListState {
     ID3D12PipelineState* splitTwin = nullptr;
     // (texture detail per view, latched with split) the eyes drawn by the focus-flag twin too, its flag-0 constants
     bool splitEyesTwin = false;
+    // A widened flags pass bound now (its quarter-width pair widened), and this draw split for it outside a split list
+    // (ace_multiview_flags_eyes_game: the eyes by the game's pipeline, the focus views by the flag twin).
+    bool flagsPass = false, flagsSplit = false;
     std::shared_ptr<CullSetup> cullSetup;  // (stage 3) the setup whose counts' template this list copied last
     // (stage 3) what this list did to a setup's commands, in its order, checked at its submission: our finalize into
     // them, whole or not; a write by another pipeline (ours then differ); a focus draw from ours.
@@ -5530,19 +5537,44 @@ void quarter_widened(const ListState& s, const D3D12_VIEWPORT& was, uint64_t wid
             "read that room at the pixel see the scene at full width",
             was.Width, was.Height, static_cast<unsigned long long>(width), static_cast<void*>(s.targetRooms[0]));
 }
+// The game clearing a widened flags target with rects (its quarter pair): the target cleared whole too, so the halves
+// we widened its pair to never keep an older frame's flags (car shapes that lag the head in the spray).
+std::atomic<bool> flagsRectWhole{true};  // (the tests' control: false leaves the game's rect clear as it is)
+std::atomic<bool> flagsTestAll{false};   // (the tests: every stereo pass a widened flags pass, its target a flags room)
+void flags_rect_clear(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, const FLOAT c[4], UINT n, const D3D12_RECT* r) {
+    if (!flagsWidthOn.load(std::memory_order_relaxed) || !flagsRectWhole.load(std::memory_order_relaxed)) return;
+    View v;
+    if (!view_of(h, v) || v.depth) return;
+    AcquireSRWLockShared(&flagsLock);
+    const bool flags = flagsTestAll.load(std::memory_order_relaxed) ||
+                       std::find(flagsRooms.begin(), flagsRooms.end(), v.resource) != flagsRooms.end();
+    ReleaseSRWLockShared(&flagsLock);
+    if (!flags) return;
+    clearRtvOriginal(l, h, c, 0, nullptr);
+    flagsRectClears.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<bool> rectSaid{false};
+    if (!rectSaid.exchange(true))
+        logf(
+            "d3d12 multiview: flags: the game clears its flags room %p with %u rect(s) (the first %ld,%ld-%ld,%ld): "
+            "cleared whole as well (the halves its quarter pair is widened to)",
+            static_cast<void*>(v.resource), n, r[0].left, r[0].top, r[0].right, r[0].bottom);
+}
 void STDMETHODCALLTYPE scissorsHook(List* l, UINT n, const D3D12_RECT* r);
 void STDMETHODCALLTYPE viewportsHook(List* l, UINT n, const D3D12_VIEWPORT* v) {
     HookClock clock(kHookLists);
     if (ownCalls) return viewportsOriginal(l, n, v);
     ListState& s = state_of(l);
     D3D12_VIEWPORT wide[2];
+    s.flagsPass = false;
     if (n == 2 && v)
         if (const uint64_t w = quarter_target_width(s); w && quarter_stereo_widen(v, w, wide)) {
             quarter_widened(s, v[0], w);
             v = wide;
+            s.flagsPass = true;
         }
     s.stereo = is_active() && opts.bind && opts.rooms && geometryKnown.load(std::memory_order_acquire) &&
                stereo_viewports(n, v);
+    if (s.stereo && flagsTestAll.load(std::memory_order_relaxed)) s.flagsPass = true;
     s.vpCount = n;
     if (n && v) s.vp0 = v[0];
     s.vpN = v ? std::min<UINT>(n, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) : 0;
@@ -5704,6 +5736,7 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
         D3D12_VIEWPORT wide[2];
         if (quarter_stereo_widen(was, w, wide)) {
             viewportsHook(l, 2, wide);
+            s.flagsPass = true;  // (widened here: viewportsHook saw a pair already the halves' width)
             if (s.scN == 2) {
                 const D3D12_RECT rects[2] = {s.scs[0], s.scs[1]};
                 scissorsHook(l, 2, rects);
@@ -5716,6 +5749,8 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
                                     const D3D12_RECT* r) {
     HookClock clock(kHookLists);
     clearRtvOriginal(l, h, c, n, r);
+    if (!ownCalls && n && r && (flagsRoomsN.load(std::memory_order_relaxed) || flagsTestAll.load()))
+        flags_rect_clear(l, h, c, n, r);
     if (!ownCalls && aa_auto())
         if (ID3D12Resource* t = aa_target_of(h)) note_any_write(state_of(l), t);
     if (!ownCalls && mask_writers_on())
@@ -5896,13 +5931,26 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
         not_doubled(s, kBlockInstances, "more than 2^31 instances");
         return nullptr;
     }
-    if (s.split) {  // (focus culling's split: the focus-flag twin, or the eyes alone by the game's pipeline)
+    s.flagsSplit = false;
+    // (a widened flags pass outside a split list: split when its flag twin is there, else doubled as before)
+    const bool flagsOnly = !s.split && s.flagsPass && flagsEyesGame.load(std::memory_order_relaxed);
+    if (s.split ||
+        flagsOnly) {  // (focus culling's split: the focus-flag twin, or the eyes alone by the game's pipeline)
         std::shared_ptr<Twin> t;
         AcquireSRWLockShared(&twinLock);
         if (const auto it = twins.find(s.gamePso); it != twins.end()) t = it->second;
         ReleaseSRWLockShared(&twinLock);
         s.splitTwin = t ? t->flagPso.load(std::memory_order_acquire) : nullptr;
-        if (!s.splitTwin) {
+        if (flagsOnly) {
+            s.flagsSplit = s.splitTwin != nullptr;
+            static std::atomic<bool> flagsSaid{false};
+            if (s.flagsSplit && !flagsSaid.exchange(true))
+                logf(
+                    "d3d12 multiview: flags: a widened flags pass's stereo draws split "
+                    "(ace_multiview_flags_eyes_game=1): "
+                    "the eyes by the game's own pipeline (pipeline %p), the focus views by its focus-flag twin %p",
+                    static_cast<void*>(s.gamePso), static_cast<void*>(s.splitTwin));
+        } else if (!s.splitTwin) {
             if (t && t->flagRefused.load() && !splitOff.exchange(true))
                 logf(
                     "d3d12 multiview: focus cull: split OFF for the session (pipeline %p's focus-flag twin refused); "
@@ -6042,10 +6090,11 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     ID3D12PipelineState* twin = before_draw(l, s, i);
     // (the GPU profile's P5: stereo direct draws for the eyes only, as P2 draws them)
     if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // one draw, four views: 2 x id + focus
-        if (s.split) {  // (focus culling's split: the eyes by the game's pipeline, the focus views by its flag twin)
+        if (s.split || s.flagsSplit) {  // (focus culling's split, or a widened flags pass's: the eyes by the game's
+                                        // pipeline, the focus views by its flag twin)
             const auto again = [&] { drawOriginal(l, v, i, sv, si); };
             split_draw(l, s, again, again);
-            splitDraws.fetch_add(1, std::memory_order_relaxed);
+            (s.split ? splitDraws : flagsSplitDraws).fetch_add(1, std::memory_order_relaxed);
             return;
         }
         focus_pass(l, s, twin);
@@ -6074,10 +6123,10 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
     if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // (P5: as drawHook)
-        if (s.split) {                                                      // (as drawHook)
+        if (s.split || s.flagsSplit) {                                      // (as drawHook)
             const auto again = [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); };
             split_draw(l, s, again, again);
-            splitDraws.fetch_add(1, std::memory_order_relaxed);
+            (s.split ? splitDraws : flagsSplitDraws).fetch_add(1, std::memory_order_relaxed);
             return;
         }
         focus_pass(l, s, twin);
@@ -6129,6 +6178,15 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
             twin = nullptr;  // (it draws nothing: as the game made it in either mode)
         } else {
             stereoRoomDraws.fetch_add(1, std::memory_order_relaxed);
+            if (s.flagsSplit && !s.split && s.doubling && !prof::phase_ei_eyes_only(s.profPhase)) {
+                // (a widened flags pass: as the split below, no culled commands)
+                ei_cut(s, kEiCutOtherEi);
+                const auto again = [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); };
+                split_draw(l, s, again, again);
+                flagsSplitDraws.fetch_add(1, std::memory_order_relaxed);
+                unknownWrites.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             if (s.split && s.doubling && !prof::phase_ei_eyes_only(s.profPhase)) {
                 // Focus culling's split: no argument copy, no doubled instances: the game's call for the eyes, the
                 // same call under the flag twin for the focus views.
@@ -19096,6 +19154,22 @@ void set_focus_cull(uint32_t cullMode, uint32_t proof, const FocusCullTest& test
             "buffers, logged at its submission",
             static_cast<unsigned long long>(frames.load() + test.traceIn), test.traceIn);
     }
+}
+FlagsCounts flags_counts() {
+    return {flagsSplitDraws.load(), flagsRectClears.load()};
+}
+void set_flags_test_all(bool on) {
+    flagsTestAll.store(on);
+}
+void set_flags_rect_clear(bool whole) {
+    flagsRectWhole.store(whole);
+}
+void set_flags_eyes_game(bool on) {
+    if (flagsEyesGame.exchange(on) != on)
+        logf("d3d12 multiview: flags eyes: a widened flags pass's stereo draws %s (ace_multiview_flags_eyes_game=%d)",
+             on ? "split: the eyes by the game's pipeline, the focus views by its flag twin"
+                : "doubled by its twin as before",
+             on ? 1 : 0);
 }
 void set_rain_switches(bool flagsWidth, bool oitComposite) {
     const bool a = flagsWidthOn.exchange(flagsWidth), b = oitCompositeOn.exchange(oitComposite);

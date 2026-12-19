@@ -489,6 +489,21 @@ void set_periphery_mip(float eyeLevels);
 // draw into the stereo-drawn scene colour, reading rooms drawn this frame or last) made again on slice 1 with the chain
 // off. 0 restores the behaviour before them. Each change logged.
 void set_rain_switches(bool flagsWidth, bool oitComposite);
+// [experiment] ace_multiview_flags_eyes_game (live, 1 by default): a widened flags pass's stereo draws drawn for the
+// eyes by the game's own pipeline (as without multi-view) and for the focus views by the pipeline's focus-flag twin
+// (made for every stereo pipeline while on); 0: drawn by the doubled twin as before. Logged on a change.
+void set_flags_eyes_game(bool on);
+// The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
+// pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
+// default) or left as the game made them (the control).
+void set_flags_test_all(bool on);
+void set_flags_rect_clear(bool whole);
+// Widened flags passes' stereo draws split (the eyes by the game's pipeline, the focus views by its flag twin) and the
+// game's rect clears of a widened flags target cleared whole, so far (not ABI counters: internal).
+struct FlagsCounts {
+    uint64_t splitDraws = 0, rectClears = 0;
+};
+FlagsCounts flags_counts();
 void set_periphery_mip_twins(bool on);
 struct PeripheryMipCounts {
     bool on = false;        // the twins carry the bias (the mod's opt-in, not taken out)

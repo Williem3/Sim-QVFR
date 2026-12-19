@@ -6345,7 +6345,9 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
             }
             // The template's objectDataAddress (the object data) and startInstanceLocation (entry c's first instance).
             objectDataVa = objData->GetGPUVirtualAddress();
-            // (lst: the list it records into; submit false: left closed for the caller to submit)
+            // (lst: the list it records into; submit false: left closed for the caller to submit; rectClear: the colour
+            // cleared over the left eye only, no draws)
+            bool rectClear = false;
             auto drawsInto = [&](ID3D12CommandAllocator* alloc, ID3D12GraphicsCommandList* lst, bool submit) {
                 alloc->Reset();
                 lst->Reset(alloc, objPso.Get());
@@ -6356,7 +6358,8 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                 lst->ResourceBarrier(1, &b);
                 const float clear[4] = {-1, -1, -1, -1};
                 lst->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
-                lst->ClearRenderTargetView(rtv, clear, 0, nullptr);
+                const D3D12_RECT pair{0, 0, LONG(kEye), LONG(kEye)};
+                lst->ClearRenderTargetView(rtv, clear, rectClear ? 1 : 0, rectClear ? &pair : nullptr);
                 lst->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
                 lst->SetGraphicsRootSignature(objRoot.Get());
                 lst->SetGraphicsRootShaderResourceView(0, objData->GetGPUVirtualAddress());
@@ -6371,10 +6374,12 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                 lst->IASetVertexBuffers(0, 2, vbvs);
                 const D3D12_INDEX_BUFFER_VIEW ibv{quadIb->GetGPUVirtualAddress(), sizeof(idx), DXGI_FORMAT_R16_UINT};
                 lst->IASetIndexBuffer(&ibv);
-                for (UINT c = 0; c < 4; ++c) lst->ExecuteIndirect(osig.Get(), 1, commands.Get(), c * 32, nullptr, 0);
+                for (UINT c = 0; c < 4 && !rectClear; ++c)
+                    lst->ExecuteIndirect(osig.Get(), 1, commands.Get(), c * 32, nullptr, 0);
                 // (root arguments an ExecuteIndirect set are undefined after it: set again, as a game must)
                 lst->SetGraphicsRootShaderResourceView(0, objData->GetGPUVirtualAddress());
-                lst->DrawIndexedInstanced(6, 2, 0, 0, 20);  // (entry 5's instance, a direct stereo draw)
+                if (!rectClear)
+                    lst->DrawIndexedInstanced(6, 2, 0, 0, 20);  // (entry 5's instance, a direct stereo draw)
                 std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
                 lst->ResourceBarrier(1, &b);
                 lst->Close();
@@ -6434,6 +6439,67 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
             std::printf("d3d12 multiview gate FC2 split control: the focus call left out, slice 1 differs %d -> %s\n",
                         dh, dh > 0 ? "FAIL as it must" : "CHECK (slice 1 matched without its focus draws)");
             check(dh > 0, "focus cull stage 2 control: without the flag twin's call the focus views stay empty");
+            // ACE's flags pass (here every stereo pass taken as one: this atlas is too small for a quarter pair, the
+            // widening itself has its own gate). With ace_multiview_flags_eyes_game=1 (no focus culling) its draws are
+            // split: the eyes by the game's pipeline, the focus views by the flag twin; both slices as the doubled
+            // route. Control: 0, the doubled twin draws them (nothing split). Then the game's clear over the left eye
+            // only, no draws: the target cleared whole; control: the rect clear as the game made it keeps last frame's
+            // right eye (a widened flags target's right half: older frames' car shapes).
+            {
+                mv::set_flags_test_all(true);
+                mv::set_flags_eyes_game(true);
+                const uint64_t f0 = mv::flags_counts().splitDraws;
+                const Picture flagsSplit = picture(0, 0, plain, "flags: split");
+                const uint64_t f1 = mv::flags_counts().splitDraws;
+                mv::set_flags_eyes_game(false);
+                const Picture flagsTwin = picture(0, 0, plain, "flags: doubled (control)");
+                const uint64_t f2 = mv::flags_counts().splitDraws;
+                mv::set_flags_eyes_game(true);
+                const int fs0 = differ(doubledRoute.s0, flagsSplit.s0), fs1 = differ(doubledRoute.s1, flagsSplit.s1);
+                const bool flagsOk = flagMade && f1 - f0 == 10 && fs0 == 0 && fs1 == 0 && drawn(flagsSplit.s0) > 0 &&
+                                     flagsSplit.errors == 0;
+                std::printf(
+                    "d3d12 multiview gate flags eyes: split draws=%llu of 10; slice 0 differs %d, slice 1 differs %d "
+                    "from the doubled route (drawn %d px) errors=%d -> %s\n",
+                    static_cast<unsigned long long>(f1 - f0), fs0, fs1, drawn(flagsSplit.s0), flagsSplit.errors,
+                    flagsOk ? "PASS" : "CHECK");
+                std::printf(
+                    "d3d12 multiview gate flags eyes control: ace_multiview_flags_eyes_game=0, split draws=%llu (the "
+                    "doubled twin drew them; slice 0 differs %d from the doubled route on WARP) -> %s\n",
+                    static_cast<unsigned long long>(f2 - f1), differ(doubledRoute.s0, flagsTwin.s0),
+                    f2 == f1 ? "FAIL as it must" : "CHECK (split anyway)");
+                check(flagsOk, "flags: a widened flags pass's eyes by the game's pipeline, focus by the flag twin");
+                check(f2 == f1, "flags control: off, the doubled twin draws the flags pass");
+                auto staleRight = [&](bool wholeClear) {
+                    mv::set_flags_rect_clear(wholeClear);
+                    picture(0, 0, plain, "flags: drawn");
+                    rectClear = true;
+                    draws();
+                    rectClear = false;
+                    mv::frame_from(g, 1.0, 0);
+                    const std::vector<float> s0 = read_slice(r, colour.Get(), 0);
+                    int right = 0;  // (pixels of the right half not the clear colour)
+                    for (size_t i = 0; i < s0.size(); i += 4)
+                        right += (i / 4) % kAtlasW >= kEye && s0[i] != -1.0f ? 1 : 0;
+                    mv::set_flags_rect_clear(true);
+                    return right;
+                };
+                const uint64_t rc0 = mv::flags_counts().rectClears;
+                const int stale = staleRight(true);
+                const uint64_t rc1 = mv::flags_counts().rectClears;
+                const int staleCtl = staleRight(false);
+                std::printf(
+                    "d3d12 multiview gate flags rect clear: the left eye's rect cleared, right half left drawn %d px, "
+                    "clears widened %llu -> %s\n",
+                    stale, static_cast<unsigned long long>(rc1 - rc0), stale == 0 && rc1 > rc0 ? "PASS" : "CHECK");
+                std::printf(
+                    "d3d12 multiview gate flags rect clear control: the rect as the game made it, right half "
+                    "left drawn %d px -> %s\n",
+                    staleCtl, staleCtl > 0 ? "FAIL as it must" : "CHECK (nothing left: the gate can't tell)");
+                check(stale == 0 && rc1 > rc0, "flags: a rect clear of a widened flags target clears the halves too");
+                check(staleCtl > 0, "flags control: the game's rect clear alone leaves last frame's right half");
+                mv::set_flags_test_all(false);
+            }
             // Texture detail per view in a split list: the eyes drawn by the focus-flag twin with its flag-0 constants
             // (every stereo draw alike) must give the game's eyes exactly (positions, targets), and the focus views
             // as before; the eye calls counted. (This pipeline's twins carry no bias: the picture is the game's.)

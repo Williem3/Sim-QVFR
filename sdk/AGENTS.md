@@ -849,7 +849,12 @@ pass and switches them in. What each side does:
   multiview: flags: a stereo pair a quarter of its target wide (WxH each in a N-wide room R) widened to the target's
   halves ...` (once per room), `flags: pipeline P (vs H ps H) reads the flags room R (a stereo|one-viewport|other
   draw, N viewport(s))` (once per pipeline, 48 at most: which draws read those rooms), `rain switches: ...` at each
-  change of the dev keys. ACE's mod sets it.
+  change of the dev keys. A widened pass's stereo draws are split (`[experiment] ace_multiview_flags_eyes_game`, live,
+  1 by default; 0 doubled by the twin as before): the eyes drawn by the game's own pipeline, the focus views by the
+  pipeline's focus-flag twin (made for every stereo pipeline while it is on), as focus culling's split (`flags: a
+  widened flags pass's stereo draws split ...`, once; `flags eyes: ...` at each change). A rect clear of a widened
+  flags target is made whole too, so the halves never keep an older frame's flags (`flags: the game clears its flags
+  room R with N rect(s) ...: cleared whole as well`, once). ACE's mod sets it.
   **The scene colour's composite** (no ABI field: `[experiment] ace_multiview_oit_composite`, live, 1 by default; 0 the
   rule before it). With the chain off, a full-screen draw into the stereo-drawn scene colour whose every room read was
   a target (any render target or the depth, not only the first: ACE's per-eye transparents write accumulation and
