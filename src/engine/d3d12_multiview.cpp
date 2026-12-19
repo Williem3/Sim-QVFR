@@ -168,6 +168,10 @@ std::atomic<uint32_t> focusCullMode{0}, focusCullProofMode{0};
 std::atomic<bool> splitOff{false};
 std::atomic<bool> splitNoFocus{false};  // (the tests' control: a split draw's focus call left out)
 std::atomic<uint64_t> splitDraws{0}, splitIndirect{0}, splitCulled{0}, splitBlocked{0};
+// ... split draws whose focus views read the eye masks (no mask slot of ours to read); the tests' control: such a draw
+// a blocker, its focus views left out (the way before)
+std::atomic<uint64_t> splitEyeMasks{0};
+std::atomic<bool> splitMasksBlock{false};
 // (stage 3) a split focus ExecuteIndirect drawn from the game's, by why (CullLeft, d3d12_multiview.h); lists that drew
 // from ours submitted when the last finalize submitted for those commands wasn't whole; focus draws from ours whose
 // culling's geometry slot isn't their focus constants' (at submission)
@@ -291,9 +295,11 @@ enum Said {
     kSayMaskTexChange,   // (a mask index's texture changed: resource, size or room)
     kSayAoDispatch,      // (a compute producer's dispatch and the ones after it, their bindings)
     kSayAoValues,        // (... its constant-buffer rows, read back)
-    kSayAoPerFrame       // (... its dispatches per frame)
+    kSayAoPerFrame,      // (... its dispatches per frame)
+    kSaySplitEyeMasks,   // (a split draw's focus views drawn with no mask slot resolved: the eye masks)
+    kSayCount
 };
-static_assert(kSayAoPerFrame < 128, "said[] holds every Said");
+static_assert(kSayCount <= 128, "said[] holds every Said");
 
 struct Room {
     DXGI_FORMAT format;
@@ -443,9 +449,11 @@ std::unordered_map<SIZE_T, uint32_t> rtvSlotOf, dsvSlotOf;
 // ---- the constants: an upload ring, four views a frame (flag 0, flag 1, then each eye's own for its per-eye
 // twins: F1b stage 2), zero (flag 0) until the first frame ----
 // (4, 5: each eye's per-eye rows with no mask slot resolved; then, for a mask producer's twin, each eye's rows with
-// row 7.w each pattern of kMaskUnmappedPlaces bits: its mapped bindings read at the eye's resolution)
+// row 7.w each pattern of kMaskUnmappedPlaces bits: its mapped bindings read at the eye's resolution; last, flag 1 with
+// no mask slot resolved: a split draw's focus views where the mask table isn't ours to read, the eye masks)
 constexpr uint32_t kMaskUnmappedPlaces = 4;
-constexpr uint32_t kViewsPerFrame = 6 + 2 * (1u << kMaskUnmappedPlaces);
+constexpr uint32_t kRowFocusNoMasks = 6 + 2 * (1u << kMaskUnmappedPlaces);
+constexpr uint32_t kViewsPerFrame = kRowFocusNoMasks + 1;
 
 constexpr uint32_t kFrames = 8;
 SRWLOCK constantsLock = SRWLOCK_INIT;
@@ -582,6 +590,11 @@ D3D12_GPU_VIRTUAL_ADDRESS per_eye_producer_cbv(uint32_t slot, int eye, uint32_t 
     const uint32_t at =
         6 + static_cast<uint32_t>(eye) * (1u << kMaskUnmappedPlaces) + (unmapped & ((1u << kMaskUnmappedPlaces) - 1));
     return va ? va + (slot * kViewsPerFrame + at) * kCbvBytes : 0;
+}
+// Flag 1 with no mask slot resolved (the stereo rows of per_eye_cbv(masks false)): the focus views read the eye masks.
+D3D12_GPU_VIRTUAL_ADDRESS focus_no_masks_cbv(uint32_t slot) {
+    const D3D12_GPU_VIRTUAL_ADDRESS va = constantsVa.load(std::memory_order_acquire);
+    return va ? va + (slot * kViewsPerFrame + kRowFocusNoMasks) * kCbvBytes : 0;
 }
 D3D12_GPU_VIRTUAL_ADDRESS cbv(bool focus) {
     return cbv_at(frameSlot.load(std::memory_order_acquire), focus);
@@ -3324,6 +3337,9 @@ struct ListState {
     ID3D12PipelineState* boundTwin = nullptr;
     uint32_t cbvSlot = UINT32_MAX;
     bool cbvMasksOff = false;  // (focus screen masks: the focus constants bound are the flag-0 ones, no slot resolved)
+    // (focus screen masks) the last focus_pass's mask_bind: 2 our table read (or no masks), 1 a table bound but none of
+    // ours to read, 0 none bound
+    int maskBound = 2;
     // Focus screen masks: our table's parameter in the bound root signature (UINT32_MAX: none), and the table set there.
     uint32_t maskIndex = UINT32_MAX;
     UINT64 maskTable = 0;
@@ -5435,12 +5451,16 @@ bool focus_pass(List* l, ListState& s, ID3D12PipelineState* twin) {
     // Focus screen masks: a twin reading masks gets our table (its indices copied first: a dispatch of ours, before
     // the twin is bound). In a heap without our table the flag-0 constants (no slot resolved: the eye masks).
     bool masksOff = false;
+    s.maskBound = 2;
     if (opts.screenMasks && s.maskIndex != UINT32_MAX) {
         if (s.maskFor != s.gamePso) {
             s.maskInfo = twin_masks(s.gamePso);
             s.maskFor = s.gamePso;
         }
-        if (s.maskInfo && !s.maskInfo->reads.empty()) masksOff = mask_bind(l, s, *s.maskInfo, s.focusSlot) != 2;
+        if (s.maskInfo && !s.maskInfo->reads.empty()) {
+            s.maskBound = mask_bind(l, s, *s.maskInfo, s.focusSlot);
+            masksOff = s.maskBound != 2;
+        }
     }
     if (s.boundTwin != twin) {
         psoOriginal(l, twin);
@@ -5475,31 +5495,36 @@ void first_doubled(const char* what, UINT instances) {
 // with the same arguments (row 6.x 1 in the focus constants). `focusDraw` may draw from other arguments (stage 3).
 // Texture detail per view (splitEyesTwin): the flag twin draws the eyes too, with the flag-0 constants (its eyes' mip
 // bias; positions and targets as the game's), every stereo draw of the list alike, then the focus constants again.
+// Focus screen masks with no slot of ours to read here (mask_bind 1: no slot resolved, masks suspended, a heap without
+// our table or another heap): the focus views drawn with flag 1 and no slot resolved, reading the eye masks. Only with
+// no table bound at all (0) is the draw a blocker.
 template <class Eyes, class Focus>
 bool split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {  // (false: the focus call not made)
-    bool focus = false;
+    bool ok;
     if (s.splitEyesTwin) {
-        const bool ok = focus_pass(l, s, s.splitTwin);  // (the twin, its mask table when it reads one)
+        ok = focus_pass(l, s, s.splitTwin);  // (the twin, its mask table when it reads one)
         l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, false));
         eyes();
         mipEyeDraws.fetch_add(1, std::memory_order_relaxed);
         l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, ok));
-        if (!ok) {
-            splitBlocked.fetch_add(1, std::memory_order_relaxed);
-            not_doubled(s, "a split draw without its focus constants (the mask table not bound)", true);
-        } else if (!splitNoFocus.load(std::memory_order_relaxed)) {
-            focusDraw();
-            focus = true;
-        }
-        note_draw(s, false);
-        doubled(s);
-        return focus;
+    } else {
+        game_pipeline(l, s);
+        eyes();
+        ok = focus_pass(l, s, s.splitTwin);
     }
-    game_pipeline(l, s);
-    eyes();
-    // (the flag-0 constants, focus screen masks with no table bound here: the flag twin would draw the eyes again;
-    // the focus views left out, a blocker as a pending twin)
-    if (!focus_pass(l, s, s.splitTwin)) {
+    if (!ok && s.maskBound == 1 && !splitMasksBlock.load(std::memory_order_relaxed)) {
+        l->SetGraphicsRootConstantBufferView(s.rootIndex, focus_no_masks_cbv(s.focusSlot));
+        s.cbvSlot = UINT32_MAX;  // (not focus_pass's constants: bound again at the list's next doubled draw)
+        splitEyeMasks.fetch_add(1, std::memory_order_relaxed);
+        if (say(kSaySplitEyeMasks, 4))
+            log_line(
+                "d3d12 multiview: focus cull: a split draw whose twin reads masks, with no mask slot of ours to read "
+                "here: its focus views drawn with the focus constants and no slot resolved (the eye masks), not a "
+                "blocker");
+        ok = true;
+    }
+    bool focus = false;
+    if (!ok) {
         splitBlocked.fetch_add(1, std::memory_order_relaxed);
         not_doubled(s, "a split draw without its focus constants (the mask table not bound)", true);
     } else if (!splitNoFocus.load(std::memory_order_relaxed)) {
@@ -16484,8 +16509,11 @@ void frame(const Geometry& g) {
     const float eyeMips = mipEyes.load(std::memory_order_relaxed);
     for (int focus = 0; focus < 2; ++focus) {
         remap_rows(g, focus != 0, rows);
-        periphery_mip_rows(rows, eyeMips, 0.0f);           // (row 6.y, z: the twins' per-view mip bias)
-        if (focus) mask_bits(rows, maskBits, maskValues);  // (the flag-0 constants: none, the eye masks)
+        periphery_mip_rows(rows, eyeMips, 0.0f);  // (row 6.y, z: the twins' per-view mip bias)
+        if (focus) {                              // (the flag-0 constants: none, the eye masks)
+            std::memcpy(constantsMapped + (next * kViewsPerFrame + kRowFocusNoMasks) * kCbvBytes, rows, sizeof(rows));
+            mask_bits(rows, maskBits, maskValues);
+        }
         std::memcpy(constantsMapped + (next * kViewsPerFrame + focus) * kCbvBytes, rows, sizeof(rows));
     }
     for (int e = 0; e < 2; ++e) {
@@ -17466,6 +17494,7 @@ void set_focus_cull(uint32_t cullMode, uint32_t proof, const FocusCullTest& test
 
     if (cullMode == 1) aa_state_hooks(true);  // (the vertex buffers bound: stage 3's focus draws)
     splitNoFocus.store(test.noFocusDraw);
+    splitMasksBlock.store(test.masksBlock);
     fc.barrierIndex.store(0);
     fc.lastSampleTick = 0;
     if (test.traceIn) {  // (the trace: that many frames on)
@@ -17523,6 +17552,7 @@ FocusCullCounts focus_cull_counts(bool readNow) {
     c.splitIndirect = splitIndirect.load();
     c.splitCulled = splitCulled.load();
     c.splitBlocked = splitBlocked.load();
+    c.splitEyeMasks = splitEyeMasks.load();
     c.flagTwins = flagTwinsMade.load();
     c.dropped = fc.dropped.load();
     AcquireSRWLockShared(&fc.lock);

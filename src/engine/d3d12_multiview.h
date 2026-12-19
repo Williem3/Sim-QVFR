@@ -443,6 +443,7 @@ struct FocusCullTest {
     bool noGeometryFallback = false;  // (control) a dual culling with no focus geometry skipped (not whole)
     uint32_t traceIn = 0;             // the trace (ace_multiview_focus_cull_trace) armed for that many frames on
     bool noGeometry = false;          // the focus geometry taken as not known yet (a session's first frames)
+    bool masksBlock = false;  // (control) a split draw with no mask slot of ours to read a blocker, no focus views
 };
 void set_focus_cull(uint32_t mode, uint32_t proof, const FocusCullTest& test = {});
 // Texture detail per view (Options::peripheryMip): the mip levels added to the eyes' implicit-LOD samples from the next
@@ -475,6 +476,7 @@ struct FocusCullCounts {
     uint64_t orderViolations = 0, suspendedNow = 0;  // (setups suspended now)
     uint64_t uavsKnown = 0;                          // compute pipelines whose UAV bindings were read
     uint64_t reflectedInline = 0, fixedViews = 0, ringViews = 0, eyesFrustums = 0, geometryMismatches = 0;
+    uint64_t splitEyeMasks = 0;  // split draws whose focus views read the eye masks (no mask slot of ours to read)
 };
 // Why a split focus ExecuteIndirect was drawn from the game's commands (FocusCullCounts::left): ours missing (or the
 // list's events full), no finalize of ours recorded, our last recorded not whole, no vertex buffer at the instances,

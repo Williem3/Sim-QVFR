@@ -2693,6 +2693,10 @@ struct MaskCase {
     uint32_t tail = 0;   // the heap tail a grown heap gets (0: as without the tests' limit), as ACE's near the limit
     int postPasses = 0;  // then frames in flight with this many post passes each (doubled on slice 1, the chain on)
     bool p6 = false;     // then a few frames in the GPU profile's P6 (the masks off), then back to P0
+    // (stereo) focus culling's split for the material (mode 2, its flag twin); then the producer no longer drawn (its
+    // mask kept, never cleared): no slot resolved, as ACE's race; masksBlock the control (the old blocker)
+    uint32_t split = 0;
+    bool producerStops = false, masksBlock = false;
 };
 struct MaskRun {
     int focusWrong = -1, eyesWrong = -1;
@@ -2715,6 +2719,11 @@ struct MaskRun {
     // back in P0: focus pixels against the analytic mask
     int p6Wrong = -1, p6Magnified = -1, p6BackWrong = -1;
     uint64_t p6Refused = 0;
+    // (producerStops) after it stopped: focus pixels against the eye mask magnified, the slots resolved, the blockers
+    // and split draws with the eye masks over those frames, the focus views still shown
+    int stopMagnified = -1;
+    uint64_t stopBits = ~0ull, stopBlockers = 0, stopEyeMasks = 0, splitDraws = 0;
+    bool stopReady = false;
 };
 MaskRun screen_mask_run(Run& r, const std::function<int(const char*)>& errors, const MaskCase& mc) {
     MaskRun out;
@@ -2844,6 +2853,11 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         r.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p));
         return p;
     };
+    if (mc.split) {  // (before the material's pipeline: its focus-flag twin made with its twin)
+        mv::FocusCullTest t;
+        t.masksBlock = mc.masksBlock;
+        mv::set_focus_cull(mc.split, 0, t);
+    }
     const uint64_t twins0 = mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused);
     const ComPtr<ID3D12PipelineState> depthPso = pso(depthRoot.Get(), quadVs, depthPs, DXGI_FORMAT_R32_FLOAT),
                                       prodPso = pso(prodRoot.Get(), triVs, shadowPs, DXGI_FORMAT_R32G32_FLOAT),
@@ -3016,6 +3030,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         lists[i]->Close();
     }
     int frameNo = 0;
+    bool producerOn = true;  // (producerStops: off, the mask neither drawn nor cleared)
     auto record = [&]() {
         const int k = mc.inFlight ? frameNo % 3 : 0;
         ++frameNo;
@@ -3036,7 +3051,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             return h;
         };
         const float clear[4] = {-1, -1, -1, -1};
-        for (const auto& h : rt) l->ClearRenderTargetView(h, clear, 0, nullptr);
+        for (const auto& h : rt)
+            if (producerOn || h.ptr != rt[1].ptr) l->ClearRenderTargetView(h, clear, 0, nullptr);
         if (mc.halfRes) l->ClearRenderTargetView(hizRtv, clear, 0, nullptr);
         l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         auto eyes = [&](auto draw) {
@@ -3062,7 +3078,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         l->SetGraphicsRootSignature(prodRoot.Get());
         l->SetGraphicsRootDescriptorTable(1, gpuAt(kDepthSlot));
         l->OMSetRenderTargets(1, &rt[1], FALSE, nullptr);
-        for (int e = 0; e < 2; ++e) {  // (the producer: full screen over one eye of its target, at its scale)
+        // (the producer: full screen over one eye of its target, at its scale)
+        for (int e = 0; e < 2 && producerOn; ++e) {
             const float at = mc.halfRes ? 0.5f : 1.0f;
             const D3D12_VIEWPORT v{e * kEye * at, 0, kEye * at, kEye * at, 0, 1};
             const D3D12_RECT sc{LONG(e * kEye * at), 0, LONG((e + 1) * kEye * at), LONG(kEye * at)};
@@ -3231,6 +3248,23 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         int magnified = 0;
         measure(out.p6BackWrong, magnified, edge);
     }
+    if (mc.producerStops) {  // ACE's race: the producer gone, no slot resolved, the materials still read the mask
+        const mv::DoublingCounts d0 = mv::doubling_counts();
+        const mv::FocusCullCounts c0 = mv::focus_cull_counts();
+        producerOn = false;
+        frames(40, false);  // (past the coverage gate's 30 frames: shown only if every stereo draw drew them)
+        out.stopBits = mv::screen_mask_counts().resolvedBits;
+        const mv::DoublingCounts d1 = mv::doubling_counts();
+        const mv::FocusCullCounts c1 = mv::focus_cull_counts();
+        out.stopBlockers = d1.blockers - d0.blockers;
+        out.stopEyeMasks = c1.splitEyeMasks - c0.splitEyeMasks;
+        out.splitDraws = c1.splitDraws - c0.splitDraws;
+        out.stopReady = mv::focus_ready();
+        int wrong = 0;
+        double edge[2];
+        measure(wrong, out.stopMagnified, edge);
+        producerOn = true;
+    }
     if (mc.on && !mc.nonRoomDepth && !mc.halfRes) {  // a draw whose index isn't the value resolved: the eye mask
         cbWords[128 + 21] = kMaskIndex + 1;
         record();
@@ -3291,12 +3325,14 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     out.refused = mv::screen_mask_counts().producerRefused - refused0;
     out.removed = r.device->GetDeviceRemovedReason() != S_OK;
     char when[64];
-    std::snprintf(when, sizeof(when), "screen masks %s%s%s%s%s%s%s", mc.on ? "on" : "off", mc.stereo ? " stereo" : "",
+    std::snprintf(when, sizeof(when), "screen masks %s%s%s%s%s%s%s%s", mc.on ? "on" : "off", mc.stereo ? " stereo" : "",
                   mc.churn ? " churn" : "", mc.halfRes ? " half" : "", mc.hizFirst ? " hiz first" : "",
-                  mc.decoy ? " decoy" : "", mc.normals ? " normals" : "");
+                  mc.decoy ? " decoy" : "", mc.normals ? " normals" : "",
+                  mc.producerStops ? (mc.masksBlock ? " split stop old" : " split stop") : "");
     out.errors = errors(when);
     mv::set_screen_masks(false);
     mv::set_tail_wanted(0);
+    if (mc.split) mv::set_focus_cull(0, 0);
     return out;
 }
 
@@ -3753,6 +3789,38 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     check(decoyPass,
           "screen masks: a producer-shaped pass into a target no reader names is left alone; the real mask still "
           "resolves");
+    // ACE's rain race: focus culling's split (the material drawn by its focus-flag twin), then the producer no longer
+    // drawn: no slot resolved. The split draw's focus views read the eye masks (identity reads, the eye mask
+    // magnified) with no blocker, the focus views still shown. Control: the old way, such a draw a blocker.
+    MaskCase sp;
+    sp.stereo = true;
+    sp.split = 2;
+    sp.producerStops = true;
+    const MaskRun stop = screen_mask_run(r, errors, sp);
+    sp.masksBlock = true;
+    const MaskRun stopOld = screen_mask_run(r, errors, sp);
+    const bool stopPass = good(stop) && stop.stopBits == 0 && stop.stopMagnified == 0 && stop.stopBlockers == 0 &&
+                          stop.stopEyeMasks > 0 && stop.splitDraws > 0 && stop.stopReady;
+    std::printf(
+        "d3d12 multiview gate screen masks split no slot: resolved before=%016llx focus_wrong=%d; producer stopped: "
+        "resolved=%016llx split_draws=%llu with_eye_masks=%llu blockers=%llu magnified_wrong=%d of %u shown=%d "
+        "debug_errors=%d -> %s\n",
+        static_cast<unsigned long long>(stop.counts.resolvedBits), stop.focusWrong,
+        static_cast<unsigned long long>(stop.stopBits), static_cast<unsigned long long>(stop.splitDraws),
+        static_cast<unsigned long long>(stop.stopEyeMasks), static_cast<unsigned long long>(stop.stopBlockers),
+        stop.stopMagnified, stop.pixels, stop.stopReady ? 1 : 0, stop.errors,
+        stopPass ? "PASS" : "CHECK (see the FAIL lines)");
+    std::printf(
+        "d3d12 multiview gate screen masks split no slot control: such a draw a blocker (the old way), blockers=%llu "
+        "magnified_wrong=%d shown=%d -> %s\n",
+        static_cast<unsigned long long>(stopOld.stopBlockers), stopOld.stopMagnified, stopOld.stopReady ? 1 : 0,
+        stopOld.stopBlockers > 0 && stopOld.stopMagnified > 0 ? "FAIL as it must" : "CHECK (the old way drew them)");
+    std::printf("     log: %s\n", log_last("with no mask slot of ours to read here").c_str());
+    check(stopPass,
+          "screen masks: a split draw with no mask slot resolved draws its focus views reading the eye masks, no "
+          "blocker, the focus views kept");
+    check(stopOld.stopBlockers > 0 && stopOld.stopMagnified > 0 && stopOld.errors == 0,
+          "screen masks: control, the old blocker leaves the focus views out");
     const uint64_t wantPost = static_cast<uint64_t>(at.postPasses) * aceTail.postFrames;
     // (this fixture has no final pass, so its image source is held whatever the tail: the hold for want of tail slots
     // is what ring_full counts, the reason the log names in the control)
