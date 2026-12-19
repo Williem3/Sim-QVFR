@@ -371,6 +371,13 @@ std::wstring github_repo_of(const std::wstring& link) {
     return updates_repo(repo);  // the same rules as an "updates" repository
 }
 
+bool mod_listed(const std::vector<ModEntry>& mods, const std::wstring& id, const std::wstring& folder) {
+    for (const ModEntry& m : mods)
+        if (_wcsicmp(m.id.c_str(), id.c_str()) == 0 && _wcsicmp(m.folder.c_str(), folder.c_str()) == 0)
+            return true;
+    return false;
+}
+
 std::vector<ModEntry> scan_mods(const std::wstring& modsFolder) {
     std::vector<ModEntry> mods;
     std::error_code ec;

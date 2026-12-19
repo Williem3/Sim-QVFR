@@ -46,10 +46,11 @@ bool installed(const games::GameInfo& game) {
 bool shown_by_default(const games::GameInfo& game) { return installed(game) || mod_game_approved(game); }
 
 // Sim-QVFR's own games come as mods (game_picker.h): one of them is there only while its mod is installed
-// (mods\<id>, SCS's for ATS and ETS2), whatever Steam has. A community mod's game: as before.
+// (mods\<id>, SCS's for ATS and ETS2), whatever Steam has. A community mod's game: while its mod is in the mods list
+// (mod_game_listed), so a removed mod's game leaves the rail at once (games.cpp keeps its GameInfo for the process).
 bool game_available(const games::GameInfo& game) {
     if (games::mod_game(&game))
-        return true;
+        return mod_game_listed(game);
     return game_has_installed_mod(games::wide_id(game), installed_own_mods());
 }
 

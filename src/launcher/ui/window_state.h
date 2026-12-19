@@ -937,6 +937,8 @@ bool mod_game_card(Card& card);
 bool shown_game_issue_target(ModIssueTarget& target, bool& community);
 // A game a mod adds whose mod the core takes (its offline verdict isn't refused): it gets a tab by default.
 bool mod_game_approved(const games::GameInfo& game);
+// A game a mod adds whose mod is still in the mods list (mod_catalog.h mod_listed): false once the mod is removed.
+bool mod_game_listed(const games::GameInfo& game);
 // A mod covering the shown game says "experimental": true in its mod.json (pane_mods.cpp).
 bool shown_game_experimental();
 // The external-start card's buttons (kImplicitAction; card.h ImplicitAction), pane_games.cpp.

@@ -1979,6 +1979,14 @@ float settings_pane(float x, float y, float w, bool draw) {
 }
 
 
+bool mod_game_listed(const games::GameInfo& game) {
+    const games::ModGame* mg = games::mod_game(&game);
+    if (!mg)
+        return false;
+    ensure_read();
+    return mod_listed(app.mods, mg->modId, mg->folder);
+}
+
 bool mod_game_approved(const games::GameInfo& game) {
     const games::ModGame* mg = games::mod_game(&game);
     if (!mg)
