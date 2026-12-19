@@ -375,7 +375,9 @@ bool mod_listed(const std::vector<ModEntry>& mods, const std::wstring& id, const
     for (const ModEntry& m : mods)
         if (_wcsicmp(m.id.c_str(), id.c_str()) == 0 && _wcsicmp(m.folder.c_str(), folder.c_str()) == 0)
             return true;
-    return false;
+    // scan_mods stops at kModsMax, the games and the core don't: a mod past it is there while its mod.json is.
+    std::error_code ec;
+    return mods.size() >= static_cast<size_t>(kModsMax) && fs::is_regular_file(fs::path(folder) / L"mod.json", ec);
 }
 
 std::vector<ModEntry> scan_mods(const std::wstring& modsFolder) {
