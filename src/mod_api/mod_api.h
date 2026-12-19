@@ -541,6 +541,11 @@ typedef struct SqvfrD3D12MultiViewStart {
      * set: drawn as the game. The core's [experiment] ace_multiview_periphery_mip=0 takes it out. 0 (and a mod built
      * before it): none, the twins sample as the game's shaders. */
     int32_t peripheryMip;
+    /* Appended to ABI 1 (2026-12-19): 1, a pass that sets two side-by-side viewports each a quarter of its room
+     * target's width (a game's own half-resolution stereo pair into a full-width target, such as a per-pixel flags pass
+     * its transparency composite then reads at the pixel) has them, and its scissors, widened to the target's halves
+     * before the core binds its four views. 0 (and a mod built before it): such a pair is taken as it is. */
+    int32_t widenQuarterStereo;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 

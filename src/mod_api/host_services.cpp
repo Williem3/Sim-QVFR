@@ -888,6 +888,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     o.twinsEarly = st.twinsAfterFirstFrame == 0;
     o.twinThreads = st.twinThreads ? std::min<uint32_t>(st.twinThreads, 8) : 3;
     o.stages = st.stages & (SQVFR_MV12_STAGE_POST | SQVFR_MV12_STAGE_PER_EYE | SQVFR_MV12_STAGE_DLSS);
+    o.widenQuarterStereo = st.widenQuarterStereo != 0;  // (0 from a mod built before it: taken as it is)
     o.focusAaFlags = st.focusAa & (SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED |
                                    SQVFR_FOCUS_AA_MOD_UPSCALER);
     for (int c = 0; c < 2; ++c)

@@ -325,6 +325,39 @@ inline bool stereo_viewports(uint32_t n, const D3D12_VIEWPORT* v) {
            v[0].Height == v[1].Height && v[1].TopLeftX == v[0].Width && v[0].Width >= 64;
 }
 
+// A side-by-side pair each a quarter of its target's width (a game's half-resolution stereo pair in a full-width
+// target): widened to the target's halves (Options::widenQuarterStereo). False: not such a pair.
+inline bool quarter_stereo_widen(const D3D12_VIEWPORT* v, uint64_t targetWidth, D3D12_VIEWPORT (&out)[2]) {
+    if (!targetWidth || !stereo_viewports(2, v) || std::fabs(v[0].Width * 4.0 - static_cast<double>(targetWidth)) > 4)
+        return false;
+    out[0] = v[0];
+    out[1] = v[1];
+    out[0].Width = out[1].Width = out[1].TopLeftX = static_cast<float>(targetWidth / 2);
+    return true;
+}
+inline bool quarter_stereo_widen(const D3D12_RECT* r, uint64_t targetWidth, D3D12_RECT (&out)[2]) {
+    const LONG w = r[0].right - r[0].left;
+    if (!targetWidth ||
+        !(r[0].left == 0 && r[0].top == 0 && r[1].top == 0 && r[1].left == r[0].right && r[1].right - r[1].left == w &&
+          r[0].bottom == r[1].bottom) ||
+        std::llabs(static_cast<long long>(w) * 4 - static_cast<long long>(targetWidth)) > 4)
+        return false;
+    const LONG half = static_cast<LONG>(targetWidth / 2);
+    out[0] = {0, 0, half, r[0].bottom};
+    out[1] = {half, 0, static_cast<LONG>(targetWidth), r[1].bottom};
+    return true;
+}
+
+// The scene colour's composite (a transparency composite: it reads rooms the stereo passes drew and writes the lit
+// scene) made again on slice 1 with the chain off: on (ace_multiview_oit_composite), it writes the stereo-drawn scene
+// colour, every room it reads was drawn by the stereo passes this frame or last (not the scene colour itself), and it
+// reads nothing in the eye layout (an atlas-size texture outside the room, a veil, a hand-back).
+inline bool scene_composite(bool on, bool writesScene, uint32_t roomReads, uint32_t roomReadsDrawn, bool readsScene,
+                            uint32_t atlasOther, uint32_t veils, uint32_t hands) {
+    return on && writesScene && roomReads && roomReadsDrawn == roomReads && !readsScene && !atlasOther && !veils &&
+           !hands;
+}
+
 // The four viewports and scissors of a stereo pass: the game's two, then the focus views (in the second slice).
 inline void four_views(const Geometry& g, const D3D12_VIEWPORT (&eyes)[2], D3D12_VIEWPORT (&out)[4],
                        D3D12_RECT (&rects)[4],

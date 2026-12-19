@@ -719,6 +719,9 @@ public:
             // Lower periphery texture detail: the twins carry the per-view mip bias; the player's switch and levels
             // are the core's, live (0 until on: ACE's own detail).
             start.peripheryMip = 1;
+            // ACE's flags pass draws a half-resolution stereo pair into its full-width flags target, which its
+            // transparency composite reads at the pixel (the car's mask for the spray): widened by the core.
+            start.widenQuarterStereo = 1;
             if (start.screenMasks)
                 simqvfr::log_line(
                     "ace multiview: focus screen masks: asked (focus_screen_masks=1): the core's screen masks line "

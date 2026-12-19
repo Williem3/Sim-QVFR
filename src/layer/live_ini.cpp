@@ -208,6 +208,8 @@ void live_apply(const LiveSettings& l) {
     if (experiment.textureMatch.exchange(l.textureMatch) != l.textureMatch)
         logf("live: periphery texture match %d%%%s", l.textureMatch, l.textureMatch ? "" : " (off)");
     mv12::set_periphery_mip(l.peripheryDetail);  // (logs a change itself: "d3d12 multiview: periphery texture detail")
+    mv12::set_rain_switches(l.mvFlagsWidth,
+                            l.mvOitComposite);  // (logs a change itself: "d3d12 multiview: rain switches")
     if (experiment.sharpen.exchange(l.sharpen) != l.sharpen)
         logf("live: sharpening %d%%%s", l.sharpen, l.sharpen ? " (CAS)" : " (off)");
     if (const uint64_t bits = color_grade_bits(l.color); experiment.colorGrade.exchange(bits) != bits)

@@ -1072,6 +1072,53 @@ void post_logic_checks() {
             "d3d12 multiview gate msaa focus off control: the old rule at x4, focus shown=1 -> FAIL as it must\n");
         check(ok, "msaa: the focus views off while the game's own resolve feeds the final pass, on single-sampled");
     }
+    // ACE's flags pass: a stereo pair each a quarter of its 4152-wide target (1038 wide) widened to the halves, its
+    // scissors too; an eye-wide pair and a pair in another target left as they are. Control: the pair as it is puts
+    // the right eye's flags at x 1038-2075, where the composite reading the right eye at x 2076-4151 finds none.
+    {
+        const D3D12_VIEWPORT quarter[2] = {{0, 0, 1038, 1667, 0, 1}, {1038, 0, 1038, 1667, 0, 1}},
+                             eyeWide[2] = {{0, 0, 2076, 1667, 0, 1}, {2076, 0, 2076, 1667, 0, 1}};
+        const D3D12_RECT rq[2] = {{0, 0, 1038, 1667}, {1038, 0, 2076, 1667}};
+        D3D12_VIEWPORT out[2], untouched[2];
+        D3D12_RECT ro[2];
+        const bool widened = mv::quarter_stereo_widen(quarter, 4152, out) && out[0].Width == 2076 &&
+                             out[1].TopLeftX == 2076 && out[1].Width == 2076 && out[1].Height == 1667;
+        const bool rects = mv::quarter_stereo_widen(rq, 4152, ro) && ro[0].right == 2076 && ro[1].left == 2076 &&
+                           ro[1].right == 4152 && ro[1].bottom == 1667;
+        const bool left = !mv::quarter_stereo_widen(eyeWide, 4152, untouched) &&
+                          !mv::quarter_stereo_widen(quarter, 2076, untouched) &&
+                          !mv::quarter_stereo_widen(quarter, 0, untouched);
+        const bool ok = widened && rects && left;
+        std::printf("d3d12 multiview gate flags width: quarter pair widened=%d scissors=%d others left=%d -> %s\n",
+                    widened, rects, left, ok ? "PASS" : "CHECK");
+        const bool controlMiss = quarter[1].TopLeftX + quarter[1].Width <= 2076;  // (the right eye's flags as drawn)
+        std::printf(
+            "d3d12 multiview gate flags width control: the pair as it is, the right eye's flags end at x %.0f "
+            "(its composite reads 2076-4151) -> %s\n",
+            quarter[1].TopLeftX + quarter[1].Width, controlMiss ? "FAIL as it must" : "CHECK");
+        check(ok && controlMiss,
+              "flags: a quarter-width stereo pair widened to its target's halves, others as they are");
+    }
+    // ACE's transparency composite (reads oitAccumulation, oitReveal and flags, all drawn by the stereo passes; writes
+    // the scene colour): made again with the chain off; not a pass reading a room no stereo pass drew (a post's own
+    // output), one reading the scene colour, one reading an eye-layout texture, nor one into another target. Control:
+    // the switch off (ace_multiview_oit_composite=0, the rule before): kept single, the focus views get no spray.
+    {
+        const bool oit = mv::scene_composite(true, true, 3, 3, false, 0, 0, 0),
+                   undrawn = mv::scene_composite(true, true, 3, 2, false, 0, 0, 0),
+                   readsScene = mv::scene_composite(true, true, 3, 3, true, 0, 0, 0),
+                   eyeLayout = mv::scene_composite(true, true, 3, 3, false, 1, 0, 0),
+                   otherTarget = mv::scene_composite(true, false, 3, 3, false, 0, 0, 0),
+                   off = mv::scene_composite(false, true, 3, 3, false, 0, 0, 0);
+        const bool ok = oit && !undrawn && !readsScene && !eyeLayout && !otherTarget;
+        std::printf(
+            "d3d12 multiview gate oit composite: composite=%d undrawn_read=%d reads_scene=%d eye_layout=%d "
+            "other_target=%d -> %s\n",
+            oit, undrawn, readsScene, eyeLayout, otherTarget, ok ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate oit composite control: the switch off, made again=%d -> %s\n", off,
+                    off ? "CHECK" : "FAIL as it must");
+        check(ok && !off, "post: the scene colour's composite made again with the chain off, nothing else");
+    }
     // MSAA (b)/(a): the path chosen. The game's resolve made again when its output is fresh; else our box resolve;
     // off only when asked (mode 0); not MSAA through the game's resolve: none. Control: the old rule (always off).
     {

@@ -36,6 +36,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <set>
 #include <unordered_set>
 
 #include "engine/code_patch.h"
@@ -3977,6 +3978,7 @@ struct PostPlan {
     D3D12_CPU_DESCRIPTOR_HANDLE oursRtv{};
     ID3D12Resource* sceneTex = nullptr;  // (the chain off) our scene copy, which it reads in place of the scene colour
     bool tail = false;      // a display tail's pass made again (final_tail): focus_aa's deferred list draws it again
+    bool composite = false;  // the scene colour's composite made again with the chain off: the scene copy taken after
     bool tailLive = false;  // the final pass reads its display tail's slice 1 (not the scene copy)
     // A display tail's pass into a texture that isn't a room (`tailNode`): made again into ours (`tailOurs`), through
     // our RTV (a draw) or our UAV (a dispatch, `tailOursUav`).
@@ -5386,10 +5388,47 @@ void set_four(List* l, ListState& s) {
     scissorsOriginal(l, 4, rects);
 }
 
+// The rain switches (set_rain_switches): a quarter-width stereo pair widened (Options::widenQuarterStereo), the scene
+// colour's composite made again with the chain off. The rooms such a widened pass drew into (the flags; their readers
+// named once, flags_reader_note).
+std::atomic<bool> flagsWidthOn{true}, oitCompositeOn{true};
+SRWLOCK flagsLock = SRWLOCK_INIT;
+std::vector<const void*> flagsRooms;  // under flagsLock
+std::atomic<uint32_t> flagsRoomsN{0};
+// The width of the room this list draws into (its first room target), 0: none bound.
+uint64_t quarter_target_width(const ListState& s) {
+    if (!opts.widenQuarterStereo || !flagsWidthOn.load(std::memory_order_relaxed) || !s.targetRoomsN ||
+        !s.targetRooms[0])
+        return 0;
+    return real_desc(s.targetRooms[0]).Width;
+}
+void quarter_widened(const ListState& s, const D3D12_VIEWPORT& was, uint64_t width) {
+    AcquireSRWLockExclusive(&flagsLock);
+    bool added = false;
+    for (uint32_t i = 0; i < s.targetRoomsN; ++i)
+        if (std::find(flagsRooms.begin(), flagsRooms.end(), s.targetRooms[i]) == flagsRooms.end() &&
+            flagsRooms.size() < 8)
+            flagsRooms.push_back(s.targetRooms[i]), added = true;
+    flagsRoomsN.store(static_cast<uint32_t>(flagsRooms.size()), std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&flagsLock);
+    if (added)
+        logf(
+            "d3d12 multiview: flags: a stereo pair a quarter of its target wide (%.0fx%.0f each in a %llu-wide room "
+            "%p) widened to the target's halves before the four views (ace_multiview_flags_width=1): the passes that "
+            "read that room at the pixel see the scene at full width",
+            was.Width, was.Height, static_cast<unsigned long long>(width), static_cast<void*>(s.targetRooms[0]));
+}
+void STDMETHODCALLTYPE scissorsHook(List* l, UINT n, const D3D12_RECT* r);
 void STDMETHODCALLTYPE viewportsHook(List* l, UINT n, const D3D12_VIEWPORT* v) {
     HookClock clock(kHookLists);
     if (ownCalls) return viewportsOriginal(l, n, v);
     ListState& s = state_of(l);
+    D3D12_VIEWPORT wide[2];
+    if (n == 2 && v)
+        if (const uint64_t w = quarter_target_width(s); w && quarter_stereo_widen(v, w, wide)) {
+            quarter_widened(s, v[0], w);
+            v = wide;
+        }
     s.stereo = is_active() && opts.bind && opts.rooms && geometryKnown.load(std::memory_order_acquire) &&
                stereo_viewports(n, v);
     s.vpCount = n;
@@ -5407,6 +5446,9 @@ void STDMETHODCALLTYPE scissorsHook(List* l, UINT n, const D3D12_RECT* r) {
     HookClock clock(kHookLists);
     if (ownCalls) return scissorsOriginal(l, n, r);
     ListState& s = state_of(l);
+    D3D12_RECT wide[2];
+    if (n == 2 && r)
+        if (const uint64_t w = quarter_target_width(s); w && quarter_stereo_widen(r, w, wide)) r = wide;
     s.scN = r ? std::min<UINT>(n, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) : 0;
     if (s.scN) std::memcpy(s.scs, r, s.scN * sizeof(*r));
     if (n == 2 && r) {
@@ -5544,6 +5586,18 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     s.dsSecond = secondDepth;
     s.rtFirst = first ? first : anyRoom;
     omOriginal(l, n, ours, FALSE, ds ? (depthRoom ? &oursDepth : ds) : nullptr);
+    // A quarter-width pair set before its target was bound: widened now (its scissors too).
+    if (const uint64_t w = quarter_target_width(s); w && s.vpN == 2) {
+        const D3D12_VIEWPORT was[2] = {s.vps[0], s.vps[1]};
+        D3D12_VIEWPORT wide[2];
+        if (quarter_stereo_widen(was, w, wide)) {
+            viewportsHook(l, 2, wide);
+            if (s.scN == 2) {
+                const D3D12_RECT rects[2] = {s.scs[0], s.scs[1]};
+                scissorsHook(l, 2, rects);
+            }
+        }
+    }
 }
 
 void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, const FLOAT c[4], UINT n,
@@ -5619,8 +5673,58 @@ void refused_drawn(ID3D12PipelineState* pso, PipeKind k) {
 // draw on, its twin ready; in a doubling list a twin still pending is made or waited for now), else null. The caller
 // doubles it only in a doubling list. `indirect`: an ExecuteIndirect (its draw counted by the caller, after its plan).
 void proj_capture(List* l, ListState& s);
+// Each pipeline that reads a flags room (a room a widened quarter-width pair drew: quarter_widened) named once, with
+// its shaders' hashes (48 lines at most): which draws read the flags at the pixel (a spray's or a splash's).
+SRWLOCK flagsReadLock = SRWLOCK_INIT;
+std::unordered_set<const void*> flagsChecked;  // (flagsReadLock) pipelines looked at
+void flags_reader_note(const ListState& s) {
+    if (!flagsRoomsN.load(std::memory_order_relaxed) || !s.gamePso || !s.gfxRoot) return;
+    AcquireSRWLockShared(&flagsReadLock);
+    const bool seen = flagsChecked.count(s.gamePso) != 0 || flagsChecked.size() >= 4096;
+    ReleaseSRWLockShared(&flagsReadLock);
+    if (seen) return;
+    AcquireSRWLockExclusive(&flagsReadLock);
+    flagsChecked.insert(s.gamePso);
+    ReleaseSRWLockExclusive(&flagsReadLock);
+    const std::shared_ptr<const RootShape> shape = shape_of(s.gfxRoot);
+    if (!shape) return;
+    std::vector<const void*> flagged;
+    AcquireSRWLockShared(&flagsLock);
+    flagged = flagsRooms;
+    ReleaseSRWLockShared(&flagsLock);
+    for (size_t i = 0; i < shape->params.size() && i < 64; ++i) {
+        const TableShape& ts = shape->params[i];
+        if (!ts.table || ts.sampler || ts.unbounded || !s.gfxTables[i]) continue;
+        UINT base = 0;
+        const std::shared_ptr<HeapRec> heap = heap_at_gpu(s.gfxTables[i], base);
+        for (uint32_t k = 0; heap && k < ts.count; ++k) {
+            ViewRec rec;
+            if (!(ts.used >> k & 1) || base + k >= heap->count ||
+                !rec_of(heap->ids[base + k].load(std::memory_order_relaxed), rec) || rec.kind != 1 ||
+                std::find(flagged.begin(), flagged.end(), rec.resource) == flagged.end())
+                continue;
+            static std::atomic<int> lines{0};
+            if (lines.fetch_add(1) >= 48) return;
+            std::pair<uint64_t, uint64_t> h{};
+            AcquireSRWLockShared(&vsHashLock);
+            if (const auto it = vsHashes.find(s.gamePso); it != vsHashes.end()) h = it->second;
+            ReleaseSRWLockShared(&vsHashLock);
+            logf(
+                "d3d12 multiview: flags: pipeline %p (vs %016llx ps %016llx) reads the flags room %p (a %s draw, %u "
+                "viewport(s))",
+                static_cast<void*>(s.gamePso), static_cast<unsigned long long>(h.first),
+                static_cast<unsigned long long>(h.second), static_cast<void*>(rec.resource),
+                s.stereo     ? "stereo"
+                : s.vpN == 1 ? "one-viewport"
+                             : "other",
+                s.vpN);
+            return;
+        }
+    }
+}
 ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool indirect = false) {
     if (ownCalls) return nullptr;
+    flags_reader_note(s);
     if (s.maskWriteRt) mask_writer_seen(l, s, s.maskWriteRt, "a draw into it", s.gamePso, false);
     if (s.stereo && aa_auto()) proj_capture(l, s);
     if (!s.stereo) {
@@ -13681,7 +13785,49 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     // The chain off: a pass that would be doubled stays single (its reads and writes are in the pass graph above: the
     // scene colour's lineage); only the final pass is made again.
     const bool chainOff = !opts.postChain;
-    if (!why && !finalPass && chainOff && !tailPass)
+    // The scene colour's composite (ACE's transparency composite: it reads the transparents' rooms and the flags and
+    // writes the lit scene): a full-screen draw into the stereo-drawn scene colour whose every room read was drawn by
+    // the stereo passes this frame or last (their slice 1 holds the focus views), no eye-layout texture read: made again
+    // on slice 1 with the chain off (ace_multiview_oit_composite), the scene copy taken again after it.
+    bool composite = false;
+    if (!why && !finalPass && !dispatch && chainOff && !tailPass) {
+        ID3D12Resource* const scene = post.sceneRoom.load(std::memory_order_relaxed);
+        const bool writesScene =
+            scene && std::find(s.targetRooms, s.targetRooms + s.targetRoomsN, scene) != s.targetRooms + s.targetRoomsN;
+        uint32_t drawn = 0;
+        bool readsScene = false;
+        AcquireSRWLockShared(&tallyLock);
+        for (uint32_t i = 0; i < nRoomRead; ++i) {
+            readsScene = readsScene || roomRead[i] == scene;
+            drawn += tallies.count(roomRead[i]) || talliesLast.count(roomRead[i]) ? 1 : 0;
+        }
+        ReleaseSRWLockShared(&tallyLock);
+        composite = scene_composite(oitCompositeOn.load(std::memory_order_relaxed), writesScene, nRoomRead, drawn,
+                                    readsScene, t.atlasOther, t.veils, t.hands);
+        if (composite) {
+            static std::mutex saidLock;
+            static SeenOnce<const void*, 32> compositeSaid;
+            bool first = false;
+            {
+                std::lock_guard<std::mutex> lock(saidLock);
+                first = compositeSaid.first(s.gamePso);
+            }
+            if (first) {
+                std::pair<uint64_t, uint64_t> h{};
+                AcquireSRWLockShared(&vsHashLock);
+                if (const auto it = vsHashes.find(s.gamePso); it != vsHashes.end()) h = it->second;
+                ReleaseSRWLockShared(&vsHashLock);
+                logf(
+                    "d3d12 multiview: post: the scene colour's composite: pipeline %p (vs %016llx ps %016llx) reads %u "
+                    "room(s) the stereo passes drew this frame or last and writes the scene colour %p: made again on "
+                    "slice 1 with the chain off (ace_multiview_oit_composite=1), the scene copy taken after it",
+                    static_cast<void*>(s.gamePso), static_cast<unsigned long long>(h.first),
+                    static_cast<unsigned long long>(h.second), nRoomRead, static_cast<void*>(scene));
+            }
+        }
+    }
+    plan.composite = composite;
+    if (!why && !finalPass && chainOff && !tailPass && !composite)
         why = "the post chain off (ace_multiview_post_chain=0): only the final pass is made again";
     int transient = -1;  // (a Transient: the focus image held while it lasts)
     if (!why && l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
@@ -13948,6 +14094,8 @@ void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
         }
     }
     bump(dispatch ? kPostDispatches : kPostDraws);
+    // (the scene colour's composite made again: the final pass's scene copy is this pass's result)
+    if (plan.composite) scene_copy(l, s, post.sceneRoom.load(std::memory_order_relaxed));
     if (!plan.output) return;
     // The focus image: slice 1 of the game's final output (last frame's last doubled pass's into a display-referred
     // format: the image the display reads, never an HDR intermediate), as this pass left it.
@@ -18341,6 +18489,15 @@ void set_focus_cull(uint32_t cullMode, uint32_t proof, const FocusCullTest& test
             "buffers, logged at its submission",
             static_cast<unsigned long long>(frames.load() + test.traceIn), test.traceIn);
     }
+}
+void set_rain_switches(bool flagsWidth, bool oitComposite) {
+    const bool a = flagsWidthOn.exchange(flagsWidth), b = oitCompositeOn.exchange(oitComposite);
+    if (a != flagsWidth || b != oitComposite)
+        logf(
+            "d3d12 multiview: rain switches: quarter-width stereo pairs widened %s (ace_multiview_flags_width), the "
+            "scene "
+            "colour's composite made again for the focus views %s (ace_multiview_oit_composite)",
+            flagsWidth ? "on" : "off", oitComposite ? "on" : "off");
 }
 void set_periphery_mip(float eyeLevels) {
     const float v = periphery_mip_clamp(eyeLevels);

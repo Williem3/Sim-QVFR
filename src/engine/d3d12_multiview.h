@@ -164,6 +164,9 @@ struct Options {
     // eyes by the focus-flag twin too (flag 0), so the eyes get the bias in either mode. The bias itself is live
     // (set_periphery_mip, through the constants): 0 draws as the game.
     bool peripheryMip = false;
+    // A quarter-width stereo pair widened to its target's halves (a mod's opt-in, SqvfrD3D12MultiViewStart::
+    // widenQuarterStereo; live off with set_rain_switches(false, ...)).
+    bool widenQuarterStereo = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -461,6 +464,11 @@ void set_focus_cull(uint32_t mode, uint32_t proof, const FocusCullTest& test = {
 // frame's constants on (0: the game's detail; clamped to 0-4), live. set_periphery_mip_twins: the opt-in for the twins
 // made and the lists recorded from now on (the tests).
 void set_periphery_mip(float eyeLevels);
+// The rain switches ([experiment] ace_multiview_flags_width and ace_multiview_oit_composite, live, 1 by default): a
+// quarter-width stereo pair widened (with Options::widenQuarterStereo), and the scene colour's composite (a full-screen
+// draw into the stereo-drawn scene colour, reading rooms drawn this frame or last) made again on slice 1 with the chain
+// off. 0 restores the behaviour before them. Each change logged.
+void set_rain_switches(bool flagsWidth, bool oitComposite);
 void set_periphery_mip_twins(bool on);
 struct PeripheryMipCounts {
     bool on = false;        // the twins carry the bias (the mod's opt-in, not taken out)

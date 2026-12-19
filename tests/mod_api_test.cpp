@@ -3335,6 +3335,26 @@ void d3d12_multiview_append() {
               offsetof(SqvfrD3D12MultiViewStart, peripheryMip) ==
                   offsetof(SqvfrD3D12MultiViewStart, screenMasks) + sizeof(mipped.screenMasks),
           "d3d12_multiview: peripheryMip appended after screenMasks; cut before it, or 0: no per-view mip bias");
+    // widenQuarterStereo (appended 2026-12-19) after peripheryMip: a start cut before it (every mod built before it)
+    // asks for none: a quarter-width stereo pair is taken as it is, as that core did. Control: the full start asks.
+    SqvfrD3D12MultiViewStart widened{sizeof(SqvfrD3D12MultiViewStart)};
+    widened.widenQuarterStereo = 1;
+    const simqvfr::mv12::Options withWiden = simqvfr::mod_api::mv12_start_options(&widened);
+    widened.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, widenQuarterStereo));
+    const simqvfr::mv12::Options beforeWiden = simqvfr::mod_api::mv12_start_options(&widened);
+    SqvfrD3D12MultiViewStart unwidened{sizeof(SqvfrD3D12MultiViewStart)};
+    const simqvfr::mv12::Options widenNotAsked = simqvfr::mod_api::mv12_start_options(&unwidened);
+    const bool widenOk = withWiden.widenQuarterStereo && !beforeWiden.widenQuarterStereo &&
+                         !widenNotAsked.widenQuarterStereo &&
+                         offsetof(SqvfrD3D12MultiViewStart, widenQuarterStereo) ==
+                             offsetof(SqvfrD3D12MultiViewStart, peripheryMip) + sizeof(widened.peripheryMip);
+    std::printf("mod_api gate widen-quarter-stereo: full=%d cut=%d unasked=%d offset=%zu -> %s\n",
+                withWiden.widenQuarterStereo ? 1 : 0, beforeWiden.widenQuarterStereo ? 1 : 0,
+                widenNotAsked.widenQuarterStereo ? 1 : 0, offsetof(SqvfrD3D12MultiViewStart, widenQuarterStereo),
+                widenOk ? "PASS" : "CHECK");
+    check(widenOk,
+          "d3d12_multiview: widenQuarterStereo appended after peripheryMip; cut before it, or 0: pairs taken as they "
+          "are");
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as
     // before; SQVFR_FOCUS_AA_MOD_UPSCALER kept by this core, dropped from a start cut before focusAa. Set and removed

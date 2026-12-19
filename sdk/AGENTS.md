@@ -805,6 +805,25 @@ pass and switches them in. What each side does:
   pixel shader carries the per-view mip bias (N sample(s) biased)` and `... twin made WITHOUT the mip bias (<why>)`,
   and `d3d12 multiview: periphery texture detail: eyes +L mip level(s), focus views +0 ...; twins so far N with the
   bias (S samples), M without` at each change. ACE's mod sets it.
+  **Quarter-width stereo pairs** (`SqvfrD3D12MultiViewStart.widenQuarterStereo`, appended to ABI 1 2026-12-19; 0 and
+  every mod built before it: a pair is taken as it is). 1: a pass that sets two side-by-side viewports each a quarter
+  of its room target's width (a game's own half-resolution stereo pair in a full-width target, such as ACE's per-pixel
+  flags, which its transparency composite reads at the pixel to keep spray off the car) has them and its scissors
+  widened to the target's halves before the core binds its four views, also when the viewports are set before the
+  target. The player's dev key `[experiment] ace_multiview_flags_width=0` (live) takes it out. Lines: `d3d12
+  multiview: flags: a stereo pair a quarter of its target wide (WxH each in a N-wide room R) widened to the target's
+  halves ...` (once per room), `flags: pipeline P (vs H ps H) reads the flags room R (a stereo|one-viewport|other
+  draw, N viewport(s))` (once per pipeline, 48 at most: which draws read those rooms), `rain switches: ...` at each
+  change of the dev keys. ACE's mod sets it.
+  **The scene colour's composite** (no ABI field: `[experiment] ace_multiview_oit_composite`, live, 1 by default; 0 the
+  rule before it). With the chain off, a full-screen draw into the stereo-drawn scene colour whose every room read was
+  drawn by the stereo passes this frame or last (not the scene colour itself) and that reads nothing in the eye layout
+  (a transparency composite: the transparents' rooms and the flags) is made again on slice 1, and the scene copy is
+  taken again after it, so the focus views get what it adds (spray, glass). Line: `post: the scene colour's composite:
+  pipeline P (vs H ps H) reads N room(s) the stereo passes drew this frame or last and writes the scene colour R: made
+  again on slice 1 ...` (once per pipeline). A mask producer whose shaders were diverted once and a later pipeline of
+  them isn't says why (`screen masks: pipeline P (vs H ps H), a mask producer's shaders, not drawn by its per-eye
+  twin: <why> (viewports N, the first X,Y WxH; eye WxH)`, once per pipeline and reason).
   **GPU profile** (a core diagnostic, no ABI field: `[experiment] mv12_gpu_profile=1`, off by default). GPU timestamps
   around each piece of the service's work (the deferred list: its prep (camera motion, the exposure copy, the read
   barriers), its upscale and in it the copy in, vectors, evaluate and hand back, the tail and final redraws and the

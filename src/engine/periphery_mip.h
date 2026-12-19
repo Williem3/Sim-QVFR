@@ -7,5 +7,7 @@ namespace simqvfr::mv12 {
 // The mip levels the eyes' implicit-LOD samples go down by from the next frame on (0: the game's detail). Logged on a
 // change ("d3d12 multiview: periphery texture detail: ...").
 void set_periphery_mip(float eyeLevels);
+// The rain switches ([experiment] ace_multiview_flags_width, ace_multiview_oit_composite; live): d3d12_multiview.h's.
+void set_rain_switches(bool flagsWidth, bool oitComposite);
 
 }  // namespace simqvfr::mv12
