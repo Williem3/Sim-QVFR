@@ -435,12 +435,15 @@ pass and switches them in. What each side does:
   texture of the core's (veils, probes, hand-backs, depth stages, debug images, the heap tail) is made only while the
   process's video memory use plus it stays under that share of its OS budget (else the texture as the game asked, or
   the core's left out: `memory: <what> (N MB) not made: ...` once per kind); past it alone never pauses anything (a game
-  may sit at 95% of its budget a whole race). Over the OS's budget itself for 0.5 s (the eviction risk) pauses the
-  focus views and stages (`memory: over the OS's budget for 0.5 s (U of B MB): focus views and stages PAUSED, nothing
-  new of ours; on again under L MB for 3.0 s; ours: ...`); under 97% of the budget for 3 s turns them on again (`memory: under L MB for 3.0 s (...): focus views and stages ON
-  again`); a third pause within a minute holds the next resume 30 s more (`FLAPPING`). A frame or two past it (the
-  OS's budget dipping as other processes take video memory) changes nothing. What is made stays (the rooms can't be
-  shrunk live). Every 10 s `memory: ours: rooms' second slices N MB (R rooms, ...), <textures made through the guard>`.
+  may sit at 95% of its budget a whole race). Over the OS's budget itself for 0.5 s (the eviction risk) the core
+  sheds: nothing new of its own is made and its optional buffers are let go (focus culling's: culling off, the focus
+  views drawn from the eyes' culling), while the focus views stay on (pausing them would free nothing): `memory: over
+  the OS's budget for 0.5 s (U of B MB): SHEDDING: nothing new of ours made; let go: focus culling's buffers N MB
+  ...; the focus views stay on; restored under L MB for 10.0 s; ours: ...`. Under 97% of the budget for 10 s it
+  restores (`memory: under L MB for 10.0 s (...): RESTORED: new things of ours made again; focus culling's buffers
+  made again from its next culling`); a third shed within a minute holds the next restore 30 s more (`FLAPPING`). A
+  frame or two past it (the OS's budget dipping as other processes take video memory) changes nothing. The rooms
+  stay (they can't be shrunk live). Every 10 s `memory: ours: rooms' second slices N MB (R rooms, ...), <textures made through the guard>`.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
   F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded

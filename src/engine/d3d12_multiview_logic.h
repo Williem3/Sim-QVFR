@@ -2803,47 +2803,50 @@ inline bool vram_over(uint64_t usage, uint64_t budget, uint32_t percent, bool os
 
 // The guard over time (each frame's usage and budget, the OS's budget moving as other processes take video memory).
 // Past the guard only blocks making new things of ours (vram_allows); a game may sit at 95% of its budget for a whole
-// race. Over the OS's budget itself for osMs in a row (the eviction risk): paused (the focus views and stages off,
-// nothing new of ours; nothing torn down: the rooms can't be shrunk live). Under the lower mark (the budget less
-// lowerPoints of it) for underMs in a row: on again. Flapping: a pause that makes maxPauses within windowMs holds the
-// next resume back holdMs more.
+// race. Over the OS's budget itself for osMs in a row (the eviction risk): shedding (nothing new of ours, our optional
+// buffers released; the focus views stay on: pausing them frees nothing, so the usage would never come down). Under
+// the lower mark (the budget less lowerPoints of it) for underMs in a row: restored (the optional buffers made again
+// as they are needed). Flapping: a shed that makes maxSheds within windowMs holds the next restore back holdMs more.
+inline uint64_t vram_less(uint64_t have, uint64_t bytes) {  // (a count of ours less `bytes`, never below 0)
+    return have - (bytes < have ? bytes : have);
+}
 struct VramGuard {
-    uint32_t percent = 85, lowerPoints = 3, maxPauses = 3;
-    double osMs = 500, underMs = 3000, windowMs = 60000, holdMs = 30000;
-    bool paused = false, flapping = false;
+    uint32_t percent = 85, lowerPoints = 3, maxSheds = 3;
+    double osMs = 500, underMs = 10000, windowMs = 60000, holdMs = 30000;
+    bool shedding = false, flapping = false;
     double osSince = -1, underSince = -1, holdUntil = 0;
-    double pausesAt[8] = {};
-    uint32_t pausesN = 0;
-    enum Step { kStay, kPause, kResume };
+    double shedsAt[8] = {};
+    uint32_t shedsN = 0;
+    enum Step { kStay, kShed, kRestore };
     uint64_t lower(uint64_t budget) const { return vram_guard_bytes(budget, 100 - lowerPoints); }
     Step step(double t, uint64_t usage, uint64_t budget, bool osOver) {
-        if (!percent || !budget) {  // (off, or not known: never paused by it)
+        if (!percent || !budget) {  // (off, or not known: never shedding by it)
             osSince = underSince = -1;
-            if (!paused) return kStay;
-            paused = false;
-            return kResume;
+            if (!shedding) return kStay;
+            shedding = false;
+            return kRestore;
         }
         const bool os = osOver || usage > budget;
         osSince = os ? (osSince < 0 ? t : osSince) : -1;
-        if (!paused) {
+        if (!shedding) {
             if (osSince < 0 || t - osSince < osMs) return kStay;
-            paused = true;
+            shedding = true;
             underSince = -1;
-            uint32_t kept = 0;  // (the pauses within the window, this one with them)
-            for (uint32_t i = 0; i < pausesN; ++i)
-                if (t - pausesAt[i] <= windowMs) pausesAt[kept++] = pausesAt[i];
-            if (kept == 8) std::memmove(pausesAt, pausesAt + 1, sizeof(double) * --kept);
-            pausesAt[kept++] = t;
-            pausesN = kept;
-            flapping = pausesN >= maxPauses;
+            uint32_t kept = 0;  // (the sheds within the window, this one with them)
+            for (uint32_t i = 0; i < shedsN; ++i)
+                if (t - shedsAt[i] <= windowMs) shedsAt[kept++] = shedsAt[i];
+            if (kept == 8) std::memmove(shedsAt, shedsAt + 1, sizeof(double) * --kept);
+            shedsAt[kept++] = t;
+            shedsN = kept;
+            flapping = shedsN >= maxSheds;
             holdUntil = flapping ? t + holdMs : 0;
-            return kPause;
+            return kShed;
         }
         underSince = usage <= lower(budget) && !os ? (underSince < 0 ? t : underSince) : -1;
         if (underSince < 0 || t - underSince < underMs || t < holdUntil) return kStay;
-        paused = false;
+        shedding = false;
         osSince = -1;
-        return kResume;
+        return kRestore;
     }
 };
 

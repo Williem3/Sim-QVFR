@@ -2400,18 +2400,19 @@ void vram_logic_checks() {
     check(mv::vram_over(100 * kMB, kBudget, 85, true) && !mv::vram_over(11999 * kMB, kBudget, 0, true),
           "vram gate frame: the OS's budget under the usage fails safe; guard 0 never does");
     // The guard over time (VramGuard), on traces like f1d12's race: 90 fps frames, ACE at 95-99% of a budget that dips
-    // for a frame; then over the budget itself; a recovery; flapping.
+    // for a frame; then over the budget itself (shed: nothing paused); a restore after 10 s under the lower mark;
+    // flapping.
     {
         mv::VramGuard g;
         g.percent = 95;
         const uint64_t budget = 11885 * kMB;
-        int pauses = 0, resumes = 0;
-        double t = 0, resumedAt = -1;
+        int sheds = 0, restores = 0;
+        double t = 0, restoredAt = -1;
         auto run = [&](double ms, uint64_t usage, uint64_t b, bool os = false) {
             for (const double end = t + ms; t < end; t += 11) {
                 const mv::VramGuard::Step st = g.step(t, usage, b, os);
-                if (st == mv::VramGuard::kPause) ++pauses;
-                if (st == mv::VramGuard::kResume) ++resumes, resumedAt = t;
+                if (st == mv::VramGuard::kShed) ++sheds;
+                if (st == mv::VramGuard::kRestore) ++restores, restoredAt = t;
             }
         };
         for (int s2 = 0; s2 < 60;
@@ -2419,40 +2420,51 @@ void vram_logic_checks() {
             run(989, (11290 + 40 * (s2 % 5)) * kMB, budget);
             run(11, 11316 * kMB, s2 % 10 == 0 ? 11300 * kMB : budget);
         }
-        const bool stayedOn = pauses == 0 && !g.paused;
+        const bool stayedOn = sheds == 0 && !g.shedding;
         const bool oldLatch = mv::vram_over(11316 * kMB, 11843 * kMB, 95, false);
-        run(400, 11900 * kMB, budget);  // over the budget for 0.4 s: still on
-        const bool notYet = pauses == 0;
-        run(200, 11900 * kMB, budget);  // ... 0.6 s: paused
-        const bool paused = pauses == 1 && g.paused;
-        run(5000, 11600 * kMB, budget);  // 97.6%: under the budget, not under its lower mark (97%): stays paused
-        const bool between = resumes == 0;
+        run(400, 11900 * kMB, budget);  // over the budget for 0.4 s: nothing yet
+        const bool notYet = sheds == 0;
+        run(200, 11900 * kMB, budget);  // ... 0.6 s: shedding
+        const bool shed = sheds == 1 && g.shedding;
+        run(5000, 11600 * kMB, budget);  // 97.6%: under the budget, not under its lower mark (97%): still shedding
+        const bool between = restores == 0;
         const double underStart = t;
-        run(3500, 11300 * kMB, budget);  // 95%: on again after 3 s
-        const bool resumed = resumes == 1 && !g.paused;
-        const double resumeAfter = resumedAt - underStart;
-        run(600, 11900 * kMB, budget);  // flapping: two more pauses within the minute: the third holds 30 s more
-        run(3100, 11300 * kMB, budget);
+        run(10500, 11300 * kMB, budget);  // 95%: restored after 10 s
+        const bool restored = restores == 1 && !g.shedding;
+        const double restoreAfter = restoredAt - underStart;
+        // flapping: two more sheds within the minute: the third holds 30 s more
         run(600, 11900 * kMB, budget);
-        const bool flapping = pauses == 3 && g.flapping;
-        run(3100, 11300 * kMB, budget);
-        const bool held = g.paused;
+        run(10100, 11300 * kMB, budget);
+        run(600, 11900 * kMB, budget);
+        const bool flapping = sheds == 3 && g.flapping;
+        run(10100, 11300 * kMB, budget);
+        const bool held = g.shedding;
         run(30000, 11300 * kMB, budget);
-        const bool afterHold = !g.paused;
-        const bool ok = stayedOn && notYet && paused && between && resumed && resumeAfter >= 3000 &&
-                        resumeAfter < 3100 && flapping && held && afterHold;
+        const bool afterHold = !g.shedding;
+        const bool ok = stayedOn && notYet && shed && between && restored && restoreAfter >= 10000 &&
+                        restoreAfter < 10100 && flapping && held && afterHold;
         std::printf(
             "d3d12 multiview gate vram guard: a minute at 95-99%% stayed_on=%d over_budget_0.4s_on=%d "
-            "paused_at_0.5s=%d "
-            "between_marks_paused=%d resumed=%d (after %.0f ms under 97%%) flapping_held=%d/%d then_on=%d -> %s\n",
-            stayedOn, notYet, paused, between, resumed, resumeAfter, flapping, held, afterHold, ok ? "PASS" : "CHECK");
+            "shedding_at_0.5s=%d between_marks_shedding=%d restored=%d (after %.0f ms under 97%%) flapping_held=%d/%d "
+            "then_restored=%d -> %s\n",
+            stayedOn, notYet, shed, between, restored, restoreAfter, flapping, held, afterHold, ok ? "PASS" : "CHECK");
         std::printf(
             "d3d12 multiview gate vram guard control: the old latch on the one-frame dip: over=%d (off for the "
             "session) -> %s\n",
             oldLatch, oldLatch ? "FAIL as it must" : "CHECK");
         check(ok && oldLatch,
-              "vram guard: a minute at 95-99% of the budget stays on; over the budget 0.5 s pauses; "
-              "under 97% for 3 s resumes; a third pause in a minute holds 30 s");
+              "vram guard: a minute at 95-99% of the budget stays on; over the budget 0.5 s sheds; "
+              "under 97% for 10 s restores; a third shed in a minute holds 30 s");
+        // Our count less bytes it never counted (made with the guard off): never below 0. Control: the plain
+        // subtraction wraps (the log's 17592186044218 MB).
+        const uint64_t clamped = mv::vram_less(0, 300 * kMB), wrapped = uint64_t{0} - 300 * kMB;
+        std::printf("d3d12 multiview gate vram count: 0 less 300 MB = %llu MB, 1000 less 300 = %llu MB -> %s\n",
+                    static_cast<unsigned long long>(clamped >> 20),
+                    static_cast<unsigned long long>(mv::vram_less(1000 * kMB, 300 * kMB) >> 20),
+                    clamped == 0 && mv::vram_less(1000 * kMB, 300 * kMB) == 700 * kMB ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate vram count control: the plain subtraction, %llu MB -> %s\n",
+                    static_cast<unsigned long long>(wrapped >> 20), wrapped > clamped ? "FAIL as it must" : "CHECK");
+        check(clamped == 0, "vram guard: a count of ours never wraps below 0");
     }
 }
 
@@ -4676,8 +4688,9 @@ RWTexture2D<float4> dst : register(u0);
         check(first > 0 && same == first && next > first,
               "debug compose: the image's serial stays without a new pass, and moves with one");
     }
-    // The guard's pause in the service: at 99% of the budget (past the guard) the focus views stay on; over the budget
-    // itself they pause (the eyes as drawn); under 97% for 3 s they come back by themselves, slice 1 right again.
+    // The guard in the service: at 99% of the budget (past the guard) the focus views stay on; over the budget itself
+    // it sheds (nothing new of ours) and the focus views STAY on, slice 1 right; under 97% for its restore time it
+    // restores. Control: the guard at 0, over the budget nothing is shed.
     {
         constexpr uint64_t kMB = 1ull << 20;
         auto frames = [&](double seconds) {
@@ -4688,6 +4701,9 @@ RWTexture2D<float4> dst : register(u0);
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
             }
         };
+        mv::vram_guard_reset();
+        mv::vram_restore_ms(1500);
+        const int shed0 = log_count("memory: over the OS's budget for"), restored0 = log_count("RESTORED:");
         mv::vram_test(9900 * kMB, 10000 * kMB);  // 99%: past the 85% guard (blocks new things only): stays on
         frames(2.5);
         const bool notYet = mv::focus_ready();
@@ -4695,24 +4711,32 @@ RWTexture2D<float4> dst : register(u0);
         frames(0.8);
         const uint64_t d0 = mv::count(mv::kDoubledDraws);
         frames(0.3);
-        const bool paused = !mv::focus_ready() && mv::count(mv::kDoubledDraws) == d0 && wrong_eyes() == 0;
+        const int shedLines = log_count("memory: over the OS's budget for") - shed0;
+        const int overWrong = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
+        const bool kept = mv::focus_ready() && mv::count(mv::kDoubledDraws) > d0 && overWrong == 0 &&
+                          wrong_eyes() == 0 && shedLines == 1;
         mv::vram_test(9500 * kMB, 10000 * kMB);  // 95%: under the lower mark (97%)
-        frames(3.6);
-        const uint64_t d1 = mv::count(mv::kDoubledDraws);
-        frames(0.5);
-        const int focusWrong = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
-        const bool back =
-            mv::focus_ready() && mv::count(mv::kDoubledDraws) > d1 && focusWrong == 0 && wrong_eyes() == 0;
+        frames(2.0);
+        const bool restored = log_count("RESTORED:") - restored0 == 1 && mv::focus_ready();
+        mv::set_vram_guard(0);  // the control: over the budget with the guard off
+        mv::vram_test(10100 * kMB, 10000 * kMB);
+        frames(0.8);
+        const int ctlLines = log_count("memory: over the OS's budget for") - shed0 - shedLines;
+        mv::set_vram_guard(85);
         mv::vram_test(0, 0);
+        mv::vram_restore_ms(0);
+        mv::vram_guard_reset();
         std::printf(
-            "d3d12 multiview gate vram pause: on_at_99%%_for_2.5s=%d paused_over_budget=%d back_after_3s_under=%d "
-            "focus_wrong=%d debug_errors=%d -> %s\n",
-            notYet ? 1 : 0, paused ? 1 : 0, back ? 1 : 0, focusWrong, errors("vram pause"),
-            notYet && paused && back ? "PASS" : "CHECK (see the FAIL lines)");
-        check(
-            notYet && paused && back,
-            "vram guard: in the service, 99% of the budget stays on; over the budget pauses the focus views (the eyes "
-            "right); they come back by themselves under the lower mark");
+            "d3d12 multiview gate vram shed: on_at_99%%_for_2.5s=%d over_budget: shed_lines=%d focus_kept=%d "
+            "focus_wrong=%d; restored=%d debug_errors=%d -> %s\n",
+            notYet ? 1 : 0, shedLines, kept ? 1 : 0, overWrong, restored ? 1 : 0, errors("vram shed"),
+            notYet && kept && restored ? "PASS" : "CHECK (see the FAIL lines)");
+        std::printf("     log: %s\n", log_last("memory: over the OS's budget for").c_str());
+        std::printf("d3d12 multiview gate vram shed control: the guard 0 over the budget, shed lines=%d -> %s\n",
+                    ctlLines, ctlLines == 0 ? "FAIL as it must (nothing shed)" : "CHECK (shed with the guard off)");
+        check(notYet && kept && restored && ctlLines == 0,
+              "vram guard: in the service, 99% of the budget stays on; over the budget sheds with the focus views "
+              "kept (slice 1 right, the eyes right); restored under the lower mark; the guard 0 sheds nothing");
     }
 
     // F1 stage 2, instance doubling through the service: a stereo pipeline with a per-instance element (step rate 1)
@@ -5542,6 +5566,69 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
             for (const char* needle : {"focus-flag twin", "the first focus ExecuteIndirect drawn from our culled",
                                        "focus cull split on: last second"})
                 std::printf("     log: %s\n", log_last(needle).c_str());
+            // The memory guard over the OS's budget sheds focus culling's buffers: culling off, the focus views drawn
+            // from the game's commands (both slices as the doubled route), none of ours left; restored, culled again.
+            // Buffers made with the guard off (never counted) let go by a later shed leave the count at 0, not
+            // wrapped (the log's 17592186044218 MB). Control: a shed with nothing of ours lets go 0 bytes.
+            {
+                constexpr uint64_t kMB = 1ull << 20;
+                mv::set_focus_cull(1, 2, plain);
+                auto runFor = [&](double seconds) {
+                    const auto until =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(int(seconds * 1000));
+                    while (std::chrono::steady_clock::now() < until) {
+                        visibility(false);
+                        draws();
+                        mv::frame_from(g, 1.0, 0);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                };
+                mv::vram_guard_reset();
+                mv::vram_restore_ms(300);
+                mv::set_vram_guard(95);
+                const uint64_t before = mv::focus_cull_counts().oursBytes;
+                mv::vram_test(10100 * kMB, 10000 * kMB);
+                runFor(0.8);
+                const mv::FocusCullCounts s1 = mv::focus_cull_counts();
+                const Picture shedPic = picture(1, 2, plain, "vram shed: culling off");
+                const int vd0 = differ(doubledRoute.s0, shedPic.s0), vd1 = differ(doubledRoute.s1, shedPic.s1);
+                mv::set_vram_guard(0);  // (restored with the guard off: its buffers made uncounted)
+                mv::vram_test(9000 * kMB, 10000 * kMB);
+                runFor(0.6);
+                const mv::FocusCullCounts r0 = mv::focus_cull_counts();
+                const Picture back = picture(1, 2, plain, "vram restored: culled again");
+                const mv::FocusCullCounts r1 = mv::focus_cull_counts(true);
+                mv::set_vram_guard(95);  // a second shed lets go what was never counted
+                mv::vram_test(10100 * kMB, 10000 * kMB);
+                runFor(0.8);
+                const mv::FocusCullCounts s2 = mv::focus_cull_counts();
+                const uint64_t emptyShed = s2.oursBytes;  // (the control: nothing of ours made while shedding)
+                mv::vram_test(9000 * kMB, 10000 * kMB);
+                runFor(0.6);
+                mv::vram_test(0, 0);
+                mv::set_vram_guard(85);
+                mv::vram_restore_ms(0);
+                mv::vram_guard_reset();
+                const bool shedOk = before > 0 && s1.shed && s1.oursBytes == 0 && vd0 == 0 && vd1 == 0 &&
+                                    shedPic.errors == 0 && !r1.shed && r1.splitCulled > r0.splitCulled &&
+                                    back.errors == 0 && s2.shed && s2.vramCull == 0;
+                std::printf(
+                    "d3d12 multiview gate vram shed culling: ours %llu MB -> %llu MB shed=%d; slice 0 differs %d, "
+                    "slice 1 differs %d from the doubled route; restored: culled again %llu; a second shed of "
+                    "buffers made uncounted: the guard's count %llu MB -> %s\n",
+                    static_cast<unsigned long long>(before >> 20), static_cast<unsigned long long>(s1.oursBytes >> 20),
+                    s1.shed ? 1 : 0, vd0, vd1, static_cast<unsigned long long>(r1.splitCulled - r0.splitCulled),
+                    static_cast<unsigned long long>(s2.vramCull >> 20), shedOk ? "PASS" : "CHECK (see the counts)");
+                std::printf("     log: %s\n", log_last("focus cull: setup").c_str());
+                std::printf(
+                    "d3d12 multiview gate vram shed culling control: shedding, nothing of ours to let go: %llu B -> "
+                    "%s\n",
+                    static_cast<unsigned long long>(emptyShed), emptyShed == 0 ? "FAIL as it must" : "CHECK");
+                check(shedOk && emptyShed == 0,
+                      "vram guard: over the budget focus culling's buffers are let go (the focus views from the game's "
+                      "commands, both slices right), made again once restored; the count never wraps");
+                run(2, plain, 2, "vram shed: the setups learnt again");  // (the gates below begin from learnt ones)
+            }
 
             // Controls, each must fail its check.
             const Seen narrow = run(2, {-1, false, 0, 0.5f, true}, 2, "focus cull control: margin 0.5");

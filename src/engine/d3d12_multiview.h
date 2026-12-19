@@ -107,8 +107,9 @@ struct Options {
     // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): a room's second slice or a
     // texture of ours (veils, probes, hand-backs, depth stages, the debug images, the heap tail) is made only while the
     // process's usage plus it stays under this share of its budget (else the texture as the game asked, or ours left
-    // out); over the OS's budget itself for 0.5 s pauses the focus views and stages until the usage is under 97% of the
-    // budget for 3 s (VramGuard; a third pause in a minute holds 30 s more). Past the guard alone never pauses.
+    // out); over the OS's budget itself for 0.5 s sheds: nothing new of ours, focus culling's buffers let go, the focus
+    // views kept, until the usage is under 97% of the budget for 10 s (VramGuard; a third shed in a minute holds 30 s
+    // more). Past the guard alone never sheds.
     uint32_t vramGuardPercent = 85;
     // The check ([experiment] ace_multiview_check, off by default): at each focus image phase change and every 5 s, a
     // small readback of the focus image and the eye over the box edge (and the tonemap input's slices), logged; the
@@ -381,6 +382,8 @@ uint32_t heap_tail(ID3D12DescriptorHeap* heap);
 // The memory guard's figures in place of the adapter's (the tests; budget 0: the adapter's again), and its share.
 void vram_test(uint64_t usage, uint64_t budget);
 void set_vram_guard(uint32_t percent);
+void vram_restore_ms(double ms);  // (the tests: the guard's restore after that long under its lower mark; 0: 10 s)
+void vram_guard_reset();          // (the tests: the guard as at the start, nothing shed, no shed history)
 uint64_t vram_refused();  // things of ours the guard left out so far
 
 // The room census's busiest pipeline so far this second (the tests): draws into room targets outside a stereo pass.
@@ -481,6 +484,9 @@ struct FocusCullCounts {
     uint64_t uavsKnown = 0;                          // compute pipelines whose UAV bindings were read
     uint64_t reflectedInline = 0, fixedViews = 0, ringViews = 0, eyesFrustums = 0, geometryMismatches = 0;
     uint64_t splitEyeMasks = 0;  // split draws whose focus views read the eye masks (no mask slot of ours to read)
+    uint64_t oursBytes = 0;      // our buffers now
+    uint64_t vramCull = 0;       // ... as the memory guard counts them (made through it)
+    bool shed = false;           // the memory guard let them go (culling off until it restores)
 };
 // Why a split focus ExecuteIndirect was drawn from the game's commands (FocusCullCounts::left): ours missing (or the
 // list's events full), no finalize of ours recorded, our last recorded not whole, no vertex buffer at the instances,

@@ -145,12 +145,12 @@ std::atomic<uint64_t> counts[kCounts] = {};
 void bump(Count c, uint64_t n = 1) {
     counts[c].fetch_add(n, std::memory_order_relaxed);
 }
-// The memory guard's pause (vram_frame): while the process is past it the focus views and stages are off and nothing
-// new of ours is made; on again once it is under the lower mark for a while (never a fail-safe for the session).
+// The memory guard's shedding (vram_frame): while the process is over the OS's budget nothing new of ours is made and
+// our optional buffers are let go; the focus views stay on (pausing them frees nothing). Restored once under the lower
+// mark for a while (never a fail-safe for the session).
 std::atomic<bool> vramOver{false};
 bool is_active() {
-    return sessionOk.load(std::memory_order_acquire) && !failed.load(std::memory_order_acquire) &&
-           !vramOver.load(std::memory_order_acquire);
+    return sessionOk.load(std::memory_order_acquire) && !failed.load(std::memory_order_acquire);
 }
 // Instance doubling's own counts (not mv12::Count: the ABI mirrors that list). Stereo draws under a ready twin left as
 // the game made them, by DoubleVerdict; stereo ExecuteIndirects left so, by EiLeft; argument bytes copied.
@@ -1102,6 +1102,7 @@ std::atomic<uint64_t> vramRefused{0};                       // things of ours th
 std::atomic<uint32_t> vramSaid{0};                          // one bit a VramWhat: logged once
 std::atomic<uint64_t> vramMade[16] = {};                    // bytes of ours made through the guard, by VramWhat
 VramGuard vramGuard;                                        // (vram_frame's thread only)
+double vramRestoreMs = 10000;                               // (the tests: a shorter restore)
 
 enum VramWhat : uint32_t {
     kVramRoom,
@@ -1147,6 +1148,14 @@ constexpr const char* kVramThen[] = {"the texture made as the game asked (no roo
                                      "the mask's focus views read the eye mask",
                                      "the display tail not drawn (the final pass kept single)",
                                      "focus culling not run (the focus views drawn from the eyes' culling)"};
+
+// Bytes of ours let go (or a creation that failed): out of the count, never below 0 (what was made with the guard off
+// was never counted).
+void vram_unmade(uint32_t what, uint64_t bytes) {
+    uint64_t have = vramMade[what].load(std::memory_order_relaxed);
+    while (!vramMade[what].compare_exchange_weak(have, vram_less(have, bytes), std::memory_order_relaxed)) {
+    }
+}
 
 // The process's local video memory (usage, budget) on `d`'s adapter. False: not known (the guard then allows).
 bool memory_info(ID3D12Device* d, DXGI_QUERY_VIDEO_MEMORY_INFO& local) {
@@ -1214,7 +1223,7 @@ bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what) {
             kVramNames[what], static_cast<unsigned long long>(extra >> 20),
             static_cast<unsigned long long>(m.CurrentUsage >> 20), static_cast<unsigned long long>(m.Budget >> 20), pct,
             static_cast<unsigned long long>(vram_guard_bytes(m.Budget, pct) >> 20),
-            vramOver.load() ? " (paused: past it for a while)" : "", kVramThen[what]);
+            vramOver.load() ? " (shedding: over the OS's budget a while)" : "", kVramThen[what]);
     return false;
 }
 
@@ -6360,8 +6369,10 @@ void cull_event(ListState& s, const std::shared_ptr<CullSetup>& set, uint8_t slo
     }
     s.cullEvents.push_back({set, slot, kind, what, detail, by, frames.load(std::memory_order_relaxed), geom});
 }
+std::atomic<bool> cullShed{false};  // (the memory guard shedding: culling off, our buffers let go)
 bool cull_on() {
-    return focusCullMode.load(std::memory_order_relaxed) == 1 && !fc.off.load(std::memory_order_relaxed);
+    return focusCullMode.load(std::memory_order_relaxed) == 1 && !fc.off.load(std::memory_order_relaxed) &&
+           !cullShed.load(std::memory_order_relaxed);
 }
 thread_local bool cullSkipped = false;  // (a culling or finalize dispatch of this call not made again)
 thread_local const char* cullSkipWhy = nullptr;  // (... and why)
@@ -6561,7 +6572,7 @@ void cull_bury(ComPtr<ID3D12Resource>& r, uint64_t bytes) {
     for (FocusCull::FixedView& v : fc.fixedViews)  // (its fixed views: their slots free once no frame reads them)
         if (v.live && v.ours == r.Get())
             v.live = false, v.freeAfter = frames.load(std::memory_order_relaxed) + 2 * kRingFrames + 2;
-    vramMade[kVramCull].fetch_sub(bytes, std::memory_order_relaxed);
+    vram_unmade(kVramCull, bytes);
     fc.oursBytes -= std::min(fc.oursBytes, bytes);
     bury(std::move(r));
 }
@@ -6689,6 +6700,24 @@ std::shared_ptr<CullSetup> cull_setup_of(ID3D12Resource* instances, ID3D12Resour
     ReleaseSRWLockExclusive(&fc.lock);
     return s;
 }
+// The memory guard: `on`, culling off and every setup let go (ours released after the frames that may still use them:
+// a list recorded before still reads them alive), the bytes let go returned; off, culling on again (new setups, ours
+// made again at their first culling, the focus draws on the game's commands until a whole finalize of ours is in).
+uint64_t cull_shed(bool on) {
+    if (!on) {
+        cullShed.store(false, std::memory_order_relaxed);
+        return 0;
+    }
+    if (cullShed.exchange(true, std::memory_order_relaxed)) return 0;
+    AcquireSRWLockExclusive(&fc.lock);
+    const uint64_t bytes = fc.oursBytes;
+    for (auto& [instances, set] : fc.setups) cull_let_go(set, "the memory guard: over the OS's budget");
+    fc.setups.clear();
+    cull_bury(fc.stats, fc.statsBytes);
+    fc.statsBytes = 0;
+    ReleaseSRWLockExclusive(&fc.lock);
+    return bytes;
+}
 // Each frame: setups unused for a while let go (theirs and the game's buffers released after their frames).
 void cull_prune() {
     const uint64_t now = frames.load(std::memory_order_relaxed);
@@ -6751,7 +6780,7 @@ ID3D12Resource* cull_make(const std::shared_ptr<CullSetup>& s, uint32_t at, List
                     s->id, kCullBufNames[at], static_cast<unsigned long long>(b.bytes), static_cast<unsigned>(state),
                     static_cast<unsigned long long>(fc.oursBytes >> 20));
             } else {
-                vramMade[kVramCull].fetch_sub(b.bytes, std::memory_order_relaxed);
+                vram_unmade(kVramCull, b.bytes);
                 why = "D3D12 refused it";
             }
         }
@@ -7031,7 +7060,7 @@ ID3D12Resource* cull_stats(ID3D12Resource* game) {
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                    IID_PPV_ARGS(&fc.stats)))) {
             fc.stats.Reset();
-            vramMade[kVramCull].fetch_sub(w, std::memory_order_relaxed);
+            vram_unmade(kVramCull, w);
         } else {
             fc.oursBytes += w;
         }
@@ -8324,7 +8353,7 @@ std::vector<std::pair<uint64_t, ComPtr<ID3D12DescriptorHeap>>> tailHeapGrave;  /
 constexpr D3D12_RESOURCE_STATES kTailOursRest =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 void tail_ours_bury(TailOurs& m) {  // (tailOursLock)
-    if (m.bytes) vramMade[kVramDisplayTail].fetch_sub(m.bytes, std::memory_order_relaxed);
+    if (m.bytes) vram_unmade(kVramDisplayTail, m.bytes);
     m.bytes = 0;
     bury(std::move(m.tex));
     if (m.rtvHeap) tailHeapGrave.emplace_back(frames.load() + kGraveFrames, std::move(m.rtvHeap));
@@ -8371,7 +8400,7 @@ ID3D12Resource* tail_ours_for(const Geometry& g, ID3D12Resource* game, DXGI_FORM
         ComPtr<ID3D12Resource> made;
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kTailOursRest, nullptr,
                                                    IID_PPV_ARGS(&made)))) {
-            vramMade[kVramDisplayTail].fetch_sub(bytes, std::memory_order_relaxed);
+            vram_unmade(kVramDisplayTail, bytes);
             return why = "our texture for the display tail not made (CreateCommittedResource failed)", nullptr;
         }
         const DXGI_FORMAT view = rtvFormat != DXGI_FORMAT_UNKNOWN ? rtvFormat : m.view;
@@ -11429,7 +11458,7 @@ constexpr D3D12_RESOURCE_STATES kMaskOursRest =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 void mask_ours_bury(MaskOurs& m) {  // (maskOursLock)
-    if (m.bytes) vramMade[kVramMask].fetch_sub(m.bytes, std::memory_order_relaxed);
+    if (m.bytes) vram_unmade(kVramMask, m.bytes);
     m.bytes = 0;
     bury(std::move(m.tex));  // (lists recorded lately may still draw into it or read it)
     if (m.rtvHeap) maskHeapGrave.emplace_back(frames.load() + kGraveFrames, std::move(m.rtvHeap));
@@ -11468,7 +11497,7 @@ bool mask_ours_for(const Geometry& g, const PlainRtv& t, ComPtr<ID3D12Resource>&
         ComPtr<ID3D12Resource> made;
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kMaskOursRest, nullptr,
                                                    IID_PPV_ARGS(&made)))) {
-            vramMade[kVramMask].fetch_sub(bytes, std::memory_order_relaxed);
+            vram_unmade(kVramMask, bytes);
             return why = "our texture for it not made (CreateCommittedResource failed)", false;
         }
         D3D12_RENDER_TARGET_VIEW_DESC v{};
@@ -16609,8 +16638,9 @@ std::string vram_footprint() {
 }
 
 // Each frame: the guard over time (VramGuard): past the guard only blocks new things of ours (vram_room_for); over the
-// OS's budget itself for 0.5 s pauses, on again under its lower mark for 3 s; a dip of a frame changes nothing. Paused:
-// the focus views and stages off (is_active), nothing new of ours; what is made stays (the rooms can't be shrunk live).
+// OS's budget itself for 0.5 s sheds (nothing new of ours, focus culling's buffers let go: culling off, the focus views
+// drawn from the eyes' culling; the focus views stay on), restored under its lower mark for 10 s; a dip of a frame
+// changes nothing. The rooms stay (they can't be shrunk live).
 void vram_frame() {
     const uint32_t pct = opts.vramGuardPercent;
     if (!device) return;
@@ -16625,21 +16655,27 @@ void vram_frame() {
                  u(m.Budget >> 20), u(m.CurrentUsage >> 20), osOver ? ": over it" : "");
     }
     vramGuard.percent = pct;
+    vramGuard.underMs = vramRestoreMs;
     const VramGuard::Step step =
         vramGuard.step(static_cast<double>(GetTickCount64()), m.CurrentUsage, m.Budget, osOver);
-    if (step == VramGuard::kPause) {
+    if (step == VramGuard::kShed) {
         vramOver.store(true, std::memory_order_release);
+        const uint64_t culled = cull_shed(true);
         logf(
-            "d3d12 multiview: memory: over the OS's budget for %.1f s (%llu of %llu MB): focus views and stages "
-            "PAUSED, nothing new of ours; on again under %llu MB for %.1f s%s; %s",
-            vramGuard.osMs / 1000, u(m.CurrentUsage >> 20), u(m.Budget >> 20), u(vramGuard.lower(m.Budget) >> 20),
-            vramGuard.underMs / 1000,
-            vramGuard.flapping ? " (FLAPPING: this pause makes 3 in a minute, held off 30 s more)" : "",
+            "d3d12 multiview: memory: over the OS's budget for %.1f s (%llu of %llu MB): SHEDDING: nothing new of "
+            "ours made; let go: focus culling's buffers %llu MB (culling off: the focus views drawn from the eyes' "
+            "culling); the focus views stay on; restored under %llu MB for %.1f s%s; %s",
+            vramGuard.osMs / 1000, u(m.CurrentUsage >> 20), u(m.Budget >> 20), u((culled + (1 << 19)) >> 20),
+            u(vramGuard.lower(m.Budget) >> 20), vramGuard.underMs / 1000,
+            vramGuard.flapping ? " (FLAPPING: this shed makes 3 in a minute, restore held off 30 s more)" : "",
             vram_footprint().c_str());
-    } else if (step == VramGuard::kResume) {
+    } else if (step == VramGuard::kRestore) {
         vramOver.store(false, std::memory_order_release);
-        logf("d3d12 multiview: memory: under %llu MB for %.1f s (%llu of %llu MB): focus views and stages ON again",
-             u(vramGuard.lower(m.Budget) >> 20), vramGuard.underMs / 1000, u(m.CurrentUsage >> 20), u(m.Budget >> 20));
+        cull_shed(false);
+        logf(
+            "d3d12 multiview: memory: under %llu MB for %.1f s (%llu of %llu MB): RESTORED: new things of ours made "
+            "again; focus culling's buffers made again from its next culling",
+            u(vramGuard.lower(m.Budget) >> 20), vramGuard.underMs / 1000, u(m.CurrentUsage >> 20), u(m.Budget >> 20));
     }
 }
 
@@ -16964,7 +17000,9 @@ void frame(const Geometry& g) {
                                         static_cast<int64_t>(local.CurrentUsage)) /
                                        (1 << 20)) +
                         " MB" +
-                        (vramOver.load() ? " (PAUSED: focus views and stages off until under the lower mark)" : ""))
+                        (vramOver.load()
+                             ? " (SHEDDING: nothing new of ours, optional buffers let go, until under the lower mark)"
+                             : ""))
                            .c_str(),
                 u(vramRefused.load()));
             static uint32_t memorySeconds = 0;
@@ -17282,6 +17320,14 @@ void vram_test(uint64_t usage, uint64_t budget) {
 }
 void set_vram_guard(uint32_t percent) {
     opts.vramGuardPercent = percent;
+}
+void vram_restore_ms(double ms) {
+    vramRestoreMs = ms > 0 ? ms : 10000;
+}
+void vram_guard_reset() {  // (the tests, on the thread that calls frame: no shed, no history)
+    vramGuard = VramGuard{};
+    vramOver.store(false);
+    cull_shed(false);
 }
 uint64_t vram_refused() {
     return vramRefused.load();
@@ -17672,8 +17718,8 @@ void own_end() {
 bool running() {
     return hooked.load();
 }
-bool focus_ready() {  // (the memory guard's pause: none)
-    return focusOn.load(std::memory_order_acquire) && !vramOver.load(std::memory_order_acquire);
+bool focus_ready() {
+    return focusOn.load(std::memory_order_acquire);
 }
 void twin_queue(uint64_t& cachedHits, uint64_t& misses) {
     cachedHits = queuedHits.load();
@@ -17821,6 +17867,9 @@ FocusCullCounts focus_cull_counts(bool readNow) {
     c.ringViews = fc.ringViews.load();
     c.eyesFrustums = fc.eyesFrustums.load();
     c.geometryMismatches = cullGeometryMismatch.load();
+    c.oursBytes = fc.oursBytes;
+    c.vramCull = vramMade[kVramCull].load();
+    c.shed = cullShed.load();
     AcquireSRWLockShared(&fc.lock);
     for (const auto& [r, set] : fc.setups) c.suspendedNow += set->suspended.load() ? 1 : 0;
     ReleaseSRWLockShared(&fc.lock);
@@ -17976,7 +18025,7 @@ bool aa_texture(ID3D12Device* d, ComPtr<ID3D12Resource>& t, uint32_t w, uint32_t
     if (t) {
         const D3D12_RESOURCE_DESC od = t->GetDesc();
         if (od.Width == w && od.Height == h && od.Format == f) return true;
-        vramMade[kVramAa].fetch_sub(std::min(vramMade[kVramAa].load(), alloc_bytes(d, od)));  // (net: let go)
+        vram_unmade(kVramAa, alloc_bytes(d, od));  // (net: let go)
         bury(std::move(t));
     }
     const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
