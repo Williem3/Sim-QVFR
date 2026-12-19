@@ -252,6 +252,24 @@ struct ComputeProducerShape {
 };
 ComputeProducerShape compute_producer_shape(const std::string& csIr);
 
+// A game's own MSAA resolve with temporal history, found by structure (made again for the focus views): a compute
+// shader that reads a Texture2DMS, writes one RWTexture2D at its thread id plus an offset from its constants (a
+// per-viewport dispatch: offset at offsetRow.offsetComp, size at the next two components, the thread id checked against
+// it), rebuilds a position from a depth texture read at that pixel with one 4-register block (`inverse`, a column per
+// register: x, y, depth, 1), projects it with another (`previous`, its w checked before the divide) and reads a history
+// texture where it lands. Registers are each binding's; `why` names what didn't fit.
+struct MsaaResolveShape {
+    bool found = false;
+    std::string why;
+    uint32_t cbSpace = 0, cbReg = 0, cbSize = 0;  // the constant buffer (its size in bytes)
+    int offsetRow = -1, offsetComp = -1;          // the viewport's offset (x, y), its size the next two components
+    int inverse = -1, previous = -1;              // the blocks' first registers
+    bool yUp = true;                              // the rebuilt position's y is 1 - 2v (NDC y up)
+    uint32_t msReg = 0, depthReg = 0, historyReg = 0, uavReg = 0;  // t, t, t, u (space 0)
+    uint32_t samples = 0;                                          // the sample count it loops over (0: not told)
+};
+MsaaResolveShape msaa_resolve_shape(const std::string& csIr);
+
 // dxcompiler.dll (and dxil.dll beside it), loaded once: from `folder` when given, else SIM_QVFR_DXC_DIR, else the core's
 // own folder (a shipped copy), else the newest Windows SDK's bin\<version>\x64 (developer PCs).
 struct DxcStatus {

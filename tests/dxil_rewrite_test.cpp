@@ -3650,6 +3650,102 @@ void compute_producer_checks() {
           "from the thread id isn't traced to a constant");
 }
 
+// An MSAA resolve with a temporal history in compute (nothing of any game's code: the structure such a pass has): one
+// dispatch per viewport, its pixel the thread id plus the viewport's offset, the samples averaged, a position rebuilt
+// from depth by an inverse block, projected by the previous frame's block (its w checked) into the history.
+constexpr char kMsaaResolveCs[] = R"(
+cbuffer Resolve : register(b0) {
+    float2 atlasSize; float blend; float pad0;
+    float4x4 inverseViewProj; float4x4 currentViewProj; float4x4 previousViewProj;
+    float2 viewportOffset; float2 viewportSize;
+};
+Texture2DMS<float4> scene : register(t0);
+Texture2D<float> depth : register(t1);
+Texture2D<float4> history : register(t2);
+RWTexture2D<float4> output : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (float(id.x) >= viewportSize.x || float(id.y) >= viewportSize.y) return;
+    const uint2 px = uint2(float2(id.xy) + viewportOffset);
+    float4 c = 0;
+    [unroll] for (uint s = 0; s < 4; ++s) c += scene.Load(px, s);
+    c *= 0.25;
+    const float2 uv = (float2(id.xy) + 0.5) / viewportSize;
+    const float4 w = mul(inverseViewProj, float4(uv.x * 2 - 1, (1 - uv.y) * 2 - 1, depth.Load(int3(px, 0)), 1));
+    const float4 p = mul(previousViewProj, float4(w.xyz / w.w, 1));
+    if (p.w > 1e-5) {
+        const float2 q = float2(p.x / p.w * 0.5 + 0.5, 0.5 - p.y / p.w * 0.5) * viewportSize + viewportOffset;
+        c = lerp(c, history.Load(int3(q, 0)), blend);
+    }
+    output[px] = c;
+})";
+
+void msaa_resolve_checks() {
+    const auto cs = compile(kMsaaResolveCs, L"cs_6_5", true, L"main");
+    const dxil::MsaaResolveShape r = dxil::msaa_resolve_shape(dxil::disassemble(cs.data(), cs.size()));
+    // (registers: 0 atlasSize, 1-4 inverse, 5-8 current, 9-12 previous, 13 the viewport)
+    const bool found = r.found && r.offsetRow == 13 && r.inverse == 1 && r.previous == 9 && r.yUp && r.msReg == 0 &&
+                       r.depthReg == 1 && r.historyReg == 2 && r.uavReg == 0 && r.cbReg == 0 && r.cbSize == 224;
+    std::printf(
+        "dxil gate msaa resolve shape: found=%d offset_row=%d inverse=%d previous=%d y_up=%d t%u(ms) t%u(depth) "
+        "t%u(history) u%u cb%u %u bytes -> %s\n",
+        r.found ? 1 : 0, r.offsetRow, r.inverse, r.previous, r.yUp ? 1 : 0, r.msReg, r.depthReg, r.historyReg,
+        r.uavReg, r.cbReg, r.cbSize, found ? "PASS" : "CHECK");
+    if (!found) std::printf("why: %s\n", r.why.c_str());
+    auto swapped = [](std::string text, const std::string& from, const char* to) {
+        return text.replace(text.find(from), from.size(), to);
+    };
+    // Controls: the store at the thread id alone (an atlas-wide resolve: the viewport can't be moved); no guard on
+    // the previous w (a reset couldn't be told); the old rule (none: the focus views off under MSAA).
+    const std::string wide = swapped(kMsaaResolveCs, "const uint2 px = uint2(float2(id.xy) + viewportOffset);",
+                                     "const uint2 px = id.xy;");
+    const std::string unguarded = swapped(kMsaaResolveCs, "if (p.w > 1e-5) {", "{");
+    const auto c1 = compile(wide.c_str(), L"cs_6_5", true, L"main"),
+               c2 = compile(unguarded.c_str(), L"cs_6_5", true, L"main");
+    const dxil::MsaaResolveShape n1 = dxil::msaa_resolve_shape(dxil::disassemble(c1.data(), c1.size())),
+                                 n2 = dxil::msaa_resolve_shape(dxil::disassemble(c2.data(), c2.size()));
+    std::printf(
+        "dxil gate msaa resolve shape control: atlas-wide found=%d (%s); unguarded found=%d (%s) -> %s\n",
+        n1.found ? 1 : 0, n1.why.c_str(), n2.found ? 1 : 0, n2.why.c_str(),
+        n1.found || n2.found ? "CHECK (taken)" : "FAIL as it must");
+    check(found && !n1.found && !n2.found,
+          "msaa: a resolve with history found by structure (pixel = thread id + viewport offset, the inverse and "
+          "previous blocks, depth and history reads); not an atlas-wide one, not one without a guard on w");
+}
+
+// --msaa-corpus <folder>: the MSAA resolve rule over a game's compute shaders that read a Texture2DMS (local only).
+int msaa_corpus(const std::filesystem::path& folder) {
+    int ms = 0, found = 0;
+    std::map<std::string, int> why;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+        const std::string ext = entry.path().extension().string();
+        if (ext != ".dxil" && ext != ".bin" && ext != ".txt") continue;
+        std::ifstream f(entry.path(), std::ios::binary);
+        const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+        const bool container = ext != ".txt";
+        if (container && !dxil::is_dxil_container(bytes.data(), bytes.size())) continue;
+        const std::string ir =
+            container ? dxil::disassemble(bytes.data(), bytes.size()) : std::string(bytes.begin(), bytes.end());
+        if (ir.find("!{!\"cs\"") == std::string::npos || ir.find("class.Texture2DMS<") == std::string::npos) continue;
+        ++ms;
+        const dxil::MsaaResolveShape r = dxil::msaa_resolve_shape(ir);
+        if (r.found) {
+            ++found;
+            std::printf(
+                "msaa corpus: %s: a resolve (samples %u, offset row %d, inverse %d, previous %d, t%u ms, t%u depth, "
+                "t%u history, u%u, cb%u %u bytes)\n",
+                entry.path().filename().string().c_str(), r.samples, r.offsetRow, r.inverse, r.previous, r.msReg,
+                r.depthReg, r.historyReg, r.uavReg, r.cbReg, r.cbSize);
+        } else {
+            ++why[r.why];
+            std::printf("msaa corpus: %s: not one: %s\n", entry.path().filename().string().c_str(), r.why.c_str());
+        }
+    }
+    std::printf("msaa corpus: %d compute shader(s) reading a Texture2DMS, %d resolve(s) by structure\n", ms, found);
+    for (const auto& [w, n] : why) std::printf("msaa corpus:   %d not: %s\n", n, w.c_str());
+    return 0;
+}
+
 // --mask-ir <disassembly text> producer|material: the rules on a game's own disassembly (local only).
 int mask_ir(const char* path, const std::string& kind) {
     std::ifstream f(path, std::ios::binary);
@@ -4158,6 +4254,9 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             std::vector<std::filesystem::path> folders;
             for (int k = i + 1; k < argc; ++k) folders.push_back(argv[k]);
             return mask_corpus(folders);
+        } else if (std::strcmp(argv[i], "--msaa-corpus") == 0 && i + 1 < argc) {
+            if (!dxil::dxc_load().compiler) return std::puts("msaa corpus: no dxcompiler.dll"), 1;
+            return msaa_corpus(argv[i + 1]);
         } else if (std::strcmp(argv[i], "--mask-ir") == 0 && i + 2 < argc) {
             if (!dxil::dxc_load().compiler) return std::puts("mask ir: no dxcompiler.dll"), 1;
             return mask_ir(argv[i + 1], argv[i + 2]);
@@ -4209,6 +4308,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     velocity_checks();
     screen_mask_checks();
     compute_producer_checks();
+    msaa_resolve_checks();
     screen_mask_refusal_checks();
     camera_motion_checks();
     mip_bias_offline();

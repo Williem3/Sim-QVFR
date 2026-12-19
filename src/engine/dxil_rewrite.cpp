@@ -2440,6 +2440,318 @@ ComputeProducerShape compute_producer_shape(const std::string& ir) {
     return out;
 }
 
+// ---- a game's MSAA resolve with history (made again for the focus views) ----
+
+namespace {
+// A field of a resource range's metadata node (class 0 SRV, 1 UAV, 2 CBV): 6 is an SRV's or UAV's shape (3: 2D MS),
+// a CBV's size in bytes. -1: not there.
+long long range_field(const Module& m, const Entry& e, long long cls, long long rangeId, size_t field) {
+    const int res = ref_of(e.entry.ops[3]);
+    const auto lists = res >= 0 ? m.node(res) : std::nullopt;
+    if (!lists || lists->ops.size() != 4 || cls < 0 || cls > 3) return -1;
+    const int l = ref_of(lists->ops[static_cast<size_t>(cls)]);
+    const auto list = l >= 0 ? m.node(l) : std::nullopt;
+    if (!list) return -1;
+    for (const std::string& r : list->ops) {
+        const auto t = m.node(ref_of(r));
+        if (!t || t->ops.size() <= field || int_of(t->ops[0]).value_or(-1) != rangeId) continue;
+        return int_of(t->ops[field]).value_or(-1);
+    }
+    return -1;
+}
+}  // namespace
+
+MsaaResolveShape msaa_resolve_shape(const std::string& ir) {
+    MsaaResolveShape out;
+    Module m;
+    m.load(ir);
+    Entry e;
+    if (!read_entry(m, e, out.why)) return out;
+    if (e.stage != "cs") return out.why = "not a compute shader", out;
+    Body body;
+    if (!find_body(m, e, body, out.why)) return out;
+    const Fn fn(m, body);
+    struct Bound {
+        long long cls = -1, kind = -1, range = -1;
+        uint32_t space = 0, reg = 0;
+    };
+    const auto bound = [&](const std::string& v) -> std::optional<Bound> {
+        const auto h = handle_of(fn, v);
+        if (!h || !is_literal(h->index)) return std::nullopt;
+        uint32_t space = 0, lower = 0;
+        long long count = 0;
+        if (!range_binding(m, e, static_cast<int>(h->cls), h->range, space, lower, count)) return std::nullopt;
+        Bound b;
+        b.cls = h->cls;
+        b.range = h->range;
+        b.space = space;
+        b.reg = static_cast<uint32_t>(int_of("i " + h->index).value_or(lower));
+        b.kind = range_field(m, e, h->cls, h->range, 6);
+        return b;
+    };
+    // What a value is made from: constant-buffer components (register x 4 + component), thread id components, the
+    // handles of the texture reads it takes (not followed into their coordinates).
+    struct Src {
+        std::set<int> cb, tid;
+        std::set<std::string> loads;
+        std::string cbHandle;
+    };
+    std::map<std::string, Src> memo;
+    std::function<const Src&(const std::string&)> src = [&](const std::string& v) -> const Src& {
+        if (const auto it = memo.find(v); it != memo.end()) return it->second;
+        memo[v];  // (a cycle through a phi stops here)
+        const auto def = fn.def.find(v);
+        if (def == fn.def.end()) return memo[v];
+        const std::string t = trim(m.lines[def->second]);
+        const std::string rhs = t.substr(t.find(" = ") + 3);
+        const Inst d = parse_inst(rhs);
+        Src r;
+        if (d.op == "call" && d.fn.rfind("dx.op.threadId.", 0) == 0 && d.args.size() == 2) {
+            r.tid.insert(static_cast<int>(int_of("i " + d.args[1]).value_or(-1)));
+            return memo[v] = r;
+        }
+        if (d.op == "extractvalue" && d.args.size() == 2) {
+            if (const auto load = fn.inst(d.args[0])) {
+                if (load->fn.rfind("dx.op.cbufferLoadLegacy.", 0) == 0 && load->args.size() == 3 &&
+                    is_literal(load->args[2])) {
+                    r.cb.insert(std::atoi(load->args[2].c_str()) * 4 + std::atoi(d.args[1].c_str()));
+                    r.cbHandle = load->args[1];
+                    return memo[v] = r;
+                }
+                if (load->fn.rfind("dx.op.textureLoad.", 0) == 0 || load->fn.rfind("dx.op.sample", 0) == 0) {
+                    if (load->args.size() > 1) r.loads.insert(load->args[1]);
+                    return memo[v] = r;
+                }
+            }
+        }
+        for (size_t i = 0; (i = rhs.find('%', i)) != std::string::npos;) {
+            size_t j = i + 1;
+            while (j < rhs.size() && (std::isalnum(static_cast<unsigned char>(rhs[j])) || rhs[j] == '.' || rhs[j] == '_'))
+                ++j;
+            const std::string name = rhs.substr(i, j - i);
+            i = j;
+            if (name == v || name.rfind("%dx.", 0) == 0 || name.rfind("%hostlayout", 0) == 0 ||
+                name.rfind("%class", 0) == 0 || name.rfind("%\"", 0) == 0)
+                continue;
+            const Src s = src(name);  // (a copy: the map may grow)
+            r.cb.insert(s.cb.begin(), s.cb.end());
+            r.tid.insert(s.tid.begin(), s.tid.end());
+            r.loads.insert(s.loads.begin(), s.loads.end());
+            if (r.cbHandle.empty()) r.cbHandle = s.cbHandle;
+        }
+        return memo[v] = r;
+    };
+    const auto cb_comp = [&](const std::string& v) {  // a constant-buffer component read as it is, else -1
+        const auto d = fn.inst(v);
+        if (!d || d->op != "extractvalue" || d->args.size() != 2) return -1;
+        const auto load = fn.inst(d->args[0]);
+        if (!load || load->fn.rfind("dx.op.cbufferLoadLegacy.", 0) != 0 || load->args.size() != 3 ||
+            !is_literal(load->args[2]))
+            return -1;
+        return std::atoi(load->args[2].c_str()) * 4 + std::atoi(d->args[1].c_str());
+    };
+    // A cast's operand ("uitofp i32 %6 to float": %6), with its opcode; empty: not a cast.
+    const auto cast_of = [&](const std::string& v, std::string& op) {
+        const auto def = fn.def.find(v);
+        if (def == fn.def.end()) return std::string();
+        const std::string t = trim(m.lines[def->second]);
+        const std::string rhs = t.substr(t.find(" = ") + 3);
+        op = rhs.substr(0, rhs.find(' '));
+        const size_t to = rhs.find(" to ");
+        return to == std::string::npos ? std::string() : last_word_of(rhs.substr(0, to));
+    };
+    const auto thread_float = [&](const std::string& v, int axis) {  // uitofp(threadId(axis))
+        std::string op;
+        const std::string a = cast_of(v, op);
+        if (a.empty() || (op != "uitofp" && op != "sitofp")) return false;
+        const auto t = fn.inst(a);
+        return t && t->fn.rfind("dx.op.threadId.", 0) == 0 && t->args.size() == 2 &&
+               int_of("i " + t->args[1]).value_or(-1) == axis;
+    };
+    // The one texture stored, at the thread id plus a constant-buffer offset (per axis).
+    std::optional<Call> store;
+    std::vector<std::pair<std::string, Bound>> loads;  // every texture read: its handle and binding
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.");
+        if (!c || c->args.size() < 2) continue;
+        const int op = static_cast<int>(int_of(c->args[0]).value_or(-1));
+        if (op == 67) {
+            if (store) return out.why = "more than one texture store", out;
+            store = c;
+        } else if (op == 66 || (op >= 60 && op <= 65)) {
+            const std::string h = last_word_of(c->args[1]);
+            if (const auto b = bound(h)) loads.emplace_back(h, *b);
+        }
+    }
+    if (!store || store->args.size() < 5) return out.why = "no texture store", out;
+    const auto uav = bound(last_word_of(store->args[1]));
+    if (!uav || uav->cls != 1) return out.why = "its store's texture isn't a UAV of the module's resources", out;
+    int ms = -1;
+    for (size_t k = 0; k < loads.size(); ++k)
+        if (loads[k].second.cls == 0 && loads[k].second.kind == 3) {
+            if (ms >= 0 && loads[ms].second.reg != loads[k].second.reg)
+                return out.why = "more than one Texture2DMS read", out;
+            ms = static_cast<int>(k);
+        }
+    if (ms < 0) return out.why = "no Texture2DMS read", out;
+    int off[2] = {-1, -1};
+    for (int axis = 0; axis < 2; ++axis) {
+        std::string castOp;
+        const std::string from = cast_of(last_word_of(store->args[2 + axis]), castOp);
+        if (from.empty() || (castOp != "fptoui" && castOp != "fptosi"))
+            return out.why = "its stored pixel isn't a float made into an integer (a thread id plus an offset)", out;
+        const auto sum = fn.inst(from);
+        if (!sum || sum->op != "fadd" || sum->args.size() != 2)
+            return out.why =
+                       "its stored pixel isn't the thread id plus an offset from its constants (an atlas-wide "
+                       "resolve)",
+                   out;
+        for (int s = 0; s < 2; ++s)
+            if (thread_float(sum->args[s], axis) && cb_comp(sum->args[1 - s]) >= 0) off[axis] = cb_comp(sum->args[1 - s]);
+        if (off[axis] < 0)
+            return out.why =
+                       "its stored pixel isn't the thread id plus an offset from its constants (an atlas-wide "
+                       "resolve)",
+                   out;
+    }
+    if (off[0] % 4 != 0 || off[1] != off[0] + 1)
+        return out.why = "its offset isn't the x and y of one register (the size beside it)", out;
+    const int row = off[0] / 4;
+    // The thread id checked against the size (z, w of that register).
+    bool sized = false;
+    for (const auto& [v, line] : fn.def) {
+        const auto d = fn.inst(v);
+        if (!d || d->op != "fcmp" || d->args.size() != 2) continue;
+        for (int s = 0; s < 2; ++s)
+            sized = sized || (thread_float(d->args[s], 0) && cb_comp(d->args[1 - s]) == row * 4 + 2);
+    }
+    if (!sized) return out.why = "its thread id isn't checked against the size beside the offset", out;
+    // The previous projection's divide: x (y) over w of one block, the position it projects made with another.
+    const auto runs = [](const std::set<int>& cb) {
+        std::set<int> regs, r;
+        for (const int x : cb) regs.insert(x / 4);
+        for (const int x : regs)
+            if (regs.count(x + 1) && regs.count(x + 2) && regs.count(x + 3)) r.insert(x);
+        return r;
+    };
+    const auto comps_in = [](const std::set<int>& cb, int b0) {
+        std::set<int> c;
+        for (const int x : cb)
+            if (x / 4 >= b0 && x / 4 <= b0 + 3) c.insert(x % 4);
+        return c;
+    };
+    int inv = -1, prev = -1, axes = 0;
+    std::string prevW;
+    for (const auto& [v, line] : fn.def) {
+        const auto d = fn.inst(v);
+        if (!d || d->op != "fdiv" || d->args.size() != 2) continue;
+        const Src &n = src(d->args[0]), &w = src(d->args[1]);
+        const std::set<int> rw = runs(w.cb);
+        for (const int p : rw) {
+            if (comps_in(w.cb, p) != std::set<int>{3}) continue;
+            const std::set<int> cn = comps_in(n.cb, p);
+            if (cn.size() != 1 || *cn.begin() > 1) continue;
+            for (const int i : rw)
+                if (i + 3 < p || i > p + 3) {
+                    if (prev >= 0 && (prev != p || inv != i)) return out.why = "two previous projections", out;
+                    prev = p, inv = i;
+                    axes |= 1 << *cn.begin();
+                    prevW = d->args[1];
+                }
+        }
+    }
+    if (axes != 3) return out.why = "no position projected by a second block (the previous frame's) in x and y", out;
+    bool guarded = false;
+    for (const auto& [v, line] : fn.def)
+        if (const auto d = fn.inst(v); d && d->op == "fcmp" && d->args.size() == 2)
+            guarded = guarded || d->args[0] == prevW || d->args[1] == prevW;
+    if (!guarded) return out.why = "the previous position's w isn't checked (a history reset couldn't be told)", out;
+    // The inverse: a column per register, x by the thread's x over the size, y by its y, z by a depth read.
+    std::string factor[3];
+    for (const auto& [v, line] : fn.def) {
+        const auto d = fn.inst(v);
+        if (!d) continue;
+        std::vector<std::string> f;
+        if (d->op == "fmul" && d->args.size() == 2)
+            f = d->args;
+        else if (d->op == "call" && d->fn == "dx.op.tertiary.f32" && d->args.size() == 4 && d->args[0] == "46")
+            f = {d->args[1], d->args[2]};
+        if (f.size() != 2) continue;
+        for (int s = 0; s < 2; ++s)
+            for (int k = 0; k < 3; ++k)
+                if (cb_comp(f[s]) == (inv + k) * 4 && factor[k].empty()) factor[k] = f[1 - s];
+    }
+    if (factor[0].empty() || factor[1].empty() || factor[2].empty())
+        return out.why = "the inverse block's columns aren't each multiplied by one input", out;
+    const Src &fx = src(factor[0]), &fy = src(factor[1]), &fz = src(factor[2]);
+    if (fx.tid != std::set<int>{0} || !fx.cb.count(row * 4 + 2) || fx.cb.count(row * 4))
+        return out.why = "the rebuilt x isn't the thread's x over the size", out;
+    if (fy.tid != std::set<int>{1} || !fy.cb.count(row * 4 + 3) || fy.cb.count(row * 4 + 1))
+        return out.why = "the rebuilt y isn't the thread's y over the size", out;
+    if (fz.loads.size() != 1) return out.why = "the rebuilt depth isn't one texture read", out;
+    const auto depth = bound(*fz.loads.begin());
+    if (!depth || depth->cls != 0 || depth->kind == 3) return out.why = "the depth read isn't a 2D texture", out;
+    // y up: 1 - 2v (an fsub from 1 on its way), as the focus boxes are told.
+    bool yUp = false;
+    {
+        std::vector<std::string> todo{factor[1]};
+        std::set<std::string> seen;
+        while (!todo.empty() && seen.size() < 32) {
+            const std::string v = todo.back();
+            todo.pop_back();
+            if (!seen.insert(v).second) continue;
+            const auto d = fn.inst(v);
+            if (!d) continue;
+            if (d->op == "fsub" && d->args.size() == 2 && float_is(d->args[0], 1.0)) yUp = true;
+            for (const std::string& a : d->args)
+                if (!is_literal(a)) todo.push_back(a);
+        }
+    }
+    // The history: a 2D read whose coordinates come from the previous projection.
+    int history = -1;
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.");
+        if (!c || c->args.size() < 4) continue;
+        const int op = static_cast<int>(int_of(c->args[0]).value_or(-1));
+        if (op != 66 && !(op >= 60 && op <= 65)) continue;
+        const auto b = bound(last_word_of(c->args[1]));
+        if (!b || b->cls != 0 || b->kind == 3 || b->reg == depth->reg) continue;
+        // (a load's x after srv and mip, a sample's after srv and sampler)
+        const Src& at = src(last_word_of(c->args[3]));
+        if (comps_in(at.cb, prev).empty()) continue;
+        if (history >= 0 && static_cast<uint32_t>(history) != b->reg) return out.why = "two history reads", out;
+        history = static_cast<int>(b->reg);
+    }
+    if (history < 0) return out.why = "no history read where the previous projection lands", out;
+    const auto cbb = bound(src(factor[0]).cbHandle);
+    if (!cbb || cbb->cls != 2) return out.why = "its constant buffer's binding isn't in the module", out;
+    for (size_t i = body.begin; i < body.end; ++i) {  // (the sample count: the loop's bound, for the log)
+        const auto t = trim(m.lines[i]);
+        for (const uint32_t n : {2u, 4u, 8u, 16u})
+            if (t.find("icmp eq i32 ") != std::string::npos &&
+                t.size() > 3 && t.substr(t.rfind(' ') + 1) == std::to_string(n))
+                out.samples = out.samples ? out.samples : n;
+    }
+    out.cbSpace = cbb->space;
+    out.cbReg = cbb->reg;
+    const long long size = range_field(m, e, 2, cbb->range, 6);
+    out.cbSize = size > 0 ? static_cast<uint32_t>(size) : 0;
+    out.offsetRow = row;
+    out.offsetComp = 0;
+    out.inverse = inv;
+    out.previous = prev;
+    out.yUp = yUp;
+    out.msReg = loads[ms].second.reg;
+    out.depthReg = depth->reg;
+    out.historyReg = static_cast<uint32_t>(history);
+    out.uavReg = uav->reg;
+    if (!out.cbSize) return out.why = "its constant buffer's size isn't in the module", out;
+    if (loads[ms].second.space || depth->space || uav->space || out.cbSpace)
+        return out.why = "a binding outside space 0", out;
+    out.found = true;
+    return out;
+}
+
 IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& linkedVsIr) {
     IrEdit r;
     Module m;
