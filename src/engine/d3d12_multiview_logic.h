@@ -2784,6 +2784,14 @@ inline const char* barrier_fault(const D3D12_RESOURCE_DESC& d, uint32_t sub) {
                : "a transition of a subresource past the texture's";
 }
 
+// MSAA in the game (the scene colour multisampled) with the final pass's input reached through a pass that isn't a
+// room's (its input outside the room, a texture between it and the scene colour that isn't a room, or no lineage
+// found): the game's own resolve (and what it does besides a box filter) isn't made again for the focus views, so they
+// would differ from the eyes: off on purpose until the scene is single-sampled again.
+inline bool msaa_focus_off(uint32_t sceneSamples, bool inputIsRoom, bool lineageFound, bool lineageAllRooms) {
+    return sceneSamples > 1 && (!inputIsRoom || !lineageFound || !lineageAllRooms);
+}
+
 // ---- the video memory guard ([experiment] ace_multiview_vram_guard_percent) ----
 
 // The bytes the guard allows the process: `percent` of the OS's budget for it (local segment).

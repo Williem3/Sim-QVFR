@@ -507,7 +507,14 @@ pass and switches them in. What each side does:
   groups), the passes after it read ours (a 2D view of its top mip). With focus_aa's deferred list, the tail's passes are drawn again there before the final pass, so the
   focus AA reaches them (`post: focus aa: the display tail's N pass(es) drawn again in our deferred list ...`). Each
   change of the game's AA or post path as the final pass sees it is one line (`post: the game's AA or post path
-  changed: the scene colour P at N sample(s) (was M), the final pass pipeline ... (was ...)`). On (`=1`), every post
+  changed: the scene colour P at N sample(s) (was M), the final pass pipeline ... (was ...)`). While the scene colour
+  is multisampled and the final pass's input comes through a pass the core doesn't make again (the game's own MSAA
+  resolve: a compute pass reading the MSAA rooms into a texture that isn't a room), the focus views are off on purpose
+  with no flash (`post: focus views off: the game's MSAA resolve (cs H) isn't made again for the focus views (no focus
+  path for MSAA yet); ...`), on again when it is single-sampled (`post: focus views on again: the scene colour P is
+  single-sampled ...`); that resolve is named once per shader with every binding (`post: the game's MSAA resolve:
+  pipeline P (cs H, ...), groups ..., reads room R (fmt F, N samples), writes T (WxH fmt F, not a room); its bindings:
+  ...`). On (`=1`), every post
   pass is made again
   on slice 1 and the final pass reads that chain, as before. **The shown source** changes only after its condition has
   held 2 s (a frame between two final passes, or a phase that comes and goes, never flips it; no final pass for 2 s

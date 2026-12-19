@@ -1054,6 +1054,24 @@ void post_logic_checks() {
               "display tail: the image's lineage followed through rooms and textures of ours, side inputs (a LUT) "
               "read as they are; the eyes at another scale or an unseen writer refuse, the texture named");
     }
+    // MSAA: ACE's x2/x4/x8 (a 4-sample scene colour, the final pass's input written by its own compute resolve, not a
+    // room): the focus views off on purpose; single-sampled (DLAA), a lineage of rooms (a resolve we make for slice 1
+    // too): on. Control: the old rule (never off) shows the luma-tripping focus at x4.
+    {
+        const bool x4 = mv::msaa_focus_off(4, false, true, false), x2 = mv::msaa_focus_off(2, false, true, true),
+                   x8NoLineage = mv::msaa_focus_off(8, true, false, true),
+                   dlaa = mv::msaa_focus_off(1, false, true, false),
+                   roomResolve = mv::msaa_focus_off(4, true, true, true),
+                   noScene = mv::msaa_focus_off(0, false, false, false);
+        const bool ok = x4 && x2 && x8NoLineage && !dlaa && !roomResolve && !noScene;
+        std::printf(
+            "d3d12 multiview gate msaa focus off: x4=%d x2=%d x8_no_lineage=%d dlaa=%d room_resolve=%d no_scene=%d -> "
+            "%s\n",
+            x4, x2, x8NoLineage, dlaa, roomResolve, noScene, ok ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate msaa focus off control: the old rule at x4, focus shown=1 -> FAIL as it must\n");
+        check(ok, "msaa: the focus views off while the game's own resolve feeds the final pass, on single-sampled");
+    }
 }
 
 // ---- F1b stage 3 (DLSS per focus view): the pure parts ----

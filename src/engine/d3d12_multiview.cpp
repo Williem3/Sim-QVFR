@@ -8255,6 +8255,32 @@ void role_copies(List* l, ListState& s) {
 // was copied in the last 2 frames. Null, or why it stays single.
 std::atomic<bool> finalRoomsOnly{false};  // (the tests' control: the input chosen among room reads only, as before)
 std::atomic<bool> tailOff{false};         // (the tests' control: no display tail, as before)
+// MSAA (msaa_focus_off): the focus views off on purpose while the scene colour is multisampled and the final pass's
+// input comes through a pass we don't make again (the game's resolve); its compute shader's hash when seen.
+std::atomic<bool> msaaFocusOff{false};
+std::atomic<unsigned long long> msaaResolveCs{0};
+void msaa_decide(ID3D12Resource* scene, ID3D12Resource* input, int how, const std::vector<const void*>& path) {
+    Room room{};
+    const uint32_t samples = scene && room_of(scene, &room) ? room.samples : 0;
+    const bool allRooms = std::all_of(path.begin(), path.end(), [](const void* x) {
+        return room_of(static_cast<ID3D12Resource*>(const_cast<void*>(x)));
+    });
+    const bool off = msaa_focus_off(samples, room_of(input), how == 1, allRooms);
+    if (msaaFocusOff.exchange(off) == off) return;
+    if (off)
+        logf(
+            "d3d12 multiview: post: focus views off: the game's MSAA resolve (cs %016llx) isn't made again for the "
+            "focus views (no focus path for MSAA yet); scene colour %p at %u samples, the final pass's input %p (%s, "
+            "%s); on again when the scene colour is single-sampled",
+            msaaResolveCs.load(), static_cast<void*>(scene), samples, static_cast<void*>(input),
+            room_of(input) ? "a room" : "not a room",
+            how != 1   ? "no lineage to the scene colour"
+            : allRooms ? "its lineage all rooms"
+                       : "through a non-room pass");
+    else
+        logf("d3d12 multiview: post: focus views on again: the scene colour %p is single-sampled (%u sample(s))",
+             static_cast<void*>(scene), samples);
+}
 const char* final_scene(ID3D12Resource* const* reads, const DXGI_FORMAT* formats, uint32_t n, ID3D12Resource*& tex,
                         ID3D12Resource*& scene, ID3D12Resource*& input, const char* who = "final pass") {
     tex = scene = input = nullptr;
@@ -8321,6 +8347,7 @@ const char* final_scene(ID3D12Resource* const* reads, const DXGI_FORMAT* formats
                              "the last scene colour kept for when they return)");
         }
     }
+    if (pick) msaa_decide(pick, input, how, path);
     if (!pick) return "no colour render target drawn by the stereo passes this frame or last (no scene colour)";
     std::lock_guard<std::mutex> lock(post.sceneLock);
     if (!post.sceneTex || post.sceneCopied.load(std::memory_order_relaxed) != pick ||
@@ -12889,6 +12916,27 @@ ID3D12Resource* lineage_read(ID3D12Resource* output, ID3D12Resource* const* read
     }
     return best;
 }
+void msaa_resolve_seen(const ListState& s, ID3D12Resource* ms, ID3D12Resource* out, const UINT (&groups)[3]) {
+    const unsigned long long cs = cs_hash(s.gamePso);
+    msaaResolveCs.store(cs, std::memory_order_relaxed);
+    static std::mutex saidLock;
+    static SeenOnce<unsigned long long, 16> resolvesSaid;
+    {
+        std::lock_guard<std::mutex> lock(saidLock);
+        if (!resolvesSaid.first(cs)) return;
+    }
+    Room room{};
+    room_of(ms, &room);
+    const D3D12_RESOURCE_DESC od = real_desc(out);
+    uint32_t n[3] = {};
+    threads_of(s.gamePso, n);
+    logf(
+        "d3d12 multiview: post: the game's MSAA resolve: pipeline %p (cs %016llx, %ux%ux%u threads), groups %ux%ux%u, "
+        "reads room %p (fmt %d, %u samples), writes %p (%llux%u fmt %d, not a room); its bindings: %s",
+        static_cast<void*>(s.gamePso), cs, n[0], n[1], n[2], groups[0], groups[1], groups[2], static_cast<void*>(ms),
+        static_cast<int>(room.format), room.samples, static_cast<void*>(out), static_cast<unsigned long long>(od.Width),
+        od.Height, static_cast<int>(od.Format), ao_binds(s, nullptr, true).text.c_str());
+}
 bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
                   PostPlan& plan, bool finalPass) {
     // (post_after checked `passing` and holds it now; plan.perEyeMay: where it stops before its verdict, a scene draw
@@ -13104,6 +13152,9 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                 ++t.roomSrv;
                 break;
             }
+    // A dispatch reading a multisampled room and writing a texture that isn't one: the game's own MSAA resolve (ACE's
+    // reads two MSAA rooms and a history): its shader named, once each, with every binding (for the focus MSAA path).
+    if (dispatch && msRead && otherTex) msaa_resolve_seen(s, msRead, otherTex, groups);
     // The pass graph: what it writes from what it reads (the final pass: the root; a draw: its targets).
     if (finalPass) {
         nWrites = 0;
@@ -17050,8 +17101,9 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     // focus image)
     // (the post path: only a source shown by the gate; a passing hold within it is the gate's, the chain off)
     const bool stale = frames.load() > debug.copyFrame.load() + 2;
-    const bool notShown = fromFinal && (post.from.load() == static_cast<int>(FocusFrom::kNone) ||
-                                        (opts.postChain && post.held.load()) || post_blocked());
+    const bool notShown = msaaFocusOff.load(std::memory_order_relaxed) ||
+                          (fromFinal && (post.from.load() == static_cast<int>(FocusFrom::kNone) ||
+                                         (opts.postChain && post.held.load()) || post_blocked()));
     if (!focus_ready() || stale || notShown) {
         bump(
             kFramesHeld);  // (half the scene drawn into the focus views, or last frame's post not whole: the eyes alone)
@@ -17719,7 +17771,7 @@ bool running() {
     return hooked.load();
 }
 bool focus_ready() {
-    return focusOn.load(std::memory_order_acquire);
+    return focusOn.load(std::memory_order_acquire) && !msaaFocusOff.load(std::memory_order_acquire);
 }
 void twin_queue(uint64_t& cachedHits, uint64_t& misses) {
     cachedHits = queuedHits.load();
