@@ -3097,7 +3097,8 @@ void msaa_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& code
             msaaSeen[hash] = p;
         }
         const dxil::MsaaResolveShape& r = p->shape;
-        if (say(kSayMsaaShape, 32)) {
+        // (a shader queued because its PSV0 couldn't say, that reads no Texture2DMS: nothing to say)
+        if ((r.found || r.why != "no Texture2DMS read") && say(kSayMsaaShape, 32)) {
             if (r.found)
                 logf(
                     "d3d12 multiview: post: msaa: compute pipeline %p (cs %016llx, %ux%ux%u threads) is an MSAA "
@@ -3229,8 +3230,18 @@ void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     // address isn't the old one until the worker says so)
     if (object && !ownCalls && opts.screenMasks) ao_pipe_set(object, nullptr);
     // (MSAA (b): a shader reading a multisampled texture read on the worker, with the post stage, the chain off)
-    const bool msaa = object && !ownCalls && (opts.stages & kStagePost) && !opts.postChain && opts.msaaFocus >= 2 &&
-                      psv_ms_srv(cs.pShaderBytecode, cs.BytecodeLength) == 1;
+    const int psvMs = object && !ownCalls && (opts.stages & kStagePost) && !opts.postChain && opts.msaaFocus >= 2
+                          ? psv_ms_srv(cs.pShaderBytecode, cs.BytecodeLength)
+                          : 0;
+    const bool msaa = msaa_shape_wanted(psvMs);
+    if (psvMs < 0) {
+        static std::atomic<bool> unknownSaid{false};
+        if (!unknownSaid.exchange(true))
+            log_line(
+                "d3d12 multiview: post: msaa: compute shaders whose PSV0 bindings carry no resource kind (records "
+                "before version 2) are read on the worker for the MSAA resolve's shape (whether they read a "
+                "Texture2DMS is found there)");
+    }
     if (object && !ownCalls) msaa_pipe_set(object, nullptr);
     if (object && !ownCalls && (aa_auto() || cullOn || opts.screenMasks || msaa))
         packing_queue(object, cs, aa_auto(), cullOn, opts.screenMasks, msaa);

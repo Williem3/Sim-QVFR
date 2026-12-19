@@ -2930,11 +2930,18 @@ inline int psv_ms_srv(const void* code, size_t size) {
             uint32_t type = 0, kind = 0;
             const size_t rec = first + static_cast<size_t>(k) * entry;
             if (!read_u32(part, length, rec, type) || !read_u32(part, length, rec + 16, kind)) return -1;
-            if (type == 2 && (kind == 3 || kind == 8)) return 1;  // (a typed SRV)
+            if (type == 3 && (kind == 3 || kind == 8)) return 1;  // (PSVResourceType::SRVTyped is 3: 2 is a CBV)
         }
         return 0;
     }
     return -1;
+}
+
+// Whether a compute shader is read for the MSAA resolve's shape: when PSV0 says it reads a multisampled texture, and
+// when it can't say (records before PSV version 2, 16 or 20 bytes, carry no resource kind: ACE's resolves); the shape
+// check itself then finds the Texture2DMS read or not.
+inline bool msaa_shape_wanted(int psvMs) {
+    return psvMs != 0;
 }
 
 // The game's MSAA resolve's constants for a focus view (its registers as float4s, patched in place): the viewport at

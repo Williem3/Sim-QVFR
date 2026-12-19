@@ -3709,6 +3709,35 @@ void msaa_resolve_checks() {
     check(found && !n1.found && !n2.found,
           "msaa: a resolve with history found by structure (pixel = thread id + viewport offset, the inverse and "
           "previous blocks, depth and history reads); not an atlas-wide one, not one without a guard on w");
+    // A resolve whose PSV0 binding records are 16 bytes (before PSV version 2: no resource kind; ACE's x2/x4 resolves,
+    // f1d31): PSV0 can't say it reads a Texture2DMS, so it is queued for the shape check, which finds it. Control: the
+    // rule before (queued only on PSV0's yes) never examined it.
+    {
+        std::vector<uint8_t> old(cs.begin(), cs.end());
+        bool patched = false;
+        uint32_t parts = 0;
+        std::memcpy(&parts, old.data() + 28, 4);
+        for (uint32_t i = 0; i < parts && !patched; ++i) {
+            uint32_t at = 0;
+            std::memcpy(&at, old.data() + 32 + 4 * i, 4);
+            if (std::memcmp(old.data() + at, "PSV0", 4) != 0) continue;
+            uint32_t infoSize = 0;
+            std::memcpy(&infoSize, old.data() + at + 8, 4);
+            const uint32_t sixteen = 16;  // (the record size field, before the records)
+            std::memcpy(old.data() + at + 8 + 8 + infoSize, &sixteen, 4);
+            patched = true;
+        }
+        const int now = mv::psv_ms_srv(cs.data(), cs.size()), was = mv::psv_ms_srv(old.data(), old.size());
+        const bool queued = patched && now == 1 && was == -1 && mv::msaa_shape_wanted(was) &&
+                            mv::msaa_shape_wanted(now) && !mv::msaa_shape_wanted(0);
+        std::printf(
+            "dxil gate msaa resolve old PSV: 24-byte records psv=%d, 16-byte records psv=%d: queued=%d, shape found=%d "
+            "-> %s\n",
+            now, was, mv::msaa_shape_wanted(was) ? 1 : 0, found ? 1 : 0, queued && found ? "PASS" : "CHECK");
+        std::printf("dxil gate msaa resolve old PSV control: the rule before (psv == 1), queued=%d -> %s\n",
+                    was == 1 ? 1 : 0, was != 1 ? "FAIL as it must" : "CHECK (queued anyway)");
+        check(queued && found, "msaa: a resolve whose PSV0 records carry no resource kind is examined and found");
+    }
     // The core stands in one-mip copies for the depth and the history: a resolve reading its depth at mip 1 (ACE's
     // depth input has 12 mips; its resolves load mip 0 only, f1d29's bindings and the corpus) isn't taken. Control:
     // the rule before (any mip) took it.
