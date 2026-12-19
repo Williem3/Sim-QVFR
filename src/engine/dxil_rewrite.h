@@ -269,7 +269,8 @@ struct MsaaResolveShape {
     uint32_t msReg = 0, depthReg = 0, historyReg = 0, uavReg = 0;  // t, t, t, u (space 0)
     uint32_t samples = 0;                                          // the sample count it loops over (0: not told)
 };
-MsaaResolveShape msaa_resolve_shape(const std::string& csIr);
+// mip0Only (always, but for the tests' control): its depth and history read at mip 0 only, as our one-mip copies are.
+MsaaResolveShape msaa_resolve_shape(const std::string& csIr, bool mip0Only = true);
 
 // dxcompiler.dll (and dxil.dll beside it), loaded once: from `folder` when given, else SIM_QVFR_DXC_DIR, else the core's
 // own folder (a shipped copy), else the newest Windows SDK's bin\<version>\x64 (developer PCs).

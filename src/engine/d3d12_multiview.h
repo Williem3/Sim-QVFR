@@ -398,6 +398,10 @@ uint64_t vram_refused();  // things of ours the guard left out so far
 // (the tests) ace_multiview_vram_guard_rooms: true, the guard leaves rooms and the focus views' textures out as before
 void set_vram_guard_rooms(bool asBefore);
 uint64_t vram_past();  // the focus views' own made past the guard so far
+bool vram_shedding();  // the guard shedding (over the OS's budget a while, or at once for the focus views' own)
+// (the tests) whether `room` is booked as holding focus views this frame or last (every target of a pass with focus
+// draws: scene_composite's inputs), and whether the debug source's tallies (each pass's first render target) have it.
+void slice1_booked(const void* room, bool& drawn, bool& firstTarget);
 
 // The room census's busiest pipeline so far this second (the tests): draws into room targets outside a stereo pass.
 struct RoomCensusRow {

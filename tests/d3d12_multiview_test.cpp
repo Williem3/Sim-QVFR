@@ -1193,6 +1193,39 @@ void post_logic_checks() {
         check(fadeOk && oldShared,
               "masks: a depth derivative's screen-space read takes our depth copy; the depth fade's index and the AO "
               "mask's in slots of their own");
+        // Each refusal named (the line says which condition kept the depth fade on the eye's): focus AA's copy missing,
+        // MSAA, lineage, three passes up.
+        const char* noCopy = mv::depth_derivative_why(1, true, false, true, 1, false, true);
+        const char* ms4 = mv::depth_derivative_why(4, true, true, true, 1, false, true);
+        const char* far3 = mv::depth_derivative_why(1, true, true, true, 3, false, true);
+        const bool named = noCopy && std::strstr(noCopy, "focus_aa") && ms4 && std::strstr(ms4, "MSAA") && far3 &&
+                           std::strstr(far3, "three") && !mv::depth_derivative_why(1, true, true, true, 2, false, true);
+        std::printf("d3d12 multiview gate depth fade reasons: no copy \"%s\"; msaa \"%s\"; 3 passes \"%s\" -> %s\n",
+                    noCopy ? noCopy : "-", ms4 ? ms4 : "-", far3 ? far3 : "-", named ? "PASS" : "CHECK");
+        check(named, "masks: each depth-derivative refusal has its own reason");
+        // MSAA (b)'s read of the multisampled rooms: a read-only depth (DEPTH_READ, 0x20) is a read state; COMMON and
+        // the write states aren't; its depth view only over a typeless 32-bit depth, never a typed D32_FLOAT.
+        // Control: the rule before (only the generic read bits) took DEPTH_READ for a write state.
+        const bool readStates =
+            mv::msaa_read_state(D3D12_RESOURCE_STATE_DEPTH_READ) &&
+            mv::msaa_read_state(static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_DEPTH_READ |
+                                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) &&
+            mv::msaa_read_state(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
+            !mv::msaa_read_state(D3D12_RESOURCE_STATE_COMMON) &&
+            !mv::msaa_read_state(D3D12_RESOURCE_STATE_DEPTH_WRITE) &&
+            !mv::msaa_read_state(D3D12_RESOURCE_STATE_RENDER_TARGET) &&
+            mv::msaa_depth_viewable(DXGI_FORMAT_R32_TYPELESS) && !mv::msaa_depth_viewable(DXGI_FORMAT_D32_FLOAT);
+        const auto oldRead = [](D3D12_RESOURCE_STATES st) {
+            return !((st & ~D3D12_RESOURCE_STATE_GENERIC_READ) || st == D3D12_RESOURCE_STATE_COMMON);
+        };
+        std::printf("d3d12 multiview gate msaa read states: DEPTH_READ read=%d, D32_FLOAT viewed=%d -> %s\n",
+                    mv::msaa_read_state(D3D12_RESOURCE_STATE_DEPTH_READ) ? 1 : 0,
+                    mv::msaa_depth_viewable(DXGI_FORMAT_D32_FLOAT) ? 1 : 0, readStates ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate msaa read states control: the rule before, DEPTH_READ read=%d -> %s\n",
+                    oldRead(D3D12_RESOURCE_STATE_DEPTH_READ) ? 1 : 0,
+                    oldRead(D3D12_RESOURCE_STATE_DEPTH_READ) ? "CHECK" : "FAIL as it must");
+        check(readStates && !oldRead(D3D12_RESOURCE_STATE_DEPTH_READ),
+              "msaa: a read-only depth is a read state; a typed D32_FLOAT depth never gets an R32_FLOAT view");
         const char* why = mv::scene_composite_why(true, true, 3, old.second, false, 0, 0, 0);
         check(ok && !old.first && why && std::strstr(why, "no focus pass drawn"),
               "post: the composite's inputs booked from every target of a pass with focus draws (MRT reveal too)");
@@ -4976,6 +5009,24 @@ bool service_checks() {
     used.eyeW = used.eyeH = kEye;
     mv::focus_size(used, 1.0, 0);
     const int wrongEyes = wrong_eyes();
+    {   // A stereo pass through the real hooks into a colour room and a depth room (its draws doubled): both booked as
+        // holding the focus views (the composite's inputs), not only its first render target. Control: the debug
+        // source's tallies (each pass's first render target only: the rule f1d30 had) don't have the depth room.
+        bool colourDrawn = false, colourFirst = false, depthDrawn = false, depthFirst = false;
+        mv::slice1_booked(colour.Get(), colourDrawn, colourFirst);
+        mv::slice1_booked(depth.Get(), depthDrawn, depthFirst);
+        const bool ok = colourDrawn && depthDrawn && mv::count(mv::kDoubledDraws) > 0;
+        std::printf(
+            "d3d12 multiview gate oit composite inputs hooks: a doubled stereo pass into colour + depth rooms, booked "
+            "colour=%d depth=%d -> %s\n",
+            colourDrawn ? 1 : 0, depthDrawn ? 1 : 0, ok ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate oit composite inputs hooks control: the first render target only, colour=%d depth=%d "
+            "-> %s\n",
+            colourFirst ? 1 : 0, depthFirst ? 1 : 0, colourFirst && !depthFirst ? "FAIL as it must" : "CHECK");
+        check(ok && colourFirst && !depthFirst,
+              "post: every target of a pass with focus draws is booked through the real hooks (the depth too)");
+    }
     const std::vector<float> focus = read_slice(r, colour.Get(), 1);
     const int wrongFocus = wrong_focus_pixels(focus, used);
     std::snprintf(
@@ -5212,6 +5263,49 @@ bool service_checks() {
         check(ok && ctlOut,
               "vram guard: a game's MSAA targets made live past the guard get their rooms (the focus views' own); "
               "the guard as before leaves them out");
+        // The same set made with the process past its OS budget (f1d30: the old targets released only at 07:57:27, the
+        // new ones made at :24): our optional buffers are shed at once, before the first room is made (focus
+        // culling's let go, the guard shedding); a second set while shedding still gets its rooms, no second shed.
+        // Control: past the guard but under the budget (12207 of 12686 MB): no shed.
+        mv::vram_guard_reset();
+        mv::set_vram_guard(95);
+        mv::vram_test(12207 * kMB, 12686 * kMB);
+        std::vector<ComPtr<ID3D12Resource>> under;
+        makeSet(under);
+        const bool ctlNoShed = !mv::vram_shedding();
+        const int shedLines0 = log_count("SHEDDING now, before it is made");
+        mv::vram_test(12700 * kMB, 12686 * kMB);  // (f1d30 07:57:06: 12184 of a 12166 MB budget: past it already)
+        const uint64_t rooms3 = mv::count(mv::kRoomTextures);
+        std::vector<ComPtr<ID3D12Resource>> atBudget, whileShedding;
+        makeSet(atBudget);
+        const bool shedNow = mv::vram_shedding();
+        const int shedLines1 = log_count("SHEDDING now, before it is made");
+        makeSet(whileShedding);
+        const uint64_t rooms4 = mv::count(mv::kRoomTextures);
+        const int shedLines2 = log_count("SHEDDING now, before it is made");
+        mv::vram_test(0, 0);
+        mv::vram_guard_reset();
+        mv::set_vram_guard(85);
+        {   // (held to the end of the run: with these nine released here, the focus culling gates below (FC4, FC8)
+            // failed or hung on WARP in 12 runs of 15, and passed 2 of 2 held: address reuse by their buffers, not
+            // followed up here)
+            static std::vector<ComPtr<ID3D12Resource>> kept;
+            for (auto* v : {&under, &atBudget, &whileShedding}) kept.insert(kept.end(), v->begin(), v->end());
+        }
+        const bool shedOk = shedNow && shedLines1 == shedLines0 + 1 && shedLines2 == shedLines1 &&
+                            rooms4 - rooms3 == 6 && errors("vram guard shed for rooms") == 0;
+        std::printf(
+            "d3d12 multiview gate vram rooms shed: usage=12700MB budget=12686MB: shed before the first room=%d "
+            "(lines %d), rooms while shedding=%llu of 6, a second shed line=%d -> %s\n",
+            shedNow ? 1 : 0, shedLines1 - shedLines0, static_cast<unsigned long long>(rooms4 - rooms3),
+            shedLines2 - shedLines1, shedOk ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate vram rooms shed control: past the guard, under the budget (12207 of 12686 MB), "
+            "shedding=%d -> %s\n",
+            ctlNoShed ? 0 : 1, ctlNoShed ? "FAIL as it must (nothing shed)" : "CHECK (shed)");
+        check(shedOk && ctlNoShed,
+              "vram guard: a room past the OS's budget sheds our optional buffers at once, before it is made; rooms "
+              "still made while shedding; under the budget nothing shed");
     }
 
     // The control: one viewport (no stereo pass): nothing doubled, slice 1 only cleared, the check fails as it must.

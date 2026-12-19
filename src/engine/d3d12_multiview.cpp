@@ -1213,7 +1213,9 @@ uint64_t alloc_bytes(ID3D12Device* d, const D3D12_RESOURCE_DESC& desc) {
 // Something of ours of `extra` bytes: made only while the process's usage plus it stays under the guard (and no frame
 // went past it). Refused: logged once for each kind, and the caller goes on as the game asked.
 std::atomic<uint64_t> vramPast{0};  // the focus views' own made past the guard (vram_focus_own)
-std::atomic<uint32_t> vramPastSaid[16] = {};
+std::atomic<uint32_t> vramPastSaid[16] = {}, vramRefusedSaid[16] = {};  // (lines said, each kind's own caps)
+std::atomic<bool> vramShedAsked{false};  // a shed made at once (vram_room_for), for vram_frame's guard to follow
+uint64_t cull_shed(bool on);             // (below)
 // The focus views' own: a room's second slice and every texture of ours without which a focus view, or a pass of it, is
 // lost or wrong. Only the debug images, the slice probe and focus culling's buffers are optional.
 bool vram_focus_own(VramWhat what) {
@@ -1233,6 +1235,23 @@ bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what, bool* past = 
     // (a room left out keeps its passes off the focus views for its whole life: MSAA x4 made at 98% of the budget lost
     // the focus area); what the OS's budget needs back comes from shedding our optional buffers.
     if (!opts.vramGuardRooms && vram_focus_own(what)) {
+        // A room past the OS's budget itself with it: our optional buffers let go first, at once (focus culling's: they
+        // free the most), the guard shedding from here until the usage is back under its lower mark. Rooms only: they
+        // are made on the game's creation threads, never while a list of ours is recording a culling (the other
+        // textures, small, wait for vram_frame's shed).
+        if (what == kVramRoom && known && m.Budget && m.CurrentUsage + extra > m.Budget && !vramOver.exchange(true)) {
+            const uint64_t culled = cull_shed(true);
+            vramShedAsked.store(true, std::memory_order_release);
+            logf(
+                "d3d12 multiview: memory: %s (%llu MB) would take the process past the OS's budget (%llu + %llu > %llu "
+                "MB): SHEDDING now, before it is made: let go focus culling's buffers %llu MB (culling off: the focus "
+                "views drawn from the eyes' culling); no new optional buffers of ours until the usage is under the "
+                "lower mark",
+                kVramNames[what], static_cast<unsigned long long>(extra >> 20),
+                static_cast<unsigned long long>(m.CurrentUsage >> 20), static_cast<unsigned long long>(extra >> 20),
+                static_cast<unsigned long long>(m.Budget >> 20),
+                static_cast<unsigned long long>((culled + (1 << 19)) >> 20));
+        }
         vramMade[what].fetch_add(extra, std::memory_order_relaxed);
         vramPast.fetch_add(1);
         if (past) *past = true;
@@ -1248,7 +1267,8 @@ bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what, bool* past = 
         return true;
     }
     vramRefused.fetch_add(1);
-    if (vramPastSaid[what].fetch_add(1) < 8)  // (each refusal named, 8 a kind: which ones the guard took)
+    // (each refusal named, 8 a kind: which ones the guard took; a room's is said by make_resource with its texture)
+    if (what != kVramRoom && vramRefusedSaid[what].fetch_add(1) < 8)
         logf(
             "d3d12 multiview: memory: %s (%llu MB) not made: the process uses %llu of %llu MB (budget), the guard %u%% "
             "allows %llu MB%s: %s",
@@ -1385,26 +1405,37 @@ template <typename Desc, typename Make>
 HRESULT make_resource(ID3D12Device* dev, const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller, void** out,
                       const char* how, Make make) {
     bool room = room_wanted(desc, heapFlags, caller);
+    const bool wanted = room;
     Desc wide = room ? *desc : Desc{};
     wide.DepthOrArraySize = 2;
+    bool past = false;
+    uint64_t slice = 0;
     if (room && opts.vramGuardPercent) {  // the second slice's bytes: the wide texture's less the one asked
         const uint64_t w = alloc_bytes(dev, *reinterpret_cast<const D3D12_RESOURCE_DESC*>(&wide)),
                        a = alloc_bytes(dev, *reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));
-        bool past = false;
-        room = vram_room_for(dev, w > a ? w - a : 0, kVramRoom, &past);
-        // Each room the guard let past or took, with its texture: which of the game's targets (an MSAA set made live)
-        if ((past || !room) && say(kSayRoomGuard, 48))
-            logf(
-                "d3d12 multiview: memory: a room texture %llux%u fmt %d samples %u flags 0x%x (second slice %llu MB) "
-                "%s",
-                static_cast<unsigned long long>(desc->Width), desc->Height, static_cast<int>(desc->Format),
-                desc->SampleDesc.Count, static_cast<unsigned>(desc->Flags),
-                static_cast<unsigned long long>((w > a ? w - a : 0) >> 20),
-                past ? "made past the guard (a room is the focus views'; ace_multiview_vram_guard_rooms=0)"
-                     : "left out by the guard: made as the game asked, its passes get no focus views "
-                       "(ace_multiview_vram_guard_rooms=1)");
+        slice = w > a ? w - a : 0;
+        room = vram_room_for(dev, slice, kVramRoom, &past);
     }
+    // Each room the guard let past or took, with its texture (which of the game's targets: an MSAA set made live), once
+    // each; one let past with the process's usage right after it was made.
+    const auto guardLine = [&](const char* what) {
+        if (!say(kSayRoomGuard, 48)) return;
+        DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+        const bool known = past && memory_info(dev, m);
+        logf("d3d12 multiview: memory: a room texture %llux%u fmt %d samples %u flags 0x%x (second slice %llu MB) %s%s",
+             static_cast<unsigned long long>(desc->Width), desc->Height, static_cast<int>(desc->Format),
+             desc->SampleDesc.Count, static_cast<unsigned>(desc->Flags), static_cast<unsigned long long>(slice >> 20),
+             what,
+             known ? (": the process now uses " + std::to_string(m.CurrentUsage >> 20) + " of " +
+                      std::to_string(m.Budget >> 20) + " MB (budget)" + (vramOver.load() ? ", shedding" : ""))
+                         .c_str()
+                   : "");
+    };
     if (!room) {
+        if (wanted)
+            guardLine(
+                "left out by the guard: made as the game asked, its passes get no focus views "
+                "(ace_multiview_vram_guard_rooms=1)");
         const HRESULT hr = make(desc);
         if (SUCCEEDED(hr) && out) forget_address(*out);
         return hr;
@@ -1413,6 +1444,7 @@ HRESULT make_resource(ID3D12Device* dev, const Desc* desc, D3D12_HEAP_FLAGS heap
     if (SUCCEEDED(hr) && out && *out) {
         forget_address(*out);
         note_room(*out, *reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), how);
+        if (past) guardLine("made past the guard (a room is the focus views'; ace_multiview_vram_guard_rooms=0)");
         return hr;
     }
     if (say(kSayRoomFail, 8))
@@ -12123,9 +12155,7 @@ void mask_slot_lost(int slot, const MaskKey& k, int verdict, uint64_t now) {
 // before the transparents), registered as produced this frame; logged once a texture. (maskLock)
 void mask_depth_derived(ID3D12Resource* named, uint64_t now) {
     Room info{};
-    if (!is_live(named) || !room_of(named, &info) || info.samples != 1 ||
-        (info.format != DXGI_FORMAT_R32_FLOAT && info.format != DXGI_FORMAT_R32_TYPELESS))
-        return;  // (the cheap refusals first: masks_frame asks each frame)
+    if (!is_live(named) || !room_of(named, &info)) return;
     ComPtr<ID3D12Resource> copy;
     ID3D12Resource* depthRoom = nullptr;
     uint64_t copied = 0;
@@ -12135,25 +12165,39 @@ void mask_depth_derived(ID3D12Resource* named, uint64_t now) {
         depthRoom = roleCopy[1].room;
         copied = roleCopy[1].frame;
     }
-    if (!copy || !depthRoom || depthRoom == named) return;
-    const D3D12_RESOURCE_DESC a = real_desc(named), b = copy->GetDesc();
-    AcquireSRWLockShared(&tallyLock);
-    const bool drawn = slice1Drawn.drawn(named);
-    ReleaseSRWLockShared(&tallyLock);
+    if (depthRoom == named) return;  // (the depth room itself: its own slice 1)
+    const bool r32 = info.format == DXGI_FORMAT_R32_FLOAT || info.format == DXGI_FORMAT_R32_TYPELESS;
+    const D3D12_RESOURCE_DESC a = real_desc(named), b = copy ? copy->GetDesc() : D3D12_RESOURCE_DESC{};
+    bool drawn = false;
     std::vector<const void*> path;
-    AcquireSRWLockShared(&graphLock);
-    const void* up = graph.ancestor(named, [&](const void* x) { return x == depthRoom; }, &path, 16);
-    ReleaseSRWLockShared(&graphLock);
-    if (!depth_derivative(info.samples,
-                          (info.format == DXGI_FORMAT_R32_FLOAT || info.format == DXGI_FORMAT_R32_TYPELESS) &&
-                              b.Format == DXGI_FORMAT_R32_FLOAT,
-                          a.Width == b.Width && a.Height == b.Height, up ? static_cast<uint32_t>(path.size() - 1) : 0,
-                          drawn, copied + 2 >= frames.load(std::memory_order_relaxed)))
+    const void* up = nullptr;
+    if (info.samples == 1 && r32 && copy && depthRoom) {  // (the locks only for a candidate)
+        AcquireSRWLockShared(&tallyLock);
+        drawn = slice1Drawn.drawn(named);
+        ReleaseSRWLockShared(&tallyLock);
+        AcquireSRWLockShared(&graphLock);
+        up = graph.ancestor(named, [&](const void* x) { return x == depthRoom; }, &path, 16);
+        ReleaseSRWLockShared(&graphLock);
+    }
+    const char* why = depth_derivative_why(info.samples, r32 && (!copy || b.Format == DXGI_FORMAT_R32_FLOAT),
+                                           copy && depthRoom, a.Width == b.Width && a.Height == b.Height,
+                                           up ? static_cast<uint32_t>(path.size() - 1) : 0, drawn,
+                                           copied + 2 >= frames.load(std::memory_order_relaxed));
+    if (why) {  // (each reason once, with the first texture it refused: which condition kept a depth fade on the eye's)
+        static SeenOnce<const void*, 16> saidWhy;
+        if (saidWhy.first(why) && say(kSayMaskDepth, 16))
+            logf(
+                "d3d12 multiview: screen masks: texture %p (%llux%u fmt %d, %u sample(s), %u mips) an index names "
+                "isn't taken as a depth derivative: %s (a screen-space read of it in a focus view reads the eye's "
+                "texture)",
+                static_cast<void*>(named), static_cast<unsigned long long>(a.Width), a.Height,
+                static_cast<int>(info.format), info.samples, static_cast<unsigned>(a.MipLevels), why);
         return;
+    }
     Produced& p = maskProduced[named];
     const bool first = !p.depth;
     p.ref = named;
-    p.frame = now;
+    p.frame = now;  // (frames + 1, as a producer's)
     p.ours = copy;
     p.oursFormat = DXGI_FORMAT_R32_FLOAT;
     p.depth = true;
@@ -13500,6 +13544,9 @@ void msaa_again(List* l, ListState& s) {
     if (!depthRoom || !room_of(depthRoom, &dr) || dr.samples != ms.samples ||
         (dr.format != DXGI_FORMAT_R32_TYPELESS && dr.format != DXGI_FORMAT_D32_FLOAT))
         return refuse("no 32-bit multisampled depth room bound with the scene colour");
+    // (our depth copy reads it through an R32_FLOAT view: only a typeless resource takes one, never a typed D32_FLOAT)
+    if (!msaa_depth_viewable(dr.format))
+        return refuse("its multisampled depth room is D32_FLOAT, fully typed: no R32_FLOAT view of it can be made");
     ID3D12Resource* gameOut = rec[3].resource;
     if (rec[3].kind != 2 || !gameOut || room_of(gameOut) || !rec[3].hasDesc ||
         rec[3].uav.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D || rec[3].uav.Texture2D.MipSlice)
@@ -13512,11 +13559,19 @@ void msaa_again(List* l, ListState& s) {
     for (const auto& [res, info] : {std::pair<ID3D12Resource*, Room>{rec[0].resource, ms}, {depthRoom, dr}}) {
         const UINT sub = subresource(0, 1, 0, info.mips, 2);
         D3D12_RESOURCE_STATES st{};
-        if (!state_in_list(s, res, sub, st))
-            return refuse("a multisampled room's slice 1 state isn't known in this list");
+        if (!state_in_list(s, res, sub, st)) {
+            // (no barrier of this list: the state the list closed last left, when that is exact for this list)
+            const char* carried = nullptr;
+            if (!closed_state_exact(res, sub, l, st, carried) || carried) {
+                thread_local char text[200];
+                std::snprintf(text, sizeof(text),
+                              "a multisampled room's slice 1 state isn't known in this list, nor exactly carried (%s)",
+                              carried ? carried : "no closed list left it a state");
+                return refuse(text);
+            }
+        }
         if (st & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) continue;
-        if ((st & ~D3D12_RESOURCE_STATE_GENERIC_READ) || st == D3D12_RESOURCE_STATE_COMMON)
-            return refuse("a multisampled room's slice 1 is in a write state");
+        if (!msaa_read_state(st)) return refuse("a multisampled room's slice 1 is in a write state");
         D3D12_RESOURCE_BARRIER b{};
         b.Transition = {res, sub, st, st | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
         to.push_back(b);
@@ -13718,17 +13773,12 @@ void composite_not_said(const ListState& s, const char* why, const PassTally& t,
     }
     if (!writesScene && !readsFlags) return;
     uint32_t drawn = 0;
-    bool readsScene = false;
-    std::string reads;
+    bool readsScene = false, isDrawn[8] = {};
     AcquireSRWLockShared(&tallyLock);
-    for (uint32_t i = 0; i < nRoomRead; ++i) {
-        const bool d = slice1Drawn.drawn(roomRead[i]);
-        drawn += d ? 1 : 0;
+    for (uint32_t i = 0; i < nRoomRead && i < 8; ++i) {
+        isDrawn[i] = slice1Drawn.drawn(roomRead[i]);
+        drawn += isDrawn[i] ? 1 : 0;
         readsScene = readsScene || roomRead[i] == scene;
-        char one[96];
-        std::snprintf(one, sizeof(one), "%s%p fmt %d %s", i ? ", " : "", static_cast<void*>(roomRead[i]),
-                      static_cast<int>(roomFormat[i]), d ? "drawn" : "NOT drawn");
-        reads += one;
     }
     ReleaseSRWLockShared(&tallyLock);
     const char* no = why ? why
@@ -13741,6 +13791,13 @@ void composite_not_said(const ListState& s, const char* why, const PassTally& t,
         std::lock_guard<std::mutex> lock(saidLock);
         if (!notSaid.first(reinterpret_cast<uint64_t>(s.gamePso) * 1099511628211ull ^ reinterpret_cast<uint64_t>(no)))
             return;
+    }
+    std::string reads;  // (the strings only for a line said)
+    for (uint32_t i = 0; i < nRoomRead && i < 8; ++i) {
+        char one[96];
+        std::snprintf(one, sizeof(one), "%s%p fmt %d %s", i ? ", " : "", static_cast<void*>(roomRead[i]),
+                      static_cast<int>(roomFormat[i]), isDrawn[i] ? "drawn" : "NOT drawn");
+        reads += one;
     }
     std::string others;
     for (uint32_t i = 0; i < nAtlasOther; ++i) {
@@ -17566,10 +17623,11 @@ std::string vram_footprint() {
     return t + "; not counted: the mod's DLSS features, FSR's contexts";
 }
 
-// Each frame: the guard over time (VramGuard): past the guard only blocks new things of ours (vram_room_for); over the
-// OS's budget itself for 0.5 s sheds (nothing new of ours, focus culling's buffers let go: culling off, the focus views
-// drawn from the eyes' culling; the focus views stay on), restored under its lower mark for 10 s; a dip of a frame
-// changes nothing. The rooms stay (they can't be shrunk live).
+// Each frame: the guard over time (VramGuard): past the guard only blocks new optional buffers of ours (vram_room_for);
+// over the OS's budget itself for 0.5 s, or at once when a texture the focus views need would take the process past it,
+// sheds (no new optional buffers, focus culling's let go: culling off, the focus views drawn from the eyes' culling;
+// the focus views stay on), restored under its lower mark for 10 s; a dip of a frame changes nothing. The rooms stay
+// (they can't be shrunk live).
 void vram_frame() {
     const uint32_t pct = opts.vramGuardPercent;
     if (!device) return;
@@ -17585,15 +17643,19 @@ void vram_frame() {
     }
     vramGuard.percent = pct;
     vramGuard.underMs = vramRestoreMs;
+    // (a shed made at once by vram_room_for: the guard sheds from then, its restore as any shed's)
+    if (vramShedAsked.exchange(false, std::memory_order_acq_rel))
+        vramGuard.shed_now(static_cast<double>(GetTickCount64()));
     const VramGuard::Step step =
         vramGuard.step(static_cast<double>(GetTickCount64()), m.CurrentUsage, m.Budget, osOver);
     if (step == VramGuard::kShed) {
         vramOver.store(true, std::memory_order_release);
         const uint64_t culled = cull_shed(true);
         logf(
-            "d3d12 multiview: memory: over the OS's budget for %.1f s (%llu of %llu MB): SHEDDING: nothing new of "
-            "ours made; let go: focus culling's buffers %llu MB (culling off: the focus views drawn from the eyes' "
-            "culling); the focus views stay on; restored under %llu MB for %.1f s%s; %s",
+            "d3d12 multiview: memory: over the OS's budget for %.1f s (%llu of %llu MB): SHEDDING: no new optional "
+            "buffers of ours made (the focus views' own still are); let go: focus culling's buffers %llu MB (culling "
+            "off: the focus views drawn from the eyes' culling); the focus views stay on; restored under %llu MB for "
+            "%.1f s%s; %s",
             vramGuard.osMs / 1000, u(m.CurrentUsage >> 20), u(m.Budget >> 20), u((culled + (1 << 19)) >> 20),
             u(vramGuard.lower(m.Budget) >> 20), vramGuard.underMs / 1000,
             vramGuard.flapping ? " (FLAPPING: this shed makes 3 in a minute, restore held off 30 s more)" : "",
@@ -17602,7 +17664,7 @@ void vram_frame() {
         vramOver.store(false, std::memory_order_release);
         cull_shed(false);
         logf(
-            "d3d12 multiview: memory: under %llu MB for %.1f s (%llu of %llu MB): RESTORED: new things of ours made "
+            "d3d12 multiview: memory: under %llu MB for %.1f s (%llu of %llu MB): RESTORED: our optional buffers made "
             "again; focus culling's buffers made again from its next culling",
             u(vramGuard.lower(m.Budget) >> 20), vramGuard.underMs / 1000, u(m.CurrentUsage >> 20), u(m.Budget >> 20));
     }
@@ -17931,7 +17993,8 @@ void frame(const Geometry& g) {
                                        (1 << 20)) +
                         " MB" +
                         (vramOver.load()
-                             ? " (SHEDDING: nothing new of ours, optional buffers let go, until under the lower mark)"
+                             ? " (SHEDDING: no new optional buffers of ours, those let go, until under the lower "
+                               "mark; the focus views' own still made)"
                              : ""))
                            .c_str(),
                 u(vramRefused.load()), u(vramPast.load()));
@@ -18258,6 +18321,7 @@ void vram_restore_ms(double ms) {
 void vram_guard_reset() {  // (the tests, on the thread that calls frame: no shed, no history)
     vramGuard = VramGuard{};
     vramOver.store(false);
+    vramShedAsked.store(false);
     cull_shed(false);
 }
 uint64_t vram_refused() {
@@ -18268,6 +18332,16 @@ void set_vram_guard_rooms(bool asBefore) {
 }
 uint64_t vram_past() {
     return vramPast.load();
+}
+bool vram_shedding() {
+    return vramOver.load();
+}
+void slice1_booked(const void* room, bool& drawn, bool& firstTarget) {
+    AcquireSRWLockShared(&tallyLock);
+    drawn = slice1Drawn.drawn(room);
+    ID3D12Resource* r = static_cast<ID3D12Resource*>(const_cast<void*>(room));
+    firstTarget = tallies.count(r) || talliesLast.count(r);
+    ReleaseSRWLockShared(&tallyLock);
 }
 
 void set_touch(bool roomsOn, bool rootOn) {

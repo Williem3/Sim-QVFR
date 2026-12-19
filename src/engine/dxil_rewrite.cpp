@@ -2461,7 +2461,7 @@ long long range_field(const Module& m, const Entry& e, long long cls, long long 
 }
 }  // namespace
 
-MsaaResolveShape msaa_resolve_shape(const std::string& ir) {
+MsaaResolveShape msaa_resolve_shape(const std::string& ir, bool mip0Only) {
     MsaaResolveShape out;
     Module m;
     m.load(ir);
@@ -2725,6 +2725,24 @@ MsaaResolveShape msaa_resolve_shape(const std::string& ir) {
         history = static_cast<int>(b->reg);
     }
     if (history < 0) return out.why = "no history read where the previous projection lands", out;
+    // The core stands in one-mip textures of its own for the depth and the history: every read of them must be a load
+    // of mip 0 (a literal) or a sample at level 0, never another mip (ACE's depth input is a 12-mip texture).
+    for (size_t i = body.begin; i < body.end && mip0Only; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.");
+        if (!c || c->args.size() < 3) continue;
+        const int op = static_cast<int>(int_of(c->args[0]).value_or(-1));
+        if (op != 66 && !(op >= 60 && op <= 65)) continue;
+        const auto b = bound(last_word_of(c->args[1]));
+        if (!b || b->cls != 0 || (b->reg != depth->reg && b->reg != static_cast<uint32_t>(history))) continue;
+        const bool mip0 = op == 66   ? is_literal(last_word_of(c->args[2])) && int_of(c->args[2]).value_or(-1) == 0
+                          : op == 62 ? c->args.size() > 10 && float_is(last_word_of(c->args[10]), 0.0)
+                                     : false;
+        if (!mip0)
+            return out.why = b->reg == depth->reg ? "its depth read isn't of mip 0 (a load at mip 0 or a sample at "
+                                                    "level 0): a one-mip copy can't stand in"
+                                                  : "its history read isn't of mip 0: a one-mip copy can't stand in",
+                   out;
+    }
     const auto cbb = bound(src(factor[0]).cbHandle);
     if (!cbb || cbb->cls != 2) return out.why = "its constant buffer's binding isn't in the module", out;
     for (size_t i = body.begin; i < body.end; ++i) {  // (the sample count: the loop's bound, for the log)

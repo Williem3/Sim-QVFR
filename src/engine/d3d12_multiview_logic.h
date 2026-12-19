@@ -357,6 +357,20 @@ inline bool scene_composite(bool on, bool writesScene, uint32_t roomReads, uint3
     return on && writesScene && roomReads && roomReadsDrawn == roomReads && !readsScene && !atlasOther && !veils &&
            !hands;
 }
+// A multisampled room's state msaa_again may add NON_PIXEL_SHADER_RESOURCE to for its read: a read-only one (the
+// generic read bits, a read-only depth's DEPTH_READ), never COMMON or one with a write bit.
+inline bool msaa_read_state(D3D12_RESOURCE_STATES st) {
+    const auto reads =
+        static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_GENERIC_READ | D3D12_RESOURCE_STATE_DEPTH_READ);
+    return st != D3D12_RESOURCE_STATE_COMMON && !(st & ~reads);
+}
+
+// A multisampled depth room our depth copy can read through its R32_FLOAT view: a typeless 32-bit one only (a view's
+// format must match a typed resource's: an R32_FLOAT view of a D32_FLOAT texture is invalid).
+inline bool msaa_depth_viewable(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_R32_TYPELESS;
+}
+
 // Why scene_composite said no (null: it says yes), for its log line.
 inline const char* scene_composite_why(bool on, bool writesScene, uint32_t roomReads, uint32_t roomReadsDrawn,
                                        bool readsScene, uint32_t atlasOther, uint32_t veils, uint32_t hands) {
@@ -372,9 +386,23 @@ inline const char* scene_composite_why(bool on, bool writesScene, uint32_t roomR
 // A depth derivative a focus view's screen-space read takes our depth copy for (mask_depth_derived): a single-sample
 // 32-bit float room (`r32`) of the copy's size, made from the scene depth by at most two passes (`passesUp`, 0: no
 // lineage found), its own slice 1 not drawn by focus passes, our copy of the depth's slice 1 made in the last 2 frames.
+// Why not (null: taken), in the order a line names it: `copyMade` focus_aa's depth copy exists (it is made only with the
+// core's focus AA on its auto triggers).
+inline const char* depth_derivative_why(uint32_t samples, bool r32, bool copyMade, bool sameSize, uint32_t passesUp,
+                                        bool slice1Drawn, bool copyFresh) {
+    if (samples != 1) return "multisampled (our depth copy is single-sample: MSAA not covered)";
+    if (!r32) return "not a 32-bit float texture";
+    if (!copyMade) return "no depth copy of ours (focus_aa off, not on its auto triggers, or no stereo depth pass yet)";
+    if (!sameSize) return "not the depth copy's size";
+    if (slice1Drawn) return "its own slice 1 holds focus views";
+    if (!passesUp) return "not made from the scene depth (no lineage in the pass graph)";
+    if (passesUp > 2) return "three or more passes from the scene depth";
+    if (!copyFresh) return "our depth copy not made in the last 2 frames";
+    return nullptr;
+}
 inline bool depth_derivative(uint32_t samples, bool r32, bool sameSize, uint32_t passesUp, bool slice1Drawn,
                              bool copyFresh) {
-    return samples == 1 && r32 && sameSize && passesUp >= 1 && passesUp <= 2 && !slice1Drawn && copyFresh;
+    return !depth_derivative_why(samples, r32, true, sameSize, passesUp, slice1Drawn, copyFresh);
 }
 
 // Rooms whose slice 1 holds the focus views: every target (each render target and the depth) of a pass that drew focus
@@ -3013,6 +3041,25 @@ struct VramGuard {
     uint32_t shedsN = 0;
     enum Step { kStay, kShed, kRestore };
     uint64_t lower(uint64_t budget) const { return vram_guard_bytes(budget, 100 - lowerPoints); }
+    void enter(double t) {
+        shedding = true;
+        underSince = -1;
+        uint32_t kept = 0;  // (the sheds within the window, this one with them)
+        for (uint32_t i = 0; i < shedsN; ++i)
+            if (t - shedsAt[i] <= windowMs) shedsAt[kept++] = shedsAt[i];
+        if (kept == 8) std::memmove(shedsAt, shedsAt + 1, sizeof(double) * --kept);
+        shedsAt[kept++] = t;
+        shedsN = kept;
+        flapping = shedsN >= maxSheds;
+        holdUntil = flapping ? t + holdMs : 0;
+    }
+    // A shed asked now (a texture the focus views need about to take the process past the OS's budget): shedding from
+    // here, restored by step() as any shed; false when it already was.
+    bool shed_now(double t) {
+        if (shedding) return false;
+        enter(t);
+        return true;
+    }
     Step step(double t, uint64_t usage, uint64_t budget, bool osOver) {
         if (!percent || !budget) {  // (off, or not known: never shedding by it)
             osSince = underSince = -1;
@@ -3024,16 +3071,7 @@ struct VramGuard {
         osSince = os ? (osSince < 0 ? t : osSince) : -1;
         if (!shedding) {
             if (osSince < 0 || t - osSince < osMs) return kStay;
-            shedding = true;
-            underSince = -1;
-            uint32_t kept = 0;  // (the sheds within the window, this one with them)
-            for (uint32_t i = 0; i < shedsN; ++i)
-                if (t - shedsAt[i] <= windowMs) shedsAt[kept++] = shedsAt[i];
-            if (kept == 8) std::memmove(shedsAt, shedsAt + 1, sizeof(double) * --kept);
-            shedsAt[kept++] = t;
-            shedsN = kept;
-            flapping = shedsN >= maxSheds;
-            holdUntil = flapping ? t + holdMs : 0;
+            enter(t);
             return kShed;
         }
         underSince = usage <= lower(budget) && !os ? (underSince < 0 ? t : underSince) : -1;

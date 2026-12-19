@@ -3709,6 +3709,30 @@ void msaa_resolve_checks() {
     check(found && !n1.found && !n2.found,
           "msaa: a resolve with history found by structure (pixel = thread id + viewport offset, the inverse and "
           "previous blocks, depth and history reads); not an atlas-wide one, not one without a guard on w");
+    // The core stands in one-mip copies for the depth and the history: a resolve reading its depth at mip 1 (ACE's
+    // depth input has 12 mips; its resolves load mip 0 only, f1d29's bindings and the corpus) isn't taken. Control:
+    // the rule before (any mip) took it.
+    const std::string mip1 = swapped(kMsaaResolveCs, "depth.Load(int3(px, 0))", "depth.Load(int3(px / 2, 1))");
+    const std::string level0 =
+        swapped(kMsaaResolveCs, "depth.Load(int3(px, 0))", "depth.SampleLevel(pointClamp, uv, 0)");
+    const std::string withSampler =
+        swapped(level0, "RWTexture2D<float4> output : register(u0);",
+                "RWTexture2D<float4> output : register(u0);\nSamplerState pointClamp : register(s0);");
+    const auto c3 = compile(mip1.c_str(), L"cs_6_5", true, L"main"),
+               c4 = compile(withSampler.c_str(), L"cs_6_5", true, L"main");
+    const dxil::MsaaResolveShape n3 = dxil::msaa_resolve_shape(dxil::disassemble(c3.data(), c3.size())),
+                                 n4 = dxil::msaa_resolve_shape(dxil::disassemble(c4.data(), c4.size()));
+    const bool mipOk = !n3.found && n3.why.find("mip 0") != std::string::npos;
+    std::printf("dxil gate msaa resolve mip 0: depth at mip 1 found=%d (%s); a sample at level 0 found=%d -> %s\n",
+                n3.found ? 1 : 0, n3.why.c_str(), n4.found ? 1 : 0, mipOk ? "PASS" : "CHECK");
+    const dxil::MsaaResolveShape before = dxil::msaa_resolve_shape(dxil::disassemble(c3.data(), c3.size()), false);
+    std::printf(
+        "dxil gate msaa resolve mip 0 control: the rule before (any mip) on the depth read at mip 1, found=%d "
+        "-> %s\n",
+        before.found ? 1 : 0, before.found ? "FAIL as it must" : "CHECK (refused anyway)");
+    if (!n4.found) std::printf("why (level 0): %s\n", n4.why.c_str());
+    check(mipOk && n4.found && before.found,
+          "msaa: a resolve whose depth read isn't of mip 0 isn't taken (our one-mip copy can't stand in)");
 }
 
 // --msaa-corpus <folder>: the MSAA resolve rule over a game's compute shaders that read a Texture2DMS (local only).

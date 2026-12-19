@@ -441,7 +441,10 @@ pass and switches them in. What each side does:
   (N MB) made past the guard: ...` (4 a kind), and the per-second `memory: ...; N thing(s) of ours left out by it, M
   of the focus views' own made past it`. `ace_multiview_vram_guard_rooms=1` leaves them out as before (`memory: a room
   texture ... left out by the guard: made as the game asked, its passes get no focus views`). Past it alone never
-  pauses anything (a game may sit at 95% of its budget a whole race). Over the OS's budget itself for 0.5 s (the eviction risk) the core
+  pauses anything (a game may sit at 95% of its budget a whole race). A room or texture of the focus views' own that
+  would take the process past the OS's budget itself first sheds at once, before it is made (`memory: <what> (N MB)
+  would take the process past the OS's budget (U + N > B MB): SHEDDING now, before it is made: ...`); the room's own
+  line then gives the usage right after it was made. Over the OS's budget itself for 0.5 s (the eviction risk) the core
   sheds: nothing new of its own optional buffers is made and those are let go (focus culling's: culling off, the focus
   views drawn from the eyes' culling), while the focus views stay on (pausing them would free nothing): `memory: over
   the OS's budget for 0.5 s (U of B MB): SHEDDING: nothing new of ours made; let go: focus culling's buffers N MB
@@ -519,7 +522,8 @@ pass and switches them in. What each side does:
   paths (`[experiment] ace_multiview_msaa_focus`, 2 by default): **(b)** the game's resolve made again for them, when its
   shader is one by structure (a compute shader reading a Texture2DMS that stores one texture at its thread id plus a
   viewport offset from its constants, rebuilds a position from a depth read with one block of its constant buffer and
-  projects it with a second, the previous frame's, its w checked, into a history read): after each of its dispatches
+  projects it with a second, the previous frame's, its w checked, into a history read; its depth and history read at
+  mip 0 only, since the core stands in one-mip textures for them): after each of its dispatches
   (one per eye) the core patches a copy of its constants on the GPU (the viewport at the focus view, both blocks taken
   to the focus view's NDC with this frame's and last frame's box, the history reset by the previous w when the box
   jumps over `focus_aa_jump_percent`, after a frame without it, a sample-count change or our textures made), copies
@@ -527,7 +531,9 @@ pass and switches them in. What each side does:
   focus view with its table pointing at the scene colour's slice 1, that depth, a history and an output of its own; the
   output becomes the next frame's history and the final pass reads it in place of the scene copy (the game's own filter
   and history, as the eyes have them). **(a)** our box resolve of slice 1 (the scene copy), when
-  the resolve isn't one by structure or can't be made again this frame (the reason is logged); **off** only with
+  the resolve isn't one by structure or can't be made again this frame (the reason is logged: among them a typed
+  `D32_FLOAT` depth room, which takes no `R32_FLOAT` view, and a room's state not known in the list nor exactly carried
+  from the list closed last; a read-only depth's `DEPTH_READ` counts as a read state); **off** only with
   `=0`. Lines: `post: msaa: compute pipeline P (cs H, ...) is an MSAA resolve with history by structure (...)` /
   `... reads a multisampled texture but isn't a resolve the focus views can make again: <why>` (once per shader),
   `post: msaa: the focus views get (b) the game's resolve made again|(a) our box resolve|off: ...` (each change),
@@ -756,7 +762,10 @@ pass and switches them in. What each side does:
     view's own depth, not the eye's at focus coordinates (`screen masks: texture T (WxH fmt F, N mips) is made from the
     scene depth D by N pass(es) kept single, ...: a slot naming it reads our copy of the depth's slice 1 C ...`, and
     the slot's `... names a texture made from the scene depth by a pass kept single ...: the focus views read our copy
-    of the depth's slice 1` decision). Not with MSAA (the copy is single-sample only). One
+    of the depth's slice 1` decision). It needs focus AA's depth copy: the core's focus AA on its auto triggers
+    (`[experiment] focus_aa=1` with the mod's `kFocusAaAuto`); not with MSAA (the copy is single-sample only). A
+    texture an index names that isn't taken says why once per reason (`screen masks: texture T (...) an index names
+    isn't taken as a depth derivative: <why> ...`). One
     register may name different textures at different pipelines' draws (the mask at the materials', the hi-Z at
     another's): each value is followed on its own, the slot resolves for the one the producer drew, and the other
     values' draws keep the game's texture. A register is copied once per buffer it is read from in a frame (up to
