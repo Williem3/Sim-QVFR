@@ -13,9 +13,13 @@ namespace simqvfr::launcher {
 
 inline constexpr wchar_t kOpenVrBackupSuffix[] = L".sim-qvfr-backup";
 
-// What is at a game's openvr_api.dll: nothing, SteamVR's (it names Valve), OpenComposite's (it names itself), the mod's
-// own (`expected` byte for byte), or something else.
+// What is at a game's openvr_api.dll: nothing, SteamVR's (it names Valve, or is a known build of Valve's that doesn't:
+// known_valve_openvr), OpenComposite's (it names itself), the mod's own (`expected` byte for byte), or something else.
 enum class OpenVrDll { Missing, Valve, OpenComposite, Expected, Other };
+
+// Whether a file of `size` bytes and SHA-256 `sha256` (lowercase hex) is one of SteamVR's own openvr_api.dll builds
+// that name no Valve (no version resource): OpenVR 0.9.12, which Automobilista 2 ships.
+bool known_valve_openvr(unsigned long long size, const std::string& sha256);
 
 // `expected`: the mod's own file to compare with (its full path); empty: OpenComposite is what is wanted.
 OpenVrDll classify_openvr_dll(const std::wstring& path, const std::wstring& expected = {});

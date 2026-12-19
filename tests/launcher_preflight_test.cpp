@@ -237,6 +237,13 @@ int SIM_QVFR_TEST_MAIN() {
                       classify_openvr_dll((vr / "wide.dll").wstring()) == OpenVrDll::Valve &&
                       classify_openvr_dll(mods, mods) == OpenVrDll::Expected && classify_openvr_dll(ocDll, mods) == OpenVrDll::OpenComposite,
                   "openvr_dll: missing, OpenComposite's, someone else's, SteamVR's (its version resource), the mod's own");
+            // OpenVR 0.9.12 (Automobilista 2's) names no Valve: known by its size and SHA-256.
+            const std::string v0912 = "51fd601ca62cb40b55d73ec9436fc9bcf36d5c48f1d4fb65581b45a8c2ac6614";
+            write_file((vr / "same-size.dll").wstring(), std::string(243200, 'x'));
+            check(known_valve_openvr(243200, v0912) && !known_valve_openvr(243201, v0912) &&
+                      !known_valve_openvr(243200, std::string(64, '0')) &&
+                      classify_openvr_dll((vr / "same-size.dll").wstring()) == OpenVrDll::Other,
+                  "openvr_dll: SteamVR's OpenVR 0.9.12 known by size and SHA-256; another file of its size isn't");
             write_file(dll, valve);
             check(!install_openvr_dll(dll, ocDll, {}).empty() && !install_openvr_dll(dll, ocDll, mods).empty() &&
                       read_text(dll) == valve && !fs::exists(backup),

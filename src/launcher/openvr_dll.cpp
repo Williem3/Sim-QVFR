@@ -6,6 +6,7 @@
 
 #include <windows.h>
 
+#include "../sha256_file.h"
 #include "launch_plan.h"
 
 namespace simqvfr::launcher {
@@ -13,6 +14,22 @@ namespace simqvfr::launcher {
 namespace {
 
 namespace fs = std::filesystem;
+
+// SteamVR's own openvr_api.dll builds whose bytes name no Valve (no version resource), by size and SHA-256.
+struct KnownValve {
+    unsigned long long size;
+    const char* sha256;
+};
+constexpr KnownValve kValveUnnamed[] = {
+    {243200, "51fd601ca62cb40b55d73ec9436fc9bcf36d5c48f1d4fb65581b45a8c2ac6614"},  // OpenVR 0.9.12 (Automobilista 2's)
+};
+
+bool unnamed_valve_size(unsigned long long size) {
+    for (const KnownValve& k : kValveUnnamed)
+        if (k.size == size)
+            return true;
+    return false;
+}
 
 // `text` in the file as ASCII, or as UTF-16 (a version resource's strings: CompanyName "Valve Corporation").
 bool names(const std::string& bytes, std::string_view text) {
@@ -37,6 +54,13 @@ bool exists(const std::wstring& path) { return GetFileAttributesW(path.c_str()) 
 
 }  // namespace
 
+bool known_valve_openvr(unsigned long long size, const std::string& sha256) {
+    for (const KnownValve& k : kValveUnnamed)
+        if (k.size == size && sha256 == k.sha256)
+            return true;
+    return false;
+}
+
 OpenVrDll classify_openvr_dll(const std::wstring& path, const std::wstring& expected) {
     std::string bytes;
     if (path.empty() || !read_file(path, bytes, 0))  // a DLL: no text-file cap
@@ -46,6 +70,8 @@ OpenVrDll classify_openvr_dll(const std::wstring& path, const std::wstring& expe
     if (names(bytes, "OpenComposite"))
         return OpenVrDll::OpenComposite;
     if (names(bytes, "Valve"))
+        return OpenVrDll::Valve;
+    if (unnamed_valve_size(bytes.size()) && known_valve_openvr(bytes.size(), sha256_file(path.c_str())))
         return OpenVrDll::Valve;
     return OpenVrDll::Other;
 }
