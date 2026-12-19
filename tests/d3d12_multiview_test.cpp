@@ -5286,19 +5286,17 @@ bool service_checks() {
         mv::vram_test(0, 0);
         mv::vram_guard_reset();
         mv::set_vram_guard(85);
-        {   // (held to the end of the run: with these nine released here, the focus culling gates below (FC4, FC8)
-            // failed or hung on WARP in 12 runs of 15, and passed 2 of 2 held: address reuse by their buffers, not
-            // followed up here)
-            static std::vector<ComPtr<ID3D12Resource>> kept;
-            for (auto* v : {&under, &atBudget, &whileShedding}) kept.insert(kept.end(), v->begin(), v->end());
-        }
+        // (released here, as ACE releases its MSAA set live: the gates after run on the addresses they free)
+        const uint64_t dropped0 = mv::count(mv::kRoomsDropped);
+        for (auto* v : {&under, &atBudget, &whileShedding}) v->clear();
+        const uint64_t roomsDropped = mv::count(mv::kRoomsDropped) - dropped0;
         const bool shedOk = shedNow && shedLines1 == shedLines0 + 1 && shedLines2 == shedLines1 &&
-                            rooms4 - rooms3 == 6 && errors("vram guard shed for rooms") == 0;
+                            rooms4 - rooms3 == 6 && roomsDropped == 9 && errors("vram guard shed for rooms") == 0;
         std::printf(
             "d3d12 multiview gate vram rooms shed: usage=12700MB budget=12686MB: shed before the first room=%d "
-            "(lines %d), rooms while shedding=%llu of 6, a second shed line=%d -> %s\n",
+            "(lines %d), rooms while shedding=%llu of 6, a second shed line=%d, released=%llu of 9 -> %s\n",
             shedNow ? 1 : 0, shedLines1 - shedLines0, static_cast<unsigned long long>(rooms4 - rooms3),
-            shedLines2 - shedLines1, shedOk ? "PASS" : "CHECK");
+            shedLines2 - shedLines1, static_cast<unsigned long long>(roomsDropped), shedOk ? "PASS" : "CHECK");
         std::printf(
             "d3d12 multiview gate vram rooms shed control: past the guard, under the budget (12207 of 12686 MB), "
             "shedding=%d -> %s\n",
@@ -5306,6 +5304,73 @@ bool service_checks() {
         check(shedOk && ctlNoShed,
               "vram guard: a room past the OS's budget sheds our optional buffers at once, before it is made; rooms "
               "still made while shedding; under the budget nothing shed");
+        // Records naming a texture by address (a screen mask's read values): a room texture named, then released, is
+        // dropped at once; a plain texture named, released, and another made at its address (ACE making its targets
+        // again on an MSAA or rain change) is never taken for it. Control: the records kept (as before), the new
+        // texture at the old address is taken for the named one (the decoy gate's refusals, f0 runs).
+        bool wasRoom = false;
+        auto addressRun = [&](bool forget, bool& reused, bool& roomNamed, bool& newNamed) {
+            mv::set_records_forget(forget);
+            ComPtr<ID3D12Resource> room;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ms, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                              nullptr, IID_PPV_ARGS(&room));
+            ID3D12Resource* const roomAt = room.Get();
+            wasRoom = room && mv::is_room(roomAt);
+            mv::mask_test_name(roomAt);
+            room.Reset();
+            roomNamed = mv::mask_test_named(roomAt);
+            D3D12_RESOURCE_DESC plainDesc = td;
+            plainDesc.Width = 64;
+            plainDesc.Height = 32;
+            plainDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            auto makePlain = [&]() {
+                ComPtr<ID3D12Resource> t;
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &plainDesc,
+                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&t));
+                return t;
+            };
+            ComPtr<ID3D12Resource> old = makePlain();
+            ID3D12Resource* const oldAt = old.Get();
+            mv::mask_test_name(oldAt);
+            old.Reset();
+            std::vector<ComPtr<ID3D12Resource>> tries;  // (held until one lands at the old address)
+            ComPtr<ID3D12Resource> again;
+            for (int i = 0; i < 64 && !again; ++i) {
+                ComPtr<ID3D12Resource> t = makePlain();
+                if (t.Get() == oldAt)
+                    again = t;
+                else
+                    tries.push_back(t);
+            }
+            reused = again != nullptr;
+            newNamed = reused && mv::mask_test_named(again.Get());
+            mv::set_records_forget(true);
+        };
+        const uint64_t forgotten0 = mv::mask_records_forgotten();
+        bool reused = false, roomNamed = true, newNamed = true;
+        addressRun(true, reused, roomNamed, newNamed);
+        const uint64_t forgotten = mv::mask_records_forgotten() - forgotten0;
+        bool ctlReused = false, ctlRoomNamed = false, ctlNewNamed = false;
+        addressRun(false, ctlReused, ctlRoomNamed, ctlNewNamed);
+        const bool addrOk =
+            wasRoom && reused && !roomNamed && !newNamed && forgotten >= 2 && errors("records by address") == 0;
+        std::printf(
+            "d3d12 multiview gate records by address: a named room (a room=%d) released: still named=%d; a named "
+            "texture released and another made at its address (reused=%d): taken for it=%d; dropped=%llu -> %s\n",
+            wasRoom ? 1 : 0, roomNamed ? 1 : 0, reused ? 1 : 0, newNamed ? 1 : 0,
+            static_cast<unsigned long long>(forgotten),
+            addrOk   ? "PASS"
+            : reused ? "CHECK (a record kept past its texture)"
+                     : "CHECK (no address reused)");
+        std::printf(
+            "d3d12 multiview gate records by address control: kept as before, the released room still named=%d, the "
+            "new texture at the old address (reused=%d) taken for it=%d -> %s\n",
+            ctlRoomNamed ? 1 : 0, ctlReused ? 1 : 0, ctlNewNamed ? 1 : 0,
+            ctlRoomNamed && ctlNewNamed ? "FAIL as it must" : "CHECK (the control didn't keep them)");
+        check(addrOk,
+              "records by address: a texture released, or another made at its address, is dropped from the mask "
+              "read values");
+        check(ctlRoomNamed && ctlNewNamed, "records by address control: kept, the new texture is taken for the old");
     }
 
     // The control: one viewport (no stereo pass): nothing doubled, slice 1 only cleared, the check fails as it must.
@@ -5940,6 +6005,36 @@ RWStructuredBuffer<IndirectObjectDrawIndexed> outputCommands : register(u0);
                 std::printf("d3d12 multiview gate FC1 remap: corner -> %.3f,%.3f -> %s\n", cx, cy,
                             maths ? "PASS" : "CHECK (the box's corner isn't at the clip edge)");
                 check(maths, "focus cull: a frustum remapped to a box puts its corner on the clip edge");
+            }
+            {  // The guard's reference and the argument fit (pure): 8 commands of 32 B, instanceCount at +4.
+                uint8_t cmds[256] = {};
+                for (uint32_t c = 0; c < 8; ++c) {
+                    const uint32_t n = c + 1;
+                    std::memcpy(cmds + c * 32 + 4, &n, 4);
+                }
+                uint8_t poisoned[256];
+                std::memcpy(poisoned, cmds, sizeof(poisoned));
+                const uint32_t garbage = 3000000000u;
+                std::memcpy(poisoned + 3 * 32 + 4, &garbage, 4);
+                const uint64_t bound = mv::cull::instance_bound(1024);
+                const uint32_t keptTrips = mv::cull::guard_commands(cmds, sizeof(cmds), 32, 4, bound);
+                const uint32_t badTrips = mv::cull::guard_commands(poisoned, sizeof(poisoned), 32, 4, bound);
+                bool allZero = true;
+                for (uint32_t c = 0; c < 8; ++c) {
+                    uint32_t n = 0;
+                    std::memcpy(&n, poisoned + c * 32 + 4, 4);
+                    allZero = allZero && !n;
+                }
+                const bool fits = mv::cull::args_fit(0, 8, 32, 20, 256) && mv::cull::args_fit(224, 1, 32, 20, 256) &&
+                                  !mv::cull::args_fit(240, 1, 32, 20, 256) && !mv::cull::args_fit(0, 9, 32, 20, 256) &&
+                                  !mv::cull::args_fit(0, 2, 16, 20, 4096) && mv::cull::args_fit(4096, 0, 32, 20, 256);
+                const bool pure = bound == 256 && keptTrips == 0 && badTrips == 1 && allZero && fits;
+                std::printf(
+                    "d3d12 multiview gate FC9 guard logic: bound=%llu, counts 1-8 kept=%d, one at %u zeroed all=%d, "
+                    "argument fit=%d -> %s\n",
+                    static_cast<unsigned long long>(bound), keptTrips == 0 ? 1 : 0, garbage, allZero ? 1 : 0,
+                    fits ? 1 : 0, pure ? "PASS" : "CHECK");
+                check(pure, "focus cull: the guard's reference zeroes all past the bound, none under; arguments fit");
             }
 
             // The game's objects: root signatures, pipelines (made with focus culling on: their reflection read),
@@ -6628,6 +6723,52 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                 std::printf("d3d12 multiview gate FC4 enhanced barrier control: legacy barriers only, off=%d -> %s\n",
                             legacy.c.off, !legacy.c.off ? "FAIL as it must" : "CHECK (off without one)");
                 check(!legacy.c.off, "focus cull control: legacy barriers leave it on");
+            }
+            // The guard on our culled commands: our first command's instanceCount written past the visible
+            // instances' capacity (1024 B: 256 instances) after our finalize, as a stale or foreign buffer would hold
+            // it. Every instanceCount of ours zeroed on the GPU, counted, the setup refused (its focus draws from the
+            // game's commands). Control: the guard with no bound, ours keep the value. Then the setup let go (idle),
+            // so the gates after start from a fresh one.
+            {
+                constexpr uint32_t kPoison = 0x40000000u;
+                mv::FocusCullTest poisoned = plain;
+                poisoned.guardPoison = kPoison;
+                mv::FocusCullTest unbounded = poisoned;
+                unbounded.noGuard = true;
+                const Seen ctl = run(2, unbounded, 2, "focus cull: the guard's control");
+                const bool ctlKept = !ctl.c.ourCounts.empty() && ctl.c.ourCounts[0] == kPoison;
+                const Seen guarded = run(2, poisoned, 2, "focus cull: the guard");
+                const bool zeroed =
+                    !guarded.c.ourCounts.empty() &&
+                    std::all_of(guarded.c.ourCounts.begin(), guarded.c.ourCounts.end(), [](uint32_t n) { return !n; });
+                const bool guardOk = guarded.c.guardRuns > ctl.c.guardRuns && guarded.c.guardTrips > ctl.c.guardTrips &&
+                                     guarded.c.guardRefused > ctl.c.guardRefused && zeroed && guarded.errors == 0 &&
+                                     ctl.errors == 0 && !guarded.c.off;
+                std::printf(
+                    "d3d12 multiview gate FC9 guard: instanceCount 0x%x past 256 instances: runs=%llu trips=%llu "
+                    "refused=%llu ours zeroed=%d (sum %llu, game %llu) errors=%d -> %s\n",
+                    kPoison, static_cast<unsigned long long>(guarded.c.guardRuns - ctl.c.guardRuns),
+                    static_cast<unsigned long long>(guarded.c.guardTrips - ctl.c.guardTrips),
+                    static_cast<unsigned long long>(guarded.c.guardRefused - ctl.c.guardRefused), zeroed ? 1 : 0,
+                    static_cast<unsigned long long>(guarded.c.ourInstances),
+                    static_cast<unsigned long long>(guarded.c.gameInstances), guarded.errors,
+                    guardOk ? "PASS" : "CHECK (not zeroed, not counted or the setup not refused)");
+                std::printf("d3d12 multiview gate FC9 guard control: no bound, ours[0]=0x%x (sum %llu) -> %s\n",
+                            ctl.c.ourCounts.empty() ? 0u : ctl.c.ourCounts[0],
+                            static_cast<unsigned long long>(ctl.c.ourInstances),
+                            ctlKept ? "FAIL as it must" : "CHECK (the value didn't reach ours: the gate can't tell)");
+                check(guardOk,
+                      "focus cull: an instanceCount of ours past the visible instances' capacity zeroes our commands "
+                      "and refuses the setup");
+                check(ctlKept, "focus cull control: with no bound the guard leaves the value in our commands");
+                mv::FocusCullTest idle = plain;
+                idle.idleFrames = 2;
+                mv::set_focus_cull(1, 1, idle);
+                for (int f = 0; f < 6; ++f) mv::frame_from(g, 1.0, 0);
+                const mv::FocusCullCounts after = mv::focus_cull_counts(true);
+                std::printf("d3d12 multiview gate FC9 guard: the refused setup let go after idle frames, setups=%llu\n",
+                            static_cast<unsigned long long>(after.setups));
+                check(after.setups == 0, "focus cull: the guard's refused setup let go for the gates after");
             }
             // Two culling setups in one frame, interleaved (ACE: two buffer sets, frames in flight, and more views): a
             // second set of visible instances, counts and commands, its culling and finalize between the first's. Each

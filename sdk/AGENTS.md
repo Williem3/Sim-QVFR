@@ -321,7 +321,17 @@ pass and switches them in. What each side does:
   culled (ocus cull: setup N NOT culled (...): its focus draws read the game's commands). Lines: ocus cull:
   setup N: visible instances P (B), counts P (B); its first dispatch with two frustums|one frustum. An enhanced
   barrier on a followed buffer, or a culling or finalize shader with a UAV beyond its named ones
-  (refused at its reflection) turn it off. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
+  (refused at its reflection) turn it off. A **guard** runs after each finalize of the core's: an instanceCount past
+  the visible instances' capacity (its bytes / 4) is not a culling's output (a stale or foreign buffer, garbage), so
+  every instanceCount of the core's is zeroed on the GPU (no focus draw runs for seconds) and, read back with the
+  samples, the setup is refused (`focus cull: the guard found an instanceCount past setup N's visible instances ...`;
+  first run: `focus cull: the guard on our culled commands runs after each finalize of ours ...`). A focus
+  `ExecuteIndirect` whose arguments would read past the core's commands is drawn from the game's (`focus cull: a focus
+  ExecuteIndirect on setup N's ... reads past our commands ...`). Records that name a game texture by address without
+  holding it (screen masks' read values, the upscaler inputs' traces) are dropped when it is released or another is
+  made at its address (`screen masks: texture P released|made at its address: N read value(s) naming it dropped`,
+  `dlss: texture P ...: N upscaler input trace(s) naming it dropped`): a target made again on an MSAA or rain change
+  is never taken for the one before. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
   into the room targets or none (the game's pipelines draw every eye): a depth prepass is never tested `EQUAL` by the
   other set. The mode is decided at each `xrEndFrame` for the lists reset from then on: on after 30 frames in a row in
   which every stereo draw could be doubled and no stereo twin was pending; off at once when one couldn't (a twin not

@@ -310,4 +310,55 @@ inline bool focus_pass(const Compare& c) {
     return c.commands && !c.greater;
 }
 
+// The guard on our culled commands, after each finalize of ours: no culling can list more instances than its
+// visible-instances buffer holds (4 bytes an instance at least), so an instanceCount above that is not a culling's
+// output (garbage, a buffer not ours): every command's instanceCount is set to 0 (the focus views draw none of them, a
+// GPU never handed a draw that runs for seconds) and the guard's slot counted; the CPU then refuses the setup (its
+// focus draws read the game's commands). `guard_commands` is the shader's reference: 1 when it zeroed them.
+inline uint64_t instance_bound(uint64_t instancesBytes) {
+    return instancesBytes / 4;
+}
+inline uint32_t guard_commands(uint8_t* ours, uint64_t bytes, uint32_t stride, int at, uint64_t bound) {
+    if (!stride || at < 0 || static_cast<uint64_t>(at) + 4 > stride) return 0;
+    bool bad = false;
+    for (uint64_t o = 0; o + stride <= bytes; o += stride) {
+        uint32_t n = 0;
+        std::memcpy(&n, ours + o + at, 4);
+        bad = bad || n > bound;
+    }
+    if (!bad) return 0;
+    for (uint64_t o = 0; o + stride <= bytes; o += stride) std::memset(ours + o + at, 0, 4);
+    return 1;
+}
+// Whether a focus ExecuteIndirect's arguments (`maxCommands` commands `stride` apart, the last one's `commandBytes`)
+// read from `offset` stay inside our commands buffer of `oursBytes`.
+inline bool args_fit(uint64_t offset, uint32_t maxCommands, uint32_t stride, uint32_t commandBytes,
+                     uint64_t oursBytes) {
+    if (!maxCommands) return true;
+    if (!stride || commandBytes > stride) return false;
+    const uint64_t end = offset + uint64_t(maxCommands - 1) * stride + commandBytes;
+    return end >= offset && end <= oursBytes;
+}
+// u0 our commands, u1 the guard's counters (one a setup slot); b0: commands, stride, instanceCount's byte offset, the
+// bound, the slot, a test value written into the first command's instanceCount first (0: none).
+inline constexpr char kGuardCs[] = R"(
+RWByteAddressBuffer ours : register(u0);
+RWByteAddressBuffer guard : register(u1);
+cbuffer K : register(b0) { uint commands; uint stride; uint at; uint bound; uint slot; uint poison; };
+groupshared uint bad;
+[numthreads(64, 1, 1)] void main(uint t : SV_GroupIndex) {
+    if (t == 0) bad = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (poison && t == 0 && commands) ours.Store(at, poison);
+    for (uint c = t; c < commands; c += 64)
+        if (ours.Load(c * stride + at) > bound) InterlockedOr(bad, 1u);
+    GroupMemoryBarrierWithGroupSync();
+    if (bad == 0) return;
+    for (uint z = t; z < commands; z += 64) ours.Store(z * stride + at, 0u);
+    if (t == 0) {
+        uint was;
+        guard.InterlockedAdd(slot * 4, 1u, was);
+    }
+})";
+
 }  // namespace simqvfr::mv12::cull

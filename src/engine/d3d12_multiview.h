@@ -468,8 +468,18 @@ struct FocusCullTest {
     uint32_t traceIn = 0;             // the trace (ace_multiview_focus_cull_trace) armed for that many frames on
     bool noGeometry = false;          // the focus geometry taken as not known yet (a session's first frames)
     bool masksBlock = false;  // (control) a split draw with no mask slot of ours to read a blocker, no focus views
+    uint32_t guardPoison = 0;  // written into our first culled command's instanceCount before the guard checks it
+    bool noGuard = false;      // (control) the guard on our culled commands checks nothing (no bound)
 };
 void set_focus_cull(uint32_t mode, uint32_t proof, const FocusCullTest& test = {});
+// Records that name a resource by address without holding it (screen masks' read values, upscaler input traces) are
+// dropped when it is released or another is made at its address; false keeps them (the tests' control). The count:
+// addresses dropped from the mask values so far. The mask_test_* calls name a texture as a read value would (null:
+// that test value cleared) and ask whether any read value names it (pending drops applied first).
+void set_records_forget(bool on);
+uint64_t mask_records_forgotten();
+void mask_test_name(ID3D12Resource* r);
+bool mask_test_named(ID3D12Resource* r);
 // Texture detail per view (Options::peripheryMip): the mip levels added to the eyes' implicit-LOD samples from the next
 // frame's constants on (0: the game's detail; clamped to 0-4), live. set_periphery_mip_twins: the opt-in for the twins
 // made and the lists recorded from now on (the tests).
@@ -509,6 +519,10 @@ struct FocusCullCounts {
     uint64_t oursBytes = 0;      // our buffers now
     uint64_t vramCull = 0;       // ... as the memory guard counts them (made through it)
     bool shed = false;           // the memory guard let them go (culling off until it restores)
+    // The guard on our culled commands: finalizes of ours it checked, the times it found an instanceCount past the
+    // visible instances' capacity (read back with the samples), setups refused for it; focus ExecuteIndirects whose
+    // arguments didn't fit our commands (drawn from the game's).
+    uint64_t guardRuns = 0, guardTrips = 0, guardRefused = 0, argsRefused = 0;
 };
 // Why a split focus ExecuteIndirect was drawn from the game's commands (FocusCullCounts::left): ours missing (or the
 // list's events full), no finalize of ours recorded, our last recorded not whole, no vertex buffer at the instances,
